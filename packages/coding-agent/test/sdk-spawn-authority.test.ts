@@ -4,7 +4,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { withFileLock } from "../src/config/file-lock";
-import { acquireTargetLock, ensureLaunchWorktree, preWorktreeGjcStashPath } from "../src/gjc-runtime/launch-worktree";
+import {
+	acquireTargetLock,
+	ensureLaunchWorktree,
+	evacuatePreWorktreeTarget,
+	preWorktreeGjcStashPath,
+	releasePreparedWorktreeBackup,
+} from "../src/gjc-runtime/launch-worktree";
 import {
 	awaitSpawnHostRegistration,
 	Broker,
@@ -793,7 +799,55 @@ describe("SpawnAuthorityStore", () => {
 		await store.persistTransition("first", {
 			claimId: first.claim.claimId,
 			from: "prepared",
+			to: "substrate_starting",
+			childId: "shared-child",
+		});
+		const activeAt = Date.now();
+		const authority = {
+			version: 1 as const,
+			authorityId: "shared-authority-id",
+			claimId: first.claim.claimId,
+			childId: "shared-child",
+			ownerSessionId: "parent-session",
+			ownerKind: "parent" as const,
+			ownerEndpointGeneration: 1,
+			ownerPid: 123,
+			ownerIncarnation: "owner-inc",
+			ownerCwd: "/workspace/parent",
+			ownerStateRoot: "/workspace/parent/.gjc/state",
+			lifecycleIdentity: "first",
+			substrateKind: "headless" as const,
+			providerIdentity: "shared-provider",
+			pid: 123,
+			processIncarnation: "child-inc",
+			endpointGeneration: 2,
+			endpointPid: 123,
+			endpointIncarnation: "child-inc",
+			endpointCwd: intent.worktreePath,
+			endpointStateRoot: `${intent.worktreePath}/.gjc/state`,
+			closeState: "active" as const,
+			createdAt: activeAt,
+			updatedAt: activeAt,
+		};
+		await store.persistTransition("first", {
+			claimId: first.claim.claimId,
+			from: "substrate_starting",
+			to: "authority_active",
+			childId: "shared-child",
+			authority,
+		});
+		const whileActive = await store.claimOrJoin("active-competing", bindingMac, bindingMac, "parent-session", intent);
+		expect(whileActive).toMatchObject({ kind: "worktree_in_use" });
+		await store.persistTransition("first", {
+			claimId: first.claim.claimId,
+			from: "authority_active",
 			to: "closed",
+			authority: {
+				...authority,
+				closeState: "closed",
+				closedAt: activeAt + 1,
+				updatedAt: activeAt + 1,
+			},
 		});
 		const retried = await store.claimOrJoin("third", bindingMac, bindingMac, "parent-session", intent);
 		expect(retried.kind).toBe("owner");
@@ -3168,6 +3222,47 @@ describe("Broker spawn flow driver", () => {
 			expect(await fs.stat(f.worktreePath)).toBeTruthy();
 			expect(await Bun.file(path.join(f.worktreePath, ".gjc", "config.json")).text()).toBe('{"session":"demo"}\n');
 			expect(await fs.stat(stash)).toBeTruthy();
+		} finally {
+			await broker.stop();
+		}
+	});
+
+	it("restores the claim-owned pre-seeded .gjc stash on retry before releasing it", async () => {
+		const f = await preparedWorktreeCase("task-retry-preseeded", { preseeded: true });
+		const stash = preWorktreeGjcStashPath(f.worktreePath);
+		const evacuation = evacuatePreWorktreeTarget(f.worktreePath);
+		expect(evacuation.stashPath).toBe(stash);
+		await Bun.write(
+			path.join(path.dirname(f.worktreePath), `.gjc-owner-${path.basename(f.worktreePath)}`),
+			f.plan.ownershipProof!,
+		);
+		expect(await fs.stat(f.worktreePath).catch(() => null)).toBeNull();
+		expect(await Bun.file(path.join(stash, "config.json")).text()).toBe('{"session":"demo"}\n');
+
+		const retried = ensureLaunchWorktree(f.plan);
+		expect(retried.enabled && retried.created).toBe(true);
+		expect(await fs.stat(f.worktreePath)).toBeTruthy();
+		expect(await Bun.file(path.join(f.worktreePath, ".gjc", "config.json")).text()).toBe('{"session":"demo"}\n');
+		expect(await fs.stat(stash)).toBeTruthy();
+		releasePreparedWorktreeBackup(f.plan);
+		expect(await fs.stat(stash).catch(() => null)).toBeNull();
+	});
+
+	it("keeps an unattributed stash untouched on retry and leaves the prepared claim unresolved", async () => {
+		const f = await preparedWorktreeCase("task-unowned-stash", { preseeded: true });
+		const stash = preWorktreeGjcStashPath(f.worktreePath);
+		evacuatePreWorktreeTarget(f.worktreePath);
+		expect(await Bun.file(path.join(stash, "config.json")).text()).toBe('{"session":"demo"}\n');
+		expect(() => ensureLaunchWorktree(f.plan)).toThrow(/stash path already occupied/);
+		expect(await fs.stat(f.worktreePath).catch(() => null)).toBeNull();
+		expect(await Bun.file(path.join(stash, "config.json")).text()).toBe('{"session":"demo"}\n');
+		const broker = f.makeBroker();
+		await broker.start();
+		try {
+			const recovered = new SpawnAuthorityStore(f.agentDir, f.brokerKey);
+			await recovered.open();
+			expect(recovered.claim("task-unowned-stash")?.state).toBe("prepared");
+			expect(await Bun.file(path.join(stash, "config.json")).text()).toBe('{"session":"demo"}\n');
 		} finally {
 			await broker.stop();
 		}

@@ -9,8 +9,10 @@ import {
 	ensureLaunchWorktree,
 	evacuatePreWorktreeTarget,
 	isReplaceableWorktreeTarget,
+	reconcileInterruptedLaunchWorktree,
 	removeOwnedLaunchWorktree,
 	restorePreWorktreeGjc,
+	setInterruptedWorktreeCleanupHookForTest,
 } from "./launch-worktree";
 
 const tempDirs: string[] = [];
@@ -272,6 +274,38 @@ function swapWorktreeForForgedGitdir(worktreePath: string, forgeDir: string): vo
 	fs.rmSync(worktreePath, { recursive: true, force: true });
 	fs.symlinkSync(forgeDir, worktreePath, "dir");
 }
+
+describe("reconcileInterruptedLaunchWorktree", () => {
+	test("preserves a file written after the clean check instead of force-deleting it", () => {
+		const repo = initRepo("gjc-reconcile-race-repo-");
+		const bucket = makeTempDir("gjc-reconcile-race-bucket-");
+		const worktreePath = path.join(bucket, "wt");
+		const baseRef = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: repo }).stdout.toString().trim();
+		const plan: GjcLaunchWorktreePlan = {
+			...detachedPlan(repo, worktreePath),
+			baseRef,
+			ownershipProof: "reconcile-race-proof",
+		};
+		try {
+			ensureLaunchWorktree(plan);
+			let injected = false;
+			setInterruptedWorktreeCleanupHookForTest(() => {
+				if (injected) return;
+				injected = true;
+				fs.writeFileSync(path.join(worktreePath, "user-save.txt"), "important\n");
+			});
+			const result = reconcileInterruptedLaunchWorktree(plan, {
+				existedBefore: false,
+				branchExistedBefore: false,
+			});
+			expect(result).toBe("retained");
+			expect(fs.readFileSync(path.join(worktreePath, "user-save.txt"), "utf8")).toBe("important\n");
+			expect(countRegisteredWorktrees(repo)).toBe(2);
+		} finally {
+			setInterruptedWorktreeCleanupHookForTest(undefined);
+		}
+	});
+});
 
 describe("removeOwnedLaunchWorktree", () => {
 	test("still removes a real directory worktree", () => {

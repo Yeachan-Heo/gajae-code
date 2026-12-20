@@ -1505,7 +1505,6 @@ type EagerTodoPrelude = { message: AgentMessage; toolChoice?: ToolChoice };
 type SkillPromptPrelude = {
 	eagerTodoPrelude?: EagerTodoPrelude;
 	workflowIntentDiff?: WorkflowIntentDiff;
-	onQueued?: () => void;
 };
 type SkillInvocationOptions = Pick<
 	PromptOptions,
@@ -20242,7 +20241,6 @@ export class AgentSession {
 				const eagerTodoPrelude =
 					!busySubmission && !hasPendingUserDirective ? this.#createEagerTodoPrelude(text) : undefined;
 				const workflowIntentDiff = buildWorkflowIntentDiff(text) ?? undefined;
-				let skillQueued = false;
 				const skillOptions: SkillInvocationOptions = {
 					holdAwaitedJobs: options?.holdAwaitedJobs,
 					...(options?.onPreflightAccepted ? { onPreflightAccepted: options.onPreflightAccepted } : {}),
@@ -20265,20 +20263,10 @@ export class AgentSession {
 					promptPrelude: {
 						...(eagerTodoPrelude ? { eagerTodoPrelude } : {}),
 						...(workflowIntentDiff ? { workflowIntentDiff } : {}),
-						onQueued: () => {
-							skillQueued = true;
-						},
 					},
 				};
 				if (!options?.inputRewritten) this.#userPromptSkillInvocations.add(skillOptions);
 				await this.invokeSkill(invocation.skill.name, invocation.args, skillOptions);
-				// Preserve plan-mode enforcement for inline skill invocations (review P2 #7321).
-				// A queued (followUp/steer) skill has not run yet; the last assistant message belongs to the
-				// active predecessor turn, so enforcing here would judge the wrong turn. A follow-up sent
-				// while idle runs at once and is enforced like any other prompt.
-				if (!options?.synthetic && !skillQueued) {
-					await this.#enforcePlanModeToolDecision();
-				}
 				return;
 			}
 		}
@@ -20768,7 +20756,6 @@ export class AgentSession {
 						WORKFLOW_INTENT_DIFF_CUSTOM_TYPE,
 						options.promptPrelude.workflowIntentDiff,
 					);
-				options.promptPrelude?.onQueued?.();
 			} catch (error) {
 				queuedOwner?.cancel();
 				throw error;
@@ -20844,6 +20831,12 @@ export class AgentSession {
 				} finally {
 					this.#toolChoiceQueue.removeByLabel("eager-todo");
 					if (!preflightCancelled) await this.#syncSkillPromptActiveStateSafely(customMessage, false);
+				}
+				// A user skill prompt that ran as its own turn gets the same plan-mode check as an ordinary
+				// prompt, regardless of whether the TUI or the session resolved the skill. Queued skill prompts
+				// returned above; the running turn's last assistant message is not theirs to judge.
+				if (customMessage.customType === SKILL_PROMPT_MESSAGE_TYPE && customMessage.attribution === "user") {
+					await this.#enforcePlanModeToolDecision();
 				}
 			},
 			options?.preflightSignal,
@@ -21289,13 +21282,11 @@ export class AgentSession {
 				},
 			};
 			// Abort can race asynchronous preflight work. The injection signatures were
-			// consumed while building context, but no prompt was accepted, so reset them.
+			// consumed while building context, but no prompt was accepted, so reset them
+			// and hand the typed cancellation back to every caller.
 			if (this.#isPromptPreflightCancelled(generation, preflightSignal) || options?.preflightSignal?.aborted) {
 				this.#resetInjectedContextSignatures();
-				// Ack-waiting callers are told the preflight never ran; direct callers
-				// (aborted after setup) resolve gracefully as before f24f46ff5.
-				if (options?.onPreflightAccepted || options?.onPreflightAcceptCommit) throw promptPreflightCancelledError();
-				return;
+				throw promptPreflightCancelledError();
 			}
 
 			const agentPromptOptions = {
@@ -28173,14 +28164,20 @@ export class AgentSession {
 		this.agent.setThinkingLevel(toReasoningEffort(thinkingLevel));
 		if (thinkingLevelChanged) {
 			const event: AgentSessionEvent = { type: "thinking_level_changed", thinkingLevel };
-			for (const listener of this.#eventListenerSnapshot) {
-				deliverSessionEvent(listener, event, () => {
-					logger.warn("Default model selection event listener failed", {
-						code: "default_model_selection_listener_failed",
-						disposition: "continue",
+			// Selection admission must not leak into subscriber continuations: a
+			// listener reacting to the published model pick (for example after an
+			// Esc abort resumes a queued default selection) would otherwise hit
+			// same-session reentrancy on its next guarded session control.
+			this.#sessionAdmissionContext.exit(() => {
+				for (const listener of this.#eventListenerSnapshot) {
+					deliverSessionEvent(listener, event, () => {
+						logger.warn("Default model selection event listener failed", {
+							code: "default_model_selection_listener_failed",
+							disposition: "continue",
+						});
 					});
-				});
-			}
+				}
+			});
 		}
 		this.#applyPreparedDefaultModelSelectionPrompt(systemPrompt);
 		try {

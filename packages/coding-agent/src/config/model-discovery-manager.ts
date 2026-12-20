@@ -119,6 +119,13 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 		}
 	}
 
+	/** Restore a published discovery state for a provider whose configuration survived a local reload. */
+	restoreState(provider: string, state: ProviderDiscoveryState | undefined): void {
+		if (!this.#providers.some(item => item.provider === provider)) return;
+		if (state === undefined) this.#states.delete(provider);
+		else this.#states.set(provider, this.#snapshot(state));
+	}
+
 	invalidate(provider: string): void {
 		this.#invalidate(provider);
 		this.#states.delete(provider);
