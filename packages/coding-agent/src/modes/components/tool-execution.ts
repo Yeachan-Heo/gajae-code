@@ -1004,7 +1004,30 @@ export class ToolExecutionComponent extends Container {
 		if (this.#displayBuiltWithGraphicsFallback !== isTerminalGraphicsFallbackActive()) {
 			this.#updateDisplay();
 		}
-		return super.render(width);
+		const lines = super.render(width);
+		if (!this.#isPartial) return lines;
+		// A running card stays in the live viewport until it settles. Cap its preview
+		// to the available transcript rows so transient streaming output never pushes
+		// its own rows across the native scrollback frontier.
+		const budget = this.#liveTranscriptRowBudget();
+		if (budget === undefined || lines.length <= budget) return lines;
+		const head = Math.min(3, Math.max(1, budget - 1));
+		const tail = Math.max(0, budget - head - 1);
+		const clipped = lines.slice(0, head);
+		if (tail > 0 || budget - head >= 1) clipped.push(theme.fg("dim", " … "));
+		if (tail > 0) clipped.push(...lines.slice(-tail));
+		return clipped.slice(0, budget);
+	}
+
+	#liveTranscriptRowBudget(): number | undefined {
+		if (!this.#isPartial) return undefined;
+		const getBudget = (this.#ui as { getLiveTranscriptRowBudget?: () => number }).getLiveTranscriptRowBudget;
+		return typeof getBudget === "function" ? Math.max(1, getBudget.call(this.#ui)) : undefined;
+	}
+
+	/** Running tool cards are unsettled until a final result arrives. */
+	isTranscriptSettled(): boolean {
+		return !this.#isPartial && this.#result !== undefined;
 	}
 
 	#updateDisplay(): void {
@@ -1320,13 +1343,21 @@ export class ToolExecutionComponent extends Container {
 				context.output = output;
 			}
 			context.expanded = this.#expanded;
-			context.previewLines = BASH_DEFAULT_PREVIEW_LINES;
+			const liveBudget = this.#liveTranscriptRowBudget();
+			context.previewLines =
+				liveBudget === undefined
+					? BASH_DEFAULT_PREVIEW_LINES
+					: Math.max(1, Math.min(BASH_DEFAULT_PREVIEW_LINES, liveBudget - 6));
 			context.timeout = normalizeTimeoutSeconds(this.#args?.timeout, 3600);
 		} else if (this.#toolName === "eval" && this.#result) {
 			const output = this.#getTextOutput().trimEnd();
 			context.output = output;
 			context.expanded = this.#expanded;
-			context.previewLines = EVAL_DEFAULT_PREVIEW_LINES;
+			const liveBudget = this.#liveTranscriptRowBudget();
+			context.previewLines =
+				liveBudget === undefined
+					? EVAL_DEFAULT_PREVIEW_LINES
+					: Math.max(1, Math.min(EVAL_DEFAULT_PREVIEW_LINES, liveBudget - 6));
 		} else if (isEditLikeToolName(this.#toolName)) {
 			context.editMode = this.#editMode;
 			const previews = this.#editDiffPreview;
@@ -1465,7 +1496,12 @@ export class ToolExecutionComponent extends Container {
 		}
 
 		const outputLines = textContent.split("\n");
-		const maxOutputLines = this.#expanded ? 12 : 4;
+		const defaultMaxOutputLines = this.#expanded ? 12 : 4;
+		const liveBudget = this.#liveTranscriptRowBudget();
+		const maxOutputLines =
+			liveBudget === undefined
+				? defaultMaxOutputLines
+				: Math.max(1, Math.min(defaultMaxOutputLines, liveBudget - 4));
 		const displayLines = outputLines.slice(0, maxOutputLines);
 
 		for (const line of displayLines) {

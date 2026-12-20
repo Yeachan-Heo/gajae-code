@@ -23,7 +23,7 @@ describe("tool completion compacts the pinned TUI", () => {
 	for (const toolName of ["bash", "custom-tool"]) {
 		for (const isProcessTerminal of [false, true]) {
 			for (const clearOnShrink of [false, true]) {
-				it(`${toolName} streaming output shrinks ${clearOnShrink ? "compactly" : "with frontier gaps"} (${isProcessTerminal ? "process" : "virtual"}, clearOnShrink: ${clearOnShrink})`, async () => {
+				it(`${toolName} streaming output shrinks ${clearOnShrink ? "compactly" : "without frontier gaps"} (${isProcessTerminal ? "process" : "virtual"}, clearOnShrink: ${clearOnShrink})`, async () => {
 					const terminal = new VirtualTerminal(80, 24, { isProcessTerminal });
 					const tui = new TUI(terminal);
 					tui.setClearOnShrink(clearOnShrink);
@@ -72,13 +72,16 @@ describe("tool completion compacts the pinned TUI", () => {
 						expect(viewport).toContain(completed.at(-1)!);
 						if (clearOnShrink) {
 							expect(terminal.getWriteLog().join("")).toContain("\u001b[3J");
-							expect(viewport).toEqual([...history, ...completed, "editor", "footer"].slice(-24));
-							expect(viewport.at(-3)).not.toBe("");
+							const redraws = tui.fullRedraws;
+							tui.requestRender();
+							await terminal.waitForRender();
+							expect(tui.fullRedraws).toBe(redraws);
 						} else {
 							expect(terminal.getWriteLog().join("")).not.toContain("\u001b[3J");
 							expect(tui.fullRedraws).toBe(redrawsBefore);
-							expect(viewport.at(-3)).toBe("");
 						}
+						expect(viewport).toEqual([...history, ...completed, "editor", "footer"].slice(-24));
+						expect(viewport.at(-3)).not.toBe("");
 						const redraws = tui.fullRedraws;
 						tui.requestRender();
 						await terminal.waitForRender();
@@ -90,5 +93,50 @@ describe("tool completion compacts the pinned TUI", () => {
 				});
 			}
 		}
+	}
+
+	for (const isProcessTerminal of [false, true]) {
+		it(`default settings leave no gap after tool output grows past the viewport and collapses (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const terminal = new VirtualTerminal(80, 24, { isProcessTerminal });
+			const shellRows = Array.from({ length: 6 }, (_, i) => `shell-history-${i}`);
+			terminal.write(`${shellRows.join("\r\n")}\r\n`);
+			await terminal.flush();
+			const tui = new TUI(terminal);
+			const history = Array.from({ length: 36 }, (_, i) => `history-${i}`);
+			const tool = new ToolExecutionComponent("bash", { command: "printf output" }, {}, undefined, tui);
+			const footer = fixed(["editor", "footer"]);
+			tui.addChild(fixed(history));
+			tui.addChild(tool);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				tool.updateResult(
+					{ content: [{ type: "text", text: Array.from({ length: 40 }, (_, i) => `stream-${i}`).join("\n") }] },
+					true,
+				);
+				tui.requestRender();
+				await terminal.waitForRender();
+				expect(tool.render(80).length).toBeGreaterThan(6);
+				const streamingViewport = plain(terminal.getViewport());
+				expect(streamingViewport.at(-2)).toBe("editor");
+				expect(streamingViewport.at(-1)).toBe("footer");
+
+				tool.updateResult({ content: [{ type: "text", text: "finished" }] }, false);
+				tui.requestRender();
+				await terminal.waitForRender();
+				const completed = plain(tool.render(80));
+				const viewport = plain(terminal.getViewport());
+				expect(viewport).toEqual([...history, ...completed, "editor", "footer"].slice(-24));
+				expect(viewport.at(-3)).not.toBe("");
+				const scrollBuffer = plain(terminal.getScrollBuffer());
+				expect(scrollBuffer.filter(line => line.startsWith("shell-history-"))).toEqual(shellRows);
+				expect(scrollBuffer.filter(line => line.startsWith("history-"))).toEqual(history);
+			} finally {
+				tool.dispose();
+				tui.stop();
+			}
+		});
 	}
 });
