@@ -582,7 +582,7 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 	const isBoundaryAfterClosingQuote = (index: number): boolean => {
 		if (index >= text.length) return true;
 		const next = text[index];
-		if (/\s/.test(next) || ",;)}:.]".includes(next)) return true;
+		if (/\s/.test(next) || ",;)}:+.]".includes(next)) return true;
 		return next === ">" || (next === "/" && text[index + 1] === ">");
 	};
 	const hasDiagnosticQuoteSuffix = (end: number, quote: string): boolean => {
@@ -617,20 +617,36 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 			const closed = end < text.length;
 			const value = text.slice(start, end);
 			if (
-				!closed ||
 				!value.includes("\n") ||
-				(!isBoundaryAfterClosingQuote(end + 1) && hasDiagnosticQuoteSuffix(end, quote))
+				(closed && !isBoundaryAfterClosingQuote(end + 1) && hasDiagnosticQuoteSuffix(end, quote))
 			) {
-				// Not a closed multiline scalar: leave it to the line-bounded rules.
+				// Single-line or diagnostic-quote text stays with the line-bounded rules.
 				pattern.lastIndex = start;
 				continue;
 			}
-			output +=
-				text.slice(copied, start) +
-				value
+			let maskedValue: string;
+			if (closed) {
+				maskedValue = value
 					.split("\n")
 					.map(() => "«redacted»")
 					.join("\n");
+			} else {
+				// Unterminated value: mask ambiguous continuation lines until a line that
+				// clearly starts unrelated diagnostic context, so continuation secrets do
+				// not survive while later log fields remain readable.
+				const lines = value.split("\n");
+				let boundary = lines.length;
+				for (let index = 1; index < lines.length; index += 1) {
+					if (
+						/^\s*(?:[A-Za-z_][A-Za-z0-9_.-]*\s*[:=]|(?:at|stack)\s|[A-Za-z_$][\w$]*Error:)/u.test(lines[index]!)
+					) {
+						boundary = index;
+						break;
+					}
+				}
+				maskedValue = [...lines.slice(0, boundary).map(() => "«redacted»"), ...lines.slice(boundary)].join("\n");
+			}
+			output += text.slice(copied, start) + maskedValue;
 			copied = end;
 			pattern.lastIndex = Math.min(end + 1, text.length);
 		}
