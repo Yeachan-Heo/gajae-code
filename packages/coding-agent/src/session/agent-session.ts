@@ -35603,6 +35603,8 @@ export class AgentSession {
 					if (!preflightAccepted) {
 						await seam?.onPreflightAccepted?.();
 						if (seam?.signal?.aborted) throw promptPreflightCancelledError();
+						// Do not publish recap or workflow metadata for an edit that lost admission.
+						seam?.onAttemptPreflight?.();
 						preflightAccepted = true;
 						// Runs once after acceptance. A shared transaction may commit before a
 						// later cancellation; retain that durable record rather than retry it.
