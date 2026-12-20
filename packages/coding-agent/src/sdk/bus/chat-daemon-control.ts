@@ -148,8 +148,8 @@ export type ChatDaemonAction = "stop" | "reload";
  * those values to the SDK broker it starts.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 96,
-	slack: 103,
+	discord: 97,
+	slack: 104,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {
