@@ -595,8 +595,9 @@ export const PUBLIC_COMMANDS: readonly PublicCommandDescriptor[] = [
 			"read-only": booleanFlag(
 				"Start in read-only live view mode (default; press c in the terminal to enable controls).",
 			),
+			"agent-dir": agentDir,
 		},
-		syntax: "<sessionId> [--read-only]",
+		syntax: "<sessionId> [--agent-dir <dir>] [--read-only]",
 		example: "gjc attach ses_abc123",
 	}),
 ];

@@ -117,6 +117,7 @@ describe("GJC inshellisense completion spec", () => {
 		for (const command of ["ralplan", "ultragoal", "deep-interview", "completion", "attach"]) {
 			expect(findSubcommand(spec, command), command).toBeDefined();
 		}
+		expect(findOption(findSubcommand(spec, "attach")!.options, "--agent-dir")).toBeDefined();
 		expect(names(findSubcommand(spec, "web-search")!.name)).toContain("q");
 		// Root help must advertise the real thinking selector — not the retired `ultra` token.
 		expect(findOption(spec.options, "--thinking")?.args?.suggestions).toEqual([

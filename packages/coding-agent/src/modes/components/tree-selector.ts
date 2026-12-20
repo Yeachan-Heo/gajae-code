@@ -10,7 +10,7 @@ import {
 	TruncatedText,
 	truncateToWidth,
 } from "@gajae-code/tui";
-import { sanitizeDisplayLine } from "@gajae-code/utils";
+import { getAgentDir, sanitizeDisplayLine } from "@gajae-code/utils";
 import type { TreeFilterMode } from "../../config/settings-schema";
 import { theme } from "../../modes/theme/theme";
 import { matchesAppInterrupt } from "../../modes/utils/keybinding-matchers";
@@ -18,6 +18,7 @@ import { isCanonicalSessionId } from "../../sdk/session-id";
 import type { SubsessionGraphChild } from "../../sdk/subsession-service";
 import type { SessionTreeNode } from "../../session/session-manager";
 import { shortenPath } from "../../tools/render-utils";
+import { formatAttachCommand } from "../attach-command";
 import { DynamicBorder } from "./dynamic-border";
 
 /** Gutter info: position (displayIndent where connector was) and whether to show │ */
@@ -809,6 +810,7 @@ export interface TreeSelectorSessionGraph {
 	readonly children: readonly SubsessionGraphChild[];
 	readonly onSelect: (sessionId: string) => void;
 	readonly onAttach?: (sessionId: string) => void;
+	readonly attachAgentDir?: string;
 }
 
 class SessionGraphList implements Component {
@@ -820,6 +822,10 @@ class SessionGraphList implements Component {
 		private readonly maxVisibleLines: number,
 		private readonly onCancel: () => void,
 	) {}
+
+	#attachCommand(sessionId: string): string {
+		return formatAttachCommand(sessionId, this.graph.attachAgentDir ?? getAgentDir());
+	}
 
 	#move(delta: number, wrap: boolean): void {
 		const count = this.graph.children.length;
@@ -872,7 +878,7 @@ class SessionGraphList implements Component {
 				truncateToWidth(
 					theme.fg(
 						"dim",
-						`  Attach from another terminal: gjc attach ${sanitizeGraphText(selected.sessionId)}  a:copy command`,
+						`  Attach from another terminal: ${sanitizeGraphText(this.#attachCommand(selected.sessionId))}  a:copy command`,
 					),
 					width,
 				),
@@ -894,7 +900,7 @@ class SessionGraphList implements Component {
 			const selected = this.graph.children[this.#selectedIndex];
 			if (selected && isCanonicalSessionId(selected.sessionId)) {
 				this.graph.onAttach?.(selected.sessionId);
-				this.#notice = `Copied attach command: gjc attach ${selected.sessionId}`;
+				this.#notice = `Copied attach command: ${this.#attachCommand(selected.sessionId)}`;
 			} else if (selected) {
 				this.#notice = "Attach command unavailable for this session id.";
 			}

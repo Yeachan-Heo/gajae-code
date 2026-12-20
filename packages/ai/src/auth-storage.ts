@@ -2944,6 +2944,71 @@ export class AuthStorage {
 		return candidate.credential.key.startsWith("!") && usable !== true ? undefined : candidate.id;
 	}
 
+	/** Preview dispatch without running commands, refreshing tokens, or fetching usage for ranking. */
+	getProspectiveCredentialRowId(
+		provider: string,
+		sessionId: string,
+		options: Pick<AuthApiKeyOptions, "owner" | "baseUrl"> = {},
+	): number | undefined {
+		provider = resolveOAuthStorageProvider(provider);
+		if (!sessionId || this.hasRuntimeApiKey(provider) || this.hasSessionCredentialUnavailable(provider, sessionId))
+			return undefined;
+		const config = this.#configOverrideRegistration(provider, options.owner);
+		if (config?.apiKey && !config.envSourced) return undefined;
+		let selected: IndexedStoredCredential | undefined;
+		try {
+			selected = this.#resolveSelectedStoredCredential(provider, options, sessionId);
+		} catch {
+			return undefined;
+		}
+		const matches = (credential: AuthCredential) => credentialMatchesOrigin(credential, options.baseUrl);
+		if (selected && (selected.credential.type === "api_key" || !config?.apiKey)) {
+			if (!matches(selected.credential)) return undefined;
+			return selected.credential.type === "oauth" || this.#storedApiKeyUsability(provider, selected.credential.key)
+				? selected.id
+				: undefined;
+		}
+
+		const sticky = this.#getSessionCredential(provider, sessionId);
+		const oauth = config?.apiKey
+			? []
+			: this.#getStoredCredentials(provider)
+					.filter(entry => entry.credential.type === "oauth")
+					.map((entry, index) => ({ id: entry.id, index, credential: entry.credential }))
+					.filter(entry => matches(entry.credential));
+		const providerKey = this.#getProviderTypeKey(provider, "oauth");
+		const available = (entry: { index: number }) => !this.#isCredentialBlocked(providerKey, entry.index);
+		if (sticky?.type === "oauth" && oauth.length) {
+			const current = oauth.find(entry => entry.index === sticky.index && available(entry));
+			if (current) return current.id;
+		} else {
+			const skipped = new Set<number>();
+			for (;;) {
+				const key = this.#selectApiKeyCredential(provider, sessionId, skipped);
+				if (!key) break;
+				if (matches(key.credential))
+					return this.#storedApiKeyUsability(provider, key.credential.key) ? key.id : undefined;
+				skipped.add(key.index);
+			}
+		}
+		if (!oauth.length) return undefined;
+		if (this.#getPreferredCredentialSelector(provider)) {
+			const preferred = this.getPreferredOAuthCredentialRowId(provider);
+			if (oauth.some(entry => entry.id === preferred && available(entry))) return preferred;
+		} else {
+			const preferences = this.#configuredCredentialPreferences.get(provider);
+			if (preferences && this.#duplicateConfiguredPreferenceRow(provider, preferences) === undefined) {
+				// As in dispatch with unknown usage, a cap alone does not disqualify a row.
+				for (const { selector } of preferences) {
+					const id = this.#findPreferredCredential(provider, selector)?.id;
+					if (oauth.some(entry => entry.id === id && available(entry))) return id;
+				}
+			}
+		}
+		const ordered = this.#getCredentialOrder(providerKey, sessionId, oauth.length).map(index => oauth[index]);
+		return (ordered.find(available) ?? ordered[0]).id;
+	}
+
 	/** Cached usability of a stored API key; never resolves command-backed values. */
 	getStoredApiKeyUsability(provider: string, rowId: number): boolean | undefined {
 		const storageProvider = resolveOAuthStorageProvider(provider);

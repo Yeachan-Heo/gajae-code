@@ -29,6 +29,7 @@ interface FixtureOptions {
 	id?: string;
 	jobs?: JobsSnapshot;
 	withTasks?: boolean;
+	attachAgentDir?: string;
 	copyToClipboard?: (text: string) => void;
 }
 
@@ -108,6 +109,7 @@ async function fixture(options: FixtureOptions = {}) {
 			actions.push(`steer:${id}:${text}`);
 		},
 		requestRender: () => {},
+		attachAgentDir: options.attachAgentDir ?? "/tmp/gjc-agent",
 		copyToClipboard: options.copyToClipboard,
 	});
 	const offRoster = service.onRosterChange(() => sessions.refreshFromRegistry());
@@ -416,11 +418,32 @@ test("hosted detail shows the attach command hint and copies it with a", async (
 		f.focus("alpha");
 		await flush(6);
 		const before = f.view(120, 36);
-		expect(before).toContain("attach from another terminal: gjc attach alpha");
+		expect(before).toContain("attach from another terminal: gjc attach alpha --agent-dir /tmp/gjc-agent");
 		expect(before).toContain("a:attach");
 		f.hub.handleInput("a");
-		expect(copied).toEqual(["gjc attach alpha"]);
-		expect(f.view(120, 36)).toContain("Attach from another terminal: gjc attach alpha (copied)");
+		expect(copied).toEqual(["gjc attach alpha --agent-dir /tmp/gjc-agent"]);
+		expect(f.view(120, 36)).toContain(
+			"Attach from another terminal: gjc attach alpha --agent-dir /tmp/gjc-agent (copied)",
+		);
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("attach command quoting preserves an agent directory with spaces and quotes", async () => {
+	const copied: string[] = [];
+	const f = await fixture({
+		attachAgentDir: "/tmp/gjc agent/it's",
+		copyToClipboard: text => copied.push(text),
+	});
+	try {
+		f.focus("alpha");
+		await flush(6);
+		expect(f.view(120, 36)).toContain(
+			"attach from another terminal: gjc attach alpha --agent-dir '/tmp/gjc agent/it'\\''s'",
+		);
+		f.hub.handleInput("a");
+		expect(copied).toEqual(["gjc attach alpha --agent-dir '/tmp/gjc agent/it'\\''s'"]);
 	} finally {
 		await f.dispose();
 	}

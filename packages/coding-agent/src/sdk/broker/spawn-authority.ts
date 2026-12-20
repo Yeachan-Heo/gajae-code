@@ -291,10 +291,13 @@ export interface SpawnAuthorityStoreOptions {
 
 function claimReservesWorktree(claim: SpawnClaimV2, authority: SpawnAuthorityV1 | undefined): boolean {
 	if (!claim.worktree) return false;
-	if (claim.state === "closed" || claim.state === "pre_send_rejected") return false;
-	if (claim.state === "prepared" || claim.state === "substrate_starting") return true;
-	// An uncertain claim without durable host authority may still own an unindexed worktree.
-	return claim.state === "uncertain" && authority === undefined;
+	if (claim.state === "closed") return false;
+	// Hold the canonical target reservation for the claim's whole lifetime. Worktree
+	// preparation finishes before the host is indexed, and index visibility can lag
+	// or fail independently of the durable authority, so only a proven closed
+	// authority or an explicitly rejected pre-launch claim releases the target.
+	if (authority !== undefined) return authority.closeState !== "closed";
+	return claim.state !== "pre_send_rejected";
 }
 
 const CLAIM_STATES = new Set<SpawnClaimV2["state"]>([
@@ -1072,6 +1075,20 @@ export class SpawnAuthorityStore {
 		});
 	}
 
+	#worktreeReservationConflict(
+		lifecycleIdentity: string,
+		worktreeIntent: SpawnWorktreeIntentV1,
+	): SpawnClaimV2 | undefined {
+		const target = path.resolve(worktreeIntent.worktreePath);
+		for (const candidate of this.#latest.values()) {
+			if (candidate.lifecycleIdentity === lifecycleIdentity || !candidate.worktree) continue;
+			if (path.resolve(candidate.worktree.worktreePath) !== target) continue;
+			if (!claimReservesWorktree(candidate, this.#authorities.get(candidate.lifecycleIdentity))) continue;
+			return candidate;
+		}
+		return undefined;
+	}
+
 	async claimOrJoin(
 		lifecycleIdentity: string,
 		bindingMac: string | undefined,
@@ -1100,13 +1117,8 @@ export class SpawnAuthorityStore {
 			if (!current) {
 				if (bindingMac === undefined) throw new Error("A canonical spawn binding is required for a new claim.");
 				if (worktreeIntent) {
-					const target = path.resolve(worktreeIntent.worktreePath);
-					for (const candidate of this.#latest.values()) {
-						if (candidate.lifecycleIdentity === lifecycleIdentity || !candidate.worktree) continue;
-						if (path.resolve(candidate.worktree.worktreePath) !== target) continue;
-						if (!claimReservesWorktree(candidate, this.#authorities.get(candidate.lifecycleIdentity))) continue;
-						return { kind: "worktree_in_use", claim: cloneClaim(candidate) };
-					}
+					const conflict = this.#worktreeReservationConflict(lifecycleIdentity, worktreeIntent);
+					if (conflict) return { kind: "worktree_in_use", claim: cloneClaim(conflict) };
 				}
 				if (parentRootSessionId !== undefined) {
 					if (parentDepth >= HOSTED_CHILDREN_MAX_DEPTH)
@@ -1161,6 +1173,10 @@ export class SpawnAuthorityStore {
 				return { kind: "idempotency_conflict", claim: cloneClaim(current) };
 			if (this.#active.has(lifecycleIdentity)) return { kind: "in_progress", claim: cloneClaim(current) };
 			if (isRecoverablePreSend(current)) {
+				if (current.worktree === undefined && worktreeIntent !== undefined) {
+					const conflict = this.#worktreeReservationConflict(lifecycleIdentity, worktreeIntent);
+					if (conflict) return { kind: "worktree_in_use", claim: cloneClaim(conflict) };
+				}
 				const rotated: SpawnClaimV2 = {
 					...current,
 					...(current.worktree === undefined && worktreeIntent !== undefined

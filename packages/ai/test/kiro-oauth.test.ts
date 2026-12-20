@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, mock, test, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test, vi } from "bun:test";
 import { decodeMessage } from "../src/providers/aws-eventstream";
 import { pollForToken } from "../src/utils/oauth/kiro";
 import { encodeFrame, streamFrom } from "./helpers";
@@ -21,6 +21,11 @@ describe("kiro OAuth — SSO OIDC flow", () => {
 		clearClientRegistrationCache();
 	});
 
+	afterEach(() => {
+		// The global fetch is shared with every later test file in this process.
+		vi.restoreAllMocks();
+	});
+
 	test("refreshKiroToken rotates tokens from CreateToken response", async () => {
 		const { refreshKiroToken, registerClient } = await import("../src/utils/oauth/kiro");
 
@@ -35,7 +40,7 @@ describe("kiro OAuth — SSO OIDC flow", () => {
 				}),
 			),
 		);
-		globalThis.fetch = fetchMock as unknown as typeof globalThis.fetch;
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as unknown as typeof globalThis.fetch);
 
 		await registerClient("us-east-1", "https://view.awsapps.com/start");
 
@@ -75,7 +80,7 @@ describe("kiro OAuth — SSO OIDC flow", () => {
 				}),
 			),
 		);
-		globalThis.fetch = fetchMock as unknown as typeof globalThis.fetch;
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as unknown as typeof globalThis.fetch);
 
 		await registerClient("us-east-1", "https://view.awsapps.com/start");
 
@@ -113,7 +118,7 @@ describe("kiro OAuth — SSO OIDC flow", () => {
 				}),
 			),
 		);
-		globalThis.fetch = fetchMock as unknown as typeof globalThis.fetch;
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as unknown as typeof globalThis.fetch);
 
 		await registerClient("us-east-1", "https://view.awsapps.com/start");
 
@@ -148,7 +153,7 @@ describe("kiro OAuth — SSO OIDC flow", () => {
 				}),
 			),
 		);
-		globalThis.fetch = fetchMock as unknown as typeof globalThis.fetch;
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as unknown as typeof globalThis.fetch);
 
 		await registerClient("us-east-1", "https://view.awsapps.com/start");
 
@@ -184,7 +189,7 @@ describe("kiro OAuth — SSO OIDC flow", () => {
 				}),
 			),
 		);
-		globalThis.fetch = fetchMock as unknown as typeof globalThis.fetch;
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as unknown as typeof globalThis.fetch);
 
 		await registerClient("us-east-1", "https://view.awsapps.com/start");
 

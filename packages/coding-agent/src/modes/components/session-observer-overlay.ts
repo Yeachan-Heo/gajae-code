@@ -2,7 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import type { ToolCall, ToolResultMessage } from "@gajae-code/ai/core";
 import { Input, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@gajae-code/tui";
-import { formatDuration, formatNumber, sanitizeDisplayLine, sanitizeText } from "@gajae-code/utils";
+import { formatDuration, formatNumber, getAgentDir, sanitizeDisplayLine, sanitizeText } from "@gajae-code/utils";
 import type { AsyncJobManager } from "../../async/job-manager";
 import type { KeyId } from "../../config/keybindings";
 import { isCanonicalSessionId } from "../../sdk/session-id";
@@ -10,6 +10,7 @@ import type { HostedFocusTarget, HostedSessionSummary, RetainedSubsessionSummary
 import { isSilentAbort } from "../../session/messages";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-manager";
 import { parseSessionEntries } from "../../session/session-manager";
+import { formatAttachCommand } from "../attach-command";
 import { type FocusService, HostedFocus } from "../hosted-focus";
 import {
 	type HubSessionKind,
@@ -190,11 +191,15 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#notice = text;
 		this.#requestRender();
 	}
-	#attachTarget(key = this.#selectedKey): { sessionId: string; hostState: string } | undefined {
+	#attachTarget(key = this.#selectedKey): { sessionId: string; hostState: string; command: string } | undefined {
 		if (!this.#attachHintEnabled || !key?.startsWith("GJC:")) return undefined;
 		const child = (this.#hosted?.() ?? []).find(row => hostedKey(row) === key);
 		if (!child || !isCanonicalSessionId(child.sessionId)) return undefined;
-		return { sessionId: child.sessionId, hostState: child.hostState };
+		return {
+			sessionId: child.sessionId,
+			hostState: child.hostState,
+			command: formatAttachCommand(child.sessionId, this.#attachAgentDir),
+		};
 	}
 	attachActionHint(): string {
 		return this.#attachTarget() ? "a:attach  " : "";
@@ -245,6 +250,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#requestRender: () => void;
 	#controlGate?: () => { allowed: boolean; reason?: string };
 	#attachHintEnabled = true;
+	#attachAgentDir = getAgentDir();
 	#copyToClipboard?: (text: string) => void;
 	readonly #backLabel: string;
 
@@ -261,6 +267,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			controlGate?: () => { allowed: boolean; reason?: string };
 			backLabel?: string;
 			attachHint?: boolean;
+			attachAgentDir?: string;
 			copyToClipboard?: (text: string) => void;
 		} = {},
 	) {
@@ -304,6 +311,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#requestRender = options.requestRender ?? (() => {});
 		this.#controlGate = options.controlGate;
 		this.#attachHintEnabled = options.attachHint !== false;
+		this.#attachAgentDir = options.attachAgentDir ?? getAgentDir();
 		this.#copyToClipboard = options.copyToClipboard;
 		this.#backLabel = options.backLabel ?? "main";
 		this.#composer.onEscape = () => {
@@ -575,7 +583,15 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		try {
 			if (recipient) {
 				const { target } = recipient;
-				if (recipient.running) {
+				const pendingPrompt = recipient.pendingPrompt();
+				if (recipient.running && pendingPrompt) {
+					if (pendingPrompt.text !== text)
+						throw new Error("Delivery unconfirmed; retry the original draft first.");
+					this.#assertRecipient(recipient);
+					const turn = await recipient.prompt(text);
+					this.#notice = `Prompt accepted for ${target.sessionId} · turn ${turn.clientRef}.`;
+					refreshAfter = true;
+				} else if (recipient.running) {
 					this.#assertRecipient(recipient);
 					const status = await recipient.steer(text);
 					this.#assertRecipient(recipient);
@@ -752,7 +768,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			...(attachTarget
 				? [
 						truncateToWidth(
-							theme.fg("dim", `attach from another terminal: gjc attach ${singleLine(attachTarget.sessionId)}`),
+							theme.fg("dim", `attach from another terminal: ${singleLine(attachTarget.command)}`),
 							width,
 						),
 					]
@@ -816,10 +832,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			if (attachTarget && height >= 5)
 				header.push(
 					truncateToWidth(
-						theme.fg(
-							"dim",
-							`attach from another terminal: gjc attach ${sanitizeText(attachTarget.sessionId)} (a:copy)`,
-						),
+						theme.fg("dim", `attach from another terminal: ${sanitizeText(attachTarget.command)} (a:copy)`),
 						width,
 					),
 				);
@@ -1027,7 +1040,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (keyData === "a" && this.#attachHintEnabled) {
 			const target = this.#attachTarget();
 			if (target) {
-				const command = `gjc attach ${target.sessionId}`;
+				const command = target.command;
 				this.#copyToClipboard?.(command);
 				const suffix = this.#copyToClipboard ? " (copied)" : "";
 				this.#notice =
