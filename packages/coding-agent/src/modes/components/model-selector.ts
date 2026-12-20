@@ -498,6 +498,8 @@ interface ModelRoleEditRequest {
 	append: boolean;
 	existing: string[];
 	existingGlobal: string[];
+	profileOwned: boolean;
+	profileIdentity?: string;
 }
 
 export interface ModelRoleProfileChainChange {
@@ -506,6 +508,7 @@ export interface ModelRoleProfileChainChange {
 	chain: string[];
 	expectedChain: string[];
 	expectedGlobalChain: string[];
+	profileIdentity?: string;
 }
 
 export interface ModelRoleDefaultsChange {
@@ -1444,7 +1447,12 @@ export class ModelSelectorComponent extends Container {
 			invalidate() {},
 			render: width => {
 				const pickingRole = this.#assigningRole ?? this.#roleEditRequest?.role.name;
-				const title = pickingRole ? `Assign ${pickingRole}` : this.#temporaryOnly ? "Session model" : "Models";
+				const displayedPickingRole = pickingRole ? cleanRoleText(pickingRole) : undefined;
+				const title = displayedPickingRole
+					? `Assign ${displayedPickingRole}`
+					: this.#temporaryOnly
+						? "Session model"
+						: "Models";
 				const presetLabel = this.#getActivePresetLabel();
 				const preset = presetLabel ? ` · Preset: ${presetLabel}` : "";
 				return [
@@ -1668,6 +1676,8 @@ export class ModelSelectorComponent extends Container {
 			append,
 			existing,
 			existingGlobal,
+			profileOwned: this.#isProfileOwnedRole(role),
+			profileIdentity: this.#activeModelProfile,
 		};
 		this.#assigningRole = undefined;
 		this.#imageRoleFilter = role.name === "image";
@@ -1745,12 +1755,19 @@ export class ModelSelectorComponent extends Container {
 		focusIndex: number,
 		expectedChain: string[],
 		expectedGlobalChain: string[],
+		expectedProfile?: { owned: boolean; identity?: string },
 	): void {
 		const value: ModelSelectorValue | undefined =
 			chain.length === 0 ? undefined : chain.length === 1 ? chain[0]! : [...chain];
-		const profileOwned = this.#isProfileOwnedRole(role);
+		const expectedOwned = expectedProfile?.owned ?? this.#isProfileOwnedRole(role);
+		const expectedIdentity = expectedProfile ? expectedProfile.identity : this.#activeModelProfile;
+		const profileStateMatches = () =>
+			this.#isProfileOwnedRole(role) === expectedOwned && this.#activeModelProfile === expectedIdentity;
+		const effectiveChainMatches = () => sameStringArray(this.#effectiveRoleChain(role), expectedChain);
 		void this.#commitRoleDefaults(
 			current => {
+				if (!profileStateMatches()) throw new Error("role ownership changed");
+				if (!effectiveChainMatches()) throw new Error("role chain changed");
 				const raw =
 					role.path === "modelRoles"
 						? current.modelRoles
@@ -1762,9 +1779,6 @@ export class ModelSelectorComponent extends Container {
 				if (!sameStringArray(normalizeModelSelectorValue(currentRoles?.[role.name]), expectedGlobalChain)) {
 					throw new Error("role chain changed");
 				}
-				if (profileOwned && !sameStringArray(this.#effectiveRoleChain(role), expectedChain)) {
-					throw new Error("role chain changed");
-				}
 				const next: Record<string, ModelSelectorValue> = { ...currentRoles };
 				if (value !== undefined) next[role.name] = value;
 				else delete next[role.name];
@@ -1774,15 +1788,19 @@ export class ModelSelectorComponent extends Container {
 			{ role: role.name, index: focusIndex },
 			{
 				prepare:
-					profileOwned && this.#onProfileRoleChainCommit
-						? () =>
-								this.#onProfileRoleChainCommit!({
+					expectedOwned && this.#onProfileRoleChainCommit
+						? () => {
+								if (!profileStateMatches()) throw new Error("role ownership changed");
+								if (!effectiveChainMatches()) throw new Error("role chain changed");
+								return this.#onProfileRoleChainCommit!({
 									role: role.name,
 									target: role.path,
 									chain: [...chain],
 									expectedChain: [...expectedChain],
 									expectedGlobalChain: [...expectedGlobalChain],
-								})
+									profileIdentity: expectedIdentity,
+								});
+							}
 						: undefined,
 				afterCommit: () => this.#syncRoleRuntimeOverride(role, value),
 			},
@@ -1846,7 +1864,10 @@ export class ModelSelectorComponent extends Container {
 		} else if (splitRoleSelector(chain[target] ?? "", models).base !== chosen) {
 			chain[target] = chosen;
 		}
-		this.#commitRoleChain(role, chain, target, request.existing, request.existingGlobal);
+		this.#commitRoleChain(role, chain, target, request.existing, request.existingGlobal, {
+			owned: request.profileOwned,
+			identity: request.profileIdentity,
+		});
 	}
 
 	#handleRoleRowAction(keyData: string, row: ModelRoleRow): void {

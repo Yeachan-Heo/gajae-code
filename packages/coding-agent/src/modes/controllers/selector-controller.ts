@@ -2120,6 +2120,9 @@ export class SelectorController {
 						if (!target || target.settingsPath !== change.target) return false;
 						const observedOwnership = readDurableModelProfileOwnership(this.ctx.settings);
 						const validateCurrent = (current?: Readonly<Record<string, unknown>>) => {
+							if (this.ctx.session.getActiveModelProfile?.() !== change.profileIdentity) {
+								throw new Error("Active model profile changed before save");
+							}
 							const activeProfile = this.ctx.session.getActiveModelProfile?.();
 							const configuredDefaultChain = activeProfile
 								? this.ctx.session.getConfiguredModelChain?.("default")
@@ -2173,6 +2176,19 @@ export class SelectorController {
 								clearRoles,
 							);
 							this.ctx.session.markProfileRoleOverrideManual?.(target.settingsPath, role);
+							if (role === "default" && target.settingsPath === "modelRoles") {
+								// A resumed session-only profile restores its identity but not its runtime
+								// activation, so materialization falls back to global settings. Keep the
+								// session-configured fallback chain synchronized with the saved edit.
+								const chainState = this.ctx.session.getConfiguredModelChainState?.("default");
+								this.ctx.session.setConfiguredModelChain?.(
+									"default",
+									change.chain,
+									chainState?.origin ?? "profile-activation",
+									chainState?.identity ?? this.ctx.session.getActiveModelProfile?.(),
+									chainState?.explicitHead ?? true,
+								);
+							}
 						}
 						return true;
 					},

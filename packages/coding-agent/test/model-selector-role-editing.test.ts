@@ -516,6 +516,50 @@ test("primary role replacement preserves the fallback tail on built-in roles", a
 	expect(s.selections).toEqual([]);
 });
 
+test("role picker header sanitizes custom role names without changing the edited key", async () => {
+	const badRole = "evil\u001b]52;c;dGVzdA==\u0007";
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", id(o3));
+	settings.setGlobalModelRole(badRole, id(gpt4o));
+	const s = createSelector(settings);
+	await settle();
+	for (let i = 0; i < 6; i++) s.press(down);
+	s.press(enter);
+	const raw = s.selector.render(140).join("\n");
+	expect(raw).not.toContain("\u001b]52");
+	expect(raw).not.toContain("\u0007");
+	expect(s.view(140)).toContain("Assign evil");
+});
+
+test("role chain picker rejects confirmation after a config reload drops profile ownership", async () => {
+	const profile: ModelProfileDefinition = {
+		name: "profile-a",
+		displayName: "Profile Alpha",
+		requiredProviders: ["anthropic", "openai"],
+		modelMapping: { default: id(o3), executor: id(claude) },
+		source: "user",
+	};
+	const profiles = new Map([[profile.name, profile]]);
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", id(o3));
+	settings.set("task.agentModelOverrides", { executor: id(gpt4o) });
+	settings.override("task.agentModelOverrides", { executor: id(claude) });
+	const s = createSelector(settings, DEFAULT_MODELS, {
+		activeModelProfile: profile.name,
+		profiles,
+	});
+	await settle();
+	s.press(down, "f", ...enterText("mini"));
+	// A reload removes the profile role binding while leaving the global value unchanged.
+	profiles.delete(profile.name);
+	s.selector.refreshRoleAssignments({ activeModelProfile: profile.name });
+	s.press(enter);
+	await settle();
+	expect(s.view()).toContain("Save failed; check config or reopen");
+	expect(settings.getGlobal("task.agentModelOverrides")?.executor).toBe(id(gpt4o));
+	expect(settings.get("task.agentModelOverrides")?.executor).toBe(id(claude));
+});
+
 test("stale role chain confirmation is rejected after a newer same-role value loads", async () => {
 	const settings = Settings.isolated();
 	settings.setGlobalModelRole("default", id(o3));

@@ -1142,6 +1142,52 @@ describe("SelectorController model batch assignments", () => {
 		expect(session.setConfiguredModelChain).not.toHaveBeenCalled();
 	});
 
+	test("resumed session-only profile default edit synchronizes the configured fallback chain", async () => {
+		const { ctx, settings, session } = createControllerContext();
+		const nextModel = model("provider-a", "next");
+		session.modelRegistry.getAvailable = () => [selectedModel, nextModel];
+		session.modelRegistry.getAll = () => [selectedModel, nextModel];
+		const profile: ModelProfileDefinition = {
+			name: "profile-a",
+			displayName: "Profile Alpha",
+			requiredProviders: ["provider-a"],
+			modelMapping: { default: "provider-a/original-default:medium" },
+			source: "user",
+		};
+		(session.modelRegistry as unknown as { getModelProfile: () => ModelProfileDefinition }).getModelProfile = () =>
+			profile;
+		(
+			session.modelRegistry as unknown as { getModelProfiles: () => Map<string, ModelProfileDefinition> }
+		).getModelProfiles = () => new Map([[profile.name, profile]]);
+		session.setActiveModelProfile("profile-a");
+		const chainState = {
+			entries: ["provider-a/original-default:medium"],
+			origin: "profile-activation",
+			identity: "profile-a",
+			explicitHead: true,
+		};
+		session.getConfiguredModelChainState = () => chainState;
+		session.getConfiguredModelChain = () => chainState.entries;
+		const selector = await openReadySelector(ctx);
+		selector.handleInput("f");
+		await settleSelectorInput();
+		for (const char of "next") selector.handleInput(char);
+		selector.handleInput("\n");
+		await settleSelectorInput();
+		await settleSelectorInput();
+		expect(session.setConfiguredModelChain).toHaveBeenCalledWith(
+			"default",
+			["provider-a/original-default:medium", "provider-a/next"],
+			"profile-activation",
+			"profile-a",
+			true,
+		);
+		expect(settings.getGlobal("modelRoles")?.default).toEqual([
+			"provider-a/original-default:medium",
+			"provider-a/next",
+		]);
+	});
+
 	test("editing global default preserves a project-owned session default chain", async () => {
 		const dir = TempDir.createSync("@model-default-project-chain-");
 		try {
