@@ -299,6 +299,10 @@ console.log(session.sessionFile); // absolute .jsonl path
 - Supports resume/open/list/fork workflows.
 - `session.sessionFile` is defined.
 
+For a read-only preview, `readEmbeddedTranscriptHistory(file, { entryId, whenTail })` returns the messages, displayed leaf, transcript ID and newest entry without opening a writer or updating the file. Save `whenTail` alongside the selection: if another surface appends, the preview follows the new tail. An unknown selection also falls back to the tail. Without `whenTail`, a strict ancestor of the tail follows newer entries; `isEmbeddedAncestor` exposes this check.
+
+`readEmbeddedTranscriptTail(session)` checks the committed tail without moving the open session's cursor. An unavailable transcript or mismatched session identity yields `undefined`, not an empty conversation.
+
 ### In-memory
 
 ```ts
