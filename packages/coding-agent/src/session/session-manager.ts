@@ -3834,18 +3834,33 @@ function projectSessionContext(
 			),
 		);
 
-		// A prefix-complete signed native block replaces the summarized prefix exactly,
-		// so the unchanged retained suffix keeps valid thinking; other summaries keep the mark.
-		const preserveKeptThinking =
-			providerPayload?.type === "anthropicCompaction" &&
-			getPreservedAnthropicNativeCompactionData(compaction.preserveData)?.prefixComplete === true;
-		const isDurableThinkingPrefix = (entry: SessionEntry): boolean =>
-			entry.type === "message" && entry.thinkingPrefixProvenance === "durable-v1";
-
 		// Find compaction index in path
 		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
 		const audit = compactedAudit(path, compactionIdx);
 		let retainedAudit = false;
+		if (!remoteReplacementHistory && audit) {
+			let foundFirstKept = false;
+			for (let i = 0; i < compactionIdx; i++) {
+				const entry = path[i];
+				if (entry.id === compaction.firstKeptEntryId) foundFirstKept = true;
+				if (foundFirstKept && entry.id === audit.entryId && entry.type === "custom_message") {
+					retainedAudit = true;
+					break;
+				}
+			}
+		}
+		const insertsRecoveredAudit = audit !== undefined && !retainedAudit;
+
+		// A prefix-complete signed native block replaces the summarized prefix exactly,
+		// so the unchanged retained suffix keeps valid thinking; other summaries keep the mark.
+		// An audit message inserted immediately after the summary precedes that suffix, so
+		// signatures kept across it would bind to a different prefix.
+		const preserveKeptThinking =
+			providerPayload?.type === "anthropicCompaction" &&
+			getPreservedAnthropicNativeCompactionData(compaction.preserveData)?.prefixComplete === true &&
+			!insertsRecoveredAudit;
+		const isDurableThinkingPrefix = (entry: SessionEntry): boolean =>
+			entry.type === "message" && entry.thinkingPrefixProvenance === "durable-v1";
 
 		if (!remoteReplacementHistory) {
 			// Emit kept messages (before compaction, starting from firstKeptEntryId)
@@ -3856,7 +3871,6 @@ function projectSessionContext(
 					foundFirstKept = true;
 				}
 				if (foundFirstKept) {
-					if (entry.id === audit?.entryId && entry.type === "custom_message") retainedAudit = true;
 					appendMessage(entry, true, preserveKeptThinking && isDurableThinkingPrefix(entry));
 				}
 			}
@@ -3880,13 +3894,10 @@ function projectSessionContext(
 
 		// Emit messages after compaction
 		const replaysSignedCompactionBlock = providerPayload?.type === "anthropicCompaction";
+		const preserveAfterCompaction = replaysSignedCompactionBlock && !insertsRecoveredAudit;
 		for (let i = compactionIdx + 1; i < path.length; i++) {
 			const entry = path[i];
-			appendMessage(
-				entry,
-				replaysSignedCompactionBlock,
-				replaysSignedCompactionBlock && isDurableThinkingPrefix(entry),
-			);
+			appendMessage(entry, replaysSignedCompactionBlock, preserveAfterCompaction && isDurableThinkingPrefix(entry));
 		}
 	} else {
 		// No compaction - emit all messages, handle branch summaries and custom messages

@@ -2735,8 +2735,9 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				// Managed-mode CPA steering (issue #4338): a previous managed attempt of
 				// this exact turn recorded a corrective tool-name message. Apply it only
 				// while the turn is unchanged; a different user prompt expires it so a
-				// stale correction never leaks into a later turn.
-				const cpaSteering = providerSessionState?.cpaToolAliasSteering;
+				// stale correction never leaks into a later turn. A compaction request
+				// must never carry transient corrective text into the stored summary.
+				const cpaSteering = options?.compaction ? undefined : providerSessionState?.cpaToolAliasSteering;
 				if (cpaSteering) {
 					if (cpaSteering.turnFingerprint === cpaTurnFingerprint(context.messages)) {
 						appendCpaSteeringToMessages(nextParams, cpaSteering.message);
@@ -3383,7 +3384,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					// Release a recorded CPA steering once any stream completes: a
 					// successful stream consumed it, and a failed one ends the turn (a
 					// later turn's different user prompt would expire it anyway).
-					if (providerSessionState?.cpaToolAliasSteering) {
+					if (!options?.compaction && providerSessionState?.cpaToolAliasSteering) {
 						providerSessionState.cpaToolAliasSteering = undefined;
 					}
 					break;
@@ -3723,7 +3724,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					// recurrence. The narrow CPA phrase is the route gate, so native
 					// Anthropic and non-CPA proxies are untouched.
 					const cpaAliasFailure = parseCpaToolAliasRestoreFailure(streamFailure);
-					if (cpaAliasFailure && firstTokenTime === undefined) {
+					if (cpaAliasFailure && firstTokenTime === undefined && !options?.compaction) {
 						if (options?.fallbackManaged || options?.disableProviderRetries) {
 							// The managed fallback controller owns retries: never retry
 							// inside the attempt it handed us. Record the corrective
@@ -4579,7 +4580,7 @@ function assertAnthropicCompactionRetainsPersistedConversation(
 }
 
 const RECORDED_USER_LANGUAGE_LINE = /^[ \t]*(?:[-*][ \t]+)?[*_]*User[ \t]+language[*_]*:[*_]*[ \t]*(.+?)[ \t]*$/i;
-const RECORDED_USER_LANGUAGE_PLACEHOLDER = /^(?:not\s+shown\s+here|none|unknown|n\/a)[\s.!]*$/i;
+const RECORDED_USER_LANGUAGE_PLACEHOLDER = /^[\s"'`“”‘’*_]*(?:not\s+shown\s+here|none|unknown|n\/a)[\s"'`“”‘’*_.!]*$/i;
 const SUMMARY_HEADING = /^[ \t]{0,3}(#{1,6})[ \t]+(.*)$/;
 const MARKDOWN_FENCE = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/;
 const CANONICAL_CONSTRAINTS_HEADING = /^Constraints[ \t]+&[ \t]+Preferences$/i;
@@ -4670,6 +4671,27 @@ function hasReplayableSignedThinking(message: Message): boolean {
 			(block.type === "thinking" && !!block.thinkingSignature?.trim()) ||
 			(block.type === "redactedThinking" && block.data.trim().length > 0),
 	);
+}
+
+/**
+ * Historical end of the messages retained at compaction time. Replay metadata
+ * derived from the summary must stay at this fixed boundary as the conversation
+ * grows; recomputing it from whichever signed thinking currently follows would
+ * move it out of the prefix an earlier reply was signed over.
+ */
+function replayContextBoundaryIndex(messages: readonly Message[]): number {
+	const summaryTimestamp = messages[0]?.timestamp;
+	let boundary = 1;
+	if (typeof summaryTimestamp === "number" && Number.isFinite(summaryTimestamp)) {
+		for (let i = 1; i < messages.length; i++) {
+			const timestamp = messages[i]?.timestamp;
+			if (typeof timestamp === "number" && timestamp < summaryTimestamp) boundary = i + 1;
+		}
+	}
+	if (boundary === 1 && messages[1] && hasReplayableSignedThinking(messages[1])) {
+		boundary = 2;
+	}
+	return boundary;
 }
 
 function messageText(message: Message | undefined): string {
@@ -5141,7 +5163,8 @@ export function convertAnthropicMessages(
 			options?.repairAllAssistantThinking === true || (hasNativeCompactionSummary && compactionBlock === undefined),
 		dropPrefixInvalidatedThinking: !isNonSigningAnthropicEndpoint(model),
 	});
-	let deferredReplayContext: Array<{ type: "text"; text: string }> | undefined;
+	let replayContext: Array<{ type: "text"; text: string }> | undefined;
+	let replayContextBoundary = -1;
 	if (compactionBlock) {
 		params.push({
 			role: "assistant",
@@ -5152,26 +5175,24 @@ export function convertAnthropicMessages(
 		// the readable summary afterwards must still reach the model on later requests
 		// instead of being hidden with the skipped summary message.
 		const summaryText = messageText(transformedMessages[0]);
-		const replayContext: Array<{ type: "text"; text: string }> = [];
+		const contextBlocks: Array<{ type: "text"; text: string }> = [];
 		const recordedFileOperations = findRecordedFileOperationTags(summaryText);
-		if (recordedFileOperations) replayContext.push({ type: "text", text: recordedFileOperations });
+		if (recordedFileOperations) contextBlocks.push({ type: "text", text: recordedFileOperations });
 		const recordedLanguage = findRecordedUserLanguageLine(summaryText);
 		if (recordedLanguage && !findRecordedUserLanguageLine(compactionBlock.content)) {
-			replayContext.push({ type: "text", text: recordedLanguage });
+			contextBlocks.push({ type: "text", text: recordedLanguage });
 		}
-		if (replayContext.length > 0) {
-			// A synthetic user message between the signed block and retained signed thinking
-			// changes the prefix those signatures bind to. Keep the suffix sequence intact and
-			// deliver the context after it instead.
-			if (transformedMessages.slice(1).some(hasReplayableSignedThinking)) {
-				deferredReplayContext = replayContext;
-			} else {
-				params.push({ role: "user", content: replayContext });
-			}
+		if (contextBlocks.length > 0) {
+			replayContext = contextBlocks;
+			replayContextBoundary = replayContextBoundaryIndex(transformedMessages);
 		}
 	}
 
 	for (let i = 0; i < transformedMessages.length; i++) {
+		if (replayContext && i === replayContextBoundary) {
+			params.push({ role: "user", content: replayContext });
+			replayContext = undefined;
+		}
 		const msg = transformedMessages[i];
 		if (compactionBlock && i === 0) continue;
 
@@ -5299,8 +5320,8 @@ export function convertAnthropicMessages(
 		}
 	}
 
-	if (deferredReplayContext) {
-		params.push({ role: "user", content: deferredReplayContext });
+	if (replayContext) {
+		params.push({ role: "user", content: replayContext });
 	}
 
 	// Final send-time invariant (issue #4416): collapse any run of adjacent

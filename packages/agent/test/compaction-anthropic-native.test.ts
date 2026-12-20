@@ -1235,6 +1235,15 @@ describe("Anthropic native compaction fallback", () => {
 			compact(preparation(), OPUS, "k", undefined, controller.signal, { systemPrompt: SYSTEM_PROMPT }),
 		).rejects.toThrow("aborted");
 	});
+
+	it("preserves cancellation as an AbortError when the provider resolves with aborted", async () => {
+		const calls = spyCompleteSimple(() => assistant([], { stopReason: "aborted" }));
+
+		await expect(
+			compact(preparation(), OPUS, "k", undefined, undefined, { systemPrompt: SYSTEM_PROMPT, tools: TOOLS }),
+		).rejects.toMatchObject({ name: "AbortError" });
+		expect(calls).toHaveLength(1);
+	});
 });
 
 describe("Anthropic native compaction routing", () => {

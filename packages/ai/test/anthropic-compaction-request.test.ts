@@ -1049,7 +1049,93 @@ describe("Anthropic signed compaction block preservation", () => {
 		expect(JSON.stringify(messages[1])).toContain('"signature":"sig-retained"');
 		expect(JSON.stringify(messages[1])).not.toContain("read-files");
 		const replayContextIndex = messages.findIndex(message => JSON.stringify(message).includes("<read-files>"));
-		expect(replayContextIndex).toBeGreaterThan(2);
+		expect(replayContextIndex).toBe(2);
+	});
+
+	it("keeps replay context at the same historical boundary as the conversation grows", async () => {
+		const providerPayload: AnthropicCompactionPayload = {
+			type: "anthropicCompaction",
+			provider: "anthropic",
+			block: { type: "compaction", content: "Signed summary.", signature: "sig-compaction" },
+		};
+		const summaryMessage: Message = {
+			role: "user",
+			content: [
+				{
+					type: "text",
+					text: "<summary>## Goal\nEarlier work.\n\n<read-files>\nnotes.txt\n</read-files></summary>",
+				},
+			],
+			providerPayload,
+			timestamp: 3,
+		};
+		const first = capturingFetch(() => textResponse("Next answer."));
+		await streamAnthropic(
+			firstPartyModel,
+			{ ...context, messages: [summaryMessage, { role: "user", content: "Next turn.", timestamp: 4 }] },
+			{ apiKey: "test-key", fetch: first.fetch },
+		).result();
+		const firstMessages = first.calls[0].body.messages as Array<{ role?: string; content?: unknown }>;
+		expect(firstMessages.findIndex(message => JSON.stringify(message).includes("<read-files>"))).toBe(1);
+
+		const signedReply: Message = {
+			...assistantTurn,
+			content: [
+				{ type: "thinking", thinking: "new reasoning", thinkingSignature: "sig-new" },
+				{ type: "text", text: "Answer." },
+			],
+			stopReason: "stop",
+			timestamp: 5,
+		};
+		const second = capturingFetch(() => textResponse("Another answer."));
+		await streamAnthropic(
+			firstPartyModel,
+			{
+				...context,
+				messages: [
+					summaryMessage,
+					{ role: "user", content: "Next turn.", timestamp: 4 },
+					signedReply,
+					{ role: "user", content: "More.", timestamp: 6 },
+				],
+			},
+			{ apiKey: "test-key", fetch: second.fetch },
+		).result();
+		const secondMessages = second.calls[0].body.messages as Array<{ role?: string; content?: unknown }>;
+		expect(secondMessages.findIndex(message => JSON.stringify(message).includes("<read-files>"))).toBe(1);
+	});
+
+	it("treats a decorated language placeholder in the signed block as absent", async () => {
+		const { fetch, calls } = capturingFetch(() => textResponse("Next answer."));
+		const providerPayload: AnthropicCompactionPayload = {
+			type: "anthropicCompaction",
+			provider: "anthropic",
+			block: {
+				type: "compaction",
+				content: "## Constraints & Preferences\n- User language: **not shown here**",
+				signature: "sig-compaction",
+			},
+		};
+		const summaryMessage: Message = {
+			role: "user",
+			content: [
+				{
+					type: "text",
+					text: "<summary>## Goal\nEarlier work.\n\n## Constraints & Preferences\n- User language: Korean</summary>",
+				},
+			],
+			providerPayload,
+			timestamp: 3,
+		};
+
+		await streamAnthropic(
+			firstPartyModel,
+			{ ...context, messages: [summaryMessage, { role: "user", content: "Next turn.", timestamp: 4 }] },
+			{ apiKey: "test-key", fetch },
+		).result();
+
+		const messages = calls[0].body.messages as Array<{ role?: string; content?: unknown }>;
+		expect(JSON.stringify(messages.slice(1))).toContain("- User language: Korean");
 	});
 
 	it("replays a signed block only on the Foundry endpoint that issued it", async () => {

@@ -144,6 +144,11 @@ export async function requestAnthropicNativeCompaction(
 		}
 		throw err;
 	}
+	if (response.stopReason === "aborted") {
+		const abortError = new Error("Anthropic native compaction aborted");
+		abortError.name = "AbortError";
+		throw abortError;
+	}
 	if (response.stopReason !== "stop") {
 		if (response.stopReason === "error" && rejectedThinkingSignature(response.errorStatus, response.errorMessage)) {
 			throw new Error(`${REJECTED_THINKING_SIGNATURE_REASON}: ${response.errorMessage}`);
