@@ -268,7 +268,7 @@ test("turn_not_active steer rejection releases the retry identity and preserves 
 	expect(f.view()).toContain("Steer queued");
 });
 
-	test("confirmed busy rejection releases prompt identity so an edited draft can be sent", async () => {
+test("confirmed busy rejection releases prompt identity so an edited draft can be sent", async () => {
 	const f = await fixture();
 	const child = f.children.get("alpha")!;
 	child.result = async () => ({ status: "terminal_ok" });
@@ -302,8 +302,7 @@ test("model_not_selected rejection releases prompt identity so an edited draft c
 	const calls: { text: string; ref: string }[] = [];
 	child.prompt = async (text, clientRef) => {
 		calls.push({ text, ref: clientRef });
-		if (calls.length === 1)
-			throw Object.assign(new Error("No model selected."), { code: "model_not_selected" });
+		if (calls.length === 1) throw Object.assign(new Error("No model selected."), { code: "model_not_selected" });
 		return { clientRef, commandId: "command", turnId: "turn" };
 	};
 	f.keys("i", "retain", "\r");
