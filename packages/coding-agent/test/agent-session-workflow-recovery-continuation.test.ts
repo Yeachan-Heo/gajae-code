@@ -367,7 +367,7 @@ describe("AgentSession workflow recovery continuation (#4560)", () => {
 		const criticArtifact = "## Verdict\n**OKAY**\n";
 		const criticPath = path.join(runDir, "stage-02-critic.md");
 		await Bun.write(criticPath, criticArtifact);
-		const architectArtifact = "## Architectural Status\n**CLEAR**\n";
+		const architectArtifact = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n";
 		await Bun.write(path.join(runDir, "stage-02-architect.md"), architectArtifact);
 		fs.appendFileSync(
 			path.join(runDir, "index.jsonl"),
@@ -408,7 +408,7 @@ describe("AgentSession workflow recovery continuation (#4560)", () => {
 		const criticArtifact = "## Verdict\n**OKAY**\n";
 		const criticPath = path.join(runDir, "stage-02-critic.md");
 		await Bun.write(criticPath, criticArtifact);
-		const architectArtifact = "## Architectural Status\n**CLEAR**\n";
+		const architectArtifact = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n";
 		const architectPath = path.join(runDir, "stage-02-architect.md");
 		await Bun.write(architectPath, architectArtifact);
 		fs.appendFileSync(

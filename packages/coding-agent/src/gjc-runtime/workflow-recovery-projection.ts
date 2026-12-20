@@ -522,7 +522,9 @@ async function orphanArchitectRecovery(
 ): Promise<WorkflowRecoveryProjection["nextAction"] | undefined> {
 	const validStageN = (value: unknown): value is number =>
 		typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 999;
-	if (!validStageN(plannerReceipt.stageN) || !validStageN(criticStageN) || criticStageN < plannerReceipt.stageN) {
+	const plannerStageN = plannerReceipt.stageN;
+	const criticPassStageN = criticStageN;
+	if (!validStageN(plannerStageN) || !validStageN(criticPassStageN) || criticPassStageN < plannerStageN) {
 		return undefined;
 	}
 	let names: string[];
@@ -538,8 +540,8 @@ async function orphanArchitectRecovery(
 		return (
 			validStageN(stageN) &&
 			name === `stage-${String(stageN).padStart(2, "0")}-architect.md` &&
-			stageN >= plannerReceipt.stageN &&
-			stageN <= criticStageN &&
+			stageN >= plannerStageN &&
+			stageN <= criticPassStageN &&
 			!rows.some(row => row.stage === "architect" && row.stage_n === stageN)
 		);
 	});
@@ -558,8 +560,8 @@ async function orphanArchitectRecovery(
 			.render(orphanArchitectReviewRecoveryPrompt, {
 				plannerPath: plannerReceipt.path,
 				plannerSha256: plannerReceipt.sha256,
-				plannerStageN: plannerReceipt.stageN,
-				distinctPlannerStageN: plannerReceipt.stageN !== stageN,
+				plannerStageN,
+				distinctPlannerStageN: plannerStageN !== stageN,
 				artifactPath,
 				sha256: artifact.sha256,
 				runId: input.runId,
