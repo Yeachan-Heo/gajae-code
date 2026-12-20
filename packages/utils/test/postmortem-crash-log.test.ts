@@ -1145,6 +1145,29 @@ after=keep`;
 		}
 	});
 
+	it("redacts closed multiline quoted credentials across unindented continuations and suffixes", async () => {
+		const cases = [
+			{
+				input: 'password: "first-opaque\nsecond-opaque\nthird-opaque"',
+				expected: 'password: "«redacted»\n«redacted»\n«redacted»"',
+				secrets: ["first-opaque", "second-opaque", "third-opaque"],
+			},
+			{
+				input: 'status: failed\npassword="suffix-opaque\n  continuation-opaque"tail',
+				expected: 'status: failed\npassword="«redacted»\n«redacted»"tail',
+				secrets: ["suffix-opaque", "continuation-opaque"],
+			},
+		];
+		for (const entry of cases) {
+			expect(redactCrashSecrets(entry.input)).toBe(entry.expected);
+			expect(redactCrashSecretsPreservingLines(entry.input)).toBe(entry.expected);
+			const target = tempCrashLog();
+			recordFatalCrash("Uncaught Exception", new Error(entry.input), { path: target });
+			const contents = await Bun.file(target).text();
+			for (const secret of entry.secrets) expect(contents).not.toContain(secret);
+		}
+	});
+
 	it("preserves credential lookalikes outside the supported token boundaries", () => {
 		const target = tempCrashLog();
 		const lookalikes = [

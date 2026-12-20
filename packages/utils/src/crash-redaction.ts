@@ -371,7 +371,12 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 	) {
 		redacted = redactYamlBlockScalars(redacted, rules);
 	}
-	if (rules !== V1_CREDENTIAL_REDACTION_RULES && hasCredentialKeyWord && hasColon && redacted.includes("\n")) {
+	if (
+		rules !== V1_CREDENTIAL_REDACTION_RULES &&
+		hasCredentialKeyWord &&
+		hasKeyValueSeparator &&
+		redacted.includes("\n")
+	) {
 		redacted = redactFoldedHeaders(redactMultilineQuotedCredentials(redacted, rules), rules);
 	}
 	if (redacted.length >= 14 && AUTH_SCHEME_CANDIDATE_PATTERN.test(redacted)) {
@@ -580,27 +585,19 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 		if (/\s/.test(next) || ",;)}:.]".includes(next)) return true;
 		return next === ">" || (next === "/" && text[index + 1] === ">");
 	};
-	const hasIndentedContinuation = (start: number, end: number): boolean => {
-		let lineStart = text.indexOf("\n", start);
-		if (lineStart < 0 || lineStart >= end) return false;
-		lineStart += 1;
-		let sawIndentedContinuation = false;
-		while (lineStart <= end) {
-			const newline = text.indexOf("\n", lineStart);
-			const closesOnLine = newline < 0 || newline > end;
-			const lineEnd = closesOnLine ? end : newline;
-			let contentEnd = lineEnd;
-			if (contentEnd > lineStart && text[contentEnd - 1] === "\r") contentEnd -= 1;
-			const hasContent = contentEnd > lineStart;
-			if (hasContent) {
-				const indented = text[lineStart] === " " || text[lineStart] === "\t";
-				if (indented) sawIndentedContinuation = true;
-				else if (!closesOnLine || !sawIndentedContinuation) return false;
+	const hasDiagnosticQuoteSuffix = (end: number, quote: string): boolean => {
+		// A non-boundary quote followed by an adjacent token containing the same quote is
+		// part of a diagnostic literal (`stack "frame"`), not the end of a multiline credential.
+		for (let index = end + 1; index < text.length; index += 1) {
+			const character = text[index];
+			if (character === "\\") {
+				index += 1;
+				continue;
 			}
-			if (closesOnLine) break;
-			lineStart = newline + 1;
+			if (character === quote) return true;
+			if (/\s/.test(character) || ",;)}:.".includes(character)) return false;
 		}
-		return true;
+		return false;
 	};
 	for (const prefix of [rules.assignmentPrefix, rules.camelAssignmentPrefix]) {
 		const pattern = new RegExp(`${prefix}(["'\x60])`, prefix === rules.assignmentPrefix ? "gi" : "g");
@@ -622,10 +619,9 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 			if (
 				!closed ||
 				!value.includes("\n") ||
-				!hasIndentedContinuation(start, end) ||
-				!isBoundaryAfterClosingQuote(end + 1)
+				(!isBoundaryAfterClosingQuote(end + 1) && hasDiagnosticQuoteSuffix(end, quote))
 			) {
-				// Not a closed, indented multiline scalar: leave it to the line-bounded rules.
+				// Not a closed multiline scalar: leave it to the line-bounded rules.
 				pattern.lastIndex = start;
 				continue;
 			}
