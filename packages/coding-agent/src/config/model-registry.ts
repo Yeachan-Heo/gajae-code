@@ -92,7 +92,11 @@ import type { ActiveSearchModelContext, WebSearchMode } from "../web/search/type
 import { type BillingPath, deriveBillingPath } from "./billing-path";
 import { absoluteConfigPath, ConfigError, ConfigFile, type LoadResult } from "./config-file";
 import { FileLockAcquireError, isPersistentLockFailure, withFileLock } from "./file-lock";
-import { admitsDiscoveredEndpointTypes, fetchOpenAIModelsDiscovery } from "./internal/openai-models-discovery";
+import {
+	admitsDiscoveredEndpointTypes,
+	advertisedEndpointTypesRequireAnthropic,
+	fetchOpenAIModelsDiscovery,
+} from "./internal/openai-models-discovery";
 import { isAuthenticated, kNoAuth } from "./model-auth";
 import { type ConfiguredModelBindings, ModelBindingsApplier } from "./model-bindings-applier";
 import { ModelDiscoveryManager, type ProviderDiscoveryState } from "./model-discovery-manager";
@@ -691,10 +695,11 @@ function resolveModelApiOverrideFromDiscovery(
 	providerApi: Api,
 	discovery: ProviderDiscovery,
 	modelId: string,
-	entry?: { id?: unknown; owned_by?: unknown },
+	entry?: { id?: unknown; owned_by?: unknown; supported_endpoint_types?: unknown },
 	allowModelIdDetection = true,
 ): Api | undefined {
-	// Explicit per-prefix routing always wins over model-id detection.
+	// Explicit per-prefix routing always wins over model-id detection, except
+	// when the catalog advertises only Anthropic endpoints for the row.
 	const normalizedModelId = modelId.toLowerCase();
 	let matchedPrefixLength = -1;
 	let prefixApi: Api | undefined;
@@ -705,7 +710,12 @@ function resolveModelApiOverrideFromDiscovery(
 			matchedPrefixLength = normalizedPrefix.length;
 		}
 	}
-	if (prefixApi !== undefined) return prefixApi;
+	if (prefixApi !== undefined) {
+		if (prefixApi === "openai-completions" && entry !== undefined && advertisedEndpointTypesRequireAnthropic(entry)) {
+			return "anthropic-messages";
+		}
+		return prefixApi;
+	}
 	// Kunavo serves every admitted row on the same transport, even when owned_by is anthropic.
 	if (discovery.catalogFormat === "kunavo") return providerApi;
 
@@ -729,7 +739,7 @@ function resolveModelApiFromDiscovery(
 	providerApi: Api,
 	discovery: ProviderDiscovery,
 	modelId: string,
-	entry?: { id?: unknown; owned_by?: unknown },
+	entry?: { id?: unknown; owned_by?: unknown; supported_endpoint_types?: unknown },
 ): Api {
 	return resolveModelApiOverrideFromDiscovery(providerApi, discovery, modelId, entry) ?? providerApi;
 }
@@ -7190,7 +7200,7 @@ export class ModelRegistry {
 	#resolveDiscoveredModelApi(
 		providerConfig: DiscoveryProviderConfig,
 		modelId: string,
-		entry?: { id?: unknown; owned_by?: unknown },
+		entry?: { id?: unknown; owned_by?: unknown; supported_endpoint_types?: unknown },
 	): Api {
 		return resolveModelApiFromDiscovery(providerConfig.api, providerConfig.discovery, modelId, entry);
 	}

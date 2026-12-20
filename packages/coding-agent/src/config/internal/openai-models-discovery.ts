@@ -3,18 +3,23 @@ import { fetchDiscovery } from "@gajae-code/ai/utils/loopback-transport";
 const DISCOVERY_REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
 const MAX_DISCOVERY_REDIRECTS = 10;
 
-const CHAT_COMPATIBLE_ENDPOINT_TYPES: ReadonlySet<string> = new Set([
+const OPENAI_COMPATIBLE_ENDPOINT_TYPES: ReadonlySet<string> = new Set([
 	"openai",
 	"chat",
 	"chat-completions",
 	"openai-completions",
 	"openai-response",
 	"openai-responses",
+]);
+
+const ANTHROPIC_COMPATIBLE_ENDPOINT_TYPES: ReadonlySet<string> = new Set(["anthropic", "anthropic-messages"]);
+
+const CHAT_COMPATIBLE_ENDPOINT_TYPES: ReadonlySet<string> = new Set([
+	...OPENAI_COMPATIBLE_ENDPOINT_TYPES,
 	// Anthropic Messages is a chat route too: mixed gateways can advertise a
 	// route-specific Claude row with only the Anthropic endpoint enabled, and
 	// discovery routing resolves that row to anthropic-messages downstream.
-	"anthropic",
-	"anthropic-messages",
+	...ANTHROPIC_COMPATIBLE_ENDPOINT_TYPES,
 ]);
 
 function cancelDiscoveryResponseBody(response: Response): void {
@@ -32,10 +37,31 @@ function cancelDiscoveryResponseBody(response: Response): void {
  * excluding media, rerank, and embedding-only rows.
  */
 export function admitsDiscoveredEndpointTypes(item: Record<string, unknown>): boolean {
+	const types = advertisedEndpointTypes(item);
+	if (types === undefined) return true;
+	return types.some(entry => CHAT_COMPATIBLE_ENDPOINT_TYPES.has(entry));
+}
+
+function advertisedEndpointTypes(item: { supported_endpoint_types?: unknown }): string[] | undefined {
 	const raw = item.supported_endpoint_types;
-	if (!Array.isArray(raw) || raw.length === 0) return true;
-	return raw.some(
-		entry => typeof entry === "string" && CHAT_COMPATIBLE_ENDPOINT_TYPES.has(entry.trim().toLowerCase()),
+	if (!Array.isArray(raw) || raw.length === 0) return undefined;
+	return raw
+		.filter((entry): entry is string => typeof entry === "string")
+		.map(entry => entry.trim().toLowerCase())
+		.filter(Boolean);
+}
+
+/**
+ * True when a catalog row advertises only Anthropic chat endpoints and no
+ * OpenAI-compatible chat endpoint, so routing it through OpenAI Completions
+ * would contradict the advertised capability list.
+ */
+export function advertisedEndpointTypesRequireAnthropic(item: { supported_endpoint_types?: unknown }): boolean {
+	const types = advertisedEndpointTypes(item);
+	if (types === undefined || types.length === 0) return false;
+	return (
+		!types.some(entry => OPENAI_COMPATIBLE_ENDPOINT_TYPES.has(entry)) &&
+		types.some(entry => ANTHROPIC_COMPATIBLE_ENDPOINT_TYPES.has(entry))
 	);
 }
 

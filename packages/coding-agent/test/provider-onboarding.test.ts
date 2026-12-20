@@ -1447,6 +1447,12 @@ describe("provider onboarding setup core", () => {
 				owned_by: "anthropic",
 				supported_endpoint_types: ["OPENAI-COMPLETIONS"],
 			},
+			{
+				id: "claude-haiku-4-5",
+				object: "model",
+				owned_by: "anthropic",
+				supported_endpoint_types: ["anthropic"],
+			},
 			{ id: "deepseek-v3.2", object: "model", owned_by: "deepseek", supported_endpoint_types: [] },
 			{ id: "qwen3-coder", object: "model", owned_by: "alibaba" },
 			{ id: "sora-2", object: "model", owned_by: "openai", supported_endpoint_types: ["openai-video"] },
@@ -1491,6 +1497,7 @@ describe("provider onboarding setup core", () => {
 			expect(seenDiscoveryRedirects[0]).toBe("manual");
 			expect(discoveredIds()).toEqual([
 				"anthropic/claude-opus-4-6",
+				"claude-haiku-4-5",
 				"claude-sonnet-4-6",
 				"deepseek-v3.2",
 				"gpt-5.4",
@@ -1505,6 +1512,7 @@ describe("provider onboarding setup core", () => {
 				maxTokens: 64000,
 			});
 			expect(claudeNamespaced?.api).toBe("openai-completions");
+			expect(registry.find(providerId, "claude-haiku-4-5")?.api).toBe("anthropic-messages");
 			expect(registry.find(providerId, "sora-2")).toBeUndefined();
 			expect(registry.find(providerId, "mj-v6.1")).toBeUndefined();
 			expect(registry.find(providerId, "text-embedding-3-large")).toBeUndefined();
