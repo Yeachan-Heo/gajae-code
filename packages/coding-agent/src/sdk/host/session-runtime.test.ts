@@ -12469,10 +12469,12 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 				sessionId: transport.sessionId,
 			});
 			let executionBlocked: { resolve: () => void } | undefined;
+			const preflightAccepted = Promise.withResolvers<void>();
 			const harness = await invocationHarness("abort-after-preflight-accept", cwd, {
 				sendUserMessage: async (_content, options) => {
 					// Accept the preflight (triggering durable write), then block on execution
 					await options?.onPreflightAcceptCommit?.();
+					preflightAccepted.resolve();
 					await new Promise<void>(resolve => {
 						executionBlocked = { resolve };
 					});
@@ -12491,8 +12493,8 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 			});
 			// Start the prompt (this triggers sendUserMessage which accepts the preflight)
 			void harness.control("turn.prompt", { text: "original" });
-			// Give the preflight time to be accepted and row persisted
-			await Bun.sleep(50);
+			// Wait for the durable acceptance to commit before aborting.
+			await preflightAccepted.promise;
 			// Abort while the preflight is accepted but execution hasn't started.
 			// The fix ensures preflightsCancelledByAbort tracks actual cancellations
 			// (the boolean return value from cancelPreflight), so the row settles as
@@ -12541,10 +12543,12 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 				sessionId: transport.sessionId,
 			});
 			let agentStartEmitted = false;
+			const preflightAccepted = Promise.withResolvers<void>();
 			const harness = await invocationHarness("abort-after-agent-start", cwd, {
 				sendUserMessage: async (_content, options) => {
 					// Accept the preflight (triggering durable write)
 					await options?.onPreflightAcceptCommit?.();
+					preflightAccepted.resolve();
 					// Wait for agent_start to be emitted
 					await new Promise<void>(resolve => {
 						const checkInterval = setInterval(() => {
@@ -12570,8 +12574,8 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 			});
 			// Start the prompt (this triggers sendUserMessage which accepts the preflight)
 			void harness.control("turn.prompt", { text: "original" });
-			// Give the preflight time to be accepted
-			await Bun.sleep(50);
+			// Wait for the durable acceptance to commit before emitting agent_start.
+			await preflightAccepted.promise;
 			// Emit agent_start to simulate execution starting
 			agentStartEmitted = true;
 			await harness.emit("agent_start");
