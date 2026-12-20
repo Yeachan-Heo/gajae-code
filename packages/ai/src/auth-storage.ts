@@ -13,6 +13,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getAgentDbPath, logger } from "@gajae-code/utils";
+import { isBrokerRestrictedLocalInferenceCredential } from "./auth-broker/local-inference-credentials";
 import { credentialSecrets, exposesCredential } from "./credential-exposure";
 import { checkOpenCodexStatus } from "./providers/openai-opencodex-responses";
 import { getEnvApiKey } from "./stream";
@@ -586,6 +587,11 @@ export interface CredentialDispatchTicket {
 	release(): void;
 }
 
+export interface BindUnboundCredentialsToOriginOptions {
+	/** Skip rows the auth broker must never export (loopback or unbound local-inference keys). */
+	excludeBrokerRestrictedLocalInference?: boolean;
+}
+
 export interface AuthCredentialStore {
 	close(): void;
 	refreshSnapshot?(signal?: AbortSignal): Promise<unknown>;
@@ -646,7 +652,11 @@ export interface AuthCredentialStore {
 	 * updates are left untouched. Returns the number of rows bound. Absent on remote stores, which
 	 * use {@link bindUnboundCredentialsToOriginRemote}.
 	 */
-	bindUnboundCredentialsToOrigin?(provider: string, baseUrl: string): number;
+	bindUnboundCredentialsToOrigin?(
+		provider: string,
+		baseUrl: string,
+		options?: BindUnboundCredentialsToOriginOptions,
+	): number;
 	/**
 	 * Run `fn` synchronously holding the store's write lock (an immediate transaction that writes
 	 * nothing), so no credential write from any process commits while it runs; an exception from
@@ -4405,7 +4415,11 @@ export class AuthStorage {
 	 * concurrent additions, removals, and token updates are preserved. Returns the number of
 	 * credentials that gained a binding.
 	 */
-	async bindUnboundCredentialsToOrigin(provider: string, baseUrl: string): Promise<number> {
+	async bindUnboundCredentialsToOrigin(
+		provider: string,
+		baseUrl: string,
+		options?: BindUnboundCredentialsToOriginOptions,
+	): Promise<number> {
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		const remoteBind = this.#store.bindUnboundCredentialsToOriginRemote;
 		if (remoteBind) {
@@ -4420,7 +4434,7 @@ export class AuthStorage {
 		}
 		const bind = this.#store.bindUnboundCredentialsToOrigin;
 		if (!bind) throw new Error("This credential store cannot bind legacy credentials atomically.");
-		const changed = bind.call(this.#store, storageProvider, baseUrl);
+		const changed = bind.call(this.#store, storageProvider, baseUrl, options);
 		if (changed > 0) {
 			const latestRows = this.#store.listAuthCredentials(storageProvider);
 			this.#setStoredCredentials(
@@ -9883,14 +9897,21 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		return this.#db.transaction(fn).immediate();
 	}
 
-	bindUnboundCredentialsToOrigin(provider: string, baseUrl: string): number {
+	bindUnboundCredentialsToOrigin(
+		provider: string,
+		baseUrl: string,
+		options?: BindUnboundCredentialsToOriginOptions,
+	): number {
 		const origin = requireCredentialOrigin(baseUrl);
+		const excludeBrokerRestricted = options?.excludeBrokerRestrictedLocalInference === true;
 		const bind = this.#db.transaction((providerName: string, canonicalOrigin: string) => {
 			const rows = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
 			let changed = 0;
 			for (const row of rows) {
 				const credential = deserializeCredential(row);
 				if (!credential || credential.origin !== undefined) continue;
+				if (excludeBrokerRestricted && isBrokerRestrictedLocalInferenceCredential(providerName, credential))
+					continue;
 				const serialized = serializeCredential(providerName, { ...credential, origin: canonicalOrigin });
 				if (!serialized) continue;
 				this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, row.id);

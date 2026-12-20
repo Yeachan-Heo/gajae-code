@@ -867,7 +867,9 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					)
 						return json(400, { error: unboundLocalInferenceCredentialError(provider) });
 					try {
-						const bound = await opts.storage.bindUnboundCredentialsToOrigin(provider, baseUrl);
+						const bound = await opts.storage.bindUnboundCredentialsToOrigin(provider, baseUrl, {
+							excludeBrokerRestrictedLocalInference: true,
+						});
 						logger.info("auth-broker credential origins bound", {
 							provider,
 							bound,

@@ -149,6 +149,16 @@ describe("auth-broker wire surface", () => {
 		);
 	});
 
+	test("broker origin binding never binds host-local local-inference keys even to loopback origins", async () => {
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		for (const provider of ["vllm", "sglang"] as const) {
+			const credential = { type: "api_key" as const, key: `${provider}-legacy-unbound` };
+			await storage!.set(provider, credential);
+			expect(await client.bindCredentialsToOrigin(provider, "http://127.0.0.1:8000/v1")).toEqual({ bound: 0 });
+			expect(store!.listAuthCredentials(provider).map(row => row.credential)).toEqual([credential]);
+		}
+	});
+
 	test("credential import and upsert responses omit pre-existing legacy local-inference keys", async () => {
 		const client = new AuthBrokerClient({ url: handle!.url, token });
 		const legacyCases = [
