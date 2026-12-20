@@ -615,7 +615,7 @@ function findMultilineQuotedValueEnd(
 				let lineContinuation = false;
 				if (onOpeningLine) {
 					// Only inspect the backslash run immediately after the quote instead of
-					// rescanning to the line end, so every run is visited at most once.
+					// rescanning to the line end. The main scan may visit that run once more.
 					let suffixEnd = quoteIndex + 1;
 					while (text[suffixEnd] === "\\") suffixEnd++;
 					lineContinuation =
