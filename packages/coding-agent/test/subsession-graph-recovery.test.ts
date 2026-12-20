@@ -708,6 +708,7 @@ describe("durable subsession graph and recovery", () => {
 				],
 				onSelect: onSelect,
 				onAttach: sessionId => copiedAttach.push(`gjc attach ${sessionId}`),
+				attachAgentDir: "/tmp/gjc agent",
 			},
 		);
 		selector.handleInput("\t");
@@ -716,11 +717,13 @@ describe("durable subsession graph and recovery", () => {
 		expect(rendered).toContain("worktree task-graph (task-graph)");
 		expect(rendered).toContain("deleted-child");
 		expect(rendered).toContain("(1/2)");
-		expect(rendered).toContain("Attach from another terminal: gjc attach worktree-child  a:copy command");
+		expect(rendered).toContain(
+			"Attach from another terminal: gjc attach worktree-child --agent-dir '/tmp/gjc agent'  a:copy command",
+		);
 		selector.handleInput("a");
 		expect(copiedAttach).toEqual(["gjc attach worktree-child"]);
 		expect(Bun.stripANSI(selector.render(120).join("\n"))).toContain(
-			"Copied attach command: gjc attach worktree-child",
+			"Copied attach command: gjc attach worktree-child --agent-dir '/tmp/gjc agent'",
 		);
 		selector.handleInput("\n");
 		expect(selected).toEqual(["worktree-child"]);

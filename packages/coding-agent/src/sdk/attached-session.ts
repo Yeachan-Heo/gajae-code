@@ -77,6 +77,13 @@ export interface AttachedPermissionInteraction {
 	readonly expiresAt?: string;
 }
 
+export interface AttachedPermissionActionDetails {
+	readonly available: boolean;
+	readonly toolName: string;
+	readonly title?: string;
+	readonly inputLines: readonly string[];
+}
+
 export interface AttachedGateChoice {
 	readonly label: string;
 	readonly description?: string;
@@ -293,6 +300,68 @@ function parsePermissionInteraction(item: Record<string, unknown>): AttachedPerm
 	};
 }
 
+function permissionContentText(content: unknown): string {
+	if (!Array.isArray(content)) return "";
+	const texts: string[] = [];
+	for (const entry of content) {
+		if (!isRecord(entry)) continue;
+		const direct = stringField(entry, "text");
+		if (direct) {
+			texts.push(direct);
+			continue;
+		}
+		const nested = isRecord(entry.content) ? stringField(entry.content, "text") : undefined;
+		if (nested) texts.push(nested);
+	}
+	return texts.join("\n");
+}
+
+function permissionInputLines(rawInput: unknown): string[] {
+	if (rawInput === undefined || rawInput === null) return [];
+	if (typeof rawInput === "string") return rawInput.length === 0 ? [] : rawInput.split(/\r\n|\r|\n/u);
+	if (isRecord(rawInput)) {
+		const keys = Object.keys(rawInput);
+		if (keys.length === 0) return [];
+		if (
+			keys.length === 1 &&
+			keys[0] === "command" &&
+			typeof rawInput.command === "string" &&
+			rawInput.command.length > 0
+		) {
+			return rawInput.command.split(/\r\n|\r|\n/u).map((line, index) => (index === 0 ? `$ ${line}` : line));
+		}
+	}
+	try {
+		const encoded = JSON.stringify(rawInput, null, 2);
+		return typeof encoded === "string" && encoded.length > 0 ? encoded.split(/\r?\n/u) : [];
+	} catch {
+		return [String(rawInput)];
+	}
+}
+
+export function attachedPermissionActionDetails(
+	interaction: AttachedPermissionInteraction,
+): AttachedPermissionActionDetails {
+	const toolCall = interaction.toolCall;
+	const toolName =
+		stringField(toolCall, "toolName") ?? stringField(toolCall, "name") ?? stringField(toolCall, "kind") ?? "tool";
+	const rawTitle = typeof toolCall.title === "string" ? toolCall.title : "";
+	const title = rawTitle.trim().length > 0 ? rawTitle : undefined;
+	let inputLines = permissionInputLines(toolCall.rawInput);
+	if (inputLines.length === 0) inputLines = permissionInputLines(toolCall.arguments);
+	if (inputLines.length === 0) {
+		const contentText = permissionContentText(toolCall.content);
+		if (contentText.length > 0) inputLines = contentText.split(/\r\n|\r|\n/u);
+	}
+	const hasInput = inputLines.some(line => line.trim().length > 0);
+	return {
+		available: title !== undefined || hasInput,
+		toolName,
+		...(title === undefined ? {} : { title }),
+		inputLines,
+	};
+}
+
 function decisionRequiresComments(schema: Record<string, unknown>, decision: string): boolean {
 	const branches = Array.isArray(schema.anyOf) ? schema.anyOf : [];
 	for (const branch of branches) {
@@ -458,7 +527,6 @@ export class AttachedSession {
 	#transport: AttachedSessionTransport | undefined;
 	#lifecycle: SessionLifecycleService | undefined;
 	#closeAuthority: { endpointGeneration: number; endpointIncarnation: string } | undefined;
-	#closeAuthorityObservedGeneration: number | undefined;
 	#closeAuthorityStale = false;
 	#routerDeps: SessionRouterDeps | undefined;
 	#attachmentReadyTimeoutMs: number;
@@ -509,7 +577,6 @@ export class AttachedSession {
 		this.#transport = options.transport;
 		this.#lifecycle = options.lifecycle;
 		this.#closeAuthority = options.closeAuthority;
-		this.#closeAuthorityObservedGeneration = options.closeAuthority ? 0 : undefined;
 		this.#routerDeps = options.routerDeps;
 		this.#attachmentReadyTimeoutMs = options.attachmentReadyTimeoutMs ?? DEFAULT_ATTACHMENT_READY_TIMEOUT_MS;
 		this.#label = options.sessionId;
@@ -933,6 +1000,9 @@ export class AttachedSession {
 		if (!interaction.options.some(option => option.optionId === optionId)) {
 			throw new AttachedSessionError("invalid_input", "Unknown permission option.");
 		}
+		if (!attachedPermissionActionDetails(interaction).available) {
+			throw new AttachedSessionError("invalid_input", "Permission request has no action details to approve.");
+		}
 		return await this.#singleFlight(key, async () => {
 			const input: Record<string, unknown> = { sessionId: this.sessionId, id: interaction.id, optionId };
 			if (comment !== undefined && comment.length > 0) input.comment = comment;
@@ -1218,15 +1288,8 @@ export class AttachedSession {
 	}
 
 	#refreshCloseAuthorityAfterStaleRejection(): void {
-		if (
-			!this.#closeAuthorityStale ||
-			!this.#closeAuthority ||
-			this.#closeAuthorityObservedGeneration === undefined ||
-			this.#generation === this.#closeAuthorityObservedGeneration
-		)
-			return;
+		if (!this.#closeAuthorityStale) return;
 		this.#closeAuthority = undefined;
-		this.#closeAuthorityObservedGeneration = undefined;
 		this.#closeAuthorityStale = false;
 	}
 
@@ -1260,7 +1323,6 @@ export class AttachedSession {
 				endpointIncarnation: row.endpointIncarnation,
 			};
 			this.#closeAuthority = authority;
-			this.#closeAuthorityObservedGeneration = this.#generation;
 			this.#closeAuthorityStale = false;
 		}
 		const outcome = await lifecycle.close({

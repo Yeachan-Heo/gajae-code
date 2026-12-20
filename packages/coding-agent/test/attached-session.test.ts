@@ -904,6 +904,81 @@ describe("attached session model", () => {
 		}
 	});
 
+	test("refreshes cached close authority after same-generation endpoint replacement", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-close-same-gen-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		const sessionId = "close-same-generation-session";
+		const endpointMtimeMs = await writeAttachEndpoint(repo, sessionId);
+		const incarnationA = "e".repeat(64);
+		const incarnationB = "f".repeat(64);
+		let currentIncarnation = incarnationA;
+		let listCalls = 0;
+		let closeCalls = 0;
+		const closeRequests: Array<{ requestKey: string; target: Record<string, unknown> }> = [];
+		const lifecycle = {
+			list: async (_request: unknown) => {
+				listCalls += 1;
+				return {
+					ok: true,
+					operation: "session.list",
+					result: {
+						sessions: [{ sessionId, endpointGeneration: 1, endpointIncarnation: currentIncarnation }],
+					},
+				};
+			},
+			close: async (request: { requestKey: string; target: Record<string, unknown> }) => {
+				closeRequests.push(request);
+				closeCalls += 1;
+				if (closeCalls === 1) {
+					return {
+						ok: false,
+						operation: "session.close",
+						certainty: "terminal",
+						error: { code: "endpoint_stale", message: "session endpoint was replaced" },
+					};
+				}
+				return { ok: true, operation: "session.close", result: { sessionId, closed: true } };
+			},
+		} as unknown as SessionLifecycleService;
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId,
+			pollIntervalMs: 0,
+			controlMode: true,
+			lifecycle,
+			routerDeps: {
+				createIndex: () => attachRouterIndex(repo, sessionId, endpointMtimeMs),
+				createClient: async () => attachRouterClient(sessionId, repo),
+				startupAttachBudgetMs: 250,
+				setInterval: (() => 0) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			await attached.start();
+			await expect(attached.closeSession()).rejects.toMatchObject({ code: "endpoint_stale" });
+			expect(listCalls).toBe(1);
+			currentIncarnation = incarnationB;
+			await expect(attached.closeSession()).resolves.toEqual({ sessionId, closed: true });
+			expect(listCalls).toBe(2);
+			expect(closeRequests[0]?.target).toMatchObject({
+				sessionId,
+				endpointGeneration: 1,
+				endpointIncarnation: incarnationA,
+			});
+			expect(closeRequests[1]?.target).toMatchObject({
+				sessionId,
+				endpointGeneration: 1,
+				endpointIncarnation: incarnationB,
+			});
+			expect(closeRequests[1]?.requestKey).not.toBe(closeRequests[0]?.requestKey);
+			expect(attached.connectionState).toBe("closed");
+		} finally {
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
 	test("retains cached close authority and key for ambiguous close outcomes", async () => {
 		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-close-ambiguous-"));
 		const agentDir = path.join(repo, ".gjc", "agent");

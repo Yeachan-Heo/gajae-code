@@ -150,7 +150,16 @@ function appendPending(transport: FakeTransport): void {
 	transport.permissions = [
 		{
 			id: "perm-1",
-			toolCall: { name: "bash", arguments: { command: "ls" } },
+			toolCall: {
+				toolCallId: "tool-1",
+				toolName: "bash",
+				title: "echo hi",
+				kind: "execute",
+				status: "pending",
+				rawInput: { command: "echo hi" },
+				content: [{ type: "content", content: { type: "text", text: "$ echo hi" } }],
+				locations: [{ path: "/tmp/review-child" }],
+			},
 			options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }],
 			expiresAt: "2099-01-01T00:00:00.000Z",
 		},
@@ -333,7 +342,7 @@ describe("attached session terminal mode", () => {
 		let view = ctx.view();
 		expect(view).toContain("Pending interactions [3]");
 		expect(view).toContain("[ASK] Which plan should I implement?");
-		expect(view).toContain("[PERMISSION] bash permission");
+		expect(view).toContain("[PERMISSION] echo hi");
 		expect(view).toContain("[WORKFLOW GATE] Approve the plan?");
 
 		// Read-only Enter refuses to enter answer mode.
@@ -356,9 +365,13 @@ describe("attached session terminal mode", () => {
 		});
 		expect(ctx.attached.pendingCount).toBe(2);
 
-		// Permission option submit.
+		// Permission option submit; the canonical payload exposes title and actionable input.
 		view = ctx.view();
-		expect(view).toContain("[PERMISSION] bash permission");
+		expect(view).toContain("[PERMISSION] echo hi");
+		expect(view).toContain("Tool: bash");
+		expect(view).toContain("Requested action: echo hi");
+		expect(view).toContain("$ echo hi");
+		expect(view).toContain("Allow once");
 		ctx.keys("\r");
 		ctx.keys("\r");
 		await flush();
@@ -386,6 +399,66 @@ describe("attached session terminal mode", () => {
 		expect(ctx.attached.pendingCount).toBe(0);
 		await waitFor(() => ctx.component.pending === undefined);
 		expect(ctx.view()).toContain("Target: review-child");
+		await ctx.dispose();
+	});
+
+	test("attached permission approval requires action details and offers full detail inspection", async () => {
+		const ctx = await setup({ controlMode: true });
+		const longCommand = Array.from({ length: 40 }, (_, index) => `echo line-${index}`).join("\n");
+		ctx.transport.permissions = [
+			{
+				id: "perm-long",
+				toolCall: {
+					toolCallId: "tool-long",
+					toolName: "bash",
+					title: longCommand,
+					kind: "execute",
+					status: "pending",
+					rawInput: { command: longCommand },
+					content: [{ type: "content", content: { type: "text", text: `$ ${longCommand}` } }],
+				},
+				options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }],
+				expiresAt: "2099-01-01T00:00:00.000Z",
+			},
+		];
+		await ctx.attached.refreshPending();
+		ctx.keys("p");
+		let view = ctx.view(120, 30);
+		expect(view).toContain("Requested action: echo line-0");
+		expect(view).toContain("d:full details");
+		expect(view).toContain("Allow once");
+		ctx.keys("d");
+		view = ctx.view(120, 30);
+		expect(view).toContain("j/k:scroll");
+		expect(view).toContain("$ echo line-0");
+		expect(view).not.toContain("Allow once");
+		for (let index = 0; index < 35; index += 1) ctx.keys("j");
+		expect(ctx.view(120, 30)).toContain("echo line-35");
+		ctx.keys("\x1b");
+		expect(ctx.view(120, 30)).toContain("Allow once");
+		await ctx.dispose();
+	});
+
+	test("attached permission approval is disabled when action details are unavailable", async () => {
+		const ctx = await setup({ controlMode: true });
+		ctx.transport.permissions = [
+			{
+				id: "perm-missing",
+				toolCall: { toolName: "bash" },
+				options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }],
+				expiresAt: "2099-01-01T00:00:00.000Z",
+			},
+		];
+		await ctx.attached.refreshPending();
+		ctx.keys("p");
+		const view = ctx.view(120, 30);
+		expect(view).toContain("Action details unavailable; approval is disabled.");
+		expect(view).not.toContain("Allow once");
+		ctx.keys("\r");
+		expect(ctx.view(120, 30)).toContain("Permission action details unavailable; approval is disabled.");
+		ctx.keys("d");
+		expect(ctx.view(120, 30)).toContain("Permission action details unavailable; approval is disabled.");
+		expect(ctx.transport.controls).toHaveLength(0);
 		await ctx.dispose();
 	});
 
