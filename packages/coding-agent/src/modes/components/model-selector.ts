@@ -1789,17 +1789,33 @@ export class ModelSelectorComponent extends Container {
 		);
 	}
 
-	#commitCycleOrder(cycleOrder: string[], focus: { role: string; index: number }): void {
+	#commitCycleOrder(
+		cycleOrder: string[],
+		expectedCycleOrder: readonly string[] | undefined,
+		focus: { role: string; index: number },
+	): void {
+		const expected = expectedCycleOrder === undefined ? undefined : [...expectedCycleOrder];
 		void this.#commitRoleDefaults(
-			() => [{ path: "cycleOrder", op: "set", value: [...cycleOrder] }],
+			current => {
+				if (!util.isDeepStrictEqual(current.cycleOrder, expected)) throw new Error("cycle order changed");
+				return [{ path: "cycleOrder", op: "set", value: [...cycleOrder] }];
+			},
 			{ cycleOrder: [...cycleOrder] },
 			focus,
 		);
 	}
 
-	#commitThreshold(thresholdTokens: number, focus: { role: string; index: number }): void {
+	#commitThreshold(
+		thresholdTokens: number,
+		expectedThresholdTokens: number | undefined,
+		focus: { role: string; index: number },
+	): void {
 		void this.#commitRoleDefaults(
-			() => [{ path: "compaction.thresholdTokens", op: "set", value: thresholdTokens }],
+			current => {
+				const currentThreshold = (current.compaction as Record<string, unknown> | undefined)?.thresholdTokens;
+				if (currentThreshold !== expectedThresholdTokens) throw new Error("compaction threshold changed");
+				return [{ path: "compaction.thresholdTokens", op: "set", value: thresholdTokens }];
+			},
 			{ thresholdTokens },
 			focus,
 		);
@@ -1887,9 +1903,10 @@ export class ModelSelectorComponent extends Container {
 				this.#requestRender();
 				return;
 			}
-			const cycle = [...(this.#settings.getGlobal("cycleOrder") ?? ["default"])];
+			const originalCycle = this.#settings.getGlobal("cycleOrder");
+			const cycle = [...(originalCycle ?? ["default"])];
 			const next = cycle.includes(role.name) ? cycle.filter(name => name !== role.name) : [...cycle, role.name];
-			this.#commitCycleOrder(next, focus);
+			this.#commitCycleOrder(next, originalCycle, focus);
 			return;
 		}
 		if (keyData === "[" || keyData === "]") {
@@ -1906,7 +1923,8 @@ export class ModelSelectorComponent extends Container {
 				this.#requestRender();
 				return;
 			}
-			const cycle = [...(this.#settings.getGlobal("cycleOrder") ?? ["default"])];
+			const originalCycle = this.#settings.getGlobal("cycleOrder");
+			const cycle = [...(originalCycle ?? ["default"])];
 			const from = cycle.indexOf(role.name);
 			if (from < 0) {
 				this.#roleNotice = "Add to cycle first (c)";
@@ -1916,7 +1934,7 @@ export class ModelSelectorComponent extends Container {
 			const to = from + delta;
 			if (to < 0 || to >= cycle.length) return;
 			[cycle[from], cycle[to]] = [cycle[to]!, cycle[from]!];
-			this.#commitCycleOrder(cycle, focus);
+			this.#commitCycleOrder(cycle, originalCycle, focus);
 			return;
 		}
 	}
@@ -3591,10 +3609,11 @@ export class ModelSelectorComponent extends Container {
 			if (keyData === "l") {
 				const row = rows[this.#roleIndex];
 				if (!row) return;
-				const limit = this.#settings.getGlobal("compaction.thresholdTokens") ?? -1;
+				const originalLimit = this.#settings.getGlobal("compaction.thresholdTokens");
+				const limit = originalLimit ?? -1;
 				const index = ROLE_SWITCH_LIMITS.indexOf(limit as (typeof ROLE_SWITCH_LIMITS)[number]);
 				const next = ROLE_SWITCH_LIMITS[(index + 1 + ROLE_SWITCH_LIMITS.length) % ROLE_SWITCH_LIMITS.length] ?? -1;
-				this.#commitThreshold(next, { role: row.role.name, index: row.index });
+				this.#commitThreshold(next, originalLimit, { role: row.role.name, index: row.index });
 				return;
 			}
 			if (

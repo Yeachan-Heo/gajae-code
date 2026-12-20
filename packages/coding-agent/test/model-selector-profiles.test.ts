@@ -1337,6 +1337,43 @@ describe("model selector profiles", () => {
 		expect(settings.getGlobal("modelProfile.default")).toBeUndefined();
 	});
 
+	test("inline default role edit under an active preset validates and materializes the session default chain", async () => {
+		setThemeInstance(testTheme);
+		const { ctx, settings, session } = createControllerContext();
+		settings.set("modelRoles", { default: "provider-b/default" });
+		settings.set("modelProfile.default", "profile-a");
+		settings.set("modelProfile.ownership", {
+			schemaVersion: 1,
+			version: 1,
+			marker: { kind: "profile", profile: "profile-a" },
+		} as never);
+		settings.override("modelRoles", {});
+		session.setActiveModelProfile("profile-a", true);
+		session.model = defaultModel;
+		session.thinkingLevel = ThinkingLevel.High;
+		session.configuredChains.default = ["provider-a/default:high"];
+		const controller = new SelectorController(ctx as never);
+
+		controller.showModelSelector();
+		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		selector.handleInput("f");
+		for (const char of "provider-a/alternate") selector.handleInput(char);
+		selector.handleInput("\r");
+		for (let i = 0; i < 100; i++) {
+			const ownership = settings.getGlobal("modelProfile.ownership") as { marker?: { kind?: string } } | undefined;
+			if (ownership?.marker?.kind === "cleared") break;
+			await Bun.sleep(5);
+		}
+		await Bun.sleep(0);
+
+		const rendered = normalizeRenderedText(selector.render(220).join("\n"));
+		expect(rendered).not.toContain("Save failed");
+		expect(settings.get("modelRoles").default).toEqual(["provider-a/default:high", "provider-a/alternate"]);
+		expect(session.getConfiguredModelChain("default")).toEqual(["provider-a/default:high", "provider-a/alternate"]);
+	});
+
 	test("fresh active preset renders its own role rows and thinking levels", async () => {
 		setThemeInstance(testTheme);
 		const settings = Settings.isolated({

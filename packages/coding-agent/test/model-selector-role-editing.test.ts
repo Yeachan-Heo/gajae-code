@@ -412,6 +412,33 @@ test("inline thinking edit under an active preset reads the preset override chai
 	expect(s.view()).not.toContain("No selectable effort");
 });
 
+test("cycle and compaction edits reject concurrent external settings updates", async () => {
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", id(o3));
+	settings.set("cycleOrder", ["default"]);
+	settings.set("compaction.thresholdTokens", 25000);
+	const s = createSelector(settings);
+	await settle();
+	const originalCommit = settings.commitAtomicBatchWithCurrent.bind(settings);
+	const commit = spyOn(settings, "commitAtomicBatchWithCurrent");
+
+	commit.mockImplementationOnce(async buildPatches =>
+		originalCommit(async current => buildPatches({ ...current, cycleOrder: ["fast", "default"] })),
+	);
+	s.press("c");
+	await settle();
+	expect(s.view()).toContain("Save failed; check config or reopen");
+	expect(settings.getGlobal("cycleOrder")).toEqual(["default"]);
+
+	commit.mockImplementationOnce(async buildPatches =>
+		originalCommit(async current => buildPatches({ ...current, compaction: { thresholdTokens: 50000 } })),
+	);
+	s.press("l");
+	await settle();
+	expect(s.view()).toContain("Save failed; check config or reopen");
+	expect(settings.getGlobal("compaction.thresholdTokens")).toBe(25000);
+});
+
 test("failed atomic save surfaces an error and leaves settings unchanged", async () => {
 	const settings = Settings.isolated();
 	settings.setGlobalModelRole("default", id(o3));

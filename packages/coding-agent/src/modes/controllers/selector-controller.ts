@@ -2120,10 +2120,16 @@ export class SelectorController {
 						if (!target || target.settingsPath !== change.target) return false;
 						const observedOwnership = readDurableModelProfileOwnership(this.ctx.settings);
 						const validateCurrent = (current?: Readonly<Record<string, unknown>>) => {
+							const activeProfile = this.ctx.session.getActiveModelProfile?.();
+							const configuredDefaultChain = activeProfile
+								? this.ctx.session.getConfiguredModelChain?.("default")
+								: undefined;
 							const effective =
-								target.settingsPath === "modelRoles"
-									? this.ctx.settings.getModelRole(role)
-									: this.ctx.settings.get("task.agentModelOverrides")[role];
+								role === "default" && configuredDefaultChain && configuredDefaultChain.length > 0
+									? configuredDefaultChain
+									: target.settingsPath === "modelRoles"
+										? this.ctx.settings.getModelRole(role)
+										: this.ctx.settings.get("task.agentModelOverrides")[role];
 							if (!util.isDeepStrictEqual(normalizeModelSelectorValue(effective), change.expectedChain))
 								throw new Error("Role chain changed before save");
 							if (!current) return;
