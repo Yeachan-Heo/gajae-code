@@ -451,11 +451,28 @@ export async function executeActions(
 		if (action.type !== "agent" || !action.destination) continue;
 		agentDirectories.add(path.dirname(path.resolve(action.destination)));
 	}
+	const stageCleanupErrors = new Map<string, Error>();
 	for (const directory of agentDirectories) {
-		await cleanupUnmarkedAgentStages(directory);
+		try {
+			await cleanupUnmarkedAgentStages(directory);
+		} catch (error) {
+			stageCleanupErrors.set(directory, error instanceof Error ? error : new Error(String(error)));
+		}
 	}
 	const out: MigrateAction[] = [];
 	for (const action of actions) {
+		if (action.type === "agent" && action.destination) {
+			const cleanupError = stageCleanupErrors.get(path.dirname(path.resolve(action.destination)));
+			if (cleanupError) {
+				out.push({
+					...action,
+					operation: "fail",
+					status: "failed_io",
+					reason: `agent stage cleanup failed: ${cleanupError.message}`,
+				});
+				continue;
+			}
+		}
 		const reconcileDirectory =
 			action.type === "agent" &&
 			action.destination &&

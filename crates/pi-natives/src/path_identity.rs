@@ -12977,6 +12977,32 @@ mod platform {
 			&& mtime_ns == i128::from(identity.mtime_ns)
 	}
 
+	/// Validate the mutable Windows metadata generation (ChangeTime) recorded in
+	/// the destination snapshot. ACL, ownership, and attribute changes can leave
+	/// size and LastWriteTime unchanged while advancing ChangeTime; a staged
+	/// replacement must not publish a stale copied security descriptor over
+	/// them.
+	fn handle_metadata_change_time_matches(handle: HANDLE, identity: &ExactFileIdentity) -> bool {
+		let Some(expected_ctime_ns) = identity.ctime_ns else {
+			return true;
+		};
+		let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+		// SAFETY: handle is live and basic is a writable FILE_BASIC_INFO output.
+		if unsafe {
+			GetFileInformationByHandleEx(
+				handle,
+				FileBasicInfo,
+				(&raw mut basic).cast(),
+				u32::try_from(size_of::<FILE_BASIC_INFO>()).expect("FILE_BASIC_INFO size fits u32"),
+			)
+		} == 0
+		{
+			return false;
+		}
+		let change_ns = i128::from(basic.ChangeTime) * 100 - 11_644_473_600_000_000_000i128;
+		change_ns == i128::from(expected_ctime_ns)
+	}
+
 	fn handles_same_object_checked(left: HANDLE, right: HANDLE) -> Result<bool, &'static str> {
 		let mut left_information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
 		let mut right_information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
@@ -13292,6 +13318,7 @@ mod platform {
 		}
 		if information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
 			|| !handle_identity_matches(&information, expected_destination)
+			|| !handle_metadata_change_time_matches(destination.target, expected_destination)
 			|| digest_handle(destination.target).ok().as_ref() != expected_destination.sha256.as_ref()
 		{
 			return NativeExactUnlinkResult::failure("identity_mismatch");
@@ -13302,6 +13329,7 @@ mod platform {
 		let mut revalidated: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
 		if unsafe { GetFileInformationByHandle(destination.target, &mut revalidated) } == 0
 			|| !handle_identity_matches(&revalidated, expected_destination)
+			|| !handle_metadata_change_time_matches(destination.target, expected_destination)
 		{
 			return NativeExactUnlinkResult::failure("identity_mismatch");
 		}
@@ -13350,6 +13378,7 @@ mod platform {
 		let mut destination_revalidated: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
 		if unsafe { GetFileInformationByHandle(destination.target, &mut destination_revalidated) }
 			== 0 || !handle_identity_matches(&destination_revalidated, expected_destination)
+			|| !handle_metadata_change_time_matches(destination.target, expected_destination)
 			|| digest_handle(destination.target).ok().as_ref() != expected_destination.sha256.as_ref()
 		{
 			return NativeExactUnlinkResult::detached_failure(
@@ -13780,6 +13809,7 @@ mod platform {
 		}
 		if information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
 			|| !handle_identity_matches(&information, expected_destination)
+			|| !handle_metadata_change_time_matches(destination.target, expected_destination)
 			|| digest_handle(destination.target).ok().as_ref() != expected_destination.sha256.as_ref()
 		{
 			return NativeExactUnlinkResult::failure("identity_mismatch");
@@ -13811,6 +13841,18 @@ mod platform {
 		let backup_path_string = backup_path.to_string_lossy().into_owned();
 		let backup_name_wide: Vec<u16> = backup_name.encode_utf16().collect();
 		let destination_name_wide: Vec<u16> = destination_name.encode_wide().collect();
+		let mut destination_pre_retirement: BY_HANDLE_FILE_INFORMATION =
+			unsafe { std::mem::zeroed() };
+		if unsafe { GetFileInformationByHandle(destination.target, &mut destination_pre_retirement) }
+			== 0 || !handle_identity_matches(&destination_pre_retirement, expected_destination)
+			|| !handle_metadata_change_time_matches(destination.target, expected_destination)
+			|| digest_handle(destination.target).ok().as_ref() != expected_destination.sha256.as_ref()
+		{
+			return NativeExactUnlinkResult::failure("identity_mismatch");
+		}
+		if destination_pre_retirement.nNumberOfLinks != 1 {
+			return NativeExactUnlinkResult::failure("hard_link_unsupported");
+		}
 		// Retire the predecessor directly into the caller-preauthorized backup_name
 		// slot -- this handle already denies external delete/write (opened above
 		// with FILE_SHARE_READ | FILE_SHARE_DELETE at most), so no unrecorded
@@ -16124,6 +16166,111 @@ mod platform {
 		_budget_ms: u32,
 	) -> Result<DiagnosticSnapshotLease, &'static str> {
 		Err("unsupported")
+	}
+
+	#[cfg(test)]
+	mod metadata_generation_tests {
+		use std::{
+			fs,
+			path::{Path, PathBuf},
+			sync::atomic::{AtomicU64, Ordering},
+		};
+
+		use super::*;
+		use crate::path_identity::{ExactFileIdentity, sha256};
+
+		static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+		struct TempDir(PathBuf);
+
+		impl TempDir {
+			fn new() -> Self {
+				let path = std::env::temp_dir().join(format!(
+					"gjc-metadata-generation-{}-{}",
+					std::process::id(),
+					NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+				));
+				fs::create_dir(&path).expect("create metadata generation temp directory");
+				Self(path)
+			}
+		}
+
+		impl Drop for TempDir {
+			fn drop(&mut self) {
+				let _ = fs::remove_dir_all(&self.0);
+			}
+		}
+
+		fn identity(path: &Path) -> ExactFileIdentity {
+			let handle = match open_exact(path, "file", FILE_READ_ATTRIBUTES | FILE_READ_DATA) {
+				Ok(handle) => handle,
+				Err(result) => panic!("open metadata generation identity file: {:?}", result.code),
+			};
+			let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+			assert_ne!(unsafe { GetFileInformationByHandle(handle.target, &mut info) }, 0);
+			let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+			let basic_read = unsafe {
+				GetFileInformationByHandleEx(
+					handle.target,
+					FileBasicInfo,
+					(&raw mut basic).cast(),
+					u32::try_from(std::mem::size_of::<FILE_BASIC_INFO>())
+						.expect("FILE_BASIC_INFO size fits u32"),
+				)
+			};
+			assert_ne!(basic_read, 0);
+			let parent = handle.parent().expect("retained parent handle");
+			let mut parent_info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+			assert_ne!(unsafe { GetFileInformationByHandle(parent, &mut parent_info) }, 0);
+			let mtime_ns = i128::from(basic.LastWriteTime) * 100 - 11_644_473_600_000_000_000i128;
+			let ctime_ns = i128::from(basic.ChangeTime) * 100 - 11_644_473_600_000_000_000i128;
+			ExactFileIdentity {
+				dev:               u64::from(info.dwVolumeSerialNumber),
+				ino:               (u64::from(info.nFileIndexHigh) << 32)
+					| u64::from(info.nFileIndexLow),
+				nlink:             Some(u64::from(info.nNumberOfLinks)),
+				parent_dev:        Some(u64::from(parent_info.dwVolumeSerialNumber)),
+				parent_ino:        Some(
+					(u64::from(parent_info.nFileIndexHigh) << 32) | u64::from(parent_info.nFileIndexLow),
+				),
+				size:              (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+				mtime_ns:          i64::try_from(mtime_ns).expect("mtime fits i64"),
+				ctime_ns:          Some(i64::try_from(ctime_ns).expect("ctime fits i64")),
+				directory:         false,
+				detach_only:       false,
+				quarantine_name:   None,
+				sha256:            Some(sha256(&fs::read(path).expect("read identity file bytes"))),
+				allow_hard_link:   false,
+				require_hard_link: false,
+			}
+		}
+
+		#[test]
+		fn exact_replace_path_rejects_destination_metadata_change_after_snapshot() {
+			let temporary = TempDir::new();
+			let staged = temporary.0.join("staged.tmp");
+			let destination = temporary.0.join("destination.tmp");
+			fs::write(&staged, b"new bytes").expect("write staged file");
+			fs::write(&destination, b"old bytes").expect("write destination file");
+			let expected_source = identity(&staged);
+			let expected_destination = identity(&destination);
+			let mut attributes = fs::metadata(&destination)
+				.expect("stat destination file")
+				.permissions();
+			attributes.set_readonly(true);
+			fs::set_permissions(&destination, attributes).expect("set destination readonly");
+			let mut attributes = fs::metadata(&destination)
+				.expect("stat destination file")
+				.permissions();
+			attributes.set_readonly(false);
+			fs::set_permissions(&destination, attributes).expect("clear destination readonly");
+			let result =
+				exact_replace_path(&staged, &destination, &expected_source, &expected_destination);
+			assert!(!result.ok);
+			assert_eq!(result.code.as_deref(), Some("identity_mismatch"));
+			assert_eq!(fs::read(&destination).expect("read destination"), b"old bytes");
+			assert_eq!(fs::read(&staged).expect("read staged"), b"new bytes");
+		}
 	}
 }
 

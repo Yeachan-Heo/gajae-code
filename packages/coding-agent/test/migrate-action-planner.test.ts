@@ -1940,6 +1940,40 @@ describe("legacy agent repair regressions", () => {
 		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
 	});
 
+	test("forced recovery restores a retained predecessor before replacing it with the forced candidate", async () => {
+		const oldContent = "---\nname: executor\ndescription: custom\n---\nOld customized prompt";
+		const candidate = agent("executor", "---\nname: executor\ndescription: custom\n---\nForced replacement prompt");
+		await writeDestAgentContent("claude-code-executor", oldContent);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const moved = await moveDestinationToRetainedPredecessor(destination);
+		const markerPath = await writeRetainedTransactionMarker(
+			destination,
+			moved.oldStat,
+			oldContent,
+			candidate.content,
+		);
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [candidate] })],
+			destinations: dest,
+			force: true,
+		});
+		expect(planned.actions[0]).toMatchObject({ operation: "update", status: "updated" });
+		expect(planned.actions[0].agent?.recoverRetained?.predecessorPath).toBe(moved.predecessorPath);
+		expect(planned.actions[0].agent?.expectedContent).toBe(oldContent);
+		expect(planned.actions[0].agent?.content).toContain("Forced replacement prompt");
+		expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("updated");
+		const persisted = await fs.readFile(destination, "utf-8");
+		expect(persisted).toContain("name: claude-code-executor");
+		expect(persisted).toContain("Forced replacement prompt");
+		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+		expect(
+			await fs.access(markerPath).then(
+				() => true,
+				() => false,
+			),
+		).toBe(false);
+	});
+
 	test("retained predecessor restore publishes without hard links", async () => {
 		const oldContent = "---\nname: custom-agent\ndescription: mine\n---\nMy customized prompt";
 		await writeDestAgentContent("custom-agent", oldContent);
@@ -3412,6 +3446,48 @@ describe("executeActions — project agent recovery safety", () => {
 		} finally {
 			await fs.rm(outside, { recursive: true, force: true });
 		}
+	});
+
+	test("stage cleanup failure fails only affected agent actions and continues the batch", async () => {
+		const otherDest: MigrateDestinations = {
+			...dest,
+			agentsDir: path.join(tmp, "other-agents"),
+		};
+		await fs.mkdir(dest.agentsDir, { recursive: true });
+		await fs.mkdir(otherDest.agentsDir, { recursive: true });
+		const affected = await planMigration({
+			results: [result({ agentCandidates: [agent("affected-agent")] })],
+			destinations: dest,
+			force: false,
+		});
+		const unaffected = await planMigration({
+			results: [result({ agentCandidates: [agent("unaffected-agent")] })],
+			destinations: otherDest,
+			force: false,
+		});
+		const originalReaddir = fs.readdir;
+		const injected = spyOn(fs, "readdir").mockImplementation((async (
+			target: fsSync.PathLike,
+			options?: fsSync.ObjectEncodingOptions | BufferEncoding | null,
+		) => {
+			if (path.resolve(String(target)) === path.resolve(dest.agentsDir)) {
+				throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+			}
+			return await (originalReaddir as unknown as (target: fsSync.PathLike, options?: unknown) => Promise<unknown>)(
+				target,
+				options,
+			);
+		}) as unknown as typeof fs.readdir);
+		try {
+			const executed = await executeActions([...affected.actions, ...unaffected.actions], { project: true });
+			expect(executed[0]).toMatchObject({ operation: "fail", status: "failed_io" });
+			expect(executed[0].reason).toContain("agent stage cleanup failed: permission denied");
+			expect(executed[1]).toMatchObject({ operation: "create", status: "imported" });
+		} finally {
+			injected.mockRestore();
+		}
+		expect(await fs.readdir(dest.agentsDir)).toEqual([]);
+		expect(await fs.readdir(otherDest.agentsDir)).toEqual(["unaffected-agent.md"]);
 	});
 });
 

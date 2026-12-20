@@ -1316,7 +1316,12 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 					status: exists ? "updated" : "imported",
 					agent: {
 						content: agentContent,
-						...(recoveredRetained ? { recoverRetained: recoveredRetained } : {}),
+						...(recoveredRetained
+							? {
+									expectedContent: existingContent ?? "",
+									recoverRetained: recoveredRetained,
+								}
+							: {}),
 						...(cleanupRetained ? { cleanupRetained: true } : {}),
 					},
 				});
