@@ -16,6 +16,9 @@ import type {
 	CredentialDisableResponse,
 	CredentialIfAbsentUploadResponse,
 	CredentialMetadataResponse,
+	CredentialOriginGuardCheckResponse,
+	CredentialOriginGuardReleaseRequest,
+	CredentialOriginGuardReleaseResponse,
 	CredentialRefreshRequest,
 	CredentialRefreshResponse,
 	CredentialUploadRequest,
@@ -36,6 +39,8 @@ import {
 	credentialDisableResponseSchema,
 	credentialIfAbsentUploadResponseSchema,
 	credentialMetadataResponseSchema,
+	credentialOriginGuardCheckResponseSchema,
+	credentialOriginGuardReleaseResponseSchema,
 	credentialRefreshResponseSchema,
 	credentialReplaceResponseSchema,
 	credentialUploadResponseSchema,
@@ -460,6 +465,47 @@ export class AuthBrokerClient {
 			maxRetries: 0,
 			signal,
 		}) as Promise<CredentialBindOriginResponse>;
+	}
+
+	/** Bind unbound rows and hold a broker-side provider credential-write guard for the endpoint commit. */
+	async bindCredentialsToOriginHeld(
+		provider: string,
+		baseUrl: string,
+		signal?: AbortSignal,
+	): Promise<CredentialBindOriginResponse & { guard: string }> {
+		return this.#request("POST", "/v1/credential/bind-origin", {
+			body: { provider, baseUrl, hold: true },
+			schema: credentialBindOriginResponseSchema,
+			maxRetries: 0,
+			signal,
+		}) as Promise<CredentialBindOriginResponse & { guard: string }>;
+	}
+
+	async checkCredentialOriginGuard(
+		provider: string,
+		baseUrl: string,
+		guard: string,
+		signal?: AbortSignal,
+	): Promise<CredentialOriginGuardCheckResponse> {
+		return this.#request("POST", "/v1/credential/bind-origin/check", {
+			body: { provider, baseUrl, guard },
+			schema: credentialOriginGuardCheckResponseSchema,
+			maxRetries: 0,
+			signal,
+		}) as Promise<CredentialOriginGuardCheckResponse>;
+	}
+
+	async releaseCredentialOriginGuard(
+		provider: string,
+		guard: string,
+		signal?: AbortSignal,
+	): Promise<CredentialOriginGuardReleaseResponse> {
+		return this.#request("POST", "/v1/credential/bind-origin/release", {
+			body: { provider, guard } satisfies CredentialOriginGuardReleaseRequest,
+			schema: credentialOriginGuardReleaseResponseSchema,
+			maxRetries: 0,
+			signal,
+		}) as Promise<CredentialOriginGuardReleaseResponse>;
 	}
 
 	async #request<TSchema extends ZodType>(

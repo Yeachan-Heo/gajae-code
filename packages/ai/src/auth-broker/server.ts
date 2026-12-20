@@ -30,6 +30,8 @@ import type {
 	CredentialDisableResponse,
 	CredentialIfAbsentUploadResponse,
 	CredentialMetadataResponse,
+	CredentialOriginGuardCheckResponse,
+	CredentialOriginGuardReleaseResponse,
 	CredentialRefreshRequest,
 	CredentialRefreshResponse,
 	CredentialUploadResponse,
@@ -53,6 +55,8 @@ import {
 import {
 	credentialBindOriginRequestSchema,
 	credentialDisableRequestSchema,
+	credentialOriginGuardCheckRequestSchema,
+	credentialOriginGuardReleaseRequestSchema,
 	credentialRefreshRequestSchema,
 	credentialReplaceRequestSchema,
 	credentialUploadRequestSchema,
@@ -637,6 +641,20 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 			});
 	refresher?.start();
 	const generationGate = new GenerationGate(opts.storage);
+	const ORIGIN_GUARD_TTL_MS = 30_000;
+	const originGuards = new Map<string, { token: string; expiresAt: number }>();
+	const activeOriginGuard = (provider: string): { token: string; expiresAt: number } | undefined => {
+		const guard = originGuards.get(provider);
+		if (guard && guard.expiresAt <= Date.now()) {
+			originGuards.delete(provider);
+			return undefined;
+		}
+		return guard;
+	};
+	const rejectWhileOriginGuarded = (provider: string): Response | undefined => {
+		if (!activeOriginGuard(provider)) return undefined;
+		return json(409, { error: `Credential origin transition is in progress for ${provider}` });
+	};
 
 	let listenPort = bind.port;
 	const server = Bun.serve({
@@ -789,6 +807,8 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialUploadRequestSchema);
 					if (!parsed.ok) return parsed.response;
 					const { provider, credential } = parsed.data;
+					const blocked = rejectWhileOriginGuarded(provider);
+					if (blocked) return blocked;
 					const rejected = rejectLocalInferenceBrokerWrite(provider, [credential]);
 					if (rejected) return rejected;
 					try {
@@ -817,6 +837,8 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialUploadRequestSchema);
 					if (!parsed.ok) return parsed.response;
 					const { provider, credential } = parsed.data;
+					const blocked = rejectWhileOriginGuarded(provider);
+					if (blocked) return blocked;
 					const rejected = rejectLocalInferenceBrokerWrite(provider, [credential]);
 					if (rejected) return rejected;
 					try {
@@ -843,10 +865,50 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						return json(500, { error: message });
 					}
 				}
+				if (req.method === "POST" && pathname === "/v1/credential/bind-origin/check") {
+					const parsed = await parseBody(req, credentialOriginGuardCheckRequestSchema);
+					if (!parsed.ok) return parsed.response;
+					const { provider, baseUrl, guard } = parsed.data;
+					const active = activeOriginGuard(provider);
+					if (!active || active.token !== guard)
+						return json(409, { error: `Credential origin guard is not active for ${provider}` });
+					try {
+						const bound = await opts.storage.bindUnboundCredentialsToOrigin(provider, baseUrl, {
+							excludeBrokerRestrictedLocalInference: true,
+						});
+						const unbound = opts.storage
+							.exportSnapshot()
+							.credentials.filter(
+								entry =>
+									entry.provider === provider &&
+									entry.credential.origin === undefined &&
+									!isBrokerRestrictedLocalInferenceCredential(provider, entry.credential),
+							);
+						if (unbound.length > 0) return json(409, { error: `Unbound credentials remain for ${provider}` });
+						const response: CredentialOriginGuardCheckResponse = { bound };
+						return json(200, response);
+					} catch (error) {
+						const message = cleanReason(error) ?? "Credential origin check failed";
+						return json(500, { error: message });
+					}
+				}
+				if (req.method === "POST" && pathname === "/v1/credential/bind-origin/release") {
+					const parsed = await parseBody(req, credentialOriginGuardReleaseRequestSchema);
+					if (!parsed.ok) return parsed.response;
+					const { provider, guard } = parsed.data;
+					const active = activeOriginGuard(provider);
+					if (!active || active.token !== guard)
+						return json(409, { error: `Credential origin guard is not active for ${provider}` });
+					originGuards.delete(provider);
+					const response: CredentialOriginGuardReleaseResponse = { ok: true };
+					return json(200, response);
+				}
 				if (req.method === "POST" && pathname === "/v1/credential/bind-origin") {
 					const parsed = await parseBody(req, credentialBindOriginRequestSchema);
 					if (!parsed.ok) return parsed.response;
-					const { provider, baseUrl } = parsed.data;
+					const { provider, baseUrl, hold } = parsed.data;
+					if (activeOriginGuard(provider))
+						return json(409, { error: `Credential origin transition is already in progress for ${provider}` });
 					const localInferenceProvider = isUnboundLocalInferenceCredential(provider, {
 						type: "api_key",
 						key: "",
@@ -866,6 +928,9 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 							)
 					)
 						return json(400, { error: unboundLocalInferenceCredentialError(provider) });
+					const guardToken = hold === true ? crypto.randomUUID() : undefined;
+					if (guardToken)
+						originGuards.set(provider, { token: guardToken, expiresAt: Date.now() + ORIGIN_GUARD_TTL_MS });
 					try {
 						const bound = await opts.storage.bindUnboundCredentialsToOrigin(provider, baseUrl, {
 							excludeBrokerRestrictedLocalInference: true,
@@ -875,9 +940,13 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 							bound,
 							peer,
 						});
-						const response: CredentialBindOriginResponse = { bound };
+						const response: CredentialBindOriginResponse = {
+							bound,
+							...(guardToken ? { guard: guardToken } : {}),
+						};
 						return json(200, response);
 					} catch (error) {
+						if (guardToken && originGuards.get(provider)?.token === guardToken) originGuards.delete(provider);
 						const message = cleanReason(error) ?? "Credential origin binding failed";
 						logger.warn("auth-broker credential origin binding failed", { provider, peer, error: message });
 						return json(500, { error: message });
@@ -887,6 +956,8 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialReplaceRequestSchema);
 					if (!parsed.ok) return parsed.response;
 					const { provider, credentials } = parsed.data;
+					const blocked = rejectWhileOriginGuarded(provider);
+					if (blocked) return blocked;
 					const rejected = rejectLocalInferenceBrokerWrite(provider, credentials);
 					if (rejected) return rejected;
 					try {
@@ -902,6 +973,8 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialUploadRequestSchema);
 					if (!parsed.ok) return parsed.response;
 					const { provider, credential } = parsed.data;
+					const blocked = rejectWhileOriginGuarded(provider);
+					if (blocked) return blocked;
 					const rejected = rejectLocalInferenceBrokerWrite(provider, [credential]);
 					if (rejected) return rejected;
 					try {

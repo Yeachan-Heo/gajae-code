@@ -5,6 +5,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
+import { startAuthBroker } from "@gajae-code/ai";
 import { getProviderAuthDescriptor, listProviderAuthDescriptors } from "@gajae-code/ai/core";
 import { readModelCache } from "@gajae-code/ai/model-cache";
 import * as transport from "@gajae-code/ai/utils/loopback-transport";
@@ -22,7 +23,12 @@ import {
 	ProviderSetupControls,
 } from "@gajae-code/coding-agent/sdk/provider-setup-controls";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
-import { AuthStorage, SqliteAuthCredentialStore } from "@gajae-code/coding-agent/session/auth-storage";
+import {
+	AuthBrokerClient,
+	AuthStorage,
+	RemoteAuthCredentialStore,
+	SqliteAuthCredentialStore,
+} from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { hookFetch } from "@gajae-code/utils";
 import { YAML } from "bun";
@@ -1136,6 +1142,87 @@ describe("SDK secure-local provider setup controls", () => {
 			await brokerSession.dispose();
 			peer.close();
 			brokerAuth.close();
+		}
+	});
+
+	it("holds a broker origin guard across an endpoint move and rejects a concurrent originless upload", async () => {
+		const oldUrl = "https://old.guarded.litellm.example.test/v1";
+		const newUrl = "https://new.guarded.litellm.example.test/v1";
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({ providers: { litellm: { baseUrl: oldUrl, api: "openai-responses" } } }),
+		);
+		const serverStore = await SqliteAuthCredentialStore.open(path.join(dir, "broker-auth.db"));
+		const serverStorage = new AuthStorage(serverStore);
+		await serverStorage.reload();
+		await serverStorage.set("litellm", { type: "api_key", key: "sk-legacy-broker" });
+		const handle = startAuthBroker({
+			storage: serverStorage,
+			bind: "127.0.0.1:0",
+			bearerTokens: ["guard-token"],
+			disableRefresher: true,
+		});
+		const brokerClient = new AuthBrokerClient({ url: handle.url, token: "guard-token" });
+		const snapshot = await brokerClient.fetchSnapshot();
+		if (snapshot.status !== 200) throw new Error("expected snapshot");
+		const remoteStore = new RemoteAuthCredentialStore({
+			client: brokerClient,
+			initialSnapshot: snapshot.snapshot,
+			streamSnapshots: false,
+		});
+		const brokerAuth = new AuthStorage(remoteStore);
+		await brokerAuth.reload();
+		const brokerRegistry = new ModelRegistry(brokerAuth, modelsPath, Settings.isolated(), {
+			automaticRefresh: false,
+		});
+		const refresh = spyOn(brokerRegistry, "refresh").mockResolvedValue(undefined);
+		const refreshProvider = spyOn(brokerRegistry, "refreshProvider").mockResolvedValue(undefined);
+		const brokerSession = new AgentSession({
+			agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated(),
+			modelRegistry: brokerRegistry,
+		});
+		const brokerControls = new ProviderSetupControls(brokerSession);
+		const originalBegin = brokerAuth.beginCredentialOriginTransition.bind(brokerAuth);
+		let raceRejected = false;
+		const begin = spyOn(brokerAuth, "beginCredentialOriginTransition").mockImplementation(
+			async (provider, baseUrl) => {
+				const transition = await originalBegin(provider, baseUrl);
+				await expect(
+					new AuthBrokerClient({ url: handle.url, token: "guard-token" }).uploadCredential(provider, {
+						type: "api_key",
+						key: "sk-originless-race",
+					}),
+				).rejects.toMatchObject({ status: 409 });
+				raceRejected = true;
+				return transition;
+			},
+		);
+		try {
+			expect(
+				await brokerControls.execute("provider.endpoint.set", {
+					provider: "litellm",
+					values: { baseUrl: newUrl },
+					keepStoredKey: true,
+				}),
+			).toMatchObject({ saved: true });
+			expect(raceRejected).toBe(true);
+			expect(serverStore.listAuthCredentials("litellm").map(row => row.credential)).toEqual([
+				{ type: "api_key", key: "sk-legacy-broker", origin: new URL(oldUrl).origin },
+			]);
+			expect(await brokerAuth.peekApiKey("litellm", { baseUrl: newUrl })).toBeUndefined();
+		} finally {
+			begin.mockRestore();
+			refresh.mockRestore();
+			refreshProvider.mockRestore();
+			await brokerControls.close();
+			await brokerSession.dispose();
+			await handle.close();
+			brokerAuth.close();
+			remoteStore.close();
+			serverStorage.close();
+			serverStore.close();
 		}
 	});
 

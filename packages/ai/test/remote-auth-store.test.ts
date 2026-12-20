@@ -645,6 +645,44 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		remoteStore.close();
 	});
 
+	test("origin transition guard rejects concurrent originless broker uploads until released", async () => {
+		const provider = "guarded-broker-origin";
+		const oldBase = "https://old.guarded.example/v1";
+		const oldOrigin = "https://old.guarded.example";
+		serverStore!.saveApiKey(provider, "legacy-unbound");
+		await serverStorage!.reload();
+
+		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
+		const initialResult = await brokerClient.fetchSnapshot();
+		if (initialResult.status !== 200) throw new Error("expected snapshot");
+		const remoteStore = new RemoteAuthCredentialStore({
+			client: brokerClient,
+			initialSnapshot: initialResult.snapshot,
+			streamSnapshots: false,
+		});
+		const clientStorage = new AuthStorage(remoteStore);
+		await clientStorage.reload();
+		const peerClient = new AuthBrokerClient({ url: handle!.url, token });
+
+		const transition = await clientStorage.beginCredentialOriginTransition(provider, oldBase);
+		expect(transition.bound).toBe(1);
+		await expect(peerClient.uploadCredential(provider, { type: "api_key", key: "peer-race" })).rejects.toMatchObject({
+			status: 409,
+		});
+		await transition.verify();
+		expect(serverStore!.listAuthCredentials(provider).map(row => row.credential)).toEqual([
+			{ type: "api_key", key: "legacy-unbound", origin: oldOrigin },
+		]);
+		await transition.release();
+		await peerClient.uploadCredential(provider, { type: "api_key", key: "peer-after" });
+		expect(serverStore!.listAuthCredentials(provider).map(row => row.credential)).toEqual([
+			{ type: "api_key", key: "legacy-unbound", origin: oldOrigin },
+			{ type: "api_key", key: "peer-after" },
+		]);
+		clientStorage.close();
+		remoteStore.close();
+	});
+
 	test("refuses legacy origin binding on an older broker instead of replacing from the stale snapshot", async () => {
 		const provider = "legacy-old-broker";
 		serverStore!.saveApiKey(provider, "legacy-unbound");

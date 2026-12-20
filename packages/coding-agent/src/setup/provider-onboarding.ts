@@ -5,6 +5,7 @@ import * as path from "node:path";
 import {
 	type AuthStorage,
 	bindCredentialToOrigin,
+	type CredentialOriginTransition,
 	credentialMatchesOrigin,
 	getEnvApiKey,
 	isStoredApiKeyCredentialForProvider,
@@ -222,6 +223,7 @@ type ProviderSetupCredentialStore = Pick<
 			AuthStorage,
 			| "setApiKeyUnlessSignedIn"
 			| "bindUnboundCredentialsToOrigin"
+			| "beginCredentialOriginTransition"
 			| "underCredentialWriteLock"
 			| "listCredentialInventory"
 			| "snapshotBacked"
@@ -568,13 +570,23 @@ async function resolveLiteralApiKeyForProbe(value: string): Promise<string | und
  * update then leaves old rows bound to the old origin, so the new endpoint cannot inherit them.
  * Confirmations never strip or redirect a key; only rows with no binding are fixed here.
  */
-async function bindUnboundCredentialsToOrigin(
+async function beginCredentialOriginTransition(
 	store: ProviderSetupCredentialStore,
 	providerId: string,
 	baseUrl: string,
-): Promise<number> {
-	if (!store.bindUnboundCredentialsToOrigin) return 0;
-	return store.bindUnboundCredentialsToOrigin(providerId, baseUrl);
+): Promise<CredentialOriginTransition | undefined> {
+	if (store.beginCredentialOriginTransition) {
+		const transition = await store.beginCredentialOriginTransition(providerId, baseUrl);
+		try {
+			await transition.verify();
+		} catch (error) {
+			await transition.release();
+			throw error;
+		}
+		return transition;
+	}
+	if (store.bindUnboundCredentialsToOrigin) await store.bindUnboundCredentialsToOrigin(providerId, baseUrl);
+	return undefined;
 }
 
 function assertReplacementEnvResolves(providerId: string, envName: string): void {
@@ -1150,10 +1162,12 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 		const configExistedBeforeCommit = await Bun.file(modelsPath).exists();
 		let configCommitted = false;
 		try {
+			let originTransition: CredentialOriginTransition | undefined;
 			// The SDK may confirm a move while legacy stored rows have no origin binding. Pin
 			// them to the replaced endpoint before the rename, so a crash or a kept key cannot
 			// pair them with the new origin (#8202). CLI/wizard moves with credentials are refused
-			// by the fence below instead.
+			// by the fence below instead. A broker-backed store also holds its provider write
+			// guard across binding and the models.yml rename.
 			if (
 				sdkFenced &&
 				replacedEntry &&
@@ -1162,7 +1176,11 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 				const replacedBaseUrl = replacedEntry.baseUrl;
 				if (endpointOrigin(replacedBaseUrl) !== undefined) {
 					await withCredentialStore(async store => {
-						await bindUnboundCredentialsToOrigin(store, validated.providerId, replacedBaseUrl!);
+						originTransition = await beginCredentialOriginTransition(
+							store,
+							validated.providerId,
+							replacedBaseUrl!,
+						);
 					});
 				}
 			}
@@ -1175,20 +1193,24 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 				);
 				configCommitted = true;
 			};
-			if (needsFence(replacedEntry) || (!replacedEntry && !sdkFenced)) {
-				await withCredentialStore(async store => {
-					await publish(rename => {
-						const commit = (): void => {
-							if (replacedEntry) assertNoInheritedCredential(store, replacedEntry);
-							else assertBoundCredentials(store);
-							if (input.commit) input.commit(rename);
-							else rename();
-						};
-						if (store.underCredentialWriteLock) store.underCredentialWriteLock(commit);
-						else commit();
+			try {
+				if (needsFence(replacedEntry) || (!replacedEntry && !sdkFenced)) {
+					await withCredentialStore(async store => {
+						await publish(rename => {
+							const commit = (): void => {
+								if (replacedEntry) assertNoInheritedCredential(store, replacedEntry);
+								else assertBoundCredentials(store);
+								if (input.commit) input.commit(rename);
+								else rename();
+							};
+							if (store.underCredentialWriteLock) store.underCredentialWriteLock(commit);
+							else commit();
+						});
 					});
-				});
-			} else await publish(input.commit);
+				} else await publish(input.commit);
+			} finally {
+				if (originTransition) await originTransition.release();
+			}
 			// Verify the just-written config through the loader before touching the
 			// credential authority: a disagreement rolls back cleanly with no
 			// credential change instead of stranding a committed config whose stored

@@ -24,6 +24,7 @@ import {
 	type CredentialDispatchTicket,
 	CredentialImportUnsupportedError,
 	type CredentialInventoryRecord,
+	type CredentialOriginTransition,
 	formatOAuthIdentityLabel,
 	type MCPOAuthRefreshClient,
 	type OAuthCredential,
@@ -1066,6 +1067,39 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			}
 			throw error;
 		}
+	}
+
+	/**
+	 * Bind legacy unbound rows on the broker and hold its per-provider credential-write guard
+	 * until the endpoint commit finishes. Concurrent originless uploads are rejected while held.
+	 */
+	async beginCredentialOriginTransitionRemote(provider: string, baseUrl: string): Promise<CredentialOriginTransition> {
+		let response: { bound: number; guard: string };
+		try {
+			response = await this.#client.bindCredentialsToOriginHeld(provider, baseUrl);
+		} catch (error) {
+			if (error instanceof AuthBrokerError && error.status === 404) {
+				throw new AuthBrokerError(
+					"Upgrade the auth broker to support binding legacy credentials before an endpoint move.",
+					{ status: 404, cause: error },
+				);
+			}
+			throw error;
+		}
+		await this.refreshSnapshot();
+		let released = false;
+		return {
+			bound: response.bound,
+			verify: async () => {
+				await this.#client.checkCredentialOriginGuard(provider, baseUrl, response.guard);
+				await this.refreshSnapshot();
+			},
+			release: async () => {
+				if (released) return;
+				released = true;
+				await this.#client.releaseCredentialOriginGuard(provider, response.guard).catch(() => undefined);
+			},
+		};
 	}
 
 	/** Never emulate replacement with separate disable and upload requests. */

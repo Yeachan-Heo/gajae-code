@@ -161,6 +161,25 @@ describe("stored credentials respect the saved destination", () => {
 		expect(store.listAuthCredentials(provider).map(row => row.credential)).toEqual([{ ...key, origin }, boundOther]);
 	});
 
+	test("write-lock origin pin catches an unbound row added after the initial bind", async () => {
+		const auth = new AuthStorage(store);
+		await auth.set(provider, key);
+		expect(await auth.bindUnboundCredentialsToOrigin(provider, baseUrl)).toBe(1);
+		const late = await SqliteAuthCredentialStore.open(path.join(directory, "agent.db"));
+		try {
+			late.upsertAuthCredentialForProvider(provider, { type: "api_key", key: "sk-late-originless" });
+			let inside: string | undefined;
+			auth.underCredentialWriteLockWithOriginPin(provider, baseUrl, () => {
+				inside = store.listAuthCredentials(provider).find(row => row.credential.key === "sk-late-originless")
+					?.credential.origin;
+			});
+			expect(inside).toBe(origin);
+			expect(store.listAuthCredentials(provider).map(row => row.credential.origin)).toEqual([origin, origin]);
+		} finally {
+			late.close();
+		}
+	});
+
 	test("legacy reads do not bind; a same-key re-save survives reopening SQLite", async () => {
 		const auth = new AuthStorage(store);
 		await auth.set(provider, key);

@@ -592,6 +592,16 @@ export interface BindUnboundCredentialsToOriginOptions {
 	excludeBrokerRestrictedLocalInference?: boolean;
 }
 
+/** Handed to a caller that is committing a provider endpoint origin change. */
+export interface CredentialOriginTransition {
+	/** Rows bound when the transition began. */
+	readonly bound: number;
+	/** Re-run the origin pin and verify no originless row remains under the held guard. */
+	verify(): Promise<void>;
+	/** Release any broker-side credential-write guard held for this transition. */
+	release(): Promise<void>;
+}
+
 export interface AuthCredentialStore {
 	close(): void;
 	refreshSnapshot?(signal?: AbortSignal): Promise<unknown>;
@@ -840,6 +850,11 @@ export interface AuthCredentialStore {
 	 * Returns the number of rows bound and refreshes the snapshot.
 	 */
 	bindUnboundCredentialsToOriginRemote?(provider: string, baseUrl: string): Promise<number>;
+	/**
+	 * Optional async hook that pins legacy unbound rows to `baseUrl`'s origin on a remote
+	 * store and holds a provider credential-write guard until the endpoint commit finishes.
+	 */
+	beginCredentialOriginTransitionRemote?(provider: string, baseUrl: string): Promise<CredentialOriginTransition>;
 	/**
 	 * Optional async write hook for clearing every credential for a provider
 	 * (logout or a provider-wide invalidation). Remote stores must perform this
@@ -4444,6 +4459,69 @@ export class AuthStorage {
 			this.#resetProviderAssignments(storageProvider);
 		}
 		return changed;
+	}
+
+	/**
+	 * Begin pinning legacy unbound rows for an endpoint move. On a snapshot-backed remote store
+	 * this also takes a broker-side provider credential-write guard so no concurrent originless
+	 * upload can land between binding and the models.yml commit. The returned transition must be
+	 * verified and released by the caller.
+	 */
+	async beginCredentialOriginTransition(provider: string, baseUrl: string): Promise<CredentialOriginTransition> {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const remote = this.#store.beginCredentialOriginTransitionRemote;
+		if (remote) {
+			const transition = await remote.call(this.#store, storageProvider, baseUrl);
+			if (transition.bound > 0) {
+				const latestRows = this.#store.listAuthCredentials(storageProvider);
+				this.#setStoredCredentials(
+					storageProvider,
+					latestRows.map(row => ({ id: row.id, credential: row.credential, revision: row.revision })),
+				);
+				this.#resetProviderAssignments(storageProvider);
+			}
+			return transition;
+		}
+		const changed = await this.bindUnboundCredentialsToOrigin(provider, baseUrl);
+		return {
+			bound: changed,
+			verify: async () => undefined,
+			release: async () => undefined,
+		};
+	}
+
+	/**
+	 * Local form of the final origin check: run `fn` under the SQLite write lock after pinning any
+	 * remaining unbound rows to `baseUrl` in the same transaction. Stores without a synchronous
+	 * write lock (a broker, guarded by its transition) just run `fn`.
+	 */
+	underCredentialWriteLockWithOriginPin<T>(provider: string, baseUrl: string, fn: () => T): T {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const lock = this.#store.withWriteLock;
+		const bind = this.#store.bindUnboundCredentialsToOrigin;
+		if (!lock || !bind) return fn();
+		let changed = 0;
+		const result = lock.call(this.#store, () => {
+			changed = bind.call(this.#store, storageProvider, baseUrl);
+			const remaining = this.#store
+				.listAuthCredentials(storageProvider)
+				.filter(
+					row =>
+						row.credential.origin === undefined &&
+						!isBrokerRestrictedLocalInferenceCredential(storageProvider, row.credential),
+				);
+			if (remaining.length > 0) throw new Error("Unbound credentials remain while changing a provider origin.");
+			return fn();
+		});
+		if (changed > 0) {
+			const latestRows = this.#store.listAuthCredentials(storageProvider);
+			this.#setStoredCredentials(
+				storageProvider,
+				latestRows.map(row => ({ id: row.id, credential: row.credential, revision: row.revision })),
+			);
+			this.#resetProviderAssignments(storageProvider);
+		}
+		return result;
 	}
 	/**
 	/**
