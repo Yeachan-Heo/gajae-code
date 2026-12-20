@@ -49,6 +49,8 @@ function createSelector(
 	options: {
 		temporaryOnly?: boolean;
 		roleRate?: (model: Model) => number | null;
+		activeModelProfile?: string;
+		configuredDefaultChain?: readonly string[];
 		onRoleDefaultsChanged?: (change: ModelRoleDefaultsChange) => void;
 	} = {},
 ) {
@@ -84,6 +86,8 @@ function createSelector(
 			rolesFirst: true,
 			temporaryOnly: options.temporaryOnly,
 			roleRate: options.roleRate,
+			activeModelProfile: options.activeModelProfile,
+			configuredDefaultChain: options.configuredDefaultChain,
 			onRoleDefaultsChanged: change => {
 				changes.push(change);
 				options.onRoleDefaultsChanged?.(change);
@@ -379,6 +383,27 @@ test("task agent override chain edits use the separate overrides path and emit a
 			chain: [id(gpt4o), id(gpt4oMini)],
 		}),
 	]);
+});
+
+test("inline thinking edit under an active preset reads the preset override chain instead of global defaults", async () => {
+	const gpt5 = getBundledModel("openai", "gpt-5")!;
+	const settings = Settings.isolated({
+		modelRoles: { default: id(o3) },
+		"task.agentModelOverrides": { executor: id(gpt5) },
+	});
+	settings.override("task.agentModelOverrides", { executor: `${id(gpt5)}:low` });
+	const s = createSelector(settings, [o3, gpt5], { activeModelProfile: "deepseek" });
+	await settle();
+	s.press(down, "t");
+	await settle();
+	expect(s.changes).toEqual([
+		expect.objectContaining({
+			role: "executor",
+			target: "task.agentModelOverrides",
+			chain: [`${id(gpt5)}:medium`],
+		}),
+	]);
+	expect(s.view()).not.toContain("No selectable effort");
 });
 
 test("failed atomic save surfaces an error and leaves settings unchanged", async () => {

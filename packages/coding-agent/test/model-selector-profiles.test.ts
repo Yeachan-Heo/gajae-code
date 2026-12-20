@@ -160,8 +160,15 @@ function createControllerContext(options: { missingCredentials?: boolean } = {})
 		thinkingLevel: ThinkingLevel.Low as ThinkingLevel | undefined,
 		sessionId: "session-1",
 		scopedModels: [],
+		messages: [],
 		modelRegistry: createRegistry(options),
 		markUserModelSelection,
+		isFastForProvider: () => false,
+		isFastForSubagentProvider: () => false,
+		isFastModeActive: () => false,
+		isUltrafastForProvider: () => false,
+		isUltrafastForSubagentProvider: () => false,
+		isUltrafastActive: () => false,
 		async withSdkControlMutation<T>(body: () => Promise<T>): Promise<T> {
 			return body();
 		},
@@ -1281,5 +1288,140 @@ describe("model selector profiles", () => {
 		expect(session.setModelTemporaryCalls).toEqual([]);
 		expect(session.model).toBe(alternateModel);
 		expect(settings.get("modelProfile.default")).toBe("old-profile");
+	});
+
+	test("inline role edit under an active preset materializes effective roles and shows custom", async () => {
+		setThemeInstance(testTheme);
+		const { ctx, settings, session } = createControllerContext();
+		settings.set("modelProfile.default", "profile-a");
+		settings.set("modelProfile.ownership", {
+			schemaVersion: 1,
+			version: 1,
+			marker: { kind: "profile", profile: "profile-a" },
+		} as never);
+		settings.override("modelRoles", {});
+		settings.override("task.agentModelOverrides", { executor: "provider-a/alternate" });
+		session.setActiveModelProfile("profile-a", true);
+		session.model = defaultModel;
+		session.thinkingLevel = ThinkingLevel.High;
+		session.configuredChains.default = ["provider-a/default:high"];
+		const controller = new SelectorController(ctx as never);
+
+		controller.showModelSelector();
+		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		let rendered = normalizeRenderedText(selector.render(220).join("\n"));
+		expect(rendered).toContain("Preset: Profile Alpha");
+		expect(rendered).toContain("provider-a/alternate");
+
+		// Add a retry inline to the preset-overridden executor row (the old global chain was empty).
+		selector.handleInput("\x1b[B");
+		selector.handleInput("f");
+		for (const char of "provider-a/default") selector.handleInput(char);
+		selector.handleInput("\r");
+		for (let i = 0; i < 100; i++) {
+			const ownership = settings.getGlobal("modelProfile.ownership") as { marker?: { kind?: string } } | undefined;
+			if (ownership?.marker?.kind === "cleared") break;
+			await Bun.sleep(5);
+		}
+		await Bun.sleep(0);
+
+		rendered = normalizeRenderedText(selector.render(220).join("\n"));
+		expect(rendered).toContain("Preset: custom");
+		expect(rendered).not.toContain("Preset: Profile Alpha");
+		expect(rendered).toContain("retry 1");
+		expect(rendered).toContain("provider-a/default");
+		expect(settings.get("task.agentModelOverrides").executor).toEqual(["provider-a/alternate", "provider-a/default"]);
+		expect(session.getActiveModelProfile()).toBeUndefined();
+		expect(settings.getGlobal("modelProfile.default")).toBeUndefined();
+	});
+
+	test("fresh active preset renders its own role rows and thinking levels", async () => {
+		setThemeInstance(testTheme);
+		const settings = Settings.isolated({
+			modelRoles: { default: "provider-a/global-default:low", executor: "provider-a/global-executor" },
+			"task.agentModelOverrides": { executor: "provider-a/global-executor" },
+		});
+		settings.override("task.agentModelOverrides", { executor: "provider-a/alternate" });
+		const selector = createSelector(() => {}, {
+			rolesFirst: true,
+			settings,
+			currentModel: defaultModel,
+			currentThinkingLevel: ThinkingLevel.High,
+			activeModelProfile: "profile-a",
+			configuredDefaultChain: ["provider-a/default:high"],
+		});
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const rendered = normalizeRenderedText(selector.render(220).join("\n"));
+		expect(rendered).toContain("Preset: Profile Alpha");
+		expect(rendered).toContain("provider-a/default (high)");
+		expect(rendered).toContain("provider-a/alternate");
+		expect(rendered).not.toContain("provider-a/global-default");
+		expect(rendered).not.toContain("provider-a/global-executor");
+	});
+
+	test("switching the active preset refreshes label and rows without leaking the previous preset", async () => {
+		setThemeInstance(testTheme);
+		const settings = Settings.isolated();
+		settings.override("task.agentModelOverrides", { executor: "provider-a/alternate" });
+		const selector = createSelector(() => {}, {
+			rolesFirst: true,
+			settings,
+			currentModel: defaultModel,
+			currentThinkingLevel: ThinkingLevel.High,
+			activeModelProfile: "profile-a",
+			configuredDefaultChain: ["provider-a/default:high"],
+		});
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		expect(normalizeRenderedText(selector.render(220).join("\n"))).toContain("provider-a/alternate");
+
+		settings.clearOverride("task.agentModelOverrides");
+		selector.refreshRoleAssignments({
+			activeModelProfile: "codex-eco",
+			configuredDefaultChain: ["provider-b/default"],
+			currentModel: providerBDefault,
+			currentThinkingLevel: ThinkingLevel.Inherit,
+		});
+		const rendered = normalizeRenderedText(selector.render(220).join("\n"));
+		expect(rendered).toContain("Preset: Codex Eco");
+		expect(rendered).toContain("provider-b/default");
+		expect(rendered).not.toContain("provider-a/alternate");
+		expect(rendered).toContain("Auto · inherits default");
+	});
+
+	test("direct /model <preset> state renders only the selected preset mapping", async () => {
+		setThemeInstance(testTheme);
+		const selector = createSelector(() => {}, {
+			rolesFirst: true,
+			settings: Settings.isolated(),
+			currentModel: providerBDefault,
+			currentThinkingLevel: ThinkingLevel.Inherit,
+			activeModelProfile: "codex-eco",
+			configuredDefaultChain: ["provider-b/default"],
+		});
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const rendered = normalizeRenderedText(selector.render(220).join("\n"));
+		expect(rendered).toContain("Preset: Codex Eco");
+		expect(rendered).toContain("provider-b/default");
+		expect(rendered).not.toContain("provider-a/alternate");
+		expect(rendered).toContain("Auto · inherits default");
+	});
+
+	test("no active preset renders no preset label even when a saved default exists", async () => {
+		setThemeInstance(testTheme);
+		const { ctx } = createControllerContext();
+		const controller = new SelectorController(ctx as never);
+		controller.showModelSelector();
+		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const rendered = normalizeRenderedText(selector.render(220).join("\n"));
+		expect(rendered).not.toContain("Preset:");
+		expect(rendered).not.toContain("old-profile");
+		expect(rendered).toContain("provider-a/original-executor");
 	});
 });

@@ -34,7 +34,7 @@ import {
 import { formatModelProfileDisplayLabel, recommendModelProfileForProvider } from "../../config/model-profiles";
 import { GJC_MODEL_ASSIGNMENT_TARGETS, type GjcModelAssignmentTargetId } from "../../config/model-registry";
 import { formatModelSelectorValue } from "../../config/model-resolver";
-import { selectorHead } from "../../config/model-selector-value";
+import { type ModelSelectorValue, selectorHead } from "../../config/model-selector-value";
 import type { ModelProfileConfig } from "../../config/models-config-schema";
 import { type Settings, settings } from "../../config/settings";
 import type { SettingValue } from "../../config/settings-schema";
@@ -518,10 +518,12 @@ export class SelectorController {
 	refreshConfiguration(): void {
 		if (this.ctx.isStopped?.()) return;
 		this.#applyStatusLineSettings();
+		const activeModelProfile = this.ctx.session.getActiveModelProfile();
 		this.#modelSelector?.refreshRoleAssignments({
 			currentModel: this.ctx.session.model,
 			currentThinkingLevel: this.ctx.session.thinkingLevel,
-			activeModelProfile: this.ctx.session.getActiveModelProfile(),
+			activeModelProfile,
+			configuredDefaultChain: activeModelProfile ? this.ctx.session.getConfiguredModelChain?.("default") : undefined,
 		});
 		this.#modelSelector?.refreshPresetProfiles();
 		this.#settingsSelector?.refreshFromConfiguration([...this.ctx.session.modelRegistry.getModelProfiles().keys()]);
@@ -871,11 +873,12 @@ export class SelectorController {
 		const activeProfile = this.ctx.session.getActiveModelProfile?.();
 		let deletedProfile: ModelProfileConfig | undefined;
 		const refreshSelectorState = (refreshedProfileName?: string): void => {
+			const activeProfile = this.ctx.session.getActiveModelProfile?.();
 			modelSelector.refreshRoleAssignments({
 				currentModel: this.ctx.session.model,
 				currentThinkingLevel: this.ctx.session.thinkingLevel,
-				activeModelProfile:
-					this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default"),
+				activeModelProfile: activeProfile,
+				configuredDefaultChain: activeProfile ? this.ctx.session.getConfiguredModelChain?.("default") : undefined,
 			});
 			modelSelector.refreshPresetProfiles(refreshedProfileName);
 		};
@@ -1693,11 +1696,14 @@ export class SelectorController {
 		this.showSelector(done => {
 			let modelSelector: ModelSelectorComponent;
 			const refreshRoleAssignments = () => {
+				const activeProfile = this.ctx.session.getActiveModelProfile?.();
 				modelSelector.refreshRoleAssignments({
 					currentModel: this.ctx.session.model,
 					currentThinkingLevel: this.ctx.session.thinkingLevel,
-					activeModelProfile:
-						this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default"),
+					activeModelProfile: activeProfile,
+					configuredDefaultChain: activeProfile
+						? this.ctx.session.getConfiguredModelChain?.("default")
+						: undefined,
 				});
 			};
 			modelSelector = new ModelSelectorComponent(
@@ -1900,11 +1906,14 @@ export class SelectorController {
 									this.#defaultModelChangePending = false;
 								}
 							}
+							const activeProfile = this.ctx.session.getActiveModelProfile?.();
 							modelSelector.refreshRoleAssignments({
 								currentModel: this.ctx.session.model,
 								currentThinkingLevel: this.ctx.session.thinkingLevel,
-								activeModelProfile:
-									this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default"),
+								activeModelProfile: activeProfile,
+								configuredDefaultChain: activeProfile
+									? this.ctx.session.getConfiguredModelChain?.("default")
+									: undefined,
 							});
 							// A DEFAULT pick awaited setModel: a newer recorded choice keeps the MRU head.
 							if (defaultUsageSequence !== undefined)
@@ -2039,8 +2048,10 @@ export class SelectorController {
 					renderScope: "layout",
 					sessionId: this.ctx.session.credentialSessionId,
 					currentThinkingLevel: this.ctx.session.thinkingLevel,
-					activeModelProfile:
-						this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default"),
+					activeModelProfile: this.ctx.session.getActiveModelProfile?.(),
+					configuredDefaultChain: this.ctx.session.getActiveModelProfile?.()
+						? this.ctx.session.getConfiguredModelChain?.("default")
+						: undefined,
 					roleRate: model => {
 						const last = this.ctx.session.messages.findLast(
 							message =>
@@ -2053,7 +2064,25 @@ export class SelectorController {
 						return last?.role === "assistant" ? calculateTokensPerSecond([last], false) : null;
 					},
 					onRoleDefaultsChanged: async change => {
-						if (change.role === "default" && change.target === "modelRoles" && change.chain) {
+						let materialized = false;
+						if (change.role && change.target && change.chain) {
+							const targetId = change.role as GjcModelAssignmentTargetId;
+							if (Object.hasOwn(GJC_MODEL_ASSIGNMENT_TARGETS, targetId)) {
+								const value: ModelSelectorValue | null =
+									change.chain.length === 0
+										? null
+										: change.chain.length === 1
+											? change.chain[0]!
+											: [...change.chain];
+								materialized = await materializeActiveModelProfileAssignments({
+									session: this.ctx.session,
+									settings: this.ctx.settings,
+									observedOwnership: readDurableModelProfileOwnership(this.ctx.settings),
+									assignments: new Map([[targetId, value]]),
+								});
+							}
+						}
+						if (!materialized && change.role === "default" && change.target === "modelRoles" && change.chain) {
 							this.ctx.session.setConfiguredModelChain?.("default", change.chain, "modelRoles");
 						}
 						refreshRoleAssignments();
@@ -2962,7 +2991,7 @@ export class SelectorController {
 			return;
 		}
 
-		const activeProfile = this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default");
+		const activeProfile = this.ctx.session.getActiveModelProfile?.();
 		if (activeProfile) {
 			this.ctx.showStatus(`Preset ${recommendedProfile.name} is available in /model.`);
 			return;

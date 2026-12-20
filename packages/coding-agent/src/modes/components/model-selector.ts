@@ -42,6 +42,7 @@ import {
 	tryResolveProxyProviderId,
 } from "../../config/model-profile-activation";
 import { isModelProfileProviderAvailable } from "../../config/model-profile-contract";
+import { readDurableModelProfileOwnership } from "../../config/model-profile-ownership";
 import {
 	deriveModelProfileMappedProviders,
 	getModelProfilePresentation,
@@ -935,24 +936,41 @@ export class ModelSelectorComponent extends Container {
 		};
 		for (const name of getKnownRoleIds(this.#settings)) add(name);
 		for (const name of this.#settings.getGlobal("cycleOrder") ?? []) add(name);
-		for (const name of Object.keys(this.#settings.getGlobal("modelRoles") ?? {})) add(name);
+		const modelRoles = this.#activeModelProfile
+			? this.#settings.get("modelRoles")
+			: this.#settings.getGlobal("modelRoles");
+		for (const name of Object.keys(modelRoles ?? {})) add(name);
 		return roles;
 	}
 
-	#globalRoleValue(role: ModelRoleTarget): ModelSelectorValue | undefined {
+	#effectiveRoleValue(role: ModelRoleTarget): ModelSelectorValue | undefined {
+		if (this.#activeModelProfile) {
+			return role.path === "modelRoles"
+				? this.#settings.getModelRole(role.name)
+				: this.#settings.get("task.agentModelOverrides")[role.name];
+		}
 		return role.path === "modelRoles"
 			? this.#settings.getGlobal("modelRoles")?.[role.name]
 			: this.#settings.getGlobal("task.agentModelOverrides")?.[role.name];
 	}
 
-	#globalRoleChain(role: ModelRoleTarget): string[] {
-		return normalizeModelSelectorValue(this.#globalRoleValue(role));
+	#effectiveRoleChain(role: ModelRoleTarget): string[] {
+		if (
+			this.#activeModelProfile &&
+			role.path === "modelRoles" &&
+			role.name === "default" &&
+			this.#configuredDefaultChain &&
+			this.#configuredDefaultChain.length > 0
+		) {
+			return [...this.#configuredDefaultChain];
+		}
+		return normalizeModelSelectorValue(this.#effectiveRoleValue(role));
 	}
 
 	#roleRows(): ModelRoleRow[] {
 		const rows: ModelRoleRow[] = [];
 		for (const role of this.#roleDescriptors()) {
-			const count = Math.max(1, this.#globalRoleChain(role).length);
+			const count = Math.max(1, this.#effectiveRoleChain(role).length);
 			for (let index = 0; index < count; index++) rows.push({ role, index });
 		}
 		return rows;
@@ -1040,11 +1058,17 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	refreshRoleAssignments(
-		options: { currentModel?: Model; currentThinkingLevel?: ThinkingLevel; activeModelProfile?: string } = {},
+		options: {
+			currentModel?: Model;
+			currentThinkingLevel?: ThinkingLevel;
+			activeModelProfile?: string;
+			configuredDefaultChain?: readonly string[];
+		} = {},
 	): void {
 		if ("currentModel" in options) this.#currentModel = options.currentModel;
 		if ("currentThinkingLevel" in options) this.#currentThinkingLevel = options.currentThinkingLevel;
 		if ("activeModelProfile" in options) this.#activeModelProfile = options.activeModelProfile;
+		if ("configuredDefaultChain" in options) this.#configuredDefaultChain = options.configuredDefaultChain;
 		this.#refreshCatalogView();
 	}
 
@@ -1383,11 +1407,8 @@ export class ModelSelectorComponent extends Container {
 			render: width => {
 				const pickingRole = this.#assigningRole ?? this.#roleEditRequest?.role.name;
 				const title = pickingRole ? `Assign ${pickingRole}` : this.#temporaryOnly ? "Session model" : "Models";
-				const profile = this.#activeModelProfile;
-				const definition = profile ? this.#getProfileByName(profile) : undefined;
-				const preset = profile
-					? ` · Preset: ${definition ? getModelProfilePresentation(definition).displayName : profile}`
-					: "";
+				const presetLabel = this.#getActivePresetLabel();
+				const preset = presetLabel ? ` · Preset: ${presetLabel}` : "";
 				return [
 					truncateToWidth(
 						`${theme.fg("accent", title)} · ${this.#getActiveTab().label} · Tab scope${theme.fg("dim", preset)}`,
@@ -1596,7 +1617,7 @@ export class ModelSelectorComponent extends Container {
 
 	#openRoleChainPicker(role: ModelRoleTarget, index: number, append: boolean): void {
 		this.#roleNotice = "";
-		const existing = this.#globalRoleChain(role);
+		const existing = this.#effectiveRoleChain(role);
 		if (append && existing.length === 0) {
 			this.#roleNotice = "Pick a primary first";
 			this.#requestRender();
@@ -1723,7 +1744,7 @@ export class ModelSelectorComponent extends Container {
 
 	#handleRoleRowAction(keyData: string, row: ModelRoleRow): void {
 		const { role, index } = row;
-		const chain = this.#globalRoleChain(role);
+		const chain = this.#effectiveRoleChain(role);
 		const focus = { role: role.name, index };
 		if (keyData === "f") {
 			this.#openRoleChainPicker(role, chain.length, true);
@@ -2553,6 +2574,19 @@ export class ModelSelectorComponent extends Container {
 		this.#requestRender();
 	}
 
+	#getActivePresetLabel(): string | undefined {
+		if (this.#activeModelProfile) {
+			const profile = this.#getProfileByName(this.#activeModelProfile);
+			return profile ? getModelProfilePresentation(profile).displayName : this.#activeModelProfile;
+		}
+		try {
+			if (readDurableModelProfileOwnership(this.#settings).marker.kind === "cleared") return "custom";
+		} catch {
+			// Invalid ownership is surfaced by settings diagnostics; keep the header neutral here.
+		}
+		return undefined;
+	}
+
 	/**
 	 * "What is this session running right now" summary for the preset landing
 	 * header: active preset (when one is applied), the effective current model
@@ -2562,10 +2596,9 @@ export class ModelSelectorComponent extends Container {
 	#formatCurrentSessionLines(): string[] {
 		const lines: string[] = [];
 		const parts: string[] = [];
-		if (this.#activeModelProfile) {
-			const profile = this.#getProfileByName(this.#activeModelProfile);
-			const displayName = profile ? getModelProfilePresentation(profile).displayName : this.#activeModelProfile;
-			parts.push(`preset ${theme.fg("accent", displayName)}`);
+		const presetLabel = this.#getActivePresetLabel();
+		if (presetLabel) {
+			parts.push(`preset ${theme.fg("accent", presetLabel)}`);
 		}
 		if (this.#currentModel) {
 			parts.push(this.#formatAssignedModelLabel(this.#currentModel, this.#currentThinkingLevel));
@@ -3262,7 +3295,7 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#formatRoleChainEntry(role: ModelRoleTarget, index: number): string {
-		const raw = this.#globalRoleChain(role)[index];
+		const raw = this.#effectiveRoleChain(role)[index];
 		if (!raw) return role.name === "default" ? "unset" : "inherits default";
 		const allModels = this.#modelRegistry.getAll(this.#authSessionId);
 		const resolved = resolveModelRoleValue(raw, allModels, {

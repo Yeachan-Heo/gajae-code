@@ -193,21 +193,26 @@ describe("/model <preset> activation", () => {
 
 	test("/modelpreset lists only saved names and cancels without selection or default mutation", async () => {
 		const { ctx, settings, run } = pickerFixture();
+		ctx.session.setActiveModelProfile("grok");
+		settings.set("modelProfile.default", "grok");
 		const before = settings.get("modelProfile.default");
 		expect(await run()).toBe(true);
 		expect(ctx.showHookSelector).toHaveBeenCalledWith("Switch to model preset", ["deepseek", "gpt", "grok"]);
 		expect(ctx.session.markUserModelSelection).not.toHaveBeenCalled();
 		expect(activateSpy).not.toHaveBeenCalled();
+		expect(ctx.session.getActiveModelProfile()).toBe("grok");
 		expect(settings.get("modelProfile.default")).toBe(before);
 	});
 
 	test("/modelpreset switches exactly once without saving a default", async () => {
-		const { ctx, run } = pickerFixture("gpt");
+		const { ctx, settings, run } = pickerFixture("gpt");
+		settings.set("modelProfile.default", "deepseek");
 		await run();
 		expect(activateSpy).toHaveBeenCalledTimes(1);
 		expect(activateSpy.mock.calls[0]![0].profileName).toBe("gpt");
 		expect(activateSpy.mock.calls[0]![1]).toEqual({ persistDefault: false });
 		expect(ctx.showStatus).toHaveBeenCalledWith("Model profile: gpt");
+		expect(settings.get("modelProfile.default")).toBe("deepseek");
 	});
 
 	test("/modelpreset guides creation when only catalog profiles exist", async () => {

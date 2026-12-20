@@ -334,6 +334,8 @@ export interface MaterializeModelProfileAssignmentOptions {
 	selector: string;
 }
 
+export type MaterializedModelAssignmentValue = ModelSelectorValue | null;
+
 export interface MaterializeModelProfileAssignmentsOptions {
 	session: Pick<
 		ModelProfileActivationSession,
@@ -362,24 +364,30 @@ export interface MaterializeModelProfileAssignmentsOptions {
 	>;
 	observedOwnership?: DurableModelProfileOwnership;
 	validateCurrent?: () => void;
-	assignments: ReadonlyMap<GjcModelAssignmentTargetId, string> | Partial<Record<GjcModelAssignmentTargetId, string>>;
+	assignments:
+		| ReadonlyMap<GjcModelAssignmentTargetId, MaterializedModelAssignmentValue>
+		| Partial<Record<GjcModelAssignmentTargetId, MaterializedModelAssignmentValue>>;
 }
 
 function isReadonlyAssignmentMap(
-	assignments: ReadonlyMap<GjcModelAssignmentTargetId, string> | Partial<Record<GjcModelAssignmentTargetId, string>>,
-): assignments is ReadonlyMap<GjcModelAssignmentTargetId, string> {
+	assignments:
+		| ReadonlyMap<GjcModelAssignmentTargetId, MaterializedModelAssignmentValue>
+		| Partial<Record<GjcModelAssignmentTargetId, MaterializedModelAssignmentValue>>,
+): assignments is ReadonlyMap<GjcModelAssignmentTargetId, MaterializedModelAssignmentValue> {
 	return typeof (assignments as { entries?: unknown }).entries === "function";
 }
 
 function getMaterializedAssignments(
-	assignments: ReadonlyMap<GjcModelAssignmentTargetId, string> | Partial<Record<GjcModelAssignmentTargetId, string>>,
-): Array<[GjcModelAssignmentTargetId, string]> {
+	assignments:
+		| ReadonlyMap<GjcModelAssignmentTargetId, MaterializedModelAssignmentValue>
+		| Partial<Record<GjcModelAssignmentTargetId, MaterializedModelAssignmentValue>>,
+): Array<[GjcModelAssignmentTargetId, MaterializedModelAssignmentValue]> {
 	if (isReadonlyAssignmentMap(assignments)) return [...assignments.entries()];
-	const assignmentRecord: Partial<Record<GjcModelAssignmentTargetId, string>> = assignments;
-	const result: Array<[GjcModelAssignmentTargetId, string]> = [];
+	const assignmentRecord: Partial<Record<GjcModelAssignmentTargetId, MaterializedModelAssignmentValue>> = assignments;
+	const result: Array<[GjcModelAssignmentTargetId, MaterializedModelAssignmentValue]> = [];
 	for (const role of Object.keys(assignmentRecord) as GjcModelAssignmentTargetId[]) {
-		const selector = assignmentRecord[role];
-		if (selector !== undefined) result.push([role, selector]);
+		if (!Object.hasOwn(assignmentRecord, role)) continue;
+		result.push([role, assignmentRecord[role] ?? null]);
 	}
 	return result;
 }
@@ -771,10 +779,11 @@ export async function materializeActiveModelProfileAssignments(
 
 	for (const [role, selector] of materializedAssignments) {
 		const target = GJC_MODEL_ASSIGNMENT_TARGETS[role];
-		if (target.settingsPath === "modelRoles") {
-			nextModelRoles[role] = selector;
+		const record = target.settingsPath === "modelRoles" ? nextModelRoles : nextAgentModelOverrides;
+		if (selector === null || normalizeModelSelectorValue(selector).length === 0) {
+			delete record[role];
 		} else {
-			nextAgentModelOverrides[role] = selector;
+			record[role] = selector;
 		}
 	}
 
