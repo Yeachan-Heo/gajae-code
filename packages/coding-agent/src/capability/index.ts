@@ -518,9 +518,7 @@ export async function loadCapabilityForHome<T>(
 	const userAgentStats = await fs.stat(userAgentDir, { bigint: true }).catch(() => null);
 	const userAgentIdentity = userAgentStats ? { dev: userAgentStats.dev, ino: userAgentStats.ino } : null;
 	const skipNativeProjectRoot =
-		capability.id === "mcps" &&
-		isolatedOptions.excludeProjectScope === true &&
-		effectiveProviderIds.has("native");
+		capability.id === "mcps" && isolatedOptions.excludeProjectScope === true && effectiveProviderIds.has("native");
 	await assertExplicitHomeRoots(
 		canonicalHome,
 		cwd,
