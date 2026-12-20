@@ -574,6 +574,34 @@ function redactSourceCredentials(content: string): string {
 
 /** Scan credential values independently in each projected side before line-bounded rules. */
 function redactMultilineQuotedCredentials(text: string, rules: CredentialRedactionRules): string {
+	const isBoundaryAfterClosingQuote = (index: number): boolean => {
+		if (index >= text.length) return true;
+		const next = text[index];
+		if (/\s/.test(next) || ",;)}:.]".includes(next)) return true;
+		return next === ">" || (next === "/" && text[index + 1] === ">");
+	};
+	const hasIndentedContinuation = (start: number, end: number): boolean => {
+		let lineStart = text.indexOf("\n", start);
+		if (lineStart < 0 || lineStart >= end) return false;
+		lineStart += 1;
+		let sawIndentedContinuation = false;
+		while (lineStart <= end) {
+			const newline = text.indexOf("\n", lineStart);
+			const closesOnLine = newline < 0 || newline > end;
+			const lineEnd = closesOnLine ? end : newline;
+			let contentEnd = lineEnd;
+			if (contentEnd > lineStart && text[contentEnd - 1] === "\r") contentEnd -= 1;
+			const hasContent = contentEnd > lineStart;
+			if (hasContent) {
+				const indented = text[lineStart] === " " || text[lineStart] === "\t";
+				if (indented) sawIndentedContinuation = true;
+				else if (!closesOnLine || !sawIndentedContinuation) return false;
+			}
+			if (closesOnLine) break;
+			lineStart = newline + 1;
+		}
+		return true;
+	};
 	for (const prefix of [rules.assignmentPrefix, rules.camelAssignmentPrefix]) {
 		const pattern = new RegExp(`${prefix}(["'\x60])`, prefix === rules.assignmentPrefix ? "gi" : "g");
 		let output = "";
@@ -589,16 +617,25 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 				}
 				if (text[end] === quote) break;
 			}
+			const closed = end < text.length;
 			const value = text.slice(start, end);
-			if (value.includes("\n")) {
-				output +=
-					text.slice(copied, start) +
-					value
-						.split("\n")
-						.map(() => "«redacted»")
-						.join("\n");
-				copied = end;
+			if (
+				!closed ||
+				!value.includes("\n") ||
+				!hasIndentedContinuation(start, end) ||
+				!isBoundaryAfterClosingQuote(end + 1)
+			) {
+				// Not a closed, indented multiline scalar: leave it to the line-bounded rules.
+				pattern.lastIndex = start;
+				continue;
 			}
+			output +=
+				text.slice(copied, start) +
+				value
+					.split("\n")
+					.map(() => "«redacted»")
+					.join("\n");
+			copied = end;
 			pattern.lastIndex = Math.min(end + 1, text.length);
 		}
 		if (copied > 0) text = output + text.slice(copied);
