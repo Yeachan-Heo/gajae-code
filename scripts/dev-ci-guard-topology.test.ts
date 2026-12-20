@@ -574,7 +574,7 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 		// The planner's own `ci-selftest` command is the definition this fixed rail
 		// mirrors, so compare against it: a seventh meta test added to the planner
 		// must not leave the independent rail running yesterday's six.
-		const plannerSelftest = planTargetedTasks(["scripts/dev-ci-guard-topology.test.ts"], [], []).find(task => task.key === "ci-selftest");
+		const plannerSelftest = (await planTargetedTasks(["scripts/dev-ci-guard-topology.test.ts"], [], [])).find(task => task.key === "ci-selftest");
 		expect(plannerSelftest?.command.slice(2)).toEqual(
 			invocation
 				.trim()
