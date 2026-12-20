@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import { isRecord } from "@gajae-code/utils";
+import { canonicalPersistedDeviceId } from "../../sdk/session-readonly/inspection";
 import type { SessionStorageFileIdentity } from "../session-storage";
 import {
 	assertSessionRoot,
@@ -146,6 +147,7 @@ export function parseManagedGcRetirementReceipt(
 	scopeDigest: string,
 	ownerContext: TaskArtifactOwnerStorageContext,
 	target: ManagedGcSessionRetirementTarget,
+	platform: NodeJS.Platform = process.platform,
 ): ManagedGcSessionRetirementReceipt {
 	if (!isRecord(value)) throw new Error("task_artifact_owner_continuation_corrupt");
 	const { locator: targetLocator, identity: targetIdentity } = validateTarget(ownerContext, target);
@@ -202,8 +204,21 @@ export function parseManagedGcRetirementReceipt(
 			(!Number.isSafeInteger(record.ownerRetirementAttempt) || (record.ownerRetirementAttempt as number) < 1))
 	)
 		throw new Error("task_artifact_owner_continuation_mismatch");
-	const identity = managedGcRetirementIdentityValue(record.transcriptIdentity);
-	if (!sameIdentity(identity, targetIdentity)) throw new Error("task_artifact_owner_continuation_transcript_replaced");
+	const parsedIdentity = managedGcRetirementIdentityValue(record.transcriptIdentity);
+	const identity: SessionStorageFileIdentity = {
+		...parsedIdentity,
+		dev: canonicalPersistedDeviceId(parsedIdentity.dev, platform),
+	};
+	const normalizedTargetIdentity: SessionStorageFileIdentity = {
+		...targetIdentity,
+		dev: canonicalPersistedDeviceId(targetIdentity.dev, platform),
+	};
+	const reboundWindowsDev =
+		platform === "win32" &&
+		identity.dev !== normalizedTargetIdentity.dev &&
+		sameIdentity({ ...identity, dev: normalizedTargetIdentity.dev }, normalizedTargetIdentity);
+	if (!sameIdentity(identity, normalizedTargetIdentity) && !reboundWindowsDev)
+		throw new Error("task_artifact_owner_continuation_transcript_replaced");
 	let evidence: TaskArtifactOwnerDeletionEvidence;
 	try {
 		evidence = parseTaskArtifactOwnerDeletionEvidence(record.taskArtifactOwnerDeletionEvidence);
@@ -248,7 +263,7 @@ export function parseManagedGcRetirementReceipt(
 		transcriptPath: target.transcriptPath,
 		sessionId: target.sessionId,
 		cwd: target.cwd,
-		transcriptIdentity: identity,
+		transcriptIdentity: reboundWindowsDev ? normalizedTargetIdentity : identity,
 		taskArtifactOwnerLocator: targetLocator,
 		taskArtifactOwnerDeletionEvidence: evidence,
 		...(state !== "prepared" ? { artifactsRemoved: true as const } : {}),

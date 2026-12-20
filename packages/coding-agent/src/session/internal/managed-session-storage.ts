@@ -31,10 +31,10 @@ import {
 	MANAGED_SESSION_READ_RANGE_MAX_BYTES,
 	type ManagedFileIdentity,
 	type ManagedFileSnapshot,
-	matchManagedDirectoryIdentity,
 	sameIdentity,
 	U64_MAX,
 	validateManagedArtifactTree,
+	validateManagedDirectoryIdentity,
 	validateNativeSecurityResult,
 } from "../../sdk/session-readonly/inspection";
 import type { SessionStorageRangeSnapshot, SessionStorageStat } from "../../sdk/session-readonly/storage";
@@ -506,7 +506,7 @@ export interface ManagedBoundedAppendExpectation {
 
 function managedFileIdentityFromNative(identity: RecoveryFsIdentity): ManagedFileIdentity {
 	return {
-		dev: canonicalFileId(BigInt(identity.dev)),
+		dev: canonicalDeviceId(BigInt(identity.dev)),
 		ino: canonicalFileId(BigInt(identity.ino)),
 		nlink: BigInt(identity.nlink),
 		size: Number(identity.size),
@@ -802,7 +802,7 @@ function parseReplacementCleanupReceipt(bytes: Uint8Array): ReplacementCleanupRe
 
 function serializeReplacementIdentity(identity: ManagedFileSnapshot["identity"]): SerializedReplacementIdentity {
 	return {
-		dev: canonicalFileId(identity.dev).toString(),
+		dev: canonicalDeviceId(identity.dev).toString(),
 		ino: canonicalFileId(identity.ino).toString(),
 		nlink: identity.nlink.toString(),
 		size: String(identity.size),
@@ -819,7 +819,7 @@ function replacementReceiptPath(
 ): string {
 	return path.join(
 		baseDir,
-		`.gjc-replace-cleanup-${canonicalFileId(predecessor.dev).toString(16)}-${canonicalFileId(predecessor.ino).toString(16)}-receipt-${canonicalFileId(receipt.dev).toString(16)}-${canonicalFileId(receipt.ino).toString(16)}.json`,
+		`.gjc-replace-cleanup-${canonicalDeviceId(predecessor.dev).toString(16)}-${canonicalFileId(predecessor.ino).toString(16)}-receipt-${canonicalDeviceId(receipt.dev).toString(16)}-${canonicalFileId(receipt.ino).toString(16)}.json`,
 	);
 }
 
@@ -827,7 +827,7 @@ function replacementReceiptRetirementName(
 	receipt: { dev: bigint; ino: bigint },
 	predecessor: { dev: bigint; ino: bigint },
 ): string {
-	return `.gjc-receipt-remove-${canonicalFileId(receipt.dev).toString(16)}-${canonicalFileId(receipt.ino).toString(16)}-${canonicalFileId(predecessor.dev).toString(16)}-${canonicalFileId(predecessor.ino).toString(16)}`;
+	return `.gjc-receipt-remove-${canonicalDeviceId(receipt.dev).toString(16)}-${canonicalFileId(receipt.ino).toString(16)}-${canonicalDeviceId(predecessor.dev).toString(16)}-${canonicalFileId(predecessor.ino).toString(16)}`;
 }
 
 function replacementReceiptPlaceholderRetirementName(
@@ -835,7 +835,7 @@ function replacementReceiptPlaceholderRetirementName(
 	predecessor: { dev: bigint; ino: bigint },
 	receipt: { dev: bigint; ino: bigint },
 ): string {
-	return `.gjc-receipt-placeholder-remove-${canonicalFileId(placeholder.dev).toString(16)}-${canonicalFileId(placeholder.ino).toString(16)}-${canonicalFileId(predecessor.dev).toString(16)}-${canonicalFileId(predecessor.ino).toString(16)}-${canonicalFileId(receipt.dev).toString(16)}-${canonicalFileId(receipt.ino).toString(16)}`;
+	return `.gjc-receipt-placeholder-remove-${canonicalDeviceId(placeholder.dev).toString(16)}-${canonicalFileId(placeholder.ino).toString(16)}-${canonicalDeviceId(predecessor.dev).toString(16)}-${canonicalFileId(predecessor.ino).toString(16)}-${canonicalDeviceId(receipt.dev).toString(16)}-${canonicalFileId(receipt.ino).toString(16)}`;
 }
 
 /**
@@ -1465,15 +1465,14 @@ function ensureDirectoryComponent(pathname: string): boolean {
 
 export function revalidateManagedDirectoryRoot(root: ManagedDirectoryRoot): ManagedDirectoryRoot {
 	const named = fs.lstatSync(root.canonicalPath, { bigint: true });
-	const match = matchManagedDirectoryIdentity(root.canonicalPath, named, root);
-	if (match === "same") return root;
-	if (match === "volume_renumbered") {
-		const identity = captureManagedDirectoryIdentity(root.canonicalPath, named);
+	const validation = validateManagedDirectoryIdentity(root.canonicalPath, named, root);
+	if (validation.match === "same") return root;
+	if (validation.match === "volume_renumbered") {
 		return Object.freeze({
 			canonicalPath: root.canonicalPath,
-			dev: identity.dev,
-			ino: identity.ino,
-			...(identity.volumeGuid === undefined ? {} : { volumeGuid: identity.volumeGuid }),
+			dev: validation.identity.dev,
+			ino: validation.identity.ino,
+			...(validation.identity.volumeGuid === undefined ? {} : { volumeGuid: validation.identity.volumeGuid }),
 		});
 	}
 	throw new Error(`Managed root authority changed: ${root.canonicalPath}`);
@@ -1779,7 +1778,7 @@ export class ManagedSessionDescendantStore {
 					throw new Error(rootIdentity.code ?? "Managed subtree identity unavailable");
 				this.#subtreeRoot = Object.freeze({
 					canonicalPath: this.#baseDir,
-					dev: canonicalFileId(BigInt(rootIdentity.identity.dev)),
+					dev: canonicalDeviceId(BigInt(rootIdentity.identity.dev)),
 					ino: canonicalFileId(BigInt(rootIdentity.identity.ino)),
 				});
 			} else {
@@ -1845,7 +1844,7 @@ export class ManagedSessionDescendantStore {
 			if (
 				!retained.ok ||
 				!retained.identity ||
-				retained.identity.dev !== canonicalFileId(before.dev).toString() ||
+				retained.identity.dev !== canonicalDeviceId(before.dev).toString() ||
 				retained.identity.ino !== canonicalFileId(before.ino).toString()
 			) {
 				authority.close();
@@ -1992,7 +1991,7 @@ export class ManagedSessionDescendantStore {
 		if (
 			!after.isDirectory() ||
 			after.isSymbolicLink() ||
-			canonicalFileId(after.dev) !== dev ||
+			canonicalDeviceId(after.dev) !== dev ||
 			canonicalFileId(after.ino) !== ino
 		)
 			throw new Error("managed_directory_identity_changed");
@@ -2611,7 +2610,7 @@ export class ManagedSessionDescendantStore {
 			this.#assertBound();
 			return Object.freeze({
 				canonicalPath: this.#resolve(relativePath),
-				dev: canonicalFileId(BigInt(ensured.identity.dev)),
+				dev: canonicalDeviceId(BigInt(ensured.identity.dev)),
 				ino: canonicalFileId(BigInt(ensured.identity.ino)),
 			});
 		}
@@ -3164,7 +3163,7 @@ export class ManagedSessionDescendantStore {
 					throw new Error("Managed descendant root binding changed");
 				this.#assertBound();
 				descriptor = managedAppendReceiptFromIdentity({
-					dev: canonicalFileId(opened.dev),
+					dev: canonicalDeviceId(opened.dev),
 					ino: canonicalFileId(opened.ino),
 					nlink: opened.nlink,
 					size: Number(opened.size),
@@ -3236,7 +3235,7 @@ export class ManagedSessionDescendantStore {
 			if (retained?.identity) {
 				const expected = retained.identity;
 				if (
-					canonicalFileId(before.dev).toString() !== expected.dev ||
+					canonicalDeviceId(before.dev).toString() !== expected.dev ||
 					canonicalFileId(before.ino).toString() !== expected.ino ||
 					before.nlink.toString() !== expected.nlink ||
 					before.size.toString() !== expected.size ||
@@ -3247,7 +3246,7 @@ export class ManagedSessionDescendantStore {
 			}
 			if (
 				expectedDescriptor &&
-				(canonicalFileId(before.dev) !== expectedDescriptor.dev ||
+				(canonicalDeviceId(before.dev) !== expectedDescriptor.dev ||
 					canonicalFileId(before.ino) !== expectedDescriptor.ino ||
 					before.nlink !== (expectedDescriptor.nlink ?? before.nlink) ||
 					Number(before.size) !== expectedDescriptor.size ||
@@ -3294,7 +3293,7 @@ export class ManagedSessionDescendantStore {
 			snapshot = {
 				bytes,
 				stat: {
-					dev: canonicalFileId(after.dev),
+					dev: canonicalDeviceId(after.dev),
 					ino: canonicalFileId(after.ino),
 					nlink: after.nlink,
 					size: Number(after.size),
@@ -3457,7 +3456,7 @@ export class ManagedSessionDescendantStore {
 		return {
 			bytes: Buffer.from(read.data),
 			identity: {
-				dev: canonicalFileId(BigInt(read.identity.dev)),
+				dev: canonicalDeviceId(BigInt(read.identity.dev)),
 				ino: canonicalFileId(BigInt(read.identity.ino)),
 				nlink: BigInt(read.identity.nlink),
 				size: Number(read.identity.size),
@@ -3875,7 +3874,7 @@ export class ManagedSessionDescendantStore {
 			throw new Error("managed_remove_parent_outside_store");
 		const currentParent = this.captureDirectoryIdentity(parentRelative);
 		if (
-			currentParent.dev !== canonicalFileId(parentIdentity.dev).toString() ||
+			currentParent.dev !== canonicalDeviceId(parentIdentity.dev).toString() ||
 			currentParent.ino !== canonicalFileId(parentIdentity.ino).toString()
 		)
 			throw new Error("managed_remove_parent_identity_mismatch");
@@ -4554,7 +4553,7 @@ function replaceManagedFileGeneratedSync(
 			fsyncDirectory(parent);
 			receiptCleanup = {
 				path: receiptPath,
-				parentDev: canonicalFileId(parentIdentity.dev),
+				parentDev: canonicalDeviceId(parentIdentity.dev),
 				parentIno: canonicalFileId(parentIdentity.ino),
 				identity: publishedReceiptIdentity,
 				predecessor: expectedDestination,
@@ -4575,7 +4574,7 @@ function replaceManagedFileGeneratedSync(
 					dev: successor.dev,
 					ino: successor.ino,
 					nlink: successor.nlink,
-					parentDev: canonicalFileId(parentIdentity.dev),
+					parentDev: canonicalDeviceId(parentIdentity.dev),
 					parentIno: canonicalFileId(parentIdentity.ino),
 					size: BigInt(successor.size),
 					mtimeNs: successor.mtimeNs,
@@ -4585,7 +4584,7 @@ function replaceManagedFileGeneratedSync(
 					dev: expectedDestination.dev,
 					ino: expectedDestination.ino,
 					nlink: expectedDestination.nlink,
-					parentDev: canonicalFileId(parentIdentity.dev),
+					parentDev: canonicalDeviceId(parentIdentity.dev),
 					parentIno: canonicalFileId(parentIdentity.ino),
 					size: BigInt(expectedDestination.size),
 					mtimeNs: expectedDestination.mtimeNs,

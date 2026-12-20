@@ -2336,7 +2336,7 @@ export declare function nativeBuildInfo(): BuildInfo
 
 /** Result of resolving an existing directory to its stable platform identity. */
 export type NativeCanonicalDirectoryIdentity =
-	| { ok: true; platform: "posix" | "win32"; canonicalPath: string; code?: never }
+	| { ok: true; platform: "posix" | "win32"; canonicalPath: string; dev: string; ino: string; code?: never }
 	| {
 			ok: false;
 			platform?: never;

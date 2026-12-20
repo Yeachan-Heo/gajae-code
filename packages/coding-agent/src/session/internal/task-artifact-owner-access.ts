@@ -2,6 +2,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { NativeDirectoryTreeSnapshot } from "@gajae-code/natives";
 import {
+	canonicalDeviceId,
+	captureManagedDirectoryIdentity,
+	type DirectoryIdentityResolver,
+} from "../../sdk/session-readonly/inspection";
+import {
 	assertSafeRelativePath,
 	assertSessionRoot,
 	freezeTreeSnapshot,
@@ -21,6 +26,15 @@ import {
 	type TaskArtifactOwnerStorageContext,
 } from "../task-artifact-owner-codec";
 import { ManagedSessionDescendantStore } from "./managed-session-storage";
+
+export const TaskArtifactOwnerAccessTestHooks: {
+	platform?: NodeJS.Platform;
+	resolveDirectoryIdentity?: DirectoryIdentityResolver;
+} = {};
+
+function ownerPlatform(): NodeJS.Platform {
+	return TaskArtifactOwnerAccessTestHooks.platform ?? process.platform;
+}
 
 export interface OwnerManifest extends TaskArtifactOwnerLocator {
 	readonly sessionId: string;
@@ -45,7 +59,7 @@ function sessionRootStore(
 		context.profileAgentDir,
 		{
 			canonicalPath: context.sessionsRoot,
-			dev: BigInt.asUintN(64, stat.dev),
+			dev: canonicalDeviceId(stat.dev, ownerPlatform()),
 			ino: BigInt.asUintN(64, stat.ino),
 		},
 		access,
@@ -88,6 +102,57 @@ function parseOwnerManifest(bytes: Uint8Array): OwnerManifest {
 	return { ...locator, sessionId: record.sessionId };
 }
 
+function readOwnerManifestUnchecked(store: ManagedSessionDescendantStore, ownerId: string): OwnerManifest {
+	const manifest = store.readExpected(manifestRelativePath(ownerId));
+	if (!manifest) throw new Error("task_artifact_owner_manifest_missing");
+	return parseOwnerManifest(manifest.bytes);
+}
+
+function ownerVolumeGuidMatches(context: TaskArtifactOwnerStorageContext, ownerPath: string): boolean {
+	const platform = ownerPlatform();
+	if (platform !== "win32") return false;
+	const ownerStat = fs.lstatSync(ownerPath, { bigint: true });
+	const sessionsStat = fs.lstatSync(context.sessionsRoot, { bigint: true });
+	const ownerIdentity = captureManagedDirectoryIdentity(
+		ownerPath,
+		ownerStat,
+		platform,
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity,
+	);
+	const sessionsIdentity = captureManagedDirectoryIdentity(
+		context.sessionsRoot,
+		sessionsStat,
+		platform,
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity,
+	);
+	return ownerIdentity.volumeGuid !== undefined && ownerIdentity.volumeGuid === sessionsIdentity.volumeGuid;
+}
+
+function rebindOwnerLocator(
+	context: TaskArtifactOwnerStorageContext,
+	rootStore: ManagedSessionDescendantStore,
+	locator: TaskArtifactOwnerLocator,
+	ownerPath: string,
+): TaskArtifactOwnerLocator {
+	const captured = rootStore.captureDirectoryIdentity(ownerRelativePath(locator.ownerId));
+	if (captured.ino !== locator.directoryIno) throw new Error("task_artifact_owner_identity_mismatch");
+	if (captured.dev === locator.directoryDev) return locator;
+	if (!ownerVolumeGuidMatches(context, ownerPath)) throw new Error("task_artifact_owner_identity_mismatch");
+	const manifest = readOwnerManifestUnchecked(rootStore, locator.ownerId);
+	if (
+		manifest.ownerId !== locator.ownerId ||
+		manifest.directoryIno !== locator.directoryIno ||
+		manifest.directoryDev !== locator.directoryDev
+	)
+		throw new Error("task_artifact_owner_manifest_mismatch");
+	const rebound: TaskArtifactOwnerLocator = { ...locator, directoryDev: captured.dev };
+	const bytes = Buffer.from(`${JSON.stringify({ ...rebound, sessionId: manifest.sessionId })}\n`, "utf8");
+	rootStore.replaceSync(manifestRelativePath(locator.ownerId), bytes);
+	const verified = readOwnerManifest(rootStore, rebound);
+	if (verified.sessionId !== manifest.sessionId) throw new Error("task_artifact_owner_manifest_mismatch");
+	return rebound;
+}
+
 export function readOwnerManifest(
 	store: ManagedSessionDescendantStore,
 	locator: TaskArtifactOwnerLocator,
@@ -126,20 +191,21 @@ export function assertOwnerIdentity(store: ManagedSessionDescendantStore, locato
 		throw new Error("task_artifact_owner_identity_mismatch");
 }
 
-export function openOwnerStore(
+export function openOwnerStoreWithLocator(
 	context: TaskArtifactOwnerStorageContext,
 	rootStore: ManagedSessionDescendantStore,
 	locator: TaskArtifactOwnerLocator,
 	sessionId: string,
-): ManagedSessionDescendantStore {
+): { readonly store: ManagedSessionDescendantStore; readonly locator: TaskArtifactOwnerLocator } {
 	if (locator.ownerId !== ownerIdForSession(sessionId)) throw new Error("task_artifact_owner_session_mismatch");
 	assertOwnerDirectoryExists(context, locator.ownerId);
-	const manifest = readOwnerManifest(rootStore, locator);
-	if (manifest.sessionId !== sessionId) throw new Error("task_artifact_owner_session_mismatch");
-	const identity = rootStore.captureDirectoryIdentity(ownerRelativePath(locator.ownerId));
-	if (identity.dev !== locator.directoryDev || identity.ino !== locator.directoryIno)
-		throw new Error("task_artifact_owner_identity_mismatch");
 	const ownerPath = path.join(context.sessionsRoot, ownerRelativePath(locator.ownerId));
+	const reboundLocator = rebindOwnerLocator(context, rootStore, locator, ownerPath);
+	const manifest = readOwnerManifest(rootStore, reboundLocator);
+	if (manifest.sessionId !== sessionId) throw new Error("task_artifact_owner_session_mismatch");
+	const identity = rootStore.captureDirectoryIdentity(ownerRelativePath(reboundLocator.ownerId));
+	if (identity.dev !== reboundLocator.directoryDev || identity.ino !== reboundLocator.directoryIno)
+		throw new Error("task_artifact_owner_identity_mismatch");
 	const ownerStore = new ManagedSessionDescendantStore(
 		context.rootAuthority,
 		ownerPath,
@@ -148,19 +214,46 @@ export function openOwnerStore(
 		context.profileAgentDir,
 		{
 			canonicalPath: ownerPath,
-			dev: BigInt(locator.directoryDev),
-			ino: BigInt(locator.directoryIno),
+			dev: BigInt(reboundLocator.directoryDev),
+			ino: BigInt(reboundLocator.directoryIno),
 		},
 	);
 	try {
-		assertOwnerIdentity(ownerStore, locator);
-		const finalManifest = readOwnerManifest(ownerStore, locator, OWNER_MANIFEST);
+		assertOwnerIdentity(ownerStore, reboundLocator);
+		const finalManifest = readOwnerManifest(ownerStore, reboundLocator, OWNER_MANIFEST);
 		if (finalManifest.sessionId !== sessionId) throw new Error("task_artifact_owner_session_mismatch");
-		return ownerStore;
+		return { store: ownerStore, locator: reboundLocator };
 	} catch (error) {
 		ownerStore.close();
 		throw error;
 	}
+}
+
+export function openOwnerStore(
+	context: TaskArtifactOwnerStorageContext,
+	rootStore: ManagedSessionDescendantStore,
+	locator: TaskArtifactOwnerLocator,
+	sessionId: string,
+): ManagedSessionDescendantStore {
+	return openOwnerStoreWithLocator(context, rootStore, locator, sessionId).store;
+}
+
+/** Reconcile an existing owner directory with its manifest across an accepted Windows serial change. */
+export function reconcileOwnerLocator(
+	context: TaskArtifactOwnerStorageContext,
+	rootStore: ManagedSessionDescendantStore,
+	ownerId: string,
+): TaskArtifactOwnerLocator {
+	const ownerPath = path.join(context.sessionsRoot, ownerRelativePath(ownerId));
+	const manifest = readOwnerManifestUnchecked(rootStore, ownerId);
+	if (manifest.ownerId !== ownerId) throw new Error("task_artifact_owner_manifest_mismatch");
+	const locator: TaskArtifactOwnerLocator = {
+		schemaVersion: manifest.schemaVersion,
+		ownerId: manifest.ownerId,
+		directoryDev: manifest.directoryDev,
+		directoryIno: manifest.directoryIno,
+	};
+	return rebindOwnerLocator(context, rootStore, locator, ownerPath);
 }
 
 export function locatorFromManifest(manifest: OwnerManifest): TaskArtifactOwnerLocator {

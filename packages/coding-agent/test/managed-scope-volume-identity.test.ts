@@ -56,11 +56,15 @@ function directoryStat(dev: bigint, ino: bigint): fs.BigIntStats {
 	} as unknown as fs.BigIntStats;
 }
 
-const resolveVolume = (canonicalPath: string) => () => ({
-	ok: true as const,
-	platform: "win32" as const,
-	canonicalPath,
-});
+const resolveVolume =
+	(canonicalPath: string, dev = 1n, ino = 42n) =>
+	() => ({
+		ok: true as const,
+		platform: "win32" as const,
+		canonicalPath,
+		dev: dev.toString(),
+		ino: ino.toString(),
+	});
 
 // The stable Windows volume GUID survives a volume-serial renumbering. Only a
 // matching volume GUID plus the same full file ID may adopt the renumbered dev.
@@ -71,7 +75,7 @@ describe("Windows managed directory volume identity", () => {
 			"C:\\sessions",
 			stat,
 			"win32",
-			resolveVolume(`${VOLUME_A}\\sessions`),
+			resolveVolume(`${VOLUME_A}\\sessions`, 0xf1234567n, 42n),
 		);
 		expect(identity).toEqual({ dev: 0xf1234567n, ino: 42n, volumeGuid: VOLUME_A.toLowerCase() });
 	});
@@ -89,7 +93,7 @@ describe("Windows managed directory volume identity", () => {
 				directoryStat(2n, 42n),
 				identity,
 				"win32",
-				resolveVolume(`${VOLUME_A}\\sessions`),
+				resolveVolume(`${VOLUME_A}\\sessions`, 2n, 42n),
 			),
 		).toBe("volume_renumbered");
 	});
@@ -107,7 +111,7 @@ describe("Windows managed directory volume identity", () => {
 				directoryStat(2n, 42n),
 				identity,
 				"win32",
-				resolveVolume(`${VOLUME_B}\\sessions`),
+				resolveVolume(`${VOLUME_B}\\sessions`, 2n, 42n),
 			),
 		).toBe("volume_changed");
 		expect(
@@ -143,11 +147,16 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 	() => {
 		it("revalidates a same-inode dev change when the Windows volume identity still matches", () => {
 			ManagedSessionScopeTestHooks.platform = "win32";
-			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = () => ({
-				ok: true,
-				platform: "win32",
-				canonicalPath: `${VOLUME_A}\\sessions`,
-			});
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+				const stat = fs.lstatSync(pathname, { bigint: true });
+				return {
+					ok: true,
+					platform: "win32",
+					canonicalPath: `${VOLUME_A}\\sessions`,
+					dev: stat.dev.toString(),
+					ino: stat.ino.toString(),
+				};
+			};
 			ManagedSessionStorageTestHooks.forcePathBacked = true;
 			const scope = preparedScope();
 			moveScopeDirectory(scope.directoryPath, { dev: 1n });
@@ -158,19 +167,29 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 
 		it("refuses the same-inode dev change when the Windows volume identity moved", () => {
 			ManagedSessionScopeTestHooks.platform = "win32";
-			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = () => ({
-				ok: true,
-				platform: "win32",
-				canonicalPath: `${VOLUME_A}\\sessions`,
-			});
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+				const stat = fs.lstatSync(pathname, { bigint: true });
+				return {
+					ok: true,
+					platform: "win32",
+					canonicalPath: `${VOLUME_A}\\sessions`,
+					dev: stat.dev.toString(),
+					ino: stat.ino.toString(),
+				};
+			};
 			ManagedSessionStorageTestHooks.forcePathBacked = true;
 			const scope = preparedScope();
 			moveScopeDirectory(scope.directoryPath, { dev: 1n });
-			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = () => ({
-				ok: true,
-				platform: "win32",
-				canonicalPath: `${VOLUME_B}\\sessions`,
-			});
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+				const stat = fs.lstatSync(pathname, { bigint: true });
+				return {
+					ok: true,
+					platform: "win32",
+					canonicalPath: `${VOLUME_B}\\sessions`,
+					dev: stat.dev.toString(),
+					ino: stat.ino.toString(),
+				};
+			};
 
 			const result = prepareManagedSessionScopeForWriteSync(scope);
 			expect(result.kind).toBe("error");

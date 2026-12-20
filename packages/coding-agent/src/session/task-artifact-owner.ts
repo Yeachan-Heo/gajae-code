@@ -4,11 +4,12 @@ import * as path from "node:path";
 import { ArtifactManager } from "./artifacts";
 import { acquireManagedLock, type ManagedSessionDescendantStore } from "./internal/managed-session-storage";
 import {
-	locatorFromManifest,
 	newSessionRootStore,
 	type OwnerManifest,
 	openOwnerStore,
+	openOwnerStoreWithLocator,
 	readOwnerManifest,
+	reconcileOwnerLocator,
 } from "./internal/task-artifact-owner-access";
 import type { NativeDirectoryTreeSnapshot } from "./session-storage";
 import {
@@ -137,8 +138,8 @@ export function restoreManagedTaskArtifactOwner(
 	const state: FailureState = { failed: false, value: undefined };
 	let result: ManagedTaskArtifactOwner | undefined;
 	try {
-		const ownerStore = openOwnerStore(context, rootStore, locator, sessionId);
-		result = taskArtifactOwnerFromStore(locator, ownerStore);
+		const opened = openOwnerStoreWithLocator(context, rootStore, locator, sessionId);
+		result = taskArtifactOwnerFromStore(opened.locator, opened.store);
 	} catch (error) {
 		recordFailure(state, error, "Restoring the task artifact owner failed.");
 	}
@@ -192,16 +193,9 @@ export async function ensureManagedTaskArtifactOwner(
 				}
 
 				if (existingDirectory) {
-					const identity = rootStore.captureDirectoryIdentity(ownerRelative);
-					const existingLocator: TaskArtifactOwnerLocator = {
-						schemaVersion: OWNER_SCHEMA_VERSION,
-						ownerId,
-						directoryDev: identity.dev,
-						directoryIno: identity.ino,
-					};
-					const manifest: OwnerManifest = readOwnerManifest(rootStore, existingLocator);
+					const restoredLocator = reconcileOwnerLocator(context, rootStore, ownerId);
+					const manifest: OwnerManifest = readOwnerManifest(rootStore, restoredLocator);
 					if (manifest.sessionId !== sessionId) throw new Error("task_artifact_owner_session_mismatch");
-					const restoredLocator = locatorFromManifest(manifest);
 					const restoredStore = openOwnerStore(context, rootStore, restoredLocator, sessionId);
 					result = taskArtifactOwnerFromStore(restoredLocator, restoredStore);
 				} else {

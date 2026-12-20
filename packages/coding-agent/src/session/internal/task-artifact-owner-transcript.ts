@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as util from "node:util";
 import type * as natives from "@gajae-code/natives";
-import { validateNativeSecurityResult } from "../../sdk/session-readonly/inspection";
+import { canonicalDeviceId, validateNativeSecurityResult } from "../../sdk/session-readonly/inspection";
 import type { SessionStorageSnapshot } from "../../sdk/session-readonly/storage";
 import type { FileSessionStorage } from "../session-storage";
 import { parseFirstJsonlLine } from "../session-transcript-header";
@@ -69,7 +69,7 @@ function verifyManagedDirectory(pathname: string, root: ManagedDirectoryRoot, st
 		const native = nativeScopeSecurity();
 		const security =
 			process.platform === "win32"
-				? native.verifyOwnerOnlyPathSecurityExpected(pathname, "directory", stat.dev, stat.ino)
+				? native.verifyOwnerOnlyPathSecurityExpected(pathname, "directory", canonicalDeviceId(stat.dev), stat.ino)
 				: native.verifyOwnerOnlyPathSecurity(pathname, "directory");
 		if (!validateNativeSecurityResult(security, "verify", "directory").ok) return false;
 		assertManagedDirectoryRoot(root);
@@ -86,7 +86,7 @@ function verifyManagedFile(pathname: string, root: ManagedDirectoryRoot, stat: f
 		const native = nativeScopeSecurity();
 		const security =
 			process.platform === "win32"
-				? native.verifyOwnerOnlyPathSecurityExpected(pathname, "file", stat.dev, stat.ino)
+				? native.verifyOwnerOnlyPathSecurityExpected(pathname, "file", canonicalDeviceId(stat.dev), stat.ino)
 				: native.verifyOwnerOnlyPathSecurity(pathname, "file");
 		if (!validateNativeSecurityResult(security, "verify", "file").ok) return false;
 		assertManagedDirectoryRoot(root);

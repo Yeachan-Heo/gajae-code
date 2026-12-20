@@ -71,6 +71,9 @@ function nativeScope(): NativeManagedScope {
 
 import { hasFsCode, logger, pathIsWithin } from "@gajae-code/utils";
 import {
+	canonicalDeviceId,
+	canonicalFileId,
+	canonicalPersistedDeviceId,
 	captureManagedDirectoryIdentity,
 	captureManagedFileNoFollow,
 	captureManagedFileNoFollowBounded,
@@ -81,7 +84,9 @@ import {
 	type ManagedFileSnapshot,
 	matchManagedDirectoryIdentity,
 	validateManagedArtifactTree,
+	validateManagedDirectoryIdentity,
 	validateNativeSecurityResult,
+	windowsVolumeGuidForDirectory,
 } from "../../sdk/session-readonly/inspection";
 import type { ResumeSessionIdentity, SessionStorageSnapshot } from "../../sdk/session-readonly/storage";
 import {
@@ -286,16 +291,16 @@ function revalidateManagedDirectoryIdentity(
 	expected: ManagedDirectoryIdentity,
 ): ManagedDirectoryIdentity {
 	const platform = managedScopePlatform(scope);
-	const match = matchManagedDirectoryIdentity(
+	const validation = validateManagedDirectoryIdentity(
 		pathname,
 		current,
 		expected,
 		platform,
 		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
 	);
-	if (match === "same") return expected;
-	if (match === "volume_renumbered") return captureScopeManagedDirectoryIdentity(scope, pathname, current);
-	if (match === "volume_changed") throw new Error("volume_identity_changed");
+	if (validation.match === "same") return expected;
+	if (validation.match === "volume_renumbered") return validation.identity;
+	if (validation.match === "volume_changed") throw new Error("volume_identity_changed");
 	throw new Error("Managed session directory changed");
 }
 
@@ -598,16 +603,15 @@ export function resolveManagedGcScopeForRead(input: ManagedScopeInput): ManagedS
 			throw new Error("managed_gc_scope_authority_mismatch");
 		const revalidate = <T extends { path: string; identity: ManagedDirectoryIdentity }>(expected: T): T => {
 			const current = fs.lstatSync(expected.path, { bigint: true });
-			const match = matchManagedDirectoryIdentity(
+			const validation = validateManagedDirectoryIdentity(
 				expected.path,
 				current,
 				expected.identity,
 				platform,
 				ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
 			);
-			if (match === "same") return expected;
-			if (match === "volume_renumbered")
-				return { ...expected, identity: captureScopeManagedDirectoryIdentity(scope, expected.path, current) };
+			if (validation.match === "same") return expected;
+			if (validation.match === "volume_renumbered") return { ...expected, identity: validation.identity };
 			throw new Error("managed_gc_scope_authority_mismatch");
 		};
 		const verifiedConfiguredRoot = revalidate(configuredRoot);
@@ -1774,7 +1778,7 @@ function managedGcScopeStore(scope: ManagedScope, trusted: ManagedGcTrustedScope
 		scope.agentDir,
 		{
 			canonicalPath: scope.directoryPath,
-			dev: BigInt.asUintN(64, trusted.identity.dev),
+			dev: canonicalDeviceId(trusted.identity.dev),
 			ino: BigInt.asUintN(64, trusted.identity.ino),
 		},
 	);
@@ -1788,7 +1792,7 @@ function managedGcScopeReader(scope: ManagedScope, trusted: ManagedGcTrustedScop
 		scope.agentDir,
 		{
 			canonicalPath: scope.directoryPath,
-			dev: BigInt.asUintN(64, trusted.identity.dev),
+			dev: canonicalDeviceId(trusted.identity.dev),
 			ino: BigInt.asUintN(64, trusted.identity.ino),
 		},
 		"read-only",
@@ -2200,8 +2204,8 @@ function managedGcTargetFromSnapshot(
 		sessionId: header.id,
 		cwd: header.cwd,
 		transcriptIdentity: {
-			dev: snapshot.stat.dev,
-			ino: snapshot.stat.ino,
+			dev: canonicalDeviceId(snapshot.stat.dev, managedScopePlatform(scope)),
+			ino: canonicalFileId(snapshot.stat.ino),
 			nlink: snapshot.stat.nlink,
 			size: snapshot.stat.size,
 			mtimeNs: snapshot.stat.mtimeNs,
@@ -2237,6 +2241,42 @@ function sameManagedGcTarget(left: ManagedGcSessionRetirementTarget, right: Mana
 		util.isDeepStrictEqual(left.taskArtifactOwnerLocator, right.taskArtifactOwnerLocator)
 	);
 }
+function rebindWindowsRetirementTarget<T extends ManagedGcSessionRetirementTarget>(scope: ManagedScope, target: T): T {
+	if (managedScopePlatform(scope) !== "win32") return target;
+	let live: ManagedGcSessionRetirementTarget;
+	try {
+		live = bindManagedGcSessionRetirementTarget(scope, target.transcriptPath);
+	} catch (error) {
+		if (hasFsCode(error, "ENOENT")) return target;
+		throw error;
+	}
+	if (sameManagedGcTarget(live, target)) return target;
+	if (
+		live.transcriptPath !== target.transcriptPath ||
+		live.sessionId !== target.sessionId ||
+		live.cwd !== target.cwd ||
+		!util.isDeepStrictEqual(live.taskArtifactOwnerLocator, target.taskArtifactOwnerLocator)
+	)
+		throw new Error("task_artifact_owner_continuation_transcript_replaced");
+	const scopeIdentity = managedDirectoryIdentityForScope(scope);
+	const transcriptVolumeGuid = windowsVolumeGuidForDirectory(
+		path.dirname(target.transcriptPath),
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+	);
+	if (
+		scopeIdentity.volumeGuid === undefined ||
+		transcriptVolumeGuid === undefined ||
+		transcriptVolumeGuid !== scopeIdentity.volumeGuid ||
+		live.transcriptIdentity.ino !== target.transcriptIdentity.ino ||
+		live.transcriptIdentity.nlink !== target.transcriptIdentity.nlink ||
+		live.transcriptIdentity.size !== target.transcriptIdentity.size ||
+		live.transcriptIdentity.mtimeNs !== target.transcriptIdentity.mtimeNs ||
+		live.transcriptIdentity.sha256 !== target.transcriptIdentity.sha256
+	)
+		throw new Error("task_artifact_owner_continuation_transcript_replaced");
+	return { ...target, transcriptIdentity: live.transcriptIdentity };
+}
+
 function assertManagedGcTranscriptUnchangedOrAbsent(
 	scope: ManagedScope,
 	target: ManagedGcSessionRetirementTarget,
@@ -2377,7 +2417,13 @@ function parseManagedGcReceiptFile(
 	} catch {
 		throw new Error("task_artifact_owner_continuation_corrupt");
 	}
-	return parseManagedGcRetirementReceipt(value, scopeDigest(scope.platform, scope.canonicalCwd), ownerContext, target);
+	return parseManagedGcRetirementReceipt(
+		value,
+		scopeDigest(scope.platform, scope.canonicalCwd),
+		ownerContext,
+		target,
+		managedScopePlatform(scope),
+	);
 }
 function targetFromPreparedRecord(value: unknown, transcriptPath: string): ManagedGcSessionRetirementTarget {
 	if (!value || typeof value !== "object" || Array.isArray(value))
@@ -2440,9 +2486,10 @@ function readManagedGcPreparedAuthority(
 		scopeDigest(scope.platform, scope.canonicalCwd),
 		ownerContext,
 		target,
+		managedScopePlatform(scope),
 	);
 	if (prepared.state !== "prepared") throw new Error("task_artifact_owner_continuation_state_missing");
-	return prepared;
+	return rebindWindowsRetirementTarget(scope, prepared);
 }
 function assertSameManagedGcImmutableAuthority(
 	prepared: ManagedGcSessionRetirementReceipt,
@@ -2933,7 +2980,7 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 	managedGcReserveInventoryWork(operation);
 	const rootAuthority = managedDirectoryRoot(rootPath);
 	if (
-		rootAuthority.dev !== BigInt.asUintN(64, rootIdentity.dev) ||
+		rootAuthority.dev !== canonicalDeviceId(rootIdentity.dev) ||
 		rootAuthority.ino !== BigInt.asUintN(64, rootIdentity.ino)
 	)
 		throw new Error("managed_gc_scope_authority_mismatch");
@@ -2946,7 +2993,7 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 		scope.agentDir,
 		{
 			canonicalPath: scope.directoryPath,
-			dev: BigInt.asUintN(64, identity.dev),
+			dev: canonicalDeviceId(identity.dev),
 			ino: BigInt.asUintN(64, identity.ino),
 		},
 		"read-only",
@@ -3007,7 +3054,7 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 						scope.agentDir,
 						{
 							canonicalPath: scope.directoryPath,
-							dev: BigInt.asUintN(64, identity.dev),
+							dev: canonicalDeviceId(identity.dev),
 							ino: BigInt.asUintN(64, identity.ino),
 						},
 						"read-only",
@@ -3933,6 +3980,7 @@ function managedGcReceiptForPublication(
 		scopeDigest(scope.platform, scope.canonicalCwd),
 		ownerContext,
 		receipt,
+		managedScopePlatform(scope),
 	);
 	const record = managedGcReceiptRecord(scope, parsed, attempt);
 	const encodedByteLength = managedGcJsonByteLength(record);
@@ -4199,24 +4247,26 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 				throw new Error("task_artifact_owner_legacy_scope_unsupported", { cause });
 			}
 		}
-		targets.push({
-			...(taskArtifactOwnerDeletionEvidence ? { taskArtifactOwnerDeletionEvidence } : {}),
-			path: item.path,
-			sessionId: item.sessionId,
-			cwd: item.cwd,
-			provenance,
-			migrationState: provenance === "v2" ? "native_v2" : "legacy_unmigrated",
-			identity: {
-				canonicalPath: fields.canonicalPath,
-				dev: BigInt(fields.dev),
-				ino: BigInt(fields.ino),
-				size: fields.size,
-				mtimeMs: fields.mtimeMs,
-				mtimeNs: BigInt(fields.mtimeNs),
-				sha256: fields.sha256,
+		targets.push(
+			rebindRetiredTargetWindowsIdentity(scope, {
+				...(taskArtifactOwnerDeletionEvidence ? { taskArtifactOwnerDeletionEvidence } : {}),
+				path: item.path,
 				sessionId: item.sessionId,
-			},
-		});
+				cwd: item.cwd,
+				provenance,
+				migrationState: provenance === "v2" ? "native_v2" : "legacy_unmigrated",
+				identity: {
+					canonicalPath: fields.canonicalPath,
+					dev: canonicalPersistedDeviceId(BigInt(fields.dev), managedScopePlatform(scope)),
+					ino: BigInt(fields.ino),
+					size: fields.size,
+					mtimeMs: fields.mtimeMs,
+					mtimeNs: BigInt(fields.mtimeNs),
+					sha256: fields.sha256,
+					sessionId: item.sessionId,
+				},
+			}),
+		);
 	}
 	return targets;
 }
@@ -4375,6 +4425,42 @@ function cleanupReceipt(scope: ManagedScope, tombstone: string, receipt: Cleanup
 	};
 }
 
+function persistedDeviceIdMatches(value: unknown, expected: bigint, platform: NodeJS.Platform): boolean {
+	if (typeof value !== "string" || !/^-?(0|[1-9][0-9]*)$/u.test(value)) return false;
+	try {
+		return canonicalPersistedDeviceId(BigInt(value), platform) === expected;
+	} catch {
+		return false;
+	}
+}
+
+function rebindRetiredTargetWindowsIdentity(scope: ManagedScope, target: RetiredTarget): RetiredTarget {
+	if (managedScopePlatform(scope) !== "win32") return target;
+	const scopeIdentity = managedDirectoryIdentityForScope(scope);
+	if (scopeIdentity.volumeGuid === undefined) return target;
+	let observed: ReturnType<typeof captureManagedFileNoFollow>;
+	try {
+		observed = captureManagedFileNoFollow(target.path);
+	} catch (error) {
+		if (hasFsCode(error, "ENOENT")) return target;
+		return target;
+	}
+	const volumeGuid = windowsVolumeGuidForDirectory(
+		path.dirname(target.path),
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+	);
+	if (
+		volumeGuid !== scopeIdentity.volumeGuid ||
+		observed.identity.ino !== target.identity.ino ||
+		observed.identity.size !== target.identity.size ||
+		observed.identity.mtimeNs !== target.identity.mtimeNs ||
+		observed.identity.sha256 !== target.identity.sha256
+	)
+		return target;
+	if (observed.identity.dev === target.identity.dev) return target;
+	return { ...target, identity: { ...target.identity, dev: observed.identity.dev } };
+}
+
 type CleanupArtifactsRemovedEvidence = { retainedArtifactsRootPath?: string };
 
 function cleanupArtifactsRemovedEvidence(
@@ -4403,11 +4489,11 @@ function cleanupArtifactsRemovedEvidence(
 			recorded.sessionId !== target.sessionId ||
 			recorded.cwd !== target.cwd ||
 			identity?.canonicalPath !== target.identity.canonicalPath ||
-			identity.dev !== String(target.identity.dev) ||
-			identity.ino !== String(target.identity.ino) ||
-			identity.size !== target.identity.size ||
-			identity.mtimeNs !== String(target.identity.mtimeNs) ||
-			identity.sha256 !== target.identity.sha256 ||
+			!persistedDeviceIdMatches(identity?.dev, target.identity.dev, managedScopePlatform(scope)) ||
+			identity?.ino !== String(target.identity.ino) ||
+			identity?.size !== target.identity.size ||
+			identity?.mtimeNs !== String(target.identity.mtimeNs) ||
+			identity?.sha256 !== target.identity.sha256 ||
 			!retainedArtifactsRootMatches(record)
 		)
 			return undefined;
@@ -4916,7 +5002,13 @@ function artifactIdentityAt(pathname: string): SessionStorageFileIdentity | unde
 	try {
 		const stat = fs.lstatSync(pathname, { bigint: true });
 		if (stat.isSymbolicLink() || !stat.isDirectory()) return undefined;
-		return { dev: stat.dev, ino: stat.ino, size: Number(stat.size), mtimeNs: stat.mtimeNs, sha256: "" };
+		return {
+			dev: canonicalDeviceId(stat.dev),
+			ino: stat.ino,
+			size: Number(stat.size),
+			mtimeNs: stat.mtimeNs,
+			sha256: "",
+		};
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 		throw error;
@@ -5025,11 +5117,11 @@ function parseCleanupReceiptRecord(
 		recorded?.path !== target.path ||
 		recorded.sessionId !== target.sessionId ||
 		recorded.cwd !== target.cwd ||
-		identity?.dev !== String(target.identity.dev) ||
-		identity.ino !== String(target.identity.ino) ||
-		identity.size !== target.identity.size ||
-		identity.mtimeNs !== String(target.identity.mtimeNs) ||
-		identity.sha256 !== target.identity.sha256 ||
+		!persistedDeviceIdMatches(identity?.dev, target.identity.dev, managedScopePlatform(scope)) ||
+		identity?.ino !== String(target.identity.ino) ||
+		identity?.size !== target.identity.size ||
+		identity?.mtimeNs !== String(target.identity.mtimeNs) ||
+		identity?.sha256 !== target.identity.sha256 ||
 		!isQuarantinePath(target, record.plannedArtifactsPath) ||
 		!isQuarantinePath(target, record.plannedTranscriptPath) ||
 		record.plannedArtifactsPath === record.plannedTranscriptPath ||
@@ -5068,7 +5160,7 @@ function parseCleanupReceiptRecord(
 			typeof artifact.mtimeNs === "string" &&
 			typeof artifact.sha256 === "string"
 			? {
-					dev: BigInt(artifact.dev),
+					dev: canonicalPersistedDeviceId(BigInt(artifact.dev), managedScopePlatform(scope)),
 					ino: BigInt(artifact.ino),
 					size: artifact.size,
 					mtimeNs: BigInt(artifact.mtimeNs),
@@ -5116,7 +5208,13 @@ function artifactIdentityForCleanup(target: RetiredTarget): SessionStorageFileId
 	try {
 		const stat = fs.lstatSync(target.path.slice(0, -6), { bigint: true });
 		if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("unsafe_artifacts");
-		return { dev: stat.dev, ino: stat.ino, size: Number(stat.size), mtimeNs: stat.mtimeNs, sha256: "" };
+		return {
+			dev: canonicalDeviceId(stat.dev),
+			ino: stat.ino,
+			size: Number(stat.size),
+			mtimeNs: stat.mtimeNs,
+			sha256: "",
+		};
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 		throw error;
@@ -5403,11 +5501,11 @@ function cleanupCompletedRecordMatches(
 		recorded?.path === target.path &&
 		recorded.sessionId === target.sessionId &&
 		recorded.cwd === target.cwd &&
-		identity?.dev === String(target.identity.dev) &&
-		identity.ino === String(target.identity.ino) &&
-		identity.size === target.identity.size &&
-		identity.mtimeNs === String(target.identity.mtimeNs) &&
-		identity.sha256 === target.identity.sha256
+		persistedDeviceIdMatches(identity?.dev, target.identity.dev, managedScopePlatform(scope)) &&
+		identity?.ino === String(target.identity.ino) &&
+		identity?.size === target.identity.size &&
+		identity?.mtimeNs === String(target.identity.mtimeNs) &&
+		identity?.sha256 === target.identity.sha256
 	);
 }
 

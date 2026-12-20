@@ -137,7 +137,7 @@ export const ManagedSessionScopeTestHooks: {
 } = {};
 
 export type NativeIdentity =
-	| { ok: true; platform: "posix" | "win32"; canonicalPath: string }
+	| { ok: true; platform: "posix" | "win32"; canonicalPath: string; dev: string; ino: string }
 	| { ok: false; code: NativeIdentityFailureCode };
 
 type CanonicalNativeIdentity = Extract<NativeIdentity, { ok: true }>;
