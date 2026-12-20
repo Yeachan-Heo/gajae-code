@@ -322,7 +322,7 @@ describe("ModelRegistry", () => {
 		const metadataParserPolicy =
 			options?.metadataParserPolicy === null
 				? undefined
-				: (options?.metadataParserPolicy ?? "advertised-metadata-v1");
+				: (options?.metadataParserPolicy ?? "advertised-metadata-v2");
 		const context = JSON.stringify({
 			authEvidence,
 			endpoint,
@@ -8391,6 +8391,140 @@ describe("ModelRegistry", () => {
 					status: "ok",
 					stale: false,
 					models: [modelId],
+				});
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("rejects prior-version models-list cache rows on startup and offline recovery", async () => {
+			const provider = "xindu";
+			const embeddingId = "text-embedding-3-large";
+			const endpoint = "https://xindu.xyz/v1";
+			const apiKey = "prior-version-xindu-key";
+			const cachedModel: Model<"openai-completions"> = {
+				id: embeddingId,
+				name: embeddingId,
+				api: "openai-completions",
+				provider,
+				baseUrl: endpoint,
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128000,
+				maxTokens: 8192,
+			};
+			authStorage.setRuntimeApiKey(provider, apiKey);
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					discovery: { type: "openai-models-list" },
+				},
+			});
+			// Base-version provenance before chat-only endpoint-type admission.
+			const previousProvenance = configuredDiscoveryProvenance(
+				authStorage.getProviderEvidenceGeneration(provider, apiKey),
+				endpoint,
+				"openai-completions",
+				{ metadataParserPolicy: "advertised-metadata-v1" },
+			);
+			writeModelCache(provider, Date.now(), [cachedModel], true, "", cacheDbPath, [embeddingId], previousProvenance);
+			using _hook = hookFetch(input => {
+				throw new Error(`unexpected network request during offline startup: ${String(input)}`);
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				expect(registry.find(provider, embeddingId)).toBeUndefined();
+				expect(registry.getAvailable().some(model => model.provider === provider && model.id === embeddingId)).toBe(
+					false,
+				);
+				expect(registry.getProviderDiscoveryState(provider)?.status).toBe("idle");
+
+				await registry.refreshProvider(provider, "offline");
+
+				expect(registry.find(provider, embeddingId)).toBeUndefined();
+				expect(registry.getAvailable().some(model => model.provider === provider && model.id === embeddingId)).toBe(
+					false,
+				);
+				expect(registry.getAll().some(model => model.provider === provider && model.id === embeddingId)).toBe(
+					false,
+				);
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("refetches prior-version models-list cache under online-if-uncached to filter non-chat rows", async () => {
+			const provider = "xindu";
+			const embeddingId = "text-embedding-3-large";
+			const chatId = "gpt-5.4";
+			const endpoint = "https://xindu.xyz/v1";
+			const apiKey = "prior-version-xindu-online-key";
+			const cachedModel: Model<"openai-completions"> = {
+				id: embeddingId,
+				name: embeddingId,
+				api: "openai-completions",
+				provider,
+				baseUrl: endpoint,
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128000,
+				maxTokens: 8192,
+			};
+			authStorage.setRuntimeApiKey(provider, apiKey);
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					discovery: { type: "openai-models-list" },
+				},
+			});
+			const previousProvenance = configuredDiscoveryProvenance(
+				authStorage.getProviderEvidenceGeneration(provider, apiKey),
+				endpoint,
+				"openai-completions",
+				{ metadataParserPolicy: "advertised-metadata-v1" },
+			);
+			writeModelCache(provider, Date.now(), [cachedModel], true, "", cacheDbPath, [embeddingId], previousProvenance);
+
+			const requestedUrls: string[] = [];
+			using _hook = hookFetch(input => {
+				const url = String(input);
+				requestedUrls.push(url);
+				if (url !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${url}`);
+				return new Response(
+					JSON.stringify({
+						data: [
+							{ id: chatId, supported_endpoint_types: ["openai"] },
+							{ id: embeddingId, supported_endpoint_types: ["embeddings"] },
+						],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				expect(registry.find(provider, embeddingId)).toBeUndefined();
+				expect(requestedUrls).toEqual([]);
+
+				await registry.refreshProvider(provider, "online-if-uncached");
+
+				expect(requestedUrls).toEqual([`${endpoint}/models`]);
+				expect(registry.find(provider, chatId)).toBeDefined();
+				expect(registry.find(provider, embeddingId)).toBeUndefined();
+				expect(registry.getAvailable().some(model => model.provider === provider && model.id === embeddingId)).toBe(
+					false,
+				);
+				expect(registry.getProviderDiscoveryState(provider)).toMatchObject({
+					status: "ok",
+					stale: false,
+					models: [chatId],
 				});
 			} finally {
 				await registry.dispose();

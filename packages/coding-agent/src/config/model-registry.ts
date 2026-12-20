@@ -1561,7 +1561,23 @@ function usesImpactRelayCatalog(providerConfig: DiscoveryProviderConfig): boolea
 	return providerConfig.discovery.catalogFormat === "impact-relay" || isImpactRelayEndpoint(providerConfig.baseUrl);
 }
 
-const MODELS_LIST_METADATA_PARSER_VERSION = "advertised-metadata-v1";
+// v2 adds chat-only endpoint-type admission to the models-list parser. Live
+// discovery filters wire rows, but cached Models cannot be re-admitted, so
+// bumping the policy invalidates base-version caches that may contain
+// media- or embedding-only rows.
+const MODELS_LIST_METADATA_PARSER_VERSION = "advertised-metadata-v2";
+
+function usesModelsListDiscovery(providerConfig: DiscoveryProviderConfig): boolean {
+	const type = providerConfig.discovery.type;
+	return (
+		type === "openai-models-list" ||
+		type === "lm-studio" ||
+		type === "omlx" ||
+		type === "rapid-mlx" ||
+		type === "vllm" ||
+		type === "sglang"
+	);
+}
 
 /**
  * Credential-safe fingerprint of the effective configured-discovery request
@@ -1590,16 +1606,11 @@ function fingerprintConfiguredDiscoveryRequestShape(
 		return undefined;
 	}
 	if (Object.keys(providerConfig.headers ?? {}).some(isSensitiveDiscoveryHeader)) return undefined;
-	// Generic models-list parsers (advertised pricing and supports_reasoning)
-	// run on wire rows only, and a cached Model cannot be re-derived, so version
-	// the parser policy to invalidate base-version caches on upgrade.
-	const usesModelsListMetadata =
-		providerConfig.discovery.type === "openai-models-list" ||
-		providerConfig.discovery.type === "lm-studio" ||
-		providerConfig.discovery.type === "omlx" ||
-		providerConfig.discovery.type === "rapid-mlx" ||
-		providerConfig.discovery.type === "vllm" ||
-		providerConfig.discovery.type === "sglang";
+	// Generic models-list parsers and admission (advertised pricing,
+	// supports_reasoning, endpoint types, and modalities) run on wire rows only,
+	// and a cached Model cannot be re-derived, so version the parser policy to
+	// invalidate base-version caches on upgrade.
+	const usesModelsListMetadata = usesModelsListDiscovery(providerConfig);
 	const context = JSON.stringify({
 		authEvidence,
 		endpoint,
@@ -6250,9 +6261,13 @@ export class ModelRegistry {
 		// itself carries the current provenance. Rows from any other policy are
 		// refused instead of published, while generic providers retain stale-cache
 		// behavior for their offline refresh.
-		// Kunavo's endpoint discriminator also exists only on the wire.
+		// Kunavo's endpoint discriminator also exists only on the wire. Models-list
+		// endpoint-type admission likewise runs only while parsing the live wire
+		// response, so an offline read must not reuse a cache that predates the
+		// current parser policy.
 		const requiresCurrentOfflineProvenance =
 			requiresWireAdmission ||
+			usesModelsListDiscovery(effectiveProviderConfig) ||
 			usesImpactRelayCatalog(effectiveProviderConfig) ||
 			effectiveProviderConfig.discovery.catalogFormat === "kunavo";
 		// Read the shared cache once; the same verified snapshot seeds both offline
@@ -6334,7 +6349,7 @@ export class ModelRegistry {
 			},
 			getEvidenceGeneration: provider => this.#getProviderEvidenceGeneration(provider.provider, preflightApiKey),
 			cacheDynamicModelProvenance: cacheLookupProvenance,
-			strictOfflineProvenance: effectiveProviderConfig.discovery.catalogFormat === "kunavo",
+			strictOfflineProvenance: requiresCurrentOfflineProvenance,
 			offlineCacheSnapshot,
 			canPublishCache: () => isCurrentAuthConfiguration() && isCurrentEndpoint() && isCurrentProviderRefresh(),
 		});
