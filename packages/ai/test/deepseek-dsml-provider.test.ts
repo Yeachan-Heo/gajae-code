@@ -316,6 +316,33 @@ describe("DeepSeek DSML provider streaming", () => {
 		}
 	});
 
+	it("preserves a blockquoted DSML _i call instead of inferring an offered tool", async () => {
+		const inferenceTools = [
+			{
+				name: "read",
+				description: "read tool",
+				parameters: {
+					type: "object" as const,
+					properties: {
+						_i: { type: "string" },
+						path: { type: "string" },
+					},
+					required: ["path"],
+					additionalProperties: false,
+				},
+			},
+		];
+		const example =
+			"> <｜DSML｜tool_calls>" +
+			'<｜DSML｜invoke name="_i" string="true">Read it</｜DSML｜parameter>' +
+			'<｜DSML｜parameter name="path" string="true">src/index.ts</｜DSML｜parameter></｜DSML｜invoke>' +
+			"</｜DSML｜tool_calls>";
+		const result = await response([{ content: example }], {}, inferenceTools);
+		expect(result.stopReason).toBe("stop");
+		expect(tools(result)).toEqual([]);
+		expect(text(result)).toBe(example);
+	});
+
 	it("preserves a multi-parameter example inside a fenced block", async () => {
 		const example =
 			'Example:\n```\n<｜DSML｜ invoke name="intent" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>\n```\nDone.';

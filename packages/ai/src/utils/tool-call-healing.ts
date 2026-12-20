@@ -306,6 +306,8 @@ export interface MarkdownQuoteState {
 	fence: boolean;
 	/** Inside a single-backtick code span. */
 	inline: boolean;
+	/** On a Markdown blockquote line (started by `>`). */
+	blockquote: boolean;
 	/**
 	 * The open span crosses line breaks. Only a span whose opening backticks end their line does:
 	 * a stray backtick mid-line must not quote a leak on the next line. A blank line or a line
@@ -359,7 +361,7 @@ function isMarkdownBlockPrefixChar(char: string): boolean {
 }
 
 export function initialMarkdownQuoteState(): MarkdownQuoteState {
-	return { fence: false, ...CLOSED_SPAN, ticks: 0, lineStart: true, blockStart: true };
+	return { fence: false, ...CLOSED_SPAN, blockquote: false, ticks: 0, lineStart: true, blockStart: true };
 }
 
 function closeBacktickRun(state: MarkdownQuoteState): MarkdownQuoteState {
@@ -368,18 +370,40 @@ function closeBacktickRun(state: MarkdownQuoteState): MarkdownQuoteState {
 	// blockquote markers, or list markers. A mid-line triple-backtick run is not a
 	// fence and must not quote later content.
 	if (state.ticks >= 3 && state.blockStart) {
-		return { ...CLOSED_SPAN, fence: !state.fence, ticks: 0, lineStart: false, blockStart: false };
+		return {
+			...CLOSED_SPAN,
+			fence: !state.fence,
+			blockquote: state.blockquote,
+			ticks: 0,
+			lineStart: false,
+			blockStart: false,
+		};
 	}
 	if (state.fence || state.inline) {
-		return { ...CLOSED_SPAN, fence: state.fence, ticks: 0, lineStart: false, blockStart: false };
+		return {
+			...CLOSED_SPAN,
+			fence: state.fence,
+			blockquote: state.blockquote,
+			ticks: 0,
+			lineStart: false,
+			blockStart: false,
+		};
 	}
 	if (state.ticks >= 3) {
-		return { ...CLOSED_SPAN, fence: false, ticks: 0, lineStart: false, blockStart: false };
+		return {
+			...CLOSED_SPAN,
+			fence: false,
+			blockquote: state.blockquote,
+			ticks: 0,
+			lineStart: false,
+			blockStart: false,
+		};
 	}
 	return {
 		...CLOSED_SPAN,
 		fence: false,
 		inline: true,
+		blockquote: state.blockquote,
 		openerEndsLine: true,
 		ticks: 0,
 		lineStart: false,
@@ -407,15 +431,18 @@ export function advanceMarkdownQuoteState(state: MarkdownQuoteState, text: strin
 			continue;
 		}
 		next = closeBacktickRun(next);
+		const escapedChar = next.escaped;
 		const escapes = char === "\\" && !next.escaped && !next.fence && !next.inline;
-		next = { ...next, escaped: escapes };
+		const opensBlockquote =
+			char === ">" && next.lineStart && !escapedChar && !next.fence && !next.inline && next.ticks === 0;
+		next = { ...next, escaped: escapes, ...(opensBlockquote ? { blockquote: true } : {}) };
 		if (char === "\n") {
 			if (next.inline) {
 				// A blank line ends the paragraph and the span with it; a span opened mid-line ends here.
 				const carries = !next.lineStart && (next.carries || next.openerEndsLine);
 				next = carries ? { ...next, carries: true, openerEndsLine: false } : { ...next, ...CLOSED_SPAN };
 			}
-			next = { ...next, lineStart: true, blockStart: true };
+			next = { ...next, blockquote: false, lineStart: true, blockStart: true };
 		} else if (char !== " " && char !== "\t" && char !== "\r") {
 			const opensLine = next.lineStart || next.ordinalDigits > 0;
 			if (next.carries && opensLine && char >= "0" && char <= "9" && next.ordinalDigits < 9) {
@@ -449,7 +476,7 @@ export function advanceMarkdownQuoteState(state: MarkdownQuoteState, text: strin
 
 export function isMarkdownQuoted(state: MarkdownQuoteState): boolean {
 	const settled = closeBacktickRun(state);
-	return settled.fence || settled.inline;
+	return settled.fence || settled.inline || settled.blockquote;
 }
 
 type DsmlTagKind = "invoke" | "parameter" | "wrapper" | "unknown";

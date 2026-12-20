@@ -496,6 +496,37 @@ function mergeIntentIntoArgumentsFor(
 	return tool ? toolSchemaDeclaresIntentField(tool, intentField) : true;
 }
 
+function canonicalizeInferredIntentArguments(
+	call: ToolCallLike,
+	tools: readonly Tool[] | undefined,
+	options: IntentPseudoCallRepairOptions,
+	intentField: string,
+): void {
+	if (!mergeIntentIntoArgumentsFor(call, tools, options, intentField)) {
+		moveIntentToCallMetadata(call, intentField);
+		return;
+	}
+	const args = asRecord(call.arguments);
+	if (!args) return;
+	const targetIntentField = resolveToolIntentField(
+		findOfferedToolByCallName(call.name, tools, options.offeredNames, intentField),
+		intentField,
+	);
+	for (const field of intentFieldCandidates(intentField)) {
+		if (field === targetIntentField || !Object.hasOwn(args, field)) continue;
+		const value = args[field];
+		const existing = Object.hasOwn(args, targetIntentField) ? args[targetIntentField] : undefined;
+		if (
+			(typeof existing !== "string" || existing.trim().length === 0) &&
+			typeof value === "string" &&
+			value.trim().length > 0
+		) {
+			setOwnDataProperty(args, targetIntentField, value);
+		}
+		delete args[field];
+	}
+}
+
 function moveIntentToCallMetadata(call: ToolCallLike, intentField: string): void {
 	const args = asRecord(call.arguments);
 	const field = args ? findIntentFieldInArgs(args, intentField) : undefined;
@@ -728,15 +759,13 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 			const duplicateTargets = candidateIndices.filter(index =>
 				pseudoPayloadEqualsReal(call, items[index], intentField),
 			);
+			// Equal payloads alone do not prove two provider calls are the same
+			// invocation: separate side-effecting calls may share arguments. Require
+			// an explicit matching call id before collapsing them.
 			const idMatchedDuplicate = duplicateTargets.filter(
 				index => call.id !== undefined && call.id.length > 0 && items[index].id === call.id,
 			);
-			const duplicateTarget =
-				idMatchedDuplicate.length === 1
-					? idMatchedDuplicate[0]
-					: duplicateTargets.length === 1
-						? duplicateTargets[0]
-						: -1;
+			const duplicateTarget = idMatchedDuplicate.length === 1 ? idMatchedDuplicate[0] : -1;
 			if (duplicateTarget >= 0 && canMutate(call)) {
 				const target = items[duplicateTarget];
 				// A live-emitted real call already carries the same complete payload on
@@ -768,9 +797,7 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 			});
 			if (inferred && canMutate(call)) {
 				applyInferredToolName(call, inferred, tools, options, intentField);
-				if (!mergeIntentIntoArgumentsFor(call, tools, options, intentField)) {
-					moveIntentToCallMetadata(call, intentField);
-				}
+				canonicalizeInferredIntentArguments(call, tools, options, intentField);
 				stats.inferred += 1;
 				stats.changed = true;
 				continue;
@@ -837,9 +864,7 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 		});
 		if (inferred && !incomplete && canMutate(call)) {
 			applyInferredToolName(call, inferred, tools, options, intentField);
-			if (!mergeIntentIntoArgumentsFor(call, tools, options, intentField)) {
-				moveIntentToCallMetadata(call, intentField);
-			}
+			canonicalizeInferredIntentArguments(call, tools, options, intentField);
 			stats.inferred += 1;
 			stats.changed = true;
 			continue;

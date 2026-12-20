@@ -9,6 +9,7 @@ import {
 	repairIntentPseudoToolCallList,
 } from "../src/utils/intent-pseudo-call";
 import { verifyUnicodeEscapeEvidence } from "../src/utils/json-parse";
+import { validateToolArguments } from "../src/utils/validation";
 
 const originalFetch = global.fetch;
 afterEach(() => {
@@ -159,7 +160,7 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 		expect(ends).toEqual(["job"]);
 	});
 
-	it("merges a payload-bearing _i duplicate of an adjacent real call instead of executing both", async () => {
+	it("does not merge a payload-bearing _i call with a distinct provider id", async () => {
 		const result = await response([
 			{
 				tool_calls: [
@@ -182,16 +183,40 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 			},
 		]);
 
-		expect(calls(result)).toHaveLength(1);
-		expect(calls(result)[0].name).toBe("job");
-		expect(calls(result)[0].arguments).toEqual({
+		expect(calls(result)).toHaveLength(2);
+		expect(calls(result).map(call => call.id)).toEqual(["call_real", "call_duplicate_intent"]);
+		expect(calls(result).map(call => call.name)).toEqual(["job", "job"]);
+		expect(calls(result)[0].arguments).toEqual({ action: "poll", id: "bg_58" });
+		expect(calls(result)[1].arguments).toEqual({
 			action: "poll",
 			id: "bg_58",
 			_i: "Polling background job",
 		});
 	});
 
-	it("merges a late payload-bearing _i duplicate after the real call streamed live", async () => {
+	it("merges a payload-bearing _i call with the same provider id across adjacent calls", () => {
+		const repaired = repairIntentPseudoToolCallList(
+			[
+				{ id: "call_same", name: "job", arguments: { action: "poll", id: "bg_58" } },
+				{
+					id: "call_same",
+					name: "_i",
+					arguments: { _i: "Polling background job", action: "poll", id: "bg_58" },
+				},
+			],
+			tools,
+			{ offeredNames: new Set(["job"]) },
+		);
+		expect(repaired.calls).toHaveLength(1);
+		expect(repaired.stats.merged).toBe(1);
+		expect(repaired.calls[0].arguments).toEqual({
+			action: "poll",
+			id: "bg_58",
+			_i: "Polling background job",
+		});
+	});
+
+	it("does not merge a late payload-bearing _i call with a distinct provider id after the real call streamed live", async () => {
 		const events: AssistantMessageEvent[] = [];
 		const result = await response(
 			[
@@ -224,14 +249,20 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 			event => events.push(event),
 		);
 
-		expect(calls(result)).toHaveLength(1);
-		expect(calls(result)[0].name).toBe("job");
+		expect(calls(result)).toHaveLength(2);
+		expect(calls(result).map(call => call.id)).toEqual(["call_real", "call_duplicate_intent"]);
+		expect(calls(result).map(call => call.name)).toEqual(["job", "job"]);
 		expect(calls(result)[0].arguments).toEqual({ action: "poll", id: "bg_58" });
+		expect(calls(result)[1].arguments).toEqual({
+			action: "poll",
+			id: "bg_58",
+			_i: "Polling background job",
+		});
 		const toolEnds = events.filter(event => event.type === "toolcall_end");
-		expect(toolEnds).toHaveLength(1);
+		expect(toolEnds).toHaveLength(2);
 	});
 
-	it("merges a payload-bearing _i duplicate when the pseudo-call precedes the real call", async () => {
+	it("does not merge a payload-bearing _i call with a distinct provider id when the pseudo-call precedes the real call", async () => {
 		const result = await response([
 			{
 				tool_calls: [
@@ -254,13 +285,15 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 			},
 		]);
 
-		expect(calls(result)).toHaveLength(1);
-		expect(calls(result)[0].name).toBe("job");
+		expect(calls(result)).toHaveLength(2);
+		expect(calls(result).map(call => call.id)).toEqual(["call_duplicate_intent", "call_real"]);
+		expect(calls(result).map(call => call.name)).toEqual(["job", "job"]);
 		expect(calls(result)[0].arguments).toEqual({
 			action: "poll",
 			id: "bg_58",
 			_i: "Polling background job",
 		});
+		expect(calls(result)[1].arguments).toEqual({ action: "poll", id: "bg_58" });
 	});
 
 	it("updates native Responses replay history when repair renames or removes a call", () => {
@@ -1000,6 +1033,96 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 
 		expect(calls(result)).toHaveLength(1);
 		expect(calls(result)[0].name).toBe("");
+	});
+
+	it("canonicalizes an inferred legacy _i argument to the target schema intent field under strict validation", () => {
+		const modernTool: Tool = {
+			name: "job",
+			description: "Manage background jobs",
+			parameters: {
+				type: "object",
+				properties: {
+					intent: { type: "string" },
+					action: { type: "string", enum: ["poll", "wait"] },
+					id: { type: "string" },
+				},
+				required: ["action", "id"],
+				additionalProperties: false,
+			},
+		};
+		const message = {
+			role: "assistant",
+			content: [
+				{
+					type: "toolCall",
+					id: "call_inferred",
+					name: "_i",
+					arguments: { _i: "Poll job", action: "poll", id: "bg_58" },
+				},
+			],
+			api: "openai-completions",
+			provider: "deepseek",
+			model: "deepseek-v4.1-flash-1214",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 0,
+		} as unknown as AssistantMessage;
+
+		const stats = repairAssistantMessageIntentPseudoToolCalls(message, [modernTool], { intentTracing: true });
+		expect(stats.inferred).toBe(1);
+		const call = message.content[0] as ToolCall;
+		expect(call.name).toBe("job");
+		expect(call.arguments).toEqual({ intent: "Poll job", action: "poll", id: "bg_58" });
+		expect(Object.hasOwn(call.arguments, "_i")).toBe(false);
+		expect(validateToolArguments(modernTool, call)).toEqual({ intent: "Poll job", action: "poll", id: "bg_58" });
+	});
+
+	it("canonicalizes an inferred legacy _i argument in OpenAI Completions repair", async () => {
+		const modernTools: Tool[] = [
+			{
+				name: "job",
+				description: "Manage background jobs",
+				parameters: {
+					type: "object",
+					properties: {
+						intent: { type: "string" },
+						action: { type: "string", enum: ["poll", "wait"] },
+						id: { type: "string" },
+					},
+					required: ["action", "id"],
+					additionalProperties: false,
+				},
+			},
+		];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_inferred",
+							function: {
+								name: "_i",
+								arguments: '{"_i":"Poll job","action":"poll","id":"bg_58"}',
+							},
+						},
+					],
+				},
+			],
+			{ tools: modernTools },
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("job");
+		expect(calls(result)[0].arguments).toEqual({ intent: "Poll job", action: "poll", id: "bg_58" });
+		expect(Object.hasOwn(calls(result)[0].arguments, "_i")).toBe(false);
 	});
 
 	it("does not restore a removed _i argument when finalizing a repaired native _i call", async () => {

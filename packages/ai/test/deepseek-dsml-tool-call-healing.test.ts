@@ -451,6 +451,23 @@ describe("DeepSeek DSML tool-call healing", () => {
 		expect(clean).toBe(example);
 	});
 
+	it("keeps a complete blockquoted wrapper example as prose instead of recovering a call", () => {
+		const healer = new DsmlToolCallHealer();
+		const example =
+			"> <｜DSML｜tool_calls>" +
+			'<｜DSML｜invoke name="_i" string="true">Read it</｜DSML｜parameter>' +
+			'<｜DSML｜parameter name="path" string="true">src/index.ts</｜DSML｜parameter></｜DSML｜invoke>' +
+			"</｜DSML｜tool_calls>\n";
+		let clean = "";
+		for (let offset = 0; offset < example.length; offset += 5) {
+			clean += healer.feed(example.slice(offset, offset + 5));
+		}
+		clean += healer.flushPending();
+
+		expect(healer.drainCompleted()).toEqual([]);
+		expect(clean).toBe(example);
+	});
+
 	it("keeps a complete inline code-span wrapper example as prose", () => {
 		const healer = new DsmlToolCallHealer();
 		const example =
