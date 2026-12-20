@@ -87,6 +87,7 @@ import {
 	validateManagedDirectoryIdentity,
 	validateNativeSecurityResult,
 	windowsVolumeGuidForDirectory,
+	windowsVolumeGuidFromCanonicalPath,
 } from "../../sdk/session-readonly/inspection";
 import type { ResumeSessionIdentity, SessionStorageSnapshot } from "../../sdk/session-readonly/storage";
 import {
@@ -1537,7 +1538,53 @@ function preparedReceiptMatches(
 
 type RetiredTarget = ManagedCandidate & {
 	readonly taskArtifactOwnerDeletionEvidence?: TaskArtifactOwnerDeletionEvidence;
+	/** Windows volume GUID captured when retirement was authorized. */
+	readonly volumeGuid?: string;
+	/** Persisted device id before an accepted same-volume serial renumbering. */
+	readonly persistedDev?: bigint;
 };
+
+function targetDeviceIdMatches(value: unknown, target: RetiredTarget, platform: NodeJS.Platform): boolean {
+	return (
+		persistedDeviceIdMatches(value, target.identity.dev, platform) ||
+		(target.persistedDev !== undefined && persistedDeviceIdMatches(value, target.persistedDev, platform))
+	);
+}
+
+function reconcilePersistedTargetDevice(value: bigint, target: RetiredTarget): bigint {
+	return target.persistedDev !== undefined &&
+		target.persistedDev !== target.identity.dev &&
+		value === target.persistedDev
+		? target.identity.dev
+		: value;
+}
+
+function reconcilePersistedTargetDeviceString(value: string, target: RetiredTarget, platform: NodeJS.Platform): string {
+	let parsed: bigint;
+	try {
+		parsed = canonicalPersistedDeviceId(BigInt(value), platform);
+	} catch {
+		return value;
+	}
+	const reconciled = reconcilePersistedTargetDevice(parsed, target);
+	return reconciled === parsed ? value : reconciled.toString();
+}
+
+function reconcileArtifactTreeTargetDevices(
+	tree: NativeDirectoryTreeSnapshot | undefined,
+	target: RetiredTarget,
+	platform: NodeJS.Platform,
+): NativeDirectoryTreeSnapshot | undefined {
+	if (!tree || target.persistedDev === undefined || target.persistedDev === target.identity.dev) return tree;
+	return {
+		...tree,
+		rootDev: reconcilePersistedTargetDeviceString(tree.rootDev, target, platform),
+		entries: tree.entries.map(entry => {
+			const dev = reconcilePersistedTargetDeviceString(entry.dev, target, platform);
+			return dev === entry.dev ? entry : { ...entry, dev };
+		}),
+	};
+}
 
 const MANAGED_GC_RETIREMENT_PREFIX = "gc-retirement-";
 
@@ -4235,6 +4282,14 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 				: path.dirname(item.path) === scope.directoryPath
 					? "v2"
 					: "legacy";
+		let volumeGuid: string | undefined;
+		if (item.volumeGuid !== undefined) {
+			if (typeof item.volumeGuid !== "string") return undefined;
+			const normalized = windowsVolumeGuidFromCanonicalPath(item.volumeGuid);
+			if (normalized === undefined || normalized.length !== item.volumeGuid.length) return undefined;
+			volumeGuid = normalized;
+		}
+		const persistedDev = canonicalPersistedDeviceId(BigInt(fields.dev), managedScopePlatform(scope));
 		let taskArtifactOwnerDeletionEvidence: TaskArtifactOwnerDeletionEvidence | undefined;
 		if (Object.hasOwn(item, "taskArtifactOwnerDeletionEvidence")) {
 			try {
@@ -4250,6 +4305,8 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 		targets.push(
 			rebindRetiredTargetWindowsIdentity(scope, {
 				...(taskArtifactOwnerDeletionEvidence ? { taskArtifactOwnerDeletionEvidence } : {}),
+				...(volumeGuid === undefined ? {} : { volumeGuid }),
+				persistedDev,
 				path: item.path,
 				sessionId: item.sessionId,
 				cwd: item.cwd,
@@ -4257,7 +4314,7 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 				migrationState: provenance === "v2" ? "native_v2" : "legacy_unmigrated",
 				identity: {
 					canonicalPath: fields.canonicalPath,
-					dev: canonicalPersistedDeviceId(BigInt(fields.dev), managedScopePlatform(scope)),
+					dev: persistedDev,
 					ino: BigInt(fields.ino),
 					size: fields.size,
 					mtimeMs: fields.mtimeMs,
@@ -4300,7 +4357,11 @@ function retainedArtifactsRootReceipt(receipt: CleanupReceipt): RetainedArtifact
 	return { path: pathname, identity, tree };
 }
 
-function retainedArtifactsRootMatches(record: Record<string, unknown>): boolean {
+function retainedArtifactsRootMatches(
+	record: Record<string, unknown>,
+	target: RetiredTarget,
+	platform: NodeJS.Platform,
+): boolean {
 	if (record.retainedArtifactsRoot === undefined) return true;
 	if (!record.retainedArtifactsRoot || typeof record.retainedArtifactsRoot !== "object")
 		throw new Error("durability_failed");
@@ -4337,7 +4398,7 @@ function retainedArtifactsRootMatches(record: Record<string, unknown>): boolean 
 	const observed = artifactIdentityAt(retained.path);
 	if (
 		!observed ||
-		observed.dev !== BigInt(artifactIdentity.dev) ||
+		observed.dev !== BigInt(reconcilePersistedTargetDeviceString(artifactIdentity.dev, target, platform)) ||
 		observed.ino !== BigInt(artifactIdentity.ino) ||
 		!artifactTreePayloadAbsent(snapshotArtifactTree(retained.path))
 	)
@@ -4436,8 +4497,9 @@ function persistedDeviceIdMatches(value: unknown, expected: bigint, platform: No
 
 function rebindRetiredTargetWindowsIdentity(scope: ManagedScope, target: RetiredTarget): RetiredTarget {
 	if (managedScopePlatform(scope) !== "win32") return target;
+	if (target.volumeGuid === undefined) return target;
 	const scopeIdentity = managedDirectoryIdentityForScope(scope);
-	if (scopeIdentity.volumeGuid === undefined) return target;
+	if (scopeIdentity.volumeGuid === undefined || scopeIdentity.volumeGuid !== target.volumeGuid) return target;
 	let observed: ManagedFileSnapshot;
 	try {
 		observed = captureManagedFileNoFollow(target.path);
@@ -4450,7 +4512,7 @@ function rebindRetiredTargetWindowsIdentity(scope: ManagedScope, target: Retired
 		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
 	);
 	if (
-		volumeGuid !== scopeIdentity.volumeGuid ||
+		volumeGuid !== target.volumeGuid ||
 		observed.identity.ino !== target.identity.ino ||
 		observed.identity.size !== target.identity.size ||
 		observed.identity.mtimeNs !== target.identity.mtimeNs ||
@@ -4489,12 +4551,12 @@ function cleanupArtifactsRemovedEvidence(
 			recorded.sessionId !== target.sessionId ||
 			recorded.cwd !== target.cwd ||
 			identity?.canonicalPath !== target.identity.canonicalPath ||
-			!persistedDeviceIdMatches(identity?.dev, target.identity.dev, managedScopePlatform(scope)) ||
+			!targetDeviceIdMatches(identity?.dev, target, managedScopePlatform(scope)) ||
 			identity?.ino !== String(target.identity.ino) ||
 			identity?.size !== target.identity.size ||
 			identity?.mtimeNs !== String(target.identity.mtimeNs) ||
 			identity?.sha256 !== target.identity.sha256 ||
-			!retainedArtifactsRootMatches(record)
+			!retainedArtifactsRootMatches(record, target, managedScopePlatform(scope))
 		)
 			return undefined;
 		const retained = record.retainedArtifactsRoot as Record<string, unknown> | undefined;
@@ -4506,6 +4568,7 @@ function cleanupArtifactsRemovedEvidence(
 }
 
 function cleanupArtifactsRemovedReceipt(
+	scope: ManagedScope,
 	tombstone: string,
 	target: RetiredTarget,
 	attempt: number,
@@ -4513,7 +4576,7 @@ function cleanupArtifactsRemovedReceipt(
 	const receiptPath = cleanupReceiptPath(tombstone, target, "artifacts_removed", attempt);
 	if (!fs.existsSync(receiptPath)) return undefined;
 	const record = JSON.parse(captureManagedFileNoFollow(receiptPath).bytes.toString("utf8")) as Record<string, unknown>;
-	if (!retainedArtifactsRootMatches(record)) return undefined;
+	if (!retainedArtifactsRootMatches(record, target, managedScopePlatform(scope))) return undefined;
 	const retained = record.retainedArtifactsRoot as Record<string, unknown> | undefined;
 	const identity = retained?.identity;
 	const tree = artifactTreeSnapshot(retained?.tree);
@@ -4538,13 +4601,16 @@ function cleanupArtifactsRemovedReceipt(
 	return {
 		path: retained.path,
 		identity: {
-			dev: BigInt(typed.dev),
+			dev: reconcilePersistedTargetDevice(
+				canonicalPersistedDeviceId(BigInt(typed.dev), managedScopePlatform(scope)),
+				target,
+			),
 			ino: BigInt(typed.ino),
 			size: typed.size,
 			mtimeNs: BigInt(typed.mtimeNs),
 			sha256: typed.sha256,
 		},
-		tree,
+		tree: reconcileArtifactTreeTargetDevices(tree, target, managedScopePlatform(scope)) ?? tree,
 	};
 }
 
@@ -5117,7 +5183,7 @@ function parseCleanupReceiptRecord(
 		recorded?.path !== target.path ||
 		recorded.sessionId !== target.sessionId ||
 		recorded.cwd !== target.cwd ||
-		!persistedDeviceIdMatches(identity?.dev, target.identity.dev, managedScopePlatform(scope)) ||
+		!targetDeviceIdMatches(identity?.dev, target, managedScopePlatform(scope)) ||
 		identity?.ino !== String(target.identity.ino) ||
 		identity?.size !== target.identity.size ||
 		identity?.mtimeNs !== String(target.identity.mtimeNs) ||
@@ -5160,7 +5226,10 @@ function parseCleanupReceiptRecord(
 			typeof artifact.mtimeNs === "string" &&
 			typeof artifact.sha256 === "string"
 			? {
-					dev: canonicalPersistedDeviceId(BigInt(artifact.dev), managedScopePlatform(scope)),
+					dev: reconcilePersistedTargetDevice(
+						canonicalPersistedDeviceId(BigInt(artifact.dev), managedScopePlatform(scope)),
+						target,
+					),
 					ino: BigInt(artifact.ino),
 					size: artifact.size,
 					mtimeNs: BigInt(artifact.mtimeNs),
@@ -5169,9 +5238,14 @@ function parseCleanupReceiptRecord(
 			: undefined
 		: undefined;
 	if (artifact && !expectedArtifactsIdentity) throw new Error("durability_failed");
-	const expectedArtifactsTree =
+	const parsedExpectedArtifactsTree =
 		record.expectedArtifactsTree === undefined ? undefined : artifactTreeSnapshot(record.expectedArtifactsTree);
-	if (record.expectedArtifactsTree !== undefined && !expectedArtifactsTree) throw new Error("durability_failed");
+	if (record.expectedArtifactsTree !== undefined && !parsedExpectedArtifactsTree) throw new Error("durability_failed");
+	const expectedArtifactsTree = reconcileArtifactTreeTargetDevices(
+		parsedExpectedArtifactsTree,
+		target,
+		managedScopePlatform(scope),
+	);
 
 	if (
 		latest &&
@@ -5501,7 +5575,7 @@ function cleanupCompletedRecordMatches(
 		recorded?.path === target.path &&
 		recorded.sessionId === target.sessionId &&
 		recorded.cwd === target.cwd &&
-		persistedDeviceIdMatches(identity?.dev, target.identity.dev, managedScopePlatform(scope)) &&
+		targetDeviceIdMatches(identity?.dev, target, managedScopePlatform(scope)) &&
 		identity?.ino === String(target.identity.ino) &&
 		identity?.size === target.identity.size &&
 		identity?.mtimeNs === String(target.identity.mtimeNs) &&
@@ -6350,6 +6424,7 @@ export async function reconcileManagedTombstones(
 							if (ownerProgress.state === "pending") continue;
 							pendingEvidence = { ...pendingEvidence, artifactsRemovedAttempt: pendingEvidence.attempt };
 							const retainedProof = cleanupArtifactsRemovedReceipt(
+								scope,
 								tombstone,
 								target,
 								pendingEvidence.artifactsRemovedAttempt ?? pendingEvidence.attempt,
@@ -6935,16 +7010,26 @@ async function deleteManagedSessionCandidateInternal(
 						schemaVersion: 2,
 						state: "retired",
 						scope: scopeDigest(scope.platform, scope.canonicalCwd),
-						targets: targets.map(target => ({
-							path: target.path,
-							sessionId: target.sessionId,
-							cwd: target.cwd,
-							provenance: target.provenance,
-							identity: target.identity,
-							...(target.taskArtifactOwnerDeletionEvidence
-								? { taskArtifactOwnerDeletionEvidence: target.taskArtifactOwnerDeletionEvidence }
-								: {}),
-						})),
+						targets: targets.map(target => {
+							const volumeGuid =
+								managedScopePlatform(scope) === "win32"
+									? windowsVolumeGuidForDirectory(
+											path.dirname(target.path),
+											ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+										)
+									: undefined;
+							return {
+								path: target.path,
+								sessionId: target.sessionId,
+								cwd: target.cwd,
+								provenance: target.provenance,
+								...(volumeGuid === undefined ? {} : { volumeGuid }),
+								identity: target.identity,
+								...(target.taskArtifactOwnerDeletionEvidence
+									? { taskArtifactOwnerDeletionEvidence: target.taskArtifactOwnerDeletionEvidence }
+									: {}),
+							};
+						}),
 					},
 					lock.assertOwned,
 				);
@@ -7206,6 +7291,7 @@ async function deleteManagedSessionCandidateInternal(
 						};
 					pendingEvidence = { ...pendingEvidence, artifactsRemovedAttempt: pendingEvidence.attempt };
 					const retainedProof = cleanupArtifactsRemovedReceipt(
+						scope,
 						tombstone,
 						target,
 						pendingEvidence.artifactsRemovedAttempt ?? pendingEvidence.attempt,
