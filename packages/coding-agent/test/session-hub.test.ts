@@ -178,7 +178,7 @@ test("mounted hub returns input to the same editor after browsing other tabs", a
 	const controller = new SelectorController({
 		editor,
 		ircLedger: new IrcObservationLedger(),
-		session: {},
+		session: { getSessionAgentDir: () => "/tmp" },
 		sessionManager: { getEntries: () => [] },
 		settings: { getAgentDir: () => "/tmp" },
 		keybindings: { getKeys: () => ["ctrl+x"] },
