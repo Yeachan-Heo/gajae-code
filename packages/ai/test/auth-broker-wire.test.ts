@@ -133,6 +133,10 @@ describe("auth-broker wire surface", () => {
 			}
 			expect(store!.listAuthCredentials(provider)).toEqual([]);
 			await storage!.set(provider, credential);
+			await expect(client.bindCredentialsToOrigin(provider, "https://models.example.test/v1")).rejects.toThrow(
+				`Unbound ${provider} API keys stay in client-local storage until bound to a non-loopback endpoint`,
+			);
+			expect(storage!.get(provider)).toMatchObject({ key: "unbound-secret" });
 			const snapshot = await client.fetchSnapshot();
 			if (snapshot.status !== 200) throw new Error("expected snapshot");
 			expect(snapshot.snapshot.credentials.map(entry => entry.provider)).toEqual(["anthropic"]);

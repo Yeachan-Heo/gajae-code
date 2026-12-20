@@ -1440,7 +1440,11 @@ describe("SDK secure-local provider setup controls", () => {
 		] as const) {
 			const server = modelsServer([id]);
 			try {
-				await auth.set(provider, { type: "api_key", key: `${provider}-stored-key` });
+				await auth.set(provider, {
+					type: "api_key",
+					key: `${provider}-stored-key`,
+					origin: server.origin,
+				});
 				const saved = await controls.execute("provider.endpoint.set", {
 					provider,
 					values: { baseUrl: server.origin },

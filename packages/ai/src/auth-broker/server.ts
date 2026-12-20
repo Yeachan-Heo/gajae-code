@@ -19,6 +19,9 @@ import { AUTH_BROKER_EPOCH_HEADER } from "./client";
 import {
 	brokerLocalInferenceCredentialError,
 	isBrokerRestrictedLocalInferenceCredential,
+	isLoopbackBoundLocalInferenceCredential,
+	isUnboundLocalInferenceCredential,
+	unboundLocalInferenceCredentialError,
 } from "./local-inference-credentials";
 import { cleanReason } from "./redact";
 import { AuthBrokerRefresher, type AuthBrokerRefresherSchedule } from "./refresher";
@@ -844,6 +847,25 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialBindOriginRequestSchema);
 					if (!parsed.ok) return parsed.response;
 					const { provider, baseUrl } = parsed.data;
+					const localInferenceProvider = isUnboundLocalInferenceCredential(provider, {
+						type: "api_key",
+						key: "",
+					});
+					if (
+						localInferenceProvider &&
+						!isLoopbackBoundLocalInferenceCredential(provider, {
+							type: "api_key",
+							key: "",
+							origin: new URL(baseUrl).origin,
+						}) &&
+						opts.storage
+							.exportSnapshot()
+							.credentials.some(
+								entry =>
+									entry.provider === provider && isUnboundLocalInferenceCredential(provider, entry.credential),
+							)
+					)
+						return json(400, { error: unboundLocalInferenceCredentialError(provider) });
 					try {
 						const bound = await opts.storage.bindUnboundCredentialsToOrigin(provider, baseUrl);
 						logger.info("auth-broker credential origins bound", {

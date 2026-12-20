@@ -37,7 +37,11 @@ try {
 		apiKey: "sk-custom-bearer",
 		discover: true,
 	});
-	await auth.set("vllm", { type: "api_key", key: "sk-vllm-bearer" });
+	await auth.set("vllm", {
+		type: "api_key",
+		key: "sk-vllm-bearer",
+		origin: new URL(vllmBaseUrl).origin,
+	});
 	const moved = await controls.execute("provider.endpoint.set", {
 		provider: "vllm",
 		values: { baseUrl: vllmBaseUrl },
