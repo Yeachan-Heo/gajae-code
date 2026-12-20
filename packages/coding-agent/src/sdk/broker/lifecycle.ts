@@ -10074,7 +10074,14 @@ export async function reapDeadSessionRegistrations(
 	});
 	const reaped: ReapedSessionRegistration[] = [];
 	const maxRows = Math.max(0, limit);
-	for (const session of dead.filter(session => session.terminalUncertain).slice(0, maxRows)) {
+	// Receipt sidecars do not change the indexed projection, so exclude rows whose
+	// exact receipt already exists before applying the per-sweep cap; otherwise a
+	// capped sweep would revisit the same prefix forever and never reach later rows.
+	const pendingUncertain = await broker.index.pendingTerminalUncertainExitReceipts(
+		dead.filter(session => session.terminalUncertain),
+		maxRows,
+	);
+	for (const session of pendingUncertain) {
 		// Terminal-uncertain rows stay fenced from authority changes, but positive
 		// process-exit proof still yields its exact idempotent receipt.
 		await broker.index.recordTerminalUncertainExitReceipt(session);

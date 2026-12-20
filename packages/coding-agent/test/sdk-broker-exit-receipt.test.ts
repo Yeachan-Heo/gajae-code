@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import path from "node:path";
@@ -315,6 +315,69 @@ describe("durable session exit receipts", () => {
 		expect(await reopened.listExitReceipts({ sessionId, hostIncarnation: "host-a" })).toEqual([]);
 	});
 
+	it.skipIf(process.platform === "win32")(
+		"fsyncs the receipt directory hierarchy before compaction prunes recovery history",
+		async () => {
+			const agentDir = await tempAgentDir("gjc-exit-receipt-durable-dirs-");
+			const sessionId = "durable-dir-session";
+			const clock = Date.now() + 10_000;
+			const policy = { clock: () => clock, maxAgeMs: 1000 };
+			const index = await new SessionIndex(agentDir, policy).open();
+			const registration = await registerHost(index, agentDir, { sessionId, hostIncarnation: "host-a" });
+			await index.unregisterIfCurrent(registration);
+			const original = await index.listExitReceipts({ sessionId, hostIncarnation: "host-a" });
+			expect(original).toHaveLength(1);
+
+			const sessionsDir = path.join(agentDir, "sdk", "sessions");
+			const receiptsRoot = path.join(sessionsDir, "exit-receipts");
+			const sessionReceiptDir = path.join(receiptsRoot, createHash("sha256").update(sessionId).digest("hex"));
+			const receiptFile = path.join(sessionReceiptDir, `${original[0]!.receiptId}.json`);
+			await fs.rm(receiptsRoot, { recursive: true, force: true });
+			await registerHost(index, agentDir, { sessionId: "anchor-session", hostIncarnation: "host-b" });
+			const reopened = await new SessionIndex(agentDir, policy).open();
+
+			const timeline: string[] = [];
+			const watchedDirs = new Set([sessionsDir, receiptsRoot, sessionReceiptDir]);
+			const realOpen = fs.open;
+			const openSpy = spyOn(fs, "open").mockImplementation((async (target, flags, mode) => {
+				const handle = await realOpen(target, flags, mode);
+				const filePath = String(target);
+				if (flags !== "r" || !watchedDirs.has(filePath)) return handle;
+				return new Proxy(handle, {
+					get(object, property) {
+						if (property === "sync")
+							return async () => {
+								timeline.push(`sync:${filePath}`);
+								await object.sync();
+							};
+						const value = Reflect.get(object, property);
+						return typeof value === "function" ? value.bind(object) : value;
+					},
+				});
+			}) as typeof fs.open);
+			const realRename = fs.rename;
+			const renameSpy = spyOn(fs, "rename").mockImplementation((async (oldPath, newPath) => {
+				timeline.push(`rename:${String(newPath)}`);
+				await realRename(oldPath, newPath);
+			}) as typeof fs.rename);
+			try {
+				await reopened.compact();
+			} finally {
+				openSpy.mockRestore();
+				renameSpy.mockRestore();
+			}
+
+			await expect(fs.stat(receiptFile)).resolves.toBeDefined();
+			const exitReceiptSyncAt = timeline.indexOf(`sync:${receiptsRoot}`);
+			const snapshotRenameAt = timeline.indexOf(`rename:${path.join(sessionsDir, "index.snapshot.json")}`);
+			expect(timeline).toContain(`sync:${sessionReceiptDir}`);
+			expect(timeline).toContain(`sync:${receiptsRoot}`);
+			expect(timeline).toContain(`sync:${sessionsDir}`);
+			expect(exitReceiptSyncAt).toBeGreaterThanOrEqual(0);
+			expect(snapshotRenameAt).toBeGreaterThan(exitReceiptSyncAt);
+		},
+	);
+
 	it("reconstructs missing receipt sidecars from retained terminal history on replay and query", async () => {
 		const agentDir = await tempAgentDir("gjc-exit-receipt-recover-");
 		const sessionId = "recovered-receipt-session";
@@ -523,6 +586,45 @@ describe("durable session exit receipts", () => {
 		const receipts = await index.listExitReceipts({ sessionId, endpointGeneration: 1 });
 		expect(receipts).toHaveLength(1);
 		expect(receipts[0]).toMatchObject({ sessionId, endpointGeneration: 1, reason: "process_exited" });
+	});
+
+	it("advances the capped terminal-uncertain sweep past receipts it already materialized", async () => {
+		const agentDir = await tempAgentDir("gjc-exit-receipt-uncertain-progress-");
+		const index = await new SessionIndex(agentDir).open();
+		const deadPid = 4_194_304;
+		for (let i = 0; i < 5; i++) {
+			const sessionId = `uncertain-progress-${i}`;
+			const registration = await registerHost(index, agentDir, {
+				sessionId,
+				hostIncarnation: `host-${i}`,
+				endpointGeneration: 1,
+				pid: deadPid,
+			});
+			await index.append({
+				type: "lifecycle_terminal",
+				sessionId,
+				locator: registration.locator,
+				endpointGeneration: registration.endpointGeneration,
+				pid: registration.pid,
+				hostIncarnation: registration.hostIncarnation,
+				terminalUncertain: true,
+			});
+		}
+		const receiptedSessions = async (): Promise<string[]> => {
+			const ids: string[] = [];
+			for (let i = 0; i < 5; i++) {
+				const sessionId = `uncertain-progress-${i}`;
+				if ((await index.listExitReceipts({ sessionId })).length > 0) ids.push(sessionId);
+			}
+			return ids;
+		};
+
+		await reapDeadSessionRegistrations({ index }, 2);
+		expect(await receiptedSessions()).toHaveLength(2);
+		await reapDeadSessionRegistrations({ index }, 2);
+		expect(await receiptedSessions()).toHaveLength(4);
+		await reapDeadSessionRegistrations({ index }, 2);
+		expect(await receiptedSessions()).toHaveLength(5);
 	});
 
 	it("exposes both receipt operations through the raw global CLI route", async () => {

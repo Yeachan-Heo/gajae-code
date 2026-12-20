@@ -473,12 +473,24 @@ test("a dead-registration sweep bounds terminal-uncertain receipt work", async (
 		const locator = { cwd: agentDir, worktreeRoot: null, stateRoot: agentDir };
 		const limit = 3;
 		for (let i = 0; i < limit * 3; i++) {
+			const sessionId = `uncertain-${i}`;
+			const endpointGeneration = i + 1;
+			const hostIncarnation = `host-${i}`;
+			await index.append({
+				type: "host_registered",
+				sessionId,
+				locator,
+				endpointGeneration,
+				pid: deadPid,
+				hostIncarnation,
+			});
 			await index.append({
 				type: "lifecycle_terminal",
-				sessionId: `uncertain-${i}`,
+				sessionId,
 				locator,
-				endpointGeneration: i + 1,
+				endpointGeneration,
 				pid: deadPid,
+				hostIncarnation,
 				terminalUncertain: true,
 			});
 		}
