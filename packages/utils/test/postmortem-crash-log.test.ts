@@ -1184,6 +1184,29 @@ after=keep`;
 		expect(contents).not.toContain("continuation-secret");
 	});
 
+	it("redacts unterminated multiline credentials with padded Base64 continuations", async () => {
+		const cases = [
+			{
+				input: 'password: "first-line\nc2VjcmV0==\nlast-secret',
+				expected: 'password: "«redacted»\n«redacted»\n«redacted»',
+				secrets: ["first-line", "c2VjcmV0==", "last-secret"],
+			},
+			{
+				input: 'password="first-line\nc2VjcmV0=\nlast-secret',
+				expected: 'password="«redacted»\n«redacted»\n«redacted»',
+				secrets: ["first-line", "c2VjcmV0=", "last-secret"],
+			},
+		];
+		for (const entry of cases) {
+			expect(redactCrashSecrets(entry.input)).toBe(entry.expected);
+			expect(redactCrashSecretsPreservingLines(entry.input)).toBe(entry.expected);
+			const target = tempCrashLog();
+			recordFatalCrash("Uncaught Exception", new Error(entry.input), { path: target });
+			const contents = await Bun.file(target).text();
+			for (const secret of entry.secrets) expect(contents).not.toContain(secret);
+		}
+	});
+
 	it("preserves credential lookalikes outside the supported token boundaries", () => {
 		const target = tempCrashLog();
 		const lookalikes = [

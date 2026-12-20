@@ -638,7 +638,9 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 				let boundary = lines.length;
 				for (let index = 1; index < lines.length; index += 1) {
 					if (
-						/^\s*(?:[A-Za-z_][A-Za-z0-9_.-]*\s*[:=]|(?:at|stack)\s|[A-Za-z_$][\w$]*Error:)/u.test(lines[index]!)
+						/^\s*(?:[A-Za-z_][A-Za-z0-9_.-]*\s*(?::|=(?!=)(?=[ \t]*\S))|(?:at|stack)\s|[A-Za-z_$][\w$]*Error:)/u.test(
+							lines[index]!,
+						)
 					) {
 						boundary = index;
 						break;
