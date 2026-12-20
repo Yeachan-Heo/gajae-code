@@ -14,6 +14,8 @@ import {
 	captureTaskArtifactOwnerDeletionEvidence,
 	newSessionRootStore,
 	openOwnerStore,
+	openOwnerStoreWithLocator,
+	TaskArtifactOwnerAccessTestHooks,
 } from "../src/session/internal/task-artifact-owner-access";
 import { SessionManager } from "../src/session/session-manager";
 import {
@@ -719,6 +721,41 @@ describe("task artifact owner read-only access", () => {
 				fs.renameSync(fixture.context.sessionsRoot, candidate);
 				fs.renameSync(displaced, fixture.context.sessionsRoot);
 			}
+		}
+	});
+
+	it("accepts an already-rebound owner manifest when restoring with the stale locator", async () => {
+		const fixture = await makeOwnerFixture();
+		const staleLocator: TaskArtifactOwnerLocator = {
+			...fixture.locator,
+			directoryDev: fixture.locator.directoryDev === "0" ? "1" : "0",
+		};
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = () => ({
+			ok: true,
+			platform: "win32",
+			canonicalPath: "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\owner",
+			dev: fixture.locator.directoryDev,
+			ino: fixture.locator.directoryIno,
+		});
+		const rootStore = newSessionRootStore(fixture.context);
+		let first: ManagedSessionDescendantStore | undefined;
+		let second: ManagedSessionDescendantStore | undefined;
+		try {
+			const firstOpen = openOwnerStoreWithLocator(fixture.context, rootStore, staleLocator, fixture.sessionId);
+			first = firstOpen.store;
+			expect(firstOpen.locator.directoryDev).toBe(fixture.locator.directoryDev);
+			first.close();
+			first = undefined;
+			const secondOpen = openOwnerStoreWithLocator(fixture.context, rootStore, staleLocator, fixture.sessionId);
+			second = secondOpen.store;
+			expect(secondOpen.locator.directoryDev).toBe(fixture.locator.directoryDev);
+		} finally {
+			first?.close();
+			second?.close();
+			rootStore.close();
+			TaskArtifactOwnerAccessTestHooks.platform = undefined;
+			TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = undefined;
 		}
 	});
 

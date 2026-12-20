@@ -142,12 +142,14 @@ function rebindOwnerLocator(
 	if (
 		manifest.ownerId !== locator.ownerId ||
 		manifest.directoryIno !== locator.directoryIno ||
-		manifest.directoryDev !== locator.directoryDev
+		(manifest.directoryDev !== locator.directoryDev && manifest.directoryDev !== captured.dev)
 	)
 		throw new Error("task_artifact_owner_manifest_mismatch");
 	const rebound: TaskArtifactOwnerLocator = { ...locator, directoryDev: captured.dev };
-	const bytes = Buffer.from(`${JSON.stringify({ ...rebound, sessionId: manifest.sessionId })}\n`, "utf8");
-	rootStore.replaceSync(manifestRelativePath(locator.ownerId), bytes);
+	if (manifest.directoryDev !== captured.dev) {
+		const bytes = Buffer.from(`${JSON.stringify({ ...rebound, sessionId: manifest.sessionId })}\n`, "utf8");
+		rootStore.replaceSync(manifestRelativePath(locator.ownerId), bytes);
+	}
 	const verified = readOwnerManifest(rootStore, rebound);
 	if (verified.sessionId !== manifest.sessionId) throw new Error("task_artifact_owner_manifest_mismatch");
 	return rebound;

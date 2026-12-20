@@ -4438,7 +4438,7 @@ function rebindRetiredTargetWindowsIdentity(scope: ManagedScope, target: Retired
 	if (managedScopePlatform(scope) !== "win32") return target;
 	const scopeIdentity = managedDirectoryIdentityForScope(scope);
 	if (scopeIdentity.volumeGuid === undefined) return target;
-	let observed: ReturnType<typeof captureManagedFileNoFollow>;
+	let observed: ManagedFileSnapshot;
 	try {
 		observed = captureManagedFileNoFollow(target.path);
 	} catch (error) {
