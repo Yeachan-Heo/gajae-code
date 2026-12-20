@@ -516,16 +516,8 @@ export async function executeActions(
 					if (agent.cleanupRetained) {
 						await cleanupRetainedAgentTransaction(destination);
 					}
-					if (agent.syncDirectory && process.platform !== "win32") {
-						const directory = await fs.open(
-							path.dirname(destination),
-							fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW,
-						);
-						try {
-							await directory.sync();
-						} finally {
-							await directory.close();
-						}
+					if (agent.syncDirectory) {
+						await flushAgentTransactionDirectory(path.dirname(destination));
 					}
 				});
 				out.push(action);

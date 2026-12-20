@@ -2876,6 +2876,62 @@ describe("legacy agent repair regressions", () => {
 	});
 
 	test.skipIf(process.platform === "win32")(
+		"windows create retry retries the directory durability barrier before reporting reconciliation",
+		async () => {
+			const input = {
+				results: [result({ agentCandidates: [agent("custom-agent")] })],
+				destinations: dest,
+				force: false,
+			};
+			const planned = await planMigration(input);
+			const destination = path.join(dest.agentsDir, "custom-agent.md");
+			const originalHook = AgentTransactionTestHooks.flushWindowsDirectory;
+			const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+			let flushes = 0;
+			AgentTransactionTestHooks.flushWindowsDirectory = () => {
+				flushes++;
+				if (flushes === 1) throw new Error("initial barrier failure");
+			};
+			try {
+				const [failed] = await withWindowsDurabilityAfterStageSync(() =>
+					executeActions(planned.actions, { project: true }),
+				);
+				expect(failed).toMatchObject({ operation: "fail", status: "failed_io" });
+				expect(failed.reason).toContain("initial barrier failure");
+				expect(await fs.readFile(destination, "utf-8")).toContain("name: custom-agent");
+
+				const retried = await planMigration(input);
+				expect(retried.actions[0]).toMatchObject({ operation: "skip", status: "skipped_exists" });
+				expect(retried.actions[0].agent?.syncDirectory).toBe(true);
+
+				Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+				AgentTransactionTestHooks.flushWindowsDirectory = () => {
+					flushes++;
+					throw new Error("retry barrier failure");
+				};
+				const [stillFailed] = await executeActions(retried.actions, { project: true });
+				expect(stillFailed).toMatchObject({ operation: "fail", status: "failed_io" });
+				expect(stillFailed.reason).toContain("retry barrier failure");
+				expect(flushes).toBe(2);
+
+				const flushedRetry: string[] = [];
+				AgentTransactionTestHooks.flushWindowsDirectory = directory => {
+					flushes++;
+					flushedRetry.push(directory);
+				};
+				const [reconciled] = await executeActions(retried.actions, { project: true });
+				expect(reconciled).toMatchObject({ operation: "skip", status: "skipped_exists" });
+				expect(flushedRetry).toEqual([dest.agentsDir]);
+				expect(flushes).toBe(3);
+				expect(await fs.readFile(destination, "utf-8")).toContain("name: custom-agent");
+			} finally {
+				AgentTransactionTestHooks.flushWindowsDirectory = originalHook;
+				if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+			}
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
 		"retry after a failed non-protected create durability barrier re-syncs the directory",
 		async () => {
 			const input = {

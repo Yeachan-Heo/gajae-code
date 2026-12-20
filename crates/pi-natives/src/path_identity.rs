@@ -9744,7 +9744,6 @@ pub(crate) mod platform {
 	#[cfg(target_os = "macos")]
 	// SAFETY: these declarations match the platform C ABI.
 	unsafe extern "C" {
-		fn acl_to_text(acl: *mut libc::c_void, len: *mut libc::ssize_t) -> *mut libc::c_char;
 		fn acl_valid(acl: *mut libc::c_void) -> libc::c_int;
 		fn acl_get_permset_mask_np(entry: *mut libc::c_void, mask: *mut u64) -> libc::c_int;
 		fn acl_size(acl: *mut libc::c_void) -> libc::ssize_t;
