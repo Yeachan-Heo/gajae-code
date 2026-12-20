@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, it, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -20,6 +20,7 @@ import {
 } from "../src/sdk";
 import { resetSessionOwnershipForTests, SessionOwnershipTestHooks } from "../src/session/session-ownership";
 
+const supported = process.platform === "linux" || process.platform === "darwin";
 const cleanups: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
@@ -77,7 +78,7 @@ test("checkSessionHandover offers no target for a non-host holder and stops when
 	expect(hostCheck.target).toBeUndefined();
 });
 
-test("handOverSession claims an unheld session for the resolved ownership", async () => {
+it.if(supported)("handOverSession claims an unheld session for the resolved ownership", async () => {
 	SessionOwnershipTestHooks.mode = "enforce";
 	const agentDir = await tempAgentDir();
 	const sessionId = `sdk-ownership-claim-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -90,8 +91,11 @@ test("handOverSession claims an unheld session for the resolved ownership", asyn
 	expect(outcome.kind).toBe("closed");
 	if (outcome.kind !== "closed") return;
 	const claim: SessionOwnerClaim | undefined = outcome.claim;
-	expect(claim).toMatchObject({ sessionId, surface: "app", released: false });
-	claim?.release();
+	try {
+		expect(claim).toMatchObject({ sessionId, surface: "app", released: false });
+	} finally {
+		claim?.release();
+	}
 	expect(claim?.released).toBe(true);
 });
 
