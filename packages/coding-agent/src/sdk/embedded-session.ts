@@ -111,16 +111,24 @@ export async function createEmbeddedAgentSession(
 		throw error;
 	}
 	let closingSettings: Promise<void> | undefined;
+	let settingsScopeReleased = false;
 	const closeSettings = (): Promise<void> => {
 		if (closingSettings) return closingSettings;
-		closingSettings = (async () => {
+		const closing = (async () => {
 			try {
 				await settings.close();
 			} finally {
-				releaseSettingsScope(settings);
+				if (!settingsScopeReleased) {
+					settingsScopeReleased = true;
+					releaseSettingsScope(settings);
+				}
 			}
 		})();
-		return closingSettings;
+		closingSettings = closing;
+		void closing.catch(() => {
+			if (closingSettings === closing) closingSettings = undefined;
+		});
+		return closing;
 	};
 	let registry: ModelRegistry | undefined;
 	let result: CreateAgentSessionResult | undefined;
@@ -313,16 +321,16 @@ export async function createEmbeddedAgentSession(
 		const created = result;
 		const failures: unknown[] = [error];
 		const addFailure = (failure: unknown): void => {
-			if (failure !== undefined && !failures.includes(failure)) failures.push(failure);
+			if (!failures.includes(failure)) failures.push(failure);
 		};
-		let disposeOutcome: Promise<unknown>;
+		let disposeOutcome: Promise<{ ok: true } | { ok: false; error: unknown }>;
 		try {
 			disposeOutcome = created.session.dispose().then(
-				() => undefined,
-				failure => failure,
+				() => ({ ok: true }) as const,
+				failure => ({ ok: false, error: failure }) as const,
 			);
 		} catch (failure) {
-			disposeOutcome = Promise.resolve(failure);
+			disposeOutcome = Promise.resolve({ ok: false, error: failure } as const);
 		}
 		let releaseDependenciesAllowed = true;
 		try {
@@ -331,14 +339,17 @@ export async function createEmbeddedAgentSession(
 			if (!created.session.canReleaseDependenciesAfterDisposeFailure(failure)) releaseDependenciesAllowed = false;
 			addFailure(failure);
 		}
-		addFailure(await disposeOutcome);
+		const disposeResult = await disposeOutcome;
+		if (!disposeResult.ok) addFailure(disposeResult.error);
 		let cleanupComplete = false;
+		let cleanupIncomplete = !releaseDependenciesAllowed;
 		let retryCleanup: () => Promise<void>;
 		if (releaseDependenciesAllowed) {
 			try {
 				await releaseDependencies();
 				cleanupComplete = true;
 			} catch (failure) {
+				cleanupIncomplete = true;
 				addFailure(failure);
 			}
 			retryCleanup = async () => {
@@ -349,7 +360,7 @@ export async function createEmbeddedAgentSession(
 		} else {
 			retryCleanup = () => releaseDependencies(created);
 		}
-		if (failures.length > 1) {
+		if (cleanupIncomplete || failures.length > 1) {
 			const aggregate = new AggregateError(failures, "Embedding initialization and cleanup failed");
 			Object.defineProperty(aggregate, "releaseResources", { value: retryCleanup });
 			throw aggregate as EmbeddedSessionInitializationError;

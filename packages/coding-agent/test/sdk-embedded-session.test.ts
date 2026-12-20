@@ -217,90 +217,105 @@ test("an initialization failure disposes the constructed session and releases sc
 	expect(settingsCloseCalls()).toBe(1);
 });
 
-test("independent dispose and completion failures are aggregated with the original failure", async () => {
+test("independent dispose failures are preserved and the same failure is aggregated once", async () => {
 	const { agentDir, cwd } = await workspace();
-	const initError = new Error("slash command initialization failed");
-	const disposeError = new Error("dispose completion failed");
-	const requestError = new Error("dispose request failed");
-	const { manager } = stubManager({ cwd });
-	let settingsCloseCalls = () => 0;
-	let stub: ReturnType<typeof stubResult> | undefined;
-	const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
-		settingsCloseCalls = trackSettingsClose(options);
-		stub = stubResult({
-			manager,
-			setSlashCommandsError: initError,
-			dispose: async () => {
-				throw requestError;
-			},
-			awaitDispose: async () => {
-				throw disposeError;
-			},
-			canReleaseAfterDisposeFailure: error => error === disposeError,
-		});
-		return stub.result;
-	};
-	const error = await failureOf(
-		createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession }),
-	);
-	expect(error).toBeInstanceOf(AggregateError);
-	expect((error as AggregateError).errors).toEqual([initError, disposeError, requestError]);
-	expect(stub?.calls.dispose).toBe(1);
-	expect(settingsCloseCalls()).toBe(1);
+	for (const same of [false, true]) {
+		const initError = new Error("slash command initialization failed");
+		const disposeError = new Error("dispose completion failed");
+		const requestError = same ? disposeError : new Error("dispose request failed");
+		const { manager } = stubManager({ cwd });
+		let settingsCloseCalls = () => 0;
+		let stub: ReturnType<typeof stubResult> | undefined;
+		const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
+			settingsCloseCalls = trackSettingsClose(options);
+			stub = stubResult({
+				manager,
+				setSlashCommandsError: initError,
+				dispose: () => Promise.reject(requestError),
+				awaitDispose: () => Promise.reject(disposeError),
+				canReleaseAfterDisposeFailure: error => error === disposeError,
+			});
+			return stub.result;
+		};
+		const error = await failureOf(
+			createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession }),
+		);
+		expect((error as AggregateError).errors).toEqual(
+			same ? [initError, disposeError] : [initError, disposeError, requestError],
+		);
+		expect(stub?.calls.dispose).toBe(1);
+		expect(settingsCloseCalls()).toBe(1);
+	}
 });
 
-test("the same disposal failure from dispose and completion is aggregated once", async () => {
+test("deferred cleanup exposes releaseResources for distinct, repeated, and undefined completion failures", async () => {
 	const { agentDir, cwd } = await workspace();
-	const initError = new Error("slash command initialization failed");
-	const disposeError = new Error("dispose failed");
-	const { manager } = stubManager({ cwd });
-	const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
-		trackSettingsClose(options);
-		return stubResult({
-			manager,
-			setSlashCommandsError: initError,
-			dispose: async () => {
-				throw disposeError;
-			},
-			awaitDispose: async () => {
-				throw disposeError;
-			},
-			canReleaseAfterDisposeFailure: error => error === disposeError,
-		}).result;
-	};
-	const error = await failureOf(
-		createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession }),
-	);
-	expect((error as AggregateError).errors).toEqual([initError, disposeError]);
+	for (const mode of ["distinct", "repeated", "undefined"] as const) {
+		const initError = new Error("slash command initialization failed");
+		const disposeError = new Error("dispose failed");
+		const { manager } = stubManager({ cwd });
+		let settingsCloseCalls = () => 0;
+		let releaseAllowed = false;
+		const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
+			settingsCloseCalls = trackSettingsClose(options);
+			return stubResult({
+				manager,
+				setSlashCommandsError: initError,
+				awaitDispose: () => {
+					if (releaseAllowed) return Promise.resolve();
+					return Promise.reject(mode === "distinct" ? disposeError : mode === "repeated" ? initError : undefined);
+				},
+				canReleaseAfterDisposeFailure: error =>
+					releaseAllowed &&
+					(mode === "distinct" ? error === disposeError : mode === "repeated" ? error === initError : true),
+			}).result;
+		};
+		const error = await failureOf(
+			createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession }),
+		);
+		expect(error).toBeInstanceOf(AggregateError);
+		expect((error as AggregateError).errors).toEqual(
+			mode === "distinct" ? [initError, disposeError] : mode === "repeated" ? [initError] : [initError, undefined],
+		);
+		expect(typeof (error as EmbeddedSessionInitializationError).releaseResources).toBe("function");
+		expect(settingsCloseCalls()).toBe(0);
+		releaseAllowed = true;
+		await (error as EmbeddedSessionInitializationError).releaseResources();
+		expect(settingsCloseCalls()).toBe(1);
+	}
 });
 
-test("failed initialization exposes releaseResources to reclaim deferred cleanup", async () => {
+test("releaseResources retries a failed scoped settings close", async () => {
 	const { agentDir, cwd } = await workspace();
-	const initError = new Error("slash command initialization failed");
-	const disposeError = new Error("dispose failed");
+	const closeError = new Error("settings close failed");
 	const { manager } = stubManager({ cwd });
-	let settingsCloseCalls = () => 0;
-	let releaseAllowed = false;
+	let closeAttempts = 0;
+	let failClose = true;
 	const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
-		settingsCloseCalls = trackSettingsClose(options);
-		return stubResult({
-			manager,
-			setSlashCommandsError: initError,
-			awaitDispose: async () => {
-				if (!releaseAllowed) throw disposeError;
-			},
-			canReleaseAfterDisposeFailure: error => releaseAllowed && error === disposeError,
-		}).result;
+		const settings = options.settings;
+		if (!settings) throw new Error("Missing scoped settings");
+		const close = settings.close.bind(settings);
+		settings.close = async () => {
+			closeAttempts++;
+			if (failClose) {
+				failClose = false;
+				throw closeError;
+			}
+			await close();
+		};
+		return stubResult({ manager }).result;
 	};
-	const error = await failureOf(
-		createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession }),
-	);
-	expect(error).toBeInstanceOf(AggregateError);
-	expect((error as AggregateError).errors).toEqual([initError, disposeError]);
-	expect(settingsCloseCalls()).toBe(0);
-	releaseAllowed = true;
-	await (error as EmbeddedSessionInitializationError).releaseResources();
-	expect(settingsCloseCalls()).toBe(1);
+	const embedded = await createEmbeddedAgentSession({
+		cwd,
+		agentDir,
+		storage: { manager },
+		slashCommands: [],
+		createSession,
+	});
+	await expect(embedded.releaseResources()).rejects.toBeInstanceOf(AggregateError);
+	expect(closeAttempts).toBe(1);
+	await embedded.releaseResources();
+	expect(closeAttempts).toBe(2);
 });
 
 test("releaseResources joins disposal, closes settings once, and retries after a failure", async () => {
