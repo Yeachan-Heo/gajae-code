@@ -497,6 +497,15 @@ interface ModelRoleEditRequest {
 	index: number;
 	append: boolean;
 	existing: string[];
+	existingGlobal: string[];
+}
+
+export interface ModelRoleProfileChainChange {
+	role: string;
+	target: ModelRoleSettingsPath;
+	chain: string[];
+	expectedChain: string[];
+	expectedGlobalChain: string[];
 }
 
 export interface ModelRoleDefaultsChange {
@@ -686,6 +695,7 @@ export class ModelSelectorComponent extends Container {
 	#pinnedCompare?: Model;
 	#roleRate: (model: Model) => number | null = () => null;
 	#onRoleDefaultsChanged?: (change: ModelRoleDefaultsChange) => void | Promise<void>;
+	#onProfileRoleChainCommit?: (change: ModelRoleProfileChainChange) => boolean | Promise<boolean>;
 
 	constructor(
 		tui: TUI,
@@ -724,6 +734,8 @@ export class ModelSelectorComponent extends Container {
 			roleRate?: (model: Model) => number | null;
 			/** Called after this component atomically commits a role default edit. */
 			onRoleDefaultsChanged?: (change: ModelRoleDefaultsChange) => void | Promise<void>;
+			/** Persist an edit to a role chain owned by the active profile. Return true when handled. */
+			onProfileRoleChainCommit?: (change: ModelRoleProfileChainChange) => boolean | Promise<boolean>;
 		},
 	) {
 		super();
@@ -744,6 +756,7 @@ export class ModelSelectorComponent extends Container {
 		this.#markBillingDismissed = (options as any)?.markBillingDismissed;
 		this.#roleRate = options?.roleRate ?? (() => null);
 		this.#onRoleDefaultsChanged = options?.onRoleDefaultsChanged;
+		this.#onProfileRoleChainCommit = options?.onProfileRoleChainCommit;
 		this.#currentModel = _currentModel;
 		this.#currentThinkingLevel = options?.currentThinkingLevel;
 		this.#activeModelProfile = options?.activeModelProfile;
@@ -965,6 +978,31 @@ export class ModelSelectorComponent extends Container {
 			return [...this.#configuredDefaultChain];
 		}
 		return normalizeModelSelectorValue(this.#effectiveRoleValue(role));
+	}
+
+	#globalRoleChain(role: ModelRoleTarget): string[] {
+		return normalizeModelSelectorValue(
+			role.path === "modelRoles"
+				? this.#settings.getGlobal("modelRoles")?.[role.name]
+				: this.#settings.getGlobal("task.agentModelOverrides")?.[role.name],
+		);
+	}
+
+	#activeProfileBindings() {
+		const activeProfile = this.#activeModelProfile
+			? this.#modelRegistry.getModelProfile(this.#activeModelProfile)
+			: undefined;
+		return activeProfile ? resolveProfileBindings(activeProfile) : undefined;
+	}
+
+	#isProfileOwnedRole(role: ModelRoleTarget): boolean {
+		const bindings = this.#activeProfileBindings();
+		if (!bindings) return false;
+		return role.name === "default"
+			? bindings.defaultSelector !== undefined
+			: role.path === "modelRoles"
+				? Object.hasOwn(bindings.modelRoles, role.name)
+				: Object.hasOwn(bindings.agentModelOverrides, role.name);
 	}
 
 	#roleRows(): ModelRoleRow[] {
@@ -1618,12 +1656,19 @@ export class ModelSelectorComponent extends Container {
 	#openRoleChainPicker(role: ModelRoleTarget, index: number, append: boolean): void {
 		this.#roleNotice = "";
 		const existing = this.#effectiveRoleChain(role);
+		const existingGlobal = this.#globalRoleChain(role);
 		if (append && existing.length === 0) {
 			this.#roleNotice = "Pick a primary first";
 			this.#requestRender();
 			return;
 		}
-		this.#roleEditRequest = { role, index: append ? existing.length : index, append, existing };
+		this.#roleEditRequest = {
+			role,
+			index: append ? existing.length : index,
+			append,
+			existing,
+			existingGlobal,
+		};
 		this.#assigningRole = undefined;
 		this.#imageRoleFilter = role.name === "image";
 		this.#imageInputFilter = false;
@@ -1650,12 +1695,20 @@ export class ModelSelectorComponent extends Container {
 		buildPatches: (current: Readonly<RawSettings>) => readonly SettingsAtomicPatch[],
 		change: ModelRoleDefaultsChange,
 		focus?: { role: string; index: number },
+		options?: {
+			prepare?: () => boolean | Promise<boolean>;
+			afterCommit?: () => void;
+		},
 	): Promise<void> {
 		this.#roleNotice = "Saving…";
 		this.#roleSaving = true;
 		this.#requestRender();
 		try {
-			await this.#settings.commitAtomicBatchWithCurrent(current => buildPatches(current));
+			const handled = options?.prepare ? await options.prepare() : false;
+			if (!handled) {
+				await this.#settings.commitAtomicBatchWithCurrent(current => buildPatches(current));
+				options?.afterCommit?.();
+			}
 		} catch {
 			this.#roleSaving = false;
 			this.#roleNotice = "Save failed; check config or reopen";
@@ -1676,7 +1729,26 @@ export class ModelSelectorComponent extends Container {
 		this.#requestRender();
 	}
 
-	#commitRoleChain(role: ModelRoleTarget, chain: string[], focusIndex: number): void {
+	#syncRoleRuntimeOverride(role: ModelRoleTarget, value: ModelSelectorValue | undefined): void {
+		const overrides = this.#settings.getOverride(role.path);
+		if (!overrides || typeof overrides !== "object" || Array.isArray(overrides)) return;
+		if (role.path === "modelRoles" && !Object.hasOwn(overrides, role.name)) return;
+		const next: Record<string, ModelSelectorValue> = { ...(overrides as Record<string, ModelSelectorValue>) };
+		if (value !== undefined) next[role.name] = value;
+		else delete next[role.name];
+		this.#settings.override(role.path, next);
+	}
+
+	#commitRoleChain(
+		role: ModelRoleTarget,
+		chain: string[],
+		focusIndex: number,
+		expectedChain: string[],
+		expectedGlobalChain: string[],
+	): void {
+		const value: ModelSelectorValue | undefined =
+			chain.length === 0 ? undefined : chain.length === 1 ? chain[0]! : [...chain];
+		const profileOwned = this.#isProfileOwnedRole(role);
 		void this.#commitRoleDefaults(
 			current => {
 				const raw =
@@ -1686,15 +1758,34 @@ export class ModelSelectorComponent extends Container {
 				if (raw !== undefined && (!raw || typeof raw !== "object" || Array.isArray(raw))) {
 					throw new Error("invalid role config");
 				}
-				const next: Record<string, ModelSelectorValue> = {
-					...(raw as Record<string, ModelSelectorValue> | undefined),
-				};
-				if (chain.length > 0) next[role.name] = chain.length === 1 ? chain[0]! : [...chain];
+				const currentRoles = raw as Record<string, ModelSelectorValue> | undefined;
+				if (!sameStringArray(normalizeModelSelectorValue(currentRoles?.[role.name]), expectedGlobalChain)) {
+					throw new Error("role chain changed");
+				}
+				if (profileOwned && !sameStringArray(this.#effectiveRoleChain(role), expectedChain)) {
+					throw new Error("role chain changed");
+				}
+				const next: Record<string, ModelSelectorValue> = { ...currentRoles };
+				if (value !== undefined) next[role.name] = value;
 				else delete next[role.name];
 				return [{ path: role.path, op: "set", value: next }];
 			},
 			{ role: role.name, target: role.path, chain: [...chain] },
 			{ role: role.name, index: focusIndex },
+			{
+				prepare:
+					profileOwned && this.#onProfileRoleChainCommit
+						? () =>
+								this.#onProfileRoleChainCommit!({
+									role: role.name,
+									target: role.path,
+									chain: [...chain],
+									expectedChain: [...expectedChain],
+									expectedGlobalChain: [...expectedGlobalChain],
+								})
+						: undefined,
+				afterCommit: () => this.#syncRoleRuntimeOverride(role, value),
+			},
 		);
 	}
 
@@ -1739,12 +1830,14 @@ export class ModelSelectorComponent extends Container {
 		} else if (splitRoleSelector(chain[target] ?? "", models).base !== chosen) {
 			chain[target] = chosen;
 		}
-		this.#commitRoleChain(role, chain, target);
+		this.#commitRoleChain(role, chain, target, request.existing, request.existingGlobal);
 	}
 
 	#handleRoleRowAction(keyData: string, row: ModelRoleRow): void {
 		const { role, index } = row;
 		const chain = this.#effectiveRoleChain(role);
+		const expectedChain = [...chain];
+		const expectedGlobalChain = [...this.#globalRoleChain(role)];
 		const focus = { role: role.name, index };
 		if (keyData === "f") {
 			this.#openRoleChainPicker(role, chain.length, true);
@@ -1755,7 +1848,7 @@ export class ModelSelectorComponent extends Container {
 			if (index === 0) chain.length = 0;
 			else chain.splice(index, 1);
 			const focusIndex = index === 0 ? 0 : Math.max(1, index - 1);
-			this.#commitRoleChain(role, chain, focusIndex);
+			this.#commitRoleChain(role, chain, focusIndex, expectedChain, expectedGlobalChain);
 			return;
 		}
 		if (keyData === "t") {
@@ -1785,7 +1878,7 @@ export class ModelSelectorComponent extends Container {
 			}
 			const current = Math.max(0, levels.indexOf(effort ?? ThinkingLevel.Inherit));
 			chain[index] = formatModelSelectorValue(base, levels[(current + 1) % levels.length]);
-			this.#commitRoleChain(role, chain, index);
+			this.#commitRoleChain(role, chain, index, expectedChain, expectedGlobalChain);
 			return;
 		}
 		if (keyData === "c") {
@@ -1805,7 +1898,7 @@ export class ModelSelectorComponent extends Container {
 				const to = index + delta;
 				if (to < 1 || to >= chain.length) return;
 				[chain[index], chain[to]] = [chain[to]!, chain[index]!];
-				this.#commitRoleChain(role, chain, to);
+				this.#commitRoleChain(role, chain, to, expectedChain, expectedGlobalChain);
 				return;
 			}
 			if (role.path !== "modelRoles" || role.name === "image") {
@@ -3482,7 +3575,7 @@ export class ModelSelectorComponent extends Container {
 					this.#openRoleChainPicker(row.role, row.index, false);
 					return;
 				}
-				if (!(row.role.name in GJC_MODEL_ASSIGNMENT_TARGETS)) {
+				if (!(row.role.name in GJC_MODEL_ASSIGNMENT_TARGETS) || this.#effectiveRoleChain(row.role).length > 1) {
 					this.#openRoleChainPicker(row.role, 0, false);
 					return;
 				}
@@ -3949,6 +4042,16 @@ export class ModelSelectorComponent extends Container {
 		const roleThinking = this.#getAssignedThinkingLevelForModel(item.model, role, roles);
 		if (roleThinking && roleThinking !== ThinkingLevel.Inherit) {
 			return roleThinking;
+		}
+		if (
+			role === null &&
+			!roles &&
+			this.#currentModel &&
+			modelsAreEqual(item.model, this.#currentModel) &&
+			this.#currentThinkingLevel &&
+			this.#currentThinkingLevel !== ThinkingLevel.Inherit
+		) {
+			return this.#currentThinkingLevel;
 		}
 		if (item.thinkingLevel && item.thinkingLevel !== ThinkingLevel.Inherit) {
 			return item.thinkingLevel;

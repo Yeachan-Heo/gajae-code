@@ -10,6 +10,7 @@ import {
 	readDurableModelProfileOwnership,
 	readDurableModelProfileOwnershipFromRaw,
 } from "@gajae-code/coding-agent/config/model-profile-ownership";
+import type { ModelProfileDefinition } from "@gajae-code/coding-agent/config/model-profiles";
 import type { GjcModelAssignmentTargetId } from "@gajae-code/coding-agent/config/model-registry";
 import {
 	formatModelSelectorValue,
@@ -35,11 +36,16 @@ const model = (provider: string, id: string): Model =>
 
 const selectedModel = model("provider-a", "selected");
 
-function createControllerContext() {
-	const settings = Settings.isolated();
-	settings.set("modelRoles", { default: "provider-a/original-default:medium" });
-	settings.set("task.agentModelOverrides", { executor: "provider-a/original-executor:low" });
-	settings.unset("modelProfile.default");
+function createControllerContext(options: { settings?: Settings } = {}) {
+	const settings =
+		options.settings ??
+		(() => {
+			const isolated = Settings.isolated();
+			isolated.set("modelRoles", { default: "provider-a/original-default:medium" });
+			isolated.set("task.agentModelOverrides", { executor: "provider-a/original-executor:low" });
+			isolated.unset("modelProfile.default");
+			return isolated;
+		})();
 	const setModelCalls: Array<{
 		model: Model;
 		role: string;
@@ -1021,5 +1027,147 @@ describe("SelectorController model batch assignments", () => {
 			"All model targets set to provider-a/selected for DEFAULT, EXECUTOR, ARCHITECT, PLANNER, CRITIC, IMAGE.",
 		);
 		expect(ctx.restoreComposer).toHaveBeenCalledTimes(1);
+	});
+
+	test("profile-owned role chain edits persist through the active profile path", async () => {
+		const { ctx, settings, session } = createControllerContext();
+		const nextModel = model("provider-a", "next");
+		session.modelRegistry.getAvailable = () => [selectedModel, nextModel];
+		session.modelRegistry.getAll = () => [selectedModel, nextModel];
+		const profile: ModelProfileDefinition = {
+			name: "profile-a",
+			displayName: "Profile Alpha",
+			requiredProviders: ["provider-a"],
+			modelMapping: { default: "provider-a/original-default:medium", executor: "provider-a/selected" },
+			source: "user",
+		};
+		(session.modelRegistry as unknown as { getModelProfile: () => ModelProfileDefinition }).getModelProfile = () =>
+			profile;
+		(
+			session.modelRegistry as unknown as { getModelProfiles: () => Map<string, ModelProfileDefinition> }
+		).getModelProfiles = () => new Map([[profile.name, profile]]);
+		session.setActiveModelProfile("profile-a");
+		settings.override("task.agentModelOverrides", { executor: "provider-a/selected" });
+		const selector = await openReadySelector(ctx);
+
+		selector.handleInput("\x1b[B");
+		selector.handleInput("f");
+		await settleSelectorInput();
+		for (const char of "next") selector.handleInput(char);
+		selector.handleInput("\n");
+		await settleSelectorInput();
+		await settleSelectorInput();
+		expect(settings.get("task.agentModelOverrides")?.executor).toEqual(["provider-a/selected", "provider-a/next"]);
+		expect(settings.getGlobal("task.agentModelOverrides")?.executor).toEqual([
+			"provider-a/selected",
+			"provider-a/next",
+		]);
+
+		selector.handleInput("\x1b[A");
+		selector.handleInput("x");
+		await settleSelectorInput();
+		await settleSelectorInput();
+		expect(settings.get("task.agentModelOverrides")?.executor).toBeUndefined();
+		expect(settings.getGlobal("task.agentModelOverrides")?.executor).toBeUndefined();
+	});
+
+	test("profile-owned role chain edits reject a stale newer global reload", async () => {
+		const { ctx, settings, session } = createControllerContext();
+		const nextModel = model("provider-a", "next");
+		session.modelRegistry.getAvailable = () => [selectedModel, nextModel];
+		session.modelRegistry.getAll = () => [selectedModel, nextModel];
+		const profile: ModelProfileDefinition = {
+			name: "profile-a",
+			displayName: "Profile Alpha",
+			requiredProviders: ["provider-a"],
+			modelMapping: { default: "provider-a/original-default:medium", executor: "provider-a/selected" },
+			source: "user",
+		};
+		(session.modelRegistry as unknown as { getModelProfile: () => ModelProfileDefinition }).getModelProfile = () =>
+			profile;
+		session.setActiveModelProfile("profile-a");
+		settings.override("task.agentModelOverrides", { executor: "provider-a/selected" });
+		const selector = await openReadySelector(ctx);
+
+		selector.handleInput("\x1b[B");
+		selector.handleInput("f");
+		await settleSelectorInput();
+		settings.set("task.agentModelOverrides", { executor: "provider-a/newer" });
+		selector.handleInput("\n");
+		await settleSelectorInput();
+		await settleSelectorInput();
+		expect(settings.getGlobal("task.agentModelOverrides")?.executor).toBe("provider-a/newer");
+		expect(settings.get("task.agentModelOverrides")?.executor).toBe("provider-a/selected");
+	});
+
+	test("editing global default fallback refreshes a global-owned session chain", async () => {
+		const { ctx, session } = createControllerContext();
+		const selector = await openReadySelector(ctx);
+		selector.handleInput("f");
+		await settleSelectorInput();
+		selector.handleInput("\n");
+		await settleSelectorInput();
+		await settleSelectorInput();
+		expect(session.setConfiguredModelChain).toHaveBeenCalledWith(
+			"default",
+			["provider-a/original-default:medium", "provider-a/selected"],
+			"modelRoles",
+		);
+	});
+
+	test("editing global default preserves an active profile session chain", async () => {
+		const { ctx, session } = createControllerContext();
+		session.setActiveModelProfile("profile-a");
+		(
+			session as unknown as {
+				getConfiguredModelChainState: () => {
+					entries: string[];
+					origin: string;
+					identity: string;
+					explicitHead: boolean;
+				};
+			}
+		).getConfiguredModelChainState = () => ({
+			entries: ["provider-a/profile-chain"],
+			origin: "profile-activation",
+			identity: "profile-a",
+			explicitHead: true,
+		});
+		const selector = await openReadySelector(ctx);
+		selector.handleInput("f");
+		await settleSelectorInput();
+		selector.handleInput("\n");
+		await settleSelectorInput();
+		await settleSelectorInput();
+		expect(session.setConfiguredModelChain).not.toHaveBeenCalled();
+	});
+
+	test("editing global default preserves a project-owned session default chain", async () => {
+		const dir = TempDir.createSync("@model-default-project-chain-");
+		try {
+			await Bun.write(
+				`${dir.path()}/.cursor/settings.json`,
+				JSON.stringify({ modelRoles: { default: "provider-a/project-default:high" } }),
+			);
+			await Bun.write(
+				`${dir.path()}/config.yml`,
+				Bun.YAML.stringify({
+					modelRoles: { default: "provider-a/original-default:medium" },
+					task: { agentModelOverrides: { executor: "provider-a/original-executor:low" } },
+				}),
+			);
+			const settings = await Settings.loadForScope({ agentDir: dir.path(), cwd: dir.path() });
+			expect(settings.getModelRole("default")).toBe("provider-a/project-default:high");
+			const { ctx, session } = createControllerContext({ settings });
+			const selector = await openReadySelector(ctx);
+			selector.handleInput("f");
+			await settleSelectorInput();
+			selector.handleInput("\n");
+			await settleSelectorInput();
+			await settleSelectorInput();
+			expect(session.setConfiguredModelChain).not.toHaveBeenCalled();
+		} finally {
+			dir.removeSync();
+		}
 	});
 });

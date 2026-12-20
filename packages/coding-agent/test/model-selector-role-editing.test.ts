@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
+import { ThinkingLevel } from "@gajae-code/agent-core";
 import { getBundledModel, type Model } from "@gajae-code/ai";
+import type { ModelProfileDefinition } from "@gajae-code/coding-agent/config/model-profiles";
 import type { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import {
@@ -48,20 +50,23 @@ function createSelector(
 	models: readonly Model[] = DEFAULT_MODELS,
 	options: {
 		temporaryOnly?: boolean;
-		roleRate?: (model: Model) => number | null;
+		currentThinkingLevel?: ThinkingLevel;
 		activeModelProfile?: string;
+		profiles?: ReadonlyMap<string, ModelProfileDefinition>;
+		roleRate?: (model: Model) => number | null;
 		configuredDefaultChain?: readonly string[];
 		onRoleDefaultsChanged?: (change: ModelRoleDefaultsChange) => void;
 	} = {},
 ) {
+	const profiles = options.profiles ?? new Map<string, ModelProfileDefinition>();
 	const registry = {
 		getAll: () => models,
 		getAvailable: () => models,
 		getCanonicalModelSelections: () => [],
 		getDiscoverableProviders: () => [],
 		hasConfiguredProviderAuth: () => false,
-		getModelProfile: () => undefined,
-		getModelProfiles: () => new Map(),
+		getModelProfile: (name: string) => profiles.get(name),
+		getModelProfiles: () => profiles,
 		getError: () => undefined,
 		refresh: async () => {},
 		refreshProvider: async () => {},
@@ -85,8 +90,9 @@ function createSelector(
 		{
 			rolesFirst: true,
 			temporaryOnly: options.temporaryOnly,
-			roleRate: options.roleRate,
+			currentThinkingLevel: options.currentThinkingLevel,
 			activeModelProfile: options.activeModelProfile,
+			roleRate: options.roleRate,
 			configuredDefaultChain: options.configuredDefaultChain,
 			onRoleDefaultsChanged: change => {
 				changes.push(change);
@@ -449,6 +455,92 @@ test("remapped confirm and cancel take precedence over role shortcuts and picker
 	} finally {
 		setKeybindings(previous);
 	}
+});
+
+test("temporary-only effort adjustments start from the current session thinking level", async () => {
+	const highLeft = createSelector(Settings.isolated(), [claude], {
+		temporaryOnly: true,
+		currentThinkingLevel: ThinkingLevel.High,
+	});
+	await settle();
+	highLeft.press("\x1b[1;3D", enter);
+	expect(highLeft.selections).toHaveLength(1);
+	expect(highLeft.selections[0]).toEqual(expect.objectContaining({ role: null, thinkingLevel: ThinkingLevel.Medium }));
+
+	const highRight = createSelector(Settings.isolated(), [claude], {
+		temporaryOnly: true,
+		currentThinkingLevel: ThinkingLevel.High,
+	});
+	await settle();
+	highRight.press("\x1b[1;3C", enter);
+	expect(highRight.selections).toHaveLength(1);
+	expect(highRight.selections[0]).toEqual(expect.objectContaining({ role: null, thinkingLevel: ThinkingLevel.XHigh }));
+});
+
+test("primary role replacement preserves the fallback tail on built-in roles", async () => {
+	const settings = Settings.isolated();
+	settings.set("task.agentModelOverrides", { executor: [id(gpt4o), id(gpt4oMini)] });
+	const s = createSelector(settings);
+	await settle();
+
+	s.press(down, enter, ...enterText("claude-sonnet-4-5"), enter);
+	await settle();
+	expect(settings.get("task.agentModelOverrides")?.executor).toEqual([id(claude), id(gpt4oMini)]);
+	expect(s.selections).toEqual([]);
+});
+
+test("stale role chain confirmation is rejected after a newer same-role value loads", async () => {
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", id(o3));
+	const s = createSelector(settings);
+	await settle();
+
+	s.press("f", ...enterText("mini"));
+	settings.setGlobalModelRole("default", [id(o3), id(gpt4o)]);
+	s.press(enter);
+	await settle();
+	expect(s.view()).toContain("Save failed; check config or reopen");
+	expect(settings.getModelRole("default")).toEqual([id(o3), id(gpt4o)]);
+});
+
+test("profile-owned role chain edits use and persist the effective binding", async () => {
+	const profile: ModelProfileDefinition = {
+		name: "profile-a",
+		displayName: "Profile Alpha",
+		requiredProviders: ["anthropic", "openai"],
+		modelMapping: { default: id(o3), executor: id(gpt4o) },
+		source: "user",
+	};
+	const profiles = new Map([[profile.name, profile]]);
+
+	// Profile supplies executor while global settings have no executor assignment.
+	const missingGlobal = Settings.isolated();
+	missingGlobal.setGlobalModelRole("default", id(o3));
+	missingGlobal.override("task.agentModelOverrides", { executor: id(gpt4o) });
+	const missingGlobalSelector = createSelector(missingGlobal, DEFAULT_MODELS, {
+		activeModelProfile: profile.name,
+		profiles,
+	});
+	await settle();
+	missingGlobalSelector.press(down, "f", ...enterText("mini"), enter);
+	await settle();
+	expect(missingGlobal.get("task.agentModelOverrides")?.executor).toEqual([id(gpt4o), id(gpt4oMini)]);
+	expect(missingGlobal.getGlobal("task.agentModelOverrides")?.executor).toEqual([id(gpt4o), id(gpt4oMini)]);
+
+	// Profile shadows an existing global chain; the edit follows the profile chain.
+	const shadowed = Settings.isolated();
+	shadowed.setGlobalModelRole("default", id(o3));
+	shadowed.set("task.agentModelOverrides", { executor: id(gpt4o) });
+	shadowed.override("task.agentModelOverrides", { executor: id(claude) });
+	const shadowedSelector = createSelector(shadowed, DEFAULT_MODELS, {
+		activeModelProfile: profile.name,
+		profiles,
+	});
+	await settle();
+	shadowedSelector.press(down, "f", ...enterText("mini"), enter);
+	await settle();
+	expect(shadowed.get("task.agentModelOverrides")?.executor).toEqual([id(claude), id(gpt4oMini)]);
+	expect(shadowed.getGlobal("task.agentModelOverrides")?.executor).toEqual([id(claude), id(gpt4oMini)]);
 });
 
 test("agent role chain edit atomically reconciles legacy fallback tails after project override removal", async () => {

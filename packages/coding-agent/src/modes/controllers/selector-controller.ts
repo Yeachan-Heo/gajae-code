@@ -34,7 +34,7 @@ import {
 import { formatModelProfileDisplayLabel, recommendModelProfileForProvider } from "../../config/model-profiles";
 import { GJC_MODEL_ASSIGNMENT_TARGETS, type GjcModelAssignmentTargetId } from "../../config/model-registry";
 import { formatModelSelectorValue } from "../../config/model-resolver";
-import { type ModelSelectorValue, selectorHead } from "../../config/model-selector-value";
+import { type ModelSelectorValue, normalizeModelSelectorValue, selectorHead } from "../../config/model-selector-value";
 import type { ModelProfileConfig } from "../../config/models-config-schema";
 import { type Settings, settings } from "../../config/settings";
 import type { SettingValue } from "../../config/settings-schema";
@@ -1692,6 +1692,23 @@ export class SelectorController {
 		await this.#runSmartRoutingIntent("Toggle", () => this.#smartRouting.setAutoroutingEnabled(enabled));
 	}
 
+	#shouldRefreshDefaultModelChain(chain: readonly string[]): boolean {
+		const activeProfile = this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default");
+		if (activeProfile !== undefined) return false;
+		const chainState = this.ctx.session.getConfiguredModelChainState?.("default");
+		if (
+			chainState &&
+			(chainState.identity !== undefined ||
+				chainState.origin === "profile-activation" ||
+				chainState.origin === "startup-override" ||
+				chainState.origin === "runtime")
+		) {
+			return false;
+		}
+		const effectiveDefault = normalizeModelSelectorValue(this.ctx.settings.getModelRole("default"));
+		return util.isDeepStrictEqual(effectiveDefault, [...chain]);
+	}
+
 	showModelSelector(options?: { temporaryOnly?: boolean; smartRoutingOnly?: boolean }): void {
 		this.showSelector(done => {
 			let modelSelector: ModelSelectorComponent;
@@ -2082,7 +2099,13 @@ export class SelectorController {
 								});
 							}
 						}
-						if (!materialized && change.role === "default" && change.target === "modelRoles" && change.chain) {
+						if (
+							!materialized &&
+							change.role === "default" &&
+							change.target === "modelRoles" &&
+							change.chain &&
+							this.#shouldRefreshDefaultModelChain(change.chain)
+						) {
 							this.ctx.session.setConfiguredModelChain?.("default", change.chain, "modelRoles");
 						}
 						refreshRoleAssignments();
@@ -2090,6 +2113,62 @@ export class SelectorController {
 						this.ctx.updateEditorBorderColor();
 						await this.ctx.notifyConfigChanged?.();
 						this.ctx.ui.requestRender();
+					},
+					onProfileRoleChainCommit: async change => {
+						const role = change.role as GjcModelAssignmentTargetId;
+						const target = GJC_MODEL_ASSIGNMENT_TARGETS[role];
+						if (!target || target.settingsPath !== change.target) return false;
+						const observedOwnership = readDurableModelProfileOwnership(this.ctx.settings);
+						const validateCurrent = (current?: Readonly<Record<string, unknown>>) => {
+							const effective =
+								target.settingsPath === "modelRoles"
+									? this.ctx.settings.getModelRole(role)
+									: this.ctx.settings.get("task.agentModelOverrides")[role];
+							if (!util.isDeepStrictEqual(normalizeModelSelectorValue(effective), change.expectedChain))
+								throw new Error("Role chain changed before save");
+							if (!current) return;
+							const rawTask = current.task;
+							const rawRecord =
+								target.settingsPath === "modelRoles"
+									? current.modelRoles
+									: (current["task.agentModelOverrides"] ??
+										(rawTask && typeof rawTask === "object" && !Array.isArray(rawTask)
+											? (rawTask as Record<string, unknown>).agentModelOverrides
+											: undefined));
+							const rawValue =
+								rawRecord && typeof rawRecord === "object" && !Array.isArray(rawRecord)
+									? (rawRecord as Record<string, unknown>)[role]
+									: undefined;
+							const normalizedRaw =
+								typeof rawValue === "string" || Array.isArray(rawValue)
+									? normalizeModelSelectorValue(rawValue as string | readonly string[])
+									: [];
+							if (!util.isDeepStrictEqual(normalizedRaw, change.expectedGlobalChain))
+								throw new Error("Role chain changed before save");
+						};
+						const assignments = new Map<GjcModelAssignmentTargetId, string | string[]>();
+						const clearRoles: GjcModelAssignmentTargetId[] = [];
+						if (change.chain.length === 0) clearRoles.push(role);
+						else assignments.set(role, change.chain.length === 1 ? change.chain[0]! : [...change.chain]);
+						const materialized = await materializeActiveModelProfileAssignments({
+							session: this.ctx.session,
+							settings: this.ctx.settings,
+							observedOwnership,
+							assignments,
+							clearRoles,
+							validateCurrent,
+						});
+						if (!materialized) {
+							await commitModelAssignments(
+								this.ctx.settings,
+								assignments,
+								observedOwnership,
+								validateCurrent,
+								clearRoles,
+							);
+							this.ctx.session.markProfileRoleOverrideManual?.(target.settingsPath, role);
+						}
+						return true;
 					},
 					isFastForProvider: (provider, supportsServiceTier) =>
 						this.ctx.session.isFastForProvider(provider, supportsServiceTier),

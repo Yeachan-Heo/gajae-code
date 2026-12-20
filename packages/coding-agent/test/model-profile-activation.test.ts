@@ -4994,6 +4994,30 @@ describe("model profile activation", () => {
 		});
 		expect(session.getActiveModelProfile()).toBeUndefined();
 	});
+
+	test("batch materialization preserves fallback chains and clears requested roles", async () => {
+		const session = fakeSession();
+		const settings = Settings.isolated({
+			"modelProfile.default": "profile-a",
+			"task.agentModelOverrides": { critic: "provider-a/old-critic" },
+		});
+		await activateModelProfile({ session, modelRegistry: fakeRegistry(), settings, profileName: "profile-a" });
+
+		const materialized = await materializeActiveModelProfileAssignments({
+			session,
+			settings,
+			assignments: new Map([["executor", ["provider-c/executor:low", "provider-c/architect:medium"]]]),
+			clearRoles: ["critic"],
+		});
+
+		expect(materialized).toBe(true);
+		expect(settings.get("task.agentModelOverrides")).toEqual({
+			architect: "provider-a/architect",
+			executor: ["provider-c/executor:low", "provider-c/architect:medium"],
+		});
+		expect(session.getActiveModelProfile()).toBeUndefined();
+	});
+
 	test("colon-tagged concrete model selector materializes whole with optional effort", async () => {
 		const session = fakeSession();
 		const settings = Settings.isolated({ "task.agentModelOverrides": { executor: "provider-a/old-executor" } });
