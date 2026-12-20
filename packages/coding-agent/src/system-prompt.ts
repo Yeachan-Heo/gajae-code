@@ -4,6 +4,7 @@
 
 import * as os from "node:os";
 import type { AgentTool } from "@gajae-code/agent-core";
+import { toolParametersOwnIntentField } from "@gajae-code/ai/utils/intent-field";
 import { $env, getProjectDir, hasFsCode, isEnoent, logger, prompt } from "@gajae-code/utils";
 import { contextFileCapability } from "./capability/context-file";
 import { systemPromptCapability } from "./capability/system-prompt";
@@ -307,6 +308,8 @@ export interface SystemPromptToolMetadata {
 	description: string;
 	/** Tool name the model sees on the provider wire. Defaults to the internal tool name. */
 	wireName?: string;
+	/** True when the tool schema declares its own `intent` argument instead of receiving harness tracing metadata. */
+	ownsIntentField?: boolean;
 }
 
 export function buildSystemPromptToolMetadata(
@@ -327,6 +330,7 @@ export function buildSystemPromptToolMetadata(
 					description:
 						override?.description ?? (typeof toolRecord.description === "string" ? toolRecord.description : ""),
 					wireName,
+					ownsIntentField: override?.ownsIntentField ?? toolParametersOwnIntentField(toolRecord.parameters),
 				},
 			] as const;
 		}),
@@ -734,6 +738,10 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 				: escapePromptMetadata(rule.description, { preserveNewlines: true }),
 		globs: rule.globs?.map(glob => escapePromptMetadata(glob)),
 	}));
+	const intentOwnedToolNames = toolNames
+		.filter(name => tools?.get(name)?.ownsIntentField === true)
+		.map(name => escapePromptMetadata(toolPromptNames.get(name) ?? name));
+	const intentHasTarget = toolNames.length === 0 || toolNames.some(name => tools?.get(name)?.ownsIntentField !== true);
 	const data = {
 		systemPromptCustomization: effectiveSystemPromptCustomization,
 		customPrompt: resolvedCustomPrompt,
@@ -750,8 +758,9 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		rules: sanitizedRulebookRules,
 		alwaysApplyRules: sanitizedAlwaysApplyRules,
 		cwd: promptCwd,
-		intentTracing: !!intentField,
+		intentTracing: !!intentField && intentHasTarget,
 		intentField: intentField ?? "",
+		intentOwnedToolNames: intentOwnedToolNames.join(", "),
 		toolDiscoveryActive: toolDiscoveryActive && hasHiddenToolDiscoveryTool,
 		eagerTasks,
 		secretsEnabled,

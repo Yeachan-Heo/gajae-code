@@ -683,7 +683,7 @@ export function recoverRoundZeroIntentContract(
 	const missingTopologyFields = roundZeroMetadataRejection(normalizedArguments, stage);
 	if (missingTopologyFields) return missingTopologyFields;
 	if (!isOnlyPlainData(normalizedArguments) || !isPlainRecord(normalizedArguments)) return { outcome: "reject" };
-	// `_i` is the intent field the agent loop injects into every tool schema. The
+	// `intent` is the intent field the agent loop injects into every tool schema. The
 	// loop strips it before validation, but replayed and directly validated calls
 	// can still carry it, and rejecting an otherwise canonical payload for the
 	// harness's own field fails a call the model cannot correct.
