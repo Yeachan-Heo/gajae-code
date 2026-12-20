@@ -1,6 +1,6 @@
 import { beforeAll, expect, test } from "bun:test";
 import type { AgentEvent } from "@gajae-code/agent-core";
-import { visibleWidth } from "@gajae-code/tui";
+import { type MouseEvent, visibleWidth } from "@gajae-code/tui";
 import type { JobsOverlayController } from "../src/modes/components/jobs-overlay";
 import { SessionHub } from "../src/modes/components/session-hub";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
@@ -260,6 +260,59 @@ test("wide hub splits roster and transcript while narrow replaces roster; tab ro
 	expect(back).not.toContain("Sessions [");
 	f.keys("i");
 	expect(f.view(80, 24)).toContain("draft stays");
+	await f.dispose();
+});
+
+test("hub forwards session transcript clicks to the active viewer", async () => {
+	const f = await fixture({ withTasks: false });
+	f.focus(f.alpha.handle);
+	await flush();
+	const lines = f.view(120, 36).split("\n");
+	const target = lines.findIndex(line => line.includes("alpha line 8"));
+	expect(target).toBeGreaterThan(0);
+	f.hub.handleMouse({
+		kind: "click",
+		button: 0,
+		x: 100,
+		y: target + 1,
+		localX: 100,
+		localY: target + 1,
+	} as MouseEvent);
+	expect(f.sessions.selectedEntryId).toBe("alpha-8:text:0");
+	f.hub.handleMouse({
+		kind: "click",
+		button: 0,
+		x: 5,
+		y: target + 1,
+		localX: 5,
+		localY: target + 1,
+	} as MouseEvent);
+	expect(f.sessions.selectedEntryId).toBe("alpha-8:text:0");
+	const nextTarget = lines.findIndex(line => line.includes("alpha line 5"));
+	expect(nextTarget).toBeGreaterThan(0);
+	f.hub.handleMouse({
+		kind: "click",
+		button: 0,
+		x: 100,
+		y: nextTarget + 1,
+		localX: 100,
+		localY: nextTarget + 1,
+	} as MouseEvent);
+	expect(f.sessions.selectedEntryId).toBe("alpha-5:text:0");
+	const narrowLines = f.view(80, 24).split("\n");
+	const narrowTarget = narrowLines.findIndex(line => /alpha line \d+/.test(line));
+	expect(narrowTarget).toBeGreaterThan(0);
+	const expected = /alpha line (\d+)/.exec(narrowLines[narrowTarget]!)?.[1];
+	expect(expected).toBeDefined();
+	f.hub.handleMouse({
+		kind: "click",
+		button: 0,
+		x: 40,
+		y: narrowTarget + 1,
+		localX: 40,
+		localY: narrowTarget + 1,
+	} as MouseEvent);
+	expect(f.sessions.selectedEntryId).toBe(`alpha-${expected}:text:0`);
 	await f.dispose();
 });
 

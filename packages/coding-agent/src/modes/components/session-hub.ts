@@ -1,4 +1,4 @@
-import { Container, type KeyId, matchesKey, truncateToWidth, visibleWidth } from "@gajae-code/tui";
+import { Container, type KeyId, type MouseEvent, matchesKey, truncateToWidth, visibleWidth } from "@gajae-code/tui";
 import type { IrcObservationLedger } from "../irc-observation-ledger";
 import { theme } from "../theme/theme";
 import { DynamicBorder } from "./dynamic-border";
@@ -40,6 +40,8 @@ export class SessionHub extends Container {
 	#help = false;
 	#missing = false;
 	#unsubscribeJobs?: () => void;
+	#bodyTop = 0;
+	#renderWidth = 0;
 	readonly #parentLabel: string;
 	readonly #formatKey: (key: KeyId) => string;
 	constructor(
@@ -83,6 +85,17 @@ export class SessionHub extends Container {
 	override invalidate() {
 		this.sessions.invalidate();
 		this.#jobs?.invalidate();
+	}
+	override handleMouse(event: MouseEvent): void {
+		if (event.kind !== "click" || this.#tab !== "Sessions" || this.sessions.onRoster) return;
+		if (this.#renderWidth >= HUB_SPLIT_MIN_WIDTH) {
+			const rosterWidth = Math.min(34, Math.max(26, Math.floor(this.#renderWidth * 0.27)));
+			const localX = event.localX ?? event.x;
+			if (localX < rosterWidth + 4) return;
+		}
+		const localY = (event.localY ?? event.y) - this.#bodyTop;
+		if (localY < 1) return;
+		this.sessions.handleMouse({ ...event, localY });
 	}
 	#hubKeyLabel(): string {
 		const key = this.observeKeys[0];
@@ -301,6 +314,8 @@ export class SessionHub extends Container {
 			...(hint ? [hint] : []),
 			...(bordered ? new DynamicBorder().render(width) : []),
 		];
+		this.#renderWidth = width;
+		this.#bodyTop = (bordered ? 2 : 0) + header.length;
 		return lines.slice(0, height).map(line => truncateToWidth(line, width));
 	}
 }
