@@ -299,6 +299,15 @@ export interface SettingsOptions {
 	 * doctor`). When true, inMemory must be false so config.yml is still read.
 	 */
 	readonly?: boolean;
+	/**
+	 * Skip project-scope settings discovery and legacy project workflow migration.
+	 * Global config.yml settings, agent DB initialization, and agent-directory
+	 * legacy migrations still run normally; config-root and project workflow
+	 * migrations are skipped because config-root collision detection inspects the
+	 * project settings path. Used by control-only sessions, which must not read
+	 * or mutate project configuration.
+	 */
+	skipProjectSettings?: boolean;
 }
 
 function summarizeSettingsOptions(options: SettingsOptions | null): {
@@ -864,6 +873,8 @@ export class Settings implements NotificationSettingsReader {
 	#persist: boolean;
 	/** Read-only inspection mode: config.yml is read but never written/migrated. */
 	#readonly: boolean;
+	/** Project-scope discovery and migration are disabled for this scope. */
+	#skipProjectSettings: boolean;
 
 	private constructor(options: SettingsOptions = {}, isolatedStorage = false) {
 		this.#cwd = path.normalize(options.cwd ?? getProjectDir());
@@ -871,6 +882,7 @@ export class Settings implements NotificationSettingsReader {
 		this.#configPath = options.inMemory ? null : path.resolve(this.#agentDir, "config.yml");
 		this.#persist = !options.inMemory && !options.readonly;
 		this.#readonly = options.readonly === true;
+		this.#skipProjectSettings = options.skipProjectSettings === true;
 		this.#isolatedStorage = isolatedStorage;
 
 		if (options.overrides) {
@@ -924,7 +936,7 @@ export class Settings implements NotificationSettingsReader {
 	 * Load settings for an explicit workspace without changing the global singleton.
 	 * Managed-session policy resolution must be bound to the workspace being opened.
 	 */
-	static loadForScope(options: { cwd: string; agentDir?: string }): Promise<Settings> {
+	static loadForScope(options: { cwd: string; agentDir?: string; skipProjectSettings?: boolean }): Promise<Settings> {
 		const instance = new Settings(options, true);
 		return instance.#load();
 	}
@@ -1993,7 +2005,12 @@ export class Settings implements NotificationSettingsReader {
 
 	/** Copy execution settings without reloading, persisting, or sharing mutable layers. */
 	snapshot(): Settings {
-		const cloned = new Settings({ cwd: this.#cwd, agentDir: this.#agentDir, inMemory: true });
+		const cloned = new Settings({
+			cwd: this.#cwd,
+			agentDir: this.#agentDir,
+			inMemory: true,
+			skipProjectSettings: this.#skipProjectSettings,
+		});
 		cloned.#global = structuredClone(this.#global);
 		cloned.#project = structuredClone(this.#project);
 		cloned.#overrides = structuredClone(this.#overrides);
@@ -2021,7 +2038,7 @@ export class Settings implements NotificationSettingsReader {
 		cloned.#readonly = true;
 		cloned.#project = {};
 		cloned.#rebuildMerged();
-		cloned.#project = await cloned.#loadProjectSettings(true);
+		if (!cloned.#skipProjectSettings) cloned.#project = await cloned.#loadProjectSettings(true);
 		await cloned.#normalizeAfterLoad(false);
 		return cloned;
 	}
@@ -2035,6 +2052,7 @@ export class Settings implements NotificationSettingsReader {
 			cwd,
 			agentDir: this.#agentDir,
 			inMemory: !this.#persist,
+			skipProjectSettings: this.#skipProjectSettings,
 		});
 		cloned.#storage = this.#storage;
 		cloned.#schemaReport = structuredClone(this.#schemaReport);
@@ -2052,7 +2070,10 @@ export class Settings implements NotificationSettingsReader {
 		cloned.#rawNotificationConfig = structuredClone(this.#rawNotificationConfig);
 		cloned.#durableRawNotificationConfig = structuredClone(this.#durableRawNotificationConfig);
 		cloned.#durableNotificationFingerprint = this.#durableNotificationFingerprint;
-		cloned.#project = this.#persist ? await cloned.#loadProjectSettings() : structuredClone(this.#project);
+		cloned.#project =
+			this.#persist && !this.#skipProjectSettings
+				? await cloned.#loadProjectSettings()
+				: structuredClone(this.#project);
 		cloned.#overrides = structuredClone(this.#overrides);
 		if (cloned.#hasRecoveredConfigSyntax) {
 			cloned.#sanitizeModelSelectorRecords();
@@ -2065,6 +2086,11 @@ export class Settings implements NotificationSettingsReader {
 	// ─────────────────────────────────────────────────────────────────────────
 	// Accessors
 	// ─────────────────────────────────────────────────────────────────────────
+
+	/** Whether project-scope settings discovery and migration are disabled. */
+	get skipsProjectSettings(): boolean {
+		return this.#skipProjectSettings;
+	}
 
 	getStorage(): AgentStorage | null {
 		return this.#storage;
@@ -2358,9 +2384,13 @@ export class Settings implements NotificationSettingsReader {
 				// workflow keys from the retained .gjc/settings.json, so on a first
 				// load the migrated config.yml value must already exist when the
 				// project layer is scanned - otherwise settings.get()/gjc config
-				// get/list return the schema default for one cycle.
-				await this.#migrateConfigRootWorkflowSettings();
-				await this.#migrateProjectWorkflowSettings();
+				// get/list return the schema default for one cycle. Project-isolated
+				// scopes skip both: config-root collision detection inspects the
+				// workspace's .gjc/settings.json, which this scope must not touch.
+				if (!this.#skipProjectSettings) {
+					await this.#migrateConfigRootWorkflowSettings();
+					await this.#migrateProjectWorkflowSettings();
+				}
 				if (!this.#storage) {
 					// The database was unavailable during the merge: re-open it now
 					// (an unavailable/corrupt database still fails the full load, as
@@ -2384,7 +2414,7 @@ export class Settings implements NotificationSettingsReader {
 			if (this.#schemaMigrationPending)
 				this.#recordLegacyFallbackMigrationPatch("configSchemaVersion", CONFIG_SCHEMA_VERSION);
 
-			this.#project = await this.#loadProjectSettings();
+			this.#project = this.#skipProjectSettings ? {} : await this.#loadProjectSettings();
 
 			await this.#normalizeAfterLoad();
 			if (this.#schemaReport.issues.length > 0) {

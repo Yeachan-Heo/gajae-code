@@ -1,0 +1,370 @@
+import { afterEach, expect, test, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { pathToFileURL } from "node:url";
+import { Settings } from "@gajae-code/coding-agent/config/settings";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+	vi.restoreAllMocks();
+	while (cleanups.length) await cleanups.pop()?.();
+});
+
+async function listFiles(root: string, prefix = ""): Promise<string[]> {
+	const entries = await fs.readdir(path.join(root, prefix), { withFileTypes: true });
+	const files: string[] = [];
+	for (const entry of entries) {
+		const relative = path.join(prefix, entry.name);
+		if (entry.isDirectory()) files.push(...(await listFiles(root, relative)));
+		else files.push(relative);
+	}
+	return files.sort();
+}
+
+async function fixture(options: { projectFiles?: boolean } = {}) {
+	const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-user-settings-only-")));
+	const cwd = path.join(root, "project");
+	const agentDir = path.join(root, "agent");
+	await Promise.all([fs.mkdir(cwd, { recursive: true }), fs.mkdir(agentDir, { recursive: true })]);
+	cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
+	await Bun.write(path.join(agentDir, "config.yml"), "startup:\n  networkPrewarm: false\n");
+	if (options.projectFiles) {
+		const gjc = path.join(cwd, ".gjc");
+		await fs.mkdir(gjc, { recursive: true });
+		await Bun.write(path.join(gjc, "config.yml"), "temperature: 0.9\n");
+		await Bun.write(path.join(gjc, "settings.json"), JSON.stringify({ "gjc.ralplan.maxIterations": 7 }));
+	}
+	return { root, cwd, agentDir };
+}
+
+const SETTINGS_CHILD_SCRIPT = String.raw`
+import { vi } from "bun:test";
+import * as nodeFs from "node:fs";
+import * as fsPromises from "node:fs/promises";
+import * as path from "node:path";
+
+const spec = JSON.parse(process.argv[2]);
+const monitored = [
+	{ key: "homeReads", root: path.resolve(spec.home) },
+	{ key: "projectReads", root: path.resolve(spec.projectRoot) },
+];
+const reads = { homeReads: [], projectReads: [] };
+const twoPathMethods = new Set(["rename", "copyFile", "link", "symlink"]);
+
+function recordAccess(method, value) {
+	let target;
+	if (typeof value === "string") target = value;
+	else if (value instanceof URL) target = value.pathname;
+	else if (Buffer.isBuffer(value)) target = value.toString();
+	else return;
+	if (!target) return;
+	const resolved = path.resolve(target);
+	for (const { key, root } of monitored) {
+		const relative = path.relative(root, resolved);
+		if (relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))) {
+			reads[key].push(method + ":" + resolved);
+		}
+	}
+}
+
+function wrapMethods(target, methods, label) {
+	if (!target) return;
+	for (const method of methods) {
+		const original = target[method];
+		if (typeof original !== "function") {
+			throw new Error("Cannot observe " + label + "." + method + ": method is missing");
+		}
+		vi.spyOn(target, method).mockImplementation(function (...args) {
+			recordAccess(label + "." + method, args[0]);
+			if (twoPathMethods.has(method)) recordAccess(label + "." + method, args[1]);
+			return original.apply(this, args);
+		});
+	}
+}
+
+const asyncMethods = [
+	"stat", "lstat", "readdir", "readFile", "realpath", "open", "access", "readlink",
+	"writeFile", "appendFile", "rename", "rm", "unlink", "mkdir", "copyFile", "link",
+	"symlink", "truncate", "chmod", "utimes", "opendir",
+];
+const syncMethods = [
+	"existsSync", "statSync", "lstatSync", "readdirSync", "readFileSync", "realpathSync",
+	"readlinkSync", "accessSync", "openSync", "writeFileSync", "appendFileSync", "renameSync",
+	"rmSync", "unlinkSync", "mkdirSync", "copyFileSync", "linkSync", "symlinkSync", "truncateSync",
+	"chmodSync", "utimesSync", "opendirSync",
+];
+const { Settings } = await import(spec.settingsUrl);
+const { getAgentDir, getConfigRootDir, getTrustedHomeDir } = await import(spec.dirsUrl);
+const identity = {
+	home: getTrustedHomeDir(),
+	configRoot: getConfigRootDir(),
+	agentDir: getAgentDir(),
+};
+
+wrapMethods(fsPromises, asyncMethods, "fs.promises");
+if (nodeFs.promises !== fsPromises) wrapMethods(nodeFs.promises, asyncMethods, "nodeFs.promises");
+wrapMethods(nodeFs, syncMethods, "fs");
+
+const originalBunFile = Bun.file.bind(Bun);
+vi.spyOn(Bun, "file").mockImplementation(function (...args) {
+	recordAccess("Bun.file", args[0]);
+	return originalBunFile(...args);
+});
+const originalBunWrite = Bun.write.bind(Bun);
+vi.spyOn(Bun, "write").mockImplementation(function (...args) {
+	recordAccess("Bun.write", args[0]);
+	return originalBunWrite(...args);
+});
+
+// Positive control: the required stat observation must record a known target
+// before the isolated load is measured, so a failed spy cannot look like silence.
+reads.homeReads.length = 0;
+reads.projectReads.length = 0;
+await nodeFs.promises.stat(path.resolve(spec.projectRoot));
+if (!reads.projectReads.some(entry => entry.startsWith("nodeFs.promises.stat:"))) {
+	throw new Error("nodeFs.promises.stat observation did not record the positive control");
+}
+reads.homeReads.length = 0;
+reads.projectReads.length = 0;
+
+const settings = await Settings.loadForScope({
+	cwd: spec.cwd,
+	agentDir: getAgentDir(),
+	skipProjectSettings: spec.skipProjectSettings === true,
+});
+const skipsProjectSettings = settings.skipsProjectSettings;
+const temperature = settings.get("temperature");
+await settings.close();
+process.stdout.write("\n__GJC_SETTINGS_CHILD__" + JSON.stringify({ ...identity, skipsProjectSettings, temperature, ...reads }) + "\n");
+`;
+
+async function runIsolatedGlobalSettingsChild(options: {
+	fixtureRoot: string;
+	home: string;
+	projectRoot: string;
+	cwd: string;
+	agentDir: string;
+	skipProjectSettings: boolean;
+}) {
+	const scriptPath = path.join(options.fixtureRoot, "global-settings-child.ts");
+	const tmpDir = path.join(options.fixtureRoot, "tmp");
+	const logDir = path.join(options.fixtureRoot, "logs");
+	await Promise.all([
+		Bun.write(scriptPath, SETTINGS_CHILD_SCRIPT),
+		fs.mkdir(tmpDir, { recursive: true }),
+		fs.mkdir(logDir, { recursive: true }),
+	]);
+	const settingsUrl = pathToFileURL(path.resolve(import.meta.dir, "../src/config/settings.ts")).href;
+	const dirsUrl = pathToFileURL(path.resolve(import.meta.dir, "../../utils/src/dirs.ts")).href;
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			"--no-env-file",
+			scriptPath,
+			JSON.stringify({
+				home: options.home,
+				projectRoot: options.projectRoot,
+				cwd: options.cwd,
+				skipProjectSettings: options.skipProjectSettings,
+				settingsUrl,
+				dirsUrl,
+			}),
+		],
+		{
+			cwd: options.fixtureRoot,
+			env: {
+				PATH: process.env.PATH ?? "/usr/bin:/bin",
+				HOME: options.home,
+				USERPROFILE: options.home,
+				TMPDIR: tmpDir,
+				XDG_CACHE_HOME: path.join(tmpDir, "cache"),
+				BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+				GJC_CODING_AGENT_DIR: options.agentDir,
+				PI_CODING_AGENT_DIR: options.agentDir,
+				GJC_LOG_DIR: logDir,
+				...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot ?? "" } : {}),
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		},
+	);
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	if (exitCode !== 0) throw new Error(`Global settings child failed (${exitCode}): ${stderr}\n${stdout}`);
+	const marker = "__GJC_SETTINGS_CHILD__";
+	const line = stdout.split("\n").find(candidate => candidate.startsWith(marker));
+	if (!line) throw new Error(`Global settings child returned no result: ${stdout}\n${stderr}`);
+	return JSON.parse(line.slice(marker.length)) as {
+		home: string;
+		configRoot: string;
+		agentDir: string;
+		skipsProjectSettings: boolean;
+		temperature: unknown;
+		homeReads: string[];
+		projectReads: string[];
+	};
+}
+
+test("project-isolated settings keep global values and skip project discovery across clone and snapshot", async () => {
+	const f = await fixture();
+	const globalConfig = `${["startup:", "  networkPrewarm: false", "temperature: 0.3"].join("\n")}\n`;
+	const projectConfig = "temperature: 0.9\n";
+	const projectSettings = `${JSON.stringify({ "gjc.ralplan.maxIterations": 7 })}\n`;
+	await Bun.write(path.join(f.agentDir, "config.yml"), globalConfig);
+	await fs.mkdir(path.join(f.cwd, ".gjc"), { recursive: true });
+	await Bun.write(path.join(f.cwd, ".gjc", "config.yml"), projectConfig);
+	await Bun.write(path.join(f.cwd, ".gjc", "settings.json"), projectSettings);
+	const before = await listFiles(f.cwd);
+
+	const scoped = await Settings.loadForScope({
+		cwd: f.cwd,
+		agentDir: f.agentDir,
+		skipProjectSettings: true,
+	});
+	cleanups.push(() => scoped.close());
+	expect(scoped.skipsProjectSettings).toBe(true);
+	expect(scoped.get("temperature")).toBe(0.3);
+	expect(scoped.get("startup.networkPrewarm")).toBe(false);
+
+	const cloned = await scoped.cloneForCwd(f.cwd);
+	cleanups.push(() => cloned.close());
+	expect(cloned.skipsProjectSettings).toBe(true);
+	expect(cloned.get("temperature")).toBe(0.3);
+
+	const snapshot = scoped.snapshot();
+	cleanups.push(() => snapshot.close());
+	expect(snapshot.skipsProjectSettings).toBe(true);
+	expect(snapshot.get("temperature")).toBe(0.3);
+
+	const otherCwd = path.join(f.root, "other-project");
+	await fs.mkdir(path.join(otherCwd, ".gjc"), { recursive: true });
+	await Bun.write(path.join(otherCwd, ".gjc", "config.yml"), "temperature: 0.7\n");
+	const beforeOther = await listFiles(otherCwd);
+	const snapshotForCwd = await scoped.snapshotForCwd(otherCwd);
+	cleanups.push(() => snapshotForCwd.close());
+	expect(snapshotForCwd.skipsProjectSettings).toBe(true);
+	expect(snapshotForCwd.get("temperature")).toBe(0.3);
+
+	expect(await listFiles(f.cwd)).toEqual(before);
+	expect(await listFiles(otherCwd)).toEqual(beforeOther);
+	expect(await Bun.file(path.join(f.cwd, ".gjc", "config.yml")).text()).toBe(projectConfig);
+	expect(await Bun.file(path.join(f.cwd, ".gjc", "settings.json")).text()).toBe(projectSettings);
+	expect(await Bun.file(path.join(f.agentDir, "config.yml")).text()).toContain("temperature: 0.3");
+});
+
+test("normal settings scope still loads project values and runs workflow migration", async () => {
+	const f = await fixture();
+	await Bun.write(
+		path.join(f.agentDir, "config.yml"),
+		`${["startup:", "  networkPrewarm: false", "temperature: 0.3"].join("\n")}\n`,
+	);
+	await fs.mkdir(path.join(f.cwd, ".gjc"), { recursive: true });
+	await Bun.write(path.join(f.cwd, ".gjc", "config.yml"), "temperature: 0.9\n");
+	await Bun.write(
+		path.join(f.cwd, ".gjc", "settings.json"),
+		`${JSON.stringify({ "gjc.ralplan.maxIterations": 7 })}\n`,
+	);
+
+	const normal = await Settings.loadForScope({ cwd: f.cwd, agentDir: f.agentDir });
+	cleanups.push(() => normal.close());
+	expect(normal.skipsProjectSettings).toBe(false);
+	expect(normal.get("temperature")).toBe(0.9);
+	expect(normal.get("gjc.ralplan.maxIterations")).toBe(7);
+
+	const migrated = await Bun.file(path.join(f.cwd, ".gjc", "config.yml")).text();
+	expect(migrated).toContain("maxIterations: 7");
+	expect(await listFiles(path.join(f.cwd, ".gjc", "state"))).toContain("settings.json.migrated-keys");
+});
+
+test("project-isolated settings with the global profile avoid project stats and reads", async () => {
+	const f = await fixture({ projectFiles: true });
+	await Bun.write(
+		path.join(f.agentDir, "config.yml"),
+		`${["startup:", "  networkPrewarm: false", "temperature: 0.3"].join("\n")}\n`,
+	);
+	const home = path.join(f.root, "home");
+	await fs.mkdir(home, { recursive: true });
+	const before = await listFiles(f.cwd);
+	const result = await runIsolatedGlobalSettingsChild({
+		fixtureRoot: f.root,
+		home,
+		projectRoot: f.cwd,
+		cwd: f.cwd,
+		agentDir: f.agentDir,
+		skipProjectSettings: true,
+	});
+	expect(result.home).toBe(home);
+	expect(result.configRoot).toBe(path.join(home, ".gjc"));
+	expect(result.agentDir).toBe(f.agentDir);
+	expect(result.skipsProjectSettings).toBe(true);
+	expect(result.temperature).toBe(0.3);
+	expect(result.projectReads).toEqual([]);
+	expect(result.homeReads).toEqual([]);
+	expect(await listFiles(f.cwd)).toEqual(before);
+});
+
+test("normal global-profile settings record project reads and run workflow migration", async () => {
+	const f = await fixture({ projectFiles: true });
+	const home = path.join(f.root, "home");
+	await fs.mkdir(home, { recursive: true });
+	const result = await runIsolatedGlobalSettingsChild({
+		fixtureRoot: f.root,
+		home,
+		projectRoot: f.cwd,
+		cwd: f.cwd,
+		agentDir: f.agentDir,
+		skipProjectSettings: false,
+	});
+	expect(result.home).toBe(home);
+	expect(result.configRoot).toBe(path.join(home, ".gjc"));
+	expect(result.agentDir).toBe(f.agentDir);
+	expect(result.skipsProjectSettings).toBe(false);
+	expect(result.temperature).toBe(0.9);
+	expect(result.projectReads.length).toBeGreaterThan(0);
+	expect(result.homeReads.length).toBeGreaterThan(0);
+	const migrated = await Bun.file(path.join(f.cwd, ".gjc", "config.yml")).text();
+	expect(migrated).toContain("maxIterations: 7");
+});
+
+test("project-isolated settings preserve a config-root source colliding with the workspace", async () => {
+	const f = await fixture();
+	const home = path.join(f.root, "home");
+	const configRoot = path.join(home, ".gjc");
+	const source = path.join(configRoot, "settings.json");
+	const strictEvidence = `${source}.strict-invalid`;
+	const fallbackMarker = `${source}.config-root.fallback-invalid`;
+	const sourceContent = JSON.stringify({ "gjc.ralplan.maxIterations": 7, theme: { dark: "red-claw" } });
+	const evidenceContent = JSON.stringify({
+		version: 2,
+		keys: [{ key: "gjc.ralplan.maxIterations", value: "bad" }],
+		source,
+	});
+	const fallbackContent = JSON.stringify([{ key: "gjc.ralplan.maxIterations", value: "bad" }]);
+	await fs.mkdir(configRoot, { recursive: true });
+	await Bun.write(source, sourceContent);
+	await Bun.write(strictEvidence, evidenceContent);
+	await Bun.write(fallbackMarker, fallbackContent);
+	const before = await listFiles(home);
+	const result = await runIsolatedGlobalSettingsChild({
+		fixtureRoot: f.root,
+		home,
+		projectRoot: home,
+		cwd: home,
+		agentDir: f.agentDir,
+		skipProjectSettings: true,
+	});
+	expect(result.home).toBe(home);
+	expect(result.configRoot).toBe(configRoot);
+	expect(result.agentDir).toBe(f.agentDir);
+	expect(result.skipsProjectSettings).toBe(true);
+	expect(result.homeReads).toEqual([]);
+	expect(result.projectReads).toEqual([]);
+	expect(await listFiles(home)).toEqual(before);
+	expect(await fs.readFile(source, "utf8")).toBe(sourceContent);
+	expect(await fs.readFile(strictEvidence, "utf8")).toBe(evidenceContent);
+	expect(await fs.readFile(fallbackMarker, "utf8")).toBe(fallbackContent);
+});
