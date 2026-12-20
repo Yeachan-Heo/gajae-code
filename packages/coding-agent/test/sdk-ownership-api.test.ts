@@ -1,0 +1,115 @@
+import { afterEach, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { FileLockAcquireStatus, FileLockProbeState } from "@gajae-code/natives";
+import {
+	checkSessionHandover,
+	handOverSession,
+	type ResolvedSessionOwnership,
+	resolveSessionOwnership,
+	type SessionHandoverCheck,
+	type SessionHandoverOutcome,
+	type SessionHandoverTarget,
+	type SessionHandoverWaitOptions,
+	SessionHeldError,
+	type SessionOwnerClaim,
+	type SessionOwnershipDecision,
+	sessionOwnerHolderPhrase,
+	setSessionOwnershipNoticeSink,
+} from "../src/sdk";
+import { resetSessionOwnershipForTests, SessionOwnershipTestHooks } from "../src/session/session-ownership";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+	try {
+		while (cleanups.length) await cleanups.pop()?.();
+	} finally {
+		delete SessionOwnershipTestHooks.lockBackend;
+		delete SessionOwnershipTestHooks.mode;
+		// Throws when a claim leaked, so a missed release fails the test that leaked it.
+		resetSessionOwnershipForTests();
+	}
+});
+
+async function tempAgentDir(): Promise<string> {
+	const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-ownership-api-")));
+	cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
+	return dir;
+}
+
+test("resolveSessionOwnership resolves an explicit surface and mode, or exempt", () => {
+	const decision: SessionOwnershipDecision = { surface: "app", mode: "observe" };
+	const resolved: ResolvedSessionOwnership = resolveSessionOwnership(decision);
+	expect(resolved).toEqual({ surface: "app", mode: "observe" });
+	expect(resolveSessionOwnership("exempt")).toBe("exempt");
+	const defaulted = resolveSessionOwnership();
+	expect(defaulted).not.toBe("exempt");
+	if (defaulted !== "exempt") {
+		expect(defaulted.surface).toBeString();
+		expect(["enforce", "observe", "off"]).toContain(defaulted.mode);
+	}
+});
+
+test("sessionOwnerHolderPhrase names a holder and never echoes malformed text", () => {
+	expect(sessionOwnerHolderPhrase({ surface: "app", pid: 4242 })).toBe("the Gajae Code app (pid 4242)");
+	expect(sessionOwnerHolderPhrase({ surface: "terminal", pid: 7, host: "build-box" })).toBe(
+		"a gjc process on build-box (pid 7)",
+	);
+	expect(sessionOwnerHolderPhrase({ surface: "bogus" as never, pid: 1 })).toBe("another gjc process");
+	expect(sessionOwnerHolderPhrase({ surface: "app", pid: 0 })).toBe("another gjc process");
+	expect(sessionOwnerHolderPhrase(undefined)).toBe("another gjc process");
+});
+
+test("checkSessionHandover offers no target for a non-host holder and stops when cancelled", async () => {
+	const agentDir = await tempAgentDir();
+	const options: SessionHandoverWaitOptions = { signal: AbortSignal.abort() };
+	const terminalError = new SessionHeldError("sdk-ownership-check", { surface: "terminal", pid: process.pid });
+	const check: SessionHandoverCheck = await checkSessionHandover(terminalError, agentDir, options);
+	expect(check.error).toBe(terminalError);
+	const target: SessionHandoverTarget | undefined = check.target;
+	expect(target).toBeUndefined();
+
+	const hostError = new SessionHeldError("sdk-ownership-check", { surface: "sdk-host", pid: 424242 });
+	const hostCheck = await checkSessionHandover(hostError, agentDir, options);
+	expect(hostCheck.error).toBe(hostError);
+	expect(hostCheck.target).toBeUndefined();
+});
+
+test("handOverSession claims an unheld session for the resolved ownership", async () => {
+	SessionOwnershipTestHooks.mode = "enforce";
+	const agentDir = await tempAgentDir();
+	const sessionId = `sdk-ownership-claim-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+	const ownership = resolveSessionOwnership({ surface: "app", mode: "enforce" });
+	const outcome: SessionHandoverOutcome = await handOverSession(
+		new SessionHeldError(sessionId, { surface: "terminal", pid: process.pid }),
+		agentDir,
+		ownership,
+	);
+	expect(outcome.kind).toBe("closed");
+	if (outcome.kind !== "closed") return;
+	const claim: SessionOwnerClaim | undefined = outcome.claim;
+	expect(claim).toMatchObject({ sessionId, surface: "app", released: false });
+	claim?.release();
+	expect(claim?.released).toBe(true);
+});
+
+test("setSessionOwnershipNoticeSink receives the once-per-process fail-open notice", async () => {
+	SessionOwnershipTestHooks.mode = "enforce";
+	const agentDir = await tempAgentDir();
+	const shown: string[] = [];
+	setSessionOwnershipNoticeSink(message => shown.push(message));
+	SessionOwnershipTestHooks.lockBackend = {
+		tryAcquire: async () => ({ status: FileLockAcquireStatus.Unavailable, code: "ENOLCK" }),
+		probe: async () => ({ state: FileLockProbeState.Free }),
+	};
+	const ownership: ResolvedSessionOwnership = resolveSessionOwnership({ surface: "app", mode: "enforce" });
+	const error = new SessionHeldError("sdk-ownership-notice", { surface: "terminal", pid: process.pid });
+	const first = await handOverSession(error, agentDir, ownership);
+	expect(first).toEqual({ kind: "closed", claim: undefined });
+	expect(shown).toHaveLength(1);
+	expect(shown[0]).toContain("Sessions open as before.");
+	await handOverSession(error, agentDir, ownership);
+	expect(shown).toHaveLength(1);
+});
