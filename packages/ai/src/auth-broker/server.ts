@@ -177,6 +177,8 @@ const DISABLE_ROUTE = /^\/v1\/credential\/(\d+)\/disable$/;
 const MAX_SNAPSHOT_WAIT_MS = 30_000;
 const DISABLED_NEXT_SWEEP_IN_MS = Number.MAX_SAFE_INTEGER;
 const BROKER_EPOCH_SEQUENCE_CACHE_KEY = "auth-broker:epoch-sequence";
+const ORIGIN_PIN_CACHE_PREFIX = "auth-broker:origin-pin:";
+const ORIGIN_PIN_TTL_SECONDS = 315_360_000;
 
 function snapshotHeaders(epoch: string, generation: number, includeEpoch: boolean): Record<string, string> {
 	return {
@@ -647,9 +649,26 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 	refresher?.start();
 	const generationGate = new GenerationGate(opts.storage);
 	const pinnedOrigins = new Map<string, string>();
+	const originPinCacheKey = (provider: string): string => `${ORIGIN_PIN_CACHE_PREFIX}${provider}`;
+	const pinnedOriginFor = (provider: string): string | undefined => {
+		const cached = pinnedOrigins.get(provider);
+		if (cached !== undefined) return cached;
+		const persisted = opts.storage.getCache(originPinCacheKey(provider), { includeExpired: true });
+		if (persisted === null || persisted.length === 0) return undefined;
+		pinnedOrigins.set(provider, persisted);
+		return persisted;
+	};
+	const persistPinnedOrigin = (provider: string, origin: string): void => {
+		const key = originPinCacheKey(provider);
+		opts.storage.setCache(key, origin, Math.floor(Date.now() / 1000) + ORIGIN_PIN_TTL_SECONDS);
+		if (opts.storage.getCache(key) !== origin) {
+			throw new Error(`Credential origin pin could not be persisted for ${provider}`);
+		}
+		pinnedOrigins.set(provider, origin);
+	};
 	const pinCredentialOrigin = (provider: string, credential: AuthCredential): AuthCredential => {
 		if (credential.origin !== undefined) return credential;
-		const origin = pinnedOrigins.get(provider);
+		const origin = pinnedOriginFor(provider);
 		return origin === undefined ? credential : ({ ...credential, origin } as AuthCredential);
 	};
 	const ORIGIN_GUARD_TTL_MS = 30_000;
@@ -952,7 +971,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						const bound = await opts.storage.bindUnboundCredentialsToOrigin(provider, baseUrl, {
 							excludeBrokerRestrictedLocalInference: true,
 						});
-						pinnedOrigins.set(provider, bindCredentialToOrigin({ type: "api_key", key: "" }, baseUrl).origin);
+						persistPinnedOrigin(provider, bindCredentialToOrigin({ type: "api_key", key: "" }, baseUrl).origin);
 						logger.info("auth-broker credential origins bound", {
 							provider,
 							bound,

@@ -4508,27 +4508,38 @@ export class AuthStorage {
 		const bind = this.#store.bindUnboundCredentialsToOrigin;
 		if (!lock || !bind) return fn();
 		let changed = 0;
-		const result = lock.call(this.#store, () => {
-			changed = bind.call(this.#store, storageProvider, baseUrl);
-			const remaining = this.#store
-				.listAuthCredentials(storageProvider)
-				.filter(
-					row =>
-						row.credential.origin === undefined &&
-						!isBrokerRestrictedLocalInferenceCredential(storageProvider, row.credential),
+		try {
+			for (let attempt = 0; ; attempt += 1) {
+				// Commit the bind before taking the final lock, so a crash right after the caller's
+				// rename cannot roll it back; the lock itself performs no writes, so it has nothing
+				// to lose on a crash and still blocks originless writes until the rename returns.
+				changed += bind.call(this.#store, storageProvider, baseUrl);
+				const outcome = lock.call(this.#store, (): { raced: false; value: T } | { raced: true } => {
+					const remaining = this.#store
+						.listAuthCredentials(storageProvider)
+						.filter(
+							row =>
+								row.credential.origin === undefined &&
+								!isBrokerRestrictedLocalInferenceCredential(storageProvider, row.credential),
+						);
+					if (remaining.length > 0) return { raced: true };
+					return { raced: false, value: fn() };
+				});
+				if (!outcome.raced) return outcome.value;
+				if (attempt >= 4) {
+					throw new Error("Unbound credentials remain while changing a provider origin.");
+				}
+			}
+		} finally {
+			if (changed > 0) {
+				const latestRows = this.#store.listAuthCredentials(storageProvider);
+				this.#setStoredCredentials(
+					storageProvider,
+					latestRows.map(row => ({ id: row.id, credential: row.credential, revision: row.revision })),
 				);
-			if (remaining.length > 0) throw new Error("Unbound credentials remain while changing a provider origin.");
-			return fn();
-		});
-		if (changed > 0) {
-			const latestRows = this.#store.listAuthCredentials(storageProvider);
-			this.#setStoredCredentials(
-				storageProvider,
-				latestRows.map(row => ({ id: row.id, credential: row.credential, revision: row.revision })),
-			);
-			this.#resetProviderAssignments(storageProvider);
+				this.#resetProviderAssignments(storageProvider);
+			}
 		}
-		return result;
 	}
 	/**
 	/**

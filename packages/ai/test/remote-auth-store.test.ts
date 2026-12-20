@@ -683,6 +683,41 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		remoteStore.close();
 	});
 
+	test("origin transition releases the broker guard when the initial snapshot refresh fails", async () => {
+		const provider = "guard-refresh-failure";
+		const oldBase = "https://old.guard-failure.example/v1";
+		const oldOrigin = "https://old.guard-failure.example";
+		serverStore!.saveApiKey(provider, "legacy-unbound");
+		await serverStorage!.reload();
+
+		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
+		const initialResult = await brokerClient.fetchSnapshot();
+		if (initialResult.status !== 200) throw new Error("expected snapshot");
+		const remoteStore = new RemoteAuthCredentialStore({
+			client: brokerClient,
+			initialSnapshot: initialResult.snapshot,
+			streamSnapshots: false,
+		});
+		const clientStorage = new AuthStorage(remoteStore);
+		await clientStorage.reload();
+		const peerClient = new AuthBrokerClient({ url: handle!.url, token });
+		const refresh = vi
+			.spyOn(remoteStore, "refreshSnapshot")
+			.mockRejectedValueOnce(new Error("snapshot refresh failed"));
+
+		await expect(clientStorage.beginCredentialOriginTransition(provider, oldBase)).rejects.toThrow(
+			"snapshot refresh failed",
+		);
+		refresh.mockRestore();
+		await peerClient.uploadCredential(provider, { type: "api_key", key: "peer-after-refresh-failure" });
+		expect(serverStore!.listAuthCredentials(provider).map(row => row.credential)).toEqual([
+			{ type: "api_key", key: "legacy-unbound", origin: oldOrigin },
+			{ type: "api_key", key: "peer-after-refresh-failure", origin: oldOrigin },
+		]);
+		clientStorage.close();
+		remoteStore.close();
+	});
+
 	test("refuses legacy origin binding on an older broker instead of replacing from the stale snapshot", async () => {
 		const provider = "legacy-old-broker";
 		serverStore!.saveApiKey(provider, "legacy-unbound");

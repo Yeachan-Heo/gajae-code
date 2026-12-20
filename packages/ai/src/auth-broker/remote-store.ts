@@ -1086,7 +1086,12 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			}
 			throw error;
 		}
-		await this.refreshSnapshot();
+		try {
+			await this.refreshSnapshot();
+		} catch (error) {
+			await this.#client.releaseCredentialOriginGuard(provider, response.guard).catch(() => undefined);
+			throw error;
+		}
 		let released = false;
 		return {
 			bound: response.bound,

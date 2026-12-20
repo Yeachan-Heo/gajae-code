@@ -180,6 +180,54 @@ describe("stored credentials respect the saved destination", () => {
 		}
 	});
 
+	test("late origin pin commits before the final lock so a crash after rename cannot unpin it", async () => {
+		const auth = new AuthStorage(store);
+		await auth.set(provider, key);
+		const late = await SqliteAuthCredentialStore.open(path.join(directory, "agent.db"));
+		try {
+			late.upsertAuthCredentialForProvider(provider, { type: "api_key", key: "sk-late-originless" });
+			let observed: string | undefined;
+			expect(() =>
+				auth.underCredentialWriteLockWithOriginPin(provider, baseUrl, () => {
+					observed = late.listAuthCredentials(provider).find(row => row.credential.key === "sk-late-originless")
+						?.credential.origin;
+					throw new Error("simulated exit after rename");
+				}),
+			).toThrow("simulated exit after rename");
+			expect(observed).toBe(origin);
+			expect(store.listAuthCredentials(provider).map(row => row.credential.origin)).toEqual([origin, origin]);
+		} finally {
+			late.close();
+		}
+	});
+
+	test("origin pin retries when an unbound row appears before the final commit lock", async () => {
+		const auth = new AuthStorage(store);
+		await auth.set(provider, key);
+		const late = await SqliteAuthCredentialStore.open(path.join(directory, "agent.db"));
+		const originalLock = store.withWriteLock.bind(store);
+		let lockCalls = 0;
+		vi.spyOn(store, "withWriteLock").mockImplementation(<T>(fn: () => T): T => {
+			lockCalls += 1;
+			if (lockCalls === 1) {
+				late.upsertAuthCredentialForProvider(provider, { type: "api_key", key: "sk-raced-originless" });
+			}
+			return originalLock(fn);
+		});
+		try {
+			let inside: string | undefined;
+			auth.underCredentialWriteLockWithOriginPin(provider, baseUrl, () => {
+				inside = store.listAuthCredentials(provider).find(row => row.credential.key === "sk-raced-originless")
+					?.credential.origin;
+			});
+			expect(lockCalls).toBe(2);
+			expect(inside).toBe(origin);
+			expect(store.listAuthCredentials(provider).map(row => row.credential.origin)).toEqual([origin, origin]);
+		} finally {
+			late.close();
+		}
+	});
+
 	test("legacy reads do not bind; a same-key re-save survives reopening SQLite", async () => {
 		const auth = new AuthStorage(store);
 		await auth.set(provider, key);

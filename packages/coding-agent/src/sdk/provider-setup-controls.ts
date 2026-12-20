@@ -858,7 +858,7 @@ export class ProviderSetupControls {
 					endpointOrigin(replaced.baseUrl) !== undefined &&
 					endpointOrigin(replaced.baseUrl) !== endpointOrigin(baseUrl)
 				)
-					originPin = { provider, baseUrl: replaced.baseUrl };
+					originPin = { provider, baseUrl: replaced.baseUrl! };
 			},
 			// Again at the rename, under the credential store's write lock (its rows are read directly), so
 			// no key stored after the decision above can move with the provider.

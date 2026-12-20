@@ -170,6 +170,49 @@ describe("auth-broker wire surface", () => {
 		).toBe("https://old.litellm.example.test");
 	});
 
+	test("broker restores a persisted provider origin pin after restart and keeps originless uploads off the new endpoint", async () => {
+		const provider = "moved-restart";
+		const oldBase = "https://old.moved.example.test/v1";
+		const oldOrigin = "https://old.moved.example.test";
+		const newBase = "https://new.moved.example.test/v1";
+		await storage!.set(provider, { type: "api_key", key: "legacy-moved" });
+		const firstClient = new AuthBrokerClient({ url: handle!.url, token });
+		expect(await firstClient.bindCredentialsToOrigin(provider, oldBase)).toEqual({ bound: 1 });
+		await handle!.close();
+		handle = undefined;
+		storage!.close();
+		storage = undefined;
+		store!.close();
+		store = undefined;
+
+		const restartedStore = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		const restartedStorage = new AuthStorage(restartedStore);
+		try {
+			await restartedStorage.reload();
+			const restartedHandle = startAuthBroker({
+				storage: restartedStorage,
+				bind: "127.0.0.1:0",
+				bearerTokens: [token],
+				disableRefresher: true,
+			});
+			try {
+				const client = new AuthBrokerClient({ url: restartedHandle.url, token });
+				await client.uploadCredential(provider, { type: "api_key", key: "post-restart-originless" });
+				expect(restartedStore.listAuthCredentials(provider).map(row => row.credential)).toEqual([
+					{ type: "api_key", key: "legacy-moved", origin: oldOrigin },
+					{ type: "api_key", key: "post-restart-originless", origin: oldOrigin },
+				]);
+				expect(await restartedStorage.getApiKey(provider, undefined, { baseUrl: newBase })).toBeUndefined();
+				expect(await restartedStorage.getApiKey(provider, undefined, { baseUrl: oldBase })).toBe("legacy-moved");
+			} finally {
+				await restartedHandle.close();
+			}
+		} finally {
+			restartedStorage.close();
+			restartedStore.close();
+		}
+	});
+
 	test("broker origin binding never binds host-local local-inference keys even to loopback origins", async () => {
 		const client = new AuthBrokerClient({ url: handle!.url, token });
 		for (const provider of ["vllm", "sglang"] as const) {
