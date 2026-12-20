@@ -10,6 +10,11 @@ const CHAT_COMPATIBLE_ENDPOINT_TYPES: ReadonlySet<string> = new Set([
 	"openai-completions",
 	"openai-response",
 	"openai-responses",
+	// Anthropic Messages is a chat route too: mixed gateways can advertise a
+	// route-specific Claude row with only the Anthropic endpoint enabled, and
+	// discovery routing resolves that row to anthropic-messages downstream.
+	"anthropic",
+	"anthropic-messages",
 ]);
 
 function cancelDiscoveryResponseBody(response: Response): void {

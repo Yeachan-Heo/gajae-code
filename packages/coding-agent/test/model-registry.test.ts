@@ -8955,6 +8955,52 @@ describe("ModelRegistry", () => {
 			}
 		});
 
+		test("admits Anthropic-only supported_endpoint_types chat rows and routes them to anthropic-messages", async () => {
+			const provider = "anthropic-only-gateway";
+			const endpoint = "https://gateway.example.com/v1";
+			const claudeId = "claude-sonnet-4-6";
+			const anthropicOwnedId = "route-specific-chat-model";
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					apiKey: "anthropic-only-gateway-key",
+					discovery: { type: "openai-models-list" },
+				},
+			});
+			using _hook = hookFetch(input => {
+				const url = String(input);
+				if (url !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${url}`);
+				return new Response(
+					JSON.stringify({
+						data: [
+							{ id: claudeId, owned_by: "anthropic", supported_endpoint_types: ["anthropic"] },
+							{
+								id: anthropicOwnedId,
+								owned_by: "anthropic",
+								supported_endpoint_types: ["anthropic"],
+							},
+							{ id: "text-embedding-3-large", supported_endpoint_types: ["embeddings"] },
+							{ id: "sora-2", supported_endpoint_types: ["openai-video"] },
+						],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				await registry.refreshProvider(provider, "online");
+				expect(registry.find(provider, claudeId)?.api).toBe("anthropic-messages");
+				expect(registry.find(provider, anthropicOwnedId)?.api).toBe("anthropic-messages");
+				expect(registry.find(provider, "text-embedding-3-large")).toBeUndefined();
+				expect(registry.find(provider, "sora-2")).toBeUndefined();
+			} finally {
+				await registry.dispose();
+			}
+		});
+
 		test("Impact Relay reasoning capability alone does not enable effort controls", async () => {
 			const provider = "impact-relay";
 			const endpoint = "https://impact-relay.example.com/v1";

@@ -1582,7 +1582,16 @@ describe("provider onboarding setup core", () => {
 					object: "list",
 					data: [
 						{ id: "gpt-5.4", supported_endpoint_types: ["openai"] },
-						{ id: "claude-sonnet-4-6", supported_endpoint_types: ["openai", "anthropic"] },
+						{
+							id: "claude-sonnet-4-6",
+							owned_by: "anthropic",
+							supported_endpoint_types: ["openai", "anthropic"],
+						},
+						{
+							id: "claude-opus-4-6",
+							owned_by: "anthropic",
+							supported_endpoint_types: ["anthropic"],
+						},
 						{ id: "sora-2", supported_endpoint_types: ["openai-video"] },
 						{ id: "mj-v6", supported_endpoint_types: ["midjourney"] },
 						{ id: "text-embedding-3-large", supported_endpoint_types: ["embeddings"] },
@@ -1596,7 +1605,7 @@ describe("provider onboarding setup core", () => {
 			baseUrl: "https://gateway.example.com/legacy",
 			apiKey: "sk-probe-secret",
 		});
-		expect(sameOrigin.models).toEqual(["claude-sonnet-4-6", "gpt-5.4"]);
+		expect(sameOrigin.models).toEqual(["claude-opus-4-6", "claude-sonnet-4-6", "gpt-5.4"]);
 		expect(seenRequests).toEqual([
 			{
 				url: "https://gateway.example.com/legacy/v1/models",
