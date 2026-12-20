@@ -44,6 +44,14 @@ describe("contribution prep", () => {
 		expect(redacted).not.toContain(os.homedir());
 	});
 
+	it("redacts Context.dev API key assignments without matching other CONTEXT variables", () => {
+		const key = "opaque-contextdev-value-12345";
+		const nearMiss = "CONTEXT_OTHER_API_KEY=visible-value-12345";
+		const redacted = redactContributionPrepText(`CONTEXT_DEV_API_KEY=${key}\n${nearMiss}`, process.cwd());
+
+		expect(redacted).toBe(`CONTEXT_DEV_API_KEY=[REDACTED_SECRET]\n${nearMiss}`);
+	});
+
 	it("redacts every supported GitHub token prefix without changing near-misses", () => {
 		const tokens = [
 			"ghp_abcdefghijklmnopqrstuvwxyz123456",
@@ -454,6 +462,7 @@ describe("contribution prep", () => {
 			const transcriptToken = "ghu_abcdefghijklmnopqrstuvwxyz123456";
 			const instructionsToken = "ghr_abcdefghijklmnopqrstuvwxyz123456";
 			const specstreamKey = "opaque-specstream-value-12345";
+			const contextDevKey = "opaque-contextdev-value-12345";
 			await Bun.write(
 				path.join(tempDir.path(), "tracked.txt"),
 				`changed ghs_abcdefghijklmnopqrstuvwxyz123456 github_pat_11ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz1234567890 ${SYNTHETIC_AWS_TEMPORARY_KEY_ID} SecretAccessKey=${SYNTHETIC_AWS_SECRET_ACCESS_KEY}\n`,
@@ -461,7 +470,11 @@ describe("contribution prep", () => {
 			await Bun.write(path.join(tempDir.path(), tokenFilename), "untracked");
 			await Bun.write(path.join(tempDir.path(), awsFilename), "untracked");
 			const messages: AgentMessage[] = [
-				{ role: "user", content: `export SPECSTREAM_API_KEY=${specstreamKey}`, timestamp: 0 },
+				{
+					role: "user",
+					content: `export SPECSTREAM_API_KEY=${specstreamKey}\nexport CONTEXT_DEV_API_KEY=${contextDevKey}`,
+					timestamp: 0,
+				},
 				{
 					role: "user",
 					content: JSON.stringify({
@@ -560,6 +573,7 @@ describe("contribution prep", () => {
 			const transcript = await Bun.file(path.join(result.artifactDir, transcriptPath ?? "")).text();
 			expect(transcript).toContain("[REDACTED_AUTH_HEADER]");
 			expect(transcript).toContain("SPECSTREAM_API_KEY=[REDACTED_SECRET]");
+			expect(transcript).toContain("CONTEXT_DEV_API_KEY=[REDACTED_SECRET]");
 			expect(transcript).toContain("[REDACTED_PRIVATE_ENDPOINT]");
 			expect(transcript).not.toContain(transcriptToken);
 			expect(transcript).not.toContain(SYNTHETIC_AWS_SESSION_TOKEN);
@@ -585,6 +599,7 @@ describe("contribution prep", () => {
 				const outboundText = await Bun.file(outboundPath).text();
 				for (const secret of [
 					specstreamKey,
+					contextDevKey,
 					SYNTHETIC_AWS_ACCESS_KEY_ID,
 					SYNTHETIC_AWS_TEMPORARY_KEY_ID,
 					SYNTHETIC_AWS_SECRET_ACCESS_KEY,

@@ -169,6 +169,7 @@ const serviceProviderMap: Record<string, KeyResolver> = {
 	keenable: "KEENABLE_API_KEY",
 	specstream: "SPECSTREAM_API_KEY",
 	sofya: "SOFYA_API_KEY",
+	contextdev: "CONTEXT_DEV_API_KEY",
 	// Kiro API keys use the ksk_ prefix; preserve the AWS bearer fallback for OAuth.
 	kiro: () => {
 		const apiKey = $credentialEnv("KIRO_API_KEY");
