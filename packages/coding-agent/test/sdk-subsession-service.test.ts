@@ -208,6 +208,98 @@ describe("hosted tool registration and control", () => {
 		}
 	});
 
+	test("oversized assistant tool calls preserve bounded call metadata for correlation", async () => {
+		const pin = {
+			sessionId: "large-call",
+			endpointGeneration: 1,
+			pid: 123,
+			processIncarnation: "incarnation",
+			cwd: "/workspace",
+			stateRoot: "/state",
+		};
+		const initialTurn = { clientRef: "seed", commandId: "command", turnId: "turn" };
+		const forbidden = async (): Promise<never> => {
+			throw new Error("Unexpected transport operation");
+		};
+		const parent = {
+			assertCurrent() {},
+			async spawn() {
+				return { ok: true, result: { sessionId: pin.sessionId, seed: initialTurn } };
+			},
+			reconcileSpawn: forbidden,
+			async childAuthority() {
+				return { ok: true, result: { pin } };
+			},
+			prepareTurn: forbidden,
+			abortTurn: forbidden,
+			abortSeed: forbidden,
+			async closeChild() {
+				return { ok: true, result: { status: "closed" } };
+			},
+		};
+		const router = new SessionRouter({ agentDir: "/unused-offline" });
+		const reconcile = spyOn(router, "reconcile").mockResolvedValue(undefined);
+		const attachment = spyOn(router, "pinnedAttachment").mockReturnValue({
+			sessionId: pin.sessionId,
+			connectionId: "connection",
+			generation: 1,
+			isCurrent: () => true,
+			send() {},
+		});
+		const request = spyOn(router, "request").mockImplementation(async () => ({
+			ok: true,
+			page: {
+				items: [
+					{
+						id: "large-call",
+						role: "assistant",
+						body: "",
+						content: [
+							{
+								type: "toolCall",
+								id: "call-large",
+								name: "write",
+								arguments: { path: "a", content: "x".repeat(70_000) },
+							},
+						],
+					},
+					{
+						id: "large-result",
+						role: "toolResult",
+						toolCallId: "call-large",
+						toolName: "write",
+						body: "done".repeat(20_000),
+					},
+				],
+			},
+		}));
+		const service = new SubsessionService(new RouterSubsessionParentAuthority(parent, router, "/workspace"));
+		try {
+			const receipt = await service.spawn(seed);
+			const page = await service.read(receipt.handle);
+			expect(page.entries).toHaveLength(1);
+			const preview = JSON.parse(page.entries[0]!.text);
+			expect(preview.role).toBe("assistant");
+			expect(preview.content).toEqual([{ type: "toolCall", id: "call-large", name: "write", arguments: {} }]);
+			expect(preview.body).toContain("[Transcript entry truncated]");
+			expect(page.truncated).toBe(true);
+			expect(page.cursor).toBeDefined();
+			const next = await service.read(receipt.handle, { cursor: page.cursor });
+			expect(next.entries).toHaveLength(1);
+			const resultPreview = JSON.parse(next.entries[0]!.text);
+			expect(resultPreview.role).toBe("toolResult");
+			expect(resultPreview.toolCallId).toBe("call-large");
+			expect(resultPreview.toolName).toBe("write");
+			expect(resultPreview.body).toContain("[Transcript entry truncated]");
+			expect(request).toHaveBeenCalledTimes(1);
+		} finally {
+			await service.dispose();
+			request.mockRestore();
+			attachment.mockRestore();
+			reconcile.mockRestore();
+		}
+	});
+
 	test.each([
 		"pin",
 		"mismatch",
