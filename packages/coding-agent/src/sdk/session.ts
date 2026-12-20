@@ -4671,13 +4671,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					const inheritedLineage = options.inheritedContext?.context;
 					if (parentSurface === "hosted" && (!inheritedLineage || !options.inheritedContext?.installed))
 						throw new Error("Hosted child lineage is unavailable before parent enrollment.");
+					const inheritedToolNames = new Set(inheritedLineage?.tools ?? []);
 					const rootSessionId = inheritedLineage?.rootSessionId ?? parentSessionId;
 					const depth = inheritedLineage?.depth ?? 0;
 					const activeToolNames = hostedChildToolAllowlist(
 						session.getActiveToolNames(),
 						depth + 1,
 						Boolean(options.goalToolAllowedOps),
-					);
+					).filter(name => parentSurface !== "hosted" || inheritedToolNames.has(name));
 					const mcpToolEntries: Array<[string, string]> = [];
 					for (const name of activeToolNames) {
 						const tool = session.getToolByName(name);
@@ -6685,7 +6686,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const inheritedGate = options.inheritedContext;
 			inheritedGate.onInstall((context, runtimeAuth) => {
 				if (runtimeAuth) {
-					authStorage.allowInheritedRuntimeAuth(runtimeAuth.provider);
+					authStorage.allowInheritedRuntimeAuth(runtimeAuth.provider, runtimeAuth.kind);
 					if (runtimeAuth.kind === "api_key") {
 						authStorage.setRuntimeApiKey(runtimeAuth.provider, runtimeAuth.apiKey);
 					} else if (runtimeAuth.kind === "credential_selector") {

@@ -33,7 +33,7 @@ export default class Attach extends Command {
 			description: "Start in read-only live view mode (default; press c in the terminal to enable controls)",
 		}),
 		"agent-dir": Flags.string({
-			description: "Agent directory holding the child's SDK broker (default: the configured agent directory)",
+			description: "SDK broker/state directory (default: the configured agent directory).",
 		}),
 	};
 
@@ -55,7 +55,7 @@ export default class Attach extends Command {
 		}
 		const sessionId = selected || positional;
 		if (!sessionId) {
-			process.stderr.write("Usage: gjc attach <sessionId> [--read-only] [--agent-dir <dir>]\n");
+			process.stderr.write("Usage: gjc attach <sessionId> [--agent-dir <dir>] [--read-only]\n");
 			process.exitCode = 2;
 			return;
 		}

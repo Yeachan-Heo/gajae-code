@@ -186,8 +186,10 @@ Runtime API keys, credential selectors and preferred selectors are exported from
 the parent's auth storage into an AES-256-GCM sealed field in the signed inherited
 context (never request argv, environment, transcript, or logs); the child decrypts
 and applies them only after exact frame installation, and cannot borrow Broker-era
-ambient or runtime keys. Command-backed keys and injected auth still fail closed
-with an actionable refusal. Client-backed permission/fs/terminal capabilities are
+ambient or runtime keys. Command-backed stored API-key rows and injected auth
+still fail closed with an actionable refusal; a command-backed row is admitted
+only when a sealed inherited runtime API key takes precedence and is installed
+for that provider. Client-backed permission/fs/terminal capabilities are
 reported as `clientOnlyCapabilities` in the inherited context instead of being
 silently delegated to the child or bypassing the parent's permission mode. The
 inherited tool allowlist is immutable at execution, including nested tool
@@ -240,8 +242,10 @@ their existing lifecycle semantics are unchanged. This Broker-only operation
 adds no native host frame or public schema version.
 
 `RouterSubsessionParentAuthority` now supplies the concrete child capability to
-the service. Eligible top-level interactive CLI sessions with an SDK host and
-owned async job manager bind one internal service to the current session. Its
+the service. Eligible top-level interactive CLI, print/noninteractive and hosted
+ACP sessions, plus eligible hosted children while `subsession` remains in their
+inherited allowlist, bind one internal service to the current session when they
+have an SDK host and owned async job manager. Its
 observer Router starts lazily, admitting only child IDs confirmed on the same
 persistent parent connection. Internal `subsession.child`
 returns the owning connection's complete host pin; the Router matches generation,
@@ -274,21 +278,23 @@ in-memory parent cannot spawn a saved child without explicit consent; rejection
 happens before Broker enrollment or admission and explains transcript persistence
 and discoverability. Saved parents need no additional consent. CLI parsing accepts
 the invocation-only `--allow-persisted-children` consent switch for unsaved
-parents and this contract documents it explicitly. Environment, settings and
-spawn payloads cannot grant consent. Consent does not bypass Broker
-ownership, policy, context or capacity checks. Interactive CLI, print (`-p`) and
-hosted ACP parent sessions use exact runtime bootstrap provenance; an ACP parent
-outlives its editor connection, and print keeps stdout reserved for assistant
-output while diagnostics stay on stderr.
+parents; it remains hidden from help/catalogs and this contract documents it
+explicitly. Environment, settings and spawn payloads cannot grant consent.
+Consent does not bypass Broker ownership, policy, context or capacity checks.
+Print keeps its explicit consent gate for an unsaved `--no-session` parent;
+interactive CLI, print/noninteractive and hosted ACP parents use exact runtime
+bootstrap provenance; an ACP parent outlives its editor connection, and print
+keeps stdout reserved for assistant output while diagnostics stay on stderr.
 
-The discoverable `subsession` tool is available to eligible interactive CLI,
-print and hosted ACP parent sessions using the SDK WebSocket host and the CLI's
-own store and identity-registration extension. Hosted children cannot delegate
-through `subsession` or `task`. No service is offered through the notification
-adapter, to nested sessions, or outside the parent's tool selection. The signed
-root/depth budget (depth cap 2, shared four-child root capacity) therefore
-bounds top-level parent hosts only.
-The grant rechecks live credentials and policy at spawn. Before discovery, the
+The discoverable `subsession` tool is limited to eligible interactive CLI,
+print/noninteractive and hosted ACP parents using the SDK WebSocket host and
+trusted credential-store provenance, with persisted authentication or a sealed
+inherited runtime handoff. Hosted children may also delegate while `subsession`
+remains in their inherited allowlist and their children stay within the root
+depth budget; each descendant grant is intersected with the child's installed
+inherited `tools`, so a nested child cannot widen tools its parent denied. No
+service is offered through the notification adapter or outside the parent's
+tool selection. The grant rechecks live credentials and policy at spawn. Before discovery, the
 Broker copies `enableMcpAutoload` into the private launch binding. The native
 verifier requires a boolean, and the signed context must match the launch
 binding. A parent started with `--no-mcp` therefore keeps automatic MCP discovery
@@ -296,11 +302,10 @@ off in the child. The signed context also binds each active MCP tool name to its
 server implementation identity (canonical transport config plus endpoint or
 command identity); the child refuses to dispatch any MCP tool whose live
 connection does not match the parent-authorized identity. Hosted children cannot
-delegate through `subsession` or `task`, or bypass parent policy. Runtime-only
-keys and credential selectors travel only as the sealed inherited-context handoff; command-backed
-keys, custom tool registrations and unsupported authority overrides remain
-non-transferable. Client-only permission/fs/terminal capabilities are reported
-as unavailable to children.
+delegate through `task`. Runtime API keys, credential selectors and preferred
+selectors are transferred only through the sealed inherited-context handoff;
+custom tool registrations, client-only capabilities and unsupported authority
+overrides are not transferable.
 
 `spawn` takes a prompt and optional label. Keep the returned `handle` and
 `initialTurn` together. `prompt` returns a new turn; `steer` targets an exact
@@ -1527,7 +1532,9 @@ Status lists every catalog provider, including local servers that are not runnin
 
 Stores and completed sign-ins refresh that provider's models `online-if-uncached`.
 
-`auth.accounts.list({provider})` (Q50) returns the provider's stored accounts as `[{id, kind: "api_key" | "oauth", label, active}]`. The label is an email, an organization, `API key …last4`, plain `API key` for a key shorter than 12 characters, or `Signed-in account` when no safe name is stored, never a secret. `active: false` marks a row taken out of use.
+`auth.accounts.list({provider})` (Q50) returns the provider's stored accounts as `[{id, kind: "api_key" | "oauth", label, active}]`. The label is an email, an organization, `API key …last4`, plain `API key` for a key shorter than 12 characters, or `Signed-in account` when no safe name is stored, never a secret.
+
+`active: true` marks the enabled stored account requests for this session would try at the provider's current address. A disabled row, a row bound to another address, a shadowed row among several stored credentials, or every stored row beneath a runtime/config override is `active: false`. For a multi-address provider, a row is active if it is selected at any of its model destinations. This is a preview: it does not run key commands, refresh tokens, or fetch usage/ranking, so live selection can still differ. `auth.status` keeps `stored` as any enabled row in storage and `configured` as whether effective auth applies at the provider's single address.
 
 `auth.accounts.remove({provider, accountId})` (C85) deletes that one row from the local credential store and returns `{provider, accountId, removed: true, catalogRefreshed}`.
 

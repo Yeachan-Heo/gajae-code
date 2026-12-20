@@ -12,9 +12,10 @@ import { SelectorController } from "../src/modes/controllers/selector-controller
 import { SessionObserverRegistry } from "../src/modes/session-observer-registry";
 import { initTheme } from "../src/modes/theme/theme";
 import { deriveLifecycleDeadlines } from "../src/sdk/broker/lifecycle";
+import { PersistentParentBrokerConnection } from "../src/sdk/lifecycle/parent-connection";
 import { createLifecycleAgentSession } from "../src/sdk/lifecycle-session";
 import { readSessionMetadata } from "../src/sdk/session-readonly/metadata";
-import { bindSessionSubsessions } from "../src/sdk/subsession-bootstrap";
+import { bindSessionSubsessions, createSubsessionService } from "../src/sdk/subsession-bootstrap";
 import {
 	isSpawnRelationV1,
 	readSubsessionLinks,
@@ -708,6 +709,7 @@ describe("durable subsession graph and recovery", () => {
 				],
 				onSelect: onSelect,
 				onAttach: sessionId => copiedAttach.push(`gjc attach ${sessionId}`),
+				attachAgentDir: "/tmp/gjc agent",
 			},
 		);
 		selector.handleInput("\t");
@@ -716,11 +718,13 @@ describe("durable subsession graph and recovery", () => {
 		expect(rendered).toContain("worktree task-graph (task-graph)");
 		expect(rendered).toContain("deleted-child");
 		expect(rendered).toContain("(1/2)");
-		expect(rendered).toContain("Attach from another terminal: gjc attach worktree-child  a:copy command");
+		expect(rendered).toContain(
+			"Attach from another terminal: gjc attach worktree-child --agent-dir '/tmp/gjc agent'  a:copy command",
+		);
 		selector.handleInput("a");
 		expect(copiedAttach).toEqual(["gjc attach worktree-child"]);
 		expect(Bun.stripANSI(selector.render(120).join("\n"))).toContain(
-			"Copied attach command: gjc attach worktree-child",
+			"Copied attach command: gjc attach worktree-child --agent-dir '/tmp/gjc agent'",
 		);
 		selector.handleInput("\n");
 		expect(selected).toEqual(["worktree-child"]);
@@ -993,6 +997,134 @@ describe("durable subsession graph and recovery", () => {
 			];
 			expect(await resolveRetainedTranscriptLinks(parent.getEntries(), temp.path())).toEqual(expected);
 			expect(await service.loadRetainedChildren()).toEqual(expected);
+		} finally {
+			scoped.mockRestore();
+			inventory.mockRestore();
+			await service.dispose();
+		}
+	});
+
+	test("production subsession wiring forwards Broker relation recovery", async () => {
+		using temp = TempDir.createSync("@gjc-bootstrap-relations-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
+		);
+		const linkedFile = path.join(temp.path(), "broker-child.jsonl");
+		await Bun.write(linkedFile, sessionFile("broker-child", [messageRecord("m1", "broker history")]));
+		const brokerRelation = relation({ childSessionId: "broker-child", label: "Broker child" });
+		const connect = spyOn(PersistentParentBrokerConnection.prototype, "connect").mockResolvedValue();
+		const assertCurrent = spyOn(PersistentParentBrokerConnection.prototype, "assertCurrent").mockImplementation(
+			() => {},
+		);
+		const relations = spyOn(PersistentParentBrokerConnection.prototype, "relations").mockResolvedValue({
+			ok: true,
+			result: { relations: [{ relation: brokerRelation, closeState: "closed" }] },
+		});
+		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockResolvedValue([]);
+		const inventory = spyOn(SessionManager, "listAll").mockResolvedValue([
+			{ id: "broker-child", path: linkedFile } as never,
+		]);
+		const service = createSubsessionService(
+			{
+				agentDir: temp.path(),
+				cwd: temp.path(),
+				sessionManager: parent,
+				allowPersistedChildren: true,
+				grant: { revoke: () => {} } as never,
+				jobs: { manager: {} as never, ownerId: "bootstrap-relations" },
+			},
+			() => ({ start: async () => {}, stop: async () => {} }) as never,
+		);
+		try {
+			expect(await service.loadRetainedChildren()).toEqual([
+				{
+					sessionId: "broker-child",
+					label: "Broker child",
+					cwd: "/workspace/broker-child",
+					hostState: "closed",
+					relation: brokerRelation,
+					sessionFile: linkedFile,
+				},
+			]);
+			expect(relations).toHaveBeenCalledTimes(1);
+			expect(readSubsessionLinks(parent.getEntries()).map(link => link.childSessionId)).toEqual(["broker-child"]);
+		} finally {
+			connect.mockRestore();
+			assertCurrent.mockRestore();
+			relations.mockRestore();
+			scoped.mockRestore();
+			inventory.mockRestore();
+			await service.dispose();
+		}
+	});
+
+	test("disambiguates duplicate session ids by relation workspace/provenance and marks remaining ambiguity unavailable", async () => {
+		using temp = TempDir.createSync("@gjc-duplicate-transcripts-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
+		);
+		const duplicate = relation({
+			childSessionId: "duplicate-child",
+			label: "Duplicate child",
+			workspace: {
+				cwd: "/workspace/duplicate-child",
+				worktreeRoot: "/workspace/duplicate-child",
+				worktree: { path: "/workspace/duplicate-child", name: "dup", branch: "dup" },
+			},
+		});
+		parent.appendCustomEntry(SUBSESSION_LINK_CUSTOM_TYPE, duplicate);
+		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockResolvedValue([]);
+		const wrongWorkspace = path.join(temp.path(), "wrong-workspace.jsonl");
+		const matchingWorkspace = path.join(temp.path(), "matching-workspace.jsonl");
+		const matchingProvenance = path.join(temp.path(), "matching-provenance.jsonl");
+		const copiedAmbiguous = path.join(temp.path(), "copied-ambiguous.jsonl");
+		const inventory = spyOn(SessionManager, "listAll");
+		const service = new SubsessionService(
+			{ spawn: async () => childFor("unused") },
+			{
+				connect: async () => {},
+				assertCurrent: () => {},
+				close: async () => {},
+				relations: async () => {
+					throw new Error("broker unavailable");
+				},
+			},
+			{ sessionManager: parent, agentDir: temp.path() },
+		);
+		try {
+			inventory.mockResolvedValue([
+				{ id: "duplicate-child", path: wrongWorkspace, cwd: "/workspace/other" } as never,
+				{ id: "duplicate-child", path: matchingWorkspace, cwd: "/workspace/duplicate-child" } as never,
+			]);
+			expect((await resolveRetainedTranscriptLinks(parent.getEntries(), temp.path()))[0]).toMatchObject({
+				hostState: "offline",
+				sessionFile: matchingWorkspace,
+			});
+			inventory.mockResolvedValue([
+				{ id: "duplicate-child", path: wrongWorkspace, cwd: "/workspace/other" } as never,
+				{
+					id: "duplicate-child",
+					path: matchingProvenance,
+					cwd: "/workspace/other",
+					spawnProvenance: duplicate,
+				} as never,
+			]);
+			expect((await service.loadRetainedChildren())[0]).toMatchObject({
+				hostState: "offline",
+				sessionFile: matchingProvenance,
+			});
+			inventory.mockResolvedValue([
+				{ id: "duplicate-child", path: matchingWorkspace, cwd: "/workspace/duplicate-child" } as never,
+				{ id: "duplicate-child", path: copiedAmbiguous, cwd: "/workspace/duplicate-child" } as never,
+			]);
+			const resolved = await resolveRetainedTranscriptLinks(parent.getEntries(), temp.path());
+			expect(resolved[0]?.hostState).toBe("unavailable");
+			expect(resolved[0]?.sessionFile).toBeUndefined();
+			const retained = await service.loadRetainedChildren();
+			expect(retained[0]?.hostState).toBe("unavailable");
+			expect(retained[0]?.sessionFile).toBeUndefined();
 		} finally {
 			scoped.mockRestore();
 			inventory.mockRestore();

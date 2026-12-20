@@ -157,6 +157,7 @@ import {
 } from "../../tools/implementations";
 import { copyToClipboard } from "../../utils/clipboard";
 import { setSessionTerminalTitle } from "../../utils/title-generator";
+import { formatAttachCommand } from "../attach-command";
 import { AgentDashboard } from "../components/agent-dashboard";
 import { AssistantMessageComponent } from "../components/assistant-message";
 import {
@@ -2471,9 +2472,10 @@ export class SelectorController {
 					},
 					onAttach: sessionId => {
 						if (!isCanonicalSessionId(sessionId)) return;
-						this.clipboard(`gjc attach ${sessionId}`);
+						this.clipboard(formatAttachCommand(sessionId, this.ctx.session.getSessionAgentDir()));
 						this.ctx.ui.requestRender();
 					},
+					attachAgentDir: this.ctx.session.getSessionAgentDir(),
 				},
 			);
 			return { component: selector, focus: selector };
@@ -3514,6 +3516,7 @@ export class SelectorController {
 			hosted,
 			service,
 			requestRender: () => this.ctx.ui.requestRender(),
+			attachAgentDir: this.ctx.session.getSessionAgentDir(),
 			copyToClipboard: this.clipboard,
 			intervene: async (id, text) => {
 				if (this.ctx.session !== parent || parent.isDisposed) throw new Error("Parent session unavailable.");

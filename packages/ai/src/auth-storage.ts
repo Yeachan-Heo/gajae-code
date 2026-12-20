@@ -1797,6 +1797,7 @@ export class AuthStorage {
 	#persistedCredentialsRequired = false;
 	#persistedCredentialProvider: string | undefined;
 	#inheritedRuntimeAuthProviders = new Set<string>();
+	#inheritedRuntimeApiKeyProviders = new Set<string>();
 	#configOverrides: Map<string, string> = new Map();
 	/** Effective config override registrations, including owner-scoped model registries. */
 	#configOverrideRegistrations: Map<string, Map<object, ConfigApiKeyRegistration>> = new Map();
@@ -2740,14 +2741,20 @@ export class AuthStorage {
 	}
 
 	/** Permit credentials explicitly installed by a sealed inherited-context handoff. */
-	allowInheritedRuntimeAuth(provider: string): void {
-		this.#inheritedRuntimeAuthProviders.add(resolveOAuthStorageProvider(provider));
+	allowInheritedRuntimeAuth(
+		provider: string,
+		kind: "api_key" | "credential_selector" | "preferred_credential_selector",
+	): void {
+		const canonical = resolveOAuthStorageProvider(provider);
+		this.#inheritedRuntimeAuthProviders.add(canonical);
+		if (kind === "api_key") this.#inheritedRuntimeApiKeyProviders.add(canonical);
 	}
 
 	assertPersistedCredentialContext(provider: string, sessionId?: string, owner?: object): void {
 		provider = resolveOAuthStorageProvider(provider);
 		const inheritedRuntimeAllowed = this.#inheritedRuntimeAuthProviders.has(provider);
 		const runtimeKey = this.hasRuntimeApiKey(provider);
+		const inheritedRuntimeApiKey = runtimeKey && this.#inheritedRuntimeApiKeyProviders.has(provider);
 		const effectiveSelector = this.hasEffectiveCredentialSelector(provider, sessionId);
 		const preferredSelector = this.hasRuntimePreferredCredentialSelector(provider);
 		const credentials = this.#getCredentialsForProvider(provider);
@@ -2756,7 +2763,8 @@ export class AuthStorage {
 			(this.#persistedCredentialProvider !== undefined && this.#persistedCredentialProvider !== provider) ||
 			(!inheritedRuntimeAllowed && hasRuntimeAuthority) ||
 			this.#hasConfigOverride(provider, owner) ||
-			credentials.some(credential => credential.type === "api_key" && isStoredApiKeyReference(credential.key)) ||
+			(!inheritedRuntimeApiKey &&
+				credentials.some(credential => credential.type === "api_key" && isStoredApiKeyReference(credential.key))) ||
 			(!inheritedRuntimeAllowed && credentials.length === 0) ||
 			(inheritedRuntimeAllowed && !hasRuntimeAuthority && credentials.length === 0)
 		)
@@ -2934,6 +2942,71 @@ export class AuthStorage {
 		if (!candidate) return undefined;
 		const usable = this.#storedApiKeyUsability(storageProvider, candidate.credential.key);
 		return candidate.credential.key.startsWith("!") && usable !== true ? undefined : candidate.id;
+	}
+
+	/** Preview dispatch without running commands, refreshing tokens, or fetching usage for ranking. */
+	getProspectiveCredentialRowId(
+		provider: string,
+		sessionId: string,
+		options: Pick<AuthApiKeyOptions, "owner" | "baseUrl"> = {},
+	): number | undefined {
+		provider = resolveOAuthStorageProvider(provider);
+		if (!sessionId || this.hasRuntimeApiKey(provider) || this.hasSessionCredentialUnavailable(provider, sessionId))
+			return undefined;
+		const config = this.#configOverrideRegistration(provider, options.owner);
+		if (config?.apiKey && !config.envSourced) return undefined;
+		let selected: IndexedStoredCredential | undefined;
+		try {
+			selected = this.#resolveSelectedStoredCredential(provider, options, sessionId);
+		} catch {
+			return undefined;
+		}
+		const matches = (credential: AuthCredential) => credentialMatchesOrigin(credential, options.baseUrl);
+		if (selected && (selected.credential.type === "api_key" || !config?.apiKey)) {
+			if (!matches(selected.credential)) return undefined;
+			return selected.credential.type === "oauth" || this.#storedApiKeyUsability(provider, selected.credential.key)
+				? selected.id
+				: undefined;
+		}
+
+		const sticky = this.#getSessionCredential(provider, sessionId);
+		const oauth = config?.apiKey
+			? []
+			: this.#getStoredCredentials(provider)
+					.filter(entry => entry.credential.type === "oauth")
+					.map((entry, index) => ({ id: entry.id, index, credential: entry.credential }))
+					.filter(entry => matches(entry.credential));
+		const providerKey = this.#getProviderTypeKey(provider, "oauth");
+		const available = (entry: { index: number }) => !this.#isCredentialBlocked(providerKey, entry.index);
+		if (sticky?.type === "oauth" && oauth.length) {
+			const current = oauth.find(entry => entry.index === sticky.index && available(entry));
+			if (current) return current.id;
+		} else {
+			const skipped = new Set<number>();
+			for (;;) {
+				const key = this.#selectApiKeyCredential(provider, sessionId, skipped);
+				if (!key) break;
+				if (matches(key.credential))
+					return this.#storedApiKeyUsability(provider, key.credential.key) ? key.id : undefined;
+				skipped.add(key.index);
+			}
+		}
+		if (!oauth.length) return undefined;
+		if (this.#getPreferredCredentialSelector(provider)) {
+			const preferred = this.getPreferredOAuthCredentialRowId(provider);
+			if (oauth.some(entry => entry.id === preferred && available(entry))) return preferred;
+		} else {
+			const preferences = this.#configuredCredentialPreferences.get(provider);
+			if (preferences && this.#duplicateConfiguredPreferenceRow(provider, preferences) === undefined) {
+				// As in dispatch with unknown usage, a cap alone does not disqualify a row.
+				for (const { selector } of preferences) {
+					const id = this.#findPreferredCredential(provider, selector)?.id;
+					if (oauth.some(entry => entry.id === id && available(entry))) return id;
+				}
+			}
+		}
+		const ordered = this.#getCredentialOrder(providerKey, sessionId, oauth.length).map(index => oauth[index]);
+		return (ordered.find(available) ?? ordered[0]).id;
 	}
 
 	/** Cached usability of a stored API key; never resolves command-backed values. */

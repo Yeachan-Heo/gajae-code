@@ -1,6 +1,6 @@
-import { type Component, type KeyId, matchesKey, ProcessTerminal, TUI } from "@gajae-code/tui";
+import { type Component, type KeyId, matchesKey, ProcessTerminal, type Terminal, TUI } from "@gajae-code/tui";
 import { sanitizeDisplayLine } from "@gajae-code/utils";
-import { type AttachedSession, describeAttachedError } from "../sdk/attached-session";
+import { type AttachedSession, AttachedSessionError, describeAttachedError } from "../sdk/attached-session";
 import { AttachPendingComponent } from "./attach-pending";
 import { SessionHub } from "./components/session-hub";
 import { SessionObserverOverlayComponent } from "./components/session-observer-overlay";
@@ -131,6 +131,11 @@ export class AttachTerminalComponent implements Component {
 			`${theme.fg(stateColor, `Connection: [${connectionLabel(state)}]`)} · ${theme.fg("muted", `p:pending(${pending})`)}`,
 			theme.fg(this.#attached.controlMode ? "success" : "warning", `Mode: ${mode} · c:toggle  x:cancel  X:close`),
 		];
+		if (state === "connecting") {
+			lines.push(
+				theme.fg("warning", "Session host not ready; retrying until it becomes available. Esc/Ctrl+C detaches."),
+			);
+		}
 		if (this.#attached.historyGap) {
 			lines.push(theme.fg("warning", "History gap: earlier transcript or live events unavailable."));
 		}
@@ -271,13 +276,21 @@ export class AttachTerminalComponent implements Component {
 	}
 }
 
-export async function runAttachedSessionTerminal(attached: AttachedSession): Promise<void> {
-	const ui = new TUI(new ProcessTerminal(), false, { enableMouse: false });
+export async function runAttachedSessionTerminal(
+	attached: AttachedSession,
+	options: { terminal?: Terminal } = {},
+): Promise<void> {
+	const ui = new TUI(options.terminal ?? new ProcessTerminal(), false, { enableMouse: false });
 	const detached = Promise.withResolvers<void>();
 	let component: AttachTerminalComponent | undefined;
 	let uiStarted = false;
 	try {
-		await attached.start();
+		try {
+			await attached.start();
+		} catch (error) {
+			if (!(error instanceof AttachedSessionError && error.code === "timeout")) throw error;
+			// The router keeps retrying in the background; keep the terminal open in its connecting state.
+		}
 		component = new AttachTerminalComponent(
 			attached,
 			() => detached.resolve(),

@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { getAgentDir } from "@gajae-code/utils";
 import { getExtraHelpText } from "../src/cli/fast-help";
+import { getPublicCommand } from "../src/cli/public-command-registry";
 import { commands, routeRootArgv } from "../src/cli-main";
 import { resolveAttachAgentDir } from "../src/commands/attach";
 
@@ -112,6 +113,7 @@ describe("CLI command registry", () => {
 			| undefined;
 		expect(cmd?.description ?? "").toMatch(/attach to a running gjc child session/i);
 		expect(cmd?.flags?.["agent-dir"]).toBeDefined();
+		expect(getPublicCommand(["attach"])?.flags["agent-dir"]).toBeDefined();
 		expect(typeof cmd?.prototype?.run).toBe("function");
 		expect(getExtraHelpText()).toContain("attach <sessionId>");
 	});

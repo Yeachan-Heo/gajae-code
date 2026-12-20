@@ -597,7 +597,7 @@ export const PUBLIC_COMMANDS: readonly PublicCommandDescriptor[] = [
 			),
 			"agent-dir": agentDir,
 		},
-		syntax: "<sessionId> [--read-only] [--agent-dir <dir>]",
+		syntax: "<sessionId> [--agent-dir <dir>] [--read-only]",
 		example: "gjc attach ses_abc123",
 	}),
 ];

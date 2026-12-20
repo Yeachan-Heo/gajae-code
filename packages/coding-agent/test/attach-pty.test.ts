@@ -195,22 +195,34 @@ describe.skipIf(!enabled)("gjc attach two-PTY integration", () => {
 		const env = attachEnv(root, agentDir);
 		const cli = path.resolve(import.meta.dirname, "../src/cli.ts");
 		const packageDir = path.resolve(import.meta.dirname, "..");
-		const spawnAttach = (cols: number, rows: number) =>
-			new PtyProcess(cols, rows, [process.execPath, cli, "attach", host.sessionId], {
-				cwd: packageDir,
-				env,
-			});
+		const spawnAttach = (
+			cols: number,
+			rows: number,
+			options: { agentDir?: string; env?: Record<string, string> } = {},
+		) =>
+			new PtyProcess(
+				cols,
+				rows,
+				[
+					process.execPath,
+					cli,
+					"attach",
+					host.sessionId,
+					...(options.agentDir ? ["--agent-dir", options.agentDir] : []),
+				],
+				{ cwd: packageDir, env: options.env ?? env },
+			);
 		cleanups.push(async () => {
 			await host.stop().catch(() => {});
 			if (priorOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
 			else process.env.OPENAI_API_KEY = priorOpenAiKey;
 			fs.rmSync(root, { recursive: true, force: true });
 		});
-		return { root, host, provider, spawnAttach, env, packageDir, cli };
+		return { root, host, provider, spawnAttach, env, packageDir, cli, agentDir };
 	}
 
 	test("two simultaneous terminals view one child; scrolling, resize, Ctrl+S draft preservation, detach, and continued prompt on the other terminal", async () => {
-		const { root, host, provider, spawnAttach, env, packageDir, cli } = await setup();
+		const { root, host, provider, spawnAttach, env, packageDir, cli, agentDir } = await setup();
 		const priorHomeOverride = SessionOwnershipTestHooks.homeOverride;
 		SessionOwnershipTestHooks.homeOverride = env.HOME ?? root;
 		const claimResult = await claimSessionOwner(host.sessionId, { surface: "terminal" });
@@ -226,7 +238,16 @@ describe.skipIf(!enabled)("gjc attach two-PTY integration", () => {
 		expect(ownersBefore.length).toBeGreaterThan(0);
 		expect(ownersBefore[0]?.holder?.pid).toBe(process.pid);
 		const first = spawnAttach(120, 36);
-		const second = spawnAttach(120, 36);
+		const callerDefaultAgentDir = path.join(root, "caller-default", "agent");
+		const callerDefaultEnv = {
+			...env,
+			GJC_AGENT_DIR: callerDefaultAgentDir,
+			GJC_CODING_AGENT_DIR: callerDefaultAgentDir,
+			PI_CODING_AGENT_DIR: callerDefaultAgentDir,
+		};
+		// The second caller's default agent directory differs from the hosted broker;
+		// --agent-dir must target the explicit broker directory.
+		const second = spawnAttach(120, 36, { agentDir, env: callerDefaultEnv });
 		cleanups.push(() => first.close());
 		cleanups.push(() => second.close());
 

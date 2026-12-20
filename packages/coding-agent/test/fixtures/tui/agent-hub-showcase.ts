@@ -600,7 +600,16 @@ class AttachShowcaseTransport implements AttachedSessionTransport {
 			this.permissions = [
 				{
 					id: "perm-1",
-					toolCall: { name: "bash", arguments: { command: "ls" } },
+					toolCall: {
+						toolCallId: "tool-1",
+						toolName: "bash",
+						title: "echo hi",
+						kind: "execute",
+						status: "pending",
+						rawInput: { command: "echo hi" },
+						content: [{ type: "content", content: { type: "text", text: "$ echo hi" } }],
+						locations: [{ path: "/tmp/review-child" }],
+					},
 					options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }],
 					expiresAt: "2099-01-01T00:00:00.000Z",
 				},

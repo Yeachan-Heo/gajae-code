@@ -6,6 +6,7 @@ import {
 	type AttachedPermissionInteraction,
 	type AttachedSession,
 	attachedGateValueForFreeText,
+	attachedPermissionActionDetails,
 	describeAttachedError,
 } from "../sdk/attached-session";
 import { DynamicBorder } from "./components/dynamic-border";
@@ -33,18 +34,13 @@ function isRecordValue(value: unknown): value is Record<string, unknown> {
 function interactionTitle(interaction: AttachedInteraction): string {
 	if (interaction.kind === "ask") return interaction.question || "(question)";
 	if (interaction.kind === "permission") {
-		const toolName =
-			typeof interaction.toolCall.name === "string"
-				? interaction.toolCall.name
-				: typeof interaction.toolCall.toolName === "string"
-					? interaction.toolCall.toolName
-					: typeof interaction.toolCall.kind === "string"
-						? interaction.toolCall.kind
-						: "tool";
-		return `${toolName} permission`;
+		const details = attachedPermissionActionDetails(interaction);
+		return details.title ?? `${details.toolName} permission`;
 	}
 	return interaction.title;
 }
+
+const PERMISSION_PREVIEW_LINES = 5;
 
 export class AttachPendingComponent {
 	#session: AttachedSession;
@@ -59,6 +55,10 @@ export class AttachPendingComponent {
 	#notice = "";
 	#multiSelections = new Map<string, Set<string>>();
 	#commentGate?: { key: string; value: unknown; label: string };
+	#detailsOpen = false;
+	#detailScroll = 0;
+	#detailMaxScroll = 0;
+	#detailPageSize = 5;
 	#unsubscribe?: () => void;
 
 	constructor(session: AttachedSession, onClose: () => void, requestRender: () => void) {
@@ -97,6 +97,8 @@ export class AttachPendingComponent {
 			this.#notice = "";
 			this.#commentGate = undefined;
 			this.#multiSelections.clear();
+			this.#detailsOpen = false;
+			this.#detailScroll = 0;
 			this.#requestRender();
 			return;
 		}
@@ -111,6 +113,16 @@ export class AttachPendingComponent {
 			this.#inputActive = false;
 			this.#choiceIndex = 0;
 			this.#commentGate = undefined;
+			this.#detailsOpen = false;
+			this.#detailScroll = 0;
+		}
+		const selected = this.#selected();
+		if (
+			this.#detailsOpen &&
+			(selected?.kind !== "permission" || !attachedPermissionActionDetails(selected).available)
+		) {
+			this.#detailsOpen = false;
+			this.#detailScroll = 0;
 		}
 		this.#requestRender();
 	}
@@ -130,6 +142,11 @@ export class AttachPendingComponent {
 	#enterAnswer(interaction: AttachedInteraction): void {
 		if (!this.#session.controlMode) {
 			this.#notice = "Read-only attach · press c to enable controls.";
+			this.#requestRender();
+			return;
+		}
+		if (interaction.kind === "permission" && !attachedPermissionActionDetails(interaction).available) {
+			this.#notice = "Permission action details unavailable; approval is disabled.";
 			this.#requestRender();
 			return;
 		}
@@ -154,6 +171,37 @@ export class AttachPendingComponent {
 		const interaction = this.#selected();
 		if (!interaction) {
 			if (matchesKey(data, "escape")) this.#onClose();
+			return;
+		}
+		if (this.#detailsOpen) {
+			if (matchesKey(data, "escape") || data === "d") {
+				this.#detailsOpen = false;
+				this.#detailScroll = 0;
+				this.#requestRender();
+			} else if (data === "j" || matchesKey(data, "down")) {
+				this.#detailScroll = Math.min(this.#detailMaxScroll, this.#detailScroll + 1);
+				this.#requestRender();
+			} else if (data === "k" || matchesKey(data, "up")) {
+				this.#detailScroll = Math.max(0, this.#detailScroll - 1);
+				this.#requestRender();
+			} else if (matchesKey(data, "pageDown")) {
+				this.#detailScroll = Math.min(this.#detailMaxScroll, this.#detailScroll + this.#detailPageSize);
+				this.#requestRender();
+			} else if (matchesKey(data, "pageUp")) {
+				this.#detailScroll = Math.max(0, this.#detailScroll - this.#detailPageSize);
+				this.#requestRender();
+			}
+			return;
+		}
+		if (data === "d" && interaction.kind === "permission" && !this.#inputActive) {
+			if (!attachedPermissionActionDetails(interaction).available) {
+				this.#notice = "Permission action details unavailable; approval is disabled.";
+			} else {
+				this.#detailsOpen = true;
+				this.#detailScroll = 0;
+				this.#notice = "";
+			}
+			this.#requestRender();
 			return;
 		}
 		if (this.#answering) {
@@ -293,6 +341,11 @@ export class AttachPendingComponent {
 			return;
 		}
 		if (interaction.kind === "permission") {
+			if (!attachedPermissionActionDetails(interaction).available) {
+				this.#notice = "Permission action details unavailable; approval is disabled.";
+				this.#requestRender();
+				return;
+			}
 			const option = interaction.options[this.#choiceIndex];
 			if (!option) return;
 			await this.#runSubmit(async () => {
@@ -431,20 +484,38 @@ export class AttachPendingComponent {
 		];
 		const footer: string[] = [];
 		if (this.#notice) footer.push(line(theme.fg("warning", ` ${clean(this.#notice)}`)));
+		const selectedPermission = selected?.kind === "permission" && attachedPermissionActionDetails(selected).available;
+		const detailMode = this.#detailsOpen && selected?.kind === "permission" && selectedPermission;
 		const multiGateAnswering = this.#answering && !this.#inputActive && selected?.kind === "gate" && selected.multi;
-		const hint = this.#answering
-			? this.#inputActive
-				? "Enter:submit  Esc:back to list"
-				: multiGateAnswering
-					? "j/k:move  Space:toggle  Enter:submit  Esc:back to list"
-					: "j/k:choose  Enter:submit  Esc:back to list"
-			: `j/k:select  Enter:answer  Esc:back${pending.length > 0 ? "  p:back" : ""}`;
+		const detailHint = !detailMode && selectedPermission && !this.#inputActive ? "  d:details" : "";
+		const hint = detailMode
+			? "j/k:scroll  PgUp/PgDn:page  d/Esc:back to list"
+			: this.#answering
+				? this.#inputActive
+					? "Enter:submit  Esc:back to list"
+					: multiGateAnswering
+						? "j/k:move  Space:toggle  Enter:submit  Esc:back to list"
+						: `j/k:choose  Enter:submit${detailHint}  Esc:back to list`
+				: `j/k:select  Enter:answer${detailHint}  Esc:back${pending.length > 0 ? "  p:back" : ""}`;
+		const hintLineIndex = footer.length;
 		footer.push(line(theme.fg("dim", ` ${hint}`)));
 		footer.push(...new DynamicBorder().render(width).map(border => line(border)));
 
 		const bodyHeight = Math.max(1, height - lines.length - footer.length);
 		const body: string[] = [];
-		if (pending.length === 0) {
+		let scrollRange = "";
+		if (detailMode && selected?.kind === "permission") {
+			const detailLines = this.#permissionDetailLines(selected, width);
+			this.#detailMaxScroll = Math.max(0, detailLines.length - bodyHeight);
+			this.#detailPageSize = Math.max(1, bodyHeight - 1);
+			this.#detailScroll = Math.max(0, Math.min(this.#detailScroll, this.#detailMaxScroll));
+			body.push(...detailLines.slice(this.#detailScroll, this.#detailScroll + bodyHeight));
+			if (detailLines.length > bodyHeight) {
+				const first = this.#detailScroll + 1;
+				const last = Math.min(detailLines.length, this.#detailScroll + bodyHeight);
+				scrollRange = `  ${first}-${last}/${detailLines.length}`;
+			}
+		} else if (pending.length === 0) {
 			body.push(truncateToWidth(theme.fg("dim", " No pending questions, permissions, or workflow gates."), width));
 		} else {
 			for (let index = 0; index < pending.length; index += 1) {
@@ -458,9 +529,34 @@ export class AttachPendingComponent {
 				body.push(...this.#renderDetails(interaction, width));
 			}
 		}
+		if (scrollRange) footer[hintLineIndex] = line(theme.fg("dim", ` ${hint}${scrollRange}`));
 		const visibleBody = body.slice(0, bodyHeight);
 		while (visibleBody.length < bodyHeight) visibleBody.push("");
 		return [...lines, ...visibleBody.map(entry => truncateToWidth(entry, width)), ...footer].slice(0, height);
+	}
+
+	#permissionDetailLines(permission: AttachedPermissionInteraction, width: number): string[] {
+		const details = attachedPermissionActionDetails(permission);
+		const indent = "     ";
+		const lines: string[] = [];
+		const pushWrapped = (text: string, style?: (text: string) => string, prefix = indent) => {
+			for (const entry of wrap(text, Math.max(1, width - prefix.length))) {
+				lines.push(`${prefix}${style ? style(entry) : entry}`);
+			}
+		};
+		if (!details.available) {
+			pushWrapped("Action details unavailable; approval is disabled.", value => theme.fg("warning", value));
+			return lines;
+		}
+		pushWrapped(`Tool: ${details.toolName}`, value => theme.fg("muted", value));
+		if (details.title) pushWrapped(`Requested action: ${details.title}`, value => theme.fg("text", value));
+		if (details.inputLines.length > 0) {
+			pushWrapped("Input:", value => theme.fg("muted", value));
+			for (const inputLine of details.inputLines) {
+				pushWrapped(inputLine, value => theme.fg("text", value), `${indent}  `);
+			}
+		}
+		return lines;
 	}
 
 	#renderDetails(interaction: AttachedInteraction, width: number): string[] {
@@ -501,13 +597,19 @@ export class AttachPendingComponent {
 			}
 		} else if (interaction.kind === "permission") {
 			const permission = interaction as AttachedPermissionInteraction;
-			const toolText =
-				typeof permission.toolCall.name === "string"
-					? permission.toolCall.name
-					: typeof permission.toolCall.kind === "string"
-						? permission.toolCall.kind
-						: "tool request";
-			pushWrapped(clean(toolText), value => theme.fg("muted", value));
+			const details = attachedPermissionActionDetails(permission);
+			const detailLines = this.#permissionDetailLines(permission, width);
+			const preview = detailLines.slice(0, PERMISSION_PREVIEW_LINES);
+			lines.push(...preview);
+			if (detailLines.length > preview.length) {
+				lines.push(
+					truncateToWidth(
+						theme.fg("dim", `${indent}… ${detailLines.length - preview.length} more lines · d:full details`),
+						width,
+					),
+				);
+			}
+			if (!details.available) return lines;
 			for (let index = 0; index < permission.options.length; index += 1) {
 				const option = permission.options[index]!;
 				const cursor = this.#answering && index === this.#choiceIndex ? ">" : " ";
