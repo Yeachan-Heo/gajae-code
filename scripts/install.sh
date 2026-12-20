@@ -678,6 +678,7 @@ verify_installed_binary() {
 install_dev() {
     echo "Building and installing GJC from the current checkout..."
     cd "$DEV_REPO_ROOT" || die "--dev could not enter the GJC checkout at ${DEV_REPO_ROOT}."
+    bun install || die "--dev dependency install failed."
     bun run build || die "--dev build failed."
     bun run install:dev:bin || die "--dev install failed."
     echo ""
