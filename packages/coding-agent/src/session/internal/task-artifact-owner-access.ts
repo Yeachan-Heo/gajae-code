@@ -3,6 +3,7 @@ import * as path from "node:path";
 import type { NativeDirectoryTreeSnapshot } from "@gajae-code/natives";
 import {
 	canonicalDeviceId,
+	canonicalPersistedDeviceId,
 	captureManagedDirectoryIdentity,
 	type DirectoryIdentityResolver,
 	windowsVolumeGuidFromCanonicalPath,
@@ -160,6 +161,19 @@ function observeOwnerVolumeIdentity(
 	return { dev: ownerIdentity.dev, ino: ownerIdentity.ino, volumeGuid: ownerIdentity.volumeGuid };
 }
 
+/**
+ * A persisted owner device string matches the live serial when it is either the canonical encoding or
+ * the legacy sign-extended Windows encoding of that same serial. A genuine serial change never matches.
+ */
+export function persistedOwnerDeviceMatchesSerial(
+	capturedDev: string,
+	persistedDev: string,
+	platform: NodeJS.Platform,
+): boolean {
+	if (persistedDev === capturedDev) return true;
+	return canonicalPersistedDeviceId(BigInt(persistedDev), platform) === BigInt(capturedDev);
+}
+
 function rebindOwnerLocator(
 	context: TaskArtifactOwnerStorageContext,
 	rootStore: ManagedSessionDescendantStore,
@@ -169,7 +183,37 @@ function rebindOwnerLocator(
 	const captured = rootStore.captureDirectoryIdentity(ownerRelativePath(locator.ownerId));
 	if (captured.ino !== locator.directoryIno) throw new Error("task_artifact_owner_identity_mismatch");
 	if (captured.dev === locator.directoryDev) return locator;
+	const platform = ownerPlatform();
 	const manifest = readOwnerManifestUnchecked(rootStore, locator.ownerId);
+	// A legacy writer persisted a sign-extended Windows i32 serial as a canonical u64. When that
+	// persisted value decodes to the current serial, the volume did not change: canonicalize the
+	// encoding instead of demanding volume-GUID provenance that the legacy manifest never stored.
+	if (persistedOwnerDeviceMatchesSerial(captured.dev, locator.directoryDev, platform)) {
+		if (
+			manifest.ownerId !== locator.ownerId ||
+			manifest.directoryIno !== locator.directoryIno ||
+			!persistedOwnerDeviceMatchesSerial(captured.dev, manifest.directoryDev, platform)
+		)
+			throw new Error("task_artifact_owner_manifest_mismatch");
+		const canonical: TaskArtifactOwnerLocator = { ...locator, directoryDev: captured.dev };
+		if (manifest.directoryDev !== canonical.directoryDev) {
+			const bytes = Buffer.from(
+				`${JSON.stringify({
+					...canonical,
+					sessionId: manifest.sessionId,
+					...(manifest.directoryVolumeGuid === undefined
+						? {}
+						: { directoryVolumeGuid: manifest.directoryVolumeGuid }),
+				})}\n`,
+				"utf8",
+			);
+			rootStore.replaceSync(manifestRelativePath(locator.ownerId), bytes);
+		}
+		const normalized = readOwnerManifest(rootStore, canonical);
+		if (normalized.sessionId !== manifest.sessionId) throw new Error("task_artifact_owner_manifest_mismatch");
+		return canonical;
+	}
+
 	if (
 		manifest.ownerId !== locator.ownerId ||
 		manifest.directoryIno !== locator.directoryIno ||

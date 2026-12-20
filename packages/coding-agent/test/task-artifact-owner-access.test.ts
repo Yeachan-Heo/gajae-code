@@ -15,6 +15,7 @@ import {
 	newSessionRootStore,
 	openOwnerStore,
 	openOwnerStoreWithLocator,
+	persistedOwnerDeviceMatchesSerial,
 	TaskArtifactOwnerAccessTestHooks,
 } from "../src/session/internal/task-artifact-owner-access";
 import { SessionManager } from "../src/session/session-manager";
@@ -242,6 +243,23 @@ describe("generic artifact continuation without owner publication", () => {
 			allocation.mockRestore();
 			await session.close();
 		}
+	});
+});
+
+describe("task artifact owner device identity encodings", () => {
+	const liveSerial = "4294967295";
+	const legacySignExtended = "18446744073709551615";
+
+	it("accepts a persisted owner device that only differs by the legacy Windows encoding", () => {
+		expect(persistedOwnerDeviceMatchesSerial(liveSerial, legacySignExtended, "win32")).toBe(true);
+		expect(persistedOwnerDeviceMatchesSerial(liveSerial, liveSerial, "win32")).toBe(true);
+	});
+
+	it("rejects a persisted owner device for a genuinely changed serial", () => {
+		expect(persistedOwnerDeviceMatchesSerial(liveSerial, "4294967294", "win32")).toBe(false);
+		expect(persistedOwnerDeviceMatchesSerial(liveSerial, "0", "win32")).toBe(false);
+		// The legacy sign-extended encoding is a Windows representation; POSIX compares canonically.
+		expect(persistedOwnerDeviceMatchesSerial(liveSerial, legacySignExtended, "linux")).toBe(false);
 	});
 });
 
