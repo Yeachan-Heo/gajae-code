@@ -33,7 +33,6 @@ export type {
 	SessionAgentModelRole,
 	TrackedSendUserMessageOptions,
 } from "../session/agent-session";
-export { getSessionMessageEntryId } from "../session/session-manager";
 // Continue here (design §12, §13 L1): take over a session a broker-launched host holds, between turns.
 export {
 	type ResolvedSessionOwnership,
@@ -49,6 +48,7 @@ export {
 	type SessionHandoverTarget,
 	type SessionHandoverWaitOptions,
 } from "../session/session-handover";
+export { getSessionMessageEntryId } from "../session/session-manager";
 // Session ownership (design §2.6, §3.3): who holds a session for writing, and the refusal enforce raises.
 export {
 	probeSessionOwners,
