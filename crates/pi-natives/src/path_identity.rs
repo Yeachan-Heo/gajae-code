@@ -3129,7 +3129,6 @@ mod publication {
 }
 #[cfg(unix)]
 pub(crate) mod platform {
-	use std::os::unix::fs::MetadataExt;
 	#[cfg(test)]
 	use std::sync::{Mutex, OnceLock, mpsc};
 	use std::{
@@ -3139,7 +3138,7 @@ pub(crate) mod platform {
 		fs::{self, File},
 		os::{
 			fd::{AsRawFd, FromRawFd},
-			unix::ffi::OsStrExt,
+			unix::{ffi::OsStrExt, fs::MetadataExt},
 		},
 		path::{Component, Path, PathBuf},
 	};
@@ -3542,7 +3541,12 @@ pub(crate) mod platform {
 		let Some(canonical_path) = canonical.as_os_str().to_str() else {
 			return NativeCanonicalDirectoryIdentity::failure("not_utf8");
 		};
-		NativeCanonicalDirectoryIdentity::success("posix", canonical_path.to_owned(), metadata.dev().to_string(), metadata.ino().to_string())
+		NativeCanonicalDirectoryIdentity::success(
+			"posix",
+			canonical_path.to_owned(),
+			metadata.dev().to_string(),
+			metadata.ino().to_string(),
+		)
 	}
 
 	fn security_code(error: &std::io::Error) -> &'static str {
