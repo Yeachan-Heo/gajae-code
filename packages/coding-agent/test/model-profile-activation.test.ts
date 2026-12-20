@@ -774,7 +774,7 @@ describe("model profile activation", () => {
 		}
 	});
 
-	test("materializing a role rejects stale request versions and mismatched live owners", async () => {
+	test("materializing a role rejects stale request versions and skips materialization under a mismatched live owner", async () => {
 		const session = fakeSession();
 		const settings = Settings.isolated();
 		await activateModelProfile(
@@ -796,15 +796,16 @@ describe("model profile activation", () => {
 		).rejects.toMatchObject({ code: "model_profile_ownership_conflict" });
 		expect(readDurableModelProfileOwnership(settings)).toEqual(winner);
 		expect(settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: "provider-c/executor" });
-		await expect(
-			materializeActiveModelProfileAssignment({
+		expect(
+			await materializeActiveModelProfileAssignment({
 				session,
 				settings,
 				role: "executor",
 				selector: "provider-a/architect",
 			}),
-		).rejects.toThrow("does not own durable assignment");
+		).toBe(false);
 		expect(readDurableModelProfileOwnership(settings)).toEqual(winner);
+		expect(settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: "provider-c/executor" });
 		await settings.close();
 	});
 

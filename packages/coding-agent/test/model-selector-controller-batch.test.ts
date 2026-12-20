@@ -1071,6 +1071,49 @@ describe("SelectorController model batch assignments", () => {
 		expect(settings.getGlobal("task.agentModelOverrides")?.executor).toBeUndefined();
 	});
 
+	test("session-only profile role-chain edits fall back to role-only save under another durable owner", async () => {
+		const { ctx, settings, session } = createControllerContext();
+		const nextModel = model("provider-a", "next");
+		session.modelRegistry.getAvailable = () => [selectedModel, nextModel];
+		session.modelRegistry.getAll = () => [selectedModel, nextModel];
+		const profile: ModelProfileDefinition = {
+			name: "profile-a",
+			displayName: "Profile Alpha",
+			requiredProviders: ["provider-a"],
+			modelMapping: { default: "provider-a/original-default:medium", executor: "provider-a/selected" },
+			source: "user",
+		};
+		(session.modelRegistry as unknown as { getModelProfile: () => ModelProfileDefinition }).getModelProfile = () =>
+			profile;
+		(
+			session.modelRegistry as unknown as { getModelProfiles: () => Map<string, ModelProfileDefinition> }
+		).getModelProfiles = () => new Map([[profile.name, profile]]);
+		const owner = await commitDurableModelProfileOwnership(settings, {
+			kind: "profile",
+			profile: "profile-b",
+		});
+		(session as unknown as { getActivatedModelProfile: () => string | undefined }).getActivatedModelProfile = () =>
+			"profile-a";
+		session.setActiveModelProfile("profile-a");
+		settings.override("task.agentModelOverrides", { executor: "provider-a/selected" });
+		const selector = await openReadySelector(ctx);
+
+		selector.handleInput("\x1b[B");
+		selector.handleInput("f");
+		await settleSelectorInput();
+		for (const char of "next") selector.handleInput(char);
+		selector.handleInput("\n");
+		await settleSelectorInput();
+		await settleSelectorInput();
+
+		expect(ctx.showError).not.toHaveBeenCalled();
+		expect(settings.getGlobal("task.agentModelOverrides")?.executor).toEqual([
+			"provider-a/selected",
+			"provider-a/next",
+		]);
+		expect(readDurableModelProfileOwnership(settings)).toEqual(owner);
+	});
+
 	test("profile-owned role chain edits reject a stale newer global reload", async () => {
 		const { ctx, settings, session } = createControllerContext();
 		const nextModel = model("provider-a", "next");

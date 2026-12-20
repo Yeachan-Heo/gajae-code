@@ -560,7 +560,7 @@ async function commitMaterializedProfileAssignments(
 			!previousActiveProfile ||
 			resolveModelProfileName(previousActiveProfile, profiles) !== observed.marker.profile
 		)
-			throw new Error("The active profile does not own durable assignment materialization");
+			return false;
 	}
 	const writesChain = !preserveStartupOverrideChain || previousChain?.origin !== "startup-override";
 	const assertCurrent = (current?: Readonly<Record<string, unknown>>) => {
