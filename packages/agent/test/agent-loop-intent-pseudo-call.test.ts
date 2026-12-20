@@ -149,7 +149,7 @@ describe("agentLoop: _i intent pseudo-call repair", () => {
 		expect(executions).toEqual([]);
 		expect(results).toHaveLength(1);
 		expect(results[0].isError).toBe(true);
-		expect(results[0].text).toContain("Tool name missing; `_i` is a parameter, not a tool.");
+		expect(results[0].text).toContain("Tool name missing; `intent` is a parameter, not a tool.");
 		expect(results[0].text).not.toContain("Tool _i not found");
 	});
 
@@ -354,7 +354,7 @@ describe("agentLoop: _i intent pseudo-call repair", () => {
 		expect(executions).toEqual([]);
 		expect(results).toHaveLength(1);
 		expect(results[0].isError).toBe(true);
-		expect(results[0].text).toContain("Tool name missing; `_i` is a parameter, not a tool.");
+		expect(results[0].text).toContain("Tool name missing; `intent` is a parameter, not a tool.");
 	});
 
 	it("rejects a returned tool call that does not match a named toolChoice", async () => {
@@ -980,7 +980,7 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 		expect(executions).toEqual([]);
 		expect(results).toHaveLength(1);
 		expect(results[0].isError).toBe(true);
-		expect(results[0].text).toContain("Tool name missing; `_i` is a parameter, not a tool.");
+		expect(results[0].text).toContain("Tool name missing; `intent` is a parameter, not a tool.");
 	});
 
 	it("fails closed for generic repair when an observed payload has no tools", async () => {
@@ -1026,7 +1026,7 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 		expect(executions).toEqual([]);
 		expect(results).toHaveLength(1);
 		expect(results[0].isError).toBe(true);
-		expect(results[0].text).toContain("Tool name missing; `_i` is a parameter, not a tool.");
+		expect(results[0].text).toContain("Tool name missing; `intent` is a parameter, not a tool.");
 	});
 
 	it("enforces Bedrock toolConfig.toolChoice.tool.name during generic repair", async () => {
@@ -1078,7 +1078,7 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 		expect(executions).toEqual([]);
 		expect(results).toHaveLength(1);
 		expect(results[0].isError).toBe(true);
-		expect(results[0].text).toContain("Tool name missing; `_i` is a parameter, not a tool.");
+		expect(results[0].text).toContain("Tool name missing; `intent` is a parameter, not a tool.");
 	});
 
 	it("enforces Bedrock toolConfig.toolChoice.tool.name at final dispatch admission", async () => {

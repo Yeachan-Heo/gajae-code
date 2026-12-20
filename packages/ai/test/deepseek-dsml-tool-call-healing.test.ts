@@ -98,11 +98,11 @@ describe("DeepSeek DSML tool-call healing", () => {
 		expect(JSON.parse(calls[1].arguments)).toEqual({ path: "a" });
 	});
 
-	it("recovers the real Venice leak including its direct _i parameter", () => {
+	it("recovers the real Venice leak including its direct intent parameter", () => {
 		const healer = new DsmlToolCallHealer();
 		const clean = healer.feed(
 			"<｜DSML｜ tool_calls>\n" +
-				'<｜DSML｜ invoke name="_i" string="true">정규식 매칭 검증</｜DSML｜ parameter>\n' +
+				'<｜DSML｜ invoke name="intent" string="true">정규식 매칭 검증</｜DSML｜ parameter>\n' +
 				'<｜DSML｜ parameter name="command" string="true">cd ~/.gjc/agent/rules && node -e "..."</｜DSML｜ parameter>\n' +
 				'<｜DSML｜ parameter name="timeout" string="false">60</｜DSML｜ parameter>\n' +
 				"</｜DSML｜ invoke>\n" +
@@ -113,9 +113,9 @@ describe("DeepSeek DSML tool-call healing", () => {
 		expect(clean).not.toContain("DSML");
 		const calls = healer.drainCompleted();
 		expect(calls).toHaveLength(1);
-		expect(calls[0].name).toBe("_i");
+		expect(calls[0].name).toBe("intent");
 		expect(JSON.parse(calls[0].arguments)).toEqual({
-			_i: "정규식 매칭 검증",
+			intent: "정규식 매칭 검증",
 			command: 'cd ~/.gjc/agent/rules && node -e "..."',
 			timeout: 60,
 		});

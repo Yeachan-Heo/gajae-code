@@ -17,6 +17,7 @@
  * the end of a chunk is held back until the next chunk arrives.
  */
 
+import { INTENT_FIELD, LEGACY_INTENT_FIELD } from "./intent-field";
 import {
 	attachUnicodeEscapeEvidence,
 	collectUnsafeUnicodeEscapeEvidence,
@@ -605,17 +606,20 @@ export class DsmlToolCallHealer {
 					// quoted by the model) and stays visible text.
 					if (!this.#inWrapper && tag.kind !== "wrapper") {
 						const rawTag = this.#buffer.slice(this.#offset, this.#offset + tag.length);
-						// An `_i` opener or a `parameter name="..."` opener in prose makes the
+						// An intent opener or a `parameter name="..."` opener in prose makes the
 						// next parameter close its literal pair, not an orphan to strip.
-						if (
-							rawTag === '<｜DSML｜ invoke name="_i" string="true">' ||
-							rawTag.startsWith('<｜DSML｜ parameter name="')
-						) {
+						const isIntentInvoke = [INTENT_FIELD, LEGACY_INTENT_FIELD].some(
+							field =>
+								rawTag === `<｜DSML｜ invoke name="${field}" string="true">` ||
+								rawTag === `<|DSML| invoke name="${field}" string="true">`,
+						);
+						if (isIntentInvoke) {
+							this.#literalParameterClose = rawTag.startsWith("<｜")
+								? "</｜DSML｜ parameter>"
+								: "</|DSML| parameter>";
+						} else if (rawTag.startsWith('<｜DSML｜ parameter name="')) {
 							this.#literalParameterClose = "</｜DSML｜ parameter>";
-						} else if (
-							rawTag === '<|DSML| invoke name="_i" string="true">' ||
-							rawTag.startsWith('<|DSML| parameter name="')
-						) {
+						} else if (rawTag.startsWith('<|DSML| parameter name="')) {
 							this.#literalParameterClose = "</|DSML| parameter>";
 						}
 						const literalClose = rawTag === this.#literalParameterClose;

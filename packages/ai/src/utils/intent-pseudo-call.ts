@@ -1,4 +1,5 @@
 import type { AssistantMessage, Tool, ToolCall } from "../types";
+import { INTENT_FIELD, LEGACY_INTENT_FIELD } from "./intent-field";
 import {
 	attachUnicodeEscapeEvidence,
 	captureUnicodeEscapeEvidence,
@@ -10,10 +11,29 @@ import { toolWireSchema } from "./schema/wire";
 
 /**
  * Name of the harness intent parameter injected into most tool schemas.
- * Kept as a literal here because `@gajae-code/ai` sits below the agent
- * package that exports `INTENT_FIELD`.
+ * Legacy sessions and lower-model outputs still spell this `_i`; repair
+ * accepts both spellings through the shared intent-field constants.
  */
-export const INTENT_TOOL_PARAMETER = "_i";
+export const INTENT_TOOL_PARAMETER = INTENT_FIELD;
+
+function intentFieldCandidates(intentField: string): readonly string[] {
+	const candidates = [intentField];
+	for (const field of [INTENT_FIELD, LEGACY_INTENT_FIELD] as const) {
+		if (!candidates.includes(field)) candidates.push(field);
+	}
+	return candidates;
+}
+
+function isIntentFieldName(name: string, intentField: string): boolean {
+	return name === intentField || name === INTENT_FIELD || name === LEGACY_INTENT_FIELD;
+}
+
+function findIntentFieldInArgs(args: Record<string, unknown>, intentField: string): string | undefined {
+	for (const field of intentFieldCandidates(intentField)) {
+		if (Object.hasOwn(args, field)) return field;
+	}
+	return undefined;
+}
 
 const TOOL_NAMESPACE_PREFIX = "functions.";
 const INTERNAL_ARGUMENT_METADATA_KEYS = new Set(["__raw"]);
@@ -79,18 +99,18 @@ export function stripToolNamespace(name: string): string {
 	return trimmed.startsWith(TOOL_NAMESPACE_PREFIX) ? trimmed.slice(TOOL_NAMESPACE_PREFIX.length) : trimmed;
 }
 
-/** True when a call name is the intent parameter `_i` itself, not an offered tool identity. */
+/** True when a call name is the intent parameter itself, not an offered tool identity. */
 export function isIntentPseudoToolName(
 	name: string,
 	intentField = INTENT_TOOL_PARAMETER,
 	offeredNames?: ReadonlySet<string>,
 ): boolean {
 	const normalized = stripToolNamespace(name);
-	if (normalized !== intentField) return false;
+	if (!isIntentFieldName(normalized, intentField)) return false;
 	return !(offeredNames?.has(name) || offeredNames?.has(normalized));
 }
 
-/** True when a call has no usable tool name (empty or an unoffered `_i` parameter name). */
+/** True when a call has no usable tool name (empty or an unoffered intent parameter name). */
 export function isMissingToolName(
 	name: string,
 	intentField = INTENT_TOOL_PARAMETER,
@@ -98,7 +118,7 @@ export function isMissingToolName(
 ): boolean {
 	const normalized = stripToolNamespace(name);
 	if (normalized.length === 0) return true;
-	if (normalized !== intentField) return false;
+	if (!isIntentFieldName(normalized, intentField)) return false;
 	return !(offeredNames?.has(name) || offeredNames?.has(normalized));
 }
 
@@ -177,7 +197,8 @@ function schemaMatchesValue(schema: unknown, value: unknown, intentField: string
 		const properties = asRecord(record.properties);
 		const required = Array.isArray(record.required)
 			? record.required.filter(
-					(key): key is string => typeof key === "string" && !(ignoreIntentField && key === intentField),
+					(key): key is string =>
+						typeof key === "string" && !(ignoreIntentField && isIntentFieldName(key, intentField)),
 				)
 			: [];
 		for (const key of required) {
@@ -185,7 +206,7 @@ function schemaMatchesValue(schema: unknown, value: unknown, intentField: string
 		}
 		const additionalSchema = asRecord(record.additionalProperties);
 		for (const [key, propValue] of Object.entries(objectValue)) {
-			if (ignoreIntentField && key === intentField) continue;
+			if (ignoreIntentField && isIntentFieldName(key, intentField)) continue;
 			if (properties && Object.hasOwn(properties, key)) {
 				if (!schemaMatchesValue(properties[key], propValue, intentField, false)) return false;
 			} else if (record.additionalProperties === false) {
@@ -263,7 +284,7 @@ function schemaMatchesArguments(
 	args: Record<string, unknown>,
 	intentField: string,
 ): boolean {
-	const argumentKeys = Object.keys(args).filter(key => key !== intentField);
+	const argumentKeys = Object.keys(args).filter(key => !isIntentFieldName(key, intentField));
 	if (argumentKeys.length === 0) return false;
 
 	let unionMatched = false;
@@ -360,7 +381,7 @@ export function inferToolNameFromArgumentShape(
 ): string | undefined {
 	if (!tools || tools.length === 0) return undefined;
 	const intentField = options.intentField ?? INTENT_TOOL_PARAMETER;
-	if (Object.keys(args).filter(key => key !== intentField).length === 0) return undefined;
+	if (Object.keys(args).filter(key => !isIntentFieldName(key, intentField)).length === 0) return undefined;
 
 	const matches: string[] = [];
 	for (const tool of tools) {
@@ -394,9 +415,9 @@ function normalizeCallNameForRepair(
 	// or custom wire alias is valid on its own, and dispatch resolves canonical
 	// names before aliases.
 	if (exactIdentities.has(original)) return false;
-	// `_i` is the intent parameter pseudo-call only when no offered tool owns
+	// The intent parameter is a pseudo-call only when no offered tool owns
 	// that identity.
-	if (stripped === intentField && !exactIdentities.has(stripped)) {
+	if (isIntentFieldName(stripped, intentField) && !exactIdentities.has(stripped)) {
 		call.name = stripped;
 		return true;
 	}
@@ -439,10 +460,28 @@ function toolSchemaDeclaresIntentField(tool: Tool | undefined, intentField: stri
 	try {
 		const schema = toolWireSchema(tool);
 		const properties = asRecord(schema.properties);
-		return properties !== undefined && Object.hasOwn(properties, intentField);
+		return (
+			properties !== undefined && intentFieldCandidates(intentField).some(field => Object.hasOwn(properties, field))
+		);
 	} catch {
 		return false;
 	}
+}
+
+function resolveToolIntentField(tool: Tool | undefined, fallback: string): string {
+	if (!tool) return fallback;
+	try {
+		const schema = toolWireSchema(tool);
+		const properties = asRecord(schema.properties);
+		if (properties) {
+			for (const field of [INTENT_FIELD, LEGACY_INTENT_FIELD]) {
+				if (Object.hasOwn(properties, field)) return field;
+			}
+		}
+	} catch {
+		// Fall back to the caller's preferred field when the schema cannot be resolved.
+	}
+	return fallback;
 }
 
 function mergeIntentIntoArgumentsFor(
@@ -459,8 +498,9 @@ function mergeIntentIntoArgumentsFor(
 
 function moveIntentToCallMetadata(call: ToolCallLike, intentField: string): void {
 	const args = asRecord(call.arguments);
-	if (!args || !Object.hasOwn(args, intentField)) return;
-	const intent = args[intentField];
+	const field = args ? findIntentFieldInArgs(args, intentField) : undefined;
+	if (!args || !field) return;
+	const intent = args[field];
 	if (
 		typeof intent === "string" &&
 		intent.trim().length > 0 &&
@@ -468,12 +508,13 @@ function moveIntentToCallMetadata(call: ToolCallLike, intentField: string): void
 	) {
 		call.intent = intent.trim();
 	}
-	delete args[intentField];
+	delete args[field];
 }
 
 function preservePseudoIntentAsMetadata(pseudo: ToolCallLike, target: ToolCallLike, intentField: string): void {
 	const source = asRecord(pseudo.arguments);
-	let intent: unknown = source && Object.hasOwn(source, intentField) ? source[intentField] : undefined;
+	const sourceField = source ? findIntentFieldInArgs(source, intentField) : undefined;
+	let intent: unknown = source && sourceField ? source[sourceField] : undefined;
 	if ((typeof intent !== "string" || intent.trim().length === 0) && typeof pseudo.intent === "string") {
 		intent = pseudo.intent;
 	}
@@ -486,6 +527,7 @@ function mergePseudoIntoReal(
 	pseudo: ToolCallLike,
 	real: ToolCallLike,
 	intentField: string,
+	targetIntentField: string,
 	mergeIntentIntoArguments: boolean,
 ): void {
 	// The source call's truncation and Unicode provenance must survive onto the
@@ -502,21 +544,22 @@ function mergePseudoIntoReal(
 	const target = asRecord(real.arguments);
 	if (!source || !target) return;
 
-	const intent = Object.hasOwn(source, intentField) ? source[intentField] : undefined;
+	const sourceIntentField = findIntentFieldInArgs(source, intentField);
+	const intent = sourceIntentField ? source[sourceIntentField] : undefined;
 	if (typeof intent === "string" && intent.trim().length > 0) {
 		if (mergeIntentIntoArguments) {
-			const existing = Object.hasOwn(target, intentField) ? target[intentField] : undefined;
+			const existing = Object.hasOwn(target, targetIntentField) ? target[targetIntentField] : undefined;
 			if (typeof existing !== "string" || existing.trim().length === 0) {
-				setOwnDataProperty(target, intentField, intent);
+				setOwnDataProperty(target, targetIntentField, intent);
 			}
 		} else if (typeof real.intent !== "string" || real.intent.trim().length === 0) {
 			real.intent = intent.trim();
 		}
 	}
-	// A split/garbled call can leave real arguments on the `_i` block. Move keys
+	// A split/garbled call can leave real arguments on the intent block. Move keys
 	// the real call is missing without overwriting its own arguments.
 	for (const [key, value] of Object.entries(source)) {
-		if (key === intentField || isInternalArgumentMetadataKey(key)) continue;
+		if (isIntentFieldName(key, intentField) || isInternalArgumentMetadataKey(key)) continue;
 		if (!Object.hasOwn(target, key)) setOwnDataProperty(target, key, value);
 	}
 }
@@ -528,17 +571,20 @@ function shouldDropSilently(
 	offeredIdentities: ReadonlySet<string>,
 ): boolean {
 	if (!isIntentPseudoToolName(call.name, intentField, offeredIdentities)) return false;
-	const extraKeys = Object.keys(args).filter(key => key !== intentField && !isInternalArgumentMetadataKey(key));
+	const extraKeys = Object.keys(args).filter(
+		key => !isIntentFieldName(key, intentField) && !isInternalArgumentMetadataKey(key),
+	);
 	if (extraKeys.length > 0) return false;
-	const intent = args[intentField];
-	// A standalone `_i` value is just the intent parameter leaking as a call.
-	// A truly empty `_i` call may be a lost real call and is left for the agent
+	const intentFieldInArgs = findIntentFieldInArgs(args, intentField);
+	const intent = intentFieldInArgs ? args[intentFieldInArgs] : undefined;
+	// A standalone intent value is just the intent parameter leaking as a call.
+	// A truly empty intent call may be a lost real call and is left for the agent
 	// loop's explanatory missing-name error.
 	return typeof intent === "string" && intent.trim().length > 0;
 }
 
 function hasPseudoCallPayload(args: Record<string, unknown>, intentField: string): boolean {
-	return Object.keys(args).some(key => key !== intentField && !isInternalArgumentMetadataKey(key));
+	return Object.keys(args).some(key => !isIntentFieldName(key, intentField) && !isInternalArgumentMetadataKey(key));
 }
 
 function mergeCandidateAcceptsPayload(
@@ -553,7 +599,7 @@ function mergeCandidateAcceptsPayload(
 	if (!source || !targetArgs) return false;
 	const merged: Record<string, unknown> = { ...targetArgs };
 	for (const [key, value] of Object.entries(source)) {
-		if (key === intentField || isInternalArgumentMetadataKey(key)) continue;
+		if (isIntentFieldName(key, intentField) || isInternalArgumentMetadataKey(key)) continue;
 		if (Object.hasOwn(merged, key)) {
 			if (merged[key] !== value) return false;
 			continue;
@@ -561,15 +607,17 @@ function mergeCandidateAcceptsPayload(
 		setOwnDataProperty(merged, key, value);
 	}
 	const tool = findOfferedToolByCallName(target.name, tools, options.offeredNames, intentField);
-	const intent = Object.hasOwn(source, intentField) ? source[intentField] : undefined;
+	const sourceIntentField = findIntentFieldInArgs(source, intentField);
+	const intent = sourceIntentField ? source[sourceIntentField] : undefined;
+	const targetIntentField = resolveToolIntentField(tool, intentField);
 	if (
 		mergeIntentIntoArgumentsFor(target, tools, options, intentField) &&
 		typeof intent === "string" &&
 		intent.trim().length > 0
 	) {
-		const existing = Object.hasOwn(merged, intentField) ? merged[intentField] : undefined;
+		const existing = Object.hasOwn(merged, targetIntentField) ? merged[targetIntentField] : undefined;
 		if (typeof existing !== "string" || existing.trim().length === 0) {
-			setOwnDataProperty(merged, intentField, intent);
+			setOwnDataProperty(merged, targetIntentField, intent);
 		}
 	}
 	return tool ? toolAcceptsArguments(tool, merged, intentField) : false;
@@ -579,8 +627,12 @@ function pseudoPayloadEqualsReal(pseudo: ToolCallLike, real: ToolCallLike, inten
 	const source = asRecord(pseudo.arguments);
 	const target = asRecord(real.arguments);
 	if (!source || !target) return false;
-	const sourceKeys = Object.keys(source).filter(key => key !== intentField && !isInternalArgumentMetadataKey(key));
-	const targetKeys = Object.keys(target).filter(key => key !== intentField && !isInternalArgumentMetadataKey(key));
+	const sourceKeys = Object.keys(source).filter(
+		key => !isIntentFieldName(key, intentField) && !isInternalArgumentMetadataKey(key),
+	);
+	const targetKeys = Object.keys(target).filter(
+		key => !isIntentFieldName(key, intentField) && !isInternalArgumentMetadataKey(key),
+	);
 	if (sourceKeys.length !== targetKeys.length) return false;
 	return sourceKeys.every(key => Object.hasOwn(target, key) && areJsonValuesEqual(source[key], target[key]));
 }
@@ -620,6 +672,11 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 		isIntentPseudoToolName(items[index].name, intentField, exactIdentities);
 	const isMissingName = (name: string): boolean => isMissingToolName(name, intentField, exactIdentities);
 	const canMutate = (call: ToolCallLike): boolean => options.isCallMutable?.(call) ?? true;
+	const targetIntentFieldFor = (target: ToolCallLike): string =>
+		resolveToolIntentField(
+			findOfferedToolByCallName(target.name, tools, options.offeredNames, intentField),
+			intentField,
+		);
 
 	for (let i = 0; i < items.length; i++) {
 		const call = items[i];
@@ -690,6 +747,7 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 						call,
 						target,
 						intentField,
+						targetIntentFieldFor(target),
 						mergeIntentIntoArgumentsFor(target, tools, options, intentField),
 					);
 				} else {
@@ -742,6 +800,7 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 					call,
 					target,
 					intentField,
+					targetIntentFieldFor(target),
 					mergeIntentIntoArgumentsFor(target, tools, options, intentField),
 				);
 				removed.add(i);
@@ -759,6 +818,7 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 						call,
 						target,
 						intentField,
+						targetIntentFieldFor(target),
 						mergeIntentIntoArgumentsFor(target, tools, options, intentField),
 					);
 				} else {
