@@ -2413,6 +2413,7 @@ describe("SDK broker identity and discovery", () => {
 				await sleep(25);
 			const exited = children.filter(child => child.exitCode !== null);
 			expect(exited).toHaveLength(1);
+			expect(exited[0]?.exitCode).toBe(0);
 			const owner = children.find(child => child.exitCode === null);
 			expect(owner).toBeDefined();
 			expect(discovery.pid).toBe(owner!.pid!);

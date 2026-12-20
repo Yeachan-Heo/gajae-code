@@ -948,15 +948,14 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				return identities;
 			};
 			const normalizeLiveToolName = (name: string): string => {
-				const trimmed = name.trim();
-				if (!trimmed) return trimmed;
-				const stripped = stripToolNamespace(trimmed);
-				if (stripped === trimmed || stripped.length === 0) return trimmed;
+				if (!name) return name;
+				const stripped = stripToolNamespace(name);
+				if (stripped === name || stripped.length === 0) return name;
 				const exact = submittedExactToolIdentities();
-				if (exact.has(trimmed)) return trimmed;
-				if (isIntentPseudoToolName(trimmed, INTENT_TOOL_PARAMETER, exact)) return stripped;
+				if (exact.has(name)) return name;
+				if (isIntentPseudoToolName(name, INTENT_TOOL_PARAMETER, exact)) return stripped;
 				if (exact.has(stripped) || submittedToolNames.has(stripped)) return stripped;
-				return trimmed;
+				return name;
 			};
 			const resolveToolNameFragment = (
 				previous: string,

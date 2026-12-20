@@ -1913,3 +1913,53 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 		expect(repaired.calls[0].arguments).toEqual({ intent: "Owned intent", value: "hello" });
 	});
 });
+
+describe("streamed tool name whitespace", () => {
+	it("preserves a whitespace-padded tool name instead of trimming it into a dispatchable name", async () => {
+		const bash: Tool = {
+			name: "bash",
+			description: "Run commands",
+			parameters: { type: "object", properties: {}, additionalProperties: false },
+		};
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_padded",
+							type: "function",
+							function: { name: " bash ", arguments: "{}" },
+						},
+					],
+				},
+			],
+			{ tools: [bash] },
+		);
+		expect(calls(result).map(call => call.name)).toEqual([" bash "]);
+	});
+
+	it("still strips the Harmony functions. namespace prefix", async () => {
+		const bash: Tool = {
+			name: "bash",
+			description: "Run commands",
+			parameters: { type: "object", properties: {}, additionalProperties: false },
+		};
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_namespaced",
+							type: "function",
+							function: { name: "functions.bash", arguments: "{}" },
+						},
+					],
+				},
+			],
+			{ tools: [bash] },
+		);
+		expect(calls(result).map(call => call.name)).toEqual(["bash"]);
+	});
+});
