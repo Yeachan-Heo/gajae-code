@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { readEmbeddedTranscriptHistory } from "../src/sdk/embedding";
-import { SessionManager } from "../src/session/session-manager";
+import { RESUME_TRANSCRIPT_MAX_BYTES, SessionManager } from "../src/session/session-manager";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -70,6 +70,12 @@ test("has nothing to show for a missing or unreadable transcript", async () => {
 	const garbage = path.join(directory, "garbage.jsonl");
 	await Bun.write(garbage, "not a transcript\n");
 	expect(await readEmbeddedTranscriptHistory(garbage)).toBeUndefined();
+});
+
+test("has nothing to show for a transcript beyond the eager-read cap", async () => {
+	const { file } = await transcript();
+	await fs.truncate(file, RESUME_TRANSCRIPT_MAX_BYTES + 1);
+	expect(await readEmbeddedTranscriptHistory(file)).toBeUndefined();
 });
 
 test("has nothing to show for a v1 transcript whose entry ids are not stable", async () => {

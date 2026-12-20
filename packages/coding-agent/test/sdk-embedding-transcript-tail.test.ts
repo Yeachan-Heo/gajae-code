@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isEmbeddedAppendRefused, readEmbeddedTranscriptTail } from "../src/sdk/embedding";
-import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
+import { RESUME_TRANSCRIPT_MAX_BYTES, SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -19,7 +19,7 @@ async function store() {
 	await fs.mkdir(cwd);
 	await fs.mkdir(agentDir, { recursive: true, mode: 0o700 });
 	cleanups.push(() => fs.rm(directory, { recursive: true, force: true }));
-	return { cwd, destination: SessionManager.managedDestination(cwd, agentDir) };
+	return { directory, cwd, destination: SessionManager.managedDestination(cwd, agentDir) };
 }
 
 test("reports the committed tail and the tail this session holds once another process appends", async () => {
@@ -123,6 +123,32 @@ test("has no tail to report before the transcript is published", async () => {
 	const app = SessionManager.create(cwd, destination);
 	cleanups.push(() => app.close());
 	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toBeUndefined();
+});
+
+test("has no tail for a v1 transcript whose persisted entries have no stable ids", async () => {
+	const { directory } = await store();
+	const file = path.join(directory, "legacy-v1.jsonl");
+	await Bun.write(
+		file,
+		`${JSON.stringify({ type: "session", id: "legacy-v1", timestamp: "0", cwd: directory })}\n${JSON.stringify({ type: "message", timestamp: "0", message: user("old") })}\n`,
+	);
+	const manager = await SessionManager.open(file, SessionManager.explicitDestination(directory));
+	cleanups.push(() => manager.close().catch(() => {}));
+	expect(await readEmbeddedTranscriptTail({ sessionManager: manager })).toBeUndefined();
+});
+
+test("has no tail to report for a transcript beyond the eager-read cap", async () => {
+	const { cwd, destination } = await store();
+	const app = SessionManager.create(cwd, destination);
+	cleanups.push(() => app.close().catch(() => {}));
+	app.appendMessage(user("app turn"));
+	await app.ensureOnDisk();
+	await app.flush();
+	await fs.truncate(app.getSessionFile()!, RESUME_TRANSCRIPT_MAX_BYTES + 1);
+	const reads = vi.spyOn(SessionManager.prototype, "captureCommittedSnapshot");
+	cleanups.push(async () => reads.mockRestore());
+	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toBeUndefined();
+	expect(reads).not.toHaveBeenCalled();
 });
 
 /**

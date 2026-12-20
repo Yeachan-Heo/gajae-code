@@ -73,7 +73,8 @@ function readAfterSettled(stamp: TranscriptStamp, readStartedNs: bigint): boolea
 
 /**
  * Read the committed transcript without touching the session's cursor, entries or writer state.
- * Undefined when nothing readable is published for this session: absent, unsupported, or a
+ * Undefined when nothing readable is published for this session: absent, unsupported, larger
+ * than the eager-read cap, a v1 transcript (whose persisted entries have no stable ids), or a
  * different transcript identity at its path.
  *
  * A repeat check stats the file first and reuses the previous answer while the file's device,
@@ -82,7 +83,7 @@ function readAfterSettled(stamp: TranscriptStamp, readStartedNs: bigint): boolea
  * read, or a filesystem clock that lags this process, can leave every stat field equal, so a
  * repeat check may keep the previous tail until a later stat change. Normal appends and
  * rewrites, including a same-size rewrite that restores the modification time, change the
- * change time and are read in full again.
+ * change time and are read again within the cap.
  */
 export async function readEmbeddedTranscriptTail(
 	session: Pick<CreateAgentSessionResult["session"], "sessionManager">,
@@ -90,6 +91,10 @@ export async function readEmbeddedTranscriptTail(
 	const manager = session.sessionManager;
 	const file = manager.getSessionFile();
 	const before = file ? await stampTranscript(file, manager.getSessionId()) : undefined;
+	if (before && before.size > BigInt(RESUME_TRANSCRIPT_MAX_BYTES)) {
+		transcriptTails.delete(manager);
+		return undefined;
+	}
 	const cached = transcriptTails.get(manager);
 	if (
 		cached &&
@@ -103,6 +108,8 @@ export async function readEmbeddedTranscriptTail(
 	const readStartedNs = BigInt(Date.now()) * 1_000_000n;
 	const read = await manager.captureCommittedSnapshot();
 	if (read.kind !== "snapshot" || read.snapshot.sessionId !== manager.getSessionId()) return undefined;
+	if (read.snapshot.size > RESUME_TRANSCRIPT_MAX_BYTES) return undefined;
+	if (read.snapshot.headerVersion === undefined || read.snapshot.headerVersion < 2) return undefined;
 	const { entryIds } = read.snapshot;
 	const held = manager.lastHeldEntryId(entryIds);
 	const tail: EmbeddedTranscriptTail = { committed: entryIds.at(-1) ?? null, held };
@@ -143,6 +150,7 @@ export interface EmbeddedTranscriptHistory {
  * after it. An unknown target also falls back to the newest entry. Undefined when the file is
  * absent, larger than a resumable transcript, a v1 transcript (its entry ids are not stable),
  * malformed (such as a message entry without a message), or not a readable transcript.
+ * The size cap is enforced on one opened descriptor rather than on a separate path stat.
  * Message bodies are returned as stored, without hydrating blob references.
  */
 export async function readEmbeddedTranscriptHistory(
@@ -150,12 +158,35 @@ export async function readEmbeddedTranscriptHistory(
 	leaf?: { entryId: string | null; whenTail?: string | null },
 ): Promise<EmbeddedTranscriptHistory | undefined> {
 	try {
-		const stat = await fs.stat(file);
-		if (!stat.isFile() || stat.size > RESUME_TRANSCRIPT_MAX_BYTES) return undefined;
-		const entries = parseSessionEntries(new TextDecoder("utf-8", { fatal: true }).decode(await Bun.file(file).bytes()));
+		const bytes = await readTranscriptBytes(file);
+		if (!bytes) return undefined;
+		const entries = parseSessionEntries(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
 		return projectHistory(entries, leaf);
 	} catch {
 		return undefined;
+	}
+}
+
+async function readTranscriptBytes(file: string): Promise<Uint8Array | undefined> {
+	let handle: fs.FileHandle | undefined;
+	try {
+		handle = await fs.open(file, "r");
+		const before = await handle.stat();
+		if (!before.isFile() || before.size > RESUME_TRANSCRIPT_MAX_BYTES) return undefined;
+		const bytes = Buffer.allocUnsafe(before.size);
+		let offset = 0;
+		while (offset < bytes.length) {
+			const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+			if (bytesRead === 0) return undefined;
+			offset += bytesRead;
+		}
+		const after = await handle.stat();
+		if (after.size !== before.size) return undefined;
+		return bytes;
+	} catch {
+		return undefined;
+	} finally {
+		if (handle) await handle.close().catch(() => {});
 	}
 }
 
