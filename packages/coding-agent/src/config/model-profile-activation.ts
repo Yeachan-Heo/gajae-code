@@ -653,21 +653,26 @@ function materializationRoleBases(
 		// The session-activated profile owns the active default in runtime state,
 		// not necessarily in the durable role map. Persist its concrete active
 		// default when materializing another role so an older persisted default
-		// cannot replace the active preset.
+		// cannot replace the active preset. A temporary model selection does not
+		// replace the activation chain or the session default, so preserve the
+		// existing default instead of promoting the temporary model.
 		const activatedDefaultChain =
 			options.session.getProfileInstalledOverrideState?.().configuredDefaultChain ?? defaultChain.entries;
 		const profile = options.session.modelRegistry?.getModelProfile?.(activeProfile);
-		const configuredDefault =
-			materializeConfiguredDefaultChain(options.session) ??
-			resolveMaterializedDefaultSelector(
+		const liveDefault = materializeConfiguredDefaultChain(options.session);
+		if (liveDefault !== undefined && liveModelMatchesDurableDefaultSelection(options.session)) {
+			modelRoles.default = liveDefault;
+			concretizeModelRoles.add("default");
+		} else if (modelRoles.default === undefined) {
+			const configuredDefault = resolveMaterializedDefaultSelector(
 				activatedDefaultChain,
 				profile ? resolveProfileBindings(profile).defaultSelector : undefined,
 				globalModelRoles.default,
 			);
-		if (configuredDefault === undefined) delete modelRoles.default;
-		else {
-			modelRoles.default = configuredDefault;
-			concretizeModelRoles.add("default");
+			if (configuredDefault !== undefined) {
+				modelRoles.default = configuredDefault;
+				concretizeModelRoles.add("default");
+			}
 		}
 	}
 	return { modelRoles, agentModelOverrides, concretizeModelRoles, concretizeAgentModelOverrides };
@@ -682,6 +687,21 @@ function materializeConfiguredDefaultChain(
 	if (session.getConfiguredModelChainState?.("default")?.origin === "startup-override") return undefined;
 	if (!session.model) return undefined;
 	return formatModelSelectorValue(`${session.model.provider}/${session.model.id}`, session.thinkingLevel);
+}
+
+/**
+ * Verify the live model was recorded as the session default rather than a
+ * temporary selection. Older session doubles without the getter keep the live
+ * fallback.
+ */
+function liveModelMatchesDurableDefaultSelection(
+	session: Pick<ModelProfileActivationSession, "model" | "getSessionDefaultModelSelector">,
+): boolean {
+	if (!session.getSessionDefaultModelSelector) return true;
+	const sessionDefault = session.getSessionDefaultModelSelector();
+	if (!session.model || sessionDefault === undefined) return false;
+	const parsed = parseModelString(sessionDefault);
+	return parsed?.provider === session.model.provider && parsed.id === session.model.id;
 }
 
 function concretizeMaterializedAssignmentValues(

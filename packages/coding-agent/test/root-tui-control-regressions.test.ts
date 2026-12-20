@@ -962,6 +962,32 @@ describe("#7824 model selection after a session-scoped preset in a root TUI sess
 		expectSelectionKept();
 	});
 
+	it("preserves an existing default when a role assignment follows a temporary model selection", async () => {
+		const f = await fixture({ globalModelRoles: { default: `${selectedSelector}:high` } });
+		await activatePreset(f);
+		expect(f.session.getSessionDefaultModelSelector()).toBe(selectedSelector);
+		const initial = f.registry.find(provider, "initial");
+		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
+
+		await f.session.setModelTemporary(initial, ThinkingLevel.Off, {
+			cause: "temporary-operation",
+			reason: "other",
+		});
+		expect(f.session.model).toMatchObject({ provider, id: "initial" });
+		expect(f.session.getSessionDefaultModelSelector()).toBe(selectedSelector);
+
+		expect(
+			await materializeActiveModelProfileAssignments({
+				session: f.session,
+				settings: f.settings,
+				assignments: new Map([["executor" as const, selectedSelector]]),
+			}),
+		).toBe(true);
+		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${selectedSelector}:high` });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: selectedSelector });
+	});
+
 	it("keeps the preset default model when overriding a non-default role across the next prompt and session reload", async () => {
 		const f = await fixture({ streamFn: promptStream() });
 		await activatePreset(f);
