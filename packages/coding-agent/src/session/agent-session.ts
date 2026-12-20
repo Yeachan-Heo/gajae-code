@@ -11284,7 +11284,7 @@ export class AgentSession {
 					) {
 						this.#scheduleAgentContinue({
 							generation: maintenanceGeneration,
-							shouldContinue: () => !this.#goalContinuationHeld(),
+							shouldContinue: () => !this.#goalContinuationRecoveryHeld(),
 							skipCompactionCheck: true,
 							resourceRunId: activePromptHandle,
 							maintenanceContinuation: true,
@@ -12315,7 +12315,7 @@ export class AgentSession {
 	): Promise<boolean> {
 		const revoked = () => {
 			if (humanStopGeneration !== this.#humanGoalStopGeneration) return true;
-			if (!this.#goalContinuationHeld()) return false;
+			if (!this.#goalContinuationRecoveryHeld()) return false;
 			if (this.agent.hasQueuedMessages()) this.#scheduleQueuedDelivery();
 			return true;
 		};
@@ -12375,7 +12375,8 @@ export class AgentSession {
 		remoteInput?: boolean,
 		humanStopGeneration = this.#humanGoalStopGeneration,
 	): void {
-		const revoked = () => humanStopGeneration !== this.#humanGoalStopGeneration || this.#goalContinuationHeld();
+		const revoked = () =>
+			humanStopGeneration !== this.#humanGoalStopGeneration || this.#goalContinuationRecoveryHeld();
 		if (revoked()) return;
 		// Counted like every other continuation scheduler, so the terminal that scheduled this one knows the
 		// turn is not over and publishes no recap before the continuation's own terminal does.
@@ -18892,6 +18893,15 @@ export class AgentSession {
 		return this.#independentPostStopTurnLineages.has(
 			`${this.sessionManager.getSessionId()}\0${this.#turnLineageIdHash}`,
 		);
+	}
+
+	/** Allow maintenance recovery for an independently admitted post-stop turn without reopening a held goal. */
+	#goalContinuationRecoveryHeld(): boolean {
+		if (this.#isIndependentPostStopTurnRetry()) {
+			const goal = this.#goalModeState?.goal;
+			return goal !== undefined && this.#isGoalHeld(goal);
+		}
+		return this.#goalContinuationHeld();
 	}
 
 	#captureGoalStop() {
@@ -30761,7 +30771,7 @@ export class AgentSession {
 			if (promoted) {
 				// Retry on the promoted (larger) model without compacting
 				this.#scheduleAgentContinue({
-					shouldContinue: () => !this.#goalContinuationHeld(),
+					shouldContinue: () => !this.#goalContinuationRecoveryHeld(),
 					delayMs: 100,
 					generation,
 					suppressPredecessorAgentEnd: true,
