@@ -100,7 +100,7 @@ export class SessionHub extends Container {
 		this.sessions.invalidate();
 		this.#jobs?.invalidate();
 	}
-	override handleMouse(event: MouseEvent): void {
+	handleMouse(event: MouseEvent): void {
 		if (event.kind !== "click" || this.#tab !== "Sessions" || this.sessions.onRoster) return;
 		if (this.#renderWidth >= HUB_SPLIT_MIN_WIDTH) {
 			const rosterWidth = Math.min(34, Math.max(26, Math.floor(this.#renderWidth * 0.27)));
