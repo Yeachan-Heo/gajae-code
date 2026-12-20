@@ -92,6 +92,7 @@ import type { ActiveSearchModelContext, WebSearchMode } from "../web/search/type
 import { type BillingPath, deriveBillingPath } from "./billing-path";
 import { absoluteConfigPath, ConfigError, ConfigFile, type LoadResult } from "./config-file";
 import { FileLockAcquireError, isPersistentLockFailure, withFileLock } from "./file-lock";
+import { admitsDiscoveredEndpointTypes, fetchOpenAIModelsDiscovery } from "./internal/openai-models-discovery";
 import { isAuthenticated, kNoAuth } from "./model-auth";
 import { type ConfiguredModelBindings, ModelBindingsApplier } from "./model-bindings-applier";
 import { ModelDiscoveryManager, type ProviderDiscoveryState } from "./model-discovery-manager";
@@ -5910,16 +5911,26 @@ export class ModelRegistry {
 		this.#rebuildProviderActivity();
 		// A successful authoritative Impact Relay or Kunavo refresh replaces the provider's
 		// discovered catalog, including a fresh authoritative cache hit consumed by
-		// online-if-uncached. Previously published discovered rows that disappeared
-		// or lost recognized pricing must stop being selectable (and must not keep
-		// their old cost), while static/configured overrides remain intact.
+		// online-if-uncached. An authoritative empty OpenAI models-list refresh (for
+		// example when every safe row is excluded by endpoint-type or modality filters)
+		// likewise retires dynamic chat rows so discovery state ("empty") and the live
+		// model list stay consistent, while static/configured overrides remain intact.
 		for (const result of currentConfiguredDiscoveryResults) {
 			if (!result.current || !authoritativeConfiguredDiscoveryProviders.has(result.provider)) continue;
 			const providerConfig = selectedDiscoverableProviders.find(provider => provider.provider === result.provider);
 			if (providerConfig === undefined) continue;
+			const state = this.#discoveryManager.getState(result.provider);
 			try {
 				const effective = this.#effectiveDiscoveryProviderConfig(providerConfig);
-				if (!usesImpactRelayCatalog(effective) && effective.discovery.catalogFormat !== "kunavo") continue;
+				const authoritativeEmptyModelsList =
+					effective.discovery.type === "openai-models-list" && state?.status === "empty";
+				if (
+					!usesImpactRelayCatalog(effective) &&
+					effective.discovery.catalogFormat !== "kunavo" &&
+					!authoritativeEmptyModelsList
+				) {
+					continue;
+				}
 			} catch {
 				continue;
 			}
@@ -5935,6 +5946,7 @@ export class ModelRegistry {
 			if (clearIds.size > 0) clearPublishedModelIds.set(result.provider, clearIds);
 		}
 		if (clearPublishedModelIds.size > 0) {
+			const previousModelCount = this.#models.length;
 			this.#models = this.#models.filter(model => {
 				const ids = clearPublishedModelIds.get(model.provider);
 				return (
@@ -5942,6 +5954,9 @@ export class ModelRegistry {
 					(this.#providerActivity.get(model.provider)?.staticModelIds.has(model.id) ?? false)
 				);
 			});
+			if (this.#models.length !== previousModelCount) {
+				sessionCatalogChanged = true;
+			}
 		}
 		if (sessionCatalogChanged) {
 			this.#invalidateAvailableModels();
@@ -7395,16 +7410,23 @@ export class ModelRegistry {
 			loopbackDiscovery;
 		const signal = AbortSignal.timeout(hardenedLocalDiscovery ? 500 : MODELS_LIST_REQUEST_TIMEOUT_MS);
 		// Loopback catalog requests take the direct socket (see `fetchDiscovery`);
-		// other hosts keep the proxy-aware fetch.
-		const response = await fetchDiscovery(modelsUrl, {
-			headers: requestHeaders,
-			...(providerConfig.discovery.type === "rapid-mlx" ||
+		// other hosts keep the proxy-aware fetch. Local runtime probes hard-reject
+		// all redirects, while OpenAI models-list probes follow same-origin hops
+		// only so credentials and custom headers never cross origins or downgrade scheme.
+		const strictNoRedirectDiscovery =
+			providerConfig.discovery.type === "rapid-mlx" ||
 			providerConfig.discovery.type === "vllm" ||
-			providerConfig.discovery.type === "sglang"
-				? { redirect: "error" as const }
-				: {}),
-			signal,
-		});
+			providerConfig.discovery.type === "sglang";
+		const response = strictNoRedirectDiscovery
+			? await fetchDiscovery(modelsUrl, {
+					headers: requestHeaders,
+					redirect: "error",
+					signal,
+				})
+			: await fetchOpenAIModelsDiscovery(modelsUrl, {
+					headers: requestHeaders,
+					signal,
+				});
 		if (!response.ok) {
 			if (response.status === 401 || response.status === 403) {
 				// Redacted by construction: name the provider, endpoint, and the
@@ -7431,6 +7453,8 @@ export class ModelRegistry {
 		const impactRelay = usesImpactRelayCatalog(providerConfig);
 		const kunavo = providerConfig.discovery.catalogFormat === "kunavo";
 		let recognizedKunavoRows = 0;
+		let safeCatalogRows = 0;
+		let capabilityFilteredRows = 0;
 		let validCatalogRows = 0;
 		let pricingRejectedRows = 0;
 		for (const item of models) {
@@ -7438,6 +7462,7 @@ export class ModelRegistry {
 			// check, so IDs that appear only between requests cannot enter
 			// the live catalog or cache unsanitized.
 			if (!isRecord(item) || !isSafeCatalogModelId(item.id)) continue;
+			safeCatalogRows++;
 			const metadata = kunavo && isRecord(item.kunavo) ? item.kunavo : undefined;
 			if (kunavo) {
 				const endpoint = metadata?.endpoint;
@@ -7450,7 +7475,13 @@ export class ModelRegistry {
 				recognizedKunavoRows++;
 				if (endpoint !== "chat") continue;
 			}
-			if (!admitsDiscoveredCatalogModalities(providerConfig.discovery, item)) continue;
+			if (
+				!admitsDiscoveredEndpointTypes(item) ||
+				!admitsDiscoveredCatalogModalities(providerConfig.discovery, item)
+			) {
+				capabilityFilteredRows++;
+				continue;
+			}
 			// vLLM and SGLang answer the same OpenAI `/v1/models` shape on the same
 			// loopback ports Rapid-MLX uses, so an unidentified response must not be
 			// republished as Rapid-MLX models. The implicit probe therefore requires
@@ -7598,6 +7629,10 @@ export class ModelRegistry {
 			const finalModel = hasEndpointReasoning ? modelBase : enrichModelThinking(modelBase);
 			discovered.push(finalModel);
 		}
+		const allRowsExcludedByPolicy =
+			models.length > 0 &&
+			safeCatalogRows === models.length &&
+			capabilityFilteredRows + (impactRelay ? pricingRejectedRows : 0) === safeCatalogRows;
 		return {
 			models: this.#applyProviderModelOverrides(providerConfig.provider, discovered),
 			// Count safe, recognized Kunavo rows before modality filters. A fully
@@ -7606,7 +7641,8 @@ export class ModelRegistry {
 				discovered.length === 0 &&
 				(kunavo
 					? recognizedKunavoRows === models.length
-					: impactRelay && validCatalogRows > 0 && pricingRejectedRows === validCatalogRows),
+					: allRowsExcludedByPolicy ||
+						(impactRelay && validCatalogRows > 0 && pricingRejectedRows === validCatalogRows)),
 		};
 	}
 

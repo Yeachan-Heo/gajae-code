@@ -338,6 +338,7 @@ describe("/provider preset CLI surface", () => {
 			"teamorouter",
 			"uberllm",
 			"worldrouter",
+			"xindu",
 		]);
 	});
 });
