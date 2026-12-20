@@ -51,7 +51,11 @@ import {
 import { syncSkillActiveState } from "../skill-state/active-state";
 import { buildAutoresearchHudSummary } from "../skill-state/workflow-hud";
 import { renderCliWriteReceipt } from "./cli-write-receipt";
-import { parseRalplanExecutionBoundary, type RalplanExecutionBoundary } from "./ralplan-execution-boundary";
+import {
+	parseRalplanExecutionBoundary,
+	parseRalplanExecutionBoundaryArgs,
+	type RalplanExecutionBoundary,
+} from "./ralplan-execution-boundary";
 import { sessionAutoresearchDir } from "./session-layout";
 import {
 	resolveGjcSessionForRead,
@@ -512,6 +516,35 @@ export async function recordAutoresearchHandoffChoice(input: {
 	);
 }
 
+/** Bind an explicit request handoff preference in trusted mission state without an Ask response. */
+export async function recordExplicitAutoresearchHandoffChoice(input: {
+	cwd: string;
+	sessionId?: string | null;
+	handoffChoice?: AutoresearchHandoffChoiceSelection;
+	expectedMissionId?: string;
+}): Promise<AutoresearchMission> {
+	const selection = normalizeAutoresearchHandoffChoiceSelection(input.handoffChoice, "handoff-choice");
+	if (!selection) throw new AutoresearchCommandError(2, "handoff-choice requires --handoff-target");
+	const state = await prepareAutoresearchHandoffState(input.cwd, input.sessionId);
+	if (!state.missionExists || !state.missionId) {
+		throw new AutoresearchCommandError(1, "autoresearch handoff choice requires an active mission");
+	}
+	if (input.expectedMissionId !== undefined && state.missionId !== input.expectedMissionId) {
+		throw new AutoresearchCommandError(
+			1,
+			"autoresearch handoff choice mission generation changed; refusing to record a different mission",
+		);
+	}
+	return recordAutoresearchHandoffChoice({
+		cwd: input.cwd,
+		sessionId: input.sessionId,
+		expectedMissionId: state.missionId,
+		target: selection.target,
+		...(selection.executionBoundary ? { executionBoundary: selection.executionBoundary } : {}),
+		...(selection.selectedOption ? { selectedOption: selection.selectedOption } : {}),
+	});
+}
+
 /** Read the trusted verdict-handoff selection plus conclusion status for native handoff enforcement. */
 export async function readAutoresearchHandoffState(
 	cwd: string,
@@ -635,6 +668,40 @@ function normalizeMetricContract(
 	return result;
 }
 
+export interface AutoresearchHandoffChoiceSelection {
+	target: Exclude<AutoresearchHandoffChoiceTarget, "custom">;
+	executionBoundary?: RalplanExecutionBoundary;
+	selectedOption?: string;
+}
+
+function normalizeAutoresearchHandoffChoiceSelection(
+	selection: AutoresearchHandoffChoiceSelection | undefined,
+	context: string,
+): Omit<AutoresearchHandoffChoice, "recordedAt"> | undefined {
+	if (!selection) return undefined;
+	const target = selection.target;
+	if (target !== "ralplan" && target !== "deep-interview" && target !== "stop") {
+		throw new AutoresearchCommandError(2, `${context}: handoff target must be ralplan, deep-interview, or stop`);
+	}
+	const rawBoundary = selection.executionBoundary;
+	const executionBoundary = rawBoundary === undefined ? undefined : parseRalplanExecutionBoundary(rawBoundary);
+	if (rawBoundary !== undefined && executionBoundary === undefined) {
+		throw new AutoresearchCommandError(2, `${context}: --execution-boundary must be plan-only or approval-required`);
+	}
+	if (target === "ralplan" && executionBoundary === undefined) {
+		throw new AutoresearchCommandError(2, `${context}: a ralplan handoff requires --execution-boundary`);
+	}
+	if (target !== "ralplan" && executionBoundary !== undefined) {
+		throw new AutoresearchCommandError(2, `${context}: --execution-boundary only applies to a ralplan handoff`);
+	}
+	const selectedOption = selection.selectedOption?.trim();
+	return {
+		target,
+		...(executionBoundary ? { executionBoundary } : {}),
+		...(selectedOption ? { selectedOption } : {}),
+	};
+}
+
 /** write verb: persist the mission after cold-intake clarification. Mode is required. */
 export async function autoresearchWrite(input: {
 	cwd: string;
@@ -648,6 +715,7 @@ export async function autoresearchWrite(input: {
 	primaryMetric?: string;
 	metricUnit?: string;
 	metricDirection?: string;
+	handoffChoice?: AutoresearchHandoffChoiceSelection;
 }): Promise<AutoresearchWriteReceipt> {
 	const objective = input.objective.trim();
 	if (!objective) throw new AutoresearchCommandError(2, "autoresearch mission objective is required");
@@ -657,6 +725,7 @@ export async function autoresearchWrite(input: {
 	// AC-16: hard fail at the write boundary; mode is never inferred.
 	assertAutoresearchMode(input.mode, "write intake");
 	const metric = normalizeMetricContract(input, "write intake");
+	const handoffChoice = normalizeAutoresearchHandoffChoiceSelection(input.handoffChoice, "write intake");
 	const resolvedSessionId =
 		input.sessionId?.trim() ||
 		resolveGjcSessionForWrite(input.cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
@@ -672,6 +741,11 @@ export async function autoresearchWrite(input: {
 			}
 			const now = new Date().toISOString();
 			const sameMission = existing?.slug === slug;
+			const selectedHandoffChoice = handoffChoice
+				? { ...handoffChoice, recordedAt: now }
+				: sameMission
+					? existing?.handoffChoice
+					: undefined;
 			const mission: AutoresearchMission = {
 				objective,
 				mode: input.mode,
@@ -681,6 +755,7 @@ export async function autoresearchWrite(input: {
 				slug,
 				intake: "cold",
 				missionId: sameMission ? (existing.missionId ?? crypto.randomUUID()) : crypto.randomUUID(),
+				...(selectedHandoffChoice ? { handoffChoice: selectedHandoffChoice } : {}),
 				createdAt: sameMission ? existing.createdAt : now,
 				updatedAt: now,
 				...metric,
@@ -1170,7 +1245,9 @@ export async function autoresearchIntake(input: {
 	specPath: string;
 	assumptions?: string[];
 	sessionId?: string | null;
+	handoffChoice?: AutoresearchHandoffChoiceSelection;
 }): Promise<AutoresearchIntakeReceipt> {
+	const handoffChoice = normalizeAutoresearchHandoffChoiceSelection(input.handoffChoice, "intake");
 	const resolvedSpecPath = path.resolve(input.cwd, input.specPath);
 	let specText: string;
 	try {
@@ -1201,6 +1278,11 @@ export async function autoresearchIntake(input: {
 			}
 			const now = new Date().toISOString();
 			const sameMission = existing?.slug === parsed.slug;
+			const selectedHandoffChoice = handoffChoice
+				? { ...handoffChoice, recordedAt: now }
+				: sameMission
+					? existing?.handoffChoice
+					: undefined;
 			const mission: AutoresearchMission = {
 				objective: parsed.objective,
 				mode: parsed.mode,
@@ -1209,6 +1291,7 @@ export async function autoresearchIntake(input: {
 				assumptions: dedupeStrings([...parsed.assumptions, ...(input.assumptions ?? [])]),
 				slug: parsed.slug,
 				intake: "handoff",
+				...(selectedHandoffChoice ? { handoffChoice: selectedHandoffChoice } : {}),
 				missionId: sameMission ? (existing.missionId ?? crypto.randomUUID()) : crypto.randomUUID(),
 				createdAt: sameMission ? existing.createdAt : now,
 				updatedAt: now,
@@ -1468,10 +1551,11 @@ function renderAutoresearchHelp(): string {
 		"",
 		"USAGE",
 		"  $ gjc autoresearch [--spec <path>] [--json] [goal...]",
-		"  $ gjc autoresearch intake --spec <path> [--assumption <text>] [--json]",
+		"  $ gjc autoresearch intake --spec <path> [--assumption <text>] [--handoff-target <target>] [--execution-boundary <boundary>] [--json]",
 		"  $ gjc autoresearch read [--json]",
 		"  $ gjc autoresearch clear [--json]",
-		"  $ gjc autoresearch write --goal <goal> --mode <web|mixed|data> --slug <slug> [--deliverable <text>] [--constraint <text>] [--assumption <text>] [--json]",
+		"  $ gjc autoresearch handoff-choice --handoff-target <ralplan|deep-interview|stop> [--execution-boundary <plan-only|approval-required>] [--json]",
+		"  $ gjc autoresearch write --goal <goal> --mode <web|mixed|data> --slug <slug> [--deliverable <text>] [--constraint <text>] [--assumption <text>] [--handoff-target <target>] [--execution-boundary <boundary>] [--json]",
 		"  $ gjc autoresearch log-run --run-id <id> --status <status> --description <text> [--metric <number>] [--json]",
 		"  $ gjc autoresearch verdict --status-json <object> --evidence <text> --evaluator <id> [--caveat <text>] [--json]",
 		"  $ gjc autoresearch critic --status-json <object> --evidence <text> --evaluator <id> [--caveat <text>] [--json]",
@@ -1491,6 +1575,8 @@ function renderAutoresearchHelp(): string {
 		"  log-run          Append one research run receipt to the mission ledger.",
 		"  verdict          Append the structured mission verdict receipt.",
 		"  critic           Append an optional structured critic receipt.",
+		"  handoff-choice   Bind an explicit request handoff preference in mission state",
+		"                   without an Ask answer. ralplan requires --execution-boundary.",
 		"      --json       Output a machine-readable receipt.",
 		"",
 		"STATE",
@@ -1524,6 +1610,39 @@ function assertOnlyAutoresearchFlags(args: readonly string[], allowed: readonly 
 		if (!allowed.includes(arg)) throw new AutoresearchCommandError(2, `unknown flag for gjc autoresearch: ${arg}`);
 		if (arg !== "--json") index += 1;
 	}
+}
+
+function parseAutoresearchHandoffChoiceFlags(
+	args: readonly string[],
+	context: string,
+): AutoresearchHandoffChoiceSelection | undefined {
+	const targets = repeatedFlagValues(args, "--handoff-target");
+	if (targets.length > 1) {
+		throw new AutoresearchCommandError(2, `${context}: --handoff-target may be specified only once`);
+	}
+	const selectedOptions = repeatedFlagValues(args, "--handoff-option");
+	if (selectedOptions.length > 1) {
+		throw new AutoresearchCommandError(2, `${context}: --handoff-option may be specified only once`);
+	}
+	const boundary = parseRalplanExecutionBoundaryArgs(args);
+	const target = targets[0]?.trim();
+	if (target === undefined) {
+		if (boundary.present || selectedOptions.length > 0) {
+			throw new AutoresearchCommandError(
+				2,
+				`${context}: --execution-boundary and --handoff-option require --handoff-target`,
+			);
+		}
+		return undefined;
+	}
+	if (boundary.present && "error" in boundary) {
+		throw new AutoresearchCommandError(2, `${context}: ${boundary.error}`);
+	}
+	return {
+		target: target as AutoresearchHandoffChoiceSelection["target"],
+		...(boundary.present ? { executionBoundary: boundary.value } : {}),
+		...(selectedOptions[0] ? { selectedOption: selectedOptions[0] } : {}),
+	};
 }
 
 function requiredFlagValue(args: readonly string[], flag: string): string {
@@ -1712,8 +1831,12 @@ export async function runNativeAutoresearchCommand(
 				"--primary-metric",
 				"--metric-unit",
 				"--metric-direction",
+				"--handoff-target",
+				"--handoff-option",
+				"--execution-boundary",
 				"--json",
 			]);
+			const handoffChoice = parseAutoresearchHandoffChoiceFlags(args, "write");
 			const objective = flagValue(args, "--goal");
 			const mode = flagValue(args, "--mode");
 			const slug = flagValue(args, "--slug");
@@ -1731,6 +1854,7 @@ export async function runNativeAutoresearchCommand(
 				primaryMetric: flagValue(args, "--primary-metric"),
 				metricUnit: flagValue(args, "--metric-unit"),
 				metricDirection: flagValue(args, "--metric-direction"),
+				...(handoffChoice ? { handoffChoice } : {}),
 			});
 			await reconcileAutoresearchState(cwd, receipt.mission);
 			return {
@@ -1799,6 +1923,33 @@ export async function runNativeAutoresearchCommand(
 				'unknown verb "report" — the report verb was removed; missions end at verdict and the ledger is the record',
 			);
 		}
+		if (verb === "handoff-choice") {
+			assertOnlyAutoresearchFlags(args.slice(1), [
+				"--handoff-target",
+				"--handoff-option",
+				"--execution-boundary",
+				"--mission-id",
+				"--json",
+			]);
+			const handoffChoice = parseAutoresearchHandoffChoiceFlags(args, "handoff-choice");
+			if (!handoffChoice) throw new AutoresearchCommandError(2, "handoff-choice requires --handoff-target");
+			const mission = await recordExplicitAutoresearchHandoffChoice({
+				cwd,
+				handoffChoice,
+				expectedMissionId: flagValue(args, "--mission-id")?.trim() || undefined,
+			});
+			await reconcileAutoresearchState(cwd, mission);
+			return {
+				status: 0,
+				stdout: hasFlag(args, "--json")
+					? renderCliWriteReceipt({
+							ok: true,
+							mission,
+							mission_path: getAutoresearchPaths(cwd).missionPath,
+						})
+					: `autoresearch handoff_target=${mission.handoffChoice?.target ?? ""}\n`,
+			};
+		}
 		if (verb === "handoff") {
 			throw new AutoresearchCommandError(
 				2,
@@ -1806,7 +1957,15 @@ export async function runNativeAutoresearchCommand(
 			);
 		}
 		if (verb === "intake") {
-			assertOnlyAutoresearchFlags(args.slice(1), ["--spec", "--assumption", "--json"]);
+			assertOnlyAutoresearchFlags(args.slice(1), [
+				"--spec",
+				"--assumption",
+				"--handoff-target",
+				"--handoff-option",
+				"--execution-boundary",
+				"--json",
+			]);
+			const handoffChoice = parseAutoresearchHandoffChoiceFlags(args, "intake");
 			const intakeSpecPath = requiredFlagValue(args, "--spec").trim();
 			if (intakeSpecPath === "") {
 				return { status: 2, stderr: "--spec requires a non-empty path\n" };
@@ -1816,6 +1975,7 @@ export async function runNativeAutoresearchCommand(
 				cwd,
 				specPath: intakeSpecPath,
 				assumptions: repeatedFlagValues(args, "--assumption"),
+				...(handoffChoice ? { handoffChoice } : {}),
 			});
 			await reconcileAutoresearchState(cwd, receipt.mission);
 			return {
@@ -1839,11 +1999,21 @@ export async function runNativeAutoresearchCommand(
 			if (specPath.trim() === "") {
 				return { status: 2, stderr: "--spec requires a non-empty path\n" };
 			}
+			assertOnlyAutoresearchFlags(args, [
+				"--spec",
+				"--assumption",
+				"--handoff-target",
+				"--handoff-option",
+				"--execution-boundary",
+				"--json",
+			]);
+			const handoffChoice = parseAutoresearchHandoffChoiceFlags(args, "intake");
 			const json = hasFlag(args, "--json");
 			const receipt = await autoresearchIntake({
 				cwd,
 				specPath: specPath.trim(),
 				assumptions: repeatedFlagValues(args, "--assumption"),
+				...(handoffChoice ? { handoffChoice } : {}),
 			});
 			await reconcileAutoresearchState(cwd, receipt.mission);
 			return {

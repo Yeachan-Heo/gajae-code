@@ -2048,6 +2048,59 @@ describe("autoresearch intake (AC-14..AC-15)", () => {
 		expect(read.mission?.metricDirection).toBe("higher");
 	});
 
+	it("binds an explicit headless handoff preference through write and handoff-choice", async () => {
+		const root = await tempDir();
+		const write = await runNativeAutoresearchCommand(
+			[
+				"write",
+				"--goal",
+				"Raise parser throughput",
+				"--mode",
+				"data",
+				"--slug",
+				"parser-throughput",
+				"--handoff-target",
+				"ralplan",
+				"--execution-boundary",
+				"plan-only",
+				"--json",
+			],
+			root,
+		);
+		expect(write.status, write.stderr).toBe(0);
+		expect((await readAutoresearchHandoffState(root, TEST_SESSION_ID)).selection).toMatchObject({
+			target: "ralplan",
+			executionBoundary: "plan-only",
+		});
+
+		const update = await runNativeAutoresearchCommand(
+			["handoff-choice", "--handoff-target", "ralplan", "--execution-boundary", "approval-required", "--json"],
+			root,
+		);
+		expect(update.status, update.stderr).toBe(0);
+		expect((await readAutoresearchHandoffState(root, TEST_SESSION_ID)).selection).toMatchObject({
+			target: "ralplan",
+			executionBoundary: "approval-required",
+		});
+
+		const invalid = await runNativeAutoresearchCommand(
+			[
+				"write",
+				"--goal",
+				"Raise parser throughput",
+				"--mode",
+				"data",
+				"--slug",
+				"invalid-handoff",
+				"--handoff-target",
+				"ralplan",
+			],
+			await tempDir(),
+		);
+		expect(invalid.status).toBe(2);
+		expect(invalid.stderr).toContain("requires --execution-boundary");
+	});
+
 	it("log-run reuses the supplied pending run identity", async () => {
 		const root = await tempDir();
 		await runNativeAutoresearchCommand(

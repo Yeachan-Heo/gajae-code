@@ -76,6 +76,8 @@ describe("autoresearch skill intake and verdict handoff", () => {
 		expect(intake).toContain("do not call or simulate `ask`");
 		expect(intake).toContain("persist each one in the mission's `assumptions` array");
 		expect(intake).toContain("--assumption <text>");
+		expect(intake).toContain("--handoff-target <ralplan|deep-interview|stop>");
+		expect(handoff).toContain("gjc autoresearch handoff-choice");
 		expect(handoff).toContain("use the recorded no-handoff assumption");
 		expect(handoff).toContain("do not call or simulate `ask`");
 	});
