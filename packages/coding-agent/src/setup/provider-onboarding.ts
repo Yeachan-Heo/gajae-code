@@ -956,10 +956,11 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 		const provider = validated.providerId;
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		const carriesEnv = validated.preset !== undefined || entry.apiKeyEnv === validated.apiKey;
+		const brokerBacked = store.snapshotBacked !== false;
 		// A pasted key is not published until after rename. Even unresolved rows and
 		// sign-ins can therefore follow the provider. A broker snapshot cannot exclude a race.
 		if (
-			store.snapshotBacked !== false ||
+			brokerBacked ||
 			!store.underCredentialWriteLock ||
 			!store.listCredentialInventory ||
 			!store.hasRuntimeApiKey ||
@@ -971,7 +972,9 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 					(carriesEnv && $rotatingCredentialEnv(validated.apiKey)?.trim())))
 		) {
 			throw new Error(
-				`Cannot replace provider '${provider}' across origins while it may have credentials. Use a different provider id for the new address, or remove the old credentials first with \`gjc accounts logout ${provider} --all\`.`,
+				brokerBacked
+					? `Cannot replace provider '${provider}' across origins while credentials come from a credential broker. Use a different provider id for the new address.`
+					: `Cannot replace provider '${provider}' across origins while it may have credentials. Use a different provider id for the new address, or remove the old credentials first with \`gjc accounts logout ${provider} --all\`.`,
 			);
 		}
 	};

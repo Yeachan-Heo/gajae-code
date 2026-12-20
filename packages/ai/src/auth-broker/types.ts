@@ -118,6 +118,17 @@ export interface CredentialIfAbsentUploadResponse {
 	entries: AuthCredentialSnapshotEntry[];
 }
 
+/** POST /v1/credential/bind-origin request body. */
+export interface CredentialBindOriginRequest {
+	provider: string;
+	baseUrl: string;
+}
+
+/** POST /v1/credential/bind-origin response body. */
+export interface CredentialBindOriginResponse {
+	bound: number;
+}
+
 /**
  * SSE event kinds emitted on `GET /v1/snapshot/stream`. The same value is set
  * as the SSE `event:` name (load-bearing for clients) **and** embedded as a

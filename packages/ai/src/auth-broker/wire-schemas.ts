@@ -284,6 +284,20 @@ export const credentialReplaceRequestSchema = z
 
 export const credentialReplaceResponseSchema = z.object({ ok: z.literal(true) }).strict();
 
+export const credentialBindOriginRequestSchema = z
+	.object({
+		provider: z.string().min(1),
+		baseUrl: z
+			.string()
+			.min(1)
+			.refine(value => resolveMCPOAuthResourceOrigin(value) !== undefined, {
+				message: "baseUrl must be a canonical HTTP(S) URL",
+			}),
+	})
+	.strict();
+
+export const credentialBindOriginResponseSchema = z.object({ bound: z.number().int().min(0) }).strict();
+
 export const credentialUploadRequestSchema = z
 	.object({
 		provider: z.string().min(1),

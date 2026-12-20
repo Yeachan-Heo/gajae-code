@@ -23,6 +23,7 @@ import {
 import { cleanReason } from "./redact";
 import { AuthBrokerRefresher, type AuthBrokerRefresherSchedule } from "./refresher";
 import type {
+	CredentialBindOriginResponse,
 	CredentialDisableResponse,
 	CredentialIfAbsentUploadResponse,
 	CredentialMetadataResponse,
@@ -47,6 +48,7 @@ import {
 	DEFAULT_STREAM_KEEPALIVE_MS,
 } from "./types";
 import {
+	credentialBindOriginRequestSchema,
 	credentialDisableRequestSchema,
 	credentialRefreshRequestSchema,
 	credentialReplaceRequestSchema,
@@ -835,6 +837,25 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					} catch (error) {
 						const message = cleanReason(error) ?? "Credential import failed";
 						logger.warn("auth-broker upload-if-provider-empty failed", { provider, type: credential.type, peer });
+						return json(500, { error: message });
+					}
+				}
+				if (req.method === "POST" && pathname === "/v1/credential/bind-origin") {
+					const parsed = await parseBody(req, credentialBindOriginRequestSchema);
+					if (!parsed.ok) return parsed.response;
+					const { provider, baseUrl } = parsed.data;
+					try {
+						const bound = await opts.storage.bindUnboundCredentialsToOrigin(provider, baseUrl);
+						logger.info("auth-broker credential origins bound", {
+							provider,
+							bound,
+							peer,
+						});
+						const response: CredentialBindOriginResponse = { bound };
+						return json(200, response);
+					} catch (error) {
+						const message = cleanReason(error) ?? "Credential origin binding failed";
+						logger.warn("auth-broker credential origin binding failed", { provider, peer, error: message });
 						return json(500, { error: message });
 					}
 				}

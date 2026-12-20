@@ -522,6 +522,14 @@ export class ProviderSetupControls {
 	 * - without a pasted key: the saved entry's own key, headers or request-transform fields
 	 *   (`savedSends`, see {@link entrySendsCredential}) and the config override.
 	 */
+	#previousEndpointUrl(provider: string, configuredBaseUrl: string | undefined): string | undefined {
+		return (
+			configuredBaseUrl ??
+			this.#session.modelRegistry.getProviderBaseUrl(provider) ??
+			ENDPOINTS[provider]?.defaultBaseUrl
+		);
+	}
+
 	#movesCredential(
 		provider: string,
 		configuredBaseUrl: string | undefined,
@@ -529,11 +537,7 @@ export class ProviderSetupControls {
 		savedSends: boolean,
 		pastedKey: boolean,
 	): boolean {
-		const previous = endpointOrigin(
-			configuredBaseUrl ??
-				this.#session.modelRegistry.getProviderBaseUrl(provider) ??
-				ENDPOINTS[provider]?.defaultBaseUrl,
-		);
+		const previous = endpointOrigin(this.#previousEndpointUrl(provider, configuredBaseUrl));
 		if (previous === undefined || previous === endpointOrigin(baseUrl)) return false;
 		const auth = this.#session.modelRegistry.authStorage;
 		if (auth.hasRuntimeApiKey(provider) || this.#hasCredentialRow(provider) || this.#brokerStore()) return true;
@@ -997,9 +1001,15 @@ export class ProviderSetupControls {
 				refuseMove();
 				// Pin legacy unbound rows to the address they were already sent to before the move,
 				// so neither a kept key nor a crash after the rename can pair them with the new
-				// origin (#8202). Existing bindings are left untouched.
-				if (prior && endpointOrigin(prior) && endpointOrigin(prior) !== endpointOrigin(baseUrl)) {
-					if ((await auth.bindUnboundCredentialsToOrigin(provider, prior)) > 0 && spec.keyless) {
+				// origin (#8202). Use the same prior origin as the move guard, including the
+				// registry and provider default endpoints. Existing bindings are left untouched.
+				const priorEndpoint = this.#previousEndpointUrl(provider, prior);
+				if (
+					priorEndpoint &&
+					endpointOrigin(priorEndpoint) &&
+					endpointOrigin(priorEndpoint) !== endpointOrigin(baseUrl)
+				) {
+					if ((await auth.bindUnboundCredentialsToOrigin(provider, priorEndpoint)) > 0 && spec.keyless) {
 						credentialRows = auth.listCredentialRemovalTargets(storageProvider);
 					}
 				}

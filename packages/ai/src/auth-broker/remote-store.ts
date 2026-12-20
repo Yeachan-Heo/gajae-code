@@ -1048,6 +1048,26 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		};
 	}
 
+	/**
+	 * Bind legacy unbound rows on the broker in one transaction. A client-side replacement
+	 * from the cached snapshot would drop rows another peer added or updated after the snapshot.
+	 */
+	async bindUnboundCredentialsToOriginRemote(provider: string, baseUrl: string): Promise<number> {
+		try {
+			const { bound } = await this.#client.bindCredentialsToOrigin(provider, baseUrl);
+			await this.refreshSnapshot();
+			return bound;
+		} catch (error) {
+			if (error instanceof AuthBrokerError && error.status === 404) {
+				throw new AuthBrokerError(
+					"Upgrade the auth broker to support binding legacy credentials before an endpoint move.",
+					{ status: 404, cause: error },
+				);
+			}
+			throw error;
+		}
+	}
+
 	/** Never emulate replacement with separate disable and upload requests. */
 	async replaceAuthCredentialsRemote(
 		provider: string,

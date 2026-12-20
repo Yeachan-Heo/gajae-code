@@ -11,6 +11,7 @@ import type { AuthCredential } from "../auth-storage";
 import type { Provider } from "../types";
 import { isBrokerRestrictedLocalInferenceCredential } from "./local-inference-credentials";
 import type {
+	CredentialBindOriginResponse,
 	CredentialDisableRequest,
 	CredentialDisableResponse,
 	CredentialIfAbsentUploadResponse,
@@ -31,6 +32,7 @@ import {
 	AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION,
 } from "./types";
 import {
+	credentialBindOriginResponseSchema,
 	credentialDisableResponseSchema,
 	credentialIfAbsentUploadResponseSchema,
 	credentialMetadataResponseSchema,
@@ -445,6 +447,19 @@ export class AuthBrokerClient {
 			maxRetries: 0,
 			signal,
 		});
+	}
+
+	async bindCredentialsToOrigin(
+		provider: string,
+		baseUrl: string,
+		signal?: AbortSignal,
+	): Promise<CredentialBindOriginResponse> {
+		return this.#request("POST", "/v1/credential/bind-origin", {
+			body: { provider, baseUrl },
+			schema: credentialBindOriginResponseSchema,
+			maxRetries: 0,
+			signal,
+		}) as Promise<CredentialBindOriginResponse>;
 	}
 
 	async #request<TSchema extends ZodType>(

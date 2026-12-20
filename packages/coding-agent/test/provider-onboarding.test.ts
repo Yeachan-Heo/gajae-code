@@ -2611,6 +2611,52 @@ describe("provider onboarding precommit cancellation", () => {
 		}
 	});
 
+	it("tells broker-backed sessions to use a different provider id instead of local logout", async () => {
+		const modelsPath = await tempModelsPath();
+		const providerId = "broker-move";
+		const oldBase = "https://old.broker-move.example/v1";
+		const newBase = "https://new.broker-move.example/v1";
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({
+				providers: {
+					[providerId]: {
+						baseUrl: oldBase,
+						api: "openai-responses",
+						models: [{ id: "old-model" }],
+					},
+				},
+			}),
+		);
+		const brokerStore = {
+			snapshotBacked: true,
+			exportSnapshot: () => ({ generation: 1, generatedAt: Date.now(), credentials: [] }),
+			set: async () => undefined,
+			remove: async () => undefined,
+			disableCredentialById: () => false,
+			reload: async () => undefined,
+		};
+		const failure = await addApiCompatibleProvider({
+			compatibility: "openai",
+			providerId,
+			baseUrl: newBase,
+			apiKey: "sk-new-secret",
+			models: ["new-model"],
+			modelsPath,
+			force: true,
+			authStorage: brokerStore,
+		}).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		const message = failure instanceof Error ? failure.message : String(failure);
+		expect(message).toContain("across origins");
+		expect(message).toContain("Use a different provider id for the new address");
+		expect(message).not.toContain("gjc accounts logout");
+		expect(message).not.toContain("auth-broker logout");
+		expect(await Bun.file(modelsPath).text()).toContain(oldBase);
+	});
+
 	it("pins legacy stored credentials to the old origin before a confirmed move", async () => {
 		const modelsPath = await tempModelsPath();
 		const providerId = "legacy-move";

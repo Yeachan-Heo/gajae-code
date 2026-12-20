@@ -643,7 +643,8 @@ export interface AuthCredentialStore {
 	/**
 	 * Atomically bind every active stored credential row of `provider` that has no recorded origin
 	 * to `baseUrl`'s canonical origin. Existing bindings, concurrent additions, removals, and
-	 * updates are left untouched. Returns the number of rows bound. Absent on remote stores.
+	 * updates are left untouched. Returns the number of rows bound. Absent on remote stores, which
+	 * use {@link bindUnboundCredentialsToOriginRemote}.
 	 */
 	bindUnboundCredentialsToOrigin?(provider: string, baseUrl: string): number;
 	/**
@@ -822,6 +823,13 @@ export interface AuthCredentialStore {
 	 * `replaceAuthCredentialsForProvider`.
 	 */
 	replaceAuthCredentialsRemote?(provider: string, credentials: AuthCredential[]): Promise<StoredAuthCredential[]>;
+	/**
+	 * Optional async write hook to bind legacy unbound rows for `provider` to `baseUrl`'s
+	 * canonical origin on the authoritative remote store. Continuing from the local snapshot
+	 * would replace the provider's full row list and could discard or overwrite concurrent writes.
+	 * Returns the number of rows bound and refreshes the snapshot.
+	 */
+	bindUnboundCredentialsToOriginRemote?(provider: string, baseUrl: string): Promise<number>;
 	/**
 	 * Optional async write hook for clearing every credential for a provider
 	 * (logout or a provider-wide invalidation). Remote stores must perform this
@@ -4328,35 +4336,37 @@ export class AuthStorage {
 	/**
 	 * Bind every stored credential for `provider` that has no recorded origin to `baseUrl`'s
 	 * canonical origin. Existing bindings are left untouched, so a key entered for one endpoint
-	 * never follows a provider move. Returns the number of credentials that gained a binding.
+	 * never follows a provider move. The store performs the update in its own transaction, so
+	 * concurrent additions, removals, and token updates are preserved. Returns the number of
+	 * credentials that gained a binding.
 	 */
 	async bindUnboundCredentialsToOrigin(provider: string, baseUrl: string): Promise<number> {
 		const storageProvider = resolveOAuthStorageProvider(provider);
-		const bind = this.#store.bindUnboundCredentialsToOrigin;
-		if (bind) {
-			const changed = bind.call(this.#store, storageProvider, baseUrl);
-			if (changed > 0) {
-				const latestRows = this.#store.listAuthCredentials(storageProvider);
-				this.#setStoredCredentials(
-					storageProvider,
-					latestRows.map(row => ({ id: row.id, credential: row.credential, revision: row.revision })),
-				);
-				this.#resetProviderAssignments(storageProvider);
-			}
+		const remoteBind = this.#store.bindUnboundCredentialsToOriginRemote;
+		if (remoteBind) {
+			const changed = await remoteBind.call(this.#store, storageProvider, baseUrl);
+			const latestRows = this.#store.listAuthCredentials(storageProvider);
+			this.#setStoredCredentials(
+				storageProvider,
+				latestRows.map(row => ({ id: row.id, credential: row.credential, revision: row.revision })),
+			);
+			if (changed > 0) this.#resetProviderAssignments(storageProvider);
 			return changed;
 		}
-		const entries = this.#getStoredCredentials(storageProvider);
-		let changed = 0;
-		const bound = entries.map(entry => {
-			if (entry.credential.origin !== undefined) return entry.credential;
-			changed += 1;
-			return bindCredentialToOrigin(entry.credential, baseUrl);
-		});
-		if (changed === 0) return 0;
-		await this.set(storageProvider, bound);
+		const bind = this.#store.bindUnboundCredentialsToOrigin;
+		if (!bind) throw new Error("This credential store cannot bind legacy credentials atomically.");
+		const changed = bind.call(this.#store, storageProvider, baseUrl);
+		if (changed > 0) {
+			const latestRows = this.#store.listAuthCredentials(storageProvider);
+			this.#setStoredCredentials(
+				storageProvider,
+				latestRows.map(row => ({ id: row.id, credential: row.credential, revision: row.revision })),
+			);
+			this.#resetProviderAssignments(storageProvider);
+		}
 		return changed;
 	}
-
+	/**
 	/**
 	 * Store a pasted API key, replacing the provider's API-key rows, unless the provider has an
 	 * active sign-in (non-API-key credential); returns `false` and changes nothing in that case.
