@@ -394,6 +394,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				}
 				this.#requestRender();
 			});
+			const pending = this.#detail.pendingSteerDraft();
+			if (pending !== undefined && this.#composer.getValue() === "") this.#composer.setValue(pending);
 			this.#detail.start();
 			return;
 		}

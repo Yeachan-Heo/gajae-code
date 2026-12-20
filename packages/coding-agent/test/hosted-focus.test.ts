@@ -82,7 +82,7 @@ async function fixture() {
 	};
 	const view = () => Bun.stripANSI(overlay.render(80).join("\n"));
 	await flush();
-	return { keys, view, listeners, children, sent, overlay, service, a, closed: () => closed };
+	return { keys, view, listeners, children, sent, overlay, service, registry, a, closed: () => closed };
 }
 test("hosted focus follows tools, restores manual anchors and isolates drafts", async () => {
 	const f = await fixture();
@@ -135,6 +135,34 @@ test("ambiguous delivery retries with the same request identity", async () => {
 	expect(refs).toHaveLength(2);
 	expect(refs[0]).toBe(refs[1]);
 	expect(f.view()).toContain("Steer acknowledged");
+});
+test("reopening hosted focus restores an unconfirmed steer draft", async () => {
+	const f = await fixture();
+	const refs: string[] = [];
+	f.children.get("alpha")!.steer = async (_, ref) => {
+		refs.push(ref);
+		if (refs.length === 1) throw Object.assign(new Error("lost"), { phase: "ambiguous" });
+		return "acknowledged";
+	};
+	f.keys("i", "retain", "\r");
+	await flush();
+	expect(f.view()).toContain("Delivery unconfirmed");
+	f.overlay.dispose();
+	const reopened = new SessionObserverOverlayComponent(f.registry, () => {}, [], {
+		hosted: () => f.service.focusRoster(),
+		service: f.service,
+	});
+	await flush();
+	const reopenedView = () => Bun.stripANSI(reopened.render(80).join("\n"));
+	reopened.handleInput("i");
+	expect(reopenedView()).toContain("retain");
+	reopened.handleInput("\r");
+	await flush();
+	expect(refs).toHaveLength(2);
+	expect(refs[1]).toBe(refs[0]);
+	expect(reopenedView()).toContain("Steer acknowledged");
+	reopened.dispose();
+	await f.service.dispose();
 });
 test("live tool is scoped to the attached child and retired on close", async () => {
 	const f = await fixture();

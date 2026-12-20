@@ -8,6 +8,10 @@ export type FocusService = Pick<SubsessionService, "subscribeFocus" | "assertFoc
 // Keep an uncertain request's identity across closing and reopening the overlay.
 const unconfirmed = new WeakMap<FocusService, Map<string, { text: string; key: string }>>();
 
+function pendingKey(target: HostedFocusTarget): string {
+	return JSON.stringify([target.handle, target.turn.clientRef]);
+}
+
 /** One selected attachment. Subscribe before reading; never install a retired snapshot. */
 export class HostedFocus {
 	readonly live: Pick<ObservableSession, "liveMessage" | "liveTools"> = {};
@@ -19,11 +23,14 @@ export class HostedFocus {
 	#reading = false;
 	#dirty = false;
 	#continuation?: { cursor: string; partial: boolean };
+	pendingSteerDraft(): string | undefined {
+		return unconfirmed.get(this.service)?.get(pendingKey(this.target))?.text;
+	}
 	async steer(text: string) {
 		const { service, target } = this;
 		const pending = unconfirmed.get(service) ?? new Map<string, { text: string; key: string }>();
 		unconfirmed.set(service, pending);
-		const run = JSON.stringify([target.handle, target.turn.clientRef]);
+		const run = pendingKey(target);
 		const prior = pending.get(run);
 		if (prior && prior.text !== text) throw new Error("Delivery unconfirmed; retry the original draft first.");
 		const request = prior ?? { text, key: crypto.randomUUID() };
