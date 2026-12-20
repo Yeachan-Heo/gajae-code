@@ -286,7 +286,7 @@ describe("durable session exit receipts", () => {
 		const sessionId = "deleted-receipt-session";
 		const index = await new SessionIndex(agentDir).open();
 		const registration = await registerHost(index, agentDir, { sessionId, hostIncarnation: "host-a" });
-		await index.append({
+		const deleted = await index.append({
 			type: "session_deleted",
 			sessionId,
 			locator: registration.locator,
@@ -296,7 +296,11 @@ describe("durable session exit receipts", () => {
 		});
 		const receipts = await index.listExitReceipts({ sessionId, hostIncarnation: "host-a" });
 		expect(receipts).toHaveLength(1);
-		expect(receipts[0]).toMatchObject({ reason: "session_deleted" });
+		expect(receipts[0]).toMatchObject({
+			reason: "session_deleted",
+			source: "terminal_event",
+			indexSeq: deleted.indexSeq,
+		});
 	});
 
 	it("records one host receipt across close-then-delete and acknowledges it by host identity", async () => {
@@ -554,6 +558,144 @@ describe("durable session exit receipts", () => {
 		});
 	});
 
+	it("reconciles a stale unacknowledged sidecar to the latest terminal event provenance", async () => {
+		const agentDir = await tempAgentDir("gjc-exit-receipt-stale-provenance-");
+		const sessionId = "stale-provenance-session";
+		const index = await new SessionIndex(agentDir).open();
+		const registration = await registerHost(index, agentDir, {
+			sessionId,
+			hostIncarnation: "host-a",
+			endpointGeneration: 1,
+			pid: 4_194_304,
+			endpointFileId: "endpoint-file-a",
+		});
+		expect(await index.unregisterIfCurrent(registration, "process_exited")).toBe(true);
+		const stale = (await index.listExitReceipts({ sessionId, hostIncarnation: "host-a" }))[0]!;
+		expect(stale).toMatchObject({ source: "terminal_event", reason: "process_exited" });
+		const deleted = await index.append({
+			type: "session_deleted",
+			sessionId,
+			locator: registration.locator,
+			endpointGeneration: registration.endpointGeneration,
+			pid: registration.pid,
+			hostIncarnation: registration.hostIncarnation,
+		});
+		const latest = (await index.listExitReceipts({ sessionId, hostIncarnation: "host-a" }))[0]!;
+		expect(latest).toMatchObject({
+			receiptId: stale.receiptId,
+			source: "terminal_event",
+			reason: "session_deleted",
+			indexSeq: deleted.indexSeq,
+		});
+		expect(deleted.indexSeq).toBeGreaterThan(stale.indexSeq!);
+
+		// Simulate a crash after the newer terminal event reached the durable index
+		// but before its sidecar replaced the earlier unacknowledged receipt.
+		const receiptFile = path.join(
+			agentDir,
+			"sdk",
+			"sessions",
+			"exit-receipts",
+			createHash("sha256").update(sessionId).digest("hex"),
+			`${stale.receiptId}.json`,
+		);
+		await fs.writeFile(receiptFile, `${JSON.stringify(stale)}\n`);
+		const broker = new Broker({ agentDir });
+		expect(
+			await broker.handleRequest("session.exit_receipt", { sessionId, hostIncarnation: "host-a" }),
+		).toMatchObject({
+			ok: true,
+			result: {
+				receipt: {
+					receiptId: stale.receiptId,
+					source: "terminal_event",
+					reason: "session_deleted",
+					indexSeq: deleted.indexSeq,
+				},
+			},
+		});
+	});
+
+	it("preserves an acknowledged receipt tombstone while reconciling a newer terminal event", async () => {
+		const agentDir = await tempAgentDir("gjc-exit-receipt-stale-tombstone-");
+		const sessionId = "stale-tombstone-session";
+		const index = await new SessionIndex(agentDir).open();
+		const registration = await registerHost(index, agentDir, {
+			sessionId,
+			hostIncarnation: "host-a",
+			endpointGeneration: 1,
+			pid: 4_194_304,
+		});
+		expect(await index.unregisterIfCurrent(registration, "process_exited")).toBe(true);
+		const stale = (await index.listExitReceipts({ sessionId, hostIncarnation: "host-a" }))[0]!;
+		await index.append({
+			type: "session_deleted",
+			sessionId,
+			locator: registration.locator,
+			endpointGeneration: registration.endpointGeneration,
+			pid: registration.pid,
+			hostIncarnation: registration.hostIncarnation,
+		});
+		const receiptFile = path.join(
+			agentDir,
+			"sdk",
+			"sessions",
+			"exit-receipts",
+			createHash("sha256").update(sessionId).digest("hex"),
+			`${stale.receiptId}.json`,
+		);
+		const acknowledgedAt = 12_345;
+		await fs.writeFile(receiptFile, `${JSON.stringify({ ...stale, acknowledgedAt })}\n`);
+
+		const reopened = await new SessionIndex(agentDir).open();
+		expect(await reopened.listExitReceipts({ sessionId, hostIncarnation: "host-a" })).toEqual([]);
+		const persisted = JSON.parse(await fs.readFile(receiptFile, "utf8")) as Record<string, unknown>;
+		expect(persisted).toMatchObject({ acknowledgedAt, reason: "process_exited", indexSeq: stale.indexSeq });
+	});
+
+	it("marks synthetic process-exit receipts with process_exit provenance and no global indexSeq", async () => {
+		const agentDir = await tempAgentDir("gjc-exit-receipt-synthetic-provenance-");
+		const sessionId = "synthetic-provenance-session";
+		const index = await new SessionIndex(agentDir).open();
+		const registration = await registerHost(index, agentDir, {
+			sessionId,
+			hostIncarnation: "host-uncertain",
+			endpointGeneration: 1,
+			pid: 4_194_304,
+		});
+		await index.append({
+			type: "lifecycle_terminal",
+			sessionId,
+			locator: registration.locator,
+			endpointGeneration: registration.endpointGeneration,
+			pid: registration.pid,
+			hostIncarnation: registration.hostIncarnation,
+			terminalUncertain: true,
+		});
+		// Advance the global index watermark with unrelated activity after the dead
+		// host's last event so a synthetic receipt cannot borrow that sequence.
+		const anchor = await registerHost(index, agentDir, {
+			sessionId: "unrelated-anchor-session",
+			hostIncarnation: "anchor-host",
+			endpointGeneration: 1,
+			pid: process.pid,
+		});
+		expect(anchor.indexSeq).toBeGreaterThan(0);
+		const broker = new Broker({ agentDir });
+		const queried = await broker.handleRequest("session.exit_receipt", {
+			sessionId,
+			hostIncarnation: "host-uncertain",
+		});
+		const receipt = (queried as { result: { receipt: Record<string, unknown> } }).result.receipt;
+		expect(receipt).toMatchObject({
+			sessionId,
+			hostIncarnation: "host-uncertain",
+			source: "process_exit",
+			reason: "process_exited",
+		});
+		expect(receipt).not.toHaveProperty("indexSeq");
+	});
+
 	it("reconstructs receipts from base-format terminal history without incarnation fields", async () => {
 		const agentDir = await tempAgentDir("gjc-exit-receipt-base-format-");
 		const sessionId = "base-format-session";
@@ -710,7 +852,13 @@ describe("durable session exit receipts", () => {
 		await reapDeadSessionRegistrations({ index });
 		const receipts = await index.listExitReceipts({ sessionId, endpointGeneration: 1 });
 		expect(receipts).toHaveLength(1);
-		expect(receipts[0]).toMatchObject({ sessionId, endpointGeneration: 1, reason: "process_exited" });
+		expect(receipts[0]).toMatchObject({
+			sessionId,
+			endpointGeneration: 1,
+			source: "process_exit",
+			reason: "process_exited",
+		});
+		expect(receipts[0]).not.toHaveProperty("indexSeq");
 	});
 
 	it("advances the capped terminal-uncertain sweep past receipts it already materialized", async () => {

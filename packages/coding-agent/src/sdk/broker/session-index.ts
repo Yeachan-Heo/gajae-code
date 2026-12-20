@@ -242,6 +242,9 @@ export type SessionExitReason =
 	| "session_closed"
 	| "session_deleted";
 
+/** Whether the receipt was derived from an indexed terminal event or direct process-exit proof. */
+export type SessionExitReceiptSource = "terminal_event" | "process_exit";
+
 /**
  * Durable proof that one session host incarnation ended. Kept until the client
  * acknowledges it, independent of heartbeat freshness or a later incarnation
@@ -250,6 +253,7 @@ export type SessionExitReason =
  */
 export interface SessionExitReceiptV1 {
 	version: typeof SESSION_EXIT_RECEIPT_VERSION;
+	source: SessionExitReceiptSource;
 	receiptId: string;
 	sessionId: string;
 	locator: SessionLocatorV2;
@@ -264,7 +268,8 @@ export interface SessionExitReceiptV1 {
 	lifecycleRequestId?: string;
 	reason: SessionExitReason;
 	endedAt: number;
-	indexSeq: number;
+	/** Terminal event sequence; present only for `terminal_event` receipts. */
+	indexSeq?: number;
 	acknowledgedAt?: number;
 }
 
@@ -1313,7 +1318,12 @@ function withRegisteredEndpointFileId(
 	return { ...event, endpointFileId: registration.endpointFileId };
 }
 
-function sessionExitReceiptFromEvent(event: SessionIndexEvent): SessionExitReceiptV1 {
+type SessionExitReceiptIdentityFields = Omit<
+	SessionExitReceiptV1,
+	"source" | "reason" | "endedAt" | "indexSeq" | "acknowledgedAt"
+>;
+
+function sessionExitReceiptIdentityFields(event: SessionIndexEvent): SessionExitReceiptIdentityFields {
 	const hostIncarnation = event.hostIncarnation ?? event.processIncarnation;
 	const endpoint = endpointIncarnation(event, event.sessionId);
 	return {
@@ -1329,9 +1339,25 @@ function sessionExitReceiptFromEvent(event: SessionIndexEvent): SessionExitRecei
 		...(event.endpointMtimeMs === undefined ? {} : { endpointMtimeMs: event.endpointMtimeMs }),
 		...(event.endpointFileId === undefined ? {} : { endpointFileId: event.endpointFileId }),
 		...(event.lifecycleRequestId === undefined ? {} : { lifecycleRequestId: event.lifecycleRequestId }),
+	};
+}
+
+function sessionExitReceiptFromEvent(event: SessionIndexEvent): SessionExitReceiptV1 {
+	return {
+		...sessionExitReceiptIdentityFields(event),
+		source: "terminal_event",
 		reason: sessionExitReasonFor(event),
 		endedAt: event.ts,
 		indexSeq: event.indexSeq,
+	};
+}
+
+function sessionExitReceiptFromProcessExit(registration: SessionIndexEvent, endedAt: number): SessionExitReceiptV1 {
+	return {
+		...sessionExitReceiptIdentityFields(registration),
+		source: "process_exit",
+		reason: "process_exited",
+		endedAt,
 	};
 }
 
@@ -1346,8 +1372,14 @@ function isOptionalFiniteNumber(value: unknown): value is number | undefined {
 export function isSessionExitReceiptV1(value: unknown): value is SessionExitReceiptV1 {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
 	const record = value as Partial<SessionExitReceiptV1>;
+	const validSource = record.source === "terminal_event" || record.source === "process_exit";
+	const validIndexSeq =
+		record.source === "terminal_event"
+			? typeof record.indexSeq === "number" && Number.isSafeInteger(record.indexSeq) && record.indexSeq >= 0
+			: record.indexSeq === undefined;
 	return (
 		record.version === SESSION_EXIT_RECEIPT_VERSION &&
+		validSource &&
 		typeof record.receiptId === "string" &&
 		record.receiptId.length > 0 &&
 		typeof record.sessionId === "string" &&
@@ -1370,9 +1402,7 @@ export function isSessionExitReceiptV1(value: unknown): value is SessionExitRece
 		typeof record.endedAt === "number" &&
 		Number.isFinite(record.endedAt) &&
 		record.endedAt >= 0 &&
-		typeof record.indexSeq === "number" &&
-		Number.isSafeInteger(record.indexSeq) &&
-		record.indexSeq >= 0 &&
+		validIndexSeq &&
 		isOptionalFiniteNumber(record.acknowledgedAt)
 	);
 }
@@ -1433,6 +1463,13 @@ async function readSessionExitReceiptsUnderLock(agentDir: string, sessionId: str
 	return receipts;
 }
 
+function exitReceiptSupersedes(candidate: SessionExitReceiptV1, existing: SessionExitReceiptV1): boolean {
+	if (existing.acknowledgedAt !== undefined) return false;
+	if (candidate.source === "process_exit") return false;
+	if (existing.source === "process_exit") return true;
+	return candidate.indexSeq !== undefined && existing.indexSeq !== undefined && candidate.indexSeq > existing.indexSeq;
+}
+
 async function writeSessionExitReceiptUnderLock(
 	agentDir: string,
 	receipt: SessionExitReceiptV1,
@@ -1442,8 +1479,7 @@ async function writeSessionExitReceiptUnderLock(
 	try {
 		const existing: unknown = JSON.parse(await fs.readFile(file, "utf8"));
 		if (isSessionExitReceiptV1(existing) && existing.receiptId === receipt.receiptId) {
-			if (options.preserveExisting || existing.acknowledgedAt !== undefined || existing.indexSeq > receipt.indexSeq)
-				return;
+			if (options.preserveExisting || !exitReceiptSupersedes(receipt, existing)) return;
 		}
 	} catch {
 		// A missing or malformed receipt is replaced by the authoritative terminal event.
@@ -1496,7 +1532,7 @@ function exitReceiptsFromTerminalEvents(
 			receiptsBySession.set(event.sessionId, sessionReceipts);
 		}
 		const previous = sessionReceipts.get(receipt.receiptId);
-		if (previous === undefined || receipt.indexSeq > previous.indexSeq)
+		if (previous === undefined || (receipt.indexSeq !== undefined && receipt.indexSeq > (previous.indexSeq ?? -1)))
 			sessionReceipts.set(receipt.receiptId, receipt);
 	}
 	return new Map([...receiptsBySession].map(([sid, receipts]) => [sid, [...receipts.values()]]));
@@ -1937,10 +1973,11 @@ export class SessionIndex {
 				sessionId === candidateSessionId && existingReceipts !== undefined
 					? existingReceipts
 					: await readSessionExitReceiptsUnderLock(this.#agentDir, candidateSessionId);
-			const existingIds = new Set(existing.map(receipt => receipt.receiptId));
+			const existingById = new Map(existing.map(receipt => [receipt.receiptId, receipt]));
 			for (const receipt of receipts) {
-				if (existingIds.has(receipt.receiptId)) continue;
-				await writeSessionExitReceiptUnderLock(this.#agentDir, receipt, { preserveExisting: true });
+				const current = existingById.get(receipt.receiptId);
+				if (current !== undefined && !exitReceiptSupersedes(receipt, current)) continue;
+				await writeSessionExitReceiptUnderLock(this.#agentDir, receipt);
 				wrote = true;
 			}
 		}
@@ -2396,7 +2433,7 @@ export class SessionIndex {
 				const receipts = await readSessionExitReceiptsUnderLock(this.#agentDir, filter.sessionId);
 				return receipts
 					.filter(receipt => receipt.acknowledgedAt === undefined && sessionExitReceiptMatches(receipt, filter))
-					.sort((a, b) => b.endedAt - a.endedAt || b.indexSeq - a.indexSeq);
+					.sort((a, b) => b.endedAt - a.endedAt || (b.indexSeq ?? 0) - (a.indexSeq ?? 0));
 			});
 		});
 	}
@@ -2817,12 +2854,7 @@ export class SessionIndex {
 				const receipt =
 					terminal !== undefined
 						? sessionExitReceiptFromEvent(withRegisteredEndpointFileId(terminal, registration))
-						: {
-								...sessionExitReceiptFromEvent(registration),
-								reason: "process_exited" as const,
-								endedAt: this.#policy.clock(),
-								indexSeq: this.indexSeq,
-							};
+						: sessionExitReceiptFromProcessExit(registration, this.#policy.clock());
 				await writeSessionExitReceiptUnderLock(this.#agentDir, receipt, { preserveExisting: true });
 				return true;
 			});
@@ -2850,12 +2882,7 @@ export class SessionIndex {
 					throw new Error("Cannot record a terminal-uncertain receipt from a corrupt session index");
 				const context = this.#exitReceiptIdentityContext(expected);
 				if (context === undefined || context.target.terminal || !context.target.terminalUncertain) return false;
-				const receipt = {
-					...sessionExitReceiptFromEvent(context.registration),
-					reason: "process_exited" as const,
-					endedAt: this.#policy.clock(),
-					indexSeq: this.indexSeq,
-				};
+				const receipt = sessionExitReceiptFromProcessExit(context.registration, this.#policy.clock());
 				await writeSessionExitReceiptUnderLock(this.#agentDir, receipt, { preserveExisting: true });
 				return true;
 			});

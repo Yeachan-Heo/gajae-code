@@ -800,15 +800,18 @@ adapter dispositions up front and never renders endpoint-disclosure results.
 
 The Broker keeps a durable exit receipt for every session host incarnation that
 provably ended, independent of heartbeat freshness and later incarnations
-reusing the same session id. A receipt carries `sessionId`, `locator`,
-`endpointGeneration`, `pid`, the effective `hostIncarnation`, `reason`
-(`host_unregistered`, `process_exited`, `detached_idle`, `session_closed`, or
-`session_deleted`), `endedAt`, and the terminal event `indexSeq`. It survives a
-Broker or client restart because it is stored beside the session index. When a
-terminal index event has no receipt sidecar — an interrupted write or history
-from before receipts existed — replay and receipt queries reconstruct the
-missing receipt from the retained terminal event without disturbing an
-existing acknowledged tombstone.
+reusing the same session id. A receipt carries `source` (`terminal_event` or
+`process_exit`), `sessionId`, `locator`, `endpointGeneration`, `pid`, the
+effective `hostIncarnation`, `reason` (`host_unregistered`, `process_exited`,
+`detached_idle`, `session_closed`, or `session_deleted`), `endedAt`, and for a
+terminal-event receipt the terminal event `indexSeq`. A receipt synthesized from
+direct process-exit proof has no terminal index event and therefore omits
+`indexSeq`. It survives a Broker or client restart because it is stored beside
+the session index. When a terminal index event has no receipt sidecar — an
+interrupted write or history from before receipts existed — replay and receipt
+queries reconstruct the missing receipt from the retained terminal event without
+disturbing an existing acknowledged tombstone; an older unacknowledged sidecar is
+replaced when the retained terminal event has a newer `indexSeq`.
 
 `session.exit_receipt` queries unacknowledged receipts by exact `sessionId` and
 identity fields (`receiptId`, `endpointGeneration`, `pid`, `hostIncarnation`,
