@@ -8,6 +8,7 @@
 import * as os from "node:os";
 import {
 	type AssistantMessage,
+	type Context,
 	clampThinkingLevelForModel,
 	Effort,
 	type Message,
@@ -22,10 +23,17 @@ import type { AgentMessage, AgentTool } from "../types";
 import type { AdaptiveCompactionDecisionState, AdaptiveCompactionOptions } from "./adaptive";
 import type { CompactionEntry, SessionEntry } from "./entries";
 import { isSummarizationRefusalResponse, SummarizationProviderError, SummarizationRefusedError } from "./errors";
-import { type ConvertToLlm, convertToLlm, createBranchSummaryMessage, createCustomMessage } from "./messages";
+import {
+	type ConvertToLlm,
+	convertToLlm,
+	createBranchSummaryMessage,
+	createCompactionSummaryMessage,
+	createCustomMessage,
+} from "./messages";
 import {
 	buildOpenAiNativeHistory,
 	getPreservedOpenAiRemoteCompactionData,
+	type OpenAiRemoteCompactionResponse,
 	requestOpenAiRemoteCompaction,
 	requestRemoteCompaction,
 	shouldUseOpenAiRemoteCompaction,
@@ -881,6 +889,26 @@ export interface SummaryOptions {
 	/** Send `maxTokens` to `remoteEndpoint`; off by default to preserve the legacy request shape. */
 	remoteEndpointMaxTokens?: boolean;
 	remoteInstructions?: string;
+	/** Live turn system prompt fallback when buildProviderContext is not supplied. */
+	remoteSystemPrompt?: string[];
+	/** Live turn tools fallback when buildProviderContext is not supplied. */
+	tools?: AgentTool<any>[];
+	/**
+	 * Builds the provider context a live turn would send for the summarized and
+	 * retained messages, so provider-native compaction shares the live system
+	 * prompt, tools and serializer.
+	 */
+	buildProviderContext?: (
+		summarized: AgentMessage[],
+		retained: AgentMessage[],
+		signal: AbortSignal | undefined,
+		model: Model,
+	) => Promise<Context>;
+	/**
+	 * Whether an agent message was authored by the user. Remote Codex compaction
+	 * filters with this before serialization when building retained history.
+	 */
+	isUserAuthored?: (message: AgentMessage) => boolean;
 	initiatorOverride?: MessageAttribution;
 	/**
 	 * Marks this as GJC maintenance work rather than an interactive user turn.
@@ -2036,6 +2064,10 @@ export async function compact(
 		remoteEndpoint: settings.remoteEnabled === false ? undefined : settings.remoteEndpoint,
 		remoteEndpointMaxTokens: settings.remoteEndpointMaxTokens === true,
 		remoteInstructions: options?.remoteInstructions,
+		remoteSystemPrompt: options?.remoteSystemPrompt,
+		tools: options?.tools,
+		buildProviderContext: options?.buildProviderContext,
+		isUserAuthored: options?.isUserAuthored,
 		initiatorOverride: options?.initiatorOverride,
 		maintenanceCall: options?.maintenanceCall,
 		metadata: options?.metadata,
@@ -2056,47 +2088,96 @@ export async function compact(
 			previousRemoteCompaction?.provider === model.provider
 				? previousRemoteCompaction.replacementHistory
 				: undefined;
-		const remoteHistory = buildOpenAiNativeHistory(
-			(summaryOptions.convertToLlm ?? convertToLlm)(remoteMessages),
-			model,
-			previousReplacementHistory,
-		);
-		if (remoteHistory.length > 0) {
-			try {
-				const remote = await requestOpenAiRemoteCompaction(
+		const convertMessages = summaryOptions.convertToLlm ?? convertToLlm;
+		const isUserAuthored =
+			summaryOptions.isUserAuthored ?? ((message: AgentMessage): boolean => message.role === "user");
+		const retainedUserMessages =
+			model.provider === "openai-codex" ? convertMessages(remoteMessages.filter(isUserAuthored)) : undefined;
+		const remoteInstructions = summaryOptions.remoteInstructions ?? SUMMARIZATION_SYSTEM_PROMPT;
+		const requestOptions = {
+			authCredentialType: options?.authCredentialType,
+			endpointConfiguration: summaryOptions.endpointConfiguration,
+			...(summaryOptions.sessionId ? { sessionId: summaryOptions.sessionId } : {}),
+			...(retainedUserMessages ? { retainedUserMessages } : {}),
+			...(previousReplacementHistory ? { previousReplacementHistory } : {}),
+		};
+		try {
+			let remote: OpenAiRemoteCompactionResponse | undefined;
+			if (
+				model.provider === "openai-codex" &&
+				(summaryOptions.buildProviderContext || summaryOptions.remoteSystemPrompt || summaryOptions.tools)
+			) {
+				const previousSummaryMessage =
+					previousSummary !== undefined
+						? createCompactionSummaryMessage(
+								previousSummary,
+								tokensBefore,
+								new Date().toISOString(),
+								undefined,
+								previousReplacementHistory
+									? {
+											type: "openaiResponsesHistory",
+											provider: model.provider,
+											items: previousReplacementHistory,
+										}
+									: undefined,
+							)
+						: undefined;
+				const liveMessages = previousSummaryMessage ? [previousSummaryMessage, ...remoteMessages] : remoteMessages;
+				const providerContext = summaryOptions.buildProviderContext
+					? await summaryOptions.buildProviderContext(liveMessages, [], signal, model)
+					: {
+							systemPrompt: summaryOptions.remoteSystemPrompt ?? [remoteInstructions],
+							messages: convertMessages(liveMessages),
+							tools: summaryOptions.tools as Context["tools"],
+						};
+				if (providerContext.messages.length > 0 || (previousReplacementHistory?.length ?? 0) > 0) {
+					remote = await requestOpenAiRemoteCompaction(model, apiKey, [], remoteInstructions, signal, {
+						...requestOptions,
+						providerContext,
+					});
+				}
+			} else {
+				const remoteHistory = buildOpenAiNativeHistory(
+					convertMessages(remoteMessages),
 					model,
-					apiKey,
-					remoteHistory,
-					summaryOptions.remoteInstructions ?? SUMMARIZATION_SYSTEM_PROMPT,
-					signal,
-					{
-						authCredentialType: options?.authCredentialType,
-						endpointConfiguration: summaryOptions.endpointConfiguration,
-					},
+					previousReplacementHistory,
 				);
+				if (remoteHistory.length > 0) {
+					remote = await requestOpenAiRemoteCompaction(
+						model,
+						apiKey,
+						remoteHistory,
+						remoteInstructions,
+						signal,
+						requestOptions,
+					);
+				}
+			}
+			if (remote) {
 				preserveData = withOpenAiRemoteCompactionPreserveData(previousPreserveData, remote);
 				summaryOptions.remoteCompactionFallbackHealth?.recordRemoteCompactionFallback({
 					kind: "success",
 					model: model.id,
 					provider: model.provider,
 				});
-			} catch (err) {
-				if (signal?.aborted || isAbortError(err)) throw err;
-				const error = err instanceof Error ? err.message : String(err);
-				if (summaryOptions.remoteCompactionFallbackHealth) {
-					summaryOptions.remoteCompactionFallbackHealth.recordRemoteCompactionFallback({
-						kind: "fallback",
-						error,
-						model: model.id,
-						provider: model.provider,
-					});
-				} else {
-					logger.warn("OpenAI remote compaction failed, falling back to local summarization", {
-						error,
-						model: model.id,
-						provider: model.provider,
-					});
-				}
+			}
+		} catch (err) {
+			if (signal?.aborted || isAbortError(err)) throw err;
+			const error = err instanceof Error ? err.message : String(err);
+			if (summaryOptions.remoteCompactionFallbackHealth) {
+				summaryOptions.remoteCompactionFallbackHealth.recordRemoteCompactionFallback({
+					kind: "fallback",
+					error,
+					model: model.id,
+					provider: model.provider,
+				});
+			} else {
+				logger.warn("OpenAI remote compaction failed, falling back to local summarization", {
+					error,
+					model: model.id,
+					provider: model.provider,
+				});
 			}
 		}
 	}

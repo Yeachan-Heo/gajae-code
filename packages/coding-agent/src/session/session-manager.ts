@@ -3813,6 +3813,9 @@ function projectSessionContext(
 		})();
 		const remoteReplacementHistory = providerPayload?.items;
 
+		const remoteCoversKeptMessages =
+			Boolean(remoteReplacementHistory) && providerPayload?.provider !== "openai-codex";
+
 		// Emit summary first
 		messages.push(
 			createCompactionSummaryMessage(
@@ -3829,7 +3832,7 @@ function projectSessionContext(
 		const audit = compactedAudit(path, compactionIdx);
 		let retainedAudit = false;
 
-		if (!remoteReplacementHistory) {
+		if (!remoteCoversKeptMessages) {
 			// Emit kept messages (before compaction, starting from firstKeptEntryId)
 			let foundFirstKept = false;
 			for (let i = 0; i < compactionIdx; i++) {

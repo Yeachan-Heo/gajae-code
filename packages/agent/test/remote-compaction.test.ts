@@ -560,6 +560,52 @@ describe("Codex inline remote compaction", () => {
 		expect(input.filter(item => item.type === "compaction_trigger")).toHaveLength(1);
 	});
 
+	test("serializes a live provider context with the live system prompt and tools", async () => {
+		let body: Record<string, unknown> | undefined;
+		using _hook = hookFetch(async (_input, init) => {
+			body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			return codexCompactionStream(CODEX_COMPACTION_EVENTS);
+		});
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: {
+				systemPrompt: ["Live system prompt"],
+				messages: [
+					{ role: "user", content: "hook summary serialized as user", timestamp: Date.now() },
+					{ role: "user", content: "live user turn", timestamp: Date.now() },
+				],
+				tools: [
+					{
+						name: "live_tool",
+						description: "Live tool",
+						parameters: { type: "object", properties: {} },
+					},
+				],
+			},
+			retainedUserMessages: [{ role: "user", content: "authored user", timestamp: Date.now() }],
+			sessionId: "session-123",
+		});
+		if (!body) throw new Error("compaction request was not sent");
+		expect(body.instructions).toBeUndefined();
+		const input = body.input as Array<Record<string, unknown>>;
+		expect(input[0]).toMatchObject({
+			type: "message",
+			role: "developer",
+			content: [{ type: "input_text", text: "Live system prompt" }],
+			internal_chat_message_metadata_passthrough: { content_item_kinds: ["model.base_instructions"] },
+		});
+		expect(JSON.stringify(input)).toContain("hook summary serialized as user");
+		expect(JSON.stringify(input)).toContain("live user turn");
+		expect(body.tools).toHaveLength(1);
+		expect(body.tools).toEqual([
+			expect.objectContaining({ type: "function", name: "live_tool", description: "Live tool" }),
+		]);
+		expect(input.at(-1)).toEqual({ type: "compaction_trigger" });
+		expect(result.replacementHistory).toEqual([
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "authored user" }] },
+			result.compactionItem as unknown as Record<string, unknown>,
+		]);
+	});
+
 	test("keeps the returned compaction after the user's messages, dropping the rest", async () => {
 		const { result } = await compactOnCodex([
 			userMessage("first ask"),

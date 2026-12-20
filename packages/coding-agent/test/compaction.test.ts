@@ -17,9 +17,11 @@ import {
 } from "@gajae-code/agent-core/compaction/compaction";
 import * as ai from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai/models";
+import { convertCodexResponsesMessages } from "@gajae-code/ai/providers/openai-codex-responses";
 import { encodeTextSignatureV1 } from "@gajae-code/ai/providers/openai-responses-shared";
 import type { AssistantMessage, Context, Model, ProviderPayload, ToolResultMessage, Usage } from "@gajae-code/ai/types";
 import { hookFetch } from "@gajae-code/utils";
+import { convertToLlm } from "../src/session/messages";
 import {
 	buildSessionContext,
 	type CompactionEntry,
@@ -814,6 +816,165 @@ describe("remote compaction setting", () => {
 				compactionItem: { type: "compaction", encrypted_content: "new_encrypted" },
 			},
 		});
+	});
+
+	it("serializes the live provider context and filters retained users before serialization for codex", async () => {
+		const baseModel = getBundledModel("openai", "gpt-5.1");
+		if (!baseModel) throw new Error("Expected openai/gpt-5.1 model to exist");
+
+		const model: Model = {
+			...baseModel,
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+		};
+
+		const entries: SessionEntry[] = [
+			createMessageEntry(createUserMessage("Turn 1")),
+			createMessageEntry(createOpenAiAssistantMessage("Answer 1", model, createMockUsage(0, 100, 9000, 0))),
+		];
+		const customId = `test-id-${entryCounter++}`;
+		entries.push({
+			type: "custom_message",
+			id: customId,
+			parentId: lastId,
+			timestamp: new Date().toISOString(),
+			customType: "hook-note",
+			content: "Agent hook note",
+			display: false,
+			attribution: "agent",
+		});
+		lastId = customId;
+		const preparation = prepareCompaction(entries, {
+			...DEFAULT_COMPACTION_SETTINGS,
+			keepRecentTokens: 1,
+			remoteEnabled: true,
+		});
+		if (!preparation) throw new Error("Expected compaction preparation");
+
+		const streamEvents = [
+			{ type: "response.created", response: { id: "resp_1" } },
+			{
+				type: "response.output_item.done",
+				item: { type: "compaction", encrypted_content: "live_encrypted" },
+			},
+			{ type: "response.completed", response: { id: "resp_1" } },
+		];
+		const sseBody = streamEvents.map(event => `data: ${JSON.stringify(event)}\n\n`).join("");
+		const fetchSpy = vi.fn(
+			(_input, _init, _next) =>
+				new Response(sseBody, {
+					status: 200,
+					headers: { "Content-Type": "text/event-stream" },
+				}),
+		);
+		using _hook = hookFetch(fetchSpy);
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("Short summary"));
+
+		const result = await compact(preparation, model, "test-api-key", undefined, undefined, {
+			buildProviderContext: async summarized => ({
+				systemPrompt: ["Live agent system prompt"],
+				messages: convertToLlm(summarized),
+				tools: [
+					{
+						name: "live_tool",
+						description: "Live tool",
+						parameters: { type: "object", properties: {} },
+					},
+				],
+			}),
+			isUserAuthored: message => message.role === "user",
+		});
+
+		const requestBody = JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body)) as {
+			instructions?: unknown;
+			input: Array<Record<string, unknown>>;
+			tools?: Array<Record<string, unknown>>;
+		};
+		expect(requestBody.instructions).toBeUndefined();
+		expect(requestBody.input[0]).toMatchObject({
+			type: "message",
+			role: "developer",
+			content: [{ type: "input_text", text: "Live agent system prompt" }],
+			internal_chat_message_metadata_passthrough: { content_item_kinds: ["model.base_instructions"] },
+		});
+		expect(JSON.stringify(requestBody.input)).toContain("Agent hook note");
+		expect(requestBody.tools).toEqual([
+			expect.objectContaining({ type: "function", name: "live_tool", description: "Live tool" }),
+		]);
+		expect(requestBody.input.at(-1)).toEqual({ type: "compaction_trigger" });
+
+		const remote = (
+			result.preserveData as { openaiRemoteCompaction?: { replacementHistory: Array<Record<string, unknown>> } }
+		)?.openaiRemoteCompaction;
+		expect(JSON.stringify(remote?.replacementHistory)).toContain("Turn 1");
+		expect(JSON.stringify(remote?.replacementHistory)).not.toContain("Agent hook note");
+		expect(remote?.replacementHistory.at(-1)).toEqual({
+			type: "compaction",
+			encrypted_content: "live_encrypted",
+		});
+	});
+
+	it("keeps the local summary and recent turns in the codex post-compaction provider input", () => {
+		const baseModel = getBundledModel("openai", "gpt-5.1");
+		if (!baseModel) throw new Error("Expected openai/gpt-5.1 model to exist");
+		const model = {
+			...baseModel,
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+		} as Model<"openai-codex-responses">;
+
+		const oldUser = createMessageEntry(createUserMessage("Old user"));
+		const oldAssistant = createMessageEntry(
+			createOpenAiAssistantMessage("Old answer", model, createMockUsage(0, 100, 4000, 0)),
+		);
+		const keptUser = createMessageEntry(createUserMessage("Kept user"));
+		const latestAssistant: AssistantMessage = {
+			role: "assistant",
+			content: [
+				{ type: "text", text: "Latest assistant plan" },
+				{ type: "toolCall", id: "call_read_1", name: "read", arguments: { path: "README.md" } },
+			],
+			usage: createMockUsage(0, 100, 9000, 0),
+			stopReason: "toolUse",
+			timestamp: Date.now(),
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+		};
+		const keptAssistant = createMessageEntry(latestAssistant);
+		const keptToolResult = createMessageEntry({
+			role: "toolResult",
+			toolCallId: "call_read_1",
+			toolName: "read",
+			content: [{ type: "text", text: "Kept tool result" }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		const compaction = createCompactionEntry("Local compaction summary", keptUser.id);
+		compaction.preserveData = {
+			openaiRemoteCompaction: {
+				provider: "openai-codex",
+				replacementHistory: [
+					{ type: "message", role: "user", content: [{ type: "input_text", text: "Retained old user" }] },
+					{ type: "compaction", encrypted_content: "opaque_checkpoint" },
+				],
+				compactionItem: { type: "compaction", encrypted_content: "opaque_checkpoint" },
+			},
+		};
+
+		const context = buildSessionContext([oldUser, oldAssistant, keptUser, keptAssistant, keptToolResult, compaction]);
+		const input = convertCodexResponsesMessages(model, { messages: convertToLlm(context.messages) });
+		const serialized = JSON.stringify(input);
+
+		expect(serialized).toContain("Local compaction summary");
+		expect(serialized).toContain("Retained old user");
+		expect(serialized).toContain("opaque_checkpoint");
+		expect(serialized).toContain("Latest assistant plan");
+		expect(serialized).toContain("Kept tool result");
+		const summaryIndex = serialized.indexOf("Local compaction summary");
+		expect(summaryIndex).toBeLessThan(serialized.indexOf("Retained old user"));
 	});
 
 	it("preserves codex assistant text signature metadata in remote compaction history", async () => {

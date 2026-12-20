@@ -22,9 +22,10 @@ import {
 	OPENAI_HEADERS,
 } from "@gajae-code/ai/providers/openai-codex/constants";
 import { moveCodexInstructionsToInput } from "@gajae-code/ai/providers/openai-codex/request-transformer";
+import { buildTransformedCodexRequestBody } from "@gajae-code/ai/providers/openai-codex-responses";
 import { parseTextSignature } from "@gajae-code/ai/providers/openai-responses-shared";
 import { transformMessages } from "@gajae-code/ai/providers/transform-messages";
-import type { AssistantMessage, Message, Model } from "@gajae-code/ai/types";
+import type { AssistantMessage, Context, Message, Model } from "@gajae-code/ai/types";
 import {
 	getOpenAIResponsesHistoryItems,
 	getOpenAIResponsesHistoryPayload,
@@ -251,9 +252,10 @@ export function trimOpenAiCompactInput(
 	input: Array<Record<string, unknown>>,
 	contextWindow: number,
 	instructions: string,
+	extraChars = 0,
 ): Array<Record<string, unknown>> {
 	const itemLengths = input.map(item => JSON.stringify(item).length);
-	let chars = instructions.length;
+	let chars = instructions.length + extraChars;
 	for (const length of itemLengths) chars += length;
 
 	function removeAt(index: number): void {
@@ -513,42 +515,33 @@ export function buildOpenAiNativeHistory(
 // Endpoint requests
 // ============================================================================
 
+export interface OpenAiRemoteCompactionOptions {
+	authCredentialType?: "api_key" | "oauth";
+	endpointConfiguration?: EndpointConfiguration;
+	sessionId?: string;
+	/** Live provider context for Codex inline compaction (system prompt, tools, messages). */
+	providerContext?: Context;
+	/** User-authored messages selected before serialization for Codex retention. */
+	retainedUserMessages?: Message[];
+	/** Previous Codex replacement history carried into retained-user candidates. */
+	previousReplacementHistory?: Array<Record<string, unknown>>;
+}
+
 export async function requestOpenAiRemoteCompaction(
 	model: Model,
 	apiKey: string,
 	compactInput: Array<Record<string, unknown>>,
 	instructions: string,
 	signal?: AbortSignal,
-	options?: {
-		authCredentialType?: "api_key" | "oauth";
-		endpointConfiguration?: EndpointConfiguration;
-	},
+	options?: OpenAiRemoteCompactionOptions,
 ): Promise<OpenAiRemoteCompactionResponse> {
 	assertEndpointConfiguration(options?.endpointConfiguration);
 	const endpoint = resolveOpenAiCompactEndpoint(model, options?.authCredentialType, options?.endpointConfiguration);
-	const request: OpenAiRemoteCompactionRequest = {
-		model: model.id,
-		input: neutralizeResponsesInputControlTokens(
-			trimOpenAiCompactInput(
-				compactInput,
-				resolveOpenAiCompactInputBudget(model.contextWindow, model.maxTokens),
-				instructions,
-			),
-		),
-		instructions,
-	};
 	const headers: Record<string, string> = {
 		"content-type": "application/json",
 		Authorization: `Bearer ${apiKey}`,
 		...(model.headers ?? {}),
 	};
-
-	// codex-rs routes `/responses/compact` through `build_responses_request`, so on the
-	// ChatGPT Codex backend the instructions ride as a tagged leading input item. The
-	// public OpenAI API keeps the documented top-level `instructions` field.
-	if (model.provider === "openai-codex") {
-		moveCodexInstructionsToInput(request);
-	}
 
 	// OpenAI code backend endpoints require additional auth headers
 	if (model.provider === "openai-codex") {
@@ -560,8 +553,35 @@ export async function requestOpenAiRemoteCompaction(
 		headers[OPENAI_HEADERS.ORIGINATOR] = OPENAI_HEADER_VALUES.ORIGINATOR_CODEX;
 	}
 
+	if (model.provider === "openai-codex" && options?.providerContext) {
+		return requestCodexInlineCompactionWithContext(
+			model,
+			endpoint,
+			headers,
+			options.providerContext,
+			options,
+			signal,
+		);
+	}
+
+	const request: OpenAiRemoteCompactionRequest = {
+		model: model.id,
+		input: neutralizeResponsesInputControlTokens(
+			trimOpenAiCompactInput(
+				compactInput,
+				resolveOpenAiCompactInputBudget(model.contextWindow, model.maxTokens),
+				instructions,
+			),
+		),
+		instructions,
+	};
+
+	// codex-rs routes `/responses/compact` through `build_responses_request`, so on the
+	// ChatGPT Codex backend the instructions ride as a tagged leading input item. The
+	// public OpenAI API keeps the documented top-level `instructions` field.
 	if (model.provider === "openai-codex") {
-		return requestCodexInlineCompaction(model, endpoint, headers, request, signal);
+		moveCodexInstructionsToInput(request);
+		return requestCodexInlineCompaction(model, endpoint, headers, request, signal, options);
 	}
 
 	const response = await fetch(endpoint, {
@@ -630,6 +650,70 @@ type CodexCompactionStreamEvent = {
 	message?: string;
 };
 
+async function serializeCodexRetainedUserMessages(
+	model: Model<"openai-codex-responses">,
+	messages: Message[],
+	sessionId: string | undefined,
+): Promise<Array<Record<string, unknown>>> {
+	const serializerOptions = sessionId ? { sessionId } : undefined;
+	const input: Array<Record<string, unknown>> = [];
+	for (const message of messages) {
+		const body = await buildTransformedCodexRequestBody(model, { messages: [message] }, serializerOptions);
+		if (Array.isArray(body.input)) {
+			for (const item of body.input as unknown as Array<Record<string, unknown>>) {
+				input.push(item.type === undefined && typeof item.role === "string" ? { type: "message", ...item } : item);
+			}
+		}
+	}
+	return input;
+}
+
+async function resolveCodexRetainedCandidates(
+	model: Model,
+	fallbackInput: Array<Record<string, unknown>>,
+	options: OpenAiRemoteCompactionOptions | undefined,
+): Promise<Array<Record<string, unknown>>> {
+	if (!options?.retainedUserMessages) return fallbackInput;
+	const serialized = await serializeCodexRetainedUserMessages(
+		model as Model<"openai-codex-responses">,
+		options.retainedUserMessages,
+		options.sessionId,
+	);
+	return [...(options.previousReplacementHistory ?? []), ...serialized];
+}
+
+/**
+ * Compact on the ChatGPT Codex backend using a live provider context serialized through the same
+ * request path as a normal turn, so the checkpoint sees the agent's real system prompt and tools.
+ */
+async function requestCodexInlineCompactionWithContext(
+	model: Model,
+	endpoint: string,
+	headers: Record<string, string>,
+	providerContext: Context,
+	options: OpenAiRemoteCompactionOptions,
+	signal: AbortSignal | undefined,
+): Promise<OpenAiRemoteCompactionResponse> {
+	const codexModel = model as Model<"openai-codex-responses">;
+	const serializerOptions = options.sessionId ? { sessionId: options.sessionId } : undefined;
+	const transformedBody = await buildTransformedCodexRequestBody(codexModel, providerContext, serializerOptions);
+	const toolChars = transformedBody.tools ? JSON.stringify(transformedBody.tools).length : 0;
+	const input = trimOpenAiCompactInput(
+		transformedBody.input as unknown as Array<Record<string, unknown>>,
+		resolveOpenAiCompactInputBudget(model.contextWindow, model.maxTokens),
+		"",
+		toolChars,
+	);
+	const retainedCandidates = await resolveCodexRetainedCandidates(model, input, options);
+	const body = {
+		...transformedBody,
+		input: [...input, { type: "compaction_trigger" }],
+		stream: true,
+		store: false,
+	};
+	return streamCodexInlineCompaction(model, endpoint, headers, body, signal, retainedCandidates);
+}
+
 /**
  * Compact on the ChatGPT Codex backend: stream the history with a trailing `compaction_trigger`
  * item and take the single `compaction` item the response returns.
@@ -640,13 +724,26 @@ async function requestCodexInlineCompaction(
 	headers: Record<string, string>,
 	request: OpenAiRemoteCompactionRequest,
 	signal: AbortSignal | undefined,
+	options?: OpenAiRemoteCompactionOptions,
 ): Promise<OpenAiRemoteCompactionResponse> {
+	const retainedCandidates = await resolveCodexRetainedCandidates(model, request.input, options);
 	const body = {
 		...request,
 		input: [...request.input, { type: "compaction_trigger" }],
 		stream: true,
 		store: false,
 	};
+	return streamCodexInlineCompaction(model, endpoint, headers, body, signal, retainedCandidates);
+}
+
+async function streamCodexInlineCompaction(
+	model: Model,
+	endpoint: string,
+	headers: Record<string, string>,
+	body: Record<string, unknown>,
+	signal: AbortSignal | undefined,
+	retainedCandidates: Array<Record<string, unknown>>,
+): Promise<OpenAiRemoteCompactionResponse> {
 	// The stream is bounded by the same first-event and idle windows as the Codex transport, so a
 	// stalled body fails into the local-summary fallback instead of holding compaction open.
 	const requestAbortController = new AbortController();
@@ -709,7 +806,7 @@ async function requestCodexInlineCompaction(
 	}
 	return {
 		provider: model.provider,
-		replacementHistory: [...retainCodexCompactionUserMessages(request.input), compactionItem],
+		replacementHistory: [...retainCodexCompactionUserMessages(retainedCandidates), compactionItem],
 		compactionItem,
 	};
 }

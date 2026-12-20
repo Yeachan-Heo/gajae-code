@@ -60,7 +60,11 @@ import {
 	type StablePrefixSnapshot,
 	ThinkingLevel,
 } from "@gajae-code/agent-core";
-import { ESCAPED_NONASCII_RECOVERY_PROMPT, normalizeMessagesForProvider } from "@gajae-code/agent-core/agent-loop";
+import {
+	ESCAPED_NONASCII_RECOVERY_PROMPT,
+	normalizeMessagesForProvider,
+	normalizeTools,
+} from "@gajae-code/agent-core/agent-loop";
 import type { AttemptRunHandle, AttemptScope, AttemptScopeAuthority } from "@gajae-code/agent-core/attempt-scope";
 import {
 	AUTO_HANDOFF_THRESHOLD_FOCUS,
@@ -32122,6 +32126,23 @@ export class AgentSession {
 		return obfuscateMessages(obfuscator, converted);
 	}
 
+	/** Build the live provider context a normal turn would send for remote compaction. */
+	async #buildCompactionProviderContext(
+		summarized: AgentMessage[],
+		retained: AgentMessage[],
+		signal: AbortSignal | undefined,
+		model: Model,
+	): Promise<Context> {
+		const messages = retained.length > 0 ? [...summarized, ...retained] : summarized;
+		const transformedMessages = await this.#transformContext(messages, signal);
+		const converted = await this.#convertToLlm(transformedMessages);
+		return {
+			systemPrompt: [...this.agent.state.systemPrompt],
+			messages: normalizeMessagesForProvider(converted, model),
+			tools: normalizeTools(this.agent.state.tools, this.agent.intentTracing),
+		};
+	}
+
 	async #compactWithFallbackModel(
 		preparation: CompactionPreparation,
 		customInstructions: string | undefined,
@@ -32180,6 +32201,11 @@ export class AgentSession {
 				return await compact(preparation, candidate, apiKey, customInstructions, signal, {
 					...options,
 					...this.#maintenanceProviderTransport(),
+					buildProviderContext:
+						options?.buildProviderContext ??
+						((summarized, retained, sig, compactModel) =>
+							this.#buildCompactionProviderContext(summarized, retained, sig, compactModel)),
+					isUserAuthored: options?.isUserAuthored ?? isUserAuthoredQueuedMessage,
 					metadata: this.agent.metadataForProvider(candidate.provider),
 					convertToLlm: messages => this.#summaryConvertToLlm(messages),
 					telemetry,
@@ -32759,6 +32785,9 @@ export class AgentSession {
 
 							compactResult = await compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
 								...this.#maintenanceProviderTransport(),
+								buildProviderContext: (summarized, retained, sig, compactModel) =>
+									this.#buildCompactionProviderContext(summarized, retained, sig, compactModel),
+								isUserAuthored: isUserAuthoredQueuedMessage,
 								promptOverride: compactionPrep.hookPrompt,
 								extraContext: compactionPrep.hookContext,
 								remoteInstructions: this.#baseSystemPrompt.join("\n\n"),
