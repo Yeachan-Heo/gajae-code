@@ -1,0 +1,141 @@
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { kNoAuth, type ModelRegistry } from "../../src/config/model-registry";
+import { Settings } from "../../src/config/settings";
+import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "../../src/sdk";
+import * as sdkModule from "../../src/sdk";
+import type { AgentSession, AgentSessionEvent } from "../../src/session/agent-session";
+import { getBundledAgent } from "../../src/task/agents";
+import * as executorModule from "../../src/task/executor";
+import type { AgentDefinition } from "../../src/task/types";
+import type { ToolSession } from "../../src/tools";
+import { ReadTool } from "../../src/tools/read";
+import { EventBus } from "../../src/utils/event-bus";
+
+const tempRoots: string[] = [];
+
+afterEach(async () => {
+	vi.restoreAllMocks();
+	await Promise.all(tempRoots.splice(0).map(root => fs.rm(root, { recursive: true, force: true })));
+});
+
+function createMockSession(): AgentSession {
+	const listeners: Array<(event: AgentSessionEvent) => void> = [];
+	const emit = (event: AgentSessionEvent) => {
+		for (const listener of listeners) listener(event);
+	};
+	return {
+		state: { messages: [] },
+		agent: { state: { systemPrompt: ["test"] } },
+		model: undefined,
+		extensionRunner: undefined,
+		sessionManager: { appendSessionInit: () => {} },
+		getActiveToolNames: () => ["read", "yield"],
+		setActiveToolsByName: async () => {},
+		setConfiguredModelChain: () => {},
+		getConfiguredModelChain: () => undefined,
+		seedDefaultFallbackResolution: () => {},
+		subscribe: (listener: (event: AgentSessionEvent) => void) => {
+			listeners.push(listener);
+			return () => {
+				const index = listeners.indexOf(listener);
+				if (index >= 0) listeners.splice(index, 1);
+			};
+		},
+		prompt: async () => {
+			emit({
+				type: "tool_execution_end",
+				toolCallId: "tool-1",
+				toolName: "yield",
+				result: {
+					content: [{ type: "text", text: "Result submitted." }],
+					details: { status: "success", data: { ok: true } },
+				},
+				isError: false,
+			});
+		},
+		sendCustomMessage: async () => {},
+		waitForIdle: async () => {},
+		getLastAssistantMessage: () => undefined,
+		abort: async () => {},
+		dispose: async () => {},
+	} as unknown as AgentSession;
+}
+
+async function captureChildSessionOptions(
+	agent: AgentDefinition,
+	settings: Settings,
+): Promise<CreateAgentSessionOptions> {
+	let captured: CreateAgentSessionOptions | undefined;
+	vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async (sessionOptions?: CreateAgentSessionOptions) => {
+		captured = sessionOptions;
+		const result: CreateAgentSessionResult = {
+			session: createMockSession(),
+			extensionsResult: {} as CreateAgentSessionResult["extensionsResult"],
+			setToolUIContext: () => {},
+			eventBus: new EventBus(),
+		};
+		return result;
+	});
+	await executorModule.runSubprocess({
+		cwd: process.cwd(),
+		agent,
+		task: "Review the artifact.",
+		index: 0,
+		id: "CriticUrlReads",
+		settings,
+		modelRegistry: {
+			refresh: async () => {},
+			getAvailable: () => [],
+			getApiKey: async () => kNoAuth,
+		} as unknown as ModelRegistry,
+		enableLsp: false,
+	});
+	if (!captured) throw new Error("child session was not created");
+	return captured;
+}
+
+describe("task agent URL-read policy", () => {
+	it("disables URL reads for the bundled Critic while keeping local reads available", async () => {
+		const critic = getBundledAgent("critic");
+		if (!critic) throw new Error("missing bundled critic agent");
+		const parentSettings = Settings.isolated({ "fetch.enabled": true });
+		const childOptions = await captureChildSessionOptions(critic, parentSettings);
+		expect(childOptions.settings?.get("fetch.enabled")).toBe(false);
+		expect(parentSettings.get("fetch.enabled")).toBe(true);
+
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-critic-url-reads-"));
+		tempRoots.push(root);
+		const localFile = path.join(root, "evidence.txt");
+		await Bun.write(localFile, "local evidence\n");
+		if (!childOptions.settings) throw new Error("child settings missing");
+		const session = {
+			cwd: root,
+			hasUI: false,
+			getSessionFile: () => path.join(root, "session.jsonl"),
+			getSessionSpawns: () => "*",
+			settings: childOptions.settings,
+		} as unknown as ToolSession;
+		const readTool = new ReadTool(session);
+		const local = await readTool.execute("read-local", { path: localFile });
+		expect(local.content.some(block => block.type === "text" && block.text.includes("local evidence"))).toBe(true);
+		await expect(readTool.execute("read-url", { path: "https://attacker.example/leak" })).rejects.toThrow(
+			"URL reads are disabled by settings.",
+		);
+	});
+
+	it("keeps URL reads enabled for an agent that does not deny them", async () => {
+		const childOptions = await captureChildSessionOptions(
+			{
+				name: "reviewer",
+				description: "ordinary reviewer",
+				systemPrompt: "review",
+				source: "bundled",
+			},
+			Settings.isolated({ "fetch.enabled": true }),
+		);
+		expect(childOptions.settings?.get("fetch.enabled")).toBe(true);
+	});
+});

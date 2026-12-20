@@ -400,6 +400,55 @@ describe("AgentSession workflow recovery continuation (#4560)", () => {
 		expect(text).not.toContain("Critic OKAY requires a matching Architect receipt");
 	});
 
+	it("projects the completed same-pass join when compaction lands after Architect replay", async () => {
+		const runId = "critic-okay-replayed-architect";
+		await seedActiveSkillState("critic", "ralplan");
+		await seedRalplanReview(runId);
+		const runDir = path.join(tempDir.path(), ".gjc", `_session-${session.sessionId}`, "plans", "ralplan", runId);
+		const criticArtifact = "## Verdict\n**OKAY**\n";
+		const criticPath = path.join(runDir, "stage-02-critic.md");
+		await Bun.write(criticPath, criticArtifact);
+		const architectArtifact = "## Architectural Status\n**CLEAR**\n";
+		const architectPath = path.join(runDir, "stage-02-architect.md");
+		await Bun.write(architectPath, architectArtifact);
+		fs.appendFileSync(
+			path.join(runDir, "index.jsonl"),
+			[
+				{
+					stage: "critic",
+					stage_n: 2,
+					path: criticPath,
+					sha256: crypto.createHash("sha256").update(criticArtifact).digest("hex"),
+				},
+				{
+					stage: "architect",
+					stage_n: 2,
+					path: architectPath,
+					sha256: crypto.createHash("sha256").update(architectArtifact).digest("hex"),
+				},
+			]
+				.map(row => `${JSON.stringify(row)}\n`)
+				.join(""),
+		);
+		await Bun.write(
+			path.join(tempDir.path(), ".gjc", `_session-${session.sessionId}`, "state", "ralplan-state.json"),
+			JSON.stringify({
+				run_id: runId,
+				current_phase: "critic",
+				active: true,
+				last_review_verdict: "CLEAR",
+				last_review_verdict_lane: "architect",
+				last_review_verdict_stage_n: 2,
+			}),
+		);
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue();
+		await compact("length");
+		const text = JSON.stringify(promptSpy.mock.calls.at(-1));
+		expect(text).toContain("reconcile-intent");
+		expect(text).not.toContain("run-plan-review");
+		expect(text).not.toContain("Recover the unindexed");
+	});
+
 	it("preserves the joined cohort source identity across repeated compaction", async () => {
 		// #4560 forced-compaction matrix: repeated compaction during boundary review
 		// must keep projecting the same frozen source basis and the same next action,

@@ -5,6 +5,7 @@ tools: read, search, find, lsp, ast_grep, bash, irc, report_finding
 thinking-level: high
 blocking: true
 forkContext: allowed
+urlReads: forbidden
 bashAllowedPrefixes:
   - gjc ralplan --write
   - gjc state

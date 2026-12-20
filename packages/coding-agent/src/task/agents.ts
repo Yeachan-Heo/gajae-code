@@ -26,6 +26,7 @@ interface AgentFrontmatter {
 	blocking?: boolean;
 	hide?: boolean;
 	forkContext?: "forbidden" | "allowed";
+	urlReads?: "forbidden" | "allowed";
 	bashAllowedPrefixes?: string[];
 }
 

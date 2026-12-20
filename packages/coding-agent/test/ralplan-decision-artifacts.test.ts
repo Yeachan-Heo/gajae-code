@@ -99,7 +99,8 @@ const criticReReviewRatchetPatterns = [
 ] as const;
 
 const architectReReviewRatchetPatterns = [
-	/<re_review_ratchet>/u,
+	/<re_review_ratchet_consensus_planning_only>/u,
+	/\*\*These rules apply only to consensus planning re-reviews in ralplan\. For ordinary work-result reviews \(code, diffs\/PRs, tests, docs, configs\), apply standard verdict discipline: check for new issues each pass without ratcheting\.\*\*/u,
 	/Rule 1 \(delta-only\): from pass 2, review only the delta against the prior pass/u,
 	/Rule 2 \(novelty justification\): a new blocker on previously-reviewed ground requires an explicit "why this was not visible in the prior pass" justification/u,
 	/Rule 3 \(verdict monotonicity\): once all blockers from the prior pass are resolved, neither Architectural Status/u,
@@ -107,10 +108,13 @@ const architectReReviewRatchetPatterns = [
 	/Rule 4 \(severity discipline\): carryover CRITICAL or HIGH severity issues \(raised in a prior pass and still unresolved\) remain blocking regardless of pass number/u,
 	/Rule 5 \(counter-review awareness\): From pass 2 your output is counter-reviewed by Critic for over-engineering and unnecessary scope expansion/u,
 	/On pass 2\+, do not broaden scope, add options, or demand synthesis beyond what resolves prior findings; constructive synthesis \(Stage 3\) stays full-strength on pass 1 only\./u,
-	/Never approve carryover CRITICAL or HIGH severity issues \(raised in a prior pass and still unresolved\)\. A fresh CRITICAL\/HIGH minted from pass 2 on previously-approved ground blocks only with an explicit why-not-visible-earlier justification \(rule 2\); without that justification, record it as a non-blocking caveat with its severity noted\. On pass 1 every CRITICAL\/HIGH blocks\./u,
+	/For ralplan consensus planning re-reviews, never approve carryover CRITICAL or HIGH severity issues \(raised in a prior pass and still unresolved\)\. A fresh CRITICAL\/HIGH minted from pass 2 on previously-approved ground blocks only with an explicit why-not-visible-earlier justification \(rule 2\); without that justification, record it as a non-blocking caveat with its severity noted\. On pass 1 every CRITICAL\/HIGH blocks\. For ordinary work-result reviews, apply standard verdict discipline instead of the ralplan ratchet\./u,
 ] as const;
 
-const staleArchitectReReviewRatchetPatterns = [/^- Never approve CRITICAL or HIGH severity issues\.$/mu] as const;
+const staleArchitectReReviewRatchetPatterns = [
+	/<re_review_ratchet>/u,
+	/^- Never approve CRITICAL or HIGH severity issues\.$/mu,
+] as const;
 
 const ralplanReReviewContractPatterns = [
 	/Pass 2\+ resumes the SAME persisted Architect and Critic lane subagents with the mandatory re-review context bundle and runs sequentially Architect -> Critic/u,

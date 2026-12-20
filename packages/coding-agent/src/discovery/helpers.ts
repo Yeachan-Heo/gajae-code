@@ -29,7 +29,7 @@ import {
 import { parseRuleConditionAndScope, type Rule, type RuleFrontmatter } from "../capability/rule";
 import type { Skill, SkillFrontmatter } from "../capability/skill";
 import type { LoadContext, LoadResult, SourceMeta } from "../capability/types";
-import type { ForkContextPolicy } from "../task/types";
+import type { ForkContextPolicy, UrlReadsPolicy } from "../task/types";
 import { parseThinkingLevel } from "../thinking";
 
 type DiscoveryNativeModule = {
@@ -371,6 +371,7 @@ export interface ParsedAgentFields {
 	blocking?: boolean;
 	hide?: boolean;
 	forkContext?: ForkContextPolicy;
+	urlReads?: UrlReadsPolicy;
 	bashAllowedPrefixes?: string[];
 }
 
@@ -426,6 +427,7 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 	const blocking = parseBoolean(frontmatter.blocking);
 	const hide = parseBoolean(frontmatter.hide);
 	const forkContext = parseForkContextPolicy(frontmatter.forkContext);
+	const urlReads = parseUrlReadsPolicy(frontmatter.urlReads);
 	const autoloadSkills = parseArrayOrCSV(frontmatter.autoloadSkills)
 		?.map(s => s.trim())
 		.filter(Boolean);
@@ -444,6 +446,7 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		autoloadSkills,
 		hide,
 		forkContext,
+		urlReads,
 		bashAllowedPrefixes,
 	};
 }
@@ -452,6 +455,13 @@ function parseForkContextPolicy(value: unknown): ForkContextPolicy | undefined {
 	if (value === undefined) return undefined;
 	if (value === "forbidden" || value === "allowed") return value;
 	logger.warn("Invalid agent forkContext frontmatter; expected 'allowed' or 'forbidden', ignoring", { value });
+	return undefined;
+}
+
+function parseUrlReadsPolicy(value: unknown): UrlReadsPolicy | undefined {
+	if (value === undefined) return undefined;
+	if (value === "forbidden" || value === "allowed") return value;
+	logger.warn("Invalid agent urlReads frontmatter; expected 'allowed' or 'forbidden', ignoring", { value });
 	return undefined;
 }
 

@@ -13,6 +13,7 @@ describe("bundled critic fork context", () => {
 		const critic = getBundledAgent("critic");
 		expect(critic?.tools).toContain("read");
 		expect(critic?.tools).not.toContain("web_search");
+		expect(critic?.urlReads).toBe("forbidden");
 	});
 
 	it("advertises critic alongside the other fork-context roles", () => {
@@ -31,6 +32,7 @@ describe("bundled critic fork context", () => {
 				if (role === "critic") {
 					expect(parseAgentFields(frontmatter)?.tools).toContain("read");
 					expect(parseAgentFields(frontmatter)?.tools).not.toContain("web_search");
+					expect(parseAgentFields(frontmatter)?.urlReads).toBe("forbidden");
 				}
 			}
 		} finally {

@@ -350,10 +350,9 @@ const REVIEW_LANE_VERDICTS = {
 	architect: ["CLEAR", "WATCH", "BLOCK"],
 } as const;
 
-function extractReviewLaneVerdict(
-	markdown: string,
-	lane: keyof typeof REVIEW_LANE_VERDICT_HEADING,
-): string | undefined {
+type ReviewLane = keyof typeof REVIEW_LANE_VERDICT_HEADING;
+
+function extractReviewLaneVerdict(markdown: string, lane: ReviewLane): string | undefined {
 	const heading = REVIEW_LANE_VERDICT_HEADING[lane];
 	const sections = [...markdown.matchAll(/^## ([^\r\n]+)\r?\n\s*([^\r\n]+)/gm)].filter(
 		match => match[1].trim() === heading,
@@ -363,6 +362,59 @@ function extractReviewLaneVerdict(
 	const allowed: readonly string[] = REVIEW_LANE_VERDICTS[lane];
 	if (sections.length !== 1 || !verdict || !allowed.includes(verdict)) return undefined;
 	return verdict;
+}
+
+function validReviewStageN(value: unknown): value is number {
+	return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 999;
+}
+
+function latestPassOpenerIndex(rows: readonly RalplanProjectionRow[]): number {
+	for (let index = rows.length - 1; index >= 0; index--) {
+		if (rows[index]?.stage === "planner" || rows[index]?.stage === "revision") return index;
+	}
+	return -1;
+}
+
+/**
+ * Find the latest review receipt appended in the current planner/revision pass.
+ * Index append order opens a pass; review stage_n may equal the Planner pass
+ * (supported same-pass convention) or be greater in older ledgers, but never
+ * an earlier pass.
+ */
+function findSamePassReviewRow(
+	rows: readonly RalplanProjectionRow[],
+	openerIndex: number,
+	plannerStageN: unknown,
+	lane: ReviewLane,
+): RalplanProjectionRow | undefined {
+	if (openerIndex < 0 || !validReviewStageN(plannerStageN)) return undefined;
+	for (let index = rows.length - 1; index > openerIndex; index--) {
+		const row = rows[index];
+		if (row?.stage !== lane) continue;
+		if (!validReviewStageN(row.stage_n) || row.stage_n < plannerStageN) continue;
+		return row;
+	}
+	return undefined;
+}
+
+/** Verify an indexed review receipt against its immutable artifact and verdict heading. */
+async function verifiedReviewReceipt(
+	runDir: string,
+	plansRoot: string,
+	row: RalplanProjectionRow,
+	lane: ReviewLane,
+): Promise<{ verdict: string } | undefined> {
+	if (typeof row.path !== "string" || row.path.trim().length === 0) return undefined;
+	if (typeof row.sha256 !== "string" || row.sha256.trim().length === 0) return undefined;
+	const artifactPath = await resolveRalplanArtifactPath(runDir, row.path, plansRoot);
+	if (!artifactPath) return undefined;
+	const artifact = await readArtifactWithDigest(artifactPath);
+	if (!artifact) return undefined;
+	const recorded = row.sha256.startsWith("sha256:") ? row.sha256 : `sha256:${row.sha256}`;
+	if (!/^sha256:[0-9a-f]{64}$/.test(recorded) || recorded !== artifact.sha256) return undefined;
+	const verdict = extractReviewLaneVerdict(artifact.text, lane);
+	if (!verdict) return undefined;
+	return { verdict };
 }
 
 /** Discover the artifact-before-index crash gap before spending another lane pass. */
@@ -403,7 +455,7 @@ async function orphanCriticRecovery(
 			stageN <= 999 &&
 			name === `stage-${String(stageN).padStart(2, "0")}-critic.md` &&
 			!rows.some(row => row.stage === "critic" && row.stage_n === stageN) &&
-			(!validPlannerPass || stageN > plannerPassStageN)
+			(!validPlannerPass || stageN >= plannerPassStageN)
 		);
 	});
 	if (candidates.length === 0) return undefined;
@@ -430,6 +482,7 @@ async function orphanCriticRecovery(
 				plannerPath: plannerReceipt.path,
 				plannerSha256: plannerReceipt.sha256,
 				plannerStageN: plannerReceipt.stageN,
+				distinctPlannerStageN: plannerReceipt.stageN !== stageN,
 				artifactPath,
 				sha256: artifact.sha256,
 				runId: input.runId,
@@ -456,7 +509,7 @@ async function orphanArchitectRecovery(
 ): Promise<WorkflowRecoveryProjection["nextAction"] | undefined> {
 	const validStageN = (value: unknown): value is number =>
 		typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 999;
-	if (!validStageN(plannerReceipt.stageN) || !validStageN(criticStageN) || criticStageN <= plannerReceipt.stageN) {
+	if (!validStageN(plannerReceipt.stageN) || !validStageN(criticStageN) || criticStageN < plannerReceipt.stageN) {
 		return undefined;
 	}
 	if (rows.some(row => row.stage === "architect" && row.stage_n === criticStageN)) return undefined;
@@ -473,6 +526,7 @@ async function orphanArchitectRecovery(
 				plannerPath: plannerReceipt.path,
 				plannerSha256: plannerReceipt.sha256,
 				plannerStageN: plannerReceipt.stageN,
+				distinctPlannerStageN: plannerReceipt.stageN !== criticStageN,
 				artifactPath,
 				sha256: artifact.sha256,
 				runId: input.runId,
@@ -550,6 +604,9 @@ async function projectRalplanRunInternal(
 	if (!/^sha256:[0-9a-f]{64}$/.test(recorded) || recorded !== sha256) return undefined;
 	const stage = typeof artifactRow.stage === "string" ? artifactRow.stage : "unknown";
 	const latestStage = typeof rows.at(-1)?.stage === "string" ? rows.at(-1)?.stage : undefined;
+	const plannerStageN =
+		artifactRow.stage === "planner" || artifactRow.stage === "revision" ? artifactRow.stage_n : undefined;
+	const openerIndex = latestPassOpenerIndex(rows);
 	const planningStuck = rows.some(row => row.event === "planning_stuck" && row.planning_stuck === true);
 	const orphanRecovery =
 		!planningStuck && stage !== "final"
@@ -571,29 +628,24 @@ async function projectRalplanRunInternal(
 			input.lastReviewVerdictLane === "critic" &&
 			Number.isInteger(input.lastReviewVerdictStageN) &&
 			input.lastReviewVerdictStageN === rows.at(-1)?.stage_n;
-		const plannerStageN =
-			artifactRow.stage === "planner" || artifactRow.stage === "revision" ? artifactRow.stage_n : undefined;
-		const hasArchitectReceipt =
-			typeof plannerStageN === "number" &&
-			Number.isInteger(plannerStageN) &&
-			rows.some(
-				row =>
-					row.stage === "architect" &&
-					typeof row.stage_n === "number" &&
-					row.stage_n > plannerStageN &&
-					typeof row.path === "string" &&
-					row.path.trim().length > 0 &&
-					typeof row.sha256 === "string",
-			);
 		const criticStageN = rows.at(-1)?.stage_n;
+		const architectRow = findSamePassReviewRow(rows, openerIndex, plannerStageN, "architect");
 		if (!currentVerdict || !["OKAY", "ITERATE", "REJECT"].includes(input.lastReviewVerdict ?? "")) {
 			nextAction = {
 				actionClass: "run-plan-review",
 				detail: prompt.render(indexedReviewRecoveryPrompt).trim(),
 			};
 		} else if (input.lastReviewVerdict === "OKAY") {
-			if (hasArchitectReceipt) {
-				nextAction = { actionClass: "reconcile-intent" };
+			if (architectRow) {
+				const architectReceipt = await verifiedReviewReceipt(runDir, plansRoot, architectRow, "architect");
+				nextAction = !architectReceipt
+					? {
+							actionClass: "awaiting-approval",
+							detail: prompt.render(reviewJoinBlockerPrompt).trim(),
+						}
+					: architectReceipt.verdict === "CLEAR"
+						? { actionClass: "reconcile-intent" }
+						: { actionClass: "revise-plan" };
 			} else {
 				const architectRecovery = await orphanArchitectRecovery(
 					input,
@@ -614,6 +666,27 @@ async function projectRalplanRunInternal(
 			}
 		} else {
 			nextAction = { actionClass: "revise-plan" };
+		}
+	} else if (latestStage === "architect") {
+		const criticRow = findSamePassReviewRow(rows, openerIndex, plannerStageN, "critic");
+		const architectRow = findSamePassReviewRow(rows, openerIndex, plannerStageN, "architect");
+		if (criticRow && architectRow) {
+			const [criticReceipt, architectReceipt] = await Promise.all([
+				verifiedReviewReceipt(runDir, plansRoot, criticRow, "critic"),
+				verifiedReviewReceipt(runDir, plansRoot, architectRow, "architect"),
+			]);
+			if (!criticReceipt || !architectReceipt) {
+				nextAction = {
+					actionClass: "awaiting-approval",
+					detail: prompt.render(reviewRecoveryBlockerPrompt).trim(),
+				};
+			} else if (criticReceipt.verdict === "OKAY" && architectReceipt.verdict === "CLEAR") {
+				nextAction = { actionClass: "reconcile-intent" };
+			} else {
+				nextAction = { actionClass: "revise-plan" };
+			}
+		} else {
+			nextAction = { actionClass: "run-plan-review" };
 		}
 	} else if (latestStage === "planner" || latestStage === "revision") {
 		// The manifest requires planner -> intent before Architect/Critic consensus.

@@ -1231,9 +1231,11 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 
 	const settings = options.settings ?? Settings.isolated();
 	const subagentSettings = createSubagentSettings(settings, options.inheritedServiceTier);
-	if (options.trustedPromptOnly) {
-		// A trusted-prompt child reads only local evidence: no URL reads through `read`.
+	if (options.trustedPromptOnly || agent.urlReads === "forbidden") {
+		// A trusted-prompt or URL-read-denied child reads only local evidence: no URL reads through `read`.
 		subagentSettings.set("fetch.enabled", false);
+	}
+	if (options.trustedPromptOnly) {
 		// Its context is the trusted prompt alone: no memory backend starts or injects prior-session memory.
 		subagentSettings.set("memory.backend", "off");
 		subagentSettings.set("memories.enabled", false);

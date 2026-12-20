@@ -187,7 +187,9 @@ describe("workflow recovery projection (#4560)", () => {
 	it("routes Critic recovery only with the verdict bound to the latest stage", async () => {
 		const runId = "critic-stage-binding";
 		const runDir = ralplanRunDir(tempDir.path(), runId);
+		const architectArtifact = "## Architectural Status\n**CLEAR**\n";
 		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
+		await Bun.write(path.join(runDir, "stage-02-architect.md"), architectArtifact);
 		await Bun.write(
 			path.join(runDir, "index.jsonl"),
 			[
@@ -197,7 +199,12 @@ describe("workflow recovery projection (#4560)", () => {
 					path: "stage-01-planner.md",
 					sha256: crypto.createHash("sha256").update(FINAL_PLAN).digest("hex"),
 				},
-				{ stage: "architect", stage_n: 2, path: "stage-02-architect.md", sha256: "aa" },
+				{
+					stage: "architect",
+					stage_n: 2,
+					path: "stage-02-architect.md",
+					sha256: crypto.createHash("sha256").update(architectArtifact).digest("hex"),
+				},
 				{ stage: "critic", stage_n: 3, path: "stage-03-critic.md" },
 			]
 				.map(row => JSON.stringify(row))
@@ -229,6 +236,264 @@ describe("workflow recovery projection (#4560)", () => {
 				);
 			}
 		}
+	});
+
+	it("reconciles a clean join when review receipts share the Planner stage_n", async () => {
+		const runId = "same-stage-indexed-receipts";
+		const runDir = ralplanRunDir(tempDir.path(), runId);
+		const criticArtifact = "## Verdict\n**OKAY**\n";
+		const architectArtifact = "## Architectural Status\n**CLEAR**\n";
+		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
+		await Bun.write(path.join(runDir, "stage-01-critic.md"), criticArtifact);
+		await Bun.write(path.join(runDir, "stage-01-architect.md"), architectArtifact);
+		await Bun.write(
+			path.join(runDir, "index.jsonl"),
+			[
+				{
+					stage: "planner",
+					stage_n: 1,
+					path: "stage-01-planner.md",
+					sha256: crypto.createHash("sha256").update(FINAL_PLAN).digest("hex"),
+				},
+				{
+					stage: "architect",
+					stage_n: 1,
+					path: "stage-01-architect.md",
+					sha256: crypto.createHash("sha256").update(architectArtifact).digest("hex"),
+				},
+				{
+					stage: "critic",
+					stage_n: 1,
+					path: "stage-01-critic.md",
+					sha256: crypto.createHash("sha256").update(criticArtifact).digest("hex"),
+				},
+			]
+				.map(row => JSON.stringify(row))
+				.join("\n"),
+		);
+		await Bun.write(
+			path.join(tempDir.path(), ".gjc", `_session-${SESSION_ID}`, "state", "ralplan-state.json"),
+			JSON.stringify({
+				run_id: runId,
+				last_review_verdict: "OKAY",
+				last_review_verdict_lane: "critic",
+				last_review_verdict_stage_n: 1,
+			}),
+		);
+		const projection = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
+		expect(projection?.nextAction.actionClass).toBe("reconcile-intent");
+	});
+
+	it("projects the same-pass join after a replayed Architect receipt becomes the latest index row", async () => {
+		const runId = "architect-latest-replay-join";
+		const runDir = ralplanRunDir(tempDir.path(), runId);
+		const criticArtifact = "## Verdict\n**OKAY**\n";
+		const architectArtifact = "## Architectural Status\n**CLEAR**\n";
+		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
+		await Bun.write(path.join(runDir, "stage-01-critic.md"), criticArtifact);
+		await Bun.write(path.join(runDir, "stage-01-architect.md"), architectArtifact);
+		await Bun.write(
+			path.join(runDir, "index.jsonl"),
+			[
+				{
+					stage: "planner",
+					stage_n: 1,
+					path: "stage-01-planner.md",
+					sha256: crypto.createHash("sha256").update(FINAL_PLAN).digest("hex"),
+				},
+				{
+					stage: "critic",
+					stage_n: 1,
+					path: "stage-01-critic.md",
+					sha256: crypto.createHash("sha256").update(criticArtifact).digest("hex"),
+				},
+				{
+					stage: "architect",
+					stage_n: 1,
+					path: "stage-01-architect.md",
+					sha256: crypto.createHash("sha256").update(architectArtifact).digest("hex"),
+				},
+			]
+				.map(row => JSON.stringify(row))
+				.join("\n"),
+		);
+		await Bun.write(
+			path.join(tempDir.path(), ".gjc", `_session-${SESSION_ID}`, "state", "ralplan-state.json"),
+			JSON.stringify({
+				run_id: runId,
+				last_review_verdict: "CLEAR",
+				last_review_verdict_lane: "architect",
+				last_review_verdict_stage_n: 1,
+			}),
+		);
+		const projection = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
+		expect(projection?.nextAction.actionClass).toBe("reconcile-intent");
+	});
+
+	it("fails closed when an Architect-latest same-pass receipt no longer matches its index digest", async () => {
+		const runId = "architect-latest-tampered";
+		const runDir = ralplanRunDir(tempDir.path(), runId);
+		const criticArtifact = "## Verdict\n**OKAY**\n";
+		const architectArtifact = "## Architectural Status\n**CLEAR**\n";
+		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
+		await Bun.write(path.join(runDir, "stage-01-critic.md"), criticArtifact);
+		await Bun.write(path.join(runDir, "stage-01-architect.md"), "## Architectural Status\n**BLOCK**\n");
+		await Bun.write(
+			path.join(runDir, "index.jsonl"),
+			[
+				{
+					stage: "planner",
+					stage_n: 1,
+					path: "stage-01-planner.md",
+					sha256: crypto.createHash("sha256").update(FINAL_PLAN).digest("hex"),
+				},
+				{
+					stage: "critic",
+					stage_n: 1,
+					path: "stage-01-critic.md",
+					sha256: crypto.createHash("sha256").update(criticArtifact).digest("hex"),
+				},
+				{
+					stage: "architect",
+					stage_n: 1,
+					path: "stage-01-architect.md",
+					sha256: crypto.createHash("sha256").update(architectArtifact).digest("hex"),
+				},
+			]
+				.map(row => JSON.stringify(row))
+				.join("\n"),
+		);
+		await Bun.write(
+			path.join(tempDir.path(), ".gjc", `_session-${SESSION_ID}`, "state", "ralplan-state.json"),
+			JSON.stringify({ run_id: runId }),
+		);
+		const projection = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
+		expect(projection?.nextAction).toEqual({
+			actionClass: "awaiting-approval",
+			detail:
+				"Critic artifact recovery blocker: interrupted artifacts are ambiguous or unverifiable. Stop and report; do not start a fresh review.",
+		});
+	});
+
+	it("does not join an Architect receipt from a superseded Planner pass", async () => {
+		const runId = "superseded-pass-architect";
+		const runDir = ralplanRunDir(tempDir.path(), runId);
+		const criticArtifact = "## Verdict\n**OKAY**\n";
+		const architectArtifact = "## Architectural Status\n**CLEAR**\n";
+		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
+		await Bun.write(path.join(runDir, "stage-01-architect.md"), architectArtifact);
+		await Bun.write(path.join(runDir, "stage-02-revision.md"), FINAL_PLAN);
+		await Bun.write(path.join(runDir, "stage-02-critic.md"), criticArtifact);
+		const planSha = crypto.createHash("sha256").update(FINAL_PLAN).digest("hex");
+		await Bun.write(
+			path.join(runDir, "index.jsonl"),
+			[
+				{ stage: "planner", stage_n: 1, path: "stage-01-planner.md", sha256: planSha },
+				{
+					stage: "architect",
+					stage_n: 1,
+					path: "stage-01-architect.md",
+					sha256: crypto.createHash("sha256").update(architectArtifact).digest("hex"),
+				},
+				{ stage: "revision", stage_n: 2, path: "stage-02-revision.md", sha256: planSha },
+				{
+					stage: "critic",
+					stage_n: 2,
+					path: "stage-02-critic.md",
+					sha256: crypto.createHash("sha256").update(criticArtifact).digest("hex"),
+				},
+			]
+				.map(row => JSON.stringify(row))
+				.join("\n"),
+		);
+		await Bun.write(
+			path.join(tempDir.path(), ".gjc", `_session-${SESSION_ID}`, "state", "ralplan-state.json"),
+			JSON.stringify({
+				run_id: runId,
+				last_review_verdict: "OKAY",
+				last_review_verdict_lane: "critic",
+				last_review_verdict_stage_n: 2,
+			}),
+		);
+		const projection = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
+		expect(projection?.nextAction).toEqual({
+			actionClass: "awaiting-approval",
+			detail:
+				"Critic OKAY requires a matching Architect receipt for the same active run and Planner pass before intent reconciliation. Stop and report the missing Architect lane; do not start a fresh review.",
+		});
+	});
+
+	it("recovers an unindexed Critic receipt sharing the Planner stage_n", async () => {
+		const runId = "same-stage-orphan-critic";
+		const runDir = ralplanRunDir(tempDir.path(), runId);
+		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
+		const criticArtifact = "## Verdict\n**ITERATE**\n";
+		await Bun.write(path.join(runDir, "stage-01-critic.md"), criticArtifact);
+		await Bun.write(
+			path.join(runDir, "index.jsonl"),
+			JSON.stringify({
+				stage: "planner",
+				stage_n: 1,
+				path: "stage-01-planner.md",
+				sha256: crypto.createHash("sha256").update(FINAL_PLAN).digest("hex"),
+			}),
+		);
+		await Bun.write(
+			path.join(tempDir.path(), ".gjc", `_session-${SESSION_ID}`, "state", "ralplan-state.json"),
+			JSON.stringify({ run_id: runId }),
+		);
+		const projection = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
+		expect(projection?.nextAction.actionClass).toBe("run-plan-review");
+		const detail = projection?.nextAction.detail ?? "";
+		expect(detail).toContain("Recover the unindexed Critic receipt");
+		expect(detail).toContain("--stage_n 1");
+		expect(detail).toContain("The Planner stage_n matches the Critic stage_n 1;");
+		expect(detail).toContain(crypto.createHash("sha256").update(criticArtifact).digest("hex"));
+	});
+
+	it("recovers an unindexed Architect receipt sharing the Planner and Critic stage_n", async () => {
+		const runId = "same-stage-orphan-architect";
+		const runDir = ralplanRunDir(tempDir.path(), runId);
+		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
+		const criticArtifact = "## Verdict\n**OKAY**\n";
+		await Bun.write(path.join(runDir, "stage-01-critic.md"), criticArtifact);
+		const architectArtifact = "## Architectural Status\n**CLEAR**\n";
+		await Bun.write(path.join(runDir, "stage-01-architect.md"), architectArtifact);
+		await Bun.write(
+			path.join(runDir, "index.jsonl"),
+			[
+				{
+					stage: "planner",
+					stage_n: 1,
+					path: "stage-01-planner.md",
+					sha256: crypto.createHash("sha256").update(FINAL_PLAN).digest("hex"),
+				},
+				{
+					stage: "critic",
+					stage_n: 1,
+					path: "stage-01-critic.md",
+					sha256: crypto.createHash("sha256").update(criticArtifact).digest("hex"),
+				},
+			]
+				.map(row => JSON.stringify(row))
+				.join("\n"),
+		);
+		await Bun.write(
+			path.join(tempDir.path(), ".gjc", `_session-${SESSION_ID}`, "state", "ralplan-state.json"),
+			JSON.stringify({
+				run_id: runId,
+				last_review_verdict: "OKAY",
+				last_review_verdict_lane: "critic",
+				last_review_verdict_stage_n: 1,
+			}),
+		);
+		const projection = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
+		expect(projection?.nextAction.actionClass).toBe("run-plan-review");
+		const detail = projection?.nextAction.detail ?? "";
+		expect(detail).toContain("Recover the unindexed Architect receipt");
+		expect(detail).toContain("--stage_n 1");
+		expect(detail).toContain("The Planner stage_n matches the Architect stage_n 1;");
+		expect(detail).toContain(crypto.createHash("sha256").update(architectArtifact).digest("hex"));
 	});
 
 	it("recovers indexed Critic receipts through the Windows-safe artifact reader", async () => {
