@@ -578,27 +578,10 @@ function redactSourceCredentials(content: string): string {
 }
 
 /** Scan credential values independently in each projected side before line-bounded rules. */
+const MULTILINE_DIAGNOSTIC_BOUNDARY_PATTERN =
+	/^\s*(?:[A-Za-z_][A-Za-z0-9_.-]*\s*(?::|=(?!=)(?=[ \t]*\S))|(?:at|stack)\s|[A-Za-z_$][\w$]*Error:)/u;
+
 function redactMultilineQuotedCredentials(text: string, rules: CredentialRedactionRules): string {
-	const isBoundaryAfterClosingQuote = (index: number): boolean => {
-		if (index >= text.length) return true;
-		const next = text[index];
-		if (/\s/.test(next) || ",;)}:+.]".includes(next)) return true;
-		return next === ">" || (next === "/" && text[index + 1] === ">");
-	};
-	const hasDiagnosticQuoteSuffix = (end: number, quote: string): boolean => {
-		// A non-boundary quote followed by an adjacent token containing the same quote is
-		// part of a diagnostic literal (`stack "frame"`), not the end of a multiline credential.
-		for (let index = end + 1; index < text.length; index += 1) {
-			const character = text[index];
-			if (character === "\\") {
-				index += 1;
-				continue;
-			}
-			if (character === quote) return true;
-			if (/\s/.test(character) || ",;)}:.".includes(character)) return false;
-		}
-		return false;
-	};
 	for (const prefix of [rules.assignmentPrefix, rules.camelAssignmentPrefix]) {
 		const pattern = new RegExp(`${prefix}(["'\x60])`, prefix === rules.assignmentPrefix ? "gi" : "g");
 		let output = "";
@@ -607,20 +590,26 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 			const start = pattern.lastIndex;
 			const quote = match[2];
 			let end = start;
+			let closed = false;
 			for (; end < text.length; end++) {
 				if (text[end] === "\\") {
 					end++;
 					continue;
 				}
-				if (text[end] === quote) break;
+				if (text[end] === quote) {
+					const lineStart = text.lastIndexOf("\n", end - 1) + 1;
+					// A quote on a later diagnostic line is an unrelated literal (`stack "frame"`),
+					// not the closing quote of an unterminated credential.
+					if (lineStart > start && MULTILINE_DIAGNOSTIC_BOUNDARY_PATTERN.test(text.slice(lineStart, end))) {
+						continue;
+					}
+					closed = true;
+					break;
+				}
 			}
-			const closed = end < text.length;
 			const value = text.slice(start, end);
-			if (
-				!value.includes("\n") ||
-				(closed && !isBoundaryAfterClosingQuote(end + 1) && hasDiagnosticQuoteSuffix(end, quote))
-			) {
-				// Single-line or diagnostic-quote text stays with the line-bounded rules.
+			if (!value.includes("\n")) {
+				// Single-line values stay with the line-bounded rules.
 				pattern.lastIndex = start;
 				continue;
 			}
@@ -637,11 +626,7 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 				const lines = value.split("\n");
 				let boundary = lines.length;
 				for (let index = 1; index < lines.length; index += 1) {
-					if (
-						/^\s*(?:[A-Za-z_][A-Za-z0-9_.-]*\s*(?::|=(?!=)(?=[ \t]*\S))|(?:at|stack)\s|[A-Za-z_$][\w$]*Error:)/u.test(
-							lines[index]!,
-						)
-					) {
+					if (MULTILINE_DIAGNOSTIC_BOUNDARY_PATTERN.test(lines[index]!)) {
 						boundary = index;
 						break;
 					}

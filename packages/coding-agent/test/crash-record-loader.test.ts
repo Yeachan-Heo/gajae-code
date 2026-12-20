@@ -9,7 +9,12 @@ import {
 	formatCrashRecordMarker,
 	postmortem,
 } from "@gajae-code/utils";
-import { findLatestRecord, parseCrashRecords, parseRecoverableCrashRecords } from "../src/crash/record-loader";
+import {
+	findLatestRecord,
+	findRecordById,
+	parseCrashRecords,
+	parseRecoverableCrashRecords,
+} from "../src/crash/record-loader";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
 const tempDirs = trackTempDirs();
@@ -111,6 +116,23 @@ describe("parseCrashRecords", () => {
 		const valid = boundRecord("0123456789abcdef", "bound crash", "    at frame (packages/coding-agent/src/x.ts:1:1)");
 		expect(parseRecoverableCrashRecords(valid.text).map(record => record.fingerprint)).toEqual([valid.fingerprint]);
 		expect(parseRecoverableCrashRecords(valid.text.trimEnd())).toHaveLength(0);
+	});
+
+	it("recovers a base-produced fpv:3 multiline equals record and finds it by relay append id", () => {
+		// Base v3 redacted only the first line of password="... continuations; the
+		// head keeps a frozen v3 normalizer so these old markers still bind.
+		const message = 'password="«redacted»\ncontinuation-secret';
+		const stack = `Error: ${message}\n    at frame (packages/utils/src/x.ts:1:1)`;
+		const recordId = "3123456789abcdef";
+		const text =
+			`2026-08-11T12:00:00.000Z pid=4242 [Uncaught Exception] Error: ${message}\n` +
+			`${stack}\n${formatCrashRecordMarker("20a425c9f49be2245e39b3aa95ea0ce5", 3, recordId)}\n\n`;
+
+		const recovered = parseRecoverableCrashRecords(text);
+		expect(recovered.map(record => [record.fingerprint, record.fpv, record.recordId])).toEqual([
+			["20a425c9f49be2245e39b3aa95ea0ce5", 3, recordId],
+		]);
+		expect(findRecordById(text, "20a425c9f49be2245e39b3aa95ea0ce5", recordId)?.recordId).toBe(recordId);
 	});
 
 	it("recomputes historical v1 markers with the pre-alias normalizer", () => {
