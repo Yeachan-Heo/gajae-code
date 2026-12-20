@@ -35,6 +35,7 @@ import {
 } from "@agentclientprotocol/sdk/unstable";
 import { getAgentDir, logger } from "@gajae-code/utils";
 import packageJson from "../../../package.json" with { type: "json" };
+import { parseModelString } from "../../config/model-resolver";
 import { parseSkillInvocations } from "../../extensibility/skill-invocations";
 import { PROJECT_PROGRESS_SNAPSHOT_SCHEMA, type ProjectProgressSnapshot } from "../../progress/progress-contract";
 import { PROGRESS_COMMAND_ACP_DESCRIPTION, renderProgressSnapshot } from "../../progress/render-progress";
@@ -149,6 +150,12 @@ const PROMPT_FRAME_ID_PLACEHOLDER = "00000000-0000-4000-8000-000000000000";
  * healthily spawning the host. See issue #5565.
  */
 export const ACP_EXTERNAL_CONNECT_TIMEOUT_MS = 60_000;
+/** Reserve inside {@link ACP_EXTERNAL_CONNECT_TIMEOUT_MS} for final response construction. */
+const ACP_SESSION_NEW_RESPONSE_MARGIN_MS = 5_000;
+/** Reserve inside session/new for the required state query after optional model binding. */
+const ACP_SESSION_NEW_STATE_RESERVE_MS = 5_000;
+/** Minimum useful budget before starting or continuing the nonessential startup bind requests. */
+const ACP_CONFIGURED_DEFAULT_BINDING_MIN_BUDGET_MS = 1_000;
 /**
  * Readiness budget every ACP session launch requests, independent of MCP.
  *
@@ -1408,12 +1415,17 @@ function modelPresetConfigOptions(query: unknown, current: string): { value: str
 	return [...options].map(([value, name]) => ({ value, name }));
 }
 
+export interface AcpDefaultModelSelection {
+	id: string;
+	thinkingLevel?: string;
+}
+
 /**
- * Extract the configured default model selector from a `model.roles.get` response.
- * Prefers a resolved effective model, then the concrete `modelRoles.default`
- * selector. Returns undefined when no concrete model is configured.
+ * Extract the configured default model selection from a `model.roles.get` response.
+ * Prefers a resolved effective model and its thinking level, then the concrete
+ * `modelRoles.default` selector. Returns undefined when no concrete model is configured.
  */
-export function acpDefaultModelSelectorFromRoles(query: unknown): string | undefined {
+export function acpDefaultModelSelectionFromRoles(query: unknown): AcpDefaultModelSelection | undefined {
 	const response = object(query);
 	const result = object(response?.result) ?? response;
 	if (!result) return undefined;
@@ -1425,17 +1437,39 @@ export function acpDefaultModelSelectorFromRoles(query: unknown): string | undef
 		const selector = Array.isArray(value) ? value[0] : value;
 		return typeof selector === "string" && selector.trim().length > 0 ? selector.trim() : undefined;
 	};
+	const nonEmpty = (value: unknown): string | undefined =>
+		typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 	let configured: string | undefined;
 	for (const raw of roleRows) {
 		const row = object(raw);
 		if (!row || row.role !== "default") continue;
 		const effective = object(row.effective);
-		if (effective && typeof effective.provider === "string" && typeof effective.modelId === "string")
-			return `${effective.provider}/${effective.modelId}`;
+		const provider = nonEmpty(effective?.provider);
+		const modelId = nonEmpty(effective?.modelId);
+		if (provider && modelId) {
+			const thinkingLevel = nonEmpty(effective?.thinkingLevel);
+			return { id: `${provider}/${modelId}`, ...(thinkingLevel ? { thinkingLevel } : {}) };
+		}
 		if (row.target !== undefined && row.target !== "modelRoles") continue;
 		configured ??= concreteSelector(row.configured) ?? concreteSelector(row.global);
 	}
-	return configured;
+	if (!configured) return undefined;
+	const parsed = parseModelString(configured);
+	if (!parsed) return { id: configured };
+	return {
+		id: `${parsed.provider}/${parsed.id}`,
+		...(parsed.thinkingLevel ? { thinkingLevel: parsed.thinkingLevel } : {}),
+	};
+}
+
+/**
+ * Extract the configured default model selector from a `model.roles.get` response.
+ * Includes a concrete thinking suffix when the role resolves an explicit level.
+ */
+export function acpDefaultModelSelectorFromRoles(query: unknown): string | undefined {
+	const selection = acpDefaultModelSelectionFromRoles(query);
+	if (!selection) return undefined;
+	return selection.thinkingLevel ? `${selection.id}:${selection.thinkingLevel}` : selection.id;
 }
 
 function hasCatalogModelProfile(query: unknown, profileId: string): boolean {
@@ -1509,13 +1543,14 @@ function queryPage(query: unknown): { items?: unknown; complete?: unknown; conti
  */
 export async function collectActiveProviderIds(
 	adapter: Pick<AcpSdkAdapter, "query">,
+	options?: { timeoutMs?: number; deadline?: number },
 ): Promise<ReadonlySet<string> | undefined> {
 	const providers = new Set<string>();
 	let cursor: string | undefined;
 	for (let pageCount = 0; pageCount < MAX_ACTIVE_PROVIDER_PAGES; pageCount++) {
 		let response: unknown;
 		try {
-			response = await adapter.query("providers.list/active", {}, cursor);
+			response = await adapter.query("providers.list/active", {}, cursor, options);
 		} catch (error) {
 			if (cursor === undefined && isUnsupportedQueryError(error)) return undefined;
 			throw error;
@@ -1566,6 +1601,7 @@ function requireCatalogPage(response: unknown): ModelCatalogPage {
 async function collectModelCatalogContinuation(
 	adapter: Pick<AcpSdkAdapter, "query">,
 	firstPage: ModelCatalogPage,
+	options?: { timeoutMs?: number; deadline?: number },
 ): Promise<unknown[]> {
 	if (firstPage.complete === true) return [];
 	if (typeof firstPage.continuationCursor !== "string")
@@ -1577,7 +1613,7 @@ async function collectModelCatalogContinuation(
 	const items: unknown[] = [];
 	// Page 1 was already consumed by the caller, so the remaining budget is one shorter.
 	for (let pageCount = 1; pageCount < MAX_MODEL_CATALOG_PAGES; pageCount++) {
-		const response = await adapter.query("models.list/current", {}, cursor);
+		const response = await adapter.query("models.list/current", {}, cursor, options);
 		const page = requireCatalogPage(response);
 		items.push(...page.items);
 		if (page.complete === true) return items;
@@ -1604,12 +1640,13 @@ async function collectModelCatalogContinuation(
  */
 export async function collectModelCatalogAndActiveProviders(
 	adapter: Pick<AcpSdkAdapter, "query">,
+	options?: { timeoutMs?: number; deadline?: number },
 ): Promise<{ modelCatalog: unknown; activeProviders: ReadonlySet<string> | undefined }> {
-	const firstResponse = await adapter.query("models.list/current");
+	const firstResponse = await adapter.query("models.list/current", {}, undefined, options);
 	const firstPage = requireCatalogPage(firstResponse);
 	const [remaining, activeProviders] = await Promise.all([
-		collectModelCatalogContinuation(adapter, firstPage),
-		collectActiveProviderIds(adapter),
+		collectModelCatalogContinuation(adapter, firstPage, options),
+		collectActiveProviderIds(adapter, options),
 	]);
 	return {
 		modelCatalog: { result: { page: { items: [...firstPage.items, ...remaining] } } },
@@ -1971,9 +2008,19 @@ export async function applyAcpPermissionMode(
 export async function applyAcpStartupOptions(
 	adapter: Pick<AcpSdkAdapter, "setModel" | "control">,
 	options: AcpStartupOptions | undefined,
+	requestOptions?: { timeoutMs?: number; deadline?: number },
 ): Promise<void> {
-	if (options?.modelId) await adapter.setModel(options.modelId);
-	if (options?.thinkingLevel) await adapter.control("thinking.set", { level: options.thinkingLevel });
+	if (options?.modelId) {
+		const result = await adapter.setModel(options.modelId, requestOptions);
+		if (object(result)?.changed === false)
+			throw new AcpSdkAdapterError(
+				"unavailable",
+				`Startup model "${options.modelId}" is unavailable for this session.`,
+			);
+	}
+	if (options?.thinkingLevel) {
+		await adapter.control("thinking.set", { level: options.thinkingLevel }, requestOptions);
+	}
 }
 
 type SessionStateCatalog = {
@@ -2193,6 +2240,8 @@ export class AcpAgent implements AcpAgentHandlers {
 		this.#assertAbsoluteCwd(params.cwd);
 		this.#assertNoAdditionalDirectories(params.additionalDirectories);
 		const startedAt = performance.now();
+		const deadline = Date.now() + ACP_EXTERNAL_CONNECT_TIMEOUT_MS - ACP_SESSION_NEW_RESPONSE_MARGIN_MS;
+		const modelDeadline = deadline - ACP_SESSION_NEW_STATE_RESERVE_MS;
 		const phases: Record<string, number> = {};
 		let id: string | undefined;
 		try {
@@ -2223,14 +2272,16 @@ export class AcpAgent implements AcpAgentHandlers {
 			await this.#attach(id, params.cwd, undefined, result);
 			phases.attachMs = performance.now() - phaseStartedAt;
 			phaseStartedAt = performance.now();
-			await applyAcpStartupOptions(this.#adapter(id), this.#startupOptions);
+			await applyAcpStartupOptions(this.#adapter(id), this.#startupOptions, { deadline: modelDeadline });
 			phases.startupOptionsMs = performance.now() - phaseStartedAt;
 			phaseStartedAt = performance.now();
-			await this.#waitForModelSettle(id);
-			await this.#bindConfiguredDefaultModel(id);
+			await this.#waitForModelSettle(id, modelDeadline);
+			if (!this.#startupOptions?.modelId && !this.#startupOptions?.modelPreset) {
+				await this.#bindConfiguredDefaultModel(id, modelDeadline);
+			}
 			phases.modelSettleMs = performance.now() - phaseStartedAt;
 			phaseStartedAt = performance.now();
-			const response = { sessionId: id, ...(await this.#sessionState(id, true)) };
+			const response = { sessionId: id, ...(await this.#sessionState(id, true, deadline)) };
 			phases.sessionStateMs = performance.now() - phaseStartedAt;
 			this.#scheduleBootstrap(id);
 			logger.debug("acp_session_new_phases", {
@@ -6523,7 +6574,7 @@ export class AcpAgent implements AcpAgentHandlers {
 	 * Give each probe its own timeout clamped to the remaining budget so wedged probes cannot exceed 500ms total.
 	 * Catch probe errors as advisory so a rejected probe does not discard the session (issue #6009).
 	 */
-	async #waitForModelSettle(id: string): Promise<void> {
+	async #waitForModelSettle(id: string, sessionDeadline?: number): Promise<void> {
 		const record = this.#sessions.get(id);
 		if (!record) return; // Session was closed; skip settlement wait.
 
@@ -6531,7 +6582,10 @@ export class AcpAgent implements AcpAgentHandlers {
 		if (this.#startupOptions?.modelId) return;
 
 		// Set the deadline once for all probes (including the first).
-		const deadline = Date.now() + ACP_MODEL_SETTLEMENT_TIMEOUT_MS;
+		const deadline = Math.min(
+			Date.now() + ACP_MODEL_SETTLEMENT_TIMEOUT_MS,
+			sessionDeadline ?? Number.POSITIVE_INFINITY,
+		);
 
 		// Query the config once to check if the model is already settled.
 		// Even the first probe gets its own timeout clamped to the remaining budget.
@@ -6593,24 +6647,37 @@ export class AcpAgent implements AcpAgentHandlers {
 	/**
 	 * Older hosts or a startup that raced discovery can return a session with no
 	 * selected model even though a default role is configured. Bind that concrete
-	 * default through the same model.set control the client uses so session/new
-	 * exposes the model config option and prompts are admitted.
+	 * default through the startup-only control so session/new exposes the model
+	 * config option and prompts are admitted without persisting a user selection.
+	 * All requests share the session/new deadline; the nonessential bind is skipped
+	 * when too little time remains for it or the required state query.
 	 */
-	async #bindConfiguredDefaultModel(id: string): Promise<void> {
+	async #bindConfiguredDefaultModel(id: string, deadline: number): Promise<void> {
 		const record = this.#sessions.get(id);
 		if (!record) return;
-		const config = await record.adapter.query("config.list/get").catch(() => undefined);
+		const remaining = () => deadline - Date.now();
+		if (remaining() < ACP_CONFIGURED_DEFAULT_BINDING_MIN_BUDGET_MS) return;
+		const config = await record.adapter.query("config.list/get", {}, undefined, { deadline }).catch(() => undefined);
 		if (config !== undefined && configValues(config).get(MODEL_CONFIG_ID) !== undefined) return;
+		if (remaining() < ACP_CONFIGURED_DEFAULT_BINDING_MIN_BUDGET_MS) return;
 		let roles: unknown;
 		try {
-			roles = await record.adapter.query("model.roles.get");
+			roles = await record.adapter.query("model.roles.get", {}, undefined, { deadline });
 		} catch {
 			return;
 		}
-		const selector = acpDefaultModelSelectorFromRoles(roles);
-		if (!selector) return;
+		const selection = acpDefaultModelSelectionFromRoles(roles);
+		if (!selection) return;
+		if (remaining() < ACP_CONFIGURED_DEFAULT_BINDING_MIN_BUDGET_MS) return;
 		try {
-			await record.adapter.setModel(selector);
+			await record.adapter.control(
+				"model.startup_bind",
+				{
+					id: selection.id,
+					...(selection.thinkingLevel ? { thinkingLevel: selection.thinkingLevel } : {}),
+				},
+				{ deadline },
+			);
 		} catch {
 			// The default may reference a model this session's catalog cannot resolve; keep
 			// the unselected session rather than discarding a successfully launched one.
@@ -6667,8 +6734,9 @@ export class AcpAgent implements AcpAgentHandlers {
 	async #sessionState(
 		id: string,
 		rejectUnavailableStartupPreset = false,
+		deadline?: number,
 	): Promise<Pick<NewSessionResponse, "configOptions" | "modes">> {
-		const { state } = await this.#resolveSessionState(id, rejectUnavailableStartupPreset);
+		const { state } = await this.#resolveSessionState(id, rejectUnavailableStartupPreset, undefined, deadline);
 		return state;
 	}
 
@@ -6676,26 +6744,28 @@ export class AcpAgent implements AcpAgentHandlers {
 		id: string,
 		rejectUnavailableStartupPreset = false,
 		preloadedCatalog?: SessionStateCatalog,
+		deadline?: number,
 	): Promise<{
 		state: Pick<NewSessionResponse, "configOptions" | "modes">;
 		catalog: SessionStateCatalog;
 	}> {
 		const record = this.#sessions.get(id);
 		if (!record) throw new AcpSdkAdapterError("not_found", `Unknown session, not found: ${id}`);
-		const config = await record.adapter.query("config.list/get");
+		const requestOptions = deadline === undefined ? undefined : { deadline };
+		const config = await record.adapter.query("config.list/get", {}, undefined, requestOptions);
 		const modelPreset = this.#startupOptions?.modelPreset ?? activeModelPresetFromConfig(config);
 		const mode: "preset" | "model" = modelPreset === undefined ? "model" : "preset";
 		let sessionCatalog: SessionStateCatalog;
 		if (preloadedCatalog && preloadedCatalog.mode === mode) {
 			sessionCatalog = preloadedCatalog;
 		} else if (modelPreset === undefined) {
-			const catalog = await collectModelCatalogAndActiveProviders(record.adapter);
+			const catalog = await collectModelCatalogAndActiveProviders(record.adapter, requestOptions);
 			sessionCatalog = {
 				mode: "model",
 				...catalog,
 			};
 		} else {
-			const profiles = await record.adapter.query("models.profiles.list");
+			const profiles = await record.adapter.query("models.profiles.list", {}, undefined, requestOptions);
 			sessionCatalog = {
 				mode: "preset",
 				modelCatalog: profiles,

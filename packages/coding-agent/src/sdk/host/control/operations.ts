@@ -99,6 +99,8 @@ export interface ControlSurface {
 	reviseSession?(input: ControlInput): Promise<ControlValue> | ControlValue;
 
 	setModel(id: string, thinkingLevel?: ControlValue): Promise<ControlValue> | ControlValue;
+	/** Bind a startup default model without recording a user selection. */
+	bindStartupModel?(id: string, thinkingLevel?: ControlValue): Promise<ControlValue> | ControlValue;
 	setModelProfile(id: string): Promise<ControlValue> | ControlValue;
 	cycleModel(): Promise<ControlValue> | ControlValue;
 	setThinking(level: ControlValue): Promise<ControlValue> | ControlValue;

@@ -5085,6 +5085,27 @@ function createControlSurface(
 				? ctx.withSdkControlMutation!(run)
 				: run();
 		},
+		bindStartupModel: async (id, thinkingLevel) => {
+			const rawThinkingLevel = typeof thinkingLevel === "string" ? thinkingLevel : undefined;
+			if (thinkingLevel !== undefined && rawThinkingLevel === undefined)
+				throw Object.assign(new Error("model.startup_bind thinkingLevel must be a string."), {
+					code: "invalid_input",
+				});
+			const parsedThinkingLevel = rawThinkingLevel === undefined ? undefined : parseThinkingLevel(rawThinkingLevel);
+			if (rawThinkingLevel !== undefined && !parsedThinkingLevel)
+				throw Object.assign(new Error("model.startup_bind requires a valid thinkingLevel."), {
+					code: "invalid_input",
+				});
+			const run = async () => {
+				const changed = await api.bindStartupModelForControl(resolveModel(id), undefined, parsedThinkingLevel);
+				if (!changed)
+					throw Object.assign(new Error("Model unavailable for this session."), { code: "unavailable" });
+				return { changed: true };
+			};
+			return typeof (ctx as Partial<ExtensionContext>).withSdkControlMutation === "function"
+				? ctx.withSdkControlMutation!(run)
+				: run();
+		},
 		setModelProfile: id => (ctx.setModelProfile ? ctx.setModelProfile(id) : unavailable("model.profile.set")()),
 		cycleModel: () => (ctx.cycleModel ? ctx.cycleModel() : unavailable("model.cycle")()),
 		setThinking: async level => {

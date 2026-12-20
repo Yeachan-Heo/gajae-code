@@ -632,6 +632,8 @@ export class ExtensionUiController {
 				this.ctx.session.setThinkingVisibilityForControl(visibility, persist),
 			setModelTemporaryForControl: (model, expectedSessionId, thinkingLevel) =>
 				this.ctx.session.setModelTemporaryForControl(model, expectedSessionId, thinkingLevel),
+			bindStartupModelForControl: (model, expectedSessionId, thinkingLevel) =>
+				this.ctx.session.bindStartupModelForControl(model, expectedSessionId, thinkingLevel),
 			fetchUsageReportsForControl: () => this.ctx.session.fetchUsageReportsForControl(),
 			getThinkingScopeForControl: () => this.ctx.session.getThinkingScopeForControl(),
 			getCommands: () => getSessionSlashCommands(this.ctx.session),
@@ -873,6 +875,8 @@ export class ExtensionUiController {
 				this.ctx.session.setThinkingVisibilityForControl(visibility, persist),
 			setModelTemporaryForControl: (model, expectedSessionId, thinkingLevel) =>
 				this.ctx.session.setModelTemporaryForControl(model, expectedSessionId, thinkingLevel),
+			bindStartupModelForControl: (model, expectedSessionId, thinkingLevel) =>
+				this.ctx.session.bindStartupModelForControl(model, expectedSessionId, thinkingLevel),
 			fetchUsageReportsForControl: () => this.ctx.session.fetchUsageReportsForControl(),
 			getThinkingScopeForControl: () => this.ctx.session.getThinkingScopeForControl(),
 			getCommands: () => getSessionSlashCommands(this.ctx.session),

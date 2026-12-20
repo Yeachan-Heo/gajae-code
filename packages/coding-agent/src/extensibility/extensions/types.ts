@@ -1423,6 +1423,13 @@ export interface ExtensionAPI {
 		thinkingLevel?: ThinkingLevel,
 	): Promise<boolean>;
 
+	/** Bind a startup default model for this session without persisting a user selection. */
+	bindStartupModelForControl(
+		model: Model,
+		expectedSessionId?: string,
+		thinkingLevel?: ThinkingLevel,
+	): Promise<boolean>;
+
 	/** Fetch provider usage through the session's canonical provider resolution. */
 	fetchUsageReportsForControl(): Promise<UsageReport[] | null>;
 
@@ -1643,6 +1650,12 @@ export type SetModelTemporaryForControlHandler = (
 	thinkingLevel?: ThinkingLevel,
 ) => Promise<boolean>;
 
+export type BindStartupModelForControlHandler = (
+	model: Model,
+	expectedSessionId?: string,
+	thinkingLevel?: ThinkingLevel,
+) => Promise<boolean>;
+
 /** Result of activating a model profile as the global default from a control surface. */
 export interface DefaultModelProfileActivationResult {
 	changed: boolean;
@@ -1688,6 +1701,7 @@ export interface ExtensionActions {
 	setThinkingLevelForControl: SetThinkingLevelForControlHandler;
 	setThinkingVisibilityForControl: SetThinkingVisibilityForControlHandler;
 	setModelTemporaryForControl: SetModelTemporaryForControlHandler;
+	bindStartupModelForControl?: BindStartupModelForControlHandler;
 	fetchUsageReportsForControl: FetchUsageReportsForControlHandler;
 	getThinkingScopeForControl: GetThinkingScopeForControlHandler;
 	getSessionName: () => string | undefined;

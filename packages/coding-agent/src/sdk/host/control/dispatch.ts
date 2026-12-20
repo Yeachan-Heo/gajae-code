@@ -361,6 +361,10 @@ function invoke(
 			return surface.preferenceControl(operation, input);
 		case "model.set":
 			return surface.setModel(text(input, "id"), input.thinkingLevel);
+		case "model.startup_bind":
+			if (!surface.bindStartupModel)
+				throw new TypedControlError("unavailable", "Startup model binding is unavailable.");
+			return surface.bindStartupModel(text(input, "id"), input.thinkingLevel);
 		case "model.profile.set":
 			return surface.setModelProfile(text(input, "id"));
 		case "model.cycle":

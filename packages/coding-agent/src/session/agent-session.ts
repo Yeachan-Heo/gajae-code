@@ -28143,6 +28143,37 @@ export class AgentSession {
 			return false;
 		}
 	}
+
+	/**
+	 * Bind a model for automatic startup without recording a user selection.
+	 * Preserves durable/session profile ownership, the configured fallback chain,
+	 * and the session transcript; only live model and thinking state change.
+	 */
+	async bindStartupModelForControl(
+		model: Model,
+		expectedSessionId: string = this.sessionId,
+		thinkingLevel?: ThinkingLevel,
+	): Promise<boolean> {
+		if (expectedSessionId !== this.sessionId) return false;
+		try {
+			this.#assertRecoveryPublicationSafe();
+			const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
+			if (!apiKey || expectedSessionId !== this.sessionId) return false;
+			const previousEditMode = this.#resolveActiveEditMode();
+			this.#btwPrefixLedger.clear();
+			this.#setModelAuthoritatively(model, "startup-override");
+			const requestedLevel = thinkingLevel === ThinkingLevel.Inherit ? undefined : thinkingLevel;
+			const effectiveLevel = requestedLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel;
+			if (effectiveLevel !== undefined) {
+				this.#applyThinkingLevel(effectiveLevel, false, false, undefined, false);
+			}
+			await this.#syncEditToolModeAfterModelChange(previousEditMode);
+			return expectedSessionId === this.sessionId;
+		} catch {
+			logger.warn("session: startup model binding failed");
+			return false;
+		}
+	}
 	async setDefaultModelSelection(
 		model: Model,
 		thinkingLevel: ThinkingLevel | undefined,
@@ -28616,6 +28647,7 @@ export class AgentSession {
 		persist: boolean,
 		operatorIntent: boolean,
 		onApplied?: (mutationRevision: number) => void,
+		recordTranscript: boolean = true,
 	): void {
 		this.#assertRecoveryPublicationSafe();
 		this.#btwPrefixLedger.clear();
@@ -28638,7 +28670,7 @@ export class AgentSession {
 		}
 
 		if (isChanging) {
-			this.sessionManager.appendThinkingLevelChange(effectiveLevel, operatorIntent);
+			if (recordTranscript) this.sessionManager.appendThinkingLevelChange(effectiveLevel, operatorIntent);
 			this.#emit({ type: "thinking_level_changed", thinkingLevel: effectiveLevel });
 		}
 	}

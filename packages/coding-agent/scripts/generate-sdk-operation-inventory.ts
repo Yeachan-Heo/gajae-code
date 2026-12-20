@@ -12,6 +12,8 @@ const inventoryPath = process.env.GJC_SDK_OPERATION_INVENTORY
 /** Reviewed seams deliberately excluded from the public SDK operation surface. */
 const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"agent_session:waitForModelSelection": "internal selection barrier, not an independent SDK operation",
+	"agent_session:publishRestartCleanupWarning":
+		"internal restart recovery transcript repair helper, not an independent SDK operation",
 	"agent_session:beginSkillSelectionWait": "interactive skill draft ownership during selection, not an SDK operation",
 	"agent_session:prepareCloseIfIdle":
 		"internal Broker-authorized idle close admission fence; not an independent public SDK operation",
@@ -457,6 +459,7 @@ const SEAM_TO_SDK: Readonly<Record<string, string>> = {
 	"agent_session:clearContext": "context.clear",
 	"agent_session:setSessionName": "session.rename",
 	"agent_session:setModel": "model.set",
+	"agent_session:bindStartupModelForControl": "model.startup_bind",
 	"agent_session:setDefaultModelSelection": "model.select",
 	"agent_session:setDefaultModelProfileForControl": "model.profile.select",
 	"agent_session:getAgentModelOverrides": "model.roles.get",

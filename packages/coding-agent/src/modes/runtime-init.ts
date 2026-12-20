@@ -127,6 +127,8 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 				session.setThinkingVisibilityForControl(visibility, persist),
 			setModelTemporaryForControl: (model, expectedSessionId, thinkingLevel) =>
 				session.setModelTemporaryForControl(model, expectedSessionId, thinkingLevel),
+			bindStartupModelForControl: (model, expectedSessionId, thinkingLevel) =>
+				session.bindStartupModelForControl(model, expectedSessionId, thinkingLevel),
 			fetchUsageReportsForControl: () => session.fetchUsageReportsForControl(),
 			getThinkingScopeForControl: () => session.getThinkingScopeForControl(),
 			getSessionName: () => session.sessionManager.getSessionName(),
