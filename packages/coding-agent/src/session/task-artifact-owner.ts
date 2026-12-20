@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { ArtifactManager } from "./artifacts";
 import { acquireManagedLock, type ManagedSessionDescendantStore } from "./internal/managed-session-storage";
 import {
+	captureOwnerVolumeGuid,
 	newSessionRootStore,
 	type OwnerManifest,
 	openOwnerStore,
@@ -223,6 +224,7 @@ export async function ensureManagedTaskArtifactOwner(
 						directoryDev: identity.dev.toString(),
 						directoryIno: identity.ino.toString(),
 					};
+					const directoryVolumeGuid = captureOwnerVolumeGuid(ownerPath);
 					ownerStore = rootStore.deriveSubtree(ownerRelative);
 					if (legacySource) {
 						await copyLegacyArtifactTree(
@@ -236,7 +238,14 @@ export async function ensureManagedTaskArtifactOwner(
 					lock.assertOwned();
 					await ownerStore.publishNoReplace(
 						OWNER_MANIFEST,
-						Buffer.from(`${JSON.stringify({ ...createdLocator, sessionId })}\n`, "utf8"),
+						Buffer.from(
+							`${JSON.stringify({
+								...createdLocator,
+								sessionId,
+								...(directoryVolumeGuid === undefined ? {} : { directoryVolumeGuid }),
+							})}\n`,
+							"utf8",
+						),
 					);
 					const verifiedStore = openOwnerStore(context, rootStore, createdLocator, sessionId);
 					try {

@@ -5,6 +5,7 @@ import {
 	canonicalDeviceId,
 	captureManagedDirectoryIdentity,
 	type DirectoryIdentityResolver,
+	windowsVolumeGuidFromCanonicalPath,
 } from "../../sdk/session-readonly/inspection";
 import {
 	assertSafeRelativePath,
@@ -38,6 +39,7 @@ function ownerPlatform(): NodeJS.Platform {
 
 export interface OwnerManifest extends TaskArtifactOwnerLocator {
 	readonly sessionId: string;
+	readonly directoryVolumeGuid?: string;
 }
 
 function sessionRootStore(
@@ -82,11 +84,16 @@ function parseOwnerManifest(bytes: Uint8Array): OwnerManifest {
 	} catch {
 		throw new Error("task_artifact_owner_manifest_invalid");
 	}
-	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed) || Object.keys(parsed).length !== 5)
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
 		throw new Error("task_artifact_owner_manifest_invalid");
 	const record = parsed as Record<string, unknown>;
+	const hasVolumeGuid = Object.hasOwn(record, "directoryVolumeGuid");
+	const keys = Object.keys(record);
+	if (keys.length !== (hasVolumeGuid ? 6 : 5)) throw new Error("task_artifact_owner_manifest_invalid");
 	if (typeof record.sessionId !== "string" || record.sessionId.length === 0)
 		throw new Error("task_artifact_owner_manifest_invalid");
+	const directoryVolumeGuid = hasVolumeGuid ? parseManifestVolumeGuid(record.directoryVolumeGuid) : undefined;
+	if (hasVolumeGuid && directoryVolumeGuid === undefined) throw new Error("task_artifact_owner_manifest_invalid");
 	let locator: TaskArtifactOwnerLocator | undefined;
 	try {
 		locator = parseTaskArtifactOwnerLocator({
@@ -99,7 +106,9 @@ function parseOwnerManifest(bytes: Uint8Array): OwnerManifest {
 		throw new Error("task_artifact_owner_manifest_invalid");
 	}
 	if (!locator) throw new Error("task_artifact_owner_manifest_invalid");
-	return { ...locator, sessionId: record.sessionId };
+	return directoryVolumeGuid === undefined
+		? { ...locator, sessionId: record.sessionId }
+		: { ...locator, sessionId: record.sessionId, directoryVolumeGuid };
 }
 
 function readOwnerManifestUnchecked(store: ManagedSessionDescendantStore, ownerId: string): OwnerManifest {
@@ -108,24 +117,47 @@ function readOwnerManifestUnchecked(store: ManagedSessionDescendantStore, ownerI
 	return parseOwnerManifest(manifest.bytes);
 }
 
-function ownerVolumeGuidMatches(context: TaskArtifactOwnerStorageContext, ownerPath: string): boolean {
+function parseManifestVolumeGuid(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const normalized = windowsVolumeGuidFromCanonicalPath(value);
+	return normalized !== undefined && normalized.length === value.length ? normalized : undefined;
+}
+
+export function captureOwnerVolumeGuid(ownerPath: string): string | undefined {
 	const platform = ownerPlatform();
-	if (platform !== "win32") return false;
+	if (platform !== "win32") return undefined;
 	const ownerStat = fs.lstatSync(ownerPath, { bigint: true });
-	const sessionsStat = fs.lstatSync(context.sessionsRoot, { bigint: true });
+	return captureManagedDirectoryIdentity(
+		ownerPath,
+		ownerStat,
+		platform,
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity,
+	).volumeGuid;
+}
+
+function observeOwnerVolumeIdentity(
+	context: TaskArtifactOwnerStorageContext,
+	ownerPath: string,
+): { readonly dev: bigint; readonly ino: bigint; readonly volumeGuid: string } | undefined {
+	const platform = ownerPlatform();
+	if (platform !== "win32") return undefined;
+	const ownerStat = fs.lstatSync(ownerPath, { bigint: true });
 	const ownerIdentity = captureManagedDirectoryIdentity(
 		ownerPath,
 		ownerStat,
 		platform,
 		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity,
 	);
+	if (ownerIdentity.volumeGuid === undefined) return undefined;
+	const sessionsStat = fs.lstatSync(context.sessionsRoot, { bigint: true });
 	const sessionsIdentity = captureManagedDirectoryIdentity(
 		context.sessionsRoot,
 		sessionsStat,
 		platform,
 		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity,
 	);
-	return ownerIdentity.volumeGuid !== undefined && ownerIdentity.volumeGuid === sessionsIdentity.volumeGuid;
+	if (ownerIdentity.volumeGuid !== sessionsIdentity.volumeGuid) return undefined;
+	return { dev: ownerIdentity.dev, ino: ownerIdentity.ino, volumeGuid: ownerIdentity.volumeGuid };
 }
 
 function rebindOwnerLocator(
@@ -137,7 +169,6 @@ function rebindOwnerLocator(
 	const captured = rootStore.captureDirectoryIdentity(ownerRelativePath(locator.ownerId));
 	if (captured.ino !== locator.directoryIno) throw new Error("task_artifact_owner_identity_mismatch");
 	if (captured.dev === locator.directoryDev) return locator;
-	if (!ownerVolumeGuidMatches(context, ownerPath)) throw new Error("task_artifact_owner_identity_mismatch");
 	const manifest = readOwnerManifestUnchecked(rootStore, locator.ownerId);
 	if (
 		manifest.ownerId !== locator.ownerId ||
@@ -145,9 +176,25 @@ function rebindOwnerLocator(
 		(manifest.directoryDev !== locator.directoryDev && manifest.directoryDev !== captured.dev)
 	)
 		throw new Error("task_artifact_owner_manifest_mismatch");
+	const observed = observeOwnerVolumeIdentity(context, ownerPath);
+	if (
+		!observed ||
+		observed.dev.toString() !== captured.dev ||
+		observed.ino.toString() !== captured.ino ||
+		manifest.directoryVolumeGuid === undefined ||
+		manifest.directoryVolumeGuid !== observed.volumeGuid
+	)
+		throw new Error("task_artifact_owner_identity_mismatch");
 	const rebound: TaskArtifactOwnerLocator = { ...locator, directoryDev: captured.dev };
 	if (manifest.directoryDev !== captured.dev) {
-		const bytes = Buffer.from(`${JSON.stringify({ ...rebound, sessionId: manifest.sessionId })}\n`, "utf8");
+		const bytes = Buffer.from(
+			`${JSON.stringify({
+				...rebound,
+				sessionId: manifest.sessionId,
+				directoryVolumeGuid: manifest.directoryVolumeGuid,
+			})}\n`,
+			"utf8",
+		);
 		rootStore.replaceSync(manifestRelativePath(locator.ownerId), bytes);
 	}
 	const verified = readOwnerManifest(rootStore, rebound);
