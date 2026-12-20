@@ -506,9 +506,27 @@ export const WORKFLOW_MANIFEST: Record<CanonicalGjcWorkflowSkill, SkillManifest>
 			{ from: "research", to: "handoff", verb: "handoff" },
 			{ from: "verdict", to: "handoff", verb: "handoff" },
 		],
-		verbs: [...stateVerbs(), ...positionalVerbs(["intake"]), ...plannedVerbs(PLANNED_ADMIN_VERBS)],
+		verbs: [
+			...stateVerbs(),
+			...positionalVerbs(["intake", "handoff-choice"]),
+			...plannedVerbs(PLANNED_ADMIN_VERBS),
+		],
 		typedArgs: [
 			{ name: "spec", type: "string", required: true, appliesToVerbs: ["intake"] },
+			{
+				name: "handoff-target",
+				type: "enum",
+				enumValues: ["ralplan", "deep-interview", "stop"],
+				appliesToVerbs: ["intake", "write", "handoff-choice"],
+			},
+			{ name: "handoff-option", type: "string", appliesToVerbs: ["intake", "write", "handoff-choice"] },
+			{
+				name: "execution-boundary",
+				type: "enum",
+				enumValues: ["plan-only", "approval-required"],
+				appliesToVerbs: ["intake", "write", "handoff-choice"],
+			},
+			{ name: "mission-id", type: "string", appliesToVerbs: ["handoff-choice"] },
 			{ name: "goal", type: "string", appliesToVerbs: ["write"] },
 			{
 				name: "mode",
@@ -520,7 +538,7 @@ export const WORKFLOW_MANIFEST: Record<CanonicalGjcWorkflowSkill, SkillManifest>
 			{
 				name: "json",
 				type: "boolean",
-				appliesToVerbs: ["read", "write", "clear", "intake", "handoff"],
+				appliesToVerbs: ["read", "write", "clear", "intake", "handoff-choice", "handoff"],
 			},
 			{ name: "args", type: "string", planned: true },
 			{ name: "metadata-json", type: "string", planned: true },
