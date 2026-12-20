@@ -80,6 +80,7 @@ function observerText(resultText: string, isError: boolean, hasResult = true): s
 			label: "Session",
 			status: "active",
 			sessionFile: file,
+			order: 1,
 			lastUpdate: 1,
 		}), () => {}, ["ctrl+s"]);
 		// The observer does not expose a clipboard seam; inspect its public rendered payload instead.
