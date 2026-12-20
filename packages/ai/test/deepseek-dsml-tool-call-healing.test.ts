@@ -462,4 +462,33 @@ describe("DeepSeek DSML tool-call healing", () => {
 		expect(healer.drainCompleted()).toEqual([]);
 		expect(clean).toBe(example);
 	});
+	it("recovers a real wrapper after an unmatched mid-line triple-backtick run", () => {
+		const healer = new DsmlToolCallHealer();
+		const prose = "Here is an unmatched fence marker ``` mid-line.\n";
+		const raw =
+			"<｜DSML｜tool_calls>" +
+			'<｜DSML｜invoke name="read"><｜DSML｜parameter name="path" string="true">src/index.ts</｜DSML｜parameter></｜DSML｜invoke>' +
+			"</｜DSML｜tool_calls>";
+		const clean = healer.feed(prose) + healer.feed(raw) + healer.flushPending();
+
+		const calls = healer.drainCompleted();
+		expect(calls).toHaveLength(1);
+		expect(calls[0].name).toBe("read");
+		expect(clean).toBe(prose);
+	});
+
+	it("recovers a real wrapper after a fenced example with an unmatched wrapper opener", () => {
+		const healer = new DsmlToolCallHealer();
+		const example = "Example:\n```xml\n<｜DSML｜tool_calls>\n```\n";
+		const raw =
+			"<｜DSML｜tool_calls>" +
+			'<｜DSML｜invoke name="read"><｜DSML｜parameter name="path" string="true">src/index.ts</｜DSML｜parameter></｜DSML｜invoke>' +
+			"</｜DSML｜tool_calls>";
+		const clean = healer.feed(example) + healer.feed(raw) + healer.flushPending();
+
+		const calls = healer.drainCompleted();
+		expect(calls).toHaveLength(1);
+		expect(calls[0].name).toBe("read");
+		expect(clean).toBe(example);
+	});
 });

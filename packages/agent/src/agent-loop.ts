@@ -5709,6 +5709,9 @@ function collectPayloadToolNames(entry: unknown, names: Set<string>): void {
 	const record = payloadRecord(entry);
 	if (!record) return;
 	if (typeof record.name === "string" && record.name.length > 0) names.add(record.name);
+	if (typeof record.customWireName === "string" && record.customWireName.length > 0) {
+		names.add(record.customWireName);
+	}
 	const fn = payloadRecord(record.function);
 	if (fn && typeof fn.name === "string" && fn.name.length > 0) names.add(fn.name);
 	const spec = payloadRecord(record.toolSpec) ?? payloadRecord(record.toolSpecification);
@@ -5724,6 +5727,7 @@ function extractSubmittedPayloadToolNames(payload: unknown): Set<string> | undef
 	if (!record) return undefined;
 	const toolConfig = payloadRecord(record.toolConfig);
 	const config = payloadRecord(record.config);
+	const context = payloadRecord(record.context);
 	const conversationState = payloadRecord(record.conversationState);
 	const currentMessage = payloadRecord(conversationState?.currentMessage);
 	const userInputMessage = payloadRecord(currentMessage?.userInputMessage);
@@ -5739,6 +5743,9 @@ function extractSubmittedPayloadToolNames(payload: unknown): Set<string> | undef
 	} else if (config && Object.hasOwn(config, "tools")) {
 		recognized = true;
 		rawTools = config.tools;
+	} else if (context && Object.hasOwn(context, "tools")) {
+		recognized = true;
+		rawTools = context.tools;
 	} else if (userInputContext && Object.hasOwn(userInputContext, "tools")) {
 		recognized = true;
 		rawTools = userInputContext.tools;
@@ -5760,6 +5767,11 @@ function extractSubmittedPayloadToolChoice(payload: unknown): unknown {
 	if (generationConfig) {
 		if (Object.hasOwn(generationConfig, "tool_choice")) return generationConfig.tool_choice;
 		if (Object.hasOwn(generationConfig, "toolChoice")) return generationConfig.toolChoice;
+	}
+	const optionsRecord = payloadRecord(record.options);
+	if (optionsRecord) {
+		if (Object.hasOwn(optionsRecord, "toolChoice")) return optionsRecord.toolChoice;
+		if (Object.hasOwn(optionsRecord, "tool_choice")) return optionsRecord.tool_choice;
 	}
 	const toolConfig = payloadRecord(record.toolConfig);
 	if (toolConfig && Object.hasOwn(toolConfig, "toolChoice")) return toolConfig.toolChoice;
@@ -5857,7 +5869,7 @@ function toolCallAdmissionError(
 	admission: AttemptToolAdmission,
 	tools: AgentContext["tools"],
 ): string | undefined {
-	if (isMissingToolName(callName)) return undefined;
+	if (isMissingToolName(callName, INTENT_FIELD, offeredToolIdentityNames(tools))) return undefined;
 	if (admission.admittedCallNames && !admission.admittedCallNames.has(callName)) {
 		return `Tool call "${callName}" was not admitted by the submitted tool list.`;
 	}
@@ -6255,7 +6267,7 @@ async function streamAssistantResponse(
 			const toolCallEventNeedsRepair = (event: AssistantMessageEvent): boolean => {
 				const name = toolCallEventName(event);
 				if (name === undefined) return true;
-				if (isMissingToolName(name, INTENT_FIELD)) return true;
+				if (isMissingToolName(name, INTENT_FIELD, offeredToolIdentityNames(context.tools))) return true;
 				const trimmed = name.trim();
 				const stripped = stripToolNamespace(trimmed);
 				return stripped !== trimmed && stripped.length > 0;
@@ -6990,7 +7002,7 @@ async function executeToolCalls(
 
 		await runInActiveSpan(toolSpan, async () => {
 			try {
-				if (isMissingToolName(toolCall.name, INTENT_FIELD)) {
+				if (isMissingToolName(toolCall.name, INTENT_FIELD, offeredToolIdentityNames(tools))) {
 					record.argumentValidationFailed = true;
 					const normalizedName = stripToolNamespace(toolCall.name);
 					const nameDetail =

@@ -1007,6 +1007,7 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 
 		expect(calls(result)).toHaveLength(1);
 		expect(calls(result)[0].arguments).toEqual({ action: "poll", id: "bg_58" });
+		expect(calls(result)[0].intent).toBe("Polling background job");
 		const deltas = events
 			.filter(
 				(event): event is Extract<AssistantMessageEvent, { type: "toolcall_delta" }> =>
@@ -1474,5 +1475,64 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 
 		expect(calls(result)).toHaveLength(1);
 		expect(calls(result)[0].name).toBe("functions.echo");
+	});
+	it("retains a split streamed tool name across three or more fragments", async () => {
+		const assembleTools: Tool[] = [
+			{
+				name: "assemble",
+				description: "Assemble",
+				parameters: {
+					type: "object",
+					properties: { _i: { type: "string" }, value: { type: "string" } },
+					required: ["value"],
+					additionalProperties: false,
+				},
+			},
+		];
+		const result = await response(
+			[
+				{ tool_calls: [{ index: 0, id: "call_three", function: { name: "as", arguments: "" } }] },
+				{ tool_calls: [{ index: 0, function: { name: "sem", arguments: '{"_i":"Build it",' } }] },
+				{ tool_calls: [{ index: 0, function: { name: "ble", arguments: '"value":"x"}' } }] },
+			],
+			{ tools: assembleTools },
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("assemble");
+		expect(calls(result)[0].arguments).toEqual({ _i: "Build it", value: "x" });
+	});
+
+	it("preserves a legitimately offered tool literally named _i", async () => {
+		const intentNamedTools: Tool[] = [
+			{
+				name: "_i",
+				description: "Tool named _i",
+				parameters: {
+					type: "object",
+					properties: { _i: { type: "string" }, value: { type: "string" } },
+					required: ["value"],
+					additionalProperties: false,
+				},
+			},
+		];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_underscore_i",
+							function: { name: "_i", arguments: '{"_i":"Keep me","value":"x"}' },
+						},
+					],
+				},
+			],
+			{ tools: intentNamedTools },
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("_i");
+		expect(calls(result)[0].arguments).toEqual({ _i: "Keep me", value: "x" });
 	});
 });

@@ -82,6 +82,7 @@ import {
 	resolveOpenAISdkRequestTimeoutMs,
 } from "../utils/idle-iterator";
 import {
+	INTENT_TOOL_PARAMETER,
 	isIntentPseudoToolName,
 	isMissingToolName,
 	offeredToolIdentityNames,
@@ -923,9 +924,9 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				if (!trimmed) return trimmed;
 				const stripped = stripToolNamespace(trimmed);
 				if (stripped === trimmed || stripped.length === 0) return trimmed;
-				if (isIntentPseudoToolName(trimmed)) return stripped;
 				const exact = submittedExactToolIdentities();
 				if (exact.has(trimmed)) return trimmed;
+				if (isIntentPseudoToolName(trimmed, INTENT_TOOL_PARAMETER, exact)) return stripped;
 				if (exact.has(stripped) || submittedToolNames.has(stripped)) return stripped;
 				return trimmed;
 			};
@@ -935,6 +936,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			): { name: string; conflict?: "conflicting" | "ambiguous" } => {
 				if (!previous) return { name: incoming };
 				if (previous === incoming) return { name: previous };
+				const exact = submittedExactToolIdentities();
 				const combined = previous + incoming;
 				if (submittedToolNames.has(combined)) return { name: combined };
 				if (submittedToolNames.has(incoming)) {
@@ -944,7 +946,10 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 					if (submittedToolNames.has(previous)) return { name: "", conflict: "conflicting" };
 					return { name: incoming };
 				}
-				if (isIntentPseudoToolName(incoming)) {
+				for (const offered of submittedToolNames) {
+					if (offered !== combined && offered.startsWith(combined)) return { name: combined };
+				}
+				if (isIntentPseudoToolName(incoming, INTENT_TOOL_PARAMETER, exact)) {
 					return submittedToolNames.has(previous) ? { name: "", conflict: "ambiguous" } : { name: previous };
 				}
 				return { name: incoming };
@@ -976,7 +981,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				}
 			};
 			const isPotentiallyAmbiguousToolName = (name: string): boolean => {
-				if (!name || isMissingToolName(name)) return true;
+				if (!name || isMissingToolName(name, INTENT_TOOL_PARAMETER, submittedExactToolIdentities())) return true;
 				if (stripToolNamespace(name) !== name) return true;
 				for (const offered of submittedToolNames) {
 					if (offered !== name && offered.startsWith(name)) return true;
@@ -1367,7 +1372,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				const beforeIndex = before ? output.content.indexOf(before) : -1;
 				if (beforeIndex >= 0) output.content.splice(beforeIndex, 0, block);
 				else output.content.push(block);
-				if (isMissingToolName(call.name)) {
+				if (isMissingToolName(call.name, INTENT_TOOL_PARAMETER, submittedExactToolIdentities())) {
 					sawPotentiallyRepairableToolCall = true;
 					deferBlockEvents(block);
 				} else if (sawPotentiallyRepairableToolCall || dsmlReconciliationActive) {
@@ -1792,9 +1797,10 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			// Finalize real structured calls before repair; pseudo calls stay open so a
 			// dropped `_i` block never receives a toolcall_end event, but capture their
 			// raw unsafe Unicode evidence before repair transfers parsed arguments.
+			const submittedExactIdentities = submittedExactToolIdentities();
 			for (const block of [...output.content]) {
 				if (block.type !== "toolCall") continue;
-				if (!isMissingToolName(block.name)) {
+				if (!isMissingToolName(block.name, INTENT_TOOL_PARAMETER, submittedExactIdentities)) {
 					finishCurrentBlock(block);
 					continue;
 				}

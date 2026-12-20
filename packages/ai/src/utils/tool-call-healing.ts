@@ -322,6 +322,8 @@ export interface MarkdownQuoteState {
 	ticks: number;
 	/** Only whitespace precedes the pending backtick run or next character on this line. */
 	lineStart: boolean;
+	/** Only-whitespace/block-container prefix precedes this point on the line, so a fence may start. */
+	blockStart: boolean;
 	/** Digits that open the line while a span carries; `.` or `)` after them starts an ordered-list item. */
 	ordinalDigits: number;
 	/**
@@ -334,20 +336,54 @@ export interface MarkdownQuoteState {
 /** First characters of a line that start a block (heading, quote, list, fence, break) and so end a paragraph. */
 const MARKDOWN_BLOCK_START_CHARS = new Set(["#", ">", "-", "*", "+", "~", "=", "_"]);
 
-const CLOSED_SPAN = { inline: false, carries: false, openerEndsLine: false, ordinalDigits: 0, escaped: false } as const;
+const CLOSED_SPAN = {
+	inline: false,
+	carries: false,
+	openerEndsLine: false,
+	ordinalDigits: 0,
+	escaped: false,
+	blockStart: false,
+} as const;
+
+function isMarkdownBlockPrefixChar(char: string): boolean {
+	return (
+		char === ">" ||
+		char === "-" ||
+		char === "*" ||
+		char === "+" ||
+		char === "." ||
+		char === ")" ||
+		(char >= "0" && char <= "9")
+	);
+}
 
 export function initialMarkdownQuoteState(): MarkdownQuoteState {
-	return { fence: false, ...CLOSED_SPAN, ticks: 0, lineStart: true };
+	return { fence: false, ...CLOSED_SPAN, ticks: 0, lineStart: true, blockStart: true };
 }
 
 function closeBacktickRun(state: MarkdownQuoteState): MarkdownQuoteState {
 	if (state.ticks === 0) return state;
-	// A line-leading fence interrupts the paragraph even with an unmatched inline backtick.
-	if (state.ticks >= 3 && (state.lineStart || !state.inline)) {
-		return { ...CLOSED_SPAN, fence: !state.fence, ticks: 0, lineStart: false };
+	// Fences open and close only at valid Markdown block starts: line indentation,
+	// blockquote markers, or list markers. A mid-line triple-backtick run is not a
+	// fence and must not quote later content.
+	if (state.ticks >= 3 && state.blockStart) {
+		return { ...CLOSED_SPAN, fence: !state.fence, ticks: 0, lineStart: false, blockStart: false };
 	}
-	if (state.fence || state.inline) return { ...CLOSED_SPAN, fence: state.fence, ticks: 0, lineStart: false };
-	return { ...CLOSED_SPAN, fence: false, inline: true, openerEndsLine: true, ticks: 0, lineStart: false };
+	if (state.fence || state.inline) {
+		return { ...CLOSED_SPAN, fence: state.fence, ticks: 0, lineStart: false, blockStart: false };
+	}
+	if (state.ticks >= 3) {
+		return { ...CLOSED_SPAN, fence: false, ticks: 0, lineStart: false, blockStart: false };
+	}
+	return {
+		...CLOSED_SPAN,
+		fence: false,
+		inline: true,
+		openerEndsLine: true,
+		ticks: 0,
+		lineStart: false,
+		blockStart: false,
+	};
 }
 
 export function advanceMarkdownQuoteState(state: MarkdownQuoteState, text: string): MarkdownQuoteState {
@@ -356,7 +392,14 @@ export function advanceMarkdownQuoteState(state: MarkdownQuoteState, text: strin
 		if (char === "`") {
 			if (next.escaped) {
 				// A literal backtick: plain text that opens and closes nothing.
-				next = { ...next, escaped: false, lineStart: false, openerEndsLine: false, ordinalDigits: 0 };
+				next = {
+					...next,
+					escaped: false,
+					lineStart: false,
+					openerEndsLine: false,
+					ordinalDigits: 0,
+					blockStart: false,
+				};
 				continue;
 			}
 			next = { ...next, ticks: next.ticks + 1 };
@@ -371,18 +414,31 @@ export function advanceMarkdownQuoteState(state: MarkdownQuoteState, text: strin
 				const carries = !next.lineStart && (next.carries || next.openerEndsLine);
 				next = carries ? { ...next, carries: true, openerEndsLine: false } : { ...next, ...CLOSED_SPAN };
 			}
-			next = { ...next, lineStart: true };
+			next = { ...next, lineStart: true, blockStart: true };
 		} else if (char !== " " && char !== "\t" && char !== "\r") {
 			const opensLine = next.lineStart || next.ordinalDigits > 0;
 			if (next.carries && opensLine && char >= "0" && char <= "9" && next.ordinalDigits < 9) {
-				next = { ...next, lineStart: false, ordinalDigits: next.ordinalDigits + 1 };
+				next = {
+					...next,
+					lineStart: false,
+					ordinalDigits: next.ordinalDigits + 1,
+					blockStart: next.blockStart && isMarkdownBlockPrefixChar(char),
+				};
 				continue;
 			}
 			const startsBlock =
 				(next.lineStart && MARKDOWN_BLOCK_START_CHARS.has(char)) ||
 				(next.ordinalDigits > 0 && (char === "." || char === ")"));
-			if (next.carries && startsBlock) next = { ...next, ...CLOSED_SPAN };
-			next = { ...next, lineStart: false, openerEndsLine: false, ordinalDigits: 0 };
+			if (next.carries && startsBlock) {
+				next = { ...next, ...CLOSED_SPAN, blockStart: isMarkdownBlockPrefixChar(char) };
+			}
+			next = {
+				...next,
+				lineStart: false,
+				openerEndsLine: false,
+				ordinalDigits: 0,
+				blockStart: next.blockStart && isMarkdownBlockPrefixChar(char),
+			};
 		} else if (next.ordinalDigits > 0) {
 			next = { ...next, ordinalDigits: 0 };
 		}
@@ -503,6 +559,10 @@ export class DsmlToolCallHealer {
 			if (pendingProse.length === 0) return;
 			this.#quote = advanceMarkdownQuoteState(this.#quote, pendingProse);
 			pendingProse = "";
+			// Quoted-wrapper depth belongs to the Markdown quote region that opened
+			// it; once a fence or code span closes, an unmatched example wrapper
+			// must not keep suppressing later genuine wrappers.
+			if (!isMarkdownQuoted(this.#quote)) this.#quotedWrapperDepth = 0;
 		};
 
 		while (this.#offset < this.#buffer.length) {

@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { agentLoop } from "@gajae-code/agent-core/agent-loop";
-import type { AgentContext, AgentLoopConfig, AgentTool } from "@gajae-code/agent-core/types";
+import type { AgentContext, AgentLoopConfig, AgentTool, StreamFn } from "@gajae-code/agent-core/types";
 import type { AssistantMessage, Context, Model, SimpleStreamOptions } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import * as z from "zod/v4";
+import { streamProxy } from "../src/proxy";
 import { createUserMessage, identityConverter } from "./helpers";
 
 const originalFetch = globalThis.fetch;
@@ -1184,5 +1185,151 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 		expect(results).toHaveLength(1);
 		expect(results[0].isError).toBe(true);
 		expect(results[0].text).toContain('toolChoice requires "echo"');
+	});
+	it("repairs a provider _i call on pi-native transport using locally observed submitted tools", async () => {
+		const executions: string[] = [];
+		const echo = makeEchoTool(executions);
+		const model: Model<"openai-completions"> = {
+			...makeOpenAICompletionsModel("auto"),
+			provider: "pi-native-test",
+			baseUrl: "https://gateway.example",
+			transport: "pi-native",
+		};
+		const usage = {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const first: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "tc-pi", name: "_i", arguments: { _i: "Echo it", value: "hello" } }],
+			api: "openai-completions",
+			provider: model.provider,
+			model: model.id,
+			usage,
+			stopReason: "toolUse",
+			timestamp: 0,
+		};
+		const second: AssistantMessage = {
+			...first,
+			content: [{ type: "text", text: "done" }],
+			stopReason: "stop",
+		};
+		let requestCount = 0;
+		globalThis.fetch = Object.assign(
+			async () => {
+				requestCount += 1;
+				const message = requestCount === 1 ? first : second;
+				const payload = `data: ${JSON.stringify({ type: "done", reason: "stop", message })}\n\ndata: [DONE]\n\n`;
+				return new Response(payload, { headers: { "content-type": "text/event-stream" } });
+			},
+			{ preconnect: originalFetch.preconnect },
+		);
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			{ systemPrompt: [""], messages: [], tools: [echo] },
+			{ model, convertToLlm: identityConverter, apiKey: "gw" },
+		);
+		for await (const _event of stream) {
+		}
+
+		expect(executions).toEqual(["hello"]);
+	});
+
+	it("repairs a proxy _i call using the exact tools forwarded by streamProxy", async () => {
+		const executions: string[] = [];
+		const echo = makeEchoTool(executions);
+		const usage = {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const proxyResponse = (events: unknown[]) =>
+			new Response(
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						const encoder = new TextEncoder();
+						for (const event of events) {
+							controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+						}
+						controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+						controller.close();
+					},
+				}),
+				{ headers: { "content-type": "text/event-stream" } },
+			);
+		let requestCount = 0;
+		globalThis.fetch = Object.assign(
+			async () => {
+				requestCount += 1;
+				if (requestCount === 1) {
+					return proxyResponse([
+						{ type: "start" },
+						{ type: "toolcall_start", contentIndex: 0, id: "tc-proxy", toolName: "_i" },
+						{
+							type: "toolcall_delta",
+							contentIndex: 0,
+							delta: JSON.stringify({ _i: "Echo it", value: "hello" }),
+						},
+						{ type: "toolcall_end", contentIndex: 0 },
+						{ type: "done", reason: "stop", usage },
+					]);
+				}
+				return proxyResponse([
+					{ type: "start" },
+					{ type: "text_start", contentIndex: 0 },
+					{ type: "text_delta", contentIndex: 0, delta: "done" },
+					{ type: "text_end", contentIndex: 0 },
+					{ type: "done", reason: "stop", usage },
+				]);
+			},
+			{ preconnect: originalFetch.preconnect },
+		);
+		const streamFn: StreamFn = (model, context, options) =>
+			streamProxy(model as Model, context, {
+				...options,
+				proxyUrl: "https://proxy.example",
+				authToken: "token",
+			});
+		const model = makeOpenAICompletionsModel("auto");
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			{ systemPrompt: [""], messages: [], tools: [echo] },
+			{ model, convertToLlm: identityConverter, apiKey: "test-key" },
+			undefined,
+			streamFn,
+		);
+		for await (const _event of stream) {
+		}
+
+		expect(executions).toEqual(["hello"]);
+	});
+
+	it("dispatches a legitimately offered tool literally named _i", async () => {
+		const executions: string[] = [];
+		const underscoreTool = makeLabelledEchoTool("_i", executions);
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "tc-underscore", name: "_i", arguments: { value: "hello" } }] },
+				{ content: ["done"] },
+			],
+		});
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			{ systemPrompt: [""], messages: [], tools: [underscoreTool] },
+			{ model: mock, convertToLlm: identityConverter },
+			undefined,
+			mock.stream,
+		);
+		for await (const _event of stream) {
+		}
+
+		expect(executions).toEqual(["_i"]);
 	});
 });

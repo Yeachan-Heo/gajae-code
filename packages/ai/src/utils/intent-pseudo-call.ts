@@ -78,15 +78,27 @@ export function stripToolNamespace(name: string): string {
 	return trimmed.startsWith(TOOL_NAMESPACE_PREFIX) ? trimmed.slice(TOOL_NAMESPACE_PREFIX.length) : trimmed;
 }
 
-/** True when a call name is the intent parameter `_i` itself. */
-export function isIntentPseudoToolName(name: string, intentField = INTENT_TOOL_PARAMETER): boolean {
-	return stripToolNamespace(name) === intentField;
+/** True when a call name is the intent parameter `_i` itself, not an offered tool identity. */
+export function isIntentPseudoToolName(
+	name: string,
+	intentField = INTENT_TOOL_PARAMETER,
+	offeredNames?: ReadonlySet<string>,
+): boolean {
+	const normalized = stripToolNamespace(name);
+	if (normalized !== intentField) return false;
+	return !(offeredNames?.has(name) || offeredNames?.has(normalized));
 }
 
-/** True when a call has no usable tool name (empty or the `_i` parameter name). */
-export function isMissingToolName(name: string, intentField = INTENT_TOOL_PARAMETER): boolean {
+/** True when a call has no usable tool name (empty or an unoffered `_i` parameter name). */
+export function isMissingToolName(
+	name: string,
+	intentField = INTENT_TOOL_PARAMETER,
+	offeredNames?: ReadonlySet<string>,
+): boolean {
 	const normalized = stripToolNamespace(name);
-	return normalized.length === 0 || normalized === intentField;
+	if (normalized.length === 0) return true;
+	if (normalized !== intentField) return false;
+	return !(offeredNames?.has(name) || offeredNames?.has(normalized));
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -291,7 +303,10 @@ function schemaMatchesArguments(
  * undefined so callers can report a missing tool name instead of guessing.
  */
 function toolIsOffered(tool: Tool, offeredNames: ReadonlySet<string> | undefined, intentField: string): boolean {
-	if (!tool?.name || isMissingToolName(tool.name, intentField)) return false;
+	if (!tool?.name) return false;
+	const identities = new Set<string>([tool.name]);
+	if (tool.customWireName !== undefined) identities.add(tool.customWireName);
+	if (isMissingToolName(tool.name, intentField, identities)) return false;
 	if (!offeredNames) return true;
 	return offeredNames.has(tool.name) || (tool.customWireName !== undefined && offeredNames.has(tool.customWireName));
 }
@@ -357,15 +372,16 @@ function normalizeCallNameForRepair(
 	const stripped = stripToolNamespace(original);
 	if (stripped === original) return false;
 	if (stripped.length === 0) return false;
-	// `_i` is always the intent parameter pseudo-call, even when namespaced.
-	if (stripped === intentField) {
-		call.name = stripped;
-		return true;
-	}
 	// Never rewrite an exact configured identity. A `functions.<name>` tool name
 	// or custom wire alias is valid on its own, and dispatch resolves canonical
 	// names before aliases.
 	if (exactIdentities.has(original)) return false;
+	// `_i` is the intent parameter pseudo-call only when no offered tool owns
+	// that identity.
+	if (stripped === intentField && !exactIdentities.has(stripped)) {
+		call.name = stripped;
+		return true;
+	}
 	// Without an offered-name set there is no safe way to know whether stripping
 	// the namespace would retarget the call; leave the exact name alone.
 	if (!offeredNames?.has(stripped)) return false;
@@ -437,6 +453,17 @@ function moveIntentToCallMetadata(call: ToolCallLike, intentField: string): void
 	delete args[intentField];
 }
 
+function preservePseudoIntentAsMetadata(pseudo: ToolCallLike, target: ToolCallLike, intentField: string): void {
+	const source = asRecord(pseudo.arguments);
+	let intent: unknown = source && Object.hasOwn(source, intentField) ? source[intentField] : undefined;
+	if ((typeof intent !== "string" || intent.trim().length === 0) && typeof pseudo.intent === "string") {
+		intent = pseudo.intent;
+	}
+	if (typeof intent !== "string" || intent.trim().length === 0) return;
+	if (typeof target.intent === "string" && target.intent.trim().length > 0) return;
+	target.intent = intent.trim();
+}
+
 function mergePseudoIntoReal(
 	pseudo: ToolCallLike,
 	real: ToolCallLike,
@@ -476,8 +503,13 @@ function mergePseudoIntoReal(
 	}
 }
 
-function shouldDropSilently(call: ToolCallLike, args: Record<string, unknown>, intentField: string): boolean {
-	if (!isIntentPseudoToolName(call.name, intentField)) return false;
+function shouldDropSilently(
+	call: ToolCallLike,
+	args: Record<string, unknown>,
+	intentField: string,
+	offeredIdentities: ReadonlySet<string>,
+): boolean {
+	if (!isIntentPseudoToolName(call.name, intentField, offeredIdentities)) return false;
 	const extraKeys = Object.keys(args).filter(key => key !== intentField && !isInternalArgumentMetadataKey(key));
 	if (extraKeys.length > 0) return false;
 	const intent = args[intentField];
@@ -566,23 +598,25 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 		if (normalizeCallNameForRepair(call, options.offeredNames, exactIdentities, intentField)) stats.changed = true;
 	}
 
-	const isPseudoIndex = (index: number): boolean => isIntentPseudoToolName(items[index].name, intentField);
+	const isPseudoIndex = (index: number): boolean =>
+		isIntentPseudoToolName(items[index].name, intentField, exactIdentities);
+	const isMissingName = (name: string): boolean => isMissingToolName(name, intentField, exactIdentities);
 	const canMutate = (call: ToolCallLike): boolean => options.isCallMutable?.(call) ?? true;
 
 	for (let i = 0; i < items.length; i++) {
 		const call = items[i];
-		if (!isMissingToolName(call.name, intentField)) continue;
+		if (!isMissingName(call.name)) continue;
 
 		let previousReal = -1;
 		for (let j = i - 1; j >= 0; j--) {
-			if (!isMissingToolName(items[j].name, intentField)) {
+			if (!isMissingName(items[j].name)) {
 				previousReal = j;
 				break;
 			}
 		}
 		let nextReal = -1;
 		for (let j = i + 1; j < items.length; j++) {
-			if (!isMissingToolName(items[j].name, intentField)) {
+			if (!isMissingName(items[j].name)) {
 				nextReal = j;
 				break;
 			}
@@ -594,7 +628,7 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 			if (!call.incompleteArgumentsReason) call.incompleteArgumentsReason = "malformed";
 		}
 		const incomplete = call.incompleteArguments === true;
-		if (incomplete && !isIntentPseudoToolName(call.name, intentField)) {
+		if (incomplete && !isIntentPseudoToolName(call.name, intentField, exactIdentities)) {
 			unresolved.push(call);
 			stats.unresolved += 1;
 			continue;
@@ -640,6 +674,8 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 						intentField,
 						mergeIntentIntoArgumentsFor(target, tools, options, intentField),
 					);
+				} else {
+					preservePseudoIntentAsMetadata(call, target, intentField);
 				}
 				removed.add(i);
 				stats.merged += 1;
@@ -698,14 +734,18 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 		} else {
 			const adjacentIndex =
 				previousReal >= 0 && (nextReal < 0 || i - previousReal <= nextReal - i) ? previousReal : nextReal;
-			if (adjacentIndex >= 0 && canMutate(items[adjacentIndex]) && canMutate(call)) {
+			if (adjacentIndex >= 0 && canMutate(call)) {
 				const target = items[adjacentIndex];
-				mergePseudoIntoReal(
-					call,
-					target,
-					intentField,
-					mergeIntentIntoArgumentsFor(target, tools, options, intentField),
-				);
+				if (canMutate(target)) {
+					mergePseudoIntoReal(
+						call,
+						target,
+						intentField,
+						mergeIntentIntoArgumentsFor(target, tools, options, intentField),
+					);
+				} else {
+					preservePseudoIntentAsMetadata(call, target, intentField);
+				}
 				removed.add(i);
 				stats.merged += 1;
 				stats.changed = true;
@@ -727,7 +767,7 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 			continue;
 		}
 
-		if (!incomplete && shouldDropSilently(call, args, intentField) && canMutate(call)) {
+		if (!incomplete && shouldDropSilently(call, args, intentField, exactIdentities) && canMutate(call)) {
 			removed.add(i);
 			stats.dropped += 1;
 			stats.changed = true;

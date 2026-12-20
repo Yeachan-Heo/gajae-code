@@ -198,12 +198,16 @@ export function streamPiNative<TApi extends Api>(
 			const url = resolveStreamUrl(model as Model<Api>);
 			const fetchImpl = options?.fetch ?? globalThis.fetch;
 			const headers = buildHeaders(model as Model<Api>, options?.apiKey);
-			const body = JSON.stringify({
+			const requestBody = {
 				modelId: model.id,
 				context: buildWireContext(context),
 				options: buildWireOptions(options),
 				stream: true,
-			});
+			};
+			// The pi-native transport submits this local wire body directly, so it
+			// is the exact tool/choice admission payload for the agent loop.
+			options?.onPayloadObserved?.(requestBody, model as Model<Api>, options.attemptScope, signal);
+			const body = JSON.stringify(requestBody);
 
 			response = await fetchImpl(url, { method: "POST", headers, body, signal });
 			if (!response.ok) {
