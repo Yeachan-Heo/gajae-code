@@ -92,6 +92,7 @@ describe("SDK exact session view", () => {
 			onToolNamesChanged,
 		});
 		sessions.push(created);
+		await created.workflowGateToolRestoration;
 		return created;
 	}
 

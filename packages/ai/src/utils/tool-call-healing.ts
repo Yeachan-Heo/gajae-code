@@ -17,6 +17,7 @@
  * the end of a chunk is held back until the next chunk arrives.
  */
 
+import { INTENT_FIELD, LEGACY_INTENT_FIELD } from "./intent-field";
 import {
 	attachUnicodeEscapeEvidence,
 	collectUnsafeUnicodeEscapeEvidence,
@@ -300,6 +301,184 @@ const DSML_TAG_PREFIXES = [
 	{ prefix: "<|DSML|", closing: false },
 ] as const;
 
+export interface MarkdownQuoteState {
+	/** Inside a ``` fence. */
+	fence: boolean;
+	/** Inside a single-backtick code span. */
+	inline: boolean;
+	/** On a Markdown blockquote line (started by `>`). */
+	blockquote: boolean;
+	/**
+	 * The open span crosses line breaks. Only a span whose opening backticks end their line does:
+	 * a stray backtick mid-line must not quote a leak on the next line. A blank line or a line
+	 * that starts a block ends it.
+	 *
+	 * This is an approximation by design. A streaming filter cannot know at the newline whether a
+	 * closer follows, so a matched span opened mid-line is treated as unquoted, and an unmatched
+	 * opener that ends its line quotes the rest of its paragraph. Telling them apart would mean
+	 * holding back every open span's text until its closer or a paragraph break (#8532).
+	 */
+	carries: boolean;
+	/** Only whitespace has followed the backticks that opened the span on this line. */
+	openerEndsLine: boolean;
+	/** Length of a backtick run that may continue in the next chunk. */
+	ticks: number;
+	/** Only whitespace precedes the pending backtick run or next character on this line. */
+	lineStart: boolean;
+	/** Only-whitespace/block-container prefix precedes this point on the line, so a fence may start. */
+	blockStart: boolean;
+	/** Digits that open the line while a span carries; `.` or `)` after them starts an ordered-list item. */
+	ordinalDigits: number;
+	/**
+	 * The previous character was an unescaped backslash outside any code, so the next backtick is
+	 * literal (CommonMark 6.1). Inside a span or fence a backslash is itself literal.
+	 */
+	escaped: boolean;
+}
+
+/** First characters of a line that start a block (heading, quote, list, fence, break) and so end a paragraph. */
+const MARKDOWN_BLOCK_START_CHARS = new Set(["#", ">", "-", "*", "+", "~", "=", "_"]);
+
+const CLOSED_SPAN = {
+	inline: false,
+	carries: false,
+	openerEndsLine: false,
+	ordinalDigits: 0,
+	escaped: false,
+	blockStart: false,
+} as const;
+
+function isMarkdownBlockPrefixChar(char: string): boolean {
+	return (
+		char === ">" ||
+		char === "-" ||
+		char === "*" ||
+		char === "+" ||
+		char === "." ||
+		char === ")" ||
+		(char >= "0" && char <= "9")
+	);
+}
+
+export function initialMarkdownQuoteState(): MarkdownQuoteState {
+	return { fence: false, ...CLOSED_SPAN, blockquote: false, ticks: 0, lineStart: true, blockStart: true };
+}
+
+function closeBacktickRun(state: MarkdownQuoteState): MarkdownQuoteState {
+	if (state.ticks === 0) return state;
+	// Fences open and close only at valid Markdown block starts: line indentation,
+	// blockquote markers, or list markers. A mid-line triple-backtick run is not a
+	// fence and must not quote later content.
+	if (state.ticks >= 3 && state.blockStart) {
+		return {
+			...CLOSED_SPAN,
+			fence: !state.fence,
+			blockquote: state.blockquote,
+			ticks: 0,
+			lineStart: false,
+			blockStart: false,
+		};
+	}
+	if (state.fence || state.inline) {
+		return {
+			...CLOSED_SPAN,
+			fence: state.fence,
+			blockquote: state.blockquote,
+			ticks: 0,
+			lineStart: false,
+			blockStart: false,
+		};
+	}
+	if (state.ticks >= 3) {
+		return {
+			...CLOSED_SPAN,
+			fence: false,
+			blockquote: state.blockquote,
+			ticks: 0,
+			lineStart: false,
+			blockStart: false,
+		};
+	}
+	return {
+		...CLOSED_SPAN,
+		fence: false,
+		inline: true,
+		blockquote: state.blockquote,
+		openerEndsLine: true,
+		ticks: 0,
+		lineStart: false,
+		blockStart: false,
+	};
+}
+
+export function advanceMarkdownQuoteState(state: MarkdownQuoteState, text: string): MarkdownQuoteState {
+	let next = state;
+	for (const char of text) {
+		if (char === "`") {
+			if (next.escaped) {
+				// A literal backtick: plain text that opens and closes nothing.
+				next = {
+					...next,
+					escaped: false,
+					lineStart: false,
+					openerEndsLine: false,
+					ordinalDigits: 0,
+					blockStart: false,
+				};
+				continue;
+			}
+			next = { ...next, ticks: next.ticks + 1 };
+			continue;
+		}
+		next = closeBacktickRun(next);
+		const escapedChar = next.escaped;
+		const escapes = char === "\\" && !next.escaped && !next.fence && !next.inline;
+		const opensBlockquote =
+			char === ">" && next.lineStart && !escapedChar && !next.fence && !next.inline && next.ticks === 0;
+		next = { ...next, escaped: escapes, ...(opensBlockquote ? { blockquote: true } : {}) };
+		if (char === "\n") {
+			if (next.inline) {
+				// A blank line ends the paragraph and the span with it; a span opened mid-line ends here.
+				const carries = !next.lineStart && (next.carries || next.openerEndsLine);
+				next = carries ? { ...next, carries: true, openerEndsLine: false } : { ...next, ...CLOSED_SPAN };
+			}
+			next = { ...next, blockquote: false, lineStart: true, blockStart: true };
+		} else if (char !== " " && char !== "\t" && char !== "\r") {
+			const opensLine = next.lineStart || next.ordinalDigits > 0;
+			if (next.carries && opensLine && char >= "0" && char <= "9" && next.ordinalDigits < 9) {
+				next = {
+					...next,
+					lineStart: false,
+					ordinalDigits: next.ordinalDigits + 1,
+					blockStart: next.blockStart && isMarkdownBlockPrefixChar(char),
+				};
+				continue;
+			}
+			const startsBlock =
+				(next.lineStart && MARKDOWN_BLOCK_START_CHARS.has(char)) ||
+				(next.ordinalDigits > 0 && (char === "." || char === ")"));
+			if (next.carries && startsBlock) {
+				next = { ...next, ...CLOSED_SPAN, blockStart: isMarkdownBlockPrefixChar(char) };
+			}
+			next = {
+				...next,
+				lineStart: false,
+				openerEndsLine: false,
+				ordinalDigits: 0,
+				blockStart: next.blockStart && isMarkdownBlockPrefixChar(char),
+			};
+		} else if (next.ordinalDigits > 0) {
+			next = { ...next, ordinalDigits: 0 };
+		}
+	}
+	return next;
+}
+
+export function isMarkdownQuoted(state: MarkdownQuoteState): boolean {
+	const settled = closeBacktickRun(state);
+	return settled.fence || settled.inline || settled.blockquote;
+}
+
 type DsmlTagKind = "invoke" | "parameter" | "wrapper" | "unknown";
 
 interface DsmlTag {
@@ -334,6 +513,8 @@ export class DsmlToolCallHealer {
 	readonly #stripOrphanParameterClose: boolean;
 	#literalParameterClose: string | undefined;
 	readonly #completed: HealedToolCall[] = [];
+	#quote: MarkdownQuoteState = initialMarkdownQuoteState();
+	#quotedWrapperDepth = 0;
 
 	/**
 	 * `idPrefix` keeps recovered ids distinct across streams: conversation-level
@@ -396,9 +577,25 @@ export class DsmlToolCallHealer {
 
 	#consume(): string {
 		let clean = "";
+		let pendingProse = "";
+		const emitProse = (text: string): void => {
+			clean += text;
+			// Prose inside an active control wrapper must not affect Markdown quoting.
+			if (!this.#inWrapper) pendingProse += text;
+		};
+		const flushProse = (): void => {
+			if (pendingProse.length === 0) return;
+			this.#quote = advanceMarkdownQuoteState(this.#quote, pendingProse);
+			pendingProse = "";
+			// Quoted-wrapper depth belongs to the Markdown quote region that opened
+			// it; once a fence or code span closes, an unmatched example wrapper
+			// must not keep suppressing later genuine wrappers.
+			if (!isMarkdownQuoted(this.#quote)) this.#quotedWrapperDepth = 0;
+		};
 
 		while (this.#offset < this.#buffer.length) {
 			if (this.#buffer[this.#offset] === "<") {
+				flushProse();
 				const tag = this.#parseTag();
 				if (tag === "partial") {
 					// A recognized DSML prefix may legitimately span chunks, but its tag
@@ -413,26 +610,43 @@ export class DsmlToolCallHealer {
 						this.#incomplete = true;
 						this.#pendingValue += ch;
 					} else {
-						clean += ch;
+						emitProse(ch);
 					}
 					continue;
 				}
 				if (tag !== undefined) {
+					// A complete wrapper inside Markdown prose (a code span or fence) is a
+					// quoted example, not a leaked control section. Keep the whole example
+					// visible and avoid opening control state.
+					if (tag.kind === "wrapper" && (isMarkdownQuoted(this.#quote) || this.#quotedWrapperDepth > 0)) {
+						const rawTag = this.#buffer.slice(this.#offset, this.#offset + tag.length);
+						this.#offset += tag.length;
+						if (tag.closing) {
+							if (this.#quotedWrapperDepth > 0) this.#quotedWrapperDepth -= 1;
+						} else {
+							this.#quotedWrapperDepth += 1;
+						}
+						emitProse(rawTag);
+						continue;
+					}
 					// Outside the function-calls wrapper, DSML markup is prose (for example
 					// quoted by the model) and stays visible text.
 					if (!this.#inWrapper && tag.kind !== "wrapper") {
 						const rawTag = this.#buffer.slice(this.#offset, this.#offset + tag.length);
-						// An `_i` opener or a `parameter name="..."` opener in prose makes the
+						// An intent opener or a `parameter name="..."` opener in prose makes the
 						// next parameter close its literal pair, not an orphan to strip.
-						if (
-							rawTag === '<｜DSML｜ invoke name="_i" string="true">' ||
-							rawTag.startsWith('<｜DSML｜ parameter name="')
-						) {
+						const isIntentInvoke = [INTENT_FIELD, LEGACY_INTENT_FIELD].some(
+							field =>
+								rawTag === `<｜DSML｜ invoke name="${field}" string="true">` ||
+								rawTag === `<|DSML| invoke name="${field}" string="true">`,
+						);
+						if (isIntentInvoke) {
+							this.#literalParameterClose = rawTag.startsWith("<｜")
+								? "</｜DSML｜ parameter>"
+								: "</|DSML| parameter>";
+						} else if (rawTag.startsWith('<｜DSML｜ parameter name="')) {
 							this.#literalParameterClose = "</｜DSML｜ parameter>";
-						} else if (
-							rawTag === '<|DSML| invoke name="_i" string="true">' ||
-							rawTag.startsWith('<|DSML| parameter name="')
-						) {
+						} else if (rawTag.startsWith('<|DSML| parameter name="')) {
 							this.#literalParameterClose = "</|DSML| parameter>";
 						}
 						const literalClose = rawTag === this.#literalParameterClose;
@@ -442,7 +656,7 @@ export class DsmlToolCallHealer {
 							!this.#stripOrphanParameterClose ||
 							(rawTag !== "</｜DSML｜ parameter>" && rawTag !== "</|DSML| parameter>")
 						) {
-							clean += rawTag;
+							emitProse(rawTag);
 						}
 						this.#offset += tag.length;
 						continue;
@@ -458,9 +672,10 @@ export class DsmlToolCallHealer {
 			if (this.#inCall) {
 				this.#pendingValue += ch;
 			} else {
-				clean += ch;
+				emitProse(ch);
 			}
 		}
+		flushProse();
 
 		return clean;
 	}

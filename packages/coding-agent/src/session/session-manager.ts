@@ -11972,6 +11972,7 @@ export class SessionManager {
 			parentId: this.#preparedNewSessionLeafId(stage),
 			timestamp: new Date().toISOString(),
 			thinkingLevel: thinkingLevel ?? null,
+			operatorIntent: false,
 		};
 		stage.fileEntries.push(entry);
 		return entry.id;
@@ -18862,6 +18863,7 @@ export class SessionManager {
 				parentId,
 				timestamp: new Date().toISOString(),
 				thinkingLevel: thinkingLevel ?? null,
+				operatorIntent: false,
 			};
 			entryIds.set(thinkingEntry.id, thinkingEntry);
 			entries.push(thinkingEntry);
@@ -22328,7 +22330,7 @@ export class SessionManager {
 			parentId: this.#leafId,
 			timestamp: new Date().toISOString(),
 			thinkingLevel: thinkingLevel ?? null,
-			operatorIntent: operatorIntent || undefined,
+			operatorIntent,
 		};
 		this.#appendEntry(entry);
 		return entry.id;

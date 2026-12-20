@@ -40,7 +40,7 @@ function isKnownOp(value: string): boolean {
 const TODO_OP_VOCABULARY_HINT = `op must be one of: ${TODO_OPS.join(", ")}`;
 
 /**
- * `_i` is the intent field injected into tool schemas by the agent loop. The
+ * `intent` is the intent field injected into tool schemas by the agent loop. The
  * loop strips it before validation, but replayed, bridged, and directly
  * validated calls can still carry it, and rejecting it here would fail a call
  * whose only fault is the harness's own field.

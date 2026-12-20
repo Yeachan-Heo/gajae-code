@@ -2716,6 +2716,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				if (replacementPayload !== undefined) {
 					nextParams = replacementPayload as typeof nextParams;
 				}
+				options?.onPayloadObserved?.(nextParams, model, options?.attemptScope, options?.signal);
 				// The compaction request exists to summarize the thinking and persisted
 				// conversation it was sent. A payload hook may shape non-message fields,
 				// but the signed blocks and conversation content must survive unchanged.
