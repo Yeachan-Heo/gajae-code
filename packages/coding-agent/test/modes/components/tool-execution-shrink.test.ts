@@ -1,8 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { type Component, TUI } from "@gajae-code/tui";
+import { type Component, Container, TUI } from "@gajae-code/tui";
 import { VirtualTerminal } from "../../../../tui/test/virtual-terminal";
 import { resetSettingsForTest, Settings } from "../../../src/config/settings";
+import {
+	computeIrcWorkLaneWidths,
+	type IrcSidebarTheme,
+	IrcSplitViewComponent,
+} from "../../../src/modes/components/irc-sidebar";
 import { ToolExecutionComponent } from "../../../src/modes/components/tool-execution";
+import { IrcObservationLedger } from "../../../src/modes/irc-observation-ledger";
 import { initTheme } from "../../../src/modes/theme/theme";
 
 beforeEach(async () => {
@@ -18,6 +24,12 @@ const plain = (lines: string[]): string[] => lines.map(line => Bun.stripANSI(lin
 function fixed(lines: string[]): Component {
 	return { render: () => lines, invalidate() {} };
 }
+
+const sidebarTheme = {
+	fg: (_color: "dim" | "accent", text: string) => text,
+	bold: (text: string) => text,
+	boxSharp: { vertical: "|" },
+} satisfies IrcSidebarTheme;
 
 describe("tool completion compacts the pinned TUI", () => {
 	for (const toolName of ["bash", "custom-tool"]) {
@@ -95,48 +107,81 @@ describe("tool completion compacts the pinned TUI", () => {
 		}
 	}
 
-	for (const isProcessTerminal of [false, true]) {
-		it(`default settings leave no gap after tool output grows past the viewport and collapses (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
-			const terminal = new VirtualTerminal(80, 24, { isProcessTerminal });
-			const shellRows = Array.from({ length: 6 }, (_, i) => `shell-history-${i}`);
-			terminal.write(`${shellRows.join("\r\n")}\r\n`);
-			await terminal.flush();
-			const tui = new TUI(terminal);
-			const history = Array.from({ length: 36 }, (_, i) => `history-${i}`);
-			const tool = new ToolExecutionComponent("bash", { command: "printf output" }, {}, undefined, tui);
-			const footer = fixed(["editor", "footer"]);
-			tui.addChild(fixed(history));
-			tui.addChild(tool);
-			tui.addChild(footer);
-			tui.setBottomPinnedComponent(footer);
-			try {
-				tui.start();
-				await terminal.waitForRender();
-				tool.updateResult(
-					{ content: [{ type: "text", text: Array.from({ length: 40 }, (_, i) => `stream-${i}`).join("\n") }] },
-					true,
-				);
-				tui.requestRender();
-				await terminal.waitForRender();
-				expect(tool.render(80).length).toBeGreaterThan(6);
-				const streamingViewport = plain(terminal.getViewport());
-				expect(streamingViewport.at(-2)).toBe("editor");
-				expect(streamingViewport.at(-1)).toBe("footer");
+	for (const sidebarVisible of [false, true]) {
+		for (const isProcessTerminal of [false, true]) {
+			it(`production transcript wrappers leave no gap after tool output grows past the viewport and collapses (sidebar=${sidebarVisible}, ${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+				const width = 100;
+				const terminal = new VirtualTerminal(width, 24, { isProcessTerminal });
+				const shellRows = Array.from({ length: 6 }, (_, i) => `shell-history-${i}`);
+				terminal.write(`${shellRows.join("\r\n")}\r\n`);
+				await terminal.flush();
+				const tui = new TUI(terminal);
+				const history = Array.from({ length: 36 }, (_, i) => `history-${i}`);
+				const chatContainer = new Container();
+				const split = new IrcSplitViewComponent(chatContainer, new IrcObservationLedger(), sidebarTheme);
+				split.setVisible(sidebarVisible);
+				const tool = new ToolExecutionComponent("bash", { command: "printf output" }, {}, undefined, tui);
+				const footer = fixed(["editor", "footer"]);
+				const leftWidth = computeIrcWorkLaneWidths(width, sidebarVisible).leftWidth;
+				chatContainer.addChild(fixed(history));
+				chatContainer.addChild(tool);
+				tui.addChild(split);
+				tui.addChild(footer);
+				tui.setBottomPinnedComponent(footer);
+				try {
+					tui.start();
+					await terminal.waitForRender();
+					tool.updateResult(
+						{ content: [{ type: "text", text: Array.from({ length: 40 }, (_, i) => `stream-${i}`).join("\n") }] },
+						true,
+					);
+					tui.requestRender();
+					await terminal.waitForRender();
+					expect(tool.render(leftWidth).length).toBeGreaterThan(6);
+					const streamingViewport = plain(terminal.getViewport());
+					expect(streamingViewport.at(-2)).toBe("editor");
+					expect(streamingViewport.at(-1)).toBe("footer");
+					const streamingScrollback = plain(terminal.getScrollBuffer()).slice(0, -24);
+					expect(streamingScrollback.some(line => line.includes("stream-"))).toBe(false);
+					expect(streamingScrollback.filter(line => line.startsWith("shell-history-"))).toEqual(shellRows);
 
-				tool.updateResult({ content: [{ type: "text", text: "finished" }] }, false);
-				tui.requestRender();
-				await terminal.waitForRender();
-				const completed = plain(tool.render(80));
-				const viewport = plain(terminal.getViewport());
-				expect(viewport).toEqual([...history, ...completed, "editor", "footer"].slice(-24));
-				expect(viewport.at(-3)).not.toBe("");
-				const scrollBuffer = plain(terminal.getScrollBuffer());
-				expect(scrollBuffer.filter(line => line.startsWith("shell-history-"))).toEqual(shellRows);
-				expect(scrollBuffer.filter(line => line.startsWith("history-"))).toEqual(history);
-			} finally {
-				tool.dispose();
-				tui.stop();
-			}
-		});
+					tool.updateResult({ content: [{ type: "text", text: "finished" }] }, false);
+					tui.requestRender();
+					await terminal.waitForRender();
+					const completed = plain(tool.render(leftWidth));
+					const viewport = plain(terminal.getViewport()).map(line =>
+						sidebarVisible ? line.slice(0, leftWidth).trimEnd() : line,
+					);
+					expect(viewport).toEqual([...history, ...completed, "editor", "footer"].slice(-24));
+					expect(viewport.at(-3)).not.toBe("");
+					const scrollBuffer = plain(terminal.getScrollBuffer());
+					expect(scrollBuffer.filter(line => line.startsWith("shell-history-"))).toEqual(shellRows);
+					expect(
+						scrollBuffer
+							.map(line => (sidebarVisible ? line.slice(0, leftWidth).trimEnd() : line))
+							.filter(line => line.startsWith("history-")),
+					).toEqual(history);
+					expect(scrollBuffer.some(line => line.includes("stream-"))).toBe(false);
+				} finally {
+					tool.dispose();
+					tui.stop();
+				}
+			});
+		}
 	}
+
+	it("propagates unsettled transcript state through nested containers", () => {
+		const unsettled: Component = {
+			render: () => ["pending"],
+			invalidate() {},
+			isTranscriptSettled: () => false,
+		};
+		const inner = new Container();
+		inner.addChild(unsettled);
+		const outer = new Container();
+		outer.addChild(inner);
+		expect(outer.isTranscriptSettled()).toBe(false);
+		inner.removeChild(unsettled);
+		expect(outer.isTranscriptSettled()).toBe(true);
+	});
 });

@@ -745,6 +745,14 @@ export class Container implements ViewportAnchorProvider {
 		this.#advanceRenderRevision();
 	}
 
+	/** Propagate unsettled transcript state from nested children. */
+	isTranscriptSettled(): boolean {
+		for (const child of this.children) {
+			if (child.isTranscriptSettled?.() === false) return false;
+		}
+		return true;
+	}
+
 	/** Registers a direct child as eligible for semantic viewport anchoring. */
 	setViewportAnchorSource(component: Component, source: ViewportAnchorSource | null): void {
 		if (source !== null && !isViewportAnchorSourceRenderer(component)) {
