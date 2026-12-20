@@ -529,7 +529,15 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		try {
 			if (recipient) {
 				const { target } = recipient;
-				if (recipient.running) {
+				const pendingPrompt = recipient.pendingPrompt();
+				if (recipient.running && pendingPrompt) {
+					if (pendingPrompt.text !== text)
+						throw new Error("Delivery unconfirmed; retry the original draft first.");
+					this.#assertRecipient(recipient);
+					const turn = await recipient.prompt(text);
+					this.#notice = `Prompt accepted for ${target.sessionId} · turn ${turn.clientRef}.`;
+					refreshAfter = true;
+				} else if (recipient.running) {
 					this.#assertRecipient(recipient);
 					const status = await recipient.steer(text);
 					this.#assertRecipient(recipient);

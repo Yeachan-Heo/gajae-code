@@ -24,6 +24,7 @@ const DEFINITE_REJECTION_CODES = new Set([
 	"busy",
 	"turn_not_active",
 	"prompt_rejected",
+	"model_not_selected",
 ]);
 const UNCONFIRMED_CODES = new Set(["client_ref_conflict", "uncertain_after_send", "connection_closed", "timeout"]);
 
@@ -81,6 +82,9 @@ export class HostedFocus {
 	#reading = false;
 	#dirty = false;
 	#continuation?: { cursor: string; partial: boolean };
+	pendingPrompt() {
+		return unconfirmed.get(this.service)?.get(JSON.stringify(["prompt", this.target.handle]));
+	}
 	async prompt(text: string) {
 		const { service, target } = this;
 		const pending = unconfirmed.get(service) ?? new Map<string, { text: string; key: string }>();
@@ -114,6 +118,8 @@ export class HostedFocus {
 		const { service, target } = this;
 		const pending = unconfirmed.get(service) ?? new Map<string, { text: string; key: string }>();
 		unconfirmed.set(service, pending);
+		if (pending.has(JSON.stringify(["prompt", target.handle])))
+			throw new Error("Delivery unconfirmed; retry the original draft first.");
 		const run = JSON.stringify([target.handle, target.turn.clientRef]);
 		const prior = pending.get(run);
 		if (prior && prior.text !== text) throw new Error("Delivery unconfirmed; retry the original draft first.");
