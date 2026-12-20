@@ -7,6 +7,7 @@ export interface InheritedContext {
 	agentDir: string;
 	auth: "persisted";
 	authStore: string;
+	credentialRowId: number;
 	enableMcpAutoload: boolean;
 	modelId: string;
 	tools: string[];
@@ -23,13 +24,20 @@ export interface InheritedContextBinding {
 }
 
 export interface InheritedLaunchBinding extends InheritedContextBinding {
+	credentialRowId: number;
 	enableMcpAutoload: boolean;
+}
+
+function isCredentialRowId(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
 export function isInheritedLaunchBinding(value: unknown): value is InheritedLaunchBinding {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-	const { enableMcpAutoload, ...binding } = value as Record<string, unknown>;
-	return typeof enableMcpAutoload === "boolean" && isInheritedContextBinding(binding);
+	const { enableMcpAutoload, credentialRowId, ...binding } = value as Record<string, unknown>;
+	return (
+		typeof enableMcpAutoload === "boolean" && isCredentialRowId(credentialRowId) && isInheritedContextBinding(binding)
+	);
 }
 
 export function isInheritedContext(value: unknown): value is InheritedContext {
@@ -42,6 +50,7 @@ export function isInheritedContext(value: unknown): value is InheritedContext {
 				"agentDir",
 				"auth",
 				"authStore",
+				"credentialRowId",
 				"enableMcpAutoload",
 				"modelId",
 				"tools",
@@ -53,6 +62,7 @@ export function isInheritedContext(value: unknown): value is InheritedContext {
 		item.version === 1 &&
 		item.auth === "persisted" &&
 		typeof item.enableMcpAutoload === "boolean" &&
+		isCredentialRowId(item.credentialRowId) &&
 		typeof item.authStore === "string" &&
 		/^[a-f0-9]{64}$/.test(item.authStore) &&
 		typeof item.modelId === "string" &&
@@ -108,6 +118,7 @@ function signature(key: string, binding: InheritedContextBinding, context: Inher
 				context.agentDir,
 				context.auth,
 				context.authStore,
+				context.credentialRowId,
 				context.enableMcpAutoload,
 				context.modelId,
 				context.tools,
@@ -177,6 +188,10 @@ export class InheritedContextGate {
 		return this.#binding.enableMcpAutoload;
 	}
 
+	get credentialRowId(): number {
+		return this.#binding.credentialRowId;
+	}
+
 	constructor(key: string, binding: InheritedLaunchBinding, agentDir: string, modelId: string) {
 		this.#key = key;
 		this.#binding = Object.freeze({ ...binding });
@@ -235,6 +250,7 @@ export class InheritedContextGate {
 			binding.grantEpoch !== this.#binding.grantEpoch ||
 			frame.context.agentDir !== this.#agentDir ||
 			frame.context.authStore !== this.#authStore ||
+			frame.context.credentialRowId !== this.credentialRowId ||
 			frame.context.enableMcpAutoload !== this.enableMcpAutoload ||
 			frame.context.modelId !== this.#modelId ||
 			typeof frame.signature !== "string" ||

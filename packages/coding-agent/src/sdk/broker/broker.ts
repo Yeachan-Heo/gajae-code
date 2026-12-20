@@ -3473,6 +3473,7 @@ export class Broker {
 								inheritedContext: {
 									leaseId: admission.parent.lease.id,
 									grantEpoch: admission.parent.lease.epoch,
+									credentialRowId: admission.parent.context.credentialRowId,
 									enableMcpAutoload: admission.parent.context.enableMcpAutoload,
 								},
 							}
@@ -3545,6 +3546,25 @@ export class Broker {
 						code: launched.code,
 						message: launched.message,
 					};
+					if (launched.cleanupUnproven === true) {
+						current = (
+							await store.persistTransition(lifecycleIdentity, {
+								claimId: current.claimId,
+								from: "substrate_starting",
+								to: "uncertain",
+								failure: {
+									...failure,
+									code: "substrate_cleanup_unproven",
+									message: "session.spawn substrate cleanup could not be proven",
+								},
+							})
+						).claim;
+						inFlight.phase = current.state;
+						return error(
+							"terminal_uncertain",
+							"session.spawn substrate cleanup could not be proven; the launch remains recoverable",
+						);
+					}
 					current = (
 						await store.persistTransition(lifecycleIdentity, {
 							claimId: current.claimId,

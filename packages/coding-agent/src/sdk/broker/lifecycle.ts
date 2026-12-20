@@ -1933,6 +1933,7 @@ export type SpawnChildHostLaunch = {
 
 const hostedChildEnvironment = new Set([
 	"PATH",
+	"PATHEXT",
 	"HOME",
 	// Windows native tilde expansion reads the profile selector, not HOME.
 	"USERPROFILE",

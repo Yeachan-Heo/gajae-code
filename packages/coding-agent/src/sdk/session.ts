@@ -1881,7 +1881,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		throw discoveredAuthStorage.error;
 	}
 	const authStorage = discoveredAuthStorage.value;
-	if (inheritedModel) authStorage.requirePersistedCredentials(inheritedModel.provider);
+	if (inheritedModel)
+		authStorage.requirePersistedCredentials(inheritedModel.provider, options.inheritedContext?.credentialRowId);
 	const startupCredentialDisabledEvents = startupCredentialDisabledEventsByAuthStorage.get(authStorage) ?? [];
 	startupCredentialDisabledEventsByAuthStorage.delete(authStorage);
 	const preserveCredentialDisabledEventsForRetry = (): void => {
@@ -4634,6 +4635,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						session.credentialSessionId,
 						modelRegistry.getAuthStorageOwner(),
 					);
+					const credentialRowId = authStorage.getEffectivePersistedCredentialRowId(
+						session.model.provider,
+						session.credentialSessionId,
+						{ owner: modelRegistry.getAuthStorageOwner() },
+					);
+					if (credentialRowId === undefined)
+						throw new Error("Hosted children require a bound persisted credential row.");
 					const activeToolNames = session
 						.getActiveToolNames()
 						.filter(name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps));
@@ -4654,6 +4662,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						agentDir,
 						auth: "persisted",
 						authStore: credentialStoreFingerprint(session.credentialStoreIdentity),
+						credentialRowId,
 						enableMcpAutoload,
 						modelId: `${session.model.provider}/${session.model.id}`,
 						tools: activeToolNames,
@@ -4700,6 +4709,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					credentialSessionId,
 					modelRegistry.getAuthStorageOwner(),
 				);
+				if (
+					authStorage.getEffectivePersistedCredentialRowId(model.provider, credentialSessionId, {
+						owner: modelRegistry.getAuthStorageOwner(),
+					}) === undefined
+				)
+					throw new Error("Hosted children require a bound persisted credential row.");
 			} catch {
 				parentCapabilityGrant.revoke();
 				parentCapabilityGrant = undefined;
