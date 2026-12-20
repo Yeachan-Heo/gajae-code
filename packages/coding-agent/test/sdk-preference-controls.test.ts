@@ -1325,6 +1325,204 @@ describe("SDK preference controls", () => {
 		}
 	});
 
+	it("restores the durable global profile and roles after a preserved pick on a bare SDK session starts a new session", async () => {
+		const f = await fixture(true);
+		const firstProfile: ModelProfileDefinition = {
+			name: "fixture/first-default-profile",
+			source: "user",
+			requiredProviders: ["fixture"],
+			modelMapping: {
+				default: "fixture/first:high",
+				executor: "fixture/first:low",
+				planner: "fixture/nested/second:high",
+			},
+		};
+		vi.spyOn(f.registry, "getModelProfiles").mockReturnValue(
+			new Map([
+				[profile.name, profile],
+				[firstProfile.name, firstProfile],
+			]),
+		);
+		vi.spyOn(f.registry, "getModelProfile").mockImplementation(name =>
+			name === firstProfile.name ? firstProfile : name === profile.name ? profile : undefined,
+		);
+		const profilePick = await f.controls.selectProfile({ name: firstProfile.name, scope: "global" });
+		expect(profilePick).toMatchObject({ scope: "global", durability: "persisted", applied: true });
+		await f.settings.flush();
+		const bareSettings = await Settings.loadForScope({ cwd: f.cwd, agentDir: f.agentDir });
+		openedSettings.push(bareSettings);
+		const bareSession = createSession(bareSettings, f.registry, SessionManager.inMemory(f.cwd));
+		f.sessions.push(bareSession);
+		const controls = createSdkPreferenceControls(bareSession);
+		try {
+			expect(bareSession.getActiveModelProfile()).toBeUndefined();
+			const result = await controls.selectModel({
+				provider: "fixture",
+				modelId: "nested/second",
+				scope: "session",
+				preserveGlobalProfile: true,
+			});
+			expect(result).toMatchObject({ scope: "session", durability: "session", applied: true });
+			expect(bareSession.model).toBe(second);
+			await bareSession.newSession();
+			expect(bareSession.model).toBe(first);
+			expect(bareSession.getActiveModelProfile()).toBe(firstProfile.name);
+			expect(bareSession.getSessionDefaultModelSelector()).toContain("fixture/first");
+			expect(bareSession.resolveRoleModelWithThinking("executor")).toMatchObject({
+				model: first,
+				thinkingLevel: Effort.Low,
+			});
+			expect(bareSession.resolveRoleModelWithThinking("planner")).toMatchObject({
+				model: second,
+				thinkingLevel: Effort.High,
+			});
+			expect(bareSettings.get("modelProfile.default")).toBe(firstProfile.name);
+		} finally {
+			controls.dispose();
+		}
+	});
+
+	it("restores the durable global profile after reopening a preserved pick and starting a new session", async () => {
+		const f = await fixture(true);
+		const firstProfile: ModelProfileDefinition = {
+			name: "fixture/first-default-profile",
+			source: "user",
+			requiredProviders: ["fixture"],
+			modelMapping: {
+				default: "fixture/first:high",
+				executor: "fixture/first:low",
+				planner: "fixture/nested/second:high",
+			},
+		};
+		vi.spyOn(f.registry, "getModelProfiles").mockReturnValue(
+			new Map([
+				[profile.name, profile],
+				[firstProfile.name, firstProfile],
+			]),
+		);
+		vi.spyOn(f.registry, "getModelProfile").mockImplementation(name =>
+			name === firstProfile.name ? firstProfile : name === profile.name ? profile : undefined,
+		);
+		const profilePick = await f.controls.selectProfile({ name: firstProfile.name, scope: "global" });
+		expect(profilePick).toMatchObject({ scope: "global", durability: "persisted", applied: true });
+		const result = await f.controls.selectModel({
+			provider: "fixture",
+			modelId: "nested/second",
+			scope: "session",
+			preserveGlobalProfile: true,
+		});
+		expect(result).toMatchObject({ scope: "session", durability: "session", applied: true });
+		const sessionFile = f.session.sessionFile;
+		if (!sessionFile) throw new Error("Expected durable session file");
+		await f.session.sessionManager.flush();
+		const reopenedSettings = await Settings.loadForScope({ cwd: f.cwd, agentDir: f.agentDir });
+		openedSettings.push(reopenedSettings);
+		const reopenedManager = await SessionManager.open(sessionFile);
+		let reopenedSession: AgentSession | undefined;
+		try {
+			const { session } = await createAgentSession({
+				cwd: f.cwd,
+				agentDir: f.agentDir,
+				authStorage: f.auth,
+				modelRegistry: f.registry,
+				settings: reopenedSettings,
+				sessionManager: reopenedManager,
+				disableExtensionDiscovery: true,
+				extensions: [],
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				toolNames: [],
+				rules: [],
+				workspaceTree: { rootPath: f.cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				deferOptionalModelRefresh: true,
+				sdkHostModeSupported: false,
+			});
+			reopenedSession = session;
+			expect(session.model).toBe(second);
+			expect(session.getSessionDefaultModelSelector()).toBe("fixture/nested/second");
+			expect(session.getConfiguredModelChainState("default")).toMatchObject({
+				entries: [expect.stringContaining("fixture/nested/second")],
+				origin: "model_selection",
+			});
+			await session.newSession();
+			expect(session.model).toBe(first);
+			expect(session.getActiveModelProfile()).toBe(firstProfile.name);
+			expect(session.getSessionDefaultModelSelector()).toContain("fixture/first");
+			expect(session.resolveRoleModelWithThinking("executor")).toMatchObject({
+				model: first,
+				thinkingLevel: Effort.Low,
+			});
+			expect(session.resolveRoleModelWithThinking("planner")).toMatchObject({
+				model: second,
+				thinkingLevel: Effort.High,
+			});
+			expect(reopenedSettings.get("modelProfile.default")).toBe(firstProfile.name);
+		} finally {
+			await reopenedSession?.dispose();
+			await reopenedManager.close();
+			await reopenedSettings.close();
+		}
+	});
+
+	it("keeps the effective proxy default and roles when a preserved pick starts a new session under proxyMode always", async () => {
+		const f = await fixture(true);
+		const direct: Model = {
+			...first,
+			id: "grok-4.3",
+			name: "Grok",
+			provider: "xai",
+			thinking: { mode: "effort", minLevel: Effort.Low, maxLevel: Effort.XHigh },
+		};
+		const proxied: Model = { ...direct, id: "xai/grok-4.3", name: "Proxied Grok", provider: "litellm" };
+		const proxyProfile: ModelProfileDefinition = {
+			name: "proxy-grok",
+			source: "builtin",
+			requiredProviders: ["xai"],
+			modelMapping: {
+				default: "xai/grok-4.3:medium",
+				executor: "xai/grok-4.3:high",
+			},
+		};
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, direct, proxied]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, direct, proxied]);
+		vi.spyOn(f.registry, "getModelProfiles").mockReturnValue(new Map([[proxyProfile.name, proxyProfile]]));
+		vi.spyOn(f.registry, "getModelProfile").mockImplementation(name =>
+			name === proxyProfile.name ? proxyProfile : undefined,
+		);
+		vi.spyOn(f.registry, "getConfiguredProviderIds").mockReturnValue(["litellm"]);
+		f.settings.set("modelProfile.proxyProvider", "litellm");
+		f.settings.set("modelProfile.proxyMode", "always");
+		await f.settings.flush();
+		const profilePick = await f.controls.selectProfile({ name: proxyProfile.name, scope: "global" });
+		expect(profilePick).toMatchObject({ scope: "global", durability: "persisted", applied: true });
+		expect(f.session.model).toMatchObject({ provider: "litellm", id: "xai/grok-4.3" });
+		expect(f.session.getConfiguredModelChainState("default")).toMatchObject({
+			entries: ["litellm/xai/grok-4.3:medium"],
+			origin: "profile-activation",
+		});
+		const result = await f.controls.selectModel({
+			provider: "fixture",
+			modelId: "nested/second",
+			scope: "session",
+			preserveGlobalProfile: true,
+		});
+		expect(result).toMatchObject({ scope: "session", durability: "session", applied: true });
+		expect(f.session.model).toBe(second);
+		await f.session.newSession();
+		expect(f.session.model).toMatchObject({ provider: "litellm", id: "xai/grok-4.3" });
+		expect(f.session.getActiveModelProfile()).toBe(proxyProfile.name);
+		expect(f.session.getSessionDefaultModelSelector()).toContain("litellm/xai/grok-4.3");
+		expect(f.session.resolveRoleModelWithThinking("executor")).toMatchObject({
+			model: proxied,
+			thinkingLevel: Effort.High,
+		});
+	});
+
 	it("activates exact profile identities session-locally, then persists through native ownership", async () => {
 		const f = await fixture(true);
 		const activate = vi.spyOn(f.session, "setDefaultModelProfileForControl");

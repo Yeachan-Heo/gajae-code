@@ -380,19 +380,26 @@ For an SDK model selection (`model.select`) with `scope: "session"`, passing
 It also leaves shared `Settings` and model-registry role bindings untouched, so
 sessions sharing those instances and sibling sessions keep their active profile
 and effective task roles. The selected model is still recorded as the session's
-resume default, canonical variant and `model_selection` default chain; only the
-requesting session's live model changes, and starting a new session in that
-`AgentSession` restores the configured global default model and profile.
+resume default, canonical variant and `model_selection` default chain, marked as
+a preserved global-profile pick so a direct SDK reopen restores the selected
+model for that session; only the requesting session's live model changes.
+Starting a new session in that `AgentSession`, including after such a reopen,
+restores the configured global default profile, its effective default selection
+(including any configured proxy routing) and its roles. If that global profile
+has not yet been activated in the process, the new-session boundary activates
+its runtime role bindings before restoring the default.
 `preserveGlobalProfile` is rejected with `scope: "global"`, and omitting it keeps
 the existing behavior where a concrete session selection supersedes and
 materializes a durable profile.
 
 This guarantee covers the SDK selection and a direct SDK reopen
 (`createAgentSession` / `SessionManager.open`) that restores the persisted
-`model_selection` chain. Root CLI startup and broker `session.resume` apply
-their startup profile policy after restoring a session; that startup profile
-application is a separate contract and may re-apply the global profile default
-model on resume, outside this session-local selection scope.
+`model_selection` chain; in both cases `newSession()` restores the configured
+global default model and profile rather than the preserved pick. Root CLI startup
+and broker `session.resume` apply their startup profile policy after restoring a
+session; that startup profile application is a separate contract and may
+re-apply the global profile default model on resume, outside this session-local
+selection scope.
 
 ### Live session task-role selections
 
