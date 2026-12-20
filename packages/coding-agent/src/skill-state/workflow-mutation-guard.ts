@@ -3578,6 +3578,244 @@ function hasPerlStartupAssignment(dequotedView: string): boolean {
 	});
 }
 
+const BASH_GIT_COMMAND_RE = new RegExp(
+	`(?:^|[;&|(\\n])\\s*(?:(?:then|else|elif|do|in|\\{|!)\\s+)*(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?git\\b([^;&|()\\n]*)`,
+	"gi",
+);
+const BASH_PATCH_COMMAND_RE = new RegExp(
+	`(?:^|[;&|(\\n])\\s*(?:(?:then|else|elif|do|in|\\{|!)\\s+)*(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?patch\\b([^;&|()\\n]*)`,
+	"gi",
+);
+
+function unquoteGitPatchPath(raw: string): string | null {
+	const value = raw.trim();
+	if (!value) return null;
+	if (!value.startsWith('"')) return value;
+	if (!value.endsWith('"') || value.length < 2) return null;
+	const inner = value.slice(1, -1);
+	let out = "";
+	for (let i = 0; i < inner.length; i++) {
+		const ch = inner[i]!;
+		if (ch !== "\\") {
+			out += ch;
+			continue;
+		}
+		const next = inner[++i];
+		if (next === undefined) return null;
+		if (next === "n") out += "\n";
+		else if (next === "t") out += "\t";
+		else if (next === "r") out += "\r";
+		else if (next === "\\" || next === '"') out += next;
+		else if (/[0-7]/.test(next)) {
+			let oct = next;
+			while (oct.length < 3 && inner[i + 1] && /[0-7]/.test(inner[i + 1]!)) oct += inner[++i];
+			out += String.fromCharCode(Number.parseInt(oct, 8));
+		} else return null;
+	}
+	return out;
+}
+
+const PATCH_APPLIER_OPTIONS_WITH_VALUE = new Set([
+	"-p",
+	"-C",
+	"--directory",
+	"--exclude",
+	"--include",
+	"--whitespace",
+	"--build-fake-ancestor",
+	"--src-prefix",
+	"--dst-prefix",
+]);
+
+function extractPatchHeaderPaths(
+	text: string,
+	directoryPrefix: string | undefined,
+): { paths: string[]; recognized: boolean } {
+	const paths = new Set<string>();
+	let recognized = false;
+	let inHunk = false;
+	const add = (rawPath: string | undefined) => {
+		if (!rawPath) return;
+		const parsed = unquoteGitPatchPath(rawPath.split("\t")[0] ?? rawPath);
+		if (!parsed || parsed === "/dev/null") return;
+		recognized = true;
+		const variants = new Set<string>([parsed]);
+		if (parsed.startsWith("a/") || parsed.startsWith("b/")) variants.add(parsed.slice(2));
+		const slash = parsed.indexOf("/");
+		if (slash > 0) variants.add(parsed.slice(slash + 1));
+		for (const variant of [...variants]) {
+			if (directoryPrefix) variants.add(path.join(directoryPrefix, variant));
+			paths.add(variant);
+		}
+		for (const variant of variants) paths.add(variant);
+	};
+	for (const rawLine of text.split(/\r?\n/)) {
+		const line = rawLine.trimEnd();
+		if (line.startsWith("diff --git ")) {
+			inHunk = false;
+			const tokens = shellWords(line.slice("diff --git ".length)).map(cleanShellWord);
+			if (tokens.length >= 2) {
+				add(tokens[0]);
+				add(tokens[1]);
+			}
+			recognized = true;
+			continue;
+		}
+		if (line.startsWith("@@")) {
+			inHunk = true;
+			continue;
+		}
+		if (inHunk) continue;
+		if (line.startsWith("--- ") || line.startsWith("+++ ")) {
+			add(line.slice(4));
+			recognized = true;
+			continue;
+		}
+		const rename = /^(?:rename|copy) (?:from|to) (.+)$/.exec(line);
+		if (rename) add(rename[1]);
+	}
+	return { paths: [...paths], recognized };
+}
+
+async function readPatchSourceFile(cwd: string, rawPath: string): Promise<string | undefined> {
+	if (!rawPath || rawPath === "-" || hasUnresolvedShellExpansion(rawPath)) return undefined;
+	const resolved = resolveRawPath(cwd, rawPath);
+	if (resolved.unknown || !resolved.absolutePath) return undefined;
+	try {
+		const file = Bun.file(resolved.absolutePath);
+		if (!(await file.exists())) return undefined;
+		return await file.text();
+	} catch {
+		return undefined;
+	}
+}
+
+async function collectPatchApplicationWrites(
+	command: string,
+	dequoted: string,
+	masked: string,
+	cwd: string,
+	targets: ExtractedTargets,
+): Promise<void> {
+	const gitMatches = [...dequoted.matchAll(BASH_GIT_COMMAND_RE)];
+	const patchMatches = [...dequoted.matchAll(BASH_PATCH_COMMAND_RE)];
+	if (gitMatches.length === 0 && patchMatches.length === 0) return;
+	if (patchMatches.length > 0) {
+		targets.explicitMutation = true;
+		targets.unknown = true;
+	}
+	for (const match of gitMatches) {
+		const words = shellWords(match[1] ?? "")
+			.map(cleanShellWord)
+			.filter(Boolean);
+		let index = 0;
+		let isApply = false;
+		while (index < words.length) {
+			const word = words[index]!;
+			if (word === "apply") {
+				isApply = true;
+				index++;
+				break;
+			}
+			if (/^\w+=/.test(word)) {
+				index++;
+				continue;
+			}
+			if (
+				word === "-C" ||
+				word === "-c" ||
+				word === "--git-dir" ||
+				word === "--work-tree" ||
+				word === "--namespace" ||
+				word === "--config-env"
+			) {
+				index += 2;
+				continue;
+			}
+			if (word.startsWith("-")) {
+				index++;
+				continue;
+			}
+			break;
+		}
+		if (!isApply) continue;
+		targets.explicitMutation = true;
+		let directoryPrefix: string | undefined;
+		const patchFiles: string[] = [];
+		let expectsValue: string | undefined;
+		for (; index < words.length; index++) {
+			const word = words[index]!;
+			if (expectsValue) {
+				if (expectsValue === "--directory") directoryPrefix = word;
+				expectsValue = undefined;
+				continue;
+			}
+			if (word === "--") {
+				patchFiles.push(...words.slice(index + 1));
+				break;
+			}
+			if (word === "--directory") {
+				expectsValue = "--directory";
+				continue;
+			}
+			if (word.startsWith("--directory=")) {
+				directoryPrefix = word.slice("--directory=".length);
+				continue;
+			}
+			if (PATCH_APPLIER_OPTIONS_WITH_VALUE.has(word)) {
+				expectsValue = word;
+				continue;
+			}
+			if (word.startsWith("-") || word.startsWith("<") || word.startsWith(">")) continue;
+			patchFiles.push(word);
+		}
+		const sources: string[] = [];
+		let sourceKnown = true;
+		const files = patchFiles.filter(file => file !== "-");
+		const readsStdin = patchFiles.length === 0 || patchFiles.includes("-");
+		for (const file of files) {
+			const text = await readPatchSourceFile(cwd, file);
+			if (text === undefined) {
+				sourceKnown = false;
+				break;
+			}
+			sources.push(text);
+		}
+		if (readsStdin) {
+			const redirects = [...masked.matchAll(/(?<!<)<(?![<>])\s*([^\s;&|()]+)/g)];
+			let foundFileSource = false;
+			for (const redirect of redirects) {
+				const operand = cleanShellWord(redirect[1] ?? "");
+				if (!operand || operand === "/dev/null") continue;
+				const text = await readPatchSourceFile(cwd, operand);
+				if (text === undefined) {
+					sourceKnown = false;
+					break;
+				}
+				sources.push(text);
+				foundFileSource = true;
+			}
+			if (sourceKnown && !foundFileSource) {
+				// Inline heredoc/here-string or piped literal patch content lives in the raw command.
+				if (command.includes("<<")) sources.push(command);
+				else if (sources.length === 0) sourceKnown = false;
+			}
+		}
+		if (!sourceKnown || sources.length === 0) {
+			targets.unknown = true;
+			continue;
+		}
+		for (const source of sources) {
+			const { paths: patchPaths, recognized } = extractPatchHeaderPaths(source, directoryPrefix);
+			if (!recognized) {
+				targets.unknown = true;
+				continue;
+			}
+			for (const patchPath of patchPaths) addPath(targets, patchPath);
+		}
+	}
+}
+
 function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = false): ExtractedTargets {
 	const record = getRecord(args);
 	const command = safeString(record?.command);
@@ -4612,6 +4850,14 @@ export async function getWorkflowMutationDecision(
 ): Promise<WorkflowMutationDecision> {
 	if (!BLOCKED_TOOL_NAMES.has(input.tool.name)) return { blocked: false, targets: [] };
 	const targets = extractTargets(input.tool, input.args);
+	if (input.tool.name === "bash") {
+		const command = safeString(getRecord(input.args)?.command);
+		if (command.trim()) {
+			const heredoc = maskHeredocBodies(command);
+			const scanned = maskQuotedSpans(heredoc.masked);
+			await collectPatchApplicationWrites(command, scanned.dequoted, scanned.masked, input.cwd, targets);
+		}
+	}
 	if (
 		input.tool.name !== "bash" &&
 		input.enforceWorkflowState !== false &&

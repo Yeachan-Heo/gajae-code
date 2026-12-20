@@ -86,6 +86,7 @@ export class GoalModeController {
 	#goalTimeoutFingerprint: string | undefined;
 	#goalIdenticalTimeoutStreak = 0;
 	#completedExit: Promise<void> | undefined;
+	#continuationScheduleId = 0;
 
 	constructor(private readonly ctx: GoalModeControllerContext) {}
 
@@ -146,8 +147,9 @@ export class GoalModeController {
 		return this.#completedExit;
 	}
 
-	scheduleContinuation(): void {
+	async scheduleContinuation(): Promise<void> {
 		this.cancelContinuation();
+		const scheduleId = this.#continuationScheduleId;
 		if (this.#goalStopConfirmationPending) return;
 		if (this.ctx.session.isAwaitingJobs) {
 			this.#continuationTurnInFlight = false;
@@ -159,29 +161,34 @@ export class GoalModeController {
 		if (this.ctx.hasPendingSubmission || this.ctx.editorText.trim() || this.ctx.hasPendingImages) return;
 		const state = this.ctx.session.getGoalModeState();
 		if (!state?.enabled || state.goal.status !== "active") return;
-		const prompt = this.ctx.session.goalRuntime.buildContinuationPrompt();
-		if (!prompt) return;
+		const prompt = await this.ctx.session.goalRuntime.buildContinuationPrompt();
+		if (scheduleId !== this.#continuationScheduleId || !prompt) return;
 		this.#continuationTimer = setTimeout(() => {
 			this.#continuationTimer = undefined;
-			if (this.#goalStopConfirmationPending) return;
-			if (this.ctx.session.isAwaitingJobs) return;
-			if (!this.ctx.inputCallback || !this.#enabled || this.#paused) return;
-			if (this.ctx.hasPendingSubmission || this.ctx.editorText.trim() || this.ctx.hasPendingImages) return;
-			if (this.ctx.session.isStreaming || this.ctx.session.isCompacting) {
-				this.scheduleContinuation();
-				return;
-			}
-			const latestState = this.ctx.session.getGoalModeState();
-			if (!latestState?.enabled || latestState.goal.status !== "active") return;
-			if (!this.ctx.session.goalRuntime.buildContinuationPrompt()) return;
-			this.#continuationTurnInFlight = true;
-			this.ctx.inputCallback(
-				this.ctx.startPendingSubmission({ text: prompt, customType: "goal-continuation", display: false }),
-			);
+			void (async () => {
+				if (scheduleId !== this.#continuationScheduleId) return;
+				if (this.#goalStopConfirmationPending) return;
+				if (this.ctx.session.isAwaitingJobs) return;
+				if (!this.ctx.inputCallback || !this.#enabled || this.#paused) return;
+				if (this.ctx.hasPendingSubmission || this.ctx.editorText.trim() || this.ctx.hasPendingImages) return;
+				if (this.ctx.session.isStreaming || this.ctx.session.isCompacting) {
+					void this.scheduleContinuation();
+					return;
+				}
+				const latestState = this.ctx.session.getGoalModeState();
+				if (!latestState?.enabled || latestState.goal.status !== "active") return;
+				if (!(await this.ctx.session.goalRuntime.buildContinuationPrompt())) return;
+				if (scheduleId !== this.#continuationScheduleId) return;
+				this.#continuationTurnInFlight = true;
+				this.ctx.inputCallback?.(
+					this.ctx.startPendingSubmission({ text: prompt, customType: "goal-continuation", display: false }),
+				);
+			})();
 		}, 800);
 	}
 
 	cancelContinuation(): void {
+		this.#continuationScheduleId++;
 		if (this.#continuationTimer) clearTimeout(this.#continuationTimer);
 		this.#continuationTimer = undefined;
 	}

@@ -1184,7 +1184,17 @@ describe("workflow mutation guard", () => {
 		await writeActiveSkill(cwd, "ultragoal", "active");
 
 		const marker = ".gjc/_session-session-a/ultragoal/human-cancellation.json";
+		const patchFile = "marker-create.patch";
+		await Bun.write(
+			path.join(cwd, patchFile),
+			"diff --git a/.gjc/_session-session-a/ultragoal/human-cancellation.json b/.gjc/_session-session-a/ultragoal/human-cancellation.json\nnew file mode 100644\n--- /dev/null\n+++ b/.gjc/_session-session-a/ultragoal/human-cancellation.json\n@@ -0,0 +1 @@\n+{}\n",
+		);
 		for (const command of [
+			`git apply <<'EOF'\n--- /dev/null\n+++ b/${marker}\n@@ -0,0 +1 @@\n+{}\nEOF`,
+			`cat <<'EOF' | git apply\n--- /dev/null\n+++ b/${marker}\n@@ -0,0 +1 @@\n+{}\nEOF`,
+			`git apply ${patchFile}`,
+			`git apply < ${patchFile}`,
+			`git apply --directory=.gjc/_session-session-a/ultragoal <<'EOF'\n--- /dev/null\n+++ b/human-cancellation.json\n+{}\nEOF`,
 			`echo '{}' > ${marker}`,
 			"mkdir -p .gjc/_session-session-a/ultragoal && touch .gjc/_session-session-a/ultragoal/inline-cancellation-abc.json",
 			`python3 -c "open('${marker}', 'w').write('{}')"`,
@@ -1232,6 +1242,7 @@ describe("workflow mutation guard", () => {
 			"find . -name '*.md' -exec grep -l x {} +",
 			"ln -sf stage/pwn.txt src/product.ts",
 			"cd .gjc/_session-session-a/ultragoal && cat human-cancellation.json",
+			`git apply <<'EOF'\n--- a/src/product.ts\n+++ b/src/product.ts\n@@ -1 +1 @@\n-a\n+b\nEOF`,
 		]) {
 			const decision = await getWorkflowMutationDecision({
 				cwd,

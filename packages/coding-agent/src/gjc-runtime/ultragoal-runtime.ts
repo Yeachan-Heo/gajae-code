@@ -1519,6 +1519,7 @@ export async function cancelUltragoalRun(
 					await writeJsonAtomic(inlineMarker, inlineGoalCancellationMarker(false), { cwd });
 				} catch (error) {
 					logger.warn("Failed to clear pending inline goal cancellation marker", { error: String(error) });
+					throw error;
 				}
 			}
 			onCommit();

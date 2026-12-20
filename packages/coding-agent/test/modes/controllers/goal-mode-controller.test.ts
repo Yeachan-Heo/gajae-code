@@ -27,7 +27,7 @@ describe("GoalModeController", () => {
 				settings: { get: () => ["interactive"] },
 				getGoalModeState: () => state,
 				getActiveToolNames: () => [],
-				goalRuntime: { buildContinuationPrompt: () => "Continue" },
+				goalRuntime: { buildContinuationPrompt: async () => "Continue" },
 			} as unknown as AgentSession;
 			const controller = new GoalModeController({
 				session,
@@ -53,7 +53,7 @@ describe("GoalModeController", () => {
 			const schedule = spyOn(globalThis, "setTimeout");
 			const cancel = spyOn(globalThis, "clearTimeout");
 			try {
-				controller.scheduleContinuation();
+				await controller.scheduleContinuation();
 				expect(schedule).toHaveBeenCalledTimes(1);
 				await controller.handleSessionEvent({
 					type: "agent_end",
@@ -62,15 +62,15 @@ describe("GoalModeController", () => {
 						terminal === "aborted" ? [{ role: "assistant", stopReason: "aborted" } as AssistantMessage] : [],
 				});
 				// The next getUserInput call must not rearm the timer either.
-				controller.scheduleContinuation();
+				await controller.scheduleContinuation();
 				expect(schedule).toHaveBeenCalledTimes(1);
 				expect(cancel).toHaveBeenCalledTimes(1);
 				expect(state.goal.status).toBe("active");
 				controller.onUserSubmission();
-				controller.scheduleContinuation();
+				await controller.scheduleContinuation();
 				expect(schedule).toHaveBeenCalledTimes(2);
 				controller.onUserInterrupt();
-				controller.scheduleContinuation();
+				await controller.scheduleContinuation();
 				expect(schedule).toHaveBeenCalledTimes(2);
 				expect(cancel).toHaveBeenCalledTimes(2);
 			} finally {

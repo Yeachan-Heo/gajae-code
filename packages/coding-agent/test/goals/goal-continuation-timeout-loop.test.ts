@@ -195,7 +195,7 @@ describe("goal continuation repeated timeout guard", () => {
 	it("an already scheduled timer cannot admit a continuation after awaited work enrolls", async () => {
 		const input = harness.mode.getUserInput();
 		await flush();
-		harness.mode.goalModeController.scheduleContinuation();
+		await harness.mode.goalModeController.scheduleContinuation();
 		const timer = continuationTimers.findLast(timer => !timer.cancelled);
 		expect(timer).toBeDefined();
 		const done = Promise.withResolvers<string>();
@@ -223,7 +223,7 @@ describe("goal continuation repeated timeout guard", () => {
 		await flush();
 		expect(submitted).toBe(false);
 		continuationTimers = [];
-		harness.mode.goalModeController.scheduleContinuation();
+		await harness.mode.goalModeController.scheduleContinuation();
 		expect(continuationTimers).toHaveLength(0);
 		harness.mode.onInputCallback?.(harness.mode.startPendingSubmission({ text: "user interruption" }));
 		await input;

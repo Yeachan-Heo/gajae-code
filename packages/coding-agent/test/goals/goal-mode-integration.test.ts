@@ -882,7 +882,7 @@ describe("InteractiveMode goal mode integration", () => {
 	it("does not loop AgentBusyError when a busy/orphaned session triggers goal continuation", async () => {
 		await harness.mode.goalModeController.handleCommand("Ship the release");
 		expect(harness.mode.goalModeController.enabled).toBe(true);
-		expect(harness.session.goalRuntime.buildContinuationPrompt()).toBeTruthy();
+		expect(await harness.session.goalRuntime.buildContinuationPrompt()).toBeTruthy();
 
 		// Simulate a wedged/orphaned turn: the interactive loop is back at
 		// getUserInput() but the session still reports busy (isStreaming stuck true).
@@ -917,7 +917,7 @@ describe("InteractiveMode goal mode integration", () => {
 	it("does not loop AgentBusyError while compaction is in progress", async () => {
 		await harness.mode.goalModeController.handleCommand("Ship the release");
 		expect(harness.mode.goalModeController.enabled).toBe(true);
-		expect(harness.session.goalRuntime.buildContinuationPrompt()).toBeTruthy();
+		expect(await harness.session.goalRuntime.buildContinuationPrompt()).toBeTruthy();
 
 		// Compaction keeps the session busy without necessarily setting isStreaming.
 		// The continuation timer can fire mid-compaction; prompt() would then throw

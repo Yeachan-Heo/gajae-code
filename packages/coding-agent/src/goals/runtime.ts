@@ -11,7 +11,7 @@ import {
 
 export interface GoalRuntimeHost {
 	assertCanActivate?(operation: "create" | "replace" | "resume", provenance?: Goal["provenance"]): Promise<void>;
-	canContinue?(): boolean;
+	canContinue?(): boolean | Promise<boolean>;
 	getState(): GoalModeState | undefined;
 	setState(state: GoalModeState | undefined): void;
 	getCurrentUsage(): GoalTokenUsage;
@@ -443,14 +443,14 @@ export class GoalRuntime {
 		});
 	}
 
-	buildActivePrompt(): string | undefined {
-		if (this.#host.canContinue?.() === false) return undefined;
+	async buildActivePrompt(): Promise<string | undefined> {
+		if ((await this.#host.canContinue?.()) === false) return undefined;
 		const state = this.#getStateClone();
 		return state?.enabled && state.goal.status === "active" ? renderGoalPrompt("active", state.goal) : undefined;
 	}
 
-	buildContinuationPrompt(): string | undefined {
-		if (this.#host.canContinue?.() === false) return undefined;
+	async buildContinuationPrompt(): Promise<string | undefined> {
+		if ((await this.#host.canContinue?.()) === false) return undefined;
 		const state = this.#getStateClone();
 		return state?.enabled && state.goal.status === "active"
 			? renderGoalPrompt("continuation", state.goal)

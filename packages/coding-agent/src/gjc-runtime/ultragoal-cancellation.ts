@@ -29,11 +29,11 @@ export function humanCancellationMarker(goalId?: string): { held: true; goalId?:
  * goals remain admissible after a stop. The shared fence can still identify
  * the interrupted user goal. Never follow symlinks; malformed markers fail closed.
  */
-export function humanCancellationHoldsGoal(cwd: string, sessionId: string, goalId: string): boolean {
+export async function humanCancellationHoldsGoal(cwd: string, sessionId: string, goalId: string): Promise<boolean> {
 	const file = humanCancellationPath(cwd, sessionId);
-	let stat: fsSync.Stats;
+	let stat: Awaited<ReturnType<typeof fs.lstat>>;
 	try {
-		stat = fsSync.lstatSync(file);
+		stat = await fs.lstat(file);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
 		return true;
@@ -41,7 +41,7 @@ export function humanCancellationHoldsGoal(cwd: string, sessionId: string, goalI
 	if (!stat.isFile()) return true;
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(fsSync.readFileSync(file, "utf8"));
+		parsed = await Bun.file(file).json();
 	} catch {
 		return true;
 	}

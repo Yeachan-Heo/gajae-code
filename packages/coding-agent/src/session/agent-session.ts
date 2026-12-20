@@ -7508,7 +7508,7 @@ export class AgentSession {
 			const goal = this.#goalModeState?.goal;
 			if (
 				(goal?.provenance?.source === "ultragoal" && goal.status !== "complete" && goal.status !== "dropped") ||
-				this.#goalContinuationHeld() ||
+				(await this.#goalContinuationHeld()) ||
 				(await hasUnfinishedUltragoalState(move.previousCwd, this.sessionManager.getSessionId()))
 			) {
 				throw new Error("Refusing to rescope: unfinished Ultragoal or held goal state belongs to this workspace.");
@@ -8385,11 +8385,11 @@ export class AgentSession {
 		this.#syncTodoPhasesFromBranch();
 		this.#goalRuntime = new GoalRuntime({
 			assertCanActivate: async (operation, provenance) => {
-				const held = operation === "create" ? this.#goalCreateHeld(provenance) : this.#goalContinuationHeld();
+				const held = operation === "create" ? this.#goalCreateHeld(provenance) : await this.#goalContinuationHeld();
 				if (held) throw new Error("This run is held. Confirm /goal drop --force interactively to abandon it.");
 			},
 
-			canContinue: () => !this.#goalContinuationHeld(),
+			canContinue: async () => !(await this.#goalContinuationHeld()),
 			getState: () => this.#goalModeState,
 			setState: state => this.#applyGoalModeState(state),
 			getCurrentUsage: () => {
@@ -11288,7 +11288,7 @@ export class AgentSession {
 					) {
 						this.#scheduleAgentContinue({
 							generation: maintenanceGeneration,
-							shouldContinue: () => !this.#goalContinuationRecoveryHeld(),
+							shouldContinue: async () => !(await this.#goalContinuationRecoveryHeld()),
 							skipCompactionCheck: true,
 							resourceRunId: activePromptHandle,
 							maintenanceContinuation: true,
@@ -11894,7 +11894,7 @@ export class AgentSession {
 		generation?: number;
 		skipCompactionCheck?: boolean;
 		suppressPredecessorAgentEnd?: boolean;
-		shouldContinue?: () => boolean;
+		shouldContinue?: () => boolean | Promise<boolean>;
 		onSkip?: (
 			reason: "generation_changed" | "aborted_signal" | "queue_drained" | "handoff_in_progress" | "terminal_turn",
 		) => void;
@@ -12001,7 +12001,7 @@ export class AgentSession {
 						await this.#withSessionAdmission(
 							"prompt",
 							async () => {
-								const canContinue = (): boolean => {
+								const canContinue = async (): Promise<boolean> => {
 									if (humanStopGeneration !== this.#humanGoalStopGeneration) {
 										skip("generation_changed");
 										return false;
@@ -12028,25 +12028,25 @@ export class AgentSession {
 										skip("handoff_in_progress");
 										return false;
 									}
-									if (options?.shouldContinue && !options.shouldContinue()) {
+									if (options?.shouldContinue && !(await options.shouldContinue())) {
 										skip("queue_drained");
 										return false;
 									}
 									return true;
 								};
-								if (!canContinue()) {
+								if (!(await canContinue())) {
 									settleLease();
 									return;
 								}
 								await this.#awaitStartupTurnBarrier(scheduledSignal);
-								if (!canContinue()) {
+								if (!(await canContinue())) {
 									settleLease();
 									return;
 								}
 								try {
 									if (!options?.skipCompactionCheck) {
 										await this.#checkEstimatedContextBeforePrompt();
-										if (!canContinue()) return;
+										if (!(await canContinue())) return;
 									}
 									if (scheduledSignal.aborted) {
 										skip("aborted_signal");
@@ -12056,7 +12056,7 @@ export class AgentSession {
 										skip("generation_changed");
 										return;
 									}
-									if (options?.shouldContinue && !options.shouldContinue()) {
+									if (options?.shouldContinue && !(await options.shouldContinue())) {
 										skip("queue_drained");
 										return;
 									}
@@ -12199,7 +12199,7 @@ export class AgentSession {
 											this.#isAgentBusyError(error) &&
 											!predecessorAccepted &&
 											!terminalized &&
-											canContinue()
+											(await canContinue())
 										) {
 											if (busyReschedules < AGENT_CONTINUE_BUSY_MAX_RESCHEDULES) {
 												busyReschedules += 1;
@@ -12317,16 +12317,16 @@ export class AgentSession {
 		remoteInput?: boolean,
 		humanStopGeneration = this.#humanGoalStopGeneration,
 	): Promise<boolean> {
-		const revoked = () => {
+		const revoked = async () => {
 			if (humanStopGeneration !== this.#humanGoalStopGeneration) return true;
-			if (!this.#goalContinuationRecoveryHeld()) return false;
+			if (!(await this.#goalContinuationRecoveryHeld())) return false;
 			if (this.agent.hasQueuedMessages()) this.#scheduleQueuedDelivery();
 			return true;
 		};
-		if (revoked()) return false;
+		if (await revoked()) return false;
 		this.#stripOverflowFailedTurnForRetry();
 		const snapshot = await this.#compactionStateSnapshot();
-		if (revoked()) return false;
+		if (await revoked()) return false;
 		if (
 			snapshot.goal?.status === "paused" &&
 			!snapshot.queuedMessages &&
@@ -12337,7 +12337,7 @@ export class AgentSession {
 		}
 		if (this.#isResumableAgentTail()) {
 			this.#scheduleAgentContinue({
-				shouldContinue: () => !revoked(),
+				shouldContinue: async () => !(await revoked()),
 				delayMs: 100,
 				generation,
 				suppressPredecessorAgentEnd: true,
@@ -12352,7 +12352,7 @@ export class AgentSession {
 
 		const compactionSettings = this.settings.getGroup("compaction");
 		if (compactionSettings.autoContinue !== false) {
-			this.#scheduleAutoContinuePrompt(
+			await this.#scheduleAutoContinuePrompt(
 				generation,
 				false,
 				resourceRunId,
@@ -12368,7 +12368,7 @@ export class AgentSession {
 		return false;
 	}
 
-	#scheduleAutoContinuePrompt(
+	async #scheduleAutoContinuePrompt(
 		generation: number,
 		requireUnfinishedWork = true,
 		resourceRunId?: string,
@@ -12378,16 +12378,16 @@ export class AgentSession {
 		/** The run it continues carries remote input (with or without an SDK token). */
 		remoteInput?: boolean,
 		humanStopGeneration = this.#humanGoalStopGeneration,
-	): void {
-		const revoked = () =>
-			humanStopGeneration !== this.#humanGoalStopGeneration || this.#goalContinuationRecoveryHeld();
-		if (revoked()) return;
+	): Promise<void> {
+		const revoked = async () =>
+			humanStopGeneration !== this.#humanGoalStopGeneration || (await this.#goalContinuationRecoveryHeld());
+		if (await revoked()) return;
 		// Counted like every other continuation scheduler, so the terminal that scheduled this one knows the
 		// turn is not over and publishes no recap before the continuation's own terminal does.
 		this.#agentContinueScheduleCount++;
 		if (this.#sessionTransitionKind !== undefined || this.#handoffTransitionActive) {
-			this.#deferredAutoContinueDuringTransition = () =>
-				this.#scheduleAutoContinuePrompt(
+			this.#deferredAutoContinueDuringTransition = () => {
+				void this.#scheduleAutoContinuePrompt(
 					generation,
 					requireUnfinishedWork,
 					resourceRunId,
@@ -12397,6 +12397,7 @@ export class AgentSession {
 					remoteInput,
 					humanStopGeneration,
 				);
+			};
 			return;
 		}
 		const scheduledGeneration = generation;
@@ -12418,7 +12419,7 @@ export class AgentSession {
 				this.#logCompactionContinuationSkipped("auto_continue_prompt", "aborted_signal");
 				return false;
 			}
-			if (revoked() || this.#isDisposed || this.#promptGeneration !== scheduledGeneration) {
+			if ((await revoked()) || this.#isDisposed || this.#promptGeneration !== scheduledGeneration) {
 				this.#logCompactionContinuationSkipped(
 					"auto_continue_prompt",
 					this.#isDisposed ? "session_disposed" : "generation_changed",
@@ -12469,9 +12470,9 @@ export class AgentSession {
 				deferredPredecessorAgentEnd ??
 				this.#claimDeferredAgentEndForContinuation(this.#reserveDeferredAgentEndForContinuation());
 			const precedingSelectionFence = this.#selectionFenceTail;
-			const deferredScheduling = precedingSelectionFence.then(() => {
+			const deferredScheduling = precedingSelectionFence.then(async () => {
 				try {
-					this.#scheduleAutoContinuePrompt(
+					await this.#scheduleAutoContinuePrompt(
 						generation,
 						requireUnfinishedWork,
 						resourceRunId,
@@ -12508,7 +12509,7 @@ export class AgentSession {
 								this.#logCompactionContinuationSkipped("auto_continue_prompt", "aborted_signal");
 								return;
 							}
-							if (revoked() || this.#promptGeneration !== scheduledGeneration) {
+							if ((await revoked()) || this.#promptGeneration !== scheduledGeneration) {
 								this.#logCompactionContinuationSkipped("auto_continue_prompt", "generation_changed");
 								return;
 							}
@@ -12523,7 +12524,7 @@ export class AgentSession {
 								recoverySnapshot.activeSkills,
 							);
 							const promptText = recoveryPrompt ?? autoContinuePrompt;
-							if (revoked() || signal.aborted || this.#promptGeneration !== scheduledGeneration) return;
+							if ((await revoked()) || signal.aborted || this.#promptGeneration !== scheduledGeneration) return;
 							await this.#promptWithMessage(
 								{
 									role: "developer",
@@ -18833,13 +18834,13 @@ export class AgentSession {
 		);
 	}
 
-	#goalContinuationHeld(): boolean {
+	async #goalContinuationHeld(): Promise<boolean> {
 		const goal = this.#goalModeState?.goal;
 		if (!goal) return this.#goalSessionHeld();
 		return this.#isGoalHeld(goal);
 	}
 
-	#isGoalHeld(goal: Goal): boolean {
+	async #isGoalHeld(goal: Goal): Promise<boolean> {
 		const sessionId = this.sessionManager.getSessionId();
 		const cwd = this.sessionManager.getCwd();
 		if (this.#committingGoalStops.has(sessionId) || this.#inlineGoalHeld(goal.id)) return true;
@@ -18900,10 +18901,10 @@ export class AgentSession {
 	}
 
 	/** Allow maintenance recovery for an independently admitted post-stop turn without reopening a held goal. */
-	#goalContinuationRecoveryHeld(): boolean {
+	async #goalContinuationRecoveryHeld(): Promise<boolean> {
 		if (this.#isIndependentPostStopTurnRetry()) {
 			const goal = this.#goalModeState?.goal;
-			return goal !== undefined && this.#isGoalHeld(goal);
+			return goal !== undefined && (await this.#isGoalHeld(goal));
 		}
 		return this.#goalContinuationHeld();
 	}
@@ -19651,7 +19652,7 @@ export class AgentSession {
 	}
 
 	async sendGoalModeContext(options?: { deliverAs?: "steer" | "followUp" | "nextTurn" }): Promise<void> {
-		const message = this.#buildGoalModeMessage();
+		const message = await this.#buildGoalModeMessage();
 		if (!message) return;
 		await this.sendCustomMessage(
 			{
@@ -19968,8 +19969,8 @@ export class AgentSession {
 		};
 	}
 
-	#buildGoalModeMessage(): CustomMessage | null {
-		const content = this.#goalRuntime.buildActivePrompt();
+	async #buildGoalModeMessage(): Promise<CustomMessage | null> {
+		const content = await this.#goalRuntime.buildActivePrompt();
 		if (!content) return null;
 		return {
 			role: "custom",
@@ -20004,13 +20005,13 @@ export class AgentSession {
 		return message;
 	}
 
-	#buildAutomaticGoalModeMessage(): CustomMessage | null {
+	async #buildAutomaticGoalModeMessage(): Promise<CustomMessage | null> {
 		const state = this.#goalModeState;
 		if (!state?.enabled || state.goal.status !== "active") {
 			this.#lastInjectedGoalContextSig = undefined;
 			return null;
 		}
-		const message = this.#buildGoalModeMessage();
+		const message = await this.#buildGoalModeMessage();
 		if (!message) {
 			this.#lastInjectedGoalContextSig = undefined;
 			return null;
@@ -21537,7 +21538,7 @@ export class AgentSession {
 				if (planModeMessage) {
 					messages.push(planModeMessage);
 				}
-				const goalModeMessage = this.#buildAutomaticGoalModeMessage();
+				const goalModeMessage = await this.#buildAutomaticGoalModeMessage();
 				if (goalModeMessage) {
 					messages.push(goalModeMessage);
 				}
@@ -24072,7 +24073,7 @@ export class AgentSession {
 		try {
 			const goalState = this.getGoalModeState();
 			const goal = goalState?.goal;
-			if (goal && !this.#goalContinuationHeld()) {
+			if (goal && !(await this.#goalContinuationHeld())) {
 				snapshot.goal = { objective: goal.objective, status: goal.status, enabled: goalState.enabled };
 			}
 		} catch (error) {
@@ -30775,7 +30776,7 @@ export class AgentSession {
 			if (promoted) {
 				// Retry on the promoted (larger) model without compacting
 				this.#scheduleAgentContinue({
-					shouldContinue: () => !this.#goalContinuationRecoveryHeld(),
+					shouldContinue: async () => !(await this.#goalContinuationRecoveryHeld()),
 					delayMs: 100,
 					generation,
 					suppressPredecessorAgentEnd: true,
@@ -31451,7 +31452,7 @@ export class AgentSession {
 		}
 		this.#lastGoalReminderAssistantTimestamp = assistantMessage.timestamp;
 
-		const continuationPrompt = this.#goalRuntime.buildContinuationPrompt();
+		const continuationPrompt = await this.#goalRuntime.buildContinuationPrompt();
 		if (!continuationPrompt) return false;
 		const reminder = [
 			"<system-reminder>",
@@ -32900,7 +32901,7 @@ export class AgentSession {
 					});
 					if (autoCompactionSignal.aborted) return { kind: "aborted", source: "signal" };
 					if (continueAfterMaintenance && reason !== "idle" && compactionSettings.autoContinue !== false) {
-						this.#scheduleAutoContinuePrompt(
+						await this.#scheduleAutoContinuePrompt(
 							generation,
 							true,
 							options?.resourceRunId,
@@ -33018,7 +33019,7 @@ export class AgentSession {
 						resourceRunId: options?.resourceRunId,
 					});
 				} else if (continueAfterMaintenance && reason !== "idle" && compactionSettings.autoContinue !== false) {
-					this.#scheduleAutoContinuePrompt(
+					await this.#scheduleAutoContinuePrompt(
 						generation,
 						true,
 						options?.resourceRunId,
@@ -33407,7 +33408,7 @@ export class AgentSession {
 					resourceRunId: options?.resourceRunId,
 				});
 			} else if (continueAfterMaintenance && reason !== "idle" && compactionSettings.autoContinue !== false) {
-				this.#scheduleAutoContinuePrompt(
+				await this.#scheduleAutoContinuePrompt(
 					generation,
 					true,
 					options?.resourceRunId,
@@ -36136,8 +36137,8 @@ export class AgentSession {
 		// the stop have their own lineage and may retry that turn's failed tail.
 		if (this.#isIndependentPostStopTurnRetry()) {
 			const goal = this.#goalModeState?.goal;
-			if (goal && this.#isGoalHeld(goal)) return false;
-		} else if (this.#goalSessionHeld() || this.#goalContinuationHeld()) return false;
+			if (goal && (await this.#isGoalHeld(goal))) return false;
+		} else if (this.#goalSessionHeld() || (await this.#goalContinuationHeld())) return false;
 
 		const messages = this.agent.state.messages;
 		let tailIndex = messages.length - 1;
