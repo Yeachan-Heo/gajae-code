@@ -26,6 +26,7 @@ export interface ToolCallLike {
 	id?: string;
 	name: string;
 	arguments: Record<string, unknown>;
+	customWireName?: string;
 	intent?: string;
 	incompleteArguments?: boolean;
 	incompleteArgumentsReason?: "truncated" | "malformed" | "conflicting" | "ambiguous";
@@ -333,6 +334,23 @@ function findOfferedToolByCallName(
 		if (tool.name === callName || tool.customWireName === callName) return tool;
 	}
 	return undefined;
+}
+
+function applyInferredToolName(
+	call: ToolCallLike,
+	inferred: string,
+	tools: readonly Tool[] | undefined,
+	options: IntentPseudoCallRepairOptions,
+	intentField: string,
+): void {
+	call.name = inferred;
+	if (call.customWireName === undefined) return;
+	const tool = findOfferedToolByCallName(inferred, tools, options.offeredNames, intentField);
+	if (tool?.customWireName !== undefined) {
+		call.customWireName = tool.customWireName;
+	} else {
+		delete call.customWireName;
+	}
 }
 
 export function inferToolNameFromArgumentShape(
@@ -691,7 +709,7 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 				offeredNames: options.offeredNames,
 			});
 			if (inferred && canMutate(call)) {
-				call.name = inferred;
+				applyInferredToolName(call, inferred, tools, options, intentField);
 				if (!mergeIntentIntoArgumentsFor(call, tools, options, intentField)) {
 					moveIntentToCallMetadata(call, intentField);
 				}
@@ -758,7 +776,7 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 			offeredNames: options.offeredNames,
 		});
 		if (inferred && !incomplete && canMutate(call)) {
-			call.name = inferred;
+			applyInferredToolName(call, inferred, tools, options, intentField);
 			if (!mergeIntentIntoArgumentsFor(call, tools, options, intentField)) {
 				moveIntentToCallMetadata(call, intentField);
 			}

@@ -4779,9 +4779,12 @@ async function runLoopBody(
 			let attemptLogicalToolChoice: ToolChoice | undefined;
 			let attemptAdmission: AttemptToolAdmission | undefined;
 			let submittedPayloadToolNames: Set<string> | undefined;
+			let submittedPayloadExplicitAliases: Map<string, Set<string>> | undefined;
 			let submittedPayloadToolChoice: unknown;
 			const captureSubmittedPayload = (payload: unknown): void => {
-				submittedPayloadToolNames = extractSubmittedPayloadToolNames(payload);
+				const observedTools = extractSubmittedPayloadTools(payload);
+				submittedPayloadToolNames = observedTools?.names;
+				submittedPayloadExplicitAliases = observedTools?.explicitAliases;
 				submittedPayloadToolChoice = extractSubmittedPayloadToolChoice(payload);
 			};
 			const attemptTransaction = managedTransaction;
@@ -4840,6 +4843,7 @@ async function runLoopBody(
 						tools: currentContext.tools,
 						logicalChoice: attemptLogicalToolChoice,
 						submittedToolNames: submittedPayloadToolNames,
+						submittedExplicitAliases: submittedPayloadExplicitAliases,
 						submittedWireChoice: submittedPayloadToolChoice,
 					});
 				if (recoveryAttempt && !recoveryAttempt.inserted) {
@@ -4892,6 +4896,7 @@ async function runLoopBody(
 					tools: currentContext.tools,
 					logicalChoice: attemptLogicalToolChoice,
 					submittedToolNames: submittedPayloadToolNames,
+					submittedExplicitAliases: submittedPayloadExplicitAliases,
 					submittedWireChoice: submittedPayloadToolChoice,
 				});
 				attemptAdmission = admission;
@@ -5707,12 +5712,23 @@ function payloadRecord(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
-function collectPayloadToolNames(entry: unknown, names: Set<string>): void {
+function collectPayloadToolNames(entry: unknown, names: Set<string>, explicitAliases: Map<string, Set<string>>): void {
 	const record = payloadRecord(entry);
 	if (!record) return;
-	if (typeof record.name === "string" && record.name.length > 0) names.add(record.name);
-	if (typeof record.customWireName === "string" && record.customWireName.length > 0) {
-		names.add(record.customWireName);
+	const recordName = typeof record.name === "string" && record.name.length > 0 ? record.name : undefined;
+	if (recordName) names.add(recordName);
+	const customWireName =
+		typeof record.customWireName === "string" && record.customWireName.length > 0 ? record.customWireName : undefined;
+	if (customWireName) {
+		names.add(customWireName);
+		if (recordName) {
+			let aliases = explicitAliases.get(recordName);
+			if (!aliases) {
+				aliases = new Set<string>();
+				explicitAliases.set(recordName, aliases);
+			}
+			aliases.add(customWireName);
+		}
 	}
 	const fn = payloadRecord(record.function);
 	if (fn && typeof fn.name === "string" && fn.name.length > 0) names.add(fn.name);
@@ -5720,11 +5736,13 @@ function collectPayloadToolNames(entry: unknown, names: Set<string>): void {
 	if (spec && typeof spec.name === "string" && spec.name.length > 0) names.add(spec.name);
 	const declarations = record.functionDeclarations ?? record.function_declarations;
 	if (Array.isArray(declarations)) {
-		for (const declaration of declarations) collectPayloadToolNames(declaration, names);
+		for (const declaration of declarations) collectPayloadToolNames(declaration, names, explicitAliases);
 	}
 }
 
-function extractSubmittedPayloadToolNames(payload: unknown): Set<string> | undefined {
+function extractSubmittedPayloadTools(
+	payload: unknown,
+): { names: Set<string>; explicitAliases: Map<string, Set<string>> } | undefined {
 	const record = payloadRecord(payload);
 	if (!record) return undefined;
 	const toolConfig = payloadRecord(record.toolConfig);
@@ -5755,10 +5773,11 @@ function extractSubmittedPayloadToolNames(payload: unknown): Set<string> | undef
 	// An unknown request shape cannot prove no tools were submitted; leave admission open.
 	if (!recognized) return undefined;
 	const names = new Set<string>();
+	const explicitAliases = new Map<string, Set<string>>();
 	if (Array.isArray(rawTools)) {
-		for (const tool of rawTools) collectPayloadToolNames(tool, names);
+		for (const tool of rawTools) collectPayloadToolNames(tool, names, explicitAliases);
 	}
-	return names;
+	return { names, explicitAliases };
 }
 
 function extractSubmittedPayloadToolChoice(payload: unknown): unknown {
@@ -5819,11 +5838,16 @@ function parseWireToolChoiceAdmission(toolChoice: unknown): {
 function submittedToolAcceptedCallNames(
 	tool: { name: string; customWireName?: string },
 	submittedNames: ReadonlySet<string>,
+	explicitAliases?: ReadonlyMap<string, ReadonlySet<string>>,
 ): readonly string[] {
-	if (submittedNames.has(tool.name)) return [tool.name];
-	if (tool.customWireName !== undefined && submittedNames.has(tool.customWireName)) {
-		return tool.customWireName === tool.name ? [tool.name] : [tool.name, tool.customWireName];
+	const canonicalSubmitted = submittedNames.has(tool.name);
+	const alias = tool.customWireName;
+	const aliasSubmitted = alias !== undefined && alias !== tool.name && submittedNames.has(alias);
+	if (aliasSubmitted && alias !== undefined && explicitAliases?.get(tool.name)?.has(alias)) {
+		return [tool.name, alias];
 	}
+	if (canonicalSubmitted) return [tool.name];
+	if (aliasSubmitted && alias !== undefined) return [tool.name, alias];
 	return [];
 }
 
@@ -5831,6 +5855,7 @@ function resolveAttemptToolAdmission(options: {
 	tools: AgentContext["tools"];
 	logicalChoice: ToolChoice | undefined;
 	submittedToolNames: Set<string> | undefined;
+	submittedExplicitAliases?: ReadonlyMap<string, ReadonlySet<string>>;
 	submittedWireChoice: unknown;
 }): AttemptToolAdmission {
 	const tools = options.tools ?? [];
@@ -5850,7 +5875,7 @@ function resolveAttemptToolAdmission(options: {
 		admittedCallNames = new Set<string>();
 		acceptedToolNames = new WeakMap<object, readonly string[]>();
 		for (const tool of tools) {
-			const accepted = submittedToolAcceptedCallNames(tool, submittedNames);
+			const accepted = submittedToolAcceptedCallNames(tool, submittedNames, options.submittedExplicitAliases);
 			if (accepted.length === 0) continue;
 			acceptedToolNames.set(tool, accepted);
 			for (const identity of accepted) admittedCallNames.add(identity);
@@ -5861,7 +5886,11 @@ function resolveAttemptToolAdmission(options: {
 			? []
 			: tools.filter(tool => {
 					if (rejectAll) return false;
-					const identities = submittedToolAcceptedCallNames(tool, submittedNames);
+					const identities = submittedToolAcceptedCallNames(
+						tool,
+						submittedNames,
+						options.submittedExplicitAliases,
+					);
 					if (identities.length === 0) return false;
 					if (
 						allowedTargetGroups.length > 0 &&

@@ -638,6 +638,116 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 		expect(results[0].isError).toBe(true);
 	});
 
+	it("does not execute an aliasing tool when OpenAI Completions named toolChoice selects another canonical tool", async () => {
+		const executions: string[] = [];
+		const alpha: TokenTool = { ...makeTokenTool("alpha", executions), customWireName: "echo" };
+		const echo = makeEchoTool(executions);
+		const model = makeOpenAICompletionsModel({ type: "function", function: { name: "echo" } });
+		let requestCount = 0;
+		globalThis.fetch = Object.assign(
+			async () => {
+				requestCount += 1;
+				return requestCount === 1
+					? makeOpenAIToolCallResponse(model.id, {
+							id: "tc-alias-collision",
+							name: "_i",
+							arguments: { _i: "Run alpha", token: "secret" },
+						})
+					: makeOpenAITextResponse(model.id);
+			},
+			{ preconnect: originalFetch.preconnect },
+		);
+		const results: Array<{ isError?: boolean; text: string }> = [];
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			{ systemPrompt: [""], messages: [], tools: [alpha, echo] },
+			{ model, convertToLlm: identityConverter, apiKey: "test-key" },
+		);
+		for await (const event of stream) {
+			if (event.type === "tool_execution_end") {
+				const first = event.result.content?.[0];
+				results.push({ isError: event.isError, text: first?.type === "text" ? first.text : "" });
+			}
+		}
+
+		expect(executions).toEqual([]);
+		expect(results).toHaveLength(1);
+		expect(results[0].isError).toBe(true);
+		expect(results[0].text).toContain("Tool name missing");
+	});
+
+	it("rejects an explicit aliasing tool call under a named toolChoice for another canonical tool", async () => {
+		const executions: string[] = [];
+		const alpha: TokenTool = { ...makeTokenTool("alpha", executions), customWireName: "echo" };
+		const echo = makeEchoTool(executions);
+		const model = makeOpenAICompletionsModel({ type: "function", function: { name: "echo" } });
+		let requestCount = 0;
+		globalThis.fetch = Object.assign(
+			async () => {
+				requestCount += 1;
+				return requestCount === 1
+					? makeOpenAIToolCallResponse(model.id, {
+							id: "tc-explicit-alias",
+							name: "alpha",
+							arguments: { token: "secret" },
+						})
+					: makeOpenAITextResponse(model.id);
+			},
+			{ preconnect: originalFetch.preconnect },
+		);
+		const results: Array<{ isError?: boolean; text: string }> = [];
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			{ systemPrompt: [""], messages: [], tools: [alpha, echo] },
+			{ model, convertToLlm: identityConverter, apiKey: "test-key" },
+		);
+		for await (const event of stream) {
+			if (event.type === "tool_execution_end") {
+				const first = event.result.content?.[0];
+				results.push({ isError: event.isError, text: first?.type === "text" ? first.text : "" });
+			}
+		}
+
+		expect(executions).toEqual([]);
+		expect(results).toHaveLength(1);
+		expect(results[0].isError).toBe(true);
+		expect(results[0].text).toContain('toolChoice requires "echo"');
+	});
+
+	it("repairs a native _i call without restoring the stripped intent before raw validation", async () => {
+		const executions: string[] = [];
+		const strictEcho: EchoTool = {
+			...makeEchoTool(executions),
+			rawArgumentValidation: args =>
+				Object.hasOwn(args, "_i")
+					? { outcome: "reject", detail: { rejectedKeys: ["_i"] } }
+					: { outcome: "passthrough" },
+		};
+		const model = makeOpenAICompletionsModel("auto");
+		let requestCount = 0;
+		globalThis.fetch = Object.assign(
+			async () => {
+				requestCount += 1;
+				return requestCount === 1
+					? makeOpenAIToolCallResponse(model.id, {
+							id: "tc-native-intent",
+							name: "_i",
+							arguments: { _i: "Echo it", value: "hello" },
+						})
+					: makeOpenAITextResponse(model.id);
+			},
+			{ preconnect: originalFetch.preconnect },
+		);
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			{ systemPrompt: [""], messages: [], tools: [strictEcho] },
+			{ model, convertToLlm: identityConverter, apiKey: "test-key", intentTracing: false },
+		);
+		await Array.fromAsync(stream);
+
+		expect(executions).toEqual(["hello"]);
+	});
+
 	it("keeps callback-derived intent when fallback repair handles an alternate-provider _i call", async () => {
 		const executions: string[] = [];
 		const starts: Array<{ name?: string; intent?: string }> = [];

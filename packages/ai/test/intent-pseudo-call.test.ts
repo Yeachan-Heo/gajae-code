@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "../src/providers/openai-completions";
+import { convertTools } from "../src/providers/openai-responses";
 import type { AssistantMessage, AssistantMessageEvent, Model, Tool, ToolCall, ToolChoice } from "../src/types";
+import { sanitizeOpenAIResponsesHistoryItemsForReplay } from "../src/utils";
 import {
 	inferToolNameFromArgumentShape,
 	repairAssistantMessageIntentPseudoToolCalls,
@@ -952,6 +954,184 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 
 		expect(calls(result)).toHaveLength(1);
 		expect(calls(result)[0].name).toBe("");
+	});
+
+	it("does not infer an aliasing tool whose customWireName matches the named choice", async () => {
+		const collisionTools: Tool[] = [
+			{
+				name: "alpha",
+				description: "Alpha",
+				customWireName: "echo",
+				parameters: {
+					type: "object",
+					properties: { token: { type: "string" } },
+					required: ["token"],
+					additionalProperties: false,
+				},
+			},
+			{
+				name: "echo",
+				description: "Echo",
+				parameters: {
+					type: "object",
+					properties: { value: { type: "string" } },
+					required: ["value"],
+					additionalProperties: false,
+				},
+			},
+		];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_alias_collision",
+							function: { name: "_i", arguments: '{"_i":"Run alpha","token":"x"}' },
+						},
+					],
+				},
+			],
+			{
+				tools: collisionTools,
+				toolChoice: { type: "function", function: { name: "echo" } },
+			},
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("");
+	});
+
+	it("does not restore a removed _i argument when finalizing a repaired native _i call", async () => {
+		const strictTools: Tool[] = [
+			{
+				name: "job",
+				description: "Manage background jobs",
+				parameters: {
+					type: "object",
+					properties: {
+						action: { type: "string", enum: ["poll", "wait"] },
+						id: { type: "string" },
+					},
+					required: ["action", "id"],
+					additionalProperties: false,
+				},
+			},
+		];
+		const events: AssistantMessageEvent[] = [];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_native_intent",
+							function: {
+								name: "_i",
+								arguments: '{"_i":"Poll job","action":"poll","id":"bg_58"}',
+							},
+						},
+					],
+				},
+			],
+			{ tools: strictTools },
+			undefined,
+			event => events.push(event),
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].name).toBe("job");
+		expect(calls(result)[0].arguments).toEqual({ action: "poll", id: "bg_58" });
+		const end = events.find(event => event.type === "toolcall_end");
+		expect(end?.type === "toolcall_end" && end.toolCall.arguments).toEqual({ action: "poll", id: "bg_58" });
+	});
+
+	it("synchronizes a repaired Responses custom call to the inferred tool wire alias for replay", () => {
+		const editTool: Tool = {
+			name: "edit",
+			description: "Edit a file",
+			customWireName: "apply_patch",
+			customFormat: { syntax: "lark", definition: 'start: "*** Begin Patch"' },
+			parameters: {
+				type: "object",
+				properties: { input: { type: "string" } },
+				required: ["input"],
+				additionalProperties: false,
+			},
+		};
+		const message = {
+			role: "assistant",
+			content: [
+				{
+					type: "toolCall",
+					id: "call_custom|ctc_custom",
+					name: "_i",
+					customWireName: "_i",
+					arguments: { _i: "Apply patch", input: "*** Begin Patch" },
+				},
+			],
+			api: "openai-responses",
+			provider: "openai",
+			model: "gpt-5",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 0,
+			providerPayload: {
+				type: "openaiResponsesHistory",
+				provider: "openai",
+				dt: true,
+				items: [
+					{
+						type: "custom_tool_call",
+						id: "ctc_custom",
+						call_id: "call_custom",
+						name: "_i",
+						input: "*** Begin Patch",
+					},
+				],
+			},
+		} as unknown as AssistantMessage;
+
+		const stats = repairAssistantMessageIntentPseudoToolCalls(message, [editTool], { intentTracing: false });
+		expect(stats.inferred).toBe(1);
+		expect(message.content[0]).toMatchObject({
+			type: "toolCall",
+			name: "edit",
+			customWireName: "apply_patch",
+			arguments: { input: "*** Begin Patch" },
+		});
+		const items = message.providerPayload?.items as Array<Record<string, unknown>>;
+		expect(items[0]).toMatchObject({ type: "custom_tool_call", name: "apply_patch", input: "*** Begin Patch" });
+		const responsesModel: Model<"openai-responses"> = {
+			id: "gpt-5",
+			name: "GPT-5",
+			api: "openai-responses",
+			provider: "openai",
+			baseUrl: "https://example.com/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 400000,
+			maxTokens: 128000,
+			applyPatchToolType: "freeform",
+		};
+		const declaredTools = convertTools([editTool], false, responsesModel) as unknown as Array<
+			Record<string, unknown>
+		>;
+		expect(declaredTools[0]).toMatchObject({ type: "custom", name: "apply_patch" });
+		const replayItems = sanitizeOpenAIResponsesHistoryItemsForReplay(items);
+		expect(replayItems[0]).toMatchObject({
+			type: "custom_tool_call",
+			name: "apply_patch",
+			input: "*** Begin Patch",
+		});
 	});
 
 	it("does not infer a tool under toolChoice none", async () => {
