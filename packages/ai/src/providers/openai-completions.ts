@@ -1568,10 +1568,18 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 									const toolId =
 										typeof toolCall.id === "string" && toolCall.id.length > 0 ? toolCall.id : undefined;
 									let block: StreamingToolBlock | undefined;
+									let resumedFinalizedBlock: StreamingToolBlock | undefined;
+									const selectBlock = (candidate: StreamingToolBlock): void => {
+										// Once finalized, a block's raw accumulator is gone and its terminal
+										// call was already published. A later delta must not append to that
+										// deleted property or mutate the published call.
+										if (Object.hasOwn(candidate, "partialArgs")) block = candidate;
+										else resumedFinalizedBlock = candidate;
+									};
 									if (toolIndex !== undefined) {
 										const indexed = toolBlocksByIndex.get(toolIndex);
 										// A provider that reuses an index for a different id has started a new call.
-										if (indexed && !(toolId && indexed.id && indexed.id !== toolId)) block = indexed;
+										if (indexed && !(toolId && indexed.id && indexed.id !== toolId)) selectBlock(indexed);
 									}
 									const idIndices = toolId ? toolBlockIndicesById.get(toolId) : undefined;
 									const idIndexConflict =
@@ -1584,19 +1592,26 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 										for (const implicated of toolBlocksByIdAll.get(toolId) ?? [])
 											markToolBlockAmbiguous(implicated);
 									}
-									if (!block && toolId && !idIndexConflict) {
+									if (!block && !resumedFinalizedBlock && toolId && !idIndexConflict) {
 										const idBlock = toolBlocksById.get(toolId);
 										const idBlockIndex = idBlock ? toolBlockIndices.get(idBlock) : undefined;
 										if (
 											idBlock &&
 											(idBlockIndex === undefined || toolIndex === undefined || idBlockIndex === toolIndex)
 										) {
-											block = idBlock;
+											selectBlock(idBlock);
 										}
 									}
-									if (!block && toolIndex === undefined && !toolId) {
-										if (currentBlock?.type === "toolCall") block = currentBlock;
-										else if (lastToolBlock && "partialArgs" in lastToolBlock) block = lastToolBlock;
+									if (!block && !resumedFinalizedBlock && toolIndex === undefined && !toolId) {
+										if (currentBlock?.type === "toolCall") selectBlock(currentBlock);
+										else if (lastToolBlock && Object.hasOwn(lastToolBlock, "partialArgs")) block = lastToolBlock;
+									}
+									if (resumedFinalizedBlock) {
+										resumedFinalizedBlock.incompleteArguments = true;
+										if (!resumedFinalizedBlock.incompleteArgumentsReason) {
+											resumedFinalizedBlock.incompleteArgumentsReason = "malformed";
+										}
+										continue;
 									}
 									let created = false;
 									if (!block) {

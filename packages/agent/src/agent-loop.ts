@@ -5937,9 +5937,16 @@ function resolveAttemptToolAdmission(options: {
 					return true;
 				});
 	const repairOfferedNames = new Set<string>();
-	for (const tool of repairTools) {
-		for (const identity of acceptedToolNames?.get(tool) ?? toolCallNames(tool)) {
-			repairOfferedNames.add(identity);
+	if (submittedNames === undefined) {
+		// An opaque custom stream may never report its submitted tools. Preserve
+		// active tool identities so a real tool named `_i` is not classified as a
+		// pseudo-call, while keeping `repairTools` empty to disable inference.
+		for (const identity of offeredToolIdentityNames(tools)) repairOfferedNames.add(identity);
+	} else {
+		for (const tool of repairTools) {
+			for (const identity of acceptedToolNames?.get(tool) ?? toolCallNames(tool)) {
+				repairOfferedNames.add(identity);
+			}
 		}
 	}
 	return {

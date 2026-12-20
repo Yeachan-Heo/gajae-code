@@ -1421,6 +1421,31 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 		expect(executions).toEqual(["hello"]);
 	});
 
+	it("preserves a configured _i tool call when a custom stream never reports submitted payload tools", async () => {
+		const executions: string[] = [];
+		const underscoreTool = makeLabelledEchoTool("_i", executions);
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "tc-opaque", name: "_i", arguments: { value: "hello" } }] },
+				{ content: ["done"] },
+			],
+		});
+		const opaqueStreamFn: StreamFn = (providerModel, providerContext, options) => {
+			const { onPayloadObserved: _ignored, ...opaqueOptions } = options ?? {};
+			return mock.stream(providerModel, providerContext, opaqueOptions);
+		};
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			{ systemPrompt: [""], messages: [], tools: [underscoreTool] },
+			{ model: mock, convertToLlm: identityConverter },
+			undefined,
+			opaqueStreamFn,
+		);
+		await Array.fromAsync(stream);
+
+		expect(executions).toEqual(["_i"]);
+	});
+
 	it("dispatches a legitimately offered tool literally named _i", async () => {
 		const executions: string[] = [];
 		const underscoreTool = makeLabelledEchoTool("_i", executions);

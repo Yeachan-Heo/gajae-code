@@ -1806,6 +1806,34 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 		expect(calls(result)[0].arguments).toEqual({ _i: "Build it", value: "x" });
 	});
 
+	it("marks a finalized tool call incomplete instead of appending to its deleted argument buffer", async () => {
+		const events: AssistantMessageEvent[] = [];
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_resume",
+							function: { name: "job", arguments: '{"action":"poll",' },
+						},
+					],
+				},
+				{ content: "interleaved" },
+				{ tool_calls: [{ index: 0, function: { arguments: '"id":"bg_1"}' } }] },
+			],
+			{},
+			undefined,
+			event => events.push(event),
+		);
+
+		expect(calls(result)).toHaveLength(1);
+		expect(calls(result)[0].incompleteArguments).toBe(true);
+		expect(calls(result)[0].incompleteArgumentsReason).toBe("malformed");
+		const toolEvents = events.filter(event => event.type.startsWith("toolcall_")).map(event => event.type);
+		expect(toolEvents).toEqual(["toolcall_start", "toolcall_delta", "toolcall_end"]);
+	});
+
 	it("preserves a legitimately offered tool literally named _i", async () => {
 		const intentNamedTools: Tool[] = [
 			{
