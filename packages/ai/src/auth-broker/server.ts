@@ -12,7 +12,12 @@
 import * as crypto from "node:crypto";
 import { logger } from "@gajae-code/utils";
 import { isNoAuthBrowserOriginRequest, timingSafeEqual } from "../auth-gateway/http";
-import type { AuthCredential, AuthCredentialSnapshotEntry, AuthStorage } from "../auth-storage";
+import {
+	type AuthCredential,
+	type AuthCredentialSnapshotEntry,
+	type AuthStorage,
+	bindCredentialToOrigin,
+} from "../auth-storage";
 import type { Provider } from "../types";
 import { assertAuthenticatedOrLoopback, hostHeaderMatchesBind, parseBind } from "../utils/parse-bind";
 import { AUTH_BROKER_EPOCH_HEADER } from "./client";
@@ -641,6 +646,12 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 			});
 	refresher?.start();
 	const generationGate = new GenerationGate(opts.storage);
+	const pinnedOrigins = new Map<string, string>();
+	const pinCredentialOrigin = (provider: string, credential: AuthCredential): AuthCredential => {
+		if (credential.origin !== undefined) return credential;
+		const origin = pinnedOrigins.get(provider);
+		return origin === undefined ? credential : ({ ...credential, origin } as AuthCredential);
+	};
 	const ORIGIN_GUARD_TTL_MS = 30_000;
 	const originGuards = new Map<string, { token: string; expiresAt: number }>();
 	const activeOriginGuard = (provider: string): { token: string; expiresAt: number } | undefined => {
@@ -812,7 +823,10 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const rejected = rejectLocalInferenceBrokerWrite(provider, [credential]);
 					if (rejected) return rejected;
 					try {
-						const result = await opts.storage.importCredentialIfAbsent(provider, credential);
+						const result = await opts.storage.importCredentialIfAbsent(
+							provider,
+							pinCredentialOrigin(provider, credential),
+						);
 						logger.info("auth-broker credential import-if-absent", {
 							provider,
 							type: credential.type,
@@ -844,7 +858,10 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					try {
 						// Checked and inserted in the broker store's transaction: a row another client
 						// committed first makes this skipped-existing, never an update of that row.
-						const result = await opts.storage.importCredentialIfProviderEmpty(provider, credential);
+						const result = await opts.storage.importCredentialIfProviderEmpty(
+							provider,
+							pinCredentialOrigin(provider, credential),
+						);
 						logger.info("auth-broker credential import-if-provider-empty", {
 							provider,
 							type: credential.type,
@@ -935,6 +952,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						const bound = await opts.storage.bindUnboundCredentialsToOrigin(provider, baseUrl, {
 							excludeBrokerRestrictedLocalInference: true,
 						});
+						pinnedOrigins.set(provider, bindCredentialToOrigin({ type: "api_key", key: "" }, baseUrl).origin);
 						logger.info("auth-broker credential origins bound", {
 							provider,
 							bound,
@@ -962,7 +980,10 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					if (rejected) return rejected;
 					try {
 						// AuthStorage.set replaces all provider rows in one SQLite transaction.
-						await opts.storage.set(provider, credentials);
+						await opts.storage.set(
+							provider,
+							credentials.map(credential => pinCredentialOrigin(provider, credential)),
+						);
 						return json(200, { ok: true });
 					} catch {
 						logger.warn("auth-broker credential replacement failed", { provider, peer });
@@ -978,7 +999,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const rejected = rejectLocalInferenceBrokerWrite(provider, [credential]);
 					if (rejected) return rejected;
 					try {
-						const entries = opts.storage.upsertCredential(provider, credential);
+						const entries = opts.storage.upsertCredential(provider, pinCredentialOrigin(provider, credential));
 						const identity =
 							credential.type === "oauth"
 								? (credential.email ?? credential.accountId ?? credential.projectId ?? "(no identity)")

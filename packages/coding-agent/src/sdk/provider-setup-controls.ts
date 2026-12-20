@@ -981,6 +981,7 @@ export class ProviderSetupControls {
 		this.#assertCurrent();
 		let refuseMove: (() => void) | undefined;
 		let recheckKeyless: (() => void) | undefined;
+		let verifyCredentialBinding: (() => void) | undefined;
 		let originTransition: CredentialOriginTransition | undefined;
 		let originPin: { provider: string; baseUrl: string } | undefined;
 		let needsKey = false;
@@ -1035,8 +1036,18 @@ export class ProviderSetupControls {
 						const transition = await auth.beginCredentialOriginTransition(provider, priorEndpoint);
 						originTransition = transition;
 						await transition.verify();
+						await auth.reloadFresh();
 						originPin = { provider, baseUrl: priorEndpoint };
-						if (transition.bound > 0 && spec.keyless) {
+						verifyCredentialBinding = () => {
+							if (auth.hasUnboundCredentials(provider))
+								throw new ProviderSetupError(
+									"busy",
+									"This provider's credentials changed while saving. Try again.",
+								);
+						};
+						verifyCredentialBinding();
+						const bound = transition.bound;
+						if (bound > 0 && spec.keyless) {
 							credentialRows = auth.listCredentialRemovalTargets(storageProvider);
 						}
 					}
@@ -1099,6 +1110,7 @@ export class ProviderSetupControls {
 					() => {
 						refuseMove?.();
 						recheckKeyless?.();
+						verifyCredentialBinding?.();
 					},
 					commit,
 					() => originPin,

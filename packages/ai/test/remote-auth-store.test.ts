@@ -677,7 +677,7 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		await peerClient.uploadCredential(provider, { type: "api_key", key: "peer-after" });
 		expect(serverStore!.listAuthCredentials(provider).map(row => row.credential)).toEqual([
 			{ type: "api_key", key: "legacy-unbound", origin: oldOrigin },
-			{ type: "api_key", key: "peer-after" },
+			{ type: "api_key", key: "peer-after", origin: oldOrigin },
 		]);
 		clientStorage.close();
 		remoteStore.close();
