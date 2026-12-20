@@ -9,6 +9,7 @@ import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { modeStatePath } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
 import { readVisibleSkillActiveState } from "@gajae-code/coding-agent/hooks/skill-state";
+import { InputController } from "@gajae-code/coding-agent/modes/controllers/input-controller";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { FallbackChainController } from "@gajae-code/coding-agent/session/fallback-chain-controller";
@@ -1289,3 +1290,113 @@ for (const externalSignal of [true, false]) {
 		},
 	);
 }
+
+function createTuiSkillController(live: AgentSession) {
+	let editorText = "";
+	const editor = {
+		getText: () => editorText,
+		setText: (text: string) => {
+			editorText = text;
+		},
+		addToHistory: vi.fn(),
+	};
+	const skill = {
+		name: "fixture-skill",
+		description: "Fixture skill",
+		filePath: "/tmp/fixture-skill/SKILL.md",
+		baseDir: "/tmp/fixture-skill",
+		source: "test",
+		content: "Fixture skill body",
+	};
+	const ctx = {
+		editor,
+		ui: { requestRender: vi.fn() },
+		skillCommands: new Map([
+			["skill:fixture-skill", skill],
+			["fixture-skill", skill],
+		]),
+		session: live,
+		sessionManager: live.sessionManager,
+		settings: { get: () => undefined },
+		pendingImages: [],
+		isBashMode: false,
+		isPythonMode: false,
+		locallySubmittedUserSignatures: new Set<string>(),
+		hasActiveBtw: () => false,
+		updatePendingMessagesDisplay: vi.fn(),
+		showError: vi.fn(),
+		showStatus: vi.fn(),
+		showWarning: vi.fn(),
+	};
+	const controller = new InputController(ctx as never);
+	return { controller, editor };
+}
+
+test.serial("TUI-listed skill command in plan mode gets the ask/resolve check", async () => {
+	tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-tui-skill-plan-mode-"));
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+	authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
+	authStorage.setRuntimeApiKey("anthropic", "test-key");
+	const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+	const askTool = makeTool("ask");
+	const resolveTool = makeTool("resolve");
+	const mock = createMockModel({
+		responses: [{ content: ["skill complete"] }, { content: ["plan reminder complete"] }],
+	});
+	const agent = new Agent({
+		getApiKey: () => "test-key",
+		initialState: { model, systemPrompt: ["Test"], tools: [askTool, resolveTool], messages: [] },
+		streamFn: mock.stream,
+	});
+	session = new AgentSession({
+		agent,
+		sessionManager: createLifecycleIndependentSessionManager(),
+		settings: Settings.isolated({ "compaction.enabled": false }),
+		modelRegistry,
+		toolRegistry: new Map([
+			[askTool.name, askTool],
+			[resolveTool.name, resolveTool],
+		]),
+		skills: [
+			{
+				name: "fixture-skill",
+				description: "Fixture skill",
+				filePath: "/tmp/fixture-skill/SKILL.md",
+				baseDir: "/tmp/fixture-skill",
+				source: "test",
+				content: "Fixture skill body",
+			},
+		],
+	});
+	session.setPlanModeState({ enabled: true, planFilePath: path.join(tempDir, "plan.md") });
+	const { controller, editor } = createTuiSkillController(session);
+	const invokeSkill = vi.spyOn(session, "invokeSkill");
+	const prompt = vi.spyOn(session, "prompt");
+	editor.setText("/skill:fixture-skill next");
+
+	await controller.handleFollowUp();
+
+	expect(invokeSkill).not.toHaveBeenCalled();
+	expect(prompt).toHaveBeenCalledTimes(1);
+	expect(prompt.mock.calls[0]?.[0]).toContain("ask");
+	expect(prompt.mock.calls[0]?.[1]).toMatchObject({ synthetic: true, toolChoice: "required" });
+	expect(mock.calls).toHaveLength(2);
+});
+
+test.serial("queued TUI-listed skill behind an active plan-mode turn is not judged by the predecessor", async () => {
+	const active = await startActiveTurnWithFixtureSkill({ planMode: true });
+	try {
+		const { controller, editor } = createTuiSkillController(active.session);
+		const prompt = vi.spyOn(active.session, "prompt");
+		editor.setText("/skill:fixture-skill queued");
+
+		await controller.handleFollowUp();
+
+		expect(prompt).not.toHaveBeenCalled();
+		expect(active.session.agent.snapshotFollowUp()).toHaveLength(1);
+	} finally {
+		active.release();
+		await active.activePrompt;
+		await active.session.waitForIdle();
+	}
+});
