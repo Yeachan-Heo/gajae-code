@@ -1,6 +1,6 @@
 ### Added
 
-- Added an opt-in `xindu` provider preset (alias: `xindu-xyz`) via `gjc setup provider --preset xindu` or `/provider add --preset xindu`, referencing `XINDU_API_KEY` and discovering chat models live from `https://xindu.xyz/v1/models`. Claude-prefixed rows stay on Chat Completions unless the row advertises only Anthropic Messages endpoints, in which case it routes to `anthropic-messages`.
+- Added an opt-in `xindu` provider preset (alias: `xindu-xyz`) via `gjc setup provider --preset xindu` or `/provider add --preset xindu`, referencing `XINDU_API_KEY` and discovering chat models live from `https://xindu.xyz/v1/models`. Claude-prefixed rows stay on Chat Completions unless the row advertises Anthropic Messages and no Chat Completions endpoint (such as `["anthropic"]` or `["openai-responses", "anthropic"]`), in which case it routes to `anthropic-messages`.
 
 ### Fixed
 

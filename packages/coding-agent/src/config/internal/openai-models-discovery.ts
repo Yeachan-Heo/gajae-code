@@ -13,11 +13,6 @@ const OPENAI_CHAT_ENDPOINT_TYPES: ReadonlySet<string> = new Set([
 /** Rows that advertise only these endpoints are served by `/responses`, not `/chat/completions`. */
 const OPENAI_RESPONSES_ENDPOINT_TYPES: ReadonlySet<string> = new Set(["openai-response", "openai-responses"]);
 
-const OPENAI_COMPATIBLE_ENDPOINT_TYPES: ReadonlySet<string> = new Set([
-	...OPENAI_CHAT_ENDPOINT_TYPES,
-	...OPENAI_RESPONSES_ENDPOINT_TYPES,
-]);
-
 const ANTHROPIC_COMPATIBLE_ENDPOINT_TYPES: ReadonlySet<string> = new Set(["anthropic", "anthropic-messages"]);
 
 const CHAT_COMPATIBLE_ENDPOINT_TYPES: ReadonlySet<string> = new Set([
@@ -70,15 +65,19 @@ function advertisedEndpointTypes(item: { supported_endpoint_types?: unknown }): 
 }
 
 /**
- * True when a catalog row advertises only Anthropic chat endpoints and no
- * OpenAI-compatible chat endpoint, so routing it through OpenAI Completions
- * would contradict the advertised capability list.
+ * True when a catalog row advertises Anthropic chat endpoints but no OpenAI
+ * **chat** endpoint, so routing it through OpenAI Completions would post to
+ * `/chat/completions`, an endpoint the row does not advertise.
+ *
+ * A row advertising `openai-responses` alongside `anthropic` qualifies: the
+ * Responses adapter is not the configured route for a completions-prefix
+ * override, and Anthropic Messages is the advertised chat transport.
  */
 export function advertisedEndpointTypesRequireAnthropic(item: { supported_endpoint_types?: unknown }): boolean {
 	const types = advertisedEndpointTypes(item);
 	if (types === undefined || types.length === 0) return false;
 	return (
-		!types.some(entry => OPENAI_COMPATIBLE_ENDPOINT_TYPES.has(entry)) &&
+		!types.some(entry => OPENAI_CHAT_ENDPOINT_TYPES.has(entry)) &&
 		types.some(entry => ANTHROPIC_COMPATIBLE_ENDPOINT_TYPES.has(entry))
 	);
 }

@@ -1509,6 +1509,12 @@ describe("provider onboarding setup core", () => {
 				owned_by: "anthropic",
 				supported_endpoint_types: ["anthropic"],
 			},
+			{
+				id: "claude-opus-4-7",
+				object: "model",
+				owned_by: "anthropic",
+				supported_endpoint_types: ["openai-responses", "anthropic"],
+			},
 			{ id: "deepseek-v3.2", object: "model", owned_by: "deepseek", supported_endpoint_types: [] },
 			{ id: "qwen3-coder", object: "model", owned_by: "alibaba" },
 			{ id: "sora-2", object: "model", owned_by: "openai", supported_endpoint_types: ["openai-video"] },
@@ -1554,6 +1560,7 @@ describe("provider onboarding setup core", () => {
 			expect(discoveredIds()).toEqual([
 				"anthropic/claude-opus-4-6",
 				"claude-haiku-4-5",
+				"claude-opus-4-7",
 				"claude-sonnet-4-6",
 				"deepseek-v3.2",
 				"gpt-5.4",
@@ -1569,6 +1576,10 @@ describe("provider onboarding setup core", () => {
 			});
 			expect(claudeNamespaced?.api).toBe("openai-completions");
 			expect(registry.find(providerId, "claude-haiku-4-5")?.api).toBe("anthropic-messages");
+			// A Claude row advertising Responses and Anthropic but not Chat Completions
+			// must not keep the completions-prefix route: the OpenAI Completions adapter
+			// posts to `/chat/completions`, which the row does not advertise.
+			expect(registry.find(providerId, "claude-opus-4-7")?.api).toBe("anthropic-messages");
 			expect(registry.find(providerId, "sora-2")).toBeUndefined();
 			expect(registry.find(providerId, "mj-v6.1")).toBeUndefined();
 			expect(registry.find(providerId, "text-embedding-3-large")).toBeUndefined();
