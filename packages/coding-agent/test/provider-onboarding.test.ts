@@ -2611,22 +2611,25 @@ describe("provider onboarding precommit cancellation", () => {
 		}
 	});
 
-	it("pins legacy stored credentials to the old origin before a confirmed move (#8202)", async () => {
+	it("pins legacy stored credentials to the old origin before a confirmed move", async () => {
 		const modelsPath = await tempModelsPath();
 		const providerId = "legacy-move";
 		const oldBase = "https://old.legacy.example/v1";
 		const newBase = "https://new.legacy.example/v1";
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({
+				providers: {
+					[providerId]: {
+						baseUrl: oldBase,
+						api: "openai-responses",
+						models: [{ id: "old-model" }],
+					},
+				},
+			}),
+		);
 		const authStorage = await AuthStorage.create(getAgentDbPath());
 		try {
-			await addApiCompatibleProvider({
-				compatibility: "openai",
-				providerId,
-				baseUrl: oldBase,
-				apiKey: "sk-legacy",
-				models: ["old-model"],
-				modelsPath,
-				authStorage,
-			});
 			// Simulate a legacy row saved before origin bindings existed.
 			await authStorage.set(providerId, { type: "api_key", key: "sk-legacy" });
 			// A crash/failed rename after the credential fence must leave the old key bound

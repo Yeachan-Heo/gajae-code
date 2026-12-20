@@ -965,7 +965,7 @@ export class ProviderSetupControls {
 			provider,
 			async current => {
 				// Capture persisted row revisions before loading the credentials used for the auth decision.
-				const credentialRows = spec.keyless ? auth.listCredentialRemovalTargets(storageProvider) : undefined;
+				let credentialRows = spec.keyless ? auth.listCredentialRemovalTargets(storageProvider) : undefined;
 				// Persisted credential state, re-read inside this write's models.yml lock: a stale cache
 				// must not write `auth: none` over a key another process already stored.
 				// A broker store answers from a fresh snapshot, so a key another client already stored is seen.
@@ -999,7 +999,9 @@ export class ProviderSetupControls {
 				// so neither a kept key nor a crash after the rename can pair them with the new
 				// origin (#8202). Existing bindings are left untouched.
 				if (prior && endpointOrigin(prior) && endpointOrigin(prior) !== endpointOrigin(baseUrl)) {
-					await auth.bindUnboundCredentialsToOrigin(provider, prior);
+					if ((await auth.bindUnboundCredentialsToOrigin(provider, prior)) > 0 && spec.keyless) {
+						credentialRows = auth.listCredentialRemovalTargets(storageProvider);
+					}
 				}
 				const next: ProviderConfig = { ...structuredClone(spec.entry ?? {}), ...current, baseUrl };
 				if (spec.keyless) {

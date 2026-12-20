@@ -641,6 +641,12 @@ export interface AuthCredentialStore {
 	 */
 	replaceApiKeysIfNoSignIn?(provider: string, credential: ApiKeyCredential): ConditionalApiKeyReplaceResult;
 	/**
+	 * Atomically bind every active stored credential row of `provider` that has no recorded origin
+	 * to `baseUrl`'s canonical origin. Existing bindings, concurrent additions, removals, and
+	 * updates are left untouched. Returns the number of rows bound. Absent on remote stores.
+	 */
+	bindUnboundCredentialsToOrigin?(provider: string, baseUrl: string): number;
+	/**
 	 * Run `fn` synchronously holding the store's write lock (an immediate transaction that writes
 	 * nothing), so no credential write from any process commits while it runs; an exception from
 	 * `fn` propagates. Absent on remote stores.
@@ -4326,6 +4332,19 @@ export class AuthStorage {
 	 */
 	async bindUnboundCredentialsToOrigin(provider: string, baseUrl: string): Promise<number> {
 		const storageProvider = resolveOAuthStorageProvider(provider);
+		const bind = this.#store.bindUnboundCredentialsToOrigin;
+		if (bind) {
+			const changed = bind.call(this.#store, storageProvider, baseUrl);
+			if (changed > 0) {
+				const latestRows = this.#store.listAuthCredentials(storageProvider);
+				this.#setStoredCredentials(
+					storageProvider,
+					latestRows.map(row => ({ id: row.id, credential: row.credential, revision: row.revision })),
+				);
+				this.#resetProviderAssignments(storageProvider);
+			}
+			return changed;
+		}
 		const entries = this.#getStoredCredentials(storageProvider);
 		let changed = 0;
 		const bound = entries.map(entry => {
@@ -9787,6 +9806,24 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 */
 	withWriteLock<T>(fn: () => T): T {
 		return this.#db.transaction(fn).immediate();
+	}
+
+	bindUnboundCredentialsToOrigin(provider: string, baseUrl: string): number {
+		const origin = requireCredentialOrigin(baseUrl);
+		const bind = this.#db.transaction((providerName: string, canonicalOrigin: string) => {
+			const rows = this.#listActiveByProviderStmt.all(providerName) as AuthRow[];
+			let changed = 0;
+			for (const row of rows) {
+				const credential = deserializeCredential(row);
+				if (!credential || credential.origin !== undefined) continue;
+				const serialized = serializeCredential(providerName, { ...credential, origin: canonicalOrigin });
+				if (!serialized) continue;
+				this.#updateStmt.run(serialized.credentialType, serialized.data, serialized.identityKey, row.id);
+				changed += 1;
+			}
+			return changed;
+		});
+		return bind.immediate(provider, origin);
 	}
 
 	replaceApiKeysIfNoSignIn(provider: string, credential: ApiKeyCredential): ConditionalApiKeyReplaceResult {

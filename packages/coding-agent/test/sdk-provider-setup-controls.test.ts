@@ -1921,7 +1921,7 @@ describe("SDK secure-local provider setup controls", () => {
 			expect(await controls.execute("provider.endpoint.set", remote)).toMatchObject({ saved: true });
 			expect((await models()).vllm?.auth).toBeUndefined();
 		}
-		await auth.set("vllm", { type: "api_key", key: "!printf sk-vllm-from-command" });
+		await auth.set("vllm", { type: "api_key", key: "!printf sk-vllm-from-command", origin: "http://127.0.0.1:8000" });
 		expect(await controls.execute("provider.endpoint.set", local)).toMatchObject({ saved: true });
 		expect((await models()).vllm?.auth).toBeUndefined();
 		expect(await controls.execute("provider.endpoint.set", remote)).toMatchObject({ saved: true });
@@ -2116,11 +2116,11 @@ describe("SDK secure-local provider setup controls", () => {
 		}
 	});
 
-	it("does not move a legacy unbound stored key to a new endpoint origin (#8202)", async () => {
+	it("does not move a legacy unbound stored key to a new endpoint origin", async () => {
 		const oldUrl = "https://old.litellm.example.test/v1";
 		const newUrl = "https://new.litellm.example.test/v1";
+		await Bun.write(modelsPath, YAML.stringify({ providers: { litellm: { baseUrl: oldUrl } } }));
 		await auth.set("litellm", { type: "api_key", key: "sk-legacy" });
-		await controls.execute("provider.endpoint.set", { provider: "litellm", values: { baseUrl: oldUrl } });
 		expect(
 			await controls.execute("provider.endpoint.set", {
 				provider: "litellm",
