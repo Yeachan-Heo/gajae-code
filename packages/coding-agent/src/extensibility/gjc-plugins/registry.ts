@@ -304,6 +304,19 @@ async function discoverLegacyEntries(
 	return discovered;
 }
 
+export interface GjcPluginScopeOptions {
+	/** Skip project-scope plugin registry reads and legacy discovery entirely. */
+	excludeProjectScope?: boolean;
+}
+
+export interface GjcPluginRegistryReadOptions extends GjcPluginScopeOptions {
+	migrate?: boolean;
+}
+
+function isProjectScopeExcluded(scope: GjcPluginScope, excludeProjectScope: boolean | undefined): boolean {
+	return scope === "project" && excludeProjectScope === true;
+}
+
 /**
  * The effective registry a migrating read would produce, computed entirely in
  * memory: raw entries plus legacy-root discovery plus entry migration, with no
@@ -316,7 +329,12 @@ async function discoverLegacyEntries(
  * on disk without a registry entry, so a preview built on it would disagree
  * with the uninstall it is previewing.
  */
-export async function readEffectiveRegistryUnpersisted(scope: GjcPluginScope, cwd: string): Promise<GjcPluginRegistry> {
+export async function readEffectiveRegistryUnpersisted(
+	scope: GjcPluginScope,
+	cwd: string,
+	options: GjcPluginScopeOptions = {},
+): Promise<GjcPluginRegistry> {
+	if (isProjectScopeExcluded(scope, options.excludeProjectScope)) return emptyRegistry(scope);
 	const registry = await readRegistryRaw(scope, cwd);
 	const discovered = await discoverLegacyEntries(scope, cwd, registry.plugins);
 	const migrated = await migrateGjcPluginEntries([...registry.plugins, ...discovered]);
@@ -327,8 +345,9 @@ export async function readEffectiveRegistryUnpersisted(scope: GjcPluginScope, cw
 export async function readRegistry(
 	scope: GjcPluginScope,
 	cwd: string,
-	options: { migrate?: boolean } = {},
+	options: GjcPluginRegistryReadOptions = {},
 ): Promise<GjcPluginRegistry> {
+	if (isProjectScopeExcluded(scope, options.excludeProjectScope)) return emptyRegistry(scope);
 	const registry = await readRegistryRaw(scope, cwd);
 	if (options.migrate === false) return registry;
 	const discovered = await discoverLegacyEntries(scope, cwd, registry.plugins);
@@ -618,13 +637,13 @@ export async function updateRegistry(
  */
 export async function loadEffectiveGjcPluginRegistry(
 	cwd: string,
-	options: { migrate?: boolean } = {},
+	options: GjcPluginRegistryReadOptions = {},
 ): Promise<GjcPluginRegistryEntry[]> {
-	const [user, project] = await Promise.all([
-		readRegistry("user", cwd, options),
-		readRegistry("project", cwd, options),
-	]);
-	return sortRegistryEntries([...user.plugins, ...project.plugins]);
+	const project = options.excludeProjectScope
+		? Promise.resolve(emptyRegistry("project"))
+		: readRegistry("project", cwd, options);
+	const [user, projectRegistry] = await Promise.all([readRegistry("user", cwd, options), project]);
+	return sortRegistryEntries([...user.plugins, ...projectRegistry.plugins]);
 }
 
 export function registryEntryFingerprint(entry: GjcPluginRegistryEntry): string {
