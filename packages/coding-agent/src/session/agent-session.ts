@@ -25772,9 +25772,7 @@ export class AgentSession {
 		} else if (droppingSessionOnlyProfile) {
 			// A session-only profile has no durable default, so its pre-activation
 			// model is the only correct restore target.
-			restoredDefault =
-				this.resolveConfiguredDefaultModel() ??
-				(preProfileModel ? await this.#resolveAvailablePreProfileModel(preProfileModel) : undefined);
+			restoredDefault = this.resolveConfiguredDefaultModel() ?? preProfileModel;
 		}
 		if (restoredDefault && (!this.model || !modelsAreEqual(this.model, restoredDefault))) {
 			this.#setModelAuthoritatively(restoredDefault, "restore");
