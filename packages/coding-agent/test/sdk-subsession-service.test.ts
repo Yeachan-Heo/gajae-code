@@ -164,7 +164,13 @@ describe("hosted tool registration and control", () => {
 					? { items: [{ id: "tail", role: "assistant", body: "newest output" }] }
 					: {
 							items: [
-								{ id: "large-entry", role: "assistant", body, content: [{ type: "text", text: body }] },
+								{
+									id: "large-entry",
+									role: "toolResult",
+									toolCallId: "call-1",
+									body,
+									content: [{ type: "text", text: body }],
+								},
 								{ id: "following", role: "assistant", body: "following output" },
 							],
 							continuationCursor: "remote-tail",
@@ -179,6 +185,8 @@ describe("hosted tool registration and control", () => {
 			expect(page.entries[0]!.id).toBe("large-entry");
 			const preview = JSON.parse(page.entries[0]!.text);
 			expect(preview.body).toStartWith(body.slice(0, 100));
+			expect(preview.role).toBe("toolResult");
+			expect(preview.toolCallId).toBe("call-1");
 			expect(preview.body).toEndWith("[Transcript entry truncated]");
 			expect(preview.body).not.toContain("�");
 			expect(preview.preview).toBe(true);

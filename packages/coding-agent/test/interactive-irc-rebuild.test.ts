@@ -5,7 +5,7 @@ import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import { UiHelpers } from "@gajae-code/coding-agent/modes/utils/ui-helpers";
 import type { SessionContext } from "@gajae-code/coding-agent/session/session-manager";
-import { Container } from "@gajae-code/tui";
+import { Container, Text } from "@gajae-code/tui";
 
 beforeAll(() => initTheme());
 afterEach(() => vi.useRealTimers());
@@ -17,6 +17,8 @@ function makeContext(branchEntryIds: string[] = []) {
 	const ctx = {
 		chatContainer,
 		pendingTools: new Map(),
+		pendingBashComponents: [],
+		pendingPythonComponents: [],
 		ircLedger: ledger,
 		ui: { requestRender: vi.fn() },
 		session: {},
@@ -177,6 +179,37 @@ describe("IRC rebuild projection", () => {
 				.lines.map(line => line.text)
 				.join("\n"),
 		).toContain("resumed body");
+	});
+
+	it("bounds persisted transcript-only IRC body fallbacks", () => {
+		const { helpers } = makeContext();
+		const manyLines = Array.from({ length: 5_000 }, (_, index) => `line-${index}`).join("\n");
+		const giantLine = "x".repeat(100_000);
+		for (const [observationId, message, maxComponents] of [
+			["many-rows", manyLines, 2_049],
+			["giant-line", giantLine, 3],
+		] as const) {
+			const components = helpers.addRebuiltIrcObservationToChat(
+				{
+					observationId,
+					kind: "incoming",
+					from: "peer",
+					to: "you",
+					text: message,
+					timestamp: 0,
+				},
+				{ includeBody: true },
+			);
+			expect(components.length).toBeLessThanOrEqual(maxComponents);
+			const rendered = Bun.stripANSI(
+				components.map(component => (component instanceof Text ? component.getText() : "")).join("\n"),
+			);
+			expect(rendered).toContain("[IRC] peer → you");
+			expect(rendered).toContain("… message elided …");
+			expect(rendered).not.toContain("line-4999");
+			expect(Buffer.byteLength(rendered, "utf8")).toBeLessThan(70_000);
+			expect(rendered.split("\n").length).toBeLessThan(2_060);
+		}
 	});
 
 	it("excludes off-branch notices while retaining same-branch runtime observations on rebuild", () => {

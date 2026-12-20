@@ -48,7 +48,13 @@ import {
 import { formatBytes, formatDuration } from "../../tools/render-utils";
 import { imageReferenceNumbers } from "../../utils/pasted-image-path";
 import { buildAbortDisplayMessage } from "./abort-message";
-import { formatIrcMessageBlock, isIrcCustomType, type ParsedIrcMessage, parseIrcMessage } from "./irc-message";
+import {
+	formatIrcMessageBlock,
+	isIrcCustomType,
+	type ParsedIrcMessage,
+	parseIrcMessage,
+	projectIrcText,
+} from "./irc-message";
 
 export type { TranscriptRebuildPolicy } from "../../modes/types";
 
@@ -58,6 +64,10 @@ export function prepareTranscriptRebuild(ui: TUI, policy: TranscriptRebuildPolic
 }
 
 export const RESUME_PROGRESS_COMMIT_TIMEOUT_MS = 250;
+
+const IRC_INLINE_BODY_MAX_RENDER_ROWS = 2_048;
+const IRC_INLINE_BODY_MAX_RENDER_SOURCE_UTF8_BYTES = 64 * 1_024;
+const IRC_INLINE_BODY_ELISION = "  … message elided …";
 
 export interface ResumeProgressLease {
 	readonly committed: Promise<boolean>;
@@ -426,13 +436,19 @@ export class UiHelpers {
 	}
 
 	#addIrcObservationToChat(message: ParsedIrcMessage, hint?: string, includeBody = false): Component[] {
-		const block = formatIrcMessageBlock(message);
+		const projectedBody = includeBody
+			? projectIrcText(message.text, IRC_INLINE_BODY_MAX_RENDER_SOURCE_UTF8_BYTES)
+			: undefined;
+		const block = formatIrcMessageBlock(projectedBody ? { ...message, text: projectedBody.text } : message);
 		const header = `${theme.fg("accent", `[IRC] ${block.sender} → ${block.recipient} · ${block.time}`)}${hint ? theme.fg("dim", hint) : ""}`;
 		const headerComponent = new Text(header, 1, 0);
 		addChatChild(this.ctx, headerComponent);
 		const components: Component[] = [headerComponent];
-		if (includeBody) {
-			for (const line of block.bodyLines) {
+		if (projectedBody) {
+			const visibleLines = block.bodyLines.slice(0, IRC_INLINE_BODY_MAX_RENDER_ROWS - 1);
+			const elided = projectedBody.truncated || block.bodyLines.length > visibleLines.length;
+			const lines = elided ? [...visibleLines, IRC_INLINE_BODY_ELISION] : visibleLines;
+			for (const line of lines) {
 				const bodyComponent = new Text(theme.fg("muted", `  ${line}`), 0, 0);
 				addChatChild(this.ctx, bodyComponent);
 				components.push(bodyComponent);
