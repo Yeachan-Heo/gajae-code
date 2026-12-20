@@ -330,6 +330,7 @@ async function loadImpl<T>(
 				continue;
 			}
 
+			if (options.excludeProjectScope && itemWithSource._source.level === "project") continue;
 			const extensionId = capability.toExtensionId?.(itemWithSource);
 			if (extensionId && disabledExtensionIds.has(extensionId)) {
 				continue;
@@ -442,6 +443,7 @@ export async function loadCapability<T>(capabilityId: string, options: LoadOptio
 		repoRoot,
 		isolatedHome: false,
 		settings: ordinaryOptions.settings,
+		excludeProjectScope: ordinaryOptions.excludeProjectScope,
 		allowExternalUserSkillSymlinks: resolveExternalUserSkillSymlinkTrust(activeSettings),
 		bypassCache: ordinaryOptions.bypassCache,
 	};
@@ -535,6 +537,7 @@ export async function loadCapabilityForHome<T>(
 		isolatedHome,
 		homeIdentity,
 		settings: isolatedOptions.settings,
+		excludeProjectScope: isolatedOptions.excludeProjectScope,
 		allowExternalUserSkillSymlinks: resolveExternalUserSkillSymlinkTrust(isolatedOptions.settings),
 	};
 
