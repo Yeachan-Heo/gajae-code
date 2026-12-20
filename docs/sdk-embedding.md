@@ -139,8 +139,8 @@ const settings = await Settings.loadForScope({
 await settings.close();
 ```
 
-- Global `config.yml` values still apply. Project `.gjc/config.yml` and
-  `.gjc/settings.json` are not read, and their workflow migrations do not run.
+- Project settings discovery and project workflow migrations are skipped.
+  The selected agent profile is still read and its legacy settings may be migrated.
 - Config-root workflow migration is skipped because its collision check inspects
   `<cwd>/.gjc/settings.json`; a config-root source that collides with the
   workspace is left untouched.
@@ -148,8 +148,8 @@ await settings.close();
   reading either profile when `agentDir` resolves to `<cwd>/.gjc`, the project
   settings directory. `snapshotForCwd(cwd)` and `cloneForCwd(cwd)` enforce the
   same boundary for their target `cwd`. The check compares resolved paths
-  without filesystem access, so symlink aliases of the project directory are
-  not detected.
+  without filesystem access. Callers must supply a distinct agent profile:
+  symlinks and case aliases can still point to the same physical files.
 - Omitting `skipProjectSettings` keeps normal project discovery and migration,
   including when `agentDir` resolves to the project settings directory.
 

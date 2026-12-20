@@ -304,10 +304,10 @@ export interface SettingsOptions {
 	 * Global config.yml settings, agent DB initialization, and agent-directory
 	 * legacy migrations still run normally; config-root and project workflow
 	 * migrations are skipped because config-root collision detection inspects the
-	 * project settings path. Used by control-only sessions, which must not read
-	 * or mutate project configuration. Loading rejects before initialization when
-	 * `agentDir` resolves to `<cwd>/.gjc`, since that would make the global and
-	 * project profiles the same directory.
+	 * project settings path. Loading rejects before initialization when the resolved
+	 * `agentDir` path equals `<cwd>/.gjc`. Callers must avoid filesystem aliases
+	 * (including symlinks and case variants) of the project settings directory:
+	 * the selected agent profile is still read and may be migrated.
 	 */
 	skipProjectSettings?: boolean;
 }
