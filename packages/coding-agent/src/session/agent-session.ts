@@ -25725,7 +25725,7 @@ export class AgentSession {
 					restoreOwnershipChanged = true;
 					continue;
 				}
-				const preserved = await this.#resolvePreservedGlobalDefaultRestore();
+				const preserved = await this.#resolvePreservedGlobalDefaultRestore(preProfileModel);
 				if (!profileRestoreIsCurrent()) {
 					if (publication) this.#releaseRestoredProfileRuntimeBindings(publication);
 					if (this.sessionId !== restoreSessionId) break;
@@ -25752,16 +25752,9 @@ export class AgentSession {
 						} else {
 							this.seedDefaultFallbackResolution(preserved.activeIndex, preserved.skips);
 						}
-					} else if (preProfileModel) {
-						this.#installPreservedProfileSettingsFallback(
-							preserved.entries,
-							[formatModelString(preProfileModel)],
-							preserved.identity,
-							preserved.skips,
-						);
 					}
 				}
-				restoredDefault = preserved?.model ?? preProfileModel;
+				restoredDefault = preserved?.model;
 				if (!restoredDefault) {
 					throw new Error(
 						"No usable model was resolved while restoring the preserved global default.",
@@ -25779,7 +25772,9 @@ export class AgentSession {
 		} else if (droppingSessionOnlyProfile) {
 			// A session-only profile has no durable default, so its pre-activation
 			// model is the only correct restore target.
-			restoredDefault = this.resolveConfiguredDefaultModel() ?? preProfileModel;
+			restoredDefault =
+				this.resolveConfiguredDefaultModel() ??
+				(preProfileModel ? await this.#resolveAvailablePreProfileModel(preProfileModel) : undefined);
 		}
 		if (restoredDefault && (!this.model || !modelsAreEqual(this.model, restoredDefault))) {
 			this.#setModelAuthoritatively(restoredDefault, "restore");
@@ -28015,12 +28010,28 @@ export class AgentSession {
 		return chain?.origin === "model_selection" && chain.identity === SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY;
 	}
 
+	async #resolveAvailablePreProfileModel(model: Model): Promise<Model | undefined> {
+		const resolution = await resolveModelChainWithAuth(
+			[formatModelString(model)],
+			this.#modelRegistry,
+			this.settings,
+			this.credentialSessionId,
+			{
+				canonicalSessionId: this.sessionId,
+				chatRoleFilter: "chat",
+				isCredentialUnavailable: provider =>
+					isSessionCredentialPinBlocking(this.#modelRegistry, provider, this.credentialSessionId),
+			},
+		);
+		return resolution.model;
+	}
+
 	/**
 	 * Restore target for a preserved global profile: resolve the effective global
 	 * default chain with the same auth/circuit-aware resolution used by profile
 	 * activation, and return the chain plus its active fallback position.
 	 */
-	async #resolvePreservedGlobalDefaultRestore(): Promise<
+	async #resolvePreservedGlobalDefaultRestore(preProfileModel?: Model): Promise<
 		| {
 				model?: Model;
 				entries: readonly string[];
@@ -28113,13 +28124,18 @@ export class AgentSession {
 			}
 		}
 		const fallback = this.resolveConfiguredDefaultModel();
-		if (!fallback && patterns.length === 0) return undefined;
+		const cachedPreProfileModel =
+			fallback || !preProfileModel ? undefined : await this.#resolveAvailablePreProfileModel(preProfileModel);
+		const restoredFallback = fallback ?? cachedPreProfileModel;
+		if (!restoredFallback && patterns.length === 0) return undefined;
 		const settingsFallbackEntries =
 			fallback && patterns.length > 0
 				? normalizeModelSelectorValue(this.settings.getModelRole("default"))
-				: undefined;
+				: cachedPreProfileModel && patterns.length > 0 && preProfileModel
+					? [formatModelString(preProfileModel)]
+					: undefined;
 		return {
-			model: fallback,
+			model: restoredFallback,
 			entries: patterns,
 			identity,
 			activeIndex,
@@ -38278,6 +38294,10 @@ export class AgentSession {
 					targetProfileRuntimeInstalled && this.getActivatedModelProfile() === targetActiveModelProfile;
 				this.setActiveModelProfile(targetActiveModelProfile, targetProfileWasActivated);
 				this.#defaultFallbackController = undefined;
+				if (switchingToDifferentSession && this.#pendingSessionModelRestore && defaultEntries.length === 0) {
+					unavailableDefaultChainMessage = "No usable model was resolved for the switched session.";
+					throw new Error(unavailableDefaultChainMessage);
+				}
 				if (defaultEntries.length > 0) {
 					const resolution = await resolveModelChainWithAuth(
 						defaultEntries,

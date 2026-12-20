@@ -1928,6 +1928,83 @@ describe("SDK preference controls", () => {
 		}
 	});
 
+	it("rejects a live preserved restore when the catalog empties before starting a new session", async () => {
+		const f = await fixture(true);
+		await f.auth.set("fixture", { type: "api_key", key: "fixture-key" });
+		const third = await preparePreservedProfileRestoreFixture(f);
+		expect(f.session.model).toBe(second);
+		expect(f.session.getActiveModelProfile()).toBe(firstDefaultProfile.name);
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([]);
+		await expect(f.session.newSession()).rejects.toThrow("No usable model");
+		expect(f.session.model).toBe(second);
+		expect(f.session.sessionManager.getBranch().some(entry => entry.type === "model_change")).toBe(false);
+		await expect(f.session.prompt("blocked while pending")).rejects.toMatchObject({ code: "busy" });
+
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third]);
+		const requests: Model[] = [];
+		f.session.agent.streamFn = model => {
+			requests.push(model);
+			return successfulStream(model);
+		};
+		await expect(f.session.newSession()).resolves.toBe(true);
+		expect(f.session.model).toBe(first);
+		expect(f.session.getActiveModelProfile()).toBe(firstDefaultProfile.name);
+		expect(
+			f.session.sessionManager
+				.getBranch()
+				.filter(entry => entry.type === "model_change")
+				.at(-1),
+		).toMatchObject({ type: "model_change", model: "fixture/first" });
+		await f.session.prompt("first request after live restore");
+		await f.session.waitForIdle();
+		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/first"]);
+	});
+
+	it("does not clear a pending restore onto a model-less target with the stale session model", async () => {
+		const f = await fixture(true);
+		await f.auth.set("fixture", { type: "api_key", key: "fixture-key" });
+		const third = await preparePreservedProfileRestoreFixture(f);
+		const targetManager = SessionManager.create(f.cwd, path.join(f.root, "model-less-target-sessions"));
+		targetManager.appendMessage({ role: "user", content: "target transcript", timestamp: 1 });
+		await targetManager.ensureOnDisk();
+		await targetManager.flush();
+		const targetSessionFile = targetManager.getSessionFile();
+		if (!targetSessionFile) throw new Error("Expected target session file");
+		await targetManager.close();
+
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([]);
+		await expect(f.session.newSession()).rejects.toThrow("No usable model");
+		const pendingSessionFile = f.session.sessionFile;
+		expect(f.session.model).toBe(second);
+		await expect(f.session.prompt("blocked while pending")).rejects.toMatchObject({ code: "busy" });
+
+		await expect(f.session.switchSession(targetSessionFile)).resolves.toBe(false);
+		expect(f.session.sessionFile).toBe(pendingSessionFile);
+		expect(f.session.model).toBe(second);
+		await expect(f.session.prompt("still blocked after failed switch")).rejects.toMatchObject({ code: "busy" });
+
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third]);
+		const requests: Model[] = [];
+		f.session.agent.streamFn = model => {
+			requests.push(model);
+			return successfulStream(model);
+		};
+		await expect(f.session.switchSession(targetSessionFile)).resolves.toBe(false);
+		expect(f.session.sessionFile).toBe(pendingSessionFile);
+		expect(f.session.model).toBe(second);
+		await expect(f.session.prompt("blocked after model-less switch")).rejects.toMatchObject({ code: "busy" });
+
+		await expect(f.session.newSession()).resolves.toBe(true);
+		expect(f.session.model).toBe(first);
+		await f.session.prompt("admitted after restore");
+		await f.session.waitForIdle();
+		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/first"]);
+	});
+
 	it("keeps a sibling's same-valued role override when a stale restore rolls back", async () => {
 		const f = await fixture(true);
 		const third: Model = { ...first, id: "nested/third", name: "Third" };
