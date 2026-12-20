@@ -25466,15 +25466,32 @@ export class AgentSession {
 				this.getActivatedModelProfile() === configuredDefaultProfileIdentity
 			)
 		) {
+			const restoreSessionId = this.sessionId;
+			const observedProfileOwnership = readDurableModelProfileOwnership(this.settings);
+			const profileRestoreIsCurrent = (): boolean => {
+				if (
+					this.sessionId !== restoreSessionId ||
+					this.settings.get("modelProfile.default") !== configuredDefaultProfile
+				)
+					return false;
+				try {
+					return util.isDeepStrictEqual(readDurableModelProfileOwnership(this.settings), observedProfileOwnership);
+				} catch {
+					return false;
+				}
+			};
 			const preservedPreProfileModel = this.#preProfileModel;
 			try {
-				await applyModelProfileRuntimeBindings({
-					session: this,
-					modelRegistry: this.#modelRegistry,
-					settings: this.settings,
-					profileName: configuredDefaultProfileIdentity,
-					preserveCanonicalVariant: true,
-				});
+				await applyModelProfileRuntimeBindings(
+					{
+						session: this,
+						modelRegistry: this.#modelRegistry,
+						settings: this.settings,
+						profileName: configuredDefaultProfileIdentity,
+						preserveCanonicalVariant: true,
+					},
+					profileRestoreIsCurrent,
+				);
 			} catch (error) {
 				logger.warn("Failed to restore preserved global model profile bindings", {
 					profile: configuredDefaultProfileIdentity,
@@ -25490,9 +25507,9 @@ export class AgentSession {
 		let restoredDefault: Model | undefined;
 		if (restoreSessionLocalModel) {
 			const preserved = await this.#resolvePreservedGlobalDefaultRestore();
-			if (preserved?.model && preserved.entries.length > 0) {
+			if (preserved && preserved.entries.length > 0) {
 				this.setConfiguredModelChain("default", preserved.entries, "profile-activation", preserved.identity, true);
-				this.seedDefaultFallbackResolution(preserved.activeIndex, preserved.skips);
+				if (preserved.model) this.seedDefaultFallbackResolution(preserved.activeIndex, preserved.skips);
 			}
 			restoredDefault = preserved?.model ?? preProfileModel;
 		} else if (droppingSessionOnlyProfile) {
@@ -27695,7 +27712,7 @@ export class AgentSession {
 
 	#hasPreservedSessionLocalDefaultChain(): boolean {
 		const chain = getSessionContextForInternalRead(this.sessionManager).configuredModelChains.default;
-		return chain?.identity === SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY;
+		return chain?.origin === "model_selection" && chain.identity === SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY;
 	}
 
 	/**
@@ -27705,7 +27722,7 @@ export class AgentSession {
 	 */
 	async #resolvePreservedGlobalDefaultRestore(): Promise<
 		| {
-				model: Model;
+				model?: Model;
 				entries: readonly string[];
 				identity?: string;
 				activeIndex: number;
@@ -27724,10 +27741,16 @@ export class AgentSession {
 			this.#modelProfileNamesMatch(configuredProfileIdentity, activeProfile);
 		let patterns: readonly string[] = [];
 		let identity: string | undefined;
+		const configuredPatterns = (name: string | undefined): readonly string[] => {
+			const profile = name ? this.#modelRegistry.getModelProfile?.(name) : undefined;
+			return profile ? normalizeModelSelectorValue(resolveProfileBindings(profile).defaultSelector) : [];
+		};
 		if (activeMatchesConfigured && this.#activeProfileConfiguredDefaultChain?.length) {
 			patterns = this.#activeProfileConfiguredDefaultChain;
 			identity = configuredProfileIdentity;
 		} else if (configuredProfileIdentity && profileDefinitions.has(configuredProfileIdentity)) {
+			identity = configuredProfileIdentity;
+			patterns = configuredPatterns(configuredProfileIdentity);
 			try {
 				const resolved = await resolveModelProfileDefaultChain({
 					modelRegistry: this.#modelRegistry,
@@ -27744,6 +27767,7 @@ export class AgentSession {
 						skips: resolved.skips,
 					};
 				}
+				if (resolved.entries.length > 0) patterns = resolved.entries;
 			} catch (error) {
 				logger.warn("Failed to resolve preserved global model profile default", {
 					profile: configuredProfileIdentity,
@@ -27752,13 +27776,12 @@ export class AgentSession {
 			}
 		} else if (activeProfile) {
 			identity = activeProfile;
-			if (this.#activeProfileConfiguredDefaultChain?.length) {
-				patterns = this.#activeProfileConfiguredDefaultChain;
-			} else {
-				const profile = this.#modelRegistry.getModelProfile?.(activeProfile);
-				patterns = profile ? normalizeModelSelectorValue(resolveProfileBindings(profile).defaultSelector) : [];
-			}
+			patterns = this.#activeProfileConfiguredDefaultChain?.length
+				? this.#activeProfileConfiguredDefaultChain
+				: configuredPatterns(activeProfile);
 		}
+		let activeIndex = 0;
+		let skips: Array<{ selector: string; reason: string }> = [];
 		if (patterns.length > 0) {
 			try {
 				const resolved = await resolveModelChainWithAuth(
@@ -27776,15 +27799,9 @@ export class AgentSession {
 							isSessionCredentialPinBlocking(this.#modelRegistry, provider, this.credentialSessionId),
 					},
 				);
-				if (resolved.model) {
-					return {
-						model: resolved.model,
-						entries: patterns,
-						identity,
-						activeIndex: resolved.activeIndex,
-						skips: resolved.skips,
-					};
-				}
+				activeIndex = resolved.activeIndex;
+				skips = resolved.skips;
+				if (resolved.model) return { model: resolved.model, entries: patterns, identity, activeIndex, skips };
 			} catch (error) {
 				logger.warn("Failed to resolve preserved global model profile default chain", {
 					error: safeErrorDescription(error),
@@ -27792,7 +27809,8 @@ export class AgentSession {
 			}
 		}
 		const fallback = this.resolveConfiguredDefaultModel();
-		return fallback ? { model: fallback, entries: [], activeIndex: 0, skips: [] } : undefined;
+		if (!fallback && patterns.length === 0) return undefined;
+		return { model: fallback, entries: patterns, identity, activeIndex, skips };
 	}
 
 	/**
@@ -27939,6 +27957,21 @@ export class AgentSession {
 			if (options?.cause === "user-selection") {
 				this.#unavailableModelProfile = undefined;
 			}
+			const preservesGlobalProfileDefault =
+				preserveGlobalProfile &&
+				options?.persistAsSessionDefault === true &&
+				options.cause !== "profile-activation";
+			if (preservesGlobalProfileDefault) {
+				// Persist the selected model and preservation intent together before the
+				// resume-default mirror so an interrupted append cannot lose either.
+				const effectiveLevel = thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel;
+				this.setConfiguredModelChain(
+					"default",
+					[formatModelSelectorValue(`${model.provider}/${model.id}`, effectiveLevel)],
+					"model_selection",
+					SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY,
+				);
+			}
 			this.sessionManager.appendModelChange(
 				`${model.provider}/${model.id}`,
 				options?.persistAsSessionDefault ? "default" : "temporary",
@@ -27966,16 +27999,17 @@ export class AgentSession {
 					// Shared Settings and registry bindings keep their profile and roles; only
 					// this session's live model and resume default change.
 					this.#sessionLocalModelSelection = true;
-				} else if (clearsProfile) this.#publishConcreteDefaultProfileState(materialized);
-				else this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true });
-				const origin = options.cause === "startup-override" ? "startup-override" : "model_selection";
-				const effectiveLevel = thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel;
-				this.setConfiguredModelChain(
-					"default",
-					[formatModelSelectorValue(`${model.provider}/${model.id}`, effectiveLevel)],
-					origin,
-					preserveGlobalProfile ? SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY : undefined,
-				);
+				} else {
+					if (clearsProfile) this.#publishConcreteDefaultProfileState(materialized);
+					else this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true });
+					const origin = options.cause === "startup-override" ? "startup-override" : "model_selection";
+					const effectiveLevel = thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel;
+					this.setConfiguredModelChain(
+						"default",
+						[formatModelSelectorValue(`${model.provider}/${model.id}`, effectiveLevel)],
+						origin,
+					);
+				}
 			}
 			await this.#syncEditToolModeAfterModelChange(previousEditMode);
 		} catch (error) {

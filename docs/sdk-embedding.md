@@ -382,12 +382,19 @@ sessions sharing those instances and sibling sessions keep their active profile
 and effective task roles. The selected model is still recorded as the session's
 resume default, canonical variant and `model_selection` default chain, marked as
 a preserved global-profile pick so a direct SDK reopen restores the selected
-model for that session; only the requesting session's live model changes.
-Starting a new session in that `AgentSession`, including after such a reopen,
-restores the configured global default profile, its effective default selection
-(including any configured proxy routing) and its roles. If that global profile
-has not yet been activated in the process, the new-session boundary activates
-its runtime role bindings before restoring the default.
+model for that session; only the requesting session's live model changes. The
+selected model and preservation marker are written together in that
+`model_selection` chain entry before the resume-default `model_change`, so an
+interrupted append keeps both. Starting a new session in that `AgentSession`,
+including after such a reopen, restores the configured global default profile,
+its effective default selection (including any configured proxy routing) and its
+roles; if profile default candidates cannot resolve, the configured profile
+chain is retained for later managed fallback while the Settings default model is
+used. If a concurrent global profile change occurs while that restore is in
+progress, the stale restore does not publish its roles and the current global
+default is used. If that global profile has not yet been activated in the
+process, the new-session boundary activates its runtime role bindings before
+restoring the default.
 `preserveGlobalProfile` is rejected with `scope: "global"`, and omitting it keeps
 the existing behavior where a concrete session selection supersedes and
 materializes a durable profile.
