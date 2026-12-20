@@ -183,6 +183,36 @@ describe("managed GC retirement codec", () => {
 		expect(() => managedGcRetirementIdentityValue({ ...encoded, size: Number.MAX_SAFE_INTEGER + 1 })).toThrow();
 	});
 
+	it("rejects a Windows device-id substitution without a matching stable volume identity", () => {
+		const test = fixture();
+		const changedDev = wire(test, "prepared");
+		changedDev.transcriptIdentity = {
+			...(changedDev.transcriptIdentity as Record<string, unknown>),
+			dev: "12",
+		};
+		expect(() =>
+			parseManagedGcRetirementReceipt(changedDev, test.scopeDigest, test.ownerContext, test.target, "win32"),
+		).toThrow("task_artifact_owner_continuation_transcript_replaced");
+		expect(() =>
+			parseManagedGcRetirementReceipt(changedDev, test.scopeDigest, test.ownerContext, test.target, "win32", {
+				scopeVolumeGuid: "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}",
+				transcriptVolumeGuid: "\\\\?\\Volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}",
+			}),
+		).toThrow("task_artifact_owner_continuation_transcript_replaced");
+		const verified = parseManagedGcRetirementReceipt(
+			changedDev,
+			test.scopeDigest,
+			test.ownerContext,
+			test.target,
+			"win32",
+			{
+				scopeVolumeGuid: "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}",
+				transcriptVolumeGuid: "\\\\?\\VOLUME{11111111-2222-3333-4444-555555555555}",
+			},
+		);
+		expect(verified.transcriptIdentity.dev).toBe(test.target.transcriptIdentity.dev);
+	});
+
 	it("rejects unknown keys and wrong scope, transcript, cwd, session, or transcript identity", () => {
 		const test = fixture();
 		const unknown = wire(test, "prepared");

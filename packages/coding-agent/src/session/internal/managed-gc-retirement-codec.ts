@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { isRecord } from "@gajae-code/utils";
-import { canonicalPersistedDeviceId } from "../../sdk/session-readonly/inspection";
+import { canonicalPersistedDeviceId, windowsVolumeGuidFromCanonicalPath } from "../../sdk/session-readonly/inspection";
 import type { SessionStorageFileIdentity } from "../session-storage";
 import {
 	assertSessionRoot,
@@ -142,12 +142,18 @@ function validateTarget(
  * this pure parser does not verify current filesystem state, payload destruction, or writer quiescence. A future
  * journal reader must perform the live physical-retirement proof for the relevant state before treating it as done.
  */
+export interface ManagedGcWindowsVolumeIdentity {
+	readonly scopeVolumeGuid: string | undefined;
+	readonly transcriptVolumeGuid: string | undefined;
+}
+
 export function parseManagedGcRetirementReceipt(
 	value: unknown,
 	scopeDigest: string,
 	ownerContext: TaskArtifactOwnerStorageContext,
 	target: ManagedGcSessionRetirementTarget,
 	platform: NodeJS.Platform = process.platform,
+	windowsVolumeIdentity?: ManagedGcWindowsVolumeIdentity,
 ): ManagedGcSessionRetirementReceipt {
 	if (!isRecord(value)) throw new Error("task_artifact_owner_continuation_corrupt");
 	const { locator: targetLocator, identity: targetIdentity } = validateTarget(ownerContext, target);
@@ -213,8 +219,19 @@ export function parseManagedGcRetirementReceipt(
 		...targetIdentity,
 		dev: canonicalPersistedDeviceId(targetIdentity.dev, platform),
 	};
+	const verifiedScopeVolumeGuid =
+		windowsVolumeIdentity === undefined
+			? undefined
+			: windowsVolumeGuidFromCanonicalPath(windowsVolumeIdentity.scopeVolumeGuid ?? "");
+	const verifiedTranscriptVolumeGuid =
+		windowsVolumeIdentity === undefined
+			? undefined
+			: windowsVolumeGuidFromCanonicalPath(windowsVolumeIdentity.transcriptVolumeGuid ?? "");
+	const windowsVolumeIdentityVerified =
+		verifiedScopeVolumeGuid !== undefined && verifiedScopeVolumeGuid === verifiedTranscriptVolumeGuid;
 	const reboundWindowsDev =
 		platform === "win32" &&
+		windowsVolumeIdentityVerified &&
 		identity.dev !== normalizedTargetIdentity.dev &&
 		sameIdentity({ ...identity, dev: normalizedTargetIdentity.dev }, normalizedTargetIdentity);
 	if (!sameIdentity(identity, normalizedTargetIdentity) && !reboundWindowsDev)

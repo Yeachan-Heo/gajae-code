@@ -2464,12 +2464,18 @@ function parseManagedGcReceiptFile(
 	} catch {
 		throw new Error("task_artifact_owner_continuation_corrupt");
 	}
+	const scopeIdentity = managedDirectoryIdentityForScope(scope);
+	const transcriptVolumeGuid = windowsVolumeGuidForDirectory(
+		path.dirname(target.transcriptPath),
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+	);
 	return parseManagedGcRetirementReceipt(
 		value,
 		scopeDigest(scope.platform, scope.canonicalCwd),
 		ownerContext,
 		target,
 		managedScopePlatform(scope),
+		{ scopeVolumeGuid: scopeIdentity.volumeGuid, transcriptVolumeGuid },
 	);
 }
 function targetFromPreparedRecord(value: unknown, transcriptPath: string): ManagedGcSessionRetirementTarget {
