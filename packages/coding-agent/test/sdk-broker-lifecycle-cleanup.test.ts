@@ -1,10 +1,17 @@
 import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { FileLockAcquireError } from "../src/config/file-lock";
-import { brokerStartupFailureReasonForTest, ensureBroker } from "../src/sdk/broker/ensure";
+import { FILE_LOCK_CLOUD_SYNC_HINT, FileLockAcquireError } from "../src/config/file-lock";
+import type { BrokerStartupExitRecord } from "../src/sdk/broker/broker-exit";
+import {
+	brokerStartupFailureIndicatesStartupFenceForTest,
+	brokerStartupFailureReasonForTest,
+	brokerStartupFailureReasonsForTest,
+	ensureBroker,
+} from "../src/sdk/broker/ensure";
 import {
 	BrokerStartupError,
+	type BrokerStartupFailureMarker,
 	brokerStartupFailureCleanupTargetsLock,
 	brokerStartupFailurePath,
 	clearBrokerStartupFailureMarker,
@@ -244,6 +251,181 @@ test("inline compact lock cleanup guidance classifies the exact startup lock aft
 			),
 		).toBe(false);
 		expect(brokerStartupFailureCleanupTargetsLock(undefined, lockPath)).toBe(false);
+	} finally {
+		await fs.rm(agentDir, { recursive: true, force: true });
+	}
+});
+
+test("startup fence classification recognizes cloud-sync hinted access-denied markers", async () => {
+	const agentDir = await makeAgentDir();
+	try {
+		const startupLockPath = path.join(agentDir, "sdk", "broker.startup");
+		const lockPath = `${startupLockPath}.lock`;
+		const lockError = new FileLockAcquireError(
+			startupLockPath,
+			lockPath,
+			5,
+			"dead owner details ".repeat(40),
+			"acquire_timeout",
+			undefined,
+			undefined,
+			"access_denied",
+			false,
+		);
+		expect(lockError.message.startsWith(FILE_LOCK_CLOUD_SYNC_HINT)).toBe(true);
+		expect(lockError.message.length).toBeGreaterThan(512);
+
+		await writeBrokerStartupFailureMarker(agentDir, {
+			reason: lockError.message,
+			exitCode: 1,
+			signal: null,
+			pid: process.pid,
+		});
+		const marker = await readBrokerStartupFailureMarker(agentDir);
+		expect(marker).toBeDefined();
+		expect(marker?.reason.length).toBeLessThanOrEqual(512);
+		expect(brokerStartupFailureIndicatesStartupFenceForTest(marker, startupLockPath)).toBe(true);
+		expect(brokerStartupFailureIndicatesStartupFenceForTest(marker, path.join(agentDir, "sdk", "other"))).toBe(false);
+	} finally {
+		await fs.rm(agentDir, { recursive: true, force: true });
+	}
+});
+
+test("long cloud-sync hinted markers retain the startup fence identity despite reason truncation", async () => {
+	const agentDir = await makeAgentDir();
+	try {
+		const startupLockPath = path.join(agentDir, "sdk", "broker.startup", "f".repeat(330), "fence");
+		const lockPath = `${startupLockPath}.lock`;
+		const lockError = new FileLockAcquireError(
+			startupLockPath,
+			lockPath,
+			5,
+			"dead owner details ".repeat(40),
+			"acquire_timeout",
+			undefined,
+			undefined,
+			"access_denied",
+			false,
+		);
+		expect(startupLockPath.length).toBeLessThan(478);
+		expect(lockError.message.startsWith(FILE_LOCK_CLOUD_SYNC_HINT)).toBe(true);
+		expect(lockError.message.length).toBeGreaterThan(512);
+
+		await writeBrokerStartupFailureMarker(agentDir, {
+			reason: lockError.message,
+			exitCode: 1,
+			signal: null,
+			pid: process.pid,
+			lockTargetPath: lockError.filePath,
+		});
+		const marker = await readBrokerStartupFailureMarker(agentDir);
+		expect(marker).toBeDefined();
+		expect(marker?.reason.length).toBe(512);
+		expect(marker?.lockTargetPath).toBe(startupLockPath);
+		expect(brokerStartupFailureIndicatesStartupFenceForTest(marker, startupLockPath)).toBe(true);
+		const reasonOnlyMarker = { ...marker! };
+		delete reasonOnlyMarker.lockTargetPath;
+		expect(brokerStartupFailureIndicatesStartupFenceForTest(reasonOnlyMarker, startupLockPath)).toBe(false);
+		expect(brokerStartupFailureIndicatesStartupFenceForTest(marker, path.join(agentDir, "sdk", "other"))).toBe(false);
+	} finally {
+		await fs.rm(agentDir, { recursive: true, force: true });
+	}
+});
+
+test("trusted startup-lock-unavailable records keep the cloud-sync hint from the marker unless the holder was live", () => {
+	const record: BrokerStartupExitRecord = {
+		version: 1,
+		mode: "startup",
+		reason: "startup-lock-unavailable",
+		fenceReason: null,
+		fencedForMs: 0,
+		uptimeMs: 100,
+		pid: process.pid,
+		signal: null,
+		exitCode: 1,
+		timeoutMs: null,
+		writtenAt: Date.now(),
+		blockingLockPath: "/tmp/gjc-agent/sdk/broker.startup.lock",
+	};
+	const baseMarker: BrokerStartupFailureMarker = {
+		version: 2,
+		reason: `${FILE_LOCK_CLOUD_SYNC_HINT}Failed to acquire lock for /tmp/gjc-agent/sdk/broker.startup after 5 attempts: dead owner`,
+		exitCode: 1,
+		signal: null,
+		writtenAt: Date.now(),
+		pid: process.pid,
+		incarnation: "linux:test",
+	};
+	const hinted = brokerStartupFailureReasonsForTest(record, baseMarker);
+	expect(hinted.reason.startsWith(FILE_LOCK_CLOUD_SYNC_HINT)).toBe(true);
+	expect(hinted.detailedReason.startsWith(FILE_LOCK_CLOUD_SYNC_HINT)).toBe(true);
+	expect(hinted.detailedReason).toContain("could not acquire required lock");
+	const live = brokerStartupFailureReasonsForTest(record, {
+		...baseMarker,
+		reason:
+			"Failed to acquire lock for /tmp/gjc-agent/sdk/broker.startup after 5 attempts: held by live process; a live owner is never displaced",
+	});
+	expect(live.reason).not.toContain("cloud-synced folder");
+	expect(live.detailedReason).not.toContain("cloud-synced folder");
+});
+
+test("cloud-sync hinted long access-denied markers keep validated startup lock cleanup guidance", async () => {
+	const agentDir = await makeAgentDir();
+	try {
+		const startupLockPath = path.join(agentDir, "sdk", "broker.startup");
+		const lockPath = `${startupLockPath}.lock`;
+		const manualCleanupCommand =
+			process.platform === "win32"
+				? `Remove-Item -LiteralPath '${lockPath.replace(/'/g, "''")}' -Recurse -Force`
+				: `rm -rf -- '${lockPath.replace(/'/g, "'\\''")}'`;
+		const lockError = new FileLockAcquireError(
+			startupLockPath,
+			lockPath,
+			5,
+			"dead owner details ".repeat(40),
+			"acquire_timeout",
+			undefined,
+			{ outcome: "cleanup_failed", message: "permission denied", manualCleanupCommand },
+			"access_denied",
+			false,
+		);
+		expect(lockError.message.startsWith(FILE_LOCK_CLOUD_SYNC_HINT)).toBe(true);
+		expect(lockError.message.length).toBeGreaterThan(512);
+
+		await writeBrokerStartupFailureMarker(agentDir, {
+			reason: lockError.message,
+			exitCode: 1,
+			signal: null,
+			pid: process.pid,
+		});
+		const marker = await readBrokerStartupFailureMarker(agentDir);
+		expect(marker).toBeDefined();
+		expect(marker?.reason.length).toBeLessThanOrEqual(512);
+		expect(marker?.reason.endsWith(manualCleanupCommand)).toBe(true);
+		expect(marker?.cloudSyncHint).toBe(true);
+		expect(brokerStartupFailureCleanupTargetsLock(marker, lockPath)).toBe(true);
+		expect(brokerStartupFailureIndicatesStartupFenceForTest(marker, startupLockPath)).toBe(true);
+		const reconstructedReason = brokerStartupFailureReasonForTest(marker);
+		expect(reconstructedReason.startsWith(FILE_LOCK_CLOUD_SYNC_HINT)).toBe(true);
+		expect(reconstructedReason).toContain(manualCleanupCommand);
+
+		const trustedRecord: BrokerStartupExitRecord = {
+			version: 1,
+			mode: "startup",
+			reason: "startup-lock-unavailable",
+			fenceReason: null,
+			fencedForMs: 0,
+			uptimeMs: 100,
+			pid: process.pid,
+			signal: null,
+			exitCode: 1,
+			timeoutMs: null,
+			writtenAt: Date.now(),
+			blockingLockPath: lockPath,
+		};
+		const restored = brokerStartupFailureReasonsForTest(trustedRecord, marker);
+		expect(restored.reason.startsWith(FILE_LOCK_CLOUD_SYNC_HINT)).toBe(true);
+		expect(restored.detailedReason.startsWith(FILE_LOCK_CLOUD_SYNC_HINT)).toBe(true);
 	} finally {
 		await fs.rm(agentDir, { recursive: true, force: true });
 	}

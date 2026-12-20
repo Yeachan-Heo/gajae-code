@@ -87,6 +87,7 @@ import {
 	type RemoteCompactionFallbackHealthHooks,
 	resolveThresholdTokens,
 	SummarizationProviderError,
+	SummarizationRefusedError,
 	type SummaryOptions,
 	shouldCompact,
 } from "@gajae-code/agent-core/compaction";
@@ -317,6 +318,7 @@ import {
 	managedCursorFallbackUnavailableReason,
 	parseModelString,
 	type ResolvedModelRoleValue,
+	resolveConfiguredModelPatterns,
 	resolveModelChainWithAuth,
 	resolveModelRoleValue,
 	type ScopedModelSelection,
@@ -1498,7 +1500,6 @@ type EagerTodoPrelude = { message: AgentMessage; toolChoice?: ToolChoice };
 type SkillPromptPrelude = {
 	eagerTodoPrelude?: EagerTodoPrelude;
 	workflowIntentDiff?: WorkflowIntentDiff;
-	onQueued?: () => void;
 };
 type SkillInvocationOptions = Pick<
 	PromptOptions,
@@ -20189,7 +20190,6 @@ export class AgentSession {
 				const eagerTodoPrelude =
 					!busySubmission && !hasPendingUserDirective ? this.#createEagerTodoPrelude(text) : undefined;
 				const workflowIntentDiff = buildWorkflowIntentDiff(text) ?? undefined;
-				let skillQueued = false;
 				const skillOptions: SkillInvocationOptions = {
 					holdAwaitedJobs: options?.holdAwaitedJobs,
 					...(options?.onPreflightAccepted ? { onPreflightAccepted: options.onPreflightAccepted } : {}),
@@ -20212,20 +20212,10 @@ export class AgentSession {
 					promptPrelude: {
 						...(eagerTodoPrelude ? { eagerTodoPrelude } : {}),
 						...(workflowIntentDiff ? { workflowIntentDiff } : {}),
-						onQueued: () => {
-							skillQueued = true;
-						},
 					},
 				};
 				if (!options?.inputRewritten) this.#userPromptSkillInvocations.add(skillOptions);
 				await this.invokeSkill(invocation.skill.name, invocation.args, skillOptions);
-				// Preserve plan-mode enforcement for inline skill invocations (review P2 #7321).
-				// A queued (followUp/steer) skill has not run yet; the last assistant message belongs to the
-				// active predecessor turn, so enforcing here would judge the wrong turn. A follow-up sent
-				// while idle runs at once and is enforced like any other prompt.
-				if (!options?.synthetic && !skillQueued) {
-					await this.#enforcePlanModeToolDecision();
-				}
 				return;
 			}
 		}
@@ -20718,7 +20708,6 @@ export class AgentSession {
 						WORKFLOW_INTENT_DIFF_CUSTOM_TYPE,
 						options.promptPrelude.workflowIntentDiff,
 					);
-				options.promptPrelude?.onQueued?.();
 			} catch (error) {
 				if (queuedOwner) this.#throwQueuedSubmissionRefusal(error, queuedOwnerWithdrawn || queuedOwner.cancel());
 				throw error;
@@ -20794,6 +20783,12 @@ export class AgentSession {
 				} finally {
 					this.#toolChoiceQueue.removeByLabel("eager-todo");
 					if (!preflightCancelled) await this.#syncSkillPromptActiveStateSafely(customMessage, false);
+				}
+				// A user skill prompt that ran as its own turn gets the same plan-mode check as an ordinary
+				// prompt, regardless of whether the TUI or the session resolved the skill. Queued skill prompts
+				// returned above; the running turn's last assistant message is not theirs to judge.
+				if (customMessage.customType === SKILL_PROMPT_MESSAGE_TYPE && customMessage.attribution === "user") {
+					await this.#enforcePlanModeToolDecision();
 				}
 			},
 			options?.preflightSignal,
@@ -21239,13 +21234,11 @@ export class AgentSession {
 				},
 			};
 			// Abort can race asynchronous preflight work. The injection signatures were
-			// consumed while building context, but no prompt was accepted, so reset them.
+			// consumed while building context, but no prompt was accepted, so reset them
+			// and hand the typed cancellation back to every caller.
 			if (this.#isPromptPreflightCancelled(generation, preflightSignal) || options?.preflightSignal?.aborted) {
 				this.#resetInjectedContextSignatures();
-				// Ack-waiting callers are told the preflight never ran; direct callers
-				// (aborted after setup) resolve gracefully as before f24f46ff5.
-				if (options?.onPreflightAccepted || options?.onPreflightAcceptCommit) throw promptPreflightCancelledError();
-				return;
+				throw promptPreflightCancelledError();
 			}
 
 			const agentPromptOptions = {
@@ -28145,14 +28138,20 @@ export class AgentSession {
 		this.agent.setThinkingLevel(toReasoningEffort(thinkingLevel));
 		if (thinkingLevelChanged) {
 			const event: AgentSessionEvent = { type: "thinking_level_changed", thinkingLevel };
-			for (const listener of this.#eventListenerSnapshot) {
-				deliverSessionEvent(listener, event, () => {
-					logger.warn("Default model selection event listener failed", {
-						code: "default_model_selection_listener_failed",
-						disposition: "continue",
+			// Selection admission must not leak into subscriber continuations: a
+			// listener reacting to the published model pick (for example after an
+			// Esc abort resumes a queued default selection) would otherwise hit
+			// same-session reentrancy on its next guarded session control.
+			this.#sessionAdmissionContext.exit(() => {
+				for (const listener of this.#eventListenerSnapshot) {
+					deliverSessionEvent(listener, event, () => {
+						logger.warn("Default model selection event listener failed", {
+							code: "default_model_selection_listener_failed",
+							disposition: "continue",
+						});
 					});
-				});
-			}
+				}
+			});
 		}
 		this.#applyPreparedDefaultModelSelectionPrompt(systemPrompt);
 		try {
@@ -31782,45 +31781,66 @@ export class AgentSession {
 		// for unpinned sessions.
 		addCandidate(currentModel);
 		for (const role of MODEL_ROLE_IDS) {
-			addCandidate(this.#resolveCompactionRoleModel(role, availableModels, currentModel));
+			for (const model of this.#resolveCompactionRoleModels(role, availableModels, currentModel)) {
+				addCandidate(model);
+			}
 		}
 
 		return candidates;
 	}
 	/**
-	 * A role's compaction candidate. While a profile activated for this session owns the default
-	 * chain, "default" means that profile's default, never the global `modelRoles.default` the
-	 * session did not select (#8215).
+	 * A role's compaction candidates in configured order. While a profile activated for this
+	 * session owns the default chain, "default" means that profile's default, never the global
+	 * `modelRoles.default` the session did not select (#8215). Every eligible selector is a
+	 * candidate so a refusal on the active/head model still walks the rest of the chain (#8215).
 	 */
-	#resolveCompactionRoleModel(role: string, availableModels: Model[], currentModel: Model | undefined) {
-		if (role === "default") {
-			const chain = this.getConfiguredModelChainState("default");
-			if (chain?.origin === "profile-activation") {
-				return chain.entries.length === 0
-					? undefined
-					: resolveModelRoleValue(chain.entries, availableModels, {
-							settings: this.settings,
-							matchPreferences: { usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
-							modelRegistry: this.#modelRegistry,
-							credentialSessionId: this.credentialSessionId,
-							// Same alias intent #resolveRoleModelFull applies, so a profile's preset alias
-							// resolves to the same model here as everywhere else.
-							...(this.#persistedModelProfileAliasIntent(role) ?? {}),
-						}).model;
-			}
+	#resolveCompactionRoleModels(role: string, availableModels: Model[], currentModel: Model | undefined): Model[] {
+		const profileChain = role === "default" ? this.getConfiguredModelChainState("default") : undefined;
+		let roleModelValue: ModelSelectorValue | undefined;
+		let aliasIntent: { aliasIntent: "preset-equivalent" } | undefined;
+		if (profileChain?.origin === "profile-activation") {
+			roleModelValue = profileChain.entries;
+			// Same alias intent #resolveRoleModelFull applies, so a profile's preset alias
+			// resolves to the same model here as everywhere else.
+			aliasIntent = this.#persistedModelProfileAliasIntent(role);
+		} else {
+			const target = GJC_MODEL_ASSIGNMENT_TARGETS[role as keyof typeof GJC_MODEL_ASSIGNMENT_TARGETS];
+			roleModelValue =
+				target?.settingsPath === "task.agentModelOverrides"
+					? (this.#ownedSessionAgentModelSelections()[role] ?? this.settings.get("task.agentModelOverrides")[role])
+					: role === "default"
+						? (this.settings.getModelRole("default") ??
+							(currentModel ? `${currentModel.provider}/${currentModel.id}` : undefined))
+						: this.settings.getModelRole(role);
+			aliasIntent = this.hasSessionAgentModelOverride(role)
+				? undefined
+				: this.#persistedModelProfileAliasIntent(role);
 		}
-		return this.#resolveRoleModelFull(role, availableModels, currentModel).model;
+		if (!roleModelValue) return [];
+		const patterns = resolveConfiguredModelPatterns(roleModelValue, this.settings);
+		if (patterns.length === 0) return [];
+		const matchPreferences = { usageOrder: this.settings.getStorage()?.getModelUsageOrder() };
+		const models: Model[] = [];
+		for (const pattern of patterns) {
+			const resolved = resolveModelRoleValue(pattern, availableModels, {
+				matchPreferences,
+				modelRegistry: this.#modelRegistry,
+				credentialSessionId: this.credentialSessionId,
+				...aliasIntent,
+			});
+			if (!resolved.model) continue;
+			if (role !== "image" && isImageOnlyModel(resolved.model)) continue;
+			models.push(resolved.model);
+		}
+		return models;
 	}
 	#compactionCandidateSource(candidate: Model): string {
 		const currentModel = this.model;
 		if (currentModel && modelsAreEqual(candidate, currentModel)) return "active session model";
+		const availableModels = this.#modelRegistry.getAvailable(this.credentialSessionId);
 		for (const role of MODEL_ROLE_IDS) {
-			const roleModel = this.#resolveCompactionRoleModel(
-				role,
-				this.#modelRegistry.getAvailable(this.credentialSessionId),
-				currentModel,
-			);
-			if (roleModel && modelsAreEqual(candidate, roleModel)) return `modelRoles.${role}`;
+			const roleModels = this.#resolveCompactionRoleModels(role, availableModels, currentModel);
+			if (roleModels.some(roleModel => modelsAreEqual(candidate, roleModel))) return `modelRoles.${role}`;
 		}
 		return "configured compaction fallback";
 	}
@@ -31962,19 +31982,23 @@ export class AgentSession {
 		previousFailure: unknown,
 		/** Keys the previous candidate was called with; withheld by value from the substitution notice. */
 		previousCredentials: readonly string[] = [],
+		signal?: AbortSignal,
 	): Promise<
 		| { apiKey: string; credentialRowId: number | undefined; authError?: undefined }
 		| { apiKey: undefined; authError: Error }
 	> {
 		const authStorage = this.#modelRegistry.authStorage;
 		const resolveCurrentSelection = () =>
-			this.#modelRegistry.getApiKeyWithCredentialRowId(candidate, this.credentialSessionId);
+			this.#modelRegistry.getApiKeyWithCredentialRowId(candidate, this.credentialSessionId, { signal });
+		signal?.throwIfAborted();
 		let resolved = await resolveCurrentSelection();
+		signal?.throwIfAborted();
 		if (this.#hasManagedFallbackCredentialPin(candidate.provider)) {
 			// A selector can be installed while the initial resolver is awaiting token
 			// refresh. Resolve again without an explicit peer selector so the new pin
 			// owns the credential used for this compaction.
 			resolved = await resolveCurrentSelection();
+			signal?.throwIfAborted();
 		}
 		if (
 			resolved.credentialRowId !== undefined &&
@@ -31998,6 +32022,7 @@ export class AgentSession {
 							this.credentialSessionId,
 							{
 								credentialSelector: { kind: "id", value: String(credential.id) },
+								signal,
 							},
 						);
 					} catch (error) {
@@ -32012,6 +32037,7 @@ export class AgentSession {
 						});
 						continue;
 					}
+					signal?.throwIfAborted();
 					if (this.#hasManagedFallbackCredentialPin(candidate.provider)) {
 						// The explicit selector above would override a session pin installed
 						// during resolution. Discard that result and honor the current pin.
@@ -32041,6 +32067,7 @@ export class AgentSession {
 		}
 		const apiKey = resolved.apiKey;
 		if (!apiKey) return { apiKey: undefined, authError: this.#buildCompactionAuthError(candidate) };
+		signal?.throwIfAborted();
 		if (previousCandidate) {
 			await this.#emitCompactionModelSubstitution(
 				previousCandidate,
@@ -32076,6 +32103,20 @@ export class AgentSession {
 			`Compaction requires usable credentials for ${currentModel.provider}/${currentModel.id}. ` +
 				`Configure ${currentModel.provider} credentials or assign an authenticated fallback via modelRoles.default.`,
 		);
+	}
+	/**
+	 * Surfaced failure for an exhausted manual compaction chain. A refusal is
+	 * deterministic for the submitted history and is the failure the user can
+	 * act on, so once a candidate has refused, no later candidate replaces that
+	 * first refusal: a later refusal, or a later candidate that cannot even
+	 * authenticate, is appended as context to the first typed refusal instead
+	 * of overwriting it.
+	 */
+	#mergeCompactionCandidateFailure(previousFailure: unknown, candidate: Model, failure: Error): Error {
+		if (!(previousFailure instanceof SummarizationRefusedError)) return failure;
+		const outcome = failure instanceof SummarizationRefusedError ? "also refused" : "is unavailable";
+		previousFailure.message += ` Fallback candidate ${candidate.provider}/${candidate.id} ${outcome}: ${failure.message}`;
+		return previousFailure;
 	}
 
 	/**
@@ -32126,23 +32167,54 @@ export class AgentSession {
 		signal: AbortSignal,
 		options?: SummaryOptions,
 	): Promise<CompactionResult> {
-		const candidates = this.#getCompactionModelCandidates();
+		// Agent-level providers refuse maintenance calls by contract; skip them in
+		// the manual chain instead of stopping on a guaranteed non-refusal failure.
+		const allCandidates = this.#getCompactionModelCandidates();
+		const candidates = allCandidates.filter(modelSupportsMaintenanceCalls);
+		if (candidates.length === 0 && allCandidates.length > 0) {
+			const ineligible = allCandidates.map(model => `${model.provider}/${model.id}`).join(", ");
+			throw new Error(
+				`Compaction requires a model that can serve maintenance calls, but ${ineligible} cannot. Select a text model or assign an eligible fallback via modelRoles.default.`,
+			);
+		}
 		const telemetry = resolveTelemetry(this.agent.telemetry, this.sessionId);
 		let previousCandidate: Model | undefined;
 		let previousFailure: unknown;
+		const attemptedCredentials: string[] = [];
 
 		for (const candidate of candidates) {
+			signal.throwIfAborted();
 			const { apiKey, authError } = await this.#resolveCompactionCandidate(
 				candidate,
 				previousCandidate,
 				previousFailure,
-			);
+				attemptedCredentials,
+				signal,
+			).catch((error: unknown) => {
+				// A lost hard pin rejects lookup rather than returning a missing key.
+				// Skip this candidate without trying another credential for it.
+				if (
+					previousFailure instanceof SummarizationRefusedError &&
+					error instanceof Error &&
+					this.#modelRegistry.authStorage.hasSessionCredentialUnavailable(
+						candidate.provider,
+						this.credentialSessionId,
+					) &&
+					error.message.startsWith("Selected credential for ") &&
+					error.message.endsWith(" is unavailable")
+				) {
+					return { apiKey: undefined, authError: error };
+				}
+				throw error;
+			});
+			signal.throwIfAborted();
 			if (apiKey === undefined) {
 				previousCandidate = candidate;
-				previousFailure = authError;
+				previousFailure = this.#mergeCompactionCandidateFailure(previousFailure, candidate, authError);
 				continue;
 			}
 
+			attemptedCredentials.push(apiKey);
 			try {
 				return await compact(preparation, candidate, apiKey, customInstructions, signal, {
 					...options,
@@ -32156,15 +32228,35 @@ export class AgentSession {
 					),
 				});
 			} catch (error) {
+				if (error instanceof SummarizationRefusedError) {
+					// A refused summarization call is deterministic for this history, so
+					// retrying the same candidate only re-bills the context. Walk to the
+					// next candidate like an auth failure does; the first refusal stays
+					// the surfaced failure when the chain is exhausted (issue #8204).
+					previousCandidate = candidate;
+					previousFailure = this.#mergeCompactionCandidateFailure(previousFailure, candidate, error);
+					signal.throwIfAborted();
+					continue;
+				}
 				if (!this.#isCompactionAuthFailure(error)) {
 					throw error;
 				}
 				previousCandidate = candidate;
-				previousFailure = this.#buildCompactionAuthError(candidate);
+				previousFailure = this.#mergeCompactionCandidateFailure(
+					previousFailure,
+					candidate,
+					this.#buildCompactionAuthError(candidate),
+				);
 			}
 		}
 
-		throw previousFailure instanceof Error ? previousFailure : this.#buildCompactionAuthError();
+		const finalFailure = previousFailure instanceof Error ? previousFailure : this.#buildCompactionAuthError();
+		if (finalFailure instanceof SummarizationRefusedError) {
+			// Provider-supplied refusal text may echo an attempted credential (including another
+			// candidate's key); withhold every attempted key before surfacing the aggregate.
+			finalFailure.message = sanitizeCompactionCandidateFailureMessage(finalFailure.message, attemptedCredentials);
+		}
+		throw finalFailure;
 	}
 
 	async #prepareCompactionFromHooks(
@@ -32681,6 +32773,7 @@ export class AgentSession {
 						previousFailure,
 						// Every previousFailure assignment in this loop records the same failure here.
 						candidateFailures.at(-1)?.credentials,
+						autoCompactionSignal,
 					);
 					if (resolved.apiKey === undefined) {
 						lastError = resolved.authError;

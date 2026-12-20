@@ -954,7 +954,9 @@ ${chalk.bold("Provider example:")}
   ${APP_NAME} setup provider --preset airub
   ${APP_NAME} setup provider --preset straitly
   ${APP_NAME} setup provider --preset hopscotch
+  ${APP_NAME} setup provider --preset morse
   ${APP_NAME} setup provider --preset kunavo
+  ${APP_NAME} setup provider --preset bf16
   ${APP_NAME} setup provider --preset litellm --base-url https://litellm.example.com/v1
   ${APP_NAME} setup provider --preset openai-compatible-proxy --base-url https://gateway.example.com/v1
   MY_PROVIDER_KEY=sk-... ${APP_NAME} setup provider --compat openai --provider my-oai --base-url https://api.example.com/v1 --api-key-env MY_PROVIDER_KEY --model gpt-example
