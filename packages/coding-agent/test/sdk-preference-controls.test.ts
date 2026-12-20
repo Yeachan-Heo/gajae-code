@@ -2419,6 +2419,38 @@ describe("SDK preference controls", () => {
 		expect(readDurableModelProfileOwnership(f.settings).marker).toEqual({ kind: "cleared" });
 	});
 
+	it("restores the pre-profile model after a session-only profile when the catalog drops that model", async () => {
+		const f = await fixture(true);
+		const sessionPick = await f.controls.selectProfile({ name: profile.name, scope: "session" });
+		expect(sessionPick).toMatchObject({ scope: "session", durability: "session", applied: true });
+		expect(f.session.model).toBe(second);
+		expect(f.session.getActiveModelProfile()).toBe(profile.name);
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([second]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([second]);
+		const requests: Model[] = [];
+		f.session.agent.streamFn = model => {
+			requests.push(model);
+			return successfulStream(model);
+		};
+		await expect(f.session.newSession()).resolves.toBe(true);
+		expect(f.session.model).toBe(first);
+		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(
+			f.session.sessionManager
+				.getBranch()
+				.filter(entry => entry.type === "model_change")
+				.at(-1),
+		).toMatchObject({ type: "model_change", model: "fixture/first" });
+		expect(
+			f.session.sessionManager
+				.getBranch()
+				.some(entry => entry.type === "model_change" && entry.model === "fixture/nested/second"),
+		).toBe(false);
+		await f.session.prompt("first request after session-only profile");
+		await f.session.waitForIdle();
+		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/first"]);
+	});
+
 	for (const selection of ["model", "profile-owned-model", "profile"] as const)
 		it(`reports ${selection} post-exchange persistence ambiguity without claiming rollback`, async () => {
 			const f = await fixture(true);
