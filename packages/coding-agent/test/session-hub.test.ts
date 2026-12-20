@@ -1,5 +1,5 @@
 import { beforeAll, expect, test } from "bun:test";
-import { type TUI, visibleWidth } from "@gajae-code/tui";
+import { type MouseEvent, type TUI, visibleWidth } from "@gajae-code/tui";
 import { BUILTIN_SLASH_COMMANDS } from "../src/extensibility/slash-commands";
 import { SessionHub } from "../src/modes/components/session-hub";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
@@ -73,6 +73,22 @@ test("inline help follows active context and never takes input from the child", 
 	expect(view()).not.toContain("Tab/Shift");
 	expect(view()).toContain("y:confirm");
 });
+test("hub forwards transcript clicks to the session viewer below its header", () => {
+	const { bus, keys, hub, sessions } = fixture();
+	const calls: MouseEvent[] = [];
+	sessions.handleMouse = event => calls.push(event);
+	bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id: "review", agent: "executor", status: "started", index: 0 });
+	hub.render(80);
+	hub.handleMouse({ kind: "click", button: 0, x: 1, y: 2, localX: 1, localY: 2 });
+	expect(calls).toHaveLength(0);
+	keys("j", "\r");
+	hub.render(80);
+	hub.handleMouse({ kind: "click", button: 0, x: 1, y: 5, localX: 1, localY: 5 });
+	expect(calls).toHaveLength(0);
+	hub.handleMouse({ kind: "click", button: 0, x: 1, y: 6, localX: 1, localY: 6 });
+	expect(calls).toHaveLength(1);
+	expect(calls[0]?.localY).toBe(1);
+});
 test("job links resolve exact details and unavailable targets do not open another row", () => {
 	expect(fixture("Jobs", "watch").view()).toContain("compiling");
 	expect(fixture("Jobs", "lost").view()).toContain("delivery failed");
@@ -143,7 +159,7 @@ function fixture(initial?: "Jobs" | "Sessions", id?: string) {
 		for (const row of rows) expect(visibleWidth(row)).toBeLessThanOrEqual(width);
 		return Bun.stripANSI(rows.join("\n"));
 	};
-	return { bus, keys, view, actions, ledger, hub };
+	return { bus, keys, view, actions, ledger, hub, sessions };
 }
 const esc = "\x1b",
 	back = "\x18",
