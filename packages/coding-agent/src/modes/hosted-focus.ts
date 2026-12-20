@@ -191,7 +191,13 @@ export class HostedFocus {
 			this.#lost();
 			return;
 		}
-		if (!event || event.type === "message_end" || event.type === "tool_execution_end" || event.type === "agent_end")
+		if (
+			!event ||
+			event.type === "agent_start" ||
+			event.type === "message_end" ||
+			event.type === "tool_execution_end" ||
+			event.type === "agent_end"
+		)
 			void this.#reload();
 	}
 	async #reload() {
