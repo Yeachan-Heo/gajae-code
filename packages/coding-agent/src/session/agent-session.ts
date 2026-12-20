@@ -521,6 +521,9 @@ import { sanitizePromptFailure } from "../sdk/prompt-failure";
 import { obfuscateMessages, type SecretObfuscator } from "../secrets/obfuscator";
 import { formatNoCredentialOnboardingError, NoModelSelectedError } from "../setup/model-onboarding-guidance";
 import {
+	type ActiveStateSignature,
+	activeStateSignaturesEqual,
+	computeActiveStateSignature,
 	isCanonicalGjcWorkflowSkill,
 	isWorkflowContinuationInert,
 	readVisibleSkillActiveState,
@@ -5255,7 +5258,9 @@ export class AgentSession {
 	#activeSkillState: { skill: string; sessionId?: string } | undefined;
 	#durableWorkflowSkillState: { skill: string; sessionId: string } | undefined;
 	#workflowHydrationRetrySessionId: string | undefined;
-	#workflowHydrationConfirmedEmpty: { sessionId: string; identityGeneration: number } | undefined;
+	#workflowHydrationConfirmedEmpty:
+		| { sessionId: string; identityGeneration: number; durableSignature: ActiveStateSignature }
+		| undefined;
 	#restartCleanupCheckedOpen:
 		| {
 				identity: FreshAuditTransitionIdentity;
@@ -19135,16 +19140,40 @@ export class AgentSession {
 				? activeSkillState.skill
 				: undefined;
 		let activeSkill = inMemoryActiveSkill;
+		let signatureBeforeRead: ActiveStateSignature | undefined;
 		if (!activeSkill) {
 			const identityGeneration = this.sessionManager.getSessionIdentityGeneration();
+			const confirmedEmpty = this.#workflowHydrationConfirmedEmpty;
 			if (
 				skipConfirmedEmpty &&
 				this.#workflowHydrationRetrySessionId !== sessionId &&
 				!this.#durableWorkflowSkillState &&
-				this.#workflowHydrationConfirmedEmpty?.sessionId === sessionId &&
-				this.#workflowHydrationConfirmedEmpty.identityGeneration === identityGeneration
-			)
-				return;
+				confirmedEmpty?.sessionId === sessionId &&
+				confirmedEmpty.identityGeneration === identityGeneration
+			) {
+				let currentSignature: ActiveStateSignature | undefined;
+				try {
+					currentSignature = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+				} catch {
+					currentSignature = undefined;
+				}
+				if (
+					this.#isDisposed ||
+					this.#sessionAdmissionClosing ||
+					this.sessionManager.getSessionId() !== sessionId ||
+					this.#promptGeneration !== promptGeneration ||
+					this.#activeSkillState !== activeSkillState
+				)
+					return;
+				if (currentSignature && activeStateSignaturesEqual(confirmedEmpty.durableSignature, currentSignature))
+					return;
+				this.#workflowHydrationConfirmedEmpty = undefined;
+			}
+			try {
+				signatureBeforeRead = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+			} catch {
+				signatureBeforeRead = undefined;
+			}
 			let retryHydration = false;
 			try {
 				const result = await readVisibleSkillActiveStateWithStatus(this.sessionManager.getCwd(), sessionId);
@@ -19213,10 +19242,30 @@ export class AgentSession {
 		} else {
 			if (this.#durableWorkflowSkillState?.sessionId === sessionId) this.#durableWorkflowSkillState = undefined;
 			if (!inMemoryActiveSkill) {
-				this.#workflowHydrationConfirmedEmpty = {
-					sessionId,
-					identityGeneration: this.sessionManager.getSessionIdentityGeneration(),
-				};
+				let signatureAfterRead: ActiveStateSignature | undefined;
+				try {
+					signatureAfterRead = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+				} catch {
+					signatureAfterRead = undefined;
+				}
+				if (
+					signatureBeforeRead &&
+					signatureAfterRead &&
+					activeStateSignaturesEqual(signatureBeforeRead, signatureAfterRead) &&
+					!this.#isDisposed &&
+					!this.#sessionAdmissionClosing &&
+					this.sessionManager.getSessionId() === sessionId &&
+					this.#promptGeneration === promptGeneration &&
+					this.#activeSkillState === activeSkillState
+				) {
+					this.#workflowHydrationConfirmedEmpty = {
+						sessionId,
+						identityGeneration: this.sessionManager.getSessionIdentityGeneration(),
+						durableSignature: signatureBeforeRead,
+					};
+				} else {
+					this.#workflowHydrationConfirmedEmpty = undefined;
+				}
 			}
 		}
 	}
