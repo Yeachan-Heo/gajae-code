@@ -445,6 +445,11 @@ fn write_source_file(path: &Path, content: &str, reject_hard_links: bool) -> std
 	if is_multiply_linked(&file)? {
 		return Err(multiply_linked_error());
 	}
+	// Base astEdit writes through `path`, so the caller must be able to open the
+	// target for data writing. Renaming a staged replacement only needs parent
+	// directory write access, so probe the target's write access here instead of
+	// granting a rewrite that the base path would refuse.
+	std::fs::OpenOptions::new().write(true).open(&target)?;
 	let permissions = file.metadata()?.permissions();
 	let policy = ReplacementPolicy::capture(file, permissions)?;
 	#[cfg(test)]
@@ -1724,6 +1729,30 @@ mod tests {
 		assert_eq!(read_source_file(&source, true).unwrap(), "const a = 1;\n");
 		write_source_file(&source, "const d = 4;\n", true).expect("single-link write should succeed");
 		assert_eq!(fs::read_to_string(&source).unwrap(), "const d = 4;\n");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn replacement_requires_target_write_access() {
+		use std::os::unix::fs::PermissionsExt;
+
+		// root bypasses DAC checks, so the refusal is unobservable there.
+		// SAFETY: geteuid cannot fail.
+		if unsafe { libc::geteuid() } == 0 {
+			return;
+		}
+		let tree = make_temp_tree();
+		let source = tree.root.join("a.ts");
+		fs::set_permissions(&source, fs::Permissions::from_mode(0o444)).expect("chmod readonly");
+		assert!(
+			write_source_file(&source, "const readonly = 1;\n", true).is_err(),
+			"a target the caller cannot open for writing must not be replaced"
+		);
+		assert_eq!(fs::read_to_string(&source).unwrap(), "const a = 1;\n");
+
+		fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).expect("chmod writable");
+		write_source_file(&source, "const writable = 1;\n", true).expect("writable target");
+		assert_eq!(fs::read_to_string(&source).unwrap(), "const writable = 1;\n");
 	}
 
 	#[test]

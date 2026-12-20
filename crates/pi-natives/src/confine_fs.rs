@@ -123,6 +123,8 @@ mod unix {
 			const { std::cell::RefCell::new(None) };
 		static BEFORE_ROLLBACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
 			const { std::cell::RefCell::new(None) };
+		static BEFORE_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce(libc::c_int)>>> =
+			const { std::cell::RefCell::new(None) };
 	}
 
 	#[cfg(test)]
@@ -133,6 +135,11 @@ mod unix {
 	#[cfg(test)]
 	pub(super) fn set_before_rollback_hook(hook: Box<dyn FnOnce()>) {
 		BEFORE_ROLLBACK.with(|slot| *slot.borrow_mut() = Some(hook));
+	}
+
+	#[cfg(test)]
+	pub(super) fn set_before_write_hook(hook: Box<dyn FnOnce(libc::c_int)>) {
+		BEFORE_WRITE.with(|slot| *slot.borrow_mut() = Some(hook));
 	}
 
 	#[cfg(test)]
@@ -149,6 +156,15 @@ mod unix {
 		BEFORE_ROLLBACK.with(|slot| {
 			if let Some(hook) = slot.borrow_mut().take() {
 				hook();
+			}
+		});
+	}
+
+	#[cfg(test)]
+	fn before_write(fd: libc::c_int) {
+		BEFORE_WRITE.with(|slot| {
+			if let Some(hook) = slot.borrow_mut().take() {
+				hook(fd);
 			}
 		});
 	}
@@ -808,6 +824,11 @@ mod unix {
 		let mode = existing
 			.as_ref()
 			.map_or(DEFAULT_FILE_MODE, |target| target.stat.st_mode & 0o7777);
+		// A replacement for an existing target is staged owner-only until the
+		// target's mode and ACL are installed, so a parent default ACL cannot
+		// expose the staged bytes first. A new target keeps the umask-applied
+		// mode the final entry will have.
+		let stage_mode = if existing.is_some() { 0o600 } else { mode };
 		for _ in 0..TEMP_CREATE_ATTEMPTS {
 			let tmp = temp_name(&leaf)?;
 			// SAFETY: dir is live and tmp is NUL-terminated. O_EXCL|O_NOFOLLOW never
@@ -817,7 +838,7 @@ mod unix {
 					dir.0,
 					tmp.as_ptr(),
 					libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-					libc::c_uint::from(mode),
+					libc::c_uint::from(stage_mode),
 				)
 			};
 			if fd < 0 {
@@ -830,7 +851,6 @@ mod unix {
 			let staged = Fd(fd);
 			let mut cleanup_temp = true;
 			let result = (|| {
-				write_all(&staged, data)?;
 				if let Some(target) = existing.as_ref() {
 					let created = fstat(&staged)?;
 					if created.st_uid != target.uid || created.st_gid != target.gid {
@@ -844,6 +864,8 @@ mod unix {
 					if unsafe { libc::fchmod(staged.0, mode) } != 0 {
 						return Err(last_os_error());
 					}
+					// Install the target ACL before any payload bytes exist, so a reader
+					// admitted by an inherited parent ACL cannot observe staged contents.
 					target.acl.apply(staged.0).map_err(ConfineError::Io)?;
 					let applied = fstat(&staged)?;
 					if applied.st_uid != target.uid || applied.st_gid != target.gid {
@@ -852,6 +874,9 @@ mod unix {
 						)));
 					}
 				}
+				#[cfg(test)]
+				before_write(staged.0);
+				write_all(&staged, data)?;
 				// SAFETY: staged is live.
 				if unsafe { libc::fsync(staged.0) } != 0 {
 					return Err(last_os_error());
@@ -1139,6 +1164,31 @@ mod tests {
 	}
 
 	#[cfg(target_os = "linux")]
+	fn fd_xattr(fd: libc::c_int, name: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
+		use std::ffi::CString;
+		let cname = CString::new(name).map_err(std::io::Error::other)?;
+		// SAFETY: fd is live, name is NUL-terminated, and null/0 is a size query.
+		let size = unsafe { libc::fgetxattr(fd, cname.as_ptr(), std::ptr::null_mut(), 0) };
+		if size < 0 {
+			let err = std::io::Error::last_os_error();
+			return match err.raw_os_error() {
+				Some(libc::ENODATA) => Ok(None),
+				_ => Err(err),
+			};
+		}
+		let mut value = vec![0u8; usize::try_from(size).map_err(std::io::Error::other)?];
+		// SAFETY: fd is live, name is NUL-terminated, and value is writable for its
+		// size.
+		let read =
+			unsafe { libc::fgetxattr(fd, cname.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+		if read < 0 {
+			return Err(std::io::Error::last_os_error());
+		}
+		value.truncate(read as usize);
+		Ok(Some(value))
+	}
+
+	#[cfg(target_os = "linux")]
 	fn set_linux_xattr(path: &Path, name: &[u8], value: &[u8]) -> std::io::Result<()> {
 		use std::{ffi::CString, os::unix::ffi::OsStrExt};
 		let path = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
@@ -1178,5 +1228,59 @@ mod tests {
 			.expect("read ACL")
 			.expect("ACL preserved");
 		assert_eq!(preserved, acl, "named ACL and denied owning-group entry must be preserved");
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn write_atomic_installs_target_acl_before_staging_bytes() {
+		const ACCESS: &[u8] = b"system.posix_acl_access";
+		const DEFAULT: &[u8] = b"system.posix_acl_default";
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		fs::write(&target, "old").expect("write target");
+
+		// The parent grants a named principal read by default; the target denies
+		// it while leaving read in the ACL mask. Without an early target ACL the
+		// staged sibling inherits the broader parent ACL and is readable.
+		// Entries follow the kernel's required ACL order: user_obj, named user,
+		// group_obj, mask, other.
+		let default_acl = posix_acl_v2(&[
+			(0x01, 7, u32::MAX),
+			(0x02, 4, 65534),
+			(0x04, 5, u32::MAX),
+			(0x10, 5, u32::MAX),
+			(0x20, 5, u32::MAX),
+		]);
+		let target_acl = posix_acl_v2(&[
+			(0x01, 6, u32::MAX),
+			(0x02, 0, 65534),
+			(0x04, 4, u32::MAX),
+			(0x10, 4, u32::MAX),
+			(0x20, 4, u32::MAX),
+		]);
+		if set_linux_xattr(root.path(), DEFAULT, &default_acl).is_err()
+			|| set_linux_xattr(&target, ACCESS, &target_acl).is_err()
+		{
+			return;
+		}
+
+		let expected = target_acl.clone();
+		unix::set_before_write_hook(Box::new(move |fd| {
+			assert_eq!(
+				fd_xattr(fd, ACCESS).expect("read staged ACL"),
+				Some(expected),
+				"the target ACL must be installed before any staged bytes exist"
+			);
+			// SAFETY: zero is a valid initialized representation of stat.
+			let mut staged: libc::stat = unsafe { std::mem::zeroed() };
+			// SAFETY: fd is live and staged is writable for its full size.
+			assert_eq!(unsafe { libc::fstat(fd, &raw mut staged) }, 0);
+			assert_eq!(staged.st_size, 0, "no payload may be staged before the ACL is applied");
+		}));
+		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect("atomic replace with inherited default ACL");
+		assert_eq!(fs::read_to_string(&target).expect("read target"), "new");
+		assert_eq!(linux_xattr(&target, ACCESS).expect("read ACL"), Some(target_acl));
 	}
 }

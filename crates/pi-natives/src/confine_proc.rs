@@ -14,7 +14,7 @@
 use napi::Result;
 use napi_derive::napi;
 
-/// Kill every process of the current user that runs under a confined-shell
+/// Detect every process of the current user that runs under a confined-shell
 /// profile granting `inside` but not `outside`, and return how many were
 /// signalled.
 ///
@@ -29,6 +29,11 @@ use napi_derive::napi;
 /// matching process exists instead of signalling a raw PID. The scan repeats
 /// until a pass finds none, so children forked during the sweep are caught too.
 /// Other platforms have no confined shell and return zero.
+///
+/// macOS has no identity-bound signal primitive, so this function never
+/// terminates a process there: it returns an `Unsupported` error when a
+/// matching process exists, and the caller must end it by other means. The
+/// advertised capability is detection plus fail-closed refusal, not cleanup.
 #[napi]
 pub fn confined_sandbox_kill(inside: String, outside: String) -> Result<u32> {
 	#[cfg(target_os = "macos")]
@@ -276,8 +281,8 @@ mod macos {
 				// matching confined process exists rather than signalling a raw PID.
 				Err(io::Error::new(
 					io::ErrorKind::Unsupported,
-					"confined sandbox cleanup requires an identity-bound signal primitive unavailable \
-					 on Darwin",
+					"confined sandbox cleanup is unsupported on Darwin: no identity-bound signal \
+					 primitive is available, so a matching process is detected but never signalled",
 				))
 			},
 			own,
@@ -392,7 +397,7 @@ mod tests {
 		let err = kill_sandboxed(&canonical(&ours.join("home")), &canonical(&ours))
 			.expect_err("Darwin must fail closed without an identity-bound signal primitive");
 		assert!(
-			err.to_string().contains("identity-bound signal primitive"),
+			err.to_string().contains("detected but never signalled"),
 			"unexpected fail-closed error: {err}"
 		);
 		assert!(alive(detached), "the confined process must not be signalled by raw PID");
