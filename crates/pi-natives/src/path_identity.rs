@@ -3129,7 +3129,6 @@ mod publication {
 }
 #[cfg(unix)]
 pub(crate) mod platform {
-	#[cfg(target_os = "linux")]
 	use std::os::unix::fs::MetadataExt;
 	#[cfg(test)]
 	use std::sync::{Mutex, OnceLock, mpsc};
