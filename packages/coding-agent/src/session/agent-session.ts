@@ -28108,14 +28108,20 @@ export class AgentSession {
 		this.agent.setThinkingLevel(toReasoningEffort(thinkingLevel));
 		if (thinkingLevelChanged) {
 			const event: AgentSessionEvent = { type: "thinking_level_changed", thinkingLevel };
-			for (const listener of this.#eventListenerSnapshot) {
-				deliverSessionEvent(listener, event, () => {
-					logger.warn("Default model selection event listener failed", {
-						code: "default_model_selection_listener_failed",
-						disposition: "continue",
+			// Selection admission must not leak into subscriber continuations: a
+			// listener reacting to the published model pick (for example after an
+			// Esc abort resumes a queued default selection) would otherwise hit
+			// same-session reentrancy on its next guarded session control.
+			this.#sessionAdmissionContext.exit(() => {
+				for (const listener of this.#eventListenerSnapshot) {
+					deliverSessionEvent(listener, event, () => {
+						logger.warn("Default model selection event listener failed", {
+							code: "default_model_selection_listener_failed",
+							disposition: "continue",
+						});
 					});
-				});
-			}
+				}
+			});
 		}
 		this.#applyPreparedDefaultModelSelectionPrompt(systemPrompt);
 		try {
