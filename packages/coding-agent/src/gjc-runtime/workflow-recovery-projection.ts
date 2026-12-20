@@ -525,8 +525,27 @@ async function orphanArchitectRecovery(
 	if (!validStageN(plannerReceipt.stageN) || !validStageN(criticStageN) || criticStageN < plannerReceipt.stageN) {
 		return undefined;
 	}
-	if (rows.some(row => row.stage === "architect" && row.stage_n === criticStageN)) return undefined;
-	const artifactName = `stage-${String(criticStageN).padStart(2, "0")}-architect.md`;
+	let names: string[];
+	try {
+		names = await fs.readdir(runDir);
+	} catch {
+		return undefined;
+	}
+	const candidates = names.filter(name => {
+		const match = /^stage-(\d{2,3})-architect\.md$/.exec(name);
+		if (!match) return false;
+		const stageN = Number(match[1]);
+		return (
+			validStageN(stageN) &&
+			name === `stage-${String(stageN).padStart(2, "0")}-architect.md` &&
+			stageN >= plannerReceipt.stageN &&
+			stageN <= criticStageN &&
+			!rows.some(row => row.stage === "architect" && row.stage_n === stageN)
+		);
+	});
+	if (candidates.length !== 1) return undefined;
+	const artifactName = candidates[0]!;
+	const stageN = Number(artifactName.split("-")[1]);
 	const artifactPath = await resolveRalplanArtifactPath(runDir, artifactName, plansRoot);
 	const artifact = artifactPath ? await readArtifactWithDigest(artifactPath) : undefined;
 	if (!artifact || !artifactPath) return undefined;
@@ -540,12 +559,12 @@ async function orphanArchitectRecovery(
 				plannerPath: plannerReceipt.path,
 				plannerSha256: plannerReceipt.sha256,
 				plannerStageN: plannerReceipt.stageN,
-				distinctPlannerStageN: plannerReceipt.stageN !== criticStageN,
+				distinctPlannerStageN: plannerReceipt.stageN !== stageN,
 				artifactPath,
 				sha256: artifact.sha256,
 				runId: input.runId,
 				sessionId: input.sessionId,
-				stageN: criticStageN,
+				stageN,
 				verdict,
 			})
 			.trim(),

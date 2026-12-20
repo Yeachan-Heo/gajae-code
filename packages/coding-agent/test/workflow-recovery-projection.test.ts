@@ -819,6 +819,45 @@ describe("workflow recovery projection (#4560)", () => {
 		expect(detail).not.toContain(`--artifact ${architectPath}`);
 	});
 
+	it("recovers an unindexed Architect receipt from an earlier distinct review stage", async () => {
+		const runId = "critic-okay-orphan-architect-stage-2";
+		const runDir = ralplanRunDir(tempDir.path(), runId);
+		const plannerSha = crypto.createHash("sha256").update(FINAL_PLAN).digest("hex");
+		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
+		await Bun.write(path.join(runDir, "stage-03-critic.md"), "## Verdict\n**OKAY**\n");
+		const architectContent = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n";
+		const architectPath = path.join(runDir, "stage-02-architect.md");
+		await Bun.write(architectPath, architectContent);
+		await Bun.write(
+			path.join(runDir, "index.jsonl"),
+			[
+				{ stage: "planner", stage_n: 1, path: "stage-01-planner.md", sha256: plannerSha },
+				{ stage: "critic", stage_n: 3, path: "stage-03-critic.md", sha256: "bb" },
+			]
+				.map(row => JSON.stringify(row))
+				.join("\n"),
+		);
+		await Bun.write(
+			path.join(tempDir.path(), ".gjc", `_session-${SESSION_ID}`, "state", "ralplan-state.json"),
+			JSON.stringify({
+				run_id: runId,
+				last_review_verdict: "OKAY",
+				last_review_verdict_lane: "critic",
+				last_review_verdict_stage_n: 3,
+			}),
+		);
+		const projection = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
+		expect(projection?.nextAction.actionClass).toBe("run-plan-review");
+		const detail = projection?.nextAction.detail ?? "";
+		expect(detail).toContain("Recover the unindexed Architect receipt");
+		expect(detail).toContain(architectPath);
+		expect(detail).toContain(crypto.createHash("sha256").update(architectContent).digest("hex"));
+		expect(detail).toContain(
+			`gjc ralplan --write --stage architect --stage_n 2 --artifact-env GJC_RALPLAN_ARTIFACT --lane-verdict CLEAR --json`,
+		);
+		expect(detail).toContain("The Planner stage_n is distinct from the Architect stage_n 2;");
+	});
+
 	it.each([
 		["missing", undefined],
 		["critic-heading", "## Verdict\n**CLEAR**\n"],
