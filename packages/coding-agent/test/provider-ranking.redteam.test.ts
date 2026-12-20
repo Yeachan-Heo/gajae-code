@@ -320,6 +320,7 @@ describe("/provider preset CLI surface", () => {
 			"minimax-cn",
 			"airub",
 			"atlara",
+			"bf16",
 			"cheaper-inference",
 			"cloudgpu",
 			"hopscotch",

@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getProjectDir, setProjectDir } from "@gajae-code/utils";
+import { registerOwnedDeletionRoot, safeRm } from "../../../../scripts/safe-cleanup";
 import {
 	resolveAutoChdirWorkspace,
 	resolveLegacyAutoChdirResumeCwds,
@@ -11,11 +12,22 @@ import {
 import { maybeAutoChdir } from "../../src/main";
 
 async function withSandbox<T>(fn: (sandbox: string) => Promise<T>): Promise<T> {
-	const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-auto-chdir-"));
+	const sandbox = path.join(os.tmpdir(), `gjc-auto-chdir-${crypto.randomUUID()}`);
+	const forgetGrant = registerOwnedDeletionRoot(sandbox);
+	try {
+		await fs.mkdir(sandbox);
+	} catch (error) {
+		forgetGrant();
+		throw error;
+	}
 	try {
 		return await fn(sandbox);
 	} finally {
-		await fs.rm(sandbox, { recursive: true, force: true });
+		try {
+			await safeRm(sandbox, { recursive: true, force: true });
+		} finally {
+			forgetGrant();
+		}
 	}
 }
 
