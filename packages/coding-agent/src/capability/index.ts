@@ -138,6 +138,7 @@ async function assertExplicitHomeRoots(
 	explicitAgentDir: boolean,
 	providerIds: ReadonlySet<string>,
 	isolatedHome: boolean,
+	skipNativeProjectRoot = false,
 ): Promise<void> {
 	const userRoots = new Map<string, string>();
 	const projectRoots = new Map<string, { label: string; walksAncestors: boolean }>();
@@ -171,9 +172,11 @@ async function assertExplicitHomeRoots(
 	const usesSsh = providerIds.has("ssh-json");
 	if ((usesNative || usesSsh) && !explicitAgentDir)
 		addUserRoot(path.join(canonicalHome, getConfigDirName(), "agent"), "user agent directory");
-	if (usesNative || usesSsh) {
+	if (usesSsh || (usesNative && !skipNativeProjectRoot)) {
 		// Native and SSH project discovery are fixed to `.gjc`; configured project
 		// roots are validated only by adapters that actually consume them below.
+		// A native MCP load that explicitly excludes the project scope never reads
+		// this root, so validating it would reject an unused project link.
 		addProjectRoot(".gjc", "native/SSH project registry root");
 	}
 
@@ -514,7 +517,18 @@ export async function loadCapabilityForHome<T>(
 			: path.join(canonicalHome, getConfigDirName(), "agent");
 	const userAgentStats = await fs.stat(userAgentDir, { bigint: true }).catch(() => null);
 	const userAgentIdentity = userAgentStats ? { dev: userAgentStats.dev, ino: userAgentStats.ino } : null;
-	await assertExplicitHomeRoots(canonicalHome, cwd, Boolean(options.agentDir), effectiveProviderIds, isolatedHome);
+	const skipNativeProjectRoot =
+		capability.id === "mcps" &&
+		isolatedOptions.excludeProjectScope === true &&
+		effectiveProviderIds.has("native");
+	await assertExplicitHomeRoots(
+		canonicalHome,
+		cwd,
+		Boolean(options.agentDir),
+		effectiveProviderIds,
+		isolatedHome,
+		skipNativeProjectRoot,
+	);
 	const repoRootCandidate = await findRepoRoot(cwd, canonicalHome, {
 		isolatedHome,
 		homeIdentity,

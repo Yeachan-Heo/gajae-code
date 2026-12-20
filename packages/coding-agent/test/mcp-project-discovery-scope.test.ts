@@ -186,4 +186,94 @@ describe("MCP project discovery scope", () => {
 		expect(result.items[0]?.command).toBe("user-bin");
 		expect(result.items[0]?._source.level).toBe("user");
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"skips the unused native project root check when explicit-home MCP excludes project scope",
+		async () => {
+			vi.restoreAllMocks();
+			const isolatedProject = path.join(tempHome, "linked-project");
+			const outsideRoot = path.join(rootDir, "outside-gjc");
+			await fs.mkdir(isolatedProject, { recursive: true });
+			await writeJson(path.join(outsideRoot, "mcp.json"), {
+				mcpServers: { escaped: { type: "stdio", command: "escaped-bin" } },
+			});
+			await fs.symlink(outsideRoot, path.join(isolatedProject, ".gjc"), "dir");
+			await writeJson(path.join(agentDir, "mcp.json"), {
+				mcpServers: { user: { type: "stdio", command: "user-bin" } },
+			});
+
+			const result = await loadCapabilityForHome<MCPServer>(mcpCapability.id, tempHome, {
+				cwd: isolatedProject,
+				providers: ["native"],
+				excludeProjectScope: true,
+			});
+
+			expect(result.items.map(server => server.name)).toEqual(["user"]);
+			expect(result.items[0]?._source.level).toBe("user");
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"still validates the native project root when project scope is not excluded",
+		async () => {
+			vi.restoreAllMocks();
+			const isolatedProject = path.join(tempHome, "linked-project-default");
+			const outsideRoot = path.join(rootDir, "outside-gjc-default");
+			await fs.mkdir(isolatedProject, { recursive: true });
+			await fs.mkdir(outsideRoot, { recursive: true });
+			await fs.symlink(outsideRoot, path.join(isolatedProject, ".gjc"), "dir");
+
+			await expect(
+				loadCapabilityForHome<MCPServer>(mcpCapability.id, tempHome, {
+					cwd: isolatedProject,
+					providers: ["native"],
+				}),
+			).rejects.toThrow(/escapes the supplied home/);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"still rejects a user agent root link when explicit-home MCP excludes project scope",
+		async () => {
+			const boundaryHome = path.join(rootDir, "boundary-home");
+			const outsideAgent = path.join(rootDir, "outside-agent");
+			const boundaryProject = path.join(boundaryHome, "project");
+			await fs.mkdir(path.join(boundaryHome, ".gjc"), { recursive: true });
+			await fs.mkdir(boundaryProject, { recursive: true });
+			await writeJson(path.join(outsideAgent, "mcp.json"), {
+				mcpServers: { escaped: { type: "stdio", command: "escaped-bin" } },
+			});
+			await fs.symlink(outsideAgent, path.join(boundaryHome, ".gjc", "agent"), "dir");
+
+			await expect(
+				loadCapabilityForHome<MCPServer>(mcpCapability.id, boundaryHome, {
+					cwd: boundaryProject,
+					providers: ["native"],
+					excludeProjectScope: true,
+				}),
+			).rejects.toThrow(/escapes the supplied home/);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"keeps non-native project root validation when project scope is excluded",
+		async () => {
+			vi.restoreAllMocks();
+			const isolatedProject = path.join(tempHome, "linked-mcp-json");
+			const outsideConfig = path.join(rootDir, "outside-mcp.json");
+			await fs.mkdir(isolatedProject, { recursive: true });
+			await writeJson(outsideConfig, {
+				mcpServers: { escaped: { type: "stdio", command: "escaped-bin" } },
+			});
+			await fs.symlink(outsideConfig, path.join(isolatedProject, "mcp.json"), "file");
+
+			await expect(
+				loadCapabilityForHome<MCPServer>(mcpCapability.id, tempHome, {
+					cwd: isolatedProject,
+					providers: ["mcp-json"],
+					excludeProjectScope: true,
+				}),
+			).rejects.toThrow(/escapes the supplied home/);
+		},
+	);
 });
