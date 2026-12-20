@@ -8,6 +8,7 @@ import { hasFsCode } from "@gajae-code/utils";
 import { isSessionTranscriptFileName } from "./format";
 import type { ManagedFileSnapshot } from "./inspection";
 import {
+	canonicalDeviceId,
 	captureManagedFileNoFollow,
 	captureManagedFileNoFollowBounded,
 	captureManagedFilePrefixNoFollow,
@@ -131,15 +132,17 @@ export const ManagedSessionScopeTestHooks: {
 	beforeVerifiedDelete?: (event: ManagedVerifiedDeleteTestEvent) => void | Promise<void>;
 	beforeManagedLockRelease?: (event: ManagedLockReleaseTestEvent) => void | Promise<void>;
 	afterCandidatePreflight?: (event: { readonly sessionId?: string }) => void;
+	platform?: NodeJS.Platform;
+	resolveDirectoryIdentity?: (pathname: string) => NativeIdentity;
 } = {};
 
-type NativeIdentity =
+export type NativeIdentity =
 	| { ok: true; platform: "posix" | "win32"; canonicalPath: string }
 	| { ok: false; code: NativeIdentityFailureCode };
 
 type CanonicalNativeIdentity = Extract<NativeIdentity, { ok: true }>;
 
-type NativeIdentityFailureCode =
+export type NativeIdentityFailureCode =
 	| "access_denied"
 	| "not_found"
 	| "not_directory"
@@ -196,7 +199,7 @@ export function verifyExistingManagedScopeDirectory(pathname: string) {
 	const verified = nativeScope().verifyOwnerOnlyPathSecurityExpected(
 		pathname,
 		"directory",
-		expected.dev,
+		canonicalDeviceId(expected.dev),
 		expected.ino,
 	);
 	const current = fs.lstatSync(pathname, { bigint: true });

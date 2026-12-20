@@ -71,12 +71,15 @@ function nativeScope(): NativeManagedScope {
 
 import { hasFsCode, logger, pathIsWithin } from "@gajae-code/utils";
 import {
+	captureManagedDirectoryIdentity,
 	captureManagedFileNoFollow,
 	captureManagedFileNoFollowBounded,
 	MANAGED_ARTIFACT_MAX_FILES,
 	MANAGED_ARTIFACT_MAX_TOTAL_BYTES,
 	MANAGED_SESSION_READ_RANGE_MAX_BYTES,
+	type ManagedDirectoryIdentity,
 	type ManagedFileSnapshot,
+	matchManagedDirectoryIdentity,
 	validateManagedArtifactTree,
 	validateNativeSecurityResult,
 } from "../../sdk/session-readonly/inspection";
@@ -127,6 +130,7 @@ import {
 	publishManagedTombstone,
 	reapScrubbedProtocolRemnantsSync,
 	retainManagedDirectoryAuthority,
+	revalidateManagedDirectoryRoot,
 } from "./managed-session-storage";
 import { MANAGED_SESSION_TRANSACTION_LOCK_PREFIX } from "./managed-session-transaction";
 import {
@@ -219,15 +223,15 @@ export interface ManagedCandidateWriteAuthority {
 
 const managedRoots = new WeakMap<ManagedScope, ReturnType<typeof prepareManagedDirectoryRoot>>();
 
-const managedDirectoryIdentities = new WeakMap<ManagedScope, { dev: bigint; ino: bigint }>();
+const managedDirectoryIdentities = new WeakMap<ManagedScope, ManagedDirectoryIdentity>();
 const managedDirectoryAuthorities = new WeakMap<ManagedScope, RecoveryFsRoot | undefined>();
 const boundManagedWriteAuthorities = new WeakMap<ManagedScope, ManagedCandidateWriteAuthority>();
 const readManagedGcScopeIdentities = new WeakMap<
 	ManagedScope,
 	{
-		readonly configuredRoot: { readonly path: string; readonly dev: bigint; readonly ino: bigint };
-		readonly profile: { readonly path: string; readonly dev: bigint; readonly ino: bigint };
-		readonly sessions: { readonly path: string; readonly dev: bigint; readonly ino: bigint };
+		readonly configuredRoot: { readonly path: string; readonly identity: ManagedDirectoryIdentity };
+		readonly profile: { readonly path: string; readonly identity: ManagedDirectoryIdentity };
+		readonly sessions: { readonly path: string; readonly identity: ManagedDirectoryIdentity };
 	}
 >();
 
@@ -248,26 +252,60 @@ function bindManagedWriteAuthority(scope: ManagedScope, authority: ManagedCandid
 	boundManagedWriteAuthorities.set(scope, authority);
 }
 
+function managedScopePlatform(scope: ManagedScope): NodeJS.Platform {
+	if (ManagedSessionScopeTestHooks.platform !== undefined) return ManagedSessionScopeTestHooks.platform;
+	return scope.platform === "win32" || process.platform === "win32" ? "win32" : process.platform;
+}
+
+function captureScopeManagedDirectoryIdentity(
+	scope: ManagedScope,
+	pathname: string,
+	stat: fs.BigIntStats,
+): ManagedDirectoryIdentity {
+	return captureManagedDirectoryIdentity(
+		pathname,
+		stat,
+		managedScopePlatform(scope),
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+	);
+}
+
+/**
+ * Revalidate a managed directory against its captured identity.
+ *
+ * A same-inode directory on a different `dev` is the shape a remount, drive-letter
+ * change or volume-serial change leaves behind (#6750). On Windows the stable
+ * Volume GUID path identifies the volume independently of its serial; accept the
+ * serial renumbering only when that volume identity still matches. POSIX and any
+ * volume-identity mismatch stay refused.
+ */
+function revalidateManagedDirectoryIdentity(
+	scope: ManagedScope,
+	pathname: string,
+	current: fs.BigIntStats,
+	expected: ManagedDirectoryIdentity,
+): ManagedDirectoryIdentity {
+	const platform = managedScopePlatform(scope);
+	const match = matchManagedDirectoryIdentity(
+		pathname,
+		current,
+		expected,
+		platform,
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+	);
+	if (match === "same") return expected;
+	if (match === "volume_renumbered") return captureScopeManagedDirectoryIdentity(scope, pathname, current);
+	if (match === "volume_changed") throw new Error("volume_identity_changed");
+	throw new Error("Managed session directory changed");
+}
+
 /** A prepared scope is a retained authority boundary, not a path that may be re-adopted. */
 function assertRetainedManagedDirectoryIdentity(scope: ManagedScope): void {
 	const expected = managedDirectoryIdentities.get(scope);
 	if (!expected) return;
-	assertSameManagedDirectoryIdentity(fs.lstatSync(scope.directoryPath, { bigint: true }), expected);
-}
-
-/**
- * Fence a managed directory to the identity it was bound with. The decision is
- * the same for every mismatch; only the reported reason differs. The same
- * inode on a different `dev` is the shape a remount, drive-letter change or
- * volume-serial change leaves behind (#6750). It is still refused, because an
- * inode is only unique within one volume, but it is named so an operator is
- * not sent looking for a corrupted binding.
- */
-function assertSameManagedDirectoryIdentity(current: fs.BigIntStats, expected: { dev: bigint; ino: bigint }): void {
-	if (!current.isDirectory() || current.isSymbolicLink()) throw new Error("Managed session directory changed");
-	if (current.dev === expected.dev && current.ino === expected.ino) return;
-	if (current.ino === expected.ino) throw new Error("volume_identity_changed");
-	throw new Error("Managed session directory changed");
+	const current = fs.lstatSync(scope.directoryPath, { bigint: true });
+	const refreshed = revalidateManagedDirectoryIdentity(scope, scope.directoryPath, current, expected);
+	if (refreshed !== expected) managedDirectoryIdentities.set(scope, refreshed);
 }
 
 export function managedDirectoryAuthorityForScope(scope: ManagedScope): RecoveryFsRoot | undefined {
@@ -275,7 +313,7 @@ export function managedDirectoryAuthorityForScope(scope: ManagedScope): Recovery
 	return managedDirectoryAuthorities.get(scope);
 }
 
-export function managedDirectoryIdentityForScope(scope: ManagedScope): { dev: bigint; ino: bigint } {
+export function managedDirectoryIdentityForScope(scope: ManagedScope): ManagedDirectoryIdentity {
 	const identity = managedDirectoryIdentities.get(scope);
 	if (!identity) throw new Error("Managed session directory identity was not prepared");
 	return identity;
@@ -307,7 +345,11 @@ function scopeRoot(scope: ManagedScope, policy: ManagedSessionSecurityPolicy = "
 		return bound.rootAuthority;
 	}
 	const retained = managedRoots.get(scope);
-	if (retained) return retained;
+	if (retained) {
+		const refreshed = revalidateManagedDirectoryRoot(retained);
+		if (refreshed !== retained) managedRoots.set(scope, refreshed);
+		return refreshed;
+	}
 	const root = prepareManagedDirectoryRoot(configuredRootPath(scope), policy);
 	managedRoots.set(scope, root);
 	return root;
@@ -527,6 +569,7 @@ export function resolveManagedGcScopeForRead(input: ManagedScopeInput): ManagedS
 			scope.directoryName !== `v2-${scopeDigest(scope.platform, scope.canonicalCwd)}`
 		)
 			throw new Error("managed_gc_scope_authority_mismatch");
+		const platform = managedScopePlatform(scope);
 		const captureDirectory = (pathname: string) => {
 			const stat = fs.lstatSync(pathname, { bigint: true });
 			if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("managed_gc_scope_authority_mismatch");
@@ -536,7 +579,7 @@ export function resolveManagedGcScopeForRead(input: ManagedScopeInput): ManagedS
 				"directory",
 			);
 			if (!security.ok) throw new Error("managed_gc_scope_authority_mismatch");
-			return { path: pathname, dev: stat.dev, ino: stat.ino };
+			return { path: pathname, identity: captureScopeManagedDirectoryIdentity(scope, pathname, stat) };
 		};
 		const configuredRoot = captureDirectory(rootPath);
 		const profile = captureDirectory(scope.agentDir);
@@ -545,28 +588,40 @@ export function resolveManagedGcScopeForRead(input: ManagedScopeInput): ManagedS
 		const rootAuthority = managedDirectoryRoot(rootPath);
 		if (
 			rootAuthority.canonicalPath !== rootPath ||
-			rootAuthority.dev !== BigInt.asUintN(64, configuredRoot.dev) ||
-			rootAuthority.ino !== BigInt.asUintN(64, configuredRoot.ino)
+			rootAuthority.dev !== configuredRoot.identity.dev ||
+			rootAuthority.ino !== configuredRoot.identity.ino
 		)
 			throw new Error("managed_gc_scope_authority_mismatch");
 		const bindingPath = path.join(scope.directoryPath, MANAGED_SESSION_BINDING_FILE);
 		const binding = captureManagedFileNoFollow(bindingPath);
 		if (validateBindingRaw(scope, binding.bytes.toString("utf8")))
 			throw new Error("managed_gc_scope_authority_mismatch");
-		for (const expected of [configuredRoot, profile, sessions, scopeDirectory]) {
+		const revalidate = <T extends { path: string; identity: ManagedDirectoryIdentity }>(expected: T): T => {
 			const current = fs.lstatSync(expected.path, { bigint: true });
-			if (
-				!current.isDirectory() ||
-				current.isSymbolicLink() ||
-				current.dev !== expected.dev ||
-				current.ino !== expected.ino
-			)
-				throw new Error("managed_gc_scope_authority_mismatch");
-		}
+			const match = matchManagedDirectoryIdentity(
+				expected.path,
+				current,
+				expected.identity,
+				platform,
+				ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+			);
+			if (match === "same") return expected;
+			if (match === "volume_renumbered")
+				return { ...expected, identity: captureScopeManagedDirectoryIdentity(scope, expected.path, current) };
+			throw new Error("managed_gc_scope_authority_mismatch");
+		};
+		const verifiedConfiguredRoot = revalidate(configuredRoot);
+		const verifiedProfile = revalidate(profile);
+		const verifiedSessions = revalidate(sessions);
+		const verifiedScopeDirectory = revalidate(scopeDirectory);
 		managedRoots.set(scope, rootAuthority);
-		managedDirectoryIdentities.set(scope, { dev: scopeDirectory.dev, ino: scopeDirectory.ino });
+		managedDirectoryIdentities.set(scope, verifiedScopeDirectory.identity);
 		managedDirectoryAuthorities.set(scope, undefined);
-		readManagedGcScopeIdentities.set(scope, { configuredRoot, profile, sessions });
+		readManagedGcScopeIdentities.set(scope, {
+			configuredRoot: verifiedConfiguredRoot,
+			profile: verifiedProfile,
+			sessions: verifiedSessions,
+		});
 		return resolved;
 	} catch (error) {
 		return {
@@ -684,7 +739,10 @@ export async function ensureManagedScope(
 
 		const preparedDirectory = fs.lstatSync(scope.directoryPath, { bigint: true });
 		if (!preparedDirectory.isDirectory() || preparedDirectory.isSymbolicLink()) throw new Error("reparse_point");
-		managedDirectoryIdentities.set(scope, { dev: preparedDirectory.dev, ino: preparedDirectory.ino });
+		managedDirectoryIdentities.set(
+			scope,
+			captureScopeManagedDirectoryIdentity(scope, scope.directoryPath, preparedDirectory),
+		);
 		if (!managedDirectoryAuthorities.has(scope)) {
 			const authority = boundManagedWriteAuthorities.get(scope);
 			const retainedAuthority =
@@ -1264,16 +1322,14 @@ export function prepareManagedSessionScopeForWriteSync(
 		const preparedDirectory = fs.lstatSync(scope.directoryPath, { bigint: true });
 		if (!preparedDirectory.isDirectory() || preparedDirectory.isSymbolicLink())
 			throw new Error("Managed session directory changed");
+		const preparedIdentity = captureScopeManagedDirectoryIdentity(scope, scope.directoryPath, preparedDirectory);
 		stage = "retained_authority";
 		const retainedAuthority =
 			authority?.retainedAuthority &&
 			authority.retainedDirectory !== undefined &&
 			path.resolve(authority.retainedDirectory) === path.resolve(scope.directoryPath)
 				? authority.retainedAuthority
-				: retainManagedDirectoryAuthority(root, scope.directoryPath, {
-						dev: preparedDirectory.dev,
-						ino: preparedDirectory.ino,
-					});
+				: retainManagedDirectoryAuthority(root, scope.directoryPath, preparedIdentity);
 		const buildStore = () =>
 			new ManagedSessionDescendantStore(
 				root,
@@ -1326,8 +1382,13 @@ export function prepareManagedSessionScopeForWriteSync(
 		managedDirectoryAuthorities.set(scope, retainedAuthority);
 		stage = "scope_revalidate";
 		const directoryStat = fs.lstatSync(scope.directoryPath, { bigint: true });
-		assertSameManagedDirectoryIdentity(directoryStat, preparedDirectory);
-		managedDirectoryIdentities.set(scope, { dev: preparedDirectory.dev, ino: preparedDirectory.ino });
+		const revalidatedIdentity = revalidateManagedDirectoryIdentity(
+			scope,
+			scope.directoryPath,
+			directoryStat,
+			preparedIdentity,
+		);
+		managedDirectoryIdentities.set(scope, revalidatedIdentity);
 		if (validated) {
 			if (validated.kind !== "error") throw new Error("Unexpected managed scope binding result");
 			return {
@@ -1534,13 +1595,14 @@ function managedGcTrustedScope(scope: ManagedScope): ManagedGcTrustedScope {
 	if (readIdentities) {
 		for (const expected of [readIdentities.configuredRoot, readIdentities.profile, readIdentities.sessions]) {
 			const current = fs.lstatSync(expected.path, { bigint: true });
-			if (
-				!current.isDirectory() ||
-				current.isSymbolicLink() ||
-				current.dev !== expected.dev ||
-				current.ino !== expected.ino
-			)
-				throw new Error("managed_gc_scope_authority_mismatch");
+			const match = matchManagedDirectoryIdentity(
+				expected.path,
+				current,
+				expected.identity,
+				managedScopePlatform(scope),
+				ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+			);
+			if (match !== "same" && match !== "volume_renumbered") throw new Error("managed_gc_scope_authority_mismatch");
 		}
 		for (const pathname of [
 			readIdentities.configuredRoot.path,

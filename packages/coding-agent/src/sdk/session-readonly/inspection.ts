@@ -44,6 +44,101 @@ export function canonicalFileId(value: bigint): bigint {
 	return BigInt.asUintN(64, value);
 }
 
+/**
+ * Normalize a device identifier. Windows volume serials are u32 even when Bun
+ * exposes a sign-extended i32 `stat.dev`; other platforms keep the full u64.
+ */
+export function canonicalDeviceId(value: bigint, platform: NodeJS.Platform = process.platform): bigint {
+	if (platform !== "win32") return canonicalFileId(value);
+	if (value >= -(1n << 31n) && value < 1n << 32n) return BigInt.asUintN(32, value);
+	return canonicalFileId(value);
+}
+
+export interface ManagedDirectoryIdentity {
+	readonly dev: bigint;
+	readonly ino: bigint;
+	/** Stable Windows volume identity (`\\?\Volume{GUID}`), when available. */
+	readonly volumeGuid?: string;
+}
+
+type NativeDirectoryIdentityResult =
+	| { ok: true; platform: "posix" | "win32"; canonicalPath: string }
+	| { ok: false; code: string };
+
+type NativeDirectoryIdentityBindings = Pick<typeof import("@gajae-code/natives"), "canonicalExistingDirectoryIdentity">;
+
+const WINDOWS_VOLUME_GUID_PREFIX = /^(\\\\\?\\Volume\{[^}]+\})/i;
+
+/** Extract the stable volume GUID prefix from a Windows canonical identity path. */
+export function windowsVolumeGuidFromCanonicalPath(canonicalPath: string): string | undefined {
+	const match = WINDOWS_VOLUME_GUID_PREFIX.exec(canonicalPath);
+	return match?.[1]?.toLowerCase();
+}
+
+type DirectoryIdentityResolver = (pathname: string) => NativeDirectoryIdentityResult;
+
+function nativeDirectoryIdentity(pathname: string): NativeDirectoryIdentityResult {
+	const bindings = require("@gajae-code/natives") as NativeDirectoryIdentityBindings;
+	return bindings.canonicalExistingDirectoryIdentity(pathname) as NativeDirectoryIdentityResult;
+}
+
+/** Resolve the stable Windows volume GUID for a directory, or undefined outside Windows. */
+export function windowsVolumeGuidForDirectory(
+	pathname: string,
+	resolve: DirectoryIdentityResolver = nativeDirectoryIdentity,
+): string | undefined {
+	try {
+		const identity = resolve(pathname);
+		if (!identity.ok || identity.platform !== "win32") return undefined;
+		return windowsVolumeGuidFromCanonicalPath(identity.canonicalPath);
+	} catch {
+		return undefined;
+	}
+}
+
+/** Capture the identity used to fence a managed directory, including its stable Windows volume identity. */
+export function captureManagedDirectoryIdentity(
+	pathname: string,
+	stat: fs.BigIntStats,
+	platform: NodeJS.Platform = process.platform,
+	resolveVolume?: DirectoryIdentityResolver,
+): ManagedDirectoryIdentity {
+	const dev = canonicalDeviceId(stat.dev, platform);
+	const ino = canonicalFileId(stat.ino);
+	const volumeGuid = platform === "win32" ? windowsVolumeGuidForDirectory(pathname, resolveVolume) : undefined;
+	return volumeGuid === undefined ? { dev, ino } : { dev, ino, volumeGuid };
+}
+
+export type ManagedDirectoryIdentityMatch = "same" | "volume_renumbered" | "volume_changed" | "changed";
+
+/**
+ * Compare a directory's current stat identity with a previously captured one.
+ *
+ * A same-inode identity on a different device is only accepted on Windows when
+ * the independently resolved stable volume GUID matches: a volume serial can be
+ * renumbered while the volume and directory are unchanged. On every other
+ * platform, or when the stable volume identity differs, a dev mismatch stays a
+ * refusal so a different volume with a colliding file ID is never adopted.
+ */
+export function matchManagedDirectoryIdentity(
+	pathname: string,
+	current: fs.BigIntStats,
+	expected: ManagedDirectoryIdentity,
+	platform: NodeJS.Platform = process.platform,
+	resolveVolume?: DirectoryIdentityResolver,
+): ManagedDirectoryIdentityMatch {
+	if (!current.isDirectory() || current.isSymbolicLink()) return "changed";
+	const dev = canonicalDeviceId(current.dev, platform);
+	const ino = canonicalFileId(current.ino);
+	if (dev === expected.dev && ino === expected.ino) return "same";
+	if (ino !== expected.ino) return "changed";
+	if (platform === "win32" && expected.volumeGuid !== undefined) {
+		const volumeGuid = windowsVolumeGuidForDirectory(pathname, resolveVolume);
+		if (volumeGuid !== undefined && volumeGuid === expected.volumeGuid) return "volume_renumbered";
+	}
+	return "volume_changed";
+}
+
 const ACL_FAILURE_CODES = new Set(["acl_denied", "acl_io_error", "acl_present", "acl_malformed", "acl_unknown"]);
 const ACL_CLEAR_EVIDENCE = new Set(["cleared", "already_absent", "unsupported", "not_run"]);
 const GENERAL_FAILURE_CODES = new Set([
@@ -131,7 +226,7 @@ export function validateNativeSecurityResult(
 
 export function identity(stat: fs.BigIntStats, sha256 = ""): ManagedFileSnapshot["identity"] {
 	return {
-		dev: canonicalFileId(stat.dev),
+		dev: canonicalDeviceId(stat.dev),
 		ino: canonicalFileId(stat.ino),
 		nlink: stat.nlink,
 		size: Number(stat.size),

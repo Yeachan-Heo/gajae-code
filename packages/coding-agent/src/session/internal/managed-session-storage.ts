@@ -17,7 +17,9 @@ import type {
 import { isEnoent, logger } from "@gajae-code/utils";
 import { isProcessIncarnation, observeProcessIncarnation } from "../../sdk/broker/process-incarnation";
 import {
+	canonicalDeviceId,
 	canonicalFileId,
+	captureManagedDirectoryIdentity,
 	captureManagedFileNoFollow,
 	captureManagedFileNoFollowBounded,
 	captureManagedFileNoFollowLimit,
@@ -29,6 +31,7 @@ import {
 	MANAGED_SESSION_READ_RANGE_MAX_BYTES,
 	type ManagedFileIdentity,
 	type ManagedFileSnapshot,
+	matchManagedDirectoryIdentity,
 	sameIdentity,
 	U64_MAX,
 	validateManagedArtifactTree,
@@ -1336,6 +1339,7 @@ export interface ManagedDirectoryRoot {
 	readonly canonicalPath: string;
 	readonly dev: bigint;
 	readonly ino: bigint;
+	readonly volumeGuid?: string;
 }
 
 /**
@@ -1376,7 +1380,13 @@ export function managedDirectoryRoot(configuredRoot: string): ManagedDirectoryRo
 	const canonicalPath = fs.realpathSync.native(configuredRoot);
 	const stat = fs.lstatSync(canonicalPath, { bigint: true });
 	if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Unsafe managed root: ${configuredRoot}`);
-	return Object.freeze({ canonicalPath, dev: canonicalFileId(stat.dev), ino: canonicalFileId(stat.ino) });
+	const identity = captureManagedDirectoryIdentity(canonicalPath, stat);
+	return Object.freeze({
+		canonicalPath,
+		dev: identity.dev,
+		ino: identity.ino,
+		...(identity.volumeGuid === undefined ? {} : { volumeGuid: identity.volumeGuid }),
+	});
 }
 
 export function retainManagedDirectoryAuthority(
@@ -1390,7 +1400,7 @@ export function retainManagedDirectoryAuthority(
 	if (process.platform !== "linux" || ManagedSessionStorageTestHooks.forcePathBacked) return undefined;
 	const named = fs.lstatSync(resolved, { bigint: true });
 	if (!named.isDirectory() || named.isSymbolicLink()) throw new Error("Managed directory authority is unavailable");
-	if (expected && (canonicalFileId(named.dev) !== expected.dev || canonicalFileId(named.ino) !== expected.ino))
+	if (expected && (canonicalDeviceId(named.dev) !== expected.dev || canonicalFileId(named.ino) !== expected.ino))
 		throw new Error("Managed directory identity changed before retention");
 	const rootAuthority = nativeSessionStorage().openRecoveryFsRoot(root.canonicalPath);
 	try {
@@ -1415,7 +1425,7 @@ export function retainManagedDirectoryAuthority(
 			});
 		const authority = rootAuthority.retainManagedDirectory(
 			relative,
-			canonicalFileId(named.dev).toString(),
+			canonicalDeviceId(named.dev).toString(),
 			canonicalFileId(named.ino).toString(),
 		);
 		const recovery = authority.recoveryReaperMetrics();
@@ -1453,16 +1463,24 @@ function ensureDirectoryComponent(pathname: string): boolean {
 	return created;
 }
 
-export function assertManagedDirectoryRoot(root: ManagedDirectoryRoot): void {
+export function revalidateManagedDirectoryRoot(root: ManagedDirectoryRoot): ManagedDirectoryRoot {
 	const named = fs.lstatSync(root.canonicalPath, { bigint: true });
-	if (
-		!named.isDirectory() ||
-		named.isSymbolicLink() ||
-		canonicalFileId(named.dev) !== root.dev ||
-		canonicalFileId(named.ino) !== root.ino
-	) {
-		throw new Error(`Managed root authority changed: ${root.canonicalPath}`);
+	const match = matchManagedDirectoryIdentity(root.canonicalPath, named, root);
+	if (match === "same") return root;
+	if (match === "volume_renumbered") {
+		const identity = captureManagedDirectoryIdentity(root.canonicalPath, named);
+		return Object.freeze({
+			canonicalPath: root.canonicalPath,
+			dev: identity.dev,
+			ino: identity.ino,
+			...(identity.volumeGuid === undefined ? {} : { volumeGuid: identity.volumeGuid }),
+		});
 	}
+	throw new Error(`Managed root authority changed: ${root.canonicalPath}`);
+}
+
+export function assertManagedDirectoryRoot(root: ManagedDirectoryRoot): void {
+	revalidateManagedDirectoryRoot(root);
 }
 
 /** Verify the configured root without rewriting its ownership, mode, or ACLs. */
@@ -1608,7 +1626,7 @@ function verifyExistingManagedPathSecurity(
 		nativeSessionStorage().verifyOwnerOnlyPathSecurityExpected(
 			pathname,
 			kind,
-			canonicalFileId(expected.dev),
+			canonicalDeviceId(expected.dev),
 			canonicalFileId(expected.ino),
 		),
 		"verify",
@@ -1626,7 +1644,7 @@ function secureExistingManagedDirectory(pathname: string, kind: "directory" | "f
 		nativeSessionStorage().verifyOwnerOnlyPathSecurityExpected(
 			pathname,
 			kind,
-			canonicalFileId(named.dev),
+			canonicalDeviceId(named.dev),
 			canonicalFileId(named.ino),
 		),
 		"verify",
@@ -1644,7 +1662,7 @@ function secureExistingManagedDirectory(pathname: string, kind: "directory" | "f
 		nativeSessionStorage().repairOwnerOnlyPathSecurityExpected(
 			pathname,
 			kind,
-			canonicalFileId(named.dev),
+			canonicalDeviceId(named.dev),
 			canonicalFileId(named.ino),
 		),
 		"verify",
@@ -1811,13 +1829,13 @@ export class ManagedSessionDescendantStore {
 		const subtreeStat = fs.lstatSync(this.#baseDir, { bigint: true });
 		if (
 			expectedSubtreeRoot &&
-			(canonicalFileId(subtreeStat.dev) !== expectedSubtreeRoot.dev ||
+			(canonicalDeviceId(subtreeStat.dev) !== expectedSubtreeRoot.dev ||
 				canonicalFileId(subtreeStat.ino) !== expectedSubtreeRoot.ino)
 		)
 			throw new Error("Managed subtree authority changed during establishment");
 		this.#subtreeRoot = Object.freeze({
 			canonicalPath: this.#baseDir,
-			dev: canonicalFileId(subtreeStat.dev),
+			dev: canonicalDeviceId(subtreeStat.dev),
 			ino: canonicalFileId(subtreeStat.ino),
 		});
 		if (process.platform === "linux" && access === "read-write" && !ManagedSessionStorageTestHooks.forcePathBacked) {
@@ -1946,7 +1964,7 @@ export class ManagedSessionDescendantStore {
 		if (this.#access === "read-only" || !this.#authority) this.#assertPathBackedDirectoryChain(resolved);
 		const named = fs.lstatSync(resolved, { bigint: true });
 		if (!named.isDirectory() || named.isSymbolicLink()) throw new Error("managed_directory_identity_unavailable");
-		const dev = canonicalFileId(named.dev);
+		const dev = canonicalDeviceId(named.dev);
 		const ino = canonicalFileId(named.ino);
 		if (dev !== this.#subtreeRoot.dev) throw new Error("managed_directory_identity_unavailable");
 		if (this.#authority) {
@@ -1988,7 +2006,7 @@ export class ManagedSessionDescendantStore {
 			if (
 				!named.isDirectory() ||
 				named.isSymbolicLink() ||
-				canonicalFileId(named.dev) !== this.#subtreeRoot.dev ||
+				canonicalDeviceId(named.dev) !== this.#subtreeRoot.dev ||
 				canonicalFileId(named.ino) !== this.#subtreeRoot.ino
 			)
 				throw new Error("Managed descendant root binding changed");
@@ -2010,7 +2028,7 @@ export class ManagedSessionDescendantStore {
 			!retained.identity ||
 			!named.isDirectory() ||
 			named.isSymbolicLink() ||
-			retained.identity.dev !== canonicalFileId(named.dev).toString() ||
+			retained.identity.dev !== canonicalDeviceId(named.dev).toString() ||
 			retained.identity.dev !== this.#subtreeRoot.dev.toString() ||
 			retained.identity.ino !== this.#subtreeRoot.ino.toString() ||
 			retained.identity.ino !== canonicalFileId(named.ino).toString()
@@ -2064,7 +2082,7 @@ export class ManagedSessionDescendantStore {
 				(disappeared ||
 					(named?.isFile() &&
 						!named.isSymbolicLink() &&
-						canonicalFileId(named.dev) === expected.dev &&
+						canonicalDeviceId(named.dev) === expected.dev &&
 						canonicalFileId(named.ino) === expected.ino &&
 						named.nlink === 1n))
 			) {
@@ -2601,7 +2619,7 @@ export class ManagedSessionDescendantStore {
 		const named = fs.lstatSync(this.#resolve(relativePath), { bigint: true });
 		return Object.freeze({
 			canonicalPath: this.#resolve(relativePath),
-			dev: canonicalFileId(named.dev),
+			dev: canonicalDeviceId(named.dev),
 			ino: canonicalFileId(named.ino),
 		});
 	}
@@ -2987,7 +3005,7 @@ export class ManagedSessionDescendantStore {
 		for (const component of components.slice(0, -1)) {
 			current = path.join(current, component);
 			const stat = fs.lstatSync(current, { bigint: true });
-			if (!stat.isDirectory() || stat.isSymbolicLink() || canonicalFileId(stat.dev) !== this.#subtreeRoot.dev)
+			if (!stat.isDirectory() || stat.isSymbolicLink() || canonicalDeviceId(stat.dev) !== this.#subtreeRoot.dev)
 				throw new Error("Managed descendant path escapes retained store");
 		}
 	}
@@ -3108,7 +3126,7 @@ export class ManagedSessionDescendantStore {
 			if (
 				!rootBefore.isDirectory() ||
 				rootBefore.isSymbolicLink() ||
-				canonicalFileId(rootBefore.dev) !== this.#subtreeRoot.dev ||
+				canonicalDeviceId(rootBefore.dev) !== this.#subtreeRoot.dev ||
 				canonicalFileId(rootBefore.ino) !== this.#subtreeRoot.ino
 			)
 				throw new Error("Managed descendant root binding changed");
@@ -3194,7 +3212,7 @@ export class ManagedSessionDescendantStore {
 		if (
 			!rootBefore.isDirectory() ||
 			rootBefore.isSymbolicLink() ||
-			canonicalFileId(rootBefore.dev) !== this.#subtreeRoot.dev ||
+			canonicalDeviceId(rootBefore.dev) !== this.#subtreeRoot.dev ||
 			canonicalFileId(rootBefore.ino) !== this.#subtreeRoot.ino
 		)
 			throw new Error("Managed descendant root binding changed");
@@ -3541,7 +3559,7 @@ export class ManagedSessionDescendantStore {
 				size: BigInt(expected.identity.size),
 				mtimeNs: expected.identity.mtimeNs,
 				sha256: expected.identity.sha256,
-				parentDev: canonicalFileId(parent.dev),
+				parentDev: canonicalDeviceId(parent.dev),
 				parentIno: canonicalFileId(parent.ino),
 				quarantineName: `.gjc-remove-${process.pid}-${randomUUID()}`,
 			});
