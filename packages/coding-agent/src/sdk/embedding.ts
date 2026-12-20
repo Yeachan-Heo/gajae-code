@@ -137,7 +137,11 @@ export async function readEmbeddedTranscriptTail(
 	const manager = session.sessionManager;
 	const file = manager.getSessionFile();
 	const sessionId = manager.getSessionId();
+	const generation = manager.getSessionIdentityGeneration();
+	const current = () => session.sessionManager === manager && manager.getSessionIdentityGeneration() === generation &&
+		manager.getSessionId() === sessionId && manager.getSessionFile() === file;
 	const before = file ? await stampTranscript(file, sessionId) : undefined;
+	if (!current()) return undefined;
 	if (before && before.size > BigInt(RESUME_TRANSCRIPT_MAX_BYTES)) {
 		transcriptTails.delete(manager);
 		return undefined;
@@ -155,7 +159,7 @@ export async function readEmbeddedTranscriptTail(
 	if (!file) return undefined;
 	const readStartedNs = BigInt(Date.now()) * 1_000_000n;
 	const read = await readBoundedTranscript(file);
-	if (!read) return undefined;
+	if (!read || !current()) return undefined;
 	let entries: FileEntry[];
 	try {
 		entries = parseSessionEntries(new TextDecoder("utf-8", { fatal: true }).decode(read.bytes));

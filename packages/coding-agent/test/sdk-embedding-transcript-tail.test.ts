@@ -47,6 +47,20 @@ test("reports the committed tail and the tail this session holds once another pr
 	expect(isEmbeddedAppendRefused({ sessionManager: app })).toBe(true);
 });
 
+test("does not return the old transcript after the session swaps managers during a read", async () => {
+	const { cwd, destination } = await store();
+	const first = SessionManager.create(cwd, destination);
+	const second = SessionManager.create(cwd, destination);
+	cleanups.push(() => first.close(), () => second.close());
+	first.appendMessage(user("first"));
+	await first.ensureOnDisk();
+	await first.flush();
+	const session = { sessionManager: first };
+	const pending = readEmbeddedTranscriptTail(session);
+	session.sessionManager = second;
+	expect(await pending).toBeUndefined();
+});
+
 // Managed sessions on Windows cannot activate cold sidecars.
 test.skipIf(process.platform === "win32")("a cold session keeps its held tail after another process appends", async () => {
 	const { cwd, destination } = await store();
@@ -158,6 +172,7 @@ test.skipIf(process.platform === "win32")("has no tail for a FIFO without blocki
 	const manager = {
 		getSessionFile: () => fifo,
 		getSessionId: () => "fifo",
+		getSessionIdentityGeneration: () => 0,
 		lastHeldEntryId: () => null,
 	} as unknown as SessionManager;
 	expect(await readEmbeddedTranscriptTail({ sessionManager: manager })).toBeUndefined();
@@ -192,6 +207,7 @@ test("a transcript replaced past the cap after the pre-read stat is refused with
 	const manager = {
 		getSessionFile: () => file,
 		getSessionId: () => "s",
+		getSessionIdentityGeneration: () => 0,
 		lastHeldEntryId: () => null,
 	} as unknown as SessionManager;
 	const oversized = path.join(directory, "oversized.jsonl");
