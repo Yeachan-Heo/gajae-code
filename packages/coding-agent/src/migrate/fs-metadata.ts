@@ -12,6 +12,7 @@ export interface XattrOps {
 export const FsMetadataTestHooks: {
 	xattrOps?: XattrOps;
 	windowsAclOps?: WindowsAclOps;
+	windowsStreamOps?: WindowsStreamOps;
 } = {};
 
 type ErrnoPointer = Parameters<typeof read.i32>[0];
@@ -57,7 +58,7 @@ export interface WindowsAclOps {
 	lastError(): number;
 }
 
-interface WindowsStreamOps {
+export interface WindowsStreamOps {
 	findFirstStreamW(
 		path: ReturnType<typeof ptr>,
 		infoLevel: number,
@@ -120,6 +121,7 @@ let windowsStreamOpsCache: WindowsStreamOps | undefined;
 const WIN32_FIND_STREAM_DATA_CHARS = 260 + 36;
 const ERROR_HANDLE_EOF = 38;
 const ERROR_FILE_NOT_FOUND = 2;
+const ERROR_INVALID_PARAMETER = 87;
 const GENERIC_READ = 0x80000000;
 const GENERIC_WRITE = 0x40000000;
 const FILE_SHARE_READ = 0x00000001;
@@ -309,6 +311,8 @@ function windowsAclOps(): WindowsAclOps {
 }
 
 function windowsStreamOps(): WindowsStreamOps {
+	const hook = FsMetadataTestHooks.windowsStreamOps;
+	if (hook) return hook;
 	if (windowsStreamOpsCache) return windowsStreamOpsCache;
 	const kernel32 = dlopen("kernel32.dll", {
 		FindFirstStreamW: {
@@ -480,7 +484,7 @@ function copyWindowsNamedDataStream(source: string, target: string, streamName: 
 	}
 }
 
-function copyWindowsNamedDataStreams(source: string, target: string): void {
+export function copyWindowsNamedDataStreams(source: string, target: string): void {
 	const ops = windowsStreamOps();
 	const findData = new BigUint64Array(1 + Math.ceil((WIN32_FIND_STREAM_DATA_CHARS * 2) / 8));
 	const sourceWide = widePath(source);
@@ -488,7 +492,11 @@ function copyWindowsNamedDataStreams(source: string, target: string): void {
 	const handleNumber = windowsHandleNumber(handle);
 	if (handleNumber === undefined) {
 		const error = ops.lastError();
-		if (error === ERROR_HANDLE_EOF || error === ERROR_FILE_NOT_FOUND) return;
+		// ERROR_INVALID_PARAMETER is the documented FindFirstStreamW result when the
+		// filesystem does not support named streams; treat it as an empty stream set.
+		if (error === ERROR_HANDLE_EOF || error === ERROR_FILE_NOT_FOUND || error === ERROR_INVALID_PARAMETER) {
+			return;
+		}
 		throw new Error(`failed to enumerate destination named streams: Windows error ${error}`);
 	}
 	try {
@@ -509,6 +517,10 @@ function copyWindowsNamedDataStreams(source: string, target: string): void {
 	}
 }
 
+const WINDOWS_BASE_SECURITY_INFORMATION =
+	OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+const WINDOWS_FULL_SECURITY_INFORMATION = WINDOWS_BASE_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION;
+
 function windowsSecurityDescriptorReadError(status: number): string {
 	if (status === ERROR_PRIVILEGE_NOT_HELD) {
 		return (
@@ -519,9 +531,36 @@ function windowsSecurityDescriptorReadError(status: number): string {
 	return `failed to read destination security descriptor: Windows error ${status}`;
 }
 
+function readWindowsSecurityDescriptor(
+	ops: WindowsAclOps,
+	source: string,
+	owner: BigUint64Array,
+	group: BigUint64Array,
+	dacl: BigUint64Array,
+	sacl: BigUint64Array,
+	descriptor: BigUint64Array,
+): { status: number; securityInfo: number; includesSacl: boolean } {
+	let securityInfo = WINDOWS_FULL_SECURITY_INFORMATION;
+	let status = ops.getNamedSecurityInfoW(source, SE_FILE_OBJECT, securityInfo, owner, group, dacl, sacl, descriptor);
+	// Reading a SACL requires SeSecurityPrivilege, which ordinary user tokens do
+	// not have. Preserve owner, group, and DACL through a base-descriptor read so
+	// ordinary-token updates can still complete.
+	if (status === ERROR_PRIVILEGE_NOT_HELD) {
+		securityInfo = WINDOWS_BASE_SECURITY_INFORMATION;
+		owner[0] = 0n;
+		group[0] = 0n;
+		dacl[0] = 0n;
+		sacl[0] = 0n;
+		descriptor[0] = 0n;
+		status = ops.getNamedSecurityInfoW(source, SE_FILE_OBJECT, securityInfo, owner, group, dacl, sacl, descriptor);
+	}
+	return { status, securityInfo, includesSacl: (securityInfo & SACL_SECURITY_INFORMATION) !== 0 };
+}
+
 /**
- * Verify up front that the destination's full security descriptor, including
- * its SACL, can be read before any update staging or publication begins.
+ * Verify up front that the destination security descriptor can be read before
+ * any update staging or publication begins. Ordinary user tokens fall back to
+ * owner/group/DACL when SACL access requires SeSecurityPrivilege.
  */
 export function preflightWindowsSecurityDescriptor(source: string): void {
 	const ops = windowsAclOps();
@@ -530,16 +569,7 @@ export function preflightWindowsSecurityDescriptor(source: string): void {
 	const dacl = new BigUint64Array(1);
 	const sacl = new BigUint64Array(1);
 	const descriptor = new BigUint64Array(1);
-	const status = ops.getNamedSecurityInfoW(
-		source,
-		SE_FILE_OBJECT,
-		OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION,
-		owner,
-		group,
-		dacl,
-		sacl,
-		descriptor,
-	);
+	const { status } = readWindowsSecurityDescriptor(ops, source, owner, group, dacl, sacl, descriptor);
 	if (status !== 0) {
 		throw new Error(windowsSecurityDescriptorReadError(status));
 	}
@@ -551,9 +581,10 @@ export function preflightWindowsSecurityDescriptor(source: string): void {
 }
 
 /**
- * Preserve the destination's full security descriptor (owner, group, DACL, and
- * SACL, including protected states) onto the staged replacement. Fails closed
- * before publication when any component cannot be read or applied.
+ * Preserve the destination's security descriptor (owner, group, DACL, and SACL
+ * when the token can read it, including protected states) onto the staged
+ * replacement. Fails closed before publication when any component cannot be
+ * read or applied.
  */
 export function copyWindowsSecurityDescriptor(source: string, target: string): void {
 	const ops = windowsAclOps();
@@ -562,18 +593,11 @@ export function copyWindowsSecurityDescriptor(source: string, target: string): v
 	const dacl = new BigUint64Array(1);
 	const sacl = new BigUint64Array(1);
 	const descriptor = new BigUint64Array(1);
-	const readSecurityInfo =
-		OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION;
-	const status = ops.getNamedSecurityInfoW(
-		source,
-		SE_FILE_OBJECT,
-		readSecurityInfo,
-		owner,
-		group,
-		dacl,
-		sacl,
-		descriptor,
-	);
+	const {
+		status,
+		securityInfo: readSecurityInfo,
+		includesSacl,
+	} = readWindowsSecurityDescriptor(ops, source, owner, group, dacl, sacl, descriptor);
 	if (status !== 0) {
 		throw new Error(windowsSecurityDescriptorReadError(status));
 	}
@@ -588,15 +612,19 @@ export function copyWindowsSecurityDescriptor(source: string, target: string): v
 			throw new Error(`failed to inspect destination security descriptor: Windows error ${ops.lastError()}`);
 		}
 		const protectedDacl = (control[0]! & SE_DACL_PROTECTED) !== 0;
-		const protectedSacl = (control[0]! & SE_SACL_PROTECTED) !== 0;
+		const protectedSacl = includesSacl && (control[0]! & SE_SACL_PROTECTED) !== 0;
 		const securityInfo =
 			readSecurityInfo |
 			(protectedDacl ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION) |
-			(protectedSacl ? PROTECTED_SACL_SECURITY_INFORMATION : UNPROTECTED_SACL_SECURITY_INFORMATION);
+			(includesSacl
+				? protectedSacl
+					? PROTECTED_SACL_SECURITY_INFORMATION
+					: UNPROTECTED_SACL_SECURITY_INFORMATION
+				: 0);
 		const ownerPtr = owner[0];
 		const groupPtr = group[0];
 		const daclPtr = dacl[0];
-		const saclPtr = sacl[0];
+		const saclPtr = includesSacl ? sacl[0] : undefined;
 		const applied = ops.setNamedSecurityInfoW(
 			target,
 			SE_FILE_OBJECT,

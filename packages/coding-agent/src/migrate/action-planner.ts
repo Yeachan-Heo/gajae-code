@@ -133,6 +133,30 @@ function legacyDocumentBody(body: string): string {
 	return body.replace(/\r\n/g, "\n");
 }
 
+/** Rewrite only the top-level name scalar so frontmatter comments and layout survive. */
+function rewriteFrontmatterNamePreservingComments(
+	frontmatter: string,
+	newName: string,
+	existingName: string,
+): string | undefined {
+	let replaced = false;
+	const result = frontmatter.replace(
+		/(^|\r?\n)(name[ \t]*:[ \t]*)([^\r\n]*)/,
+		(full, prefix: string, key: string, rest: string) => {
+			for (const quote of ["", '"', "'"]) {
+				const token = `${quote}${existingName}${quote}`;
+				if (!rest.startsWith(token)) continue;
+				const next = rest[token.length];
+				if (next !== undefined && next !== " " && next !== "\t" && next !== "#") continue;
+				replaced = true;
+				return `${prefix}${key}${quote}${newName}${quote}${rest.slice(token.length)}`;
+			}
+			return full;
+		},
+	);
+	return replaced ? result : undefined;
+}
+
 /**
  * A legacy destination can be certified only when its frontmatter and body still
  * match the complete current candidate apart from the stale legacy name. A
@@ -1149,6 +1173,15 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 				const matchesLegacyMapping =
 					PROTECTED_AGENT_NAMES.has(existingNameLower) &&
 					name.toLowerCase() === `${candidate.source}-${existingName}`.toLowerCase();
+				const retainedFailureAgent = recoveredRetained
+					? {
+							content: existingContent ?? "",
+							expectedContent: existingContent ?? "",
+							syncDirectory: true,
+							recoverRetained: recoveredRetained,
+							...(cleanupRetained ? { cleanupRetained: true } : {}),
+						}
+					: undefined;
 				if (matchesProtectedRole || matchesLegacyMapping) {
 					const existing = existingContent ?? "";
 					// A strict prefix can be an interrupted base-version write or a user who
@@ -1165,6 +1198,7 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 							status: "failed_invalid_destination",
 							reason:
 								"agent destination is a strict prefix of the imported agent and may be an interrupted write or an intentional prompt edit; restore the existing document or use --force",
+							...(retainedFailureAgent ? { agent: retainedFailureAgent } : {}),
 						});
 						plannedAgents.set(collisionKey, { name, destination });
 						continue;
@@ -1179,6 +1213,7 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 							status: "failed_invalid_destination",
 							reason:
 								"agent destination has invalid frontmatter or an empty prompt; restore the existing document or use --force",
+							...(retainedFailureAgent ? { agent: retainedFailureAgent } : {}),
 						});
 						plannedAgents.set(collisionKey, { name, destination });
 						continue;
@@ -1195,6 +1230,7 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 							status: "failed_invalid_destination",
 							reason:
 								"agent destination has invalid frontmatter or an empty prompt; restore the existing document or use --force",
+							...(retainedFailureAgent ? { agent: retainedFailureAgent } : {}),
 						});
 						plannedAgents.set(collisionKey, { name, destination });
 						continue;
@@ -1206,11 +1242,15 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 							status: "failed_invalid_destination",
 							reason:
 								"agent destination does not match the complete imported agent and may be an interrupted write or a customized legacy file; restore the existing document or use --force",
+							...(retainedFailureAgent ? { agent: retainedFailureAgent } : {}),
 						});
 						plannedAgents.set(collisionKey, { name, destination });
 						continue;
 					}
-					const repairedContent = `${document[1]}${YAML.stringify({ ...metadata, name }, null, 2).trimEnd()}${document[3]}${document[4]}`;
+					const repairedFrontmatter =
+						rewriteFrontmatterNamePreservingComments(document[2] ?? "", name, existingName) ??
+						YAML.stringify({ ...metadata, name }, null, 2).trimEnd();
+					const repairedContent = `${document[1]}${repairedFrontmatter}${document[3]}${document[4]}`;
 					actions.push({
 						...base,
 						operation: "update",
@@ -1230,6 +1270,7 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 						status: "failed_invalid_destination",
 						reason:
 							"agent destination has missing or invalid identity; restore the existing document or use --force",
+						...(retainedFailureAgent ? { agent: retainedFailureAgent } : {}),
 					});
 				} else if (protectedNameBefore && existingName === name && !existingBody.trim()) {
 					actions.push({
@@ -1237,6 +1278,7 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 						operation: "fail",
 						status: "failed_invalid_destination",
 						reason: "agent destination has an empty prompt; restore the existing document or use --force",
+						...(retainedFailureAgent ? { agent: retainedFailureAgent } : {}),
 					});
 				} else {
 					const agentPayload = recoveredRetained

@@ -49,6 +49,7 @@ async function captureExactFileIdentity(file: string, label: string): Promise<Na
 		parentIno: parent.ino,
 		size: stat.size,
 		mtimeNs: stat.mtimeNs,
+		ctimeNs: stat.ctimeNs,
 		sha256: nodeCrypto.createHash("sha256").update(bytes).digest("hex"),
 	};
 }
@@ -58,6 +59,13 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 	const original = await fs.lstat(destination);
 	if (!original.isFile() || original.isSymbolicLink()) throw new Error("agent destination is not a regular file");
 	if (expectedContent !== undefined && (await fs.readFile(destination, "utf-8")) !== expectedContent) {
+		throw new Error("agent destination changed after planning; rerun migration");
+	}
+	const expectedHash =
+		expectedContent === undefined ? undefined : nodeCrypto.createHash("sha256").update(expectedContent).digest("hex");
+	const destinationSnapshot =
+		expectedHash === undefined ? undefined : await captureExactFileIdentity(destination, "agent destination");
+	if (destinationSnapshot && destinationSnapshot.sha256 !== expectedHash) {
 		throw new Error("agent destination changed after planning; rerun migration");
 	}
 	// Establish Windows descriptor/SACL access before creating any staging file.
@@ -97,16 +105,10 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 		} finally {
 			await handle.close();
 		}
-		if (expectedContent !== undefined) {
-			const expectedHash = nodeCrypto.createHash("sha256").update(expectedContent).digest("hex");
+		if (expectedContent !== undefined && expectedHash !== undefined && destinationSnapshot) {
 			await cleanupRetainedAgentTransaction(destination);
-			const [sourceIdentity, destinationIdentity] = await Promise.all([
-				captureExactFileIdentity(tempFile, "staged agent replacement"),
-				captureExactFileIdentity(destination, "agent destination"),
-			]);
-			if (destinationIdentity.sha256 !== expectedHash) {
-				throw new Error("agent destination changed after planning; rerun migration");
-			}
+			const sourceIdentity = await captureExactFileIdentity(tempFile, "staged agent replacement");
+			const destinationIdentity = destinationSnapshot;
 			const marker: AgentTransactionMarker = {
 				version: 1,
 				destination: path.basename(destination),
@@ -427,10 +429,10 @@ export async function executeActions(
 	for (const action of actions) {
 		const reconcileDirectory =
 			action.type === "agent" &&
-			action.operation === "skip" &&
 			action.destination &&
 			action.agent &&
-			(action.agent.syncDirectory || action.agent.recoverRetained || action.agent.cleanupRetained);
+			(action.agent.syncDirectory || action.agent.recoverRetained || action.agent.cleanupRetained) &&
+			(action.operation === "skip" || (action.operation === "fail" && action.agent.recoverRetained !== undefined));
 		if (action.operation !== "create" && action.operation !== "update" && !reconcileDirectory) {
 			out.push(action);
 			continue;

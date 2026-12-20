@@ -601,6 +601,9 @@ pub struct NativeExactFileIdentity {
 	pub parent_ino:        Option<BigInt>,
 	pub size:              BigInt,
 	pub mtime_ns:          BigInt,
+	/// Optional POSIX metadata-change timestamp (ctime) for atomic metadata
+	/// generation validation. Ignored on platforms without ctime semantics.
+	pub ctime_ns:          Option<BigInt>,
 	/// When true, atomically detach a directory rather than deleting a regular
 	/// file.
 	pub directory:         Option<bool>,
@@ -634,6 +637,7 @@ struct ExactFileIdentity {
 	parent_ino:        Option<u64>,
 	size:              u64,
 	mtime_ns:          i64,
+	ctime_ns:          Option<i64>,
 	directory:         bool,
 	detach_only:       bool,
 	quarantine_name:   Option<String>,
@@ -1670,6 +1674,16 @@ fn exact_file_identity(identity: &NativeExactFileIdentity) -> Option<ExactFileId
 	};
 	let (size_negative, size, size_lossless) = identity.size.get_u64();
 	let (mtime_ns, mtime_lossless) = identity.mtime_ns.get_i64();
+	let ctime_ns = match identity.ctime_ns.as_ref() {
+		Some(value) => {
+			let (ctime_ns, ctime_lossless) = value.get_i64();
+			if !ctime_lossless {
+				return None;
+			}
+			Some(ctime_ns)
+		},
+		None => None,
+	};
 	if dev_negative
 		|| ino_negative
 		|| size_negative
@@ -1704,6 +1718,7 @@ fn exact_file_identity(identity: &NativeExactFileIdentity) -> Option<ExactFileId
 		parent_ino,
 		size,
 		mtime_ns,
+		ctime_ns,
 		directory: identity.directory.unwrap_or(false),
 		detach_only: identity.detach_only.unwrap_or(false),
 		quarantine_name,
@@ -6516,6 +6531,7 @@ pub(crate) mod platform {
 			parent_ino: Some(parent_stat.st_ino as u64),
 			size: 0,
 			mtime_ns,
+			ctime_ns: None,
 			directory: false,
 			detach_only: false,
 			quarantine_name: Some(quarantine_name.to_owned()),
@@ -7003,6 +7019,7 @@ pub(crate) mod platform {
 			parent_ino:        Some(parent.st_ino as u64),
 			size:              current.st_size as u64,
 			mtime_ns:          stat_mtime_ns(&current) as i64,
+			ctime_ns:          None,
 			directory:         false,
 			detach_only:       false,
 			quarantine_name:   Some(format!(
@@ -7425,6 +7442,9 @@ pub(crate) mod platform {
 				&& opened.st_ino as u64 == identity.ino
 				&& opened.st_size as u64 == identity.size
 				&& stat_mtime_ns(&opened) == i128::from(identity.mtime_ns)
+				&& identity
+					.ctime_ns
+					.is_none_or(|ctime_ns| stat_ctime_ns(&opened) == i128::from(ctime_ns))
 				&& if identity.require_hard_link {
 					opened.st_nlink >= 2 && identity.nlink.is_none_or(|nlink| nlink >= 2)
 				} else if identity.allow_hard_link {
@@ -7679,6 +7699,9 @@ pub(crate) mod platform {
 			let mut pinned_source_identity = expected_source.clone();
 			pinned_source_identity.nlink = None;
 			pinned_source_identity.allow_hard_link = true;
+			pinned_source_identity.ctime_ns = None;
+			let mut expected_destination_post_exchange = expected_destination.clone();
+			expected_destination_post_exchange.ctime_ns = None;
 			let link_result =
 				link_no_replace(source_parent, &source_name, source_parent, &private_name);
 			let pinned = matches!(link_result, Ok(()))
@@ -7708,7 +7731,11 @@ pub(crate) mod platform {
 				exact_regular_matches(destination_parent, &destination_name, &pinned_source_identity),
 				Ok(true)
 			) || !matches!(
-				exact_regular_matches(source_parent, &private_name, expected_destination),
+				exact_regular_matches(
+					source_parent,
+					&private_name,
+					&expected_destination_post_exchange
+				),
 				Ok(true)
 			) {
 				return NativeExactUnlinkResult::detached_failure_with_unknown(
@@ -7720,6 +7747,7 @@ pub(crate) mod platform {
 			let mut source_cleanup_identity = expected_source.clone();
 			source_cleanup_identity.nlink = None;
 			source_cleanup_identity.allow_hard_link = true;
+			source_cleanup_identity.ctime_ns = None;
 			source_cleanup_identity.quarantine_name = Some(format!(
 				".gjc-exact-replace-source-cleanup-{:x}-{:x}",
 				expected_source.ino,
@@ -7732,6 +7760,7 @@ pub(crate) mod platform {
 				&source_cleanup_identity,
 			);
 			let mut destination_cleanup_identity = expected_destination.clone();
+			destination_cleanup_identity.ctime_ns = None;
 			destination_cleanup_identity.quarantine_name = Some(format!(
 				".gjc-exact-replace-destination-{:x}-{:x}",
 				expected_destination.ino,
@@ -7772,7 +7801,7 @@ pub(crate) mod platform {
 				);
 			}
 			if !matches!(
-				exact_regular_matches(destination_parent, &destination_name, expected_source),
+				exact_regular_matches(destination_parent, &destination_name, &pinned_source_identity),
 				Ok(true)
 			) {
 				return NativeExactUnlinkResult::detached_failure_with_unknown(
@@ -13939,6 +13968,7 @@ mod platform {
 				size:              (u64::from(information.nFileSizeHigh) << 32)
 					| u64::from(information.nFileSizeLow),
 				mtime_ns:          i64::try_from(mtime_ns).expect("mtime fits i64"),
+				ctime_ns:          None,
 				directory:         false,
 				detach_only:       false,
 				quarantine_name:   None,
@@ -16017,6 +16047,7 @@ mod platform {
 				parent_ino:        expected_parent.map(|value| value.1),
 				size:              root_entry.size.parse().unwrap_or_default(),
 				mtime_ns:          root_entry.mtime_ns.parse().unwrap_or_default(),
+				ctime_ns:          None,
 				directory:         true,
 				detach_only:       true,
 				quarantine_name:   Some(quarantine_name.clone()),
@@ -16702,6 +16733,7 @@ mod exact_unlink_placeholder_tests {
 			parent_ino:        None,
 			size:              metadata.size(),
 			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
 			directory:         false,
 			detach_only:       false,
 			quarantine_name:   Some(".quarantine".to_owned()),
@@ -16773,6 +16805,7 @@ mod exact_unlink_placeholder_tests {
 			parent_ino:        None,
 			size:              metadata.size(),
 			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
 			directory:         target_is_directory,
 			detach_only:       false,
 			quarantine_name:   Some(".quarantine".to_owned()),
@@ -16851,6 +16884,7 @@ mod exact_unlink_placeholder_tests {
 			parent_ino:        None,
 			size:              metadata.size(),
 			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
 			directory:         target_is_directory,
 			detach_only:       false,
 			quarantine_name:   Some(".quarantine".to_owned()),
@@ -16933,6 +16967,7 @@ mod exact_unlink_placeholder_tests {
 			parent_ino:        None,
 			size:              metadata.size(),
 			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
 			directory:         target_is_directory,
 			detach_only:       false,
 			quarantine_name:   Some(".quarantine".to_owned()),
@@ -17014,6 +17049,7 @@ mod exact_unlink_placeholder_tests {
 			parent_ino: None,
 			size: metadata.size(),
 			mtime_ns: metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns: None,
 			directory: false,
 			detach_only,
 			quarantine_name: Some(".quarantine".to_owned()),
@@ -17115,6 +17151,7 @@ mod exact_unlink_placeholder_tests {
 			parent_ino:        None,
 			size:              metadata.size(),
 			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
 			directory:         false,
 			detach_only:       false,
 			quarantine_name:   Some(".quarantine".to_owned()),
@@ -18022,6 +18059,7 @@ mod exact_replace_path_tests {
 			parent_ino:        Some(parent.ino()),
 			size:              metadata.size(),
 			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
 			directory:         false,
 			detach_only:       false,
 			quarantine_name:   None,
@@ -18658,6 +18696,7 @@ mod sdk_readiness_lifecycle_tests {
 			parent_ino:        Some(parent.ino()),
 			size:              metadata.size(),
 			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
 			directory:         false,
 			detach_only:       false,
 			quarantine_name:   Some(".readiness-cleanup".to_owned()),
