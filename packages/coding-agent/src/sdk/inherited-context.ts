@@ -203,6 +203,12 @@ export class InheritedContextGate {
 		return this.#context !== undefined;
 	}
 
+	/** Parent-authorized MCP server implementation identities; undefined until the signed context is installed. */
+	authorizedMcpToolIdentities(): ReadonlySet<string> | undefined {
+		if (!this.#context) return undefined;
+		return new Set(Object.values(this.#context.mcpTools));
+	}
+
 	/** Returns only the authenticated exact run; never grants generic operator authority. */
 	seedAbortRun(input: unknown): string | undefined {
 		if (!this.installed || !input || typeof input !== "object" || Array.isArray(input)) return undefined;

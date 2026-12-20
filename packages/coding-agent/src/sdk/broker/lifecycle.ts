@@ -1934,6 +1934,7 @@ export type SpawnChildHostLaunch = {
 const hostedChildEnvironment = new Set([
 	"PATH",
 	"PATHEXT",
+	"COMSPEC",
 	"HOME",
 	// Windows native tilde expansion reads the profile selector, not HOME.
 	"USERPROFILE",

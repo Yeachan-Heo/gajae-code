@@ -65,6 +65,7 @@ export function bindSessionSubsessions(session: AgentSession, options: Bootstrap
 	const service = createSubsessionService(options);
 	const bound = Object.freeze({
 		spawn: service.spawn.bind(service),
+		reconcile: service.reconcile.bind(service),
 		prompt: service.prompt.bind(service),
 		steer: service.steer.bind(service),
 		wait: service.wait.bind(service),
