@@ -144,7 +144,14 @@ await settings.close();
 - Config-root workflow migration is skipped because its collision check inspects
   `<cwd>/.gjc/settings.json`; a config-root source that collides with the
   workspace is left untouched.
-- Omitting `skipProjectSettings` keeps normal project discovery and migration.
+- `skipProjectSettings: true` rejects before opening the agent database or
+  reading either profile when `agentDir` resolves to `<cwd>/.gjc`, the project
+  settings directory. `snapshotForCwd(cwd)` and `cloneForCwd(cwd)` enforce the
+  same boundary for their target `cwd`. The check compares resolved paths
+  without filesystem access, so symlink aliases of the project directory are
+  not detected.
+- Omitting `skipProjectSettings` keeps normal project discovery and migration,
+  including when `agentDir` resolves to the project settings directory.
 
 ### Required vs optional inputs
 

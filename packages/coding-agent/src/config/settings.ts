@@ -305,7 +305,9 @@ export interface SettingsOptions {
 	 * legacy migrations still run normally; config-root and project workflow
 	 * migrations are skipped because config-root collision detection inspects the
 	 * project settings path. Used by control-only sessions, which must not read
-	 * or mutate project configuration.
+	 * or mutate project configuration. Loading rejects before initialization when
+	 * `agentDir` resolves to `<cwd>/.gjc`, since that would make the global and
+	 * project profiles the same directory.
 	 */
 	skipProjectSettings?: boolean;
 }
@@ -336,6 +338,21 @@ export interface SettingsPathResolution {
 export interface IsolatedSettingsOptions {
 	/** Initial runtime overrides. Notification paths are rejected. */
 	overrides?: Partial<Record<SettingPath, unknown>>;
+}
+
+class ProjectSettingsDirectoryConflictError extends Error {
+	constructor(cwd: string, agentDir: string) {
+		super(
+			`skipProjectSettings cannot use the project settings directory (${path.resolve(cwd, ".gjc")}) as agentDir (${path.resolve(agentDir)}).`,
+		);
+		this.name = "ProjectSettingsDirectoryConflictError";
+	}
+}
+
+function assertProjectSettingsDirectoryIsNotAgentDir(cwd: string, agentDir: string): void {
+	if (path.resolve(agentDir) === path.resolve(cwd, ".gjc")) {
+		throw new ProjectSettingsDirectoryConflictError(cwd, agentDir);
+	}
 }
 
 /** Raised when an ephemeral override attempts to change global-only notification settings. */
@@ -877,12 +894,16 @@ export class Settings implements NotificationSettingsReader {
 	#skipProjectSettings: boolean;
 
 	private constructor(options: SettingsOptions = {}, isolatedStorage = false) {
-		this.#cwd = path.normalize(options.cwd ?? getProjectDir());
-		this.#agentDir = path.normalize(options.agentDir ?? getAgentDir());
+		const cwd = path.normalize(options.cwd ?? getProjectDir());
+		const agentDir = path.normalize(options.agentDir ?? getAgentDir());
+		const skipProjectSettings = options.skipProjectSettings === true;
+		if (skipProjectSettings) assertProjectSettingsDirectoryIsNotAgentDir(cwd, agentDir);
+		this.#cwd = cwd;
+		this.#agentDir = agentDir;
 		this.#configPath = options.inMemory ? null : path.resolve(this.#agentDir, "config.yml");
 		this.#persist = !options.inMemory && !options.readonly;
 		this.#readonly = options.readonly === true;
-		this.#skipProjectSettings = options.skipProjectSettings === true;
+		this.#skipProjectSettings = skipProjectSettings;
 		this.#isolatedStorage = isolatedStorage;
 
 		if (options.overrides) {
@@ -913,8 +934,14 @@ export class Settings implements NotificationSettingsReader {
 			return globalInstancePromise;
 		}
 
+		let instance: Settings;
+		try {
+			instance = new Settings(options);
+		} catch (error) {
+			if (error instanceof ProjectSettingsDirectoryConflictError) return Promise.reject(error);
+			throw error;
+		}
 		globalInitOptions = structuredClone(options);
-		const instance = new Settings(options);
 		instance.#ownsPresentation = true;
 		const promise = instance.#load();
 		globalInstancePromise = promise;
@@ -936,7 +963,11 @@ export class Settings implements NotificationSettingsReader {
 	 * Load settings for an explicit workspace without changing the global singleton.
 	 * Managed-session policy resolution must be bound to the workspace being opened.
 	 */
-	static loadForScope(options: { cwd: string; agentDir?: string; skipProjectSettings?: boolean }): Promise<Settings> {
+	static async loadForScope(options: {
+		cwd: string;
+		agentDir?: string;
+		skipProjectSettings?: boolean;
+	}): Promise<Settings> {
 		const instance = new Settings(options, true);
 		return instance.#load();
 	}
@@ -2032,6 +2063,7 @@ export class Settings implements NotificationSettingsReader {
 
 	/** Resolve a retained execution's project layer without persistence or global hooks. */
 	async snapshotForCwd(cwd: string): Promise<Settings> {
+		if (this.#skipProjectSettings) assertProjectSettingsDirectoryIsNotAgentDir(cwd, this.#agentDir);
 		const cloned = this.snapshot();
 		if (path.resolve(cwd) === path.resolve(this.#cwd)) return cloned;
 		cloned.#cwd = path.resolve(cwd);
@@ -2044,6 +2076,7 @@ export class Settings implements NotificationSettingsReader {
 	}
 
 	async cloneForCwd(cwd: string): Promise<Settings> {
+		if (this.#skipProjectSettings) assertProjectSettingsDirectoryIsNotAgentDir(cwd, this.#agentDir);
 		// A clone shares the same config queue. Settle an already-reserved local
 		// debounce before the clone can enqueue a durable selector, preventing it
 		// from waiting behind a slot only this instance can open.

@@ -146,6 +146,7 @@ async function runIsolatedGlobalSettingsChild(options: {
 	cwd: string;
 	agentDir: string;
 	skipProjectSettings: boolean;
+	useDefaultAgentDir?: boolean;
 }) {
 	const scriptPath = path.join(options.fixtureRoot, "global-settings-child.ts");
 	const tmpDir = path.join(options.fixtureRoot, "tmp");
@@ -180,8 +181,9 @@ async function runIsolatedGlobalSettingsChild(options: {
 				TMPDIR: tmpDir,
 				XDG_CACHE_HOME: path.join(tmpDir, "cache"),
 				BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
-				GJC_CODING_AGENT_DIR: options.agentDir,
-				PI_CODING_AGENT_DIR: options.agentDir,
+				...(options.useDefaultAgentDir
+					? {}
+					: { GJC_CODING_AGENT_DIR: options.agentDir, PI_CODING_AGENT_DIR: options.agentDir }),
 				GJC_LOG_DIR: logDir,
 				...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot ?? "" } : {}),
 			},
@@ -367,4 +369,86 @@ test("project-isolated settings preserve a config-root source colliding with the
 	expect(await fs.readFile(source, "utf8")).toBe(sourceContent);
 	expect(await fs.readFile(strictEvidence, "utf8")).toBe(evidenceContent);
 	expect(await fs.readFile(fallbackMarker, "utf8")).toBe(fallbackContent);
+});
+
+test("project-isolated settings accept the default global agent directory under the home config root", async () => {
+	const f = await fixture({ projectFiles: true });
+	const home = path.join(f.root, "home");
+	const defaultAgentDir = path.join(home, ".gjc", "agent");
+	await fs.mkdir(defaultAgentDir, { recursive: true });
+	await Bun.write(path.join(defaultAgentDir, "config.yml"), "startup:\n  networkPrewarm: false\ntemperature: 0.3\n");
+	const before = await listFiles(f.cwd);
+	const result = await runIsolatedGlobalSettingsChild({
+		fixtureRoot: f.root,
+		home,
+		projectRoot: f.cwd,
+		cwd: f.cwd,
+		agentDir: f.agentDir,
+		skipProjectSettings: true,
+		useDefaultAgentDir: true,
+	});
+	expect(result.home).toBe(home);
+	expect(result.configRoot).toBe(path.join(home, ".gjc"));
+	expect(result.agentDir).toBe(defaultAgentDir);
+	expect(result.skipsProjectSettings).toBe(true);
+	expect(result.temperature).toBe(0.3);
+	expect(result.projectReads).toEqual([]);
+	expect(await listFiles(f.cwd)).toEqual(before);
+});
+
+test("project-isolated settings reject an agent directory equal to an existing project settings directory", async () => {
+	const f = await fixture();
+	const projectSettingsDir = path.join(f.cwd, ".gjc");
+	const configContent = "temperature: 0.9\n";
+	await fs.mkdir(projectSettingsDir, { recursive: true });
+	await Bun.write(path.join(projectSettingsDir, "config.yml"), configContent);
+	const before = await listFiles(f.cwd);
+	await expect(
+		Settings.loadForScope({ cwd: f.cwd, agentDir: projectSettingsDir, skipProjectSettings: true }),
+	).rejects.toThrow(/skipProjectSettings cannot use the project settings directory/);
+	expect(await listFiles(f.cwd)).toEqual(before);
+	expect(await Bun.file(path.join(projectSettingsDir, "config.yml")).text()).toBe(configContent);
+});
+
+test("project-isolated settings reject a same-directory agent dir before migrating legacy settings.json", async () => {
+	const f = await fixture();
+	const projectSettingsDir = path.join(f.cwd, ".gjc");
+	const legacyContent = `${JSON.stringify({ "gjc.ralplan.maxIterations": 7 })}\n`;
+	await fs.mkdir(projectSettingsDir, { recursive: true });
+	await Bun.write(path.join(projectSettingsDir, "settings.json"), legacyContent);
+	const before = await listFiles(f.cwd);
+	await expect(
+		Settings.loadForScope({ cwd: f.cwd, agentDir: projectSettingsDir, skipProjectSettings: true }),
+	).rejects.toThrow(/skipProjectSettings cannot use the project settings directory/);
+	expect(await listFiles(f.cwd)).toEqual(before);
+	expect(await Bun.file(path.join(projectSettingsDir, "settings.json")).text()).toBe(legacyContent);
+});
+
+test("project-isolated clone and snapshot reject target cwds whose project settings directory is the agent dir", async () => {
+	const f = await fixture();
+	const conflictCwd = path.join(f.root, "conflict-project");
+	const agentDir = path.join(conflictCwd, ".gjc");
+	await fs.mkdir(agentDir, { recursive: true });
+	await Bun.write(path.join(agentDir, "config.yml"), "temperature: 0.3\n");
+	const scoped = await Settings.loadForScope({ cwd: f.cwd, agentDir, skipProjectSettings: true });
+	cleanups.push(() => scoped.close());
+	const before = await listFiles(conflictCwd);
+	await expect(scoped.cloneForCwd(conflictCwd)).rejects.toThrow(
+		/skipProjectSettings cannot use the project settings directory/,
+	);
+	await expect(scoped.snapshotForCwd(conflictCwd)).rejects.toThrow(
+		/skipProjectSettings cannot use the project settings directory/,
+	);
+	expect(await listFiles(conflictCwd)).toEqual(before);
+});
+
+test("normal settings scope preserves same-path agent and project settings directory behavior", async () => {
+	const f = await fixture();
+	const projectSettingsDir = path.join(f.cwd, ".gjc");
+	await fs.mkdir(projectSettingsDir, { recursive: true });
+	await Bun.write(path.join(projectSettingsDir, "config.yml"), "temperature: 0.9\n");
+	const settings = await Settings.loadForScope({ cwd: f.cwd, agentDir: projectSettingsDir });
+	cleanups.push(() => settings.close());
+	expect(settings.skipsProjectSettings).toBe(false);
+	expect(settings.get("temperature")).toBe(0.9);
 });
