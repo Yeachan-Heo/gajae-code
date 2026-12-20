@@ -277,17 +277,26 @@ impl UnixAcl {
 #[cfg(unix)]
 struct ReplacementPolicy {
 	permissions: pi_vfs::Permissions,
+	uid:         u32,
+	gid:         u32,
 	acl:         UnixAcl,
 }
 
 #[cfg(unix)]
 impl ReplacementPolicy {
 	fn capture(file: pi_vfs::File, permissions: pi_vfs::Permissions) -> std::io::Result<Self> {
+		use std::os::unix::fs::MetadataExt;
+		let metadata = file.metadata()?;
+		let native_metadata = metadata.native().ok_or_else(|| {
+			std::io::Error::new(std::io::ErrorKind::Unsupported, "cannot read file ownership")
+		})?;
+		let uid = native_metadata.uid();
+		let gid = native_metadata.gid();
 		let native = file.native().ok_or_else(|| {
 			std::io::Error::new(std::io::ErrorKind::Unsupported, "cannot read file ACL")
 		})?;
 		let acl = capture_unix_acl(native)?;
-		Ok(Self { permissions, acl })
+		Ok(Self { permissions, uid, gid, acl })
 	}
 }
 
@@ -378,9 +387,20 @@ fn apply_replacement_policy(
 ) -> std::io::Result<()> {
 	#[cfg(unix)]
 	{
-		use std::os::unix::{fs::PermissionsExt, io::AsRawFd};
+		use std::os::unix::{
+			fs::{MetadataExt, PermissionsExt},
+			io::AsRawFd,
+		};
+		let fd = temp_file.as_raw_fd();
+		let current = temp_file.metadata()?;
+		if current.uid() != policy.uid || current.gid() != policy.gid {
+			// SAFETY: fd is live; uid/gid come from the target file being replaced.
+			if unsafe { libc::fchown(fd, policy.uid, policy.gid) } != 0 {
+				return Err(std::io::Error::last_os_error());
+			}
+		}
 		temp_file.set_permissions(std::fs::Permissions::from_mode(policy.permissions.mode()))?;
-		policy.acl.apply(temp_file.as_raw_fd())
+		policy.acl.apply(fd)
 	}
 	#[cfg(windows)]
 	{
@@ -1852,18 +1872,15 @@ mod tests {
 	#[cfg(unix)]
 	#[test]
 	fn replacement_preserves_mode_and_handles_long_basenames() {
-		use std::os::unix::fs::PermissionsExt;
+		use std::os::unix::fs::{MetadataExt, PermissionsExt};
 		let tree = make_temp_tree();
 		let source = tree.root.join("a.ts");
 		fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).expect("chmod source");
+		let before = fs::metadata(&source).expect("source metadata before");
 		write_source_file(&source, "const mode = 6;\n", true).expect("write with mode");
-		assert_eq!(
-			fs::metadata(&source)
-				.expect("source metadata")
-				.permissions()
-				.mode() & 0o777,
-			0o600
-		);
+		let after = fs::metadata(&source).expect("source metadata");
+		assert_eq!(after.permissions().mode() & 0o777, 0o600);
+		assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
 
 		let long_name = format!("{}.ts", "a".repeat(249));
 		let long_source = tree.root.join(&long_name);

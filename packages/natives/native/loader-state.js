@@ -853,6 +853,9 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 	if (typeof bindings.pruneFileLock !== "function" || typeof bindings.__piNativesTwoPassPruneV1 !== "function") {
 		throw new Error(`Loaded ${candidate} but it lacks required two-pass sidecar pruning capability.`);
 	}
+	if (typeof bindings.__piNativesConfinedFsV1 !== "function") {
+		throw new Error(`Loaded ${candidate} but it lacks required confined filesystem capability.`);
+	}
 }
 
 function buildHelpMessage(ctx) {

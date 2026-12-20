@@ -109,10 +109,10 @@ mod macos {
 
 	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 	pub(super) struct ProcessIdentity {
-		pid:        libc::pid_t,
-		uid:        libc::uid_t,
-		start_sec:  u64,
-		start_usec: u64,
+		pub(super) pid:        libc::pid_t,
+		pub(super) uid:        libc::uid_t,
+		pub(super) start_sec:  u64,
+		pub(super) start_usec: u64,
 	}
 
 	pub(super) fn process_identity(pid: libc::pid_t) -> Option<ProcessIdentity> {
@@ -165,9 +165,14 @@ mod macos {
 			}
 		}
 
-		fn confined(&self, pid: libc::pid_t) -> bool {
-			self.allows(pid, &self.inside) == Some(true)
-				&& self.allows(pid, &self.outside) == Some(false)
+		fn confined_status(&self, pid: libc::pid_t) -> Option<bool> {
+			let inside = self.allows(pid, &self.inside);
+			let outside = self.allows(pid, &self.outside);
+			match (inside, outside) {
+				(Some(true), Some(false)) => Some(true),
+				(None, _) | (_, None) => None,
+				_ => Some(false),
+			}
 		}
 	}
 
@@ -195,6 +200,61 @@ mod macos {
 		}
 	}
 
+	pub(super) fn kill_sweep<FList, FIdentity, FConfined, FKill>(
+		mut list_pids: FList,
+		mut identity: FIdentity,
+		mut confined: FConfined,
+		mut kill: FKill,
+		own: libc::pid_t,
+		uid: libc::uid_t,
+	) -> io::Result<u32>
+	where
+		FList: FnMut() -> io::Result<Vec<libc::pid_t>>,
+		FIdentity: FnMut(libc::pid_t) -> Option<ProcessIdentity>,
+		FConfined: FnMut(libc::pid_t) -> Option<bool>,
+		FKill: FnMut(libc::pid_t, ProcessIdentity) -> bool,
+	{
+		let mut killed = 0u32;
+		for _ in 0..MAX_PASSES {
+			let mut found = false;
+			let mut incomplete = false;
+			for pid in list_pids()? {
+				if pid == own {
+					continue;
+				}
+				let Some(identity) = identity(pid) else {
+					// The process vanished or its identity is unavailable. A child it
+					// forked after the snapshot may still be confined, so this pass
+					// cannot prove the session is clean.
+					incomplete = true;
+					continue;
+				};
+				if identity.uid != uid {
+					continue;
+				}
+				let Some(is_confined) = confined(pid) else {
+					incomplete = true;
+					continue;
+				};
+				if !is_confined {
+					continue;
+				}
+				found = true;
+				// Binding the final signal to the captured pid + creation-time identity
+				// avoids targeting a pid reused by a different process after the scan.
+				// Darwin has no pidfd; re-reading proc_pidinfo immediately before kill
+				// keeps the window to one syscall and rejects any changed identity.
+				if kill(pid, identity) {
+					killed += 1;
+				}
+			}
+			if !found && !incomplete {
+				return Ok(killed);
+			}
+		}
+		Err(io::Error::other("confined processes kept appearing after repeated kills"))
+	}
+
 	pub fn kill_sandboxed(inside: &str, outside: &str) -> io::Result<u32> {
 		let probe = Probe {
 			operation: CString::new("file-read-data").map_err(io::Error::other)?,
@@ -205,36 +265,19 @@ mod macos {
 		let own = unsafe { libc::getpid() };
 		// SAFETY: getuid cannot fail.
 		let uid = unsafe { libc::getuid() };
-		let mut killed = 0u32;
-		for _ in 0..MAX_PASSES {
-			let mut found = false;
-			for pid in user_pids()? {
-				if pid == own {
-					continue;
-				}
-				let Some(identity) = process_identity(pid) else {
-					continue;
-				};
-				if identity.uid != uid || !probe.confined(pid) {
-					continue;
-				}
-				found = true;
-				// Binding the final signal to the captured pid + creation-time identity
-				// avoids targeting a pid reused by a different process after the scan.
-				// Darwin has no pidfd; re-reading proc_pidinfo immediately before kill
-				// keeps the window to one syscall and rejects any changed identity.
-				// SAFETY: plain kill(2) on a pid.
-				if process_identity(pid) == Some(identity)
+		kill_sweep(
+			user_pids,
+			process_identity,
+			|pid| probe.confined_status(pid),
+			|pid, identity| {
+				// SAFETY: plain kill(2) on a pid; identity was checked immediately
+				// before the signal.
+				process_identity(pid) == Some(identity)
 					&& unsafe { libc::kill(pid, libc::SIGKILL) } == 0
-				{
-					killed += 1;
-				}
-			}
-			if !found {
-				return Ok(killed);
-			}
-		}
-		Err(io::Error::other("confined processes kept appearing after repeated kills"))
+			},
+			own,
+			uid,
+		)
 	}
 }
 
@@ -363,5 +406,48 @@ mod tests {
 		let _ = other_shell.wait();
 		let _ = unsandboxed.kill();
 		let _ = unsandboxed.wait();
+	}
+
+	#[test]
+	fn disappeared_snapshot_entry_forces_another_inventory_pass() {
+		use super::macos::kill_sweep;
+		let own = unsafe { libc::getpid() };
+		let uid = unsafe { libc::getuid() };
+		let vanished = own + 1;
+		let child = own + 2;
+		let mut snapshots = vec![vec![vanished], vec![child], vec![]].into_iter();
+		let mut kills = 0u32;
+		let killed = kill_sweep(
+			|| Ok(snapshots.next().unwrap_or_default()),
+			|pid| {
+				(pid == child).then_some(ProcessIdentity {
+					pid: child,
+					uid,
+					start_sec: 1,
+					start_usec: 2,
+				})
+			},
+			|pid| (pid == child).then_some(true),
+			|pid, _| {
+				assert_eq!(pid, child);
+				kills += 1;
+				true
+			},
+			own,
+			uid,
+		)
+		.expect("a disappeared entry must trigger a fresh pass, not clean completion");
+		assert_eq!(killed, 1);
+		assert_eq!(kills, 1);
+	}
+
+	#[test]
+	fn persistent_indeterminate_snapshot_entry_fails_closed() {
+		use super::macos::kill_sweep;
+		let own = unsafe { libc::getpid() };
+		let uid = unsafe { libc::getuid() };
+		let vanished = own + 1;
+		let result = kill_sweep(|| Ok(vec![vanished]), |_| None, |_| None, |_, _| false, own, uid);
+		assert!(result.is_err(), "a stable pass with indeterminate entries must fail");
 	}
 }

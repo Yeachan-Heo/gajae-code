@@ -673,6 +673,14 @@ export declare class TtyWriter {
 export declare function __gjcInstallTokioRuntime(): void
 
 /**
+ * Confined filesystem capability sentinel.
+ *
+ * The loader and embedder require this sentinel so a same-version artifact
+ * built before the confined file operations were exported fails closed.
+ */
+export declare function __piNativesConfinedFsV1(): void
+
+/**
  * Publish-result wire-contract sentinel.
  *
  * The loader requires this in addition to the release sentinel, so a

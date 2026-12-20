@@ -117,6 +117,190 @@ mod unix {
 	const TEMP_NAME_MAX: usize = 255;
 	static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+	#[cfg(test)]
+	std::thread_local! {
+		static BEFORE_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+			const { std::cell::RefCell::new(None) };
+	}
+
+	#[cfg(test)]
+	pub(super) fn set_before_publish_hook(hook: Box<dyn FnOnce()>) {
+		BEFORE_PUBLISH.with(|slot| *slot.borrow_mut() = Some(hook));
+	}
+
+	#[cfg(test)]
+	fn before_publish() {
+		BEFORE_PUBLISH.with(|slot| {
+			if let Some(hook) = slot.borrow_mut().take() {
+				hook();
+			}
+		});
+	}
+
+	#[cfg(target_os = "macos")]
+	struct MacAcl(*mut libc::c_void);
+
+	#[cfg(target_os = "macos")]
+	impl Drop for MacAcl {
+		fn drop(&mut self) {
+			// SAFETY: this owns the ACL allocation returned by acl_get_fd.
+			unsafe { acl_free(self.0) };
+		}
+	}
+
+	#[cfg(target_os = "macos")]
+	unsafe extern "C" {
+		fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+		fn acl_init(count: libc::c_int) -> *mut libc::c_void;
+		fn acl_set_fd(fd: libc::c_int, acl: *mut libc::c_void) -> libc::c_int;
+		fn acl_free(object: *mut libc::c_void) -> libc::c_int;
+	}
+
+	struct UnixAcl {
+		#[cfg(target_os = "linux")]
+		access: Option<Vec<u8>>,
+		#[cfg(target_os = "macos")]
+		acl:    Option<MacAcl>,
+	}
+
+	#[cfg(target_os = "linux")]
+	const POSIX_ACL_ACCESS_XATTR: &[u8] = b"system.posix_acl_access\0";
+
+	#[cfg(target_os = "linux")]
+	fn capture_unix_acl(fd: libc::c_int) -> io::Result<UnixAcl> {
+		// SAFETY: fd is live and the name is a static NUL-terminated xattr name;
+		// a null zero-length buffer is a size query.
+		let size = unsafe {
+			libc::fgetxattr(fd, POSIX_ACL_ACCESS_XATTR.as_ptr().cast(), std::ptr::null_mut(), 0)
+		};
+		if size < 0 {
+			let err = io::Error::last_os_error();
+			return match err.raw_os_error() {
+				Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(UnixAcl { access: None }),
+				_ => Err(err),
+			};
+		}
+		if size == 0 {
+			return Err(io::Error::new(
+				io::ErrorKind::InvalidData,
+				"POSIX access ACL has an empty value",
+			));
+		}
+		let mut acl = vec![
+			0u8;
+			usize::try_from(size).map_err(|_| {
+				io::Error::new(io::ErrorKind::InvalidData, "POSIX access ACL is too large")
+			})?
+		];
+		// SAFETY: fd is live, the name is NUL-terminated, and acl is writable for
+		// its full length.
+		let read = unsafe {
+			libc::fgetxattr(
+				fd,
+				POSIX_ACL_ACCESS_XATTR.as_ptr().cast(),
+				acl.as_mut_ptr().cast(),
+				acl.len(),
+			)
+		};
+		if read < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		if read as usize != acl.len() {
+			return Err(io::Error::other("POSIX access ACL changed while reading"));
+		}
+		Ok(UnixAcl { access: Some(acl) })
+	}
+
+	#[cfg(target_os = "macos")]
+	fn capture_unix_acl(fd: libc::c_int) -> io::Result<UnixAcl> {
+		// SAFETY: fd is live; a non-null result is an owned ACL allocation freed
+		// by MacAcl.
+		let acl = unsafe { acl_get_fd(fd) };
+		if acl.is_null() {
+			let err = io::Error::last_os_error();
+			return match err.raw_os_error() {
+				Some(libc::ENOENT | libc::ENOTSUP) => Ok(UnixAcl { acl: None }),
+				_ => Err(err),
+			};
+		}
+		Ok(UnixAcl { acl: Some(MacAcl(acl)) })
+	}
+
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	fn capture_unix_acl(_fd: libc::c_int) -> io::Result<UnixAcl> {
+		Err(io::Error::new(io::ErrorKind::Unsupported, "cannot preserve POSIX ACL on this platform"))
+	}
+
+	impl UnixAcl {
+		#[cfg(target_os = "linux")]
+		fn apply(&self, fd: libc::c_int) -> io::Result<()> {
+			match self.access.as_deref() {
+				Some(acl) => {
+					// SAFETY: fd is live, the name is NUL-terminated, and acl is
+					// readable for its full length.
+					if unsafe {
+						libc::fsetxattr(
+							fd,
+							POSIX_ACL_ACCESS_XATTR.as_ptr().cast(),
+							acl.as_ptr().cast(),
+							acl.len(),
+							0,
+						)
+					} != 0
+					{
+						return Err(io::Error::last_os_error());
+					}
+				},
+				None => {
+					// SAFETY: fd is live and the name is NUL-terminated.
+					if unsafe { libc::fremovexattr(fd, POSIX_ACL_ACCESS_XATTR.as_ptr().cast()) } != 0 {
+						let err = io::Error::last_os_error();
+						match err.raw_os_error() {
+							Some(libc::ENODATA | libc::EOPNOTSUPP) => {},
+							_ => return Err(err),
+						}
+					}
+				},
+			}
+			Ok(())
+		}
+
+		#[cfg(target_os = "macos")]
+		fn apply(&self, fd: libc::c_int) -> io::Result<()> {
+			let acl = match &self.acl {
+				Some(acl) => acl.0,
+				None => {
+					// SAFETY: creates an empty owned ACL allocation cleared below.
+					let empty = unsafe { acl_init(0) };
+					if empty.is_null() {
+						return Err(io::Error::last_os_error());
+					}
+					empty
+				},
+			};
+			// SAFETY: fd is live and acl is a live ACL allocation.
+			let result = unsafe { acl_set_fd(fd, acl) };
+			let err = (result != 0).then(io::Error::last_os_error);
+			if self.acl.is_none() {
+				// SAFETY: this owns the empty ACL allocation created above.
+				unsafe { acl_free(acl) };
+			}
+			match err {
+				Some(err) if matches!(err.raw_os_error(), Some(libc::ENOTSUP)) => Ok(()),
+				Some(err) => Err(err),
+				None => Ok(()),
+			}
+		}
+
+		#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+		fn apply(&self, _fd: libc::c_int) -> io::Result<()> {
+			Err(io::Error::new(
+				io::ErrorKind::Unsupported,
+				"cannot preserve POSIX ACL on this platform",
+			))
+		}
+	}
+
 	#[derive(Debug)]
 	pub enum ConfineError {
 		/// A component below the root is a symlink or the path is not normalized.
@@ -457,8 +641,15 @@ mod unix {
 		unsafe { libc::unlinkat(dir.0, name.as_ptr(), 0) };
 	}
 
+	struct ExistingTarget {
+		stat: libc::stat,
+		uid:  libc::uid_t,
+		gid:  libc::gid_t,
+		acl:  UnixAcl,
+	}
+
 	/// Existing target metadata, or `None` when the target does not exist.
-	fn existing_target(dir: &Fd, leaf: &CString) -> Result<Option<libc::stat>, ConfineError> {
+	fn existing_target(dir: &Fd, leaf: &CString) -> Result<Option<ExistingTarget>, ConfineError> {
 		let st = match lstat_at(dir, leaf) {
 			Ok(st) => st,
 			Err(ConfineError::NotFound) => return Ok(None),
@@ -486,23 +677,80 @@ mod unix {
 		if probe < 0 {
 			return Err(last_os_error());
 		}
-		drop(Fd(probe));
-		Ok(Some(st))
+		let probe = Fd(probe);
+		let current = fstat(&probe)?;
+		if file_type(&current) != libc::S_IFREG
+			|| current.st_dev != st.st_dev
+			|| current.st_ino != st.st_ino
+		{
+			return Err(ConfineError::Escape);
+		}
+		if current.st_nlink > 1 {
+			return Err(ConfineError::HardLinked);
+		}
+		let acl = capture_unix_acl(probe.0).map_err(ConfineError::Io)?;
+		Ok(Some(ExistingTarget { stat: current, uid: current.st_uid, gid: current.st_gid, acl }))
 	}
 
-	fn same_target(
-		dir: &Fd,
-		leaf: &CString,
-		expected: Option<&libc::stat>,
-	) -> Result<bool, ConfineError> {
-		match (lstat_at(dir, leaf), expected) {
-			(Err(ConfineError::NotFound), None) => Ok(true),
-			(Ok(_), None) | (Err(ConfineError::NotFound), Some(_)) => Ok(false),
-			(Ok(current), Some(expected)) => Ok(file_type(&current) == libc::S_IFREG
-				&& current.st_dev == expected.st_dev
-				&& current.st_ino == expected.st_ino),
-			(Err(error), _) => Err(error),
+	#[cfg(target_os = "linux")]
+	fn rename_noreplace(dir: &Fd, from: &CString, to: &CString) -> Result<(), ConfineError> {
+		// SAFETY: dir is live and both names are NUL-terminated entries of it.
+		if unsafe {
+			libc::renameat2(dir.0, from.as_ptr(), dir.0, to.as_ptr(), libc::RENAME_NOREPLACE)
+		} != 0
+		{
+			return Err(last_os_error());
 		}
+		Ok(())
+	}
+
+	#[cfg(target_os = "linux")]
+	fn rename_exchange(dir: &Fd, from: &CString, to: &CString) -> Result<(), ConfineError> {
+		// SAFETY: dir is live and both names are NUL-terminated entries of it.
+		if unsafe { libc::renameat2(dir.0, from.as_ptr(), dir.0, to.as_ptr(), libc::RENAME_EXCHANGE) }
+			!= 0
+		{
+			return Err(last_os_error());
+		}
+		Ok(())
+	}
+
+	#[cfg(target_os = "macos")]
+	fn rename_noreplace(dir: &Fd, from: &CString, to: &CString) -> Result<(), ConfineError> {
+		// SAFETY: dir is live and both names are NUL-terminated entries of it.
+		if unsafe { libc::renameatx_np(dir.0, from.as_ptr(), dir.0, to.as_ptr(), libc::RENAME_EXCL) }
+			!= 0
+		{
+			return Err(last_os_error());
+		}
+		Ok(())
+	}
+
+	#[cfg(target_os = "macos")]
+	fn rename_exchange(dir: &Fd, from: &CString, to: &CString) -> Result<(), ConfineError> {
+		// SAFETY: dir is live and both names are NUL-terminated entries of it.
+		if unsafe { libc::renameatx_np(dir.0, from.as_ptr(), dir.0, to.as_ptr(), libc::RENAME_SWAP) }
+			!= 0
+		{
+			return Err(last_os_error());
+		}
+		Ok(())
+	}
+
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	fn rename_noreplace(_dir: &Fd, _from: &CString, _to: &CString) -> Result<(), ConfineError> {
+		Err(ConfineError::Io(io::Error::new(
+			io::ErrorKind::Unsupported,
+			"conditional exclusive rename is unsupported on this platform",
+		)))
+	}
+
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	fn rename_exchange(_dir: &Fd, _from: &CString, _to: &CString) -> Result<(), ConfineError> {
+		Err(ConfineError::Io(io::Error::new(
+			io::ErrorKind::Unsupported,
+			"conditional exchange rename is unsupported on this platform",
+		)))
 	}
 
 	pub fn write_atomic(
@@ -517,7 +765,7 @@ mod unix {
 		let existing = existing_target(&dir, &leaf)?;
 		let mode = existing
 			.as_ref()
-			.map_or(DEFAULT_FILE_MODE, |st| st.st_mode & 0o7777);
+			.map_or(DEFAULT_FILE_MODE, |target| target.stat.st_mode & 0o7777);
 		for _ in 0..TEMP_CREATE_ATTEMPTS {
 			let tmp = temp_name(&leaf)?;
 			// SAFETY: dir is live and tmp is NUL-terminated. O_EXCL|O_NOFOLLOW never
@@ -538,31 +786,68 @@ mod unix {
 				return Err(classify(err));
 			}
 			let staged = Fd(fd);
+			let mut cleanup_temp = true;
 			let result = (|| {
 				write_all(&staged, data)?;
-				if existing.is_some() {
+				if let Some(target) = existing.as_ref() {
+					let created = fstat(&staged)?;
+					if created.st_uid != target.uid || created.st_gid != target.gid {
+						// SAFETY: staged is live; ownership comes from the target being
+						// replaced. Failure fails before publication.
+						if unsafe { libc::fchown(staged.0, target.uid, target.gid) } != 0 {
+							return Err(last_os_error());
+						}
+					}
 					// SAFETY: staged is live; restores the target mode the umask masked.
 					if unsafe { libc::fchmod(staged.0, mode) } != 0 {
 						return Err(last_os_error());
+					}
+					target.acl.apply(staged.0).map_err(ConfineError::Io)?;
+					let applied = fstat(&staged)?;
+					if applied.st_uid != target.uid || applied.st_gid != target.gid {
+						return Err(ConfineError::Io(io::Error::other(
+							"cannot preserve existing file ownership",
+						)));
 					}
 				}
 				// SAFETY: staged is live.
 				if unsafe { libc::fsync(staged.0) } != 0 {
 					return Err(last_os_error());
 				}
-				if !same_target(&dir, &leaf, existing.as_ref())? {
-					return Err(ConfineError::Io(io::Error::other(
-						"destination was replaced while staging; refusing to overwrite a different file",
-					)));
-				}
-				// SAFETY: dir is live and both names are NUL-terminated entries of it.
-				if unsafe { libc::renameat(dir.0, tmp.as_ptr(), dir.0, leaf.as_ptr()) } != 0 {
-					return Err(last_os_error());
+				#[cfg(test)]
+				before_publish();
+				match existing.as_ref() {
+					None => {
+						rename_noreplace(&dir, &tmp, &leaf)?;
+						cleanup_temp = false;
+					},
+					Some(target) => {
+						rename_exchange(&dir, &tmp, &leaf)?;
+						let displaced = lstat_at(&dir, &tmp);
+						let matches = matches!(
+							displaced,
+							Ok(current)
+								if file_type(&current) == libc::S_IFREG
+									&& current.st_dev == target.stat.st_dev
+									&& current.st_ino == target.stat.st_ino
+						);
+						if !matches {
+							if rename_exchange(&dir, &tmp, &leaf).is_err() {
+								cleanup_temp = false;
+							}
+							return Err(ConfineError::Io(io::Error::other(
+								"destination was replaced while staging; refusing to overwrite a \
+								 different file",
+							)));
+						}
+						unlink_at(&dir, &tmp);
+						cleanup_temp = false;
+					},
 				}
 				Ok(())
 			})();
 			drop(staged);
-			if result.is_err() {
+			if result.is_err() && cleanup_temp {
 				unlink_at(&dir, &tmp);
 			}
 			return result;
@@ -707,5 +992,116 @@ mod tests {
 			.expect_err("symlink ancestor rejection");
 		assert!(reason(err).contains("confine:escape"));
 		assert!(!outside_dir.join("child").exists());
+	}
+
+	#[test]
+	fn write_atomic_refuses_concurrent_destination_replacement() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		let replacement = root.path().join("replacement.txt");
+		fs::write(&target, "old").expect("write target");
+		fs::write(&replacement, "concurrent").expect("write replacement");
+		let hook_target = target.clone();
+		unix::set_before_publish_hook(Box::new(move || {
+			fs::rename(&replacement, &hook_target).expect("replace target concurrently");
+		}));
+		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect_err("concurrent replacement must fail publication");
+		assert!(reason(err).contains("replaced while staging"));
+		assert_eq!(fs::read_to_string(&target).expect("read concurrent target"), "concurrent");
+	}
+
+	#[test]
+	fn write_atomic_refuses_concurrent_creation() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		let hook_target = target.clone();
+		unix::set_before_publish_hook(Box::new(move || {
+			fs::write(&hook_target, "concurrent").expect("write concurrent creation");
+		}));
+		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect_err("concurrent creation must fail publication");
+		assert_eq!(fs::read_to_string(&target).expect("read concurrent target"), "concurrent");
+	}
+
+	#[cfg(target_os = "linux")]
+	fn posix_acl_v2(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+		let mut acl = 2_u32.to_le_bytes().to_vec();
+		for &(tag, perm, id) in entries {
+			acl.extend(tag.to_le_bytes());
+			acl.extend(perm.to_le_bytes());
+			acl.extend(id.to_le_bytes());
+		}
+		acl
+	}
+
+	#[cfg(target_os = "linux")]
+	fn linux_xattr(path: &Path, name: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
+		use std::{ffi::CString, os::unix::ffi::OsStrExt};
+		let path = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+		let cname = CString::new(name).map_err(std::io::Error::other)?;
+		// SAFETY: path and name are NUL-terminated; null/0 is a size query.
+		let size = unsafe { libc::getxattr(path.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0) };
+		if size < 0 {
+			let err = std::io::Error::last_os_error();
+			return match err.raw_os_error() {
+				Some(libc::ENODATA) => Ok(None),
+				_ => Err(err),
+			};
+		}
+		let mut value = vec![0u8; usize::try_from(size).map_err(std::io::Error::other)?];
+		// SAFETY: path/name are NUL-terminated and value is writable for its size.
+		let read = unsafe {
+			libc::getxattr(path.as_ptr(), cname.as_ptr(), value.as_mut_ptr().cast(), value.len())
+		};
+		if read < 0 {
+			return Err(std::io::Error::last_os_error());
+		}
+		value.truncate(read as usize);
+		Ok(Some(value))
+	}
+
+	#[cfg(target_os = "linux")]
+	fn set_linux_xattr(path: &Path, name: &[u8], value: &[u8]) -> std::io::Result<()> {
+		use std::{ffi::CString, os::unix::ffi::OsStrExt};
+		let path = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+		let cname = CString::new(name).map_err(std::io::Error::other)?;
+		// SAFETY: path/name are NUL-terminated and value is readable for its size.
+		if unsafe {
+			libc::setxattr(path.as_ptr(), cname.as_ptr(), value.as_ptr().cast(), value.len(), 0)
+		} != 0
+		{
+			return Err(std::io::Error::last_os_error());
+		}
+		Ok(())
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn write_atomic_preserves_named_acl_and_denied_owning_group() {
+		const ACCESS: &[u8] = b"system.posix_acl_access\0";
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		fs::write(&target, "old").expect("write target");
+		let acl = posix_acl_v2(&[
+			(0x01, 6, u32::MAX),
+			(0x02, 6, 65534),
+			(0x04, 0, u32::MAX),
+			(0x10, 6, u32::MAX),
+			(0x20, 0, u32::MAX),
+		]);
+		if set_linux_xattr(&target, ACCESS, &acl).is_err() {
+			return;
+		}
+		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect("atomic replace with ACL");
+		assert_eq!(fs::read_to_string(&target).expect("read target"), "new");
+		let preserved = linux_xattr(&target, ACCESS)
+			.expect("read ACL")
+			.expect("ACL preserved");
+		assert_eq!(preserved, acl, "named ACL and denied owning-group entry must be preserved");
 	}
 }

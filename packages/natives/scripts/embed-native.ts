@@ -50,6 +50,7 @@ const requiredAddonExports = [
 	"probeWindowsJobMemory",
 	"currentExecutablePath",
 	"readOwnerOnlyFile",
+	"__piNativesConfinedFsV1",
 ] as const;
 
 export function missingRequiredAddonExports(bindings: Record<string, unknown>): string[] {
