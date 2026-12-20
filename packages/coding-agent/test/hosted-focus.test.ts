@@ -164,6 +164,32 @@ test("reopening hosted focus restores an unconfirmed steer draft", async () => {
 	reopened.dispose();
 	await f.service.dispose();
 });
+test("agent start refreshes accepted hosted turn status", async () => {
+	const f = await fixture();
+	f.overlay.dispose();
+	let status: "accepted" | "in_flight" = "accepted";
+	let reads = 0;
+	f.children.get("alpha")!.result = async () => {
+		reads++;
+		return { status };
+	};
+	const overlay = new SessionObserverOverlayComponent(f.registry, () => {}, [], {
+		hosted: () => f.service.focusRoster(),
+		service: f.service,
+	});
+	await flush();
+	const view = () => Bun.stripANSI(overlay.render(80).join("\n"));
+	const before = reads;
+	status = "in_flight";
+	f.listeners.get("alpha")?.({ type: "agent_start" });
+	await flush();
+	expect(reads).toBeGreaterThan(before);
+	expect(view()).toContain("Running");
+	overlay.handleInput("i");
+	expect(view()).toContain("Steer 검토");
+	overlay.dispose();
+	await f.service.dispose();
+});
 test("live tool is scoped to the attached child and retired on close", async () => {
 	const f = await fixture();
 	f.listeners.get("alpha")?.({
