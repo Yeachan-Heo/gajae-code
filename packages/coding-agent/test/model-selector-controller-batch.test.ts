@@ -144,7 +144,15 @@ function createControllerContext(options: { settings?: Settings } = {}) {
 			this.model = nextModel;
 			this.thinkingLevel = thinkingLevel;
 		},
-		getConfiguredModelChainState: () => undefined,
+		getConfiguredModelChain: (): readonly string[] | undefined => undefined,
+		getConfiguredModelChainState: ():
+			| {
+					entries: readonly string[];
+					origin: string;
+					identity?: string;
+					explicitHead: boolean;
+			  }
+			| undefined => undefined,
 		setConfiguredModelChain: vi.fn(),
 		getDefaultFallbackRuntimeState: () => ({
 			chain: {
