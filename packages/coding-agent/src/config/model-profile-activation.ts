@@ -660,7 +660,10 @@ function materializationRoleBases(
 			options.session.getProfileInstalledOverrideState?.().configuredDefaultChain ?? defaultChain.entries;
 		const profile = options.session.modelRegistry?.getModelProfile?.(activeProfile);
 		const liveDefault = materializeConfiguredDefaultChain(options.session);
-		if (liveDefault !== undefined && liveModelMatchesDurableDefaultSelection(options.session)) {
+		if (
+			liveDefault !== undefined &&
+			liveModelMatchesDurableDefaultSelection(options.session, activatedDefaultChain)
+		) {
 			modelRoles.default = liveDefault;
 			concretizeModelRoles.add("default");
 		} else if (modelRoles.default === undefined) {
@@ -690,18 +693,26 @@ function materializeConfiguredDefaultChain(
 }
 
 /**
- * Verify the live model was recorded as the session default rather than a
- * temporary selection. Older session doubles without the getter keep the live
- * fallback.
+ * Verify the live model represents the active default rather than a temporary
+ * selection outside the profile's default chain. A model that advanced along
+ * the activated fallback chain is a concrete active default even when the
+ * session resume default still points at the chain head. Older session doubles
+ * without the getter keep the live fallback.
  */
 function liveModelMatchesDurableDefaultSelection(
 	session: Pick<ModelProfileActivationSession, "model" | "getSessionDefaultModelSelector">,
+	activatedDefaultChain: readonly string[],
 ): boolean {
 	if (!session.getSessionDefaultModelSelector) return true;
+	if (!session.model) return false;
+	const liveModel = session.model;
+	const matchesLiveModel = (selector: string): boolean => {
+		const parsed = parseModelString(selector);
+		return parsed?.provider === liveModel.provider && parsed.id === liveModel.id;
+	};
 	const sessionDefault = session.getSessionDefaultModelSelector();
-	if (!session.model || sessionDefault === undefined) return false;
-	const parsed = parseModelString(sessionDefault);
-	return parsed?.provider === session.model.provider && parsed.id === session.model.id;
+	if (sessionDefault !== undefined && matchesLiveModel(sessionDefault)) return true;
+	return activatedDefaultChain.some(matchesLiveModel);
 }
 
 function concretizeMaterializedAssignmentValues(
