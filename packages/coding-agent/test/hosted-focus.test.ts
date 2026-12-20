@@ -268,7 +268,7 @@ test("turn_not_active steer rejection releases the retry identity and preserves 
 	expect(f.view()).toContain("Steer queued");
 });
 
-test("confirmed busy rejection releases prompt identity so an edited draft can be sent", async () => {
+	test("confirmed busy rejection releases prompt identity so an edited draft can be sent", async () => {
 	const f = await fixture();
 	const child = f.children.get("alpha")!;
 	child.result = async () => ({ status: "terminal_ok" });
@@ -290,4 +290,76 @@ test("confirmed busy rejection releases prompt identity so an edited draft can b
 	expect(calls.map(call => call.text)).toEqual(["retain", "retain!"]);
 	expect(calls[0]!.ref).not.toBe(calls[1]!.ref);
 	expect(f.view()).toContain("Prompt accepted");
+});
+
+test("model_not_selected rejection releases prompt identity so an edited draft can be sent", async () => {
+	const f = await fixture();
+	const child = f.children.get("alpha")!;
+	child.result = async () => ({ status: "terminal_ok" });
+	f.listeners.get("alpha")?.({ type: "agent_end", messages: [] });
+	await flush();
+	expect(f.view()).toContain("Finished");
+	const calls: { text: string; ref: string }[] = [];
+	child.prompt = async (text, clientRef) => {
+		calls.push({ text, ref: clientRef });
+		if (calls.length === 1)
+			throw Object.assign(new Error("No model selected."), { code: "model_not_selected" });
+		return { clientRef, commandId: "command", turnId: "turn" };
+	};
+	f.keys("i", "retain", "\r");
+	await flush();
+	expect(f.view()).toContain("No model selected.");
+	expect(f.view()).toContain("retain");
+	expect(f.view()).not.toContain("Delivery unconfirmed");
+	f.keys("!", "\r");
+	await flush();
+	expect(calls.map(call => call.text)).toEqual(["retain", "retain!"]);
+	expect(calls[0]!.ref).not.toBe(calls[1]!.ref);
+	expect(f.view()).toContain("Prompt accepted");
+});
+
+test("late prompt acceptance after the local timeout reconciles the original prompt instead of steering", async () => {
+	const f = await fixture();
+	const child = f.children.get("alpha")!;
+	child.result = async () => ({ status: "terminal_ok" });
+	f.listeners.get("alpha")?.({ type: "agent_end", messages: [] });
+	await flush();
+	expect(f.view()).toContain("Finished");
+	const late = Promise.withResolvers<SubsessionTurn>();
+	const promptRefs: string[] = [];
+	let steerCalls = 0;
+	child.prompt = (_, clientRef) => {
+		promptRefs.push(clientRef);
+		return late.promise;
+	};
+	child.steer = async () => {
+		steerCalls += 1;
+		return "queued";
+	};
+	const realSetTimeout = globalThis.setTimeout;
+	globalThis.setTimeout = ((callback: () => void, delay?: number, ...args: unknown[]) =>
+		realSetTimeout(callback, delay === 10_000 ? 1 : delay, ...args)) as typeof setTimeout;
+	try {
+		f.keys("i", "retain", "\r");
+		await Bun.sleep(10);
+		await flush();
+		expect(f.view()).toContain("Delivery unconfirmed");
+		expect(f.view()).toContain("retain");
+		expect(promptRefs).toHaveLength(1);
+		child.result = async () => ({ status: "in_flight" });
+		late.resolve({ clientRef: promptRefs[0]!, commandId: "late-command", turnId: "late-turn" });
+		await flush();
+		f.overlay.refreshFromRegistry();
+		await flush();
+	} finally {
+		globalThis.setTimeout = realSetTimeout;
+	}
+	expect(f.view()).toContain("Running");
+	f.keys("i", "\r");
+	await flush();
+	expect(steerCalls).toBe(0);
+	expect(promptRefs).toHaveLength(1);
+	expect(f.view()).toContain("Prompt accepted");
+	expect(f.view()).not.toContain("retain");
+	await f.service.dispose();
 });
