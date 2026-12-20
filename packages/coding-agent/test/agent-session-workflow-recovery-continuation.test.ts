@@ -343,8 +343,9 @@ describe("AgentSession workflow recovery continuation (#4560)", () => {
 		const { text, artifactPath, artifact } = await compactOrphan(runId);
 		expect(text).toContain("Recover the unindexed Critic receipt");
 		expect(text).toContain(`GJC_RALPLAN_ARTIFACT set to the exact artifact bytes`);
-		expect(text).toContain(`GJC_RALPLAN_RUN_ID set to ${runId}`);
-		expect(text).toContain(`GJC_SESSION_ID set to ${session.sessionId}`);
+		expect(text).not.toContain("GJC_RALPLAN_RUN_ID");
+		expect(text).not.toContain("GJC_SESSION_ID set to");
+		expect(text).toContain(`session ${session.sessionId} and run ${runId}`);
 		expect(text).toContain(crypto.createHash("sha256").update(artifact).digest("hex"));
 		expect(text).toContain("--stage_n 2 --artifact-env GJC_RALPLAN_ARTIFACT --lane-verdict OKAY --json");
 		expect(text).not.toContain("'\\''");

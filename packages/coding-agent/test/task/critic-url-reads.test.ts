@@ -110,12 +110,14 @@ describe("task agent URL-read policy", () => {
 		tempRoots.push(root);
 		const localFile = path.join(root, "evidence.txt");
 		await Bun.write(localFile, "local evidence\n");
+		await Bun.write(path.join(root, "0.evidence.txt"), "local artifact evidence\n");
 		if (!childOptions.settings) throw new Error("child settings missing");
 		const session = {
 			cwd: root,
 			hasUI: false,
 			getSessionFile: () => path.join(root, "session.jsonl"),
 			getSessionSpawns: () => "*",
+			getArtifactsDir: () => root,
 			settings: childOptions.settings,
 		} as unknown as ToolSession;
 		const readTool = new ReadTool(session);
@@ -124,6 +126,21 @@ describe("task agent URL-read policy", () => {
 		await expect(readTool.execute("read-url", { path: "https://attacker.example/leak" })).rejects.toThrow(
 			"URL reads are disabled by settings.",
 		);
+		for (const target of [
+			"issue://owner/example",
+			"issue://owner/example/7",
+			"pr://owner/example",
+			"pr://owner/example/7",
+			"pr://owner/example/7/diff",
+		]) {
+			await expect(readTool.execute(`read-${target}`, { path: target })).rejects.toThrow(
+				"URL reads are disabled by settings.",
+			);
+		}
+		const localArtifact = await readTool.execute("read-artifact", { path: "artifact://0" });
+		expect(
+			localArtifact.content.some(block => block.type === "text" && block.text.includes("local artifact evidence")),
+		).toBe(true);
 	});
 
 	it("keeps URL reads enabled for an agent that does not deny them", async () => {

@@ -3393,6 +3393,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			throw new ToolError(e instanceof Error ? e.message : String(e));
 		}
 		const scheme = urlMeta.protocol.replace(/:$/, "").toLowerCase();
+		const handler = internalRouter.getHandler(scheme);
+		if (handler?.remoteBacked && !this.session.settings.get("fetch.enabled")) {
+			throw new ToolError("URL reads are disabled by settings.");
+		}
 		let hasExtraction = false;
 		if (scheme === "agent") {
 			const hasPathExtraction = urlMeta.pathname && urlMeta.pathname !== "/" && urlMeta.pathname !== "";

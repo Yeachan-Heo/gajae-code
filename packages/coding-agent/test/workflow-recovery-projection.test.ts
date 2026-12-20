@@ -663,8 +663,13 @@ describe("workflow recovery projection (#4560)", () => {
 			"If the assignment or reviewed Planner receipt is missing, unverifiable, or mismatched in path, digest, or pass, stop and report a recovery blocker; do not replay or start a fresh review. Only after this provenance check, verify",
 		);
 		expect(projection?.nextAction.detail).toContain(
-			`invoke the Bash tool with env GJC_RALPLAN_ARTIFACT set to the exact artifact bytes, GJC_RALPLAN_RUN_ID set to ${runId}, and GJC_SESSION_ID set to ${SESSION_ID}, and run \`gjc ralplan --write --stage critic --stage_n 2 --artifact-env GJC_RALPLAN_ARTIFACT --lane-verdict OKAY --json\`.`,
+			`Verify the current session and active RALPLAN run state identify session ${SESSION_ID} and run ${runId}.`,
 		);
+		expect(projection?.nextAction.detail).toContain(
+			`invoke the Bash tool with only env GJC_RALPLAN_ARTIFACT set to the exact artifact bytes, and run \`gjc ralplan --write --stage critic --stage_n 2 --artifact-env GJC_RALPLAN_ARTIFACT --lane-verdict OKAY --json\`.`,
+		);
+		expect(projection?.nextAction.detail).not.toContain("GJC_RALPLAN_RUN_ID");
+		expect(projection?.nextAction.detail).not.toContain("GJC_SESSION_ID set to");
 		expect(projection?.nextAction.detail).not.toContain("'\\''");
 		expect(projection?.nextAction.detail).not.toContain(`--artifact ${artifactPath}`);
 		await Bun.write(artifactPath, "## Verdict\n**OKAY**\n## Verdict\n**REJECT**\n");
@@ -813,8 +818,12 @@ describe("workflow recovery projection (#4560)", () => {
 		expect(detail).toContain(
 			`path ${path.join(runDir, "stage-01-planner.md")}, sha256 sha256:${plannerSha}, stage_n 1`,
 		);
-		expect(detail).toContain(`GJC_RALPLAN_RUN_ID set to ${runId}`);
-		expect(detail).toContain(`GJC_SESSION_ID set to ${SESSION_ID}`);
+		expect(detail).toContain(
+			`Verify the current session and active RALPLAN run state identify session ${SESSION_ID} and run ${runId}.`,
+		);
+		expect(detail).toContain("invoke the Bash tool with only env GJC_RALPLAN_ARTIFACT");
+		expect(detail).not.toContain("GJC_RALPLAN_RUN_ID");
+		expect(detail).not.toContain("GJC_SESSION_ID set to");
 		expect(detail).not.toContain(`--stage critic`);
 		expect(detail).not.toContain(`--artifact ${architectPath}`);
 	});
