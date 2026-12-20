@@ -20,9 +20,9 @@ import { canonicalJson, verifyImplementationHash } from "./metadata";
 import { isV2Tool } from "./migration";
 import { gjcPluginInstallRoot, resolveWithinRoot } from "./paths";
 import {
-	loadEffectiveGjcPluginRegistry,
 	type GjcPluginRegistryReadOptions,
 	type GjcPluginScopeOptions,
+	loadEffectiveGjcPluginRegistry,
 	registryPathForScope,
 	registryRootForScope,
 } from "./registry";
@@ -253,9 +253,7 @@ function snapshotsKey(snapshots: readonly FileSnapshot[]): string {
 
 async function snapshotRegistryFiles(cwd: string, excludeProjectScope = false): Promise<FileSnapshot[]> {
 	const scopes = excludeProjectScope ? registryScopes.filter(scope => scope !== "project") : registryScopes;
-	const snapshots = await Promise.all(
-		scopes.map(scope => snapshotExistingFile(registryPathForScope(scope, cwd))),
-	);
+	const snapshots = await Promise.all(scopes.map(scope => snapshotExistingFile(registryPathForScope(scope, cwd))));
 	return snapshots.filter((s): s is FileSnapshot => s !== null);
 }
 
@@ -1173,9 +1171,7 @@ export async function loadAlwaysOnPluginTools(
  * `cwd`, applying hash-drift + collision quarantine first. Returns "" when no
  * plugins are installed/enabled. Safe to call unconditionally at session start.
  */
-export async function renderAlwaysOnSystemAppendices(
-	input: { cwd: string } & GjcPluginScopeOptions,
-): Promise<string> {
+export async function renderAlwaysOnSystemAppendices(input: { cwd: string } & GjcPluginScopeOptions): Promise<string> {
 	const { effective, active } = await loadValidatedPluginRegistry(input.cwd, {
 		excludeProjectScope: input.excludeProjectScope,
 	});
@@ -1235,9 +1231,7 @@ export async function renderSkillAdvertisement(
  * only servers present in `configs`, so connection errors can be attributed to
  * the authenticated bundle and stable surface that supplied each server.
  */
-export async function buildPluginMcpConfigs(
-	input: { cwd: string } & GjcPluginScopeOptions,
-): Promise<{
+export async function buildPluginMcpConfigs(input: { cwd: string } & GjcPluginScopeOptions): Promise<{
 	configs: Record<string, any>;
 	quarantine: SessionQuarantine[];
 	serverProvenance: ReadonlyMap<string, GjcPluginMcpServerProvenance>;
