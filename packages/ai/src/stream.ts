@@ -1325,6 +1325,7 @@ function mapOptionsForApi<TApi extends Api>(
 		devinAcp: options?.devinAcp,
 		antigravityAcp: options?.antigravityAcp,
 		onPayload: options?.onPayload,
+		onPayloadObserved: options?.onPayloadObserved,
 		onResponse: options?.onResponse,
 		onStreamCreated: options?.onStreamCreated,
 		onProviderDispatch: options?.onProviderDispatch,
