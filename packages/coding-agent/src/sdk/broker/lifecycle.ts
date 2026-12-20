@@ -9501,6 +9501,7 @@ async function appendSessionDeletedEvidence(broker: Broker, record: IndexedSessi
 		...(record.processIncarnation === undefined ? {} : { processIncarnation: record.processIncarnation }),
 		...(record.hostIncarnation === undefined ? {} : { hostIncarnation: record.hostIncarnation }),
 		...(record.endpointMtimeMs === undefined ? {} : { endpointMtimeMs: record.endpointMtimeMs }),
+		...(record.endpointFileId === undefined ? {} : { endpointFileId: record.endpointFileId }),
 		...(record.lifecycleRequestId === undefined ? {} : { lifecycleRequestId: record.lifecycleRequestId }),
 	});
 }
@@ -10086,7 +10087,10 @@ export async function reapDeadSessionRegistrations(
 		// process-exit proof still yields its exact idempotent receipt.
 		await broker.index.recordTerminalUncertainExitReceipt(session);
 	}
-	for (const session of dead.filter(session => !session.terminalUncertain).slice(0, maxRows)) {
+	// One shared per-sweep budget covers both categories so a mixed batch never
+	// exceeds the documented cap (and its index-lock contention bound).
+	const remainingRows = Math.max(0, maxRows - pendingUncertain.length);
+	for (const session of dead.filter(session => !session.terminalUncertain).slice(0, remainingRows)) {
 		if (!(await broker.index.unregisterIfCurrent(session, "process_exited"))) {
 			// A process-proven dead superseded generation stays fenced from current
 			// authority, but its exact exit receipt must still be recorded.

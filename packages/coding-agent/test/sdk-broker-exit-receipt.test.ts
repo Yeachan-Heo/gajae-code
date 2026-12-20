@@ -7,6 +7,7 @@ import { reapDeadSessionRegistrations } from "../src/sdk/broker/lifecycle";
 import type { SessionIndexEvent } from "../src/sdk/broker/session-index";
 import { SessionIndex } from "../src/sdk/broker/session-index";
 import { runSdkSessionCli } from "../src/sdk/cli/session-cli";
+import { SessionManager } from "../src/session/session-manager";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
 const trackedTemp = trackTempDirs();
@@ -24,7 +25,13 @@ const locatorFor = (agentDir: string) => ({
 async function registerHost(
 	index: SessionIndex,
 	agentDir: string,
-	input: { sessionId: string; hostIncarnation?: string; endpointGeneration?: number; pid?: number },
+	input: {
+		sessionId: string;
+		hostIncarnation?: string;
+		endpointGeneration?: number;
+		pid?: number;
+		endpointFileId?: string;
+	},
 ): Promise<SessionIndexEvent> {
 	return await index.append({
 		type: "host_registered",
@@ -33,7 +40,23 @@ async function registerHost(
 		endpointGeneration: input.endpointGeneration ?? 1,
 		pid: input.pid ?? process.pid,
 		...(input.hostIncarnation === undefined ? {} : { hostIncarnation: input.hostIncarnation }),
+		...(input.endpointFileId === undefined ? {} : { endpointFileId: input.endpointFileId }),
 	});
+}
+
+async function savedSessionFixture(prefix: string) {
+	const root = await tempAgentDir(prefix);
+	const agentDir = path.join(root, "agent");
+	const cwd = path.join(root, "workspace");
+	await fs.mkdir(cwd, { recursive: true });
+	const saved = SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir));
+	await saved.ensureOnDisk();
+	const sessionId = saved.getSessionId();
+	const sessionPath = saved.getSessionFile();
+	if (!sessionPath) throw new Error("Missing fixture transcript");
+	await saved.close();
+	const stateRoot = path.join(cwd, ".gjc", "state");
+	return { agentDir, cwd, sessionId, sessionPath, locator: { cwd, worktreeRoot: null, stateRoot } };
 }
 
 describe("durable session exit receipts", () => {
@@ -274,6 +297,108 @@ describe("durable session exit receipts", () => {
 		const receipts = await index.listExitReceipts({ sessionId, hostIncarnation: "host-a" });
 		expect(receipts).toHaveLength(1);
 		expect(receipts[0]).toMatchObject({ reason: "session_deleted" });
+	});
+
+	it("records one host receipt across close-then-delete and acknowledges it by host identity", async () => {
+		const fixture = await savedSessionFixture("gjc-exit-receipt-close-delete-");
+		const broker = new Broker({ agentDir: fixture.agentDir });
+		await broker.start();
+		try {
+			const registration = await broker.index.append({
+				type: "host_registered",
+				sessionId: fixture.sessionId,
+				locator: fixture.locator,
+				endpointGeneration: 1,
+				pid: 4_194_304,
+				hostIncarnation: "host-a",
+				endpointFileId: "endpoint-file-a",
+			});
+			expect(await broker.index.unregisterIfCurrent(registration, "process_exited")).toBe(true);
+			const closed = await broker.index.listExitReceipts({
+				sessionId: fixture.sessionId,
+				hostIncarnation: "host-a",
+			});
+			expect(closed).toHaveLength(1);
+
+			const deleted = await broker.handleRequest(
+				"session.delete",
+				{ sessionId: fixture.sessionId, sessionPath: fixture.sessionPath, cwd: fixture.cwd },
+				"close-delete-key",
+			);
+			expect(deleted).toMatchObject({ ok: true, result: { sessionId: fixture.sessionId } });
+			const events = (await fs.readFile(path.join(fixture.agentDir, "sdk", "sessions", "index.jsonl"), "utf8"))
+				.split("\n")
+				.filter(Boolean)
+				.map(line => JSON.parse(line) as { sessionId?: string; type?: string; endpointFileId?: string });
+			expect(
+				events.find(event => event.sessionId === fixture.sessionId && event.type === "session_deleted"),
+			).toMatchObject({ endpointFileId: "endpoint-file-a" });
+
+			const receipts = await broker.index.listExitReceipts({
+				sessionId: fixture.sessionId,
+				hostIncarnation: "host-a",
+			});
+			expect(receipts).toHaveLength(1);
+			expect(receipts[0]).toMatchObject({
+				receiptId: closed[0]!.receiptId,
+				reason: "session_deleted",
+				endpointFileId: "endpoint-file-a",
+			});
+			expect(
+				await broker.handleRequest("session.exit_receipt", {
+					sessionId: fixture.sessionId,
+					hostIncarnation: "host-a",
+				}),
+			).toMatchObject({ ok: true, result: { receipt: { receiptId: closed[0]!.receiptId } } });
+			expect(
+				await broker.handleRequest("session.acknowledge_exit_receipt", {
+					sessionId: fixture.sessionId,
+					hostIncarnation: "host-a",
+				}),
+			).toEqual({ ok: true, result: { acknowledged: true } });
+			expect(
+				await broker.handleRequest("session.exit_receipt", {
+					sessionId: fixture.sessionId,
+					hostIncarnation: "host-a",
+				}),
+			).toEqual({ ok: true, result: { receipt: null } });
+		} finally {
+			await broker.stop();
+		}
+	});
+
+	it("reconstructs legacy close-then-delete history with the registered endpointFileId", async () => {
+		const agentDir = await tempAgentDir("gjc-exit-receipt-legacy-delete-");
+		const sessionId = "legacy-delete-receipt-session";
+		const index = await new SessionIndex(agentDir).open();
+		const registration = await registerHost(index, agentDir, {
+			sessionId,
+			hostIncarnation: "host-a",
+			endpointFileId: "endpoint-file-a",
+		});
+		expect(await index.unregisterIfCurrent(registration, "process_exited")).toBe(true);
+		await index.append({
+			type: "session_deleted",
+			sessionId,
+			locator: registration.locator,
+			endpointGeneration: registration.endpointGeneration,
+			pid: registration.pid,
+			hostIncarnation: registration.hostIncarnation,
+		});
+		expect(await index.listExitReceipts({ sessionId, hostIncarnation: "host-a" })).toHaveLength(1);
+
+		await fs.rm(path.join(agentDir, "sdk", "sessions", "exit-receipts"), { recursive: true, force: true });
+		const reopened = await new SessionIndex(agentDir).open();
+		const receipts = await reopened.listExitReceipts({ sessionId, hostIncarnation: "host-a" });
+		expect(receipts).toHaveLength(1);
+		expect(receipts[0]).toMatchObject({ reason: "session_deleted", endpointFileId: "endpoint-file-a" });
+		const broker = new Broker({ agentDir });
+		expect(
+			await broker.handleRequest("session.acknowledge_exit_receipt", {
+				sessionId,
+				hostIncarnation: "host-a",
+			}),
+		).toEqual({ ok: true, result: { acknowledged: true } });
 	});
 
 	it("keeps receipts through session index compaction", async () => {
@@ -625,6 +750,60 @@ describe("durable session exit receipts", () => {
 		expect(await receiptedSessions()).toHaveLength(4);
 		await reapDeadSessionRegistrations({ index }, 2);
 		expect(await receiptedSessions()).toHaveLength(5);
+	});
+
+	it("applies one shared per-sweep cap across uncertain receipts and ordinary reaps", async () => {
+		const agentDir = await tempAgentDir("gjc-exit-receipt-mixed-cap-");
+		const index = await new SessionIndex(agentDir).open();
+		const deadPid = 4_194_304;
+		const uncertainIds: string[] = [];
+		const ordinaryIds: string[] = [];
+		for (let i = 0; i < 3; i++) {
+			const sessionId = `mixed-uncertain-${i}`;
+			uncertainIds.push(sessionId);
+			const registration = await registerHost(index, agentDir, {
+				sessionId,
+				hostIncarnation: `uncertain-host-${i}`,
+				endpointGeneration: 1,
+				pid: deadPid,
+			});
+			await index.append({
+				type: "lifecycle_terminal",
+				sessionId,
+				locator: registration.locator,
+				endpointGeneration: registration.endpointGeneration,
+				pid: registration.pid,
+				hostIncarnation: registration.hostIncarnation,
+				terminalUncertain: true,
+			});
+		}
+		for (let i = 0; i < 3; i++) {
+			const sessionId = `mixed-ordinary-${i}`;
+			ordinaryIds.push(sessionId);
+			await registerHost(index, agentDir, {
+				sessionId,
+				hostIncarnation: `ordinary-host-${i}`,
+				endpointGeneration: 1,
+				pid: deadPid,
+			});
+		}
+		const receiptedCount = async (): Promise<number> => {
+			let count = 0;
+			for (const sessionId of [...uncertainIds, ...ordinaryIds]) {
+				count += (await index.listExitReceipts({ sessionId })).length;
+			}
+			return count;
+		};
+
+		const first = await reapDeadSessionRegistrations({ index }, 2);
+		expect(first).toHaveLength(0);
+		expect(await receiptedCount()).toBe(2);
+		const second = await reapDeadSessionRegistrations({ index }, 2);
+		expect(second).toHaveLength(1);
+		expect(await receiptedCount()).toBe(4);
+		const third = await reapDeadSessionRegistrations({ index }, 2);
+		expect(third).toHaveLength(2);
+		expect(await receiptedCount()).toBe(6);
 	});
 
 	it("exposes both receipt operations through the raw global CLI route", async () => {

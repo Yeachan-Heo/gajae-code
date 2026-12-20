@@ -1305,6 +1305,14 @@ function sessionExitReceiptIdFor(event: SessionIndexEvent): string {
 	return createHash("sha256").update(identity).digest("hex");
 }
 
+function withRegisteredEndpointFileId(
+	event: SessionIndexEvent,
+	registration: SessionIndexEvent | undefined,
+): SessionIndexEvent {
+	if (event.endpointFileId !== undefined || registration?.endpointFileId === undefined) return event;
+	return { ...event, endpointFileId: registration.endpointFileId };
+}
+
 function sessionExitReceiptFromEvent(event: SessionIndexEvent): SessionExitReceiptV1 {
 	const hostIncarnation = event.hostIncarnation ?? event.processIncarnation;
 	const endpoint = endpointIncarnation(event, event.sessionId);
@@ -1464,19 +1472,24 @@ function exitReceiptsFromTerminalEvents(
 ): Map<string, SessionExitReceiptV1[]> {
 	const scoped = sessionId === undefined ? events : events.filter(event => event.sessionId === sessionId);
 	const admitted = admitEvents([...scoped]).admitted;
-	const registrationSeq = new Map<string, number>();
+	const registrations = new Map<string, SessionIndexEvent[]>();
 	const receiptsBySession = new Map<string, Map<string, SessionExitReceiptV1>>();
 	for (const event of admitted) {
 		const identity = identityKey(event);
 		if (event.type === "host_registered") {
-			const previous = registrationSeq.get(identity);
-			if (previous === undefined || event.indexSeq < previous) registrationSeq.set(identity, event.indexSeq);
+			const list = registrations.get(identity);
+			if (list === undefined) registrations.set(identity, [event]);
+			else list.push(event);
 			continue;
 		}
 		if (!isTerminalEvent(event) || !hasSessionLocatorV2(event)) continue;
-		const registeredAt = registrationSeq.get(identity);
-		if (registeredAt === undefined || registeredAt >= event.indexSeq) continue;
-		const receipt = sessionExitReceiptFromEvent(event);
+		let registration: SessionIndexEvent | undefined;
+		for (const candidate of registrations.get(identity) ?? []) {
+			if (candidate.indexSeq >= event.indexSeq) continue;
+			if (registration === undefined || candidate.indexSeq > registration.indexSeq) registration = candidate;
+		}
+		if (registration === undefined) continue;
+		const receipt = sessionExitReceiptFromEvent(withRegisteredEndpointFileId(event, registration));
 		let sessionReceipts = receiptsBySession.get(event.sessionId);
 		if (sessionReceipts === undefined) {
 			sessionReceipts = new Map();
@@ -2342,17 +2355,18 @@ export class SessionIndex {
 		if (!admitted.some(candidate => candidate.indexSeq === event.indexSeq && candidate.sessionId === event.sessionId))
 			return;
 		const identity = identityKey(event);
-		if (
-			!admitted.some(
-				candidate =>
-					candidate.type === "host_registered" &&
-					candidate.sessionId === event.sessionId &&
-					candidate.indexSeq < event.indexSeq &&
-					identityKey(candidate) === identity,
-			)
-		)
-			return;
-		await writeSessionExitReceiptUnderLock(this.#agentDir, sessionExitReceiptFromEvent(event));
+		const registration = admitted.findLast(
+			candidate =>
+				candidate.type === "host_registered" &&
+				candidate.sessionId === event.sessionId &&
+				candidate.indexSeq < event.indexSeq &&
+				identityKey(candidate) === identity,
+		);
+		if (registration === undefined) return;
+		await writeSessionExitReceiptUnderLock(
+			this.#agentDir,
+			sessionExitReceiptFromEvent(withRegisteredEndpointFileId(event, registration)),
+		);
 	}
 
 	async #hasExitReceiptState(sessionId: string): Promise<boolean> {
@@ -2802,7 +2816,7 @@ export class SessionIndex {
 				const terminal = matching.findLast(event => isTerminalEvent(event));
 				const receipt =
 					terminal !== undefined
-						? sessionExitReceiptFromEvent(terminal)
+						? sessionExitReceiptFromEvent(withRegisteredEndpointFileId(terminal, registration))
 						: {
 								...sessionExitReceiptFromEvent(registration),
 								reason: "process_exited" as const,
