@@ -114,7 +114,7 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 						}
 					}
 				}
-				copyExtendedAttributes(destination, tempFile);
+				copyExtendedAttributes(destination, tempFile, handle.fd);
 				await handle.chmod(original.mode & 0o777);
 				await handle.sync();
 			} finally {
@@ -442,13 +442,26 @@ async function writeCommandFileNoFollow(
 	}
 }
 
+function agentActionRequiresStageCleanup(action: MigrateAction): boolean {
+	if (action.type !== "agent" || !action.destination) return false;
+	if (action.operation === "create" || action.operation === "update") return true;
+	if (!action.agent) return false;
+	const reconciles = Boolean(
+		action.agent.syncDirectory || action.agent.recoverRetained || action.agent.cleanupRetained,
+	);
+	return (
+		reconciles &&
+		(action.operation === "skip" || (action.operation === "fail" && action.agent.recoverRetained !== undefined))
+	);
+}
+
 export async function executeActions(
 	actions: MigrateAction[],
 	options?: { project?: boolean },
 ): Promise<MigrateAction[]> {
 	const agentDirectories = new Set<string>();
 	for (const action of actions) {
-		if (action.type !== "agent" || !action.destination) continue;
+		if (!agentActionRequiresStageCleanup(action) || !action.destination) continue;
 		agentDirectories.add(path.dirname(path.resolve(action.destination)));
 	}
 	const stageCleanupErrors = new Map<string, Error>();
@@ -461,7 +474,7 @@ export async function executeActions(
 	}
 	const out: MigrateAction[] = [];
 	for (const action of actions) {
-		if (action.type === "agent" && action.destination) {
+		if (agentActionRequiresStageCleanup(action) && action.destination) {
 			const cleanupError = stageCleanupErrors.get(path.dirname(path.resolve(action.destination)));
 			if (cleanupError) {
 				out.push({

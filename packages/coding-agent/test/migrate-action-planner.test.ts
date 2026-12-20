@@ -104,11 +104,11 @@ async function writeDestSkill(slug: string, frontmatter: string): Promise<void> 
 	await fs.writeFile(path.join(dir, "SKILL.md"), `---\n${frontmatter}\n---\nbody`, "utf-8");
 }
 async function writeDestAgentContent(name: string, content: string): Promise<void> {
-	await fs.mkdir(dest.agentsDir, { recursive: true });
+	await fs.mkdir(dest.agentsDir, { recursive: true, mode: 0o700 });
 	await fs.writeFile(path.join(dest.agentsDir, `${name}.md`), content, "utf-8");
 }
 async function writeDestAgent(name: string, frontmatter: string): Promise<void> {
-	await fs.mkdir(dest.agentsDir, { recursive: true });
+	await fs.mkdir(dest.agentsDir, { recursive: true, mode: 0o700 });
 	await fs.writeFile(path.join(dest.agentsDir, `${name}.md`), `---\n${frontmatter}\n---\nbody`, "utf-8");
 }
 
@@ -1073,7 +1073,7 @@ describe("legacy agent repair regressions", () => {
 			destinations: dest,
 			force: false,
 		});
-		await fs.mkdir(dest.agentsDir, { recursive: true });
+		await fs.mkdir(dest.agentsDir, { recursive: true, mode: 0o700 });
 		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
 		await fs.writeFile(destination, "Created after planning.", "utf-8");
 		const [executed] = await executeActions(planned.actions, { project: true });
@@ -1106,7 +1106,7 @@ describe("legacy agent repair regressions", () => {
 				destinations: dest,
 				force: false,
 			});
-			await fs.mkdir(dest.agentsDir, { recursive: true });
+			await fs.mkdir(dest.agentsDir, { recursive: true, mode: 0o700 });
 			await fs.writeFile(destination, "Created after planning.", "utf-8");
 			const [collision] = await executeActions(collisionPlan.actions, { project: true });
 			expect(collision).toMatchObject({
@@ -1503,7 +1503,7 @@ describe("legacy agent repair regressions", () => {
 		}
 	});
 
-	test("Windows update completes for an ordinary token by falling back to owner, group, and DACL", async () => {
+	test("Windows update fails closed when the destination SACL cannot be read", async () => {
 		const content = "---\nname: executor\n---\nOriginal";
 		await writeDestAgentContent("claude-code-executor", content);
 		const planned = await planMigration({
@@ -1547,9 +1547,9 @@ describe("legacy agent repair regressions", () => {
 		} as unknown as WindowsStreamOps;
 		try {
 			const [executed] = await executeActions(planned.actions, { project: true });
-			expect(executed).toMatchObject({ operation: "update", status: "updated" });
-			expect(setSecurityInfo.length).toBeGreaterThan(0);
-			expect(setSecurityInfo.every(info => (info & 0x8) === 0)).toBe(true);
+			expect(executed).toMatchObject({ operation: "fail", status: "failed_io" });
+			expect(executed.reason).toContain("SeSecurityPrivilege");
+			expect(setSecurityInfo).toEqual([]);
 		} finally {
 			FsMetadataTestHooks.windowsAclOps = originalAclOps;
 			FsMetadataTestHooks.windowsStreamOps = originalStreamOps;
@@ -1557,7 +1557,7 @@ describe("legacy agent repair regressions", () => {
 			AgentTransactionTestHooks.flushWindowsDirectory = originalFlush;
 			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
 		}
-		expect(await fs.readFile(destination, "utf-8")).toContain("name: claude-code-executor");
+		expect(await fs.readFile(destination, "utf-8")).toBe(content);
 		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
 	});
 
@@ -2502,7 +2502,7 @@ describe("legacy agent repair regressions", () => {
 	});
 
 	test("malformed marker with an absent destination does not block create", async () => {
-		await fs.mkdir(dest.agentsDir, { recursive: true });
+		await fs.mkdir(dest.agentsDir, { recursive: true, mode: 0o700 });
 		const destination = path.join(dest.agentsDir, "custom-agent.md");
 		const markerPath = agentTransactionMarkerPath(destination);
 		await fs.writeFile(markerPath, "{", "utf-8");
@@ -2521,7 +2521,7 @@ describe("legacy agent repair regressions", () => {
 	test.skipIf(process.platform === "win32")(
 		"transaction marker reader rejects a FIFO marker without blocking",
 		async () => {
-			await fs.mkdir(dest.agentsDir, { recursive: true });
+			await fs.mkdir(dest.agentsDir, { recursive: true, mode: 0o700 });
 			const markerPath = agentTransactionMarkerPath(path.join(dest.agentsDir, "custom-agent.md"));
 			expect(Bun.spawnSync(["mkfifo", markerPath]).exitCode).toBe(0);
 			await expect(readAgentTransactionMarker(markerPath)).rejects.toThrow(/not a regular file/);
@@ -2529,7 +2529,7 @@ describe("legacy agent repair regressions", () => {
 	);
 
 	test("case-sensitive Windows destinations keep distinct marker identity and ownership", async () => {
-		await fs.mkdir(dest.agentsDir, { recursive: true });
+		await fs.mkdir(dest.agentsDir, { recursive: true, mode: 0o700 });
 		const upperDestination = path.join(dest.agentsDir, "Foo.md");
 		const lowerDestination = path.join(dest.agentsDir, "foo.md");
 		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
@@ -2561,14 +2561,14 @@ describe("legacy agent repair regressions", () => {
 	});
 
 	test("oversized transaction marker is rejected before parsing", async () => {
-		await fs.mkdir(dest.agentsDir, { recursive: true });
+		await fs.mkdir(dest.agentsDir, { recursive: true, mode: 0o700 });
 		const markerPath = agentTransactionMarkerPath(path.join(dest.agentsDir, "custom-agent.md"));
 		await fs.writeFile(markerPath, "x".repeat(4097), "utf-8");
 		await expect(readAgentTransactionMarker(markerPath)).rejects.toBeInstanceOf(MalformedAgentTransactionMarkerError);
 	});
 
 	test("transaction marker identity decimals outside u64 are rejected", async () => {
-		await fs.mkdir(dest.agentsDir, { recursive: true });
+		await fs.mkdir(dest.agentsDir, { recursive: true, mode: 0o700 });
 		const markerPath = agentTransactionMarkerPath(path.join(dest.agentsDir, "custom-agent.md"));
 		const marker = {
 			version: 1,
@@ -2947,6 +2947,37 @@ describe("legacy agent repair regressions", () => {
 	);
 
 	test.skipIf(process.platform === "win32")(
+		"legacy repair rejects a group-writable transaction directory before staging",
+		async () => {
+			const content = "---\nname: executor\ndescription: customized\n---\nUser customized protected prompt";
+			await writeDestAgentContent("claude-code-executor", content);
+			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+			const planned = await planMigration({
+				results: [result({ agentCandidates: [agent("executor", content)] })],
+				destinations: dest,
+				force: false,
+			});
+			expect(planned.actions[0]).toMatchObject({ operation: "update", status: "updated" });
+			await fs.chmod(dest.agentsDir, 0o2770);
+			try {
+				const [executed] = await executeActions(planned.actions, { project: true });
+				expect(executed).toMatchObject({ operation: "fail", status: "failed_io" });
+				expect(executed.reason).toContain("shared writable");
+				expect(await fs.readFile(destination, "utf-8")).toBe(content);
+				expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+				expect(
+					await fs.access(agentTransactionMarkerPath(destination)).then(
+						() => true,
+						() => false,
+					),
+				).toBe(false);
+			} finally {
+				await fs.chmod(dest.agentsDir, 0o700);
+			}
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
 		"legacy repair rejects an EFS-encrypted Windows destination before staging",
 		async () => {
 			const content = "---\nname: executor\ndescription: customized\n---\nUser customized protected prompt";
@@ -2987,7 +3018,7 @@ describe("legacy agent repair regressions", () => {
 	);
 
 	test("interrupted staging residue is cleaned before retrying an agent create", async () => {
-		await fs.mkdir(dest.agentsDir, { recursive: true });
+		await fs.mkdir(dest.agentsDir, { recursive: true, mode: 0o700 });
 		const staleStage = path.join(dest.agentsDir, `.gjc-migrate-agent-stage-${nodeCrypto.randomUUID()}`);
 		await fs.writeFile(staleStage, "partial", "utf-8");
 		const planned = await planMigration({
@@ -3161,6 +3192,30 @@ describe("copyExtendedAttributes", () => {
 		expect(targetAttrs.has("system.posix_acl_access")).toBe(true);
 	});
 
+	test.skipIf(process.platform !== "linux")(
+		"binds extended-attribute writes to the supplied target descriptor rather than the target pathname",
+		async () => {
+			const source = path.join(tmp, "source.txt");
+			const target = path.join(tmp, "target.txt");
+			const renamed = path.join(tmp, "renamed-target.txt");
+			const victim = path.join(tmp, "victim.txt");
+			await fs.writeFile(source, "source", "utf-8");
+			await fs.writeFile(target, "target", "utf-8");
+			await fs.writeFile(victim, "victim", "utf-8");
+			expect(setTestXattr(source, "user.gjc-test", Buffer.from("copied"))).toBe(true);
+			const handle = await fs.open(target, fsSync.constants.O_RDWR | fsSync.constants.O_NOFOLLOW);
+			try {
+				await fs.rename(target, renamed);
+				await fs.symlink(victim, target);
+				copyExtendedAttributes(source, target, handle.fd);
+			} finally {
+				await handle.close();
+			}
+			expect(getTestXattr(victim, "user.gjc-test")).toBeNull();
+			expect(getTestXattr(renamed, "user.gjc-test")).toEqual(Buffer.from("copied"));
+		},
+	);
+
 	test("treats Windows no-named-stream support as an empty stream set but fails other enumeration errors", () => {
 		const original = FsMetadataTestHooks.windowsStreamOps;
 		const unsupported: WindowsStreamOps = {
@@ -3275,16 +3330,17 @@ describe("copyExtendedAttributes", () => {
 		]);
 	});
 
-	test("Windows descriptor copy falls back to owner, group, and DACL when SACL read returns 1314", () => {
+	test("Windows descriptor copy fails closed when SACL read returns 1314", () => {
 		const setCalls: Array<{ securityInfo: number; sacl: number | bigint | null }> = [];
+		let readCalls = 0;
 		const ops: WindowsAclOps = {
-			getNamedSecurityInfoW(_path, _objectType, securityInfo, owner, group, dacl, _sacl, descriptor) {
-				if ((securityInfo & 0x8) !== 0) return 1314;
+			getNamedSecurityInfoW(_path, _objectType, _securityInfo, owner, group, dacl, _sacl, descriptor) {
+				readCalls++;
 				owner[0] = 101n;
 				group[0] = 202n;
 				dacl[0] = 303n;
 				descriptor[0] = 505n;
-				return 0;
+				return 1314;
 			},
 			setNamedSecurityInfoW(_path, _objectType, securityInfo, _owner, _group, _dacl, sacl) {
 				setCalls.push({ securityInfo, sacl });
@@ -3300,14 +3356,13 @@ describe("copyExtendedAttributes", () => {
 		const original = FsMetadataTestHooks.windowsAclOps;
 		FsMetadataTestHooks.windowsAclOps = ops;
 		try {
-			expect(() => preflightWindowsSecurityDescriptor("C:\\source.md")).not.toThrow();
-			copyWindowsSecurityDescriptor("C:\\source.md", "C:\\target.md");
+			expect(() => preflightWindowsSecurityDescriptor("C:\\source.md")).toThrow(/SeSecurityPrivilege/);
+			expect(() => copyWindowsSecurityDescriptor("C:\\source.md", "C:\\target.md")).toThrow(/SeSecurityPrivilege/);
 		} finally {
 			FsMetadataTestHooks.windowsAclOps = original;
 		}
-		expect(setCalls).toHaveLength(1);
-		expect(setCalls[0]!.securityInfo & 0x8).toBe(0);
-		expect(setCalls[0]!.sacl).toBeNull();
+		expect(readCalls).toBe(2);
+		expect(setCalls).toEqual([]);
 	});
 
 	test("preflight fails closed when both SACL and base descriptor reads return 1314", () => {
@@ -3453,8 +3508,8 @@ describe("executeActions — project agent recovery safety", () => {
 			...dest,
 			agentsDir: path.join(tmp, "other-agents"),
 		};
-		await fs.mkdir(dest.agentsDir, { recursive: true });
-		await fs.mkdir(otherDest.agentsDir, { recursive: true });
+		await fs.mkdir(dest.agentsDir, { recursive: true, mode: 0o700 });
+		await fs.mkdir(otherDest.agentsDir, { recursive: true, mode: 0o700 });
 		const affected = await planMigration({
 			results: [result({ agentCandidates: [agent("affected-agent")] })],
 			destinations: dest,
@@ -3489,6 +3544,37 @@ describe("executeActions — project agent recovery safety", () => {
 		expect(await fs.readdir(dest.agentsDir)).toEqual([]);
 		expect(await fs.readdir(otherDest.agentsDir)).toEqual(["unaffected-agent.md"]);
 	});
+
+	test.skipIf(process.platform === "win32" || typeof process.getuid !== "function" || process.getuid() === 0)(
+		"read-only non-mutating agent skip remains skipped without acquiring a staging lock",
+		async () => {
+			await fs.mkdir(dest.agentsDir, { recursive: true, mode: 0o700 });
+			const destination = path.join(dest.agentsDir, "custom-agent.md");
+			const content = "---\nname: custom-agent\ndescription: existing\n---\nExisting prompt";
+			await fs.writeFile(destination, content, "utf-8");
+			await fs.chmod(dest.agentsDir, 0o555);
+			try {
+				const [executed] = await executeActions(
+					[
+						{
+							source: "claude-code",
+							type: "agent",
+							operation: "skip",
+							status: "skipped_exists",
+							destination,
+							agent: { content },
+						},
+					],
+					{ project: true },
+				);
+				expect(executed).toMatchObject({ operation: "skip", status: "skipped_exists" });
+				expect(await fs.readFile(destination, "utf-8")).toBe(content);
+				expect(await fs.readdir(dest.agentsDir)).toEqual(["custom-agent.md"]);
+			} finally {
+				await fs.chmod(dest.agentsDir, 0o700);
+			}
+		},
+	);
 });
 
 describe("executeActions — instruction destination safety", () => {

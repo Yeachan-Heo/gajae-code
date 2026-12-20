@@ -116,7 +116,7 @@ async function assertSafeAgentTransactionDirectoryPath(directory: string): Promi
 		if (stat.uid !== BigInt(process.getuid())) {
 			throw new Error("agent transaction directory is not owned by the current user");
 		}
-		if ((stat.mode & 0o1002n) !== 0n) {
+		if ((stat.mode & 0o1022n) !== 0n) {
 			throw new Error("agent transaction directory is shared writable; refusing marker-driven cleanup");
 		}
 	}

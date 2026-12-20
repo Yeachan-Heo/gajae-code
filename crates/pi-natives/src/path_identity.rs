@@ -5123,6 +5123,7 @@ pub(crate) mod platform {
 	// SAFETY: these declarations match the platform C ABI.
 	unsafe extern "C" {
 		fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+		fn acl_to_text(acl: *mut libc::c_void, len_p: *mut libc::ssize_t) -> *mut libc::c_char;
 		fn acl_init(count: libc::c_int) -> *mut libc::c_void;
 		fn acl_set_fd(fd: libc::c_int, acl: *mut libc::c_void) -> libc::c_int;
 		fn acl_get_entry(
@@ -7393,6 +7394,259 @@ pub(crate) mod platform {
 		})
 	}
 
+	#[derive(Debug, Eq, PartialEq)]
+	struct UnixMetadataSnapshot {
+		dev:      u64,
+		ino:      u64,
+		nlink:    u64,
+		mode:     u32,
+		uid:      u32,
+		gid:      u32,
+		size:     u64,
+		mtime_ns: i128,
+		xattrs:   Vec<(Vec<u8>, Vec<u8>)>,
+		#[cfg(target_os = "macos")]
+		acl:      Option<Vec<u8>>,
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	fn is_absent_xattr_errno(errno: i32) -> bool {
+		errno == libc::ENODATA || errno == libc::ENOTSUP || errno == libc::EOPNOTSUPP
+	}
+
+	#[cfg(target_os = "macos")]
+	fn is_absent_xattr_errno(errno: i32) -> bool {
+		errno == libc::ENOATTR
+			|| errno == libc::ENODATA
+			|| errno == libc::ENOTSUP
+			|| errno == libc::EOPNOTSUPP
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+	fn is_unsupported_xattr_errno(errno: i32) -> bool {
+		errno == libc::ENOTSUP || errno == libc::EOPNOTSUPP || errno == libc::ENOSYS
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	fn read_fd_xattr_value(fd: libc::c_int, name: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
+		let mut c_name = name.to_vec();
+		c_name.push(0);
+		// SAFETY: fd is live, c_name is NUL-terminated, and a null zero-length
+		// buffer is a size query.
+		let size = unsafe { libc::fgetxattr(fd, c_name.as_ptr().cast(), std::ptr::null_mut(), 0) };
+		if size < 0 {
+			let errno = std::io::Error::last_os_error().raw_os_error();
+			if errno.is_some_and(is_absent_xattr_errno) {
+				return Ok(None);
+			}
+			return Err("io_error");
+		}
+		let mut value = vec![0u8; size as usize];
+		if size > 0 {
+			// SAFETY: fd is live, c_name is NUL-terminated, and value is writable
+			// for its full length.
+			let actual = unsafe {
+				libc::fgetxattr(fd, c_name.as_ptr().cast(), value.as_mut_ptr().cast(), value.len())
+			};
+			if actual < 0 {
+				return Err("io_error");
+			}
+			value.truncate(actual as usize);
+		}
+		Ok(Some(value))
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	fn snapshot_fd_xattrs(fd: libc::c_int) -> Result<Vec<(Vec<u8>, Vec<u8>)>, &'static str> {
+		use std::collections::BTreeMap;
+
+		let mut attributes = BTreeMap::new();
+		// SAFETY: fd is live and a null zero-length buffer is a size query.
+		let size = unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0) };
+		if size < 0 {
+			let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+			if !is_unsupported_xattr_errno(errno) {
+				return Err("io_error");
+			}
+		} else if size > 0 {
+			let mut buffer = vec![0u8; size as usize];
+			// SAFETY: fd is live and buffer is writable for its full length.
+			let actual = unsafe { libc::flistxattr(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+			if actual < 0 {
+				let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+				if !is_unsupported_xattr_errno(errno) {
+					return Err("io_error");
+				}
+			} else {
+				buffer.truncate(actual as usize);
+				for name in buffer
+					.split(|byte| *byte == 0)
+					.filter(|name| !name.is_empty())
+				{
+					if let Some(value) = read_fd_xattr_value(fd, name)? {
+						attributes.insert(name.to_vec(), value);
+					}
+				}
+			}
+		}
+		// Listxattr may omit POSIX ACL names, so observe them explicitly.
+		for name in [b"system.posix_acl_access".as_slice(), b"system.posix_acl_default".as_slice()] {
+			if attributes.contains_key(name) {
+				continue;
+			}
+			if let Some(value) = read_fd_xattr_value(fd, name)? {
+				attributes.insert(name.to_vec(), value);
+			}
+		}
+		Ok(attributes.into_iter().collect())
+	}
+
+	#[cfg(target_os = "macos")]
+	fn snapshot_fd_xattrs(fd: libc::c_int) -> Result<Vec<(Vec<u8>, Vec<u8>)>, &'static str> {
+		let mut attributes = Vec::new();
+		// SAFETY: fd is live and a null zero-length buffer is a size query.
+		let size = unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0, 0) };
+		if size < 0 {
+			let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+			if !is_unsupported_xattr_errno(errno) {
+				return Err("io_error");
+			}
+		} else if size > 0 {
+			let mut buffer = vec![0u8; size as usize];
+			// SAFETY: fd is live and buffer is writable for its full length.
+			let actual = unsafe { libc::flistxattr(fd, buffer.as_mut_ptr().cast(), buffer.len(), 0) };
+			if actual < 0 {
+				let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+				if !is_unsupported_xattr_errno(errno) {
+					return Err("io_error");
+				}
+			} else {
+				buffer.truncate(actual as usize);
+				for name in buffer
+					.split(|byte| *byte == 0)
+					.filter(|name| !name.is_empty())
+				{
+					let mut c_name = name.to_vec();
+					c_name.push(0);
+					// SAFETY: fd is live, c_name is NUL-terminated, and a null
+					// zero-length buffer is a size query.
+					let value_size = unsafe {
+						libc::fgetxattr(fd, c_name.as_ptr().cast(), std::ptr::null_mut(), 0, 0, 0)
+					};
+					if value_size < 0 {
+						let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+						if is_absent_xattr_errno(errno) {
+							continue;
+						}
+						return Err("io_error");
+					}
+					let mut value = vec![0u8; value_size as usize];
+					if value_size > 0 {
+						// SAFETY: fd is live, c_name is NUL-terminated, and
+						// value is writable for its full length.
+						let actual = unsafe {
+							libc::fgetxattr(
+								fd,
+								c_name.as_ptr().cast(),
+								value.as_mut_ptr().cast(),
+								value.len(),
+								0,
+								0,
+							)
+						};
+						if actual < 0 {
+							return Err("io_error");
+						}
+						value.truncate(actual as usize);
+					}
+					attributes.push((name.to_vec(), value));
+				}
+			}
+		}
+		attributes.sort_by(|left, right| left.0.cmp(&right.0));
+		Ok(attributes)
+	}
+
+	#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+	fn snapshot_fd_xattrs(_fd: libc::c_int) -> Result<Vec<(Vec<u8>, Vec<u8>)>, &'static str> {
+		Ok(Vec::new())
+	}
+
+	#[cfg(target_os = "macos")]
+	fn snapshot_darwin_acl_fd(fd: libc::c_int) -> Result<Option<Vec<u8>>, &'static str> {
+		// SAFETY: fd is live; the returned ACL allocation is freed exactly once.
+		let acl = unsafe { acl_get_fd(fd) };
+		if acl.is_null() {
+			let errno = std::io::Error::last_os_error().raw_os_error();
+			if matches!(errno, Some(libc::ENOENT) | Some(libc::ENOTSUP)) {
+				return Ok(None);
+			}
+			return Err("io_error");
+		}
+		let mut len: libc::ssize_t = 0;
+		// SAFETY: acl is a live ACL allocation and len is writable.
+		let text = unsafe { acl_to_text(acl, &mut len) };
+		if text.is_null() {
+			// SAFETY: acl is owned here and not used after this free.
+			unsafe { acl_free(acl) };
+			return Err("io_error");
+		}
+		// SAFETY: text points to len initialized bytes returned by acl_to_text.
+		let bytes = if len > 0 {
+			unsafe { std::slice::from_raw_parts(text.cast::<u8>(), len as usize) }.to_vec()
+		} else {
+			Vec::new()
+		};
+		// SAFETY: both text and acl are owned allocations freed exactly once.
+		unsafe {
+			acl_free(text.cast());
+			acl_free(acl);
+		}
+		Ok(Some(bytes))
+	}
+
+	fn snapshot_unix_metadata(fd: libc::c_int) -> Result<UnixMetadataSnapshot, &'static str> {
+		// SAFETY: zero is a valid initialized representation for fstat output.
+		let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+		// SAFETY: fd is live and stat is writable.
+		if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+			return Err("io_error");
+		}
+		if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+			return Err("identity_mismatch");
+		}
+		let xattrs = snapshot_fd_xattrs(fd)?;
+		#[cfg(target_os = "macos")]
+		let acl = snapshot_darwin_acl_fd(fd)?;
+		Ok(UnixMetadataSnapshot {
+			dev: stat.st_dev as u64,
+			ino: stat.st_ino as u64,
+			nlink: stat.st_nlink as u64,
+			mode: stat.st_mode as u32,
+			uid: stat.st_uid as u32,
+			gid: stat.st_gid as u32,
+			size: stat.st_size as u64,
+			mtime_ns: stat_mtime_ns(&stat),
+			xattrs,
+			#[cfg(target_os = "macos")]
+			acl,
+		})
+	}
+
+	fn open_predecessor_metadata_matches(
+		parent_fd: libc::c_int,
+		name: &CString,
+		expected: &UnixMetadataSnapshot,
+	) -> bool {
+		let Ok((fd, _stat)) = open_publication_source(parent_fd, name) else {
+			return false;
+		};
+		let matches = snapshot_unix_metadata(fd).ok().as_ref() == Some(expected);
+		// SAFETY: fd is owned here and not used after this close.
+		unsafe { libc::close(fd) };
+		matches
+	}
+
 	fn exact_regular_matches(
 		parent_fd: libc::c_int,
 		name: &CString,
@@ -7677,6 +7931,19 @@ pub(crate) mod platform {
 					return NativeExactUnlinkResult::failure("parent_mismatch");
 				}
 			}
+			let destination_metadata_before =
+				match open_publication_source(destination_parent, &destination_name) {
+					Ok((fd, _stat)) => {
+						let snapshot = snapshot_unix_metadata(fd);
+						// SAFETY: fd is owned here and not used after this close.
+						unsafe { libc::close(fd) };
+						match snapshot {
+							Ok(snapshot) => snapshot,
+							Err(code) => return NativeExactUnlinkResult::failure(code),
+						}
+					},
+					Err(code) => return NativeExactUnlinkResult::failure(code),
+				};
 			if !matches!(exact_regular_matches(source_parent, &source_name, expected_source), Ok(true))
 				|| !matches!(
 					exact_regular_matches(destination_parent, &destination_name, expected_destination),
@@ -7737,6 +8004,10 @@ pub(crate) mod platform {
 					&expected_destination_post_exchange
 				),
 				Ok(true)
+			) || !open_predecessor_metadata_matches(
+				source_parent,
+				&private_name,
+				&destination_metadata_before,
 			) {
 				return NativeExactUnlinkResult::detached_failure_with_unknown(
 					"identity_mismatch",
@@ -18432,6 +18703,82 @@ mod exact_replace_path_tests {
 		assert_eq!(fs::read(&source).expect("read untouched successor"), b"successor");
 		assert_eq!(fs::read(&authorized).expect("read authorized predecessor"), b"predecessor");
 		assert_no_replace_debris(&temporary.0);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn exact_replace_path_detects_predecessor_xattr_change_after_pre_exchange_check() {
+		let _guard = EXACT_REPLACE_HOOK_LOCK
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner());
+		let temporary = TempDir::new();
+		let source = temporary.0.join("staging");
+		let destination = temporary.0.join("session.json");
+		fs::write(&source, b"successor").expect("seed staged successor");
+		fs::write(&destination, b"predecessor").expect("seed destination predecessor");
+		let expected_source = identity(&source, &temporary.0, b"successor");
+		let expected_destination = identity(&destination, &temporary.0, b"predecessor");
+		let (entered_tx, entered_rx) = mpsc::channel();
+		let (resume_tx, resume_rx) = mpsc::channel();
+		platform::set_before_exchange_hook(Some((entered_tx, resume_rx)));
+		let source_for_replace = source.clone();
+		let destination_for_replace = destination.clone();
+		let replace = thread::spawn(move || {
+			platform::exact_replace_path(
+				&source_for_replace,
+				&destination_for_replace,
+				&expected_source,
+				&expected_destination,
+			)
+		});
+		entered_rx
+			.recv()
+			.expect("wait for exact replacement pre-exchange hook");
+		let destination_c = std::ffi::CString::new(destination.to_string_lossy().into_owned())
+			.expect("destination path contains no NUL");
+		let name_c =
+			std::ffi::CString::new("user.gjc-predecessor-race").expect("xattr name contains no NUL");
+		let value = b"changed";
+		// SAFETY: both paths and the value pointer remain live for the call.
+		let set_result = unsafe {
+			libc::setxattr(
+				destination_c.as_ptr(),
+				name_c.as_ptr(),
+				value.as_ptr().cast(),
+				value.len(),
+				0,
+			)
+		};
+		assert_eq!(set_result, 0, "set predecessor race xattr: {}", std::io::Error::last_os_error());
+		resume_tx.send(()).expect("resume exact replacement");
+		let result = replace.join().expect("exact replacement thread");
+		platform::set_before_exchange_hook(None);
+
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("identity_mismatch"));
+		let detached = result
+			.detached_path
+			.as_deref()
+			.expect("retained private predecessor path");
+		assert_eq!(
+			result.retained_unknown_path.as_deref(),
+			Some(destination.to_string_lossy().as_ref())
+		);
+		assert_eq!(fs::read(&destination).expect("read published successor"), b"successor");
+		assert_eq!(fs::read(detached).expect("read retained predecessor"), b"predecessor");
+		let retained_c = std::ffi::CString::new(detached).expect("detached path contains no NUL");
+		let mut observed = [0u8; 16];
+		// SAFETY: the retained path is live and observed is writable.
+		let observed_len = unsafe {
+			libc::getxattr(
+				retained_c.as_ptr(),
+				name_c.as_ptr(),
+				observed.as_mut_ptr().cast(),
+				observed.len(),
+			)
+		};
+		assert_eq!(observed_len, value.len() as isize);
+		assert_eq!(&observed[..value.len()], value);
 	}
 
 	#[test]

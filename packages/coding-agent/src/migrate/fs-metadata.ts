@@ -1,4 +1,5 @@
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
+import * as fsSync from "node:fs";
 import * as os from "node:os";
 
 export interface XattrOps {
@@ -26,11 +27,27 @@ const NO_XATTR_ERRNOS = new Set(
 );
 
 interface DarwinAclOps {
-	getFile(path: string, type: number): number | bigint | null;
-	setFile(path: string, type: number, acl: number | bigint): number;
+	getFd(fd: number): number | bigint | null;
+	setFd(fd: number, acl: number | bigint): number;
 	init(count: number): number | bigint | null;
 	getEntry(acl: number | bigint, entryId: number, entry: BigUint64Array): number;
 	free(acl: number | bigint): number;
+	errno(): number;
+}
+
+interface XattrAccessor {
+	listXattr(buffer: Buffer | null, size: number): number;
+	getXattr(name: string, buffer: Buffer | null, size: number): number;
+	setXattr(name: string, buffer: Buffer | null, size: number): number;
+	removeXattr(name: string): number;
+	errno(): number;
+}
+
+interface FdXattrOps {
+	flistxattr(fd: number, buffer: Buffer | null, size: number): number;
+	fgetxattr(fd: number, name: string, buffer: Buffer | null, size: number): number;
+	fsetxattr(fd: number, name: string, buffer: Buffer | null, size: number): number;
+	fremovexattr(fd: number, name: string): number;
 	errno(): number;
 }
 
@@ -100,7 +117,6 @@ export interface WindowsStreamOps {
 	lastError(): number;
 }
 
-const ACL_TYPE_EXTENDED = 0x00000100;
 const ACL_FIRST_ENTRY = 0;
 const ACL_ERRNO_NO_ACL = 2;
 const ACL_ERRNO_INVALID_ARGUMENT = 22;
@@ -120,6 +136,7 @@ const SE_SACL_PROTECTED = 0x2000;
 const ERROR_PRIVILEGE_NOT_HELD = 1314;
 
 let xattrOpsCache: XattrOps | undefined;
+let fdXattrOpsCache: FdXattrOps | undefined;
 let darwinAclOpsCache: DarwinAclOps | undefined;
 let windowsAclOpsCache: WindowsAclOps | undefined;
 let windowsStreamOpsCache: WindowsStreamOps | undefined;
@@ -143,16 +160,16 @@ const INVALID_FILE_ATTRIBUTES = 0xffffffff;
 function darwinAclOps(): DarwinAclOps {
 	if (darwinAclOpsCache) return darwinAclOpsCache;
 	const lib = dlopen("/usr/lib/libSystem.B.dylib", {
-		acl_get_file: { args: [FFIType.cstring, FFIType.i32], returns: FFIType.ptr },
-		acl_set_file: { args: [FFIType.cstring, FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
+		acl_get_fd: { args: [FFIType.i32], returns: FFIType.ptr },
+		acl_set_fd: { args: [FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
 		acl_init: { args: [FFIType.i32], returns: FFIType.ptr },
 		acl_get_entry: { args: [FFIType.ptr, FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
 		acl_free: { args: [FFIType.ptr], returns: FFIType.i32 },
 		__error: { args: [], returns: FFIType.ptr },
 	});
 	const symbols = lib.symbols as unknown as {
-		acl_get_file: (path: string, type: number) => number | bigint | null;
-		acl_set_file: (path: string, type: number, acl: number | bigint) => number;
+		acl_get_fd: (fd: number) => number | bigint | null;
+		acl_set_fd: (fd: number, acl: number | bigint) => number;
 		acl_init: (count: number) => number | bigint | null;
 		acl_get_entry: (acl: number | bigint, entryId: number, entry: ReturnType<typeof ptr>) => number;
 		acl_free: (acl: number | bigint) => number;
@@ -160,8 +177,8 @@ function darwinAclOps(): DarwinAclOps {
 	};
 	const errnoPointer = symbols.__error();
 	darwinAclOpsCache = {
-		getFile: (path, type) => symbols.acl_get_file(path, type),
-		setFile: (path, type, acl) => symbols.acl_set_file(path, type, acl),
+		getFd: fd => symbols.acl_get_fd(fd),
+		setFd: (fd, acl) => symbols.acl_set_fd(fd, acl),
 		init: count => symbols.acl_init(count),
 		getEntry: (acl, entryId, entry) => symbols.acl_get_entry(acl, entryId, ptr(entry)),
 		free: acl => symbols.acl_free(acl),
@@ -170,8 +187,8 @@ function darwinAclOps(): DarwinAclOps {
 	return darwinAclOpsCache;
 }
 
-function verifyDarwinAclAbsent(ops: DarwinAclOps, target: string): void {
-	const current = ops.getFile(target, ACL_TYPE_EXTENDED);
+function verifyDarwinAclAbsent(ops: DarwinAclOps, targetFd: number): void {
+	const current = ops.getFd(targetFd);
 	if (!current) {
 		const err = ops.errno();
 		if (err === ACL_ERRNO_NO_ACL || err === ACL_ERRNO_UNSUPPORTED) return;
@@ -192,40 +209,54 @@ function verifyDarwinAclAbsent(ops: DarwinAclOps, target: string): void {
 	}
 }
 
-function clearDarwinAcl(target: string): void {
+function clearDarwinAcl(targetFd: number): void {
 	const ops = darwinAclOps();
 	const empty = ops.init(1);
 	if (!empty) {
 		throw new Error(`failed to prepare empty destination ACL: errno ${ops.errno()}`);
 	}
 	try {
-		if (ops.setFile(target, ACL_TYPE_EXTENDED, empty) !== 0) {
+		if (ops.setFd(targetFd, empty) !== 0) {
 			throw new Error(`failed to remove inherited destination ACL: errno ${ops.errno()}`);
 		}
 	} finally {
 		ops.free(empty);
 	}
-	verifyDarwinAclAbsent(ops, target);
+	verifyDarwinAclAbsent(ops, targetFd);
 }
 
-function copyDarwinAcl(source: string, target: string): void {
+function copyDarwinAcl(source: string, target: string, targetFd?: number): void {
 	const ops = darwinAclOps();
-	const acl = ops.getFile(source, ACL_TYPE_EXTENDED);
-	if (!acl) {
-		const err = ops.errno();
-		if (err === ACL_ERRNO_NO_ACL) {
-			clearDarwinAcl(target);
-			return;
-		}
-		if (err === ACL_ERRNO_UNSUPPORTED) return;
-		throw new Error(`failed to read destination ACL: errno ${err}`);
-	}
+	const sourceFd = fsSync.openSync(
+		source,
+		fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW,
+	);
+	const ownedTargetFd =
+		targetFd === undefined
+			? fsSync.openSync(target, fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW)
+			: undefined;
+	const resolvedTargetFd = targetFd ?? ownedTargetFd!;
 	try {
-		if (ops.setFile(target, ACL_TYPE_EXTENDED, acl) !== 0) {
-			throw new Error(`failed to preserve destination ACL: errno ${ops.errno()}`);
+		const acl = ops.getFd(sourceFd);
+		if (!acl) {
+			const err = ops.errno();
+			if (err === ACL_ERRNO_NO_ACL) {
+				clearDarwinAcl(resolvedTargetFd);
+				return;
+			}
+			if (err === ACL_ERRNO_UNSUPPORTED) return;
+			throw new Error(`failed to read destination ACL: errno ${err}`);
+		}
+		try {
+			if (ops.setFd(resolvedTargetFd, acl) !== 0) {
+				throw new Error(`failed to preserve destination ACL: errno ${ops.errno()}`);
+			}
+		} finally {
+			ops.free(acl);
 		}
 	} finally {
-		ops.free(acl);
+		if (ownedTargetFd !== undefined) fsSync.closeSync(ownedTargetFd);
+		fsSync.closeSync(sourceFd);
 	}
 }
 
@@ -568,27 +599,18 @@ function readWindowsSecurityDescriptor(
 	sacl: BigUint64Array,
 	descriptor: BigUint64Array,
 ): { status: number; securityInfo: number; includesSacl: boolean } {
-	let securityInfo = WINDOWS_FULL_SECURITY_INFORMATION;
-	let status = ops.getNamedSecurityInfoW(source, SE_FILE_OBJECT, securityInfo, owner, group, dacl, sacl, descriptor);
-	// Reading a SACL requires SeSecurityPrivilege, which ordinary user tokens do
-	// not have. Preserve owner, group, and DACL through a base-descriptor read so
-	// ordinary-token updates can still complete.
-	if (status === ERROR_PRIVILEGE_NOT_HELD) {
-		securityInfo = WINDOWS_BASE_SECURITY_INFORMATION;
-		owner[0] = 0n;
-		group[0] = 0n;
-		dacl[0] = 0n;
-		sacl[0] = 0n;
-		descriptor[0] = 0n;
-		status = ops.getNamedSecurityInfoW(source, SE_FILE_OBJECT, securityInfo, owner, group, dacl, sacl, descriptor);
-	}
-	return { status, securityInfo, includesSacl: (securityInfo & SACL_SECURITY_INFORMATION) !== 0 };
+	const securityInfo = WINDOWS_FULL_SECURITY_INFORMATION;
+	const status = ops.getNamedSecurityInfoW(source, SE_FILE_OBJECT, securityInfo, owner, group, dacl, sacl, descriptor);
+	// Reading a SACL requires SeSecurityPrivilege. Do not silently fall back to a
+	// base descriptor: publishing a staged replacement without a readable source
+	// SACL would drop audit entries and SACL protection state.
+	return { status, securityInfo, includesSacl: true };
 }
 
 /**
- * Verify up front that the destination security descriptor can be read before
- * any update staging or publication begins. Ordinary user tokens fall back to
- * owner/group/DACL when SACL access requires SeSecurityPrivilege.
+ * Verify up front that the destination security descriptor, including its
+ * SACL, can be read before any update staging or publication begins. Fails
+ * closed when the token cannot read the SACL.
  */
 export function preflightWindowsSecurityDescriptor(source: string): void {
 	const ops = windowsAclOps();
@@ -773,7 +795,7 @@ function xattrOps(): XattrOps {
 		xattrOpsCache = {
 			listXattr: (path, buffer, size) => Number(symbols.listxattr(path, buffer, size, 1)),
 			getXattr: (path, name, buffer, size) => Number(symbols.getxattr(path, name, buffer, size, 0, 1)),
-			setXattr: (path, name, buffer, size) => symbols.setxattr(path, name, buffer, size, 0, 0),
+			setXattr: (path, name, buffer, size) => symbols.setxattr(path, name, buffer, size, 0, 1),
 			removeXattr: (path, name) => symbols.removexattr(path, name, 1),
 			errno: () => read.i32(errnoPointer),
 		};
@@ -782,12 +804,127 @@ function xattrOps(): XattrOps {
 	throw new Error(`cannot preserve destination access control metadata on ${process.platform}`);
 }
 
+function fdXattrOps(): FdXattrOps {
+	if (fdXattrOpsCache) return fdXattrOpsCache;
+	if (process.platform === "linux") {
+		const lib = dlopen("libc.so.6", {
+			flistxattr: {
+				args: [FFIType.i32, FFIType.ptr, FFIType.u64],
+				returns: FFIType.i64,
+			},
+			fgetxattr: {
+				args: [FFIType.i32, FFIType.cstring, FFIType.ptr, FFIType.u64],
+				returns: FFIType.i64,
+			},
+			fsetxattr: {
+				args: [FFIType.i32, FFIType.cstring, FFIType.ptr, FFIType.u64, FFIType.i32],
+				returns: FFIType.i32,
+			},
+			fremovexattr: {
+				args: [FFIType.i32, FFIType.cstring],
+				returns: FFIType.i32,
+			},
+			__errno_location: { args: [], returns: FFIType.ptr },
+		});
+		const symbols = lib.symbols as unknown as {
+			flistxattr: (fd: number, buffer: Buffer | null, size: number) => number | bigint;
+			fgetxattr: (fd: number, name: string, buffer: Buffer | null, size: number) => number | bigint;
+			fsetxattr: (fd: number, name: string, buffer: Buffer | null, size: number, flags: number) => number;
+			fremovexattr: (fd: number, name: string) => number;
+			__errno_location: () => ErrnoPointer;
+		};
+		const errnoPointer = symbols.__errno_location();
+		fdXattrOpsCache = {
+			flistxattr: (fd, buffer, size) => Number(symbols.flistxattr(fd, buffer, size)),
+			fgetxattr: (fd, name, buffer, size) => Number(symbols.fgetxattr(fd, name, buffer, size)),
+			fsetxattr: (fd, name, buffer, size) => symbols.fsetxattr(fd, name, buffer, size, 0),
+			fremovexattr: (fd, name) => symbols.fremovexattr(fd, name),
+			errno: () => read.i32(errnoPointer),
+		};
+		return fdXattrOpsCache;
+	}
+	if (process.platform === "darwin") {
+		const lib = dlopen("/usr/lib/libSystem.B.dylib", {
+			flistxattr: {
+				args: [FFIType.i32, FFIType.ptr, FFIType.u64, FFIType.i32],
+				returns: FFIType.i64,
+			},
+			fgetxattr: {
+				args: [FFIType.i32, FFIType.cstring, FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.i32],
+				returns: FFIType.i64,
+			},
+			fsetxattr: {
+				args: [FFIType.i32, FFIType.cstring, FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.i32],
+				returns: FFIType.i32,
+			},
+			fremovexattr: {
+				args: [FFIType.i32, FFIType.cstring, FFIType.i32],
+				returns: FFIType.i32,
+			},
+			__error: { args: [], returns: FFIType.ptr },
+		});
+		const symbols = lib.symbols as unknown as {
+			flistxattr: (fd: number, buffer: Buffer | null, size: number, options: number) => number | bigint;
+			fgetxattr: (
+				fd: number,
+				name: string,
+				buffer: Buffer | null,
+				size: number,
+				position: number,
+				options: number,
+			) => number | bigint;
+			fsetxattr: (
+				fd: number,
+				name: string,
+				buffer: Buffer | null,
+				size: number,
+				position: number,
+				options: number,
+			) => number;
+			fremovexattr: (fd: number, name: string, options: number) => number;
+			__error: () => ErrnoPointer;
+		};
+		const errnoPointer = symbols.__error();
+		fdXattrOpsCache = {
+			flistxattr: (fd, buffer, size) => Number(symbols.flistxattr(fd, buffer, size, 0)),
+			fgetxattr: (fd, name, buffer, size) => Number(symbols.fgetxattr(fd, name, buffer, size, 0, 0)),
+			fsetxattr: (fd, name, buffer, size) => symbols.fsetxattr(fd, name, buffer, size, 0, 0),
+			fremovexattr: (fd, name) => symbols.fremovexattr(fd, name, 0),
+			errno: () => read.i32(errnoPointer),
+		};
+		return fdXattrOpsCache;
+	}
+	throw new Error(`cannot preserve destination access control metadata on ${process.platform}`);
+}
+
+function pathXattrAccessor(ops: XattrOps, target: string): XattrAccessor {
+	return {
+		listXattr: (buffer, size) => ops.listXattr(target, buffer, size),
+		getXattr: (name, buffer, size) => ops.getXattr(target, name, buffer, size),
+		setXattr: (name, buffer, size) => ops.setXattr(target, name, buffer, size),
+		removeXattr: name => ops.removeXattr(target, name),
+		errno: () => ops.errno(),
+	};
+}
+
+function fdXattrAccessor(fd: number): XattrAccessor {
+	const ops = fdXattrOps();
+	return {
+		listXattr: (buffer, size) => ops.flistxattr(fd, buffer, size),
+		getXattr: (name, buffer, size) => ops.fgetxattr(fd, name, buffer, size),
+		setXattr: (name, buffer, size) => ops.fsetxattr(fd, name, buffer, size),
+		removeXattr: name => ops.fremovexattr(fd, name),
+		errno: () => ops.errno(),
+	};
+}
+
 /**
  * Copy the destination's extended attributes (including POSIX ACLs) onto a
  * replacement inode before publication. Fails closed when security metadata
- * cannot be read or applied.
+ * cannot be read or applied. When targetFd is supplied, target mutations are
+ * bound to that descriptor rather than resolved through the target pathname.
  */
-export function copyExtendedAttributes(source: string, target: string): void {
+export function copyExtendedAttributes(source: string, target: string, targetFd?: number): void {
 	if (process.platform === "win32") {
 		preflightWindowsEncryption(source);
 		copyWindowsSecurityDescriptor(source, target);
@@ -795,19 +932,21 @@ export function copyExtendedAttributes(source: string, target: string): void {
 		return;
 	}
 	const ops = FsMetadataTestHooks.xattrOps ?? xattrOps();
+	const sourceAccessor = pathXattrAccessor(ops, source);
+	const targetAccessor = targetFd === undefined ? pathXattrAccessor(ops, target) : fdXattrAccessor(targetFd);
 
 	let names: string[] = [];
-	let listSize = ops.listXattr(source, null, 0);
+	let listSize = sourceAccessor.listXattr(null, 0);
 	if (listSize < 0) {
-		const err = ops.errno();
+		const err = sourceAccessor.errno();
 		if (!NO_XATTR_ERRNOS.has(err)) {
 			throw new Error(`failed to read destination extended attributes: errno ${err}`);
 		}
 	} else if (listSize > 0) {
 		const listBuffer = Buffer.alloc(listSize);
-		listSize = ops.listXattr(source, listBuffer, listSize);
+		listSize = sourceAccessor.listXattr(listBuffer, listSize);
 		if (listSize < 0) {
-			const err = ops.errno();
+			const err = sourceAccessor.errno();
 			if (!NO_XATTR_ERRNOS.has(err)) {
 				throw new Error(`failed to read destination extended attributes: errno ${err}`);
 			}
@@ -817,70 +956,69 @@ export function copyExtendedAttributes(source: string, target: string): void {
 	}
 	for (const name of names) {
 		if (!name) continue;
-		let valueSize = ops.getXattr(source, name, null, 0);
+		let valueSize = sourceAccessor.getXattr(name, null, 0);
 		if (valueSize < 0) {
-			const err = ops.errno();
+			const err = sourceAccessor.errno();
 			throw new Error(`failed to read destination extended attribute "${name}": errno ${err}`);
 		}
 		const value = valueSize === 0 ? null : Buffer.alloc(valueSize);
 		if (valueSize > 0) {
-			valueSize = ops.getXattr(source, name, value, valueSize);
+			valueSize = sourceAccessor.getXattr(name, value, valueSize);
 			if (valueSize < 0) {
-				const err = ops.errno();
+				const err = sourceAccessor.errno();
 				throw new Error(`failed to read destination extended attribute "${name}": errno ${err}`);
 			}
 		}
-		if (xattrMatchesTarget(ops, target, name, value, valueSize)) continue;
-		if (ops.setXattr(target, name, value, valueSize) < 0) {
-			const err = ops.errno();
+		if (xattrMatchesTarget(targetAccessor, name, value, valueSize)) continue;
+		if (targetAccessor.setXattr(name, value, valueSize) < 0) {
+			const err = targetAccessor.errno();
 			throw new Error(`failed to preserve destination extended attribute "${name}": errno ${err}`);
 		}
-		if (!xattrMatchesTarget(ops, target, name, value, valueSize)) {
+		if (!xattrMatchesTarget(targetAccessor, name, value, valueSize)) {
 			throw new Error(`failed to verify destination extended attribute "${name}": value mismatch`);
 		}
 	}
 	if (process.platform === "linux" && !names.includes(POSIX_ACCESS_ACL_XATTR)) {
-		removeInheritedPosixAccessAcl(ops, target);
+		removeInheritedPosixAccessAcl(targetAccessor);
 	}
-	if (process.platform === "darwin") copyDarwinAcl(source, target);
+	if (process.platform === "darwin") copyDarwinAcl(source, target, targetFd);
 }
 
-function removeInheritedPosixAccessAcl(ops: XattrOps, target: string): void {
-	const size = ops.getXattr(target, POSIX_ACCESS_ACL_XATTR, null, 0);
+function removeInheritedPosixAccessAcl(targetAccessor: XattrAccessor): void {
+	const size = targetAccessor.getXattr(POSIX_ACCESS_ACL_XATTR, null, 0);
 	if (size < 0) {
-		const err = ops.errno();
+		const err = targetAccessor.errno();
 		if (NO_XATTR_ERRNOS.has(err)) return;
 		throw new Error(`failed to inspect staged access control list: errno ${err}`);
 	}
-	if (ops.removeXattr(target, POSIX_ACCESS_ACL_XATTR) < 0) {
-		const err = ops.errno();
+	if (targetAccessor.removeXattr(POSIX_ACCESS_ACL_XATTR) < 0) {
+		const err = targetAccessor.errno();
 		if (!NO_XATTR_ERRNOS.has(err)) {
 			throw new Error(`failed to remove inherited access control list: errno ${err}`);
 		}
 	}
-	const remaining = ops.getXattr(target, POSIX_ACCESS_ACL_XATTR, null, 0);
+	const remaining = targetAccessor.getXattr(POSIX_ACCESS_ACL_XATTR, null, 0);
 	if (remaining >= 0) {
 		throw new Error("staged inode retained an inherited access control list");
 	}
-	const err = ops.errno();
+	const err = targetAccessor.errno();
 	if (!NO_XATTR_ERRNOS.has(err)) {
 		throw new Error(`failed to verify staged access control list removal: errno ${err}`);
 	}
 }
 
 function xattrMatchesTarget(
-	ops: XattrOps,
-	target: string,
+	targetAccessor: XattrAccessor,
 	name: string,
 	value: Buffer | null,
 	valueSize: number,
 ): boolean {
-	const targetSize = ops.getXattr(target, name, null, 0);
+	const targetSize = targetAccessor.getXattr(name, null, 0);
 	if (targetSize !== valueSize) return false;
 	if (targetSize === 0) return true;
 	if (targetSize < 0) return false;
 	const targetValue = Buffer.alloc(targetSize);
-	const actualSize = ops.getXattr(target, name, targetValue, targetSize);
+	const actualSize = targetAccessor.getXattr(name, targetValue, targetSize);
 	if (actualSize !== valueSize) return false;
 	const sourceValue = value === null ? Buffer.alloc(0) : value.subarray(0, valueSize);
 	return sourceValue.equals(targetValue.subarray(0, actualSize));
