@@ -321,6 +321,7 @@ describe("/provider preset CLI surface", () => {
 			"aigrow",
 			"airub",
 			"atlara",
+			"bf16",
 			"cheaper-inference",
 			"cloudgpu",
 			"hopscotch",
