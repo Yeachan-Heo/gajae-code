@@ -24,9 +24,11 @@ permissions:
 
 concurrency:
    # Real stable and nightly publication share one non-cancelling cross-channel
-   # lane so npm dist-tags and closed evidence cannot race each other.
-   group: ${{ (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.rehearsal == 'nightly-release')) && 'gajae-npm-release' || format('ci-{0}-{1}', github.ref, github.event_name == 'workflow_dispatch' && inputs.rehearsal || 'event') }}
-   cancel-in-progress: ${{ !(startsWith(github.ref, 'refs/tags/v') || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.rehearsal == 'nightly-release')) }}
+   # lane so npm dist-tags and closed evidence cannot race each other. Tag-build
+   # rehearsal joins the same lane and is never cancelled. Push runs on main are
+   # also non-cancelling; only a pull_request run closes its own PR group.
+   group: ${{ (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.rehearsal == 'nightly-release') || (github.event_name == 'workflow_dispatch' && inputs.rehearsal == 'tag-build-verify')) && 'gajae-npm-release' || (github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-{0}-{1}', github.ref, github.event_name == 'workflow_dispatch' && inputs.rehearsal || 'event')) }}
+   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
    release_metadata:

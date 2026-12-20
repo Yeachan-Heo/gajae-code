@@ -61,6 +61,18 @@ describe("stable release policy", () => {
 		expect(concurrency).toContain("startsWith(github.ref, 'refs/tags/v')");
 		expect(concurrency).toContain("inputs.rehearsal == 'nightly-release'");
 		expect(concurrency).not.toContain("cancel-in-progress: true");
+		expect(concurrency).toContain("cancel-in-progress: ${{ github.event_name == 'pull_request' }}");
+		expect(concurrency).toContain("ci-pr-");
+	});
+
+	test("public site sync is path-filtered and only PR runs are cancellable", async () => {
+		const publicSync = await publicSiteWorkflow();
+		expect(publicSync).toContain("docs/**");
+		expect(publicSync).toContain("package.json");
+		expect(publicSync).toContain("scripts/check-public-version-sync.ts");
+		expect(publicSync).toContain("paths:");
+		expect(publicSync).toContain("cancel-in-progress: ${{ github.event_name == 'pull_request' }}");
+		expect(publicSync).not.toContain("cancel-in-progress: true");
 	});
 
 	test("publishes through npm trusted publishing, with no long-lived credential in the release path", async () => {
