@@ -671,8 +671,11 @@ Residuals (known, not handled by these controls):
   rename refuses the move, and a key committed after it is indistinguishable
   from one deliberately saved for the new address, so it is used there.
 - On a broker another client's write is not ordered with the commit; there every
-  origin change needs confirmation instead. Closing that would need credentials
-  bound to an origin, which these controls do not have.
+  origin change needs confirmation first. Confirmed endpoint moves bind legacy
+  unbound credentials to the prior origin and hold a broker-side provider
+  credential-write guard through the `models.yml` commit, so concurrent
+  originless uploads cannot land between binding and publication. A broker that
+  lacks the origin-binding routes is refused with an upgrade-required error.
 - On `custom.add` and a keyed `preset.add` such a key is replaced by the new
   key; on a keyless `preset.add` it outranks the preset's environment reference.
 - An add writes `models.yml` before storing its key (#8202, above).

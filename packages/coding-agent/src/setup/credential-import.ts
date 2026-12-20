@@ -20,7 +20,13 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type AuthCredential, credentialSecrets, exposesCredential, type OAuthCredential } from "@gajae-code/ai/core";
+import {
+	type AuthCredential,
+	bindCredentialToOrigin,
+	credentialSecrets,
+	exposesCredential,
+	type OAuthCredential,
+} from "@gajae-code/ai/core";
 import { $credentialEnv, isEnoent } from "@gajae-code/utils";
 import { redactSecret } from "./provider-onboarding";
 
@@ -251,12 +257,15 @@ function parseClaudeCredentials(
 	}
 	const expiresAt =
 		typeof oauth.expiresAt === "number" && Number.isFinite(oauth.expiresAt) ? oauth.expiresAt : undefined;
-	const credential: OAuthCredential = {
-		type: "oauth",
-		access,
-		refresh,
-		expires: expiresAt ?? Date.now(),
-	};
+	const credential = bindCredentialToOrigin<OAuthCredential>(
+		{
+			type: "oauth",
+			access,
+			refresh,
+			expires: expiresAt ?? Date.now(),
+		},
+		"https://api.anthropic.com",
+	);
 	return {
 		provider: "anthropic",
 		origin,
@@ -367,15 +376,18 @@ function parseCodexAuth(raw: string, source: string): ImportableCredential | Ski
 			nonEmptyString(idPayload?.email)?.toLowerCase();
 		const expSeconds = typeof accessPayload?.exp === "number" ? accessPayload.exp : undefined;
 		const expiresAt = expSeconds !== undefined ? expSeconds * 1000 : undefined;
-		const credential: OAuthCredential = {
-			type: "oauth",
-			access,
-			refresh,
-			expires: expiresAt ?? Date.now(),
-			// The ChatGPT workspace id is also the credential's organization: one login holds a row per workspace.
-			...(accountId ? { accountId, organizationId: accountId } : {}),
-			...(email ? { email } : {}),
-		};
+		const credential = bindCredentialToOrigin<OAuthCredential>(
+			{
+				type: "oauth",
+				access,
+				refresh,
+				expires: expiresAt ?? Date.now(),
+				// The ChatGPT workspace id is also the credential's organization: one login holds a row per workspace.
+				...(accountId ? { accountId, organizationId: accountId } : {}),
+				...(email ? { email } : {}),
+			},
+			"https://chatgpt.com/backend-api",
+		);
 		const identity =
 			accountId || email ? { ...(email ? { email } : {}), ...(accountId ? { accountId } : {}) } : undefined;
 		return {
@@ -404,7 +416,7 @@ function parseCodexAuth(raw: string, source: string): ImportableCredential | Ski
 			source,
 			kind: "api_key",
 			redactedToken: redactSecret(apiKey),
-			credential: { type: "api_key", key: apiKey },
+			credential: bindCredentialToOrigin({ type: "api_key", key: apiKey }, "https://chatgpt.com/backend-api"),
 		};
 	}
 	return { origin: "codex-file", source, reason: "no OAuth tokens or OPENAI_API_KEY present (unsupported shape)" };
@@ -474,13 +486,16 @@ function parseKiroCliSocialToken(raw: string, source: string): ImportableCredent
 		return { origin: "kiro-cli-social", source, reason: "incomplete Kiro social OAuth token metadata" };
 	}
 	const expiresAt = parseKiroCliExpiry(token.expires_at);
-	const credential: OAuthCredential = {
-		type: "oauth",
-		access,
-		refresh,
-		expires: expiresAt ?? Date.now(),
-		profileArn,
-	};
+	const credential = bindCredentialToOrigin<OAuthCredential>(
+		{
+			type: "oauth",
+			access,
+			refresh,
+			expires: expiresAt ?? Date.now(),
+			profileArn,
+		},
+		`https://q.${process.env.KIRO_API_REGION ?? process.env.KIRO_REGION ?? process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? "us-east-1"}.amazonaws.com/`,
+	);
 	return {
 		provider: "kiro",
 		origin: "kiro-cli-social",

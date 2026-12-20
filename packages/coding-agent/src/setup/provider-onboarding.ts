@@ -977,23 +977,41 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 		const brokerBacked = store.snapshotBacked !== false;
 		// A pasted key is not published until after rename. Even unresolved rows and
 		// sign-ins can therefore follow the provider. A broker snapshot cannot exclude a race.
+		const hasStoredCredentials =
+			Boolean(store.listCredentialInventory) &&
+			(store.listCredentialInventory?.(storageProvider).some(row => !row.disabled) ?? false);
+		const hasRuntimeCredential = Boolean(store.hasRuntimeApiKey) && (store.hasRuntimeApiKey?.(provider) ?? false);
+		const hasEnvCredential = Boolean(getEnvApiKey(storageProvider)?.trim());
+		const hasConfigCredential =
+			validated.credentialSource === "env" &&
+			(store.hasConfigApiKey?.(provider) !== false ||
+				(carriesEnv && Boolean($rotatingCredentialEnv(validated.apiKey)?.trim())));
 		if (
 			brokerBacked ||
 			!store.underCredentialWriteLock ||
 			!store.listCredentialInventory ||
 			!store.hasRuntimeApiKey ||
-			store.hasRuntimeApiKey(provider) ||
-			store.listCredentialInventory(storageProvider).some(row => !row.disabled) ||
-			getEnvApiKey(storageProvider)?.trim() ||
-			(validated.credentialSource === "env" &&
-				(store.hasConfigApiKey?.(provider) !== false ||
-					(carriesEnv && $rotatingCredentialEnv(validated.apiKey)?.trim())))
+			hasRuntimeCredential ||
+			hasStoredCredentials ||
+			hasEnvCredential ||
+			hasConfigCredential
 		) {
-			throw new Error(
-				brokerBacked
-					? `Cannot replace provider '${provider}' across origins while credentials come from a credential broker. Use a different provider id for the new address.`
-					: `Cannot replace provider '${provider}' across origins while it may have credentials. Use a different provider id for the new address, or remove the old credentials first with \`gjc accounts logout ${provider} --all\`.`,
-			);
+			const recovery = brokerBacked
+				? `Cannot replace provider '${provider}' across origins while credentials come from a credential broker. Use a different provider id for the new address.`
+				: hasStoredCredentials && !hasRuntimeCredential && !hasEnvCredential && !hasConfigCredential
+					? `Cannot replace provider '${provider}' across origins while it may have credentials. Use a different provider id for the new address, or remove the old credentials first with \`gjc accounts logout ${provider} --all\`.`
+					: `Cannot replace provider '${provider}' across origins while credentials may come from ${[
+							hasRuntimeCredential ? "a runtime API key override" : undefined,
+							hasEnvCredential ? "the provider's environment key" : undefined,
+							hasConfigCredential ? "the provider's config key" : undefined,
+						]
+							.filter(Boolean)
+							.join(", ")}. Use a different provider id for the new address, or unset/change that credential source first${
+							hasStoredCredentials
+								? `; stored credentials can be removed with \`gjc accounts logout ${provider} --all\``
+								: ""
+						}.`;
+			throw new Error(recovery);
 		}
 	};
 	// Cleanup only exists for a store-declared entry being switched to an env

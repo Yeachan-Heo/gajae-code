@@ -271,6 +271,58 @@ describe("stored credentials respect the saved destination", () => {
 		);
 	});
 
+	test("startup quarantine blocks usage and account probes for originless stored rows", async () => {
+		const fetchUsage = vi.fn(async () => null);
+		const auth = new AuthStorage(store, {
+			usageProviderResolver: candidate =>
+				candidate === provider
+					? ({
+							id: candidate,
+							supports: () => true,
+							resolveUsageBaseUrl: (request: { baseUrl?: string }) => request.baseUrl,
+							fetchUsage,
+						} as never)
+					: undefined,
+		});
+		await auth.set(provider, {
+			type: "oauth",
+			access: "access",
+			refresh: "refresh",
+			expires: Date.now() + 3600_000,
+		});
+		auth.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+		expect(await auth.fetchUsageReports({ provider: provider as never, baseUrlResolver: () => baseUrl })).toEqual([]);
+		const health = await auth.checkCredentials({
+			provider: provider as never,
+			baseUrlResolver: () => baseUrl,
+		});
+		expect(health[0]?.ok).toBeNull();
+		expect(health[0]?.reason).toContain("origin");
+		expect(fetchUsage).not.toHaveBeenCalled();
+	});
+
+	test("originless imports after reconciliation are quarantined for configured providers", async () => {
+		const auth = new AuthStorage(store);
+		auth.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+		await auth.importCredentialIfAbsent(provider, {
+			type: "oauth",
+			access: "late-access",
+			refresh: "late-refresh",
+			expires: Date.now() + 3600_000,
+		});
+		expect(await auth.getOAuthAccess(provider, undefined, { baseUrl })).toBeUndefined();
+	});
+
+	test("quarantine snapshot and restore support staged reload rollback", async () => {
+		const auth = new AuthStorage(store);
+		await auth.set(provider, key);
+		const before = auth.getOriginBoundProviders();
+		auth.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+		expect(await auth.peekApiKey(provider, { baseUrl })).toBeUndefined();
+		auth.restoreOriginBoundProviders(before);
+		expect(await auth.peekApiKey(provider, { baseUrl })).toBe(key.key);
+	});
+
 	test("OAuth mismatch cannot refresh; a matching refresh retains authority", async () => {
 		await withEnv({ ANTHROPIC_API_KEY: undefined, ANTHROPIC_OAUTH_TOKEN: undefined }, async () => {
 			const refresh = vi.fn(async () => ({ access: "rotated", refresh: "next", expires: Date.now() + 3600_000 }));

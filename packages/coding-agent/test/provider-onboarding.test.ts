@@ -2657,6 +2657,33 @@ describe("provider onboarding precommit cancellation", () => {
 		expect(await Bun.file(modelsPath).text()).toContain(oldBase);
 	});
 
+	it("tailors cross-origin refusal guidance to a runtime key instead of suggesting logout", async () => {
+		const modelsPath = await tempModelsPath();
+		const providerId = "runtime-move";
+		const setup = { compatibility: "openai" as const, providerId, modelsPath, models: ["old-model"] };
+		await addApiCompatibleProvider({ ...setup, baseUrl: "https://old.runtime.example/v1", apiKeyEnv: "OLD_KEY" });
+		const authStorage = await AuthStorage.create(getAgentDbPath());
+		try {
+			authStorage.setRuntimeApiKey(providerId, "sk-runtime");
+			const failure = await addApiCompatibleProvider({
+				...setup,
+				baseUrl: "https://new.runtime.example/v1",
+				apiKey: "sk-new",
+				force: true,
+				authStorage,
+			}).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			const message = failure instanceof Error ? failure.message : String(failure);
+			expect(message).toContain("across origins");
+			expect(message).toContain("runtime API key override");
+			expect(message).not.toContain("gjc accounts logout");
+		} finally {
+			authStorage.close();
+		}
+	});
+
 	it("pins legacy stored credentials to the old origin before a confirmed move", async () => {
 		const modelsPath = await tempModelsPath();
 		const providerId = "legacy-move";

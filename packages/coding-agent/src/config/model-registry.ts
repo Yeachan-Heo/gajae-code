@@ -3425,6 +3425,7 @@ export class ModelRegistry {
 		const isCurrent = () => !this.#disposed && this.#catalogRefreshGeneration === expectedGeneration;
 		let pendingDeclarationWarnings: string[] = [];
 		let prunedDeclarationWarned: string[] = [];
+		let previousOriginBoundProviders: ReadonlySet<string> | undefined;
 		const commit = () => {
 			if (finished) throw new Error("Models config reload candidate is no longer active");
 			if (!diagnostics.valid) throw new Error("Cannot commit an invalid models config reload candidate");
@@ -3441,7 +3442,9 @@ export class ModelRegistry {
 				}
 			}
 			rebaseProviderDiscoveryAfterQueuedRefresh();
+			previousOriginBoundProviders ??= this.authStorage.getOriginBoundProviders();
 			this.#swapReloadableState(registry);
+			this.authStorage.reconcileAmbiguousLegacyCredentialOrigins(this.#configuredProviderIds);
 			try {
 				this.#reconcileOwnedConfigApiKeys(this.#ownedConfigApiKeys, registry.#ownedConfigApiKeys);
 				this.#acceptedModelsConfigPresent = source.status === "ok";
@@ -3464,6 +3467,9 @@ export class ModelRegistry {
 			} catch (error) {
 				this.#swapReloadableState(registry);
 				this.#reconcileOwnedConfigApiKeys(this.#ownedConfigApiKeys, registry.#ownedConfigApiKeys);
+				if (previousOriginBoundProviders !== undefined) {
+					this.authStorage.restoreOriginBoundProviders(previousOriginBoundProviders);
+				}
 				throw error;
 			}
 		};
@@ -3480,6 +3486,10 @@ export class ModelRegistry {
 				pendingDeclarationWarnings = [];
 				for (const provider of prunedDeclarationWarned) this.#storeCredentialDeclarationWarned.add(provider);
 				prunedDeclarationWarned = [];
+				if (previousOriginBoundProviders !== undefined) {
+					this.authStorage.restoreOriginBoundProviders(previousOriginBoundProviders);
+					previousOriginBoundProviders = undefined;
+				}
 				committed = false;
 			}
 			finished = true;
@@ -5352,7 +5362,10 @@ export class ModelRegistry {
 		}
 		// Fail closed for originless credentials paired with a configured endpoint at startup:
 		// a move interrupted in an older version left no provenance, so it must be explicitly rebound.
-		this.authStorage.reconcileAmbiguousLegacyCredentialOrigins(configuredProviders);
+		// Staged reload candidates must not mutate live quarantine state; publication applies it.
+		if (!this.#stagedReloadCandidate) {
+			this.authStorage.reconcileAmbiguousLegacyCredentialOrigins(configuredProviders);
+		}
 
 		return {
 			models: this.#parseModels(value),

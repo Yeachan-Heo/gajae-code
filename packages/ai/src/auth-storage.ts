@@ -1366,8 +1366,9 @@ function pinUsageDestination(
 	provider: UsageProvider,
 	credential: AuthCredential,
 	request: UsageRequestDescriptor,
+	originBoundProvider: boolean,
 ): boolean {
-	if (credential.origin === undefined) return true;
+	if (credential.origin === undefined) return !originBoundProvider;
 	const destination = provider.resolveUsageBaseUrl ? provider.resolveUsageBaseUrl(request) : request.baseUrl;
 	// Public Copilot OAuth uses GitHub's API for usage, never as an inference authority.
 	if (
@@ -1824,6 +1825,8 @@ export class AuthStorage {
 	 * originless rows fail closed until explicitly rebound to an origin.
 	 */
 	#originBoundProviders = new Set<string>();
+	/** Providers whose endpoint policy is active for originless credential quarantine. */
+	#configuredProviders = new Set<string>();
 	#runtimeOverrides: Map<string, string> = new Map();
 	#configOverrides: Map<string, string> = new Map();
 	/** Effective config override registrations, including owner-scoped model registries. */
@@ -4445,10 +4448,21 @@ export class AuthStorage {
 	reconcileAmbiguousLegacyCredentialOrigins(configuredProviders: Iterable<string>): void {
 		for (const provider of configuredProviders) {
 			const storageProvider = resolveOAuthStorageProvider(provider);
+			this.#configuredProviders.add(storageProvider);
 			if (this.#store.listAuthCredentials(storageProvider).some(row => row.credential.origin === undefined)) {
 				this.#originBoundProviders.add(storageProvider);
 			}
 		}
+	}
+
+	/** Snapshot the provider-aware quarantine set so staged reloads can roll it back. */
+	getOriginBoundProviders(): ReadonlySet<string> {
+		return new Set(this.#originBoundProviders);
+	}
+
+	/** Restore a previously captured quarantine set. */
+	restoreOriginBoundProviders(providers: Iterable<string>): void {
+		this.#originBoundProviders = new Set(providers);
 	}
 
 	/** Whether `credential` may serve `provider` at `baseUrl`; ambiguous originless rows fail closed. */
@@ -4457,6 +4471,13 @@ export class AuthStorage {
 			return false;
 		}
 		return credentialMatchesOrigin(credential, baseUrl);
+	}
+
+	/** Quarantine originless imports that arrive after startup reconciliation for configured providers. */
+	#quarantineUnboundImport(storageProvider: string, credential: AuthCredential): void {
+		if (credential.origin === undefined && this.#configuredProviders.has(storageProvider)) {
+			this.#originBoundProviders.add(storageProvider);
+		}
 	}
 
 	/**
@@ -4648,6 +4669,7 @@ export class AuthStorage {
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		const skip = this.#importSkipReason(storageProvider, owner);
 		if (skip) return this.#snapshotSkipResult(storageProvider, skip);
+		this.#quarantineUnboundImport(storageProvider, credential);
 		const result = this.#store.upsertAuthCredentialRemoteIfAbsent
 			? await this.#store.upsertAuthCredentialRemoteIfAbsent(storageProvider, credential)
 			: this.#store.upsertAuthCredentialForProviderIfAbsent(storageProvider, credential);
@@ -4669,6 +4691,7 @@ export class AuthStorage {
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		const skip = this.#importSkipReason(storageProvider, owner);
 		if (skip) return this.#snapshotSkipResult(storageProvider, skip);
+		this.#quarantineUnboundImport(storageProvider, credential);
 		let result: AuthCredentialIfAbsentResult;
 		if (this.#store.upsertAuthCredentialRemoteIfAbsent) {
 			if (!this.#store.insertAuthCredentialRemoteIfProviderEmpty) throw new CredentialImportUnsupportedError();
@@ -5975,7 +5998,15 @@ export class AuthStorage {
 						? this.#buildUsageRequest(provider, { type: "api_key", apiKey: credential.key }, baseUrl)
 						: this.#buildUsageRequestForOauth(provider, credential, baseUrl);
 				if (providerImpl.supports && !providerImpl.supports(request)) continue;
-				if (!pinUsageDestination(providerImpl, credential, request)) continue;
+				if (
+					!pinUsageDestination(
+						providerImpl,
+						credential,
+						request,
+						this.#originBoundProviders.has(resolveOAuthStorageProvider(providerId)),
+					)
+				)
+					continue;
 				requests.push(request);
 			}
 		}
@@ -6715,7 +6746,14 @@ export class AuthStorage {
 				cred.type === "api_key"
 					? this.#buildUsageRequest(row.provider as Provider, { type: "api_key", apiKey: cred.key }, baseUrl)
 					: this.#buildUsageRequestForOauth(row.provider as Provider, cred, baseUrl);
-			if (!pinUsageDestination(providerImpl, cred, initialRequest)) {
+			if (
+				!pinUsageDestination(
+					providerImpl,
+					cred,
+					initialRequest,
+					this.#originBoundProviders.has(resolveOAuthStorageProvider(row.provider)),
+				)
+			) {
 				base.reason = "credential origin does not match the probe destination";
 				results.push(base);
 				continue;

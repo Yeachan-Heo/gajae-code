@@ -415,6 +415,43 @@ describe("custom provider store-backed credentials", () => {
 		}
 	});
 
+	it("keeps staged origin quarantine isolated until publication and undoes committed rollback", async () => {
+		const providerId = "staged-origin-quarantine";
+		await authStorage!.set(providerId, { type: "api_key", key: "sk-originless-legacy" });
+		const registry = new ModelRegistry(authStorage!, modelsPath);
+		await registry.refresh("offline");
+		expect(await registry.getApiKeyForProvider(providerId)).toBe("sk-originless-legacy");
+		const stagedConfig = [
+			"providers:",
+			`  ${providerId}:`,
+			"    baseUrl: https://api.example.com/v1",
+			"    api: openai-completions",
+			"    credential: store",
+			"    models:",
+			"      - id: staged-model",
+			"",
+		].join("\n");
+		const discarded = await registry.stageModelsConfigReload({
+			path: modelsPath,
+			text: stagedConfig,
+			identity: "staged-origin-discarded",
+		});
+		expect(discarded.valid).toBe(true);
+		discarded.rollback();
+		expect(await registry.getApiKeyForProvider(providerId)).toBe("sk-originless-legacy");
+
+		const published = await registry.stageModelsConfigReload({
+			path: modelsPath,
+			text: stagedConfig,
+			identity: "staged-origin-published",
+		});
+		expect(published.valid).toBe(true);
+		published.commit();
+		expect(await registry.getApiKeyForProvider(providerId)).toBeUndefined();
+		published.rollback();
+		expect(await registry.getApiKeyForProvider(providerId)).toBe("sk-originless-legacy");
+	});
+
 	it("emits no declaration warning for a rolled-back staged publish", async () => {
 		const registry = new ModelRegistry(authStorage!, modelsPath);
 		await registry.refresh("offline");
