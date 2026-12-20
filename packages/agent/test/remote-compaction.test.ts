@@ -630,7 +630,7 @@ describe("Codex inline remote compaction", () => {
 		expect(JSON.stringify(kept[0])).toContain("new ");
 	});
 
-	test("deduplicates retained user messages already carried in previous replacement history", async () => {
+	test("deduplicates retained user messages by turn identity across previous replacement history", async () => {
 		let body: Record<string, unknown> | undefined;
 		using _hook = hookFetch(async (_input, init) => {
 			body = JSON.parse(String(init?.body)) as Record<string, unknown>;
@@ -648,7 +648,9 @@ describe("Codex inline remote compaction", () => {
 				{ role: "user", content: "shared request", timestamp: Date.now() },
 				{ role: "user", content: "new request", timestamp: Date.now() },
 			],
+			retainedUserTurnIds: ["turn-shared", "turn-new"],
 			previousReplacementHistory: [userMessage("shared request")],
+			previousReplacementHistoryEntryIds: ["turn-shared"],
 		});
 		if (!body) throw new Error("compaction request was not sent");
 		expect(result.replacementHistory).toEqual([
@@ -656,6 +658,39 @@ describe("Codex inline remote compaction", () => {
 			userMessage("new request"),
 			result.compactionItem as unknown as Record<string, unknown>,
 		]);
+		expect(result.retainedUserEntryIds).toEqual(["turn-shared", "turn-new", null]);
+	});
+
+	test("preserves distinct repeated user turns with identical content", async () => {
+		let body: Record<string, unknown> | undefined;
+		using _hook = hookFetch(async (_input, init) => {
+			body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			return codexCompactionStream(CODEX_COMPACTION_EVENTS);
+		});
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: {
+				systemPrompt: ["Live system prompt"],
+				messages: [
+					{ role: "user", content: "Use Rust", timestamp: Date.now() },
+					{ role: "user", content: "Use Python", timestamp: Date.now() },
+				],
+			},
+			retainedUserMessages: [
+				{ role: "user", content: "Use Rust", timestamp: Date.now() },
+				{ role: "user", content: "Use Python", timestamp: Date.now() },
+			],
+			retainedUserTurnIds: ["turn-rust", "turn-python-new"],
+			previousReplacementHistory: [userMessage("Use Python")],
+			previousReplacementHistoryEntryIds: ["turn-python-old"],
+		});
+		if (!body) throw new Error("compaction request was not sent");
+		expect(result.replacementHistory).toEqual([
+			userMessage("Use Python"),
+			userMessage("Use Rust"),
+			userMessage("Use Python"),
+			result.compactionItem as unknown as Record<string, unknown>,
+		]);
+		expect(result.retainedUserEntryIds).toEqual(["turn-python-old", "turn-rust", "turn-python-new", null]);
 	});
 
 	test("fails when the stream has no compaction item, so local summarization runs", async () => {

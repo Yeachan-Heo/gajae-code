@@ -65,6 +65,8 @@ export interface OpenAiRemoteCompactionPreserveData {
 	provider?: string;
 	replacementHistory: Array<Record<string, unknown>>;
 	compactionItem: OpenAiRemoteCompactionItem;
+	/** Session turn id parallel to replacementHistory; null for non-user or unknown items. */
+	retainedUserEntryIds?: Array<string | null>;
 }
 
 export interface OpenAiRemoteCompactionRequest {
@@ -161,7 +163,12 @@ export function getPreservedOpenAiRemoteCompactionData(
 ): OpenAiRemoteCompactionPreserveData | undefined {
 	const candidate = preserveData?.[OPENAI_REMOTE_COMPACTION_PRESERVE_KEY];
 	if (!candidate || typeof candidate !== "object") return undefined;
-	const maybeData = candidate as { provider?: unknown; replacementHistory?: unknown; compactionItem?: unknown };
+	const maybeData = candidate as {
+		provider?: unknown;
+		replacementHistory?: unknown;
+		compactionItem?: unknown;
+		retainedUserEntryIds?: unknown;
+	};
 	if (!Array.isArray(maybeData.replacementHistory)) return undefined;
 	const maybeItem = maybeData.compactionItem;
 	if (!maybeItem || typeof maybeItem !== "object") return undefined;
@@ -172,10 +179,16 @@ export function getPreservedOpenAiRemoteCompactionData(
 	if (!isClassicCompaction && !isSummaryCompaction) {
 		return undefined;
 	}
+	const retainedUserEntryIds =
+		Array.isArray(maybeData.retainedUserEntryIds) &&
+		maybeData.retainedUserEntryIds.length === maybeData.replacementHistory.length
+			? maybeData.retainedUserEntryIds.map(entryId => (typeof entryId === "string" ? entryId : null))
+			: undefined;
 	return {
 		provider: typeof maybeData.provider === "string" ? maybeData.provider : undefined,
 		replacementHistory: maybeData.replacementHistory as Array<Record<string, unknown>>,
 		compactionItem: compactionItem as unknown as OpenAiRemoteCompactionItem,
+		...(retainedUserEntryIds ? { retainedUserEntryIds } : {}),
 	};
 }
 
@@ -523,8 +536,12 @@ export interface OpenAiRemoteCompactionOptions {
 	providerContext?: Context;
 	/** User-authored messages selected before serialization for Codex retention. */
 	retainedUserMessages?: Message[];
+	/** Session turn id parallel to retainedUserMessages. */
+	retainedUserTurnIds?: Array<string | undefined>;
 	/** Previous Codex replacement history carried into retained-user candidates. */
 	previousReplacementHistory?: Array<Record<string, unknown>>;
+	/** Session turn id parallel to previousReplacementHistory. */
+	previousReplacementHistoryEntryIds?: Array<string | null>;
 }
 
 export async function requestOpenAiRemoteCompaction(
@@ -628,18 +645,26 @@ const CODEX_RETAINED_USER_MESSAGE_TOKEN_BUDGET = 64_000;
  * checkpoint alone, so the replacement history is rebuilt here as codex-rs does: the user's own
  * messages, newest first within the budget, in their original order, followed by the checkpoint.
  */
-function retainCodexCompactionUserMessages(input: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
-	const retained: Array<Record<string, unknown>> = [];
+function retainCodexCompactionUserMessages(candidates: CodexRetainedCandidate[]): {
+	history: Array<Record<string, unknown>>;
+	entryIds: Array<string | null>;
+} {
+	const retained: CodexRetainedCandidate[] = [];
 	let tokens = 0;
-	for (let index = input.length - 1; index >= 0; index--) {
-		const item = input[index];
+	for (let index = candidates.length - 1; index >= 0; index--) {
+		const candidate = candidates[index];
+		const item = candidate.item;
 		if (item?.type !== "message" || !shouldKeepOpenAiCompactOutputUserMessage(item)) continue;
 		const itemTokens = Math.ceil(JSON.stringify(item).length / 4);
 		if (tokens + itemTokens > CODEX_RETAINED_USER_MESSAGE_TOKEN_BUDGET) break;
 		tokens += itemTokens;
-		retained.push(item);
+		retained.push(candidate);
 	}
-	return retained.reverse();
+	retained.reverse();
+	return {
+		history: retained.map(candidate => candidate.item),
+		entryIds: retained.map(candidate => candidate.entryId ?? null),
+	};
 }
 
 type CodexCompactionStreamEvent = {
@@ -650,83 +675,60 @@ type CodexCompactionStreamEvent = {
 	message?: string;
 };
 
+type CodexRetainedCandidate = {
+	item: Record<string, unknown>;
+	entryId?: string;
+};
+
 async function serializeCodexRetainedUserMessages(
 	model: Model<"openai-codex-responses">,
 	messages: Message[],
 	sessionId: string | undefined,
-): Promise<Array<Record<string, unknown>>> {
+	entryIds?: Array<string | undefined>,
+): Promise<CodexRetainedCandidate[]> {
 	const serializerOptions = sessionId ? { sessionId } : undefined;
-	const input: Array<Record<string, unknown>> = [];
-	for (const message of messages) {
+	const candidates: CodexRetainedCandidate[] = [];
+	for (let messageIndex = 0; messageIndex < messages.length; messageIndex++) {
+		const message = messages[messageIndex];
+		const entryId = entryIds?.[messageIndex];
 		const body = await buildTransformedCodexRequestBody(model, { messages: [message] }, serializerOptions);
 		if (Array.isArray(body.input)) {
 			for (const item of body.input as unknown as Array<Record<string, unknown>>) {
-				input.push(item.type === undefined && typeof item.role === "string" ? { type: "message", ...item } : item);
+				const normalized =
+					item.type === undefined && typeof item.role === "string" ? { type: "message", ...item } : item;
+				candidates.push(entryId ? { item: normalized, entryId } : { item: normalized });
 			}
 		}
 	}
-	return input;
-}
-
-function codexUserContentSignature(content: unknown): string | undefined {
-	if (typeof content === "string") {
-		return JSON.stringify([{ type: "input_text", text: content }]);
-	}
-	if (!Array.isArray(content)) return undefined;
-	const normalized: Array<Record<string, unknown>> = [];
-	for (const block of content) {
-		if (!block || typeof block !== "object") return undefined;
-		const record = block as Record<string, unknown>;
-		if ((record.type === "text" || record.type === "input_text") && typeof record.text === "string") {
-			normalized.push({ type: "input_text", text: record.text });
-		} else if (record.type === "image" && typeof record.mimeType === "string" && typeof record.data === "string") {
-			normalized.push({ type: "input_image", image_url: `data:${record.mimeType};base64,${record.data}` });
-		} else if (record.type === "input_image" && typeof record.image_url === "string") {
-			normalized.push({ type: "input_image", image_url: record.image_url });
-		} else {
-			return undefined;
-		}
-	}
-	return normalized.length > 0 ? JSON.stringify(normalized) : undefined;
-}
-
-function collectCodexUserMessageSignatures(items: Array<Record<string, unknown>>): Map<string, number> {
-	const counts = new Map<string, number>();
-	for (const item of items) {
-		if (!item || typeof item !== "object") continue;
-		if (item.type !== undefined && item.type !== "message") continue;
-		if (item.role !== "user") continue;
-		const signature = codexUserContentSignature(item.content);
-		if (!signature) continue;
-		counts.set(signature, (counts.get(signature) ?? 0) + 1);
-	}
-	return counts;
+	return candidates;
 }
 
 async function resolveCodexRetainedCandidates(
 	model: Model,
 	fallbackInput: Array<Record<string, unknown>>,
 	options: OpenAiRemoteCompactionOptions | undefined,
-): Promise<Array<Record<string, unknown>>> {
-	if (!options?.retainedUserMessages) return fallbackInput;
+): Promise<CodexRetainedCandidate[]> {
+	if (!options?.retainedUserMessages) return fallbackInput.map(item => ({ item }));
 	const serialized = await serializeCodexRetainedUserMessages(
 		model as Model<"openai-codex-responses">,
 		options.retainedUserMessages,
 		options.sessionId,
+		options.retainedUserTurnIds,
 	);
 	const previous = options.previousReplacementHistory ?? [];
-	const previousUserCounts = collectCodexUserMessageSignatures(previous);
-	const deduped = serialized.filter(item => {
-		if (item.type !== undefined && item.type !== "message") return true;
-		if (item.role !== "user") return true;
-		const signature = codexUserContentSignature(item.content);
-		if (!signature) return true;
-		const remaining = previousUserCounts.get(signature) ?? 0;
-		if (remaining <= 0) return true;
-		previousUserCounts.set(signature, remaining - 1);
-		return false;
+	const previousEntryIds = options.previousReplacementHistoryEntryIds ?? [];
+	const previousCandidates = previous.map((item, index): CodexRetainedCandidate => {
+		const entryId = previousEntryIds[index];
+		return typeof entryId === "string" ? { item, entryId } : { item };
 	});
-	return [...previous, ...deduped];
+	const seenEntryIds = new Set(previousEntryIds.filter((entryId): entryId is string => typeof entryId === "string"));
+	const deduped = serialized.filter(candidate => {
+		if (!candidate.entryId) return true;
+		if (seenEntryIds.has(candidate.entryId)) return false;
+		seenEntryIds.add(candidate.entryId);
+		return true;
+	});
+	return [...previousCandidates, ...deduped];
 }
 
 /**
@@ -789,7 +791,7 @@ async function streamCodexInlineCompaction(
 	headers: Record<string, string>,
 	body: Record<string, unknown>,
 	signal: AbortSignal | undefined,
-	retainedCandidates: Array<Record<string, unknown>>,
+	retainedCandidates: CodexRetainedCandidate[],
 ): Promise<OpenAiRemoteCompactionResponse> {
 	// The stream is bounded by the same first-event and idle windows as the Codex transport, so a
 	// stalled body fails into the local-summary fallback instead of holding compaction open.
@@ -851,10 +853,15 @@ async function streamCodexInlineCompaction(
 			`Remote compaction response missing compaction item (rawOutputLength=${outputTypes.length}, outputTypes=${outputTypes.join(",")}, replacementHistoryLength=0)`,
 		);
 	}
+	const retained = retainCodexCompactionUserMessages(retainedCandidates);
+	const retainedUserEntryIds = retained.entryIds.some(entryId => entryId !== null)
+		? [...retained.entryIds, null]
+		: undefined;
 	return {
 		provider: model.provider,
-		replacementHistory: [...retainCodexCompactionUserMessages(retainedCandidates), compactionItem],
+		replacementHistory: [...retained.history, compactionItem],
 		compactionItem,
+		...(retainedUserEntryIds ? { retainedUserEntryIds } : {}),
 	};
 }
 

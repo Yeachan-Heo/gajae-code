@@ -1752,6 +1752,8 @@ export interface CompactionPreparation {
 	fileOps: FileOperations;
 	/** Compaction settions from settings.jsonl	*/
 	settings: CompactionSettings;
+	/** Session entry id keyed by each prepared message, for turn provenance. */
+	messageEntryIds?: Map<AgentMessage, string>;
 	/**
 	 * Diagnostics for the keep-window token correction (Finding 7). `ratio` is the
 	 * clamped heuristic→actual correction that was applied (1 when none supplied);
@@ -1936,28 +1938,29 @@ export function prepareCompaction(
 
 	const historyEnd = cutPoint.isSplitTurn ? cutPoint.turnStartIndex : cutPoint.firstKeptEntryIndex;
 
+	const messageEntryIds = new Map<AgentMessage, string>();
+	const collectMessages = (start: number, end: number): AgentMessage[] => {
+		const collected: AgentMessage[] = [];
+		for (let i = start; i < end; i++) {
+			const entry = pathEntries[i];
+			const msg = getMessageFromEntry(entry);
+			if (!msg) continue;
+			collected.push(msg);
+			if (entry.id) messageEntryIds.set(msg, entry.id);
+		}
+		return collected;
+	};
+
 	// Messages to summarize (will be discarded after summary)
-	const messagesToSummarize: AgentMessage[] = [];
-	for (let i = boundaryStart; i < historyEnd; i++) {
-		const msg = getMessageFromEntry(pathEntries[i]);
-		if (msg) messagesToSummarize.push(msg);
-	}
+	const messagesToSummarize = collectMessages(boundaryStart, historyEnd);
 
 	// Messages for turn prefix summary (if splitting a turn)
-	const turnPrefixMessages: AgentMessage[] = [];
-	if (cutPoint.isSplitTurn) {
-		for (let i = cutPoint.turnStartIndex; i < cutPoint.firstKeptEntryIndex; i++) {
-			const msg = getMessageFromEntry(pathEntries[i]);
-			if (msg) turnPrefixMessages.push(msg);
-		}
-	}
+	const turnPrefixMessages = cutPoint.isSplitTurn
+		? collectMessages(cutPoint.turnStartIndex, cutPoint.firstKeptEntryIndex)
+		: [];
 
 	// Messages kept after compaction (recent history)
-	const recentMessages: AgentMessage[] = [];
-	for (let i = cutPoint.firstKeptEntryIndex; i < boundaryEnd; i++) {
-		const msg = getMessageFromEntry(pathEntries[i]);
-		if (msg) recentMessages.push(msg);
-	}
+	const recentMessages = collectMessages(cutPoint.firstKeptEntryIndex, boundaryEnd);
 	// Nothing to summarize means compaction would be a no-op.
 	if (messagesToSummarize.length === 0 && turnPrefixMessages.length === 0) {
 		return undefined;
@@ -2003,6 +2006,7 @@ export function prepareCompaction(
 		fileOps,
 		settings,
 		tokenCorrection: { ratio: appliedRatio, keepRecentTokensCorrected },
+		messageEntryIds,
 	};
 }
 
@@ -2091,15 +2095,27 @@ export async function compact(
 		const convertMessages = summaryOptions.convertToLlm ?? convertToLlm;
 		const isUserAuthored =
 			summaryOptions.isUserAuthored ?? ((message: AgentMessage): boolean => message.role === "user");
-		const retainedUserMessages =
-			model.provider === "openai-codex" ? convertMessages(remoteMessages.filter(isUserAuthored)) : undefined;
+		const authoredMessages = model.provider === "openai-codex" ? remoteMessages.filter(isUserAuthored) : [];
+		const retainedUserMessages = model.provider === "openai-codex" ? convertMessages(authoredMessages) : undefined;
+		const retainedUserTurnIds =
+			retainedUserMessages && retainedUserMessages.length === authoredMessages.length
+				? authoredMessages.map(message => preparation.messageEntryIds?.get(message))
+				: undefined;
+		const previousReplacementHistoryEntryIds =
+			previousRemoteCompaction?.provider === model.provider
+				? previousRemoteCompaction.retainedUserEntryIds
+				: undefined;
 		const remoteInstructions = summaryOptions.remoteInstructions ?? SUMMARIZATION_SYSTEM_PROMPT;
 		const requestOptions = {
 			authCredentialType: options?.authCredentialType,
 			endpointConfiguration: summaryOptions.endpointConfiguration,
 			...(summaryOptions.sessionId ? { sessionId: summaryOptions.sessionId } : {}),
 			...(retainedUserMessages ? { retainedUserMessages } : {}),
+			...(retainedUserTurnIds ? { retainedUserTurnIds } : {}),
 			...(previousReplacementHistory ? { previousReplacementHistory } : {}),
+			...(previousReplacementHistoryEntryIds
+				? { previousReplacementHistoryEntryIds: previousReplacementHistoryEntryIds }
+				: {}),
 		};
 		try {
 			let remote: OpenAiRemoteCompactionResponse | undefined;

@@ -813,9 +813,90 @@ describe("remote compaction setting", () => {
 					{ type: "message", role: "user", content: [{ type: "input_text", text: "Turn 1" }] },
 					{ type: "compaction", encrypted_content: "new_encrypted" },
 				],
+				retainedUserEntryIds: [entries[0]?.id, null],
 				compactionItem: { type: "compaction", encrypted_content: "new_encrypted" },
 			},
 		});
+	});
+
+	it("keeps repeated codex user instructions distinct across compactions by turn identity", async () => {
+		const baseModel = getBundledModel("openai", "gpt-5.1");
+		if (!baseModel) throw new Error("Expected openai/gpt-5.1 model to exist");
+		const model: Model = {
+			...baseModel,
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+		};
+
+		const oldUser = createMessageEntry(createUserMessage("Use Python"));
+		const oldAssistant = createMessageEntry(
+			createOpenAiAssistantMessage("Old answer", model, createMockUsage(0, 100, 4000, 0)),
+		);
+		const previousCompaction = createCompactionEntry("Previous summary", oldAssistant.id);
+		previousCompaction.preserveData = {
+			openaiRemoteCompaction: {
+				provider: "openai-codex",
+				replacementHistory: [
+					{ type: "message", role: "user", content: [{ type: "input_text", text: "Use Python" }] },
+					{ type: "compaction", encrypted_content: "prior_encrypted" },
+				],
+				retainedUserEntryIds: [oldUser.id, null],
+				compactionItem: { type: "compaction", encrypted_content: "prior_encrypted" },
+			},
+		};
+		const newerRustUser = createMessageEntry(createUserMessage("Use Rust"));
+		const newerRustAssistant = createMessageEntry(
+			createOpenAiAssistantMessage("Rust answer", model, createMockUsage(0, 100, 4000, 0)),
+		);
+		const newerPythonUser = createMessageEntry(createUserMessage("Use Python"));
+		const newerPythonAssistant = createMessageEntry(
+			createOpenAiAssistantMessage("Python answer", model, createMockUsage(0, 100, 9000, 0)),
+		);
+
+		const preparation = prepareCompaction(
+			[
+				oldUser,
+				oldAssistant,
+				previousCompaction,
+				newerRustUser,
+				newerRustAssistant,
+				newerPythonUser,
+				newerPythonAssistant,
+			],
+			{ ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1, remoteEnabled: true },
+		);
+		if (!preparation) throw new Error("Expected compaction preparation");
+
+		const sseBody = [
+			{ type: "response.created", response: { id: "resp_1" } },
+			{ type: "response.output_item.done", item: { type: "compaction", encrypted_content: "new_encrypted" } },
+			{ type: "response.completed", response: { id: "resp_1" } },
+		]
+			.map(event => `data: ${JSON.stringify(event)}\n\n`)
+			.join("");
+		const fetchSpy = vi.fn(
+			(_input, _init, _next) =>
+				new Response(sseBody, { status: 200, headers: { "Content-Type": "text/event-stream" } }),
+		);
+		using _hook = hookFetch(fetchSpy);
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("Short summary"));
+
+		const result = await compact(preparation, model, "test-api-key");
+		const remote = (
+			result.preserveData as {
+				openaiRemoteCompaction?: {
+					replacementHistory: Array<Record<string, unknown>>;
+					retainedUserEntryIds?: Array<string | null>;
+				};
+			}
+		)?.openaiRemoteCompaction;
+		expect(remote?.replacementHistory.filter(item => item.role === "user").map(item => item.content)).toEqual([
+			[{ type: "input_text", text: "Use Python" }],
+			[{ type: "input_text", text: "Use Rust" }],
+			[{ type: "input_text", text: "Use Python" }],
+		]);
+		expect(remote?.retainedUserEntryIds).toEqual([oldUser.id, newerRustUser.id, newerPythonUser.id, null]);
 	});
 
 	it("serializes the live provider context and filters retained users before serialization for codex", async () => {

@@ -230,16 +230,13 @@ describe("buildSessionContext", () => {
 			expect((ctx.messages[1] as { content: string }).content).toBe("after compact");
 		});
 
-		it("keeps recent messages alongside openai-codex replacement history", () => {
+		it("keeps recent messages alongside openai-codex replacement history without retained users", () => {
 			const remoteCompaction: CompactionEntry = {
 				...compaction("3", "2", "Remote summary", "1"),
 				preserveData: {
 					openaiRemoteCompaction: {
 						provider: "openai-codex",
-						replacementHistory: [
-							{ type: "message", role: "user", content: [{ type: "input_text", text: "Preserved user" }] },
-							{ type: "compaction", encrypted_content: "enc_123" },
-						],
+						replacementHistory: [{ type: "compaction", encrypted_content: "enc_123" }],
 						compactionItem: { type: "compaction", encrypted_content: "enc_123" },
 					},
 				},
@@ -258,7 +255,7 @@ describe("buildSessionContext", () => {
 			expect((ctx.messages[3] as { content: string }).content).toBe("after compact");
 		});
 
-		it("replays only kept assistant/tool tail when codex replacement history already holds the user turn", () => {
+		it("replays only kept assistant/tool tail when base-era codex replacement history holds the newest user turn", () => {
 			const remoteCompaction: CompactionEntry = {
 				...compaction("3", "2", "Remote summary", "1"),
 				preserveData: {
@@ -283,6 +280,44 @@ describe("buildSessionContext", () => {
 			expect(ctx.messages.map(message => message.role)).toEqual(["compactionSummary", "assistant", "user"]);
 			expect((ctx.messages[1] as { content: Array<{ text: string }> }).content[0].text).toBe("response");
 			expect((ctx.messages[2] as { content: string }).content).toBe("after compact");
+		});
+
+		it("suppresses only the kept user turn identified by codex retention provenance", () => {
+			const remoteCompaction: CompactionEntry = {
+				...compaction("4", "3a", "Remote summary", "1"),
+				preserveData: {
+					openaiRemoteCompaction: {
+						provider: "openai-codex",
+						replacementHistory: [
+							{ type: "message", role: "user", content: [{ type: "input_text", text: "normalized repeat" }] },
+							{ type: "compaction", encrypted_content: "enc_123" },
+						],
+						retainedUserEntryIds: ["1", null],
+						compactionItem: { type: "compaction", encrypted_content: "enc_123" },
+					},
+				},
+			};
+			const entries: SessionEntry[] = [
+				msg("1", null, "user", "repeat"),
+				msg("2", "1", "assistant", "first response"),
+				msg("3", "2", "user", "repeat"),
+				msg("3a", "3", "assistant", "second response"),
+				remoteCompaction,
+				msg("5", "4", "user", "after compact"),
+			];
+			const ctx = buildSessionContext(entries);
+
+			expect(ctx.messages.map(message => message.role)).toEqual([
+				"compactionSummary",
+				"assistant",
+				"user",
+				"assistant",
+				"user",
+			]);
+			expect((ctx.messages[1] as { content: Array<{ text: string }> }).content[0].text).toBe("first response");
+			expect((ctx.messages[2] as { content: string }).content).toBe("repeat");
+			expect((ctx.messages[3] as { content: Array<{ text: string }> }).content[0].text).toBe("second response");
+			expect((ctx.messages[4] as { content: string }).content).toBe("after compact");
 		});
 
 		it("multiple compactions uses latest", () => {

@@ -3758,28 +3758,6 @@ function projectSessionContext(
 	// 3. Emit messages after compaction
 	const messages: AgentMessage[] = [];
 
-	const userContentSignature = (content: unknown): string | undefined => {
-		if (typeof content === "string") {
-			return JSON.stringify([{ type: "input_text", text: content }]);
-		}
-		if (!Array.isArray(content)) return undefined;
-		const normalized: Array<Record<string, unknown>> = [];
-		for (const block of content) {
-			if (!block || typeof block !== "object") return undefined;
-			const record = block as Record<string, unknown>;
-			if ((record.type === "text" || record.type === "input_text") && typeof record.text === "string") {
-				normalized.push({ type: "input_text", text: record.text });
-			} else if (record.type === "image" && typeof record.mimeType === "string" && typeof record.data === "string") {
-				normalized.push({ type: "input_image", image_url: `data:${record.mimeType};base64,${record.data}` });
-			} else if (record.type === "input_image" && typeof record.image_url === "string") {
-				normalized.push({ type: "input_image", image_url: record.image_url });
-			} else {
-				return undefined;
-			}
-		}
-		return normalized.length > 0 ? JSON.stringify(normalized) : undefined;
-	};
-
 	const appendMessage = (entry: SessionEntry, keptAfterCompaction = false) => {
 		if (isUnprojectableRestartSeed(entry, resolveProjectableSeeds)) return;
 		if (entry.type === "message") {
@@ -3837,17 +3815,27 @@ function projectSessionContext(
 
 		const remoteCoversKeptMessages =
 			Boolean(remoteReplacementHistory) && providerPayload?.provider !== "openai-codex";
-		const remoteRetainedUserCounts = new Map<string, number>();
-		if (providerPayload?.provider === "openai-codex" && remoteReplacementHistory) {
-			for (const item of remoteReplacementHistory) {
-				if (!item || typeof item !== "object") continue;
-				const record = item as Record<string, unknown>;
-				if (record.type !== "message" || record.role !== "user") continue;
-				const signature = userContentSignature(record.content);
-				if (!signature) continue;
-				remoteRetainedUserCounts.set(signature, (remoteRetainedUserCounts.get(signature) ?? 0) + 1);
+		const remoteRetainedUserEntryIds = (() => {
+			if (providerPayload?.provider !== "openai-codex" || !remoteReplacementHistory) return undefined;
+			const candidate = compaction.preserveData?.openaiRemoteCompaction;
+			if (!candidate || typeof candidate !== "object") return undefined;
+			const raw = (candidate as { retainedUserEntryIds?: unknown }).retainedUserEntryIds;
+			if (!Array.isArray(raw) || raw.length !== remoteReplacementHistory.length) return undefined;
+			const entryIds = new Set<string>();
+			for (const entryId of raw) {
+				if (typeof entryId === "string") entryIds.add(entryId);
 			}
-		}
+			return entryIds.size > 0 ? entryIds : undefined;
+		})();
+		const isUserAuthoredEntry = (entry: SessionEntry): boolean => {
+			if (entry.type === "message") {
+				return entry.message.role === "user" && entry.message.attribution !== "agent";
+			}
+			if (entry.type === "custom_message") {
+				return entry.attribution === "user";
+			}
+			return false;
+		};
 
 		// Emit summary first
 		messages.push(
@@ -3866,6 +3854,28 @@ function projectSessionContext(
 		let retainedAudit = false;
 
 		if (!remoteCoversKeptMessages) {
+			let positionalRetainedUserCount = 0;
+			if (providerPayload?.provider === "openai-codex" && remoteReplacementHistory && !remoteRetainedUserEntryIds) {
+				for (const item of remoteReplacementHistory) {
+					if (!item || typeof item !== "object") continue;
+					const record = item as Record<string, unknown>;
+					if ((record.type === undefined || record.type === "message") && record.role === "user") {
+						positionalRetainedUserCount++;
+					}
+				}
+			}
+			let keptUserTurnCount = 0;
+			if (positionalRetainedUserCount > 0) {
+				let countingKept = false;
+				for (let i = 0; i < compactionIdx; i++) {
+					const entry = path[i];
+					if (entry.id === compaction.firstKeptEntryId) countingKept = true;
+					if (countingKept && isUserAuthoredEntry(entry)) keptUserTurnCount++;
+				}
+			}
+			const positionalSkipFrom = keptUserTurnCount - Math.min(positionalRetainedUserCount, keptUserTurnCount);
+			let seenKeptUserTurns = 0;
+
 			// Emit kept messages (before compaction, starting from firstKeptEntryId)
 			let foundFirstKept = false;
 			for (let i = 0; i < compactionIdx; i++) {
@@ -3874,12 +3884,12 @@ function projectSessionContext(
 					foundFirstKept = true;
 				}
 				if (foundFirstKept) {
-					if (entry.type === "message" && entry.message.role === "user" && entry.message.attribution !== "agent") {
-						const signature = userContentSignature(entry.message.content);
-						const remaining = signature ? (remoteRetainedUserCounts.get(signature) ?? 0) : 0;
-						if (signature && remaining > 0) {
-							remoteRetainedUserCounts.set(signature, remaining - 1);
-							continue;
+					if (providerPayload?.provider === "openai-codex" && isUserAuthoredEntry(entry)) {
+						if (remoteRetainedUserEntryIds) {
+							if (remoteRetainedUserEntryIds.has(entry.id)) continue;
+						} else if (positionalRetainedUserCount > 0) {
+							seenKeptUserTurns++;
+							if (seenKeptUserTurns > positionalSkipFrom) continue;
 						}
 					}
 					if (entry.id === audit?.entryId && entry.type === "custom_message") retainedAudit = true;
