@@ -52,6 +52,20 @@ describe("contribution prep", () => {
 		expect(redacted).toBe(`CONTEXT_DEV_API_KEY=[REDACTED_SECRET]\n${nearMiss}`);
 	});
 
+	it("redacts Context.dev JSON and YAML key-value fields", () => {
+		const key = "ctxt_live_test_secret";
+		const json = JSON.stringify({ CONTEXT_DEV_API_KEY: key });
+		const yaml = `CONTEXT_DEV_API_KEY: ${key}`;
+		const nestedJson = JSON.stringify({ payload: json });
+
+		expect(JSON.parse(redactContributionPrepText(json, process.cwd()))).toEqual({
+			CONTEXT_DEV_API_KEY: "[REDACTED_SECRET]",
+		});
+		expect(redactContributionPrepText(yaml, process.cwd())).toBe("CONTEXT_DEV_API_KEY: [REDACTED_SECRET]");
+		const outer = JSON.parse(redactContributionPrepText(nestedJson, process.cwd())) as { payload: string };
+		expect(JSON.parse(outer.payload)).toEqual({ CONTEXT_DEV_API_KEY: "[REDACTED_SECRET]" });
+	});
+
 	it("redacts every supported GitHub token prefix without changing near-misses", () => {
 		const tokens = [
 			"ghp_abcdefghijklmnopqrstuvwxyz123456",
