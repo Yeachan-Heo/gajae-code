@@ -460,6 +460,123 @@ describe("workflow recovery projection (#4560)", () => {
 		});
 	});
 
+	it("recovers an unindexed Architect receipt before emitting the Critic OKAY join blocker", async () => {
+		const runId = "critic-okay-orphan-architect";
+		const runDir = ralplanRunDir(tempDir.path(), runId);
+		const plannerSha = crypto.createHash("sha256").update(FINAL_PLAN).digest("hex");
+		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
+		await Bun.write(path.join(runDir, "stage-02-critic.md"), "## Verdict\n**OKAY**\n");
+		const architectContent = "## Architectural Status\n**CLEAR**\n";
+		const architectPath = path.join(runDir, "stage-02-architect.md");
+		await Bun.write(architectPath, architectContent);
+		await Bun.write(
+			path.join(runDir, "index.jsonl"),
+			[
+				{ stage: "planner", stage_n: 1, path: "stage-01-planner.md", sha256: plannerSha },
+				{ stage: "critic", stage_n: 2, path: "stage-02-critic.md", sha256: "bb" },
+			]
+				.map(row => JSON.stringify(row))
+				.join("\n"),
+		);
+		await Bun.write(
+			path.join(tempDir.path(), ".gjc", `_session-${SESSION_ID}`, "state", "ralplan-state.json"),
+			JSON.stringify({
+				run_id: runId,
+				last_review_verdict: "OKAY",
+				last_review_verdict_lane: "critic",
+				last_review_verdict_stage_n: 2,
+			}),
+		);
+		const projection = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
+		expect(projection?.nextAction.actionClass).toBe("run-plan-review");
+		const detail = projection?.nextAction.detail ?? "";
+		expect(detail).toContain("Recover the unindexed Architect receipt");
+		expect(detail).toContain(architectPath);
+		expect(detail).toContain(crypto.createHash("sha256").update(architectContent).digest("hex"));
+		expect(detail).toContain(
+			`gjc ralplan --write --stage architect --stage_n 2 --artifact-env GJC_RALPLAN_ARTIFACT --lane-verdict CLEAR --json`,
+		);
+		expect(detail).toContain(
+			`path ${path.join(runDir, "stage-01-planner.md")}, sha256 sha256:${plannerSha}, stage_n 1`,
+		);
+		expect(detail).toContain(`GJC_RALPLAN_RUN_ID set to ${runId}`);
+		expect(detail).toContain(`GJC_SESSION_ID set to ${SESSION_ID}`);
+		expect(detail).not.toContain(`--stage critic`);
+		expect(detail).not.toContain(`--artifact ${architectPath}`);
+	});
+
+	it.each([
+		["missing", undefined],
+		["critic-heading", "## Verdict\n**CLEAR**\n"],
+		["invalid-token", "## Architectural Status\n**OKAY**\n"],
+		["duplicate-status", "## Architectural Status\n**CLEAR**\n## Architectural Status\n**BLOCK**\n"],
+		["lowercase-token", "## Architectural Status\n**clear**\n"],
+	])("keeps the Critic OKAY join blocker when the Architect artifact is %s", async (_label, content) => {
+		const runId = `critic-okay-invalid-architect-${_label}`;
+		const runDir = ralplanRunDir(tempDir.path(), runId);
+		const plannerSha = crypto.createHash("sha256").update(FINAL_PLAN).digest("hex");
+		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
+		await Bun.write(path.join(runDir, "stage-02-critic.md"), "## Verdict\n**OKAY**\n");
+		if (content !== undefined) await Bun.write(path.join(runDir, "stage-02-architect.md"), content);
+		await Bun.write(
+			path.join(runDir, "index.jsonl"),
+			[
+				{ stage: "planner", stage_n: 1, path: "stage-01-planner.md", sha256: plannerSha },
+				{ stage: "critic", stage_n: 2, path: "stage-02-critic.md", sha256: "bb" },
+			]
+				.map(row => JSON.stringify(row))
+				.join("\n"),
+		);
+		await Bun.write(
+			path.join(tempDir.path(), ".gjc", `_session-${SESSION_ID}`, "state", "ralplan-state.json"),
+			JSON.stringify({
+				run_id: runId,
+				last_review_verdict: "OKAY",
+				last_review_verdict_lane: "critic",
+				last_review_verdict_stage_n: 2,
+			}),
+		);
+		const projection = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
+		expect(projection?.nextAction).toEqual({
+			actionClass: "awaiting-approval",
+			detail:
+				"Critic OKAY requires a matching Architect receipt for the same active run and Planner pass before intent reconciliation. Stop and report the missing Architect lane; do not start a fresh review.",
+		});
+	});
+
+	it("does not replay a valid Architect artifact from another stage as the same-pass receipt", async () => {
+		const runId = "critic-okay-architect-other-stage";
+		const runDir = ralplanRunDir(tempDir.path(), runId);
+		const plannerSha = crypto.createHash("sha256").update(FINAL_PLAN).digest("hex");
+		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
+		await Bun.write(path.join(runDir, "stage-02-critic.md"), "## Verdict\n**OKAY**\n");
+		await Bun.write(path.join(runDir, "stage-03-architect.md"), "## Architectural Status\n**CLEAR**\n");
+		await Bun.write(
+			path.join(runDir, "index.jsonl"),
+			[
+				{ stage: "planner", stage_n: 1, path: "stage-01-planner.md", sha256: plannerSha },
+				{ stage: "critic", stage_n: 2, path: "stage-02-critic.md", sha256: "bb" },
+			]
+				.map(row => JSON.stringify(row))
+				.join("\n"),
+		);
+		await Bun.write(
+			path.join(tempDir.path(), ".gjc", `_session-${SESSION_ID}`, "state", "ralplan-state.json"),
+			JSON.stringify({
+				run_id: runId,
+				last_review_verdict: "OKAY",
+				last_review_verdict_lane: "critic",
+				last_review_verdict_stage_n: 2,
+			}),
+		);
+		const projection = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
+		expect(projection?.nextAction).toEqual({
+			actionClass: "awaiting-approval",
+			detail:
+				"Critic OKAY requires a matching Architect receipt for the same active run and Planner pass before intent reconciliation. Stop and report the missing Architect lane; do not start a fresh review.",
+		});
+	});
+
 	it("recovers an orphan Critic receipt without letting it reconcile without an Architect receipt", async () => {
 		const runId = "orphan-without-architect";
 		const runDir = ralplanRunDir(tempDir.path(), runId);

@@ -359,6 +359,47 @@ describe("AgentSession workflow recovery continuation (#4560)", () => {
 		expect(text).not.toContain("gjc ralplan --write");
 	});
 
+	it("preserves complete orphan Architect replay on the default post-compaction path", async () => {
+		const runId = "critic-okay-orphan-architect";
+		await seedActiveSkillState("critic", "ralplan");
+		await seedRalplanReview(runId);
+		const runDir = path.join(tempDir.path(), ".gjc", `_session-${session.sessionId}`, "plans", "ralplan", runId);
+		const criticArtifact = "## Verdict\n**OKAY**\n";
+		const criticPath = path.join(runDir, "stage-02-critic.md");
+		await Bun.write(criticPath, criticArtifact);
+		const architectArtifact = "## Architectural Status\n**CLEAR**\n";
+		await Bun.write(path.join(runDir, "stage-02-architect.md"), architectArtifact);
+		fs.appendFileSync(
+			path.join(runDir, "index.jsonl"),
+			`${JSON.stringify({
+				stage: "critic",
+				stage_n: 2,
+				path: criticPath,
+				sha256: crypto.createHash("sha256").update(criticArtifact).digest("hex"),
+			})}\n`,
+		);
+		await Bun.write(
+			path.join(tempDir.path(), ".gjc", `_session-${session.sessionId}`, "state", "ralplan-state.json"),
+			JSON.stringify({
+				run_id: runId,
+				current_phase: "critic",
+				active: true,
+				last_review_verdict: "OKAY",
+				last_review_verdict_lane: "critic",
+				last_review_verdict_stage_n: 2,
+			}),
+		);
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue();
+		await compact("length");
+		const text = JSON.stringify(promptSpy.mock.calls.at(-1));
+		expect(text).toContain("Recover the unindexed Architect receipt");
+		expect(text).toContain(
+			"--stage architect --stage_n 2 --artifact-env GJC_RALPLAN_ARTIFACT --lane-verdict CLEAR --json",
+		);
+		expect(text).toContain(crypto.createHash("sha256").update(architectArtifact).digest("hex"));
+		expect(text).not.toContain("Critic OKAY requires a matching Architect receipt");
+	});
+
 	it("preserves the joined cohort source identity across repeated compaction", async () => {
 		// #4560 forced-compaction matrix: repeated compaction during boundary review
 		// must keep projecting the same frozen source basis and the same next action,

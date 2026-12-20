@@ -20,6 +20,9 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { prompt } from "@gajae-code/utils";
 import indexedReviewRecoveryPrompt from "../prompts/system/ralplan-indexed-review-recovery.md" with { type: "text" };
+import orphanArchitectReviewRecoveryPrompt from "../prompts/system/ralplan-orphan-architect-recovery.md" with {
+	type: "text",
+};
 import orphanReviewRecoveryPrompt from "../prompts/system/ralplan-orphan-review-recovery.md" with { type: "text" };
 import reviewJoinBlockerPrompt from "../prompts/system/ralplan-review-join-blocker.md" with { type: "text" };
 import reviewRecoveryBlockerPrompt from "../prompts/system/ralplan-review-recovery-blocker.md" with { type: "text" };
@@ -337,6 +340,31 @@ interface RalplanProjectionRow {
 	planning_stuck?: unknown;
 }
 
+const REVIEW_LANE_VERDICT_HEADING = {
+	critic: "Verdict",
+	architect: "Architectural Status",
+} as const;
+
+const REVIEW_LANE_VERDICTS = {
+	critic: ["OKAY", "ITERATE", "REJECT"],
+	architect: ["CLEAR", "WATCH", "BLOCK"],
+} as const;
+
+function extractReviewLaneVerdict(
+	markdown: string,
+	lane: keyof typeof REVIEW_LANE_VERDICT_HEADING,
+): string | undefined {
+	const heading = REVIEW_LANE_VERDICT_HEADING[lane];
+	const sections = [...markdown.matchAll(/^## ([^\r\n]+)\r?\n\s*([^\r\n]+)/gm)].filter(
+		match => match[1].trim() === heading,
+	);
+	const token = sections[0]?.[2].trim().match(/^(?:\*\*([A-Z]+)\*\*|`([A-Z]+)`|([A-Z]+))\.?$/);
+	const verdict = token?.[1] ?? token?.[2] ?? token?.[3];
+	const allowed: readonly string[] = REVIEW_LANE_VERDICTS[lane];
+	if (sections.length !== 1 || !verdict || !allowed.includes(verdict)) return undefined;
+	return verdict;
+}
+
 /** Discover the artifact-before-index crash gap before spending another lane pass. */
 async function orphanCriticRecovery(
 	input: RalplanProjectionInput,
@@ -383,12 +411,8 @@ async function orphanCriticRecovery(
 	const artifactPath = await resolveRalplanArtifactPath(runDir, candidates[0], plansRoot);
 	const artifact = artifactPath ? await readArtifactWithDigest(artifactPath) : undefined;
 	if (!artifact || !artifactPath) return blocker;
-	const sections = [...artifact.text.matchAll(/^## ([^\r\n]+)\r?\n\s*([^\r\n]+)/gm)].filter(
-		match => match[1].trim() === "Verdict",
-	);
-	const token = sections[0]?.[2].trim().match(/^(?:\*\*([A-Z]+)\*\*|`([A-Z]+)`|([A-Z]+))\.?$/);
-	const verdict = token?.[1] ?? token?.[2] ?? token?.[3];
-	if (sections.length !== 1 || !verdict || !["OKAY", "ITERATE", "REJECT"].includes(verdict)) return blocker;
+	const verdict = extractReviewLaneVerdict(artifact.text, "critic");
+	if (!verdict) return blocker;
 	const stageN = Number(candidates[0].split("-")[1]);
 	// Older same-pass receipts stay visible, but an indexed newer stage or a newer
 	// persisted verdict means replaying them would rewind routing state; fail closed
@@ -411,6 +435,49 @@ async function orphanCriticRecovery(
 				runId: input.runId,
 				sessionId: input.sessionId,
 				stageN,
+				verdict,
+			})
+			.trim(),
+	};
+}
+
+/**
+ * Discover a durable same-pass Architect artifact whose index append was
+ * interrupted before a Critic OKAY receipt was indexed. Valid artifacts project
+ * exact replay; absent or unverifiable ones stay with the join blocker.
+ */
+async function orphanArchitectRecovery(
+	input: RalplanProjectionInput,
+	runDir: string,
+	plansRoot: string,
+	rows: RalplanProjectionRow[],
+	plannerReceipt: { path: string; sha256: string; stageN: unknown },
+	criticStageN: unknown,
+): Promise<WorkflowRecoveryProjection["nextAction"] | undefined> {
+	const validStageN = (value: unknown): value is number =>
+		typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 999;
+	if (!validStageN(plannerReceipt.stageN) || !validStageN(criticStageN) || criticStageN <= plannerReceipt.stageN) {
+		return undefined;
+	}
+	if (rows.some(row => row.stage === "architect" && row.stage_n === criticStageN)) return undefined;
+	const artifactName = `stage-${String(criticStageN).padStart(2, "0")}-architect.md`;
+	const artifactPath = await resolveRalplanArtifactPath(runDir, artifactName, plansRoot);
+	const artifact = artifactPath ? await readArtifactWithDigest(artifactPath) : undefined;
+	if (!artifact || !artifactPath) return undefined;
+	const verdict = extractReviewLaneVerdict(artifact.text, "architect");
+	if (!verdict) return undefined;
+	return {
+		actionClass: "run-plan-review",
+		detail: prompt
+			.render(orphanArchitectReviewRecoveryPrompt, {
+				plannerPath: plannerReceipt.path,
+				plannerSha256: plannerReceipt.sha256,
+				plannerStageN: plannerReceipt.stageN,
+				artifactPath,
+				sha256: artifact.sha256,
+				runId: input.runId,
+				sessionId: input.sessionId,
+				stageN: criticStageN,
 				verdict,
 			})
 			.trim(),
@@ -518,20 +585,36 @@ async function projectRalplanRunInternal(
 					row.path.trim().length > 0 &&
 					typeof row.sha256 === "string",
 			);
-		nextAction =
-			!currentVerdict || !["OKAY", "ITERATE", "REJECT"].includes(input.lastReviewVerdict ?? "")
-				? {
-						actionClass: "run-plan-review",
-						detail: prompt.render(indexedReviewRecoveryPrompt).trim(),
-					}
-				: input.lastReviewVerdict === "OKAY"
-					? hasArchitectReceipt
-						? { actionClass: "reconcile-intent" }
-						: {
-								actionClass: "awaiting-approval",
-								detail: prompt.render(reviewJoinBlockerPrompt).trim(),
-							}
-					: { actionClass: "revise-plan" };
+		const criticStageN = rows.at(-1)?.stage_n;
+		if (!currentVerdict || !["OKAY", "ITERATE", "REJECT"].includes(input.lastReviewVerdict ?? "")) {
+			nextAction = {
+				actionClass: "run-plan-review",
+				detail: prompt.render(indexedReviewRecoveryPrompt).trim(),
+			};
+		} else if (input.lastReviewVerdict === "OKAY") {
+			if (hasArchitectReceipt) {
+				nextAction = { actionClass: "reconcile-intent" };
+			} else {
+				const architectRecovery = await orphanArchitectRecovery(
+					input,
+					runDir,
+					plansRoot,
+					rows,
+					{
+						path: artifactPath,
+						sha256,
+						stageN: plannerStageN,
+					},
+					criticStageN,
+				);
+				nextAction = architectRecovery ?? {
+					actionClass: "awaiting-approval",
+					detail: prompt.render(reviewJoinBlockerPrompt).trim(),
+				};
+			}
+		} else {
+			nextAction = { actionClass: "revise-plan" };
+		}
 	} else if (latestStage === "planner" || latestStage === "revision") {
 		// The manifest requires planner -> intent before Architect/Critic consensus.
 		// Resuming straight to review here would spend the expensive consensus lanes
