@@ -580,6 +580,52 @@ function redactSourceCredentials(content: string): string {
 /** Scan credential values independently in each projected side before line-bounded rules. */
 const MULTILINE_DIAGNOSTIC_BOUNDARY_PATTERN =
 	/^\s*(?:[A-Za-z_][A-Za-z0-9_.-]*\s*(?::|=(?!=)(?=[ \t]*\S))|(?:at|stack)\s|[A-Za-z_$][\w$]*Error:)/u;
+const MULTILINE_STACK_DIAGNOSTIC_PATTERN = /^\s*(?:at|stack)\s/u;
+
+function lineEndIndex(text: string, lineStart: number): number {
+	const newline = text.indexOf("\n", lineStart);
+	return newline === -1 ? text.length : newline;
+}
+
+function countUnescapedQuotes(text: string, start: number, end: number, quote: string): number {
+	let count = 0;
+	for (let index = start; index < end; index++) {
+		if (text[index] === "\\") {
+			index++;
+			continue;
+		}
+		if (text[index] === quote) count++;
+	}
+	return count;
+}
+
+function hasLaterUnescapedQuote(text: string, start: number, end: number, quote: string): boolean {
+	for (let index = start; index < end; index++) {
+		if (text[index] === "\\") {
+			index++;
+			continue;
+		}
+		if (text[index] === quote) return true;
+	}
+	return false;
+}
+
+function isUnrelatedDiagnosticQuote(text: string, start: number, end: number, quote: string): boolean {
+	if (end <= start) return false;
+	const lineStart = text.lastIndexOf("\n", end - 1) + 1;
+	if (lineStart <= start) return false;
+	if (!MULTILINE_DIAGNOSTIC_BOUNDARY_PATTERN.test(text.slice(lineStart, end))) return false;
+	const lineEnd = lineEndIndex(text, lineStart);
+	const quoteCount = countUnescapedQuotes(text, lineStart, lineEnd, quote);
+	if (MULTILINE_STACK_DIAGNOSTIC_PATTERN.test(text.slice(lineStart, end))) {
+		// A balanced quoted literal on a stack/at line is unrelated diagnostic text;
+		// an unmatched quote closes a credential ending on that line.
+		return quoteCount >= 2 && quoteCount % 2 === 0;
+	}
+	// On field-like lines, earlier quotes may be interior quotes in the credential;
+	// the last unescaped quote on the line is the credential boundary.
+	return hasLaterUnescapedQuote(text, end + 1, lineEnd, quote);
+}
 
 function redactMultilineQuotedCredentials(text: string, rules: CredentialRedactionRules): string {
 	for (const prefix of [rules.assignmentPrefix, rules.camelAssignmentPrefix]) {
@@ -597,12 +643,10 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 					continue;
 				}
 				if (text[end] === quote) {
-					const lineStart = text.lastIndexOf("\n", end - 1) + 1;
-					// A quote on a later diagnostic line is an unrelated literal (`stack "frame"`),
-					// not the closing quote of an unterminated credential.
-					if (lineStart > start && MULTILINE_DIAGNOSTIC_BOUNDARY_PATTERN.test(text.slice(lineStart, end))) {
-						continue;
-					}
+					// A quote on a later diagnostic line can be an unrelated literal (`stack "frame"`),
+					// not the closing quote of an unterminated credential; honor closing quotes on
+					// field-like continuation lines and unmatched stack-line quotes.
+					if (isUnrelatedDiagnosticQuote(text, start, end, quote)) continue;
 					closed = true;
 					break;
 				}
