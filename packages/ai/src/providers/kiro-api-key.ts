@@ -86,7 +86,7 @@ export function kiroApiRegion(options?: { region?: string }): string {
 	);
 }
 
-function kiroOAuthRegion(region?: string): string {
+export function kiroOAuthRegion(region?: string): string {
 	return region ?? $env.KIRO_REGION ?? $env.AWS_REGION ?? $env.AWS_DEFAULT_REGION ?? DEFAULT_REGION;
 }
 
@@ -95,7 +95,7 @@ export function kiroApiBaseUrl(region: string): string {
 	return `https://q.${region}.amazonaws.com/`;
 }
 
-function kiroOAuthBaseUrl(region: string): string {
+export function kiroOAuthBaseUrl(region: string): string {
 	assertAwsRegionLabel(region);
 	return `https://codewhisperer.${region}.amazonaws.com/`;
 }

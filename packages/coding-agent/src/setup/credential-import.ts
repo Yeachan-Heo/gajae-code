@@ -27,6 +27,7 @@ import {
 	exposesCredential,
 	type OAuthCredential,
 } from "@gajae-code/ai/core";
+import { kiroOAuthBaseUrl, kiroOAuthRegion } from "@gajae-code/ai/providers/kiro-api-key";
 import { $credentialEnv, isEnoent } from "@gajae-code/utils";
 import { redactSecret } from "./provider-onboarding";
 
@@ -494,7 +495,7 @@ function parseKiroCliSocialToken(raw: string, source: string): ImportableCredent
 			expires: expiresAt ?? Date.now(),
 			profileArn,
 		},
-		`https://q.${process.env.KIRO_API_REGION ?? process.env.KIRO_REGION ?? process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? "us-east-1"}.amazonaws.com/`,
+		kiroOAuthBaseUrl(kiroOAuthRegion()),
 	);
 	return {
 		provider: "kiro",
