@@ -1,4 +1,4 @@
-import { Container, type KeyId, matchesKey, truncateToWidth } from "@gajae-code/tui";
+import { Container, type KeyId, type MouseEvent, matchesKey, truncateToWidth } from "@gajae-code/tui";
 import type { IrcObservationLedger } from "../irc-observation-ledger";
 import { theme } from "../theme/theme";
 import { getIrcHistorySemanticProjection } from "./irc-history";
@@ -53,6 +53,13 @@ export class SessionHub extends Container {
 	override invalidate() {
 		this.sessions.invalidate();
 		this.#jobs?.invalidate();
+	}
+	override handleMouse(event: MouseEvent): void {
+		if (event.kind !== "click" || this.#tab !== "Sessions" || this.sessions.onRoster) return;
+		const headerRows = 1 + (this.#missing ? 1 : 0) + (this.#help ? 1 : 0);
+		const localY = (event.localY ?? event.y) - headerRows;
+		if (localY < 1) return;
+		this.sessions.handleMouse({ ...event, localY });
 	}
 	handleInput(data: string) {
 		this.#missing = false;
