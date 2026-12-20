@@ -784,21 +784,25 @@ export class UiHelpers {
 					persistedIrcObservationIds.add(parsed.observationId);
 					const record = this.ctx.ircLedger.getRecord(parsed.observationId);
 					if (message.display && isTranscriptOnlyIrcMessage(message)) {
-						if (record) {
+						// Transcript-only rows outlive the bounded runtime ledger. Fall back to
+						// the released lifetime so an evicted ephemeral record is not mistaken
+						// for a cold-resumed row; only a never-observed ID is cold resume.
+						const lifetime = record ?? this.ctx.ircLedger.getReleasedLifetime(parsed.observationId);
+						if (lifetime) {
 							// Transcript-only rows still obey the runtime inline lifetime. The
 							// sidebar keeps expired observations, but rebuilds must not replay
 							// them into the transcript.
 							if (
-								(record.mode === "persistent" || now < record.expiresAt!) &&
-								!this.#renderedIrcInlineComponents.has(record.observationId)
+								(lifetime.mode === "persistent" || now < lifetime.expiresAt!) &&
+								!this.#renderedIrcInlineComponents.has(parsed.observationId)
 							) {
 								this.#renderedIrcInlineComponents.set(
-									record.observationId,
-									this.addRebuiltIrcObservationToChat(record),
+									parsed.observationId,
+									this.addRebuiltIrcObservationToChat(record ?? parsed),
 								);
 							}
 						} else {
-							// Cold-resumed transcript-only rows have no runtime lifetime record.
+							// Cold-resumed transcript-only rows were never observed in this runtime.
 							this.addRebuiltIrcObservationToChat(parsed);
 						}
 						transcriptOnlyIrcObservationIds.add(parsed.observationId);

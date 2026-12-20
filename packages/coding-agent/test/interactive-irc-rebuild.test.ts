@@ -1,6 +1,9 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { EventController } from "@gajae-code/coding-agent/modes/controllers/event-controller";
-import { IrcObservationLedger } from "@gajae-code/coding-agent/modes/irc-observation-ledger";
+import {
+	IRC_OBSERVATION_LEDGER_MAX_RECORDS,
+	IrcObservationLedger,
+} from "@gajae-code/coding-agent/modes/irc-observation-ledger";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import { UiHelpers } from "@gajae-code/coding-agent/modes/utils/ui-helpers";
@@ -239,6 +242,107 @@ describe("IRC rebuild projection", () => {
 
 		expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("archived");
 		expect(helpers.getRenderedIrcInlineComponents().size).toBe(0);
+	});
+
+	it("does not replay an expired transcript-only IRC row whose runtime record was evicted", () => {
+		vi.useFakeTimers({ now: 0 });
+		const { ledger, helpers, chatContainer } = makeContext();
+		const evictedObservationId = "evicted-0";
+		for (let index = 0; index <= IRC_OBSERVATION_LEDGER_MAX_RECORDS; index++) {
+			ledger.observe(
+				{
+					observationId: `evicted-${index}`,
+					kind: "incoming",
+					from: "peer",
+					to: "you",
+					text: `row ${index}`,
+					timestamp: index,
+				},
+				true,
+			);
+		}
+		// The bounded ledger released the oldest record; the durable transcript row
+		// must still be treated as observed-and-expired, not as cold resume.
+		expect(ledger.getRecord(evictedObservationId)).toBeUndefined();
+		expect(ledger.getReleasedLifetime(evictedObservationId)).toMatchObject({ mode: "ephemeral" });
+		vi.advanceTimersByTime(10_000);
+
+		helpers.renderSessionContext({
+			messages: [
+				{
+					role: "custom",
+					customType: "irc:incoming",
+					content: "row 0",
+					display: true,
+					attribution: "agent",
+					timestamp: 0,
+					details: {
+						observationId: evictedObservationId,
+						from: "peer",
+						message: "row 0",
+						excludeFromContext: true,
+					},
+				},
+			],
+		} as unknown as SessionContext);
+
+		expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).not.toContain("[IRC]");
+		expect(helpers.getRenderedIrcInlineComponents().has(evictedObservationId)).toBe(false);
+	});
+
+	it("keeps an evicted persistent transcript-only IRC row across rebuild", () => {
+		vi.useFakeTimers({ now: 0 });
+		const { ledger, helpers, chatContainer } = makeContext();
+		const evictedObservationId = "evicted-persistent";
+		ledger.observe(
+			{
+				observationId: evictedObservationId,
+				kind: "relay",
+				from: "peer",
+				to: "you",
+				text: "relay 0",
+				timestamp: 0,
+			},
+			false,
+		);
+		for (let index = 0; index < IRC_OBSERVATION_LEDGER_MAX_RECORDS; index++) {
+			ledger.observe(
+				{
+					observationId: `filler-${index}`,
+					kind: "incoming",
+					from: "peer",
+					to: "you",
+					text: `filler ${index}`,
+					timestamp: index + 1,
+				},
+				true,
+			);
+		}
+		expect(ledger.getRecord(evictedObservationId)).toBeUndefined();
+		expect(ledger.getReleasedLifetime(evictedObservationId)).toMatchObject({ mode: "persistent" });
+		vi.advanceTimersByTime(10_000);
+
+		helpers.renderSessionContext({
+			messages: [
+				{
+					role: "custom",
+					customType: "irc:incoming",
+					content: "relay 0",
+					display: true,
+					attribution: "agent",
+					timestamp: 0,
+					details: {
+						observationId: evictedObservationId,
+						from: "peer",
+						message: "relay 0",
+						excludeFromContext: true,
+					},
+				},
+			],
+		} as unknown as SessionContext);
+
+		expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("relay 0");
+		expect(helpers.getRenderedIrcInlineComponents().has(evictedObservationId)).toBe(true);
 	});
 
 	it("removes inline components that expire between rendering and reconciliation", () => {
