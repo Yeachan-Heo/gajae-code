@@ -12,9 +12,9 @@ import { SelectorController } from "../src/modes/controllers/selector-controller
 import { SessionObserverRegistry } from "../src/modes/session-observer-registry";
 import { initTheme } from "../src/modes/theme/theme";
 import { deriveLifecycleDeadlines } from "../src/sdk/broker/lifecycle";
+import { PersistentParentBrokerConnection } from "../src/sdk/lifecycle/parent-connection";
 import { createLifecycleAgentSession } from "../src/sdk/lifecycle-session";
 import { readSessionMetadata } from "../src/sdk/session-readonly/metadata";
-import { PersistentParentBrokerConnection } from "../src/sdk/lifecycle/parent-connection";
 import { bindSessionSubsessions, createSubsessionService } from "../src/sdk/subsession-bootstrap";
 import {
 	isSpawnRelationV1,

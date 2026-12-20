@@ -71,7 +71,7 @@ describe("readonly session metadata", () => {
 	});
 
 	it("preserves validated spawn provenance from a valid header longer than the list prefix", async () => {
-		const directoryPath = `/${'x'.repeat(3000)}`;
+		const directoryPath = `/${"x".repeat(3000)}`;
 		const provenance = {
 			version: 1 as const,
 			relationId: "oversized-relation",
