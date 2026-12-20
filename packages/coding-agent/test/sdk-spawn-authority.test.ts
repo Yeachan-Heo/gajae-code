@@ -3116,7 +3116,9 @@ describe("Broker spawn flow driver", () => {
 		try {
 			const recovered = new SpawnAuthorityStore(agentDir, brokerKey);
 			await recovered.open();
-			expect(recovered.claim("worktree-other-owner")?.state).toBe("closed");
+			// A foreign worktree cannot prove the claim's prepared backup was restored, so recovery
+			// leaves the worktree untouched and retains the prepared claim fail-closed.
+			expect(recovered.claim("worktree-other-owner")?.state).toBe("prepared");
 			expect(await fs.stat(worktreePath)).toBeTruthy();
 			const branch = Bun.spawnSync(["git", "show-ref", "--verify", "--quiet", `refs/heads/${branchName}`], {
 				cwd: repoRoot,
