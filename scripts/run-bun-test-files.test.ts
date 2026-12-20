@@ -299,8 +299,9 @@ describe("fresh-process test harness contracts", () => {
 		expect(results.every(result => (result.spawnMs ?? -1) >= 0)).toBe(true);
 	});
 
-	test("a real timed-out child has its process group terminated", async () => {
-		if (process.platform !== "linux") return;
+	// These fixtures read the child's start time from /proc/<pid>/stat to detect PID reuse.
+	const procfsTest = test.skipIf(process.platform !== "linux");
+	procfsTest("a real timed-out child has its process group terminated", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "run-bun-test-timeout-"));
 		tempDirs.push(root);
 		await fs.mkdir(path.join(root, "scripts"), { recursive: true });
@@ -332,8 +333,7 @@ describe("fresh-process test harness contracts", () => {
 		if (observed?.startTime === startTime) expect(await processIdentityIsExecuting(observed)).toBe(false);
 	}, 20_000);
 
-	test("a normally exited test file cannot leave an active descendant", async () => {
-		if (process.platform !== "linux") return;
+	procfsTest("a normally exited test file cannot leave an active descendant", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "run-bun-test-clean-exit-"));
 		tempDirs.push(root);
 		await fs.mkdir(path.join(root, "scripts"), { recursive: true });
@@ -363,8 +363,7 @@ describe("fresh-process test harness contracts", () => {
 		if (observed?.startTime === startTime) expect(await processIdentityIsExecuting(observed)).toBe(false);
 	});
 
-	test("SIGTERM cleans up the active test process group before the harness exits", async () => {
-		if (process.platform !== "linux") return;
+	procfsTest("SIGTERM cleans up the active test process group before the harness exits", async () => {
 		const root = await fs.mkdtemp(path.join(import.meta.dir, ".run-bun-test-signal-"));
 		tempDirs.push(root);
 		await fs.mkdir(path.join(root, "scripts"), { recursive: true });
