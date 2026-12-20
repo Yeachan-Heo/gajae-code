@@ -15,6 +15,7 @@ import {
 	type MessageAttribution,
 	type Model,
 	type ProviderSessionState,
+	type SimpleStreamOptions,
 	type Usage,
 } from "@gajae-code/ai";
 import { assertEndpointConfiguration, type EndpointConfiguration, logger, prompt } from "@gajae-code/utils";
@@ -903,7 +904,13 @@ export interface SummaryOptions {
 		retained: AgentMessage[],
 		signal: AbortSignal | undefined,
 		model: Model,
-	) => Promise<Context>;
+	) => Promise<CompactionProviderContext>;
+	/**
+	 * Session outbound payload policy. Applied to the fully serialized Codex
+	 * compaction request before POST so configured redaction/replacement reaches
+	 * the live prompt and tools this path adds, not only ordinary turns.
+	 */
+	onPayload?: SimpleStreamOptions["onPayload"];
 	/**
 	 * Whether an agent message was authored by the user. Remote Codex compaction
 	 * filters with this before serialization when building retained history.
@@ -939,6 +946,20 @@ export interface SummaryOptions {
 	preferWebsockets?: boolean;
 	/** Session-owned health sink for remote-compaction fallback transition logging. */
 	remoteCompactionFallbackHealth?: RemoteCompactionFallbackHealthHooks;
+}
+
+/**
+ * The provider context a live turn would send, plus the retained user turns
+ * after the live context transform. Retained history is persisted from these
+ * transformed messages so a later replay cannot restore content a context
+ * handler rewrote or redacted.
+ */
+export interface CompactionProviderContext {
+	context: Context;
+	/** Provider messages for retained user-authored turns, after the live context transform. */
+	retainedUserMessages?: Message[];
+	/** Session entry ids parallel to `retainedUserMessages`; omitted when provenance is unknown. */
+	retainedUserEntryIds?: Array<string | undefined>;
 }
 
 /**
@@ -2082,6 +2103,7 @@ export async function compact(
 		providerSessionState: options?.providerSessionState,
 		preferWebsockets: options?.preferWebsockets,
 		remoteCompactionFallbackHealth: options?.remoteCompactionFallbackHealth,
+		onPayload: options?.onPayload,
 	};
 
 	let preserveData = withOpenAiRemoteCompactionPreserveData(previousPreserveData, undefined);
@@ -2101,6 +2123,7 @@ export async function compact(
 			retainedUserMessages && retainedUserMessages.length === authoredMessages.length
 				? authoredMessages.map(message => preparation.messageEntryIds?.get(message))
 				: undefined;
+		const authoredEntryIds = authoredMessages.map(message => preparation.messageEntryIds?.get(message));
 		const previousReplacementHistoryEntryIds =
 			previousRemoteCompaction?.provider === model.provider
 				? previousRemoteCompaction.retainedUserEntryIds
@@ -2116,6 +2139,7 @@ export async function compact(
 			...(previousReplacementHistoryEntryIds
 				? { previousReplacementHistoryEntryIds: previousReplacementHistoryEntryIds }
 				: {}),
+			...(summaryOptions.onPayload ? { onPayload: summaryOptions.onPayload } : {}),
 		};
 		try {
 			let remote: OpenAiRemoteCompactionResponse | undefined;
@@ -2140,17 +2164,33 @@ export async function compact(
 							)
 						: undefined;
 				const liveMessages = previousSummaryMessage ? [previousSummaryMessage, ...remoteMessages] : remoteMessages;
-				const providerContext = summaryOptions.buildProviderContext
+				const builtProviderContext = summaryOptions.buildProviderContext
 					? await summaryOptions.buildProviderContext(liveMessages, [], signal, model)
-					: {
-							systemPrompt: summaryOptions.remoteSystemPrompt ?? [remoteInstructions],
-							messages: convertMessages(liveMessages),
-							tools: summaryOptions.tools as Context["tools"],
-						};
-				if (providerContext.messages.length > 0 || (previousReplacementHistory?.length ?? 0) > 0) {
+					: ({
+							context: {
+								systemPrompt: summaryOptions.remoteSystemPrompt ?? [remoteInstructions],
+								messages: convertMessages(liveMessages),
+								tools: summaryOptions.tools as Context["tools"],
+							} satisfies Context,
+						} satisfies CompactionProviderContext);
+				// Retained users come from the transformed context, never the raw messages, so a
+				// context handler that rewrote or redacted a kept turn is what replay persists.
+				const transformedRetainedUsers = builtProviderContext.retainedUserMessages;
+				const transformedRetainedEntryIds =
+					builtProviderContext.retainedUserEntryIds ??
+					(transformedRetainedUsers && transformedRetainedUsers.length === authoredMessages.length
+						? authoredEntryIds
+						: undefined);
+				if (builtProviderContext.context.messages.length > 0 || (previousReplacementHistory?.length ?? 0) > 0) {
 					remote = await requestOpenAiRemoteCompaction(model, apiKey, [], remoteInstructions, signal, {
 						...requestOptions,
-						providerContext,
+						providerContext: builtProviderContext.context,
+						...(transformedRetainedUsers
+							? {
+									retainedUserMessages: transformedRetainedUsers,
+									retainedUserTurnIds: transformedRetainedEntryIds,
+								}
+							: {}),
 					});
 				}
 			} else {

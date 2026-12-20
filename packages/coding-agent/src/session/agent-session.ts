@@ -70,6 +70,7 @@ import {
 	AUTO_HANDOFF_THRESHOLD_FOCUS,
 	CompactionCancelledError,
 	type CompactionPreparation,
+	type CompactionProviderContext,
 	type CompactionResult,
 	type CompactionSettings,
 	calculateContextTokens,
@@ -32102,6 +32103,7 @@ export class AgentSession {
 		preferWebsockets: boolean | undefined;
 		remoteCompactionFallbackHealth: RemoteCompactionFallbackHealthHooks;
 		maintenanceCall: boolean;
+		onPayload: SimpleStreamOptions["onPayload"] | undefined;
 	} {
 		const providerSessionId = this.agent.providerSessionId ?? this.agent.sessionId;
 		return {
@@ -32111,6 +32113,7 @@ export class AgentSession {
 			preferWebsockets: this.agent.preferWebsockets,
 			remoteCompactionFallbackHealth: this.#remoteCompactionFallbackHealth,
 			maintenanceCall: true,
+			onPayload: this.#onPayload,
 		};
 	}
 
@@ -32132,14 +32135,20 @@ export class AgentSession {
 		retained: AgentMessage[],
 		signal: AbortSignal | undefined,
 		model: Model,
-	): Promise<Context> {
+	): Promise<CompactionProviderContext> {
 		const messages = retained.length > 0 ? [...summarized, ...retained] : summarized;
 		const transformedMessages = await this.#transformContext(messages, signal);
 		const converted = await this.#convertToLlm(transformedMessages);
+		// Retained Codex history is serialized from these transformed messages, so a context
+		// handler that rewrote or redacted a kept user turn is what later replay restores.
+		const retainedUserMessages = await this.#convertToLlm(transformedMessages.filter(isUserAuthoredQueuedMessage));
 		return {
-			systemPrompt: [...this.agent.state.systemPrompt],
-			messages: normalizeMessagesForProvider(converted, model),
-			tools: normalizeTools(this.agent.state.tools, this.agent.intentTracing),
+			context: {
+				systemPrompt: [...this.agent.state.systemPrompt],
+				messages: normalizeMessagesForProvider(converted, model),
+				tools: normalizeTools(this.agent.state.tools, this.agent.intentTracing),
+			},
+			retainedUserMessages,
 		};
 	}
 

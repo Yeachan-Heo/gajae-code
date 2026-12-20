@@ -320,6 +320,80 @@ describe("buildSessionContext", () => {
 			expect((ctx.messages[4] as { content: string }).content).toBe("after compact");
 		});
 
+		it("suppresses a legacy retained agent-attributed custom message in the kept tail", () => {
+			const remoteCompaction: CompactionEntry = {
+				...compaction("3", "2a", "Remote summary", "2"),
+				preserveData: {
+					openaiRemoteCompaction: {
+						provider: "openai-codex",
+						replacementHistory: [
+							{ type: "message", role: "user", content: [{ type: "input_text", text: "hook note" }] },
+							{ type: "compaction", encrypted_content: "enc_123" },
+						],
+						compactionItem: { type: "compaction", encrypted_content: "enc_123" },
+					},
+				},
+			};
+			const entries: SessionEntry[] = [
+				msg("1", null, "user", "hello"),
+				msg("2", "1", "assistant", "response"),
+				{
+					type: "custom_message",
+					id: "2a",
+					parentId: "2",
+					timestamp: "2025-01-01T00:00:00Z",
+					customType: "hook-note",
+					content: "hook note",
+					display: false,
+					attribution: "agent",
+				},
+				remoteCompaction,
+				msg("4", "3", "user", "after compact"),
+			];
+			const ctx = buildSessionContext(entries);
+
+			expect(ctx.messages.map(message => message.role)).toEqual(["compactionSummary", "assistant", "user"]);
+			expect((ctx.messages[1] as { content: Array<{ text: string }> }).content[0].text).toBe("response");
+			expect((ctx.messages[2] as { content: string }).content).toBe("after compact");
+		});
+
+		it("suppresses an unmatched legacy custom message carried beside identified retained turns", () => {
+			const remoteCompaction: CompactionEntry = {
+				...compaction("4", "3", "Remote summary", "1"),
+				preserveData: {
+					openaiRemoteCompaction: {
+						provider: "openai-codex",
+						replacementHistory: [
+							{ type: "message", role: "user", content: [{ type: "input_text", text: "hook note" }] },
+							{ type: "message", role: "user", content: [{ type: "input_text", text: "keep" }] },
+							{ type: "compaction", encrypted_content: "enc_123" },
+						],
+						retainedUserEntryIds: [null, "1", null],
+						compactionItem: { type: "compaction", encrypted_content: "enc_123" },
+					},
+				},
+			};
+			const entries: SessionEntry[] = [
+				msg("1", null, "user", "keep"),
+				msg("2", "1", "assistant", "response"),
+				{
+					type: "custom_message",
+					id: "3",
+					parentId: "2",
+					timestamp: "2025-01-01T00:00:00Z",
+					customType: "hook-note",
+					content: "hook note",
+					display: false,
+					attribution: "agent",
+				},
+				remoteCompaction,
+			];
+			const ctx = buildSessionContext(entries);
+
+			expect(ctx.messages.map(message => message.role)).toEqual(["compactionSummary", "assistant"]);
+			expect((ctx.messages[1] as { content: Array<{ text: string }> }).content[0].text).toBe("response");
+		});
+
 		it("multiple compactions uses latest", () => {
 			const entries: SessionEntry[] = [
 				msg("1", null, "user", "a"),

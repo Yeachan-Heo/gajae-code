@@ -25,7 +25,7 @@ import { moveCodexInstructionsToInput } from "@gajae-code/ai/providers/openai-co
 import { buildTransformedCodexRequestBody } from "@gajae-code/ai/providers/openai-codex-responses";
 import { parseTextSignature } from "@gajae-code/ai/providers/openai-responses-shared";
 import { transformMessages } from "@gajae-code/ai/providers/transform-messages";
-import type { AssistantMessage, Context, Message, Model } from "@gajae-code/ai/types";
+import type { AssistantMessage, Context, Message, Model, SimpleStreamOptions } from "@gajae-code/ai/types";
 import {
 	getOpenAIResponsesHistoryItems,
 	getOpenAIResponsesHistoryPayload,
@@ -542,6 +542,8 @@ export interface OpenAiRemoteCompactionOptions {
 	previousReplacementHistory?: Array<Record<string, unknown>>;
 	/** Session turn id parallel to previousReplacementHistory. */
 	previousReplacementHistoryEntryIds?: Array<string | null>;
+	/** Session outbound payload policy applied to the serialized compaction request. */
+	onPayload?: SimpleStreamOptions["onPayload"];
 }
 
 export async function requestOpenAiRemoteCompaction(
@@ -760,7 +762,7 @@ async function requestCodexInlineCompactionWithContext(
 		stream: true,
 		store: false,
 	};
-	return streamCodexInlineCompaction(model, endpoint, headers, body, signal, retainedCandidates);
+	return streamCodexInlineCompaction(model, endpoint, headers, body, signal, retainedCandidates, options.onPayload);
 }
 
 /**
@@ -782,7 +784,32 @@ async function requestCodexInlineCompaction(
 		stream: true,
 		store: false,
 	};
-	return streamCodexInlineCompaction(model, endpoint, headers, body, signal, retainedCandidates);
+	return streamCodexInlineCompaction(model, endpoint, headers, body, signal, retainedCandidates, options?.onPayload);
+}
+
+/**
+ * A replacement payload must still be a usable inline compaction request. Rejecting an
+ * invalid rewrite fails into the local summary instead of POSTing the unfiltered body.
+ */
+function validateCodexCompactionRequestBody(payload: unknown): Record<string, unknown> {
+	if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+		throw new Error("Codex compaction payload replacement must be an object");
+	}
+	const body = payload as Record<string, unknown>;
+	if (typeof body.model !== "string" || body.model.length === 0) {
+		throw new Error("Codex compaction payload replacement is missing model");
+	}
+	if (body.stream !== true || body.store !== false) {
+		throw new Error("Codex compaction payload replacement changed the streaming request envelope");
+	}
+	if (!Array.isArray(body.input)) {
+		throw new Error("Codex compaction payload replacement is missing input");
+	}
+	const trigger = body.input.at(-1) as Record<string, unknown> | undefined;
+	if (!trigger || typeof trigger !== "object" || trigger.type !== "compaction_trigger") {
+		throw new Error("Codex compaction payload replacement is missing the compaction trigger");
+	}
+	return body;
 }
 
 async function streamCodexInlineCompaction(
@@ -792,6 +819,7 @@ async function streamCodexInlineCompaction(
 	body: Record<string, unknown>,
 	signal: AbortSignal | undefined,
 	retainedCandidates: CodexRetainedCandidate[],
+	onPayload?: SimpleStreamOptions["onPayload"],
 ): Promise<OpenAiRemoteCompactionResponse> {
 	// The stream is bounded by the same first-event and idle windows as the Codex transport, so a
 	// stalled body fails into the local-summary fallback instead of holding compaction open.
@@ -800,10 +828,12 @@ async function streamCodexInlineCompaction(
 		? AbortSignal.any([signal, requestAbortController.signal])
 		: requestAbortController.signal;
 	const idleTimeoutMs = getOpenAIStreamIdleTimeoutMs(model.provider, model.id);
+	const replacedBody = onPayload ? await onPayload(body, model, undefined, signal) : undefined;
+	const outboundBody = validateCodexCompactionRequestBody(replacedBody ?? body);
 	const response = await fetch(endpoint, {
 		method: "POST",
 		headers: { ...headers, accept: "text/event-stream" },
-		body: JSON.stringify(body),
+		body: JSON.stringify(outboundBody),
 		signal: requestSignal,
 	});
 	if (!response.ok) {

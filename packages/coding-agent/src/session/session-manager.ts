@@ -3812,30 +3812,66 @@ function projectSessionContext(
 			};
 		})();
 		const remoteReplacementHistory = providerPayload?.items;
+		// Find compaction index in path
+		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
 
 		const remoteCoversKeptMessages =
 			Boolean(remoteReplacementHistory) && providerPayload?.provider !== "openai-codex";
-		const remoteRetainedUserEntryIds = (() => {
+		// Every kept entry that reaches the provider as a user turn, regardless of attribution:
+		// legacy Codex retention could keep an agent-attributed custom message, and replaying it
+		// beside the projected local entry duplicates the same input.
+		const isWireUserEntry = (entry: SessionEntry): boolean => {
+			if (entry.type === "message") return entry.message.role === "user";
+			return entry.type === "custom_message";
+		};
+		const codexRetained = (() => {
 			if (providerPayload?.provider !== "openai-codex" || !remoteReplacementHistory) return undefined;
 			const candidate = compaction.preserveData?.openaiRemoteCompaction;
-			if (!candidate || typeof candidate !== "object") return undefined;
-			const raw = (candidate as { retainedUserEntryIds?: unknown }).retainedUserEntryIds;
-			if (!Array.isArray(raw) || raw.length !== remoteReplacementHistory.length) return undefined;
+			const raw =
+				candidate && typeof candidate === "object"
+					? (candidate as { retainedUserEntryIds?: unknown }).retainedUserEntryIds
+					: undefined;
+			const rawEntryIds = Array.isArray(raw) && raw.length === remoteReplacementHistory.length ? raw : undefined;
 			const entryIds = new Set<string>();
-			for (const entryId of raw) {
+			let retainedUserCount = 0;
+			let unmatchedUserCount = 0;
+			for (let index = 0; index < remoteReplacementHistory.length; index++) {
+				const item = remoteReplacementHistory[index];
+				if (!item || typeof item !== "object") continue;
+				const record = item as Record<string, unknown>;
+				if ((record.type !== undefined && record.type !== "message") || record.role !== "user") continue;
+				retainedUserCount++;
+				const entryId = rawEntryIds?.[index];
 				if (typeof entryId === "string") entryIds.add(entryId);
+				else unmatchedUserCount++;
 			}
-			return entryIds.size > 0 ? entryIds : undefined;
+			return { entryIds, retainedUserCount, unmatchedUserCount };
 		})();
-		const isUserAuthoredEntry = (entry: SessionEntry): boolean => {
-			if (entry.type === "message") {
-				return entry.message.role === "user" && entry.message.attribution !== "agent";
+		const suppressedKeptEntryIds = new Set<string>();
+		if (codexRetained) {
+			const keptWireUserEntries: SessionEntry[] = [];
+			let collectingKept = false;
+			for (let i = 0; i < compactionIdx; i++) {
+				const entry = path[i];
+				if (entry.id === compaction.firstKeptEntryId) collectingKept = true;
+				if (collectingKept && isWireUserEntry(entry)) keptWireUserEntries.push(entry);
 			}
-			if (entry.type === "custom_message") {
-				return entry.attribution === "user";
+			for (const entry of keptWireUserEntries) {
+				if (codexRetained.entryIds.has(entry.id)) suppressedKeptEntryIds.add(entry.id);
 			}
-			return false;
-		};
+			if (codexRetained.unmatchedUserCount > 0) {
+				// Id-less legacy items are the oldest of the retained window, so suppress the oldest
+				// still-unmatched kept wire-user entries in that window and keep distinct turns.
+				const windowStart = Math.max(0, keptWireUserEntries.length - codexRetained.retainedUserCount);
+				let remaining = codexRetained.unmatchedUserCount;
+				for (let index = windowStart; index < keptWireUserEntries.length && remaining > 0; index++) {
+					const entry = keptWireUserEntries[index];
+					if (codexRetained.entryIds.has(entry.id)) continue;
+					suppressedKeptEntryIds.add(entry.id);
+					remaining--;
+				}
+			}
+		}
 
 		// Emit summary first
 		messages.push(
@@ -3849,33 +3885,10 @@ function projectSessionContext(
 		);
 
 		// Find compaction index in path
-		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
 		const audit = compactedAudit(path, compactionIdx);
 		let retainedAudit = false;
 
 		if (!remoteCoversKeptMessages) {
-			let positionalRetainedUserCount = 0;
-			if (providerPayload?.provider === "openai-codex" && remoteReplacementHistory && !remoteRetainedUserEntryIds) {
-				for (const item of remoteReplacementHistory) {
-					if (!item || typeof item !== "object") continue;
-					const record = item as Record<string, unknown>;
-					if ((record.type === undefined || record.type === "message") && record.role === "user") {
-						positionalRetainedUserCount++;
-					}
-				}
-			}
-			let keptUserTurnCount = 0;
-			if (positionalRetainedUserCount > 0) {
-				let countingKept = false;
-				for (let i = 0; i < compactionIdx; i++) {
-					const entry = path[i];
-					if (entry.id === compaction.firstKeptEntryId) countingKept = true;
-					if (countingKept && isUserAuthoredEntry(entry)) keptUserTurnCount++;
-				}
-			}
-			const positionalSkipFrom = keptUserTurnCount - Math.min(positionalRetainedUserCount, keptUserTurnCount);
-			let seenKeptUserTurns = 0;
-
 			// Emit kept messages (before compaction, starting from firstKeptEntryId)
 			let foundFirstKept = false;
 			for (let i = 0; i < compactionIdx; i++) {
@@ -3884,14 +3897,7 @@ function projectSessionContext(
 					foundFirstKept = true;
 				}
 				if (foundFirstKept) {
-					if (providerPayload?.provider === "openai-codex" && isUserAuthoredEntry(entry)) {
-						if (remoteRetainedUserEntryIds) {
-							if (remoteRetainedUserEntryIds.has(entry.id)) continue;
-						} else if (positionalRetainedUserCount > 0) {
-							seenKeptUserTurns++;
-							if (seenKeptUserTurns > positionalSkipFrom) continue;
-						}
-					}
+					if (codexRetained && isWireUserEntry(entry) && suppressedKeptEntryIds.has(entry.id)) continue;
 					if (entry.id === audit?.entryId && entry.type === "custom_message") retainedAudit = true;
 					appendMessage(entry, true);
 				}
