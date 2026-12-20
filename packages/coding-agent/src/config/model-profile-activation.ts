@@ -687,12 +687,9 @@ function materializationRoleBases(
 		const activatedDefaultChain =
 			options.session.getProfileInstalledOverrideState?.().configuredDefaultChain ?? defaultChain.entries;
 		const profile = options.session.modelRegistry?.getModelProfile?.(activeProfile);
-		const liveDefault = materializeConfiguredDefaultChain(options.session);
-		if (
-			liveDefault !== undefined &&
-			liveModelMatchesDurableDefaultSelection(options.session, activatedDefaultChain)
-		) {
-			modelRoles.default = liveDefault;
+		const activatedDefault = resolveActivatedDefaultSelector(options.session, activatedDefaultChain);
+		if (activatedDefault !== undefined) {
+			modelRoles.default = activatedDefault;
 			concretizeModelRoles.add("default");
 		} else if (modelRoles.default === undefined) {
 			const configuredDefault = resolveMaterializedDefaultSelector(
@@ -721,26 +718,32 @@ function materializeConfiguredDefaultChain(
 }
 
 /**
- * Verify the live model represents the active default rather than a temporary
- * selection outside the profile's default chain. A model that advanced along
- * the activated fallback chain is a concrete active default even when the
- * session resume default still points at the chain head. Older session doubles
- * without the getter keep the live fallback.
+ * Resolve the durable default selector for role-only materialization. A model
+ * that advanced along the activated fallback chain is a concrete active
+ * default even when the session resume default still points at the chain head.
+ * Preserve the activated chain's explicit selector, including its thinking
+ * suffix, rather than formatting a temporary session thinking level into the
+ * durable default. Older session doubles without the getter keep the live
+ * fallback.
  */
-function liveModelMatchesDurableDefaultSelection(
-	session: Pick<ModelProfileActivationSession, "model" | "getSessionDefaultModelSelector">,
+function resolveActivatedDefaultSelector(
+	session: Pick<ModelProfileActivationSession, "model" | "thinkingLevel" | "getSessionDefaultModelSelector">,
 	activatedDefaultChain: readonly string[],
-): boolean {
-	if (!session.getSessionDefaultModelSelector) return true;
-	if (!session.model) return false;
+): ModelSelectorValue | undefined {
+	if (!session.model) return undefined;
 	const liveModel = session.model;
 	const matchesLiveModel = (selector: string): boolean => {
 		const parsed = parseModelString(selector);
 		return parsed?.provider === liveModel.provider && parsed.id === liveModel.id;
 	};
+	const chainMatch = activatedDefaultChain.find(matchesLiveModel);
+	if (chainMatch !== undefined) return chainMatch;
+	if (!session.getSessionDefaultModelSelector) {
+		return formatModelSelectorValue(`${liveModel.provider}/${liveModel.id}`, session.thinkingLevel);
+	}
 	const sessionDefault = session.getSessionDefaultModelSelector();
-	if (sessionDefault !== undefined && matchesLiveModel(sessionDefault)) return true;
-	return activatedDefaultChain.some(matchesLiveModel);
+	if (sessionDefault !== undefined && matchesLiveModel(sessionDefault)) return sessionDefault;
+	return undefined;
 }
 
 function concretizeMaterializedAssignmentValues(

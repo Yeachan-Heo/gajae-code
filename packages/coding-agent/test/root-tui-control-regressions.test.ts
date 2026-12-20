@@ -114,6 +114,7 @@ async function fixture(options?: {
 	projectSettings?: Record<string, unknown>;
 	globalModelRoles?: Record<string, unknown>;
 	globalAgentModelOverrides?: Record<string, unknown>;
+	profileDefault?: readonly string[];
 	profileExecutor?: string | readonly string[];
 	streamFn?: AgentOptions["streamFn"];
 }): Promise<Fixture> {
@@ -141,7 +142,10 @@ async function fixture(options?: {
 			...(options?.durableDefaultProfile ? { modelProfile: { default: options.durableDefaultProfile } } : {}),
 		}),
 	);
-	await Bun.write(path.join(agentDir, "models.yml"), modelsConfig(defaultChain, options?.profileExecutor));
+	await Bun.write(
+		path.join(agentDir, "models.yml"),
+		modelsConfig(options?.profileDefault ?? defaultChain, options?.profileExecutor),
+	);
 	const settings = await Settings.loadForScope({ cwd, agentDir });
 	settingsStores.push(settings);
 	const auth = await AuthStorage.create(path.join(root, "auth.db"));
@@ -1034,6 +1038,28 @@ describe("#7824 model selection after a session-scoped preset in a root TUI sess
 		).toBe(true);
 		expect(f.session.getActiveModelProfile()).toBeUndefined();
 		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${selectedSelector}:high` });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: selectedSelector });
+	});
+
+	it("keeps an explicit profile thinking selector when a role assignment follows a temporary thinking-level change", async () => {
+		const f = await fixture({ profileDefault: [`${selectedSelector}:off`, `${fallbackSelector}:low`] });
+		await activatePreset(f);
+		expect(f.session.model).toMatchObject({ provider, id: "selected" });
+		expect(f.session.thinkingLevel).toBe(ThinkingLevel.Off);
+
+		f.session.setThinkingLevel(ThinkingLevel.High);
+		expect(f.session.thinkingLevel).toBe(ThinkingLevel.High);
+
+		expect(
+			await materializeActiveModelProfileAssignments({
+				session: f.session,
+				settings: f.settings,
+				assignments: new Map([["executor" as const, selectedSelector]]),
+			}),
+		).toBe(true);
+		expect(f.settings.getGlobal("modelRoles")).toEqual({
+			default: `${selectedSelector}:off`,
+		});
 		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: selectedSelector });
 	});
 
