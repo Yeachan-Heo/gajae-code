@@ -255,7 +255,7 @@ describe("buildSessionContext", () => {
 			expect((ctx.messages[3] as { content: string }).content).toBe("after compact");
 		});
 
-		it("replays only kept assistant/tool tail when base-era codex replacement history holds the newest user turn", () => {
+		it("replays only kept assistant/tool tail when legacy codex replacement history holds the kept user turn", () => {
 			const remoteCompaction: CompactionEntry = {
 				...compaction("3", "2", "Remote summary", "1"),
 				preserveData: {
@@ -320,7 +320,7 @@ describe("buildSessionContext", () => {
 			expect((ctx.messages[4] as { content: string }).content).toBe("after compact");
 		});
 
-		it("suppresses a legacy retained agent-attributed custom message in the kept tail", () => {
+		it("suppresses a legacy retained agent-attributed custom message matched by content in the kept tail", () => {
 			const remoteCompaction: CompactionEntry = {
 				...compaction("3", "2a", "Remote summary", "2"),
 				preserveData: {
@@ -357,14 +357,18 @@ describe("buildSessionContext", () => {
 			expect((ctx.messages[2] as { content: string }).content).toBe("after compact");
 		});
 
-		it("suppresses an unmatched legacy custom message carried beside identified retained turns", () => {
+		it("keeps an unrelated kept custom message beside an identified retained turn", () => {
 			const remoteCompaction: CompactionEntry = {
 				...compaction("4", "3", "Remote summary", "1"),
 				preserveData: {
 					openaiRemoteCompaction: {
 						provider: "openai-codex",
 						replacementHistory: [
-							{ type: "message", role: "user", content: [{ type: "input_text", text: "hook note" }] },
+							{
+								type: "message",
+								role: "user",
+								content: [{ type: "input_text", text: "old historical request" }],
+							},
 							{ type: "message", role: "user", content: [{ type: "input_text", text: "keep" }] },
 							{ type: "compaction", encrypted_content: "enc_123" },
 						],
@@ -390,8 +394,9 @@ describe("buildSessionContext", () => {
 			];
 			const ctx = buildSessionContext(entries);
 
-			expect(ctx.messages.map(message => message.role)).toEqual(["compactionSummary", "assistant"]);
+			expect(ctx.messages.map(message => message.role)).toEqual(["compactionSummary", "assistant", "custom"]);
 			expect((ctx.messages[1] as { content: Array<{ text: string }> }).content[0].text).toBe("response");
+			expect((ctx.messages[2] as { content: string }).content).toBe("hook note");
 		});
 
 		it("multiple compactions uses latest", () => {

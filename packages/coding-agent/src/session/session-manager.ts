@@ -3824,6 +3824,31 @@ function projectSessionContext(
 			if (entry.type === "message") return entry.message.role === "user";
 			return entry.type === "custom_message";
 		};
+		const userContentSignature = (content: unknown): string | undefined => {
+			if (typeof content === "string") {
+				return JSON.stringify([{ type: "input_text", text: content }]);
+			}
+			if (!Array.isArray(content)) return undefined;
+			const normalized: Array<Record<string, unknown>> = [];
+			for (const block of content) {
+				if (!block || typeof block !== "object") return undefined;
+				const record = block as Record<string, unknown>;
+				if ((record.type === "text" || record.type === "input_text") && typeof record.text === "string") {
+					normalized.push({ type: "input_text", text: record.text });
+				} else if (
+					record.type === "image" &&
+					typeof record.mimeType === "string" &&
+					typeof record.data === "string"
+				) {
+					normalized.push({ type: "input_image", image_url: `data:${record.mimeType};base64,${record.data}` });
+				} else if (record.type === "input_image" && typeof record.image_url === "string") {
+					normalized.push({ type: "input_image", image_url: record.image_url });
+				} else {
+					return undefined;
+				}
+			}
+			return normalized.length > 0 ? JSON.stringify(normalized) : undefined;
+		};
 		const codexRetained = (() => {
 			if (providerPayload?.provider !== "openai-codex" || !remoteReplacementHistory) return undefined;
 			const candidate = compaction.preserveData?.openaiRemoteCompaction;
@@ -3833,19 +3858,23 @@ function projectSessionContext(
 					: undefined;
 			const rawEntryIds = Array.isArray(raw) && raw.length === remoteReplacementHistory.length ? raw : undefined;
 			const entryIds = new Set<string>();
-			let retainedUserCount = 0;
-			let unmatchedUserCount = 0;
+			const unmatchedContentCounts = new Map<string, number>();
 			for (let index = 0; index < remoteReplacementHistory.length; index++) {
 				const item = remoteReplacementHistory[index];
 				if (!item || typeof item !== "object") continue;
 				const record = item as Record<string, unknown>;
 				if ((record.type !== undefined && record.type !== "message") || record.role !== "user") continue;
-				retainedUserCount++;
 				const entryId = rawEntryIds?.[index];
-				if (typeof entryId === "string") entryIds.add(entryId);
-				else unmatchedUserCount++;
+				if (typeof entryId === "string") {
+					entryIds.add(entryId);
+					continue;
+				}
+				// Legacy ID-less items have no turn identity; only an exact content correspondence
+				// establishes that a kept entry is already present in replacement history.
+				const signature = userContentSignature(record.content);
+				if (signature) unmatchedContentCounts.set(signature, (unmatchedContentCounts.get(signature) ?? 0) + 1);
 			}
-			return { entryIds, retainedUserCount, unmatchedUserCount };
+			return { entryIds, unmatchedContentCounts };
 		})();
 		const suppressedKeptEntryIds = new Set<string>();
 		if (codexRetained) {
@@ -3857,18 +3886,16 @@ function projectSessionContext(
 				if (collectingKept && isWireUserEntry(entry)) keptWireUserEntries.push(entry);
 			}
 			for (const entry of keptWireUserEntries) {
-				if (codexRetained.entryIds.has(entry.id)) suppressedKeptEntryIds.add(entry.id);
-			}
-			if (codexRetained.unmatchedUserCount > 0) {
-				// Id-less legacy items are the oldest of the retained window, so suppress the oldest
-				// still-unmatched kept wire-user entries in that window and keep distinct turns.
-				const windowStart = Math.max(0, keptWireUserEntries.length - codexRetained.retainedUserCount);
-				let remaining = codexRetained.unmatchedUserCount;
-				for (let index = windowStart; index < keptWireUserEntries.length && remaining > 0; index++) {
-					const entry = keptWireUserEntries[index];
-					if (codexRetained.entryIds.has(entry.id)) continue;
+				if (codexRetained.entryIds.has(entry.id)) {
 					suppressedKeptEntryIds.add(entry.id);
-					remaining--;
+					continue;
+				}
+				const content = entry.type === "message" ? entry.message.content : entry.content;
+				const signature = codexRetained.unmatchedContentCounts.size > 0 ? userContentSignature(content) : undefined;
+				const remaining = signature ? (codexRetained.unmatchedContentCounts.get(signature) ?? 0) : 0;
+				if (signature && remaining > 0) {
+					codexRetained.unmatchedContentCounts.set(signature, remaining - 1);
+					suppressedKeptEntryIds.add(entry.id);
 				}
 			}
 		}
