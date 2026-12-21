@@ -144,8 +144,16 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		expect(await session.switchSession(sessionFile)).toBe(true);
 		expect(session.model?.id).toBe(sonnet.id);
 		expect(session.getActiveModelProfile()).toBeUndefined();
-		expect(settings.getOverride("modelRoles")).toEqual({ default: `${sonnet.provider}/${sonnet.id}` });
+		expect(settings.getOverride("modelRoles")).toEqual({});
+		expect(settings.get("modelRoles")).toEqual({ default: `${sonnet.provider}/${sonnet.id}` });
 		expect(settings.getOverride("task.agentModelOverrides")).toEqual({});
+		expect(settings.get("task.agentModelOverrides")?.executor).toBeUndefined();
+
+		// A later durable default change must win instead of being shadowed by the
+		// cleaned-up profile's former runtime value.
+		settings.setGlobalModelRole("default", `${opus.provider}/${opus.id}`);
+		expect(await session.switchSession(sessionFile)).toBe(true);
+		expect(session.model?.id).toBe(opus.id);
 	});
 
 	it("clears a saved profile marker when its runtime layer is removed during cross-file resume", async () => {

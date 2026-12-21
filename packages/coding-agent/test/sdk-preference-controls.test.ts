@@ -4669,6 +4669,7 @@ describe("SDK preference controls", () => {
 			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
 		});
 		await f.controls.patchConfig({ scope: "global", patch: { defaultThinkingLevel: Effort.Low } });
+		await f.session.setThinkingLevelForControl(Effort.Low, false);
 		const sessionFile = f.session.sessionFile;
 		if (!sessionFile) throw new Error("Expected durable session file");
 		await f.session.sessionManager.flush();
@@ -4702,7 +4703,10 @@ describe("SDK preference controls", () => {
 				const matches = (expected: typeof oldPair) =>
 					pair.model === expected.model && pair.thinkingLevel === expected.thinkingLevel;
 				expect(matches(oldPair) || matches(newPair)).toBe(true);
-				return matches(newPair) ? "new" : "old";
+				return {
+					outcome: matches(newPair) ? "new" : "old",
+					scope: session.getThinkingScopeForControl(),
+				};
 			} finally {
 				await session.dispose();
 				await manager.close();
@@ -4710,8 +4714,9 @@ describe("SDK preference controls", () => {
 			}
 		};
 		for (let cut = 0; cut <= stagedLines.length; cut += 1) {
-			const outcome = await reopenPair(`${[...baseLines, ...stagedLines.slice(0, cut)].join("\n")}\n`);
+			const { outcome, scope } = await reopenPair(`${[...baseLines, ...stagedLines.slice(0, cut)].join("\n")}\n`);
 			expect(outcome).toBe(cut === 0 ? "old" : "new");
+			expect(scope).toBe(cut === 0 ? "session" : "global config");
 		}
 	});
 

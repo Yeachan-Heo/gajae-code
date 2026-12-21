@@ -2,9 +2,15 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type ConfiguredModelChain, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import {
+	type ConfiguredModelChain,
+	type SessionContext,
+	SessionManager,
+} from "@gajae-code/coding-agent/session/session-manager";
+import { FileSessionStorage } from "@gajae-code/coding-agent/session/session-storage";
 
 const tempDirs: string[] = [];
+const itPosix = it.skipIf(process.platform === "win32");
 
 function makeTempDir(): string {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-configured-model-chain-"));
@@ -154,4 +160,107 @@ describe("SessionManager configured model chain persistence", () => {
 		expect(session.buildSessionContext().models.default).toBeUndefined();
 		expect(session.buildSessionContext().configuredModelChains.default).toBeUndefined();
 	});
+
+	itPosix(
+		"preserves the latest thinking selection across chain replacement on managed bounded cold reopen",
+		async () => {
+			const root = makeTempDir();
+			const cwd = path.join(root, "project");
+			const agentDir = path.join(root, "agent");
+			fs.mkdirSync(cwd, { recursive: true });
+			const storage = new FileSessionStorage();
+			const destination = SessionManager.managedDestination(cwd, agentDir, storage);
+
+			const initial = SessionManager.create(cwd, destination, storage);
+			let sessionFile = "";
+			try {
+				initial.appendMessage({ role: "user", content: "before selections", timestamp: Date.now() });
+				await initial.ensureOnDisk();
+				await initial.flush();
+				const firstStage = await initial.stageDefaultModelSelection("anthropic/claude", "high", {
+					appendThinkingLevel: true,
+					appendTemporaryModelChange: false,
+					configuredDefaultChain: ["anthropic/claude:high"],
+					configuredDefaultChainIdentity: "session-local-preserved-global-profile",
+				});
+				expect(initial.promoteDefaultModelSelection(firstStage)).toEqual({ kind: "promoted" });
+				sessionFile = initial.getSessionFile() ?? "";
+				expect(sessionFile).not.toBe("");
+			} finally {
+				await initial.close();
+			}
+
+			// Simulate an interrupted write that left only the chain record carrying High,
+			// without the standalone thinking entry or the model-change receipt.
+			const persistedLines = fs
+				.readFileSync(sessionFile, "utf8")
+				.split("\n")
+				.filter(line => line.length > 0);
+			const firstChainIndex = persistedLines.findIndex(line => {
+				try {
+					return (JSON.parse(line) as { type?: unknown }).type === "configured_model_chain";
+				} catch {
+					return false;
+				}
+			});
+			if (firstChainIndex < 0) throw new Error("Expected the first configured chain record");
+			storage.writeTextSync(sessionFile, `${persistedLines.slice(0, firstChainIndex + 1).join("\n")}\n`);
+
+			const resumed = await SessionManager.open(sessionFile, destination, storage, "copy-retain", "off");
+			try {
+				expect(resumed.buildSessionContext().thinkingLevel).toBe("high");
+				const secondStage = await resumed.stageDefaultModelSelection("openai/gpt", "high", {
+					appendThinkingLevel: false,
+					appendTemporaryModelChange: false,
+					configuredDefaultChain: ["openai/gpt:high"],
+					configuredDefaultChainIdentity: "session-local-preserved-global-profile",
+				});
+				expect(resumed.promoteDefaultModelSelection(secondStage)).toEqual({ kind: "promoted" });
+				const keptId = resumed.appendMessage({
+					role: "user",
+					content: "kept after the two selections",
+					timestamp: Date.now(),
+				});
+				resumed.appendMessage({ role: "user", content: "kept tail", timestamp: Date.now() });
+				resumed.appendCompaction("summary", undefined, keptId, 10_000);
+				resumed.setSessionMemoryMode("enabled");
+				expect(resumed.getSessionMemoryStats()).toMatchObject({
+					coldRetirementActive: true,
+					sidecarIneligible: false,
+				});
+			} finally {
+				await resumed.close();
+			}
+
+			const cold = await SessionManager.open(sessionFile, destination, storage, "copy-retain", "enabled");
+			let coldContext: SessionContext;
+			try {
+				expect(cold.getSessionMemoryStats()).toMatchObject({
+					coldRetirementActive: true,
+					lazyReopenSucceeded: true,
+					lastReopenTransition: { kind: "rebuild", reason: "bounded_first_open" },
+				});
+				coldContext = cold.buildSessionContext();
+				expect(coldContext.thinkingLevel).toBe("high");
+				expect(coldContext.models.default).toBe("openai/gpt");
+				expect(coldContext.configuredModelChains.default).toEqual({
+					role: "default",
+					entries: ["openai/gpt:high"],
+					origin: "model_selection",
+					identity: "session-local-preserved-global-profile",
+					explicitHead: true,
+				});
+			} finally {
+				await cold.close();
+			}
+
+			const eager = await SessionManager.open(sessionFile, destination, storage, "copy-retain", "off");
+			try {
+				expect(eager.buildSessionContext()).toEqual(coldContext);
+			} finally {
+				await eager.close();
+			}
+		},
+		60_000,
+	);
 });

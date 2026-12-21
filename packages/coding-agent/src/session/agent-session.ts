@@ -28014,9 +28014,11 @@ export class AgentSession {
 		// still owns; a sibling's newer map must survive the profile drop intact.
 		if (hadInstalledKeys || this.getActiveModelProfile() !== undefined) {
 			const bindings = this.#modelRegistry.getConfiguredModelBindings?.();
+			// Restore only runtime- and registry-owned keys; durable global/project values
+			// must stay layered instead of being frozen into the runtime override.
 			if (restoreModelRolesOverride) {
 				const currentOverride = this.settings.getOverride("modelRoles") ?? {};
-				const modelRoles = { ...this.settings.get("modelRoles") };
+				const modelRoles = { ...currentOverride };
 				for (const [role, value] of Object.entries(bindings?.modelRoles ?? {})) {
 					if (Object.hasOwn(currentOverride, role)) continue;
 					modelRoles[role] = structuredClone(value);
@@ -28025,7 +28027,7 @@ export class AgentSession {
 			}
 			if (restoreAgentModelOverrides) {
 				const currentOverride = this.settings.getOverride("task.agentModelOverrides") ?? {};
-				const agentOverrides = { ...this.settings.get("task.agentModelOverrides") };
+				const agentOverrides = { ...currentOverride };
 				for (const [role, value] of Object.entries(bindings?.agentModelOverrides ?? {})) {
 					if (Object.hasOwn(currentOverride, role)) continue;
 					agentOverrides[role] = structuredClone(value);
@@ -30284,13 +30286,18 @@ export class AgentSession {
 	}
 
 	getThinkingScopeForControl(): "session" | "global config" {
-		const latest = this.sessionManager
-			.getBranch()
-			.toReversed()
-			.find(entry => entry.type === "thinking_level_change");
-		return latest && latest.thinkingLevel !== ThinkingLevel.Inherit && latest.operatorIntent === true
-			? "session"
-			: "global config";
+		const branch = this.sessionManager.getBranch();
+		for (let index = branch.length - 1; index >= 0; index -= 1) {
+			const entry = branch[index];
+			if (entry.type === "thinking_level_change") {
+				return entry.thinkingLevel !== ThinkingLevel.Inherit && entry.operatorIntent === true
+					? "session"
+					: "global config";
+			}
+			if (entry.type === "configured_model_chain" && hasEffectiveThinkingLevelChange([entry]))
+				return "global config";
+		}
+		return "global config";
 	}
 
 	getThinkingVisibility(): "visible" | "hidden" {

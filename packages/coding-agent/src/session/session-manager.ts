@@ -1435,7 +1435,15 @@ function providerStateEntryKey(entry: SessionEntry): string | undefined {
 	if (!isProviderStateEntry(entry)) return undefined;
 	if (entry.type === "custom" && entry.customType === MODEL_PROFILE_OWNERSHIP_ENTRY)
 		return `${entry.type}:${entry.customType}`;
-	return entry.type === "configured_model_chain" ? `${entry.type}:${entry.role}` : entry.type;
+	if (entry.type === "configured_model_chain") {
+		// A staged selection can carry its thinking change on the chain record. Keep
+		// that effort record under its own key so a later chain replacement without
+		// a thinking change cannot evict the latest effort from provider state.
+		return configuredModelChainSelectionThinkingLevel(entry) !== undefined
+			? `${entry.type}_thinking:${entry.role}`
+			: `${entry.type}:${entry.role}`;
+	}
+	return entry.type;
 }
 /** Map a session entry to its rolling-tail record kind. */
 function tailRecordKindForEntry(entry: SessionEntry): TailRecordKind {
