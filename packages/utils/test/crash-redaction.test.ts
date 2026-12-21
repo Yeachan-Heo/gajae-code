@@ -189,6 +189,35 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("keeps even-backslash quoted credentials masked after continuation backslashes", () => {
+		const redacted = "«redacted»";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const continuation = String.raw`password=\\"first\\"` + "\\" + newline + "opaque-secret-fragment";
+				expect(redact(continuation)).toBe([String.raw`password=\\"${redacted}`, redacted].join(newline));
+
+				const frame = "    at keptFrame (app.ts:3:1)";
+				const closed = String.raw`password=\\"first\\"` + newline + frame;
+				expect(redact(closed)).toBe([String.raw`password=\\"${redacted}\\"`, frame].join(newline));
+			}
+		}
+	});
+
+	it("masks secrets after escaped interior quotes in first-line-closed even-backslash values", () => {
+		const redacted = "«redacted»";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				for (const nextLine of ["after=keep", "    at keptFrame (app.ts:3:1)"]) {
+					const input = String.raw`password=\\"first\" opaque-secret"` + newline + nextLine;
+					const output = redact(input);
+					expect(output).not.toContain("first");
+					expect(output).not.toContain("opaque-secret");
+					expect(output).toBe([String.raw`password=\\"${redacted}`, nextLine].join(newline));
+				}
+			}
+		}
+	});
+
 	it("keeps odd-backslash and unclosed quoted credentials masked through EOF", () => {
 		const redacted = "«redacted»";
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {

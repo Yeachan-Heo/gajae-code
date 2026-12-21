@@ -372,9 +372,13 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 	) {
 		redacted = redactYamlBlockScalars(redacted, rules);
 	}
-	if (rules !== V1_CREDENTIAL_REDACTION_RULES && hasCredentialKeyWord && redacted.includes("\n")) {
+	if (
+		rules !== V1_CREDENTIAL_REDACTION_RULES &&
+		hasCredentialKeyWord &&
+		(redacted.includes("\n") || redacted.includes("\\"))
+	) {
 		redacted = redactMultilineQuotedCredentials(redacted, rules);
-		if (hasColon) redacted = redactFoldedHeaders(redacted, rules);
+		if (hasColon && redacted.includes("\n")) redacted = redactFoldedHeaders(redacted, rules);
 	}
 	if (redacted.length >= 14 && AUTH_SCHEME_CANDIDATE_PATTERN.test(redacted)) {
 		redacted = redacted.replace(AUTH_HEADER_SCHEME_PATTERN, "«redacted-auth»");
@@ -579,6 +583,12 @@ interface MultilineQuotedValueEnd {
 	readonly resume: number;
 }
 
+function hasLineContinuation(text: string, start: number): boolean {
+	let end = start;
+	while (text[end] === "\\") end++;
+	return end > start && (end >= text.length || text[end] === "\n" || text[end] === "\r");
+}
+
 /**
  * Find where a quoted credential value ends. A closed quote followed by a value
  * boundary ends the value; otherwise every continuation line is treated as part
@@ -612,16 +622,9 @@ function findMultilineQuotedValueEnd(
 				const quoteIndex = runEnd + 1;
 				const escaped = backslashCount % 2 === 1;
 				const matchesOpening = backslashCount === openingBackslashCount;
-				let lineContinuation = false;
-				if (onOpeningLine) {
-					// Only inspect the backslash run immediately after the quote instead of
-					// rescanning to the line end. The main scan may visit that run once more.
-					let suffixEnd = quoteIndex + 1;
-					while (text[suffixEnd] === "\\") suffixEnd++;
-					lineContinuation =
-						suffixEnd > quoteIndex + 1 &&
-						(suffixEnd >= text.length || text[suffixEnd] === "\n" || text[suffixEnd] === "\r");
-				}
+				// Only inspect the backslash run immediately after the quote instead of
+				// rescanning to the line end. The main scan may visit that run once more.
+				const lineContinuation = onOpeningLine && hasLineContinuation(text, quoteIndex + 1);
 				// An odd backslash run escapes the quote unless it matches the opening
 				// delimiter's run. On the opening line an inline suffix stays with the
 				// line-bounded redactor, but a trailing backslash continues the line so
@@ -639,12 +642,15 @@ function findMultilineQuotedValueEnd(
 		if (character === quote) {
 			if (!escapedDelimiter) {
 				// A quote closed on the opening line leaves any adjacent suffix to the
-				// line-bounded scalar redactor instead of consuming subsequent lines.
-				if (onOpeningLine) return { end: index, resume: index + 1 };
-				// A closed value can itself contain assignment-shaped lines. Only use
-				// the close when the quote belongs to the next field.
-				if (CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.slice(index + 1, index + 3)))
+				// line-bounded scalar redactor instead of consuming subsequent lines,
+				// unless a trailing backslash continues the line.
+				if (onOpeningLine) {
+					if (!hasLineContinuation(text, index + 1)) return { end: index, resume: index + 1 };
+				} else if (CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.slice(index + 1, index + 3))) {
+					// A closed value can itself contain assignment-shaped lines. Only use
+					// the close when the quote belongs to the next field.
 					return { end: index, resume: index + 1 };
+				}
 			}
 			index++;
 			continue;
@@ -685,7 +691,7 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 			const quote = match[3]!;
 			const { end, resume } = findMultilineQuotedValueEnd(text, start, quote, openingBackslashCount);
 			const value = text.slice(start, end);
-			if (value.includes("\n")) {
+			if (value.includes("\n") || value.includes(quote)) {
 				output += text.slice(copied, start) + redactMultilineQuotedValueLines(value);
 				copied = end;
 			}
