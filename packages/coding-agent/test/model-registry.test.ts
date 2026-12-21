@@ -4538,6 +4538,80 @@ describe("ModelRegistry", () => {
 				restoreApiRegion();
 			}
 		});
+
+		test("honors an explicit API-key selector when the session selects OAuth", async () => {
+			const restoreApiRegion = setEnvForTest("KIRO_API_REGION", "eu-west-3");
+			const restoreRegion = setEnvForTest("KIRO_REGION", "ap-northeast-1");
+			const restoreBaseUrl = unsetEnvForTest("KIRO_BASE_URL");
+			const restoreApiKey = unsetEnvForTest("KIRO_API_KEY");
+			const sessionId = "kiro-explicit-api-key-session";
+			let registry: ModelRegistry | undefined;
+			try {
+				const apiKeyOrigin = "https://q.eu-west-3.amazonaws.com";
+				const oauthOrigin = "https://codewhisperer.ap-northeast-1.amazonaws.com";
+				await authStorage.set("kiro", [
+					{ type: "api_key", key: "ksk_explicit_api_key", origin: apiKeyOrigin },
+					{
+						type: "oauth",
+						access: "social-access",
+						refresh: "social-refresh",
+						expires: Date.now() + 60 * 60 * 1000,
+						email: "social@example.com",
+						origin: oauthOrigin,
+					},
+				]);
+				const rows = authStorage.exportSnapshot().credentials.filter(row => row.provider === "kiro");
+				const apiKeyRow = rows.find(row => row.credential.type === "api_key");
+				const oauthRow = rows.find(row => row.credential.type === "oauth");
+				if (!apiKeyRow || !oauthRow) throw new Error("expected Kiro API-key and OAuth rows");
+				const apiKeySelector = { kind: "id" as const, value: String(apiKeyRow.id) };
+				const oauthSelector = { kind: "id" as const, value: String(oauthRow.id) };
+
+				authStorage.acquireCredentialScope(sessionId);
+				authStorage.setSessionCredentialSelector(sessionId, "kiro", oauthSelector);
+				expect(authStorage.getEffectiveCredentialType("kiro", sessionId)).toBe("oauth");
+
+				registry = new ModelRegistry(authStorage, modelsJsonPath);
+				const bundled = registry.find("kiro", "auto");
+				if (!bundled) throw new Error("expected bundled Kiro model");
+				const model = { ...bundled, baseUrl: `${apiKeyOrigin}/` };
+
+				await expect(registry.getApiKey(model, sessionId, { credentialSelector: apiKeySelector })).resolves.toBe(
+					"ksk_explicit_api_key",
+				);
+				await expect(
+					registry.getApiKeyWithCredentialRowId(model, sessionId, { credentialSelector: apiKeySelector }),
+				).resolves.toEqual({ apiKey: "ksk_explicit_api_key", credentialRowId: apiKeyRow.id });
+				await expect(
+					registry.getApiKeyForProvider("kiro", sessionId, undefined, { credentialSelector: apiKeySelector }),
+				).resolves.toBe("ksk_explicit_api_key");
+				await expect(
+					registry.getApiKeyForProviderWithCredentialRowId("kiro", sessionId, undefined, {
+						credentialSelector: apiKeySelector,
+					}),
+				).resolves.toEqual({ apiKey: "ksk_explicit_api_key", credentialRowId: apiKeyRow.id });
+				const oauthKey = await registry.getApiKey(model, sessionId, { credentialSelector: oauthSelector });
+				expect(JSON.parse(oauthKey!)).toMatchObject({ token: "social-access" });
+
+				await expect(
+					registry.getApiKeyForProvider("kiro", sessionId, `${oauthOrigin}/`, {
+						credentialSelector: apiKeySelector,
+					}),
+				).resolves.toBeUndefined();
+				await expect(
+					registry.getApiKey({ ...model, baseUrl: `${oauthOrigin}/` }, sessionId, {
+						credentialSelector: apiKeySelector,
+					}),
+				).resolves.toBeUndefined();
+			} finally {
+				authStorage.releaseCredentialScope(sessionId);
+				await registry?.dispose();
+				restoreApiKey();
+				restoreBaseUrl();
+				restoreRegion();
+				restoreApiRegion();
+			}
+		});
 	});
 
 	describe("github-copilot oauth endpoint alignment", () => {

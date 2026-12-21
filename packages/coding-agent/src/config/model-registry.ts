@@ -7934,9 +7934,13 @@ export class ModelRegistry {
 		};
 	}
 
-	#kiroEffectiveCredentialBaseUrl(sessionId?: string): string | undefined {
+	#kiroEffectiveCredentialBaseUrl(
+		sessionId?: string,
+		credentialSelector?: AuthCredentialSelector,
+	): string | undefined {
 		const credentialType = this.authStorage.getEffectiveCredentialType("kiro", sessionId, {
 			owner: this.#authStorageConfigOwner,
+			credentialSelector,
 		});
 		if (credentialType === "oauth") return kiroOAuthBaseUrl(kiroOAuthRegion());
 		if (credentialType === "api_key") return kiroApiBaseUrl(kiroApiRegion());
@@ -7952,23 +7956,29 @@ export class ModelRegistry {
 		provider: string,
 		baseUrl: string | undefined,
 		sessionId?: string,
+		credentialSelector?: AuthCredentialSelector,
 	): string | undefined {
 		if (resolveOAuthStorageProvider(provider) !== "kiro" || !isKiroOriginBaseUrl(baseUrl)) return baseUrl;
 		return this.authStorage.getEffectiveCredentialType(provider, sessionId, {
 			owner: this.#authStorageConfigOwner,
+			credentialSelector,
 		}) === "oauth"
 			? kiroOAuthBaseUrl(kiroOAuthRegion())
 			: baseUrl;
 	}
 
-	#getProviderBaseUrlForDiscovery(provider: string, sessionId?: string): string | undefined {
+	#getProviderBaseUrlForDiscovery(
+		provider: string,
+		sessionId?: string,
+		credentialSelector?: AuthCredentialSelector,
+	): string | undefined {
 		const explicitBaseUrl =
 			this.#runtimeProviderOverrides.get(provider)?.baseUrl ??
 			this.#providerOverrides.get(provider)?.baseUrl ??
 			resolveProviderBaseUrlFromEnv(provider);
 		if (explicitBaseUrl !== undefined) return explicitBaseUrl;
 		if (provider === "kiro") {
-			const kiroBaseUrl = this.#kiroEffectiveCredentialBaseUrl(sessionId);
+			const kiroBaseUrl = this.#kiroEffectiveCredentialBaseUrl(sessionId, credentialSelector);
 			if (kiroBaseUrl !== undefined) return kiroBaseUrl;
 		}
 		return (
@@ -9262,7 +9272,7 @@ export class ModelRegistry {
 	getProspectiveCredentialRowIds(provider: string, sessionId: string): Set<number> {
 		// Match dispatch: an unpinned provider follows the current apiKeyEnv value.
 		this.#refreshRotatingConfigApiKey(provider);
-		const baseUrl = this.getCredentialBaseUrl(provider);
+		const baseUrl = this.getCredentialBaseUrl(provider, { sessionId });
 		const destinations = new Set<string | undefined>();
 		if (!baseUrl) {
 			const storageProvider = resolveOAuthStorageProvider(provider);
@@ -9283,7 +9293,10 @@ export class ModelRegistry {
 	}
 
 	/** A provider-wide key cannot safely inherit an arbitrary model's destination. */
-	getCredentialBaseUrl(provider: string): string | undefined {
+	getCredentialBaseUrl(
+		provider: string,
+		options?: { sessionId?: string; credentialSelector?: AuthCredentialSelector },
+	): string | undefined {
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		// Search transports use fixed destinations independent of model configuration.
 		if (storageProvider === "kagi") return "https://kagi.com";
@@ -9291,7 +9304,8 @@ export class ModelRegistry {
 		if (storageProvider === "perplexity") return "https://www.perplexity.ai";
 		if (storageProvider === "tavily") return "https://api.tavily.com";
 		let baseUrl =
-			this.#getProviderBaseUrlForDiscovery(storageProvider) ?? localInferenceDefaultBaseUrl(storageProvider);
+			this.#getProviderBaseUrlForDiscovery(storageProvider, options?.sessionId, options?.credentialSelector) ??
+			localInferenceDefaultBaseUrl(storageProvider);
 		if (baseUrl === undefined && storageProvider === "openai") {
 			const model = this.#models.find(model => model.provider === storageProvider);
 			if (model) baseUrl = modelCredentialBaseUrl(model);
@@ -9393,7 +9407,12 @@ export class ModelRegistry {
 		this.#refreshRotatingConfigApiKey(model.provider);
 		const apiKey = await this.#getApiKeyOrNoAuth(model.provider, () =>
 			this.authStorage.getApiKey(model.provider, sessionId, {
-				baseUrl: this.#credentialBaseUrlForProvider(model.provider, modelCredentialBaseUrl(model), sessionId),
+				baseUrl: this.#credentialBaseUrlForProvider(
+					model.provider,
+					modelCredentialBaseUrl(model),
+					sessionId,
+					options.credentialSelector,
+				),
 				modelId: model.id,
 				credentialSelector: options.credentialSelector,
 				preferredCredentialSelector: options.preferredCredentialSelector,
@@ -9419,7 +9438,12 @@ export class ModelRegistry {
 		let credentialRowId: number | undefined;
 		const apiKey = await this.#getApiKeyOrNoAuth(model.provider, async () => {
 			const resolved = await this.authStorage.getApiKeyWithCredentialRowId(model.provider, sessionId, {
-				baseUrl: this.#credentialBaseUrlForProvider(model.provider, modelCredentialBaseUrl(model), sessionId),
+				baseUrl: this.#credentialBaseUrlForProvider(
+					model.provider,
+					modelCredentialBaseUrl(model),
+					sessionId,
+					options.credentialSelector,
+				),
 				modelId: model.id,
 				credentialSelector: options.credentialSelector,
 				preferredCredentialSelector: options.preferredCredentialSelector,
@@ -9495,8 +9519,13 @@ export class ModelRegistry {
 			this.authStorage.getApiKey(provider, sessionId, {
 				baseUrl: this.#credentialBaseUrlForProvider(
 					provider,
-					baseUrl ?? this.getCredentialBaseUrl(provider),
+					baseUrl ??
+						this.getCredentialBaseUrl(provider, {
+							sessionId,
+							credentialSelector: options.credentialSelector,
+						}),
 					sessionId,
+					options.credentialSelector,
 				),
 				credentialSelector: options.credentialSelector,
 				preferredCredentialSelector: options.preferredCredentialSelector,
@@ -9525,8 +9554,13 @@ export class ModelRegistry {
 			const resolved = await this.authStorage.getApiKeyWithCredentialRowId(provider, sessionId, {
 				baseUrl: this.#credentialBaseUrlForProvider(
 					provider,
-					baseUrl ?? this.getCredentialBaseUrl(provider),
+					baseUrl ??
+						this.getCredentialBaseUrl(provider, {
+							sessionId,
+							credentialSelector: options.credentialSelector,
+						}),
 					sessionId,
+					options.credentialSelector,
 				),
 				credentialSelector: options.credentialSelector,
 				preferredCredentialSelector: options.preferredCredentialSelector,
