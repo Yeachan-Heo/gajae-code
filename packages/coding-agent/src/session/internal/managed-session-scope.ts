@@ -683,7 +683,7 @@ export function fsyncCanonicalBinding(bindingPath: string, expected: string): vo
 		descriptor = fs.openSync(bindingPath, canonicalBindingOpenFlags());
 		const before = fs.fstatSync(descriptor, { bigint: true });
 		if (
-			before.dev !== captured.identity.dev ||
+			canonicalDeviceId(before.dev) !== captured.identity.dev ||
 			before.ino !== captured.identity.ino ||
 			before.size !== BigInt(captured.identity.size) ||
 			before.mtimeNs !== captured.identity.mtimeNs
@@ -692,7 +692,7 @@ export function fsyncCanonicalBinding(bindingPath: string, expected: string): vo
 		fs.fsyncSync(descriptor);
 		const after = fs.fstatSync(descriptor, { bigint: true });
 		if (
-			after.dev !== captured.identity.dev ||
+			canonicalDeviceId(after.dev) !== captured.identity.dev ||
 			after.ino !== captured.identity.ino ||
 			after.size !== BigInt(captured.identity.size) ||
 			after.mtimeNs !== captured.identity.mtimeNs
@@ -1622,9 +1622,8 @@ interface ManagedGcTrustedScope {
 }
 function managedGcTrustedScope(scope: ManagedScope): ManagedGcTrustedScope {
 	const root = managedRoots.get(scope);
-	const identity = managedDirectoryIdentities.get(scope);
 	const configuration = managedScopeConfiguration(scope);
-	if (!root || !identity || !configuration || !managedDirectoryAuthorities.has(scope))
+	if (!root || !managedDirectoryIdentities.has(scope) || !configuration || !managedDirectoryAuthorities.has(scope))
 		throw new Error("managed_gc_scope_authority_unavailable");
 	if (
 		scope.agentDir !== configuration.agentDir ||
@@ -1643,6 +1642,7 @@ function managedGcTrustedScope(scope: ManagedScope): ManagedGcTrustedScope {
 	assertManagedDirectoryRoot(root);
 	managedDirectoryIdentityForScope(scope);
 	assertRetainedManagedDirectoryIdentity(scope);
+	const identity = managedDirectoryIdentityForScope(scope);
 	const readIdentities = readManagedGcScopeIdentities.get(scope);
 	if (readIdentities) {
 		for (const expected of [readIdentities.configuredRoot, readIdentities.profile, readIdentities.sessions]) {
@@ -3603,7 +3603,7 @@ function validateManagedGcProtocolTombstoneFile(
 	const tombstone = path.join(path.dirname(pathname), `${match[1]}.json`);
 	const targets = retiredTargets(scope, tombstone);
 	if (!targets) throw new Error("managed_gc_protocol_tombstone_authority_missing");
-	const target = targets.find(candidate => stableOperationName(candidate) === match[2]);
+	const target = targets.find(candidate => cleanupOperationNames(candidate).some(operation => operation === match[2]));
 	if (!target) throw new Error("managed_gc_protocol_tombstone_target_missing");
 	const attempt = Number(match[4]);
 	if (match[3] === "pending") {
@@ -4435,16 +4435,47 @@ type CleanupReceipt = {
 	plannedTranscriptPath: string;
 };
 
+function cleanupOperationName(target: RetiredTarget): string {
+	if (target.persistedDev === undefined || target.persistedDev === target.identity.dev)
+		return stableOperationName(target);
+	return stableOperationName({ ...target, identity: { ...target.identity, dev: target.persistedDev } });
+}
+
+function cleanupOperationNames(target: RetiredTarget): readonly string[] {
+	const persisted = cleanupOperationName(target);
+	const current = stableOperationName(target);
+	return persisted === current ? [persisted] : [persisted, current];
+}
+
+function cleanupReceiptPaths(
+	tombstone: string,
+	target: RetiredTarget,
+	state: "pending" | "artifacts_removed" | "completed",
+	attempt: number,
+): readonly string[] {
+	const base = path.basename(tombstone, ".json");
+	return cleanupOperationNames(target).map(operation =>
+		path.join(path.dirname(tombstone), `${base}.${operation}.cleanup-${state}-${attempt}.json`),
+	);
+}
+
 function cleanupReceiptPath(
 	tombstone: string,
 	target: RetiredTarget,
 	state: "pending" | "artifacts_removed" | "completed",
 	attempt: number,
 ): string {
-	return path.join(
-		path.dirname(tombstone),
-		`${path.basename(tombstone, ".json")}.${stableOperationName(target)}.cleanup-${state}-${attempt}.json`,
-	);
+	return cleanupReceiptPaths(tombstone, target, state, attempt)[0]!;
+}
+
+function existingCleanupReceiptPath(
+	tombstone: string,
+	target: RetiredTarget,
+	state: "pending" | "artifacts_removed" | "completed",
+	attempt: number,
+): string {
+	const candidates = cleanupReceiptPaths(tombstone, target, state, attempt);
+	return candidates.find(candidate => fs.existsSync(candidate)) ?? candidates[0]!;
 }
 
 function cleanupReceipt(scope: ManagedScope, tombstone: string, receipt: CleanupReceipt): Record<string, unknown> {
@@ -4540,9 +4571,9 @@ function cleanupArtifactsRemovedEvidence(
 ): CleanupArtifactsRemovedEvidence | undefined {
 	try {
 		const value: unknown = JSON.parse(
-			captureManagedFileNoFollow(cleanupReceiptPath(tombstone, target, "artifacts_removed", attempt)).bytes.toString(
-				"utf8",
-			),
+			captureManagedFileNoFollow(
+				existingCleanupReceiptPath(tombstone, target, "artifacts_removed", attempt),
+			).bytes.toString("utf8"),
 		);
 		if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 		const record = value as Record<string, unknown>;
@@ -4580,7 +4611,7 @@ function cleanupArtifactsRemovedReceipt(
 	target: RetiredTarget,
 	attempt: number,
 ): RetainedArtifactsRootReceipt | undefined {
-	const receiptPath = cleanupReceiptPath(tombstone, target, "artifacts_removed", attempt);
+	const receiptPath = existingCleanupReceiptPath(tombstone, target, "artifacts_removed", attempt);
 	if (!fs.existsSync(receiptPath)) return undefined;
 	const record = JSON.parse(captureManagedFileNoFollow(receiptPath).bytes.toString("utf8")) as Record<string, unknown>;
 	if (!retainedArtifactsRootMatches(record, target, managedScopePlatform(scope))) return undefined;
@@ -4752,7 +4783,8 @@ function cleanupRootsAbsent(
 	pending: CleanupReceipt,
 	allowedRetainedArtifactsRoot?: string,
 ): boolean {
-	const prefix = `${path.basename(tombstone, ".json")}.${stableOperationName(target)}.cleanup-pending-`;
+	const base = path.basename(tombstone, ".json");
+	const prefixes = cleanupOperationNames(target).map(operation => `${base}.${operation}.cleanup-pending-`);
 	const activeTranscriptRoots = new Set(
 		[pending.plannedTranscriptPath, pending.detachedTranscriptPath].filter((pathname): pathname is string =>
 			isQuarantinePath(target, pathname),
@@ -4774,7 +4806,7 @@ function cleanupRootsAbsent(
 		].filter((pathname): pathname is string => isRetainedNativePath(target, pathname)),
 	]);
 	for (const name of fs.readdirSync(path.dirname(tombstone))) {
-		if (!name.startsWith(prefix) || !name.endsWith(".json")) continue;
+		if (!name.endsWith(".json") || !prefixes.some(prefix => name.startsWith(prefix))) continue;
 		const record = JSON.parse(
 			captureManagedFileNoFollow(path.join(path.dirname(tombstone), name)).bytes.toString("utf8"),
 		) as {
@@ -5101,7 +5133,8 @@ function pendingCleanupReceipt(
 ): CleanupReceipt | undefined {
 	const budget: CleanupReceiptReplayBudget = { workUnits: 0, directoryEntries: 0, receiptReads: 0, readBytes: 0 };
 	try {
-		const prefix = `${path.basename(tombstone, ".json")}.${stableOperationName(target)}.cleanup-pending-`;
+		const base = path.basename(tombstone, ".json");
+		const prefixes = cleanupOperationNames(target).map(operation => `${base}.${operation}.cleanup-pending-`);
 		const directory = fs.opendirSync(path.dirname(tombstone));
 		const records: Array<{ readonly name: string; readonly attempt: number }> = [];
 		try {
@@ -5109,7 +5142,8 @@ function pendingCleanupReceipt(
 				const entry = directory.readSync();
 				if (!entry) break;
 				admitCleanupReceiptReplayEntry(budget);
-				if (!entry.name.startsWith(prefix) || !entry.name.endsWith(".json")) continue;
+				const prefix = prefixes.find(candidate => entry.name.startsWith(candidate));
+				if (!prefix || !entry.name.endsWith(".json")) continue;
 				const suffix = entry.name.slice(prefix.length, -".json".length);
 				if (!/^[1-9][0-9]*$/u.test(suffix)) throw new Error("durability_failed");
 				const attempt = Number(suffix);
@@ -5321,7 +5355,7 @@ function retainedArtifactPayloadAbsent(pathname: string): boolean {
 function nextCleanupReceipt(target: RetiredTarget, pending: CleanupReceipt | undefined): CleanupReceipt {
 	const attempt = (pending?.attempt ?? 0) + 1;
 	const directory = path.dirname(target.path);
-	const operation = stableOperationName(target);
+	const operation = cleanupOperationName(target);
 	const expectedArtifactsIdentity = pending?.expectedArtifactsIdentity ?? artifactIdentityForCleanup(target);
 	const expectedArtifactsTree =
 		pending?.expectedArtifactsTree ??
@@ -5514,7 +5548,9 @@ async function cleanupCompleted(scope: ManagedScope, tombstone: string, target: 
 		)
 			return false;
 		const value: unknown = JSON.parse(
-			captureManagedFileNoFollow(cleanupReceiptPath(tombstone, target, "completed", 1)).bytes.toString("utf8"),
+			captureManagedFileNoFollow(existingCleanupReceiptPath(tombstone, target, "completed", 1)).bytes.toString(
+				"utf8",
+			),
 		);
 		return cleanupCompletedRecordMatches(scope, tombstone, target, ownerReceipt, value);
 	} catch (error) {
@@ -6274,7 +6310,7 @@ export async function reconcileManagedTombstones(
 								// A conflicting legacy completion record is not fresh completion authority.
 								if (
 									!target.taskArtifactOwnerDeletionEvidence &&
-									fs.existsSync(cleanupReceiptPath(tombstone, target, "completed", 1))
+									fs.existsSync(existingCleanupReceiptPath(tombstone, target, "completed", 1))
 								)
 									continue;
 								const ownerProgress = await retireManagedGcOwnerAfterArtifacts(

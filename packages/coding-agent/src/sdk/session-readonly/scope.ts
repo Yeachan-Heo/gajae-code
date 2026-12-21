@@ -700,7 +700,7 @@ export function inspectCandidate(
 		if (
 			!named.isFile() ||
 			named.isSymbolicLink() ||
-			named.dev !== snapshot.identity.dev ||
+			canonicalDeviceId(named.dev) !== snapshot.identity.dev ||
 			named.ino !== snapshot.identity.ino ||
 			Number(named.size) !== snapshot.identity.size ||
 			named.mtimeNs !== snapshot.identity.mtimeNs

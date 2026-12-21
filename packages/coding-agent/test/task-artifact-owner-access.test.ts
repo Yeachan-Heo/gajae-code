@@ -802,7 +802,7 @@ describe("task artifact owner read-only access", () => {
 				"utf8",
 			),
 		);
-		const manifestBefore = fs.readFileSync(path.join(fixture.ownerPath, OWNER_MANIFEST));
+		const manifestBefore = await Bun.file(path.join(fixture.ownerPath, OWNER_MANIFEST)).bytes();
 		TaskArtifactOwnerAccessTestHooks.platform = "win32";
 		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = () => ({
 			ok: true,
@@ -816,7 +816,7 @@ describe("task artifact owner read-only access", () => {
 			expect(() => openOwnerStoreWithLocator(fixture.context, rootStore, staleLocator, fixture.sessionId)).toThrow(
 				"task_artifact_owner_identity_mismatch",
 			);
-			expect(fs.readFileSync(path.join(fixture.ownerPath, OWNER_MANIFEST))).toEqual(manifestBefore);
+			expect(await Bun.file(path.join(fixture.ownerPath, OWNER_MANIFEST)).bytes()).toEqual(manifestBefore);
 		} finally {
 			rootStore.close();
 			TaskArtifactOwnerAccessTestHooks.platform = undefined;
@@ -830,7 +830,7 @@ describe("task artifact owner read-only access", () => {
 			...fixture.locator,
 			directoryDev: fixture.locator.directoryDev === "0" ? "1" : "0",
 		};
-		const manifestBefore = fs.readFileSync(path.join(fixture.ownerPath, OWNER_MANIFEST));
+		const manifestBefore = await Bun.file(path.join(fixture.ownerPath, OWNER_MANIFEST)).bytes();
 		TaskArtifactOwnerAccessTestHooks.platform = "win32";
 		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = () => ({
 			ok: true,
@@ -844,7 +844,7 @@ describe("task artifact owner read-only access", () => {
 			expect(() => openOwnerStoreWithLocator(fixture.context, rootStore, staleLocator, fixture.sessionId)).toThrow(
 				"task_artifact_owner_identity_mismatch",
 			);
-			expect(fs.readFileSync(path.join(fixture.ownerPath, OWNER_MANIFEST))).toEqual(manifestBefore);
+			expect(await Bun.file(path.join(fixture.ownerPath, OWNER_MANIFEST)).bytes()).toEqual(manifestBefore);
 		} finally {
 			rootStore.close();
 			TaskArtifactOwnerAccessTestHooks.platform = undefined;
