@@ -85,6 +85,7 @@ import type {
 import { CREDENTIAL_STORE_UNREADABLE_MESSAGE } from "../../session/credential-store-errors";
 import { probeHeldSessions, resolveSessionOwnership } from "../../session/internal/session-claim-set";
 import { operatorErrorMessage } from "../../session/operator-error-message";
+import { excludeMetadataOnlySessions } from "../../session/resume-picker-filter";
 import { checkSessionHandover, handOverSession, type SessionHandoverCheck } from "../../session/session-handover";
 import { type SessionInfo, SessionManager } from "../../session/session-manager";
 import { getTreeForInternalRead } from "../../session/session-manager-internal";
@@ -2587,7 +2588,8 @@ export class SelectorController {
 	}
 
 	async showSessionSelector(): Promise<void> {
-		const sessions = await this.ctx.sessionManager.listForResumePickerReadOnly();
+		// Picker-only visibility rule (#8028): the manager's inventory stays complete.
+		const sessions = await excludeMetadataOnlySessions(await this.ctx.sessionManager.listForResumePickerReadOnly());
 		if (this.ctx.isStopped?.()) return;
 		// Under enforce, rows other processes hold are marked; choosing one warns (design §1 row 3).
 		const heldProbe = probeHeldSessions(
@@ -2651,7 +2653,8 @@ export class SelectorController {
 			const manager = this.ctx.sessionManager;
 			if (manager.isManagedDestination()) {
 				selector.setAllSessionsLoader(async () => {
-					const all = await manager.listForResumePickerReadOnly("all");
+					// Picker-only visibility rule (#8028) applies to every picker scope.
+					const all = await excludeMetadataOnlySessions(await manager.listForResumePickerReadOnly("all"));
 					const markers = await probeHeldSessions(
 						resolveSessionOwnership(),
 						all.map(session => session.id),
