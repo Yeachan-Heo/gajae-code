@@ -5,6 +5,8 @@
  * - `gjc -p "prompt"` - text output
  * - `gjc --mode json "prompt"` - JSON event stream
  */
+import * as os from "node:os";
+import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import { type AssistantMessage, type ImageContent, isContextOverflow } from "@gajae-code/ai/core";
 import { isKnownSinkPeerClosedError, logger, sanitizeText } from "@gajae-code/utils";
@@ -16,6 +18,12 @@ import { PromptPreflightCancelledError } from "../session/internal/prompt-ingres
 import { isSilentAbort } from "../session/messages";
 import { operatorErrorMessage } from "../session/operator-error-message";
 import { resolveProviderSafetyStopHint } from "../session/provider-safety-stop-hint";
+import {
+	captureRecoverablePatchBaseline,
+	collectRecoverablePatch,
+	disposeRecoverablePatchBaseline,
+	type RecoverablePatchBaseline,
+} from "../session/recoverable-patch";
 import { getSessionMessageEntryId } from "../session/session-manager";
 import { executeLocalHeadlessBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { initializeExtensions } from "./runtime-init";
@@ -120,6 +128,73 @@ function formatContextOverflowError(message: AssistantMessage, autoCompactionEna
 		? "Context window exhausted: automatic compaction ran but could not reduce the request below the model's context limit. Reduce the input size (smaller file reads / tool output), raise the compaction threshold, or switch to a larger-context model."
 		: "Context window exhausted and automatic compaction is disabled. Enable it (compaction.enabled=true with a non-off compaction.strategy) so GJC can compact and continue, reduce the input size, or switch to a larger-context model.";
 	return `${guidance}${providerDetail}`;
+}
+
+/**
+ * A run that exhausted HTTP 429 retries ended with a provider rate-limit failure.
+ * Detection is limited to the terminal failure path: a 429 that recovers leaves the
+ * normal successful output untouched.
+ */
+function isExhaustedRateLimitFailure(message: AssistantMessage | undefined): boolean {
+	if (!message || message.stopReason !== "error") return false;
+	if (message.errorStatus === 429) return true;
+	return /(^|\D)429(\D|$)|rate.?limit|too many requests|usage limit/i.test(message.errorMessage ?? "");
+}
+
+/**
+ * Expose the run's net workspace changes to the caller before session teardown.
+ * The patch is written outside the workspace (or to `GJC_RECOVERABLE_PATCH_FILE`)
+ * and only metadata is reported: contents are never logged.
+ */
+async function exposeRecoverablePatch(
+	baseline: RecoverablePatchBaseline,
+	session: AgentSession,
+	mode: "text" | "json",
+	write: (chunk: string) => void,
+	writeStderr: (chunk: string) => Promise<void>,
+): Promise<void> {
+	const result = collectRecoverablePatch(baseline);
+	if (result.status === "unavailable") return;
+	if (result.status === "collection-failed") {
+		if (mode === "json") {
+			write(`${JSON.stringify({ type: "recoverable_patch", status: "collection-failed", error: result.error })}\n`);
+		}
+		await writeStderr(`Recoverable patch collection failed: ${sanitizeText(result.error)}\n`);
+		return;
+	}
+	if (result.status === "empty") {
+		if (mode === "json") write(`${JSON.stringify({ type: "recoverable_patch", status: "empty" })}\n`);
+		await writeStderr("No net workspace changes to recover.\n");
+		return;
+	}
+	const workspace = session.sessionManager.getCwd();
+	const requested = process.env.GJC_RECOVERABLE_PATCH_FILE?.trim();
+	const file = requested
+		? path.resolve(workspace, requested)
+		: path.join(os.tmpdir(), `gjc-recoverable-patch-${process.pid}.patch`);
+	try {
+		await Bun.write(file, result.patch);
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		if (mode === "json") {
+			write(`${JSON.stringify({ type: "recoverable_patch", status: "collection-failed", error: message })}\n`);
+		}
+		await writeStderr(`Recoverable patch could not be written: ${sanitizeText(message)}\n`);
+		return;
+	}
+	if (mode === "json") {
+		write(
+			`${JSON.stringify({
+				type: "recoverable_patch",
+				status: "patch",
+				file,
+				bytes: result.bytes,
+				sha256: result.sha256,
+				files: result.files,
+			})}\n`,
+		);
+	}
+	await writeStderr(`Recoverable patch written to ${file} (${result.bytes} bytes)\n`);
 }
 
 /**
@@ -299,6 +374,9 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 	/** Set whenever the run itself failed, independent of `suppressProcessExit`. */
 	let runFailed = false;
 	let lastPromptLeafId: string | null = null;
+	let recoverableBaseline: RecoverablePatchBaseline | null = null;
+	/** Set only when the terminal failure is an exhausted HTTP 429 retry chain. */
+	let rateLimitExhausted = false;
 
 	try {
 		for (const warning of new Set(session.configWarnings)) {
@@ -373,6 +451,9 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 			}
 			submittedPrompt = true;
 			lastPromptLeafId = session.sessionManager.getLeafId();
+			// Snapshot the starting state before the first model call so pre-existing
+			// user changes never leak into a recovered patch (#8688).
+			recoverableBaseline ??= captureRecoverablePatchBaseline(session.sessionManager.getCwd());
 			await session.prompt(text, { ...(images ? { images } : {}), holdAwaitedJobs: true });
 		};
 
@@ -423,6 +504,13 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 			}
 		}
 
+		// A terminal 429 keeps its failure status; the recovered patch is additional
+		// evidence, never a substitute for that status (#8688).
+		const terminalAssistant = (submittedPrompt ? turnMessages : session.state.messages).findLast(
+			message => message.role === "assistant",
+		);
+		rateLimitExhausted = terminal?.status === "failure" && isExhaustedRateLimitFailure(terminalAssistant);
+
 		// In text mode, output final response.
 		if (mode === "text" && (!consumedCommand || submittedPrompt)) {
 			const lastMessage = (submittedPrompt ? turnMessages : session.state.messages).findLast(
@@ -470,6 +558,18 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 			}
 		}
 
+		// Once every prompt has settled and before workspace teardown, hand the
+		// caller this run's net patch. No model call is involved.
+		if (rateLimitExhausted && recoverableBaseline) {
+			await exposeRecoverablePatch(
+				recoverableBaseline,
+				session,
+				mode,
+				chunk => stdout.write(chunk),
+				message => writeStderrAndQuiesce(message),
+			);
+		}
+
 		// Observe callback and stream errors from every preceding print-mode write.
 		await stdout.flush();
 	} catch (error) {
@@ -513,6 +613,7 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 			failures.push(error);
 		} finally {
 			stdout.dispose();
+			disposeRecoverablePatchBaseline(recoverableBaseline);
 		}
 	}
 
