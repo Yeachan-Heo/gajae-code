@@ -896,6 +896,45 @@ describe("print-mode recoverable patch on exhausted 429", () => {
 		expect(readFileSync(patchPath, "utf8")).toContain("+run-edit");
 	});
 
+	it("captures a nested repository baseline before a pre-move command-tool write", async () => {
+		const nested = tempDir("outer-command-nested");
+		const nestedRepo = initRepoAt(path.join(nested, "repo"));
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		installStreamMocks();
+		const cwd = { value: nested };
+		let tracking: ReturnType<typeof createTrackingSession>;
+		const relativeTarget = path.relative(nested, path.join(nestedRepo, "tracked.txt"));
+		tracking = createTrackingSession({
+			cwd,
+			onPrompt: async (append, moveTo) => {
+				const agent = (
+					tracking.session as unknown as {
+						agent: { beforeToolCall?: (context: unknown, signal?: AbortSignal) => unknown };
+					}
+				).agent;
+				const command = `printf 'line-1\\nrun-edit\\n' > ${JSON.stringify(relativeTarget)}`;
+				agent.beforeToolCall?.({ args: { command } }, undefined);
+				execFileSync("bash", ["-c", command], { cwd: nested, stdio: "ignore" });
+				await moveTo(nestedRepo);
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "text", initialMessage: "command edit then move" });
+
+		expect(process.exitCode).toBe(1);
+		expect(existsSync(patchPath)).toBe(true);
+		expect(readFileSync(patchPath, "utf8")).toContain("+run-edit");
+	});
+
 	it("sanitizes workspace paths in multi-workspace diagnostics without altering JSON", async () => {
 		const outer = tempDir("outer");
 		const weirdRepo = initRepoAt(path.join(outer, "repo-\nforged-\x1b[2J"));

@@ -572,6 +572,7 @@ function throwCollectedErrors(errors: unknown[]): void {
 }
 
 const TOOL_TARGET_PATH_KEYS = new Set(["path", "file_path", "file", "paths", "files", "cwd", "directory"]);
+const TOOL_COMMAND_KEYS = new Set(["command", "script", "code"]);
 
 function collectToolTargetPaths(value: unknown, found: string[], depth = 0): void {
 	if (typeof value === "string") {
@@ -586,6 +587,83 @@ function collectToolTargetPaths(value: unknown, found: string[], depth = 0): voi
 	for (const [key, entry] of Object.entries(value)) {
 		if (TOOL_TARGET_PATH_KEYS.has(key)) collectToolTargetPaths(entry, found, depth + 1);
 	}
+}
+
+function collectToolCommandStrings(value: unknown, found: string[], depth = 0): void {
+	if (depth > 4 || value === null || typeof value !== "object") return;
+	if (Array.isArray(value)) {
+		for (const item of value) collectToolCommandStrings(item, found, depth + 1);
+		return;
+	}
+	for (const [key, entry] of Object.entries(value)) {
+		if (TOOL_COMMAND_KEYS.has(key) && typeof entry === "string") found.push(entry);
+		else collectToolCommandStrings(entry, found, depth + 1);
+	}
+}
+
+const SHELL_TOKEN_DELIMITERS = new Set([" ", "\t", "\n", "\r", ";", "|", "&", "<", ">", "(", ")", "`"]);
+
+function trimCommandPathCandidate(token: string): string {
+	let start = 0;
+	let end = token.length;
+	while (start < end && "'\"`(){}[],;".includes(token[start]!)) start += 1;
+	while (end > start && "'\"`(){}[],;".includes(token[end - 1]!)) end -= 1;
+	return token.slice(start, end);
+}
+
+/**
+ * Extract likely filesystem targets from a shell or script command. This is
+ * intentionally conservative: tokens are best-effort path candidates, and
+ * baseline tracking ignores anything that does not resolve to a git worktree.
+ */
+function commandPathCandidates(command: string): string[] {
+	const candidates: string[] = [];
+	let token = "";
+	let quote: "'" | '"' | null = null;
+	const flush = (): void => {
+		if (token.length === 0) return;
+		let candidate = token;
+		token = "";
+		const equals = candidate.indexOf("=");
+		if (equals > 0 && /^[A-Za-z_][A-Za-z0-9_-]*$|^-+[A-Za-z0-9_-]+$/.test(candidate.slice(0, equals))) {
+			candidate = candidate.slice(equals + 1);
+		}
+		candidate = trimCommandPathCandidate(candidate);
+		if (candidate.length === 0 || candidate.startsWith("-")) return;
+		if (candidate.includes("$") || candidate.includes("`")) return;
+		if (candidate === "." || candidate === "..") return;
+		candidates.push(candidate);
+	};
+	for (let index = 0; index < command.length; index += 1) {
+		const char = command[index]!;
+		if (quote !== null) {
+			if (char === quote) {
+				quote = null;
+			} else if (quote === '"' && char === "\\" && index + 1 < command.length) {
+				index += 1;
+				token += command[index]!;
+			} else {
+				token += char;
+			}
+			continue;
+		}
+		if (char === "'" || char === '"') {
+			quote = char;
+			continue;
+		}
+		if (char === "\\" && index + 1 < command.length) {
+			index += 1;
+			token += command[index]!;
+			continue;
+		}
+		if (SHELL_TOKEN_DELIMITERS.has(char)) {
+			flush();
+			continue;
+		}
+		token += char;
+	}
+	flush();
+	return candidates;
 }
 
 function nearestExistingDirectory(target: string): string | null {
@@ -683,6 +761,9 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 			const wrappedBeforeToolCall: NonNullable<AgentSession["agent"]["beforeToolCall"]> = (context, signal) => {
 				const targets: string[] = [];
 				collectToolTargetPaths(context.args, targets);
+				const commands: string[] = [];
+				collectToolCommandStrings(context.args, commands);
+				for (const command of commands) targets.push(...commandPathCandidates(command));
 				for (const target of targets) trackRecoverableBaselineForToolPath(target);
 				return previousBeforeToolCall?.(context, signal);
 			};
