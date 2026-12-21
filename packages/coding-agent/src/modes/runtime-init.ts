@@ -38,7 +38,7 @@ import { isProviderSetupOperation } from "../sdk/provider-setup-controls";
 import { reviseSession } from "../sdk/revision-controls";
 import { getSdkClientControlOperations, getSessionClientControls } from "../sdk/session-client-controls";
 import { isSideConversationOperation } from "../sdk/side-conversation";
-import { type AgentSession, prepareIdleRelease } from "../session/agent-session";
+import { type AgentSession, disposalJoinCapability, prepareIdleRelease } from "../session/agent-session";
 import { bashBackgroundControlError } from "../session/fold-coordinator";
 import { parseThinkingLevel } from "../thinking";
 import type { TodoPhase } from "../tools/todo-write";
@@ -64,6 +64,11 @@ export interface InitializeExtensionsOptions {
 	onSessionClose?: (request: { ifIdle: boolean }) => Promise<void>;
 	/** Optional interactive UI context; omitted for headless callers. */
 	uiContext?: ExtensionUIContext;
+	/**
+	 * Opt in to making session disposal wait for this initialization and any `session_start`
+	 * handler that outlives the public handler timeout before releasing session resources.
+	 */
+	drainStartupOnDispose?: boolean;
 }
 
 /**
@@ -76,7 +81,8 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 	const runner = session.extensionRunner;
 	if (!runner) return;
 
-	const { reportSendError, reportRuntimeError, onShutdown, uiContext, onSessionClose } = options;
+	const { reportSendError, reportRuntimeError, onShutdown, uiContext, onSessionClose, drainStartupOnDispose } =
+		options;
 	const shutdown = onShutdown ?? (() => {});
 	// Before session_start registers this session's endpoint, so that registration (and only this
 	// session's) publishes the close marker the Broker routes the close with. Disposal forgets it.
@@ -546,6 +552,37 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		uiContext,
 	);
 
-	runner.onError(reportRuntimeError);
-	await runner.emit({ type: "session_start" });
+	const pendingTimedOutHandlers: Promise<void>[] = [];
+	const startup = drainStartupOnDispose ? Promise.withResolvers<void>() : undefined;
+	const unregisterDisposalJoin = startup
+		? session[disposalJoinCapability](async () => {
+				await startup.promise;
+				await Promise.allSettled([...pendingTimedOutHandlers]);
+			})
+		: undefined;
+	try {
+		runner.onError(reportRuntimeError);
+		await runner.emit(
+			{ type: "session_start" },
+			undefined,
+			undefined,
+			drainStartupOnDispose
+				? {
+						onTimedOutHandler: settlement => {
+							pendingTimedOutHandlers.push(settlement);
+						},
+					}
+				: undefined,
+		);
+	} finally {
+		startup?.resolve();
+		if (unregisterDisposalJoin) {
+			const clearDisposalJoin = unregisterDisposalJoin;
+			if (pendingTimedOutHandlers.length === 0) {
+				clearDisposalJoin();
+			} else {
+				void Promise.allSettled([...pendingTimedOutHandlers]).then(clearDisposalJoin, clearDisposalJoin);
+			}
+		}
+	}
 }

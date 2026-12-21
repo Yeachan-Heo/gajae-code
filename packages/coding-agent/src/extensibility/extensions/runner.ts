@@ -1433,6 +1433,7 @@ export class ExtensionRunner {
 		ctx: ExtensionContext,
 		ext: Extension,
 		timeoutMs: number | undefined,
+		onTimedOutHandler?: (settlement: Promise<void>) => void,
 	): Promise<TResult | undefined> {
 		let timeout: NodeJS.Timeout | undefined;
 		const abortController = new AbortController();
@@ -1442,7 +1443,8 @@ export class ExtensionRunner {
 			const timeoutPromise = new Promise<typeof EXTENSION_HANDLER_TIMEOUT>(resolve => {
 				timeout = setTimeout(() => resolve(EXTENSION_HANDLER_TIMEOUT), timeoutMs);
 			});
-			const handlerResult = await Promise.race([Promise.resolve(handler(event, handlerContext)), timeoutPromise]);
+			const handlerPromise = Promise.resolve(handler(event, handlerContext));
+			const handlerResult = await Promise.race([handlerPromise, timeoutPromise]);
 			if (timeout !== undefined) {
 				clearTimeout(timeout);
 				timeout = undefined;
@@ -1451,6 +1453,12 @@ export class ExtensionRunner {
 			if (handlerResult === EXTENSION_HANDLER_TIMEOUT) {
 				const error = `handler timed out after ${timeoutMs}ms`;
 				abortController.abort(new Error(error));
+				onTimedOutHandler?.(
+					handlerPromise.then(
+						() => {},
+						() => {},
+					),
+				);
 				logger.warn("Extension handler timed out", {
 					extensionPath: ext.path,
 					event: event.type,
@@ -1485,6 +1493,7 @@ export class ExtensionRunner {
 		event: TEvent,
 		continueWhile?: () => boolean,
 		scope?: AttemptScopeRef,
+		options: { onTimedOutHandler?: (settlement: Promise<void>) => void } = {},
 	): Promise<RunnerEmitResult<TEvent>> {
 		const eventSignal = "signal" in event && event.signal instanceof AbortSignal ? event.signal : undefined;
 		let ctx: ExtensionContext | undefined;
@@ -1501,6 +1510,7 @@ export class ExtensionRunner {
 					ctx,
 					indexed.ext,
 					currentEvent.type === "session_shutdown" ? sessionShutdownHandlerTimeoutMs : extensionHandlerTimeoutMs,
+					options.onTimedOutHandler,
 				);
 				if (continueWhile && !continueWhile()) return { action: "return", value: result };
 				if (this.#isSessionBeforeEvent(currentEvent) && handlerResult) {
