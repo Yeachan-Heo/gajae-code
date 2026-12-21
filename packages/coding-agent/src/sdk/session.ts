@@ -23,6 +23,7 @@ import {
 	type CredentialDisabledEvent,
 	codexToolWireName,
 	DEFAULT_MODEL_PER_PROVIDER,
+	isImageOnlyModel,
 	type KnownProvider,
 	type Message,
 	type Model,
@@ -1716,6 +1717,7 @@ function modelMatchesSavedSelector(
 		sessionId?: string;
 		credentialSessionId?: string;
 		aliasIntent?: "preset-equivalent";
+		chatRoleFilter?: "chat";
 	},
 ): boolean {
 	const resolved = resolveModelRoleValue(selector, options.availableModels, {
@@ -1726,8 +1728,9 @@ function modelMatchesSavedSelector(
 		credentialSessionId: options.credentialSessionId,
 		...(options.aliasIntent ? { aliasIntent: options.aliasIntent } : {}),
 	}).model;
+	if (resolved === undefined) return false;
+	if (options.chatRoleFilter === "chat" && isImageOnlyModel(resolved)) return false;
 	return (
-		resolved !== undefined &&
 		resolved.provider.toLowerCase() === model.provider.toLowerCase() &&
 		resolved.id.toLowerCase() === model.id.toLowerCase()
 	);
@@ -6035,13 +6038,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			if (
 				selectedSavedSelector &&
 				!modelMatchesSavedSelector(model, selectedSavedSelector, {
-					availableModels: modelRegistry.getAvailable(credentialSessionId),
+					availableModels: interruptedMaterialization
+						? allowedModels
+						: modelRegistry.getAvailable(credentialSessionId),
 					modelRegistry,
 					settings,
 					matchPreferences: modelMatchPreferences,
 					sessionId: providerSessionId,
 					credentialSessionId,
 					...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
+					...(interruptedMaterialization ? { chatRoleFilter: "chat" as const } : {}),
 				})
 			) {
 				const saved = parseModelString(selectedSavedSelector);

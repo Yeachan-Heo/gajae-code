@@ -34358,7 +34358,27 @@ export class AgentSession {
 			configuredChain?.origin === "legacy_session" &&
 			configuredChain.entries.length === 1 &&
 			settingsEntries.length > 1;
-		if (materializeSettingsChain && materializeLegacyChain && !this.#recoveryPublicationBlocked()) {
+		const materializationReceiptDigest =
+			materializeSettingsChain && materializeLegacyChain
+				? readDurableModelProfileMaterializationReceipt(this.settings.getGlobal("modelProfile.roleWrites"))
+				: undefined;
+		const interruptedLegacyMaterialization =
+			materializationReceiptDigest !== undefined &&
+			configuredChain !== undefined &&
+			isInterruptedModelProfileMaterialization({
+				sessionId: this.sessionManager.getSessionId(),
+				persistedChain: configuredChain,
+				persistedChainEntryId: readConfiguredModelChainEntryId(this.sessionManager.getBranch(), "default"),
+				ownership: readDurableModelProfileOwnership(this.settings),
+				receiptDigest: materializationReceiptDigest,
+				currentDefaultEntries: settingsEntries,
+			});
+		if (
+			materializeSettingsChain &&
+			materializeLegacyChain &&
+			!this.#recoveryPublicationBlocked() &&
+			!interruptedLegacyMaterialization
+		) {
 			this.setConfiguredModelChain("default", settingsEntries, "modelRoles");
 		}
 		const chain: ConfiguredFallbackChain = materializeSettingsChain

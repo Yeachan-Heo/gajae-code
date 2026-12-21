@@ -136,20 +136,25 @@ async function createInterruptedTarget(input: {
 	oldOrigin?: string;
 	oldIdentity?: string;
 	profileName?: string;
+	legacyScalarTranscript?: boolean;
 }): Promise<{ file: string; sessionId: string; target: AgentSession }> {
+	const manager = SessionManager.create(tempDir.path(), tempDir.path());
+	if (input.legacyScalarTranscript) manager.appendModelChange(selector(input.oldModel), "default");
 	const target = new AgentSession({
 		agent: new Agent({
 			getApiKey: () => "test-key",
 			initialState: { model: input.oldModel, systemPrompt: ["Test"], tools: [], messages: [] },
 		}),
-		sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+		sessionManager: manager,
 		settings: input.settings,
 		modelRegistry,
 	});
 	targetSessions.push(target);
-	await target.setModel(input.oldModel, "default", { cause: "restore" });
+	if (!input.legacyScalarTranscript) await target.setModel(input.oldModel, "default", { cause: "restore" });
 	target.agent.appendMessage({ role: "user", content: "saved resume message", timestamp: Date.now() });
-	target.setConfiguredModelChain("default", input.oldChain, input.oldOrigin ?? "modelRoles", input.oldIdentity);
+	if (!input.legacyScalarTranscript) {
+		target.setConfiguredModelChain("default", input.oldChain, input.oldOrigin ?? "modelRoles", input.oldIdentity);
+	}
 	const file = target.sessionFile;
 	if (!file) throw new Error("Expected persisted target session");
 	await target.sessionManager.ensureOnDisk();
@@ -599,6 +604,51 @@ describe("SDK model-profile materialization recovery", () => {
 			content: [{ type: "text", text: "recovered" }],
 			stopReason: "stop",
 		});
+	});
+
+	it("does not record an unresolved receipt chain from a scalar-only legacy transcript on the first request", async () => {
+		const oldHead = model("old-head");
+		const oldChain = [selector(oldHead)];
+		const imageOnly = registeredModel("openai", "gpt-image-2.6-flare");
+		const imageOnlySelector = selector(imageOnly);
+		const newChain = [imageOnlySelector, "missing-provider/missing-fallback"];
+		authStorage.setRuntimeApiKey("openai", "test-key");
+
+		const settings = recoverySettings({ "session.resumeModelBehavior": "useCurrentDefault" });
+		const target = await createInterruptedTarget({
+			settings,
+			oldModel: oldHead,
+			oldChain,
+			newChain,
+			legacyScalarTranscript: true,
+		});
+		expect(target.target.getConfiguredModelChainState("default")).toMatchObject({
+			entries: oldChain,
+			origin: "legacy_session",
+			explicitHead: true,
+		});
+		const before = await Bun.file(target.file).text();
+		expect(before).not.toContain('"type":"configured_model_chain"');
+
+		const cold = await createSdkColdSession(target.file, settings);
+		sessions.push(cold);
+		expect(cold.getConfiguredModelChainState("default")).toMatchObject({
+			entries: oldChain,
+			origin: "legacy_session",
+			explicitHead: true,
+		});
+		expect(await Bun.file(target.file).text()).toBe(before);
+
+		requestedModels = [];
+		await expect(cold.prompt("first request after failed receipt recovery")).rejects.toThrow();
+		await cold.waitForIdle();
+		expect(requestedModels).toEqual([]);
+		expect(cold.getConfiguredModelChainState("default")).toMatchObject({
+			entries: oldChain,
+			origin: "legacy_session",
+			explicitHead: true,
+		});
+		expect(await Bun.file(target.file).text()).toBe(before);
 	});
 
 	it("skips an image-only head during keepSessionModel receipt recovery and runs the chat fallback", async () => {
