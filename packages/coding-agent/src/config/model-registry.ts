@@ -164,15 +164,21 @@ const GENERATED_AUTH_HEADER = Symbol("generated-auth-header");
 /**
  * Configured providers whose runtime can resolve a stored credential for their configured
  * endpoint: `credential: store`, `apiKeyEnv` indirections (a stored API key outranks the env
- * value), OAuth providers, and providers with no literal config key.
+ * value), OAuth providers, and providers with no literal config key. `auth: none` providers are
+ * included when they route through the keyless `openaiCompat` proxy: that path is optional-auth,
+ * so a stored row is resolved for the configured compatibility endpoint when one exists.
  */
 function endpointOwnedCredentialProviderIds(providers: ModelsConfig["providers"]): string[] {
 	return Object.entries(providers ?? {})
 		.filter(([, config]) => {
-			if (config.auth === "none") return false;
 			// A literal config key always returns before stored rows are consulted.
 			if (config.apiKey || config.openaiCompat?.apiKey) return false;
-			return true;
+			if (config.auth !== "none") return true;
+			// The keyless `openaiCompat` path adds the provider to optional auth, so an originless
+			// stored row would be dispatched to the compatibility endpoint. An `openaiCompat.apiKeyEnv`
+			// may resolve to nothing, which lands the provider on the same optional-auth path, so
+			// eligibility cannot be decided from the literal key alone.
+			return config.openaiCompat !== undefined;
 		})
 		.map(([provider]) => provider);
 }
@@ -3486,6 +3492,23 @@ export class ModelRegistry {
 		let prunedDeclarationWarned: string[] = [];
 		let previousOriginBoundProviders: ReadonlySet<string> | undefined;
 		let previousEndpointOwnedProviders: ReadonlySet<string> | undefined;
+		let stateSwapped = false;
+		// The published registry state and the quarantine derived from it are one unit. Restoring
+		// must work even when reconciliation threw before the commit marker was set.
+		const restoreSwappedState = () => {
+			if (!stateSwapped) return;
+			this.#swapReloadableState(registry);
+			stateSwapped = false;
+			this.#reconcileOwnedConfigApiKeys(this.#ownedConfigApiKeys, registry.#ownedConfigApiKeys);
+			if (previousOriginBoundProviders !== undefined) {
+				this.authStorage.restoreOriginBoundProviders(previousOriginBoundProviders);
+				previousOriginBoundProviders = undefined;
+			}
+			if (previousEndpointOwnedProviders !== undefined) {
+				this.authStorage.restoreEndpointOwnedProviders(previousEndpointOwnedProviders);
+				previousEndpointOwnedProviders = undefined;
+			}
+		};
 		const commit = () => {
 			if (finished) throw new Error("Models config reload candidate is no longer active");
 			if (!diagnostics.valid) throw new Error("Cannot commit an invalid models config reload candidate");
@@ -3504,12 +3527,15 @@ export class ModelRegistry {
 			rebaseProviderDiscoveryAfterQueuedRefresh();
 			previousOriginBoundProviders ??= this.authStorage.getOriginBoundProviders();
 			previousEndpointOwnedProviders ??= this.authStorage.getEndpointOwnedProviders();
-			this.#swapReloadableState(registry);
-			this.authStorage.reconcileAmbiguousLegacyCredentialOrigins(
-				this.#configuredProviderIds,
-				endpointOwnedCredentialProviderIds(nextConfigValue?.providers),
-			);
 			try {
+				this.#swapReloadableState(registry);
+				stateSwapped = true;
+				// Reconciliation reads credential rows from the store; a supported local SQLite list
+				// query can throw, so it belongs inside the rollback-protected commit.
+				this.authStorage.reconcileAmbiguousLegacyCredentialOrigins(
+					this.#configuredProviderIds,
+					endpointOwnedCredentialProviderIds(nextConfigValue?.providers),
+				);
 				this.#reconcileOwnedConfigApiKeys(this.#ownedConfigApiKeys, registry.#ownedConfigApiKeys);
 				this.#acceptedModelsConfigPresent = source.status === "ok";
 				this.#acceptedConfigValue = nextConfigValue;
@@ -3529,22 +3555,13 @@ export class ModelRegistry {
 				}
 				pendingDeclarationWarnings = [...registry.#pendingStoreCredentialDeclarationWarnings];
 			} catch (error) {
-				this.#swapReloadableState(registry);
-				this.#reconcileOwnedConfigApiKeys(this.#ownedConfigApiKeys, registry.#ownedConfigApiKeys);
-				if (previousOriginBoundProviders !== undefined) {
-					this.authStorage.restoreOriginBoundProviders(previousOriginBoundProviders);
-				}
-				if (previousEndpointOwnedProviders !== undefined) {
-					this.authStorage.restoreEndpointOwnedProviders(previousEndpointOwnedProviders);
-				}
+				restoreSwappedState();
 				throw error;
 			}
 		};
 		const rollback = () => {
 			if (finished) return;
 			if (committed) {
-				this.#swapReloadableState(registry);
-				this.#reconcileOwnedConfigApiKeys(this.#ownedConfigApiKeys, registry.#ownedConfigApiKeys);
 				this.#acceptedModelsConfigPresent = previousConfigPresent;
 				this.#acceptedConfigValue = previousConfigValue;
 				// The publish is being undone before it is durable: drop the warnings it
@@ -3553,16 +3570,11 @@ export class ModelRegistry {
 				pendingDeclarationWarnings = [];
 				for (const provider of prunedDeclarationWarned) this.#storeCredentialDeclarationWarned.add(provider);
 				prunedDeclarationWarned = [];
-				if (previousOriginBoundProviders !== undefined) {
-					this.authStorage.restoreOriginBoundProviders(previousOriginBoundProviders);
-					previousOriginBoundProviders = undefined;
-				}
-				if (previousEndpointOwnedProviders !== undefined) {
-					this.authStorage.restoreEndpointOwnedProviders(previousEndpointOwnedProviders);
-					previousEndpointOwnedProviders = undefined;
-				}
 				committed = false;
 			}
+			// Registry and quarantine state may be swapped by a commit that failed before its
+			// marker was set, so restore them on every rollback path.
+			restoreSwappedState();
 			finished = true;
 			void registry.dispose();
 		};

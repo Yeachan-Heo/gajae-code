@@ -13383,6 +13383,72 @@ describe("ModelRegistry config reload", () => {
 		candidate.rollback();
 	});
 
+	test("restores registry and quarantine state when reconciliation throws during commit", async () => {
+		const snapshotText = JSON.stringify({
+			providers: {
+				"reload-proxy": {
+					baseUrl: "https://new.example.com/v1",
+					credential: "store",
+					api: "openai-responses",
+					models: [{ id: "new-model" }],
+				},
+			},
+		});
+		const candidate = await registry.stageModelsConfigReload({
+			path: modelsPath,
+			text: snapshotText,
+			identity: "snapshot-throwing-reconcile",
+		});
+		expect(candidate.valid).toBe(true);
+		const beforeOriginBound = authStorage.getOriginBoundProviders();
+		const beforeEndpointOwned = authStorage.getEndpointOwnedProviders();
+		// A supported local SQLite list query behind startup reconciliation can throw.
+		using _reconcile = vi.spyOn(authStorage, "reconcileAmbiguousLegacyCredentialOrigins").mockImplementation(() => {
+			throw new Error("credential store read failed");
+		});
+
+		expect(() => candidate.commit()).toThrow("credential store read failed");
+		candidate.rollback();
+
+		expect(registry.find("reload-proxy", "old-model")).toBeDefined();
+		expect(registry.find("reload-proxy", "new-model")).toBeUndefined();
+		expect(await authStorage.peekApiKey("reload-proxy")).toBe("old-models-key");
+		expect(authStorage.getOriginBoundProviders()).toEqual(beforeOriginBound);
+		expect(authStorage.getEndpointOwnedProviders()).toEqual(beforeEndpointOwned);
+	});
+
+	test("quarantines originless stored keys for auth: none keyless openaiCompat providers", async () => {
+		const compatModelsPath = path.join(tempDir, "models-none-compat.json");
+		await Bun.write(
+			compatModelsPath,
+			JSON.stringify({
+				providers: {
+					"compat-none": {
+						auth: "none",
+						api: "openai-completions",
+						baseUrl: "https://moved.example.com/v1",
+						openaiCompat: { baseUrl: "https://moved.example.com/v1" },
+						models: [{ id: "compat-model" }],
+					},
+				},
+			}),
+		);
+		await authStorage.set("compat-none", { type: "api_key", key: "legacy-keyless-key" });
+		const compatRegistry = new ModelRegistry(authStorage, compatModelsPath, undefined, { automaticRefresh: false });
+		try {
+			// The originless legacy row must be rejected before dispatch instead of being sent to
+			// the moved compatibility endpoint; only an explicit rebind may make it usable again.
+			expect(
+				await compatRegistry.getApiKeyForProvider("compat-none", undefined, "https://moved.example.com/v1"),
+			).toBeUndefined();
+			expect(
+				await authStorage.peekApiKey("compat-none", { baseUrl: "https://moved.example.com/v1" }),
+			).toBeUndefined();
+		} finally {
+			await compatRegistry.dispose();
+		}
+	});
+
 	test("rebases provider discovery that drains ahead of a staged reload publication", async () => {
 		const initialConfig = {
 			providers: {
