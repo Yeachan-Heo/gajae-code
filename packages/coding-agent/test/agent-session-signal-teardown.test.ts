@@ -22,8 +22,10 @@ describe("AgentSession.disposeChildSubprocesses (#698 signal teardown)", () => {
 	let releaseTabs: ReturnType<typeof vi.fn>;
 	let disposeKernels: ReturnType<typeof vi.fn>;
 	let disposeVms: ReturnType<typeof vi.fn>;
+	let pendingCleanupReleases: Array<() => void>;
 
 	beforeEach(async () => {
+		pendingCleanupReleases = [];
 		tempDir = TempDir.createSync("@gjc-signal-teardown-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		authStorage.setRuntimeApiKey("anthropic", "test-key");
@@ -47,7 +49,8 @@ describe("AgentSession.disposeChildSubprocesses (#698 signal teardown)", () => {
 		releaseTabs.mockResolvedValue(0);
 		disposeKernels.mockResolvedValue(undefined);
 		disposeVms.mockResolvedValue(undefined);
-		await session?.dispose();
+		while (pendingCleanupReleases.length > 0) pendingCleanupReleases.pop()?.();
+		if (session && !session.isDisposed) await session.dispose();
 		session = undefined;
 		authStorage?.close();
 		authStorage = undefined;
@@ -198,13 +201,23 @@ describe("AgentSession.disposeChildSubprocesses (#698 signal teardown)", () => {
 	});
 
 	it("stays inside the time box when a transition cleanup hangs", async () => {
-		session!.registerToolSessionTransitionCleanup(() => new Promise<void>(() => {}));
+		const pendingCleanup = Promise.withResolvers<void>();
+		let runs = 0;
+		session!.registerToolSessionTransitionCleanup(async () => {
+			runs += 1;
+			await pendingCleanup.promise;
+		});
+		pendingCleanupReleases.push(() => pendingCleanup.resolve());
 
 		const start = Date.now();
 		await session!.disposeChildSubprocesses(20);
 
 		expect(Date.now() - start).toBeLessThan(2_000);
 		expect(disposeKernels).toHaveBeenCalledTimes(1);
+		expect(runs).toBe(1);
+		pendingCleanup.resolve();
+		await session!.dispose();
+		expect(runs).toBe(1);
 	});
 
 	it("does not double-run a tool cleanup that graceful dispose already drained", async () => {
@@ -220,21 +233,52 @@ describe("AgentSession.disposeChildSubprocesses (#698 signal teardown)", () => {
 	});
 
 	it("stays inside the time box when a tool cleanup hangs", async () => {
-		session!.registerToolSessionCleanup(() => new Promise<void>(() => {}));
+		const pendingCleanup = Promise.withResolvers<void>();
+		let runs = 0;
+		session!.registerToolSessionCleanup(async () => {
+			runs += 1;
+			await pendingCleanup.promise;
+		});
+		pendingCleanupReleases.push(() => pendingCleanup.resolve());
 
 		const start = Date.now();
 		await session!.disposeChildSubprocesses(20);
 
 		expect(Date.now() - start).toBeLessThan(2_000);
 		expect(disposeKernels).toHaveBeenCalledTimes(1);
+		expect(runs).toBe(1);
+		pendingCleanup.resolve();
+		await session!.dispose();
+		expect(runs).toBe(1);
 	});
 
-	it("never rejects when a tool cleanup throws", async () => {
-		session!.registerToolSessionCleanup(() => {
-			throw new Error("Python REPL kernel dispose boom");
+	it("propagates a shared cleanup failure to dispose without re-running the cleanup callback", async () => {
+		const cleanupEntered = Promise.withResolvers<void>();
+		const releaseCleanup = Promise.withResolvers<void>();
+		const cleanupFailure = new Error("Python REPL kernel dispose boom");
+		let runs = 0;
+		session!.registerToolSessionCleanup(async () => {
+			runs += 1;
+			cleanupEntered.resolve();
+			await releaseCleanup.promise;
+			throw cleanupFailure;
 		});
+		pendingCleanupReleases.push(() => releaseCleanup.resolve());
 
-		await expect(session!.disposeChildSubprocesses()).resolves.toBeUndefined();
-		expect(disposeKernels).toHaveBeenCalledTimes(1);
+		const disposing = session!.dispose();
+		await cleanupEntered.promise;
+		const teardown = session!.disposeChildSubprocesses();
+		releaseCleanup.resolve();
+
+		await expect(teardown).resolves.toBeUndefined();
+		const disposeError = await disposing.catch((error: unknown) => error);
+		expect(disposeError).toBeInstanceOf(AggregateError);
+		expect((disposeError as AggregateError).message).toContain("tool session cleanups");
+		const cleanupErrors = (disposeError as AggregateError).errors;
+		expect(cleanupErrors).toHaveLength(1);
+		expect(cleanupErrors[0]).toBeInstanceOf(AggregateError);
+		expect((cleanupErrors[0] as AggregateError).message).toBe("Tool session cleanup failed.");
+		expect((cleanupErrors[0] as AggregateError).errors).toEqual([cleanupFailure]);
+		expect(runs).toBe(1);
 	});
 });
