@@ -24,7 +24,7 @@ interface WorkflowStep {
 	name?: string;
 	run?: string;
 	if?: string;
-	with?: { path?: string };
+	with?: { path?: string; name?: string };
 }
 
 interface WorkflowJob {
@@ -102,11 +102,11 @@ describe("Observation CI minimal contract regressions", () => {
 
 	it("uploads every producer provenance sidecar beside the affected native addons", async () => {
 		const workflow = await readWorkflow();
-		const step = workflow.jobs["affected-native"]?.steps?.find(entry => entry.name === "Upload native addon(s)");
-		const uploaded = (step?.with?.path ?? "").split(/\s+/);
-		for (const variant of ["baseline", "modern"]) {
-			expect(uploaded).toContain(`packages/natives/native/pi_natives.linux-x64-${variant}.node.provenance.json`);
-		}
+		const step = workflow.jobs["native-build"]?.steps?.find(entry => entry.name === "Upload native addon");
+		const uploaded = (step?.with?.path ?? "").split(/\r?\n/).map(entry => entry.trim()).filter(Boolean);
+		expect(uploaded).toContain("packages/natives/native/${{ matrix.addon }}");
+		expect(uploaded).toContain("packages/natives/native/${{ matrix.addon }}.provenance.json");
+		expect(step?.with?.name).toBe("dev-native-${{ github.run_id }}-${{ matrix.target }}");
 	});
 
 	it("rebuilds and verifies provenance in native consumers before the shard runs", async () => {

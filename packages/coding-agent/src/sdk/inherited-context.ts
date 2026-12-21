@@ -20,6 +20,8 @@ export interface InheritedContext {
 	agentDir: string;
 	auth: "persisted" | "runtime";
 	authStore: string;
+	/** Persisted credential row the parent binds; absent for sealed runtime credentials. */
+	credentialRowId?: number;
 	enableMcpAutoload: boolean;
 	modelId: string;
 	tools: string[];
@@ -40,13 +42,23 @@ export interface InheritedContextBinding {
 }
 
 export interface InheritedLaunchBinding extends InheritedContextBinding {
+	/** Persisted credential row to bind; absent when the parent authorizes sealed runtime credentials. */
+	credentialRowId?: number;
 	enableMcpAutoload: boolean;
+}
+
+function isCredentialRowId(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
 export function isInheritedLaunchBinding(value: unknown): value is InheritedLaunchBinding {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-	const { enableMcpAutoload, ...binding } = value as Record<string, unknown>;
-	return typeof enableMcpAutoload === "boolean" && isInheritedContextBinding(binding);
+	const { enableMcpAutoload, credentialRowId, ...binding } = value as Record<string, unknown>;
+	return (
+		typeof enableMcpAutoload === "boolean" &&
+		(credentialRowId === undefined || isCredentialRowId(credentialRowId)) &&
+		isInheritedContextBinding(binding)
+	);
 }
 
 function isRuntimeAuthSelector(value: unknown): value is { kind: string; value: string } {
@@ -146,6 +158,7 @@ export function isInheritedContext(value: unknown): value is InheritedContext {
 				"agentDir",
 				"auth",
 				"authStore",
+				"credentialRowId",
 				"enableMcpAutoload",
 				"modelId",
 				"tools",
@@ -174,6 +187,7 @@ export function isInheritedContext(value: unknown): value is InheritedContext {
 		(item.depth === undefined ||
 			(typeof item.depth === "number" && Number.isInteger(item.depth) && item.depth >= 0 && item.depth <= 64)) &&
 		typeof item.enableMcpAutoload === "boolean" &&
+		(item.credentialRowId === undefined || isCredentialRowId(item.credentialRowId)) &&
 		typeof item.authStore === "string" &&
 		/^[a-f0-9]{64}$/.test(item.authStore) &&
 		typeof item.modelId === "string" &&
@@ -229,6 +243,7 @@ function signature(key: string, binding: InheritedContextBinding, context: Inher
 				context.agentDir,
 				context.auth,
 				context.authStore,
+				context.credentialRowId,
 				context.enableMcpAutoload,
 				context.modelId,
 				context.tools,
@@ -324,6 +339,10 @@ export class InheritedContextGate {
 		return this.#binding.enableMcpAutoload;
 	}
 
+	get credentialRowId(): number | undefined {
+		return this.#binding.credentialRowId;
+	}
+
 	constructor(key: string, binding: InheritedLaunchBinding, agentDir: string, modelId: string) {
 		this.#key = key;
 		this.#binding = Object.freeze({ ...binding });
@@ -347,6 +366,12 @@ export class InheritedContextGate {
 		this.#installListeners.add(listener);
 		if (this.#context) listener(this.#context, this.#runtimeAuth);
 		return () => this.#installListeners.delete(listener);
+	}
+
+	/** Parent-authorized MCP server implementation identities; undefined until the signed context is installed. */
+	authorizedMcpToolIdentities(): ReadonlySet<string> | undefined {
+		if (!this.#context) return undefined;
+		return new Set(Object.values(this.#context.mcpTools));
 	}
 
 	/** Returns only the authenticated exact run; never grants generic operator authority. */
@@ -396,6 +421,9 @@ export class InheritedContextGate {
 			binding.grantEpoch !== this.#binding.grantEpoch ||
 			frame.context.agentDir !== this.#agentDir ||
 			frame.context.authStore !== this.#authStore ||
+			(frame.context.credentialRowId !== undefined &&
+				this.credentialRowId !== undefined &&
+				frame.context.credentialRowId !== this.credentialRowId) ||
 			frame.context.enableMcpAutoload !== this.enableMcpAutoload ||
 			frame.context.modelId !== this.#modelId ||
 			typeof frame.signature !== "string" ||

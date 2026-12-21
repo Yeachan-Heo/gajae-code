@@ -265,6 +265,12 @@
       let filterMode = 'default';
       let searchQuery = '';
 
+      const SILENT_ABORT_MARKER = '__gjc.silent_abort__';
+
+      function isSilentAbort(msg) {
+        return msg.stopReason === 'aborted' && msg.errorMessage === SILENT_ABORT_MARKER;
+      }
+
       function hasTextContent(content) {
         if (typeof content === 'string') return content.trim().length > 0;
         if (Array.isArray(content)) {
@@ -341,7 +347,7 @@
           if (entry.type === 'message' && entry.message.role === 'assistant') {
             const msg = entry.message;
             const hasText = hasTextContent(msg.content);
-            const isErrorOrAborted = msg.stopReason && msg.stopReason !== 'stop' && msg.stopReason !== 'toolUse';
+            const isErrorOrAborted = msg.stopReason && msg.stopReason !== 'stop' && msg.stopReason !== 'toolUse' && !isSilentAbort(msg);
             if (!hasText && !isErrorOrAborted) return false;
           }
 
@@ -510,10 +516,10 @@
               if (textContent) {
                 return labelHtml + `<span class="tree-role-assistant">assistant:</span> ${escapeHtml(textContent)}`;
               }
-              if (msg.stopReason === 'aborted') {
+              if (msg.stopReason === 'aborted' && !isSilentAbort(msg)) {
                 return labelHtml + `<span class="tree-role-assistant">assistant:</span> <span class="tree-muted">(aborted)</span>`;
               }
-              if (msg.errorMessage) {
+              if (msg.errorMessage && !isSilentAbort(msg)) {
                 return labelHtml + `<span class="tree-role-assistant">assistant:</span> <span class="tree-error">${escapeHtml(truncate(msg.errorMessage))}</span>`;
               }
               return labelHtml + `<span class="tree-role-assistant">assistant:</span> <span class="tree-muted">(no text)</span>`;
@@ -1779,6 +1785,7 @@
           }
 
           if (msg.role === 'assistant') {
+            if (isSilentAbort(msg) && msg.content.length === 0) return '';
             let html = `<div class="assistant-message" id="${entryId}">${copyBtnHtml}${tsHtml}`;
 
             for (const block of msg.content) {
@@ -1799,7 +1806,7 @@
             }
 
             if (msg.stopReason === 'aborted') {
-              html += '<div class="error-text">Aborted</div>';
+              if (!isSilentAbort(msg)) html += '<div class="error-text">Aborted</div>';
             } else if (msg.stopReason === 'error') {
               html += `<div class="error-text">Error: ${escapeHtml(msg.errorMessage || 'Unknown error')}</div>`;
             }

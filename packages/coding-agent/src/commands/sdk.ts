@@ -1297,8 +1297,9 @@ export async function runSessionHost(
 				sessionManagerTransferred = true;
 				const sessionOptions: Parameters<typeof createLifecycleSession>[0] = {
 					inheritedContext,
-					// The full context arrives after registration, too late to prevent MCP connections.
-					// Deny managed delivery without disabling the SDK lifecycle identity stream.
+					// Hosted-child MCP discovery is deferred until the signed inherited context
+					// installs. Deny managed notification delivery without disabling the SDK
+					// lifecycle identity stream.
 					...(inheritedContext
 						? { enableMcpAutoload: inheritedContext.enableMcpAutoload, notificationHostModeSupported: false }
 						: {}),
@@ -1386,7 +1387,7 @@ export async function runSessionHost(
 		throw failure;
 	}
 	const { parsed } = opened;
-	const { session, startDeferredMemoryBackend } = created;
+	const { session, startDeferredMemoryBackend, startDeferredMcpConfig } = created;
 	let lifecycleTranscriptPath: string | undefined;
 	session.registerToolSessionTransitionCleanup(async () => {
 		await session.sessionManager.ensureOnDisk();
@@ -1694,9 +1695,18 @@ export async function runSessionHost(
 		});
 	});
 	await startupCommitWrite;
-	if (inheritedContext && !(await inheritedContext.awaitInstallation(10_000))) {
-		await requestSessionStop();
-		return;
+	if (inheritedContext) {
+		if (!(await inheritedContext.awaitInstallation(10_000))) {
+			await requestSessionStop();
+			return;
+		}
+		if (startDeferredMcpConfig) {
+			try {
+				await startDeferredMcpConfig();
+			} catch (error) {
+				logger.warn("Hosted child MCP startup failed", { error: String(error) });
+			}
+		}
 	}
 	// Readiness is published; the session is live. Memory startup issues one LLM
 	// request per queued rollout, so it must run outside the readiness window and

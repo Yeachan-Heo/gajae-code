@@ -8,6 +8,7 @@ import { startServer } from "./server";
 
 export {
 	getDashboardStats,
+	getInitialPrefixDashboardStats,
 	getTotalMessageCount,
 	type SyncOptions,
 	type SyncProgress,
@@ -24,6 +25,8 @@ export type {
 	CacheMissCause,
 	DashboardStats,
 	FolderStats,
+	InitialPrefixModelStats,
+	InitialPrefixStats,
 	MessageStats,
 	ModelPerformancePoint,
 	ModelStats,

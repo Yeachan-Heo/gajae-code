@@ -89,6 +89,7 @@ async function fixture(
 		agentDir: root,
 		auth: "persisted",
 		authStore: credentialStoreFingerprint("test-store"),
+		credentialRowId: 1,
 		enableMcpAutoload: true,
 		modelId: "fixture/child",
 		tools: ["read", "write", "bash"],
@@ -125,6 +126,7 @@ async function fixture(
 	let recoverLaunchResult: SpawnLaunchRecovery = recovery;
 	let recoverLaunchLocator: { childSessionId: string; cwd: string } | undefined;
 	let rejectSeed = false;
+	let launchCleanupUnproven = false;
 	let closeReleases = true;
 	let beforeClose: (() => Promise<void>) | undefined;
 	let beforeVerify: (() => Promise<void>) | undefined;
@@ -234,6 +236,13 @@ async function fixture(
 			async launch(input) {
 				launchCount++;
 				launchEnvironment = { ...input.inheritedEnv, ...input.env };
+				if (launchCleanupUnproven)
+					return {
+						ok: false,
+						code: "substrate_proof_failed",
+						message: "tmux substrate cleanup could not be verified",
+						cleanupUnproven: true,
+					};
 				const request = readSessionLifecycleLaunchRequest(input.env!.GJC_SDK_LIFECYCLE_REQUEST!);
 				childId = request.sessionId;
 				launchRequestCwd = request.cwd;
@@ -413,6 +422,9 @@ async function fixture(
 		},
 		setCloseReleases(value: boolean) {
 			closeReleases = value;
+		},
+		setLaunchCleanupUnproven(value: boolean) {
+			launchCleanupUnproven = value;
 		},
 		setBeforeClose(value: () => Promise<void>) {
 			beforeClose = value;
@@ -1269,6 +1281,23 @@ describe("connection-owned parent spawn admission", () => {
 		}
 	});
 
+	it("keeps a cleanup-unproven managed launch in the root cap until recovery proves absence", async () => {
+		const f = await fixture();
+		try {
+			f.setLaunchCleanupUnproven(true);
+			await expect(f.spawn("unproven-launch")).rejects.toMatchObject({ code: "terminal_uncertain" });
+			const claim = (await f.store()).claims().find(c => c.failure?.code === "substrate_cleanup_unproven");
+			expect(claim?.state).toBe("uncertain");
+			expect(claim?.substrateProof).toBeUndefined();
+			expect((await f.store()).listAuthorities()).toEqual([]);
+			f.setLaunchCleanupUnproven(false);
+			for (let i = 0; i < HOSTED_CHILDREN_PER_ROOT - 1; i++) await f.spawn(`replacement-${i}`);
+			await expect(f.spawn("excess")).rejects.toMatchObject({ code: "capacity" });
+		} finally {
+			await f.dispose();
+		}
+	});
+
 	it("releases a no-proof parent launch only after the provider proves it absent", async () => {
 		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-absent-"));
 		const store = new SpawnAuthorityStore(root, await getBrokerIdentityKey(root));
@@ -1718,6 +1747,7 @@ describe("connection-owned parent spawn admission", () => {
 		const ambient = {
 			...installPaths,
 			...profileSelectors,
+			PATHEXT: ".COM;.EXE;.BAT;.CMD",
 			GJC_PARENT_ADMISSION_DUMMY_CREDENTIAL: "broker-ambient-secret",
 			GJC_NOTIFY: "off",
 			GJC_NOTIFICATIONS: "1",
@@ -1732,6 +1762,7 @@ describe("connection-owned parent spawn admission", () => {
 			expect(f.environment).toMatchObject({
 				...installPaths,
 				...profileSelectors,
+				PATHEXT: ".COM;.EXE;.BAT;.CMD",
 				GJC_NOTIFY: "off",
 				GJC_NOTIFICATIONS: "0",
 				GJC_SPAWNED_BY_SESSION: "parent-session",

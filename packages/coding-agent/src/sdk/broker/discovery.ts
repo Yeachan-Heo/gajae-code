@@ -436,6 +436,13 @@ export interface BrokerDiscovery {
 	 */
 	filtersEmbeddedLaunchEnv?: 1;
 	/**
+	 * The broker serves the durable session exit-receipt operations. Absent on a
+	 * broker built before them: `ensureBroker` replaces it, also when its package
+	 * version is the same, so receipt commands are not routed to a transport that
+	 * rejects them as `unknown_operation`.
+	 */
+	exitReceipts?: 1;
+	/**
 	 * The broker maintains the private ACP parent-enrollment bootstrap and issues
 	 * ACP parent capabilities for qualifying connections. Absent on a broker built
 	 * before ACP hosted-parent enrollment: `ensureBroker` replaces it, also when

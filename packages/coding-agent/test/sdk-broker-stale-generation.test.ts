@@ -191,6 +191,30 @@ describe("sdk broker stale-generation fence (#5227)", () => {
 	);
 
 	test(
+		"ensureBroker replaces a same-version broker that predates exit receipt operations",
+		async () => {
+			const agentDir = await fs.mkdtemp(path.join(import.meta.dir, "../.tmp-oldreceipts-"));
+			const oldBroker = new Broker({ agentDir });
+			try {
+				const old = await oldBroker.start();
+				const { exitReceipts: _exitReceipts, ...record } = old;
+				await fs.writeFile(brokerDiscoveryPath(agentDir), JSON.stringify(record));
+				expect((await readBrokerDiscovery(agentDir))?.exitReceipts).toBeUndefined();
+
+				const fresh = await ensureBroker({ agentDir });
+				expect(fresh.packageGeneration).toBe(old.packageGeneration);
+				expect(fresh.ownerId).not.toBe(old.ownerId);
+				expect(fresh.exitReceipts).toBe(1);
+			} finally {
+				await oldBroker.stop().catch(() => {});
+				await shutdownPublishedBroker(agentDir);
+				await fs.rm(agentDir, { recursive: true, force: true });
+			}
+		},
+		BROKER_TEST_TIMEOUT_MS,
+	);
+
+	test(
 		"ensureBroker replaces a same-version broker that lacks ACP parent enrollment",
 		async () => {
 			const agentDir = await fs.mkdtemp(path.join(import.meta.dir, "../.tmp-oldacp-"));

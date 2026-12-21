@@ -138,7 +138,7 @@ describe("focused sub-session", () => {
 			const ctx = {
 				editor,
 				settings: { getAgentDir: () => "/tmp" },
-				session: {},
+				session: { getSessionAgentDir: () => "/tmp" },
 				sessionManager: { getEntries: () => [] },
 				keybindings: { getKeys: () => ["ctrl+s"] },
 				ui: {

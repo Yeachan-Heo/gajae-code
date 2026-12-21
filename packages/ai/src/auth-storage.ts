@@ -1796,6 +1796,7 @@ export class AuthStorage {
 	#runtimeOverrides: Map<string, string> = new Map();
 	#persistedCredentialsRequired = false;
 	#persistedCredentialProvider: string | undefined;
+	#persistedCredentialRowId: number | undefined;
 	#inheritedRuntimeAuthProviders = new Set<string>();
 	#inheritedRuntimeApiKeyProviders = new Set<string>();
 	#configOverrides: Map<string, string> = new Map();
@@ -2732,9 +2733,18 @@ export class AuthStorage {
 	}
 
 	/** Hosted children cannot adopt a host process's ambient or runtime credential authority. */
-	requirePersistedCredentials(provider: string): void {
-		this.#persistedCredentialsRequired = true;
+	requirePersistedCredentials(provider: string, credentialRowId?: number): void {
 		const canonical = resolveOAuthStorageProvider(provider);
+		if (credentialRowId !== undefined && (!Number.isSafeInteger(credentialRowId) || credentialRowId < 1))
+			throw new Error("Hosted children require a valid persisted credential row.");
+		if (this.#persistedCredentialRowId !== undefined && credentialRowId !== this.#persistedCredentialRowId)
+			throw new Error("Inherited credential row cannot be changed.");
+		if (this.#persistedCredentialRowId === undefined && credentialRowId !== undefined) {
+			if (!this.#getStoredCredentials(canonical).some(entry => entry.id === credentialRowId))
+				throw new Error("Hosted children require the parent's persisted credential row.");
+			this.#persistedCredentialRowId = credentialRowId;
+		}
+		this.#persistedCredentialsRequired = true;
 		if (this.#persistedCredentialProvider !== undefined && this.#persistedCredentialProvider !== canonical)
 			throw new Error("Inherited credential provider cannot be changed.");
 		this.#persistedCredentialProvider = canonical;
@@ -2762,6 +2772,8 @@ export class AuthStorage {
 		if (
 			(this.#persistedCredentialProvider !== undefined && this.#persistedCredentialProvider !== provider) ||
 			(!inheritedRuntimeAllowed && hasRuntimeAuthority) ||
+			(this.#persistedCredentialRowId !== undefined &&
+				!this.#getStoredCredentials(provider).some(entry => entry.id === this.#persistedCredentialRowId)) ||
 			this.#hasConfigOverride(provider, owner) ||
 			(!inheritedRuntimeApiKey &&
 				credentials.some(credential => credential.type === "api_key" && isStoredApiKeyReference(credential.key))) ||
@@ -2850,6 +2862,25 @@ export class AuthStorage {
 		const session = this.#getSessionCredential(storageProvider, sessionId);
 		if (!session) return undefined;
 		return this.#getStoredCredentials(storageProvider)[session.index]?.id;
+	}
+
+	/**
+	 * Resolve the stored row that currently represents this parent session's effective
+	 * persisted account, including an explicit /credential sticky selection.
+	 */
+	getEffectivePersistedCredentialRowId(
+		provider: string,
+		sessionId: string | undefined,
+		options?: Pick<AuthApiKeyOptions, "owner" | "baseUrl">,
+	): number | undefined {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		if (!sessionId) return undefined;
+		const sticky = this.#getSessionCredential(storageProvider, sessionId);
+		if (sticky) {
+			const row = this.#getStoredCredentials(storageProvider)[sticky.index];
+			if (row && row.credential.type === sticky.type) return row.id;
+		}
+		return this.getProspectiveCredentialRowId(storageProvider, sessionId, options);
 	}
 
 	/** Fence asynchronous work against explicit soft account switches, including switch-away-and-back. */
@@ -4053,6 +4084,16 @@ export class AuthStorage {
 		options?: AuthApiKeyOptions,
 		sessionId?: string,
 	): IndexedStoredCredential | undefined {
+		if (this.#persistedCredentialsRequired && this.#persistedCredentialRowId !== undefined) {
+			const storageProvider = resolveOAuthStorageProvider(provider);
+			if (this.#persistedCredentialProvider !== storageProvider)
+				throw new Error("Hosted children require the parent's persisted credential provider.");
+			const stored = this.#getStoredCredentials(storageProvider);
+			const index = stored.findIndex(entry => entry.id === this.#persistedCredentialRowId);
+			const entry = index < 0 ? undefined : stored[index];
+			if (!entry) throw new Error("Hosted children require the parent's persisted credential row.");
+			return { id: entry.id, credential: entry.credential, index, revision: entry.revision };
+		}
 		const selector = this.#getCredentialSelector(provider, options, sessionId);
 		if (!selector) return undefined;
 		this.#assertCredentialSelectorUsable(resolveOAuthStorageProvider(provider), selector, options?.owner);

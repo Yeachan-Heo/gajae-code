@@ -1,7 +1,7 @@
 import { parseModelString } from "../config/model-resolver";
 import { type AgentSession, isSessionDisposalIncompleteError } from "../session/agent-session";
 import { markHostedParent, markLifecycleParent } from "../session/primary-control-surface";
-import { type CreateAgentSessionOptions, createAgentSession } from "./session";
+import { type CreateAgentSessionOptions, createAgentSession, type DeferredMcpConfigStartupResult } from "./session";
 import {
 	lifecycleMcpStartupTimeoutOption,
 	lifecycleStartupCapabilityOption,
@@ -20,6 +20,8 @@ export type CreateLifecycleAgentSessionResult =
 			 * caller MUST run it only after readiness is published.
 			 */
 			startDeferredMemoryBackend: () => Promise<void>;
+			/** Starts MCP discovery/connection deferred until inherited policy installs. */
+			startDeferredMcpConfig?: () => Promise<DeferredMcpConfigStartupResult>;
 	  }
 	| {
 			capability: SdkStartupCapability;
@@ -196,6 +198,9 @@ export async function createLifecycleAgentSession(
 			capability,
 			rollback,
 			startDeferredMemoryBackend: result.startDeferredMemoryBackend,
+			...(result.startDeferredMcpConfig === undefined
+				? {}
+				: { startDeferredMcpConfig: result.startDeferredMcpConfig }),
 		};
 	} catch (error) {
 		if (hasConstructionCleanupDiagnostic(error)) cleanupComplete = false;

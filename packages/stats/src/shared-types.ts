@@ -167,6 +167,35 @@ export interface CacheMissAttribution {
 }
 
 /**
+ * Per-model initial-request prefix size and warm-start rate.
+ * Counterpart to {@link CacheMissAttribution}, which filters out `prefix_change = 'initial'`.
+ */
+export interface InitialPrefixModelStats {
+	provider: string;
+	model: string;
+	initialRequests: number;
+	warmInitialRequests: number;
+	warmStartRate: number;
+	avgInitialInputTokens: number;
+	medianInitialInputTokens: number;
+	avgInitialCacheReadTokens: number;
+}
+
+/**
+ * Aggregate initial-request (`prefix_change = 'initial'`) prefix and warm-start statistics.
+ */
+export interface InitialPrefixStats {
+	initialRequests: number;
+	warmInitialRequests: number;
+	coldInitialRequests: number;
+	warmStartRate: number;
+	avgInitialInputTokens: number;
+	medianInitialInputTokens: number;
+	avgInitialCacheReadTokens: number;
+	byModel: InitialPrefixModelStats[];
+}
+
+/**
  * Provider-failure cost over a window: how often requests fail or abort, and
  * how many prompt tokens the request right after a failure re-paid because it
  * missed the prompt cache entirely.

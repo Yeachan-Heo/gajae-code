@@ -13,6 +13,8 @@ const BROKER_OPERATIONS = new Set([
 	"broker.diagnostics",
 	"session.list",
 	"session.get_endpoint",
+	"session.exit_receipt",
+	"session.acknowledge_exit_receipt",
 	"session.create",
 	"session.fork",
 	"session.revise",

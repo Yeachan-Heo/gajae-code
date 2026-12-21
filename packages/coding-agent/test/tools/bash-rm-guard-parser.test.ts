@@ -11,7 +11,17 @@ import {
 
 const home = "/home/agent";
 const sessionRoot = `${home}/work/repo`;
-const options = { home, sessionRoot, cwd: "/tmp", env: { HOME: home }, platform: "linux" as const };
+// Pin the Linux mount table to the root filesystem. Left unset, the guard reads the
+// host's /proc/self/mountinfo, and a host with /home on its own partition turns a
+// plain `rm -rf /home/AGENT*` into a "crosses a mounted alias" block.
+const options = {
+	home,
+	sessionRoot,
+	cwd: "/tmp",
+	env: { HOME: home },
+	platform: "linux" as const,
+	linuxMountPoints: ["/"],
+};
 
 describe("recursive deletion preflight (parser only)", () => {
 	it.each([

@@ -1,6 +1,7 @@
 import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as util from "node:util";
 import {
 	Agent,
 	type AgentEvent,
@@ -74,6 +75,7 @@ import { resolveProfileBindings } from "../config/model-profiles";
 import { kNoAuth, ModelRegistry } from "../config/model-registry";
 import {
 	formatModelString,
+	type ModelMatchPreferences,
 	parseModelPattern,
 	parseModelString,
 	refreshMissingQualifiedModelProviders,
@@ -169,6 +171,7 @@ import {
 	type OptionalRuntimeServicesOverrides,
 } from "../runtime/optional-runtime-services";
 import {
+	computeMCPImplementationIdentity,
 	DeferredMCPTool,
 	isMCPStartupTimeoutError,
 	loadAllMCPConfigs,
@@ -259,6 +262,7 @@ import {
 	computeEssentialBuiltinNames,
 	createTools,
 	HIDDEN_TOOLS,
+	hasMcpCatalogSource,
 	LazyAgentTool,
 	resolveEffectiveDiscoveryMode,
 	type Tool,
@@ -661,8 +665,10 @@ export interface CreateAgentSessionOptions {
 	 * Whether conventional MCP autoload is enabled for a top-level standalone
 	 * session (default: true). When false, native user `~/.gjc/agent/mcp.json`
 	 * and project `.gjc/mcp.json` registrations are not discovered or connected
-	 * at startup. Plugin-bundle MCPs and `mcpConfigPath` exact-file sessions
-	 * are unaffected. CLI: `--no-mcp`.
+	 * at startup or after a `move_session` rescope. Plugin-bundle MCPs and `mcpConfigPath` exact-file sessions
+	 * are unaffected. CLI: `--no-mcp`. With no `mcpConfigPath` and no supplied or
+	 * inherited manager either, MCP-only tool discovery is turned off because no
+	 * catalog can reach the session. A task child receives its parent's value.
 	 */
 	enableMcpAutoload?: boolean;
 	/**
@@ -1719,6 +1725,35 @@ function validateAutomationTools(options: CreateAgentSessionOptions): Automation
 	return automationTools;
 }
 
+/** Match a resolved model against a persisted chain selector under the saved-chain resolver's semantics. */
+function modelMatchesSavedSelector(
+	model: Model<Api>,
+	selector: string,
+	options: {
+		availableModels: Model<Api>[];
+		modelRegistry: ModelRegistry;
+		settings: Settings;
+		matchPreferences: ModelMatchPreferences;
+		sessionId?: string;
+		credentialSessionId?: string;
+		aliasIntent?: "preset-equivalent";
+	},
+): boolean {
+	const resolved = resolveModelRoleValue(selector, options.availableModels, {
+		settings: options.settings,
+		matchPreferences: options.matchPreferences,
+		modelRegistry: options.modelRegistry,
+		sessionId: options.sessionId,
+		credentialSessionId: options.credentialSessionId,
+		...(options.aliasIntent ? { aliasIntent: options.aliasIntent } : {}),
+	}).model;
+	return (
+		resolved !== undefined &&
+		resolved.provider.toLowerCase() === model.provider.toLowerCase() &&
+		resolved.id.toLowerCase() === model.id.toLowerCase()
+	);
+}
+
 /** User/global `mcp.enableProjectConfig` only. A project file cannot set it.
  *  Unset keeps non-stdio project MCP and does not approve a project stdio spawn.
  */
@@ -1798,6 +1833,17 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const cwd = options.cwd ?? getProjectDir();
 	const explicitMcpConfigPath = !isCanonicalSubSession && !options.mcpManager ? options.mcpConfigPath : undefined;
 	const lifecycleMcpOrigin = options.lifecycleMcpOrigin === true && explicitMcpConfigPath !== undefined;
+	const mcpCatalogSourceAvailable = hasMcpCatalogSource({
+		enableMcpAutoload: options.enableMcpAutoload,
+		hasSuppliedMcpManager:
+			options.mcpManager !== undefined || (isCanonicalSubSession && options.inheritedMcpManager !== undefined),
+		// Inline bridge tools are deferred behind discovery like a manager's catalog; an
+		// ordinary custom tool that merely uses an `mcp__` name is not a catalog.
+		hasInlineMcpBridgeTools: options.customTools?.some(isMCPBridgeTool) ?? false,
+		// Canonical children skip conventional autoload, so the parent's autoload setting is
+		// not a catalog source unless a usable manager is actually handed to the child.
+		conventionalAutoloadAllowed: !isCanonicalSubSession,
+	});
 	const agentDir = options.agentDir ?? options.settings?.getAgentDir() ?? getDefaultAgentDir();
 	const profileAuthority =
 		options.profileAuthority ??
@@ -1895,7 +1941,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		throw discoveredAuthStorage.error;
 	}
 	const authStorage = discoveredAuthStorage.value;
-	if (inheritedModel) authStorage.requirePersistedCredentials(inheritedModel.provider);
+	if (inheritedModel)
+		authStorage.requirePersistedCredentials(inheritedModel.provider, options.inheritedContext?.credentialRowId);
 	const startupCredentialDisabledEvents = startupCredentialDisabledEventsByAuthStorage.get(authStorage) ?? [];
 	startupCredentialDisabledEventsByAuthStorage.delete(authStorage);
 	const preserveCredentialDisabledEventsForRetry = (): void => {
@@ -2564,6 +2611,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// first attempt may have cached a previous endpoint's rows, which cleanup and discovery skip.
 		// Cleared only by an exact rebind with current-endpoint evidence.
 		let selectionInterrupted = false;
+		// Selector that produced the restored saved-chain model, so a commit-interrupted restore can
+		// validate the model under that entry's semantics (concrete id, fallback entry, or glob).
+		let restoredSavedSelector: string | undefined;
 		const restoreSavedModelProviders = async (selectors: readonly string[], discover: boolean): Promise<boolean> => {
 			const providers = new Set(selectors.map(entry => parseModelString(entry)?.provider));
 			for (const provider of providers) {
@@ -2618,6 +2668,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			releaseSavedModelRestore?.();
 			releaseSavedModelRestore = undefined;
 		};
+		// A bare saved alias has no provider prefix for discovery; its persisted scalar default
+		// names the provider whose endpoint must be refreshed before the alias can resolve.
+		const restoreDiscoverySelectors = (selectors: readonly string[]): readonly string[] => {
+			const fallback = existingSession.models.default;
+			if (!fallback || !parseModelString(fallback) || !selectors.some(selector => !parseModelString(selector)))
+				return selectors;
+			return [...selectors, fallback];
+		};
 		if (
 			(startupRegistryMutationAuthorized || options.refreshSavedModelProviders === true) &&
 			(!options.credentialSelector || options.credentialSelector.provider) &&
@@ -2627,8 +2685,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		) {
 			// Discover after credential replay but before taking the default-role snapshot: the
 			// configured default may itself be the model this lookup makes available.
-			if (options.refreshSavedModelProviders === true) await beginSavedModelRestore(defaultModelEntries, true, true);
-			else await refreshMissingQualifiedModelProviders(defaultModelEntries, modelRegistry, credentialSessionId);
+			const discoverySelectors = restoreDiscoverySelectors(defaultModelEntries);
+			if (options.refreshSavedModelProviders === true) await beginSavedModelRestore(discoverySelectors, true, true);
+			else await refreshMissingQualifiedModelProviders(discoverySelectors, modelRegistry, credentialSessionId);
 		}
 		const modelMatchPreferences = {
 			usageOrder: settings.getStorage()?.getModelUsageOrder(),
@@ -2746,6 +2805,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					];
 				}
 				model = restoredDefaultResolution.model;
+				restoredSavedSelector = model ? defaultModelEntries[restoredDefaultResolution.activeIndex] : undefined;
 				// Track if the model was successfully resolved before preference filtering
 				const savedModelWasResolved = !!model;
 				savedDefaultCredentialUnavailable =
@@ -2760,6 +2820,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// another provider would strand it without any error.
 				if (model && preferredCredentialProvider && model.provider !== preferredCredentialProvider) {
 					model = undefined;
+					restoredSavedSelector = undefined;
 				}
 				savedDefaultWasUnresolved = !model;
 				if (!model && resumeModelBehavior !== "useCurrentDefault") {
@@ -2779,6 +2840,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							(!preferredCredentialProvider || recovery.model.provider === preferredCredentialProvider)
 						) {
 							model = recovery.model;
+							restoredSavedSelector = undefined;
 							recoveredSessionDefault = recovery;
 							startupActiveModelProfile = undefined;
 							modelFallbackMessage =
@@ -2823,6 +2885,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// defaultRoleSpec.model already comes from modelRegistry.getAvailable(),
 				// so re-validating auth here just repeats the expensive lookup path.
 				model = settingsDefaultModel;
+				restoredSavedSelector = undefined;
 			});
 		}
 
@@ -3236,13 +3299,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				let nextManager: MCPManager | undefined;
 				const projectMcp = nativeProjectMcpAutoload(settings);
 				try {
-					const loaded = await loadAllMCPConfigs(to, {
-						agentDir,
-						enableProjectConfig: projectMcp.enableProjectConfig,
-						autoloadOnly: true,
-						nativeOnly: true,
-						settings,
-					});
+					// `--no-mcp` covers the whole session: a rescope must not autoload the
+					// target's conventional configs after startup skipped them.
+					const loaded =
+						options.enableMcpAutoload === false
+							? { configs: {}, sources: {} }
+							: await loadAllMCPConfigs(to, {
+									agentDir,
+									enableProjectConfig: projectMcp.enableProjectConfig,
+									autoloadOnly: true,
+									nativeOnly: true,
+									settings,
+								});
 					omitUnapprovedProjectStdio(loaded.configs, loaded.sources, projectMcp.allowProjectStdio);
 					const { configs: pluginConfigs } = await buildPluginMcpConfigs({ cwd: to });
 					const pluginNames = new Set(Object.keys(pluginConfigs));
@@ -3438,6 +3506,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				return !requestedToolNames || requestedToolNames.includes("edit");
 			},
 			skipPythonPreflight: options.skipPythonPreflight,
+			enableMcpAutoload: options.enableMcpAutoload,
+			mcpCatalogSourceAvailable,
 			// Getters, not snapshots: subagents launched after a rescope inherit the
 			// CURRENT cwd's context files, skills, and tree rather than the launch
 			// root's, which would otherwise pair the new cwd with retired instructions.
@@ -3972,6 +4042,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					configs: Record<string, MCPServerConfig>;
 					sources: Record<string, SourceMeta>;
 					conventionalConfigs: Record<string, MCPServerConfig>;
+					pluginNames?: ReadonlySet<string>;
+					pluginProvenance?: ReadonlyMap<string, GjcPluginMcpServerProvenance>;
+					hosted?: { inheritedContext: InheritedContextGate };
 			  }
 			| undefined;
 
@@ -4272,6 +4345,107 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 			return result;
 		};
+		const discoverHostedChildMcp = async (gate: InheritedContextGate) => {
+			const identities = gate.authorizedMcpToolIdentities();
+			if (!identities) throw new Error("Inherited MCP authority is not installed.");
+			const projectMcp = nativeProjectMcpAutoload(settings);
+			let conventionalConfigs: Record<string, MCPServerConfig> = {};
+			let conventionalSources: Record<string, SourceMeta> = {};
+			if (enableMcpAutoload) {
+				try {
+					const loaded = await loadAllMCPConfigs(cwd, {
+						agentDir,
+						enableProjectConfig: projectMcp.enableProjectConfig,
+						autoloadOnly: true,
+						nativeOnly: true,
+						settings,
+					});
+					omitUnapprovedProjectStdio(loaded.configs, loaded.sources, projectMcp.allowProjectStdio);
+					conventionalConfigs = loaded.configs;
+					conventionalSources = loaded.sources;
+					for (const warning of loaded.warnings) {
+						logger.warn("MCP conventional discovery warning", { warning });
+					}
+					if (loaded.configurationWarning) {
+						logger.warn("MCP configuration unavailable.");
+					}
+				} catch (error) {
+					logger.warn("Failed to discover conventional MCP servers", { error: safeErrorForLog(error) });
+				}
+			}
+			let pluginConfigs: Record<string, MCPServerConfig> = {};
+			let pluginMcpProvenance: ReadonlyMap<string, GjcPluginMcpServerProvenance> = new Map();
+			try {
+				const pluginResult = await buildPluginMcpConfigs({ cwd });
+				pluginConfigs = pluginResult.configs;
+				pluginMcpProvenance = pluginResult.serverProvenance;
+				for (const q of pluginResult.quarantine) {
+					gjcFindings.add({
+						identity: q.identity,
+						surfaceId: q.surfaceId,
+						code: q.code,
+						message: q.message,
+						decision: "quarantined",
+						provenance: { source: "plugin-bundle", plugin: q.plugin },
+					});
+					logger.warn("Quarantined GJC plugin MCP", {
+						plugin: q.plugin,
+						surfaceId: q.surfaceId,
+						code: q.code,
+					});
+				}
+			} catch (error) {
+				gjcProducersComplete = false;
+				const cleanupDiagnostic = safeReadCleanupDiagnostic(error);
+				logger.warn("Failed to wire GJC plugin MCP servers", {
+					error: safeErrorForLog(error),
+					cleanupDiagnostic: safeCleanupDiagnosticForLog(cleanupDiagnostic),
+				});
+			}
+			const pluginNames = new Set(Object.keys(pluginConfigs));
+			const mergedConfigs = { ...conventionalConfigs, ...pluginConfigs };
+			const mergedSources = {
+				...conventionalSources,
+				...Object.fromEntries(
+					Object.keys(pluginConfigs).map(name => [
+						name,
+						{ provider: "gjc-plugins", providerName: "GJC plugin bundle", level: "project" as const },
+					]),
+				),
+			} as Record<string, SourceMeta>;
+			const filter = (configs: Record<string, MCPServerConfig>, sources: Record<string, SourceMeta>) => {
+				const filteredConfigs: Record<string, MCPServerConfig> = {};
+				const filteredSources: Record<string, SourceMeta> = {};
+				for (const [name, config] of Object.entries(configs)) {
+					let identity: string;
+					try {
+						identity = computeMCPImplementationIdentity(name, config);
+					} catch {
+						continue;
+					}
+					if (!identities.has(identity)) continue;
+					filteredConfigs[name] = config;
+					const source = sources[name];
+					if (source) filteredSources[name] = source;
+				}
+				return { configs: filteredConfigs, sources: filteredSources };
+			};
+			const filteredConventional = filter(conventionalConfigs, conventionalSources);
+			const filteredMerged = filter(mergedConfigs, mergedSources);
+			const filteredPluginNames = new Set(
+				[...pluginNames].filter(name => Object.hasOwn(filteredMerged.configs, name)),
+			);
+			const filteredPluginProvenance = new Map(
+				[...pluginMcpProvenance].filter(([name]) => filteredPluginNames.has(name)),
+			);
+			return {
+				mergedConfigs: filteredMerged.configs,
+				mergedSources: filteredMerged.sources,
+				conventionalConfigs: filteredConventional.configs,
+				pluginNames: filteredPluginNames,
+				pluginProvenance: filteredPluginProvenance,
+			};
+		};
 		if (explicitMcpConfigPath !== undefined) {
 			const owned = new MCPManager(cwd, null, {
 				toolsOnly: true,
@@ -4306,6 +4480,25 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					logger.warn("MCP tools could not be loaded.");
 				}
 			}
+		} else if (options.inheritedContext && !mcpManager && !isCanonicalSubSession) {
+			// Hosted children must not discover or connect MCP endpoints before the
+			// signed inherited context installs the parent-authorized identities.
+			const owned = new MCPManager(cwd, null, {
+				sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
+			});
+			owned.setAuthStorage(authStorage);
+			const cleanupOwned = registerOwnedMcpManagerCleanup(owned);
+			sessionMcpStartupSettled = false;
+			deferredConventionalMcp = {
+				manager: owned,
+				cleanup: cleanupOwned,
+				configs: {},
+				sources: {},
+				conventionalConfigs: {},
+				hosted: { inheritedContext: options.inheritedContext },
+			};
+			mcpManager = owned;
+			ownsMcpManager = true;
 		} else if (!mcpManager && !isCanonicalSubSession) {
 			// Conventional MCP autoload: top-level standalone sessions consume
 			// enabled registrations from GJC's own native configs — project
@@ -4676,6 +4869,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							modelRegistry.getAuthStorageOwner(),
 						);
 					}
+					const credentialRowId = runtimeAuth
+						? undefined
+						: authStorage.getEffectivePersistedCredentialRowId(
+								currentModel.provider,
+								session.credentialSessionId,
+								{ owner: modelRegistry.getAuthStorageOwner() },
+							);
+					if (!runtimeAuth && credentialRowId === undefined)
+						throw new Error("Hosted children require a bound persisted credential row.");
 					const clientOnlyCapabilities = [
 						...(session.clientBridge?.capabilities.readTextFile ? ["fs.readTextFile"] : []),
 						...(session.clientBridge?.capabilities.writeTextFile ? ["fs.writeTextFile"] : []),
@@ -4717,6 +4919,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						agentDir,
 						auth: runtimeAuth ? "runtime" : "persisted",
 						authStore: credentialStoreFingerprint(session.credentialStoreIdentity),
+						...(credentialRowId === undefined ? {} : { credentialRowId }),
 						enableMcpAutoload,
 						modelId: `${currentModel.provider}/${currentModel.id}`,
 						tools: activeToolNames,
@@ -5155,7 +5358,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// catalog before retaining a durable runtime fallback.
 		if (savedDefaultWasUnresolved && defaultModelEntries.length > 0) {
 			// Rows another context published while extensions loaded are unverified here.
-			if (revalidateOnLateRestore) await beginSavedModelRestore();
+			if (revalidateOnLateRestore) await beginSavedModelRestore(restoreDiscoverySelectors(defaultModelEntries));
 			const restoredAfterExtensions = await resolveModelChainWithAuth(
 				savedHeadPinBlocked() ? defaultModelEntries.slice(0, 1) : defaultModelEntries,
 				modelRegistry,
@@ -5182,6 +5385,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				(!preferredCredentialProvider || restoredAfterExtensions.model.provider === preferredCredentialProvider)
 			) {
 				model = restoredAfterExtensions.model;
+				restoredSavedSelector = defaultModelEntries[restoredAfterExtensions.activeIndex];
 				retainedRecoveryBindingsAfterLateRestore = savedDefaultWasUnresolved;
 				if (options.thinkingLevel !== undefined) {
 					thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
@@ -5223,6 +5427,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						(!preferredCredentialProvider || recovery.model.provider === preferredCredentialProvider)
 					) {
 						model = recovery.model;
+						restoredSavedSelector = undefined;
 						if (options.thinkingLevel !== undefined) {
 							thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
 						} else if (restoredThinkingLevel !== undefined && restoredThinkingLevel !== ThinkingLevel.Inherit) {
@@ -5252,6 +5457,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// normal unavailable-model path below.
 				if (!lateRecoveryAccepted && hadProvisionalRecovery) {
 					model = undefined;
+					restoredSavedSelector = undefined;
 					recoveredSessionDefault = undefined;
 					startupActiveModelProfile = undefined;
 					modelFallbackMessage = `Could not restore model ${defaultModelEntries.join(" -> ")}`;
@@ -5477,6 +5683,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			settings,
 		});
 		const toolContextStore = new ToolContextStore(getSessionContext);
+		toolSession.getToolUIContext = () => toolContextStore.getUIContext();
 
 		const registeredTools = extensionRunner?.getAllRegisteredTools() ?? [];
 		let wrappedExtensionTools: Tool[];
@@ -5803,7 +6010,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const normalizedRequested = requestedToolNames.filter(name => toolRegistry.has(name));
 		const explicitRequestedToolNames = hasExplicitToolNames ? normalizedRequested : [];
 		const requestedToolNameSet = new Set(normalizedRequested);
-		const effectiveDiscoveryMode = resolveEffectiveDiscoveryMode(settings, explicitMcpConfigPath);
+		const effectiveDiscoveryMode = resolveEffectiveDiscoveryMode(
+			settings,
+			explicitMcpConfigPath,
+			mcpCatalogSourceAvailable,
+		);
 		const mcpDiscoveryEnabled = effectiveDiscoveryMode !== "off";
 		const discoveryDefaultServerNames = new Set(settings.get("mcp.discoveryDefaultServers") ?? []);
 		const deferConventionalMcpAutoload = mcpDiscoveryEnabled && settings.get("mcp.discoveryDeferAutoload");
@@ -6040,9 +6251,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// session-owned barrier makes any pre-admission artifact transformation
 			// visible before this provider context is normalized.
 			await session?.awaitPendingContextTransformations();
-			return !trustedPromptOnly && extensionRunner
-				? await extensionRunner.emitContext(messages, scope, signal)
-				: messages;
+			const snapshot =
+				session && !trustedPromptOnly && extensionRunner?.hasHandlers("context")
+					? structuredClone(messages)
+					: undefined;
+			const transformed =
+				!trustedPromptOnly && extensionRunner
+					? await extensionRunner.emitContext(messages, scope, signal)
+					: messages;
+			if (snapshot && !util.isDeepStrictEqual(snapshot, transformed)) {
+				session?.noteProviderRequestContextTransform(snapshot, transformed);
+			}
+			return transformed;
 		};
 		const onPayload =
 			!trustedPromptOnly && extensionRunner
@@ -6088,6 +6308,30 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// A provider-setup commit since `model` was selected may have moved its provider. Rebind the
 		// exact provider/id to the committed catalog, or fail closed: never reselect, which could leave
 		// the saved model's provider. No await may separate the final check from the Agent construction.
+		// A commit that interrupted the saved-model restore must not be papered over by a fallback that
+		// selects a different id on the committed endpoint: the saved selector is authoritative, so
+		// rebind it or fail closed instead of starting on a model the transcript never named.
+		if (model && selectionInterrupted) {
+			const selectedSavedSelector = restoredSavedSelector ?? defaultModelEntries[0];
+			if (
+				selectedSavedSelector &&
+				!modelMatchesSavedSelector(model, selectedSavedSelector, {
+					availableModels: modelRegistry.getAvailable(credentialSessionId),
+					modelRegistry,
+					settings,
+					matchPreferences: modelMatchPreferences,
+					sessionId: providerSessionId,
+					credentialSessionId,
+					...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
+				})
+			) {
+				const saved = parseModelString(selectedSavedSelector);
+				throw new Error(
+					`Model ${saved ? `${saved.provider}/${saved.id}` : selectedSavedSelector} is no longer available after its provider configuration changed.`,
+				);
+			}
+		}
+
 		while (model && savedModelCommitChanged()) {
 			const { provider, id, api } = model;
 			const findRebound = (): Model | undefined =>
@@ -7355,54 +7599,75 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							loadedToolCount = resultTools.length;
 							hasErrors = result.errors.size > 0 || resultTools.length === 0;
 						} else if (conventional) {
-							// Deferral never carries plugin-bundle servers, so this merge is
-							// purely conventional and the GJC evidence snapshot published
-							// during creation has no deferred producer to wait for.
-							const result = await connectOwnedConventionalMcp(
-								conventional.manager,
-								conventional.configs,
-								conventional.sources,
-								conventional.conventionalConfigs,
-								new Set<string>(),
-								new Map<string, GjcPluginMcpServerProvenance>(),
-								conventional.cleanup,
-							);
-							const resultTools = result.tools as CustomTool[];
-							if (!cancelled && !session.isDisposed) {
-								// Register the deferred tools before wiring the reactive conventional-tool
-								// sync. The sync's initial publication calls replaceNamedCustomTools, which
-								// only re-activates a swapped tool that was already active; running it
-								// before this registration would therefore drop a persisted conventional
-								// MCP selection and persist the empty set.
-								await session.refreshMCPTools(resultTools, { persistMCPSelection: false });
-								wireOwnedMcpToolSync(resultTools);
-								wireOwnedMcpManagerLifecycle();
-								const shouldActivateStartupMcpTools =
-									!mcpDiscoveryEnabled || !session.hasMCPToolSelectionAuthority();
-								if (!session.isDisposed && shouldActivateStartupMcpTools) {
-									await session.activateDiscoveredTools(
-										resultTools
-											.filter(
-												tool =>
-													!deferConventionalMcpAutoload ||
-													(tool.mcpServerName !== undefined &&
-														discoveryDefaultServerNames.has(tool.mcpServerName)),
-											)
-											.map(tool => tool.name),
-										deferConventionalMcpAutoload ? { persistMCPSelection: false } : undefined,
-									);
-								}
+							let configs = conventional.configs;
+							let sources = conventional.sources;
+							let conventionalConfigs = conventional.conventionalConfigs;
+							let pluginNames = conventional.pluginNames ?? new Set<string>();
+							let pluginProvenance =
+								conventional.pluginProvenance ?? new Map<string, GjcPluginMcpServerProvenance>();
+							if (conventional.hosted) {
+								const discovered = await discoverHostedChildMcp(conventional.hosted.inheritedContext);
+								configs = discovered.mergedConfigs;
+								sources = discovered.mergedSources;
+								conventionalConfigs = discovered.conventionalConfigs;
+								pluginNames = discovered.pluginNames;
+								pluginProvenance = discovered.pluginProvenance;
 							}
-							loadedToolCount = resultTools.length;
-							// A server whose declared timeout outlived the startup budget is
-							// still connecting and publishes reactively (same steady state as
-							// the eager path): that is not a failure, so do not warn or count
-							// it as one while its handshake window is open.
-							const stillConnectingServers = Object.keys(conventional.conventionalConfigs).filter(
-								name => conventional.manager.getConnectionStatus(name) === "connecting",
-							);
-							hasErrors =
-								result.errors.size > 0 || (resultTools.length === 0 && stillConnectingServers.length === 0);
+							if (Object.keys(configs).length === 0) {
+								pluginMcpManagerServers.set(conventional.manager, new Set());
+								conventionalMcpManagerServers.set(conventional.manager, new Set());
+								publishOwnedMcpTools = true;
+								if (!cancelled && !session.isDisposed) {
+									wireOwnedMcpToolSync();
+									wireOwnedMcpManagerLifecycle();
+								}
+							} else {
+								const result = await connectOwnedConventionalMcp(
+									conventional.manager,
+									configs,
+									sources,
+									conventionalConfigs,
+									pluginNames,
+									pluginProvenance,
+									conventional.cleanup,
+								);
+								const resultTools = result.tools as CustomTool[];
+								if (!cancelled && !session.isDisposed) {
+									// Register the deferred tools before wiring the reactive conventional-tool
+									// sync. The sync's initial publication calls replaceNamedCustomTools, which
+									// only re-activates a swapped tool that was already active; running it
+									// before this registration would therefore drop a persisted conventional
+									// MCP selection and persist the empty set.
+									await session.refreshMCPTools(resultTools, { persistMCPSelection: false });
+									wireOwnedMcpToolSync(resultTools);
+									wireOwnedMcpManagerLifecycle();
+									const shouldActivateStartupMcpTools =
+										!mcpDiscoveryEnabled || !session.hasMCPToolSelectionAuthority();
+									if (!session.isDisposed && shouldActivateStartupMcpTools) {
+										await session.activateDiscoveredTools(
+											resultTools
+												.filter(
+													tool =>
+														!deferConventionalMcpAutoload ||
+														(tool.mcpServerName !== undefined &&
+															discoveryDefaultServerNames.has(tool.mcpServerName)),
+												)
+												.map(tool => tool.name),
+											deferConventionalMcpAutoload ? { persistMCPSelection: false } : undefined,
+										);
+									}
+								}
+								loadedToolCount = resultTools.length;
+								// A server whose declared timeout outlived the startup budget is
+								// still connecting and publishes reactively (same steady state as
+								// the eager path): that is not a failure, so do not warn or count
+								// it as one while its handshake window is open.
+								const stillConnectingServers = Object.keys(conventionalConfigs).filter(
+									name => conventional.manager.getConnectionStatus(name) === "connecting",
+								);
+								hasErrors =
+									result.errors.size > 0 || (resultTools.length === 0 && stillConnectingServers.length === 0);
+							}
 						}
 						deferredMcpTurnReady?.resolve();
 						if (hasErrors) logger.warn(DEFERRED_MCP_CONFIG_STARTUP_ERROR);
