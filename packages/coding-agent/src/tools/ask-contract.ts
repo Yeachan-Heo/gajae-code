@@ -592,13 +592,14 @@ function normalizeRoundZeroOptionalNulls(arguments_: Record<string, unknown>): R
 		let optionsChanged = false;
 		const normalizedOptions = normalizedQuestion.options.map(option => {
 			if (!isPlainRecord(option)) return option;
-			if (Object.hasOwn(option, "is_approval_option") && option.is_approval_option === null) {
-				const normalizedOption = { ...option };
-				delete normalizedOption.is_approval_option;
+			let normalizedOption: Record<string, unknown> | undefined;
+			for (const key of ["is_approval_option", "handoff_choice"] as const) {
+				if (!Object.hasOwn(option, key) || option[key] !== null) continue;
+				normalizedOption ??= { ...option };
+				delete normalizedOption[key];
 				optionsChanged = true;
-				return normalizedOption;
 			}
-			return option;
+			return normalizedOption ?? option;
 		});
 		if (optionsChanged) {
 			normalizedQuestion.options = normalizedOptions;

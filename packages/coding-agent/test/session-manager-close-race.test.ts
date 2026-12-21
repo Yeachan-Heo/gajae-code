@@ -122,6 +122,9 @@ class CloseHoldingStorage implements SessionStorage {
 	statSync(p: string) {
 		return this.#inner.statSync(p);
 	}
+	readRangeSync(p: string, start: number, length: number) {
+		return this.#inner.readRangeSync(p, start, length);
+	}
 	listFilesSync(dir: string, pattern: string): string[] {
 		return this.#inner.listFilesSync(dir, pattern);
 	}
@@ -453,6 +456,9 @@ class RetryableFirstCloseStorage implements SessionStorage {
 	}
 	statSync(p: string) {
 		return this.#inner.statSync(p);
+	}
+	readRangeSync(p: string, start: number, length: number) {
+		return this.#inner.readRangeSync(p, start, length);
 	}
 	listFilesSync(dir: string, pattern: string): string[] {
 		return this.#inner.listFilesSync(dir, pattern);
