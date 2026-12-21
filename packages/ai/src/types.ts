@@ -3,7 +3,7 @@ import type { ZodType, z } from "zod/v4";
 import type { CustomApiRegistry } from "./api-registry";
 import type { ProviderDiagnostic } from "./provider-diagnostic";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
-import type { AnthropicOptions } from "./providers/anthropic";
+import type { AnthropicCompactionRequest, AnthropicOptions } from "./providers/anthropic";
 import type { AntigravityAcpConfig, AntigravityAcpOptions } from "./providers/antigravity-acp";
 import type { AzureOpenAIResponsesOptions } from "./providers/azure-openai-responses";
 import type { CursorOptions } from "./providers/cursor";
@@ -559,6 +559,13 @@ export interface StreamOptions {
 		signal?: AbortSignal,
 	) => unknown | undefined | Promise<unknown | undefined>;
 	/**
+	 * Internal observation hook invoked by providers with the final outbound
+	 * payload after `onPayload` has been resolved. Its return value is ignored.
+	 * The agent loop uses it to capture the actual submitted tool list and wire
+	 * tool choice for dispatch admission without installing a user payload hook.
+	 */
+	onPayloadObserved?: (payload: unknown, model?: Model<Api>, scope?: AttemptScopeRef, signal?: AbortSignal) => void;
+	/**
 	 * Optional callback for provider response metadata after headers are received.
 	 * The `scope` parameter carries the per-attempt identity for execution attribution.
 	 */
@@ -702,6 +709,11 @@ export interface SimpleStreamOptions extends StreamOptions {
 	cursorOnToolResult?: CursorToolResultHandler;
 	/** Optional tool choice override for compatible providers */
 	toolChoice?: ToolChoice;
+	/**
+	 * Anthropic Messages only: request on-demand compaction instead of a reply.
+	 * Other APIs ignore it. Callers gate it on `supportsAnthropicOnDemandCompaction`.
+	 */
+	anthropicCompaction?: AnthropicCompactionRequest;
 	/** OpenAI service tier for processing priority/cost control. Ignored by non-OpenAI providers. */
 	serviceTier?: ServiceTier;
 	/** API format for Kimi Code provider: "openai" or "anthropic" (default: "anthropic") */
@@ -899,7 +911,23 @@ export interface OpenAIResponsesHistoryPayload {
 	items: Array<Record<string, unknown>>;
 }
 
-export type ProviderPayload = OpenAIResponsesHistoryPayload;
+/** Signed Anthropic on-demand compaction block, preserved verbatim for replay. */
+export interface AnthropicCompactionBlock {
+	type: "compaction";
+	content: string;
+	signature: string;
+	[key: string]: unknown;
+}
+
+export interface AnthropicCompactionPayload {
+	type: "anthropicCompaction";
+	provider: string;
+	/** Non-secret endpoint identity (scheme, host, normalized path) that issued the signed block; replay is bound to it. */
+	endpoint?: string;
+	block: AnthropicCompactionBlock;
+}
+
+export type ProviderPayload = OpenAIResponsesHistoryPayload | AnthropicCompactionPayload;
 
 export interface UserMessage {
 	role: "user";
@@ -1005,6 +1033,14 @@ export interface AssistantMessage {
 	 * server's actual state.
 	 */
 	disabledFeatures?: string[];
+	/**
+	 * Anthropic on-demand compaction proof: the raw stop reason was `compaction`
+	 * or a `compaction` block actually streamed. Set only by the Anthropic
+	 * provider on the request that asked for a summary; an ordinary reply never
+	 * carries it, so a compaction consumer can reject a plain `stop` answer
+	 * instead of accepting its text as the summary.
+	 */
+	compaction?: boolean;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	timestamp: number; // Unix timestamp in milliseconds
