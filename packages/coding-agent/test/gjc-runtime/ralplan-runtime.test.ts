@@ -4,6 +4,11 @@ import { existsSync, type Mode, type PathLike } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
+	autoresearchIssueVerdict,
+	autoresearchWrite,
+	recordAutoresearchHandoffChoice,
+} from "@gajae-code/coding-agent/gjc-runtime/autoresearch-runtime";
+import {
 	evaluateRalplanIterationCap,
 	evaluateRalplanReviewLaneBudget,
 	PLANNING_STUCK_MARKER,
@@ -25,6 +30,7 @@ import {
 	sessionPlansDir,
 } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
 import {
+	hasSanctionedRalplanFinalAdmissionForHandoff,
 	modeStateDigest,
 	runNativeStateCommand,
 	STATE_CLEAR_PRECONDITION_FAILED_STATUS,
@@ -247,6 +253,269 @@ describe("native gjc ralplan runtime — consensus handoff", () => {
 		expect(typeof payload.run_id).toBe("string");
 		expect(payload.state_path).toBe(ralplanStatePath(root));
 		expect(payload.task).toBeUndefined();
+	});
+
+	it.each([
+		"plan-only",
+		"approval-required",
+	] as const)("keeps the %s run boundary stronger than configured autoHandoff", async boundary => {
+		const root = await tempDir();
+		await fs.mkdir(path.join(root, ".gjc"), { recursive: true });
+		await fs.writeFile(
+			path.join(root, ".gjc", "config.yml"),
+			YAML.stringify({ gjc: { ralplan: { autoHandoff: "ultragoal" } } }, null, 2),
+			"utf-8",
+		);
+		const seed = await runNativeRalplanCommand(
+			["--json", "--execution-boundary", boundary, "plan the autoresearch findings"],
+			root,
+		);
+		expect(seed.status).toBe(0);
+		const seedReceipt = JSON.parse(seed.stdout ?? "{}") as { run_id: string; execution_boundary: string };
+		expect(seedReceipt.execution_boundary).toBe(boundary);
+		const stateAfterSeed = JSON.parse(await fs.readFile(ralplanStatePath(root), "utf-8"));
+		expect(stateAfterSeed.execution_boundary).toBe(boundary);
+
+		const final = await writeRalplanArtifact(root, seedReceipt.run_id, "final", 1, "# Final plan");
+		expect(final.status).toBe(0);
+		const admission = JSON.parse(final.stdout ?? "{}").auto_handoff;
+		expect(admission).toMatchObject({
+			configuredTarget: "ultragoal",
+			effectiveTarget: "off",
+			degradationReason: "execution_boundary",
+			executionBoundary: boundary,
+		});
+		expect(await hasSanctionedRalplanFinalAdmissionForHandoff(root, TEST_SESSION_ID)).toBe(false);
+
+		const handoff = await runNativeStateCommand(
+			["handoff", "--mode", "ralplan", "--to", "ultragoal", "--json", "--session-id", TEST_SESSION_ID],
+			root,
+		);
+		expect(handoff.status).toBe(2);
+		if (boundary === "plan-only") expect(handoff.stderr).toContain("plan-only execution boundary");
+		else expect(handoff.stderr).toContain("execution approval");
+	});
+
+	it("only tightens a seeded execution boundary", async () => {
+		const root = await tempDir();
+		const first = await runNativeRalplanCommand(
+			["--json", "--execution-boundary", "approval-required", "plan the findings"],
+			root,
+		);
+		expect(first.status).toBe(0);
+		const tightened = await runNativeRalplanCommand(
+			["--json", "--execution-boundary", "plan-only", "continue planning"],
+			root,
+		);
+		expect(tightened.status).toBe(0);
+		expect(JSON.parse(await fs.readFile(ralplanStatePath(root), "utf-8")).execution_boundary).toBe("plan-only");
+
+		const relaxed = await runNativeRalplanCommand(
+			["--json", "--execution-boundary", "approval-required", "continue planning"],
+			root,
+		);
+		expect(relaxed.status).toBe(2);
+		expect(relaxed.stderr).toContain("cannot be relaxed");
+
+		const stateMutation = await runNativeStateCommand(
+			["write", "--mode", "ralplan", "--input", '{"execution_boundary":"approval-required"}', "--json"],
+			root,
+		);
+		expect(stateMutation.status).toBe(2);
+		expect(stateMutation.stderr).toContain("execution boundary cannot change");
+	});
+
+	it("rejects repeated --execution-boundary flags before seeding the run", async () => {
+		const root = await tempDir();
+		const result = await runNativeRalplanCommand(
+			[
+				"--json",
+				"--execution-boundary",
+				"approval-required",
+				"--execution-boundary",
+				"plan-only",
+				"plan the findings",
+			],
+			root,
+		);
+
+		expect(result.status).toBe(2);
+		expect(result.stderr).toContain("--execution-boundary may be specified only once");
+		expect(await Bun.file(ralplanStatePath(root)).exists()).toBe(false);
+	});
+
+	it("starts a new unbounded run after clearing a bounded run", async () => {
+		const root = await tempDir();
+		const first = await runNativeRalplanCommand(
+			["--json", "--execution-boundary", "plan-only", "constrained plan"],
+			root,
+		);
+		expect(first.status).toBe(0);
+		const firstRunId = (JSON.parse(first.stdout ?? "{}") as { run_id: string }).run_id;
+
+		const cleared = await runNativeStateCommand(["clear", "--mode", "ralplan", "--json"], root);
+		expect(cleared.status).toBe(0);
+		expect(JSON.parse(await fs.readFile(ralplanStatePath(root), "utf-8")).execution_boundary).toBeUndefined();
+
+		const next = await runNativeRalplanCommand(["--json", "unrelated plan"], root);
+		expect(next.status).toBe(0);
+		const nextSeed = JSON.parse(next.stdout ?? "{}") as { run_id: string; execution_boundary?: string };
+		expect(nextSeed.run_id).not.toBe(firstRunId);
+		expect(nextSeed.execution_boundary).toBeUndefined();
+		expect(JSON.parse(await fs.readFile(ralplanStatePath(root), "utf-8")).execution_boundary).toBeUndefined();
+		const plannerWrite = await writeRalplanArtifact(root, nextSeed.run_id, "planner", 1, "# Fresh plan");
+		expect(plannerWrite.status).toBe(0);
+	});
+
+	it("enforces the trusted handoff boundary when ralplan seed omits or conflicts with it", async () => {
+		const root = await tempDir();
+		await fs.mkdir(path.join(root, ".gjc"), { recursive: true });
+		await fs.writeFile(
+			path.join(root, ".gjc", "config.yml"),
+			YAML.stringify({ gjc: { ralplan: { autoHandoff: "ultragoal" } } }, null, 2),
+			"utf-8",
+		);
+		const mission = await autoresearchWrite({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			objective: "Plan the bounded findings",
+			mode: "web",
+			slug: "bounded-handoff",
+		});
+		await autoresearchIssueVerdict({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			status: { disposition: "conclusive" },
+			evidence: ["mission completed"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+		await recordAutoresearchHandoffChoice({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			expectedMissionId: mission.mission.missionId!,
+			target: "ralplan",
+			executionBoundary: "approval-required",
+			selectedOption: "Implementation plan (approval required)",
+		});
+		const callerStatePath = modeStatePath(root, TEST_SESSION_ID, "autoresearch");
+		await fs.mkdir(path.dirname(callerStatePath), { recursive: true });
+		await fs.writeFile(
+			callerStatePath,
+			JSON.stringify({
+				skill: "autoresearch",
+				active: true,
+				current_phase: "verdict",
+				session_id: TEST_SESSION_ID,
+			}),
+			"utf-8",
+		);
+
+		const conflictingHandoff = await runNativeStateCommand(
+			[
+				"handoff",
+				"--mode",
+				"autoresearch",
+				"--to",
+				"ralplan",
+				"--session-id",
+				TEST_SESSION_ID,
+				"--execution-boundary",
+				"plan-only",
+				"--json",
+			],
+			root,
+		);
+		expect(conflictingHandoff.status).toBe(2);
+		expect(conflictingHandoff.stderr).toContain("conflicts with the selected");
+		expect(await Bun.file(ralplanStatePath(root)).exists()).toBe(false);
+
+		const handoff = await runNativeStateCommand(
+			["handoff", "--mode", "autoresearch", "--to", "ralplan", "--session-id", TEST_SESSION_ID, "--json"],
+			root,
+		);
+		expect(handoff.status, handoff.stderr).toBe(0);
+		expect(JSON.parse(await fs.readFile(ralplanStatePath(root), "utf-8"))).toMatchObject({
+			execution_boundary: "approval-required",
+			handoff_execution_boundary: "approval-required",
+			handoff_from: "autoresearch",
+		});
+
+		const conflictingSeed = await runNativeRalplanCommand(
+			["--json", "--execution-boundary", "plan-only", "plan the findings"],
+			root,
+		);
+		expect(conflictingSeed.status).toBe(2);
+		expect(conflictingSeed.stderr).toContain("conflicts with its bound autoresearch handoff");
+
+		const seed = await runNativeRalplanCommand(["--json", "plan the findings"], root);
+		expect(seed.status, seed.stderr).toBe(0);
+		const seedReceipt = JSON.parse(seed.stdout ?? "{}") as { run_id: string; execution_boundary?: string };
+		expect(seedReceipt.execution_boundary).toBe("approval-required");
+		expect(JSON.parse(await fs.readFile(ralplanStatePath(root), "utf-8"))).toMatchObject({
+			execution_boundary: "approval-required",
+			handoff_execution_boundary: "approval-required",
+		});
+
+		const final = await writeRalplanArtifact(root, seedReceipt.run_id, "final", 1, "# bounded final");
+		expect(final.status, final.stderr).toBe(0);
+		expect(JSON.parse(final.stdout ?? "{}").auto_handoff).toMatchObject({
+			configuredTarget: "ultragoal",
+			effectiveTarget: "off",
+			degradationReason: "execution_boundary",
+			executionBoundary: "approval-required",
+		});
+	});
+
+	it.each([
+		["missing", undefined],
+		["mismatched", "plan-only"],
+	] as const)("rejects a handoff-bound final when its execution boundary is %s", async (mode, boundary) => {
+		const root = await tempDir();
+		const callerStatePath = modeStatePath(root, TEST_SESSION_ID, "autoresearch");
+		await fs.mkdir(path.dirname(callerStatePath), { recursive: true });
+		await fs.writeFile(
+			callerStatePath,
+			JSON.stringify({
+				skill: "autoresearch",
+				active: true,
+				current_phase: "verdict",
+				session_id: TEST_SESSION_ID,
+			}),
+			"utf-8",
+		);
+		const handoff = await runNativeStateCommand(
+			[
+				"handoff",
+				"--mode",
+				"autoresearch",
+				"--to",
+				"ralplan",
+				"--session-id",
+				TEST_SESSION_ID,
+				"--execution-boundary",
+				"approval-required",
+				"--json",
+			],
+			root,
+		);
+		expect(handoff.status, handoff.stderr).toBe(0);
+		const seed = await runNativeRalplanCommand(["--json", "plan the findings"], root);
+		expect(seed.status, seed.stderr).toBe(0);
+		const runId = (JSON.parse(seed.stdout ?? "{}") as { run_id: string }).run_id;
+
+		const statePath = ralplanStatePath(root);
+		const state = JSON.parse(await fs.readFile(statePath, "utf-8")) as Record<string, unknown>;
+		if (boundary === undefined) delete state.execution_boundary;
+		else state.execution_boundary = boundary;
+		await fs.writeFile(statePath, JSON.stringify(stateWriter.stampWorkflowEnvelopeChecksum(state, statePath)));
+
+		const final = await writeRalplanArtifact(root, runId, "final", 1, "# unbounded final");
+		expect(final.status).toBe(2);
+		expect(final.stderr).toContain(
+			mode === "missing" ? "missing its execution boundary" : "does not match its bound autoresearch handoff",
+		);
+		expect(existsSync(ralplanPlanPath(root, runId, "stage-01-final.md"))).toBe(false);
 	});
 
 	it("rejects corrupt ralplan state before consensus handoff seeding", async () => {
@@ -3171,6 +3440,47 @@ describe("ralplan crash-gap dedupe repair", () => {
 
 		expect(await fs.readFile(artifactPath, "utf-8")).toBe(artifactBefore);
 		expect(await fs.readFile(indexPath, "utf-8")).toBe(indexBefore);
+	});
+
+	it("preserves an approval-required execution boundary through artifact-only final crash-gap repair", async () => {
+		const root = await tempDir();
+		const seed = await runNativeRalplanCommand(
+			["--json", "--execution-boundary", "approval-required", "plan bounded findings"],
+			root,
+		);
+		expect(seed.status, seed.stderr).toBe(0);
+		const runId = (JSON.parse(seed.stdout ?? "{}") as { run_id: string }).run_id;
+		const runDir = ralplanRunDir(root, runId);
+		const artifactPath = path.join(runDir, "stage-01-final.md");
+		await fs.writeFile(artifactPath, "# bounded final\n", "utf-8");
+		const statePath = ralplanStatePath(root);
+		const state = JSON.parse(await fs.readFile(statePath, "utf-8")) as Record<string, unknown>;
+		state.current_phase = "final";
+		await fs.writeFile(statePath, JSON.stringify(stateWriter.stampWorkflowEnvelopeChecksum(state, statePath)));
+
+		const repaired = await writeRalplanArtifact(root, runId, "final", 1, "# bounded final");
+		expect(repaired.status, repaired.stderr).toBe(0);
+		const expectedAdmission = {
+			configuredTarget: "off",
+			effectiveTarget: "off",
+			degradationReason: "admission_unavailable",
+			source: "ledger",
+			executionBoundary: "approval-required",
+		};
+		expect(JSON.parse(repaired.stdout ?? "{}").auto_handoff).toEqual(expectedAdmission);
+		const repairedRows = (await fs.readFile(path.join(runDir, "index.jsonl"), "utf-8"))
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line));
+		expect(repairedRows).toEqual([
+			expect.objectContaining({ stage: "final", stage_n: 1, auto_handoff: expectedAdmission }),
+		]);
+		const stateAfter = JSON.parse(await fs.readFile(statePath, "utf-8"));
+		expect(stateAfter).toMatchObject({
+			execution_boundary: "approval-required",
+			auto_handoff: expectedAdmission,
+		});
+		expect(stateAfter.final_publication_pending).toBeUndefined();
 	});
 
 	it("repairs a final-stage crash gap and recreates pending-approval.md", async () => {

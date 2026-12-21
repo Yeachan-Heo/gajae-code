@@ -301,7 +301,8 @@
 								"type": "string",
 								"enum": [
 									"impact-relay",
-									"kunavo"
+									"kunavo",
+									"aigrow"
 								]
 							},
 							"modelsDevProvider": {

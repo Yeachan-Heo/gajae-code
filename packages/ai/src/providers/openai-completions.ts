@@ -82,7 +82,18 @@ import {
 	iterateWithIdleTimeout,
 	resolveOpenAISdkRequestTimeoutMs,
 } from "../utils/idle-iterator";
-import { INTENT_FIELD } from "../utils/intent-field";
+import { INTENT_FIELD, LEGACY_INTENT_FIELD } from "../utils/intent-field";
+import {
+	INTENT_TOOL_PARAMETER,
+	isIntentPseudoToolName,
+	isMissingToolName,
+	offeredToolIdentityNames,
+	repairAssistantMessageIntentPseudoToolCalls,
+	repairIntentPseudoToolCallList,
+	resolveSubmittedToolDeclarations,
+	type SubmittedToolDeclaration,
+	stripToolNamespace,
+} from "../utils/intent-pseudo-call";
 import {
 	attachUnicodeEscapeEvidence,
 	captureUnicodeEscapeEvidence,
@@ -112,8 +123,12 @@ import {
 } from "../utils/stream-repetition-guard";
 import { GEMINI_HEADER_RUNAWAY_ERROR_CODE, GeminiHeaderRunDetector, isGeminiModel } from "../utils/thinking-loop";
 import {
+	advanceMarkdownQuoteState,
 	DsmlToolCallHealer,
 	type HealedToolCall,
+	initialMarkdownQuoteState,
+	isMarkdownQuoted,
+	type MarkdownQuoteState,
 	modelMayLeakKimiToolCalls,
 	ToolCallHealer,
 } from "../utils/tool-call-healing";
@@ -436,92 +451,6 @@ function findFirstTag(text: string, tags: readonly string[]): { index: number; t
 	return { index: earliestIndex, tag: earliestTag };
 }
 
-interface MarkdownQuoteState {
-	/** Inside a ``` fence. */
-	fence: boolean;
-	/** Inside a single-backtick code span. */
-	inline: boolean;
-	/**
-	 * The open span crosses line breaks. Only a span whose opening backticks end their line does:
-	 * a stray backtick mid-line must not quote a leak on the next line. A blank line or a line
-	 * that starts a block ends it.
-	 *
-	 * This is an approximation by design. A streaming filter cannot know at the newline whether a
-	 * closer follows, so a matched span opened mid-line is treated as unquoted, and an unmatched
-	 * opener that ends its line quotes the rest of its paragraph. Telling them apart would mean
-	 * holding back every open span's text until its closer or a paragraph break (#8532).
-	 */
-	carries: boolean;
-	/** Only whitespace has followed the backticks that opened the span on this line. */
-	openerEndsLine: boolean;
-	/** Length of a backtick run that may continue in the next chunk. */
-	ticks: number;
-	/** Only whitespace precedes the pending backtick run or next character on this line. */
-	lineStart: boolean;
-	/** Digits that open the line while a span carries; `.` or `)` after them starts an ordered-list item. */
-	ordinalDigits: number;
-	/**
-	 * The previous character was an unescaped backslash outside any code, so the next backtick is
-	 * literal (CommonMark 6.1). Inside a span or fence a backslash is itself literal.
-	 */
-	escaped: boolean;
-}
-
-/** First characters of a line that start a block (heading, quote, list, fence, break) and so end a paragraph. */
-const MARKDOWN_BLOCK_START_CHARS = new Set(["#", ">", "-", "*", "+", "~", "=", "_"]);
-
-const CLOSED_SPAN = { inline: false, carries: false, openerEndsLine: false, ordinalDigits: 0, escaped: false } as const;
-
-function closeBacktickRun(state: MarkdownQuoteState): MarkdownQuoteState {
-	if (state.ticks === 0) return state;
-	// A line-leading fence interrupts the paragraph even with an unmatched inline backtick.
-	if (state.ticks >= 3 && (state.lineStart || !state.inline)) {
-		return { ...CLOSED_SPAN, fence: !state.fence, ticks: 0, lineStart: false };
-	}
-	if (state.fence || state.inline) return { ...CLOSED_SPAN, fence: state.fence, ticks: 0, lineStart: false };
-	return { ...CLOSED_SPAN, fence: false, inline: true, openerEndsLine: true, ticks: 0, lineStart: false };
-}
-
-function advanceMarkdownQuoteState(state: MarkdownQuoteState, text: string): MarkdownQuoteState {
-	let next = state;
-	for (const char of text) {
-		if (char === "`") {
-			if (next.escaped) {
-				// A literal backtick: plain text that opens and closes nothing.
-				next = { ...next, escaped: false, lineStart: false, openerEndsLine: false, ordinalDigits: 0 };
-				continue;
-			}
-			next = { ...next, ticks: next.ticks + 1 };
-			continue;
-		}
-		next = closeBacktickRun(next);
-		const escapes = char === "\\" && !next.escaped && !next.fence && !next.inline;
-		next = { ...next, escaped: escapes };
-		if (char === "\n") {
-			if (next.inline) {
-				// A blank line ends the paragraph and the span with it; a span opened mid-line ends here.
-				const carries = !next.lineStart && (next.carries || next.openerEndsLine);
-				next = carries ? { ...next, carries: true, openerEndsLine: false } : { ...next, ...CLOSED_SPAN };
-			}
-			next = { ...next, lineStart: true };
-		} else if (char !== " " && char !== "\t" && char !== "\r") {
-			const opensLine = next.lineStart || next.ordinalDigits > 0;
-			if (next.carries && opensLine && char >= "0" && char <= "9" && next.ordinalDigits < 9) {
-				next = { ...next, lineStart: false, ordinalDigits: next.ordinalDigits + 1 };
-				continue;
-			}
-			const startsBlock =
-				(next.lineStart && MARKDOWN_BLOCK_START_CHARS.has(char)) ||
-				(next.ordinalDigits > 0 && (char === "." || char === ")"));
-			if (next.carries && startsBlock) next = { ...next, ...CLOSED_SPAN };
-			next = { ...next, lineStart: false, openerEndsLine: false, ordinalDigits: 0 };
-		} else if (next.ordinalDigits > 0) {
-			next = { ...next, ordinalDigits: 0 };
-		}
-	}
-	return next;
-}
-
 /**
  * Whether DSML recovery is inside a function-calls wrapper. The recovery parser does not see
  * Markdown quoting, so inside a wrapper a quote must not exempt a marker from the leak check.
@@ -545,11 +474,6 @@ function advanceDsmlWrapperState(state: DsmlWrapperState, text: string): DsmlWra
 	const lastOpen = scan.lastIndexOf("<");
 	const pending = lastOpen >= end ? scan.slice(lastOpen) : "";
 	return { open, tail: pending.length <= 64 && !pending.includes(">") ? pending : "" };
-}
-
-function isMarkdownQuoted(state: MarkdownQuoteState): boolean {
-	const settled = closeBacktickRun(state);
-	return settled.fence || settled.inline;
 }
 
 function getTrailingPartialTag(text: string, tags: readonly string[]): string {
@@ -783,6 +707,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			let effectiveServiceTier: ServiceTier | undefined;
 			let effectiveToolChoice: unknown; // Captured from buildParams for use in DSML recovery filtering
 			let submittedToolNames = new Set<string>();
+			let submittedToolDeclarations: SubmittedToolDeclaration[] = [];
 			const createCompletionsStream = async (toolStrictModeOverride?: ToolStrictModeOverride) => {
 				clearCapturedErrorResponse();
 				const effectiveToolStrictModeOverride = disableStrictTools ? "none" : toolStrictModeOverride;
@@ -802,12 +727,35 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				if (replacementPayload !== undefined) {
 					params = replacementPayload as typeof params;
 				}
+				options?.onPayloadObserved?.(params, undefined, options?.attemptScope, options?.signal);
 				effectiveToolChoice = (params as Record<string, unknown>).tool_choice ?? builtEffectiveToolChoice;
-				submittedToolNames = new Set(
-					(Array.isArray(params.tools) ? params.tools : []).flatMap(tool =>
-						tool?.type === "function" && typeof tool.function?.name === "string" ? [tool.function.name] : [],
-					),
-				);
+				const rawSubmittedTools: unknown[] = Array.isArray(params.tools) ? params.tools : [];
+				submittedToolNames = new Set<string>();
+				submittedToolDeclarations = [];
+				for (const entry of rawSubmittedTools) {
+					if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+					const toolRecord = entry as Record<string, unknown>;
+					if (toolRecord.type === "custom") {
+						if (typeof toolRecord.name === "string" && toolRecord.name.length > 0) {
+							submittedToolNames.add(toolRecord.name);
+							submittedToolDeclarations.push({ kind: "custom", names: [toolRecord.name] });
+						}
+						continue;
+					}
+					const fnRecord =
+						toolRecord.function && typeof toolRecord.function === "object" && !Array.isArray(toolRecord.function)
+							? (toolRecord.function as Record<string, unknown>)
+							: undefined;
+					const fnName =
+						typeof fnRecord?.name === "string" && fnRecord.name.length > 0 ? fnRecord.name : undefined;
+					if (fnName) {
+						submittedToolNames.add(fnName);
+						submittedToolDeclarations.push({ kind: "function", names: [fnName] });
+					} else if (typeof toolRecord.name === "string" && toolRecord.name.length > 0) {
+						submittedToolNames.add(toolRecord.name);
+						submittedToolDeclarations.push({ kind: "function", names: [toolRecord.name] });
+					}
+				}
 				// Capture the service tier for use in cost calculations
 				effectiveServiceTier = (params as Record<string, unknown>).service_tier as ServiceTier | undefined;
 				output.serviceTier = parseResolvedServiceTier(effectiveServiceTier);
@@ -963,22 +911,149 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			// so users don't see raw `<｜...｜>` tokens.
 			const stripDeepseekChatTemplateTokens =
 				/deepseek/i.test(model.id) && (model.provider === "nvidia" || model.provider === "deepseek");
-			type OpenAIStreamBlock = TextContent | ThinkingContent | (ToolCall & { partialArgs: string });
+			type StreamingToolBlock = ToolCall & { partialArgs: string };
+			type OpenAIStreamBlock = TextContent | ThinkingContent | StreamingToolBlock;
 			let currentBlock: OpenAIStreamBlock | undefined;
+			const toolBlocksByIndex = new Map<number, StreamingToolBlock>();
+			const toolBlocksById = new Map<string, StreamingToolBlock>();
+			const toolBlockIndices = new WeakMap<StreamingToolBlock, number>();
+			const toolBlocksByIdAll = new Map<string, Set<StreamingToolBlock>>();
+			const toolBlockIndicesById = new Map<string, Set<number>>();
+			let lastToolBlock: StreamingToolBlock | undefined;
 			const blockIndex = (block: OpenAIStreamBlock | undefined): number => {
 				if (!block) return Math.max(0, output.content.length - 1);
 				return output.content.indexOf(block);
 			};
 			type BlockEvent = Extract<AssistantMessageEvent, { contentIndex: number }>;
-			let deferredBlockEvents: Array<{ event: BlockEvent; block: AssistantMessage["content"][number] }> | undefined;
+			// Only repairable/disposition-uncertain blocks defer their events until
+			// end-of-stream repair decides the final call list and content indices.
+			// Ordinary structured tool calls keep streaming live.
+			const deferredBlockEvents = new Map<
+				AssistantMessage["content"][number],
+				Array<{ event: BlockEvent; block: AssistantMessage["content"][number] }>
+			>();
+			const deferredBlocks = new Set<AssistantMessage["content"][number]>();
+			const publishedLiveToolBlocks = new Set<ToolCall>();
+			const submittedExactToolIdentities = (): Set<string> => {
+				const identities = new Set(submittedToolNames);
+				for (const tool of context.tools ?? []) {
+					const emitted = submittedToolNames.has(tool.name)
+						? tool.name
+						: tool.customWireName !== undefined && submittedToolNames.has(tool.customWireName)
+							? tool.customWireName
+							: undefined;
+					if (!emitted) continue;
+					if (tool.name) identities.add(tool.name);
+					identities.add(emitted);
+				}
+				return identities;
+			};
+			const normalizeLiveToolName = (name: string): string => {
+				if (!name) return name;
+				const stripped = stripToolNamespace(name);
+				if (stripped === name || stripped.length === 0) return name;
+				const exact = submittedExactToolIdentities();
+				if (exact.has(name)) return name;
+				if (isIntentPseudoToolName(name, INTENT_TOOL_PARAMETER, exact)) return stripped;
+				if (exact.has(stripped) || submittedToolNames.has(stripped)) return stripped;
+				return name;
+			};
+			const resolveToolNameFragment = (
+				previous: string,
+				incoming: string,
+			): { name: string; conflict?: "conflicting" | "ambiguous" } => {
+				if (!previous) return { name: incoming };
+				if (previous === incoming) return { name: previous };
+				const exact = submittedExactToolIdentities();
+				const combined = previous + incoming;
+				if (submittedToolNames.has(combined)) return { name: combined };
+				if (submittedToolNames.has(incoming)) {
+					// Both the current prefix and the incoming fragment are complete
+					// offered names, but concatenating them is not offered. Preserve an
+					// explicit conflict state instead of allowing schema inference later.
+					if (submittedToolNames.has(previous)) return { name: "", conflict: "conflicting" };
+					return { name: incoming };
+				}
+				for (const offered of submittedToolNames) {
+					if (offered !== combined && offered.startsWith(combined)) return { name: combined };
+				}
+				if (isIntentPseudoToolName(incoming, INTENT_TOOL_PARAMETER, exact)) {
+					return submittedToolNames.has(previous) ? { name: "", conflict: "ambiguous" } : { name: previous };
+				}
+				return { name: incoming };
+			};
+			const conflictingToolBlocks = new Set<ToolCall>();
+			const markToolBlockAmbiguous = (block: StreamingToolBlock): void => {
+				block.incompleteArguments = true;
+				if (!block.incompleteArgumentsReason) block.incompleteArgumentsReason = "ambiguous";
+			};
+			const recordToolBlockId = (id: string, block: StreamingToolBlock, index: number | undefined): void => {
+				block.id = id;
+				toolBlocksById.set(id, block);
+				let blocks = toolBlocksByIdAll.get(id);
+				if (!blocks) {
+					blocks = new Set();
+					toolBlocksByIdAll.set(id, blocks);
+				}
+				blocks.add(block);
+				if (index === undefined) return;
+				let indices = toolBlockIndicesById.get(id);
+				if (!indices) {
+					indices = new Set();
+					toolBlockIndicesById.set(id, indices);
+				}
+				const reusedAtDistinctIndex = indices.size > 0 && !indices.has(index);
+				indices.add(index);
+				if (reusedAtDistinctIndex) {
+					for (const implicated of blocks) markToolBlockAmbiguous(implicated);
+				}
+			};
+			const isPotentiallyAmbiguousToolName = (name: string): boolean => {
+				if (!name || isMissingToolName(name, INTENT_TOOL_PARAMETER, submittedExactToolIdentities())) return true;
+				if (stripToolNamespace(name) !== name) return true;
+				for (const offered of submittedToolNames) {
+					if (offered !== name && offered.startsWith(name)) return true;
+				}
+				return false;
+			};
+			let sawPotentiallyRepairableToolCall = false;
+			let dsmlReconciliationActive = false;
+			// Tool-call events created in one chunk are held until the chunk is
+			// fully processed so a pseudo-call later in the same chunk can still
+			// defer the earlier real call before any live event escapes.
+			let bufferedChunkToolEvents:
+				| Array<{ block: AssistantMessage["content"][number]; event: BlockEvent }>
+				| undefined;
+			const recordDeferredBlockEvent = (block: AssistantMessage["content"][number], event: BlockEvent): void => {
+				let events = deferredBlockEvents.get(block);
+				if (!events) {
+					events = [];
+					deferredBlockEvents.set(block, events);
+				}
+				events.push({ event, block });
+			};
+			const deferBlockEvents = (block: AssistantMessage["content"][number] | undefined): void => {
+				if (block) deferredBlocks.add(block);
+			};
 			const publishBlockEvent = (event: BlockEvent): void => {
 				const block = output.content[event.contentIndex];
-				if (deferredBlockEvents && block) deferredBlockEvents.push({ event, block });
-				else stream.push(event);
+				if (block && deferredBlocks.has(block)) {
+					recordDeferredBlockEvent(block, event);
+				} else if (
+					block &&
+					block.type === "toolCall" &&
+					bufferedChunkToolEvents &&
+					!publishedLiveToolBlocks.has(block)
+				) {
+					bufferedChunkToolEvents.push({ block, event });
+				} else {
+					stream.push(event);
+					if (block?.type === "toolCall") publishedLiveToolBlocks.add(block);
+				}
 			};
-			const finishCurrentBlock = (block: OpenAIStreamBlock | undefined): void => {
+			const finishCurrentBlock = (block: AssistantMessage["content"][number] | undefined): void => {
 				if (!block) return;
-				const contentIndex = blockIndex(block);
+				const contentIndex = blockIndex(block as OpenAIStreamBlock);
 				if (contentIndex < 0) return;
 				if (block.type === "text") {
 					publishBlockEvent({ type: "text_end", contentIndex, content: block.text, partial: output });
@@ -988,16 +1063,19 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 					publishBlockEvent({ type: "thinking_end", contentIndex, content: block.thinking, partial: output });
 					return;
 				}
-				block.arguments = parseStreamingJson(block.partialArgs);
-				captureUnicodeEscapeEvidence(block, block.partialArgs ?? "");
-				delete (block as { partialArgs?: string }).partialArgs;
-				publishBlockEvent({ type: "toolcall_end", contentIndex, toolCall: block, partial: output });
+				const toolBlock = block as ToolCall & { partialArgs?: string };
+				if (!("partialArgs" in toolBlock)) return;
+				toolBlock.arguments = parseStreamingJson(toolBlock.partialArgs ?? "");
+				captureUnicodeEscapeEvidence(toolBlock, toolBlock.partialArgs ?? "");
+				delete toolBlock.partialArgs;
+				publishBlockEvent({ type: "toolcall_end", contentIndex, toolCall: toolBlock, partial: output });
 			};
 			const appendText = (message: AssistantMessage, text: string): void => {
 				if (currentBlock?.type !== "text") {
 					finishCurrentBlock(currentBlock);
 					currentBlock = { type: "text", text: "" };
 					message.content.push(currentBlock);
+					if (sawPotentiallyRepairableToolCall || dsmlReconciliationActive) deferBlockEvents(currentBlock);
 					publishBlockEvent({ type: "text_start", contentIndex: blockIndex(currentBlock), partial: message });
 				}
 				currentBlock.text += text;
@@ -1016,6 +1094,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 					finishCurrentBlock(currentBlock);
 					currentBlock = { type: "thinking", thinking: "", thinkingSignature: signature };
 					message.content.push(currentBlock);
+					if (sawPotentiallyRepairableToolCall || dsmlReconciliationActive) deferBlockEvents(currentBlock);
 					publishBlockEvent({
 						type: "thinking_start",
 						contentIndex: blockIndex(currentBlock),
@@ -1199,44 +1278,45 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				if (stripped && (stripped === flushable || stripped.trim().length > 0)) appendTextDelta(stripped);
 			};
 
-			// Venice can emit an argument label as a wrapperless invocation. This
-			// is not a tool name and must never enter the DSML recovery parser.
-			const malformedVeniceTags = [
-				`<｜DSML｜ invoke name="${INTENT_FIELD}" string="true">`,
-				`<|DSML| invoke name="${INTENT_FIELD}" string="true">`,
-			];
-			const checkMalformedVenice =
-				model.provider === "venice" &&
+			// DeepSeek behind OpenAI-compatible hosts (observed on Venice and OpenCode Go)
+			// can emit an argument label as a wrapperless invocation. This is not a
+			// tool name and must never enter the DSML recovery parser.
+			const malformedDsmlTags = [INTENT_FIELD, LEGACY_INTENT_FIELD].flatMap(field => [
+				`<｜DSML｜ invoke name="${field}" string="true">`,
+				`<|DSML| invoke name="${field}" string="true">`,
+			]);
+			const checkMalformedDsml =
 				/deepseek/i.test(model.id) &&
+				!stripDeepseekChatTemplateTokens &&
 				submittedToolNames.size > 0 &&
 				extractToolChoiceLevel(effectiveToolChoice).requestLevel !== "none" &&
 				requestedToolChoiceLevel(options?.toolChoice).requestedLevel !== "none";
-			let malformedVeniceTail = "";
-			let malformedVeniceCall = false;
+			let malformedDsmlTail = "";
+			let malformedDsmlCall = false;
 			// Markdown quote state of the text already emitted, so a marker inside a
 			// code span or fence is treated as a quoted example rather than a leak.
-			let veniceQuote: MarkdownQuoteState = { fence: false, ...CLOSED_SPAN, ticks: 0, lineStart: true };
-			let veniceWrapper: DsmlWrapperState = { open: false, tail: "" };
-			const emitVenice = (output: string): string => {
-				veniceQuote = advanceMarkdownQuoteState(veniceQuote, output);
-				veniceWrapper = advanceDsmlWrapperState(veniceWrapper, output);
+			let malformedDsmlQuote: MarkdownQuoteState = initialMarkdownQuoteState();
+			let malformedDsmlWrapper: DsmlWrapperState = { open: false, tail: "" };
+			const emitMalformedDsml = (output: string): string => {
+				malformedDsmlQuote = advanceMarkdownQuoteState(malformedDsmlQuote, output);
+				malformedDsmlWrapper = advanceDsmlWrapperState(malformedDsmlWrapper, output);
 				return output;
 			};
-			const filterMalformedVenice = (delta: string): string => {
-				if (!checkMalformedVenice || !delta) return delta;
-				if (malformedVeniceCall) return "";
-				const text = malformedVeniceTail + delta;
+			const filterMalformedDsml = (delta: string): string => {
+				if (!checkMalformedDsml || !delta) return delta;
+				if (malformedDsmlCall) return "";
+				const text = malformedDsmlTail + delta;
 				let remaining = text;
 				let clean = "";
 				for (
-					let marker = findFirstTag(remaining, malformedVeniceTags);
+					let marker = findFirstTag(remaining, malformedDsmlTags);
 					marker;
-					marker = findFirstTag(remaining, malformedVeniceTags)
+					marker = findFirstTag(remaining, malformedDsmlTags)
 				) {
 					const before = clean + remaining.slice(0, marker.index);
 					if (
-						!advanceDsmlWrapperState(veniceWrapper, before).open &&
-						isMarkdownQuoted(advanceMarkdownQuoteState(veniceQuote, before))
+						!advanceDsmlWrapperState(malformedDsmlWrapper, before).open &&
+						isMarkdownQuoted(advanceMarkdownQuoteState(malformedDsmlQuote, before))
 					) {
 						const next = marker.index + marker.tag.length;
 						clean += remaining.slice(0, next);
@@ -1254,35 +1334,42 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 					const closeIndex = candidate.indexOf(closer);
 					const value = closeIndex < 0 ? "" : candidate.slice(0, closeIndex);
 					const suffix = closeIndex < 0 ? "" : candidate.slice(closeIndex + closer.length).trimStart();
-					const hasValue = closeIndex >= 0 && closeIndex <= 4096 && !!value.trim() && !/[<`]/.test(value);
+					const hasValue = closeIndex >= 0 && closeIndex <= 4096 && !!value.trim() && !value.includes("<");
 					if (hasValue && suffix.startsWith(nextParameter)) {
-						malformedVeniceCall = true;
-						malformedVeniceTail = "";
-						return emitVenice(clean + remaining.slice(0, marker.index));
+						malformedDsmlCall = true;
+						malformedDsmlTail = "";
+						return emitMalformedDsml(clean + remaining.slice(0, marker.index));
 					}
 					const partialCloser = getTrailingPartialTag(candidate, [closer]);
 					if (
 						(closeIndex < 0 &&
 							candidate.length <= 4096 + closer.length &&
-							!/[<`]/.test(candidate.slice(0, candidate.length - partialCloser.length))) ||
+							!candidate.slice(0, candidate.length - partialCloser.length).includes("<")) ||
 						(hasValue && candidate.length <= 8192 && nextParameter.startsWith(suffix))
 					) {
-						malformedVeniceTail = remaining.slice(marker.index);
-						return emitVenice(clean + remaining.slice(0, marker.index));
+						malformedDsmlTail = remaining.slice(marker.index);
+						return emitMalformedDsml(clean + remaining.slice(0, marker.index));
 					}
 					const next = marker.index + marker.tag.length;
 					clean += remaining.slice(0, next);
 					remaining = remaining.slice(next);
 				}
-				malformedVeniceTail = getTrailingPartialTag(remaining, malformedVeniceTags);
-				return emitVenice(clean + remaining.slice(0, remaining.length - malformedVeniceTail.length));
+				malformedDsmlTail = getTrailingPartialTag(remaining, malformedDsmlTags);
+				return emitMalformedDsml(clean + remaining.slice(0, remaining.length - malformedDsmlTail.length));
 			};
 
 			const kimiHealer = modelMayLeakKimiToolCalls(model.provider, model.id) ? new ToolCallHealer() : undefined;
 			const dsmlHealer =
 				/deepseek/i.test(model.id) && !stripDeepseekChatTemplateTokens
-					? new DsmlToolCallHealer(`dsml_${randomUUID().replace(/-/g, "").slice(0, 24)}`, checkMalformedVenice)
+					? new DsmlToolCallHealer(
+							`dsml_${randomUUID().replace(/-/g, "").slice(0, 24)}`,
+							checkMalformedDsml && model.provider === "venice",
+						)
 					: undefined;
+			// DSML reconciliation can insert recovered calls before structured calls,
+			// shifting their content indices. Only an actually recovered call needs
+			// deferred prose/tool events; ordinary text from a DeepSeek-compatible
+			// model streams live until recovery exists.
 			// Structured calls can follow leaked markup, so reconcile recovered calls
 			// only after the entire response has arrived.
 			// Each recovered call remembers how many structured calls preceded it, so
@@ -1317,6 +1404,12 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				const beforeIndex = before ? output.content.indexOf(before) : -1;
 				if (beforeIndex >= 0) output.content.splice(beforeIndex, 0, block);
 				else output.content.push(block);
+				if (isMissingToolName(call.name, INTENT_TOOL_PARAMETER, submittedExactToolIdentities())) {
+					sawPotentiallyRepairableToolCall = true;
+					deferBlockEvents(block);
+				} else if (sawPotentiallyRepairableToolCall || dsmlReconciliationActive) {
+					deferBlockEvents(block);
+				}
 				publishBlockEvent({ type: "toolcall_start", contentIndex: blockIndex(block), partial: output });
 				publishBlockEvent({
 					type: "toolcall_delta",
@@ -1338,7 +1431,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				for (const call of dsmlHealer?.drainCompleted() ?? []) {
 					// A later structured call may be the same call. Hold only the
 					// unresolved suffix so published content indices never change.
-					deferredBlockEvents ??= [];
+					dsmlReconciliationActive = true;
 					recoveredCalls.push({ call, structuredBefore });
 				}
 			};
@@ -1425,7 +1518,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 									markProviderSafetyStop("Provider returned a safety refusal");
 								}
 							}
-							const normalizedDeltaText = filterMalformedVenice(
+							const normalizedDeltaText = filterMalformedDsml(
 								normalizeStreamingContentText(choice.delta.content),
 							);
 							if (normalizedDeltaText.length > 0) {
@@ -1498,39 +1591,142 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 							if (choice?.delta?.tool_calls && choice.delta.tool_calls.length > 0) {
 								// Reset Gemini header runaway detector when transitioning to tool calls.
 								geminiHeaderRunDetector?.reset();
+								bufferedChunkToolEvents = [];
 								for (const toolCall of choice.delta.tool_calls) {
-									if (currentBlock?.type !== "toolCall" || (toolCall.id && currentBlock.id !== toolCall.id)) {
-										finishCurrentBlock(currentBlock);
-										currentBlock = {
+									const toolIndex = typeof toolCall.index === "number" ? toolCall.index : undefined;
+									const toolId =
+										typeof toolCall.id === "string" && toolCall.id.length > 0 ? toolCall.id : undefined;
+									let block: StreamingToolBlock | undefined;
+									let resumedFinalizedBlock: StreamingToolBlock | undefined;
+									const selectBlock = (candidate: StreamingToolBlock): void => {
+										// Once finalized, a block's raw accumulator is gone and its terminal
+										// call was already published. A later delta must not append to that
+										// deleted property or mutate the published call.
+										if (Object.hasOwn(candidate, "partialArgs")) block = candidate;
+										else resumedFinalizedBlock = candidate;
+									};
+									if (toolIndex !== undefined) {
+										const indexed = toolBlocksByIndex.get(toolIndex);
+										// A provider that reuses an index for a different id has started a new call.
+										if (indexed && !(toolId && indexed.id && indexed.id !== toolId)) selectBlock(indexed);
+									}
+									const idIndices = toolId ? toolBlockIndicesById.get(toolId) : undefined;
+									const idIndexConflict =
+										toolId !== undefined &&
+										toolIndex !== undefined &&
+										idIndices !== undefined &&
+										idIndices.size > 0 &&
+										!idIndices.has(toolIndex);
+									if (idIndexConflict && toolId) {
+										for (const implicated of toolBlocksByIdAll.get(toolId) ?? [])
+											markToolBlockAmbiguous(implicated);
+									}
+									if (!block && !resumedFinalizedBlock && toolId && !idIndexConflict) {
+										const idBlock = toolBlocksById.get(toolId);
+										const idBlockIndex = idBlock ? toolBlockIndices.get(idBlock) : undefined;
+										if (
+											idBlock &&
+											(idBlockIndex === undefined || toolIndex === undefined || idBlockIndex === toolIndex)
+										) {
+											selectBlock(idBlock);
+										}
+									}
+									if (!block && !resumedFinalizedBlock && toolIndex === undefined && !toolId) {
+										if (currentBlock?.type === "toolCall") selectBlock(currentBlock);
+										else if (lastToolBlock && Object.hasOwn(lastToolBlock, "partialArgs"))
+											block = lastToolBlock;
+									}
+									if (resumedFinalizedBlock) {
+										resumedFinalizedBlock.incompleteArguments = true;
+										if (!resumedFinalizedBlock.incompleteArgumentsReason) {
+											resumedFinalizedBlock.incompleteArgumentsReason = "malformed";
+										}
+										continue;
+									}
+									let created = false;
+									if (!block) {
+										// A text/thinking block is complete once a tool call frame begins.
+										if (currentBlock && currentBlock.type !== "toolCall") finishCurrentBlock(currentBlock);
+										block = {
 											type: "toolCall",
-											id: toolCall.id || "",
-											name: toolCall.function?.name || "",
+											id: toolId || "",
+											name: "",
 											arguments: {},
 											partialArgs: "",
 										};
-										output.content.push(currentBlock);
+										output.content.push(block);
+										lastToolBlock = block;
+										currentBlock = block;
+										created = true;
+									} else if (currentBlock !== block) {
+										if (currentBlock && currentBlock.type !== "toolCall") finishCurrentBlock(currentBlock);
+										currentBlock = block;
+										lastToolBlock = block;
+									}
+									if (toolIndex !== undefined) {
+										toolBlocksByIndex.set(toolIndex, block);
+										toolBlockIndices.set(block, toolIndex);
+									}
+									if (block.id) toolBlocksById.set(block.id, block);
+									if (toolId) recordToolBlockId(toolId, block, toolIndex);
+
+									const incomingName = toolCall.function?.name;
+									if (
+										typeof incomingName === "string" &&
+										incomingName.length > 0 &&
+										!conflictingToolBlocks.has(block)
+									) {
+										const resolvedName = resolveToolNameFragment(block.name, incomingName);
+										if (resolvedName.conflict) {
+											conflictingToolBlocks.add(block);
+											block.name = "";
+											block.incompleteArguments = true;
+											if (!block.incompleteArgumentsReason) {
+												block.incompleteArgumentsReason = resolvedName.conflict;
+											}
+										} else {
+											block.name = normalizeLiveToolName(resolvedName.name);
+										}
+									}
+									let delta = "";
+									if (toolCall.function?.arguments) {
+										delta = toolCall.function.arguments;
+										block.partialArgs += toolCall.function.arguments;
+										block.arguments = parseStreamingJson(block.partialArgs);
+									}
+									if (created) {
+										if (isPotentiallyAmbiguousToolName(block.name)) {
+											sawPotentiallyRepairableToolCall = true;
+											deferBlockEvents(block);
+										} else if (sawPotentiallyRepairableToolCall || dsmlReconciliationActive) {
+											deferBlockEvents(block);
+										}
 										publishBlockEvent({
 											type: "toolcall_start",
-											contentIndex: blockIndex(currentBlock),
+											contentIndex: blockIndex(block),
 											partial: output,
 										});
 									}
-
-									if (currentBlock.type === "toolCall") {
-										if (toolCall.id) currentBlock.id = toolCall.id;
-										if (toolCall.function?.name) currentBlock.name = toolCall.function.name;
-										let delta = "";
-										if (toolCall.function?.arguments) {
-											delta = toolCall.function.arguments;
-											currentBlock.partialArgs += toolCall.function.arguments;
-											currentBlock.arguments = parseStreamingJson(currentBlock.partialArgs);
+									publishBlockEvent({
+										type: "toolcall_delta",
+										contentIndex: blockIndex(block),
+										delta,
+										partial: output,
+									});
+								}
+								const pendingChunkToolEvents = bufferedChunkToolEvents;
+								bufferedChunkToolEvents = undefined;
+								if (pendingChunkToolEvents) {
+									for (const { block, event } of pendingChunkToolEvents) {
+										if (deferredBlocks.has(block)) {
+											recordDeferredBlockEvent(block, event);
+										} else if (sawPotentiallyRepairableToolCall) {
+											deferBlockEvents(block);
+											recordDeferredBlockEvent(block, event);
+										} else {
+											stream.push(event);
+											if (block.type === "toolCall") publishedLiveToolBlocks.add(block);
 										}
-										publishBlockEvent({
-											type: "toolcall_delta",
-											contentIndex: blockIndex(currentBlock),
-											delta,
-											partial: output,
-										});
 									}
 								}
 							}
@@ -1606,8 +1802,8 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			// than be reclassified as a decode loop (#5627 r4, commit c2aa25d30).
 			// No abort either — the stream has already ended, so aborting would set
 			// `repetitionSelfAbort` for nothing.
-			if (malformedVeniceTail) {
-				const clean = dsmlHealer ? dsmlHealer.feed(malformedVeniceTail) : malformedVeniceTail;
+			if (malformedDsmlTail) {
+				const clean = dsmlHealer ? dsmlHealer.feed(malformedDsmlTail) : malformedDsmlTail;
 				if (clean) appendTextDelta(clean);
 			}
 			for (const [guard, channel] of [
@@ -1621,11 +1817,14 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 
 			// Flag truncated structured arguments before recovered-call emission can
 			// close the current block and repair its partial JSON.
-			if (output.stopReason === "length" && currentBlock?.type === "toolCall") {
-				const partial = (currentBlock as { partialArgs?: string }).partialArgs;
-				if (partial !== undefined && !isCompleteJson(partial)) {
-					currentBlock.incompleteArguments = true;
-					currentBlock.incompleteArgumentsReason = "truncated";
+			if (output.stopReason === "length") {
+				for (const block of output.content) {
+					if (block.type !== "toolCall") continue;
+					const partial = (block as { partialArgs?: string }).partialArgs;
+					if (partial !== undefined && !isCompleteJson(partial)) {
+						block.incompleteArguments = true;
+						block.incompleteArgumentsReason = "truncated";
+					}
 				}
 			}
 
@@ -1635,32 +1834,127 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				emitKimiHealedToolCalls();
 			}
 
+			// Collect DSML calls before finalizing structured blocks so their deferred
+			// events keep final content-index ordering after reconciliation.
 			if (dsmlHealer) {
 				const trailing = dsmlHealer.flushPending();
 				if (trailing.length > 0) appendTextDelta(trailing);
 				collectHealedToolCalls();
+			}
 
+			// Finalize real structured calls before repair; pseudo calls stay open so a
+			// dropped `_i` block never receives a toolcall_end event, but capture their
+			// raw unsafe Unicode evidence before repair transfers parsed arguments.
+			const submittedExactIdentities = submittedExactToolIdentities();
+			for (const block of [...output.content]) {
+				if (block.type !== "toolCall") continue;
+				if (!isMissingToolName(block.name, INTENT_TOOL_PARAMETER, submittedExactIdentities)) {
+					finishCurrentBlock(block);
+					continue;
+				}
+				const partial = (block as { partialArgs?: string }).partialArgs;
+				if (partial !== undefined) captureUnicodeEscapeEvidence(block, partial);
+			}
+
+			// Recovered and repaired calls obey both the caller's logical tool choice
+			// and the choice actually sent. Hosts that cannot express tool_choice omit
+			// the wire field, so the logical request must still gate content-recovered
+			// calls. `none` on either side admits nothing; a named choice on either side
+			// admits only it.
+			const wireChoice = extractToolChoiceLevel(effectiveToolChoice);
+			const logicalChoice = requestedToolChoiceLevel(options?.toolChoice);
+			const allowedNames = [wireChoice.targetToolName, logicalChoice.targetToolName].filter(
+				(name): name is string => name !== undefined,
+			);
+			const rejectAll = wireChoice.requestLevel === "none" || logicalChoice.requestedLevel === "none";
+			const resolvedSubmittedTools = resolveSubmittedToolDeclarations(
+				submittedToolDeclarations,
+				context.tools ?? [],
+			);
+			const submittedAcceptedByTool = new Map(
+				resolvedSubmittedTools.matched.map(match => [match.tool, match.acceptedNames] as const),
+			);
+			const repairTools = (context.tools ?? []).filter(tool => {
+				if (resolvedSubmittedTools.matched.length === 0 || rejectAll) return false;
+				const acceptedNames = submittedAcceptedByTool.get(tool);
+				if (!acceptedNames) return false;
+				if (allowedNames.length > 0) {
+					return allowedNames.every(name => acceptedNames.includes(name));
+				}
+				return true;
+			});
+			const repairOfferedNames = offeredToolIdentityNames(repairTools);
+			// DeepSeek can emit `_i` as a standalone tool call (or split a real
+			// call's arguments onto it). Repair it before dispatch or content
+			// reconciliation can treat it as a real tool.
+			repairAssistantMessageIntentPseudoToolCalls(output, repairTools, {
+				offeredNames: repairOfferedNames,
+				isCallMutable: call => !publishedLiveToolBlocks.has(call as ToolCall),
+			});
+
+			if (dsmlHealer) {
 				// Recovered calls obey both the caller's logical tool choice and the choice
 				// actually sent. Hosts that cannot express tool_choice omit the wire field,
 				// so the logical request must still gate content-recovered calls. `none` on
 				// either side admits nothing; a named choice on either side admits only it.
-				const wireChoice = extractToolChoiceLevel(effectiveToolChoice);
-				const logicalChoice = requestedToolChoiceLevel(options?.toolChoice);
-				const allowedNames = [wireChoice.targetToolName, logicalChoice.targetToolName].filter(
-					(name): name is string => name !== undefined,
-				);
-				const rejectAll = wireChoice.requestLevel === "none" || logicalChoice.requestedLevel === "none";
+				// (choice values are computed once above so native repair and DSML agree.)
 				// Recovered calls never bypass the request's tool contract: a name the
 				// request did not offer (or any name when no tools were offered) is dropped.
 				const offeredToolNames = new Set((context.tools ?? []).map(tool => tool.name));
-				const allowedRecoveredCalls = recoveredCalls.filter(
-					({ call }) =>
-						!rejectAll &&
-						!call.incomplete &&
-						offeredToolNames.has(call.name) &&
-						submittedToolNames.has(call.name) &&
-						allowedNames.every(name => call.name === name),
+				const repairedRecoveredEntries = recoveredCalls.map(entry => {
+					const parsed = parseStreamingJson(entry.call.arguments);
+					const args =
+						parsed && typeof parsed === "object" && !Array.isArray(parsed)
+							? (parsed as Record<string, unknown>)
+							: {};
+					return {
+						entry,
+						call: {
+							name: entry.call.name,
+							arguments: args,
+							incompleteArguments: entry.call.incomplete,
+							incompleteArgumentsReason: entry.call.incomplete ? ("malformed" as const) : undefined,
+							...(entry.call.escapedNonAsciiArguments ? { escapedNonAsciiArguments: true } : {}),
+							...(entry.call.escapedUnicodeArgumentEvidence
+								? { escapedUnicodeArgumentEvidence: entry.call.escapedUnicodeArgumentEvidence }
+								: {}),
+						},
+					};
+				});
+				const repairedRecovered = repairIntentPseudoToolCallList(
+					repairedRecoveredEntries.map(item => item.call),
+					repairTools,
+					{ offeredNames: repairOfferedNames },
 				);
+				const keptRecovered = new Set(repairedRecovered.calls);
+				const allowedRecoveredCalls = repairedRecoveredEntries
+					.filter(item => keptRecovered.has(item.call))
+					.map(({ entry, call }) => ({
+						call: {
+							...entry.call,
+							name: call.name,
+							arguments: JSON.stringify(call.arguments),
+							...(call.incompleteArguments ? { incomplete: true } : {}),
+							...(call.escapedNonAsciiArguments || entry.call.escapedNonAsciiArguments
+								? { escapedNonAsciiArguments: true }
+								: {}),
+							...((call.escapedUnicodeArgumentEvidence ?? entry.call.escapedUnicodeArgumentEvidence)
+								? {
+										escapedUnicodeArgumentEvidence:
+											call.escapedUnicodeArgumentEvidence ?? entry.call.escapedUnicodeArgumentEvidence,
+									}
+								: {}),
+						} satisfies HealedToolCall,
+						structuredBefore: entry.structuredBefore,
+					}))
+					.filter(
+						({ call }) =>
+							!rejectAll &&
+							!call.incomplete &&
+							offeredToolNames.has(call.name) &&
+							submittedToolNames.has(call.name) &&
+							allowedNames.every(name => call.name === name),
+					);
 
 				const structuredCalls = output.content.filter((block): block is ToolCall => block.type === "toolCall");
 
@@ -1705,13 +1999,39 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				output.stopReason = "toolUse";
 			}
 
+			if (output.stopReason === "toolUse" && !output.content.some(block => block.type === "toolCall")) {
+				output.stopReason = "stop";
+			}
+
+			for (const block of [...output.content]) {
+				if (block.type === "toolCall") finishCurrentBlock(block);
+			}
 			finishCurrentBlock(currentBlock);
-			if (deferredBlockEvents) {
+			if (deferredBlockEvents.size > 0) {
 				const finalIndices = new Map(output.content.map((block, index) => [block, index] as const));
-				const orderedEvents = deferredBlockEvents
-					.map(({ event, block }) => ({ ...event, contentIndex: finalIndices.get(block) ?? event.contentIndex }))
+				const orderedBlocks = [...deferredBlockEvents.entries()]
+					.flatMap(([block, events]) => {
+						const contentIndex = finalIndices.get(block);
+						return contentIndex === undefined ? [] : [{ block, contentIndex, events }];
+					})
 					.sort((a, b) => a.contentIndex - b.contentIndex);
-				for (const event of orderedEvents) stream.push(event);
+				for (const { block, contentIndex, events } of orderedBlocks) {
+					if (block.type === "toolCall") {
+						// Deferred tool calls were finalized and possibly repaired after
+						// their live deltas were withheld. Emit arguments from the
+						// canonical call so Chat/Responses streaming matches terminal output.
+						stream.push({ type: "toolcall_start", contentIndex, partial: output });
+						stream.push({
+							type: "toolcall_delta",
+							contentIndex,
+							delta: JSON.stringify(block.arguments ?? {}),
+							partial: output,
+						});
+						stream.push({ type: "toolcall_end", contentIndex, toolCall: block, partial: output });
+					} else {
+						for (const { event } of events) stream.push({ ...event, contentIndex });
+					}
+				}
 			}
 
 			// A repetition abort usually surfaces as a throw from the stream
@@ -1752,13 +2072,13 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 
 			output.errorMessage = strictFallbackErrorMessage;
 			if (
-				malformedVeniceCall &&
+				malformedDsmlCall &&
 				(output.stopReason === "stop" || output.stopReason === "toolUse") &&
 				countStructuredCalls() === 0
 			) {
 				output.stopReason = "error";
-				output.errorCode = "venice_deepseek_malformed_tool_call";
-				output.errorMessage = "Venice DeepSeek returned malformed tool-call markup without a structured tool call.";
+				output.errorCode = "deepseek_malformed_tool_call";
+				output.errorMessage = "DeepSeek returned malformed tool-call markup without a structured tool call.";
 			} else if (isEmptyOpenAICompletionsResponse(output, hasExplicitUsageReport, hasNonzeroUsageEvidence)) {
 				output.stopReason = "error";
 				output.errorMessage = OPENAI_COMPLETIONS_EMPTY_RESPONSE_MESSAGE;

@@ -1084,6 +1084,7 @@ async function buildCodexRequestContext(
 	if (replacementPayload !== undefined) {
 		transformedBody = replacementPayload as typeof transformedBody;
 	}
+	options?.onPayloadObserved?.(transformedBody, model, options?.attemptScope, options?.signal);
 
 	const requestHeaders = { ...(model.headers ?? {}), ...(options?.headers ?? {}) };
 	const rawRequestDump: RawHttpRequestDump = {
