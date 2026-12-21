@@ -5905,9 +5905,8 @@ export class ModelRegistry {
 				continue;
 			}
 			const currentAuthGeneration = discovery.authGeneration;
-			const currentEndpoint = this.#normalizeDiscoveryEvidenceEndpoint(
-				this.#effectiveDiscoveryProviderConfig(provider).baseUrl ?? "",
-			);
+			const effectiveProvider = this.#effectiveDiscoveryProviderConfig(provider);
+			const currentEndpoint = this.#normalizeDiscoveryEvidenceEndpoint(effectiveProvider.baseUrl ?? "");
 			const authoritativeState =
 				state !== undefined &&
 				state.error === undefined &&
@@ -5915,14 +5914,21 @@ export class ModelRegistry {
 				((state.status === "ok" && discovery.fetched) ||
 					state.status === "empty" ||
 					(state.status === "ok" && !discovery.fetched));
-			// A verified offline strict-catalog snapshot can retract dynamic IDs without
+			// A verified offline snapshot can apply explicit withdrawals without
 			// establishing new online credential evidence.
-			const replacesOfflineCatalog =
-				usesStrictCatalogFormat(provider) &&
-				state?.status === "cached" &&
+			const verifiedOfflineCacheReuse =
+				!discovery.fetched &&
+				state !== undefined &&
+				state.status === "cached" &&
 				!state.stale &&
 				state.error === undefined;
-			if (authoritativeState || replacesOfflineCatalog)
+			const replacesOfflineCatalog = usesStrictCatalogFormat(effectiveProvider) && verifiedOfflineCacheReuse;
+			const appliesOfflineWithdrawals =
+				verifiedOfflineCacheReuse &&
+				!usesImpactRelayCatalog(effectiveProvider) &&
+				!usesStrictCatalogFormat(effectiveProvider) &&
+				(discovery.withheldDiscoveredModelIds?.length ?? 0) > 0;
+			if (authoritativeState || replacesOfflineCatalog || appliesOfflineWithdrawals)
 				authoritativeConfiguredDiscoveryProviders.add(provider.provider);
 			if (
 				evidence !== undefined &&
@@ -5946,6 +5952,15 @@ export class ModelRegistry {
 					this.#configuredDiscoveryEvidence.set(provider.provider, {
 						...previous,
 						modelIds: new Set([...previous.modelIds].filter(id => evidence.modelIds.has(id))),
+					});
+				}
+			} else if (appliesOfflineWithdrawals && evidence) {
+				const previous = this.#configuredDiscoveryEvidence.get(provider.provider);
+				if (previous) {
+					const withheld = new Set(discovery.withheldDiscoveredModelIds ?? []);
+					this.#configuredDiscoveryEvidence.set(provider.provider, {
+						...previous,
+						modelIds: new Set([...previous.modelIds].filter(id => !withheld.has(id))),
 					});
 				}
 			}
@@ -5976,6 +5991,12 @@ export class ModelRegistry {
 					(state.status === "ok" || state.status === "empty") &&
 					state.error === undefined &&
 					!state.stale;
+				const verifiedOfflineCacheReuse =
+					!result.fetched &&
+					state !== undefined &&
+					state.status === "cached" &&
+					state.error === undefined &&
+					!state.stale;
 				// The shared /models parser filters rows by advertised endpoint
 				// capability. An authoritative refresh that publishes no chat rows at
 				// all must retire previously discovered dynamic IDs for every provider
@@ -5986,7 +6007,7 @@ export class ModelRegistry {
 				if (authoritativeRefresh && effective.discovery.catalogFormat !== "kunavo") {
 					withheldIds = result.withheldDiscoveredModelIds ?? [];
 				} else if (
-					authoritativeCacheReuse &&
+					(authoritativeCacheReuse || verifiedOfflineCacheReuse) &&
 					!usesImpactRelayCatalog(effective) &&
 					!usesStrictCatalogFormat(effective)
 				) {

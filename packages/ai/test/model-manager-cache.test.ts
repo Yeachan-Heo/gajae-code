@@ -1262,6 +1262,95 @@ describe("online-if-uncached model refresh", () => {
 		expect(result.dynamicModelIds).toBeUndefined();
 	});
 
+	test("does not return preserved withdrawals from a non-authoritative cache row without a fetcher", async () => {
+		const providerId = "cache-non-authoritative-withheld";
+		const staticModels = [model(providerId, "static")];
+		const now = 1_700_000_000_000;
+		const provenance = "credential-a\u0000https://provider-a.example.test";
+		writeModelCache(
+			providerId,
+			now,
+			[...staticModels, model(providerId, "dynamic-a")],
+			true,
+			fingerprint(staticModels),
+			cacheDbPath,
+			["dynamic-a"],
+			provenance,
+			undefined,
+			["withdrawn-a"],
+		);
+
+		const failed = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now,
+				cacheDynamicModelProvenance: provenance,
+				fetchDynamicModelsWithWithdrawals: async () => null,
+			},
+			"online",
+		);
+		expect(failed.withheldModelIds).toBeUndefined();
+		expect(readModelCache<Api>(providerId, CACHE_TTL_MS, () => now, cacheDbPath)).toMatchObject({
+			authoritative: false,
+			withheldModelIds: ["withdrawn-a"],
+		});
+
+		const reusedWithoutFetcher = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now + 1000,
+				cacheDynamicModelProvenance: provenance,
+			},
+			"online-if-uncached",
+		);
+		expect(reusedWithoutFetcher.withheldModelIds).toBeUndefined();
+		expect(reusedWithoutFetcher.cacheAuthoritative).toBe(false);
+		expect(reusedWithoutFetcher.models.map(entry => entry.id)).toEqual(["static", "dynamic-a"]);
+	});
+
+	test("does not promote a non-authoritative cache row during static transport repair", async () => {
+		const providerId = "cache-repair-non-authoritative";
+		const staticModels: Model<Api>[] = [{ ...model(providerId, "static"), api: "anthropic-messages" }];
+		const poisonedCache: Model<Api>[] = [{ ...model(providerId, "static"), api: "openai-completions" }];
+		const now = 1_700_000_000_000;
+		const provenance = "credential-a\u0000https://provider-a.example.test";
+		writeModelCache(
+			providerId,
+			now,
+			poisonedCache,
+			false,
+			fingerprint(staticModels),
+			cacheDbPath,
+			["static"],
+			provenance,
+			undefined,
+			["withdrawn-a"],
+		);
+
+		const repaired = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now,
+				cacheDynamicModelProvenance: provenance,
+			},
+			"online-if-uncached",
+		);
+
+		expect(repaired.cacheAuthoritative).toBe(false);
+		expect(repaired.withheldModelIds).toBeUndefined();
+		expect(repaired.models.find(entry => entry.id === "static")?.api).toBe("anthropic-messages");
+		expect(readModelCache<Api>(providerId, CACHE_TTL_MS, () => now, cacheDbPath)).toMatchObject({
+			authoritative: false,
+			withheldModelIds: ["withdrawn-a"],
+		});
+	});
+
 	test("does not downgrade an authoritative cache when the failed-fetch guard denies publication", async () => {
 		const providerId = "cache-guard-failure-denied";
 		const now = 1_700_000_000_000;

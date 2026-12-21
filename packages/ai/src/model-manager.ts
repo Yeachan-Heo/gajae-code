@@ -244,7 +244,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 				? cacheDynamicModelIdsCurrent
 				: cache?.dynamicModelIds === undefined || cacheDynamicModelIdsCurrent));
 	const cacheWithheldModelIds =
-		cache !== null && cache.fresh && hasAuthoritativeCache && cacheDynamicModelIdsCurrent
+		cache?.fresh && cache.authoritative && hasAuthoritativeCache && cacheDynamicModelIdsCurrent
 			? cache.withheldModelIds
 			: undefined;
 	const cacheAgeMs = cache ? now() - cache.updatedAt : Number.POSITIVE_INFINITY;
@@ -281,7 +281,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 				models: cachedModels,
 				stale: false,
 				cacheFresh: true,
-				cacheAuthoritative: true,
+				cacheAuthoritative: cache.authoritative,
 				fetched: false,
 				dynamicModelIds:
 					strategy === "online-if-uncached" && cacheDynamicModelIdsCurrent ? cache.dynamicModelIds : undefined,
@@ -294,7 +294,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 				options.providerId,
 				now(),
 				repairedModels,
-				true,
+				cache.authoritative,
 				staticFingerprint,
 				dbPath,
 				cache.dynamicModelIds,
@@ -307,7 +307,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			models: repairedModels,
 			stale: false,
 			cacheFresh: true,
-			cacheAuthoritative: true,
+			cacheAuthoritative: cache.authoritative,
 			fetched: false,
 			dynamicModelIds:
 				strategy === "online-if-uncached" && cacheDynamicModelIdsCurrent ? cache.dynamicModelIds : undefined,

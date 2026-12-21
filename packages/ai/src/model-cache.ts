@@ -6,7 +6,7 @@ import { Database } from "bun:sqlite";
 import { getModelDbPath } from "@gajae-code/utils/dirs";
 import type { Api, Model } from "./types";
 
-export const MODEL_CACHE_SCHEMA_VERSION = 7;
+export const MODEL_CACHE_SCHEMA_VERSION = 6;
 
 interface CacheRow {
 	provider_id: string;
@@ -119,7 +119,7 @@ function migrateCacheSchema(db: Database): void {
 	if (!columns.some(column => column.name === "withheld_model_ids")) {
 		db.run("ALTER TABLE model_cache ADD COLUMN withheld_model_ids TEXT");
 	}
-	db.run("UPDATE model_cache SET version = ? WHERE version IN (2, 3, 4, 5, 6)", [MODEL_CACHE_SCHEMA_VERSION]);
+	db.run("UPDATE model_cache SET version = ? WHERE version IN (2, 3, 4, 5)", [MODEL_CACHE_SCHEMA_VERSION]);
 }
 
 export function readModelCache<TApi extends Api>(
