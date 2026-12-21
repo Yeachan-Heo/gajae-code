@@ -3603,6 +3603,32 @@ export function buildSessionContext(
 	return projectSessionContext(entries, leafId, byId, sessionIdentityNamespace, resolveClearRoot);
 }
 
+/**
+ * Place sidecar provider state ahead of the retained hot suffix. Entries already
+ * present in the suffix keep their real position and identity; cloning them into
+ * the synthetic prefix would let the later copy overwrite the synthetic node in
+ * the id index and reconnect the walk into a cycle that hides earlier state.
+ */
+function buildDetachedProviderContextEntries(
+	resolvedProviderState: readonly SessionEntry[],
+	providerEntries: readonly SessionEntry[],
+): SessionEntry[] {
+	const projectedIds = new Set(providerEntries.map(entry => entry.id));
+	const providerStateEntries: SessionEntry[] = [];
+	let syntheticParentId: string | null = null;
+	for (const stateEntry of resolvedProviderState) {
+		if (projectedIds.has(stateEntry.id)) continue;
+		providerStateEntries.push({ ...stateEntry, parentId: syntheticParentId });
+		syntheticParentId = stateEntry.id;
+	}
+	const detachedEntries = [...providerStateEntries, ...providerEntries];
+	if (providerEntries[0] && syntheticParentId) {
+		// Re-parent only the projected entry, not its identity used for receipt validation.
+		detachedEntries[providerStateEntries.length] = { ...providerEntries[0], parentId: syntheticParentId };
+	}
+	return detachedEntries;
+}
+
 function projectSessionContext(
 	entries: SessionEntry[],
 	leafId: string | null | undefined,
@@ -15485,16 +15511,10 @@ export class SessionManager {
 		let sidecarContext: SessionContext | undefined;
 		if (resolvedProviderState) {
 			const providerEntries = this.#getActivePathEntriesForProviderContext(undefined, true).map(cloneSessionEntry);
-			const providerStateEntries = resolvedProviderState.map(cloneSessionEntry);
-			let syntheticParentId: string | null = null;
-			for (const entry of providerStateEntries) {
-				entry.parentId = syntheticParentId;
-				syntheticParentId = entry.id;
-			}
-			const detachedEntries = [...providerStateEntries, ...providerEntries];
-			if (providerEntries[0] && syntheticParentId) {
-				detachedEntries[providerStateEntries.length] = { ...providerEntries[0], parentId: syntheticParentId };
-			}
+			const detachedEntries = buildDetachedProviderContextEntries(
+				resolvedProviderState.map(cloneSessionEntry),
+				providerEntries,
+			);
 			sidecarContext = projectSessionContext(
 				detachedEntries,
 				this.#leafId,
@@ -24276,24 +24296,10 @@ export class SessionManager {
 		const providerEntries = this.#getActivePathEntriesForProviderContext();
 		let checkedRestartSeeds = false;
 		let projectableSeeds: ReadonlySet<string> | undefined;
-		let detachedEntries: SessionEntry[];
-		if (resolvedProviderState.length === 0) {
-			detachedEntries = providerEntries;
-		} else {
-			const providerStateEntries = new Array<SessionEntry>(resolvedProviderState.length);
-			let syntheticParentId: string | null = null;
-			for (let i = 0; i < resolvedProviderState.length; i++) {
-				const stateEntry = resolvedProviderState[i];
-				const clonedStateEntry: SessionEntry = { ...stateEntry, parentId: syntheticParentId };
-				providerStateEntries[i] = clonedStateEntry;
-				syntheticParentId = stateEntry.id;
-			}
-			detachedEntries = [...providerStateEntries, ...providerEntries];
-			if (providerEntries[0] && syntheticParentId) {
-				// Re-parent only the projected entry, not its identity used for receipt validation.
-				detachedEntries[providerStateEntries.length] = { ...providerEntries[0], parentId: syntheticParentId };
-			}
-		}
+		const detachedEntries =
+			resolvedProviderState.length === 0
+				? providerEntries
+				: buildDetachedProviderContextEntries(resolvedProviderState, providerEntries);
 		const builtContext = projectSessionContext(
 			detachedEntries,
 			this.#leafId,
