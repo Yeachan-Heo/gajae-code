@@ -45,20 +45,34 @@ describe("ModelDiscoveryManager", () => {
 		const manager = new ModelDiscoveryManager<typeof provider>();
 		manager.setProviders([provider]);
 		try {
-			writeModelCache("test", Date.now(), [model("chat")], true, "", cacheDbPath, ["chat"], "chat-only");
+			writeModelCache("test", Date.now(), [model("chat")], true, "", cacheDbPath, ["chat"], "chat-only", undefined, [
+				"withheld-admitted",
+			]);
 			const result = await manager.discover(provider, "offline", {
 				cacheDbPath,
 				cacheDynamicModelProvenance: "chat-only",
 				strictOfflineProvenance: true,
 				requiresAuth: () => true,
 				peekApiKey: async () => {
-					writeModelCache("test", Date.now(), [model("video")], true, "", cacheDbPath, ["video"], "mixed");
+					writeModelCache(
+						"test",
+						Date.now(),
+						[model("video")],
+						true,
+						"",
+						cacheDbPath,
+						["video"],
+						"mixed",
+						undefined,
+						["withheld-replacement"],
+					);
 					return "test-key";
 				},
 				isAuthenticated: () => true,
 				fetchModels: async () => [model("unexpected")],
 			});
 			expect(result.models.map(row => row.id)).toEqual(["chat"]);
+			expect(result.withheldModelIds).toEqual(["withheld-admitted"]);
 			expect(result.state).toMatchObject({ status: "cached", models: ["chat"] });
 		} finally {
 			closeModelCache(cacheDbPath);
@@ -73,10 +87,32 @@ describe("ModelDiscoveryManager", () => {
 		const manager = new ModelDiscoveryManager<typeof provider>();
 		manager.setProviders([provider]);
 		try {
-			writeModelCache("test", Date.now(), [model("admitted")], true, "", cacheDbPath, ["admitted"], "chat-only");
+			writeModelCache(
+				"test",
+				Date.now(),
+				[model("admitted")],
+				true,
+				"",
+				cacheDbPath,
+				["admitted"],
+				"chat-only",
+				undefined,
+				["withheld-admitted"],
+			);
 			const admitted = readModelCache<Api>("test", 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
 			// Another process replaces the row after the caller admitted its snapshot.
-			writeModelCache("test", Date.now(), [model("replacement")], true, "", cacheDbPath, ["replacement"], "mixed");
+			writeModelCache(
+				"test",
+				Date.now(),
+				[model("replacement")],
+				true,
+				"",
+				cacheDbPath,
+				["replacement"],
+				"mixed",
+				undefined,
+				["withheld-replacement"],
+			);
 			const result = await manager.discover(provider, "offline", {
 				cacheDbPath,
 				cacheDynamicModelProvenance: "chat-only",
@@ -88,6 +124,7 @@ describe("ModelDiscoveryManager", () => {
 				fetchModels: async () => [model("unexpected")],
 			});
 			expect(result.models.map(row => row.id)).toEqual(["admitted"]);
+			expect(result.withheldModelIds).toEqual(["withheld-admitted"]);
 			expect(result.state).toMatchObject({ status: "cached", stale: false, models: ["admitted"] });
 		} finally {
 			closeModelCache(cacheDbPath);

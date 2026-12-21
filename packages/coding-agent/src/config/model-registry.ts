@@ -6467,6 +6467,17 @@ export class ModelRegistry {
 			else logger.warn("model discovery failed for provider", fields);
 		}
 		this.#providerEvidenceApiKeys.set(effectiveProviderConfig.provider, preflightApiKey);
+		const discoveredModels = this.#applyProviderModelOverrides(
+			effectiveProviderConfig.provider,
+			this.#normalizeDiscoverableModels(
+				effectiveProviderConfig,
+				this.#applyProviderCompat(effectiveProviderConfig.compat, [...mergeInput.models]),
+			),
+		);
+		// An ID admitted by any row in this snapshot wins over a duplicate row
+		// withheld by capability filtering. Both catalog retirement and evidence
+		// deduction below consume this same filtered withdrawal set.
+		const admittedIds = new Set(discoveredModels.map(model => model.id));
 		return {
 			provider: effectiveProviderConfig.provider,
 			current: true,
@@ -6474,14 +6485,8 @@ export class ModelRegistry {
 			configurationGeneration: preflightAuthConfigurationGeneration,
 			endpoint,
 			fetched: mergeInput.fetched ?? false,
-			withheldDiscoveredModelIds: mergeInput.withheldModelIds,
-			models: this.#applyProviderModelOverrides(
-				effectiveProviderConfig.provider,
-				this.#normalizeDiscoverableModels(
-					effectiveProviderConfig,
-					this.#applyProviderCompat(effectiveProviderConfig.compat, [...mergeInput.models]),
-				),
-			),
+			withheldDiscoveredModelIds: mergeInput.withheldModelIds?.filter(id => !admittedIds.has(id)),
+			models: discoveredModels,
 		};
 	}
 	#effectiveDiscoveryProviderConfig(providerConfig: DiscoveryProviderConfig): DiscoveryProviderConfig {
@@ -7756,9 +7761,13 @@ export class ModelRegistry {
 			models.length > 0 &&
 			safeCatalogRows === models.length &&
 			capabilityFilteredRows + (impactRelay ? pricingRejectedRows : 0) === safeCatalogRows;
+		const discoveredModels = this.#applyProviderModelOverrides(providerConfig.provider, discovered);
+		const admittedIds = new Set(discoveredModels.map(model => model.id));
 		return {
-			models: this.#applyProviderModelOverrides(providerConfig.provider, discovered),
-			withheldModelIds,
+			models: discoveredModels,
+			// A duplicate row admitted by the same response takes precedence over a
+			// capability-filtered row with the same ID.
+			withheldModelIds: withheldModelIds.filter(id => !admittedIds.has(id)),
 			// Count safe, recognized Kunavo rows before modality filters and safe,
 			// recognized AIGROW rows (image-only or withheld by advertised endpoint
 			// capability) before chat filtering. A fully filtered list retires old

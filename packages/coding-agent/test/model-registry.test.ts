@@ -13425,6 +13425,61 @@ describe("ModelRegistry", () => {
 			}
 		});
 
+		test("lets an admitted row win over a withheld duplicate id in the same snapshot", async () => {
+			configureWithdrawalProvider();
+			const sharedId = "duplicate-admitted-and-withheld";
+			const trulyWithdrawnId = "truly-withdrawn-model";
+			let phase: "initial" | "mixed" | "offline" = "initial";
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				if (phase === "offline") {
+					throw new Error(`unexpected network request during offline refresh: ${String(input)}`);
+				}
+				if (phase === "initial") {
+					return Response.json(modelList([keptId, sharedId, trulyWithdrawnId], []));
+				}
+				// The same ID appears once as a chat row and once as an embedding-only row.
+				return Response.json(modelList([keptId, sharedId], [sharedId, trulyWithdrawnId]));
+			});
+			const reader = createRegistry();
+			let writer: ModelRegistry | undefined;
+			try {
+				await reader.refreshProvider(provider, "online");
+				const initialShared = reader.find(provider, sharedId);
+				const initialWithdrawn = reader.find(provider, trulyWithdrawnId);
+				if (!initialShared || !initialWithdrawn) throw new Error("Expected initial discovered models");
+				expect(await reader.hasCurrentModelEvidence(initialShared, undefined)).toBe(true);
+				expect(await reader.hasCurrentModelEvidence(initialWithdrawn, undefined)).toBe(true);
+
+				phase = "mixed";
+				writer = createRegistry();
+				await writer.refreshProvider(provider, "online");
+				expect(writer.find(provider, sharedId)).toBeDefined();
+				expect(writer.find(provider, trulyWithdrawnId)).toBeUndefined();
+				expect(readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)?.withheldModelIds).toEqual(
+					[trulyWithdrawnId],
+				);
+
+				phase = "offline";
+				await reader.refreshProvider(provider, "offline");
+				expect(reader.find(provider, sharedId)).toBeDefined();
+				expect(reader.find(provider, trulyWithdrawnId)).toBeUndefined();
+				const readerShared = reader.find(provider, sharedId);
+				if (!readerShared) throw new Error("Expected admitted duplicate model after offline refresh");
+				expect(await reader.hasCurrentModelEvidence(readerShared, undefined)).toBe(true);
+				expect(await reader.hasCurrentModelEvidence(initialWithdrawn, undefined)).toBe(false);
+				const availableIds = reader
+					.getAvailable()
+					.filter(model => model.provider === provider)
+					.map(model => model.id);
+				expect(availableIds).toContain(sharedId);
+				expect(availableIds).not.toContain(trulyWithdrawnId);
+			} finally {
+				await writer?.dispose();
+				await reader.dispose();
+			}
+		});
+
 		test("attributes a cached withdrawal to the response whose admitted model list won", async () => {
 			configureWithdrawalProvider();
 			const aId = "withdrawn-a";
