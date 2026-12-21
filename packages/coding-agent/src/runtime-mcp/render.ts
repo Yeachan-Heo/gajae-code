@@ -10,6 +10,7 @@ import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import type { Theme } from "../modes/theme/theme";
 import {
 	formatArgsInline,
+	type IntentArgumentVisibility,
 	JSON_TREE_MAX_DEPTH_COLLAPSED,
 	JSON_TREE_MAX_DEPTH_EXPANDED,
 	JSON_TREE_MAX_LINES_COLLAPSED,
@@ -40,13 +41,18 @@ function unwrapMarkedToolText(text: string): string {
 /**
  * Render MCP tool call.
  */
-export function renderMCPCall(args: Record<string, unknown>, theme: Theme, label: string): Component {
+export function renderMCPCall(
+	args: Record<string, unknown>,
+	theme: Theme,
+	label: string,
+	argVisibility?: IntentArgumentVisibility,
+): Component {
 	const lines: string[] = [];
 	lines.push(renderStatusLine({ icon: "pending", title: label }, theme));
 
 	if (args && typeof args === "object" && Object.keys(args).length > 0) {
 		// Show args inline preview
-		const preview = formatArgsInline(args, 70);
+		const preview = formatArgsInline(args, 70, argVisibility);
 		if (preview) {
 			lines.push(` ${theme.fg("dim", theme.tree.last)} ${theme.fg("dim", preview)}`);
 		}
@@ -63,6 +69,7 @@ export function renderMCPResult(
 	options: RenderResultOptions,
 	theme: Theme,
 	args?: Record<string, unknown>,
+	argVisibility?: IntentArgumentVisibility,
 ): Component {
 	const { expanded } = options;
 	const lines: string[] = [];
@@ -72,7 +79,7 @@ export function renderMCPResult(
 		lines.push(`${theme.fg("dim", "Args")}`);
 		const maxDepth = JSON_TREE_MAX_DEPTH_EXPANDED;
 		const maxLines = JSON_TREE_MAX_LINES_EXPANDED;
-		const tree = renderJsonTreeLines(args, theme, maxDepth, maxLines, JSON_TREE_SCALAR_LEN_EXPANDED);
+		const tree = renderJsonTreeLines(args, theme, maxDepth, maxLines, JSON_TREE_SCALAR_LEN_EXPANDED, argVisibility);
 		for (const line of tree.lines) {
 			lines.push(line);
 		}

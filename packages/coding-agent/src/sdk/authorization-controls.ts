@@ -515,9 +515,16 @@ export class AuthorizationControls {
 				case "auth.apiKey.store":
 					requireFields(input, ["provider", "key"]);
 					return await this.#storeKey(this.#provider(input), requireText(input, "key", 32_000));
-				case "auth.accounts.list":
+				case "auth.accounts.list": {
 					requireFields(input, ["provider"]);
-					return listAccounts(this.#session.modelRegistry.authStorage, this.#provider(input, true));
+					const provider = this.#provider(input, true);
+					const registry = this.#session.modelRegistry;
+					return listAccounts(
+						registry.authStorage,
+						provider,
+						registry.getProspectiveCredentialRowIds(provider, this.#session.credentialSessionId),
+					);
+				}
 				case "auth.accounts.remove":
 					requireFields(input, ["provider", "accountId"]);
 					return await this.#removeAccount(this.#provider(input, true), requireText(input, "accountId", 32));
@@ -892,31 +899,84 @@ export class AuthorizationControls {
 		)
 			throw new Error("API key storage is unavailable");
 		return this.#exclusive(async (): Promise<AuthorizationKeyStored> => {
-			const baseUrl = this.#session.modelRegistry.getCredentialBaseUrl(provider);
-			if (!baseUrl) throw new CredentialOriginRequiredError();
-			const credential = bindCredentialToOrigin({ type: "api_key", key }, baseUrl);
-			if (getProviderAuthDescriptor(provider).methods.apiKey?.validates) {
-				try {
-					await validateProviderApiKey(provider, key, { signal: this.#signal });
-				} catch (error) {
-					if (error instanceof ProviderApiKeyCheckError)
-						throw new AuthorizationKeyRejectedError(keyCheckCode(error));
-					// The check refuses a key no request can carry before sending anything.
-					if (!requestCanCarryKey(key)) throw new AuthorizationKeyRejectedError("invalid_key");
-					// Anything else (retirement aborting the check) is not a verdict on the key.
-					throw new Error("API key check did not complete");
-				}
+			const registry = this.#session.modelRegistry;
+			const authStorage = registry.authStorage;
+			if (authStorage.snapshotBacked) {
+				const baseUrl = registry.getCredentialBaseUrl(provider);
+				if (!baseUrl) throw new CredentialOriginRequiredError();
+				const credential = bindCredentialToOrigin({ type: "api_key", key }, baseUrl);
+				await this.#validateStoredKey(provider, key);
 				this.#assertCurrent();
+				// Replace, not add: stored keys resolve before sign-ins, so a key beside OAuth rows
+				// would silently move the provider to key billing (`methods.apiKey.replacesSignIn`).
+				await authStorage.set(provider, credential);
+				this.#assertCurrent();
+				const stored = authStorage.get(resolveOAuthStorageProvider(provider));
+				if (stored?.type !== "api_key" || stored.key !== key || stored.origin !== credential.origin)
+					throw new Error("API key was not stored");
+				return { provider, saved: true, catalogRefreshed: await this.#refreshCatalog(provider) };
 			}
-			// Replace, not add: stored keys resolve before sign-ins, so a key beside OAuth rows
-			// would silently move the provider to key billing (`methods.apiKey.replacesSignIn`).
-			await this.#session.modelRegistry.authStorage.set(provider, credential);
+			// Bind the key to the address committed in models.yml, not this process's last load.
+			await registry.refreshStatic({ force: true, preserveLiveDiscovery: true });
 			this.#assertCurrent();
-			const stored = this.#session.modelRegistry.authStorage.get(resolveOAuthStorageProvider(provider));
-			if (stored?.type !== "api_key" || stored.key !== key || stored.origin !== credential.origin)
-				throw new Error("API key was not stored");
-			return { provider, saved: true, catalogRefreshed: await this.#refreshCatalog(provider) };
+			let stamp = registry.getLoadedModelsConfigMtime();
+			let baseUrl = registry.getCredentialBaseUrl(provider);
+			if (!baseUrl) throw new CredentialOriginRequiredError();
+			await this.#validateStoredKey(provider, key);
+			this.#assertCurrent();
+			let retried = false;
+			for (;;) {
+				// Decide the origin and write the row in one credential write-lock turn. The endpoint
+				// commit takes models.yml's lock then this one, so only stat models.yml here.
+				const outcome = authStorage.underCredentialWriteLock(() => {
+					this.#assertCurrent();
+					if (!registry.isModelsConfigUnchanged(stamp)) return { kind: "replaced" as const };
+					const lockedBaseUrl = registry.getCredentialBaseUrl(provider);
+					if (!lockedBaseUrl) throw new CredentialOriginRequiredError();
+					if (lockedBaseUrl !== baseUrl) return { kind: "changed" as const };
+					this.#assertCurrent();
+					const credential = bindCredentialToOrigin({ type: "api_key", key }, lockedBaseUrl);
+					return {
+						kind: "written" as const,
+						credential,
+						write: authStorage.set(provider, credential),
+					};
+				});
+				if (outcome.kind === "written") {
+					await outcome.write;
+					this.#assertCurrent();
+					const stored = authStorage.get(resolveOAuthStorageProvider(provider));
+					if (stored?.type !== "api_key" || stored.key !== key || stored.origin !== outcome.credential.origin)
+						throw new Error("API key was not stored");
+					return { provider, saved: true, catalogRefreshed: await this.#refreshCatalog(provider) };
+				}
+				if (outcome.kind === "changed" || retried) throw new AuthorizationBusyError();
+				retried = true;
+				await registry.refreshStatic({ force: true, preserveLiveDiscovery: true });
+				this.#assertCurrent();
+				const reloadedBaseUrl = registry.getCredentialBaseUrl(provider);
+				if (reloadedBaseUrl !== baseUrl) throw new AuthorizationBusyError();
+				stamp = registry.getLoadedModelsConfigMtime();
+				baseUrl = reloadedBaseUrl;
+			}
 		});
+	}
+
+	async #validateStoredKey(provider: string, key: string): Promise<void> {
+		if (getProviderAuthDescriptor(provider).methods.apiKey?.validates) {
+			try {
+				await validateProviderApiKey(provider, key, { signal: this.#signal });
+			} catch (error) {
+				if (error instanceof ProviderApiKeyCheckError) throw new AuthorizationKeyRejectedError(keyCheckCode(error));
+				// The check refuses a key no request can carry before sending anything.
+				if (!requestCanCarryKey(key)) throw new AuthorizationKeyRejectedError("invalid_key");
+				// Anything else (retirement aborting the check) is not a verdict on the key.
+				throw new Error("API key check did not complete");
+			}
+		}
+		// Non-validating providers still yield through the async helper; a retirement in that
+		// window must abort before any credential write starts.
+		this.#assertCurrent();
 	}
 
 	/** Run one credential mutation in the shared slot; the session must still be current before and after. */

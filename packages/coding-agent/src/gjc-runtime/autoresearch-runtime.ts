@@ -11,10 +11,12 @@
  * refuse targets outside the project `.gjc/` tree.
  *
  * Intake contract (AC-14..AC-16): two entrypoints write the one mission
- * artifact. Spec intake (`intake --spec <path>`, or the bare `--spec` flag) consumes a persisted deep-interview
- * spec and asks zero clarification questions; cold intake (positional goal or
- * bare invocation) signals that goal/constraints/deliverables clarification must
- * run before research begins and writes nothing. The mission mode is one of
+ * artifact. Spec intake (`intake --spec <path>`, or the bare `--spec` flag)
+ * consumes a persisted deep-interview spec without runtime questions; the skill
+ * owns pre-write ambiguity checks. Cold intake (positional goal or bare
+ * invocation) signals that question/success-criterion/scope and
+ * constraints/deliverables clarification must run before research begins and
+ * writes nothing. The mission mode is one of
  * `web` / `mixed` / `data` and is always supplied explicitly — the write
  * boundary REJECTS a missing or invalid mode and never infers one from the
  * presence of a data file.
@@ -29,11 +31,17 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { type AutoresearchDashboardInput, renderExpandedDashboard } from "../autoresearch/dashboard";
 import { loadAutoresearchDataContext, type RlmDataContext } from "../autoresearch/data-context";
 import { type EnsureAutoresearchBranchResult, ensureAutoresearchBranch } from "../autoresearch/git";
 import { type ParsedHarnessOutput, parseHarnessOutput } from "../autoresearch/harness";
 import { renderAutoresearchIteratePrompt, renderAutoresearchSetupPrompt } from "../autoresearch/prompts";
+import {
+	hasAutoresearchMissionArtifacts,
+	recoverInterruptedAutoresearchRetirement,
+	retireAutoresearchMissionArtifacts,
+} from "../autoresearch/retirement";
 import {
 	AutoresearchRunsStore,
 	buildAutoresearchExperimentState,
@@ -43,6 +51,11 @@ import {
 import { syncSkillActiveState } from "../skill-state/active-state";
 import { buildAutoresearchHudSummary } from "../skill-state/workflow-hud";
 import { renderCliWriteReceipt } from "./cli-write-receipt";
+import {
+	parseRalplanExecutionBoundary,
+	parseRalplanExecutionBoundaryArgs,
+	type RalplanExecutionBoundary,
+} from "./ralplan-execution-boundary";
 import { sessionAutoresearchDir } from "./session-layout";
 import {
 	resolveGjcSessionForRead,
@@ -54,6 +67,7 @@ import {
 	appendJsonl,
 	persistedStateRevision,
 	readExistingStateForMutation,
+	withWorkflowStateLock,
 	writeGuardedJsonAtomic,
 } from "./state-writer";
 import { assertSafePathComponent, CommandError, flagValue, hasFlag } from "./workflow-cli-common";
@@ -73,14 +87,39 @@ export const AUTORESEARCH_LEDGER_EVENT_KINDS = [
 ] as const;
 export type AutoresearchLedgerEventKind = (typeof AUTORESEARCH_LEDGER_EVENT_KINDS)[number];
 
+export type AutoresearchHandoffChoiceTarget = "ralplan" | "deep-interview" | "stop" | "custom";
+
+export interface AutoresearchHandoffChoice {
+	target: AutoresearchHandoffChoiceTarget;
+	executionBoundary?: RalplanExecutionBoundary;
+	selectedOption?: string;
+	recordedAt: string;
+}
+
+export interface AutoresearchHandoffState {
+	missionExists: boolean;
+	missionId?: string;
+	conclusive: boolean;
+	/** A verdict was issued for this mission generation, conclusive or inconclusive. */
+	verdictIssued: boolean;
+	/** Latest conclusive receipt is an unidentified legacy event whose ownership cannot be proven. */
+	ambiguousLegacyConclusive?: boolean;
+	selection?: AutoresearchHandoffChoice;
+}
+
 /** The one mission artifact both intake entrypoints write. */
 export interface AutoresearchMission {
 	objective: string;
 	mode: AutoresearchMode;
 	deliverables: string[];
 	constraints: string[];
+	assumptions: string[];
 	slug: string;
 	intake: AutoresearchIntakeKind;
+	/** Immutable mission-generation identity that receipts must match. */
+	missionId?: string;
+	/** Trusted post-verdict handoff choice recorded by the Ask tool from explicit option metadata. */
+	handoffChoice?: AutoresearchHandoffChoice;
 	createdAt: string;
 	updatedAt: string;
 	/** Absolute path of the deep-interview spec consumed by spec intake. */
@@ -123,6 +162,7 @@ export interface AutoresearchCriticReceipt {
 	caveats: string[];
 	evaluator: string;
 	recordedAt: string;
+	missionId?: string;
 }
 
 /** Structured mission verdict: status is open data, not a pinned enum — terminality is deliberately deferred. */
@@ -133,6 +173,7 @@ export interface AutoresearchVerdictReceipt {
 	caveats: string[];
 	evaluator: string;
 	issuedAt: string;
+	missionId?: string;
 	criticReceipt?: AutoresearchCriticReceipt;
 }
 
@@ -170,7 +211,7 @@ export interface AutoresearchClearReceipt {
 	ok: true;
 	cleared: boolean;
 	missionPath: string;
-	ledgerEvent: AutoresearchLedgerEvent;
+	ledgerEvent?: AutoresearchLedgerEvent;
 	/** Where the retired mission's artifacts were quarantined, when one existed. */
 	retiredTo?: string;
 }
@@ -243,6 +284,39 @@ export function getAutoresearchPaths(cwd: string, sessionId?: string | null): Au
 	};
 }
 
+function parseAutoresearchHandoffChoice(value: unknown): AutoresearchHandoffChoice | undefined {
+	if (value === undefined) return undefined;
+	if (!value || typeof value !== "object" || Array.isArray(value)) {
+		throw new AutoresearchCommandError(2, "mission.json handoffChoice must be an object");
+	}
+	const record = value as Record<string, unknown>;
+	const target = record.target;
+	if (target !== "ralplan" && target !== "deep-interview" && target !== "stop" && target !== "custom") {
+		throw new AutoresearchCommandError(2, "mission.json handoffChoice has an invalid target");
+	}
+	const recordedAt = typeof record.recordedAt === "string" ? record.recordedAt.trim() : "";
+	if (!recordedAt) throw new AutoresearchCommandError(2, "mission.json handoffChoice is missing recordedAt");
+	const rawBoundary = record.executionBoundary;
+	const executionBoundary = rawBoundary === undefined ? undefined : parseRalplanExecutionBoundary(rawBoundary);
+	if (rawBoundary !== undefined && executionBoundary === undefined) {
+		throw new AutoresearchCommandError(2, "mission.json handoffChoice has an invalid executionBoundary");
+	}
+	if (target === "ralplan" && executionBoundary === undefined) {
+		throw new AutoresearchCommandError(2, "mission.json handoffChoice for ralplan is missing executionBoundary");
+	}
+	if (target !== "ralplan" && executionBoundary !== undefined) {
+		throw new AutoresearchCommandError(2, "mission.json handoffChoice executionBoundary only applies to ralplan");
+	}
+	return {
+		target,
+		...(executionBoundary ? { executionBoundary } : {}),
+		...(typeof record.selectedOption === "string" && record.selectedOption.trim() !== ""
+			? { selectedOption: record.selectedOption }
+			: {}),
+		recordedAt,
+	};
+}
+
 function normalizeAutoresearchMission(value: unknown): AutoresearchMission {
 	if (!value || typeof value !== "object" || Array.isArray(value)) {
 		throw new AutoresearchCommandError(2, "autoresearch mission.json must contain a JSON object");
@@ -256,13 +330,19 @@ function normalizeAutoresearchMission(value: unknown): AutoresearchMission {
 	const createdAt = typeof record.createdAt === "string" ? record.createdAt : "";
 	const updatedAt = typeof record.updatedAt === "string" ? record.updatedAt : createdAt;
 	const intake: AutoresearchIntakeKind = record.intake === "handoff" ? "handoff" : "cold";
+	const handoffChoice = parseAutoresearchHandoffChoice(record.handoffChoice);
 	return {
 		objective,
 		mode: record.mode,
 		deliverables: requireStringArray(record.deliverables ?? [], "mission.json deliverables"),
 		constraints: requireStringArray(record.constraints ?? [], "mission.json constraints"),
+		assumptions: requireStringArray(record.assumptions ?? [], "mission.json assumptions"),
 		slug,
 		intake,
+		...(typeof record.missionId === "string" && record.missionId.trim() !== ""
+			? { missionId: record.missionId.trim() }
+			: {}),
+		...(handoffChoice ? { handoffChoice } : {}),
 		createdAt,
 		updatedAt,
 		...(typeof record.specPath === "string" && record.specPath.trim() !== "" ? { specPath: record.specPath } : {}),
@@ -351,6 +431,7 @@ async function persistAutoresearchMission(input: {
 	cwd: string;
 	sessionId: string;
 	mission: AutoresearchMission;
+	lockHeld?: boolean;
 }): Promise<AutoresearchMission> {
 	const paths = getAutoresearchPaths(input.cwd, input.sessionId);
 	const existingRead = await readExistingStateForMutation(paths.missionPath);
@@ -362,6 +443,7 @@ async function persistAutoresearchMission(input: {
 	}
 	await writeGuardedJsonAtomic(paths.missionPath, input.mission, {
 		cwd: input.cwd,
+		lockHeld: input.lockHeld,
 		policy: "source",
 		expectedRevision: existingRead.kind === "valid" ? persistedStateRevision(existingRead.value) : undefined,
 		audit: {
@@ -379,6 +461,151 @@ async function persistAutoresearchMission(input: {
 	return input.mission;
 }
 
+/** Record an explicit verdict-handoff selection in trusted mission state. */
+export async function recordAutoresearchHandoffChoice(input: {
+	cwd: string;
+	sessionId?: string | null;
+	expectedMissionId: string;
+	target: AutoresearchHandoffChoiceTarget;
+	executionBoundary?: RalplanExecutionBoundary;
+	selectedOption?: string;
+}): Promise<AutoresearchMission> {
+	const expectedMissionId = input.expectedMissionId.trim();
+	if (!expectedMissionId) {
+		throw new AutoresearchCommandError(1, "autoresearch handoff choice requires the active mission generation");
+	}
+	const resolvedSessionId =
+		input.sessionId?.trim() ||
+		resolveGjcSessionForWrite(input.cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
+	const paths = getAutoresearchPaths(input.cwd, resolvedSessionId);
+	return withWorkflowStateLock(
+		paths.missionPath,
+		async () => {
+			await recoverInterruptedAutoresearchRetirement(paths, { cwd: input.cwd });
+			const existing = await readAutoresearchMission(input.cwd, resolvedSessionId);
+			if (!existing) {
+				throw new AutoresearchCommandError(1, "autoresearch handoff choice requires an active mission");
+			}
+			if (existing.missionId !== expectedMissionId) {
+				throw new AutoresearchCommandError(
+					1,
+					"autoresearch handoff choice mission generation changed; refusing to record an answer for a different mission",
+				);
+			}
+			const now = new Date().toISOString();
+			// Preserve updatedAt: legacy verdict freshness compares against the last
+			// mission-content write, so recording the post-verdict choice must not
+			// make an already-fresh legacy verdict look stale at handoff.
+			const updated: AutoresearchMission = {
+				...existing,
+				handoffChoice: {
+					target: input.target,
+					...(input.executionBoundary ? { executionBoundary: input.executionBoundary } : {}),
+					...(input.selectedOption ? { selectedOption: input.selectedOption } : {}),
+					recordedAt: now,
+				},
+			};
+			return persistAutoresearchMission({
+				cwd: input.cwd,
+				sessionId: resolvedSessionId,
+				mission: updated,
+				lockHeld: true,
+			});
+		},
+		{ cwd: input.cwd },
+	);
+}
+
+/** Bind an explicit request handoff preference in trusted mission state without an Ask response. */
+export async function recordExplicitAutoresearchHandoffChoice(input: {
+	cwd: string;
+	sessionId?: string | null;
+	handoffChoice?: AutoresearchHandoffChoiceSelection;
+	expectedMissionId?: string;
+}): Promise<AutoresearchMission> {
+	const selection = normalizeAutoresearchHandoffChoiceSelection(input.handoffChoice, "handoff-choice");
+	if (!selection) throw new AutoresearchCommandError(2, "handoff-choice requires --handoff-target");
+	const state = await prepareAutoresearchHandoffState(input.cwd, input.sessionId);
+	if (!state.missionExists || !state.missionId) {
+		throw new AutoresearchCommandError(1, "autoresearch handoff choice requires an active mission");
+	}
+	if (input.expectedMissionId !== undefined && state.missionId !== input.expectedMissionId) {
+		throw new AutoresearchCommandError(
+			1,
+			"autoresearch handoff choice mission generation changed; refusing to record a different mission",
+		);
+	}
+	return recordAutoresearchHandoffChoice({
+		cwd: input.cwd,
+		sessionId: input.sessionId,
+		expectedMissionId: state.missionId,
+		target: selection.target,
+		...(selection.executionBoundary ? { executionBoundary: selection.executionBoundary } : {}),
+		...(selection.selectedOption ? { selectedOption: selection.selectedOption } : {}),
+	});
+}
+
+/** Read the trusted verdict-handoff selection plus conclusion status for native handoff enforcement. */
+export async function readAutoresearchHandoffState(
+	cwd: string,
+	sessionId?: string | null,
+): Promise<AutoresearchHandoffState> {
+	const resolvedSessionId =
+		sessionId?.trim() ||
+		(await resolveGjcSessionForRead(cwd, { envSessionId: process.env.GJC_SESSION_ID })).gjcSessionId;
+	const mission = await readAutoresearchMission(cwd, resolvedSessionId);
+	if (!mission) return { missionExists: false, conclusive: false, verdictIssued: false };
+	const ledger = await readAutoresearchLedger(cwd, resolvedSessionId);
+	const latestVerdict = [...ledger]
+		.reverse()
+		.find(
+			event =>
+				event.event === "verdict_issued" && event.verdictReceipt && belongsToAutoresearchMission(event, mission),
+		);
+	const latestLegacyVerdict = latestVerdict ?? latestLegacyConclusiveVerdictForMission(ledger, mission);
+	const latestLedgerVerdict = findLatestAutoresearchVerdictEventInLedger(ledger);
+	const ambiguousLegacyConclusive =
+		!latestVerdict &&
+		latestLedgerVerdict !== undefined &&
+		verdictEventDisposition(latestLedgerVerdict) === "conclusive" &&
+		isUnidentifiedLegacyConclusiveVerdict(latestLedgerVerdict);
+	return {
+		missionExists: true,
+		...(mission.missionId ? { missionId: mission.missionId } : {}),
+		conclusive: verdictEventDisposition(latestLegacyVerdict) === "conclusive",
+		verdictIssued: latestLegacyVerdict !== undefined,
+		...(ambiguousLegacyConclusive ? { ambiguousLegacyConclusive: true } : {}),
+		...(mission.handoffChoice ? { selection: mission.handoffChoice } : {}),
+	};
+}
+
+/**
+ * Establish a mission generation before an Ask handoff question so the answer
+ * can be persisted under the same provenance guard used by other writers.
+ */
+export async function prepareAutoresearchHandoffState(
+	cwd: string,
+	sessionId?: string | null,
+): Promise<AutoresearchHandoffState> {
+	const resolvedSessionId =
+		sessionId?.trim() || resolveGjcSessionForWrite(cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
+	const paths = getAutoresearchPaths(cwd, resolvedSessionId);
+	await withWorkflowStateLock(
+		paths.missionPath,
+		async () => {
+			await recoverInterruptedAutoresearchRetirement(paths, { cwd });
+			const mission = await readAutoresearchMission(cwd, resolvedSessionId);
+			await ensureAutoresearchMissionGenerationUnderLock({
+				cwd,
+				sessionId: resolvedSessionId,
+				mission,
+			});
+		},
+		{ cwd },
+	);
+	return readAutoresearchHandoffState(cwd, resolvedSessionId);
+}
+
 /* ------------------------------ verbs ------------------------------ */
 
 /** read verb: current mission + append-only ledger snapshot. */
@@ -386,6 +613,20 @@ export async function autoresearchRead(cwd: string, sessionId?: string | null): 
 	const resolvedSessionId =
 		sessionId?.trim() ||
 		(await resolveGjcSessionForRead(cwd, { envSessionId: process.env.GJC_SESSION_ID })).gjcSessionId;
+	const paths = getAutoresearchPaths(cwd, resolvedSessionId);
+	const dirExists = await fs.stat(paths.dir).then(
+		stat => stat.isDirectory(),
+		() => false,
+	);
+	if (dirExists) {
+		await withWorkflowStateLock(
+			paths.missionPath,
+			async () => {
+				await recoverInterruptedAutoresearchRetirement(paths, { cwd });
+			},
+			{ cwd },
+		);
+	}
 	const mission = await readAutoresearchMission(cwd, resolvedSessionId);
 	const ledger = await readAutoresearchLedger(cwd, resolvedSessionId);
 	return {
@@ -393,7 +634,7 @@ export async function autoresearchRead(cwd: string, sessionId?: string | null): 
 		exists: mission !== null,
 		...(mission ? { mission } : {}),
 		ledger,
-		paths: getAutoresearchPaths(cwd, resolvedSessionId),
+		paths,
 		sessionId: resolvedSessionId,
 	};
 }
@@ -427,6 +668,40 @@ function normalizeMetricContract(
 	return result;
 }
 
+export interface AutoresearchHandoffChoiceSelection {
+	target: Exclude<AutoresearchHandoffChoiceTarget, "custom">;
+	executionBoundary?: RalplanExecutionBoundary;
+	selectedOption?: string;
+}
+
+function normalizeAutoresearchHandoffChoiceSelection(
+	selection: AutoresearchHandoffChoiceSelection | undefined,
+	context: string,
+): Omit<AutoresearchHandoffChoice, "recordedAt"> | undefined {
+	if (!selection) return undefined;
+	const target = selection.target;
+	if (target !== "ralplan" && target !== "deep-interview" && target !== "stop") {
+		throw new AutoresearchCommandError(2, `${context}: handoff target must be ralplan, deep-interview, or stop`);
+	}
+	const rawBoundary = selection.executionBoundary;
+	const executionBoundary = rawBoundary === undefined ? undefined : parseRalplanExecutionBoundary(rawBoundary);
+	if (rawBoundary !== undefined && executionBoundary === undefined) {
+		throw new AutoresearchCommandError(2, `${context}: --execution-boundary must be plan-only or approval-required`);
+	}
+	if (target === "ralplan" && executionBoundary === undefined) {
+		throw new AutoresearchCommandError(2, `${context}: a ralplan handoff requires --execution-boundary`);
+	}
+	if (target !== "ralplan" && executionBoundary !== undefined) {
+		throw new AutoresearchCommandError(2, `${context}: --execution-boundary only applies to a ralplan handoff`);
+	}
+	const selectedOption = selection.selectedOption?.trim();
+	return {
+		target,
+		...(executionBoundary ? { executionBoundary } : {}),
+		...(selectedOption ? { selectedOption } : {}),
+	};
+}
+
 /** write verb: persist the mission after cold-intake clarification. Mode is required. */
 export async function autoresearchWrite(input: {
 	cwd: string;
@@ -434,11 +709,13 @@ export async function autoresearchWrite(input: {
 	mode: AutoresearchMode;
 	deliverables?: string[];
 	constraints?: string[];
+	assumptions?: string[];
 	slug: string;
 	sessionId?: string | null;
 	primaryMetric?: string;
 	metricUnit?: string;
 	metricDirection?: string;
+	handoffChoice?: AutoresearchHandoffChoiceSelection;
 }): Promise<AutoresearchWriteReceipt> {
 	const objective = input.objective.trim();
 	if (!objective) throw new AutoresearchCommandError(2, "autoresearch mission objective is required");
@@ -448,51 +725,86 @@ export async function autoresearchWrite(input: {
 	// AC-16: hard fail at the write boundary; mode is never inferred.
 	assertAutoresearchMode(input.mode, "write intake");
 	const metric = normalizeMetricContract(input, "write intake");
+	const handoffChoice = normalizeAutoresearchHandoffChoiceSelection(input.handoffChoice, "write intake");
 	const resolvedSessionId =
 		input.sessionId?.trim() ||
 		resolveGjcSessionForWrite(input.cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
-	const now = new Date().toISOString();
 	const paths = getAutoresearchPaths(input.cwd, resolvedSessionId);
-	const existing = await readAutoresearchMission(input.cwd, resolvedSessionId);
-	const mission: AutoresearchMission = {
-		objective,
-		mode: input.mode,
-		deliverables: dedupeStrings(input.deliverables ?? []),
-		constraints: dedupeStrings(input.constraints ?? []),
-		slug,
-		intake: "cold",
-		createdAt: existing?.createdAt ?? now,
-		updatedAt: now,
-		...metric,
-	};
-	await persistAutoresearchMission({ cwd: input.cwd, sessionId: resolvedSessionId, mission });
-	let ledgerEvent: AutoresearchLedgerEvent | undefined;
-	if (existing === null) {
-		ledgerEvent = await appendAutoresearchLedger(
-			input.cwd,
-			{ event: "mission_created", slug, mode: mission.mode, objective },
-			resolvedSessionId,
-		);
-	} else if (existing.mode !== mission.mode) {
-		ledgerEvent = await appendAutoresearchLedger(
-			input.cwd,
-			{ event: "mode_set", slug, mode: mission.mode, previousMode: existing.mode },
-			resolvedSessionId,
-		);
-	}
-	return { ok: true, mission, missionPath: paths.missionPath, intake: "cold", ledgerEvent };
+	return withWorkflowStateLock(
+		paths.missionPath,
+		async () => {
+			await recoverInterruptedAutoresearchRetirement(paths, { cwd: input.cwd });
+			const existing = await readAutoresearchMission(input.cwd, resolvedSessionId);
+			await retireLegacyOrphanedArtifactsUnderLock(input.cwd, resolvedSessionId, paths, existing);
+			if (existing) {
+				assertSuccessorIntakeAllowed(existing, await readAutoresearchLedger(input.cwd, resolvedSessionId), slug);
+			}
+			const now = new Date().toISOString();
+			const sameMission = existing?.slug === slug;
+			const selectedHandoffChoice = handoffChoice
+				? { ...handoffChoice, recordedAt: now }
+				: sameMission
+					? existing?.handoffChoice
+					: undefined;
+			const mission: AutoresearchMission = {
+				objective,
+				mode: input.mode,
+				deliverables: dedupeStrings(input.deliverables ?? []),
+				constraints: dedupeStrings(input.constraints ?? []),
+				assumptions: dedupeStrings(input.assumptions ?? []),
+				slug,
+				intake: "cold",
+				missionId: sameMission ? (existing.missionId ?? crypto.randomUUID()) : crypto.randomUUID(),
+				...(selectedHandoffChoice ? { handoffChoice: selectedHandoffChoice } : {}),
+				createdAt: sameMission ? existing.createdAt : now,
+				updatedAt: now,
+				...metric,
+			};
+			await persistAutoresearchMission({
+				cwd: input.cwd,
+				sessionId: resolvedSessionId,
+				mission,
+				lockHeld: true,
+			});
+			let ledgerEvent: AutoresearchLedgerEvent | undefined;
+			if (existing === null) {
+				ledgerEvent = await appendAutoresearchLedger(
+					input.cwd,
+					{ event: "mission_created", slug, mode: mission.mode, objective },
+					resolvedSessionId,
+				);
+			} else if (existing.mode !== mission.mode) {
+				ledgerEvent = await appendAutoresearchLedger(
+					input.cwd,
+					{ event: "mode_set", slug, mode: mission.mode, previousMode: existing.mode },
+					resolvedSessionId,
+				);
+			}
+			return { ok: true, mission, missionPath: paths.missionPath, intake: "cold", ledgerEvent };
+		},
+		{ cwd: input.cwd },
+	);
 }
 
 /**
- * Durable per-mission artifacts that live directly under the session
- * autoresearch dir. `clear` must retire ALL of them, not just `mission.json`:
- * leaving `ledger.jsonl` behind lets a successor mission inherit the previous
- * mission's `verdict_issued` / `critic_recorded` rows. `runs.jsonl` and
- * `experiment.json` leak run history and the metric contract, and `runs/`
- * holds per-run artifacts the same way.
+ * A prior interrupted clear/retirement can leave artifacts without a mission.
+ * Retire them before a successor intake opens the same working set.
  */
-const AUTORESEARCH_MISSION_ARTIFACTS = ["mission.json", "ledger.jsonl", "runs.jsonl", "experiment.json"] as const;
-const AUTORESEARCH_RUNS_SUBDIR = "runs";
+async function retireLegacyOrphanedArtifactsUnderLock(
+	cwd: string,
+	sessionId: string,
+	paths: AutoresearchPaths,
+	existing: AutoresearchMission | null,
+): Promise<void> {
+	if (existing !== null) return;
+	if (!(await hasAutoresearchMissionArtifacts(paths))) return;
+	await retireAutoresearchMissionArtifacts(paths, "recovered", {
+		cwd,
+		beforeMove: async ({ transactionId }) => {
+			await appendAutoresearchLedger(cwd, { event: "mission_cleared", slug: "recovered", transactionId }, sessionId);
+		},
+	});
+}
 
 /**
  * clear verb: retire the entire mission working set and record the mission clear.
@@ -504,63 +816,306 @@ const AUTORESEARCH_RUNS_SUBDIR = "runs";
  * is a complete record that ends with its own clear and the successor's ledger
  * starts empty rather than the clear silently vanishing from the audit trail.
  */
-export async function autoresearchClear(cwd: string, sessionId?: string | null): Promise<AutoresearchClearReceipt> {
-	const resolvedSessionId =
-		sessionId?.trim() || resolveGjcSessionForWrite(cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
-	const paths = getAutoresearchPaths(cwd, resolvedSessionId);
-	const existing = await readAutoresearchMission(cwd, resolvedSessionId);
-	// Close out the outgoing ledger first so the retired copy ends with its clear.
-	const ledgerEvent = await appendAutoresearchLedger(
-		cwd,
-		{ event: "mission_cleared", slug: existing?.slug ?? "" },
-		resolvedSessionId,
-	);
-	const retiredTo = existing ? await retireAutoresearchMissionArtifacts(paths, existing.slug) : undefined;
-	const deleted = existing !== null;
-	await reconcileAutoresearchState(cwd, existing, resolvedSessionId, { active: false, phase: "complete" });
+async function clearAutoresearchMissionUnderLock(input: {
+	cwd: string;
+	resolvedSessionId: string;
+	paths: AutoresearchPaths;
+	expectedMission?: AutoresearchMission;
+	recoveredRetirement?: { recovered: boolean; retiredTo?: string };
+}): Promise<AutoresearchClearReceipt> {
+	const existing = await readAutoresearchMission(input.cwd, input.resolvedSessionId);
+
+	// If expectedMission is provided, verify the mission hasn't changed since validation.
+	// Abort the clear if the mission was rewritten by a concurrent operation.
+	if (input.expectedMission !== undefined) {
+		if (!existing || !isDeepStrictEqual(existing, input.expectedMission)) {
+			throw new AutoresearchCommandError(
+				1,
+				"autoresearch mission was modified during handoff; clear aborted to prevent retiring a successor mission",
+			);
+		}
+	}
+
+	let retiredTo: string | undefined;
+	let deleted = false;
+	let ledgerEvent: AutoresearchLedgerEvent | undefined;
+
+	if (existing) {
+		// Make the retirement intent durable first, then close out the outgoing ledger
+		// before moving artifacts so the retired copy ends with its own clear row.
+		retiredTo = await retireAutoresearchMissionArtifacts(input.paths, existing.slug, {
+			cwd: input.cwd,
+			beforeMove: async ({ transactionId }) => {
+				ledgerEvent = await appendAutoresearchLedger(
+					input.cwd,
+					{
+						event: "mission_cleared",
+						slug: existing.slug,
+						transactionId,
+						...(existing.missionId ? { missionId: existing.missionId } : {}),
+					},
+					input.resolvedSessionId,
+				);
+			},
+			...(existing.missionId ? { missionId: existing.missionId } : {}),
+		});
+		deleted = true;
+	} else if (await hasAutoresearchMissionArtifacts(input.paths)) {
+		// If mission.json is missing but other artifacts remain, it means a prior clear
+		// was interrupted mid-move. Retry moving any remaining artifacts to recovery.
+		retiredTo = await retireAutoresearchMissionArtifacts(input.paths, "recovered", {
+			cwd: input.cwd,
+			beforeMove: async ({ transactionId }) => {
+				ledgerEvent = await appendAutoresearchLedger(
+					input.cwd,
+					{ event: "mission_cleared", slug: "recovered", transactionId },
+					input.resolvedSessionId,
+				);
+			},
+		});
+		deleted = true;
+	} else if (input.recoveredRetirement?.recovered && input.recoveredRetirement.retiredTo) {
+		retiredTo = input.recoveredRetirement.retiredTo;
+		deleted = true;
+	}
+	await reconcileAutoresearchState(input.cwd, existing, input.resolvedSessionId, {
+		active: false,
+		phase: "complete",
+		lockHeld: true,
+	});
 	return {
 		ok: true,
 		cleared: deleted,
-		missionPath: paths.missionPath,
-		ledgerEvent,
+		missionPath: input.paths.missionPath,
+		...(ledgerEvent ? { ledgerEvent } : {}),
 		...(retiredTo ? { retiredTo } : {}),
 	};
 }
 
-/**
- * Move every durable mission artifact aside into a uniquely-reserved directory.
- *
- * A timestamp alone collides when two clears land in the same millisecond,
- * which would overwrite the earlier mission's evidence, so the directory is
- * reserved with an exclusive mkdir and disambiguated with a counter.
- */
-async function retireAutoresearchMissionArtifacts(paths: AutoresearchPaths, slug: string): Promise<string> {
-	const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-	await fs.mkdir(paths.retiredRoot, { recursive: true });
-	const base = path.join(paths.retiredRoot, `${slug}.${stamp}`);
-	let retiredTo = base;
-	for (let attempt = 1; ; attempt += 1) {
-		retiredTo = attempt === 1 ? base : `${base}-${attempt}`;
-		try {
-			await fs.mkdir(retiredTo);
-			break;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-		}
-	}
-	for (const name of AUTORESEARCH_MISSION_ARTIFACTS) {
-		await moveIfPresent(path.join(paths.dir, name), path.join(retiredTo, name));
-	}
-	await moveIfPresent(path.join(paths.dir, AUTORESEARCH_RUNS_SUBDIR), path.join(retiredTo, AUTORESEARCH_RUNS_SUBDIR));
-	return retiredTo;
+export async function autoresearchClear(
+	cwd: string,
+	sessionId?: string | null,
+	expectedMission?: AutoresearchMission,
+): Promise<AutoresearchClearReceipt> {
+	const resolvedSessionId =
+		sessionId?.trim() || resolveGjcSessionForWrite(cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
+	const paths = getAutoresearchPaths(cwd, resolvedSessionId);
+	return withWorkflowStateLock(
+		paths.missionPath,
+		async () => {
+			const recovery = await recoverInterruptedAutoresearchRetirement(paths, {
+				cwd,
+				allowAmbiguousLegacyClear: true,
+			});
+			return clearAutoresearchMissionUnderLock({
+				cwd,
+				resolvedSessionId,
+				paths,
+				expectedMission,
+				recoveredRetirement: recovery,
+			});
+		},
+		{ cwd },
+	);
 }
 
-async function moveIfPresent(from: string, to: string): Promise<void> {
-	try {
-		await fs.rename(from, to);
-	} catch (error) {
-		if (!isEnoent(error)) throw error;
+/**
+ * Ensure a head-identity exists for a resumed legacy mission before emitting a
+ * new receipt so the retirement matcher can associate the new event without
+ * adopting historical untagged rows. Callers must hold the mission lock.
+ */
+async function ensureAutoresearchMissionGenerationUnderLock(input: {
+	cwd: string;
+	sessionId: string;
+	mission: AutoresearchMission | null;
+	slug?: string;
+}): Promise<AutoresearchMission | null> {
+	const { mission } = input;
+	if (!mission) return null;
+	const slug = input.slug?.trim() || mission.slug;
+	if (slug !== mission.slug) return mission;
+	if (typeof mission.missionId === "string" && mission.missionId.trim() !== "") return mission;
+	const upgraded: AutoresearchMission = {
+		...mission,
+		missionId: crypto.randomUUID(),
+	};
+	await persistAutoresearchMission({
+		cwd: input.cwd,
+		sessionId: input.sessionId,
+		mission: upgraded,
+		lockHeld: true,
+	});
+	return upgraded;
+}
+
+function hasAutoresearchMissionIdentity(value: unknown): value is string {
+	return typeof value === "string" && value.trim() !== "";
+}
+
+function belongsToAutoresearchMission(event: AutoresearchLedgerEvent, mission: AutoresearchMission): boolean {
+	// Legacy missions/verdicts cannot establish a generation identity. Fail closed.
+	if (!hasAutoresearchMissionIdentity(mission.missionId)) return false;
+	if (!hasAutoresearchMissionIdentity(event.missionId) || event.missionId !== mission.missionId) return false;
+	const receipt = (event.verdictReceipt ?? event.criticReceipt) as { missionId?: unknown } | undefined;
+	if (!hasAutoresearchMissionIdentity(receipt?.missionId) || receipt.missionId !== mission.missionId) return false;
+	if (typeof event.slug !== "string") return false;
+	if (event.slug !== mission.slug) return false;
+	const eventTime = Date.parse(event.timestamp);
+	const missionCreatedAt = Date.parse(mission.createdAt);
+	return Number.isFinite(eventTime) && Number.isFinite(missionCreatedAt) && eventTime >= missionCreatedAt;
+}
+
+function findLatestAutoresearchVerdictEvent(
+	ledger: AutoresearchLedgerEvent[],
+	mission: AutoresearchMission,
+): AutoresearchLedgerEvent | undefined {
+	for (let index = ledger.length - 1; index >= 0; index -= 1) {
+		const event = ledger[index]!;
+		if (event.event === "verdict_issued" && event.verdictReceipt && event.slug === mission.slug) return event;
 	}
+	return undefined;
+}
+
+function findLatestAutoresearchVerdictEventInLedger(
+	ledger: AutoresearchLedgerEvent[],
+): AutoresearchLedgerEvent | undefined {
+	for (let index = ledger.length - 1; index >= 0; index -= 1) {
+		const event = ledger[index]!;
+		if (event.event === "verdict_issued" && event.verdictReceipt) return event;
+	}
+	return undefined;
+}
+
+function verdictEventDisposition(event: AutoresearchLedgerEvent | undefined): unknown {
+	const receipt = event?.verdictReceipt as AutoresearchVerdictReceipt | undefined;
+	const status = receipt?.status;
+	return status && typeof status === "object" && !Array.isArray(status)
+		? (status as Record<string, unknown>).disposition
+		: undefined;
+}
+
+function latestLegacyConclusiveVerdictForMission(
+	ledger: AutoresearchLedgerEvent[],
+	mission: AutoresearchMission,
+): AutoresearchLedgerEvent | undefined {
+	const latest = findLatestAutoresearchVerdictEventInLedger(ledger);
+	if (!latest || verdictEventDisposition(latest) !== "conclusive") return undefined;
+	if (!isUnidentifiedLegacyConclusiveVerdict(latest)) return undefined;
+	// An untagged legacy verdict proves the current generation only when it was
+	// issued after the mission's last content write; base-era rewrites retained
+	// createdAt across slug reuse, so an older verdict predating the latest
+	// mission write is ambiguous and requires a fresh verdict or clear. A
+	// slugless verdict from the same fresh base-era mission remains ambiguous,
+	// but handoff must see it as conclusive and require a bound user choice
+	// rather than treating the mission as having no verdict at all.
+	if (latest.slug !== undefined && latest.slug !== mission.slug) return undefined;
+	const eventTime = Date.parse(latest.timestamp);
+	const missionUpdatedAt = Date.parse(mission.updatedAt);
+	if (!Number.isFinite(eventTime) || !Number.isFinite(missionUpdatedAt) || eventTime < missionUpdatedAt)
+		return undefined;
+	return latest;
+}
+
+/**
+ * A base-era conclusive verdict may omit the slug or generation identity needed
+ * to prove ownership. Fail-closed provenance still refuses to adopt it, but
+ * cleanup must surface the ambiguity instead of silently leaving the working
+ * set behind for a successor mission.
+ */
+function isUnidentifiedLegacyConclusiveVerdict(event: AutoresearchLedgerEvent): boolean {
+	if (verdictEventDisposition(event) !== "conclusive") return false;
+	const receipt = event.verdictReceipt as { missionId?: unknown } | undefined;
+	return (
+		!hasAutoresearchMissionIdentity(event.slug) ||
+		!hasAutoresearchMissionIdentity(event.missionId) ||
+		!hasAutoresearchMissionIdentity(receipt?.missionId)
+	);
+}
+
+const LEGACY_AUTORESEARCH_CLEANUP_REQUIRED_REASON =
+	"conclusive legacy verdict cannot be identity-matched; handoff cleanup is incomplete";
+
+function legacyAutoresearchCleanupRequiredError(mission: AutoresearchMission): AutoresearchCommandError {
+	return new AutoresearchCommandError(
+		1,
+		`autoresearch mission "${mission.slug}" has a ${LEGACY_AUTORESEARCH_CLEANUP_REQUIRED_REASON}. ` +
+			"Run `gjc autoresearch clear` before starting another autoresearch mission.",
+	);
+}
+
+function conclusiveAutoresearchMissionError(mission: AutoresearchMission): AutoresearchCommandError {
+	return new AutoresearchCommandError(
+		1,
+		`autoresearch mission "${mission.slug}" has a conclusive verdict. ` +
+			"Run `gjc autoresearch clear` before starting another autoresearch mission.",
+	);
+}
+
+function assertSuccessorIntakeAllowed(
+	mission: AutoresearchMission | null,
+	ledger: AutoresearchLedgerEvent[],
+	incomingSlug: string,
+): void {
+	if (!mission) return;
+	const latestLedgerVerdict = findLatestAutoresearchVerdictEventInLedger(ledger);
+	if (!latestLedgerVerdict || verdictEventDisposition(latestLedgerVerdict) !== "conclusive") return;
+	if (isUnidentifiedLegacyConclusiveVerdict(latestLedgerVerdict)) {
+		throw legacyAutoresearchCleanupRequiredError(mission);
+	}
+	if (incomingSlug !== mission.slug) return;
+	const latestMissionVerdict = findLatestAutoresearchVerdictEvent(ledger, mission);
+	if (
+		latestMissionVerdict &&
+		verdictEventDisposition(latestMissionVerdict) === "conclusive" &&
+		belongsToAutoresearchMission(latestMissionVerdict, mission)
+	) {
+		throw conclusiveAutoresearchMissionError(mission);
+	}
+}
+
+/** Retire a conclusive mission's full working set after its canonical skill handoff was dispatched. */
+export async function autoresearchRetireConclusiveMissionAfterHandoff(
+	cwd: string,
+	sessionId?: string | null,
+	expectedMissionId?: string,
+): Promise<AutoresearchClearReceipt | undefined> {
+	const resolvedSessionId =
+		sessionId?.trim() ||
+		(await resolveGjcSessionForRead(cwd, { envSessionId: process.env.GJC_SESSION_ID })).gjcSessionId;
+	const paths = getAutoresearchPaths(cwd, resolvedSessionId);
+	return withWorkflowStateLock(
+		paths.missionPath,
+		async () => {
+			const recovery = await recoverInterruptedAutoresearchRetirement(paths, { cwd });
+			if (recovery.recovered) return undefined;
+			const mission = await readAutoresearchMission(cwd, resolvedSessionId);
+			if (!mission) return undefined;
+			if (expectedMissionId !== undefined && mission.missionId !== expectedMissionId) return undefined;
+			const ledger = await readAutoresearchLedger(cwd, resolvedSessionId);
+			const latestLedgerVerdict = findLatestAutoresearchVerdictEventInLedger(ledger);
+			if (
+				latestLedgerVerdict &&
+				verdictEventDisposition(latestLedgerVerdict) === "conclusive" &&
+				isUnidentifiedLegacyConclusiveVerdict(latestLedgerVerdict)
+			) {
+				throw legacyAutoresearchCleanupRequiredError(mission);
+			}
+			const latestVerdict = findLatestAutoresearchVerdictEvent(ledger, mission);
+			if (!latestVerdict || verdictEventDisposition(latestVerdict) !== "conclusive") return undefined;
+			if (!belongsToAutoresearchMission(latestVerdict, mission)) return undefined;
+			const retirement = await clearAutoresearchMissionUnderLock({
+				cwd,
+				resolvedSessionId,
+				paths,
+				expectedMission: mission,
+			});
+			if (!retirement.cleared) {
+				throw new AutoresearchCommandError(1, "conclusive autoresearch mission was not retired after handoff");
+			}
+			return retirement;
+		},
+		{ cwd },
+	);
 }
 
 /* ---------------------------- spec intake ---------------------------- */
@@ -579,6 +1134,7 @@ interface ParsedAutoresearchSpec {
 	mode: AutoresearchMode;
 	deliverables: string[];
 	constraints: string[];
+	assumptions: string[];
 	slug: string;
 	primaryMetric?: string;
 	metricUnit?: string;
@@ -668,6 +1224,7 @@ function parseAutoresearchSpec(specText: string, specPath: string): ParsedAutore
 			? deliverables
 			: acceptanceCriteria.map(text => ACCEPTANCE_CRITERIA_DELIVERABLE_RE.exec(text)?.[1]?.trim() ?? text);
 	const constraints = sectionBullets(lines, ["constraints"]);
+	const assumptions = sectionBullets(lines, ["assumptions"]);
 	const interviewIdLine = lines.find(line => INTERVIEW_ID_RE.test(line.trim()));
 	const interviewId = interviewIdLine ? INTERVIEW_ID_RE.exec(interviewIdLine.trim())?.[1]?.trim() : undefined;
 	const slug = sanitizeSpecSlug(interviewId ?? path.basename(specPath, path.extname(specPath)));
@@ -676,17 +1233,21 @@ function parseAutoresearchSpec(specText: string, specPath: string): ParsedAutore
 		mode,
 		deliverables: finalDeliverables,
 		constraints,
+		assumptions,
 		slug,
 		...metric,
 	};
 }
 
-/** Spec intake (`intake --spec <path>` or bare `--spec`): read the spec, write the mission, ask zero questions. The persisted intake kind stays "handoff" (seeded by a deep-interview handoff). */
+/** Spec intake (`intake --spec <path>` or bare `--spec`): read the spec and write the mission without runtime questions. The persisted intake kind stays "handoff" (seeded by a deep-interview handoff). */
 export async function autoresearchIntake(input: {
 	cwd: string;
 	specPath: string;
+	assumptions?: string[];
 	sessionId?: string | null;
+	handoffChoice?: AutoresearchHandoffChoiceSelection;
 }): Promise<AutoresearchIntakeReceipt> {
+	const handoffChoice = normalizeAutoresearchHandoffChoiceSelection(input.handoffChoice, "intake");
 	const resolvedSpecPath = path.resolve(input.cwd, input.specPath);
 	let specText: string;
 	try {
@@ -701,53 +1262,82 @@ export async function autoresearchIntake(input: {
 	const resolvedSessionId =
 		input.sessionId?.trim() ||
 		resolveGjcSessionForWrite(input.cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
-	const now = new Date().toISOString();
 	const paths = getAutoresearchPaths(input.cwd, resolvedSessionId);
-	const existing = await readAutoresearchMission(input.cwd, resolvedSessionId);
-	const mission: AutoresearchMission = {
-		objective: parsed.objective,
-		mode: parsed.mode,
-		deliverables: parsed.deliverables,
-		constraints: parsed.constraints,
-		slug: parsed.slug,
-		intake: "handoff",
-		createdAt: existing?.createdAt ?? now,
-		updatedAt: now,
-		specPath: resolvedSpecPath,
-		handedOffAt: now,
-		...(parsed.primaryMetric === undefined ? {} : { primaryMetric: parsed.primaryMetric }),
-		...(parsed.metricUnit === undefined ? {} : { metricUnit: parsed.metricUnit }),
-		...(parsed.metricDirection === undefined ? {} : { metricDirection: parsed.metricDirection }),
-	};
-	await persistAutoresearchMission({ cwd: input.cwd, sessionId: resolvedSessionId, mission });
-	let ledgerEvent: AutoresearchLedgerEvent | undefined;
-	if (existing === null) {
-		ledgerEvent = await appendAutoresearchLedger(
-			input.cwd,
-			{
-				event: "mission_created",
-				slug: mission.slug,
-				mode: mission.mode,
-				objective: mission.objective,
+	return withWorkflowStateLock(
+		paths.missionPath,
+		async () => {
+			await recoverInterruptedAutoresearchRetirement(paths, { cwd: input.cwd });
+			const existing = await readAutoresearchMission(input.cwd, resolvedSessionId);
+			await retireLegacyOrphanedArtifactsUnderLock(input.cwd, resolvedSessionId, paths, existing);
+			if (existing) {
+				assertSuccessorIntakeAllowed(
+					existing,
+					await readAutoresearchLedger(input.cwd, resolvedSessionId),
+					parsed.slug,
+				);
+			}
+			const now = new Date().toISOString();
+			const sameMission = existing?.slug === parsed.slug;
+			const selectedHandoffChoice = handoffChoice
+				? { ...handoffChoice, recordedAt: now }
+				: sameMission
+					? existing?.handoffChoice
+					: undefined;
+			const mission: AutoresearchMission = {
+				objective: parsed.objective,
+				mode: parsed.mode,
+				deliverables: parsed.deliverables,
+				constraints: parsed.constraints,
+				assumptions: dedupeStrings([...parsed.assumptions, ...(input.assumptions ?? [])]),
+				slug: parsed.slug,
+				intake: "handoff",
+				...(selectedHandoffChoice ? { handoffChoice: selectedHandoffChoice } : {}),
+				missionId: sameMission ? (existing.missionId ?? crypto.randomUUID()) : crypto.randomUUID(),
+				createdAt: sameMission ? existing.createdAt : now,
+				updatedAt: now,
 				specPath: resolvedSpecPath,
-			},
-			resolvedSessionId,
-		);
-	} else if (existing.mode !== mission.mode) {
-		ledgerEvent = await appendAutoresearchLedger(
-			input.cwd,
-			{ event: "mode_set", slug: mission.slug, mode: mission.mode, previousMode: existing.mode },
-			resolvedSessionId,
-		);
-	}
-	return {
-		ok: true,
-		mission,
-		missionPath: paths.missionPath,
-		intake: "handoff",
-		specPath: resolvedSpecPath,
-		ledgerEvent,
-	};
+				handedOffAt: now,
+				...(parsed.primaryMetric === undefined ? {} : { primaryMetric: parsed.primaryMetric }),
+				...(parsed.metricUnit === undefined ? {} : { metricUnit: parsed.metricUnit }),
+				...(parsed.metricDirection === undefined ? {} : { metricDirection: parsed.metricDirection }),
+			};
+			await persistAutoresearchMission({
+				cwd: input.cwd,
+				sessionId: resolvedSessionId,
+				mission,
+				lockHeld: true,
+			});
+			let ledgerEvent: AutoresearchLedgerEvent | undefined;
+			if (existing === null) {
+				ledgerEvent = await appendAutoresearchLedger(
+					input.cwd,
+					{
+						event: "mission_created",
+						slug: mission.slug,
+						mode: mission.mode,
+						objective: mission.objective,
+						specPath: resolvedSpecPath,
+					},
+					resolvedSessionId,
+				);
+			} else if (existing.mode !== mission.mode) {
+				ledgerEvent = await appendAutoresearchLedger(
+					input.cwd,
+					{ event: "mode_set", slug: mission.slug, mode: mission.mode, previousMode: existing.mode },
+					resolvedSessionId,
+				);
+			}
+			return {
+				ok: true,
+				mission,
+				missionPath: paths.missionPath,
+				intake: "handoff",
+				specPath: resolvedSpecPath,
+				ledgerEvent,
+			};
+		},
+		{ cwd: input.cwd },
+	);
 }
 
 /* ------------------------------ run/verdict ------------------------------ */
@@ -827,24 +1417,45 @@ export async function autoresearchRecordCritic(input: {
 	const caveats = requireStringArray(input.caveats, "critic caveats");
 	const evaluator = input.evaluator.trim();
 	if (!evaluator) throw new AutoresearchCommandError(2, "autoresearch critic evaluator is required");
-	const receipt: AutoresearchCriticReceipt = {
-		criticId: crypto.randomUUID(),
-		status: input.status,
-		evidence,
-		caveats,
-		evaluator,
-		recordedAt: new Date().toISOString(),
-	};
-	await appendAutoresearchLedger(
-		input.cwd,
-		{
-			event: "critic_recorded",
-			...(input.slug?.trim() ? { slug: input.slug.trim() } : {}),
-			criticReceipt: receipt,
+	const sessionId =
+		input.sessionId?.trim() ||
+		resolveGjcSessionForWrite(input.cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
+	const paths = getAutoresearchPaths(input.cwd, sessionId);
+	return withWorkflowStateLock(
+		paths.missionPath,
+		async () => {
+			await recoverInterruptedAutoresearchRetirement(paths, { cwd: input.cwd });
+			const mission = await ensureAutoresearchMissionGenerationUnderLock({
+				cwd: input.cwd,
+				sessionId,
+				mission: await readAutoresearchMission(input.cwd, sessionId),
+				slug: input.slug,
+			});
+			const slug = input.slug?.trim() || mission?.slug;
+			const missionId = mission && slug === mission.slug ? mission.missionId : undefined;
+			const receipt: AutoresearchCriticReceipt = {
+				criticId: crypto.randomUUID(),
+				status: input.status,
+				evidence,
+				caveats,
+				evaluator,
+				recordedAt: new Date().toISOString(),
+				...(missionId ? { missionId } : {}),
+			};
+			await appendAutoresearchLedger(
+				input.cwd,
+				{
+					event: "critic_recorded",
+					...(slug ? { slug } : {}),
+					...(missionId ? { missionId } : {}),
+					criticReceipt: receipt,
+				},
+				sessionId,
+			);
+			return receipt;
 		},
-		input.sessionId,
+		{ cwd: input.cwd },
 	);
-	return receipt;
 }
 
 /** Issue the mission verdict; an optional critic receipt rides along with its own evaluator identity. */
@@ -866,30 +1477,61 @@ export async function autoresearchIssueVerdict(input: {
 	const sessionId =
 		input.sessionId?.trim() ||
 		resolveGjcSessionForWrite(input.cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
-	const ledger = await readAutoresearchLedger(input.cwd, sessionId);
-	const latestCritic = [...ledger].reverse().find(event => event.event === "critic_recorded" && event.criticReceipt)
-		?.criticReceipt as AutoresearchCriticReceipt | undefined;
-	const receipt: AutoresearchVerdictReceipt = {
-		receiptId: crypto.randomUUID(),
-		status: input.status,
-		evidence,
-		caveats,
-		evaluator,
-		issuedAt: new Date().toISOString(),
-		...((input.criticReceipt ?? latestCritic) ? { criticReceipt: input.criticReceipt ?? latestCritic } : {}),
-	};
-	await appendAutoresearchLedger(
-		input.cwd,
-		{
-			event: "verdict_issued",
-			...(input.slug?.trim() ? { slug: input.slug.trim() } : {}),
-			verdictReceipt: receipt,
+	const paths = getAutoresearchPaths(input.cwd, sessionId);
+	return withWorkflowStateLock(
+		paths.missionPath,
+		async () => {
+			await recoverInterruptedAutoresearchRetirement(paths, { cwd: input.cwd });
+			const mission = await ensureAutoresearchMissionGenerationUnderLock({
+				cwd: input.cwd,
+				sessionId,
+				mission: await readAutoresearchMission(input.cwd, sessionId),
+				slug: input.slug,
+			});
+			const ledger = await readAutoresearchLedger(input.cwd, sessionId);
+			const latestCriticEvent = mission
+				? [...ledger]
+						.reverse()
+						.find(
+							event =>
+								event.event === "critic_recorded" &&
+								event.criticReceipt &&
+								belongsToAutoresearchMission(event, mission),
+						)
+				: undefined;
+			const latestCritic = latestCriticEvent?.criticReceipt as AutoresearchCriticReceipt | undefined;
+			const slug = input.slug?.trim() || mission?.slug;
+			const missionId = mission && slug === mission.slug ? mission.missionId : undefined;
+			const receipt: AutoresearchVerdictReceipt = {
+				receiptId: crypto.randomUUID(),
+				status: input.status,
+				evidence,
+				caveats,
+				evaluator,
+				issuedAt: new Date().toISOString(),
+				...(missionId ? { missionId } : {}),
+				...((input.criticReceipt ?? latestCritic) ? { criticReceipt: input.criticReceipt ?? latestCritic } : {}),
+			};
+			await appendAutoresearchLedger(
+				input.cwd,
+				{
+					event: "verdict_issued",
+					...(slug ? { slug } : {}),
+					...(missionId ? { missionId } : {}),
+					verdictReceipt: receipt,
+				},
+				sessionId,
+			);
+			if (mission) {
+				await reconcileAutoresearchState(input.cwd, mission, sessionId, {
+					phase: "verdict",
+					lockHeld: true,
+				});
+			}
+			return receipt;
 		},
-		sessionId,
+		{ cwd: input.cwd },
 	);
-	const mission = await readAutoresearchMission(input.cwd, sessionId);
-	if (mission) await reconcileAutoresearchState(input.cwd, mission, sessionId, { phase: "verdict" });
-	return receipt;
 }
 
 /* ------------------------------ CLI dispatch ------------------------------ */
@@ -909,27 +1551,32 @@ function renderAutoresearchHelp(): string {
 		"",
 		"USAGE",
 		"  $ gjc autoresearch [--spec <path>] [--json] [goal...]",
-		"  $ gjc autoresearch intake --spec <path> [--json]",
+		"  $ gjc autoresearch intake --spec <path> [--assumption <text>] [--handoff-target <target>] [--execution-boundary <boundary>] [--json]",
 		"  $ gjc autoresearch read [--json]",
 		"  $ gjc autoresearch clear [--json]",
-		"  $ gjc autoresearch write --goal <goal> --mode <web|mixed|data> --slug <slug> [--deliverable <text>] [--constraint <text>] [--json]",
+		"  $ gjc autoresearch handoff-choice --handoff-target <ralplan|deep-interview|stop> [--execution-boundary <plan-only|approval-required>] [--json]",
+		"  $ gjc autoresearch write --goal <goal> --mode <web|mixed|data> --slug <slug> [--deliverable <text>] [--constraint <text>] [--assumption <text>] [--handoff-target <target>] [--execution-boundary <boundary>] [--json]",
 		"  $ gjc autoresearch log-run --run-id <id> --status <status> --description <text> [--metric <number>] [--json]",
 		"  $ gjc autoresearch verdict --status-json <object> --evidence <text> --evaluator <id> [--caveat <text>] [--json]",
 		"  $ gjc autoresearch critic --status-json <object> --evidence <text> --evaluator <id> [--caveat <text>] [--json]",
 		"",
 		"INTAKE",
 		"  intake --spec    Spec intake: read a persisted deep-interview spec and start research",
-		"                   with zero clarification questions. The spec must declare its mission",
+		"                   without clarification when complete. The spec must declare its mission",
 		"                   mode explicitly (a line like `autoresearch-mode: web`).",
-		"  positional goal  Cold intake: signals that goal/constraints/deliverables clarification",
-		"                   must run before research begins.",
+		"                   Repeat --assumption to record intake assumptions in mission.json.",
+		"  positional goal  Cold intake: signals that question/success-criterion/scope, constraints,",
+		"                   and deliverables clarification must run before research begins.",
 		"  bare invocation  Cold intake (no goal text).",
 		"  write            Persist a clarified cold-intake mission. Mode and slug are required.",
+		"                   Repeat --assumption to record stated assumptions in mission.json.",
 		"  read             Read the current mission and append-only ledger.",
 		"  clear            Clear the mission artifact and retire its working set.",
 		"  log-run          Append one research run receipt to the mission ledger.",
 		"  verdict          Append the structured mission verdict receipt.",
 		"  critic           Append an optional structured critic receipt.",
+		"  handoff-choice   Bind an explicit request handoff preference in mission state",
+		"                   without an Ask answer. ralplan requires --execution-boundary.",
 		"      --json       Output a machine-readable receipt.",
 		"",
 		"STATE",
@@ -963,6 +1610,39 @@ function assertOnlyAutoresearchFlags(args: readonly string[], allowed: readonly 
 		if (!allowed.includes(arg)) throw new AutoresearchCommandError(2, `unknown flag for gjc autoresearch: ${arg}`);
 		if (arg !== "--json") index += 1;
 	}
+}
+
+function parseAutoresearchHandoffChoiceFlags(
+	args: readonly string[],
+	context: string,
+): AutoresearchHandoffChoiceSelection | undefined {
+	const targets = repeatedFlagValues(args, "--handoff-target");
+	if (targets.length > 1) {
+		throw new AutoresearchCommandError(2, `${context}: --handoff-target may be specified only once`);
+	}
+	const selectedOptions = repeatedFlagValues(args, "--handoff-option");
+	if (selectedOptions.length > 1) {
+		throw new AutoresearchCommandError(2, `${context}: --handoff-option may be specified only once`);
+	}
+	const boundary = parseRalplanExecutionBoundaryArgs(args);
+	const target = targets[0]?.trim();
+	if (target === undefined) {
+		if (boundary.present || selectedOptions.length > 0) {
+			throw new AutoresearchCommandError(
+				2,
+				`${context}: --execution-boundary and --handoff-option require --handoff-target`,
+			);
+		}
+		return undefined;
+	}
+	if (boundary.present && "error" in boundary) {
+		throw new AutoresearchCommandError(2, `${context}: ${boundary.error}`);
+	}
+	return {
+		target: target as AutoresearchHandoffChoiceSelection["target"],
+		...(boundary.present ? { executionBoundary: boundary.value } : {}),
+		...(selectedOptions[0] ? { selectedOption: selectedOptions[0] } : {}),
+	};
 }
 
 function requiredFlagValue(args: readonly string[], flag: string): string {
@@ -1020,7 +1700,7 @@ function renderColdIntakeText(goal: string): string {
 	return [
 		"autoresearch intake=cold clarification_required=true",
 		...(goal ? [`goal=${goal}`] : []),
-		"next=run goal, constraints, and deliverables clarification before research begins",
+		"next=clarify research question, success criterion, scope, constraints, and deliverables before research begins",
 		"",
 	].join("\n");
 }
@@ -1035,51 +1715,63 @@ async function reconcileAutoresearchState(
 	cwd: string,
 	mission: AutoresearchMission | null,
 	sessionId?: string,
-	options: { active?: boolean; phase?: "intake" | "research" | "verdict" | "complete" } = {},
+	options: {
+		active?: boolean;
+		phase?: "intake" | "research" | "verdict" | "complete";
+		lockHeld?: boolean;
+	} = {},
 ): Promise<void> {
 	const resolvedSessionId =
 		sessionId?.trim() || resolveGjcSessionForWrite(cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
 	try {
-		const ledger = await readAutoresearchLedger(cwd, resolvedSessionId);
-		const store = await AutoresearchRunsStore.open(cwd, resolvedSessionId);
-		const latestVerdict = [...ledger]
-			.reverse()
-			.find(event => event.event === "verdict_issued" && event.verdictReceipt);
-		const verdictReceipt = latestVerdict?.verdictReceipt as AutoresearchVerdictReceipt | undefined;
-		const verdictStatus = verdictReceipt?.status;
-		const verdict = verdictStatus
-			? typeof verdictStatus.verdict === "string"
-				? verdictStatus.verdict
-				: typeof verdictStatus.status === "string"
-					? verdictStatus.status
-					: undefined
-			: undefined;
-		const hud = mission
-			? buildAutoresearchHudSummary({
-					phase: options.phase ?? "research",
-					mode: mission.mode,
-					intake: mission.intake,
-					slug: mission.slug,
-					specPath: mission.specPath,
-					verdict,
-					experimentStatuses: store.listLoggedRuns().flatMap(run => (run.status ? [run.status] : [])),
-					updatedAt: new Date().toISOString(),
-				})
-			: undefined;
-		await syncSkillActiveState({
-			cwd,
-			skill: "autoresearch",
-			active: options.active ?? true,
-			phase: options.phase ?? "research",
-			sessionId: resolvedSessionId,
-			source: "gjc-autoresearch-native",
-			hud: hud ?? {
-				version: 1,
-				summary: "autoresearch mission cleared",
-				chips: [],
-				updated_at: new Date().toISOString(),
-			},
-		});
+		const paths = getAutoresearchPaths(cwd, resolvedSessionId);
+		const run = async () => {
+			await recoverInterruptedAutoresearchRetirement(paths, { cwd });
+			const currentMission = await readAutoresearchMission(cwd, resolvedSessionId);
+			await retireLegacyOrphanedArtifactsUnderLock(cwd, resolvedSessionId, paths, currentMission);
+			const ledger = await readAutoresearchLedger(cwd, resolvedSessionId);
+			const store = await AutoresearchRunsStore.open(cwd, resolvedSessionId, { lockHeld: true });
+			const latestVerdict = [...ledger]
+				.reverse()
+				.find(event => event.event === "verdict_issued" && event.verdictReceipt);
+			const verdictReceipt = latestVerdict?.verdictReceipt as AutoresearchVerdictReceipt | undefined;
+			const verdictStatus = verdictReceipt?.status;
+			const verdict = verdictStatus
+				? typeof verdictStatus.verdict === "string"
+					? verdictStatus.verdict
+					: typeof verdictStatus.status === "string"
+						? verdictStatus.status
+						: undefined
+				: undefined;
+			const hud = mission
+				? buildAutoresearchHudSummary({
+						phase: options.phase ?? "research",
+						mode: mission.mode,
+						intake: mission.intake,
+						slug: mission.slug,
+						specPath: mission.specPath,
+						verdict,
+						experimentStatuses: store.listLoggedRuns().flatMap(run => (run.status ? [run.status] : [])),
+						updatedAt: new Date().toISOString(),
+					})
+				: undefined;
+			await syncSkillActiveState({
+				cwd,
+				skill: "autoresearch",
+				active: options.active ?? true,
+				phase: options.phase ?? "research",
+				sessionId: resolvedSessionId,
+				source: "gjc-autoresearch-native",
+				hud: hud ?? {
+					version: 1,
+					summary: "autoresearch mission cleared",
+					chips: [],
+					updated_at: new Date().toISOString(),
+				},
+			});
+		};
+		if (options.lockHeld) await run();
+		else await withWorkflowStateLock(paths.missionPath, run, { cwd });
 	} catch {
 		// HUD sync is best-effort and must not change command semantics.
 	}
@@ -1121,7 +1813,7 @@ export async function runNativeAutoresearchCommand(
 							cleared: receipt.cleared,
 							mission_path: receipt.missionPath,
 							...(receipt.retiredTo ? { retired_to: receipt.retiredTo } : {}),
-							ledger_event: receipt.ledgerEvent.event,
+							...(receipt.ledgerEvent ? { ledger_event: receipt.ledgerEvent.event } : {}),
 						})
 					: `autoresearch cleared=${receipt.cleared}\nmission_path=${receipt.missionPath}\n${
 							receipt.retiredTo ? `retired_to=${receipt.retiredTo}\n` : ""
@@ -1135,11 +1827,16 @@ export async function runNativeAutoresearchCommand(
 				"--slug",
 				"--deliverable",
 				"--constraint",
+				"--assumption",
 				"--primary-metric",
 				"--metric-unit",
 				"--metric-direction",
+				"--handoff-target",
+				"--handoff-option",
+				"--execution-boundary",
 				"--json",
 			]);
+			const handoffChoice = parseAutoresearchHandoffChoiceFlags(args, "write");
 			const objective = flagValue(args, "--goal");
 			const mode = flagValue(args, "--mode");
 			const slug = flagValue(args, "--slug");
@@ -1153,9 +1850,11 @@ export async function runNativeAutoresearchCommand(
 				slug,
 				deliverables: repeatedFlagValues(args, "--deliverable"),
 				constraints: repeatedFlagValues(args, "--constraint"),
+				assumptions: repeatedFlagValues(args, "--assumption"),
 				primaryMetric: flagValue(args, "--primary-metric"),
 				metricUnit: flagValue(args, "--metric-unit"),
 				metricDirection: flagValue(args, "--metric-direction"),
+				...(handoffChoice ? { handoffChoice } : {}),
 			});
 			await reconcileAutoresearchState(cwd, receipt.mission);
 			return {
@@ -1224,6 +1923,33 @@ export async function runNativeAutoresearchCommand(
 				'unknown verb "report" — the report verb was removed; missions end at verdict and the ledger is the record',
 			);
 		}
+		if (verb === "handoff-choice") {
+			assertOnlyAutoresearchFlags(args.slice(1), [
+				"--handoff-target",
+				"--handoff-option",
+				"--execution-boundary",
+				"--mission-id",
+				"--json",
+			]);
+			const handoffChoice = parseAutoresearchHandoffChoiceFlags(args, "handoff-choice");
+			if (!handoffChoice) throw new AutoresearchCommandError(2, "handoff-choice requires --handoff-target");
+			const mission = await recordExplicitAutoresearchHandoffChoice({
+				cwd,
+				handoffChoice,
+				expectedMissionId: flagValue(args, "--mission-id")?.trim() || undefined,
+			});
+			await reconcileAutoresearchState(cwd, mission);
+			return {
+				status: 0,
+				stdout: hasFlag(args, "--json")
+					? renderCliWriteReceipt({
+							ok: true,
+							mission,
+							mission_path: getAutoresearchPaths(cwd).missionPath,
+						})
+					: `autoresearch handoff_target=${mission.handoffChoice?.target ?? ""}\n`,
+			};
+		}
 		if (verb === "handoff") {
 			throw new AutoresearchCommandError(
 				2,
@@ -1231,13 +1957,26 @@ export async function runNativeAutoresearchCommand(
 			);
 		}
 		if (verb === "intake") {
-			assertOnlyAutoresearchFlags(args.slice(1), ["--spec", "--json"]);
+			assertOnlyAutoresearchFlags(args.slice(1), [
+				"--spec",
+				"--assumption",
+				"--handoff-target",
+				"--handoff-option",
+				"--execution-boundary",
+				"--json",
+			]);
+			const handoffChoice = parseAutoresearchHandoffChoiceFlags(args, "intake");
 			const intakeSpecPath = requiredFlagValue(args, "--spec").trim();
 			if (intakeSpecPath === "") {
 				return { status: 2, stderr: "--spec requires a non-empty path\n" };
 			}
 			const json = hasFlag(args, "--json");
-			const receipt = await autoresearchIntake({ cwd, specPath: intakeSpecPath });
+			const receipt = await autoresearchIntake({
+				cwd,
+				specPath: intakeSpecPath,
+				assumptions: repeatedFlagValues(args, "--assumption"),
+				...(handoffChoice ? { handoffChoice } : {}),
+			});
 			await reconcileAutoresearchState(cwd, receipt.mission);
 			return {
 				status: 0,
@@ -1260,8 +1999,22 @@ export async function runNativeAutoresearchCommand(
 			if (specPath.trim() === "") {
 				return { status: 2, stderr: "--spec requires a non-empty path\n" };
 			}
+			assertOnlyAutoresearchFlags(args, [
+				"--spec",
+				"--assumption",
+				"--handoff-target",
+				"--handoff-option",
+				"--execution-boundary",
+				"--json",
+			]);
+			const handoffChoice = parseAutoresearchHandoffChoiceFlags(args, "intake");
 			const json = hasFlag(args, "--json");
-			const receipt = await autoresearchIntake({ cwd, specPath: specPath.trim() });
+			const receipt = await autoresearchIntake({
+				cwd,
+				specPath: specPath.trim(),
+				assumptions: repeatedFlagValues(args, "--assumption"),
+				...(handoffChoice ? { handoffChoice } : {}),
+			});
 			await reconcileAutoresearchState(cwd, receipt.mission);
 			return {
 				status: 0,
@@ -1286,7 +2039,7 @@ export async function runNativeAutoresearchCommand(
 			intake: "cold",
 			clarification_required: true,
 			...(goal ? { goal } : {}),
-			next: "run goal, constraints, and deliverables clarification before research begins",
+			next: "clarify research question, success criterion, scope, constraints, and deliverables before research begins",
 		};
 		return {
 			status: 0,

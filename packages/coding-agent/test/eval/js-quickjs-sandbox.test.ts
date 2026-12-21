@@ -204,7 +204,7 @@ describe("eval js quickjs sandbox", () => {
 				].join("\n"),
 			);
 			expect(result.exitCode).toBe(0);
-			expect(calls).toEqual([{ name: "read", args: { path: "safe.txt", _i: "js prelude" } }]);
+			expect(calls).toEqual([{ name: "read", args: { path: "safe.txt", intent: "js prelude" } }]);
 			expect(json(result)).toEqual({ value: "read ok", writable: false, configurable: false });
 			expect(({} as Record<string, unknown>).polluted).toBeUndefined();
 		});
@@ -256,8 +256,8 @@ describe("eval js quickjs sandbox", () => {
 			);
 			expect(result.exitCode).toBe(0);
 			expect(calls.map(call => call.args)).toEqual([
-				{ path: "a.txt", _i: "js prelude" },
-				{ path: "agent://agent-7", _i: "js prelude" },
+				{ path: "a.txt", intent: "js prelude" },
+				{ path: "agent://agent-7", intent: "js prelude" },
 			]);
 			expect(json(result)).toEqual({
 				direct: { text: "body of a.txt", details: { kind: "file" } },
@@ -294,10 +294,10 @@ describe("eval js quickjs sandbox", () => {
 				written: "out.txt",
 			});
 			expect(calls).toEqual([
-				{ name: "read", args: { path: "a.txt:raw", _i: "js prelude" } },
-				{ name: "read", args: { path: "a.txt:raw", _i: "js prelude" } },
-				{ name: "read", args: { path: "a.txt:raw", _i: "js prelude" } },
-				{ name: "write", args: { path: "out.txt", content: "hello", _i: "js prelude" } },
+				{ name: "read", args: { path: "a.txt:raw", intent: "js prelude" } },
+				{ name: "read", args: { path: "a.txt:raw", intent: "js prelude" } },
+				{ name: "read", args: { path: "a.txt:raw", intent: "js prelude" } },
+				{ name: "write", args: { path: "out.txt", content: "hello", intent: "js prelude" } },
 			]);
 
 			const binary = await run("await write('bin', new Uint8Array([1]))");

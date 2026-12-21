@@ -13,6 +13,9 @@ defaults:
 jobs:
   request-review-on-comment:
     name: Re-request review via comment
+    # Prefilter at the job level so ordinary comments are skipped without taking a
+    # runner; the authorize step still enforces the exact first-line command.
+    if: github.event.issue.pull_request && contains(github.event.comment.body, '/re-review')
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     permissions:
