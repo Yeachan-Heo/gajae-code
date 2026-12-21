@@ -71,7 +71,10 @@ export async function runConfineWalkWorker(): Promise<void> {
 				});
 				break;
 			case "glob":
-				write({ type: "result", result: await natives.glob(request.options, stream) });
+				write({
+					type: "result",
+					result: await natives.glob({ ...request.options, rejectHardLinks: true }, stream),
+				});
 				break;
 			case "astGrep":
 				write({

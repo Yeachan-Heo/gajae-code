@@ -272,6 +272,26 @@ describe("--confine search/find walk worker", () => {
 	);
 
 	it.skipIf(process.platform !== "darwin")(
+		"find and glob do not honor a hard-linked outside ignore source",
+		async () => {
+			const { parent, root } = await fixture();
+			cleanup.push(parent);
+			const outsideIgnore = path.join(parent, "outside-ignore");
+			await fs.writeFile(outsideIgnore, "probe.txt\n");
+			await fs.link(outsideIgnore, path.join(root, ".gitignore"));
+			await fs.writeFile(path.join(root, "probe.txt"), "probe");
+			const found = await pathUtils
+				.runWithWorkspaceConfine(WorkspaceConfinement.forRoot(root), () =>
+					new FindTool(session(root)).execute("confined-hardlink-ignore-find", { paths: ["**/*.txt"] }),
+				)
+				.then(text, error => String(error));
+			expect(found).toContain("probe.txt");
+			const glob = await confinedGlob(root, { pattern: "**/*.txt", path: root, hidden: true });
+			expect(glob.matches.map(match => match.path)).toContain("probe.txt");
+		},
+	);
+
+	it.skipIf(process.platform !== "darwin")(
 		"ast_edit in the worker writes beneath the root only on apply",
 		async () => {
 			const { parent, root } = await fixture();

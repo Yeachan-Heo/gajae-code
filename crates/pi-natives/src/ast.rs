@@ -557,6 +557,7 @@ fn collect_from_entries(
 fn collect_candidates(
 	path: Option<String>,
 	glob: Option<&str>,
+	reject_hard_links: bool,
 	ct: &task::CancelToken,
 ) -> Result<Vec<FileCandidate>> {
 	let search_path = normalize_search_path(path)?;
@@ -586,7 +587,7 @@ fn collect_candidates(
 		&search_path,
 		fs_cache::ScanOptions {
 			include_hidden: true,
-			use_gitignore: true,
+			use_gitignore: !reject_hard_links,
 			skip_node_modules,
 			follow_links: false,
 			detail: fs_cache::ScanDetail::Minimal,
@@ -606,7 +607,7 @@ fn collect_candidates(
 			&search_path,
 			fs_cache::ScanOptions {
 				include_hidden: true,
-				use_gitignore: true,
+				use_gitignore: !reject_hard_links,
 				skip_node_modules,
 				follow_links: false,
 				detail: fs_cache::ScanDetail::Minimal,
@@ -845,7 +846,7 @@ pub fn ast_grep(options: AstFindOptions<'_>) -> task::Promise<AstFindResult> {
 		if let Some(lang) = lang_str {
 			resolve_supported_lang(lang)?;
 		}
-		let candidates: Vec<_> = collect_candidates(path, glob.as_deref(), &ct)?
+		let candidates: Vec<_> = collect_candidates(path, glob.as_deref(), reject_hard_links, &ct)?
 			.into_iter()
 			.filter(|candidate| is_supported_file(&candidate.absolute_path, lang_str))
 			.collect();
@@ -1122,7 +1123,7 @@ pub fn ast_edit(options: AstReplaceOptions<'_>) -> task::Promise<AstReplaceResul
 		if let Some(lang) = lang_str {
 			resolve_supported_lang(lang)?;
 		}
-		let candidates: Vec<_> = collect_candidates(path, glob.as_deref(), &ct)?
+		let candidates: Vec<_> = collect_candidates(path, glob.as_deref(), reject_hard_links, &ct)?
 			.into_iter()
 			.filter(|candidate| is_supported_file(&candidate.absolute_path, lang_str))
 			.collect();
@@ -1362,9 +1363,13 @@ mod tests {
 	fn glob_star_matches_only_direct_children() {
 		let tree = make_temp_tree();
 		let ct = task::CancelToken::default();
-		let candidates =
-			collect_candidates(Some(tree.root.to_string_lossy().into_owned()), Some("*.ts"), &ct)
-				.expect("candidate collection should succeed");
+		let candidates = collect_candidates(
+			Some(tree.root.to_string_lossy().into_owned()),
+			Some("*.ts"),
+			false,
+			&ct,
+		)
+		.expect("candidate collection should succeed");
 		let paths = candidates
 			.into_iter()
 			.map(|file| file.display_path)
@@ -1376,9 +1381,13 @@ mod tests {
 	fn glob_double_star_matches_recursively() {
 		let tree = make_temp_tree();
 		let ct = task::CancelToken::default();
-		let candidates =
-			collect_candidates(Some(tree.root.to_string_lossy().into_owned()), Some("**/*.ts"), &ct)
-				.expect("candidate collection should succeed");
+		let candidates = collect_candidates(
+			Some(tree.root.to_string_lossy().into_owned()),
+			Some("**/*.ts"),
+			false,
+			&ct,
+		)
+		.expect("candidate collection should succeed");
 		let paths = candidates
 			.into_iter()
 			.map(|file| file.display_path)
@@ -1401,9 +1410,13 @@ mod tests {
 	fn infers_single_replace_lang_for_uniform_candidates() {
 		let tree = make_temp_tree();
 		let ct = task::CancelToken::default();
-		let candidates =
-			collect_candidates(Some(tree.root.to_string_lossy().into_owned()), Some("**/*.ts"), &ct)
-				.expect("candidate collection should succeed");
+		let candidates = collect_candidates(
+			Some(tree.root.to_string_lossy().into_owned()),
+			Some("**/*.ts"),
+			false,
+			&ct,
+		)
+		.expect("candidate collection should succeed");
 		let inferred =
 			infer_single_replace_lang(&candidates, &ct).expect("language should be inferred");
 		assert_eq!(inferred, "typescript");
@@ -1414,7 +1427,7 @@ mod tests {
 		let tree = make_mixed_temp_tree();
 		let ct = task::CancelToken::default();
 		let candidates =
-			collect_candidates(Some(tree.root.to_string_lossy().into_owned()), None, &ct)
+			collect_candidates(Some(tree.root.to_string_lossy().into_owned()), None, false, &ct)
 				.expect("candidate collection should succeed");
 		let err = infer_single_replace_lang(&candidates, &ct)
 			.expect_err("mixed language inference should fail");
