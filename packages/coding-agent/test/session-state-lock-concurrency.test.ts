@@ -1,9 +1,11 @@
-import { afterEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { getConfigDirName } from "@gajae-code/utils";
 import { processStartTime } from "../src/config/file-lock";
+import { loadInstallationHostId } from "../src/config/machine-identity";
 import { probeLinuxProcPidSync } from "../src/gjc-runtime/linux-proc";
 import { SessionStateLockTestHooks, withSessionStateFileLock } from "../src/gjc-runtime/session-state-lock";
 
@@ -24,7 +26,22 @@ const tempDirs: string[] = [];
 
 setDefaultTimeout(120_000);
 
+beforeEach(() => {
+	// Lock records carry the writer's installation host id, keyed by a secret under
+	// the config root. Spawned probes resolve that root from the HOME they start
+	// with; this process cannot, because Bun's os.homedir() keeps the startup home
+	// even after the test preload isolates HOME for children. Outside the shard
+	// runner the two homes differ, so a dead probe would look like a foreign-host
+	// owner that is never reclaimable. Read identity from the probes' root.
+	const childHome = process.env.HOME;
+	if (childHome) {
+		const configRootDir = path.join(childHome, getConfigDirName());
+		SessionStateLockTestHooks.ownerHostId = () => loadInstallationHostId({ configRootDir });
+	}
+});
+
 afterEach(async () => {
+	SessionStateLockTestHooks.ownerHostId = undefined;
 	SessionStateLockTestHooks.probeProcessSignal = undefined;
 	SessionStateLockTestHooks.probeLinuxProcPid = undefined;
 	SessionStateLockTestHooks.unqualifiedOwnerIsLocal = undefined;
