@@ -2,7 +2,7 @@
  * MiniMax Coding Plan login flow.
  *
  * MiniMax Coding Plan is a subscription service that provides access to
- * MiniMax models (M2, M2.1) through an OpenAI-compatible API.
+ * MiniMax models (M2.1, M2.5, M3) through an OpenAI-compatible API.
  *
  * This is not OAuth - it's a simple API key flow:
  * 1. Open browser to https://platform.minimax.io/subscribe/coding-plan
@@ -19,7 +19,16 @@ import type { OAuthController } from "./types";
 const AUTH_URL = "https://platform.minimax.io/subscribe/coding-plan";
 const API_BASE_URL_INTL = "https://api.minimax.io/v1";
 const API_BASE_URL_CN = "https://api.minimaxi.com/v1";
-const VALIDATION_MODEL = "MiniMax-M2";
+/**
+ * Model probed to validate a Coding Plan key.
+ *
+ * MiniMax retires model ids on the Coding Plan endpoint and answers retired
+ * ids with HTTP 404 (`The model "MiniMax-M2" is no longer available. (2069)`),
+ * which made a valid key look invalid. Probe the provider's current default
+ * model (`DEFAULT_MODEL_PER_PROVIDER["minimax-code"]`, also the model the
+ * MiniMax profiles select) instead of a retired id.
+ */
+const VALIDATION_MODEL = "MiniMax-M3";
 
 /**
  * Login to MiniMax Coding Plan (international).
