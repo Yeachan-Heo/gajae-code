@@ -28445,12 +28445,41 @@ export class AgentSession {
 		});
 	}
 
+	/**
+	 * Canonicalize one runtime role selector list to provider-qualified form.
+	 * Selectors that already name a provider stay verbatim, and members that do
+	 * not resolve against the current catalog stay verbatim so a later credential
+	 * change can still resolve them.
+	 */
+	#canonicalizeRuntimeRoleSelectors(value: ModelSelectorValue): ModelSelectorValue {
+		const availableModels = this.#modelRegistry
+			.getAvailable(this.credentialSessionId)
+			.filter(model => !isImageOnlyModel(model));
+		const concrete = normalizeModelSelectorValue(value).map(selector => {
+			if (selector.includes("/")) return selector;
+			const resolved = resolveModelRoleValue(selector, availableModels, {
+				settings: this.settings,
+				modelRegistry: this.#modelRegistry,
+				sessionId: this.sessionId,
+				credentialSessionId: this.credentialSessionId,
+				aliasIntent: "preset-equivalent",
+			});
+			if (!resolved.model) return selector;
+			const concreteSelector = `${resolved.model.provider}/${resolved.model.id}`;
+			return resolved.explicitThinkingLevel && resolved.thinkingLevel
+				? formatModelSelectorValue(concreteSelector, resolved.thinkingLevel)
+				: concreteSelector;
+		});
+		return concrete.length === 1 && typeof value === "string" ? concrete[0]! : concrete;
+	}
+
 	#publishDefaultModelSelection(
 		model: Model,
 		thinkingLevel: ThinkingLevel,
 		systemPrompt: string[] | undefined,
 		materialized: boolean,
 		recordUsage = true,
+		canonicalizeRoleOverrides = false,
 	): void {
 		this.#clearActiveRetryFallback();
 		// Concrete model selection clears session-scoped profile state (#5919).
@@ -28459,13 +28488,18 @@ export class AgentSession {
 		// is committed. Session ownership is captured in the promotion logic above.
 		this.#publishConcreteDefaultProfileState(materialized);
 		const roleOverrides = this.settings.getOverride("modelRoles");
-		if (roleOverrides && Object.hasOwn(roleOverrides, "default")) {
-			this.settings.override("modelRoles", {
-				...roleOverrides,
-				default:
-					this.settings.getGlobal("modelRoles")?.default ??
-					formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel),
-			});
+		if (roleOverrides && (canonicalizeRoleOverrides || Object.hasOwn(roleOverrides, "default"))) {
+			const published: Record<string, ModelSelectorValue> = {};
+			for (const [role, value] of Object.entries(roleOverrides)) {
+				published[role] =
+					role === "default"
+						? (this.settings.getGlobal("modelRoles")?.default ??
+							formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel))
+						: canonicalizeRoleOverrides
+							? this.#canonicalizeRuntimeRoleSelectors(value)
+							: value;
+			}
+			this.settings.override("modelRoles", published);
 		}
 		this.markUserModelSelection();
 		this.#unavailableModelProfile = undefined;
@@ -28784,6 +28818,7 @@ export class AgentSession {
 									preparedSystemPrompt,
 									materialized,
 									options?.recordUsage,
+									options?.roleCycle !== undefined,
 								);
 								for (const [role, selector] of requestedAssignments) {
 									if (role === "default") continue;
