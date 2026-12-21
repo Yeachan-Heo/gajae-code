@@ -1548,6 +1548,7 @@ export async function getUltragoalStatus(
 	cwd: string,
 	sessionId?: string | null,
 	agentDir?: string,
+	skipProjectSettings = false,
 ): Promise<UltragoalStatusSummary> {
 	const resolvedSessionId =
 		sessionId?.trim() ||
@@ -1587,7 +1588,7 @@ export async function getUltragoalStatus(
 	});
 	let nudgeFields: Partial<UltragoalStatusSummary> = {};
 	if (nudgeTarget) {
-		const { budget } = await resolveUltragoalNudgeBudget(cwd, agentDir);
+		const { budget } = await resolveUltragoalNudgeBudget(cwd, agentDir, skipProjectSettings);
 		const ledger = await readUltragoalLedger(cwd, resolvedSessionId);
 		const nudgeCount = countUltragoalNudges(ledger, nudgeTarget.goalId);
 		nudgeFields = {
@@ -5909,6 +5910,7 @@ async function dispatchUltragoalCommand(
 	args: string[],
 	cwd: string,
 	agentDir?: string,
+	skipProjectSettings = false,
 ): Promise<UltragoalCommandResult> {
 	// Help must not require a resolvable session; render it before session resolution.
 	const help = renderUltragoalHelp(args);
@@ -5927,7 +5929,10 @@ async function dispatchUltragoalCommand(
 		const json = hasFlag(args, "--json");
 		switch (command) {
 			case "status":
-				return { status: 0, stdout: renderStatus(await getUltragoalStatus(cwd, sessionId, agentDir), json) };
+				return {
+					status: 0,
+					stdout: renderStatus(await getUltragoalStatus(cwd, sessionId, agentDir, skipProjectSettings), json),
+				};
 			case "create":
 			case "create-goals": {
 				const mode = flagValue(args, "--gjc-goal-mode") === "per-story" ? "per-story" : "aggregate";
@@ -6211,14 +6216,14 @@ const RECONCILE_COMMANDS = new Set([
  * therefore a read PLUS a derived repair; it never mutates goals.json/ledger.jsonl
  * beyond that reconcile-failure audit event.
  */
-async function reconcileUltragoalState(cwd: string, agentDir?: string): Promise<void> {
+async function reconcileUltragoalState(cwd: string, agentDir?: string, skipProjectSettings = false): Promise<void> {
 	const sessionId = currentUltragoalSessionId(cwd);
 	const reconcile = async (goalsPath: string) => {
 		const plan = await readUltragoalPlan(cwd, sessionId);
 		// The receipt-bound clear owns retirement, including retry after a partial write.
 		// Status must neither erase its evidence nor project an archived plan over a later mode.
 		if (plan?.supersededPlanSha256) return;
-		const summary = await getUltragoalStatus(cwd, sessionId, agentDir);
+		const summary = await getUltragoalStatus(cwd, sessionId, agentDir, skipProjectSettings);
 		const phase = summary.status;
 		if (phase === "goal-planning") return;
 		const active = summary.exists && phase !== "complete";
@@ -6339,13 +6344,14 @@ async function reconcileUltragoalState(cwd: string, agentDir?: string): Promise<
 export async function runNativeUltragoalCommand(
 	args: string[],
 	cwd = process.cwd(),
-	options: { agentDir?: string } = {},
+	options: { agentDir?: string; skipProjectSettings?: boolean } = {},
 ): Promise<UltragoalCommandResult> {
 	const command = commandName(args);
-	const result = await dispatchUltragoalCommand(args, cwd, options.agentDir);
+	const skipProjectSettings = options.skipProjectSettings === true;
+	const result = await dispatchUltragoalCommand(args, cwd, options.agentDir, skipProjectSettings);
 	const isHelp = isUltragoalHelpInvocation(args);
 	if (!isHelp && result.status === 0 && RECONCILE_COMMANDS.has(command)) {
-		await reconcileUltragoalState(cwd, options.agentDir);
+		await reconcileUltragoalState(cwd, options.agentDir, skipProjectSettings);
 	}
 	return result;
 }

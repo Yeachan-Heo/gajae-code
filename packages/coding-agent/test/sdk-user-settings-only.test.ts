@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { Agent } from "@gajae-code/agent-core";
+import { Agent, type AgentTool } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { AsyncJobManager } from "@gajae-code/coding-agent/async/job-manager";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
@@ -14,11 +14,13 @@ import {
 	resolveConfiguredAmbiguityThreshold,
 } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-threshold";
 import { modeStatePath } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
+import { createUltragoalPlan, readUltragoalLedger } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-runtime";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@gajae-code/coding-agent/session/messages";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
+import { AskTool } from "@gajae-code/coding-agent/tools/ask";
 import { BashTool } from "@gajae-code/coding-agent/tools/bash";
 import { stubBashExecutorSettings } from "./helpers/tool-session-settings";
 
@@ -874,4 +876,154 @@ test("BashTool session policy overrides conflicting GJC_SKIP_PROJECT_SETTINGS ac
 	expect(String(third.threshold_source).endsWith(path.join("agent", "config.yml"))).toBe(true);
 	expect(await Bun.file(f.projectConfig).text()).toBe(migratedConfig);
 	expect(await fs.readFile(f.legacy, "utf8")).toBe(f.legacyContent);
+}, 60_000);
+
+async function createAgentSessionForTest(
+	f: Awaited<ReturnType<typeof fixture>>,
+	settings: Settings,
+	options: { agentDir?: string; toolRegistry?: Map<string, AgentTool> } = {},
+): Promise<AgentSession> {
+	const authStorage = await AuthStorage.create(path.join(f.root, "auth.db"));
+	cleanups.push(() => authStorage.close());
+	authStorage.setRuntimeApiKey("anthropic", "anthropic-test-key");
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Expected built-in anthropic model to exist");
+	const session = new AgentSession({
+		ownedAsyncJobManager: new AsyncJobManager({ onJobComplete: () => {} }),
+		agent: new Agent({
+			getApiKey: provider => `${provider}-test-key`,
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+		}),
+		sessionManager: SessionManager.inMemory(f.cwd),
+		settings,
+		modelRegistry: new ModelRegistry(authStorage),
+		...(options.agentDir ? { agentDir: options.agentDir } : {}),
+		...(options.toolRegistry ? { toolRegistry: options.toolRegistry } : {}),
+	});
+	cleanups.push(() => session.dispose());
+	return session;
+}
+
+async function prepareUltragoalBudgetFixture(
+	cwd: string,
+	agentDir: string,
+	projectBudget: number,
+	agentBudget: number,
+) {
+	await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
+	await Bun.write(path.join(cwd, ".gjc", "config.yml"), `gjc:\n  ultragoal:\n    nudgeBudget: ${projectBudget}\n`);
+	await Bun.write(
+		path.join(agentDir, "config.yml"),
+		`startup:\n  networkPrewarm: false\ngjc:\n  ultragoal:\n    nudgeBudget: ${agentBudget}\n`,
+	);
+}
+
+test("AskTool consumes session isolation policy for the ultragoal nudge budget", async () => {
+	const f = await fixture();
+	const sessionId = "ask-policy-builtin";
+	await prepareUltragoalBudgetFixture(f.cwd, f.agentDir, 5, 0);
+	await createUltragoalPlan({ cwd: f.cwd, brief: "Implement the story", sessionId });
+	const settings = {
+		skipsProjectSettings: true,
+		getAgentDir: () => f.agentDir,
+		get: () => undefined,
+		has: () => false,
+	} as unknown as Settings;
+	const tool = new AskTool({
+		cwd: f.cwd,
+		hasUI: true,
+		getSessionFile: () => null,
+		getSessionId: () => sessionId,
+		getSessionAgentDir: () => f.agentDir,
+		settings,
+	} as unknown as ToolSession);
+
+	await expect(tool.execute("call", {} as never)).rejects.toThrow(/record-review-blockers/);
+	const ledger = await readUltragoalLedger(f.cwd, sessionId);
+	expect(ledger.filter(event => event.event === "nudge")).toEqual([]);
+});
+
+test("agent-session ask wrapper forwards session isolation policy to the ultragoal guard", async () => {
+	const f = await fixture();
+	await prepareUltragoalBudgetFixture(f.cwd, f.agentDir, 5, 0);
+	const settings = await Settings.loadForScope({ cwd: f.cwd, agentDir: f.agentDir, skipProjectSettings: true });
+	cleanups.push(() => settings.close());
+	const execute = vi.fn(async () => ({ content: [{ type: "text" as const, text: "asked" }], details: {} }));
+	const askTool = {
+		name: "ask",
+		label: "Ask",
+		summary: "Ask",
+		description: "Ask",
+		parameters: {} as never,
+		strict: true,
+		execute,
+	} as unknown as AgentTool;
+	const session = await createAgentSessionForTest(f, settings, {
+		agentDir: f.agentDir,
+		toolRegistry: new Map([["ask", askTool]]),
+	});
+	const sessionId = session.sessionManager.getSessionId();
+	await createUltragoalPlan({ cwd: f.cwd, brief: "Implement the story", sessionId });
+
+	const guarded = session.getToolForExecution("ask");
+	expect(guarded).toBeDefined();
+	await expect(guarded!.execute("call", {} as never)).rejects.toThrow(/record-review-blockers/);
+	expect(execute).not.toHaveBeenCalled();
+	const ledger = await readUltragoalLedger(f.cwd, sessionId);
+	expect(ledger.filter(event => event.event === "nudge")).toEqual([]);
+});
+
+test("SDK direct shell forwards the effective session profile and isolation policy to deep-interview", async () => {
+	const f = await fixture();
+	cleanups.push(() => disposeAllShellSessions());
+	const home = path.join(f.root, "home");
+	const tmpDir = path.join(f.root, "tmp");
+	const logDir = path.join(f.root, "logs");
+	await Promise.all([
+		fs.mkdir(home, { recursive: true }),
+		fs.mkdir(tmpDir, { recursive: true }),
+		fs.mkdir(logDir, { recursive: true }),
+	]);
+	const projectDir = path.join(f.cwd, ".gjc");
+	const legacy = path.join(projectDir, "settings.json");
+	const projectConfig = path.join(projectDir, "config.yml");
+	const migratedMarker = path.join(projectDir, "state", "settings.json.migrated-keys");
+	const legacyContent = `${JSON.stringify({ "gjc.deepInterview.ambiguityThreshold": 0.7 })}\n`;
+	await fs.mkdir(projectDir, { recursive: true });
+	await Bun.write(legacy, legacyContent);
+	await Bun.write(
+		path.join(f.agentDir, "config.yml"),
+		"startup:\n  networkPrewarm: false\ngjc:\n  deepInterview:\n    ambiguityThreshold: 0.3\n",
+	);
+	const settings = await Settings.loadForScope({ cwd: f.cwd, agentDir: f.agentDir, skipProjectSettings: true });
+	cleanups.push(() => settings.close());
+	const session = await createAgentSessionForTest(f, settings, { agentDir: f.agentDir });
+	const command = [
+		`HOME=${shellQuote(home)}`,
+		`USERPROFILE=${shellQuote(home)}`,
+		`TMPDIR=${shellQuote(tmpDir)}`,
+		`XDG_CACHE_HOME=${shellQuote(path.join(tmpDir, "cache"))}`,
+		`XDG_CONFIG_HOME=${shellQuote(path.join(home, ".config"))}`,
+		`XDG_DATA_HOME=${shellQuote(path.join(home, ".local", "share"))}`,
+		`XDG_STATE_HOME=${shellQuote(path.join(home, ".local", "state"))}`,
+		`GJC_LOG_DIR=${shellQuote(logDir)}`,
+		"BUN_RUNTIME_TRANSPILER_CACHE_PATH=0",
+		shellQuote(process.execPath),
+		"--no-env-file",
+		shellQuote(CLI_ENTRY),
+		"deep-interview",
+		"--json",
+		"--session-id",
+		"direct-shell",
+		shellQuote("Build a widget"),
+	].join(" ");
+
+	const result = await session.executeBash(command);
+	expect(result.exitCode).toBe(0);
+	const kickoff = parseCliJson(result.output);
+	expect(kickoff.threshold).toBe(0.3);
+	expect(String(kickoff.threshold_source).endsWith(path.join("agent", "config.yml"))).toBe(true);
+	expect(await fs.readFile(legacy, "utf8")).toBe(legacyContent);
+	expect(await Bun.file(projectConfig).exists()).toBe(false);
+	expect(await Bun.file(migratedMarker).exists()).toBe(false);
 }, 60_000);

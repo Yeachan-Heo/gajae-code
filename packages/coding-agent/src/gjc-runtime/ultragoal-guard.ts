@@ -911,9 +911,10 @@ export async function consumeUltragoalAskNudge(
 	cwd: string,
 	sessionId?: string | null,
 	agentDir?: string,
+	skipProjectSettings = false,
 ): Promise<{ nudged: true; message: string } | { nudged: false }> {
 	if (!cwd) return { nudged: false };
-	return consumeUltragoalNudge({ cwd, surface: "ask", sessionId, agentDir });
+	return consumeUltragoalNudge({ cwd, surface: "ask", sessionId, agentDir, skipProjectSettings });
 }
 
 export async function assertCanCompleteCurrentGoal(input: {

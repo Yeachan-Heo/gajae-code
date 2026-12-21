@@ -23,6 +23,12 @@ export interface UltragoalAskGuardContext {
 	 * treating it as the caller's identity leaked a foreign run into the guard.
 	 */
 	sessionId?: string | null;
+	/**
+	 * The session's project-settings isolation policy. When true, the ask nudge
+	 * budget resolves against the effective session profile without consulting
+	 * project settings.
+	 */
+	skipProjectSettings?: boolean;
 }
 
 /**
@@ -121,7 +127,7 @@ export async function assertUltragoalAskAllowed(
 			}
 		}
 	}
-	const nudge = await consumeUltragoalAskNudge(cwd, sessionId, agentDir);
+	const nudge = await consumeUltragoalAskNudge(cwd, sessionId, agentDir, context.skipProjectSettings === true);
 	if (nudge.nudged) throw new ToolError(nudge.message);
 	throw new ToolError(formatUltragoalAskBlockMessage(diagnostic));
 }

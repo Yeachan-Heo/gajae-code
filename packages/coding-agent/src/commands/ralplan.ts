@@ -1,5 +1,6 @@
 import { Command } from "@gajae-code/utils/cli";
 import { ensureWorkflowSettingsMigrated } from "../config/settings";
+import { GJC_SKIP_PROJECT_SETTINGS_ENV } from "../gjc-runtime/goal-mode-request";
 import {
 	assertExplicitTargetGjcNotSymlinked,
 	type RalplanCommandResult,
@@ -9,16 +10,21 @@ import {
 import { CommandError } from "../gjc-runtime/workflow-cli-common";
 
 /** Public CLI path: validate --worktree-root before any settings migration, then dispatch. */
-export async function runRalplanCliCommand(args: string[], cwd: string): Promise<RalplanCommandResult> {
+export async function runRalplanCliCommand(
+	args: string[],
+	cwd: string,
+	options: { skipProjectSettings?: boolean } = {},
+): Promise<RalplanCommandResult> {
+	const skipProjectSettings = options.skipProjectSettings ?? process.env[GJC_SKIP_PROJECT_SETTINGS_ENV] === "1";
 	try {
 		const target = await resolveRalplanTargetRoot(args, cwd);
 		if (target.explicit) await assertExplicitTargetGjcNotSymlinked(target.root);
-		await ensureWorkflowSettingsMigrated(target.root);
+		if (!skipProjectSettings) await ensureWorkflowSettingsMigrated(target.root);
 	} catch (error) {
 		if (error instanceof CommandError) return { status: error.exitStatus, stderr: `${error.message}\n` };
 		throw error;
 	}
-	return await runNativeRalplanCommand(args, cwd);
+	return await runNativeRalplanCommand(args, cwd, { skipProjectSettings });
 }
 
 export default class Ralplan extends Command {

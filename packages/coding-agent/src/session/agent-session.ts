@@ -17359,7 +17359,10 @@ export class AgentSession {
 					guardToolForUltragoalAsk(
 						innerTool,
 						() => this.sessionManager.getCwd(),
-						() => ({ sessionId: this.sessionManager.getSessionId() }),
+						() => ({
+							sessionId: this.sessionManager.getSessionId(),
+							skipProjectSettings: this.settings.skipsProjectSettings,
+						}),
 						() => this.getSessionAgentDir(),
 					),
 				),
@@ -36288,12 +36291,15 @@ export class AgentSession {
 				sessionKey: sessionId,
 				cwd,
 				timeout: clampTimeout("bash") * 1000,
-				env: buildGjcRuntimeSessionEnv({
-					sessionFile: null,
-					sessionId,
-					cwd,
-					skipProjectSettings: this.settings.skipsProjectSettings,
-				}),
+				env: {
+					...buildGjcRuntimeSessionEnv({
+						sessionFile: null,
+						sessionId,
+						cwd,
+						skipProjectSettings: this.settings.skipsProjectSettings,
+					}),
+					GJC_CODING_AGENT_DIR: this.getSessionAgentDir(),
+				},
 				onMinimizedSave: originalText => saveAgentBashOriginalArtifact(publishArtifact, originalText),
 			});
 
