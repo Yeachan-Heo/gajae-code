@@ -593,7 +593,7 @@ function findMultilineQuotedValueEnd(
 	quote: string,
 	openingBackslashCount: number,
 ): MultilineQuotedValueEnd {
-	const escapedDelimiter = openingBackslashCount > 0;
+	const escapedDelimiter = openingBackslashCount % 2 === 1;
 	let index = start;
 	let onOpeningLine = true;
 	while (index < text.length) {

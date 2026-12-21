@@ -172,6 +172,36 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("preserves diagnostics after even-backslash quoted credential openers", () => {
+		const redacted = "«redacted»";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const closed = String.raw`password=\\"first${newline}second"${newline}after=diagnostic-keep`;
+				expect(redact(closed)).toBe(
+					String.raw`password=\\"${redacted}${newline}${redacted}"${newline}after=diagnostic-keep`,
+				);
+
+				const closedBeforeSlash = String.raw`password=\\"first${newline}second"/>${newline}after=diagnostic-keep`;
+				expect(redact(closedBeforeSlash)).toBe(
+					String.raw`password=\\"${redacted}${newline}${redacted}"/>${newline}after=diagnostic-keep`,
+				);
+			}
+		}
+	});
+
+	it("keeps odd-backslash and unclosed quoted credentials masked through EOF", () => {
+		const redacted = "«redacted»";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const oddOpener = String.raw`password=\"first${newline}second"${newline}after=opaque-secret`;
+				expect(redact(oddOpener).split(/\r?\n/)).toEqual([String.raw`password=\"${redacted}`, redacted, redacted]);
+
+				const unclosedEvenOpener = String.raw`password=\\"first${newline}after=opaque-secret`;
+				expect(redact(unclosedEvenOpener).split(/\r?\n/)).toEqual([String.raw`password=\\"${redacted}`, redacted]);
+			}
+		}
+	});
+
 	it("scans long escaped-quote multiline diagnostics linearly", () => {
 		const candidateCount = 20_000;
 		const mismatchedEscapedQuotes = Array.from(
