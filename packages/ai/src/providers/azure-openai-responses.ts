@@ -147,6 +147,7 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 			if (replacementPayload !== undefined) {
 				params = replacementPayload as typeof params;
 			}
+			options?.onPayloadObserved?.(params, model, options?.attemptScope, options?.signal);
 			rawRequestDump = {
 				provider: model.provider,
 				api: output.api,
