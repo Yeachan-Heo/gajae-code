@@ -8,6 +8,7 @@ import { getBundledModel } from "@gajae-code/ai/models";
 import { AsyncJobManager } from "@gajae-code/coding-agent/async/job-manager";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { disposeAllShellSessions } from "@gajae-code/coding-agent/exec/bash-executor";
 import {
 	DEFAULT_DEEP_INTERVIEW_AMBIGUITY_THRESHOLD,
 	resolveConfiguredAmbiguityThreshold,
@@ -17,6 +18,9 @@ import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@gajae-code/coding-agent/session/messages";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import type { ToolSession } from "@gajae-code/coding-agent/tools";
+import { BashTool } from "@gajae-code/coding-agent/tools/bash";
+import { stubBashExecutorSettings } from "./helpers/tool-session-settings";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -624,3 +628,250 @@ test("normal settings scope preserves same-path agent and project settings direc
 	expect(settings.skipsProjectSettings).toBe(false);
 	expect(settings.get("temperature")).toBe(0.9);
 });
+
+const CLI_ENTRY = path.resolve(import.meta.dir, "../src/cli.ts");
+const SKIP_PROJECT_SETTINGS_ENV = "GJC_SKIP_PROJECT_SETTINGS";
+
+function shellQuote(value: string): string {
+	return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+function cliEnv(
+	f: { root: string; agentDir: string },
+	home: string,
+	options: { agentDir?: boolean; extra?: Record<string, string> } = {},
+): Record<string, string> {
+	const tmpDir = path.join(f.root, "tmp");
+	return {
+		PATH: process.env.PATH ?? "/usr/bin:/bin",
+		HOME: home,
+		USERPROFILE: home,
+		TMPDIR: tmpDir,
+		XDG_CACHE_HOME: path.join(tmpDir, "cache"),
+		XDG_CONFIG_HOME: path.join(home, ".config"),
+		XDG_DATA_HOME: path.join(home, ".local", "share"),
+		XDG_STATE_HOME: path.join(home, ".local", "state"),
+		BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+		GJC_LOG_DIR: path.join(f.root, "logs"),
+		...(options.agentDir ? { GJC_CODING_AGENT_DIR: f.agentDir, PI_CODING_AGENT_DIR: f.agentDir } : {}),
+		...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot ?? "" } : {}),
+		...(options.extra ?? {}),
+	};
+}
+
+function parseCliJson(text: string): Record<string, unknown> {
+	for (const line of text
+		.split("\n")
+		.map(entry => entry.trim())
+		.filter(entry => entry.startsWith("{"))) {
+		try {
+			const parsed = JSON.parse(line) as Record<string, unknown>;
+			if (parsed.verb === "read" || parsed.skill === "deep-interview") return parsed;
+		} catch {
+			// Ignore non-payload lines that happen to start with a brace.
+		}
+	}
+	throw new Error(`Expected deep-interview JSON output, got: ${text}`);
+}
+
+async function prepareCliFixture() {
+	const f = await fixture();
+	cleanups.push(() => disposeAllShellSessions());
+	const home = path.join(f.root, "home");
+	await Promise.all([
+		fs.mkdir(home, { recursive: true }),
+		fs.mkdir(path.join(f.root, "tmp"), { recursive: true }),
+		fs.mkdir(path.join(f.root, "logs"), { recursive: true }),
+	]);
+	const projectDir = path.join(f.cwd, ".gjc");
+	const legacy = path.join(projectDir, "settings.json");
+	const projectConfig = path.join(projectDir, "config.yml");
+	const migratedMarker = path.join(projectDir, "state", "settings.json.migrated-keys");
+	const legacyContent = `${JSON.stringify({ "gjc.deepInterview.ambiguityThreshold": 0.7 })}\n`;
+	await fs.mkdir(projectDir, { recursive: true });
+	await Bun.write(legacy, legacyContent);
+	await Bun.write(
+		path.join(f.agentDir, "config.yml"),
+		"startup:\n  networkPrewarm: false\ngjc:\n  deepInterview:\n    ambiguityThreshold: 0.3\n",
+	);
+	return { ...f, home, projectDir, legacy, legacyContent, projectConfig, migratedMarker };
+}
+
+async function runCliViaBash(options: {
+	fixture: Awaited<ReturnType<typeof prepareCliFixture>>;
+	sessionId: string;
+	skipProjectSettings: boolean;
+	args: string[];
+	env?: Record<string, string>;
+}) {
+	const { fixture: f } = options;
+	const shellConfig = stubBashExecutorSettings.getShellConfig();
+	const session = {
+		cwd: f.cwd,
+		getSessionFile: () => null,
+		getSessionId: () => options.sessionId,
+		getSessionAgentDir: () => f.agentDir,
+		settings: {
+			get: () => undefined,
+			has: () => false,
+			getAgentDir: () => f.agentDir,
+			getBashInterceptorRules: () => [],
+			...stubBashExecutorSettings,
+			skipsProjectSettings: options.skipProjectSettings,
+			getShellConfig: () => ({
+				...shellConfig,
+				env: { ...shellConfig.env, HOME: f.home, USERPROFILE: f.home },
+			}),
+		},
+	} as unknown as ToolSession;
+	const command = [process.execPath, "--no-env-file", CLI_ENTRY, "deep-interview", ...options.args]
+		.map(shellQuote)
+		.join(" ");
+	const result = await new BashTool(session).execute("cli-test", {
+		command,
+		cwd: f.cwd,
+		env: cliEnv(f, f.home, { extra: options.env }),
+	});
+	const text = result.content.find(block => block.type === "text")?.text ?? "";
+	return parseCliJson(text);
+}
+
+async function runCliDirect(options: {
+	fixture: Awaited<ReturnType<typeof prepareCliFixture>>;
+	args: string[];
+	env?: Record<string, string>;
+}) {
+	const { fixture: f } = options;
+	const child = Bun.spawn([process.execPath, "--no-env-file", CLI_ENTRY, "deep-interview", ...options.args], {
+		cwd: f.cwd,
+		env: cliEnv(f, f.home, { agentDir: true, extra: options.env }),
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	if (exitCode !== 0) throw new Error(`Direct deep-interview CLI failed (${exitCode}): ${stderr}\n${stdout}`);
+	return parseCliJson(stdout);
+}
+
+test("separate CLI read via BashTool isolates project settings for an isolated session", async () => {
+	const f = await prepareCliFixture();
+	const before = await listFiles(f.cwd);
+
+	const read = await runCliViaBash({
+		fixture: f,
+		sessionId: "isolated-read",
+		skipProjectSettings: true,
+		args: ["read", "--json", "--session-id", "isolated-read"],
+	});
+	expect(read.ok).toBe(true);
+	expect(read.verb).toBe("read");
+	expect(read.session_id).toBe("isolated-read");
+	expect(read.exists).toBe(false);
+	expect(await fs.readFile(f.legacy, "utf8")).toBe(f.legacyContent);
+	expect(await Bun.file(f.projectConfig).exists()).toBe(false);
+	expect(await Bun.file(f.migratedMarker).exists()).toBe(false);
+	expect(await listFiles(f.cwd)).toEqual(before);
+
+	const kickoff = await runCliViaBash({
+		fixture: f,
+		sessionId: "isolated-kickoff",
+		skipProjectSettings: true,
+		args: ["--json", "--session-id", "isolated-kickoff", "Build a widget"],
+	});
+	expect(kickoff.threshold).toBe(0.3);
+	expect(String(kickoff.threshold_source).endsWith(path.join("agent", "config.yml"))).toBe(true);
+	expect(await fs.readFile(f.legacy, "utf8")).toBe(f.legacyContent);
+	expect(await Bun.file(f.projectConfig).exists()).toBe(false);
+	expect(await Bun.file(f.migratedMarker).exists()).toBe(false);
+}, 60_000);
+
+test("BashTool normal session CLI migrates project legacy settings and prefers project threshold", async () => {
+	const f = await prepareCliFixture();
+
+	const read = await runCliViaBash({
+		fixture: f,
+		sessionId: "normal-read",
+		skipProjectSettings: false,
+		args: ["read", "--json", "--session-id", "normal-read"],
+	});
+	expect(read.ok).toBe(true);
+	expect(read.verb).toBe("read");
+	expect(read.session_id).toBe("normal-read");
+	expect(await fs.readFile(f.legacy, "utf8")).toBe(f.legacyContent);
+	expect(await Bun.file(f.projectConfig).text()).toContain("ambiguityThreshold: 0.7");
+	expect(await Bun.file(f.migratedMarker).text()).toContain("gjc.deepInterview.ambiguityThreshold");
+
+	const kickoff = await runCliViaBash({
+		fixture: f,
+		sessionId: "normal-kickoff",
+		skipProjectSettings: false,
+		args: ["--json", "--session-id", "normal-kickoff", "Build a widget"],
+	});
+	expect(kickoff.threshold).toBe(0.7);
+	expect(String(kickoff.threshold_source).endsWith(path.join(".gjc", "config.yml"))).toBe(true);
+}, 60_000);
+
+test("direct deep-interview CLI without GJC_SKIP_PROJECT_SETTINGS migrates project legacy settings", async () => {
+	const f = await prepareCliFixture();
+
+	const read = await runCliDirect({
+		fixture: f,
+		args: ["read", "--json", "--session-id", "direct-read"],
+	});
+	expect(read.ok).toBe(true);
+	expect(read.verb).toBe("read");
+	expect(read.session_id).toBe("direct-read");
+	expect(await fs.readFile(f.legacy, "utf8")).toBe(f.legacyContent);
+	expect(await Bun.file(f.projectConfig).text()).toContain("ambiguityThreshold: 0.7");
+	expect(await Bun.file(f.migratedMarker).text()).toContain("gjc.deepInterview.ambiguityThreshold");
+
+	const kickoff = await runCliDirect({
+		fixture: f,
+		args: ["--json", "--session-id", "direct-kickoff", "Build a widget"],
+	});
+	expect(kickoff.threshold).toBe(0.7);
+	expect(String(kickoff.threshold_source).endsWith(path.join(".gjc", "config.yml"))).toBe(true);
+}, 60_000);
+
+test("BashTool session policy overrides conflicting GJC_SKIP_PROJECT_SETTINGS across isolated, normal, isolated runs", async () => {
+	const f = await prepareCliFixture();
+
+	const first = await runCliViaBash({
+		fixture: f,
+		sessionId: "order",
+		skipProjectSettings: true,
+		args: ["read", "--json", "--session-id", "order"],
+		env: { [SKIP_PROJECT_SETTINGS_ENV]: "0" },
+	});
+	expect(first.ok).toBe(true);
+	expect(await Bun.file(f.projectConfig).exists()).toBe(false);
+	expect(await Bun.file(f.migratedMarker).exists()).toBe(false);
+
+	const second = await runCliViaBash({
+		fixture: f,
+		sessionId: "order",
+		skipProjectSettings: false,
+		args: ["read", "--json", "--session-id", "order"],
+		env: { [SKIP_PROJECT_SETTINGS_ENV]: "1" },
+	});
+	expect(second.ok).toBe(true);
+	const migratedConfig = await Bun.file(f.projectConfig).text();
+	expect(migratedConfig).toContain("ambiguityThreshold: 0.7");
+	expect(await Bun.file(f.migratedMarker).exists()).toBe(true);
+
+	const third = await runCliViaBash({
+		fixture: f,
+		sessionId: "order",
+		skipProjectSettings: true,
+		args: ["--json", "--session-id", "order", "Build a widget"],
+		env: { [SKIP_PROJECT_SETTINGS_ENV]: "0" },
+	});
+	expect(third.threshold).toBe(0.3);
+	expect(String(third.threshold_source).endsWith(path.join("agent", "config.yml"))).toBe(true);
+	expect(await Bun.file(f.projectConfig).text()).toBe(migratedConfig);
+	expect(await fs.readFile(f.legacy, "utf8")).toBe(f.legacyContent);
+}, 60_000);

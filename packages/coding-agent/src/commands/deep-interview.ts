@@ -1,6 +1,7 @@
 import { Command, Flags } from "@gajae-code/utils/cli";
 import { ensureWorkflowSettingsMigrated } from "../config/settings";
 import { runNativeDeepInterviewCommand } from "../gjc-runtime/deep-interview-runtime";
+import { GJC_SKIP_PROJECT_SETTINGS_ENV } from "../gjc-runtime/goal-mode-request";
 
 export default class DeepInterview extends Command {
 	static description = `Run native GJC deep-interview workflow.
@@ -97,8 +98,9 @@ workspace cwd, never the process launch directory.`;
 	];
 
 	async run(): Promise<void> {
-		await ensureWorkflowSettingsMigrated(process.cwd());
-		const result = await runNativeDeepInterviewCommand(this.argv, process.cwd());
+		const skipProjectSettings = process.env[GJC_SKIP_PROJECT_SETTINGS_ENV] === "1";
+		if (!skipProjectSettings) await ensureWorkflowSettingsMigrated(process.cwd());
+		const result = await runNativeDeepInterviewCommand(this.argv, process.cwd(), { skipProjectSettings });
 		if (result.stdout) process.stdout.write(result.stdout);
 		if (result.stderr) process.stderr.write(result.stderr);
 		process.exitCode = result.status;

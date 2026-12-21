@@ -1896,6 +1896,7 @@ async function resolveDeepInterviewArgs(
 	args: readonly string[],
 	cwd: string,
 	agentDir?: string,
+	skipProjectSettings = false,
 ): Promise<ResolvedDeepInterviewArgs> {
 	const session = resolveGjcSessionForWrite(cwd, {
 		flagValue: flagValue(args, "--session-id"),
@@ -1925,7 +1926,7 @@ async function resolveDeepInterviewArgs(
 		threshold = parsed;
 		thresholdSource = flagValue(args, "--threshold-source")?.trim() || "flag:--threshold";
 	} else {
-		const configured = await resolveConfiguredAmbiguityThreshold(cwd, agentDir);
+		const configured = await resolveConfiguredAmbiguityThreshold(cwd, agentDir, skipProjectSettings);
 		if (configured) {
 			threshold = configured.threshold;
 			thresholdSource = configured.source;
@@ -2367,7 +2368,7 @@ async function handleSpecWrite(
 export async function runNativeDeepInterviewCommand(
 	args: string[],
 	cwd = process.cwd(),
-	options: { agentDir?: string } = {},
+	options: { agentDir?: string; skipProjectSettings?: boolean } = {},
 ): Promise<DeepInterviewCommandResult> {
 	try {
 		// User-supplied relative paths resolve against the cwd as spelled; only the
@@ -2382,7 +2383,7 @@ export async function runNativeDeepInterviewCommand(
 		if (hasFlag(args, "--crystallize")) return await handleCrystallize(args, cwd, invocationCwd);
 		if (isDeepInterviewSpecWriteInvocation(args))
 			return await handleSpecWrite(args, cwd, invocationCwd, options.agentDir);
-		const resolved = await resolveDeepInterviewArgs(args, cwd, options.agentDir);
+		const resolved = await resolveDeepInterviewArgs(args, cwd, options.agentDir, options.skipProjectSettings);
 		if (!resolved.idea) {
 			throw new DeepInterviewCommandError(
 				2,

@@ -36292,6 +36292,7 @@ export class AgentSession {
 					sessionFile: null,
 					sessionId,
 					cwd,
+					skipProjectSettings: this.settings.skipsProjectSettings,
 				}),
 				onMinimizedSave: originalText => saveAgentBashOriginalArtifact(publishArtifact, originalText),
 			});

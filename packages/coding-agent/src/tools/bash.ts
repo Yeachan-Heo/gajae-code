@@ -10,7 +10,7 @@ import { AsyncJobManager, type FoldReason } from "../async";
 import { type BashArtifactSaveResult, type BashResult, executeBash } from "../exec/bash-executor";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
-import { buildGjcRuntimeSessionEnv } from "../gjc-runtime/goal-mode-request";
+import { buildGjcRuntimeSessionEnv, GJC_SKIP_PROJECT_SETTINGS_ENV } from "../gjc-runtime/goal-mode-request";
 import {
 	MANAGED_OWNER_PREDECESSOR_GENERATION_ENV,
 	MANAGED_OWNER_PREDECESSOR_INCARNATION_ENV,
@@ -1565,17 +1565,20 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// under its own variable on every bash env so a master-owned child can
 		// still read its OWN id from GJC_SESSION_ID (issue #5374).
 		const masterOwnerSessionId = this.session.getMasterOwnerSessionId?.();
+		const skipProjectSettings = this.session.settings?.skipsProjectSettings === true;
 		const commandEnvOverrides = masterCommandEnvOverrides(expandedEnv, directMasterSpawn);
 		const resolvedEnv = {
 			...buildGjcRuntimeSessionEnv({
 				sessionFile: null,
 				sessionId: this.session.getSessionId?.(),
 				cwd: this.session.cwd,
+				skipProjectSettings,
 			}),
 			...(sessionAgentDir && (!explicitAgentDirOverride || directMasterSpawn)
 				? { GJC_CODING_AGENT_DIR: sessionAgentDir }
 				: {}),
 			...commandEnvOverrides,
+			[GJC_SKIP_PROJECT_SETTINGS_ENV]: skipProjectSettings ? "1" : "0",
 			...(masterCapability ? { [MASTER_CAPABILITY_ENV]: masterCapability } : {}),
 			...(masterOwnerSessionId ? { [MASTER_OWNER_SESSION_ENV]: masterOwnerSessionId } : {}),
 			...(this.session.bashRestrictionProfile === "read-only" ? READ_ONLY_BASH_ENV : {}),
