@@ -15,8 +15,10 @@ use napi::Result;
 use napi_derive::napi;
 
 /// Detect every process of the current user that runs under a confined-shell
-/// profile granting `inside` but not `outside`, and return how many were
-/// signalled.
+/// profile granting `inside` but not `outside`. On platforms with an
+/// identity-bound signal primitive, signal each matching process and return how
+/// many were signalled; on macOS this is detection-only and never signals a
+/// process, returning an `Unsupported` error when a matching process exists.
 ///
 /// The calling process is always excluded from the sweep and must run outside
 /// the target profile; a caller that matches the target profile is left alive.
@@ -24,16 +26,9 @@ use napi_derive::napi;
 /// `inside` is an existing directory only the profile grants (the container's
 /// home) and `outside` an existing directory the profile denies but an
 /// unsandboxed process may read (the directory that holds the container). Both
-/// must be canonical. Targeting is bound to the validated process incarnation;
-/// platforms without such an identity-bound signal primitive fail closed when a
-/// matching process exists instead of signalling a raw PID. The scan repeats
-/// until a pass finds none, so children forked during the sweep are caught too.
-/// Other platforms have no confined shell and return zero.
-///
-/// macOS has no identity-bound signal primitive, so this function never
-/// terminates a process there: it returns an `Unsupported` error when a
-/// matching process exists, and the caller must end it by other means. The
-/// advertised capability is detection plus fail-closed refusal, not cleanup.
+/// must be canonical. The scan repeats until a pass finds none, so children
+/// forked during the sweep are caught too. Other platforms have no confined
+/// shell and return zero.
 #[napi]
 pub fn confined_sandbox_kill(inside: String, outside: String) -> Result<u32> {
 	#[cfg(target_os = "macos")]
@@ -277,11 +272,12 @@ mod macos {
 			|_pid, _identity| {
 				// Darwin has no atomic signal primitive bound to a process
 				// incarnation (no pidfd equivalent): a kill by numeric PID after an
-				// identity recheck can still land on a reused PID. Fail closed when a
-				// matching confined process exists rather than signalling a raw PID.
+				// identity recheck can still land on a reused PID. Detection-only:
+				// fail closed when a matching confined process exists rather than
+				// signalling a raw PID.
 				Err(io::Error::new(
 					io::ErrorKind::Unsupported,
-					"confined sandbox cleanup is unsupported on Darwin: no identity-bound signal \
+					"confined sandbox detection is read-only on Darwin: no identity-bound signal \
 					 primitive is available, so a matching process is detected but never signalled",
 				))
 			},

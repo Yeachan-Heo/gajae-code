@@ -99,6 +99,9 @@ fn read_source_file(path: &Path, reject_hard_links: bool) -> std::io::Result<Str
 thread_local! {
 	static AFTER_WRITE_LINK_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
 		const { std::cell::RefCell::new(None) };
+	static BEFORE_REPLACEMENT_WRITE: std::cell::RefCell<
+		Option<Box<dyn FnOnce(&std::fs::File)>>,
+	> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -106,6 +109,15 @@ fn after_write_link_check() {
 	AFTER_WRITE_LINK_CHECK.with(|slot| {
 		if let Some(hook) = slot.borrow_mut().take() {
 			hook();
+		}
+	});
+}
+
+#[cfg(test)]
+fn before_replacement_write(file: &std::fs::File) {
+	BEFORE_REPLACEMENT_WRITE.with(|slot| {
+		if let Some(hook) = slot.borrow_mut().take() {
+			hook(file);
 		}
 	});
 }
@@ -405,6 +417,11 @@ fn apply_replacement_policy(
 				return Err(std::io::Error::last_os_error());
 			}
 		}
+		// Install the target ACL on the empty staged inode before any mode change
+		// or payload bytes, so an inherited parent default ACL cannot expose the
+		// rewrite. A second apply after chmod restores the target ACL if the mode
+		// update altered the ACL mask.
+		policy.acl.apply(fd)?;
 		temp_file.set_permissions(std::fs::Permissions::from_mode(policy.permissions.mode()))?;
 		policy.acl.apply(fd)
 	}
@@ -420,9 +437,7 @@ fn apply_replacement_policy(
 				"cannot preserve file security descriptor",
 			));
 		}
-		let mut native = temp_file.metadata()?.permissions();
-		native.set_readonly(policy.permissions.readonly());
-		temp_file.set_permissions(native)
+		Ok(())
 	}
 	#[cfg(not(any(unix, windows)))]
 	{
@@ -431,6 +446,23 @@ fn apply_replacement_policy(
 			std::io::ErrorKind::Unsupported,
 			"cannot preserve file access policy",
 		))
+	}
+}
+
+fn finalize_replacement_policy(
+	temp_file: &std::fs::File,
+	policy: &ReplacementPolicy,
+) -> std::io::Result<()> {
+	#[cfg(windows)]
+	{
+		let mut native = temp_file.metadata()?.permissions();
+		native.set_readonly(policy.permissions.readonly());
+		temp_file.set_permissions(native)
+	}
+	#[cfg(not(windows))]
+	{
+		let _ = (temp_file, policy);
+		Ok(())
 	}
 }
 
@@ -461,18 +493,16 @@ fn write_source_file(path: &Path, content: &str, reject_hard_links: bool) -> std
 	// even a crash before rename leaves no world-readable partial content.
 	let (temp_path, mut temp_file) = create_replacement_file(&target)?;
 	let write_result = (|| -> std::io::Result<()> {
+		apply_replacement_policy(&temp_file, &policy)?;
+		#[cfg(test)]
+		before_replacement_write(&temp_file);
 		std::io::Write::write_all(&mut temp_file, content.as_bytes())?;
-		temp_file.sync_all()
+		temp_file.sync_all()?;
+		finalize_replacement_policy(&temp_file, &policy)
 	})();
-	if let Err(err) = write_result {
-		drop(temp_file);
-		let _ = std::fs::remove_file(&temp_path);
-		return Err(err);
-	}
-	let apply_result = apply_replacement_policy(&temp_file, &policy);
 	drop(temp_file);
 	drop(policy);
-	if let Err(err) = apply_result {
+	if let Err(err) = write_result {
 		let _ = std::fs::remove_file(&temp_path);
 		return Err(err);
 	}
@@ -1963,6 +1993,30 @@ mod tests {
 	}
 
 	#[cfg(target_os = "linux")]
+	fn fd_xattr(fd: libc::c_int, name: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
+		use std::ffi::CString;
+		let cname = CString::new(name).map_err(std::io::Error::other)?;
+		// SAFETY: fd is live, name is NUL-terminated, and null/0 is a size query.
+		let size = unsafe { libc::fgetxattr(fd, cname.as_ptr(), std::ptr::null_mut(), 0) };
+		if size < 0 {
+			let err = std::io::Error::last_os_error();
+			return match err.raw_os_error() {
+				Some(libc::ENODATA) => Ok(None),
+				_ => Err(err),
+			};
+		}
+		let mut value = vec![0u8; usize::try_from(size).map_err(std::io::Error::other)?];
+		// SAFETY: fd is live, name is NUL-terminated, and value is writable.
+		let read =
+			unsafe { libc::fgetxattr(fd, cname.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+		if read < 0 {
+			return Err(std::io::Error::last_os_error());
+		}
+		value.truncate(read as usize);
+		Ok(Some(value))
+	}
+
+	#[cfg(target_os = "linux")]
 	fn set_linux_xattr(path: &Path, name: &[u8], value: &[u8]) -> std::io::Result<()> {
 		use std::{ffi::CString, os::unix::ffi::OsStrExt};
 		let path = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
@@ -2048,6 +2102,71 @@ mod tests {
 		);
 		assert_eq!(fs::metadata(&child).expect("metadata").permissions().mode() & 0o777, 0o600);
 	}
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn replacement_applies_target_acl_before_write_despite_parent_default_acl() {
+		use std::{
+			os::unix::{fs::PermissionsExt, io::AsRawFd},
+			sync::atomic::{AtomicBool, Ordering},
+		};
+		const ACCESS: &[u8] = b"system.posix_acl_access\0";
+		const DEFAULT: &[u8] = b"system.posix_acl_default\0";
+		let tree = make_temp_tree();
+		let inherited = tree.root.join("inherited");
+		fs::create_dir(&inherited).expect("create dir");
+		let default_acl = posix_acl_v2(&[
+			(0x01, 7, u32::MAX),
+			(0x02, 4, 65534),
+			(0x04, 5, u32::MAX),
+			(0x10, 5, u32::MAX),
+			(0x20, 5, u32::MAX),
+		]);
+		let target_acl = posix_acl_v2(&[
+			(0x01, 6, u32::MAX),
+			(0x02, 0, 65534),
+			(0x04, 4, u32::MAX),
+			(0x10, 4, u32::MAX),
+			(0x20, 0, u32::MAX),
+		]);
+		if set_linux_xattr(&inherited, DEFAULT, &default_acl).is_err() {
+			return;
+		}
+		let target = inherited.join("target.ts");
+		fs::write(&target, "const a = 1;\n").expect("write target");
+		if set_linux_xattr(&target, ACCESS, &target_acl).is_err() {
+			return;
+		}
+		// The inherited named principal is denied by the target ACL while the
+		// group-class mask still permits read; the staged file must carry the
+		// target ACL before any mode change or payload is written.
+		assert_eq!(
+			fs::metadata(&target)
+				.expect("target metadata")
+				.permissions()
+				.mode() & 0o777,
+			0o640
+		);
+		let expected = target_acl.clone();
+		let checked = std::sync::Arc::new(AtomicBool::new(false));
+		let checked_hook = checked.clone();
+		BEFORE_REPLACEMENT_WRITE.with(|slot| {
+			*slot.borrow_mut() = Some(Box::new(move |file: &std::fs::File| {
+				let fd = file.as_raw_fd();
+				assert_eq!(
+					fd_xattr(fd, ACCESS).expect("read staged ACL"),
+					Some(expected),
+					"the target ACL must be installed before any mode change or write"
+				);
+				assert_eq!(file.metadata().expect("staged metadata").len(), 0);
+				checked_hook.store(true, Ordering::SeqCst);
+			}));
+		});
+		write_source_file(&target, "const b = 2;\n", true).expect("write with inherited ACL");
+		assert!(checked.load(Ordering::SeqCst), "staging policy hook must run before write");
+		assert_eq!(linux_xattr(&target, ACCESS).expect("read final ACL"), Some(target_acl));
+		assert_eq!(fs::read_to_string(&target).expect("read target"), "const b = 2;\n");
+	}
+
 	#[cfg(windows)]
 	#[test]
 	fn windows_staging_is_owner_only_despite_inheritable_parent_read_ace() {

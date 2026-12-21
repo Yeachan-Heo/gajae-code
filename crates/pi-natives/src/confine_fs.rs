@@ -887,6 +887,22 @@ mod unix {
 					None => {
 						rename_noreplace(&dir, &tmp, &leaf)?;
 						cleanup_temp = false;
+						let staged_stat = fstat(&staged)?;
+						let published = lstat_at(&dir, &leaf);
+						let published_matches = matches!(
+							published,
+							Ok(current)
+								if file_type(&current) == libc::S_IFREG
+									&& current.st_dev == staged_stat.st_dev
+									&& current.st_ino == staged_stat.st_ino
+						);
+						if !published_matches {
+							let _ = unlink_at(&dir, &leaf);
+							return Err(ConfineError::Io(io::Error::other(
+								"staging entry was replaced before publication; refusing to publish a \
+								 different file",
+							)));
+						}
 					},
 					Some(target) => {
 						rename_exchange(&dir, &tmp, &leaf)?;
@@ -898,17 +914,30 @@ mod unix {
 									&& current.st_dev == target.stat.st_dev
 									&& current.st_ino == target.stat.st_ino
 						);
-						if !matches {
+						let staged_stat = fstat(&staged)?;
+						let published = lstat_at(&dir, &leaf);
+						let published_matches = matches!(
+							published,
+							Ok(current)
+								if file_type(&current) == libc::S_IFREG
+									&& current.st_dev == staged_stat.st_dev
+									&& current.st_ino == staged_stat.st_ino
+						);
+						if !matches || !published_matches {
 							#[cfg(test)]
 							before_rollback();
 							if rename_exchange(&dir, &tmp, &leaf).is_err() {
 								cleanup_temp = false;
 								return Err(ConfineError::Indeterminate);
 							}
-							return Err(ConfineError::Io(io::Error::other(
-								"destination was replaced while staging; refusing to overwrite a \
-								 different file",
-							)));
+							let message = if !matches {
+								"destination was replaced while staging; refusing to overwrite a different \
+								 file"
+							} else {
+								"staging entry was replaced before publication; refusing to overwrite a \
+								 different file"
+							};
+							return Err(ConfineError::Io(io::Error::other(message)));
 						}
 						unlink_at(&dir, &tmp);
 						cleanup_temp = false;
@@ -1062,6 +1091,55 @@ mod tests {
 			.expect_err("symlink ancestor rejection");
 		assert!(reason(err).contains("confine:escape"));
 		assert!(!outside_dir.join("child").exists());
+	}
+
+	#[test]
+	fn write_atomic_refuses_replaced_staging_entry() {
+		let root = Root::new();
+		let root_id = root.id();
+		let substitute = root.path().join("substitute.txt");
+		fs::write(&substitute, "substitute").expect("write substitute");
+		let hook_root = root.path().to_path_buf();
+		let hook_substitute = substitute.clone();
+		unix::set_before_publish_hook(Box::new(move || {
+			for entry in fs::read_dir(&hook_root).expect("list root") {
+				let path = entry.expect("entry").path();
+				if path
+					.file_name()
+					.and_then(|name| name.to_str())
+					.is_some_and(|name| name.ends_with(".gjc-confine.tmp"))
+				{
+					fs::rename(&hook_substitute, &path).expect("replace staging entry");
+				}
+			}
+		}));
+		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect_err("replaced staging entry must not be published");
+		assert!(reason(err).contains("staging entry was replaced"));
+		assert!(!root.path().join("target.txt").exists());
+
+		let target = root.path().join("target.txt");
+		fs::write(&target, "old").expect("write target");
+		let replacement = root.path().join("replacement.txt");
+		fs::write(&replacement, "replacement").expect("write replacement");
+		let hook_root = root.path().to_path_buf();
+		let hook_replacement = replacement.clone();
+		unix::set_before_publish_hook(Box::new(move || {
+			for entry in fs::read_dir(&hook_root).expect("list root") {
+				let path = entry.expect("entry").path();
+				if path
+					.file_name()
+					.and_then(|name| name.to_str())
+					.is_some_and(|name| name.ends_with(".gjc-confine.tmp"))
+				{
+					fs::rename(&hook_replacement, &path).expect("replace staging entry");
+				}
+			}
+		}));
+		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect_err("replaced staging entry must not replace target");
+		assert!(reason(err).contains("staging entry was replaced"));
+		assert_eq!(fs::read_to_string(&target).expect("read restored target"), "old");
 	}
 
 	#[test]

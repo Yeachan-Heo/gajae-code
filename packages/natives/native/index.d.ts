@@ -1074,17 +1074,19 @@ export declare function confinedMkdirAll(root: string, rootId: string, relative:
 export declare function confinedOpenRead(root: string, rootId: string, relative: string): number
 
 /**
- * Kill every process of the current user that runs under a confined-shell
- * profile granting `inside` but not `outside`, and return how many were
- * signalled.
+ * Detect every process of the current user that runs under a confined-shell
+ * profile granting `inside` but not `outside`. On platforms with an
+ * identity-bound signal primitive, signal each matching process and return how
+ * many were signalled. On macOS this is detection-only: it never signals a
+ * process and fails closed with an `Unsupported` error when a matching process
+ * exists.
  *
  * `inside` is an existing directory only the profile grants (the container's
  * home) and `outside` an existing directory the profile denies but an
  * unsandboxed process may read (the directory that holds the container). Both
- * must be canonical. A process is checked again immediately before its
- * `SIGKILL`, and the scan repeats until a pass finds none, so children forked
- * during the sweep are caught too. Other platforms have no confined shell and
- * return zero.
+ * must be canonical. The scan repeats until a pass finds none, so children
+ * forked during the sweep are caught too. Other platforms have no confined
+ * shell and return zero.
  */
 export declare function confinedSandboxKill(inside: string, outside: string): number
 
