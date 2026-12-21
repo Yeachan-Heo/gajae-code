@@ -181,14 +181,14 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 		const auth = await discoverAuthStorage(dir, startup);
 		const settings = Settings.isolated({ "auth.credentialPins": { anthropic: "email:fallback@example.com" } });
 		try {
-			const [account] = listAccounts(auth, "anthropic");
+			const [account] = listAccounts(auth, "anthropic", new Set<number>());
 			expect(Number(account!.id)).toBeLessThan(0);
 			expect(
 				auth.resolveOAuthPinTarget("anthropic", { kind: "email", value: "fallback@example.com" }).credentialId,
 			).toBe(Number(account!.id));
 			await removeAccount(auth, settings, "anthropic", account!.id, startup.credentialStoreIdentity);
 			expect(settings.get("auth.credentialPins")).toEqual({});
-			expect(listAccounts(auth, "anthropic")).toEqual([]);
+			expect(listAccounts(auth, "anthropic", new Set<number>())).toEqual([]);
 		} finally {
 			auth.close();
 			await settings.close();
@@ -224,10 +224,10 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 		const auth = await discoverAuthStorage(dir, startup);
 		const settings = Settings.isolated();
 		try {
-			const [account] = listAccounts(auth, "anthropic");
+			const [account] = listAccounts(auth, "anthropic", new Set<number>());
 			expect(Number(account!.id)).toBeLessThan(0);
 			await removeAccount(auth, settings, "anthropic", account!.id, startup.credentialStoreIdentity);
-			expect(listAccounts(auth, "anthropic")).toEqual([]);
+			expect(listAccounts(auth, "anthropic", new Set<number>())).toEqual([]);
 			expect(local.listBrokerLocalProviders(authority)).toEqual([]);
 			for (const id of ["0", "-0", "+1", "-01", "1.0", "1e0", "-9007199254740992", "999999999999999999999"])
 				await expect(
