@@ -297,4 +297,68 @@ describe("runtime models-list discovery hardening", () => {
 		expect(state?.error ?? "").toContain("credential was rejected");
 		expect(state?.error ?? "").not.toContain("sk-hardened");
 	});
+
+	test("follows same-origin HTTP redirects while refusing cross-origin and scheme-downgrade redirects", async () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const seen: Array<{ url: string; redirect?: RequestInit["redirect"]; auth: string | null }> = [];
+		let location = "/alt/v1/models";
+
+		using _hook = hookFetch((input, init) => {
+			const url = input instanceof Request ? input.url : String(input);
+			const headers = new Headers(init?.headers);
+			seen.push({
+				url,
+				redirect: init?.redirect,
+				auth: headers.get("authorization"),
+			});
+			if (url === "https://hardened.example.com/v1/models") {
+				return new Response(null, {
+					status: 307,
+					headers: { Location: location },
+				});
+			}
+			if (url === "https://hardened.example.com/alt/v1/models") {
+				return Response.json({ data: [{ id: "redirected-chat-model" }] });
+			}
+			throw new Error(`Unexpected redirected request to ${url}`);
+		});
+
+		try {
+			const registry = new ModelRegistryImpl(authStorage, modelsPath);
+			await registry.refreshProvider("hardened");
+			expect(registry.getProviderDiscoveryState("hardened")?.status).toBe("ok");
+			expect(registry.find("hardened", "redirected-chat-model")).toBeDefined();
+			expect(seen).toEqual([
+				{
+					url: "https://hardened.example.com/v1/models",
+					redirect: "manual",
+					auth: "Bearer sk-hardened",
+				},
+				{
+					url: "https://hardened.example.com/alt/v1/models",
+					redirect: "manual",
+					auth: "Bearer sk-hardened",
+				},
+			]);
+
+			for (const blockedLocation of [
+				"https://attacker.example.com/v1/models",
+				"http://hardened.example.com/v1/models",
+			]) {
+				seen.length = 0;
+				location = blockedLocation;
+				const freshRegistry = new ModelRegistryImpl(authStorage, modelsPath);
+				await freshRegistry.refreshProvider("hardened", "online");
+				const state = freshRegistry.getProviderDiscoveryState("hardened");
+				expect(state?.status).toBe("cached");
+				expect(state?.error ?? "").toContain("cross-origin redirects are not allowed");
+				expect(state?.error ?? "").not.toContain("sk-hardened");
+				expect(seen).toHaveLength(1);
+				expect(seen[0]?.url).toBe("https://hardened.example.com/v1/models");
+			}
+			expect(JSON.stringify(warn.mock.calls)).not.toContain("sk-hardened");
+		} finally {
+			warn.mockRestore();
+		}
+	});
 });

@@ -21,6 +21,9 @@ packages/natives/native/diagnostic-artifact.local.json
 # Environment
 .env
 
+# Written by `scripts/ci-dev-affected.ts --matrix-json` on every planning run.
+/.ci-dev-affected-plan.json
+
 # Editors
 .vscode/
 .zed/
