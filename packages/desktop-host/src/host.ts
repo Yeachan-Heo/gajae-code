@@ -2134,7 +2134,9 @@ export class DesktopHost {
 			if (deletionError) {
 				const held = heldRefusal(deletionError);
 				if (held && metadata) this.#held.set(metadata.id, held);
-				console.error(`Desktop could not finish a pending conversation deletion: ${this.#diagnostic(deletionError)}`);
+				console.error(
+					`Desktop could not finish a pending conversation deletion: ${this.#diagnostic(deletionError)}`,
+				);
 				continue;
 			}
 			if (metadata) {
