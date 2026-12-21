@@ -118,6 +118,17 @@ describe("resolveEffectiveDiscoveryMode without an MCP catalog source", () => {
 		expect(hasMcpCatalogSource({ enableMcpAutoload: true, hasSuppliedMcpManager: false })).toBe(true);
 		expect(hasMcpCatalogSource({ hasSuppliedMcpManager: false })).toBe(true);
 	});
+
+	test("a session that cannot autoload only has a catalog source from a supplied manager", () => {
+		const cannotAutoload = { conventionalAutoloadAllowed: false };
+		expect(hasMcpCatalogSource({ ...cannotAutoload, hasSuppliedMcpManager: false })).toBe(false);
+		expect(hasMcpCatalogSource({ ...cannotAutoload, enableMcpAutoload: true, hasSuppliedMcpManager: false })).toBe(
+			false,
+		);
+		expect(hasMcpCatalogSource({ ...cannotAutoload, enableMcpAutoload: true, hasSuppliedMcpManager: true })).toBe(
+			true,
+		);
+	});
 });
 
 describe("createAgentSession MCP-only discovery under --no-mcp", () => {
@@ -156,7 +167,7 @@ describe("createAgentSession MCP-only discovery under --no-mcp", () => {
 	);
 
 	test(
-		"a task child of a --no-mcp parent without an inherited manager drops search_tool_bm25",
+		"a task child without an inherited manager drops search_tool_bm25",
 		async () => {
 			const noMcpChild = await discoveryEnabledFor(() => ({
 				enableMcpAutoload: false,
@@ -165,8 +176,11 @@ describe("createAgentSession MCP-only discovery under --no-mcp", () => {
 			expect(noMcpChild.enabled).toBe(false);
 			expect(noMcpChild.activeToolNames).not.toContain("search_tool_bm25");
 
-			const defaultChild = await discoveryEnabledFor(() => ({ parentTaskPrefix: "0-Default" }));
-			expect(defaultChild.enabled).toBe(true);
+			// Exact-config/tools-only parents drop their manager before spawning a child while
+			// keeping default autoload; the child cannot autoload on its own.
+			const exactConfigParentChild = await discoveryEnabledFor(() => ({ parentTaskPrefix: "0-ExactConfig" }));
+			expect(exactConfigParentChild.enabled).toBe(false);
+			expect(exactConfigParentChild.activeToolNames).not.toContain("search_tool_bm25");
 		},
 		SESSION_TIMEOUT_MS,
 	);

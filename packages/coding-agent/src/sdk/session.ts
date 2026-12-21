@@ -1769,6 +1769,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		enableMcpAutoload: options.enableMcpAutoload,
 		hasSuppliedMcpManager:
 			options.mcpManager !== undefined || (isCanonicalSubSession && options.inheritedMcpManager !== undefined),
+		// Canonical children skip conventional autoload, so the parent's autoload setting is
+		// not a catalog source unless a usable manager is actually handed to the child.
+		conventionalAutoloadAllowed: !isCanonicalSubSession,
 	});
 	const agentDir = options.agentDir ?? options.settings?.getAgentDir() ?? getDefaultAgentDir();
 	const profileAuthority =

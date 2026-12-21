@@ -302,11 +302,18 @@ export function resolveEffectiveDiscoveryMode(
 
 /**
  * Whether an MCP catalog can reach a session without an exact config path: conventional
- * autoload, or a caller-supplied manager. A sub-session never autoloads, so its flag is the
- * parent's `--no-mcp` intent and its only other source is the inherited manager.
+ * autoload when the session may autoload, or a supplied/inherited manager. Canonical
+ * sub-sessions never autoload, so they must pass `conventionalAutoloadAllowed: false` and
+ * rely only on a manager they actually receive.
  */
-export function hasMcpCatalogSource(source: { enableMcpAutoload?: boolean; hasSuppliedMcpManager: boolean }): boolean {
-	return source.enableMcpAutoload !== false || source.hasSuppliedMcpManager;
+export function hasMcpCatalogSource(source: {
+	enableMcpAutoload?: boolean;
+	hasSuppliedMcpManager: boolean;
+	conventionalAutoloadAllowed?: boolean;
+}): boolean {
+	const conventionalAutoloadAvailable =
+		(source.conventionalAutoloadAllowed ?? true) && source.enableMcpAutoload !== false;
+	return conventionalAutoloadAvailable || source.hasSuppliedMcpManager;
 }
 
 function resolveDiscoveryActive(session: ToolSession): boolean {
