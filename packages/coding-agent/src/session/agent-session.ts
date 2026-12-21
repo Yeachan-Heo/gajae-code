@@ -720,7 +720,7 @@ import { TerminalIdleAdmissionError, YieldQueue } from "./yield-queue";
 /** Internal lifecycle capability; not a public session control. */
 export const prepareIdleRelease = Symbol("prepareIdleRelease");
 
-/** Internal capability for joining startup work before session resources are released. */
+/** Internal capability for joining startup work before extension and registry resources are released; browser leases keep their independent expiry policy. */
 export const disposalJoinCapability: unique symbol = Symbol.for("gajae-code.agent-session.disposal-join.v1");
 
 /**
@@ -9524,7 +9524,7 @@ export class AgentSession {
 		return this.#isDisposed;
 	}
 
-	/** Join work disposal must finish before releasing session resources; internal lifecycle seam. */
+	/** Join work disposal must finish before releasing extension and registry resources; internal lifecycle seam. */
 	[disposalJoinCapability](join: () => Promise<void> | void): () => void {
 		if (this.#isDisposed) throw new Error("Cannot register a disposal join after session disposal has started.");
 		this.#disposalJoins.add(join);
@@ -14916,7 +14916,11 @@ export class AgentSession {
 		return boundedTeardown;
 	}
 
-	/** Join the retained teardown owner without allocating another public deadline. */
+	/**
+	 * Join the retained teardown owner without allocating another public deadline.
+	 * After the public dispose deadline rejects with SessionDisposalIncompleteError, callers
+	 * that borrowed resources must wait for this completion before releasing them.
+	 */
 	awaitDisposeCompletion(): Promise<void> {
 		if (!this.#disposeRunPromise) void this.dispose().catch(() => {});
 		return this.#disposeRunPromise!;

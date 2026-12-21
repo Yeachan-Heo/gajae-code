@@ -65,8 +65,15 @@ export interface InitializeExtensionsOptions {
 	/** Optional interactive UI context; omitted for headless callers. */
 	uiContext?: ExtensionUIContext;
 	/**
-	 * Opt in to making session disposal wait for this initialization and any `session_start`
-	 * handler that outlives the public handler timeout before releasing session resources.
+	 * Opt in to making session disposal wait for this initialization and every `session_start`
+	 * handler that has actually started (legacy handlers and function hooks, including
+	 * downstream `next()` work) before releasing extension and registry resources.
+	 *
+	 * This guarantees only extension and registry resource lifetime. Browser leases keep
+	 * their existing independent expiry policy: the public disposal deadline can still
+	 * release this owner's browser tabs while startup handlers are draining. When the public
+	 * dispose deadline rejects with `SessionDisposalIncompleteError`, callers that borrowed
+	 * resources must wait for the retained `awaitDisposeCompletion()` before releasing them.
 	 */
 	drainStartupOnDispose?: boolean;
 }
@@ -552,12 +559,19 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		uiContext,
 	);
 
-	const pendingTimedOutHandlers: Promise<void>[] = [];
+	const pendingStartupHandlers = new Set<Promise<void>>();
+	const waitForPendingStartupHandlers = async (): Promise<void> => {
+		while (pendingStartupHandlers.size > 0) {
+			const pending = [...pendingStartupHandlers];
+			await Promise.allSettled(pending);
+			for (const settlement of pending) pendingStartupHandlers.delete(settlement);
+		}
+	};
 	const startup = drainStartupOnDispose ? Promise.withResolvers<void>() : undefined;
 	const unregisterDisposalJoin = startup
 		? session[disposalJoinCapability](async () => {
 				await startup.promise;
-				await Promise.allSettled([...pendingTimedOutHandlers]);
+				await waitForPendingStartupHandlers();
 			})
 		: undefined;
 	try {
@@ -568,8 +582,8 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			undefined,
 			drainStartupOnDispose
 				? {
-						onTimedOutHandler: settlement => {
-							pendingTimedOutHandlers.push(settlement);
+						onHandlerStarted: settlement => {
+							pendingStartupHandlers.add(settlement);
 						},
 					}
 				: undefined,
@@ -578,11 +592,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		startup?.resolve();
 		if (unregisterDisposalJoin) {
 			const clearDisposalJoin = unregisterDisposalJoin;
-			if (pendingTimedOutHandlers.length === 0) {
-				clearDisposalJoin();
-			} else {
-				void Promise.allSettled([...pendingTimedOutHandlers]).then(clearDisposalJoin, clearDisposalJoin);
-			}
+			void waitForPendingStartupHandlers().then(clearDisposalJoin, clearDisposalJoin);
 		}
 	}
 }

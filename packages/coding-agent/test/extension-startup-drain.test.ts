@@ -9,6 +9,7 @@ import { EXTENSION_HANDLER_TIMEOUT_MS, testSetExtensionHandlerTimeoutMs } from "
 import type { ExtensionFactory, LoadExtensionsResult } from "../src/extensibility/extensions/types";
 import { initializeExtensions } from "../src/modes/runtime-init";
 import { createAgentSession } from "../src/sdk";
+import { SessionDisposalIncompleteError } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
 
@@ -29,15 +30,11 @@ async function workspace() {
 	return { agentDir, cwd };
 }
 
-async function createDrainSession() {
+async function createSessionWithExtension(extension: ExtensionFactory, onCleanup: () => void) {
 	const { agentDir, cwd } = await workspace();
 	const authStorage = await AuthStorage.create(path.join(agentDir, "auth.db"));
 	cleanups.push(async () => authStorage.close());
 	authStorage.setRuntimeApiKey("anthropic", "test-key");
-	const startEntered = Promise.withResolvers<void>();
-	const releaseStart = Promise.withResolvers<void>();
-	const handlerSettled = Promise.withResolvers<void>();
-	let startFinished = false;
 	let cleanupRan = false;
 	let extensionResourcesReleased = false;
 	const preloadedExtensions: LoadExtensionsResult = {
@@ -47,17 +44,6 @@ async function createDrainSession() {
 		release: async () => {
 			extensionResourcesReleased = true;
 		},
-	};
-	const extension: ExtensionFactory = api => {
-		api.on("session_start", async () => {
-			startEntered.resolve();
-			try {
-				await releaseStart.promise;
-			} finally {
-				startFinished = true;
-				handlerSettled.resolve();
-			}
-		});
 	};
 	const { session } = await createAgentSession({
 		cwd,
@@ -83,7 +69,7 @@ async function createDrainSession() {
 		skipPythonPreflight: true,
 	});
 	cleanups.push(async () => {
-		releaseStart.resolve();
+		onCleanup();
 		await session.dispose().catch(() => {});
 	});
 	session.registerToolSessionCleanup(() => {
@@ -91,10 +77,33 @@ async function createDrainSession() {
 	});
 	return {
 		session,
+		state: () => ({ cleanupRan, extensionResourcesReleased }),
+	};
+}
+
+async function createDrainSession() {
+	const startEntered = Promise.withResolvers<void>();
+	const releaseStart = Promise.withResolvers<void>();
+	const handlerSettled = Promise.withResolvers<void>();
+	let startFinished = false;
+	const extension: ExtensionFactory = api => {
+		api.on("session_start", async () => {
+			startEntered.resolve();
+			try {
+				await releaseStart.promise;
+			} finally {
+				startFinished = true;
+				handlerSettled.resolve();
+			}
+		});
+	};
+	const base = await createSessionWithExtension(extension, () => releaseStart.resolve());
+	return {
+		...base,
 		startEntered,
 		releaseStart,
 		handlerSettled,
-		state: () => ({ startFinished, cleanupRan, extensionResourcesReleased }),
+		state: () => ({ startFinished, ...base.state() }),
 	};
 }
 
@@ -144,7 +153,8 @@ test("parallel disposal owners join the same in-flight session_start drain", asy
 	await harness.startEntered.promise;
 	const disposing = harness.session.dispose();
 	const joining = harness.session.awaitDisposeCompletion();
-	expect(await isStillPending(Promise.allSettled([disposing, joining]))).toBe(true);
+	expect(await isStillPending(disposing)).toBe(true);
+	expect(await isStillPending(joining)).toBe(true);
 	expect(harness.state()).toEqual({
 		startFinished: false,
 		cleanupRan: false,
@@ -184,6 +194,150 @@ test("opt-in disposal waits for a timed-out session_start handler after public i
 	});
 	harness.releaseStart.resolve();
 	await disposing;
+	expect(harness.state()).toEqual({
+		startFinished: true,
+		cleanupRan: true,
+		extensionResourcesReleased: true,
+	});
+});
+
+test("opt-in disposal waits for a timed-out session_start function hook", async () => {
+	testSetExtensionHandlerTimeoutMs(20);
+	const startEntered = Promise.withResolvers<void>();
+	const releaseStart = Promise.withResolvers<void>();
+	const handlerSettled = Promise.withResolvers<void>();
+	let startFinished = false;
+	const extension: ExtensionFactory = api => {
+		api.registerFunctionHook("session_start", async () => {
+			startEntered.resolve();
+			try {
+				await releaseStart.promise;
+			} finally {
+				startFinished = true;
+				handlerSettled.resolve();
+			}
+		});
+	};
+	const harness = await createSessionWithExtension(extension, () => releaseStart.resolve());
+	const initialization = initializeExtensions(harness.session, {
+		reportSendError: () => {},
+		reportRuntimeError: () => {},
+		drainStartupOnDispose: true,
+	});
+	await startEntered.promise;
+	await initialization;
+	expect({ startFinished, ...harness.state() }).toEqual({
+		startFinished: false,
+		cleanupRan: false,
+		extensionResourcesReleased: false,
+	});
+	const disposing = harness.session.dispose();
+	expect(await isStillPending(disposing)).toBe(true);
+	expect({ startFinished, ...harness.state() }).toEqual({
+		startFinished: false,
+		cleanupRan: false,
+		extensionResourcesReleased: false,
+	});
+	releaseStart.resolve();
+	await disposing;
+	expect({ startFinished, ...harness.state() }).toEqual({
+		startFinished: true,
+		cleanupRan: true,
+		extensionResourcesReleased: true,
+	});
+});
+
+test("opt-in disposal drains legacy work started by next() after the outer function hook times out", async () => {
+	testSetExtensionHandlerTimeoutMs(100);
+	const hookEntered = Promise.withResolvers<void>();
+	const releaseNext = Promise.withResolvers<void>();
+	const legacyEntered = Promise.withResolvers<void>();
+	const releaseLegacy = Promise.withResolvers<void>();
+	let hookFinished = false;
+	let legacyFinished = false;
+	const extension: ExtensionFactory = api => {
+		api.registerFunctionHook("session_start", async (_invocation, _capabilities, next) => {
+			hookEntered.resolve();
+			await releaseNext.promise;
+			try {
+				await next();
+			} finally {
+				hookFinished = true;
+			}
+		});
+		api.on("session_start", async () => {
+			legacyEntered.resolve();
+			try {
+				await releaseLegacy.promise;
+			} finally {
+				legacyFinished = true;
+			}
+		});
+	};
+	const harness = await createSessionWithExtension(extension, () => {
+		releaseNext.resolve();
+		releaseLegacy.resolve();
+	});
+	const initialization = initializeExtensions(harness.session, {
+		reportSendError: () => {},
+		reportRuntimeError: () => {},
+		drainStartupOnDispose: true,
+	});
+	await hookEntered.promise;
+	await Bun.sleep(30);
+	releaseNext.resolve();
+	await legacyEntered.promise;
+	await initialization;
+	expect({ hookFinished, legacyFinished, ...harness.state() }).toEqual({
+		hookFinished: false,
+		legacyFinished: false,
+		cleanupRan: false,
+		extensionResourcesReleased: false,
+	});
+	const disposing = harness.session.dispose();
+	expect(await isStillPending(disposing)).toBe(true);
+	expect({ legacyFinished, ...harness.state() }).toEqual({
+		legacyFinished: false,
+		cleanupRan: false,
+		extensionResourcesReleased: false,
+	});
+	releaseLegacy.resolve();
+	await disposing;
+	expect({ hookFinished, legacyFinished, ...harness.state() }).toEqual({
+		hookFinished: true,
+		legacyFinished: true,
+		cleanupRan: true,
+		extensionResourcesReleased: true,
+	});
+});
+
+test("public dispose deadline leaves startup resources retained until awaitDisposeCompletion finishes", async () => {
+	testSetExtensionHandlerTimeoutMs(50);
+	const harness = await createDrainSession();
+	harness.session.setDisposeTimeoutForTests(10);
+	const initialization = initializeExtensions(harness.session, {
+		reportSendError: () => {},
+		reportRuntimeError: () => {},
+		drainStartupOnDispose: true,
+	});
+	await harness.startEntered.promise;
+	const disposing = harness.session.dispose();
+	await expect(disposing).rejects.toBeInstanceOf(SessionDisposalIncompleteError);
+	await initialization;
+	expect(harness.state()).toEqual({
+		startFinished: false,
+		cleanupRan: false,
+		extensionResourcesReleased: false,
+	});
+	const retained = harness.session.awaitDisposeCompletion();
+	expect(await isStillPending(retained)).toBe(true);
+	expect(harness.state()).toEqual({
+		startFinished: false,
+		cleanupRan: false,
+		extensionResourcesReleased: false,
+	});
+	harness.releaseStart.resolve();
+	await retained;
 	expect(harness.state()).toEqual({
 		startFinished: true,
 		cleanupRan: true,
