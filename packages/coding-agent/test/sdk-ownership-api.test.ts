@@ -117,3 +117,67 @@ test("setSessionOwnershipNoticeSink receives the once-per-process fail-open noti
 	await handOverSession(error, agentDir, ownership);
 	expect(shown).toHaveLength(1);
 });
+
+test("a throwing fail-open notice sink does not refuse a claim, is called once, and leaks nothing", async () => {
+	SessionOwnershipTestHooks.mode = "enforce";
+	const agentDir = await tempAgentDir();
+	const secret = "sink-secret-token-9f3a";
+	const shown: string[] = [];
+	setSessionOwnershipNoticeSink(message => {
+		shown.push(message);
+		throw new Error(secret);
+	});
+	SessionOwnershipTestHooks.lockBackend = {
+		tryAcquire: async () => ({ status: FileLockAcquireStatus.Unavailable, code: "ENOLCK" }),
+		probe: async () => ({ state: FileLockProbeState.Free }),
+	};
+	const capturedStderr: string[] = [];
+	const originalStderrWrite = process.stderr.write;
+	process.stderr.write = ((chunk: string | Uint8Array): boolean => {
+		capturedStderr.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+		return true;
+	}) as typeof process.stderr.write;
+	cleanups.push(() => {
+		process.stderr.write = originalStderrWrite;
+	});
+	const ownership: ResolvedSessionOwnership = resolveSessionOwnership({ surface: "app", mode: "enforce" });
+	const error = new SessionHeldError("sdk-ownership-throwing-sink", { surface: "terminal", pid: process.pid });
+	const first = await handOverSession(error, agentDir, ownership);
+	expect(first).toEqual({ kind: "closed", claim: undefined });
+	expect(shown).toHaveLength(1);
+	expect(shown[0]).toContain("Sessions open as before.");
+	await handOverSession(error, agentDir, ownership);
+	expect(shown).toHaveLength(1);
+	const replacement: string[] = [];
+	setSessionOwnershipNoticeSink(message => replacement.push(message));
+	expect(replacement).toHaveLength(0);
+	expect(capturedStderr.join("")).not.toContain(secret);
+});
+
+test("a throwing sink registered for a pending terminal notice does not throw or redeliver", async () => {
+	SessionOwnershipTestHooks.mode = "enforce";
+	const agentDir = await tempAgentDir();
+	SessionOwnershipTestHooks.lockBackend = {
+		tryAcquire: async () => ({ status: FileLockAcquireStatus.Unavailable, code: "ENOLCK" }),
+		probe: async () => ({ state: FileLockProbeState.Free }),
+	};
+	const ownership: ResolvedSessionOwnership = resolveSessionOwnership({ surface: "terminal", mode: "enforce" });
+	const error = new SessionHeldError("sdk-ownership-pending-sink", { surface: "app", pid: process.pid });
+	const outcome = await handOverSession(error, agentDir, ownership);
+	expect(outcome).toEqual({ kind: "closed", claim: undefined });
+	const shown: string[] = [];
+	expect(() =>
+		setSessionOwnershipNoticeSink(message => {
+			shown.push(message);
+			throw new Error("sink failure");
+		}),
+	).not.toThrow();
+	expect(shown).toHaveLength(1);
+	expect(shown[0]).toContain("Sessions open as before.");
+	expect(() =>
+		setSessionOwnershipNoticeSink(() => {
+			throw new Error("second sink");
+		}),
+	).not.toThrow();
+	expect(shown).toHaveLength(1);
+});

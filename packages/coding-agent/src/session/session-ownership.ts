@@ -786,18 +786,32 @@ function deliverFailOpenNotice(current: SessionOwnerRegistry): void {
 	const notice = current.failOpenNotice;
 	if (!notice || notice.delivered) return;
 	if (current.noticeSink) {
+		// Spend the notice before calling the sink, so a throwing sink cannot retry it or refuse the
+		// claim it belongs to. The error is swallowed: its text may carry sensitive details.
 		notice.delivered = true;
-		current.noticeSink(notice.message);
+		try {
+			current.noticeSink(notice.message);
+		} catch {
+			// A notice is best effort; never fail a claim because its sink failed.
+		}
 	} else if (!notice.terminal) {
 		notice.delivered = true;
-		process.stderr.write(`warning: ${notice.message}\n`);
+		try {
+			process.stderr.write(`warning: ${notice.message}\n`);
+		} catch {
+			// A closed or broken stderr must not fail a claim.
+		}
 	} else if (!notice.exitArmed) {
 		// A terminal claim whose TUI never started (a cancelled picker, an early failure).
 		notice.exitArmed = true;
 		process.once("exit", () => {
 			if (notice.delivered) return;
 			notice.delivered = true;
-			process.stderr.write(`warning: ${notice.message}\n`);
+			try {
+				process.stderr.write(`warning: ${notice.message}\n`);
+			} catch {
+				// Nothing left to report to at exit.
+			}
 		});
 	}
 }
