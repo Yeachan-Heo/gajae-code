@@ -437,6 +437,8 @@ describe("explicit resume destination authority", () => {
 			"enabled",
 			{ surface: "sdk", mode: "off" },
 			"none",
+			undefined,
+			undefined,
 		);
 		expect(open).toHaveBeenNthCalledWith(
 			2,
@@ -447,6 +449,8 @@ describe("explicit resume destination authority", () => {
 			"enabled",
 			{ surface: "sdk", mode: "off" },
 			"none",
+			undefined,
+			undefined,
 		);
 	});
 
@@ -470,6 +474,8 @@ describe("explicit resume destination authority", () => {
 			"off",
 			{ surface: "sdk", mode: "off" },
 			"none",
+			undefined,
+			undefined,
 		);
 	});
 
