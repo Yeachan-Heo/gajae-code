@@ -109,6 +109,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal session-scoped startup-profile recovery status for UI rendering, not a public SDK operation",
 	"agent_session:getActivatedModelProfile":
 		"internal model-profile activation provenance used to gate role-only materialization, not a user-facing SDK control seam",
+	"agent_session:getMaterializableModelProfile":
+		"internal model-profile materialization predicate used to gate profile role installation, not a user-facing SDK control seam",
 	"agent_session:getConfigurationPaths":
 		"internal config hot-reload path identity projection, not a user-facing SDK control seam",
 	"agent_session:validateConfiguration":
@@ -222,6 +224,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal CLI startup-readiness fence composition, not a user-facing SDK control seam",
 	"agent_session:awaitPendingContextTransformations":
 		"internal context-transformation lifecycle barrier, not a user-facing SDK control seam",
+	"agent_session:noteProviderRequestContextTransform":
+		"internal provider request context-transformation audit note, not a user-facing SDK control seam",
 	"agent_session:awaitSessionSettlement":
 		"internal agent-event settlement barrier, not a user-facing SDK control seam",
 	"agent_session:drainAsyncJobDeliveriesForAcp": "internal accessor/plumbing, not a user-facing control seam",
@@ -304,10 +308,6 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal owner-recovery staged restore builder after durable claims/fencing, never a user-facing SDK operation",
 	"agent_session:setActiveModelProfile": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:getActiveModelProfile": "internal accessor/plumbing, not a user-facing control seam",
-	"agent_session:getMaterializableModelProfile":
-		"internal profile materialization eligibility check, not an independent SDK control",
-	"agent_session:noteProviderRequestContextTransform":
-		"internal provider request transform bookkeeping for signed turn replay, not an SDK control",
 	"agent_session:getUserModelSelectionRevision":
 		"internal session-scoped model selection revision tracking behind the reviewed model.set seam, not an independent public SDK operation",
 	"agent_session:getUserCanonicalVariantSelection":
