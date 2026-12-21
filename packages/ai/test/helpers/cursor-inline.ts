@@ -37,6 +37,25 @@ export const mcpExec = create(AgentServerMessageSchema, {
 		value: create(ExecServerMessageSchema, { id: 1, message: { case: "mcpArgs", value: mcpArgs } }),
 	},
 });
+export function mcpCallFor(toolName: string, toolCallId: string) {
+	const args = create(McpArgsSchema, {
+		name: `pi-agent-${toolName}`,
+		toolName,
+		toolCallId,
+		providerIdentifier: "pi-agent",
+		args: { code: new TextEncoder().encode(JSON.stringify("time.sleep(2)")) },
+	});
+	const call = create(ToolCallSchema, {
+		tool: { case: "mcpToolCall", value: create(McpToolCallSchema, { args }) },
+	});
+	const exec = create(AgentServerMessageSchema, {
+		message: {
+			case: "execServerMessage",
+			value: create(ExecServerMessageSchema, { id: 1, message: { case: "mcpArgs", value: args } }),
+		},
+	});
+	return { call, exec };
+}
 function interaction(message: InteractionUpdate["message"]): AgentServerMessage {
 	return create(AgentServerMessageSchema, {
 		message: { case: "interactionUpdate", value: create(InteractionUpdateSchema, { message }) },
