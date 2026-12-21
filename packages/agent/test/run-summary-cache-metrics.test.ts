@@ -90,6 +90,7 @@ describe("AgentRunSummary.cache", () => {
 			warmStart: false,
 			warmStartRuns: 0,
 			runs: 0,
+			partial: false,
 		});
 	});
 
@@ -116,6 +117,7 @@ describe("AgentRunSummary.cache", () => {
 			warmStart: false,
 			warmStartRuns: 0,
 			runs: 1,
+			partial: false,
 		});
 	});
 
@@ -139,6 +141,7 @@ describe("AgentRunSummary.cache", () => {
 			warmStart: true,
 			warmStartRuns: 1,
 			runs: 1,
+			partial: false,
 		});
 		expect(attrs[PiGenAIAggregateAttr.UsageCacheHitRate]).toBeCloseTo(0.9, 6);
 		expect(attrs[PiGenAIAggregateAttr.UsageFirstStepInputTokens]).toBe(1000);
@@ -189,6 +192,7 @@ describe("AgentRunSummary.cache", () => {
 				warmStart: true,
 				warmStartRuns: 1,
 				runs: 1,
+				partial: false,
 			},
 		};
 		const legacyOnly = aggregateAgentRunSummaries([legacy, legacy]);
@@ -202,11 +206,33 @@ describe("AgentRunSummary.cache", () => {
 			firstStepCachedInputTokens: 900,
 			warmStart: true,
 			warmStartRuns: 1,
-			runs: 2,
+			runs: 1,
+			partial: true,
 		});
+
+		// Grouping must not change the result: a legacy-only rollup has no cache field
+		// and no recoverable run count, so it marks the aggregate partial either way.
+		const flat = aggregateAgentRunSummaries([legacy, legacy, warm, warm]);
+		const nested = aggregateAgentRunSummaries([legacyOnly, aggregateAgentRunSummaries([warm, warm])]);
+		const mixedNested = aggregateAgentRunSummaries([merged, aggregateAgentRunSummaries([legacy, warm])]);
+		expect(nested.cache).toEqual(flat.cache);
+		expect(mixedNested.cache).toEqual(flat.cache);
+		expect(flat.cache).toEqual({
+			hitRate: 1800 / 2200,
+			firstStepInputTokens: 2000,
+			firstStepCachedInputTokens: 1800,
+			warmStart: true,
+			warmStartRuns: 2,
+			runs: 2,
+			partial: true,
+		});
+
+		const cacheAwareOnly = aggregateAgentRunSummaries([warm, warm]);
+		expect(cacheAwareOnly.cache?.runs).toBe(2);
+		expect(cacheAwareOnly.cache?.partial).toBe(false);
 	});
 
-	it("keeps legacy-only aggregates cache-detail free without dropping chat run accounting", () => {
+	it("keeps legacy-only aggregates cache-detail free and ignores chatless legacy input", () => {
 		const legacy: AgentRunSummary = {
 			chats: { total: 3, byStopReason: { stop: 3 }, totalLatencyMs: 30 },
 			tools: {
@@ -240,5 +266,19 @@ describe("AgentRunSummary.cache", () => {
 		const merged = aggregateAgentRunSummaries([legacy, chatless]);
 		expect(merged.cache).toBeUndefined();
 		expect(merged.chats.total).toBe(3);
+
+		const cacheAware: AgentRunSummary = {
+			...legacy,
+			cache: {
+				hitRate: 0,
+				firstStepInputTokens: 100,
+				firstStepCachedInputTokens: 0,
+				warmStart: false,
+				warmStartRuns: 0,
+				runs: 1,
+				partial: false,
+			},
+		};
+		expect(aggregateAgentRunSummaries([chatless, cacheAware]).cache?.partial).toBe(false);
 	});
 });

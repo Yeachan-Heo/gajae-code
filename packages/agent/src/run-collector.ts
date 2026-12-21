@@ -68,9 +68,10 @@ export interface ToolCounters {
  * constituent runs while `hitRate` is recomputed from summed prompt tokens.
  *
  * Aggregation may include legacy summaries that predate this field (no
- * `cache` value). Those summaries contribute to `runs` when they recorded at
- * least one chat step, but contribute nothing to the cache-detail aggregates
- * (`firstStepInputTokens`, `firstStepCachedInputTokens`, `warmStartRuns`).
+ * `cache` value), or rollups of them. A rollup does not record how many runs
+ * it folded, so such inputs cannot be counted: they contribute nothing to
+ * `runs`, `warmStartRuns`, or the first-step totals, and set `partial` instead.
+ * `hitRate` is token-based and still covers every input.
  */
 export interface AgentRunCacheSummary {
 	/** Aggregate cache hit ratio: cachedInputTokens / inputTokens (since inputTokens includes cache read + write), or 0 when 0 input. */
@@ -84,10 +85,17 @@ export interface AgentRunCacheSummary {
 	/** Number of constituent runs with warmStart === true. */
 	readonly warmStartRuns: number;
 	/**
-	 * Number of constituent runs with at least one recorded chat step,
-	 * including legacy runs aggregated without cache detail.
+	 * Number of constituent runs that carry cache detail and recorded at least
+	 * one chat step. The denominator for `warmStartRuns`; the count is the same
+	 * however the summaries were grouped before aggregation.
 	 */
 	readonly runs: number;
+	/**
+	 * True when aggregation also folded in chat-bearing input without cache
+	 * detail, so `runs`, `warmStartRuns`, and the first-step totals describe
+	 * only a subset of the aggregated runs. Always false for a single run.
+	 */
+	readonly partial: boolean;
 }
 
 /**
@@ -134,8 +142,7 @@ export interface AgentRunSummary {
 	readonly stepCount: number;
 	/**
 	 * Optional prompt-cache efficiency and step-1 warm-start metrics. Absent on
-	 * legacy summaries and on aggregates whose inputs carry no cache detail
-	 * (in which case `cache.runs` is not observable).
+	 * legacy summaries and on aggregates whose inputs carry no cache detail.
 	 */
 	readonly cache?: AgentRunCacheSummary;
 }
@@ -523,6 +530,7 @@ export class AgentRunCollector {
 			warmStart,
 			warmStartRuns: warmStart ? 1 : 0,
 			runs: this.#chats.length > 0 ? 1 : 0,
+			partial: false,
 		};
 
 		return {
@@ -626,6 +634,7 @@ export function aggregateAgentRunSummaries(summaries: readonly AgentRunSummary[]
 	let firstStepCachedInputTokens = 0;
 	let warmStartRuns = 0;
 	let cacheRuns = 0;
+	let cachePartial = false;
 
 	for (const s of summaries) {
 		chatTotal += s.chats.total;
@@ -679,9 +688,10 @@ export function aggregateAgentRunSummaries(summaries: readonly AgentRunSummary[]
 			firstStepCachedInputTokens += s.cache.firstStepCachedInputTokens;
 			warmStartRuns += s.cache.warmStartRuns;
 			cacheRuns += s.cache.runs;
+			cachePartial ||= s.cache.partial;
 		} else if (s.chats.total > 0) {
-			// Legacy summary without cache detail still counts as a chat-bearing run.
-			cacheRuns += 1;
+			// One legacy run or a rollup of several: the run count is not recoverable.
+			cachePartial = true;
 		}
 	}
 
@@ -693,6 +703,7 @@ export function aggregateAgentRunSummaries(summaries: readonly AgentRunSummary[]
 				warmStart: warmStartRuns > 0,
 				warmStartRuns,
 				runs: cacheRuns,
+				partial: cachePartial,
 			}
 		: undefined;
 
@@ -772,6 +783,7 @@ const EMPTY_SUMMARY: AgentRunSummary = Object.freeze({
 		warmStart: false,
 		warmStartRuns: 0,
 		runs: 0,
+		partial: false,
 	}),
 }) as AgentRunSummary;
 
