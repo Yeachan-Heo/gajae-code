@@ -856,6 +856,8 @@ async function consumeUltragoalNudge(input: {
 	sessionId?: string | null;
 	/** The session's effective agent directory (see resolveWorkflowSetting). */
 	agentDir?: string;
+	/** The session's project-settings isolation policy (see resolveWorkflowSetting). */
+	skipProjectSettings?: boolean;
 }): Promise<{ nudged: true; message: string } | { nudged: false }> {
 	const sessionId = input.sessionId?.trim() || (await ultragoalReadPaths(input.cwd)).sessionId;
 	if (!sessionId) return { nudged: false };
@@ -876,7 +878,7 @@ async function consumeUltragoalNudge(input: {
 		excludedGoalIds: fence?.selectedGoalIds,
 	});
 	if (!target) return { nudged: false };
-	const { budget } = await resolveUltragoalNudgeBudget(input.cwd, input.agentDir);
+	const { budget } = await resolveUltragoalNudgeBudget(input.cwd, input.agentDir, input.skipProjectSettings === true);
 	const outcome = await recordUltragoalNudgeIfBudgetRemaining({
 		cwd: input.cwd,
 		sessionId,
@@ -919,6 +921,7 @@ export async function assertCanCompleteCurrentGoal(input: {
 	currentGoal?: CurrentGoalLike | null;
 	sessionId?: string | null;
 	agentDir?: string;
+	skipProjectSettings?: boolean;
 }): Promise<void> {
 	if (!input.cwd) return;
 	const diagnostic = await verifyUltragoalDurableCompletionState(input);
@@ -927,6 +930,7 @@ export async function assertCanCompleteCurrentGoal(input: {
 		cwd: input.cwd,
 		surface: "premature_complete",
 		agentDir: input.agentDir,
+		skipProjectSettings: input.skipProjectSettings,
 		currentGoal: input.currentGoal,
 		sessionId: input.sessionId,
 	});
@@ -1037,9 +1041,13 @@ export async function isUltragoalPauseBlocked(
 	};
 }
 
-export async function assertUltragoalPauseAllowed(cwd: string, agentDir?: string): Promise<void> {
+export async function assertUltragoalPauseAllowed(
+	cwd: string,
+	agentDir?: string,
+	skipProjectSettings?: boolean,
+): Promise<void> {
 	if (cwd) {
-		const nudge = await consumeUltragoalNudge({ cwd, surface: "pause", agentDir });
+		const nudge = await consumeUltragoalNudge({ cwd, surface: "pause", agentDir, skipProjectSettings });
 		if (nudge.nudged) throw new Error(nudge.message);
 	}
 	const diagnostic = await isUltragoalPauseBlocked(cwd);
@@ -1065,6 +1073,7 @@ export async function assertUltragoalDropAllowed(input: {
 	currentGoal?: CurrentGoalLike | null;
 	sessionId?: string | null;
 	agentDir?: string;
+	skipProjectSettings?: boolean;
 }): Promise<void> {
 	if (!input.cwd) return;
 	let paths: UltragoalPaths;
@@ -1117,6 +1126,7 @@ export async function assertUltragoalDropAllowed(input: {
 		cwd: input.cwd,
 		surface: "drop",
 		agentDir: input.agentDir,
+		skipProjectSettings: input.skipProjectSettings,
 		currentGoal: input.currentGoal,
 		sessionId,
 	});

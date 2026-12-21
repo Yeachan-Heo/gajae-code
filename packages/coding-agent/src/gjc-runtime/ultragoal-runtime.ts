@@ -473,6 +473,7 @@ function parseNudgeBudgetValue(value: unknown): number | null {
 export async function resolveUltragoalNudgeBudget(
 	cwd: string,
 	agentDir?: string,
+	skipProjectSettings = false,
 ): Promise<{ budget: number; source: string }> {
 	const resolution = await resolveWorkflowSetting(cwd, "gjc.ultragoal.nudgeBudget", {
 		defaultValue: DEFAULT_ULTRAGOAL_NUDGE_BUDGET,
@@ -486,6 +487,7 @@ export async function resolveUltragoalNudgeBudget(
 		// `createAgentSession({ agentDir })` resolves against that directory
 		// instead of the process-global default.
 		agentDir: agentDir ?? (isSettingsInitialized() ? Settings.instance.getAgentDir() : undefined),
+		skipProjectSettings,
 	});
 	return { budget: resolution.value, source: resolution.source };
 }
