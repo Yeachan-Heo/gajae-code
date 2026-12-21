@@ -3,7 +3,16 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import { Agent } from "@gajae-code/agent-core";
+import { getBundledModel } from "@gajae-code/ai/models";
+import { AsyncJobManager } from "@gajae-code/coding-agent/async/job-manager";
+import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { modeStatePath } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
+import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
+import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
+import { SKILL_PROMPT_MESSAGE_TYPE } from "@gajae-code/coding-agent/session/messages";
+import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -440,6 +449,85 @@ test("project-isolated clone and snapshot reject target cwds whose project setti
 		/skipProjectSettings cannot use the project settings directory/,
 	);
 	expect(await listFiles(conflictCwd)).toEqual(before);
+});
+
+test("project-isolated deep-interview activation skips project settings and uses the agent profile", async () => {
+	const f = await fixture();
+	const projectDir = path.join(f.cwd, ".gjc");
+	const projectConfig = path.join(projectDir, "config.yml");
+	const projectLegacy = path.join(projectDir, "settings.json");
+	const migratedMarker = path.join(projectDir, "state", "settings.json.migrated-keys");
+	const agentConfig = path.join(f.agentDir, "config.yml");
+	await fs.mkdir(path.dirname(migratedMarker), { recursive: true });
+	await Bun.write(agentConfig, "gjc:\n  deepInterview:\n    ambiguityThreshold: 0.3\n");
+	await Bun.write(projectConfig, "theme:\n  dark: red-claw\n");
+	await Bun.write(projectLegacy, JSON.stringify({ "gjc.deepInterview.ambiguityThreshold": 0.7 }));
+	await Bun.write(migratedMarker, JSON.stringify(["gjc.ralplan.maxIterations"]));
+
+	const settings = await Settings.loadForScope({ cwd: f.cwd, agentDir: f.agentDir, skipProjectSettings: true });
+	cleanups.push(() => settings.close());
+	const authStorage = await AuthStorage.create(path.join(f.root, "auth.db"));
+	cleanups.push(() => authStorage.close());
+	authStorage.setRuntimeApiKey("anthropic", "anthropic-test-key");
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Expected built-in anthropic model to exist");
+	const sessionManager = SessionManager.inMemory(f.cwd);
+	const session = new AgentSession({
+		ownedAsyncJobManager: new AsyncJobManager({ onJobComplete: () => {} }),
+		agent: new Agent({
+			getApiKey: provider => `${provider}-test-key`,
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+		}),
+		sessionManager,
+		settings,
+		modelRegistry: new ModelRegistry(authStorage),
+	});
+	cleanups.push(() => session.dispose());
+
+	const projectSettingsPaths = new Set([projectConfig, projectLegacy, migratedMarker]);
+	const touched: string[] = [];
+	const record = (value: unknown) => {
+		if (typeof value !== "string" && !(value instanceof URL)) return;
+		const resolved = path.resolve(value instanceof URL ? value.pathname : value);
+		if (projectSettingsPaths.has(resolved)) touched.push(resolved);
+	};
+	const originalBunFile = Bun.file.bind(Bun) as (...args: unknown[]) => Bun.BunFile;
+	vi.spyOn(Bun, "file").mockImplementation(((...args: unknown[]) => {
+		record(args[0]);
+		return originalBunFile(...args);
+	}) as typeof Bun.file);
+	const originalStat = fs.stat;
+	vi.spyOn(fs, "stat").mockImplementation(((...args: Parameters<typeof originalStat>) => {
+		record(args[0]);
+		return originalStat.apply(fs, args);
+	}) as typeof fs.stat);
+
+	session.agent.emitExternalEvent({
+		type: "message_start",
+		message: {
+			role: "custom",
+			customType: SKILL_PROMPT_MESSAGE_TYPE,
+			content: "Run the deep-interview workflow.",
+			display: false,
+			timestamp: Date.now(),
+			details: { name: "deep-interview" },
+			attribution: "agent",
+		},
+	});
+	await session.waitForIdle();
+	const statePath = modeStatePath(f.cwd, sessionManager.getSessionId(), "deep-interview");
+	const deadline = performance.now() + 5_000;
+	while (!(await Bun.file(statePath).exists())) {
+		if (performance.now() >= deadline) throw new Error("Missing deep-interview activation state");
+		await Bun.sleep(10);
+	}
+	const state = JSON.parse(await fs.readFile(statePath, "utf8")) as {
+		threshold?: number;
+		threshold_source?: string;
+	};
+	expect(state.threshold).toBe(0.3);
+	expect(state.threshold_source?.endsWith(path.join("agent", "config.yml"))).toBe(true);
+	expect(touched).toEqual([]);
 });
 
 test("normal settings scope preserves same-path agent and project settings directory behavior", async () => {

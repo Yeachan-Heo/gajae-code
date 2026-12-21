@@ -20616,6 +20616,7 @@ export class AgentSession {
 				sessionId,
 				args: skillPromptArgs(details),
 				agentDir: this.getSessionAgentDir(),
+				skipProjectSettings: this.settings.skipsProjectSettings,
 			});
 			confirmedInterview =
 				skill === "deep-interview" &&
@@ -20704,6 +20705,7 @@ export class AgentSession {
 				activeSubskills: activations.length ? activations.map(toActiveSubskillEntry) : undefined,
 				args: skillPromptArgs(details),
 				agentDir: this.getSessionAgentDir(),
+				skipProjectSettings: this.settings.skipsProjectSettings,
 			});
 		} catch {
 			return undefined;
