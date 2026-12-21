@@ -189,7 +189,7 @@ describe("login preset recommendation", () => {
 		expect(session.setModelTemporaryCalls).toEqual([]);
 		expect(session.commitCalls.map(call => call.model)).toEqual([codexModel]);
 		expect(session.commitCalls.map(call => call.committedThinkingLevel)).toEqual([ThinkingLevel.Medium]);
-		expect(session.setActiveModelProfile).toHaveBeenCalledWith("codex-medium", true);
+		expect(session.setActiveModelProfile).toHaveBeenCalledWith("codex-medium", true, false);
 		expect(settings.get("modelProfile.default")).toBeUndefined();
 		expect(setCalls).not.toContainEqual({ path: "modelProfile.default", value: "codex-medium" });
 	});
@@ -236,7 +236,7 @@ describe("login preset recommendation", () => {
 		expect(session.setModelTemporaryCalls).toEqual([]);
 		expect(session.commitCalls.map(call => call.model)).toEqual([minimaxModel]);
 		expect(session.commitCalls.map(call => call.committedThinkingLevel)).toEqual([ThinkingLevel.Medium]);
-		expect(session.setActiveModelProfile).toHaveBeenCalledWith("minimax-medium", true);
+		expect(session.setActiveModelProfile).toHaveBeenCalledWith("minimax-medium", true, false);
 	});
 
 	test("provider with no recommendation mapping does nothing", async () => {

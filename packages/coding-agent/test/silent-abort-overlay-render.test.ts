@@ -90,6 +90,7 @@ describe("Observer overlay silent-abort regression", () => {
 				label: "Test Subagent",
 				status: "active",
 				sessionFile,
+				order: 1,
 				lastUpdate: Date.now(),
 			},
 		]);
@@ -150,6 +151,7 @@ describe("Observer overlay silent-abort regression", () => {
 				label: "Test Subagent",
 				status: "failed",
 				sessionFile,
+				order: 1,
 				lastUpdate: Date.now(),
 			},
 		]);
