@@ -616,6 +616,7 @@ import {
 	type FallbackChainRuntimeState,
 	sanitizeCompactionCandidateFailureMessage,
 } from "./fallback-chain-controller";
+import { ManagedCommittedMutationError } from "./internal/managed-session-storage";
 import { PromptPreflightCancelledError } from "./internal/prompt-ingress-refusal";
 
 export { ContextClearDeliveryError } from "./context-clear";
@@ -29151,24 +29152,55 @@ export class AgentSession {
 		const ownsScope = scope !== undefined && !suppliedScope;
 		const preservesGlobalProfileDefault =
 			preserveGlobalProfile && options?.persistAsSessionDefault === true && options.cause !== "profile-activation";
+		const preservedThinkingLevel = preservesGlobalProfileDefault
+			? resolveThinkingLevelForModel(model, thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel)
+			: undefined;
 		try {
 			if (preservesGlobalProfileDefault) {
-				// Publish the preservation marker and its resume-default mirror as one
-				// atomic batch before changing the live model, so a near-limit or append
-				// refusal leaves both live and persisted state on the previous selection.
-				const effectiveLevel = thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel;
-				this.sessionManager.appendConfiguredModelChainWithModelChange(
-					{
-						role: "default",
-						entries: [formatModelSelectorValue(`${model.provider}/${model.id}`, effectiveLevel)],
-						origin: "model_selection",
-						identity: SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY,
-						explicitHead: true,
-						cleared: false,
-					},
+				// Stage the preservation marker, its model receipt, and any thinking
+				// change as one verified atomic publication before changing the live
+				// model, so a refused or uncertain write leaves live and resume state
+				// on the previous selection.
+				const stage = await this.sessionManager.stageDefaultModelSelection(
 					`${model.provider}/${model.id}`,
-					"default",
+					preservedThinkingLevel,
+					{
+						appendThinkingLevel: preservedThinkingLevel !== this.thinkingLevel,
+						appendTemporaryModelChange: false,
+						configuredDefaultChain: [
+							formatModelSelectorValue(`${model.provider}/${model.id}`, preservedThinkingLevel),
+						],
+						configuredDefaultChainIdentity: SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY,
+					},
 				);
+				let promotion: DefaultModelSelectionPromotion;
+				try {
+					promotion = this.sessionManager.promoteDefaultModelSelection(stage);
+				} catch (error) {
+					await this.sessionManager.discardDefaultModelSelectionStage(stage).catch(() => {});
+					throw error;
+				}
+				if (promotion.kind !== "promoted") {
+					await this.sessionManager.discardDefaultModelSelectionStage(stage).catch(() => {});
+					if (promotion.kind === "unknown" && promotion.error instanceof ManagedCommittedMutationError) {
+						throw new DefaultModelSelectionRecoveryError(
+							"Managed default model selection outcome could not be determined.",
+							{
+								message: "Managed default model selection outcome could not be determined.",
+								rollback: {
+									disposition: "unknown",
+									failures: [
+										{
+											stage: "session",
+											message: "Session replacement outcome could not be determined.",
+										},
+									],
+								},
+							},
+						);
+					}
+					throw promotion.error ?? new Error("Preserved model selection was superseded before session promotion");
+				}
 				this.#defaultFallbackController = undefined;
 				this.#defaultFallbackExhaustedLastTurn = false;
 			}
@@ -29204,7 +29236,12 @@ export class AgentSession {
 
 			// Apply explicit thinking level if given; otherwise prefer the model's
 			// configured defaultLevel; otherwise re-clamp the current level.
-			this.setThinkingLevel(thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel);
+			if (preservesGlobalProfileDefault) {
+				// The staged publication already recorded the thinking change.
+				this.#applyThinkingLevel(preservedThinkingLevel, false, false, undefined, false);
+			} else {
+				this.setThinkingLevel(thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel);
+			}
 			if (options?.persistAsSessionDefault === true && options.cause !== "profile-activation") {
 				if (preserveGlobalProfile) {
 					// Shared Settings and registry bindings keep their profile and roles; only
@@ -30082,6 +30119,7 @@ export class AgentSession {
 		persist: boolean,
 		operatorIntent: boolean,
 		onApplied?: (mutationRevision: number) => void,
+		recordSessionChange = true,
 	): void {
 		this.#assertRecoveryPublicationSafe();
 		this.#btwPrefixLedger.clear();
@@ -30104,7 +30142,7 @@ export class AgentSession {
 		}
 
 		if (isChanging) {
-			this.sessionManager.appendThinkingLevelChange(effectiveLevel, operatorIntent);
+			if (recordSessionChange) this.sessionManager.appendThinkingLevelChange(effectiveLevel, operatorIntent);
 			this.#emit({ type: "thinking_level_changed", thinkingLevel: effectiveLevel });
 		}
 	}
