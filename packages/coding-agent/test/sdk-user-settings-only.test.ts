@@ -8,7 +8,10 @@ import { getBundledModel } from "@gajae-code/ai/models";
 import { AsyncJobManager } from "@gajae-code/coding-agent/async/job-manager";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
-import { resolveConfiguredAmbiguityThreshold } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-threshold";
+import {
+	DEFAULT_DEEP_INTERVIEW_AMBIGUITY_THRESHOLD,
+	resolveConfiguredAmbiguityThreshold,
+} from "@gajae-code/coding-agent/gjc-runtime/deep-interview-threshold";
 import { modeStatePath } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
@@ -106,6 +109,7 @@ const syncMethods = [
 ];
 const { Settings } = await import(spec.settingsUrl);
 const { getAgentDir, getConfigRootDir, getTrustedHomeDir } = await import(spec.dirsUrl);
+const { resolveSkillActivationAmbiguityThreshold } = await import(spec.thresholdUrl);
 const identity = {
 	home: getTrustedHomeDir(),
 	configRoot: getConfigRootDir(),
@@ -145,8 +149,23 @@ const settings = await Settings.loadForScope({
 });
 const skipsProjectSettings = settings.skipsProjectSettings;
 const temperature = settings.get("temperature");
+const threshold = await resolveSkillActivationAmbiguityThreshold(spec.cwd, {
+	agentDir: getAgentDir(),
+	skipProjectSettings: spec.skipProjectSettings === true,
+});
 await settings.close();
-process.stdout.write("\n__GJC_SETTINGS_CHILD__" + JSON.stringify({ ...identity, skipsProjectSettings, temperature, ...reads }) + "\n");
+process.stdout.write(
+	"\n__GJC_SETTINGS_CHILD__" +
+		JSON.stringify({
+			...identity,
+			skipsProjectSettings,
+			temperature,
+			threshold: threshold.threshold,
+			thresholdSource: threshold.source,
+			...reads,
+		}) +
+		"\n",
+);
 `;
 
 async function runIsolatedGlobalSettingsChild(options: {
@@ -168,6 +187,9 @@ async function runIsolatedGlobalSettingsChild(options: {
 	]);
 	const settingsUrl = pathToFileURL(path.resolve(import.meta.dir, "../src/config/settings.ts")).href;
 	const dirsUrl = pathToFileURL(path.resolve(import.meta.dir, "../../utils/src/dirs.ts")).href;
+	const thresholdUrl = pathToFileURL(
+		path.resolve(import.meta.dir, "../src/gjc-runtime/deep-interview-threshold.ts"),
+	).href;
 	const child = Bun.spawn(
 		[
 			process.execPath,
@@ -180,6 +202,7 @@ async function runIsolatedGlobalSettingsChild(options: {
 				skipProjectSettings: options.skipProjectSettings,
 				settingsUrl,
 				dirsUrl,
+				thresholdUrl,
 			}),
 		],
 		{
@@ -216,6 +239,8 @@ async function runIsolatedGlobalSettingsChild(options: {
 		agentDir: string;
 		skipsProjectSettings: boolean;
 		temperature: unknown;
+		threshold: number;
+		thresholdSource: string;
 		homeReads: string[];
 		projectReads: string[];
 	};
@@ -381,6 +406,43 @@ test("project-isolated settings preserve a config-root source colliding with the
 	expect(await fs.readFile(fallbackMarker, "utf8")).toBe(fallbackContent);
 });
 
+test("project-isolated workflow threshold ignores a config-root legacy alias of the project source", async () => {
+	const f = await fixture();
+	const home = path.join(f.root, "home");
+	const configRoot = path.join(home, ".gjc");
+	const projectDir = path.join(f.cwd, ".gjc");
+	const projectLegacy = path.join(projectDir, "settings.json");
+	const configLegacy = path.join(configRoot, "settings.json");
+	const legacyContent = `${JSON.stringify({ "gjc.deepInterview.ambiguityThreshold": 0.7 })}\n`;
+	await fs.mkdir(projectDir, { recursive: true });
+	await fs.mkdir(configRoot, { recursive: true });
+	await Bun.write(path.join(f.agentDir, "config.yml"), "startup:\n  networkPrewarm: false\n");
+	await Bun.write(projectLegacy, legacyContent);
+	await fs.link(projectLegacy, configLegacy);
+	const beforeHome = await listFiles(home);
+	const beforeProject = await listFiles(f.cwd);
+
+	const result = await runIsolatedGlobalSettingsChild({
+		fixtureRoot: f.root,
+		home,
+		projectRoot: f.cwd,
+		cwd: f.cwd,
+		agentDir: f.agentDir,
+		skipProjectSettings: true,
+	});
+	expect(result.configRoot).toBe(configRoot);
+	expect(result.agentDir).toBe(f.agentDir);
+	expect(result.skipsProjectSettings).toBe(true);
+	expect(result.threshold).toBe(DEFAULT_DEEP_INTERVIEW_AMBIGUITY_THRESHOLD);
+	expect(result.thresholdSource).toBe("default");
+	expect(result.homeReads).toEqual([]);
+	expect(result.projectReads).toEqual([]);
+	expect(await listFiles(home)).toEqual(beforeHome);
+	expect(await listFiles(f.cwd)).toEqual(beforeProject);
+	expect(await fs.readFile(projectLegacy, "utf8")).toBe(legacyContent);
+	expect(await fs.readFile(configLegacy, "utf8")).toBe(legacyContent);
+});
+
 test("project-isolated settings accept the default global agent directory under the home config root", async () => {
 	const f = await fixture({ projectFiles: true });
 	const home = path.join(f.root, "home");
@@ -460,7 +522,7 @@ test("a supplied activation profile cannot reintroduce the current project's YAM
 	expect((await resolveConfiguredAmbiguityThreshold(f.cwd, profile))?.threshold).toBe(0.7);
 });
 
-test("project-isolated deep-interview activation skips project settings and uses the agent profile", async () => {
+async function runDeepInterviewActivation(options: { explicitProjectAgentDir?: boolean } = {}) {
 	const f = await fixture();
 	const projectDir = path.join(f.cwd, ".gjc");
 	const projectConfig = path.join(projectDir, "config.yml");
@@ -490,6 +552,7 @@ test("project-isolated deep-interview activation skips project settings and uses
 		sessionManager,
 		settings,
 		modelRegistry: new ModelRegistry(authStorage),
+		...(options.explicitProjectAgentDir ? { agentDir: projectDir } : {}),
 	});
 	cleanups.push(() => session.dispose());
 
@@ -534,8 +597,20 @@ test("project-isolated deep-interview activation skips project settings and uses
 		threshold?: number;
 		threshold_source?: string;
 	};
+	return { state, touched };
+}
+
+test("project-isolated deep-interview activation skips project settings and uses the agent profile", async () => {
+	const { state, touched } = await runDeepInterviewActivation();
 	expect(state.threshold).toBe(0.3);
 	expect(state.threshold_source?.endsWith(path.join("agent", "config.yml"))).toBe(true);
+	expect(touched).toEqual([]);
+});
+
+test("project-isolated deep-interview activation ignores project YAML when the explicit agent dir collides with it", async () => {
+	const { state, touched } = await runDeepInterviewActivation({ explicitProjectAgentDir: true });
+	expect(state.threshold).toBe(DEFAULT_DEEP_INTERVIEW_AMBIGUITY_THRESHOLD);
+	expect(state.threshold_source).toBe("default");
 	expect(touched).toEqual([]);
 });
 
