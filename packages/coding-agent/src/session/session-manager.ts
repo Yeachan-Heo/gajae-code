@@ -18839,6 +18839,7 @@ export class SessionManager {
 		options?: DefaultModelSelectionEntriesOptions,
 	): Promise<DefaultModelSelectionStage> {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
+		this.#assertColdRecoveryHydrationAllowed();
 		const sessionFile = this.#sessionFile;
 		const persistsToExistingFile = this.persist && sessionFile !== undefined && this.#storage.existsSync(sessionFile);
 		const managedAppendExpectation =
@@ -18970,6 +18971,7 @@ export class SessionManager {
 	}
 
 	promoteDefaultModelSelection(stage: DefaultModelSelectionStage): DefaultModelSelectionPromotion {
+		this.#assertColdRecoveryHydrationAllowed();
 		if (
 			stage.entryRevision !== this.#entryRevision ||
 			stage.leafRevision !== this.#leafRevision ||
@@ -19010,6 +19012,12 @@ export class SessionManager {
 			if (!this.#sessionFile) {
 				transition.dispose();
 				return { kind: "unknown", error: new Error("Missing staged session replacement") };
+			}
+			try {
+				this.#assertColdRecoveryHydrationAllowed();
+			} catch (error) {
+				transition.dispose();
+				throw error;
 			}
 			if (this.destination.kind === "managed") {
 				let attemptedBytes: Buffer | undefined;
@@ -19293,14 +19301,17 @@ export class SessionManager {
 		}
 		if (!currentIdentity.sha256) return false;
 		if (
-			postWriteIdentity &&
-			(currentIdentity.dev !== postWriteIdentity.dev ||
-				currentIdentity.ino !== postWriteIdentity.ino ||
-				currentIdentity.nlink !== postWriteIdentity.nlink ||
-				currentIdentity.size !== postWriteIdentity.size ||
-				currentIdentity.mtimeNs !== postWriteIdentity.mtimeNs ||
-				currentIdentity.ctimeNs !== postWriteIdentity.ctimeNs ||
-				(postWriteIdentity.sha256 !== undefined && currentIdentity.sha256 !== postWriteIdentity.sha256))
+			postWriteIdentity
+				? currentIdentity.dev !== postWriteIdentity.dev ||
+					currentIdentity.ino !== postWriteIdentity.ino ||
+					currentIdentity.nlink !== postWriteIdentity.nlink ||
+					currentIdentity.size !== postWriteIdentity.size ||
+					currentIdentity.mtimeNs !== postWriteIdentity.mtimeNs ||
+					currentIdentity.ctimeNs !== postWriteIdentity.ctimeNs ||
+					(postWriteIdentity.sha256 !== undefined && currentIdentity.sha256 !== postWriteIdentity.sha256)
+				: currentIdentity.dev.toString() !== expectation.dev ||
+					currentIdentity.ino.toString() !== expectation.ino ||
+					currentIdentity.nlink.toString() !== expectation.nlink
 		)
 			return false;
 		if (currentIdentity.size < prefixSize) return false;

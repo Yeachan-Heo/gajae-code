@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { Agent, type StreamFn } from "@gajae-code/agent-core";
 import { type AssistantMessage, bindCredentialToOrigin, Effort, type Model } from "@gajae-code/ai";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import { getSidecarCacheRootDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { AsyncJobManager } from "../src/async";
 import * as atomicYamlPatch from "../src/config/atomic-yaml-patch";
@@ -275,6 +276,52 @@ function managedIdentityFromStore(store: ManagedSessionDescendantStore, relative
 		ctimeNs: BigInt(bounded.ctimeNs),
 		sha256: bounded.sha256,
 	};
+}
+
+function snapshotManagedSidecarFiles(f: Fixture): Map<string, string> {
+	const destination = f.sessionDestination;
+	if (destination?.kind !== "managed") throw new Error("Expected a managed destination");
+	const root = getSidecarCacheRootDir(destination.securityContext.profileAgentDir);
+	const snapshot = new Map<string, string>();
+	const visit = (directory: string): void => {
+		if (!fsSync.existsSync(directory)) return;
+		for (const entry of fsSync.readdirSync(directory, { withFileTypes: true })) {
+			const candidate = path.join(directory, entry.name);
+			if (entry.isDirectory()) visit(candidate);
+			else if (entry.isFile()) {
+				snapshot.set(path.relative(root, candidate), fsSync.readFileSync(candidate).toString("base64"));
+			}
+		}
+	};
+	visit(root);
+	return snapshot;
+}
+
+async function assertColdManagedReselectionRejected(
+	f: Fixture,
+	sessionFile: string,
+	expectedTranscript: string,
+): Promise<void> {
+	const sidecarsBefore = snapshotManagedSidecarFiles(f);
+	const inoBefore = fsSync.statSync(sessionFile).ino;
+	await expect(
+		f.controls.selectModel({
+			provider: "fixture",
+			modelId: "nested/second",
+			scope: "session",
+			preserveGlobalProfile: true,
+		}),
+	).rejects.toMatchObject({ code: "preference_failed" });
+	expect(await Bun.file(sessionFile).text()).toBe(expectedTranscript);
+	expect(fsSync.statSync(sessionFile).ino).toBe(inoBefore);
+	expect(snapshotManagedSidecarFiles(f)).toEqual(sidecarsBefore);
+	expect(f.session.model).toBe(first);
+	expect(f.session.getSessionDefaultModelSelector() ?? "").not.toContain("fixture/nested/second");
+	expect(
+		f.session.sessionManager
+			.getBranch()
+			.some(entry => entry.type === "model_change" && entry.model === "fixture/nested/second"),
+	).toBe(false);
 }
 
 /** Append a compaction boundary and retire the managed prefix so selections use the cold path. */
@@ -2016,7 +2063,8 @@ describe("SDK preference controls", () => {
 				let markerCut = bytes.byteLength - 1;
 				while (markerCut > 0 && bytes[markerCut - 1] !== 0x0a) markerCut--;
 				const written = write === "partial" && markerCut > 0 ? bytes.subarray(0, markerCut) : bytes;
-				originalAppend.call(this, relativePath, written, expected);
+				if (withIdentity) originalAppend.call(this, relativePath, written, expected);
+				else fsSync.appendFileSync(sessionFile, written);
 				throw new ManagedCommittedMutationError(
 					"append",
 					withIdentity
@@ -2252,9 +2300,9 @@ describe("SDK preference controls", () => {
 			) {
 				if (failed) return originalAppend.apply(this, args);
 				failed = true;
-				const [relativePath, bytes, expected] = args;
+				const [, bytes] = args;
 				selectionText = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
-				originalAppend.call(this, relativePath, bytes, expected);
+				fsSync.appendFileSync(sessionFile, bytes);
 				const lastEntry = JSON.parse(selectionText.trimEnd().split("\n").at(-1)!) as { id: string };
 				peerLine = `${JSON.stringify({
 					type: "message",
@@ -2296,6 +2344,7 @@ describe("SDK preference controls", () => {
 		const afterFailure = await Bun.file(sessionFile).text();
 		expect(afterFailure).toBe(`${beforeTranscript}${selectionText}${peerLine}`);
 		expect(afterFailure).toContain("peer message after uncertain");
+		await assertColdManagedReselectionRejected(f, sessionFile, afterFailure);
 		expect(f.session.sessionManager.getLatchedPersistenceFailure()?.message).toContain(
 			"session_transcript_repair_unavailable:identity_unavailable",
 		);
@@ -2379,6 +2428,7 @@ describe("SDK preference controls", () => {
 		});
 		const afterFailure = await Bun.file(sessionFile).text();
 		expect(afterFailure).toBe(`${beforeTranscript}${selectionText}`);
+		await assertColdManagedReselectionRejected(f, sessionFile, afterFailure);
 		expect(f.session.model).toBe(first);
 		expect(f.session.getSessionDefaultModelSelector()).not.toBe("fixture/nested/second");
 		expect(
@@ -2397,6 +2447,197 @@ describe("SDK preference controls", () => {
 			f.session.sessionManager.appendMessage({ role: "user", content: "after failed recovery", timestamp: 5 }),
 		).toThrow("session_transcript_repair_unavailable:identity_unavailable");
 		expect(await Bun.file(sessionFile).text()).toBe(afterFailure);
+		expect(f.session.sessionManager.getSessionMemoryStats()).toMatchObject({
+			sidecarEnabled: true,
+			coldRetirementActive: true,
+		});
+		const { session, manager, settings } = await reopenSession(f, sessionFile);
+		try {
+			expect(session.model).toBe(second);
+			expect(session.getSessionDefaultModelSelector()).toBe("fixture/nested/second");
+		} finally {
+			await session.dispose();
+			await manager.close();
+			await settings.close();
+		}
+		await f.session.sessionManager.recoverPersistenceFailure();
+	});
+
+	it.each([
+		["with post-write identity", true],
+		["without post-write identity", false],
+	] as const)("preserves a shorter different suffix after a cold managed uncertain append %s", async (_label, withIdentity) => {
+		if (process.platform === "win32") return;
+		const f = await fixture(true, true, undefined, undefined, true);
+		await f.controls.writeModelDefaults({
+			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
+		});
+		await activateManagedCold(f);
+		const sessionFile = f.session.sessionFile;
+		if (!sessionFile) throw new Error("Expected durable session file");
+		const beforeTranscript = await Bun.file(sessionFile).text();
+		const lastLine = beforeTranscript.trimEnd().split("\n").at(-1);
+		if (!lastLine) throw new Error("Expected transcript entries");
+		const parentId = (JSON.parse(lastLine) as { id?: unknown }).id;
+		if (typeof parentId !== "string") throw new Error("Expected leaf entry id");
+		const shortLine = `${JSON.stringify({
+			type: "message",
+			id: "short-peer-message",
+			parentId,
+			timestamp: new Date().toISOString(),
+			message: { role: "user", content: "short peer", timestamp: 4 },
+		})}\n`;
+		const originalAppend = ManagedSessionDescendantStore.prototype.appendExpectedSync;
+		let failed = false;
+		let selectionText = "";
+		const appendSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedSync")
+			.mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args: Parameters<typeof originalAppend>
+			) {
+				if (failed) return originalAppend.apply(this, args);
+				failed = true;
+				const [relativePath, bytes] = args;
+				selectionText = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
+				fsSync.appendFileSync(sessionFile, Buffer.from(shortLine, "utf8"));
+				throw new ManagedCommittedMutationError(
+					"append",
+					withIdentity
+						? new ManagedAppendNoSpaceError(managedIdentityFromStore(this, relativePath))
+						: new ManagedAppendRepairUnavailableError(),
+				);
+			});
+		let result: Awaited<ReturnType<SdkPreferenceControls["selectModel"]>>;
+		try {
+			result = await f.controls.selectModel({
+				provider: "fixture",
+				modelId: "nested/second",
+				scope: "session",
+				preserveGlobalProfile: true,
+			});
+		} finally {
+			appendSpy.mockRestore();
+		}
+		expect(failed).toBe(true);
+		expect(Buffer.byteLength(shortLine)).toBeLessThan(Buffer.byteLength(selectionText));
+		expect(result).toMatchObject({
+			provider: "fixture",
+			modelId: "nested/second",
+			scope: "session",
+			durability: "unknown",
+			applied: false,
+			application: "recovery-required",
+		});
+		const afterFailure = await Bun.file(sessionFile).text();
+		expect(afterFailure).toBe(`${beforeTranscript}${shortLine}`);
+		expect(afterFailure).not.toContain("fixture/nested/second");
+		expect(f.session.model).toBe(first);
+		expect(f.session.getSessionDefaultModelSelector()).not.toBe("fixture/nested/second");
+		expect(
+			f.session.sessionManager
+				.getBranch()
+				.some(entry => entry.type === "model_change" && entry.model === "fixture/nested/second"),
+		).toBe(false);
+		expect(f.session.sessionManager.getLatchedPersistenceFailure()?.message).toContain(
+			"session_transcript_repair_unavailable:identity_unavailable",
+		);
+		await expect(f.session.sessionManager.flush()).rejects.toThrow(
+			"session_transcript_repair_unavailable:identity_unavailable",
+		);
+		expect(await Bun.file(sessionFile).text()).toBe(afterFailure);
+		expect(() =>
+			f.session.sessionManager.appendMessage({ role: "user", content: "after short suffix", timestamp: 5 }),
+		).toThrow("session_transcript_repair_unavailable:identity_unavailable");
+		expect(await Bun.file(sessionFile).text()).toBe(afterFailure);
+		expect(f.session.sessionManager.getSessionMemoryStats()).toMatchObject({
+			sidecarEnabled: true,
+			coldRetirementActive: true,
+		});
+		const { session, manager, settings } = await reopenSession(f, sessionFile);
+		try {
+			expect(session.model).toBe(first);
+			expect(session.getSessionDefaultModelSelector() ?? "").not.toContain("fixture/nested/second");
+			expect(JSON.stringify(session.sessionManager.getEntries())).toContain("short peer");
+		} finally {
+			await session.dispose();
+			await manager.close();
+			await settings.close();
+		}
+		await f.session.sessionManager.recoverPersistenceFailure();
+	});
+
+	it("preserves a same-byte replacement in another inode after a receipt-less cold managed uncertain append", async () => {
+		if (process.platform === "win32") return;
+		const f = await fixture(true, true, undefined, undefined, true);
+		await f.controls.writeModelDefaults({
+			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
+		});
+		await activateManagedCold(f);
+		const sessionFile = f.session.sessionFile;
+		if (!sessionFile) throw new Error("Expected durable session file");
+		const beforeTranscript = await Bun.file(sessionFile).text();
+		const beforeIno = fsSync.statSync(sessionFile).ino;
+		const originalAppend = ManagedSessionDescendantStore.prototype.appendExpectedSync;
+		let failed = false;
+		let selectionText = "";
+		let replacedIno = beforeIno;
+		const appendSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedSync")
+			.mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args: Parameters<typeof originalAppend>
+			) {
+				if (failed) return originalAppend.apply(this, args);
+				failed = true;
+				const [, bytes] = args;
+				selectionText = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
+				fsSync.appendFileSync(sessionFile, bytes);
+				const replacedPath = `${sessionFile}.peer-replaced`;
+				fsSync.writeFileSync(replacedPath, fsSync.readFileSync(sessionFile));
+				fsSync.renameSync(replacedPath, sessionFile);
+				replacedIno = fsSync.statSync(sessionFile).ino;
+				throw new ManagedCommittedMutationError("append", new ManagedAppendRepairUnavailableError());
+			});
+		let result: Awaited<ReturnType<SdkPreferenceControls["selectModel"]>>;
+		try {
+			result = await f.controls.selectModel({
+				provider: "fixture",
+				modelId: "nested/second",
+				scope: "session",
+				preserveGlobalProfile: true,
+			});
+		} finally {
+			appendSpy.mockRestore();
+		}
+		expect(failed).toBe(true);
+		expect(replacedIno).not.toBe(beforeIno);
+		expect(result).toMatchObject({
+			provider: "fixture",
+			modelId: "nested/second",
+			scope: "session",
+			durability: "unknown",
+			applied: false,
+			application: "recovery-required",
+		});
+		const afterFailure = await Bun.file(sessionFile).text();
+		expect(afterFailure).toBe(`${beforeTranscript}${selectionText}`);
+		expect(fsSync.statSync(sessionFile).ino).toBe(replacedIno);
+		expect(f.session.model).toBe(first);
+		expect(f.session.getSessionDefaultModelSelector()).not.toBe("fixture/nested/second");
+		expect(f.session.sessionManager.getLatchedPersistenceFailure()?.message).toContain(
+			"session_transcript_repair_unavailable:identity_unavailable",
+		);
+		await expect(f.session.sessionManager.flush()).rejects.toThrow(
+			"session_transcript_repair_unavailable:identity_unavailable",
+		);
+		expect(await Bun.file(sessionFile).text()).toBe(afterFailure);
+		expect(fsSync.statSync(sessionFile).ino).toBe(replacedIno);
+		expect(() =>
+			f.session.sessionManager.appendMessage({ role: "user", content: "after replaced inode", timestamp: 5 }),
+		).toThrow("session_transcript_repair_unavailable:identity_unavailable");
+		expect(await Bun.file(sessionFile).text()).toBe(afterFailure);
+		expect(fsSync.statSync(sessionFile).ino).toBe(replacedIno);
 		expect(f.session.sessionManager.getSessionMemoryStats()).toMatchObject({
 			sidecarEnabled: true,
 			coldRetirementActive: true,
