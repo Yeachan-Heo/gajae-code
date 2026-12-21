@@ -5153,6 +5153,283 @@ describe("FileSessionStorage.deleteSessionVerified artifact-first", () => {
 		expect(result.retainedSuccessorPath).toBe(successorPath);
 		expect(fs.existsSync(transcriptPath)).toBe(true);
 	});
+
+	it("treats dangling symlink quarantine paths as present instead of absent", async () => {
+		const transcriptPath = await createTranscript("dangling-quarantine-path");
+		const plannedArtifactsPath = path.join(tempDir, ".gjc-delete-dangling-artifacts");
+		const plannedTranscriptPath = path.join(tempDir, ".gjc-delete-dangling-transcript");
+		const target: VerifiedSessionDeleteTarget = {
+			sessionsRoot: tempDir,
+			transcriptPath,
+			sessionId: "session-id",
+			cwd: tempDir,
+			transcriptIdentity: verifiedIdentity(transcriptPath),
+			plannedArtifactsPath,
+			plannedTranscriptPath,
+			expectedArtifactsIdentity: {
+				dev: 0n,
+				ino: 0n,
+				nlink: 1n,
+				size: 0,
+				mtimeNs: 0n,
+				sha256: "0".repeat(64),
+			},
+		};
+		await fsp.symlink(path.join(tempDir, "missing-artifacts"), plannedArtifactsPath);
+		const plannedErr = await storage.deleteSessionVerified(target).catch(error => error);
+		expect(plannedErr).toBeInstanceOf(SessionDeleteVerificationError);
+		expect((plannedErr as SessionDeleteVerificationError).kind).toBe("artifacts");
+		expect((plannedErr as SessionDeleteVerificationError).message).toBe(
+			"Authorized artifact removal root remains after restart",
+		);
+		expect(fs.existsSync(transcriptPath)).toBe(true);
+		await fsp.unlink(plannedArtifactsPath);
+		const removingPath = `${plannedArtifactsPath}.removing`;
+		await fsp.symlink(path.join(tempDir, "missing-removing"), removingPath);
+		const removingErr = await storage.deleteSessionVerified(target).catch(error => error);
+		expect(removingErr).toBeInstanceOf(SessionDeleteVerificationError);
+		expect((removingErr as SessionDeleteVerificationError).kind).toBe("artifacts");
+		expect((removingErr as SessionDeleteVerificationError).message).toBe(
+			"Authorized artifact removal root remains after restart",
+		);
+		expect(fs.lstatSync(removingPath).isSymbolicLink()).toBe(true);
+		expect(fs.existsSync(transcriptPath)).toBe(true);
+	});
+
+	it("allows quarantined scrubbed retained artifacts and rejects foreign retained entries", async () => {
+		const transcriptPath = await createTranscript("normalized-retained-tree");
+		const artifactsDir = transcriptPath.slice(0, -6);
+		await fsp.mkdir(artifactsDir, { recursive: true });
+		await Bun.write(path.join(artifactsDir, "artifact.txt"), "payload");
+		const stat = fs.lstatSync(artifactsDir, { bigint: true });
+		const expectedArtifactsIdentity = {
+			dev: stat.dev,
+			ino: stat.ino,
+			nlink: stat.nlink,
+			size: Number(stat.size),
+			mtimeNs: stat.mtimeNs,
+			sha256: "",
+		};
+		const expectedTree = native.snapshotDirectoryTree(artifactsDir);
+		if (!expectedTree.ok || !expectedTree.snapshot) throw new Error("Expected artifact tree snapshot");
+		const expectedFile = expectedTree.snapshot.entries.find(entry => entry.relativePath === "artifact.txt");
+		if (!expectedFile) throw new Error("Expected artifact file entry");
+		const retainedPath = path.join(tempDir, ".gjc-delete-normalized-retained");
+		await fsp.rename(artifactsDir, retainedPath);
+		const quarantineName = `.pi-tree-detached-${createHash("sha256")
+			.update(`artifact.txt\0${expectedFile.dev}\0${expectedFile.ino}`, "utf8")
+			.digest("hex")}`;
+		await fsp.rename(path.join(retainedPath, "artifact.txt"), path.join(retainedPath, quarantineName));
+		await fsp.truncate(path.join(retainedPath, quarantineName), 0);
+		const target: VerifiedSessionDeleteTarget = {
+			sessionsRoot: tempDir,
+			transcriptPath,
+			sessionId: "session-id",
+			cwd: tempDir,
+			transcriptIdentity: verifiedIdentity(transcriptPath),
+			plannedArtifactsPath: path.join(tempDir, ".gjc-delete-normalized-artifacts"),
+			plannedTranscriptPath: path.join(tempDir, ".gjc-delete-normalized-transcript"),
+			artifactsRemoved: true,
+			detachedArtifactsPath: retainedPath,
+			expectedArtifactsIdentity,
+			expectedArtifactsTree: expectedTree.snapshot,
+		};
+		expect(await storage.deleteSessionVerified(target)).toEqual({ kind: "deleted" });
+		expect(fs.existsSync(transcriptPath)).toBe(false);
+
+		const foreignTranscriptPath = await createTranscript("foreign-retained-tree");
+		const foreignArtifactsDir = foreignTranscriptPath.slice(0, -6);
+		await fsp.mkdir(foreignArtifactsDir, { recursive: true });
+		await Bun.write(path.join(foreignArtifactsDir, "artifact.txt"), "payload");
+		const foreignStat = fs.lstatSync(foreignArtifactsDir, { bigint: true });
+		const foreignTree = native.snapshotDirectoryTree(foreignArtifactsDir);
+		if (!foreignTree.ok || !foreignTree.snapshot) throw new Error("Expected artifact tree snapshot");
+		const foreignRetainedPath = path.join(tempDir, ".gjc-delete-foreign-retained");
+		await fsp.rename(foreignArtifactsDir, foreignRetainedPath);
+		await Bun.write(path.join(foreignRetainedPath, "foreign.txt"), "foreign");
+		const foreignTarget: VerifiedSessionDeleteTarget = {
+			sessionsRoot: tempDir,
+			transcriptPath: foreignTranscriptPath,
+			sessionId: "session-id",
+			cwd: tempDir,
+			transcriptIdentity: verifiedIdentity(foreignTranscriptPath),
+			plannedArtifactsPath: path.join(tempDir, ".gjc-delete-foreign-artifacts"),
+			plannedTranscriptPath: path.join(tempDir, ".gjc-delete-foreign-transcript"),
+			artifactsRemoved: true,
+			detachedArtifactsPath: foreignRetainedPath,
+			expectedArtifactsIdentity: {
+				dev: foreignStat.dev,
+				ino: foreignStat.ino,
+				nlink: foreignStat.nlink,
+				size: Number(foreignStat.size),
+				mtimeNs: foreignStat.mtimeNs,
+				sha256: "",
+			},
+			expectedArtifactsTree: foreignTree.snapshot,
+		};
+		const foreignErr = await storage.deleteSessionVerified(foreignTarget).catch(error => error);
+		expect(foreignErr).toBeInstanceOf(SessionDeleteVerificationError);
+		expect((foreignErr as SessionDeleteVerificationError).kind).toBe("artifacts");
+		expect((foreignErr as SessionDeleteVerificationError).message).toBe(
+			"Partial artifact cleanup expanded retained tree authority",
+		);
+		expect(fs.existsSync(foreignTranscriptPath)).toBe(true);
+	});
+
+	it("rejects incomplete retained artifact evidence before transcript mutation", async () => {
+		const transcriptPath = await createTranscript("incomplete-retained-evidence");
+		const target: VerifiedSessionDeleteTarget = {
+			sessionsRoot: tempDir,
+			transcriptPath,
+			sessionId: "session-id",
+			cwd: tempDir,
+			transcriptIdentity: verifiedIdentity(transcriptPath),
+			plannedArtifactsPath: path.join(tempDir, ".gjc-delete-incomplete-artifacts"),
+			plannedTranscriptPath: path.join(tempDir, ".gjc-delete-incomplete-transcript"),
+			artifactsRemoved: true,
+			detachedArtifactsPath: path.join(tempDir, ".gjc-delete-incomplete-retained"),
+		};
+		const err = await storage.deleteSessionVerified(target).catch(error => error);
+		expect(err).toBeInstanceOf(SessionDeleteVerificationError);
+		expect((err as SessionDeleteVerificationError).kind).toBe("artifacts");
+		expect((err as SessionDeleteVerificationError).message).toBe(
+			"Retained artifact evidence is incomplete after durable artifact-phase completion",
+		);
+		expect(fs.existsSync(transcriptPath)).toBe(true);
+	});
+
+	it("rechecks the canonical artifact path after owner retirement before transcript unlink", async () => {
+		const transcriptPath = await createTranscript("post-owner-artifact-reappearance");
+		const artifactsDir = transcriptPath.slice(0, -6);
+		const target: VerifiedSessionDeleteTarget = {
+			sessionsRoot: tempDir,
+			transcriptPath,
+			sessionId: "session-id",
+			cwd: tempDir,
+			transcriptIdentity: verifiedIdentity(transcriptPath),
+			plannedArtifactsPath: path.join(tempDir, ".gjc-delete-post-owner-artifacts"),
+			plannedTranscriptPath: path.join(tempDir, ".gjc-delete-post-owner-transcript"),
+			artifactsRemoved: true,
+		};
+		void Promise.resolve().then(() => {
+			void Promise.resolve().then(() => {
+				fs.mkdirSync(artifactsDir);
+			});
+		});
+		const err = await storage.deleteSessionVerified(target).catch(error => error);
+		expect(err).toBeInstanceOf(SessionDeleteVerificationError);
+		expect((err as SessionDeleteVerificationError).kind).toBe("artifacts");
+		expect((err as SessionDeleteVerificationError).message).toBe(
+			"Artifact path reappeared after durable artifact-phase completion",
+		);
+		expect(fs.existsSync(transcriptPath)).toBe(true);
+		expect(fs.existsSync(artifactsDir)).toBe(true);
+	});
+
+	it("invokes transcript deletion authority after retained evidence checks and wraps callback failures", async () => {
+		const transcriptPath = await createTranscript("boundary-callback-order");
+		const target: VerifiedSessionDeleteTarget = {
+			sessionsRoot: tempDir,
+			transcriptPath,
+			sessionId: "session-id",
+			cwd: tempDir,
+			transcriptIdentity: verifiedIdentity(transcriptPath),
+			plannedArtifactsPath: path.join(tempDir, ".gjc-delete-boundary-callback-artifacts"),
+			plannedTranscriptPath: path.join(tempDir, ".gjc-delete-boundary-callback-transcript"),
+			artifactsRemoved: true,
+		};
+		const exactUnlinkSpy = vi.spyOn(native, "exactUnlink");
+		let transcriptPresentAtCallback = false;
+		const denied = await FileSessionStorage.prototype.deleteSessionVerified
+			.call(storage, target, undefined, () => {
+				transcriptPresentAtCallback = fs.existsSync(transcriptPath);
+				throw new Error("authority denied");
+			})
+			.catch(error => error);
+		expect(transcriptPresentAtCallback).toBe(true);
+		expect(denied).toBeInstanceOf(SessionDeleteVerificationError);
+		expect((denied as SessionDeleteVerificationError).kind).toBe("artifacts");
+		expect((denied as SessionDeleteVerificationError).message).toBe("durability_failed");
+		expect(exactUnlinkSpy.mock.calls.some(([pathname]) => pathname === transcriptPath)).toBe(false);
+		expect(fs.existsSync(transcriptPath)).toBe(true);
+		const observed: boolean[] = [];
+		const accepted = await FileSessionStorage.prototype.deleteSessionVerified.call(storage, target, undefined, () => {
+			observed.push(fs.existsSync(transcriptPath));
+		});
+		expect(accepted).toEqual({ kind: "deleted" });
+		expect(observed).toEqual([true]);
+		expect(fs.existsSync(transcriptPath)).toBe(false);
+	});
+
+	it("accepts a scrubbed removing namespace only through the scrubbed-namespace callback", async () => {
+		const transcriptPath = await createTranscript("scrubbed-namespace-callback");
+		const plannedArtifactsPath = path.join(tempDir, ".gjc-delete-scrubbed-namespace-artifacts");
+		const plannedTranscriptPath = path.join(tempDir, ".gjc-delete-scrubbed-namespace-transcript");
+		const alias = `${plannedArtifactsPath}.removing`;
+		await fsp.mkdir(alias, { recursive: true });
+		const target: VerifiedSessionDeleteTarget = {
+			sessionsRoot: tempDir,
+			transcriptPath,
+			sessionId: "session-id",
+			cwd: tempDir,
+			transcriptIdentity: verifiedIdentity(transcriptPath),
+			plannedArtifactsPath,
+			plannedTranscriptPath,
+			artifactsRemoved: true,
+		};
+		const seen: string[] = [];
+		const rejected = await FileSessionStorage.prototype.deleteSessionVerified
+			.call(storage, target, undefined, undefined, (candidate: string) => {
+				seen.push(candidate);
+				return false;
+			})
+			.catch(error => error);
+		expect(rejected).toBeInstanceOf(SessionDeleteVerificationError);
+		expect((rejected as SessionDeleteVerificationError).kind).toBe("artifacts");
+		expect((rejected as SessionDeleteVerificationError).message).toBe(
+			"Authorized artifact removal root remains after restart",
+		);
+		expect(seen).toEqual([alias]);
+		expect(fs.existsSync(transcriptPath)).toBe(true);
+		const accepted = await FileSessionStorage.prototype.deleteSessionVerified.call(
+			storage,
+			target,
+			undefined,
+			undefined,
+			(candidate: string) => {
+				seen.push(candidate);
+				return true;
+			},
+		);
+		expect(accepted).toEqual({ kind: "deleted" });
+		expect(seen).toEqual([alias, alias]);
+		expect(fs.existsSync(transcriptPath)).toBe(false);
+
+		const transcriptPath2 = await createTranscript("planned-root-not-scrubbed");
+		const plannedRoot = path.join(tempDir, ".gjc-delete-planned-root-artifacts");
+		await fsp.mkdir(plannedRoot, { recursive: true });
+		const target2: VerifiedSessionDeleteTarget = {
+			sessionsRoot: tempDir,
+			transcriptPath: transcriptPath2,
+			sessionId: "session-id",
+			cwd: tempDir,
+			transcriptIdentity: verifiedIdentity(transcriptPath2),
+			plannedArtifactsPath: plannedRoot,
+			plannedTranscriptPath: path.join(tempDir, ".gjc-delete-planned-root-transcript"),
+			artifactsRemoved: true,
+		};
+		let scrubbedCallbackCalled = false;
+		const rootErr = await FileSessionStorage.prototype.deleteSessionVerified
+			.call(storage, target2, undefined, undefined, () => {
+				scrubbedCallbackCalled = true;
+				return true;
+			})
+			.catch(error => error);
+		expect(rootErr).toBeInstanceOf(SessionDeleteVerificationError);
+		expect((rootErr as SessionDeleteVerificationError).kind).toBe("artifacts");
+		expect(scrubbedCallbackCalled).toBe(false);
+		expect(fs.existsSync(transcriptPath2)).toBe(true);
+	});
 });
 
 describe("MemorySessionStorage.deleteSessionVerified parity", () => {

@@ -48,6 +48,7 @@ import {
 } from "./internal/task-artifact-owner-transcript";
 import { parseFirstJsonlLine } from "./session-transcript-header";
 import {
+	normalizeRetainedTreeSnapshot,
 	parseTaskArtifactOwnerDeletionEvidence,
 	parseTaskArtifactOwnerRetirementOutcome,
 	type TaskArtifactOwnerDeletionEvidence,
@@ -602,6 +603,16 @@ export type VerifiedDeleteFailureKind =
 	| "cwd"
 	| "artifacts";
 
+function pathPresentNoFollow(pathname: string, kind: VerifiedDeleteFailureKind = "artifacts"): boolean {
+	try {
+		fs.lstatSync(pathname);
+		return true;
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw new SessionDeleteVerificationError(kind, "durability_failed", { cause: toError(error) });
+	}
+}
+
 /**
  * Thrown by {@link deleteSessionVerified} when canonical containment, transcript
  * non-symlink/identity, header id/cwd, parent identity, or artifact identity
@@ -874,28 +885,19 @@ function snapshotDirectoryTree(pathname: string): NativeDirectoryTreeSnapshot {
 		);
 	return result.snapshot;
 }
+export function normalizeRetainedArtifactTree(
+	expected: NativeDirectoryTreeSnapshot,
+	retained: NativeDirectoryTreeSnapshot,
+): NativeDirectoryTreeSnapshot | undefined {
+	if (!retained.entries.some(entry => entry.relativePath === "" && entry.kind === "directory")) return undefined;
+	return normalizeRetainedTreeSnapshot(expected, retained);
+}
+
 function retainedTreeDoesNotExpandAuthority(
 	expected: NativeDirectoryTreeSnapshot,
 	retained: NativeDirectoryTreeSnapshot,
 ): boolean {
-	if (expected.rootDev !== retained.rootDev || expected.rootIno !== retained.rootIno) return false;
-	const expectedEntries = new Map(expected.entries.map(entry => [entry.relativePath, entry]));
-	if (retained.entries.length > expected.entries.length) return false;
-	return retained.entries.every(entry => {
-		if (entry.relativePath === "") return entry.kind === "directory";
-		const authorized = expectedEntries.get(entry.relativePath);
-		if (
-			authorized === undefined ||
-			authorized.kind !== entry.kind ||
-			authorized.dev !== entry.dev ||
-			authorized.ino !== entry.ino ||
-			authorized.nlink !== entry.nlink
-		)
-			return false;
-		if (entry.kind !== "file") return entry.size === authorized.size;
-		const scrubbed = entry.size === "0" && entry.sha256 === createHash("sha256").update("").digest("hex");
-		return scrubbed || (entry.size === authorized.size && entry.sha256 === authorized.sha256);
-	});
+	return normalizeRetainedArtifactTree(expected, retained) !== undefined;
 }
 
 function removeDirectoryTreeExact(
@@ -2819,6 +2821,8 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 	async deleteSessionVerified(
 		target: VerifiedSessionDeleteTarget,
 		inspectProtocol?: ManagedGcProtocolScopeInspector,
+		verifyTranscriptDeletionAuthority?: () => void,
+		isScrubbedNamespace?: (alias: string) => boolean,
 	): Promise<VerifiedSessionDeleteResult> {
 		const {
 			sessionsRoot,
@@ -2902,7 +2906,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				"Detached transcript retry requires a fresh quarantine destination",
 			);
 		}
-		if (hasDetachedTranscript && fs.existsSync(transcriptPath)) {
+		if (hasDetachedTranscript && pathPresentNoFollow(transcriptPath, "identity")) {
 			throw new SessionDeleteVerificationError(
 				"identity",
 				"Original transcript pathname became occupied during detached cleanup replay",
@@ -2917,6 +2921,34 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		}
 		const retainedArtifactRoot = (input: string): string =>
 			input.endsWith(".removing") ? input : `${input}.removing`;
+		const assertRetainedArtifactsCompletionEvidence = (): void => {
+			if (
+				(detachedArtifactsPath !== undefined || expectedArtifactsIdentity !== undefined) &&
+				!(detachedArtifactsPath && expectedArtifactsIdentity && expectedArtifactsTree)
+			) {
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Retained artifact evidence is incomplete after durable artifact-phase completion",
+				);
+			}
+			if (!detachedArtifactsPath || !expectedArtifactsIdentity || !expectedArtifactsTree) return;
+			const retainedIdentity = this.#optionalDirectoryIdentity(detachedArtifactsPath);
+			if (
+				!retainedIdentity ||
+				retainedIdentity.dev !== expectedArtifactsIdentity.dev ||
+				retainedIdentity.ino !== expectedArtifactsIdentity.ino
+			)
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Retained artifact root identity changed before transcript cleanup",
+				);
+			const retainedTree = snapshotDirectoryTree(detachedArtifactsPath);
+			if (!retainedTreeDoesNotExpandAuthority(expectedArtifactsTree, retainedTree))
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Partial artifact cleanup expanded retained tree authority",
+				);
+		};
 
 		const parentIdentity = this.#directoryIdentity(path.dirname(transcriptPath));
 		if (
@@ -2929,7 +2961,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			);
 		const authorizedTranscriptParentIdentity = transcriptParentIdentity ?? parentIdentity;
 		let initial: { snapshot: SessionStorageSnapshot } | undefined;
-		if (ownerTranscriptDeletedValue === true && fs.existsSync(transcriptPath))
+		if (ownerTranscriptDeletedValue === true && pathPresentNoFollow(transcriptPath))
 			throw new SessionDeleteVerificationError("artifacts", "task_artifact_owner_transcript_deleted_mismatch");
 		if (!hasDetachedTranscript && ownerTranscriptDeletedValue !== true) {
 			try {
@@ -2946,7 +2978,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			ownerTranscriptDeletedValue === true
 				? undefined
 				: (initial ??
-					(hasDetachedTranscript && fs.existsSync(cleanupTranscriptPath)
+					(hasDetachedTranscript && pathPresentNoFollow(cleanupTranscriptPath, "stat")
 						? this.#verifiedReadAndHeader(cleanupTranscriptPath, sessionId, cwd)
 						: undefined));
 		let ownerLocator: TaskArtifactOwnerLocator | undefined;
@@ -3275,28 +3307,11 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				"Artifact path reappeared after durable artifact-phase completion",
 			);
 		}
-		if (artifactsRemoved && detachedArtifactsPath && expectedArtifactsIdentity && expectedArtifactsTree) {
-			const retainedIdentity = this.#optionalDirectoryIdentity(detachedArtifactsPath);
-			if (
-				!retainedIdentity ||
-				retainedIdentity.dev !== expectedArtifactsIdentity.dev ||
-				retainedIdentity.ino !== expectedArtifactsIdentity.ino
-			)
-				throw new SessionDeleteVerificationError(
-					"artifacts",
-					"Retained artifact root identity changed before transcript cleanup",
-				);
-			const retainedTree = snapshotDirectoryTree(detachedArtifactsPath);
-			if (!retainedTreeDoesNotExpandAuthority(expectedArtifactsTree, retainedTree))
-				throw new SessionDeleteVerificationError(
-					"artifacts",
-					"Partial artifact cleanup expanded retained tree authority",
-				);
-		}
+		if (artifactsRemoved) assertRetainedArtifactsCompletionEvidence();
 		if (!artifactsIdentity && expectedArtifactsIdentity && !detachedArtifactsPath && !artifactsRemoved) {
 			// Absence at the original path alone is not completion: native recursive removal
 			// may retain the planned root or its deterministic `.removing` final-stage root.
-			if (fs.existsSync(plannedArtifactsPath) || fs.existsSync(artifactRemovalRoot))
+			if (pathPresentNoFollow(plannedArtifactsPath) || pathPresentNoFollow(artifactRemovalRoot))
 				throw new SessionDeleteVerificationError(
 					"artifacts",
 					"Authorized artifact removal root remains after restart",
@@ -3483,6 +3498,28 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		}
 		const ownerError = await retireOwnerIfRequired();
 		if (ownerError && ownerEvidence) return ownerCleanupPending(ownerError, true);
+		if (this.#optionalDirectoryIdentity(artifactsDir))
+			throw new SessionDeleteVerificationError(
+				"artifacts",
+				"Artifact path reappeared after durable artifact-phase completion",
+			);
+		if (
+			pathPresentNoFollow(plannedArtifactsPath) ||
+			(pathPresentNoFollow(artifactRemovalRoot) && !isScrubbedNamespace?.(artifactRemovalRoot))
+		)
+			throw new SessionDeleteVerificationError(
+				"artifacts",
+				"Authorized artifact removal root remains after restart",
+			);
+		assertRetainedArtifactsCompletionEvidence();
+		if (verifyTranscriptDeletionAuthority) {
+			try {
+				verifyTranscriptDeletionAuthority();
+			} catch (error) {
+				if (error instanceof SessionDeleteVerificationError) throw error;
+				throw new SessionDeleteVerificationError("artifacts", "durability_failed", { cause: toError(error) });
+			}
+		}
 		if (ownerTranscriptDeleted) return { kind: "deleted", ...ownerResultFields() };
 		if (hasDetachedTranscript) {
 			const deletion = nativeExactUnlink(cleanupTranscriptPath, {
