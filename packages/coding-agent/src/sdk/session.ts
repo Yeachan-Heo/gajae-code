@@ -238,11 +238,7 @@ import {
 } from "../system-prompt";
 import { AgentOutputManager } from "../task/output-manager";
 import { SessionTaskPool } from "../task/task-pool";
-import {
-	parseThinkingLevel,
-	resolveThinkingLevelForModel,
-	toReasoningEffort,
-} from "../thinking";
+import { parseThinkingLevel, resolveThinkingLevelForModel, toReasoningEffort } from "../thinking";
 import {
 	isMCPBridgeTool,
 	isMCPToolName,
@@ -2611,6 +2607,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			releaseSavedModelRestore?.();
 			releaseSavedModelRestore = undefined;
 		};
+		// A bare saved alias has no provider prefix for discovery; its persisted scalar default
+		// names the provider whose endpoint must be refreshed before the alias can resolve.
+		const restoreDiscoverySelectors = (selectors: readonly string[]): readonly string[] => {
+			const fallback = existingSession.models.default;
+			if (!fallback || !parseModelString(fallback) || !selectors.some(selector => !parseModelString(selector)))
+				return selectors;
+			return [...selectors, fallback];
+		};
 		if (
 			(startupRegistryMutationAuthorized || options.refreshSavedModelProviders === true) &&
 			(!options.credentialSelector || options.credentialSelector.provider) &&
@@ -2620,8 +2624,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		) {
 			// Discover after credential replay but before taking the default-role snapshot: the
 			// configured default may itself be the model this lookup makes available.
-			if (options.refreshSavedModelProviders === true) await beginSavedModelRestore(defaultModelEntries, true, true);
-			else await refreshMissingQualifiedModelProviders(defaultModelEntries, modelRegistry, credentialSessionId);
+			const discoverySelectors = restoreDiscoverySelectors(defaultModelEntries);
+			if (options.refreshSavedModelProviders === true) await beginSavedModelRestore(discoverySelectors, true, true);
+			else await refreshMissingQualifiedModelProviders(discoverySelectors, modelRegistry, credentialSessionId);
 		}
 		const modelMatchPreferences = {
 			usageOrder: settings.getStorage()?.getModelUsageOrder(),
@@ -4955,7 +4960,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// catalog before retaining a durable runtime fallback.
 		if (savedDefaultWasUnresolved && defaultModelEntries.length > 0) {
 			// Rows another context published while extensions loaded are unverified here.
-			if (revalidateOnLateRestore) await beginSavedModelRestore();
+			if (revalidateOnLateRestore) await beginSavedModelRestore(restoreDiscoverySelectors(defaultModelEntries));
 			const restoredAfterExtensions = await resolveModelChainWithAuth(
 				savedHeadPinBlocked() ? defaultModelEntries.slice(0, 1) : defaultModelEntries,
 				modelRegistry,
