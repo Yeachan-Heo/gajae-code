@@ -41,7 +41,13 @@ async function listFiles(root: string, prefix = ""): Promise<string[]> {
 	return files.sort();
 }
 
-async function fixture(options: { projectFiles?: boolean } = {}) {
+interface SettingsFixture {
+	root: string;
+	cwd: string;
+	agentDir: string;
+}
+
+async function fixture(options: { projectFiles?: boolean } = {}): Promise<SettingsFixture> {
 	const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-user-settings-only-")));
 	const cwd = path.join(root, "project");
 	const agentDir = path.join(root, "agent");
@@ -676,7 +682,16 @@ function parseCliJson(text: string): Record<string, unknown> {
 	throw new Error(`Expected deep-interview JSON output, got: ${text}`);
 }
 
-async function prepareCliFixture() {
+interface CliFixture extends SettingsFixture {
+	home: string;
+	projectDir: string;
+	legacy: string;
+	legacyContent: string;
+	projectConfig: string;
+	migratedMarker: string;
+}
+
+async function prepareCliFixture(): Promise<CliFixture> {
 	const f = await fixture();
 	cleanups.push(() => disposeAllShellSessions());
 	const home = path.join(f.root, "home");
@@ -700,7 +715,7 @@ async function prepareCliFixture() {
 }
 
 async function runCliViaBash(options: {
-	fixture: Awaited<ReturnType<typeof prepareCliFixture>>;
+	fixture: CliFixture;
 	sessionId: string;
 	skipProjectSettings: boolean;
 	args: string[];
@@ -739,14 +754,15 @@ async function runCliViaBash(options: {
 }
 
 async function runCliDirect(options: {
-	fixture: Awaited<ReturnType<typeof prepareCliFixture>>;
+	fixture: CliFixture;
 	args: string[];
 	env?: Record<string, string>;
+	includeAgentDir?: boolean;
 }) {
 	const { fixture: f } = options;
 	const child = Bun.spawn([process.execPath, "--no-env-file", CLI_ENTRY, "deep-interview", ...options.args], {
 		cwd: f.cwd,
-		env: cliEnv(f, f.home, { agentDir: true, extra: options.env }),
+		env: cliEnv(f, f.home, { agentDir: options.includeAgentDir !== false, extra: options.env }),
 		stdout: "pipe",
 		stderr: "pipe",
 	});
@@ -879,7 +895,7 @@ test("BashTool session policy overrides conflicting GJC_SKIP_PROJECT_SETTINGS ac
 }, 60_000);
 
 async function createAgentSessionForTest(
-	f: Awaited<ReturnType<typeof fixture>>,
+	f: SettingsFixture,
 	settings: Settings,
 	options: { agentDir?: string; toolRegistry?: Map<string, AgentTool> } = {},
 ): Promise<AgentSession> {
@@ -1026,4 +1042,113 @@ test("SDK direct shell forwards the effective session profile and isolation poli
 	expect(await fs.readFile(legacy, "utf8")).toBe(legacyContent);
 	expect(await Bun.file(projectConfig).exists()).toBe(false);
 	expect(await Bun.file(migratedMarker).exists()).toBe(false);
+}, 60_000);
+
+async function runSdkDirectShellDeepInterview(options: {
+	skipProjectSettings: boolean;
+	noEnvFile: boolean;
+	sessionId: string;
+	projectDotenv?: (f: SettingsFixture) => string;
+}) {
+	const f = await fixture();
+	cleanups.push(() => disposeAllShellSessions());
+	const home = path.join(f.root, "home");
+	const tmpDir = path.join(f.root, "tmp");
+	const logDir = path.join(f.root, "logs");
+	await Promise.all([
+		fs.mkdir(home, { recursive: true }),
+		fs.mkdir(tmpDir, { recursive: true }),
+		fs.mkdir(logDir, { recursive: true }),
+		fs.mkdir(path.join(home, ".gjc", "agent"), { recursive: true }),
+	]);
+	if (options.projectDotenv) await Bun.write(path.join(f.cwd, ".env"), options.projectDotenv(f));
+	await Bun.write(
+		path.join(f.agentDir, "config.yml"),
+		"startup:\n  networkPrewarm: false\ngjc:\n  deepInterview:\n    ambiguityThreshold: 0.3\n",
+	);
+	await Bun.write(
+		path.join(home, ".gjc", "agent", "config.yml"),
+		"startup:\n  networkPrewarm: false\ngjc:\n  deepInterview:\n    ambiguityThreshold: 0.8\n",
+	);
+	const settings = await Settings.loadForScope({
+		cwd: f.cwd,
+		agentDir: f.agentDir,
+		skipProjectSettings: options.skipProjectSettings,
+	});
+	cleanups.push(() => settings.close());
+	const session = await createAgentSessionForTest(f, settings, { agentDir: f.agentDir });
+	const command = [
+		`HOME=${shellQuote(home)}`,
+		`USERPROFILE=${shellQuote(home)}`,
+		`TMPDIR=${shellQuote(tmpDir)}`,
+		`XDG_CACHE_HOME=${shellQuote(path.join(tmpDir, "cache"))}`,
+		`XDG_CONFIG_HOME=${shellQuote(path.join(home, ".config"))}`,
+		`XDG_DATA_HOME=${shellQuote(path.join(home, ".local", "share"))}`,
+		`XDG_STATE_HOME=${shellQuote(path.join(home, ".local", "state"))}`,
+		`GJC_LOG_DIR=${shellQuote(logDir)}`,
+		"BUN_RUNTIME_TRANSPILER_CACHE_PATH=0",
+		"PI_CODING_AGENT_DIR=",
+		shellQuote(process.execPath),
+		...(options.noEnvFile ? ["--no-env-file"] : []),
+		shellQuote(CLI_ENTRY),
+		"deep-interview",
+		"--json",
+		"--session-id",
+		options.sessionId,
+		shellQuote("Build a widget"),
+	].join(" ");
+
+	const result = await session.executeBash(command);
+	expect(result.exitCode).toBe(0);
+	return { f, home, kickoff: parseCliJson(result.output) };
+}
+
+test("SDK direct shell keeps an inherited isolated profile against a same-value project dotenv declaration", async () => {
+	const { kickoff } = await runSdkDirectShellDeepInterview({
+		skipProjectSettings: true,
+		noEnvFile: false,
+		sessionId: "direct-shell-dotenv-same",
+		projectDotenv: target => `GJC_CODING_AGENT_DIR=${target.agentDir}\n`,
+	});
+	expect(kickoff.threshold).toBe(0.3);
+	expect(String(kickoff.threshold_source).endsWith(path.join("agent", "config.yml"))).toBe(true);
+}, 60_000);
+
+test("SDK direct shell keeps an inherited isolated profile against a dynamic project dotenv declaration", async () => {
+	const { kickoff } = await runSdkDirectShellDeepInterview({
+		skipProjectSettings: true,
+		noEnvFile: true,
+		sessionId: "direct-shell-dotenv-dynamic",
+		projectDotenv: target => `PROJECT_AGENT_DIR=${target.agentDir}\nGJC_CODING_AGENT_DIR=$PROJECT_AGENT_DIR\n`,
+	});
+	expect(kickoff.threshold).toBe(0.3);
+	expect(String(kickoff.threshold_source).endsWith(path.join("agent", "config.yml"))).toBe(true);
+}, 60_000);
+
+test("non-isolated SDK direct shell keeps project dotenv protection when the profile declaration conflicts", async () => {
+	const { kickoff } = await runSdkDirectShellDeepInterview({
+		skipProjectSettings: false,
+		noEnvFile: false,
+		sessionId: "direct-shell-dotenv-normal",
+		projectDotenv: target => `GJC_CODING_AGENT_DIR=${target.agentDir}\n${SKIP_PROJECT_SETTINGS_ENV}=1\n`,
+	});
+	expect(kickoff.threshold).toBe(0.8);
+	expect(String(kickoff.threshold_source).endsWith(path.join("agent", "config.yml"))).toBe(true);
+}, 60_000);
+
+test("isolated child CLI still rejects a profile supplied only by project dotenv", async () => {
+	const f = await prepareCliFixture();
+	await fs.mkdir(path.join(f.home, ".gjc", "agent"), { recursive: true });
+	await Bun.write(
+		path.join(f.home, ".gjc", "agent", "config.yml"),
+		"startup:\n  networkPrewarm: false\ngjc:\n  deepInterview:\n    ambiguityThreshold: 0.8\n",
+	);
+	await Bun.write(path.join(f.cwd, ".env"), `GJC_CODING_AGENT_DIR=${f.agentDir}\n`);
+	const kickoff = await runCliDirect({
+		fixture: f,
+		args: ["--json", "--session-id", "direct-dotenv-only", "Build a widget"],
+		env: { [SKIP_PROJECT_SETTINGS_ENV]: "1" },
+		includeAgentDir: false,
+	});
+	expect(kickoff.threshold).toBe(0.8);
 }, 60_000);
