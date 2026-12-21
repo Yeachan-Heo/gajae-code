@@ -301,16 +301,23 @@ import {
 	buildDurableModelProfileRoleWritePatch,
 	buildDurableModelProfileRoleWriteRestorePatch,
 	commitDurableModelProfileOwnershipWithResult,
+	createModelProfileMaterializationReceiptDigest,
 	type DurableModelProfileOwnership,
+	isInterruptedModelProfileMaterialization,
 	MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
 	ModelProfileApplyCommittedError,
+	type ModelProfileMaterializationChainSnapshot,
 	ModelProfileOwnershipConflictError,
+	modelProfileRoleWriteRolesForPatches,
+	readConfiguredModelChainEntryId,
+	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
 	readDurableModelProfileOwnershipFromRaw,
 	readDurableModelProfileRoleWrites,
 	readDurableModelProfileRoleWritesFromRaw,
 	readSettingsConfigFingerprint,
 	readSettingsDurableWriteEpoch,
+	withModelProfileMaterializationReceiptDigest,
 } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
 import {
@@ -27539,6 +27546,50 @@ export class AgentSession {
 		};
 	}
 
+	#attachModelProfileMaterializationReceipt(
+		current: Readonly<Record<string, unknown>> | undefined,
+		patches: readonly SettingsAtomicPatch[],
+		input: {
+			ownershipVersion: number;
+			previousChain: ModelProfileMaterializationChainSnapshot | undefined;
+			previousChainEntryId: string | undefined;
+			sessionId: string;
+			writesChain: boolean;
+		},
+	): SettingsAtomicPatch[] {
+		if (!input.writesChain || !input.previousChain) return [...patches];
+		const rolesPatch = patches.find(patch => patch.path === "modelRoles" && patch.op === "set");
+		if (rolesPatch?.op !== "set") return [...patches];
+		const roles = rolesPatch.value;
+		if (!roles || typeof roles !== "object" || Array.isArray(roles)) return [...patches];
+		const receiptDigest = createModelProfileMaterializationReceiptDigest({
+			sessionId: input.sessionId,
+			previousChainEntryId: input.previousChainEntryId,
+			ownershipVersion: input.ownershipVersion,
+			previousChain: input.previousChain,
+			committedDefaultEntries: normalizeModelSelectorValue((roles as Record<string, ModelSelectorValue>).default),
+		});
+		if (receiptDigest === undefined) return [...patches];
+		const roleWritesIndex = patches.findIndex(
+			patch => patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH && patch.op === "set",
+		);
+		if (roleWritesIndex !== -1) {
+			return patches.map((patch, index) =>
+				index === roleWritesIndex
+					? (withModelProfileMaterializationReceiptDigest(patch, receiptDigest) ?? patch)
+					: patch,
+			);
+		}
+		if (!current) return [...patches];
+		const roleWritePatch = buildDurableModelProfileRoleWritePatch(
+			current,
+			modelProfileRoleWriteRolesForPatches(current, patches),
+		);
+		if (!roleWritePatch) return [...patches];
+		const withReceipt = withModelProfileMaterializationReceiptDigest(roleWritePatch, receiptDigest);
+		return withReceipt ? [...patches, withReceipt] : [...patches];
+	}
+
 	#concreteDefaultModelSelectionPatches(
 		model: Model,
 		thinkingLevel: ThinkingLevel | undefined,
@@ -28084,6 +28135,15 @@ export class AgentSession {
 				thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel,
 			);
 			const durableRoleBaseline = this.#captureDurableModelRoleBaseline();
+			const materializationWritesChain =
+				options?.persistAsSessionDefault === true && options?.cause !== "profile-activation";
+			const materializationPreviousChain = materializationWritesChain
+				? this.getConfiguredModelChainState("default")
+				: undefined;
+			const materializationPreviousChainEntryId = materializationPreviousChain
+				? readConfiguredModelChainEntryId(this.sessionManager.getBranch(), "default")
+				: undefined;
+			const materializationSessionId = this.sessionManager.getSessionId();
 			const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
 				this.#concreteDefaultModelSelectionPatches(
 					model,
@@ -28100,7 +28160,14 @@ export class AgentSession {
 				await commitDurableModelProfileOwnershipWithResult(
 					this.settings,
 					{ kind: "cleared" },
-					buildSelectionPatches,
+					current =>
+						this.#attachModelProfileMaterializationReceipt(current, buildSelectionPatches(current), {
+							ownershipVersion: observedAtRequest.version + 1,
+							previousChain: materializationPreviousChain,
+							previousChainEntryId: materializationPreviousChainEntryId,
+							sessionId: materializationSessionId,
+							writesChain: materializationWritesChain,
+						}),
 					assertCurrent,
 					observedAtRequest,
 				)
@@ -28628,6 +28695,11 @@ export class AgentSession {
 						throw new Error("Session changed while selecting model");
 					}
 					const durableRoleBaseline = this.#captureDurableModelRoleBaseline();
+					const materializationPreviousChain = this.getConfiguredModelChainState("default");
+					const materializationPreviousChainEntryId = materializationPreviousChain
+						? readConfiguredModelChainEntryId(this.sessionManager.getBranch(), "default")
+						: undefined;
+					const materializationSessionId = this.sessionManager.getSessionId();
 					const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
 						this.#concreteDefaultModelSelectionPatches(
 							model,
@@ -28687,7 +28759,16 @@ export class AgentSession {
 						) {
 							// Rebase materialized role maps on the transaction's durable values so a
 							// concurrent role-only write during session staging is not overwritten.
-							const extraPatches = materialized ? buildSelectionPatches : patches;
+							const extraPatches = materialized
+								? (current?: Readonly<Record<string, unknown>>) =>
+										this.#attachModelProfileMaterializationReceipt(current, buildSelectionPatches(current), {
+											ownershipVersion: observedAtRequest.version + 1,
+											previousChain: materializationPreviousChain,
+											previousChainEntryId: materializationPreviousChainEntryId,
+											sessionId: materializationSessionId,
+											writesChain: selectionEntries.configuredDefaultChain !== undefined,
+										})
+								: patches;
 							durableCommit = (
 								await commitDurableModelProfileOwnershipWithResult(
 									this.settings,
@@ -38247,16 +38328,33 @@ export class AgentSession {
 				const settingsDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
 				// Profile materialization commits durable ownership and role settings
 				// first, then appends the matching session chain. A crash in that window
-				// leaves a "modelRoles" chain describing the pre-materialization default
-				// next to the already-committed settings. The settings write is the
-				// durable authority for that origin, so a mismatch means the persisted
-				// chain is stale and must not resume as the active model.
-				const persistedChainIsStale =
-					configuredDefaultChain?.origin === "modelRoles" &&
-					configuredDefaultChain.entries.length > 0 &&
-					settingsDefaultEntries.length > 0 &&
-					!util.isDeepStrictEqual([...configuredDefaultChain.entries], settingsDefaultEntries);
-				if (persistedChainIsStale && !this.#recoveryPublicationBlocked()) {
+				// leaves the pre-materialization chain next to the already-committed
+				// settings. Only the exact session/chain receipt written in that atomic
+				// commit proves the interruption; later settings/chain changes and other
+				// sessions preserve keepSessionModel.
+				const materializationReceiptDigest = readDurableModelProfileMaterializationReceipt(
+					this.settings.getGlobal("modelProfile.roleWrites"),
+				);
+				const persistedChainEntryId =
+					materializationReceiptDigest !== undefined
+						? readConfiguredModelChainEntryId(this.sessionManager.getBranch(), "default")
+						: undefined;
+				const persistedChainIsStale = isInterruptedModelProfileMaterialization({
+					sessionId: this.sessionManager.getSessionId(),
+					persistedChain: configuredDefaultChain,
+					persistedChainEntryId,
+					ownership:
+						materializationReceiptDigest !== undefined
+							? readDurableModelProfileOwnership(this.settings)
+							: undefined,
+					receiptDigest: materializationReceiptDigest,
+					currentDefaultEntries: settingsDefaultEntries,
+				});
+				if (
+					persistedChainIsStale &&
+					!this.#recoveryPublicationBlocked() &&
+					!this.sessionManager.isReadOnlySnapshot()
+				) {
 					this.setConfiguredModelChain("default", settingsDefaultEntries, "modelRoles");
 				}
 				const defaultEntries =

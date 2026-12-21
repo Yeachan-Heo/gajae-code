@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as util from "node:util";
 import { resolveModelProfileName } from "./model-profile-contract";
+import { normalizeModelSelectorValue } from "./model-selector-value";
 import type { SettingsAtomicPatch } from "./settings";
 
 const OWNERSHIP_PROJECTION_PATHS = new Set(["modelProfile.ownership", "modelProfile.default"]);
@@ -36,8 +38,25 @@ export interface DurableModelProfileOwnershipStore extends ModelProfileOwnership
 export const MODEL_PROFILE_OWNERSHIP_ENTRY = "model_profile_ownership";
 export const MODEL_PROFILE_ROLE_WRITES_SETTING_PATH = "modelProfile.roleWrites" as const;
 export const MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS = 256;
+export const MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY = "$materializationReceipt";
 
 export type ModelProfileRoleWriteSettingsPath = "modelRoles" | "task.agentModelOverrides";
+
+export interface ModelProfileMaterializationChainSnapshot {
+	role?: string;
+	entries: readonly string[];
+	origin: string;
+	identity?: string;
+	explicitHead: boolean;
+	cleared?: boolean;
+}
+
+export interface ConfiguredModelChainEntryLike {
+	type?: string;
+	id?: string;
+	role?: string;
+	cleared?: boolean;
+}
 
 export interface DurableModelProfileRoleWrites {
 	schemaVersion: 1;
@@ -129,13 +148,34 @@ export function readDurableModelProfileRoleWrites(value: unknown): Record<string
 	if (value === undefined) return {};
 	const validated = validateDurableModelProfileRoleWrites(value);
 	if (!validated) throw new InvalidModelProfileRoleWritesError();
-	return { ...validated.generations };
+	const generations = { ...validated.generations };
+	delete generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY];
+	return generations;
 }
 
 export function readDurableModelProfileRoleWritesFromRaw(
 	raw: Readonly<Record<string, unknown>>,
 ): Record<string, number> {
 	return readDurableModelProfileRoleWrites(rawValueAtPath(raw, MODEL_PROFILE_ROLE_WRITES_SETTING_PATH));
+}
+
+export function readDurableModelProfileMaterializationReceipt(value: unknown): number | undefined {
+	if (value === undefined) return undefined;
+	return validateDurableModelProfileRoleWrites(value)?.generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY];
+}
+
+export function readConfiguredModelChainEntryId(
+	branch: readonly ConfiguredModelChainEntryLike[],
+	role = "default",
+): string | undefined {
+	for (let index = branch.length - 1; index >= 0; index -= 1) {
+		const entry = branch[index];
+		if (entry?.type !== "configured_model_chain") continue;
+		if (typeof entry.role !== "string" || entry.role.length === 0 || entry.role !== role) continue;
+		if (entry.cleared === true || typeof entry.id !== "string" || entry.id.trim() === "") return undefined;
+		return entry.id;
+	}
+	return undefined;
 }
 
 export function buildDurableModelProfileRoleWritePatch(
@@ -175,6 +215,120 @@ export function buildDurableModelProfileRoleWritePatch(
 		op: "set",
 		value: { schemaVersion: 1, generations } satisfies DurableModelProfileRoleWrites,
 	};
+}
+
+type NormalizedModelProfileMaterializationChain = {
+	role: string;
+	entries: string[];
+	origin: string;
+	identity?: string;
+	explicitHead: boolean;
+	cleared: boolean;
+};
+
+function normalizeMaterializationChain(
+	chain: ModelProfileMaterializationChainSnapshot,
+): NormalizedModelProfileMaterializationChain {
+	return {
+		role: chain.role ?? "default",
+		entries: [...chain.entries],
+		origin: chain.origin,
+		...(chain.identity !== undefined ? { identity: chain.identity } : {}),
+		explicitHead: chain.explicitHead,
+		cleared: chain.cleared === true,
+	};
+}
+
+function normalizeMaterializationChainEntryId(value: string | undefined): string | undefined {
+	return typeof value === "string" && value.trim() !== "" ? value : undefined;
+}
+
+function modelProfileMaterializationReceiptDigest(input: {
+	sessionId: string;
+	previousChainEntryId: string | undefined;
+	previousChain: ModelProfileMaterializationChainSnapshot;
+	committedDefaultEntries: readonly string[];
+	ownershipVersion: number;
+}): number {
+	const chain = normalizeMaterializationChain(input.previousChain);
+	const payload = JSON.stringify([
+		"gjc.model-profile.materialization-receipt.v1",
+		input.sessionId,
+		input.previousChainEntryId ?? null,
+		chain.role,
+		chain.entries,
+		chain.origin,
+		chain.identity ?? null,
+		chain.explicitHead,
+		chain.cleared,
+		normalizeModelSelectorValue(input.committedDefaultEntries),
+		input.ownershipVersion,
+	]);
+	const digest = createHash("sha256").update(payload).digest("hex");
+	return Number.parseInt(digest.slice(0, 13), 16);
+}
+
+export function createModelProfileMaterializationReceiptDigest(input: {
+	sessionId: string | undefined;
+	previousChainEntryId?: string;
+	ownershipVersion: number;
+	previousChain: ModelProfileMaterializationChainSnapshot | undefined;
+	committedDefaultEntries: readonly string[];
+}): number | undefined {
+	if (!input.sessionId || input.sessionId.trim() === "") return undefined;
+	if (!Number.isSafeInteger(input.ownershipVersion) || input.ownershipVersion < 0) return undefined;
+	if (!input.previousChain) return undefined;
+	const committedDefaultEntries = normalizeModelSelectorValue(input.committedDefaultEntries);
+	if (committedDefaultEntries.length === 0) return undefined;
+	return modelProfileMaterializationReceiptDigest({
+		sessionId: input.sessionId,
+		previousChainEntryId: normalizeMaterializationChainEntryId(input.previousChainEntryId),
+		previousChain: input.previousChain,
+		committedDefaultEntries,
+		ownershipVersion: input.ownershipVersion,
+	});
+}
+
+export function withModelProfileMaterializationReceiptDigest(
+	patch: SettingsAtomicPatch | undefined,
+	digest: number | undefined,
+): SettingsAtomicPatch | undefined {
+	if (patch?.op !== "set" || patch.path !== MODEL_PROFILE_ROLE_WRITES_SETTING_PATH) return patch;
+	const value = patch.value as DurableModelProfileRoleWrites;
+	const generations = { ...value.generations };
+	delete generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY];
+	if (digest !== undefined) {
+		if (!Number.isSafeInteger(digest) || digest < 0) return patch;
+		generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY] = digest;
+	}
+	return { ...patch, value: { schemaVersion: 1, generations } };
+}
+
+export function isInterruptedModelProfileMaterialization(input: {
+	sessionId: string | undefined;
+	persistedChain: ModelProfileMaterializationChainSnapshot | undefined;
+	persistedChainEntryId?: string;
+	ownership: DurableModelProfileOwnership | undefined;
+	receiptDigest: number | undefined;
+	currentDefaultEntries: readonly string[];
+}): boolean {
+	if (input.receiptDigest === undefined) return false;
+	if (!input.sessionId || input.sessionId.trim() === "") return false;
+	if (!input.persistedChain) return false;
+	const ownership = input.ownership;
+	if (ownership?.marker.kind !== "cleared") return false;
+	const currentDefaultEntries = normalizeModelSelectorValue(input.currentDefaultEntries);
+	if (currentDefaultEntries.length === 0) return false;
+	const persisted = normalizeMaterializationChain(input.persistedChain);
+	if (util.isDeepStrictEqual(persisted.entries, currentDefaultEntries)) return false;
+	const expectedDigest = modelProfileMaterializationReceiptDigest({
+		sessionId: input.sessionId,
+		previousChainEntryId: normalizeMaterializationChainEntryId(input.persistedChainEntryId),
+		previousChain: persisted,
+		committedDefaultEntries: currentDefaultEntries,
+		ownershipVersion: ownership.version,
+	});
+	return expectedDigest === input.receiptDigest;
 }
 
 /** Process-independent evidence that the durable config file changed since a snapshot. */

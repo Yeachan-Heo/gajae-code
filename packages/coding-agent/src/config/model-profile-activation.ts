@@ -27,12 +27,15 @@ export { resolveModelProfileName } from "./model-profile-contract";
 
 import {
 	buildDurableModelProfileRoleWritePatch,
+	type ConfiguredModelChainEntryLike,
 	commitDurableModelProfileOwnershipWithResult,
+	createModelProfileMaterializationReceiptDigest,
 	type DurableModelProfileOwnership,
 	ModelProfileApplyCommittedError,
 	ModelProfileOwnershipConflictError,
 	type ModelProfileRoleWriteSettingsPath,
 	modelProfileRoleWriteKey,
+	readConfiguredModelChainEntryId,
 	readDurableModelProfileOwnership,
 	readDurableModelProfileOwnershipFromRaw,
 	readDurableModelProfileRoleWrites,
@@ -40,6 +43,7 @@ import {
 	readSettingsConfigFingerprint,
 	readSettingsDurableWriteConfigFingerprint,
 	readSettingsDurableWriteEpoch,
+	withModelProfileMaterializationReceiptDigest,
 } from "./model-profile-ownership";
 import {
 	createRegistrySelectorIndex,
@@ -72,6 +76,10 @@ type ModelProfileActivationSession = Pick<
 	"model" | "thinkingLevel" | "sessionId" | "getConfiguredModelChain" | "setConfiguredModelChain"
 > & {
 	credentialSessionId?: string;
+	sessionManager?: {
+		getSessionId?: () => string;
+		getBranch?: () => readonly ConfiguredModelChainEntryLike[];
+	};
 	setModelTemporary?: AgentSession["setModelTemporary"];
 	setActiveModelProfile?: (
 		name: string | undefined,
@@ -334,6 +342,7 @@ export interface MaterializeModelProfileAssignmentOptions {
 		| "thinkingLevel"
 		| "sessionId"
 		| "credentialSessionId"
+		| "sessionManager"
 		| "getConfiguredModelChain"
 		| "getConfiguredModelChainState"
 		| "setConfiguredModelChain"
@@ -369,6 +378,7 @@ export interface MaterializeModelProfileAssignmentsOptions {
 		| "thinkingLevel"
 		| "sessionId"
 		| "credentialSessionId"
+		| "sessionManager"
 		| "getConfiguredModelChain"
 		| "getConfiguredModelChainState"
 		| "setConfiguredModelChain"
@@ -867,10 +877,18 @@ async function commitMaterializedProfileAssignments(
 	};
 	const profileName = resolveMaterializationProfile(options, true)!;
 	const previousChain = options.session.getConfiguredModelChainState?.("default");
+	const sessionChainEntryId = (
+		options.session as { getConfiguredModelChainEntryId?: (role: string) => string | undefined }
+	).getConfiguredModelChainEntryId?.("default");
+	const previousChainEntryId = previousChain
+		? (sessionChainEntryId ??
+			readConfiguredModelChainEntryId(options.session.sessionManager?.getBranch?.() ?? [], "default"))
+		: undefined;
 	const previousCanonicalVariant = options.session.modelRegistry?.getSessionCanonicalVariant?.(
 		options.session.sessionId,
 	);
 	const sessionId = options.session.sessionId;
+	const materializationSessionId = options.session.sessionManager?.getSessionId?.() ?? sessionId;
 	const previousModel = options.session.model;
 	const previousThinking = options.session.thinkingLevel;
 	const previousActiveProfile = options.session.getActiveModelProfile?.();
@@ -936,7 +954,20 @@ async function commitMaterializedProfileAssignments(
 						roleMaps.concretizeModelRoles,
 						roleMaps.concretizeAgentModelOverrides,
 					);
-					if (roleWritePatch) patches.push(roleWritePatch);
+					const receiptDigest =
+						writesChain && previousChain
+							? createModelProfileMaterializationReceiptDigest({
+									sessionId: materializationSessionId,
+									previousChainEntryId,
+									ownershipVersion: observed.version + 1,
+									previousChain,
+									committedDefaultEntries: normalizeModelSelectorValue(nextModelRoles.default),
+								})
+							: undefined;
+					if (roleWritePatch)
+						patches.push(
+							withModelProfileMaterializationReceiptDigest(roleWritePatch, receiptDigest) ?? roleWritePatch,
+						);
 					return patches;
 				},
 				assertCurrent,

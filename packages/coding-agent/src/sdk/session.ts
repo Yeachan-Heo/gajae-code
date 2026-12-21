@@ -70,7 +70,13 @@ import {
 	resolveMissingSessionModelRecovery,
 } from "../config/model-profile-activation";
 import { resolveModelProfileName } from "../config/model-profile-contract";
-import type { ModelProfileOwnershipMarker } from "../config/model-profile-ownership";
+import {
+	isInterruptedModelProfileMaterialization,
+	type ModelProfileOwnershipMarker,
+	readConfiguredModelChainEntryId,
+	readDurableModelProfileMaterializationReceipt,
+	readDurableModelProfileOwnership,
+} from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
 import { kNoAuth, ModelRegistry } from "../config/model-registry";
 import {
@@ -2511,14 +2517,32 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const hasExplicitModel = options.model !== undefined || options.modelPattern !== undefined;
 		const resumeModelBehavior = settings.get("session.resumeModelBehavior");
 		const persistedDefaultChain = existingSession.configuredModelChains.default;
+		const settingsDefaultEntries = normalizeModelSelectorValue(settings.getModelRole("default"));
+		const materializationReceiptDigest = readDurableModelProfileMaterializationReceipt(
+			settings.getGlobal("modelProfile.roleWrites"),
+		);
+		const persistedChainEntryId =
+			materializationReceiptDigest !== undefined
+				? readConfiguredModelChainEntryId(existingBranch, "default")
+				: undefined;
+		const interruptedMaterialization = isInterruptedModelProfileMaterialization({
+			sessionId: sessionManager.getSessionId(),
+			persistedChain: persistedDefaultChain,
+			persistedChainEntryId,
+			ownership: materializationReceiptDigest !== undefined ? readDurableModelProfileOwnership(settings) : undefined,
+			receiptDigest: materializationReceiptDigest,
+			currentDefaultEntries: settingsDefaultEntries,
+		});
 		const defaultModelEntries =
 			resumeModelBehavior === "useCurrentDefault"
 				? []
-				: persistedDefaultChain?.entries && persistedDefaultChain.entries.length > 0
-					? persistedDefaultChain.entries
-					: existingSession.models.default
-						? [existingSession.models.default]
-						: [];
+				: interruptedMaterialization
+					? settingsDefaultEntries
+					: persistedDefaultChain?.entries && persistedDefaultChain.entries.length > 0
+						? persistedDefaultChain.entries
+						: existingSession.models.default
+							? [existingSession.models.default]
+							: [];
 		// An opt-in resume holds a registry reservation from saved-model cleanup through
 		// selection, so another context's refresh cannot republish its rows in between.
 		// Extension loading runs unreserved; late recovery reserves and cleans again.

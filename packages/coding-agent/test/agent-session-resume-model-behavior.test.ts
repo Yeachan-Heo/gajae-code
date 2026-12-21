@@ -2,9 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { Effort, getBundledModel, type Model } from "@gajae-code/ai";
+import { materializeActiveModelProfileAssignments } from "@gajae-code/coding-agent/config/model-profile-activation";
+import { MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY } from "@gajae-code/coding-agent/config/model-profile-ownership";
 import type { ModelProfileDefinition } from "@gajae-code/coding-agent/config/model-profiles";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { AgentRegistry } from "@gajae-code/coding-agent/registry/agent-registry";
+import { createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
@@ -58,6 +62,98 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		await targetSession.sessionManager.ensureOnDisk();
 		await targetSession.sessionManager.flush();
 		return sessionFile;
+	}
+
+	async function commitInterruptedMaterialization(input: {
+		sessionId: string;
+		previousChain: { entries: readonly string[]; origin: string; identity?: string; explicitHead: boolean };
+		settings: Settings;
+		model: Model;
+		thinkingLevel: AgentSession["thinkingLevel"];
+		nextDefault: Model;
+	}): Promise<void> {
+		const nextSelector = `${input.nextDefault.provider}/${input.nextDefault.id}`;
+		input.settings.override("modelRoles", { default: nextSelector });
+		const crashSession = {
+			sessionId: input.sessionId,
+			sessionManager: targetSession!.sessionManager,
+			model: input.model,
+			thinkingLevel: input.thinkingLevel,
+			modelRegistry,
+			getMaterializableModelProfile: () => "resume-materialization-profile",
+			getActiveModelProfile: () => "resume-materialization-profile",
+			getConfiguredModelChain: () => input.previousChain.entries,
+			getConfiguredModelChainState: () => input.previousChain,
+			setConfiguredModelChain: () => {
+				throw new Error("simulated crash after durable settings commit");
+			},
+			dispose: async () => {},
+		};
+		await expect(
+			materializeActiveModelProfileAssignments({
+				session: crashSession,
+				settings: input.settings,
+				assignments: new Map([["default", nextSelector]]),
+			}),
+		).rejects.toMatchObject({ code: "model_profile_apply_committed" });
+		input.settings.clearOverride("modelRoles");
+		input.settings.clearOverride("task.agentModelOverrides");
+	}
+
+	function readRoleWriteGenerations(settings: Settings): Record<string, unknown> {
+		const roleWrites = settings.getGlobal("modelProfile.roleWrites") as unknown as {
+			schemaVersion?: unknown;
+			generations?: Record<string, unknown>;
+		};
+		expect(roleWrites.schemaVersion).toBe(1);
+		expect(roleWrites).not.toHaveProperty("materialization");
+		return roleWrites.generations ?? {};
+	}
+
+	function expectDigestOnlyMaterializationEvidence(
+		settings: Settings,
+		sessionId: string,
+		forbiddenSelectors: readonly string[],
+	): void {
+		const generations = readRoleWriteGenerations(settings);
+		const evidenceKeys = Object.keys(generations).filter(
+			key => !key.startsWith("modelRoles:") && !key.startsWith("task.agentModelOverrides:"),
+		);
+		expect(evidenceKeys).toEqual([MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY]);
+		const digest = generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY];
+		expect(typeof digest).toBe("number");
+		expect(Number.isSafeInteger(digest)).toBe(true);
+		expect(digest as number).toBeGreaterThanOrEqual(0);
+		const serialized = JSON.stringify(settings.getGlobal("modelProfile.roleWrites"));
+		expect(serialized).not.toContain(sessionId);
+		for (const selector of forbiddenSelectors) expect(serialized).not.toContain(selector);
+	}
+
+	async function createSdkColdSession(sessionFile: string, settings: Settings): Promise<AgentSession> {
+		const manager = await SessionManager.open(sessionFile);
+		const created = await createAgentSession({
+			cwd: tempDir.path(),
+			agentDir: tempDir.path(),
+			authStorage,
+			modelRegistry,
+			settings,
+			sessionManager: manager,
+			agentId: `resume-cold-${crypto.randomUUID()}`,
+			agentRegistry: new AgentRegistry(),
+			disableExtensionDiscovery: true,
+			extensions: [],
+			skills: [],
+			rules: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			toolNames: [],
+			skipPythonPreflight: true,
+			deferOptionalModelRefresh: true,
+		});
+		return created.session;
 	}
 
 	it("keeps the session's saved model by default when the global default changes", async () => {
@@ -611,7 +707,7 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		expect(session.thinkingLevel).toBe(Effort.Medium);
 	});
 
-	it("drops a stale modelRoles chain left by an interrupted profile materialization", async () => {
+	it("recovers a stale modelRoles chain left by an interrupted profile materialization", async () => {
 		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
 		const settings = Settings.isolated({ "compaction.enabled": false });
@@ -621,10 +717,22 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		await targetSession!.sessionManager.ensureOnDisk();
 		await targetSession!.sessionManager.flush();
 
-		// Materialization commits durable role settings before it appends the matching
-		// session chain. The process dies in that window, so the journal still records
-		// the pre-materialization default while `modelRoles.default` is already new.
-		settings.setModelRole("default", `${opus.provider}/${opus.id}`);
+		// Materialization commits durable role settings and its receipt before it
+		// appends the matching session chain. The process dies in that window, so
+		// the journal still records the pre-materialization default while
+		// `modelRoles.default` is already new.
+		await commitInterruptedMaterialization({
+			sessionId: targetSession!.sessionManager.getSessionId(),
+			previousChain: targetSession!.getConfiguredModelChainState("default")!,
+			settings,
+			model: sonnet,
+			thinkingLevel: targetSession!.thinkingLevel,
+			nextDefault: opus,
+		});
+		expectDigestOnlyMaterializationEvidence(settings, targetSession!.sessionManager.getSessionId(), [
+			`${sonnet.provider}/${sonnet.id}`,
+			`${opus.provider}/${opus.id}`,
+		]);
 
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
@@ -636,5 +744,324 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		expect(await session.switchSession(targetFile)).toBe(true);
 		expect(session.model?.id).toBe(opus.id);
 		expect(session.getConfiguredModelChain?.("default")).toEqual([`${opus.provider}/${opus.id}`]);
+	});
+
+	it("does not recover when the same previous chain value is reselected by a newer chain entry", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const settings = Settings.isolated({ "compaction.enabled": false });
+
+		const targetFile = await createPersistedTarget(sonnet, settings);
+		targetSession!.setConfiguredModelChain("default", [`${sonnet.provider}/${sonnet.id}`], "modelRoles");
+		await targetSession!.sessionManager.ensureOnDisk();
+		await targetSession!.sessionManager.flush();
+		await commitInterruptedMaterialization({
+			sessionId: targetSession!.sessionManager.getSessionId(),
+			previousChain: targetSession!.getConfiguredModelChainState("default")!,
+			settings,
+			model: sonnet,
+			thinkingLevel: targetSession!.thinkingLevel,
+			nextDefault: opus,
+		});
+
+		// Reselect the same selector and origin, producing a new chain entry id.
+		targetSession!.setConfiguredModelChain("default", [`${sonnet.provider}/${sonnet.id}`], "modelRoles");
+		await targetSession!.sessionManager.ensureOnDisk();
+		await targetSession!.sessionManager.flush();
+
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings,
+			modelRegistry,
+		});
+
+		expect(await session.switchSession(targetFile)).toBe(true);
+		expect(session.model?.id).toBe(sonnet.id);
+		expect(session.getConfiguredModelChain?.("default")).toEqual([`${sonnet.provider}/${sonnet.id}`]);
+	});
+
+	it("removes stale materialization evidence when a later role write rewrites the ledger", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const haiku = getBundledModel("anthropic", "claude-haiku-4-5")!;
+		const settings = Settings.isolated({ "compaction.enabled": false });
+
+		const targetFile = await createPersistedTarget(sonnet, settings);
+		targetSession!.setConfiguredModelChain("default", [`${sonnet.provider}/${sonnet.id}`], "modelRoles");
+		await targetSession!.sessionManager.ensureOnDisk();
+		await targetSession!.sessionManager.flush();
+		await commitInterruptedMaterialization({
+			sessionId: targetSession!.sessionManager.getSessionId(),
+			previousChain: targetSession!.getConfiguredModelChainState("default")!,
+			settings,
+			model: sonnet,
+			thinkingLevel: targetSession!.thinkingLevel,
+			nextDefault: opus,
+		});
+
+		await settings.setGlobalModelRoleAndFlush("critic", `${haiku.provider}/${haiku.id}`);
+		const generations = readRoleWriteGenerations(settings);
+		expect(generations).not.toHaveProperty(MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY);
+		expect(generations["modelRoles:critic"]).toBe(1);
+
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings,
+			modelRegistry,
+		});
+
+		expect(await session.switchSession(targetFile)).toBe(true);
+		expect(session.model?.id).toBe(sonnet.id);
+		expect(session.getConfiguredModelChain?.("default")).toEqual([`${sonnet.provider}/${sonnet.id}`]);
+	});
+
+	it("preserves a modelRoles chain on a normal keep save without materialization evidence", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const settings = Settings.isolated({ "compaction.enabled": false });
+
+		const targetFile = await createPersistedTarget(sonnet, settings);
+		targetSession!.setConfiguredModelChain("default", [`${sonnet.provider}/${sonnet.id}`], "modelRoles");
+		await targetSession!.sessionManager.ensureOnDisk();
+		await targetSession!.sessionManager.flush();
+
+		// A normal global default save is not an interrupted materialization.
+		settings.setModelRole("default", `${opus.provider}/${opus.id}`);
+
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings,
+			modelRegistry,
+		});
+
+		expect(await session.switchSession(targetFile)).toBe(true);
+		expect(session.model?.id).toBe(sonnet.id);
+		expect(session.getConfiguredModelChain?.("default")).toEqual([`${sonnet.provider}/${sonnet.id}`]);
+	});
+
+	it("excludes materialization evidence for another session", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const settings = Settings.isolated({ "compaction.enabled": false });
+
+		await createPersistedTarget(sonnet, settings);
+		targetSession!.setConfiguredModelChain("default", [`${sonnet.provider}/${sonnet.id}`], "modelRoles");
+		await targetSession!.sessionManager.ensureOnDisk();
+		await targetSession!.sessionManager.flush();
+		const otherSessionId = targetSession!.sessionManager.getSessionId();
+		const otherChain = targetSession!.getConfiguredModelChainState("default")!;
+
+		const targetFile = await (async () => {
+			const persisted = new AgentSession({
+				agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+				sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+				settings,
+				modelRegistry,
+			});
+			await persisted.setModel(sonnet, "default", { cause: "restore" });
+			persisted.setConfiguredModelChain("default", [`${sonnet.provider}/${sonnet.id}`], "modelRoles");
+			const file = persisted.sessionFile;
+			if (!file) throw new Error("Expected persisted target session");
+			await persisted.sessionManager.ensureOnDisk();
+			await persisted.sessionManager.flush();
+			await persisted.dispose();
+			return file;
+		})();
+
+		await commitInterruptedMaterialization({
+			sessionId: otherSessionId,
+			previousChain: otherChain,
+			settings,
+			model: sonnet,
+			thinkingLevel: targetSession!.thinkingLevel,
+			nextDefault: opus,
+		});
+
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings,
+			modelRegistry,
+		});
+
+		expect(await session.switchSession(targetFile)).toBe(true);
+		expect(session.model?.id).toBe(sonnet.id);
+		expect(session.getConfiguredModelChain?.("default")).toEqual([`${sonnet.provider}/${sonnet.id}`]);
+	});
+
+	it("excludes materialization evidence after the settings change later", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const haiku = getBundledModel("anthropic", "claude-haiku-4-5")!;
+		const settings = Settings.isolated({ "compaction.enabled": false });
+
+		const targetFile = await createPersistedTarget(sonnet, settings);
+		targetSession!.setConfiguredModelChain("default", [`${sonnet.provider}/${sonnet.id}`], "modelRoles");
+		await targetSession!.sessionManager.ensureOnDisk();
+		await targetSession!.sessionManager.flush();
+		await commitInterruptedMaterialization({
+			sessionId: targetSession!.sessionManager.getSessionId(),
+			previousChain: targetSession!.getConfiguredModelChainState("default")!,
+			settings,
+			model: sonnet,
+			thinkingLevel: targetSession!.thinkingLevel,
+			nextDefault: opus,
+		});
+
+		settings.setModelRole("default", `${haiku.provider}/${haiku.id}`);
+
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings,
+			modelRegistry,
+		});
+
+		expect(await session.switchSession(targetFile)).toBe(true);
+		expect(session.model?.id).toBe(sonnet.id);
+		expect(session.getConfiguredModelChain?.("default")).toEqual([`${sonnet.provider}/${sonnet.id}`]);
+	});
+
+	it("excludes materialization evidence after the persisted chain changes later", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const haiku = getBundledModel("anthropic", "claude-haiku-4-5")!;
+		const settings = Settings.isolated({ "compaction.enabled": false });
+
+		const targetFile = await createPersistedTarget(sonnet, settings);
+		targetSession!.setConfiguredModelChain("default", [`${sonnet.provider}/${sonnet.id}`], "modelRoles");
+		await targetSession!.sessionManager.ensureOnDisk();
+		await targetSession!.sessionManager.flush();
+		await commitInterruptedMaterialization({
+			sessionId: targetSession!.sessionManager.getSessionId(),
+			previousChain: targetSession!.getConfiguredModelChainState("default")!,
+			settings,
+			model: sonnet,
+			thinkingLevel: targetSession!.thinkingLevel,
+			nextDefault: opus,
+		});
+
+		targetSession!.setConfiguredModelChain("default", [`${haiku.provider}/${haiku.id}`], "modelRoles");
+		await targetSession!.sessionManager.ensureOnDisk();
+		await targetSession!.sessionManager.flush();
+
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings,
+			modelRegistry,
+		});
+
+		expect(await session.switchSession(targetFile)).toBe(true);
+		expect(session.model?.id).toBe(haiku.id);
+		expect(session.getConfiguredModelChain?.("default")).toEqual([`${haiku.provider}/${haiku.id}`]);
+	});
+
+	it("applies the same interrupted-materialization determination on SDK cold open", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const settings = Settings.isolated({ "compaction.enabled": false });
+
+		const targetFile = await createPersistedTarget(sonnet, settings);
+		targetSession!.setConfiguredModelChain("default", [`${sonnet.provider}/${sonnet.id}`], "modelRoles");
+		await targetSession!.sessionManager.ensureOnDisk();
+		await targetSession!.sessionManager.flush();
+		await commitInterruptedMaterialization({
+			sessionId: targetSession!.sessionManager.getSessionId(),
+			previousChain: targetSession!.getConfiguredModelChainState("default")!,
+			settings,
+			model: sonnet,
+			thinkingLevel: targetSession!.thinkingLevel,
+			nextDefault: opus,
+		});
+
+		const cold = await createSdkColdSession(targetFile, settings);
+		session = cold;
+		expect(cold.model?.id).toBe(opus.id);
+	});
+
+	it("does not write on SDK cold open of a read-only snapshot", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const settings = Settings.isolated({ "compaction.enabled": false, "sessionMemory.mode": "off" });
+
+		const targetFile = await createPersistedTarget(sonnet, settings);
+		targetSession!.setConfiguredModelChain("default", [`${sonnet.provider}/${sonnet.id}`], "modelRoles");
+		await targetSession!.sessionManager.ensureOnDisk();
+		await targetSession!.sessionManager.flush();
+		await commitInterruptedMaterialization({
+			sessionId: targetSession!.sessionManager.getSessionId(),
+			previousChain: targetSession!.getConfiguredModelChainState("default")!,
+			settings,
+			model: sonnet,
+			thinkingLevel: targetSession!.thinkingLevel,
+			nextDefault: opus,
+		});
+		const before = await Bun.file(targetFile).text();
+		const manager = await SessionManager.openReadOnlySnapshot(targetFile);
+		try {
+			const created = await createAgentSession({
+				cwd: tempDir.path(),
+				agentDir: tempDir.path(),
+				authStorage,
+				modelRegistry,
+				settings,
+				sessionManager: manager,
+				agentId: `resume-cold-ro-${crypto.randomUUID()}`,
+				agentRegistry: new AgentRegistry(),
+				disableExtensionDiscovery: true,
+				extensions: [],
+				skills: [],
+				rules: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				toolNames: [],
+				skipPythonPreflight: true,
+				deferOptionalModelRefresh: true,
+			});
+			session = created.session;
+			expect(session.model?.id).toBe(opus.id);
+			expect(await Bun.file(targetFile).text()).toBe(before);
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("does not write the recovered chain when the session manager is read-only", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const settings = Settings.isolated({ "compaction.enabled": false });
+
+		const targetFile = await createPersistedTarget(sonnet, settings);
+		targetSession!.setConfiguredModelChain("default", [`${sonnet.provider}/${sonnet.id}`], "modelRoles");
+		await targetSession!.sessionManager.ensureOnDisk();
+		await targetSession!.sessionManager.flush();
+		await commitInterruptedMaterialization({
+			sessionId: targetSession!.sessionManager.getSessionId(),
+			previousChain: targetSession!.getConfiguredModelChainState("default")!,
+			settings,
+			model: sonnet,
+			thinkingLevel: targetSession!.thinkingLevel,
+			nextDefault: opus,
+		});
+
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings,
+			modelRegistry,
+		});
+		vi.spyOn(session.sessionManager, "isReadOnlySnapshot").mockReturnValue(true);
+		const setConfiguredChain = vi.spyOn(session, "setConfiguredModelChain");
+
+		expect(await session.switchSession(targetFile)).toBe(true);
+		expect(session.model?.id).toBe(opus.id);
+		expect(setConfiguredChain).not.toHaveBeenCalled();
 	});
 });
