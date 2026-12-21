@@ -39,6 +39,7 @@ describe("encodeHerdrCoreStatus", () => {
 	it("writes the OSC 7501 grammar herdr-core parses", () => {
 		expect(encodeHerdrCoreStatus("working")).toBe("\x1b]7501;state=working:app=gjc\x1b\\");
 		expect(encodeHerdrCoreStatus("blocked")).toBe("\x1b]7501;state=blocked:kind=question:app=gjc\x1b\\");
+		expect(encodeHerdrCoreStatus("done")).toBe("\x1b]7501;state=done:app=gjc\x1b\\");
 		expect(encodeHerdrCoreStatus("clear")).toBe("\x1b]7501;state=clear:app=gjc\x1b\\");
 	});
 });
@@ -208,7 +209,7 @@ describe("installHerdrCoreStatusReporter", () => {
 		}
 	});
 
-	it("reports inside a direct Tern terminal and emits blocked/clear lifecycle transitions", () => {
+	it("reports done on turn completion inside a direct Tern terminal and emits blocked/clear lifecycle transitions", () => {
 		const source = eventSource();
 		const writes: string[] = [];
 		const syncWrites: string[] = [];
@@ -226,11 +227,76 @@ describe("installHerdrCoreStatusReporter", () => {
 			source.emit({ type: "tool_execution_end", toolName: "ask" });
 			source.emit({ type: "agent_end" });
 			reporter.release();
-			expect(writes).toEqual(reports("idle", "working", "blocked", "working", "idle"));
+			// Tern shows `done` (result ready) rather than resting `idle` after a turn.
+			expect(writes).toEqual(reports("idle", "working", "blocked", "working", "done"));
 			expect(syncWrites).toEqual(reports("clear"));
 		} finally {
 			process.removeListener("exit", reporter.release);
 		}
+	});
+
+	it("does not duplicate events when herdr-core and Tern detection overlap", () => {
+		const source = eventSource();
+		const writes: string[] = [];
+		const reporter = installHerdrCoreStatusReporter(source.subscribe, {
+			interactive: true,
+			env: { HC_TERMINAL_ID: "t7", TERM_PROGRAM: "tern" },
+			isTTY: () => true,
+			write: data => writes.push(data),
+			writeSync: data => writes.push(data),
+		});
+		if (!reporter) throw new Error("expected one reporter when detections overlap");
+		try {
+			source.emit({ type: "agent_start" });
+			source.emit({ type: "agent_start" });
+			source.emit({ type: "agent_end" });
+			reporter.release();
+			// herdr-core precedence: one reporter, one report per transition, idle completion.
+			expect(writes).toEqual(reports("idle", "working", "idle", "clear"));
+		} finally {
+			process.removeListener("exit", reporter.release);
+		}
+	});
+
+	it("preserves herdr-core lifecycle for a non-Tern TERM_PROGRAM", () => {
+		const source = eventSource();
+		const writes: string[] = [];
+		const reporter = installHerdrCoreStatusReporter(source.subscribe, {
+			interactive: true,
+			env: { HC_TERMINAL_ID: "t7", TERM_PROGRAM: "kitty" },
+			isTTY: () => true,
+			write: data => writes.push(data),
+			writeSync: data => writes.push(data),
+		});
+		if (!reporter) throw new Error("expected a reporter inside an hc terminal");
+		try {
+			source.emit({ type: "agent_start" });
+			source.emit({ type: "tool_execution_start", toolName: "ask" });
+			source.emit({ type: "tool_execution_end", toolName: "ask" });
+			source.emit({ type: "agent_end" });
+			reporter.release();
+			expect(writes).toEqual(reports("idle", "working", "blocked", "working", "idle", "clear"));
+		} finally {
+			process.removeListener("exit", reporter.release);
+		}
+	});
+
+	it("writes nothing to ACP stdio, whose stdout is the protocol channel", () => {
+		// `gjc acp` under a Tern terminal: the ACP branch never installs the reporter,
+		// and a non-interactive run cannot put OSC bytes on the JSON-RPC stream even
+		// when stdout happens to be a TTY.
+		const source = eventSource();
+		const writes: string[] = [];
+		const reporter = installHerdrCoreStatusReporter(source.subscribe, {
+			interactive: false,
+			env: { TERM_PROGRAM: "tern" },
+			isTTY: () => true,
+			write: data => writes.push(data),
+			writeSync: data => writes.push(data),
+		});
+		expect(reporter).toBeNull();
+		expect(source.attached).toBe(false);
+		expect(writes).toEqual([]);
 	});
 
 	it("stays disabled in non-interactive, non-TTY, multiplexed, or opted-out Tern sessions", () => {
