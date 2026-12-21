@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { redactCrashSecrets, redactCrashSecretsPreservingLines, redactCrashSecretsV1 } from "../src/crash-redaction";
+import { redactCrashSecretsV1 as redactCrashSecretsV1Frozen } from "../src/crash-redaction-v3";
 
 const REFERENCE_BARE_AWS_SECRET_KEY_PATTERN =
 	/(?<![A-Za-z0-9/+])(?=[A-Za-z0-9/+]{0,39}[/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])/g;
@@ -257,6 +258,21 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("masks even-backslash unterminated backtick values with a lone trailing backslash at EOF", () => {
+		const redacted = "«redacted»";
+		const evenBacktickOpener = "\\\\`";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const key of ["password", "api_key", "userPassword", "userApiKey"]) {
+				for (const newline of ["", "\n", "\r\n"]) {
+					const input = `${key}=${evenBacktickOpener}opaque-secret\\${newline}`;
+					const expected = `${key}=${evenBacktickOpener}${redacted}${newline}`;
+					expect(redact(input)).toBe(expected);
+					expect(redact(input)).not.toContain("opaque-secret");
+				}
+			}
+		}
+	});
+
 	it("keeps odd-backslash and unclosed quoted credentials masked through EOF", () => {
 		const redacted = "«redacted»";
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
@@ -439,6 +455,27 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		);
 		expect(redactCrashSecrets("pw=secret123")).toBe("pw=«redacted»");
 		expect(redactCrashSecrets("userPw=secret123")).toBe("userPw=«redacted»");
+	});
+
+	it("keeps v1 quoting behavior frozen to dev and the frozen v3 normalizer", () => {
+		const backslash = "\\";
+		const evenBackslash = backslash.repeat(2);
+		const evenBacktickOpener = `${evenBackslash}\``;
+		const cases: Array<[string, string]> = [
+			[`password=${evenBacktickOpener}first\` note=keep`, `password=${evenBacktickOpener}«redacted»`],
+			[`password=${evenBackslash}"first" note=keep`, `password=${evenBackslash}"«redacted»`],
+			[`password=${evenBackslash}'first' note=keep`, `password=${evenBackslash}'«redacted»`],
+			[`password=${evenBacktickOpener}opaque-secret${backslash}`, `password=${evenBacktickOpener}«redacted»`],
+			[`userPassword=${evenBacktickOpener}first\` note=keep`, `userPassword=${evenBacktickOpener}«redacted»`],
+			[
+				`userPassword=${evenBacktickOpener}opaque-secret${backslash}`,
+				`userPassword=${evenBacktickOpener}«redacted»`,
+			],
+		];
+		for (const [input, expected] of cases) {
+			expect(redactCrashSecretsV1(input)).toBe(expected);
+			expect(redactCrashSecretsV1(input)).toBe(redactCrashSecretsV1Frozen(input));
+		}
 	});
 
 	it("matches the bare 40-char AWS secret key regex identically across edge cases and seeded inputs", () => {

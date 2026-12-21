@@ -128,7 +128,11 @@ interface CredentialRedactionRules {
 	readonly camelEscapedBacktickUnclosedPattern: RegExp;
 }
 
-function createCredentialRedactionRules(keyLabels: string, camelSimpleSuffixes: string): CredentialRedactionRules {
+function createCredentialRedactionRules(
+	keyLabels: string,
+	camelSimpleSuffixes: string,
+	historicalV1 = false,
+): CredentialRedactionRules {
 	const keyPattern = `(?:[A-Za-z0-9][A-Za-z0-9_.-]*[_.-])?(?:${keyLabels})`;
 	const camelKeyPattern = `(?:(?:${CREDENTIAL_CAMEL_COMPOUND_PREFIX}|${CREDENTIAL_CAMEL_MULTI_PREFIX})(?:${CREDENTIAL_CAMEL_COMPOUND_SUFFIXES})|(?:${CREDENTIAL_CAMEL_PREFIX}|${CREDENTIAL_CAMEL_MULTI_PREFIX})(?:${camelSimpleSuffixes}))`;
 	const assignmentPrefix = String.raw`(?<![A-Za-z0-9_.-])((?:\\*["'\x60]?-*)(?:${keyPattern})(?:\\*["'\x60]?\s*[=:]\s*))`;
@@ -136,7 +140,13 @@ function createCredentialRedactionRules(keyLabels: string, camelSimpleSuffixes: 
 	const whitespaceFollowingFieldPattern = String.raw`[ \t]+(?:${keyLabels}|(?<!(?:^|[^A-Za-z0-9_.=:-])${CREDENTIAL_COMPOUND_FIELD_PREFIX}[ \t])[A-Za-z][A-Za-z0-9_.-]{0,127})[ \t]*[=:]`;
 	const followingFieldPattern = String.raw`(?:[,;][ \t]*[A-Za-z][A-Za-z0-9_. \t-]{0,127}[ \t]*[=:]|${whitespaceFollowingFieldPattern})`;
 	const unquotedValuePatternBody = String.raw`(?:(?!\\+n|\\+r\\+n|${followingFieldPattern})(?:\\[^\r\n]|[^\s"'\x60}\]]))(?:(?!\\+n|\\+r\\+n|${followingFieldPattern})(?:\\[^\r\n]|[^\r\n"'}\]]))*`;
-	const valuePatternBody = String.raw`(?:(\\+")((?:\\[^\r\n]|[^"\\\r\n])*?)(\\+")${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|((?<!\\)(?:\\\\)+")((?:\\[^\r\n]|[^"\\\r\n])*)(")${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(")((?:\\[^\r\n]|[^"\\\r\n])*)(")${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\\+')((?:\\[^\r\n]|[^'\\\r\n])*?)(\\+')${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|((?<!\\)(?:\\\\)+')((?:\\[^\r\n]|[^'\\\r\n])*)(')${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(')((?:\\[^\r\n]|[^'\\\r\n])*)(')${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)(\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\\+")([^\r\n]*)(?=\r?\n|$)|(")([^\r\n]*)(?=\r?\n|$)|(\\+')([^\r\n]*)(?=\r?\n|$)|(')([^\r\n]*)(?=\r?\n|$)|(\x60)([^\r\n]*)(?=\r?\n|$)|(${unquotedValuePatternBody}))`;
+	const evenDoubleBranch = historicalV1
+		? ""
+		: String.raw`((?<!\\)(?:\\\\)+")((?:\\[^\r\n]|[^"\\\r\n])*)(")${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|`;
+	const evenSingleBranch = historicalV1
+		? ""
+		: String.raw`((?<!\\)(?:\\\\)+')((?:\\[^\r\n]|[^'\\\r\n])*)(')${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|`;
+	const valuePatternBody = String.raw`(?:(\\+")((?:\\[^\r\n]|[^"\\\r\n])*?)(\\+")${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|${evenDoubleBranch}(")((?:\\[^\r\n]|[^"\\\r\n])*)(")${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\\+')((?:\\[^\r\n]|[^'\\\r\n])*?)(\\+')${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|${evenSingleBranch}(')((?:\\[^\r\n]|[^'\\\r\n])*)(')${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)(\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\\+")([^\r\n]*)(?=\r?\n|$)|(")([^\r\n]*)(?=\r?\n|$)|(\\+')([^\r\n]*)(?=\r?\n|$)|(')([^\r\n]*)(?=\r?\n|$)|(\x60)([^\r\n]*)(?=\r?\n|$)|(${unquotedValuePatternBody}))`;
 	return {
 		keySuffix: new RegExp(`^${keyPattern}$`, "i"),
 		camelKeySuffix: new RegExp(`^${camelKeyPattern}$`),
@@ -163,28 +173,40 @@ function createCredentialRedactionRules(keyLabels: string, camelSimpleSuffixes: 
 			String.raw`${camelAssignmentPrefix}(\\+\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*?)(\\+\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}`,
 			"g",
 		),
-		evenBacktickValuePattern: new RegExp(
-			String.raw`${assignmentPrefix}((?<!\\)(?:\\\\)+\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)((?<!\\)\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}`,
-			"gi",
-		),
-		camelEvenBacktickValuePattern: new RegExp(
-			String.raw`${camelAssignmentPrefix}((?<!\\)(?:\\\\)+\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)((?<!\\)\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}`,
-			"g",
-		),
-		evenBacktickUnclosedPattern: new RegExp(
-			String.raw`${assignmentPrefix}((?<!\\)(?:\\\\)+\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)(?=\r?\n|$)`,
-			"gi",
-		),
-		camelEvenBacktickUnclosedPattern: new RegExp(
-			String.raw`${camelAssignmentPrefix}((?<!\\)(?:\\\\)+\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)(?=\r?\n|$)`,
-			"g",
-		),
+		evenBacktickValuePattern: historicalV1
+			? /(?!)/gi
+			: new RegExp(
+					String.raw`${assignmentPrefix}((?<!\\)(?:\\\\)+\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)((?<!\\)\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}`,
+					"gi",
+				),
+		camelEvenBacktickValuePattern: historicalV1
+			? /(?!)/g
+			: new RegExp(
+					String.raw`${camelAssignmentPrefix}((?<!\\)(?:\\\\)+\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)((?<!\\)\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}`,
+					"g",
+				),
+		evenBacktickUnclosedPattern: historicalV1
+			? /(?!)/gi
+			: new RegExp(
+					String.raw`${assignmentPrefix}((?<!\\)(?:\\\\)+\x60)((?:\\[^\r\n]|[^\x60\\\r\n]|\\(?=\r?\n|$))*)(?=\r?\n|$)`,
+					"gi",
+				),
+		camelEvenBacktickUnclosedPattern: historicalV1
+			? /(?!)/g
+			: new RegExp(
+					String.raw`${camelAssignmentPrefix}((?<!\\)(?:\\\\)+\x60)((?:\\[^\r\n]|[^\x60\\\r\n]|\\(?=\r?\n|$))*)(?=\r?\n|$)`,
+					"g",
+				),
 		escapedBacktickUnclosedPattern: new RegExp(
-			String.raw`${assignmentPrefix}((?:\\\\)*\\\x60)((?:(?!\\+\x60)[^\r\n])*)(?=\r?\n|$)`,
+			historicalV1
+				? String.raw`${assignmentPrefix}(\\+\x60)((?:(?!\\+\x60)[^\r\n])*)(?=\r?\n|$)`
+				: String.raw`${assignmentPrefix}((?:\\\\)*\\\x60)((?:(?!\\+\x60)[^\r\n])*)(?=\r?\n|$)`,
 			"gi",
 		),
 		camelEscapedBacktickUnclosedPattern: new RegExp(
-			String.raw`${camelAssignmentPrefix}((?:\\\\)*\\\x60)((?:(?!\\+\x60)[^\r\n])*)(?=\r?\n|$)`,
+			historicalV1
+				? String.raw`${camelAssignmentPrefix}(\\+\x60)((?:(?!\\+\x60)[^\r\n])*)(?=\r?\n|$)`
+				: String.raw`${camelAssignmentPrefix}((?:\\\\)*\\\x60)((?:(?!\\+\x60)[^\r\n])*)(?=\r?\n|$)`,
 			"g",
 		),
 	};
@@ -194,10 +216,12 @@ const CURRENT_CREDENTIAL_REDACTION_RULES = createCredentialRedactionRules(
 	CREDENTIAL_KEY_LABELS,
 	CREDENTIAL_CAMEL_SIMPLE_SUFFIXES,
 );
-// Historical v1 fingerprints were computed before these two short aliases were recognized.
+// Historical v1 fingerprints were computed before these two short aliases and
+// the even-backslash quoting rules were recognized.
 const V1_CREDENTIAL_REDACTION_RULES = createCredentialRedactionRules(
 	CREDENTIAL_KEY_LABELS_V1,
 	CREDENTIAL_CAMEL_SIMPLE_SUFFIXES_V1,
+	true,
 );
 // Match Cookie headers preceded by non-credential-char OR literal escaped newline (serialized form).
 // Historical whitespace behavior is immutable for v1 crash fingerprints.
@@ -538,7 +562,7 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 			}
 			redacted = redacted.replace(
 				rules.valuePattern,
-				rules === V1_CREDENTIAL_REDACTION_RULES ? redactCredentialValue : redactCredentialValuePreservingSource,
+				rules === V1_CREDENTIAL_REDACTION_RULES ? redactCredentialValueV1 : redactCredentialValuePreservingSource,
 			);
 		}
 		if (rules.camelAssignmentCandidatePattern.test(redacted)) {
@@ -564,7 +588,7 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 			}
 			redacted = redacted.replace(
 				rules.camelValuePattern,
-				rules === V1_CREDENTIAL_REDACTION_RULES ? redactCredentialValue : redactCredentialValuePreservingSource,
+				rules === V1_CREDENTIAL_REDACTION_RULES ? redactCredentialValueV1 : redactCredentialValuePreservingSource,
 			);
 		}
 	}
@@ -875,6 +899,72 @@ function redactCredentialValue(
 		return `${prefix}${unclosedBacktickOpen}«redacted»`;
 	}
 	return `${prefix}«redacted»`;
+}
+
+function redactCredentialValueV1(
+	_match: string,
+	prefix: string,
+	escapedDoubleOpen: string | undefined,
+	escapedDoubleQuoted: string | undefined,
+	escapedDoubleClose: string | undefined,
+	doubleOpen: string | undefined,
+	doubleQuoted: string | undefined,
+	doubleClose: string | undefined,
+	escapedSingleOpen: string | undefined,
+	escapedSingleQuoted: string | undefined,
+	escapedSingleClose: string | undefined,
+	singleOpen: string | undefined,
+	singleQuoted: string | undefined,
+	singleClose: string | undefined,
+	backtickOpen: string | undefined,
+	backtickQuoted: string | undefined,
+	backtickClose: string | undefined,
+	unclosedEscapedDoubleOpen: string | undefined,
+	unclosedEscapedDoubleQuoted: string | undefined,
+	unclosedDoubleOpen: string | undefined,
+	unclosedDoubleQuoted: string | undefined,
+	unclosedEscapedSingleOpen: string | undefined,
+	unclosedEscapedSingleQuoted: string | undefined,
+	unclosedSingleOpen: string | undefined,
+	unclosedSingleQuoted: string | undefined,
+	unclosedBacktickOpen: string | undefined,
+	unclosedBacktickQuoted: string | undefined,
+): string {
+	return redactCredentialValue(
+		_match,
+		prefix,
+		escapedDoubleOpen,
+		escapedDoubleQuoted,
+		escapedDoubleClose,
+		undefined,
+		undefined,
+		undefined,
+		doubleOpen,
+		doubleQuoted,
+		doubleClose,
+		escapedSingleOpen,
+		escapedSingleQuoted,
+		escapedSingleClose,
+		undefined,
+		undefined,
+		undefined,
+		singleOpen,
+		singleQuoted,
+		singleClose,
+		backtickOpen,
+		backtickQuoted,
+		backtickClose,
+		unclosedEscapedDoubleOpen,
+		unclosedEscapedDoubleQuoted,
+		unclosedDoubleOpen,
+		unclosedDoubleQuoted,
+		unclosedEscapedSingleOpen,
+		unclosedEscapedSingleQuoted,
+		unclosedSingleOpen,
+		unclosedSingleQuoted,
+		unclosedBacktickOpen,
+		unclosedBacktickQuoted,
+	);
 }
 
 function redactCredentialContainers(

@@ -218,6 +218,24 @@ describe("computeCrashFingerprint", () => {
 		);
 	});
 
+	it("pins historical v1 fingerprints for even-backslash quoted credentials", () => {
+		const backslash = "\\";
+		const evenBackslash = backslash.repeat(2);
+		const evenBacktickOpener = `${evenBackslash}\``;
+		const cases: Array<[string, string]> = [
+			[`password=${evenBacktickOpener}first\` note=keep`, "beca546df080b2839fe5b1fca860924a"],
+			[`password=${evenBackslash}"first" note=keep`, "1a7b9e330ef1197662ed784eed9f6125"],
+			[`password=${evenBackslash}'first' note=keep`, "e410c53f0ec76ac96d6ada4be2aa07db"],
+			[`password=${evenBacktickOpener}opaque-secret${backslash}`, "beca546df080b2839fe5b1fca860924a"],
+			[`userPassword=${evenBacktickOpener}opaque-secret${backslash}`, "844ad8a7186013429cd57d366594790b"],
+		];
+		for (const [message, expected] of cases) {
+			const historical = computeCrashFingerprintV1({ name: "Error", message, stack: "" }, OPTIONS);
+			expect(historical.version).toBe(1);
+			expect(historical.fingerprint).toBe(expected);
+		}
+	});
+
 	it("never hashes raw path or secret text (only its normalized form)", () => {
 		const withSecret = computeCrashFingerprint(
 			{ name: "Error", message: "credential sk-abcdefgh12345678 at /home/alice/x", stack: "" },
