@@ -471,6 +471,8 @@ export interface ExecutorOptions {
 	 * always-on MCP tools without the removed process-global singleton.
 	 */
 	parentMcpManager?: import("../runtime-mcp/manager").MCPManager;
+	/** The parent's conventional MCP autoload setting; `false` (`--no-mcp`) keeps a child without an inherited manager out of MCP-only discovery. */
+	parentEnableMcpAutoload?: boolean;
 	/** Parent session's task pool for nested sessions; shared to enforce session-tree-wide concurrency limits. */
 	parentTaskPool?: SessionTaskPool;
 }
@@ -2299,6 +2301,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					parentTaskPrefix: id,
 					inheritedAsyncJobManager: options.asyncJobManager,
 					inheritedMcpManager: options.parentMcpManager,
+					enableMcpAutoload: options.parentEnableMcpAutoload,
 					agentId: id,
 					agentDisplayName: agent.name,
 					agentRosterLabel: options.description,

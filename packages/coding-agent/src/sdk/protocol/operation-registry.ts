@@ -210,6 +210,8 @@ const globals = [
 		"session.revise",
 		"Revise a user entry in the same session through Broker authority, preserving sibling history.",
 	],
+	["G12", "session.exit_receipt", "Query the durable exit receipt for an exact session host identity."],
+	["G13", "session.acknowledge_exit_receipt", "Acknowledge one durable session exit receipt by its exact identity."],
 ] as const;
 
 // Q28 was folded into Q26; preserve the independent Q29/Q30 query identities.
@@ -711,20 +713,28 @@ export const OPERATIONS: readonly Operation[] = [
 							"revision_failed",
 							"provider_failed",
 						]
-					: id === "G02"
-						? ["endpoint_credential_forbidden"]
-						: id === "G10"
-							? ["invalid_input", "not_found", "idempotency_conflict", "lifecycle_pending", "terminal_uncertain"]
-							: ["G03", "G04", "G05"].includes(id)
+					: id === "G12" || id === "G13"
+						? ["invalid_input"]
+						: id === "G02"
+							? ["endpoint_credential_forbidden"]
+							: id === "G10"
 								? [
-										"invalid_request",
-										"unknown_model_profile",
-										"model_profile_registry_error",
-										"legacy_lifecycle_ambiguous",
+										"invalid_input",
+										"not_found",
+										"idempotency_conflict",
+										"lifecycle_pending",
+										"terminal_uncertain",
 									]
-								: ["G06", "G07", "G08"].includes(id)
-									? ["invalid_request", "legacy_lifecycle_ambiguous"]
-									: ["invalid_request"],
+								: ["G03", "G04", "G05"].includes(id)
+									? [
+											"invalid_request",
+											"unknown_model_profile",
+											"model_profile_registry_error",
+											"legacy_lifecycle_ambiguous",
+										]
+									: ["G06", "G07", "G08"].includes(id)
+										? ["invalid_request", "legacy_lifecycle_ambiguous"]
+										: ["invalid_request"],
 			adapterDispositions:
 				id === "G11"
 					? dispositions({
@@ -735,36 +745,45 @@ export const OPERATIONS: readonly Operation[] = [
 							acp: "prohibited",
 							daemonCli: "machine_only",
 						})
-					: id === "G02"
+					: id === "G12" || id === "G13"
 						? dispositions({
 								telegram: "prohibited",
 								discord: "prohibited",
 								slack: "prohibited",
 								mcp: "prohibited",
-								acp: "machine_only",
-								daemonCli: "machine_only",
+								acp: "prohibited",
+								daemonCli: "generic_safe",
 							})
-						: id === "G10"
+						: id === "G02"
 							? dispositions({
 									telegram: "prohibited",
 									discord: "prohibited",
 									slack: "prohibited",
 									mcp: "prohibited",
-									acp: "prohibited",
-									daemonCli: "generic_safe",
+									acp: "machine_only",
+									daemonCli: "machine_only",
 								})
-							: id === "G09"
+							: id === "G10"
 								? dispositions({
 										telegram: "prohibited",
 										discord: "prohibited",
 										slack: "prohibited",
 										mcp: "prohibited",
 										acp: "prohibited",
-										daemonCli: "prohibited",
+										daemonCli: "generic_safe",
 									})
-								: ["G03", "G04", "G05", "G06", "G07", "G08"].includes(id)
-									? dispositions({ telegram: "prohibited", discord: "prohibited", slack: "prohibited" })
-									: dispositions(),
+								: id === "G09"
+									? dispositions({
+											telegram: "prohibited",
+											discord: "prohibited",
+											slack: "prohibited",
+											mcp: "prohibited",
+											acp: "prohibited",
+											daemonCli: "prohibited",
+										})
+									: ["G03", "G04", "G05", "G06", "G07", "G08"].includes(id)
+										? dispositions({ telegram: "prohibited", discord: "prohibited", slack: "prohibited" })
+										: dispositions(),
 			testIds: ["packages/coding-agent/test/sdk-operation-inventory.test.ts"],
 		};
 	}),

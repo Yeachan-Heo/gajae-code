@@ -13,6 +13,7 @@ import {
 import type { TreeFilterMode } from "../../config/settings-schema";
 import { theme } from "../../modes/theme/theme";
 import { matchesAppInterrupt } from "../../modes/utils/keybinding-matchers";
+import { isSilentAbort } from "../../session/messages";
 import type { SessionTreeNode } from "../../session/session-manager";
 import { shortenPath } from "../../tools/render-utils";
 import { DynamicBorder } from "./dynamic-border";
@@ -289,9 +290,13 @@ class TreeList implements Component {
 			// Skip assistant messages with only tool calls (no text) unless error/aborted
 			// Always show current leaf so active position is visible
 			if (entry.type === "message" && entry.message.role === "assistant" && !isCurrentLeaf) {
-				const msg = entry.message as { stopReason?: string; content?: unknown };
+				const msg = entry.message as { stopReason?: string; content?: unknown; errorMessage?: string };
 				const hasText = this.#hasTextContent(msg.content);
-				const isErrorOrAborted = msg.stopReason && msg.stopReason !== "stop" && msg.stopReason !== "toolUse";
+				const isErrorOrAborted =
+					msg.stopReason &&
+					msg.stopReason !== "stop" &&
+					msg.stopReason !== "toolUse" &&
+					!isSilentAbort(msg.errorMessage);
 				// Only hide if no text AND not an error/aborted message
 				if (!hasText && !isErrorOrAborted) {
 					return false;
@@ -572,11 +577,12 @@ class TreeList implements Component {
 				} else if (role === "assistant") {
 					const msgWithContent = msg as { content?: unknown; stopReason?: string; errorMessage?: string };
 					const textContent = normalize(this.#extractContent(msgWithContent.content));
+					const silentAbort = isSilentAbort(msgWithContent.errorMessage);
 					if (textContent) {
 						result = theme.fg("success", "assistant: ") + textContent;
-					} else if (msgWithContent.stopReason === "aborted") {
+					} else if (msgWithContent.stopReason === "aborted" && !silentAbort) {
 						result = theme.fg("success", "assistant: ") + theme.fg("muted", "(aborted)");
-					} else if (msgWithContent.errorMessage) {
+					} else if (msgWithContent.errorMessage && !silentAbort) {
 						const errMsg = normalize(msgWithContent.errorMessage).slice(0, 80);
 						result = theme.fg("success", "assistant: ") + theme.fg("error", errMsg);
 					} else {

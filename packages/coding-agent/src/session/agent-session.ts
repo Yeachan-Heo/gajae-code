@@ -79,6 +79,7 @@ import {
 	estimateTextTokensHeuristic,
 	generateBranchSummary,
 	generateHandoff,
+	getAnthropicNativeCompactionProviderPayload,
 	getRemoteCompactionToReExpand,
 	IMAGE_TOKEN_ESTIMATE,
 	isDefaultAutoThresholdCeilingApplied,
@@ -137,6 +138,7 @@ import {
 	isFastModeEffectiveForProvider,
 	isImageOnlyModel,
 	isSqliteError,
+	isThinkingPrefixInvalidated,
 	isUsageLimitError,
 	modelSupportsMaintenanceCalls,
 	modelSupportsServiceTier,
@@ -245,6 +247,7 @@ import {
 	hasFsCode,
 	isEacces,
 	isEnoent,
+	isRecord,
 	isUnexpectedSocketCloseMessage,
 	logger,
 	prompt,
@@ -278,6 +281,7 @@ import {
 	finishPreparedModelProfileActivation,
 	getModelAssignmentPatches,
 	getModelProfileAssignmentMaterializationPatches,
+	type MaterializationRoleBaseline,
 	ModelProfileCredentialError,
 	materializeActiveModelProfileAssignment,
 	type PreparedModelProfileActivation,
@@ -294,12 +298,19 @@ import {
 	validateModelProfileName,
 } from "../config/model-profile-contract";
 import {
+	buildDurableModelProfileRoleWritePatch,
+	buildDurableModelProfileRoleWriteRestorePatch,
 	commitDurableModelProfileOwnershipWithResult,
 	type DurableModelProfileOwnership,
+	MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
 	ModelProfileApplyCommittedError,
 	ModelProfileOwnershipConflictError,
 	readDurableModelProfileOwnership,
 	readDurableModelProfileOwnershipFromRaw,
+	readDurableModelProfileRoleWrites,
+	readDurableModelProfileRoleWritesFromRaw,
+	readSettingsConfigFingerprint,
+	readSettingsDurableWriteEpoch,
 } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
 import {
@@ -521,6 +532,9 @@ import { sanitizePromptFailure } from "../sdk/prompt-failure";
 import { obfuscateMessages, type SecretObfuscator } from "../secrets/obfuscator";
 import { formatNoCredentialOnboardingError, NoModelSelectedError } from "../setup/model-onboarding-guidance";
 import {
+	type ActiveStateSignature,
+	activeStateSignaturesEqual,
+	computeActiveStateSignature,
 	isCanonicalGjcWorkflowSkill,
 	isWorkflowContinuationInert,
 	readVisibleSkillActiveState,
@@ -1638,6 +1652,16 @@ interface TemporaryProviderSessionScopeRecord {
 	providerSessionState: Map<string, ProviderSessionState>;
 }
 
+/** Whether the message carries a thinking block the provider signed (it binds to all earlier context). */
+function hasSignedThinking(message: AgentMessage): boolean {
+	if (message.role !== "assistant") return false;
+	return message.content.some(block =>
+		block.type === "thinking"
+			? !!block.thinkingSignature?.trim()
+			: block.type === "redactedThinking" && block.data.trim().length > 0,
+	);
+}
+
 class RemoteCompactionFallbackHealth implements RemoteCompactionFallbackHealthHooks {
 	#status: "healthy" | "fallback" = "healthy";
 	#suppressedCount = 0;
@@ -1645,7 +1669,7 @@ class RemoteCompactionFallbackHealth implements RemoteCompactionFallbackHealthHo
 	recordRemoteCompactionFallback(event: RemoteCompactionFallbackHealthEvent): void {
 		if (event.kind === "success") {
 			if (this.#status === "fallback") {
-				logger.info("OpenAI remote compaction recovered", {
+				logger.info("Remote compaction recovered", {
 					model: event.model,
 					provider: event.provider,
 					suppressedCount: this.#suppressedCount,
@@ -1663,7 +1687,7 @@ class RemoteCompactionFallbackHealth implements RemoteCompactionFallbackHealthHo
 
 		this.#status = "fallback";
 		this.#suppressedCount = 0;
-		logger.warn("OpenAI remote compaction failed, falling back to local summarization", {
+		logger.warn("Remote compaction failed, falling back to local summarization", {
 			error: event.error,
 			model: event.model,
 			provider: event.provider,
@@ -3332,6 +3356,18 @@ type ScheduledContinuationAdmission = {
 	capability: symbol;
 };
 
+type DefaultModelSelectionRoleWriteRollback = {
+	selectedGenerations: Readonly<Record<string, number>>;
+	changedGenerations: ReadonlyMap<string, number | undefined>;
+	previousRecordExisted: boolean;
+};
+
+type DefaultModelSelectionRoleRollback = {
+	previous: readonly SettingsAtomicPatch[];
+	selected: readonly SettingsAtomicPatch[];
+	roleWrites?: DefaultModelSelectionRoleWriteRollback;
+};
+
 export interface DefaultFallbackRuntimeState {
 	chain: ConfiguredFallbackChain;
 	controller: FallbackChainRuntimeState;
@@ -3359,6 +3395,12 @@ export interface AgentSessionProfileInstalledOverrideState {
 	configuredAgentModelOverrides: ReadonlySet<string>;
 	configuredDefaultChain?: readonly string[];
 	preProfileModel: Model | undefined;
+	projectSourcedActivation?: boolean;
+	activationRoleWrites?: Readonly<Record<string, number>>;
+	activationDurableModelRoles?: Readonly<Record<string, ModelSelectorValue>>;
+	activationDurableAgentModelOverrides?: Readonly<Record<string, ModelSelectorValue>>;
+	activationDurableConfigFingerprint?: string;
+	activationDurableConfigWriteEpoch?: number;
 }
 
 export interface PreparedProfileModelSelection {
@@ -3693,6 +3735,7 @@ export class AgentSession {
 	#thinkingLevel: ThinkingLevel | undefined;
 	#activeModelProfile: string | undefined;
 	#activatedModelProfile: string | undefined;
+	#activatedModelProfileProjectSourced = false;
 	#unavailableModelProfile: string | undefined;
 	#sessionAgentModelSelections: Record<string, string> = {};
 	#sessionAgentModelSelectionOwner:
@@ -3712,6 +3755,15 @@ export class AgentSession {
 	#activeProfileInstalledAgentOverrides = new Map<string, ModelSelectorValue | undefined>();
 	#activeProfileInstalledRoleValues = new Map<string, ModelSelectorValue>();
 	#activeProfileInstalledAgentOverrideValues = new Map<string, ModelSelectorValue>();
+	#activeProfileActivationRoleWrites: Record<string, number> = {};
+	#activeProfileActivationDurableRoles:
+		| {
+				modelRoles: Record<string, ModelSelectorValue>;
+				agentModelOverrides: Record<string, ModelSelectorValue>;
+				configFingerprint: string | undefined;
+				configWriteEpoch: number | undefined;
+		  }
+		| undefined;
 	#activeProfileManualModelRoles = new Set<string>();
 	#activeProfileManualAgentModelOverrides = new Set<string>();
 	#activeProfileConfiguredAgentModelOverrides = new Set<string>();
@@ -5254,6 +5306,9 @@ export class AgentSession {
 	#activeSkillState: { skill: string; sessionId?: string } | undefined;
 	#durableWorkflowSkillState: { skill: string; sessionId: string } | undefined;
 	#workflowHydrationRetrySessionId: string | undefined;
+	#workflowHydrationConfirmedEmpty:
+		| { sessionId: string; identityGeneration: number; durableSignature: ActiveStateSignature }
+		| undefined;
 	#restartCleanupCheckedOpen:
 		| {
 				identity: FreshAuditTransitionIdentity;
@@ -5543,6 +5598,8 @@ export class AgentSession {
 	#publishingSdkTerminals = new Set<PromiseWithResolvers<void>>();
 
 	#obfuscator: SecretObfuscator | undefined;
+	/** The upcoming request has no request-scoped prefix context and no transform divergence. */
+	#requestThinkingPrefixDurable = false;
 	/** Captures the last completed main request so /btw can extend its provider prefix. */
 	#btwPrefixLedger = new BtwPrefixLedger();
 	/** Candidate material is keyed by scope and never reachable from the scope's serializable fields. */
@@ -8022,7 +8079,12 @@ export class AgentSession {
 				this.awaitPendingContextTransformations().then(() => this.#runMidRunMaintenance(context, lifecycle)),
 			),
 		);
-		this.agent.setBeforeModelRequest(context => this.#deliverQueuedResponseLanguageReminder(context));
+		this.agent.setBeforeModelRequest(async context => {
+			this.#deliverQueuedResponseLanguageReminder(context);
+			this.#requestThinkingPrefixDurable = !context.messages.some(
+				message => this.#requestScopedType(message) !== undefined,
+			);
+		});
 		this.#convertToLlm = config.convertToLlm ?? convertToLlm;
 		this.#rebuildSystemPrompt = config.rebuildSystemPrompt;
 		this.#getMcpServerInstructions = config.getMcpServerInstructions;
@@ -9813,7 +9875,7 @@ export class AgentSession {
 			return this.#checkRestartCleanup("turn")?.then(async () => {
 				if (this.sessionManager !== manager || manager.getSessionIdentityGeneration() !== generation) return;
 				this.#assertTranscriptAcceptsTurn();
-				await this.#attachAskToolIfWorkflowActive();
+				await this.#attachAskToolIfWorkflowActive(undefined, true);
 			});
 		};
 		const reclaim = reclaimCurrentSession(manager);
@@ -10773,7 +10835,17 @@ export class AgentSession {
 				event.message.role === "fileMention"
 			) {
 				try {
-					const appendedEntryId = this.sessionManager.appendMessage(event.message);
+					const thinkingPrefixProvenance =
+						event.message.role === "assistant" &&
+						hasSignedThinking(event.message) &&
+						this.#requestThinkingPrefixDurable
+							? ("durable-v1" as const)
+							: undefined;
+					this.#requestThinkingPrefixDurable = false;
+					const appendedEntryId = this.sessionManager.appendMessage(
+						event.message,
+						thinkingPrefixProvenance ? { thinkingPrefixProvenance } : undefined,
+					);
 					if (event.message.role === "user") this.#noteSessionRecapUserMessage(event.message, appendedEntryId);
 				} catch (error) {
 					canonicalAdmission?.fail(error);
@@ -12016,6 +12088,10 @@ export class AgentSession {
 									const continueQueued = options?.continueQueuedOnly
 										? this.agent.continueQueuedMessages.bind(this.agent)
 										: this.#continueAgentFromTail.bind(this);
+									const queuedBeforeContinuation = new Set([
+										...this.agent.snapshotSteering(),
+										...this.agent.snapshotFollowUp(),
+									]);
 									let continuationRunAccepted = false;
 									try {
 										await continueQueued({
@@ -12102,7 +12178,18 @@ export class AgentSession {
 											// run started and no agent_end will fire. Hand off queued work
 											// (release a deferred SDK follow-up first so it becomes the
 											// sole first message, or otherwise deliver the remaining queue).
-											if (!this.#releaseDeferredSdkFollowUps() && this.agent.hasQueuedMessages()) {
+											const queuedAfterContinuation = [
+												...this.agent.snapshotSteering(),
+												...this.agent.snapshotFollowUp(),
+											];
+											const queuedChanged =
+												queuedAfterContinuation.length !== queuedBeforeContinuation.size ||
+												queuedAfterContinuation.some(message => !queuedBeforeContinuation.has(message));
+											if (
+												!this.#releaseDeferredSdkFollowUps() &&
+												queuedChanged &&
+												this.agent.hasQueuedMessages()
+											) {
 												this.#scheduleQueuedDelivery();
 											}
 										}
@@ -19106,7 +19193,7 @@ export class AgentSession {
 		}
 	}
 
-	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence): Promise<void> {
+	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence, skipConfirmedEmpty = false): Promise<void> {
 		if (this.#isDisposed || this.#sessionAdmissionClosing || (fence && !fence.isCurrent())) return;
 		const sessionId = this.sessionManager.getSessionId();
 		const promptGeneration = this.#promptGeneration;
@@ -19118,7 +19205,40 @@ export class AgentSession {
 				? activeSkillState.skill
 				: undefined;
 		let activeSkill = inMemoryActiveSkill;
+		let signatureBeforeRead: ActiveStateSignature | undefined;
 		if (!activeSkill) {
+			const identityGeneration = this.sessionManager.getSessionIdentityGeneration();
+			const confirmedEmpty = this.#workflowHydrationConfirmedEmpty;
+			if (
+				skipConfirmedEmpty &&
+				this.#workflowHydrationRetrySessionId !== sessionId &&
+				!this.#durableWorkflowSkillState &&
+				confirmedEmpty?.sessionId === sessionId &&
+				confirmedEmpty.identityGeneration === identityGeneration
+			) {
+				let currentSignature: ActiveStateSignature | undefined;
+				try {
+					currentSignature = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+				} catch {
+					currentSignature = undefined;
+				}
+				if (
+					this.#isDisposed ||
+					this.#sessionAdmissionClosing ||
+					this.sessionManager.getSessionId() !== sessionId ||
+					this.#promptGeneration !== promptGeneration ||
+					this.#activeSkillState !== activeSkillState
+				)
+					return;
+				if (currentSignature && activeStateSignaturesEqual(confirmedEmpty.durableSignature, currentSignature))
+					return;
+				this.#workflowHydrationConfirmedEmpty = undefined;
+			}
+			try {
+				signatureBeforeRead = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+			} catch {
+				signatureBeforeRead = undefined;
+			}
 			let retryHydration = false;
 			try {
 				const result = await readVisibleSkillActiveStateWithStatus(this.sessionManager.getCwd(), sessionId);
@@ -19159,11 +19279,13 @@ export class AgentSession {
 				return;
 			if (retryHydration && !activeSkill) {
 				this.#workflowHydrationRetrySessionId = sessionId;
+				this.#workflowHydrationConfirmedEmpty = undefined;
 				return;
 			}
 		}
 		this.#workflowHydrationRetrySessionId = undefined;
 		if (activeSkill && isCanonicalGjcWorkflowSkill(activeSkill.trim())) {
+			this.#workflowHydrationConfirmedEmpty = undefined;
 			if (!inMemoryActiveSkill) this.#durableWorkflowSkillState = { skill: activeSkill.trim(), sessionId };
 			if (fence) {
 				// Exact view restoration must join prompt rebuilding and fence its publication.
@@ -19182,8 +19304,34 @@ export class AgentSession {
 			} else {
 				this.#attachAskTool();
 			}
-		} else if (this.#durableWorkflowSkillState?.sessionId === sessionId) {
-			this.#durableWorkflowSkillState = undefined;
+		} else {
+			if (this.#durableWorkflowSkillState?.sessionId === sessionId) this.#durableWorkflowSkillState = undefined;
+			if (!inMemoryActiveSkill) {
+				let signatureAfterRead: ActiveStateSignature | undefined;
+				try {
+					signatureAfterRead = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+				} catch {
+					signatureAfterRead = undefined;
+				}
+				if (
+					signatureBeforeRead &&
+					signatureAfterRead &&
+					activeStateSignaturesEqual(signatureBeforeRead, signatureAfterRead) &&
+					!this.#isDisposed &&
+					!this.#sessionAdmissionClosing &&
+					this.sessionManager.getSessionId() === sessionId &&
+					this.#promptGeneration === promptGeneration &&
+					this.#activeSkillState === activeSkillState
+				) {
+					this.#workflowHydrationConfirmedEmpty = {
+						sessionId,
+						identityGeneration: this.sessionManager.getSessionIdentityGeneration(),
+						durableSignature: signatureBeforeRead,
+					};
+				} else {
+					this.#workflowHydrationConfirmedEmpty = undefined;
+				}
+			}
 		}
 	}
 
@@ -19713,6 +19861,78 @@ export class AgentSession {
 			return JSON.stringify(candidate.content) === JSON.stringify(message.content);
 		}
 		return false;
+	}
+
+	/**
+	 * The custom type of a message a turn sends but the session never persists: the
+	 * project-context and MCP instruction copies, the memory recall, and the peer
+	 * roster. They live only in the request, so none of them may reach the input of a
+	 * summary that is stored.
+	 */
+	#requestScopedType(message: AgentMessage): string | undefined {
+		if (message.role !== "custom") return undefined;
+		const { customType } = message;
+		if (this.#isEphemeralCustomMessageType(customType)) return customType;
+		return customType === "hindsight-recall" || customType === "irc-peer-roster" ? customType : undefined;
+	}
+
+	/**
+	 * The persisted history the native compaction request summarizes, proven to be the
+	 * live conversation minus its request-scoped messages, which are never part of it.
+	 * A thinking signature is bound to everything that preceded it, so the types of the
+	 * request-scoped messages that sit before signed thinking inside the summarized part
+	 * are returned: the history the server signed cannot be rebuilt without them, so the
+	 * caller sends no native request for it. Messages after the last
+	 * summarized message belong to the kept tail and are not looked at. Throws when the
+	 * persisted history does not line up with the live messages, since the request could
+	 * not be proven equal to what the turns sent.
+	 */
+	#nativeCompactionHistory(history: AgentMessage[]): {
+		history: AgentMessage[];
+		turnHistory: AgentMessage[];
+		scopedTypes: string[];
+	} {
+		const result: AgentMessage[] = [];
+		const turnHistory: AgentMessage[] = [];
+		let signedAfterScoped = false;
+		const scopedTypes = new Set<string>();
+		const pendingTypes: string[] = [];
+		let matched = 0;
+		for (const live of this.agent.state.messages) {
+			if (matched === history.length) break;
+			turnHistory.push(live);
+			const scopedType = this.#requestScopedType(live);
+			if (scopedType !== undefined) {
+				pendingTypes.push(scopedType);
+				continue;
+			}
+			const persisted = history[matched];
+			const sameRole = live.role === persisted.role;
+			if (!sameRole || live.timestamp !== persisted.timestamp) {
+				throw new Error("Native compaction history does not line up with the live conversation");
+			}
+			// Only the live copy carries the invalidation mark; cloning the stored turn would lose it.
+			if (live.role === "assistant" && isThinkingPrefixInvalidated(live) && hasSignedThinking(persisted)) {
+				throw new Error("A previous compaction invalidated the retained thinking signature");
+			}
+			// The previous summary is the live message itself (timestamp, token count, short summary,
+			// payload), the one a turn sends; the persisted copy only proves it is the same summary.
+			if (live.role === "compactionSummary") {
+				if (live.summary !== (persisted as typeof live).summary) {
+					throw new Error("Native compaction history does not line up with the live conversation");
+				}
+				result.push(live);
+			} else {
+				result.push(persisted);
+			}
+			for (const type of pendingTypes.splice(0)) scopedTypes.add(type);
+			if (scopedTypes.size > 0 && hasSignedThinking(persisted)) signedAfterScoped = true;
+			matched++;
+		}
+		if (matched !== history.length) {
+			throw new Error("Native compaction history does not line up with the live conversation");
+		}
+		return { history: result, turnHistory, scopedTypes: signedAfterScoped ? [...scopedTypes] : [] };
 	}
 
 	#removeEphemeralCustomMessages(): void {
@@ -20552,6 +20772,7 @@ export class AgentSession {
 			this.#durableWorkflowSkillState = undefined;
 		}
 		this.#activeSkillState = active ? { skill, sessionId } : undefined;
+		this.#workflowHydrationConfirmedEmpty = undefined;
 		if (active) {
 			if (!canonicalWorkflowSkill) await this.#attachAskToolIfWorkflowActive();
 			await this.refreshGjcSubskillTools();
@@ -26170,13 +26391,19 @@ export class AgentSession {
 	}
 
 	/** History may restore the identity without proving this process activated the profile. */
-	setActiveModelProfile(name: string | undefined, activatedByThisProcess = false): void {
+	setActiveModelProfile(name: string | undefined, activatedByThisProcess = false, projectSourced = false): void {
 		if (name !== this.#activeModelProfile) {
 			this.#activeProfileManualModelRoles.clear();
 			this.#activeProfileManualAgentModelOverrides.clear();
+			this.#activeProfileActivationRoleWrites = {};
+			this.#activeProfileActivationDurableRoles = undefined;
+		} else if (!activatedByThisProcess) {
+			this.#activeProfileActivationRoleWrites = {};
+			this.#activeProfileActivationDurableRoles = undefined;
 		}
 		this.#activeModelProfile = name;
 		this.#activatedModelProfile = activatedByThisProcess ? name : undefined;
+		this.#activatedModelProfileProjectSourced = activatedByThisProcess && projectSourced;
 		if (name !== undefined) {
 			this.#unavailableModelProfile = undefined;
 		}
@@ -26195,6 +26422,21 @@ export class AgentSession {
 	/** A restored profile identity is not eligible for role-only materialization until activation succeeds. */
 	getActivatedModelProfile(): string | undefined {
 		return this.#activatedModelProfile === this.#activeModelProfile ? this.#activeModelProfile : undefined;
+	}
+
+	/**
+	 * Activated profile authorized to publish role bindings into durable global
+	 * config. A project-sourced startup default stays session-scoped unless the
+	 * same profile is already the durable global default.
+	 */
+	getMaterializableModelProfile(): string | undefined {
+		const activated = this.getActivatedModelProfile();
+		if (activated === undefined) return undefined;
+		if (!this.#activatedModelProfileProjectSourced) return activated;
+		const durableProfile = this.settings.getGlobal("modelProfile.default");
+		return durableProfile !== undefined && this.#modelProfileNamesMatch(durableProfile, activated)
+			? activated
+			: undefined;
 	}
 
 	setUnavailableModelProfile(name: string | undefined): void {
@@ -26293,12 +26535,14 @@ export class AgentSession {
 	): Promise<PreparedModelProfileActivation | undefined> {
 		const activeProfile = this.getActiveModelProfile();
 		if (!activeProfile) return undefined;
+		const projectSourcedDefault = this.#activatedModelProfileProjectSourced;
 		try {
 			return await prepareModelProfileActivation({
 				session: this,
 				modelRegistry: this.#readOnlyModelsCandidate(modelsCandidate),
 				settings: this.#settingsCandidateView(settingsCandidate),
 				...(options?.settingsForApply ? { settingsForApply: options.settingsForApply } : {}),
+				...(projectSourcedDefault ? { projectSourcedDefault: true } : {}),
 				...(options?.prepareSessionModelSelection ? { prepareSessionModelSelection: true } : {}),
 				preserveManualOverrides: true,
 				preserveCanonicalVariant: true,
@@ -26972,6 +27216,23 @@ export class AgentSession {
 		return resolveModelProfileName(left, profiles) === resolveModelProfileName(right, profiles);
 	}
 
+	/** Effective defaults supplied by a project/user-local layer stay session-scoped. */
+	#isProjectSourcedModelProfileDefault(
+		profileName: string | undefined,
+		settings: Pick<Settings, "get" | "getGlobal"> & Partial<Pick<Settings, "getResolutionSnapshot">> = this.settings,
+	): boolean {
+		if (profileName === undefined) return false;
+		const effectiveDefault = settings.get("modelProfile.default");
+		if (effectiveDefault === undefined || !this.#modelProfileNamesMatch(effectiveDefault, profileName)) return false;
+		const resolution = settings.getResolutionSnapshot?.()["modelProfile.default"];
+		if (resolution) return resolution.origin === "project" && resolution.layers.includes("project");
+		return !this.#modelProfileNamesMatch(settings.getGlobal("modelProfile.default"), profileName);
+	}
+
+	#isProjectSourcedActivationBlockingDurableClear(): boolean {
+		return this.#activatedModelProfileProjectSourced && this.getMaterializableModelProfile() === undefined;
+	}
+
 	#resetSessionScopedModelProfileState(options?: { preserveDefaultConfiguredChain?: boolean; force?: boolean }): void {
 		const persistedProfile = this.settings.get("modelProfile.default");
 		if (
@@ -27018,6 +27279,8 @@ export class AgentSession {
 			this.#activeProfileInstalledRoleValues.clear();
 			this.#activeProfileInstalledAgentOverrideValues.clear();
 			this.#activeProfileConfiguredAgentModelOverrides.clear();
+			this.#activeProfileActivationRoleWrites = {};
+			this.#activeProfileActivationDurableRoles = undefined;
 		}
 		if (hadInstalledKeys || this.getActiveModelProfile() !== undefined) {
 			this.#modelRegistry.reapplyConfiguredModelBindings(this.settings);
@@ -27102,6 +27365,17 @@ export class AgentSession {
 		}
 		this.#activeProfileManualModelRoles = new Set(manual?.modelRoles ?? []);
 		this.#activeProfileManualAgentModelOverrides = new Set(manual?.agentModelOverrides ?? []);
+		if (this.#activeProfileActivationDurableRoles === undefined) {
+			this.#activeProfileActivationDurableRoles = {
+				modelRoles: structuredClone(this.settings.getGlobal("modelRoles") ?? {}),
+				agentModelOverrides: structuredClone(this.settings.getGlobal("task.agentModelOverrides") ?? {}),
+				configFingerprint: readSettingsConfigFingerprint(this.settings),
+				configWriteEpoch: readSettingsDurableWriteEpoch(this.settings),
+			};
+			this.#activeProfileActivationRoleWrites = readDurableModelProfileRoleWrites(
+				this.settings.getGlobal("modelProfile.roleWrites"),
+			);
+		}
 		const activeDefaultChain = this.getConfiguredModelChainState("default");
 		const effectiveDefaultChain =
 			configuredDefaultChain ??
@@ -27127,6 +27401,28 @@ export class AgentSession {
 				? [...this.#activeProfileConfiguredDefaultChain]
 				: undefined,
 			preProfileModel: this.#preProfileModel,
+			projectSourcedActivation: this.#activatedModelProfileProjectSourced,
+			activationRoleWrites: { ...this.#activeProfileActivationRoleWrites },
+			...(this.#activeProfileActivationDurableRoles
+				? {
+						activationDurableModelRoles: structuredClone(this.#activeProfileActivationDurableRoles.modelRoles),
+						activationDurableAgentModelOverrides: structuredClone(
+							this.#activeProfileActivationDurableRoles.agentModelOverrides,
+						),
+						...(this.#activeProfileActivationDurableRoles.configFingerprint !== undefined
+							? {
+									activationDurableConfigFingerprint:
+										this.#activeProfileActivationDurableRoles.configFingerprint,
+								}
+							: {}),
+						...(this.#activeProfileActivationDurableRoles.configWriteEpoch !== undefined
+							? {
+									activationDurableConfigWriteEpoch:
+										this.#activeProfileActivationDurableRoles.configWriteEpoch,
+								}
+							: {}),
+					}
+				: {}),
 		};
 	}
 
@@ -27142,6 +27438,21 @@ export class AgentSession {
 			? [...state.configuredDefaultChain]
 			: undefined;
 		this.#preProfileModel = state.preProfileModel;
+		this.#activatedModelProfileProjectSourced =
+			state.projectSourcedActivation === true && this.#activatedModelProfile === this.#activeModelProfile;
+		this.#activeProfileActivationRoleWrites = state.activationRoleWrites ? { ...state.activationRoleWrites } : {};
+		this.#activeProfileActivationDurableRoles =
+			state.activationDurableModelRoles !== undefined ||
+			state.activationDurableAgentModelOverrides !== undefined ||
+			state.activationDurableConfigFingerprint !== undefined ||
+			state.activationDurableConfigWriteEpoch !== undefined
+				? {
+						modelRoles: structuredClone(state.activationDurableModelRoles ?? {}),
+						agentModelOverrides: structuredClone(state.activationDurableAgentModelOverrides ?? {}),
+						configFingerprint: state.activationDurableConfigFingerprint,
+						configWriteEpoch: state.activationDurableConfigWriteEpoch,
+					}
+				: undefined;
 	}
 
 	/** Drop the recorded profile-installed override keys after materialization. */
@@ -27154,6 +27465,8 @@ export class AgentSession {
 		this.#activeProfileManualAgentModelOverrides.clear();
 		this.#activeProfileConfiguredAgentModelOverrides.clear();
 		this.#activeProfileConfiguredDefaultChain = undefined;
+		this.#activeProfileActivationRoleWrites = {};
+		this.#activeProfileActivationDurableRoles = undefined;
 	}
 
 	/** Current profile-installed override keys, for deriving the activation base. */
@@ -27216,16 +27529,31 @@ export class AgentSession {
 		});
 	}
 
+	#captureDurableModelRoleBaseline(): MaterializationRoleBaseline {
+		return {
+			modelRoles: structuredClone(this.settings.getGlobal("modelRoles") ?? {}),
+			agentModelOverrides: structuredClone(this.settings.getGlobal("task.agentModelOverrides") ?? {}),
+			roleWrites: readDurableModelProfileRoleWrites(this.settings.getGlobal("modelProfile.roleWrites")),
+			configFingerprint: readSettingsConfigFingerprint(this.settings),
+			configWriteEpoch: readSettingsDurableWriteEpoch(this.settings),
+		};
+	}
+
 	#concreteDefaultModelSelectionPatches(
 		model: Model,
 		thinkingLevel: ThinkingLevel | undefined,
 		selectorOverride?: string,
 		assignments?: ReadonlyMap<GjcModelAssignmentTargetId, string>,
 		preserveRoleConfiguration = false,
+		current?: Readonly<Record<string, unknown>>,
+		durableBaseline?: MaterializationRoleBaseline,
 	) {
 		const selector = selectorOverride ?? formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel);
-		const profile = this.settings.getGlobal("modelProfile.default");
-		if (profile !== undefined && this.#modelProfileNamesMatch(profile, this.getActiveModelProfile())) {
+		const durableProfile = this.settings.getGlobal("modelProfile.default");
+		if (
+			this.getMaterializableModelProfile() !== undefined ||
+			(durableProfile !== undefined && this.#modelProfileNamesMatch(durableProfile, this.getActiveModelProfile()))
+		) {
 			return getModelProfileAssignmentMaterializationPatches({
 				session: this,
 				settings: this.settings,
@@ -27234,24 +27562,56 @@ export class AgentSession {
 					? undefined
 					: formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel),
 				assignments,
+				...(current !== undefined ? { current } : {}),
+				...(durableBaseline !== undefined ? { durableBaseline } : {}),
 			});
 		}
 		const requested = new Map(assignments);
 		if (!preserveRoleConfiguration) requested.set("default", selector);
-		return getModelAssignmentPatches(
+		const patches = getModelAssignmentPatches(
 			{
 				modelRoles: this.settings.getGlobal("modelRoles"),
 				"task.agentModelOverrides": this.settings.getGlobal("task.agentModelOverrides"),
 			},
 			requested,
 		);
+		const roleWritePatch = buildDurableModelProfileRoleWritePatch(
+			current ?? { modelProfile: { roleWrites: this.settings.getGlobal("modelProfile.roleWrites") } },
+			[...requested.keys()].map(role => [GJC_MODEL_ASSIGNMENT_TARGETS[role].settingsPath, role] as const),
+		);
+		if (roleWritePatch) patches.push(roleWritePatch);
+		return patches;
 	}
 
 	#publishConcreteDefaultProfileState(materialized: boolean): void {
 		this.settings.clearOverride("modelProfile.default");
 		if (materialized) {
-			this.settings.override("modelRoles", this.settings.getGlobal("modelRoles") ?? {});
-			this.settings.override("task.agentModelOverrides", this.settings.getGlobal("task.agentModelOverrides") ?? {});
+			// Materialized profile bindings now live in durable global config. Drop only
+			// those runtime keys so unrelated runtime role layers remain intact.
+			const installed = this.getProfileInstalledOverrideState();
+			const consumeRuntimeRoles = (
+				path: "modelRoles" | "task.agentModelOverrides",
+				installedRoles: ReadonlySet<string>,
+				clearDefault: boolean,
+			) => {
+				const overrides = this.settings.getOverride(path);
+				if (!overrides) return;
+				const remaining: Record<string, ModelSelectorValue> = { ...overrides };
+				for (const role of installedRoles) delete remaining[role];
+				if (clearDefault) delete remaining.default;
+				if (Object.keys(remaining).length > 0) this.settings.override(path, remaining);
+				else this.settings.clearOverride(path);
+			};
+			consumeRuntimeRoles(
+				"modelRoles",
+				new Set([...installed.modelRoles.keys(), ...installed.installedModelRoles.keys()]),
+				true,
+			);
+			consumeRuntimeRoles(
+				"task.agentModelOverrides",
+				new Set([...installed.agentModelOverrides.keys(), ...installed.installedAgentModelOverrides.keys()]),
+				false,
+			);
 			this.clearProfileInstalledOverrides();
 		}
 		this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true, force: true });
@@ -27717,19 +28077,30 @@ export class AgentSession {
 		};
 		options?.onMutationStarted?.();
 		let materialized = false;
-		if (observedAtRequest?.marker.kind === "profile") {
+		if (observedAtRequest?.marker.kind === "profile" && !this.#isProjectSourcedActivationBlockingDurableClear()) {
 			assertCurrent();
 			const level = resolveThinkingLevelForModel(
 				model,
 				thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel,
 			);
-			const patches = this.#concreteDefaultModelSelectionPatches(model, level);
+			const durableRoleBaseline = this.#captureDurableModelRoleBaseline();
+			const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
+				this.#concreteDefaultModelSelectionPatches(
+					model,
+					level,
+					undefined,
+					undefined,
+					false,
+					current,
+					durableRoleBaseline,
+				);
+			const patches = buildSelectionPatches();
 			materialized = patches.some(patch => patch.path === "modelRoles");
 			committedOwnership = (
 				await commitDurableModelProfileOwnershipWithResult(
 					this.settings,
 					{ kind: "cleared" },
-					patches,
+					buildSelectionPatches,
 					assertCurrent,
 					observedAtRequest,
 				)
@@ -28001,7 +28372,7 @@ export class AgentSession {
 		error: Error,
 		stage: DefaultModelSelectionStage,
 		commit: DurableModelProfileOwnership,
-		roleRollback?: { previous: readonly SettingsAtomicPatch[]; selected: readonly SettingsAtomicPatch[] },
+		roleRollback?: DefaultModelSelectionRoleRollback,
 	): Promise<never> {
 		if (roleRollback) {
 			const rollback = roleRollback;
@@ -28011,16 +28382,32 @@ export class AgentSession {
 			try {
 				await this.settings.commitAtomicBatchWithCurrent(current => {
 					const actual = readDurableModelProfileOwnershipFromRaw(current);
+					if (!util.isDeepStrictEqual(actual, commit)) {
+						throw new Error("A newer owner or default selection prevented durable recovery");
+					}
 					if (
-						!util.isDeepStrictEqual(actual, commit) ||
 						rollback.selected.some(
 							patch =>
+								!(patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH && rollback.roleWrites !== undefined) &&
 								patch.op === "set" &&
 								!util.isDeepStrictEqual(this.#rawModelSelectionPatchValue(current, patch.path), patch.value),
 						)
-					)
+					) {
 						throw new Error("A newer owner or default selection prevented durable recovery");
-					return rollback.previous;
+					}
+					const roleWritesPatch = rollback.roleWrites
+						? buildDurableModelProfileRoleWriteRestorePatch(
+								current,
+								rollback.roleWrites.selectedGenerations,
+								rollback.roleWrites.changedGenerations,
+								rollback.roleWrites.previousRecordExisted,
+							)
+						: undefined;
+					return roleWritesPatch
+						? rollback.previous.map(patch =>
+								patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH ? roleWritesPatch : patch,
+							)
+						: rollback.previous;
 				});
 			} catch {
 				logger.warn("Failed to restore durable default model selection after session promotion failure", {
@@ -28271,13 +28658,18 @@ export class AgentSession {
 					if (this.sessionId !== expectedSessionId) {
 						throw new Error("Session changed while selecting model");
 					}
-					const patches = this.#concreteDefaultModelSelectionPatches(
-						model,
-						effectiveLevel,
-						options?.selectionIntent?.selector,
-						requestedAssignments,
-						options?.roleCycle !== undefined,
-					);
+					const durableRoleBaseline = this.#captureDurableModelRoleBaseline();
+					const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
+						this.#concreteDefaultModelSelectionPatches(
+							model,
+							effectiveLevel,
+							options?.selectionIntent?.selector,
+							requestedAssignments,
+							options?.roleCycle !== undefined,
+							current,
+							durableRoleBaseline,
+						);
+					const patches = buildSelectionPatches();
 					const materializedRolesPatch = patches.find(patch => patch.path === "modelRoles");
 					const materializedRoles =
 						materializedRolesPatch?.op === "set"
@@ -28305,9 +28697,7 @@ export class AgentSession {
 						selectionEntries,
 					);
 					let durableCommit = observedAtRequest;
-					let roleRollback:
-						| { previous: readonly SettingsAtomicPatch[]; selected: readonly SettingsAtomicPatch[] }
-						| undefined;
+					let roleRollback: DefaultModelSelectionRoleRollback | undefined;
 					const materialized = materializedRoles !== undefined;
 					const assertCurrent = () => {
 						assertSessionCurrent();
@@ -28321,12 +28711,19 @@ export class AgentSession {
 							throw new Error("Default model selection was superseded before publication");
 					};
 					try {
-						if (observedAtRequest.marker.kind === "profile") {
+						if (
+							materialized ||
+							(observedAtRequest.marker.kind === "profile" &&
+								!this.#isProjectSourcedActivationBlockingDurableClear())
+						) {
+							// Rebase materialized role maps on the transaction's durable values so a
+							// concurrent role-only write during session staging is not overwritten.
+							const extraPatches = materialized ? buildSelectionPatches : patches;
 							durableCommit = (
 								await commitDurableModelProfileOwnershipWithResult(
 									this.settings,
 									{ kind: "cleared" },
-									patches,
+									extraPatches,
 									assertCurrent,
 									observedAtRequest,
 								)
@@ -28350,17 +28747,47 @@ export class AgentSession {
 											formatModelSelectorValue(`${model.provider}/${model.id}`, effectiveLevel),
 									);
 								}
-								const requested = getModelAssignmentPatches(current, assignments);
+								const selected = getModelAssignmentPatches(current, assignments);
+								const previousRoleWrites = readDurableModelProfileRoleWritesFromRaw(current);
+								const roleWritePatch = buildDurableModelProfileRoleWritePatch(
+									current,
+									[...assignments.keys()].map(
+										role => [GJC_MODEL_ASSIGNMENT_TARGETS[role].settingsPath, role] as const,
+									),
+								);
+								let roleWrites: DefaultModelSelectionRoleWriteRollback | undefined;
+								if (roleWritePatch) {
+									selected.push(roleWritePatch);
+									if (roleWritePatch.op === "set") {
+										const selectedGenerations = readDurableModelProfileRoleWrites(roleWritePatch.value);
+										const changedGenerations = new Map<string, number | undefined>();
+										for (const [key, generation] of Object.entries(selectedGenerations)) {
+											if (previousRoleWrites[key] !== generation) {
+												changedGenerations.set(key, previousRoleWrites[key]);
+											}
+										}
+										roleWrites = {
+											selectedGenerations,
+											changedGenerations,
+											previousRecordExisted:
+												this.#rawModelSelectionPatchValue(
+													current,
+													MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
+												) !== undefined,
+										};
+									}
+								}
 								roleRollback = {
-									previous: requested.map(patch => {
+									previous: selected.map(patch => {
 										const before = this.#rawModelSelectionPatchValue(current, patch.path);
 										return before === undefined
 											? { path: patch.path, op: "unset" }
 											: { path: patch.path, op: "set", value: structuredClone(before) };
 									}),
-									selected: requested,
+									selected,
+									...(roleWrites ? { roleWrites } : {}),
 								};
-								return requested;
+								return selected;
 							});
 						}
 					} catch (error) {
@@ -28393,7 +28820,7 @@ export class AgentSession {
 									if (role === "default") continue;
 									const target = GJC_MODEL_ASSIGNMENT_TARGETS[role];
 									this.settings.override(target.settingsPath, {
-										...this.settings.get(target.settingsPath),
+										...(this.settings.getOverride(target.settingsPath) ?? {}),
 										[role]: selector,
 									});
 									this.markProfileRoleOverrideManual(target.settingsPath, role);
@@ -32143,10 +32570,127 @@ export class AgentSession {
 	}
 
 	/**
+	 * What Anthropic on-demand compaction needs to send the request a normal turn
+	 * would send: the live system prompt, the live tools with the same intent
+	 * normalization, and the session's own pre-LLM pipeline for the history. A
+	 * thinking signature is bound to the tools list and the earlier messages, so
+	 * none of these may be rebuilt by a separate path. Request-scoped messages (project
+	 * context, MCP instructions, memory recall, peer roster) are never part of the
+	 * history: it is the persisted one, and a summarized part that held them before
+	 * signed thinking is not sent natively at all. Neither is
+	 * a history an extension context transform changes, whether it edits its input in place
+	 * or returns another list, since nothing marks what such a transform adds by type: the
+	 * transforms get a copy of the history, so the local path summarizes it unchanged.
+	 * The reasoning level is the turns' own when the candidate is the session's model: the
+	 * effort is part of the cached prefix, so another level would not read the conversation cache.
+	 * The session's payload hook also shapes this request, since the live system prompt and
+	 * tools are provider-payload fields like any turn's.
+	 */
+	#nativeCompactionRequestOptions(
+		candidate: Model,
+	): Pick<
+		SummaryOptions,
+		| "systemPrompt"
+		| "tools"
+		| "intentTracing"
+		| "requestConvertToLlm"
+		| "turnReasoning"
+		| "onPayload"
+		| "obfuscateText"
+		| "anthropicNativeCompactionPrefixComplete"
+	> {
+		const live = this.agent.state.model;
+		// Credential fallbacks may receive the summary transcript, not private reasoning or live turn context.
+		if (!live || !modelsAreEqual(candidate, live)) return {};
+		let nativePrefixComplete = false;
+		return {
+			turnReasoning: { level: this.agent.state.thinkingLevel },
+			systemPrompt: this.agent.state.systemPrompt,
+			tools: this.agent.state.tools,
+			intentTracing: this.agent.intentTracing,
+			onPayload: this.#onPayload,
+			obfuscateText: this.#obfuscator?.hasSecrets()
+				? (text: string) => this.#obfuscator!.obfuscate(text)
+				: undefined,
+			anthropicNativeCompactionPrefixComplete: () =>
+				nativePrefixComplete && this.#persistedSignedThinkingPrefixDurable(),
+			requestConvertToLlm: async (messages, signal) => {
+				// Ordinary turns hand the transform the complete live conversation, including the
+				// retained suffix. Run it on that full view (never on persisted scoped input), then
+				// verify the summarized prefix the native request would convert is still identical:
+				// a suffix-dependent rewrite of the prefix must fall back locally.
+				const liveSnapshot = structuredClone(this.agent.state.messages);
+				const { history, turnHistory, scopedTypes } = this.#nativeCompactionHistory(messages);
+				const summarizedPrefixLength = turnHistory.length;
+				nativePrefixComplete = !liveSnapshot.some(message => this.#requestScopedType(message) !== undefined);
+				const transformed = await this.#transformContext(structuredClone(liveSnapshot), signal);
+				if (
+					transformed.length !== liveSnapshot.length ||
+					!util.isDeepStrictEqual(
+						transformed.slice(0, summarizedPrefixLength),
+						liveSnapshot.slice(0, summarizedPrefixLength),
+					)
+				) {
+					throw new Error(
+						"An extension context transform changed the summarized history, so request-scoped content " +
+							"could reach the stored summary",
+					);
+				}
+				// A thinking signature is bound to everything before it. The request-scoped messages are not
+				// sent, so signed thinking that stood after them, whether or not a request would replay it,
+				// could not be sent as the server signed it, and nothing is stripped from the request to make
+				// it fit: the summary is left to the local path.
+				if (scopedTypes.length > 0) {
+					throw new Error(
+						`The summarized history holds request-scoped context (${scopedTypes.join(", ")}) before signed thinking; ` +
+							"the thinking is bound to that context, which a native compaction request never carries",
+					);
+				}
+				return this.#convertToLlm(structuredClone(history));
+			},
+		};
+	}
+
+	/**
 	 * Manual compact, auto compact, handoff, and branch summary keep the
 	 * existing conversion and obfuscate with the session registry prompt turns
 	 * already use.
 	 */
+	/** Provider request transforms must not alter the persisted prefix of a signed turn. */
+	noteProviderRequestContextTransform(original: AgentMessage[], transformed: AgentMessage[]): void {
+		if (!util.isDeepStrictEqual(original, transformed)) this.#requestThinkingPrefixDurable = false;
+	}
+
+	#persistedSignedThinkingPrefixDurable(): boolean {
+		const branch = this.sessionManager.getBranch();
+		// Only entries in the effective history count: a prior compaction replaces
+		// everything before its first kept entry (or its whole prior path when a
+		// remote replacement history took over), and legacy entries there say nothing
+		// about the prefix a later native compaction sends.
+		let startIndex = 0;
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i];
+			if (entry.type !== "compaction") continue;
+			const remote = entry.preserveData?.openaiRemoteCompaction;
+			const hasRemoteReplacement =
+				getAnthropicNativeCompactionProviderPayload(entry.preserveData) === undefined &&
+				isRecord(remote) &&
+				typeof remote.provider === "string" &&
+				remote.provider.length > 0 &&
+				Array.isArray(remote.replacementHistory);
+			const firstKeptIndex = branch.findIndex(candidate => candidate.id === entry.firstKeptEntryId);
+			startIndex = hasRemoteReplacement || firstKeptIndex < 0 || firstKeptIndex >= i ? i + 1 : firstKeptIndex;
+			break;
+		}
+		for (let i = startIndex; i < branch.length; i++) {
+			const entry = branch[i];
+			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			if (!hasSignedThinking(entry.message)) continue;
+			if (entry.thinkingPrefixProvenance !== "durable-v1") return false;
+		}
+		return true;
+	}
+
 	#summaryConvertToLlm(messages: AgentMessage[]): Message[] {
 		const converted = convertToLlm(messages);
 		const obfuscator = this.#obfuscator;
@@ -32212,6 +32756,7 @@ export class AgentSession {
 				return await compact(preparation, candidate, apiKey, customInstructions, signal, {
 					...options,
 					...this.#maintenanceProviderTransport(),
+					...this.#nativeCompactionRequestOptions(candidate),
 					metadata: this.agent.metadataForProvider(candidate.provider),
 					convertToLlm: messages => this.#summaryConvertToLlm(messages),
 					telemetry,
@@ -32794,6 +33339,7 @@ export class AgentSession {
 								promptOverride: compactionPrep.hookPrompt,
 								extraContext: compactionPrep.hookContext,
 								remoteInstructions: this.#baseSystemPrompt.join("\n\n"),
+								...this.#nativeCompactionRequestOptions(candidate),
 								metadata: this.agent.metadataForProvider(candidate.provider),
 								initiatorOverride: "agent",
 								convertToLlm: messages => this.#summaryConvertToLlm(messages),
@@ -37527,6 +38073,10 @@ export class AgentSession {
 			const previousActiveProfileInstalledAgentOverrideValues = new Map(
 				this.#activeProfileInstalledAgentOverrideValues,
 			);
+			const previousActiveProfileActivationRoleWrites = { ...this.#activeProfileActivationRoleWrites };
+			const previousActiveProfileActivationDurableRoles = this.#activeProfileActivationDurableRoles
+				? structuredClone(this.#activeProfileActivationDurableRoles)
+				: undefined;
 			const previousActiveProfileManualModelRoles = new Set(this.#activeProfileManualModelRoles);
 			const previousActiveProfileManualAgentModelOverrides = new Set(this.#activeProfileManualAgentModelOverrides);
 			const previousActiveProfileConfiguredAgentModelOverrides = new Set(
@@ -37727,14 +38277,32 @@ export class AgentSession {
 						force: true,
 					});
 				const settingsDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
+				// Profile materialization commits durable ownership and role settings
+				// first, then appends the matching session chain. A crash in that window
+				// leaves a "modelRoles" chain describing the pre-materialization default
+				// next to the already-committed settings. The settings write is the
+				// durable authority for that origin, so a mismatch means the persisted
+				// chain is stale and must not resume as the active model.
+				const persistedChainIsStale =
+					configuredDefaultChain?.origin === "modelRoles" &&
+					configuredDefaultChain.entries.length > 0 &&
+					settingsDefaultEntries.length > 0 &&
+					!util.isDeepStrictEqual([...configuredDefaultChain.entries], settingsDefaultEntries);
+				if (persistedChainIsStale && !this.#recoveryPublicationBlocked()) {
+					this.setConfiguredModelChain("default", settingsDefaultEntries, "modelRoles");
+				}
 				const defaultEntries =
-					resumeModelBehavior === "useCurrentDefault"
+					resumeModelBehavior === "useCurrentDefault" || persistedChainIsStale
 						? settingsDefaultEntries
 						: (configuredDefaultChain?.entries ??
 							(sessionContext.models.default ? [sessionContext.models.default] : []));
 				const targetProfileWasActivated =
 					targetProfileRuntimeInstalled && this.getActivatedModelProfile() === targetActiveModelProfile;
-				this.setActiveModelProfile(targetActiveModelProfile, targetProfileWasActivated);
+				this.setActiveModelProfile(
+					targetActiveModelProfile,
+					targetProfileWasActivated,
+					targetProfileWasActivated && this.#activatedModelProfileProjectSourced,
+				);
 				this.#defaultFallbackController = undefined;
 				if (defaultEntries.length > 0) {
 					const resolution = await resolveModelChainWithAuth(
@@ -37785,6 +38353,9 @@ export class AgentSession {
 											modelRegistry: this.#modelRegistry,
 											settings: this.settings,
 											profileName: recovery.profileName,
+											...(this.#isProjectSourcedModelProfileDefault(recovery.profileName)
+												? { projectSourcedDefault: true }
+												: {}),
 										});
 										assertStagedAuditSource();
 										targetActiveModelProfile = recovery.profileName;
@@ -38176,6 +38747,8 @@ export class AgentSession {
 				this.#activeProfileInstalledAgentOverrideValues = new Map(
 					previousActiveProfileInstalledAgentOverrideValues,
 				);
+				this.#activeProfileActivationRoleWrites = { ...previousActiveProfileActivationRoleWrites };
+				this.#activeProfileActivationDurableRoles = previousActiveProfileActivationDurableRoles;
 				this.#activeProfileManualModelRoles = new Set(previousActiveProfileManualModelRoles);
 				this.#activeProfileManualAgentModelOverrides = new Set(previousActiveProfileManualAgentModelOverrides);
 				this.#activeProfileConfiguredAgentModelOverrides = new Set(

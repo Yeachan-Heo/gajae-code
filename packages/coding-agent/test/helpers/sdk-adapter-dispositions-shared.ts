@@ -352,7 +352,10 @@ export function inputFor(operation: Operation, secret = false): Record<string, u
 				profile: "default",
 			};
 		case "session.get_endpoint":
+		case "session.exit_receipt":
 			return { sessionId: "missing-session" };
+		case "session.acknowledge_exit_receipt":
+			return { sessionId: "missing-session", receiptId: "missing-receipt" };
 		case "transcript.body":
 			return { entryId: "missing-entry" };
 		case "resource.body":
