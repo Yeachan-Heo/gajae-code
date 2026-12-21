@@ -6,7 +6,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as util from "node:util";
 import { type AgentMessage, canContinuePersistedHistory } from "@gajae-code/agent-core";
-import type { ConfiguredModelChainEntry as SharedConfiguredModelChainEntry } from "@gajae-code/agent-core/compaction";
+import {
+	getAnthropicNativeCompactionProviderPayload,
+	getPreservedAnthropicNativeCompactionData,
+	type ConfiguredModelChainEntry as SharedConfiguredModelChainEntry,
+} from "@gajae-code/agent-core/compaction";
 import type {
 	ImageContent,
 	Message,
@@ -891,6 +895,8 @@ export interface SessionMessageEntry extends SessionEntryBase {
 	 *  content-addressed blobs after compaction. The marker is entry-level session
 	 *  metadata (not a message field) so strict message types stay intact. */
 	evictedContent?: EvictedContentMarker;
+	/** Durable proof that a signed assistant thinking block was produced over the exact persisted prefix. */
+	thinkingPrefixProvenance?: "durable-v1";
 }
 
 const sessionMessageEntryIds = new WeakMap<object, string>();
@@ -3759,10 +3765,11 @@ function projectSessionContext(
 	// 3. Emit messages after compaction
 	const messages: AgentMessage[] = [];
 
-	const appendMessage = (entry: SessionEntry, keptAfterCompaction = false) => {
+	const appendMessage = (entry: SessionEntry, keptAfterCompaction = false, preserveKeptThinking = false) => {
 		if (isUnprojectableRestartSeed(entry, resolveProjectableSeeds)) return;
 		if (entry.type === "message") {
-			const message = keptAfterCompaction ? markKeptTurnThinking(entry.message) : entry.message;
+			const message =
+				keptAfterCompaction && !preserveKeptThinking ? markKeptTurnThinking(entry.message) : entry.message;
 			associateSessionMessageEntryId(message, entry.id);
 			messages.push(message);
 		} else if (entry.type === "custom_message") {
@@ -3801,6 +3808,8 @@ function projectSessionContext(
 
 	if (compaction) {
 		const providerPayload: ProviderPayload | undefined = (() => {
+			const anthropic = getAnthropicNativeCompactionProviderPayload(compaction.preserveData);
+			if (anthropic) return anthropic;
 			const candidate = compaction.preserveData?.openaiRemoteCompaction;
 			if (!candidate || typeof candidate !== "object") return undefined;
 			const remote = candidate as { provider?: unknown; replacementHistory?: unknown };
@@ -3812,7 +3821,8 @@ function projectSessionContext(
 				items: remote.replacementHistory as Array<Record<string, unknown>>,
 			};
 		})();
-		const remoteReplacementHistory = providerPayload?.items;
+		const remoteReplacementHistory =
+			providerPayload?.type === "openaiResponsesHistory" ? providerPayload.items : undefined;
 
 		// Emit summary first
 		messages.push(
@@ -3829,6 +3839,29 @@ function projectSessionContext(
 		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
 		const audit = compactedAudit(path, compactionIdx);
 		let retainedAudit = false;
+		if (!remoteReplacementHistory && audit) {
+			let foundFirstKept = false;
+			for (let i = 0; i < compactionIdx; i++) {
+				const entry = path[i];
+				if (entry.id === compaction.firstKeptEntryId) foundFirstKept = true;
+				if (foundFirstKept && entry.id === audit.entryId && entry.type === "custom_message") {
+					retainedAudit = true;
+					break;
+				}
+			}
+		}
+		const insertsRecoveredAudit = audit !== undefined && !retainedAudit;
+
+		// A prefix-complete signed native block replaces the summarized prefix exactly,
+		// so the unchanged retained suffix keeps valid thinking; other summaries keep the mark.
+		// An audit message inserted immediately after the summary precedes that suffix, so
+		// signatures kept across it would bind to a different prefix.
+		const preserveKeptThinking =
+			providerPayload?.type === "anthropicCompaction" &&
+			getPreservedAnthropicNativeCompactionData(compaction.preserveData)?.prefixComplete === true &&
+			!insertsRecoveredAudit;
+		const isDurableThinkingPrefix = (entry: SessionEntry): boolean =>
+			entry.type === "message" && entry.thinkingPrefixProvenance === "durable-v1";
 
 		if (!remoteReplacementHistory) {
 			// Emit kept messages (before compaction, starting from firstKeptEntryId)
@@ -3839,8 +3872,7 @@ function projectSessionContext(
 					foundFirstKept = true;
 				}
 				if (foundFirstKept) {
-					if (entry.id === audit?.entryId && entry.type === "custom_message") retainedAudit = true;
-					appendMessage(entry, true);
+					appendMessage(entry, true, preserveKeptThinking && isDurableThinkingPrefix(entry));
 				}
 			}
 		}
@@ -3862,9 +3894,11 @@ function projectSessionContext(
 			);
 
 		// Emit messages after compaction
+		const replaysSignedCompactionBlock = providerPayload?.type === "anthropicCompaction";
+		const preserveAfterCompaction = replaysSignedCompactionBlock && !insertsRecoveredAudit;
 		for (let i = compactionIdx + 1; i < path.length; i++) {
 			const entry = path[i];
-			appendMessage(entry);
+			appendMessage(entry, replaysSignedCompactionBlock, preserveAfterCompaction && isDurableThinkingPrefix(entry));
 		}
 	} else {
 		// No compaction - emit all messages, handle branch summaries and custom messages
@@ -11939,6 +11973,7 @@ export class SessionManager {
 			parentId: this.#preparedNewSessionLeafId(stage),
 			timestamp: new Date().toISOString(),
 			thinkingLevel: thinkingLevel ?? null,
+			operatorIntent: false,
 		};
 		stage.fileEntries.push(entry);
 		return entry.id;
@@ -18829,6 +18864,7 @@ export class SessionManager {
 				parentId,
 				timestamp: new Date().toISOString(),
 				thinkingLevel: thinkingLevel ?? null,
+				operatorIntent: false,
 			};
 			entryIds.set(thinkingEntry.id, thinkingEntry);
 			entries.push(thinkingEntry);
@@ -21913,11 +21949,16 @@ export class SessionManager {
 			| BashExecutionMessage
 			| PythonExecutionMessage
 			| FileMentionMessage,
+		options?: Pick<SessionMessageEntry, "thinkingPrefixProvenance">,
 	): string {
-		return this.#appendMessageWithId(message, this.#generateEntryId());
+		return this.#appendMessageWithId(message, this.#generateEntryId(), options);
 	}
 
-	#appendMessageWithId(message: Parameters<SessionManager["appendMessage"]>[0], id: string): string {
+	#appendMessageWithId(
+		message: Parameters<SessionManager["appendMessage"]>[0],
+		id: string,
+		options?: Pick<SessionMessageEntry, "thinkingPrefixProvenance">,
+	): string {
 		if (
 			(message.role === "custom" || message.role === "hookMessage") &&
 			message.customType === FRESH_AUDIT_RESTART_RECOVERY_WARNING_MESSAGE_TYPE
@@ -21930,6 +21971,7 @@ export class SessionManager {
 			parentId: this.#leafId,
 			timestamp: new Date().toISOString(),
 			message,
+			...(options?.thinkingPrefixProvenance ? { thinkingPrefixProvenance: options.thinkingPrefixProvenance } : {}),
 		};
 		if (
 			message.role === "assistant" &&
@@ -22289,7 +22331,7 @@ export class SessionManager {
 			parentId: this.#leafId,
 			timestamp: new Date().toISOString(),
 			thinkingLevel: thinkingLevel ?? null,
-			operatorIntent: operatorIntent || undefined,
+			operatorIntent,
 		};
 		this.#appendEntry(entry);
 		return entry.id;

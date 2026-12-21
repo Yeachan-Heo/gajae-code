@@ -146,6 +146,11 @@ export type ChatDaemonAction = "stop" | "reload";
  * Discord generation 95 / Slack generation 102 start the daemon outside the project and
  * without the `.env` of the session that starts it, so a pre-upgrade owner cannot keep passing
  * those values to the SDK broker it starts.
+ * Discord generation 96 / Slack generation 103 negotiate gate-responder and replay
+ * capabilities on Router session attachments, so a pre-upgrade owner cannot retain the
+ * earlier attachment contract.
+ * Discord generation 97 / Slack generation 104 pass those negotiated attachment
+ * capabilities to custom router clients as well as the default SDK client.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
 	discord: 97,

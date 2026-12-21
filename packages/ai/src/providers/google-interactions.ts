@@ -139,6 +139,7 @@ export const streamGoogleInteractions: StreamFunction<"google-interactions"> = (
 			let payload: unknown = buildRequest(model, context, options);
 			const nextPayload = await options?.onPayload?.(payload, model, options.attemptScope, signal);
 			if (nextPayload !== undefined) payload = nextPayload;
+			options?.onPayloadObserved?.(payload, model, options.attemptScope, signal);
 			const body = JSON.stringify(sanitizeJsonStrings(payload));
 
 			const response = await retryRequest(

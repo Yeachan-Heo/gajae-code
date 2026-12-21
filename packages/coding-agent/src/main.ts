@@ -32,7 +32,7 @@ import { buildInitialMessage } from "./cli/initial-message";
 import { resolveLaunchDisposition } from "./cli/launch-disposition";
 import { runListModelsCommand } from "./cli/list-models";
 import { promptHeldSession, selectSession } from "./cli/session-picker";
-import { FileLockAcquireError, FileLockStagingCleanupError } from "./config/file-lock";
+import { FILE_LOCK_CLOUD_SYNC_HINT, FileLockAcquireError, FileLockStagingCleanupError } from "./config/file-lock";
 import { ConfigDirectoryError } from "./config/machine-identity";
 import {
 	activateModelProfile,
@@ -105,6 +105,7 @@ import { probeHeldSessions, resolveSessionOwnership } from "./session/internal/s
 import { SessionMigrationBusyError } from "./session/internal/session-open-errors";
 import { composeOperatorMessage, operatorErrorMessage } from "./session/operator-error-message";
 import { setPrimaryControlSurface } from "./session/primary-control-surface";
+import { excludeMetadataOnlySessions } from "./session/resume-picker-filter";
 import { checkSessionHandover, handOverSession, type SessionHandoverWaitOptions } from "./session/session-handover";
 import {
 	resolveResumableSession,
@@ -565,6 +566,7 @@ async function applyStartupModelProfilesWithPolicy(
 			tolerateUnknownDefault?: boolean;
 			runtimeBindingsOnly?: boolean;
 			userSelectionRevision?: number;
+			projectSourcedDefault?: boolean;
 		} = {},
 	): Promise<boolean> => {
 		const isCurrent =
@@ -581,12 +583,19 @@ async function applyStartupModelProfilesWithPolicy(
 						modelRegistry: args.modelRegistry,
 						settings: args.settings,
 						profileName,
+						...(options.projectSourcedDefault ? { projectSourcedDefault: true } : {}),
 					},
 					isCurrent,
 				);
 			} else {
 				await activateModelProfile(
-					{ session: args.session, modelRegistry: args.modelRegistry, settings: args.settings, profileName },
+					{
+						session: args.session,
+						modelRegistry: args.modelRegistry,
+						settings: args.settings,
+						profileName,
+						...(options.projectSourcedDefault ? { projectSourcedDefault: true } : {}),
+					},
 					{
 						persistDefault,
 						thinkingLevelOverride: options.thinkingLevelOverride,
@@ -640,6 +649,11 @@ async function applyStartupModelProfilesWithPolicy(
 	// deferred `--model <pattern>` path resolved inside createAgentSession.
 	const explicitModel = args.parsedArgs.model ? (args.startupModel ?? args.session.model) : undefined;
 	const defaultProfile = args.settings.get("modelProfile.default");
+	const defaultProfileResolution = args.settings.getResolutionSnapshot()["modelProfile.default"];
+	const defaultProfileProjectSourced =
+		defaultProfile !== undefined &&
+		defaultProfileResolution.origin === "project" &&
+		defaultProfileResolution.layers.includes("project");
 	const preferCachedProfiles =
 		(args.preferCachedModels === true && args.parsedArgs.mpreset !== undefined) ||
 		(args.preferCachedDefaultProfile === true && defaultProfile !== undefined);
@@ -663,6 +677,7 @@ async function applyStartupModelProfilesWithPolicy(
 						onUnknownDefault !== undefined || (allowMissingDefault && tolerateDefaultProfileFailure),
 					runtimeBindingsOnly: args.session.hasRecoveredDefaultFallbackChain(),
 					userSelectionRevision,
+					projectSourcedDefault: defaultProfileProjectSourced,
 				})) && applied;
 		}
 		if (args.parsedArgs.mpreset && (!profileNames || profileNames.has(args.parsedArgs.mpreset))) {
@@ -2279,8 +2294,12 @@ function directSessionIndexLockFailureMessage(error: unknown, agentDir: string):
 				"Session index is busy (validated lock-publication contention). Retry in a few seconds.\n" +
 				`Lock: ${error.lockPath}\nCode: ${code}\n${error.message}`
 			);
+		const cloudSyncHint =
+			error.publicationFailureCode === "access_denied" && !error.holderIsLive
+				? `${FILE_LOCK_CLOUD_SYNC_HINT}\n`
+				: "";
 		return (
-			"Session index lock acquisition failed; no session was registered.\n" +
+			`${cloudSyncHint}Session index lock acquisition failed; no session was registered.\n` +
 			`Lock: ${error.lockPath}\nCode: ${code}\nHolder: ${error.holder}`
 		);
 	}
@@ -2383,7 +2402,7 @@ export async function runRootCommand(
 		const managedAgentDir = parsedArgs.sessionDir
 			? undefined
 			: (deps.resolveManagedAgentDirForScope ?? resolveManagedAgentDirForScope)(resumeCwd);
-		const sessions = parsedArgs.sessionDir
+		const listedSessions = parsedArgs.sessionDir
 			? await (deps.listForResumePickerReadOnly ?? SessionManager.listForResumePickerReadOnly)(
 					resumeCwd,
 					parsedArgs.sessionDir,
@@ -2394,6 +2413,8 @@ export async function runRootCommand(
 					undefined,
 					legacyResumeCwds,
 				);
+		// Picker-only visibility rule (#8028): the inventory above stays complete.
+		const sessions = await excludeMetadataOnlySessions(listedSessions);
 		if (sessions.length === 0) {
 			process.stdout.write(`${chalk.dim("No sessions found")}\n`);
 			return;

@@ -8,12 +8,13 @@ import { callSessionTool } from "../../src/eval/js/tool-bridge";
 function createTool(
 	name: string,
 	execute: (toolCallId: string, args: unknown, signal?: AbortSignal) => Promise<AgentToolResult>,
+	parameters: unknown = z.object({}),
 ): AgentTool {
 	return {
 		name,
 		label: name,
 		description: `${name} tool`,
-		parameters: z.object({}),
+		parameters,
 		concurrency: "parallel",
 		execute,
 	} as unknown as AgentTool;
@@ -86,10 +87,23 @@ describe("callSessionTool", () => {
 		expect(result).toBe("hello");
 		expect(execute).toHaveBeenCalledWith(
 			expect.stringMatching(/^js-read-/),
-			{ path: "/tmp/demo.txt", _i: "js prelude" },
+			{ path: "/tmp/demo.txt", intent: "js prelude" },
 			undefined,
 		);
 		expect(statuses).toEqual([expect.objectContaining({ op: "read", path: "/tmp/demo.txt", chars: 5 })]);
+	});
+
+	it("does not inject a tracing label into a tool-owned intent argument", async () => {
+		const execute = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "done" }] });
+		const session = createSession([
+			createTool("custom", execute, z.object({ path: z.string(), intent: z.string().optional() })),
+		]);
+
+		await callSessionTool("custom", { path: "a.txt" }, { session });
+		expect(execute.mock.calls[0]?.[1]).toEqual({ path: "a.txt" });
+
+		await callSessionTool("custom", { path: "b.txt", intent: "caller-owned" }, { session });
+		expect(execute.mock.calls[1]?.[1]).toEqual({ path: "b.txt", intent: "caller-owned" });
 	});
 
 	it("returns structured tool results when details or images are present", async () => {
