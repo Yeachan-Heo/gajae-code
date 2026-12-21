@@ -3,6 +3,7 @@ import { ThinkingLevel } from "@gajae-code/agent-core";
 import type { Model } from "@gajae-code/ai/core";
 import { getKeybindings, matchesKey, truncateToWidth } from "@gajae-code/tui";
 import { sanitizeDisplayLine } from "@gajae-code/utils";
+import { buildDurableModelProfileRoleWritePatch } from "../../config/model-profile-ownership";
 import {
 	GJC_MODEL_ASSIGNMENT_TARGET_IDS,
 	GJC_MODEL_ASSIGNMENT_TARGETS,
@@ -264,6 +265,7 @@ export class ModelRoleEditor {
 		try {
 			await this.settings.commitAtomicBatchWithCurrent(current => {
 				const patches: SettingsAtomicPatch[] = [];
+				const roleWriteRoles: Array<readonly [Path, string]> = [];
 				for (const path of ["modelRoles", "task.agentModelOverrides"] as const) {
 					const changed = this.#roles.filter(r => r.path === path && !util.isDeepStrictEqual(r.chain, r.original));
 					if (!changed.length) continue;
@@ -279,9 +281,12 @@ export class ModelRoleEditor {
 							throw new Error("conflict");
 						if (role.chain.length) next[role.name] = role.chain.length === 1 ? role.chain[0] : role.chain;
 						else delete next[role.name];
+						roleWriteRoles.push([path, role.name]);
 					}
 					patches.push({ path, op: "set", value: next });
 				}
+				const roleWritePatch = buildDurableModelProfileRoleWritePatch(current, roleWriteRoles);
+				if (roleWritePatch) patches.push(roleWritePatch);
 				if (!util.isDeepStrictEqual(this.#cycle, this.#originalCycle ?? ["default"])) {
 					if (!util.isDeepStrictEqual(current.cycleOrder, this.#originalCycle)) throw new Error("conflict");
 					patches.push({ path: "cycleOrder", op: "set", value: this.#cycle });

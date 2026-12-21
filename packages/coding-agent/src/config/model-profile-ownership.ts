@@ -1,3 +1,4 @@
+import * as fsSync from "node:fs";
 import * as util from "node:util";
 import { resolveModelProfileName } from "./model-profile-contract";
 import type { SettingsAtomicPatch } from "./settings";
@@ -33,6 +34,213 @@ export interface DurableModelProfileOwnershipStore extends ModelProfileOwnership
 }
 
 export const MODEL_PROFILE_OWNERSHIP_ENTRY = "model_profile_ownership";
+export const MODEL_PROFILE_ROLE_WRITES_SETTING_PATH = "modelProfile.roleWrites" as const;
+export const MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS = 256;
+
+export type ModelProfileRoleWriteSettingsPath = "modelRoles" | "task.agentModelOverrides";
+
+export interface DurableModelProfileRoleWrites {
+	schemaVersion: 1;
+	generations: Record<string, number>;
+}
+
+export class InvalidModelProfileRoleWritesError extends Error {
+	readonly code = "model_profile_role_writes_invalid";
+
+	constructor() {
+		super("Persisted model-profile role-write state is invalid; refusing to infer role write intent.");
+		this.name = "InvalidModelProfileRoleWritesError";
+	}
+}
+
+export function modelProfileRoleWriteKey(settingsPath: ModelProfileRoleWriteSettingsPath, role: string): string {
+	return `${settingsPath}:${role}`;
+}
+
+function modelProfileRoleNamesFromRecord(value: unknown): string[] {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+	return Object.keys(value as Record<string, unknown>);
+}
+
+export function modelProfileRoleWriteRolesForValue(
+	settingsPath: ModelProfileRoleWriteSettingsPath,
+	...values: readonly unknown[]
+): Array<readonly [ModelProfileRoleWriteSettingsPath, string]> {
+	const roles = new Map<string, readonly [ModelProfileRoleWriteSettingsPath, string]>();
+	for (const value of values) {
+		for (const role of modelProfileRoleNamesFromRecord(value)) {
+			const key = modelProfileRoleWriteKey(settingsPath, role);
+			if (!roles.has(key)) roles.set(key, [settingsPath, role]);
+		}
+	}
+	return [...roles.values()];
+}
+
+export function modelProfileRoleWriteRolesForPatches(
+	current: Readonly<Record<string, unknown>>,
+	patches: readonly SettingsAtomicPatch[],
+): Array<readonly [ModelProfileRoleWriteSettingsPath, string]> {
+	const roles = new Map<string, readonly [ModelProfileRoleWriteSettingsPath, string]>();
+	const add = (settingsPath: ModelProfileRoleWriteSettingsPath, role: string) => {
+		if (!role) return;
+		const key = modelProfileRoleWriteKey(settingsPath, role);
+		if (!roles.has(key)) roles.set(key, [settingsPath, role]);
+	};
+	const addRecord = (settingsPath: ModelProfileRoleWriteSettingsPath, value: unknown) => {
+		for (const role of modelProfileRoleNamesFromRecord(value)) add(settingsPath, role);
+	};
+	for (const patch of patches) {
+		const value = patch.op === "set" ? patch.value : undefined;
+		if (patch.path === "modelRoles") {
+			addRecord("modelRoles", rawValueAtPath(current, "modelRoles"));
+			addRecord("modelRoles", value);
+		} else if (patch.path === "task.agentModelOverrides") {
+			addRecord("task.agentModelOverrides", rawValueAtPath(current, "task.agentModelOverrides"));
+			addRecord("task.agentModelOverrides", value);
+		} else if (patch.path.startsWith("modelRoles.")) {
+			add("modelRoles", patch.path.slice("modelRoles.".length));
+		} else if (patch.path.startsWith("task.agentModelOverrides.")) {
+			add("task.agentModelOverrides", patch.path.slice("task.agentModelOverrides.".length));
+		}
+	}
+	return [...roles.values()];
+}
+
+export function validateDurableModelProfileRoleWrites(value: unknown): DurableModelProfileRoleWrites | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const record = value as Record<string, unknown>;
+	if (
+		record.schemaVersion !== 1 ||
+		Object.keys(record).some(key => key !== "schemaVersion" && key !== "generations") ||
+		!record.generations ||
+		typeof record.generations !== "object" ||
+		Array.isArray(record.generations)
+	)
+		return undefined;
+	const generations: Record<string, number> = {};
+	for (const [key, generation] of Object.entries(record.generations as Record<string, unknown>)) {
+		if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0) return undefined;
+		generations[key] = generation;
+	}
+	return { schemaVersion: 1, generations };
+}
+
+export function readDurableModelProfileRoleWrites(value: unknown): Record<string, number> {
+	if (value === undefined) return {};
+	const validated = validateDurableModelProfileRoleWrites(value);
+	if (!validated) throw new InvalidModelProfileRoleWritesError();
+	return { ...validated.generations };
+}
+
+export function readDurableModelProfileRoleWritesFromRaw(
+	raw: Readonly<Record<string, unknown>>,
+): Record<string, number> {
+	return readDurableModelProfileRoleWrites(rawValueAtPath(raw, MODEL_PROFILE_ROLE_WRITES_SETTING_PATH));
+}
+
+export function buildDurableModelProfileRoleWritePatch(
+	current: Readonly<Record<string, unknown>>,
+	roles: Iterable<readonly [ModelProfileRoleWriteSettingsPath, string]>,
+): SettingsAtomicPatch | undefined {
+	const generations = readDurableModelProfileRoleWritesFromRaw(current);
+	let changed = false;
+	for (const [settingsPath, role] of roles) {
+		const key = modelProfileRoleWriteKey(settingsPath, role);
+		const next = (generations[key] ?? 0) + 1;
+		if (!Number.isSafeInteger(next)) throw new RangeError("Model-profile role-write generation is exhausted.");
+		generations[key] = next;
+		changed = true;
+	}
+	if (!changed) return undefined;
+	if (Object.keys(generations).length >= MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS) {
+		// Compact retired entries instead of rejecting valid writes: roles absent from
+		// both durable role maps that are not part of this write cannot affect a
+		// current baseline's value diff, and retaining them forever grows the ledger
+		// with historical custom role keys.
+		const activeKeys = new Set<string>();
+		for (const role of modelProfileRoleNamesFromRecord(rawValueAtPath(current, "modelRoles"))) {
+			activeKeys.add(modelProfileRoleWriteKey("modelRoles", role));
+		}
+		for (const role of modelProfileRoleNamesFromRecord(rawValueAtPath(current, "task.agentModelOverrides"))) {
+			activeKeys.add(modelProfileRoleWriteKey("task.agentModelOverrides", role));
+		}
+		const touchedKeys = new Set<string>();
+		for (const [settingsPath, role] of roles) touchedKeys.add(modelProfileRoleWriteKey(settingsPath, role));
+		for (const key of Object.keys(generations)) {
+			if (!activeKeys.has(key) && !touchedKeys.has(key)) delete generations[key];
+		}
+	}
+	return {
+		path: MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
+		op: "set",
+		value: { schemaVersion: 1, generations } satisfies DurableModelProfileRoleWrites,
+	};
+}
+
+/** Process-independent evidence that the durable config file changed since a snapshot. */
+export function readDurableModelProfileConfigFingerprint(configPath: string | null | undefined): string | undefined {
+	if (!configPath) return undefined;
+	try {
+		const stat = fsSync.statSync(configPath, { bigint: true });
+		return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		if (code === "ENOENT") return "absent";
+		return `error:${code ?? "unknown"}`;
+	}
+}
+
+export function readSettingsConfigFingerprint(settings: unknown): string | undefined {
+	const getter = (settings as { getGlobalConfigPath?: () => string | null } | undefined)?.getGlobalConfigPath;
+	if (typeof getter !== "function") return undefined;
+	return readDurableModelProfileConfigFingerprint(getter.call(settings));
+}
+
+export function readSettingsDurableWriteEpoch(settings: unknown): number | undefined {
+	const getter = (settings as { getDurableWriteEpoch?: () => number } | undefined)?.getDurableWriteEpoch;
+	if (typeof getter !== "function") return undefined;
+	return getter.call(settings);
+}
+
+export function readSettingsDurableWriteConfigFingerprint(settings: unknown): string | undefined {
+	const getter = (settings as { getDurableWriteConfigFingerprint?: () => string | undefined } | undefined)
+		?.getDurableWriteConfigFingerprint;
+	if (typeof getter !== "function") return undefined;
+	return getter.call(settings);
+}
+
+/**
+ * Rebuild the shared role-write record during rollback from the current durable
+ * state so generations written by unrelated roles survive. Only the generation
+ * keys selected by the rolled-back write are compared and restored; a change to
+ * any of those keys still vetoes rollback.
+ */
+export function buildDurableModelProfileRoleWriteRestorePatch(
+	current: Readonly<Record<string, unknown>>,
+	selectedGenerations: Readonly<Record<string, number>>,
+	changedGenerations: ReadonlyMap<string, number | undefined>,
+	previousRecordExisted: boolean,
+): SettingsAtomicPatch {
+	const currentGenerations = readDurableModelProfileRoleWritesFromRaw(current);
+	for (const key of changedGenerations.keys()) {
+		if (currentGenerations[key] !== selectedGenerations[key]) {
+			throw new Error("A newer owner or default selection prevented durable recovery");
+		}
+	}
+	const restoredGenerations = { ...currentGenerations };
+	for (const [key, previousGeneration] of changedGenerations) {
+		if (previousGeneration === undefined) delete restoredGenerations[key];
+		else restoredGenerations[key] = previousGeneration;
+	}
+	if (!previousRecordExisted && Object.keys(restoredGenerations).length === 0) {
+		return { path: MODEL_PROFILE_ROLE_WRITES_SETTING_PATH, op: "unset" };
+	}
+	return {
+		path: MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
+		op: "set",
+		value: { schemaVersion: 1, generations: restoredGenerations } satisfies DurableModelProfileRoleWrites,
+	};
+}
 
 export function validateModelProfileOwnershipMarker(value: unknown): ModelProfileOwnershipMarker | undefined {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -235,18 +443,28 @@ export function nextDurableModelProfileOwnership(
 	return { schemaVersion: 1, version: current.version + 1, marker };
 }
 
+export type DurableModelProfileOwnershipExtraPatches =
+	| readonly SettingsAtomicPatch[]
+	| ((
+			current: Readonly<Record<string, unknown>>,
+	  ) => readonly SettingsAtomicPatch[] | Promise<readonly SettingsAtomicPatch[]>);
+
+function assertOwnershipExtraPatchPaths(patches: readonly SettingsAtomicPatch[]): void {
+	if (patches.some(patch => OWNERSHIP_PROJECTION_PATHS.has(patch.path))) {
+		throw new Error("Durable ownership extra patches cannot target modelProfile.ownership or modelProfile.default.");
+	}
+}
+
 export async function commitDurableModelProfileOwnershipWithResult(
 	settings: DurableModelProfileOwnershipStore,
 	marker: ModelProfileOwnershipMarker,
-	extraPatches: readonly SettingsAtomicPatch[] = [],
+	extraPatches: DurableModelProfileOwnershipExtraPatches = [],
 	validateCurrent?: () => Promise<void> | void,
 	observedOwnership?: DurableModelProfileOwnership,
 ): Promise<DurableModelProfileOwnershipCommit> {
 	const requestedMarker = validateModelProfileOwnershipMarker(marker);
 	if (!requestedMarker) throw new InvalidModelProfileOwnershipError();
-	if (extraPatches.some(patch => OWNERSHIP_PROJECTION_PATHS.has(patch.path))) {
-		throw new Error("Durable ownership extra patches cannot target modelProfile.ownership or modelProfile.default.");
-	}
+	if (typeof extraPatches !== "function") assertOwnershipExtraPatchPaths(extraPatches);
 	const expected = observedOwnership ?? readDurableModelProfileOwnership(settings);
 	let result = expected;
 	let wrote = false;
@@ -256,10 +474,12 @@ export async function commitDurableModelProfileOwnershipWithResult(
 			throw new ModelProfileOwnershipConflictError(expected.version, actual.version, actual.marker);
 		}
 		await validateCurrent?.();
+		const patches = typeof extraPatches === "function" ? await extraPatches(current) : extraPatches;
+		assertOwnershipExtraPatchPaths(patches);
 		if (
 			actual.version > 0 &&
 			markersEqual(actual.marker, requestedMarker) &&
-			extraPatchesAlreadyApplied(current, extraPatches)
+			extraPatchesAlreadyApplied(current, patches)
 		) {
 			result = actual;
 			return [];
@@ -271,7 +491,7 @@ export async function commitDurableModelProfileOwnershipWithResult(
 			requestedMarker.kind === "profile"
 				? { path: "modelProfile.default", op: "set", value: requestedMarker.profile }
 				: { path: "modelProfile.default", op: "unset" },
-			...extraPatches,
+			...patches,
 		];
 	});
 	return { ownership: result, wrote };
@@ -280,7 +500,7 @@ export async function commitDurableModelProfileOwnershipWithResult(
 export async function commitDurableModelProfileOwnership(
 	settings: DurableModelProfileOwnershipStore,
 	marker: ModelProfileOwnershipMarker,
-	extraPatches: readonly SettingsAtomicPatch[] = [],
+	extraPatches: DurableModelProfileOwnershipExtraPatches = [],
 	validateCurrent?: () => Promise<void> | void,
 	observedOwnership?: DurableModelProfileOwnership,
 ): Promise<DurableModelProfileOwnership> {
