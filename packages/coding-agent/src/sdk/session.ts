@@ -259,7 +259,7 @@ import {
 	createTools,
 	HIDDEN_TOOLS,
 	hasMcpCatalogSource,
-	type LazyAgentTool,
+	LazyAgentTool,
 	resolveEffectiveDiscoveryMode,
 	type Tool,
 	type ToolSession,
