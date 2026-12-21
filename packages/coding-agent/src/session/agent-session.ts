@@ -706,6 +706,7 @@ import {
 	getLatestCompactionEntry,
 	getSessionMessageEntryId,
 	getSessionMessageObservationId,
+	hasEffectiveThinkingLevelChange,
 	isFreshAuditRestartRecoveryWarningMessage,
 	SESSION_LIMIT_RECOVERY_ACTIONS,
 	SessionAppendPersistenceError,
@@ -27953,6 +27954,17 @@ export class AgentSession {
 			this.#activeProfileAgentModelOverridesOverrideRevision !== undefined &&
 			this.settings.getOverrideRevision("task.agentModelOverrides") ===
 				this.#activeProfileAgentModelOverridesOverrideRevision;
+		// A profile that installed no role keys still owns restoration into an
+		// override slot that has no shared map yet; an existing map belongs to
+		// whichever writer produced it.
+		const restoreModelRolesOverride =
+			modelRolesOverrideOwned ||
+			(this.#activeProfileModelRolesOverrideRevision === undefined &&
+				this.settings.getOverride("modelRoles") === undefined);
+		const restoreAgentModelOverrides =
+			agentModelOverridesOwned ||
+			(this.#activeProfileAgentModelOverridesOverrideRevision === undefined &&
+				this.settings.getOverride("task.agentModelOverrides") === undefined);
 		if (hadInstalledKeys) {
 			if (modelRolesOverrideOwned) {
 				const modelRoles = { ...this.settings.get("modelRoles") };
@@ -27998,31 +28010,28 @@ export class AgentSession {
 		}
 		this.#activeProfileModelRolesOverrideRevision = undefined;
 		this.#activeProfileAgentModelOverridesOverrideRevision = undefined;
-		// Restore configured bindings only into override paths this cleanup still owns;
-		// a sibling's newer map must survive the profile drop intact.
+		// Restore configured overrides and bindings only into override paths this cleanup
+		// still owns; a sibling's newer map must survive the profile drop intact.
 		if (hadInstalledKeys || this.getActiveModelProfile() !== undefined) {
 			const bindings = this.#modelRegistry.getConfiguredModelBindings?.();
-			if (modelRolesOverrideOwned && bindings?.modelRoles) {
+			if (restoreModelRolesOverride) {
 				const currentOverride = this.settings.getOverride("modelRoles") ?? {};
 				const modelRoles = { ...this.settings.get("modelRoles") };
-				let changed = false;
-				for (const [role, value] of Object.entries(bindings.modelRoles)) {
+				for (const [role, value] of Object.entries(bindings?.modelRoles ?? {})) {
 					if (Object.hasOwn(currentOverride, role)) continue;
 					modelRoles[role] = structuredClone(value);
-					changed = true;
 				}
-				if (changed) this.settings.override("modelRoles", modelRoles);
+				if (!util.isDeepStrictEqual(modelRoles, currentOverride)) this.settings.override("modelRoles", modelRoles);
 			}
-			if (agentModelOverridesOwned && bindings?.agentModelOverrides) {
+			if (restoreAgentModelOverrides) {
 				const currentOverride = this.settings.getOverride("task.agentModelOverrides") ?? {};
 				const agentOverrides = { ...this.settings.get("task.agentModelOverrides") };
-				let changed = false;
-				for (const [role, value] of Object.entries(bindings.agentModelOverrides)) {
+				for (const [role, value] of Object.entries(bindings?.agentModelOverrides ?? {})) {
 					if (Object.hasOwn(currentOverride, role)) continue;
 					agentOverrides[role] = structuredClone(value);
-					changed = true;
 				}
-				if (changed) this.settings.override("task.agentModelOverrides", agentOverrides);
+				if (!util.isDeepStrictEqual(agentOverrides, currentOverride))
+					this.settings.override("task.agentModelOverrides", agentOverrides);
 			}
 		}
 		const defaultChain = getSessionContextForInternalRead(this.sessionManager).configuredModelChains.default;
@@ -39509,9 +39518,7 @@ export class AgentSession {
 				// actual role routing diverge.
 				if (!targetProfileRuntimeInstalled) this.setActiveModelProfile(undefined);
 
-				const hasThinkingEntry = this.sessionManager
-					.getBranch()
-					.some(entry => entry.type === "thinking_level_change");
+				const hasThinkingEntry = hasEffectiveThinkingLevelChange(this.sessionManager.getBranch());
 				const hasServiceTierEntry = this.sessionManager
 					.getBranch()
 					.some(entry => entry.type === "service_tier_change");

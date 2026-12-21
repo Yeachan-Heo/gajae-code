@@ -4663,6 +4663,58 @@ describe("SDK preference controls", () => {
 		}
 	});
 
+	it("replays only the previous or the new model and thinking pair for every prefix of a preserved selection", async () => {
+		const f = await fixture(true);
+		await f.controls.writeModelDefaults({
+			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
+		});
+		await f.controls.patchConfig({ scope: "global", patch: { defaultThinkingLevel: Effort.Low } });
+		const sessionFile = f.session.sessionFile;
+		if (!sessionFile) throw new Error("Expected durable session file");
+		await f.session.sessionManager.flush();
+		const baseLines = (await Bun.file(sessionFile).text()).split("\n").filter(Boolean);
+		await f.session.setModelTemporary(second, Effort.High, {
+			persistAsSessionDefault: true,
+			cause: "user-selection",
+			preserveGlobalProfile: true,
+		});
+		expect(f.session.model).toBe(second);
+		expect(f.session.thinkingLevel).toBe(Effort.High);
+		await f.session.sessionManager.flush();
+		const lines = (await Bun.file(sessionFile).text()).split("\n").filter(Boolean);
+		const stagedLines = lines.slice(baseLines.length);
+		expect(stagedLines.map(line => (JSON.parse(line) as { type?: string }).type).sort()).toEqual([
+			"configured_model_chain",
+			"model_change",
+			"thinking_level_change",
+		]);
+		const oldPair = { model: "fixture/first", thinkingLevel: Effort.Low };
+		const newPair = { model: "fixture/nested/second", thinkingLevel: Effort.High };
+		const prefixFile = `${sessionFile}.prefix.jsonl`;
+		const reopenPair = async (content: string) => {
+			await Bun.write(prefixFile, content);
+			const { session, manager, settings } = await reopenSession(f, prefixFile);
+			try {
+				const pair = {
+					model: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
+					thinkingLevel: session.thinkingLevel,
+				};
+				const matches = (expected: typeof oldPair) =>
+					pair.model === expected.model && pair.thinkingLevel === expected.thinkingLevel;
+				expect(matches(oldPair) || matches(newPair)).toBe(true);
+				return matches(newPair) ? "new" : "old";
+			} finally {
+				await session.dispose();
+				await manager.close();
+				await settings.close();
+			}
+		};
+		for (let cut = 0; cut <= stagedLines.length; cut += 1) {
+			const outcome = await reopenPair(`${[...baseLines, ...stagedLines.slice(0, cut)].join("\n")}\n`);
+			expect(outcome).toBe(cut === 0 ? "old" : "new");
+		}
+	});
+
 	it("does not treat a profile named like the preserved marker as a preserved pick", async () => {
 		const f = await fixture(true);
 		const markerProfile: ModelProfileDefinition = {

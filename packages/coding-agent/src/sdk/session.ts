@@ -208,7 +208,12 @@ import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "../ses
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
 import { type CustomMessage, convertToLlm } from "../session/messages";
 import { primaryControlSurfaceFor } from "../session/primary-control-surface";
-import { createReadonlySessionManager, SessionManager, sessionArtifactCapability } from "../session/session-manager";
+import {
+	createReadonlySessionManager,
+	hasEffectiveThinkingLevelChange,
+	SessionManager,
+	sessionArtifactCapability,
+} from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
 import {
@@ -2334,7 +2339,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		);
 		const existingBranch = logger.time("getSessionBranch", () => sessionManager.getBranch());
 		const hasExistingSession = existingBranch.length > 0;
-		const hasThinkingEntry = existingBranch.some(entry => entry.type === "thinking_level_change");
+		const hasThinkingEntry = hasEffectiveThinkingLevelChange(existingBranch);
 		const hasServiceTierEntry = existingBranch.some(entry => entry.type === "service_tier_change");
 
 		// Apply inherited model profile ownership marker to subagent sessions when a parent provides one.

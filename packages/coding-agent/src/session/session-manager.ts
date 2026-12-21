@@ -3493,6 +3493,33 @@ function normalizeConfiguredModelChainEntry(entry: unknown): ConfiguredModelChai
 	};
 }
 
+/**
+ * A staged model selection commits its thinking change on the chain record itself
+ * so every JSONL prefix containing the chain replays both model and thinking.
+ */
+type ConfiguredModelChainCommitEntry = ConfiguredModelChainEntry & {
+	selectionThinkingLevel?: string | null;
+};
+
+function configuredModelChainSelectionThinkingLevel(entry: ConfiguredModelChainEntry): string | null | undefined {
+	const value = (entry as ConfiguredModelChainCommitEntry).selectionThinkingLevel;
+	if (value === null) return null;
+	return typeof value === "string" ? value : undefined;
+}
+
+/**
+ * True when the branch has a thinking-level change that replay applies, either
+ * from a standalone thinking entry or from a staged selection's chain commit.
+ */
+export function hasEffectiveThinkingLevelChange(entries: readonly SessionEntry[]): boolean {
+	for (const entry of entries) {
+		if (entry.type === "thinking_level_change") return true;
+		if (entry.type === "configured_model_chain" && configuredModelChainSelectionThinkingLevel(entry) !== undefined)
+			return true;
+	}
+	return false;
+}
+
 export function getLatestCompactionEntry(entries: SessionEntry[]): CompactionEntry | null {
 	for (let i = entries.length - 1; i >= 0; i--) {
 		if (entries[i].type === "compaction") {
@@ -3691,6 +3718,8 @@ function projectSessionContext(
 				if (role === "default") hasExplicitDefaultModel = true;
 			}
 		} else if (entry.type === "configured_model_chain") {
+			const selectionThinkingLevel = configuredModelChainSelectionThinkingLevel(entry);
+			if (selectionThinkingLevel !== undefined) thinkingLevel = selectionThinkingLevel ?? "off";
 			const configuredChain = normalizeConfiguredModelChainEntry(entry);
 			if (configuredChain?.cleared) {
 				delete configuredModelChains[configuredChain.role];
@@ -4746,6 +4775,12 @@ function hasStrictSessionSchema(entries: readonly FileEntry[]): boolean {
 				break;
 			case "configured_model_chain":
 				if (!normalizeConfiguredModelChainEntry(value)) return false;
+				if (
+					value.selectionThinkingLevel !== undefined &&
+					value.selectionThinkingLevel !== null &&
+					typeof value.selectionThinkingLevel !== "string"
+				)
+					return false;
 				break;
 			case "compaction":
 				if (
@@ -18885,6 +18920,24 @@ export class SessionManager {
 			entries.push(temporaryEntry);
 			parentId = temporaryEntry.id;
 		}
+		if (options?.configuredDefaultChain) {
+			const chainEntry: ConfiguredModelChainCommitEntry = {
+				type: "configured_model_chain",
+				id: generateId(entryIds),
+				parentId,
+				timestamp: new Date().toISOString(),
+				role: "default",
+				entries: [...options.configuredDefaultChain],
+				origin: "model_selection",
+				...(options.configuredDefaultChainIdentity ? { identity: options.configuredDefaultChainIdentity } : {}),
+				explicitHead: true,
+				cleared: options.configuredDefaultChain.length === 0,
+				...(options.appendThinkingLevel ? { selectionThinkingLevel: thinkingLevel ?? null } : {}),
+			};
+			entryIds.set(chainEntry.id, chainEntry);
+			entries.push(chainEntry);
+			parentId = chainEntry.id;
+		}
 		if (options?.appendThinkingLevel) {
 			const thinkingEntry: ThinkingLevelChangeEntry = {
 				type: "thinking_level_change",
@@ -18897,23 +18950,6 @@ export class SessionManager {
 			entryIds.set(thinkingEntry.id, thinkingEntry);
 			entries.push(thinkingEntry);
 			parentId = thinkingEntry.id;
-		}
-		if (options?.configuredDefaultChain) {
-			const chainEntry: ConfiguredModelChainEntry = {
-				type: "configured_model_chain",
-				id: generateId(entryIds),
-				parentId,
-				timestamp: new Date().toISOString(),
-				role: "default",
-				entries: [...options.configuredDefaultChain],
-				origin: "model_selection",
-				...(options.configuredDefaultChainIdentity ? { identity: options.configuredDefaultChainIdentity } : {}),
-				explicitHead: true,
-				cleared: options.configuredDefaultChain.length === 0,
-			};
-			entryIds.set(chainEntry.id, chainEntry);
-			entries.push(chainEntry);
-			parentId = chainEntry.id;
 		}
 		const modelEntry: ModelChangeEntry = {
 			type: "model_change",
