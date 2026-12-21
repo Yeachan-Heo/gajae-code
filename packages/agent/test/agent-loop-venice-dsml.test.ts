@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { agentLoop } from "@gajae-code/agent-core/agent-loop";
-import type { AgentContext, AgentLoopConfig, StreamFn } from "@gajae-code/agent-core/types";
+import type { AgentContext, AgentLoopConfig, AgentMessage, StreamFn } from "@gajae-code/agent-core/types";
 import { streamOpenAICompletions } from "@gajae-code/ai/providers/openai-completions";
+import {
+	RETRIED_ATTEMPT_ERROR_CODE,
+	SILENT_ABORT_MARKER,
+	transformMessages,
+} from "@gajae-code/ai/providers/transform-messages";
 import type { Model } from "@gajae-code/ai/types";
 import * as z from "zod/v4";
 import { createUserMessage, identityConverter } from "./helpers";
@@ -26,15 +31,23 @@ const malformed = {
 	content:
 		'Rejected draft.\n<｜DSML｜ invoke name="intent" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="command" string="true">sample</｜DSML｜ parameter>',
 };
+const thinkingThenMalformed = [
+	{ reasoning_content: "Plan the lookup." },
+	{
+		content:
+			'<｜DSML｜ invoke name="intent" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="command" string="true">sample</｜DSML｜ parameter>',
+	},
+];
 const structured = {
 	tool_calls: [{ index: 0, id: "call_real", type: "function", function: { name: "probe", arguments: "{}" } }],
 };
-const streamFn: StreamFn = (_model, context, options) =>
-	streamOpenAICompletions(model, context, { ...options, apiKey: "test" });
+const streamFn: StreamFn = (activeModel, context, options) =>
+	streamOpenAICompletions(activeModel as Model<"openai-completions">, context, { ...options, apiKey: "test" });
 
 async function run(
 	deltas: Record<string, unknown>[][],
 	config: Pick<AgentLoopConfig, "toolChoice" | "getToolChoice"> = {},
+	provider = model.provider,
 ) {
 	const requests: Array<{ messages: { role: string }[]; tool_choice?: unknown }> = [];
 	let executions = 0;
@@ -79,17 +92,19 @@ async function run(
 	const stream = agentLoop(
 		[createUserMessage("look up the value")],
 		context,
-		{ model, convertToLlm: identityConverter, ...config },
+		{ model: { ...model, provider }, convertToLlm: identityConverter, ...config },
 		undefined,
 		streamFn,
 	);
 	const published: string[] = [];
+	const ended: AgentMessage[] = [];
 	for await (const event of stream) {
+		if (event.type === "message_end") ended.push(event.message);
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			for (const block of event.message.content) if (block.type === "text") published.push(block.text);
 		}
 	}
-	return { requests, executions, published, messages: await stream.result() };
+	return { requests, executions, published, ended, messages: await stream.result() };
 }
 
 describe("Venice DeepSeek malformed DSML recovery", () => {
@@ -122,11 +137,72 @@ describe("Venice DeepSeek malformed DSML recovery", () => {
 		expect(result.messages.at(-1)).toMatchObject({
 			role: "assistant",
 			stopReason: "error",
-			errorCode: "venice_deepseek_malformed_tool_call",
+			errorCode: "deepseek_malformed_tool_call",
 		});
 	});
 	it("does not resend a response that carries a genuine structured call", async () => {
 		const result = await run([[malformed, structured], [{ content: "done" }]]);
+		expect(result.requests).toHaveLength(2);
+		expect(result.executions).toBe(1);
+	});
+});
+
+describe("non-Venice DeepSeek malformed DSML recovery", () => {
+	it("retries once after the rejected attempt streamed only reasoning", async () => {
+		const result = await run([thinkingThenMalformed, [structured], [{ content: "done" }]], {}, "opencodex");
+		expect(result.requests).toHaveLength(3);
+		expect(result.requests[1].messages).toEqual(result.requests[0].messages);
+		expect(result.requests[1].tool_choice).toBe("required");
+		expect(result.requests[2].tool_choice).not.toBe("required");
+		expect(result.executions).toBe(1);
+		expect(result.published).toEqual(["done"]);
+		expect(result.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		const retried = result.ended.filter(message => message.role === "assistant" && message.stopReason === "aborted");
+		expect(retried).toHaveLength(1);
+		expect(retried[0]).toMatchObject({
+			content: [],
+			errorCode: RETRIED_ATTEMPT_ERROR_CODE,
+			errorMessage: SILENT_ABORT_MARKER,
+		});
+		const nextTurn = transformMessages(
+			[...result.ended, { role: "user", content: "next", timestamp: Date.now() }] as Parameters<
+				typeof transformMessages
+			>[0],
+			{ ...model, provider: "opencodex" },
+		);
+		expect(nextTurn.some(message => message.role === "developer")).toBe(false);
+		expect(nextTurn.filter(message => message.role === "assistant")).toHaveLength(2);
+	});
+	it("does not retry once visible text was published, so clients never keep a rejected draft", async () => {
+		const result = await run([[malformed], [structured], [{ content: "done" }]], {}, "opencodex");
+		expect(result.requests).toHaveLength(1);
+		expect(result.executions).toBe(0);
+		expect(result.ended.some(message => message.role === "assistant" && message.stopReason === "aborted")).toBe(
+			false,
+		);
+		expect(result.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "error",
+			errorCode: "deepseek_malformed_tool_call",
+		});
+	});
+	it("stops after a second malformed response", async () => {
+		const result = await run([thinkingThenMalformed, thinkingThenMalformed], {}, "opencodex");
+		expect(result.requests).toHaveLength(2);
+		expect(result.executions).toBe(0);
+		expect(result.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "error",
+			errorCode: "deepseek_malformed_tool_call",
+		});
+	});
+	it("does not retry when the static tool choice is none", async () => {
+		const result = await run([[malformed], [structured], [{ content: "done" }]], { toolChoice: "none" }, "opencodex");
+		expect(result.requests.map(request => request.tool_choice)).toEqual(["none"]);
+		expect(result.executions).toBe(0);
+	});
+	it("does not resend a response that carries a genuine structured call", async () => {
+		const result = await run([[malformed, structured], [{ content: "done" }]], {}, "opencodex");
 		expect(result.requests).toHaveLength(2);
 		expect(result.executions).toBe(1);
 	});
