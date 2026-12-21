@@ -544,8 +544,8 @@ async function resolvePlannedTasks(paths: readonly string[]): Promise<Task[]> {
 	const normalizedPaths = normalizeChangedPaths(paths);
 	const packages = await getWorkspacePackages();
 	const legacy = resolvePlanMode() === "pr"
-		? planTargetedTasks(normalizedPaths, packages, await gatherTestFiles(), true)
-		: planTasks(normalizedPaths, packages, true);
+		? await planTargetedTasks(normalizedPaths, packages, await gatherTestFiles(), true)
+		: await planTasks(normalizedPaths, packages, true);
 	if (normalizedPaths.length > 0 && normalizedPaths.every(isDocOrChangelogPath)) return legacy;
 	return appendBuildTasks(legacy, normalizedPaths, packages, await loadBuildInventory());
 }
@@ -578,7 +578,7 @@ async function emitAffectedFlags(): Promise<void> {
 	try {
 		const paths = await getChangedPaths();
 		const packages = await getWorkspacePackages();
-		const planned = planTasks(paths, packages);
+		const planned = await planTasks(paths, packages);
 		const keys = new Set(planned.map(task => task.key));
 		rust = keys.has("rust-check") || keys.has("rust-test");
 		native = keys.has("native-build") || keys.has("native-linux-x64");
@@ -602,25 +602,182 @@ function isNativeProducerTask(task: Task): boolean {
 	return task.capabilities?.nativeProducer ?? isNativeBuildKey(task.key);
 }
 
+// Static conservative classification for changed test files. A test is only
+// moved to the fast non-native lane when its complete static import closure is
+// resolvable and never reaches the native addon (`@gajae-code/natives` or
+// `packages/natives`). Unresolvable imports, package-wide suites, non-literal
+// require/import calls, and subprocess launchers stay on the native lane so a
+// missing addon can never fail a shard that actually loads it.
+const nativeTestScanCache = new Map<string, boolean>();
+
+function sourceHasNonLiteralNativeLoader(source: string): boolean {
+	if (source.includes("@gajae-code/natives") || source.includes("pi_natives")) return true;
+	// Non-literal require/import calls can hide a native dependency. Literal calls
+	// are resolved through scanImports; only the dynamic form forces the native lane.
+	return /(?:^|[^\w.$])(?:require|import)\s*\(\s*[^"'`\s)]/.test(source);
+}
+
+// A child process is not part of the static import closure, and its entrypoint can
+// load native bindings the parent test never imports. Keep every subprocess
+// launcher on the native lane rather than assume its child is native-free.
+function sourceLaunchesSubprocess(source: string): boolean {
+	if (/\bBun\s*\??\.\s*(?:spawn|spawnSync)\b/.test(source)) return true;
+	if (/["'](?:node:)?child_process["']/.test(source)) return true;
+	// Bun shell (`import { $ } from "bun"`) launches shell subprocesses.
+	const bunImport = source.match(/\bimport\s*\{([^}]*)\}\s*from\s*["']bun["']/);
+	return bunImport !== null && /(?:^|[\s,])\$(?:[\s,]|$)/.test(bunImport[1]!);
+}
+
+async function resolveLocalImport(specifier: string, fromFile: string): Promise<string | null> {
+	const base = specifier.startsWith(".") ? path.resolve(path.dirname(fromFile), specifier) : null;
+	if (!base) return null;
+	const candidates = [
+		base,
+		`${base}.ts`,
+		`${base}.tsx`,
+		`${base}.js`,
+		`${base}.jsx`,
+		`${base}.mts`,
+		`${base}.mjs`,
+		path.join(base, "index.ts"),
+		path.join(base, "index.tsx"),
+		path.join(base, "index.js"),
+	];
+	for (const candidate of candidates) {
+		try {
+			if ((await fs.stat(candidate)).isFile()) return candidate;
+		} catch {
+			// try next candidate
+		}
+	}
+	return null;
+}
+
+async function resolveWorkspacePackageImport(specifier: string): Promise<string | null> {
+	const remainder = specifier.slice("@gajae-code/".length);
+	const [packageName, ...subpath] = remainder.split("/");
+	if (!packageName) return null;
+	const packageDir = path.join(repoRoot, "packages", packageName);
+	if (subpath.length === 0) {
+		for (const candidate of [
+			path.join(packageDir, "src", "index.ts"),
+			path.join(packageDir, "src", "index.tsx"),
+			path.join(packageDir, "index.ts"),
+		]) {
+			try {
+				if ((await fs.stat(candidate)).isFile()) return candidate;
+			} catch {
+				// try next candidate
+			}
+		}
+		return null;
+	}
+	const subpathBase = path.join(packageDir, "src", ...subpath);
+	for (const candidate of [
+		subpathBase,
+		`${subpathBase}.ts`,
+		`${subpathBase}.tsx`,
+		`${subpathBase}.js`,
+		path.join(subpathBase, "index.ts"),
+		path.join(subpathBase, "index.tsx"),
+	]) {
+		try {
+			if ((await fs.stat(candidate)).isFile()) return candidate;
+		} catch {
+			// try next candidate
+		}
+	}
+	return null;
+}
+
+async function testFileTransitivelyNeedsNative(target: string): Promise<boolean> {
+	const cached = nativeTestScanCache.get(target);
+	if (cached !== undefined) return cached;
+	const entry = path.join(repoRoot, target);
+	let needsNative = true;
+	try {
+		if (!(await fs.stat(entry)).isFile()) throw new Error("missing test file");
+		const seen = new Set<string>();
+		const queue = [entry];
+		needsNative = false;
+		while (queue.length > 0 && !needsNative) {
+			const modulePath = queue.pop()!;
+			if (seen.has(modulePath)) continue;
+			seen.add(modulePath);
+			if (seen.size > 500) {
+				needsNative = true;
+				break;
+			}
+			if (!/\.(?:ts|tsx|js|jsx|mts|mjs|cjs)$/.test(modulePath)) continue;
+			const source = await Bun.file(modulePath).text();
+			if (sourceHasNonLiteralNativeLoader(source) || sourceLaunchesSubprocess(source)) {
+				needsNative = true;
+				break;
+			}
+			const loader = modulePath.endsWith(".tsx") ? "tsx" : modulePath.endsWith(".jsx") ? "jsx" : modulePath.endsWith(".js") || modulePath.endsWith(".mjs") || modulePath.endsWith(".cjs") ? "js" : "ts";
+			const imports = new Bun.Transpiler({ loader }).scanImports(source) as Array<{ kind: string; path: string }>;
+			for (const entryImport of imports) {
+				const specifier = entryImport.path;
+				if (specifier.startsWith("@gajae-code/natives")) {
+					needsNative = true;
+					break;
+				}
+				if (specifier.startsWith("node:") || specifier.startsWith("bun:")) continue;
+				if (specifier.startsWith(".")) {
+					const resolved = await resolveLocalImport(specifier, modulePath);
+					if (resolved === null) {
+						// Generated or conditional relative imports are not provably native-free.
+						needsNative = true;
+						break;
+					}
+					queue.push(resolved);
+					continue;
+				}
+				if (specifier.startsWith("@gajae-code/")) {
+					const resolved = await resolveWorkspacePackageImport(specifier);
+					if (resolved === null) {
+						needsNative = true;
+						break;
+					}
+					queue.push(resolved);
+					continue;
+				}
+				// External npm packages do not load the repository native addon.
+			}
+		}
+	} catch {
+		needsNative = true;
+	}
+	nativeTestScanCache.set(target, needsNative);
+	return needsNative;
+}
+
+async function testTaskNeedsNative(key: string): Promise<boolean> {
+	const target = key.slice("test:".length);
+	// Package-wide suites include runtime tests; only a single changed test file
+	// can be proven native-free by its import closure.
+	if (target.startsWith("@gajae-code/") || !/\.test\.tsx?$/.test(target)) return true;
+	return testFileTransitivelyNeedsNative(target);
+}
+
 // Tasks that load the @gajae-code/natives addon at runtime and therefore need a
 // prebuilt `.node` present in `packages/natives/native/`. By construction (see
 // planTasks) every such task only appears in a plan that also includes a native
 // build task, so the shard can always download the artifact built once upstream.
-function taskNeedsNative(key: string): boolean {
+async function taskNeedsNative(key: string): Promise<boolean> {
+	if (key.startsWith("test:")) return testTaskNeedsNative(key);
 	return (
 		key === "python-test" ||
 		key === "root-test" ||
 		key === "root-test:release" ||
 		key === "release-publish-contract" ||
 		key === "root-check" ||
-		key === "check:@gajae-code/coding-agent" ||
 		key === "cli-smoke" ||
 		key === "runtime-check" ||
 		key === "wrapper-version" ||
 		key === "deep-interview-definitions" ||
 		key === "deep-interview-runtime" ||
-		key === "sdk-package-smoke" ||
-		key.startsWith("test:")
+		key === "sdk-package-smoke"
 	);
 }
 
@@ -650,18 +807,20 @@ const NATIVE_TASK_PANIC_TEST = "packages/natives/test/task-panic-to-rejection.te
 
 // Build the machine-readable descriptor list for the current changed-path plan.
 // `cwd` is emitted repo-relative so the JSON stays portable across runners.
-export function describeTasks(tasks: readonly Task[]): TaskMatrixEntry[] {
-	return tasks.map(task => ({
-		key: task.key,
-		identity: canonicalTaskIdentity(task),
-		description: task.description,
-		command: task.command,
-		cwd: task.cwd ? path.relative(repoRoot, task.cwd) || "." : undefined,
-		native: task.capabilities?.nativeConsumer ?? taskNeedsNative(task.key),
-		rust: task.capabilities?.rust ?? taskNeedsRust(task.key),
-		nextest: task.capabilities?.nextest ?? isRustTestKey(task.key),
-		nativeBuild: isNativeProducerTask(task),
-	}));
+export async function describeTasks(tasks: readonly Task[]): Promise<TaskMatrixEntry[]> {
+	return Promise.all(
+		tasks.map(async task => ({
+			key: task.key,
+			identity: canonicalTaskIdentity(task),
+			description: task.description,
+			command: task.command,
+			cwd: task.cwd ? path.relative(repoRoot, task.cwd) || "." : undefined,
+			native: task.capabilities?.nativeConsumer ?? (await taskNeedsNative(task.key)),
+			rust: task.capabilities?.rust ?? taskNeedsRust(task.key),
+			nextest: task.capabilities?.nextest ?? isRustTestKey(task.key),
+			nativeBuild: isNativeProducerTask(task),
+		})),
+	);
 }
 
 // `--matrix-json` prints the planned tasks as a JSON array on stdout (consumed
@@ -787,6 +946,78 @@ export function needsWindowsSessionPathRegression(paths: readonly string[]): boo
 	return paths.some(isWindowsSessionPathRegressionPath);
 }
 
+function containsAnyPathFragment(paths: readonly string[], fragments: readonly string[]): boolean {
+	return fragments.some(fragment => paths.some(changedPath => changedPath.includes(fragment)));
+}
+
+// Keep these predicates aligned with the job-level windows-* `if:` expressions in
+// dev-ci.yml: the native build matrix must include the win32 variant exactly when
+// one of those jobs will download it.
+export function needsWindowsDevDoctor(paths: readonly string[]): boolean {
+	return (
+		needsWindowsSessionPathRegression(paths) ||
+		containsAnyPathFragment(paths, [
+			"packages/coding-agent/src/cli/install-activation.ts",
+			"packages/coding-agent/test/acl-diagnostic.test.ts",
+			"scripts/dev-link",
+			"packages/coding-agent/src/session/blob-store.ts",
+			"packages/coding-agent/src/session/session-manager.ts",
+			"packages/coding-agent/src/capability/fs.ts",
+			"packages/coding-agent/test/pr-4834-home-isolation.test.ts",
+			"packages/coding-agent/test/session/resident-cache-win32-gate.windows.test.ts",
+			"packages/coding-agent/src/cli/doctor",
+			"packages/coding-agent/test/doctor-windows-repair-gate.test.ts",
+			"packages/coding-agent/src/config/file-lock.ts",
+			"packages/coding-agent/test/file-lock-empty-dir.test.ts",
+			"crates/pi-natives/src/path_identity.rs",
+		])
+	);
+}
+
+export function needsWindowsNativeToolchain(paths: readonly string[]): boolean {
+	return containsAnyPathFragment(paths, [
+		"packages/natives/scripts/build-native.ts",
+		"packages/natives/scripts/rust-toolchain-path.ts",
+		"packages/natives/test/build-native-profile.test.ts",
+		"scripts/ci-build-native.ts",
+	]);
+}
+
+export function needsWindowsTelegramSafety(paths: readonly string[]): boolean {
+	return containsAnyPathFragment(paths, [
+		"telegram-daemon",
+		"chat-daemon-control.ts",
+		"packages/coding-agent/src/sdk/broker/process-incarnation.ts",
+		"daemon-control.test.ts",
+		"notifications-telegram-daemon.test.ts",
+		"chat-daemon",
+		"crates/pi-natives/src/path_identity.rs",
+		"crates/pi-natives/src/ps.rs",
+		"crates/pi-shell/src/process.rs",
+		"packages/natives/native/index.d.ts",
+		"packages/natives/native/index.js",
+		"packages/natives/test/path-identity-windows.test.ts",
+	]);
+}
+
+export function needsRssCheckpoint(paths: readonly string[]): boolean {
+	return containsAnyPathFragment(paths, [
+		"packages/coding-agent/scripts/build-binary.ts",
+		"packages/coding-agent/scripts/compile-args.ts",
+		"packages/coding-agent/src/cli.ts",
+		"packages/coding-agent/src/cli-main.ts",
+		"packages/coding-agent/src/cli-ordinary.ts",
+		"packages/coding-agent/src/cli-commands.ts",
+		"scripts/verify-rss-checkpoints.ts",
+		"scripts/ci-build-native.ts",
+		"packages/natives/native",
+		"packages/natives/scripts",
+		"crates/pi-natives/src",
+		"packages/coding-agent/src/session/session-manager.ts",
+		"packages/coding-agent/src/session/blob-store.ts",
+	]);
+}
+
 // Main CI full mode: emit a lean matrix from the deterministic full plan. It
 // deliberately skips the dev source-sha/checkout asserts, the canonical plan
 // artifact, plan digest, and the Darwin smoke flag — Main CI re-derives the same
@@ -794,17 +1025,19 @@ export function needsWindowsSessionPathRegression(paths: readonly string[]): boo
 // receipts.
 async function emitFullMatrix(): Promise<void> {
 	const tasks = planFullTasks(await getWorkspacePackages());
-	const entries = describeTasks(tasks);
+	const entries = await describeTasks(tasks);
 	console.log(JSON.stringify(entries));
 
 	const githubOutput = process.env.GITHUB_OUTPUT;
 	if (!githubOutput) return;
-	const shards = tasks
-		.filter(task => !isNativeProducerTask(task) && task.phase !== "python")
-		.map(task => {
-			const entry = describeTasks([task])[0]!;
-			return { key: entry.key, identity: entry.identity, description: entry.description, native: entry.native, rust: entry.rust, nextest: entry.nextest };
-		});
+	const shards = await Promise.all(
+		tasks
+			.filter(task => !isNativeProducerTask(task) && task.phase !== "python")
+			.map(async task => {
+				const entry = (await describeTasks([task]))[0]!;
+				return { key: entry.key, identity: entry.identity, description: entry.description, native: entry.native, rust: entry.rust, nextest: entry.nextest };
+			}),
+	);
 	const hasNative = entries.some(entry => entry.nativeBuild);
 	const hasPython = tasks.some(task => task.phase === "python");
 	const hasRiskCanaries = false;
@@ -828,40 +1061,109 @@ async function emitMatrix(): Promise<void> {
 	const paths = normalizeChangedPaths(await getChangedPaths());
 	const mode = resolvePlanMode();
 	const tasks = await resolvePlannedTasks(paths);
-	const entries = describeTasks(tasks);
-	const canonical = JSON.stringify({ schemaVersion: 1, sourceSha, mode, paths, tasks: serializeTasks(tasks) });
+	const entries = await describeTasks(tasks);
+	const canonical = JSON.stringify({ schemaVersion: 1, sourceSha, mode, paths, tasks: await serializeTasks(tasks) });
 	const digest = new Bun.CryptoHasher("sha256").update(canonical).digest("hex");
 	await Bun.write(path.join(repoRoot, ".ci-dev-affected-plan.json"), canonical);
 	console.log(JSON.stringify(entries));
 
 	const githubOutput = process.env.GITHUB_OUTPUT;
 	if (!githubOutput) return;
-	const shards = tasks
-		.filter(task => !isNativeProducerTask(task) && task.phase !== "python")
-		.map(task => {
-			const entry = describeTasks([task])[0]!;
-			return { key: entry.key, identity: entry.identity, description: entry.description, native: entry.native, rust: entry.rust, nextest: entry.nextest };
-		});
+	const shards = await Promise.all(
+		tasks
+			.filter(task => !isNativeProducerTask(task) && task.phase !== "python")
+			.map(async task => {
+				const entry = (await describeTasks([task]))[0]!;
+				return { key: entry.key, identity: entry.identity, description: entry.description, native: entry.native, rust: entry.rust, nextest: entry.nextest };
+			}),
+	);
 	const hasNative = entries.some(entry => entry.nativeBuild);
 	const hasPython = tasks.some(task => task.phase === "python");
 	const hasRiskCanaries = selectCanaryTests(paths).length > 0;
 	const hasDarwinArm64TabWorkerSmoke = needsDarwinArm64TabWorkerSmoke(paths);
 	const hasWindowsSessionPath = needsWindowsSessionPathRegression(paths);
+	const windowsDevDoctor = needsWindowsDevDoctor(paths);
+	const windowsNativeToolchain = needsWindowsNativeToolchain(paths);
+	const windowsTelegramSafety = needsWindowsTelegramSafety(paths);
+	const rssCheckpoint = needsRssCheckpoint(paths);
+	const stateGateRelevant = relevantStateGatePaths(paths, await getWorkspacePackages()).length > 0;
+	const fastShards: typeof shards = [];
+	const nativeShards: typeof shards = [];
+	shards.forEach((shard, index) => {
+		const entry = { ...shard, slot: index };
+		if (shard.native) nativeShards.push(entry);
+		else fastShards.push(entry);
+	});
+	const nativeBuildEntries: Array<Record<string, string>> = [];
+	if (hasNative || stateGateRelevant || rssCheckpoint || hasRiskCanaries) {
+		nativeBuildEntries.push(
+			{
+				target: "linux-x64-baseline",
+				os: "ubuntu-22.04",
+				platform: "linux",
+				arch: "x64",
+				variant: "baseline",
+				addon: "pi_natives.linux-x64-baseline.node",
+				bun_version_file: "package.json",
+			},
+			{
+				target: "linux-x64-modern",
+				os: "ubuntu-22.04",
+				platform: "linux",
+				arch: "x64",
+				variant: "modern",
+				addon: "pi_natives.linux-x64-modern.node",
+				bun_version_file: "package.json",
+			},
+		);
+	}
+	if (windowsDevDoctor || windowsNativeToolchain || windowsTelegramSafety) {
+		nativeBuildEntries.push({
+			target: "win32-x64-baseline",
+			os: "windows-latest",
+			platform: "win32",
+			arch: "x64",
+			variant: "baseline",
+			addon: "pi_natives.win32-x64-baseline.node",
+			bun_version_file: "package.json",
+		});
+	}
+	if (hasDarwinArm64TabWorkerSmoke) {
+		nativeBuildEntries.push({
+			target: "darwin-arm64",
+			os: "macos-15",
+			platform: "darwin",
+			arch: "arm64",
+			variant: "",
+			addon: "pi_natives.darwin-arm64.node",
+			bun_version_file: ".github/darwin-arm64/.bun-version",
+		});
+	}
 	const lines = [
 		`matrix=${JSON.stringify({ include: shards })}`,
+		`matrix_fast=${JSON.stringify({ include: fastShards })}`,
+		`matrix_native_shards=${JSON.stringify({ include: nativeShards })}`,
 		`has_tasks=${shards.length > 0}`,
+		`has_fast_tasks=${fastShards.length > 0}`,
+		`has_native_tasks=${nativeShards.length > 0}`,
+		`native_build_matrix=${JSON.stringify({ include: nativeBuildEntries })}`,
+		`has_native_build=${nativeBuildEntries.length > 0}`,
 		`has_native=${hasNative}`,
 		`has_python=${hasPython}`,
 		`has_risk_canaries=${hasRiskCanaries}`,
 		`has_darwin_arm64_tab_worker_smoke=${hasDarwinArm64TabWorkerSmoke}`,
 		`has_windows_session_path=${hasWindowsSessionPath}`,
+		`has_windows_dev_doctor=${windowsDevDoctor}`,
+		`has_windows_native_toolchain=${windowsNativeToolchain}`,
+		`has_windows_telegram_safety=${windowsTelegramSafety}`,
+		`has_rss_checkpoint=${rssCheckpoint}`,
 		`has_protected_daemon_decl=${needsTelegramDaemonGenerationGuard(paths)}`,
 		`plan_digest=${digest}`,
 		`plan_source_sha=${sourceSha}`,
 		`plan_mode=${mode}`,
-		"changed_paths<<__GJC_PATHS_EOF__",
+		`changed_paths<<${changedPathsDelimiter(paths)}`,
 		...paths,
-		"__GJC_PATHS_EOF__",
+		changedPathsDelimiter(paths),
 		"",
 	];
 	await fs.appendFile(githubOutput, lines.join("\n"));
@@ -942,7 +1244,7 @@ async function getChangedPaths(): Promise<string[]> {
 	await requireCommitObject(base, "base");
 	await requireCommitObject(head, "source head");
 	const range = `${base}..${head}`;
-	const diff = await $`git diff --name-only -z ${range}`.cwd(repoRoot).quiet().nothrow();
+	const diff = await $`git diff --name-only -z --no-renames ${range}`.cwd(repoRoot).quiet().nothrow();
 	if (diff.exitCode !== 0) {
 		const stderr = diff.stderr.toString().trim();
 		throw new Error(`Failed to compute changed paths for ${range}: ${stderr}`);
@@ -1070,11 +1372,11 @@ function readStringMap(value: unknown): Record<string, string> | undefined {
 	return Object.fromEntries(entries);
 }
 
-export function planTasks(
+export async function planTasks(
 	paths: readonly string[],
 	packages: readonly WorkspacePackage[],
 	validateTestPaths = false,
-): Task[] {
+): Promise<Task[]> {
 	const tasks = new Map<string, Task>();
 	// Mirror of the docs-index gate in planTargetedTasks: docs/ is the source the
 	// embedded index is generated from, so either side changing must run its gate.
@@ -1082,7 +1384,7 @@ export function planTasks(
 	// native consumer and must bring its own producer.
 	if (paths.includes("docs/custom-providers-and-multi-account.md")) {
 		addTestFileTask(tasks, "packages/coding-agent/test/custom-provider-docs.test.ts");
-		ensureNativeBuild(tasks);
+		await ensureNativeBuild(tasks);
 	}
 	if (paths.some(isEmbeddedDocsSourcePath)) {
 		addTestFileTask(tasks, EMBEDDED_DOCS_GATE_TEST);
@@ -1187,12 +1489,12 @@ export function planTasks(
 // Native builds are added once (native-linux-x64) only when a planned task needs
 // the addon at runtime; the dedicated job restores it from cache when no native
 // source changed, so PRs never rebuild native per shard.
-export function planTargetedTasks(
+export async function planTargetedTasks(
 	paths: readonly string[],
 	packages: readonly WorkspacePackage[],
 	testFiles: readonly string[],
 	validateTestPaths = false,
-): Task[] {
+): Promise<Task[]> {
 	const tasks = new Map<string, Task>();
 	const relevant = paths.filter(changedPath => !isDocOrChangelogPath(changedPath) || isRuntimeMarkdownPath(changedPath));
 	// A docs edit is cheap, but it is not free: docs/ is the source the embedded docs
@@ -1200,7 +1502,7 @@ export function planTargetedTasks(
 	// the one drift class a docs-only PR can introduce. Select just its gate.
 	if (paths.includes("docs/custom-providers-and-multi-account.md")) {
 		addTestFileTask(tasks, "packages/coding-agent/test/custom-provider-docs.test.ts");
-		ensureNativeBuild(tasks);
+		await ensureNativeBuild(tasks);
 	}
 	if (paths.some(isEmbeddedDocsSourcePath)) {
 		addTestFileTask(tasks, EMBEDDED_DOCS_GATE_TEST);
@@ -1208,7 +1510,7 @@ export function planTargetedTasks(
 	if (relevant.length === 0) {
 		// The shared ensureNativeBuild escalation is past this return, and the gate is
 		// a native consumer, so apply it here or the shard ships with no producer.
-		ensureNativeBuild(tasks);
+		await ensureNativeBuild(tasks);
 		return [...tasks.values()];
 	}
 
@@ -1336,7 +1638,7 @@ export function planTargetedTasks(
 		addTestFileTask(tasks, canary);
 	}
 
-	ensureNativeBuild(tasks);
+	await ensureNativeBuild(tasks);
 
 	return Array.from(tasks.values());
 }
@@ -1498,10 +1800,15 @@ function owningPackage(changedPath: string, packages: readonly WorkspacePackage[
 // Ensure a single native build task is present whenever any planned task loads
 // the native addon at runtime, preserving the invariant that native-consuming
 // shards always have an artifact to download.
-function ensureNativeBuild(tasks: Map<string, Task>): void {
+async function ensureNativeBuild(tasks: Map<string, Task>): Promise<void> {
 	const keys = Array.from(tasks.keys());
-	if (keys.some(taskNeedsNative) && !keys.some(isNativeBuildKey)) {
-		addNativeBuild(tasks);
+	if (!keys.some(isNativeBuildKey)) {
+		for (const key of keys) {
+			if (await taskNeedsNative(key)) {
+				addNativeBuild(tasks);
+				break;
+			}
+		}
 	}
 }
 
@@ -1638,6 +1945,45 @@ export function isFullWorkspacePath(changedPath: string): boolean {
 	].includes(changedPath);
 }
 
+// Shared state-gate relevance predicate. The lightweight relevance job and the
+// dev-ci planner both use it so the native build matrix and the state-gate shard
+// decide relevance from the exact same changed paths.
+const runtimeMarkdownPrefixes = [
+	"packages/coding-agent/src/",
+	"packages/agent/src/",
+	"packages/ai/src/",
+] as const;
+
+export function relevantStateGatePaths(files: readonly string[] | null, packages: readonly WorkspacePackage[]): string[] {
+	if (files === null) throw new Error("gjc-state-gates: changed paths are unresolved");
+	const names = new Set(packages.map(pkg => pkg.name));
+	if (!packages.some(pkg => pkg.dir === "packages/coding-agent") || names.size !== packages.length) {
+		throw new Error("gjc-state-gates: coding-agent workspace graph is unresolved");
+	}
+	for (const pkg of packages) {
+		for (const scope of PACKAGE_SCOPES) {
+			for (const [name, version] of Object.entries(pkg.manifest[scope] ?? {})) {
+				if (version.startsWith("workspace:") && !names.has(name)) {
+					throw new Error(`gjc-state-gates: unresolved workspace dependency ${name}`);
+				}
+			}
+		}
+	}
+	return files.filter(file => {
+		if (!file || path.posix.isAbsolute(file) || file.split("/").includes("..")) {
+			throw new Error("gjc-state-gates: invalid changed path");
+		}
+		// Markdown under runtime package source is bundled input, not documentation-only.
+		if (isDocOrChangelogPath(file) && !runtimeMarkdownPrefixes.some(prefix => file.startsWith(prefix))) return false;
+		if (isFullWorkspacePath(file) || isRustPath(file)) return true;
+		const touched = packages.filter(pkg => file === pkg.dir || file.startsWith(`${pkg.dir}/`));
+		// Unknown paths include lockfiles, CI harnesses and deleted packages. They
+		// cannot establish irrelevance; only known unrelated packages may skip.
+		if (touched.length === 0) return true;
+		return expandWithDependents(touched, packages).some(pkg => pkg.dir === "packages/coding-agent");
+	});
+}
+
 // `schemas/*.json` is generated from the settings schema by
 // `scripts/generate-json-schemas.ts`. Either side can drift from the other, and
 // the `--check` gate that catches it lives only inside `ci:check:full`, which an
@@ -1736,11 +2082,29 @@ const NATIVE_PRODUCER: Task = {
 export function normalizeChangedPaths(paths: readonly string[]): string[] {
 	const normalized = paths.map(entry => entry.replaceAll("\\", "/").trim()).map(entry => entry.replace(/^\.\//, ""));
 	for (const entry of normalized) {
-		if (!entry || entry.startsWith("/") || /^[A-Za-z]:\//.test(entry) || entry === ".." || entry.startsWith("../") || entry.includes("/../") || entry.split("/").some(part => part === "." || part === "")) {
+		if (
+			!entry ||
+			/\p{Cc}/u.test(entry) ||
+			entry === "__GJC_PATHS_EOF__" ||
+			entry.startsWith("/") ||
+			/^[A-Za-z]:\//.test(entry) ||
+			entry === ".." ||
+			entry.startsWith("../") ||
+			entry.includes("/../") ||
+			entry.split("/").some(part => part === "." || part === "")
+		) {
 			throw new Error(`affected-path-invalid: unsafe changed path '${entry}'`);
 		}
 	}
 	return Array.from(new Set(normalized)).sort();
+}
+
+function changedPathsDelimiter(paths: readonly string[]): string {
+	const base = "__GJC_PATHS_EOF__";
+	let delimiter = base;
+	let suffix = 0;
+	while (paths.includes(delimiter)) delimiter = `${base}_${++suffix}`;
+	return delimiter;
 }
 
 export async function loadBuildInventory(inventoryPath = BUILD_INVENTORY_PATH): Promise<BuildInventory> {
@@ -1826,7 +2190,15 @@ async function appendBuildTasks(legacy: readonly Task[], paths: readonly string[
 	const buildPaths = paths.filter(changedPath => !isDocOrChangelogPath(changedPath));
 	const selectedTs = selectTsBuildUnits(buildPaths, packages, inventory);
 	const cargo = await selectCargoBuildTasks(buildPaths, inventory, packages);
-	const legacyNeedsProducer = legacy.some(task => isNativeBuildKey(task.key)) || legacy.some(task => taskNeedsNative(task.key));
+	let legacyNeedsProducer = legacy.some(task => isNativeBuildKey(task.key));
+	if (!legacyNeedsProducer) {
+		for (const task of legacy) {
+			if (await taskNeedsNative(task.key)) {
+				legacyNeedsProducer = true;
+				break;
+			}
+		}
+	}
 	const cargoNeedsProducer = inventory.cargo
 		.filter(unit => unit.nativeAddonSource)
 		.some(unit => cargo.some(task => task.key === inventory.emergency.cargoWorkspaceBuild?.key || task.identity === stableIdentity("cargo", unit.id, unit.manifestPath)));
@@ -2011,24 +2383,26 @@ export async function runCommand(command: readonly string[], cwd: string): Promi
 	return proc.exited;
 }
 
-function serializeTasks(tasks: readonly Task[]): Task[] {
-	return tasks.map(task => {
-		const cwd = task.cwd ? path.relative(repoRoot, task.cwd) || "." : ".";
-		return {
-			key: task.key,
-			identity: canonicalTaskIdentity(task),
-			description: task.description,
-			command: task.command,
-			cwd,
-			capabilities: task.capabilities ?? {
-				rust: taskNeedsRust(task.key),
-				nextest: isRustTestKey(task.key),
-				nativeConsumer: taskNeedsNative(task.key),
-				nativeProducer: isNativeBuildKey(task.key),
-			},
-			phase: task.phase ?? "legacy",
-		};
-	});
+async function serializeTasks(tasks: readonly Task[]): Promise<Task[]> {
+	return Promise.all(
+		tasks.map(async task => {
+			const cwd = task.cwd ? path.relative(repoRoot, task.cwd) || "." : ".";
+			return {
+				key: task.key,
+				identity: canonicalTaskIdentity(task),
+				description: task.description,
+				command: task.command,
+				cwd,
+				capabilities: task.capabilities ?? {
+					rust: taskNeedsRust(task.key),
+					nextest: isRustTestKey(task.key),
+					nativeConsumer: await taskNeedsNative(task.key),
+					nativeProducer: isNativeBuildKey(task.key),
+				},
+				phase: task.phase ?? "legacy",
+			};
+		}),
+	);
 }
 
 function canonicalTaskIdentity(task: Task): string {
@@ -2379,7 +2753,22 @@ async function validateShardReceipts(): Promise<void> {
 		.filter(task => task.capabilities?.nativeProducer !== true && task.phase !== "python")
 		.map(task => ({ key: task.key, identity: canonicalTaskIdentity(task) }))
 		.sort((left, right) => left.key.localeCompare(right.key));
-	const receiptDir = path.resolve(repoRoot, Bun.env.CI_DEV_SHARD_RECEIPTS?.trim() || ".ci-dev-shard-receipts");
+	const receiptDir = path.resolve(repoRoot, Bun.env.CI_DEV_SHARD_RECEIPTS?.trim() || AFFECTED_SHARD_DIR);
+	let receiptDirStat: import("node:fs").Stats;
+	try {
+		receiptDirStat = await fs.stat(receiptDir);
+	} catch (error) {
+		if (!isMissingError(error)) throw error;
+		// An empty canonical plan legitimately produces no shard jobs, so the
+		// receipts artifact is never uploaded or downloaded. Validate that as an
+		// empty set instead of failing to open a directory that cannot exist.
+		if (expected.length === 0) {
+			console.log("no shard receipts to validate (no affected shards planned)");
+			return;
+		}
+		throw new Error(`affected-plan-invalid: shard receipt directory is missing but ${expected.length} affected shard(s) were planned: ${path.relative(repoRoot, receiptDir) || receiptDir}`);
+	}
+	if (!receiptDirStat.isDirectory()) throw new Error(`affected-plan-invalid: shard receipt path is not a directory: ${path.relative(repoRoot, receiptDir) || receiptDir}`);
 	const actual: Array<{ key: string; identity: string }> = [];
 	for await (const entry of new Bun.Glob("*.json").scan({ cwd: receiptDir })) {
 		const value = await Bun.file(path.join(receiptDir, entry)).json();
