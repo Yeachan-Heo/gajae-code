@@ -251,6 +251,7 @@ import {
 	computeEssentialBuiltinNames,
 	createTools,
 	HIDDEN_TOOLS,
+	hasMcpCatalogSource,
 	type LazyAgentTool,
 	resolveEffectiveDiscoveryMode,
 	type Tool,
@@ -636,7 +637,9 @@ export interface CreateAgentSessionOptions {
 	 * session (default: true). When false, native user `~/.gjc/agent/mcp.json`
 	 * and project `.gjc/mcp.json` registrations are not discovered or connected
 	 * at startup. Plugin-bundle MCPs and `mcpConfigPath` exact-file sessions
-	 * are unaffected. CLI: `--no-mcp`.
+	 * are unaffected. CLI: `--no-mcp`. With no `mcpConfigPath` and no supplied or
+	 * inherited manager either, MCP-only tool discovery is turned off because no
+	 * catalog can reach the session. A task child receives its parent's value.
 	 */
 	enableMcpAutoload?: boolean;
 	/**
@@ -1762,6 +1765,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const cwd = options.cwd ?? getProjectDir();
 	const explicitMcpConfigPath = !isCanonicalSubSession && !options.mcpManager ? options.mcpConfigPath : undefined;
 	const lifecycleMcpOrigin = options.lifecycleMcpOrigin === true && explicitMcpConfigPath !== undefined;
+	const mcpCatalogSourceAvailable = hasMcpCatalogSource({
+		enableMcpAutoload: options.enableMcpAutoload,
+		hasSuppliedMcpManager:
+			options.mcpManager !== undefined || (isCanonicalSubSession && options.inheritedMcpManager !== undefined),
+	});
 	const agentDir = options.agentDir ?? options.settings?.getAgentDir() ?? getDefaultAgentDir();
 	const profileAuthority =
 		options.profileAuthority ??
@@ -3395,6 +3403,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			},
 			skipPythonPreflight: options.skipPythonPreflight,
 			enableMcpAutoload: options.enableMcpAutoload,
+			mcpCatalogSourceAvailable,
 			// Getters, not snapshots: subagents launched after a rescope inherit the
 			// CURRENT cwd's context files, skills, and tree rather than the launch
 			// root's, which would otherwise pair the new cwd with retired instructions.
@@ -5563,7 +5572,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const effectiveDiscoveryMode = resolveEffectiveDiscoveryMode(
 			settings,
 			explicitMcpConfigPath,
-			options.enableMcpAutoload,
+			mcpCatalogSourceAvailable,
 		);
 		const mcpDiscoveryEnabled = effectiveDiscoveryMode !== "off";
 		const discoveryDefaultServerNames = new Set(settings.get("mcp.discoveryDefaultServers") ?? []);

@@ -289,21 +289,31 @@ export interface ToolDiscoverySettingsSource {
 export function resolveEffectiveDiscoveryMode(
 	settings: ToolDiscoverySettingsSource,
 	explicitMcpConfigPath?: string,
-	enableMcpAutoload = true,
+	mcpCatalogSourceAvailable = true,
 ): EffectiveToolDiscoveryMode {
 	const configured = settings.get("tools.discoveryMode");
-	if (configured !== "off") {
-		if (configured === "mcp-only") {
-			return !enableMcpAutoload && explicitMcpConfigPath === undefined ? "off" : "mcp-only";
-		}
-		return "all";
-	}
-	if (!enableMcpAutoload && explicitMcpConfigPath === undefined) return "off";
-	return settings.get("mcp.discoveryMode") || explicitMcpConfigPath !== undefined ? "mcp-only" : "off";
+	if (configured !== "off" && configured !== "mcp-only") return "all";
+	if (explicitMcpConfigPath !== undefined) return "mcp-only";
+	// MCP-only discovery defers a catalog behind `search_tool_bm25`; without a source for that
+	// catalog the search tool is a dead schema, so the mode collapses to "off".
+	if (!mcpCatalogSourceAvailable) return "off";
+	return configured === "mcp-only" || settings.get("mcp.discoveryMode") ? "mcp-only" : "off";
+}
+
+/**
+ * Whether an MCP catalog can reach a session without an exact config path: conventional
+ * autoload, or a caller-supplied manager. A sub-session never autoloads, so its flag is the
+ * parent's `--no-mcp` intent and its only other source is the inherited manager.
+ */
+export function hasMcpCatalogSource(source: { enableMcpAutoload?: boolean; hasSuppliedMcpManager: boolean }): boolean {
+	return source.enableMcpAutoload !== false || source.hasSuppliedMcpManager;
 }
 
 function resolveDiscoveryActive(session: ToolSession): boolean {
-	return resolveEffectiveDiscoveryMode(session.settings, session.mcpConfigPath, session.enableMcpAutoload) !== "off";
+	return (
+		resolveEffectiveDiscoveryMode(session.settings, session.mcpConfigPath, session.mcpCatalogSourceAvailable) !==
+		"off"
+	);
 }
 
 function defaultAvailabilityContext(session: ToolSession): ToolAvailabilityContext {

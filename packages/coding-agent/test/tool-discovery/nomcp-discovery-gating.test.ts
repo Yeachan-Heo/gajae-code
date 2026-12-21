@@ -1,7 +1,52 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AuthStorage, getBundledModel } from "@gajae-code/ai";
+import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
+import { MCPManager } from "../../src/runtime-mcp/manager";
+import { type CreateAgentSessionOptions, createAgentSession } from "../../src/sdk";
+import { SessionManager } from "../../src/session/session-manager";
 import type { ToolSession } from "../../src/tools/index";
-import { createTools, resolveEffectiveDiscoveryMode } from "../../src/tools/index";
+import { createTools, hasMcpCatalogSource, resolveEffectiveDiscoveryMode } from "../../src/tools/index";
+
+const SESSION_TIMEOUT_MS = 60_000;
+
+/** Builds a session under `mcp.discoveryMode` and reports whether MCP-only discovery survived. */
+async function discoveryEnabledFor(
+	build: (manager: MCPManager) => Partial<CreateAgentSessionOptions>,
+): Promise<{ enabled: boolean; activeToolNames: string[] }> {
+	const cwd = await mkdtemp(join(tmpdir(), "gjc-nomcp-discovery-"));
+	const manager = new MCPManager(cwd);
+	const authStorage = await AuthStorage.create(":memory:");
+	let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+	try {
+		session = (
+			await createAgentSession({
+				cwd,
+				agentDir: cwd,
+				modelRegistry: new ModelRegistry(authStorage),
+				sessionManager: SessionManager.inMemory(),
+				settings: Settings.isolated({ "tools.discoveryMode": "off", "mcp.discoveryMode": true }),
+				model: getBundledModel("openai", "gpt-4o-mini"),
+				disableExtensionDiscovery: true,
+				loadGjcPlugins: false,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableLsp: false,
+				...build(manager),
+			})
+		).session;
+		return { enabled: session.isToolDiscoveryEnabled(), activeToolNames: session.getActiveToolNames() };
+	} finally {
+		await session?.dispose();
+		await manager.disconnectAll();
+		await rm(cwd, { recursive: true, force: true });
+	}
+}
 
 function makeSession(overrides: Record<string, unknown> = {}, extra: Partial<ToolSession> = {}): ToolSession {
 	return {
@@ -25,15 +70,15 @@ function makeSession(overrides: Record<string, unknown> = {}, extra: Partial<Too
 	};
 }
 
-describe("resolveEffectiveDiscoveryMode with enableMcpAutoload", () => {
-	test("turns off mcp-only discovery when autoload is disabled and no explicit config is set", () => {
+describe("resolveEffectiveDiscoveryMode without an MCP catalog source", () => {
+	test("turns off mcp-only discovery when no catalog source and no explicit config is set", () => {
 		const settings = Settings.isolated({ "tools.discoveryMode": "mcp-only" });
 		expect(resolveEffectiveDiscoveryMode(settings, undefined, false)).toBe("off");
 		expect(resolveEffectiveDiscoveryMode(settings, undefined, true)).toBe("mcp-only");
 		expect(resolveEffectiveDiscoveryMode(settings, undefined)).toBe("mcp-only");
 	});
 
-	test("turns off mcp.discoveryMode fallback when autoload is disabled and no explicit config is set", () => {
+	test("turns off mcp.discoveryMode fallback when no catalog source and no explicit config is set", () => {
 		const settings = Settings.isolated({ "tools.discoveryMode": "off", "mcp.discoveryMode": true });
 		expect(resolveEffectiveDiscoveryMode(settings, undefined, false)).toBe("off");
 		expect(resolveEffectiveDiscoveryMode(settings, undefined, true)).toBe("mcp-only");
@@ -49,10 +94,10 @@ describe("resolveEffectiveDiscoveryMode with enableMcpAutoload", () => {
 		expect(resolveEffectiveDiscoveryMode(settings, undefined, false)).toBe("all");
 	});
 
-	test("createTools omits search_tool_bm25 under --no-mcp mcp-only while retaining it when autoload is enabled", async () => {
+	test("createTools omits search_tool_bm25 without a catalog source while retaining it when one exists", async () => {
 		const requested = ["read", "bash", "edit", "write", "search", "find", "search_tool_bm25"];
 		const disabled = await createTools(
-			makeSession({ "tools.discoveryMode": "mcp-only" }, { enableMcpAutoload: false }),
+			makeSession({ "tools.discoveryMode": "mcp-only" }, { mcpCatalogSourceAvailable: false }),
 			requested,
 		);
 		expect(disabled.map(t => t.name)).not.toContain("search_tool_bm25");
@@ -61,9 +106,68 @@ describe("resolveEffectiveDiscoveryMode with enableMcpAutoload", () => {
 		);
 
 		const enabled = await createTools(
-			makeSession({ "tools.discoveryMode": "mcp-only" }, { enableMcpAutoload: true }),
+			makeSession({ "tools.discoveryMode": "mcp-only" }, { mcpCatalogSourceAvailable: true }),
 			requested,
 		);
 		expect(enabled.map(t => t.name)).toContain("search_tool_bm25");
 	});
+
+	test("a supplied manager is a catalog source even when conventional autoload is disabled", () => {
+		expect(hasMcpCatalogSource({ enableMcpAutoload: false, hasSuppliedMcpManager: false })).toBe(false);
+		expect(hasMcpCatalogSource({ enableMcpAutoload: false, hasSuppliedMcpManager: true })).toBe(true);
+		expect(hasMcpCatalogSource({ enableMcpAutoload: true, hasSuppliedMcpManager: false })).toBe(true);
+		expect(hasMcpCatalogSource({ hasSuppliedMcpManager: false })).toBe(true);
+	});
+});
+
+describe("createAgentSession MCP-only discovery under --no-mcp", () => {
+	test(
+		"a top-level session without any catalog source drops search_tool_bm25",
+		async () => {
+			const result = await discoveryEnabledFor(() => ({ enableMcpAutoload: false }));
+			expect(result.enabled).toBe(false);
+			expect(result.activeToolNames).not.toContain("search_tool_bm25");
+		},
+		SESSION_TIMEOUT_MS,
+	);
+
+	test(
+		"a caller-owned manager keeps discovery for a top-level session",
+		async () => {
+			const result = await discoveryEnabledFor(manager => ({ enableMcpAutoload: false, mcpManager: manager }));
+			expect(result.enabled).toBe(true);
+			expect(result.activeToolNames).toContain("search_tool_bm25");
+		},
+		SESSION_TIMEOUT_MS,
+	);
+
+	test(
+		"an inherited manager keeps discovery for a task child of a --no-mcp parent",
+		async () => {
+			const result = await discoveryEnabledFor(manager => ({
+				enableMcpAutoload: false,
+				inheritedMcpManager: manager,
+				parentTaskPrefix: "0-Inherited",
+			}));
+			expect(result.enabled).toBe(true);
+			expect(result.activeToolNames).toContain("search_tool_bm25");
+		},
+		SESSION_TIMEOUT_MS,
+	);
+
+	test(
+		"a task child of a --no-mcp parent without an inherited manager drops search_tool_bm25",
+		async () => {
+			const noMcpChild = await discoveryEnabledFor(() => ({
+				enableMcpAutoload: false,
+				parentTaskPrefix: "0-NoMcp",
+			}));
+			expect(noMcpChild.enabled).toBe(false);
+			expect(noMcpChild.activeToolNames).not.toContain("search_tool_bm25");
+
+			const defaultChild = await discoveryEnabledFor(() => ({ parentTaskPrefix: "0-Default" }));
+			expect(defaultChild.enabled).toBe(true);
+		},
+		SESSION_TIMEOUT_MS,
+	);
 });
