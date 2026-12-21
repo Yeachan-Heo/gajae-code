@@ -256,6 +256,39 @@ describe("confined resume root", () => {
 			expect(await fs.readFile(file, "utf8")).toBe(before);
 		},
 	);
+
+	it.skipIf(process.platform === "win32")(
+		"refuses a direct-path confined resume of another root before SessionManager.open",
+		async () => {
+			const parent = await fs.realpath(await tempRoot("gjc-confine-resume-path-direct-root-"));
+			const root = path.join(parent, "root");
+			const elsewhere = path.join(parent, "elsewhere");
+			const store = path.join(parent, "store");
+			for (const dir of [root, elsewhere, store]) await fs.mkdir(dir);
+			const source = await createConfinedTranscript(elsewhere, store);
+			const before = await fs.readFile(source.file, "utf8");
+			const open = vi.spyOn(SessionManager, "open");
+			const forkFrom = vi.spyOn(SessionManager, "forkFrom");
+			try {
+				const attempt = createSessionManager(
+					parseArgs(["--confine", "--resume", source.file]),
+					root,
+					Settings.isolated(),
+				);
+				await expect(attempt).rejects.toBeInstanceOf(ConfinedResumeRootError);
+				await expect(attempt).rejects.toThrow(
+					`--confine refused: the session is confined to ${elsewhere}, not to this directory (${root}).`,
+				);
+				expect(open).not.toHaveBeenCalled();
+				expect(forkFrom).not.toHaveBeenCalled();
+			} finally {
+				open.mockRestore();
+				forkFrom.mockRestore();
+			}
+			expect(await fs.readFile(source.file, "utf8")).toBe(before);
+		},
+	);
+
 	it.skipIf(process.platform === "win32")(
 		"refuses, before opening or forking it, a confined session id recorded for another directory",
 		async () => {

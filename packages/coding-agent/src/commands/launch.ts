@@ -29,6 +29,8 @@ import { assertMasterLaunchArgs } from "../master-mode/context";
 import { prepareAcpTerminalAuthArgs } from "../modes/acp/terminal-auth";
 import { type IndexedSession, SessionIndex } from "../sdk/broker/session-index";
 import { worktreeOccupant } from "../sdk/broker/worktree-occupancy";
+import { isConfinementSupported } from "../session/session-confinement";
+import { sandboxExecAvailable } from "../tools/confine-sandbox";
 
 export async function persistCoordinatorLaunchFailure(
 	error: unknown,
@@ -160,12 +162,14 @@ export default class Index extends Command {
 		const parsed = parseArgs([...args], "deferred");
 		if (parsed.mode !== "acp") assertLocalLaunchArgs(parsed);
 		assertMasterLaunchArgs(parsed);
-		// Let the root command report unsupported confinement before reserving a worktree.
+		// Let the root command report unsupported confinement before reserving a worktree or starting tmux.
 		if (
 			parsed.help ||
 			parsed.version ||
 			(parsed.confine &&
-				(process.platform === "win32" || parsed.mode === "acp" || parseLaunchWorktreeMode(args).mode.enabled))
+				(!(isConfinementSupported() && sandboxExecAvailable()) ||
+					parsed.mode === "acp" ||
+					parseLaunchWorktreeMode(args).mode.enabled))
 		) {
 			await runRootCommand(parsed, args);
 			return;

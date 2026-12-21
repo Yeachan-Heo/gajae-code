@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import Launch, { persistCoordinatorLaunchFailure } from "@gajae-code/coding-agent/commands/launch";
+import * as launchTmux from "@gajae-code/coding-agent/gjc-runtime/launch-tmux";
 import * as launchWorktree from "@gajae-code/coding-agent/gjc-runtime/launch-worktree";
 import {
 	GJC_COORDINATOR_SESSION_ID_ENV,
@@ -13,6 +14,7 @@ import {
 	CONFINE_PROJECT_ENV_INCOMPLETE_ERROR,
 	CONFINE_UNSUPPORTED_PLATFORM_ERROR,
 } from "@gajae-code/coding-agent/main";
+import * as confineSandbox from "@gajae-code/coding-agent/tools/confine-sandbox";
 import { TempDir } from "@gajae-code/utils";
 import * as utilsEnv from "@gajae-code/utils/env";
 import { $ } from "bun";
@@ -95,6 +97,50 @@ describe("launch --confine on Windows", () => {
 	});
 });
 
+describe("launch --confine on an unsupported platform", () => {
+	it("refuses Linux --confine --tmux before planning a worktree or starting tmux", async () => {
+		await using root = await TempDir.create("@gjc-launch-confine-linux-tmux-");
+		const repo = root.path();
+		await $`git init -q -b main`
+			.cwd(repo)
+			.env({ ...process.env, GIT_CONFIG_NOSYSTEM: "1" })
+			.quiet();
+		const cwd = process.cwd();
+		const exitCode = process.exitCode;
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		const originalWrite = process.stderr.write;
+		const plan = vi.spyOn(launchWorktree, "planLaunchWorktree");
+		const tmux = vi.spyOn(launchTmux, "launchDefaultTmuxIfNeeded");
+		let stderr = "";
+		let launchExitCode: typeof process.exitCode;
+		try {
+			process.chdir(repo);
+			Object.defineProperty(process, "platform", { value: "linux" });
+			process.stderr.write = ((chunk: string | Uint8Array) => {
+				stderr += typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk);
+				return true;
+			}) as typeof process.stderr.write;
+			await new Launch(["--confine", "--tmux"], {
+				bin: "gjc",
+				version: "0.0.0",
+				commands: new Map(),
+			}).run();
+		} finally {
+			process.stderr.write = originalWrite;
+			if (platform) Object.defineProperty(process, "platform", platform);
+			process.chdir(cwd);
+			launchExitCode = process.exitCode;
+			process.exitCode = exitCode ?? 0;
+			plan.mockRestore();
+			tmux.mockRestore();
+		}
+		expect(stderr).toBe(`${CONFINE_UNSUPPORTED_PLATFORM_ERROR}\n`);
+		expect(launchExitCode).toBe(1);
+		expect(plan).not.toHaveBeenCalled();
+		expect(tmux).not.toHaveBeenCalled();
+	});
+});
+
 /** Runs the macOS launch command in a fresh repository and reports what it refused or attempted. */
 async function launchConfinedOnDarwin(args: string[]): Promise<{
 	stderr: string;
@@ -115,6 +161,7 @@ async function launchConfinedOnDarwin(args: string[]): Promise<{
 	const plan = vi.spyOn(launchWorktree, "planLaunchWorktree").mockImplementation(() => {
 		throw new launchWorktree.LaunchWorktreeRefusal("launch refused for the test");
 	});
+	const sandbox = vi.spyOn(confineSandbox, "sandboxExecAvailable").mockReturnValue(true);
 	let stderr = "";
 	let launchExitCode: typeof process.exitCode;
 	let planCalls: number;
@@ -134,6 +181,7 @@ async function launchConfinedOnDarwin(args: string[]): Promise<{
 		process.exitCode = exitCode ?? 0;
 		planCalls = plan.mock.calls.length;
 		plan.mockRestore();
+		sandbox.mockRestore();
 	}
 	return { stderr, launchExitCode, planCalls };
 }

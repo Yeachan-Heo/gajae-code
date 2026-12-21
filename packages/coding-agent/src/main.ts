@@ -1868,6 +1868,12 @@ export async function createSessionManager(
 			}
 		};
 		if (isSessionPathArgument(sessionArg)) {
+			// Read-only root check before fork or open: opening hydrates and may sanitize and persist
+			// the transcript, which a wrong-root confined resume must never do.
+			if (parsed.confine === true) {
+				const rootRefusal = confinedResumeRootRefusal(path.resolve(sessionArg), cwd);
+				if (rootRefusal) throw new ConfinedResumeRootError(rootRefusal);
+			}
 			const forking = forkIfHeld(sessionArg, true);
 			const held = forking && (await forking);
 			if (held?.kind === "forked") return held.manager;

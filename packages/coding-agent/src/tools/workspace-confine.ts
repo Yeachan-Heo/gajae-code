@@ -6,6 +6,30 @@ import { pathIsWithin, relativePathEscapesRoot, standardizeMacOSPath } from "@ga
 import { GJC_DIR } from "../gjc-runtime/session-layout";
 
 /**
+ * Host directories a confined shell may read: the OS, developer tools, and system-wide
+ * package installs. User data outside the session root (home directories, shared
+ * temp, package databases) is not among them.
+ */
+export const SYSTEM_READ_SUBPATHS = [
+	"/bin",
+	"/sbin",
+	"/usr",
+	"/System",
+	"/Library",
+	"/Applications",
+	"/opt/homebrew",
+	"/private/etc",
+	"/private/var/select",
+	"/dev",
+] as const;
+
+/** Exact directory entries the shell profile grants `literal` reads to. */
+const SHELL_READABLE_LITERALS = ["/", "/etc", "/var", "/tmp", "/opt"] as const;
+
+/** Additional subpath grants in the shell profile beyond {@link SYSTEM_READ_SUBPATHS}. */
+const SHELL_READABLE_EXTRA_SUBPATHS = ["/private/var/db/timezone"] as const;
+
+/**
  * Lexical containment: true when `candidate` is neither `root` nor beneath it. The
  * candidate is compared as written and never touched on disk: resolving it would follow
  * a symlink the model made and report on its target. Only the root is resolved, so
@@ -400,6 +424,34 @@ export function hostGitRefusal(directory: string): string | undefined {
  * `allowControlDirectory` is false: storage holding secrets or code gjc loads stays
  * outside the root altogether rather than relying on those name-based rules alone.
  */
+/** Lexical and, when resolvable, canonical spellings of a storage path. */
+function storagePathCandidates(directory: string): string[] {
+	const resolved = path.resolve(directory);
+	const candidates = [resolved];
+	const existing = nearestExistingPathSync(directory);
+	if (existing !== undefined) {
+		try {
+			const real = path.resolve(fsSync.realpathSync(existing), path.relative(existing, resolved));
+			if (!candidates.includes(real)) candidates.push(real);
+		} catch {
+			// Unresolvable: the spelling as written alone decides.
+		}
+	}
+	return candidates;
+}
+
+/** The shell-readable prefix or literal `candidate` resolves into, or `undefined`. */
+function confinedShellReadableLocation(candidate: string): string | undefined {
+	const resolved = path.resolve(standardizeMacOSPath(candidate));
+	for (const literal of SHELL_READABLE_LITERALS) {
+		if (resolved === literal) return literal;
+	}
+	for (const dir of [...SYSTEM_READ_SUBPATHS, ...SHELL_READABLE_EXTRA_SUBPATHS]) {
+		if (resolved === dir || resolved.startsWith(`${dir}/`)) return dir;
+	}
+	return undefined;
+}
+
 export function confinedStorageRefusal(
 	root: string,
 	directory: string,
@@ -409,15 +461,7 @@ export function confinedStorageRefusal(
 	const rootRefusal = confinedRootRefusal(root);
 	if (rootRefusal) return rootRefusal;
 	const spellings = rootSpellings(root);
-	const candidates = [path.resolve(directory)];
-	const existing = nearestExistingPathSync(directory);
-	if (existing !== undefined) {
-		try {
-			candidates.push(path.resolve(fsSync.realpathSync(existing), path.relative(existing, path.resolve(directory))));
-		} catch {
-			// Unresolvable: the spelling as written alone decides.
-		}
-	}
+	const candidates = storagePathCandidates(directory);
 	for (const candidate of candidates) {
 		for (const spelling of spellings) {
 			const relative = path.relative(spelling, candidate);
@@ -427,6 +471,12 @@ export function confinedStorageRefusal(
 			return allowControlDirectory
 				? `--confine refused: the ${label} (${directory}) is inside the confined directory ${root}, where the model could change or redirect what gjc reads and writes there. Keep it outside ${root}, or under ${path.join(root, GJC_DIR)}.`
 				: `--confine refused: the ${label} (${directory}) is inside the confined directory ${root}. Keep it outside ${root}, \`.gjc\` included.`;
+		}
+	}
+	for (const candidate of candidates) {
+		const readable = confinedShellReadableLocation(candidate);
+		if (readable !== undefined) {
+			return `--confine refused: the ${label} (${directory}) resolves to a location the confined shell can read (${readable}). Keep it outside shell-readable system paths.`;
 		}
 	}
 	return undefined;

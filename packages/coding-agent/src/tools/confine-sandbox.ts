@@ -10,6 +10,7 @@ import {
 	isGjcControlPath,
 	pathEscapesWorkspace,
 	reserveConfinedHostPath,
+	SYSTEM_READ_SUBPATHS,
 	WorkspaceConfinement,
 } from "./workspace-confine";
 
@@ -243,24 +244,6 @@ function assertContainerIntact(container: ConfinedShellContainer): void {
 		}
 	}
 }
-
-/**
- * Host directories a confined shell may read: the OS, developer tools, and system-wide
- * package installs. User data outside the session root (home directories, shared
- * temp, package databases) is not among them.
- */
-const SYSTEM_READ_SUBPATHS = [
-	"/bin",
-	"/sbin",
-	"/usr",
-	"/System",
-	"/Library",
-	"/Applications",
-	"/opt/homebrew",
-	"/private/etc",
-	"/private/var/select",
-	"/dev",
-] as const;
 
 /**
  * How far a confined shell may reach the network, an operator choice per launch

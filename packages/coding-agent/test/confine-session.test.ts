@@ -259,6 +259,47 @@ describe("--confine CLI launch", () => {
 		},
 	);
 
+	it.skipIf(process.platform === "win32")(
+		"refuses agent and user storage the confined shell can read, including through a link",
+		async () => {
+			const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-readable-storage-")));
+			const root = path.join(parent, "root");
+			await fs.mkdir(root);
+			try {
+				const agentRefusal = confinedStorageRefusal(root, "/usr/local/share/gjc-agent", "agent directory", {
+					allowControlDirectory: false,
+				});
+				expect(agentRefusal).toContain("the confined shell can read");
+				expect(agentRefusal).toContain("/usr");
+				await fs.mkdir(path.join(parent, "usr-link"));
+				const link = path.join(parent, "usr-link", "link");
+				await fs.symlink("/usr", link);
+				const linked = confinedStorageRefusal(root, path.join(link, "gjc-agent"), "agent directory", {
+					allowControlDirectory: false,
+				});
+				expect(linked).toContain("the confined shell can read");
+				expect(linked).toContain("/usr");
+				expect(
+					confinedStorageRefusal(root, "/private/var/db/timezone/gjc", "gjc data directory", {
+						allowControlDirectory: false,
+					}),
+				).toContain("/private/var/db/timezone");
+
+				const manager = { getCwd: () => root, getSessionFile: () => undefined };
+				expect(confineStorageLaunchRefusal(manager, "/opt/homebrew/share/gjc-agent")).toContain(
+					"the confined shell can read",
+				);
+				expect(
+					confineStorageLaunchRefusal(manager, path.join(parent, "agent"), undefined, undefined, [
+						"/usr/local/share/gjc-data",
+					]),
+				).toContain("the confined shell can read");
+			} finally {
+				await fs.rm(parent, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("refuses any bunfig.toml root under the Bun source runtime and a preloading one under the binary", async () => {
 		const parent = await fs.mkdtemp(path.join(os.tmpdir(), "confine-bunfig-"));
 		const root = path.join(parent, "root");
