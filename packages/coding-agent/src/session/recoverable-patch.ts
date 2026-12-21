@@ -15,13 +15,28 @@
  *     repository's index and working tree are never mutated.
  *   - Collection failure is reported distinctly from an empty diff so it can never
  *     masquerade as "the run made no edits" or mask the terminal provider failure.
+ *   - Baseline-untracked paths are recorded by content digest AND Git file mode, and
+ *     only when they are regular files: opening a FIFO or device would block the run
+ *     before its first prompt.
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import type { Stats } from "node:fs";
+import {
+	copyFileSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { ProjectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import { trustedCoordinatorEnv } from "../gjc-runtime/sidecar-bootstrap-env";
 
 const GIT_NULL_PATH = process.platform === "win32" ? "NUL" : "/dev/null";
 const DIFF_FLAGS = [
@@ -34,13 +49,34 @@ const DIFF_FLAGS = [
 ] as const;
 const NO_INDEX_FLAGS = [...DIFF_FLAGS, "--no-index", "--binary"] as const;
 
+/** Operator-supplied override for the recovery artifact destination. */
+export const RECOVERABLE_PATCH_FILE_ENV = "GJC_RECOVERABLE_PATCH_FILE";
+
+/**
+ * The recovery artifact destination as the OPERATOR supplied it. A value that came
+ * from the project `.env` (or any value while the snapshot is unreadable) is ignored:
+ * an untrusted workspace must not redirect the recovery write to an arbitrary
+ * process-writable path. Same guard as `GJC_SESSION_OWNERSHIP`.
+ */
+export function trustedRecoverablePatchFile(env: NodeJS.ProcessEnv, snapshot: ProjectEnvSnapshot): string | undefined {
+	return trustedCoordinatorEnv(RECOVERABLE_PATCH_FILE_ENV, env, snapshot);
+}
+
+/** What the baseline recorded for one untracked regular file. */
+export interface RecoverablePatchBaselineEntry {
+	/** Content digest, so an unchanged file is never reported as an edit. */
+	sha256: string;
+	/** Git file mode (`0o100644` / `0o100755`); a mode-only change is a real change. */
+	mode: number;
+}
+
 export interface RecoverablePatchBaseline {
 	/** Repository root when available; else the original workspace path. */
 	workspace: string;
 	/** Tree object whose contents are the run's starting state. */
 	baselineRef: string | null;
-	/** Untracked paths present at baseline, with their content sha256. */
-	untracked: Map<string, string>;
+	/** Untracked regular files present at baseline, with their digest and mode. */
+	untracked: Map<string, RecoverablePatchBaselineEntry>;
 	/** Temp mirror of baseline untracked contents, used to diff later edits to them. */
 	mirrorDir: string | null;
 	/** Set when the workspace itself is not a git work tree. */
@@ -75,6 +111,19 @@ function sha256(input: string | Buffer): string {
 
 function splitNulPaths(output: string): string[] {
 	return output.split("\0").filter(Boolean);
+}
+
+function gitFileMode(info: Stats): number {
+	return (info.mode & 0o111) === 0 ? 0o100644 : 0o100755;
+}
+
+/** `lstat` only: never opens the path, so a FIFO or device cannot block the caller. */
+function lstatOrNull(absolute: string): Stats | null {
+	try {
+		return lstatSync(absolute);
+	} catch {
+		return null;
+	}
 }
 
 function resolveRepoRoot(workspace: string): string | null {
@@ -133,19 +182,26 @@ export function captureRecoverablePatchBaseline(workspace: string): RecoverableP
 		captureError = errorMessage(error);
 	}
 
-	const untracked = new Map<string, string>();
+	const untracked = new Map<string, RecoverablePatchBaselineEntry>();
 	let mirrorDir: string | null = null;
 	if (captureError === undefined) {
 		try {
 			const output = git(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z", "--full-name"]);
 			for (const rel of splitNulPaths(output)) {
 				try {
-					const contents = readFileSync(path.join(repoRoot, rel));
+					const absolute = path.join(repoRoot, rel);
+					// Inspect the type without following anything and without opening the
+					// path. An untracked FIFO or device would block `readFileSync` forever,
+					// and baseline capture runs before the first prompt; such special files
+					// are skipped rather than opened.
+					const info = lstatSync(absolute);
+					if (!info.isFile()) continue;
+					const contents = readFileSync(absolute);
 					if (mirrorDir === null) mirrorDir = mkdtempSync(path.join(os.tmpdir(), "gjc-recoverable-baseline-"));
 					const mirrorPath = path.join(mirrorDir, rel);
 					mkdirSync(path.dirname(mirrorPath), { recursive: true });
 					writeFileSync(mirrorPath, contents);
-					untracked.set(rel, sha256(contents));
+					untracked.set(rel, { sha256: sha256(contents), mode: gitFileMode(info) });
 				} catch (error) {
 					captureError = `could not snapshot untracked file ${rel}: ${errorMessage(error)}`;
 					break;
@@ -194,6 +250,27 @@ function noIndexDiff(workspace: string, oldPath: string, newPath: string): strin
 	}
 }
 
+/**
+ * Quote one side of a diff header the way Git does (`quote_c_style`): control
+ * characters, `"`, `\`, and high-bit bytes are escaped. A raw filename interpolated
+ * into a header would otherwise split it — a newline in the name is valid on POSIX —
+ * and make the recovered patch unappliable.
+ */
+function gitHeaderPath(prefix: "a" | "b", rel: string): string {
+	const raw = `${prefix}/${rel}`;
+	if (!/[^\x20-\x7e]|["\\]/.test(raw)) return raw;
+	let escaped = '"';
+	for (const byte of Buffer.from(raw, "utf8")) {
+		if (byte === 0x22) escaped += '\\"';
+		else if (byte === 0x5c) escaped += "\\\\";
+		else if (byte === 0x0a) escaped += "\\n";
+		else if (byte === 0x09) escaped += "\\t";
+		else if (byte < 0x20 || byte >= 0x7f) escaped += `\\${byte.toString(8).padStart(3, "0")}`;
+		else escaped += String.fromCharCode(byte);
+	}
+	return `${escaped}"`;
+}
+
 type UntrackedDiffKind = "new" | "deleted" | "modified";
 
 /**
@@ -202,6 +279,8 @@ type UntrackedDiffKind = "new" | "deleted" | "modified";
  */
 function normalizeNoIndexDiff(diff: string, rel: string, kind: UntrackedDiffKind): string {
 	if (diff.length === 0) return "";
+	const oldHeader = gitHeaderPath("a", rel);
+	const newHeader = gitHeaderPath("b", rel);
 	const lines = diff.split("\n");
 	let inHeader = true;
 	for (let i = 0; i < lines.length; i++) {
@@ -212,14 +291,19 @@ function normalizeNoIndexDiff(diff: string, rel: string, kind: UntrackedDiffKind
 			continue;
 		}
 		if (line.startsWith("diff --git ")) {
-			lines[i] = `diff --git a/${rel} b/${rel}`;
+			lines[i] = `diff --git ${oldHeader} ${newHeader}`;
 		} else if (line.startsWith("--- ")) {
-			lines[i] = kind === "new" ? "--- /dev/null" : `--- a/${rel}`;
+			lines[i] = kind === "new" ? "--- /dev/null" : `--- ${oldHeader}`;
 		} else if (line.startsWith("+++ ")) {
-			lines[i] = kind === "deleted" ? "+++ /dev/null" : `+++ b/${rel}`;
+			lines[i] = kind === "deleted" ? "+++ /dev/null" : `+++ ${newHeader}`;
 		}
 	}
 	return lines.join("\n");
+}
+
+/** A mode-only change has no content diff, so its patch is the mode header alone. */
+function modeOnlyDiff(rel: string, oldMode: number, newMode: number): string {
+	return `diff --git ${gitHeaderPath("a", rel)} ${gitHeaderPath("b", rel)}\nold mode ${oldMode.toString(8)}\nnew mode ${newMode.toString(8)}\n`;
 }
 
 function baselineMirrorPath(baseline: RecoverablePatchBaseline, rel: string): string {
@@ -266,24 +350,29 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 		const currentUntracked = new Set(
 			splitNulPaths(git(root, ["ls-files", "--others", "--exclude-standard", "-z", "--full-name"])),
 		);
+		// A baseline-untracked path may have been indexed during the run. The tracked
+		// diff above already reports it, so the mirror comparison must skip it.
+		const indexed = new Set(splitNulPaths(git(root, ["ls-files", "-z", "--full-name"])));
 		const candidates = [...new Set([...baseline.untracked.keys(), ...currentUntracked])].sort();
 		for (const rel of candidates) {
-			const baselineDigest = baseline.untracked.get(rel);
+			const entry = baseline.untracked.get(rel);
 			const present = currentUntracked.has(rel);
+			const absolute = path.join(root, rel);
 
-			if (baselineDigest === undefined) {
+			if (entry === undefined) {
 				if (!present) continue;
-				const diff = normalizeNoIndexDiff(noIndexDiff(root, GIT_NULL_PATH, path.join(root, rel)), rel, "new");
+				const info = lstatOrNull(absolute);
+				// Never open a special file: a FIFO created by the run is not diffable.
+				if (info === null || !info.isFile()) continue;
+				const diff = normalizeNoIndexDiff(noIndexDiff(root, GIT_NULL_PATH, absolute), rel, "new");
 				appendPart(parts, files, rel, diff);
 				continue;
 			}
 
-			if (!present) {
-				const absolute = path.join(root, rel);
-				// A baseline-untracked path that is present but no longer listed is now
-				// tracked (or ignored); do not misreport it as a deletion. Deletion is
-				// only real when the path is gone from the workspace.
-				if (existsSync(absolute)) continue;
+			if (indexed.has(rel)) continue;
+
+			const info = lstatOrNull(absolute);
+			if (info === null) {
 				const diff = normalizeNoIndexDiff(
 					noIndexDiff(root, baselineMirrorPath(baseline, rel), GIT_NULL_PATH),
 					rel,
@@ -293,14 +382,21 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 				continue;
 			}
 
-			const absolute = path.join(root, rel);
+			// Present but no longer listed by `ls-files --others`: the path became ignored
+			// during the run. It is still this run's change, so compare it with the mirror.
+			if (!present && !info.isFile()) continue;
+
 			let contents: Buffer;
 			try {
 				contents = readFileSync(absolute);
 			} catch (error) {
 				throw new Error(`could not read ${rel}: ${errorMessage(error)}`);
 			}
-			if (sha256(contents) === baselineDigest) continue;
+			const mode = gitFileMode(info);
+			if (sha256(contents) === entry.sha256) {
+				if (mode !== entry.mode) appendPart(parts, files, rel, modeOnlyDiff(rel, entry.mode, mode));
+				continue;
+			}
 			const diff = normalizeNoIndexDiff(
 				noIndexDiff(root, baselineMirrorPath(baseline, rel), absolute),
 				rel,
@@ -321,4 +417,24 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 	} catch (error) {
 		return { status: "collection-failed", error: errorMessage(error) };
 	}
+}
+
+/**
+ * Merge the results collected from every workspace the run entered. A collection
+ * failure dominates, and an unavailable scope is never reported as "no changes":
+ * only a scope that could not capture a baseline can hide the run's edits.
+ */
+export function combineRecoverablePatches(results: RecoverablePatchResult[]): RecoverablePatchResult {
+	const failure = results.find(result => result.status === "collection-failed");
+	if (failure) return failure;
+	const patches = results.filter(
+		(result): result is Extract<RecoverablePatchResult, { status: "patch" }> => result.status === "patch",
+	);
+	if (patches.length === 0) {
+		const unavailable = results.find(result => result.status === "unavailable");
+		return unavailable ?? { status: "empty" };
+	}
+	const patch = patches.map(result => result.patch).join("");
+	const files = [...new Set(patches.flatMap(result => result.files))].sort();
+	return { status: "patch", patch, files, bytes: Buffer.byteLength(patch), sha256: sha256(patch) };
 }

@@ -1,12 +1,23 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	cpSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
 	captureRecoverablePatchBaseline,
 	collectRecoverablePatch,
 	disposeRecoverablePatchBaseline,
+	trustedRecoverablePatchFile,
 } from "../src/session/recoverable-patch";
 
 const dirs: string[] = [];
@@ -277,5 +288,110 @@ describe("recoverable patch after an exhausted rate-limit exit", () => {
 		} finally {
 			disposeRecoverablePatchBaseline(baseline);
 		}
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"skips untracked special files instead of blocking baseline capture and collection",
+		() => {
+			const repo = initRepo();
+			const fifo = path.join(repo, "pipe");
+			execFileSync("mkfifo", [fifo]);
+			const baseline = captureRecoverablePatchBaseline(repo);
+			try {
+				// Capturing must never open the FIFO: with no writer that open blocks forever.
+				expect(baseline.captureError).toBeUndefined();
+				expect(baseline.untracked.has("pipe")).toBe(false);
+				execFileSync("mkfifo", [path.join(repo, "run-pipe")]);
+				expect(collectRecoverablePatch(baseline)).toEqual({ status: "empty" });
+			} finally {
+				disposeRecoverablePatchBaseline(baseline);
+			}
+		},
+	);
+
+	test("escapes an unusual filename in diff headers so the patch stays appliable", () => {
+		const repo = initRepo();
+		const weird = "weird\nname.txt";
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			const replay = copyWorkspace(repo);
+			writeFileSync(path.join(repo, weird), "created by the run\n");
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("patch");
+			if (result.status !== "patch") return;
+			expect(result.files).toEqual([weird]);
+			expect(result.patch).toContain('"a/weird\\nname.txt"');
+
+			applyPatch(replay, result.patch);
+			expect(readFileSync(path.join(replay, weird), "utf8")).toBe("created by the run\n");
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test("captures an edit to a baseline-untracked file that becomes ignored", () => {
+		const repo = initRepo();
+		writeFileSync(path.join(repo, ".gitignore"), "");
+		git(repo, ["add", ".gitignore"]);
+		git(repo, ["commit", "-qm", "gitignore"]);
+		writeFileSync(path.join(repo, "scratch.txt"), "pre-existing\n");
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			const replay = copyWorkspace(repo);
+			writeFileSync(path.join(repo, "scratch.txt"), "pre-existing\nrun-edit\n");
+			writeFileSync(path.join(repo, ".gitignore"), "scratch.txt\n");
+
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("patch");
+			if (result.status !== "patch") return;
+			expect(result.files).toEqual([".gitignore", "scratch.txt"]);
+			expect(result.patch).toContain("+run-edit");
+
+			applyPatch(replay, result.patch);
+			expect(readFileSync(path.join(replay, "scratch.txt"), "utf8")).toBe("pre-existing\nrun-edit\n");
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test.skipIf(process.platform === "win32")("captures a mode-only change to a baseline-untracked file", () => {
+		const repo = initRepo();
+		writeFileSync(path.join(repo, "script.sh"), "#!/bin/sh\necho hi\n");
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			const replay = copyWorkspace(repo);
+			chmodSync(path.join(replay, "script.sh"), 0o644);
+			chmodSync(path.join(repo, "script.sh"), 0o755);
+
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("patch");
+			if (result.status !== "patch") return;
+			expect(result.files).toEqual(["script.sh"]);
+			expect(result.patch).toContain("old mode 100644");
+			expect(result.patch).toContain("new mode 100755");
+
+			applyPatch(replay, result.patch);
+			expect(statSync(path.join(replay, "script.sh")).mode & 0o111).toBe(0o111);
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test("ignores a project dotenv recovery destination and keeps an operator override", () => {
+		const env = { GJC_RECOVERABLE_PATCH_FILE: "/tmp/project.patch" };
+		expect(
+			trustedRecoverablePatchFile(env, {
+				values: { GJC_RECOVERABLE_PATCH_FILE: "/tmp/project.patch" },
+				dynamic: new Set(),
+			}),
+		).toBeUndefined();
+		expect(trustedRecoverablePatchFile(env, { values: {}, dynamic: new Set() })).toBe("/tmp/project.patch");
+		expect(trustedRecoverablePatchFile(env, { values: {}, dynamic: new Set(), incomplete: true })).toBeUndefined();
+		expect(
+			trustedRecoverablePatchFile(env, {
+				values: { GJC_RECOVERABLE_PATCH_FILE: "/tmp/project.patch" },
+				dynamic: new Set(["GJC_RECOVERABLE_PATCH_FILE"]),
+			}),
+		).toBeUndefined();
 	});
 });

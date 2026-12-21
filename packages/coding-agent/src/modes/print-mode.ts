@@ -5,11 +5,13 @@
  * - `gjc -p "prompt"` - text output
  * - `gjc --mode json "prompt"` - JSON event stream
  */
+import { mkdtempSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import { type AssistantMessage, type ImageContent, isContextOverflow } from "@gajae-code/ai/core";
 import { isKnownSinkPeerClosedError, logger, sanitizeText } from "@gajae-code/utils";
+import { projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { loadSlashCommands } from "../extensibility/slash-commands";
 import type { AgentSession } from "../session/agent-session";
 import { isSessionDisposalIncompleteError } from "../session/agent-session";
@@ -21,8 +23,10 @@ import { resolveProviderSafetyStopHint } from "../session/provider-safety-stop-h
 import {
 	captureRecoverablePatchBaseline,
 	collectRecoverablePatch,
+	combineRecoverablePatches,
 	disposeRecoverablePatchBaseline,
 	type RecoverablePatchBaseline,
+	trustedRecoverablePatchFile,
 } from "../session/recoverable-patch";
 import { getSessionMessageEntryId } from "../session/session-manager";
 import { executeLocalHeadlessBuiltinSlashCommand } from "../slash-commands/builtin-registry";
@@ -148,18 +152,58 @@ function isExhaustedRateLimitFailure(message: AssistantMessage | undefined): boo
 }
 
 /**
+ * Bun loads the project `.env` from the launch directory, so provenance is checked there.
+ * Mirrors the session-ownership and event-webhook guards for the same dotenv boundary.
+ */
+const RECOVERY_LAUNCH_CWD = ((): string => {
+	try {
+		return process.cwd();
+	} catch {
+		return os.tmpdir();
+	}
+})();
+
+/**
+ * The operator's `GJC_RECOVERABLE_PATCH_FILE`, never a project `.env` value. An
+ * untrusted workspace must not be able to redirect the recovery write to an
+ * arbitrary process-writable path, so a value that matches the project dotenv
+ * snapshot (or any value while that snapshot is unreadable) is ignored.
+ */
+function trustedRecoverablePatchDestination(): string | undefined {
+	try {
+		return trustedRecoverablePatchFile(process.env, projectEnvSnapshot(RECOVERY_LAUNCH_CWD));
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Write the default artifact into a private per-user directory: `mkdtemp` creates it
+ * atomically with mode 0700 under an unpredictable name, so no other local user can
+ * read the patch and nobody can pre-create a symlink at the target. The file itself is
+ * created exclusively with mode 0600.
+ */
+function writePrivatePatchArtifact(patch: string): string {
+	const dir = mkdtempSync(path.join(os.tmpdir(), "gjc-recoverable-patch-"));
+	const file = path.join(dir, "recovered.patch");
+	writeFileSync(file, patch, { mode: 0o600, flag: "wx" });
+	return file;
+}
+
+/**
  * Expose the run's net workspace changes to the caller before session teardown.
- * The patch is written outside the workspace (or to `GJC_RECOVERABLE_PATCH_FILE`)
- * and only metadata is reported: contents are never logged.
+ * The patch is written outside the workspace (or to the operator's
+ * `GJC_RECOVERABLE_PATCH_FILE`) and only metadata is reported: contents are never
+ * logged.
  */
 async function exposeRecoverablePatch(
-	baseline: RecoverablePatchBaseline,
+	baselines: RecoverablePatchBaseline[],
 	session: AgentSession,
 	mode: "text" | "json",
 	write: (chunk: string) => void,
 	writeStderr: (chunk: string) => Promise<void>,
 ): Promise<void> {
-	const result = collectRecoverablePatch(baseline);
+	const result = combineRecoverablePatches(baselines.map(collectRecoverablePatch));
 	if (result.status === "unavailable") return;
 	if (result.status === "collection-failed") {
 		if (mode === "json") {
@@ -174,12 +218,15 @@ async function exposeRecoverablePatch(
 		return;
 	}
 	const workspace = session.sessionManager.getCwd();
-	const requested = process.env.GJC_RECOVERABLE_PATCH_FILE?.trim();
-	const file = requested
-		? path.resolve(workspace, requested)
-		: path.join(os.tmpdir(), `gjc-recoverable-patch-${process.pid}.patch`);
+	const requested = trustedRecoverablePatchDestination();
+	let file: string;
 	try {
-		await Bun.write(file, result.patch);
+		if (requested) {
+			file = path.resolve(workspace, requested);
+			await Bun.write(file, result.patch);
+		} else {
+			file = writePrivatePatchArtifact(result.patch);
+		}
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		if (mode === "json") {
@@ -380,7 +427,26 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 	/** Set whenever the run itself failed, independent of `suppressProcessExit`. */
 	let runFailed = false;
 	let lastPromptLeafId: string | null = null;
-	let recoverableBaseline: RecoverablePatchBaseline | null = null;
+	let recoverableCwd: string | null = null;
+	/**
+	 * One baseline per workspace the session committed a cwd move into. Print mode
+	 * can start outside a work tree and move into a repository, so a single baseline
+	 * captured before the first prompt can belong to the wrong scope.
+	 */
+	const recoverableBaselines: RecoverablePatchBaseline[] = [];
+	const trackRecoverableBaseline = (): void => {
+		const cwd = session.sessionManager.getCwd();
+		if (cwd === recoverableCwd) return;
+		recoverableCwd = cwd;
+		const baseline = captureRecoverablePatchBaseline(cwd);
+		// Two workspace paths can resolve to the same repository root; the first
+		// baseline already covers it.
+		if (recoverableBaselines.some(existing => existing.workspace === baseline.workspace)) {
+			disposeRecoverablePatchBaseline(baseline);
+			return;
+		}
+		recoverableBaselines.push(baseline);
+	};
 	/** Set only when the terminal failure is an exhausted HTTP 429 retry chain. */
 	let rateLimitExhausted = false;
 
@@ -458,8 +524,9 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 			submittedPrompt = true;
 			lastPromptLeafId = session.sessionManager.getLeafId();
 			// Snapshot the starting state before the first model call so pre-existing
-			// user changes never leak into a recovered patch (#8688).
-			recoverableBaseline ??= captureRecoverablePatchBaseline(session.sessionManager.getCwd());
+			// user changes never leak into a recovered patch (#8688). A committed cwd
+			// move enters a new workspace, so that scope gets its own baseline.
+			trackRecoverableBaseline();
 			await session.prompt(text, { ...(images ? { images } : {}), holdAwaitedJobs: true });
 		};
 
@@ -566,9 +633,9 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 
 		// Once every prompt has settled and before workspace teardown, hand the
 		// caller this run's net patch. No model call is involved.
-		if (rateLimitExhausted && recoverableBaseline) {
+		if (rateLimitExhausted && recoverableBaselines.length > 0) {
 			await exposeRecoverablePatch(
-				recoverableBaseline,
+				recoverableBaselines,
 				session,
 				mode,
 				chunk => stdout.write(chunk),
@@ -619,7 +686,7 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 			failures.push(error);
 		} finally {
 			stdout.dispose();
-			disposeRecoverablePatchBaseline(recoverableBaseline);
+			for (const baseline of recoverableBaselines) disposeRecoverablePatchBaseline(baseline);
 		}
 	}
 

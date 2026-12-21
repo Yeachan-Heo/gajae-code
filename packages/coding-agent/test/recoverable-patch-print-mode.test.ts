@@ -1,7 +1,7 @@
 /** Print-mode recoverable-patch exposure on exhausted HTTP 429 exits (#8688). */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AssistantMessage, Message } from "@gajae-code/ai";
@@ -80,12 +80,14 @@ function installStreamMocks(): { stdout: string[]; stderr: string[] } {
 }
 
 function createTrackingSession(options: {
-	cwd: string;
+	cwd: string | { value: string };
 	onPrompt: (append: (message: Message) => void) => void | Promise<void>;
 	onDispose?: () => void;
 }): { session: AgentSession; onDisposeEvents: string[] } {
+	const initialCwd = options.cwd;
+	const currentCwd = (): string => (typeof initialCwd === "string" ? initialCwd : initialCwd.value);
 	const messages: Message[] = [];
-	const manager = SessionManager.inMemory(options.cwd);
+	const manager = SessionManager.inMemory(currentCwd());
 	let onEvent: ((event: unknown) => void) | undefined;
 	const onDisposeEvents: string[] = [];
 	const append = (message: Message): void => {
@@ -97,7 +99,7 @@ function createTrackingSession(options: {
 		state: { messages },
 		sessionManager: {
 			getHeader: () => undefined,
-			getCwd: () => options.cwd,
+			getCwd: () => currentCwd(),
 			getLeafId: () => manager.getLeafId(),
 			getBranch: () => manager.getBranch(),
 			getEntry: (id: string) => manager.getEntry(id),
@@ -383,5 +385,80 @@ describe("print-mode recoverable patch on exhausted 429", () => {
 
 		expect(process.exitCode).toBe(1);
 		expect(streams.stderr.join("")).toContain("No net workspace changes to recover.");
+	});
+
+	it("writes the default artifact into a private per-user directory", async () => {
+		const repo = initRepo();
+		delete process.env.GJC_RECOVERABLE_PATCH_FILE;
+		const streams = installStreamMocks();
+		const tracking = createTrackingSession({
+			cwd: repo,
+			onPrompt: append => {
+				writeFileSync(path.join(repo, "tracked.txt"), "line-1\nrun-edit\n");
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "text", initialMessage: "do work" });
+
+		expect(process.exitCode).toBe(1);
+		const reported = streams.stderr.find(line => line.includes("Recoverable patch written to "));
+		expect(reported).toBeDefined();
+		const file = reported!.split("Recoverable patch written to ")[1]!.split(" (")[0]!;
+		const dir = path.dirname(file);
+		try {
+			// Not a predictable name in the shared temp directory: the artifact lives in
+			// its own 0700 directory, and the file itself is 0600.
+			expect(dir).not.toBe(os.tmpdir());
+			expect(statSync(dir).mode & 0o777).toBe(0o700);
+			expect(statSync(file).mode & 0o777).toBe(0o600);
+			expect(readFileSync(file, "utf8")).toContain("+run-edit");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("captures the workspace a committed cwd move entered", async () => {
+		const outer = tempDir("outer");
+		const repo = initRepo();
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		installStreamMocks();
+		const cwd = { value: outer };
+		let calls = 0;
+		const tracking = createTrackingSession({
+			cwd,
+			onPrompt: append => {
+				calls += 1;
+				if (calls === 1) {
+					// The session commits a cwd move from a non-work-tree into a repository.
+					cwd.value = repo;
+					append(makeAssistantMessage({ content: [{ type: "text", text: "moved" }] }));
+					return;
+				}
+				writeFileSync(path.join(repo, "tracked.txt"), "line-1\nrun-edit\n");
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "text", initialMessage: "one", messages: ["two"] });
+
+		expect(process.exitCode).toBe(1);
+		expect(existsSync(patchPath)).toBe(true);
+		expect(readFileSync(patchPath, "utf8")).toContain("+run-edit");
 	});
 });
