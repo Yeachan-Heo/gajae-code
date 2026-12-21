@@ -1148,6 +1148,60 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		expect(tampered.stderr).toContain("digest mismatch");
 	});
 
+	test("shard receipt validation treats an absent receipt directory as an empty plan", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-affected-receipts-"));
+		tempDirs.push(tempDir);
+		const head = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: repoRoot }).stdout.toString().trim();
+		const emptyPlanFile = path.join(tempDir, "empty-plan.json");
+		const emptyPlan = `${JSON.stringify({ schemaVersion: 1, sourceSha: head, mode: "push", paths: ["CHANGELOG.md"], tasks: [] })}\n`;
+		await Bun.write(emptyPlanFile, emptyPlan);
+		const emptyDigest = new Bun.CryptoHasher("sha256").update(emptyPlan).digest("hex");
+		const absentReceiptDir = path.join(tempDir, "absent-receipts");
+
+		const noShards = await runScript(["--validate-shard-receipts"], "packages/stats/src/index.ts", {
+			CI_DEV_AFFECTED_PLAN: emptyPlanFile,
+			CI_DEV_PLAN_DIGEST: emptyDigest,
+			CI_DEV_PLAN_SOURCE_SHA: head,
+			CI_DEV_SHARD_RECEIPTS: absentReceiptDir,
+		});
+		expect(noShards.exitCode).toBe(0);
+		expect(noShards.stdout).toContain("no shard receipts to validate (no affected shards planned)");
+
+		const outputFile = path.join(tempDir, "github-output.txt");
+		const plannedPlanFile = path.join(tempDir, "planned-plan.json");
+		const generated = await runScript(["--matrix-json"], "packages/stats/src/index.ts", { GITHUB_OUTPUT: outputFile });
+		expect(generated.exitCode).toBe(0);
+		await Bun.write(plannedPlanFile, Bun.file(path.join(repoRoot, ".ci-dev-affected-plan.json")));
+		const output = await Bun.file(outputFile).text();
+		const plannedDigest = output.split("\n").find(line => line.startsWith("plan_digest="))?.slice("plan_digest=".length);
+		expect(plannedDigest).toBeDefined();
+
+		const missingReceipts = await runScript(["--validate-shard-receipts"], "packages/stats/src/index.ts", {
+			CI_DEV_AFFECTED_PLAN: plannedPlanFile,
+			CI_DEV_PLAN_DIGEST: plannedDigest as string,
+			CI_DEV_PLAN_SOURCE_SHA: head,
+			CI_DEV_SHARD_RECEIPTS: absentReceiptDir,
+		});
+		expect(missingReceipts.exitCode).toBe(1);
+		expect(missingReceipts.stderr).toContain("shard receipt directory is missing");
+
+		const receiptDir = path.join(tempDir, "receipts");
+		await fs.mkdir(receiptDir);
+		const plan = JSON.parse(await Bun.file(plannedPlanFile).text()) as { tasks: Array<{ key: string; identity: string; capabilities: { nativeProducer: boolean } }> };
+		const expectedShards = plan.tasks.filter(task => !task.capabilities.nativeProducer);
+		expect(expectedShards.length).toBeGreaterThan(0);
+		for (const [index, task] of expectedShards.entries()) {
+			await Bun.write(path.join(receiptDir, `${index}.json`), JSON.stringify({ key: task.key, identity: task.identity }));
+		}
+		const happy = await runScript(["--validate-shard-receipts"], "packages/stats/src/index.ts", {
+			CI_DEV_AFFECTED_PLAN: plannedPlanFile,
+			CI_DEV_PLAN_DIGEST: plannedDigest as string,
+			CI_DEV_PLAN_SOURCE_SHA: head,
+			CI_DEV_SHARD_RECEIPTS: receiptDir,
+		});
+		expect(happy.exitCode).toBe(0);
+	});
+
 	test("a PR plan that drops an existing package test fails validation", async () => {
 		const testFile = "packages/ai/test/openai-codex.test.ts";
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-affected-omit-"));
