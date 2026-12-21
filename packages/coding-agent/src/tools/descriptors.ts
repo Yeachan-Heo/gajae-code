@@ -289,14 +289,21 @@ export interface ToolDiscoverySettingsSource {
 export function resolveEffectiveDiscoveryMode(
 	settings: ToolDiscoverySettingsSource,
 	explicitMcpConfigPath?: string,
+	enableMcpAutoload = true,
 ): EffectiveToolDiscoveryMode {
 	const configured = settings.get("tools.discoveryMode");
-	if (configured !== "off") return configured === "mcp-only" ? "mcp-only" : "all";
+	if (configured !== "off") {
+		if (configured === "mcp-only") {
+			return !enableMcpAutoload && explicitMcpConfigPath === undefined ? "off" : "mcp-only";
+		}
+		return "all";
+	}
+	if (!enableMcpAutoload && explicitMcpConfigPath === undefined) return "off";
 	return settings.get("mcp.discoveryMode") || explicitMcpConfigPath !== undefined ? "mcp-only" : "off";
 }
 
 function resolveDiscoveryActive(session: ToolSession): boolean {
-	return resolveEffectiveDiscoveryMode(session.settings, session.mcpConfigPath) !== "off";
+	return resolveEffectiveDiscoveryMode(session.settings, session.mcpConfigPath, session.enableMcpAutoload) !== "off";
 }
 
 function defaultAvailabilityContext(session: ToolSession): ToolAvailabilityContext {
