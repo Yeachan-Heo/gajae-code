@@ -165,13 +165,22 @@ describe("G002 WS1 red-team: observer adapter parity", () => {
 			]);
 			let closed = 0;
 			const overlay = new SessionObserverOverlayComponent(observerRegistry([
-				{ id: "first", kind: "subagent", label: "First", status: "active", sessionFile: first, lastUpdate: 1 },
+				{
+					id: "first",
+					kind: "subagent",
+					label: "First",
+					status: "active",
+					sessionFile: first,
+					order: 1,
+					lastUpdate: 1,
+				},
 				{
 					id: "second",
 					kind: "subagent",
 					label: "Second",
 					status: "completed",
 					sessionFile: second,
+					order: 2,
 					lastUpdate: 2,
 				},
 			]), () => {
@@ -211,6 +220,7 @@ describe("G002 WS1 red-team: observer adapter parity", () => {
 					label: "Parity Agent",
 					status: "active" as const,
 					sessionFile: file,
+					order: 1,
 					lastUpdate: 1,
 					progress: { toolCount: 2, tokens: 10, durationMs: 1_000, cost: 0.5 } as ObservableSession["progress"],
 				},
@@ -264,6 +274,7 @@ it("renders observer transcript entries in a constrained sticky TUI overlay afte
 				label: "Overlay Agent",
 				status: "active",
 				sessionFile: file,
+				order: 1,
 				lastUpdate: 1,
 			},
 		]), () => {}, ["ctrl+s"]);
@@ -341,6 +352,7 @@ it("preserves tool arguments, intent, empty errors, thinking caps, paging, and o
 				label: "Render Agent",
 				status: "active",
 				sessionFile: file,
+				order: 1,
 				lastUpdate: 1,
 			},
 		]), () => {}, ["ctrl+s"]);
@@ -376,7 +388,15 @@ test("renders an unmatched observer tool call as pending instead of done", () =>
 			}),
 		]);
 		const overlay = new SessionObserverOverlayComponent(observerRegistry([
-			{ id: "pending", kind: "subagent", label: "Pending", status: "active", sessionFile: file, lastUpdate: 1 },
+			{
+				id: "pending",
+				kind: "subagent",
+				label: "Pending",
+				status: "active",
+				sessionFile: file,
+				order: 1,
+				lastUpdate: 1,
+			},
 		]), () => {}, ["ctrl+s"]);
 		const rendered = overlay.render(100).join("\n");
 		expect(rendered).toContain("⏳ pending");
