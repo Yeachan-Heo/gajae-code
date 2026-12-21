@@ -191,7 +191,10 @@ describe("AgentRunSummary.cache", () => {
 				runs: 1,
 			},
 		};
-		expect(aggregateAgentRunSummaries([legacy, legacy]).cache).toBeUndefined();
+		const legacyOnly = aggregateAgentRunSummaries([legacy, legacy]);
+		expect(legacyOnly.cache).toBeUndefined();
+		expect(legacyOnly.chats.total).toBe(2);
+
 		const merged = aggregateAgentRunSummaries([legacy, warm]);
 		expect(merged.cache).toEqual({
 			hitRate: 900 / 1100,
@@ -199,7 +202,43 @@ describe("AgentRunSummary.cache", () => {
 			firstStepCachedInputTokens: 900,
 			warmStart: true,
 			warmStartRuns: 1,
-			runs: 1,
+			runs: 2,
 		});
+	});
+
+	it("keeps legacy-only aggregates cache-detail free without dropping chat run accounting", () => {
+		const legacy: AgentRunSummary = {
+			chats: { total: 3, byStopReason: { stop: 3 }, totalLatencyMs: 30 },
+			tools: {
+				total: 0,
+				ok: 0,
+				error: 0,
+				skipped: 0,
+				blocked: 0,
+				timeout: 0,
+				aborted: 0,
+				totalLatencyMs: 0,
+				byName: {},
+			},
+			usage: {
+				inputTokens: 100,
+				outputTokens: 10,
+				cachedInputTokens: 0,
+				cacheWriteTokens: 0,
+				reasoningOutputTokens: 0,
+				totalTokens: 110,
+			},
+			cost: { estimatedUsd: 0, unavailableReasons: [] },
+			errors: { total: 0, byType: {} },
+			stepCount: 1,
+		};
+		const chatless: AgentRunSummary = {
+			...legacy,
+			chats: { total: 0, byStopReason: {}, totalLatencyMs: 0 },
+		};
+
+		const merged = aggregateAgentRunSummaries([legacy, chatless]);
+		expect(merged.cache).toBeUndefined();
+		expect(merged.chats.total).toBe(3);
 	});
 });

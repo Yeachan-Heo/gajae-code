@@ -66,6 +66,11 @@ export interface ToolCounters {
  * multiple runs with {@link aggregateAgentRunSummaries}, `firstStepInputTokens`,
  * `firstStepCachedInputTokens`, `warmStartRuns`, and `runs` sum across
  * constituent runs while `hitRate` is recomputed from summed prompt tokens.
+ *
+ * Aggregation may include legacy summaries that predate this field (no
+ * `cache` value). Those summaries contribute to `runs` when they recorded at
+ * least one chat step, but contribute nothing to the cache-detail aggregates
+ * (`firstStepInputTokens`, `firstStepCachedInputTokens`, `warmStartRuns`).
  */
 export interface AgentRunCacheSummary {
 	/** Aggregate cache hit ratio: cachedInputTokens / inputTokens (since inputTokens includes cache read + write), or 0 when 0 input. */
@@ -78,7 +83,10 @@ export interface AgentRunCacheSummary {
 	readonly warmStart: boolean;
 	/** Number of constituent runs with warmStart === true. */
 	readonly warmStartRuns: number;
-	/** Number of constituent runs with at least one recorded chat step. */
+	/**
+	 * Number of constituent runs with at least one recorded chat step,
+	 * including legacy runs aggregated without cache detail.
+	 */
 	readonly runs: number;
 }
 
@@ -124,7 +132,11 @@ export interface AgentRunSummary {
 		readonly byType: Readonly<Record<string, number>>;
 	};
 	readonly stepCount: number;
-	/** Optional prompt-cache efficiency and step-1 warm-start metrics. */
+	/**
+	 * Optional prompt-cache efficiency and step-1 warm-start metrics. Absent on
+	 * legacy summaries and on aggregates whose inputs carry no cache detail
+	 * (in which case `cache.runs` is not observable).
+	 */
 	readonly cache?: AgentRunCacheSummary;
 }
 
@@ -667,6 +679,9 @@ export function aggregateAgentRunSummaries(summaries: readonly AgentRunSummary[]
 			firstStepCachedInputTokens += s.cache.firstStepCachedInputTokens;
 			warmStartRuns += s.cache.warmStartRuns;
 			cacheRuns += s.cache.runs;
+		} else if (s.chats.total > 0) {
+			// Legacy summary without cache detail still counts as a chat-bearing run.
+			cacheRuns += 1;
 		}
 	}
 
