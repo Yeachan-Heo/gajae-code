@@ -243,6 +243,10 @@ function posixAclValue(): Buffer {
 		[0x10, 0o4, 0xffffffff],
 		[0x20, 0o0, 0xffffffff],
 	];
+	return posixAclBuffer(entries);
+}
+
+function posixAclBuffer(entries: [number, number, number][]): Buffer {
 	const header = Buffer.alloc(4);
 	header.writeUInt32LE(2, 0);
 	return Buffer.concat([
@@ -254,6 +258,17 @@ function posixAclValue(): Buffer {
 			entry.writeUInt32LE(id, 4);
 			return entry;
 		}),
+	]);
+}
+
+/** ACL with a named-user entry whose grant stays inside an unchanged mask and mode. */
+function posixAclValueWithNamedUser(namedUserPerm: number): Buffer {
+	return posixAclBuffer([
+		[0x01, 0o6, 0xffffffff],
+		[0x02, namedUserPerm, 1000],
+		[0x04, 0o0, 0xffffffff],
+		[0x10, 0o4, 0xffffffff],
+		[0x20, 0o0, 0xffffffff],
 	]);
 }
 
@@ -985,6 +1000,23 @@ describe("planMigration — agents", () => {
 		}
 	});
 
+	test("legacy repair preserves YAML tags and comments on the name scalar", async () => {
+		const content = `---\nname: !!str executor # keep\ndescription: Old executor agent\n---\nbody`;
+		await writeDestAgentContent("claude-code-executor", content);
+		const { actions } = await planMigration({
+			results: [result({ agentCandidates: [agent("executor", content)] })],
+			destinations: dest,
+			force: false,
+		});
+		expect(actions[0]).toMatchObject({
+			operation: "update",
+			status: "updated",
+			reason: "repaired legacy protected-role frontmatter",
+		});
+		expect(actions[0].agent?.content).toContain("name: !!str claude-code-executor # keep");
+		expect(actions[0].agent?.content).not.toContain("name: executor");
+	});
+
 	test("existing agent without protected-role frontmatter is skipped on normal rerun", async () => {
 		// Write an existing agent file with a non-protected name
 		await writeDestAgent("my-agent", "name: my-agent\ndescription: Custom agent\n");
@@ -1287,6 +1319,32 @@ describe("legacy agent repair regressions", () => {
 			expect(getTestXattr(destination, "user.gjc-race")).toEqual(Buffer.from("concurrent"));
 			expect(await fs.readFile(destination, "utf-8")).toBe(newContent);
 			expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+		},
+	);
+
+	test.skipIf(!POSIX_ACL_SUPPORTED)(
+		"retry cleanup refuses to replay a predecessor ACL that widens the live successor",
+		async () => {
+			const oldContent = "---\nname: executor\ndescription: custom\n---\nUser customized protected prompt";
+			await writeDestAgentContent("claude-code-executor", oldContent);
+			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+			const moved = await moveDestinationToRetainedPredecessor(destination);
+			const newContent = "---\nname: claude-code-executor\n---\nRepaired prompt";
+			await fs.writeFile(destination, newContent, "utf-8");
+			const successorAcl = posixAclValueWithNamedUser(0o0);
+			expect(setTestXattr(destination, "system.posix_acl_access", successorAcl)).toBe(true);
+			// Same mode and mask, but the predecessor grants a named user read access.
+			expect(setTestXattr(moved.predecessorPath, "system.posix_acl_access", posixAclValueWithNamedUser(0o4))).toBe(
+				true,
+			);
+			expect(setTestXattr(moved.predecessorPath, "user.gjc-race", Buffer.from("concurrent"))).toBe(true);
+			await writeRetainedTransactionMarker(destination, moved.oldStat, oldContent, newContent);
+
+			expect(await cleanupRetainedAgentTransaction(destination)).toBe(true);
+			expect(getTestXattr(destination, "system.posix_acl_access")?.equals(successorAcl)).toBe(true);
+			// Non-ACL attributes are still reconciled when the ACL is refused.
+			expect(getTestXattr(destination, "user.gjc-race")).toEqual(Buffer.from("concurrent"));
+			expect(await fs.readFile(destination, "utf-8")).toBe(newContent);
 		},
 	);
 
@@ -4043,6 +4101,28 @@ describe("executeActions — project agent recovery safety", () => {
 			}
 		},
 	);
+	test("does not delete a stage file through a symlinked project agents directory before destination validation", async () => {
+		const outside = await fs.mkdtemp(path.join(os.tmpdir(), "migrate-agent-stage-outside-"));
+		try {
+			await fs.mkdir(path.join(tmp, ".gjc"), { recursive: true });
+			await fs.symlink(outside, dest.agentsDir, "dir");
+			const stage = path.join(outside, `.gjc-migrate-agent-stage-${TEST_STAGED_UUID}`);
+			await fs.writeFile(stage, "partial", "utf-8");
+			const planned = await planMigration({
+				results: [result({ agentCandidates: [agent("custom-agent")] })],
+				destinations: dest,
+				force: false,
+			});
+			expect(planned.actions[0]).toMatchObject({ operation: "create", status: "imported" });
+
+			const [executed] = await executeActions(planned.actions, { project: true });
+			expect(executed).toMatchObject({ operation: "fail", status: "failed_io" });
+			expect(await fs.readFile(stage, "utf-8")).toBe("partial");
+			expect(await fs.readdir(outside)).toEqual([path.basename(stage)]);
+		} finally {
+			await fs.rm(outside, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("executeActions — instruction destination safety", () => {

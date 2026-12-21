@@ -354,6 +354,7 @@ async function ensureInstructionDirectory(
 	directory: string,
 	project: boolean,
 	label = "instruction destination",
+	createMissing = true,
 ): Promise<void> {
 	let trustedBase = path.dirname(directory);
 	if (!project) {
@@ -383,7 +384,7 @@ async function ensureInstructionDirectory(
 			}
 		}
 	}
-	await ensureRealDirectoryPathNoFollow(directory, trustedBase, label, true, 0o700);
+	await ensureRealDirectoryPathNoFollow(directory, trustedBase, label, createMissing, 0o700);
 }
 
 async function writeInstructionFileNoFollow(destination: string, content: string, project: boolean): Promise<void> {
@@ -400,16 +401,37 @@ async function writeInstructionFileNoFollow(destination: string, content: string
 	}
 }
 
-async function ensureAgentDestinationDirectoryNoFollow(destination: string, project: boolean): Promise<void> {
-	const destinationDirectory = path.dirname(destination);
+async function ensureAgentDestinationDirectoryNoFollow(
+	destination: string,
+	project: boolean,
+	createMissing = true,
+): Promise<void> {
+	await ensureAgentDirectoryNoFollow(path.dirname(destination), project, createMissing);
+}
+
+/**
+ * Validate an agent directory chain without following links. Stage cleanup uses
+ * this with `createMissing = false` so a project `.gjc` symlink fails before any
+ * stage scan or deletion reaches the resolved target.
+ */
+async function ensureAgentDirectoryNoFollow(
+	destinationDirectory: string,
+	project: boolean,
+	createMissing: boolean,
+): Promise<void> {
 	if (project) {
-		const agentsRoot = path.dirname(destinationDirectory);
-		const agentRoot = path.dirname(agentsRoot);
-		await ensureRealDirectoryPathNoFollow(agentRoot, path.dirname(agentRoot), "agent destination", true, 0o700);
-		await ensureRealDirectoryPathNoFollow(agentsRoot, agentRoot, "agent destination", true, 0o700);
-		await ensureRealDirectoryPathNoFollow(destinationDirectory, agentsRoot, "agent destination", true, 0o700);
+		const agentRoot = path.dirname(path.dirname(destinationDirectory));
+		// Validate the whole chain in one pass: a missing ancestor must not let a
+		// deeper symlink slip through, and stage cleanup must never create it.
+		await ensureRealDirectoryPathNoFollow(
+			destinationDirectory,
+			path.dirname(agentRoot),
+			"agent destination",
+			createMissing,
+			0o700,
+		);
 	} else {
-		await ensureInstructionDirectory(destinationDirectory, false, "agent destination");
+		await ensureInstructionDirectory(destinationDirectory, false, "agent destination", createMissing);
 	}
 }
 
@@ -522,6 +544,10 @@ export async function executeActions(
 	const stageCleanupErrors = new Map<string, Error>();
 	for (const directory of agentDirectories) {
 		try {
+			// Validate every destination ancestor without following links before
+			// scanning stages. A project `.gjc` symlink must fail here, before the
+			// stage deletion reaches the resolved target.
+			await ensureAgentDirectoryNoFollow(directory, options?.project ?? false, false);
 			await cleanupUnmarkedAgentStages(directory);
 		} catch (error) {
 			stageCleanupErrors.set(directory, error instanceof Error ? error : new Error(String(error)));

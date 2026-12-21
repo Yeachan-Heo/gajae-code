@@ -141,15 +141,15 @@ function rewriteFrontmatterNamePreservingComments(
 ): string | undefined {
 	let replaced = false;
 	const result = frontmatter.replace(
-		/(^|\r?\n)(name[ \t]*:[ \t]*)([^\r\n]*)/,
-		(full, prefix: string, key: string, rest: string) => {
+		/(^|\r?\n)(name[ \t]*:[ \t]*)((?:![^ \t\r\n]+[ \t]+)?)([^\r\n]*)/,
+		(full, prefix: string, key: string, tag: string, rest: string) => {
 			for (const quote of ["", '"', "'"]) {
 				const token = `${quote}${existingName}${quote}`;
 				if (!rest.startsWith(token)) continue;
 				const next = rest[token.length];
 				if (next !== undefined && next !== " " && next !== "\t" && next !== "#") continue;
 				replaced = true;
-				return `${prefix}${key}${quote}${newName}${quote}${rest.slice(token.length)}`;
+				return `${prefix}${key}${tag}${quote}${newName}${quote}${rest.slice(token.length)}`;
 			}
 			return full;
 		},
@@ -1247,9 +1247,25 @@ export async function planMigration(input: PlanInput): Promise<PlanOutput> {
 						plannedAgents.set(collisionKey, { name, destination });
 						continue;
 					}
-					const repairedFrontmatter =
-						rewriteFrontmatterNamePreservingComments(document[2] ?? "", name, existingName) ??
-						YAML.stringify({ ...metadata, name }, null, 2).trimEnd();
+					const repairedFrontmatter = rewriteFrontmatterNamePreservingComments(
+						document[2] ?? "",
+						name,
+						existingName,
+					);
+					if (repairedFrontmatter === undefined) {
+						// Reserializing would discard the user's comments and layout. Fail
+						// closed instead of silently rewriting customized frontmatter.
+						actions.push({
+							...base,
+							operation: "fail",
+							status: "failed_invalid_destination",
+							reason:
+								"agent destination has customized frontmatter that cannot be repaired without discarding its formatting; restore the existing document or use --force",
+							...(retainedFailureAgent ? { agent: retainedFailureAgent } : {}),
+						});
+						plannedAgents.set(collisionKey, { name, destination });
+						continue;
+					}
 					const repairedContent = `${document[1]}${repairedFrontmatter}${document[3]}${document[4]}`;
 					actions.push({
 						...base,

@@ -126,6 +126,12 @@ const ACL_ERRNO_NO_ACL = 2;
 const ACL_ERRNO_INVALID_ARGUMENT = 22;
 const ACL_ERRNO_UNSUPPORTED = 45;
 const POSIX_ACCESS_ACL_XATTR = "system.posix_acl_access";
+const POSIX_ACL_VERSION = 2;
+const POSIX_ACL_USER_OBJ = 0x01;
+const POSIX_ACL_USER = 0x02;
+const POSIX_ACL_GROUP = 0x08;
+const POSIX_ACL_MASK = 0x10;
+const POSIX_ACL_OTHER = 0x20;
 const SE_FILE_OBJECT = 1;
 const OWNER_SECURITY_INFORMATION = 0x00000001;
 const GROUP_SECURITY_INFORMATION = 0x00000002;
@@ -1146,7 +1152,22 @@ export function posixFileMetadataSha256(file: string): string {
  * cannot be read or applied. When targetFd is supplied, target mutations are
  * bound to that descriptor rather than resolved through the target pathname.
  */
-export function copyExtendedAttributes(source: string, target: string, targetFd?: number): void {
+export interface CopyExtendedAttributesOptions {
+	/**
+	 * Leave the target's `system.posix_acl_access` untouched. Callers that replay
+	 * a predecessor's metadata must use this when the predecessor ACL grants
+	 * access the live target does not, so non-ACL attributes can still be
+	 * reconciled without widening access.
+	 */
+	skipPosixAccessAcl?: boolean;
+}
+
+export function copyExtendedAttributes(
+	source: string,
+	target: string,
+	targetFd?: number,
+	options?: CopyExtendedAttributesOptions,
+): void {
 	if (process.platform === "win32") {
 		preflightWindowsEncryption(source);
 		copyWindowsSecurityDescriptor(source, target);
@@ -1179,6 +1200,7 @@ export function copyExtendedAttributes(source: string, target: string, targetFd?
 	}
 	for (const name of names) {
 		if (!name) continue;
+		if (options?.skipPosixAccessAcl && process.platform === "linux" && name === POSIX_ACCESS_ACL_XATTR) continue;
 		let valueSize = sourceAccessor.getXattr(name, null, 0);
 		if (valueSize < 0) {
 			const err = sourceAccessor.errno();
@@ -1201,10 +1223,87 @@ export function copyExtendedAttributes(source: string, target: string, targetFd?
 			throw new Error(`failed to verify destination extended attribute "${name}": value mismatch`);
 		}
 	}
-	if (process.platform === "linux" && !names.includes(POSIX_ACCESS_ACL_XATTR)) {
+	if (process.platform === "linux" && !options?.skipPosixAccessAcl && !names.includes(POSIX_ACCESS_ACL_XATTR)) {
 		removeInheritedPosixAccessAcl(targetAccessor);
 	}
 	if (process.platform === "darwin") copyDarwinAcl(source, target, targetFd);
+}
+
+interface PosixAclEntry {
+	tag: number;
+	perm: number;
+	id: number;
+}
+
+function parsePosixAccessAcl(value: Buffer): PosixAclEntry[] {
+	if (value.length < 4 || (value.length - 4) % 8 !== 0) {
+		throw new Error("invalid POSIX access control list length");
+	}
+	if (value.readUInt32LE(0) !== POSIX_ACL_VERSION) {
+		throw new Error("unsupported POSIX access control list version");
+	}
+	const entries: PosixAclEntry[] = [];
+	for (let offset = 4; offset < value.length; offset += 8) {
+		entries.push({
+			tag: value.readUInt16LE(offset),
+			perm: value.readUInt16LE(offset + 2),
+			id: value.readUInt32LE(offset + 4),
+		});
+	}
+	return entries;
+}
+
+function readPosixAccessAcl(accessor: XattrAccessor): PosixAclEntry[] | undefined {
+	const size = accessor.getXattr(POSIX_ACCESS_ACL_XATTR, null, 0);
+	if (size < 0) {
+		const err = accessor.errno();
+		if (NO_XATTR_ERRNOS.has(err)) return undefined;
+		throw new Error(`failed to read POSIX access control list: errno ${err}`);
+	}
+	const buffer = Buffer.alloc(size);
+	const actual = size === 0 ? 0 : accessor.getXattr(POSIX_ACCESS_ACL_XATTR, buffer, size);
+	if (actual < 0) {
+		const err = accessor.errno();
+		throw new Error(`failed to read POSIX access control list: errno ${err}`);
+	}
+	return parsePosixAccessAcl(buffer.subarray(0, actual));
+}
+
+/**
+ * Named-user and named-group POSIX ACL entries grant access independently of
+ * the mode bits, and the ACL mask can re-enable those grants after the mode
+ * group bits were narrowed. Replaying such an ACL over a successor would widen
+ * access even though the intersecting mode bits looked safe, so recovery only
+ * authorizes the copy when every effective predecessor grant already exists on
+ * the live successor. Fails closed when the ACL cannot be read.
+ */
+export function posixAccessAclGrantsAreSubset(source: string, target: string): boolean {
+	if (process.platform !== "linux") return true;
+	const ops = FsMetadataTestHooks.xattrOps ?? xattrOps();
+	const sourceEntries = readPosixAccessAcl(pathXattrAccessor(ops, source));
+	if (!sourceEntries) return true;
+	const targetEntries = readPosixAccessAcl(pathXattrAccessor(ops, target)) ?? [];
+	const sourceMask = sourceEntries.find(entry => entry.tag === POSIX_ACL_MASK)?.perm ?? 0o7;
+	const targetMask = targetEntries.find(entry => entry.tag === POSIX_ACL_MASK)?.perm ?? 0o7;
+	if ((sourceMask & ~targetMask) !== 0) return false;
+	for (const entry of sourceEntries) {
+		if (entry.tag === POSIX_ACL_MASK) continue;
+		// The mask gates everything except the owner and other entries.
+		const unmasked = entry.tag === POSIX_ACL_USER_OBJ || entry.tag === POSIX_ACL_OTHER;
+		const effective = unmasked ? entry.perm : entry.perm & sourceMask;
+		const match = targetEntries.find(
+			candidate =>
+				candidate.tag === entry.tag &&
+				(entry.tag === POSIX_ACL_USER || entry.tag === POSIX_ACL_GROUP ? candidate.id === entry.id : true),
+		);
+		const targetEffective = match
+			? match.tag === POSIX_ACL_USER_OBJ || match.tag === POSIX_ACL_OTHER
+				? match.perm
+				: match.perm & targetMask
+			: 0;
+		if ((effective & ~targetEffective) !== 0) return false;
+	}
+	return true;
 }
 
 function removeInheritedPosixAccessAcl(targetAccessor: XattrAccessor): void {

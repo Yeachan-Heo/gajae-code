@@ -17,7 +17,7 @@ import * as path from "node:path";
 import { directoryCaseSensitive, flushDirectoryEntryPath, renameNoReplacePathAsync } from "@gajae-code/natives";
 import { isFsError } from "@gajae-code/utils";
 import { withFileLock } from "../config/file-lock";
-import { copyExtendedAttributes, posixFileMetadataSha256 } from "./fs-metadata";
+import { copyExtendedAttributes, posixAccessAclGrantsAreSubset, posixFileMetadataSha256 } from "./fs-metadata";
 
 export interface AgentTransactionMarker {
 	version: 1;
@@ -799,7 +799,15 @@ async function reconcileRetainedPredecessorMetadata(
 	// Reapply the predecessor's metadata before retiring residue so retry cleanup
 	// never deletes the sole copy of the newer ACL/xattrs, but skip the copy when
 	// the predecessor is broader than the destination so ACLs cannot widen either.
-	if ((predecessorMode & ~destinationMode) === 0) copyExtendedAttributes(predecessorPath, destination);
+	// Mode bits cannot authorize ACL replay: named-ACL entries grant access
+	// without changing them, and an ACL mask can re-enable grants the mode
+	// intersection just narrowed. Authorize only the ACL copy from effective
+	// grants while non-ACL attributes are still reconciled independently.
+	if ((predecessorMode & ~destinationMode) === 0) {
+		copyExtendedAttributes(predecessorPath, destination, undefined, {
+			skipPosixAccessAcl: !posixAccessAclGrantsAreSubset(predecessorPath, destination),
+		});
+	}
 }
 
 async function cleanupMarkerResidue(destination: string, marker: AgentTransactionMarker): Promise<void> {
