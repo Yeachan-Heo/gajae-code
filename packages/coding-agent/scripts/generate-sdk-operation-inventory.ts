@@ -304,6 +304,10 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal owner-recovery staged restore builder after durable claims/fencing, never a user-facing SDK operation",
 	"agent_session:setActiveModelProfile": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:getActiveModelProfile": "internal accessor/plumbing, not a user-facing control seam",
+	"agent_session:getMaterializableModelProfile":
+		"internal profile materialization eligibility check, not an independent SDK control",
+	"agent_session:noteProviderRequestContextTransform":
+		"internal provider request transform bookkeeping for signed turn replay, not an SDK control",
 	"agent_session:getUserModelSelectionRevision":
 		"internal session-scoped model selection revision tracking behind the reviewed model.set seam, not an independent public SDK operation",
 	"agent_session:getUserCanonicalVariantSelection":
@@ -522,6 +526,7 @@ const SEAM_TO_SDK: Readonly<Record<string, string>> = {
 	"agent_session:formatCompactContext": "context.get",
 	"slash_command:goal": "mode.goal.operate",
 	"slash_command:model": "model.set",
+	"slash_command:modelpreset": "model.profile.set",
 	"slash_command:effort": "thinking.set",
 	"slash_command:fast": "service_tier.set",
 	"slash_command:export": "session.export_html",
