@@ -519,7 +519,7 @@ export class SelectorController {
 	refreshConfiguration(): void {
 		if (this.ctx.isStopped?.()) return;
 		this.#applyStatusLineSettings();
-		const activeModelProfile = this.ctx.session.getActiveModelProfile();
+		const activeModelProfile = this.ctx.session.getActiveModelProfile?.();
 		this.#modelSelector?.refreshRoleAssignments({
 			currentModel: this.ctx.session.model,
 			currentThinkingLevel: this.ctx.session.thinkingLevel,
