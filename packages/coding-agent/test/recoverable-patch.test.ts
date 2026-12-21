@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import {
 	captureRecoverablePatchBaseline,
 	collectRecoverablePatch,
@@ -649,6 +650,151 @@ describe("recoverable patch after an exhausted rate-limit exit", () => {
 				expect(combined.unavailable).toEqual([{ workspace: "/missing/worktree", reason: "not a git work tree" }]);
 			}
 		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test("keeps the launch-time dotenv provenance authoritative after the declaration is removed", () => {
+		const project = tempDir("dotenv");
+		const envFile = path.join(project, ".env");
+		writeFileSync(envFile, "GJC_RECOVERABLE_PATCH_FILE=/tmp/project.patch\n");
+		const launchSnapshot = projectEnvSnapshot(project);
+		const env = { GJC_RECOVERABLE_PATCH_FILE: "/tmp/project.patch" };
+		expect(trustedRecoverablePatchFile(env, launchSnapshot)).toBeUndefined();
+
+		// Removing the declaration mid-run must not turn the stale launch-time value into
+		// an operator override: print mode validates against the launch snapshot.
+		rmSync(envFile);
+		const lateSnapshot = projectEnvSnapshot(project);
+		expect(trustedRecoverablePatchFile(env, lateSnapshot)).toBe("/tmp/project.patch");
+		expect(trustedRecoverablePatchFile(env, launchSnapshot)).toBeUndefined();
+	});
+
+	test("clears an inherited GIT_INDEX_FILE before resolving the repository index", () => {
+		const repo = initRepo();
+		writeFileSync(path.join(repo, ".gitignore"), "ignored.txt\n");
+		writeFileSync(path.join(repo, "ignored.txt"), "v1\n");
+		git(repo, ["add", ".gitignore"]);
+		git(repo, ["add", "-f", "ignored.txt"]);
+		git(repo, ["commit", "-qm", "ignored tracked file"]);
+
+		const alternate = path.join(tempDir("alternate-index"), "index");
+		execFileSync("git", ["read-tree", "--empty"], {
+			cwd: repo,
+			env: { ...process.env, GIT_INDEX_FILE: alternate },
+			stdio: ["ignore", "ignore", "ignore"],
+		});
+		const saved = process.env.GIT_INDEX_FILE;
+		process.env.GIT_INDEX_FILE = alternate;
+		let baseline: ReturnType<typeof captureRecoverablePatchBaseline> | undefined;
+		try {
+			baseline = captureRecoverablePatchBaseline(repo);
+			expect(baseline.captureError).toBeUndefined();
+			writeFileSync(path.join(repo, "ignored.txt"), "v1\nrun-edit\n");
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("patch");
+			if (result.status !== "patch") return;
+			// An alternate index would leave the ignored-but-tracked file outside the
+			// baseline tree and turn every tracked file into a spurious addition.
+			expect(result.files).toEqual(["ignored.txt"]);
+			expect(result.patch).toContain("+run-edit");
+		} finally {
+			if (saved === undefined) delete process.env.GIT_INDEX_FILE;
+			else process.env.GIT_INDEX_FILE = saved;
+			disposeRecoverablePatchBaseline(baseline ?? null);
+		}
+	});
+
+	test("keeps baseline mirror and scratch files out of the patch when TMPDIR is inside the workspace", () => {
+		const repo = initRepo();
+		const insideTmp = path.join(repo, "tmp");
+		mkdirSync(insideTmp);
+		writeFileSync(path.join(repo, "scratch.txt"), "pre-existing scratch\n");
+		const savedTmpdir = process.env.TMPDIR;
+		process.env.TMPDIR = insideTmp;
+		let baseline: ReturnType<typeof captureRecoverablePatchBaseline> | undefined;
+		try {
+			baseline = captureRecoverablePatchBaseline(repo);
+			expect(baseline.captureError).toBeUndefined();
+			writeFileSync(path.join(repo, "tracked.txt"), "line-1\nrun-edit\n");
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("patch");
+			if (result.status !== "patch") return;
+			expect(result.files).toEqual(["tracked.txt"]);
+			expect(result.patch).not.toContain("gjc-recoverable");
+			expect(result.patch).not.toContain("pre-existing scratch");
+		} finally {
+			if (savedTmpdir === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = savedTmpdir;
+			disposeRecoverablePatchBaseline(baseline ?? null);
+		}
+	});
+
+	test("does not emit a pre-existing ignored file when the run makes it visible", () => {
+		const repo = initRepo();
+		writeFileSync(path.join(repo, ".gitignore"), "hidden.txt\n");
+		git(repo, ["add", ".gitignore"]);
+		git(repo, ["commit", "-qm", "ignore hidden"]);
+		writeFileSync(path.join(repo, "hidden.txt"), "pre-existing secret\n");
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			writeFileSync(path.join(repo, ".gitignore"), "other.txt\n");
+			writeFileSync(path.join(repo, "tracked.txt"), "line-1\nrun-edit\n");
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("patch");
+			if (result.status !== "patch") return;
+			expect(result.files).toEqual([".gitignore", "tracked.txt"]);
+			expect(result.patch).not.toContain("+pre-existing secret");
+			expect(result.patch).not.toContain("new file mode");
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test("collects without invoking configured clean filters or fsmonitor", () => {
+		const repo = initRepo();
+		const filterMarker = path.join(repo, "filter-ran");
+		const fsmonitorMarker = path.join(repo, "fsmonitor-ran");
+		const fsmonitorHook = path.join(repo, "fsmonitor.sh");
+		writeFileSync(fsmonitorHook, `#!/bin/sh\ntouch '${fsmonitorMarker}'\nexit 0\n`);
+		chmodSync(fsmonitorHook, 0o755);
+		writeFileSync(path.join(repo, ".gitattributes"), "*.txt filter=evil\n");
+		git(repo, ["add", ".gitattributes"]);
+		git(repo, ["commit", "-qm", "attributes"]);
+		git(repo, ["config", "filter.evil.clean", `sh -c "touch '${filterMarker}'; cat"`]);
+		git(repo, ["config", "core.fsmonitor", fsmonitorHook]);
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			expect(baseline.captureError).toBeUndefined();
+			expect(existsSync(filterMarker)).toBe(false);
+			expect(existsSync(fsmonitorMarker)).toBe(false);
+			writeFileSync(path.join(repo, "tracked.txt"), "line-1\nrun-edit\n");
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("patch");
+			expect(existsSync(filterMarker)).toBe(false);
+			expect(existsSync(fsmonitorMarker)).toBe(false);
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test("clears Git for Windows stdio redirection for recovery subprocesses", () => {
+		const repo = initRepo();
+		const redirectTarget = path.join(tempDir("redirect"), "captured-output.txt");
+		const saved = process.env.GIT_REDIRECT_STDOUT;
+		process.env.GIT_REDIRECT_STDOUT = redirectTarget;
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			expect(baseline.captureError).toBeUndefined();
+			writeFileSync(path.join(repo, "tracked.txt"), "line-1\nrun-edit\n");
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("patch");
+			if (result.status !== "patch") return;
+			expect(result.patch).toContain("+run-edit");
+			expect(existsSync(redirectTarget)).toBe(false);
+		} finally {
+			if (saved === undefined) delete process.env.GIT_REDIRECT_STDOUT;
+			else process.env.GIT_REDIRECT_STDOUT = saved;
 			disposeRecoverablePatchBaseline(baseline);
 		}
 	});

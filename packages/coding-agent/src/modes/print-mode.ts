@@ -5,12 +5,17 @@
  * - `gjc -p "prompt"` - text output
  * - `gjc --mode json "prompt"` - JSON event stream
  */
-import { createHash } from "node:crypto";
-import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, constants, mkdtempSync, openSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
-import { type AssistantMessage, type ImageContent, isContextOverflow } from "@gajae-code/ai/core";
+import {
+	type AssistantMessage,
+	type ImageContent,
+	isContextOverflow,
+	PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE,
+} from "@gajae-code/ai/core";
 import { isKnownSinkPeerClosedError, logger, sanitizeText } from "@gajae-code/utils";
 import { projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { loadSlashCommands } from "../extensibility/slash-commands";
@@ -28,6 +33,7 @@ import {
 	disposeRecoverablePatchBaseline,
 	type RecoverablePatchBaseline,
 	type RecoverablePatchScope,
+	recoveryTempBase,
 	trustedRecoverablePatchFile,
 } from "../session/recoverable-patch";
 import { getSessionMessageEntryId } from "../session/session-manager";
@@ -151,7 +157,19 @@ function isExhaustedRateLimitFailure(message: AssistantMessage | undefined): boo
 		message.providerDiagnostic?.httpStatus,
 	].filter((status): status is number => typeof status === "number");
 	if (statuses.length > 0) return statuses.includes(429);
-	return /(^|\D)429(\D|$)|rate.?limit|too many requests|usage limit/i.test(message.errorMessage ?? "");
+	// A 2xx response that is not the provider protocol is terminal for this request. Its
+	// body can say "rate limit exceeded" without any 429, so it must never trigger recovery.
+	if (
+		message.errorCode === PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE ||
+		message.transportFailure?.providerCode === PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE
+	) {
+		return false;
+	}
+	// Statusless failures admit only a trusted structured classification. Provider error
+	// text is never parsed for an HTTP 429: a non-429 statusless failure whose message
+	// happens to mention rate limits must not expose a recovery artifact.
+	const category = message.providerDiagnostic?.category;
+	return category === "rate_limit" || category === "quota";
 }
 
 /**
@@ -167,14 +185,27 @@ const RECOVERY_LAUNCH_CWD = ((): string => {
 })();
 
 /**
- * The operator's `GJC_RECOVERABLE_PATCH_FILE`, never a project `.env` value. An
- * untrusted workspace must not be able to redirect the recovery write to an
- * arbitrary process-writable path, so a value that matches the project dotenv
- * snapshot (or any value while that snapshot is unreadable) is ignored.
+ * The operator's `GJC_RECOVERABLE_PATCH_FILE`, resolved ONCE at run start. An untrusted
+ * workspace must not redirect the recovery write, so a value that matches the project
+ * dotenv snapshot (or any value while that snapshot is unreadable) is ignored. The
+ * snapshot is captured before any workspace activity: a project that declares the
+ * variable at launch and removes the declaration during the run cannot turn its stale
+ * launch-time value into an operator override.
  */
-function trustedRecoverablePatchDestination(): string | undefined {
+interface RecoveryDestination {
+	file: string;
+	/** Real parent directory at launch; a mid-run symlink swap is refused. */
+	parent: string;
+}
+
+function captureRecoveryDestination(): RecoveryDestination | undefined {
 	try {
-		return trustedRecoverablePatchFile(process.env, projectEnvSnapshot(RECOVERY_LAUNCH_CWD));
+		const launchEnv = { ...process.env };
+		const requested = trustedRecoverablePatchFile(launchEnv, projectEnvSnapshot(RECOVERY_LAUNCH_CWD));
+		if (!requested) return undefined;
+		const resolved = path.resolve(RECOVERY_LAUNCH_CWD, requested);
+		const parent = realpathSync(path.dirname(resolved));
+		return { file: path.join(parent, path.basename(resolved)), parent };
 	} catch {
 		return undefined;
 	}
@@ -186,41 +217,8 @@ function trustedRecoverablePatchDestination(): string | undefined {
  * read the patch and nobody can pre-create a symlink at the target. The file itself is
  * created exclusively with mode 0600.
  */
-function pathWithin(candidate: string, root: string): boolean {
-	const relative = path.relative(path.resolve(root), path.resolve(candidate));
-	return relative.length === 0 || (!relative.startsWith("..") && !path.isAbsolute(relative));
-}
-
-/** Select a temporary base that is outside every recovered workspace. */
-function safeTempBase(workspaceRoots: readonly string[]): string {
-	const roots = workspaceRoots.map(root => {
-		try {
-			return realpathSync(root);
-		} catch {
-			return path.resolve(root);
-		}
-	});
-	const candidates = [os.tmpdir()];
-	if (process.platform === "win32") {
-		candidates.push(path.join(process.env.SystemRoot ?? "C:\\Windows", "Temp"));
-	} else {
-		candidates.push("/tmp", "/var/tmp");
-	}
-	for (const candidate of candidates) {
-		let resolved: string;
-		try {
-			resolved = realpathSync(candidate);
-		} catch {
-			continue;
-		}
-		if (roots.some(root => pathWithin(resolved, root) || pathWithin(candidate, root))) continue;
-		return resolved;
-	}
-	throw new Error("No temporary directory outside every recovered workspace is available.");
-}
-
 function writePrivatePatchArtifact(patch: string, workspaceRoots: readonly string[]): string {
-	const dir = mkdtempSync(path.join(safeTempBase(workspaceRoots), "gjc-recoverable-patch-"));
+	const dir = mkdtempSync(path.join(recoveryTempBase(workspaceRoots), "gjc-recoverable-patch-"));
 	const file = path.join(dir, "recovered.patch");
 	writeFileSync(file, patch, { mode: 0o600, flag: "wx" });
 	return file;
@@ -239,12 +237,45 @@ function rootScopedPatchFile(baseFile: string, workspace: string): string {
  * `GJC_RECOVERABLE_PATCH_FILE`) and only metadata is reported: contents are never
  * logged.
  */
+/**
+ * Write the operator-selected artifact without following a destination symlink: the
+ * patch lands in an exclusive temporary file in the launch-resolved directory, then
+ * replaces the target by rename (which removes a symlink instead of writing through it).
+ */
+function writeRequestedPatchArtifact(destination: RecoveryDestination, file: string, patch: string): void {
+	let parent: string;
+	try {
+		parent = realpathSync(path.dirname(file));
+	} catch {
+		throw new Error(`recovery destination directory is unavailable: ${path.dirname(file)}`);
+	}
+	if (parent !== destination.parent) {
+		throw new Error(`recovery destination directory changed during the run: ${file}`);
+	}
+	const temp = path.join(parent, `.gjc-recoverable-${randomUUID()}.tmp`);
+	const fd = openSync(
+		temp,
+		constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+		0o600,
+	);
+	try {
+		writeFileSync(fd, patch);
+	} finally {
+		closeSync(fd);
+	}
+	try {
+		renameSync(temp, file);
+	} finally {
+		rmSync(temp, { force: true });
+	}
+}
+
 async function exposeRecoverablePatch(
 	baselines: RecoverablePatchBaseline[],
-	session: AgentSession,
 	mode: "text" | "json",
 	write: (chunk: string) => void,
 	writeStderr: (chunk: string) => Promise<void>,
+	destination: RecoveryDestination | undefined,
 ): Promise<void> {
 	const result = combineRecoverablePatches(baselines.map(collectRecoverablePatch));
 	if (result.status === "unavailable") return;
@@ -260,8 +291,6 @@ async function exposeRecoverablePatch(
 		await writeStderr("No net workspace changes to recover.\n");
 		return;
 	}
-	const baseWorkspace = session.sessionManager.getCwd();
-	const requested = trustedRecoverablePatchDestination();
 	const workspaceRoots = baselines.map(baseline => baseline.workspace);
 	const scopes: RecoverablePatchScope[] = result.status === "patch" ? [result] : result.patches;
 	const unavailable = result.status === "patches" ? (result.unavailable ?? []) : [];
@@ -269,10 +298,9 @@ async function exposeRecoverablePatch(
 	try {
 		for (const scope of scopes) {
 			let file: string;
-			if (requested) {
-				const resolved = path.resolve(baseWorkspace, requested);
-				file = scopes.length === 1 ? resolved : rootScopedPatchFile(resolved, scope.workspace);
-				await Bun.write(file, scope.patch);
+			if (destination) {
+				file = scopes.length === 1 ? destination.file : rootScopedPatchFile(destination.file, scope.workspace);
+				writeRequestedPatchArtifact(destination, file, scope.patch);
 			} else {
 				file = writePrivatePatchArtifact(scope.patch, workspaceRoots);
 			}
@@ -500,6 +528,8 @@ function throwCollectedErrors(errors: unknown[]): void {
  */
 export async function runPrintMode(session: AgentSession, options: PrintModeOptions): Promise<void> {
 	const { mode, messages = [], initialMessage, initialImages } = options;
+	// Capture the operator's destination provenance before any workspace activity.
+	const recoverableDestination = captureRecoveryDestination();
 	const stdout = createPrintStdoutOwner();
 	const failures: unknown[] = [];
 	let unsubscribe: (() => void) | undefined;
@@ -737,10 +767,10 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		if (rateLimitExhausted && recoverableBaselines.length > 0) {
 			await exposeRecoverablePatch(
 				recoverableBaselines,
-				session,
 				mode,
 				chunk => stdout.write(chunk),
 				message => writeStderrAndQuiesce(message),
+				recoverableDestination,
 			);
 		}
 

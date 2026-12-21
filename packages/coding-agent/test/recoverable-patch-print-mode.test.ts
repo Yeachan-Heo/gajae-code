@@ -1,7 +1,18 @@
 /** Print-mode recoverable-patch exposure on exhausted HTTP 429 exits (#8688). */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	cpSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AssistantMessage, Message } from "@gajae-code/ai";
@@ -744,5 +755,96 @@ describe("print-mode recoverable patch on exhausted 429", () => {
 		git(replayB, ["apply", patchFileB]);
 		expect(readFileSync(path.join(replayA, "tracked.txt"), "utf8")).toBe("line-1\nfrom-repo-a\n");
 		expect(readFileSync(path.join(replayB, "tracked.txt"), "utf8")).toBe("line-1\nfrom-repo-b\n");
+	});
+
+	it("replaces a destination symlink instead of writing through it", async () => {
+		const repo = initRepo();
+		const external = tempDir("external");
+		const externalTarget = path.join(external, "target.txt");
+		writeFileSync(externalTarget, "keep\n");
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		symlinkSync(externalTarget, patchPath);
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		installStreamMocks();
+		const tracking = createTrackingSession({
+			cwd: repo,
+			onPrompt: append => {
+				writeFileSync(path.join(repo, "tracked.txt"), "line-1\nrun-edit\n");
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "text", initialMessage: "do work" });
+
+		expect(process.exitCode).toBe(1);
+		// The workspace-selected symlink must not become a write primitive.
+		expect(readFileSync(externalTarget, "utf8")).toBe("keep\n");
+		expect(lstatSync(patchPath).isSymbolicLink()).toBe(false);
+		expect(readFileSync(patchPath, "utf8")).toContain("+run-edit");
+	});
+
+	it("does not recover a statusless protocol mismatch whose body mentions rate limits", async () => {
+		const repo = initRepo();
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		const streams = installStreamMocks();
+		const tracking = createTrackingSession({
+			cwd: repo,
+			onPrompt: append => {
+				writeFileSync(path.join(repo, "tracked.txt"), "line-1\nrun-edit\n");
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorCode: "provider_protocol_mismatch",
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "text", initialMessage: "do work" });
+
+		expect(process.exitCode).toBe(1);
+		expect(existsSync(patchPath)).toBe(false);
+		expect([...streams.stdout, ...streams.stderr].join("")).not.toContain("Recoverable patch");
+	});
+
+	it("recovers a statusless failure only with a structured rate-limit classification", async () => {
+		const repo = initRepo();
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		installStreamMocks();
+		const tracking = createTrackingSession({
+			cwd: repo,
+			onPrompt: append => {
+				writeFileSync(path.join(repo, "tracked.txt"), "line-1\nrun-edit\n");
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorMessage: "usage limit reached",
+						providerDiagnostic: {
+							category: "rate_limit",
+							evidence: "structured_code",
+							code: "rate_limit_exceeded",
+						},
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "text", initialMessage: "do work" });
+
+		expect(process.exitCode).toBe(1);
+		expect(existsSync(patchPath)).toBe(true);
+		expect(readFileSync(patchPath, "utf8")).toContain("+run-edit");
 	});
 });

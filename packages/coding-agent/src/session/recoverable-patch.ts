@@ -36,6 +36,7 @@ import {
 	openSync,
 	readFileSync,
 	readlinkSync,
+	realpathSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -44,7 +45,7 @@ import * as path from "node:path";
 import type { ProjectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { trustedCoordinatorEnv } from "../gjc-runtime/sidecar-bootstrap-env";
-import { inertGitExecutable } from "../utils/git";
+import { inertGitExecutable, inertSpawnEnv } from "../utils/git";
 
 const GIT_NULL_PATH = process.platform === "win32" ? "NUL" : "/dev/null";
 const SYMLINK_MODE = 0o120000;
@@ -53,6 +54,9 @@ const DIFF_FLAGS = [
 	"--no-color",
 	"--no-ext-diff",
 	"--no-textconv",
+	// Inline submodule diffs would start an unguarded child git.
+	"--submodule=short",
+	"--ignore-submodules=dirty",
 	"--no-renames",
 	"--src-prefix=a/",
 	"--dst-prefix=b/",
@@ -91,6 +95,12 @@ export interface RecoverablePatchBaseline {
 	baselineRef: string | null;
 	/** Untracked regular files and symlinks present at baseline. */
 	untracked: Map<string, RecoverablePatchBaselineEntry>;
+	/**
+	 * Paths Git ignored at baseline (ignored directories keep their trailing `/`).
+	 * Names only: a path that was already present but invisible to Git must never be
+	 * emitted as a run-created file when the run makes it visible.
+	 */
+	ignored: Set<string>;
 	/** Temp mirror of baseline untracked contents, used to diff later edits to them. */
 	mirrorDir: string | null;
 	/** Disposable object store holding baseline trees/blobs; removed on dispose. */
@@ -134,14 +144,20 @@ function resolveTrustedGit(): { binary: string; searchPath: string } {
 	return pinnedGit;
 }
 
-/** Build a spawn env with the pinned Git executable's trusted PATH and no project Git redirection. */
+/**
+ * Build a spawn env with the pinned Git executable's trusted PATH and no project Git
+ * redirection. Inherited `GIT_INDEX_FILE` is cleared too: the repository index must be
+ * resolved from the real repository, never from a project- or caller-supplied alternate.
+ * Git for Windows stdio/trace overrides are removed by the shared inert spawn sanitizer
+ * so no recovery subprocess can be redirected away from its pipe.
+ */
 function trustedGitEnv(extra?: Record<string, string | undefined>): Record<string, string | undefined> {
 	const pinned = resolveTrustedGit();
 	const env: Record<string, string | undefined> = { ...projectSafeSpawnEnv() };
 	for (const key of Object.keys(env)) {
 		if (key.toUpperCase() === "PATH") delete env[key];
 		else if (
-			/^(?:GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)|GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_ATTR_NOSYSTEM)$/i.test(
+			/^(?:GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_INDEX_FILE|GIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)|GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_ATTR_NOSYSTEM)$/i.test(
 				key,
 			)
 		) {
@@ -149,11 +165,32 @@ function trustedGitEnv(extra?: Record<string, string | undefined>): Record<strin
 		}
 	}
 	env.PATH = pinned.searchPath;
-	return extra ? { ...env, ...extra } : env;
+	env.GIT_NO_LAZY_FETCH = "1";
+	// Recovery collection is a read: never take the optional index lock.
+	env.GIT_OPTIONAL_LOCKS = "0";
+	env.GIT_TERMINAL_PROMPT = "0";
+	return inertSpawnEnv(extra ? { ...env, ...extra } : env);
 }
 
+/**
+ * Config every recovery subprocess runs with: no repository-discovery ambiguity, no
+ * fsmonitor helper, and no index refresh. The caller's config overrides still apply.
+ */
+const NEUTRAL_GIT_CONFIG_ARGS = [
+	"-c",
+	"safe.bareRepository=explicit",
+	"-c",
+	"core.fsmonitor=false",
+	"-c",
+	"diff.autoRefreshIndex=false",
+	"-c",
+	"core.excludesFile=",
+	"-c",
+	"core.attributesFile=",
+] as const;
+
 function git(workspace: string, args: string[], env?: Record<string, string | undefined>): string {
-	return execFileSync(resolveTrustedGit().binary, args, {
+	return execFileSync(resolveTrustedGit().binary, [...NEUTRAL_GIT_CONFIG_ARGS, ...args], {
 		env: trustedGitEnv(env),
 		cwd: workspace,
 		encoding: "utf8",
@@ -168,6 +205,43 @@ function sha256(input: string | Buffer): string {
 
 function splitNulPaths(output: string): string[] {
 	return output.split("\0").filter(Boolean);
+}
+
+function pathWithin(candidate: string, root: string): boolean {
+	const relative = path.relative(path.resolve(root), path.resolve(candidate));
+	return relative.length === 0 || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+/**
+ * Select a temporary base outside every recovered workspace. A process `TMPDIR` that
+ * points inside a repository must never make collector-owned mirror/scratch files
+ * visible to the collector's own untracked inventory.
+ */
+export function recoveryTempBase(workspaceRoots: readonly string[]): string {
+	const roots = workspaceRoots.map(root => {
+		try {
+			return realpathSync(root);
+		} catch {
+			return path.resolve(root);
+		}
+	});
+	const candidates = [os.tmpdir()];
+	if (process.platform === "win32") {
+		candidates.push(path.join(process.env.SystemRoot ?? "C:\\Windows", "Temp"));
+	} else {
+		candidates.push("/tmp", "/var/tmp");
+	}
+	for (const candidate of candidates) {
+		let resolved: string;
+		try {
+			resolved = realpathSync(candidate);
+		} catch {
+			continue;
+		}
+		if (roots.some(root => pathWithin(resolved, root) || pathWithin(candidate, root))) continue;
+		return resolved;
+	}
+	throw new Error("No temporary directory outside every recovered workspace is available.");
 }
 
 function gitFileMode(info: Stats): number {
@@ -263,7 +337,7 @@ function inspectWorkspacePath(root: string, rel: string): PathSnapshot {
 }
 
 interface DiffScratch {
-	dir: string | null;
+	dir: string;
 	counter: number;
 }
 
@@ -271,7 +345,6 @@ function materializeSnapshot(
 	scratch: DiffScratch,
 	snapshot: Exclude<PathSnapshot, { kind: "missing" | "special" }>,
 ): string {
-	if (scratch.dir === null) scratch.dir = mkdtempSync(path.join(os.tmpdir(), "gjc-recoverable-diff-"));
 	scratch.counter += 1;
 	// A symlink's target text is materialized as a regular file: `git diff --no-index`
 	// must never be handed a real symlink, because a target that is a FIFO would block.
@@ -333,16 +406,22 @@ function resolveRepoRoot(workspace: string): string | null {
 	}
 }
 
-/** Neutralize configured clean/smudge/process filters and excludes for baseline staging. */
-function inertFilterConfigEnv(repoRoot: string): Record<string, string> {
+/**
+ * Neutralize configured clean/smudge/process filters, excludes, order files, fsmonitor,
+ * and index refresh for every recovery read. Mirrors `inertWorktreeOptions` in
+ * `utils/git.ts` for the synchronous subprocesses used here: no configured helper or
+ * filter command can run, and no read writes the repository index.
+ */
+function inertGitConfigEnv(repoRoot: string): Record<string, string> {
 	const overrides: [string, string][] = [
 		["core.excludesFile", ""],
 		["core.attributesFile", ""],
 		["core.fsmonitor", "false"],
+		["diff.autoRefreshIndex", "false"],
 	];
 	let listed = "";
 	try {
-		listed = git(repoRoot, ["config", "--name-only", "-z", "--get-regexp", "^filter\\."], {
+		listed = git(repoRoot, ["config", "--name-only", "-z", "--get-regexp", "^(filter\\.|diff\\.orderfile$)"], {
 			GIT_NO_LAZY_FETCH: "1",
 		});
 	} catch (error) {
@@ -350,6 +429,9 @@ function inertFilterConfigEnv(repoRoot: string): Record<string, string> {
 	}
 	const drivers = new Set<string>();
 	for (const key of listed.split("\0")) {
+		if (key === "diff.orderfile") {
+			throw new Error(`Cannot read the working tree inertly with ${key} configured.`);
+		}
 		if (!key.startsWith("filter.")) continue;
 		const last = key.lastIndexOf(".");
 		if (last >= "filter.".length) drivers.add(key.slice("filter.".length, last));
@@ -380,7 +462,7 @@ function captureBaselineTree(repoRoot: string, tempDir: string): { tree: string;
 	mkdirSync(objectDir, { recursive: true });
 	const repoObjects = path.resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-path", "objects"]).trim());
 	const env: Record<string, string> = {
-		...inertFilterConfigEnv(repoRoot),
+		...inertGitConfigEnv(repoRoot),
 		GIT_INDEX_FILE: tempIndex,
 		GIT_OBJECT_DIRECTORY: objectDir,
 		GIT_ALTERNATE_OBJECT_DIRECTORIES: repoObjects,
@@ -428,20 +510,28 @@ export function captureRecoverablePatchBaseline(workspace: string): RecoverableP
 			workspace,
 			baselineRef: null,
 			untracked: new Map(),
+			ignored: new Set(),
 			mirrorDir: null,
 			objectDir: null,
 			captureError: errorMessage(error),
 		};
 	}
 	if (repoRoot === null) {
-		return { workspace, baselineRef: null, untracked: new Map(), mirrorDir: null, objectDir: null };
+		return {
+			workspace,
+			baselineRef: null,
+			untracked: new Map(),
+			ignored: new Set(),
+			mirrorDir: null,
+			objectDir: null,
+		};
 	}
 
 	let baselineRef: string | null = null;
 	let objectDir: string | null = null;
 	let captureError: string | undefined;
 	try {
-		const tempDir = mkdtempSync(path.join(os.tmpdir(), "gjc-recoverable-index-"));
+		const tempDir = mkdtempSync(path.join(recoveryTempBase([repoRoot]), "gjc-recoverable-index-"));
 		const captured = captureBaselineTree(repoRoot, tempDir);
 		baselineRef = captured.tree;
 		objectDir = tempDir;
@@ -450,7 +540,26 @@ export function captureRecoverablePatchBaseline(workspace: string): RecoverableP
 	}
 
 	const untracked = new Map<string, RecoverablePatchBaselineEntry>();
+	const ignored = new Set<string>();
 	let mirrorDir: string | null = null;
+	if (captureError === undefined) {
+		try {
+			// Names only, with ignored directories collapsed by `--directory`: a path that
+			// was already present but ignored must not be mistaken for a run-created file.
+			const ignoredOutput = git(repoRoot, [
+				"ls-files",
+				"--others",
+				"--ignored",
+				"--exclude-standard",
+				"--directory",
+				"-z",
+				"--full-name",
+			]);
+			for (const rel of splitNulPaths(ignoredOutput)) ignored.add(rel);
+		} catch (error) {
+			captureError = errorMessage(error);
+		}
+	}
 	if (captureError === undefined) {
 		try {
 			const output = git(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z", "--full-name"]);
@@ -469,7 +578,8 @@ export function captureRecoverablePatchBaseline(workspace: string): RecoverableP
 						});
 						continue;
 					}
-					if (mirrorDir === null) mirrorDir = mkdtempSync(path.join(os.tmpdir(), "gjc-recoverable-baseline-"));
+					if (mirrorDir === null)
+						mirrorDir = mkdtempSync(path.join(recoveryTempBase([repoRoot]), "gjc-recoverable-baseline-"));
 					const mirrorPath = path.join(mirrorDir, rel);
 					mkdirSync(path.dirname(mirrorPath), { recursive: true });
 					writeFileSync(mirrorPath, snapshot.contents);
@@ -502,6 +612,7 @@ export function captureRecoverablePatchBaseline(workspace: string): RecoverableP
 		workspace: repoRoot,
 		baselineRef,
 		untracked,
+		ignored,
 		mirrorDir,
 		objectDir,
 		...(captureError === undefined ? {} : { captureError }),
@@ -600,6 +711,15 @@ function baselineMirrorPath(baseline: RecoverablePatchBaseline, rel: string): st
 	return mirrorPath;
 }
 
+/** Whether Git already ignored a path (or one of its ancestors) at baseline. */
+function baselineIgnoredPath(ignored: ReadonlySet<string>, rel: string): boolean {
+	if (ignored.has(rel)) return true;
+	for (const entry of ignored) {
+		if (entry.endsWith("/") && rel.startsWith(entry)) return true;
+	}
+	return false;
+}
+
 function appendPart(parts: string[], files: Set<string>, rel: string, diff: string): void {
 	if (diff.trim().length === 0) return;
 	parts.push(diff.endsWith("\n") ? diff : `${diff}\n`);
@@ -621,12 +741,15 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 			reason: baseline.unavailableReason ?? "workspace is not a git work tree with a baseline commit",
 		};
 	}
-	const scratch: DiffScratch = { dir: null, counter: 0 };
+	const scratch: DiffScratch = { dir: "", counter: 0 };
 	try {
 		const root = baseline.workspace;
 		const parts: string[] = [];
 		const files = new Set<string>();
-		const collectionEnv: Record<string, string> = { GIT_NO_LAZY_FETCH: "1" };
+		// The collector reads the worktree: clear configured helpers, filters, fsmonitor,
+		// order files, and index refresh exactly like the inert worktree-read path.
+		const collectionEnv: Record<string, string> = { ...inertGitConfigEnv(root) };
+		scratch.dir = mkdtempSync(path.join(recoveryTempBase([root]), "gjc-recoverable-diff-"));
 		if (baseline.objectDir !== null) {
 			collectionEnv.GIT_ALTERNATE_OBJECT_DIRECTORIES = path.join(baseline.objectDir, "objects");
 		}
@@ -670,6 +793,9 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 
 			if (entry === undefined) {
 				if (!present) continue;
+				// A path Git already ignored at baseline cannot be proven run-created: emitting
+				// its pre-existing contents as a new file would make the net delta unfaithful.
+				if (baselineIgnoredPath(baseline.ignored, rel)) continue;
 				// Never open or diff a special file: a FIFO created by the run is not diffable.
 				if (snapshot.kind === "missing" || snapshot.kind === "special") continue;
 				const newPath = materializeSnapshot(scratch, snapshot);
@@ -727,7 +853,7 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 	} catch (error) {
 		return { status: "collection-failed", error: errorMessage(error) };
 	} finally {
-		if (scratch.dir !== null) {
+		if (scratch.dir.length > 0) {
 			try {
 				rmSync(scratch.dir, { recursive: true, force: true });
 			} catch {

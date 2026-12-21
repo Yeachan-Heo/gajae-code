@@ -199,7 +199,7 @@ interface CommandOptions {
 }
 
 /** Disable configured Trace2 destinations and drop Git for Windows stdio overrides. */
-function inertSpawnEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
+export function inertSpawnEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
 	const cleared = { ...env };
 	for (const name of Object.keys(env)) {
 		if (name.toUpperCase().startsWith("GIT_TRACE")) cleared[name] = undefined;
