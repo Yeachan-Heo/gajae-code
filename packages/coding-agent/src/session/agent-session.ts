@@ -3395,6 +3395,7 @@ export interface AgentSessionProfileInstalledOverrideState {
 	manualAgentModelOverrides: ReadonlySet<string>;
 	configuredAgentModelOverrides: ReadonlySet<string>;
 	configuredDefaultChain?: readonly string[];
+	proxyPolicyKey?: string;
 	preProfileModel: Model | undefined;
 	projectSourcedActivation?: boolean;
 	modelRolesOverrideRevision?: symbol;
@@ -3788,6 +3789,7 @@ export class AgentSession {
 	#activeProfileManualModelRoles = new Set<string>();
 	#activeProfileManualAgentModelOverrides = new Set<string>();
 	#activeProfileConfiguredAgentModelOverrides = new Set<string>();
+	#activeProfileProxyPolicyKey: string | undefined;
 	#preProfileModel: Model | undefined;
 	#sessionAdmissionQueue: SessionAdmissionEntry[] = [];
 	#activeSessionAdmission: SessionAdmissionEntry | undefined;
@@ -25330,7 +25332,8 @@ export class AgentSession {
 			}
 			const assertCurrent = () => {
 				this.#assertAdoptedAuditOwner();
-				this.#assertSessionAdmissionOpen();
+				// Adoption owns the pending restore until this transition publishes its model and seed.
+				this.#assertSessionAdmissionOpen({ allowPendingModelRestore: true });
 				this.#assertRecoveryHydrationPromoted();
 			};
 			try {
@@ -25861,12 +25864,24 @@ export class AgentSession {
 				const configuredProfileIdentity = observedProfileName
 					? resolveModelProfileName(observedProfileName, profileDefinitions)
 					: undefined;
+				const configuredProfileDefinition = configuredProfileIdentity
+					? this.#modelRegistry.getModelProfile?.(configuredProfileIdentity)
+					: undefined;
 				const alreadyActive =
 					configuredProfileIdentity !== undefined &&
 					this.#modelProfileNamesMatch(this.getActiveModelProfile(), configuredProfileIdentity) &&
 					this.getActivatedModelProfile() === configuredProfileIdentity;
+				const proxyPolicyChanged =
+					alreadyActive &&
+					configuredProfileDefinition !== undefined &&
+					configuredProfileDefinition.source !== "user" &&
+					this.#activeProfileProxyPolicyKey !== this.#currentModelProfileProxyPolicyKey();
 				let publication: RestoredProfileRuntimeBindingPublication | undefined;
-				if (configuredProfileIdentity && profileDefinitions.has(configuredProfileIdentity) && !alreadyActive) {
+				if (
+					configuredProfileIdentity &&
+					profileDefinitions.has(configuredProfileIdentity) &&
+					(!alreadyActive || proxyPolicyChanged)
+				) {
 					const preservedPreProfileModel = this.#preProfileModel;
 					try {
 						const outcome = await this.#applyRestoredProfileRuntimeBindings(
@@ -27533,6 +27548,10 @@ export class AgentSession {
 		return this.#activatedModelProfileProjectSourced && this.getMaterializableModelProfile() === undefined;
 	}
 
+	#currentModelProfileProxyPolicyKey(): string {
+		return `${this.settings.get("modelProfile.proxyProvider") ?? ""}\0${this.settings.get("modelProfile.proxyMode") ?? ""}`;
+	}
+
 	#resetSessionScopedModelProfileState(options?: { preserveDefaultConfiguredChain?: boolean; force?: boolean }): void {
 		this.#sessionLocalModelSelection = false;
 		const persistedProfile = this.settings.get("modelProfile.default");
@@ -27544,10 +27563,14 @@ export class AgentSession {
 			return;
 		const hadInstalledKeys =
 			this.#activeProfileInstalledRoles.size > 0 || this.#activeProfileInstalledAgentOverrides.size > 0;
+		const modelRolesOverrideOwned =
+			this.#activeProfileModelRolesOverrideRevision === undefined ||
+			this.settings.getOverrideRevision("modelRoles") === this.#activeProfileModelRolesOverrideRevision;
+		const agentModelOverridesOwned =
+			this.#activeProfileAgentModelOverridesOverrideRevision === undefined ||
+			this.settings.getOverrideRevision("task.agentModelOverrides") ===
+				this.#activeProfileAgentModelOverridesOverrideRevision;
 		if (hadInstalledKeys) {
-			const modelRolesOverrideOwned =
-				this.#activeProfileModelRolesOverrideRevision === undefined ||
-				this.settings.getOverrideRevision("modelRoles") === this.#activeProfileModelRolesOverrideRevision;
 			if (modelRolesOverrideOwned) {
 				const modelRoles = { ...this.settings.get("modelRoles") };
 				for (const [role, baseline] of this.#activeProfileInstalledRoles) {
@@ -27565,10 +27588,6 @@ export class AgentSession {
 				}
 				this.settings.override("modelRoles", modelRoles);
 			}
-			const agentModelOverridesOwned =
-				this.#activeProfileAgentModelOverridesOverrideRevision === undefined ||
-				this.settings.getOverrideRevision("task.agentModelOverrides") ===
-					this.#activeProfileAgentModelOverridesOverrideRevision;
 			if (agentModelOverridesOwned) {
 				const agentOverrides = { ...this.settings.get("task.agentModelOverrides") };
 				for (const [role, baseline] of this.#activeProfileInstalledAgentOverrides) {
@@ -27596,8 +27615,32 @@ export class AgentSession {
 		}
 		this.#activeProfileModelRolesOverrideRevision = undefined;
 		this.#activeProfileAgentModelOverridesOverrideRevision = undefined;
+		// Restore configured bindings only into override paths this cleanup still owns;
+		// a sibling's newer map must survive the profile drop intact.
 		if (hadInstalledKeys || this.getActiveModelProfile() !== undefined) {
-			this.#modelRegistry.reapplyConfiguredModelBindings(this.settings);
+			const bindings = this.#modelRegistry.getConfiguredModelBindings?.();
+			if (modelRolesOverrideOwned && bindings?.modelRoles) {
+				const currentOverride = this.settings.getOverride("modelRoles") ?? {};
+				const modelRoles = { ...this.settings.get("modelRoles") };
+				let changed = false;
+				for (const [role, value] of Object.entries(bindings.modelRoles)) {
+					if (Object.hasOwn(currentOverride, role)) continue;
+					modelRoles[role] = structuredClone(value);
+					changed = true;
+				}
+				if (changed) this.settings.override("modelRoles", modelRoles);
+			}
+			if (agentModelOverridesOwned && bindings?.agentModelOverrides) {
+				const currentOverride = this.settings.getOverride("task.agentModelOverrides") ?? {};
+				const agentOverrides = { ...this.settings.get("task.agentModelOverrides") };
+				let changed = false;
+				for (const [role, value] of Object.entries(bindings.agentModelOverrides)) {
+					if (Object.hasOwn(currentOverride, role)) continue;
+					agentOverrides[role] = structuredClone(value);
+					changed = true;
+				}
+				if (changed) this.settings.override("task.agentModelOverrides", agentOverrides);
+			}
 		}
 		const defaultChain = getSessionContextForInternalRead(this.sessionManager).configuredModelChains.default;
 		if (
@@ -27613,6 +27656,7 @@ export class AgentSession {
 		}
 		this.setActiveModelProfile(undefined);
 		this.#activeProfileConfiguredDefaultChain = undefined;
+		this.#activeProfileProxyPolicyKey = undefined;
 		this.#preProfileModel = undefined;
 	}
 
@@ -27636,6 +27680,7 @@ export class AgentSession {
 		this.#activeProfileModelRolesOverrideRevision = this.settings.getOverrideRevision("modelRoles");
 		this.#activeProfileAgentModelOverridesOverrideRevision =
 			this.settings.getOverrideRevision("task.agentModelOverrides");
+		this.#activeProfileProxyPolicyKey = this.#currentModelProfileProxyPolicyKey();
 		if (this.#preProfileModel === undefined) this.#preProfileModel = preProfileModel;
 		const modelRoleSet = new Set(modelRoles);
 		const agentOverrideSet = new Set(agentModelOverrides);
@@ -27725,6 +27770,7 @@ export class AgentSession {
 			configuredDefaultChain: this.#activeProfileConfiguredDefaultChain
 				? [...this.#activeProfileConfiguredDefaultChain]
 				: undefined,
+			proxyPolicyKey: this.#activeProfileProxyPolicyKey,
 			preProfileModel: this.#preProfileModel,
 			projectSourcedActivation: this.#activatedModelProfileProjectSourced,
 			...(this.#activeProfileModelRolesOverrideRevision !== undefined
@@ -27768,6 +27814,7 @@ export class AgentSession {
 		this.#activeProfileConfiguredDefaultChain = state.configuredDefaultChain
 			? [...state.configuredDefaultChain]
 			: undefined;
+		this.#activeProfileProxyPolicyKey = state.proxyPolicyKey;
 		this.#preProfileModel = state.preProfileModel;
 		this.#activatedModelProfileProjectSourced =
 			state.projectSourcedActivation === true && this.#activatedModelProfile === this.#activeModelProfile;
@@ -27798,6 +27845,7 @@ export class AgentSession {
 		this.#activeProfileManualAgentModelOverrides.clear();
 		this.#activeProfileConfiguredAgentModelOverrides.clear();
 		this.#activeProfileConfiguredDefaultChain = undefined;
+		this.#activeProfileProxyPolicyKey = undefined;
 		this.#activeProfileModelRolesOverrideRevision = undefined;
 		this.#activeProfileAgentModelOverridesOverrideRevision = undefined;
 		this.#activeProfileActivationRoleWrites = {};
@@ -38683,6 +38731,7 @@ export class AgentSession {
 			const previousActiveProfileConfiguredAgentModelOverrides = new Set(
 				this.#activeProfileConfiguredAgentModelOverrides,
 			);
+			const previousActiveProfileProxyPolicyKey = this.#activeProfileProxyPolicyKey;
 			const previousPreProfileModel = this.#preProfileModel;
 			const previousServiceTier = this.agent.serviceTier;
 			const previousSelectedMCPToolNames = new Set(this.#selectedMCPToolNames);
@@ -39356,6 +39405,7 @@ export class AgentSession {
 				this.#activeProfileConfiguredAgentModelOverrides = new Set(
 					previousActiveProfileConfiguredAgentModelOverrides,
 				);
+				this.#activeProfileProxyPolicyKey = previousActiveProfileProxyPolicyKey;
 				this.#preProfileModel = previousPreProfileModel;
 				this.#activeModelProfile = previousActiveModelProfile;
 				if (!auditRecovery) this.#restoreWorkflowGateEmitter(suspendedWorkflowGateEmitter);

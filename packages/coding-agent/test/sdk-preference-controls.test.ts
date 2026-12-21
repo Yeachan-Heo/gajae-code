@@ -7,6 +7,7 @@ import { type AssistantMessage, bindCredentialToOrigin, Effort, type Model } fro
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { YAML } from "bun";
 import * as atomicYamlPatch from "../src/config/atomic-yaml-patch";
+import type { ConfiguredModelBindings } from "../src/config/model-bindings-applier";
 import { isSessionCredentialPinBlocking } from "../src/config/model-profile-activation";
 import { readDurableModelProfileOwnership } from "../src/config/model-profile-ownership";
 import type { ModelProfileDefinition } from "../src/config/model-profiles";
@@ -14,6 +15,13 @@ import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { validateSettingPatch } from "../src/config/settings-schema";
 import type { ExtensionAPI, ExtensionContext } from "../src/extensibility/extensions";
+import {
+	type CriticRunner,
+	FRESH_AUDIT_RESTART_MESSAGE_TYPE,
+	type FreshAuditVerdict,
+	restartFromAuditArtifact,
+	runFreshAudit,
+} from "../src/fresh-audit";
 import { createSdkSurfaceFactory } from "../src/sdk/host/session-runtime";
 import {
 	createSdkPreferenceControls,
@@ -102,12 +110,19 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 });
 
-async function fixture(durable = false, fixedProviderSessionId = true, streamFn?: StreamFn): Promise<Fixture> {
+async function fixture(
+	durable = false,
+	fixedProviderSessionId = true,
+	streamFn?: StreamFn,
+	configuredModelBindings?: ConfiguredModelBindings,
+): Promise<Fixture> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-preferences-"));
 	const cwd = path.join(root, "workspace");
 	const agentDir = path.join(root, "agent");
 	await fs.mkdir(cwd, { recursive: true });
 	const auth = await AuthStorage.create(path.join(agentDir, "auth.db"));
+	if (configuredModelBindings)
+		await Bun.write(path.join(agentDir, "models.yml"), YAML.stringify({ modelBindings: configuredModelBindings }));
 	const registry = new ModelRegistry(auth, path.join(agentDir, "models.yml"));
 	vi.spyOn(registry, "getAvailable").mockReturnValue([first, second]);
 	vi.spyOn(registry, "getAll").mockReturnValue([first, second]);
@@ -131,6 +146,7 @@ async function fixture(durable = false, fixedProviderSessionId = true, streamFn?
 				"compaction.enabled": true,
 				"task.agentModelOverrides": { executor: ["fixture/first:low"] },
 			});
+	if (configuredModelBindings) registry.applyConfiguredModelBindings(settings);
 	const manager = durable ? SessionManager.create(cwd, path.join(root, "sessions")) : SessionManager.inMemory(cwd);
 	manager.appendMessage({ role: "user", content: "fixture transcript", timestamp: 1 });
 	if (durable) await manager.ensureOnDisk();
@@ -2176,9 +2192,11 @@ describe("SDK preference controls", () => {
 		}
 	});
 
-	it("preserves a sibling preset's same-valued role during new-session cleanup delay and failure", async () => {
+	it("preserves a sibling preset's same-valued role over a different configured binding during new-session cleanup delay and failure", async () => {
 		for (const outcome of ["delayed", "failed"] as const) {
-			const f = await fixture(true);
+			const f = await fixture(true, true, undefined, {
+				agentModelOverrides: { planner: "fixture/nested/third:high" },
+			});
 			const third: Model = { ...first, id: "nested/third", name: "Third" };
 			const sourceProfile: ModelProfileDefinition = {
 				name: "fixture/same-role-source",
@@ -2203,7 +2221,9 @@ describe("SDK preference controls", () => {
 			installProfiles(f, sourceProfile, siblingProfile);
 			vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third]);
 			vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third]);
+			expect(f.settings.getOverride("task.agentModelOverrides")?.planner).toContain("fixture/nested/third");
 			await f.controls.selectProfile({ name: sourceProfile.name, scope: "global" });
+			expect(f.settings.getOverride("task.agentModelOverrides")?.planner).toContain("fixture/nested/second");
 			await f.controls.selectModel({
 				provider: "fixture",
 				modelId: "nested/second",
@@ -2259,6 +2279,73 @@ describe("SDK preference controls", () => {
 			}
 		}
 	});
+
+	it("completes a fresh-audit restart after a preserved pick and restores the global profile, seed and admission", async () => {
+		const f = await fixture(true);
+		await preparePreservedProfileRestoreFixture(f);
+		const previousSessionId = f.session.sessionManager.getSessionId();
+		const verdict: FreshAuditVerdict = {
+			verdict: "OKAY",
+			goal: "Restore the preserved global profile after an audit restart",
+			premise_assessment: "The preserved pick is session-local and the global profile remains configured.",
+			hidden_assumptions: [],
+			goal_mismatches: [],
+			alternative_strategy: "Keep the global profile and restore it on the successor.",
+			repeats_prior_audit: false,
+			evidence_refs: ["user:1"],
+		};
+		const runCritic: CriticRunner = async options => ({
+			index: options.index,
+			id: options.id,
+			agent: options.agent.name,
+			agentSource: options.agent.source,
+			task: options.task,
+			exitCode: 0,
+			output: JSON.stringify(verdict),
+			stderr: "",
+			truncated: false,
+			durationMs: 1,
+			tokens: 0,
+		});
+		const audit = await runFreshAudit(f.session, { runCritic });
+		await f.session.sessionManager.flush();
+		const result = await restartFromAuditArtifact(f.session, audit.artifact);
+		expect(result?.previousSessionId).toBe(previousSessionId);
+		expect(f.session.sessionManager.getSessionId()).not.toBe(previousSessionId);
+		expect(f.session.model).toMatchObject({ provider: "fixture", id: "first" });
+		expect(f.session.getActiveModelProfile()).toBe(firstDefaultProfile.name);
+		expect(f.session.getSessionDefaultModelSelector()).toContain("fixture/first");
+		expect(f.session.getConfiguredModelChainState("default")).toMatchObject({
+			origin: "profile-activation",
+			identity: firstDefaultProfile.name,
+		});
+		expect(f.session.resolveRoleModelWithThinking("executor")).toMatchObject({
+			model: first,
+			thinkingLevel: Effort.Low,
+		});
+		expect(f.session.resolveRoleModelWithThinking("planner")).toMatchObject({
+			model: second,
+			thinkingLevel: Effort.High,
+		});
+		expect(
+			f.session.sessionManager
+				.getBranchForFidelity()
+				.find(entry => entry.type === "custom_message" && entry.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE),
+		).toMatchObject({
+			type: "custom_message",
+			customType: FRESH_AUDIT_RESTART_MESSAGE_TYPE,
+			display: true,
+			attribution: "user",
+		});
+		const requests: Model[] = [];
+		f.session.agent.streamFn = model => {
+			requests.push(model);
+			return successfulStream(model);
+		};
+		await f.session.prompt("request after audit restart");
+		await f.session.waitForIdle();
+		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/first"]);
+	}, 30_000);
 
 	it("retains profile default fallback candidates when restoration uses the Settings default", async () => {
 		const f = await fixture(true);
@@ -2575,6 +2662,66 @@ describe("SDK preference controls", () => {
 			await f.session.waitForIdle();
 			expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/nested/third"]);
 		}
+	});
+
+	it("republishes proxied default chain and task roles when a preserved restore changes an active built-in profile to a valid required proxy", async () => {
+		const f = await fixture(true);
+		const direct: Model = {
+			...first,
+			id: "grok-4.3",
+			name: "Grok",
+			provider: "xai",
+			thinking: { mode: "effort", minLevel: Effort.Low, maxLevel: Effort.XHigh },
+		};
+		const proxied: Model = { ...direct, id: "xai/grok-4.3", name: "Proxied Grok", provider: "litellm" };
+		const proxyProfile: ModelProfileDefinition = {
+			name: "proxy-grok",
+			source: "builtin",
+			requiredProviders: ["xai"],
+			modelMapping: { default: "xai/grok-4.3:medium", executor: "xai/grok-4.3:high" },
+		};
+		installProfiles(f, proxyProfile);
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, direct, proxied]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, direct, proxied]);
+		const profilePick = await f.controls.selectProfile({ name: proxyProfile.name, scope: "global" });
+		expect(profilePick).toMatchObject({ scope: "global", durability: "persisted", applied: true });
+		expect(f.session.model).toMatchObject({ provider: "xai", id: "grok-4.3" });
+		expect(f.session.getAgentModelOverrides().executor).toBe("xai/grok-4.3:high");
+		expect(f.session.resolveRoleModelWithThinking("executor")).toMatchObject({
+			model: direct,
+			thinkingLevel: Effort.High,
+		});
+		await f.controls.selectModel({
+			provider: "fixture",
+			modelId: "nested/second",
+			scope: "session",
+			preserveGlobalProfile: true,
+		});
+		expect(f.session.model).toBe(second);
+		vi.spyOn(f.registry, "getConfiguredProviderIds").mockReturnValue(["litellm"]);
+		f.settings.set("modelProfile.proxyProvider", "litellm");
+		f.settings.set("modelProfile.proxyMode", "always");
+		await f.settings.flush();
+		const requests: Model[] = [];
+		f.session.agent.streamFn = model => {
+			requests.push(model);
+			return successfulStream(model);
+		};
+		await expect(f.session.newSession()).resolves.toBe(true);
+		expect(f.session.model).toMatchObject({ provider: "litellm", id: "xai/grok-4.3" });
+		expect(f.session.getActiveModelProfile()).toBe(proxyProfile.name);
+		expect(f.session.getConfiguredModelChainState("default")).toMatchObject({
+			entries: ["litellm/xai/grok-4.3:medium"],
+			origin: "profile-activation",
+		});
+		expect(f.session.getAgentModelOverrides().executor).toBe("litellm/xai/grok-4.3:high");
+		expect(f.session.resolveRoleModelWithThinking("executor")).toMatchObject({
+			model: proxied,
+			thinkingLevel: Effort.High,
+		});
+		await f.session.prompt("request after proxy policy change");
+		await f.session.waitForIdle();
+		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["litellm/xai/grok-4.3"]);
 	});
 
 	it("clears a profile-activation chain whose profile is named like the preserved marker", async () => {
