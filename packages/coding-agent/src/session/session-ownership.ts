@@ -790,7 +790,8 @@ function deliverFailOpenNotice(current: SessionOwnerRegistry): void {
 		// claim it belongs to. The error is swallowed: its text may carry sensitive details.
 		notice.delivered = true;
 		try {
-			current.noticeSink(notice.message);
+			// A void callback may still be implemented by an async function.
+			void Promise.resolve(current.noticeSink(notice.message)).catch(() => {});
 		} catch {
 			// A notice is best effort; never fail a claim because its sink failed.
 		}

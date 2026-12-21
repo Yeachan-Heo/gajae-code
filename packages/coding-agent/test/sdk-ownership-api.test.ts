@@ -154,7 +154,7 @@ test("a throwing fail-open notice sink does not refuse a claim, is called once, 
 	expect(capturedStderr.join("")).not.toContain(secret);
 });
 
-test("a throwing sink registered for a pending terminal notice does not throw or redeliver", async () => {
+test.each(["throw", "reject"])("pending terminal notice is delivered once despite sink %s", async failure => {
 	SessionOwnershipTestHooks.mode = "enforce";
 	const agentDir = await tempAgentDir();
 	SessionOwnershipTestHooks.lockBackend = {
@@ -166,18 +166,16 @@ test("a throwing sink registered for a pending terminal notice does not throw or
 	const outcome = await handOverSession(error, agentDir, ownership);
 	expect(outcome).toEqual({ kind: "closed", claim: undefined });
 	const shown: string[] = [];
-	expect(() =>
-		setSessionOwnershipNoticeSink(message => {
-			shown.push(message);
-			throw new Error("sink failure");
-		}),
-	).not.toThrow();
+	setSessionOwnershipNoticeSink(message => {
+		shown.push(message);
+		if (failure === "reject") return Promise.reject(new Error("async sink failure"));
+		throw new Error("sink failure");
+	});
+	await Bun.sleep(0);
 	expect(shown).toHaveLength(1);
 	expect(shown[0]).toContain("Sessions open as before.");
-	expect(() =>
-		setSessionOwnershipNoticeSink(() => {
-			throw new Error("second sink");
-		}),
-	).not.toThrow();
+	const replacement: string[] = [];
+	setSessionOwnershipNoticeSink(message => replacement.push(message));
+	expect(replacement).toEqual([]);
 	expect(shown).toHaveLength(1);
 });
