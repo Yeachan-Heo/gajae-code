@@ -205,6 +205,7 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 
 	it("masks secrets after escaped interior quotes in first-line-closed even-backslash values", () => {
 		const redacted = "«redacted»";
+		const diagnostic = "note=keep";
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			for (const newline of ["\n", "\r\n"]) {
 				for (const nextLine of ["after=keep", "    at keptFrame (app.ts:3:1)"]) {
@@ -212,7 +213,45 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 					const output = redact(input);
 					expect(output).not.toContain("first");
 					expect(output).not.toContain("opaque-secret");
-					expect(output).toBe([String.raw`password=\\"${redacted}`, nextLine].join(newline));
+					const expected = [String.raw`password=\\"${redacted}"`, nextLine].join(newline);
+					expect(output).toBe(expected);
+					expect(redact(output)).toBe(expected);
+
+					const withDiagnostic =
+						String.raw`password=\\"first\" opaque-secret"` + ` ${diagnostic}` + newline + nextLine;
+					const diagnosticOutput = redact(withDiagnostic);
+					expect(diagnosticOutput).not.toContain("first");
+					expect(diagnosticOutput).not.toContain("opaque-secret");
+					const expectedDiagnostic = [String.raw`password=\\"${redacted}" ${diagnostic}`, nextLine].join(newline);
+					expect(diagnosticOutput).toBe(expectedDiagnostic);
+					expect(redact(diagnosticOutput)).toBe(expectedDiagnostic);
+
+					const withSuffix =
+						String.raw`password=\\"first\" opaque-secret"battery-staple` + ` ${diagnostic}` + newline + nextLine;
+					const suffixOutput = redact(withSuffix);
+					expect(suffixOutput).not.toContain("opaque-secret");
+					expect(suffixOutput).not.toContain("battery-staple");
+					expect(suffixOutput).toBe(expectedDiagnostic);
+					expect(redact(suffixOutput)).toBe(expectedDiagnostic);
+				}
+			}
+		}
+	});
+
+	it("preserves normal closes for even-backslash single-quoted and backtick credentials", () => {
+		const redacted = "«redacted»";
+		const diagnostic = "note=keep";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				for (const nextLine of ["after=keep", "    at keptFrame (app.ts:3:1)"]) {
+					for (const quote of ["'", "`"]) {
+						const input = `password=\\\\${quote}first${quote} ${diagnostic}${newline}${nextLine}`;
+						const expected = `password=\\\\${quote}${redacted}${quote} ${diagnostic}${newline}${nextLine}`;
+						const output = redact(input);
+						expect(output).not.toContain("first");
+						expect(output).toBe(expected);
+						expect(redact(output)).toBe(expected);
+					}
 				}
 			}
 		}

@@ -120,6 +120,10 @@ interface CredentialRedactionRules {
 	readonly camelValuePattern: RegExp;
 	readonly escapedBacktickValuePattern: RegExp;
 	readonly camelEscapedBacktickValuePattern: RegExp;
+	readonly evenBacktickValuePattern: RegExp;
+	readonly camelEvenBacktickValuePattern: RegExp;
+	readonly evenBacktickUnclosedPattern: RegExp;
+	readonly camelEvenBacktickUnclosedPattern: RegExp;
 	readonly escapedBacktickUnclosedPattern: RegExp;
 	readonly camelEscapedBacktickUnclosedPattern: RegExp;
 }
@@ -132,7 +136,7 @@ function createCredentialRedactionRules(keyLabels: string, camelSimpleSuffixes: 
 	const whitespaceFollowingFieldPattern = String.raw`[ \t]+(?:${keyLabels}|(?<!(?:^|[^A-Za-z0-9_.=:-])${CREDENTIAL_COMPOUND_FIELD_PREFIX}[ \t])[A-Za-z][A-Za-z0-9_.-]{0,127})[ \t]*[=:]`;
 	const followingFieldPattern = String.raw`(?:[,;][ \t]*[A-Za-z][A-Za-z0-9_. \t-]{0,127}[ \t]*[=:]|${whitespaceFollowingFieldPattern})`;
 	const unquotedValuePatternBody = String.raw`(?:(?!\\+n|\\+r\\+n|${followingFieldPattern})(?:\\[^\r\n]|[^\s"'\x60}\]]))(?:(?!\\+n|\\+r\\+n|${followingFieldPattern})(?:\\[^\r\n]|[^\r\n"'}\]]))*`;
-	const valuePatternBody = String.raw`(?:(\\+")((?:\\[^\r\n]|[^"\\\r\n])*?)(\\+")${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(")((?:\\[^\r\n]|[^"\\\r\n])*)(")${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\\+')((?:\\[^\r\n]|[^'\\\r\n])*?)(\\+')${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(')((?:\\[^\r\n]|[^'\\\r\n])*)(')${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)(\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\\+")([^\r\n]*)(?=\r?\n|$)|(")([^\r\n]*)(?=\r?\n|$)|(\\+')([^\r\n]*)(?=\r?\n|$)|(')([^\r\n]*)(?=\r?\n|$)|(\x60)([^\r\n]*)(?=\r?\n|$)|(${unquotedValuePatternBody}))`;
+	const valuePatternBody = String.raw`(?:(\\+")((?:\\[^\r\n]|[^"\\\r\n])*?)(\\+")${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|((?<!\\)(?:\\\\)+")((?:\\[^\r\n]|[^"\\\r\n])*)(")${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(")((?:\\[^\r\n]|[^"\\\r\n])*)(")${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\\+')((?:\\[^\r\n]|[^'\\\r\n])*?)(\\+')${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|((?<!\\)(?:\\\\)+')((?:\\[^\r\n]|[^'\\\r\n])*)(')${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(')((?:\\[^\r\n]|[^'\\\r\n])*)(')${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)(\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\\+")([^\r\n]*)(?=\r?\n|$)|(")([^\r\n]*)(?=\r?\n|$)|(\\+')([^\r\n]*)(?=\r?\n|$)|(')([^\r\n]*)(?=\r?\n|$)|(\x60)([^\r\n]*)(?=\r?\n|$)|(${unquotedValuePatternBody}))`;
 	return {
 		keySuffix: new RegExp(`^${keyPattern}$`, "i"),
 		camelKeySuffix: new RegExp(`^${camelKeyPattern}$`),
@@ -159,12 +163,28 @@ function createCredentialRedactionRules(keyLabels: string, camelSimpleSuffixes: 
 			String.raw`${camelAssignmentPrefix}(\\+\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*?)(\\+\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}`,
 			"g",
 		),
+		evenBacktickValuePattern: new RegExp(
+			String.raw`${assignmentPrefix}((?<!\\)(?:\\\\)+\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)((?<!\\)\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}`,
+			"gi",
+		),
+		camelEvenBacktickValuePattern: new RegExp(
+			String.raw`${camelAssignmentPrefix}((?<!\\)(?:\\\\)+\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)((?<!\\)\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}`,
+			"g",
+		),
+		evenBacktickUnclosedPattern: new RegExp(
+			String.raw`${assignmentPrefix}((?<!\\)(?:\\\\)+\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)(?=\r?\n|$)`,
+			"gi",
+		),
+		camelEvenBacktickUnclosedPattern: new RegExp(
+			String.raw`${camelAssignmentPrefix}((?<!\\)(?:\\\\)+\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)(?=\r?\n|$)`,
+			"g",
+		),
 		escapedBacktickUnclosedPattern: new RegExp(
-			String.raw`${assignmentPrefix}(\\+\x60)((?:(?!\\+\x60)[^\r\n])*)(?=\r?\n|$)`,
+			String.raw`${assignmentPrefix}((?:\\\\)*\\\x60)((?:(?!\\+\x60)[^\r\n])*)(?=\r?\n|$)`,
 			"gi",
 		),
 		camelEscapedBacktickUnclosedPattern: new RegExp(
-			String.raw`${camelAssignmentPrefix}(\\+\x60)((?:(?!\\+\x60)[^\r\n])*)(?=\r?\n|$)`,
+			String.raw`${camelAssignmentPrefix}((?:\\\\)*\\\x60)((?:(?!\\+\x60)[^\r\n])*)(?=\r?\n|$)`,
 			"g",
 		),
 	};
@@ -503,6 +523,15 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 						`${prefix}${open}«redacted»${close}`,
 				);
 				redacted = redacted.replace(
+					rules.evenBacktickValuePattern,
+					(_match: string, prefix: string, open: string, _value: string, close: string) =>
+						`${prefix}${open}«redacted»${close}`,
+				);
+				redacted = redacted.replace(
+					rules.evenBacktickUnclosedPattern,
+					(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
+				);
+				redacted = redacted.replace(
 					rules.escapedBacktickUnclosedPattern,
 					(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
 				);
@@ -518,6 +547,15 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 					rules.camelEscapedBacktickValuePattern,
 					(_match: string, prefix: string, open: string, _value: string, close: string) =>
 						`${prefix}${open}«redacted»${close}`,
+				);
+				redacted = redacted.replace(
+					rules.camelEvenBacktickValuePattern,
+					(_match: string, prefix: string, open: string, _value: string, close: string) =>
+						`${prefix}${open}«redacted»${close}`,
+				);
+				redacted = redacted.replace(
+					rules.camelEvenBacktickUnclosedPattern,
+					(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
 				);
 				redacted = redacted.replace(
 					rules.camelEscapedBacktickUnclosedPattern,
@@ -728,12 +766,18 @@ function redactCredentialValue(
 	escapedDoubleOpen: string | undefined,
 	escapedDoubleQuoted: string | undefined,
 	escapedDoubleClose: string | undefined,
+	evenDoubleOpen: string | undefined,
+	evenDoubleQuoted: string | undefined,
+	evenDoubleClose: string | undefined,
 	doubleOpen: string | undefined,
 	doubleQuoted: string | undefined,
 	doubleClose: string | undefined,
 	escapedSingleOpen: string | undefined,
 	escapedSingleQuoted: string | undefined,
 	escapedSingleClose: string | undefined,
+	evenSingleOpen: string | undefined,
+	evenSingleQuoted: string | undefined,
+	evenSingleClose: string | undefined,
 	singleOpen: string | undefined,
 	singleQuoted: string | undefined,
 	singleClose: string | undefined,
@@ -754,8 +798,10 @@ function redactCredentialValue(
 	if (parseCredentialYamlBlockScalarHeader(_match) !== undefined) return _match;
 	const value =
 		escapedDoubleQuoted ??
+		evenDoubleQuoted ??
 		doubleQuoted ??
 		escapedSingleQuoted ??
+		evenSingleQuoted ??
 		singleQuoted ??
 		backtickQuoted ??
 		unclosedEscapedDoubleQuoted ??
@@ -766,8 +812,10 @@ function redactCredentialValue(
 		_match.slice(prefix.length);
 	const open =
 		escapedDoubleOpen ??
+		evenDoubleOpen ??
 		doubleOpen ??
 		escapedSingleOpen ??
+		evenSingleOpen ??
 		singleOpen ??
 		backtickOpen ??
 		unclosedEscapedDoubleOpen ??
@@ -776,7 +824,15 @@ function redactCredentialValue(
 		unclosedSingleOpen ??
 		unclosedBacktickOpen ??
 		"";
-	const close = escapedDoubleClose ?? doubleClose ?? escapedSingleClose ?? singleClose ?? backtickClose ?? "";
+	const close =
+		escapedDoubleClose ??
+		evenDoubleClose ??
+		doubleClose ??
+		escapedSingleClose ??
+		evenSingleClose ??
+		singleClose ??
+		backtickClose ??
+		"";
 	const suffix = _match.slice(prefix.length + open.length + value.length + close.length);
 	// Only quoted-value boundary punctuation may follow a complete placeholder, never a credential suffix.
 	if (REDACTION_PLACEHOLDER_PATTERN.test(value.trim()) && /^(?:[):.]|\/?>)*$/.test(suffix)) {
@@ -785,11 +841,17 @@ function redactCredentialValue(
 	if (escapedDoubleQuoted !== undefined && escapedDoubleOpen !== undefined && escapedDoubleClose !== undefined) {
 		return `${prefix}${escapedDoubleOpen}«redacted»${escapedDoubleClose}`;
 	}
+	if (evenDoubleQuoted !== undefined && evenDoubleOpen !== undefined && evenDoubleClose !== undefined) {
+		return `${prefix}${evenDoubleOpen}«redacted»${evenDoubleClose}`;
+	}
 	if (doubleQuoted !== undefined && doubleOpen !== undefined && doubleClose !== undefined) {
 		return `${prefix}${doubleOpen}«redacted»${doubleClose}`;
 	}
 	if (escapedSingleQuoted !== undefined && escapedSingleOpen !== undefined && escapedSingleClose !== undefined) {
 		return `${prefix}${escapedSingleOpen}«redacted»${escapedSingleClose}`;
+	}
+	if (evenSingleQuoted !== undefined && evenSingleOpen !== undefined && evenSingleClose !== undefined) {
+		return `${prefix}${evenSingleOpen}«redacted»${evenSingleClose}`;
 	}
 	if (singleQuoted !== undefined && singleOpen !== undefined && singleClose !== undefined) {
 		return `${prefix}${singleOpen}«redacted»${singleClose}`;
@@ -1167,6 +1229,17 @@ function redactCrashSecretsWithRulesPreservingLines(text: string, rules: Credent
 		);
 		redacted = replacePreservingLines(
 			redacted,
+			rules.evenBacktickValuePattern,
+			(_match: string, prefix: string, open: string, _value: string, close: string) =>
+				`${prefix}${open}«redacted»${close}`,
+		);
+		redacted = replacePreservingLines(
+			redacted,
+			rules.evenBacktickUnclosedPattern,
+			(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
+		);
+		redacted = replacePreservingLines(
+			redacted,
 			rules.escapedBacktickUnclosedPattern,
 			(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
 		);
@@ -1178,6 +1251,17 @@ function redactCrashSecretsWithRulesPreservingLines(text: string, rules: Credent
 			rules.camelEscapedBacktickValuePattern,
 			(_match: string, prefix: string, open: string, _value: string, close: string) =>
 				`${prefix}${open}«redacted»${close}`,
+		);
+		redacted = replacePreservingLines(
+			redacted,
+			rules.camelEvenBacktickValuePattern,
+			(_match: string, prefix: string, open: string, _value: string, close: string) =>
+				`${prefix}${open}«redacted»${close}`,
+		);
+		redacted = replacePreservingLines(
+			redacted,
+			rules.camelEvenBacktickUnclosedPattern,
+			(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
 		);
 		redacted = replacePreservingLines(
 			redacted,
