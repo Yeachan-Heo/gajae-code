@@ -25867,6 +25867,7 @@ export class AgentSession {
 		isCurrent: () => boolean,
 	): Promise<
 		| { status: "cancelled" }
+		| { status: "superseded" }
 		| {
 				status: "applied";
 				publication: RestoredProfileRuntimeBindingPublication;
@@ -25874,6 +25875,12 @@ export class AgentSession {
 		  }
 	> {
 		if (!isCurrent()) return { status: "cancelled" };
+		// Capture shared role ownership immediately before the asynchronous preparation.
+		// A sibling session may publish newer session-scoped role maps while it runs.
+		const previousModelRolesOverride = this.settings.getOverride("modelRoles");
+		const previousAgentModelOverridesOverride = this.settings.getOverride("task.agentModelOverrides");
+		const previousModelRolesOverrideRevision = this.settings.getOverrideRevision("modelRoles");
+		const previousAgentModelOverridesOverrideRevision = this.settings.getOverrideRevision("task.agentModelOverrides");
 		const prepared = await prepareModelProfileActivation({
 			session: this,
 			modelRegistry: this.#modelRegistry,
@@ -25883,10 +25890,6 @@ export class AgentSession {
 			preserveCanonicalVariant: true,
 			...(this.#isProjectSourcedModelProfileDefault(profileName) ? { projectSourcedDefault: true } : {}),
 		});
-		const previousModelRolesOverride = this.settings.getOverride("modelRoles");
-		const previousAgentModelOverridesOverride = this.settings.getOverride("task.agentModelOverrides");
-		const previousModelRolesOverrideRevision = this.settings.getOverrideRevision("modelRoles");
-		const previousAgentModelOverridesOverrideRevision = this.settings.getOverrideRevision("task.agentModelOverrides");
 		const previousActiveModelProfile = this.getActiveModelProfile();
 		const previousActivatedModelProfile = this.getActivatedModelProfile();
 		const previousProjectSourcedActivation = this.#activatedModelProfileProjectSourced;
@@ -25915,6 +25918,12 @@ export class AgentSession {
 			if (!isCurrent()) return { status: "cancelled" };
 			if (!this.#profileSessionIdentityIsCurrent(prepared))
 				throw new Error("Session identity changed while preparing profile activation");
+			if (
+				this.settings.getOverrideRevision("modelRoles") !== previousModelRolesOverrideRevision ||
+				this.settings.getOverrideRevision("task.agentModelOverrides") !==
+					previousAgentModelOverridesOverrideRevision
+			)
+				return { status: "superseded" };
 			this.settings.override(
 				"modelRoles",
 				{ ...prepared.baseModelRoles, ...prepared.modelRoles },
@@ -26074,6 +26083,9 @@ export class AgentSession {
 						if (outcome.status === "applied") {
 							publication = outcome.publication;
 							preparedRoute = outcome.prepared;
+						} else if (outcome.status === "superseded") {
+							// A sibling published newer session-scoped role routes during preparation.
+							// Keep those shared maps and resolve the preserved default without retrying.
 						} else if (this.sessionId !== restoreSessionId) break;
 						else {
 							if (!onlyProxyPolicyChanged()) this.#releaseSessionModelProfileCache();

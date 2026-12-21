@@ -1807,6 +1807,62 @@ describe("SDK preference controls", () => {
 		}
 	});
 
+	it("preserves a sibling's session-scoped task routes published during preserved-profile preparation", async () => {
+		const f = await fixture(true);
+		await preparePreservedProfileRestoreFixture(f);
+		const sessionFile = f.session.sessionFile!;
+		await f.session.sessionManager.flush();
+		const { session, manager, settings } = await reopenSession(f, sessionFile);
+		const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+		const { promise: started, resolve: entered } = Promise.withResolvers<void>();
+		let blocked = false;
+		vi.spyOn(f.registry, "getApiKeyForProvider").mockImplementation(async () => {
+			if (!blocked) {
+				blocked = true;
+				entered();
+				await gate;
+			}
+			return "fixture-key";
+		});
+		let sibling: AgentSession | undefined;
+		let siblingControls: SdkPreferenceControls | undefined;
+		try {
+			const transition = session.newSession();
+			await started;
+			sibling = createSession(settings, f.registry, SessionManager.inMemory(f.cwd));
+			siblingControls = createSdkPreferenceControls(sibling);
+			await expect(
+				siblingControls.selectProfile({ name: secondDefaultProfile.name, scope: "session" }),
+			).resolves.toMatchObject({ scope: "session", durability: "session", applied: true });
+			const siblingModelRoles = structuredClone(settings.getOverride("modelRoles"));
+			const siblingAgentOverrides = structuredClone(settings.getOverride("task.agentModelOverrides"));
+			const siblingModelRolesRevision = settings.getOverrideRevision("modelRoles");
+			const siblingAgentOverridesRevision = settings.getOverrideRevision("task.agentModelOverrides");
+			expect(siblingAgentOverrides?.executor).toBe("fixture/nested/third:low");
+			release();
+			await expect(transition).resolves.toBe(true);
+			expect(structuredClone(settings.getOverride("modelRoles"))).toEqual(siblingModelRoles);
+			expect(structuredClone(settings.getOverride("task.agentModelOverrides"))).toEqual(siblingAgentOverrides);
+			expect(settings.getOverrideRevision("modelRoles")).toBe(siblingModelRolesRevision);
+			expect(settings.getOverrideRevision("task.agentModelOverrides")).toBe(siblingAgentOverridesRevision);
+			expect(sibling.getActiveModelProfile()).toBe(secondDefaultProfile.name);
+			expect(sibling.resolveRoleModelWithThinking("executor")).toMatchObject({
+				model: { provider: "fixture", id: "nested/third" },
+				thinkingLevel: Effort.Low,
+			});
+			expect(modelSelectorList(await dispatchSdkExecutorModel({ ...f, session: sibling, settings }))).toEqual([
+				"fixture/nested/third:low",
+			]);
+		} finally {
+			release();
+			siblingControls?.dispose();
+			await sibling?.dispose();
+			await session.dispose();
+			await manager.close();
+			await settings.close();
+		}
+	});
+
 	it("re-resolves the current profile when a sibling changes it during default model resolution", async () => {
 		const f = await fixture(true);
 		const third = await preparePreservedProfileRestoreFixture(f);
