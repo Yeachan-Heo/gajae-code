@@ -55,20 +55,30 @@ function createSelector(
 		profiles?: ReadonlyMap<string, ModelProfileDefinition>;
 		roleRate?: (model: Model) => number | null;
 		configuredDefaultChain?: readonly string[];
+		/** When set, the catalog stays empty until this promise resolves. */
+		catalogGate?: Promise<void>;
 		onRoleDefaultsChanged?: (change: ModelRoleDefaultsChange) => void;
 	} = {},
 ) {
 	const profiles = options.profiles ?? new Map<string, ModelProfileDefinition>();
+	const catalogGate = options.catalogGate;
+	let catalogReady = !catalogGate;
+	void catalogGate?.then(() => {
+		catalogReady = true;
+	});
 	const registry = {
-		getAll: () => models,
-		getAvailable: () => models,
+		getAll: () => (catalogReady ? models : []),
+		getAvailable: () => (catalogReady ? models : []),
 		getCanonicalModelSelections: () => [],
 		getDiscoverableProviders: () => [],
 		hasConfiguredProviderAuth: () => false,
 		getModelProfile: (name: string) => profiles.get(name),
 		getModelProfiles: () => profiles,
 		getError: () => undefined,
-		refresh: async () => {},
+		refresh: async () => {
+			await catalogGate;
+			catalogReady = true;
+		},
 		refreshProvider: async () => {},
 		onCatalogChanged: () => () => {},
 	} as unknown as ModelRegistry;
@@ -80,7 +90,7 @@ function createSelector(
 		models[0],
 		settings,
 		registry,
-		models.map(model => ({ model })),
+		options.catalogGate ? [] : models.map(model => ({ model })),
 		selection => {
 			selections.push(selection);
 		},
@@ -647,4 +657,26 @@ test("agent role chain edit atomically reconciles legacy fallback tails after pr
 	} finally {
 		dir.removeSync();
 	}
+});
+
+test("role picker restores the assigned model after a delayed catalog load", async () => {
+	const settings = Settings.isolated();
+	settings.set("task.agentModelOverrides", { planner: id(gpt4o) });
+	const gate = Promise.withResolvers<void>();
+	const s = createSelector(settings, DEFAULT_MODELS, { catalogGate: gate.promise });
+
+	// The catalog is still empty when the picker opens, so the initial
+	// preselection search cannot see gpt-4o (the second row in the catalog).
+	s.press(down, down, down, enter);
+	await settle();
+	s.press(enter);
+	expect(s.selections).toHaveLength(0);
+
+	// Once the catalog arrives the picker must land on the planner assignment
+	// instead of confirming row 0 (o3) and overwriting the role.
+	gate.resolve();
+	await settle();
+	s.press(enter);
+	await settle();
+	expect(s.selections.at(-1)).toMatchObject({ kind: "assignment", role: "planner", model: gpt4o });
 });

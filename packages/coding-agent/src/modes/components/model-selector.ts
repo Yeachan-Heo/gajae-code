@@ -690,6 +690,8 @@ export class ModelSelectorComponent extends Container {
 	#roleIndex = 0;
 	#assigningRole?: GjcModelAssignmentTargetId;
 	#roleEditRequest?: ModelRoleEditRequest;
+	/** Model identity a freshly opened role picker should land on after the catalog loads. */
+	#preselectModelIdentity?: string;
 	#newRoleName?: string;
 	#roleNotice = "";
 	#roleSaving = false;
@@ -1623,6 +1625,7 @@ export class ModelSelectorComponent extends Container {
 	#returnToRoles(): void {
 		this.#assigningRole = undefined;
 		this.#roleEditRequest = undefined;
+		this.#preselectModelIdentity = undefined;
 		this.#newRoleName = undefined;
 		this.#roleNotice = "";
 		this.#imageRoleFilter = false;
@@ -1642,6 +1645,7 @@ export class ModelSelectorComponent extends Container {
 		this.#roleEditRequest = undefined;
 		this.#newRoleName = undefined;
 		this.#roleNotice = "";
+		this.#preselectModelIdentity = undefined;
 		this.#imageRoleFilter = role === "image";
 		this.#imageInputFilter = false;
 		this.#reasoningFilter = false;
@@ -1652,6 +1656,10 @@ export class ModelSelectorComponent extends Container {
 		this.#updateTabBar();
 		this.#applyTabFilter();
 		const model = role && this.#roles[role]?.model;
+		const roleChain = role
+			? this.#effectiveRoleChain({ name: role, path: GJC_MODEL_ASSIGNMENT_TARGETS[role].settingsPath })
+			: [];
+		this.#preselectModelIdentity = roleChain[0] ? splitRoleSelector(roleChain[0], []).base : undefined;
 		if (model) {
 			const index = this.#filteredModels.findIndex(item => modelsAreEqual(item.model, model));
 			if (index >= 0) {
@@ -1692,6 +1700,7 @@ export class ModelSelectorComponent extends Container {
 		this.#applyTabFilter();
 		const models = this.#roleAvailableModels(role);
 		const current = append ? undefined : splitRoleSelector(existing[index] ?? "", models).base;
+		this.#preselectModelIdentity = current;
 		if (current) {
 			const selected = this.#filteredModels.findIndex(item => modelIdentity(item.model) === current);
 			if (selected >= 0) {
@@ -2698,6 +2707,17 @@ export class ModelSelectorComponent extends Container {
 		const current = this.#currentModel;
 		if (this.#temporaryOnly && !this.#searchInput.getValue() && current) {
 			const index = this.#filteredModels.findIndex(item => modelsAreEqual(item.model, current));
+			if (index >= 0) {
+				this.#selectedIndex = index;
+				this.#updateList();
+			}
+		}
+		// A role picker can open before the asynchronous catalog refresh finishes:
+		// the initial preselection search then sees an empty list. Restore the
+		// role's assigned model here so Enter cannot confirm row 0 instead.
+		const preselectIdentity = this.#preselectModelIdentity;
+		if (preselectIdentity && !this.#searchInput.getValue()) {
+			const index = this.#filteredModels.findIndex(item => modelIdentity(item.model) === preselectIdentity);
 			if (index >= 0) {
 				this.#selectedIndex = index;
 				this.#updateList();
