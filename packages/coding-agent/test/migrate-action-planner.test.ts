@@ -1791,6 +1791,60 @@ describe("legacy agent repair regressions", () => {
 		},
 	);
 
+	test.skipIf(process.platform === "win32")(
+		"staged repair narrows to a destination mode tightened after the initial lstat",
+		async () => {
+			const content = "---\nname: executor\n---\nOriginal";
+			await writeDestAgentContent("claude-code-executor", content);
+			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+			await fs.chmod(destination, 0o644);
+			const planned = await planMigration({
+				results: [result({ agentCandidates: [agent("executor", content)] })],
+				destinations: dest,
+				force: false,
+			});
+			const lstat = fs.lstat;
+			let tightened = false;
+			const injected = spyOn(fs, "lstat").mockImplementation((async (
+				filePath: fsSync.PathLike,
+				options?: fsSync.StatOptions,
+			) => {
+				const stat = options === undefined ? await lstat(filePath) : await lstat(filePath, options);
+				if (!tightened && String(filePath) === destination && options === undefined) {
+					tightened = true;
+					await fs.chmod(destination, 0o600);
+				}
+				return stat;
+			}) as unknown as typeof fs.lstat);
+			try {
+				const [executed] = await executeActions(planned.actions, { project: true });
+				expect(tightened).toBe(true);
+				expect(executed.status).toBe("updated");
+				expect((await fs.lstat(destination)).mode & 0o777).toBe(0o600);
+				expect(await fs.readFile(destination, "utf-8")).toContain("name: claude-code-executor");
+			} finally {
+				injected.mockRestore();
+			}
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"staged repair preserves the intended destination mode on the ordinary path",
+		async () => {
+			const content = "---\nname: executor\n---\nOriginal";
+			await writeDestAgentContent("claude-code-executor", content);
+			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+			await fs.chmod(destination, 0o640);
+			const planned = await planMigration({
+				results: [result({ agentCandidates: [agent("executor", content)] })],
+				destinations: dest,
+				force: false,
+			});
+			expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("updated");
+			expect((await fs.lstat(destination)).mode & 0o777).toBe(0o640);
+		},
+	);
+
 	test("repair refuses destination symlinks introduced after planning", async () => {
 		const content = "---\nname: executor\n---\nOriginal";
 		await writeDestAgentContent("claude-code-executor", content);

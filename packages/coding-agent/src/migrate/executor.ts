@@ -136,7 +136,7 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 					fsSync.constants.O_CREAT |
 					fsSync.constants.O_EXCL |
 					fsSync.constants.O_NOFOLLOW,
-				original.mode & 0o777,
+				0o600,
 			);
 			try {
 				if (process.platform === "win32") applyRestrictiveWindowsStageAcl(tempFile);
@@ -158,7 +158,15 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 					}
 				}
 				copyExtendedAttributes(destination, tempFile, handle.fd);
-				await handle.chmod(original.mode & 0o777);
+				// Re-read the destination mode at commit time. An external chmod after
+				// the initial lstat must never be undone by restoring a broader staged
+				// mode, so intersect: the staged file can narrow but never widen.
+				const currentDestination = await fs.lstat(destination, { bigint: true });
+				if (!currentDestination.isFile() || currentDestination.isSymbolicLink()) {
+					throw new Error("agent destination is not a regular file");
+				}
+				const committedMode = original.mode & 0o777 & Number(currentDestination.mode & 0o777n);
+				await handle.chmod(committedMode);
 				await handle.sync();
 			} finally {
 				await handle.close();

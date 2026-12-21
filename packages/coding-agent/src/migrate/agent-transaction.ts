@@ -768,13 +768,19 @@ async function reconcileRetainedPredecessorMetadata(
 	if (destinationStat.uid !== stat.uid || destinationStat.gid !== stat.gid) {
 		await fs.chown(destination, Number(stat.uid), Number(stat.gid));
 	}
-	const mode = Number(stat.mode & 0o7777n);
-	if (Number(destinationStat.mode & 0o7777n) !== mode) await fs.chmod(destination, mode);
+	const predecessorMode = Number(stat.mode & 0o7777n);
+	const destinationMode = Number(destinationStat.mode & 0o7777n);
+	// Never restore permissions broader than the live destination already has.
+	// Intersect so a concurrent restriction on the successor is preserved while
+	// a narrowing change on the predecessor is still reconciled.
+	const mode = predecessorMode & destinationMode;
+	if (destinationMode !== mode) await fs.chmod(destination, mode);
 	// A concurrent pre-exchange metadata change can survive only on the retained
 	// predecessor while the published successor still holds the earlier copy.
 	// Reapply the predecessor's metadata before retiring residue so retry cleanup
-	// never deletes the sole copy of the newer ACL/xattrs.
-	copyExtendedAttributes(predecessorPath, destination);
+	// never deletes the sole copy of the newer ACL/xattrs, but skip the copy when
+	// the predecessor is broader than the destination so ACLs cannot widen either.
+	if ((predecessorMode & ~destinationMode) === 0) copyExtendedAttributes(predecessorPath, destination);
 }
 
 async function cleanupMarkerResidue(destination: string, marker: AgentTransactionMarker): Promise<void> {
