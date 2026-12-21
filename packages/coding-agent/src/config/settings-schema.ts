@@ -4188,6 +4188,7 @@ export const SETTINGS_SCHEMA = {
 			"keenable",
 			"specstream",
 			"sofya",
+			"contextdev",
 		] as const,
 		default: "auto",
 		ui: {
@@ -4252,6 +4253,7 @@ export const SETTINGS_SCHEMA = {
 				},
 				{ value: "specstream", label: "SpecStream", description: "Requires SPECSTREAM_API_KEY" },
 				{ value: "sofya", label: "Sofya", description: "Requires SOFYA_API_KEY" },
+				{ value: "contextdev", label: "Context.dev", description: "Requires CONTEXT_DEV_API_KEY" },
 			],
 		},
 	},

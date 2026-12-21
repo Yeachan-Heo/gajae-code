@@ -56,6 +56,19 @@ class TestPane implements Component {
 	invalidate(): void {}
 }
 
+it("forwards unsettled transcript state from its left pane", () => {
+	let settled = false;
+	const pane: Component = {
+		render: () => ["left"],
+		invalidate() {},
+		isTranscriptSettled: () => settled,
+	};
+	const split = new IrcSplitViewComponent(pane, new IrcObservationLedger(), sidebarTheme);
+	expect(split.isTranscriptSettled()).toBe(false);
+	settled = true;
+	expect(split.isTranscriptSettled()).toBe(true);
+});
+
 function addRecord(ledger: IrcObservationLedger, text: string, observationId = text): void {
 	ledger.observe(
 		{
