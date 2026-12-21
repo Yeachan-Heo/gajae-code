@@ -6,7 +6,7 @@ import { Database } from "bun:sqlite";
 import { getModelDbPath } from "@gajae-code/utils/dirs";
 import type { Api, Model } from "./types";
 
-export const MODEL_CACHE_SCHEMA_VERSION = 6;
+export const MODEL_CACHE_SCHEMA_VERSION = 7;
 
 interface CacheRow {
 	provider_id: string;
@@ -17,6 +17,7 @@ interface CacheRow {
 	dynamic_model_ids: string | null;
 	dynamic_model_provenance: string | null;
 	discovery_user_agent: string | null;
+	withheld_model_ids?: string | null;
 	models: string;
 }
 
@@ -41,6 +42,13 @@ export interface CacheEntry<TApi extends Api = Api> {
 	dynamicModelProvenance: string | undefined;
 	/** User-Agent used during discovery; invalidates cache if it changes. */
 	discoveryUserAgent: string | undefined;
+	/**
+	 * IDs explicitly withheld by the discovery response (for example, rows
+	 * excluded by advertised endpoint capability). `undefined` means the row did
+	 * not record withdrawal evidence; `[]` means discovery explicitly reported no
+	 * withdrawals.
+	 */
+	withheldModelIds: string[] | undefined;
 }
 
 let sharedDb: Database | null = null;
@@ -67,6 +75,7 @@ function getDb(dbPath?: string): Database {
 			dynamic_model_ids TEXT,
 			dynamic_model_provenance TEXT,
 			discovery_user_agent TEXT,
+			withheld_model_ids TEXT,
 			models TEXT NOT NULL
 		)
 	`);
@@ -107,7 +116,10 @@ function migrateCacheSchema(db: Database): void {
 	if (!columns.some(column => column.name === "discovery_user_agent")) {
 		db.run("ALTER TABLE model_cache ADD COLUMN discovery_user_agent TEXT");
 	}
-	db.run("UPDATE model_cache SET version = ? WHERE version IN (2, 3, 4, 5)", [MODEL_CACHE_SCHEMA_VERSION]);
+	if (!columns.some(column => column.name === "withheld_model_ids")) {
+		db.run("ALTER TABLE model_cache ADD COLUMN withheld_model_ids TEXT");
+	}
+	db.run("UPDATE model_cache SET version = ? WHERE version IN (2, 3, 4, 5, 6)", [MODEL_CACHE_SCHEMA_VERSION]);
 }
 
 export function readModelCache<TApi extends Api>(
@@ -159,6 +171,10 @@ export function readModelCacheFromDatabase<TApi extends Api>(
 			dynamicModelIds: row.dynamic_model_ids === null ? undefined : (JSON.parse(row.dynamic_model_ids) as string[]),
 			dynamicModelProvenance: row.dynamic_model_provenance ?? undefined,
 			discoveryUserAgent: row.discovery_user_agent ?? undefined,
+			withheldModelIds:
+				row.withheld_model_ids === null || row.withheld_model_ids === undefined
+					? undefined
+					: (JSON.parse(row.withheld_model_ids) as string[]),
 		};
 	} catch {
 		return null;
@@ -175,12 +191,13 @@ export function writeModelCache<TApi extends Api>(
 	dynamicModelIds?: readonly string[],
 	dynamicModelProvenance?: string,
 	discoveryUserAgent?: string,
+	withheldModelIds?: readonly string[],
 ): void {
 	try {
 		const db = getDb(dbPath);
 		db.run(
-			`INSERT OR REPLACE INTO model_cache (provider_id, version, updated_at, authoritative, static_fingerprint, dynamic_model_ids, dynamic_model_provenance, discovery_user_agent, models)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT OR REPLACE INTO model_cache (provider_id, version, updated_at, authoritative, static_fingerprint, dynamic_model_ids, dynamic_model_provenance, discovery_user_agent, withheld_model_ids, models)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			[
 				providerId,
 				MODEL_CACHE_SCHEMA_VERSION,
@@ -190,6 +207,7 @@ export function writeModelCache<TApi extends Api>(
 				dynamicModelIds === undefined ? null : JSON.stringify(dynamicModelIds),
 				dynamicModelProvenance ?? null,
 				discoveryUserAgent ?? null,
+				withheldModelIds === undefined ? null : JSON.stringify(withheldModelIds),
 				JSON.stringify(models),
 			],
 		);
@@ -208,11 +226,12 @@ export function insertModelCacheIfAbsent<TApi extends Api>(
 	dynamicModelIds?: readonly string[],
 	dynamicModelProvenance?: string,
 	discoveryUserAgent?: string,
+	withheldModelIds?: readonly string[],
 ): boolean {
 	try {
 		const result = getDb(dbPath).run(
-			`INSERT INTO model_cache (provider_id, version, updated_at, authoritative, static_fingerprint, dynamic_model_ids, dynamic_model_provenance, discovery_user_agent, models)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`INSERT INTO model_cache (provider_id, version, updated_at, authoritative, static_fingerprint, dynamic_model_ids, dynamic_model_provenance, discovery_user_agent, withheld_model_ids, models)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(provider_id) DO NOTHING`,
 			[
 				providerId,
@@ -223,6 +242,7 @@ export function insertModelCacheIfAbsent<TApi extends Api>(
 				dynamicModelIds === undefined ? null : JSON.stringify(dynamicModelIds),
 				dynamicModelProvenance ?? null,
 				discoveryUserAgent ?? null,
+				withheldModelIds === undefined ? null : JSON.stringify(withheldModelIds),
 				JSON.stringify(models),
 			],
 		);
@@ -247,21 +267,25 @@ export function updateModelCacheIfUnchanged<TApi extends Api>(
 	dynamicModelIds?: readonly string[],
 	dynamicModelProvenance?: string,
 	discoveryUserAgent?: string,
+	expectedWithheldModelIds?: readonly string[],
+	withheldModelIds?: readonly string[],
 ): boolean {
 	try {
 		const expectedIds = expectedDynamicModelIds === undefined ? null : JSON.stringify(expectedDynamicModelIds);
 		const provenance = expectedDynamicModelProvenance ?? null;
 		const expectedUserAgent = expectedDiscoveryUserAgent ?? null;
+		const expectedWithheld = expectedWithheldModelIds === undefined ? null : JSON.stringify(expectedWithheldModelIds);
 		const nextIds = dynamicModelIds === undefined ? null : JSON.stringify(dynamicModelIds);
 		const nextProvenance = dynamicModelProvenance ?? null;
+		const nextWithheld = withheldModelIds === undefined ? null : JSON.stringify(withheldModelIds);
 		const expectedModelsJson = JSON.stringify(expectedModels);
 		const result = getDb(dbPath).run(
 			`UPDATE model_cache
 			 SET updated_at = ?, authoritative = ?, static_fingerprint = ?, dynamic_model_ids = ?,
-			     dynamic_model_provenance = ?, discovery_user_agent = ?, models = ?
+			     dynamic_model_provenance = ?, discovery_user_agent = ?, withheld_model_ids = ?, models = ?
 			 WHERE provider_id = ? AND updated_at = ?
 			   AND dynamic_model_ids IS ? AND dynamic_model_provenance IS ?
-			   AND discovery_user_agent IS ? AND models = ?`,
+			   AND discovery_user_agent IS ? AND withheld_model_ids IS ? AND models = ?`,
 			[
 				updatedAt,
 				authoritative ? 1 : 0,
@@ -269,12 +293,14 @@ export function updateModelCacheIfUnchanged<TApi extends Api>(
 				nextIds,
 				nextProvenance,
 				discoveryUserAgent ?? null,
+				nextWithheld,
 				JSON.stringify(models),
 				providerId,
 				expectedUpdatedAt,
 				expectedIds,
 				provenance,
 				expectedUserAgent,
+				expectedWithheld,
 				expectedModelsJson,
 			],
 		);

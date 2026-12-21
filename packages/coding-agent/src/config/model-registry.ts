@@ -5970,6 +5970,12 @@ export class ModelRegistry {
 				const effective = this.#effectiveDiscoveryProviderConfig(providerConfig);
 				const authoritativeRefresh =
 					result.fetched && state !== undefined && state.error === undefined && !state.stale;
+				const authoritativeCacheReuse =
+					!result.fetched &&
+					state !== undefined &&
+					(state.status === "ok" || state.status === "empty") &&
+					state.error === undefined &&
+					!state.stale;
 				// The shared /models parser filters rows by advertised endpoint
 				// capability. An authoritative refresh that publishes no chat rows at
 				// all must retire previously discovered dynamic IDs for every provider
@@ -5978,6 +5984,12 @@ export class ModelRegistry {
 					(effective.discovery.type === "openai-models-list" && state?.status === "empty") ||
 					(authoritativeRefresh && usesModelsListDiscovery(effective) && state?.status === "empty");
 				if (authoritativeRefresh && effective.discovery.catalogFormat !== "kunavo") {
+					withheldIds = result.withheldDiscoveredModelIds ?? [];
+				} else if (
+					authoritativeCacheReuse &&
+					!usesImpactRelayCatalog(effective) &&
+					!usesStrictCatalogFormat(effective)
+				) {
 					withheldIds = result.withheldDiscoveredModelIds ?? [];
 				}
 				retireAllDiscovered =
@@ -6365,7 +6377,6 @@ export class ModelRegistry {
 				? "online"
 				: strategy;
 		let discoveryFailureEvidence: unknown;
-		let withheldModelIds: string[] = [];
 
 		const mergeInput = await this.#discoveryManager.discover(effectiveProviderConfig, refreshStrategy, {
 			cacheDbPath: this.#cacheDbPath,
@@ -6383,8 +6394,10 @@ export class ModelRegistry {
 			fetchModels: async (provider, apiKey) => {
 				try {
 					const discovery = await this.#discoverModelsByProviderType(provider, apiKey);
-					withheldModelIds = discovery.withheldModelIds;
-					return this.#sanitizeDiscoverableModelsForCache(provider, discovery.models);
+					return {
+						models: this.#sanitizeDiscoverableModelsForCache(provider, discovery.models),
+						withheldModelIds: discovery.withheldModelIds,
+					};
 				} catch (error) {
 					// ONE credential-safe discovery error boundary: transport
 					// layers may echo request details (including the bearer)
@@ -6440,7 +6453,7 @@ export class ModelRegistry {
 			configurationGeneration: preflightAuthConfigurationGeneration,
 			endpoint,
 			fetched: mergeInput.fetched ?? false,
-			withheldDiscoveredModelIds: withheldModelIds,
+			withheldDiscoveredModelIds: mergeInput.withheldModelIds,
 			models: this.#applyProviderModelOverrides(
 				effectiveProviderConfig.provider,
 				this.#normalizeDiscoverableModels(

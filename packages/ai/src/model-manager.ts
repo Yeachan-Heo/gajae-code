@@ -39,6 +39,20 @@ export interface ModelsDevFallback<TApi extends Api = Api, TPayload = unknown> {
 }
 
 /**
+ * Dynamic discovery result that carries explicit withdrawal evidence alongside
+ * the admitted models from the same response.
+ */
+export interface DynamicModelFetchResult<TApi extends Api = Api> {
+	models: readonly Model<TApi>[];
+	withheldModelIds?: readonly string[];
+}
+
+interface FetchedDynamicModels<TApi extends Api> {
+	models: Model<TApi>[];
+	withheldModelIds?: readonly string[];
+}
+
+/**
  * Configuration for provider model resolution.
  */
 export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload = unknown> {
@@ -52,6 +66,8 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	cacheTtlMs?: number;
 	/** Optional dynamic endpoint fetcher. */
 	fetchDynamicModels?: () => Promise<readonly Model<TApi>[] | null>;
+	/** Optional dynamic endpoint fetcher that also reports explicitly withheld IDs from the same response. */
+	fetchDynamicModelsWithWithdrawals?: () => Promise<DynamicModelFetchResult<TApi> | null>;
 	/** Optional models.dev fallback hook. */
 	modelsDev?: ModelsDevFallback<TApi, TModelsDevPayload>;
 	/** Clock override for deterministic tests. */
@@ -86,6 +102,12 @@ export interface ModelResolutionResult<TApi extends Api = Api> {
 	 * deliberately distinct from `models`, which merges static and cached data.
 	 */
 	dynamicModelIds?: readonly string[];
+	/**
+	 * IDs explicitly withdrawn by the authoritative discovery response or cache
+	 * row. `undefined` means the resolution had no trusted withdrawal evidence;
+	 * `[]` means the evidence explicitly reported no withdrawals.
+	 */
+	withheldModelIds?: readonly string[];
 }
 
 /**
@@ -157,7 +179,8 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	);
 	if (
 		strategy !== "online-if-uncached" ||
-		typeof options.fetchDynamicModels !== "function" ||
+		(typeof options.fetchDynamicModels !== "function" &&
+			typeof options.fetchDynamicModelsWithWithdrawals !== "function") ||
 		provenance === undefined ||
 		(legacyCache !== null && legacyCache.dynamicModelIds !== undefined)
 	) {
@@ -195,7 +218,8 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 	);
 	const cache = readModelCache<TApi>(options.providerId, ttlMs, now, dbPath, options.discoveryUserAgent);
 	const dynamicFetcher = options.fetchDynamicModels;
-	const hasDynamicFetcher = typeof dynamicFetcher === "function";
+	const dynamicWithdrawalsFetcher = options.fetchDynamicModelsWithWithdrawals;
+	const hasDynamicFetcher = typeof dynamicFetcher === "function" || typeof dynamicWithdrawalsFetcher === "function";
 	const cacheDynamicModelIdsCurrent =
 		cache?.dynamicModelIds !== undefined &&
 		cache.dynamicModelProvenance !== undefined &&
@@ -219,6 +243,10 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			(!cacheNeedsInitialDynamicRefresh && requiresBoundDynamicCache
 				? cacheDynamicModelIdsCurrent
 				: cache?.dynamicModelIds === undefined || cacheDynamicModelIdsCurrent));
+	const cacheWithheldModelIds =
+		cache !== null && cache.fresh && hasAuthoritativeCache && cacheDynamicModelIdsCurrent
+			? cache.withheldModelIds
+			: undefined;
 	const cacheAgeMs = cache ? now() - cache.updatedAt : Number.POSITIVE_INFINITY;
 	const shouldFetchFromNetwork =
 		// A bound row whose dynamic IDs are defined but stale belongs to a
@@ -257,6 +285,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 				fetched: false,
 				dynamicModelIds:
 					strategy === "online-if-uncached" && cacheDynamicModelIdsCurrent ? cache.dynamicModelIds : undefined,
+				withheldModelIds: cacheWithheldModelIds,
 			};
 		}
 		const repairedModels = mergeDynamicModels(staticModels, cachedModels);
@@ -271,6 +300,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 				cache.dynamicModelIds,
 				cache.dynamicModelProvenance,
 				options.discoveryUserAgent,
+				cache.withheldModelIds,
 			);
 		}
 		return {
@@ -281,16 +311,26 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			fetched: false,
 			dynamicModelIds:
 				strategy === "online-if-uncached" && cacheDynamicModelIdsCurrent ? cache.dynamicModelIds : undefined,
+			withheldModelIds: cacheWithheldModelIds,
 		};
 	}
 
-	const [fetchedModelsDevModels, fetchedDynamicModels] = shouldFetchFromNetwork
-		? await Promise.all([fetchModelsDev(options), dynamicFetcher ? fetchDynamicModels(dynamicFetcher) : null])
-		: [null, null];
+	const fetchedDynamicModelsPromise: Promise<FetchedDynamicModels<TApi> | null> | null = shouldFetchFromNetwork
+		? dynamicWithdrawalsFetcher
+			? fetchDynamicModelsWithWithdrawals(dynamicWithdrawalsFetcher)
+			: dynamicFetcher
+				? fetchDynamicModels(dynamicFetcher)
+				: null
+		: null;
+	const [fetchedModelsDevModels, fetchedDynamicModels]: [Model<TApi>[] | null, FetchedDynamicModels<TApi> | null] =
+		shouldFetchFromNetwork
+			? await Promise.all([fetchModelsDev(options), fetchedDynamicModelsPromise ?? Promise.resolve(null)] as const)
+			: [null, null];
 	const modelsDevModels = normalizeModelList<TApi>(fetchedModelsDevModels ?? []);
 	const shouldUseFreshCacheAsAuthoritative =
 		strategy === "online-if-uncached" && (cache?.fresh ?? false) && hasAuthoritativeCache;
 	const dynamicFetchSucceeded = fetchedDynamicModels !== null;
+	const fetchedWithheldModelIds = fetchedDynamicModels?.withheldModelIds;
 	// Stale-while-error fallback: cached dynamic rows may only serve when their
 	// provenance still matches the current request context. A fetch forced by a
 	// provenance mismatch means the cache belongs to a different discovery
@@ -302,7 +342,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 	const cacheModelsServeCurrentContext = !cacheProvenanceMismatch || strategy === "offline";
 	let cacheModels =
 		dynamicFetchSucceeded || !cacheModelsServeCurrentContext ? [] : normalizeModelList<TApi>(cache?.models ?? []);
-	const dynamicModels = fetchedDynamicModels ?? [];
+	const dynamicModels = fetchedDynamicModels?.models ?? [];
 	const mergedWithCache = mergeDynamicModels(mergeModelSources(staticModels, modelsDevModels), cacheModels);
 	const models = applyFinalCodexGpt56ContextCap(mergeDynamicModels(mergedWithCache, dynamicModels));
 	const dynamicAuthoritative =
@@ -325,6 +365,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 					dynamicModels.map(model => model.id),
 					options.cacheDynamicModelProvenance,
 					options.discoveryUserAgent,
+					fetchedWithheldModelIds,
 				);
 			}
 		} else {
@@ -363,6 +404,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 					JSON.stringify(cache.dynamicModelIds) !== JSON.stringify(latestCache.dynamicModelIds) ||
 					cache.dynamicModelProvenance !== latestCache.dynamicModelProvenance ||
 					(cache.discoveryUserAgent ?? undefined) !== (latestCache.discoveryUserAgent ?? undefined) ||
+					JSON.stringify(cache.withheldModelIds) !== JSON.stringify(latestCache.withheldModelIds) ||
 					JSON.stringify(cache.models) !== JSON.stringify(latestCache.models));
 			const fallbackCacheModels =
 				(latestCacheMatchesCurrentContext || latestCacheServesLegacyRow) && latestCache !== null
@@ -397,6 +439,8 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						options.cacheDynamicModelProvenance === undefined ? undefined : [],
 						options.cacheDynamicModelProvenance,
 						options.discoveryUserAgent,
+						latestCache.withheldModelIds,
+						latestCache.withheldModelIds,
 					);
 					if (!updated) cacheModels = [];
 				} else if (latestCache == null) {
@@ -436,6 +480,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						options.cacheDynamicModelProvenance === undefined ? undefined : [],
 						options.cacheDynamicModelProvenance,
 						options.discoveryUserAgent,
+						latestCache.withheldModelIds,
 					);
 					if (!updated) cacheModels = [];
 				}
@@ -461,6 +506,11 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 					? cache?.dynamicModelIds
 					: undefined
 				: undefined,
+		withheldModelIds: dynamicFetchSucceeded
+			? fetchedWithheldModelIds
+			: shouldUseFreshCacheAsAuthoritative
+				? cacheWithheldModelIds
+				: undefined,
 	};
 }
 
@@ -481,13 +531,30 @@ async function fetchModelsDev<TApi extends Api, TModelsDevPayload>(
 
 async function fetchDynamicModels<TApi extends Api>(
 	fetcher: () => Promise<readonly Model<TApi>[] | null>,
-): Promise<Model<TApi>[] | null> {
+): Promise<FetchedDynamicModels<TApi> | null> {
 	try {
 		const models = await fetcher();
 		if (models === null) {
 			return null;
 		}
-		return normalizeModelList<TApi>(models);
+		return { models: normalizeModelList<TApi>(models) };
+	} catch {
+		return null;
+	}
+}
+
+async function fetchDynamicModelsWithWithdrawals<TApi extends Api>(
+	fetcher: () => Promise<DynamicModelFetchResult<TApi> | null>,
+): Promise<FetchedDynamicModels<TApi> | null> {
+	try {
+		const result = await fetcher();
+		if (result === null) {
+			return null;
+		}
+		return {
+			models: normalizeModelList<TApi>(result.models),
+			withheldModelIds: result.withheldModelIds,
+		};
 	} catch {
 		return null;
 	}

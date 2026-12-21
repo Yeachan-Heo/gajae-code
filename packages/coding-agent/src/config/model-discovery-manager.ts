@@ -3,6 +3,7 @@ import {
 	applyFinalCodexGpt56ContextCap,
 	type CacheEntry,
 	createModelManager,
+	type DynamicModelFetchResult,
 	type Model,
 	type ModelRefreshStrategy,
 	readModelCache,
@@ -40,6 +41,8 @@ export interface DiscoveryMergeInput {
 	warning?: string;
 	authGeneration?: string;
 	fetched?: boolean;
+	/** Explicit withdrawal evidence from the same discovery response or cache snapshot. */
+	withheldModelIds?: readonly string[];
 }
 
 export interface ProviderDiscoveryCallbacks<TProvider extends DiscoveryProvider> {
@@ -47,7 +50,10 @@ export interface ProviderDiscoveryCallbacks<TProvider extends DiscoveryProvider>
 	requiresAuth: (provider: TProvider) => boolean;
 	peekApiKey: (provider: TProvider) => Promise<string | undefined>;
 	isAuthenticated: (apiKey: string | undefined) => boolean;
-	fetchModels: (provider: TProvider, apiKey: string | undefined) => Promise<Model<Api>[]>;
+	fetchModels: (
+		provider: TProvider,
+		apiKey: string | undefined,
+	) => Promise<Model<Api>[] | DynamicModelFetchResult<Api>>;
 	getEvidenceGeneration?: (provider: TProvider) => string;
 	canPublishCache?: (provider: TProvider) => boolean;
 	/**
@@ -190,14 +196,22 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 		const eligibleCache = cacheEligible ? cached : null;
 		const cachedModels = applyFinalCodexGpt56ContextCap(eligibleCache?.models ?? []);
 		const unauthenticated = (models: readonly Model<Api>[]): DiscoveryMergeInput =>
-			this.#complete(token, models, {
-				provider: provider.provider,
-				status: "unauthenticated",
-				optional: provider.optional ?? false,
-				stale: eligibleCache !== null,
-				fetchedAt: eligibleCache?.updatedAt,
-				models: models.map(model => model.id),
-			});
+			this.#complete(
+				token,
+				models,
+				{
+					provider: provider.provider,
+					status: "unauthenticated",
+					optional: provider.optional ?? false,
+					stale: eligibleCache !== null,
+					fetchedAt: eligibleCache?.updatedAt,
+					models: models.map(model => model.id),
+				},
+				undefined,
+				undefined,
+				undefined,
+				eligibleCache?.withheldModelIds,
+			);
 
 		let authGeneration = callbacks.getEvidenceGeneration?.(provider);
 		let apiKey: string | undefined;
@@ -229,9 +243,10 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 				(callbacks.getEvidenceGeneration === undefined ||
 					callbacks.getEvidenceGeneration(provider) === authGeneration) &&
 				(callbacks.canPublishCache?.(provider) ?? true),
-			fetchDynamicModels: async () => {
+			fetchDynamicModelsWithWithdrawals: async () => {
 				try {
-					return await callbacks.fetchModels(provider, apiKey);
+					const fetched = await callbacks.fetchModels(provider, apiKey);
+					return Array.isArray(fetched) ? { models: fetched } : (fetched as DynamicModelFetchResult<Api>);
 				} catch (cause) {
 					error = cause instanceof Error ? cause.message : String(cause);
 					return null;
@@ -249,6 +264,8 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 						cacheFresh: eligibleCache?.fresh ?? false,
 						cacheAuthoritative: eligibleCache?.authoritative ?? false,
 						dynamicModelIds: eligibleCache?.dynamicModelIds,
+						withheldModelIds:
+							eligibleCache?.fresh && eligibleCache.authoritative ? eligibleCache.withheldModelIds : undefined,
 					}
 				: await manager.refresh(strategy);
 		if (
@@ -292,7 +309,15 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 			models: result.models.map(model => model.id),
 			error,
 		};
-		return this.#complete(token, result.models, state, error, authGeneration, result.fetched);
+		return this.#complete(
+			token,
+			result.models,
+			state,
+			error,
+			authGeneration,
+			result.fetched,
+			result.withheldModelIds,
+		);
 	}
 
 	#complete(
@@ -302,6 +327,7 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 		error?: string,
 		authGeneration?: string,
 		fetched?: boolean,
+		withheldModelIds?: readonly string[],
 	): DiscoveryMergeInput {
 		const current = this.isCurrent(token);
 		if (current) this.#states.set(token.provider, this.#snapshot(state));
@@ -319,6 +345,7 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 			warning,
 			authGeneration,
 			fetched,
+			...(withheldModelIds !== undefined ? { withheldModelIds } : {}),
 		});
 	}
 
