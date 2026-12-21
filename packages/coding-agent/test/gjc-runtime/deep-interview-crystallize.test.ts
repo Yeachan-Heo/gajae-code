@@ -2959,6 +2959,7 @@ describe("deep-interview crystallize contract", () => {
 				selectedOptions: ["Approve execution via ultragoal"],
 				transcriptPath: sessionFile,
 				transcriptSha256: createHash("sha256").update(approvalTranscript).digest("hex"),
+				answerProvenance: "interactive-ui",
 				presentation: await captureExecutionApprovalPresentation(root, sessionId, "deep-interview"),
 			});
 			const parentId = (JSON.parse(approvalTranscript.toString("utf8").trim().split("\n").at(-1)!) as { id: string })

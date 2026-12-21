@@ -236,6 +236,89 @@ test("thinking.set uses the control setter and reports the applied session level
 	}
 });
 
+test("SDK responder negotiation enables headless asks and releases the emitter channel", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "sdk-gate-answer-channel-"));
+	const transport = memoryTransport();
+	const emitter = new BrokerWorkflowGateEmitter(transport.sessionId, new FileGateStore(path.join(cwd, "gates.json")));
+	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+	const api = {
+		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+			handlers.set(event, handler);
+		},
+		sendUserMessage: async () => {},
+	} as unknown as ExtensionAPI;
+	let negotiate: ((connectionId: string, capabilities: readonly string[]) => void) | undefined;
+	let disconnect: ((connectionId: string) => void) | undefined;
+	createSdkSessionRuntimeExtension(api, {
+		agentDir: cwd,
+		ensureBrokerImpl: async () => testBrokerDiscovery,
+		createTransport: async () => ({
+			...transport,
+			onNegotiatedCapabilities(handler) {
+				negotiate = handler;
+				return () => {
+					negotiate = undefined;
+				};
+			},
+			onConnectionClose(handler) {
+				disconnect = handler;
+				return () => {
+					disconnect = undefined;
+				};
+			},
+		}),
+	});
+	const ctx: ExtensionContext = { ...extensionContext(transport.sessionId, cwd), workflowGate: emitter };
+	const tool = new AskTool({
+		cwd,
+		hasUI: false,
+		getSessionId: () => transport.sessionId,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		getWorkflowGateEmitter: () => emitter,
+		settings: Settings.isolated(),
+	});
+	const controller = new AbortController();
+	try {
+		await handlers.get("session_start")!({}, ctx);
+		if (!negotiate || !disconnect) throw new Error("Missing transport lifecycle callbacks");
+		negotiate("observer", [SESSION_HOST_OBSERVER_CAPABILITY]);
+		negotiate("poller", []);
+		expect(tool.description).toContain("No interactive or remote answer channel is available");
+		negotiate("responder", ["gate_responder_v1"]);
+		expect(tool.description).toContain("An interactive or remote answer channel is available");
+		const gateEmitted = Promise.withResolvers<string>();
+		const dispose = emitter.onGateEmitted(gate => gateEmitted.resolve(gate.gate_id));
+		const execution = tool
+			.execute(
+				"sdk-headless-gate",
+				{ questions: [{ id: "confirm", question: "Proceed?", options: [{ label: "Yes" }] }] },
+				controller.signal,
+			)
+			.then(
+				() => "answered",
+				() => "aborted",
+			);
+		const gateId = await gateEmitted.promise;
+		expect(emitter.listPendingGates().map(gate => gate.gate_id)).toContain(gateId);
+		controller.abort();
+		expect(await execution).toBe("aborted");
+		dispose();
+		negotiate("responder-2", ["gate_responder_v1"]);
+		disconnect("responder");
+		expect(emitter.hasRemoteGateAnswerChannel()).toBe(true);
+		disconnect("responder-2");
+		expect(tool.description).toContain("No interactive or remote answer channel is available");
+		negotiate("responder-2", ["gate_responder_v1"]);
+		expect(emitter.hasRemoteGateAnswerChannel()).toBe(true);
+	} finally {
+		controller.abort();
+		await handlers.get("session_shutdown")?.({}, ctx);
+		await rm(cwd, { recursive: true, force: true });
+	}
+	expect(emitter.hasRemoteGateAnswerChannel()).toBe(false);
+});
+
 test.each(["settled", "deadline"] as const)("canonical gate drain warns only when %s wins", async winner => {
 	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-canonical-gate-drain-"));
 	const transport = memoryTransport();
@@ -294,7 +377,7 @@ test.each(["settled", "deadline"] as const)("canonical gate drain warns only whe
 	try {
 		await handlers.get("session_start")!({}, ctx);
 		emitter.onGateEmitted!(gate => gateEmitted.resolve(gate.gate_id));
-		continuation = emitter.emitGate({ stage: "ralplan", kind: "approval", schema: { type: "string" } });
+		continuation = emitter.emitGate({ stage: "deep-interview", kind: "question", schema: { type: "string" } });
 		void continuation.catch(() => {});
 		const gateId = await gateEmitted.promise;
 		expect(gateId).not.toBe("");
@@ -416,8 +499,8 @@ test.each([
 		await handlers.get("session_start")!({}, ctx);
 		emitter.onGateEmitted!(gate => gateEmitted.resolve(gate.gate_id));
 		const continuation = emitter.emitGate({
-			stage: "ralplan",
-			kind: "approval",
+			stage: "deep-interview",
+			kind: "question",
 			schema: { type: "string", enum: ["approve"] },
 		});
 		void continuation.catch(() => {});
@@ -2116,10 +2199,12 @@ describe("SessionSdkSessionRuntime", () => {
 			connectionCapabilities: connectionId =>
 				connectionId === "observer"
 					? new Set([TURN_STREAM_CAPABILITY, SESSION_HOST_OBSERVER_CAPABILITY])
-					: new Set(),
+					: undefined,
 		});
 		await runtime.start();
 		transport.feed("observer", { type: "event_replay", id: "replay", sinceSeq: 0 });
+		transport.feed("unregistered", { type: "event_replay", id: "unregistered", sinceSeq: 0 });
+		expect(runtime.hasRemoteGateAnswerChannel()).toBe(false);
 		runtime.sendFrameToCapabilities([TURN_STREAM_CAPABILITY, SESSION_HOST_OBSERVER_CAPABILITY], {
 			type: "event",
 			kind: "message_update",
@@ -2127,6 +2212,49 @@ describe("SessionSdkSessionRuntime", () => {
 		});
 		expect(transport.sent).toContainEqual({ type: "event", kind: "message_update", payload: {} });
 		await runtime.stop();
+	});
+	test("excludes passive SDK observers from live workflow-gate answer channels", async () => {
+		const transport = memoryTransport();
+		let closeConnection: ((connectionId: string) => void) | undefined;
+		let negotiateCapabilities: ((connectionId: string, capabilities: readonly string[]) => void) | undefined;
+		const hookedTransport: SessionSdkTransport = {
+			...transport,
+			onConnectionClose(handler) {
+				closeConnection = handler;
+				return () => {
+					if (closeConnection === handler) closeConnection = undefined;
+				};
+			},
+			onNegotiatedCapabilities(handler) {
+				negotiateCapabilities = handler;
+				return () => {
+					if (negotiateCapabilities === handler) negotiateCapabilities = undefined;
+				};
+			},
+		};
+		const runtime = new SessionSdkSessionRuntime({ transport: hookedTransport });
+		const availability: boolean[] = [];
+		const disposeListener = runtime.onConnectionStateChanged(() =>
+			availability.push(runtime.hasRemoteGateAnswerChannel()),
+		);
+		await runtime.start();
+		try {
+			if (!closeConnection || !negotiateCapabilities)
+				throw new Error("transport connection callbacks were not registered");
+			expect(runtime.hasRemoteGateAnswerChannel()).toBe(false);
+			negotiateCapabilities("passive-observer", [SESSION_HOST_OBSERVER_CAPABILITY]);
+			expect(runtime.hasRemoteGateAnswerChannel()).toBe(false);
+			negotiateCapabilities("polling-client", []);
+			expect(runtime.hasRemoteGateAnswerChannel()).toBe(false); // empty capabilities = passive client
+			negotiateCapabilities("gate-responder", ["gate_responder_v1"]);
+			expect(runtime.hasRemoteGateAnswerChannel()).toBe(true);
+			closeConnection("gate-responder");
+			expect(runtime.hasRemoteGateAnswerChannel()).toBe(false);
+			expect(availability).toEqual([false, false, false, true, false]);
+		} finally {
+			disposeListener();
+			await runtime.stop();
+		}
 	});
 	test("applies authoritative replay capabilities before live delivery when the native callback lags", async () => {
 		const replayResponse = Promise.withResolvers<SdkFrame>();
@@ -16009,4 +16137,70 @@ describe("gateway prompt lifecycle attribution across host-initiated runs", () =
 			await rm(cwd, { recursive: true, force: true });
 		}
 	});
+});
+
+test("execution-approval gates reject both workflow.plan_approve and unverified gate_answer", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-execution-gate-alias-"));
+	const pending = new Map<string, ReturnType<typeof Promise.withResolvers<Record<string, unknown>>>>();
+	const transport = memoryTransport(frame => {
+		if (frame.type === "control_response" && typeof frame.id === "string") {
+			pending.get(frame.id)?.resolve(frame);
+			pending.delete(frame.id);
+		}
+	});
+	const emitter = new BrokerWorkflowGateEmitter(transport.sessionId, new FileGateStore(path.join(cwd, "gates.json")));
+	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+	const api = {
+		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+			handlers.set(event, handler);
+		},
+		sendUserMessage: async () => {},
+	} as unknown as ExtensionAPI;
+	const ctx: ExtensionContext = { ...extensionContext(transport.sessionId, cwd), workflowGate: emitter };
+	const gateEmitted = Promise.withResolvers<string>();
+	const continuation = emitter.emitGate({
+		stage: "ralplan",
+		kind: "approval",
+		schema: { type: "string", enum: ["approve"] },
+	});
+	void continuation.catch(() => {});
+	try {
+		createSdkSessionRuntimeExtension(api, {
+			agentDir: cwd,
+			createTransport: async () => transport,
+			ensureBrokerImpl: async () => testBrokerDiscovery,
+		});
+		await handlers.get("session_start")!({}, ctx);
+		emitter.onGateEmitted!(gate => gateEmitted.resolve(gate.gate_id));
+		const gateId = await gateEmitted.promise;
+		const ask = async (id: string, operation: "workflow.gate_answer" | "workflow.plan_approve", input: unknown) => {
+			const response = Promise.withResolvers<Record<string, unknown>>();
+			pending.set(id, response);
+			transport.feed("client", {
+				type: "control_request",
+				id,
+				operation,
+				input,
+			} as SdkFrame);
+			return await response.promise;
+		};
+		expect(
+			await ask("plan-approve", "workflow.plan_approve", {
+				id: gateId,
+				choice: "approve",
+				expectedSessionId: transport.sessionId,
+			}),
+		).toMatchObject({ ok: false, error: { code: "operation_prohibited" } });
+		expect(
+			await ask("gate-answer", "workflow.gate_answer", {
+				id: gateId,
+				response: "approve",
+				expectedSessionId: transport.sessionId,
+			}),
+		).toMatchObject({ ok: false, error: { code: "operation_prohibited" } });
+	} finally {
+		emitter.fence();
+		await handlers.get("session_shutdown")?.({}, ctx);
+		await rm(cwd, { recursive: true, force: true });
+	}
 });
