@@ -1,4 +1,5 @@
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
+import * as nodeCrypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as os from "node:os";
 
@@ -31,6 +32,7 @@ interface DarwinAclOps {
 	setFd(fd: number, acl: number | bigint): number;
 	init(count: number): number | bigint | null;
 	getEntry(acl: number | bigint, entryId: number, entry: BigUint64Array): number;
+	toText(acl: number | bigint): string | null;
 	free(acl: number | bigint): number;
 	errno(): number;
 }
@@ -79,6 +81,7 @@ export interface WindowsAclOps {
 
 export interface WindowsFileOps {
 	getFileAttributesW(path: string): number;
+	setFileAttributesW(path: string, attributes: number): number;
 	lastError(): number;
 }
 
@@ -155,7 +158,20 @@ const FILE_SHARE_DELETE = 0x00000004;
 const OPEN_EXISTING = 3;
 const CREATE_ALWAYS = 2;
 const FILE_ATTRIBUTE_NORMAL = 0x00000080;
+const FILE_ATTRIBUTE_TEMPORARY = 0x00000100;
+const FILE_ATTRIBUTE_OFFLINE = 0x00001000;
+const FILE_ATTRIBUTE_NOT_CONTENT_INDEXED = 0x00002000;
+const FILE_ATTRIBUTE_ARCHIVE = 0x00000020;
+const FILE_ATTRIBUTE_HIDDEN = 0x00000002;
+const FILE_ATTRIBUTE_SYSTEM = 0x00000004;
 const FILE_ATTRIBUTE_ENCRYPTED = 0x00004000;
+const WINDOWS_PRESERVED_FILE_ATTRIBUTES =
+	FILE_ATTRIBUTE_ARCHIVE |
+	FILE_ATTRIBUTE_HIDDEN |
+	FILE_ATTRIBUTE_SYSTEM |
+	FILE_ATTRIBUTE_TEMPORARY |
+	FILE_ATTRIBUTE_OFFLINE |
+	FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
 const INVALID_FILE_ATTRIBUTES = 0xffffffff;
 
 function darwinAclOps(): DarwinAclOps {
@@ -165,6 +181,7 @@ function darwinAclOps(): DarwinAclOps {
 		acl_set_fd: { args: [FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
 		acl_init: { args: [FFIType.i32], returns: FFIType.ptr },
 		acl_get_entry: { args: [FFIType.ptr, FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
+		acl_to_text: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.cstring },
 		acl_free: { args: [FFIType.ptr], returns: FFIType.i32 },
 		__error: { args: [], returns: FFIType.ptr },
 	});
@@ -173,6 +190,7 @@ function darwinAclOps(): DarwinAclOps {
 		acl_set_fd: (fd: number, acl: number | bigint) => number;
 		acl_init: (count: number) => number | bigint | null;
 		acl_get_entry: (acl: number | bigint, entryId: number, entry: ReturnType<typeof ptr>) => number;
+		acl_to_text: (acl: number | bigint, length: ReturnType<typeof ptr> | null) => string | null;
 		acl_free: (acl: number | bigint) => number;
 		__error: () => ErrnoPointer;
 	};
@@ -182,6 +200,7 @@ function darwinAclOps(): DarwinAclOps {
 		setFd: (fd, acl) => symbols.acl_set_fd(fd, acl),
 		init: count => symbols.acl_init(count),
 		getEntry: (acl, entryId, entry) => symbols.acl_get_entry(acl, entryId, ptr(entry)),
+		toText: acl => symbols.acl_to_text(acl, null),
 		free: acl => symbols.acl_free(acl),
 		errno: () => read.i32(errnoPointer),
 	};
@@ -411,14 +430,17 @@ function windowsFileOps(): WindowsFileOps {
 	if (windowsFileOpsCache) return windowsFileOpsCache;
 	const kernel32 = dlopen("kernel32.dll", {
 		GetFileAttributesW: { args: [FFIType.ptr], returns: FFIType.u32 },
+		SetFileAttributesW: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
 		GetLastError: { args: [], returns: FFIType.u32 },
 	});
 	const symbols = kernel32.symbols as unknown as {
 		GetFileAttributesW: (path: ReturnType<typeof ptr>) => number;
+		SetFileAttributesW: (path: ReturnType<typeof ptr>, attributes: number) => number;
 		GetLastError: () => number;
 	};
 	windowsFileOpsCache = {
 		getFileAttributesW: path => symbols.GetFileAttributesW(ptr(widePath(path))),
+		setFileAttributesW: (path, attributes) => symbols.SetFileAttributesW(ptr(widePath(path)), attributes),
 		lastError: () => symbols.GetLastError(),
 	};
 	return windowsFileOpsCache;
@@ -739,6 +761,31 @@ export function preflightWindowsEncryption(source: string): void {
 }
 
 /**
+ * Preserve applicable basic FILE_ATTRIBUTE_* flags (including HIDDEN and SYSTEM)
+ * onto the staged successor and verify they were applied before publication.
+ * EFS encryption is refused separately by preflightWindowsEncryption.
+ */
+export function copyWindowsFileAttributes(source: string, target: string): void {
+	const ops = windowsFileOps();
+	const sourceAttributes = ops.getFileAttributesW(source) >>> 0;
+	if (sourceAttributes === INVALID_FILE_ATTRIBUTES) {
+		throw new Error(`failed to read destination file attributes: Windows error ${ops.lastError()}`);
+	}
+	const preserved = sourceAttributes & WINDOWS_PRESERVED_FILE_ATTRIBUTES;
+	if (preserved === 0) return;
+	if (ops.setFileAttributesW(target, preserved) === 0) {
+		throw new Error(`failed to preserve destination file attributes: Windows error ${ops.lastError()}`);
+	}
+	const targetAttributes = ops.getFileAttributesW(target) >>> 0;
+	if (targetAttributes === INVALID_FILE_ATTRIBUTES) {
+		throw new Error(`failed to verify destination file attributes: Windows error ${ops.lastError()}`);
+	}
+	if ((targetAttributes & preserved) !== preserved) {
+		throw new Error("failed to verify destination file attributes: attribute mismatch");
+	}
+}
+
+/**
  * Preserve the destination's security descriptor (owner, group, DACL, and SACL
  * when the token can read it, including protected states) onto the staged
  * replacement. Fails closed before publication when any component cannot be
@@ -1007,6 +1054,92 @@ function fdXattrAccessor(fd: number): XattrAccessor {
 	};
 }
 
+function readPosixXattrsForDigest(sourceAccessor: XattrAccessor): Array<{ name: string; value: Buffer }> {
+	let listSize = sourceAccessor.listXattr(null, 0);
+	let names: string[] = [];
+	if (listSize < 0) {
+		const err = sourceAccessor.errno();
+		if (!NO_XATTR_ERRNOS.has(err)) {
+			throw new Error(`failed to read destination extended attributes: errno ${err}`);
+		}
+	} else if (listSize > 0) {
+		const listBuffer = Buffer.alloc(listSize);
+		listSize = sourceAccessor.listXattr(listBuffer, listSize);
+		if (listSize < 0) {
+			const err = sourceAccessor.errno();
+			if (!NO_XATTR_ERRNOS.has(err)) {
+				throw new Error(`failed to read destination extended attributes: errno ${err}`);
+			}
+		} else {
+			names = listBuffer.subarray(0, listSize).toString("utf8").split("\0").filter(Boolean).sort();
+		}
+	}
+	const result: Array<{ name: string; value: Buffer }> = [];
+	for (const name of names) {
+		let valueSize = sourceAccessor.getXattr(name, null, 0);
+		if (valueSize < 0) {
+			const err = sourceAccessor.errno();
+			throw new Error(`failed to read destination extended attribute "${name}": errno ${err}`);
+		}
+		const value = Buffer.alloc(valueSize);
+		if (valueSize > 0) {
+			valueSize = sourceAccessor.getXattr(name, value, valueSize);
+			if (valueSize < 0) {
+				const err = sourceAccessor.errno();
+				throw new Error(`failed to read destination extended attribute "${name}": errno ${err}`);
+			}
+		}
+		result.push({ name, value: value.subarray(0, valueSize) });
+	}
+	return result;
+}
+
+/**
+ * Digest the POSIX metadata that staged replacement copies from the destination
+ * (ownership, mode, extended attributes/ACLs, and the Darwin ACL). Transaction
+ * markers record this publication state so recovery can detect later metadata
+ * edits on the successor instead of overwriting them with predecessor metadata.
+ */
+export function posixFileMetadataSha256(file: string): string {
+	if (process.platform !== "linux" && process.platform !== "darwin") {
+		throw new Error(`cannot snapshot POSIX metadata on ${process.platform}`);
+	}
+	const stat = fsSync.lstatSync(file, { bigint: true });
+	const hash = nodeCrypto.createHash("sha256");
+	hash.update(`uid:${stat.uid.toString()}\0gid:${stat.gid.toString()}\0mode:${(stat.mode & 0o7777n).toString(8)}\0`);
+	const ops = FsMetadataTestHooks.xattrOps ?? xattrOps();
+	const sourceAccessor = pathXattrAccessor(ops, file);
+	for (const { name, value } of readPosixXattrsForDigest(sourceAccessor)) {
+		hash.update(`xattr:${Buffer.byteLength(name)}:${name}:${value.length}:`);
+		hash.update(value);
+		hash.update("\0");
+	}
+	if (process.platform === "darwin") {
+		const aclOps = darwinAclOps();
+		const fd = fsSync.openSync(file, fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW);
+		try {
+			const acl = aclOps.getFd(fd);
+			if (acl) {
+				try {
+					const text = aclOps.toText(acl) ?? "";
+					hash.update(`acl:${Buffer.byteLength(text)}:${text}\0`);
+				} finally {
+					aclOps.free(acl);
+				}
+			} else {
+				const err = aclOps.errno();
+				if (err !== ACL_ERRNO_NO_ACL && err !== ACL_ERRNO_UNSUPPORTED) {
+					throw new Error(`failed to read destination ACL: errno ${err}`);
+				}
+				hash.update("acl:none\0");
+			}
+		} finally {
+			fsSync.closeSync(fd);
+		}
+	}
+	return hash.digest("hex");
+}
+
 /**
  * Copy the destination's extended attributes (including POSIX ACLs) onto a
  * replacement inode before publication. Fails closed when security metadata
@@ -1018,6 +1151,7 @@ export function copyExtendedAttributes(source: string, target: string, targetFd?
 		preflightWindowsEncryption(source);
 		copyWindowsSecurityDescriptor(source, target);
 		copyWindowsNamedDataStreams(source, target);
+		copyWindowsFileAttributes(source, target);
 		return;
 	}
 	const ops = FsMetadataTestHooks.xattrOps ?? xattrOps();

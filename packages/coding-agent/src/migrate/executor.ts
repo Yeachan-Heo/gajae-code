@@ -30,6 +30,7 @@ import {
 import {
 	applyRestrictiveWindowsStageAcl,
 	copyExtendedAttributes,
+	posixFileMetadataSha256,
 	preflightWindowsEncryption,
 	preflightWindowsSecurityDescriptor,
 } from "./fs-metadata";
@@ -184,6 +185,9 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 					sourceDev: sourceIdentity.dev.toString(),
 					sourceIno: sourceIdentity.ino.toString(),
 					sourceSha256: nodeCrypto.createHash("sha256").update(content, "utf8").digest("hex"),
+					...(process.platform === "linux" || process.platform === "darwin"
+						? { sourceMetadataSha256: posixFileMetadataSha256(tempFile) }
+						: {}),
 					stagedName: path.basename(tempFile),
 				};
 				let markerWritten = false;

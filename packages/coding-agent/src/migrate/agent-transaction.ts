@@ -17,7 +17,7 @@ import * as path from "node:path";
 import { directoryCaseSensitive, flushDirectoryEntryPath, renameNoReplacePathAsync } from "@gajae-code/natives";
 import { isFsError } from "@gajae-code/utils";
 import { withFileLock } from "../config/file-lock";
-import { copyExtendedAttributes } from "./fs-metadata";
+import { copyExtendedAttributes, posixFileMetadataSha256 } from "./fs-metadata";
 
 export interface AgentTransactionMarker {
 	version: 1;
@@ -28,6 +28,7 @@ export interface AgentTransactionMarker {
 	sourceDev: string;
 	sourceIno: string;
 	sourceSha256: string;
+	sourceMetadataSha256?: string;
 	stagedName: string;
 }
 
@@ -320,6 +321,8 @@ export async function readAgentTransactionMarker(markerPath: string): Promise<Ag
 			"retained agent transaction marker has a stagedName outside the agent staging namespace",
 		);
 	}
+	const sourceMetadataSha256 =
+		record.sourceMetadataSha256 === undefined ? undefined : requireSha256Field(record, "sourceMetadataSha256");
 	return {
 		version: 1,
 		destination,
@@ -329,6 +332,7 @@ export async function readAgentTransactionMarker(markerPath: string): Promise<Ag
 		sourceDev: requireDecimalField(record, "sourceDev"),
 		sourceIno: requireDecimalField(record, "sourceIno"),
 		sourceSha256: requireSha256Field(record, "sourceSha256"),
+		...(sourceMetadataSha256 === undefined ? {} : { sourceMetadataSha256 }),
 		stagedName,
 	};
 }
@@ -761,9 +765,24 @@ async function reconcileRetainedPredecessorMetadata(
 		throw new Error("refusing to reconcile a retained transaction file with unexpected contents");
 	}
 	if (process.platform !== "linux" && process.platform !== "darwin") return;
+	if (!marker.sourceMetadataSha256) {
+		throw new Error(
+			"retained agent transaction marker has no recorded publication metadata; preserving live destination metadata and retaining recovery residue",
+		);
+	}
 	const destinationStat = await fs.lstat(destination, { bigint: true });
 	if (!destinationStat.isFile() || destinationStat.isSymbolicLink()) {
 		throw new Error("agent destination is not a regular file");
+	}
+	// Only reconcile predecessor metadata when the published successor still has
+	// the metadata state recorded at publication. A later xattr/ACL/mode edit on
+	// the successor must never be overwritten by stale predecessor metadata; keep
+	// the marker and residue for explicit resolution instead.
+	const destinationMetadataSha256 = posixFileMetadataSha256(destination);
+	if (destinationMetadataSha256 !== marker.sourceMetadataSha256) {
+		throw new Error(
+			"agent destination metadata changed after transaction publication; preserving live metadata and retaining recovery residue",
+		);
 	}
 	if (destinationStat.uid !== stat.uid || destinationStat.gid !== stat.gid) {
 		await fs.chown(destination, Number(stat.uid), Number(stat.gid));

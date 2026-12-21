@@ -21,6 +21,7 @@ import {
 	copyWindowsNamedDataStreams,
 	copyWindowsSecurityDescriptor,
 	FsMetadataTestHooks,
+	posixFileMetadataSha256,
 	preflightWindowsEncryption,
 	preflightWindowsSecurityDescriptor,
 	type WindowsAclOps,
@@ -179,6 +180,11 @@ function testSha256(content: string): string {
 	return nodeCrypto.createHash("sha256").update(content, "utf8").digest("hex");
 }
 
+function testPublicationMetadataField(destination: string): { sourceMetadataSha256?: string } {
+	if (process.platform !== "linux" && process.platform !== "darwin") return {};
+	return { sourceMetadataSha256: posixFileMetadataSha256(destination) };
+}
+
 async function moveDestinationToRetainedPredecessor(destination: string): Promise<{
 	predecessorPath: string;
 	oldStat: { dev: bigint; ino: bigint };
@@ -202,6 +208,19 @@ async function writeRetainedTransactionMarker(
 	oldContent: string,
 	newContent: string,
 ): Promise<string> {
+	let metadataPath = destination;
+	if (process.platform === "linux" || process.platform === "darwin") {
+		const destinationExists = await fs.access(destination).then(
+			() => true,
+			() => false,
+		);
+		if (!destinationExists) {
+			metadataPath = path.join(
+				path.dirname(destination),
+				`.gjc-exact-replace-destination-${hexU64(oldStat.dev)}-${hexU64(oldStat.ino)}`,
+			);
+		}
+	}
 	return writeAgentTransactionMarker(destination, {
 		version: 1,
 		destination: path.basename(destination),
@@ -211,6 +230,7 @@ async function writeRetainedTransactionMarker(
 		sourceDev: "111",
 		sourceIno: "222",
 		sourceSha256: testSha256(newContent),
+		...testPublicationMetadataField(metadataPath),
 		stagedName: `.gjc-migrate-agent-stage-${TEST_STAGED_UUID}`,
 	});
 }
@@ -1270,6 +1290,70 @@ describe("legacy agent repair regressions", () => {
 		},
 	);
 
+	test.skipIf(process.platform !== "linux")(
+		"retry cleanup preserves successor xattrs changed after publication and retains unresolved residue",
+		async () => {
+			const oldContent = "---\nname: executor\ndescription: custom\n---\nUser customized protected prompt";
+			await writeDestAgentContent("claude-code-executor", oldContent);
+			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+			const oldStat = await fs.lstat(destination, { bigint: true });
+			const predecessorPath = path.join(
+				dest.agentsDir,
+				`.gjc-exact-replace-destination-${hexU64(oldStat.dev)}-${hexU64(oldStat.ino)}`,
+			);
+			await fs.rename(destination, predecessorPath);
+			const newContent = "---\nname: claude-code-executor\n---\nRepaired prompt";
+			await fs.writeFile(destination, newContent, "utf-8");
+			expect(setTestXattr(predecessorPath, "user.gjc-stale", Buffer.from("stale"))).toBe(true);
+			await writeRetainedTransactionMarker(destination, oldStat, oldContent, newContent);
+			expect(setTestXattr(destination, "user.gjc-later", Buffer.from("later"))).toBe(true);
+
+			await expect(cleanupRetainedAgentTransaction(destination)).rejects.toThrow(/metadata changed/);
+			expect(getTestXattr(destination, "user.gjc-later")).toEqual(Buffer.from("later"));
+			expect(getTestXattr(destination, "user.gjc-stale")).toBeNull();
+			expect(await fs.readFile(destination, "utf-8")).toBe(newContent);
+			expect(
+				await fs.access(predecessorPath).then(
+					() => true,
+					() => false,
+				),
+			).toBe(true);
+			expect(
+				await fs.access(agentTransactionMarkerPath(destination)).then(
+					() => true,
+					() => false,
+				),
+			).toBe(true);
+		},
+	);
+
+	test.skipIf(!POSIX_ACL_SUPPORTED)("retry cleanup preserves successor ACL changed after publication", async () => {
+		const oldContent = "---\nname: executor\ndescription: custom\n---\nUser customized protected prompt";
+		await writeDestAgentContent("claude-code-executor", oldContent);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const oldStat = await fs.lstat(destination, { bigint: true });
+		const predecessorPath = path.join(
+			dest.agentsDir,
+			`.gjc-exact-replace-destination-${hexU64(oldStat.dev)}-${hexU64(oldStat.ino)}`,
+		);
+		await fs.rename(destination, predecessorPath);
+		const newContent = "---\nname: claude-code-executor\n---\nRepaired prompt";
+		await fs.writeFile(destination, newContent, "utf-8");
+		await writeRetainedTransactionMarker(destination, oldStat, oldContent, newContent);
+		const successorAcl = posixAclValue();
+		expect(setTestXattr(destination, "system.posix_acl_access", successorAcl)).toBe(true);
+
+		await expect(cleanupRetainedAgentTransaction(destination)).rejects.toThrow(/metadata changed/);
+		expect(getTestXattr(destination, "system.posix_acl_access")?.equals(successorAcl)).toBe(true);
+		expect(await fs.readFile(destination, "utf-8")).toBe(newContent);
+		expect(
+			await fs.access(predecessorPath).then(
+				() => true,
+				() => false,
+			),
+		).toBe(true);
+	});
+
 	test("Windows staged agent replacement applies a restrictive stage DACL before writing content", async () => {
 		const content = "---\nname: executor\ndescription: customized\n---\nUser body";
 		await writeDestAgentContent("claude-code-executor", content);
@@ -1286,7 +1370,11 @@ describe("legacy agent repair regressions", () => {
 		const originalFlush = AgentTransactionTestHooks.flushWindowsDirectory;
 		const events: string[] = [];
 		Object.defineProperty(process, "platform", { get: () => "win32", configurable: true });
-		FsMetadataTestHooks.windowsFileOps = { getFileAttributesW: () => 0x80, lastError: () => 0 };
+		FsMetadataTestHooks.windowsFileOps = {
+			getFileAttributesW: () => 0x80,
+			setFileAttributesW: () => 1,
+			lastError: () => 0,
+		};
 		FsMetadataTestHooks.windowsStreamOps = {
 			findFirstStreamW: () => null,
 			lastError: () => 38,
@@ -1339,6 +1427,75 @@ describe("legacy agent repair regressions", () => {
 		expect(aclIndex).toBeGreaterThanOrEqual(0);
 		expect(events[aclIndex]).toContain(".gjc-migrate-agent-stage-");
 		expect(writeIndex).toBeGreaterThan(aclIndex);
+		expect(await fs.readFile(destination, "utf-8")).toContain("name: claude-code-executor");
+	});
+
+	test("Windows staged agent replacement preserves HIDDEN and SYSTEM attributes", async () => {
+		const content = "---\nname: executor\ndescription: customized\n---\nUser body";
+		await writeDestAgentContent("claude-code-executor", content);
+		const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+		const planned = await planMigration({
+			results: [result({ agentCandidates: [agent("executor", content)] })],
+			destinations: dest,
+			force: false,
+		});
+		const FILE_ATTRIBUTE_HIDDEN = 0x2;
+		const FILE_ATTRIBUTE_SYSTEM = 0x4;
+		const FILE_ATTRIBUTE_ARCHIVE = 0x20;
+		const sourceAttributes = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE;
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		const originalAcl = FsMetadataTestHooks.windowsAclOps;
+		const originalFile = FsMetadataTestHooks.windowsFileOps;
+		const originalStream = FsMetadataTestHooks.windowsStreamOps;
+		const originalFlush = AgentTransactionTestHooks.flushWindowsDirectory;
+		const stagedAttributes = new Map<string, number>();
+		const setAttributeCalls: Array<{ path: string; attributes: number }> = [];
+		Object.defineProperty(process, "platform", { get: () => "win32", configurable: true });
+		FsMetadataTestHooks.windowsFileOps = {
+			getFileAttributesW: file => (file === destination ? sourceAttributes : (stagedAttributes.get(file) ?? 0x80)),
+			setFileAttributesW: (file, attributes) => {
+				stagedAttributes.set(file, attributes);
+				setAttributeCalls.push({ path: file, attributes });
+				return 1;
+			},
+			lastError: () => 0,
+		};
+		FsMetadataTestHooks.windowsStreamOps = {
+			findFirstStreamW: () => null,
+			lastError: () => 38,
+		} as unknown as WindowsStreamOps;
+		FsMetadataTestHooks.windowsAclOps = {
+			getNamedSecurityInfoW(_path, _objectType, _securityInfo, owner, group, dacl, sacl, descriptor) {
+				owner[0] = 101n;
+				group[0] = 202n;
+				dacl[0] = 303n;
+				sacl[0] = 404n;
+				descriptor[0] = 505n;
+				return 0;
+			},
+			setNamedSecurityInfoW: () => 0,
+			getSecurityDescriptorControl: (_descriptor, control) => {
+				control[0] = 0;
+				return 1;
+			},
+			setRestrictiveDacl: () => {},
+			localFree: () => 0,
+			lastError: () => 0,
+		};
+		AgentTransactionTestHooks.flushWindowsDirectory = () => {};
+		try {
+			expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("updated");
+		} finally {
+			AgentTransactionTestHooks.flushWindowsDirectory = originalFlush;
+			FsMetadataTestHooks.windowsAclOps = originalAcl;
+			FsMetadataTestHooks.windowsFileOps = originalFile;
+			FsMetadataTestHooks.windowsStreamOps = originalStream;
+			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+		}
+		expect(setAttributeCalls).toHaveLength(1);
+		expect(setAttributeCalls[0].path).toContain(".gjc-migrate-agent-stage-");
+		expect(setAttributeCalls[0].attributes & FILE_ATTRIBUTE_HIDDEN).not.toBe(0);
+		expect(setAttributeCalls[0].attributes & FILE_ATTRIBUTE_SYSTEM).not.toBe(0);
 		expect(await fs.readFile(destination, "utf-8")).toContain("name: claude-code-executor");
 	});
 
@@ -1618,6 +1775,7 @@ describe("legacy agent repair regressions", () => {
 		AgentTransactionTestHooks.flushWindowsDirectory = () => {};
 		FsMetadataTestHooks.windowsFileOps = {
 			getFileAttributesW: () => 0x80,
+			setFileAttributesW: () => 1,
 			lastError: () => 0,
 		};
 		FsMetadataTestHooks.windowsAclOps = {
@@ -2255,6 +2413,7 @@ describe("legacy agent repair regressions", () => {
 				sourceDev: victimStat.dev.toString(),
 				sourceIno: victimStat.ino.toString(),
 				sourceSha256: testSha256(victimContent),
+				...testPublicationMetadataField(destination),
 				stagedName: victimName,
 			});
 			await fs.chmod(dest.agentsDir, 0o1777);
@@ -2307,6 +2466,7 @@ describe("legacy agent repair regressions", () => {
 			sourceDev: victimStat.dev.toString(),
 			sourceIno: victimStat.ino.toString(),
 			sourceSha256: testSha256(victimContent),
+			...testPublicationMetadataField(destination),
 			stagedName: "victim.md",
 		});
 		const [executed] = await executeActions(
@@ -2353,6 +2513,7 @@ describe("legacy agent repair regressions", () => {
 			sourceDev: sourceStat.dev.toString(),
 			sourceIno: sourceStat.ino.toString(),
 			sourceSha256: testSha256(newContent),
+			...testPublicationMetadataField(destination),
 			stagedName,
 		});
 		const planned = await planMigration({
@@ -2398,6 +2559,7 @@ describe("legacy agent repair regressions", () => {
 				sourceDev: sourceStat.dev.toString(),
 				sourceIno: sourceStat.ino.toString(),
 				sourceSha256: testSha256(newContent),
+				...testPublicationMetadataField(destination),
 				stagedName,
 			});
 			const planned = await planMigration({
@@ -2444,6 +2606,7 @@ describe("legacy agent repair regressions", () => {
 			sourceDev: sourceStat.dev.toString(),
 			sourceIno: sourceStat.ino.toString(),
 			sourceSha256: testSha256(newContent),
+			...testPublicationMetadataField(destination),
 			stagedName,
 		});
 		const planned = await planMigration({
@@ -2495,6 +2658,7 @@ describe("legacy agent repair regressions", () => {
 			sourceDev: sourceStat.dev.toString(),
 			sourceIno: sourceStat.ino.toString(),
 			sourceSha256: testSha256(newContent),
+			...testPublicationMetadataField(destination),
 			stagedName,
 		});
 		expect(generated).toBeTruthy();
@@ -2529,6 +2693,7 @@ describe("legacy agent repair regressions", () => {
 			sourceDev: "111",
 			sourceIno: "222",
 			sourceSha256: testSha256(oldContent),
+			...testPublicationMetadataField(destination),
 			stagedName: `.gjc-migrate-agent-stage-${TEST_STAGED_UUID}`,
 		});
 		const planned = await planMigration({
@@ -2583,6 +2748,7 @@ describe("legacy agent repair regressions", () => {
 			sourceDev: "111",
 			sourceIno: "222",
 			sourceSha256: testSha256(newContent),
+			...testPublicationMetadataField(destination),
 			stagedName: `.gjc-migrate-agent-stage-${TEST_STAGED_UUID}`,
 		});
 		const planned = await planMigration({
@@ -3262,6 +3428,7 @@ describe("legacy agent repair regressions", () => {
 			Object.defineProperty(process, "platform", { get: () => platform, configurable: true });
 			FsMetadataTestHooks.windowsFileOps = {
 				getFileAttributesW: () => 0x4000 | 0x80,
+				setFileAttributesW: () => 1,
 				lastError: () => 0,
 			};
 			try {
@@ -3507,16 +3674,19 @@ describe("copyExtendedAttributes", () => {
 		try {
 			FsMetadataTestHooks.windowsFileOps = {
 				getFileAttributesW: () => 0x4000 | 0x80,
+				setFileAttributesW: () => 1,
 				lastError: () => 0,
 			};
 			expect(() => preflightWindowsEncryption("C:\\source.md")).toThrow(/EFS-encrypted/);
 			FsMetadataTestHooks.windowsFileOps = {
 				getFileAttributesW: () => 0x80,
+				setFileAttributesW: () => 1,
 				lastError: () => 0,
 			};
 			expect(() => preflightWindowsEncryption("C:\\source.md")).not.toThrow();
 			FsMetadataTestHooks.windowsFileOps = {
 				getFileAttributesW: () => 0xffffffff,
+				setFileAttributesW: () => 1,
 				lastError: () => 5,
 			};
 			expect(() => preflightWindowsEncryption("C:\\source.md")).toThrow(
@@ -3777,6 +3947,7 @@ describe("executeActions — project agent recovery safety", () => {
 				sourceDev: "111",
 				sourceIno: "222",
 				sourceSha256: testSha256(newContent),
+				...testPublicationMetadataField(destination),
 				stagedName: `.gjc-migrate-agent-stage-${TEST_STAGED_UUID}`,
 			});
 			const markerPath = agentTransactionMarkerPath(destination);
