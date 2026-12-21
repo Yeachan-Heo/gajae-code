@@ -3044,6 +3044,75 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 
+		test("a late extension-restored glob is revalidated against the catalog that selected it", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			const oldModel =
+				modelRegistry.find("runtime-provider", "runtime-model") ??
+				modelRegistry.getAll().find(model => model.provider === "runtime-provider" && model.id === "runtime-model");
+			if (!oldModel) throw new Error("Missing runtime-provider/runtime-model fixture");
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"sessionMemory.mode": "off",
+				enabledModels: ["runtime-provider/runtime-model", "fixture-commit/chat-a"],
+			});
+			const target = await createInterruptedMaterializationTarget({
+				settings,
+				oldModel,
+				oldChain: ["runtime-provider/runtime-model"],
+				newChain: ["fixture-commit/chat-*"],
+			});
+			// Initially only the disallowed candidate is discoverable; the extension registers the
+			// allowed model after the commit already interrupted the first restore attempt.
+			using hosts = recordHosts(() => ["chat-b"]);
+			const invalidate = modelRegistry.invalidateUnscopedSavedModels.bind(modelRegistry);
+			let commit: Promise<void> | undefined;
+			using _cleanup = vi
+				.spyOn(modelRegistry, "invalidateUnscopedSavedModels")
+				.mockImplementation(async (provider, scope) => {
+					const removed = await invalidate(provider, scope);
+					if (!commit) {
+						commit = queueCommit({ "fixture-commit": NEW });
+						hosts.held = true;
+					}
+					return removed;
+				});
+			const manager = await SessionManager.open(target.file);
+			const { session } = await createAgentSession({
+				...commitSessionOptions(manager, settings),
+				extensions: [
+					api => {
+						api.registerProvider("fixture-commit", {
+							baseUrl: `https://${NEW}`,
+							apiKey: "fixture-key",
+							api: "openai-responses",
+							models: [
+								{
+									id: "chat-a",
+									name: "Chat A",
+									reasoning: false,
+									input: ["text"],
+									cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+									contextWindow: 128000,
+									maxTokens: 8192,
+								},
+							],
+						});
+					},
+				],
+			});
+			try {
+				await commit;
+				expect(session.model?.provider).toBe("fixture-commit");
+				expect(session.model?.id).toBe("chat-a");
+				expect(session.model?.baseUrl).toContain(NEW);
+				expect(hosts.afterHold).toContain(NEW);
+				expect(hosts.afterHold).not.toContain(OLD);
+			} finally {
+				await session.dispose();
+				await manager.close();
+			}
+		});
+
 		test("an interrupted restore accepts a persisted bare alias resolving to a supported model", async () => {
 			const profileName = "fixture-alias-profile";
 			const aliasedId = `synthetic/${commitModel}`;

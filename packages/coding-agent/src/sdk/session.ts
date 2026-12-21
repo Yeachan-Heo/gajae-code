@@ -2610,6 +2610,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Selector that produced the restored saved-chain model, so a commit-interrupted restore can
 		// validate the model under that entry's semantics (concrete id, fallback entry, or glob).
 		let restoredSavedSelector: string | undefined;
+		// Allowed catalog the restored selector was resolved against. A late restore can select from
+		// models registered by startup extensions that were absent from the initial snapshot.
+		let restoredSavedAllowedModels: Model<Api>[] | undefined;
 		const restoreSavedModelProviders = async (selectors: readonly string[], discover: boolean): Promise<boolean> => {
 			const providers = new Set(selectors.map(entry => parseModelString(entry)?.provider));
 			for (const provider of providers) {
@@ -2812,6 +2815,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				}
 				model = restoredDefaultResolution.model;
 				restoredSavedSelector = model ? defaultModelEntries[restoredDefaultResolution.activeIndex] : undefined;
+				restoredSavedAllowedModels = model && interruptedMaterialization ? allowedModels : undefined;
 				// Track if the model was successfully resolved before preference filtering
 				const savedModelWasResolved = !!model;
 				savedDefaultCredentialUnavailable =
@@ -2827,6 +2831,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (model && preferredCredentialProvider && model.provider !== preferredCredentialProvider) {
 					model = undefined;
 					restoredSavedSelector = undefined;
+					restoredSavedAllowedModels = undefined;
 				}
 				if (model && interruptedMaterialization) {
 					recoveredMaterializationDefaultChain = {
@@ -2854,6 +2859,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						) {
 							model = recovery.model;
 							restoredSavedSelector = undefined;
+							restoredSavedAllowedModels = undefined;
 							recoveredSessionDefault = recovery;
 							startupActiveModelProfile = undefined;
 							modelFallbackMessage =
@@ -2927,6 +2933,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// so re-validating auth here just repeats the expensive lookup path.
 				model = settingsDefaultModel;
 				restoredSavedSelector = undefined;
+				restoredSavedAllowedModels = undefined;
 			});
 		}
 
@@ -5070,11 +5077,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (savedDefaultWasUnresolved && defaultModelEntries.length > 0) {
 			// Rows another context published while extensions loaded are unverified here.
 			if (revalidateOnLateRestore) await beginSavedModelRestore(restoreDiscoverySelectors(defaultModelEntries));
-			const restoredAfterExtensionsRegistry = interruptedMaterialization
-				? allowedModelChainRegistry(
-						modelRegistry,
-						await resolveAllowedModels(modelRegistry, settings, modelMatchPreferences, credentialSessionId),
-					)
+			const lateAllowedModels = interruptedMaterialization
+				? await resolveAllowedModels(modelRegistry, settings, modelMatchPreferences, credentialSessionId)
+				: undefined;
+			const restoredAfterExtensionsRegistry = lateAllowedModels
+				? allowedModelChainRegistry(modelRegistry, lateAllowedModels)
 				: modelRegistry;
 			const restoredAfterExtensions = await resolveModelChainWithAuth(
 				savedHeadPinBlocked() ? defaultModelEntries.slice(0, 1) : defaultModelEntries,
@@ -5111,6 +5118,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					};
 				}
 				restoredSavedSelector = defaultModelEntries[restoredAfterExtensions.activeIndex];
+				restoredSavedAllowedModels = lateAllowedModels;
 				retainedRecoveryBindingsAfterLateRestore = savedDefaultWasUnresolved;
 				if (options.thinkingLevel !== undefined) {
 					thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
@@ -5153,6 +5161,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					) {
 						model = recovery.model;
 						restoredSavedSelector = undefined;
+						restoredSavedAllowedModels = undefined;
 						if (options.thinkingLevel !== undefined) {
 							thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
 						} else if (restoredThinkingLevel !== undefined && restoredThinkingLevel !== ThinkingLevel.Inherit) {
@@ -5184,6 +5193,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (!lateRecoveryAccepted && hadProvisionalRecovery) {
 					model = undefined;
 					restoredSavedSelector = undefined;
+					restoredSavedAllowedModels = undefined;
 					recoveredSessionDefault = undefined;
 					startupActiveModelProfile = undefined;
 					modelFallbackMessage = `Could not restore model ${defaultModelEntries.join(" -> ")}`;
@@ -6039,7 +6049,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				selectedSavedSelector &&
 				!modelMatchesSavedSelector(model, selectedSavedSelector, {
 					availableModels: interruptedMaterialization
-						? allowedModels
+						? (restoredSavedAllowedModels ?? allowedModels)
 						: modelRegistry.getAvailable(credentialSessionId),
 					modelRegistry,
 					settings,
