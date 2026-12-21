@@ -2499,7 +2499,7 @@ describe("SDK preference controls", () => {
 
 	it("revalidates ownership for an already-active profile during preserved restore", async () => {
 		const f = await fixture(true);
-		const third = await preparePreservedProfileRestoreFixture(f);
+		await preparePreservedProfileRestoreFixture(f);
 		expect(f.session.getActiveModelProfile()).toBe(firstDefaultProfile.name);
 		const { promise: gate, resolve: release } = Promise.withResolvers<void>();
 		const { promise: started, resolve: entered } = Promise.withResolvers<void>();
