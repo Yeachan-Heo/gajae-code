@@ -3518,7 +3518,10 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			);
 		if (
 			pathPresentNoFollow(plannedArtifactsPath) ||
-			(pathPresentNoFollow(artifactRemovalRoot) && !isScrubbedNamespace?.(artifactRemovalRoot))
+			(pathPresentNoFollow(artifactRemovalRoot) &&
+				(isScrubbedNamespace
+					? !isScrubbedNamespace(artifactRemovalRoot)
+					: detachedArtifactsPath !== artifactRemovalRoot))
 		)
 			throw new SessionDeleteVerificationError(
 				"artifacts",
