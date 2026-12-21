@@ -5853,6 +5853,20 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// A provider-setup commit since `model` was selected may have moved its provider. Rebind the
 		// exact provider/id to the committed catalog, or fail closed: never reselect, which could leave
 		// the saved model's provider. No await may separate the final check from the Agent construction.
+		// A commit that interrupted the saved-model restore must not be papered over by a fallback that
+		// selects a different id on the committed endpoint: the saved selector is authoritative, so
+		// rebind it or fail closed instead of starting on a model the transcript never named.
+		if (model && selectionInterrupted) {
+			const savedHead = defaultModelEntries.length > 0 ? parseModelString(defaultModelEntries[0]) : undefined;
+			if (
+				savedHead &&
+				(model.provider.toLowerCase() !== savedHead.provider.toLowerCase() || model.id !== savedHead.id)
+			)
+				throw new Error(
+					`Model ${savedHead.provider}/${savedHead.id} is no longer available after its provider configuration changed.`,
+				);
+		}
+
 		while (model && savedModelCommitChanged()) {
 			const { provider, id, api } = model;
 			const findRebound = (): Model | undefined =>
