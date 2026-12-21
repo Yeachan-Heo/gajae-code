@@ -3413,12 +3413,18 @@ interface RestoredProfileRuntimeBindingPublication {
 	profileName: string;
 	modelRolesRevision: symbol;
 	agentModelOverridesRevision: symbol;
+	previousModelRolesOverrideRevision: symbol | undefined;
+	previousAgentModelOverridesOverrideRevision: symbol | undefined;
 	previousModelRolesOverride: Record<string, ModelSelectorValue> | undefined;
 	previousAgentModelOverridesOverride: Record<string, ModelSelectorValue> | undefined;
 	previousActiveModelProfile: string | undefined;
 	previousActivatedModelProfile: string | undefined;
 	previousProjectSourcedActivation: boolean;
 	previousProfileInstalledOverrideState: AgentSessionProfileInstalledOverrideState;
+	temporaryModelRoles: Readonly<Record<string, ModelSelectorValue>>;
+	temporaryAgentModelOverrides: Readonly<Record<string, ModelSelectorValue>>;
+	temporaryBaseModelRoles: Readonly<Record<string, ModelSelectorValue>>;
+	temporaryBaseAgentModelOverrides: Readonly<Record<string, ModelSelectorValue>>;
 }
 
 export interface PreparedProfileModelSelection {
@@ -25692,6 +25698,8 @@ export class AgentSession {
 			profileName,
 			modelRolesRevision,
 			agentModelOverridesRevision,
+			previousModelRolesOverrideRevision,
+			previousAgentModelOverridesOverrideRevision,
 			previousModelRolesOverride,
 			previousAgentModelOverridesOverride,
 			previousActiveModelProfile,
@@ -25700,17 +25708,24 @@ export class AgentSession {
 			previousProfileInstalledOverrideState,
 		} = publication;
 		// A sibling that published a same-valued override still owns the newer revision;
-		// restore only the paths this restore wrote and nobody has replaced since.
+		// restore only the paths this restore wrote and nobody has replaced since. Restore
+		// the pre-publication ownership token with the value so rollback does not turn a
+		// sibling's publication into this session's ownership.
 		const restoredModelRoles = this.settings.getOverrideRevision("modelRoles") === modelRolesRevision;
 		if (restoredModelRoles) {
 			if (previousModelRolesOverride === undefined) this.settings.clearOverride("modelRoles");
-			else this.settings.override("modelRoles", previousModelRolesOverride);
+			else this.settings.override("modelRoles", previousModelRolesOverride, previousModelRolesOverrideRevision);
 		}
 		const restoredAgentModelOverrides =
 			this.settings.getOverrideRevision("task.agentModelOverrides") === agentModelOverridesRevision;
 		if (restoredAgentModelOverrides) {
 			if (previousAgentModelOverridesOverride === undefined) this.settings.clearOverride("task.agentModelOverrides");
-			else this.settings.override("task.agentModelOverrides", previousAgentModelOverridesOverride);
+			else
+				this.settings.override(
+					"task.agentModelOverrides",
+					previousAgentModelOverridesOverride,
+					previousAgentModelOverridesOverrideRevision,
+				);
 		}
 		if (this.getActiveModelProfile() === profileName) {
 			this.setActiveModelProfile(
@@ -25720,18 +25735,47 @@ export class AgentSession {
 			);
 		}
 		this.restoreProfileInstalledOverrideState(previousProfileInstalledOverrideState);
-		if (restoredModelRoles) {
-			this.#activeProfileModelRolesOverrideRevision = this.settings.getOverrideRevision("modelRoles");
-		} else {
-			this.#activeProfileModelRolesOverrideRevision =
-				previousProfileInstalledOverrideState.modelRolesOverrideRevision;
+		this.#recordCancelledProfileInstalledValues(publication);
+	}
+
+	#recordCancelledProfileInstalledValues(publication: RestoredProfileRuntimeBindingPublication): void {
+		const currentModelRoles = this.settings.getOverride("modelRoles") ?? {};
+		for (const [role, installed] of Object.entries(publication.temporaryModelRoles)) {
+			if (
+				!util.isDeepStrictEqual(
+					normalizeModelSelectorValue(currentModelRoles[role]),
+					normalizeModelSelectorValue(installed),
+				)
+			)
+				continue;
+			if (!this.#activeProfileInstalledRoles.has(role)) {
+				this.#activeProfileInstalledRoles.set(
+					role,
+					Object.hasOwn(publication.temporaryBaseModelRoles, role)
+						? publication.temporaryBaseModelRoles[role]
+						: this.#profileActivationPersistedRoleBaseline?.modelRoles[role],
+				);
+			}
+			this.#activeProfileInstalledRoleValues.set(role, installed);
 		}
-		if (restoredAgentModelOverrides) {
-			this.#activeProfileAgentModelOverridesOverrideRevision =
-				this.settings.getOverrideRevision("task.agentModelOverrides");
-		} else {
-			this.#activeProfileAgentModelOverridesOverrideRevision =
-				previousProfileInstalledOverrideState.agentModelOverridesOverrideRevision;
+		const currentAgentOverrides = this.settings.getOverride("task.agentModelOverrides") ?? {};
+		for (const [role, installed] of Object.entries(publication.temporaryAgentModelOverrides)) {
+			if (
+				!util.isDeepStrictEqual(
+					normalizeModelSelectorValue(currentAgentOverrides[role]),
+					normalizeModelSelectorValue(installed),
+				)
+			)
+				continue;
+			if (!this.#activeProfileInstalledAgentOverrides.has(role)) {
+				this.#activeProfileInstalledAgentOverrides.set(
+					role,
+					Object.hasOwn(publication.temporaryBaseAgentModelOverrides, role)
+						? publication.temporaryBaseAgentModelOverrides[role]
+						: this.#profileActivationPersistedRoleBaseline?.agentModelOverrides[role],
+				);
+			}
+			this.#activeProfileInstalledAgentOverrideValues.set(role, installed);
 		}
 	}
 
@@ -25758,6 +25802,8 @@ export class AgentSession {
 		});
 		const previousModelRolesOverride = this.settings.getOverride("modelRoles");
 		const previousAgentModelOverridesOverride = this.settings.getOverride("task.agentModelOverrides");
+		const previousModelRolesOverrideRevision = this.settings.getOverrideRevision("modelRoles");
+		const previousAgentModelOverridesOverrideRevision = this.settings.getOverrideRevision("task.agentModelOverrides");
 		const previousActiveModelProfile = this.getActiveModelProfile();
 		const previousActivatedModelProfile = this.getActivatedModelProfile();
 		const previousProjectSourcedActivation = this.#activatedModelProfileProjectSourced;
@@ -25768,12 +25814,18 @@ export class AgentSession {
 			profileName: prepared.profileName,
 			modelRolesRevision,
 			agentModelOverridesRevision,
+			previousModelRolesOverrideRevision,
+			previousAgentModelOverridesOverrideRevision,
 			previousModelRolesOverride,
 			previousAgentModelOverridesOverride,
 			previousActiveModelProfile,
 			previousActivatedModelProfile,
 			previousProjectSourcedActivation,
 			previousProfileInstalledOverrideState,
+			temporaryModelRoles: prepared.modelRoles,
+			temporaryAgentModelOverrides: prepared.agentModelOverrides,
+			temporaryBaseModelRoles: prepared.baseModelRoles,
+			temporaryBaseAgentModelOverrides: prepared.baseAgentModelOverrides,
 		};
 		let published = false;
 		try {

@@ -6,12 +6,14 @@ import { Agent, type StreamFn } from "@gajae-code/agent-core";
 import { type AssistantMessage, bindCredentialToOrigin, Effort, type Model } from "@gajae-code/ai";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { YAML } from "bun";
+import { AsyncJobManager } from "../src/async";
 import * as atomicYamlPatch from "../src/config/atomic-yaml-patch";
 import type { ConfiguredModelBindings } from "../src/config/model-bindings-applier";
 import { isSessionCredentialPinBlocking } from "../src/config/model-profile-activation";
 import { readDurableModelProfileOwnership } from "../src/config/model-profile-ownership";
 import type { ModelProfileDefinition } from "../src/config/model-profiles";
 import { ModelRegistry } from "../src/config/model-registry";
+import type { ModelSelectorValue } from "../src/config/model-selector-value";
 import { Settings } from "../src/config/settings";
 import { validateSettingPatch } from "../src/config/settings-schema";
 import type { ExtensionAPI, ExtensionContext } from "../src/extensibility/extensions";
@@ -36,6 +38,10 @@ import { createAgentSession } from "../src/sdk/session";
 import { AgentSession, type AgentSessionEvent } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
+import { TaskTool } from "../src/task";
+import * as discoveryModule from "../src/task/discovery";
+import type { runSubprocess } from "../src/task/executor";
+import type { ToolSession } from "../src/tools";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 const first: Model = {
@@ -286,6 +292,71 @@ async function preparePreservedProfileRestoreFixture(f: Fixture): Promise<Model>
 		preserveGlobalProfile: true,
 	});
 	return third;
+}
+
+function modelSelectorList(value: string | string[] | undefined): string[] {
+	if (value === undefined) return [];
+	return Array.isArray(value) ? value : [value];
+}
+
+async function dispatchSdkExecutorModel(f: Fixture): Promise<string | string[] | undefined> {
+	const previousManager = AsyncJobManager.instance();
+	const manager = new AsyncJobManager({ maxRunningJobs: 4, onJobComplete: async () => {} });
+	AsyncJobManager.setInstance(manager);
+	try {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [
+				{
+					name: "executor",
+					description: "executor",
+					systemPrompt: "executor",
+					source: "bundled",
+				},
+			],
+			projectAgentsDir: null,
+		});
+		const captured: Array<string | string[] | undefined> = [];
+		const stub: typeof runSubprocess = async options => {
+			captured.push(options.modelOverride);
+			return {
+				index: options.index,
+				id: options.id,
+				agent: options.agent.name,
+				agentSource: options.agent.source,
+				task: options.task,
+				assignment: options.assignment,
+				exitCode: 0,
+				output: "ok",
+				stderr: "",
+				truncated: false,
+				durationMs: 1,
+				tokens: 1,
+				modelOverride: options.modelOverride,
+			} as never;
+		};
+		const toolSession = {
+			cwd: f.cwd,
+			hasUI: false,
+			settings: f.settings,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			getActiveModelString: () => f.session.getSessionDefaultModelSelector?.(),
+			getAgentModelOverrides: () => f.session.getAgentModelOverrides(),
+			hasSessionAgentModelOverride: (role: string) => f.session.hasSessionAgentModelOverride(role),
+			getActiveModelProfile: () => f.session.getActiveModelProfile(),
+			modelRegistry: f.registry,
+		} as unknown as ToolSession;
+		const tool = await TaskTool.create(toolSession, { runSubprocess: stub });
+		await tool.execute("executor-dispatch", {
+			agent: "executor",
+			tasks: [{ id: "impl", description: "implement", assignment: "implement the change" }],
+		} as never);
+		await manager.waitForAll();
+		if (captured.length === 0) throw new Error("SDK executor dispatch did not invoke subprocess");
+		return captured[0];
+	} finally {
+		AsyncJobManager.setInstance(previousManager);
+	}
 }
 
 describe("SDK preference controls", () => {
@@ -3070,6 +3141,211 @@ describe("SDK preference controls", () => {
 			model: proxied,
 			thinkingLevel: Effort.High,
 		});
+	});
+
+	it("keeps a sibling's pre-publication executor revision when a valid proxy becomes invalid during restore", async () => {
+		const f = await fixture(true);
+		const third: Model = { ...first, id: "nested/third", name: "Third" };
+		const direct: Model = {
+			...first,
+			id: "grok-4.3",
+			name: "Grok",
+			provider: "xai",
+			thinking: { mode: "effort", minLevel: Effort.Low, maxLevel: Effort.XHigh },
+		};
+		const proxied: Model = { ...direct, id: "xai/grok-4.3", name: "Proxied Grok", provider: "litellm" };
+		const proxyProfile: ModelProfileDefinition = {
+			name: "proxy-grok",
+			source: "builtin",
+			requiredProviders: ["xai"],
+			modelMapping: { default: "xai/grok-4.3:medium", executor: "xai/grok-4.3:high" },
+		};
+		installProfiles(f, proxyProfile);
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third, direct, proxied]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third, direct, proxied]);
+		const profilePick = await f.controls.selectProfile({ name: proxyProfile.name, scope: "global" });
+		expect(profilePick).toMatchObject({ scope: "global", durability: "persisted", applied: true });
+		expect(f.session.getAgentModelOverrides().executor).toBe("xai/grok-4.3:high");
+		await f.controls.selectModel({
+			provider: "fixture",
+			modelId: "nested/third",
+			scope: "session",
+			preserveGlobalProfile: true,
+		});
+		expect(f.session.model).toMatchObject({ provider: "fixture", id: "nested/third" });
+		f.settings.setGlobalModelRole("default", "fixture/nested/third");
+		const sibling = createSession(f.settings, f.registry, SessionManager.inMemory(f.cwd));
+		f.sessions.push(sibling);
+		const siblingRevision = Symbol("sibling-same-executor-override");
+		f.settings.override(
+			"task.agentModelOverrides",
+			{
+				...f.settings.getOverride("task.agentModelOverrides"),
+				executor: "xai/grok-4.3:high",
+			},
+			siblingRevision,
+		);
+		const siblingOverride = structuredClone(f.settings.getOverride("task.agentModelOverrides"));
+		expect(f.settings.getOverrideRevision("task.agentModelOverrides")).toBe(siblingRevision);
+		expect(sibling.resolveRoleModelWithThinking("executor")).toMatchObject({
+			model: direct,
+			thinkingLevel: Effort.High,
+		});
+		vi.spyOn(f.registry, "getConfiguredProviderIds").mockReturnValue(["litellm"]);
+		f.settings.set("modelProfile.proxyProvider", "litellm");
+		f.settings.set("modelProfile.proxyMode", "always");
+		await f.settings.flush();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const originalSyncEagerDelegation = f.session.syncEagerDelegation.bind(f.session);
+		let blocked = false;
+		vi.spyOn(f.session, "syncEagerDelegation").mockImplementation(async () => {
+			if (!blocked) {
+				blocked = true;
+				entered.resolve();
+				await release.promise;
+			}
+			await originalSyncEagerDelegation();
+		});
+		const transition = f.session.newSession();
+		try {
+			await entered.promise;
+			f.settings.set("modelProfile.proxyProvider", "missing-proxy");
+			await f.settings.flush();
+		} finally {
+			release.resolve();
+		}
+		await expect(transition).resolves.toBe(true);
+		expect(structuredClone(f.settings.getOverride("task.agentModelOverrides"))).toEqual(siblingOverride);
+		expect(f.settings.getOverrideRevision("task.agentModelOverrides")).toBe(siblingRevision);
+		expect(sibling.resolveRoleModelWithThinking("executor")).toMatchObject({
+			model: direct,
+			thinkingLevel: Effort.High,
+		});
+		expect(f.session.model).toMatchObject({ provider: "fixture", id: "nested/third" });
+		const entries = f.session.getConfiguredModelChainState("default")?.entries ?? [];
+		expect(entries).not.toContain("xai/grok-4.3:medium");
+		expect(entries).not.toContain("litellm/xai/grok-4.3:medium");
+		expect(f.session.getAgentModelOverrides().executor).toEqual(["fixture/first:low"]);
+		expect(f.session.resolveRoleModelWithThinking("executor")).toMatchObject({
+			model: first,
+			thinkingLevel: Effort.Low,
+		});
+		const requests: Model[] = [];
+		f.session.agent.streamFn = model => {
+			requests.push(model);
+			return successfulStream(model);
+		};
+		await f.session.prompt("request after pre-publication sibling override");
+		await f.session.waitForIdle();
+		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/nested/third"]);
+		expect(modelSelectorList(await dispatchSdkExecutorModel(f))).toEqual(["fixture/first:low"]);
+	});
+
+	it("excludes a cancelled temporary proxy executor when a sibling rewrites it during restore", async () => {
+		for (const siblingCase of ["added-role", "same-selector"] as const) {
+			const f = await fixture(true);
+			const third: Model = { ...first, id: "nested/third", name: "Third" };
+			const direct: Model = {
+				...first,
+				id: "grok-4.3",
+				name: "Grok",
+				provider: "xai",
+				thinking: { mode: "effort", minLevel: Effort.Low, maxLevel: Effort.XHigh },
+			};
+			const proxied: Model = { ...direct, id: "xai/grok-4.3", name: "Proxied Grok", provider: "litellm" };
+			const proxyProfile: ModelProfileDefinition = {
+				name: "proxy-grok",
+				source: "builtin",
+				requiredProviders: ["xai"],
+				modelMapping: { default: "xai/grok-4.3:medium", executor: "xai/grok-4.3:high" },
+			};
+			installProfiles(f, proxyProfile);
+			vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third, direct, proxied]);
+			vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third, direct, proxied]);
+			const profilePick = await f.controls.selectProfile({ name: proxyProfile.name, scope: "global" });
+			expect(profilePick).toMatchObject({ scope: "global", durability: "persisted", applied: true });
+			expect(f.session.getAgentModelOverrides().executor).toBe("xai/grok-4.3:high");
+			await f.controls.selectModel({
+				provider: "fixture",
+				modelId: "nested/third",
+				scope: "session",
+				preserveGlobalProfile: true,
+			});
+			expect(f.session.model).toMatchObject({ provider: "fixture", id: "nested/third" });
+			f.settings.setGlobalModelRole("default", "fixture/nested/third");
+			vi.spyOn(f.registry, "getConfiguredProviderIds").mockReturnValue(["litellm"]);
+			f.settings.set("modelProfile.proxyProvider", "litellm");
+			f.settings.set("modelProfile.proxyMode", "always");
+			await f.settings.flush();
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const originalSyncEagerDelegation = f.session.syncEagerDelegation.bind(f.session);
+			let blocked = false;
+			vi.spyOn(f.session, "syncEagerDelegation").mockImplementation(async () => {
+				if (!blocked) {
+					blocked = true;
+					entered.resolve();
+					await release.promise;
+				}
+				await originalSyncEagerDelegation();
+			});
+			const transition = f.session.newSession();
+			let siblingRevision: symbol;
+			let siblingOverride: Record<string, ModelSelectorValue>;
+			try {
+				await entered.promise;
+				const temporaryOverride: Record<string, ModelSelectorValue> =
+					structuredClone(f.settings.getOverride("task.agentModelOverrides")) ?? {};
+				expect(temporaryOverride.executor).toBe("litellm/xai/grok-4.3:high");
+				siblingRevision = Symbol(`sibling-p1-${siblingCase}`);
+				siblingOverride =
+					siblingCase === "added-role"
+						? { ...temporaryOverride, planner: "fixture/nested/second:high" }
+						: temporaryOverride;
+				f.settings.override("task.agentModelOverrides", siblingOverride, siblingRevision);
+				f.settings.set("modelProfile.proxyProvider", "missing-proxy");
+				await f.settings.flush();
+			} finally {
+				release.resolve();
+			}
+			await expect(transition).resolves.toBe(true);
+			expect(structuredClone(f.settings.getOverride("task.agentModelOverrides"))).toEqual(siblingOverride);
+			expect(f.settings.getOverrideRevision("task.agentModelOverrides")).toBe(siblingRevision);
+			const sibling = createSession(f.settings, f.registry, SessionManager.inMemory(f.cwd));
+			f.sessions.push(sibling);
+			expect(sibling.resolveRoleModelWithThinking("executor")).toMatchObject({
+				model: proxied,
+				thinkingLevel: Effort.High,
+			});
+			if (siblingCase === "added-role") {
+				expect(sibling.resolveRoleModelWithThinking("planner")).toMatchObject({
+					model: second,
+					thinkingLevel: Effort.High,
+				});
+			}
+			expect(f.session.model).toMatchObject({ provider: "fixture", id: "nested/third" });
+			const entries = f.session.getConfiguredModelChainState("default")?.entries ?? [];
+			expect(entries).not.toContain("xai/grok-4.3:medium");
+			expect(entries).not.toContain("litellm/xai/grok-4.3:medium");
+			expect(f.session.getAgentModelOverrides().executor).toEqual(["fixture/first:low"]);
+			if (siblingCase === "added-role") {
+				expect(f.session.getAgentModelOverrides().planner).toBe("fixture/nested/second:high");
+			}
+			expect(f.session.resolveRoleModelWithThinking("executor")).toMatchObject({
+				model: first,
+				thinkingLevel: Effort.Low,
+			});
+			const requests: Model[] = [];
+			f.session.agent.streamFn = model => {
+				requests.push(model);
+				return successfulStream(model);
+			};
+			await f.session.prompt(`request after sibling ${siblingCase} rewrite`);
+			await f.session.waitForIdle();
+			expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/nested/third"]);
+			expect(modelSelectorList(await dispatchSdkExecutorModel(f))).toEqual(["fixture/first:low"]);
+		}
 	});
 
 	it("republishes proxied task roles when fallback mode loses direct provider auth during preserved restore", async () => {
