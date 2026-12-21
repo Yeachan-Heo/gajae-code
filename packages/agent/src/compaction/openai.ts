@@ -705,22 +705,51 @@ function resolveFinalCodexRetainedCandidates(
 	const preProvenance: Array<CodexRetainedCandidate | undefined> = new Array(preInput.length);
 	const unmatchedCandidates: CodexRetainedCandidate[] = [];
 	const usedCandidates = new Set<number>();
-	const candidateOrder = candidates
-		.map((_, index) => index)
-		.sort(
-			(left, right) =>
-				Number(Boolean(candidates[left]?.fromPrevious)) - Number(Boolean(candidates[right]?.fromPrevious)),
-		);
-	for (let preIndex = 0; preIndex < preInput.length; preIndex++) {
+	// Map candidates to outbound input items as an order-preserving alignment. Repeated user turns
+	// can share identical content across the previous replacement history and new turns; matching
+	// greedily with new candidates first swaps their entry ids, so maximize matched turns first
+	// (breaking ties toward new turns) and keep their relative order.
+	const tieWeight = candidates.length + 1;
+	const best: number[][] = Array.from({ length: preInput.length + 1 }, () =>
+		new Array<number>(candidates.length + 1).fill(0),
+	);
+	for (let preIndex = preInput.length - 1; preIndex >= 0; preIndex--) {
 		const item = preInput[preIndex];
-		if (!item || item.type === "compaction_trigger") continue;
-		const matchIndex = candidateOrder.find(
-			candidateIndex =>
-				!usedCandidates.has(candidateIndex) && sameCodexPayloadItem(candidates[candidateIndex]!.item, item),
-		);
-		if (matchIndex !== undefined) {
-			usedCandidates.add(matchIndex);
-			preProvenance[preIndex] = candidates[matchIndex];
+		for (let candidateIndex = candidates.length - 1; candidateIndex >= 0; candidateIndex--) {
+			let score = Math.max(best[preIndex + 1]![candidateIndex]!, best[preIndex]![candidateIndex + 1]!);
+			if (
+				item &&
+				item.type !== "compaction_trigger" &&
+				sameCodexPayloadItem(candidates[candidateIndex]!.item, item)
+			) {
+				const gain = tieWeight + (candidates[candidateIndex]!.fromPrevious ? 0 : 1);
+				score = Math.max(score, gain + best[preIndex + 1]![candidateIndex + 1]!);
+			}
+			best[preIndex]![candidateIndex] = score;
+		}
+	}
+	let inputCursor = 0;
+	let candidateCursor = 0;
+	while (inputCursor < preInput.length && candidateCursor < candidates.length) {
+		const item = preInput[inputCursor];
+		const candidate = candidates[candidateCursor]!;
+		if (
+			item &&
+			item.type !== "compaction_trigger" &&
+			sameCodexPayloadItem(candidate.item, item) &&
+			tieWeight + (candidate.fromPrevious ? 0 : 1) + best[inputCursor + 1]![candidateCursor + 1]! ===
+				best[inputCursor]![candidateCursor]!
+		) {
+			usedCandidates.add(candidateCursor);
+			preProvenance[inputCursor] = candidate;
+			inputCursor++;
+			candidateCursor++;
+			continue;
+		}
+		if (best[inputCursor]![candidateCursor]! === best[inputCursor + 1]![candidateCursor]!) {
+			inputCursor++;
+		} else {
+			candidateCursor++;
 		}
 	}
 	for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
