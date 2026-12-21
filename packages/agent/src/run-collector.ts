@@ -72,13 +72,22 @@ export interface ToolCounters {
  * it folded, so such inputs cannot be counted: they contribute nothing to
  * `runs`, `warmStartRuns`, or the first-step totals, and set `partial` instead.
  * `hitRate` is token-based and still covers every input.
+ *
+ * First-step selection is by step number, not completion order, because
+ * exported instrumentation helpers allow concurrent calls to share one
+ * collector. Chats recorded without a step number contribute to `runs` but
+ * never to the first-step totals or `warmStart`.
  */
 export interface AgentRunCacheSummary {
 	/** Aggregate cache hit ratio: cachedInputTokens / inputTokens (since inputTokens includes cache read + write), or 0 when 0 input. */
 	readonly hitRate: number;
-	/** Total input tokens (including cache read and cache write) of the first recorded chat step, or 0 if no chats. */
+	/**
+	 * Total input tokens (including cache read and cache write) of the lowest
+	 * non-negative chat `stepNumber` — the run's logical first step, whichever
+	 * call completed first. 0 when the run recorded no numbered chat step.
+	 */
 	readonly firstStepInputTokens: number;
-	/** Cached input tokens read on the first recorded chat step (> 0 indicates warm start). */
+	/** Cached input tokens read on that lowest-numbered chat step (> 0 indicates warm start). */
 	readonly firstStepCachedInputTokens: number;
 	/** True when firstStepCachedInputTokens > 0 (or warmStartRuns > 0 in aggregates). */
 	readonly warmStart: boolean;
@@ -297,6 +306,22 @@ export class AgentRunCollector {
 	#noteChatModel(model: string, provider: string | undefined): void {
 		this.#modelsUsed.add(model);
 		if (provider) this.#providersUsed.add(provider);
+	}
+
+	/**
+	 * Chat record for the run's logical first step: the lowest non-negative
+	 * `stepNumber`. Records are appended on completion, so `#chats[0]` is the
+	 * first step only when steps run serially; concurrent callers sharing one
+	 * collector can finish step 1 before step 0. Records with no step number
+	 * (`-1`) carry no ordering information and are never selected.
+	 */
+	#firstStepChat(): ChatRecord | undefined {
+		let first: ChatRecord | undefined;
+		for (const chat of this.#chats) {
+			if (chat.stepNumber < 0) continue;
+			if (!first || chat.stepNumber < first.stepNumber) first = chat;
+		}
+		return first;
 	}
 
 	#takeSpanlessChatStart(stepNumber: number | undefined): ChatStart | undefined {
@@ -518,7 +543,7 @@ export class AgentRunCollector {
 		let errorTotal = 0;
 		for (const v of Object.values(errorsByType)) errorTotal += v;
 
-		const firstChat = this.#chats[0];
+		const firstChat = this.#firstStepChat();
 		// `chat.inputTokens` already includes `cachedInputTokens` and `cacheWriteTokens`.
 		const firstStepInputTokens = firstChat ? firstChat.inputTokens : 0;
 		const firstStepCachedInputTokens = firstChat ? firstChat.cachedInputTokens : 0;

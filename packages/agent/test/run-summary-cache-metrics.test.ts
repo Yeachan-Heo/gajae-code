@@ -149,6 +149,54 @@ describe("AgentRunSummary.cache", () => {
 		expect(attrs[PiGenAIAggregateAttr.UsageWarmStart]).toBe(true);
 	});
 
+	it("selects first-step metrics by step number when step 1 completes before step 0", () => {
+		const collector = new AgentRunCollector();
+		const s0 = { setAttribute() {}, setAttributes() {} } as any;
+		const s1 = { setAttribute() {}, setAttributes() {} } as any;
+		collector.beginChat(s1, { stepNumber: 1, model: MOCK_MODEL, provider: MOCK_MODEL.provider });
+		collector.beginChat(s0, { stepNumber: 0, model: MOCK_MODEL, provider: MOCK_MODEL.provider });
+		// Step 1 finishes first and is appended to the record list first.
+		collector.endChat(s1, makeAssistant(makeUsage(100, 900, 0)), {
+			costUsd: undefined,
+			costUnavailableReason: undefined,
+		});
+		collector.endChat(s0, makeAssistant(makeUsage(200, 0, 800)), {
+			costUsd: undefined,
+			costUnavailableReason: undefined,
+		});
+
+		const { summary } = collector.snapshot({ stepCount: 2 });
+		expect(summary.cache).toEqual({
+			hitRate: 900 / 2000,
+			firstStepInputTokens: 1000,
+			firstStepCachedInputTokens: 0,
+			warmStart: false,
+			warmStartRuns: 0,
+			runs: 1,
+			partial: false,
+		});
+	});
+
+	it("reports no first-step metrics when no chat carries a step number", () => {
+		const collector = new AgentRunCollector();
+		collector.endChatWithoutSpan(undefined, makeAssistant(makeUsage(100, 900, 0)), {
+			costUsd: undefined,
+			costUnavailableReason: undefined,
+		});
+
+		const { summary } = collector.snapshot({ stepCount: 1 });
+		expect(summary.chats.total).toBe(1);
+		expect(summary.cache).toEqual({
+			hitRate: 0.9,
+			firstStepInputTokens: 0,
+			firstStepCachedInputTokens: 0,
+			warmStart: false,
+			warmStartRuns: 0,
+			runs: 1,
+			partial: false,
+		});
+	});
+
 	it("aggregates mixed summaries including legacy records without cache", () => {
 		const legacy: AgentRunSummary = {
 			chats: { total: 1, byStopReason: { stop: 1 }, totalLatencyMs: 10 },
