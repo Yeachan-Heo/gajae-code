@@ -12,6 +12,7 @@ import {
 	rmSync,
 	statSync,
 	symlinkSync,
+	truncateSync,
 	writeFileSync,
 } from "node:fs";
 import * as os from "node:os";
@@ -22,6 +23,8 @@ import {
 	collectRecoverablePatch,
 	combineRecoverablePatches,
 	disposeRecoverablePatchBaseline,
+	MAX_RECOVERABLE_BASELINE_FILE_BYTES,
+	recoveryTempBase,
 	trustedRecoverablePatchFile,
 } from "../src/session/recoverable-patch";
 
@@ -815,5 +818,38 @@ describe("recoverable patch after an exhausted rate-limit exit", () => {
 				dynamic: new Set(["GJC_RECOVERABLE_PATCH_FILE"]),
 			}),
 		).toBeUndefined();
+	});
+});
+
+describe("recovery temp containment and snapshot budgets", () => {
+	test("rejects a temp base named like a parent component inside the workspace", () => {
+		const repo = initRepo();
+		const inside = path.join(repo, "..tmp");
+		mkdirSync(inside, { recursive: true });
+		const savedTmpdir = process.env.TMPDIR;
+		process.env.TMPDIR = inside;
+		try {
+			const base = recoveryTempBase([repo]);
+			// A legitimate child named `..tmp` must not be mistaken for an escaping path,
+			// so a temp base inside the workspace is refused and an outside one is used.
+			expect(base === repo || base.startsWith(`${repo}${path.sep}`)).toBe(false);
+		} finally {
+			if (savedTmpdir === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = savedTmpdir;
+		}
+	});
+
+	test("marks baseline capture failed when an untracked file exceeds the per-file budget", () => {
+		const repo = initRepo();
+		const large = path.join(repo, "large.bin");
+		writeFileSync(large, "");
+		truncateSync(large, MAX_RECOVERABLE_BASELINE_FILE_BYTES + 1);
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			expect(baseline.captureError).toContain("baseline snapshot budget");
+			expect(baseline.mirrorDir).toBeNull();
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
 	});
 });

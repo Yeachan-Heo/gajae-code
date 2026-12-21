@@ -264,15 +264,41 @@ function writeRequestedPatchArtifact(destination: RecoveryDestination, file: str
 	}
 }
 
+const SETTLEMENT_INCOMPLETE_REASON = "owned async jobs did not settle before the workspace snapshot";
+
 async function exposeRecoverablePatch(
 	baselines: RecoverablePatchBaseline[],
 	mode: "text" | "json",
 	write: (chunk: string) => void,
 	writeStderr: (chunk: string) => Promise<void>,
 	destination: RecoveryDestination | undefined,
+	settled: boolean,
 ): Promise<void> {
-	const result = combineRecoverablePatches(baselines.map(collectRecoverablePatch));
-	if (result.status === "unavailable") return;
+	const results = baselines.map(collectRecoverablePatch);
+	if (!settled) {
+		// A snapshot taken while an owned job may still write can silently miss its edits,
+		// so the result is reported incomplete rather than as an authoritative patch.
+		for (const baseline of baselines) {
+			results.push({ status: "unavailable", workspace: baseline.workspace, reason: SETTLEMENT_INCOMPLETE_REASON });
+		}
+	}
+	const result = combineRecoverablePatches(results);
+	if (result.status === "unavailable") {
+		if (mode === "json") {
+			write(
+				`${JSON.stringify({
+					type: "recoverable_patch",
+					status: "unavailable",
+					workspace: result.workspace,
+					reason: sanitizeText(result.reason),
+				})}\n`,
+			);
+		}
+		await writeStderr(
+			`Recoverable patch is unavailable for ${sanitizeDisplayLine(result.workspace)} (${sanitizeText(result.reason)})\n`,
+		);
+		return;
+	}
 	if (result.status === "collection-failed") {
 		if (mode === "json") {
 			write(`${JSON.stringify({ type: "recoverable_patch", status: "collection-failed", error: result.error })}\n`);
@@ -302,10 +328,35 @@ async function exposeRecoverablePatch(
 		}
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
+		const failedScope = scopes[written.length];
 		if (mode === "json") {
-			write(`${JSON.stringify({ type: "recoverable_patch", status: "collection-failed", error: message })}\n`);
+			write(
+				`${JSON.stringify({
+					type: "recoverable_patch",
+					status: "write-failed",
+					error: message,
+					...(failedScope === undefined ? {} : { failedWorkspace: failedScope.workspace }),
+					...(written.length > 0
+						? {
+								partial: true,
+								written: written.map(({ scope, file }) => ({
+									workspace: scope.workspace,
+									file,
+									bytes: scope.bytes,
+									sha256: scope.sha256,
+									files: scope.files,
+								})),
+							}
+						: {}),
+				})}\n`,
+			);
 		}
 		await writeStderr(`Recoverable patch could not be written: ${sanitizeText(message)}\n`);
+		for (const { scope, file } of written) {
+			await writeStderr(
+				`Recoverable patch already written to ${sanitizeDisplayLine(file)} for ${sanitizeDisplayLine(scope.workspace)} (${scope.bytes} bytes)\n`,
+			);
+		}
 		return;
 	}
 	const reportedUnavailable = unavailable.map(scope => ({
@@ -833,12 +884,16 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		// Once every prompt has settled and before workspace teardown, hand the
 		// caller this run's net patch. No model call is involved.
 		if (rateLimitExhausted && recoverableBaselines.length > 0) {
+			// Settle jobs that can still write into the captured scopes; the collector must
+			// not read a workspace an unawaited `task` job is still editing.
+			const settled = await session.settleOwnedJobsForWorkspaceSnapshot();
 			await exposeRecoverablePatch(
 				recoverableBaselines,
 				mode,
 				chunk => stdout.write(chunk),
 				message => writeStderrAndQuiesce(message),
 				recoverableDestination,
+				settled,
 			);
 		}
 

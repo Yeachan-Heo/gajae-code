@@ -101,6 +101,7 @@ function createTrackingSession(options: {
 	cwd: string | { value: string };
 	onPrompt: (append: (message: Message) => void, moveTo: (target: string) => Promise<void>) => void | Promise<void>;
 	onDispose?: () => void;
+	settleOwnedJobs?: () => Promise<boolean>;
 }): { session: AgentSession; onDisposeEvents: string[] } {
 	const initialCwd = options.cwd;
 	let fixedCwd = typeof initialCwd === "string" ? initialCwd : null;
@@ -148,6 +149,7 @@ function createTrackingSession(options: {
 		},
 		extensionRunner: undefined,
 		setSlashCommands: () => {},
+		settleOwnedJobsForWorkspaceSnapshot: async () => options.settleOwnedJobs?.() ?? true,
 		subscribe: (listener: (event: unknown) => void) => {
 			onEvent = listener;
 			return () => {
@@ -405,7 +407,7 @@ describe("print-mode recoverable patch on exhausted 429", () => {
 		}
 	});
 
-	it("reports a collection failure distinctly without masking the 429 status", async () => {
+	it("reports an artifact write failure distinctly from a collection failure without masking the 429 status", async () => {
 		const repo = initRepo();
 		const directoryTarget = tempDir("patch-dir");
 		process.env.GJC_RECOVERABLE_PATCH_FILE = directoryTarget;
@@ -434,7 +436,7 @@ describe("print-mode recoverable patch on exhausted 429", () => {
 			.filter(Boolean)
 			.map(line => JSON.parse(line) as { type?: string; status?: string; error?: string });
 		const recovered = events.find(event => event.type === "recoverable_patch");
-		expect(recovered).toMatchObject({ type: "recoverable_patch", status: "collection-failed" });
+		expect(recovered).toMatchObject({ type: "recoverable_patch", status: "write-failed" });
 		expect(recovered?.error?.length ?? 0).toBeGreaterThan(0);
 		expect(streams.stderr.join("")).toContain("Recoverable patch could not be written");
 	});
@@ -938,5 +940,70 @@ describe("print-mode recoverable patch on exhausted 429", () => {
 		expect(stderr).not.toContain(weirdRepo);
 		expect(stderr).not.toContain("\x1b[2J");
 		expect(stderr).toContain(sanitizeDisplayLine(weirdRepo));
+	});
+
+	it("reports an unsettled job snapshot as incomplete instead of a complete patch", async () => {
+		const repo = initRepo();
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		const streams = installStreamMocks();
+		const tracking = createTrackingSession({
+			cwd: repo,
+			settleOwnedJobs: async () => false,
+			onPrompt: append => {
+				writeFileSync(path.join(repo, "tracked.txt"), "line-1\nrun-edit\n");
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "json", initialMessage: "do work" });
+
+		const events = streams.stdout
+			.join("")
+			.split("\n")
+			.filter(Boolean)
+			.map(
+				line => JSON.parse(line) as { type?: string; partial?: boolean; unavailable?: Array<{ reason: string }> },
+			);
+		const recovered = events.find(event => event.type === "recoverable_patch");
+		expect(recovered).toMatchObject({ type: "recoverable_patch", status: "patches", partial: true });
+		expect(recovered?.unavailable?.[0]?.reason).toContain("did not settle");
+	});
+
+	it("reports an all-unavailable recovery result instead of dropping it", async () => {
+		const outer = tempDir("outer");
+		const streams = installStreamMocks();
+		const tracking = createTrackingSession({
+			cwd: outer,
+			onPrompt: append => {
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "json", initialMessage: "do work" });
+
+		expect(process.exitCode).toBe(1);
+		const events = streams.stdout
+			.join("")
+			.split("\n")
+			.filter(Boolean)
+			.map(line => JSON.parse(line) as { type?: string; status?: string; workspace?: string });
+		const recovered = events.find(event => event.type === "recoverable_patch");
+		expect(recovered).toMatchObject({ type: "recoverable_patch", status: "unavailable", workspace: outer });
+		expect(streams.stderr.join("")).toContain("Recoverable patch is unavailable");
 	});
 });

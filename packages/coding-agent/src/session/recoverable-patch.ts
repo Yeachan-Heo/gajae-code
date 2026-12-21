@@ -207,9 +207,20 @@ function splitNulPaths(output: string): string[] {
 	return output.split("\0").filter(Boolean);
 }
 
+/**
+ * True when a `path.relative` result stays inside its base. Checks path components, not
+ * a `".."` prefix: a legitimate child named `..tmp` also starts with those characters.
+ */
+function isPathWithinRelative(relative: string): boolean {
+	return (
+		relative.length === 0 ||
+		(!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`))
+	);
+}
+
 function pathWithin(candidate: string, root: string): boolean {
 	const relative = path.relative(path.resolve(root), path.resolve(candidate));
-	return relative.length === 0 || (!relative.startsWith("..") && !path.isAbsolute(relative));
+	return isPathWithinRelative(relative);
 }
 
 /**
@@ -251,8 +262,14 @@ function gitFileMode(info: Stats): number {
 type PathSnapshot =
 	| { kind: "missing" }
 	| { kind: "special" }
+	| { kind: "oversized"; size: number }
 	| { kind: "file"; contents: Buffer; mode: number }
 	| { kind: "symlink"; target: string; mode: number };
+
+/** Per-file cap for baseline-untracked contents; larger files are never read. */
+export const MAX_RECOVERABLE_BASELINE_FILE_BYTES = 64 * 1024 * 1024;
+/** Aggregate cap for all baseline-untracked contents in one capture. */
+export const MAX_RECOVERABLE_BASELINE_TOTAL_BYTES = 256 * 1024 * 1024;
 
 function isMissingFsError(error: unknown): boolean {
 	const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
@@ -264,7 +281,7 @@ function isMissingFsError(error: unknown): boolean {
  * file is opened with O_NOFOLLOW and re-checked through the descriptor so a race
  * cannot swap a FIFO or symlink in between the lstat and the read.
  */
-function pathSnapshot(absolute: string): PathSnapshot {
+function pathSnapshot(absolute: string, maxFileBytes = Number.POSITIVE_INFINITY): PathSnapshot {
 	let info: Stats;
 	try {
 		info = lstatSync(absolute);
@@ -301,6 +318,9 @@ function pathSnapshot(absolute: string): PathSnapshot {
 	try {
 		const descriptorInfo = fstatSync(fd);
 		if (!descriptorInfo.isFile()) return { kind: "special" };
+		// Check the descriptor's size before reading so an oversized untracked file is
+		// never allocated or mirrored into the private baseline.
+		if (descriptorInfo.size > maxFileBytes) return { kind: "oversized", size: descriptorInfo.size };
 		return { kind: "file", contents: readFileSync(fd), mode: gitFileMode(descriptorInfo) };
 	} finally {
 		closeSync(fd);
@@ -313,10 +333,10 @@ function pathSnapshot(absolute: string): PathSnapshot {
  * symlink to an external directory; lstat on the final component alone follows
  * the intermediate link and would read external contents into the patch.
  */
-function inspectWorkspacePath(root: string, rel: string): PathSnapshot {
+function inspectWorkspacePath(root: string, rel: string, maxFileBytes?: number): PathSnapshot {
 	const absolute = path.resolve(root, rel);
 	const relative = path.relative(root, absolute);
-	if (relative.length === 0 || relative.startsWith("..") || path.isAbsolute(relative)) {
+	if (relative.length === 0 || !isPathWithinRelative(relative)) {
 		throw new Error(`path escapes workspace: ${rel}`);
 	}
 	const parts = relative.split(path.sep);
@@ -333,7 +353,7 @@ function inspectWorkspacePath(root: string, rel: string): PathSnapshot {
 		if (info.isSymbolicLink()) throw new Error(`symlinked ancestor for ${rel}`);
 		if (!info.isDirectory()) return { kind: "missing" };
 	}
-	return pathSnapshot(absolute);
+	return pathSnapshot(absolute, maxFileBytes);
 }
 
 interface DiffScratch {
@@ -343,7 +363,7 @@ interface DiffScratch {
 
 function materializeSnapshot(
 	scratch: DiffScratch,
-	snapshot: Exclude<PathSnapshot, { kind: "missing" | "special" }>,
+	snapshot: Exclude<PathSnapshot, { kind: "missing" | "special" | "oversized" }>,
 ): string {
 	scratch.counter += 1;
 	// A symlink's target text is materialized as a regular file: `git diff --no-index`
@@ -505,6 +525,10 @@ function captureBaselineTree(repoRoot: string, tempDir: string): { tree: string;
 	}
 }
 
+function snapshotLimitError(rel: string, size: number, allowance: number): string {
+	return `untracked file ${rel} (${size} bytes) exceeds the ${allowance} byte baseline snapshot budget`;
+}
+
 /**
  * Snapshot the run's starting state. Returns `unavailable` outside a git worktree.
  * Writes no repository index or working-tree state; the baseline tree is created
@@ -573,12 +597,21 @@ export function captureRecoverablePatchBaseline(workspace: string): RecoverableP
 	if (captureError === undefined) {
 		try {
 			const output = git(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z", "--full-name"]);
+			let snapshotBytes = 0;
 			for (const rel of splitNulPaths(output)) {
 				try {
 					// Inspect without following symlinks (including ancestors) and without
 					// opening special files: an untracked FIFO or device would block forever.
-					const snapshot = inspectWorkspacePath(repoRoot, rel);
+					const allowance = Math.min(
+						MAX_RECOVERABLE_BASELINE_FILE_BYTES,
+						MAX_RECOVERABLE_BASELINE_TOTAL_BYTES - snapshotBytes,
+					);
+					const snapshot = inspectWorkspacePath(repoRoot, rel, allowance);
 					if (snapshot.kind === "missing" || snapshot.kind === "special") continue;
+					if (snapshot.kind === "oversized") {
+						captureError = snapshotLimitError(rel, snapshot.size, allowance);
+						break;
+					}
 					if (snapshot.kind === "symlink") {
 						untracked.set(rel, {
 							kind: "symlink",
@@ -593,6 +626,7 @@ export function captureRecoverablePatchBaseline(workspace: string): RecoverableP
 					const mirrorPath = path.join(mirrorDir, rel);
 					mkdirSync(path.dirname(mirrorPath), { recursive: true });
 					writeFileSync(mirrorPath, snapshot.contents);
+					snapshotBytes += snapshot.contents.length;
 					chmodSync(mirrorPath, snapshot.mode & 0o777);
 					untracked.set(rel, {
 						kind: "file",
@@ -807,7 +841,7 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 				// its pre-existing contents as a new file would make the net delta unfaithful.
 				if (baselineIgnoredPath(baseline.ignored, rel)) continue;
 				// Never open or diff a special file: a FIFO created by the run is not diffable.
-				if (snapshot.kind === "missing" || snapshot.kind === "special") continue;
+				if (snapshot.kind === "missing" || snapshot.kind === "special" || snapshot.kind === "oversized") continue;
 				const newPath = materializeSnapshot(scratch, snapshot);
 				const diff = newFileDiff(root, rel, newPath, snapshot.kind === "symlink");
 				appendPart(parts, files, rel, diff);
@@ -822,7 +856,7 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 			}
 			// A special file replacing a baseline path (for example a FIFO) is not
 			// diffable and must never be opened; skip it like a new special file.
-			if (snapshot.kind === "special") continue;
+			if (snapshot.kind === "special" || snapshot.kind === "oversized") continue;
 
 			// Present but no longer listed by `ls-files --others`: the path became ignored
 			// during the run. It is still this run's change, so compare it with the baseline.
