@@ -2748,7 +2748,8 @@
 						"searxng",
 						"keenable",
 						"specstream",
-						"sofya"
+						"sofya",
+						"contextdev"
 					],
 					"default": "auto"
 				},
@@ -2776,7 +2777,8 @@
 							"searxng",
 							"keenable",
 							"specstream",
-							"sofya"
+							"sofya",
+							"contextdev"
 						]
 					},
 					"description": "Ordered fallback web search providers after the active model native provider",
@@ -3246,7 +3248,8 @@
 						"searxng",
 						"keenable",
 						"specstream",
-						"sofya"
+						"sofya",
+						"contextdev"
 					],
 					"description": "Provider for web search tool",
 					"default": "auto"

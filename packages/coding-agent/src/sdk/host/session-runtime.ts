@@ -148,6 +148,8 @@ import {
 } from "./control/runtime-gate";
 import { ExternalPermissionRuntime } from "./external-permissions";
 import {
+	EXECUTION_APPROVAL_RESPONDER_CAPABILITY,
+	GATE_RESPONDER_CAPABILITY,
 	SessionSdkHost,
 	type SessionSdkHostOptions,
 	TURN_STREAM_CAPABILITY,
@@ -589,6 +591,7 @@ export class SessionSdkSessionRuntime {
 	readonly #capabilitiesDisposer?: () => void;
 	#transportStarted = false;
 	#transportStartPromise?: Promise<{ url: string }>;
+	readonly #connectionStateListeners = new Set<() => void>();
 
 	constructor(options: SessionSdkRuntimeOptions) {
 		this.transport = options.transport;
@@ -638,6 +641,7 @@ export class SessionSdkSessionRuntime {
 							connectionId,
 							new Set([...(this.#connectionCapabilities.get(connectionId) ?? []), ...frame.capabilities]),
 						);
+						this.#notifyConnectionStateChanged();
 					}
 					handler(connectionId, frame);
 				}),
@@ -648,6 +652,7 @@ export class SessionSdkSessionRuntime {
 			for (const controller of this.#btwControllers.get(connectionId) ?? []) controller.abort();
 			options.onDisconnected?.(connectionId);
 			this.host.handleDisconnect(connectionId);
+			this.#notifyConnectionStateChanged();
 		});
 		this.#capabilitiesDisposer = options.transport.onNegotiatedCapabilities?.((connectionId, negotiated) => {
 			if (options.connectionCapabilities && this.#connectionCapabilitiesProvider(connectionId) === undefined) return;
@@ -656,6 +661,7 @@ export class SessionSdkSessionRuntime {
 				connectionId,
 				new Set([...(this.#connectionCapabilities.get(connectionId) ?? []), ...negotiated]),
 			);
+			this.#notifyConnectionStateChanged();
 		});
 		this.#malformedDisposer = options.transport.onMalformedFrame?.((connectionId, message) => {
 			this.host.handleMalformedFrame(connectionId, message);
@@ -839,6 +845,49 @@ export class SessionSdkSessionRuntime {
 			throw error;
 		}
 		if (hostError !== undefined) throw hostError;
+	}
+
+	/**
+	 * Returns whether any connected client has the gate-responder capability,
+	 * indicating that workflow gates (autoresearch asks, ralplan approvals) can be answered.
+	 * Passive clients that only poll query endpoints do not negotiate this capability.
+	 */
+	hasRemoteGateAnswerChannel(): boolean {
+		return [...this.#connectionIds].some(
+			connectionId => this.#connectionCapabilitiesProvider(connectionId)?.has(GATE_RESPONDER_CAPABILITY) === true,
+		);
+	}
+
+	hasExecutionApprovalAnswerChannel(): boolean {
+		return [...this.#connectionIds].some(
+			connectionId =>
+				this.#connectionCapabilitiesProvider(connectionId)?.has(EXECUTION_APPROVAL_RESPONDER_CAPABILITY) === true,
+		);
+	}
+
+	/**
+	 * Register a listener that is called immediately and whenever the set of connected clients or their
+	 * capabilities changes. This allows callers to monitor whether a gate-answer channel
+	 * becomes available or unavailable.
+	 */
+	onConnectionStateChanged(listener: () => void): () => void {
+		this.#connectionStateListeners.add(listener);
+		try {
+			listener();
+		} catch (error) {
+			logger.warn("Connection state listener threw", { error });
+		}
+		return () => this.#connectionStateListeners.delete(listener);
+	}
+
+	#notifyConnectionStateChanged(): void {
+		for (const listener of this.#connectionStateListeners) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("Connection state listener threw", { error });
+			}
+		}
 	}
 
 	async registerWithBroker(writer: BrokerIndexWriter): Promise<void> {
@@ -2853,6 +2902,7 @@ async function resolveSdkWorkflowGate(
 	expectedSessionId: string | undefined,
 	idempotencyKey: string,
 	canResolve: () => boolean,
+	options: { executionApprovalVerified?: boolean } = {},
 ): Promise<unknown> {
 	if (!canResolve())
 		throw Object.assign(new Error("Workflow gate is no longer answerable."), { code: "resource_gone" });
@@ -2874,7 +2924,22 @@ async function resolveSdkWorkflowGate(
 		typeof clearPreparedTerminalization !== "function"
 	)
 		throw Object.assign(new Error("Workflow gates are unavailable for this session."), { code: "resource_gone" });
+	const pendingGate = workflowGate.listPendingGates?.().find(gate => gate.gate_id === id);
+	const executionApprovalGate =
+		pendingGate !== undefined &&
+		((pendingGate.stage === "deep-interview" && pendingGate.kind === "execution") ||
+			(pendingGate.stage === "ralplan" && pendingGate.kind === "approval"));
+	if (executionApprovalGate && options.executionApprovalVerified !== true) {
+		throw Object.assign(
+			new Error("Execution approval gates require authenticated human-origin proof from a trusted local client."),
+			{ code: "operation_prohibited" },
+		);
+	}
 	const response = { gate_id: id, answer, idempotency_key: idempotencyKey };
+	const resolutionOptions =
+		executionApprovalGate && options.executionApprovalVerified === true
+			? { resolutionOrigin: { kind: "human_approval" as const, channel: "sdk" as const } }
+			: undefined;
 	return await withWorkflowGateTransaction(workflowGate, id, async () => {
 		if (!canResolve())
 			throw Object.assign(new Error("Workflow gate is no longer answerable."), { code: "resource_gone" });
@@ -2898,7 +2963,7 @@ async function resolveSdkWorkflowGate(
 		if (!prepareTerminalization.call(workflowGate, id, "not_published", proofOwner))
 			throw Object.assign(new Error("Workflow gate is no longer answerable."), { code: "resource_gone" });
 		try {
-			const resolution = await resolveGate.call(workflowGate, response);
+			const resolution = await resolveGate.call(workflowGate, response, resolutionOptions);
 			if ((resolution as { status?: unknown }).status === "rejected")
 				clearPreparedTerminalization.call(workflowGate, id, proofOwner);
 			return resolution;
@@ -5035,7 +5100,7 @@ function createControlSurface(
 			);
 		},
 		answerAsk: (requestId, answer) => answerPendingAsk(ctx.sessionManager.getSessionId(), requestId, answer),
-		answerGate: async (id, response, expectedSessionId, idempotencyKey) =>
+		answerGate: async (id, response, expectedSessionId, idempotencyKey, gateOptions) =>
 			await trackGateResolution(
 				resolveSdkWorkflowGate(
 					ctx,
@@ -5045,6 +5110,7 @@ function createControlSurface(
 					expectedSessionId,
 					idempotencyKey ?? id,
 					canResolveGate,
+					gateOptions,
 				),
 			),
 		approvePlan: async (id, choice, expectedSessionId) =>
@@ -8480,6 +8546,24 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		const disposeWorkflowGate = ctx.workflowGate?.onGateEmitted?.(gate =>
 			runtime.emitEvent({ kind: "workflow_gate", payload: gate }),
 		);
+		// Ask admission and its live description consult the emitter, not the SDK
+		// transport. Hold one registration while this runtime has any responders.
+		let disposeAnswerChannel: (() => void) | undefined;
+		let disposeApprovalAnswerChannel: (() => void) | undefined;
+		const disposeConnectionState = runtime.onConnectionStateChanged(() => {
+			if (runtime.hasRemoteGateAnswerChannel()) {
+				disposeAnswerChannel ??= ctx.workflowGate?.registerRemoteGateAnswerChannel?.();
+			} else {
+				disposeAnswerChannel?.();
+				disposeAnswerChannel = undefined;
+			}
+			if (runtime.hasExecutionApprovalAnswerChannel()) {
+				disposeApprovalAnswerChannel ??= ctx.workflowGate?.registerExecutionApprovalAnswerChannel?.();
+			} else {
+				disposeApprovalAnswerChannel?.();
+				disposeApprovalAnswerChannel = undefined;
+			}
+		});
 		// Every fold (steer, chord, auto-background timer, `bash.background`)
 		// publishes one replayable `bash_folded` frame; `runtime.jobs.list`
 		// `foldReason` remains the source of truth clients reconcile against after
@@ -8514,6 +8598,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			externalPermissions.dispose();
 			if (externalPermissionsEnabled) ctx.setSdkPermissionProvider?.(undefined);
 			disposeWorkflowGate?.();
+			disposeConnectionState();
+			disposeAnswerChannel?.();
+			disposeAnswerChannel = undefined;
 			disposeFold?.();
 			disposeStream?.();
 		};

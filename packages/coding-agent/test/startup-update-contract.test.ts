@@ -5,6 +5,7 @@ import { exactRemoveDirectoryTree, snapshotDirectoryTree } from "@gajae-code/nat
 import { getAgentDir, hookFetch, postmortem, setAgentDir, TempDir } from "@gajae-code/utils";
 import { type Args, parseArgs } from "../src/cli/args";
 import {
+	FILE_LOCK_CLOUD_SYNC_HINT,
 	FileLockAcquireError,
 	FileLockStagingCleanupError,
 	FileLockTestHooks,
@@ -812,6 +813,11 @@ describe("startup update contract", () => {
 						expect(output).not.toContain("Session index is busy");
 						expect(output).not.toContain("Retry in a few seconds");
 						expect(output).not.toContain("SDK broker");
+					}
+					if (scenario.kind === "access_denied") {
+						expect(output).toContain(FILE_LOCK_CLOUD_SYNC_HINT);
+					} else {
+						expect(output).not.toContain("cloud-synced folder");
 					}
 					expect(process.exitCode).toBe(1);
 				} finally {

@@ -46,6 +46,8 @@ export const STATE_FLAGS_WITH_VALUES: ReadonlySet<string> = new Set([
 	"--limit",
 	"--expect-activated-at",
 	"--expect-state-sha256",
+	"--execution-boundary",
+	"--mission-id",
 ]);
 
 export const STATE_BOOLEAN_FLAGS: ReadonlySet<string> = new Set([

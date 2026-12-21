@@ -575,6 +575,214 @@ describe("provider onboarding setup core", () => {
 		expect(findProviderPreset("straitly-ai")?.id).toBe("straitly");
 	});
 
+	it("adds BF16 with automatic discovery", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "bf16", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					discovery?: unknown;
+					compat?: Record<string, unknown>;
+					models?: Array<{ id: string }>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.bf16;
+
+		expect(result.providerId).toBe("bf16");
+		expect(result.presetName).toBe("BF16");
+		expect(provider).toMatchObject({
+			baseUrl: "https://api.bf16.ai/v1",
+			api: "openai-completions",
+			apiKeyEnv: "BF16_API_KEY",
+			discovery: { type: "openai-models-list", outputModalities: ["text"] },
+			compat: {
+				supportsStore: false,
+				supportsReasoningEffort: true,
+				reasoningContentField: "reasoning_content",
+			},
+		});
+		expect(result.modelIds).toEqual([]);
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(provider?.models).toBeUndefined();
+		expect(findProviderPreset("bf16-ai")?.id).toBe("bf16");
+	});
+
+	it("discovers BF16 catalog limits, modalities, pricing, reasoning, and streams stateless Chat Completions", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "bf16", modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey("bf16", "test-key");
+		const catalogRows = [
+			{
+				id: "bf16/auto",
+				object: "model",
+				owned_by: "bf16",
+				name: "Smart Router (Balanced verification index & latency)",
+				context_length: 1_048_576,
+				max_output_tokens: 131_072,
+				input_modalities: ["text", "image"],
+				output_modalities: ["text"],
+				supports_reasoning: true,
+			},
+			{
+				id: "deepseek/deepseek-v4.1-flash-uncensored",
+				object: "model",
+				owned_by: "deepseek",
+				name: "DeepSeek V4.1 Flash 1214 (Uncensored)",
+				context_length: 1_048_576,
+				max_output_tokens: 131_072,
+				input_modalities: ["text", "image"],
+				output_modalities: ["text"],
+				supports_reasoning: true,
+				pricing: { prompt: "0.00000024", completion: "0.0000009", input_cache_read: "0.000000045" },
+			},
+			{
+				id: "deepseek/deepseek-v4.1-flash-uncensored-fast",
+				object: "model",
+				owned_by: "deepseek",
+				name: "DeepSeek V4.1 Flash 1214 Fast (Uncensored)",
+				context_length: 1_048_576,
+				max_output_tokens: 131_072,
+				input_modalities: ["text", "image"],
+				output_modalities: ["text"],
+				supports_reasoning: true,
+				pricing: { prompt: "0.00000028", completion: "0.00000112", input_cache_read: "0.000000055" },
+			},
+			{
+				id: "moonshotai/kimi-k3.1-pro-uncensored",
+				object: "model",
+				owned_by: "kimi",
+				name: "Kimi K3.1 Pro (Uncensored)",
+				context_length: 1_048_576,
+				max_output_tokens: 131_072,
+				input_modalities: ["text", "image"],
+				output_modalities: ["text"],
+				supports_reasoning: true,
+				pricing: { prompt: "0.00000195", completion: "0.0000069", input_cache_read: "0.00000028" },
+			},
+			{
+				id: "qwen/qwen4-35b-a3b-uncensored",
+				object: "model",
+				owned_by: "qwen",
+				name: "Qwen4 35B-A3B (Uncensored)",
+				context_length: 1_048_576,
+				max_output_tokens: 131_072,
+				input_modalities: ["text", "image"],
+				output_modalities: ["text"],
+				supports_reasoning: true,
+				pricing: { prompt: "0.000000058", completion: "0.00000034", input_cache_read: "0.00000002" },
+			},
+			{
+				id: "zai-org/glm-5.3-flash-uncensored",
+				object: "model",
+				owned_by: "glm",
+				name: "GLM-5.3 Flash Vision (Uncensored)",
+				context_length: 1_048_576,
+				max_output_tokens: 131_072,
+				input_modalities: ["text", "image"],
+				output_modalities: ["text"],
+				supports_reasoning: true,
+				pricing: { prompt: "0.0000003", completion: "0.00000112", input_cache_read: "0.000000065" },
+			},
+			{
+				id: "zai-org/glm-5.3-uncensored",
+				object: "model",
+				owned_by: "glm",
+				name: "GLM-5.3 Flagship (Uncensored)",
+				context_length: 1_048_576,
+				max_output_tokens: 131_072,
+				input_modalities: ["text"],
+				output_modalities: ["text"],
+				supports_reasoning: true,
+				pricing: { prompt: "0.00000135", completion: "0.0000042", input_cache_read: "0.00000025" },
+			},
+			{
+				id: "bf16/non-text-output-fixture",
+				object: "model",
+				owned_by: "bf16",
+				input_modalities: ["text"],
+				output_modalities: ["image"],
+			},
+		];
+		const requests: Record<string, unknown>[] = [];
+		using _hook = hookFetch(async (input, init) => {
+			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+			if (request.url === "https://api.bf16.ai/v1/models") {
+				return Response.json({ object: "list", data: catalogRows });
+			}
+			if (request.url !== "https://api.bf16.ai/v1/chat/completions") {
+				throw new Error(`Unexpected URL: ${request.url}`);
+			}
+			requests.push((await request.json()) as Record<string, unknown>);
+			return new Response(
+				'data: {"choices":[{"index":0,"delta":{"reasoning_content":"step 1"},"finish_reason":null}]}\n\n' +
+					'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n' +
+					"data: [DONE]\n\n",
+				{ headers: { "Content-Type": "text/event-stream" } },
+			);
+		});
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			await registry.refreshProvider("bf16", "online");
+			expect(registry.find("bf16", "bf16/non-text-output-fixture")).toBeUndefined();
+
+			const expectedPricing: Record<
+				string,
+				{ input: number; output: number; cacheRead: number; cacheWrite: number }
+			> = {
+				"bf16/auto": { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				"deepseek/deepseek-v4.1-flash-uncensored": { input: 0.24, output: 0.9, cacheRead: 0.045, cacheWrite: 0 },
+				"deepseek/deepseek-v4.1-flash-uncensored-fast": {
+					input: 0.28,
+					output: 1.12,
+					cacheRead: 0.055,
+					cacheWrite: 0,
+				},
+				"moonshotai/kimi-k3.1-pro-uncensored": { input: 1.95, output: 6.9, cacheRead: 0.28, cacheWrite: 0 },
+				"qwen/qwen4-35b-a3b-uncensored": { input: 0.058, output: 0.34, cacheRead: 0.02, cacheWrite: 0 },
+				"zai-org/glm-5.3-flash-uncensored": { input: 0.3, output: 1.12, cacheRead: 0.065, cacheWrite: 0 },
+				"zai-org/glm-5.3-uncensored": { input: 1.35, output: 4.2, cacheRead: 0.25, cacheWrite: 0 },
+			};
+			for (const [id, cost] of Object.entries(expectedPricing)) {
+				const model = registry.find("bf16", id);
+				expect(model).toMatchObject({
+					api: "openai-completions",
+					baseUrl: "https://api.bf16.ai/v1",
+					contextWindow: 1_048_576,
+					maxTokens: 131_072,
+					maxTokensSource: "discovered",
+					input: id === "zai-org/glm-5.3-uncensored" ? ["text"] : ["text", "image"],
+					reasoning: true,
+					cost,
+				});
+				expect(getSupportedEfforts(model!)).toContain(Effort.High);
+			}
+
+			const flagship = registry.find("bf16", "zai-org/glm-5.3-uncensored") as Model<"openai-completions">;
+			const response = await streamOpenAICompletions(
+				flagship,
+				{ messages: [{ role: "user", content: "Hello", timestamp: Date.now() }] },
+				{ apiKey: "test-key", reasoning: Effort.High },
+			).result();
+			expect(response.stopReason).toBe("stop");
+			expect(response.content).toMatchObject([
+				{ type: "thinking", thinking: "step 1" },
+				{ type: "text", text: "ok" },
+			]);
+			expect(requests).toHaveLength(1);
+			expect(requests[0]).toMatchObject({ model: "zai-org/glm-5.3-uncensored", reasoning_effort: "high" });
+			expect(requests[0]).not.toHaveProperty("store");
+		} finally {
+			await registry.dispose();
+			auth.close();
+		}
+	});
+
 	it("adds airub with per-model API routing", async () => {
 		const modelsPath = await tempModelsPath();
 		const result = await addApiCompatibleProvider({ preset: "airub", modelsPath });
@@ -730,6 +938,62 @@ describe("provider onboarding setup core", () => {
 		expect(result.modelIds).toEqual(seeded);
 		expect(provider?.models?.map(model => model.id)).toEqual(seeded);
 		expect(findProviderPreset("requesty-ai")?.id).toBe("requesty");
+	});
+
+	it("adds AIGROW with automatic discovery", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "aigrow", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					compat?: unknown;
+					discovery?: unknown;
+					models?: Array<{ id: string }>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.aigrow;
+
+		expect(result.providerId).toBe("aigrow");
+		expect(result.presetName).toBe("AIGROW");
+		expect(provider).toMatchObject({
+			baseUrl: "https://aigrow.gg/v1",
+			api: "openai-completions",
+			apiKeyEnv: "AIGROW_API_KEY",
+			discovery: { type: "openai-models-list", catalogFormat: "aigrow" },
+		});
+		expect(result.modelIds).toEqual([]);
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(provider?.models).toBeUndefined();
+		expect(findProviderPreset("aigrow-gg")?.id).toBe("aigrow");
+	});
+
+	it("keeps discovered AIGROW Claude models on Chat Completions and filters image-only rows", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "aigrow", apiKey: "test-aigrow-key", modelsPath });
+		const authStorage = await AuthStorage.create(getAgentDbPath());
+		using _hook = hookFetch(input => {
+			if (String(input) === "https://aigrow.gg/v1/models") {
+				return Response.json({
+					data: [{ id: "claude-haiku-5.5" }, { id: "anthropic/claude-sonnet-5.5" }, { id: "gpt-image-2.6-flare" }],
+				});
+			}
+			throw new Error(`Unexpected URL: ${String(input)}`);
+		});
+		try {
+			const registry = new ModelRegistry(authStorage, modelsPath);
+			await registry.refreshProvider("aigrow", "online");
+			for (const id of ["claude-haiku-5.5", "anthropic/claude-sonnet-5.5"]) {
+				expect(registry.find("aigrow", id)?.api).toBe("openai-completions");
+			}
+			expect(registry.find("aigrow", "gpt-image-2.6-flare")).toBeUndefined();
+		} finally {
+			authStorage.close();
+		}
 	});
 
 	it("adds Hopscotch with a seeded provider/model list and max_tokens", async () => {

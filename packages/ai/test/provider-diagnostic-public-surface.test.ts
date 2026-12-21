@@ -40,40 +40,60 @@ describe("public provider-diagnostic surface", () => {
 
 	it("keeps the code allowlist closed against any mutation reachable from the barrel", () => {
 		// Whatever a consumer can reach, it must not be able to teach the
-		// validator a new code.
-		for (const surface of [aiIndex, aiCore] as Array<Record<string, unknown>>) {
-			for (const value of Object.values(surface)) {
-				if (value instanceof Map) {
-					try {
-						(value as Map<string, string>).set(MARKER, "auth");
-					} catch {
-						// frozen or proxied: equally acceptable
+		// validator a new code. The writes land on live module state shared by
+		// every test in this process (model mappings, registries), so undo each
+		// one that succeeded.
+		const pollutedMaps: Map<string, string>[] = [];
+		const pollutedRecords: Record<string, unknown>[] = [];
+		try {
+			for (const surface of [aiIndex, aiCore] as Array<Record<string, unknown>>) {
+				for (const value of Object.values(surface)) {
+					if (value instanceof Map) {
+						const map = value as Map<string, string>;
+						if (map.has(MARKER)) continue;
+						try {
+							map.set(MARKER, "auth");
+							if (map.has(MARKER)) pollutedMaps.push(map);
+						} catch {
+							// frozen or proxied: equally acceptable
+						}
 					}
-				}
-				if (value && typeof value === "object" && !(value instanceof Map)) {
-					try {
-						(value as Record<string, unknown>)[MARKER] = "auth";
-					} catch {
-						// non-extensible: acceptable
+					if (value && typeof value === "object" && !(value instanceof Map)) {
+						const record = value as Record<string, unknown>;
+						if (Object.hasOwn(record, MARKER)) continue;
+						try {
+							record[MARKER] = "auth";
+							if (Object.hasOwn(record, MARKER)) pollutedRecords.push(record);
+						} catch {
+							// non-extensible: acceptable
+						}
 					}
 				}
 			}
-		}
 
-		expect(
-			sanitizeProviderDiagnostic({ category: "auth", code: MARKER, evidence: "structured_code" }),
-		).toBeUndefined();
-		expect(
-			sanitizeProviderDiagnostic({ category: "auth", httpStatus: 401, code: MARKER, evidence: "structured_code" }),
-		).toBeUndefined();
-		expect(
-			sanitizeProviderDiagnostic({
-				category: "unknown",
-				code: MARKER,
-				evidence: "structured_status",
-				httpStatus: 429,
-			}),
-		).toBeUndefined();
+			expect(
+				sanitizeProviderDiagnostic({ category: "auth", code: MARKER, evidence: "structured_code" }),
+			).toBeUndefined();
+			expect(
+				sanitizeProviderDiagnostic({
+					category: "auth",
+					httpStatus: 401,
+					code: MARKER,
+					evidence: "structured_code",
+				}),
+			).toBeUndefined();
+			expect(
+				sanitizeProviderDiagnostic({
+					category: "unknown",
+					code: MARKER,
+					evidence: "structured_status",
+					httpStatus: 429,
+				}),
+			).toBeUndefined();
+		} finally {
+			for (const map of pollutedMaps) map.delete(MARKER);
+			for (const record of pollutedRecords) delete record[MARKER];
+		}
 	});
 
 	it("returns a fresh validated snapshot from the carrier reader", () => {
