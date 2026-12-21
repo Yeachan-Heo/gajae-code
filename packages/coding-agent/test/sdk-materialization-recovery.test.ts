@@ -4,6 +4,7 @@ import { scheduler } from "node:timers/promises";
 import { Agent } from "@gajae-code/agent-core";
 import type { Api, AssistantMessage, Model } from "@gajae-code/ai";
 import { unregisterCustomApis } from "@gajae-code/ai/api-registry";
+import type { AuthCredentialSelector } from "@gajae-code/ai/core";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { materializeActiveModelProfileAssignments } from "@gajae-code/coding-agent/config/model-profile-activation";
 import { ModelRegistry, type ProviderConfigInput } from "@gajae-code/coding-agent/config/model-registry";
@@ -105,7 +106,7 @@ function model(id: string): Model<Api> {
 	return found;
 }
 
-function recoverySettings(): Settings {
+function recoverySettings(extra: { "session.resumeModelBehavior"?: "useCurrentDefault" } = {}): Settings {
 	return Settings.isolated({
 		"compaction.enabled": false,
 		"sessionMemory.mode": "off",
@@ -113,6 +114,7 @@ function recoverySettings(): Settings {
 		"fallback.circuitCooldownMs": 0,
 		"retry.baseDelayMs": 1,
 		"todo.reminders": false,
+		...extra,
 	});
 }
 
@@ -175,8 +177,17 @@ async function createInterruptedTarget(input: {
 	return { file, sessionId: target.sessionManager.getSessionId(), target };
 }
 
-async function createSdkSessionWithManager(manager: SessionManager, settings: Settings): Promise<AgentSession> {
+async function createSdkSessionWithManager(
+	manager: SessionManager,
+	settings: Settings,
+	options: {
+		preferredCredentialSelector?: { provider?: string; selector: AuthCredentialSelector; raw: string };
+	} = {},
+): Promise<AgentSession> {
 	const created = await createAgentSession({
+		...(options.preferredCredentialSelector
+			? { preferredCredentialSelector: options.preferredCredentialSelector }
+			: {}),
 		cwd: tempDir.path(),
 		agentDir: tempDir.path(),
 		authStorage,
@@ -351,6 +362,89 @@ describe("SDK model-profile materialization recovery", () => {
 			explicitHead: true,
 		});
 		expect(switching.getConfiguredModelChainState("default")?.identity).toBeUndefined();
+	});
+
+	it("releases a registered profile identity when interrupted materialization keeps the same selector", async () => {
+		const oldHead = model("old-head");
+		const chain = [selector(oldHead)];
+		expect(modelRegistry.getModelProfiles().has("codex-medium")).toBe(true);
+
+		const coldSettings = recoverySettings();
+		const coldTarget = await createInterruptedTarget({
+			settings: coldSettings,
+			oldModel: oldHead,
+			oldChain: chain,
+			newChain: chain,
+			oldOrigin: "profile-activation",
+			oldIdentity: "codex-medium",
+			profileName: "codex-medium",
+		});
+		const cold = await createSdkColdSession(coldTarget.file, coldSettings);
+		sessions.push(cold);
+		expect(cold.getActiveModelProfile()).toBeUndefined();
+		expect(cold.getConfiguredModelChainState("default")).toMatchObject({
+			entries: chain,
+			origin: "modelRoles",
+			explicitHead: true,
+		});
+		expect(cold.getConfiguredModelChainState("default")?.identity).toBeUndefined();
+
+		const switchSettings = recoverySettings();
+		const switchTarget = await createInterruptedTarget({
+			settings: switchSettings,
+			oldModel: oldHead,
+			oldChain: chain,
+			newChain: chain,
+			oldOrigin: "profile-activation",
+			oldIdentity: "codex-medium",
+			profileName: "codex-medium",
+		});
+		const switching = await openRecoverySwitchSession(switchSettings, oldHead);
+		expect(await switching.switchSession(switchTarget.file)).toBe(true);
+		expect(switching.getActiveModelProfile()).toBeUndefined();
+		expect(switching.getConfiguredModelChainState("default")).toMatchObject({
+			entries: chain,
+			origin: "modelRoles",
+			explicitHead: true,
+		});
+		expect(switching.getConfiguredModelChainState("default")?.identity).toBeUndefined();
+	});
+
+	it("leaves the transcript unchanged when useCurrentDefault selects another provider for an unresolved chain", async () => {
+		const oldHead = model("old-head");
+		const oldChain = [selector(oldHead)];
+		const missingChain = ["missing-provider/missing-head", "missing-provider/missing-fallback"];
+		await authStorage.set("anthropic", [
+			{
+				type: "oauth",
+				access: "token-test-primary",
+				refresh: "refresh-test-primary",
+				expires: Date.now() + 60 * 60_000,
+				email: "primary@example.test",
+			},
+		]);
+		const preferredRow = authStorage.exportSnapshot().credentials.find(entry => entry.provider === "anthropic");
+		if (!preferredRow) throw new Error("Expected an anthropic credential row");
+
+		const settings = recoverySettings({ "session.resumeModelBehavior": "useCurrentDefault" });
+		const target = await createInterruptedTarget({
+			settings,
+			oldModel: oldHead,
+			oldChain,
+			newChain: missingChain,
+		});
+		const before = await Bun.file(target.file).text();
+		const manager = await SessionManager.open(target.file);
+		const cold = await createSdkSessionWithManager(manager, settings, {
+			preferredCredentialSelector: {
+				selector: { kind: "id", value: String(preferredRow.id) },
+				raw: `id:${preferredRow.id}`,
+			},
+		});
+		sessions.push(cold);
+		expect(cold.model?.provider).toBe("anthropic");
+		expect(cold.getConfiguredModelChain("default")).toEqual(oldChain);
+		expect(await Bun.file(target.file).text()).toBe(before);
 	});
 
 	it("keeps read-only runtime recovery equal to the persisted chain without writing", async () => {

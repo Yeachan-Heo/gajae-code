@@ -327,7 +327,6 @@ export function isInterruptedModelProfileMaterialization(input: {
 	const currentDefaultEntries = normalizeModelSelectorValue(input.currentDefaultEntries);
 	if (currentDefaultEntries.length === 0) return false;
 	const persisted = normalizeMaterializationChain(input.persistedChain);
-	if (util.isDeepStrictEqual(persisted.entries, currentDefaultEntries)) return false;
 	const expectedDigest = modelProfileMaterializationReceiptDigest({
 		sessionId: input.sessionId,
 		previousChainEntryId: normalizeMaterializationChainEntryId(input.persistedChainEntryId),

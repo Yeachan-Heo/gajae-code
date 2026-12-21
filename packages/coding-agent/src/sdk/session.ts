@@ -2833,12 +2833,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// defaultRoleSpec.model already comes from modelRegistry.getAvailable(),
 				// so re-validating auth here just repeats the expensive lookup path.
 				model = settingsDefaultModel;
-				if (interruptedMaterialization && defaultModelEntries.length > 0) {
-					recoveredMaterializationDefaultChain = {
-						entries: [...defaultModelEntries],
-						activeIndex: 0,
-						skips: [],
-					};
+				if (interruptedMaterialization) {
+					const entries = defaultModelEntries.length > 0 ? [...defaultModelEntries] : [...settingsDefaultEntries];
+					if (entries.length > 0) {
+						recoveredMaterializationDefaultChain = {
+							entries,
+							activeIndex: 0,
+							skips: [],
+						};
+					}
 				}
 			});
 		}
@@ -6533,18 +6536,20 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Materialization committed the new default chain before the interrupted session append.
 		// Make that chain effective for the first turn; read-only snapshots keep it in memory only.
 		if (interruptedMaterialization && !hasExplicitModel && model && !recoveredSessionDefault) {
-			const entries =
-				recoveredMaterializationDefaultChain?.entries ??
-				(defaultModelEntries.length === 0 ? settingsDefaultEntries : undefined);
-			if (entries && entries.length > 0) {
-				const activeIndex = recoveredMaterializationDefaultChain?.activeIndex ?? 0;
-				const skips = recoveredMaterializationDefaultChain?.skips ?? [];
+			const recovered = recoveredMaterializationDefaultChain;
+			if (recovered && recovered.entries.length > 0) {
 				if (sessionManager.isReadOnlySnapshot()) {
-					session.installRecoveredDefaultFallbackChain(entries, undefined, activeIndex, skips, {
-						emitResolutionEvent: false,
-					});
+					session.installRecoveredDefaultFallbackChain(
+						recovered.entries,
+						undefined,
+						recovered.activeIndex,
+						recovered.skips,
+						{
+							emitResolutionEvent: false,
+						},
+					);
 				} else {
-					session.setConfiguredModelChain("default", entries, "modelRoles");
+					session.setConfiguredModelChain("default", recovered.entries, "modelRoles");
 				}
 			}
 		}
