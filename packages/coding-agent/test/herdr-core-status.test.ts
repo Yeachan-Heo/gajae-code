@@ -5,6 +5,9 @@ import {
 	type HerdrCoreStatus,
 	installHerdrCoreStatusReporter,
 	isHerdrCoreTerminal,
+	isOsc7501StatusTerminal,
+	isOsc7501Suppressed,
+	isTernOsc7501Terminal,
 	writeFullySync,
 } from "../src/utils/herdr-core-status";
 import type { HerdrSessionEvent } from "../src/utils/herdr-pane";
@@ -47,6 +50,54 @@ describe("isHerdrCoreTerminal", () => {
 		expect(isHerdrCoreTerminal({ env: { HC_TERMINAL_ID: "  " }, isTTY: () => true })).toBe(false);
 		// A nested `gjc -p` inherits the id but its stdout is a captured pipe.
 		expect(isHerdrCoreTerminal({ env: { HC_TERMINAL_ID: "t7" }, isTTY: () => false })).toBe(false);
+	});
+});
+
+describe("isTernOsc7501Terminal and isOsc7501StatusTerminal", () => {
+	it("matches TERM_PROGRAM=tern case-insensitively on a direct TTY", () => {
+		expect(isTernOsc7501Terminal({ env: { TERM_PROGRAM: "tern" }, isTTY: () => true })).toBe(true);
+		expect(isTernOsc7501Terminal({ env: { TERM_PROGRAM: "Tern" }, isTTY: () => true })).toBe(true);
+		expect(isTernOsc7501Terminal({ env: { TERM_PROGRAM: "tern" }, isTTY: () => false })).toBe(false);
+		expect(isTernOsc7501Terminal({ env: { TERM_PROGRAM: "kitty" }, isTTY: () => true })).toBe(false);
+	});
+
+	it("suppresses Tern OSC 7501 inside multiplexers where raw OSC does not pass through", () => {
+		for (const muxEnv of [
+			{ TMUX: "/tmp/tmux-1000/default,123,0" },
+			{ TMUX_PANE: "%1" },
+			{ STY: "1234.pts-0.host" },
+			{ ZELLIJ: "1" },
+			{ TERM: "tmux-256color" },
+			{ TERM: "screen-256color" },
+		]) {
+			expect(
+				isTernOsc7501Terminal({
+					env: { TERM_PROGRAM: "tern", ...muxEnv },
+					isTTY: () => true,
+				}),
+			).toBe(false);
+		}
+	});
+
+	it("honors GJC_OSC7501 and PI_OSC7501 opt-out for both herdr-core and Tern", () => {
+		for (const disabled of ["0", "false", "OFF", " off "]) {
+			expect(isOsc7501Suppressed({ GJC_OSC7501: disabled })).toBe(true);
+			expect(isOsc7501Suppressed({ PI_OSC7501: disabled })).toBe(true);
+			expect(
+				isOsc7501StatusTerminal({
+					env: { TERM_PROGRAM: "tern", GJC_OSC7501: disabled },
+					isTTY: () => true,
+				}),
+			).toBe(false);
+			expect(
+				isOsc7501StatusTerminal({
+					env: { HC_TERMINAL_ID: "t7", GJC_OSC7501: disabled },
+					isTTY: () => true,
+				}),
+			).toBe(false);
+		}
+		expect(isOsc7501StatusTerminal({ env: { TERM_PROGRAM: "tern" }, isTTY: () => true })).toBe(true);
+		expect(isOsc7501StatusTerminal({ env: { HC_TERMINAL_ID: "t7" }, isTTY: () => true })).toBe(true);
 	});
 });
 
@@ -155,6 +206,53 @@ describe("installHerdrCoreStatusReporter", () => {
 		} finally {
 			process.removeListener("exit", reporter.release);
 		}
+	});
+
+	it("reports inside a direct Tern terminal and emits blocked/clear lifecycle transitions", () => {
+		const source = eventSource();
+		const writes: string[] = [];
+		const syncWrites: string[] = [];
+		const reporter = installHerdrCoreStatusReporter(source.subscribe, {
+			interactive: true,
+			env: { TERM_PROGRAM: "tern" },
+			isTTY: () => true,
+			write: data => writes.push(data),
+			writeSync: data => syncWrites.push(data),
+		});
+		if (!reporter) throw new Error("expected a reporter inside a Tern terminal");
+		try {
+			source.emit({ type: "agent_start" });
+			source.emit({ type: "tool_execution_start", toolName: "ask" });
+			source.emit({ type: "tool_execution_end", toolName: "ask" });
+			source.emit({ type: "agent_end" });
+			reporter.release();
+			expect(writes).toEqual(reports("idle", "working", "blocked", "working", "idle"));
+			expect(syncWrites).toEqual(reports("clear"));
+		} finally {
+			process.removeListener("exit", reporter.release);
+		}
+	});
+
+	it("stays disabled in non-interactive, non-TTY, multiplexed, or opted-out Tern sessions", () => {
+		const source = eventSource();
+		const writes: string[] = [];
+		const cases = [
+			{ interactive: false, env: { TERM_PROGRAM: "tern" }, isTTY: () => true },
+			{ interactive: true, env: { TERM_PROGRAM: "tern" }, isTTY: () => false },
+			{
+				interactive: true,
+				env: { TERM_PROGRAM: "tern", TMUX: "/tmp/tmux-1000/default,1,0" },
+				isTTY: () => true,
+			},
+			{ interactive: true, env: { TERM_PROGRAM: "tern", GJC_OSC7501: "0" }, isTTY: () => true },
+		];
+		for (const options of cases) {
+			expect(
+				installHerdrCoreStatusReporter(source.subscribe, { ...options, write: d => writes.push(d) }),
+			).toBeNull();
+		}
+		expect(source.attached).toBe(false);
+		expect(writes).toEqual([]);
 	});
 });
 
