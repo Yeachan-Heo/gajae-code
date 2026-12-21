@@ -8,6 +8,7 @@ import { getBundledModel } from "@gajae-code/ai/models";
 import { AsyncJobManager } from "@gajae-code/coding-agent/async/job-manager";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { resolveConfiguredAmbiguityThreshold } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-threshold";
 import { modeStatePath } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
@@ -449,6 +450,14 @@ test("project-isolated clone and snapshot reject target cwds whose project setti
 		/skipProjectSettings cannot use the project settings directory/,
 	);
 	expect(await listFiles(conflictCwd)).toEqual(before);
+});
+
+test("a supplied activation profile cannot reintroduce the current project's YAML", async () => {
+	const f = await fixture();
+	const profile = path.join(f.cwd, ".gjc");
+	await Bun.write(path.join(profile, "config.yml"), "gjc:\n  deepInterview:\n    ambiguityThreshold: 0.7\n");
+	expect(await resolveConfiguredAmbiguityThreshold(f.cwd, profile, true)).toBeUndefined();
+	expect((await resolveConfiguredAmbiguityThreshold(f.cwd, profile))?.threshold).toBe(0.7);
 });
 
 test("project-isolated deep-interview activation skips project settings and uses the agent profile", async () => {

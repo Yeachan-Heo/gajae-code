@@ -362,13 +362,12 @@ export async function resolveWorkflowSetting<T>(
 	// host's legacy override - the migration deliberately refuses to consume
 	// the machine-global source for custom scopes, so it stays present and
 	// would defeat profile isolation if applied here.
+	// The orphan config-root file can alias project settings. An isolated lookup
+	// cannot prove otherwise without probing the project, so only use profile YAML.
 	const agentLayerIsGlobal =
-		options.agentDir === undefined || path.resolve(options.agentDir) === path.resolve(getAgentDir());
-	if (
-		agentLayerIsGlobal &&
-		(!skipProjectSettings || projectSettingsJson !== agentSettingsJson) &&
-		(await legacySourceExists(agentSettingsJson))
-	) {
+		!skipProjectSettings &&
+		(options.agentDir === undefined || path.resolve(options.agentDir) === path.resolve(getAgentDir()));
+	if (agentLayerIsGlobal && (await legacySourceExists(agentSettingsJson))) {
 		legacyCandidates.push({
 			layer: "agent-config",
 			format: "json",
@@ -389,7 +388,9 @@ export async function resolveWorkflowSetting<T>(
 	const candidates = [
 		...(skipProjectSettings ? [] : [LAYER_CANDIDATES[0]!]),
 		...legacyCandidates.filter(candidate => candidate.layer === "project-config"),
-		agentCandidate,
+		...(!skipProjectSettings || path.resolve(options.agentDir ?? getAgentDir()) !== path.resolve(gjcRoot(cwd))
+			? [agentCandidate]
+			: []),
 		...legacyCandidates.filter(candidate => candidate.layer === "agent-config"),
 	];
 	for (const candidate of candidates) {
