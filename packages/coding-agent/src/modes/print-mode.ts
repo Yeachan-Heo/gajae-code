@@ -136,8 +136,14 @@ function formatContextOverflowError(message: AssistantMessage, autoCompactionEna
  * normal successful output untouched.
  */
 function isExhaustedRateLimitFailure(message: AssistantMessage | undefined): boolean {
-	if (!message || message.stopReason !== "error") return false;
-	if (message.errorStatus === 429) return true;
+	if (message?.stopReason !== "error") return false;
+	if (
+		message.errorStatus === 429 ||
+		message.transportFailure?.status === 429 ||
+		message.providerDiagnostic?.httpStatus === 429
+	) {
+		return true;
+	}
 	return /(^|\D)429(\D|$)|rate.?limit|too many requests|usage limit/i.test(message.errorMessage ?? "");
 }
 

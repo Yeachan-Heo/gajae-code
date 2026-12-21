@@ -1,0 +1,387 @@
+/** Print-mode recoverable-patch exposure on exhausted HTTP 429 exits (#8688). */
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { AssistantMessage, Message } from "@gajae-code/ai";
+import { createMockModel, registerMockApi } from "@gajae-code/ai/providers/mock";
+import { Settings } from "../src/config/settings";
+import { runPrintMode } from "../src/modes/print-mode";
+import { createAgentSession } from "../src/sdk";
+import type { AgentSession } from "../src/session/agent-session";
+import { AuthStorage } from "../src/session/auth-storage";
+import { SessionManager } from "../src/session/session-manager";
+
+const dirs: string[] = [];
+const savedPatchFileEnv = process.env.GJC_RECOVERABLE_PATCH_FILE;
+
+function tempDir(prefix: string): string {
+	const dir = mkdtempSync(path.join(os.tmpdir(), `gjc-recoverable-print-${prefix}-`));
+	dirs.push(dir);
+	return dir;
+}
+
+function git(cwd: string, args: string[]): string {
+	return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+}
+
+function initRepo(): string {
+	const repo = tempDir("repo");
+	git(repo, ["init", "-q"]);
+	git(repo, ["config", "user.email", "test@example.com"]);
+	git(repo, ["config", "user.name", "test"]);
+	writeFileSync(path.join(repo, "tracked.txt"), "line-1\n");
+	git(repo, ["add", "."]);
+	git(repo, ["commit", "-qm", "init"]);
+	return repo;
+}
+
+function makeAssistantMessage(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text: "draft" }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		stopReason: "stop",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		timestamp: Date.now(),
+		...overrides,
+	};
+}
+
+function installStreamMocks(): { stdout: string[]; stderr: string[] } {
+	const stdout: string[] = [];
+	const stderr: string[] = [];
+	const invoke = (args: unknown[], error?: Error): void => {
+		const callback = args[args.length - 1];
+		if (typeof callback === "function") callback(error);
+	};
+	vi.spyOn(process.stdout, "write").mockImplementation((...args: unknown[]) => {
+		const chunk = args[0];
+		if (typeof chunk === "string" && chunk.length > 0) stdout.push(chunk);
+		invoke(args);
+		return true;
+	});
+	vi.spyOn(process.stderr, "write").mockImplementation((...args: unknown[]) => {
+		stderr.push(String(args[0]));
+		invoke(args);
+		return true;
+	});
+	return { stdout, stderr };
+}
+
+function createTrackingSession(options: {
+	cwd: string;
+	onPrompt: (append: (message: Message) => void) => void | Promise<void>;
+	onDispose?: () => void;
+}): { session: AgentSession; onDisposeEvents: string[] } {
+	const messages: Message[] = [];
+	const manager = SessionManager.inMemory(options.cwd);
+	let onEvent: ((event: unknown) => void) | undefined;
+	const onDisposeEvents: string[] = [];
+	const append = (message: Message): void => {
+		messages.push(message);
+		manager.appendMessage(message);
+	};
+	const session = {
+		configWarnings: [],
+		state: { messages },
+		sessionManager: {
+			getHeader: () => undefined,
+			getCwd: () => options.cwd,
+			getLeafId: () => manager.getLeafId(),
+			getBranch: () => manager.getBranch(),
+			getEntry: (id: string) => manager.getEntry(id),
+		},
+		extensionRunner: undefined,
+		setSlashCommands: () => {},
+		subscribe: (listener: (event: unknown) => void) => {
+			onEvent = listener;
+			return () => {
+				onEvent = undefined;
+			};
+		},
+		prompt: async () => {
+			const user: Message = { role: "user", content: [{ type: "text", text: "prompt" }], timestamp: Date.now() };
+			append(user);
+			await options.onPrompt(message => {
+				append(message);
+				onEvent?.({ type: "message_end", message });
+			});
+		},
+		dispose: async () => {
+			onDisposeEvents.push("dispose:start");
+			options.onDispose?.();
+			onDisposeEvents.push("dispose:end");
+		},
+	} as unknown as AgentSession;
+	return { session, onDisposeEvents };
+}
+
+afterEach(() => {
+	vi.restoreAllMocks();
+	process.exitCode = 0;
+	if (savedPatchFileEnv === undefined) delete process.env.GJC_RECOVERABLE_PATCH_FILE;
+	else process.env.GJC_RECOVERABLE_PATCH_FILE = savedPatchFileEnv;
+	while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+describe("print-mode recoverable patch on exhausted 429", () => {
+	it("exposes only metadata before teardown, preserves exit status, and never logs patch contents", async () => {
+		const repo = initRepo();
+		const replay = tempDir("replay");
+		cpSync(repo, replay, { recursive: true });
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		const streams = installStreamMocks();
+		let patchPresentAtDispose = false;
+		let metadataPresentAtDispose = false;
+		const tracking = createTrackingSession({
+			cwd: repo,
+			onPrompt: append => {
+				writeFileSync(path.join(repo, "tracked.txt"), "line-1\nrun-edit\n");
+				writeFileSync(path.join(repo, "new-file.txt"), "created by the run\n");
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+			onDispose: () => {
+				patchPresentAtDispose = existsSync(patchPath);
+				metadataPresentAtDispose = streams.stderr.some(line => line.includes("Recoverable patch written to"));
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "text", initialMessage: "do work" });
+
+		expect(process.exitCode).toBe(1);
+		expect(patchPresentAtDispose).toBe(true);
+		expect(metadataPresentAtDispose).toBe(true);
+		expect(tracking.onDisposeEvents).toEqual(["dispose:start", "dispose:end"]);
+		expect(streams.stderr.join("")).toContain(`Recoverable patch written to ${patchPath}`);
+		const patch = readFileSync(patchPath, "utf8");
+		expect(patch).toContain("+run-edit");
+		expect(patch).toContain("+created by the run");
+		const visibleOutput = [...streams.stdout, ...streams.stderr].join("");
+		expect(visibleOutput).not.toContain("run-edit");
+		expect(visibleOutput).not.toContain("created by the run");
+
+		const patchFile = path.join(tempDir("apply"), "run.patch");
+		writeFileSync(patchFile, patch);
+		git(replay, ["apply", "--check", patchFile]);
+		git(replay, ["apply", patchFile]);
+		expect(readFileSync(path.join(replay, "tracked.txt"), "utf8")).toBe("line-1\nrun-edit\n");
+		expect(readFileSync(path.join(replay, "new-file.txt"), "utf8")).toBe("created by the run\n");
+	});
+
+	it("emits JSON patch metadata without patch contents while keeping the 429 failure", async () => {
+		const repo = initRepo();
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		const streams = installStreamMocks();
+		const tracking = createTrackingSession({
+			cwd: repo,
+			onPrompt: append => {
+				writeFileSync(path.join(repo, "tracked.txt"), "line-1\nrun-edit\n");
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorMessage: "rate limited",
+						transportFailure: { kind: "transport", status: 429 },
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "json", initialMessage: "do work" });
+
+		expect(process.exitCode).toBe(1);
+		const events = streams.stdout
+			.join("")
+			.split("\n")
+			.filter(Boolean)
+			.map(line => JSON.parse(line) as { type?: string; status?: string; file?: string; error?: string });
+		const failed = events.find(event => event.type === "message_end");
+		const recovered = events.find(event => event.type === "recoverable_patch");
+		expect(failed).toBeDefined();
+		expect(recovered).toMatchObject({ type: "recoverable_patch", status: "patch", file: patchPath });
+		expect(JSON.stringify(events)).not.toContain("+run-edit");
+	});
+
+	it("does not emit recovery metadata after a transient 429 recovers into a successful run", async () => {
+		const repo = initRepo();
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		const streams = installStreamMocks();
+		const tracking = createTrackingSession({
+			cwd: repo,
+			onPrompt: append => {
+				writeFileSync(path.join(repo, "tracked.txt"), "line-1\nrun-edit\n");
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+				append(makeAssistantMessage({ content: [{ type: "text", text: "recovered answer" }] }));
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "text", initialMessage: "do work" });
+
+		expect(process.exitCode).toBe(0);
+		expect(streams.stdout.join("")).toContain("recovered answer");
+		expect([...streams.stdout, ...streams.stderr].join("")).not.toContain("Recoverable patch");
+		expect(existsSync(patchPath)).toBe(false);
+	});
+
+	it("reports a collection failure distinctly without masking the 429 status", async () => {
+		const repo = initRepo();
+		const directoryTarget = tempDir("patch-dir");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = directoryTarget;
+		const streams = installStreamMocks();
+		const tracking = createTrackingSession({
+			cwd: repo,
+			onPrompt: append => {
+				writeFileSync(path.join(repo, "tracked.txt"), "line-1\nrun-edit\n");
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "json", initialMessage: "do work" });
+
+		expect(process.exitCode).toBe(1);
+		const events = streams.stdout
+			.join("")
+			.split("\n")
+			.filter(Boolean)
+			.map(line => JSON.parse(line) as { type?: string; status?: string; error?: string });
+		const recovered = events.find(event => event.type === "recoverable_patch");
+		expect(recovered).toMatchObject({ type: "recoverable_patch", status: "collection-failed" });
+		expect(recovered?.error?.length ?? 0).toBeGreaterThan(0);
+		expect(streams.stderr.join("")).toContain("Recoverable patch could not be written");
+	});
+
+	it("recovers edits made by a real AgentSession before exhausted 429 retries terminate the run", async () => {
+		const repo = initRepo();
+		const replay = tempDir("replay");
+		cpSync(repo, replay, { recursive: true });
+		const agentDir = tempDir("agent");
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		const streams = installStreamMocks();
+		registerMockApi();
+		const authStorage = await AuthStorage.create(path.join(agentDir, "auth.db"));
+		let calls = 0;
+		const mock = createMockModel({
+			handler: () => {
+				calls += 1;
+				if (calls === 1) {
+					return {
+						content: [
+							{
+								type: "toolCall" as const,
+								name: "write",
+								arguments: { path: "tracked.txt", content: "line-1\nrun-edit\n" },
+							},
+						],
+					};
+				}
+				return {
+					content: [],
+					stopReason: "error" as const,
+					transportFailure: { kind: "transport" as const, status: 429 },
+				};
+			},
+		});
+		authStorage.setRuntimeApiKey(mock.model.provider, "test-key");
+		try {
+			const created = await createAgentSession({
+				cwd: repo,
+				agentDir,
+				sessionManager: SessionManager.inMemory(repo),
+				authStorage,
+				settings: Settings.isolated({
+					"compaction.enabled": false,
+					"retry.enabled": true,
+					"retry.maxRetries": 1,
+					"retry.baseDelayMs": 1,
+					"retry.maxDelayMs": 1,
+					"async.enabled": false,
+				}),
+				model: mock.model,
+				disableExtensionDiscovery: true,
+				extensions: [],
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				sdkHostModeSupported: false,
+				notificationHostModeSupported: false,
+				toolNames: ["write"],
+			});
+
+			await runPrintMode(created.session, { mode: "text", initialMessage: "edit tracked.txt" });
+
+			expect(process.exitCode).toBe(1);
+			expect(calls).toBe(3);
+			expect(existsSync(patchPath)).toBe(true);
+			expect(streams.stderr.join("")).toContain(`Recoverable patch written to ${patchPath}`);
+			const patchFile = path.join(tempDir("apply"), "run.patch");
+			writeFileSync(patchFile, readFileSync(patchPath));
+			git(replay, ["apply", "--check", patchFile]);
+			git(replay, ["apply", patchFile]);
+			expect(readFileSync(path.join(replay, "tracked.txt"), "utf8")).toBe("line-1\nrun-edit\n");
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	it("reports empty net changes separately from a collection failure", async () => {
+		const repo = initRepo();
+		const streams = installStreamMocks();
+		const tracking = createTrackingSession({
+			cwd: repo,
+			onPrompt: append => {
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "text", initialMessage: "do work" });
+
+		expect(process.exitCode).toBe(1);
+		expect(streams.stderr.join("")).toContain("No net workspace changes to recover.");
+	});
+});

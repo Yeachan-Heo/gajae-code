@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -32,6 +32,23 @@ function initRepo(): string {
 	return repo;
 }
 
+function copyWorkspace(repo: string): string {
+	const replay = tempDir("replay");
+	cpSync(repo, replay, { recursive: true });
+	return replay;
+}
+
+function applyPatch(repo: string, patch: string): void {
+	const patchFile = path.join(tempDir("patch"), "run.patch");
+	writeFileSync(patchFile, patch);
+	git(repo, ["apply", "--check", patchFile]);
+	git(repo, ["apply", patchFile]);
+}
+
+function workspaceStatus(repo: string): string {
+	return git(repo, ["status", "--porcelain=v2", "--untracked-files=all"]);
+}
+
 afterEach(() => {
 	while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true });
 });
@@ -43,44 +60,52 @@ describe("recoverable patch after an exhausted rate-limit exit", () => {
 		writeFileSync(path.join(repo, "tracked.txt"), "line-1\npre-existing\n");
 		writeFileSync(path.join(repo, "scratch.txt"), "pre-existing scratch\n");
 
+		const indexPath = path.join(repo, ".git", "index");
+		const indexBefore = readFileSync(indexPath);
 		const baseline = captureRecoverablePatchBaseline(repo);
 		try {
+			const replay = copyWorkspace(repo);
+
 			// The run's own edits.
 			writeFileSync(path.join(repo, "tracked.txt"), "line-1\npre-existing\nrun-edit\n");
 			writeFileSync(path.join(repo, "new-file.txt"), "created by the run\n");
+			const statusBeforeCollect = workspaceStatus(repo);
 
 			const result = collectRecoverablePatch(baseline);
 			expect(result.status).toBe("patch");
 			if (result.status !== "patch") return;
-			expect(result.files.sort()).toEqual(["new-file.txt", "tracked.txt"]);
+
+			// Collection is read-only: the real index and working tree are untouched.
+			expect(readFileSync(indexPath)).toEqual(indexBefore);
+			expect(workspaceStatus(repo)).toBe(statusBeforeCollect);
+
+			expect(result.files).toEqual(["new-file.txt", "tracked.txt"]);
 			expect(result.patch).toContain("+run-edit");
 			expect(result.patch).toContain("+created by the run");
 			expect(result.patch).not.toContain("+pre-existing");
 			expect(result.patch).not.toContain("scratch.txt");
 
 			// Apply the recovered patch to a copy of the run's starting baseline.
-			const replay = tempDir("replay");
-			git(path.dirname(repo), ["clone", "-q", repo, replay]);
-			writeFileSync(path.join(replay, "tracked.txt"), "line-1\npre-existing\n");
-			const patchFile = path.join(tempDir("patch"), "run.patch");
-			writeFileSync(patchFile, result.patch);
-			git(replay, ["apply", patchFile]);
-
+			applyPatch(replay, result.patch);
 			expect(readFileSync(path.join(replay, "tracked.txt"), "utf8")).toBe("line-1\npre-existing\nrun-edit\n");
 			expect(readFileSync(path.join(replay, "new-file.txt"), "utf8")).toBe("created by the run\n");
+			expect(readFileSync(path.join(replay, "scratch.txt"), "utf8")).toBe("pre-existing scratch\n");
 		} finally {
 			disposeRecoverablePatchBaseline(baseline);
 		}
 	});
 
-	test("reports no net change when the run reverts to its baseline", () => {
+	test("reports no net change when the run reverts tracked and untracked edits to baseline", () => {
 		const repo = initRepo();
 		writeFileSync(path.join(repo, "tracked.txt"), "line-1\npre-existing\n");
+		writeFileSync(path.join(repo, "scratch.txt"), "pre-existing scratch\n");
 		const baseline = captureRecoverablePatchBaseline(repo);
 		try {
 			writeFileSync(path.join(repo, "tracked.txt"), "line-1\npre-existing\nrun-edit\n");
+			writeFileSync(path.join(repo, "scratch.txt"), "run scratch\n");
 			// A deliberate reversion to the starting state is not a change.
 			writeFileSync(path.join(repo, "tracked.txt"), "line-1\npre-existing\n");
+			writeFileSync(path.join(repo, "scratch.txt"), "pre-existing scratch\n");
 			expect(collectRecoverablePatch(baseline)).toEqual({ status: "empty" });
 		} finally {
 			disposeRecoverablePatchBaseline(baseline);
@@ -106,18 +131,151 @@ describe("recoverable patch after an exhausted rate-limit exit", () => {
 			reason: "workspace is not a git work tree with a baseline commit",
 		});
 	});
-});
 
-test("a clean baseline does not require stash objects and still captures tracked edits", () => {
-	const repo = initRepo();
-	const baseline = captureRecoverablePatchBaseline(repo);
-	try {
-		mkdirSync(path.join(repo, "nested"));
-		writeFileSync(path.join(repo, "nested", "added.txt"), "added\n");
-		const result = collectRecoverablePatch(baseline);
-		expect(result.status).toBe("patch");
-		if (result.status === "patch") expect(result.files).toEqual(["nested/added.txt"]);
-	} finally {
-		disposeRecoverablePatchBaseline(baseline);
-	}
+	test("captures binary edits and new binary files with applicable patches", () => {
+		const repo = initRepo();
+		const trackedBinary = Buffer.from([0x00, 0x01, 0x02, 0xff]);
+		writeFileSync(path.join(repo, "binary.bin"), trackedBinary);
+		git(repo, ["add", "."]);
+		git(repo, ["commit", "-qm", "add binary"]);
+
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			const replay = copyWorkspace(repo);
+			const updatedBinary = Buffer.from([0x00, 0x09, 0x02, 0xff]);
+			const createdBinary = Buffer.from([0x7f, 0x45, 0x4c, 0x46]);
+			writeFileSync(path.join(repo, "binary.bin"), updatedBinary);
+			writeFileSync(path.join(repo, "new.bin"), createdBinary);
+
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("patch");
+			if (result.status !== "patch") return;
+			expect(result.files).toEqual(["binary.bin", "new.bin"]);
+
+			applyPatch(replay, result.patch);
+			expect(readFileSync(path.join(replay, "binary.bin"))).toEqual(updatedBinary);
+			expect(readFileSync(path.join(replay, "new.bin"))).toEqual(createdBinary);
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test("normalizes paths for subdirectory runs and preserves header-like hunk content", () => {
+		const repo = initRepo();
+		mkdirSync(path.join(repo, "sub"));
+		writeFileSync(path.join(repo, "sub", "tracked.txt"), "tracked\n");
+		writeFileSync(path.join(repo, "sub", "notes.txt"), "-- original\n");
+		git(repo, ["add", "."]);
+		git(repo, ["commit", "-qm", "add sub files"]);
+
+		const baseline = captureRecoverablePatchBaseline(path.join(repo, "sub"));
+		try {
+			const replay = copyWorkspace(repo);
+			writeFileSync(path.join(repo, "sub", "tracked.txt"), "tracked\nrun\n");
+			writeFileSync(path.join(repo, "sub", "notes.txt"), "++ updated\n");
+			writeFileSync(path.join(repo, "sub", "added.txt"), "added\n");
+
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("patch");
+			if (result.status !== "patch") return;
+			expect(result.files).toEqual(["sub/added.txt", "sub/notes.txt", "sub/tracked.txt"]);
+			expect(result.patch).toContain("--- a/sub/notes.txt");
+			expect(result.patch).toContain("--- original");
+			expect(result.patch).toContain("+++ updated");
+
+			applyPatch(replay, result.patch);
+			expect(readFileSync(path.join(replay, "sub", "tracked.txt"), "utf8")).toBe("tracked\nrun\n");
+			expect(readFileSync(path.join(replay, "sub", "notes.txt"), "utf8")).toBe("++ updated\n");
+			expect(readFileSync(path.join(replay, "sub", "added.txt"), "utf8")).toBe("added\n");
+			expect(existsSync(path.join(replay, "added.txt"))).toBe(false);
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test("reports and applies deletion of a baseline-untracked file", () => {
+		const repo = initRepo();
+		writeFileSync(path.join(repo, "scratch.txt"), "pre-existing scratch\n");
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			const replay = copyWorkspace(repo);
+			rmSync(path.join(repo, "scratch.txt"));
+
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("patch");
+			if (result.status !== "patch") return;
+			expect(result.files).toEqual(["scratch.txt"]);
+
+			applyPatch(replay, result.patch);
+			expect(existsSync(path.join(replay, "scratch.txt"))).toBe(false);
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test("captures new and deleted empty files with applicable patches", () => {
+		const repo = initRepo();
+		writeFileSync(path.join(repo, "empty-del.txt"), "");
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			const replay = copyWorkspace(repo);
+			rmSync(path.join(repo, "empty-del.txt"));
+			writeFileSync(path.join(repo, "empty-add.txt"), "");
+
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("patch");
+			if (result.status !== "patch") return;
+			expect(result.files).toEqual(["empty-add.txt", "empty-del.txt"]);
+
+			applyPatch(replay, result.patch);
+			expect(existsSync(path.join(replay, "empty-del.txt"))).toBe(false);
+			expect(statSync(path.join(replay, "empty-add.txt")).size).toBe(0);
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test("preserves pre-existing staged changes and never mutates the index", () => {
+		const repo = initRepo();
+		writeFileSync(path.join(repo, "staged.txt"), "pre-existing staged\n");
+		git(repo, ["add", "staged.txt"]);
+		writeFileSync(path.join(repo, "tracked.txt"), "line-1\npre-existing unstaged\n");
+
+		const indexPath = path.join(repo, ".git", "index");
+		const indexBefore = readFileSync(indexPath);
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			const replay = copyWorkspace(repo);
+			writeFileSync(path.join(repo, "tracked.txt"), "line-1\npre-existing unstaged\nrun-edit\n");
+
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("patch");
+			if (result.status !== "patch") return;
+			expect(result.files).toEqual(["tracked.txt"]);
+			expect(result.patch).not.toContain("pre-existing staged");
+			expect(readFileSync(indexPath)).toEqual(indexBefore);
+
+			applyPatch(replay, result.patch);
+			expect(readFileSync(path.join(replay, "tracked.txt"), "utf8")).toBe(
+				"line-1\npre-existing unstaged\nrun-edit\n",
+			);
+			expect(readFileSync(path.join(replay, "staged.txt"), "utf8")).toBe("pre-existing staged\n");
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test("captures a new nested file from a clean baseline", () => {
+		const repo = initRepo();
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			mkdirSync(path.join(repo, "nested"));
+			writeFileSync(path.join(repo, "nested", "added.txt"), "added\n");
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("patch");
+			if (result.status === "patch") expect(result.files).toEqual(["nested/added.txt"]);
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
 });
