@@ -206,6 +206,19 @@ describe("red-team provider chain resolution", () => {
 		await expect(chainIds(undefined, { auth: ["sofya"] })).resolves.toEqual(["duckduckgo"]);
 	});
 
+	it("uses keyed Context.dev only when selected with credentials, never in auto", async () => {
+		await expect(chainIds(undefined, { preferred: "contextdev", auth: ["contextdev"] })).resolves.toEqual([
+			"contextdev",
+			"duckduckgo",
+		]);
+		await expect(chainIds(undefined, { fallback: ["contextdev"], auth: ["contextdev"] })).resolves.toEqual([
+			"contextdev",
+			"duckduckgo",
+		]);
+		await expect(chainIds(undefined, { preferred: "contextdev" })).resolves.toEqual(["duckduckgo"]);
+		await expect(chainIds(undefined, { auth: ["contextdev"] })).resolves.toEqual(["duckduckgo"]);
+	});
+
 	it("does not inject openai-compatible in a generic no-credential context", async () => {
 		await expect(
 			chainIds({ ...hostedOpenAI, provider: "no-key" }, { auth: ["openai-codex"] }),

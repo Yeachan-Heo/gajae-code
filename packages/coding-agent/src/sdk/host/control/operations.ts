@@ -60,6 +60,7 @@ export interface ControlSurface {
 		response: ControlValue,
 		expectedSessionId?: string,
 		idempotencyKey?: string,
+		options?: { executionApprovalVerified?: boolean },
 	): Promise<ControlValue> | ControlValue;
 	approvePlan(id: string, choice: ControlValue, expectedSessionId?: string): Promise<ControlValue> | ControlValue;
 	invokeSkill(

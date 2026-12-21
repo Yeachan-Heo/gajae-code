@@ -3,6 +3,7 @@ import { INTENT_FIELD } from "@gajae-code/agent-core";
 import { calculatePromptTokens } from "@gajae-code/agent-core/compaction/compaction";
 import type { AssistantMessage, ImageContent } from "@gajae-code/ai/core";
 import { parseRateLimitReason } from "@gajae-code/ai/core";
+import { toolParametersOwnIntentField } from "@gajae-code/ai/utils/intent-field";
 import { type Component, Loader, TERMINAL, Text } from "@gajae-code/tui";
 import { logger } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
@@ -36,7 +37,7 @@ import { type CustomMessage, isSilentAbort, readPendingDisplayTag } from "../../
 import { transferSessionMessageIdentity } from "../../session/session-manager";
 import type { ResolveToolDetails } from "../../tools/resolve";
 import { computeIrcSplitWidths, getIrcSidebarSemanticToken } from "../components/irc-sidebar";
-import type { IrcObservationRecord } from "../irc-observation-ledger";
+import type { IrcObservationLifetime } from "../irc-observation-ledger";
 import { interruptHint } from "../shared";
 import { buildAbortDisplayMessage } from "../utils/abort-message";
 import { emitHostStatus } from "../utils/host-status";
@@ -405,7 +406,7 @@ export class EventController {
 		return true;
 	}
 	#updateWorkingMessageFromIntent(intent: unknown): void {
-		// Streamed JSON can deliver non-string `_i` (object, number, boolean) before
+		// Streamed JSON can deliver non-string `intent` (object, number, boolean) before
 		// schema validation; `?.` only guards null/undefined, so guard the type too.
 		if (typeof intent !== "string") return;
 		const trimmed = intent.trim();
@@ -528,7 +529,7 @@ export class EventController {
 		this.#resetReadGroup();
 		const components = this.ctx.addLiveIrcObservationToChat(record, arrival);
 		this.#renderedIrcComponents.set(record.observationId, components);
-		this.#scheduleIrcExpiry(record, components);
+		this.#scheduleIrcExpiry(record.observationId, record, components);
 		this.ctx.ui.requestRender();
 		const afterToken = rightWidth > 0 ? getIrcSidebarSemanticToken(this.ctx.ircLedger, rightWidth) : "";
 		if (components.length > 0 || evictedInlineRemoved || (rightWidth > 0 && beforeToken !== afterToken)) {
@@ -553,12 +554,6 @@ export class EventController {
 		}
 		for (const component of removedComponents) this.ctx.chatContainer.removeChild(component);
 		return removedComponents.size > 0;
-	}
-
-	#cleanupEvictedIrcObservations(): void {
-		if (this.#cleanupIrcObservationIds(this.ctx.ircLedger.drainEvictedObservationIds())) {
-			this.#recordVisibleTranscriptMutation();
-		}
 	}
 
 	#cleanupExpiredIrcInlineComponents(observationId: string): boolean {
@@ -699,16 +694,31 @@ export class EventController {
 		this.#renderedIrcComponents.clear();
 		const now = Date.now();
 		const inlineProjection = this.ctx.ircLedger.getInlineProjection(now);
-
-		this.#cleanupEvictedIrcObservations();
+		const isInlineAlive = (lifetime: IrcObservationLifetime): boolean =>
+			lifetime.mode === "persistent" || now < lifetime.expiresAt!;
+		const evictedCleanupIds = this.ctx.ircLedger.drainEvictedObservationIds().filter(observationId => {
+			if (!componentsByObservationId.has(observationId)) return true;
+			const released = this.ctx.ircLedger.getReleasedLifetime(observationId);
+			return !released || !isInlineAlive(released);
+		});
+		if (this.#cleanupIrcObservationIds(evictedCleanupIds)) {
+			this.#recordVisibleTranscriptMutation();
+		}
 		const projectedObservationIds = new Set(inlineProjection.map(record => record.observationId));
 		for (const [observationId, components] of componentsByObservationId) {
-			if (!projectedObservationIds.has(observationId)) {
-				for (const component of components) {
-					this.ctx.chatContainer.removeChild(component);
+			if (projectedObservationIds.has(observationId)) continue;
+			const released = this.ctx.ircLedger.getReleasedLifetime(observationId);
+			if (released && isInlineAlive(released)) {
+				this.#renderedIrcComponents.set(observationId, components);
+				if (!this.#scheduleIrcExpiry(observationId, released, components)) {
+					componentsByObservationId.delete(observationId);
 				}
-				componentsByObservationId.delete(observationId);
+				continue;
 			}
+			for (const component of components) {
+				this.ctx.chatContainer.removeChild(component);
+			}
+			componentsByObservationId.delete(observationId);
 		}
 		for (const record of inlineProjection) {
 			const components = componentsByObservationId.get(record.observationId);
@@ -718,7 +728,7 @@ export class EventController {
 			// crossed its deadline while projection/reconciliation ran above is
 			// cleaned up there (old timers were already cleared, so silently
 			// skipping the timer would leave the row inline indefinitely).
-			if (!this.#scheduleIrcExpiry(record, components)) {
+			if (!this.#scheduleIrcExpiry(record.observationId, record, components)) {
 				componentsByObservationId.delete(record.observationId);
 			}
 		}
@@ -733,22 +743,26 @@ export class EventController {
 	 * {@link #renderedIrcComponents} here, and the caller must drop its own
 	 * bookkeeping entry. Persistent records always return true (no timer).
 	 */
-	#scheduleIrcExpiry(record: IrcObservationRecord, components: readonly Component[]): boolean {
-		if (record.mode !== "ephemeral" || components.length === 0 || this.#ircExpiryTimers.has(record.observationId)) {
+	#scheduleIrcExpiry(
+		observationId: string,
+		lifetime: IrcObservationLifetime,
+		components: readonly Component[],
+	): boolean {
+		if (lifetime.mode !== "ephemeral" || components.length === 0 || this.#ircExpiryTimers.has(observationId)) {
 			return true;
 		}
-		const remainingMs = record.expiresAt! - Date.now();
+		const remainingMs = lifetime.expiresAt! - Date.now();
 		if (remainingMs <= 0) {
-			if (this.#cleanupExpiredIrcInlineComponents(record.observationId)) this.#observeVisibleTranscriptMutation();
+			if (this.#cleanupExpiredIrcInlineComponents(observationId)) this.#observeVisibleTranscriptMutation();
 			return false;
 		}
 		const timer = setTimeout(() => {
-			this.#ircExpiryTimers.delete(record.observationId);
-			if (this.#cleanupExpiredIrcInlineComponents(record.observationId)) this.#observeVisibleTranscriptMutation();
+			this.#ircExpiryTimers.delete(observationId);
+			if (this.#cleanupExpiredIrcInlineComponents(observationId)) this.#observeVisibleTranscriptMutation();
 			this.ctx.ui.requestRender();
 		}, remainingMs);
 		timer.unref?.();
-		this.#ircExpiryTimers.set(record.observationId, timer);
+		this.#ircExpiryTimers.set(observationId, timer);
 		return true;
 	}
 
@@ -890,16 +904,17 @@ export class EventController {
 				const args = content.arguments;
 				if (!args || typeof args !== "object") continue;
 				let intent: string | undefined;
-				if (INTENT_FIELD in args) {
+				const intentTool = this.ctx.session.getToolByName(content.name);
+				const ownsIntent = intentTool !== undefined && toolParametersOwnIntentField(intentTool.parameters);
+				if (!ownsIntent && INTENT_FIELD in args) {
 					intent = String(args[INTENT_FIELD]);
 				} else {
 					const cached = this.#toolIntentCache.get(content.id);
 					if (cached?.args === args) intent = cached.intent;
 					else {
-						const tool = this.ctx.session.getToolByName(content.name);
-						if (typeof tool?.intent === "function") {
+						if (typeof intentTool?.intent === "function") {
 							try {
-								intent = tool.intent(args as never)?.trim();
+								intent = intentTool.intent(args as never)?.trim();
 							} catch {
 								// intent function must never break the UI
 							}

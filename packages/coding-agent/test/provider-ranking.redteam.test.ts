@@ -318,8 +318,10 @@ describe("/provider preset CLI surface", () => {
 			"alibaba-token-plan",
 			"minimax",
 			"minimax-cn",
+			"aigrow",
 			"airub",
 			"atlara",
+			"bf16",
 			"cheaper-inference",
 			"cloudgpu",
 			"hopscotch",
@@ -328,6 +330,7 @@ describe("/provider preset CLI surface", () => {
 			"kunavo",
 			"litellm",
 			"llmtr",
+			"morse",
 			"openai-compatible-proxy",
 			"requesty",
 			"runcrate",
@@ -336,6 +339,7 @@ describe("/provider preset CLI surface", () => {
 			"teamorouter",
 			"uberllm",
 			"worldrouter",
+			"xindu",
 		]);
 	});
 });

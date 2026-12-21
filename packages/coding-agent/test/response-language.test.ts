@@ -264,7 +264,7 @@ describe("AgentSession response-language reminder", () => {
 						type: "toolCall" as const,
 						id: `call-${call}-${index}`,
 						name,
-						arguments: turn.intent ? { _i: turn.intent } : {},
+						arguments: turn.intent ? { intent: turn.intent } : {},
 					}));
 					const message: AssistantMessage = {
 						role: "assistant",

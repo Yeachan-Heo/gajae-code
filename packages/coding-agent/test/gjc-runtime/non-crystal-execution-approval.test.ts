@@ -17,6 +17,7 @@ import {
 	activeSnapshotPath,
 	auditPath,
 	modeStatePath,
+	sessionPlansDir,
 	sessionSpecsDir,
 	sessionStateDir,
 	transactionJournalPath,
@@ -37,6 +38,7 @@ import {
 	isPathIdentityWithin,
 	isSamePathIdentity,
 	physicalPathIdentity,
+	stampWorkflowEnvelopeChecksum,
 } from "@gajae-code/coding-agent/gjc-runtime/state-writer";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
@@ -658,6 +660,7 @@ describe("non-Crystal user-gated execution approval", () => {
 						transcriptSha256: createHash("sha256")
 							.update(await fs.readFile(transcriptPath))
 							.digest("hex"),
+						answerProvenance: "interactive-ui",
 						presentation: await captureExecutionApprovalPresentation(cwd, sessionId, stage),
 					});
 					manager.appendMessage({
@@ -1418,6 +1421,7 @@ describe("non-Crystal user-gated execution approval", () => {
 					.update(await fs.readFile(transcriptPath))
 					.digest("hex"),
 				toolCallId: renewalToolCallId,
+				answerProvenance: "interactive-ui" as const,
 				presentation: await captureExecutionApprovalPresentation(cwd, sessionId, "deep-interview"),
 			};
 			await expect(
@@ -1574,6 +1578,60 @@ describe("non-Crystal user-gated execution approval", () => {
 		});
 	}
 
+	it("ralplan: approval-required artifact-only final crash-gap recovery remains approvable", async () => {
+		await withSession(async (cwd, manager, sessionId) => {
+			const seeded = await runNativeRalplanCommand(
+				["--json", "--execution-boundary", "approval-required", "plan the recovered report"],
+				cwd,
+			);
+			expect(seeded.status, seeded.stderr).toBe(0);
+			const runId = (JSON.parse(seeded.stdout ?? "{}") as { run_id: string }).run_id;
+			const runDir = path.join(sessionPlansDir(cwd, sessionId), "ralplan", runId);
+			await fs.writeFile(
+				path.join(runDir, "stage-01-final.md"),
+				"# Report plan 1\n\nImplement and test the report.\n",
+				"utf-8",
+			);
+			const statePath = modeStatePath(cwd, sessionId, "ralplan");
+			const state = JSON.parse(await fs.readFile(statePath, "utf8")) as Record<string, unknown>;
+			state.current_phase = "final";
+			await fs.writeFile(statePath, JSON.stringify(stampWorkflowEnvelopeChecksum(state, statePath)));
+
+			const recovered = await runNativeRalplanCommand(
+				[
+					"--write",
+					"--stage",
+					"final",
+					"--stage_n",
+					"1",
+					"--artifact",
+					"# Report plan 1\n\nImplement and test the report.",
+					"--run-id",
+					runId,
+					"--session-id",
+					sessionId,
+					"--json",
+				],
+				cwd,
+			);
+			expect(recovered.status, recovered.stderr).toBe(0);
+			expect(JSON.parse(recovered.stdout ?? "{}").auto_handoff).toMatchObject({
+				configuredTarget: "off",
+				effectiveTarget: "off",
+				degradationReason: "admission_unavailable",
+				source: "ledger",
+				executionBoundary: "approval-required",
+			});
+
+			await ask(cwd, manager, "ralplan", "approve-recovered");
+			const record = await approval(cwd, sessionId, "ralplan");
+			expect(record.status).toBe("consumed");
+			const result = await handoff(cwd, sessionId, "ralplan");
+			expect(result.status, result.stderr).toBe(0);
+			expect(JSON.parse(await fs.readFile(modeStatePath(cwd, sessionId, "ultragoal"), "utf8")).active).toBe(true);
+		});
+	});
+
 	it("ralplan: alias-era pending approval can be consumed from the physical workflow root (#7562)", async () => {
 		await withAliasEraRalplanApproval(async (realRoot, _aliasRoot, _manager, sessionId) => {
 			const result = await runNativeStateCommand(
@@ -1636,6 +1694,7 @@ describe("non-Crystal user-gated execution approval", () => {
 					.update(await fs.readFile(transcriptPath))
 					.digest("hex"),
 				toolCallId,
+				answerProvenance: "interactive-ui",
 				presentation: await captureExecutionApprovalPresentation(realRoot, sessionId, "ralplan"),
 			});
 			manager.appendMessage({
