@@ -33,6 +33,30 @@ export function carryThinkingPrefixInvalidated(source: object, target: object): 
 	if (thinkingPrefixInvalidated.has(source)) thinkingPrefixInvalidated.add(target);
 }
 
+/** Sentinel value for `AssistantMessage.errorMessage` indicating that the abort
+ *  was an *expected internal transition* (plan-mode → execution compaction)
+ *  and must NOT surface as a red "Operation aborted" line. Distinct from
+ *  `undefined` (default) so user-cancel aborts with no errorMessage still
+ *  render normally. Persists through SessionManager so history replay
+ *  branches identically.
+ *
+ *  Consumers: `AgentSession.#handleAgentEvent` (stamper) writes this value;
+ *  `EventController.#handleMessageEnd`, `AssistantMessageComponent`,
+ *  `ui-helpers.addMessageToChat` (renderers), `SessionObserverOverlay
+ *  #buildTranscriptLines`, `runPrintMode`, and `AcpAgent#replayAssistantMessage`
+ *  (fallback error emission) read it via `isSilentAbort`. */
+export const SILENT_ABORT_MARKER = "__gjc.silent_abort__";
+
+export const RETRIED_ATTEMPT_ERROR_CODE = "retried_attempt";
+
+export function isRetriedAttemptMessage(message: AssistantMessage): boolean {
+	return (
+		message.stopReason === "aborted" &&
+		message.errorCode === RETRIED_ATTEMPT_ERROR_CODE &&
+		!message.content.some(block => block.type === "toolCall")
+	);
+}
+
 const enum ToolCallStatus {
 	/** Tool call has received a result (real or synthetic for orphan) */
 	Resolved = 1,
@@ -413,6 +437,7 @@ export function transformMessages<TApi extends Api>(
 		const messageTimestamp = "timestamp" in msg && typeof msg.timestamp === "number" ? msg.timestamp : Date.now();
 
 		if (msg.role === "assistant") {
+			if (isRetriedAttemptMessage(msg as AssistantMessage)) continue;
 			flushPendingToolCalls(messageTimestamp);
 			flushPendingAbortedToolCalls();
 

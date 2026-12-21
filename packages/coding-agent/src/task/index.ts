@@ -2615,6 +2615,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						parentHindsightSessionState: session.getHindsightSessionState?.(),
 						parentTelemetry: session.getTelemetry?.(),
 						parentMcpManager: reusableParentMcpManager,
+						parentEnableMcpAutoload: session.enableMcpAutoload,
 						parentTaskPool: session.getTaskPool?.(),
 						forkContextSeed,
 					});
@@ -2708,6 +2709,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						parentHindsightSessionState: session.getHindsightSessionState?.(),
 						parentTelemetry: session.getTelemetry?.(),
 						parentMcpManager: reusableParentMcpManager,
+						parentEnableMcpAutoload: session.enableMcpAutoload,
 						parentTaskPool: session.getTaskPool?.(),
 						forkContextSeed,
 					});

@@ -2,6 +2,7 @@ import * as syncFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentState } from "@gajae-code/agent-core";
+import { toolParametersOwnIntentField } from "@gajae-code/ai/utils/intent-field";
 import {
 	APP_NAME,
 	isCredentialKey,
@@ -287,6 +288,9 @@ async function writeSessionHtml(
 	const marker = "{{SESSION_DATA}}";
 	const markerOffset = themedTemplate.indexOf(marker);
 	if (markerOffset < 0) throw new Error("HTML export template is missing the session-data marker");
+	const intentOwnedTools = state?.tools
+		?.filter(tool => toolParametersOwnIntentField(tool.parameters))
+		.map(tool => tool.name);
 	const sourcePath = sm.getSessionFile();
 	const writePayload = (sink: Bun.FileSink): void => {
 		const encoder = new Base64StreamEncoder();
@@ -308,6 +312,7 @@ async function writeSessionHtml(
 			writeEncoded(
 				`,"tools":${sessionEmbedJson(state.tools.map(tool => ({ name: tool.name, description: tool.description })))}`,
 			);
+		if (intentOwnedTools !== undefined) writeEncoded(`,"intentOwnedTools":${sessionEmbedJson(intentOwnedTools)}`);
 		writeEncoded("}");
 		const final = encoder.finish();
 		if (final) sink.write(final);
