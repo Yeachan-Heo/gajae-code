@@ -775,7 +775,13 @@ function firstUnsupportedPlatformNotice(): boolean {
 	}
 }
 
-/** Where the TUI shows the fail-open notice; a notice raised before this is shown now. */
+/**
+ * Where the TUI shows the fail-open notice; a notice raised before this is shown now.
+ *
+ * The sink is best-effort and non-blocking: the call returns without waiting for it, and a synchronous
+ * exception or a returned promise rejection is neither propagated nor logged. A `void` callback,
+ * including an `async` function, keeps working.
+ */
 export function setSessionOwnershipNoticeSink(sink: ((message: string) => void) | undefined): void {
 	const current = registry();
 	current.noticeSink = sink;

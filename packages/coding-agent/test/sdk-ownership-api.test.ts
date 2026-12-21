@@ -154,6 +154,54 @@ test("a throwing fail-open notice sink does not refuse a claim, is called once, 
 	expect(capturedStderr.join("")).not.toContain(secret);
 });
 
+test("a pre-registered pending fail-open notice sink does not delay handover and its later rejection leaks nothing", async () => {
+	SessionOwnershipTestHooks.mode = "enforce";
+	const agentDir = await tempAgentDir();
+	const secret = "async-sink-secret-7c2e";
+	let rejectSink!: (error: Error) => void;
+	const pending = new Promise<void>((_, reject) => {
+		rejectSink = reject;
+	});
+	const shown: string[] = [];
+	setSessionOwnershipNoticeSink(message => {
+		shown.push(message);
+		return pending;
+	});
+	SessionOwnershipTestHooks.lockBackend = {
+		tryAcquire: async () => ({ status: FileLockAcquireStatus.Unavailable, code: "ENOLCK" }),
+		probe: async () => ({ state: FileLockProbeState.Free }),
+	};
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => {
+		unhandled.push(reason);
+	};
+	process.on("unhandledRejection", onUnhandled);
+	const capturedStderr: string[] = [];
+	const originalStderrWrite = process.stderr.write;
+	process.stderr.write = ((chunk: string | Uint8Array): boolean => {
+		capturedStderr.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+		return true;
+	}) as typeof process.stderr.write;
+	cleanups.push(() => {
+		process.stderr.write = originalStderrWrite;
+		process.off("unhandledRejection", onUnhandled);
+	});
+	const ownership: ResolvedSessionOwnership = resolveSessionOwnership({ surface: "app", mode: "enforce" });
+	const error = new SessionHeldError("sdk-ownership-async-sink", { surface: "terminal", pid: process.pid });
+	const outcome = await handOverSession(error, agentDir, ownership);
+	expect(outcome).toEqual({ kind: "closed", claim: undefined });
+	expect(shown).toHaveLength(1);
+	expect(shown[0]).toContain("Sessions open as before.");
+	rejectSink(new Error(secret));
+	await Bun.sleep(0);
+	expect(unhandled).toEqual([]);
+	expect(capturedStderr.join("")).not.toContain(secret);
+	const replacement: string[] = [];
+	setSessionOwnershipNoticeSink(message => replacement.push(message));
+	expect(replacement).toEqual([]);
+	expect(shown).toHaveLength(1);
+});
+
 test.each(["throw", "reject"])("pending terminal notice is delivered once despite sink %s", async failure => {
 	SessionOwnershipTestHooks.mode = "enforce";
 	const agentDir = await tempAgentDir();

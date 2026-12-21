@@ -60,7 +60,11 @@ export {
 	type SessionOwnerSurface,
 	type SessionOwnerUnknownReason,
 	sessionOwnerHolderPhrase,
-	/** Where an embedding shows the once-per-process notice that claims could not lock (design §2.7). */
+	/**
+	 * Where an embedding shows the once-per-process notice that claims could not lock (design §2.7).
+	 * Best-effort and non-blocking: a synchronous exception or a returned promise rejection is neither
+	 * propagated nor logged, and existing `void` callbacks keep working.
+	 */
 	setSessionOwnershipNoticeSink,
 } from "../session/session-ownership";
 export { ACP_BUILTIN_SLASH_COMMANDS, executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
