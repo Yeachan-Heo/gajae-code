@@ -22,6 +22,12 @@ import {
 	summarizeRalplanIndex,
 } from "./ledger-event-renderer";
 import {
+	parseRalplanExecutionBoundary,
+	parseRalplanExecutionBoundaryArgs,
+	RALPLAN_HANDOFF_BOUNDARY_FIELD,
+	type RalplanExecutionBoundary,
+} from "./ralplan-execution-boundary";
+import {
 	type IndexedReviewArtifact,
 	parseReviewConflictDocument,
 	reviewArtifactIndexKey,
@@ -119,6 +125,7 @@ export interface RalplanAutoHandoffResolution {
 	effectiveTarget: RalplanAutoHandoffTarget;
 	degradationReason: string | null;
 	source: string;
+	executionBoundary?: RalplanExecutionBoundary;
 }
 
 const RALPLAN_AUTO_HANDOFF_TARGETS = new Set<RalplanAutoHandoffTarget>(["off", "ultragoal", "autoresearch"]);
@@ -526,6 +533,8 @@ function parseRalplanAutoHandoffTarget(value: unknown): RalplanAutoHandoffTarget
 
 type RalplanAutoHandoffOptions = {
 	planningStuck?: boolean;
+	/** Run-bound restriction overrides configured automatic admission. */
+	executionBoundary?: RalplanExecutionBoundary;
 	/** The session's effective agent directory (see resolveWorkflowSetting). */
 	agentDir?: string;
 };
@@ -557,7 +566,22 @@ function resolveRalplanAutoHandoffTarget(
 	options: RalplanAutoHandoffOptions,
 ): RalplanAutoHandoffResolution {
 	if (options.planningStuck) {
-		return { configuredTarget, effectiveTarget: "off", degradationReason: "planning_stuck", source };
+		return {
+			configuredTarget,
+			effectiveTarget: "off",
+			degradationReason: "planning_stuck",
+			source,
+			...(options.executionBoundary ? { executionBoundary: options.executionBoundary } : {}),
+		};
+	}
+	if (options.executionBoundary) {
+		return {
+			configuredTarget,
+			effectiveTarget: "off",
+			degradationReason: "execution_boundary",
+			source,
+			executionBoundary: options.executionBoundary,
+		};
 	}
 	return { configuredTarget, effectiveTarget: configuredTarget, degradationReason: null, source };
 }
@@ -713,6 +737,7 @@ const VALUE_FLAGS = new Set([
 	"--fallback-receipt-path",
 	"--lane-verdict",
 	"--worktree-root",
+	"--execution-boundary",
 ]);
 
 export function isRalplanArtifactWriteInvocation(args: readonly string[]): boolean {
@@ -1057,6 +1082,47 @@ function canRepairArtifactRetry(state: Record<string, unknown>, resolved: Resolv
 	);
 }
 
+export async function readRalplanExecutionBoundary(
+	cwd: string,
+	sessionId: string,
+	runId: string,
+): Promise<RalplanExecutionBoundary | undefined> {
+	const stateRead = await readExistingStateForMutation(ralplanStatePath(cwd, sessionId));
+	if (stateRead.kind === "corrupt") {
+		throw new RalplanCommandError(
+			2,
+			`existing ralplan state is corrupt or tampered (${stateRead.error}); refusing to resolve its execution boundary`,
+		);
+	}
+	if (stateRead.kind === "absent") return undefined;
+	const rawBoundary = stateRead.value.execution_boundary;
+	const boundary = rawBoundary === undefined ? undefined : parseRalplanExecutionBoundary(rawBoundary);
+	if (rawBoundary !== undefined && !boundary) {
+		throw new RalplanCommandError(2, "ralplan run state has an invalid execution boundary");
+	}
+	const rawHandoffBoundary = stateRead.value[RALPLAN_HANDOFF_BOUNDARY_FIELD];
+	if (rawHandoffBoundary !== undefined) {
+		const handoffBoundary = parseRalplanExecutionBoundary(rawHandoffBoundary);
+		if (!handoffBoundary) {
+			throw new RalplanCommandError(2, "ralplan run state has an invalid handoff execution boundary");
+		}
+		if (boundary === undefined) {
+			throw new RalplanCommandError(2, "ralplan run handed off from autoresearch is missing its execution boundary");
+		}
+		if (boundary !== handoffBoundary) {
+			throw new RalplanCommandError(2, "ralplan execution boundary does not match its bound autoresearch handoff");
+		}
+	}
+	if (boundary === undefined) return undefined;
+	if (stateRead.value.run_id !== runId) {
+		throw new RalplanCommandError(
+			2,
+			`ralplan execution boundary is bound to run ${String(stateRead.value.run_id)} and cannot be reused by ${runId}`,
+		);
+	}
+	return boundary;
+}
+
 /**
  * Read the authoritative repository binding from ralplan run state and fail closed
  * when the active cwd no longer matches (handoff / QA / stage write) (#2901).
@@ -1191,10 +1257,17 @@ async function persistActiveRunId(
 	// previous run's terminal/locked phase (which would start the new run already
 	// "complete"/"handoff" and disarm the Stop hook). PHASE_LOCK only guards same-run writes.
 	const isNewRun = existing.run_id !== runId;
+	if (isNewRun && existing.execution_boundary !== undefined) {
+		throw new RalplanCommandError(
+			2,
+			`ralplan execution boundary is bound to run ${String(existing.run_id)} and cannot be changed by a stage writer`,
+		);
+	}
 	const nextPhase = isNewRun ? stage : advanceCurrentPhase(existing.current_phase, stage);
 	if (isNewRun) {
 		// State writes shallow-merge, so clear both HUD verdict sources at the run boundary.
 		delete existing.verdict;
+		delete existing[RALPLAN_HANDOFF_BOUNDARY_FIELD];
 		for (const key of Object.keys(existing)) {
 			if (key.startsWith("last_review_verdict")) delete existing[key];
 		}
@@ -1737,6 +1810,7 @@ async function markRalplanFinalPublicationPending(
 	if (existing.run_id !== runId) {
 		delete existing.planning_stuck;
 		delete existing.auto_handoff;
+		delete existing[RALPLAN_HANDOFF_BOUNDARY_FIELD];
 		// A first final may establish the run directly after a planning handoff.
 		if (existing.run_id !== undefined) {
 			delete existing.handoff_from;
@@ -2109,11 +2183,16 @@ interface ExistingStageArtifact {
 function parseRalplanFinalAdmission(value: unknown): RalplanAutoHandoffResolution | undefined {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 	const admission = value as Record<string, unknown>;
+	const executionBoundary =
+		admission.executionBoundary === undefined
+			? undefined
+			: parseRalplanExecutionBoundary(admission.executionBoundary);
 	if (
 		!RALPLAN_AUTO_HANDOFF_TARGETS.has(admission.configuredTarget as RalplanAutoHandoffTarget) ||
 		!RALPLAN_AUTO_HANDOFF_TARGETS.has(admission.effectiveTarget as RalplanAutoHandoffTarget) ||
 		(typeof admission.degradationReason !== "string" && admission.degradationReason !== null) ||
-		typeof admission.source !== "string"
+		typeof admission.source !== "string" ||
+		(admission.executionBoundary !== undefined && executionBoundary === undefined)
 	) {
 		return undefined;
 	}
@@ -2122,15 +2201,17 @@ function parseRalplanFinalAdmission(value: unknown): RalplanAutoHandoffResolutio
 		effectiveTarget: admission.effectiveTarget as RalplanAutoHandoffTarget,
 		degradationReason: typeof admission.degradationReason === "string" ? admission.degradationReason : null,
 		source: admission.source,
+		...(executionBoundary ? { executionBoundary } : {}),
 	};
 }
 
-function unavailableRalplanFinalAdmission(): RalplanAutoHandoffResolution {
+function unavailableRalplanFinalAdmission(executionBoundary?: RalplanExecutionBoundary): RalplanAutoHandoffResolution {
 	return {
 		configuredTarget: "off",
 		effectiveTarget: "off",
 		degradationReason: "admission_unavailable",
 		source: "ledger",
+		...(executionBoundary ? { executionBoundary } : {}),
 	};
 }
 
@@ -2294,7 +2375,12 @@ async function repairMissingStageArtifactLedger(
 				sha256: record.sha256,
 				createdAt: typeof record.created_at === "string" ? record.created_at : createdAt,
 				...(resolved.stage === "final"
-					? { autoHandoff: parseRalplanFinalAdmission(record.auto_handoff) ?? unavailableRalplanFinalAdmission() }
+					? {
+							autoHandoff:
+								parseRalplanFinalAdmission(record.auto_handoff) ??
+								finalAdmission ??
+								unavailableRalplanFinalAdmission(),
+						}
 					: {}),
 			};
 		}
@@ -2784,15 +2870,23 @@ async function writeResolvedArtifact(
 				repositoryBinding,
 			);
 		}
-		if (resolved.stage === "final") await ensureFinalPendingApproval(persistCwd, resolved, onDiskArtifact);
+		let recoveryFinalAdmission: RalplanAutoHandoffResolution | undefined;
+		if (resolved.stage === "final") {
+			await ensureFinalPendingApproval(persistCwd, resolved, onDiskArtifact);
+			// Preserve the authenticated run boundary while keeping automatic
+			// handoff disabled so recovered approval-required finals stay verifiable.
+			recoveryFinalAdmission = unavailableRalplanFinalAdmission(
+				await readRalplanExecutionBoundary(persistCwd, resolved.sessionId, resolved.runId),
+			);
+		}
 		const repairedArtifact = await repairMissingStageArtifactLedger(
 			persistCwd,
 			resolved,
 			onDiskArtifact,
-			resolved.stage === "final" ? unavailableRalplanFinalAdmission() : undefined,
+			recoveryFinalAdmission,
 		);
 		if (resolved.stage === "final") {
-			await repairRalplanFinalReplay(persistCwd, resolved, mode, sha256, unavailableRalplanFinalAdmission());
+			await repairRalplanFinalReplay(persistCwd, resolved, mode, sha256, recoveryFinalAdmission!);
 		} else {
 			await repairStageProjection(persistCwd, resolved, mode, sha256);
 		}
@@ -2875,6 +2969,7 @@ async function writeResolvedArtifact(
 		autoHandoff = await resolveRalplanAutoHandoff(persistCwd, {
 			agentDir,
 			planningStuck: await readRalplanPlanningStuck(persistCwd, resolved.sessionId, resolved.runId),
+			executionBoundary: await readRalplanExecutionBoundary(persistCwd, resolved.sessionId, resolved.runId),
 		});
 		finalPublication = { id: randomUUID(), sha256 };
 		await markRalplanFinalPublicationPending(persistCwd, resolved, finalPublication);
@@ -3004,6 +3099,7 @@ async function buildDeduplicatedResult(
 interface ConsensusHandoffArgs {
 	interactive: boolean;
 	deliberate: boolean;
+	executionBoundary?: RalplanExecutionBoundary;
 	architectKind?: string;
 	criticKind?: string;
 	sessionId: string;
@@ -3036,6 +3132,11 @@ function resolveConsensusArgs(args: readonly string[], cwd: string): ConsensusHa
 	if (hasFlag(args, "--lane-verdict")) {
 		throw new RalplanCommandError(2, "--lane-verdict is only supported with gjc ralplan --write.");
 	}
+	const executionBoundaryFlag = parseRalplanExecutionBoundaryArgs(args);
+	if (executionBoundaryFlag.present && "error" in executionBoundaryFlag) {
+		throw new RalplanCommandError(2, executionBoundaryFlag.error);
+	}
+	const executionBoundary = executionBoundaryFlag.present ? executionBoundaryFlag.value : undefined;
 	const architectKind = flagValue(args, "--architect")?.trim() || undefined;
 	if (architectKind && !KNOWN_ARCHITECT_KINDS.has(architectKind)) {
 		throw new RalplanCommandError(
@@ -3060,6 +3161,7 @@ function resolveConsensusArgs(args: readonly string[], cwd: string): ConsensusHa
 	return {
 		interactive: hasFlag(args, "--interactive"),
 		deliberate: hasFlag(args, "--deliberate"),
+		...(executionBoundary ? { executionBoundary } : {}),
 		architectKind,
 		criticKind,
 		sessionId,
@@ -3072,7 +3174,13 @@ async function seedRalplanState(
 	cwd: string,
 	resolved: ConsensusHandoffArgs,
 	explicitTarget = false,
-): Promise<{ statePath: string; runId: string; generation: string; repositoryBinding: RepositoryBinding }> {
+): Promise<{
+	statePath: string;
+	runId: string;
+	generation: string;
+	repositoryBinding: RepositoryBinding;
+	executionBoundary?: RalplanExecutionBoundary;
+}> {
 	const statePath = ralplanStatePath(cwd, resolved.sessionId);
 	return withWorkflowStateLock(
 		statePath,
@@ -3083,10 +3191,46 @@ async function seedRalplanState(
 					2,
 					`existing ralplan state is corrupt or tampered (${existingStateRead.error}); refusing to overwrite ${statePath}`,
 				);
+			const existingStateIsActive = existingStateRead.kind === "valid" && existingStateRead.value.active === true;
 			const existingRunId =
 				existingStateRead.kind === "valid" && typeof existingStateRead.value.run_id === "string"
 					? existingStateRead.value.run_id.trim() || undefined
 					: undefined;
+			const rawExistingBoundary = existingStateIsActive ? existingStateRead.value.execution_boundary : undefined;
+			const existingBoundary =
+				rawExistingBoundary === undefined ? undefined : parseRalplanExecutionBoundary(rawExistingBoundary);
+			if (rawExistingBoundary !== undefined && !existingBoundary) {
+				throw new RalplanCommandError(2, "existing ralplan state has an invalid execution boundary");
+			}
+			const rawHandoffBoundary = existingStateIsActive
+				? existingStateRead.value[RALPLAN_HANDOFF_BOUNDARY_FIELD]
+				: undefined;
+			const handoffBoundary =
+				rawHandoffBoundary === undefined ? undefined : parseRalplanExecutionBoundary(rawHandoffBoundary);
+			if (rawHandoffBoundary !== undefined && !handoffBoundary) {
+				throw new RalplanCommandError(2, "existing ralplan state has an invalid handoff execution boundary");
+			}
+			if (handoffBoundary !== undefined) {
+				if (existingBoundary === undefined || existingBoundary !== handoffBoundary) {
+					throw new RalplanCommandError(
+						2,
+						"ralplan execution boundary is missing or conflicts with its bound autoresearch handoff",
+					);
+				}
+				if (resolved.executionBoundary !== undefined && resolved.executionBoundary !== handoffBoundary) {
+					throw new RalplanCommandError(
+						2,
+						`ralplan execution boundary "${resolved.executionBoundary}" conflicts with its bound autoresearch handoff "${handoffBoundary}"`,
+					);
+				}
+			}
+			if (existingBoundary === "plan-only" && resolved.executionBoundary === "approval-required") {
+				throw new RalplanCommandError(2, "ralplan plan-only execution boundary cannot be relaxed");
+			}
+			const executionBoundary =
+				existingBoundary === "plan-only" || resolved.executionBoundary === "plan-only"
+					? "plan-only"
+					: (existingBoundary ?? resolved.executionBoundary);
 			const generation = randomUUID();
 			let runId = existingRunId ?? resolved.sessionId;
 			if (existingStateRead.kind === "valid" && existingStateRead.value.active === false) {
@@ -3120,6 +3264,8 @@ async function seedRalplanState(
 				updated_at: now,
 				repository_binding: repositoryBinding,
 			};
+			if (executionBoundary) payload.execution_boundary = executionBoundary;
+			if (handoffBoundary) payload[RALPLAN_HANDOFF_BOUNDARY_FIELD] = handoffBoundary;
 			if (existingStateRead.kind === "valid" && existingStateRead.value.active === true) {
 				for (const field of ["handoff_from", "handoff_at"] as const) {
 					if (typeof existingStateRead.value[field] === "string") payload[field] = existingStateRead.value[field];
@@ -3148,7 +3294,13 @@ async function seedRalplanState(
 				},
 			});
 			await writeSessionActivityMarker(cwd, resolved.sessionId, { writer: "ralplan-runtime", path: statePath });
-			return { statePath, runId, generation, repositoryBinding };
+			return {
+				statePath,
+				runId,
+				generation,
+				repositoryBinding,
+				...(executionBoundary ? { executionBoundary } : {}),
+			};
 		},
 		{ cwd },
 	);
@@ -3163,7 +3315,7 @@ async function handleConsensusHandoff(args: readonly string[], cwd: string): Pro
 	if (!resolved.task) {
 		throw new RalplanCommandError(2, 'gjc ralplan requires a task description, e.g. `gjc ralplan "<task>"`.');
 	}
-	const { statePath, runId, generation, repositoryBinding } = await seedRalplanState(
+	const { statePath, runId, generation, repositoryBinding, executionBoundary } = await seedRalplanState(
 		target.root,
 		resolved,
 		target.explicit,
@@ -3188,6 +3340,7 @@ async function handleConsensusHandoff(args: readonly string[], cwd: string): Pro
 		run_id: runId,
 		handoff: "/skill:ralplan",
 		repository_binding: repositoryBinding,
+		...(executionBoundary ? { execution_boundary: executionBoundary } : {}),
 	};
 	const stdout = resolved.json
 		? renderCliWriteReceipt({ ok: true, ...summary })
@@ -3214,7 +3367,12 @@ export async function runNativeRalplanCommand(
 ): Promise<RalplanCommandResult> {
 	try {
 		if (isRalplanDoctorInvocation(args)) return await handleDoctor(args, cwd);
-		if (isRalplanArtifactWriteInvocation(args)) return await handleArtifactWrite(args, cwd, options.agentDir);
+		if (isRalplanArtifactWriteInvocation(args)) {
+			if (hasFlag(args, "--execution-boundary")) {
+				throw new RalplanCommandError(2, "--execution-boundary is only supported when seeding a Ralplan run.");
+			}
+			return await handleArtifactWrite(args, cwd, options.agentDir);
+		}
 		return await handleConsensusHandoff(args, cwd);
 	} catch (error) {
 		if (error instanceof CommandError) return { status: error.exitStatus, stderr: `${error.message}\n` };

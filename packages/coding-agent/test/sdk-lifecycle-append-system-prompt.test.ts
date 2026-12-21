@@ -51,6 +51,7 @@ async function captureLifecycleOptions(
 			childId: sessionId,
 			leaseId: "lease-identity-123456",
 			grantEpoch: "grant-identity-123456",
+			credentialRowId: 1,
 			enableMcpAutoload,
 		};
 	}

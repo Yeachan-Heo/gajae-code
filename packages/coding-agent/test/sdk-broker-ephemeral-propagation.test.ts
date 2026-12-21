@@ -149,6 +149,32 @@ describe("Broker ephemeral session propagation and filtering", () => {
 			}
 		});
 
+		it("preserves COMSPEC for parent-backed hosted children while filtering secrets", async () => {
+			const broker = new Broker({ agentDir: path.join(tmpDir, "agent") });
+			const previousComspec = process.env.COMSPEC;
+			const previousSecret = process.env.GJC_TEST_HOSTED_SECRET;
+			process.env.COMSPEC = "C:\\Windows\\system32\\cmd.exe";
+			process.env.GJC_TEST_HOSTED_SECRET = "host-only-secret";
+			try {
+				const launch = prepareSpawnChildHostLaunch(broker, {
+					cwd: tmpDir,
+					inheritedContext: {
+						leaseId: "lease-01234567890ab",
+						grantEpoch: "epoch-01234567890ab",
+						credentialRowId: 3,
+						enableMcpAutoload: false,
+					},
+				});
+				expect(launch.inheritedEnv.COMSPEC).toBe("C:\\Windows\\system32\\cmd.exe");
+				expect(launch.inheritedEnv).not.toHaveProperty("GJC_TEST_HOSTED_SECRET");
+			} finally {
+				if (previousComspec === undefined) delete process.env.COMSPEC;
+				else process.env.COMSPEC = previousComspec;
+				if (previousSecret === undefined) delete process.env.GJC_TEST_HOSTED_SECRET;
+				else process.env.GJC_TEST_HOSTED_SECRET = previousSecret;
+			}
+		});
+
 		it("advertises built-in support through authenticated broker.status and prepares a temporary host", async () => {
 			const broker = new Broker({ agentDir: path.join(tmpDir, "agent") });
 			const previous = process.env.GJC_SDK_SESSION_COMMAND;

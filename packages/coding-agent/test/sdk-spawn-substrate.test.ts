@@ -595,6 +595,7 @@ describe("Broker spawn substrate provider", () => {
 				ok: false,
 				code: "substrate_proof_failed",
 				message: "The selected spawn substrate could not be proven exactly.",
+				cleanupUnproven: true,
 			});
 			expect(directoryOpens).toHaveLength(1);
 			expect(terminated).toBeTrue();
@@ -615,6 +616,7 @@ describe("Broker spawn substrate provider", () => {
 			ok: false,
 			code: "substrate_proof_failed",
 			message: "The selected spawn substrate could not be proven exactly.",
+			cleanupUnproven: true,
 		});
 		expect(terminated).toBeTrue();
 	});
@@ -636,6 +638,7 @@ describe("Broker spawn substrate provider", () => {
 			ok: false,
 			code: "substrate_proof_failed",
 			message: "tmux substrate launch failed: tag round-trip failed; tmux substrate cleanup could not be verified",
+			cleanupUnproven: true,
 		});
 		expect(headlessStarted).toBeFalse();
 	});
@@ -661,6 +664,7 @@ describe("Broker spawn substrate provider", () => {
 			code: "substrate_proof_failed",
 			message:
 				"tmux substrate launch failed: gjc_tmux_managed_launch_proof_failed_cleanup_failed; tmux substrate cleanup failed: gjc_tmux_managed_launch_proof_failed_cleanup_failed",
+			cleanupUnproven: true,
 		});
 		expect(headlessStarted).toBeFalse();
 	});
@@ -704,6 +708,7 @@ describe("Broker spawn substrate provider", () => {
 			code: "substrate_proof_failed",
 			message:
 				"tmux substrate launch failed: exact substrate proof failed; tmux substrate cleanup failed: managed child remained live",
+			cleanupUnproven: true,
 		});
 		expect(headlessStarted).toBeFalse();
 	});

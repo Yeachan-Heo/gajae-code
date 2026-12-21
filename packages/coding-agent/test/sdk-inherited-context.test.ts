@@ -40,6 +40,7 @@ const context: InheritedContext = {
 	agentDir: "/test/agent",
 	auth: "persisted",
 	authStore: credentialStoreFingerprint("persisted-store"),
+	credentialRowId: 1,
 	enableMcpAutoload: true,
 	modelId: "anthropic/claude-sonnet-4-5",
 	tools: ["read", "write", "bash"],
@@ -48,7 +49,12 @@ const context: InheritedContext = {
 	plan: false,
 };
 function gate(enableMcpAutoload = true) {
-	const value = new InheritedContextGate(key, { ...binding, enableMcpAutoload }, context.agentDir, context.modelId);
+	const value = new InheritedContextGate(
+		key,
+		{ ...binding, credentialRowId: context.credentialRowId, enableMcpAutoload },
+		context.agentDir,
+		context.modelId,
+	);
 	value.bindCredentialStore("persisted-store");
 	return value;
 }
@@ -56,8 +62,16 @@ function gate(enableMcpAutoload = true) {
 describe("private inherited context", () => {
 	it("rejects missing or malformed MCP policy before launch and installation", () => {
 		for (const enableMcpAutoload of [undefined, null, "false", 0]) {
-			expect(isInheritedLaunchBinding({ ...binding, enableMcpAutoload })).toBe(false);
+			expect(isInheritedLaunchBinding({ ...binding, credentialRowId: 1, enableMcpAutoload })).toBe(false);
 			expect(isInheritedContext({ ...context, enableMcpAutoload })).toBe(false);
+		}
+		expect(isInheritedLaunchBinding({ ...binding, enableMcpAutoload: true })).toBe(false);
+		for (const credentialRowId of [undefined, null, 0, -1, 1.5]) {
+			if (credentialRowId !== undefined) {
+				const sample = { ...binding, enableMcpAutoload: true, credentialRowId };
+				expect(isInheritedLaunchBinding(sample)).toBe(false);
+				expect(isInheritedContext({ ...context, credentialRowId })).toBe(false);
+			}
 		}
 	});
 
@@ -67,6 +81,8 @@ describe("private inherited context", () => {
 		const enabledFrame = inheritedContextFrame(key, binding, context);
 		expect(child.install(enabledFrame)).toBe(false);
 		expect(child.install({ ...enabledFrame, context: disabled })).toBe(false);
+		const wrongRow = inheritedContextFrame(key, binding, { ...disabled, credentialRowId: 2 });
+		expect(child.install(wrongRow)).toBe(false);
 		expect(child.install(inheritedContextFrame(key, binding, disabled))).toBe(true);
 	});
 
@@ -218,20 +234,25 @@ describe("private inherited context", () => {
 		const originalPath = process.env[pathKey];
 		const cwd = "/tmp/gjc-mcp-identity";
 		const base = { type: "stdio" as const, command: "fixture-mcp", cwd };
-		const explicitPath = { ...base, env: { PATH: "/fixed/bin" } };
+		const explicitPath = { ...base, env: { PATH: "/fixed/bin", PATHEXT: ".EXE;.CMD" } };
 		const absolute = { ...base, command: "/usr/bin/env" };
+		const originalPathExt = process.env.PATHEXT;
 		try {
 			process.env[pathKey] = "/first/bin";
+			process.env.PATHEXT = ".COM;.EXE";
 			const first = computeMCPImplementationIdentity("stdio", base);
 			const firstExplicit = computeMCPImplementationIdentity("stdio", explicitPath);
 			const firstAbsolute = computeMCPImplementationIdentity("stdio", absolute);
 			process.env[pathKey] = "/second/bin";
+			process.env.PATHEXT = ".EXE;.CMD";
 			expect(computeMCPImplementationIdentity("stdio", base)).not.toBe(first);
 			expect(computeMCPImplementationIdentity("stdio", explicitPath)).toBe(firstExplicit);
 			expect(computeMCPImplementationIdentity("stdio", absolute)).toBe(firstAbsolute);
 		} finally {
 			if (originalPath === undefined) delete process.env[pathKey];
 			else process.env[pathKey] = originalPath;
+			if (originalPathExt === undefined) delete process.env.PATHEXT;
+			else process.env.PATHEXT = originalPathExt;
 		}
 	});
 
@@ -502,6 +523,56 @@ describe("private inherited context", () => {
 			auth.close();
 			if (previous === undefined) delete process.env.OPENAI_API_KEY;
 			else process.env.OPENAI_API_KEY = previous;
+		}
+	});
+
+	it("binds the parent's effective persisted credential row into a child and rejects a different sticky row", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-credential-row-"));
+		const dbPath = path.join(root, "agent.db");
+		const parent = await AuthStorage.create(dbPath);
+		let child: AuthStorage | undefined;
+		const oauth = (suffix: string) => ({
+			type: "oauth" as const,
+			access: `access-${suffix}`,
+			refresh: `refresh-${suffix}`,
+			expires: Date.now() + 60 * 60_000,
+			email: `${suffix}@example.test`,
+		});
+		try {
+			await parent.set("anthropic", [oauth("parent"), oauth("child")]);
+			parent.switchSessionCredential("anthropic", "parent-session", {
+				kind: "email",
+				value: "child@example.test",
+			});
+			const rowId = parent.getEffectivePersistedCredentialRowId("anthropic", "parent-session");
+			expect(rowId).toBeDefined();
+			child = await AuthStorage.create(dbPath);
+			const activeChild = child;
+			activeChild.requirePersistedCredentials("anthropic", rowId);
+			expect(await activeChild.getApiKey("anthropic", "child-session")).toBe("access-child");
+			activeChild.switchSessionCredential("anthropic", "child-session", {
+				kind: "email",
+				value: "parent@example.test",
+			});
+			expect(await activeChild.getApiKey("anthropic", "child-session")).toBe("access-child");
+			await expect(activeChild.getOAuthAccess("anthropic", "child-session")).resolves.toMatchObject({
+				accessToken: "access-child",
+				email: "child@example.test",
+			});
+			expect(() => activeChild.requirePersistedCredentials("anthropic", (rowId ?? 0) + 1)).toThrow(
+				"cannot be changed",
+			);
+			const missing = await AuthStorage.create(path.join(root, "missing.db"));
+			try {
+				expect(() => missing.requirePersistedCredentials("anthropic", rowId!)).toThrow(
+					"parent's persisted credential row",
+				);
+			} finally {
+				missing.close();
+			}
+		} finally {
+			parent.close();
+			child?.close();
 		}
 	});
 

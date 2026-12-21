@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import * as path from "node:path";
 import { getBundledModel } from "@gajae-code/ai";
 import { getProjectDir, setProjectDir, TempDir } from "@gajae-code/utils";
@@ -7,13 +7,16 @@ import { parseArgs } from "../src/cli/args";
 import { Settings } from "../src/config/settings";
 import { runRootCommand } from "../src/main";
 import { createParentCapabilityGrant } from "../src/sdk/broker/parent-capability";
+import { SdkClientError } from "../src/sdk/client/client";
 import { registerParentHostCleanup, SessionSdkSessionRuntime } from "../src/sdk/host/session-runtime";
+import { PersistentParentBrokerConnection } from "../src/sdk/lifecycle/parent-connection";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "../src/sdk/session";
 import { bindSessionSubsessions, sessionSubsessions } from "../src/sdk/subsession-bootstrap";
-import { SubsessionService } from "../src/sdk/subsession-service";
+import { SubsessionError, SubsessionService } from "../src/sdk/subsession-service";
 import type { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
+import { SubsessionTool } from "../src/tools/subsession";
 import { EventBus } from "../src/utils/event-bus";
 
 const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -136,6 +139,62 @@ describe("trusted persisted-child consent startup", () => {
 		expect(transition).toBeDefined();
 		await Promise.all([transition!(), stopped]);
 		await manager.dispose();
+	});
+
+	test("bound session getter reconciles an uncertain spawn with the original request key", async () => {
+		using temp = TempDir.createSync("@gjc-bound-reconcile-");
+		const cwd = temp.path();
+		const sessionManager = SessionManager.inMemory(cwd);
+		const sessionId = sessionManager.getSessionId();
+		const grant = await createParentCapabilityGrant(sessionId, cwd);
+		const session = {
+			isDisposed: false,
+			registerToolSessionTransitionCleanup: () => () => {},
+		} as unknown as AgentSession;
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const keys: string[] = [];
+		const connect = spyOn(PersistentParentBrokerConnection.prototype, "connect").mockResolvedValue(undefined);
+		const assertCurrent = spyOn(PersistentParentBrokerConnection.prototype, "assertCurrent").mockImplementation(
+			() => {},
+		);
+		const spawn = spyOn(PersistentParentBrokerConnection.prototype, "spawn").mockImplementation(
+			async (_input, key) => {
+				keys.push(key);
+				if (keys.length === 1) throw new SdkClientError("terminal_uncertain", "lost acknowledgement");
+				throw new SubsessionError("unavailable", "stop after retry");
+			},
+		);
+		const reconcileSpawn = spyOn(PersistentParentBrokerConnection.prototype, "reconcileSpawn").mockRejectedValue(
+			new Error("reconcile unavailable"),
+		);
+		const cleanup = bindSessionSubsessions(session, {
+			agentDir: cwd,
+			cwd,
+			sessionManager,
+			grant,
+			allowPersistedChildren: true,
+			jobs: { manager, ownerId: sessionId },
+		});
+		const bound = sessionSubsessions(session);
+		expect(bound).toBeDefined();
+		expect(typeof bound!.reconcile).toBe("function");
+		const tool = new SubsessionTool(() => sessionSubsessions(session));
+		try {
+			const uncertain = await tool.execute("call-one", { action: "spawn", prompt: "start" });
+			expect(uncertain.isError).toBe(true);
+			const reference = (uncertain.details?.error as { reference?: unknown } | undefined)?.reference;
+			if (typeof reference !== "string") throw new Error("uncertain spawn did not return a reference");
+			const retry = await tool.execute("call-two", { action: "reconcile", reference });
+			expect(retry.isError).toBe(true);
+			expect(keys).toEqual([reference, reference]);
+		} finally {
+			await cleanup();
+			await manager.dispose();
+			connect.mockRestore();
+			assertCurrent.mockRestore();
+			spawn.mockRestore();
+			reconcileSpawn.mockRestore();
+		}
 	});
 
 	test("actual CLI options reach the service gate and do not carry across invocations", async () => {

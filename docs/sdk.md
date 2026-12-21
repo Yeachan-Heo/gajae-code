@@ -460,7 +460,7 @@ such as the daemon CLI raw control/query hatch, and the rest are prohibited.
 | --- | --- | --- | --- |
 | Every operation not listed below: ordinary turn, ask, gate, skill, model, queue, compaction and `config.patch` controls, Q01–Q22 (including the legacy Q06–Q08 diff queries), Q34, `model.roles.get` (Q35), `composer.catalog` (Q43), `btw.read` (Q46), `btw.ask`, and `session.list` | `generic_safe` | `generic_safe` | `generic_safe` |
 | Saved-session lifecycle (`session.create`, `fork`, `resume`, `close`, `delete`, `reconcile_uncertain`), `bash.background`, Q23–Q27, Q29–Q32 | prohibited | `generic_safe` | `generic_safe` |
-| `session.lookup` | prohibited | prohibited | `generic_safe` |
+| `session.lookup`, `session.exit_receipt`, `session.acknowledge_exit_receipt` | prohibited | prohibited | `generic_safe` |
 | `turn.image.*`, `permission.*`, `operator.*`, `activity.*`, `mcp.*`, `diff.scopes`/`diff.summary`/`diff.file`, `composer.complete`, `session.info`, `btw.open`/`submit`/`cancel`/`close`, `model.role.set`, `model.defaults.write`, `model.select`, `model.profile.select`, `config.write`, broker `session.revise` | prohibited | prohibited | `machine_only` |
 | `auth.*` and `provider.*` secure-local operations, `session.spawn`, and per-session controls equivalent to lifecycle or raw bash execution | prohibited | prohibited | prohibited |
 

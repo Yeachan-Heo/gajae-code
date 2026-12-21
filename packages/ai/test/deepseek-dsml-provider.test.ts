@@ -316,6 +316,33 @@ describe("DeepSeek DSML provider streaming", () => {
 		}
 	});
 
+	it("preserves a blockquoted DSML _i call instead of inferring an offered tool", async () => {
+		const inferenceTools = [
+			{
+				name: "read",
+				description: "read tool",
+				parameters: {
+					type: "object" as const,
+					properties: {
+						_i: { type: "string" },
+						path: { type: "string" },
+					},
+					required: ["path"],
+					additionalProperties: false,
+				},
+			},
+		];
+		const example =
+			"> <｜DSML｜tool_calls>" +
+			'<｜DSML｜invoke name="_i" string="true">Read it</｜DSML｜parameter>' +
+			'<｜DSML｜parameter name="path" string="true">src/index.ts</｜DSML｜parameter></｜DSML｜invoke>' +
+			"</｜DSML｜tool_calls>";
+		const result = await response([{ content: example }], {}, inferenceTools);
+		expect(result.stopReason).toBe("stop");
+		expect(tools(result)).toEqual([]);
+		expect(text(result)).toBe(example);
+	});
+
 	it("preserves a multi-parameter example inside a fenced block", async () => {
 		const example =
 			'Example:\n```\n<｜DSML｜ invoke name="intent" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>\n```\nDone.';
@@ -368,8 +395,53 @@ describe("DeepSeek DSML provider streaming", () => {
 		);
 		expect(tools(result).filter(call => !call.incompleteArguments)).toHaveLength(0);
 		expect(result.stopReason).toBe("error");
-		expect(result.errorCode).toBe("venice_deepseek_malformed_tool_call");
+		expect(result.errorCode).toBe("deepseek_malformed_tool_call");
 		expect(text(result)).not.toContain("DSML");
+	});
+
+	it("reports the legacy _i wrapperless invocation from a non-Venice DeepSeek host at every split", async () => {
+		const body =
+			'\n<｜DSML｜ invoke name="_i" string="true">Check schema sync</｜DSML｜ parameter>\n<｜DSML｜ parameter name="command" string="true">grep -n hidden schema.sql</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name="bash">\n';
+		for (let at = 1; at < body.length; at++) {
+			const result = await response(
+				[{ content: body.slice(0, at) }, { content: body.slice(at) }],
+				{},
+				offeredTools,
+				"opencodex",
+			);
+			expect(result.stopReason).toBe("error");
+			expect(result.errorCode).toBe("deepseek_malformed_tool_call");
+			expect(text(result)).not.toContain("DSML");
+		}
+	});
+
+	it("reports a wrapperless invocation whose intent value contains a code span", async () => {
+		const result = await response(
+			[
+				{
+					content:
+						'<｜DSML｜ invoke name="intent" string="true">Read `package.json`</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">package.json</｜DSML｜ parameter>',
+				},
+			],
+			{},
+			offeredTools,
+			"opencodex",
+		);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorCode).toBe("deepseek_malformed_tool_call");
+	});
+
+	it.each(["nvidia", "deepseek"])("leaves the wrapperless check off for the %s host", async provider => {
+		const content =
+			'<｜DSML｜ invoke name="intent" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="command" string="true">sample</｜DSML｜ parameter>';
+		const result = await response([{ content }], {}, offeredTools, provider);
+		expect(result.stopReason).toBe("stop");
+	});
+
+	it("keeps an orphan parameter close in prose outside Venice", async () => {
+		const result = await response([{ content: "Before</｜DSML｜ parameter>After" }], {}, offeredTools, "opencodex");
+		expect(result.stopReason).toBe("stop");
+		expect(text(result)).toBe("Before</｜DSML｜ parameter>After");
 	});
 
 	it("strips an orphan parameter closing tag split across Venice chunks", async () => {
@@ -731,5 +803,22 @@ describe("DeepSeek DSML provider streaming", () => {
 		} finally {
 			global.fetch = originalFetchInner;
 		}
+	});
+
+	it("keeps a complete fenced wrapper example as prose instead of a recovered call", async () => {
+		const example =
+			"Example:\n```xml\n" +
+			wrapperStart +
+			invocationStart +
+			"src/index.ts" +
+			invocationEnd +
+			wrapperEnd +
+			"\n```\nDone.";
+		const splitAt = 45;
+		const result = await response([{ content: example.slice(0, splitAt) }, { content: example.slice(splitAt) }]);
+
+		expect(result.stopReason).not.toBe("error");
+		expect(tools(result)).toEqual([]);
+		expect(text(result)).toBe(example);
 	});
 });
