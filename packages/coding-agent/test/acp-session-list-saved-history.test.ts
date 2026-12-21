@@ -194,6 +194,7 @@ async function fakeIndexBroker(
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		...(options.hostSessionStorageModule ? { hostSessionStorageModule: options.hostSessionStorageModule } : {}),
+		exitReceipts: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",

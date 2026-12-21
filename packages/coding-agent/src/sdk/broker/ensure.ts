@@ -18,8 +18,10 @@ import {
 import packageJson from "../../../package.json" with { type: "json" };
 import {
 	acquireFileLock,
+	FILE_LOCK_CLOUD_SYNC_HINT,
 	FILE_LOCK_ORPHAN_TRANSITION_ADOPTION_AGE_MS,
 	type FileLockOptions,
+	isFileLockAcquireFailureMessageForPath,
 	withFileLock,
 } from "../../config/file-lock";
 import { trustedCoordinatorEnv } from "../../gjc-runtime/sidecar-bootstrap-env";
@@ -644,22 +646,58 @@ function resolveExpectedBrokerGeneration(): string {
 	return typeof v === "string" && v.length > 0 ? v : "unknown";
 }
 
+function withCloudSyncHint(marker: BrokerStartupFailureMarker | undefined, reason: string): string {
+	return marker?.cloudSyncHint === true && !reason.startsWith(FILE_LOCK_CLOUD_SYNC_HINT)
+		? `${FILE_LOCK_CLOUD_SYNC_HINT}${reason}`
+		: reason;
+}
+
 function brokerStartupFailureReason(marker: BrokerStartupFailureMarker | undefined): string {
 	if (!marker) return "Detached SDK broker exited before publishing discovery.";
-	if (marker.cleanupCommand && marker.reason.endsWith(": ")) return `${marker.reason}${marker.cleanupCommand}`;
-	return marker.reason;
+	const reason =
+		marker.cleanupCommand && marker.reason.endsWith(": ")
+			? `${marker.reason}${marker.cleanupCommand}`
+			: marker.reason;
+	return withCloudSyncHint(marker, reason);
+}
+
+function brokerStartupFailureIndicatesStartupFence(
+	marker: BrokerStartupFailureMarker | undefined,
+	startupLockPath: string,
+): boolean {
+	return (
+		(marker !== undefined && marker.lockTargetPath === startupLockPath) ||
+		(marker !== undefined && isFileLockAcquireFailureMessageForPath(marker.reason, startupLockPath)) ||
+		brokerStartupFailureCleanupTargetsLock(marker, `${startupLockPath}.lock`)
+	);
+}
+
+function brokerStartupFailureReasons(
+	trustedStartupExitRecord: BrokerStartupExitRecord | undefined,
+	trustedMarker: BrokerStartupFailureMarker | undefined,
+): { reason: string; detailedReason: string } {
+	const recordReason = brokerStartupExitReason(trustedStartupExitRecord);
+	if (trustedStartupExitRecord !== undefined && recordReason !== undefined) {
+		const keepCloudSyncHint =
+			trustedStartupExitRecord.reason === "startup-lock-unavailable" &&
+			(trustedMarker?.reason.startsWith(FILE_LOCK_CLOUD_SYNC_HINT) === true ||
+				trustedMarker?.cloudSyncHint === true);
+		const hint = keepCloudSyncHint ? FILE_LOCK_CLOUD_SYNC_HINT : "";
+		return {
+			reason: `${hint}${brokerStartupExitReasonForApi(trustedStartupExitRecord) ?? recordReason}`,
+			detailedReason: `${hint}${recordReason}`,
+		};
+	}
+	return {
+		reason: brokerStartupFailureReasonForApi(trustedMarker),
+		detailedReason: brokerStartupFailureReason(trustedMarker),
+	};
 }
 
 /** Returns a path-free version of the startup failure reason for API contexts. */
 function brokerStartupFailureReasonForApi(marker: BrokerStartupFailureMarker | undefined): string {
 	if (!marker) return "Detached SDK broker exited before publishing discovery.";
-	if (marker.cleanupCommand && marker.reason.endsWith(": ")) {
-		// Strip cleanup command which may contain sensitive paths
-		const baseReason = marker.reason;
-		// Return just the base reason without the cleanup command
-		return baseReason;
-	}
-	return marker.reason;
+	return withCloudSyncHint(marker, marker.reason);
 }
 
 function brokerSpawnFailureError(spawnError: Error): Error {
@@ -710,6 +748,7 @@ export function isBrokerGenerationCompatible(discovery: BrokerDiscovery | null):
 	if (!discovery) return false;
 	if (discovery.filtersSessionEnv !== 1) return false;
 	if (discovery.filtersEmbeddedLaunchEnv !== 1) return false;
+	if (discovery.exitReceipts !== 1) return false;
 	return discovery.packageGeneration === resolveExpectedBrokerGeneration();
 }
 
@@ -2151,11 +2190,10 @@ async function ensureBrokerOnce(
 			startupExitRecord.writtenAt >= childSpawnedAt
 				? startupExitRecord
 				: undefined;
+		const startupFailureReasons = brokerStartupFailureReasons(trustedStartupExitRecord, trustedMarker);
 		const startupLockPath = path.join(settings.agentDir, "sdk", STARTUP_LOCK_TARGET_NAME);
 		let startupFenceContention =
-			exitedBeforeDiscovery &&
-			(trustedMarker?.reason.startsWith(`Failed to acquire lock for ${startupLockPath} after `) === true ||
-				brokerStartupFailureCleanupTargetsLock(trustedMarker, `${startupLockPath}.lock`));
+			exitedBeforeDiscovery && brokerStartupFailureIndicatesStartupFence(trustedMarker, startupLockPath);
 		if (!startupFenceContention && exitedBeforeDiscovery) {
 			try {
 				startupFenceContention = (await fs.stat(`${startupLockPath}.lock`)).isDirectory();
@@ -2224,11 +2262,8 @@ async function ensureBrokerOnce(
 			: exitedBeforeDiscovery
 				? new BrokerStartupError({
 						...brokerStartupExitStatus(child.exitCode, child.signalCode, trustedStartupExitRecord, trustedMarker),
-						reason:
-							brokerStartupExitReasonForApi(trustedStartupExitRecord) ??
-							brokerStartupFailureReasonForApi(trustedMarker),
-						detailedReason:
-							brokerStartupExitReason(trustedStartupExitRecord) ?? brokerStartupFailureReason(trustedMarker),
+						reason: startupFailureReasons.reason,
+						detailedReason: startupFailureReasons.detailedReason,
 						stderrExcerpt: spawnLogTail.length > 0 ? spawnLogTail : undefined,
 						detailedStderr: isLockRefusal && spawnLogTail.length > 0 ? spawnLogTail : undefined,
 						lockRefused: isLockRefusal,
@@ -2450,6 +2485,20 @@ export function registerBrokerOwnerForTest(
 /** Test hook: exercises the same trusted-marker reason reconstruction used by ensureBroker. */
 export function brokerStartupFailureReasonForTest(marker: BrokerStartupFailureMarker | undefined): string {
 	return brokerStartupFailureReason(marker);
+}
+/** Test hook: classifies whether a trusted marker indicates startup-fence contention. */
+export function brokerStartupFailureIndicatesStartupFenceForTest(
+	marker: BrokerStartupFailureMarker | undefined,
+	startupLockPath: string,
+): boolean {
+	return brokerStartupFailureIndicatesStartupFence(marker, startupLockPath);
+}
+/** Test hook: resolves API and detailed reasons from trusted startup evidence. */
+export function brokerStartupFailureReasonsForTest(
+	startupExitRecord: BrokerStartupExitRecord | undefined,
+	marker: BrokerStartupFailureMarker | undefined,
+): { reason: string; detailedReason: string } {
+	return brokerStartupFailureReasons(startupExitRecord, marker);
 }
 /** Test hook: verifies typed hop errors survive ensureBroker's spawn-failure mapping. */
 export function brokerSpawnFailureErrorForTest(spawnError: Error): Error {

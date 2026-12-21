@@ -2539,6 +2539,24 @@ async function runRawGlobal(
 			}),
 		);
 	}
+	if (operation === "session.exit_receipt" || operation === "session.acknowledge_exit_receipt") {
+		await ensureBroker({ agentDir });
+		const discovery = await readSdkBrokerDiscovery(agentDir);
+		if (!discovery) throw new SdkSessionCliError("broker_unavailable", "SDK broker discovery is unavailable.", 1);
+		const client = await SdkClient.connect(discovery.url, discovery.token);
+		try {
+			return await client.global(operation, input);
+		} finally {
+			try {
+				await client.close();
+			} catch (error) {
+				logger.warn("SDK exit receipt client cleanup failed", {
+					operation,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+	}
 	if (!isLifecycleOperation(operation))
 		throw new SdkSessionCliError("unknown_operation", `Unknown global operation: ${operation}`, 1);
 	if (!args.idempotencyKey)

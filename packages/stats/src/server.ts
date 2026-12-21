@@ -5,6 +5,7 @@ import {
 	getBehaviorDashboardStats,
 	getCostDashboardStats,
 	getDashboardStats,
+	getInitialPrefixDashboardStats,
 	getModelDashboardStats,
 	getOverviewStats,
 	getRecentErrors,
@@ -158,6 +159,11 @@ async function handleApi(req: Request, context: ApiContext): Promise<Response> {
 
 	if (path === "/api/stats/costs") {
 		const stats = await getCostDashboardStats(range);
+		return Response.json(stats);
+	}
+
+	if (path === "/api/stats/initial-prefix") {
+		const stats = await getInitialPrefixDashboardStats(range);
 		return Response.json(stats);
 	}
 

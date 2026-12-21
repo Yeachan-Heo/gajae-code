@@ -12,7 +12,7 @@ const LEAKED = [
 	"call",
 	'<invoke name="web_search">',
 	'<parameter name="query">portfolio copywriting examples</parameter>',
-	'<parameter name="_i">Researching copy</parameter>',
+	'<parameter name="intent">Researching copy</parameter>',
 	"</invoke>",
 ].join("\n");
 

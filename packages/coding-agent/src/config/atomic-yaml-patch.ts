@@ -98,6 +98,8 @@ export interface AtomicYamlPatchOptions {
 	restoreConflicts?: () => readonly string[];
 	/** Called under the config lock after a successful CAS restore. */
 	onRestored?: (patches: readonly AtomicYamlPatch[]) => void | Promise<void>;
+	/** Paths written atomically whose changes stay out of the returned receipt and its restore. */
+	internalPatchPaths?: readonly string[];
 }
 
 /** A replacement failure never unlinks the destination as a fallback. */
@@ -1144,9 +1146,15 @@ async function applyPatchesUnderLock(
 		if (patch.op === "set") assertAtomicYamlSetAncestors(current, patch.path.split("."));
 	}
 
+	const internalPaths = new Set(options.internalPatchPaths ?? []);
 	const changesByPath = new Map<string, ReceiptChange>();
 	for (const patch of patches) {
 		const segments = patch.path.split(".");
+		if (internalPaths.has(patch.path)) {
+			if (patch.op === "set") setByPath(current, segments, structuredClone(patch.value));
+			else deleteByPath(current, segments);
+			continue;
+		}
 		const existingChange = changesByPath.get(patch.path);
 		const before = existingChange?.before ?? cloneState(stateAtPath(current, segments));
 		if (patch.op === "set") {

@@ -156,26 +156,26 @@ describe("DeepSeek DSML provider streaming", () => {
 		const result = await response(
 			[
 				{ content: "The marker is `<｜DS" },
-				{ content: 'ML｜ invoke name="_i" string="true">`. Keep this sentence.' },
+				{ content: 'ML｜ invoke name="intent" string="true">`. Keep this sentence.' },
 			],
 			{},
 			offeredTools,
 			"venice",
 		);
 		expect(result.stopReason).toBe("stop");
-		expect(text(result)).toBe('The marker is `<｜DSML｜ invoke name="_i" string="true">`. Keep this sentence.');
+		expect(text(result)).toBe('The marker is `<｜DSML｜ invoke name="intent" string="true">`. Keep this sentence.');
 	});
 
 	it("preserves a complete quoted wrapperless example", async () => {
 		const example =
-			'For example: `<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter>`. Keep this sentence.';
+			'For example: `<｜DSML｜ invoke name="intent" string="true">probe</｜DSML｜ parameter>`. Keep this sentence.';
 		const result = await response([{ content: example }], {}, offeredTools, "venice");
 		expect(result.stopReason).toBe("stop");
 		expect(text(result)).toBe(example);
 	});
 
 	it.each(["command", "path"])("preserves a quoted multi-parameter example followed by %s", async name => {
-		const example = `For example: \`<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="${name}" string="true">x</｜DSML｜ parameter>\`. Keep this sentence.`;
+		const example = `For example: \`<｜DSML｜ invoke name="intent" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="${name}" string="true">x</｜DSML｜ parameter>\`. Keep this sentence.`;
 		const result = await response(
 			[{ content: example.slice(0, 40) }, { content: example.slice(40) }],
 			{},
@@ -189,7 +189,7 @@ describe("DeepSeek DSML provider streaming", () => {
 	// A code span may cross a line break within a paragraph (CommonMark).
 	it("preserves a multi-parameter example inside an inline code span that crosses a line break", async () => {
 		const example =
-			'For example: `\n<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>\n`. Keep this sentence.';
+			'For example: `\n<｜DSML｜ invoke name="intent" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>\n`. Keep this sentence.';
 		const result = await response(
 			[{ content: example.slice(0, 20) }, { content: example.slice(20) }],
 			{},
@@ -206,7 +206,7 @@ describe("DeepSeek DSML provider streaming", () => {
 				{ content: "An unmatched ` backtick.\n\n" },
 				{
 					content:
-						'<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="command" string="true">sample</｜DSML｜ parameter>',
+						'<｜DSML｜ invoke name="intent" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="command" string="true">sample</｜DSML｜ parameter>',
 				},
 			],
 			{},
@@ -220,14 +220,14 @@ describe("DeepSeek DSML provider streaming", () => {
 	it("lets a split opening fence interrupt prose with an unmatched backtick", async () => {
 		const prefix = "An unmatched ` backtick.\n  ``";
 		const rest =
-			'`xml\n<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>\n```\nDone.';
+			'`xml\n<｜DSML｜ invoke name="intent" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>\n```\nDone.';
 		const result = await response([{ content: prefix }, { content: rest }], {}, offeredTools, "venice");
 		expect(result.stopReason).toBe("stop");
 		expect(text(result)).toBe(prefix + rest);
 	});
 
 	const multiParameterPayload =
-		'<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>';
+		'<｜DSML｜ invoke name="intent" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>';
 
 	/** Streams `body` split into two chunks at every index. */
 	async function everyTwoChunkSplit(body: string): Promise<AssistantMessage[]> {
@@ -300,7 +300,7 @@ describe("DeepSeek DSML provider streaming", () => {
 		["a code span that crosses a line break", "`\n"],
 		["a code span on the same line", "`"],
 	] as const) {
-		it(`never recovers an _i payload inside an open wrapper behind ${label} at every split`, async () => {
+		it(`never recovers an intent payload inside an open wrapper behind ${label} at every split`, async () => {
 			for (const result of await everyTwoChunkSplit(`${wrapperStart}${quote}${multiParameterPayload}`)) {
 				expect(result.stopReason).toBe("error");
 				expect(tools(result)).toEqual([]);
@@ -316,9 +316,36 @@ describe("DeepSeek DSML provider streaming", () => {
 		}
 	});
 
+	it("preserves a blockquoted DSML _i call instead of inferring an offered tool", async () => {
+		const inferenceTools = [
+			{
+				name: "read",
+				description: "read tool",
+				parameters: {
+					type: "object" as const,
+					properties: {
+						_i: { type: "string" },
+						path: { type: "string" },
+					},
+					required: ["path"],
+					additionalProperties: false,
+				},
+			},
+		];
+		const example =
+			"> <｜DSML｜tool_calls>" +
+			'<｜DSML｜invoke name="_i" string="true">Read it</｜DSML｜parameter>' +
+			'<｜DSML｜parameter name="path" string="true">src/index.ts</｜DSML｜parameter></｜DSML｜invoke>' +
+			"</｜DSML｜tool_calls>";
+		const result = await response([{ content: example }], {}, inferenceTools);
+		expect(result.stopReason).toBe("stop");
+		expect(tools(result)).toEqual([]);
+		expect(text(result)).toBe(example);
+	});
+
 	it("preserves a multi-parameter example inside a fenced block", async () => {
 		const example =
-			'Example:\n```\n<｜DSML｜ invoke name="_i" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>\n```\nDone.';
+			'Example:\n```\n<｜DSML｜ invoke name="intent" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">x</｜DSML｜ parameter>\n```\nDone.';
 		const result = await response([{ content: example }], {}, offeredTools, "venice");
 		expect(result.stopReason).toBe("stop");
 		expect(text(result)).toBe(example);
@@ -326,7 +353,7 @@ describe("DeepSeek DSML provider streaming", () => {
 
 	it("preserves the whole wrapperless answer when tools are forbidden", async () => {
 		const content =
-			'Before <｜DSML｜ invoke name="_i" string="true">sample</｜DSML｜ parameter><｜DSML｜ parameter name="command" string="true">sample</｜DSML｜ parameter> After';
+			'Before <｜DSML｜ invoke name="intent" string="true">sample</｜DSML｜ parameter><｜DSML｜ parameter name="command" string="true">sample</｜DSML｜ parameter> After';
 		const result = await response([{ content }], { toolChoice: "none" }, offeredTools, "venice");
 		expect(result.stopReason).toBe("stop");
 		expect(tools(result)).toEqual([]);
@@ -337,7 +364,7 @@ describe("DeepSeek DSML provider streaming", () => {
 		const result = await response(
 			[
 				{ content: "Checking.\n<｜DS" },
-				{ content: 'ML｜ invoke name="_i" string="true">probe</｜DS' },
+				{ content: 'ML｜ invoke name="intent" string="true">probe</｜DS' },
 				{ content: "ML｜ parameter>" },
 				{ content: '<｜DSML｜ parameter name="command" string="true">sample</｜DSML｜ parameter>' },
 			],
@@ -357,7 +384,9 @@ describe("DeepSeek DSML provider streaming", () => {
 	])("reports a malformed wrapperless invocation whose next parameter is %s", async parameter => {
 		const result = await response(
 			[
-				{ content: '\n<｜DSML｜ invoke name="_i" string="true">Editing the shot script</｜DSML｜ parameter>\n' },
+				{
+					content: '\n<｜DSML｜ invoke name="intent" string="true">Editing the shot script</｜DSML｜ parameter>\n',
+				},
 				{ content: `<｜DSML｜ parameter name="${parameter}" string="true">/tmp/sample.py\n</｜DSML｜ invoke>` },
 			],
 			{},
@@ -366,8 +395,53 @@ describe("DeepSeek DSML provider streaming", () => {
 		);
 		expect(tools(result).filter(call => !call.incompleteArguments)).toHaveLength(0);
 		expect(result.stopReason).toBe("error");
-		expect(result.errorCode).toBe("venice_deepseek_malformed_tool_call");
+		expect(result.errorCode).toBe("deepseek_malformed_tool_call");
 		expect(text(result)).not.toContain("DSML");
+	});
+
+	it("reports the legacy _i wrapperless invocation from a non-Venice DeepSeek host at every split", async () => {
+		const body =
+			'\n<｜DSML｜ invoke name="_i" string="true">Check schema sync</｜DSML｜ parameter>\n<｜DSML｜ parameter name="command" string="true">grep -n hidden schema.sql</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name="bash">\n';
+		for (let at = 1; at < body.length; at++) {
+			const result = await response(
+				[{ content: body.slice(0, at) }, { content: body.slice(at) }],
+				{},
+				offeredTools,
+				"opencodex",
+			);
+			expect(result.stopReason).toBe("error");
+			expect(result.errorCode).toBe("deepseek_malformed_tool_call");
+			expect(text(result)).not.toContain("DSML");
+		}
+	});
+
+	it("reports a wrapperless invocation whose intent value contains a code span", async () => {
+		const result = await response(
+			[
+				{
+					content:
+						'<｜DSML｜ invoke name="intent" string="true">Read `package.json`</｜DSML｜ parameter><｜DSML｜ parameter name="path" string="true">package.json</｜DSML｜ parameter>',
+				},
+			],
+			{},
+			offeredTools,
+			"opencodex",
+		);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorCode).toBe("deepseek_malformed_tool_call");
+	});
+
+	it.each(["nvidia", "deepseek"])("leaves the wrapperless check off for the %s host", async provider => {
+		const content =
+			'<｜DSML｜ invoke name="intent" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="command" string="true">sample</｜DSML｜ parameter>';
+		const result = await response([{ content }], {}, offeredTools, provider);
+		expect(result.stopReason).toBe("stop");
+	});
+
+	it("keeps an orphan parameter close in prose outside Venice", async () => {
+		const result = await response([{ content: "Before</｜DSML｜ parameter>After" }], {}, offeredTools, "opencodex");
+		expect(result.stopReason).toBe("stop");
+		expect(text(result)).toBe("Before</｜DSML｜ parameter>After");
 	});
 
 	it("strips an orphan parameter closing tag split across Venice chunks", async () => {
@@ -729,5 +803,22 @@ describe("DeepSeek DSML provider streaming", () => {
 		} finally {
 			global.fetch = originalFetchInner;
 		}
+	});
+
+	it("keeps a complete fenced wrapper example as prose instead of a recovered call", async () => {
+		const example =
+			"Example:\n```xml\n" +
+			wrapperStart +
+			invocationStart +
+			"src/index.ts" +
+			invocationEnd +
+			wrapperEnd +
+			"\n```\nDone.";
+		const splitAt = 45;
+		const result = await response([{ content: example.slice(0, splitAt) }, { content: example.slice(splitAt) }]);
+
+		expect(result.stopReason).not.toBe("error");
+		expect(tools(result)).toEqual([]);
+		expect(text(result)).toBe(example);
 	});
 });

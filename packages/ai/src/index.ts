@@ -47,6 +47,7 @@ export * from "./utils/credential-id";
 export * from "./utils/discovery";
 export * from "./utils/event-stream";
 export * from "./utils/fallback-transport";
+export * from "./utils/intent-field";
 export * from "./utils/oauth";
 export type { GoogleAiUltraClient } from "./utils/oauth/google-ai-ultra";
 export type {
