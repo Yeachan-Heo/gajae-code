@@ -27741,11 +27741,13 @@ export class AgentSession {
 	 */
 	#releaseFailedProfileRoleOverrides(): void {
 		if (this.#activeProfileInstalledRoles.size === 0 && this.#activeProfileInstalledAgentOverrides.size === 0) return;
+		// Local exclusion entries (including cancelled restores) never authorize shared writes:
+		// only this session's own install token still current in Settings owns the shared override.
 		const modelRolesOverrideOwned =
-			this.#activeProfileModelRolesOverrideRevision === undefined ||
+			this.#activeProfileModelRolesOverrideRevision !== undefined &&
 			this.settings.getOverrideRevision("modelRoles") === this.#activeProfileModelRolesOverrideRevision;
 		const agentModelOverridesOwned =
-			this.#activeProfileAgentModelOverridesOverrideRevision === undefined ||
+			this.#activeProfileAgentModelOverridesOverrideRevision !== undefined &&
 			this.settings.getOverrideRevision("task.agentModelOverrides") ===
 				this.#activeProfileAgentModelOverridesOverrideRevision;
 		const globalModelRoles = this.settings.getGlobal("modelRoles");
@@ -27844,10 +27846,10 @@ export class AgentSession {
 		const hadInstalledKeys =
 			this.#activeProfileInstalledRoles.size > 0 || this.#activeProfileInstalledAgentOverrides.size > 0;
 		const modelRolesOverrideOwned =
-			this.#activeProfileModelRolesOverrideRevision === undefined ||
+			this.#activeProfileModelRolesOverrideRevision !== undefined &&
 			this.settings.getOverrideRevision("modelRoles") === this.#activeProfileModelRolesOverrideRevision;
 		const agentModelOverridesOwned =
-			this.#activeProfileAgentModelOverridesOverrideRevision === undefined ||
+			this.#activeProfileAgentModelOverridesOverrideRevision !== undefined &&
 			this.settings.getOverrideRevision("task.agentModelOverrides") ===
 				this.#activeProfileAgentModelOverridesOverrideRevision;
 		if (hadInstalledKeys) {
