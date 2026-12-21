@@ -97,6 +97,7 @@ import {
 } from "../../session/session-ownership";
 import { FileSessionStorage } from "../../session/session-storage";
 import {
+	type AnthropicCredentialBaseUrlResolver,
 	CREDENTIAL_AUTO_IMPORT_DISCOVERY_WARNING,
 	CREDENTIAL_AUTO_IMPORT_PERSISTENCE_WARNING,
 	CREDENTIAL_AUTO_IMPORT_REFRESH_WARNING,
@@ -724,6 +725,12 @@ export class SelectorController {
 		open(initialProfile, "disclosure");
 	}
 
+	#anthropicCredentialDestinationResolver(): AnthropicCredentialBaseUrlResolver | undefined {
+		const registry = this.ctx.session.modelRegistry;
+		if (typeof registry.getCredentialBaseUrl !== "function") return undefined;
+		return () => registry.getCredentialBaseUrl("anthropic");
+	}
+
 	async #handleCredentialImport(): Promise<void> {
 		this.ctx.showStatus("Scanning for existing Claude Code / Codex CLI / Kiro CLI credentials…");
 		const preview = await runExternalCredentialAutoImport({
@@ -736,6 +743,7 @@ export class SelectorController {
 				}),
 			},
 			trigger: "bare-login",
+			resolveAnthropicCredentialBaseUrl: this.#anthropicCredentialDestinationResolver(),
 		});
 		const result = preview.discovery ?? { importable: [], skipped: [], environment: [] };
 		const candidates = filterAutoImportOAuthCredentials(result.importable);
@@ -772,6 +780,7 @@ export class SelectorController {
 		const summary = await runExternalCredentialAutoImport({
 			authStorage: this.ctx.session.modelRegistry.authStorage,
 			trigger: "bare-login",
+			resolveAnthropicCredentialBaseUrl: this.#anthropicCredentialDestinationResolver(),
 		});
 		await this.ctx.session.modelRegistry.refresh("online-if-uncached", this.ctx.session.credentialSessionId);
 
@@ -3302,6 +3311,7 @@ export class SelectorController {
 					},
 					trigger: "bare-login",
 					discover: options.externalCredentialDiscover,
+					resolveAnthropicCredentialBaseUrl: this.#anthropicCredentialDestinationResolver(),
 				});
 				if (!preview.discovered) {
 					this.ctx.showWarning(CREDENTIAL_AUTO_IMPORT_DISCOVERY_WARNING);
@@ -3331,6 +3341,7 @@ export class SelectorController {
 								authStorage: this.ctx.session.modelRegistry.authStorage,
 								trigger: "bare-login",
 								discover: options.externalCredentialDiscover,
+								resolveAnthropicCredentialBaseUrl: this.#anthropicCredentialDestinationResolver(),
 							});
 							if (!summary.discovered) {
 								logCredentialAutoImportFailures("bare-login", summary.failures);

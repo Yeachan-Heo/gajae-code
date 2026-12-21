@@ -175,11 +175,17 @@ const GENERATED_AUTH_HEADER = Symbol("generated-auth-header");
  * included when they route through the keyless `openaiCompat` proxy: that path is optional-auth,
  * so a stored row is resolved for the configured compatibility endpoint when one exists.
  */
-function endpointOwnedCredentialProviderIds(providers: ModelsConfig["providers"]): string[] {
+function endpointOwnedCredentialProviderIds(
+	providers: ModelsConfig["providers"],
+	credentialPinSuppressesConfigKey: (provider: string) => boolean = () => false,
+): string[] {
 	return Object.entries(providers ?? {})
-		.filter(([, config]) => {
-			// A literal config key always returns before stored rows are consulted.
-			if (config.apiKey || config.openaiCompat?.apiKey) return false;
+		.filter(([provider, config]) => {
+			// A literal config key always returns before stored rows are consulted, unless an
+			// active credential pin suppresses it during startup/reload resolution.
+			if ((config.apiKey || config.openaiCompat?.apiKey) && !credentialPinSuppressesConfigKey(provider)) {
+				return false;
+			}
 			if (config.auth !== "none") return true;
 			// The keyless `openaiCompat` path adds the provider to optional auth, so an originless
 			// stored row would be dispatched to the compatibility endpoint. An `openaiCompat.apiKeyEnv`
@@ -1283,6 +1289,21 @@ function parseModelsConfigSnapshot(snapshot: { path: string; text: string | null
 			error: new ConfigError("models", undefined, { err: error, stage: "Unexpected" }),
 		};
 	}
+}
+
+/**
+ * Resolve the effective Anthropic credential destination from the models config
+ * (explicit provider baseUrl precedence) with the trusted environment and bundled default fallback.
+ */
+export function resolveEffectiveAnthropicCredentialBaseUrl(modelsPath?: string): string | undefined {
+	const configFile = ModelsConfigFile.relocate(
+		modelsPath ? absoluteConfigPath(modelsPath) : path.join(getAgentDir(), "models.yml"),
+		"readonly",
+	);
+	const loaded = configFile.tryLoad();
+	const configuredBaseUrl = loaded.status === "ok" ? loaded.value.providers?.anthropic?.baseUrl?.trim() : undefined;
+	if (configuredBaseUrl) return configuredBaseUrl;
+	return resolveProviderBaseUrlFromEnv("anthropic") ?? "https://api.anthropic.com";
 }
 
 /** Provider override config (baseUrl, headers, apiKey, compat, transport) without custom models */
@@ -2972,6 +2993,7 @@ export class ModelRegistry {
 	#optionalAuthPreflightGenerations = new Map<string, number>();
 	#optionalAuthPreflightEpoch = 0;
 	#stagedReloadCandidate = false;
+	#loadingInitialModels = false;
 	#leaseWaiters: RegistryLeaseWaiter[] = [];
 	#activeConsumerLeases = 0;
 	#publicationFenceHeld = false;
@@ -3035,7 +3057,12 @@ export class ModelRegistry {
 		}, this.#authStorageConfigOwner);
 		this.#unsubscribeAuthGeneration = this.authStorage.onGenerationChanged(() => this.#invalidateAvailableModels());
 		// Load models synchronously in constructor
-		this.#loadModels();
+		this.#loadingInitialModels = true;
+		try {
+			this.#loadModels();
+		} finally {
+			this.#loadingInitialModels = false;
+		}
 		if (internalOptions) this.#reapplyRuntimeAuthConfiguration();
 		if (!internalOptions) {
 			this.#cancelModelPresetRegistryRefresh = refreshModelPresetRegistryInBackground(
@@ -5195,6 +5222,10 @@ export class ModelRegistry {
 		return added;
 	}
 
+	#credentialPinSuppressesConfigKey(provider: string): boolean {
+		return !this.#stagedReloadCandidate && this.authStorage.hasAnyCredentialPin(provider);
+	}
+
 	#loadCustomModels(): CustomModelsResult {
 		this.#configuredApiKeyEnvNames.clear();
 		const loaded = this.#modelsConfigSource ?? this.#modelsConfigFile.tryLoad();
@@ -5456,7 +5487,10 @@ export class ModelRegistry {
 		if (!this.#stagedReloadCandidate) {
 			this.authStorage.reconcileAmbiguousLegacyCredentialOrigins(
 				configuredProviders,
-				endpointOwnedCredentialProviderIds(value.providers),
+				endpointOwnedCredentialProviderIds(
+					value.providers,
+					provider => this.#loadingInitialModels && this.#credentialPinSuppressesConfigKey(provider),
+				),
 			);
 		}
 

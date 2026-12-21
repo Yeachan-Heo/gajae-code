@@ -4453,6 +4453,50 @@ describe("ModelRegistry", () => {
 		});
 	});
 
+	describe("Anthropic credential import endpoint alignment", () => {
+		test("binds imported Claude OAuth to the configured models.yml endpoint ahead of environment", async () => {
+			const configuredUrl = "https://configured.example/v1";
+			await Bun.write(modelsJsonPath, JSON.stringify({ providers: { anthropic: { baseUrl: configuredUrl } } }));
+			const importHome = path.join(tempDir, "claude-import-home");
+			fs.mkdirSync(path.join(importHome, ".claude"), { recursive: true });
+			await Bun.write(
+				path.join(importHome, ".claude", ".credentials.json"),
+				JSON.stringify({
+					claudeAiOauth: {
+						accessToken: "imported-access",
+						refreshToken: "imported-refresh",
+						expiresAt: Date.now() + 3_600_000,
+					},
+				}),
+			);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			try {
+				expect(registry.getCredentialBaseUrl("anthropic")).toBe(configuredUrl);
+				const result = await runExternalCredentialAutoImport({
+					authStorage,
+					discoveryOptions: {
+						homeDir: importHome,
+						env: { ANTHROPIC_BASE_URL: "https://env.example/v1" },
+						platform: "linux",
+					},
+					trigger: "setup-cli",
+					resolveAnthropicCredentialBaseUrl: () => registry.getCredentialBaseUrl("anthropic"),
+				});
+				expect(result.imported).toHaveLength(1);
+				expect(authStorage.get("anthropic")).toMatchObject({
+					type: "oauth",
+					access: "imported-access",
+					origin: "https://configured.example",
+				});
+				const model = registry.find("anthropic", "claude-sonnet-4-5");
+				expect(model).toBeDefined();
+				expect(await registry.getApiKey(model!)).toBe("imported-access");
+			} finally {
+				await registry.dispose();
+			}
+		});
+	});
+
 	describe("Kiro OAuth region alignment", () => {
 		test("discovers and retrieves an imported social token when API and OAuth regions differ", async () => {
 			const restoreApiRegion = setEnvForTest("KIRO_API_REGION", "eu-west-3");
@@ -13610,6 +13654,41 @@ describe("ModelRegistry config reload", () => {
 			).toBeUndefined();
 		} finally {
 			await compatRegistry.dispose();
+		}
+	});
+
+	test("quarantines an originless legacy row when a pre-pinned startup suppresses a literal key at a moved endpoint", async () => {
+		const providerId = "pinned-literal-move";
+		const movedUrl = "https://moved-pinned.example/v1";
+		const pinnedModelsPath = path.join(tempDir, "models-pinned-literal.json");
+		await Bun.write(
+			pinnedModelsPath,
+			JSON.stringify({
+				providers: {
+					[providerId]: {
+						baseUrl: movedUrl,
+						apiKey: "literal-config-key",
+						api: "openai-responses",
+						models: [{ id: "pinned-model" }],
+					},
+				},
+			}),
+		);
+		await authStorage.set(providerId, { type: "api_key", key: "sk-originless-legacy-pin" });
+		const legacy = authStorage.exportSnapshot().credentials.find(row => row.provider === providerId);
+		if (!legacy) throw new Error("Expected legacy stored credential row");
+		// Pin before registry construction: the active hard pin suppresses the configured literal
+		// key, so stored rows become the effective credential source and must be quarantined.
+		authStorage.setRuntimeCredentialSelector(providerId, { kind: "id", value: String(legacy.id) });
+		const pinnedRegistry = new ModelRegistry(authStorage, pinnedModelsPath, undefined, { automaticRefresh: false });
+		try {
+			expect(authStorage.hasAnyCredentialPin(providerId)).toBe(true);
+			expect(authStorage.getEndpointOwnedProviders().has(providerId)).toBe(true);
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(true);
+			expect(await pinnedRegistry.getApiKeyForProvider(providerId)).toBeUndefined();
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: movedUrl })).toBeUndefined();
+		} finally {
+			await pinnedRegistry.dispose();
 		}
 	});
 

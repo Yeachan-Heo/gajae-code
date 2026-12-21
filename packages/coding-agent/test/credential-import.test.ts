@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { SqliteAuthCredentialStore } from "@gajae-code/ai";
+import { bindCredentialToOrigin, SqliteAuthCredentialStore } from "@gajae-code/ai";
 import { getAgentDbPath, setAgentDir } from "@gajae-code/utils";
 import {
 	buildCredentialAutoImportNotice,
@@ -601,6 +601,36 @@ describe("auto-import OAuth filter and orchestrator", () => {
 		expect(result.imported).toEqual([credential]);
 		expect(result.discovered).toBe(true);
 	});
+	test("orchestrator refuses Claude credentials bound to a different origin than the effective endpoint", async () => {
+		const calls: string[] = [];
+		const credential = oauthCredential({
+			credential: bindCredentialToOrigin(
+				{ type: "oauth", access: "a", refresh: "r", expires: Date.now() + 60_000 },
+				"https://env.example/v1",
+			),
+		});
+		const result = await runExternalCredentialAutoImport({
+			authStorage: {
+				importCredentialIfAbsent: async (provider: string) => {
+					calls.push(provider);
+					return { inserted: true, reason: "inserted", provider, entries: [] };
+				},
+			},
+			discover: async () => ({ importable: [credential], skipped: [], environment: [] }),
+			trigger: "startup",
+			resolveAnthropicCredentialBaseUrl: () => "https://configured.example/v1",
+		});
+		expect(calls).toEqual([]);
+		expect(result.imported).toEqual([]);
+		expect(result.discovery?.importable).toEqual([]);
+		expect(result.discovery?.skipped).toEqual([
+			expect.objectContaining({ reason: expect.stringContaining("origin mismatch") }),
+		]);
+		expect(result.failures).toEqual([
+			expect.objectContaining({ failureClass: CredentialAutoImportFailureClass.OriginMismatch }),
+		]);
+	});
+
 	test("orchestrator leaves expired discoveries available for UI inspection without importing them", async () => {
 		const expired = oauthCredential({
 			expiresAt: 0,

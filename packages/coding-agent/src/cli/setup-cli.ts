@@ -18,7 +18,11 @@ import {
 	readGjcManagedCodexHooksStatus,
 } from "../hooks/codex-native-hooks-config";
 import { theme } from "../modes/theme/theme";
-import { formatCredentialAutoImportResult, runExternalCredentialAutoImport } from "../setup/credential-auto-import";
+import {
+	type AnthropicCredentialBaseUrlResolver,
+	formatCredentialAutoImportResult,
+	runExternalCredentialAutoImport,
+} from "../setup/credential-auto-import";
 import {
 	formatDiscoverySummary,
 	getAutoImportOAuthCredentialSkips,
@@ -775,6 +779,12 @@ export interface CredentialsSetupDependencies {
 	openStore?: typeof SqliteAuthCredentialStore.open;
 	createAuthStorage?: (store: SqliteAuthCredentialStore) => AuthStorage;
 	discover?: Parameters<typeof runExternalCredentialAutoImport>[0]["discover"];
+	resolveAnthropicCredentialBaseUrl?: AnthropicCredentialBaseUrlResolver;
+}
+
+async function resolveSetupAnthropicCredentialBaseUrl(): Promise<string | undefined> {
+	const { resolveEffectiveAnthropicCredentialBaseUrl } = await import("../config/model-registry");
+	return resolveEffectiveAnthropicCredentialBaseUrl();
 }
 
 export async function handleCredentialsSetup(
@@ -790,6 +800,8 @@ export async function handleCredentialsSetup(
 	const store = await (deps.openStore ?? SqliteAuthCredentialStore.open)(getAgentDbPath());
 	const authStorage = deps.createAuthStorage?.(store) ?? new AuthStorage(store);
 	await authStorage.reload();
+	const resolveAnthropicCredentialBaseUrl =
+		deps.resolveAnthropicCredentialBaseUrl ?? resolveSetupAnthropicCredentialBaseUrl;
 	try {
 		const preview = await runExternalCredentialAutoImport({
 			authStorage: {
@@ -802,6 +814,7 @@ export async function handleCredentialsSetup(
 			},
 			discover: deps.discover,
 			discoveryOptions,
+			resolveAnthropicCredentialBaseUrl,
 			trigger: "setup-cli",
 		});
 		const result = preview.discovery ?? { importable: [], skipped: [], environment: [] };
@@ -868,6 +881,7 @@ export async function handleCredentialsSetup(
 			authStorage,
 			discover: deps.discover,
 			discoveryOptions,
+			resolveAnthropicCredentialBaseUrl,
 			trigger: "setup-cli",
 		});
 

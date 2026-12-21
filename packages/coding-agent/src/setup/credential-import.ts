@@ -112,8 +112,14 @@ export interface DiscoveryOptions {
 	 * stop (the default kills `security`) when it aborts.
 	 */
 	readClaudeKeychain?: (signal?: AbortSignal) => Promise<string | null>;
-	/** Absolute Kiro CLI data.sqlite3 override, primarily for tests and embedders. */
+	/** ABSOLUTE Kiro CLI data.sqlite3 override, primarily for tests and embedders. */
 	kiroCliDatabasePath?: string;
+	/**
+	 * Effective Anthropic credential destination (for example from models.yml precedence).
+	 * When supplied, Claude OAuth credentials bind to this endpoint instead of the
+	 * environment-derived URL or the default Anthropic origin.
+	 */
+	anthropicCredentialBaseUrl?: string;
 	/** Stops discovery, including a pending keychain read; discovery then rejects with the abort reason. */
 	signal?: AbortSignal;
 }
@@ -233,26 +239,79 @@ function unreadableReason(err: unknown): string {
 // ─── Claude Code discovery ───────────────────────────────────────────────────
 
 const DEFAULT_CLAUDE_CREDENTIAL_BASE_URL = "https://api.anthropic.com";
+export const ANTHROPIC_CREDENTIAL_ENDPOINT_UNAVAILABLE_REASON =
+	"Anthropic credential endpoint is unavailable or ambiguous";
+export const ANTHROPIC_CREDENTIAL_ORIGIN_MISMATCH_REASON =
+	"Claude credential origin mismatch with the configured Anthropic endpoint";
 
-function resolveClaudeCredentialBaseUrl(env: Record<string, string | undefined> | undefined): string {
-	const configured = (env ? env.ANTHROPIC_BASE_URL : $credentialEnv("ANTHROPIC_BASE_URL"))?.trim();
-	if (!configured) return DEFAULT_CLAUDE_CREDENTIAL_BASE_URL;
+function normalizeCredentialBaseUrl(configured: string | undefined): string | undefined {
+	const trimmed = configured?.trim();
+	if (!trimmed) return undefined;
 	try {
-		const url = new URL(configured);
+		const url = new URL(trimmed);
 		if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password || url.hash) {
-			return DEFAULT_CLAUDE_CREDENTIAL_BASE_URL;
+			return undefined;
 		}
 		return url.toString();
 	} catch {
-		return DEFAULT_CLAUDE_CREDENTIAL_BASE_URL;
+		return undefined;
 	}
+}
+
+function resolveClaudeCredentialBaseUrl(
+	env: Record<string, string | undefined> | undefined,
+	anthropicCredentialBaseUrl?: string,
+): string | undefined {
+	if (anthropicCredentialBaseUrl !== undefined) return normalizeCredentialBaseUrl(anthropicCredentialBaseUrl);
+	return (
+		normalizeCredentialBaseUrl(env ? env.ANTHROPIC_BASE_URL : $credentialEnv("ANTHROPIC_BASE_URL")) ??
+		DEFAULT_CLAUDE_CREDENTIAL_BASE_URL
+	);
+}
+
+/**
+ * Align one discovered Anthropic credential with the effective configured endpoint.
+ * Unbound rows are bound to that endpoint, matching rows keep their canonical origin, and
+ * rows bound to another origin are refused with an explicit mismatch reason.
+ */
+export function alignAnthropicImportCredential(
+	credential: ImportableCredential,
+	destinationBaseUrl: string | undefined,
+): ImportableCredential | SkippedCredential {
+	if (credential.provider !== "anthropic") return credential;
+	if (!destinationBaseUrl) {
+		return {
+			origin: credential.origin,
+			source: credential.source,
+			reason: ANTHROPIC_CREDENTIAL_ENDPOINT_UNAVAILABLE_REASON,
+		};
+	}
+	let bound: AuthCredential & { origin: string };
+	try {
+		bound = bindCredentialToOrigin(credential.credential, destinationBaseUrl);
+	} catch {
+		return {
+			origin: credential.origin,
+			source: credential.source,
+			reason: ANTHROPIC_CREDENTIAL_ENDPOINT_UNAVAILABLE_REASON,
+		};
+	}
+	const existingOrigin = credential.credential.origin;
+	if (existingOrigin !== undefined && existingOrigin !== bound.origin) {
+		return {
+			origin: credential.origin,
+			source: credential.source,
+			reason: `${ANTHROPIC_CREDENTIAL_ORIGIN_MISMATCH_REASON} (credential ${existingOrigin}, endpoint ${bound.origin})`,
+		};
+	}
+	return { ...credential, credential: bound };
 }
 
 function parseClaudeCredentials(
 	raw: string,
 	origin: CredentialOrigin,
 	source: string,
-	credentialBaseUrl: string,
+	credentialBaseUrl: string | undefined,
 ): ImportableCredential | SkippedCredential {
 	let parsed: unknown;
 	try {
@@ -275,6 +334,9 @@ function parseClaudeCredentials(
 	}
 	const expiresAt =
 		typeof oauth.expiresAt === "number" && Number.isFinite(oauth.expiresAt) ? oauth.expiresAt : undefined;
+	if (!credentialBaseUrl) {
+		return { origin, source, reason: ANTHROPIC_CREDENTIAL_ENDPOINT_UNAVAILABLE_REASON };
+	}
 	const credential = bindCredentialToOrigin<OAuthCredential>(
 		{
 			type: "oauth",
@@ -310,7 +372,7 @@ async function discoverClaudeCode(
 	opts: Required<Pick<DiscoveryOptions, "platform">> &
 		Pick<DiscoveryOptions, "readClaudeKeychain" | "signal"> & {
 			configDir: ResolvedExternalDir;
-			credentialBaseUrl: string;
+			credentialBaseUrl: string | undefined;
 		},
 	result: CredentialDiscoveryResult,
 ): Promise<void> {
@@ -721,7 +783,7 @@ export async function discoverExternalCredentials(options: DiscoveryOptions = {}
 			configDir: claudeConfigDir,
 			platform,
 			readClaudeKeychain: options.readClaudeKeychain,
-			credentialBaseUrl: resolveClaudeCredentialBaseUrl(options.env),
+			credentialBaseUrl: resolveClaudeCredentialBaseUrl(options.env, options.anthropicCredentialBaseUrl),
 			signal,
 		},
 		result,
