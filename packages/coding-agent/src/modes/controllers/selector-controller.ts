@@ -34,7 +34,7 @@ import {
 import { formatModelProfileDisplayLabel, recommendModelProfileForProvider } from "../../config/model-profiles";
 import { GJC_MODEL_ASSIGNMENT_TARGETS, type GjcModelAssignmentTargetId } from "../../config/model-registry";
 import { formatModelSelectorValue } from "../../config/model-resolver";
-import { selectorHead } from "../../config/model-selector-value";
+import { type ModelSelectorValue, normalizeModelSelectorValue, selectorHead } from "../../config/model-selector-value";
 import type { ModelProfileConfig } from "../../config/models-config-schema";
 import { type Settings, settings } from "../../config/settings";
 import type { SettingValue } from "../../config/settings-schema";
@@ -519,10 +519,12 @@ export class SelectorController {
 	refreshConfiguration(): void {
 		if (this.ctx.isStopped?.()) return;
 		this.#applyStatusLineSettings();
+		const activeModelProfile = this.ctx.session.getActiveModelProfile();
 		this.#modelSelector?.refreshRoleAssignments({
 			currentModel: this.ctx.session.model,
 			currentThinkingLevel: this.ctx.session.thinkingLevel,
-			activeModelProfile: this.ctx.session.getActiveModelProfile(),
+			activeModelProfile,
+			configuredDefaultChain: activeModelProfile ? this.ctx.session.getConfiguredModelChain?.("default") : undefined,
 		});
 		this.#modelSelector?.refreshPresetProfiles();
 		this.#settingsSelector?.refreshFromConfiguration([...this.ctx.session.modelRegistry.getModelProfiles().keys()]);
@@ -872,11 +874,12 @@ export class SelectorController {
 		const activeProfile = this.ctx.session.getActiveModelProfile?.();
 		let deletedProfile: ModelProfileConfig | undefined;
 		const refreshSelectorState = (refreshedProfileName?: string): void => {
+			const activeProfile = this.ctx.session.getActiveModelProfile?.();
 			modelSelector.refreshRoleAssignments({
 				currentModel: this.ctx.session.model,
 				currentThinkingLevel: this.ctx.session.thinkingLevel,
-				activeModelProfile:
-					this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default"),
+				activeModelProfile: activeProfile,
+				configuredDefaultChain: activeProfile ? this.ctx.session.getConfiguredModelChain?.("default") : undefined,
 			});
 			modelSelector.refreshPresetProfiles(refreshedProfileName);
 		};
@@ -1690,15 +1693,35 @@ export class SelectorController {
 		await this.#runSmartRoutingIntent("Toggle", () => this.#smartRouting.setAutoroutingEnabled(enabled));
 	}
 
+	#shouldRefreshDefaultModelChain(chain: readonly string[]): boolean {
+		const activeProfile = this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default");
+		if (activeProfile !== undefined) return false;
+		const chainState = this.ctx.session.getConfiguredModelChainState?.("default");
+		if (
+			chainState &&
+			(chainState.identity !== undefined ||
+				chainState.origin === "profile-activation" ||
+				chainState.origin === "startup-override" ||
+				chainState.origin === "runtime")
+		) {
+			return false;
+		}
+		const effectiveDefault = normalizeModelSelectorValue(this.ctx.settings.getModelRole("default"));
+		return util.isDeepStrictEqual(effectiveDefault, [...chain]);
+	}
+
 	showModelSelector(options?: { temporaryOnly?: boolean; smartRoutingOnly?: boolean }): void {
 		this.showSelector(done => {
 			let modelSelector: ModelSelectorComponent;
 			const refreshRoleAssignments = () => {
+				const activeProfile = this.ctx.session.getActiveModelProfile?.();
 				modelSelector.refreshRoleAssignments({
 					currentModel: this.ctx.session.model,
 					currentThinkingLevel: this.ctx.session.thinkingLevel,
-					activeModelProfile:
-						this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default"),
+					activeModelProfile: activeProfile,
+					configuredDefaultChain: activeProfile
+						? this.ctx.session.getConfiguredModelChain?.("default")
+						: undefined,
 				});
 			};
 			modelSelector = new ModelSelectorComponent(
@@ -1901,11 +1924,14 @@ export class SelectorController {
 									this.#defaultModelChangePending = false;
 								}
 							}
+							const activeProfile = this.ctx.session.getActiveModelProfile?.();
 							modelSelector.refreshRoleAssignments({
 								currentModel: this.ctx.session.model,
 								currentThinkingLevel: this.ctx.session.thinkingLevel,
-								activeModelProfile:
-									this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default"),
+								activeModelProfile: activeProfile,
+								configuredDefaultChain: activeProfile
+									? this.ctx.session.getConfiguredModelChain?.("default")
+									: undefined,
 							});
 							// A DEFAULT pick awaited setModel: a newer recorded choice keeps the MRU head.
 							if (defaultUsageSequence !== undefined)
@@ -2035,9 +2061,15 @@ export class SelectorController {
 				},
 				{
 					...options,
+					rolesFirst: true,
 					// The selector replaces the composer, outside the anchored transcript.
 					renderScope: "layout",
 					sessionId: this.ctx.session.credentialSessionId,
+					currentThinkingLevel: this.ctx.session.thinkingLevel,
+					activeModelProfile: this.ctx.session.getActiveModelProfile?.(),
+					configuredDefaultChain: this.ctx.session.getActiveModelProfile?.()
+						? this.ctx.session.getConfiguredModelChain?.("default")
+						: undefined,
 					roleRate: model => {
 						const last = this.ctx.session.messages.findLast(
 							message =>
@@ -2049,9 +2081,118 @@ export class SelectorController {
 						);
 						return last?.role === "assistant" ? calculateTokensPerSecond([last], false) : null;
 					},
-					currentThinkingLevel: this.ctx.session.thinkingLevel,
-					activeModelProfile:
-						this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default"),
+					onRoleDefaultsChanged: async change => {
+						let materialized = false;
+						if (change.role && change.target && change.chain) {
+							const targetId = change.role as GjcModelAssignmentTargetId;
+							if (Object.hasOwn(GJC_MODEL_ASSIGNMENT_TARGETS, targetId)) {
+								const value: ModelSelectorValue | null =
+									change.chain.length === 0
+										? null
+										: change.chain.length === 1
+											? change.chain[0]!
+											: [...change.chain];
+								materialized = await materializeActiveModelProfileAssignments({
+									session: this.ctx.session,
+									settings: this.ctx.settings,
+									observedOwnership: readDurableModelProfileOwnership(this.ctx.settings),
+									assignments: new Map([[targetId, value]]),
+								});
+							}
+						}
+						if (
+							!materialized &&
+							change.role === "default" &&
+							change.target === "modelRoles" &&
+							change.chain &&
+							this.#shouldRefreshDefaultModelChain(change.chain)
+						) {
+							this.ctx.session.setConfiguredModelChain?.("default", change.chain, "modelRoles");
+						}
+						refreshRoleAssignments();
+						this.ctx.statusLine.invalidate();
+						this.ctx.updateEditorBorderColor();
+						await this.ctx.notifyConfigChanged?.();
+						this.ctx.ui.requestRender();
+					},
+					onProfileRoleChainCommit: async change => {
+						const role = change.role as GjcModelAssignmentTargetId;
+						const target = GJC_MODEL_ASSIGNMENT_TARGETS[role];
+						if (!target || target.settingsPath !== change.target) return false;
+						const observedOwnership = readDurableModelProfileOwnership(this.ctx.settings);
+						const validateCurrent = (current?: Readonly<Record<string, unknown>>) => {
+							if (this.ctx.session.getActiveModelProfile?.() !== change.profileIdentity) {
+								throw new Error("Active model profile changed before save");
+							}
+							const activeProfile = this.ctx.session.getActiveModelProfile?.();
+							const configuredDefaultChain = activeProfile
+								? this.ctx.session.getConfiguredModelChain?.("default")
+								: undefined;
+							const effective =
+								role === "default" && configuredDefaultChain && configuredDefaultChain.length > 0
+									? configuredDefaultChain
+									: target.settingsPath === "modelRoles"
+										? this.ctx.settings.getModelRole(role)
+										: this.ctx.settings.get("task.agentModelOverrides")[role];
+							if (!util.isDeepStrictEqual(normalizeModelSelectorValue(effective), change.expectedChain))
+								throw new Error("Role chain changed before save");
+							if (!current) return;
+							const rawTask = current.task;
+							const rawRecord =
+								target.settingsPath === "modelRoles"
+									? current.modelRoles
+									: (current["task.agentModelOverrides"] ??
+										(rawTask && typeof rawTask === "object" && !Array.isArray(rawTask)
+											? (rawTask as Record<string, unknown>).agentModelOverrides
+											: undefined));
+							const rawValue =
+								rawRecord && typeof rawRecord === "object" && !Array.isArray(rawRecord)
+									? (rawRecord as Record<string, unknown>)[role]
+									: undefined;
+							const normalizedRaw =
+								typeof rawValue === "string" || Array.isArray(rawValue)
+									? normalizeModelSelectorValue(rawValue as string | readonly string[])
+									: [];
+							if (!util.isDeepStrictEqual(normalizedRaw, change.expectedGlobalChain))
+								throw new Error("Role chain changed before save");
+						};
+						const assignments = new Map<GjcModelAssignmentTargetId, string | string[]>();
+						const clearRoles: GjcModelAssignmentTargetId[] = [];
+						if (change.chain.length === 0) clearRoles.push(role);
+						else assignments.set(role, change.chain.length === 1 ? change.chain[0]! : [...change.chain]);
+						const materialized = await materializeActiveModelProfileAssignments({
+							session: this.ctx.session,
+							settings: this.ctx.settings,
+							observedOwnership,
+							assignments,
+							clearRoles,
+							validateCurrent,
+						});
+						if (!materialized) {
+							await commitModelAssignments(
+								this.ctx.settings,
+								assignments,
+								observedOwnership,
+								validateCurrent,
+								clearRoles,
+							);
+							this.ctx.session.markProfileRoleOverrideManual?.(target.settingsPath, role);
+							if (role === "default" && target.settingsPath === "modelRoles") {
+								// A resumed session-only profile restores its identity but not its runtime
+								// activation, so materialization falls back to global settings. Keep the
+								// session-configured fallback chain synchronized with the saved edit.
+								const chainState = this.ctx.session.getConfiguredModelChainState?.("default");
+								this.ctx.session.setConfiguredModelChain?.(
+									"default",
+									change.chain,
+									chainState?.origin ?? "profile-activation",
+									chainState?.identity ?? this.ctx.session.getActiveModelProfile?.(),
+									chainState?.explicitHead ?? true,
+								);
+							}
+						}
+						return true;
+					},
 					isFastForProvider: (provider, supportsServiceTier) =>
 						this.ctx.session.isFastForProvider(provider, supportsServiceTier),
 					isFastForSubagentProvider: (provider, supportsServiceTier) =>
@@ -2954,7 +3095,7 @@ export class SelectorController {
 			return;
 		}
 
-		const activeProfile = this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default");
+		const activeProfile = this.ctx.session.getActiveModelProfile?.();
 		if (activeProfile) {
 			this.ctx.showStatus(`Preset ${recommendedProfile.name} is available in /model.`);
 			return;

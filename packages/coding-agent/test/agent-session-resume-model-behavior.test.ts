@@ -733,4 +733,31 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		expect(appendThinkingLevelChange).not.toHaveBeenCalled();
 		expect(session.thinkingLevel).toBe(Effort.Medium);
 	});
+
+	it("drops a stale modelRoles chain left by an interrupted profile materialization", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const settings = Settings.isolated({ "compaction.enabled": false });
+
+		const targetFile = await createPersistedTarget(sonnet, settings);
+		targetSession!.setConfiguredModelChain("default", [`${sonnet.provider}/${sonnet.id}`], "modelRoles");
+		await targetSession!.sessionManager.ensureOnDisk();
+		await targetSession!.sessionManager.flush();
+
+		// Materialization commits durable role settings before it appends the matching
+		// session chain. The process dies in that window, so the journal still records
+		// the pre-materialization default while `modelRoles.default` is already new.
+		settings.setModelRole("default", `${opus.provider}/${opus.id}`);
+
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings,
+			modelRegistry,
+		});
+
+		expect(await session.switchSession(targetFile)).toBe(true);
+		expect(session.model?.id).toBe(opus.id);
+		expect(session.getConfiguredModelChain?.("default")).toEqual([`${opus.provider}/${opus.id}`]);
+	});
 });
