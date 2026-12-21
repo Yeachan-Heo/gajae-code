@@ -547,6 +547,40 @@ describe("SDK model-profile materialization recovery", () => {
 		expect(await Bun.file(target.file).text()).toBe(before);
 	});
 
+	it("does not select a singleton image-only default during receipt recovery cold open or first request", async () => {
+		const oldHead = model("old-head");
+		const oldChain = [selector(oldHead)];
+		const imageOnly = registeredModel("openai", "gpt-image-2.6-flare");
+		const imageOnlySelector = selector(imageOnly);
+		authStorage.setRuntimeApiKey("openai", "test-key");
+
+		for (const resumeModelBehavior of [undefined, "useCurrentDefault"] as const) {
+			const settings = recoverySettings(
+				resumeModelBehavior ? { "session.resumeModelBehavior": resumeModelBehavior } : {},
+			);
+			const target = await createInterruptedTarget({
+				settings,
+				oldModel: oldHead,
+				oldChain,
+				newChain: [imageOnlySelector],
+			});
+			const before = await Bun.file(target.file).text();
+			const cold = await createSdkColdSession(target.file, settings);
+			sessions.push(cold);
+			expect(cold.model).toBeUndefined();
+			expect(cold.getConfiguredModelChain("default")).toEqual(oldChain);
+			expect(cold.getDefaultFallbackRuntimeState().chain.entries).toEqual(oldChain);
+			expect(await Bun.file(target.file).text()).toBe(before);
+
+			requestedModels = [];
+			await expect(cold.prompt("first request after singleton image-only recovery")).rejects.toThrow();
+			await cold.waitForIdle();
+			expect(requestedModels).toEqual([]);
+			expect(cold.model).toBeUndefined();
+			expect(await Bun.file(target.file).text()).toBe(before);
+		}
+	});
+
 	it("skips an image-only head and installs the actual activeIndex and image_only_model skip when a chat fallback succeeds", async () => {
 		const oldHead = model("old-head");
 		const newHead = model("new-head");

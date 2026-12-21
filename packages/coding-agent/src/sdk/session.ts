@@ -2924,6 +2924,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			!model &&
 			!savedDefaultCredentialUnavailable &&
 			defaultRoleSpec.model &&
+			// Receipt recovery must remain chat-eligible: the chain resolver already rejected an
+			// image-only committed default, so the unfiltered settings fallback must not reselect it.
+			!(interruptedMaterialization && isImageOnlyModel(defaultRoleSpec.model)) &&
 			!isCredentialPinBlocking(defaultRoleSpec.model.provider) &&
 			(!preferredCredentialProvider || defaultRoleSpec.model.provider === preferredCredentialProvider)
 		) {
@@ -5331,6 +5334,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				allowedFallbackCandidates,
 				modelRegistry.automaticProviderOrder(credentialSessionId),
 			)) {
+				if (interruptedMaterialization && isImageOnlyModel(candidate)) continue;
 				if (await hasModelApiKey(candidate)) {
 					model = candidate;
 					break;
