@@ -119,11 +119,15 @@ export type SpawnLifecycleOwnerResolution =
 	| { ok: false; code: "owner_deadline" | "owner_unsupported" | "owner_proof_failed" | "owner_ambiguous" };
 
 export interface SpawnSubstrateProvider {
-	launch(
-		spec: SpawnSubstrateLaunchSpec,
-	): Promise<
+	launch(spec: SpawnSubstrateLaunchSpec): Promise<
 		| { ok: true; proof: SpawnSubstrateProof }
-		| { ok: false; code: "substrate_unavailable" | "substrate_proof_failed"; message: string }
+		| {
+				ok: false;
+				code: "substrate_unavailable" | "substrate_proof_failed";
+				message: string;
+				/** True when launch may have left a substrate that exact cleanup did not prove gone. */
+				cleanupUnproven?: boolean;
+		  }
 	>;
 	verify(proof: SpawnSubstrateProof): Promise<"verified" | "mismatch" | "gone">;
 	/** Live-only host mapping; the substrate proof remains cleanup authority. */

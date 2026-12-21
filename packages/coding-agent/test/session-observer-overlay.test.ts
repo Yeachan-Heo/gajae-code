@@ -68,6 +68,7 @@ function observer(file: string): SessionObserverOverlayComponent {
 		label: "Observed",
 		status: "active",
 		sessionFile: file,
+		order: 1,
 		lastUpdate: 1,
 	}), () => {}, ["ctrl+s"]);
 }
@@ -477,6 +478,7 @@ test("clears cached output when the selected registry session disappears", () =>
 				label: "Observed",
 				status: "active",
 				sessionFile: file,
+				order: 1,
 				lastUpdate: 1,
 			},
 		];
@@ -686,6 +688,7 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 					label: "Session A",
 					status: "active",
 					sessionFile: fileA,
+					order: 1,
 					lastUpdate: 2,
 				},
 				{
@@ -694,6 +697,7 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 					label: "Session B",
 					status: "active",
 					sessionFile: fileB,
+					order: 2,
 					lastUpdate: 1,
 				},
 			];
@@ -813,6 +817,72 @@ test("commits a standalone model change once and continues suffix projection", (
 	}
 });
 
+describe("SessionObserverOverlayComponent stable position", () => {
+	test("header position stays fixed while the selected subagent streams updates", () => {
+		const eventBus = new EventBus();
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession();
+		registry.subscribeToEventBus(eventBus);
+
+		const lifecycle: SubagentLifecyclePayload = {
+			id: "a",
+			agent: "executor",
+			agentSource: "bundled",
+			description: "Alpha",
+			status: "started",
+			index: 0,
+		};
+		eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle);
+		eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { ...lifecycle, id: "b", description: "Beta", index: 1 });
+
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"]);
+		overlay.focusSession("a");
+		expect(rendered(overlay)).toContain("Alpha");
+		expect(rendered(overlay)).toContain("(1/2)");
+
+		const now = Date.now();
+		const clock = spyOn(Date, "now").mockReturnValue(now + 10_000);
+		try {
+			eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, {
+				index: 0,
+				agent: "executor",
+				agentSource: "bundled",
+				task: "test task",
+				progress: {
+					index: 0,
+					id: "a",
+					agent: "executor",
+					agentSource: "bundled",
+					status: "running",
+					task: "test task",
+					recentTools: [],
+					recentOutput: [],
+					toolCount: 1,
+					tokens: 1,
+					cost: 0,
+					durationMs: 1,
+				},
+			});
+		} finally {
+			clock.mockRestore();
+		}
+		overlay.refreshFromRegistry();
+		expect(rendered(overlay)).toContain("Alpha");
+		expect(rendered(overlay)).toContain("(1/2)");
+		expect(
+			registry
+				.getSessions()
+				.filter(session => session.kind === "subagent")
+				.map(session => session.id),
+		).toEqual(["a", "b"]);
+
+		// Recency is still used to pick the initial focus target.
+		const fresh = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"]);
+		expect(rendered(fresh)).toContain("Alpha");
+		expect(rendered(fresh)).toContain("(1/2)");
+		registry.dispose();
+	});
+});
 describe("SessionObserverOverlayComponent explicit refresh ownership", () => {
 	test("surfaces an appended record through the registry onChange -> refreshFromRegistry wiring", () => {
 		// Integration of the production source-refresh chain: a real EventBus drives a
