@@ -9,7 +9,7 @@
  * Agents sidebar, attention sounds, `hc wait` and `hc send`'s blocked guard
  * all see gjc's lifecycle:
  *
- *   ESC ] 7501 ; state=<idle|working|blocked>[:kind=question]:app=gjc ESC \
+ *   ESC ] 7501 ; state=<idle|working|blocked|done>[:kind=question]:app=gjc ESC \
  *
  * States come from the same lifecycle mapping as the herdr TUI reporter. On
  * exit the report is retracted with `state=clear`, since herdr-core keeps the
@@ -18,7 +18,10 @@
  * Reporting is best-effort: it is a no-op outside a supported terminal
  * (herdr-core `HC_TERMINAL_ID`, or a direct non-multiplexed Tern terminal
  * `TERM_PROGRAM=tern`) or when stdout is not a TTY (a nested `gjc -p` whose
- * output a tool captures), and a failed write never reaches the session. Set
+ * output a tool captures), and a failed write never reaches the session. Tern
+ * distinguishes `done` (finished a turn, result unseen) from `idle` (at rest at
+ * the prompt), so Tern sessions report `done` when a turn ends; herdr-core keeps
+ * its `idle` completion state. Set
  * `GJC_OSC7501=0` (or `off`/`false`, or legacy `PI_OSC7501`) to opt out. Only
  * interactive sessions report: a `--mode json` or `-p` run still owns stdout
  * as its output stream, and an OSC sequence between records would break a
@@ -39,7 +42,10 @@ const SYNC_WRITE_STALL_LIMIT = 50;
 const SYNC_WRITE_STALL_MS = 2;
 const RETRYABLE_WRITE_CODES = new Set(["EAGAIN", "EINTR"]);
 
-export type HerdrCoreStatus = HerdrAgentState | "clear";
+export type HerdrCoreStatus = HerdrAgentState | "done" | "clear";
+
+/** State reported when a turn ends: Tern separates `done` from resting `idle`. */
+type HerdrCoreCompletionState = Extract<HerdrCoreStatus, "idle" | "done">;
 
 /** Build one OSC 7501 report. Exported for tests. */
 export function encodeHerdrCoreStatus(state: HerdrCoreStatus): string {
@@ -90,6 +96,8 @@ export interface HerdrCoreStatusOptions {
 	write?: (data: string) => void;
 	/** The retraction on release. Synchronous: a buffered stdout write is dropped at process exit. */
 	writeSync?: (data: string) => void;
+	/** End-of-turn state. Defaults to `idle` for herdr-core; Tern reports `done`. */
+	completionState?: HerdrCoreCompletionState;
 }
 
 export interface HerdrCoreStatusReporter {
@@ -161,7 +169,10 @@ export function createHerdrCoreStatusReporter(
 
 	let unsubscribe: (() => void) | null = subscribe(
 		createHerdrLifecycleListener(state => {
-			if (!released) send(state);
+			if (released) return;
+			// The shared lifecycle mapping ends a turn at `idle`; a terminal that
+			// distinguishes `done` from resting-at-prompt substitutes it here.
+			send(state === "idle" ? (options.completionState ?? "idle") : state);
 		}),
 	);
 	send("idle");
@@ -185,7 +196,11 @@ export function installHerdrCoreStatusReporter(
 	options: HerdrCoreStatusOptions,
 ): HerdrCoreStatusReporter | null {
 	if (!options.interactive || !isOsc7501StatusTerminal(options)) return null;
-	const reporter = createHerdrCoreStatusReporter(subscribe, options);
+	// Overlapping detection (a herdr-core terminal that also exports
+	// TERM_PROGRAM=tern) keeps herdr-core precedence: one reporter, one stream,
+	// and the completion state herdr-core already expects.
+	const completionState = isHerdrCoreTerminal(options) ? "idle" : "done";
+	const reporter = createHerdrCoreStatusReporter(subscribe, { ...options, completionState });
 	// `exit` handlers must be synchronous; release() writes with writeSync.
 	process.once("exit", reporter.release);
 	return reporter;

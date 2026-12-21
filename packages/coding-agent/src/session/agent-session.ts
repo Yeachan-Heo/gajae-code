@@ -38348,8 +38348,22 @@ export class AgentSession {
 						force: true,
 					});
 				const settingsDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
+				// Profile materialization commits durable ownership and role settings
+				// first, then appends the matching session chain. A crash in that window
+				// leaves a "modelRoles" chain describing the pre-materialization default
+				// next to the already-committed settings. The settings write is the
+				// durable authority for that origin, so a mismatch means the persisted
+				// chain is stale and must not resume as the active model.
+				const persistedChainIsStale =
+					configuredDefaultChain?.origin === "modelRoles" &&
+					configuredDefaultChain.entries.length > 0 &&
+					settingsDefaultEntries.length > 0 &&
+					!util.isDeepStrictEqual([...configuredDefaultChain.entries], settingsDefaultEntries);
+				if (persistedChainIsStale && !this.#recoveryPublicationBlocked()) {
+					this.setConfiguredModelChain("default", settingsDefaultEntries, "modelRoles");
+				}
 				const defaultEntries =
-					resumeModelBehavior === "useCurrentDefault"
+					resumeModelBehavior === "useCurrentDefault" || persistedChainIsStale
 						? settingsDefaultEntries
 						: (configuredDefaultChain?.entries ??
 							(sessionContext.models.default ? [sessionContext.models.default] : []));

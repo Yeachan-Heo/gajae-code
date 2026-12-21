@@ -255,6 +255,7 @@ import {
 	computeEssentialBuiltinNames,
 	createTools,
 	HIDDEN_TOOLS,
+	hasMcpCatalogSource,
 	type LazyAgentTool,
 	resolveEffectiveDiscoveryMode,
 	type Tool,
@@ -639,8 +640,10 @@ export interface CreateAgentSessionOptions {
 	 * Whether conventional MCP autoload is enabled for a top-level standalone
 	 * session (default: true). When false, native user `~/.gjc/agent/mcp.json`
 	 * and project `.gjc/mcp.json` registrations are not discovered or connected
-	 * at startup. Plugin-bundle MCPs and `mcpConfigPath` exact-file sessions
-	 * are unaffected. CLI: `--no-mcp`.
+	 * at startup or after a `move_session` rescope. Plugin-bundle MCPs and `mcpConfigPath` exact-file sessions
+	 * are unaffected. CLI: `--no-mcp`. With no `mcpConfigPath` and no supplied or
+	 * inherited manager either, MCP-only tool discovery is turned off because no
+	 * catalog can reach the session. A task child receives its parent's value.
 	 */
 	enableMcpAutoload?: boolean;
 	/**
@@ -1799,6 +1802,17 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const cwd = options.cwd ?? getProjectDir();
 	const explicitMcpConfigPath = !isCanonicalSubSession && !options.mcpManager ? options.mcpConfigPath : undefined;
 	const lifecycleMcpOrigin = options.lifecycleMcpOrigin === true && explicitMcpConfigPath !== undefined;
+	const mcpCatalogSourceAvailable = hasMcpCatalogSource({
+		enableMcpAutoload: options.enableMcpAutoload,
+		hasSuppliedMcpManager:
+			options.mcpManager !== undefined || (isCanonicalSubSession && options.inheritedMcpManager !== undefined),
+		// Inline bridge tools are deferred behind discovery like a manager's catalog; an
+		// ordinary custom tool that merely uses an `mcp__` name is not a catalog.
+		hasInlineMcpBridgeTools: options.customTools?.some(isMCPBridgeTool) ?? false,
+		// Canonical children skip conventional autoload, so the parent's autoload setting is
+		// not a catalog source unless a usable manager is actually handed to the child.
+		conventionalAutoloadAllowed: !isCanonicalSubSession,
+	});
 	const agentDir = options.agentDir ?? options.settings?.getAgentDir() ?? getDefaultAgentDir();
 	const profileAuthority =
 		options.profileAuthority ??
@@ -3284,14 +3298,19 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const confinedMcp = session.sessionManager.isFilesystemConfined();
 				const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp);
 				try {
-					const loaded = await loadAllMCPConfigs(to, {
-						agentDir,
-						enableProjectConfig: projectMcp.enableProjectConfig,
-						autoloadOnly: true,
-						nativeOnly: true,
-						settings,
-						confined: confinedMcp,
-					});
+					// `--no-mcp` covers the whole session: a rescope must not autoload the
+					// target's conventional configs after startup skipped them.
+					const loaded =
+						options.enableMcpAutoload === false
+							? { configs: {}, sources: {} }
+							: await loadAllMCPConfigs(to, {
+									agentDir,
+									enableProjectConfig: projectMcp.enableProjectConfig,
+									autoloadOnly: true,
+									nativeOnly: true,
+									settings,
+									confined: confinedMcp,
+								});
 					omitUnapprovedProjectStdio(loaded.configs, loaded.sources, projectMcp.allowProjectStdio);
 					const { configs: pluginConfigs } = loadInstalledPlugins
 						? await buildPluginMcpConfigs({ cwd: to, includeProject: includeProjectPlugins })
@@ -3496,6 +3515,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				return !requestedToolNames || requestedToolNames.includes("edit");
 			},
 			skipPythonPreflight: options.skipPythonPreflight,
+			enableMcpAutoload: options.enableMcpAutoload,
+			mcpCatalogSourceAvailable,
 			// Getters, not snapshots: subagents launched after a rescope inherit the
 			// CURRENT cwd's context files, skills, and tree rather than the launch
 			// root's, which would otherwise pair the new cwd with retired instructions.
@@ -5715,7 +5736,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const normalizedRequested = requestedToolNames.filter(name => toolRegistry.has(name));
 		const explicitRequestedToolNames = hasExplicitToolNames ? normalizedRequested : [];
 		const requestedToolNameSet = new Set(normalizedRequested);
-		const effectiveDiscoveryMode = resolveEffectiveDiscoveryMode(settings, explicitMcpConfigPath);
+		const effectiveDiscoveryMode = resolveEffectiveDiscoveryMode(
+			settings,
+			explicitMcpConfigPath,
+			mcpCatalogSourceAvailable,
+		);
 		const mcpDiscoveryEnabled = effectiveDiscoveryMode !== "off";
 		const discoveryDefaultServerNames = new Set(settings.get("mcp.discoveryDefaultServers") ?? []);
 		const deferConventionalMcpAutoload = mcpDiscoveryEnabled && settings.get("mcp.discoveryDeferAutoload");
