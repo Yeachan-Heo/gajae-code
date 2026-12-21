@@ -5,6 +5,7 @@
  * - `gjc -p "prompt"` - text output
  * - `gjc --mode json "prompt"` - JSON event stream
  */
+import { createHash } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -26,6 +27,7 @@ import {
 	combineRecoverablePatches,
 	disposeRecoverablePatchBaseline,
 	type RecoverablePatchBaseline,
+	type RecoverablePatchScope,
 	trustedRecoverablePatchFile,
 } from "../session/recoverable-patch";
 import { getSessionMessageEntryId } from "../session/session-manager";
@@ -190,6 +192,13 @@ function writePrivatePatchArtifact(patch: string): string {
 	return file;
 }
 
+/** Give each repository scope its own artifact path beside the requested one. */
+function rootScopedPatchFile(baseFile: string, workspace: string): string {
+	const suffix = createHash("sha256").update(workspace).digest("hex").slice(0, 12);
+	const parsed = path.parse(baseFile);
+	return path.join(parsed.dir, `${parsed.name}.${suffix}${parsed.ext}`);
+}
+
 /**
  * Expose the run's net workspace changes to the caller before session teardown.
  * The patch is written outside the workspace (or to the operator's
@@ -217,15 +226,21 @@ async function exposeRecoverablePatch(
 		await writeStderr("No net workspace changes to recover.\n");
 		return;
 	}
-	const workspace = session.sessionManager.getCwd();
+	const baseWorkspace = session.sessionManager.getCwd();
 	const requested = trustedRecoverablePatchDestination();
-	let file: string;
+	const scopes: RecoverablePatchScope[] = result.status === "patch" ? [result] : result.patches;
+	const written: { scope: RecoverablePatchScope; file: string }[] = [];
 	try {
-		if (requested) {
-			file = path.resolve(workspace, requested);
-			await Bun.write(file, result.patch);
-		} else {
-			file = writePrivatePatchArtifact(result.patch);
+		for (const scope of scopes) {
+			let file: string;
+			if (requested) {
+				const resolved = path.resolve(baseWorkspace, requested);
+				file = scopes.length === 1 ? resolved : rootScopedPatchFile(resolved, scope.workspace);
+				await Bun.write(file, scope.patch);
+			} else {
+				file = writePrivatePatchArtifact(scope.patch);
+			}
+			written.push({ scope, file });
 		}
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
@@ -235,19 +250,42 @@ async function exposeRecoverablePatch(
 		await writeStderr(`Recoverable patch could not be written: ${sanitizeText(message)}\n`);
 		return;
 	}
+	if (written.length === 1) {
+		const { scope, file } = written[0]!;
+		if (mode === "json") {
+			write(
+				`${JSON.stringify({
+					type: "recoverable_patch",
+					status: "patch",
+					workspace: scope.workspace,
+					file,
+					bytes: scope.bytes,
+					sha256: scope.sha256,
+					files: scope.files,
+				})}\n`,
+			);
+		}
+		await writeStderr(`Recoverable patch written to ${file} (${scope.bytes} bytes)\n`);
+		return;
+	}
 	if (mode === "json") {
 		write(
 			`${JSON.stringify({
 				type: "recoverable_patch",
-				status: "patch",
-				file,
-				bytes: result.bytes,
-				sha256: result.sha256,
-				files: result.files,
+				status: "patches",
+				patches: written.map(({ scope, file }) => ({
+					workspace: scope.workspace,
+					file,
+					bytes: scope.bytes,
+					sha256: scope.sha256,
+					files: scope.files,
+				})),
 			})}\n`,
 		);
 	}
-	await writeStderr(`Recoverable patch written to ${file} (${result.bytes} bytes)\n`);
+	for (const { scope, file } of written) {
+		await writeStderr(`Recoverable patch written to ${file} for ${scope.workspace} (${scope.bytes} bytes)\n`);
+	}
 }
 
 /**
@@ -434,8 +472,7 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 	 * captured before the first prompt can belong to the wrong scope.
 	 */
 	const recoverableBaselines: RecoverablePatchBaseline[] = [];
-	const trackRecoverableBaseline = (): void => {
-		const cwd = session.sessionManager.getCwd();
+	const trackRecoverableBaselineAt = (cwd: string): void => {
 		if (cwd === recoverableCwd) return;
 		recoverableCwd = cwd;
 		const baseline = captureRecoverablePatchBaseline(cwd);
@@ -447,10 +484,20 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		}
 		recoverableBaselines.push(baseline);
 	};
+	const trackRecoverableBaseline = (): void => {
+		trackRecoverableBaselineAt(session.sessionManager.getCwd());
+	};
 	/** Set only when the terminal failure is an exhausted HTTP 429 retry chain. */
 	let rateLimitExhausted = false;
+	let unregisterAfterMove: (() => void) | undefined;
 
 	try {
+		// A model-invoked move during a prompt commits through SessionManager.moveTo;
+		// capture the destination baseline at that commit boundary, before later tool
+		// work in the same prompt can edit it.
+		unregisterAfterMove = session.sessionManager.registerAfterMoveListener?.(move => {
+			trackRecoverableBaselineAt(move.newCwd);
+		});
 		for (const warning of new Set(session.configWarnings)) {
 			await writeStderrAndQuiesce(`Warning: ${warning}\n`);
 		}
@@ -685,6 +732,11 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		} catch (error) {
 			failures.push(error);
 		} finally {
+			try {
+				unregisterAfterMove?.();
+			} catch {
+				// Listener cleanup cannot change the run's terminal outcome.
+			}
 			stdout.dispose();
 			for (const baseline of recoverableBaselines) disposeRecoverablePatchBaseline(baseline);
 		}

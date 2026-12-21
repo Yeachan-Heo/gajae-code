@@ -81,11 +81,26 @@ function installStreamMocks(): { stdout: string[]; stderr: string[] } {
 
 function createTrackingSession(options: {
 	cwd: string | { value: string };
-	onPrompt: (append: (message: Message) => void) => void | Promise<void>;
+	onPrompt: (append: (message: Message) => void, moveTo: (target: string) => Promise<void>) => void | Promise<void>;
 	onDispose?: () => void;
 }): { session: AgentSession; onDisposeEvents: string[] } {
 	const initialCwd = options.cwd;
-	const currentCwd = (): string => (typeof initialCwd === "string" ? initialCwd : initialCwd.value);
+	let fixedCwd = typeof initialCwd === "string" ? initialCwd : null;
+	const currentCwd = (): string => (typeof initialCwd === "string" ? fixedCwd! : initialCwd.value);
+	type MoveListener = (move: {
+		previousCwd: string;
+		newCwd: string;
+		previousSessionFile: string | undefined;
+	}) => void | Promise<void>;
+	const moveListeners = new Set<MoveListener>();
+	const moveTo = async (target: string): Promise<void> => {
+		const previousCwd = currentCwd();
+		if (typeof initialCwd === "string") fixedCwd = target;
+		else initialCwd.value = target;
+		for (const listener of [...moveListeners]) {
+			await listener({ previousCwd, newCwd: target, previousSessionFile: undefined });
+		}
+	};
 	const messages: Message[] = [];
 	const manager = SessionManager.inMemory(currentCwd());
 	let onEvent: ((event: unknown) => void) | undefined;
@@ -103,6 +118,12 @@ function createTrackingSession(options: {
 			getLeafId: () => manager.getLeafId(),
 			getBranch: () => manager.getBranch(),
 			getEntry: (id: string) => manager.getEntry(id),
+			registerAfterMoveListener: (listener: MoveListener) => {
+				moveListeners.add(listener);
+				return () => {
+					moveListeners.delete(listener);
+				};
+			},
 		},
 		extensionRunner: undefined,
 		setSlashCommands: () => {},
@@ -118,7 +139,7 @@ function createTrackingSession(options: {
 			await options.onPrompt(message => {
 				append(message);
 				onEvent?.({ type: "message_end", message });
-			});
+			}, moveTo);
 		},
 		dispose: async () => {
 			onDisposeEvents.push("dispose:start");
@@ -460,5 +481,110 @@ describe("print-mode recoverable patch on exhausted 429", () => {
 		expect(process.exitCode).toBe(1);
 		expect(existsSync(patchPath)).toBe(true);
 		expect(readFileSync(patchPath, "utf8")).toContain("+run-edit");
+	});
+
+	it("captures the destination baseline at an in-prompt move before edits and exhausted 429", async () => {
+		const outer = tempDir("outer");
+		const repo = initRepo();
+		const replay = tempDir("replay");
+		cpSync(repo, replay, { recursive: true });
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		installStreamMocks();
+		const cwd = { value: outer };
+		const tracking = createTrackingSession({
+			cwd,
+			onPrompt: async (append, moveTo) => {
+				await moveTo(repo);
+				writeFileSync(path.join(repo, "tracked.txt"), "line-1\nrun-edit\n");
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "text", initialMessage: "move, edit, then fail" });
+
+		expect(process.exitCode).toBe(1);
+		expect(existsSync(patchPath)).toBe(true);
+		const patch = readFileSync(patchPath, "utf8");
+		expect(patch).toContain("+run-edit");
+		const patchFile = path.join(tempDir("apply"), "run.patch");
+		writeFileSync(patchFile, patch);
+		git(replay, ["apply", "--check", patchFile]);
+		git(replay, ["apply", patchFile]);
+		expect(readFileSync(path.join(replay, "tracked.txt"), "utf8")).toBe("line-1\nrun-edit\n");
+	});
+
+	it("writes separate root-scoped artifacts with a workspace mapping for multiple repositories", async () => {
+		const repoA = initRepo();
+		const repoB = initRepo();
+		const replayA = tempDir("replay-a");
+		const replayB = tempDir("replay-b");
+		cpSync(repoA, replayA, { recursive: true });
+		cpSync(repoB, replayB, { recursive: true });
+		const patchDir = tempDir("patch");
+		const patchBase = path.join(patchDir, "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchBase;
+		const streams = installStreamMocks();
+		const cwd = { value: repoA };
+		let calls = 0;
+		const tracking = createTrackingSession({
+			cwd,
+			onPrompt: async (append, moveTo) => {
+				calls += 1;
+				if (calls === 1) {
+					writeFileSync(path.join(repoA, "tracked.txt"), "line-1\nfrom-repo-a\n");
+					await moveTo(repoB);
+					append(makeAssistantMessage({ content: [{ type: "text", text: "moved" }] }));
+					return;
+				}
+				writeFileSync(path.join(repoB, "tracked.txt"), "line-1\nfrom-repo-b\n");
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "json", initialMessage: "one", messages: ["two"] });
+
+		expect(process.exitCode).toBe(1);
+		const events = streams.stdout
+			.join("")
+			.split("\n")
+			.filter(Boolean)
+			.map(line => JSON.parse(line) as Record<string, unknown>);
+		const recovered = events.find(event => event.type === "recoverable_patch");
+		expect(recovered).toMatchObject({ type: "recoverable_patch", status: "patches" });
+		const patches = recovered?.patches as Array<{
+			workspace: string;
+			file: string;
+			files: string[];
+		}>;
+		expect(patches.map(scope => scope.workspace).sort()).toEqual([repoA, repoB].sort());
+		const scopeA = patches.find(scope => scope.workspace === repoA)!;
+		const scopeB = patches.find(scope => scope.workspace === repoB)!;
+		expect(scopeA.file).not.toBe(scopeB.file);
+		expect(readFileSync(scopeA.file, "utf8")).toContain("+from-repo-a");
+		expect(readFileSync(scopeB.file, "utf8")).toContain("+from-repo-b");
+
+		const patchFileA = path.join(tempDir("apply-a"), "run.patch");
+		const patchFileB = path.join(tempDir("apply-b"), "run.patch");
+		writeFileSync(patchFileA, readFileSync(scopeA.file));
+		writeFileSync(patchFileB, readFileSync(scopeB.file));
+		git(replayA, ["apply", patchFileA]);
+		git(replayB, ["apply", patchFileB]);
+		expect(readFileSync(path.join(replayA, "tracked.txt"), "utf8")).toBe("line-1\nfrom-repo-a\n");
+		expect(readFileSync(path.join(replayB, "tracked.txt"), "utf8")).toBe("line-1\nfrom-repo-b\n");
 	});
 });

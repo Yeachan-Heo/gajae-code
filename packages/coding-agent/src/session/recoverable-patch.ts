@@ -15,20 +15,27 @@
  *     repository's index and working tree are never mutated.
  *   - Collection failure is reported distinctly from an empty diff so it can never
  *     masquerade as "the run made no edits" or mask the terminal provider failure.
- *   - Baseline-untracked paths are recorded by content digest AND Git file mode, and
- *     only when they are regular files: opening a FIFO or device would block the run
- *     before its first prompt.
+ *   - Baseline-untracked paths are recorded by content digest or symlink target and
+ *     Git file mode. Special files are skipped: opening a FIFO or device would block
+ *     the run before its first prompt. Symlinks are read with `lstat`/`readlink`
+ *     and never followed.
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { Stats } from "node:fs";
 import {
+	chmodSync,
+	closeSync,
+	constants,
 	copyFileSync,
 	existsSync,
+	fstatSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
 	readFileSync,
+	readlinkSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -39,6 +46,8 @@ import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { trustedCoordinatorEnv } from "../gjc-runtime/sidecar-bootstrap-env";
 
 const GIT_NULL_PATH = process.platform === "win32" ? "NUL" : "/dev/null";
+const SYMLINK_MODE = 0o120000;
+const O_NOFOLLOW = (constants as { O_NOFOLLOW?: number }).O_NOFOLLOW ?? 0;
 const DIFF_FLAGS = [
 	"--no-color",
 	"--no-ext-diff",
@@ -62,12 +71,16 @@ export function trustedRecoverablePatchFile(env: NodeJS.ProcessEnv, snapshot: Pr
 	return trustedCoordinatorEnv(RECOVERABLE_PATCH_FILE_ENV, env, snapshot);
 }
 
-/** What the baseline recorded for one untracked regular file. */
+/** What the baseline recorded for one untracked file or symlink. */
 export interface RecoverablePatchBaselineEntry {
-	/** Content digest, so an unchanged file is never reported as an edit. */
+	/** Whether the baseline path was a regular file or a symlink. */
+	kind: "file" | "symlink";
+	/** Content or link-target digest, so an unchanged path is never reported. */
 	sha256: string;
-	/** Git file mode (`0o100644` / `0o100755`); a mode-only change is a real change. */
+	/** Git file mode (`0o100644` / `0o100755` / `0o120000`). */
 	mode: number;
+	/** Link text for a symlink baseline entry (never followed). */
+	linkTarget?: string;
 }
 
 export interface RecoverablePatchBaseline {
@@ -75,7 +88,7 @@ export interface RecoverablePatchBaseline {
 	workspace: string;
 	/** Tree object whose contents are the run's starting state. */
 	baselineRef: string | null;
-	/** Untracked regular files present at baseline, with their digest and mode. */
+	/** Untracked regular files and symlinks present at baseline. */
 	untracked: Map<string, RecoverablePatchBaselineEntry>;
 	/** Temp mirror of baseline untracked contents, used to diff later edits to them. */
 	mirrorDir: string | null;
@@ -85,8 +98,18 @@ export interface RecoverablePatchBaseline {
 	captureError?: string;
 }
 
+export interface RecoverablePatchScope {
+	/** Repository root the patch paths are relative to. */
+	workspace: string;
+	patch: string;
+	files: string[];
+	bytes: number;
+	sha256: string;
+}
+
 export type RecoverablePatchResult =
-	| { status: "patch"; patch: string; files: string[]; bytes: number; sha256: string }
+	| ({ status: "patch" } & RecoverablePatchScope)
+	| { status: "patches"; patches: RecoverablePatchScope[] }
 	| { status: "empty" }
 	| { status: "collection-failed"; error: string }
 	| { status: "unavailable"; reason: string };
@@ -117,13 +140,122 @@ function gitFileMode(info: Stats): number {
 	return (info.mode & 0o111) === 0 ? 0o100644 : 0o100755;
 }
 
-/** `lstat` only: never opens the path, so a FIFO or device cannot block the caller. */
-function lstatOrNull(absolute: string): Stats | null {
+type PathSnapshot =
+	| { kind: "missing" }
+	| { kind: "special" }
+	| { kind: "file"; contents: Buffer; mode: number }
+	| { kind: "symlink"; target: string; mode: number };
+
+function isMissingFsError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+	return code === "ENOENT" || code === "ENOTDIR";
+}
+
+/**
+ * Inspect one path without following symlinks or opening special files. A regular
+ * file is opened with O_NOFOLLOW and re-checked through the descriptor so a race
+ * cannot swap a FIFO or symlink in between the lstat and the read.
+ */
+function pathSnapshot(absolute: string): PathSnapshot {
+	let info: Stats;
 	try {
-		return lstatSync(absolute);
-	} catch {
-		return null;
+		info = lstatSync(absolute);
+	} catch (error) {
+		if (isMissingFsError(error)) return { kind: "missing" };
+		throw error;
 	}
+	if (info.isSymbolicLink()) {
+		try {
+			return { kind: "symlink", target: readlinkSync(absolute), mode: SYMLINK_MODE };
+		} catch (error) {
+			if (isMissingFsError(error)) return { kind: "missing" };
+			throw error;
+		}
+	}
+	if (!info.isFile()) return { kind: "special" };
+	let fd: number;
+	try {
+		fd = openSync(absolute, constants.O_RDONLY | O_NOFOLLOW);
+	} catch (error) {
+		if (isMissingFsError(error)) return { kind: "missing" };
+		if ((error as NodeJS.ErrnoException | null | undefined)?.code === "ELOOP") {
+			// The path became a symlink between lstat and open; read its link text
+			// without ever opening the target.
+			try {
+				return { kind: "symlink", target: readlinkSync(absolute), mode: SYMLINK_MODE };
+			} catch (linkError) {
+				if (isMissingFsError(linkError)) return { kind: "missing" };
+				throw linkError;
+			}
+		}
+		throw error;
+	}
+	try {
+		const descriptorInfo = fstatSync(fd);
+		if (!descriptorInfo.isFile()) return { kind: "special" };
+		return { kind: "file", contents: readFileSync(fd), mode: gitFileMode(descriptorInfo) };
+	} finally {
+		closeSync(fd);
+	}
+}
+
+interface DiffScratch {
+	dir: string | null;
+	counter: number;
+}
+
+function materializeSnapshot(
+	scratch: DiffScratch,
+	snapshot: Exclude<PathSnapshot, { kind: "missing" | "special" }>,
+): string {
+	if (scratch.dir === null) scratch.dir = mkdtempSync(path.join(os.tmpdir(), "gjc-recoverable-diff-"));
+	scratch.counter += 1;
+	// A symlink's target text is materialized as a regular file: `git diff --no-index`
+	// must never be handed a real symlink, because a target that is a FIFO would block.
+	const filePath = path.join(scratch.dir, `blob-${scratch.counter}`);
+	writeFileSync(filePath, snapshot.kind === "symlink" ? snapshot.target : snapshot.contents);
+	chmodSync(filePath, snapshot.kind === "symlink" ? 0o644 : snapshot.mode & 0o777);
+	return filePath;
+}
+
+function baselineSnapshotPath(
+	baseline: RecoverablePatchBaseline,
+	rel: string,
+	entry: RecoverablePatchBaselineEntry,
+	scratch: DiffScratch,
+): string {
+	if (entry.kind === "symlink") {
+		return materializeSnapshot(scratch, {
+			kind: "symlink",
+			target: entry.linkTarget ?? "",
+			mode: SYMLINK_MODE,
+		});
+	}
+	return baselineMirrorPath(baseline, rel);
+}
+
+function newFileDiff(root: string, rel: string, tempPath: string, symlink: boolean): string {
+	let diff = normalizeNoIndexDiff(noIndexDiff(root, GIT_NULL_PATH, tempPath), rel, "new");
+	if (symlink) diff = diff.replace(/^new file mode 100644$/m, "new file mode 120000");
+	return diff;
+}
+
+function deletedFileDiff(root: string, rel: string, oldPath: string, symlink: boolean): string {
+	let diff = normalizeNoIndexDiff(noIndexDiff(root, oldPath, GIT_NULL_PATH), rel, "deleted");
+	if (symlink) diff = diff.replace(/^deleted file mode 100644$/m, "deleted file mode 120000");
+	return diff;
+}
+
+function modifiedSymlinkDiff(root: string, rel: string, oldPath: string, newPath: string): string {
+	const diff = normalizeNoIndexDiff(noIndexDiff(root, oldPath, newPath), rel, "modified");
+	return diff.replace(/^(index [0-9a-f]+\.\.[0-9a-f]+) 100644$/m, "$1 120000");
+}
+
+function joinPatchParts(...parts: string[]): string {
+	return parts
+		.filter(part => part.trim().length > 0)
+		.map(part => (part.endsWith("\n") ? part : `${part}\n`))
+		.join("");
 }
 
 function resolveRepoRoot(workspace: string): string | null {
@@ -190,18 +322,29 @@ export function captureRecoverablePatchBaseline(workspace: string): RecoverableP
 			for (const rel of splitNulPaths(output)) {
 				try {
 					const absolute = path.join(repoRoot, rel);
-					// Inspect the type without following anything and without opening the
-					// path. An untracked FIFO or device would block `readFileSync` forever,
-					// and baseline capture runs before the first prompt; such special files
-					// are skipped rather than opened.
-					const info = lstatSync(absolute);
-					if (!info.isFile()) continue;
-					const contents = readFileSync(absolute);
+					// Inspect without following symlinks and without opening special files:
+					// an untracked FIFO or device would block forever during baseline capture.
+					const snapshot = pathSnapshot(absolute);
+					if (snapshot.kind === "missing" || snapshot.kind === "special") continue;
+					if (snapshot.kind === "symlink") {
+						untracked.set(rel, {
+							kind: "symlink",
+							sha256: sha256(snapshot.target),
+							mode: SYMLINK_MODE,
+							linkTarget: snapshot.target,
+						});
+						continue;
+					}
 					if (mirrorDir === null) mirrorDir = mkdtempSync(path.join(os.tmpdir(), "gjc-recoverable-baseline-"));
 					const mirrorPath = path.join(mirrorDir, rel);
 					mkdirSync(path.dirname(mirrorPath), { recursive: true });
-					writeFileSync(mirrorPath, contents);
-					untracked.set(rel, { sha256: sha256(contents), mode: gitFileMode(info) });
+					writeFileSync(mirrorPath, snapshot.contents);
+					chmodSync(mirrorPath, snapshot.mode & 0o777);
+					untracked.set(rel, {
+						kind: "file",
+						sha256: sha256(snapshot.contents),
+						mode: snapshot.mode,
+					});
 				} catch (error) {
 					captureError = `could not snapshot untracked file ${rel}: ${errorMessage(error)}`;
 					break;
@@ -271,7 +414,7 @@ function gitHeaderPath(prefix: "a" | "b", rel: string): string {
 	return `${escaped}"`;
 }
 
-type UntrackedDiffKind = "new" | "deleted" | "modified";
+type UntrackedDiffKind = "new" | "deleted" | "modified" | "typechange";
 
 /**
  * Normalize a no-index diff's path headers to repository-root coordinates without
@@ -293,9 +436,15 @@ function normalizeNoIndexDiff(diff: string, rel: string, kind: UntrackedDiffKind
 		if (line.startsWith("diff --git ")) {
 			lines[i] = `diff --git ${oldHeader} ${newHeader}`;
 		} else if (line.startsWith("--- ")) {
-			lines[i] = kind === "new" ? "--- /dev/null" : `--- ${oldHeader}`;
+			lines[i] =
+				kind === "new" || (kind === "typechange" && line.includes("/dev/null"))
+					? "--- /dev/null"
+					: `--- ${oldHeader}`;
 		} else if (line.startsWith("+++ ")) {
-			lines[i] = kind === "deleted" ? "+++ /dev/null" : `+++ ${newHeader}`;
+			lines[i] =
+				kind === "deleted" || (kind === "typechange" && line.includes("/dev/null"))
+					? "+++ /dev/null"
+					: `+++ ${newHeader}`;
 		}
 	}
 	return lines.join("\n");
@@ -333,6 +482,7 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 			reason: baseline.unavailableReason ?? "workspace is not a git work tree with a baseline commit",
 		};
 	}
+	const scratch: DiffScratch = { dir: null, counter: 0 };
 	try {
 		const root = baseline.workspace;
 		const parts: string[] = [];
@@ -359,49 +509,58 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 			const present = currentUntracked.has(rel);
 			const absolute = path.join(root, rel);
 
+			let snapshot: PathSnapshot;
+			try {
+				snapshot = pathSnapshot(absolute);
+			} catch (error) {
+				throw new Error(`could not inspect ${rel}: ${errorMessage(error)}`);
+			}
+
 			if (entry === undefined) {
 				if (!present) continue;
-				const info = lstatOrNull(absolute);
-				// Never open a special file: a FIFO created by the run is not diffable.
-				if (info === null || !info.isFile()) continue;
-				const diff = normalizeNoIndexDiff(noIndexDiff(root, GIT_NULL_PATH, absolute), rel, "new");
+				// Never open or diff a special file: a FIFO created by the run is not diffable.
+				if (snapshot.kind === "missing" || snapshot.kind === "special") continue;
+				const newPath = materializeSnapshot(scratch, snapshot);
+				const diff = newFileDiff(root, rel, newPath, snapshot.kind === "symlink");
 				appendPart(parts, files, rel, diff);
 				continue;
 			}
 
 			if (indexed.has(rel)) continue;
 
-			const info = lstatOrNull(absolute);
-			if (info === null) {
-				const diff = normalizeNoIndexDiff(
-					noIndexDiff(root, baselineMirrorPath(baseline, rel), GIT_NULL_PATH),
-					rel,
-					"deleted",
-				);
+			if (snapshot.kind === "missing") {
+				const oldPath = baselineSnapshotPath(baseline, rel, entry, scratch);
+				const diff = deletedFileDiff(root, rel, oldPath, entry.kind === "symlink");
 				appendPart(parts, files, rel, diff);
 				continue;
 			}
+			// A special file replacing a baseline path (for example a FIFO) is not
+			// diffable and must never be opened; skip it like a new special file.
+			if (snapshot.kind === "special") continue;
 
 			// Present but no longer listed by `ls-files --others`: the path became ignored
-			// during the run. It is still this run's change, so compare it with the mirror.
-			if (!present && !info.isFile()) continue;
-
-			let contents: Buffer;
-			try {
-				contents = readFileSync(absolute);
-			} catch (error) {
-				throw new Error(`could not read ${rel}: ${errorMessage(error)}`);
-			}
-			const mode = gitFileMode(info);
-			if (sha256(contents) === entry.sha256) {
-				if (mode !== entry.mode) appendPart(parts, files, rel, modeOnlyDiff(rel, entry.mode, mode));
+			// during the run. It is still this run's change, so compare it with the baseline.
+			const sameKind = snapshot.kind === entry.kind;
+			if (sameKind && snapshot.kind === "symlink" && snapshot.target === entry.linkTarget) continue;
+			if (sameKind && snapshot.kind === "file" && sha256(snapshot.contents) === entry.sha256) {
+				if (snapshot.mode !== entry.mode) {
+					appendPart(parts, files, rel, modeOnlyDiff(rel, entry.mode, snapshot.mode));
+				}
 				continue;
 			}
-			const diff = normalizeNoIndexDiff(
-				noIndexDiff(root, baselineMirrorPath(baseline, rel), absolute),
-				rel,
-				"modified",
-			);
+
+			const oldPath = baselineSnapshotPath(baseline, rel, entry, scratch);
+			const newPath = materializeSnapshot(scratch, snapshot);
+			let diff: string;
+			if (entry.kind === "file" && snapshot.kind === "file") {
+				diff = normalizeNoIndexDiff(noIndexDiff(root, oldPath, newPath), rel, "modified");
+			} else if (entry.kind === "symlink" && snapshot.kind === "symlink") {
+				diff = modifiedSymlinkDiff(root, rel, oldPath, newPath);
+			} else if (entry.kind === "file" && snapshot.kind === "symlink") {
+				diff = joinPatchParts(deletedFileDiff(root, rel, oldPath, false), newFileDiff(root, rel, newPath, true));
+			} else {
+				diff = joinPatchParts(deletedFileDiff(root, rel, oldPath, true), newFileDiff(root, rel, newPath, false));
+			}
 			appendPart(parts, files, rel, diff);
 		}
 
@@ -409,6 +568,7 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 		if (patch.length === 0) return { status: "empty" };
 		return {
 			status: "patch",
+			workspace: root,
 			patch,
 			files: [...files].sort(),
 			bytes: Buffer.byteLength(patch),
@@ -416,13 +576,23 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 		};
 	} catch (error) {
 		return { status: "collection-failed", error: errorMessage(error) };
+	} finally {
+		if (scratch.dir !== null) {
+			try {
+				rmSync(scratch.dir, { recursive: true, force: true });
+			} catch {
+				// Scratch cleanup never changes the collection result.
+			}
+		}
 	}
 }
 
 /**
  * Merge the results collected from every workspace the run entered. A collection
  * failure dominates, and an unavailable scope is never reported as "no changes":
- * only a scope that could not capture a baseline can hide the run's edits.
+ * only a scope that could not capture a baseline can hide the run's edits. Results
+ * from multiple repositories stay root-scoped; they are never flattened into one
+ * root-relative patch.
  */
 export function combineRecoverablePatches(results: RecoverablePatchResult[]): RecoverablePatchResult {
 	const failure = results.find(result => result.status === "collection-failed");
@@ -434,7 +604,15 @@ export function combineRecoverablePatches(results: RecoverablePatchResult[]): Re
 		const unavailable = results.find(result => result.status === "unavailable");
 		return unavailable ?? { status: "empty" };
 	}
-	const patch = patches.map(result => result.patch).join("");
-	const files = [...new Set(patches.flatMap(result => result.files))].sort();
-	return { status: "patch", patch, files, bytes: Buffer.byteLength(patch), sha256: sha256(patch) };
+	if (patches.length === 1) return patches[0]!;
+	return {
+		status: "patches",
+		patches: patches.map(({ workspace, patch, files, bytes, sha256: digest }) => ({
+			workspace,
+			patch,
+			files,
+			bytes,
+			sha256: digest,
+		})),
+	};
 }

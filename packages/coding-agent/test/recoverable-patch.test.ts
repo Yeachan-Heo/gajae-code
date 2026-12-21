@@ -4,11 +4,14 @@ import {
 	chmodSync,
 	cpSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	readlinkSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import * as os from "node:os";
@@ -16,6 +19,7 @@ import * as path from "node:path";
 import {
 	captureRecoverablePatchBaseline,
 	collectRecoverablePatch,
+	combineRecoverablePatches,
 	disposeRecoverablePatchBaseline,
 	trustedRecoverablePatchFile,
 } from "../src/session/recoverable-patch";
@@ -308,6 +312,127 @@ describe("recoverable patch after an exhausted rate-limit exit", () => {
 			}
 		},
 	);
+
+	test.skipIf(process.platform === "win32")("captures a new untracked symlink without following its target", () => {
+		const repo = initRepo();
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			const replay = copyWorkspace(repo);
+			const fifo = path.join(tempDir("fifo"), "target-pipe");
+			execFileSync("mkfifo", [fifo]);
+			const link = path.join(repo, "link-to-fifo");
+			symlinkSync(fifo, link);
+
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("patch");
+			if (result.status !== "patch") return;
+			expect(result.files).toEqual(["link-to-fifo"]);
+			expect(result.patch).toContain("new file mode 120000");
+			expect(result.patch).toContain(`+${fifo}`);
+
+			applyPatch(replay, result.patch);
+			expect(lstatSync(path.join(replay, "link-to-fifo")).isSymbolicLink()).toBe(true);
+			expect(readlinkSync(path.join(replay, "link-to-fifo"))).toBe(fifo);
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test.skipIf(process.platform === "win32")("captures modified and deleted baseline-untracked symlinks", () => {
+		const repo = initRepo();
+		const targets = tempDir("targets");
+		const oldTarget = path.join(targets, "old-target");
+		const newTarget = path.join(targets, "new-target");
+		const goneTarget = path.join(targets, "gone-target");
+		const keepTarget = path.join(targets, "keep-target");
+		symlinkSync(oldTarget, path.join(repo, "changed-link"));
+		symlinkSync(goneTarget, path.join(repo, "deleted-link"));
+		symlinkSync(keepTarget, path.join(repo, "unchanged-link"));
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			const replay = copyWorkspace(repo);
+			rmSync(path.join(repo, "changed-link"));
+			symlinkSync(newTarget, path.join(repo, "changed-link"));
+			rmSync(path.join(repo, "deleted-link"));
+
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("patch");
+			if (result.status !== "patch") return;
+			expect(result.files).toEqual(["changed-link", "deleted-link"]);
+			expect(result.patch).not.toContain("unchanged-link");
+
+			applyPatch(replay, result.patch);
+			expect(readlinkSync(path.join(replay, "changed-link"))).toBe(newTarget);
+			expect(existsSync(path.join(replay, "deleted-link"))).toBe(false);
+			expect(readlinkSync(path.join(replay, "unchanged-link"))).toBe(keepTarget);
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"does not follow a symlink that replaces a baseline-untracked regular file",
+		() => {
+			const repo = initRepo();
+			writeFileSync(path.join(repo, "replace-me.txt"), "baseline\n");
+			const baseline = captureRecoverablePatchBaseline(repo);
+			try {
+				const replay = copyWorkspace(repo);
+				const fifo = path.join(tempDir("fifo"), "blocking-pipe");
+				execFileSync("mkfifo", [fifo]);
+				rmSync(path.join(repo, "replace-me.txt"));
+				symlinkSync(fifo, path.join(repo, "replace-me.txt"));
+
+				// Replacing the baseline file with a symlink to a FIFO must never open
+				// the FIFO, which would block collection forever.
+				const result = collectRecoverablePatch(baseline);
+				expect(result.status).toBe("patch");
+				if (result.status !== "patch") return;
+				expect(result.files).toEqual(["replace-me.txt"]);
+
+				applyPatch(replay, result.patch);
+				expect(lstatSync(path.join(replay, "replace-me.txt")).isSymbolicLink()).toBe(true);
+				expect(readlinkSync(path.join(replay, "replace-me.txt"))).toBe(fifo);
+			} finally {
+				disposeRecoverablePatchBaseline(baseline);
+			}
+		},
+	);
+
+	test("keeps separate root-scoped patches when combining results from multiple repositories", () => {
+		const repoA = initRepo();
+		const repoB = initRepo();
+		const baselineA = captureRecoverablePatchBaseline(repoA);
+		const baselineB = captureRecoverablePatchBaseline(repoB);
+		try {
+			writeFileSync(path.join(repoA, "tracked.txt"), "line-1\nfrom-repo-a\n");
+			writeFileSync(path.join(repoB, "tracked.txt"), "line-1\nfrom-repo-b\n");
+			const resultA = collectRecoverablePatch(baselineA);
+			const resultB = collectRecoverablePatch(baselineB);
+			expect(resultA.status).toBe("patch");
+			expect(resultB.status).toBe("patch");
+			if (resultA.status !== "patch" || resultB.status !== "patch") return;
+			expect(resultA.workspace).toBe(repoA);
+			expect(resultB.workspace).toBe(repoB);
+
+			const combined = combineRecoverablePatches([resultA, resultB]);
+			expect(combined.status).toBe("patches");
+			if (combined.status !== "patches") return;
+			expect(combined.patches.map(scope => scope.workspace).sort()).toEqual([repoA, repoB].sort());
+			const scopeA = combined.patches.find(scope => scope.workspace === repoA)!;
+			const scopeB = combined.patches.find(scope => scope.workspace === repoB)!;
+			expect(scopeA.files).toEqual(["tracked.txt"]);
+			expect(scopeB.files).toEqual(["tracked.txt"]);
+			expect(scopeA.patch).toContain("+from-repo-a");
+			expect(scopeA.patch).not.toContain("from-repo-b");
+			expect(scopeB.patch).toContain("+from-repo-b");
+			expect(scopeB.patch).not.toContain("from-repo-a");
+			expect("patch" in combined).toBe(false);
+		} finally {
+			disposeRecoverablePatchBaseline(baselineA);
+			disposeRecoverablePatchBaseline(baselineB);
+		}
+	});
 
 	test("escapes an unusual filename in diff headers so the patch stays appliable", () => {
 		const repo = initRepo();
