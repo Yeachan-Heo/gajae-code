@@ -410,12 +410,16 @@ same-valued or newer write, and releases the stale session-local profile cache
 without clearing shared overrides. If that global profile has not yet been
 activated in the process, the new-session boundary activates its runtime role
 bindings before restoring the default. If profile ownership keeps changing
-through the bounded restore retries, `newSession()` rejects after adopting the
-successor identity; the successor does not record the predecessor's concrete
-model, keeps its pending restore state, and rejects requests with a busy error
-until a later `newSession()` call succeeds after ownership stabilizes. That
-retry restores the configured global default profile, chain, and
-`model_change`.
+through the bounded restore retries, or no usable model can be resolved for the
+restore, `newSession()` rejects after adopting the successor identity; the
+successor does not record the predecessor's concrete model, keeps its pending
+restore state, and rejects requests with a busy error until a later
+`newSession()` call succeeds after ownership stabilizes and a usable model
+resolves. That retry restores the configured global default profile, chain, and
+`model_change`. The pending restore state belongs to that successor: a committed
+`switchSession()` to a different session file clears it and admits input for the
+restored target, while a cancelled or failed switch that leaves the pending
+successor active keeps it blocked.
 `preserveGlobalProfile` is rejected with `scope: "global"`, and omitting it keeps
 the existing behavior where a concrete session selection supersedes and
 materializes a durable profile.

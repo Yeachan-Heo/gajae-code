@@ -19,7 +19,11 @@ import {
 	projectModelProfileCatalog,
 	validateModelProfileName,
 } from "../config/model-profile-contract";
-import { ModelProfileApplyCommittedError, readDurableModelProfileOwnership } from "../config/model-profile-ownership";
+import {
+	buildDurableModelProfileRoleWritePatch,
+	ModelProfileApplyCommittedError,
+	readDurableModelProfileOwnership,
+} from "../config/model-profile-ownership";
 import {
 	createRegistrySelectorIndex,
 	GJC_MODEL_ASSIGNMENT_TARGET_IDS,
@@ -936,6 +940,11 @@ export class SdkPreferenceControls {
 								op: "set",
 								value: compactionThreshold,
 							});
+						const roleWritePatch = buildDurableModelProfileRoleWritePatch(
+							current,
+							roleWrites.map(write => [write.target, write.role] as const),
+						);
+						if (roleWritePatch) patches.push(roleWritePatch);
 						return patches;
 					});
 					receipt.discard();

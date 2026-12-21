@@ -1150,7 +1150,8 @@ describe("agentLoop: ASCII-escaped non-ASCII argument guard", () => {
 		expect(accepted).not.toBe(providerOwned);
 		providerOwned.usage.reasoningTokens = 999;
 		providerOwned.disabledFeatures?.push("mutated");
-		providerOwned.providerPayload?.items.push({ id: "mutated" });
+		const ownedPayload = providerOwned.providerPayload;
+		if (ownedPayload?.type === "openaiResponsesHistory") ownedPayload.items.push({ id: "mutated" });
 		expect(accepted?.usage.reasoningTokens).toBe(5);
 		expect(accepted?.disabledFeatures).toEqual(["priority"]);
 		expect(accepted?.providerPayload).toEqual({
