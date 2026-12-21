@@ -1,6 +1,6 @@
 import type { ProviderDiagnostic } from "@gajae-code/ai/core";
 import { logger } from "@gajae-code/utils";
-import { MODEL_UNAVAILABLE_CODE, markLocalModelRefusal } from "../setup/model-onboarding-guidance";
+import { markLocalModelRefusal } from "../setup/model-onboarding-guidance";
 import type { KindAwareReconciliation } from "./bus/kind-aware-reconciliation";
 import type { InvocationCorrelation, InvocationReconciliation } from "./host/session-runtime";
 import {
@@ -312,7 +312,7 @@ export class PromptDeadlineManager {
 							? {}
 							: { providerDiagnostic: failureReason.providerDiagnostic }),
 					});
-					if (failureReason.code === MODEL_UNAVAILABLE_CODE) markLocalModelRefusal(failureError);
+					if (hasLocalRefusalEvidence(failureReason)) markLocalModelRefusal(failureError);
 					await this.#reconciliation.noteTransition("prompt", correlation, {
 						type: "agent_failed",
 						error: failureError,
@@ -459,7 +459,7 @@ export class PromptDeadlineManager {
 							? {}
 							: { providerDiagnostic: failureReason.providerDiagnostic }),
 					});
-					if (failureReason.code === MODEL_UNAVAILABLE_CODE) markLocalModelRefusal(failureError);
+					if (hasLocalRefusalEvidence(failureReason)) markLocalModelRefusal(failureError);
 					await this.#reconciliation.noteTransition("prompt", correlation, {
 						type: "agent_failed",
 						error: failureError,

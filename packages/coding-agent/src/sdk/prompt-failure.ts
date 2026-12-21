@@ -97,13 +97,16 @@ export function isSdkPromptFailurePhase(value: unknown): value is SdkPromptFailu
 
 /**
  * Whether a failure record proves the session's own admission refusal rather than a bare
- * `model_unavailable` token: the primary error `code` that only the marked local projection
- * writes, or an outcome the current writer already classified as `agent_runtime`. A token with a
- * provider primary code or a recorded non-local category (an older writer's provider failure)
- * is no evidence.
+ * `model_unavailable` token: an identity-marked local projection, an outcome the current writer
+ * already classified as `agent_runtime`, or a durable local error row carrying the fixed recovery
+ * wording only the new local projection writes. A legacy bare primary `model_unavailable` code
+ * (the deferred-deadline recovery promotion) or a provider primary code is no evidence.
  */
-export function hasLocalRefusalEvidence(record: { code?: unknown; category?: unknown } | undefined): boolean {
-	return record?.code === MODEL_UNAVAILABLE_CODE || record?.category === "agent_runtime";
+export function hasLocalRefusalEvidence(
+	record: { code?: unknown; message?: unknown; category?: unknown } | undefined,
+): boolean {
+	if (isLocalModelRefusal(record) || record?.category === "agent_runtime") return true;
+	return record?.code === MODEL_UNAVAILABLE_CODE && record?.message === MODEL_UNAVAILABLE_RECOVERY_MESSAGE;
 }
 
 /**
@@ -404,12 +407,17 @@ export function publishedPromptFailure(error: unknown): {
 }
 
 /**
- * Sanitize a durable error row. The reserved `model_unavailable` primary code is written only by
- * the session's local admission refusal; provider-originated failures are persisted under their
- * provider classifier and never under this reserved token.
+ * Sanitize a durable error row. Only a row carrying the new local projection's fixed recovery
+ * wording restores the local refusal mark: a legacy bare primary `model_unavailable` code (a
+ * provider code promoted by deferred-deadline recovery) stays a provider failure.
  */
 export function sanitizeDurablePromptFailure(error: unknown): { code: string; message: string } {
-	if (typeof error === "object" && error !== null && (error as { code?: unknown }).code === MODEL_UNAVAILABLE_CODE) {
+	if (
+		typeof error === "object" &&
+		error !== null &&
+		(error as { code?: unknown }).code === MODEL_UNAVAILABLE_CODE &&
+		(error as { message?: unknown }).message === MODEL_UNAVAILABLE_RECOVERY_MESSAGE
+	) {
 		markLocalModelRefusal(error);
 	}
 	return sanitizePromptFailure(error);

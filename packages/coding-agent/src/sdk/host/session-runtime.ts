@@ -1496,8 +1496,10 @@ export function createInvocationReconciliation(
 				} as InvocationRecord;
 				mutationRevision = Math.max(mutationRevision, record.revision);
 				// Never re-hydrate a failure reason that could contain provider secrets
-				// into a fresh process (origin/dev sanitization preserved).
-				if (record.status === "failed") record.error = sanitizeDurablePromptFailure(record.error);
+				// into a fresh process (origin/dev sanitization preserved). Sanitize an
+				// in-flight diagnostic too so a legacy promoted `model_unavailable`
+				// primary never survives recovery as the reserved local token.
+				if (record.error !== undefined) record.error = sanitizeDurablePromptFailure(record.error);
 				records.set(key(kind, candidate), canonicalizeHydratedDiagnostics(record));
 			}
 			cleanup();
@@ -1536,7 +1538,7 @@ export function createInvocationReconciliation(
 					record.terminalAt = Date.now();
 					record.error = { code: "process_restart", message: "Reconciliation incomplete after process restart." };
 				}
-				if (record.status === "failed") record.error = sanitizeDurablePromptFailure(record.error);
+				if (record.error !== undefined) record.error = sanitizeDurablePromptFailure(record.error);
 				record.revision = typeof record.revision === "number" ? record.revision : ++mutationRevision;
 				mutationRevision = Math.max(mutationRevision, record.revision);
 				records.set(key(record.kind, record), canonicalizeHydratedDiagnostics({ ...record }));
