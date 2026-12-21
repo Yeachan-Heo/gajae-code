@@ -3947,7 +3947,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const localProtocolOptions = getLocalProtocolOptions();
 		if (!options.parentTaskPrefix) {
 			setActiveSkills(skills);
-setActiveRules(
+			setActiveRules(
 				sessionRules,
 				sessionManager.isFilesystemConfined()
 					? WorkspaceConfinement.forRoot(sessionManager.getCwd()).root

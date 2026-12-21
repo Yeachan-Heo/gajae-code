@@ -85,8 +85,8 @@ import type {
 import { CREDENTIAL_STORE_UNREADABLE_MESSAGE } from "../../session/credential-store-errors";
 import { probeHeldSessions, resolveSessionOwnership } from "../../session/internal/session-claim-set";
 import { operatorErrorMessage } from "../../session/operator-error-message";
-import { sessionMatchesConfinement } from "../../session/session-confinement";
 import { excludeMetadataOnlySessions } from "../../session/resume-picker-filter";
+import { sessionMatchesConfinement } from "../../session/session-confinement";
 import { checkSessionHandover, handOverSession, type SessionHandoverCheck } from "../../session/session-handover";
 import { type SessionInfo, SessionManager } from "../../session/session-manager";
 import { getTreeForInternalRead } from "../../session/session-manager-internal";
@@ -2448,7 +2448,7 @@ export class SelectorController {
 	}
 
 	async showSessionSelector(): Promise<void> {
-const confined = this.ctx.sessionManager.isFilesystemConfined();
+		const confined = this.ctx.sessionManager.isFilesystemConfined();
 		// A confined session resumes only transcripts confined to its own root (switchSession refuses others).
 		const root = confined ? resolveEquivalentPath(this.ctx.sessionManager.getCwd()) : undefined;
 		// Picker-only visibility rule (#8028): the manager's inventory stays complete.

@@ -28,8 +28,7 @@ export class RuleProtocolHandler implements ProtocolHandler {
 			const rulesRoot = getActiveRulesConfinedRoot();
 			if (
 				confinement &&
-				(rulesRoot === undefined ||
-					(rulesRoot !== confinement.root && !pathIsWithin(rulesRoot, confinement.root)))
+				(rulesRoot === undefined || (rulesRoot !== confinement.root && !pathIsWithin(rulesRoot, confinement.root)))
 			) {
 				throw new Error(
 					"rule:// is unavailable in this confined session: the loaded rules belong to another session.",

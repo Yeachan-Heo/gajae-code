@@ -116,13 +116,13 @@ import { probeHeldSessions, resolveSessionOwnership } from "./session/internal/s
 import { SessionMigrationBusyError } from "./session/internal/session-open-errors";
 import { composeOperatorMessage, operatorErrorMessage } from "./session/operator-error-message";
 import { setPrimaryControlSurface } from "./session/primary-control-surface";
+import { excludeMetadataOnlySessions } from "./session/resume-picker-filter";
 import {
 	isConfinementSupported,
 	printableRecordedPath,
 	recordsConfinedRoot,
 	sessionMatchesConfinement,
 } from "./session/session-confinement";
-import { excludeMetadataOnlySessions } from "./session/resume-picker-filter";
 import { checkSessionHandover, handOverSession, type SessionHandoverWaitOptions } from "./session/session-handover";
 import {
 	resolveResumableSession,
@@ -2722,7 +2722,7 @@ export async function runRootCommand(
 		const managedAgentDir = parsedArgs.sessionDir
 			? undefined
 			: (deps.resolveManagedAgentDirForScope ?? resolveManagedAgentDirForScope)(resumeCwd);
-const confinedLaunch = parsedArgs.confine === true;
+		const confinedLaunch = parsedArgs.confine === true;
 		const listedSessions = parsedArgs.sessionDir
 			? await (deps.listForResumePickerReadOnly ?? SessionManager.listForResumePickerReadOnly)(
 					resumeCwd,
