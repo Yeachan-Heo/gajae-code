@@ -1780,7 +1780,7 @@ describe("SDK preference controls", () => {
 			return "fixture-key";
 		});
 		let sibling: AgentSession | undefined;
-		let siblingOverrides: ReturnType<Settings["getOverride"]>;
+		let siblingOverrides: Record<string, ModelSelectorValue> | undefined;
 		try {
 			const transition = session.newSession();
 			await started;
@@ -1826,7 +1826,7 @@ describe("SDK preference controls", () => {
 			return "fixture-key";
 		});
 		let sibling: AgentSession | undefined;
-		let siblingOverrides: ReturnType<Settings["getOverride"]>;
+		let siblingOverrides: Record<string, ModelSelectorValue> | undefined;
 		try {
 			const transition = session.newSession();
 			await started;
@@ -1917,7 +1917,7 @@ describe("SDK preference controls", () => {
 			return "fixture-key";
 		});
 		let sibling: AgentSession | undefined;
-		let siblingTaskOverrides: ReturnType<Settings["getOverride"]>;
+		let siblingTaskOverrides: Record<string, ModelSelectorValue> | undefined;
 		try {
 			const transition = f.session.newSession();
 			await started;
@@ -2232,7 +2232,7 @@ describe("SDK preference controls", () => {
 			await originalSyncEagerDelegation();
 		});
 		let sibling: AgentSession | undefined;
-		let siblingOverrides: ReturnType<Settings["getOverride"]>;
+		let siblingOverrides: Record<string, ModelSelectorValue> | undefined;
 		try {
 			const transition = session.newSession();
 			await started;
@@ -3285,7 +3285,7 @@ describe("SDK preference controls", () => {
 			await f.settings.flush();
 			let session = f.session;
 			let settings = f.settings;
-			let reopened: Awaited<ReturnType<typeof reopenSession>> | undefined;
+			let reopened: { session: AgentSession; manager: SessionManager; settings: Settings } | undefined;
 			if (resumeMode === "direct-sdk-resume") {
 				const sessionFile = f.session.sessionFile;
 				if (!sessionFile) throw new Error("Expected durable session file");
