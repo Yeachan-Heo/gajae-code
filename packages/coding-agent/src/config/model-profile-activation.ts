@@ -355,10 +355,12 @@ export interface MaterializeModelProfileAssignmentOptions {
 		"clearOverride" | "get" | "getGlobal" | "getOverride" | "override" | "commitAtomicBatchWithCurrent"
 	>;
 	observedOwnership?: DurableModelProfileOwnership;
-	validateCurrent?: () => void;
+	validateCurrent?: (current?: Readonly<Record<string, unknown>>) => void;
 	role: GjcModelAssignmentTargetId;
 	selector: string;
 }
+
+export type MaterializedModelAssignmentValue = ModelSelectorValue | null;
 
 export interface MaterializeModelProfileAssignmentsOptions {
 	session: Pick<
@@ -388,25 +390,32 @@ export interface MaterializeModelProfileAssignmentsOptions {
 		"clearOverride" | "get" | "getGlobal" | "getOverride" | "override" | "commitAtomicBatchWithCurrent"
 	>;
 	observedOwnership?: DurableModelProfileOwnership;
-	validateCurrent?: () => void;
-	assignments: ReadonlyMap<GjcModelAssignmentTargetId, string> | Partial<Record<GjcModelAssignmentTargetId, string>>;
+	validateCurrent?: (current?: Readonly<Record<string, unknown>>) => void;
+	assignments:
+		| ReadonlyMap<GjcModelAssignmentTargetId, MaterializedModelAssignmentValue>
+		| Partial<Record<GjcModelAssignmentTargetId, MaterializedModelAssignmentValue>>;
+	clearRoles?: readonly GjcModelAssignmentTargetId[];
 }
 
 function isReadonlyAssignmentMap(
-	assignments: ReadonlyMap<GjcModelAssignmentTargetId, string> | Partial<Record<GjcModelAssignmentTargetId, string>>,
-): assignments is ReadonlyMap<GjcModelAssignmentTargetId, string> {
+	assignments:
+		| ReadonlyMap<GjcModelAssignmentTargetId, MaterializedModelAssignmentValue>
+		| Partial<Record<GjcModelAssignmentTargetId, MaterializedModelAssignmentValue>>,
+): assignments is ReadonlyMap<GjcModelAssignmentTargetId, MaterializedModelAssignmentValue> {
 	return typeof (assignments as { entries?: unknown }).entries === "function";
 }
 
 function getMaterializedAssignments(
-	assignments: ReadonlyMap<GjcModelAssignmentTargetId, string> | Partial<Record<GjcModelAssignmentTargetId, string>>,
-): Array<[GjcModelAssignmentTargetId, string]> {
+	assignments:
+		| ReadonlyMap<GjcModelAssignmentTargetId, MaterializedModelAssignmentValue>
+		| Partial<Record<GjcModelAssignmentTargetId, MaterializedModelAssignmentValue>>,
+): Array<[GjcModelAssignmentTargetId, MaterializedModelAssignmentValue]> {
 	if (isReadonlyAssignmentMap(assignments)) return [...assignments.entries()];
-	const assignmentRecord: Partial<Record<GjcModelAssignmentTargetId, string>> = assignments;
-	const result: Array<[GjcModelAssignmentTargetId, string]> = [];
+	const assignmentRecord: Partial<Record<GjcModelAssignmentTargetId, MaterializedModelAssignmentValue>> = assignments;
+	const result: Array<[GjcModelAssignmentTargetId, MaterializedModelAssignmentValue]> = [];
 	for (const role of Object.keys(assignmentRecord) as GjcModelAssignmentTargetId[]) {
-		const selector = assignmentRecord[role];
-		if (selector !== undefined) result.push([role, selector]);
+		if (!Object.hasOwn(assignmentRecord, role)) continue;
+		result.push([role, assignmentRecord[role] ?? null]);
 	}
 	return result;
 }
@@ -876,11 +885,11 @@ async function commitMaterializedProfileAssignments(
 			!previousActiveProfile ||
 			resolveModelProfileName(previousActiveProfile, profiles) !== observed.marker.profile
 		)
-			throw new Error("The active profile does not own durable assignment materialization");
+			return false;
 	}
 	const writesChain = !preserveStartupOverrideChain || previousChain?.origin !== "startup-override";
-	const assertCurrent = () => {
-		options.validateCurrent?.();
+	const assertCurrent = (current?: Readonly<Record<string, unknown>>) => {
+		options.validateCurrent?.(current);
 		if (
 			options.session.sessionId !== sessionId ||
 			options.session.model !== previousModel ||
@@ -1007,7 +1016,8 @@ async function commitMaterializedProfileAssignments(
 
 export function getModelAssignmentPatches(
 	current: Readonly<Record<string, unknown>>,
-	assignments: ReadonlyMap<GjcModelAssignmentTargetId, string>,
+	assignments: ReadonlyMap<GjcModelAssignmentTargetId, ModelSelectorValue>,
+	clearRoles: readonly GjcModelAssignmentTargetId[] = [],
 ): SettingsAtomicPatch[] {
 	const patches: SettingsAtomicPatch[] = [];
 	const rawTask = current.task;
@@ -1029,6 +1039,14 @@ export function getModelAssignmentPatches(
 			hasAgentAssignments = true;
 		}
 	}
+	for (const role of clearRoles) {
+		if (GJC_MODEL_ASSIGNMENT_TARGETS[role].settingsPath === "modelRoles") {
+			patches.push({ path: `modelRoles.${role}`, op: "unset" });
+		} else {
+			delete agentOverrides[role];
+			hasAgentAssignments = true;
+		}
+	}
 	if (hasAgentAssignments) patches.push({ path: "task.agentModelOverrides", op: "set", value: agentOverrides });
 	return patches;
 }
@@ -1036,21 +1054,23 @@ export function getModelAssignmentPatches(
 /** Persist role-only intent under the same ownership lock without changing the owner. */
 export async function commitModelAssignments(
 	settings: Pick<Settings, "getGlobal" | "getOverride" | "override" | "commitAtomicBatchWithCurrent">,
-	assignments: ReadonlyMap<GjcModelAssignmentTargetId, string>,
+	assignments: ReadonlyMap<GjcModelAssignmentTargetId, ModelSelectorValue>,
 	observedOwnership = readDurableModelProfileOwnership(settings),
-	validateCurrent?: () => void,
+	validateCurrent?: (current?: Readonly<Record<string, unknown>>) => void,
+	clearRoles: readonly GjcModelAssignmentTargetId[] = [],
 ): Promise<void> {
 	const requested = new Map(assignments);
 	await settings.commitAtomicBatchWithCurrent(current => {
 		const actual = readDurableModelProfileOwnershipFromRaw(current);
 		if (!util.isDeepStrictEqual(actual, observedOwnership))
 			throw new ModelProfileOwnershipConflictError(observedOwnership.version, actual.version, actual.marker);
-		validateCurrent?.();
-		const patches = getModelAssignmentPatches(current, requested);
-		const roleWritePatch = buildDurableModelProfileRoleWritePatch(
-			current,
-			[...requested.keys()].map(role => [GJC_MODEL_ASSIGNMENT_TARGETS[role].settingsPath, role] as const),
-		);
+		validateCurrent?.(current);
+		const patches = getModelAssignmentPatches(current, requested, clearRoles);
+		const roleWriteRoles: Array<readonly [ModelProfileRoleWriteSettingsPath, string]> = [
+			...[...requested.keys()].map(role => [GJC_MODEL_ASSIGNMENT_TARGETS[role].settingsPath, role] as const),
+			...clearRoles.map(role => [GJC_MODEL_ASSIGNMENT_TARGETS[role].settingsPath, role] as const),
+		];
+		const roleWritePatch = buildDurableModelProfileRoleWritePatch(current, roleWriteRoles);
 		if (roleWritePatch) patches.push(roleWritePatch);
 		return patches;
 	});
@@ -1070,6 +1090,14 @@ export async function commitModelAssignments(
 			settings.override(settingsPath, { ...overrides, [role]: selector });
 		}
 	}
+	for (const role of clearRoles) {
+		const { settingsPath } = GJC_MODEL_ASSIGNMENT_TARGETS[role];
+		const overrides = settings.getOverride(settingsPath);
+		if (!overrides || (settingsPath === "modelRoles" && !Object.hasOwn(overrides, role))) continue;
+		const next = { ...overrides };
+		delete next[role];
+		settings.override(settingsPath, next);
+	}
 }
 
 /** Prepare concrete role patches without publishing session state or changing durable ownership. */
@@ -1077,7 +1105,7 @@ export function getModelProfileAssignmentMaterializationPatches(
 	options: Omit<MaterializeModelProfileAssignmentOptions, "selector"> & {
 		/** Omit to materialize the configured roles without replacing any selection. */
 		selector?: string;
-		assignments?: ReadonlyMap<GjcModelAssignmentTargetId, string>;
+		assignments?: ReadonlyMap<GjcModelAssignmentTargetId, ModelSelectorValue>;
 		/** Durable transaction snapshot; rebuilds maps without merged project/runtime layers. */
 		current?: Readonly<Record<string, unknown>>;
 		/** Durable role snapshot captured before staging; newer role-only writes win over stale runtime roles. */
@@ -1205,15 +1233,22 @@ export async function materializeActiveModelProfileAssignments(
 	options: MaterializeModelProfileAssignmentsOptions,
 ): Promise<boolean> {
 	const materializedAssignments = getMaterializedAssignments(options.assignments);
-	const includesDefault = materializedAssignments.some(([role]) => role === "default");
+	const clearRoles = options.clearRoles ?? [];
+	const includesDefault =
+		materializedAssignments.some(([role]) => role === "default") || clearRoles.includes("default");
 	if (!resolveMaterializationProfile(options, includesDefault)) return false;
-	if (materializedAssignments.length === 0) return true;
+	if (materializedAssignments.length === 0 && clearRoles.length === 0) return true;
 
 	const assignedRoles = {
 		modelRoles: new Set<string>(),
 		agentModelOverrides: new Set<string>(),
 	};
 	for (const [role] of materializedAssignments) {
+		const target = GJC_MODEL_ASSIGNMENT_TARGETS[role];
+		if (target.settingsPath === "modelRoles") assignedRoles.modelRoles.add(role);
+		else assignedRoles.agentModelOverrides.add(role);
+	}
+	for (const role of clearRoles) {
 		const target = GJC_MODEL_ASSIGNMENT_TARGETS[role];
 		if (target.settingsPath === "modelRoles") assignedRoles.modelRoles.add(role);
 		else assignedRoles.agentModelOverrides.add(role);
@@ -1236,11 +1271,23 @@ export async function materializeActiveModelProfileAssignments(
 			}
 			for (const [role, selector] of materializedAssignments) {
 				const target = GJC_MODEL_ASSIGNMENT_TARGETS[role];
+				const record = target.settingsPath === "modelRoles" ? nextModelRoles : nextAgentModelOverrides;
+				const concretize =
+					target.settingsPath === "modelRoles" ? concretizeModelRoles : concretizeAgentModelOverrides;
+				if (selector === null || normalizeModelSelectorValue(selector).length === 0) {
+					delete record[role];
+				} else {
+					record[role] = selector;
+				}
+				concretize.add(role);
+			}
+			for (const role of clearRoles) {
+				const target = GJC_MODEL_ASSIGNMENT_TARGETS[role];
 				if (target.settingsPath === "modelRoles") {
-					nextModelRoles[role] = selector;
+					delete nextModelRoles[role];
 					concretizeModelRoles.add(role);
 				} else {
-					nextAgentModelOverrides[role] = selector;
+					delete nextAgentModelOverrides[role];
 					concretizeAgentModelOverrides.add(role);
 				}
 			}

@@ -95,8 +95,7 @@ export interface IntentPseudoCallRepairResult<T extends ToolCallLike> {
 
 /** Normalize a Harmony-style `functions.<name>` recipient to the bare tool name. */
 export function stripToolNamespace(name: string): string {
-	const trimmed = name.trim();
-	return trimmed.startsWith(TOOL_NAMESPACE_PREFIX) ? trimmed.slice(TOOL_NAMESPACE_PREFIX.length) : trimmed;
+	return name.startsWith(TOOL_NAMESPACE_PREFIX) ? name.slice(TOOL_NAMESPACE_PREFIX.length) : name;
 }
 
 /** True when a call name is the intent parameter itself, not an offered tool identity. */

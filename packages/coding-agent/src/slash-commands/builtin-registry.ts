@@ -742,6 +742,26 @@ function formatModelAssignmentSuccess(
 	return `${targetId} agent model set to ${selector}.`;
 }
 
+async function switchSessionPreset(runtime: SlashCommandRuntime, presetName: string): Promise<SlashCommandResult> {
+	try {
+		const { session, settings } = runtime;
+		const { modelRegistry } = session;
+		const profileLabel = formatModelProfileDisplayLabel(
+			modelRegistry.getModelProfile(presetName) ?? { name: presetName },
+		);
+		session.markUserModelSelection();
+		await session.withSdkControlMutation(() =>
+			activateModelProfile({ session, modelRegistry, settings, profileName: presetName }, { persistDefault: false }),
+		);
+		await runtime.output(`Model profile: ${profileLabel}`);
+		await runtime.notifyTitleChanged?.();
+		await runtime.notifyConfigChanged?.();
+		return commandConsumed();
+	} catch (err) {
+		return usage(`Failed to activate model profile: ${errorMessage(err)}`, runtime);
+	}
+}
+
 function modelSelectionUsage(runtime: SlashCommandRuntime, currentModelLine?: string): string {
 	return [
 		currentModelLine,
@@ -1227,31 +1247,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 				// including `/model default <preset>`, remain ordinary assignments.
 				if (parsedArgs.targetId === "default" && !parsedArgs.hasExplicitTarget) {
 					const presetName = resolvePresetSelector(modelId, runtime.session.modelRegistry);
-					if (presetName) {
-						try {
-							const profileLabel = formatModelProfileDisplayLabel(
-								runtime.session.modelRegistry.getModelProfile(presetName) ?? { name: presetName },
-							);
-							runtime.session.markUserModelSelection();
-							await runtime.session.withSdkControlMutation(() =>
-								activateModelProfile(
-									{
-										session: runtime.session,
-										modelRegistry: runtime.session.modelRegistry,
-										settings: runtime.settings,
-										profileName: presetName,
-									},
-									{ persistDefault: false },
-								),
-							);
-							await runtime.output(`Model profile: ${profileLabel}`);
-							await runtime.notifyTitleChanged?.();
-							await runtime.notifyConfigChanged?.();
-							return commandConsumed();
-						} catch (err) {
-							return usage(`Failed to activate model profile: ${errorMessage(err)}`, runtime);
-						}
-					}
+					if (presetName) return switchSessionPreset(runtime, presetName);
 				}
 				const observedOwnership = readDurableModelProfileOwnership(runtime.settings);
 				const resolution = await resolveModelCommandSelection(runtime, modelId);
@@ -1369,6 +1365,26 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 			}
 			runtime.ctx.showModelSelector();
 			runtime.ctx.editor.setText("");
+		},
+	},
+	{
+		name: "modelpreset",
+		description: "Switch to a saved model preset for this session",
+		acp: false,
+		handleTui: async (_command, runtime) => {
+			const { ctx } = runtime;
+			ctx.editor.setText("");
+			const names = [...ctx.session.modelRegistry.getModelProfiles().values()]
+				.filter(profile => profile.source === "user")
+				.map(profile => profile.name)
+				.sort();
+			if (!names.length) {
+				ctx.showStatus("No model presets saved. Open /model and press F2 to create one.");
+				return;
+			}
+			const picked = await ctx.showHookSelector("Switch to model preset", names);
+			if (picked === undefined) return;
+			return switchSessionPreset(toSlashCommandRuntime(runtime), picked);
 		},
 	},
 	{

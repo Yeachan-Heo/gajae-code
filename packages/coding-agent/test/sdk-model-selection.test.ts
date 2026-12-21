@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { closeModelCache, DEFAULT_MODEL_PER_PROVIDER, Effort, getBundledModel, type Model } from "@gajae-code/ai";
 import { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
 import * as modelPresetRegistryModule from "@gajae-code/coding-agent/config/model-preset-registry";
+import type { ModelProfileDefinition } from "@gajae-code/coding-agent/config/model-profiles";
 import { ModelRegistry, ModelsConfigFile } from "@gajae-code/coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
 import { createAgentSession } from "@gajae-code/coding-agent/sdk";
@@ -2907,6 +2908,157 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(error.message).toContain("could not be reloaded");
 			expect(hosts.seen[0]).toBe(OLD);
 			expect(hosts.afterHold).toEqual([]);
+		});
+
+		test("an interrupted restore may select an explicitly persisted fallback chain entry", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using hosts = recordHosts();
+			const invalidate = modelRegistry.invalidateUnscopedSavedModels.bind(modelRegistry);
+			let commit: Promise<void> | undefined;
+			using _cleanup = vi
+				.spyOn(modelRegistry, "invalidateUnscopedSavedModels")
+				.mockImplementation(async (provider, scope) => {
+					const removed = await invalidate(provider, scope);
+					if (!commit) {
+						commit = queueCommit({ "fixture-commit": NEW });
+						hosts.held = true;
+					}
+					return removed;
+				});
+			const { session } = await createAgentSession(
+				commitSessionOptions(commitSession("fixture-commit/missing-model", `fixture-commit/${commitModel}`)),
+			);
+			try {
+				await commit;
+				expect(session.model?.id).toBe(commitModel);
+				expect(session.model?.baseUrl).toContain(NEW);
+				expect(hosts.afterHold).not.toContain(OLD);
+			} finally {
+				await session.dispose();
+			}
+		});
+
+		test("an interrupted restore accepts a profile-owned glob resolving to a matching concrete id", async () => {
+			const profileName = "fixture-glob-profile";
+			const globEntry = "fixture-commit/commit*";
+			const profile: ModelProfileDefinition = {
+				name: profileName,
+				source: "user",
+				requiredProviders: [],
+				modelMapping: { default: globEntry },
+			};
+			await seedProviders({ "fixture-commit": OLD });
+			const profiles = modelRegistry.getModelProfiles.bind(modelRegistry);
+			using _profiles = vi.spyOn(modelRegistry, "getModelProfiles").mockImplementation(() => {
+				const next = new Map(profiles());
+				next.set(profileName, profile);
+				return next;
+			});
+			using hosts = recordHosts();
+			const invalidate = modelRegistry.invalidateUnscopedSavedModels.bind(modelRegistry);
+			let commit: Promise<void> | undefined;
+			using _cleanup = vi
+				.spyOn(modelRegistry, "invalidateUnscopedSavedModels")
+				.mockImplementation(async (provider, scope) => {
+					const removed = await invalidate(provider, scope);
+					if (!commit) {
+						commit = queueCommit({ "fixture-commit": NEW });
+						hosts.held = true;
+					}
+					return removed;
+				});
+			const manager = commitSession(globEntry);
+			manager.appendConfiguredModelChain({
+				role: "default",
+				entries: [globEntry],
+				origin: "profile-activation",
+				identity: profileName,
+				explicitHead: true,
+			});
+			const { session } = await createAgentSession(commitSessionOptions(manager));
+			try {
+				await commit;
+				expect(session.model?.id).toBe(commitModel);
+				expect(session.model?.baseUrl).toContain(NEW);
+				expect(hosts.afterHold).not.toContain(OLD);
+			} finally {
+				await session.dispose();
+			}
+		});
+
+		test("an interrupted restore accepts a persisted bare alias resolving to a supported model", async () => {
+			const profileName = "fixture-alias-profile";
+			const aliasedId = `synthetic/${commitModel}`;
+			const aliasEntry = commitModel;
+			const profile: ModelProfileDefinition = {
+				name: profileName,
+				source: "user",
+				requiredProviders: [],
+				modelMapping: { default: `fixture-commit/${aliasedId}` },
+			};
+			await seedProviders({ "fixture-commit": OLD });
+			const profiles = modelRegistry.getModelProfiles.bind(modelRegistry);
+			using _profiles = vi.spyOn(modelRegistry, "getModelProfiles").mockImplementation(() => {
+				const next = new Map(profiles());
+				next.set(profileName, profile);
+				return next;
+			});
+			using hosts = recordHosts(() => [aliasedId]);
+			await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+			const reserve = modelRegistry.reserveSavedModelRestore.bind(modelRegistry);
+			let commit: Promise<void> | undefined;
+			using _reserve = vi.spyOn(modelRegistry, "reserveSavedModelRestore").mockImplementation(async scope => {
+				const release = await reserve(scope);
+				if (!commit) {
+					commit = queueCommit({ "fixture-commit": NEW });
+					hosts.held = true;
+				}
+				return release;
+			});
+			const manager = commitSession(`fixture-commit/${aliasedId}`);
+			manager.appendConfiguredModelChain({
+				role: "default",
+				entries: [aliasEntry],
+				origin: "profile-activation",
+				identity: profileName,
+				explicitHead: true,
+			});
+			const { session } = await createAgentSession(commitSessionOptions(manager));
+			try {
+				await commit;
+				expect(session.model?.id).toBe(aliasedId);
+				expect(session.model?.baseUrl).toContain(NEW);
+				expect(hosts.afterHold).not.toContain(OLD);
+			} finally {
+				await session.dispose();
+			}
+		});
+
+		test("an interrupted restore still rejects an unlisted model substitution", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using hosts = recordHosts(host => (host === NEW ? ["unlisted-model"] : [commitModel]));
+			const invalidate = modelRegistry.invalidateUnscopedSavedModels.bind(modelRegistry);
+			let commit: Promise<void> | undefined;
+			using _cleanup = vi
+				.spyOn(modelRegistry, "invalidateUnscopedSavedModels")
+				.mockImplementation(async (provider, scope) => {
+					const removed = await invalidate(provider, scope);
+					if (!commit) {
+						commit = queueCommit({ "fixture-commit": NEW });
+						hosts.held = true;
+					}
+					return removed;
+				});
+			const error = await startupError(
+				commitSessionOptions(
+					commitSession(`fixture-commit/${commitModel}`),
+					Settings.isolated({ modelRoles: { default: "fixture-commit/unlisted-model" } }),
+				),
+			);
+			expect(error.message).toContain(`Model fixture-commit/${commitModel} is no longer available`);
+			expect(commit).toBeDefined();
+			await commit;
+			expect(hosts.afterHold).not.toContain(OLD);
 		});
 
 		test("a settings fallback taken while the saved id is missing is rebound after a commit", async () => {
