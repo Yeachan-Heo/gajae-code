@@ -580,6 +580,73 @@ function advertisedDiscoveryInput(item: Record<string, unknown>): Model<Api>["in
 	return advertised.includes("image") ? ["text", "image"] : ["text"];
 }
 
+/**
+ * Boolean reasoning capability a models-list row advertises at the top level
+ * (`supports_reasoning`) or under `capabilities.supports_reasoning`. Returns
+ * undefined when omitted so the caller can fall back to reference metadata.
+ */
+function advertisedDiscoveryReasoning(item: Record<string, unknown>): boolean | undefined {
+	if (typeof item.supports_reasoning === "boolean") return item.supports_reasoning;
+	if (isRecord(item.capabilities) && typeof item.capabilities.supports_reasoning === "boolean") {
+		return item.capabilities.supports_reasoning;
+	}
+	return undefined;
+}
+
+function parseNonNegativeDiscoveryRate(value: unknown): number | undefined {
+	let numeric: number;
+	if (typeof value === "string") {
+		const trimmed = value.trim();
+		if (!/^\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(trimmed)) return undefined;
+		numeric = Number(trimmed);
+	} else if (typeof value === "number") {
+		numeric = value;
+	} else {
+		return undefined;
+	}
+	return Number.isFinite(numeric) && numeric >= 0 ? numeric : undefined;
+}
+
+function scalePerTokenRateToPerMillion(perToken: number): number | undefined {
+	if (perToken === 0) return 0;
+	const scaled = Number((perToken * 1_000_000).toPrecision(12));
+	return Number.isFinite(scaled) && scaled >= 0 ? scaled : undefined;
+}
+
+/**
+ * OpenRouter-style per-token USD pricing on a models-list row
+ * (`pricing.prompt`, `pricing.completion`, optional `pricing.input_cache_read`
+ * and `pricing.input_cache_write`), scaled to USD per 1M tokens. Payloads that
+ * declare an explicit `unit` or a non-USD `currency` are ignored so
+ * provider-specific rate schemas are not misinterpreted.
+ */
+function advertisedDiscoveryCost(item: Record<string, unknown>): Model<Api>["cost"] | undefined {
+	const pricing = item.pricing;
+	if (!isRecord(pricing)) return undefined;
+	if (pricing.unit !== undefined) return undefined;
+	if (pricing.currency !== undefined && pricing.currency !== "USD") return undefined;
+	const prompt = parseNonNegativeDiscoveryRate(pricing.prompt);
+	const completion = parseNonNegativeDiscoveryRate(pricing.completion);
+	if (prompt === undefined || completion === undefined) return undefined;
+	const cacheReadRaw =
+		pricing.input_cache_read === undefined || pricing.input_cache_read === null
+			? 0
+			: parseNonNegativeDiscoveryRate(pricing.input_cache_read);
+	const cacheWriteRaw =
+		pricing.input_cache_write === undefined || pricing.input_cache_write === null
+			? 0
+			: parseNonNegativeDiscoveryRate(pricing.input_cache_write);
+	if (cacheReadRaw === undefined || cacheWriteRaw === undefined) return undefined;
+	const input = scalePerTokenRateToPerMillion(prompt);
+	const output = scalePerTokenRateToPerMillion(completion);
+	const cacheRead = scalePerTokenRateToPerMillion(cacheReadRaw);
+	const cacheWrite = scalePerTokenRateToPerMillion(cacheWriteRaw);
+	if (input === undefined || output === undefined || cacheRead === undefined || cacheWrite === undefined) {
+		return undefined;
+	}
+	return { input, output, cacheRead, cacheWrite };
+}
+
 function impactRelayCapabilities(item: Record<string, unknown>): string[] {
 	if (!Array.isArray(item.capabilities)) return [];
 	return item.capabilities
@@ -1493,6 +1560,16 @@ function usesImpactRelayCatalog(providerConfig: DiscoveryProviderConfig): boolea
 	return providerConfig.discovery.catalogFormat === "impact-relay" || isImpactRelayEndpoint(providerConfig.baseUrl);
 }
 
+// Catalog formats whose wire rows need policy-only admission signals: a cached
+// Model cannot be re-admitted, so offline refreshes must prove current provenance
+// and authoritative refreshes replace the provider's discovered catalog.
+function usesStrictCatalogFormat(providerConfig: DiscoveryProviderConfig): boolean {
+	const format = providerConfig.discovery.catalogFormat;
+	return format === "kunavo" || format === "aigrow";
+}
+
+const MODELS_LIST_METADATA_PARSER_VERSION = "advertised-metadata-v1";
+
 /**
  * Credential-safe fingerprint of the effective configured-discovery request
  * identity: non-secret credential evidence, normalized endpoint, effective
@@ -1520,6 +1597,16 @@ function fingerprintConfiguredDiscoveryRequestShape(
 		return undefined;
 	}
 	if (Object.keys(providerConfig.headers ?? {}).some(isSensitiveDiscoveryHeader)) return undefined;
+	// Generic models-list parsers (advertised pricing and supports_reasoning)
+	// run on wire rows only, and a cached Model cannot be re-derived, so version
+	// the parser policy to invalidate base-version caches on upgrade.
+	const usesModelsListMetadata =
+		providerConfig.discovery.type === "openai-models-list" ||
+		providerConfig.discovery.type === "lm-studio" ||
+		providerConfig.discovery.type === "omlx" ||
+		providerConfig.discovery.type === "rapid-mlx" ||
+		providerConfig.discovery.type === "vllm" ||
+		providerConfig.discovery.type === "sglang";
 	const context = JSON.stringify({
 		authEvidence,
 		endpoint,
@@ -1528,9 +1615,11 @@ function fingerprintConfiguredDiscoveryRequestShape(
 		api: providerConfig.api,
 		apiByModelPrefix: sortEntries(providerConfig.discovery.apiByModelPrefix),
 		modelsDevProvider: providerConfig.discovery.modelsDevProvider ?? "",
+		...(usesModelsListMetadata ? { metadataParserPolicy: MODELS_LIST_METADATA_PARSER_VERSION } : {}),
 		// Older relay catalogs used reference or zero prices and skipped relay image detection.
 		...(usesImpactRelayCatalog(providerConfig) ? { catalogPolicy: "impact-relay-v1" } : {}),
 		...(providerConfig.discovery.catalogFormat === "kunavo" ? { kunavoCatalog: "chat-v2" } : {}),
+		...(providerConfig.discovery.catalogFormat === "aigrow" ? { aigrowCatalog: "text-v1" } : {}),
 		...(providerConfig.discovery.outputModalities
 			? { outputModalities: [...providerConfig.discovery.outputModalities].sort() }
 			: {}),
@@ -1758,6 +1847,27 @@ function mergeCompat<TBase extends object, TOverride extends object>(
 			isRecord(baseValue) && isRecord(overrideValue) ? mergeCompat(baseValue, overrideValue) : overrideValue;
 	}
 	return merged as TBase & TOverride;
+}
+
+function hasReasoningEffortMap(
+	compat: Model<Api>["compat"] | undefined,
+): compat is Model<Api>["compat"] & { reasoningEffortMap: Record<string, string> } {
+	if (!isRecord(compat) || !("reasoningEffortMap" in compat) || !isRecord(compat.reasoningEffortMap)) return false;
+	return Object.keys(compat.reasoningEffortMap).length > 0;
+}
+
+function omitReasoningEffortMap(compat: Model<Api>["compat"] | undefined): Model<Api>["compat"] | undefined {
+	if (!isRecord(compat) || !("reasoningEffortMap" in compat)) return compat;
+	const { reasoningEffortMap: _reasoningEffortMap, ...rest } = compat as Record<string, unknown>;
+	return rest as Model<Api>["compat"];
+}
+
+function replaceReasoningEffortMap(
+	compat: Model<Api>["compat"] | undefined,
+	reasoningEffortMap: Record<string, string>,
+): NonNullable<Model<Api>["compat"]> {
+	const withoutMap = omitReasoningEffortMap(compat);
+	return { ...(isRecord(withoutMap) ? withoutMap : {}), reasoningEffortMap } as NonNullable<Model<Api>["compat"]>;
 }
 
 function mergeProviderCompat(
@@ -2216,14 +2326,18 @@ function finalizeCustomModel(model: CustomModelOverlay, options: CustomModelBuil
 		(options.useDefaults ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : undefined);
 	const input = resolvedModel.input ?? reference?.input ?? (options.useDefaults ? ["text"] : undefined);
 	const output = resolvedModel.output ?? reference?.output;
+	const modelReasoningEffortMap = hasReasoningEffortMap(resolvedModel.compat);
+	const referenceCompat = modelReasoningEffortMap ? omitReasoningEffortMap(reference?.compat) : reference?.compat;
 	return enrichModelThinking({
 		id: resolvedModel.id,
 		name: resolvedModel.name ?? reference?.name ?? (options.useDefaults ? resolvedModel.id : undefined),
 		api: resolvedModel.api,
 		provider: resolvedModel.provider,
 		baseUrl: resolvedModel.baseUrl,
-		reasoning: resolvedModel.reasoning ?? reference?.reasoning ?? (options.useDefaults ? false : undefined),
-		thinking: resolvedModel.thinking ?? reference?.thinking,
+		reasoning:
+			resolvedModel.reasoning ??
+			(modelReasoningEffortMap ? true : (reference?.reasoning ?? (options.useDefaults ? false : undefined))),
+		thinking: resolvedModel.thinking ?? (modelReasoningEffortMap ? undefined : reference?.thinking),
 		input: input as ("text" | "image")[],
 		output: output as ("text" | "image")[] | undefined,
 		cost,
@@ -2233,7 +2347,7 @@ function finalizeCustomModel(model: CustomModelOverlay, options: CustomModelBuil
 		maxTokensSource:
 			resolvedModel.maxTokensSource ?? (reference?.maxTokensSource === "configured" ? "configured" : undefined),
 		headers: resolvedModel.headers,
-		compat: mergeCompat(reference?.compat, resolvedModel.compat),
+		compat: mergeCompat(referenceCompat, resolvedModel.compat),
 		contextPromotionTarget: resolvedModel.contextPromotionTarget,
 		wireModelId: resolvedModel.wireModelId,
 		requestTransform: resolvedModel.requestTransform,
@@ -2289,6 +2403,27 @@ interface ProviderActivityEvidence {
 	descriptorModelIds: ReadonlySet<string>;
 	authGeneration: string;
 	endpoint: string;
+}
+
+interface PreservedProviderDiscovery {
+	models: Model<Api>[];
+	discoveryState: ProviderDiscoveryState | undefined;
+	configuredEvidence: { authGeneration: string; endpoint: string; modelIds: ReadonlySet<string> } | undefined;
+	descriptorEvidence:
+		| {
+				fresh: boolean;
+				modelIds: ReadonlySet<string>;
+				authGeneration: string;
+				endpoint: string;
+				projectId?: string;
+		  }
+		| undefined;
+	descriptorGeneration: number | undefined;
+	descriptorFetchResult: { endpoint: string; modelIds: readonly string[] } | undefined;
+	providerEvidenceApiKey: string | undefined;
+	credentiallessFallback: string | undefined;
+	optionalAuthPreflightGeneration: number | undefined;
+	activity: ProviderActivityEvidence | undefined;
 }
 
 interface ModelManagerDiscoveryOptions {
@@ -3551,8 +3686,12 @@ export class ModelRegistry {
 
 	/**
 	 * Reload models from disk (embedded + accepted registry + custom from models.yml).
+	 * `force` reloads even when the file's mtime still matches the last load, for callers
+	 * that must observe a same-tick replacement before committing a credential.
+	 * `preserveLiveDiscovery` retains live discovery results and retry cooldowns for
+	 * providers whose configuration did not change, so a credential write cannot drop them.
 	 */
-	async refreshStatic(): Promise<void> {
+	async refreshStatic(options: { force?: boolean; preserveLiveDiscovery?: boolean } = {}): Promise<void> {
 		for (
 			let wait = this.#foreignSavedModelRestore(undefined);
 			wait;
@@ -3566,14 +3705,143 @@ export class ModelRegistry {
 			this.#catalogRefreshGeneration++;
 			this.#suspendRebuild();
 			try {
+				const preserve = options.preserveLiveDiscovery === true;
+				const previousConfig = preserve ? this.#acceptedConfigValue : undefined;
+				const previousDisabledProviderKey = this.#lastDisabledProviderKey;
+				const previousEnvironmentFingerprint = this.#lastStaticLoadEnvironmentFingerprint;
+				const previousPresetFingerprint = this.#lastModelPresetRegistryFingerprint;
+				const snapshots = preserve ? this.#snapshotProviderDiscovery() : undefined;
+				if (options.force) this.#staticModelsLoaded = false;
 				this.#reloadStaticModels();
-				this.#suppressedSelectors.clear();
-				this.#selectorCircuits.clear();
+				if (preserve && snapshots) {
+					const staticContextChanged =
+						previousDisabledProviderKey !== this.#lastDisabledProviderKey ||
+						previousEnvironmentFingerprint !== this.#lastStaticLoadEnvironmentFingerprint ||
+						previousPresetFingerprint !== this.#lastModelPresetRegistryFingerprint;
+					if (staticContextChanged) {
+						this.#suppressedSelectors.clear();
+						this.#selectorCircuits.clear();
+					} else {
+						const changedProviders = this.#changedProviders(previousConfig);
+						this.#restoreUnchangedProviderDiscovery(snapshots, changedProviders);
+						this.#clearSelectorStateForProviders(changedProviders);
+					}
+				} else {
+					this.#suppressedSelectors.clear();
+					this.#selectorCircuits.clear();
+				}
 				this.#modelBindingsApplier.apply();
 			} finally {
 				this.#resumeRebuild();
 			}
 		});
+	}
+
+	#changedProviders(previousConfig: ModelsConfig | undefined): Set<string> {
+		const changed = new Set<string>();
+		const previousProviders = previousConfig?.providers ?? {};
+		const nextProviders = this.#acceptedConfigValue?.providers ?? {};
+		for (const provider of new Set([...Object.keys(previousProviders), ...Object.keys(nextProviders)])) {
+			if (!isDeepStrictEqual(previousProviders[provider], nextProviders[provider])) changed.add(provider);
+		}
+		return changed;
+	}
+
+	#snapshotProviderDiscovery(): Map<string, PreservedProviderDiscovery> {
+		const modelsByProvider = new Map<string, Model<Api>[]>();
+		for (const model of this.#models) {
+			const models = modelsByProvider.get(model.provider) ?? [];
+			models.push(model);
+			modelsByProvider.set(model.provider, models);
+		}
+		const providers = new Set<string>([
+			...modelsByProvider.keys(),
+			...this.#discoveryManager.providerIds(),
+			...this.#configuredDiscoveryEvidence.keys(),
+			...this.#descriptorDiscoveryEvidence.keys(),
+			...this.#descriptorDiscoveryGenerations.keys(),
+			...this.#descriptorFetchResults.keys(),
+			...this.#providerEvidenceApiKeys.keys(),
+			...this.#credentiallessAuthFallbackProviders.keys(),
+			...this.#optionalAuthPreflightGenerations.keys(),
+			...this.#providerActivity.keys(),
+		]);
+		const snapshots = new Map<string, PreservedProviderDiscovery>();
+		for (const provider of providers) {
+			snapshots.set(provider, {
+				models: [...(modelsByProvider.get(provider) ?? [])],
+				discoveryState: this.#discoveryManager.getState(provider),
+				configuredEvidence: this.#configuredDiscoveryEvidence.get(provider),
+				descriptorEvidence: this.#descriptorDiscoveryEvidence.get(provider),
+				descriptorGeneration: this.#descriptorDiscoveryGenerations.get(provider),
+				descriptorFetchResult: this.#descriptorFetchResults.get(provider),
+				providerEvidenceApiKey: this.#providerEvidenceApiKeys.get(provider),
+				credentiallessFallback: this.#credentiallessAuthFallbackProviders.get(provider),
+				optionalAuthPreflightGeneration: this.#optionalAuthPreflightGenerations.get(provider),
+				activity: this.#providerActivity.get(provider),
+			});
+		}
+		return snapshots;
+	}
+
+	#restoreUnchangedProviderDiscovery(
+		snapshots: ReadonlyMap<string, PreservedProviderDiscovery>,
+		changedProviders: ReadonlySet<string>,
+	): void {
+		const restoredProviders = new Set<string>();
+		for (const provider of snapshots.keys()) {
+			if (!changedProviders.has(provider)) restoredProviders.add(provider);
+		}
+		if (restoredProviders.size === 0) return;
+		const setEntry = <T>(target: Map<string, T>, provider: string, value: T | undefined) => {
+			if (value === undefined) target.delete(provider);
+			else target.set(provider, value);
+		};
+		const providerActivity = new Map(this.#providerActivity);
+		this.#models = this.#models.filter(model => !restoredProviders.has(model.provider));
+		for (const provider of restoredProviders) {
+			const snapshot = snapshots.get(provider)!;
+			this.#models.push(...snapshot.models);
+			this.#discoveryManager.restoreState(provider, snapshot.discoveryState);
+			setEntry(this.#configuredDiscoveryEvidence, provider, snapshot.configuredEvidence);
+			setEntry(this.#descriptorDiscoveryEvidence, provider, snapshot.descriptorEvidence);
+			setEntry(this.#descriptorDiscoveryGenerations, provider, snapshot.descriptorGeneration);
+			setEntry(this.#descriptorFetchResults, provider, snapshot.descriptorFetchResult);
+			setEntry(this.#providerEvidenceApiKeys, provider, snapshot.providerEvidenceApiKey);
+			setEntry(this.#credentiallessAuthFallbackProviders, provider, snapshot.credentiallessFallback);
+			setEntry(this.#optionalAuthPreflightGenerations, provider, snapshot.optionalAuthPreflightGeneration);
+			if (snapshot.activity === undefined) providerActivity.delete(provider);
+			else providerActivity.set(provider, snapshot.activity);
+		}
+		this.#providerActivity = providerActivity;
+		this.#invalidateCanonicalIndex();
+	}
+
+	#clearSelectorStateForProviders(providers: ReadonlySet<string>): void {
+		if (providers.size === 0) return;
+		for (const selectors of [this.#suppressedSelectors, this.#selectorCircuits]) {
+			for (const selector of [...selectors.keys()]) {
+				const parsed = parseModelString(selector);
+				if (parsed && providers.has(parsed.provider)) selectors.delete(selector);
+			}
+		}
+	}
+
+	/** @internal Mtime of the models.yml content the current static load published; undefined when unverified. */
+	getLoadedModelsConfigMtime(): number | null | undefined {
+		if (!this.#staticModelsLoaded || this.#lastStaticLoadMtimeUnverified) return undefined;
+		return this.#lastStaticLoadMtime;
+	}
+
+	/** @internal Whether models.yml on disk still matches the published static config and its mtime. */
+	isModelsConfigUnchanged(mtime: number | null | undefined): boolean {
+		if (mtime === undefined || !this.#staticModelsLoaded || this.#lastStaticLoadMtimeUnverified) return false;
+		if (this.#lastStaticLoadMtime !== mtime || this.#modelsConfigFile.getMtimeMs() !== mtime) return false;
+		if (this.#modelsConfigSource) return true;
+		this.#modelsConfigFile.invalidate();
+		const content = this.#modelsConfigContentKey();
+		this.#modelsConfigFile.invalidate();
+		return sameModelsConfigContent(content, this.#lastStaticLoadContent);
 	}
 
 	/** Refresh the signed profile catalog online, then publish its accepted snapshot. */
@@ -4472,6 +4740,7 @@ export class ModelRegistry {
 	/** Merge custom models with built-in, replacing by provider+id match */
 	#mergeCustomModels(builtInModels: Model<Api>[], customModels: CustomModelOverlay[]): Model<Api>[] {
 		const merged = [...builtInModels];
+		const discoveryProviders = new Set(this.#discoveryManager.providers.map(provider => provider.provider));
 		const indexByKey = new Map<string, number>();
 		for (let i = 0; i < merged.length; i += 1) {
 			const m = merged[i];
@@ -4488,7 +4757,18 @@ export class ModelRegistry {
 				const streamIdleTimeoutMs = isRequestTransformApi(customModel.api)
 					? (customModel.streamIdleTimeoutMs ?? existingStreamIdleTimeoutMs)
 					: undefined;
-				merged[existingIndex] = enrichModelThinking({
+				// A discovered endpoint's effort map stays authoritative over seeded fallback
+				// metadata; #finalizeModels rebuilds thinking from that map. An explicit
+				// supportsReasoningEffort:false opt-out still wins.
+				const modelReasoningEffortOptOut =
+					isRecord(customModel.compat) && customModel.compat.supportsReasoningEffort === false;
+				const endpointReasoningEffortMap =
+					!modelReasoningEffortOptOut &&
+					discoveryProviders.has(customModel.provider) &&
+					hasReasoningEffortMap(existingModel.compat)
+						? existingModel.compat.reasoningEffortMap
+						: undefined;
+				const mergedModel = {
 					...existingModelWithoutStreamIdleTimeout,
 					id: customModel.id,
 					provider: customModel.provider,
@@ -4514,7 +4794,14 @@ export class ModelRegistry {
 					requestTransform: customModel.requestTransform,
 					premiumMultiplier: customModel.premiumMultiplier ?? existingModel.premiumMultiplier,
 					...(streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs } : {}),
-				} as Model<Api>);
+				} as Model<Api>;
+				merged[existingIndex] = endpointReasoningEffortMap
+					? ({
+							...mergedModel,
+							thinking: undefined,
+							compat: replaceReasoningEffortMap(mergedModel.compat, endpointReasoningEffortMap),
+						} as Model<Api>)
+					: enrichModelThinking(mergedModel);
 			} else {
 				merged.push(finalizeCustomModel(customModel, { useDefaults: true }));
 				indexByKey.set(key, merged.length - 1);
@@ -5594,10 +5881,10 @@ export class ModelRegistry {
 				((state.status === "ok" && discovery.fetched) ||
 					state.status === "empty" ||
 					(state.status === "ok" && !discovery.fetched));
-			// A verified offline Kunavo snapshot can retract dynamic IDs without
+			// A verified offline strict-catalog snapshot can retract dynamic IDs without
 			// establishing new online credential evidence.
 			const replacesOfflineCatalog =
-				provider.discovery.catalogFormat === "kunavo" &&
+				usesStrictCatalogFormat(provider) &&
 				state?.status === "cached" &&
 				!state.stale &&
 				state.error === undefined;
@@ -5630,8 +5917,8 @@ export class ModelRegistry {
 			}
 		}
 		this.#rebuildProviderActivity();
-		// A successful authoritative Impact Relay or Kunavo refresh replaces the provider's
-		// discovered catalog, including a fresh authoritative cache hit consumed by
+		// A successful authoritative Impact Relay, Kunavo, or AIGROW refresh replaces the
+		// provider's discovered catalog, including a fresh authoritative cache hit consumed by
 		// online-if-uncached. Previously published discovered rows that disappeared
 		// or lost recognized pricing must stop being selectable (and must not keep
 		// their old cost), while static/configured overrides remain intact.
@@ -5641,7 +5928,7 @@ export class ModelRegistry {
 			if (providerConfig === undefined) continue;
 			try {
 				const effective = this.#effectiveDiscoveryProviderConfig(providerConfig);
-				if (!usesImpactRelayCatalog(effective) && effective.discovery.catalogFormat !== "kunavo") continue;
+				if (!usesImpactRelayCatalog(effective) && !usesStrictCatalogFormat(effective)) continue;
 			} catch {
 				continue;
 			}
@@ -5800,7 +6087,7 @@ export class ModelRegistry {
 		const provider = providerConfig.provider;
 		// Resolve a changed environment reference before taking the generation
 		// snapshot so this offline refresh cannot invalidate its own eviction.
-		if (strategy === "offline" && providerConfig.discovery.catalogFormat === "kunavo") {
+		if (strategy === "offline" && usesStrictCatalogFormat(providerConfig)) {
 			this.#refreshRotatingConfigApiKey(provider);
 		}
 		const preflightEpoch = this.#optionalAuthPreflightEpoch;
@@ -5918,7 +6205,7 @@ export class ModelRegistry {
 		// must not fall back to the previous key when computing cache provenance.
 		if (
 			strategy === "offline" &&
-			effectiveProviderConfig.discovery.catalogFormat === "kunavo" &&
+			usesStrictCatalogFormat(effectiveProviderConfig) &&
 			preflightCompleted &&
 			!preflightFailed
 		) {
@@ -5957,11 +6244,12 @@ export class ModelRegistry {
 		// itself carries the current provenance. Rows from any other policy are
 		// refused instead of published, while generic providers retain stale-cache
 		// behavior for their offline refresh.
-		// Kunavo's endpoint discriminator also exists only on the wire.
+		// Kunavo's endpoint discriminator and AIGROW's image-only row filter also
+		// exist only on the wire.
 		const requiresCurrentOfflineProvenance =
 			requiresWireAdmission ||
 			usesImpactRelayCatalog(effectiveProviderConfig) ||
-			effectiveProviderConfig.discovery.catalogFormat === "kunavo";
+			usesStrictCatalogFormat(effectiveProviderConfig);
 		// Read the shared cache once; the same verified snapshot seeds both offline
 		// admission and discovery, so a concurrent writer cannot invalidate the
 		// row between those two reads.
@@ -5978,7 +6266,7 @@ export class ModelRegistry {
 			strategy === "offline"
 		) {
 			let previouslyPublishedModelIds = [...(evidence?.modelIds ?? [])];
-			if (effectiveProviderConfig.discovery.catalogFormat === "kunavo") {
+			if (usesStrictCatalogFormat(effectiveProviderConfig)) {
 				this.#discoveryManager.invalidate(provider);
 				// A previous failed fetch may have cleared evidence but left rows visible.
 				// The final removal pass preserves static IDs.
@@ -6041,7 +6329,7 @@ export class ModelRegistry {
 			},
 			getEvidenceGeneration: provider => this.#getProviderEvidenceGeneration(provider.provider, preflightApiKey),
 			cacheDynamicModelProvenance: cacheLookupProvenance,
-			strictOfflineProvenance: effectiveProviderConfig.discovery.catalogFormat === "kunavo",
+			strictOfflineProvenance: usesStrictCatalogFormat(effectiveProviderConfig),
 			offlineCacheSnapshot,
 			canPublishCache: () => isCurrentAuthConfiguration() && isCurrentEndpoint() && isCurrentProviderRefresh(),
 		});
@@ -6951,10 +7239,11 @@ export class ModelRegistry {
 		let defaultEffort: string | undefined;
 
 		for (const effort of reasoningEfforts) {
-			if (impactRelay && typeof effort === "string") {
+			// Entries are `{ value, default }` records or bare effort strings
+			// (e.g. `["none", "low", "high", "max"]`).
+			if (typeof effort === "string") {
 				const value = effort.trim().toLowerCase();
-				if (!value) continue;
-				efforts.push({ value, default: false });
+				if (value) efforts.push({ value });
 				continue;
 			}
 			if (!isRecord(effort)) continue;
@@ -6965,6 +7254,10 @@ export class ModelRegistry {
 				defaultEffort = value;
 			}
 		}
+		// `none` is the endpoint's reasoning-off value, not an effort tier. When the
+		// row has no `minimal` tier, expose it as the lowest level (as the Fireworks
+		// map does with `minimal: "none"`), so disabling reasoning sends `none`.
+		const advertisesMinimal = efforts.some(e => e.value === "minimal" || e.value === "minimal-think");
 
 		if (efforts.length === 0) return undefined;
 
@@ -6980,6 +7273,9 @@ export class ModelRegistry {
 				case "minimal":
 				case "minimal-think":
 					mapped = Effort.Minimal;
+					break;
+				case "none":
+					mapped = advertisesMinimal ? undefined : Effort.Minimal;
 					break;
 				case "low":
 				case "low-think":
@@ -7144,7 +7440,9 @@ export class ModelRegistry {
 		const discovered: Model<Api>[] = [];
 		const impactRelay = usesImpactRelayCatalog(providerConfig);
 		const kunavo = providerConfig.discovery.catalogFormat === "kunavo";
+		const aigrow = providerConfig.discovery.catalogFormat === "aigrow";
 		let recognizedKunavoRows = 0;
+		let recognizedAigrowImageOnlyRows = 0;
 		let validCatalogRows = 0;
 		let pricingRejectedRows = 0;
 		for (const item of models) {
@@ -7177,9 +7475,17 @@ export class ModelRegistry {
 			) {
 				continue;
 			}
-			validCatalogRows++;
 			const id = item.id.trim();
 			const referenceModel = resolveCustomModelReference(id);
+			// AIGROW advertises no modality fields and uses Chat Completions only, so
+			// reference metadata is the only signal that a row is image-only. Such
+			// rows cannot be selected as chat models or generated through the
+			// hosted image path.
+			if (aigrow && referenceModel?.output !== undefined && !referenceModel.output.includes("text")) {
+				recognizedAigrowImageOnlyRows++;
+				continue;
+			}
+			validCatalogRows++;
 			// Names render directly in the model selector: apply the same
 			// text-safety admission, falling back to the reference name or
 			// the safe ID.
@@ -7221,7 +7527,8 @@ export class ModelRegistry {
 				kunavo && api === "openai-completions" && /^gpt-\d/.test(id) && capabilities?.includes("thinking");
 			const impactRelayReasoning = impactRelay && impactRelayAdvertisesReasoning(item);
 			const advertisesReasoning = hasEndpointReasoning || impactRelayReasoning;
-			const cost = impactRelay ? impactRelayCost(item) : referenceModel?.cost;
+			const advertisedReasoning = advertisedDiscoveryReasoning(item);
+			const cost = impactRelay ? impactRelayCost(item) : (advertisedDiscoveryCost(item) ?? referenceModel?.cost);
 			// Model costs are mandatory. Don't publish an unknown relay rate as free or use upstream prices.
 			if (impactRelay && !cost) {
 				pricingRejectedRows++;
@@ -7238,7 +7545,10 @@ export class ModelRegistry {
 						? true
 						: advertisesReasoning
 							? true
-							: (capabilities?.includes("thinking") ?? referenceModel?.reasoning ?? false),
+							: (advertisedReasoning ??
+								capabilities?.includes("thinking") ??
+								referenceModel?.reasoning ??
+								false),
 				thinking: hasEndpointReasoning
 					? (endpointReasoningConfig!.thinking as ThinkingConfig)
 					: referenceModel?.thinking,
@@ -7310,13 +7620,17 @@ export class ModelRegistry {
 		}
 		return {
 			models: this.#applyProviderModelOverrides(providerConfig.provider, discovered),
-			// Count safe, recognized Kunavo rows before modality filters. A fully
-			// filtered list retires old chats, but media cannot mask a malformed row.
+			// Count safe, recognized Kunavo rows before modality filters and safe,
+			// recognized AIGROW image-only rows before image filtering. A fully
+			// filtered list retires old chats, but media or malformed rows cannot mask
+			// a malformed/unknown catalog as authoritative.
 			authoritativeEmpty:
 				discovered.length === 0 &&
 				(kunavo
 					? recognizedKunavoRows === models.length
-					: impactRelay && validCatalogRows > 0 && pricingRejectedRows === validCatalogRows),
+					: aigrow
+						? recognizedAigrowImageOnlyRows === models.length
+						: impactRelay && validCatalogRows > 0 && pricingRejectedRows === validCatalogRows),
 		};
 	}
 
@@ -8733,6 +9047,30 @@ export class ModelRegistry {
 	hasContextWindowOverride(model: Pick<Model<Api>, "provider" | "id">): boolean {
 		const override = this.#modelOverrides.get(model.provider.toLowerCase())?.get(model.id.toLowerCase());
 		return override !== undefined && toPositiveNumberOrUndefined(override.contextWindow) !== undefined;
+	}
+
+	/** Preview one stored row per destination without choosing an arbitrary provider-wide URL. */
+	getProspectiveCredentialRowIds(provider: string, sessionId: string): Set<number> {
+		// Match dispatch: an unpinned provider follows the current apiKeyEnv value.
+		this.#refreshRotatingConfigApiKey(provider);
+		const baseUrl = this.getCredentialBaseUrl(provider);
+		const destinations = new Set<string | undefined>();
+		if (!baseUrl) {
+			const storageProvider = resolveOAuthStorageProvider(provider);
+			for (const model of this.#models) {
+				if (model.provider === storageProvider) destinations.add(modelCredentialBaseUrl(model));
+			}
+		}
+		if (!destinations.size) destinations.add(baseUrl);
+		const rows = new Set<number>();
+		for (const destination of destinations) {
+			const id = this.authStorage.getProspectiveCredentialRowId(provider, sessionId, {
+				owner: this.getAuthStorageOwner(),
+				baseUrl: destination,
+			});
+			if (id !== undefined) rows.add(id);
+		}
+		return rows;
 	}
 
 	/** A provider-wide key cannot safely inherit an arbitrary model's destination. */

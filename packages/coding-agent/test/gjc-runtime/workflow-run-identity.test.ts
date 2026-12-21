@@ -312,7 +312,8 @@ describe("gjc state guarded clear", () => {
 			const sync = spyOn(activeState, "syncSkillActiveState").mockResolvedValueOnce(undefined);
 			try {
 				const result = await clear(cwd, activatedAt, digest);
-				expect(result.status, result.stderr).toBe(0);
+				expect(result.status).toBe(1);
+				expect(result.stderr).toContain("failed to retire the active workflow entry");
 				expect(sync).toHaveBeenCalledTimes(1);
 			} finally {
 				sync.mockRestore();

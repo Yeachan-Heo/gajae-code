@@ -41,6 +41,8 @@ import {
 	redactSecret,
 	reloadAndRefreshDiscoveryCatalog,
 	validateModelApi,
+	validateModelInput,
+	validateModelReasoningEfforts,
 } from "../src/setup/provider-onboarding";
 import { formatUnknownBuiltinSlashCommandDiagnostic } from "../src/slash-commands/builtin-registry";
 
@@ -573,6 +575,214 @@ describe("provider onboarding setup core", () => {
 		expect(findProviderPreset("straitly-ai")?.id).toBe("straitly");
 	});
 
+	it("adds BF16 with automatic discovery", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "bf16", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					discovery?: unknown;
+					compat?: Record<string, unknown>;
+					models?: Array<{ id: string }>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.bf16;
+
+		expect(result.providerId).toBe("bf16");
+		expect(result.presetName).toBe("BF16");
+		expect(provider).toMatchObject({
+			baseUrl: "https://api.bf16.ai/v1",
+			api: "openai-completions",
+			apiKeyEnv: "BF16_API_KEY",
+			discovery: { type: "openai-models-list", outputModalities: ["text"] },
+			compat: {
+				supportsStore: false,
+				supportsReasoningEffort: true,
+				reasoningContentField: "reasoning_content",
+			},
+		});
+		expect(result.modelIds).toEqual([]);
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(provider?.models).toBeUndefined();
+		expect(findProviderPreset("bf16-ai")?.id).toBe("bf16");
+	});
+
+	it("discovers BF16 catalog limits, modalities, pricing, reasoning, and streams stateless Chat Completions", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "bf16", modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey("bf16", "test-key");
+		const catalogRows = [
+			{
+				id: "bf16/auto",
+				object: "model",
+				owned_by: "bf16",
+				name: "Smart Router (Balanced verification index & latency)",
+				context_length: 1_048_576,
+				max_output_tokens: 131_072,
+				input_modalities: ["text", "image"],
+				output_modalities: ["text"],
+				supports_reasoning: true,
+			},
+			{
+				id: "deepseek/deepseek-v4.1-flash-uncensored",
+				object: "model",
+				owned_by: "deepseek",
+				name: "DeepSeek V4.1 Flash 1214 (Uncensored)",
+				context_length: 1_048_576,
+				max_output_tokens: 131_072,
+				input_modalities: ["text", "image"],
+				output_modalities: ["text"],
+				supports_reasoning: true,
+				pricing: { prompt: "0.00000024", completion: "0.0000009", input_cache_read: "0.000000045" },
+			},
+			{
+				id: "deepseek/deepseek-v4.1-flash-uncensored-fast",
+				object: "model",
+				owned_by: "deepseek",
+				name: "DeepSeek V4.1 Flash 1214 Fast (Uncensored)",
+				context_length: 1_048_576,
+				max_output_tokens: 131_072,
+				input_modalities: ["text", "image"],
+				output_modalities: ["text"],
+				supports_reasoning: true,
+				pricing: { prompt: "0.00000028", completion: "0.00000112", input_cache_read: "0.000000055" },
+			},
+			{
+				id: "moonshotai/kimi-k3.1-pro-uncensored",
+				object: "model",
+				owned_by: "kimi",
+				name: "Kimi K3.1 Pro (Uncensored)",
+				context_length: 1_048_576,
+				max_output_tokens: 131_072,
+				input_modalities: ["text", "image"],
+				output_modalities: ["text"],
+				supports_reasoning: true,
+				pricing: { prompt: "0.00000195", completion: "0.0000069", input_cache_read: "0.00000028" },
+			},
+			{
+				id: "qwen/qwen4-35b-a3b-uncensored",
+				object: "model",
+				owned_by: "qwen",
+				name: "Qwen4 35B-A3B (Uncensored)",
+				context_length: 1_048_576,
+				max_output_tokens: 131_072,
+				input_modalities: ["text", "image"],
+				output_modalities: ["text"],
+				supports_reasoning: true,
+				pricing: { prompt: "0.000000058", completion: "0.00000034", input_cache_read: "0.00000002" },
+			},
+			{
+				id: "zai-org/glm-5.3-flash-uncensored",
+				object: "model",
+				owned_by: "glm",
+				name: "GLM-5.3 Flash Vision (Uncensored)",
+				context_length: 1_048_576,
+				max_output_tokens: 131_072,
+				input_modalities: ["text", "image"],
+				output_modalities: ["text"],
+				supports_reasoning: true,
+				pricing: { prompt: "0.0000003", completion: "0.00000112", input_cache_read: "0.000000065" },
+			},
+			{
+				id: "zai-org/glm-5.3-uncensored",
+				object: "model",
+				owned_by: "glm",
+				name: "GLM-5.3 Flagship (Uncensored)",
+				context_length: 1_048_576,
+				max_output_tokens: 131_072,
+				input_modalities: ["text"],
+				output_modalities: ["text"],
+				supports_reasoning: true,
+				pricing: { prompt: "0.00000135", completion: "0.0000042", input_cache_read: "0.00000025" },
+			},
+			{
+				id: "bf16/non-text-output-fixture",
+				object: "model",
+				owned_by: "bf16",
+				input_modalities: ["text"],
+				output_modalities: ["image"],
+			},
+		];
+		const requests: Record<string, unknown>[] = [];
+		using _hook = hookFetch(async (input, init) => {
+			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+			if (request.url === "https://api.bf16.ai/v1/models") {
+				return Response.json({ object: "list", data: catalogRows });
+			}
+			if (request.url !== "https://api.bf16.ai/v1/chat/completions") {
+				throw new Error(`Unexpected URL: ${request.url}`);
+			}
+			requests.push((await request.json()) as Record<string, unknown>);
+			return new Response(
+				'data: {"choices":[{"index":0,"delta":{"reasoning_content":"step 1"},"finish_reason":null}]}\n\n' +
+					'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n' +
+					"data: [DONE]\n\n",
+				{ headers: { "Content-Type": "text/event-stream" } },
+			);
+		});
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			await registry.refreshProvider("bf16", "online");
+			expect(registry.find("bf16", "bf16/non-text-output-fixture")).toBeUndefined();
+
+			const expectedPricing: Record<
+				string,
+				{ input: number; output: number; cacheRead: number; cacheWrite: number }
+			> = {
+				"bf16/auto": { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				"deepseek/deepseek-v4.1-flash-uncensored": { input: 0.24, output: 0.9, cacheRead: 0.045, cacheWrite: 0 },
+				"deepseek/deepseek-v4.1-flash-uncensored-fast": {
+					input: 0.28,
+					output: 1.12,
+					cacheRead: 0.055,
+					cacheWrite: 0,
+				},
+				"moonshotai/kimi-k3.1-pro-uncensored": { input: 1.95, output: 6.9, cacheRead: 0.28, cacheWrite: 0 },
+				"qwen/qwen4-35b-a3b-uncensored": { input: 0.058, output: 0.34, cacheRead: 0.02, cacheWrite: 0 },
+				"zai-org/glm-5.3-flash-uncensored": { input: 0.3, output: 1.12, cacheRead: 0.065, cacheWrite: 0 },
+				"zai-org/glm-5.3-uncensored": { input: 1.35, output: 4.2, cacheRead: 0.25, cacheWrite: 0 },
+			};
+			for (const [id, cost] of Object.entries(expectedPricing)) {
+				const model = registry.find("bf16", id);
+				expect(model).toMatchObject({
+					api: "openai-completions",
+					baseUrl: "https://api.bf16.ai/v1",
+					contextWindow: 1_048_576,
+					maxTokens: 131_072,
+					maxTokensSource: "discovered",
+					input: id === "zai-org/glm-5.3-uncensored" ? ["text"] : ["text", "image"],
+					reasoning: true,
+					cost,
+				});
+				expect(getSupportedEfforts(model!)).toContain(Effort.High);
+			}
+
+			const flagship = registry.find("bf16", "zai-org/glm-5.3-uncensored") as Model<"openai-completions">;
+			const response = await streamOpenAICompletions(
+				flagship,
+				{ messages: [{ role: "user", content: "Hello", timestamp: Date.now() }] },
+				{ apiKey: "test-key", reasoning: Effort.High },
+			).result();
+			expect(response.stopReason).toBe("stop");
+			expect(response.content).toMatchObject([
+				{ type: "thinking", thinking: "step 1" },
+				{ type: "text", text: "ok" },
+			]);
+			expect(requests).toHaveLength(1);
+			expect(requests[0]).toMatchObject({ model: "zai-org/glm-5.3-uncensored", reasoning_effort: "high" });
+			expect(requests[0]).not.toHaveProperty("store");
+		} finally {
+			await registry.dispose();
+			auth.close();
+		}
+	});
+
 	it("adds airub with per-model API routing", async () => {
 		const modelsPath = await tempModelsPath();
 		const result = await addApiCompatibleProvider({ preset: "airub", modelsPath });
@@ -728,6 +938,62 @@ describe("provider onboarding setup core", () => {
 		expect(result.modelIds).toEqual(seeded);
 		expect(provider?.models?.map(model => model.id)).toEqual(seeded);
 		expect(findProviderPreset("requesty-ai")?.id).toBe("requesty");
+	});
+
+	it("adds AIGROW with automatic discovery", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "aigrow", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					compat?: unknown;
+					discovery?: unknown;
+					models?: Array<{ id: string }>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.aigrow;
+
+		expect(result.providerId).toBe("aigrow");
+		expect(result.presetName).toBe("AIGROW");
+		expect(provider).toMatchObject({
+			baseUrl: "https://aigrow.gg/v1",
+			api: "openai-completions",
+			apiKeyEnv: "AIGROW_API_KEY",
+			discovery: { type: "openai-models-list", catalogFormat: "aigrow" },
+		});
+		expect(result.modelIds).toEqual([]);
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(provider?.models).toBeUndefined();
+		expect(findProviderPreset("aigrow-gg")?.id).toBe("aigrow");
+	});
+
+	it("keeps discovered AIGROW Claude models on Chat Completions and filters image-only rows", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "aigrow", apiKey: "test-aigrow-key", modelsPath });
+		const authStorage = await AuthStorage.create(getAgentDbPath());
+		using _hook = hookFetch(input => {
+			if (String(input) === "https://aigrow.gg/v1/models") {
+				return Response.json({
+					data: [{ id: "claude-haiku-5.5" }, { id: "anthropic/claude-sonnet-5.5" }, { id: "gpt-image-2.6-flare" }],
+				});
+			}
+			throw new Error(`Unexpected URL: ${String(input)}`);
+		});
+		try {
+			const registry = new ModelRegistry(authStorage, modelsPath);
+			await registry.refreshProvider("aigrow", "online");
+			for (const id of ["claude-haiku-5.5", "anthropic/claude-sonnet-5.5"]) {
+				expect(registry.find("aigrow", id)?.api).toBe("openai-completions");
+			}
+			expect(registry.find("aigrow", "gpt-image-2.6-flare")).toBeUndefined();
+		} finally {
+			authStorage.close();
+		}
 	});
 
 	it("adds Hopscotch with a seeded provider/model list and max_tokens", async () => {
@@ -1238,6 +1504,281 @@ describe("provider onboarding setup core", () => {
 		expect(provider?.models).toBeUndefined();
 	});
 
+	it("adds Morse with a seeded vendor/model list", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "morse", modelsPath });
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<
+				string,
+				{
+					baseUrl?: string;
+					api?: string;
+					apiKeyEnv?: string;
+					discovery?: unknown;
+					compat?: Record<string, unknown>;
+					models?: Array<{
+						id: string;
+						input?: string[];
+						reasoning?: boolean;
+						compat?: { reasoningEffortMap?: Record<string, string> };
+					}>;
+				}
+			>;
+		};
+		const provider = parsed.providers?.morse;
+		const seeded = [
+			"deepseek/deepseek-v4.1-flash",
+			"z-ai/glm-5.3",
+			"deepseek-ai/deepseek-v4.1-flash-uncensored",
+			"z-ai/glm-5.3-uncensored",
+			"google/gemma-4-26b-a4b-uncensored",
+			"moonshotai/kimi-k3.1-pro-uncensored",
+		];
+
+		expect(result.providerId).toBe("morse");
+		expect(result.presetName).toBe("Morse");
+		expect(provider).toMatchObject({
+			baseUrl: "https://inference.trymorse.ai/v1",
+			api: "openai-completions",
+			apiKeyEnv: "MORSE_API_KEY",
+			compat: {
+				supportsStore: false,
+				supportsDeveloperRole: true,
+				supportsReasoningEffort: true,
+				reasoningContentField: "reasoning_content",
+			},
+		});
+		expect(provider?.discovery).toBeUndefined();
+		expect(result.modelIds).toEqual(seeded);
+		expect(provider?.models?.map(model => model.id)).toEqual(seeded);
+		// Image input follows the catalog's `input_modalities` for the seeded ids.
+		expect(provider?.models?.find(model => model.id === "google/gemma-4-26b-a4b-uncensored")?.input).toEqual([
+			"text",
+			"image",
+		]);
+		expect(provider?.models?.find(model => model.id === "z-ai/glm-5.3")?.input).toBeUndefined();
+		expect(provider?.models?.find(model => model.id === "z-ai/glm-5.3")).toMatchObject({
+			reasoning: true,
+			compat: { reasoningEffortMap: { low: "low", high: "high", max: "max" } },
+		});
+		expect(
+			provider?.models?.find(model => model.id === "deepseek/deepseek-v4.1-flash")?.compat?.reasoningEffortMap,
+		).toEqual({ minimal: "none", low: "low", high: "high", max: "max" });
+		expect(findProviderPreset("trymorse")?.id).toBe("morse");
+	});
+
+	it("loads the generated Morse config with catalog reasoning efforts and image input", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "morse", modelsPath });
+		// Rows shaped like https://inference.trymorse.ai/v1/models: `reasoning_efforts`
+		// is a list of strings, and `none` is the reasoning-off value.
+		const catalog = [
+			{
+				id: "deepseek/deepseek-v4.1-flash",
+				object: "model",
+				type: "chat",
+				input_modalities: ["text", "image"],
+				reasoning_efforts: ["none", "low", "high", "max"],
+			},
+			{ id: "z-ai/glm-5.3", object: "model", type: "chat", reasoning_efforts: ["low", "high", "max"] },
+			{
+				id: "google/gemma-4-26b-a4b-uncensored",
+				object: "model",
+				type: "chat",
+				input_modalities: ["text", "image"],
+				reasoning_efforts: ["high"],
+			},
+			{
+				id: "example/discovered-only",
+				object: "model",
+				type: "chat",
+				input_modalities: ["text", "image"],
+				reasoning_efforts: ["none", "low", "high"],
+			},
+		];
+		const previousPresetRegistryDisabled = Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED;
+		Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED = "true";
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey("morse", "test-key");
+		try {
+			using _hook = hookFetch(input => {
+				const url = String(input);
+				if (url !== "https://inference.trymorse.ai/v1/models") throw new Error(`Unexpected URL: ${url}`);
+				return new Response(JSON.stringify({ object: "list", data: catalog }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			});
+			const registry = new ModelRegistry(authStorage, modelsPath);
+			await registry.refresh();
+			const deepseek = registry.find("morse", "deepseek/deepseek-v4.1-flash");
+			const glm = registry.find("morse", "z-ai/glm-5.3");
+			const gemma = registry.find("morse", "google/gemma-4-26b-a4b-uncensored");
+			const discoveredOnly = registry.find("morse", "example/discovered-only");
+			if (!deepseek || !glm || !gemma || !discoveredOnly) throw new Error("Expected Morse models to load");
+
+			// `none` is offered as the lowest level and sent as `none`.
+			expect(getSupportedEfforts(deepseek)).toEqual([Effort.Minimal, Effort.Low, Effort.High, Effort.Max]);
+			expect(deepseek.compat).toMatchObject({
+				supportsReasoningEffort: true,
+				reasoningEffortMap: { minimal: "none", low: "low", high: "high", max: "max" },
+			});
+			expect(getSupportedEfforts(glm)).toEqual([Effort.Low, Effort.High, Effort.Max]);
+			expect(getSupportedEfforts(gemma)).toEqual([Effort.High]);
+			expect(getSupportedEfforts(discoveredOnly)).toEqual([Effort.Minimal, Effort.Low, Effort.High]);
+			expect(clampThinkingLevelForModel(glm, Effort.Medium)).not.toBe(Effort.Medium);
+			expect(gemma.input).toEqual(["text", "image"]);
+			expect(glm.input).toEqual(["text"]);
+		} finally {
+			authStorage.close();
+			if (previousPresetRegistryDisabled === undefined) delete Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED;
+			else Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED = previousPresetRegistryDisabled;
+		}
+	});
+
+	it("keeps seeded Morse image input and fallback reasoning metadata when discovery fails", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "morse", modelsPath });
+		const previousPresetRegistryDisabled = Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED;
+		Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED = "true";
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey("morse", "test-key");
+		try {
+			using _hook = hookFetch(() => new Response("unavailable", { status: 503 }));
+			const registry = new ModelRegistry(authStorage, modelsPath);
+			await registry.refresh();
+			const deepseek = registry.find("morse", "deepseek/deepseek-v4.1-flash");
+			const glm = registry.find("morse", "z-ai/glm-5.3");
+			const glmUncensored = registry.find("morse", "z-ai/glm-5.3-uncensored");
+			const gemma = registry.find("morse", "google/gemma-4-26b-a4b-uncensored");
+			const kimi = registry.find("morse", "moonshotai/kimi-k3.1-pro-uncensored");
+			if (!deepseek || !glm || !glmUncensored || !gemma || !kimi) {
+				throw new Error("Expected seeded Morse models to load");
+			}
+			expect(deepseek.input).toEqual(["text", "image"]);
+			expect(gemma.input).toEqual(["text", "image"]);
+			expect(kimi.input).toEqual(["text", "image"]);
+			// Fallback effort levels match Morse's catalog instead of an unrelated bundled reference.
+			expect(getSupportedEfforts(deepseek)).toEqual([Effort.Minimal, Effort.Low, Effort.High, Effort.Max]);
+			expect(getSupportedEfforts(glm)).toEqual([Effort.Low, Effort.High, Effort.Max]);
+			expect(getSupportedEfforts(glmUncensored)).toEqual([Effort.Low, Effort.High, Effort.Max]);
+			expect(getSupportedEfforts(gemma)).toEqual([Effort.High]);
+			expect(getSupportedEfforts(kimi)).toEqual([Effort.Minimal, Effort.Low, Effort.High, Effort.Max]);
+			expect(clampThinkingLevelForModel(glm, Effort.Medium)).toBe(Effort.Low);
+			expect(deepseek.compat).toMatchObject({
+				reasoningEffortMap: { minimal: "none", low: "low", high: "high", max: "max" },
+			});
+		} finally {
+			authStorage.close();
+			if (previousPresetRegistryDisabled === undefined) delete Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED;
+			else Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED = previousPresetRegistryDisabled;
+		}
+	});
+
+	it("keeps discovered Morse reasoning maps authoritative over seeded fallback metadata", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "morse", modelsPath });
+		const catalog = [
+			{
+				id: "deepseek/deepseek-v4.1-flash",
+				object: "model",
+				type: "chat",
+				reasoning_efforts: ["none", "low", "high"],
+			},
+			{ id: "z-ai/glm-5.3", object: "model", type: "chat", reasoning_efforts: ["low", "high"] },
+		];
+		const previousPresetRegistryDisabled = Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED;
+		Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED = "true";
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey("morse", "test-key");
+		try {
+			using _hook = hookFetch(() =>
+				Response.json({ object: "list", data: catalog }, { headers: { "Content-Type": "application/json" } }),
+			);
+			const registry = new ModelRegistry(authStorage, modelsPath);
+			await registry.refresh();
+			const deepseek = registry.find("morse", "deepseek/deepseek-v4.1-flash");
+			const glm = registry.find("morse", "z-ai/glm-5.3");
+			if (!deepseek || !glm) throw new Error("Expected Morse models to load");
+			expect(getSupportedEfforts(deepseek)).toEqual([Effort.Minimal, Effort.Low, Effort.High]);
+			expect(deepseek.compat).toMatchObject({
+				reasoningEffortMap: { minimal: "none", low: "low", high: "high" },
+			});
+			expect(getSupportedEfforts(glm)).toEqual([Effort.Low, Effort.High]);
+			expect(glm.compat).toMatchObject({ reasoningEffortMap: { low: "low", high: "high" } });
+		} finally {
+			authStorage.close();
+			if (previousPresetRegistryDisabled === undefined) delete Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED;
+			else Bun.env.GJC_MODEL_PRESET_REGISTRY_DISABLED = previousPresetRegistryDisabled;
+		}
+	});
+
+	it("preserves the developer role on the Morse wire path", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "morse", modelsPath });
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey("morse", "test-key");
+		const ids = ["z-ai/glm-5.3", "example/discovered-only"];
+		const requests: Record<string, unknown>[] = [];
+		try {
+			using _hook = hookFetch(async (input, init) => {
+				const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+				if (request.url === "https://inference.trymorse.ai/v1/models") {
+					return Response.json({
+						object: "list",
+						data: [
+							{ id: ids[0], type: "chat", reasoning_efforts: ["low", "high", "max"] },
+							{
+								id: ids[1],
+								type: "chat",
+								input_modalities: ["text"],
+								reasoning_efforts: ["low", "high"],
+							},
+						],
+					});
+				}
+				if (request.url !== "https://inference.trymorse.ai/v1/chat/completions") {
+					throw new Error(`Unexpected URL: ${request.url}`);
+				}
+				requests.push((await request.json()) as Record<string, unknown>);
+				return new Response(
+					'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+					{ headers: { "Content-Type": "text/event-stream" } },
+				);
+			});
+			const registry = new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
+			try {
+				await registry.refreshProvider("morse", "online");
+				for (const id of ids) {
+					const model = registry.find("morse", id);
+					if (model?.api !== "openai-completions") throw new Error(`Missing chat model ${id}`);
+					const response = await streamOpenAICompletions(
+						model as Model<"openai-completions">,
+						{
+							messages: [
+								{ role: "developer", content: "Stable policy", timestamp: Date.now() },
+								{ role: "user", content: "Hello", timestamp: Date.now() },
+							],
+						},
+						{ apiKey: "test-key", reasoning: Effort.High },
+					).result();
+					expect(response.stopReason).toBe("stop");
+				}
+				expect(requests).toHaveLength(ids.length);
+				for (const request of requests) {
+					expect((request.messages as Array<{ role: string }>).map(message => message.role)).toEqual([
+						"developer",
+						"user",
+					]);
+				}
+			} finally {
+				await registry.dispose();
+			}
+		} finally {
+			authStorage.close();
+		}
+	});
+
 	it("adds Impact Relay with automatic discovery and Claude ids pinned to Chat Completions", async () => {
 		const modelsPath = await tempModelsPath();
 		const result = await addApiCompatibleProvider({ preset: "impact-relay", modelsPath });
@@ -1457,6 +1998,27 @@ describe("provider onboarding setup core", () => {
 		expect(() =>
 			validateModelApi({ "unknown-model": "openai-responses" }, ["qwen3.8-max-preview", "glm-5.2"], "test-preset"),
 		).toThrow("Provider preset 'test-preset' declares modelApi for unknown model 'unknown-model'.");
+	});
+
+	it("rejects modelInput outside the preset models or without text input", () => {
+		expect(() => validateModelInput({ "unknown-model": ["text", "image"] }, ["glm-5.2"], "test-preset")).toThrow(
+			"Provider preset 'test-preset' declares modelInput for unknown model 'unknown-model'.",
+		);
+		expect(() => validateModelInput({ "glm-5.2": ["image"] }, ["glm-5.2"], "test-preset")).toThrow(
+			"Provider preset 'test-preset' declares invalid modelInput value 'image' for model 'glm-5.2'.",
+		);
+	});
+
+	it("rejects modelReasoningEfforts outside the preset models or with an invalid effort map", () => {
+		expect(() =>
+			validateModelReasoningEfforts({ "unknown-model": { high: "high" } }, ["glm-5.2"], "test-preset"),
+		).toThrow("Provider preset 'test-preset' declares modelReasoningEfforts for unknown model 'unknown-model'.");
+		expect(() => validateModelReasoningEfforts({ "glm-5.2": { bogus: "high" } }, ["glm-5.2"], "test-preset")).toThrow(
+			"Provider preset 'test-preset' declares invalid modelReasoningEfforts value '[object Object]' for model 'glm-5.2'.",
+		);
+		expect(() => validateModelReasoningEfforts({ "glm-5.2": {} }, ["glm-5.2"], "test-preset")).toThrow(
+			"Provider preset 'test-preset' declares invalid modelReasoningEfforts value '[object Object]' for model 'glm-5.2'.",
+		);
 	});
 
 	it("rejects modelApi with an invalid API value", () => {

@@ -65,7 +65,13 @@ import {
 	invalidateSessionTitleGeneration,
 	isSessionTitleGenerationCurrent,
 } from "../utils/session-title-generation";
-import { buildConversationTitleInput, generateSessionTitle, titleInputObfuscator } from "../utils/title-generator";
+import {
+	buildConversationTitleInputWithFallback,
+	generateSessionTitle,
+	titleInputObfuscator,
+	titlePersistedHistoryAllowed,
+	titleSummaryFallbackAllowed,
+} from "../utils/title-generator";
 import { handleAsideAcp } from "./helpers/aside";
 import { buildAutoroutingStatusReport } from "./helpers/autorouting-status";
 import { buildContextReportText } from "./helpers/context-report";
@@ -168,7 +174,15 @@ async function regenerateSessionTitle(runtime: SlashCommandRuntime): Promise<Sla
 		const generation = beginSessionTitleGeneration(runtime.sessionManager);
 		const activeCwd = runtime.sessionManager.getCwd();
 		const obfuscateText = await titleInputObfuscator(runtime.settings, activeCwd);
-		const input = buildConversationTitleInput(runtime.session.messages, obfuscateText);
+		const input = buildConversationTitleInputWithFallback(
+			runtime.session.messages,
+			runtime.sessionManager,
+			obfuscateText,
+			{
+				allowPersistedUserText: titlePersistedHistoryAllowed(runtime.settings),
+				allowSummaryFallback: titleSummaryFallbackAllowed(runtime.settings, runtime.sessionManager),
+			},
+		);
 		if (!input) {
 			return usage("Nothing to summarize yet — pass a title: /rename <title>", runtime);
 		}
@@ -182,11 +196,7 @@ async function regenerateSessionTitle(runtime: SlashCommandRuntime): Promise<Sla
 			provider => runtime.session.agent.metadataForProvider(provider),
 			activeCwd,
 		);
-		if (
-			!isSessionTitleGenerationCurrent(runtime.sessionManager, generation) ||
-			buildConversationTitleInput(runtime.session.messages, obfuscateText) !== input
-		)
-			return commandConsumed();
+		if (!isSessionTitleGenerationCurrent(runtime.sessionManager, generation)) return commandConsumed();
 		if (!generated) {
 			return usage("Could not generate a session title — pass one: /rename <title>", runtime);
 		}
@@ -301,7 +311,7 @@ function providerSetupUsage(): string {
 	return [
 		"Provider onboarding",
 		"Presets: /provider add --preset <id> [--force]",
-		"Preset IDs and aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, requesty, llmtr, worldrouter, teamorouter, atlara, airub, straitly, impact-relay, hopscotch, and kunavo.",
+		"Preset IDs and aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, requesty, llmtr, worldrouter, teamorouter, atlara, aigrow, airub, straitly, impact-relay, hopscotch, morse, kunavo, and bf16.",
 		`API providers: ${MODEL_ONBOARDING_API_PROVIDER_COMMAND} [--force]`,
 		`Available presets:\n${formatProviderPresetList()}`,
 		"Credential status: /provider status",
