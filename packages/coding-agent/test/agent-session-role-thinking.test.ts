@@ -12,6 +12,7 @@ import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import type { ModelSelectorValue } from "@gajae-code/coding-agent/config/model-selector-value";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
+import type { AgentStorage } from "@gajae-code/coding-agent/session/agent-storage";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
@@ -283,6 +284,85 @@ describe("AgentSession role model thinking behavior", () => {
 		expect(backToSlow).toMatchObject({ role: "slow", model: { id: slowModel.id }, thinkingLevel: "off" });
 		expect(session.getConfiguredModelChain("default")).toEqual(slowChain);
 		expect(readDurableModelProfileOwnership(sessionSettings).version).toBe(owner.version + (durableProfile ? 1 : 0));
+	});
+
+	it("keeps a bare multi-provider role selector instead of re-pinning another provider", async () => {
+		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const kimiCodeModel = getBundledModel("kimi-code", "kimi-k2.5")!;
+		const openRouterModel = getBundledModel("openrouter", "moonshotai/kimi-k2.5")!;
+		await createSession({
+			initialModelId: defaultModel.id,
+			initialThinkingLevel: Effort.High,
+			modelRoles: {
+				default: `${defaultModel.provider}/${defaultModel.id}`,
+				slow: `${kimiCodeModel.provider}/${kimiCodeModel.id}`,
+			},
+		});
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([defaultModel, kimiCodeModel, openRouterModel]);
+		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		vi.spyOn(sessionSettings, "getStorage").mockReturnValue({
+			getModelUsageOrder: () => ["openrouter/moonshotai/kimi-k2.5"],
+		} as unknown as AgentStorage);
+		sessionSettings.override("modelRoles", { default: defaultModel.id, slow: "k2.5" });
+
+		const result = await session.cycleRoleModels(["default", "slow"]);
+
+		expect(result?.role).toBe("slow");
+		expect(result?.model.provider).toBe("openrouter");
+		// The usage-order preference selected OpenRouter, so publication must not pin
+		// the role to the no-preference provider the durable selector names.
+		expect(sessionSettings.get("modelRoles")?.slow).toBe("k2.5");
+	});
+
+	it("does not turn a comma-bearing discovered id into a different fallback chain", async () => {
+		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const slowModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
+		const discovered = createMockModel({
+			id: "foo,openai/gpt-image-1",
+			provider: "custom",
+		});
+		await createSession({
+			initialModelId: defaultModel.id,
+			initialThinkingLevel: Effort.High,
+			modelRoles: {
+				default: `${defaultModel.provider}/${defaultModel.id}`,
+				slow: `${slowModel.provider}/${slowModel.id}:off`,
+				extra: "foo",
+			},
+		});
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([defaultModel, slowModel, discovered]);
+		sessionSettings.override("modelRoles", {
+			default: defaultModel.id,
+			slow: `${slowModel.id}:off`,
+			extra: "foo",
+		});
+
+		const result = await session.cycleRoleModels(["default", "slow"]);
+
+		expect(result?.role).toBe("slow");
+		expect(sessionSettings.get("modelRoles")?.extra).toBe("foo");
+	});
+
+	it("preserves a coalescing canonical role selector instead of pinning the cycle variant", async () => {
+		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const opusModel = getAnthropicModelOrThrow("claude-opus-4-5");
+		const kiroOpusModel = getBundledModel("kiro", "claude-opus-4-5")!;
+		await createSession({
+			initialModelId: defaultModel.id,
+			initialThinkingLevel: Effort.High,
+			modelRoles: {
+				default: `${defaultModel.provider}/${defaultModel.id}`,
+				slow: "claude-opus-4-5",
+			},
+		});
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([defaultModel, opusModel, kiroOpusModel]);
+		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		sessionSettings.override("modelRoles", { default: defaultModel.id, slow: "claude-opus-4-5" });
+
+		const result = await session.cycleRoleModels(["default", "slow"]);
+
+		expect(result?.role).toBe("slow");
+		expect(sessionSettings.get("modelRoles")?.slow).toBe("claude-opus-4-5");
 	});
 
 	it("rejects a role cycle when a newer durable profile wins during credential lookup", async () => {

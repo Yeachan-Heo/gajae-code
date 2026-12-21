@@ -28446,31 +28446,53 @@ export class AgentSession {
 	}
 
 	/**
-	 * Canonicalize one runtime role selector list to provider-qualified form.
-	 * Selectors that already name a provider stay verbatim, and members that do
-	 * not resolve against the current catalog stay verbatim so a later credential
-	 * change can still resolve them.
+	 * Align one runtime role selector list with the configured durable role value
+	 * when both resolve to the same model chain.
+	 *
+	 * Role cycling republishes session-scope role overrides. When the durable role
+	 * map stores the same selection as a provider-qualified selector or as a
+	 * canonical (provider-coalescing) selector, publishing the runtime spelling
+	 * would leave an equivalent entry shadowing the configured one. Only a
+	 * semantically identical chain is rewritten, and it is rewritten to the
+	 * configured value verbatim, so no provider pin is invented from the currently
+	 * selected variant, no synthesized comma-bearing id can become another
+	 * fallback chain, and members that do not resolve against the current catalog
+	 * stay verbatim for a later credential change. Resolution applies the same
+	 * usage-order preference as role-cycle candidate selection.
 	 */
-	#canonicalizeRuntimeRoleSelectors(value: ModelSelectorValue): ModelSelectorValue {
+	#canonicalizeRuntimeRoleSelectors(role: string, value: ModelSelectorValue): ModelSelectorValue {
+		const durable = this.settings.getGlobal("modelRoles")?.[role];
+		if (durable === undefined) return value;
 		const availableModels = this.#modelRegistry
 			.getAvailable(this.credentialSessionId)
 			.filter(model => !isImageOnlyModel(model));
-		const concrete = normalizeModelSelectorValue(value).map(selector => {
-			if (selector.includes("/")) return selector;
-			const resolved = resolveModelRoleValue(selector, availableModels, {
+		const matchPreferences = { usageOrder: this.settings.getStorage()?.getModelUsageOrder() };
+		const resolveMember = (selector: string) =>
+			resolveModelRoleValue(selector, availableModels, {
 				settings: this.settings,
+				matchPreferences,
 				modelRegistry: this.#modelRegistry,
 				sessionId: this.sessionId,
 				credentialSessionId: this.credentialSessionId,
 				aliasIntent: "preset-equivalent",
 			});
-			if (!resolved.model) return selector;
-			const concreteSelector = `${resolved.model.provider}/${resolved.model.id}`;
-			return resolved.explicitThinkingLevel && resolved.thinkingLevel
-				? formatModelSelectorValue(concreteSelector, resolved.thinkingLevel)
-				: concreteSelector;
-		});
-		return concrete.length === 1 && typeof value === "string" ? concrete[0]! : concrete;
+		const runtimeMembers = normalizeModelSelectorValue(value);
+		const durableMembers = normalizeModelSelectorValue(durable);
+		if (runtimeMembers.length !== durableMembers.length) return value;
+		for (let index = 0; index < runtimeMembers.length; index++) {
+			const runtime = resolveMember(runtimeMembers[index]!);
+			const configured = resolveMember(durableMembers[index]!);
+			if (!runtime.model || !configured.model) return value;
+			if (
+				runtime.model.provider !== configured.model.provider ||
+				runtime.model.id !== configured.model.id ||
+				runtime.explicitThinkingLevel !== configured.explicitThinkingLevel ||
+				(runtime.explicitThinkingLevel && runtime.thinkingLevel !== configured.thinkingLevel)
+			) {
+				return value;
+			}
+		}
+		return durable;
 	}
 
 	#publishDefaultModelSelection(
@@ -28496,7 +28518,7 @@ export class AgentSession {
 						? (this.settings.getGlobal("modelRoles")?.default ??
 							formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel))
 						: canonicalizeRoleOverrides
-							? this.#canonicalizeRuntimeRoleSelectors(value)
+							? this.#canonicalizeRuntimeRoleSelectors(role, value)
 							: value;
 			}
 			this.settings.override("modelRoles", published);
