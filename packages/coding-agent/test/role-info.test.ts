@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { getRoleInfo } from "@gajae-code/coding-agent/config/model-registry";
+import { getKnownRoleIds, getRoleInfo, MODEL_ROLE_IDS } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 
 describe("getRoleInfo", () => {
@@ -52,5 +52,23 @@ describe("getRoleInfo", () => {
 			name: "My Default",
 			color: "accent",
 		});
+	});
+});
+
+describe("getKnownRoleIds", () => {
+	test("tolerates settings that omit role collections", () => {
+		const settings = { get: () => undefined } as unknown as Settings;
+
+		expect(getKnownRoleIds(settings)).toEqual([...MODEL_ROLE_IDS]);
+	});
+
+	test("appends custom roles from cycle order, assignments, and tags without duplicates", () => {
+		const settings = Settings.isolated({
+			cycleOrder: ["reviewer", "default"] as never,
+			modelRoles: { reviewer: "anthropic/claude", planner: "anthropic/claude" } as never,
+			modelTags: { reviewer: { name: "Reviewer" }, triage: { name: "Triage" } },
+		});
+
+		expect(getKnownRoleIds(settings)).toEqual([...MODEL_ROLE_IDS, "reviewer", "planner", "triage"]);
 	});
 });
