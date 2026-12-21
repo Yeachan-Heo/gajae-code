@@ -182,9 +182,13 @@ export function buildDurableModelProfileRoleWritePatch(
 	current: Readonly<Record<string, unknown>>,
 	roles: Iterable<readonly [ModelProfileRoleWriteSettingsPath, string]>,
 ): SettingsAtomicPatch | undefined {
-	const generations = readDurableModelProfileRoleWritesFromRaw(current);
+	const rawRoleWrites = rawValueAtPath(current, MODEL_PROFILE_ROLE_WRITES_SETTING_PATH);
+	const generations = readDurableModelProfileRoleWrites(rawRoleWrites);
+	const materializationReceipt = readDurableModelProfileMaterializationReceipt(rawRoleWrites);
 	let changed = false;
+	let defaultRoleWritten = false;
 	for (const [settingsPath, role] of roles) {
+		if (settingsPath === "modelRoles" && role === "default") defaultRoleWritten = true;
 		const key = modelProfileRoleWriteKey(settingsPath, role);
 		const next = (generations[key] ?? 0) + 1;
 		if (!Number.isSafeInteger(next)) throw new RangeError("Model-profile role-write generation is exhausted.");
@@ -209,6 +213,9 @@ export function buildDurableModelProfileRoleWritePatch(
 		for (const key of Object.keys(generations)) {
 			if (!activeKeys.has(key) && !touchedKeys.has(key)) delete generations[key];
 		}
+	}
+	if (!defaultRoleWritten && materializationReceipt !== undefined) {
+		generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY] = materializationReceipt;
 	}
 	return {
 		path: MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
@@ -375,7 +382,11 @@ export function buildDurableModelProfileRoleWriteRestorePatch(
 	changedGenerations: ReadonlyMap<string, number | undefined>,
 	previousRecordExisted: boolean,
 ): SettingsAtomicPatch {
-	const currentGenerations = readDurableModelProfileRoleWritesFromRaw(current);
+	const rawRoleWrites = rawValueAtPath(current, MODEL_PROFILE_ROLE_WRITES_SETTING_PATH);
+	const currentGenerations = readDurableModelProfileRoleWrites(rawRoleWrites);
+	const materializationReceipt = readDurableModelProfileMaterializationReceipt(rawRoleWrites);
+	const defaultRoleKey = modelProfileRoleWriteKey("modelRoles", "default");
+	const defaultRoleRestored = changedGenerations.has(defaultRoleKey);
 	for (const key of changedGenerations.keys()) {
 		if (currentGenerations[key] !== selectedGenerations[key]) {
 			throw new Error("A newer owner or default selection prevented durable recovery");
@@ -385,6 +396,9 @@ export function buildDurableModelProfileRoleWriteRestorePatch(
 	for (const [key, previousGeneration] of changedGenerations) {
 		if (previousGeneration === undefined) delete restoredGenerations[key];
 		else restoredGenerations[key] = previousGeneration;
+	}
+	if (!defaultRoleRestored && materializationReceipt !== undefined) {
+		restoredGenerations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY] = materializationReceipt;
 	}
 	if (!previousRecordExisted && Object.keys(restoredGenerations).length === 0) {
 		return { path: MODEL_PROFILE_ROLE_WRITES_SETTING_PATH, op: "unset" };

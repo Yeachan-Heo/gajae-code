@@ -3,7 +3,10 @@ import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { Effort, getBundledModel, type Model } from "@gajae-code/ai";
 import { materializeActiveModelProfileAssignments } from "@gajae-code/coding-agent/config/model-profile-activation";
-import { MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY } from "@gajae-code/coding-agent/config/model-profile-ownership";
+import {
+	MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS,
+	MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY,
+} from "@gajae-code/coding-agent/config/model-profile-ownership";
 import type { ModelProfileDefinition } from "@gajae-code/coding-agent/config/model-profiles";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
@@ -127,6 +130,26 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		const serialized = JSON.stringify(settings.getGlobal("modelProfile.roleWrites"));
 		expect(serialized).not.toContain(sessionId);
 		for (const selector of forbiddenSelectors) expect(serialized).not.toContain(selector);
+	}
+
+	async function preparePersistedInterruptedMaterialization(input: {
+		settings: Settings;
+		model: Model;
+		nextDefault: Model;
+	}): Promise<string> {
+		const targetFile = await createPersistedTarget(input.model, Settings.isolated({ "compaction.enabled": false }));
+		targetSession!.setConfiguredModelChain("default", [`${input.model.provider}/${input.model.id}`], "modelRoles");
+		await targetSession!.sessionManager.ensureOnDisk();
+		await targetSession!.sessionManager.flush();
+		await commitInterruptedMaterialization({
+			sessionId: targetSession!.sessionManager.getSessionId(),
+			previousChain: targetSession!.getConfiguredModelChainState("default")!,
+			settings: input.settings,
+			model: input.model,
+			thinkingLevel: targetSession!.thinkingLevel,
+			nextDefault: input.nextDefault,
+		});
+		return targetFile;
 	}
 
 	async function createSdkColdSession(sessionFile: string, settings: Settings): Promise<AgentSession> {
@@ -781,7 +804,7 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		expect(session.getConfiguredModelChain?.("default")).toEqual([`${sonnet.provider}/${sonnet.id}`]);
 	});
 
-	it("removes stale materialization evidence when a later role write rewrites the ledger", async () => {
+	it("preserves materialization evidence when a later unrelated role write rewrites the ledger", async () => {
 		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
 		const haiku = getBundledModel("anthropic", "claude-haiku-4-5")!;
@@ -799,11 +822,14 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 			thinkingLevel: targetSession!.thinkingLevel,
 			nextDefault: opus,
 		});
+		const beforeGenerations = readRoleWriteGenerations(settings);
+		const receiptBefore = beforeGenerations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY];
+		const criticGenerationBefore = Number(beforeGenerations["modelRoles:critic"] ?? 0);
 
 		await settings.setGlobalModelRoleAndFlush("critic", `${haiku.provider}/${haiku.id}`);
 		const generations = readRoleWriteGenerations(settings);
-		expect(generations).not.toHaveProperty(MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY);
-		expect(generations["modelRoles:critic"]).toBe(1);
+		expect(generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY]).toBe(receiptBefore);
+		expect(generations["modelRoles:critic"]).toBe(criticGenerationBefore + 1);
 
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
@@ -813,8 +839,31 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		});
 
 		expect(await session.switchSession(targetFile)).toBe(true);
-		expect(session.model?.id).toBe(sonnet.id);
-		expect(session.getConfiguredModelChain?.("default")).toEqual([`${sonnet.provider}/${sonnet.id}`]);
+		expect(session.model?.id).toBe(opus.id);
+		expect(session.getConfiguredModelChain?.("default")).toEqual([`${opus.provider}/${opus.id}`]);
+	});
+
+	it("keeps the role-write ledger limit while preserving materialization evidence", async () => {
+		const generations = Object.fromEntries(
+			Array.from({ length: MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS }, (_, index) => [
+				`modelRoles:role-${index}`,
+				1,
+			]),
+		);
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			modelRoles: { default: "provider/default", "role-0": "provider/initial" },
+			"modelProfile.roleWrites": {
+				schemaVersion: 1,
+				generations: { ...generations, [MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY]: 42 },
+			},
+		});
+
+		settings.setGlobalModelRole("critic", "provider/critic");
+		const afterWrite = readRoleWriteGenerations(settings);
+		expect(afterWrite[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY]).toBe(42);
+		expect(afterWrite["modelRoles:critic"]).toBe(1);
+		expect(Object.keys(afterWrite).length).toBeLessThanOrEqual(MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS);
 	});
 
 	it("preserves a modelRoles chain on a normal keep save without materialization evidence", async () => {
@@ -892,7 +941,7 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		expect(session.getConfiguredModelChain?.("default")).toEqual([`${sonnet.provider}/${sonnet.id}`]);
 	});
 
-	it("excludes materialization evidence after the settings change later", async () => {
+	it("excludes materialization evidence after the default role changes later", async () => {
 		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
 		const haiku = getBundledModel("anthropic", "claude-haiku-4-5")!;
@@ -912,6 +961,43 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		});
 
 		settings.setModelRole("default", `${haiku.provider}/${haiku.id}`);
+		expect(readRoleWriteGenerations(settings)).not.toHaveProperty(MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY);
+
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings,
+			modelRegistry,
+		});
+
+		expect(await session.switchSession(targetFile)).toBe(true);
+		expect(session.model?.id).toBe(sonnet.id);
+		expect(session.getConfiguredModelChain?.("default")).toEqual([`${sonnet.provider}/${sonnet.id}`]);
+	});
+
+	it("invalidates materialization evidence when the default role is reselected with the same selector", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const settings = Settings.isolated({ "compaction.enabled": false });
+
+		const targetFile = await createPersistedTarget(sonnet, settings);
+		targetSession!.setConfiguredModelChain("default", [`${sonnet.provider}/${sonnet.id}`], "modelRoles");
+		await targetSession!.sessionManager.ensureOnDisk();
+		await targetSession!.sessionManager.flush();
+		await commitInterruptedMaterialization({
+			sessionId: targetSession!.sessionManager.getSessionId(),
+			previousChain: targetSession!.getConfiguredModelChainState("default")!,
+			settings,
+			model: sonnet,
+			thinkingLevel: targetSession!.thinkingLevel,
+			nextDefault: opus,
+		});
+
+		const defaultGenerationBefore = Number(readRoleWriteGenerations(settings)["modelRoles:default"] ?? 0);
+		await settings.setGlobalModelRoleAndFlush("default", `${opus.provider}/${opus.id}`);
+		const generations = readRoleWriteGenerations(settings);
+		expect(generations).not.toHaveProperty(MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY);
+		expect(generations["modelRoles:default"]).toBe(defaultGenerationBefore + 1);
 
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
@@ -958,6 +1044,128 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		expect(await session.switchSession(targetFile)).toBe(true);
 		expect(session.model?.id).toBe(haiku.id);
 		expect(session.getConfiguredModelChain?.("default")).toEqual([`${haiku.provider}/${haiku.id}`]);
+	});
+
+	it("commits materialization evidence to config.yml and preserves it across reload for an unrelated role write", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const haiku = getBundledModel("anthropic", "claude-haiku-4-5")!;
+		const configPath = path.join(tempDir.path(), "config.yml");
+		await Bun.write(
+			configPath,
+			JSON.stringify({
+				compaction: { enabled: false },
+				modelRoles: { default: `${sonnet.provider}/${sonnet.id}` },
+			}),
+		);
+		let persistedSettings: Settings | undefined;
+		let reloadedSettings: Settings | undefined;
+		let resumedSession: AgentSession | undefined;
+		try {
+			persistedSettings = await Settings.loadForScope({ cwd: tempDir.path(), agentDir: tempDir.path() });
+			const targetFile = await preparePersistedInterruptedMaterialization({
+				settings: persistedSettings,
+				model: sonnet,
+				nextDefault: opus,
+			});
+			const committed = Bun.YAML.parse(await Bun.file(configPath).text()) as {
+				modelProfile?: { roleWrites?: { generations?: Record<string, unknown> } };
+			};
+			const receipt = committed.modelProfile?.roleWrites?.generations?.[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY];
+			expect(receipt).toEqual(expect.any(Number));
+
+			await persistedSettings.setGlobalModelRoleAndFlush("critic", `${haiku.provider}/${haiku.id}`);
+			const afterRoleWrite = Bun.YAML.parse(await Bun.file(configPath).text()) as {
+				modelProfile?: { roleWrites?: { generations?: Record<string, unknown> } };
+			};
+			expect(afterRoleWrite.modelProfile?.roleWrites?.generations?.[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY]).toBe(
+				receipt,
+			);
+
+			reloadedSettings = await Settings.loadForScope({ cwd: tempDir.path(), agentDir: tempDir.path() });
+			expect(readRoleWriteGenerations(reloadedSettings)[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY]).toBe(receipt);
+			resumedSession = new AgentSession({
+				agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+				sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+				settings: reloadedSettings,
+				modelRegistry,
+			});
+			expect(await resumedSession.switchSession(targetFile)).toBe(true);
+			expect(resumedSession.model?.id).toBe(opus.id);
+			expect(resumedSession.getConfiguredModelChain?.("default")).toEqual([`${opus.provider}/${opus.id}`]);
+		} finally {
+			try {
+				await resumedSession?.dispose();
+			} finally {
+				try {
+					await reloadedSettings?.close();
+				} finally {
+					await persistedSettings?.close();
+				}
+			}
+		}
+	});
+
+	it("invalidates materialization evidence in config.yml across reload when default is reselected", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const configPath = path.join(tempDir.path(), "config.yml");
+		await Bun.write(
+			configPath,
+			JSON.stringify({
+				compaction: { enabled: false },
+				modelRoles: { default: `${sonnet.provider}/${sonnet.id}` },
+			}),
+		);
+		let persistedSettings: Settings | undefined;
+		let reloadedSettings: Settings | undefined;
+		let resumedSession: AgentSession | undefined;
+		try {
+			persistedSettings = await Settings.loadForScope({ cwd: tempDir.path(), agentDir: tempDir.path() });
+			const targetFile = await preparePersistedInterruptedMaterialization({
+				settings: persistedSettings,
+				model: sonnet,
+				nextDefault: opus,
+			});
+			const committed = Bun.YAML.parse(await Bun.file(configPath).text()) as {
+				modelProfile?: { roleWrites?: { generations?: Record<string, unknown> } };
+			};
+			expect(committed.modelProfile?.roleWrites?.generations).toHaveProperty(
+				MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY,
+			);
+
+			await persistedSettings.setGlobalModelRoleAndFlush("default", `${opus.provider}/${opus.id}`);
+			const afterReselection = Bun.YAML.parse(await Bun.file(configPath).text()) as {
+				modelProfile?: { roleWrites?: { generations?: Record<string, unknown> } };
+			};
+			expect(afterReselection.modelProfile?.roleWrites?.generations).not.toHaveProperty(
+				MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY,
+			);
+
+			reloadedSettings = await Settings.loadForScope({ cwd: tempDir.path(), agentDir: tempDir.path() });
+			expect(readRoleWriteGenerations(reloadedSettings)).not.toHaveProperty(
+				MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY,
+			);
+			resumedSession = new AgentSession({
+				agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+				sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+				settings: reloadedSettings,
+				modelRegistry,
+			});
+			expect(await resumedSession.switchSession(targetFile)).toBe(true);
+			expect(resumedSession.model?.id).toBe(sonnet.id);
+			expect(resumedSession.getConfiguredModelChain?.("default")).toEqual([`${sonnet.provider}/${sonnet.id}`]);
+		} finally {
+			try {
+				await resumedSession?.dispose();
+			} finally {
+				try {
+					await reloadedSettings?.close();
+				} finally {
+					await persistedSettings?.close();
+				}
+			}
+		}
 	});
 
 	it("applies the same interrupted-materialization determination on SDK cold open", async () => {
