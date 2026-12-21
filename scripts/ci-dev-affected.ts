@@ -2753,7 +2753,22 @@ async function validateShardReceipts(): Promise<void> {
 		.filter(task => task.capabilities?.nativeProducer !== true && task.phase !== "python")
 		.map(task => ({ key: task.key, identity: canonicalTaskIdentity(task) }))
 		.sort((left, right) => left.key.localeCompare(right.key));
-	const receiptDir = path.resolve(repoRoot, Bun.env.CI_DEV_SHARD_RECEIPTS?.trim() || ".ci-dev-shard-receipts");
+	const receiptDir = path.resolve(repoRoot, Bun.env.CI_DEV_SHARD_RECEIPTS?.trim() || AFFECTED_SHARD_DIR);
+	let receiptDirStat: import("node:fs").Stats;
+	try {
+		receiptDirStat = await fs.stat(receiptDir);
+	} catch (error) {
+		if (!isMissingError(error)) throw error;
+		// An empty canonical plan legitimately produces no shard jobs, so the
+		// receipts artifact is never uploaded or downloaded. Validate that as an
+		// empty set instead of failing to open a directory that cannot exist.
+		if (expected.length === 0) {
+			console.log("no shard receipts to validate (no affected shards planned)");
+			return;
+		}
+		throw new Error(`affected-plan-invalid: shard receipt directory is missing but ${expected.length} affected shard(s) were planned: ${path.relative(repoRoot, receiptDir) || receiptDir}`);
+	}
+	if (!receiptDirStat.isDirectory()) throw new Error(`affected-plan-invalid: shard receipt path is not a directory: ${path.relative(repoRoot, receiptDir) || receiptDir}`);
 	const actual: Array<{ key: string; identity: string }> = [];
 	for await (const entry of new Bun.Glob("*.json").scan({ cwd: receiptDir })) {
 		const value = await Bun.file(path.join(receiptDir, entry)).json();
