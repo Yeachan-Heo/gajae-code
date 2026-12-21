@@ -29,12 +29,13 @@ const malformed = {
 const structured = {
 	tool_calls: [{ index: 0, id: "call_real", type: "function", function: { name: "probe", arguments: "{}" } }],
 };
-const streamFn: StreamFn = (_model, context, options) =>
-	streamOpenAICompletions(model, context, { ...options, apiKey: "test" });
+const streamFn: StreamFn = (activeModel, context, options) =>
+	streamOpenAICompletions(activeModel as Model<"openai-completions">, context, { ...options, apiKey: "test" });
 
 async function run(
 	deltas: Record<string, unknown>[][],
 	config: Pick<AgentLoopConfig, "toolChoice" | "getToolChoice"> = {},
+	provider = model.provider,
 ) {
 	const requests: Array<{ messages: { role: string }[]; tool_choice?: unknown }> = [];
 	let executions = 0;
@@ -79,7 +80,7 @@ async function run(
 	const stream = agentLoop(
 		[createUserMessage("look up the value")],
 		context,
-		{ model, convertToLlm: identityConverter, ...config },
+		{ model: { ...model, provider }, convertToLlm: identityConverter, ...config },
 		undefined,
 		streamFn,
 	);
@@ -122,11 +123,44 @@ describe("Venice DeepSeek malformed DSML recovery", () => {
 		expect(result.messages.at(-1)).toMatchObject({
 			role: "assistant",
 			stopReason: "error",
-			errorCode: "venice_deepseek_malformed_tool_call",
+			errorCode: "deepseek_malformed_tool_call",
 		});
 	});
 	it("does not resend a response that carries a genuine structured call", async () => {
 		const result = await run([[malformed, structured], [{ content: "done" }]]);
+		expect(result.requests).toHaveLength(2);
+		expect(result.executions).toBe(1);
+	});
+});
+
+describe("non-Venice DeepSeek malformed DSML recovery", () => {
+	it("retries once after the rejected attempt already streamed", async () => {
+		const result = await run([[malformed], [structured], [{ content: "done" }]], {}, "opencodex");
+		expect(result.requests).toHaveLength(3);
+		expect(result.requests[1].messages).toEqual(result.requests[0].messages);
+		expect(result.requests[1].tool_choice).toBe("required");
+		expect(result.requests[2].tool_choice).not.toBe("required");
+		expect(result.executions).toBe(1);
+		expect(result.published).toEqual(["done"]);
+		expect(result.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+	});
+	it("stops after a second malformed response", async () => {
+		const result = await run([[malformed], [malformed]], {}, "opencodex");
+		expect(result.requests).toHaveLength(2);
+		expect(result.executions).toBe(0);
+		expect(result.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "error",
+			errorCode: "deepseek_malformed_tool_call",
+		});
+	});
+	it("does not retry when the static tool choice is none", async () => {
+		const result = await run([[malformed], [structured], [{ content: "done" }]], { toolChoice: "none" }, "opencodex");
+		expect(result.requests.map(request => request.tool_choice)).toEqual(["none"]);
+		expect(result.executions).toBe(0);
+	});
+	it("does not resend a response that carries a genuine structured call", async () => {
+		const result = await run([[malformed, structured], [{ content: "done" }]], {}, "opencodex");
 		expect(result.requests).toHaveLength(2);
 		expect(result.executions).toBe(1);
 	});

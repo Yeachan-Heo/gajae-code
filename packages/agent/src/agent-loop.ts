@@ -4644,7 +4644,7 @@ async function runLoopBody(
 	// Fires at most one repaired resend per run for the reasoning-content replay
 	// breaker below (DeepSeek "reasoning_content ... must be passed back").
 	let reasoningContentRepairAttempted = false;
-	let retriedMalformedVeniceCall = false;
+	let retriedMalformedDsmlCall = false;
 	// Consecutive resamples spent on the current turn because its tool arguments
 	// arrived `\uXXXX`-escaped. Reset once a turn gets past the check, so every
 	// turn is judged on its own wire bytes.
@@ -4838,7 +4838,7 @@ async function runLoopBody(
 						escapedNonAsciiToolChoiceCaptured = true;
 					}
 					const effectiveChoice = escapedNonAsciiToolChoice ?? config.toolChoice;
-					if (retriedMalformedVeniceCall && (!effectiveChoice || effectiveChoice === "auto")) {
+					if (retriedMalformedDsmlCall && (!effectiveChoice || effectiveChoice === "auto")) {
 						return "required";
 					}
 					return escapedNonAsciiToolChoice;
@@ -5039,25 +5039,34 @@ async function runLoopBody(
 			// Retry only the rejected completion, never a turn that offered a call
 			// for dispatch. Remove the rejected assistant tail before sending again.
 			if (
-				!retriedMalformedVeniceCall &&
+				!retriedMalformedDsmlCall &&
 				!config.fallbackManaged &&
 				escapedToolTransaction &&
-				!escapedToolTransaction.committed &&
 				!escapedToolTransaction.rejected &&
 				(escapedNonAsciiToolChoice ?? config.toolChoice) !== "none" &&
 				!loopSignal.aborted &&
-				message.provider === "venice" &&
 				message.stopReason === "error" &&
-				message.errorCode === "venice_deepseek_malformed_tool_call" &&
+				message.errorCode === "deepseek_malformed_tool_call" &&
 				!message.content.some(block => block.type === "toolCall") &&
 				currentContext.messages.at(-1) === message
 			) {
-				retriedMalformedVeniceCall = true;
-				escapedToolTransaction.discard();
+				retriedMalformedDsmlCall = true;
+				if (escapedToolTransaction.committed) {
+					const sanitized = escapedToolTransaction.acceptedAssistantSnapshot({
+						...message,
+						content: [],
+						stopReason: "aborted",
+						providerPayload: undefined,
+					});
+					escapedToolTransaction.replacePendingAssistantMessage(sanitized);
+					escapedToolTransaction.flush();
+				} else {
+					escapedToolTransaction.discard();
+				}
 				currentContext.messages.pop();
 				continue;
 			}
-			retriedMalformedVeniceCall = false;
+			retriedMalformedDsmlCall = false;
 			// Session-level invalid_prompt circuit breaker (bounded, neutralize-only).
 			// A poisoned-history rejection (`Request blocked (code=invalid_prompt)`) is
 			// a deterministic content fault: re-sending the same history re-triggers it,
