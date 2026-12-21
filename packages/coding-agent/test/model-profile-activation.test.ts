@@ -774,7 +774,7 @@ describe("model profile activation", () => {
 		}
 	});
 
-	test("materializing a role rejects stale request versions and mismatched live owners", async () => {
+	test("materializing a role rejects stale request versions and skips materialization under a mismatched live owner", async () => {
 		const session = fakeSession();
 		const settings = Settings.isolated();
 		await activateModelProfile(
@@ -796,15 +796,16 @@ describe("model profile activation", () => {
 		).rejects.toMatchObject({ code: "model_profile_ownership_conflict" });
 		expect(readDurableModelProfileOwnership(settings)).toEqual(winner);
 		expect(settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: "provider-c/executor" });
-		await expect(
-			materializeActiveModelProfileAssignment({
+		expect(
+			await materializeActiveModelProfileAssignment({
 				session,
 				settings,
 				role: "executor",
 				selector: "provider-a/architect",
 			}),
-		).rejects.toThrow("does not own durable assignment");
+		).toBe(false);
 		expect(readDurableModelProfileOwnership(settings)).toEqual(winner);
+		expect(settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: "provider-c/executor" });
 		await settings.close();
 	});
 
@@ -5112,6 +5113,30 @@ describe("model profile activation", () => {
 		});
 		expect(session.getActiveModelProfile()).toBeUndefined();
 	});
+
+	test("batch materialization preserves fallback chains and clears requested roles", async () => {
+		const session = fakeSession();
+		const settings = Settings.isolated({
+			"modelProfile.default": "profile-a",
+			"task.agentModelOverrides": { critic: "provider-a/old-critic" },
+		});
+		await activateModelProfile({ session, modelRegistry: fakeRegistry(), settings, profileName: "profile-a" });
+
+		const materialized = await materializeActiveModelProfileAssignments({
+			session,
+			settings,
+			assignments: new Map([["executor", ["provider-c/executor:low", "provider-c/architect:medium"]]]),
+			clearRoles: ["critic"],
+		});
+
+		expect(materialized).toBe(true);
+		expect(settings.get("task.agentModelOverrides")).toEqual({
+			architect: "provider-a/architect",
+			executor: ["provider-c/executor:low", "provider-c/architect:medium"],
+		});
+		expect(session.getActiveModelProfile()).toBeUndefined();
+	});
+
 	test("colon-tagged concrete model selector materializes whole with optional effort", async () => {
 		const session = fakeSession();
 		const settings = Settings.isolated({ "task.agentModelOverrides": { executor: "provider-a/old-executor" } });

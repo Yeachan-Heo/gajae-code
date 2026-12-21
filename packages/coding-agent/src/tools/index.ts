@@ -449,6 +449,10 @@ export interface ToolSession {
 	// ── Generic tool discovery (unified — covers built-in + MCP + extension) ──
 	/** Explicit top-level MCP config path; affects effective discovery mode before manager setup. */
 	mcpConfigPath?: string;
+	/** Conventional MCP autoload setting (false under `--no-mcp`); task children inherit it. Defaults to true. */
+	enableMcpAutoload?: boolean;
+	/** False when no MCP catalog can reach this session, which turns MCP-only discovery off. Defaults to true. */
+	mcpCatalogSourceAvailable?: boolean;
 	/** Whether any form of tool discovery is active (tools.discoveryMode !== "off" or mcp.discoveryMode). */
 	isToolDiscoveryEnabled?: () => boolean;
 	/** Get all hidden-but-discoverable tools for search_tool_bm25 prompts. */
@@ -660,7 +664,11 @@ export async function createTools(
 		}
 	}
 	// Resolve effective tool discovery mode through the shared policy used by SDK session construction.
-	const effectiveDiscoveryMode = resolveEffectiveDiscoveryMode(session.settings, session.mcpConfigPath);
+	const effectiveDiscoveryMode = resolveEffectiveDiscoveryMode(
+		session.settings,
+		session.mcpConfigPath,
+		session.mcpCatalogSourceAvailable,
+	);
 	const discoveryActive = effectiveDiscoveryMode !== "off";
 
 	const availabilityContext: ToolAvailabilityContext = {

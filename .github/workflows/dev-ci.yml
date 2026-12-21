@@ -1462,7 +1462,7 @@ jobs:
   gjc-state-gates:
     name: ${{ ((github.event_name == 'workflow_dispatch' && inputs.head_sha != '') || (github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null)) && 'Not code evidence - state gates skipped' || 'gjc-state-gates' }}
     if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.head_sha != '') && !(github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null) }}
-    needs: [gjc-state-gates-relevance, gjc-state-gates-matrix]
+    needs: [gjc-state-gates-relevance, gjc-state-gates-matrix, native-build]
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
@@ -1471,9 +1471,19 @@ jobs:
           relevance_result='${{ needs.gjc-state-gates-relevance.result }}'
           relevant='${{ needs.gjc-state-gates-relevance.outputs.relevant }}'
           shards='${{ needs.gjc-state-gates-matrix.result }}'
+          native_build='${{ needs.native-build.result }}'
           test "$relevance_result" = success || exit 1
           case "$relevant" in
-            true) test "$shards" = success ;;
+            true)
+              if test "$shards" = success; then
+                :
+              elif test "$shards" = skipped && test "$native_build" = skipped; then
+                echo "GJC state gate shards skipped because native-build was legitimately skipped"
+              else
+                echo "GJC state gate shards failed: shards=$shards native-build=$native_build"
+                exit 1
+              fi
+              ;;
             false) test "$shards" = skipped ;;
             *) echo "Missing or invalid GJC state gate relevance"; exit 1 ;;
           esac
