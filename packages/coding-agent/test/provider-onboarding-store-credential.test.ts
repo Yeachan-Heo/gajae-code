@@ -6,7 +6,7 @@ import { getAgentDir, logger, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { ConfigError } from "../src/config/config-file";
 import { ModelRegistry, ModelsConfigFile } from "../src/config/model-registry";
-import { resolveConfigValue } from "../src/config/resolve-config-value";
+import { resolveApiKeyConfigValue, resolveConfigValue } from "../src/config/resolve-config-value";
 import { resetSettingsForTest } from "../src/config/settings";
 import { AuthStorage, SqliteAuthCredentialStore } from "../src/session/auth-storage";
 import {
@@ -570,6 +570,68 @@ describe("custom provider store-backed credentials", () => {
 				"sk-survived-key",
 			);
 		} finally {
+			if (previousEnv === undefined) delete Bun.env[envName];
+			else Bun.env[envName] = previousEnv;
+		}
+	});
+
+	it("rejects a structured-token wrapper stored for a generic provider before probing and falls back to env", async () => {
+		const envName = "GJC_CUSTOM_JSON_SHADOW_KEY";
+		const previousEnv = Bun.env[envName];
+		Bun.env[envName] = "sk-env-good";
+		const wrapper = JSON.stringify({ token: "safe", tenant: "한글" });
+		const resolvingAuth = new AuthStorage(store!, { configValueResolver: resolveApiKeyConfigValue });
+		const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+			(async (_input: Parameters<typeof fetch>[0]) =>
+				new Response(JSON.stringify({ data: [{ id: "json-shadow-model" }] }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				})) as typeof fetch,
+		);
+		try {
+			await Bun.write(
+				modelsPath,
+				[
+					"providers:",
+					"  custom-json-shadow:",
+					"    baseUrl: https://api.example.com/v1",
+					"    api: openai-completions",
+					"    apiKeyEnv: GJC_CUSTOM_JSON_SHADOW_OLD_KEY",
+					"    models:",
+					"      - id: old-model",
+					"",
+				].join("\n"),
+			);
+			await resolvingAuth.reload();
+			await resolvingAuth.set("custom-json-shadow", {
+				type: "api_key",
+				key: wrapper,
+				origin: "https://api.example.com",
+			});
+
+			const result = await addApiCompatibleProvider({
+				compatibility: "openai",
+				providerId: "custom-json-shadow",
+				baseUrl: "https://api.example.com/v1",
+				apiKeyEnv: envName,
+				discover: true,
+				modelsPath,
+				force: true,
+				authStorage: resolvingAuth,
+			});
+
+			expect(result.discoveryEnabled).toBe(true);
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+			const requestInit = fetchSpy.mock.calls[0]?.[1] as RequestInit | undefined;
+			const headers = requestInit?.headers as Record<string, string>;
+			expect(headers.Authorization).toBe("Bearer sk-env-good");
+			expect(headers.Authorization).not.toContain(wrapper);
+
+			const registry = new ModelRegistry(resolvingAuth, modelsPath);
+			await registry.refresh("offline");
+			expect(await registry.getApiKeyForProvider("custom-json-shadow")).toBe("sk-env-good");
+		} finally {
+			fetchSpy.mockRestore();
 			if (previousEnv === undefined) delete Bun.env[envName];
 			else Bun.env[envName] = previousEnv;
 		}

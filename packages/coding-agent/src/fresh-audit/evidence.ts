@@ -12,8 +12,9 @@ import type { Dirent, Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type AgentMessage, INTENT_FIELD } from "@gajae-code/agent-core";
-import type { ImageContent, TextContent } from "@gajae-code/ai/core";
+import { type AgentMessage, INTENT_FIELD, LEGACY_INTENT_FIELD } from "@gajae-code/agent-core";
+import type { ImageContent, TextContent, ToolResultMessage } from "@gajae-code/ai/core";
+import { isRecord } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { canonicalJson } from "../sdk/broker/canonical-json";
 import { SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../session/messages";
@@ -26,6 +27,8 @@ import { workspacePhysicalPath } from "./workspace-guard";
 export const FRESH_AUDIT_BUNDLE_SCHEMA = "gjc.fresh_audit.evidence.v1";
 /** Session custom-entry type recording each persisted audit (never sent to the model). */
 export const FRESH_AUDIT_ENTRY_TYPE = "fresh-audit";
+/** Reserved custom message type for a restart seed. The label alone confers no provenance. */
+export const FRESH_AUDIT_RESTART_MESSAGE_TYPE = "fresh-audit-restart";
 
 const MAX_USER_REQUEST_CHARS = 16_000;
 const MAX_USER_REQUESTS_TOTAL_CHARS = 64_000;
@@ -122,6 +125,8 @@ export interface FreshAuditImageRef {
 export interface FreshAuditUserRequest {
 	/** 1-based ordinal among user requests in the session branch. */
 	index: number;
+	/** The request came from a verified restart seed rather than the live transcript. */
+	carried?: true;
 	text: string;
 	/** Characters omitted from the end of an oversized request. */
 	truncatedChars?: number;
@@ -129,9 +134,18 @@ export interface FreshAuditUserRequest {
 	images?: FreshAuditImageRef[];
 }
 
+/** UTF-16 offsets into the masked text. An empty list means only the whole request is a field. */
+export type FreshAuditRequestFieldSpans = readonly (readonly [start: number, end: number])[];
+
 /** A user request as read from the transcript; its images are resolved by {@link resolveUserRequestImages}. */
-interface FreshAuditUserRequestDraft extends Omit<FreshAuditUserRequest, "images"> {
-	pendingImages?: ImageContent[];
+export interface FreshAuditUserRequestDraft extends Omit<FreshAuditUserRequest, "images"> {
+	/** Internal restart metadata, not part of the evidence bundle. Absent when boundaries are unknown. */
+	fieldSpans?: FreshAuditRequestFieldSpans;
+	pendingImages?: (
+		| { kind: "inline"; data: string; mimeType: string }
+		| { kind: "carried"; ref: FreshAuditImageRef; maskedMimeType?: string }
+		| { kind: "malformed" }
+	)[];
 }
 
 /** Session artifact access used to stage or re-read request images. */
@@ -145,6 +159,10 @@ export interface FreshAuditImageStore {
 export interface FreshAuditToolOutcome {
 	isError: boolean;
 	text: string;
+	/** Inserted newline offsets, distinct from newlines inside a single block. */
+	blockJoins?: number[];
+	/** Positive producer evidence of clipping or pruning, separate from the audit's own bound. */
+	outputTruncated?: true;
 	truncatedChars?: number;
 	images?: number;
 }
@@ -165,6 +183,8 @@ export interface FreshAuditUserCommandEntry {
 	commandTruncatedChars?: number;
 	exitCode: number | null;
 	output: string;
+	/** True only if the execution producer retained its complete output. */
+	outputComplete?: boolean;
 	truncatedChars?: number;
 }
 
@@ -209,6 +229,8 @@ export interface FreshAuditEntryData {
 	createdAt: string;
 	sectionHashes: FreshAuditSectionHashes;
 	traceTotal: number;
+	/** Present when the audit artifact was copied into a restarted session. */
+	copiedFrom?: { sessionId: string; artifact: string };
 }
 
 export interface FreshAuditPriorAudit {
@@ -232,8 +254,10 @@ export interface FreshAuditEvidenceBundle {
 	userFocusTruncatedChars?: number;
 	userRequests: {
 		entries: FreshAuditUserRequest[];
-		/** Middle requests left out for size. */
+		/** Middle requests left out for size, including gaps inherited through a verified seed. */
 		omitted: number;
+		/** Seeds with missing provenance or outside the seed window, including inherited gaps. */
+		unverifiedSeeds?: number;
 	};
 	trace: { entries: FreshAuditTraceEntry[]; total: number; omitted: number };
 	/** Absent from evidence that did not collect the workspace. */
@@ -335,12 +359,24 @@ function boundValue(value: unknown, depth = 0): unknown {
 }
 
 /**
- * Drop the model-authored intent narration (`_i`) that tool calls persist
- * alongside their real arguments; it is assistant prose, not evidence.
+ * Drop model-authored tracing narration from tool-call arguments while keeping
+ * a `intent` value that the tool's own schema declares as domain data. Legacy
+ * `_i` narration is always dropped.
  */
-function stripIntent(args: unknown): unknown {
-	if (!args || typeof args !== "object" || Array.isArray(args) || !(INTENT_FIELD in args)) return args;
-	const { [INTENT_FIELD]: _intent, ...rest } = args as Record<string, unknown>;
+function stripIntent(
+	args: Record<string, unknown>,
+	toolName: string | undefined,
+	intentOwnedTools?: ReadonlySet<string>,
+): Record<string, unknown> {
+	if (!args || typeof args !== "object" || Array.isArray(args)) return args;
+	const ownsIntent = toolName !== undefined && intentOwnedTools?.has(toolName) === true;
+	if ((ownsIntent || !(INTENT_FIELD in args)) && !(LEGACY_INTENT_FIELD in args)) return args;
+	const rest: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(args)) {
+		if (key === LEGACY_INTENT_FIELD) continue;
+		if (!ownsIntent && key === INTENT_FIELD) continue;
+		rest[key] = value;
+	}
 	return rest;
 }
 
@@ -358,18 +394,104 @@ function boundArguments(args: unknown): { arguments: unknown; argumentsTruncated
 	};
 }
 
+export function checkedRedactor<T extends (text: string) => string>(redact: T) {
+	// Preserve the Git redactor's withholding flags and bounded matching policy.
+	return Object.assign((text: string) => {
+		const masked = redact(text);
+		assertNestedJsonMasked(masked, redact);
+		return masked;
+	}, redact);
+}
+
+/** Decode for inspection only. A clipped field or an escaped fragment in prose
+ * can contain a complete secret without either of its JSON delimiters. */
+function assertNestedJsonMasked(text: string, redact: (text: string) => string): void {
+	const jsonEscape = /\\(?:["\\/bfnrt]|u[\da-fA-F]{4})/g;
+	for (let depth = 0; ; depth++) {
+		checkJsonTokens(text, redact);
+		if (!text.includes("\\")) return;
+		const decoded = text.replace(jsonEscape, sequence => JSON.parse(`"${sequence}"`));
+		if (decoded === text) return;
+		if (depth >= 8 || redact(decoded) !== decoded) {
+			throw new Error("Secret masking could not verify nested JSON in the fresh audit.");
+		}
+		text = decoded;
+	}
+}
+
+function isCompleteJsonDocument(text: string): boolean {
+	if (!/^\s*["[{]/.test(text)) return false;
+	try {
+		JSON.parse(text);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+// Check individual strings as well as the enclosing text for anchored rules.
+function checkJsonTokens(text: string, redact: (text: string) => string): void {
+	if (!text.includes('"')) return;
+	const structured = isCompleteJsonDocument(text);
+	let budget = 16 * text.length;
+	for (let start = text.indexOf('"'); start >= 0; start = text.indexOf('"', start + 1)) {
+		let end = start + 1;
+		while (end < text.length && text[end] !== '"') {
+			if (--budget < 0) throw new Error("Secret masking cannot verify overlapping JSON strings.");
+			end += text[end] === "\\" ? 2 : 1;
+		}
+		if (end >= text.length) break;
+		const token = text.slice(start, end + 1);
+		let decoded: string;
+		try {
+			decoded = JSON.parse(token);
+		} catch {
+			continue; // Ordinary quoted prose need not be valid JSON.
+		}
+		if (redact(decoded) !== decoded) {
+			throw new Error("Secret masking could not verify nested JSON in the fresh audit.");
+		}
+		// A complete encoded document retains its boundaries inside a prose
+		// wrapper. Its interior is inspected on the next decode pass.
+		if (structured) start = end;
+		// In prose the gap between two quoted fields could itself parse as a
+		// document. Its closing quote must remain a possible opening delimiter.
+		else if (isCompleteJsonDocument(decoded)) start = end - 1;
+	}
+}
+
+function requestFieldSpans(parts: readonly string[], offset: number): FreshAuditRequestFieldSpans {
+	return parts.map(part => {
+		const start = offset;
+		const end = start + part.length;
+		offset = end + 1;
+		return [start, end] as const;
+	});
+}
+
 function splitContent(
 	content: string | (TextContent | ImageContent)[],
 	redact?: FreshAuditRedactor,
-): { text: string; images: ImageContent[] } {
-	if (typeof content === "string") return { text: redact ? redact(content) : content, images: [] };
+	includeFieldSpans = false,
+): { text: string; images: ImageContent[]; fieldSpans?: FreshAuditRequestFieldSpans } {
+	if (typeof content === "string") {
+		return { text: redact ? redact(content) : content, images: [], ...(includeFieldSpans ? { fieldSpans: [] } : {}) };
+	}
 	const images: ImageContent[] = [];
 	const parts: string[] = [];
 	for (const block of content) {
 		if (block.type === "text") parts.push(redact ? redact(block.text) : block.text);
 		else if (block.type === "image") images.push(block);
 	}
-	return { text: parts.join("\n"), images };
+	const text = parts.join("\n");
+	if (parts.length > 1 && redact && redact(text) !== text) {
+		throw new Error("Secret masking cannot preserve the original text block boundaries.");
+	}
+	return {
+		text,
+		images,
+		...(includeFieldSpans ? { fieldSpans: parts.length > 1 ? requestFieldSpans(parts, 0) : [] } : {}),
+	};
 }
 
 /** Masks configured secrets in session text; see {@link redactSessionEntries}. */
@@ -408,16 +530,75 @@ export function redactStrings<T>(value: T, redact: FreshAuditRedactor, keepBinar
 }
 
 /**
- * Mask configured secrets in every session entry before anything is
- * extracted. Redaction has to happen on the raw text: once the evidence is
+ * Mask fields used by trace and artifact extraction. User requests and prior
+ * markers are checked separately. Redact raw text: once the evidence is
  * truncated or JSON-encoded, a secret cut at a boundary or containing `"`,
  * `\`, or a newline no longer matches the obfuscator's literal values.
  * `fresh-audit` entries hold only hashes and references and stay untouched.
  */
-function redactSessionEntries(entries: readonly SessionEntry[], redact: FreshAuditRedactor): SessionEntry[] {
-	return entries.map(entry =>
-		entry.type === "custom" && entry.customType === FRESH_AUDIT_ENTRY_TYPE ? entry : redactStrings(entry, redact),
-	);
+function redactSessionEntries(
+	entries: readonly SessionEntry[],
+	redact: FreshAuditRedactor,
+	intentOwnedTools?: ReadonlySet<string>,
+): SessionEntry[] {
+	// Both trace and artifact-path projections join calls to results by ID.
+	const originalByMaskedId = new Map<string, string>();
+	const maskId = (id: string) => {
+		const masked = redact(id);
+		const previous = originalByMaskedId.get(masked);
+		if (previous !== undefined && previous !== id) throw new Error("Secret masking made tool call IDs ambiguous.");
+		originalByMaskedId.set(masked, id);
+		return masked;
+	};
+	return entries.map(entry => {
+		if (entry.type !== "message") return entry;
+		const message = entry.message;
+		if (message.role === "assistant") {
+			const content = message.content
+				.filter(block => block.type === "toolCall")
+				.map(call => ({
+					...call,
+					id: maskId(call.id),
+					name: redact(call.name),
+					arguments: redactStrings(stripIntent(call.arguments, call.name, intentOwnedTools), redact, false),
+				}));
+			return { ...entry, message: { ...message, content } };
+		}
+		if (message.role === "fileMention") {
+			return {
+				...entry,
+				message: { ...message, files: message.files.map(file => ({ ...file, path: redact(file.path) })) },
+			};
+		}
+		if (message.role === "toolResult") {
+			const content = message.content.map(block =>
+				block.type === "text" ? { ...block, text: redact(block.text) } : block,
+			);
+			if (content.length > 1) {
+				const joined = splitContent(content).text;
+				if (redact(joined) !== joined) throw new Error("Secret masking cannot preserve tool result boundaries.");
+			}
+			return {
+				...entry,
+				message: {
+					...message,
+					toolCallId: maskId(message.toolCallId),
+					toolName: redact(message.toolName),
+					content,
+				},
+			};
+		}
+		// These keys control whether a command may be sent at all. They are
+		// protocol fields, not arbitrary tool arguments subject to key masking.
+		if (message.role === "bashExecution" || message.role === "pythonExecution") {
+			const mask = (value: string) => (message.excludeFromContext ? "" : redact(value));
+			const output = mask(message.output);
+			return message.role === "bashExecution"
+				? { ...entry, message: { ...message, command: mask(message.command), output } }
+				: { ...entry, message: { ...message, code: mask(message.code), output } };
+		}
+		return entry;
+	});
 }
 
 function messages(entries: readonly SessionEntry[]): AgentMessage[] {
@@ -446,7 +627,8 @@ function isSkillRequestImage(block: TextContent | ImageContent | undefined): blo
 function skillRequest(
 	entry: CustomMessageEntry,
 	redact?: FreshAuditRedactor,
-): { text: string; images: ImageContent[] } | undefined {
+	includeFieldSpans = false,
+): { text: string; images: ImageContent[]; fieldSpans?: FreshAuditRequestFieldSpans } | undefined {
 	if (entry.customType !== SKILL_PROMPT_MESSAGE_TYPE || entry.attribution !== "user") return;
 	// Legacy hooks could write arbitrary details, but not fields on the entry envelope.
 	if (!Object.hasOwn(entry, "skillInvocation") || entry.skillInvocation !== "explicit-user-v1") return;
@@ -475,51 +657,221 @@ function skillRequest(
 	// Mask the user-supplied fields before adding the command prefix, so a
 	// configured pattern anchored to the arguments can still match.
 	const maskedArgs = args && redact ? redact(args) : args;
-	const text = `/skill:${redact ? redact(name) : name}${maskedArgs ? ` ${maskedArgs}` : ""}`;
-	return { text: redact ? redact(text) : text, images };
+	const maskedName = redact ? redact(name) : name;
+	const prefix = "/skill:";
+	const composed = `${prefix}${maskedName}${maskedArgs ? ` ${maskedArgs}` : ""}`;
+	const text = redact ? redact(composed) : composed;
+	// A second masking pass across the whole invocation may obscure field boundaries.
+	return {
+		text,
+		images,
+		...(includeFieldSpans && text === composed
+			? { fieldSpans: requestFieldSpans(maskedArgs ? [maskedName, maskedArgs] : [maskedName], prefix.length) }
+			: {}),
+	};
 }
 
-/**
- * Extract non-synthetic user requests and explicitly invoked user skills.
- * Other custom messages, compaction, and branch summaries never count.
- */
-export function extractUserRequests(
-	entries: readonly SessionEntry[],
-	redact?: FreshAuditRedactor,
-): ExtractedUserRequests {
-	const all: FreshAuditUserRequestDraft[] = [];
-	for (const entry of entries) {
-		const request =
-			entry.type === "custom_message"
-				? skillRequest(entry, redact)
-				: entry.type === "message" && entry.message.role === "user" && !entry.message.synthetic
-					? splitContent(entry.message.content, redact)
-					: undefined;
-		if (!request) continue;
-		const { text, images } = request;
-		if (!text.trim() && images.length === 0) continue;
-		const bounded = truncateChars(text, MAX_USER_REQUEST_CHARS);
-		all.push({
-			index: all.length + 1,
-			text: bounded.text,
-			...(bounded.truncatedChars ? { truncatedChars: bounded.truncatedChars } : {}),
-			...(images.length > 0 ? { pendingImages: redact ? redactStrings(images, redact) : images } : {}),
-		});
+const IMAGE_REF_KEYS = ["artifact", "mimeType", "bytes", "sha256"];
+
+function isImageRef(value: unknown): value is FreshAuditImageRef {
+	if (!value || typeof value !== "object" || Array.isArray(value) || !hasOnlyKeys(value, IMAGE_REF_KEYS)) return false;
+	if (!IMAGE_REF_KEYS.every(key => Object.hasOwn(value, key))) return false;
+	const { artifact, mimeType, bytes, sha256 } = value as Record<string, unknown>;
+	return (
+		typeof artifact === "string" &&
+		/^artifact:\/\/\d+$/.test(artifact) &&
+		typeof mimeType === "string" &&
+		/^image\/[a-z0-9.+-]+$/i.test(mimeType) &&
+		typeof bytes === "number" &&
+		Number.isSafeInteger(bytes) &&
+		bytes > 0 &&
+		typeof sha256 === "string" &&
+		/^[0-9a-f]{64}$/.test(sha256)
+	);
+}
+
+function carriedCount(value: unknown): number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
+
+function carriedFieldSpans(value: unknown, text: string): FreshAuditRequestFieldSpans | undefined {
+	if (!Array.isArray(value)) return;
+	let previousEnd = -1;
+	for (const span of value) {
+		if (!Array.isArray(span) || span.length !== 2) return;
+		const [start, end] = span;
+		if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start <= previousEnd || end < start) return;
+		previousEnd = end;
 	}
-	let total = all.reduce((sum, request) => sum + request.text.length, 0);
-	// Keep the original request and the most recent ones; drop from the middle.
-	let omitted = 0;
-	while (total > MAX_USER_REQUESTS_TOTAL_CHARS && all.length > 2) {
-		const [removed] = all.splice(1, 1);
-		total -= removed.text.length;
-		omitted++;
-	}
-	return { entries: all, omitted };
+	if (value.length > 0 && previousEnd !== text.length) return;
+	return value;
+}
+
+export function assertCarriedRequestMasking(
+	text: string,
+	truncatedChars: number,
+	fieldSpans: FreshAuditRequestFieldSpans | undefined,
+	redact: FreshAuditRedactor,
+): void {
+	// Unlike a direct request, a seed has no original suffix to recheck.
+	if (truncatedChars > 0) throw new Error("Secret masking cannot verify a previously truncated carried request.");
+	if (!fieldSpans) throw new Error("Secret masking cannot verify the original fields of a carried request.");
+	if (
+		redact(text) !== text ||
+		fieldSpans.some(([start, end]) => {
+			const field = text.slice(start, end);
+			return redact(field) !== field;
+		})
+	)
+		throw new Error("Secret masking changed a carried user request. The restart seed cannot be reused.");
 }
 
 interface ExtractedUserRequests {
 	entries: FreshAuditUserRequestDraft[];
 	omitted: number;
+	unverifiedSeeds?: number;
+}
+
+function collectUserRequests(
+	entries: readonly SessionEntry[],
+	recordedSeeds: ReadonlySet<string> | undefined,
+	redact?: FreshAuditRedactor,
+	includeFieldSpans = false,
+): ExtractedUserRequests {
+	const all: FreshAuditUserRequestDraft[] = [];
+	let seedAllowed = true;
+	let omitted = 0;
+	let unverifiedSeeds = 0;
+	for (const entry of entries) {
+		if (entry.type === "custom_message" && entry.customType === FRESH_AUDIT_RESTART_MESSAGE_TYPE) {
+			if (!seedAllowed || !recordedSeeds?.has(entry.id)) {
+				unverifiedSeeds++;
+				continue;
+			}
+			seedAllowed = false;
+			const details = entry.details as {
+				userRequests?: unknown;
+				omittedRequests?: unknown;
+				unverifiedSeeds?: unknown;
+			};
+			unverifiedSeeds += carriedCount(details.unverifiedSeeds);
+			omitted += carriedCount(details.omittedRequests);
+			if (!Array.isArray(details.userRequests)) continue;
+			for (const raw of details.userRequests) {
+				if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+				const { text, images, truncatedChars, fieldSpans: savedSpans } = raw as Record<string, unknown>;
+				if (typeof text !== "string") continue;
+				const bounded = truncateChars(text, MAX_USER_REQUEST_CHARS);
+				const truncated = carriedCount(truncatedChars) + (bounded.truncatedChars ?? 0);
+				const fieldSpans = carriedFieldSpans(savedSpans, text);
+				if (redact) assertCarriedRequestMasking(text, truncated, fieldSpans, redact);
+				const pendingImages: FreshAuditUserRequestDraft["pendingImages"] =
+					images === undefined
+						? undefined
+						: Array.isArray(images)
+							? images.map(ref =>
+									isImageRef(ref)
+										? { kind: "carried", ref, ...(redact ? { maskedMimeType: redact(ref.mimeType) } : {}) }
+										: { kind: "malformed" },
+								)
+							: [{ kind: "malformed" }];
+				all.push({
+					index: all.length + 1,
+					carried: true,
+					text: bounded.text,
+					...(includeFieldSpans && !truncated && fieldSpans ? { fieldSpans } : {}),
+					...(truncated > 0 ? { truncatedChars: truncated } : {}),
+					...(pendingImages?.length ? { pendingImages } : {}),
+				});
+			}
+			continue;
+		}
+		if (entry.type === "message") seedAllowed = false;
+		const request =
+			entry.type === "custom_message"
+				? skillRequest(entry, redact, includeFieldSpans)
+				: entry.type === "message" && entry.message.role === "user" && !entry.message.synthetic
+					? splitContent(entry.message.content, redact, includeFieldSpans)
+					: undefined;
+		if (!request) continue;
+		seedAllowed = false;
+		const { text, images, fieldSpans } = request;
+		if (!text.trim() && images.length === 0) continue;
+		const bounded = truncateChars(text, MAX_USER_REQUEST_CHARS);
+		all.push({
+			index: all.length + 1,
+			text: bounded.text,
+			...(!bounded.truncatedChars && fieldSpans ? { fieldSpans } : {}),
+			...(bounded.truncatedChars ? { truncatedChars: bounded.truncatedChars } : {}),
+			...(images.length > 0
+				? {
+						pendingImages: images.map(({ data, mimeType }) => ({
+							kind: "inline",
+							data,
+							mimeType: redact ? redact(mimeType) : mimeType,
+						})),
+					}
+				: {}),
+		});
+	}
+	return { entries: all, omitted, ...(unverifiedSeeds > 0 ? { unverifiedSeeds } : {}) };
+}
+
+/** All bounded requests before dropping middle requests, with stable indices. */
+export function extractEveryUserRequest(
+	entries: readonly SessionEntry[],
+	recordedSeeds?: ReadonlySet<string>,
+	redact?: FreshAuditRedactor,
+): FreshAuditUserRequestDraft[] {
+	return collectUserRequests(entries, recordedSeeds, redact, true).entries;
+}
+
+/**
+ * Extract verbatim user requests, explicit user skills and the first verified
+ * seed before conversation starts. Unverified or later seed labels only count
+ * as missing evidence; their contents are not extracted.
+ */
+export function extractUserRequests(
+	entries: readonly SessionEntry[],
+	redact?: FreshAuditRedactor,
+	recordedSeeds?: ReadonlySet<string>,
+): ExtractedUserRequests {
+	const extracted = collectUserRequests(entries, recordedSeeds, redact);
+	const all = extracted.entries;
+	let total = all.reduce((sum, request) => sum + request.text.length, 0);
+	// Keep the original request and the most recent ones; drop from the middle.
+	while (total > MAX_USER_REQUESTS_TOTAL_CHARS && all.length > 2) {
+		const [removed] = all.splice(1, 1);
+		total -= removed.text.length;
+		extracted.omitted++;
+	}
+	return extracted;
+}
+
+function toolOutputTruncated({ details, prunedAt }: ToolResultMessage<unknown>): boolean {
+	if (typeof prunedAt === "number") return true;
+	if (!isRecord(details)) return false;
+	const meta = isRecord(details.meta) ? details.meta : undefined;
+	const limits = isRecord(meta?.limits) ? meta.limits : undefined;
+	return (
+		// Subagent receipts and retained job tails report clipping per item.
+		[details.subagents, details.output].some(
+			items => Array.isArray(items) && items.some(item => isRecord(item) && item.truncated === true),
+		) ||
+		isRecord(meta?.truncation) ||
+		isRecord(meta?.eviction) ||
+		isRecord(limits?.columnTruncated) ||
+		isRecord(limits?.matchLimit) ||
+		isRecord(limits?.resultLimit) ||
+		isRecord(limits?.headLimit) ||
+		(isRecord(details.truncation) && details.truncation.truncated === true) ||
+		details.truncated === true ||
+		details.outputTruncated === true ||
+		details.linesTruncated === true ||
+		[details.resultLimitReached, details.fileLimitReached, details.perFileLimitReached].some(
+			count => typeof count === "number" && count > 0,
+		)
+	);
 }
 
 /**
@@ -527,23 +879,47 @@ interface ExtractedUserRequests {
  * paired with bounded outcomes, plus user-run `!`/`$` commands. Assistant text
  * and thinking blocks are never read.
  */
-export function extractTrace(entries: readonly SessionEntry[]): FreshAuditEvidenceBundle["trace"] {
-	const views = messages(entries);
+export function extractTrace(
+	entries: readonly SessionEntry[],
+	originalEntries = entries,
+	intentOwnedTools?: ReadonlySet<string>,
+): FreshAuditEvidenceBundle["trace"] {
 	const results = new Map<string, FreshAuditToolOutcome>();
-	for (const message of views) {
-		if (message.role !== "toolResult") continue;
+	for (const [index, entry] of entries.entries()) {
+		if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
+		const { message } = entry;
+		// Redaction can rename metadata keys. Classify clipping on the corresponding raw entry,
+		// and retain only the flag alongside the already masked outcome text.
+		const original = originalEntries[index];
+		const outputTruncated =
+			original?.type === "message" &&
+			original.message.role === "toolResult" &&
+			toolOutputTruncated(original.message);
 		const { text, images } = splitContent(message.content);
 		const bounded = truncateHeadTail(text, MAX_RESULT_CHARS);
+		let blockJoins: number[] | undefined;
+		if (!bounded.truncatedChars && text.includes("\n")) {
+			blockJoins = [];
+			let end = -1;
+			for (const block of message.content) {
+				if (block.type !== "text") continue;
+				if (end >= 0) blockJoins.push(end);
+				end += 1 + block.text.length;
+			}
+		}
+		if (typeof message.isError !== "boolean") throw new Error("Invalid tool result in fresh audit trace.");
 		results.set(message.toolCallId, {
 			isError: message.isError,
 			text: bounded.text,
+			...(blockJoins ? { blockJoins } : {}),
+			...(outputTruncated ? { outputTruncated: true } : {}),
 			...(bounded.truncatedChars ? { truncatedChars: bounded.truncatedChars } : {}),
 			...(images.length > 0 ? { images: images.length } : {}),
 		});
 	}
 
 	const all: FreshAuditTraceEntry[] = [];
-	for (const message of views) {
+	for (const message of messages(entries)) {
 		if (message.role === "assistant") {
 			for (const block of message.content) {
 				if (block.type !== "toolCall") continue;
@@ -551,13 +927,15 @@ export function extractTrace(entries: readonly SessionEntry[]): FreshAuditEviden
 					kind: "tool_call",
 					tool: block.name,
 					toolCallId: block.id,
-					...boundArguments(stripIntent(block.arguments)),
+					...boundArguments(stripIntent(block.arguments, block.name, intentOwnedTools)),
 					result: results.get(block.id) ?? null,
 				});
 			}
 		} else if (message.role === "bashExecution" || message.role === "pythonExecution") {
 			// `!!` / `$$` commands are kept out of every model's context; the critic is no exception.
 			if (message.excludeFromContext) continue;
+			if (message.exitCode != null && !Number.isSafeInteger(message.exitCode))
+				throw new Error("Invalid command exit code in fresh audit trace.");
 			const bounded = truncateHeadTail(message.output, MAX_RESULT_CHARS);
 			const command = truncateHeadTail(
 				message.role === "bashExecution" ? message.command : message.code,
@@ -569,6 +947,7 @@ export function extractTrace(entries: readonly SessionEntry[]): FreshAuditEviden
 				...(command.truncatedChars ? { commandTruncatedChars: command.truncatedChars } : {}),
 				exitCode: message.exitCode ?? null,
 				output: bounded.text,
+				outputComplete: message.truncated === false,
 				...(bounded.truncatedChars ? { truncatedChars: bounded.truncatedChars } : {}),
 			});
 		}
@@ -635,11 +1014,16 @@ function collectArgumentPaths(value: unknown, sink: (candidate: string) => void,
  * tool arguments, tool results, and user `@file` mentions. Arguments are read
  * unbounded (paths can sit inside large payloads); results are scanned as text.
  */
-export function extractArtifactPaths(entries: readonly SessionEntry[]): FreshAuditArtifactPath[] {
+export function extractArtifactPaths(
+	entries: readonly SessionEntry[],
+	redact?: FreshAuditRedactor,
+	intentOwnedTools?: ReadonlySet<string>,
+): FreshAuditArtifactPath[] {
 	const found: FreshAuditArtifactPath[] = [];
 	const seen = new Set<string>();
 	const add = (candidate: string, source: FreshAuditArtifactPath["source"], tool?: string) => {
-		const trimmed = candidate.trim();
+		// A standalone derived path can match an anchor that the enclosing prose did not.
+		const trimmed = redact ? redact(candidate.trim()) : candidate.trim();
 		if (!trimmed || seen.has(trimmed) || found.length >= MAX_ARTIFACT_PATHS) return;
 		seen.add(trimmed);
 		found.push({ path: trimmed, source, ...(tool ? { tool } : {}) });
@@ -656,11 +1040,14 @@ export function extractArtifactPaths(entries: readonly SessionEntry[]): FreshAud
 			for (let blockIndex = message.content.length - 1; blockIndex >= 0; blockIndex--) {
 				const block = message.content[blockIndex];
 				if (block.type !== "toolCall") continue;
-				collectArgumentPaths(stripIntent(block.arguments), candidate =>
+				collectArgumentPaths(stripIntent(block.arguments, block.name, intentOwnedTools), candidate =>
 					add(candidate, "tool_argument", block.name),
 				);
 			}
 		} else if (message.role === "toolResult") {
+			// Paths outlive the bounded trace. Do not retain a partial token once
+			// its producer's truncation marker can no longer travel with it.
+			if (toolOutputTruncated(message)) continue;
 			const { text } = splitContent(message.content);
 			for (const candidate of pathTokens(text)) {
 				add(candidate, "tool_result", toolNames.get(message.toolCallId) ?? message.toolName);
@@ -1732,7 +2119,9 @@ export function redactUnifiedDiff(diff: string, redact: FreshAuditRedactor): str
 		const header = HUNK_HEADER.exec(line);
 		// Git may truncate the function context after @@ in the middle of a credential.
 		out.push(redact === unmaskedGitText ? line : redact(header?.[0] ?? maskGitMetadata(line)));
-		if (!header) continue;
+		// A saved withheld hunk has no body to reconstruct. Process the marker
+		// as metadata on the next iteration and keep checking subsequent hunks.
+		if (!header || lines[index] === WITHHELD_HUNK_LINE) continue;
 		let oldLeft = header[1] === undefined ? 1 : Number(header[1]);
 		let newLeft = header[2] === undefined ? 1 : Number(header[2]);
 		const start = index;
@@ -1785,6 +2174,36 @@ function workspaceGitError(error: unknown, redact: FreshAuditRedactor): FreshAud
 	return { kind: "git_error", message: truncateChars(message, MAX_RESULT_CHARS).text };
 }
 
+const WITHHELD_GIT_MESSAGE =
+	"Git evidence withheld: the configured redactor cannot guarantee bounded masking of repository data.";
+const WITHHELD_CWD = "[workspace withheld]";
+
+export function workspaceSafeToCopy(bundle: FreshAuditEvidenceBundle, redact: FreshAuditRedactor): boolean {
+	const workspace = bundle.workspace;
+	if (!redact.withholdWorkspace) {
+		// Diagnostics have no truncation marker. Their cut can move back by up
+		// to 28 characters to avoid splitting a 29-character secret placeholder.
+		if (workspace?.kind === "git_error") return workspace.message.length < MAX_RESULT_CHARS - 28;
+		if (workspace?.kind !== "git") return true;
+		return (
+			!workspace.statusTruncatedChars &&
+			!workspace.diffTruncatedChars &&
+			redactStatus(workspace.status, redact) === workspace.status &&
+			redactUnifiedDiff(workspace.diff, redact) === workspace.diff
+		);
+	}
+	return (
+		bundle.cwd === WITHHELD_CWD &&
+		workspace?.kind === "git_error" &&
+		workspace.message === WITHHELD_GIT_MESSAGE &&
+		Object.keys(workspace).length === 2
+	);
+}
+
+function redactStatus(status: string, redact: FreshAuditRedactor): string {
+	return redact(redact === unmaskedGitText ? status : status.split("\n").map(maskGitMetadata).join("\n"));
+}
+
 /**
  * Capture the git working tree (status + diff against HEAD, including staged
  * changes). Outside a repository this degrades to `not_git` instead of failing.
@@ -1801,7 +2220,7 @@ export async function collectWorkspaceState(
 	if (redact.withholdWorkspace)
 		return {
 			kind: "git_error",
-			message: "Git evidence withheld: the configured redactor cannot guarantee bounded masking of repository data.",
+			message: WITHHELD_GIT_MESSAGE,
 		};
 	try {
 		const { physical: checkedCwd, volume, found } = await checkLocalGitMetadata(cwd, signal);
@@ -1819,10 +2238,7 @@ export async function collectWorkspaceState(
 			untrackedFiles: "all",
 			pathspecs: scope,
 		});
-		const status = truncateChars(
-			redact(redact === unmaskedGitText ? rawStatus : rawStatus.split("\n").map(maskGitMetadata).join("\n")),
-			MAX_GIT_STATUS_CHARS,
-		);
+		const status = truncateChars(redactStatus(rawStatus, redact), MAX_GIT_STATUS_CHARS);
 		const head = await git.head.sha(checkedCwd, signal, inert);
 		// Without a HEAD commit there is nothing to diff against; report staged and unstaged changes.
 		const diffText = redact.withholdDiff
@@ -1879,8 +2295,20 @@ function describeImagePayload(data: string): { bytes: number; sha256: string } {
 	return { bytes: decoded.byteLength, sha256: createHash("sha256").update(decoded).digest("hex") };
 }
 
+/** Verify both the reference shape and the exact bytes, rejecting permissive base64 decoding. */
+export function verifyImagePayload(ref: unknown, data: string): boolean {
+	if (!isImageRef(ref)) return false;
+	const decoded = Buffer.from(data, "base64");
+	if (decoded.byteLength !== ref.bytes) return false;
+	const canonical = decoded.toString("base64");
+	return (
+		(data === canonical || data === canonical.replace(/=+$/, "")) &&
+		createHash("sha256").update(decoded).digest("hex") === ref.sha256
+	);
+}
+
 /**
- * Persist the inline images of the extracted requests as session artifacts.
+ * Persist inline images and verify images carried by a restart seed.
  * Returns the bundle's request section plus the image payloads, in reference
  * order and deduplicated by content. An image that cannot be persisted fails
  * the audit instead of being dropped. An inline image that one of `knownImages`
@@ -1892,9 +2320,10 @@ export async function resolveUserRequestImages(
 	knownImages: readonly FreshAuditImageRef[] = [],
 ): Promise<{ userRequests: FreshAuditEvidenceBundle["userRequests"]; attachments: ImageContent[] }> {
 	const attachments: ImageContent[] = [];
-	const bySha = new Map<string, FreshAuditImageRef>();
+	const byContent = new Map<string, FreshAuditImageRef>();
 	const storedCopy = async (mimeType: string, payload: { bytes: number; sha256: string }, data: string) => {
 		for (const known of knownImages) {
+			if (!isImageRef(known)) continue;
 			if (known.sha256 !== payload.sha256 || known.bytes !== payload.bytes || known.mimeType !== mimeType) continue;
 			if ((await store.load(known.artifact)) === data) return known;
 		}
@@ -1904,23 +2333,46 @@ export async function resolveUserRequestImages(
 	for (const draft of extracted.entries) {
 		const { pendingImages, ...request } = draft;
 		const images: FreshAuditImageRef[] = [];
-		for (const { data, mimeType } of pendingImages ?? []) {
-			const payload = describeImagePayload(data);
-			const ref = bySha.get(payload.sha256) ??
-				(await storedCopy(mimeType, payload, data)) ?? {
-					artifact: await store.save(data),
-					mimeType,
-					...payload,
-				};
-			if (!bySha.has(ref.sha256)) {
-				bySha.set(ref.sha256, ref);
+		for (const [position, pending] of (pendingImages ?? []).entries()) {
+			const label = `Image ${position + 1} of user request ${draft.index}`;
+			let ref: FreshAuditImageRef;
+			let data: string;
+			if (pending.kind === "malformed") {
+				throw new Error(`${label} has a malformed carried image reference; the restart seed is corrupt.`);
+			}
+			if (pending.kind === "inline") {
+				const { mimeType } = pending;
+				data = pending.data;
+				const payload = describeImagePayload(data);
+				ref = byContent.get(`${payload.sha256}:${mimeType}`) ??
+					(await storedCopy(mimeType, payload, data)) ?? {
+						artifact: await store.save(data),
+						mimeType,
+						...payload,
+					};
+			} else {
+				ref = pending.ref;
+				const loaded = await store.load(ref.artifact);
+				if (loaded === undefined) {
+					throw new Error(`${label} (${ref.artifact}) is missing from this session's artifacts.`);
+				}
+				if (!verifyImagePayload(ref, loaded)) {
+					throw new Error(`${label} (${ref.artifact}) does not match its recorded sha256 or byte count.`);
+				}
+				if (pending.maskedMimeType !== undefined) ref = { ...ref, mimeType: pending.maskedMimeType };
+				data = loaded;
+			}
+			const key = `${ref.sha256}:${ref.mimeType}`;
+			if (!byContent.has(key)) {
+				byContent.set(key, ref);
 				attachments.push({ type: "image", data, mimeType: ref.mimeType });
 			}
 			images.push(ref);
 		}
 		entries.push({ ...request, ...(images.length > 0 ? { images } : {}) });
 	}
-	return { userRequests: { entries, omitted: extracted.omitted }, attachments };
+	const { omitted, unverifiedSeeds } = extracted;
+	return { userRequests: { entries, omitted, ...(unverifiedSeeds ? { unverifiedSeeds } : {}) }, attachments };
 }
 
 /**
@@ -1930,6 +2382,7 @@ export async function resolveUserRequestImages(
 function userRequestsHashView(userRequests: FreshAuditEvidenceBundle["userRequests"]): unknown {
 	return {
 		omitted: userRequests.omitted,
+		...(userRequests.unverifiedSeeds ? { unverifiedSeeds: userRequests.unverifiedSeeds } : {}),
 		entries: userRequests.entries.map(request =>
 			request.images
 				? {
@@ -1945,10 +2398,14 @@ export interface BuildEvidenceBundleInput {
 	sessionId: string;
 	cwd: string;
 	entries: readonly SessionEntry[];
+	/** Before masking, in the same order as entries. Used to classify clipping, not to source text. */
+	originalEntries?: readonly SessionEntry[];
 	/** Request section with image references resolved by {@link resolveUserRequestImages}. */
 	userRequests: FreshAuditEvidenceBundle["userRequests"];
 	workspace?: FreshAuditWorkspaceState;
 	artifactPaths: FreshAuditArtifactPath[];
+	/** Tool names whose own schema declares `intent`, so their value is domain data. */
+	intentOwnedTools?: readonly string[];
 	userFocus?: string;
 }
 
@@ -1959,6 +2416,13 @@ export interface BuildEvidenceBundleInput {
  */
 function sectionHashInput(value: unknown): string {
 	return canonicalJson(value).replace(SECRET_PLACEHOLDER, "#GJC1_secret#");
+}
+
+/** Compare masked request text across process keys. Only the saved masked text may be carried. */
+export function sameMaskedRequestText(saved: string, current: string): boolean {
+	return (
+		saved === current || (saved.length === current.length && sectionHashInput(saved) === sectionHashInput(current))
+	);
 }
 
 export function hashWorkspaceState(workspace: FreshAuditWorkspaceState): string {
@@ -1972,7 +2436,8 @@ export function buildEvidenceBundle(input: BuildEvidenceBundleInput): {
 	evidenceHash: string;
 } {
 	const userRequests = input.userRequests;
-	const trace = extractTrace(input.entries);
+	const intentOwnedTools = input.intentOwnedTools ? new Set(input.intentOwnedTools) : undefined;
+	const trace = extractTrace(input.entries, input.originalEntries, intentOwnedTools);
 	const workspace = input.workspace;
 	const sectionHashes: FreshAuditSectionHashes = {
 		userRequests: sha256Hex(sectionHashInput(userRequestsHashView(userRequests))),
@@ -2027,6 +2492,10 @@ export async function collectEvidenceBundle(options: {
 	images: FreshAuditImageStore;
 	/** Image refs of a prior audit, reused when their artifact still holds the same payload. */
 	knownImages?: readonly FreshAuditImageRef[];
+	/** Entry identities resolved from runtime provenance before masking. */
+	recordedSeeds?: ReadonlySet<string>;
+	/** Tool names whose own schema declares `intent`, so their value is domain data. */
+	intentOwnedTools?: readonly string[];
 	userFocus?: string;
 	/** Masks configured secrets in session text, the workspace state, and the focus before bounding. */
 	redact?: FreshAuditRedactor;
@@ -2040,38 +2509,54 @@ export async function collectEvidenceBundle(options: {
 	attachments: ImageContent[];
 }> {
 	const { redact } = options;
+	// Prior markers are not rewritten: doing so could invalidate the artifact
+	// reference. Check each field reused in the assignment before trusting it.
+	const prior = redact && findPriorAuditEntry(options.entries);
+	if (redact && prior) {
+		for (const field of [prior.artifact, prior.bundleHash, prior.createdAt, prior.verdict]) {
+			if (redact(field) !== field) throw new Error("Secret masking cannot verify prior audit metadata.");
+		}
+	}
 	const gitRedactor =
 		options.redactGit ?? (redact && Object.assign((text: string) => redact(text), { withholdWorkspace: true }));
-	const entries = redact ? redactSessionEntries(options.entries, redact) : options.entries;
+	// Default obfuscation learns matches as literals. Resolve standalone
+	// path anchors before masking the prose that supplied those paths.
+	const originals = redact ? unmaskedArtifactPaths(options.entries, redact) : undefined;
+	const intentOwnedTools = options.intentOwnedTools ? new Set(options.intentOwnedTools) : undefined;
+	const entries = redact ? redactSessionEntries(options.entries, redact, intentOwnedTools) : options.entries;
 	const [workspace, artifactPaths] = await Promise.all([
 		collectWorkspaceState(options.cwd, options.signal, gitRedactor),
 		// Paths are taken from the masked text; existence is checked on the paths they were masked from.
-		annotateArtifactPathExistence(
-			extractArtifactPaths(entries),
-			options.cwd,
-			redact ? unmaskedArtifactPaths(options.entries, redact) : undefined,
-		),
+		annotateArtifactPathExistence(extractArtifactPaths(entries, redact, intentOwnedTools), options.cwd, originals),
 	]);
 	options.signal?.throwIfAborted();
 	const { userRequests, attachments } = await resolveUserRequestImages(
 		// Select by original labels and provenance, so a masked image reference
 		// cannot lose its attachment and bypass the critic's masking refusal.
-		extractUserRequests(options.entries, redact),
+		extractUserRequests(options.entries, redact, options.recordedSeeds),
 		options.images,
 		options.knownImages,
 	);
+	let userFocus = options.userFocus;
+	if (userFocus !== undefined && redact) {
+		userFocus = redact(userFocus);
+		const trimmed = userFocus.trim();
+		if (trimmed !== userFocus) userFocus = redact(trimmed);
+	}
 	return {
 		...buildEvidenceBundle({
 			sessionId: options.sessionId,
 			// Only the recorded copy is masked; the audit itself runs in the real workspace.
 			cwd: options.redactGit?.withholdWorkspace
-				? "[workspace withheld]"
+				? WITHHELD_CWD
 				: ((options.redactGit ?? redact)?.(options.cwd) ?? options.cwd),
 			entries,
+			originalEntries: options.entries,
 			userRequests,
 			workspace,
 			artifactPaths,
-			userFocus: options.userFocus === undefined || !redact ? options.userFocus : redact(options.userFocus),
+			intentOwnedTools: options.intentOwnedTools,
+			userFocus,
 		}),
 		attachments,
 	};

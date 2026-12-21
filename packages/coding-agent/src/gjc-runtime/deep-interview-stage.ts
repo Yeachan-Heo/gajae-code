@@ -177,6 +177,7 @@ const RUNTIME_OWNED_ENVELOPE_KEYS = [
 	"receipt",
 	"updated_at",
 	"last_applied_draft_id",
+	"interview_generation",
 ] as const;
 
 /**
@@ -938,6 +939,12 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<Record
 				);
 			}
 			const nowIso = new Date().toISOString();
+			const previousInterviewGeneration =
+				typeof current.value.interview_generation === "number" &&
+				Number.isSafeInteger(current.value.interview_generation) &&
+				current.value.interview_generation >= 0
+					? current.value.interview_generation
+					: 0;
 			const syntheticDraft: DeepInterviewStageDraft = {
 				version: DRAFT_VERSION,
 				draft_id: randomUUID(),
@@ -959,6 +966,7 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<Record
 					}
 				: current.value;
 			const merged = computeMergedEnvelope(base as Record<string, unknown>, syntheticDraft, nowIso);
+			if (reset) merged.interview_generation = previousInterviewGeneration + 1;
 			merged.last_applied_draft_id = syntheticDraft.draft_id;
 			const written = await writeGuardedWorkflowEnvelopeAtomic(statePath, merged, {
 				cwd,

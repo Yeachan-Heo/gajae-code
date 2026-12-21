@@ -11,6 +11,9 @@
  * maintenance-only hook veto from an interruption that also cancels user work.
  */
 
+import { type AssistantMessage, type ProviderDiagnostic, sanitizeProviderDiagnostic } from "@gajae-code/ai";
+import { isProviderSafetyStopAuthenticated } from "@gajae-code/ai/agent-runtime";
+
 export class CompactionCancelledError extends Error {
 	readonly name = "CompactionCancelledError" as const;
 
@@ -20,6 +23,73 @@ export class CompactionCancelledError extends Error {
 	) {
 		super(message);
 	}
+}
+
+/**
+ * A summarization request that the provider answered with an error.
+ *
+ * The message keeps the legacy `<stage> failed: <provider text>` form for
+ * display and message-based classifiers. The structured provider facts ride
+ * alongside it, so a consumer that must not read free-form provider text (for
+ * example a persisted log) can still record the HTTP status and the closed
+ * failure family.
+ */
+export class SummarizationProviderError extends Error {
+	readonly name: string = "SummarizationProviderError";
+	/** Provider HTTP status, when the provider reported one. */
+	readonly errorStatus: number | undefined;
+	/** Revalidated closed-vocabulary provider diagnostic, when the adapter minted one. */
+	readonly providerDiagnostic: ProviderDiagnostic | undefined;
+
+	constructor(stage: string, response: Pick<AssistantMessage, "errorMessage" | "errorStatus" | "providerDiagnostic">) {
+		super(`${stage} failed: ${response.errorMessage || "Unknown error"}`);
+		this.errorStatus =
+			typeof response.errorStatus === "number" && Number.isInteger(response.errorStatus)
+				? response.errorStatus
+				: undefined;
+		this.providerDiagnostic = sanitizeProviderDiagnostic(response.providerDiagnostic);
+	}
+}
+
+/**
+ * Raised when the provider refuses the summarization call itself instead of
+ * producing a summary: an Anthropic refusal stop ("Refusal (...)" /
+ * stop_reason "refusal"), a safety-flagged stop, or any provider safety stop
+ * minted by an adapter.
+ *
+ * The refusal is deterministic for the submitted history, so retrying the
+ * same model cannot succeed and only re-bills the context. Downstream callers
+ * (e.g. the compaction fallback-model chain in the session layer) catch this
+ * typed sentinel via `instanceof` and move to the next candidate model rather
+ * than failing the turn (issue #8204).
+ */
+export class SummarizationRefusedError extends SummarizationProviderError {
+	override readonly name = "SummarizationRefusedError";
+}
+
+/**
+ * True when a maintenance summarization response is a provider refusal or
+ * provider safety stop rather than an ordinary failure.
+ *
+ * Both `errorKind` and the legacy `errorMessage` labels are data a custom
+ * stream provider can fabricate, and the one-shot compaction path has no
+ * agent-loop provenance sanitizer before classifying the response. Only a
+ * response carrying the first-party adapter's authenticated safety-stop mark
+ * may grant refusal authority; unauthenticated custom-provider labels remain
+ * ordinary failures. The label match still requires the complete label through
+ * the end of the message, the same boundaries as the session-layer
+ * `isLegacyProviderSafetyStopMessage`, so an incidental message that merely
+ * begins with a label prefix ("Content flagged by safety filtersXYZ",
+ * "Refusal (unterminated transient transport error") stays an ordinary
+ * failure. Scoped to the provider response object, never to arbitrary strings.
+ */
+export function isSummarizationRefusalResponse(response: { errorKind?: string; errorMessage?: string }): boolean {
+	if (!isProviderSafetyStopAuthenticated(response)) return false;
+	if (response.errorKind === "provider_safety_stop") return true;
+	const message = response.errorMessage ?? "";
+	return /^(?:refusal(?: \([^()\s\r\n](?:[^()\r\n]*[^()\s\r\n])?\))?(?:: \S(?:[^\r\n]*\S)?)?|content flagged by safety filters|provider finish_reason: content_filter)[ \t]*(?![\s\S])/i.test(
+		message,
+	);
 }
 
 /**

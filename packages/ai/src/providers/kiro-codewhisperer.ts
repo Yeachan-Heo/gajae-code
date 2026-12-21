@@ -309,6 +309,7 @@ export const streamKiroCodeWhisperer: StreamFunction<"kiro-codewhisperer-stream"
 		const blocks = output.content as Block[];
 		const reasoningState: ReasoningBlockState = createReasoningBlockState();
 		const thinkingParser = createInlineThinkingParser(blocks, output, stream);
+		let authCredentialDisplaced = false;
 
 		try {
 			// Snapshot model identity fields at stream start to prevent TOCTOU attacks where
@@ -353,6 +354,7 @@ export const streamKiroCodeWhisperer: StreamFunction<"kiro-codewhisperer-stream"
 			if (replacementPayload !== undefined) {
 				requestBody = replacementPayload as typeof requestBody;
 			}
+			options?.onPayloadObserved?.(requestBody, model, options?.attemptScope, options?.signal);
 
 			const url = `https://codewhisperer.${region}.amazonaws.com/`;
 
@@ -373,6 +375,7 @@ export const streamKiroCodeWhisperer: StreamFunction<"kiro-codewhisperer-stream"
 					headersList.set(key, value);
 				});
 			}
+			authCredentialDisplaced = headersList.get("authorization") !== `Bearer ${bearerToken}`;
 
 			const response = await (options.fetch ?? globalThis.fetch)(url, {
 				method: "POST",
@@ -586,6 +589,9 @@ export const streamKiroCodeWhisperer: StreamFunction<"kiro-codewhisperer-stream"
 			// The non-eventstream diagnostic embeds untrusted body text; never parse a status out of it.
 			output.errorStatus = error instanceof KiroNonEventStreamError ? undefined : extractHttpStatusFromError(error);
 			output.transportFailure = transportFailureFacts(error);
+			if (authCredentialDisplaced && output.transportFailure) {
+				output.transportFailure.authCredentialDisplaced = true;
+			}
 			if (error instanceof KiroNonEventStreamError) output.errorCode = PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE;
 			const baseMessage = error instanceof Error ? error.message : JSON.stringify(error);
 			output.errorMessage = baseMessage;

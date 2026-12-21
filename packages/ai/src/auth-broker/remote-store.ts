@@ -40,6 +40,10 @@ import {
 	AuthBrokerError,
 	AuthBrokerStreamUnsupportedError,
 } from "./client";
+import {
+	brokerLocalInferenceCredentialError,
+	isBrokerRestrictedLocalInferenceCredential,
+} from "./local-inference-credentials";
 import { cleanReason } from "./redact";
 
 import {
@@ -114,6 +118,18 @@ function emptySnapshot(): SnapshotResponse {
 	};
 }
 
+/**
+ * Legacy brokers (and stale mixed-version snapshots) may still include local
+ * inference keys that must stay client-local. Strip them at every ingestion
+ * boundary before they become visible to credential lookup.
+ */
+function sanitizeSnapshotForClient(snapshot: SnapshotResponse): SnapshotResponse {
+	const credentials = snapshot.credentials.filter(
+		entry => !isBrokerRestrictedLocalInferenceCredential(entry.provider, entry.credential),
+	);
+	return credentials.length === snapshot.credentials.length ? snapshot : { ...snapshot, credentials };
+}
+
 interface CacheEntry {
 	value: string;
 	expiresAtSec: number;
@@ -142,7 +158,12 @@ interface PresentationSidecarFile {
 	version: 1;
 	authorities: Record<string, Record<string, PersistedPresentation>>;
 	sourceHealth?: Record<string, Record<string, CacheEntry>>;
+	sourceUsage?: Record<string, Record<string, CacheEntry>>;
 }
+
+const SOURCE_HEALTH_CACHE_PREFIX = "account_health:v1:source:";
+/** Credentialless source usage (for example the `agy` CLI); AuthStorage writes it already redacted. */
+const SOURCE_USAGE_CACHE_PREFIX = "account_usage:v1:source:";
 
 function presentationRecordKey(provider: string, identityDigest: string): string {
 	return `${provider}\u0000${identityDigest}`;
@@ -202,6 +223,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	#persistedPresentations = new Map<string, PersistedPresentation>();
 	#sidecarAuthorities: Record<string, Record<string, PersistedPresentation>> = {};
 	#persistedSourceHealth: Record<string, Record<string, CacheEntry>> = {};
+	#persistedSourceUsage: Record<string, Record<string, CacheEntry>> = {};
 	#presentationReady: Promise<void>;
 	#presentationWriteChain: Promise<void> = Promise.resolve();
 	#closed = false;
@@ -267,8 +289,11 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			if (parsed.version !== PRESENTATION_SIDECAR_VERSION || !parsed.authorities) return;
 			this.#sidecarAuthorities = parsed.authorities;
 			this.#persistedSourceHealth = parsed.sourceHealth ?? {};
-			for (const [key, entry] of Object.entries(this.#persistedSourceHealth[this.#presentationAuthority] ?? {})) {
-				if (entry.expiresAtSec * 1000 > Date.now()) this.#cache.set(key, entry);
+			this.#persistedSourceUsage = parsed.sourceUsage ?? {};
+			for (const persisted of [this.#persistedSourceHealth, this.#persistedSourceUsage]) {
+				for (const [key, entry] of Object.entries(persisted[this.#presentationAuthority] ?? {})) {
+					if (entry.expiresAtSec * 1000 > Date.now()) this.#cache.set(key, entry);
+				}
 			}
 			const records = this.#sidecarAuthorities[this.#presentationAuthority];
 			if (!records || typeof records !== "object") return;
@@ -349,6 +374,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 						[this.#presentationAuthority]: Object.fromEntries(this.#persistedPresentations),
 					},
 					sourceHealth: this.#persistedSourceHealth,
+					sourceUsage: this.#persistedSourceUsage,
 				};
 				this.#sidecarAuthorities = parsed.authorities;
 				const directory = path.dirname(this.#presentationPath);
@@ -394,6 +420,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	#applySnapshot(snapshot: SnapshotResponse, generation: number, scheduleMetadata = true): boolean {
+		snapshot = sanitizeSnapshotForClient(snapshot);
 		// Broker generations are process-local and reset when the broker restarts.
 		// A lower generation from a newer server timestamp is therefore a new
 		// broker epoch, while an older timestamp is an out-of-order response from
@@ -983,6 +1010,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	 * any concurrent peer (refresh, generation bump) stays in sync.
 	 */
 	async upsertAuthCredentialRemote(provider: string, credential: AuthCredential): Promise<StoredAuthCredential[]> {
+		this.#assertNoLoopbackLocalInferenceWrite(provider, [credential]);
 		await this.#client.uploadCredential(provider, credential);
 		await this.refreshSnapshot();
 		return this.listAuthCredentials(provider);
@@ -992,6 +1020,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		credential: AuthCredential,
 	): Promise<AuthCredentialIfAbsentResult> {
+		this.#assertNoLoopbackLocalInferenceWrite(provider, [credential]);
 		const { inserted, reason } = await this.#client.uploadCredentialIfAbsent(provider, credential);
 		await this.refreshSnapshot();
 		return { inserted, reason, provider, entries: this.listAuthCredentials(provider) };
@@ -1001,6 +1030,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		credential: AuthCredential,
 	): Promise<AuthCredentialIfAbsentResult> {
+		this.#assertNoLoopbackLocalInferenceWrite(provider, [credential]);
 		let response: { inserted: boolean; reason: AuthCredentialIfAbsentResult["reason"] };
 		try {
 			response = await this.#client.uploadCredentialIfProviderEmpty(provider, credential);
@@ -1023,6 +1053,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		provider: string,
 		credentials: AuthCredential[],
 	): Promise<StoredAuthCredential[]> {
+		this.#assertNoLoopbackLocalInferenceWrite(provider, credentials);
 		try {
 			await this.#client.replaceCredentials(provider, credentials);
 		} catch (error) {
@@ -1036,6 +1067,13 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		}
 		await this.refreshSnapshot();
 		return this.listAuthCredentials(provider);
+	}
+
+	#assertNoLoopbackLocalInferenceWrite(provider: string, credentials: readonly AuthCredential[]): void {
+		for (const credential of credentials) {
+			const error = brokerLocalInferenceCredentialError(provider, credential);
+			if (error) throw new Error(error);
+		}
 	}
 
 	#removeCredentialEntry(credentialId: number): void {
@@ -1067,7 +1105,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 
 	setCache(key: string, value: string, expiresAtSec: number): void {
 		let persistedValue = value;
-		if (key.startsWith("account_health:v1:source:")) {
+		if (key.startsWith(SOURCE_HEALTH_CACHE_PREFIX)) {
 			try {
 				const parsed = JSON.parse(value) as { reason?: unknown } & Record<string, unknown>;
 				persistedValue = JSON.stringify({ ...parsed, reason: safePresentationReason(parsed.reason) });
@@ -1077,9 +1115,14 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		}
 		const entry = { value: persistedValue, expiresAtSec };
 		this.#cache.set(key, entry);
-		if (key.startsWith("account_health:v1:source:")) {
-			this.#persistedSourceHealth[this.#presentationAuthority] = {
-				...(this.#persistedSourceHealth[this.#presentationAuthority] ?? {}),
+		const persisted = key.startsWith(SOURCE_HEALTH_CACHE_PREFIX)
+			? this.#persistedSourceHealth
+			: key.startsWith(SOURCE_USAGE_CACHE_PREFIX)
+				? this.#persistedSourceUsage
+				: undefined;
+		if (persisted) {
+			persisted[this.#presentationAuthority] = {
+				...(persisted[this.#presentationAuthority] ?? {}),
 				[key]: entry,
 			};
 			this.#queuePresentationWrite();
@@ -1121,6 +1164,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		credential: OAuthCredential,
 		signal?: AbortSignal,
 		expectedRevision?: number,
+		rejectedAccessToken?: string,
 	): Promise<OAuthCredentials> {
 		const toOAuthCredentials = (current: OAuthCredential): OAuthCredentials => ({
 			access: current.access,
@@ -1143,7 +1187,12 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		}
 
 		try {
-			await this.#client.refreshCredential(credentialId, signal, expectedRevision ?? observed?.revision);
+			await this.#client.refreshCredential(
+				credentialId,
+				signal,
+				expectedRevision ?? observed?.revision,
+				rejectedAccessToken,
+			);
 		} catch (error) {
 			if (isErrorStatus(error, 404) && !this.#streamingActive) {
 				await this.refreshSnapshot().catch(refreshError => {

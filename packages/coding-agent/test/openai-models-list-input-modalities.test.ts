@@ -13,6 +13,39 @@ const CATALOG = {
 	data: [
 		{ id: "gateway/vision-top-level", input_modalities: ["text", "image"] },
 		{ id: "gateway/vision-capabilities", capabilities: { input_modalities: ["text", "image"] } },
+		{
+			id: "gateway/vision-architecture",
+			architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
+			top_provider: { context_length: 1_000_000, max_completion_tokens: 128_000 },
+		},
+		{ id: "gateway/catalog-output-limit", catalog: { max_output_tokens: 64_000 } },
+		{
+			id: "gateway/priced-reasoner",
+			supports_reasoning: true,
+			pricing: { prompt: "0.00000195", completion: "0.0000069", input_cache_read: "0.00000028" },
+		},
+		{
+			id: "gateway/capabilities-reasoner",
+			capabilities: { supports_reasoning: true },
+			pricing: { prompt: "0.00000024", completion: "0.0000009", input_cache_write: "0.0000003" },
+		},
+		{
+			id: "gateway/explicit-non-reasoner",
+			supports_reasoning: false,
+			pricing: { prompt: "-1", completion: "0.000001" },
+		},
+		{
+			id: "gateway/pricing-with-unit",
+			pricing: { unit: "usd_per_1m_tokens", prompt: "2", completion: "8" },
+		},
+		{
+			id: "gateway/pricing-non-usd",
+			pricing: { currency: "EUR", prompt: "0.000001", completion: "0.000002" },
+		},
+		{
+			id: "gateway/pricing-overflow",
+			pricing: { prompt: "1e308", completion: "0.000002" },
+		},
 		{ id: "gateway/text-capabilities", capabilities: { input_modalities: ["text"] } },
 		{ id: "gateway/unadvertised" },
 		{ id: "gateway/empty-list", capabilities: { input_modalities: [] } },
@@ -52,7 +85,7 @@ describe("openai-models-list discovery input modalities", () => {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	async function discoverInputs(): Promise<Record<string, string[]>> {
+	async function discoverModels() {
 		fs.writeFileSync(
 			modelsJsonPath,
 			JSON.stringify({
@@ -82,8 +115,13 @@ describe("openai-models-list discovery input modalities", () => {
 			registry
 				.getAll()
 				.filter(model => model.provider === "plain-proxy")
-				.map(model => [model.id, [...model.input]]),
+				.map(model => [model.id, model]),
 		);
+	}
+
+	async function discoverInputs(): Promise<Record<string, string[]>> {
+		const models = await discoverModels();
+		return Object.fromEntries(Object.entries(models).map(([id, model]) => [id, [...model.input]]));
 	}
 
 	test("rows that advertise image input are discovered as image-capable", async () => {
@@ -91,6 +129,16 @@ describe("openai-models-list discovery input modalities", () => {
 
 		expect(inputs["gateway/vision-top-level"]).toEqual(["text", "image"]);
 		expect(inputs["gateway/vision-capabilities"]).toEqual(["text", "image"]);
+		expect(inputs["gateway/vision-architecture"]).toEqual(["text", "image"]);
+	});
+
+	test("nested architecture and output-limit fields populate discovered models", async () => {
+		const models = await discoverModels();
+		const nested = models["gateway/vision-architecture"];
+		expect(nested?.maxTokens).toBe(128_000);
+		expect(nested?.maxTokensSource).toBe("discovered");
+		expect(nested?.contextWindow).toBe(1_000_000);
+		expect(models["gateway/catalog-output-limit"]?.maxTokens).toBe(64_000);
 	});
 
 	test("rows that advertise text only, nothing, or an unusable list stay text-only", async () => {
@@ -114,5 +162,39 @@ describe("openai-models-list discovery input modalities", () => {
 
 		expect(inputs["empty/gpt-4o-mini"]).toEqual(["text", "image"]);
 		expect(inputs["malformed/gpt-4o-mini"]).toEqual(["text", "image"]);
+	});
+
+	test("advertised per-token USD pricing and supports_reasoning populate discovered models", async () => {
+		const models = await discoverModels();
+
+		expect(models["gateway/priced-reasoner"]?.reasoning).toBe(true);
+		expect(
+			(models["gateway/priced-reasoner"]?.compat as { supportsReasoningEffort?: boolean } | undefined)
+				?.supportsReasoningEffort,
+		).toBe(false);
+		expect(models["gateway/priced-reasoner"]?.cost).toEqual({
+			input: 1.95,
+			output: 6.9,
+			cacheRead: 0.28,
+			cacheWrite: 0,
+		});
+		expect(models["gateway/capabilities-reasoner"]?.reasoning).toBe(true);
+		expect(models["gateway/capabilities-reasoner"]?.cost).toEqual({
+			input: 0.24,
+			output: 0.9,
+			cacheRead: 0,
+			cacheWrite: 0.3,
+		});
+	});
+
+	test("invalid, unit-tagged, non-USD, or overflowing advertised pricing falls back to zero", async () => {
+		const models = await discoverModels();
+		const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+
+		expect(models["gateway/explicit-non-reasoner"]?.reasoning).toBe(false);
+		expect(models["gateway/explicit-non-reasoner"]?.cost).toEqual(zero);
+		expect(models["gateway/pricing-with-unit"]?.cost).toEqual(zero);
+		expect(models["gateway/pricing-non-usd"]?.cost).toEqual(zero);
+		expect(models["gateway/pricing-overflow"]?.cost).toEqual(zero);
 	});
 });

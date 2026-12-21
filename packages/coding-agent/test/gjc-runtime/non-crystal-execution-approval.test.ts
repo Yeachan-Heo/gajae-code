@@ -17,6 +17,7 @@ import {
 	activeSnapshotPath,
 	auditPath,
 	modeStatePath,
+	sessionPlansDir,
 	sessionSpecsDir,
 	sessionStateDir,
 	transactionJournalPath,
@@ -37,10 +38,11 @@ import {
 	isPathIdentityWithin,
 	isSamePathIdentity,
 	physicalPathIdentity,
+	stampWorkflowEnvelopeChecksum,
 } from "@gajae-code/coding-agent/gjc-runtime/state-writer";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import { AskTool } from "@gajae-code/coding-agent/tools/ask";
+import { AskTool, executionApprovalOptionLabel } from "@gajae-code/coding-agent/tools/ask";
 
 let askInvocationCounter = 0;
 
@@ -149,8 +151,12 @@ async function ask(
 	stage: ExecutionApprovalStage,
 	id = "approve-report",
 	consumeRalplan = true,
-) {
-	const label = "Approve execution via ultragoal";
+	approvalOption: { label: string; is_approval_option?: boolean } = { label: "Approve execution via ultragoal" },
+	otherLabel = "Keep planning",
+	pick: (options: readonly string[]) => string = () => approvalOption.label,
+	question = "Approve this published artifact for execution?",
+): Promise<readonly string[]> {
+	let shown: readonly string[] = [];
 	const toolCallId = `provider-${id}-${++askInvocationCounter}`;
 	const workflowGate =
 		stage === "deep-interview"
@@ -160,8 +166,8 @@ async function ask(
 		questions: [
 			{
 				id,
-				question: "Approve this published artifact for execution?",
-				options: [{ label }, { label: "Keep planning" }],
+				question,
+				options: [approvalOption, { label: otherLabel }],
 				workflowGate,
 			},
 		],
@@ -176,7 +182,11 @@ async function ask(
 		getSessionFile: () => manager.getSessionFile() ?? null,
 		getSessionSpawns: () => "*",
 	});
-	const context = { hasUI: true, ui: { select: async () => label }, abort: () => {} } as unknown as AgentToolContext;
+	const select = async (_prompt: string, options: readonly string[]) => {
+		shown = options;
+		return pick(options);
+	};
+	const context = { hasUI: true, ui: { select }, abort: () => {} } as unknown as AgentToolContext;
 	const result = await tool.execute(toolCallId, args, undefined, undefined, context);
 	manager.appendMessage({
 		role: "toolResult",
@@ -196,6 +206,7 @@ async function ask(
 		);
 		if (approval.status !== 0) throw new Error(approval.stderr || "Ralplan approval consume failed");
 	}
+	return shown;
 }
 
 function consume(cwd: string, sessionId: string) {
@@ -371,6 +382,166 @@ describe("non-Crystal user-gated execution approval", () => {
 			});
 		});
 
+		it(`${stage}: the marked option shows runtime approval text and selecting it approves before handoff (#8145)`, async () => {
+			await withSession(async (cwd, manager, sessionId) => {
+				await publish(cwd, sessionId, stage);
+				const shown = await ask(
+					cwd,
+					manager,
+					stage,
+					"approve-report",
+					false,
+					{ label: "ultragoal로 실행 승인 (권장)", is_approval_option: true },
+					"계속 계획하기",
+					options => options[0]!,
+				);
+				const record = await approval(cwd, sessionId, stage);
+				expect(record.status).toBe("pending");
+				expect(shown[0]).toBe(
+					executionApprovalOptionLabel(stage, {
+						artifact_path: record.artifact_path,
+						run_id: record.run_id,
+						state_path: record.state_path,
+						state_revision: 0,
+					}),
+				);
+				expect(shown).not.toContain("ultragoal로 실행 승인 (권장)");
+				if (stage === "deep-interview") {
+					const result = await consume(cwd, sessionId);
+					expect(result.status, result.stderr).toBe(0);
+				}
+				const result = await handoff(cwd, sessionId, stage);
+				expect(result.status, result.stderr).toBe(0);
+				expect(JSON.parse(await fs.readFile(modeStatePath(cwd, sessionId, "ultragoal"), "utf8")).active).toBe(true);
+			});
+		});
+
+		it(`${stage}: the model-authored text of a marked option is not consent (#8145)`, async () => {
+			await withSession(async (cwd, manager, sessionId) => {
+				await publish(cwd, sessionId, stage);
+				await ask(cwd, manager, stage, "approve-report", false, { label: "Continue", is_approval_option: true });
+				expect(await Bun.file(nonCrystalExecutionApprovalRecordPath(cwd, sessionId, stage)).exists()).toBe(false);
+				expect((await handoff(cwd, sessionId, stage)).status).toBe(2);
+			});
+		});
+
+		it(`${stage}: an unmarked option sharing the marked label is rejected before display (#8145)`, async () => {
+			await withSession(async (cwd, manager, sessionId) => {
+				await publish(cwd, sessionId, stage);
+				let shown: readonly string[] = [];
+				await expect(
+					ask(
+						cwd,
+						manager,
+						stage,
+						"approve-report",
+						false,
+						{ label: "Continue", is_approval_option: true },
+						"Continue",
+						options => {
+							shown = options;
+							return options[1]!;
+						},
+					),
+				).rejects.toThrow(/duplicate option labels/);
+				expect(shown).toEqual([]);
+				expect(await Bun.file(nonCrystalExecutionApprovalRecordPath(cwd, sessionId, stage)).exists()).toBe(false);
+				expect((await handoff(cwd, sessionId, stage)).status).toBe(2);
+			});
+		});
+
+		it(`${stage}: a numbered display label collision with the approval option is rejected before display (#8145)`, async () => {
+			await withSession(async (cwd, manager, sessionId) => {
+				await publish(cwd, sessionId, stage);
+				const approvalLabel = executionApprovalOptionLabel(
+					stage,
+					await captureExecutionApprovalPresentation(cwd, sessionId, stage),
+				);
+				let shown: readonly string[] = [];
+				await expect(
+					ask(
+						cwd,
+						manager,
+						stage,
+						"approve-report",
+						false,
+						{ label: "Continue", is_approval_option: true },
+						`1. ${approvalLabel}`,
+						options => {
+							shown = options;
+							return options[1]!;
+						},
+						"Round 2 | Mode | Ambiguity: 10%\nApprove this published spec for execution?",
+					),
+				).rejects.toThrow(/distinct/);
+				expect(shown).toEqual([]);
+				expect(await Bun.file(nonCrystalExecutionApprovalRecordPath(cwd, sessionId, stage)).exists()).toBe(false);
+				expect((await handoff(cwd, sessionId, stage)).status).toBe(2);
+			});
+		});
+
+		it(`${stage}: a numbered approval selector keeps marked and unmarked option identity (#8145)`, async () => {
+			await withSession(async (cwd, manager, sessionId) => {
+				await publish(cwd, sessionId, stage);
+				const approvalLabel = executionApprovalOptionLabel(
+					stage,
+					await captureExecutionApprovalPresentation(cwd, sessionId, stage),
+				);
+				const question = "Round 2 | Mode | Ambiguity: 10%\nApprove this published spec for execution?";
+				const shown = await ask(
+					cwd,
+					manager,
+					stage,
+					"approve-report",
+					false,
+					{ label: "Continue", is_approval_option: true },
+					"Keep planning",
+					options => options[1]!,
+					question,
+				);
+				expect(shown[0]).toBe(`1. ${approvalLabel}`);
+				expect(shown[1]).toBe("2. Keep planning");
+				expect(await Bun.file(nonCrystalExecutionApprovalRecordPath(cwd, sessionId, stage)).exists()).toBe(false);
+				await ask(
+					cwd,
+					manager,
+					stage,
+					"approve-report-2",
+					false,
+					{ label: "Continue", is_approval_option: true },
+					"Keep planning",
+					options => options[0]!,
+					question,
+				);
+				const record = await approval(cwd, sessionId, stage);
+				expect(record.status).toBe("pending");
+				if (stage === "deep-interview") {
+					const result = await consume(cwd, sessionId);
+					expect(result.status, result.stderr).toBe(0);
+				}
+				const result = await handoff(cwd, sessionId, stage);
+				expect(result.status, result.stderr).toBe(0);
+			});
+		});
+
+		it(`${stage}: a translated approval label without the marker does not approve (#8145)`, async () => {
+			await withSession(async (cwd, manager, sessionId) => {
+				await publish(cwd, sessionId, stage);
+				await ask(
+					cwd,
+					manager,
+					stage,
+					"approve-report",
+					false,
+					{ label: "ultragoal로 실행 승인 (권장)" },
+					"계속 계획하기",
+				);
+				expect(await Bun.file(nonCrystalExecutionApprovalRecordPath(cwd, sessionId, stage)).exists()).toBe(false);
+				expect((await handoff(cwd, sessionId, stage)).status).toBe(2);
+				expect(await Bun.file(modeStatePath(cwd, sessionId, "ultragoal")).exists()).toBe(false);
+			});
+		});
+
 		// SessionManager full rewrites replace the transcript inode (atomic rename); consent binds content.
 		it(`${stage}: a SessionManager full rewrite after approval keeps consent valid at handoff`, async () => {
 			await withSession(async (cwd, manager, sessionId) => {
@@ -489,6 +660,7 @@ describe("non-Crystal user-gated execution approval", () => {
 						transcriptSha256: createHash("sha256")
 							.update(await fs.readFile(transcriptPath))
 							.digest("hex"),
+						answerProvenance: "interactive-ui",
 						presentation: await captureExecutionApprovalPresentation(cwd, sessionId, stage),
 					});
 					manager.appendMessage({
@@ -1249,6 +1421,7 @@ describe("non-Crystal user-gated execution approval", () => {
 					.update(await fs.readFile(transcriptPath))
 					.digest("hex"),
 				toolCallId: renewalToolCallId,
+				answerProvenance: "interactive-ui" as const,
 				presentation: await captureExecutionApprovalPresentation(cwd, sessionId, "deep-interview"),
 			};
 			await expect(
@@ -1405,6 +1578,60 @@ describe("non-Crystal user-gated execution approval", () => {
 		});
 	}
 
+	it("ralplan: approval-required artifact-only final crash-gap recovery remains approvable", async () => {
+		await withSession(async (cwd, manager, sessionId) => {
+			const seeded = await runNativeRalplanCommand(
+				["--json", "--execution-boundary", "approval-required", "plan the recovered report"],
+				cwd,
+			);
+			expect(seeded.status, seeded.stderr).toBe(0);
+			const runId = (JSON.parse(seeded.stdout ?? "{}") as { run_id: string }).run_id;
+			const runDir = path.join(sessionPlansDir(cwd, sessionId), "ralplan", runId);
+			await fs.writeFile(
+				path.join(runDir, "stage-01-final.md"),
+				"# Report plan 1\n\nImplement and test the report.\n",
+				"utf-8",
+			);
+			const statePath = modeStatePath(cwd, sessionId, "ralplan");
+			const state = JSON.parse(await fs.readFile(statePath, "utf8")) as Record<string, unknown>;
+			state.current_phase = "final";
+			await fs.writeFile(statePath, JSON.stringify(stampWorkflowEnvelopeChecksum(state, statePath)));
+
+			const recovered = await runNativeRalplanCommand(
+				[
+					"--write",
+					"--stage",
+					"final",
+					"--stage_n",
+					"1",
+					"--artifact",
+					"# Report plan 1\n\nImplement and test the report.",
+					"--run-id",
+					runId,
+					"--session-id",
+					sessionId,
+					"--json",
+				],
+				cwd,
+			);
+			expect(recovered.status, recovered.stderr).toBe(0);
+			expect(JSON.parse(recovered.stdout ?? "{}").auto_handoff).toMatchObject({
+				configuredTarget: "off",
+				effectiveTarget: "off",
+				degradationReason: "admission_unavailable",
+				source: "ledger",
+				executionBoundary: "approval-required",
+			});
+
+			await ask(cwd, manager, "ralplan", "approve-recovered");
+			const record = await approval(cwd, sessionId, "ralplan");
+			expect(record.status).toBe("consumed");
+			const result = await handoff(cwd, sessionId, "ralplan");
+			expect(result.status, result.stderr).toBe(0);
+			expect(JSON.parse(await fs.readFile(modeStatePath(cwd, sessionId, "ultragoal"), "utf8")).active).toBe(true);
+		});
+	});
+
 	it("ralplan: alias-era pending approval can be consumed from the physical workflow root (#7562)", async () => {
 		await withAliasEraRalplanApproval(async (realRoot, _aliasRoot, _manager, sessionId) => {
 			const result = await runNativeStateCommand(
@@ -1467,6 +1694,7 @@ describe("non-Crystal user-gated execution approval", () => {
 					.update(await fs.readFile(transcriptPath))
 					.digest("hex"),
 				toolCallId,
+				answerProvenance: "interactive-ui",
 				presentation: await captureExecutionApprovalPresentation(realRoot, sessionId, "ralplan"),
 			});
 			manager.appendMessage({

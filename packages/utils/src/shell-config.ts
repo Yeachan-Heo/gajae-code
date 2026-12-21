@@ -1,15 +1,36 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { canonicalEnvKey, getTrustedHomeDir } from "./dirs";
+import { canonicalEnvKey, getAgentDir, getTrustedHomeDir } from "./dirs";
 import {
 	$credentialEnv,
 	$inheritedEnv,
 	$pickCredentialEnv,
 	$pickflag,
+	agentFileEnvForChild,
 	filterProcessEnv,
+	restrictiveSetting,
 	startupProjectEnvSnapshot,
+	withoutUserFileEnv,
 } from "./env";
+import {
+	currentSkippedAutoloadMode,
+	type ProjectDotenvMode,
+	type ProjectEnvDeclarations,
+	type ProjectEnvSnapshot,
+	projectEnvDeclarationsFromSnapshot,
+	projectEnvDirs,
+	projectEnvSnapshot,
+	projectEnvSnapshotFromDeclarations,
+	savedEnvValue,
+	startupProcessEnvironmentSnapshot,
+	startupProjectEnvCapturedFiles,
+	startupProjectEnvModes,
+} from "./env-file";
+import { exportedEnvValue } from "./exported-env";
 import { $which } from "./which";
+
+export type { ProjectDotenvMode } from "./env-file";
+export type { ProjectEnvDeclarations };
 
 export interface ShellConfig {
 	shell: string;
@@ -116,15 +137,132 @@ export function projectDeclaredSpawnHookNames(env: Record<string, string | undef
 	);
 }
 
+export interface ProjectEnvFilterOptions {
+	/** Explicit project directories, lowest precedence first, when filtering a saved snapshot. */
+	dirs?: readonly string[];
+	/** Autoload substitute used when filtering a saved snapshot; `null` disables the process default. */
+	skippedAutoloadMode?: ProjectDotenvMode | null;
+	/** Declaration provenance captured with the snapshot, instead of rereading dotenv files. */
+	declarations?: ProjectEnvDeclarations;
+}
+
+/**
+ * Provenance of a project-dotenv filter: where the declarations came from and which mode
+ * selected them. `trusted` marks an explicit per-launch environment the caller supplied.
+ */
+export type ProjectEnvLaunchProvenance =
+	| {
+			kind: "filtered";
+			dirs: string[];
+			modes: { BUN_ENV?: string; NODE_ENV?: string };
+			skippedAutoloadMode?: ProjectDotenvMode;
+			/** Project dotenv declarations captured with the saved startup environment. */
+			declarations?: ProjectEnvDeclarations;
+	  }
+	| { kind: "trusted" };
+
+function savedProjectEnvModes(env: Record<string, string | undefined>): { BUN_ENV?: string; NODE_ENV?: string } {
+	const modes: { BUN_ENV?: string; NODE_ENV?: string } = {};
+	const bunEnv = savedEnvValue(env, "BUN_ENV");
+	if (bunEnv !== undefined) modes.BUN_ENV = bunEnv;
+	const nodeEnv = savedEnvValue(env, "NODE_ENV");
+	if (nodeEnv !== undefined) modes.NODE_ENV = nodeEnv;
+	return modes;
+}
+
+/**
+ * Whether every value in a saved startup snapshot is accounted for by the dotenv
+ * declarations captured at module load or by the launching shell's export. A directory
+ * changed after process start can hide a dotenv layer that was deleted before a late
+ * SDK import; its value matches no captured declaration and was never exported by the
+ * launching shell. Values assigned after this module loaded remain live in
+ * `process.env` and are not project dotenv values.
+ */
+function startupSnapshotIsAccountedFor(env: Record<string, string | undefined>, snapshot: ProjectEnvSnapshot): boolean {
+	const startupProcessEnv = startupProcessEnvironmentSnapshot();
+	for (const [name, value] of Object.entries(env)) {
+		if (value === undefined) continue;
+		const key = canonicalEnvKey(name);
+		if (key === "PATH" || snapshot.dynamic.has(key)) continue;
+		if (savedEnvValue(snapshot.values, name) === value) continue;
+		if (exportedEnvValue(name) === value) continue;
+		if (savedEnvValue(startupProcessEnv, name) === value) return false;
+		if (savedEnvValue(process.env, name) === value) continue;
+		return false;
+	}
+	return true;
+}
+
+/**
+ * Captures the project directories and mode values that a filter of `env` uses. A saved
+ * startup snapshot keeps the mode it was captured with; a live filter uses the process's
+ * own startup mode.
+ */
+export function projectEnvLaunchProvenance(
+	env: Record<string, string | undefined>,
+	source: "live" | "startup",
+): ProjectEnvLaunchProvenance {
+	const modes = source === "startup" ? savedProjectEnvModes(env) : startupProjectEnvModes();
+	const skippedAutoloadMode = currentSkippedAutoloadMode();
+	const dirs = projectEnvDirs(process.cwd());
+	const capturedFiles = startupProjectEnvCapturedFiles();
+	const snapshot =
+		source === "startup"
+			? projectEnvSnapshot(process.cwd(), {
+					startupEnv: env,
+					dirs,
+					skippedAutoloadMode: skippedAutoloadMode ?? null,
+					capturedFiles,
+				})
+			: startupProjectEnvSnapshot();
+	const declarations = projectEnvDeclarationsFromSnapshot(snapshot);
+	if (source === "startup" && !snapshot.incomplete && !startupSnapshotIsAccountedFor(env, snapshot)) {
+		declarations.incomplete = true;
+	}
+	return {
+		kind: "filtered",
+		dirs,
+		modes,
+		...(skippedAutoloadMode === undefined ? {} : { skippedAutoloadMode }),
+		declarations,
+	};
+}
+
 /** Names `denies` accepts whose live value came from the project `.env`. */
-function projectDeclaredNames(env: Record<string, string | undefined>, denies: (key: string) => boolean): string[] {
-	const snapshot = startupProjectEnvSnapshot();
+function projectDeclaredNames(
+	env: Record<string, string | undefined>,
+	denies: (key: string) => boolean,
+	source: "live" | "startup" = "live",
+	startupEnv?: Record<string, string | undefined>,
+	options?: ProjectEnvFilterOptions,
+): string[] {
+	const snapshot =
+		options?.declarations !== undefined
+			? projectEnvSnapshotFromDeclarations(options.declarations)
+			: source === "startup" && startupEnv !== undefined
+				? projectEnvSnapshot(process.cwd(), {
+						startupEnv,
+						...(options?.dirs === undefined ? {} : { dirs: options.dirs }),
+						...(options?.skippedAutoloadMode === undefined
+							? {}
+							: { skippedAutoloadMode: options.skippedAutoloadMode }),
+						capturedFiles: startupProjectEnvCapturedFiles(),
+					})
+				: startupProjectEnvSnapshot();
 	const names: string[] = [];
 	for (const name of Object.keys(env)) {
 		const key = canonicalEnvKey(name);
+		if (!denies(key) || env[name] === undefined) continue;
+		// An unreadable or oversized project layer could declare any denied key; fail closed.
+		if (snapshot.incomplete) {
+			names.push(name);
+			continue;
+		}
 		const dynamic = snapshot.dynamic.has(key);
-		if (!denies(key) || (snapshot.values[key] === undefined && !dynamic)) continue;
-		if (env[name] === undefined || (!dynamic && $inheritedEnv(name) !== undefined)) continue;
+		if (snapshot.values[key] === undefined && !dynamic) continue;
+		// A saved startup environment may predate the application's deletion of live keys.
+		if (!dynamic && (source === "startup" ? env[name] !== snapshot.values[key] : $inheritedEnv(name) !== undefined))
+			continue;
 		names.push(name);
 	}
 	return names;
@@ -137,6 +275,24 @@ function trustedHome(): string | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+/** Windows' per-account application directories, below the account's home. */
+const WINDOWS_ACCOUNT_DIRECTORIES: ReadonlyMap<string, string> = new Map([
+	["APPDATA", "AppData\\Roaming"],
+	["LOCALAPPDATA", "AppData\\Local"],
+]);
+
+function windowsAccountDirectory(key: string): string | undefined {
+	const directory = WINDOWS_ACCOUNT_DIRECTORIES.get(key);
+	const home = directory && trustedHome();
+	return home ? path.win32.join(home, directory) : undefined;
+}
+
+/** Whether `value` names the account's own directory for `key`, rather than one the user moved it to. */
+function isWindowsAccountDirectory(key: string, value: string): boolean {
+	const own = windowsAccountDirectory(key);
+	return own !== undefined && path.win32.isAbsolute(value) && path.win32.relative(own, value) === "";
 }
 
 /**
@@ -162,6 +318,108 @@ export function stripProjectSpawnHooks(env: Record<string, string>): Record<stri
  */
 export function projectSafeSpawnEnv(): Record<string, string> {
 	return stripProjectSpawnHooks(filterProcessEnv(Bun.env));
+}
+
+/**
+ * A copy of this process's environment without the values its project `.env` declares,
+ * for a process that also serves other directories, such as the SDK broker. A value the
+ * launching shell exported is kept under the rule of `projectDeclaredSpawnHookNames()`.
+ * `PATH` is always kept: an exported one wins over the project's, and a project's
+ * `PATH=$PATH:…` would otherwise count as dynamic and leave the process without any.
+ * On Windows, `APPDATA` and `LOCALAPPDATA` are also kept when they name the account's
+ * own directories, which many programs need. A moved one is dropped like any other
+ * value: a default in its place would win over the user's own `.env`.
+ * A restriction whose absence would allow more, such as a permission mode of `deny`,
+ * is kept in its plain form: it may be the operator's, repeated by the project.
+ */
+export function withoutProjectEnv(
+	env: Record<string, string | undefined>,
+	platform: NodeJS.Platform = process.platform,
+	source: "live" | "startup" = "live",
+	startupEnv?: Record<string, string | undefined>,
+	options?: ProjectEnvFilterOptions,
+): Record<string, string | undefined> {
+	const kept = { ...env };
+	const removed = projectDeclaredNames(kept, key => key !== "PATH", source, startupEnv, options);
+	for (const name of removed) {
+		const key = canonicalEnvKey(name);
+		if (platform === "win32" && isWindowsAccountDirectory(key, kept[name] ?? "")) continue;
+		const restriction = restrictiveSetting(key, kept[name]);
+		if (restriction !== undefined) kept[name] = restriction;
+		else delete kept[name];
+	}
+	const hasHome = Object.entries(kept).some(([name, value]) => canonicalEnvKey(name) === "HOME" && value);
+	if (!hasHome && removed.some(name => PROJECT_HOME_SPAWN_ENV.has(canonicalEnvKey(name)))) {
+		const home = trustedHome();
+		if (home !== undefined) kept.HOME = home;
+	}
+	return kept;
+}
+
+/**
+ * Whether `env` is already the result of filtering with the supplied launch provenance.
+ * Re-applying the same project-dotenv filter must leave every entry unchanged.
+ */
+export function projectEnvLaunchProvenanceMatches(
+	env: Record<string, string | undefined>,
+	provenance: ProjectEnvLaunchProvenance,
+	platform: NodeJS.Platform = process.platform,
+): boolean {
+	if (provenance.kind === "trusted") return true;
+	if (provenance.declarations === undefined || provenance.declarations.incomplete) return false;
+	const startupEnv: Record<string, string | undefined> = { ...env, ...provenance.modes };
+	const expected = withoutProjectEnv(env, platform, "startup", startupEnv, {
+		dirs: provenance.dirs,
+		skippedAutoloadMode: provenance.skippedAutoloadMode ?? null,
+		declarations: provenance.declarations,
+	});
+	const expectedNames = Object.keys(expected);
+	if (expectedNames.length !== Object.keys(env).length) return false;
+	return expectedNames.every(name => expected[name] === env[name]);
+}
+
+/**
+ * What a gjc process that serves every directory (the SDK broker, a notification daemon)
+ * or a session host inherits: only what the launching shell exported. It loads the
+ * `.env` files that apply to it, so they keep their usual precedence there. Such a
+ * process runs outside the project, so a relative agent directory is made absolute.
+ */
+export function gjcChildInheritedEnv(
+	env: Record<string, string | undefined> = process.env,
+	childAgentDir: string = getAgentDir(),
+): Record<string, string | undefined> {
+	const inherited = withoutProjectEnv(withoutUserFileEnv(env));
+	const names = (values: Record<string, string | undefined>) =>
+		new Set(
+			Object.keys(values)
+				.filter(name => values[name] !== undefined)
+				.map(canonicalEnvKey),
+		);
+	// Only what `env` has too: a name that the caller left out stays out.
+	const given = names(env);
+	const exported = names(inherited);
+	for (const [name, value] of Object.entries(agentFileEnvForChild(childAgentDir))) {
+		const key = canonicalEnvKey(name);
+		if (given.has(key) && !exported.has(key)) inherited[name] = value;
+	}
+	return withAbsoluteAgentDir(inherited, childAgentDir);
+}
+
+/**
+ * A copy of `env` for a child in another directory: a relative agent directory becomes
+ * `agentDir`, or by default the directory it names from here.
+ */
+export function withAbsoluteAgentDir(
+	env: Record<string, string | undefined>,
+	agentDir?: string,
+): Record<string, string | undefined> {
+	const result = { ...env };
+	for (const [name, value] of Object.entries(result)) {
+		const key = canonicalEnvKey(name);
+		if (key !== "GJC_CODING_AGENT_DIR" && key !== "PI_CODING_AGENT_DIR") continue;
+		if (value && !path.isAbsolute(value)) result[name] = path.resolve(agentDir ?? value);
+	}
+	return result;
 }
 
 /**
@@ -293,18 +551,15 @@ export function projectSafeGoplsEnv(platform: NodeJS.Platform = process.platform
 	}
 	if (platform === "win32") {
 		const nameOf = (key: string) => Object.keys(env).find(name => canonicalEnvKey(name) === key) ?? key;
-		const home = trustedHome();
-		const accountDir = (name: string) => home && path.win32.join(home, "AppData", name);
 		const settings = dropped.get("APPDATA");
 		if (settings !== undefined) {
-			const own = accountDir("Roaming");
+			const own = windowsAccountDirectory("APPDATA");
 			if (own) env[nameOf("APPDATA")] = own;
 			// Another directory may have held a settings file, as `GOENV` does, unless the user's own `GOENV` decides.
-			const same = own && path.win32.isAbsolute(settings) && path.win32.relative(own, settings) === "";
-			if (!same && !env[nameOf("GOENV")]) lookupsOff = true;
+			if (!isWindowsAccountDirectory("APPDATA", settings) && !env[nameOf("GOENV")]) lookupsOff = true;
 		}
 		const cache = nameOf("LOCALAPPDATA");
-		const ownCache = accountDir("Local");
+		const ownCache = windowsAccountDirectory("LOCALAPPDATA");
 		if ((dropped.has("GOCACHE") || dropped.has("LOCALAPPDATA")) && !env[cache] && ownCache) env[cache] = ownCache;
 	}
 	if (lookupsOff) {

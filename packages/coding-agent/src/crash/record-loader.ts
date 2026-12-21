@@ -18,8 +18,10 @@ import {
 	type CrashProvenance,
 	computeCrashFingerprint,
 	computeCrashFingerprintV1,
+	computeCrashFingerprintV2,
 	computeHandledErrorFingerprint,
 	computeHandledErrorFingerprintV1,
+	computeHandledErrorFingerprintV2,
 	parseCrashRecordMarker,
 } from "@gajae-code/utils";
 
@@ -81,6 +83,7 @@ function computeCrashFingerprintForVersion(
 	handled: boolean,
 ): CrashFingerprint | undefined {
 	if (version === 1) return handled ? computeHandledErrorFingerprintV1(input) : computeCrashFingerprintV1(input);
+	if (version === 2) return handled ? computeHandledErrorFingerprintV2(input) : computeCrashFingerprintV2(input);
 	if (version === CRASH_FINGERPRINT_VERSION)
 		return handled ? computeHandledErrorFingerprint(input) : computeCrashFingerprint(input);
 	return undefined;

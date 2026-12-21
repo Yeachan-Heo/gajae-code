@@ -1,7 +1,11 @@
 Run the premise audit on the evidence bundle below and return the verdict through `yield`.
 {{#if imageCount}}
 
-The {{imageCount}} inline image(s) referenced by `userRequests[].images` are attached to this message, in reference order and deduplicated by `sha256`. They are part of the user's requests. Their `artifact://` ids name the audited session's store, not yours; judge the attached images instead of reading those ids.
+The {{imageCount}} inline image(s) referenced by `userRequests.entries[].images` are attached to this message, in reference order and deduplicated by content and MIME type. They are part of the user's requests. Their `artifact://` ids name the audited session's store, not yours; judge the attached images instead of reading those ids.
+{{/if}}
+{{#if unverifiedSeeds}}
+
+{{unverifiedSeeds}} earlier restart seed message(s) lacked verified provenance or appeared out of order. The original goal may be missing. Do not infer it from later work or treat a worker's brief as permission.
 {{/if}}
 {{#if omittedRequests}}
 

@@ -1,4 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { $ } from "bun";
 import { parse } from "yaml";
 import { planTargetedTasks } from "./ci-dev-affected";
 
@@ -82,6 +86,59 @@ function requiredEnvValue(value: WorkflowJob | WorkflowStep, key: string): strin
 
 
 describe("dev-ci Telegram daemon generation guard topology", () => {
+	test("integration gate rejects every non-success dependency and separates stack evidence", async () => {
+		const gate = requiredJob(await workflow(), "integration-gate");
+		expect(gate.needs).toEqual(["resolve-effective-base", "affected", "gjc-state-gates", "virtual-integration"]);
+		expect(gate.if).toContain("always()");
+		expect(gate["continue-on-error"]).toBeUndefined();
+		const check = namedStep(gate, "Require successful exact-candidate validation");
+		expect(check.if).toBeUndefined();
+		expect(check["continue-on-error"]).toBeUndefined();
+		const run = check.run;
+		if (!run) throw new Error("Missing integration gate script");
+		for (const dependency of gate.needs ?? []) {
+			for (const result of ["success", "failure", "cancelled", "skipped", ""]) {
+				const script = run.replace(/\$\{\{ needs\.([a-z-]+)\.result \}\}/g, (_, name: string) => name === dependency ? result : "success");
+				const execution = await $`bash -c ${script}`.quiet().nothrow();
+				expect({ dependency, result, passed: execution.exitCode === 0 }).toEqual({ dependency, result, passed: result === "success" });
+			}
+		}
+		const source = gate.name.replace(/^\$\{\{\s*|\s*\}\}$/g, "");
+		for (const [base, metadata, expected] of [
+			["dev", false, "Dev integration gate"],
+			["lower", false, "Advisory stack snapshot"],
+			["dev", true, "Not code evidence - integration gate skipped"],
+			["lower", true, "Not code evidence - integration gate skipped"],
+		] as const) {
+			const github = { event_name: "pull_request", base_ref: base, event: { action: metadata ? "edited" : "synchronize", changes: metadata ? { body: {} } : {} } };
+			expect(new Function("github", `return (${source});`)(github)).toBe(expected);
+		}
+		const summary = namedStep(gate, "Record validation snapshot");
+		expect(summary.env?.DEV_SHA).toBe("${{ needs.resolve-effective-base.outputs.effective_base_sha }}");
+		expect(summary.env?.TARGET_SHA).toBe("${{ github.event.pull_request.base.sha }}");
+		expect(summary.env?.HEAD_SHA).toBe("${{ github.event.pull_request.head.sha }}");
+		expect(summary.run).toContain("not a current-dev guarantee");
+	});
+
+	test("native stacked PRs run Dev CI and are validated against the dev integration base", async () => {
+		const d = await workflow();
+		const on = d.on as unknown as { pull_request: { branches?: string[]; "branches-ignore"?: string[] } };
+		expect(on.pull_request.branches).toBeUndefined();
+		expect(on.pull_request["branches-ignore"]).toEqual(["main"]);
+		const resolve = requiredJob(d, "resolve-effective-base");
+		// Must not be PR-only: downstream jobs need it, and a skipped need skips the push DAG.
+		expect(resolve.if).toBe(requiredJob(d, "affected-plan").if);
+		const run = namedStep(resolve, "Resolve effective base").run;
+		expect(run).toContain('if [ "$PR_BASE_REF" = "dev" ]; then\n  echo "effective_base_sha=$PR_BASE_SHA"');
+		expect(run).toContain('refs/heads/dev:refs/remotes/origin/dev');
+		expect(run).toContain('git merge-base --is-ancestor "$dev_sha" "$PR_HEAD_SHA"');
+		// Validate that target branch commits are included in the head
+		expect(run).toContain('git merge-base --is-ancestor "$PR_BASE_SHA" "$PR_HEAD_SHA"');
+		expect(run).not.toContain("${{");
+		for (const name of ["affected-plan", "telegram-daemon-generation", "affected-shards", "gjc-state-gates-relevance", "gjc-state-gates-matrix"])
+			expect(requiredJob(d, name).needs).toContain("resolve-effective-base");
+	});
+
 	test("metadata event matrix isolates concurrency and skips the entire code DAG, not the contract", async () => {
 		const document = await workflow();
 		if (!document.concurrency) throw new Error("Missing workflow concurrency");
@@ -147,7 +204,7 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 				const implicitSuccess = job.if?.includes("always()") || (job.needs ?? []).every(dependency => needs[dependency].result === "success");
 				const enabled = implicitSuccess && Boolean(evaluate(job.if ?? "true"));
 				if (enabled) scheduled.push(name);
-				needs[name] = { result: enabled ? "success" : "skipped", outputs: enabled ? { relevant: "true", has_native: "true", has_tasks: "true" } : {} };
+				needs[name] = { result: enabled ? "success" : "skipped", outputs: enabled ? { relevant: "true", has_native: "true", has_tasks: "true", has_fast_tasks: "true", has_native_tasks: "true", has_native_build: "true", native_build_matrix: JSON.stringify({ include: [] }) } : {} };
 			}
 			// Metadata-only edits skip the DAG entirely (no code changes).
 			if (scenario.skip) expect({ scenario: scenario.name, scheduled }).toEqual({ scenario: scenario.name, scheduled: [] });
@@ -155,6 +212,8 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 			else {
 				expect(scheduled).toContain("affected-plan");
 				expect(scheduled).toContain("affected-shards");
+				expect(scheduled).toContain("affected-fast-shards");
+				expect(scheduled).toContain("native-build");
 				expect(scheduled).toContain("gjc-state-gates-matrix");
 			}
 		}
@@ -290,7 +349,7 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 		expect(requiredEnvValue(guard, "GITHUB_HEAD_SHA")).toContain("github.event.pull_request.head.sha");
 		expect(requiredEnvValue(guard, "GITHUB_HEAD_SHA")).toContain("github.sha");
 
-		const baseExpression = "${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'workflow_dispatch' && inputs.base_sha || github.event.before }}";
+		const baseExpression = "${{ (github.event_name == 'pull_request' && needs.resolve-effective-base.outputs.effective_base_sha) || (github.event_name == 'workflow_dispatch' && inputs.base_sha) || github.event.before }}";
 		// All consumers of the affected plan use the identical event-specific base
 		// expression. In particular, dispatch cannot plan/shard one range while the
 		// daemon guard validates another.
@@ -315,7 +374,7 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 	test("binds stable virtual integration admission to an authoritative terminal-green base", async () => {
 		const d = await workflow();
 		const virtual = requiredJob(d, "virtual-integration");
-		expect(virtual.needs).toEqual(["affected-plan", "affected"]);
+		expect(virtual.needs).toEqual(["affected-plan", "affected", "native-build"]);
 		expect(virtual.if).toBe("${{ always() && ((github.event_name == 'pull_request' && needs.affected.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.head_sha != '')) }}");
 		expect(requiredEnvValue(virtual, "CI_VI_HEAD_SHA")).toBe("${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.head_sha }}");
 		expect(requiredEnvValue(virtual, "CI_VI_REQUIRED")).toBe("${{ github.event_name == 'workflow_dispatch' && 'true' || needs.affected-plan.outputs.has_risk_canaries }}");
@@ -402,24 +461,53 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 	});
 	test("builds and restores Linux native addons before GJC state-gate shards", async () => {
 		const d = await workflow();
-		const native = requiredJob(d, "gjc-state-gates-native");
+		const native = requiredJob(d, "native-build");
 		const matrix = requiredJob(d, "gjc-state-gates-matrix");
+		expect(native.needs).toEqual(["affected-plan"]);
+		expect(native.if).toBe("${{ needs.affected-plan.outputs.has_native_build == 'true' }}");
+		const nativeStrategy = (d.jobs["native-build"] as unknown as { strategy?: { matrix?: string } }).strategy;
+		expect(nativeStrategy?.matrix).toContain("needs.affected-plan.outputs.native_build_matrix");
 		expect(native.steps.some(step => step.uses?.includes("actions/checkout"))).toBe(true);
 		expect(native.steps.some(step => step.uses?.includes("dtolnay/rust-toolchain"))).toBe(true);
-		const build = namedStep(native, "Build required Linux native addon variants");
+		const restore = namedStep(native, "Restore validated native addon cache");
+		expect(restore.uses).toContain("actions/cache/restore");
+		const restoreKey = String(restore.with?.key);
+		expect(restoreKey).toContain("native-addon-v1-${{ matrix.target }}-${{ hashFiles(");
+		const cacheInputs = restoreKey.match(/hashFiles\(([^)]*)\)/)?.[1] ?? "";
+		for (const input of [
+			"package.json",
+			"bun.lock",
+			"bunfig.toml",
+			".github/darwin-arm64/.bun-version",
+			"crates/**",
+			"Cargo.toml",
+			"Cargo.lock",
+			"rust-toolchain.toml",
+			".cargo/**",
+			"packages/natives/package.json",
+			"packages/natives/scripts/**",
+			"packages/natives/native/index.d.ts",
+			"scripts/ci-build-native.ts",
+		]) {
+			expect(cacheInputs).toContain(`'${input}'`);
+		}
+		const build = namedStep(native, "Build required native addon variant");
 		expect(build.run).toBe("bun run ci:build:native");
-		expect(requiredEnvValue(build, "TARGET_PLATFORM")).toBe("linux");
-		expect(requiredEnvValue(build, "TARGET_ARCH")).toBe("x64");
-		expect(requiredEnvValue(build, "TARGET_VARIANTS")).toBe("baseline modern");
-		const verify = namedStep(native, "Verify required native addon variants");
-		expect(verify.run).toContain("pi_natives.linux-x64-baseline.node");
-		expect(verify.run).toContain("pi_natives.linux-x64-modern.node");
-		const upload = namedStep(native, "Upload state-gate native addon(s)");
-		expect(upload.with?.name).toBe("dev-state-gates-native-${{ github.run_id }}");
-		expect(native.needs).toEqual(["gjc-state-gates-relevance"]);
-		expect(matrix.needs).toEqual(["gjc-state-gates-relevance", "gjc-state-gates-native"]);
+		expect(requiredEnvValue(build, "TARGET_PLATFORM")).toBe("${{ matrix.platform }}");
+		expect(requiredEnvValue(build, "TARGET_ARCH")).toBe("${{ matrix.arch }}");
+		expect(requiredEnvValue(build, "TARGET_VARIANTS")).toBe("${{ matrix.variant }}");
+		const verify = namedStep(native, "Verify required native addon variant");
+		expect(verify.run).toContain("matrix.addon");
+		expect(verify.run).toContain("--rebuild-from-sidecars packages/natives/native");
+		expect(verify.run).toContain("--verify packages/natives/native");
+		const save = namedStep(native, "Save validated native addon cache");
+		expect(String(save.if)).toContain("github.ref == 'refs/heads/dev'");
+		expect(String(save.with?.key)).toBe(restoreKey);
+		const upload = namedStep(native, "Upload native addon");
+		expect(upload.with?.name).toBe("dev-native-${{ github.run_id }}-${{ matrix.target }}");
+		expect(matrix.needs).toEqual(["gjc-state-gates-relevance", "native-build", "resolve-effective-base"]);
 		const download = namedStep(matrix, "Download state-gate native addon(s)");
-		expect(download.with?.name).toBe("dev-state-gates-native-${{ github.run_id }}");
+		expect(download.with?.pattern).toBe("dev-native-${{ github.run_id }}-linux-x64-*");
 		expect(download.with?.path).toBe("packages/natives/native");
 		const matrixVerify = namedStep(matrix, "Verify state-gate native addon variants");
 		expect(matrixVerify.run).toContain("pi_natives.linux-x64-baseline.node");
@@ -486,7 +574,7 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 		// The planner's own `ci-selftest` command is the definition this fixed rail
 		// mirrors, so compare against it: a seventh meta test added to the planner
 		// must not leave the independent rail running yesterday's six.
-		const plannerSelftest = planTargetedTasks(["scripts/dev-ci-guard-topology.test.ts"], [], []).find(task => task.key === "ci-selftest");
+		const plannerSelftest = (await planTargetedTasks(["scripts/dev-ci-guard-topology.test.ts"], [], [])).find(task => task.key === "ci-selftest");
 		expect(plannerSelftest?.command.slice(2)).toEqual(
 			invocation
 				.trim()
@@ -509,4 +597,129 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 		expect(meta["continue-on-error"]).toBeUndefined();
 	});
 
+});
+
+
+async function resolverScript(): Promise<string> {
+	const run = namedStep(requiredJob(await workflow(), "resolve-effective-base"), "Resolve effective base").run;
+	if (!run) throw new Error("Missing resolve-effective-base run script");
+	return run;
+}
+
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+	await Promise.all(tempDirs.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
+});
+
+/**
+ * Builds a served repository with dev at D and a lower stack branch whose tip T
+ * advanced past the commit A the upper layer was cut from. `upperWithDev` merges D
+ * into the upper layer but not T; `upperWithBoth` also merges T.
+ */
+async function stackedRepository(): Promise<{ root: string; shas: Record<string, string> }> {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "dev-ci-stacked-"));
+	tempDirs.push(root);
+	const work = path.join(root, "work");
+	await fs.mkdir(work);
+	const git = (...args: string[]) =>
+		$`git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false ${args}`.cwd(work).quiet();
+	const commit = async (file: string): Promise<string> => {
+		await Bun.write(path.join(work, file), file);
+		await git("add", file);
+		await git("commit", "-q", "-m", file);
+		return (await git("rev-parse", "HEAD")).text().trim();
+	};
+	await git("init", "-q", "-b", "dev");
+	await commit("base");
+	await git("checkout", "-q", "-b", "lower");
+	const lowerStart = await commit("lower-a");
+	await git("checkout", "-q", "-b", "upper");
+	await commit("upper");
+	await git("checkout", "-q", "lower");
+	const lowerTip = await commit("lower-t");
+	await git("checkout", "-q", "dev");
+	const devTip = await commit("dev-d");
+	await git("checkout", "-q", "upper");
+	await git("merge", "-q", "--no-edit", "dev");
+	const upperWithDev = (await git("rev-parse", "HEAD")).text().trim();
+	await git("merge", "-q", "--no-edit", "lower");
+	const upperWithBoth = (await git("rev-parse", "HEAD")).text().trim();
+	await git("checkout", "-q", "-b", "stale", lowerStart);
+	const upperWithoutDev = await commit("stale");
+
+	const served = path.join(root, "repo.git");
+	await $`git clone -q --bare ${work} ${served}`.quiet();
+	await $`git -C ${served} config uploadpack.allowAnySHA1InWant true`.quiet();
+	await $`git -C ${served} config uploadpack.allowFilter true`.quiet();
+	return { root, shas: { lowerTip, devTip, upperWithDev, upperWithBoth, upperWithoutDev } };
+}
+
+async function resolve(
+	root: string,
+	env: { PR_BASE_REF: string; PR_BASE_SHA: string; PR_HEAD_SHA: string },
+): Promise<{ exitCode: number; output: string; log: string }> {
+	const cwd = await fs.mkdtemp(path.join(root, "runner-"));
+	const outputFile = path.join(cwd, "..", `${path.basename(cwd)}.out`);
+	await Bun.write(outputFile, "");
+	const result = await $`bash -c ${await resolverScript()}`
+		.cwd(cwd)
+		.env({
+			...process.env,
+			...env,
+			EVENT_NAME: "pull_request",
+			GITHUB_OUTPUT: outputFile,
+			GITHUB_SERVER_URL: `file://${root}`,
+			GITHUB_REPOSITORY: "repo",
+		})
+		.quiet()
+		.nothrow();
+	return { exitCode: result.exitCode, output: await Bun.file(outputFile).text(), log: `${result.stdout}${result.stderr}` };
+}
+
+describe("dev-ci resolve-effective-base", () => {
+	test("uses dev as the comparison base when the stacked head contains dev and its target tip", async () => {
+		const { root, shas } = await stackedRepository();
+		const result = await resolve(root, {
+			PR_BASE_REF: "lower",
+			PR_BASE_SHA: shas.lowerTip,
+			PR_HEAD_SHA: shas.upperWithBoth,
+		});
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toBe(`effective_base_sha=${shas.devTip}\n`);
+	});
+
+	test("rejects a stacked head that contains dev but not its advanced target", async () => {
+		const { root, shas } = await stackedRepository();
+		const result = await resolve(root, {
+			PR_BASE_REF: "lower",
+			PR_BASE_SHA: shas.lowerTip,
+			PR_HEAD_SHA: shas.upperWithDev,
+		});
+		expect(result.exitCode).toBe(1);
+		expect(result.output).toBe("");
+		expect(result.log).toContain(`does not contain target lower at ${shas.lowerTip}`);
+	});
+
+	test("rejects a stacked head that does not contain current dev", async () => {
+		const { root, shas } = await stackedRepository();
+		const result = await resolve(root, {
+			PR_BASE_REF: "lower",
+			PR_BASE_SHA: shas.lowerTip,
+			PR_HEAD_SHA: shas.upperWithoutDev,
+		});
+		expect(result.exitCode).toBe(1);
+		expect(result.log).toContain(`does not contain current dev ${shas.devTip}`);
+	});
+
+	test("keeps the event base for PRs that target dev", async () => {
+		const { root, shas } = await stackedRepository();
+		const result = await resolve(root, {
+			PR_BASE_REF: "dev",
+			PR_BASE_SHA: shas.devTip,
+			PR_HEAD_SHA: shas.upperWithDev,
+		});
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toBe(`effective_base_sha=${shas.devTip}\n`);
+	});
 });

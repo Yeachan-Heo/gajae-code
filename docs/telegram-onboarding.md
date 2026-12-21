@@ -367,7 +367,7 @@ Reply paths:
     a definite rich rejection use the existing correlated HTML delivery.
     Ambiguous rich outcomes never retry or fall back; `/rich off` keeps HTML-only
     behavior.
-- send paired-chat lifecycle commands from the Telegram command menu or by typing:
+- send paired-chat lifecycle commands from the Telegram command menu or by typing. Give folders as an absolute path or one that starts with `~/`:
   - `/session_create path <dir>`
   - `/session_create worktree <repo> <branch>`
   - `/session_create dir <newdir>`

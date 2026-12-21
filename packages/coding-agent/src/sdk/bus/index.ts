@@ -648,14 +648,18 @@ type PreparedDirectControl =
 			status: "queued";
 			ordinal: number;
 			/** Exact proof retained from a previously published route, if any. */
-			terminalProof?: "retired" | "already_terminal";
+			terminalProof?: "retired" | "already_terminal" | "not_published";
 	  };
 
 interface DirectControlPreparationLease {
 	gateId: string;
-	presentation: UnattendedGatePresentation;
-	presentationGeneration: number;
+	/** Absent when the gate was never presented natively (SDK-only session). */
+	presentation?: UnattendedGatePresentation;
+	presentationGeneration?: number;
 	sourceEpoch?: number;
+	/** Unpublished leases bind to the source lifetime and the gate's presentation generation. */
+	sourceLifetime?: number;
+	gateGeneration?: number;
 }
 
 function parseRetireStatus(status: string): RetireStatus {
@@ -683,7 +687,9 @@ export class PresentationArbiter {
 	/** Retained presentation identity generations fence same-gate replays. */
 	private readonly presentationGenerations = new WeakMap<UnattendedGatePresentation, number>();
 	private readonly presentationSourceEpochs = new WeakMap<UnattendedGatePresentation, number | undefined>();
+	private readonly gateRetentionGenerations = new Map<string, number>();
 	private presentationGeneration = 0;
+	private sourceLifetime = 0;
 	/** Explicit terminal proof for a direct control fenced before native publication. */
 	private readonly queuedDirectControls = new Set<string>();
 	/** Retained presentations that must wait for committed notification policy. */
@@ -825,24 +831,40 @@ export class PresentationArbiter {
 
 	#bindDirectControl(
 		gateId: string,
-		presentation: UnattendedGatePresentation,
+		presentation: UnattendedGatePresentation | undefined,
 		prepared: PreparedDirectControl,
 	): PreparedDirectControl {
-		const presentationGeneration = this.presentationGenerations.get(presentation);
-		if (presentationGeneration === undefined)
+		const presentationGeneration = presentation ? this.presentationGenerations.get(presentation) : undefined;
+		if (presentation && presentationGeneration === undefined)
 			throw new Error(`workflow gate ${gateId} presentation lacks a retention generation`);
-		this.directControlPreparations.set(prepared, {
-			gateId,
-			presentation,
-			presentationGeneration,
-			sourceEpoch: this.presentationSourceEpochs.get(presentation),
-		});
+		this.directControlPreparations.set(
+			prepared,
+			presentation
+				? {
+						gateId,
+						presentation,
+						presentationGeneration,
+						sourceEpoch: this.presentationSourceEpochs.get(presentation),
+					}
+				: {
+						gateId,
+						sourceLifetime: this.sourceLifetime,
+						gateGeneration: this.gateRetentionGenerations.get(gateId) ?? 0,
+					},
+		);
 		return prepared;
 	}
 
 	#isCurrentDirectControl(gateId: string, prepared: PreparedDirectControl): boolean {
 		const lease = this.directControlPreparations.get(prepared);
 		if (!lease || lease.gateId !== gateId) return false;
+		if (!lease.presentation) {
+			return (
+				lease.sourceLifetime === this.sourceLifetime &&
+				lease.gateGeneration === (this.gateRetentionGenerations.get(gateId) ?? 0) &&
+				!this.presentations.has(gateId)
+			);
+		}
 		const presentation = this.presentations.get(gateId);
 		return (
 			presentation === lease.presentation &&
@@ -875,10 +897,25 @@ export class PresentationArbiter {
 			if (!presentation) return { status: "stale" };
 			return this.#bindDirectControl(gateId, presentation, { status, ordinal });
 		}
-		if (!presentation || ordinal < 0 || this.directControls.has(gateId)) return { status: "stale" };
 		const terminalProof = this.retiredProofs.get(gateId);
 		if (terminalProof !== "retired" && terminalProof !== "already_terminal" && this.publishedGateIds.has(gateId))
 			return { status: "stale" };
+		if (!presentation) {
+			// SDK-only sessions can list a durable gate without ever publishing a
+			// native presentation. Queue an explicitly unpublished direct control and
+			// leave the durable terminalization seam as the resolution authority.
+			if (this.directControls.has(gateId)) return { status: "stale" };
+			const queuedOrdinal = ordinal >= 0 ? ordinal : 0;
+			this.directControls.set(gateId, queuedOrdinal);
+			this.queuedDirectControls.add(gateId);
+			return this.#bindDirectControl(gateId, undefined, {
+				status: "queued",
+				ordinal: queuedOrdinal,
+				terminalProof:
+					terminalProof === "retired" || terminalProof === "already_terminal" ? terminalProof : "not_published",
+			});
+		}
+		if (ordinal < 0 || this.directControls.has(gateId)) return { status: "stale" };
 		// Fence the queued entry before awaiting durable resolution; promotion cannot
 		// republish it until the control has a known terminal outcome.
 		this.directControls.set(gateId, ordinal);
@@ -949,6 +986,12 @@ export class PresentationArbiter {
 			this.deferredPublications.delete(presentation.gateId);
 		}
 		const existing = this.presentations.get(presentation.gateId);
+		if (!existing && this.directControls.has(presentation.gateId)) {
+			// A new presentation supersedes an unpublished direct-control fence; the
+			// old lease is invalidated by the gate retention generation below.
+			this.directControls.delete(presentation.gateId);
+			this.queuedDirectControls.delete(presentation.gateId);
+		}
 		if (
 			existing &&
 			this.active?.gateId === presentation.gateId &&
@@ -975,6 +1018,10 @@ export class PresentationArbiter {
 			);
 		}
 		if (!alreadyPresent) this.queue.push(presentation.gateId);
+		this.gateRetentionGenerations.set(
+			presentation.gateId,
+			(this.gateRetentionGenerations.get(presentation.gateId) ?? 0) + 1,
+		);
 		this.presentationGenerations.set(presentation, ++this.presentationGeneration);
 		this.presentationSourceEpochs.set(presentation, options.sourceEpoch);
 		this.presentations.set(presentation.gateId, presentation);
@@ -1256,7 +1303,10 @@ export class PresentationArbiter {
 	dispose(): void {
 		const publicationSuspended = this.publicationSuspended;
 		this.publicationSuspended = true;
+		this.sourceLifetime += 1;
 		for (const gateId of [...this.presentations.keys()]) this.cancel(gateId, "session_shutdown");
+		this.directControls.clear();
+		this.queuedDirectControls.clear();
 		this.deferredPublications.clear();
 		this.publicationSuspended = publicationSuspended;
 	}
@@ -2406,8 +2456,10 @@ function registerInteractiveAnswerSource(
 	id: string,
 	pendingInteractive: Map<string, PendingInteractiveAsk>,
 	presentationArbiter: PresentationArbiter,
+	bridgesWorkflowGates: () => boolean,
 ): () => void {
 	return registerAskAnswerSource(id, {
+		bridgesWorkflowGates,
 		awaitAnswer(question, options, signal) {
 			const result = this.awaitAnswerRequest?.({ question, options, interaction: "selector", controls: [] }, signal);
 			if (!result) return Promise.resolve(undefined);
@@ -4605,6 +4657,7 @@ export function createNotificationsExtension(
 		masterOwnerSessionId?: string;
 		/** Called after each host broker registration, for every session this host serves across switches. */
 		onBrokerRegistered?: (sessionId: string, endpointGeneration: number) => void;
+		onRuntimeReady?: (sessionId: string, isActive: () => boolean) => void;
 		onSdkRequest?: (kind: "control" | "query", connectionId: string, frame: Record<string, unknown>) => void;
 		/**
 		 * Runs one `/btw` side turn. `contextExchanges` are earlier side exchanges, oldest first, that
@@ -9231,6 +9284,15 @@ export function createNotificationsExtension(
 		const startSettled = Promise.withResolvers<SessionStartResult>();
 		sessionStartPromises.set(id, startSettled.promise);
 		const finishStartup = (result: SessionStartResult): void => {
+			if (result.status === "started" && activeRuntimeId === id && runtimes.get(id) === initializedRuntime)
+				options.onRuntimeReady?.(
+					id,
+					() =>
+						activeRuntimeId === id &&
+						runtimes.get(id) === initializedRuntime &&
+						!initializedRuntime.hostStopped &&
+						!initializedRuntime.inboundFenced,
+				);
 			if (lifecycleRequired) {
 				if (result.status === "started") lifecycleStartupCapability?.settleStarted();
 				else
@@ -10134,6 +10196,7 @@ export function createNotificationsExtension(
 					runtime.id,
 					pendingInteractive,
 					gatePresentations,
+					() => runtime.workflowGate !== undefined,
 				);
 				runtime.disposeFileSink = registerTelegramFileSink(runtime.id, async file => {
 					const generation = runtime.policyGeneration;

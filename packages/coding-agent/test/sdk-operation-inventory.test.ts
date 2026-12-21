@@ -41,8 +41,8 @@ afterEach(async () => {
 
 describe("SDK operation inventory", () => {
 	it("has complete typed operation and adapter coverage", () => {
-		expect(OPERATIONS.filter(operation => operation.kind === "control")).toHaveLength(89);
-		expect(OPERATIONS.filter(operation => operation.kind === "global")).toHaveLength(11);
+		expect(OPERATIONS.filter(operation => operation.kind === "control")).toHaveLength(90);
+		expect(OPERATIONS.filter(operation => operation.kind === "global")).toHaveLength(13);
 		expect(OPERATIONS.filter(operation => operation.kind === "query")).toHaveLength(51);
 		expect(OPERATIONS.filter(operation => operation.kind === "reverse")).toHaveLength(6);
 		expect(findOperation("query", "ask.requests.list")).toMatchObject({
@@ -190,6 +190,7 @@ describe("SDK operation inventory", () => {
 			C62: "control:model.select",
 			C63: "control:model.profile.select",
 			C64: "control:config.write",
+			C93: "control:model.defaults.write",
 			C84: "control:session.revise",
 			C85: "control:auth.accounts.remove",
 			C86: "control:auth.import.discover",
@@ -208,6 +209,8 @@ describe("SDK operation inventory", () => {
 			G09: "global:session.spawn",
 			G10: "global:session.lookup",
 			G11: "global:session.revise",
+			G12: "global:session.exit_receipt",
+			G13: "global:session.acknowledge_exit_receipt",
 			Q01: "query:transcript.list",
 			Q02: "query:transcript.body",
 			Q03: "query:context.get",

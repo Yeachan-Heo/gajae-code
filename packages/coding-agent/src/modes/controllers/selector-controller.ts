@@ -11,6 +11,7 @@ import {
 	type Model,
 	resolveOAuthStorageProvider,
 } from "@gajae-code/ai/core";
+import { checkOpenCodexStatus } from "@gajae-code/ai/providers/openai-opencodex-responses";
 import { getOAuthProviders } from "@gajae-code/ai/utils/oauth";
 import type { OAuthProvider } from "@gajae-code/ai/utils/oauth/types";
 import type { Component, OverlayHandle, SlashCommand } from "@gajae-code/tui";
@@ -33,7 +34,7 @@ import {
 import { formatModelProfileDisplayLabel, recommendModelProfileForProvider } from "../../config/model-profiles";
 import { GJC_MODEL_ASSIGNMENT_TARGETS, type GjcModelAssignmentTargetId } from "../../config/model-registry";
 import { formatModelSelectorValue } from "../../config/model-resolver";
-import { selectorHead } from "../../config/model-selector-value";
+import { type ModelSelectorValue, normalizeModelSelectorValue, selectorHead } from "../../config/model-selector-value";
 import type { ModelProfileConfig } from "../../config/models-config-schema";
 import { type Settings, settings } from "../../config/settings";
 import type { SettingValue } from "../../config/settings-schema";
@@ -84,6 +85,7 @@ import type {
 import { CREDENTIAL_STORE_UNREADABLE_MESSAGE } from "../../session/credential-store-errors";
 import { probeHeldSessions, resolveSessionOwnership } from "../../session/internal/session-claim-set";
 import { operatorErrorMessage } from "../../session/operator-error-message";
+import { excludeMetadataOnlySessions } from "../../session/resume-picker-filter";
 import { checkSessionHandover, handOverSession, type SessionHandoverCheck } from "../../session/session-handover";
 import { type SessionInfo, SessionManager } from "../../session/session-manager";
 import { getTreeForInternalRead } from "../../session/session-manager-internal";
@@ -110,6 +112,7 @@ import {
 	logCredentialAutoImportFailures,
 	runExternalCredentialAutoImport,
 } from "../../setup/credential-auto-import";
+import { calculateTokensPerSecond } from "../components/status-line/token-rate";
 
 function credentialStoreOperationError(action: "Login" | "Logout", error: unknown): string {
 	const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
@@ -516,10 +519,12 @@ export class SelectorController {
 	refreshConfiguration(): void {
 		if (this.ctx.isStopped?.()) return;
 		this.#applyStatusLineSettings();
+		const activeModelProfile = this.ctx.session.getActiveModelProfile();
 		this.#modelSelector?.refreshRoleAssignments({
 			currentModel: this.ctx.session.model,
 			currentThinkingLevel: this.ctx.session.thinkingLevel,
-			activeModelProfile: this.ctx.session.getActiveModelProfile(),
+			activeModelProfile,
+			configuredDefaultChain: activeModelProfile ? this.ctx.session.getConfiguredModelChain?.("default") : undefined,
 		});
 		this.#modelSelector?.refreshPresetProfiles();
 		this.#settingsSelector?.refreshFromConfiguration([...this.ctx.session.modelRegistry.getModelProfiles().keys()]);
@@ -869,11 +874,12 @@ export class SelectorController {
 		const activeProfile = this.ctx.session.getActiveModelProfile?.();
 		let deletedProfile: ModelProfileConfig | undefined;
 		const refreshSelectorState = (refreshedProfileName?: string): void => {
+			const activeProfile = this.ctx.session.getActiveModelProfile?.();
 			modelSelector.refreshRoleAssignments({
 				currentModel: this.ctx.session.model,
 				currentThinkingLevel: this.ctx.session.thinkingLevel,
-				activeModelProfile:
-					this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default"),
+				activeModelProfile: activeProfile,
+				configuredDefaultChain: activeProfile ? this.ctx.session.getConfiguredModelChain?.("default") : undefined,
 			});
 			modelSelector.refreshPresetProfiles(refreshedProfileName);
 		};
@@ -1687,15 +1693,35 @@ export class SelectorController {
 		await this.#runSmartRoutingIntent("Toggle", () => this.#smartRouting.setAutoroutingEnabled(enabled));
 	}
 
+	#shouldRefreshDefaultModelChain(chain: readonly string[]): boolean {
+		const activeProfile = this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default");
+		if (activeProfile !== undefined) return false;
+		const chainState = this.ctx.session.getConfiguredModelChainState?.("default");
+		if (
+			chainState &&
+			(chainState.identity !== undefined ||
+				chainState.origin === "profile-activation" ||
+				chainState.origin === "startup-override" ||
+				chainState.origin === "runtime")
+		) {
+			return false;
+		}
+		const effectiveDefault = normalizeModelSelectorValue(this.ctx.settings.getModelRole("default"));
+		return util.isDeepStrictEqual(effectiveDefault, [...chain]);
+	}
+
 	showModelSelector(options?: { temporaryOnly?: boolean; smartRoutingOnly?: boolean }): void {
 		this.showSelector(done => {
 			let modelSelector: ModelSelectorComponent;
 			const refreshRoleAssignments = () => {
+				const activeProfile = this.ctx.session.getActiveModelProfile?.();
 				modelSelector.refreshRoleAssignments({
 					currentModel: this.ctx.session.model,
 					currentThinkingLevel: this.ctx.session.thinkingLevel,
-					activeModelProfile:
-						this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default"),
+					activeModelProfile: activeProfile,
+					configuredDefaultChain: activeProfile
+						? this.ctx.session.getConfiguredModelChain?.("default")
+						: undefined,
 				});
 			};
 			modelSelector = new ModelSelectorComponent(
@@ -1898,11 +1924,14 @@ export class SelectorController {
 									this.#defaultModelChangePending = false;
 								}
 							}
+							const activeProfile = this.ctx.session.getActiveModelProfile?.();
 							modelSelector.refreshRoleAssignments({
 								currentModel: this.ctx.session.model,
 								currentThinkingLevel: this.ctx.session.thinkingLevel,
-								activeModelProfile:
-									this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default"),
+								activeModelProfile: activeProfile,
+								configuredDefaultChain: activeProfile
+									? this.ctx.session.getConfiguredModelChain?.("default")
+									: undefined,
 							});
 							// A DEFAULT pick awaited setModel: a newer recorded choice keeps the MRU head.
 							if (defaultUsageSequence !== undefined)
@@ -2032,17 +2061,148 @@ export class SelectorController {
 				},
 				{
 					...options,
+					rolesFirst: true,
 					// The selector replaces the composer, outside the anchored transcript.
 					renderScope: "layout",
 					sessionId: this.ctx.session.credentialSessionId,
 					currentThinkingLevel: this.ctx.session.thinkingLevel,
-					activeModelProfile:
-						this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default"),
+					activeModelProfile: this.ctx.session.getActiveModelProfile?.(),
+					configuredDefaultChain: this.ctx.session.getActiveModelProfile?.()
+						? this.ctx.session.getConfiguredModelChain?.("default")
+						: undefined,
+					roleRate: model => {
+						const last = this.ctx.session.messages.findLast(
+							message =>
+								message.role === "assistant" &&
+								message.provider === model.provider &&
+								message.model === model.id &&
+								message.stopReason !== "error" &&
+								message.stopReason !== "aborted",
+						);
+						return last?.role === "assistant" ? calculateTokensPerSecond([last], false) : null;
+					},
+					onRoleDefaultsChanged: async change => {
+						let materialized = false;
+						if (change.role && change.target && change.chain) {
+							const targetId = change.role as GjcModelAssignmentTargetId;
+							if (Object.hasOwn(GJC_MODEL_ASSIGNMENT_TARGETS, targetId)) {
+								const value: ModelSelectorValue | null =
+									change.chain.length === 0
+										? null
+										: change.chain.length === 1
+											? change.chain[0]!
+											: [...change.chain];
+								materialized = await materializeActiveModelProfileAssignments({
+									session: this.ctx.session,
+									settings: this.ctx.settings,
+									observedOwnership: readDurableModelProfileOwnership(this.ctx.settings),
+									assignments: new Map([[targetId, value]]),
+								});
+							}
+						}
+						if (
+							!materialized &&
+							change.role === "default" &&
+							change.target === "modelRoles" &&
+							change.chain &&
+							this.#shouldRefreshDefaultModelChain(change.chain)
+						) {
+							this.ctx.session.setConfiguredModelChain?.("default", change.chain, "modelRoles");
+						}
+						refreshRoleAssignments();
+						this.ctx.statusLine.invalidate();
+						this.ctx.updateEditorBorderColor();
+						await this.ctx.notifyConfigChanged?.();
+						this.ctx.ui.requestRender();
+					},
+					onProfileRoleChainCommit: async change => {
+						const role = change.role as GjcModelAssignmentTargetId;
+						const target = GJC_MODEL_ASSIGNMENT_TARGETS[role];
+						if (!target || target.settingsPath !== change.target) return false;
+						const observedOwnership = readDurableModelProfileOwnership(this.ctx.settings);
+						const validateCurrent = (current?: Readonly<Record<string, unknown>>) => {
+							if (this.ctx.session.getActiveModelProfile?.() !== change.profileIdentity) {
+								throw new Error("Active model profile changed before save");
+							}
+							const activeProfile = this.ctx.session.getActiveModelProfile?.();
+							const configuredDefaultChain = activeProfile
+								? this.ctx.session.getConfiguredModelChain?.("default")
+								: undefined;
+							const effective =
+								role === "default" && configuredDefaultChain && configuredDefaultChain.length > 0
+									? configuredDefaultChain
+									: target.settingsPath === "modelRoles"
+										? this.ctx.settings.getModelRole(role)
+										: this.ctx.settings.get("task.agentModelOverrides")[role];
+							if (!util.isDeepStrictEqual(normalizeModelSelectorValue(effective), change.expectedChain))
+								throw new Error("Role chain changed before save");
+							if (!current) return;
+							const rawTask = current.task;
+							const rawRecord =
+								target.settingsPath === "modelRoles"
+									? current.modelRoles
+									: (current["task.agentModelOverrides"] ??
+										(rawTask && typeof rawTask === "object" && !Array.isArray(rawTask)
+											? (rawTask as Record<string, unknown>).agentModelOverrides
+											: undefined));
+							const rawValue =
+								rawRecord && typeof rawRecord === "object" && !Array.isArray(rawRecord)
+									? (rawRecord as Record<string, unknown>)[role]
+									: undefined;
+							const normalizedRaw =
+								typeof rawValue === "string" || Array.isArray(rawValue)
+									? normalizeModelSelectorValue(rawValue as string | readonly string[])
+									: [];
+							if (!util.isDeepStrictEqual(normalizedRaw, change.expectedGlobalChain))
+								throw new Error("Role chain changed before save");
+						};
+						const assignments = new Map<GjcModelAssignmentTargetId, string | string[]>();
+						const clearRoles: GjcModelAssignmentTargetId[] = [];
+						if (change.chain.length === 0) clearRoles.push(role);
+						else assignments.set(role, change.chain.length === 1 ? change.chain[0]! : [...change.chain]);
+						const materialized = await materializeActiveModelProfileAssignments({
+							session: this.ctx.session,
+							settings: this.ctx.settings,
+							observedOwnership,
+							assignments,
+							clearRoles,
+							validateCurrent,
+						});
+						if (!materialized) {
+							await commitModelAssignments(
+								this.ctx.settings,
+								assignments,
+								observedOwnership,
+								validateCurrent,
+								clearRoles,
+							);
+							this.ctx.session.markProfileRoleOverrideManual?.(target.settingsPath, role);
+							if (role === "default" && target.settingsPath === "modelRoles") {
+								// A resumed session-only profile restores its identity but not its runtime
+								// activation, so materialization falls back to global settings. Keep the
+								// session-configured fallback chain synchronized with the saved edit.
+								const chainState = this.ctx.session.getConfiguredModelChainState?.("default");
+								this.ctx.session.setConfiguredModelChain?.(
+									"default",
+									change.chain,
+									chainState?.origin ?? "profile-activation",
+									chainState?.identity ?? this.ctx.session.getActiveModelProfile?.(),
+									chainState?.explicitHead ?? true,
+								);
+							}
+						}
+						return true;
+					},
 					isFastForProvider: (provider, supportsServiceTier) =>
 						this.ctx.session.isFastForProvider(provider, supportsServiceTier),
 					isFastForSubagentProvider: (provider, supportsServiceTier) =>
 						this.ctx.session.isFastForSubagentProvider(provider, supportsServiceTier),
 					isCurrentModelFastModeActive: () => this.ctx.session.isFastModeActive(),
+					isUltrafastForProvider: (provider, supportsUltrafastTier) =>
+						this.ctx.session.isUltrafastForProvider(provider, supportsUltrafastTier),
+					isUltrafastForSubagentProvider: (provider, supportsUltrafastTier) =>
+						this.ctx.session.isUltrafastForSubagentProvider(provider, supportsUltrafastTier),
+					isCurrentModelUltrafastActive: () => this.ctx.session.isUltrafastActive(),
 					smartRoutingPreview: draft => this.previewSmartRouting(draft),
 					smartRoutingDiscardPreview: preview => this.#smartRouting.discardPreview(preview),
 					smartRoutingStateUnknown: () => this.#smartRouting.stateUnknown,
@@ -2428,7 +2588,8 @@ export class SelectorController {
 	}
 
 	async showSessionSelector(): Promise<void> {
-		const sessions = await this.ctx.sessionManager.listForResumePickerReadOnly();
+		// Picker-only visibility rule (#8028): the manager's inventory stays complete.
+		const sessions = await excludeMetadataOnlySessions(await this.ctx.sessionManager.listForResumePickerReadOnly());
 		if (this.ctx.isStopped?.()) return;
 		// Under enforce, rows other processes hold are marked; choosing one warns (design §1 row 3).
 		const heldProbe = probeHeldSessions(
@@ -2489,6 +2650,19 @@ export class SelectorController {
 			);
 			selector.setOnRequestRender(() => this.ctx.ui.requestRender());
 			if (held) selector.setHeldSessions(held);
+			const manager = this.ctx.sessionManager;
+			if (manager.isManagedDestination()) {
+				selector.setAllSessionsLoader(async () => {
+					// Picker-only visibility rule (#8028) applies to every picker scope.
+					const all = await excludeMetadataOnlySessions(await manager.listForResumePickerReadOnly("all"));
+					const markers = await probeHeldSessions(
+						resolveSessionOwnership(),
+						all.map(session => session.id),
+					);
+					if (markers) selector.setHeldSessions(markers);
+					return all;
+				});
+			}
 			return { component: selector, focus: selector };
 		});
 	}
@@ -2583,6 +2757,7 @@ export class SelectorController {
 		// guard and silently disable every later resume.
 		let progressLease: ResumeProgressLease | undefined;
 		let admission: SessionOwnerClaim | undefined;
+		let finishRestartCleanupWarning: ((rebuilt: boolean) => void) | undefined;
 		/** Only a copy the Fork branch created; deleted below unless the switch landed on it. */
 		let forkCopy: string | undefined;
 		let resumedStatus = "Resumed session";
@@ -2634,6 +2809,8 @@ export class SelectorController {
 					transition: { origin: INTERACTIVE_SELECTOR_RESUME_ORIGIN },
 					onTransitionMutationStarted: () => {
 						transitionMutationStarted = true;
+						finishRestartCleanupWarning =
+							this.ctx.eventController?.deferRestartCleanupWarningForResume(writableSessionPath);
 					},
 				});
 				if (this.ctx.isStopped?.()) return;
@@ -2692,11 +2869,13 @@ export class SelectorController {
 			this.ctx.rebuildInitialMessages(
 				switchingToDifferentSession ? "replace-identity" : "reconcile-same-transcript",
 			);
+			finishRestartCleanupWarning?.(true);
 			await this.ctx.reloadTodos();
 			if (this.ctx.isStopped?.()) return;
 			this.ctx.showStatus(resumedStatus);
 			this.#maybePromptResumeModelChoice();
 		} finally {
+			finishRestartCleanupWarning?.(false);
 			// A cancelled, busy, stopped or failed switch leaves the Fork's copy unused: delete it while
 			// its admission claim still holds, so it never becomes the newest session.
 			if (forkCopy) await this.#discardForkCopyIfUnused(forkCopy);
@@ -2916,7 +3095,7 @@ export class SelectorController {
 			return;
 		}
 
-		const activeProfile = this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default");
+		const activeProfile = this.ctx.session.getActiveModelProfile?.();
 		if (activeProfile) {
 			this.ctx.showStatus(`Preset ${recommendedProfile.name} is available in /model.`);
 			return;
@@ -2954,10 +3133,17 @@ export class SelectorController {
 			? `${copyOAuthUrlKey} or command palette → Copy OAuth URL copies the URL exactly.`
 			: "Command palette → Copy OAuth URL copies the URL exactly.";
 		const oauthUrlCopyLease = createOAuthUrlCopyLease(this.ctx);
-		if (providerId === "opencodex") {
-			this.ctx.showStatus("Checking the local OpenCodex proxy…");
-		}
 		try {
+			if (providerId === "opencodex") {
+				this.ctx.showStatus("Checking the local OpenCodex proxy…");
+				await checkOpenCodexStatus(message => this.ctx.showStatus(message));
+				await this.ctx.session.modelRegistry.refreshProvider(
+					"opencodex",
+					"online",
+					this.ctx.session.credentialSessionId,
+				);
+				return;
+			}
 			const baseUrl = this.ctx.session.modelRegistry.getCredentialBaseUrl(providerId);
 			if (!baseUrl) throw new Error("Login requires a single known provider origin");
 			await this.ctx.session.modelRegistry.authStorage.login(
@@ -3041,17 +3227,10 @@ export class SelectorController {
 			}
 
 			this.ctx.chatContainer.addChild(new Spacer(1));
-			const successMessage =
-				providerId === "opencodex"
-					? `${theme.status.success} OpenCodex proxy status checked`
-					: `${theme.status.success} Successfully logged in to ${providerId}`;
+			const successMessage = `${theme.status.success} Successfully logged in to ${providerId}`;
 			this.ctx.chatContainer.addChild(new Text(theme.fg("success", successMessage), 1, 0));
-			if (providerId !== "opencodex") {
-				this.ctx.chatContainer.addChild(
-					new Text(theme.fg("dim", `Credentials saved to ${getAgentDbPath()}`), 1, 0),
-				);
-				await this.#handlePostLoginModelProfileRecommendation(providerId);
-			}
+			this.ctx.chatContainer.addChild(new Text(theme.fg("dim", `Credentials saved to ${getAgentDbPath()}`), 1, 0));
+			await this.#handlePostLoginModelProfileRecommendation(providerId);
 			this.ctx.ui.requestRender();
 		} catch (error: unknown) {
 			if (isSqliteCorruptionError(error)) this.ctx.showError(CREDENTIAL_STORE_UNREADABLE_MESSAGE);

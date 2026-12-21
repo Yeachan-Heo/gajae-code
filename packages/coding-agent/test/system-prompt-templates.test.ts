@@ -12,6 +12,7 @@ import { prompt } from "@gajae-code/utils";
 import Handlebars from "handlebars";
 import * as z from "zod/v4";
 import { getBundledAgent } from "../src/task/agents";
+import { renderTaskDescription } from "../src/tools/session-descriptions";
 
 const systemPromptsDir = path.resolve(import.meta.dir, "../src/prompts/system");
 
@@ -167,6 +168,35 @@ describe("system Handlebars prompt templates", () => {
 		expect(subagentUser).not.toContain("Shared task background");
 	});
 
+	test("delegated work carries the user's language to what the task card shows", async () => {
+		const settings = (simple: string) => ({
+			get: (key: string) =>
+				key === "task.simple"
+					? simple
+					: key === "task.isolation.mode"
+						? "none"
+						: key === "task.maxConcurrency"
+							? 4
+							: [],
+			getEffectiveAutorouting: () => ({ active: false }),
+		});
+		const withContext = renderTaskDescription({ settings: settings("default") });
+		const withoutContext = renderTaskDescription({ settings: settings("independent") });
+
+		expect(withContext).toContain("label the user reads on the task card, in the user's reply language");
+		// A language the user asked for outranks the one they write in, as in the top-level rule.
+		expect(withContext).toContain(
+			"the language the user asked to be answered in, or else the one they write in. When that is not English, name it in `context`",
+		);
+		expect(withoutContext).toContain("name it in each `assignment` so the subagent writes its notes in it.");
+
+		const systemTemplate = await Bun.file(path.join(systemPromptsDir, "subagent-system-prompt.md")).text();
+		const subagentSystem = prompt.render(systemTemplate, { ...baseRenderContext, agent: "You are a task agent." });
+		expect(subagentSystem).toContain(
+			"If your assignment or context names the user's reply language, write that text in it;",
+		);
+	});
+
 	test("system-prompt trims workflow/soul blocks for subagents while retaining safety contracts", async () => {
 		const templatePath = path.join(systemPromptsDir, "system-prompt.md");
 		const template = await Bun.file(templatePath).text();
@@ -260,7 +290,7 @@ describe("system Handlebars prompt templates", () => {
 		expect(subagentPrompt.join("\n")).not.toContain("<response-language>");
 	});
 
-	// `_i` is written on every tool call and shown to the user as the working
+	// `intent` is written on every tool call and shown to the user as the working
 	// message. Requiring an English phrase there put English into the model's own
 	// output on every call of a long turn, whatever language the user wrote in.
 	test("system-prompt asks for tool intents in the user's language", async () => {
@@ -269,15 +299,70 @@ describe("system Handlebars prompt templates", () => {
 
 		const traced = prompt.render(template, { ...baseRenderContext, intentTracing: true });
 		expect(traced).toContain(
-			`Most tools have a \`${INTENT_FIELD}\` parameter. Fill it with a concise intent in the user's language, 2-6 words, no period.`,
+			`When a tool schema includes an \`${INTENT_FIELD}\` argument, set it inside that tool call's arguments to a concise intent in the user's language, 2-6 words, no period.`,
 		);
 		// The English form survives only as the convention for English-speaking users.
 		expect(traced).toContain("In English, use a capitalized present participle.");
 		expect(traced).not.toContain("concise intent in present participle form");
 
 		const untraced = prompt.render(template, { ...baseRenderContext, intentTracing: false });
-		expect(untraced).not.toContain(`\`${INTENT_FIELD}\` parameter`);
+		expect(untraced).not.toContain(`\`${INTENT_FIELD}\` argument`);
 	});
+	test("system-prompt scopes intent instructions away from tool-owned intent fields", async () => {
+		const ownedTool = {
+			name: "constrained",
+			label: "Constrained",
+			description: "Tool with a constrained domain intent",
+			parameters: {
+				type: "object",
+				properties: { intent: { type: "string", enum: ["read", "write"] } },
+			},
+			execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+		} as unknown as AgentTool;
+		const readTool = {
+			name: "read",
+			label: "Read",
+			description: "Reads files",
+			parameters: { type: "object", properties: { path: { type: "string" } } },
+			execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+		} as unknown as AgentTool;
+		const base = {
+			cwd: os.tmpdir(),
+			contextFiles: [],
+			skills: [],
+			rules: [],
+			intentField: INTENT_FIELD,
+			workspaceTree: {
+				rootPath: os.tmpdir(),
+				rendered: "",
+				truncated: false,
+				totalLines: 0,
+				agentsMdFiles: [],
+			},
+		};
+
+		const onlyOwned = await buildSystemPrompt({
+			...base,
+			toolNames: ["constrained"],
+			tools: buildSystemPromptToolMetadata(new Map([["constrained", ownedTool]])),
+		});
+		expect(onlyOwned.systemPrompt.join("\n")).not.toContain(`\`${INTENT_FIELD}\` argument`);
+
+		const mixed = await buildSystemPrompt({
+			...base,
+			toolNames: ["constrained", "read"],
+			tools: buildSystemPromptToolMetadata(
+				new Map([
+					["constrained", ownedTool],
+					["read", readTool],
+				]),
+			),
+		});
+		const promptText = mixed.systemPrompt.join("\n");
+		expect(promptText).toContain("other than the tool-owned `intent` field of constrained");
+		expect(promptText).toContain("set it inside that tool call's arguments to a concise intent");
+	});
+
 	test("system-prompt omits obsolete MCP discovery plumbing", async () => {
 		const templatePath = path.join(systemPromptsDir, "system-prompt.md");
 		const template = await Bun.file(templatePath).text();
@@ -346,6 +431,17 @@ describe("system Handlebars prompt templates", () => {
 		expect(rendered).toContain("Evidence used");
 		expect(rendered).toContain("Limitations");
 		expect(rendered).toContain("Never spend an extended turn repeatedly trying to ingest the same blocked video");
+	});
+
+	test("system-prompt directs reusable files to persistent storage", async () => {
+		const templatePath = path.join(systemPromptsDir, "system-prompt.md");
+		const template = await Bun.file(templatePath).text();
+		const rendered = prompt.render(template, baseRenderContext);
+
+		expect(rendered).toContain("<persistence>");
+		expect(rendered).toContain("prefer the project tree for project files or `local://` for session-scoped work");
+		expect(rendered).toContain("Do not keep the only copy of reusable scripts or data in `/tmp`");
+		expect(rendered).toContain("Use `/tmp` only for disposable scratch files");
 	});
 
 	test("system-prompt distinguishes informational questions from explicit implementation requests", async () => {

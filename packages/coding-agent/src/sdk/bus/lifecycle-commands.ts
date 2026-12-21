@@ -12,6 +12,7 @@
  * 0600 prompt refs are designed.
  */
 import * as os from "node:os";
+import * as path from "node:path";
 import type { SessionCloseTarget, SessionCreateTarget, SessionLifecycleResponse, SessionResumeTarget } from "./index";
 
 export type LifecycleCommandVerb = "session_create" | "session_close" | "session_resume";
@@ -53,6 +54,8 @@ const USAGE = [
 	"/session_resume <sessionId|prefix> (ID optional inside its session thread)",
 	"/session_recent [create|resume]",
 ].join("\n");
+
+const PATH_HINT = "Use an absolute path or one that starts with ~/.";
 
 function tokenizeLifecycleCommand(value: string): string[] | undefined {
 	const tokens: string[] = [];
@@ -197,20 +200,21 @@ export function parseLifecycleCommand(
 	if (kind === "path") {
 		if (positional.length !== 2) return { kind: "usage", message: USAGE };
 		const p = normalizeLifecyclePath(positional[1]!);
-		if (!p) return { kind: "reject", reason: "invalid_target", message: `Invalid path.\n\n${USAGE}` };
+		if (!p) return { kind: "reject", reason: "invalid_target", message: `Invalid path. ${PATH_HINT}\n\n${USAGE}` };
 		return { kind: "create", target: { kind: "existing_path", path: p }, modelPreset };
 	}
 	if (kind === "dir") {
 		if (positional.length !== 2) return { kind: "usage", message: USAGE };
 		const p = normalizeLifecyclePath(positional[1]!);
-		if (!p) return { kind: "reject", reason: "invalid_target", message: `Invalid dir.\n\n${USAGE}` };
+		if (!p) return { kind: "reject", reason: "invalid_target", message: `Invalid dir. ${PATH_HINT}\n\n${USAGE}` };
 		return { kind: "create", target: { kind: "plain_dir", path: p }, modelPreset };
 	}
 	if (kind === "worktree") {
 		if (positional.length !== 3) return { kind: "usage", message: USAGE };
 		const repo = normalizeLifecyclePath(positional[1]!);
 		const branch = positional[2]!;
-		if (!repo) return { kind: "reject", reason: "invalid_target", message: `Invalid repo path.\n\n${USAGE}` };
+		if (!repo)
+			return { kind: "reject", reason: "invalid_target", message: `Invalid repo path. ${PATH_HINT}\n\n${USAGE}` };
 		if (!isSafeBranch(branch)) {
 			return { kind: "reject", reason: "invalid_target", message: `Invalid branch name.\n\n${USAGE}` };
 		}
@@ -257,6 +261,10 @@ export function validateLifecycleTarget(
 // --- Safety primitives (defensive; the full-trust paired chat is accepted, but
 // we still reject obviously malformed/injection-shaped inputs early). ---
 
+/**
+ * The folder `value` names, or undefined. A relative one is refused: the daemon serves every
+ * repository from a directory of its own, so there is none the sender could mean.
+ */
 export function normalizeLifecyclePath(value: string): string | undefined {
 	if (!isSafePath(value)) return undefined;
 	if (value === "~") return os.homedir() || undefined;
@@ -264,16 +272,15 @@ export function normalizeLifecyclePath(value: string): string | undefined {
 		const home = os.homedir();
 		return home ? `${home}${value.slice(1)}` : undefined;
 	}
-	if (value.startsWith("~")) return undefined;
-	return value;
+	return path.isAbsolute(value) ? value : undefined;
 }
 function isSafeIdentifier(value: string): boolean {
 	return /^[A-Za-z0-9._-]{1,128}$/.test(value);
 }
 
 function isSafePath(value: string): boolean {
-	// Reject empty, shell-metacharacter, or newline-bearing paths. Absolute or
-	// relative are both allowed (full-trust chat), but not injection shapes.
+	// Reject empty, shell-metacharacter, or newline-bearing paths: the chat is
+	// fully trusted, but injection shapes are not accepted.
 	if (value.length === 0 || value.length > 4096) return false;
 	if (/[\n\r\0]/.test(value)) return false;
 	// Backslash is a shell escape on POSIX but the native path separator on

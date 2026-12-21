@@ -1,6 +1,14 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import {
+	autoresearchIssueVerdict,
+	autoresearchRecordCritic,
+	autoresearchWrite,
+	getAutoresearchPaths,
+	prepareAutoresearchHandoffState,
+	recordAutoresearchHandoffChoice,
+} from "@gajae-code/coding-agent/gjc-runtime/autoresearch-runtime";
 import { deepInterviewCharacterCount } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-state";
 import {
 	activeSnapshotPath,
@@ -271,6 +279,55 @@ describe("native gjc state runtime", () => {
 		const replaced = JSON.parse(await fs.readFile(modeStatePath(root, TEST_SESSION_ID, "deep-interview"), "utf-8"));
 		expect(replaced.active).toBe(false);
 		expect(Object.hasOwn(replaced, "keep_me")).toBe(false);
+		expect(replaced.interview_generation).toBe(1);
+
+		const second = await runNativeStateCommand(
+			[
+				"write",
+				"--input",
+				JSON.stringify({ active: false, interview_generation: 99 }),
+				"--mode",
+				"deep-interview",
+				"--replace",
+			],
+			root,
+		);
+		expect(second.status).toBe(0);
+		const replacedAgain = JSON.parse(
+			await fs.readFile(modeStatePath(root, TEST_SESSION_ID, "deep-interview"), "utf-8"),
+		);
+		expect(replacedAgain.interview_generation).toBe(2);
+	});
+
+	it("incremental write cannot alter the runtime-owned interview generation", async () => {
+		const root = await tempDir();
+		await runNativeStateCommand(
+			[
+				"write",
+				"--input",
+				JSON.stringify({ active: true, interview_generation: 7 }),
+				"--mode",
+				"deep-interview",
+				"--replace",
+			],
+			root,
+		);
+
+		const result = await runNativeStateCommand(
+			[
+				"write",
+				"--input",
+				JSON.stringify({ interview_generation: 99, current_phase: "interviewing" }),
+				"--mode",
+				"deep-interview",
+			],
+			root,
+		);
+
+		expect(result.status).toBe(0);
+		const written = JSON.parse(await fs.readFile(modeStatePath(root, TEST_SESSION_ID, "deep-interview"), "utf-8"));
+		expect(written.interview_generation).toBe(1);
+		expect(written.current_phase).toBe("interviewing");
 	});
 
 	it("--input @file reads JSON payloads from disk", async () => {
@@ -697,6 +754,420 @@ describe("native gjc state runtime", () => {
 		expect(result.status).toBe(0);
 		const onDisk = JSON.parse(await fs.readFile(modeStatePath(root, TEST_SESSION_ID, "ralplan"), "utf-8"));
 		expect(onDisk.active).toBe(false);
+	});
+
+	it("refuses a boundary-less ralplan handoff for a legacy conclusive autoresearch mission", async () => {
+		const root = await tempDir();
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		await fs.mkdir(paths.dir, { recursive: true });
+		await fs.writeFile(
+			paths.missionPath,
+			JSON.stringify({
+				objective: "Legacy mission",
+				mode: "web",
+				deliverables: [],
+				constraints: [],
+				assumptions: [],
+				slug: "legacy-mission",
+				intake: "cold",
+				createdAt: "2026-01-01T00:00:00.000Z",
+				updatedAt: "2026-01-01T00:00:30.000Z",
+			}),
+		);
+		await fs.writeFile(
+			paths.ledgerPath,
+			`${JSON.stringify({
+				eventId: "legacy-verdict",
+				event: "verdict_issued",
+				timestamp: "2026-01-01T00:01:00.000Z",
+				slug: "legacy-mission",
+				verdictReceipt: {
+					receiptId: "legacy-receipt",
+					status: { disposition: "conclusive" },
+					evidence: ["legacy verdict"],
+					caveats: [],
+					evaluator: "mission-agent",
+					issuedAt: "2026-01-01T00:01:00.000Z",
+				},
+			})}\n`,
+		);
+		const activation = await runNativeStateCommand(
+			["write", "--mode", "autoresearch", "--input", JSON.stringify({ active: true, current_phase: "verdict" })],
+			root,
+		);
+		expect(activation.status).toBe(0);
+
+		const result = await runNativeStateCommand(
+			["handoff", "--mode", "autoresearch", "--to", "ralplan", "--json"],
+			root,
+		);
+		expect(result.status).toBe(2);
+		expect(result.stderr).toContain("requires a selected Ralplan execution boundary");
+	});
+
+	it("still refuses a boundary-less direct ralplan handoff after a critic-only legacy upgrade", async () => {
+		const root = await tempDir();
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		await fs.mkdir(paths.dir, { recursive: true });
+		await fs.writeFile(
+			paths.missionPath,
+			JSON.stringify({
+				objective: "Legacy mission",
+				mode: "web",
+				deliverables: [],
+				constraints: [],
+				assumptions: [],
+				slug: "legacy-mission",
+				intake: "cold",
+				createdAt: "2026-01-01T00:00:00.000Z",
+				updatedAt: "2026-01-01T00:00:30.000Z",
+			}),
+		);
+		await fs.writeFile(
+			paths.ledgerPath,
+			`${JSON.stringify({
+				eventId: "legacy-verdict",
+				event: "verdict_issued",
+				timestamp: "2026-01-01T00:01:00.000Z",
+				slug: "legacy-mission",
+				verdictReceipt: {
+					receiptId: "legacy-receipt",
+					status: { disposition: "conclusive" },
+					evidence: ["legacy verdict"],
+					caveats: [],
+					evaluator: "mission-agent",
+					issuedAt: "2026-01-01T00:01:00.000Z",
+				},
+			})}
+`,
+		);
+		const critic = await autoresearchRecordCritic({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			status: { verdict: "OKAY" },
+			evidence: ["critic reviewed the legacy report"],
+			caveats: [],
+			evaluator: "critic-agent",
+			slug: "legacy-mission",
+		});
+		expect(critic.missionId).toBeDefined();
+		const activation = await runNativeStateCommand(
+			["write", "--mode", "autoresearch", "--input", JSON.stringify({ active: true, current_phase: "verdict" })],
+			root,
+		);
+		expect(activation.status).toBe(0);
+
+		const result = await runNativeStateCommand(
+			["handoff", "--mode", "autoresearch", "--to", "ralplan", "--json"],
+			root,
+		);
+		expect(result.status).toBe(2);
+		expect(result.stderr).toContain("requires a selected Ralplan execution boundary");
+	});
+
+	it("rejects a handoff whose captured missionId no longer matches the active mission", async () => {
+		const root = await tempDir();
+		const activation = await runNativeStateCommand(
+			["write", "--mode", "autoresearch", "--input", JSON.stringify({ active: true, current_phase: "verdict" })],
+			root,
+		);
+		expect(activation.status).toBe(0);
+		const mission = await autoresearchWrite({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			objective: "Bound mission",
+			mode: "web",
+			slug: "bound-mission",
+		});
+		const stale = await runNativeStateCommand(
+			[
+				"handoff",
+				"--mode",
+				"autoresearch",
+				"--to",
+				"ralplan",
+				"--session-id",
+				TEST_SESSION_ID,
+				"--mission-id",
+				"other-generation",
+				"--execution-boundary",
+				"plan-only",
+				"--json",
+			],
+			root,
+		);
+		expect(stale.status).toBe(2);
+		expect(stale.stderr).toContain("mission generation changed");
+		expect(await Bun.file(modeStatePath(root, TEST_SESSION_ID, "ralplan")).exists()).toBe(false);
+
+		const matched = await runNativeStateCommand(
+			[
+				"handoff",
+				"--mode",
+				"autoresearch",
+				"--to",
+				"ralplan",
+				"--session-id",
+				TEST_SESSION_ID,
+				"--mission-id",
+				mission.mission.missionId!,
+				"--execution-boundary",
+				"plan-only",
+				"--json",
+			],
+			root,
+		);
+		expect(matched.status, matched.stderr).toBe(0);
+	});
+
+	it("refuses a conclusive autoresearch handoff to ultragoal without a recorded choice", async () => {
+		const root = await tempDir();
+		const activation = await runNativeStateCommand(
+			["write", "--mode", "autoresearch", "--input", JSON.stringify({ active: true, current_phase: "verdict" })],
+			root,
+		);
+		expect(activation.status).toBe(0);
+		await autoresearchWrite({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			objective: "Bound mission",
+			mode: "web",
+			slug: "missing-choice-mission",
+		});
+		await autoresearchIssueVerdict({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			status: { disposition: "conclusive" },
+			evidence: ["mission completed"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+
+		const result = await runNativeStateCommand(
+			["handoff", "--mode", "autoresearch", "--to", "ultragoal", "--session-id", TEST_SESSION_ID, "--json"],
+			root,
+		);
+		expect(result.status).toBe(2);
+		expect(result.stderr).toContain("requires a recorded post-verdict handoff choice");
+		expect(await Bun.file(modeStatePath(root, TEST_SESSION_ID, "ultragoal")).exists()).toBe(false);
+	});
+
+	it("refuses an inconclusive autoresearch handoff without a recorded choice and propagates the selected boundary", async () => {
+		const root = await tempDir();
+		const activation = await runNativeStateCommand(
+			["write", "--mode", "autoresearch", "--input", JSON.stringify({ active: true, current_phase: "verdict" })],
+			root,
+		);
+		expect(activation.status).toBe(0);
+		await autoresearchWrite({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			objective: "Bound mission",
+			mode: "web",
+			slug: "inconclusive-handoff-mission",
+		});
+		await autoresearchIssueVerdict({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			status: { disposition: "inconclusive" },
+			evidence: ["follow-up remains"],
+			caveats: [],
+			evaluator: "mission-agent",
+		});
+
+		const missingRalplan = await runNativeStateCommand(
+			["handoff", "--mode", "autoresearch", "--to", "ralplan", "--session-id", TEST_SESSION_ID, "--json"],
+			root,
+		);
+		expect(missingRalplan.status).toBe(2);
+		expect(missingRalplan.stderr).toContain("requires a selected Ralplan execution boundary");
+		const missingUltragoal = await runNativeStateCommand(
+			["handoff", "--mode", "autoresearch", "--to", "ultragoal", "--session-id", TEST_SESSION_ID, "--json"],
+			root,
+		);
+		expect(missingUltragoal.status).toBe(2);
+		expect(missingUltragoal.stderr).toContain("requires a recorded post-verdict handoff choice");
+
+		const opened = await prepareAutoresearchHandoffState(root, TEST_SESSION_ID);
+		expect(opened.verdictIssued).toBe(true);
+		expect(opened.conclusive).toBe(false);
+		await recordAutoresearchHandoffChoice({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			expectedMissionId: opened.missionId!,
+			target: "ralplan",
+			executionBoundary: "approval-required",
+			selectedOption: "Implementation plan (approval required)",
+		});
+		const matched = await runNativeStateCommand(
+			[
+				"handoff",
+				"--mode",
+				"autoresearch",
+				"--to",
+				"ralplan",
+				"--session-id",
+				TEST_SESSION_ID,
+				"--mission-id",
+				opened.missionId!,
+				"--json",
+			],
+			root,
+		);
+		expect(matched.status, matched.stderr).toBe(0);
+		expect(JSON.parse(await fs.readFile(modeStatePath(root, TEST_SESSION_ID, "ralplan"), "utf-8"))).toMatchObject({
+			execution_boundary: "approval-required",
+			handoff_from: "autoresearch",
+		});
+	});
+
+	it("fails closed for a stale slugless legacy conclusive handoff", async () => {
+		const root = await tempDir();
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		await fs.mkdir(paths.dir, { recursive: true });
+		await fs.writeFile(
+			paths.missionPath,
+			JSON.stringify({
+				objective: "Legacy mission",
+				mode: "web",
+				deliverables: [],
+				constraints: [],
+				assumptions: [],
+				slug: "legacy-mission",
+				intake: "cold",
+				createdAt: "2026-01-01T00:00:00.000Z",
+				updatedAt: "2026-01-01T00:03:00.000Z",
+			}),
+		);
+		await fs.writeFile(
+			paths.ledgerPath,
+			`${JSON.stringify({
+				eventId: "legacy-verdict-without-slug",
+				event: "verdict_issued",
+				timestamp: "2026-01-01T00:01:00.000Z",
+				verdictReceipt: {
+					receiptId: "legacy-receipt",
+					status: { disposition: "conclusive" },
+					evidence: ["legacy verdict"],
+					caveats: [],
+					evaluator: "mission-agent",
+					issuedAt: "2026-01-01T00:01:00.000Z",
+				},
+			})}\n`,
+		);
+		const activation = await runNativeStateCommand(
+			["write", "--mode", "autoresearch", "--input", JSON.stringify({ active: true, current_phase: "verdict" })],
+			root,
+		);
+		expect(activation.status).toBe(0);
+
+		const result = await runNativeStateCommand(
+			["handoff", "--mode", "autoresearch", "--to", "ralplan", "--session-id", TEST_SESSION_ID, "--json"],
+			root,
+		);
+		expect(result.status).toBe(2);
+		expect(result.stderr).toContain("ambiguous legacy conclusive autoresearch verdict");
+		expect(await Bun.file(modeStatePath(root, TEST_SESSION_ID, "ralplan")).exists()).toBe(false);
+	});
+
+	it("refuses a slugless legacy conclusive ralplan handoff until a bound choice is recorded", async () => {
+		const root = await tempDir();
+		const paths = getAutoresearchPaths(root, TEST_SESSION_ID);
+		await fs.mkdir(paths.dir, { recursive: true });
+		await fs.writeFile(
+			paths.missionPath,
+			JSON.stringify({
+				objective: "Legacy mission",
+				mode: "web",
+				deliverables: [],
+				constraints: [],
+				assumptions: [],
+				slug: "legacy-mission",
+				intake: "cold",
+				createdAt: "2026-01-01T00:00:00.000Z",
+				updatedAt: "2026-01-01T00:00:30.000Z",
+			}),
+		);
+		await fs.writeFile(
+			paths.ledgerPath,
+			`${JSON.stringify({
+				eventId: "legacy-verdict-without-slug",
+				event: "verdict_issued",
+				timestamp: "2026-01-01T00:01:00.000Z",
+				verdictReceipt: {
+					receiptId: "legacy-receipt",
+					status: { disposition: "conclusive" },
+					evidence: ["legacy verdict"],
+					caveats: [],
+					evaluator: "mission-agent",
+					issuedAt: "2026-01-01T00:01:00.000Z",
+				},
+			})}\n`,
+		);
+		const activation = await runNativeStateCommand(
+			["write", "--mode", "autoresearch", "--input", JSON.stringify({ active: true, current_phase: "verdict" })],
+			root,
+		);
+		expect(activation.status).toBe(0);
+
+		const boundaryless = await runNativeStateCommand(
+			["handoff", "--mode", "autoresearch", "--to", "ralplan", "--session-id", TEST_SESSION_ID, "--json"],
+			root,
+		);
+		expect(boundaryless.status).toBe(2);
+		expect(boundaryless.stderr).toContain("requires a selected Ralplan execution boundary");
+
+		const explicitBoundary = await runNativeStateCommand(
+			[
+				"handoff",
+				"--mode",
+				"autoresearch",
+				"--to",
+				"ralplan",
+				"--session-id",
+				TEST_SESSION_ID,
+				"--execution-boundary",
+				"plan-only",
+				"--json",
+			],
+			root,
+		);
+		expect(explicitBoundary.status).toBe(2);
+		expect(await Bun.file(modeStatePath(root, TEST_SESSION_ID, "ralplan")).exists()).toBe(false);
+
+		const opened = await prepareAutoresearchHandoffState(root, TEST_SESSION_ID);
+		expect(opened.missionId).toBeDefined();
+		expect(opened.conclusive).toBe(true);
+		await recordAutoresearchHandoffChoice({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			expectedMissionId: opened.missionId!,
+			target: "ralplan",
+			executionBoundary: "plan-only",
+			selectedOption: "ralplan",
+		});
+
+		const matched = await runNativeStateCommand(
+			[
+				"handoff",
+				"--mode",
+				"autoresearch",
+				"--to",
+				"ralplan",
+				"--session-id",
+				TEST_SESSION_ID,
+				"--mission-id",
+				opened.missionId!,
+				"--json",
+			],
+			root,
+		);
+		expect(matched.status, matched.stderr).toBe(0);
+		expect(JSON.parse(await fs.readFile(modeStatePath(root, TEST_SESSION_ID, "ralplan"), "utf-8"))).toMatchObject({
+			execution_boundary: "plan-only",
+			handoff_execution_boundary: "plan-only",
+			handoff_from: "autoresearch",
+		});
 	});
 
 	it("still errors when no mode is supplied and no active workflow exists", async () => {

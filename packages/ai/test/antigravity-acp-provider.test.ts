@@ -693,6 +693,24 @@ describe("antigravity-acp live fixture transport & bridge behavior", () => {
 		expect(mt).toContain("text=[echo-meta] title please");
 	});
 
+	for (const mode of ["agent", "bridge"] as const) {
+		test(`ends a null ACP prompt result as an error in ${mode} mode`, async () => {
+			const dir = makeTempDir("@agy-null-prompt-");
+			const stream = streamAntigravityAcp(
+				makeAgyModel(),
+				{ messages: [{ role: "user", timestamp: 1, content: "[null-prompt-result]" }] },
+				{
+					providerSessionState: createStateMap(),
+					sessionId: `sess-null-prompt-${mode}`,
+					antigravityAcp: { cliPath: process.execPath, cliArgs: [FIXTURE_AGENT], cwd: dir.path(), mode },
+				},
+			);
+			const result = await Promise.race([stream.result(), Bun.sleep(2000).then(() => null)]);
+			expect(result?.stopReason).toBe("error");
+			expect(result?.errorMessage).toContain("invalid session/prompt response");
+		});
+	}
+
 	test("handles abort/cancel, max_tokens stop reason, and child crash", async () => {
 		const dir = makeTempDir("@agy-errors-");
 		const model = makeAgyModel();

@@ -217,7 +217,7 @@ export function enrichModelThinking<TApi extends Api>(model: ApiModel<TApi>): Ap
 		result =
 			normalizedThinking === undefined && model.thinking === undefined ? model : { ...model, thinking: undefined };
 	} else {
-		const thinking = normalizedThinking ?? inferModelThinking(model);
+		const thinking = normalizedThinking ?? thinkingFromReasoningEffortMap(model) ?? inferModelThinking(model);
 		result = thinkingsEqual(normalizedThinking, thinking) ? model : { ...model, thinking };
 	}
 	// Stash the enriched copy on a non-enumerable slot so callers that hand us
@@ -293,6 +293,21 @@ function refreshModelThinkingInternal<TApi extends Api>(
 		}
 	} else if (!modelSupportsReasoningControl(model)) {
 		return clearModelThinking(model);
+	}
+	// Endpoint-advertised effort maps carry authoritative levels. Preserve catalog-provided
+	// thinking metadata instead of widening or narrowing it from provider/API defaults.
+	if (model.api === "openai-completions") {
+		const effortMap = (model as ApiModel<"openai-completions">).compat?.reasoningEffortMap;
+		if (effortMap && Object.keys(effortMap).length > 0) {
+			const normalizedThinking = normalizeThinkingConfig(model.thinking);
+			if (normalizedThinking) {
+				return normalizedThinking === model.thinking ? model : { ...model, thinking: normalizedThinking };
+			}
+			const mappedThinking = thinkingFromReasoningEffortMap(model);
+			if (mappedThinking) {
+				return thinkingsEqual(model.thinking, mappedThinking) ? model : { ...model, thinking: mappedThinking };
+			}
+		}
 	}
 	// Fixed partner-doc catalogs: their declared levels are authoritative, and id-based inference
 	// (e.g. Gemini 4 Neon/Hydrogen on the Interactions API reaching xhigh) would narrow them.
@@ -620,13 +635,46 @@ export function requiresAnthropicThinkingDisableWhenOff(modelId: string): boolea
 }
 
 /**
- * Fable 5.2+ thinks adaptively whenever `thinking` is omitted and rejects an explicit
+ * Fable 5.2+ thinks whenever `thinking` is omitted and rejects an explicit
  * `type: "disabled"`, so a user-facing Off choice cannot be honored. Selectors must not
  * offer Off for these models; requests keep omitting the provider-rejected field.
  */
 export function isAnthropicThinkingAlwaysOn(modelId: string): boolean {
 	const parsed = parseAnthropicModel(getCanonicalModelId(modelId));
 	return parsed?.kind === "fable" && semverGte(parsed.version, "5.2");
+}
+
+/**
+ * Model-aware always-on predicate: Fable 5.2+ by id, plus MiniMax-M4 on its
+ * first-party Anthropic-compatible route.
+ */
+export function isAnthropicThinkingAlwaysOnModel(model: ApiModel<Api>): boolean {
+	return isMiniMaxM4AnthropicModel(model) || isAnthropicThinkingAlwaysOn(model.id);
+}
+
+/** Whether a model is MiniMax M4 on its first-party Anthropic-compatible route. */
+export function isMiniMaxM4AnthropicModel(model: ApiModel<Api>): boolean {
+	if (
+		(model.id !== "MiniMax-M4[1m]" && model.id !== "MiniMax-M4") ||
+		model.api !== "anthropic-messages" ||
+		model.provider !== "minimax"
+	) {
+		return false;
+	}
+	try {
+		const endpoint = new URL(model.baseUrl);
+		const path = endpoint.pathname.replace(/\/+$/, "");
+		return (
+			endpoint.origin === "https://api.minimax.io" &&
+			(path === "/anthropic" || path === "/anthropic/v1") &&
+			!endpoint.username &&
+			!endpoint.password &&
+			!endpoint.search &&
+			!endpoint.hash
+		);
+	} catch {
+		return false;
+	}
 }
 
 function isAnthropicFableModel(modelId: string): boolean {
@@ -661,6 +709,27 @@ export function supportsAnthropicAdaptiveThinkingDisplay(modelId: string): boole
 	const parsed = parseAnthropicModel(getCanonicalModelId(modelId));
 	if (parsed?.kind === "sonnet" && semverGte(parsed.version, "5.0")) return true;
 	return hasOpus47ApiRestrictions(modelId) || isAnthropicHaikuAdaptiveModel(modelId);
+}
+
+/**
+ * On-demand compaction (`compaction: {type: "summarize"}`, beta `compact-2026-09-04`) is
+ * documented for Fable 5+, Mythos, Opus 4.6+, Sonnet 4.6+, and Haiku 5.5+.
+ * https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand
+ */
+export function supportsAnthropicOnDemandCompaction(modelId: string): boolean {
+	const canonicalId = getCanonicalModelId(modelId);
+	if (/claude-mythos-/.test(canonicalId)) return true;
+	const parsed = parseAnthropicModel(canonicalId);
+	if (!parsed) return false;
+	switch (parsed.kind) {
+		case "fable":
+			return true;
+		case "opus":
+		case "sonnet":
+			return semverGte(parsed.version, "4.6");
+		case "haiku":
+			return semverGte(parsed.version, "5.5");
+	}
 }
 
 function anthropicModelHasRealXHighEffort<TApi extends Api>(model: ApiModel<TApi>): boolean {
@@ -856,18 +925,34 @@ function applyGeneratedModelPolicy(model: ApiModel<Api>, parsedModel: ParsedMode
 	if (model.provider === "xai" && (model.id === "grok-4.5" || model.id === "grok-4.6")) {
 		model.maxTokens = Math.min(model.maxTokens, 64_000);
 	}
-	// MiniMax-M3's official Token Plan routes expose a 1M context window.
+	// MiniMax's official Token Plan [1m] routes expose a 1M context window.
 	// Scope the correction to the four first-class regional MiniMax routes
-	// (canonical id plus the Anthropic Token Plan `[1m]` id); unrelated
+	// (canonical ids plus the Anthropic Token Plan `[1m]` ids); unrelated
 	// catalog aliases and providers keep their own contracts.
+	const isFirstPartyMiniMaxRoute =
+		model.provider === "minimax" ||
+		model.provider === "minimax-cn" ||
+		model.provider === "minimax-code" ||
+		model.provider === "minimax-code-cn";
 	if (
-		(model.id === "MiniMax-M3" || model.id === "MiniMax-M3[1m]") &&
-		(model.provider === "minimax" ||
-			model.provider === "minimax-cn" ||
-			model.provider === "minimax-code" ||
-			model.provider === "minimax-code-cn")
+		((model.id === "MiniMax-M3" || model.id === "MiniMax-M3[1m]") && isFirstPartyMiniMaxRoute) ||
+		isMiniMaxM4AnthropicModel(model)
 	) {
 		model.contextWindow = 1_000_000;
+	}
+	if (isMiniMaxM4AnthropicModel(model)) {
+		model.maxTokens = 256_000;
+		model.cost = { input: 0.8, output: 3.1, cacheRead: 0.05, cacheWrite: 0 };
+		model.reasoning = true;
+		model.input = ["text", "image"];
+		model.compat = { ...model.compat, toolChoiceSupport: "auto" };
+		model.thinking = {
+			mode: "anthropic-adaptive",
+			minLevel: Effort.Low,
+			maxLevel: Effort.Max,
+			defaultLevel: Effort.Max,
+			levels: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+		};
 	}
 	// Google Gemini 4 Argon supports up to 65,536 output tokens across provider
 	// aliases. Strip catalog provider prefixes and OpenRouter's batch suffix.
@@ -1055,6 +1140,26 @@ function normalizeThinkingConfig(thinking: ThinkingConfig | undefined): Thinking
 		return undefined;
 	}
 	return thinking;
+}
+
+function thinkingFromReasoningEffortMap<TApi extends Api>(model: ApiModel<TApi>): ThinkingConfig | undefined {
+	if (model.api !== "openai-completions") return undefined;
+	const reasoningEffortMap = (model as ApiModel<"openai-completions">).compat?.reasoningEffortMap;
+	if (!reasoningEffortMap) return undefined;
+	const map = reasoningEffortMap as Record<string, unknown>;
+	const levels = THINKING_EFFORTS.filter(effort => {
+		const mapped = map[effort];
+		return typeof mapped === "string" && mapped.trim().length > 0;
+	});
+	if (levels.length === 0) return undefined;
+	const defaultLevel = levels.includes(Effort.Medium) ? Effort.Medium : levels[Math.floor(levels.length / 2)]!;
+	return {
+		mode: "effort",
+		minLevel: levels[0]!,
+		maxLevel: levels[levels.length - 1]!,
+		defaultLevel,
+		levels: [...levels],
+	};
 }
 
 function thinkingsEqual(left: ThinkingConfig | undefined, right: ThinkingConfig | undefined): boolean {

@@ -351,7 +351,7 @@ try {
 - The budgets nest: answer the close at once and aim to let go of the session (unregister) within 5 seconds; the broker waits 7 seconds for that, inside the client's default 10-second request timeout. An owner that lets go later still lets go, but the broker has then answered `close_refused`.
 - A broker that predates this refuses every close of such a session. Publish endpoints only while `brokerSupportsOwnerSessionClose(agentDir)` is true (it starts the broker on demand, which can take seconds, so bound the wait and reuse the answer), so a remote close is answered by the owner; leave `sdkHostModeSupported` off otherwise.
 - `sdkEndpointAttachedClients(sessionId)` counts the clients attached to the session's endpoint, leaving out observer-only sockets (an idle chat daemon). Use it to keep a session open while a remote client is attached. `session.isSdkRunActive` tells whether the run in progress carries a remote client's message received through the endpoint, rather than only the process's own prompts, its queued messages or an extension's turns. It is true from `agent_start` for a run a remote prompt started, and from the moment a remote steer or follow-up is consumed into a running run; read it at `agent_start` and at `turn_start` to see both.
-- A process that sanitizes its own `process.env` names the environment a broker it launches starts from with `setBrokerLaunchEnvironment(env)`. The broker outlives the process and launches hosts for other sessions, which should see the user's environment as a terminal-launched broker's hosts do.
+- A process that sanitizes its own `process.env` can save a startup snapshot and pass it to `setBrokerLaunchEnvironment(env)` before changing directories. The SDK filters project `.env` values from the snapshot using the same rules as a terminal launch. The broker can outlive the process and launch hosts for sessions in other projects.
 
 ## Model and auth wiring
 
@@ -408,6 +408,48 @@ const { session } = await createAgentSession({
   sessionManager: SessionManager.inMemory(),
 });
 ```
+
+### Restoring a dynamically discovered model
+
+When you inject `modelRegistry`, the SDK does not refresh it for saved models by default.
+If you own a dedicated registry for the session, pass `refreshSavedModelProviders: true`
+to allow discovery for missing provider-qualified entries in the saved default chain
+(or its scalar equivalent). Discovery uses the session's credential scope after pin
+replay and the normal `online-if-uncached` policy. It may contact a provider and
+mutate that registry; it does not transfer disposal ownership or enable general
+background refresh. With a pinned or AUTO account, the SDK first resolves that account in
+the session scope, then waits for registry refreshes already in flight and discards
+unverified dynamic entries for the saved provider before the lookup; matching disk cache
+entries remain usable. From that cleanup until the saved model is selected, `refresh()` and
+`refreshProvider()` calls for other credential contexts on the same registry wait before
+queueing. Only online provider discovery for the session's own scope proceeds. Full,
+static and offline reloads wait because they can reuse another account's last-known rows.
+Custom profile saves, renames and deletes in that window still write `models.yml` and
+update the registry's profile list immediately, but do not rebuild the model catalog; the
+next catalog reload picks up the write. The last release, including on startup failure,
+applies deferred `setScopedSettings()` swaps and queues accepted preset updates before
+admitting waiting refreshes. Outside that window settings swaps and profile writes reload
+synchronously and preset updates use the normal catalog queue. Late recovery after startup
+extensions repeats validation and refreshes displaced provider catalogs.
+A provider-setup commit on the same registry (a models.yml write and its offline reload)
+keeps its queue slot during this window and runs once the restore releases. A restore
+that sees such a commit releases, waits for the reload, and repeats cleanup and
+discovery against the committed config. If the latest commit's reload failed or left a
+models.yml config error, the restore fails startup instead of using the previous configuration,
+until a later commit or full reload succeeds without one. If any commit was pending when the
+restore started, was queued after the model was selected, or interrupted its
+selection (including a settings fallback or a late recovery after extensions load), the SDK rebinds the exact
+selected provider/model to the committed catalog before building the agent. It never
+reselects another model there. A discovered model must also be listed by the provider's
+current endpoint; if it was not, the SDK fetches that provider's catalog once. Startup
+fails if the model is missing, has no current-endpoint listing, is no longer
+authenticated, or changed API.
+Extensions that hold a restore reservation (`reserveSavedModelRestore`) must not await a
+same-scope refresh queued after a commit while they hold it: the commit waits for the
+holder and the refresh waits for the commit.
+Concurrent opt-in resumes for different scopes take turns.
+Explicit model choices, `useCurrentDefault`, and credential selectors without a provider
+skip this lookup. Qualify the credential selector to discover models through that account.
 
 ### Selection order when `model` is omitted
 
@@ -533,8 +575,12 @@ paths, endpoint replies and exception text are not included.
   saved with `auth.apiKey.store` binds to that address. A key is stored for the
   address in effect, so the address is saved first. An entry that lists its own
   `models` is the exception: it is refused with `credential_required`, because
-  it cannot load without a credential source. A key counts only when it
-  resolves: a non-empty
+  it cannot load without a credential source.
+  `auth.start` and `auth.apiKey.store` return `credential_origin_required`
+  when there is no single known destination. Local servers can use their
+  advertised default. After an origin change, a key bound to the old origin
+  still counts as `stored`, but not `configured`, in `auth.status`.
+  A key counts only when it resolves: a non-empty
   `apiKey` (the runtime reads it as an env var name if one is set, otherwise as
   the literal key; a `!command` is not run at save time), an
   `apiKeyEnv` variable that is set, a stored key that yields one (a `!command`
@@ -557,6 +603,8 @@ paths, endpoint replies and exception text are not included.
   `busy` and can be retried. An uncoordinated editor that writes between that
   final re-read and the rename can still be overwritten. A write that waits for
   the `models.yml` lock while the session retires writes nothing.
+- Ordinary `models.yml` lock contention returns `busy`. A persistent lock
+  returns `settings_locked`; retrying won't help until the lock is cleared.
 - `fields` are the provider auth catalog's `methods.endpoint.fields`
   (`getProviderAuthDescriptor` in `@gajae-code/ai`). `values` do not include
   URL credentials or query strings, and a value read back can be written as
@@ -574,7 +622,8 @@ paths, endpoint replies and exception text are not included.
   only a fetch from its configured address counts, never its bundled entries or
   a cached list (a provider with no discovery at all counts its listed models).
   Otherwise the save still stands and `catalogStatus` says why: `unreachable`
-  (no answer), `unauthenticated` (no accepted key), `empty` (it answered with no
+  (no answer), `unauthenticated` (no usable key, including a remote vLLM or
+  SGLang address saved without a key and not contacted), `empty` (it answered with no
   models), `stale` (fetch failed, an earlier list remains) or `config_error`. Refusal messages are written for people and name
   no request fields.
 - `preset.add`, `custom.add` and `endpoint.set` share one rule: saving a

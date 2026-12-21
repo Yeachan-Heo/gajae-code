@@ -47,9 +47,22 @@ function brokerRun(dir: string, extraEnv: Record<string, string> = {}): Bun.Subp
 
 async function waitForOwner(dir: string, child: Bun.Subprocess): Promise<number> {
 	const deadline = Date.now() + 30_000;
+	const startupLock = path.join(dir, "sdk", "broker.startup.lock");
 	for (;;) {
 		const discovery = await readBrokerDiscovery(dir);
-		if (discovery) return discovery.pid;
+		if (discovery) {
+			// The discovery file is published before startup retains its no-follow
+			// authority and releases the startup fence. Wait for that fence to clear
+			// so a test replacing the record only races a fully-started owner.
+			const startupFencePresent = await fs.lstat(startupLock).then(
+				() => true,
+				error => {
+					if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+					throw error;
+				},
+			);
+			if (!startupFencePresent) return discovery.pid;
+		}
 		if (child.exitCode !== null) throw new Error(`broker run exited early with ${child.exitCode}`);
 		if (Date.now() > deadline) throw new Error("broker run did not publish discovery");
 		await Bun.sleep(50);

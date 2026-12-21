@@ -20,6 +20,7 @@ import { exactRemoveDirectoryTree, exactUnlink, snapshotDirectoryTree } from "@g
 import {
 	getAgentDir,
 	getBlobsDir,
+	getLocalRootsDir,
 	getSessionsDir,
 	isEnoent,
 	loadedProjectEnvSnapshot,
@@ -73,7 +74,8 @@ export type GcStore =
 	| "local_roots"
 	| "shell_snapshots"
 	| "sdk_snapshots"
-	| "python_runners";
+	| "python_runners"
+	| "legacy_pi_mirrors";
 
 export const GC_STORES: readonly GcStore[] = [
 	"harness_leases",
@@ -84,6 +86,7 @@ export const GC_STORES: readonly GcStore[] = [
 	"shell_snapshots",
 	"sdk_snapshots",
 	"python_runners",
+	"legacy_pi_mirrors",
 ] as const;
 
 /** Why a probed pid is kept instead of treated as dead. */
@@ -154,6 +157,7 @@ export interface GcContext {
 	force: boolean;
 	env: NodeJS.ProcessEnv;
 	cwd: string;
+	agentDir?: string;
 }
 
 /**
@@ -686,13 +690,13 @@ export async function runGjcGcCommand(
 		}
 	}
 	const resolvedAdapters = adapters ?? (await defaultGcAdapters());
-	const ctx: GcContext = { probe: gcPidProbe, force: parsed.prune, env, cwd };
+	const agentDir = resolveGcAgentDir(env, loadedProjectEnv);
+	const ctx: GcContext = { probe: gcPidProbe, force: parsed.prune, env, cwd, agentDir };
 	// A failed explicit empty-delete discovery or cleanup is a safety gate: report
 	// ordinary candidates, but never perform their destructive prune in that run.
 	const ordinaryPrune = parsed.prune && (emptyDeleteReceipts?.errors.length ?? 0) === 0;
 	const report = await collectGcReport(resolvedAdapters, ctx, ordinaryPrune);
 	report.operation = parsed.repairSessionIndex ? "repair_session_index" : parsed.prune ? "prune" : "dry_run";
-	const agentDir = resolveGcAgentDir(env, loadedProjectEnv);
 	report.session_index = await collectSessionIndexHealth(parsed.repairSessionIndex, agentDir);
 	if (parsed.disk) {
 		report.disk = await collectGcDiskReport({
@@ -774,6 +778,7 @@ export async function defaultGcAdapters(): Promise<GcStoreAdapter[]> {
 		createOwnedTempRootGcAdapter("shell_snapshots"),
 		createOwnedTempRootGcAdapter("sdk_snapshots"),
 		createOwnedTempRootGcAdapter("python_runners"),
+		createOwnedTempRootGcAdapter("legacy_pi_mirrors"),
 	];
 }
 
@@ -1134,11 +1139,32 @@ async function collectGcSessionReferences(agentDir: string, env: NodeJS.ProcessE
 	}
 
 	// 3. `local://` session roots: one directory per session id.
-	const localRoots = path.join(resolveTempRoot(env), "gjc-local");
+	const localRoots = getLocalRootsDir(agentDir);
 	try {
 		for (const name of await fsp.readdir(localRoots)) ids.add(name);
 	} catch (error) {
 		if (!isEnoent(error)) incomplete("local_root_parent_unreadable");
+	}
+
+	// Legacy managed local roots are migrated lazily when their session is opened.
+	// Keep the session referenced while its old temp root exists so disk GC cannot
+	// retire an unopened session before that migration has a chance to run.
+	const legacyLocalRoots = path.join(resolveTempRoot(env), "gjc-local");
+	try {
+		const legacyParentStat = await fsp.lstat(legacyLocalRoots);
+		const uid = process.getuid?.();
+		const ownedLegacyParent =
+			process.platform === "win32" ||
+			(legacyParentStat.isDirectory() &&
+				!legacyParentStat.isSymbolicLink() &&
+				uid !== undefined &&
+				legacyParentStat.uid === uid &&
+				(legacyParentStat.mode & 0o022) === 0);
+		if (ownedLegacyParent) {
+			for (const name of await fsp.readdir(legacyLocalRoots)) ids.add(name);
+		}
+	} catch (error) {
+		if (!isEnoent(error)) incomplete("legacy_local_root_parent_unreadable");
 	}
 
 	return { ids, complete, notes };

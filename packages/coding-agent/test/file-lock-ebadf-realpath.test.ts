@@ -42,21 +42,18 @@ async function createTempDir(): Promise<string> {
 }
 
 describe("file-lock: Windows EBADF on realpath during concurrent release", () => {
-	test("handles EBADF from realpath on Windows when lock file is vanishing", async () => {
+	test("handles EBADF from parent realpath on Windows when lock file is vanishing", async () => {
 		// On Windows, when another process is releasing the lock file, realpath can
-		// raise EBADF instead of ENOENT. This should be treated the same way as ENOENT
-		// and should fall back to the parent-based key derivation.
-		// The lock path is derived as ${filePath}.lock, so we mock realpath to throw
-		// EBADF on that lock path specifically.
+		// raise EBADF instead of ENOENT. Key derivation resolves the parent, so
+		// this should be treated like ENOENT and fall back to the resolved parent.
 
 		const lockDir = await createTempDir();
 		const filePath = path.join(lockDir, "test-config");
-		const lockPath = `${filePath}.lock`; // This is what acquireFileLock actually calls realpath on
 
 		// Set platform to Windows
 		setPlatform("win32");
 
-		// Mock realpath to throw EBADF on the lock path
+		// Mock realpath to throw EBADF on the parent on first call
 		const originalRealpath = fs.realpath;
 		let callCount = 0;
 
@@ -64,8 +61,8 @@ describe("file-lock: Windows EBADF on realpath during concurrent release", () =>
 			const targetStr = String(target);
 			callCount++;
 
-			// Throw EBADF on the lock file path on first call
-			if (targetStr === lockPath && callCount === 1) {
+			// Throw EBADF on the parent path on first call
+			if (targetStr === lockDir && callCount === 1) {
 				const error = Object.assign(new Error("Bad file descriptor"), {
 					code: "EBADF",
 					errno: -9,
@@ -74,7 +71,7 @@ describe("file-lock: Windows EBADF on realpath during concurrent release", () =>
 				throw error;
 			}
 
-			// Fallback calls (e.g., on parent path) should work normally
+			// Fallback calls should work normally
 			return originalRealpath(target);
 		}) as typeof fs.realpath);
 
@@ -98,7 +95,6 @@ describe("file-lock: Windows EBADF on realpath during concurrent release", () =>
 
 		const lockDir = await createTempDir();
 		const filePath = path.join(lockDir, "test-config");
-		const lockPath = `${filePath}.lock`;
 
 		// Explicitly set platform to Linux (non-Windows)
 		setPlatform("linux");
@@ -108,8 +104,8 @@ describe("file-lock: Windows EBADF on realpath during concurrent release", () =>
 		vi.spyOn(fs, "realpath").mockImplementation((async target => {
 			const targetStr = String(target);
 
-			// Throw EBADF on the lock file path
-			if (targetStr === lockPath) {
+			// Throw EBADF on the parent path
+			if (targetStr === lockDir) {
 				const error = Object.assign(new Error("Bad file descriptor"), {
 					code: "EBADF",
 					errno: -9,
@@ -139,9 +135,9 @@ describe("file-lock: Windows EBADF on realpath during concurrent release", () =>
 		expect((error as NodeJS.ErrnoException)?.code).toBe("EBADF");
 	});
 
-	test("falls back to parent-resolved path when lock file realpath fails with EBADF on Windows", async () => {
-		// When the lock file's realpath fails with EBADF on Windows, but parent path
-		// realpath succeeds, the fallback should use the parent's canonical path.
+	test("derives the key from the parent path and not the lock entry itself", async () => {
+		// Even when the lock entry's realpath would fail with EBADF on Windows,
+		// key derivation resolves only the parent directory.
 
 		const lockDir = await createTempDir();
 		const filePath = path.join(lockDir, "test-config");
@@ -157,7 +153,7 @@ describe("file-lock: Windows EBADF on realpath during concurrent release", () =>
 			const targetStr = String(target);
 			mockCallLog.push(targetStr);
 
-			// Throw EBADF on lock file
+			// Entry resolution is no longer used for key derivation
 			if (targetStr === lockPath) {
 				const error = Object.assign(new Error("Bad file descriptor"), {
 					code: "EBADF",
@@ -171,7 +167,6 @@ describe("file-lock: Windows EBADF on realpath during concurrent release", () =>
 			return originalRealpath(target);
 		}) as typeof fs.realpath);
 
-		// Should succeed by falling back to parent-based derivation
 		const release = await acquireFileLock(filePath, {
 			staleMs: 1000,
 			retries: 1,
@@ -180,9 +175,8 @@ describe("file-lock: Windows EBADF on realpath during concurrent release", () =>
 
 		await release();
 
-		// Verify that the lock path was attempted (should trigger EBADF path)
-		expect(mockCallLog.some(call => call === lockPath)).toBe(true);
-		// Verify that parent realpath was called as a fallback
+		// Verify that parent realpath was used and the lock entry was never resolved
 		expect(mockCallLog.some(call => call === lockDir)).toBe(true);
+		expect(mockCallLog.some(call => call === lockPath)).toBe(false);
 	});
 });

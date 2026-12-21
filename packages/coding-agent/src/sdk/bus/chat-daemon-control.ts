@@ -15,6 +15,7 @@ function nativeChatDaemon(): NativeChatDaemonBindings {
 }
 
 import { isEnoent } from "@gajae-code/utils/fs-error";
+import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import type { Settings } from "../../config/settings";
 import type {
 	BuiltInDaemonController,
@@ -142,10 +143,18 @@ export type ChatDaemonAction = "stop" | "reload";
  * Discord generation 87 rejects inbound commands and actions whose author is
  * not in the configured actor allowlist, so a pre-upgrade owner cannot keep
  * accepting every non-bot guild member.
+ * Discord generation 95 / Slack generation 102 start the daemon outside the project and
+ * without the `.env` of the session that starts it, so a pre-upgrade owner cannot keep passing
+ * those values to the SDK broker it starts.
+ * Discord generation 96 / Slack generation 103 negotiate gate-responder and replay
+ * capabilities on Router session attachments, so a pre-upgrade owner cannot retain the
+ * earlier attachment contract.
+ * Discord generation 97 / Slack generation 104 pass those negotiated attachment
+ * capabilities to custom router clients as well as the default SDK client.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 94,
-	slack: 101,
+	discord: 97,
+	slack: 104,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {
@@ -975,11 +984,16 @@ export class ChatDaemonController implements BuiltInDaemonController {
 		const { command, args } = buildChatDaemonSpawnArgs({
 			kind: this.kind,
 			ownerId,
-			agentDir: this.settings.getAgentDir(),
+			agentDir: path.resolve(this.settings.getAgentDir()),
 			execPath: this.deps.execPath,
 		});
 		if (!this.effectivelyEnabled() || this.identity() !== identity) return false;
-		(this.deps.spawn ?? ((command, args, opts) => childProcessSpawn(command, args, opts)))(command, args, {
+		// Every repository shares the daemon. In the starting project's directory it would load that `.env` itself.
+		(
+			this.deps.spawn ??
+			((command, args, opts) =>
+				childProcessSpawn(command, args, { ...opts, cwd: paths.dir, env: gjcChildInheritedEnv() }))
+		)(command, args, {
 			detached: true,
 			stdio: "ignore",
 		}).unref?.();

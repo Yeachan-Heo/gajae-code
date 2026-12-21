@@ -311,6 +311,14 @@ export interface Component {
 	render(width: number): string[];
 
 	/**
+	 * Whether this component's rendered rows are settled and may be committed to
+	 * native terminal scrollback. Unsettled components (for example a running tool
+	 * card) stay in the live viewport until their final height is known. Defaults
+	 * to settled when omitted.
+	 */
+	isTranscriptSettled?(): boolean;
+
+	/**
 	 * Optional handler for keyboard input when component has focus
 	 */
 	handleInput?(data: string): void;
@@ -737,6 +745,14 @@ export class Container implements ViewportAnchorProvider {
 		this.#advanceRenderRevision();
 	}
 
+	/** Propagate unsettled transcript state from nested children. */
+	isTranscriptSettled(): boolean {
+		for (const child of this.children) {
+			if (child.isTranscriptSettled?.() === false) return false;
+		}
+		return true;
+	}
+
 	/** Registers a direct child as eligible for semantic viewport anchoring. */
 	setViewportAnchorSource(component: Component, source: ViewportAnchorSource | null): void {
 		if (source !== null && !isViewportAnchorSourceRenderer(component)) {
@@ -1122,6 +1138,8 @@ export class TUI extends Container {
 	#lineTruncationCacheLimit = 0;
 	#previousWidth = 0;
 	#previousHeight = 0;
+	// Contiguous physical rows painted since terminal handoff, including native history.
+	#ownedTerminalRows = 0;
 	#focusedComponent: Component | null = null;
 	#inputListeners = new Set<InputListener>();
 	#viewportAnchorRenderCache:
@@ -1174,6 +1192,7 @@ export class TUI extends Container {
 	#tabWidthRepairPending = false;
 	#forcedRenderQueued = false;
 	#restartViewportRepaintPending = false;
+	#handoffHeight = 0;
 	#lastObservedWidth = 0;
 	// Preserve the last committed grid before requestRender(true) invalidates diff dimensions.
 	#forcedRenderPreviousWidth = 0;
@@ -1203,8 +1222,11 @@ export class TUI extends Container {
 	#viewportTopRow = 0; // Content row currently mapped to screen row 0
 	#scrollbackResumeViewportTop: number | undefined; // Reflowed history below this frontier is already committed
 	#nativeScrollbackViewportTop = 0;
+	#compactReplayFrontier = false;
 	#nativeScrollbackAdmissionPending = false;
 	#transcriptIdentityResetPending = false;
+	#liveTailActive = false;
+	#liveTailBaselineViewportTop = 0;
 	#manualViewportTop: number | undefined;
 	#manualResumeViewportTop: number | undefined; // Preserved through temporary stop/start while manual history is active.
 	#viewportAnchorComponent: Component | null = null;
@@ -1550,8 +1572,15 @@ export class TUI extends Container {
 		return this.#clearOnShrink;
 	}
 
+	/** Viewport rows available to live (unsettled) transcript content above the pinned suffix. */
+	getLiveTranscriptRowBudget(): number {
+		const suffixRows = Math.max(0, this.#latestRenderedSuffixLineCount);
+		return Math.max(1, this.terminal.rows - suffixRows);
+	}
+
 	setClearOnShrink(enabled: boolean): void {
 		this.#clearOnShrink = enabled;
+		if (!enabled) this.#compactReplayFrontier = false;
 	}
 
 	/** Overlays rely on padded rows, so contraction replays only without them. */
@@ -1702,6 +1731,7 @@ export class TUI extends Container {
 		return this.#viewportAnchorComponent;
 	}
 	#captureManualResumeViewportTop(): void {
+		this.#compactReplayFrontier = false;
 		if (this.#latestRenderedFrontierSpacerLineCount === 0) return;
 		const committedFrontier = this.#scrollbackResumeViewportTop ?? this.#nativeScrollbackViewportTop;
 		this.#manualResumeViewportTop = committedFrontier > 0 ? committedFrontier : undefined;
@@ -1716,7 +1746,10 @@ export class TUI extends Container {
 		this.#viewportAnchorFrame = null;
 		this.#scrollbackResumeViewportTop = undefined;
 		this.#nativeScrollbackViewportTop = 0;
+		this.#compactReplayFrontier = false;
 		this.#nativeScrollbackAdmissionPending = false;
+		this.#liveTailActive = false;
+		this.#liveTailBaselineViewportTop = 0;
 		this.#manualResumeViewportTop = undefined;
 		this.#transcriptIdentityResetPending = true;
 		this.#manualOutputNotice = false;
@@ -2068,6 +2101,7 @@ export class TUI extends Container {
 	showOverlay(component: Component, options?: OverlayOptions): OverlayHandle {
 		const entry = { component, options, preFocus: this.#focusedComponent, hidden: false, mouseBounds: undefined };
 
+		this.#compactReplayFrontier = false;
 		this.overlayStack.push(entry);
 		// Only focus if overlay is actually visible
 		if (this.#isOverlayVisible(entry)) {
@@ -3044,11 +3078,12 @@ export class TUI extends Container {
 			this.#manualResumeViewportTop = undefined;
 		}
 		const displayedFrameLines = this.#previousLines.length || this.#latestRenderedLines.length;
-		if (displayedFrameLines > 0 && this.#manualViewportTop !== undefined) {
-			// The manual viewport's logical row is not a physical screen coordinate.
+		if (displayedFrameLines > 0 && (this.#manualViewportTop !== undefined || this.#liveTailActive)) {
+			// The manual viewport's logical row is not a physical screen coordinate, and
+			// a live tail's unsettled rows must never scroll into native scrollback.
 			// Insert a blank bottom handoff row and discard the pinned row rather than
-			// scrolling committed history into native scrollback. start() redraws the
-			// pinned suffix on resume.
+			// emitting a scroll-producing CRLF at the bottom margin. start() redraws the
+			// viewport and pinned suffix on resume.
 			const bottomRow = Math.max(1, this.terminal.rows);
 			this.#writeTerminal(`\x1b[${bottomRow};1H\x1b[1L`);
 			this.#hardwareCursorRow = bottomRow - 1;
@@ -3083,11 +3118,13 @@ export class TUI extends Container {
 			this.#manualViewportTop === undefined &&
 			(this.#previousLines.length > 0 || this.#maxLinesRendered > 0);
 		if (this.#restartViewportRepaintPending) {
+			this.#handoffHeight = this.terminal.rows;
 			this.#restartDurableLineCount = this.#durableLineCount;
 			this.#restartDurableRenderedLines = this.#durableRenderedLines.slice();
 			this.#restartDurableRawLines = this.#durableRawLines.slice();
 			this.#restartDurableWidth = this.#previousWidth;
 		} else {
+			this.#handoffHeight = 0;
 			this.#restartDurableLineCount = 0;
 			this.#restartDurableRenderedLines = [];
 			this.#restartDurableRawLines = [];
@@ -3100,6 +3137,9 @@ export class TUI extends Container {
 		this.#layoutSpareRendered = null;
 		this.#layoutSpareValid = false;
 		this.#durableLineCount = 0;
+		// Foreground output may establish a new native frontier while suspended.
+		// A compact replay from the previous lifecycle cannot authorize clearing it.
+		this.#compactReplayFrontier = false;
 		this.#nativeScrollbackAdmissionPending = false;
 		this.#durableRenderedLines.length = 0;
 		this.#durableRawLines.length = 0;
@@ -3110,6 +3150,7 @@ export class TUI extends Container {
 		this.#lineEmitWidthCache.clear();
 		this.#previousWidth = 0;
 		this.#previousHeight = 0;
+		this.#ownedTerminalRows = 0;
 		this.#cursorRow = 0;
 		this.#hardwareCursorRow = 0;
 		this.#viewportTopRow = 0;
@@ -4884,6 +4925,48 @@ export class TUI extends Container {
 		const noticeRows = this.#manualOutputNotice && height > suffixLineCount ? 1 : 0;
 		return Math.max(0, height - suffixLineCount - noticeRows);
 	}
+
+	/**
+	 * Append settled rows below the live baseline to native scrollback without
+	 * replaying or erasing existing history. Each chunk paints the rows that are
+	 * about to scroll out, then advances the terminal one line per chunk row.
+	 */
+	#commitSettledRowsToScrollback(
+		lines: string[],
+		width: number,
+		height: number,
+		fromTop: number,
+		toTop: number,
+	): boolean {
+		let top = fromTop;
+		while (top < toTop) {
+			const chunk = Math.min(height, toTop - top);
+			const painted = this.#repaintViewportFromLines(
+				lines,
+				width,
+				height,
+				top,
+				null,
+				`commit settled scrollback rows (${fromTop} -> ${toTop})`,
+				true,
+				undefined,
+				false,
+				[],
+				[],
+				undefined,
+				true,
+			);
+			if (!painted) return false;
+			const scroll = `\x1b[${Math.max(1, height)};1H${"\r\x1bD".repeat(chunk)}`;
+			if (!this.#writeTerminal(scroll)) return false;
+			top += chunk;
+			// Persist the committed cursor after every successful chunk so a later
+			// write or repaint failure retries only the uncommitted suffix.
+			this.#liveTailBaselineViewportTop = top;
+			this.#nativeScrollbackViewportTop = Math.max(this.#nativeScrollbackViewportTop, top);
+		}
+		return true;
+	}
 	#resolveManualAnchor(frame: ViewportAnchorFrame): number | null {
 		const anchor = this.#manualViewportAnchor;
 		if (anchor === null) return null;
@@ -4999,6 +5082,20 @@ export class TUI extends Container {
 			this.#rasterCleanup.size === 0 &&
 			!visibleLines.some(line => TERMINAL.isImageLine(line));
 		let buffer = `${preserveRasterLeases ? "\x1b[?2026h" : ""}${deletePlan.output}${preserveRasterLeases ? "\x1b[?25l" : ""}`;
+		// Growth can expose shell rows above the old frame. Before homing, extend
+		// from its cursor-relative bottom: LF consumes space below it or scrolls
+		// the exposed rows back into history, without guessing which host we have.
+		if (this.#handoffHeight > 0 && height > this.#handoffHeight) {
+			// The shell controls the cursor during handoff. Move down relative to
+			// its position (clamped by the terminal), not the reset TUI cursor.
+			if (this.#handoffHeight > 1) buffer += `\x1b[${this.#handoffHeight - 1}B`;
+			buffer += "\n".repeat(height - this.#handoffHeight);
+		} else if (this.#previousHeight > 0 && height > this.#previousHeight && height > this.#ownedTerminalRows) {
+			const cursorScreenRow = this.#hardwareCursorRow - this.#viewportTopRow;
+			const down = Math.min(this.#previousHeight, this.#ownedTerminalRows) - 1 - cursorScreenRow;
+			if (down > 0) buffer += `\x1b[${down}B`;
+			buffer += "\n".repeat(height - this.#ownedTerminalRows);
+		}
 		if (!preserveRasterLeases) buffer += "\x1b[H";
 		const committedTranscriptRows: Array<number | null> = [];
 		for (let screenRow = 0; screenRow < height; screenRow++) {
@@ -5051,6 +5148,7 @@ export class TUI extends Container {
 			lines.length,
 			() => {
 				contentWritten = true;
+				this.#ownedTerminalRows = Math.max(this.#ownedTerminalRows, height);
 				this.#hardwareCursorRow = cursorToRow;
 				this.#committedTranscriptRows = committedTranscriptRows;
 				this.#cursorRow = Math.max(0, lines.length - 1);
@@ -5338,6 +5436,7 @@ export class TUI extends Container {
 		const pinnedChildIndex =
 			this.#bottomPinnedComponent === null ? -1 : this.children.indexOf(this.#bottomPinnedComponent);
 		const hasStickySuffix = pinnedChildIndex >= 0;
+		let unsettledLiveTailStart: number | null = null;
 		const anchorRenderFailureCountBefore = viewportAnchorRenderFailureCount;
 		for (let childIndex = 0; childIndex < this.children.length; childIndex++) {
 			const child = this.children[childIndex];
@@ -5379,6 +5478,14 @@ export class TUI extends Container {
 			}
 			renderedChildren.set(child, safeLines);
 			const childStart = renderedLines.length;
+			if (
+				unsettledLiveTailStart === null &&
+				child !== this.#bottomPinnedComponent &&
+				(!hasStickySuffix || childIndex < pinnedChildIndex) &&
+				child.isTranscriptSettled?.() === false
+			) {
+				unsettledLiveTailStart = childStart;
+			}
 			if (child === this.#viewportAnchorComponent && rendered.anchors.some(anchor => anchor !== null)) {
 				anchorFrame = { startRow: childStart, anchors: rendered.anchors };
 			}
@@ -5408,6 +5515,10 @@ export class TUI extends Container {
 				if (renderScope === "layout") TUI.#renderCounters.layoutAssemblyRows += 1;
 			}
 		}
+		const liveTailPresent = unsettledLiveTailStart !== null;
+		const wasLiveTailActive = this.#liveTailActive;
+		const settlingLiveTail = wasLiveTailActive && !liveTailPresent;
+		let liveTailRetainedFrontier = false;
 		const frameLineCount = renderedLines.length + (reusedAnchor?.lines.length ?? 0);
 		const sourceTranscriptLineCount = hasStickySuffix
 			? this.children
@@ -5436,6 +5547,17 @@ export class TUI extends Container {
 			this.#lineEmitWidthCache.clear();
 		}
 		const heightChanged = this.#previousHeight !== 0 && this.#previousHeight !== height;
+		// A compact pinned frame can leave the cursor on the bottom row. On height
+		// growth some hosts pull history back into view and others leave it committed.
+		// Rebuild on that resize event rather than guessing the new native frontier.
+		const ambiguousHeightGrowth =
+			this.#clearOnShrinkReplays() &&
+			this.#compactReplayFrontier &&
+			hasStickySuffix &&
+			frontierPreviousHeight > 0 &&
+			height > frontierPreviousHeight &&
+			prevViewportTop > 0 &&
+			this.#hardwareCursorRow - prevViewportTop === frontierPreviousHeight - 1;
 		const initialRender = this.#previousLines.length === 0 && this.#maxLinesRendered === 0;
 		let coalescedWidthAppend = false;
 		const VIEWPORT_NORMALIZE_OVERSCAN = TUI.#viewportNormalizeOverscan;
@@ -5446,8 +5568,14 @@ export class TUI extends Container {
 		let usedWindowNormalize = false;
 		let stitched = false;
 		let frontierSpacerLineCount = 0;
-		let strandedContractionReplay = false;
-		if (reusedAnchor !== null && layoutPrefixEligible && !layoutPrefixBlocked) {
+		let retainedFrontierContraction = false;
+		if (
+			reusedAnchor !== null &&
+			layoutPrefixEligible &&
+			!layoutPrefixBlocked &&
+			!liveTailPresent &&
+			!wasLiveTailActive
+		) {
 			const reused = this.#reuseCachedLayoutPrefix(
 				width,
 				height,
@@ -5489,30 +5617,36 @@ export class TUI extends Container {
 				// captured rendered dimensions rather than their -1 invalidation sentinels.
 				// clearOnShrink replays the whole frame on contraction instead; spacer rows
 				// would otherwise stay on screen as a blank gap above the pinned component.
+				const clearOnShrinkReplays = this.#clearOnShrinkReplays();
+				const unpaddedViewportTop = Math.max(0, newLines.length - height);
+				liveTailRetainedFrontier =
+					settlingLiveTail && !clearOnShrinkReplays && unpaddedViewportTop < this.#liveTailBaselineViewportTop;
 				const preserveLiveFrontier =
-					!this.#clearOnShrinkReplays() &&
+					!clearOnShrinkReplays &&
+					!liveTailPresent &&
+					!settlingLiveTail &&
+					!ambiguousHeightGrowth &&
 					!transcriptIdentityReplaced &&
 					!transcriptRebuildPending &&
 					frontierPreviousWidth === width &&
 					(frontierPreviousHeight === height || this.#viewportRepaintHost());
-				// Padding to the committed frontier keeps scrollback rows from being
-				// repainted, but when the contraction ends the transcript at or above that
-				// frontier the padded viewport holds nothing but spacer rows. Replay the
-				// frame instead of leaving a blank screen above the pinned component. A
-				// pinned suffix that already fills the viewport hides the spacers, so it
-				// keeps the frontier and its scrollback.
-				strandedContractionReplay =
+				// A retained-frontier contraction must stay on the viewport-only path so
+				// default (clearOnShrink off) hosts preserve committed scrollback. Keep the
+				// frontier padding and let the viewport repaint below fill or clear rows.
+				retainedFrontierContraction =
 					preserveLiveFrontier &&
 					!heightChanged &&
 					frontierPreviousHeight === height &&
-					this.overlayStack.length === 0 &&
 					prevViewportTop > 0 &&
-					sourceTranscriptLineCount > 0 &&
-					sourceTranscriptLineCount <= prevViewportTop &&
-					newLines.length < prevViewportTop + height &&
-					newLines.length - sourceTranscriptLineCount < height;
+					newLines.length < this.#latestRenderedLines.length - this.#latestRenderedFrontierSpacerLineCount;
 				const minimumLineCount =
-					preserveLiveFrontier && !strandedContractionReplay ? prevViewportTop + height : height;
+					liveTailPresent || settlingLiveTail
+						? liveTailRetainedFrontier
+							? this.#liveTailBaselineViewportTop + height
+							: height
+						: preserveLiveFrontier
+							? prevViewportTop + height
+							: height;
 				const padded = this.#padBeforeBottomPinnedComponent(
 					newLines,
 					minimumLineCount,
@@ -5760,7 +5894,12 @@ export class TUI extends Container {
 			targetViewportTopOrAllowPastLiveBottom?: number | boolean,
 			allowPastLiveBottom?: boolean,
 		) => boolean;
-		const fullRender = (clear: boolean, reason = "full render", forceScrollbackClear = false): void => {
+		const fullRender = (
+			clear: boolean,
+			reason = "full render",
+			forceScrollbackClear = false,
+			compactReplay = false,
+		): void => {
 			if (
 				clear &&
 				!forceScrollbackClear &&
@@ -5800,7 +5939,9 @@ export class TUI extends Container {
 			if (
 				!this.#writeRenderBufferAndReanchorImeCursor(buffer, cursorPos, newLines.length, () => {
 					this.#cursorRow = cursorRow;
+					this.#ownedTerminalRows = newLines.length;
 					this.#hardwareCursorRow = toRow;
+					this.#compactReplayFrontier = compactReplay;
 					this.#maxLinesRendered = clear ? newLines.length : Math.max(this.#maxLinesRendered, newLines.length);
 					this.#viewportTopRow = Math.max(0, this.#maxLinesRendered - height);
 					this.#nativeScrollbackViewportTop = clear
@@ -5826,6 +5967,17 @@ export class TUI extends Container {
 					this.#durableRenderedLines = newLines.slice();
 					this.#durableRawLines = rawLines.slice();
 					this.#transcriptIdentityReplaced = false;
+					if (liveTailPresent) {
+						this.#liveTailActive = true;
+						const committedFrontier = Math.max(
+							this.#nativeScrollbackViewportTop,
+							this.#scrollbackResumeViewportTop ?? 0,
+						);
+						this.#liveTailBaselineViewportTop = Math.max(
+							Math.max(0, newLines.length - height),
+							committedFrontier,
+						);
+					}
 				})
 			)
 				return;
@@ -5877,6 +6029,10 @@ export class TUI extends Container {
 		}
 		if (tabWidthRepairPending && !initialRender) {
 			fullRender(true, "tab width changed", true);
+			return;
+		}
+		if (ambiguousHeightGrowth && !initialRender) {
+			fullRender(true, "terminal height changed with bottom cursor", true);
 			return;
 		}
 		// A width change may only use the durable append path when the current raw
@@ -5948,11 +6104,70 @@ export class TUI extends Container {
 			// The debounced repair is the only permitted full clear/replay after a
 			// resize storm. It must run before resize-only admission so old-width
 			// wraps are replaced in native scrollback as well as the live viewport.
-			this.#widthSettleRepairPending = false;
-			fullRender(true, "width settled", true);
-			return;
+			// Never replay unsettled rows into native scrollback; defer the repair
+			// until the live tail settles.
+			if (!liveTailPresent && !wasLiveTailActive) {
+				this.#widthSettleRepairPending = false;
+				fullRender(true, "width settled", true);
+				return;
+			}
 		}
 		const useViewportRepaintPath = this.#viewportRepaintHost();
+		// Running/unsettled transcript content stays in the live viewport. Repainting
+		// in place (never scrolling) keeps its transient rows out of native scrollback,
+		// so a later contraction only shrinks live rows instead of stranding committed
+		// history behind spacer rows. Initial renders still use the full-render path.
+		if (liveTailPresent && !initialRender) {
+			if (!this.#liveTailActive) {
+				this.#liveTailActive = true;
+				const committedFrontier = Math.max(
+					this.#nativeScrollbackViewportTop,
+					this.#scrollbackResumeViewportTop ?? 0,
+				);
+				this.#liveTailBaselineViewportTop = Math.max(
+					Math.max(0, this.#durableLineCount - height),
+					committedFrontier,
+				);
+			}
+			this.#nativeScrollbackAdmissionPending = false;
+			viewportRepaint("live transcript tail", Math.max(0, newLines.length - height));
+			return;
+		}
+		// The live tail reached its final height. Commit only the settled rows between
+		// the frozen baseline and the final viewport top into native scrollback, then
+		// paint the final viewport in place. A contraction below the baseline keeps the
+		// retained-frontier spacer behavior (clearOnShrink remains the explicit opt-in).
+		// This runs before width/height full-render branches so a resize coinciding
+		// with settlement never replays unsettled rows through a plain-terminal clear.
+		if (settlingLiveTail && !(this.#clearOnShrinkReplays() && newLines.length < this.#previousLines.length)) {
+			const baselineTop = this.#liveTailBaselineViewportTop;
+			const finalTop = Math.max(0, newLines.length - height);
+			const paintTop = liveTailRetainedFrontier ? baselineTop : finalTop;
+			if (!liveTailRetainedFrontier && finalTop > baselineTop) {
+				if (!this.#commitSettledRowsToScrollback(newLines, width, height, baselineTop, finalTop)) return;
+			}
+			if (viewportRepaint("live transcript tail settled", paintTop)) {
+				this.#liveTailActive = false;
+				this.#scrollbackResumeViewportTop = undefined;
+				this.#durableLineCount = Math.max(this.#durableLineCount, newLines.length);
+				this.#durableRenderedLines = newLines.slice();
+				this.#durableRawLines = rawLines.slice();
+				this.#nativeScrollbackViewportTop = Math.max(this.#nativeScrollbackViewportTop, paintTop);
+				this.#nativeScrollbackAdmissionPending = false;
+				if (restartViewportRepaintPending) {
+					this.#restartDurableLineCount = 0;
+					this.#restartDurableRenderedLines = [];
+					this.#restartDurableRawLines = [];
+					this.#restartDurableWidth = 0;
+					this.#handoffHeight = 0;
+					this.#restartViewportRepaintPending = false;
+				}
+				if (this.#widthSettleRepairPending) {
+					this.requestRender(true, "resize.width-settled.deferred");
+				}
+			}
+			return;
+		}
 		if (
 			widthChanged &&
 			!this.#legacyMultiplexerFullRender &&
@@ -5986,6 +6201,28 @@ export class TUI extends Container {
 		};
 
 		if (restartViewportRepaintPending && initialRender) {
+			if (liveTailPresent) {
+				// A live tail surviving a temporary stop must stay viewport-only:
+				// never append unsettled rows into native scrollback on restart.
+				if (!this.#liveTailActive) {
+					this.#liveTailActive = true;
+					const committedFrontier = Math.max(
+						this.#nativeScrollbackViewportTop,
+						this.#scrollbackResumeViewportTop ?? 0,
+					);
+					this.#liveTailBaselineViewportTop = Math.max(Math.max(0, newLines.length - height), committedFrontier);
+				}
+				this.#nativeScrollbackAdmissionPending = false;
+				if (viewportRepaint("live transcript tail after temporary stop")) {
+					this.#restartDurableLineCount = 0;
+					this.#restartDurableRenderedLines = [];
+					this.#restartDurableRawLines = [];
+					this.#restartDurableWidth = 0;
+					this.#handoffHeight = 0;
+					this.#restartViewportRepaintPending = false;
+				}
+				return;
+			}
 			const restartAppendProven =
 				width === this.#restartDurableWidth &&
 				rawLines.length >= this.#restartDurableLineCount &&
@@ -6022,6 +6259,7 @@ export class TUI extends Container {
 				this.#restartDurableRenderedLines = [];
 				this.#restartDurableRawLines = [];
 				this.#restartDurableWidth = 0;
+				this.#handoffHeight = 0;
 				this.#restartViewportRepaintPending = false;
 			}
 			return;
@@ -6087,22 +6325,14 @@ export class TUI extends Container {
 			return;
 		}
 
-		// Content shrunk below the previous render and no overlays - re-render to clear empty rows
-		// (overlays need the padding, so only do this when no overlays are active)
-		// Configurable via setClearOnShrink() or GJC_CLEAR_ON_SHRINK=0 env var
-		// Erase native scrollback too: scrolled-off rows cannot be pulled back into the
-		// viewport, and repainting them on screen would duplicate them in history.
+		// Content shrunk below the previous render and no overlays - re-render to clear empty rows.
+		// This is the explicit clearOnShrink opt-in. Erasing native scrollback also removes
+		// pre-TUI/shell history the application cannot reconstruct, so it must never run
+		// without current consent (configured via setClearOnShrink() or GJC_CLEAR_ON_SHRINK).
 		if (this.#clearOnShrinkReplays() && newLines.length < this.#previousLines.length) {
 			logRedraw(`clearOnShrink (prev=${this.#previousLines.length}, new=${newLines.length})`);
-			fullRender(true, "clearOnShrink", true);
-			return;
-		}
-		// Default (clearOnShrink off) still replays when frontier padding would leave the
-		// viewport with no transcript row, e.g. a tall live block collapsing back into
-		// history. Same scrollback erase as above, for the same duplication reason.
-		if (strandedContractionReplay) {
-			logRedraw(`stranded contraction (prev=${this.#previousLines.length}, new=${newLines.length})`);
-			fullRender(true, "stranded contraction", true);
+			this.#liveTailActive = false;
+			fullRender(true, "clearOnShrink", true, true);
 			return;
 		}
 
@@ -6372,7 +6602,7 @@ export class TUI extends Container {
 					if (displacedRows < visibleRows - offset) continue;
 					const reason = `offscreen insertion displaced committed rows (${firstChanged} < ${prevViewportTop}, offset=${offset}/${visibleRows})`;
 					logRedraw(reason);
-					if (useViewportRepaintPath) viewportRepaint(reason);
+					if (useViewportRepaintPath || retainedFrontierContraction) viewportRepaint(reason);
 					else fullRender(true, reason);
 					return;
 				}
@@ -6411,7 +6641,7 @@ export class TUI extends Container {
 
 		if (firstChanged < prevViewportTop && !durableAppend) {
 			logRedraw(`firstChanged < viewportTop (${firstChanged} < ${prevViewportTop})`);
-			if (useViewportRepaintPath) {
+			if (useViewportRepaintPath || retainedFrontierContraction) {
 				viewportRepaint(`firstChanged < viewportTop (${firstChanged} < ${prevViewportTop})`);
 			} else {
 				fullRender(true, "firstChanged < viewportTop");
@@ -6603,6 +6833,11 @@ export class TUI extends Container {
 				() => {
 					this.#hardwareCursorRow = toRow;
 					this.#cursorRow = Math.max(0, newLines.length - 1);
+					const scrolled = Math.max(0, newLines.length - Math.max(height, this.#previousLines.length));
+					this.#ownedTerminalRows = Math.max(
+						Math.min(newLines.length, height),
+						this.#ownedTerminalRows + scrolled,
+					);
 					this.#maxLinesRendered = newLines.length;
 					this.#viewportTopRow = Math.max(0, newLines.length - height);
 					this.#nativeScrollbackViewportTop = Math.max(this.#nativeScrollbackViewportTop, this.#viewportTopRow);

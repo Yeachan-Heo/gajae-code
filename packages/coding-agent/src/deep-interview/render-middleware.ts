@@ -406,9 +406,13 @@ export function isDeepInterviewAskQuestion(question: string): boolean {
 	return /(?:^|\n)\s*Round\s+\d+\s*\|.*?\bAmbiguity\b/i.test(normalized);
 }
 
-export function formatDeepInterviewSelectorPrompt(question: string): string | null {
+export function formatDeepInterviewSelectorPrompt(
+	question: string,
+	options: { includeAmbiguity?: boolean } = {},
+): string | null {
 	const model = parseTopologyQuestion(question) ?? parseRoundQuestion(question);
 	if (!model) return null;
+	const includeAmbiguity = options.includeAmbiguity !== false;
 	if (model.kind === "topology-question") {
 		const componentLines =
 			model.components.length > 0
@@ -421,7 +425,7 @@ export function formatDeepInterviewSelectorPrompt(question: string): string | nu
 				: [];
 		return [
 			"Deep Interview · Round 0 · Topology confirmation",
-			"Ambiguity: not scored yet",
+			includeAmbiguity ? "Ambiguity: not scored yet" : undefined,
 			model.context ? `Reading:\n${model.context}` : undefined,
 			...componentLines,
 			model.question ? `Question:\n${model.question}` : undefined,
@@ -430,7 +434,7 @@ export function formatDeepInterviewSelectorPrompt(question: string): string | nu
 			.join("\n\n");
 	}
 	return [
-		`Deep Interview · Round ${model.round}${model.ambiguity ? ` · Ambiguity ${model.ambiguity.replace(/%$/, "")}%` : ""}`,
+		`Deep Interview · Round ${model.round}${includeAmbiguity && model.ambiguity ? ` · Ambiguity ${model.ambiguity.replace(/%$/, "")}%` : ""}`,
 		model.component ? `Component: ${model.component}` : undefined,
 		model.mode ? `Mode: ${model.mode}` : undefined,
 		model.targeting ? `Target: ${model.targeting}` : undefined,

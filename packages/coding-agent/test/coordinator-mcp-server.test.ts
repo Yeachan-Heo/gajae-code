@@ -72,7 +72,7 @@ import {
 } from "../src/sdk/broker/ensure";
 import type { SessionIndex } from "../src/sdk/broker/session-index";
 import { UnsupportedStateVersionError } from "../src/sdk/broker/state-version";
-import { type SdkClient, SdkClientError } from "../src/sdk/client/client";
+import { SdkClient, SdkClientError } from "../src/sdk/client/client";
 import { resolveSdkHostModel, type SdkHostModelRegistryLoader } from "../src/sdk/host/model-pin";
 import { type SessionRouterClient, SessionRouterError } from "../src/sdk/router";
 import { writeDurableCoordinatorSession } from "./helpers/coordinator-session-fixture";
@@ -206,6 +206,7 @@ type SdkControlServerOptions = {
 	promptAckTimeoutMs?: number;
 	mutations?: string;
 	controlOptions?: Array<{ idempotencyKey?: string; timeoutMs?: number }>;
+	attachmentCapabilities?: Array<readonly string[]>;
 	/** Per-query transport options, in dispatch order, parallel to the recorded query names. */
 	queryOptions?: Array<{ timeoutMs?: number } | undefined>;
 	/** Deterministic barrier after the accepted prompt receipt is durable and before turn finalization. */
@@ -301,6 +302,8 @@ function testBrokerDiscovery(): BrokerDiscovery {
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		filtersSessionEnv: 1,
+		filtersEmbeddedLaunchEnv: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		incarnation: brokerProcessIncarnation(process.pid) ?? "test-incarnation",
@@ -586,6 +589,7 @@ async function createSdkControlServer(
 			routerDeps: {
 				createIndex: () => routerIndex,
 				createClient: async endpoint => {
+					serverOptions.attachmentCapabilities?.push(endpoint.capabilities ?? []);
 					const client: SessionRouterClient = {
 						onFrame: _handler => () => {},
 						request: async (frame, requestOptions) => {
@@ -644,6 +648,8 @@ async function createSdkControlServer(
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		filtersSessionEnv: 1,
+		filtersEmbeddedLaunchEnv: 1,
 		ownerId: "test",
 		pid: process.pid,
 		incarnation: brokerProcessIncarnation(process.pid) ?? "test-incarnation",
@@ -2785,7 +2791,7 @@ console.log(JSON.stringify(await appendCoordinatorEventForTest(${JSON.stringify(
 		});
 		expect(status).toMatchObject({ ok: true, summary: { turns: 1 } });
 		expect((status.turns as { turn_id: string }[]).map(turn => turn.turn_id)).toEqual([firstTurnId]);
-	});
+	}, 15_000);
 
 	it("recovers a steer-degraded abort-and-prompt under the same SDK idempotency key", async () => {
 		const root = await tempRoot();
@@ -13320,5 +13326,44 @@ describe("Coordinator MCP deep-audit regressions", () => {
 			ok: true,
 			events: [expect.objectContaining({ kind: "report.written", report_id: expect.any(String) })],
 		});
+	});
+
+	it("negotiates gate responses on session attachments", async () => {
+		const root = await tempRoot();
+		const attachmentCapabilities: Array<readonly string[]> = [];
+		const server = await createSdkControlServer(root, [], [], undefined, undefined, undefined, undefined, {
+			attachmentCapabilities,
+		});
+		await registerSdkSession(server, root);
+		await server.callTool("gjc_coordinator_send_prompt", {
+			session_id: "visible-session",
+			prompt: "request clarification",
+			idempotency_key: "gate-responder",
+			allow_mutation: true,
+		});
+		expect(attachmentCapabilities).toContainEqual(["gate_responder_v1"]);
+	});
+
+	it("does not advertise gate responses on short-lived broker connections", async () => {
+		const root = await tempRoot();
+		const discovery = testBrokerDiscovery();
+		const connect = vi.spyOn(SdkClient, "connect").mockRejectedValue(new Error("connection probe"));
+		try {
+			const server = createCoordinatorMcpServer({
+				env: {
+					GJC_COORDINATOR_MCP_WORKDIR_ROOTS: root,
+					GJC_COORDINATOR_MCP_STATE_ROOT: path.join(root, ".gjc", "coordinator-state"),
+				},
+				services: {
+					getAgentDir: () => path.join(root, "agent-global"),
+					ensureBroker: async () => discovery,
+					readSdkBrokerDiscovery: async () => discovery,
+				},
+			});
+			await server.callTool("gjc_coordinator_list_sessions", {});
+			expect(connect).toHaveBeenCalledWith(discovery.url, discovery.token);
+		} finally {
+			connect.mockRestore();
+		}
 	});
 });

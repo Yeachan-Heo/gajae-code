@@ -3,8 +3,34 @@ name: Public site sync
 on:
   pull_request:
     branches: [dev, main]
+    paths:
+      - "package.json"
+      - "bun.lock"
+      - "packages/*/package.json"
+      - "README.md"
+      - "docs/**"
+      - "packages/*/README.md"
+      - "packages/coding-agent/CHANGELOG.md"
+      - "packages/coding-agent/src/internal-urls/docs-index.generated.ts"
+      - "packages/coding-agent/scripts/generate-docs-index.ts"
+      - "scripts/check-public-version-sync.ts"
+      - "scripts/release-evidence.ts"
+      - ".github/workflows/public-site-sync.yml"
   push:
     branches: [dev, main]
+    paths:
+      - "package.json"
+      - "bun.lock"
+      - "packages/*/package.json"
+      - "README.md"
+      - "docs/**"
+      - "packages/*/README.md"
+      - "packages/coding-agent/CHANGELOG.md"
+      - "packages/coding-agent/src/internal-urls/docs-index.generated.ts"
+      - "packages/coding-agent/scripts/generate-docs-index.ts"
+      - "scripts/check-public-version-sync.ts"
+      - "scripts/release-evidence.ts"
+      - ".github/workflows/public-site-sync.yml"
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
@@ -13,8 +39,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # PRs have their own per-PR group and may cancel their own predecessor. Push,
+  # schedule and manual runs never cancel each other or a PR run.
+  group: ${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-{1}-{2}', github.workflow, github.ref, github.event_name) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   local-public-sync:
@@ -25,7 +53,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
         with:
-          bun-version: "1.4"
+          bun-version-file: package.json
       # The docs index is generated and untracked, and this job deliberately
       # skips `bun install` (it only reads repo metadata), so the root `prepare`
       # hook never fires here. Build it explicitly, which also keeps the
@@ -44,7 +72,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
         with:
-          bun-version: "1.4"
+          bun-version-file: package.json
       # `--live` runs the local surface check too, so it needs the generated
       # docs index for the same reason as local-public-sync above.
       - name: Build the generated docs index

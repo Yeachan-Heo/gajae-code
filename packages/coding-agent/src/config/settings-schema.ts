@@ -17,7 +17,12 @@ import {
 	validateAutoroutingProvenance,
 	validateAutoroutingSetup,
 } from "./autorouting-contract";
-import { type DurableModelProfileOwnership, validateDurableModelProfileOwnership } from "./model-profile-ownership";
+import {
+	type DurableModelProfileOwnership,
+	type DurableModelProfileRoleWrites,
+	validateDurableModelProfileOwnership,
+	validateDurableModelProfileRoleWrites,
+} from "./model-profile-ownership";
 import type { ModelSelectorValue } from "./model-selector-value";
 import { UPDATE_CHANNELS } from "./update-channel";
 
@@ -421,6 +426,19 @@ const MODEL_PROFILE_OWNERSHIP_JSON_SCHEMA: JsonSchemaObject = {
 	additionalProperties: false,
 };
 
+const MODEL_PROFILE_ROLE_WRITES_JSON_SCHEMA: JsonSchemaObject = {
+	type: "object",
+	properties: {
+		schemaVersion: { type: "integer", const: 1 },
+		generations: {
+			type: "object",
+			additionalProperties: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+		},
+	},
+	required: ["schemaVersion", "generations"],
+	additionalProperties: false,
+};
+
 // SDK prompt deadline defaults. The `sdk.promptDeadlineMs` /
 // `sdk.promptMaxRuntimeMs` schema entries below and the SDK bus/host lease
 // fallbacks read these same constants, so a Settings lookup that misses — no
@@ -780,6 +798,23 @@ export const SETTINGS_SCHEMA = {
 						},
 					],
 		_value: undefined as unknown as DurableModelProfileOwnership,
+	},
+	"modelProfile.roleWrites": {
+		type: "optional-object",
+		default: undefined,
+		jsonSchema: MODEL_PROFILE_ROLE_WRITES_JSON_SCHEMA,
+		validate: (value: unknown) =>
+			validateDurableModelProfileRoleWrites(value)
+				? []
+				: [
+						{
+							path: "modelProfile.roleWrites",
+							code: "config_invalid",
+							reason: "config_invalid",
+							detail: "Expected a versioned record of per-role write generations.",
+						},
+					],
+		_value: undefined as unknown as DurableModelProfileRoleWrites,
 	},
 	"modelProfile.proxyProvider": {
 		type: "string",
@@ -1399,7 +1434,8 @@ export const SETTINGS_SCHEMA = {
 		ui: {
 			tab: "appearance",
 			label: "Clear on Shrink",
-			description: "Clear empty rows when content shrinks (may cause flicker)",
+			description:
+				"Clear empty rows when content shrinks by replaying the frame; may erase native terminal scrollback, including pre-TUI/shell history that cannot be reconstructed (may cause flicker)",
 		},
 	},
 
@@ -2320,6 +2356,17 @@ export const SETTINGS_SCHEMA = {
 
 	"compaction.remoteEndpoint": { type: "string", default: undefined },
 
+	"compaction.remoteEndpointMaxTokens": {
+		type: "boolean",
+		default: false,
+		ui: {
+			tab: "context",
+			label: "Remote Compaction Output Cap",
+			description:
+				"Send maxTokens to the configured remote endpoint. Enable only for endpoints that accept it; legacy endpoints reject unknown fields.",
+		},
+	},
+
 	// Below-threshold maintenance pruning (Finding 13). Internal/measurement-only:
 	// keep the runtime setting for targeted experiments, but do not expose it in
 	// settings UI. Live layofflabs/gpt-5.5 medium evidence on 2026-07-07 showed no
@@ -2971,7 +3018,7 @@ export const SETTINGS_SCHEMA = {
 		ui: {
 			tab: "editing",
 			label: "Eval: JavaScript backend",
-			description: "Allow the eval tool to dispatch to the in-process JavaScript runtime",
+			description: "Allow the eval tool to run JavaScript cells in the QuickJS sandbox",
 		},
 	},
 
@@ -3227,7 +3274,8 @@ export const SETTINGS_SCHEMA = {
 		ui: {
 			tab: "tools",
 			label: "GitHub view cache",
-			description: "Cache rendered issue/PR view output in ~/.gjc/cache/github-cache.db so repeated reads are free",
+			description:
+				"Cache rendered issue/PR view output in ~/.gjc/cache/github-cache-v5.db so repeated reads are free (GJC_GITHUB_CACHE_DB gets -v5 before its extension, or appended without one)",
 		},
 	},
 
@@ -4173,6 +4221,9 @@ export const SETTINGS_SCHEMA = {
 			"parallel",
 			"searxng",
 			"keenable",
+			"specstream",
+			"sofya",
+			"contextdev",
 		] as const,
 		default: "auto",
 		ui: {
@@ -4235,6 +4286,9 @@ export const SETTINGS_SCHEMA = {
 					label: "Keenable",
 					description: "Keyless; optional KEENABLE_API_KEY raises rate limits",
 				},
+				{ value: "specstream", label: "SpecStream", description: "Requires SPECSTREAM_API_KEY" },
+				{ value: "sofya", label: "Sofya", description: "Requires SOFYA_API_KEY" },
+				{ value: "contextdev", label: "Context.dev", description: "Requires CONTEXT_DEV_API_KEY" },
 			],
 		},
 	},
@@ -4587,6 +4641,13 @@ export function validateSettingPatch(patch: Record<string, unknown>): Array<{ pa
 			});
 			continue;
 		}
+		if (path === "modelProfile.roleWrites") {
+			issues.push({
+				path,
+				detail: "The model-profile role-write record is internal and cannot be patched generically.",
+			});
+			continue;
+		}
 		if (path === "session.ownership" || path.startsWith("session.ownership.")) {
 			issues.push({
 				path,
@@ -4804,6 +4865,7 @@ export interface CompactionSettings {
 	autoContinue: boolean;
 	remoteEnabled: boolean;
 	remoteEndpoint: string | undefined;
+	remoteEndpointMaxTokens: boolean;
 	maintenancePruningEnabled: boolean;
 	maintenancePruningMinSavingsTokens: number;
 	idleEnabled: boolean;

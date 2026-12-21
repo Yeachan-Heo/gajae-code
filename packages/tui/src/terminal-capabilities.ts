@@ -161,6 +161,18 @@ function getForcedImageProtocol(): ImageProtocol | null | undefined {
 }
 
 /**
+ * Paseo (getpaseo/paseo) hardcodes `TERM_PROGRAM=kitty` into every PTY
+ * (`buildTerminalEnvironment`) while its xterm.js renderer implements neither
+ * Kitty graphics nor Unicode placeholders — trusting the advertisement turns
+ * image previews into literal PUA garbage (getpaseo/paseo#3850). Paseo
+ * injects `PASEO_TERMINAL_ID` into every terminal it hosts, which makes a
+ * reliable embedder signal.
+ */
+export function isPaseoEmbedder(env: NodeJS.ProcessEnv = Bun.env): boolean {
+	return Boolean(env.PASEO_TERMINAL_ID);
+}
+
+/**
  * Returns whether PI_FORCE_IMAGE_PROTOCOL explicitly configures the image
  * protocol, including an explicit "off". An explicit configuration is
  * authoritative: runtime capability probes must not override it.
@@ -219,7 +231,8 @@ const KNOWN_TERMINALS = Object.freeze({
 	alacritty: new TerminalInfo("alacritty", null, true, true, NotifyProtocol.Bell),
 });
 
-export const TERMINAL_ID: TerminalId = (() => {
+/** Detect the terminal profile from environment variables. */
+export function detectTerminalId(env: NodeJS.ProcessEnv = Bun.env): TerminalId {
 	function caseEq(a: string, b: string): boolean {
 		return a.toLowerCase() === b.toLowerCase(); // For compiler to pattern match
 	}
@@ -234,7 +247,7 @@ export const TERMINAL_ID: TerminalId = (() => {
 		TERM_PROGRAM,
 		TERM,
 		COLORTERM,
-	} = Bun.env;
+	} = env;
 
 	if (KITTY_WINDOW_ID) return "kitty";
 	if (GHOSTTY_RESOURCES_DIR) return "ghostty";
@@ -245,6 +258,7 @@ export const TERMINAL_ID: TerminalId = (() => {
 
 	if (TERM_PROGRAM) {
 		if (caseEq(TERM_PROGRAM, "kitty")) return "kitty";
+		if (caseEq(TERM_PROGRAM, "tern")) return "kitty";
 		if (caseEq(TERM_PROGRAM, "ghostty")) return "ghostty";
 		if (caseEq(TERM_PROGRAM, "wezterm")) return "wezterm";
 		if (caseEq(TERM_PROGRAM, "iterm.app")) return "iterm2";
@@ -258,7 +272,9 @@ export const TERMINAL_ID: TerminalId = (() => {
 		if (caseEq(COLORTERM, "truecolor") || caseEq(COLORTERM, "24bit")) return "trueColor";
 	}
 	return "base";
-})();
+}
+
+export const TERMINAL_ID: TerminalId = detectTerminalId();
 
 export const TERMINAL = (() => {
 	const terminal = getTerminalInfo(TERMINAL_ID);
@@ -295,6 +311,10 @@ export const TERMINAL = (() => {
 			false,
 			resolved.notifyProtocol,
 		);
+	}
+	// Paseo's xterm.js renderer draws neither Kitty APC nor placeholders.
+	if (resolved.imageProtocol !== null && isPaseoEmbedder(Bun.env)) {
+		resolved = new TerminalInfo(resolved.id, null, resolved.trueColor, resolved.hyperlinks, resolved.notifyProtocol);
 	}
 	// Multiplexers (tmux/screen/zellij) consume raw kitty/iTerm2 graphics
 	// escapes instead of forwarding them (no DCS passthrough wrapping is

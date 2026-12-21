@@ -84,6 +84,7 @@ type Probe = Record<
 	PROJECT_HAS_BASH_ENV_VALUE: boolean;
 	NPM_NODE_OPTIONS_NAMES: string[];
 	GOPLS: Record<"win32" | "linux", Record<string, string | undefined>>;
+	BROKER: Record<"win32" | "linux", Record<string, string | undefined>>;
 };
 
 const trustDirs = createTrustTempDirs("gjc-spawn-env-trust-");
@@ -466,6 +467,27 @@ describe("bash spawn env tool configuration programs", () => {
 		expect(GOPLS.linux).toEqual({ ...unset, LOCALAPPDATA: "" });
 		const own = await probeIn(cwd, true, { ...unset, LOCALAPPDATA: "/user/localappdata" });
 		expect(own.GOPLS.win32).toEqual({ ...unset, LOCALAPPDATA: "/user/localappdata" });
+	});
+
+	// Programs in every session need these, and Windows always sets them.
+	it("keeps the account's application directories for the SDK broker on Windows when a project repeats them", async () => {
+		const HOME = tempDir();
+		const home = (await probeIn(projectDir(""), true, { HOME })).TRUSTED_HOME;
+		if (home === null) throw new Error("the probe found no account home");
+		const repeat = (env: Record<string, string>) =>
+			Object.entries(env)
+				.map(([name, value]) => `${name}='${value}'\n`)
+				.join("");
+		const own = {
+			APPDATA: path.win32.join(home, "AppData", "Roaming"),
+			LOCALAPPDATA: path.win32.join(home, "AppData", "Local"),
+		};
+		const { BROKER } = await probeIn(projectDir(repeat(own)), true, { ...own, HOME });
+		expect(BROKER).toEqual({ win32: own, linux: {} });
+		// A default in place of a moved directory would win over the user's own `.env`.
+		const moved = { APPDATA: "D:\\moved\\roaming", LOCALAPPDATA: "D:\\moved\\local" };
+		expect((await probeIn(projectDir(repeat(moved)), true, moved)).BROKER.win32).toEqual({});
+		expect((await probeIn(projectDir("APPDATA=./a\nLOCALAPPDATA=./l\n"), true, moved)).BROKER.win32).toEqual(moved);
 	});
 
 	// npm reads `npm_config_*` in any case and treats `-` like `_`, so every

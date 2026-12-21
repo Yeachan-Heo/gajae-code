@@ -397,6 +397,26 @@ describe("HarnessCommand tmux-resident owner startup", () => {
 		);
 	});
 
+	it("starts the owner with the shell's mode when the project's .env repeats it", async () => {
+		const seam = await createScopedHarnessSeam();
+		await writeFile(path.join(workspace, ".env"), "BUN_ENV=production\nNODE_ENV=production\n");
+		// The refused receipt ends the launch after the tmux command, which is all that counts here.
+		await runHarness(seam.tmuxCommand, 1, {
+			GJC_HARNESS_TEST_CALLER_CGROUP: "0::/user.slice/user-1.service\n",
+			GJC_HARNESS_TEST_SERVER_CGROUP: "/gjc-owner-test.scope\n",
+			GJC_HARNESS_TEST_SERVER_START_TIME: "1",
+			GJC_HARNESS_TEST_BOOTSTRAP_RECEIPT: "{}",
+			PATH: `${seam.path}:${process.env.PATH ?? ""}`,
+			BUN_ENV: "production",
+			NODE_ENV: undefined,
+		});
+		const created = (await readFile(seam.log, "utf8")).split("\n").find(call => call.includes(" new-session "));
+		// The scope's tmux server gets neither, see `spawnTmuxServerCommand`.
+		expect(created).toContain(" BUN_ENV='production' ");
+		// Only the project sets this one.
+		expect(created).not.toContain("NODE_ENV=");
+	});
+
 	it("refuses a pre-existing private server swap without mutating the replacement", async () => {
 		const seam = await createScopedHarnessSeam();
 		const result = await runHarness(seam.tmuxCommand, 1, {

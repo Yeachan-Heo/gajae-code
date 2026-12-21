@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as logger from "@gajae-code/utils/logger";
 import {
+	activeEntryPath,
 	activeSnapshotPath,
 	activeStateDir,
 	assertNonEmptyGjcSessionId,
@@ -10,15 +12,21 @@ import {
 import { resolveGjcSessionForRead, SessionResolutionError } from "../gjc-runtime/session-resolution";
 import {
 	type ActiveSessionScope,
+	type GuardedStateWriteReceipt,
 	type GuardedWriteResult,
+	matchesGuardedStateWriteReceipt,
 	persistedStateRevision,
 	readActiveEntries,
 	readActiveEntriesStrict,
+	readExistingStateForMutation,
 	rebuildActiveSnapshot,
 	removeActiveEntry,
+	removeFileAudited,
 	setActiveStateCacheInvalidator,
+	withWorkflowStateLock,
 	workflowEnvelopeChecksumStatus,
 	writeActiveEntry,
+	writeTextAtomic,
 } from "../gjc-runtime/state-writer";
 import { getSkillManifest } from "../gjc-runtime/workflow-manifest";
 import { CANONICAL_GJC_WORKFLOW_SKILLS, type CanonicalGjcWorkflowSkill } from "./canonical-skills";
@@ -86,6 +94,8 @@ export interface SkillActiveEntry {
 	handoff_at?: string;
 	active_subskills?: ActiveSubskillEntry[];
 	source_state_revision?: number;
+	/** Generation assigned by the Ralplan mode-state producer. */
+	ralplan_generation?: string;
 }
 
 export interface SkillActiveState {
@@ -129,8 +139,24 @@ export interface SyncSkillActiveStateOptions {
 	handoff_at?: string;
 	active_subskills?: ActiveSubskillEntry[];
 	sourceRevision?: number;
+	/** Authoritative reset (forced reset or clear under the mode-state lock): allow retiring an active entry whose source revision is newer. */
+	resetSourceRevision?: boolean;
+	/** Deactivation must confirm the authoritative active entry was retired (not stale-skipped). */
+	requireRetirement?: boolean;
+	ralplanGeneration?: string;
+	/** The caller owns the mode-state lock and just wrote this Ralplan generation. */
+	ralplanModeLockHeld?: true;
+	/** The hook owns the Ultragoal mode-state lock through all of its projection writes. */
+	lockedUltragoalModeWrite?: GuardedStateWriteReceipt;
+	/** A plan replay may fill a gap or replace only the exact entry captured before commit. */
+	repairProjection?: { allowMissing: boolean; predecessorSha256?: string };
 	/** Internal seed path: retain the authoritative entry receipt if snapshot rebuilding fails. */
 	bestEffortSnapshot?: boolean;
+	/** Hook seeds can only supersede entries they captured, and roll back entries they actually removed. */
+	hookPipelineSupersession?: {
+		expectedEntry(skill: string): SkillActiveEntry | undefined;
+		onRemoved(skill: string): void;
+	};
 }
 
 const HUD_TEXT_LIMIT = 80;
@@ -439,13 +465,9 @@ export function getSkillActiveStatePaths(cwd: string, sessionId?: string): Skill
 }
 
 /**
- * Raw read for handoff mutations. Returns the *unnormalized* parsed object so
+ * Read the *unnormalized* snapshot so
  * inactive entries remain visible to `rawActiveEntries` — `normalizeSkillActiveState`
- * delegates to `listActiveSkills`, which filters out `active:false` rows for HUD
- * purposes. Handoff history (e.g. previously demoted callers carrying
- * `handoff_to`/`handoff_at` lineage) must survive across successive handoffs,
- * so the on-disk `active_skills` array is preserved verbatim and the next
- * write recomputes the per-skill row from there.
+ * delegates to `listActiveSkills`, which filters out `active:false` rows for HUD purposes.
  *
  * Strict semantics: tolerates ENOENT only. Corrupt JSON / non-ENOENT I/O
  * errors propagate so callers can surface a non-zero CLI status.
@@ -686,18 +708,29 @@ async function mergeVisibleEntries(
 ): Promise<SkillActiveEntry[]> {
 	// Use the raw (active + inactive) rows so a handoff demotion stays visible
 	// long enough to supersede a stale same-skill row before the active filter.
-	// Per-skill files in active/<skill>.json are authoritative and are merged
-	// after the derived snapshot cache, so a stale skill-active-state.json row
-	// cannot override the latest entry file.
+	// A failed rebuild after per-skill removal can leave a stamped cache with
+	// stale active rows. Only snapshots that could carry authority supply rows.
 	const entries = [
-		...rawActiveEntries(sessionState),
+		...(sessionState && classifySnapshotAuthority(sessionState) !== "derived" ? rawActiveEntries(sessionState) : []),
 		...(perSkillEntries ?? (await readActiveEntries(cwd, { sessionId }))),
 	];
 	const merged = new Map(entries.map(entry => [entryKey(entry), entry]));
+	// A cache may supply the exact-session HUD for a live unscoped fallback,
+	// never a deleted row or a previous generation, receipt or phase.
+	const scoped =
+		sessionState && classifySnapshotAuthority(sessionState) === "derived"
+			? rawActiveEntries(sessionState).filter(row => row.session_id === sessionId && row.active !== false)
+			: [];
 	const canonicalRalplanPhase = await readModeStatePhase(cwd, sessionId, "ralplan");
 	const visibleEntries = dedupeVisibleBySkill([...merged.values()], sessionId)
 		.filter(entry => entry.active !== false)
-		.map(entry => withCanonicalRalplanPhase(entry, canonicalRalplanPhase));
+		.map(entry => {
+			const exact = !entry.session_id && scoped.find(row => row.skill === entry.skill);
+			return withCanonicalRalplanPhase(
+				exact ? { ...entry, session_id: sessionId, hud: exact.hud ?? entry.hud } : entry,
+				canonicalRalplanPhase,
+			);
+		});
 	return collapsePlanningPipeline(visibleEntries).toSorted(comparePipelineEntry);
 }
 
@@ -714,7 +747,7 @@ interface ActiveStateStatSignature {
 	size: number;
 }
 
-interface ActiveStateSignature {
+export interface ActiveStateSignature {
 	sessionPath: ActiveStateStatSignature | null;
 	activeDir: ActiveStateStatSignature | null;
 	activeEntries: ActiveStateStatSignature[];
@@ -741,7 +774,7 @@ async function statSignature(filePath: string): Promise<ActiveStateStatSignature
 	}
 }
 
-function signaturesEqual(a: ActiveStateSignature, b: ActiveStateSignature): boolean {
+export function activeStateSignaturesEqual(a: ActiveStateSignature, b: ActiveStateSignature): boolean {
 	const statEqual = (left: ActiveStateStatSignature | null, right: ActiveStateStatSignature | null): boolean =>
 		left === right ||
 		(Boolean(left) &&
@@ -816,15 +849,31 @@ async function buildVisibleSkillActiveState(
 	resolvedSessionId: string,
 	perSkillEntries?: readonly SkillActiveEntry[],
 ): Promise<SkillActiveState | null> {
+	const derived = sessionState !== null && classifySnapshotAuthority(sessionState) === "derived";
+	const legacySnapshot = derived ? null : sessionState;
 	const activeSkills = await mergeVisibleEntries(cwd, sessionState, resolvedSessionId, perSkillEntries);
-	if (activeSkills.length === 0) return null;
 	const primary = activeSkills[0];
+	if (!primary) return null;
+	// Keep activation metadata (keyword, initialized path) only for the invocation
+	// that is still visible. Authoritative entry fields always win for derived state.
+	const metadata =
+		!derived || (sessionState.skill === primary.skill && sessionState.activated_at === primary.activated_at)
+			? sessionState
+			: null;
 	return {
-		...(sessionState ?? {}),
+		...metadata,
 		version: 1,
 		active: true,
-		skill: sessionState?.skill ?? primary?.skill ?? "",
-		phase: sessionState?.phase ?? primary?.phase ?? "",
+		skill: legacySnapshot?.skill ?? primary.skill,
+		phase: legacySnapshot?.phase ?? primary.phase ?? "",
+		...(derived
+			? {
+					activated_at: primary.activated_at,
+					updated_at: primary.updated_at,
+					thread_id: primary.thread_id,
+					turn_id: primary.turn_id,
+				}
+			: {}),
 		session_id: resolvedSessionId,
 		active_skills: activeSkills,
 		active_subskills: activeSkills.flatMap(entry => entry.active_subskills ?? []),
@@ -855,6 +904,8 @@ export interface VisibleSkillActiveStateRead {
 	status: VisibleSkillActiveStateReadStatus;
 	/** Visible active state; `null` when nothing is active or the read failed. */
 	state: SkillActiveState | null;
+	/** Snapshot-only skills excluded from `state` when the snapshot's authority is unresolved. */
+	unresolvedSkills?: readonly string[];
 }
 
 /** Strict snapshot read: `undefined` when absent; throws on I/O errors, invalid JSON, or a non-object record. */
@@ -897,10 +948,10 @@ function classifySnapshotAuthority(snapshot: SkillActiveState): "legacy" | "deri
  * tolerant reader keeps mapping an unreadable session snapshot to `null` for
  * HUD and guard callers; this variant reports `failed` or `recovered` instead.
  *
- * Unlike the tolerant reader, a snapshot row never survives without authority: an
- * active row with no active per-skill entry is dropped as stale (`discarded`) when
- * the snapshot is provably derived, or excluded as `unresolved` when it is not.
- * Only a legacy root-only record keeps its own row. Per-skill entry read failures
+ * Both readers drop stamped snapshot rows with no active per-skill entry. This
+ * reader also excludes indeterminate rows as `unresolved`, while the tolerant
+ * reader keeps them for compatibility with unstamped snapshots. Only a legacy
+ * root-only record keeps its own row here. Per-skill entry read failures
  * propagate, as they do from the tolerant reader, and so does an entry file that
  * exists but holds no usable skill entry (e.g. `{}`): the tolerant reader skips
  * it, which would make it indistinguishable from a deleted entry and let it pass
@@ -940,12 +991,13 @@ export async function readVisibleSkillActiveStateWithStatus(
 	const activeEntrySkills = new Set(
 		perSkillEntries.filter(entry => entry.active !== false).map(entry => safeString(entry.skill).trim()),
 	);
-	const hasUnbackedRow = rawActiveEntries(sessionState).some(
+	const unbackedRows = rawActiveEntries(sessionState).filter(
 		entry => entry.active !== false && !activeEntrySkills.has(entry.skill),
 	);
 	const state = await fromEntries();
-	if (!hasUnbackedRow) return { status: "read", state };
-	return { status: authority === "derived" ? "discarded" : "unresolved", state };
+	if (unbackedRows.length === 0) return { status: "read", state };
+	if (authority === "derived") return { status: "discarded", state };
+	return { status: "unresolved", state, unresolvedSkills: unbackedRows.map(row => row.skill) };
 }
 
 export async function readVisibleSkillActiveState(
@@ -974,7 +1026,7 @@ export async function readVisibleSkillActiveState(
 	const signature = await computeActiveStateSignature(resolvedCwd, resolvedSessionId);
 	if (
 		cached &&
-		signaturesEqual(cached.signature, signature) &&
+		activeStateSignaturesEqual(cached.signature, signature) &&
 		(tier === "hud" || now - cached.cachedAtMs < SECURITY_VISIBLE_STATE_TTL_MS)
 	) {
 		return cached.value;
@@ -993,13 +1045,18 @@ async function persistActiveEntry(
 	cwd: string,
 	sessionScope: ActiveSessionScope | undefined,
 	entry: SkillActiveEntry,
+	options?: { resetSourceRevision?: boolean; requireRetirement?: boolean },
 ): Promise<GuardedWriteResult | undefined> {
 	if (entry.active === false) {
-		await removeActiveEntry(cwd, sessionScope, entry.skill, {
+		const removal = await removeActiveEntry(cwd, sessionScope, entry.skill, {
 			cwd,
 			audit: activeStateWriterAudit("remove-active-entry", sessionScope),
 			sourceRevision: entry.source_state_revision,
+			...(options?.resetSourceRevision ? { resetSourceRevision: true } : {}),
 		});
+		if (options?.requireRetirement && removal.reason === "stale-source") {
+			throw new Error(`active workflow entry for ${entry.skill} was not retired (newer source revision)`);
+		}
 		return undefined;
 	}
 	return await writeActiveEntry(cwd, sessionScope, entry.skill, entry, {
@@ -1019,24 +1076,99 @@ async function writeHandoffEntry(
 	});
 }
 
-async function rebuildActiveState(cwd: string, sessionScope?: ActiveSessionScope): Promise<void> {
-	await rebuildActiveSnapshot(cwd, sessionScope, {
-		cwd,
-		audit: activeStateWriterAudit("rebuild-active-snapshot", sessionScope),
-	});
+async function rebuildActiveState(
+	cwd: string,
+	sessionScope: ActiveSessionScope,
+	replacedSkills: readonly string[] = [],
+): Promise<void> {
+	const { rootPath: snapshotPath } = getSkillActiveStatePaths(path.resolve(cwd), sessionScope.sessionId);
+	const audit = activeStateWriterAudit("rebuild-active-snapshot", sessionScope);
+	await withWorkflowStateLock(
+		snapshotPath,
+		async () => {
+			const prior = await readSessionSnapshotStrict(snapshotPath);
+			if (prior && classifySnapshotAuthority(prior) !== "derived") {
+				const perSkill = new Set((await readActiveEntriesStrict(cwd, sessionScope)).map(entry => entry.skill));
+				const replaced = (skill: unknown) => replacedSkills.includes(safeString(skill).trim());
+				const survivor = rawActiveEntries(prior).find(
+					entry => entry.active !== false && !replaced(entry.skill) && !perSkill.has(entry.skill),
+				);
+				if (survivor) {
+					// Preserve snapshot-only authority or uncertainty. Do not stamp it as cache
+					// or promote its rows to authoritative per-skill files.
+					const rows = prior.active_skills;
+					const kept = Array.isArray(rows) ? rows.filter(row => !replaced(normalizeEntry(row)?.skill)) : undefined;
+					if (kept && kept.length !== rows?.length) {
+						const next = {
+							...prior,
+							...(replaced(prior.skill)
+								? {
+										active: true,
+										skill: survivor.skill,
+										phase: survivor.phase,
+										activated_at: survivor.activated_at,
+										updated_at: survivor.updated_at,
+										session_id: survivor.session_id,
+										thread_id: survivor.thread_id,
+										turn_id: survivor.turn_id,
+										keyword: undefined,
+										source: undefined,
+										initialized_mode: undefined,
+										initialized_state_path: undefined,
+										active_subskills: undefined,
+									}
+								: {}),
+							active_skills: kept,
+						};
+						await writeTextAtomic(snapshotPath, `${JSON.stringify(next, null, 2)}\n`, { cwd, audit });
+						invalidateVisibleSkillActiveStateCache(cwd, sessionScope.sessionId);
+					}
+					return;
+				}
+			}
+			await rebuildActiveSnapshot(cwd, sessionScope, { cwd, audit, lockHeld: true });
+		},
+		{ cwd },
+	);
 }
 
 async function removeSupersededPlanningPipelineEntries(
 	cwd: string,
-	sessionScope: ActiveSessionScope | undefined,
+	sessionScope: { sessionId: string },
 	entry: SkillActiveEntry,
+	hookSupersession?: SyncSkillActiveStateOptions["hookPipelineSupersession"],
 ): Promise<void> {
 	if (entry.active === false) return;
 	for (const skill of upstreamPlanningPipelineSkills(entry.skill)) {
-		await removeActiveEntry(cwd, sessionScope, skill, {
-			cwd,
-			audit: activeStateWriterAudit("remove-superseded-pipeline-entry", sessionScope),
-		});
+		const audit = activeStateWriterAudit("remove-superseded-pipeline-entry", sessionScope);
+		if (!hookSupersession) {
+			await removeActiveEntry(cwd, sessionScope, skill, { cwd, audit });
+			continue;
+		}
+		const expected = hookSupersession.expectedEntry(skill);
+		if (!expected) continue; // Absence at capture does not authorize removing a later entry.
+		const file = activeEntryPath(path.resolve(cwd), sessionScope.sessionId, skill);
+		await withWorkflowStateLock(
+			file,
+			async () => {
+				const current = await readExistingStateForMutation(file);
+				if (current.kind !== "valid" || JSON.stringify(current.value) !== JSON.stringify(expected)) return;
+				let removed = false;
+				try {
+					removed = (await removeFileAudited(file, { cwd, audit })).deleted;
+				} catch (error) {
+					// Cleanup or audit can fail after the entry was renamed out of place.
+					removed = (await readExistingStateForMutation(file)).kind === "absent";
+					throw error;
+				} finally {
+					if (removed) {
+						invalidateVisibleSkillActiveStateCache(cwd, sessionScope.sessionId);
+						hookSupersession.onRemoved(skill);
+					}
+				}
+			},
+			{ cwd },
+		);
 	}
 }
 
@@ -1057,6 +1189,89 @@ async function activeSubskillsForExistingEntry(
 export async function syncSkillActiveState(
 	options: SyncSkillActiveStateOptions,
 ): Promise<GuardedWriteResult | undefined> {
+	const sessionId = options.sessionId;
+	if (!sessionId) return undefined;
+	const attachesSubskills = !options.source && options.active_subskills !== undefined;
+	const ultragoalModeWrite = options.lockedUltragoalModeWrite;
+	if (options.skill === "ultragoal" && options.active && (ultragoalModeWrite || attachesSubskills)) {
+		const statePath = modeStatePath(path.resolve(options.cwd), sessionId, "ultragoal");
+		const syncUnderModeLock = async () => {
+			const state = await readExistingStateForMutation(statePath);
+			if (state.kind !== "valid" || state.value.active !== true) return undefined;
+			if (ultragoalModeWrite) {
+				if (
+					ultragoalModeWrite.path !== statePath ||
+					!matchesGuardedStateWriteReceipt(state.value, ultragoalModeWrite)
+				) {
+					return undefined;
+				}
+				// This exact mode write owns publication. Its revision does not order
+				// prior entry writes from native plans, handoffs, or subskill edits.
+				return persistSyncedEntry({ ...options, sourceRevision: undefined });
+			}
+			// Projection-only edits cannot create an entry or change the run's retirement identity.
+			const sessionScope = { sessionId };
+			const previous = (await readActiveEntriesStrict(options.cwd, sessionScope)).find(
+				entry => entry.skill === "ultragoal" && entry.active !== false,
+			);
+			if (!previous) return undefined;
+			const write = await persistActiveEntry(options.cwd, sessionScope, {
+				...previous,
+				updated_at: options.nowIso ?? new Date().toISOString(),
+				active_subskills: options.active_subskills,
+				source_state_revision: (previous.source_state_revision ?? persistedStateRevision(previous)) + 1,
+			});
+			await rebuildActiveState(options.cwd, sessionScope);
+			return write;
+		};
+		// Native mode writers already own this lock and don't use either of these inputs.
+		return ultragoalModeWrite
+			? syncUnderModeLock()
+			: withWorkflowStateLock(statePath, syncUnderModeLock, { cwd: options.cwd });
+	}
+	if (
+		options.skill === "ralplan" &&
+		options.active &&
+		!options.ralplanModeLockHeld &&
+		(options.ralplanGeneration || attachesSubskills)
+	) {
+		const statePath = modeStatePath(path.resolve(options.cwd), sessionId, "ralplan");
+		return withWorkflowStateLock(
+			statePath,
+			async () => {
+				const state = await readExistingStateForMutation(statePath);
+				if (state.kind !== "valid" || state.value.active !== true) return undefined;
+				if (options.ralplanGeneration) {
+					if (
+						state.value.ralplan_generation !== options.ralplanGeneration ||
+						workflowEnvelopeChecksumStatus(state.value) !== "match"
+					)
+						return undefined;
+					return persistSyncedEntry(options);
+				}
+				// Attaching subskills edits an existing projection, not a newly written mode state.
+				const previous = (await readActiveEntriesStrict(options.cwd, { sessionId })).find(
+					entry => entry.skill === "ralplan" && entry.active !== false,
+				);
+				if (!previous || state.value.ralplan_generation !== previous.ralplan_generation) return undefined;
+				return persistSyncedEntry({
+					...options,
+					nowIso: previous.activated_at,
+					ralplanGeneration:
+						workflowEnvelopeChecksumStatus(state.value) === "match" ? previous.ralplan_generation : undefined,
+				});
+			},
+			{ cwd: options.cwd },
+		);
+	}
+	return persistSyncedEntry(options);
+}
+
+export function projectionRecordDigest(record: Record<string, unknown>): string {
+	return createHash("sha256").update(JSON.stringify(record)).digest("hex");
+}
+
+async function persistSyncedEntry(options: SyncSkillActiveStateOptions): Promise<GuardedWriteResult | undefined> {
 	if (!options.sessionId) return undefined;
 	const preservedActiveSubskills =
 		options.active_subskills === undefined
@@ -1083,13 +1298,48 @@ export async function syncSkillActiveState(
 			: preservedActiveSubskills
 				? { active_subskills: preservedActiveSubskills }
 				: {}),
-		...(typeof options.sourceRevision === "number" ? { source_state_revision: options.sourceRevision } : {}),
+		// A verified Ralplan writer is under the mode-state lock. Its mode revision may
+		// lag the projection counter after native HUD updates, so let the entry counter advance.
+		...(typeof options.sourceRevision === "number" && !(options.active && options.ralplanGeneration)
+			? { source_state_revision: options.sourceRevision }
+			: {}),
+		...(options.ralplanGeneration ? { ralplan_generation: options.ralplanGeneration } : {}),
 	};
 	const sessionScope = { sessionId: options.sessionId };
-	await removeSupersededPlanningPipelineEntries(options.cwd, sessionScope, entry);
-	const entryWrite = await persistActiveEntry(options.cwd, sessionScope, entry);
+	const repair = options.repairProjection;
+	if (repair && entry.active) {
+		const file = activeEntryPath(options.cwd, options.sessionId, entry.skill);
+		const repaired = await withWorkflowStateLock(
+			file,
+			async () => {
+				const current = await readExistingStateForMutation(file);
+				if (current.kind === "corrupt") throw new Error(current.error);
+				if (current.kind === "absent" && !repair.allowMissing) return undefined;
+				if (current.kind === "valid" && projectionRecordDigest(current.value) !== repair.predecessorSha256)
+					return undefined;
+				return writeActiveEntry(options.cwd, sessionScope, entry.skill, entry, {
+					cwd: options.cwd,
+					lockHeld: true,
+					audit: activeStateWriterAudit("write-active-entry", sessionScope),
+				});
+			},
+			{ cwd: options.cwd },
+		);
+		await rebuildActiveState(options.cwd, sessionScope, repaired?.written ? [entry.skill] : []);
+		return repaired;
+	}
+	const entryWrite = await persistActiveEntry(options.cwd, sessionScope, entry, {
+		resetSourceRevision: options.resetSourceRevision,
+		requireRetirement: options.requireRetirement,
+	});
+	// A restart can collapse two published pipeline entries, but cannot recover
+	// ownership from an empty directory and a derived snapshot.
+	if (entryWrite?.written)
+		await removeSupersededPlanningPipelineEntries(options.cwd, sessionScope, entry, options.hookPipelineSupersession);
 	try {
-		await rebuildActiveState(options.cwd, sessionScope);
+		const replacedSkills = entryWrite?.written ? upstreamPlanningPipelineSkills(entry.skill) : [];
+		if (entry.active === false || entryWrite?.written) replacedSkills.push(entry.skill);
+		await rebuildActiveState(options.cwd, sessionScope, replacedSkills);
 	} catch (error) {
 		if (!options.bestEffortSnapshot) throw error;
 	}
@@ -1116,45 +1366,31 @@ export async function applyHandoffToActiveState(options: ApplyHandoffOptions): P
 	const sessionId = options.callee.sessionId ?? options.caller.sessionId;
 	assertNonEmptyGjcSessionId(sessionId, "applyHandoffToActiveState");
 	const { sessionPath } = getSkillActiveStatePaths(options.cwd, sessionId);
-	const readState = (filePath: string) => readRawActiveStateForHandoff(filePath, options.strict === true);
-	await readState(sessionPath);
-
-	const handoffSession = safeString(sessionId).trim();
-	const reassignedSkills = new Set([callerEntry.skill, calleeEntry.skill]);
-	const supersedesVisible = (entry: SkillActiveEntry): boolean => {
-		if (!reassignedSkills.has(entry.skill)) return false;
-		return safeString(entry.session_id).trim() === handoffSession;
-	};
-	const applyEntries = (entries: SkillActiveEntry[]): SkillActiveEntry[] => {
-		const callerKey = entryKey(callerEntry);
-		const priorCaller =
-			entries.find(e => entryKey(e) === callerKey) ??
-			entries.find(e => e.skill === callerEntry.skill && supersedesVisible(e) && Boolean(e.handoff_from));
-		const kept = entries.filter(e => !supersedesVisible(e));
-		const mergedCaller: SkillActiveEntry = priorCaller
-			? {
-					...callerEntry,
-					...(priorCaller.handoff_from && !callerEntry.handoff_from
-						? { handoff_from: priorCaller.handoff_from }
-						: {}),
-					...(priorCaller.active_subskills ? { active_subskills: priorCaller.active_subskills } : {}),
-				}
-			: callerEntry;
-		const activeSubskills = unionActiveSubskillEntries(priorCaller?.active_subskills, calleeEntry.active_subskills);
-		const mergedCallee: SkillActiveEntry =
-			activeSubskills.length > 0 ? { ...calleeEntry, active_subskills: activeSubskills } : calleeEntry;
-		return [...kept, mergedCaller, mergedCallee];
-	};
-	const writeEntries = async (sessionScope: ActiveSessionScope, prior: SkillActiveState | null): Promise<void> => {
-		const nextEntries = applyEntries(rawActiveEntries(prior));
-		for (const entry of nextEntries) {
-			await writeHandoffEntry(options.cwd, sessionScope, entry);
-		}
-		await rebuildActiveState(options.cwd, sessionScope);
-	};
-
-	const prior = await readState(sessionPath);
-	await writeEntries({ sessionId }, prior);
+	const prior = await readRawActiveStateForHandoff(sessionPath, options.strict === true);
+	const sessionScope = { sessionId };
+	const perSkill = await readActiveEntriesStrict(options.cwd, sessionScope);
+	const callerKey = entryKey(callerEntry);
+	const priorCaller =
+		perSkill.find(entry => entryKey(entry) === callerKey) ??
+		(prior && classifySnapshotAuthority(prior) === "legacy"
+			? rawActiveEntries(prior).find(entry => entryKey(entry) === callerKey)
+			: undefined);
+	const mergedCaller: SkillActiveEntry = priorCaller
+		? {
+				...callerEntry,
+				...(priorCaller.handoff_from && !callerEntry.handoff_from
+					? { handoff_from: priorCaller.handoff_from }
+					: {}),
+				...(priorCaller.active_subskills ? { active_subskills: priorCaller.active_subskills } : {}),
+			}
+		: callerEntry;
+	const activeSubskills = unionActiveSubskillEntries(priorCaller?.active_subskills, calleeEntry.active_subskills);
+	const mergedCallee: SkillActiveEntry =
+		activeSubskills.length > 0 ? { ...calleeEntry, active_subskills: activeSubskills } : calleeEntry;
+	// Only write the validated handoff participants; a derived snapshot can contain deleted rows.
+	await writeHandoffEntry(options.cwd, sessionScope, mergedCallee);
+	await writeHandoffEntry(options.cwd, sessionScope, mergedCaller);
+	await rebuildActiveState(options.cwd, sessionScope, [callerEntry.skill, calleeEntry.skill]);
 }
 
 function buildSyncEntry(options: SyncSkillActiveStateOptions, nowIso: string): SkillActiveEntry {
@@ -1174,5 +1410,6 @@ function buildSyncEntry(options: SyncSkillActiveStateOptions, nowIso: string): S
 		...(hud ? { hud } : {}),
 		...(options.receipt ? { receipt: options.receipt } : {}),
 		...(options.active_subskills ? { active_subskills: options.active_subskills } : {}),
+		...(options.ralplanGeneration ? { ralplan_generation: options.ralplanGeneration } : {}),
 	};
 }

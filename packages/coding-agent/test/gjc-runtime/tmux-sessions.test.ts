@@ -170,6 +170,18 @@ function installPsmuxAuthorityFixture(
  */
 const itKernelSignalClose = it.skipIf(process.platform === "darwin");
 
+/**
+ * Session creation probes the live tmux server through the real `tmux` client
+ * before planning. Point that probe at an empty socket directory so a server the
+ * developer is running (gjc's own tmux) cannot answer it and turn a stubbed
+ * "absent" plan into a server race.
+ */
+function isolatedTmuxSocketDir(): string {
+	const directory = fsSync.mkdtempSync(path.join(os.tmpdir(), "gjc-tmux-socket-"));
+	fixtureDirectories.push(directory);
+	return directory;
+}
+
 describe("GJC tmux session management", () => {
 	beforeEach(() => {
 		__setBinaryResolverForTests(candidate => (candidate === "tmux" ? "C:\\tools\\tmux.exe" : null));
@@ -297,6 +309,23 @@ describe("GJC tmux session management", () => {
 
 		expect(listGjcTmuxSessions({ GJC_TMUX_COMMAND: "tmux-test", TMUX: `${inheritedSocket},0,1` })).toHaveLength(1);
 		expect(observedTmux).toEqual([`${inheritedSocket},0,1`, undefined]);
+	});
+
+	it("names an inherited socket with a comma explicitly, and not the default one", () => {
+		const socket = "/tmp/a,1,2/agent-team";
+		const listCalls: string[][] = [];
+		spyOn(Bun, "spawnSync").mockImplementation(((command: unknown) => {
+			const argv = spawnArgv(command);
+			if (!argv.includes("list-sessions")) return spawnResult(0, "");
+			listCalls.push(argv.slice(1, argv.indexOf("list-sessions")));
+			return argv.includes("-S")
+				? spawnResult(1, "", `error connecting to ${socket} (No such file or directory)`)
+				: spawnResult(1, "", "no server running on /tmp/tmux-501/default");
+		}) as never);
+		clearPsmuxDetectionCache();
+
+		expect(listGjcTmuxSessions({ GJC_TMUX_COMMAND: "tmux-test", TMUX: `${socket},700,0` })).toEqual([]);
+		expect(listCalls).toEqual([["-u", "-S", socket], ["-u"]]);
 	});
 
 	it("does not retry a case-mismatched socket path on case-sensitive hosts", () => {
@@ -860,6 +889,7 @@ describe("GJC tmux session management", () => {
 					GJC_TMUX_SESSION: "psmux-session",
 					GJC_COORDINATOR_SESSION_ID: "operators-session",
 					GJC_COORDINATOR_SESSION_STATE_FILE: stateFile,
+					TMUX_TMPDIR: isolatedTmuxSocketDir(),
 				},
 				{ platform: "win32" },
 			),
@@ -1138,7 +1168,7 @@ describe("GJC tmux session management", () => {
 			try {
 				expect(() =>
 					createGjcTmuxSession(
-						{ GJC_TMUX_COMMAND: "tmux", GJC_TMUX_SESSION: "unmanaged" },
+						{ GJC_TMUX_COMMAND: "tmux", GJC_TMUX_SESSION: "unmanaged", TMUX_TMPDIR: isolatedTmuxSocketDir() },
 						{ platform: "darwin" },
 					),
 				).toThrow("gjc_tmux_owner_isolation_scope_bootstrap_failed:test-stop");
@@ -1184,7 +1214,7 @@ describe("GJC tmux session management", () => {
 				let error: unknown;
 				try {
 					createGjcTmuxSession(
-						{ GJC_TMUX_COMMAND: "tmux", GJC_TMUX_SESSION: "unmanaged" },
+						{ GJC_TMUX_COMMAND: "tmux", GJC_TMUX_SESSION: "unmanaged", TMUX_TMPDIR: isolatedTmuxSocketDir() },
 						{ platform: cgroup ? "linux" : "darwin" },
 					);
 				} catch (caught) {

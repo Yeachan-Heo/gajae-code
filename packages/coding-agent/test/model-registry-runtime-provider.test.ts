@@ -193,6 +193,27 @@ describe("ModelRegistry runtime provider registration", () => {
 		}
 	});
 
+	test("account previews consider each model destination when enrollment has no single address", async () => {
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		try {
+			const model = getProviderModels(registry, "openai")[0];
+			if (!model) throw new Error("Missing OpenAI model");
+			const original = model.baseUrl;
+			try {
+				model.baseUrl = "https://other.example.test";
+				await authStorage.set("openai", bindCredentialToOrigin({ type: "api_key", key: "test" }, model.baseUrl));
+				expect(registry.getCredentialBaseUrl("openai")).toBeUndefined();
+				expect(registry.getProspectiveCredentialRowIds("openai", "session").size).toBe(1);
+				model.baseUrl = original;
+				expect(registry.getProspectiveCredentialRowIds("openai", "session").size).toBe(0);
+			} finally {
+				model.baseUrl = original;
+			}
+		} finally {
+			registry.dispose();
+		}
+	});
+
 	test("Codex image defaults agree with the bundled login destination but not a different origin", () => {
 		const registry = new ModelRegistry(authStorage, modelsJsonPath);
 		try {
@@ -231,6 +252,8 @@ describe("ModelRegistry runtime provider registration", () => {
 	for (const [provider, variable, local] of [
 		["lm-studio", "LM_STUDIO_BASE_URL", "http://127.0.0.1:1234/v1"],
 		["ollama", "OLLAMA_BASE_URL", "http://127.0.0.1:11434"],
+		["vllm", "VLLM_BASE_URL", "http://127.0.0.1:8000/v1"],
+		["sglang", "SGLANG_BASE_URL", "http://127.0.0.1:30000/v1"],
 	] as const) {
 		test(`${provider} binds first sign-in to the discovery destination without a cached model`, async () => {
 			const previous = Bun.env[variable];

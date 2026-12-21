@@ -9,6 +9,7 @@ import { readSseEvents } from "@gajae-code/utils";
 import type { ZodType, infer as zInfer } from "zod/v4";
 import type { AuthCredential } from "../auth-storage";
 import type { Provider } from "../types";
+import { isBrokerRestrictedLocalInferenceCredential } from "./local-inference-credentials";
 import type {
 	CredentialDisableRequest,
 	CredentialDisableResponse,
@@ -22,6 +23,12 @@ import type {
 	SnapshotResponse,
 	SnapshotStreamEvent,
 	UsageResponse,
+} from "./types";
+import {
+	AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_HEADER,
+	AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_VERSION,
+	AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER,
+	AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION,
 } from "./types";
 import {
 	credentialDisableResponseSchema,
@@ -92,6 +99,18 @@ export interface FetchSnapshotOptions {
 export type FetchSnapshotResult =
 	| { status: 200; snapshot: SnapshotResponse; generation: number }
 	| { status: 304; generation: number; epoch?: string };
+
+function parseBrokerErrorDetail(text: string): string | undefined {
+	try {
+		const parsed: unknown = JSON.parse(text);
+		if (typeof parsed === "object" && parsed !== null && "error" in parsed && typeof parsed.error === "string") {
+			return parsed.error;
+		}
+	} catch {
+		// Non-JSON error bodies keep only the status line.
+	}
+	return undefined;
+}
 
 function parseSnapshotTag(header: string | null): { epoch?: string; generation: number } | undefined {
 	if (!header) return undefined;
@@ -189,6 +208,17 @@ export class AuthBrokerClient {
 			});
 		}
 		const snapshot = validated.data as SnapshotResponse;
+		if (
+			response.headers.get(AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_HEADER) !==
+				AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_VERSION &&
+			snapshot.credentials.some(entry =>
+				isBrokerRestrictedLocalInferenceCredential(entry.provider, entry.credential),
+			)
+		) {
+			throw new AuthBrokerError(
+				"Auth broker lacks local-inference credential isolation capability v1. Upgrade and restart the remote gjc auth-broker before consuming snapshots containing local-inference credentials.",
+			);
+		}
 		return { status: 200, snapshot, generation: etag?.generation ?? snapshot.generation };
 	}
 
@@ -238,6 +268,9 @@ export class AuthBrokerClient {
 			});
 		}
 
+		const supportsLocalInferenceIsolation =
+			response.headers.get(AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_HEADER) ===
+			AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_VERSION;
 		let sawFirstEvent = false;
 		for await (const sse of readSseEvents(response.body, opts.signal)) {
 			if (sse.event === null && sse.data === "") continue; // keepalive comment frames
@@ -261,6 +294,21 @@ export class AuthBrokerClient {
 				sawFirstEvent = true;
 				if (event.kind !== "snapshot") {
 					throw new AuthBrokerError("Auth broker stream did not start with snapshot", { body: sse.data });
+				}
+			}
+			if (!supportsLocalInferenceIsolation) {
+				const hasRestrictedCredential =
+					event.kind === "snapshot"
+						? event.credentials.some(entry =>
+								isBrokerRestrictedLocalInferenceCredential(entry.provider, entry.credential),
+							)
+						: event.kind === "entry"
+							? isBrokerRestrictedLocalInferenceCredential(event.entry.provider, event.entry.credential)
+							: false;
+				if (hasRestrictedCredential) {
+					throw new AuthBrokerError(
+						"Auth broker lacks local-inference credential isolation capability v1. Upgrade and restart the remote gjc auth-broker before consuming snapshots containing local-inference credentials.",
+					);
 				}
 			}
 			yield event;
@@ -288,10 +336,16 @@ export class AuthBrokerClient {
 		id: number,
 		signal?: AbortSignal,
 		expectedRevision?: number,
+		rejectedAccessToken?: string,
 	): Promise<CredentialRefreshResponse> {
-		const body = expectedRevision === undefined ? undefined : { expectedRevision };
+		if (rejectedAccessToken !== undefined) await this.#requireRejectedTokenRefresh(signal);
+		const body =
+			expectedRevision === undefined && rejectedAccessToken === undefined
+				? undefined
+				: { expectedRevision, rejectedAccessToken };
 		return this.#request("POST", `/v1/credential/${id}/refresh`, {
 			...(body === undefined ? {} : { body }),
+			maxRetries: rejectedAccessToken === undefined ? this.#maxRetries : 0,
 			schema: credentialRefreshResponseSchema,
 			signal,
 		}) as Promise<CredentialRefreshResponse>;
@@ -302,11 +356,31 @@ export class AuthBrokerClient {
 		body: CredentialRefreshRequest,
 		signal?: AbortSignal,
 	): Promise<CredentialRefreshResponse> {
+		if (body.rejectedAccessToken !== undefined) await this.#requireRejectedTokenRefresh(signal);
 		return this.#request("POST", `/v1/credential/${id}/refresh`, {
 			body,
+			maxRetries: body.rejectedAccessToken === undefined ? this.#maxRetries : 0,
 			schema: credentialRefreshResponseSchema,
 			signal,
 		}) as Promise<CredentialRefreshResponse>;
+	}
+
+	async #requireRejectedTokenRefresh(signal?: AbortSignal): Promise<void> {
+		// Probe on every attempt: the broker can be downgraded or restarted between calls.
+		// Never discover support by issuing a mutation or retrying without the rejected token.
+		const response = await this.#fetchRaw("GET", "/v1/healthz", {
+			auth: false,
+			headers: { "Cache-Control": "no-cache" },
+			signal,
+		});
+		await response.body?.cancel();
+		if (
+			response.headers.get(AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER) !== AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION
+		) {
+			throw new AuthBrokerError(
+				"Auth broker lacks rejected-token refresh capability v1. Upgrade and restart the remote gjc auth-broker to a release supporting rejected-token refresh before retrying. No refresh was attempted.",
+			);
+		}
 	}
 
 	async disableCredential(
@@ -453,10 +527,11 @@ export class AuthBrokerClient {
 				});
 				if (!response.ok && response.status !== 304) {
 					const text = await response.text();
-					throw new AuthBrokerError(`Auth broker request failed: ${response.status} ${response.statusText}`, {
-						status: response.status,
-						body: text,
-					});
+					const detail = parseBrokerErrorDetail(text);
+					throw new AuthBrokerError(
+						`Auth broker request failed: ${response.status} ${response.statusText}${detail ? `: ${detail}` : ""}`,
+						{ status: response.status, body: text },
+					);
 				}
 				return response;
 			} catch (error) {

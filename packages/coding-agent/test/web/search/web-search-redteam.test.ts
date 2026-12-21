@@ -182,6 +182,43 @@ describe("red-team provider chain resolution", () => {
 		await expect(chainIds(undefined, { keys: { keenable: "keenable-key" } })).resolves.toEqual(["duckduckgo"]);
 	});
 
+	it("uses SpecStream only when selected with credentials, never in auto", async () => {
+		await expect(chainIds(undefined, { preferred: "specstream" })).resolves.toEqual(["duckduckgo"]);
+		await expect(
+			chainIds(undefined, { preferred: "specstream", keys: { specstream: "specstream-key" } }),
+		).resolves.toEqual(["specstream", "duckduckgo"]);
+		await expect(
+			chainIds(undefined, { fallback: ["specstream"], keys: { specstream: "specstream-key" } }),
+		).resolves.toEqual(["specstream", "duckduckgo"]);
+		await expect(chainIds(undefined, { keys: { specstream: "specstream-key" } })).resolves.toEqual(["duckduckgo"]);
+	});
+
+	it("uses keyed Sofya only when selected with credentials, never in auto", async () => {
+		await expect(chainIds(undefined, { preferred: "sofya", auth: ["sofya"] })).resolves.toEqual([
+			"sofya",
+			"duckduckgo",
+		]);
+		await expect(chainIds(undefined, { fallback: ["sofya"], auth: ["sofya"] })).resolves.toEqual([
+			"sofya",
+			"duckduckgo",
+		]);
+		await expect(chainIds(undefined, { preferred: "sofya" })).resolves.toEqual(["duckduckgo"]);
+		await expect(chainIds(undefined, { auth: ["sofya"] })).resolves.toEqual(["duckduckgo"]);
+	});
+
+	it("uses keyed Context.dev only when selected with credentials, never in auto", async () => {
+		await expect(chainIds(undefined, { preferred: "contextdev", auth: ["contextdev"] })).resolves.toEqual([
+			"contextdev",
+			"duckduckgo",
+		]);
+		await expect(chainIds(undefined, { fallback: ["contextdev"], auth: ["contextdev"] })).resolves.toEqual([
+			"contextdev",
+			"duckduckgo",
+		]);
+		await expect(chainIds(undefined, { preferred: "contextdev" })).resolves.toEqual(["duckduckgo"]);
+		await expect(chainIds(undefined, { auth: ["contextdev"] })).resolves.toEqual(["duckduckgo"]);
+	});
+
 	it("does not inject openai-compatible in a generic no-credential context", async () => {
 		await expect(
 			chainIds({ ...hostedOpenAI, provider: "no-key" }, { auth: ["openai-codex"] }),

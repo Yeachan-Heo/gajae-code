@@ -51,6 +51,14 @@ function isReservedCustomInputOptionLabel(label: string): boolean {
 	return ["직접입력", "직접입력으로추가", "기타", "기타입력"].includes(compact);
 }
 
+const HandoffChoiceMeta = z.object({
+	target: z.enum(["ralplan", "deep-interview", "stop"]).describe("workflow target selected by this handoff option"),
+	execution_boundary: z
+		.enum(["plan-only", "approval-required"])
+		.describe("Ralplan execution restriction bound to a ralplan target")
+		.optional(),
+});
+
 const OptionItem = z.object({
 	label: z
 		.string()
@@ -63,6 +71,13 @@ const OptionItem = z.object({
 						"ask option labels must not imitate the reserved custom-input control; omit the pseudo-option and let the Ask UI add Other (type your own)",
 				});
 		}),
+	is_approval_option: z
+		.boolean()
+		.describe("marks this option as an execution approval choice (for ralplan/deep-interview handoffs)")
+		.optional(),
+	handoff_choice: HandoffChoiceMeta.describe(
+		"optional structured verdict-handoff choice recorded in trusted workflow state when selected",
+	).optional(),
 });
 
 const DEEP_INTERVIEW_INTENT_ID_PATTERN = /^(artifact|surface|integration|constraint):[a-z0-9][a-z0-9._/-]{0,127}$/;
@@ -180,6 +195,48 @@ const QuestionText = z
 	.refine(value => value.trim().length > 0, "ask question body must contain non-whitespace text")
 	.describe("non-empty question text");
 
+function validateHandoffChoiceQuestion(
+	value: {
+		options: ReadonlyArray<{
+			label: string;
+			handoff_choice?: {
+				target: "ralplan" | "deep-interview" | "stop";
+				execution_boundary?: "plan-only" | "approval-required";
+			};
+		}>;
+		multi?: boolean;
+		requireExplicitAnswer?: boolean;
+	},
+	addIssue: (path: (string | number)[], message: string) => void,
+): void {
+	const marked = value.options.filter(option => option.handoff_choice !== undefined).length;
+	if (marked === 0) return;
+	if (value.multi === true) addIssue(["multi"], "handoff_choice questions must be single-select");
+	if (value.requireExplicitAnswer !== true) {
+		addIssue(["requireExplicitAnswer"], "handoff_choice questions require requireExplicitAnswer: true");
+	}
+	if (marked !== value.options.length) {
+		addIssue(["options"], "every option of a handoff_choice question must declare handoff_choice");
+	}
+	for (let index = 0; index < value.options.length; index += 1) {
+		const choice = value.options[index]?.handoff_choice;
+		if (!choice) continue;
+		if (choice.target === "ralplan" && choice.execution_boundary === undefined) {
+			addIssue(
+				["options", index, "handoff_choice"],
+				'a ralplan handoff_choice must declare execution_boundary ("plan-only" or "approval-required")',
+			);
+		}
+		if (choice.target !== "ralplan" && choice.execution_boundary !== undefined) {
+			addIssue(["options", index, "handoff_choice"], "execution_boundary only applies to a ralplan handoff_choice");
+		}
+	}
+	const labels = value.options.map(option => option.label);
+	if (new Set(labels).size !== labels.length) {
+		addIssue(["options"], "handoff_choice question options must have unique labels");
+	}
+}
+
 function createQuestionItemSchema(deepInterviewSchema: z.ZodType<DeepInterviewMeta>) {
 	return z
 		.object({
@@ -188,6 +245,10 @@ function createQuestionItemSchema(deepInterviewSchema: z.ZodType<DeepInterviewMe
 			options: z.array(OptionItem).describe("available options"),
 			multi: z.boolean().describe("allow multiple selections").optional(),
 			recommended: z.number().describe("recommended option index").optional(),
+			requireExplicitAnswer: z
+				.boolean()
+				.describe("do not apply ask.timeout or synthesize a selection when no answer was received")
+				.optional(),
 			deepInterview: deepInterviewSchema.describe("optional deep-interview round metadata").optional(),
 			workflowGate: WorkflowGateMeta.describe("optional workflow gate stage/kind override").optional(),
 		})
@@ -198,6 +259,29 @@ function createQuestionItemSchema(deepInterviewSchema: z.ZodType<DeepInterviewMe
 					message: `deep-interview question body must ${WORKFLOW_PLACEHOLDER_CORRECTION}`,
 					path: ["question"],
 				});
+			}
+			const approvalOptionCount = value.options.filter(option => option.is_approval_option === true).length;
+			if (approvalOptionCount > 0) {
+				const executionGate =
+					(value.workflowGate?.stage === "ralplan" && value.workflowGate.kind === "approval") ||
+					(value.workflowGate?.stage === "deep-interview" && value.workflowGate.kind === "execution");
+				if (!executionGate || approvalOptionCount > 1 || value.multi === true)
+					context.addIssue({
+						code: "custom",
+						message:
+							"is_approval_option marks exactly one option of a single-select ralplan approval or deep-interview execution gate",
+						path: ["options"],
+					});
+				// Reject duplicate labels on marker-bearing approval gates
+				const optionLabels = value.options.map(o => o.label);
+				const uniqueLabels = new Set(optionLabels);
+				if (uniqueLabels.size !== optionLabels.length) {
+					context.addIssue({
+						code: "custom",
+						message: "is_approval_option marker-bearing gates must not have duplicate option labels",
+						path: ["options"],
+					});
+				}
 			}
 			const labels = new Set(value.options.map(option => option.label));
 			const contract = intentContract(value.deepInterview);
@@ -267,6 +351,7 @@ function createQuestionItemSchema(deepInterviewSchema: z.ZodType<DeepInterviewMe
 						path: ["deepInterview", "intent_review"],
 					});
 			}
+			validateHandoffChoiceQuestion(value, (path, message) => context.addIssue({ code: "custom", message, path }));
 		});
 }
 
@@ -282,14 +367,48 @@ const PostTopologyQuestionItem = createQuestionItemSchema(
 		.describe("required positive-round interview metadata"),
 });
 
-const OrdinaryQuestionItem = z.object({
-	id: z.string().describe("question id"),
-	question: QuestionText,
-	options: z.array(OptionItem).describe("available options"),
-	multi: z.boolean().describe("allow multiple selections").optional(),
-	recommended: z.number().describe("recommended option index").optional(),
-	workflowGate: WorkflowGateMeta.describe("optional workflow gate stage/kind override").optional(),
-});
+const OrdinaryQuestionItem = z
+	.object({
+		id: z.string().describe("question id"),
+		question: QuestionText,
+		options: z.array(OptionItem).describe("available options"),
+		multi: z.boolean().describe("allow multiple selections").optional(),
+		recommended: z.number().describe("recommended option index").optional(),
+		requireExplicitAnswer: z
+			.boolean()
+			.describe("do not apply ask.timeout or synthesize a selection when no answer was received")
+			.optional(),
+		workflowGate: WorkflowGateMeta.describe("optional workflow gate stage/kind override").optional(),
+	})
+	.superRefine((value, context) => {
+		// Apply the same marker validation to ordinary asks as to deep-interview asks
+		const approvalOptionCount = value.options.filter(option => option.is_approval_option === true).length;
+		if (approvalOptionCount > 0) {
+			const executionGate =
+				(value.workflowGate?.stage === "ralplan" && value.workflowGate.kind === "approval") ||
+				(value.workflowGate?.stage === "deep-interview" && value.workflowGate.kind === "execution");
+			if (!executionGate || approvalOptionCount > 1 || value.multi === true)
+				context.addIssue({
+					code: "custom",
+					message:
+						"is_approval_option marks exactly one option of a single-select ralplan approval or deep-interview execution gate",
+					path: ["options"],
+				});
+		}
+		// Reject duplicate labels on marker-bearing approval gates
+		if (approvalOptionCount > 0) {
+			const labels = value.options.map(o => o.label);
+			const uniqueLabels = new Set(labels);
+			if (uniqueLabels.size !== labels.length) {
+				context.addIssue({
+					code: "custom",
+					message: "is_approval_option marker-bearing gates must not have duplicate option labels",
+					path: ["options"],
+				});
+			}
+		}
+		validateHandoffChoiceQuestion(value, (path, message) => context.addIssue({ code: "custom", message, path }));
+	});
 
 export const askSchema = z.object({
 	questions: z.array(QuestionItem).min(1).describe("questions to ask"),
@@ -463,9 +582,27 @@ function normalizeRoundZeroOptionalNulls(arguments_: Record<string, unknown>): R
 	if (!isPlainRecord(question) || !isPlainRecord(question.deepInterview)) return arguments_;
 	const normalizedQuestion = { ...question };
 	let changed = false;
-	for (const key of ["multi", "recommended", "workflowGate"] as const) {
+	for (const key of ["multi", "recommended", "requireExplicitAnswer", "workflowGate"] as const) {
 		if (Object.hasOwn(normalizedQuestion, key) && normalizedQuestion[key] === null) {
 			delete normalizedQuestion[key];
+			changed = true;
+		}
+	}
+	if (Array.isArray(normalizedQuestion.options)) {
+		let optionsChanged = false;
+		const normalizedOptions = normalizedQuestion.options.map(option => {
+			if (!isPlainRecord(option)) return option;
+			let normalizedOption: Record<string, unknown> | undefined;
+			for (const key of ["is_approval_option", "handoff_choice"] as const) {
+				if (!Object.hasOwn(option, key) || option[key] !== null) continue;
+				normalizedOption ??= { ...option };
+				delete normalizedOption[key];
+				optionsChanged = true;
+			}
+			return normalizedOption ?? option;
+		});
+		if (optionsChanged) {
+			normalizedQuestion.options = normalizedOptions;
 			changed = true;
 		}
 	}
@@ -614,7 +751,7 @@ export function recoverRoundZeroIntentContract(
 	const missingTopologyFields = roundZeroMetadataRejection(normalizedArguments, stage);
 	if (missingTopologyFields) return missingTopologyFields;
 	if (!isOnlyPlainData(normalizedArguments) || !isPlainRecord(normalizedArguments)) return { outcome: "reject" };
-	// `_i` is the intent field the agent loop injects into every tool schema. The
+	// `intent` is the intent field the agent loop injects into every tool schema. The
 	// loop strips it before validation, but replayed and directly validated calls
 	// can still carry it, and rejecting an otherwise canonical payload for the
 	// harness's own field fails a call the model cannot correct.
@@ -627,7 +764,16 @@ export function recoverRoundZeroIntentContract(
 
 	const question = normalizedArguments.questions[0];
 	if (!isPlainRecord(question)) return { outcome: "reject" };
-	const questionKeys = ["id", "question", "options", "multi", "recommended", "deepInterview", "workflowGate"];
+	const questionKeys = [
+		"id",
+		"question",
+		"options",
+		"multi",
+		"recommended",
+		"requireExplicitAnswer",
+		"deepInterview",
+		"workflowGate",
+	];
 	if (!hasOnlyAllowedOwnKeys(question, questionKeys)) return { outcome: "reject" };
 	if (
 		typeof question.id !== "string" ||

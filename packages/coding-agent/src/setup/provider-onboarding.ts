@@ -15,12 +15,13 @@ import {
 	MODELS_LIST_REQUEST_TIMEOUT_MS,
 	readBoundedModelsJson,
 } from "@gajae-code/ai/utils/discovery/openai-compatible";
-import { fetchDiscovery, isDirectLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
-import { getAgentDbPath, getAgentDir, logger } from "@gajae-code/utils";
+import { isDirectLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
+import { getAgentDbPath, getAgentDir, isRecord, logger } from "@gajae-code/utils";
 import { $rotatingCredentialEnv } from "@gajae-code/utils/env";
 import { YAML } from "bun";
 import { absoluteConfigPath, type LoadResult } from "../config/config-file";
 import { withFileLock } from "../config/file-lock";
+import { admitsDiscoveredEndpointTypes, fetchOpenAIModelsDiscovery } from "../config/internal/openai-models-discovery";
 import {
 	type ModelsConfig,
 	ModelsConfigSchema,
@@ -28,6 +29,7 @@ import {
 	type ProviderDiscovery,
 } from "../config/models-config-schema";
 import { compareRankedProviders, famousProviderIndex } from "../config/provider-ranking";
+import { isHeaderCompatibleApiKey } from "../config/resolve-config-value";
 import { AuthStorage as AuthStorageImpl } from "../session/auth-storage";
 import providerPresets from "./provider-presets.json";
 
@@ -47,6 +49,7 @@ interface ModelRegistryModule {
 
 interface ConfigValueResolverModule {
 	resolveConfigValue(config: string, cacheScope?: string): Promise<string | undefined>;
+	resolveApiKeyConfigValue(config: string, cacheScope?: string, provider?: string): Promise<string | undefined>;
 }
 
 // The models-config validator and loader live in model-registry, which is
@@ -90,6 +93,17 @@ function assertModelsConfigPath(modelsPath: string): void {
 
 export type ProviderCompatibility = "openai" | "anthropic";
 export type ProviderSetupApi = "openai-responses" | "openai-completions" | "anthropic-messages";
+type ProviderSetupInputModality = "text" | "image";
+type ProviderSetupReasoningEffort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+type ProviderSetupReasoningEffortMap = Readonly<Partial<Record<ProviderSetupReasoningEffort, string>>>;
+const PROVIDER_SETUP_REASONING_EFFORTS: readonly ProviderSetupReasoningEffort[] = [
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max",
+];
 
 export interface ProviderSetupInput {
 	compatibility?: ProviderCompatibility;
@@ -236,6 +250,10 @@ interface ProviderPreset {
 	apiKeyEnv: string;
 	models?: readonly string[];
 	modelApi?: Readonly<Record<string, ProviderSetupApi>>;
+	/** Input modalities for seeded models that have no bundled reference (e.g. image-capable ids). */
+	modelInput?: Readonly<Record<string, readonly ProviderSetupInputModality[]>>;
+	/** Fallback effort map for seeded models when live discovery is unavailable. */
+	modelReasoningEfforts?: Readonly<Record<string, ProviderSetupReasoningEffortMap>>;
 	compat?: ProviderCompatConfig;
 	discovery?: ProviderDiscovery;
 	/**
@@ -457,12 +475,19 @@ async function countStoredApiKeyCredentials(store: ProviderSetupCredentialStore,
 
 /**
  * A credential value may reach the network only when the runtime resolver has
- * produced it: empty values and values that are still `!` references are
- * unresolved and must be treated as absent.
+ * produced a header-compatible value: empty values, header-incompatible strings
+ * (C0/C1 controls or non-Latin-1), and raw `!` command references returned
+ * unchanged by a passthrough resolver (`unresolvedCommandReferences`) are
+ * treated as absent, while validly resolved credentials beginning with `!`
+ * remain accepted.
  */
-function sanitizeResolvedCredentialValue(value: string | undefined): string | undefined {
-	const trimmed = value?.trim();
-	if (!trimmed || trimmed.startsWith("!")) return undefined;
+function sanitizeResolvedCredentialValue(
+	value: string | undefined,
+	unresolvedCommandReferences?: ReadonlySet<string>,
+): string | undefined {
+	if (value === undefined) return undefined;
+	const trimmed = value.trim();
+	if (!trimmed || !isHeaderCompatibleApiKey(value) || unresolvedCommandReferences?.has(trimmed)) return undefined;
 	return trimmed;
 }
 
@@ -501,10 +526,12 @@ async function resolveStoredApiKeyValue(
 		// have; the remaining shape is the runtime's env-name-or-literal rule.
 		resolved = raw.startsWith("!") ? undefined : process.env[raw] || raw;
 	}
-	const value = resolved?.trim();
+	const unresolvedCommandReferences = new Set(
+		rows.map(entry => entry.credential.key.trim()).filter(key => key.startsWith("!")),
+	);
 	// Defense in depth for every store provenance: a resolver that returns the
-	// reference unchanged has not resolved it.
-	return sanitizeResolvedCredentialValue(value);
+	// reference unchanged or yields a header-incompatible value is treated as absent.
+	return sanitizeResolvedCredentialValue(resolved, unresolvedCommandReferences);
 }
 
 /**
@@ -513,8 +540,8 @@ async function resolveStoredApiKeyValue(
  * request time (the default resolver treats a `!<command>` value as a literal).
  */
 async function createOwnedCredentialStore(): Promise<AuthStorageImpl> {
-	const { resolveConfigValue } = await loadConfigValueResolverModule();
-	return AuthStorageImpl.create(getAgentDbPath(), { configValueResolver: resolveConfigValue });
+	const { resolveApiKeyConfigValue } = await loadConfigValueResolverModule();
+	return AuthStorageImpl.create(getAgentDbPath(), { configValueResolver: resolveApiKeyConfigValue });
 }
 
 /**
@@ -527,7 +554,9 @@ async function createOwnedCredentialStore(): Promise<AuthStorageImpl> {
 async function resolveLiteralApiKeyForProbe(value: string): Promise<string | undefined> {
 	const { resolveConfigValue } = await loadConfigValueResolverModule();
 	try {
-		return sanitizeResolvedCredentialValue(await resolveConfigValue(value));
+		const trimmedRef = value.trim();
+		const unresolvedCommandReferences = trimmedRef.startsWith("!") ? new Set([trimmedRef]) : undefined;
+		return sanitizeResolvedCredentialValue(await resolveConfigValue(value), unresolvedCommandReferences);
 	} catch {
 		return undefined;
 	}
@@ -554,6 +583,8 @@ function resolvePresetInput(input: ProviderSetupInput): {
 	apiKeyEnv?: string;
 	models: readonly string[];
 	modelApi?: Readonly<Record<string, ProviderSetupApi>>;
+	modelInput?: Readonly<Record<string, readonly ProviderSetupInputModality[]>>;
+	modelReasoningEfforts?: Readonly<Record<string, ProviderSetupReasoningEffortMap>>;
 	api: ProviderSetupApi;
 	compat?: ProviderCompatConfig;
 	discovery?: ProviderDiscovery;
@@ -618,11 +649,66 @@ function resolvePresetInput(input: ProviderSetupInput): {
 			input.apiKeyEnv ?? (input.apiKey === undefined && !input.keepStoredKey ? preset?.apiKeyEnv : undefined),
 		models: input.models && input.models.length > 0 ? input.models : (preset?.models ?? []),
 		modelApi: preset?.modelApi,
+		modelInput: preset?.modelInput,
+		modelReasoningEfforts: preset?.modelReasoningEfforts,
 		api: preset?.api ?? input.api ?? apiForCompatibility(compatibility),
 		compat: preset?.compat,
 		discovery: preset?.discovery,
 		requestedDiscovery: input.discover === true,
 	};
+}
+
+export function validateModelInput(
+	modelInput: Readonly<Record<string, readonly string[]>> | undefined,
+	models: readonly string[],
+	presetId: string,
+): void {
+	if (!modelInput) return;
+	const modelSet = new Set(models);
+	for (const [key, value] of Object.entries(modelInput)) {
+		if (!modelSet.has(key)) {
+			throw new Error(`Provider preset '${presetId}' declares modelInput for unknown model '${key}'.`);
+		}
+		if (
+			!Array.isArray(value) ||
+			!value.includes("text") ||
+			!value.every(modality => modality === "text" || modality === "image")
+		) {
+			throw new Error(
+				`Provider preset '${presetId}' declares invalid modelInput value '${String(value)}' for model '${key}'.`,
+			);
+		}
+	}
+}
+
+export function validateModelReasoningEfforts(
+	modelReasoningEfforts: Readonly<Record<string, Readonly<Record<string, unknown>>>> | undefined,
+	models: readonly string[],
+	presetId: string,
+): void {
+	if (!modelReasoningEfforts) return;
+	const modelSet = new Set(models);
+	for (const [key, value] of Object.entries(modelReasoningEfforts)) {
+		if (!modelSet.has(key)) {
+			throw new Error(`Provider preset '${presetId}' declares modelReasoningEfforts for unknown model '${key}'.`);
+		}
+		const entries =
+			value !== null && typeof value === "object" && !Array.isArray(value) ? Object.entries(value) : undefined;
+		if (
+			!entries ||
+			entries.length === 0 ||
+			!entries.every(
+				([effort, wireValue]) =>
+					PROVIDER_SETUP_REASONING_EFFORTS.includes(effort as ProviderSetupReasoningEffort) &&
+					typeof wireValue === "string" &&
+					wireValue.trim().length > 0,
+			)
+		) {
+			throw new Error(
+				`Provider preset '${presetId}' declares invalid modelReasoningEfforts value '${String(value)}' for model '${key}'.`,
+			);
+		}
+	}
 }
 
 export function validateModelApi(
@@ -655,6 +741,8 @@ function validateSetupInput(input: ProviderSetupInput): {
 	api: ProviderSetupApi;
 	compat?: ProviderCompatConfig;
 	modelApi?: Readonly<Record<string, ProviderSetupApi>>;
+	modelInput?: Readonly<Record<string, readonly ProviderSetupInputModality[]>>;
+	modelReasoningEfforts?: Readonly<Record<string, ProviderSetupReasoningEffortMap>>;
 	discovery?: ProviderDiscovery;
 	preset?: ProviderPreset;
 } {
@@ -699,6 +787,8 @@ function validateSetupInput(input: ProviderSetupInput): {
 	if (models.length === 0 && !discovery)
 		throw new Error("At least one model id or model discovery is required. Use --model <id> or --discover.");
 	validateModelApi(resolved.modelApi, models, resolved.preset?.id ?? resolved.providerId);
+	validateModelInput(resolved.modelInput, models, resolved.preset?.id ?? resolved.providerId);
+	validateModelReasoningEfforts(resolved.modelReasoningEfforts, models, resolved.preset?.id ?? resolved.providerId);
 
 	return {
 		providerId,
@@ -709,6 +799,8 @@ function validateSetupInput(input: ProviderSetupInput): {
 		compatibility: resolved.compatibility,
 		api: resolved.api,
 		modelApi: resolved.modelApi,
+		modelInput: resolved.modelInput,
+		modelReasoningEfforts: resolved.modelReasoningEfforts,
 		compat: resolved.compat,
 		discovery,
 		preset: resolved.preset,
@@ -943,7 +1035,16 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 			? {
 					models: validated.models.map(id => {
 						const api = validated.modelApi?.[id];
-						return api ? { id, api } : { id };
+						const modelInput = validated.modelInput?.[id];
+						const reasoningEfforts = validated.modelReasoningEfforts?.[id];
+						return {
+							id,
+							...(api ? { api } : {}),
+							...(modelInput ? { input: [...modelInput] } : {}),
+							...(reasoningEfforts
+								? { reasoning: true, compat: { reasoningEffortMap: { ...reasoningEfforts } } }
+								: {}),
+						};
 					}),
 				}
 			: {}),
@@ -1339,13 +1440,17 @@ export async function probeOpenAIModelsList(input: ProviderDiscoveryProbeInput):
 	// Rotating reader (same as the model registry): an agent-.env credential
 	// rotated or removed after startup must be honored live, not served from
 	// the import-time snapshot.
-	const apiKey = input.apiKeyEnv ? $rotatingCredentialEnv(input.apiKeyEnv)?.trim() : input.apiKey?.trim();
+	const rawApiKey = input.apiKeyEnv ? $rotatingCredentialEnv(input.apiKeyEnv) : input.apiKey;
+	const apiKey = rawApiKey?.trim();
 	if (!apiKey) {
 		throw new Error(
 			input.apiKeyEnv
 				? `Discovery needs ${input.apiKeyEnv} set in the trusted environment before ${endpoint} can be probed.`
 				: `Discovery needs an API key before ${endpoint} can be probed.`,
 		);
+	}
+	if (!isHeaderCompatibleApiKey(rawApiKey!)) {
+		throw new Error(`Model discovery failed for ${endpoint}: the API key is not a valid HTTP header value.`);
 	}
 	const headers: Record<string, string> = {};
 	let response: Response;
@@ -1359,8 +1464,10 @@ export async function probeOpenAIModelsList(input: ProviderDiscoveryProbeInput):
 				AbortSignal.timeout(input.timeoutMs ?? MODELS_LIST_REQUEST_TIMEOUT_MS),
 			]),
 		};
-		// The registry's discovery transport: a loopback bearer never reaches HTTP(S)_PROXY.
-		response = await fetchDiscovery(modelsUrl, init);
+		// The registry's discovery transport with same-origin redirect enforcement:
+		// a loopback bearer never reaches HTTP(S)_PROXY, and cross-origin redirects
+		// fail closed before forwarding the bearer.
+		response = await fetchOpenAIModelsDiscovery(modelsUrl, init);
 	} catch (error) {
 		// Transport layers may echo request details (including the bearer)
 		// in failure text: scrub resolved credential material before the
@@ -1396,10 +1503,10 @@ export async function probeOpenAIModelsList(input: ProviderDiscoveryProbeInput):
 	for (const item of (payload as { data: unknown[] }).data) {
 		// P1: the wire catalog is attacker-controlled — drop IDs that fail the
 		// shared catalog safety check (control chars, OSC/ANSI, oversize)
-		// before they can reach the setup-screen renderer.
-		const rawId = typeof item === "object" && item !== null ? (item as { id?: unknown }).id : undefined;
-		if (!isSafeCatalogModelId(rawId)) continue;
-		ids.add(rawId.trim());
+		// before they can reach the setup-screen renderer, and apply the same
+		// chat endpoint-type admission used by runtime discovery.
+		if (!isRecord(item) || !isSafeCatalogModelId(item.id) || !admitsDiscoveredEndpointTypes(item)) continue;
+		ids.add(item.id.trim());
 	}
 	return { models: [...ids].sort((a, b) => a.localeCompare(b)), endpoint };
 }

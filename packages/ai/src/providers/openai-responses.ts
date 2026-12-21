@@ -13,6 +13,7 @@ import type {
 	ResponseInput,
 } from "openai/resources/responses/responses";
 import packageJson from "../../package.json" with { type: "json" };
+import { isProviderSafetyStopAdapterInvocation } from "../adapter-internals/provider-safety-stop";
 import { IMAGE_ONLY_CHAT_MESSAGE, isImageOnlyModel } from "../models";
 import { getEnvApiKey } from "../stream";
 import {
@@ -47,7 +48,12 @@ import {
 import { createAbortSourceTracker } from "../utils/abort";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { EMPTY_RESPONSE_PROVIDER_CODE, transportFailureFacts } from "../utils/fallback-transport";
-import { finalizeErrorMessage, type RawHttpRequestDump, rewriteCopilotError } from "../utils/http-inspector";
+import {
+	finalizeErrorMessage,
+	type RawHttpRequestDump,
+	rewriteCopilotError,
+	wrapFetchForAuthorizationObservation,
+} from "../utils/http-inspector";
 import {
 	FirstEventTimeoutError,
 	getOpenAIStreamIdleTimeoutMs,
@@ -324,6 +330,9 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 			model.id,
 		);
 		let rawRequestDump: RawHttpRequestDump | undefined;
+		let dispatchedAuthorization: string | undefined;
+		let expectedCredentialAuthorization: string | undefined;
+		let observedDispatch = false;
 		const abortTracker = createAbortSourceTracker(options?.signal);
 		const { requestAbortController, requestSignal } = abortTracker;
 
@@ -333,25 +342,31 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 			const cacheSessionId = getOpenAIResponsesCacheSessionId(options);
 			const cacheRetention = resolveCacheRetention(options?.cacheRetention ?? model.cacheRetention);
 			const apiKey = options?.apiKey || getEnvApiKey(model.provider, options?.endpointConfiguration) || "";
-			const { client, copilotPremiumRequests, baseUrl, requestBaseUrl, requestQuery } = createClient(
-				model,
-				context,
-				apiKey,
-				options?.headers,
-				options?.initiatorOverride,
-				cacheSessionId,
-				options?.providerSessionId,
-				cacheRetention,
-				options?.onSseEvent,
-				options?.fetch,
-				options?.authCredentialType,
-				options?.requestMaxRetries,
-				options?.maxRetryDelayMs,
-				options?.attemptScope,
-				options?.streamFirstEventTimeoutMs,
-				options?.streamIdleTimeoutMs,
-				options?.endpointConfiguration,
-			);
+			const { client, copilotPremiumRequests, baseUrl, requestBaseUrl, requestQuery, expectedAuthorization } =
+				createClient(
+					model,
+					context,
+					apiKey,
+					options?.headers,
+					options?.initiatorOverride,
+					cacheSessionId,
+					options?.providerSessionId,
+					cacheRetention,
+					options?.onSseEvent,
+					options?.fetch,
+					options?.authCredentialType,
+					options?.requestMaxRetries,
+					options?.maxRetryDelayMs,
+					options?.attemptScope,
+					options?.streamFirstEventTimeoutMs,
+					options?.streamIdleTimeoutMs,
+					options?.endpointConfiguration,
+					authorization => {
+						dispatchedAuthorization = authorization;
+						observedDispatch = true;
+					},
+				);
+			expectedCredentialAuthorization = expectedAuthorization;
 			const premiumRequestsTotal = copilotPremiumRequests;
 			const providerSessionState = getOpenAIResponsesProviderSessionState(model, options?.providerSessionState);
 			let { params } = buildParams(model, context, options, providerSessionState, cacheRetention, baseUrl);
@@ -367,6 +382,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 			if (replacementPayload !== undefined) {
 				params = replacementPayload as typeof params;
 			}
+			options?.onPayloadObserved?.(params, undefined, options?.attemptScope, options?.signal);
 			rawRequestDump = {
 				provider: model.provider,
 				api: output.api,
@@ -451,6 +467,10 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 						nativeOutputItems.push(structuredCloneJSON<unknown>(item) as unknown as Record<string, unknown>);
 					},
 					serviceTier: (params as unknown as Record<string, unknown>).service_tier as ServiceTier | undefined,
+					providerSafetyStop: {
+						callerTransport: options?.fetch,
+						adapterInvocation: isProviderSafetyStopAdapterInvocation(options),
+					},
 				},
 			);
 			if (premiumRequestsTotal !== undefined) output.usage.premiumRequests = premiumRequestsTotal;
@@ -501,11 +521,25 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 			output.stopReason = abortTracker.wasCallerAbort() ? "aborted" : "error";
 			output.errorStatus = extractHttpStatusFromError(localAbortReason ?? normalizedError);
 			output.transportFailure = transportFailureFacts(localAbortReason ?? normalizedError);
+			const authCredentialDisplaced =
+				observedDispatch &&
+				output.transportFailure !== undefined &&
+				dispatchedAuthorization !== expectedCredentialAuthorization;
+			if (authCredentialDisplaced && output.transportFailure) {
+				output.transportFailure.authCredentialDisplaced = true;
+			}
 			const streamFailureCode = responsesStreamFailureCode(localAbortReason ?? normalizedError);
 			if (streamFailureCode !== undefined) output.errorCode = streamFailureCode;
-			output.errorMessage =
-				localAbortReason?.message ?? (await finalizeErrorMessage(normalizedError, rawRequestDump));
-			output.errorMessage = rewriteCopilotError(output.errorMessage, normalizedError, model.provider);
+			if (output.errorKind !== "provider_safety_stop" || !output.errorMessage) {
+				output.errorMessage =
+					localAbortReason?.message ?? (await finalizeErrorMessage(normalizedError, rawRequestDump));
+			}
+			output.errorMessage = rewriteCopilotError(
+				output.errorMessage,
+				normalizedError,
+				model.provider,
+				authCredentialDisplaced,
+			);
 			// Explicitly mark the poisoned-history rejection so the shared
 			// `invalid_prompt` contract is present even when the SDK error surfaces
 			// only a message (no structured code). This keeps the responses
@@ -550,12 +584,14 @@ function createClient(
 	streamFirstEventTimeoutOverride?: number,
 	effectiveIdleTimeoutOverride?: number,
 	endpointConfiguration?: EndpointConfiguration,
+	onAuthorization?: (authorization: string | undefined) => void,
 ): {
 	client: OpenAI;
 	copilotPremiumRequests: number | undefined;
 	baseUrl: string | undefined;
 	requestBaseUrl: string | undefined;
 	requestQuery: OpenAIResponsesQuery | undefined;
+	expectedAuthorization: string;
 } {
 	if (!apiKey) {
 		apiKey = $credentialEnv("OPENAI_API_KEY");
@@ -608,7 +644,11 @@ function createClient(
 	const { baseUrl: clientBaseUrl, query: endpointQuery } = splitBaseUrlQuery(baseUrl);
 	const openCodeGoSessionId = resolveOpenCodeGoSessionId(model, baseUrl, providerSessionId, "openai");
 	headers = applyOpenCodeGoSessionHeader(headers, openCodeGoSessionId);
-	const baseFetch = resolveProviderFetch(model.provider, fetchOverride);
+	const expectedAuthorization = `Bearer ${apiKey}`;
+	const resolvedBaseFetch = resolveProviderFetch(model.provider, fetchOverride);
+	const baseFetch = onAuthorization
+		? wrapFetchForAuthorizationObservation(resolvedBaseFetch, onAuthorization)
+		: resolvedBaseFetch;
 	const queryFetch = Object.assign(
 		async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
 			return baseFetch(appendQueryToRequest(input, endpointQuery), init);
@@ -647,6 +687,7 @@ function createClient(
 		baseUrl,
 		requestBaseUrl: clientBaseUrl,
 		requestQuery: endpointQuery,
+		expectedAuthorization,
 	};
 }
 

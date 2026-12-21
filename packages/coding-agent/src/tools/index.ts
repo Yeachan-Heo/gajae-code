@@ -2,12 +2,14 @@ import type { AgentTelemetryConfig, AgentTool } from "@gajae-code/agent-core";
 import type { Model, ServiceTier, ToolChoice } from "@gajae-code/ai/core";
 import { logger } from "@gajae-code/utils";
 import type { AsyncJobManager, FoldReason } from "../async";
+import type { Rule } from "../capability/rule";
 import type { ModelSelectorValue } from "../config/model-selector-value";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState, GoalRuntime } from "../goals";
 import type { HindsightSessionState } from "../hindsight/state";
+import type { LocalProtocolOptions } from "../internal-urls/local-protocol";
 import type { WorkflowGateEmitter } from "../modes/shared/agent-wire/workflow-gate-broker";
 import type { PlanModeState } from "../plan-mode/state";
 import type { AgentRegistry } from "../registry/agent-registry";
@@ -184,6 +186,13 @@ export type AskAnswerSourceResult = AskRemoteReceipt | string | undefined;
 export interface AskAnswerSource {
 	awaitAnswer(question: string, options: string[], signal?: AbortSignal): Promise<string | undefined>;
 	awaitAnswerRequest?(request: AskAnswerRequest, signal?: AbortSignal): Promise<AskAnswerSourceResult>;
+	/**
+	 * Whether this source's presentation surface also bridges durable workflow
+	 * gates for the session. Only sources that explicitly report a gate bridge
+	 * keep headless workflow-gate asks on the emitter; other interactive sources
+	 * keep their own answer path.
+	 */
+	bridgesWorkflowGates?(): boolean;
 }
 
 /** Session context for tool factories */
@@ -212,6 +221,8 @@ export interface ToolSession {
 	cwd: string;
 	/** Whether UI is available */
 	hasUI: boolean;
+	/** Current tool UI context; unlike hasUI, this follows background and attachment transitions. */
+	getToolUIContext?: () => { hasUI?: boolean; ui?: unknown };
 	/** Whether this session will bind a workflow-gate emitter after tool construction. */
 	workflowGateEligible?: boolean;
 	/** Skip Python kernel availability check and warmup */
@@ -234,6 +245,12 @@ export interface ToolSession {
 	/** Resolver-owned classification for the session's selected agent directory. */
 	profileAuthority?: "default" | "custom";
 	skills?: Skill[];
+	/**
+	 * Rules loaded for this session. `rule://` expansion resolves against this
+	 * list, never the process-global snapshot another session may have set; an
+	 * absent list therefore resolves no rule rather than borrowing one.
+	 */
+	rules?: readonly Rule[];
 	/** Currently executing skill prompt, when this tool session is inside one. */
 	getActiveSkillState?: () => Pick<SkillActiveEntry, "skill" | "session_id"> | undefined;
 	/** Get the active skill prompt's current phase so the skill tool can apply
@@ -381,6 +398,8 @@ export interface ToolSession {
 	 * global Settings singleton (which can be reused across sessions).
 	 */
 	getSessionAgentDir?: () => string;
+	/** Local-root options owned by this session, including its selected profile. */
+	getLocalProtocolOptions?: () => LocalProtocolOptions;
 	/** Live service-tier intent of the parent session, inherited by `inherit` subagents. */
 	serviceTier?: ServiceTier;
 	/** Whether the effective subagent tier grants fast mode for a resolved provider. */
@@ -430,6 +449,10 @@ export interface ToolSession {
 	// ── Generic tool discovery (unified — covers built-in + MCP + extension) ──
 	/** Explicit top-level MCP config path; affects effective discovery mode before manager setup. */
 	mcpConfigPath?: string;
+	/** Conventional MCP autoload setting (false under `--no-mcp`); task children inherit it. Defaults to true. */
+	enableMcpAutoload?: boolean;
+	/** False when no MCP catalog can reach this session, which turns MCP-only discovery off. Defaults to true. */
+	mcpCatalogSourceAvailable?: boolean;
 	/** Whether any form of tool discovery is active (tools.discoveryMode !== "off" or mcp.discoveryMode). */
 	isToolDiscoveryEnabled?: () => boolean;
 	/** Get all hidden-but-discoverable tools for search_tool_bm25 prompts. */
@@ -641,7 +664,11 @@ export async function createTools(
 		}
 	}
 	// Resolve effective tool discovery mode through the shared policy used by SDK session construction.
-	const effectiveDiscoveryMode = resolveEffectiveDiscoveryMode(session.settings, session.mcpConfigPath);
+	const effectiveDiscoveryMode = resolveEffectiveDiscoveryMode(
+		session.settings,
+		session.mcpConfigPath,
+		session.mcpCatalogSourceAvailable,
+	);
 	const discoveryActive = effectiveDiscoveryMode !== "off";
 
 	const availabilityContext: ToolAvailabilityContext = {

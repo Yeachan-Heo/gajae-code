@@ -6,6 +6,7 @@ import type { AgentToolContext } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai";
 import { validateToolArguments } from "@gajae-code/ai/utils/validation";
 import { createAgentSession } from "@gajae-code/coding-agent/sdk";
+import { registerAskAnswerSource } from "@gajae-code/coding-agent/tools/ask-answer-registry";
 import { Settings } from "../src/config/settings";
 import {
 	enrichDeepInterviewRoundScoring,
@@ -40,6 +41,19 @@ function attachTerminalController(emitter: WorkflowGateEmitter): void {
 		cancelGateInteractions: () => {},
 	});
 }
+
+it("does not count passive gate listeners as answer channels but tracks polling responders", () => {
+	const emitter = new BrokerWorkflowGateEmitter("run-answer-channel", new MemoryGateStore());
+	expect(emitter.hasRemoteGateAnswerChannel()).toBe(false);
+	const disposeObserver = emitter.onGateEmitted(() => {});
+	expect(emitter.hasRemoteGateAnswerChannel()).toBe(false);
+
+	const disposeResponder = emitter.registerRemoteGateAnswerChannel();
+	expect(emitter.hasRemoteGateAnswerChannel()).toBe(true);
+	disposeResponder();
+	expect(emitter.hasRemoteGateAnswerChannel()).toBe(false);
+	disposeObserver();
+});
 
 it("does not settle a non-matching workflow-gate emitter after continuation loss", () => {
 	const expectedEmitter = {} as WorkflowGateEmitter;
@@ -81,7 +95,11 @@ describe("SDK ToolSession forwards getWorkflowGateEmitter", () => {
 		});
 		try {
 			const emitGate = vi.fn(async (input: OpenGateInput) => ({ selected: [input.options?.[0]?.label ?? ""] }));
-			session.setWorkflowGateEmitter({ supportsRemoteGateAnswers: () => true, emitGate });
+			session.setWorkflowGateEmitter({
+				supportsRemoteGateAnswers: () => true,
+				hasRemoteGateAnswerChannel: () => true,
+				emitGate,
+			});
 			const ask = session.getToolByName("ask");
 			if (!ask) throw new Error("Expected real SDK ask tool");
 			expect(session.getDeepInterviewAskStage()).toBe("topology");
@@ -266,6 +284,7 @@ describe("SDK ToolSession forwards getWorkflowGateEmitter", () => {
 			});
 			const emitter: WorkflowGateEmitter = {
 				supportsRemoteGateAnswers: () => true,
+				hasRemoteGateAnswerChannel: () => true,
 				emitGate: input => {
 					received.push(input);
 					return Promise.resolve({ selected: ["JWT"], other: false });
@@ -323,6 +342,7 @@ describe("SDK ToolSession forwards getWorkflowGateEmitter", () => {
 			const received: OpenGateInput[] = [];
 			const emitter: WorkflowGateEmitter = {
 				supportsRemoteGateAnswers: () => true,
+				hasRemoteGateAnswerChannel: () => true,
 				emitGate: input => {
 					received.push(input);
 					return Promise.resolve({ selected: ["JWT"], other: false });
@@ -341,13 +361,19 @@ describe("SDK ToolSession forwards getWorkflowGateEmitter", () => {
 				abort: () => {},
 			} as unknown as AgentToolContext;
 
-			const result = await askTool!.execute(
-				"call-headless",
-				{ questions: [{ id: "auth", question: "Which auth?", options: [{ label: "JWT" }, { label: "OAuth2" }] }] },
-				undefined,
-				undefined,
-				ctx,
-			);
+			const ask = (id: string) =>
+				askTool!.execute(
+					id,
+					{
+						questions: [
+							{ id: "auth", question: "Which auth?", options: [{ label: "JWT" }, { label: "OAuth2" }] },
+						],
+					},
+					undefined,
+					undefined,
+					ctx,
+				);
+			const result = await ask("call-headless");
 
 			expect(received).toHaveLength(1);
 			expect(received[0].options).toEqual([
@@ -355,6 +381,38 @@ describe("SDK ToolSession forwards getWorkflowGateEmitter", () => {
 				{ value: { selected: ["OAuth2"] }, label: "OAuth2", description: undefined },
 			]);
 			expect(JSON.stringify(result.details)).toContain("JWT");
+			// A plain interactive source has no gate bridge; its own answer path stays authoritative.
+			const interactive = { awaitAnswer: vi.fn(async () => "OAuth2") };
+			let off = registerAskAnswerSource(session.sessionId, interactive, "interactive");
+			try {
+				expect(JSON.stringify((await ask("call-interactive")).details)).toContain("OAuth2");
+				expect(interactive.awaitAnswer).toHaveBeenCalledTimes(1);
+				expect(received).toHaveLength(1);
+			} finally {
+				off();
+			}
+			// Notification bindings present the gate themselves; don't ask chat twice (#7524).
+			const bridgingInteractive = {
+				bridgesWorkflowGates: () => true,
+				awaitAnswer: vi.fn(async () => "OAuth2"),
+			};
+			off = registerAskAnswerSource(session.sessionId, bridgingInteractive, "interactive");
+			try {
+				expect(JSON.stringify((await ask("call-notify")).details)).toContain("JWT");
+				expect(received).toHaveLength(2);
+				expect(bridgingInteractive.awaitAnswer).not.toHaveBeenCalled();
+				const protocol = { awaitAnswer: vi.fn(async () => "OAuth2") };
+				const disconnect = registerAskAnswerSource(session.sessionId, protocol, "protocol");
+				try {
+					expect(JSON.stringify((await ask("call-protocol")).details)).toContain("OAuth2");
+					expect(protocol.awaitAnswer).toHaveBeenCalledTimes(1);
+					expect(received).toHaveLength(2);
+				} finally {
+					disconnect();
+				}
+			} finally {
+				off();
+			}
 		} finally {
 			await session.dispose();
 		}
@@ -828,6 +886,7 @@ describe("SDK ToolSession forwards getWorkflowGateEmitter", () => {
 			const emitter = session.getWorkflowGateEmitter();
 			expect(emitter).toBeDefined();
 			attachTerminalController(emitter!);
+			const disposeAnswerChannel = emitter!.registerRemoteGateAnswerChannel!();
 			await Bun.sleep(0);
 			expect(session.getToolByName("ask")).toBeDefined();
 			let gate: { gate_id: string } | undefined;
@@ -853,6 +912,7 @@ describe("SDK ToolSession forwards getWorkflowGateEmitter", () => {
 			expect(await emitter!.resolveGate!(response)).toMatchObject({ status: "accepted" });
 			expect(JSON.stringify((await result).details)).toContain("JWT");
 			dispose();
+			disposeAnswerChannel();
 		} finally {
 			await session.dispose();
 		}

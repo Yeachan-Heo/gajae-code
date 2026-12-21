@@ -14,6 +14,7 @@ function nativeLifecycle(): typeof import("@gajae-code/natives") {
 }
 
 import { $credentialEnv, getSessionsDir, logger, resolveEquivalentPath } from "@gajae-code/utils";
+import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import {
 	loadAcceptedModelPresetRegistry,
 	loadAcceptedModelPresetRegistryAsync,
@@ -84,6 +85,7 @@ import {
 	retireTaskArtifactOwner,
 	verifyTaskArtifactOwnerPhysicalRetirement,
 } from "../../session/task-artifact-owner-retirement";
+import { spawnDetachedChild } from "../../utils/detached-spawn";
 import type { SessionLifecycleMcpServer } from "../acp/mcp";
 import { SdkClient, SdkClientError } from "../client/client";
 import { BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD } from "../host/control/runtime-gate";
@@ -107,6 +109,7 @@ import {
 } from "../startup-capability";
 import type { Broker, BrokerCleanupEvidence, BrokerCleanupIdentity, BrokerResponse } from "./broker";
 import { endpointIncarnation, matchesIndexedEndpointFile, readEndpointFile } from "./endpoint-authority";
+import { UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL } from "./launch-environment-provenance";
 import { decodeLifecycleUtf8, parseLifecycleJson } from "./lifecycle-codec";
 import type {
 	LifecycleCleanupProof,
@@ -1866,6 +1869,15 @@ function command(broker: Broker, ephemeral = false): LifecycleCommand {
 	return override?.() ?? resolveSdkInternalSpawnCommand("session-host-internal");
 }
 
+/**
+ * What a session host inherits from this broker: not the `.env` files the broker loaded. A
+ * host reads the user's own files again, and the project `.env` of its own directory. Only a
+ * broker run in the foreground has a project `.env`, that of the directory it was started in.
+ */
+function sessionHostInheritedEnv(broker: Broker, cmd: LifecycleCommand): Record<string, string | undefined> {
+	return gjcChildInheritedEnv("kind" in cmd ? cmd.env : process.env, broker.settings.agentDir);
+}
+
 /** The authenticated status capability and launch admission share this authority. */
 export function supportsEphemeralSessions(broker: Broker): boolean {
 	try {
@@ -1936,7 +1948,7 @@ export function prepareSpawnChildHostLaunch(
 		...(input.modelPreset === undefined ? {} : { modelPreset: input.modelPreset }),
 	};
 	const cmd = command(broker, input.ephemeral === true);
-	const inherited = "kind" in cmd ? cmd.env : process.env;
+	const inherited = sessionHostInheritedEnv(broker, cmd);
 	const inheritedEnv = Object.fromEntries(
 		Object.entries(inherited).filter(
 			(entry): entry is [string, string] => entry[0] !== "GJC_MASTER_CAPABILITY" && typeof entry[1] === "string",
@@ -5555,6 +5567,7 @@ async function releaseForcedStaleWorktree(broker: Broker, id: string, expected: 
 		...(current.processIncarnation === undefined ? {} : { processIncarnation: current.processIncarnation }),
 		...(current.hostIncarnation === undefined ? {} : { hostIncarnation: current.hostIncarnation }),
 		...(current.endpointMtimeMs === undefined ? {} : { endpointMtimeMs: current.endpointMtimeMs }),
+		...(current.endpointFileId === undefined ? {} : { endpointFileId: current.endpointFileId }),
 		...(current.lifecycleRequestId === undefined ? {} : { lifecycleRequestId: current.lifecycleRequestId }),
 		terminalUncertain: true,
 		// Marks this claim as the forced release, which is the only terminal-uncertain
@@ -5562,6 +5575,7 @@ async function releaseForcedStaleWorktree(broker: Broker, id: string, expected: 
 		// `terminalUncertain` without it and keeps its checkout (see `worktreeOccupant`).
 		forcedStaleRelease: true,
 	});
+	if (observation === "exited") await broker.index.recordTerminalUncertainExitReceipt(current);
 }
 
 async function waitUntil(timing: LifecycleTiming, deadline: number): Promise<void> {
@@ -6451,6 +6465,7 @@ async function launchInput(
 	operation: "session.create" | "session.fork" | "session.resume",
 	input: Input,
 ): Promise<SessionLaunch | BrokerResponse> {
+	if (!broker.settings.embeddedLaunchEnvVerified) return fail("unavailable", UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL);
 	if (input.body !== undefined)
 		return fail("invalid_input", "Lifecycle launch body is unsupported; use session.revise for prompt edits.");
 	const requestedCwd = lifecycleCwd(input);
@@ -7833,9 +7848,15 @@ async function executeLifecycleResponse(
 			const authorizedSpawn = broker.runSynchronousEffectWithFreshPublicationAuthority(() => {
 				const cmd = command(broker, launch.ephemeral === true);
 				validateLifecycleExecutable(cmd.file);
-				return spawn(cmd.file, cmd.args, {
+				// hiddenConsole suppresses the console windows on Windows: the host owns
+				// a real hidden console (CREATE_NEW_CONSOLE + SW_HIDE) that its shell
+				// children and their console descendants inherit, whereas a detached host
+				// has none and allocates a visible one. The native Windows spawn runs
+				// outside Bun's kill-on-close job, so the host still survives a broker
+				// crash or restart.
+				return spawnDetachedChild(cmd.file, cmd.args, {
 					cwd: launch.cwd,
-					detached: true,
+					hiddenConsole: true,
 					// The detached drainer owns the read side, so the host's stderr remains
 					// usable after this broker exits while the artifact stays bounded.
 					stdio: ["ignore", "ignore", childStderrSink?.drainer.stdin ?? "ignore"],
@@ -7843,7 +7864,7 @@ async function executeLifecycleResponse(
 						// Master capability is process-local to direct Bash children and must
 						// never cross a broker lifecycle launch boundary. Per-session env
 						// (#6735) is layered here, below the broker-issued GJC_* keys.
-						...lifecycleSessionHostBaseEnv("kind" in cmd ? cmd.env : process.env, launch),
+						...lifecycleSessionHostBaseEnv(sessionHostInheritedEnv(broker, cmd), launch),
 						GJC_AGENT_DIR: broker.settings.agentDir,
 						GJC_CODING_AGENT_DIR: broker.settings.agentDir,
 						GJC_SESSION_ID: launch.id,
@@ -9480,6 +9501,7 @@ async function appendSessionDeletedEvidence(broker: Broker, record: IndexedSessi
 		...(record.processIncarnation === undefined ? {} : { processIncarnation: record.processIncarnation }),
 		...(record.hostIncarnation === undefined ? {} : { hostIncarnation: record.hostIncarnation }),
 		...(record.endpointMtimeMs === undefined ? {} : { endpointMtimeMs: record.endpointMtimeMs }),
+		...(record.endpointFileId === undefined ? {} : { endpointFileId: record.endpointFileId }),
 		...(record.lifecycleRequestId === undefined ? {} : { lifecycleRequestId: record.lifecycleRequestId }),
 	});
 }
@@ -10009,10 +10031,11 @@ export function sessionHostWorkLeaseActive(): boolean {
 export const BROKER_DEAD_REGISTRATION_SWEEP_MS = 60_000;
 
 /**
- * Registrations reaped per sweep. Every reap is its own locked index transaction,
- * so an uncapped sweep over a long-lived index turns one broker into a continuous
- * holder of the shared session-index lock and starves unrelated `gjc` launches out
- * of their bounded retry budget. Surplus dead rows are reaped by later sweeps.
+ * Dead rows processed per sweep (reaps and terminal-uncertain receipts). Each
+ * receipt or reap is its own locked index transaction, so an uncapped sweep
+ * over a long-lived index turns one broker into a continuous holder of the
+ * shared session-index lock and starves unrelated `gjc` launches out of their
+ * bounded retry budget. Surplus dead rows are handled by later sweeps.
  */
 export const BROKER_DEAD_REGISTRATION_SWEEP_LIMIT = 64;
 
@@ -10032,29 +10055,48 @@ export interface ReapedSessionRegistration {
  * missing heartbeat merely makes a session read as not-live — the host may
  * still be running ahead of the next heartbeat checkpoint pass, so it is never
  * grounds for a reap. EPERM and unreadable incarnations stay "uncertain", so an
- * alien or unreadable process is never mistaken for a dead one. Terminal and
- * terminal-uncertain identities are retained. Identity-level rows let the sweep
- * retire a dead losing root without disturbing the surviving authority.
+ * alien or unreadable process is never mistaken for a dead one. Terminal
+ * identities are retained; terminal-uncertain rows stay fenced and retained too,
+ * but positive process-exit proof records their exact idempotent receipt.
+ * Identity-level rows let the sweep retire a dead losing root without disturbing
+ * the surviving authority.
  */
 export async function reapDeadSessionRegistrations(
 	broker: BrokerIndex,
 	limit = BROKER_DEAD_REGISTRATION_SWEEP_LIMIT,
 ): Promise<ReapedSessionRegistration[]> {
 	await broker.index.refresh();
-	const dead = broker.index
-		.listSessionIdentities()
-		.filter(session => {
-			if (session.terminal || session.terminalUncertain) return false;
-			const recordedIncarnation = session.hostIncarnation ?? session.processIncarnation;
-			return (
-				observeProcess(session.pid, recordedIncarnation, pid => processIncarnationForBroker(broker, pid)) ===
-				"exited"
-			);
-		})
-		.slice(0, Math.max(0, limit));
+	const dead = broker.index.listSessionIdentities().filter(session => {
+		if (session.terminal) return false;
+		const recordedIncarnation = session.hostIncarnation ?? session.processIncarnation;
+		return (
+			observeProcess(session.pid, recordedIncarnation, pid => processIncarnationForBroker(broker, pid)) === "exited"
+		);
+	});
 	const reaped: ReapedSessionRegistration[] = [];
-	for (const session of dead) {
-		if (!(await broker.index.unregisterIfCurrent(session, "process_exited"))) continue;
+	const maxRows = Math.max(0, limit);
+	// Receipt sidecars do not change the indexed projection, so exclude rows whose
+	// exact receipt already exists before applying the per-sweep cap; otherwise a
+	// capped sweep would revisit the same prefix forever and never reach later rows.
+	const pendingUncertain = await broker.index.pendingTerminalUncertainExitReceipts(
+		dead.filter(session => session.terminalUncertain),
+		maxRows,
+	);
+	for (const session of pendingUncertain) {
+		// Terminal-uncertain rows stay fenced from authority changes, but positive
+		// process-exit proof still yields its exact idempotent receipt.
+		await broker.index.recordTerminalUncertainExitReceipt(session);
+	}
+	// One shared per-sweep budget covers both categories so a mixed batch never
+	// exceeds the documented cap (and its index-lock contention bound).
+	const remainingRows = Math.max(0, maxRows - pendingUncertain.length);
+	for (const session of dead.filter(session => !session.terminalUncertain).slice(0, remainingRows)) {
+		if (!(await broker.index.unregisterIfCurrent(session, "process_exited"))) {
+			// A process-proven dead superseded generation stays fenced from current
+			// authority, but its exact exit receipt must still be recorded.
+			await broker.index.recordDeadHistoricalIdentityReceipt(session);
+			continue;
+		}
 		const record = {
 			sessionId: session.sessionId,
 			pid: session.pid,

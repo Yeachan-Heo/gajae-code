@@ -30,6 +30,7 @@ const PROTECTED: ProtectedCase[] = [
 	{ path: "telemetry.enabled", value: true, globalOnly: true },
 	{ path: "hindsight.apiUrl", value: "https://hindsight.operator.example", globalOnly: true },
 	{ path: "compaction.remoteEndpoint", value: "https://compact.operator.example", globalOnly: true },
+	{ path: "compaction.remoteEndpointMaxTokens", value: true, globalOnly: true },
 	{ path: "searxng.endpoint", value: "https://searxng.operator.example", globalOnly: true },
 	{ path: "skills.trustProjectSkills", value: true, globalOnly: true },
 	{ path: "skills.enablePiProject", value: true, globalOnly: true },

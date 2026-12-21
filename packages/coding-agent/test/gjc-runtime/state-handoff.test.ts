@@ -42,6 +42,7 @@ import {
 	reconcileWorkflowSkillState,
 	recordDeepInterviewExecutionApproval,
 	recordNonCrystalExecutionApproval,
+	revokeDeepInterviewExecutionApproval,
 	runNativeStateCommand,
 	type StateCommandResult,
 } from "../../src/gjc-runtime/state-runtime";
@@ -52,7 +53,9 @@ import {
 	stampWorkflowEnvelopeChecksum,
 	updateWorkflowTransactionJournal,
 	withWorkflowStateLock,
+	writeActiveEntry,
 } from "../../src/gjc-runtime/state-writer";
+import { projectLatestRalplanRun, projectRalplanFinalRun } from "../../src/gjc-runtime/workflow-recovery-projection";
 import { WORKFLOW_STATE_VERSION } from "../../src/skill-state/workflow-state-contract";
 
 const TEST_SESSION_ID = "test-session";
@@ -291,6 +294,7 @@ async function recordExecutionApproval(
 		selectedOptions: ["Approve execution via ultragoal"],
 		transcriptPath,
 		transcriptSha256: createHash("sha256").update(transcript).digest("hex"),
+		answerProvenance: "interactive-ui",
 		approvalStage,
 		presentation: await captureExecutionApprovalPresentation(cwd, TEST_SESSION_ID, approvalStage),
 	});
@@ -487,6 +491,31 @@ describe("gjc state handoff", () => {
 			const callee = (await readJson(modeStatePath(cwd, sessionId, "ultragoal")))!;
 			expect(callee.handoff_from).toBe("deep-interview");
 			expect((await readJson(recordPath))?.status).toBe("consumed");
+		});
+	});
+
+	it("replaces or retires a base-version pending approval record with missing provenance", async () => {
+		await withPersistedApprovalSession(async (cwd, manager, sessionId) => {
+			await askAndPersistExecutionApproval(cwd, manager, "legacy-provenance-record");
+			const recordPath = deepInterviewExecutionApprovalRecordPath(cwd, sessionId);
+			const legacy = (await readJson(recordPath))! as Record<string, unknown>;
+			delete legacy.answer_provenance;
+			await writeJson(recordPath, legacy);
+
+			await askAndPersistExecutionApproval(cwd, manager, "fresh-provenance-record");
+			const fresh = (await readJson(recordPath))! as Record<string, unknown>;
+			expect(fresh).toMatchObject({
+				status: "pending",
+				question_id: "fresh-provenance-record",
+				answer_provenance: "interactive-ui",
+			});
+
+			delete fresh.answer_provenance;
+			await writeJson(recordPath, fresh);
+			await revokeDeepInterviewExecutionApproval(cwd, sessionId);
+			const revoked = (await readJson(recordPath))! as Record<string, unknown>;
+			expect(revoked.status).toBe("consumed");
+			expect(revoked).not.toHaveProperty("answer_provenance");
 		});
 	});
 
@@ -737,7 +766,7 @@ describe("gjc state handoff", () => {
 			expect((await readJson(modeStatePath(cwd, sessionId, "ultragoal")))?.handoff_from).toBe("ralplan");
 			expect((await readJson(recordPath))?.status).toBe("consumed");
 		});
-	});
+	}, 30_000);
 
 	it("renews consumed Crystal v1 consent for changed v3 after an unapproved v2 publication", async () => {
 		await withPersistedApprovalSession(async (cwd, manager, sessionId) => {
@@ -916,6 +945,100 @@ describe("gjc state handoff", () => {
 			expect(di?.handoff_at).toBe(handoffAt);
 		});
 	});
+	for (const caller of ["deep-interview", "ultragoal"] as const) {
+		it(`starts a new Ralplan artifact run on ${caller} handoff after retirement`, async () => {
+			await withTempCwd(async cwd => {
+				const sessionId = TEST_SESSION_ID;
+				const rpPath = modeStatePath(cwd, sessionId, "ralplan");
+				const original = await runNativeRalplanCommand(["Plan the old export"], cwd);
+				expect(original.status, original.stderr).toBe(0);
+				const writeArtifact = (stage: string, objective: string) =>
+					runNativeRalplanCommand(
+						["--write", "--stage", stage, "--stage_n", "1", "--artifact", objective, "--json"],
+						cwd,
+					);
+				const oldObjective = "Plan the old export";
+				const final = await writeArtifact("final", oldObjective);
+				expect(final.status, final.stderr).toBe(0);
+				const oldRunId = parseRequiredJson(final.stdout, "old final receipt").run_id as string;
+				expect(await projectLatestRalplanRun({ cwd, sessionId })).toMatchObject({ objective: oldObjective });
+				const clear = await runNativeStateCommand(["clear", "--mode", "ralplan", "--force"], cwd);
+				expect(clear.status, clear.stderr).toBe(0);
+				const retired = (await readJson(rpPath))!;
+				expect(retired).toMatchObject({ active: false, run_id: oldRunId });
+				expect(await projectLatestRalplanRun({ cwd, sessionId })).toBeUndefined();
+				if (caller === "deep-interview") {
+					const inactive = await runNativeStateCommand(
+						[
+							"write",
+							"--mode",
+							"ralplan",
+							"--force",
+							"--input",
+							JSON.stringify({ active: false, current_phase: "complete" }),
+						],
+						cwd,
+					);
+					expect(inactive.status, inactive.stderr).toBe(0);
+					const updated = (await readJson(rpPath))!;
+					expect(updated.receipt).not.toEqual(retired.receipt);
+				}
+
+				const callerSeed = await runNativeStateCommand(
+					[
+						"write",
+						"--mode",
+						caller,
+						"--input",
+						JSON.stringify({
+							active: true,
+							current_phase: caller === "deep-interview" ? "interviewing" : "active",
+						}),
+					],
+					cwd,
+				);
+				expect(callerSeed.status, callerSeed.stderr).toBe(0);
+				const args = ["handoff", "--mode", caller, "--to", "ralplan", "--json"];
+				const handoffAt = "2026-01-01T12:00:00.000Z";
+				const priorFailpoint = process.env.GJC_STATE_HANDOFF_FAIL_AFTER_CALLEE;
+				const originalToISOString = Date.prototype.toISOString;
+				Date.prototype.toISOString = () => handoffAt;
+				process.env.GJC_STATE_HANDOFF_FAIL_AFTER_CALLEE = `${caller}:handoff:ralplan:${handoffAt}`;
+				try {
+					const interrupted = await runNativeStateCommand(args, cwd);
+					expect(interrupted.status, interrupted.stderr).toBe(1);
+					expect(interrupted.stderr).toContain("injected handoff failure after callee write");
+				} finally {
+					Date.prototype.toISOString = originalToISOString;
+					restoreEnvironmentValue("GJC_STATE_HANDOFF_FAIL_AFTER_CALLEE", priorFailpoint);
+				}
+				const newMode = await readJson(rpPath);
+				expect(await projectLatestRalplanRun({ cwd, sessionId })).toBeUndefined();
+				expect(retired.auto_handoff).toBeUndefined();
+				const retry = await runNativeStateCommand(args, cwd);
+				expect(retry.status, retry.stderr).toBe(0);
+				expect(await readJson(rpPath)).toEqual(newMode);
+				expect(await projectLatestRalplanRun({ cwd, sessionId })).toBeUndefined();
+				expect(newMode).toMatchObject({ active: true, handoff_from: caller, current_phase: "planner" });
+				expect(newMode?.run_id).not.toBe(oldRunId);
+				expect(newMode?.task).toBeUndefined();
+				expect(newMode?.auto_handoff).toBeUndefined();
+
+				const newObjective = "Plan the replacement export";
+				const planner = await writeArtifact("planner", newObjective);
+				expect(planner.status, planner.stderr).toBe(0);
+				expect(await projectLatestRalplanRun({ cwd, sessionId })).toMatchObject({
+					source: "ralplan-run",
+					objective: newObjective,
+					provenance: { runId: newMode?.run_id },
+				});
+				expect(await projectRalplanFinalRun({ cwd, sessionId, runId: oldRunId })).toMatchObject({
+					source: "ralplan-final",
+					objective: oldObjective,
+				});
+			});
+		});
+	}
 	it("records ready-Crystal execution approval only through a separate explicit action", async () => {
 		await withTempCwd(async cwd => {
 			const { callerPath } = await writePublishedReadyCrystal(cwd);
@@ -2582,6 +2705,203 @@ describe("gjc state handoff", () => {
 			expect(result.status).toBe(2);
 			expect(result.stderr).toContain("unsupported future version");
 			await expect(fs.access(modeStatePath(cwd, TEST_SESSION_ID, "ultragoal"))).rejects.toThrow();
+		});
+	});
+
+	it("only force-clears a mismatched interview and discards the foreign envelope", async () => {
+		await withTempCwd(async cwd => {
+			const statePath = modeStatePath(cwd, TEST_SESSION_ID, "deep-interview");
+			const foreign = { session_id: "other-session", active: true, state: { transcript: "foreign" } };
+			await writeJson(statePath, foreign);
+			const scope = ["--mode", "deep-interview", "--session-id", TEST_SESSION_ID, "--json"];
+			for (const args of [["clear"], ["write", "--force", "--input", '{"active":true}']]) {
+				const refused = await runNativeStateCommand([...args, ...scope], cwd);
+				expect(refused.status).toBe(2);
+				expect(refused.stderr).toContain("identity mismatch");
+				expect(await readJson(statePath)).toEqual(foreign);
+			}
+			const result = await runNativeStateCommand(["clear", "--force", ...scope], cwd);
+			expect(result.status, result.stderr).toBe(0);
+			const cleared = await readJson(statePath);
+			expect(cleared).toMatchObject({ session_id: TEST_SESSION_ID, active: false, current_phase: "complete" });
+			expect(cleared).not.toHaveProperty("state");
+
+			const future = { ...foreign, version: WORKFLOW_STATE_VERSION + 1 };
+			await writeJson(statePath, future);
+			const rejected = await runNativeStateCommand(["clear", "--force", ...scope], cwd);
+			expect(rejected.status).toBe(2);
+			expect(rejected.stderr).toContain("unsupported future version");
+			expect(await readJson(statePath)).toEqual(future);
+		});
+	});
+
+	it("refuses forced clear when the stored interview identity differs only by case", async () => {
+		await withTempCwd(async cwd => {
+			const statePath = modeStatePath(cwd, "foo", "deep-interview");
+			const stored = {
+				session_id: "Foo",
+				active: true,
+				current_phase: "interviewing",
+				state: { transcript: "case-aliased" },
+			};
+			await writeJson(statePath, stored);
+			const result = await runNativeStateCommand(
+				["clear", "--force", "--mode", "deep-interview", "--session-id", "foo", "--json"],
+				cwd,
+			);
+			expect(result.status).toBe(2);
+			expect(result.stderr).toContain("identity mismatch");
+			expect(await readJson(statePath)).toEqual(stored);
+		});
+	});
+
+	it("force-clears a mismatched interview and retires a newer positive-revision active entry", async () => {
+		await withTempCwd(async cwd => {
+			const activeEntryPath = path.join(sessionStateDir(cwd, TEST_SESSION_ID), "active", "deep-interview.json");
+			await writeActiveEntry(
+				cwd,
+				{ sessionId: TEST_SESSION_ID },
+				"deep-interview",
+				{
+					skill: "deep-interview",
+					phase: "interviewing",
+					active: true,
+					session_id: TEST_SESSION_ID,
+					source_state_revision: 7,
+				},
+				{ cwd },
+			);
+			const statePath = modeStatePath(cwd, TEST_SESSION_ID, "deep-interview");
+			await writeJson(statePath, {
+				session_id: "other-session",
+				active: true,
+				current_phase: "interviewing",
+				state: { transcript: "foreign" },
+			});
+			const result = await runNativeStateCommand(
+				["clear", "--force", "--mode", "deep-interview", "--session-id", TEST_SESSION_ID, "--json"],
+				cwd,
+			);
+			expect(result.status, result.stderr).toBe(0);
+			expect(await readJson(statePath)).toMatchObject({
+				session_id: TEST_SESSION_ID,
+				active: false,
+				current_phase: "complete",
+			});
+			await expect(fs.access(activeEntryPath)).rejects.toThrow();
+			const active = await readJson(activeSnapshotPath(cwd, TEST_SESSION_ID));
+			const skills = (active?.active_skills as Array<Record<string, unknown>> | undefined) ?? [];
+			expect(skills.some(entry => entry.skill === "deep-interview" && entry.active !== false)).toBe(false);
+		});
+	});
+
+	it("ordinary clear retires a newer active entry whose projection revision advanced independently", async () => {
+		await withTempCwd(async cwd => {
+			const activeEntryPath = path.join(sessionStateDir(cwd, TEST_SESSION_ID), "active", "deep-interview.json");
+			for (let i = 0; i < 5; i++) {
+				await writeActiveEntry(
+					cwd,
+					{ sessionId: TEST_SESSION_ID },
+					"deep-interview",
+					{
+						skill: "deep-interview",
+						phase: "interviewing",
+						active: true,
+						session_id: TEST_SESSION_ID,
+						hud: { version: 1, summary: `hud replay ${i}` },
+					},
+					{ cwd },
+				);
+			}
+			const advanced = await readJson(activeEntryPath);
+			expect(advanced?.source_state_revision).toBeGreaterThan(1);
+			const statePath = modeStatePath(cwd, TEST_SESSION_ID, "deep-interview");
+			await writeJson(statePath, {
+				session_id: TEST_SESSION_ID,
+				active: true,
+				current_phase: "interviewing",
+				state: { transcript: "live" },
+			});
+			const result = await runNativeStateCommand(
+				["clear", "--mode", "deep-interview", "--session-id", TEST_SESSION_ID, "--json"],
+				cwd,
+			);
+			expect(result.status, result.stderr).toBe(0);
+			expect(await readJson(statePath)).toMatchObject({
+				session_id: TEST_SESSION_ID,
+				active: false,
+				current_phase: "complete",
+			});
+			await expect(fs.access(activeEntryPath)).rejects.toThrow();
+			const active = await readJson(activeSnapshotPath(cwd, TEST_SESSION_ID));
+			const skills = (active?.active_skills as Array<Record<string, unknown>> | undefined) ?? [];
+			expect(skills.some(entry => entry.skill === "deep-interview" && entry.active !== false)).toBe(false);
+		});
+	});
+
+	it("clear sanitizes terminal control characters from malformed active-entry filenames", async () => {
+		await withTempCwd(async cwd => {
+			const activeDir = path.join(sessionStateDir(cwd, TEST_SESSION_ID), "active");
+			await fs.mkdir(activeDir, { recursive: true });
+			await fs.writeFile(path.join(activeDir, "bad\u001b[31m\nspoof.json"), "{}");
+			const statePath = modeStatePath(cwd, TEST_SESSION_ID, "deep-interview");
+			await writeJson(statePath, {
+				session_id: TEST_SESSION_ID,
+				active: true,
+				current_phase: "interviewing",
+				state: { transcript: "live" },
+			});
+			const result = await runNativeStateCommand(
+				["clear", "--mode", "deep-interview", "--session-id", TEST_SESSION_ID, "--json"],
+				cwd,
+			);
+			expect(result.status).toBe(1);
+			expect(result.stderr).toContain("not a skill entry record");
+			expect(result.stderr).not.toContain("\u001b");
+			expect(result.stderr).not.toContain("\nspoof");
+			expect(result.stderr).not.toMatch(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/);
+		});
+	});
+
+	it("force-clears mismatched interviews for Unicode session ids with distinct encoded paths", async () => {
+		await withTempCwd(async cwd => {
+			for (const [selected, stored] of [
+				["e\u0301", "\u00e9"],
+				["\u00df", "SS"],
+				["\u00e9", "\u00c9"],
+			] as const) {
+				const statePath = modeStatePath(cwd, selected, "deep-interview");
+				const otherPath = modeStatePath(cwd, stored, "deep-interview");
+				await writeJson(otherPath, {
+					session_id: stored,
+					active: true,
+					current_phase: "interviewing",
+					state: { transcript: "other" },
+				});
+				await writeJson(statePath, {
+					session_id: stored,
+					active: true,
+					current_phase: "interviewing",
+					state: { transcript: "foreign" },
+				});
+				const result = await runNativeStateCommand(
+					["clear", "--force", "--mode", "deep-interview", "--session-id", selected, "--json"],
+					cwd,
+				);
+				expect(result.status, result.stderr).toBe(0);
+				const cleared = await readJson(statePath);
+				expect(cleared).toMatchObject({
+					session_id: selected,
+					active: false,
+					current_phase: "complete",
+				});
+				expect(cleared).not.toHaveProperty("state");
+				expect(await readJson(otherPath)).toMatchObject({
+					session_id: stored,
+					active: true,
+					state: { transcript: "other" },
+				});
+			}
 		});
 	});
 

@@ -301,8 +301,8 @@ such as the daemon CLI raw control/query hatch, and the rest are prohibited.
 | --- | --- | --- | --- |
 | Every operation not listed below: ordinary turn, ask, gate, skill, model, queue, compaction and `config.patch` controls, Q01–Q22 (including the legacy Q06–Q08 diff queries), Q34, `model.roles.get` (Q35), `composer.catalog` (Q43), `btw.read` (Q46), `btw.ask`, and `session.list` | `generic_safe` | `generic_safe` | `generic_safe` |
 | Saved-session lifecycle (`session.create`, `fork`, `resume`, `close`, `delete`, `reconcile_uncertain`), `bash.background`, Q23–Q27, Q29–Q32 | prohibited | `generic_safe` | `generic_safe` |
-| `session.lookup` | prohibited | prohibited | `generic_safe` |
-| `turn.image.*`, `permission.*`, `operator.*`, `activity.*`, `mcp.*`, `diff.scopes`/`diff.summary`/`diff.file`, `composer.complete`, `session.info`, `btw.open`/`submit`/`cancel`/`close`, `model.role.set`, `model.select`, `model.profile.select`, `config.write`, broker `session.revise` | prohibited | prohibited | `machine_only` |
+| `session.lookup`, `session.exit_receipt`, `session.acknowledge_exit_receipt` | prohibited | prohibited | `generic_safe` |
+| `turn.image.*`, `permission.*`, `operator.*`, `activity.*`, `mcp.*`, `diff.scopes`/`diff.summary`/`diff.file`, `composer.complete`, `session.info`, `btw.open`/`submit`/`cancel`/`close`, `model.role.set`, `model.defaults.write`, `model.select`, `model.profile.select`, `config.write`, broker `session.revise` | prohibited | prohibited | `machine_only` |
 | `auth.*` and `provider.*` secure-local operations, `session.spawn`, and per-session controls equivalent to lifecycle or raw bash execution | prohibited | prohibited | prohibited |
 
 Three groups belong to the attaching host rather than to an adapter user:
@@ -1157,7 +1157,8 @@ cross-query or selector mismatches return `invalid_input`.
 
 Through the session Router:
 
-- `model.roles.get` observes configured/effective task roles, and `model.role.set` sets or clears a session-owned role.
+- `model.roles.get` observes configured/effective task roles, and `model.role.set` sets or clears a session-owned role. Its `defaults` field exposes the global `/model` role-editor draft: role/retry selectors for `modelRoles` and `task.agentModelOverrides`, `cycleOrder`, and `compactionThreshold` (the `compaction.thresholdTokens` value).
+- `model.defaults.write` atomically updates those global defaults. Role writes take `{ target, role, chain }`, where `chain` is an ordered `provider/modelId[:thinking]` array or `null` to clear. `cycleOrder` and `compactionThreshold` are optional; the threshold is in tokens, with `-1` restoring the percentage default and `0` meaning unlimited. It is durable-global only and never overwrites session, profile, or project overrides.
 - `model.select` and `model.profile.select` select native session or global defaults.
 - `config.write` supports session, global and project scopes. Project writes report `applied:false, application:"next-session"`; publication is not an engine reload.
 
@@ -1342,7 +1343,9 @@ Status lists every catalog provider, including local servers that are not runnin
 
 Stores and completed sign-ins refresh that provider's models `online-if-uncached`.
 
-`auth.accounts.list({provider})` (Q50) returns the provider's stored accounts as `[{id, kind: "api_key" | "oauth", label, active}]`. The label is an email, an organization, `API key …last4`, plain `API key` for a key shorter than 12 characters, or `Signed-in account` when no safe name is stored, never a secret. `active: false` marks a row taken out of use.
+`auth.accounts.list({provider})` (Q50) returns the provider's stored accounts as `[{id, kind: "api_key" | "oauth", label, active}]`. The label is an email, an organization, `API key …last4`, plain `API key` for a key shorter than 12 characters, or `Signed-in account` when no safe name is stored, never a secret.
+
+`active: true` marks the enabled stored account requests for this session would try at the provider's current address. A disabled row, a row bound to another address, a shadowed row among several stored credentials, or every stored row beneath a runtime/config override is `active: false`. For a multi-address provider, a row is active if it is selected at any of its model destinations. This is a preview: it does not run key commands, refresh tokens, or fetch usage/ranking, so live selection can still differ. `auth.status` keeps `stored` as any enabled row in storage and `configured` as whether effective auth applies at the provider's single address.
 
 `auth.accounts.remove({provider, accountId})` (C85) deletes that one row from the local credential store and returns `{provider, accountId, removed: true, catalogRefreshed}`.
 

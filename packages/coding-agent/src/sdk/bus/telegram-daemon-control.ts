@@ -226,9 +226,17 @@ export interface TelegramDaemonControlDeps {
 	readinessTimeoutMs?: number;
 }
 
+export interface TelegramGenerationUpgradePredecessor {
+	ownerId: string;
+	pid: number;
+}
+
 export type TelegramGenerationReloadResult =
 	| { outcome: "ready"; operation: DaemonOperationResult }
+	| { outcome: "attached"; operation: DaemonOperationResult }
 	| { outcome: "failed"; operation: DaemonOperationResult };
+
+type TelegramStopOrReloadResult = DaemonOperationResult & { attached?: true };
 
 function defaultPidAlive(pid: number): boolean {
 	try {
@@ -495,6 +503,7 @@ export class TelegramDaemonController implements BuiltInDaemonController {
 	async reloadForGenerationUpgrade(
 		opts: DaemonOperationOptions = {},
 		attestedLegacyUpgrade = false,
+		expectedPredecessor?: TelegramGenerationUpgradePredecessor,
 	): Promise<TelegramGenerationReloadResult> {
 		// A generation upgrade MUST replace an incompatible older-generation owner to
 		// avoid a permanent single-poller deadlock. Unlike a manual `gjc daemon
@@ -503,7 +512,16 @@ export class TelegramDaemonController implements BuiltInDaemonController {
 		// self-recovers instead of failing closed and asking the operator to rerun
 		// with --force. The SIGKILL remains fenced to the still-live, still-matching
 		// captured owner (same ownerId + pid), so a fresh replacement is never killed.
-		const operation = await this.stopOrReload("reload", { ...opts, force: true }, attestedLegacyUpgrade);
+		const operation = await this.stopOrReload(
+			"reload",
+			{ ...opts, force: true },
+			attestedLegacyUpgrade,
+			expectedPredecessor,
+		);
+		if (operation.attached) {
+			const { attached: _attached, ...attachedOperation } = operation;
+			return { outcome: "attached", operation: attachedOperation };
+		}
 		if (!operation.ok) return { outcome: "failed", operation };
 		const after = await this.status();
 		return after.health === "running" ? { outcome: "ready", operation } : { outcome: "failed", operation };
@@ -517,7 +535,8 @@ export class TelegramDaemonController implements BuiltInDaemonController {
 		action: "stop" | "reload",
 		opts: DaemonOperationOptions,
 		attestedLegacyUpgrade = false,
-	): Promise<DaemonOperationResult> {
+		expectedPredecessor?: TelegramGenerationUpgradePredecessor,
+	): Promise<TelegramStopOrReloadResult> {
 		const before = await this.status();
 		const warnings: string[] = [];
 		if (before.runtime.warning) warnings.push(before.runtime.warning);
@@ -613,6 +632,46 @@ export class TelegramDaemonController implements BuiltInDaemonController {
 					: "telegram daemon did not become ready after spawning",
 				before,
 				after,
+				warnings,
+			);
+		}
+
+		if (
+			expectedPredecessor &&
+			state &&
+			(state.ownerId !== expectedPredecessor.ownerId || state.pid !== expectedPredecessor.pid)
+		) {
+			// Ownership changed after recovery captured the predecessor. Attach to a
+			// fresh compatible owner instead of restarting it, and never signal an
+			// owner that is not the bound predecessor.
+			if (
+				isCurrentCompatibleOwner({
+					state,
+					now: this.now(),
+					tokenFingerprint: fp,
+					chatId,
+					pidAlive: this.pidAlive,
+					pidIncarnation: this.deps.pidIncarnation,
+					effectiveHeartbeatAt: ownerSnapshot.effectiveHeartbeatAt,
+				})
+			)
+				return {
+					...this.result(
+						action,
+						true,
+						"a compatible telegram daemon already owns this session; attached",
+						before,
+						before,
+						warnings,
+					),
+					attached: true,
+				};
+			return this.result(
+				action,
+				false,
+				"telegram daemon ownership changed; refusing to signal",
+				before,
+				before,
 				warnings,
 			);
 		}

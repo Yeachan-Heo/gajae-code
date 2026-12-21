@@ -46,6 +46,7 @@ export type { ResumeSessionIdentity } from "./sdk/session-readonly/storage";
 export * from "./session/agent-session";
 // Auth and model registry
 export * from "./session/auth-storage";
+export { ContextClearDeliveryError } from "./session/context-clear";
 export * from "./session/messages";
 export * from "./session/session-dump-format";
 export * from "./session/session-manager";

@@ -294,6 +294,14 @@
 									]
 								}
 							},
+							"catalogFormat": {
+								"type": "string",
+								"enum": [
+									"impact-relay",
+									"kunavo",
+									"aigrow"
+								]
+							},
 							"modelsDevProvider": {
 								"type": "string",
 								"minLength": 1

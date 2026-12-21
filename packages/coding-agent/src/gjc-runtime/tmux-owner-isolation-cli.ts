@@ -1,6 +1,7 @@
 /** Internal JSON-line facade for the tmux owner-isolation contract. */
 import * as fs from "node:fs/promises";
 import { readLinuxProcStartTime } from "./linux-proc";
+import { tmuxLaunchExecutable, tmuxServerEnvironment } from "./tmux-common";
 import {
 	type BootstrapRequest,
 	bootstrapTmuxOwnerIsolation,
@@ -126,6 +127,23 @@ export async function tmuxServerProof(
 	};
 }
 
+/**
+ * Runs the tmux command that starts the session, and its server if there is none. This process has
+ * read the `.env` of the directory it runs in, which its launcher left out on purpose.
+ * @internal Exported for tests.
+ */
+export function spawnTmuxServerCommand(argv: string[]): { exitCode: number | null; stdout: string } {
+	const env = tmuxServerEnvironment(process.env);
+	const command = tmuxLaunchExecutable(argv[0]!, process.env, env);
+	const result = Bun.spawnSync([command, ...argv.slice(1)], {
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "ignore",
+		env,
+	});
+	return { exitCode: result.exitCode, stdout: Buffer.from(result.stdout).toString() };
+}
+
 function probe(): OwnerIsolationProbe {
 	return {
 		readCallerCgroup: () => readCgroup(),
@@ -150,10 +168,7 @@ export async function runTmuxOwnerIsolationCli(stdin: string): Promise<string> {
 		return serializeOwnerIsolationResponse(
 			await bootstrapTmuxOwnerIsolation(bootstrap, {
 				readSelfCgroup: () => readCgroup(),
-				spawn: argv => {
-					const result = Bun.spawnSync(argv, { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
-					return { exitCode: result.exitCode, stdout: Buffer.from(result.stdout).toString() };
-				},
+				spawn: spawnTmuxServerCommand,
 				probeServer: async (socketKey, tmuxControlArgv) => tmuxServerProof(socketKey, tmuxControlArgv),
 			}),
 		);

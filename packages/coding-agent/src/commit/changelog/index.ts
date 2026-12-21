@@ -197,13 +197,17 @@ export function redactChangelogEntry(text: string): string {
 		new RegExp(`(^|[^A-Za-z0-9_-])(["']?${AWS_LABELED_KEY}["']?\\s*[=:]\\s*)[^\\s"'\`,;{}[\\]()&<>#]{8,}`, "gi"),
 		"$1$2[REDACTED_SECRET]",
 	);
+	redacted = redacted.replace(
+		/(^|[^A-Za-z0-9_-])(["']?(?:ANTHROPIC|OPENAI|GITHUB|GOOGLE|GEMINI|KAGI|TAVILY|EXA|PERPLEXITY|ZAI|KIMI|BRAVE|SEARXNG|SPECSTREAM|CONTEXT_DEV|AWS)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET|COOKIE|PASSWORD)["']?\s*[=:]\s*)(\$?)(["'`])([^"'`\r\n]+)\4/gi,
+		"$1$2$3$4[REDACTED_SECRET]$4",
+	);
+	redacted = redacted.replace(
+		/(^|[^A-Za-z0-9_-])(["']?(?:ANTHROPIC|OPENAI|GITHUB|GOOGLE|GEMINI|KAGI|TAVILY|EXA|PERPLEXITY|ZAI|KIMI|BRAVE|SEARXNG|SPECSTREAM|CONTEXT_DEV|AWS)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET|COOKIE|PASSWORD)["']?\s*[=:]\s*)[^\s"'`,;{}[\]()&<>#]+/gi,
+		"$1$2[REDACTED_SECRET]",
+	);
 	redacted = redacted.replace(/\b(?:sk|pk|rk|xox[baprs])-[-_A-Za-z0-9]{12,}\b/g, "[REDACTED_TOKEN]");
 	redacted = redacted.replace(/(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g, "[REDACTED_TOKEN]");
 	redacted = redacted.replace(/\b(?:gh[opsur]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,})\b/g, "[REDACTED_TOKEN]");
-	redacted = redacted.replace(
-		/\b((?:ANTHROPIC|OPENAI|GITHUB|GOOGLE|GEMINI|KAGI|TAVILY|EXA|PERPLEXITY|ZAI|KIMI|BRAVE|SEARXNG|AWS)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET|COOKIE|PASSWORD))\s*=\s*[^\s\n]+/gi,
-		"$1=[REDACTED_SECRET]",
-	);
 	redacted = redacted.replace(
 		/\b(Authorization|Proxy-Authorization)\s*:\s*(?:Bearer|Basic|Token)\s+[^\s\n]+/gi,
 		"$1: [REDACTED_AUTH_HEADER]",

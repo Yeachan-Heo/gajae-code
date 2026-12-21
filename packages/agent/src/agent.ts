@@ -229,13 +229,26 @@ function isSuccessfulCursorNativeRepositoryToolResult(message: ToolResultMessage
 	return message.isError !== true && CURSOR_NATIVE_REPOSITORY_RECOVERY_TOOL_NAMES.has(message.toolName);
 }
 
+/** Find the effective tail without removing application-specific notices from history or bypassing an assistant. */
+export function getPersistedContinuationTail(
+	messages: readonly AgentMessage[],
+	ignoreTailMessage?: (message: AgentMessage) => boolean,
+): AgentMessage | undefined {
+	return ignoreTailMessage
+		? messages.findLast(message => message.role === "assistant" || !ignoreTailMessage(message))
+		: messages.at(-1);
+}
+
 /**
  * Whether persisted history ends at a point where a new model turn can resume.
  * Assistant-ended histories require an in-memory queued message and are handled
  * separately by `Agent.continue()`.
  */
-export function canContinuePersistedHistory(messages: readonly AgentMessage[]): boolean {
-	const lastMessage = messages.at(-1);
+export function canContinuePersistedHistory(
+	messages: readonly AgentMessage[],
+	ignoreTailMessage?: (message: AgentMessage) => boolean,
+): boolean {
+	const lastMessage = getPersistedContinuationTail(messages, ignoreTailMessage);
 	return lastMessage !== undefined && lastMessage.role !== "assistant";
 }
 
@@ -593,6 +606,7 @@ export class Agent {
 	/** While set and returning true, the run does not DEQUEUE steering (admission is unaffected). */
 	#steeringAdmissionFence?: () => boolean;
 	#maintainContext?: AgentLoopConfig["maintainContext"];
+	#beforeModelRequest?: (context: AgentContext) => void | Promise<void>;
 	#telemetry?: AgentLoopConfig["telemetry"];
 	#appendOnlyContext?: AppendOnlyContextManager;
 	#promptPrefixTracker = new PromptPrefixTracker();
@@ -1061,6 +1075,16 @@ export class Agent {
 
 	setMaintainContext(fn: AgentLoopConfig["maintainContext"] | undefined): void {
 		this.#maintainContext = fn;
+	}
+
+	/**
+	 * Last seam before the loop hands the context to the provider: runs after
+	 * maintenance and after the prompt/tool refresh, on the exact context that is
+	 * about to be streamed. Mutations here are visible to this request and its
+	 * later in-run iterations.
+	 */
+	setBeforeModelRequest(fn: ((context: AgentContext) => void | Promise<void>) | undefined): void {
+		this.#beforeModelRequest = fn;
 	}
 
 	/**
@@ -1985,16 +2009,16 @@ export class Agent {
 	/**
 	 * Continue from current context (used for retries and resuming queued messages).
 	 */
-	async continue(options?: AgentPromptOptions) {
+	async continue(options?: AgentPromptOptions, ignoreTailMessage?: (message: AgentMessage) => boolean) {
 		if (this.#state.isStreaming) {
 			throw new AgentBusyError();
 		}
 
-		const messages = this.#state.messages;
-		if (messages.length === 0) {
+		const tail = getPersistedContinuationTail(this.#state.messages, ignoreTailMessage);
+		if (!tail) {
 			throw new Error("No messages to continue from");
 		}
-		if (messages[messages.length - 1].role === "assistant") {
+		if (tail.role === "assistant") {
 			const queuedSteering = this.#dequeueSteeringMessages();
 			if (queuedSteering.length > 0) {
 				await this.#runLoop(queuedSteering, {
@@ -2028,10 +2052,6 @@ export class Agent {
 			}
 
 			throw new Error("Cannot continue from message role: assistant");
-		}
-
-		if (!canContinuePersistedHistory(messages)) {
-			throw new Error("No messages to continue from");
 		}
 
 		await this.#runLoop(undefined, options);
@@ -2311,6 +2331,7 @@ export class Agent {
 				}
 				context.systemPrompt = this.#state.systemPrompt;
 				context.tools = this.#state.tools;
+				await this.#beforeModelRequest?.(context);
 			},
 			...(cursorExecHandlers ? { cursorExecHandlers } : {}),
 			...(cursorOnToolResult ? { cursorOnToolResult } : {}),

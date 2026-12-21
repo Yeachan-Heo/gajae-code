@@ -131,6 +131,9 @@ function createContext(
 		isFastForProvider: () => false,
 		isFastForSubagentProvider: () => false,
 		isFastModeActive: () => false,
+		isUltrafastActive: () => false,
+		isUltrafastForProvider: () => false,
+		isUltrafastForSubagentProvider: () => false,
 	};
 	const ctx = {
 		ui,
@@ -167,6 +170,8 @@ async function openPanel(options: Parameters<typeof createContext>[0] & { smartR
 	} else if ((options.scopedModels?.length ?? 0) > 0) {
 		selector.__testOpenSmartRoutingPanel();
 	} else {
+		selector.handleInput("\x1bOQ"); // F2: presets
+		await drainMicrotasks();
 		for (let index = 0; index < 20 && selector.__testSelectedPresetRowIdentity() !== "smartRouting"; index++) {
 			selector.handleInput("\x1b[B");
 		}
@@ -505,6 +510,8 @@ describe("/model smart-routing panel integration", () => {
 			expect(renderText(selector)).toContain("reload Settings before continuing");
 			controller.showModelSelector();
 			const reopened = ctx.editorContainer.addChild.mock.calls.at(-1)?.[0] as ModelSelectorComponent;
+			await drainMicrotasks();
+			reopened.handleInput("\x1bOQ");
 			await drainMicrotasks();
 			expect(renderText(reopened)).toContain("Smart routing (unknown)");
 			reopened.__testOpenSmartRoutingPanel();
@@ -858,6 +865,7 @@ describe("/model smart-routing panel integration", () => {
 		const controller = new SelectorController(ctx as never);
 		controller.showModelSelector();
 		const selector = editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		selector.handleInput("\x1bOQ");
 		for (let index = 0; index < 20 && selector.__testSelectedPresetRowIdentity() !== "smartRouting"; index++) {
 			selector.handleInput("\x1b[B");
 		}
@@ -938,6 +946,8 @@ describe("provider-order derived seeding (Steps 3-4)", () => {
 		const selector = editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
 		await drainMicrotasks();
 		installTheme();
+		selector.handleInput("\x1bOQ");
+		await drainMicrotasks();
 		for (let index = 0; index < 20 && selector.__testSelectedPresetRowIdentity() !== "smartRouting"; index++) {
 			selector.handleInput("\x1b[B");
 		}

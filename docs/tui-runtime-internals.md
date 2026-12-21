@@ -23,7 +23,7 @@ Boundary rule: the TUI engine is message-agnostic. It only knows `Component.rend
 
 ## Boot and component tree assembly
 
-`InteractiveMode` constructs `TUI(new ProcessTerminal(), settings.get("showHardwareCursor"))`, applies `settings.get("clearOnShrink")`, and creates persistent containers:
+`InteractiveMode` constructs `TUI(new ProcessTerminal(), settings.get("showHardwareCursor"))`, applies `settings.get("clearOnShrink")`, and creates persistent containers. Running/unsettled components (such as a streaming tool card) stay in the live viewport and are capped to the available transcript rows; only settled content is committed to native scrollback, so a running tool's later contraction does not strand committed rows behind spacer gaps. `isTranscriptSettled()` propagates through transcript containers and wrapper panes (such as the IRC split view), so nested running tool cards keep the live-tail path active. `clearOnShrink` remains the explicit opt-in for settlement compaction of remaining contractions: a contraction replay may erase native terminal scrollback, including pre-TUI/shell history the application cannot reconstruct. When it is off (the default), settled contractions retain the committed frontier.
 
 - `chatContainer`
 - `pendingMessagesContainer`

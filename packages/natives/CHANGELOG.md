@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-15
+
+### Fixed
+
+- Prevented POSIX configuration saves from leaving empty `.gjc-exact-replace-destination-*` files behind (#8203).
+
+### Performance
+
+- Borrow UTF-16 input strings in `pi-natives` text operations (`visibleWidth`, `visibleWidths`, `truncateToWidth`, `truncateLinesToWidth`, `wrapTextWithAnsi`, `sliceWithWidth`, `extractSegments`) via the thread-local `js::utf16` scratch arena, replace `unsafe` `Vec<u16>` transmutes with safe `Utf16String::from`, add a 4-lane SWAR printable-ASCII fast path in `visible_width_u16_up_to`, avoid double width measurement in truncation, return borrowed `JsString` handles for unchanged rows in `truncateLinesToWidth`, and replace per-token `Vec<u16>` allocations in `split_into_tokens_with_ansi` with zero-copy index ranges.
+
+- Replace Myers diff `Rc<Component>` heap allocations in `crates/pi-diff` with a compacting flat `Vec<ComponentNode>` arena (`u32` parent indices + mark-and-compact reclamation) and an `O(min(old, new))` sliding ring-buffer frontier (keeping retained storage proportional to live frontier paths), add identical and prefix/append/truncate fast paths while preserving keyed `RandomState` token interning, and use zero-copy slices with in-place whitespace deduplication in `diff_words_u16` with byte-identical output.
+
 ## [0.22.5] - 2026-12-07
 
 ### Changed

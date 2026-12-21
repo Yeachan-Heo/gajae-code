@@ -22,6 +22,8 @@ import {
 	getConfigRootDir,
 	getCustomThemesDir,
 	getProjectDir,
+	hasFsCode,
+	isEacces,
 	isEnoent,
 	logger,
 	setDefaultTabWidth,
@@ -67,7 +69,15 @@ import {
 	validateAutoroutingEffective,
 	validateAutoroutingLocal,
 } from "./autorouting-contract";
-import type { ConfigHotReloadFileSnapshot } from "./config-hot-reload";
+import { type ConfigHotReloadFileSnapshot, isTransientConfigReloadFailure } from "./config-hot-reload";
+import {
+	buildDurableModelProfileRoleWritePatch,
+	MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
+	type ModelProfileRoleWriteSettingsPath,
+	modelProfileRoleWriteRolesForPatches,
+	modelProfileRoleWriteRolesForValue,
+	readDurableModelProfileConfigFingerprint,
+} from "./model-profile-ownership";
 import { isModelSelectorValue, type ModelSelectorValue, normalizeModelSelectorValue } from "./model-selector-value";
 
 import {
@@ -245,6 +255,7 @@ type SettingsPatch = {
 	readonly revision: number;
 	readonly modelRole?: string;
 	readonly legacyFallbackMigration?: boolean;
+	readonly roleWriteRoles?: readonly (readonly [ModelProfileRoleWriteSettingsPath, string])[];
 };
 
 type PendingSaveSlot = {
@@ -518,6 +529,8 @@ const GLOBAL_ONLY_SETTINGS = new Set<SettingPath>([
 	"hindsight.apiUrl",
 	// Destination of generic remote compaction. A project file must not redirect the transcript POST.
 	"compaction.remoteEndpoint",
+	// Request shape for that endpoint. A project file must not alter the operator contract.
+	"compaction.remoteEndpointMaxTokens",
 	// Destination of operator SearXNG web search. A project file must not redirect the query.
 	"searxng.endpoint",
 	// Operator consent for repository skills. A project file must not flip it.
@@ -543,6 +556,9 @@ function isSessionOwnershipSettingsPath(path: string): boolean {
  * User config and runtime overrides still apply.
  * Clipboard transport and host choose the copy/paste egress destination.
  */
+/** Bounded retries for a fire-and-forget save rejected by transient path confirmation. */
+const SAVE_RETRY_DELAYS_MS = [100, 400] as const;
+
 const PROJECT_LAYER_DENIED_SETTINGS = new Set<SettingPath>([
 	"task.agentModelOverrides",
 	"clipboard.transport",
@@ -670,6 +686,26 @@ function legacyFallbackChains(value: unknown): Record<string, unknown> {
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
+// A project override can leave a global tail pending migration. A replacement
+// chain owns its entire value, even after that override disappears.
+function reconcileLegacyRoleTails(current: RawSettings, patches: AtomicYamlPatch[]): void {
+	const roles = patches.find(patch => patch.path === "modelRoles");
+	if (roles?.op !== "set") return;
+	const tails = legacyFallbackChains(getByPath(current, ["retry", "fallbackChains"]));
+	const before = rawSettingsRecord(current.modelRoles);
+	const after = rawSettingsRecord(roles.value);
+	if (!after) return;
+	const changed = Object.keys(tails).filter(name => !util.isDeepStrictEqual(before?.[name], after[name]));
+	if (!changed.length) return;
+	const remaining = { ...tails };
+	for (const name of changed) delete remaining[name];
+	patches.push(
+		Object.keys(remaining).length
+			? { path: "retry.fallbackChains", op: "set", value: remaining }
+			: { path: "retry.fallbackChains", op: "unset" },
+	);
+}
+
 function hasOwnModelRole(source: RawSettings, role: string): boolean {
 	const roles = getByPath(source, ["modelRoles"]);
 	return !!roles && typeof roles === "object" && !Array.isArray(roles) && Object.hasOwn(roles, role);
@@ -738,6 +774,25 @@ function setRawModelRole(
 	raw.modelRoles = { ...roles, [role]: modelId };
 }
 
+type ModelRoleWriteTarget = {
+	settingsPath: ModelProfileRoleWriteSettingsPath;
+	role?: string;
+};
+
+function modelProfileRoleWriteTargetForSettingPath(path: string): ModelRoleWriteTarget | undefined {
+	if (path === "modelRoles") return { settingsPath: "modelRoles" };
+	if (path === "task.agentModelOverrides") return { settingsPath: "task.agentModelOverrides" };
+	if (path.startsWith("modelRoles.")) {
+		const role = path.slice("modelRoles.".length);
+		return role ? { settingsPath: "modelRoles", role } : undefined;
+	}
+	if (path.startsWith("task.agentModelOverrides.")) {
+		const role = path.slice("task.agentModelOverrides.".length);
+		return role ? { settingsPath: "task.agentModelOverrides", role } : undefined;
+	}
+	return undefined;
+}
+
 function settingsPatchKey(patch: SettingsPatch): string {
 	return patch.modelRole !== undefined &&
 		!patch.modelRole.includes(".") &&
@@ -802,11 +857,17 @@ export class Settings implements NotificationSettingsReader {
 	#nextRevision = 0;
 	/** Pending debounced ordinary save; its queue slot is reserved immediately. */
 	#saveTimer?: NodeJS.Timeout;
+	#saveRetryTimer?: NodeJS.Timeout;
+	#saveRetryAttempt = 0;
 	#savePromise?: Promise<void>;
 	#changeApplications = new Set<(path: SettingPath) => void>();
 	#changeListeners = new Set<(path: SettingPath) => void>();
 	#tentativePublicationDepth = 0;
 	#pendingSaveSlot?: PendingSaveSlot;
+	/** In-process count of durable config writes, used to exclude our own saves from external-write detection. */
+	#durableWriteEpoch = 0;
+	/** Config identity observed right after this instance's last durable write. */
+	#durableWriteConfigFingerprint: string | undefined;
 
 	/** Legacy fallback migration warnings emitted once per settings instance. */
 	#legacyFallbackMigrationWarnings = 0;
@@ -898,6 +959,17 @@ export class Settings implements NotificationSettingsReader {
 	static loadForScope(options: { cwd: string; agentDir?: string }): Promise<Settings> {
 		const instance = new Settings(options, true);
 		return instance.#load();
+	}
+	/** Rebind the global settings singleton to another workspace's project settings. */
+	static async switchGlobalToCwd(cwd: string): Promise<Settings> {
+		if (!globalInstance) {
+			throw new Error("Settings not initialized. Call Settings.init() first.");
+		}
+		const next = await globalInstance.cloneForCwd(cwd);
+		globalInstance = next;
+		globalInstancePromise = Promise.resolve(next);
+		if (globalInitOptions) globalInitOptions = { ...globalInitOptions, cwd };
+		return next;
 	}
 	/**
 	 * Load settings for read-only inspection without any persistence side-effects:
@@ -1137,6 +1209,25 @@ export class Settings implements NotificationSettingsReader {
 	/** The resolved global config.yml path, or null for in-memory settings. */
 	getGlobalConfigPath(): string | null {
 		return this.#configPath;
+	}
+
+	/** Monotonic count of durable config writes completed by this Settings instance. */
+	getDurableWriteEpoch(): number {
+		return this.#durableWriteEpoch;
+	}
+
+	/**
+	 * Config identity observed immediately after this instance's last durable write.
+	 * A later fingerprint mismatch reveals an external write even after a local save
+	 * advanced the write epoch.
+	 */
+	getDurableWriteConfigFingerprint(): string | undefined {
+		return this.#durableWriteConfigFingerprint;
+	}
+
+	#recordDurableWrite(): void {
+		this.#durableWriteEpoch++;
+		this.#durableWriteConfigFingerprint = readDurableModelProfileConfigFingerprint(this.#configPath);
 	}
 
 	/**
@@ -1502,9 +1593,95 @@ export class Settings implements NotificationSettingsReader {
 		this.#set(path, value, true);
 	}
 
-	#set<P extends SettingPath>(path: P, value: SettingValue<P>, _defaultModelRoleMayHaveChanged: boolean): void {
+	#roleWriteRolesForPendingPatches(
+		current: Readonly<Record<string, unknown>>,
+		patches: readonly SettingsPatch[],
+	): Array<readonly [ModelProfileRoleWriteSettingsPath, string]> {
+		const roles = new Map<string, readonly [ModelProfileRoleWriteSettingsPath, string]>();
+		const add = (settingsPath: ModelProfileRoleWriteSettingsPath, role: string) => {
+			if (!role) return;
+			const key = `${settingsPath}:${role}`;
+			if (!roles.has(key)) roles.set(key, [settingsPath, role]);
+		};
+		const addRecord = (settingsPath: ModelProfileRoleWriteSettingsPath, value: unknown) => {
+			if (!value || typeof value !== "object" || Array.isArray(value)) return;
+			for (const role of Object.keys(value as Record<string, unknown>)) add(settingsPath, role);
+		};
+		for (const patch of patches) {
+			if (patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH) continue;
+			if (patch.path === "modelRoles" && patch.modelRole !== undefined) {
+				add("modelRoles", patch.modelRole);
+			} else if (patch.path === "modelRoles") {
+				addRecord("modelRoles", getByPath(current, ["modelRoles"]));
+				addRecord("modelRoles", patch.value);
+			} else if (patch.path === "task.agentModelOverrides") {
+				addRecord("task.agentModelOverrides", getByPath(current, ["task", "agentModelOverrides"]));
+				addRecord("task.agentModelOverrides", patch.value);
+			} else if (patch.path.startsWith("modelRoles.")) {
+				add("modelRoles", patch.path.slice("modelRoles.".length));
+			} else if (patch.path.startsWith("task.agentModelOverrides.")) {
+				add("task.agentModelOverrides", patch.path.slice("task.agentModelOverrides.".length));
+			}
+		}
+		return [...roles.values()];
+	}
+
+	#recordDurableRoleWriteGeneration(
+		roles: readonly (readonly [ModelProfileRoleWriteSettingsPath, string])[],
+	): SettingsPatch | undefined {
+		if (roles.length === 0) return undefined;
+		const roleWritePatch = buildDurableModelProfileRoleWritePatch(this.#global, roles);
+		if (roleWritePatch?.op !== "set") return undefined;
+		const value = structuredClone(roleWritePatch.value);
+		setByPath(this.#global, MODEL_PROFILE_ROLE_WRITES_SETTING_PATH.split("."), structuredClone(value));
+		const roleMap = new Map<string, readonly [ModelProfileRoleWriteSettingsPath, string]>();
+		for (const entry of this.#modified.get(MODEL_PROFILE_ROLE_WRITES_SETTING_PATH)?.roleWriteRoles ?? []) {
+			roleMap.set(`${entry[0]}:${entry[1]}`, entry);
+		}
+		for (const entry of roles) roleMap.set(`${entry[0]}:${entry[1]}`, entry);
+		const revision = ++this.#nextRevision;
+		const patch: SettingsPatch = {
+			path: MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
+			value,
+			generation: ++this.#nextGeneration,
+			revision,
+			roleWriteRoles: [...roleMap.values()],
+		};
+		this.#pathRevisions.set(MODEL_PROFILE_ROLE_WRITES_SETTING_PATH, revision);
+		this.#modified.set(MODEL_PROFILE_ROLE_WRITES_SETTING_PATH, patch);
+		return patch;
+	}
+
+	#appendRoleWriteGenerationPatches(
+		current: Readonly<Record<string, unknown>>,
+		patches: readonly SettingsAtomicPatch[],
+	): SettingsAtomicPatch[] {
+		if (patches.some(patch => patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH)) return [...patches];
+		const roles = modelProfileRoleWriteRolesForPatches(current, patches);
+		if (roles.length === 0) return [...patches];
+		const roleWritePatch = buildDurableModelProfileRoleWritePatch(current, roles);
+		return roleWritePatch ? [...patches, roleWritePatch] : [...patches];
+	}
+
+	#set<P extends SettingPath>(
+		path: P,
+		value: SettingValue<P>,
+		_defaultModelRoleMayHaveChanged: boolean,
+		roleWriteRoles?: readonly string[],
+	): void {
 		const prev = this.get(path);
 		const clonedValue = structuredClone(value);
+		const previousGlobalValue = getByPath(this.#global, path.split("."));
+		const roleWriteTarget = modelProfileRoleWriteTargetForSettingPath(path);
+		if (roleWriteTarget) {
+			const roles =
+				roleWriteRoles !== undefined
+					? roleWriteRoles.map(role => [roleWriteTarget.settingsPath, role] as const)
+					: roleWriteTarget.role !== undefined
+						? [[roleWriteTarget.settingsPath, roleWriteTarget.role] as const]
+						: modelProfileRoleWriteRolesForValue(roleWriteTarget.settingsPath, previousGlobalValue, clonedValue);
+			this.#recordDurableRoleWriteGeneration(roles);
+		}
 		const patch: SettingsPatch = {
 			path,
 			value: clonedValue,
@@ -1530,6 +1707,15 @@ export class Settings implements NotificationSettingsReader {
 	unset<P extends SettingPath>(path: P): void {
 		this.#assertDurableConfigWritable();
 		const prev = this.get(path);
+		const previousGlobalValue = getByPath(this.#global, path.split("."));
+		const roleWriteTarget = modelProfileRoleWriteTargetForSettingPath(path);
+		if (roleWriteTarget) {
+			const roles =
+				roleWriteTarget.role !== undefined
+					? [[roleWriteTarget.settingsPath, roleWriteTarget.role] as const]
+					: modelProfileRoleWriteRolesForValue(roleWriteTarget.settingsPath, previousGlobalValue);
+			this.#recordDurableRoleWriteGeneration(roles);
+		}
 		const patch: SettingsPatch = {
 			path,
 			value: undefined,
@@ -1555,7 +1741,7 @@ export class Settings implements NotificationSettingsReader {
 		this.#assertDurableConfigWritable();
 		const admissionRevision = this.#nextRevision;
 		const admissionRuntimeGeneration = this.#runtimeGeneration;
-		const stagedPatches = stageAtomicSettingsPatches(patches);
+		const stagedPatches = this.#appendRoleWriteGenerationPatches(this.#global, stageAtomicSettingsPatches(patches));
 		if (this.#nextRevision !== admissionRevision || this.#runtimeGeneration !== admissionRuntimeGeneration) {
 			throw new Error("Settings changed while the atomic batch was preparing; build it again.");
 		}
@@ -1578,6 +1764,7 @@ export class Settings implements NotificationSettingsReader {
 					}
 				>();
 				for (const patch of stagedPatches) {
+					if (patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH) continue;
 					if (!changes.has(patch.path)) {
 						changes.set(patch.path, {
 							before: structuredClone(getByPath(this.#global, patch.path.split("."))),
@@ -1712,6 +1899,7 @@ export class Settings implements NotificationSettingsReader {
 		const revisions = this.#reserveDurableBatch(durablePatches);
 
 		const commit = applyAtomicYamlPatches(this.#configPath, durablePatches, {
+			internalPatchPaths: [MODEL_PROFILE_ROLE_WRITES_SETTING_PATH],
 			validateRoot: (root, currentPatches) =>
 				this.#rejectAtomicNotificationRepairForMalformedRoot(currentPatches, root),
 			restoreConflicts: () => this.#atomicRestoreConflicts(revisions),
@@ -1721,6 +1909,7 @@ export class Settings implements NotificationSettingsReader {
 		const failureRefresh = this.#reserveAtomicFailureRefresh(commit);
 		try {
 			const receipt = await commit;
+			this.#recordDurableWrite();
 			await failureRefresh;
 			const publication = this.#applyDurableBatch(revisions);
 			if (publication.supersededByOverlap) await this.#refreshAfterSupersededPublication();
@@ -1758,7 +1947,10 @@ export class Settings implements NotificationSettingsReader {
 			const before = structuredClone(this.#global);
 			const runtimeBefore = structuredClone(this.#overrides);
 			const built = buildPatches(structuredClone(before));
-			const patches = stageAtomicSettingsPatches(Array.isArray(built) ? built : await built);
+			const patches = this.#appendRoleWriteGenerationPatches(
+				before,
+				stageAtomicSettingsPatches(Array.isArray(built) ? built : await built),
+			);
 			if (
 				patches.length > 0 &&
 				(this.#nextRevision !== admissionRevision ||
@@ -1800,12 +1992,14 @@ export class Settings implements NotificationSettingsReader {
 						!util.isDeepStrictEqual(runtimeBefore, this.#overrides))
 				)
 					throw changedWhilePreparing();
-				assertNonOverlappingAtomicYamlPatches(patches);
-				const durablePatches: AtomicYamlPatch[] = patches;
+				const durablePatches: AtomicYamlPatch[] = this.#appendRoleWriteGenerationPatches(current, patches);
+				reconcileLegacyRoleTails(current, durablePatches);
+				assertNonOverlappingAtomicYamlPatches(durablePatches);
 				revisions = this.#reserveDurableBatch(durablePatches);
 				return durablePatches;
 			},
 			{
+				internalPatchPaths: [MODEL_PROFILE_ROLE_WRITES_SETTING_PATH],
 				validateRoot: (root, currentPatches) =>
 					this.#rejectAtomicNotificationRepairForMalformedRoot(currentPatches, root),
 				restoreConflicts: () => this.#atomicRestoreConflicts(revisions),
@@ -1816,6 +2010,7 @@ export class Settings implements NotificationSettingsReader {
 		const failureRefresh = this.#reserveAtomicFailureRefresh(commit);
 		try {
 			const receipt = await commit;
+			this.#recordDurableWrite();
 			await failureRefresh;
 			const publication = this.#applyDurableBatch(revisions);
 			if (publication.supersededByOverlap) await this.#refreshAfterSupersededPublication();
@@ -2154,6 +2349,7 @@ export class Settings implements NotificationSettingsReader {
 
 	setGlobalModelRole(role: ModelRole | string, modelId: ModelSelectorValue | undefined): void {
 		this.#assertDurableConfigWritable();
+		this.#recordDurableRoleWriteGeneration([["modelRoles", role]]);
 		const revision = ++this.#nextRevision;
 		const patch: SettingsPatch = {
 			path: "modelRoles",
@@ -2174,19 +2370,29 @@ export class Settings implements NotificationSettingsReader {
 		modelId: ModelSelectorValue | undefined,
 	): Promise<CasReceipt> {
 		return this.commitAtomicBatchWithCurrent(current => {
+			const patches: SettingsAtomicPatch[] = [];
 			// Dots in role names are literal keys, not path separators. Unsafe or
 			// unrepresentable names retain whole-map ownership instead of being
 			// reinterpreted as a different role.
 			if (!role.includes(".") && isSafeAtomicYamlPath(["modelRoles", role])) {
 				const path: SettingsAtomicPath = `modelRoles.${role}`;
-				return modelId === undefined ? [{ path, op: "unset" }] : [{ path, op: "set", value: modelId }];
+				patches.push(modelId === undefined ? { path, op: "unset" } : { path, op: "set", value: modelId });
+			} else {
+				const roles = rawSettingsRecord(current.modelRoles) ?? {};
+				const next = { ...roles };
+				if (modelId === undefined) delete next[role];
+				else
+					Object.defineProperty(next, role, {
+						value: modelId,
+						writable: true,
+						enumerable: true,
+						configurable: true,
+					});
+				patches.push({ path: "modelRoles", op: "set", value: next });
 			}
-			const roles = rawSettingsRecord(current.modelRoles) ?? {};
-			const next = { ...roles };
-			if (modelId === undefined) delete next[role];
-			else
-				Object.defineProperty(next, role, { value: modelId, writable: true, enumerable: true, configurable: true });
-			return [{ path: "modelRoles", op: "set", value: next }];
+			const roleWritePatch = buildDurableModelProfileRoleWritePatch(current, [["modelRoles", role]]);
+			if (roleWritePatch) patches.push(roleWritePatch);
+			return patches;
 		});
 	}
 
@@ -2230,7 +2436,8 @@ export class Settings implements NotificationSettingsReader {
 		const updateRuntimeOverride =
 			!!runtimeOverrides && typeof runtimeOverrides === "object" && !Array.isArray(runtimeOverrides);
 
-		this.set("task.agentModelOverrides", { ...current, [agentName]: modelId });
+		this.#assertDurableConfigWritable();
+		this.#set("task.agentModelOverrides", { ...current, [agentName]: modelId }, true, [agentName]);
 
 		if (updateRuntimeOverride) {
 			this.override("task.agentModelOverrides", {
@@ -4384,8 +4591,32 @@ export class Settings implements NotificationSettingsReader {
 	 * commands (which trigger Settings via {@link ensureWorkflowSettingsMigrated})
 	 * migrate before any resolver reads config.yml.
 	 */
+	/**
+	 * A project `.gjc` directory that is owned by another account (for example
+	 * `/tmp/.gjc` on a multi-user host) or cannot be traversed is not this
+	 * process's project configuration. Treat it as absent instead of throwing
+	 * EACCES during startup; checks that run after this gate still fail closed
+	 * on unreadable files inside a directory this account owns.
+	 */
+	async #projectConfigDirIsUsable(projectDir: string): Promise<boolean> {
+		if (process.platform === "win32") return true;
+		const uid = process.getuid?.();
+		try {
+			const stat = await fs.promises.stat(projectDir);
+			if (uid !== undefined && stat.uid !== uid) return false;
+			if (stat.isDirectory()) {
+				await fs.promises.access(projectDir, fs.constants.R_OK | fs.constants.X_OK);
+			}
+			return true;
+		} catch (error) {
+			if (isEnoent(error) || isEacces(error) || hasFsCode(error, "EPERM")) return false;
+			return true;
+		}
+	}
+
 	async #migrateProjectWorkflowSettings(): Promise<void> {
 		const projectDir = path.resolve(this.#cwd, ".gjc");
+		if (!(await this.#projectConfigDirIsUsable(projectDir))) return;
 		const source = path.resolve(projectDir, "settings.json");
 		const target = path.resolve(projectDir, "config.yml");
 
@@ -6572,6 +6803,7 @@ export class Settings implements NotificationSettingsReader {
 			return;
 		}
 
+		this.#clearSaveRetry();
 		let release!: () => void;
 		const slot: PendingSaveSlot = {
 			captured: false,
@@ -6615,12 +6847,33 @@ export class Settings implements NotificationSettingsReader {
 						}
 						this.#fenceNotificationValidationForExternalDurableDelta(current, captured);
 						durableBeforeWrite = structuredClone(current);
-						for (const patch of captured) applySettingsPatch(current, patch);
+						const roleWritePatchEntry = captured.find(
+							patch => patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
+						);
+						const hasRoleWritePatch = roleWritePatchEntry !== undefined;
+						const pendingRoleWriteRoles = hasRoleWritePatch
+							? (roleWritePatchEntry.roleWriteRoles ?? this.#roleWriteRolesForPendingPatches(current, captured))
+							: [];
+						for (const patch of captured) {
+							if (patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH) continue;
+							applySettingsPatch(current, patch);
+						}
+						if (hasRoleWritePatch && pendingRoleWriteRoles.length > 0) {
+							const rebased = buildDurableModelProfileRoleWritePatch(current, pendingRoleWriteRoles);
+							if (rebased?.op === "set") {
+								setByPath(
+									current,
+									MODEL_PROFILE_ROLE_WRITES_SETTING_PATH.split("."),
+									structuredClone(rebased.value),
+								);
+							}
+						}
 						return { shouldWrite: captured.length > 0 };
 					},
 					shouldWrite: result => result.shouldWrite,
 					mutationPaths: () => captured.map(settingsPatchKey),
-					committed: current => {
+					committed: (current, result) => {
+						if (result.shouldWrite) this.#recordDurableWrite();
 						for (const patch of captured) {
 							const key = settingsPatchStorageKey(patch);
 							if (this.#modified.get(key)?.generation === patch.generation) this.#modified.delete(key);
@@ -6633,8 +6886,18 @@ export class Settings implements NotificationSettingsReader {
 			completion,
 		);
 		const save = completion.promise
-			.then(() => undefined)
+			.then(() => {
+				this.#saveRetryAttempt = 0;
+				this.#clearSaveRetry();
+			})
 			.catch(async error => {
+				if (this.#pendingSaveSlot === slot) {
+					if (this.#saveTimer) {
+						clearTimeout(this.#saveTimer);
+						this.#saveTimer = undefined;
+					}
+					this.#pendingSaveSlot = undefined;
+				}
 				logger.warn("Settings: background save failed", { error: String(error) });
 				for (const patch of captured) {
 					const key = settingsPatchStorageKey(patch);
@@ -6649,11 +6912,31 @@ export class Settings implements NotificationSettingsReader {
 				} catch (refreshError) {
 					logger.warn("Settings: refresh after background save failure failed", { error: String(refreshError) });
 				}
+				if (isTransientConfigReloadFailure(error)) this.#scheduleSaveRetry();
 				throw error;
 			});
 		this.#savePromise = save;
 		void save.catch(() => {});
 		this.#armSaveTimer(slot);
+	}
+
+	#clearSaveRetry(): void {
+		if (this.#saveRetryTimer) clearTimeout(this.#saveRetryTimer);
+		this.#saveRetryTimer = undefined;
+	}
+
+	#scheduleSaveRetry(): void {
+		const delay = SAVE_RETRY_DELAYS_MS[this.#saveRetryAttempt];
+		if (delay === undefined || !this.#persist || !this.#configPath) return;
+		this.#saveRetryAttempt++;
+		this.#clearSaveRetry();
+		this.#saveRetryTimer = setTimeout(() => {
+			this.#saveRetryTimer = undefined;
+			if (!this.#persist || !this.#configPath || this.#hasRecoveredConfigSyntax) return;
+			if (this.#modified.size === 0 || this.#pendingSaveSlot) return;
+			this.#queueSave();
+		}, delay);
+		this.#saveRetryTimer.unref?.();
 	}
 
 	#armSaveTimer(slot: PendingSaveSlot): void {
@@ -6828,7 +7111,11 @@ export class Settings implements NotificationSettingsReader {
 	}
 
 	#atomicRestoreConflicts(revisions: readonly DurableBatchRevision[]): string[] {
-		const latest = new Map(revisions.map(entry => [entry.patch.path, entry.revision]));
+		const latest = new Map(
+			revisions
+				.filter(entry => entry.patch.path !== MODEL_PROFILE_ROLE_WRITES_SETTING_PATH)
+				.map(entry => [entry.patch.path, entry.revision]),
+		);
 		return [...latest]
 			.filter(
 				([settingPath, revision]) =>
@@ -6840,7 +7127,7 @@ export class Settings implements NotificationSettingsReader {
 
 	#reserveAtomicFailureRefresh(commit: Promise<unknown>): Promise<void> {
 		if (!this.#persist || !this.#configPath) return Promise.resolve();
-		return enqueueAtomicYamlOperation(this.#configPath, async canonicalPath => {
+		const admission = enqueueAtomicYamlOperation(this.#configPath, async canonicalPath => {
 			try {
 				await commit;
 				return;
@@ -6853,6 +7140,11 @@ export class Settings implements NotificationSettingsReader {
 			} catch (refreshError) {
 				logger.warn("Settings: refresh after atomic batch failure failed", { error: String(refreshError) });
 			}
+		});
+		return admission.catch(error => {
+			// Refresh is diagnostic-only; an admission failure must not veto
+			// publication after a durable commit or replace the commit error.
+			logger.warn("Settings: refresh after atomic batch could not be scheduled", { error: String(error) });
 		});
 	}
 	async #refreshDurableSettingsUnderQueue(canonicalPath: string): Promise<void> {

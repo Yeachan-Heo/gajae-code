@@ -24,9 +24,13 @@ permissions:
 
 concurrency:
    # Real stable and nightly publication share one non-cancelling cross-channel
-   # lane so npm dist-tags and closed evidence cannot race each other.
-   group: ${{ (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.rehearsal == 'nightly-release')) && 'gajae-npm-release' || format('ci-{0}-{1}', github.ref, github.event_name == 'workflow_dispatch' && inputs.rehearsal || 'event') }}
-   cancel-in-progress: ${{ !(startsWith(github.ref, 'refs/tags/v') || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.rehearsal == 'nightly-release')) }}
+   # lane so npm dist-tags and closed evidence cannot race each other. Tag-build
+   # rehearsals stay in their own dispatch group: they never publish, and sharing
+   # the release lane would let a rehearsal displace a pending real release under
+   # GitHub's one-pending-run behavior. Push runs on main are also non-cancelling;
+   # only a pull_request run closes and cancels its own PR group.
+   group: ${{ (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.rehearsal == 'nightly-release')) && 'gajae-npm-release' || (github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-{0}-{1}', github.ref, github.event_name == 'workflow_dispatch' && inputs.rehearsal || 'event')) }}
+   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
    release_metadata:
@@ -42,7 +46,7 @@ jobs:
          - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
            with:
-              bun-version: "1.4.0"
+              bun-version-file: package.json
          - name: Resolve immutable release identity
            id: release
            shell: bash
@@ -132,7 +136,7 @@ jobs:
               node-version: "24"
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
            with:
-              bun-version: "1.4.0"
+              bun-version-file: package.json
          - name: Cache bun dependencies
            uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
            with:
@@ -166,7 +170,7 @@ jobs:
          - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
            with:
-              bun-version: "1.4.0"
+              bun-version-file: package.json
          - name: Compute full Main CI task matrix
            id: plan
            run: bun scripts/ci-dev-affected.ts --matrix-json
@@ -183,7 +187,7 @@ jobs:
               node-version: "24"
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
            with:
-              bun-version: "1.4.0"
+              bun-version-file: package.json
          - name: Cache bun dependencies
            uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
            with:
@@ -242,7 +246,7 @@ jobs:
               node-version: "24"
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
            with:
-              bun-version: "1.4.0"
+              bun-version-file: package.json
          - uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2  # nightly
            if: ${{ matrix.rust }}
            with:
@@ -309,7 +313,7 @@ jobs:
               node-version: "24"
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
            with:
-              bun-version: "1.4.0"
+              bun-version-file: package.json
          - name: Cache bun dependencies
            uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
            with:
@@ -447,7 +451,8 @@ jobs:
               node-version: "24"
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
            with:
-              bun-version: "1.4.0"
+              # Keep the Darwin arm64 binary on the runtime qualified by diagnostic-loader.js.
+              bun-version-file: ${{ matrix.target_id == 'darwin-arm64' && '.github/darwin-arm64/.bun-version' || 'package.json' }}
          - name: Cache bun dependencies
            uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
            with:
@@ -557,7 +562,7 @@ jobs:
               fetch-depth: 0
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
            with:
-              bun-version: "1.4.0"
+              bun-version-file: package.json
          - name: Cache bun dependencies
            uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
            with:
@@ -644,7 +649,7 @@ jobs:
               fetch-depth: 0
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
            with:
-              bun-version: "1.4.0"
+              bun-version-file: package.json
          - name: Cache bun dependencies
            uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
            with:
@@ -1073,7 +1078,7 @@ jobs:
               persist-credentials: false
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
            with:
-              bun-version: "1.4.0"
+              bun-version-file: package.json
          - name: Download pre-publication package evidence
            uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
            with:

@@ -14,9 +14,13 @@ import { findOperation } from "../src/sdk/protocol/operation-registry";
 import { SessionRouter, type SessionRouterClient } from "../src/sdk/router/session-router";
 import { getSecureLocalAuthority } from "../src/sdk/secure-local-authority";
 import {
+	EXECUTION_APPROVAL_PROOF_FIELD,
 	SECURE_LOCAL_PROOF_FIELD,
+	SecureLocalGrantReplayFence,
 	secureLocalFrameOperation,
+	signExecutionApprovalFrame,
 	signSecureLocalFrame,
+	verifyExecutionApprovalFrame,
 	verifySecureLocalFrame,
 } from "../src/sdk/secure-local-controls";
 
@@ -101,6 +105,24 @@ test("exact grants require independent authority and bind every security-relevan
 	expect(verifySecureLocalFrame(AUTHORITY, ENDPOINT_TOKEN, { ...signedQuery, query: "auth.status" })).toBe(false);
 	expect(verifySecureLocalFrame(AUTHORITY, ENDPOINT_TOKEN, { ...signedQuery, operation: "auth.status" })).toBe(false);
 	expect(() => signSecureLocalFrame(AUTHORITY, ENDPOINT_TOKEN, { ...query, operation: "auth.status" })).toThrow();
+});
+
+test("execution-approval grants consume their own proof field at the replay fence", () => {
+	const frame = {
+		type: "control_request",
+		id: "exec-approval",
+		operation: "workflow.gate_answer",
+		input: { id: "gate-1", response: "approve" },
+	};
+	const signed = {
+		...frame,
+		[EXECUTION_APPROVAL_PROOF_FIELD]: signExecutionApprovalFrame(AUTHORITY, ENDPOINT_TOKEN, frame),
+	};
+	expect(verifyExecutionApprovalFrame(AUTHORITY, ENDPOINT_TOKEN, signed)).toBe(true);
+	const fence = new SecureLocalGrantReplayFence();
+	expect(fence.consume(signed, SECURE_LOCAL_PROOF_FIELD)).toBe("rejected");
+	expect(fence.consume(signed, EXECUTION_APPROVAL_PROOF_FIELD)).toBe("accepted");
+	expect(fence.consume(signed, EXECUTION_APPROVAL_PROOF_FIELD)).toBe("rejected");
 });
 
 test("host rejects forged and replayed grants before observers and never logs authorization bodies", async () => {

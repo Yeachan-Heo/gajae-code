@@ -824,6 +824,96 @@ describe("shared append writer", () => {
 		expect(fs.statSync(path.join(home, ".gjc", "runtime", "append-locks")).isDirectory()).toBe(true);
 	});
 
+	it.skipIf(process.platform === "win32")("retains scrubbed lookalikes outside the append lock root", async () => {
+		const dir = fs.realpathSync(await makeTempDir("gjc-lock-lookalike-"));
+		const name = `gjc-${"a".repeat(64)}.append-lock`;
+		const lock = new FileSessionStorage().acquireExclusiveLockSync(path.join(dir, name));
+		expect(lock).toBeDefined();
+		lock!.releaseSync();
+		const retained = fs.readdirSync(dir).filter(entry => entry.startsWith(`${name}.reap-`));
+		expect(retained).toHaveLength(1);
+		expect(fs.statSync(path.join(dir, retained[0]!)).size).toBe(0);
+	});
+
+	it.skipIf(process.platform === "win32")("leaves no reap files after repeated buffered appends", async () => {
+		const home = fs.realpathSync(await makeTempDir("gjc-append-lock-reap-home-"));
+		const sessions = fs.realpathSync(await makeTempDir("gjc-append-lock-reap-session-"));
+		const transcript = path.join(sessions, "session.jsonl");
+		const lockRoot = path.join(home, ".gjc", "runtime", "append-locks");
+		const sentinel = `gjc-${"0".repeat(64)}.append-lock.reap-00000000-0000-4000-8000-000000000000`;
+		const sentinelPath = path.join(lockRoot, sentinel);
+		const storage = new FileSessionStorage();
+		const homedir = vi.spyOn(os, "homedir").mockReturnValue(home);
+		try {
+			storage.writeTextSync(transcript, "existing\n");
+			const writer = storage.openBufferedWriter(transcript, {
+				appendLock: lockPath => storage.acquireExclusiveLockSync(lockPath),
+			});
+			try {
+				fs.writeFileSync(sentinelPath, "unrelated\n", { mode: 0o600 });
+				for (const line of ["first\n", "second\n", "third\n"]) {
+					writer.writeLineSync(line);
+					writer.flushSync();
+					expect(fs.readdirSync(lockRoot)).toEqual([sentinel]);
+				}
+				writer.writeLineSync("on close\n");
+			} finally {
+				writer.closeSync();
+			}
+			expect(fs.readdirSync(lockRoot)).toEqual([sentinel]);
+			expect(fs.readFileSync(sentinelPath, "utf8")).toBe("unrelated\n");
+			expect(storage.readTextSync(transcript)).toBe("existing\nfirst\nsecond\nthird\non close\n");
+		} finally {
+			homedir.mockRestore();
+		}
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"cleans contended owner staging and preserves the live append lock",
+		async () => {
+			const home = fs.realpathSync(await makeTempDir("gjc-append-lock-contended-home-"));
+			const sessions = fs.realpathSync(await makeTempDir("gjc-append-lock-contended-session-"));
+			const transcript = path.join(sessions, "session.jsonl");
+			const lockRoot = path.join(home, ".gjc", "runtime", "append-locks");
+			const storage = new FileSessionStorage();
+			const homedir = vi.spyOn(os, "homedir").mockReturnValue(home);
+			let contended = false;
+			try {
+				const writer = storage.openBufferedWriter(transcript, {
+					appendLock: lockPath => {
+						if (contended) return storage.acquireExclusiveLockSync(lockPath);
+						const owner = storage.acquireExclusiveLockSync(lockPath)!;
+						try {
+							const inode = fs.lstatSync(lockPath, { bigint: true }).ino;
+							const ownerText = storage.readTextSync(lockPath);
+							const contender = storage.acquireExclusiveLockSync(lockPath);
+							expect(contender).toBeUndefined();
+							expect(fs.readdirSync(lockRoot)).toEqual([path.basename(lockPath)]);
+							expect(fs.lstatSync(lockPath, { bigint: true }).ino).toBe(inode);
+							expect(storage.readTextSync(lockPath)).toBe(ownerText);
+							contended = true;
+							return contender;
+						} finally {
+							// Release only after observing the failed acquisition, so the writer can retry immediately.
+							owner.releaseSync();
+						}
+					},
+				});
+				try {
+					writer.writeLineSync("after contention\n");
+					writer.flushSync();
+				} finally {
+					writer.closeSync();
+				}
+				expect(contended).toBe(true);
+				expect(fs.readdirSync(lockRoot)).toEqual([]);
+				expect(storage.readTextSync(transcript)).toBe("after contention\n");
+			} finally {
+				homedir.mockRestore();
+			}
+		},
+	);
+
 	it("secures a pre-existing .gjc parent of the lock namespace to owner-only", async () => {
 		if (process.platform === "win32") return;
 		const home = fs.realpathSync(await makeTempDir("gjc-append-lock-gjc-mode-"));

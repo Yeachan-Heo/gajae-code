@@ -4,7 +4,10 @@
  * Note: command execution is async to avoid blocking the TUI.
  */
 
+import { isHeaderCompatibleApiKey, isHeaderCompatibleStoredApiKey } from "@gajae-code/ai/utils/api-key-compat";
 import type { executeShell as executeShellFn } from "@gajae-code/natives";
+
+export { isHeaderCompatibleApiKey, isHeaderCompatibleStoredApiKey };
 
 let executeShellLoad: Promise<typeof executeShellFn> | undefined;
 
@@ -33,6 +36,29 @@ export async function resolveConfigValue(config: string, cacheScope?: string): P
 	}
 	const envValue = process.env[config];
 	return envValue || config;
+}
+
+/**
+ * Resolve a stored API key config value (`!command`, environment variable name, or literal)
+ * while enforcing provider-aware header compatibility. Command syntax is determined from the raw
+ * stored reference in `resolveConfigValue`; resolved values that begin with `!` are accepted as
+ * long as they are non-empty and header-compatible. Returns `undefined` when resolution fails,
+ * or when the effective value is empty or cannot be carried in an HTTP Authorization header by
+ * the provider's adapter (structured `{ token, ... }` wrappers are only unwrapped by Kiro and
+ * GitHub Copilot; every other provider must resolve to a full header-compatible value).
+ */
+export async function resolveApiKeyConfigValue(
+	config: string,
+	cacheScope?: string,
+	provider?: string,
+): Promise<string | undefined> {
+	const resolved = await resolveConfigValue(config, cacheScope);
+	if (resolved === undefined) return undefined;
+	const trimmed = resolved.trim();
+	if (!trimmed || !isHeaderCompatibleStoredApiKey(provider, resolved)) {
+		return undefined;
+	}
+	return resolved;
 }
 
 async function executeCommand(commandConfig: string, cacheScope?: string): Promise<string | undefined> {

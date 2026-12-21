@@ -1,16 +1,26 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
 import { type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
+import {
+	gjcChildInheritedEnv,
+	type ProjectEnvLaunchProvenance,
+	projectEnvLaunchProvenance,
+	withAbsoluteAgentDir,
+	withoutProjectEnv,
+} from "@gajae-code/utils/shell-config";
 import packageJson from "../../../package.json" with { type: "json" };
 import {
 	acquireFileLock,
+	FILE_LOCK_CLOUD_SYNC_HINT,
 	FILE_LOCK_ORPHAN_TRANSITION_ADOPTION_AGE_MS,
 	type FileLockOptions,
+	isFileLockAcquireFailureMessageForPath,
 	withFileLock,
 } from "../../config/file-lock";
 import { trustedCoordinatorEnv } from "../../gjc-runtime/sidecar-bootstrap-env";
@@ -23,6 +33,11 @@ import {
 	readBrokerRestartIntent,
 } from "./discovery";
 import { BROKER_HANDOFF_ABORT, BROKER_HANDOFF_ACKNOWLEDGEMENT, BROKER_HANDOFF_COMMIT } from "./hop";
+import {
+	BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG,
+	brokerLaunchEnvProvenanceFrame,
+	writeBrokerLaunchEnvProvenanceFrame,
+} from "./launch-environment-provenance";
 import { brokerLockHostIdentity } from "./lock-host-identity";
 import {
 	isProcessIncarnation,
@@ -116,14 +131,18 @@ function spawnBrokerDirect(
 		env: NodeJS.ProcessEnv;
 		cwd?: string;
 		detached: boolean;
+		provenance?: ProjectEnvLaunchProvenance;
 	},
 ): BrokerSpawnResult {
+	const frame = brokerLaunchEnvProvenanceFrame(options.provenance);
 	const child = spawn(brokerFile, Array.from(brokerArgs), {
 		detached: options.detached,
-		stdio: ["ignore", "ignore", options.stdioFd ?? "ignore"],
+		stdio: ["pipe", "ignore", options.stdioFd ?? "ignore"],
 		env: options.env,
 		...(options.cwd ? { cwd: options.cwd } : {}),
 	});
+	child.stdin?.on("error", () => {});
+	writeBrokerLaunchEnvProvenanceFrame(child.stdin, frame, { end: true });
 	return { process: child, realBrokerPid: child.pid };
 }
 
@@ -247,10 +266,16 @@ export async function awaitBrokerLauncherForTest(
  */
 export async function launchBrokerViaHop(
 	message: BrokerHopMessage,
-	options: { env: NodeJS.ProcessEnv; cwd?: string; timeoutMs?: number },
+	options: {
+		env: NodeJS.ProcessEnv;
+		cwd?: string;
+		timeoutMs?: number;
+		provenance?: ProjectEnvLaunchProvenance;
+	},
 ): Promise<BrokerLaunchResult> {
 	const timeoutMs = options.timeoutMs ?? DEFAULT_LAUNCHER_TIMEOUT_MS;
 	if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error("Windows broker hop startup deadline elapsed.");
+	const frame = brokerLaunchEnvProvenanceFrame(options.provenance);
 	const hopCmd = resolveHopInvocation(JSON.stringify(message));
 	const hop = spawn(hopCmd.file, hopCmd.args, {
 		detached: false,
@@ -259,6 +284,8 @@ export async function launchBrokerViaHop(
 		env: options.env,
 		...(options.cwd ? { cwd: options.cwd } : {}),
 	});
+	hop.stdin?.on("error", () => {});
+	writeBrokerLaunchEnvProvenanceFrame(hop.stdin, frame);
 	let stdout = "";
 	let stderr = "";
 	let acknowledgementSent = false;
@@ -280,7 +307,6 @@ export async function launchBrokerViaHop(
 	hop.stderr?.on("data", chunk => {
 		stderr = appendBoundedOutput(stderr, chunk);
 	});
-	hop.stdin?.on("error", () => {});
 	const wait = await awaitLauncherCloseBeforeDeadline(hop, timeoutMs, () => {
 		hop.stdout?.destroy();
 		endBrokerLauncherInput(hop);
@@ -374,11 +400,13 @@ export async function launchBrokerViaPosixTrampoline(
 		stderrFd?: number;
 		timeoutMs?: number;
 		retainChildUntilPublication?: boolean;
+		provenance?: ProjectEnvLaunchProvenance;
 	},
 ): Promise<BrokerLaunchResult> {
 	const timeoutMs = options.timeoutMs ?? DEFAULT_LAUNCHER_TIMEOUT_MS;
 	if (!Number.isFinite(timeoutMs) || timeoutMs <= 0)
 		throw new Error("POSIX broker trampoline startup deadline elapsed.");
+	const frame = brokerLaunchEnvProvenanceFrame(options.provenance);
 	const command = resolveSdkInternalSpawnCommand("broker-trampoline-internal");
 	const trampolineEnvironment = { ...options.env };
 	if (options.retainChildUntilPublication) trampolineEnvironment.GJC_BROKER_TRAMPOLINE_RETAIN_UNTIL_PUBLICATION = "1";
@@ -389,6 +417,8 @@ export async function launchBrokerViaPosixTrampoline(
 		env: trampolineEnvironment,
 		...(options.cwd ? { cwd: options.cwd } : {}),
 	});
+	child.stdin?.on("error", () => {});
+	writeBrokerLaunchEnvProvenanceFrame(child.stdin, frame);
 	if (options.retainChildUntilPublication) return await launchBrokerViaRetainedPosixTrampoline(child, timeoutMs);
 	let stdout = "";
 	let acknowledgementSent = false;
@@ -609,22 +639,58 @@ function resolveExpectedBrokerGeneration(): string {
 	return typeof v === "string" && v.length > 0 ? v : "unknown";
 }
 
+function withCloudSyncHint(marker: BrokerStartupFailureMarker | undefined, reason: string): string {
+	return marker?.cloudSyncHint === true && !reason.startsWith(FILE_LOCK_CLOUD_SYNC_HINT)
+		? `${FILE_LOCK_CLOUD_SYNC_HINT}${reason}`
+		: reason;
+}
+
 function brokerStartupFailureReason(marker: BrokerStartupFailureMarker | undefined): string {
 	if (!marker) return "Detached SDK broker exited before publishing discovery.";
-	if (marker.cleanupCommand && marker.reason.endsWith(": ")) return `${marker.reason}${marker.cleanupCommand}`;
-	return marker.reason;
+	const reason =
+		marker.cleanupCommand && marker.reason.endsWith(": ")
+			? `${marker.reason}${marker.cleanupCommand}`
+			: marker.reason;
+	return withCloudSyncHint(marker, reason);
+}
+
+function brokerStartupFailureIndicatesStartupFence(
+	marker: BrokerStartupFailureMarker | undefined,
+	startupLockPath: string,
+): boolean {
+	return (
+		(marker !== undefined && marker.lockTargetPath === startupLockPath) ||
+		(marker !== undefined && isFileLockAcquireFailureMessageForPath(marker.reason, startupLockPath)) ||
+		brokerStartupFailureCleanupTargetsLock(marker, `${startupLockPath}.lock`)
+	);
+}
+
+function brokerStartupFailureReasons(
+	trustedStartupExitRecord: BrokerStartupExitRecord | undefined,
+	trustedMarker: BrokerStartupFailureMarker | undefined,
+): { reason: string; detailedReason: string } {
+	const recordReason = brokerStartupExitReason(trustedStartupExitRecord);
+	if (trustedStartupExitRecord !== undefined && recordReason !== undefined) {
+		const keepCloudSyncHint =
+			trustedStartupExitRecord.reason === "startup-lock-unavailable" &&
+			(trustedMarker?.reason.startsWith(FILE_LOCK_CLOUD_SYNC_HINT) === true ||
+				trustedMarker?.cloudSyncHint === true);
+		const hint = keepCloudSyncHint ? FILE_LOCK_CLOUD_SYNC_HINT : "";
+		return {
+			reason: `${hint}${brokerStartupExitReasonForApi(trustedStartupExitRecord) ?? recordReason}`,
+			detailedReason: `${hint}${recordReason}`,
+		};
+	}
+	return {
+		reason: brokerStartupFailureReasonForApi(trustedMarker),
+		detailedReason: brokerStartupFailureReason(trustedMarker),
+	};
 }
 
 /** Returns a path-free version of the startup failure reason for API contexts. */
 function brokerStartupFailureReasonForApi(marker: BrokerStartupFailureMarker | undefined): string {
 	if (!marker) return "Detached SDK broker exited before publishing discovery.";
-	if (marker.cleanupCommand && marker.reason.endsWith(": ")) {
-		// Strip cleanup command which may contain sensitive paths
-		const baseReason = marker.reason;
-		// Return just the base reason without the cleanup command
-		return baseReason;
-	}
-	return marker.reason;
+	return withCloudSyncHint(marker, marker.reason);
 }
 
 function brokerSpawnFailureError(spawnError: Error): Error {
@@ -673,6 +739,9 @@ function brokerStartupExitStatus(
 
 export function isBrokerGenerationCompatible(discovery: BrokerDiscovery | null): boolean {
 	if (!discovery) return false;
+	if (discovery.filtersSessionEnv !== 1) return false;
+	if (discovery.filtersEmbeddedLaunchEnv !== 1) return false;
+	if (discovery.exitReceipts !== 1) return false;
 	return discovery.packageGeneration === resolveExpectedBrokerGeneration();
 }
 
@@ -975,6 +1044,10 @@ function brokerSpawnLogPath(agentDir: string): string {
 	return path.join(agentDir, "sdk", `broker-spawn.${randomUUID()}.log`);
 }
 
+function brokerStderrLogPath(agentDir: string, pid: number): string {
+	return path.join(agentDir, "sdk", `broker-${pid}.log`);
+}
+
 /** Opens an isolated, bounded-lifetime diagnostic sink for one broker spawn. */
 export async function openBrokerSpawnLog(agentDir: string): Promise<BrokerSpawnLog | undefined> {
 	try {
@@ -1023,6 +1096,14 @@ async function waitForBrokerExitBeforeReadingSpawnLog(
 async function removeBrokerSpawnLog(spawnLogPath: string): Promise<void> {
 	try {
 		await fs.unlink(spawnLogPath);
+	} catch {
+		// Diagnostics are best-effort and must not affect broker ownership.
+	}
+}
+
+async function retainBrokerSpawnLog(spawnLogPath: string, agentDir: string, pid: number): Promise<void> {
+	try {
+		await fs.rename(spawnLogPath, brokerStderrLogPath(agentDir, pid));
 	} catch {
 		// Diagnostics are best-effort and must not affect broker ownership.
 	}
@@ -1349,18 +1430,44 @@ function registerBrokerOwner(
 	owners.set(agentDir, owner);
 	return owner;
 }
+interface BrokerLaunchEnvironmentConfig {
+	environment: NodeJS.ProcessEnv;
+	provenance: ProjectEnvLaunchProvenance;
+}
+
 /** The environment a broker this process launches starts from, when the caller passes none. */
-let defaultBrokerLaunchEnvironment: NodeJS.ProcessEnv | undefined;
+let defaultBrokerLaunchEnvironment: BrokerLaunchEnvironmentConfig | undefined;
 
 /**
  * Sets the environment a broker this process launches starts from, for a process whose own
  * `process.env` is not the user's: an application that sanitizes its environment for itself. The
  * broker outlives that process and launches hosts for other sessions, which must see the user's
- * environment (provider keys, PATH) as a terminal-launched broker's hosts do. The usual broker
+ * environment (provider keys, PATH) as a terminal-launched broker's hosts do. Filter project
+ * dotenv values from the snapshot before the application can change directories. The usual broker
  * scrubbing (session identity, `BUN_OPTIONS`, `BUN_INSPECT_PRELOAD`) still applies.
  */
 export function setBrokerLaunchEnvironment(environment: NodeJS.ProcessEnv | undefined): void {
-	defaultBrokerLaunchEnvironment = environment === undefined ? undefined : { ...environment };
+	if (environment === undefined) {
+		defaultBrokerLaunchEnvironment = undefined;
+		return;
+	}
+	const provenance = projectEnvLaunchProvenance(environment, "startup");
+	defaultBrokerLaunchEnvironment = {
+		environment: withoutProjectEnv(
+			environment,
+			process.platform,
+			"startup",
+			environment,
+			provenance.kind === "filtered"
+				? {
+						dirs: provenance.dirs,
+						skippedAutoloadMode: provenance.skippedAutoloadMode ?? null,
+						declarations: provenance.declarations,
+					}
+				: undefined,
+		),
+		provenance,
+	};
 }
 
 /**
@@ -1372,9 +1479,33 @@ export async function brokerSupportsOwnerSessionClose(agentDir: string): Promise
 	return (await ensureBroker({ agentDir })).ownerSessionClose === 1;
 }
 
-function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+/**
+ * Where a broker runs. A compiled runtime names no directory of its own, and in the
+ * launcher's the broker would load that project's `.env` again. It would also stay there
+ * for as long as it lives.
+ */
+export function brokerWorkingDirectory(command: SdkInternalSpawnCommand, agentDir: string): string {
+	if (command.kind === "bun-source") return command.cwd;
+	const directory = path.join(agentDir, "sdk");
+	mkdirSync(directory, { recursive: true, mode: 0o700 });
+	return directory;
+}
+
+/**
+ * The application snapshot is already filtered. An explicit per-launch override is trusted.
+ * A relative agent directory in either starts from this process's directory.
+ */
+function brokerSpawnLaunch(
+	command: SdkInternalSpawnCommand,
+	override?: NodeJS.ProcessEnv,
+): BrokerLaunchEnvironmentConfig {
+	const named = override ?? defaultBrokerLaunchEnvironment?.environment;
+	const provenance: ProjectEnvLaunchProvenance =
+		override !== undefined
+			? { kind: "trusted" }
+			: (defaultBrokerLaunchEnvironment?.provenance ?? projectEnvLaunchProvenance(command.env, "live"));
 	const environment = sdkInternalEnvironment(
-		override ?? defaultBrokerLaunchEnvironment ?? command.env,
+		named ? withAbsoluteAgentDir(named) : gjcChildInheritedEnv(command.env),
 		command.kind === "bun-source",
 	);
 	// Master capability and owner-session markers are matched by the normalized
@@ -1394,7 +1525,11 @@ function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: Nod
 			delete environment[name];
 	}
 	scrubUntrustedBrokerTestSignalDirectory(environment);
-	return environment;
+	return { environment, provenance };
+}
+
+function brokerSpawnEnvironment(command: SdkInternalSpawnCommand, override?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	return brokerSpawnLaunch(command, override).environment;
 }
 
 function fixtureLeaseUnavailable(): Error {
@@ -1640,6 +1775,7 @@ async function ensureBrokerOnce(
 	// waits for the exact lock generation to release, then rechecks discovery.
 	// Fixture leases always spawn their own.
 	let spawnLog: BrokerSpawnLog | undefined;
+	let retainedBrokerPid: number | undefined;
 	const releaseSpawnLock = initiator === "fixture-lease" ? async () => {} : await acquireSpawnLock(settings.agentDir);
 	let spawnLockReleased = false;
 	try {
@@ -1661,7 +1797,10 @@ async function ensureBrokerOnce(
 				? await withBrokerStartupLock(
 						settings.agentDir,
 						fenceDeadline => reconcileBrokerGenerationForStartup(settings, fenceDeadline),
-						{ deadlineAt: deadline },
+						{
+							deadlineAt: deadline,
+							onContended: () => void emitBrokerStartupTestSignal("retirement-fence-contended"),
+						},
 					)
 				: observed;
 		if (discoveredUnderLock) return { kind: "external-discovery", discovery: discoveredUnderLock };
@@ -1674,8 +1813,10 @@ async function ensureBrokerOnce(
 		// Generate a nonce to bind refusal records to this specific spawn attempt,
 		// preventing false attribution from foreign brokers with colliding PIDs.
 		const spawnAttemptNonce = (await import("node:crypto")).randomUUID();
-		const brokerArgs = [...command.args, "--agent-dir", settings.agentDir];
-		const env = brokerSpawnEnvironment(command, settings.env);
+		const launch = brokerSpawnLaunch(command, settings.env);
+		const brokerArgs = [...command.args, "--agent-dir", settings.agentDir, BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG];
+		const env = launch.environment;
+		const cwd = brokerWorkingDirectory(command, settings.agentDir);
 		env[BROKER_SPAWN_ATTEMPT_NONCE_ENV] = spawnAttemptNonce;
 		let spawnResult: BrokerSpawnResult;
 		let spawnError: Error | undefined;
@@ -1684,12 +1825,13 @@ async function ensureBrokerOnce(
 			const launched = await launchBrokerViaHop(
 				{
 					command: { file: command.file, args: brokerArgs },
-					...(command.kind === "bun-source" ? { cwd: command.cwd } : {}),
+					cwd,
 					...(spawnLog ? { stderrLogPath: spawnLog.path } : {}),
 				},
 				{
 					env,
-					cwd: command.kind === "bun-source" ? command.cwd : undefined,
+					cwd,
+					provenance: launch.provenance,
 					timeoutMs: Math.max(0, deadline - ensureBrokerTiming.now()),
 				},
 			);
@@ -1702,7 +1844,8 @@ async function ensureBrokerOnce(
 		} else if (launchMode === "posix-trampoline" || launchMode === "darwin-trampoline") {
 			const launched = await launchBrokerViaPosixTrampoline(settings.agentDir, {
 				env,
-				...(command.kind === "bun-source" ? { cwd: command.cwd } : {}),
+				cwd,
+				provenance: launch.provenance,
 				...(spawnLog ? { stderrFd: spawnLog.handle.fd } : {}),
 				timeoutMs: Math.max(0, deadline - ensureBrokerTiming.now()),
 				retainChildUntilPublication: launchMode === "darwin-trampoline",
@@ -1718,8 +1861,9 @@ async function ensureBrokerOnce(
 			spawnResult = spawnBrokerDirect(command.file, brokerArgs, {
 				stdioFd: spawnLog?.handle.fd,
 				env,
-				cwd: command.kind === "bun-source" ? command.cwd : undefined,
+				cwd,
 				detached: process.platform !== "win32",
+				provenance: launch.provenance,
 			});
 			spawnResult.process.once("error", error => {
 				spawnError = error;
@@ -1773,6 +1917,7 @@ async function ensureBrokerOnce(
 					}
 				}
 				if (await owner.markReady(discovered)) {
+					retainedBrokerPid = discovered.pid;
 					return initiator === "fixture-lease"
 						? { kind: "local-started-fixture", discovery: discovered, owner, child }
 						: { kind: "local-started-discovery", discovery: discovered };
@@ -1876,11 +2021,10 @@ async function ensureBrokerOnce(
 			startupExitRecord.writtenAt >= childSpawnedAt
 				? startupExitRecord
 				: undefined;
+		const startupFailureReasons = brokerStartupFailureReasons(trustedStartupExitRecord, trustedMarker);
 		const startupLockPath = path.join(settings.agentDir, "sdk", STARTUP_LOCK_TARGET_NAME);
 		let startupFenceContention =
-			exitedBeforeDiscovery &&
-			(trustedMarker?.reason.startsWith(`Failed to acquire lock for ${startupLockPath} after `) === true ||
-				brokerStartupFailureCleanupTargetsLock(trustedMarker, `${startupLockPath}.lock`));
+			exitedBeforeDiscovery && brokerStartupFailureIndicatesStartupFence(trustedMarker, startupLockPath);
 		if (!startupFenceContention && exitedBeforeDiscovery) {
 			try {
 				startupFenceContention = (await fs.stat(`${startupLockPath}.lock`)).isDirectory();
@@ -1949,11 +2093,8 @@ async function ensureBrokerOnce(
 			: exitedBeforeDiscovery
 				? new BrokerStartupError({
 						...brokerStartupExitStatus(child.exitCode, child.signalCode, trustedStartupExitRecord, trustedMarker),
-						reason:
-							brokerStartupExitReasonForApi(trustedStartupExitRecord) ??
-							brokerStartupFailureReasonForApi(trustedMarker),
-						detailedReason:
-							brokerStartupExitReason(trustedStartupExitRecord) ?? brokerStartupFailureReason(trustedMarker),
+						reason: startupFailureReasons.reason,
+						detailedReason: startupFailureReasons.detailedReason,
 						stderrExcerpt: spawnLogTail.length > 0 ? spawnLogTail : undefined,
 						detailedStderr: isLockRefusal && spawnLogTail.length > 0 ? spawnLogTail : undefined,
 						lockRefused: isLockRefusal,
@@ -1980,7 +2121,11 @@ async function ensureBrokerOnce(
 		}
 		throw failure;
 	} finally {
-		if (spawnLog) await removeBrokerSpawnLog(spawnLog.path);
+		if (spawnLog) {
+			if (retainedBrokerPid !== undefined)
+				await retainBrokerSpawnLog(spawnLog.path, settings.agentDir, retainedBrokerPid);
+			else await removeBrokerSpawnLog(spawnLog.path);
+		}
 		if (!spawnLockReleased) await releaseSpawnLock();
 	}
 }
@@ -2170,6 +2315,20 @@ export function registerBrokerOwnerForTest(
 /** Test hook: exercises the same trusted-marker reason reconstruction used by ensureBroker. */
 export function brokerStartupFailureReasonForTest(marker: BrokerStartupFailureMarker | undefined): string {
 	return brokerStartupFailureReason(marker);
+}
+/** Test hook: classifies whether a trusted marker indicates startup-fence contention. */
+export function brokerStartupFailureIndicatesStartupFenceForTest(
+	marker: BrokerStartupFailureMarker | undefined,
+	startupLockPath: string,
+): boolean {
+	return brokerStartupFailureIndicatesStartupFence(marker, startupLockPath);
+}
+/** Test hook: resolves API and detailed reasons from trusted startup evidence. */
+export function brokerStartupFailureReasonsForTest(
+	startupExitRecord: BrokerStartupExitRecord | undefined,
+	marker: BrokerStartupFailureMarker | undefined,
+): { reason: string; detailedReason: string } {
+	return brokerStartupFailureReasons(startupExitRecord, marker);
 }
 /** Test hook: verifies typed hop errors survive ensureBroker's spawn-failure mapping. */
 export function brokerSpawnFailureErrorForTest(spawnError: Error): Error {
