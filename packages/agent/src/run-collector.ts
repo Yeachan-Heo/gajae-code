@@ -62,6 +62,52 @@ export interface ToolCounters {
 }
 
 /**
+ * Prompt-cache efficiency and step-1 warm-start rollup. When aggregating
+ * multiple runs with {@link aggregateAgentRunSummaries}, `firstStepInputTokens`,
+ * `firstStepCachedInputTokens`, `warmStartRuns`, and `runs` sum across
+ * constituent runs while `hitRate` is recomputed from summed prompt tokens.
+ *
+ * Aggregation may include legacy summaries that predate this field (no
+ * `cache` value), or rollups of them. A rollup does not record how many runs
+ * it folded, so such inputs cannot be counted: they contribute nothing to
+ * `runs`, `warmStartRuns`, or the first-step totals, and set `partial` instead.
+ * `hitRate` is token-based and still covers every input.
+ *
+ * First-step selection is by step number, not completion order, because
+ * exported instrumentation helpers allow concurrent calls to share one
+ * collector. Chats recorded without a step number contribute to `runs` but
+ * never to the first-step totals or `warmStart`.
+ */
+export interface AgentRunCacheSummary {
+	/** Aggregate cache hit ratio: cachedInputTokens / inputTokens (since inputTokens includes cache read + write), or 0 when 0 input. */
+	readonly hitRate: number;
+	/**
+	 * Total input tokens (including cache read and cache write) of the lowest
+	 * non-negative chat `stepNumber` — the run's logical first step, whichever
+	 * call completed first. 0 when the run recorded no numbered chat step.
+	 */
+	readonly firstStepInputTokens: number;
+	/** Cached input tokens read on that lowest-numbered chat step (> 0 indicates warm start). */
+	readonly firstStepCachedInputTokens: number;
+	/** True when firstStepCachedInputTokens > 0 (or warmStartRuns > 0 in aggregates). */
+	readonly warmStart: boolean;
+	/** Number of constituent runs with warmStart === true. */
+	readonly warmStartRuns: number;
+	/**
+	 * Number of constituent runs that carry cache detail and recorded at least
+	 * one chat step. The denominator for `warmStartRuns`; the count is the same
+	 * however the summaries were grouped before aggregation.
+	 */
+	readonly runs: number;
+	/**
+	 * True when aggregation also folded in chat-bearing input without cache
+	 * detail, so `runs`, `warmStartRuns`, and the first-step totals describe
+	 * only a subset of the aggregated runs. Always false for a single run.
+	 */
+	readonly partial: boolean;
+}
+
+/**
  * Run-level rollup returned in the `agent_end` event and passed to
  * {@link AgentTelemetryConfig.onRunEnd}. Pure aggregation — no references to
  * spans, no callbacks, no live state. Safe to persist / diff / assert.
@@ -103,6 +149,11 @@ export interface AgentRunSummary {
 		readonly byType: Readonly<Record<string, number>>;
 	};
 	readonly stepCount: number;
+	/**
+	 * Optional prompt-cache efficiency and step-1 warm-start metrics. Absent on
+	 * legacy summaries and on aggregates whose inputs carry no cache detail.
+	 */
+	readonly cache?: AgentRunCacheSummary;
 }
 
 /**
@@ -255,6 +306,22 @@ export class AgentRunCollector {
 	#noteChatModel(model: string, provider: string | undefined): void {
 		this.#modelsUsed.add(model);
 		if (provider) this.#providersUsed.add(provider);
+	}
+
+	/**
+	 * Chat record for the run's logical first step: the lowest non-negative
+	 * `stepNumber`. Records are appended on completion, so `#chats[0]` is the
+	 * first step only when steps run serially; concurrent callers sharing one
+	 * collector can finish step 1 before step 0. Records with no step number
+	 * (`-1`) carry no ordering information and are never selected.
+	 */
+	#firstStepChat(): ChatRecord | undefined {
+		let first: ChatRecord | undefined;
+		for (const chat of this.#chats) {
+			if (chat.stepNumber < 0) continue;
+			if (!first || chat.stepNumber < first.stepNumber) first = chat;
+		}
+		return first;
 	}
 
 	#takeSpanlessChatStart(stepNumber: number | undefined): ChatStart | undefined {
@@ -476,6 +543,21 @@ export class AgentRunCollector {
 		let errorTotal = 0;
 		for (const v of Object.values(errorsByType)) errorTotal += v;
 
+		const firstChat = this.#firstStepChat();
+		// `chat.inputTokens` already includes `cachedInputTokens` and `cacheWriteTokens`.
+		const firstStepInputTokens = firstChat ? firstChat.inputTokens : 0;
+		const firstStepCachedInputTokens = firstChat ? firstChat.cachedInputTokens : 0;
+		const warmStart = firstStepCachedInputTokens > 0;
+		const cache: AgentRunCacheSummary = {
+			hitRate: inputTokens > 0 ? cachedInputTokens / inputTokens : 0,
+			firstStepInputTokens,
+			firstStepCachedInputTokens,
+			warmStart,
+			warmStartRuns: warmStart ? 1 : 0,
+			runs: this.#chats.length > 0 ? 1 : 0,
+			partial: false,
+		};
+
 		return {
 			chats: {
 				total: this.#chats.length,
@@ -510,6 +592,7 @@ export class AgentRunCollector {
 				byType: sortedRecord(errorsByType),
 			},
 			stepCount,
+			cache,
 		};
 	}
 
@@ -571,6 +654,12 @@ export function aggregateAgentRunSummaries(summaries: readonly AgentRunSummary[]
 	const errorsByType: Record<string, number> = {};
 	let errorsTotal = 0;
 	let stepCount = 0;
+	let hasAnyCache = false;
+	let firstStepInputTokens = 0;
+	let firstStepCachedInputTokens = 0;
+	let warmStartRuns = 0;
+	let cacheRuns = 0;
+	let cachePartial = false;
 
 	for (const s of summaries) {
 		chatTotal += s.chats.total;
@@ -618,7 +707,30 @@ export function aggregateAgentRunSummaries(summaries: readonly AgentRunSummary[]
 		}
 		errorsTotal += s.errors.total;
 		stepCount += s.stepCount;
+		if (s.cache) {
+			hasAnyCache = true;
+			firstStepInputTokens += s.cache.firstStepInputTokens;
+			firstStepCachedInputTokens += s.cache.firstStepCachedInputTokens;
+			warmStartRuns += s.cache.warmStartRuns;
+			cacheRuns += s.cache.runs;
+			cachePartial ||= s.cache.partial;
+		} else if (s.chats.total > 0) {
+			// One legacy run or a rollup of several: the run count is not recoverable.
+			cachePartial = true;
+		}
 	}
+
+	const cache: AgentRunCacheSummary | undefined = hasAnyCache
+		? {
+				hitRate: inputTokens > 0 ? cachedInputTokens / inputTokens : 0,
+				firstStepInputTokens,
+				firstStepCachedInputTokens,
+				warmStart: warmStartRuns > 0,
+				warmStartRuns,
+				runs: cacheRuns,
+				partial: cachePartial,
+			}
+		: undefined;
 
 	return {
 		chats: { total: chatTotal, byStopReason: sortedRecord(byStopReason), totalLatencyMs: chatLatency },
@@ -637,6 +749,7 @@ export function aggregateAgentRunSummaries(summaries: readonly AgentRunSummary[]
 		cost: { estimatedUsd, unavailableReasons: [...unavailableReasons].sort() },
 		errors: { total: errorsTotal, byType: sortedRecord(errorsByType) },
 		stepCount,
+		...(cache ? { cache } : {}),
 	};
 }
 
@@ -688,6 +801,15 @@ const EMPTY_SUMMARY: AgentRunSummary = Object.freeze({
 	cost: Object.freeze({ estimatedUsd: 0, unavailableReasons: Object.freeze([]) as readonly string[] }),
 	errors: Object.freeze({ total: 0, byType: Object.freeze({}) }),
 	stepCount: 0,
+	cache: Object.freeze({
+		hitRate: 0,
+		firstStepInputTokens: 0,
+		firstStepCachedInputTokens: 0,
+		warmStart: false,
+		warmStartRuns: 0,
+		runs: 0,
+		partial: false,
+	}),
 }) as AgentRunSummary;
 
 const EMPTY_COVERAGE: AgentRunCoverage = Object.freeze({
