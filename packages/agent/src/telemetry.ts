@@ -2092,6 +2092,10 @@ export const enum PiGenAIAggregateAttr {
 	UsageCacheCreationInputTokensTotal = "pi.gen_ai.agent.usage.cache_creation.input_tokens.total",
 	UsageReasoningOutputTokensTotal = "pi.gen_ai.agent.usage.reasoning.output_tokens.total",
 	UsageTotalTokensTotal = "pi.gen_ai.agent.usage.total_tokens.total",
+	UsageCacheHitRate = "pi.gen_ai.usage.cache_hit_rate",
+	UsageFirstStepInputTokens = "pi.gen_ai.usage.first_step_input_tokens",
+	UsageFirstStepCachedInputTokens = "pi.gen_ai.usage.first_step_cached_input_tokens",
+	UsageWarmStart = "pi.gen_ai.usage.warm_start",
 	CostEstimatedUsdTotal = "pi.gen_ai.agent.cost.estimated_usd.total",
 	ErrorsCount = "pi.gen_ai.agent.errors.count",
 }
@@ -2126,6 +2130,12 @@ function applyAggregateAttributes(span: Span, summary: AgentRunSummary, coverage
 	span.setAttribute(PiGenAIAggregateAttr.UsageCacheCreationInputTokensTotal, summary.usage.cacheWriteTokens);
 	span.setAttribute(PiGenAIAggregateAttr.UsageReasoningOutputTokensTotal, summary.usage.reasoningOutputTokens);
 	span.setAttribute(PiGenAIAggregateAttr.UsageTotalTokensTotal, summary.usage.totalTokens);
+	if (summary.cache) {
+		span.setAttribute(PiGenAIAggregateAttr.UsageCacheHitRate, summary.cache.hitRate);
+		span.setAttribute(PiGenAIAggregateAttr.UsageFirstStepInputTokens, summary.cache.firstStepInputTokens);
+		span.setAttribute(PiGenAIAggregateAttr.UsageFirstStepCachedInputTokens, summary.cache.firstStepCachedInputTokens);
+		span.setAttribute(PiGenAIAggregateAttr.UsageWarmStart, summary.cache.warmStart);
+	}
 	if (summary.cost.estimatedUsd > 0) {
 		span.setAttribute(PiGenAIAggregateAttr.CostEstimatedUsdTotal, summary.cost.estimatedUsd);
 	}

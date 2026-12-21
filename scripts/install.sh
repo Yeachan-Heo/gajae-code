@@ -793,6 +793,7 @@ fail_source_install() {
 install_dev() {
     echo "Building and installing GJC from the current checkout..."
     cd "$DEV_REPO_ROOT" || die "--dev could not enter the GJC checkout at ${DEV_REPO_ROOT}."
+    bun install || die "--dev dependency install failed."
     bun run build || die "--dev build failed."
     run_pre_replace_recovery
     if ! bun run install:dev:bin; then

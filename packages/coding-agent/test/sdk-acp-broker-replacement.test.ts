@@ -56,6 +56,7 @@ test("AcpAgent detects broker endpoint changes (both url AND token) and reconnec
 			},
 			message(socket, raw) {
 				const frame = JSON.parse(String(raw)) as Record<string, unknown>;
+				if (frame.type === "hello") return;
 				requestLog.push({ server: 1, frame });
 				// Always respond with empty session list
 				socket.send(JSON.stringify({ type: "broker_response", id: frame.id, ok: true, result: { sessions: [] } }));
@@ -72,6 +73,7 @@ test("AcpAgent detects broker endpoint changes (both url AND token) and reconnec
 		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
+		exitReceipts: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",
@@ -115,6 +117,7 @@ test("AcpAgent detects broker endpoint changes (both url AND token) and reconnec
 				},
 				message(socket, raw) {
 					const frame = JSON.parse(String(raw)) as Record<string, unknown>;
+					if (frame.type === "hello") return;
 					requestLog.push({ server: 2, frame });
 					// Always respond with empty session list
 					socket.send(
@@ -136,6 +139,7 @@ test("AcpAgent detects broker endpoint changes (both url AND token) and reconnec
 			sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 			filtersSessionEnv: 1,
 			filtersEmbeddedLaunchEnv: 1,
+			exitReceipts: 1,
 			ownerId: "test-owner",
 			pid: process.pid,
 			host: "127.0.0.1",
@@ -209,6 +213,7 @@ test("AcpAgent detects broker token changes even on the same port", async () => 
 				},
 				message(socket, raw) {
 					const frame = JSON.parse(String(raw)) as Record<string, unknown>;
+					if (frame.type === "hello") return;
 					requestLog.push({ server: serverNum, frame });
 					socket.send(
 						JSON.stringify({ type: "broker_response", id: frame.id, ok: true, result: { sessions: [] } }),
@@ -232,6 +237,7 @@ test("AcpAgent detects broker token changes even on the same port", async () => 
 		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
+		exitReceipts: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",
@@ -268,6 +274,7 @@ test("AcpAgent detects broker token changes even on the same port", async () => 
 			sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 			filtersSessionEnv: 1,
 			filtersEmbeddedLaunchEnv: 1,
+			exitReceipts: 1,
 			ownerId: "test-owner",
 			pid: process.pid,
 			host: "127.0.0.1",
@@ -332,6 +339,7 @@ test("AcpAgent never reacquires a broker connection when disposal overlaps a req
 		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
+		exitReceipts: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",
@@ -377,6 +385,7 @@ function startBroker(token: string, onFrame: () => void): TestServer {
 			},
 			message(socket, raw) {
 				const frame = JSON.parse(String(raw)) as Record<string, unknown>;
+				if (frame.type === "hello") return;
 				onFrame();
 				socket.send(JSON.stringify({ type: "broker_response", id: frame.id, ok: true, result: { sessions: [] } }));
 			},
@@ -399,6 +408,7 @@ async function publishBroker(
 		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
+		exitReceipts: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",

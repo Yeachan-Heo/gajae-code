@@ -210,7 +210,7 @@ if [ "$1" = "pm" ] && [ "$2" = "bin" ] && [ "$3" = "-g" ]; then exit 1; fi
 printf '%s\\n' "$*" >> "\${GJC_DEV_COMMAND_LOG:?}"
 printf '%s\\n' "$(pwd)" >> "\${GJC_DEV_CWD_LOG:?}"
 case "$*" in
-  "run build"|"run install:dev:bin") exit 0 ;;
+  "install"|"run build"|"run install:dev:bin") exit 0 ;;
   *) echo "unexpected bun command: $*" >&2; exit 98 ;;
 esac
 `;
@@ -416,8 +416,12 @@ describe("install.sh binary-first contract", () => {
 		);
 
 		expect(result.exitCode).toBe(0);
-		expect(fs.readFileSync(commandLog, "utf8").trim().split("\n")).toEqual(["run build", "run install:dev:bin"]);
-		expect(fs.readFileSync(cwdLog, "utf8").trim().split("\n")).toEqual([repoRoot, repoRoot]);
+		expect(fs.readFileSync(commandLog, "utf8").trim().split("\n")).toEqual([
+			"install",
+			"run build",
+			"run install:dev:bin",
+		]);
+		expect(fs.readFileSync(cwdLog, "utf8").trim().split("\n")).toEqual([repoRoot, repoRoot, repoRoot]);
 	});
 
 	test("--dev rejects a non-checkout script without invoking Bun", async () => {

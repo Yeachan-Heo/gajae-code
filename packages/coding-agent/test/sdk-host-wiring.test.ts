@@ -11439,7 +11439,7 @@ test("SDK host discovers, answers, and advances a durable workflow gate", async 
 	] as const) {
 		const priorGateId = gateId;
 		void emitter
-			.emitGate({ stage: "ralplan", kind: "approval", schema: { type: "string", enum: ["approve"] } })
+			.emitGate({ stage: "deep-interview", kind: "question", schema: { type: "string", enum: ["approve"] } })
 			.catch(() => {});
 		await waitFor(() => gateId !== priorGateId, `uncertain ${operation} gate`);
 		expect(
@@ -12932,12 +12932,12 @@ test("AC2/AC8: SDK host completes successful session mutations over its live Web
 	expect(await questionAdvance).toBe("continue");
 
 	const approvalAdvance = emitter.emitGate({
-		stage: "ralplan",
-		kind: "approval",
+		stage: "deep-interview",
+		kind: "question",
 		schema: { type: "string", enum: ["approve"] },
 	});
-	await waitFor(() => emittedGates.some(gate => gate.kind === "approval"), "pending approval gate");
-	const approvalGateId = emittedGates.find(gate => gate.kind === "approval")!.gate_id;
+	await waitFor(() => emittedGates.length >= 2, "pending plan-approve gate");
+	const approvalGateId = emittedGates.at(-1)!.gate_id;
 	expect(
 		await request("plan-approve", {
 			type: "control_request",

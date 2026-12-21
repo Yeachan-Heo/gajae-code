@@ -437,6 +437,13 @@ export interface BrokerDiscovery {
 	 * values to later session hosts.
 	 */
 	filtersEmbeddedLaunchEnv?: 1;
+	/**
+	 * The broker serves the durable session exit-receipt operations. Absent on a
+	 * broker built before them: `ensureBroker` replaces it, also when its package
+	 * version is the same, so receipt commands are not routed to a transport that
+	 * rejects them as `unknown_operation`.
+	 */
+	exitReceipts?: 1;
 	host: "127.0.0.1";
 	port: number;
 	url: string;

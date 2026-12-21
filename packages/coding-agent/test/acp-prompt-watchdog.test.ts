@@ -485,6 +485,7 @@ async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
 		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
+		exitReceipts: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",

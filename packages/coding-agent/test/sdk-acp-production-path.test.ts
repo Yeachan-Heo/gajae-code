@@ -100,6 +100,7 @@ async function createSessionListBroker(
 		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
+		exitReceipts: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",
@@ -312,6 +313,7 @@ async function createEphemeralRouterFixture(
 		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
+		exitReceipts: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		incarnation: processIncarnation,
@@ -802,6 +804,7 @@ test("production ACP routes zero-session SDK globals through the broker adapter"
 		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
+		exitReceipts: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",
@@ -855,7 +858,10 @@ test("production ACP drains session.list continuation pages before returning ses
 	try {
 		const listed = await agent.listSessions({});
 		expect(listed.sessions.map(session => session.sessionId)).toEqual(["page-one", "page-two"]);
-		expect(fixture.requests.map(request => request.input)).toEqual([{}, { cursor: "page-2" }]);
+		expect(fixture.requests).toEqual([
+			expect.objectContaining({ type: "broker_request", operation: "session.list", input: {} }),
+			expect.objectContaining({ type: "broker_request", operation: "session.list", input: { cursor: "page-2" } }),
+		]);
 	} finally {
 		abort.abort();
 	}
@@ -881,7 +887,10 @@ test("production ACP rejects an ok:false session.list continuation instead of re
 			code: "continuation_failed",
 			message: "page two failed",
 		});
-		expect(fixture.requests.map(request => request.input)).toEqual([{}, { cursor: "page-2" }]);
+		expect(fixture.requests).toEqual([
+			expect.objectContaining({ type: "broker_request", operation: "session.list", input: {} }),
+			expect.objectContaining({ type: "broker_request", operation: "session.list", input: { cursor: "page-2" } }),
+		]);
 	} finally {
 		abort.abort();
 	}
@@ -901,7 +910,10 @@ test("production ACP rejects repeated session.list cursors without returning par
 			code: "protocol_error",
 			message: "session.list returned a repeated continuation cursor.",
 		});
-		expect(fixture.requests.map(request => request.input)).toEqual([{}, { cursor: "repeat" }]);
+		expect(fixture.requests).toEqual([
+			expect.objectContaining({ type: "broker_request", operation: "session.list", input: {} }),
+			expect.objectContaining({ type: "broker_request", operation: "session.list", input: { cursor: "repeat" } }),
+		]);
 	} finally {
 		abort.abort();
 	}
@@ -922,7 +934,10 @@ test("production ACP rejects malformed session.list continuation pages without p
 			code: "protocol_error",
 			message: "session.list returned a malformed page.",
 		});
-		expect(fixture.requests.map(request => request.input)).toEqual([{}, { cursor: "page-2" }]);
+		expect(fixture.requests).toEqual([
+			expect.objectContaining({ type: "broker_request", operation: "session.list", input: {} }),
+			expect.objectContaining({ type: "broker_request", operation: "session.list", input: { cursor: "page-2" } }),
+		]);
 	} finally {
 		abort.abort();
 	}
@@ -1376,6 +1391,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
+		exitReceipts: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		incarnation: processIncarnation,
