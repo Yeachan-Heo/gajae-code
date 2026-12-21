@@ -5,6 +5,7 @@
  * - `gjc -p "prompt"` - text output
  * - `gjc --mode json "prompt"` - JSON event stream
  */
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	closeSync,
@@ -36,6 +37,7 @@ import {
 	collectRecoverablePatch,
 	combineRecoverablePatches,
 	disposeRecoverablePatchBaseline,
+	RECOVERABLE_PATCH_ATTRIBUTION,
 	type RecoverablePatchBaseline,
 	type RecoverablePatchScope,
 	recoveryTempBase,
@@ -209,13 +211,66 @@ function captureRecoveryDestination(): RecoveryDestination | undefined {
  * Write the default artifact into a private per-user directory: `mkdtemp` creates it
  * atomically with mode 0700 under an unpredictable name, so no other local user can
  * read the patch and nobody can pre-create a symlink at the target. The file itself is
- * created exclusively with mode 0600.
+ * created exclusively with mode 0600. On Windows, where POSIX modes do not control
+ * access, the directory gets a verified current-user-only DACL and the artifact
+ * inherits it; failure to establish or verify that DACL fails closed.
  */
+function verifyWindowsAcl(target: string, requireProtected: boolean): void {
+	const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
+	const system32 = path.join(systemRoot, "System32");
+	const powershell = path.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe");
+	const script = requireProtected
+		? "$acl = Get-Acl -LiteralPath $env:GJC_RECOVERY_ACL_PATH; if (-not $acl.AreAccessRulesProtected) { exit 2 }; $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; $rules = @($acl.Access); if ($rules.Count -eq 0) { exit 3 }; foreach ($rule in $rules) { if ($rule.IdentityReference.Value -ne $user) { exit 4 } }; exit 0"
+		: "$acl = Get-Acl -LiteralPath $env:GJC_RECOVERY_ACL_PATH; $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; $rules = @($acl.Access); if ($rules.Count -eq 0) { exit 3 }; foreach ($rule in $rules) { if ($rule.IdentityReference.Value -ne $user) { exit 4 } }; exit 0";
+	execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", script], {
+		windowsHide: true,
+		stdio: "ignore",
+		env: {
+			SystemRoot: systemRoot,
+			GJC_RECOVERY_ACL_PATH: target,
+		},
+	});
+}
+
+function restrictWindowsArtifactDirectory(dir: string): void {
+	if (process.platform !== "win32") return;
+	try {
+		const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
+		const system32 = path.join(systemRoot, "System32");
+		const user = execFileSync(path.join(system32, "whoami.exe"), [], {
+			windowsHide: true,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+		}).trim();
+		if (user.length === 0) throw new Error("current Windows user is unavailable");
+		execFileSync(path.join(system32, "icacls.exe"), [dir, "/inheritance:r", "/grant:r", `${user}:(OI)(CI)F`], {
+			windowsHide: true,
+			stdio: "ignore",
+		});
+		verifyWindowsAcl(dir, true);
+	} catch (error) {
+		throw new Error(
+			`could not establish a private Windows ACL for the recovery artifact directory: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
+}
+
 function writePrivatePatchArtifact(patch: string, workspaceRoots: readonly string[]): string {
 	const dir = mkdtempSync(path.join(recoveryTempBase(workspaceRoots), "gjc-recoverable-patch-"));
-	const file = path.join(dir, "recovered.patch");
-	writeFileSync(file, patch, { mode: 0o600, flag: "wx" });
-	return file;
+	try {
+		restrictWindowsArtifactDirectory(dir);
+		const file = path.join(dir, "recovered.patch");
+		writeFileSync(file, patch, { mode: 0o600, flag: "wx" });
+		if (process.platform === "win32") verifyWindowsAcl(file, false);
+		return file;
+	} catch (error) {
+		try {
+			rmSync(dir, { recursive: true, force: true });
+		} catch {
+			// Preserve the fail-closed error.
+		}
+		throw error;
+	}
 }
 
 /** Give each repository scope its own artifact path beside the requested one. */
@@ -226,10 +281,10 @@ function rootScopedPatchFile(baseFile: string, workspace: string): string {
 }
 
 /**
- * Expose the run's net workspace changes to the caller before session teardown.
+ * Expose the baseline-to-snapshot worktree delta to the caller before session teardown.
  * The patch is written outside the workspace (or to the operator's
  * `GJC_RECOVERABLE_PATCH_FILE`) and only metadata is reported: contents are never
- * logged.
+ * logged. The artifact is an unowned worktree delta, not per-run edit provenance.
  */
 /**
  * Write the operator-selected artifact without following a destination symlink: the
@@ -345,6 +400,7 @@ async function exposeRecoverablePatch(
 									bytes: scope.bytes,
 									sha256: scope.sha256,
 									files: scope.files,
+									attribution: RECOVERABLE_PATCH_ATTRIBUTION,
 								})),
 							}
 						: {}),
@@ -375,10 +431,13 @@ async function exposeRecoverablePatch(
 					bytes: scope.bytes,
 					sha256: scope.sha256,
 					files: scope.files,
+					attribution: RECOVERABLE_PATCH_ATTRIBUTION,
 				})}\n`,
 			);
 		}
-		await writeStderr(`Recoverable patch written to ${file} (${scope.bytes} bytes)\n`);
+		await writeStderr(
+			`Recoverable patch written to ${file} (${scope.bytes} bytes; unowned baseline-to-snapshot worktree delta)\n`,
+		);
 		return;
 	}
 	if (mode === "json") {
@@ -392,6 +451,7 @@ async function exposeRecoverablePatch(
 					bytes: scope.bytes,
 					sha256: scope.sha256,
 					files: scope.files,
+					attribution: RECOVERABLE_PATCH_ATTRIBUTION,
 				})),
 				...(reportedUnavailable.length > 0 ? { partial: true, unavailable: reportedUnavailable } : {}),
 			})}\n`,
@@ -399,7 +459,7 @@ async function exposeRecoverablePatch(
 	}
 	for (const { scope, file } of written) {
 		await writeStderr(
-			`Recoverable patch written to ${sanitizeDisplayLine(file)} for ${sanitizeDisplayLine(scope.workspace)} (${scope.bytes} bytes)\n`,
+			`Recoverable patch written to ${sanitizeDisplayLine(file)} for ${sanitizeDisplayLine(scope.workspace)} (${scope.bytes} bytes; unowned baseline-to-snapshot worktree delta)\n`,
 		);
 	}
 	for (const scope of reportedUnavailable) {
@@ -602,6 +662,22 @@ function collectToolCommandStrings(value: unknown, found: string[], depth = 0): 
 }
 
 const SHELL_TOKEN_DELIMITERS = new Set([" ", "\t", "\n", "\r", ";", "|", "&", "<", ">", "(", ")", "`"]);
+const SHELL_SEGMENT_SEPARATORS = new Set([";", "\n", "|", "||", "&&", "&", "(", ")"]);
+const READ_ONLY_TOOL_NAMES = new Set([
+	"read",
+	"view",
+	"ls",
+	"list",
+	"find",
+	"glob",
+	"grep",
+	"search",
+	"web_search",
+	"web_fetch",
+	"fetch",
+]);
+const WRITE_ALL_ARGUMENT_COMMANDS = new Set(["tee", "touch", "mkdir", "rmdir", "rm", "truncate", "install"]);
+const WRITE_LAST_ARGUMENT_COMMANDS = new Set(["cp", "mv", "ln"]);
 
 function trimCommandPathCandidate(token: string): string {
 	let start = 0;
@@ -611,28 +687,27 @@ function trimCommandPathCandidate(token: string): string {
 	return token.slice(start, end);
 }
 
-/**
- * Extract likely filesystem targets from a shell or script command. This is
- * intentionally conservative: tokens are best-effort path candidates, and
- * baseline tracking ignores anything that does not resolve to a git worktree.
- */
-function commandPathCandidates(command: string): string[] {
-	const candidates: string[] = [];
+function normalizeCommandPathCandidate(raw: string): string | null {
+	const candidate = trimCommandPathCandidate(raw);
+	if (candidate.length === 0 || candidate.startsWith("-")) return null;
+	if (candidate.includes("$") || candidate.includes("`")) return null;
+	if (candidate === "." || candidate === "..") return null;
+	return candidate;
+}
+
+interface ShellCommandToken {
+	text: string;
+	operator: boolean;
+}
+
+function tokenizeShellCommand(command: string): ShellCommandToken[] {
+	const tokens: ShellCommandToken[] = [];
 	let token = "";
 	let quote: "'" | '"' | null = null;
 	const flush = (): void => {
 		if (token.length === 0) return;
-		let candidate = token;
+		tokens.push({ text: token, operator: false });
 		token = "";
-		const equals = candidate.indexOf("=");
-		if (equals > 0 && /^[A-Za-z_][A-Za-z0-9_-]*$|^-+[A-Za-z0-9_-]+$/.test(candidate.slice(0, equals))) {
-			candidate = candidate.slice(equals + 1);
-		}
-		candidate = trimCommandPathCandidate(candidate);
-		if (candidate.length === 0 || candidate.startsWith("-")) return;
-		if (candidate.includes("$") || candidate.includes("`")) return;
-		if (candidate === "." || candidate === "..") return;
-		candidates.push(candidate);
 	};
 	for (let index = 0; index < command.length; index += 1) {
 		const char = command[index]!;
@@ -658,11 +733,119 @@ function commandPathCandidates(command: string): string[] {
 		}
 		if (SHELL_TOKEN_DELIMITERS.has(char)) {
 			flush();
+			if (char === ">" || char === "<") {
+				const next = command[index + 1];
+				const doubled = next === char;
+				if (char === ">" && next === "&") {
+					index += 1;
+					tokens.push({ text: ">&>", operator: true });
+					continue;
+				}
+				if (char === "<" && next === "<") {
+					const third = command[index + 2];
+					index += third === "<" ? 2 : 1;
+					tokens.push({ text: third === "<" ? "<<<" : "<<", operator: true });
+					continue;
+				}
+				if (doubled) {
+					index += 1;
+					tokens.push({ text: `${char}${char}`, operator: true });
+				} else {
+					tokens.push({ text: char, operator: true });
+				}
+				continue;
+			}
+			if (char === ";" || char === "|" || char === "&" || char === "\n" || char === "(" || char === ")") {
+				const next = command[index + 1];
+				if (next === char && (char === "|" || char === "&")) {
+					index += 1;
+					tokens.push({ text: `${char}${char}`, operator: true });
+				} else {
+					tokens.push({ text: char, operator: true });
+				}
+			}
 			continue;
 		}
 		token += char;
 	}
 	flush();
+	return tokens;
+}
+
+/**
+ * Extract filesystem targets whose write is established by the command (output
+ * redirection or a known write command). Arbitrary command tokens are not enough:
+ * a read-only command such as `git -C /repoB status` must never make /repoB a
+ * required recovery scope. Baseline tracking ignores anything outside a worktree.
+ */
+function commandWritePathCandidates(command: string): string[] {
+	const candidates: string[] = [];
+	let expectCommand = true;
+	let pendingWriteTarget = false;
+	let pendingReadTarget = false;
+	let commandName = "";
+	let args: string[] = [];
+	const addCandidate = (raw: string): void => {
+		const candidate = normalizeCommandPathCandidate(raw);
+		if (candidate !== null) candidates.push(candidate);
+	};
+	const evaluate = (): void => {
+		if (commandName.length === 0) return;
+		const name = path.basename(commandName);
+		if (WRITE_ALL_ARGUMENT_COMMANDS.has(name)) {
+			for (const arg of args) if (!arg.startsWith("-")) addCandidate(arg);
+		} else if (WRITE_LAST_ARGUMENT_COMMANDS.has(name)) {
+			const positional = args.filter(arg => !arg.startsWith("-"));
+			if (positional.length >= 2) addCandidate(positional[positional.length - 1]!);
+		} else if (name === "dd") {
+			for (const arg of args) if (arg.startsWith("of=")) addCandidate(arg.slice(3));
+		} else if (
+			name === "sed" &&
+			args.some(arg => arg === "-i" || arg.startsWith("-i") || arg === "--in-place" || arg.startsWith("--in-place="))
+		) {
+			const positional = args.filter(arg => !arg.startsWith("-"));
+			for (const arg of positional.slice(1)) addCandidate(arg);
+		}
+		commandName = "";
+		args = [];
+	};
+	for (const token of tokenizeShellCommand(command)) {
+		if (token.operator) {
+			if (token.text === ">" || token.text === ">>") {
+				pendingWriteTarget = true;
+				continue;
+			}
+			if (token.text === "<" || token.text === "<<" || token.text === "<<<" || token.text === ">&") {
+				pendingReadTarget = true;
+				continue;
+			}
+			if (SHELL_SEGMENT_SEPARATORS.has(token.text)) {
+				evaluate();
+				expectCommand = true;
+				pendingWriteTarget = false;
+				pendingReadTarget = false;
+			}
+			continue;
+		}
+		if (pendingWriteTarget) {
+			addCandidate(token.text);
+			pendingWriteTarget = false;
+			continue;
+		}
+		if (pendingReadTarget) {
+			pendingReadTarget = false;
+			continue;
+		}
+		if (expectCommand) {
+			if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token.text)) continue;
+			commandName = token.text;
+			args = [];
+			expectCommand = false;
+			continue;
+		}
+		args.push(token.text);
+	}
+	evaluate();
 	return candidates;
 }
 
@@ -759,11 +942,14 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		if (agent) {
 			const previousBeforeToolCall = agent.beforeToolCall;
 			const wrappedBeforeToolCall: NonNullable<AgentSession["agent"]["beforeToolCall"]> = (context, signal) => {
+				const toolName = context.toolCall?.name?.toLowerCase();
 				const targets: string[] = [];
-				collectToolTargetPaths(context.args, targets);
+				if (toolName === undefined || !READ_ONLY_TOOL_NAMES.has(toolName)) {
+					collectToolTargetPaths(context.args, targets);
+				}
 				const commands: string[] = [];
 				collectToolCommandStrings(context.args, commands);
-				for (const command of commands) targets.push(...commandPathCandidates(command));
+				for (const command of commands) targets.push(...commandWritePathCandidates(command));
 				for (const target of targets) trackRecoverableBaselineForToolPath(target);
 				return previousBeforeToolCall?.(context, signal);
 			};
@@ -963,7 +1149,7 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		}
 
 		// Once every prompt has settled and before workspace teardown, hand the
-		// caller this run's net patch. No model call is involved.
+		// caller the unowned baseline-to-snapshot worktree delta. No model call is involved.
 		if (rateLimitExhausted && recoverableBaselines.length > 0) {
 			// Settle jobs that can still write into the captured scopes; the collector must
 			// not read a workspace an unawaited `task` job is still editing.

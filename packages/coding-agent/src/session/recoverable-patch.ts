@@ -7,8 +7,10 @@
  * recoverable without another model call.
  *
  * Contract:
- *   - Only THIS run's net changes relative to its own starting state are captured:
- *     pre-existing tracked modifications and untracked files are part of the
+ *   - The artifact is an unowned baseline-to-snapshot worktree delta, not proof of
+ *     per-run edit provenance. Concurrent external edits between baseline capture and
+ *     collection are indistinguishable from this run's edits and may appear in the
+ *     patch. Pre-existing tracked modifications and untracked files are part of the
  *     baseline and never appear in the patch.
  *   - The patch is produced with read-only `git diff` / `git diff --no-index`
  *     invocations. The baseline tree is built in a private temporary index, so the
@@ -118,6 +120,8 @@ export interface RecoverablePatchScope {
 	files: string[];
 	bytes: number;
 	sha256: string;
+	/** Explicitly marks the patch as an unowned baseline-to-snapshot worktree delta. */
+	attribution: typeof RECOVERABLE_PATCH_ATTRIBUTION;
 }
 
 export interface RecoverablePatchUnavailable {
@@ -271,6 +275,9 @@ export const MAX_RECOVERABLE_BASELINE_FILE_BYTES = 64 * 1024 * 1024;
 /** Aggregate cap for all baseline-untracked contents in one capture. */
 export const MAX_RECOVERABLE_BASELINE_TOTAL_BYTES = 256 * 1024 * 1024;
 
+/** Identifies the artifact as an unowned worktree delta, not per-run provenance. */
+export const RECOVERABLE_PATCH_ATTRIBUTION = "unowned-baseline-to-snapshot-worktree-delta" as const;
+
 function isMissingFsError(error: unknown): boolean {
 	const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
 	return code === "ENOENT" || code === "ENOTDIR";
@@ -281,7 +288,7 @@ function isMissingFsError(error: unknown): boolean {
  * file is opened with O_NOFOLLOW and re-checked through the descriptor so a race
  * cannot swap a FIFO or symlink in between the lstat and the read.
  */
-function pathSnapshot(absolute: string, maxFileBytes = Number.POSITIVE_INFINITY): PathSnapshot {
+function pathSnapshot(absolute: string, maxFileBytes = MAX_RECOVERABLE_BASELINE_FILE_BYTES): PathSnapshot {
 	let info: Stats;
 	try {
 		info = lstatSync(absolute);
@@ -525,8 +532,8 @@ function captureBaselineTree(repoRoot: string, tempDir: string): { tree: string;
 	}
 }
 
-function snapshotLimitError(rel: string, size: number, allowance: number): string {
-	return `untracked file ${rel} (${size} bytes) exceeds the ${allowance} byte baseline snapshot budget`;
+function snapshotLimitError(rel: string, size: number, allowance: number, phase = "baseline"): string {
+	return `untracked file ${rel} (${size} bytes) exceeds the ${allowance} byte ${phase} snapshot budget`;
 }
 
 /**
@@ -824,15 +831,25 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 			splitNulPaths(git(root, ["ls-files", "--others", "--exclude-standard", "-z", "--full-name"], collectionEnv)),
 		);
 		const candidates = [...new Set([...baseline.untracked.keys(), ...currentUntracked])].sort();
+		let collectionBytes = 0;
 		for (const rel of candidates) {
 			const entry = baseline.untracked.get(rel);
 			const present = currentUntracked.has(rel);
+			// Enforce both per-file and aggregate budgets before reading any snapshot so a
+			// large or sparse file created after baseline capture cannot exhaust memory.
+			const allowance = Math.max(
+				0,
+				Math.min(MAX_RECOVERABLE_BASELINE_FILE_BYTES, MAX_RECOVERABLE_BASELINE_TOTAL_BYTES - collectionBytes),
+			);
 
 			let snapshot: PathSnapshot;
 			try {
-				snapshot = inspectWorkspacePath(root, rel);
+				snapshot = inspectWorkspacePath(root, rel, allowance);
 			} catch (error) {
 				throw new Error(`could not inspect ${rel}: ${errorMessage(error)}`);
+			}
+			if (snapshot.kind === "oversized") {
+				throw new Error(snapshotLimitError(rel, snapshot.size, allowance, "collection"));
 			}
 
 			if (entry === undefined) {
@@ -841,7 +858,8 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 				// its pre-existing contents as a new file would make the net delta unfaithful.
 				if (baselineIgnoredPath(baseline.ignored, rel)) continue;
 				// Never open or diff a special file: a FIFO created by the run is not diffable.
-				if (snapshot.kind === "missing" || snapshot.kind === "special" || snapshot.kind === "oversized") continue;
+				if (snapshot.kind === "missing" || snapshot.kind === "special") continue;
+				if (snapshot.kind === "file") collectionBytes += snapshot.contents.length;
 				const newPath = materializeSnapshot(scratch, snapshot);
 				const diff = newFileDiff(root, rel, newPath, snapshot.kind === "symlink");
 				appendPart(parts, files, rel, diff);
@@ -856,7 +874,8 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 			}
 			// A special file replacing a baseline path (for example a FIFO) is not
 			// diffable and must never be opened; skip it like a new special file.
-			if (snapshot.kind === "special" || snapshot.kind === "oversized") continue;
+			if (snapshot.kind === "special") continue;
+			if (snapshot.kind === "file") collectionBytes += snapshot.contents.length;
 
 			// Present but no longer listed by `ls-files --others`: the path became ignored
 			// during the run. It is still this run's change, so compare it with the baseline.
@@ -893,6 +912,7 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 			files: [...files].sort(),
 			bytes: Buffer.byteLength(patch),
 			sha256: sha256(patch),
+			attribution: RECOVERABLE_PATCH_ATTRIBUTION,
 		};
 	} catch (error) {
 		return { status: "collection-failed", error: errorMessage(error) };
@@ -933,12 +953,13 @@ export function combineRecoverablePatches(results: RecoverablePatchResult[]): Re
 	if (patches.length === 1 && unavailable.length === 0) return patches[0]!;
 	return {
 		status: "patches",
-		patches: patches.map(({ workspace, patch, files, bytes, sha256: digest }) => ({
+		patches: patches.map(({ workspace, patch, files, bytes, sha256: digest, attribution }) => ({
 			workspace,
 			patch,
 			files,
 			bytes,
 			sha256: digest,
+			attribution,
 		})),
 		...(unavailable.length > 0 ? { unavailable } : {}),
 	};

@@ -24,6 +24,7 @@ import {
 	combineRecoverablePatches,
 	disposeRecoverablePatchBaseline,
 	MAX_RECOVERABLE_BASELINE_FILE_BYTES,
+	RECOVERABLE_PATCH_ATTRIBUTION,
 	recoveryTempBase,
 	trustedRecoverablePatchFile,
 } from "../src/session/recoverable-patch";
@@ -99,6 +100,7 @@ describe("recoverable patch after an exhausted rate-limit exit", () => {
 			expect(workspaceStatus(repo)).toBe(statusBeforeCollect);
 
 			expect(result.files).toEqual(["new-file.txt", "tracked.txt"]);
+			expect(result.attribution).toBe(RECOVERABLE_PATCH_ATTRIBUTION);
 			expect(result.patch).toContain("+run-edit");
 			expect(result.patch).toContain("+created by the run");
 			expect(result.patch).not.toContain("+pre-existing");
@@ -848,6 +850,39 @@ describe("recovery temp containment and snapshot budgets", () => {
 		try {
 			expect(baseline.captureError).toContain("baseline snapshot budget");
 			expect(baseline.mirrorDir).toBeNull();
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test("fails collection explicitly before reading an oversized new untracked file", () => {
+		const repo = initRepo();
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			const large = path.join(repo, "large-new.bin");
+			writeFileSync(large, "");
+			truncateSync(large, MAX_RECOVERABLE_BASELINE_FILE_BYTES + 1);
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("collection-failed");
+			if (result.status === "collection-failed") {
+				expect(result.error).toContain("collection snapshot budget");
+			}
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test("fails collection explicitly when a baseline-untracked file grows past the budget", () => {
+		const repo = initRepo();
+		writeFileSync(path.join(repo, "scratch.bin"), "small\n");
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			truncateSync(path.join(repo, "scratch.bin"), MAX_RECOVERABLE_BASELINE_FILE_BYTES + 1);
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("collection-failed");
+			if (result.status === "collection-failed") {
+				expect(result.error).toContain("collection snapshot budget");
+			}
 		} finally {
 			disposeRecoverablePatchBaseline(baseline);
 		}

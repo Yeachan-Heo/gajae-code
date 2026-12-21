@@ -11,6 +11,7 @@ import {
 	rmSync,
 	statSync,
 	symlinkSync,
+	truncateSync,
 	writeFileSync,
 } from "node:fs";
 import * as os from "node:os";
@@ -23,6 +24,7 @@ import { runPrintMode } from "../src/modes/print-mode";
 import { createAgentSession } from "../src/sdk";
 import type { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
+import { MAX_RECOVERABLE_BASELINE_FILE_BYTES } from "../src/session/recoverable-patch";
 import { SessionManager } from "../src/session/session-manager";
 
 const dirs: string[] = [];
@@ -569,10 +571,14 @@ describe("print-mode recoverable patch on exhausted 429", () => {
 		const dir = path.dirname(file);
 		try {
 			// Not a predictable name in the shared temp directory: the artifact lives in
-			// its own 0700 directory, and the file itself is 0600.
+			// its own private directory (0700 on POSIX; on Windows the directory gets a
+			// verified current-user-only DACL), and the file is 0600.
 			expect(dir).not.toBe(os.tmpdir());
-			expect(statSync(dir).mode & 0o777).toBe(0o700);
-			expect(statSync(file).mode & 0o777).toBe(0o600);
+			if (process.platform !== "win32") {
+				expect(statSync(dir).mode & 0o777).toBe(0o700);
+				expect(statSync(file).mode & 0o777).toBe(0o600);
+			}
+			expect(reported).toContain("unowned baseline-to-snapshot worktree delta");
 			expect(readFileSync(file, "utf8")).toContain("+run-edit");
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
@@ -933,6 +939,69 @@ describe("print-mode recoverable patch on exhausted 429", () => {
 		expect(process.exitCode).toBe(1);
 		expect(existsSync(patchPath)).toBe(true);
 		expect(readFileSync(patchPath, "utf8")).toContain("+run-edit");
+	});
+
+	it("does not make read-only command paths required recovery scopes", async () => {
+		const repoA = initRepo();
+		const repoB = initRepo();
+		// A pre-existing oversized untracked file makes repoB's baseline capture fail; if
+		// a read-only command made repoB a required scope, that failure would suppress A.
+		const huge = path.join(repoB, "huge.bin");
+		writeFileSync(huge, "");
+		truncateSync(huge, MAX_RECOVERABLE_BASELINE_FILE_BYTES + 1);
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		const streams = installStreamMocks();
+		let tracking: ReturnType<typeof createTrackingSession>;
+		tracking = createTrackingSession({
+			cwd: repoA,
+			onPrompt: async append => {
+				const agent = (
+					tracking.session as unknown as {
+						agent: { beforeToolCall?: (context: unknown, signal?: AbortSignal) => unknown };
+					}
+				).agent;
+				agent.beforeToolCall?.(
+					{
+						toolCall: { name: "bash" },
+						args: { command: `git -C ${JSON.stringify(repoB)} status` },
+					},
+					undefined,
+				);
+				agent.beforeToolCall?.(
+					{ toolCall: { name: "read" }, args: { path: path.join(repoB, "tracked.txt") } },
+					undefined,
+				);
+				writeFileSync(path.join(repoA, "tracked.txt"), "line-1\nrun-edit\n");
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "json", initialMessage: "edit repo A" });
+
+		expect(process.exitCode).toBe(1);
+		expect(existsSync(patchPath)).toBe(true);
+		expect(readFileSync(patchPath, "utf8")).toContain("+run-edit");
+		const events = streams.stdout
+			.join("")
+			.split("\n")
+			.filter(Boolean)
+			.map(line => JSON.parse(line) as Record<string, unknown>);
+		const recovered = events.find(event => event.type === "recoverable_patch");
+		expect(recovered).toMatchObject({
+			type: "recoverable_patch",
+			status: "patch",
+			workspace: repoA,
+			attribution: "unowned-baseline-to-snapshot-worktree-delta",
+		});
+		expect(streams.stderr.join("")).not.toContain("collection failed");
 	});
 
 	it("sanitizes workspace paths in multi-workspace diagnostics without altering JSON", async () => {
