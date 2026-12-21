@@ -897,7 +897,7 @@ mod unix {
 									&& current.st_ino == staged_stat.st_ino
 						);
 						if !published_matches {
-							let _ = unlink_at(&dir, &leaf);
+							unlink_at(&dir, &leaf);
 							return Err(ConfineError::Io(io::Error::other(
 								"staging entry was replaced before publication; refusing to publish a \
 								 different file",
@@ -930,12 +930,12 @@ mod unix {
 								cleanup_temp = false;
 								return Err(ConfineError::Indeterminate);
 							}
-							let message = if !matches {
-								"destination was replaced while staging; refusing to overwrite a different \
-								 file"
-							} else {
+							let message = if matches {
 								"staging entry was replaced before publication; refusing to overwrite a \
 								 different file"
+							} else {
+								"destination was replaced while staging; refusing to overwrite a different \
+								 file"
 							};
 							return Err(ConfineError::Io(io::Error::other(message)));
 						}

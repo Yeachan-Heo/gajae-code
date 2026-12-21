@@ -449,21 +449,14 @@ fn apply_replacement_policy(
 	}
 }
 
+#[cfg(windows)]
 fn finalize_replacement_policy(
 	temp_file: &std::fs::File,
 	policy: &ReplacementPolicy,
 ) -> std::io::Result<()> {
-	#[cfg(windows)]
-	{
-		let mut native = temp_file.metadata()?.permissions();
-		native.set_readonly(policy.permissions.readonly());
-		temp_file.set_permissions(native)
-	}
-	#[cfg(not(windows))]
-	{
-		let _ = (temp_file, policy);
-		Ok(())
-	}
+	let mut native = temp_file.metadata()?.permissions();
+	native.set_readonly(policy.permissions.readonly());
+	temp_file.set_permissions(native)
 }
 
 fn write_source_file(path: &Path, content: &str, reject_hard_links: bool) -> std::io::Result<()> {
@@ -498,7 +491,9 @@ fn write_source_file(path: &Path, content: &str, reject_hard_links: bool) -> std
 		before_replacement_write(&temp_file);
 		std::io::Write::write_all(&mut temp_file, content.as_bytes())?;
 		temp_file.sync_all()?;
-		finalize_replacement_policy(&temp_file, &policy)
+		#[cfg(windows)]
+		finalize_replacement_policy(&temp_file, &policy)?;
+		Ok(())
 	})();
 	drop(temp_file);
 	drop(policy);
