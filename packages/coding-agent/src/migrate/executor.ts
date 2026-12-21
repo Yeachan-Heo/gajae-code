@@ -89,9 +89,19 @@ async function atomicWriteFileNoFollow(destination: string, content: string, exp
 	}
 	return withAgentStagingDirectoryLock(path.dirname(destination), async () => {
 		if (process.platform === "win32" && !windowsDescriptorReadable) {
-			// Reading a SACL requires SeSecurityPrivilege. Preserve the existing
-			// destination descriptor exactly by updating its inode in place instead
-			// of publishing a replacement without SACL-read privilege.
+			// Reading a SACL requires SeSecurityPrivilege. The in-place rewrite below
+			// preserves the destination descriptor but cannot be journaled, so it is
+			// valid only for an explicit forced rewrite. Automatic repairs must fail
+			// closed instead of exposing an interrupted truncate that restart cannot
+			// recognize as a recovery state.
+			if (expectedContent !== undefined) {
+				throw new Error(
+					"refusing automatic agent repair without transaction recovery: the destination security descriptor cannot be read without SeSecurityPrivilege; rerun with sufficient privileges or use --force",
+				);
+			}
+			// Preserve the existing destination descriptor exactly by updating its
+			// inode in place instead of publishing a replacement without SACL-read
+			// privilege.
 			const currentContent = await fs.readFile(destination, "utf-8");
 			if (expectedContent !== undefined && currentContent !== expectedContent) {
 				throw new Error("agent destination changed after planning; rerun migration");

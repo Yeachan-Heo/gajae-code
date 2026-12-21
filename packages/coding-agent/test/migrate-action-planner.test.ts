@@ -1598,7 +1598,7 @@ describe("legacy agent repair regressions", () => {
 		}
 	});
 
-	test("Windows update preserves the destination descriptor in place when the SACL cannot be read", async () => {
+	test("non-force legacy repair refuses the unjournaled Windows truncate when the SACL cannot be read", async () => {
 		const content = "---\nname: executor\n---\nOriginal";
 		await writeDestAgentContent("claude-code-executor", content);
 		const planned = await planMigration({
@@ -1646,7 +1646,8 @@ describe("legacy agent repair regressions", () => {
 		} as unknown as WindowsStreamOps;
 		try {
 			const [executed] = await executeActions(planned.actions, { project: true });
-			expect(executed).toMatchObject({ operation: "update", status: "updated" });
+			expect(executed).toMatchObject({ operation: "fail", status: "failed_io" });
+			expect(executed.reason).toContain("SeSecurityPrivilege");
 			expect(setSecurityInfo).toEqual([]);
 			expect(restrictiveCalls).toEqual([]);
 		} finally {
@@ -1656,7 +1657,8 @@ describe("legacy agent repair regressions", () => {
 			AgentTransactionTestHooks.flushWindowsDirectory = originalFlush;
 			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
 		}
-		expect(await fs.readFile(destination, "utf-8")).toContain("name: claude-code-executor");
+		// The automatic repair must not truncate the live file or leave recovery residue.
+		expect(await fs.readFile(destination, "utf-8")).toBe(content);
 		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
 	});
 
@@ -2310,6 +2312,53 @@ describe("legacy agent repair regressions", () => {
 		expect(await fs.readFile(destination, "utf-8")).toBe(newContent);
 		expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
 	});
+
+	test.skipIf(process.platform === "win32")(
+		"retry reconciles metadata mutated on the PID-bearing retained predecessor before removing it",
+		async () => {
+			const oldContent = "---\nname: executor\n---\nOld prompt";
+			const newContent = "---\nname: claude-code-executor\n---\nOld prompt";
+			await writeDestAgentContent("claude-code-executor", oldContent);
+			const destination = path.join(dest.agentsDir, "claude-code-executor.md");
+			const oldStat = await fs.lstat(destination, { bigint: true });
+			const stagedName = `.gjc-migrate-agent-stage-${TEST_STAGED_UUID}`;
+			const stagedPath = path.join(dest.agentsDir, stagedName);
+			await fs.writeFile(stagedPath, newContent, "utf-8");
+			const sourceStat = await fs.lstat(stagedPath, { bigint: true });
+			await fs.rm(stagedPath);
+			const pidAlias = path.join(
+				dest.agentsDir,
+				`.gjc-exact-replace-source-${hexU64(sourceStat.dev)}-${hexU64(sourceStat.ino)}-${process.pid}`,
+			);
+			await fs.rename(destination, pidAlias);
+			await fs.writeFile(destination, newContent, "utf-8");
+			// A concurrent POSIX metadata change after the exchange survives only on
+			// the retained predecessor, never on the published successor.
+			await fs.chmod(pidAlias, 0o640);
+			await writeAgentTransactionMarker(destination, {
+				version: 1,
+				destination: path.basename(destination),
+				destinationDev: oldStat.dev.toString(),
+				destinationIno: oldStat.ino.toString(),
+				destinationSha256: testSha256(oldContent),
+				sourceDev: sourceStat.dev.toString(),
+				sourceIno: sourceStat.ino.toString(),
+				sourceSha256: testSha256(newContent),
+				stagedName,
+			});
+			const planned = await planMigration({
+				results: [result({ agentCandidates: [agent("executor")] })],
+				destinations: dest,
+				force: false,
+			});
+			expect(planned.actions[0]).toMatchObject({ operation: "skip", status: "skipped_exists" });
+			expect(planned.actions[0].agent?.cleanupRetained).toBe(true);
+			expect((await executeActions(planned.actions, { project: true }))[0].status).toBe("skipped_exists");
+			expect((await fs.lstat(destination)).mode & 0o777).toBe(0o640);
+			expect(await fs.readFile(destination, "utf-8")).toBe(newContent);
+			expect(await fs.readdir(dest.agentsDir)).toEqual(["claude-code-executor.md"]);
+		},
+	);
 
 	test("retry reconciles a pre-exchange source-cleanup placeholder before retiring the marker", async () => {
 		const oldContent = "---\nname: executor\n---\nOld prompt";

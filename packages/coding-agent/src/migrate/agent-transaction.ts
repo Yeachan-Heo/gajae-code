@@ -665,6 +665,20 @@ async function cleanupNativePidRetainedResidue(
 		}
 	}
 
+	// POSIX exact replacement can leave the exchanged predecessor at its
+	// PID-bearing source alias instead of the deterministic predecessor path.
+	// That alias is then the only copy of a post-exchange metadata change, so
+	// reconcile it before any removal below; a failure keeps the marker and the
+	// residue so a later retry can reconcile again.
+	const publishedDestination = await lstatOptional(destination);
+	if (publishedDestination?.isFile() && !publishedDestination.isSymbolicLink()) {
+		for (const candidate of candidates) {
+			if (candidate.kind !== "source-alias" || !candidate.identity) continue;
+			if (candidate.identity.dev !== destinationDev || candidate.identity.ino !== destinationIno) continue;
+			await reconcileRetainedPredecessorMetadata(destination, candidate.path, marker);
+		}
+	}
+
 	// Remove placeholders before the identity-bearing peers that authenticate
 	// them, so an interrupted retry cannot strand a placeholder without evidence.
 	for (const candidate of candidates) {
