@@ -5222,6 +5222,7 @@ export class AgentSession {
 	readonly #toolCleanupRuns = new Map<Set<() => Promise<void> | void>, Promise<void>>();
 	#fullToolCleanupRun: Promise<readonly ToolCleanupFailure[]> | undefined;
 	#fullToolCleanupAttempts: Map<Set<() => Promise<void> | void>, Promise<void>> | undefined;
+	#toolCleanupRegistrationClosed = false;
 	readonly #deferredOwnerShutdownFinalizations = new Set<Promise<void>>();
 	#newSessionTransition: Promise<boolean> | undefined;
 	#assertCommittedAuditSeed?: () => void;
@@ -9589,6 +9590,8 @@ export class AgentSession {
 
 	registerToolSessionCleanup(cleanup: () => Promise<void> | void): () => void {
 		if (this.#isDisposed) throw new Error("Cannot register tool cleanup after session disposal has started.");
+		if (this.#toolCleanupRegistrationClosed)
+			throw new Error("Cannot register tool cleanup after signal teardown has started.");
 		this.#toolSessionCleanups.add(cleanup);
 		return () => this.#toolSessionCleanups.delete(cleanup);
 	}
@@ -9596,6 +9599,8 @@ export class AgentSession {
 	registerToolSessionTransitionCleanup(cleanup: () => Promise<void> | void): () => void {
 		if (this.#isDisposed)
 			throw new Error("Cannot register tool transition cleanup after session disposal has started.");
+		if (this.#toolCleanupRegistrationClosed)
+			throw new Error("Cannot register tool transition cleanup after signal teardown has started.");
 		this.#toolSessionTransitionCleanups.add(cleanup);
 		return () => this.#toolSessionTransitionCleanups.delete(cleanup);
 	}
@@ -9603,6 +9608,8 @@ export class AgentSession {
 	/** Register owned-resource cleanup that runs only after every tool session cleanup settles; internal lifecycle seam. */
 	[postToolSessionCleanupCapability](cleanup: () => Promise<void> | void): () => void {
 		if (this.#isDisposed) throw new Error("Cannot register post-tool cleanup after session disposal has started.");
+		if (this.#toolCleanupRegistrationClosed)
+			throw new Error("Cannot register post-tool cleanup after signal teardown has started.");
 		this.#postToolSessionCleanups.add(cleanup);
 		return () => this.#postToolSessionCleanups.delete(cleanup);
 	}
@@ -9627,9 +9634,26 @@ export class AgentSession {
 	 * sets run before post-tool cleanups, and a set attempted during this run stays claimed
 	 * until the whole run settles so a concurrent owner cannot retry a failed callback while
 	 * another set is still pending. Failed callbacks remain registered for a later run.
+	 *
+	 * Graceful disposal preserves transition-before-direct order so transitions can
+	 * unregister direct callbacks; a signal arriving while that transition is pending
+	 * immediately starts the not-yet-started direct set once within its bounded budget.
+	 * Signal teardown closes cleanup registration after taking its snapshot so a callback
+	 * registered later cannot be skipped before owned resources close.
 	 */
 	#runFullToolSessionCleanups(owner: "graceful" | "signal"): Promise<readonly ToolCleanupFailure[]> {
-		if (this.#fullToolCleanupRun) return this.#fullToolCleanupRun;
+		if (this.#fullToolCleanupRun) {
+			if (owner === "signal") {
+				this.#toolCleanupRegistrationClosed = true;
+				if (this.#fullToolCleanupAttempts) {
+					void this.#startFullRunCleanupSet(this.#fullToolCleanupAttempts, this.#toolSessionCleanups, () =>
+						this.#runToolSessionCleanups(),
+					).catch(() => {});
+				}
+			}
+			return this.#fullToolCleanupRun;
+		}
+		if (owner === "signal") this.#toolCleanupRegistrationClosed = true;
 		const completion = Promise.withResolvers<readonly ToolCleanupFailure[]>();
 		const run = completion.promise;
 		const attempts = new Map<Set<() => Promise<void> | void>, Promise<void>>();
@@ -9638,13 +9662,16 @@ export class AgentSession {
 		void (async () => {
 			const failures: ToolCleanupFailure[] = [];
 			try {
-				const transitionRun = this.#runToolSessionTransitionCleanups();
-				attempts.set(this.#toolSessionTransitionCleanups, transitionRun);
-				// Graceful transitions can unregister direct callbacks. Only a signal-first
-				// run starts both groups immediately within the bounded signal budget.
+				const transitionRun = this.#startFullRunCleanupSet(attempts, this.#toolSessionTransitionCleanups, () =>
+					this.#runToolSessionTransitionCleanups(),
+				);
+				// Graceful transitions can unregister direct callbacks before the direct
+				// set is snapshotted. A signal run starts both sets immediately, and a
+				// signal arriving during this wait starts the direct set from above.
 				if (owner === "graceful") await Promise.allSettled([transitionRun]);
-				const toolRun = this.#runToolSessionCleanups();
-				attempts.set(this.#toolSessionCleanups, toolRun);
+				const toolRun = this.#startFullRunCleanupSet(attempts, this.#toolSessionCleanups, () =>
+					this.#runToolSessionCleanups(),
+				);
 				const results = await Promise.allSettled([transitionRun, toolRun]);
 				const transitionResult = results[0]!;
 				const toolResult = results[1]!;
@@ -9655,8 +9682,9 @@ export class AgentSession {
 					failures.push({ label: "tool session cleanups", error: toolResult.reason });
 				}
 				try {
-					const postToolRun = this.#runPostToolSessionCleanups();
-					attempts.set(this.#postToolSessionCleanups, postToolRun);
+					const postToolRun = this.#startFullRunCleanupSet(attempts, this.#postToolSessionCleanups, () =>
+						this.#runPostToolSessionCleanups(),
+					);
 					await postToolRun;
 				} catch (error) {
 					failures.push({ label: "post-tool session cleanups", error });
@@ -9669,6 +9697,18 @@ export class AgentSession {
 				completion.resolve(failures);
 			}
 		})();
+		return run;
+	}
+
+	#startFullRunCleanupSet(
+		attempts: Map<Set<() => Promise<void> | void>, Promise<void>>,
+		cleanups: Set<() => Promise<void> | void>,
+		start: () => Promise<void>,
+	): Promise<void> {
+		const existing = attempts.get(cleanups);
+		if (existing) return existing;
+		const run = start();
+		attempts.set(cleanups, run);
 		return run;
 	}
 
@@ -15473,7 +15513,8 @@ export class AgentSession {
 			// full teardown run covering both sets and the post-tool cleanups that follow
 			// them, so a failed set cannot be retried while the other set is still pending
 			// and post-tool resources still close only after tool cleanup settles. The
-			// signal deadline bounds only this caller while the shared run continues.
+			// signal deadline bounds only this caller while the shared run continues, and a
+			// late signal starts any not-yet-started direct cleanups immediately.
 			this.#runFullToolSessionCleanups("signal").then(failures => {
 				for (const failure of failures) {
 					logger.warn(`signal teardown: ${failure.label} failed`, { error: failure.error });
@@ -18587,7 +18628,8 @@ export class AgentSession {
 		return Object.freeze({
 			generation: this.#sessionTransitionGeneration,
 			transitioning: this.#sessionTransitionKind !== undefined || this.#handoffTransitionActive,
-			disposed: this.#isDisposed,
+			// Signal teardown retires controls even before graceful disposal joins it.
+			disposed: this.#isDisposed || this.#toolCleanupRegistrationClosed,
 		});
 	}
 

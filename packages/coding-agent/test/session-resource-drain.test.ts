@@ -167,11 +167,13 @@ test("signal teardown first shares an in-flight tool cleanup and delays post-too
 	expect(harness.state().extensionResourcesReleased).toBe(true);
 });
 
-test("graceful dispose first shares an in-flight transition cleanup with a bounded signal teardown", async () => {
+test("graceful dispose preserves transition order while a late signal starts direct cleanup once", async () => {
 	const cleanupEntered = Promise.withResolvers<void>();
 	const releaseCleanup = Promise.withResolvers<void>();
+	const directEntered = Promise.withResolvers<void>();
 	const order: string[] = [];
 	let cleanupRuns = 0;
+	let directRuns = 0;
 	const harness = await createSessionWithExtension(
 		() => {},
 		() => releaseCleanup.resolve(),
@@ -187,24 +189,163 @@ test("graceful dispose first shares an in-flight transition cleanup with a bound
 	});
 
 	harness.session.registerToolSessionCleanup(() => {
+		directRuns += 1;
 		order.push("direct.cleanup");
+		directEntered.resolve();
 	});
 	const disposing = harness.session.dispose();
 	await cleanupEntered.promise;
 	const started = Date.now();
-	await harness.session.disposeChildSubprocesses(25);
-	expect(order).toEqual(["transition.cleanup"]);
+	const teardown = harness.session.disposeChildSubprocesses(25);
+	await directEntered.promise;
+	expect(order).toEqual(["transition.cleanup", "direct.cleanup"]);
+	await teardown;
 	expect(Date.now() - started).toBeLessThan(2_000);
 	expect(cleanupRuns).toBe(1);
+	expect(directRuns).toBe(1);
 	expect(disposeRegistry).not.toHaveBeenCalled();
 	expect(await isStillPending(disposing)).toBe(true);
 	expect(harness.state().extensionResourcesReleased).toBe(false);
 
+	await harness.session.disposeChildSubprocesses(25);
+	expect(order).toEqual(["transition.cleanup", "direct.cleanup"]);
+	expect(directRuns).toBe(1);
+	expect(disposeRegistry).not.toHaveBeenCalled();
+
 	releaseCleanup.resolve();
 	await disposing;
 	expect(cleanupRuns).toBe(1);
+	expect(directRuns).toBe(1);
 	expect(disposeRegistry).toHaveBeenCalledTimes(1);
 	expect(order).toEqual(["transition.cleanup", "direct.cleanup", "registry.dispose"]);
+});
+
+test("graceful dispose lets transition cleanups unregister direct cleanups before the direct snapshot", async () => {
+	const order: string[] = [];
+	const harness = await createSessionWithExtension(
+		() => {},
+		() => {},
+	);
+	const disposeRegistry = vi.spyOn(harness.session.modelRegistry, "dispose").mockImplementation(async () => {
+		order.push("registry.dispose");
+	});
+	let unregisterDirect: (() => void) | undefined;
+	harness.session.registerToolSessionTransitionCleanup(() => {
+		order.push("transition.cleanup");
+		unregisterDirect?.();
+	});
+	unregisterDirect = harness.session.registerToolSessionCleanup(() => {
+		order.push("direct.cleanup");
+	});
+
+	await harness.session.dispose();
+
+	expect(order).toEqual(["transition.cleanup", "registry.dispose"]);
+});
+
+test("late signal starts a failing direct cleanup whose error still reaches graceful dispose", async () => {
+	const transitionEntered = Promise.withResolvers<void>();
+	const releaseTransition = Promise.withResolvers<void>();
+	const directEntered = Promise.withResolvers<void>();
+	const releaseDirect = Promise.withResolvers<void>();
+	const cleanupFailure = new Error("direct cleanup boom");
+	const order: string[] = [];
+	let directRuns = 0;
+	const harness = await createSessionWithExtension(
+		() => {},
+		() => {
+			releaseTransition.resolve();
+			releaseDirect.resolve();
+		},
+		{ expectedDisposeFailureMessage: "tool session cleanups" },
+	);
+	const disposeRegistry = vi.spyOn(harness.session.modelRegistry, "dispose").mockImplementation(async () => {
+		order.push("registry.dispose");
+	});
+	harness.session.registerToolSessionTransitionCleanup(async () => {
+		order.push("transition.cleanup.start");
+		transitionEntered.resolve();
+		await releaseTransition.promise;
+		order.push("transition.cleanup.end");
+	});
+	harness.session.registerToolSessionCleanup(async () => {
+		directRuns += 1;
+		order.push("direct.cleanup.start");
+		directEntered.resolve();
+		await releaseDirect.promise;
+		order.push("direct.cleanup.end");
+		throw cleanupFailure;
+	});
+
+	const disposing = harness.session.dispose();
+	await transitionEntered.promise;
+	const teardown = harness.session.disposeChildSubprocesses(25);
+	await directEntered.promise;
+	expect(directRuns).toBe(1);
+	await teardown;
+	expect(disposeRegistry).not.toHaveBeenCalled();
+
+	releaseDirect.resolve();
+	await Bun.sleep(0);
+	expect(disposeRegistry).not.toHaveBeenCalled();
+	expect(await isStillPending(disposing)).toBe(true);
+
+	releaseTransition.resolve();
+	const disposeError = await disposing.catch((error: unknown) => error);
+	expect(disposeError).toBeInstanceOf(AggregateError);
+	expect((disposeError as AggregateError).message).toContain("tool session cleanups");
+	expect((disposeError as AggregateError).errors).toHaveLength(1);
+	expect(directRuns).toBe(1);
+	expect(disposeRegistry).toHaveBeenCalledTimes(1);
+	expect(order).toEqual([
+		"transition.cleanup.start",
+		"direct.cleanup.start",
+		"direct.cleanup.end",
+		"transition.cleanup.end",
+		"registry.dispose",
+	]);
+});
+
+test("signal teardown rejects cleanup registered after its snapshot before graceful dispose joins", async () => {
+	const cleanupEntered = Promise.withResolvers<void>();
+	const releaseCleanup = Promise.withResolvers<void>();
+	const order: string[] = [];
+	let lateRuns = 0;
+	const harness = await createSessionWithExtension(
+		() => {},
+		() => releaseCleanup.resolve(),
+	);
+	const disposeRegistry = vi.spyOn(harness.session.modelRegistry, "dispose").mockImplementation(async () => {
+		order.push("registry.dispose");
+	});
+	harness.session.registerToolSessionCleanup(async () => {
+		order.push("tool.cleanup.start");
+		cleanupEntered.resolve();
+		await releaseCleanup.promise;
+		order.push("tool.cleanup.end");
+	});
+
+	const teardown = harness.session.disposeChildSubprocesses();
+	await cleanupEntered.promise;
+	expect(() =>
+		harness.session.registerToolSessionCleanup(() => {
+			lateRuns += 1;
+			order.push("late.cleanup");
+		}),
+	).toThrow("Cannot register tool cleanup after signal teardown has started.");
+	expect(() => harness.session.registerToolSessionTransitionCleanup(() => {})).toThrow(
+		"Cannot register tool transition cleanup after signal teardown has started.",
+	);
+
+	const disposing = harness.session.dispose();
+	expect(await isStillPending(disposing)).toBe(true);
+	expect(disposeRegistry).not.toHaveBeenCalled();
+
+	releaseCleanup.resolve();
+	await Promise.all([teardown, disposing]);
+	expect(lateRuns).toBe(0);
+	expect(disposeRegistry).toHaveBeenCalledTimes(1);
+	expect(order).toEqual(["tool.cleanup.start", "tool.cleanup.end", "registry.dispose"]);
 });
 
 test("duplicate signal teardowns share one in-flight tool cleanup and delay post-tool cleanup", async () => {
