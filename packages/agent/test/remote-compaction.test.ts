@@ -719,6 +719,50 @@ describe("Codex inline remote compaction", () => {
 		expect(result.retainedUserEntryIds).toEqual(["turn-secret", null]);
 	});
 
+	test("snapshots the original input before an in-place payload hook redaction", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: {
+				systemPrompt: ["Live system prompt"],
+				messages: [{ role: "user", content: "raw secret", timestamp: Date.now() }],
+			},
+			retainedUserMessages: [{ role: "user", content: "raw secret", timestamp: Date.now() }],
+			retainedUserTurnIds: ["turn-secret"],
+			onPayload: payload => {
+				const body = payload as { input: Array<Record<string, unknown>> };
+				for (const item of body.input) {
+					if (JSON.stringify(item).includes("raw secret")) {
+						item.content = [{ type: "input_text", text: "REDACTED" }];
+					}
+				}
+				return undefined;
+			},
+		});
+		expect(JSON.stringify(result.replacementHistory)).toContain("REDACTED");
+		expect(JSON.stringify(result.replacementHistory)).not.toContain("raw secret");
+		expect(result.retainedUserEntryIds).toEqual(["turn-secret", null]);
+	});
+
+	test("fails closed when a legacy in-place payload hook removes a retained user turn", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		await expect(
+			requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+				providerContext: {
+					systemPrompt: ["Live system prompt"],
+					messages: [{ role: "user", content: "Turn 1", timestamp: Date.now() }],
+				},
+				retainedUserMessages: [{ role: "user", content: "Turn 1", timestamp: Date.now() }],
+				retainedUserTurnIds: ["turn-1"],
+				onPayload: payload => {
+					const body = payload as { input: Array<Record<string, unknown>> };
+					const index = body.input.findIndex(item => JSON.stringify(item).includes("Turn 1"));
+					if (index >= 0) body.input.splice(index, 1);
+					return undefined;
+				},
+			}),
+		).rejects.toThrow("removed a retained user turn");
+	});
+
 	test("fails closed when a payload rewrite removes a retained user turn", async () => {
 		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
 		await expect(

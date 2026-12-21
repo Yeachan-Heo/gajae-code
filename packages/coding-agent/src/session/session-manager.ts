@@ -24061,9 +24061,18 @@ export class SessionManager {
 			if (compactionIndex >= 0 && firstKeptIndex >= 0) break;
 		}
 		const remote = activeCompaction.preserveData?.openaiRemoteCompaction;
-		const hasRemoteReplacement = isRecord(remote) && Array.isArray(remote.replacementHistory);
+		const remoteProvider =
+			isRecord(remote) && typeof remote.provider === "string" && remote.provider.length > 0
+				? remote.provider
+				: undefined;
+		const hasRemoteReplacement =
+			remoteProvider !== undefined && isRecord(remote) && Array.isArray(remote.replacementHistory);
+		// Codex replacement history carries retained user turns but not the kept assistant/tool tail,
+		// so the kept range must still be materialized rather than treated as fully covered.
+		const remoteCoversKeptMessages = hasRemoteReplacement && remoteProvider !== "openai-codex";
 		for (let i = 0; i < pathEntries.length; i++) {
-			const covered = i < compactionIndex && (hasRemoteReplacement || (firstKeptIndex >= 0 && i < firstKeptIndex));
+			const covered =
+				i < compactionIndex && (remoteCoversKeptMessages || (firstKeptIndex >= 0 && i < firstKeptIndex));
 			pathEntries[i] = this.#entryForProviderContext(
 				pathEntries[i],
 				covered ? "covered" : undefined,

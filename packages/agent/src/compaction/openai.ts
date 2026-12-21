@@ -941,9 +941,14 @@ async function streamCodexInlineCompaction(
 		? AbortSignal.any([signal, requestAbortController.signal])
 		: requestAbortController.signal;
 	const idleTimeoutMs = getOpenAIStreamIdleTimeoutMs(model.provider, model.id);
+	// Snapshot the original input before invoking the payload hook. Legacy handlers may mutate
+	// the body in place, so reconciling against the mutated body would lose the pre-hook
+	// candidates and persist content the final outbound request no longer contains.
+	const preInput = structuredClone(
+		(body.input as Array<Record<string, unknown>>).filter(item => item.type !== "compaction_trigger"),
+	);
 	const replacedBody = onPayload ? await onPayload(body, model, undefined, signal) : undefined;
 	const outboundBody = validateCodexCompactionRequestBody(replacedBody ?? body);
-	const preInput = (body.input as Array<Record<string, unknown>>).filter(item => item.type !== "compaction_trigger");
 	const finalInput = (outboundBody.input as Array<Record<string, unknown>>).filter(
 		item => item.type !== "compaction_trigger",
 	);

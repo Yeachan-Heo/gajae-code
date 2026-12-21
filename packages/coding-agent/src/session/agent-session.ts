@@ -32138,31 +32138,67 @@ export class AgentSession {
 		messageEntryIds?: ReadonlyMap<AgentMessage, string>,
 	): Promise<CompactionProviderContext> {
 		const messages = retained.length > 0 ? [...summarized, ...retained] : summarized;
+		const provenanceSymbol = Symbol("gjcCompactionSourceEntryId");
 		const sourceIdByMessage = new Map<AgentMessage, string>();
 		const sourceIdBySignature = new Map<string, string | null>();
-		for (const message of messages) {
+		const sourceIdByTimestamp = new Map<string, string | null>();
+		const timestampKey = (message: AgentMessage): string | undefined => {
+			const timestamp = (message as { timestamp?: unknown }).timestamp;
+			return typeof timestamp === "number" && Number.isFinite(timestamp)
+				? `${message.role}:${timestamp}`
+				: undefined;
+		};
+		const messagesWithProvenance = messages.map(message => {
 			const entryId = messageEntryIds?.get(message) ?? getSessionMessageEntryId(message);
-			if (!entryId) continue;
+			const key = timestampKey(message);
+			if (key) {
+				const existing = sourceIdByTimestamp.get(key);
+				sourceIdByTimestamp.set(key, existing === undefined ? (entryId ?? null) : null);
+			}
+			if (!entryId) return message;
 			sourceIdByMessage.set(message, entryId);
 			const signature = JSON.stringify(message);
 			const existing = sourceIdBySignature.get(signature);
 			sourceIdBySignature.set(signature, existing === undefined ? entryId : null);
+			// Carry the source entry id on an enumerable symbol so context handlers that clone
+			// via spread (`{ ...message, content }`) preserve provenance across rewrites.
+			const stamped = { ...message } as AgentMessage;
+			Object.defineProperty(stamped, provenanceSymbol, {
+				value: entryId,
+				enumerable: true,
+				configurable: true,
+				writable: true,
+			});
+			sourceIdByMessage.set(stamped, entryId);
+			associateSessionMessageEntryId(stamped, entryId);
+			return stamped;
+		});
+		const transformedMessages = await this.#transformContext(messagesWithProvenance, signal);
+		const carriedEntryIds = new Map<AgentMessage, string>();
+		for (const message of transformedMessages) {
+			const carried = (message as unknown as Record<symbol, unknown>)[provenanceSymbol];
+			if (typeof carried !== "string") continue;
+			carriedEntryIds.set(message, carried);
+			delete (message as unknown as Record<symbol, unknown>)[provenanceSymbol];
 		}
-		const transformedMessages = await this.#transformContext(messages, signal);
 		const converted = await this.#convertToLlm(transformedMessages);
 		// Retained Codex history is serialized from these transformed messages, so a context
 		// handler that rewrote or redacted a kept user turn is what later replay restores.
 		const retainedSourceMessages = transformedMessages.filter(isUserAuthoredQueuedMessage);
 		const retainedUserMessages = await this.#convertToLlm(retainedSourceMessages);
 		// Carry source entry identity with the transformed messages: object identity survives
-		// reordering (including the built-in no-op), and unique content matches cloned messages.
+		// reordering (including the built-in no-op), carried symbols survive spread clones,
+		// unique content matches unchanged clones, and a unique source timestamp covers
+		// security-boundary deep clones (such as function hooks) that drop symbols.
 		// Ambiguous or rewritten turns omit provenance instead of guessing by position.
 		const retainedUserEntryIds = retainedSourceMessages.map(message => {
-			const direct = sourceIdByMessage.get(message);
+			const direct = sourceIdByMessage.get(message) ?? carriedEntryIds.get(message);
 			if (direct) return direct;
 			const signature = JSON.stringify(message);
 			const matched = sourceIdBySignature.get(signature);
-			return matched === null ? undefined : matched;
+			if (matched !== undefined) return matched ?? undefined;
+			const key = timestampKey(message);
+			return key ? (sourceIdByTimestamp.get(key) ?? undefined) : undefined;
 		});
 		return {
 			context: {
