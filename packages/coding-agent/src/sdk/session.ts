@@ -2661,7 +2661,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			modelFallbackMessage = `Model ${configuredDefaultPatterns.join(" -> ")} not found`;
 		}
 		const persistedProfileName =
-			persistedDefaultChain?.origin === "profile-activation" ? persistedDefaultChain.identity : undefined;
+			!interruptedMaterialization && persistedDefaultChain?.origin === "profile-activation"
+				? persistedDefaultChain.identity
+				: undefined;
 		const resolvedPersistedProfileName = persistedProfileName
 			? resolveModelProfileName(persistedProfileName, persistedProfiles)
 			: undefined;
@@ -2716,6 +2718,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					skips: Array<{ selector: string; reason: string }>;
 			  }
 			| undefined;
+		let recoveredMaterializationDefaultChain:
+			| {
+					entries: string[];
+					activeIndex: number;
+					skips: Array<{ selector: string; reason: string }>;
+			  }
+			| undefined;
 		// If session has data, restore its configured default chain rather than the
 		// scalar runtime model, which may be a stale fallback from the prior run.
 		if (!hasExplicitModel && !model && hasExistingSession && defaultModelEntries.length > 0) {
@@ -2754,6 +2763,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// another provider would strand it without any error.
 				if (model && preferredCredentialProvider && model.provider !== preferredCredentialProvider) {
 					model = undefined;
+				}
+				if (model && interruptedMaterialization) {
+					recoveredMaterializationDefaultChain = {
+						entries: [...defaultModelEntries],
+						activeIndex: restoredDefaultResolution.activeIndex,
+						skips: [...restoredDefaultResolution.skips],
+					};
 				}
 				savedDefaultWasUnresolved = !model;
 				if (!model && resumeModelBehavior !== "useCurrentDefault") {
@@ -2817,6 +2833,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// defaultRoleSpec.model already comes from modelRegistry.getAvailable(),
 				// so re-validating auth here just repeats the expensive lookup path.
 				model = settingsDefaultModel;
+				if (interruptedMaterialization && defaultModelEntries.length > 0) {
+					recoveredMaterializationDefaultChain = {
+						entries: [...defaultModelEntries],
+						activeIndex: 0,
+						skips: [],
+					};
+				}
 			});
 		}
 
@@ -4986,6 +5009,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				(!preferredCredentialProvider || restoredAfterExtensions.model.provider === preferredCredentialProvider)
 			) {
 				model = restoredAfterExtensions.model;
+				if (interruptedMaterialization && defaultModelEntries.length > 0) {
+					recoveredMaterializationDefaultChain = {
+						entries: [...defaultModelEntries],
+						activeIndex: restoredAfterExtensions.activeIndex,
+						skips: [...restoredAfterExtensions.skips],
+					};
+				}
 				retainedRecoveryBindingsAfterLateRestore = savedDefaultWasUnresolved;
 				if (options.thinkingLevel !== undefined) {
 					thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
@@ -5042,6 +5072,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							thinkingLevel = resolveThinkingLevelForModel(model, recoveredLevel);
 						}
 						recoveredSessionDefault = recovery;
+						recoveredMaterializationDefaultChain = undefined;
 						startupActiveModelProfile = undefined;
 						modelFallbackMessage =
 							"Saved session model is no longer registered; restored the durable default preset instead.";
@@ -6498,6 +6529,24 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Defer profile activation until explicit model pin validation occurs (#5919).
 		if (!options.deferModelProfileActivation) {
 			session.setActiveModelProfile(startupActiveModelProfile);
+		}
+		// Materialization committed the new default chain before the interrupted session append.
+		// Make that chain effective for the first turn; read-only snapshots keep it in memory only.
+		if (interruptedMaterialization && !hasExplicitModel && model && !recoveredSessionDefault) {
+			const entries =
+				recoveredMaterializationDefaultChain?.entries ??
+				(defaultModelEntries.length === 0 ? settingsDefaultEntries : undefined);
+			if (entries && entries.length > 0) {
+				const activeIndex = recoveredMaterializationDefaultChain?.activeIndex ?? 0;
+				const skips = recoveredMaterializationDefaultChain?.skips ?? [];
+				if (sessionManager.isReadOnlySnapshot()) {
+					session.installRecoveredDefaultFallbackChain(entries, undefined, activeIndex, skips, {
+						emitResolutionEvent: false,
+					});
+				} else {
+					session.setConfiguredModelChain("default", entries, "modelRoles");
+				}
+			}
 		}
 		if (retainedRecoveryBindingsAfterLateRestore) session.markStartupRecoveryBindingsRequired();
 		if (recoveredSessionDefault)

@@ -38190,6 +38190,7 @@ export class AgentSession {
 			let recoveredDefaultChainMessage: string | undefined;
 			let recoveredThinkingLevel: ThinkingLevel | undefined;
 			let durableDefaultRecoveryError: string | undefined;
+			let pendingRecoveredDefaultChain: readonly string[] | undefined;
 			let transitionCleanupCommitted = false;
 			let sessionIdentityRekeyed = false;
 			let exactRetirement: PreparedExactMcpRetirement | undefined = conventionalRetirement;
@@ -38325,7 +38326,7 @@ export class AgentSession {
 						preserveDefaultConfiguredChain: true,
 						force: true,
 					});
-				const settingsDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
+				let settingsDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
 				// Profile materialization commits durable ownership and role settings
 				// first, then appends the matching session chain. A crash in that window
 				// leaves the pre-materialization chain next to the already-committed
@@ -38339,7 +38340,7 @@ export class AgentSession {
 					materializationReceiptDigest !== undefined
 						? readConfiguredModelChainEntryId(this.sessionManager.getBranch(), "default")
 						: undefined;
-				const persistedChainIsStale = isInterruptedModelProfileMaterialization({
+				let persistedChainIsStale = isInterruptedModelProfileMaterialization({
 					sessionId: this.sessionManager.getSessionId(),
 					persistedChain: configuredDefaultChain,
 					persistedChainEntryId,
@@ -38350,12 +38351,24 @@ export class AgentSession {
 					receiptDigest: materializationReceiptDigest,
 					currentDefaultEntries: settingsDefaultEntries,
 				});
-				if (
-					persistedChainIsStale &&
-					!this.#recoveryPublicationBlocked() &&
-					!this.sessionManager.isReadOnlySnapshot()
-				) {
-					this.setConfiguredModelChain("default", settingsDefaultEntries, "modelRoles");
+				if (persistedChainIsStale && (!switchingToDifferentSession || retainsDurableProfileLayer)) {
+					this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true, force: true });
+					settingsDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
+					persistedChainIsStale = isInterruptedModelProfileMaterialization({
+						sessionId: this.sessionManager.getSessionId(),
+						persistedChain: configuredDefaultChain,
+						persistedChainEntryId,
+						ownership:
+							materializationReceiptDigest !== undefined
+								? readDurableModelProfileOwnership(this.settings)
+								: undefined,
+						receiptDigest: materializationReceiptDigest,
+						currentDefaultEntries: settingsDefaultEntries,
+					});
+				}
+				if (persistedChainIsStale) {
+					targetActiveModelProfile = undefined;
+					targetProfileRuntimeInstalled = false;
 				}
 				const defaultEntries =
 					resumeModelBehavior === "useCurrentDefault" || persistedChainIsStale
@@ -38384,9 +38397,28 @@ export class AgentSession {
 						},
 					);
 					assertStagedAuditSource();
-					let controller = this.#defaultFallbackChain();
-					this.seedDefaultFallbackResolution(resolution.activeIndex, resolution.skips);
+					let controller: FallbackChainController;
+					if (persistedChainIsStale) {
+						this.installRecoveredDefaultFallbackChain(
+							defaultEntries,
+							undefined,
+							resolution.activeIndex,
+							resolution.skips,
+						);
+						controller = this.#defaultFallbackChain(false);
+					} else {
+						controller = this.#defaultFallbackChain();
+						this.seedDefaultFallbackResolution(resolution.activeIndex, resolution.skips);
+					}
 					let resolvedModel = resolution.model;
+					if (
+						resolvedModel &&
+						persistedChainIsStale &&
+						!this.#recoveryPublicationBlocked() &&
+						!this.sessionManager.isReadOnlySnapshot()
+					) {
+						pendingRecoveredDefaultChain = [...defaultEntries];
+					}
 					if (!resolvedModel) {
 						if (resumeModelBehavior === "keepSessionModel") {
 							try {
@@ -38549,9 +38581,17 @@ export class AgentSession {
 				} else {
 					await conventionalRetirement?.abort();
 				}
+				const persistRecoveredDefaultChain = (): void => {
+					if (!pendingRecoveredDefaultChain) return;
+					const entries = pendingRecoveredDefaultChain;
+					pendingRecoveredDefaultChain = undefined;
+					if (this.#recoveryPublicationBlocked() || this.sessionManager.isReadOnlySnapshot()) return;
+					this.setConfiguredModelChain("default", entries, "modelRoles");
+				};
 				let cleanupFailure: { error: unknown } | undefined;
 				if (switchingToDifferentSession) {
 					assertStagedAuditTranscript();
+					persistRecoveredDefaultChain();
 					const predecessorEndpointId = this.#asyncJobEndpointId(
 						previousSessionState.sessionId,
 						previousSessionState.sessionFile,
@@ -38638,6 +38678,8 @@ export class AgentSession {
 					} catch (error) {
 						cleanupFailure = { error };
 					}
+				} else {
+					persistRecoveredDefaultChain();
 				}
 				// Cleanup failure alone does not invalidate a committed, fully rebound runtime.
 				try {

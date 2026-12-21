@@ -1,0 +1,446 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
+import { Agent } from "@gajae-code/agent-core";
+import type { Api, AssistantMessage, Model } from "@gajae-code/ai";
+import { unregisterCustomApis } from "@gajae-code/ai/api-registry";
+import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import { materializeActiveModelProfileAssignments } from "@gajae-code/coding-agent/config/model-profile-activation";
+import { ModelRegistry, type ProviderConfigInput } from "@gajae-code/coding-agent/config/model-registry";
+import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { AgentRegistry } from "@gajae-code/coding-agent/registry/agent-registry";
+import { createAgentSession } from "@gajae-code/coding-agent/sdk";
+import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
+import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
+import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { TempDir } from "@gajae-code/utils";
+
+const PROVIDER = "materialization-recovery";
+const API = "materialization-recovery-api" as Api;
+const SOURCE_ID = "sdk-materialization-recovery-test";
+
+const selector = (model: Model<Api>) => `${model.provider}/${model.id}`;
+
+let tempDir: TempDir;
+let authStorage: AuthStorage;
+let modelRegistry: ModelRegistry;
+let requestedModels: string[] = [];
+let shouldFailModel: (model: Model<Api>) => boolean = () => false;
+const sessions: AgentSession[] = [];
+const targetSessions: AgentSession[] = [];
+
+function registerProvider(target: ModelRegistry): void {
+	const models: NonNullable<ProviderConfigInput["models"]> = [
+		["old-head", "Old Head"],
+		["old-fallback", "Old Fallback"],
+		["new-head", "New Head"],
+		["new-fallback", "New Fallback"],
+	].map(([id, name]) => ({
+		id: id!,
+		name: name!,
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 128_000,
+		maxTokens: 8_192,
+	}));
+	target.registerProvider(
+		PROVIDER,
+		{
+			baseUrl: "http://127.0.0.1:9/v1",
+			api: API,
+			apiKey: "test-key",
+			models,
+			streamSimple: (model, _context, _options) => {
+				requestedModels.push(selector(model));
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					const failed = shouldFailModel(model);
+					const message: AssistantMessage = {
+						role: "assistant",
+						content: [{ type: "text", text: failed ? "discarded" : "recovered" }],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: {
+							input: 0,
+							output: failed ? 0 : 1,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: failed ? 0 : 1,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: failed ? "error" : "stop",
+						...(failed
+							? {
+									errorMessage: "rate limit exceeded",
+									errorStatus: 429,
+									transportFailure: { kind: "transport" as const, status: 429 },
+								}
+							: {}),
+						timestamp: Date.now(),
+					};
+					stream.push({ type: "start", partial: message });
+					if (failed) {
+						stream.push({ type: "text_delta", contentIndex: 0, delta: "discarded", partial: message });
+						stream.push({ type: "error", reason: "error", error: message });
+					} else {
+						stream.push({ type: "text_start", contentIndex: 0, partial: message });
+						stream.push({ type: "text_delta", contentIndex: 0, delta: "recovered", partial: message });
+						stream.push({ type: "done", reason: "stop", message });
+					}
+				});
+				return stream;
+			},
+		},
+		SOURCE_ID,
+	);
+}
+
+function model(id: string): Model<Api> {
+	const found =
+		modelRegistry.find(PROVIDER, id) ??
+		modelRegistry.getAll().find(candidate => candidate.provider === PROVIDER && candidate.id === id);
+	if (!found) throw new Error(`Missing test model ${PROVIDER}/${id}`);
+	return found;
+}
+
+function recoverySettings(): Settings {
+	return Settings.isolated({
+		"compaction.enabled": false,
+		"sessionMemory.mode": "off",
+		"fallback.maxAttempts": 1,
+		"fallback.circuitCooldownMs": 0,
+		"retry.baseDelayMs": 1,
+		"todo.reminders": false,
+	});
+}
+
+async function createInterruptedTarget(input: {
+	settings: Settings;
+	oldModel: Model<Api>;
+	oldChain: readonly string[];
+	newChain: readonly string[];
+	oldOrigin?: string;
+	oldIdentity?: string;
+	profileName?: string;
+}): Promise<{ file: string; sessionId: string; target: AgentSession }> {
+	const target = new AgentSession({
+		agent: new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: input.oldModel, systemPrompt: ["Test"], tools: [], messages: [] },
+		}),
+		sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+		settings: input.settings,
+		modelRegistry,
+	});
+	targetSessions.push(target);
+	await target.setModel(input.oldModel, "default", { cause: "restore" });
+	target.agent.appendMessage({ role: "user", content: "saved resume message", timestamp: Date.now() });
+	target.setConfiguredModelChain("default", input.oldChain, input.oldOrigin ?? "modelRoles", input.oldIdentity);
+	const file = target.sessionFile;
+	if (!file) throw new Error("Expected persisted target session");
+	await target.sessionManager.ensureOnDisk();
+	await target.sessionManager.flush();
+
+	const previousChain = target.getConfiguredModelChainState("default");
+	if (!previousChain) throw new Error("Expected persisted configured default chain");
+	const nextDefault = [...input.newChain];
+	const profileName = input.profileName ?? "resume-materialization-profile";
+	input.settings.override("modelRoles", { default: nextDefault });
+	const crashSession = {
+		sessionId: target.sessionManager.getSessionId(),
+		sessionManager: target.sessionManager,
+		model: input.oldModel,
+		thinkingLevel: target.thinkingLevel,
+		modelRegistry,
+		getMaterializableModelProfile: () => profileName,
+		getActiveModelProfile: () => profileName,
+		getConfiguredModelChain: () => previousChain.entries,
+		getConfiguredModelChainState: () => previousChain,
+		setConfiguredModelChain: () => {
+			throw new Error("simulated crash after durable settings commit");
+		},
+		dispose: async () => {},
+	};
+	await expect(
+		materializeActiveModelProfileAssignments({
+			session: crashSession,
+			settings: input.settings,
+			assignments: new Map([["default", nextDefault]]),
+		}),
+	).rejects.toMatchObject({ code: "model_profile_apply_committed" });
+	input.settings.clearOverride("modelRoles");
+	input.settings.clearOverride("task.agentModelOverrides");
+	return { file, sessionId: target.sessionManager.getSessionId(), target };
+}
+
+async function createSdkSessionWithManager(manager: SessionManager, settings: Settings): Promise<AgentSession> {
+	const created = await createAgentSession({
+		cwd: tempDir.path(),
+		agentDir: tempDir.path(),
+		authStorage,
+		modelRegistry,
+		settings,
+		sessionManager: manager,
+		agentId: `materialization-recovery-${crypto.randomUUID()}`,
+		agentRegistry: new AgentRegistry(),
+		disableExtensionDiscovery: true,
+		extensions: [],
+		skills: [],
+		rules: [],
+		contextFiles: [],
+		promptTemplates: [],
+		slashCommands: [],
+		enableMCP: false,
+		enableLsp: false,
+		toolNames: [],
+		skipPythonPreflight: true,
+		deferOptionalModelRefresh: true,
+	});
+	// SDK startup reloads the static catalog. Install the test transport for the request phase.
+	registerProvider(modelRegistry);
+	return created.session;
+}
+
+async function createSdkColdSession(sessionFile: string, settings: Settings): Promise<AgentSession> {
+	const manager = await SessionManager.open(sessionFile);
+	return createSdkSessionWithManager(manager, settings);
+}
+
+async function openRecoverySwitchSession(settings: Settings, initialModel: Model<Api>): Promise<AgentSession> {
+	const session = new AgentSession({
+		agent: new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: initialModel, systemPrompt: ["Test"], tools: [], messages: [] },
+		}),
+		sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+		settings,
+		modelRegistry,
+	});
+	sessions.push(session);
+	return session;
+}
+
+function lastAssistantMessage(session: AgentSession): AssistantMessage {
+	const last = session.messages.at(-1);
+	if (last?.role !== "assistant") throw new Error("Expected a final assistant message");
+	return last;
+}
+
+describe("SDK model-profile materialization recovery", () => {
+	beforeEach(async () => {
+		tempDir = TempDir.createSync("@sdk-materialization-recovery-");
+		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
+		authStorage.setRuntimeApiKey(PROVIDER, "test-key");
+		modelRegistry = new ModelRegistry(authStorage);
+		requestedModels = [];
+		shouldFailModel = () => false;
+		registerProvider(modelRegistry);
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+	});
+
+	afterEach(async () => {
+		while (sessions.length > 0) await sessions.pop()?.dispose();
+		while (targetSessions.length > 0) await targetSessions.pop()?.dispose();
+		unregisterCustomApis(SOURCE_ID);
+		vi.restoreAllMocks();
+		authStorage.close();
+		tempDir.removeSync();
+	});
+
+	it("runs the recovered multi-chain on the first request for SDK cold open and switch", async () => {
+		const oldHead = model("old-head");
+		const oldFallback = model("old-fallback");
+		const newHead = model("new-head");
+		const newFallback = model("new-fallback");
+		const oldChain = [selector(oldHead), selector(oldFallback)];
+		const newChain = [selector(newHead), selector(newFallback)];
+		shouldFailModel = candidate => candidate.id !== newFallback.id;
+
+		const coldSettings = recoverySettings();
+		const coldTarget = await createInterruptedTarget({
+			settings: coldSettings,
+			oldModel: oldHead,
+			oldChain,
+			newChain,
+		});
+		const cold = await createSdkColdSession(coldTarget.file, coldSettings);
+		sessions.push(cold);
+		expect(cold.model?.id).toBe(newHead.id);
+		expect(cold.getConfiguredModelChain("default")).toEqual(newChain);
+		expect(cold.getActiveModelProfile()).toBeUndefined();
+
+		requestedModels = [];
+		await cold.prompt("first recovered request");
+		await cold.waitForIdle();
+		expect(requestedModels).toEqual([selector(newHead), selector(newFallback)]);
+		expect(cold.model?.id).toBe(newFallback.id);
+		expect(lastAssistantMessage(cold)).toMatchObject({
+			content: [{ type: "text", text: "recovered" }],
+			stopReason: "stop",
+		});
+
+		const switchSettings = recoverySettings();
+		const switchTarget = await createInterruptedTarget({
+			settings: switchSettings,
+			oldModel: oldHead,
+			oldChain,
+			newChain,
+		});
+		const switching = await openRecoverySwitchSession(switchSettings, oldHead);
+		expect(await switching.switchSession(switchTarget.file)).toBe(true);
+		expect(switching.model?.id).toBe(newHead.id);
+		expect(switching.getConfiguredModelChain("default")).toEqual(newChain);
+		expect(switching.getActiveModelProfile()).toBeUndefined();
+
+		requestedModels = [];
+		await switching.prompt("first recovered request");
+		await switching.waitForIdle();
+		expect(requestedModels).toEqual([selector(newHead), selector(newFallback)]);
+		expect(switching.model?.id).toBe(newFallback.id);
+		expect(lastAssistantMessage(switching)).toMatchObject({
+			content: [{ type: "text", text: "recovered" }],
+			stopReason: "stop",
+		});
+	});
+
+	it("does not revive a cleared profile identity on SDK cold open or switch", async () => {
+		const oldHead = model("old-head");
+		const newHead = model("new-head");
+		const newFallback = model("new-fallback");
+		const oldChain = [selector(oldHead)];
+		const newChain = [selector(newHead), selector(newFallback)];
+
+		const coldSettings = recoverySettings();
+		const coldTarget = await createInterruptedTarget({
+			settings: coldSettings,
+			oldModel: oldHead,
+			oldChain,
+			newChain,
+			oldOrigin: "profile-activation",
+			oldIdentity: "codex-medium",
+			profileName: "codex-medium",
+		});
+		const cold = await createSdkColdSession(coldTarget.file, coldSettings);
+		sessions.push(cold);
+		expect(cold.getActiveModelProfile()).toBeUndefined();
+		expect(cold.getConfiguredModelChainState("default")).toMatchObject({
+			entries: newChain,
+			origin: "modelRoles",
+			explicitHead: true,
+		});
+		expect(cold.getConfiguredModelChainState("default")?.identity).toBeUndefined();
+
+		const switchSettings = recoverySettings();
+		const switchTarget = await createInterruptedTarget({
+			settings: switchSettings,
+			oldModel: oldHead,
+			oldChain,
+			newChain,
+			oldOrigin: "profile-activation",
+			oldIdentity: "codex-medium",
+			profileName: "codex-medium",
+		});
+		const switching = await openRecoverySwitchSession(switchSettings, oldHead);
+		expect(await switching.switchSession(switchTarget.file)).toBe(true);
+		expect(switching.getActiveModelProfile()).toBeUndefined();
+		expect(switching.getConfiguredModelChainState("default")).toMatchObject({
+			entries: newChain,
+			origin: "modelRoles",
+			explicitHead: true,
+		});
+		expect(switching.getConfiguredModelChainState("default")?.identity).toBeUndefined();
+	});
+
+	it("keeps read-only runtime recovery equal to the persisted chain without writing", async () => {
+		const oldHead = model("old-head");
+		const oldFallback = model("old-fallback");
+		const newHead = model("new-head");
+		const newFallback = model("new-fallback");
+		const oldChain = [selector(oldHead), selector(oldFallback)];
+		const newChain = [selector(newHead), selector(newFallback)];
+
+		const settings = recoverySettings();
+		const target = await createInterruptedTarget({
+			settings,
+			oldModel: oldHead,
+			oldChain,
+			newChain,
+			oldOrigin: "profile-activation",
+			oldIdentity: "codex-medium",
+			profileName: "codex-medium",
+		});
+		const before = await Bun.file(target.file).text();
+		const manager = await SessionManager.openReadOnlySnapshot(target.file);
+		try {
+			const cold = await createSdkSessionWithManager(manager, settings);
+			sessions.push(cold);
+			expect(cold.model?.id).toBe(newHead.id);
+			expect(cold.getConfiguredModelChain("default")).toEqual(oldChain);
+			expect(cold.getDefaultFallbackRuntimeState().chain.entries).toEqual(newChain);
+			expect(cold.getActiveModelProfile()).toBeUndefined();
+			expect(await Bun.file(target.file).text()).toBe(before);
+		} finally {
+			await manager.close();
+		}
+
+		const switchSettings = recoverySettings();
+		const switchTarget = await createInterruptedTarget({
+			settings: switchSettings,
+			oldModel: oldHead,
+			oldChain,
+			newChain,
+			oldOrigin: "profile-activation",
+			oldIdentity: "codex-medium",
+			profileName: "codex-medium",
+		});
+		const switchBefore = await Bun.file(switchTarget.file).text();
+		const switching = await openRecoverySwitchSession(switchSettings, oldHead);
+		vi.spyOn(switching.sessionManager, "isReadOnlySnapshot").mockReturnValue(true);
+		const setConfiguredChain = vi.spyOn(switching, "setConfiguredModelChain");
+		expect(await switching.switchSession(switchTarget.file)).toBe(true);
+		expect(switching.model?.id).toBe(newHead.id);
+		expect(switching.getActiveModelProfile()).toBeUndefined();
+		expect(switching.getDefaultFallbackRuntimeState().chain.entries).toEqual(newChain);
+		expect(setConfiguredChain).not.toHaveBeenCalled();
+		expect(await Bun.file(switchTarget.file).text()).toBe(switchBefore);
+	});
+
+	it("leaves the target transcript unchanged when recovered model resolution fails", async () => {
+		const oldHead = model("old-head");
+		const oldFallback = model("old-fallback");
+		const oldChain = [selector(oldHead), selector(oldFallback)];
+		const missingChain = ["missing-provider/missing-head", "missing-provider/missing-fallback"];
+
+		const switchSettings = recoverySettings();
+		const switchTarget = await createInterruptedTarget({
+			settings: switchSettings,
+			oldModel: oldHead,
+			oldChain,
+			newChain: missingChain,
+		});
+		const switchBefore = await Bun.file(switchTarget.file).text();
+		const switching = await openRecoverySwitchSession(switchSettings, oldHead);
+		expect(await switching.switchSession(switchTarget.file)).toBe(false);
+		expect(switching.model?.id).toBe(oldHead.id);
+		expect(await Bun.file(switchTarget.file).text()).toBe(switchBefore);
+
+		const coldSettings = recoverySettings();
+		const coldTarget = await createInterruptedTarget({
+			settings: coldSettings,
+			oldModel: oldHead,
+			oldChain,
+			newChain: missingChain,
+		});
+		const coldBefore = await Bun.file(coldTarget.file).text();
+		try {
+			const cold = await createSdkColdSession(coldTarget.file, coldSettings);
+			sessions.push(cold);
+		} catch {
+			// A closed startup failure and a session with no resolved model both leave
+			// the transcript untouched.
+		}
+		expect(await Bun.file(coldTarget.file).text()).toBe(coldBefore);
+	});
+});
