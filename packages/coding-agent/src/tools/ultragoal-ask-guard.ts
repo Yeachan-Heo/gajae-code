@@ -85,7 +85,12 @@ export async function assertUltragoalAskAllowed(
 	// caller-declared tag alone never lifts the guard. AskTool still captures and
 	// authenticates the publication it records consent against.
 	if (selectsRalplanApprovalGate(pendingQuestions)) {
-		const resolution = await resolveRalplanCurrentFinal({ cwd, sessionId, agentDir });
+		const resolution = await resolveRalplanCurrentFinal({
+			cwd,
+			sessionId,
+			agentDir,
+			skipProjectSettings: context.skipProjectSettings === true,
+		});
 		if (resolution.ok) return;
 		throw new ToolError(`Ultragoal ask guard refused the ralplan execution approval: ${resolution.refusal.reason}`);
 	}

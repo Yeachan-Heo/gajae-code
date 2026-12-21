@@ -83,6 +83,8 @@ export interface RalplanCurrentFinalInput {
 	sessionId: string;
 	/** Optional agent dir for settings resolution. */
 	agentDir?: string;
+	/** Skip project-scope settings discovery (see resolveWorkflowSetting). */
+	skipProjectSettings?: boolean;
 }
 
 /**
@@ -185,7 +187,11 @@ export async function resolveRalplanCurrentFinal(
 			),
 		};
 	}
-	const autoHandoff = await resolveRalplanAutoHandoff(input.cwd, { agentDir: input.agentDir, executionBoundary });
+	const autoHandoff = await resolveRalplanAutoHandoff(input.cwd, {
+		agentDir: input.agentDir,
+		executionBoundary,
+		skipProjectSettings: input.skipProjectSettings === true,
+	});
 	if (autoHandoff.effectiveTarget !== "off") {
 		return {
 			ok: false,
