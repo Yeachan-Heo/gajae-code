@@ -566,6 +566,7 @@ async function applyStartupModelProfilesWithPolicy(
 			tolerateUnknownDefault?: boolean;
 			runtimeBindingsOnly?: boolean;
 			userSelectionRevision?: number;
+			projectSourcedDefault?: boolean;
 		} = {},
 	): Promise<boolean> => {
 		const isCurrent =
@@ -582,12 +583,19 @@ async function applyStartupModelProfilesWithPolicy(
 						modelRegistry: args.modelRegistry,
 						settings: args.settings,
 						profileName,
+						...(options.projectSourcedDefault ? { projectSourcedDefault: true } : {}),
 					},
 					isCurrent,
 				);
 			} else {
 				await activateModelProfile(
-					{ session: args.session, modelRegistry: args.modelRegistry, settings: args.settings, profileName },
+					{
+						session: args.session,
+						modelRegistry: args.modelRegistry,
+						settings: args.settings,
+						profileName,
+						...(options.projectSourcedDefault ? { projectSourcedDefault: true } : {}),
+					},
 					{
 						persistDefault,
 						thinkingLevelOverride: options.thinkingLevelOverride,
@@ -641,6 +649,11 @@ async function applyStartupModelProfilesWithPolicy(
 	// deferred `--model <pattern>` path resolved inside createAgentSession.
 	const explicitModel = args.parsedArgs.model ? (args.startupModel ?? args.session.model) : undefined;
 	const defaultProfile = args.settings.get("modelProfile.default");
+	const defaultProfileResolution = args.settings.getResolutionSnapshot()["modelProfile.default"];
+	const defaultProfileProjectSourced =
+		defaultProfile !== undefined &&
+		defaultProfileResolution.origin === "project" &&
+		defaultProfileResolution.layers.includes("project");
 	const preferCachedProfiles =
 		(args.preferCachedModels === true && args.parsedArgs.mpreset !== undefined) ||
 		(args.preferCachedDefaultProfile === true && defaultProfile !== undefined);
@@ -664,6 +677,7 @@ async function applyStartupModelProfilesWithPolicy(
 						onUnknownDefault !== undefined || (allowMissingDefault && tolerateDefaultProfileFailure),
 					runtimeBindingsOnly: args.session.hasRecoveredDefaultFallbackChain(),
 					userSelectionRevision,
+					projectSourcedDefault: defaultProfileProjectSourced,
 				})) && applied;
 		}
 		if (args.parsedArgs.mpreset && (!profileNames || profileNames.has(args.parsedArgs.mpreset))) {
