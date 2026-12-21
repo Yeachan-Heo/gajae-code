@@ -17,6 +17,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AssistantMessage, Message } from "@gajae-code/ai";
 import { createMockModel, registerMockApi } from "@gajae-code/ai/providers/mock";
+import { sanitizeDisplayLine } from "@gajae-code/utils";
 import { Settings } from "../src/config/settings";
 import { runPrintMode } from "../src/modes/print-mode";
 import { createAgentSession } from "../src/sdk";
@@ -39,8 +40,8 @@ function git(cwd: string, args: string[]): string {
 	return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
 }
 
-function initRepo(): string {
-	const repo = tempDir("repo");
+function initRepoAt(repo: string): string {
+	mkdirSync(repo, { recursive: true });
 	git(repo, ["init", "-q"]);
 	git(repo, ["config", "user.email", "test@example.com"]);
 	git(repo, ["config", "user.name", "test"]);
@@ -48,6 +49,10 @@ function initRepo(): string {
 	git(repo, ["add", "."]);
 	git(repo, ["commit", "-qm", "init"]);
 	return repo;
+}
+
+function initRepo(): string {
+	return initRepoAt(tempDir("repo"));
 }
 
 function makeAssistantMessage(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
@@ -124,6 +129,9 @@ function createTrackingSession(options: {
 	};
 	const session = {
 		configWarnings: [],
+		agent: {
+			beforeToolCall: undefined as ((context: unknown, signal?: AbortSignal) => unknown) | undefined,
+		},
 		state: { messages },
 		sessionManager: {
 			getHeader: () => undefined,
@@ -817,11 +825,11 @@ describe("print-mode recoverable patch on exhausted 429", () => {
 		expect([...streams.stdout, ...streams.stderr].join("")).not.toContain("Recoverable patch");
 	});
 
-	it("recovers a statusless failure only with a structured rate-limit classification", async () => {
+	it("does not recover a statusless failure with a structured rate-limit classification", async () => {
 		const repo = initRepo();
 		const patchPath = path.join(tempDir("patch"), "recovered.patch");
 		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
-		installStreamMocks();
+		const streams = installStreamMocks();
 		const tracking = createTrackingSession({
 			cwd: repo,
 			onPrompt: append => {
@@ -844,7 +852,91 @@ describe("print-mode recoverable patch on exhausted 429", () => {
 		await runPrintMode(tracking.session, { mode: "text", initialMessage: "do work" });
 
 		expect(process.exitCode).toBe(1);
+		expect(existsSync(patchPath)).toBe(false);
+		expect([...streams.stdout, ...streams.stderr].join("")).not.toContain("Recoverable patch");
+	});
+
+	it("captures a nested repository baseline before a pre-move tool write", async () => {
+		const nested = tempDir("outer-nested");
+		const nestedRepo = initRepoAt(path.join(nested, "repo"));
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		installStreamMocks();
+		const cwd = { value: nested };
+		let tracking: ReturnType<typeof createTrackingSession>;
+		const relativeTarget = path.relative(nested, path.join(nestedRepo, "tracked.txt"));
+		tracking = createTrackingSession({
+			cwd,
+			onPrompt: async (append, moveTo) => {
+				const agent = (
+					tracking.session as unknown as {
+						agent: { beforeToolCall?: (context: unknown, signal?: AbortSignal) => unknown };
+					}
+				).agent;
+				agent.beforeToolCall?.({ args: { path: relativeTarget } }, undefined);
+				writeFileSync(path.join(nestedRepo, "tracked.txt"), "line-1\nrun-edit\n");
+				await moveTo(nestedRepo);
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "text", initialMessage: "edit then move" });
+
+		expect(process.exitCode).toBe(1);
 		expect(existsSync(patchPath)).toBe(true);
 		expect(readFileSync(patchPath, "utf8")).toContain("+run-edit");
+	});
+
+	it("sanitizes workspace paths in multi-workspace diagnostics without altering JSON", async () => {
+		const outer = tempDir("outer");
+		const weirdRepo = initRepoAt(path.join(outer, "repo-\nforged-\x1b[2J"));
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		const streams = installStreamMocks();
+		const cwd = { value: outer };
+		const tracking = createTrackingSession({
+			cwd,
+			onPrompt: async (append, moveTo) => {
+				await moveTo(weirdRepo);
+				writeFileSync(path.join(weirdRepo, "tracked.txt"), "line-1\nrun-edit\n");
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "json", initialMessage: "move then fail" });
+
+		const events = streams.stdout
+			.join("")
+			.split("\n")
+			.filter(Boolean)
+			.map(
+				line =>
+					JSON.parse(line) as {
+						type?: string;
+						patches?: Array<{ workspace: string }>;
+						unavailable?: Array<{ workspace: string }>;
+					},
+			);
+		const recovered = events.find(event => event.type === "recoverable_patch");
+		expect(recovered?.patches?.[0]?.workspace).toBe(weirdRepo);
+		expect(recovered?.unavailable?.[0]?.workspace).toBe(outer);
+		const stderr = streams.stderr.join("");
+		expect(stderr).not.toContain(weirdRepo);
+		expect(stderr).not.toContain("\x1b[2J");
+		expect(stderr).toContain(sanitizeDisplayLine(weirdRepo));
 	});
 });

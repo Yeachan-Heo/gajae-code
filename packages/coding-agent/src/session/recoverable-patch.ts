@@ -406,6 +406,16 @@ function resolveRepoRoot(workspace: string): string | null {
 	}
 }
 
+/** Resolve the enclosing git worktree root for a path, or null outside a worktree. */
+export function resolveRecoverablePatchWorkspace(workspace: string): string | null {
+	try {
+		resolveTrustedGit();
+		return resolveRepoRoot(workspace);
+	} catch {
+		return null;
+	}
+}
+
 /**
  * Neutralize configured clean/smudge/process filters, excludes, order files, fsmonitor,
  * and index refresh for every recovery read. Mirrors `inertWorktreeOptions` in

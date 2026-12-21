@@ -6,17 +6,22 @@
  * - `gjc --mode json "prompt"` - JSON event stream
  */
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, mkdtempSync, openSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+	closeSync,
+	constants,
+	mkdtempSync,
+	openSync,
+	realpathSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
-import {
-	type AssistantMessage,
-	type ImageContent,
-	isContextOverflow,
-	PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE,
-} from "@gajae-code/ai/core";
-import { isKnownSinkPeerClosedError, logger, sanitizeText } from "@gajae-code/utils";
+import { type AssistantMessage, type ImageContent, isContextOverflow } from "@gajae-code/ai/core";
+import { isKnownSinkPeerClosedError, logger, sanitizeDisplayLine, sanitizeText } from "@gajae-code/utils";
 import { projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { loadSlashCommands } from "../extensibility/slash-commands";
 import type { AgentSession } from "../session/agent-session";
@@ -34,6 +39,7 @@ import {
 	type RecoverablePatchBaseline,
 	type RecoverablePatchScope,
 	recoveryTempBase,
+	resolveRecoverablePatchWorkspace,
 	trustedRecoverablePatchFile,
 } from "../session/recoverable-patch";
 import { getSessionMessageEntryId } from "../session/session-manager";
@@ -144,32 +150,20 @@ function formatContextOverflowError(message: AssistantMessage, autoCompactionEna
 
 /**
  * A run that exhausted HTTP 429 retries ended with a provider rate-limit failure.
- * Detection is limited to the terminal failure path: a 429 that recovers leaves the
- * normal successful output untouched.
+ * Recovery is HTTP-429-only: a structured 429 status must be present. Statusless
+ * HTTP-200 SSE errors, even with a rate_limit provider diagnostic, and non-429
+ * statuses whose text mentions rate limits never trigger recovery. Detection is
+ * limited to the terminal failure path: a 429 that recovers leaves the normal
+ * successful output untouched.
  */
 function isExhaustedRateLimitFailure(message: AssistantMessage | undefined): boolean {
 	if (message?.stopReason !== "error") return false;
-	// Structured HTTP status is authoritative when present: a 503 response whose body
-	// mentions "rate limit" is not an exhausted 429 retry budget.
 	const statuses = [
 		message.errorStatus,
 		message.transportFailure?.status,
 		message.providerDiagnostic?.httpStatus,
 	].filter((status): status is number => typeof status === "number");
-	if (statuses.length > 0) return statuses.includes(429);
-	// A 2xx response that is not the provider protocol is terminal for this request. Its
-	// body can say "rate limit exceeded" without any 429, so it must never trigger recovery.
-	if (
-		message.errorCode === PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE ||
-		message.transportFailure?.providerCode === PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE
-	) {
-		return false;
-	}
-	// Statusless failures admit only a trusted structured classification. Provider error
-	// text is never parsed for an HTTP 429: a non-429 statusless failure whose message
-	// happens to mention rate limits must not expose a recovery artifact.
-	const category = message.providerDiagnostic?.category;
-	return category === "rate_limit" || category === "quota";
+	return statuses.length > 0 && statuses.includes(429);
 }
 
 /**
@@ -353,10 +347,14 @@ async function exposeRecoverablePatch(
 		);
 	}
 	for (const { scope, file } of written) {
-		await writeStderr(`Recoverable patch written to ${file} for ${scope.workspace} (${scope.bytes} bytes)\n`);
+		await writeStderr(
+			`Recoverable patch written to ${sanitizeDisplayLine(file)} for ${sanitizeDisplayLine(scope.workspace)} (${scope.bytes} bytes)\n`,
+		);
 	}
 	for (const scope of reportedUnavailable) {
-		await writeStderr(`Recoverable patch is incomplete: no baseline for ${scope.workspace} (${scope.reason})\n`);
+		await writeStderr(
+			`Recoverable patch is incomplete: no baseline for ${sanitizeDisplayLine(scope.workspace)} (${sanitizeDisplayLine(scope.reason)})\n`,
+		);
 	}
 }
 
@@ -522,6 +520,46 @@ function throwCollectedErrors(errors: unknown[]): void {
 	throw new AggregateError(uniqueErrors, "Print mode failed while flushing output and disposing the session");
 }
 
+const TOOL_TARGET_PATH_KEYS = new Set(["path", "file_path", "file", "paths", "files", "cwd", "directory"]);
+
+function collectToolTargetPaths(value: unknown, found: string[], depth = 0): void {
+	if (typeof value === "string") {
+		found.push(value);
+		return;
+	}
+	if (depth > 4 || value === null || typeof value !== "object") return;
+	if (Array.isArray(value)) {
+		for (const item of value) collectToolTargetPaths(item, found, depth + 1);
+		return;
+	}
+	for (const [key, entry] of Object.entries(value)) {
+		if (TOOL_TARGET_PATH_KEYS.has(key)) collectToolTargetPaths(entry, found, depth + 1);
+	}
+}
+
+function nearestExistingDirectory(target: string): string | null {
+	let current = target;
+	for (;;) {
+		try {
+			const info = statSync(current);
+			return info.isDirectory() ? current : path.dirname(current);
+		} catch {
+			const parent = path.dirname(current);
+			if (parent === current) return null;
+			current = parent;
+		}
+	}
+}
+
+function isFilesystemToolTarget(value: string): boolean {
+	return (
+		value.length > 0 &&
+		!value.includes("\0") &&
+		!/^[a-z][a-z0-9+.-]*:\/\//i.test(value) &&
+		!/^(?:local|conflict|artifact|agent|rule):/i.test(value)
+	);
+}
+
 /**
  * Run in print (single-shot) mode.
  * Sends prompts to the agent and outputs the result.
@@ -561,9 +599,25 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 	const trackRecoverableBaseline = (): void => {
 		trackRecoverableBaselineAt(session.sessionManager.getCwd());
 	};
+	/**
+	 * Capture the baseline of an enclosing repository before a tool can write into
+	 * it, so a later move into a nested repository cannot absorb pre-move edits as
+	 * pre-existing baseline state.
+	 */
+	const trackRecoverableBaselineForToolPath = (rawTarget: string): void => {
+		if (!isFilesystemToolTarget(rawTarget)) return;
+		const cwd = session.sessionManager.getCwd();
+		const target = path.isAbsolute(rawTarget) ? rawTarget : path.resolve(cwd, rawTarget);
+		const directory = nearestExistingDirectory(target);
+		if (directory === null) return;
+		const workspace = resolveRecoverablePatchWorkspace(directory);
+		if (workspace === null) return;
+		trackRecoverableBaselineAt(workspace);
+	};
 	/** Set only when the terminal failure is an exhausted HTTP 429 retry chain. */
 	let rateLimitExhausted = false;
 	let unregisterAfterMove: (() => void) | undefined;
+	let restoreBeforeToolCall: (() => void) | undefined;
 
 	try {
 		// A model-invoked move during a prompt commits through SessionManager.moveTo;
@@ -572,6 +626,20 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		unregisterAfterMove = session.sessionManager.registerAfterMoveListener?.(move => {
 			trackRecoverableBaselineAt(move.newCwd);
 		});
+		const agent = (session as { agent?: AgentSession["agent"] }).agent;
+		if (agent) {
+			const previousBeforeToolCall = agent.beforeToolCall;
+			const wrappedBeforeToolCall: NonNullable<AgentSession["agent"]["beforeToolCall"]> = (context, signal) => {
+				const targets: string[] = [];
+				collectToolTargetPaths(context.args, targets);
+				for (const target of targets) trackRecoverableBaselineForToolPath(target);
+				return previousBeforeToolCall?.(context, signal);
+			};
+			agent.beforeToolCall = wrappedBeforeToolCall;
+			restoreBeforeToolCall = () => {
+				if (agent.beforeToolCall === wrappedBeforeToolCall) agent.beforeToolCall = previousBeforeToolCall;
+			};
+		}
 		for (const warning of new Set(session.configWarnings)) {
 			await writeStderrAndQuiesce(`Warning: ${warning}\n`);
 		}
@@ -820,6 +888,11 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 				unregisterAfterMove?.();
 			} catch {
 				// Listener cleanup cannot change the run's terminal outcome.
+			}
+			try {
+				restoreBeforeToolCall?.();
+			} catch {
+				// Hook restoration cannot change the run's terminal outcome.
 			}
 			stdout.dispose();
 			for (const baseline of recoverableBaselines) disposeRecoverablePatchBaseline(baseline);
