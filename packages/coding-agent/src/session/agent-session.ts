@@ -29173,31 +29173,34 @@ export class AgentSession {
 						configuredDefaultChainIdentity: SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY,
 					},
 				);
+				const recoveryError = () =>
+					new DefaultModelSelectionRecoveryError(
+						"Managed default model selection outcome could not be determined.",
+						{
+							message: "Managed default model selection outcome could not be determined.",
+							rollback: {
+								disposition: "unknown",
+								failures: [
+									{
+										stage: "session",
+										message: "Session replacement outcome could not be determined.",
+									},
+								],
+							},
+						},
+					);
 				let promotion: DefaultModelSelectionPromotion;
 				try {
 					promotion = this.sessionManager.promoteDefaultModelSelection(stage);
 				} catch (error) {
 					await this.sessionManager.discardDefaultModelSelectionStage(stage).catch(() => {});
+					if (error instanceof ManagedCommittedMutationError) throw recoveryError();
 					throw error;
 				}
 				if (promotion.kind !== "promoted") {
 					await this.sessionManager.discardDefaultModelSelectionStage(stage).catch(() => {});
 					if (promotion.kind === "unknown" && promotion.error instanceof ManagedCommittedMutationError) {
-						throw new DefaultModelSelectionRecoveryError(
-							"Managed default model selection outcome could not be determined.",
-							{
-								message: "Managed default model selection outcome could not be determined.",
-								rollback: {
-									disposition: "unknown",
-									failures: [
-										{
-											stage: "session",
-											message: "Session replacement outcome could not be determined.",
-										},
-									],
-								},
-							},
-						);
+						throw recoveryError();
 					}
 					throw promotion.error ?? new Error("Preserved model selection was superseded before session promotion");
 				}

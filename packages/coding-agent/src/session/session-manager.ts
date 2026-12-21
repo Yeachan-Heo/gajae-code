@@ -8825,6 +8825,8 @@ export class SessionManager {
 	#persistWriterPath: string | undefined;
 	#persistChain: Promise<void> = Promise.resolve();
 	#persistError: Error | undefined;
+	/** A failed cold recovery may not hydrate or rewrite the changed transcript until explicit recovery. */
+	#coldRecoveryHydrationBlocked = false;
 	#closeRetryOriginError: Error | undefined;
 	#persistErrorReported = false;
 	/**
@@ -15202,22 +15204,29 @@ export class SessionManager {
 		});
 	}
 
-	/** Capture the current transcript descriptor after a rewrite and publish the commit. */
+	/**
+	 * Capture the current transcript descriptor after a rewrite and publish the commit.
+	 * The marker is disposable sidecar state: a descriptor read or publish failure must
+	 * never turn an already-confirmed transcript write into a failed mutation.
+	 */
 	#publishCommitMarkerFromCurrentTranscriptSync(sessionIdOverride?: string): boolean {
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile) return false;
-		const descriptor =
-			this.destination.kind === "managed"
-				? this.#managedTranscriptStore(sessionFile).descriptorExpected(path.basename(sessionFile))
-				: (() => {
-						try {
-							return this.#storage.statSync(sessionFile);
-						} catch {
-							return null;
-						}
-					})();
+		let descriptor: SessionStorageStat | null;
+		try {
+			descriptor =
+				this.destination.kind === "managed"
+					? this.#managedTranscriptStore(sessionFile).descriptorExpected(path.basename(sessionFile))
+					: this.#storage.statSync(sessionFile);
+		} catch {
+			return false;
+		}
 		if (!descriptor) return false;
-		return this.#publishSessionCommitMarkerSync(descriptor, sessionIdOverride);
+		try {
+			return this.#publishSessionCommitMarkerSync(descriptor, sessionIdOverride);
+		} catch {
+			return false;
+		}
 	}
 	// =========================================================================
 	// Cold-sidecar runtime (P2/P3/P4 primitives integration)
@@ -15226,6 +15235,7 @@ export class SessionManager {
 	/** Create (or reset) the sidecar runtime for the current lifecycle. */
 	#resetSidecarRuntime(ineligible = false, preserveLegacySidecars = false): SessionMemorySidecarRuntime {
 		this.#sidecarBranchActivationDirty = false;
+		this.#coldRecoveryHydrationBlocked = false;
 		// A bounded snapshot never deletes beside the source.
 		if (
 			!preserveLegacySidecars &&
@@ -17654,6 +17664,7 @@ export class SessionManager {
 	}
 
 	#hydrateAuthoritativeTranscriptSync(runtime: SessionMemorySidecarRuntime): void {
+		this.#assertColdRecoveryHydrationAllowed();
 		const leafId = this.#leafId;
 		if (!this.#sessionFile) throw new Error("cold_transcript_unavailable");
 		const transcriptSize = this.#storage.statSync(this.#sessionFile).size;
@@ -17702,6 +17713,7 @@ export class SessionManager {
 
 	/** Rehydrate the full hot view (for persistence/materialization paths). */
 	#ensureFullHotView(): void {
+		this.#assertColdRecoveryHydrationAllowed();
 		const runtime = this.#sidecarRuntime;
 		if (!runtime?.enabled) return;
 		const leafId = this.#leafId;
@@ -18472,6 +18484,14 @@ export class SessionManager {
 					throw new ManagedCommittedMutationError("replace", error);
 				}
 				this.#managedPersistExpectedIdentity = written;
+				this.#managedRangeExpectedDescriptor = {
+					dev: written.dev,
+					ino: written.ino,
+					nlink: written.nlink,
+					size: written.size,
+					mtimeNs: written.mtimeNs,
+					ctimeNs: written.ctimeNs,
+				};
 				this.#publishCommitMarkerFromCurrentTranscriptSync();
 				return;
 			}
@@ -18992,11 +19012,12 @@ export class SessionManager {
 				return { kind: "unknown", error: new Error("Missing staged session replacement") };
 			}
 			if (this.destination.kind === "managed") {
+				let attemptedBytes: Buffer | undefined;
 				try {
 					this.#ownershipClaims.checkWrite("default model promotion");
 					if (stage.boundedCold) {
 						if (!stage.managedAppendExpectation) throw new Error("Managed bounded append expectation is missing");
-						const bytes = Buffer.concat(
+						attemptedBytes = Buffer.concat(
 							stage.appendEntries.map(entry =>
 								Buffer.from(
 									`${JSON.stringify(prepareEntryForPersistenceSync(entry, this.#blobStore))}\n`,
@@ -19006,7 +19027,7 @@ export class SessionManager {
 						);
 						const receipt = this.#managedTranscriptStore(this.#sessionFile).appendExpectedSync(
 							path.basename(this.#sessionFile),
-							bytes,
+							attemptedBytes,
 							stage.managedAppendExpectation,
 						);
 						// The receipt names the bytes just installed; keeping the pre-append identity
@@ -19061,7 +19082,7 @@ export class SessionManager {
 						};
 					}
 					if (error instanceof ManagedCommittedMutationError) {
-						this.#recoverUncertainManagedDefaultSelectionPromotion(error, stage);
+						this.#recoverUncertainManagedDefaultSelectionPromotion(error, stage, attemptedBytes);
 					}
 					return { kind: "unknown", error: toError(error) };
 				}
@@ -19181,17 +19202,20 @@ export class SessionManager {
 	#recoverUncertainManagedDefaultSelectionPromotion(
 		error: ManagedCommittedMutationError,
 		stage: DefaultModelSelectionStage,
+		attemptedBytes?: Uint8Array,
 	): void {
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile) return;
 		if (stage.boundedCold) {
-			const restored = stage.managedAppendExpectation
-				? this.#restoreManagedTranscriptPrefixSync(
-						sessionFile,
-						stage.managedAppendExpectation,
-						diskFullAppendIdentity(error),
-					)
-				: false;
+			const restored =
+				stage.managedAppendExpectation && attemptedBytes
+					? this.#restoreManagedTranscriptPrefixSync(
+							sessionFile,
+							stage.managedAppendExpectation,
+							attemptedBytes,
+							diskFullAppendIdentity(error),
+						)
+					: false;
 			if (restored) {
 				const runtime = this.#sidecarRuntime;
 				if (runtime?.enabled) {
@@ -19200,9 +19224,14 @@ export class SessionManager {
 				}
 				return;
 			}
-			this.#needsFullRewriteOnNextPersist = true;
+			// Without proof that the suffix belongs to this attempt, the cold view cannot be
+			// rehydrated or rewritten: keep the session in an unrecoverable stop state so
+			// flush and later saves never adopt another writer's bytes as the prior view.
+			this.#needsFullRewriteOnNextPersist = false;
 			this.#flushed = false;
-			if (this.#readOnlyResume) this.#strictResumeMutationPending = true;
+			this.#strictResumeMutationPending = false;
+			this.#coldRecoveryHydrationBlocked = true;
+			this.#recordPersistError(new SessionTranscriptRepairUnavailableError(sessionFile, "identity_unavailable"));
 			return;
 		}
 		let repairIdentity = diskFullAppendIdentity(error);
@@ -19241,17 +19270,21 @@ export class SessionManager {
 	/**
 	 * Restore a managed cold transcript to its verified pre-selection prefix after an
 	 * uncertain append. The cold resident view cannot be rehydrated from the possibly
-	 * changed disk, so only the bytes proven by the staged expectation are reinstated.
+	 * changed disk, so only bytes proven to belong to this attempt are removed: the
+	 * current file must have the exact pre-append prefix and its added suffix must be
+	 * an exact prefix of the bytes this promotion actually attempted to append.
 	 */
 	#restoreManagedTranscriptPrefixSync(
 		sessionFile: string,
 		expectation: ManagedBoundedAppendExpectation,
+		attemptedBytes: Uint8Array,
 		postWriteIdentity: ManagedFileIdentity | undefined,
 	): boolean {
 		const prefixSize = Number(expectation.size);
 		if (!Number.isSafeInteger(prefixSize) || prefixSize < 0) return false;
 		const relativePath = path.basename(sessionFile);
 		const store = this.#managedTranscriptStore(sessionFile);
+		const attempted = Buffer.from(attemptedBytes.buffer, attemptedBytes.byteOffset, attemptedBytes.byteLength);
 		let currentIdentity: ManagedFileIdentity;
 		try {
 			currentIdentity = this.#captureManagedPersistIdentity(sessionFile);
@@ -19271,6 +19304,8 @@ export class SessionManager {
 		)
 			return false;
 		if (currentIdentity.size < prefixSize) return false;
+		const suffixSize = currentIdentity.size - prefixSize;
+		const suffixWithinAttempt = suffixSize <= attempted.byteLength;
 		const expectedDescriptor = {
 			dev: currentIdentity.dev,
 			ino: currentIdentity.ino,
@@ -19280,6 +19315,7 @@ export class SessionManager {
 			ctimeNs: currentIdentity.ctimeNs,
 		};
 		let prefix: Buffer;
+		let suffixMatches = suffixWithinAttempt;
 		try {
 			prefix = Buffer.allocUnsafe(prefixSize);
 			const hash = crypto.createHash("sha256");
@@ -19287,11 +19323,34 @@ export class SessionManager {
 			while (offset < prefixSize) {
 				const length = Math.min(64 * 1024, prefixSize - offset);
 				const chunk = store.readRangeExpectedSync(relativePath, offset, length, expectedDescriptor).bytes;
+				if (chunk.byteLength !== length) return false;
 				prefix.set(chunk, offset);
 				hash.update(chunk);
 				offset += length;
 			}
 			if (hash.digest("hex") !== expectation.sha256) return false;
+			if (suffixWithinAttempt) {
+				let suffixOffset = 0;
+				while (suffixOffset < suffixSize) {
+					const length = Math.min(64 * 1024, suffixSize - suffixOffset);
+					const chunk = store.readRangeExpectedSync(
+						relativePath,
+						prefixSize + suffixOffset,
+						length,
+						expectedDescriptor,
+					).bytes;
+					if (chunk.byteLength !== length) return false;
+					if (
+						!Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).equals(
+							attempted.subarray(suffixOffset, suffixOffset + length),
+						)
+					) {
+						suffixMatches = false;
+						break;
+					}
+					suffixOffset += length;
+				}
+			}
 		} catch {
 			return false;
 		}
@@ -19311,6 +19370,17 @@ export class SessionManager {
 			descriptor.ctimeNs !== currentIdentity.ctimeNs
 		)
 			return false;
+		// The verified prefix still backs the cold index even when the suffix cannot
+		// be proven ours: allow lazy reads of that prefix, but never full hydration.
+		this.#managedRangeExpectedDescriptor = {
+			dev: descriptor.dev,
+			ino: descriptor.ino,
+			nlink: descriptor.nlink,
+			size: descriptor.size,
+			mtimeNs: descriptor.mtimeNs,
+			ctimeNs: descriptor.ctimeNs,
+		};
+		if (!suffixMatches) return false;
 		if (currentIdentity.size === prefixSize && currentIdentity.sha256 === expectation.sha256) {
 			this.#managedPersistExpectedIdentity = currentIdentity;
 			this.#managedRangeExpectedDescriptor = {
@@ -19908,13 +19978,14 @@ export class SessionManager {
 		if (
 			this.destination.kind === "managed" &&
 			!this.#persistWriter &&
-			this.#persistError instanceof ManagedAppendIdentityMismatchError
+			(this.#persistError instanceof ManagedAppendIdentityMismatchError || this.#coldRecoveryHydrationBlocked)
 		) {
 			this.#needsFullRewriteOnNextPersist = false;
 			this.#diskFullRepairExpected = undefined;
 			this.#plainDiskFullRepairPending = false;
 			this.#strictResumeMutationPending = false;
 			this.#managedPersistExpectedIdentity = undefined;
+			this.#coldRecoveryHydrationBlocked = false;
 			this.#persistError = undefined;
 			this.#closeRetryOriginError = undefined;
 			this.#persistErrorReported = false;
@@ -21396,6 +21467,14 @@ export class SessionManager {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		if (this.#recoveryHydrationContext) throw new Error("recovery_hydration_not_promoted");
 		if (this.#strictClosePending) throw new Error("Session manager is closing.");
+	}
+
+	#assertColdRecoveryHydrationAllowed(): void {
+		if (!this.#coldRecoveryHydrationBlocked) return;
+		throw (
+			this.#persistError ??
+			new SessionTranscriptRepairUnavailableError(this.#sessionFile ?? "", "identity_unavailable")
+		);
 	}
 	async setSessionName(
 		name: string,

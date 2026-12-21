@@ -2157,6 +2157,262 @@ describe("SDK preference controls", () => {
 		}
 	});
 
+	it("keeps a post-replacement marker lookup failure from becoming an ordinary selection failure", async () => {
+		const f = await fixture(true, true, undefined, undefined, true);
+		await f.controls.writeModelDefaults({
+			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
+		});
+		const sessionFile = f.session.sessionFile;
+		if (!sessionFile) throw new Error("Expected durable session file");
+		const originalReplace = ManagedSessionDescendantStore.prototype.replaceExpectedIdentitySync;
+		const originalDescriptor = ManagedSessionDescendantStore.prototype.descriptorExpected;
+		let replaced = false;
+		let descriptorReadsAfterReplace = 0;
+		let markerLookupFailed = false;
+		const replaceSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync")
+			.mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args: Parameters<typeof originalReplace>
+			) {
+				const result = originalReplace.apply(this, args);
+				replaced = true;
+				return result;
+			});
+		const descriptorSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "descriptorExpected")
+			.mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args: Parameters<typeof originalDescriptor>
+			) {
+				if (replaced) {
+					descriptorReadsAfterReplace++;
+					if (descriptorReadsAfterReplace === 3) {
+						markerLookupFailed = true;
+						throw new Error("post_replace_marker_descriptor_unavailable");
+					}
+				}
+				return originalDescriptor.apply(this, args);
+			});
+		let result: Awaited<ReturnType<SdkPreferenceControls["selectModel"]>>;
+		try {
+			result = await f.controls.selectModel({
+				provider: "fixture",
+				modelId: "nested/second",
+				scope: "session",
+				preserveGlobalProfile: true,
+			});
+		} finally {
+			replaceSpy.mockRestore();
+			descriptorSpy.mockRestore();
+		}
+		expect(markerLookupFailed).toBe(true);
+		expect(result).toMatchObject({
+			provider: "fixture",
+			modelId: "nested/second",
+			scope: "session",
+			durability: "session",
+			applied: true,
+		});
+		expect(f.session.model).toBe(second);
+		expect(f.session.getSessionDefaultModelSelector()).toBe("fixture/nested/second");
+		const transcript = await Bun.file(sessionFile).text();
+		expect(transcript).toContain('"identity":"session-local-preserved-global-profile"');
+		await f.session.sessionManager.flush();
+		const { session, manager, settings } = await reopenSession(f, sessionFile);
+		try {
+			expect(session.model).toBe(second);
+			expect(session.getSessionDefaultModelSelector()).toBe("fixture/nested/second");
+		} finally {
+			await session.dispose();
+			await manager.close();
+			await settings.close();
+		}
+	});
+
+	it("preserves another writer's suffix when a cold managed append outcome is uncertain without identity", async () => {
+		if (process.platform === "win32") return;
+		const f = await fixture(true, true, undefined, undefined, true);
+		await f.controls.writeModelDefaults({
+			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
+		});
+		await activateManagedCold(f);
+		const sessionFile = f.session.sessionFile;
+		if (!sessionFile) throw new Error("Expected durable session file");
+		const beforeTranscript = await Bun.file(sessionFile).text();
+		const originalAppend = ManagedSessionDescendantStore.prototype.appendExpectedSync;
+		let failed = false;
+		let selectionText = "";
+		let peerLine = "";
+		const appendSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedSync")
+			.mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args: Parameters<typeof originalAppend>
+			) {
+				if (failed) return originalAppend.apply(this, args);
+				failed = true;
+				const [relativePath, bytes, expected] = args;
+				selectionText = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
+				originalAppend.call(this, relativePath, bytes, expected);
+				const lastEntry = JSON.parse(selectionText.trimEnd().split("\n").at(-1)!) as { id: string };
+				peerLine = `${JSON.stringify({
+					type: "message",
+					id: "peer-message-after-uncertain",
+					parentId: lastEntry.id,
+					timestamp: new Date().toISOString(),
+					message: { role: "user", content: "peer message after uncertain", timestamp: 4 },
+				})}\n`;
+				fsSync.appendFileSync(sessionFile, peerLine, "utf8");
+				throw new ManagedCommittedMutationError("append", new ManagedAppendRepairUnavailableError());
+			});
+		let result: Awaited<ReturnType<SdkPreferenceControls["selectModel"]>>;
+		try {
+			result = await f.controls.selectModel({
+				provider: "fixture",
+				modelId: "nested/second",
+				scope: "session",
+				preserveGlobalProfile: true,
+			});
+		} finally {
+			appendSpy.mockRestore();
+		}
+		expect(failed).toBe(true);
+		expect(result).toMatchObject({
+			provider: "fixture",
+			modelId: "nested/second",
+			scope: "session",
+			durability: "unknown",
+			applied: false,
+			application: "recovery-required",
+		});
+		expect(f.session.model).toBe(first);
+		expect(f.session.getSessionDefaultModelSelector()).not.toBe("fixture/nested/second");
+		expect(
+			f.session.sessionManager
+				.getBranch()
+				.some(entry => entry.type === "model_change" && entry.model === "fixture/nested/second"),
+		).toBe(false);
+		const afterFailure = await Bun.file(sessionFile).text();
+		expect(afterFailure).toBe(`${beforeTranscript}${selectionText}${peerLine}`);
+		expect(afterFailure).toContain("peer message after uncertain");
+		expect(f.session.sessionManager.getLatchedPersistenceFailure()?.message).toContain(
+			"session_transcript_repair_unavailable:identity_unavailable",
+		);
+		await expect(f.session.sessionManager.flush()).rejects.toThrow(
+			"session_transcript_repair_unavailable:identity_unavailable",
+		);
+		expect(await Bun.file(sessionFile).text()).toBe(afterFailure);
+		expect(() =>
+			f.session.sessionManager.appendMessage({ role: "user", content: "after failure", timestamp: 5 }),
+		).toThrow("session_transcript_repair_unavailable:identity_unavailable");
+		expect(await Bun.file(sessionFile).text()).toBe(afterFailure);
+		expect(f.session.sessionManager.getSessionMemoryStats()).toMatchObject({
+			sidecarEnabled: true,
+			coldRetirementActive: true,
+		});
+		const { session, manager, settings } = await reopenSession(f, sessionFile);
+		try {
+			expect(JSON.stringify(session.sessionManager.getEntries())).toContain("peer message after uncertain");
+		} finally {
+			await session.dispose();
+			await manager.close();
+			await settings.close();
+		}
+		await f.session.sessionManager.recoverPersistenceFailure();
+	});
+
+	it("keeps a cold managed recovery replacement failure as an unrecoverable stop", async () => {
+		if (process.platform === "win32") return;
+		const f = await fixture(true, true, undefined, undefined, true);
+		await f.controls.writeModelDefaults({
+			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
+		});
+		await activateManagedCold(f);
+		const sessionFile = f.session.sessionFile;
+		if (!sessionFile) throw new Error("Expected durable session file");
+		const beforeTranscript = await Bun.file(sessionFile).text();
+		const originalAppend = ManagedSessionDescendantStore.prototype.appendExpectedSync;
+		let failed = false;
+		let selectionText = "";
+		const appendSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedSync")
+			.mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args: Parameters<typeof originalAppend>
+			) {
+				if (failed) return originalAppend.apply(this, args);
+				failed = true;
+				const [relativePath, bytes, expected] = args;
+				selectionText = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
+				originalAppend.call(this, relativePath, bytes, expected);
+				throw new ManagedCommittedMutationError(
+					"append",
+					new ManagedAppendNoSpaceError(managedIdentityFromStore(this, relativePath)),
+				);
+			});
+		const replaceSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync")
+			.mockImplementation(() => {
+				throw new Error("no_space");
+			});
+		let result: Awaited<ReturnType<SdkPreferenceControls["selectModel"]>>;
+		try {
+			result = await f.controls.selectModel({
+				provider: "fixture",
+				modelId: "nested/second",
+				scope: "session",
+				preserveGlobalProfile: true,
+			});
+		} finally {
+			appendSpy.mockRestore();
+			replaceSpy.mockRestore();
+		}
+		expect(failed).toBe(true);
+		expect(result).toMatchObject({
+			provider: "fixture",
+			modelId: "nested/second",
+			scope: "session",
+			durability: "unknown",
+			applied: false,
+			application: "recovery-required",
+		});
+		const afterFailure = await Bun.file(sessionFile).text();
+		expect(afterFailure).toBe(`${beforeTranscript}${selectionText}`);
+		expect(f.session.model).toBe(first);
+		expect(f.session.getSessionDefaultModelSelector()).not.toBe("fixture/nested/second");
+		expect(
+			f.session.sessionManager
+				.getBranch()
+				.some(entry => entry.type === "model_change" && entry.model === "fixture/nested/second"),
+		).toBe(false);
+		expect(f.session.sessionManager.getLatchedPersistenceFailure()?.message).toContain(
+			"session_transcript_repair_unavailable:identity_unavailable",
+		);
+		await expect(f.session.sessionManager.flush()).rejects.toThrow(
+			"session_transcript_repair_unavailable:identity_unavailable",
+		);
+		expect(await Bun.file(sessionFile).text()).toBe(afterFailure);
+		expect(() =>
+			f.session.sessionManager.appendMessage({ role: "user", content: "after failed recovery", timestamp: 5 }),
+		).toThrow("session_transcript_repair_unavailable:identity_unavailable");
+		expect(await Bun.file(sessionFile).text()).toBe(afterFailure);
+		expect(f.session.sessionManager.getSessionMemoryStats()).toMatchObject({
+			sidecarEnabled: true,
+			coldRetirementActive: true,
+		});
+		const { session, manager, settings } = await reopenSession(f, sessionFile);
+		try {
+			expect(session.model).toBe(second);
+			expect(session.getSessionDefaultModelSelector()).toBe("fixture/nested/second");
+		} finally {
+			await session.dispose();
+			await manager.close();
+			await settings.close();
+		}
+		await f.session.sessionManager.recoverPersistenceFailure();
+	});
+
 	it("keeps project-sourced profile provenance across reopen restore and does not materialize its roles globally", async () => {
 		const f = await fixture(true);
 		const third: Model = { ...first, id: "nested/third", name: "Third" };
