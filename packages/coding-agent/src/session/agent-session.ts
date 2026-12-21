@@ -532,6 +532,9 @@ import { sanitizePromptFailure } from "../sdk/prompt-failure";
 import { obfuscateMessages, type SecretObfuscator } from "../secrets/obfuscator";
 import { formatNoCredentialOnboardingError, NoModelSelectedError } from "../setup/model-onboarding-guidance";
 import {
+	type ActiveStateSignature,
+	activeStateSignaturesEqual,
+	computeActiveStateSignature,
 	isCanonicalGjcWorkflowSkill,
 	isWorkflowContinuationInert,
 	readVisibleSkillActiveState,
@@ -5303,6 +5306,9 @@ export class AgentSession {
 	#activeSkillState: { skill: string; sessionId?: string } | undefined;
 	#durableWorkflowSkillState: { skill: string; sessionId: string } | undefined;
 	#workflowHydrationRetrySessionId: string | undefined;
+	#workflowHydrationConfirmedEmpty:
+		| { sessionId: string; identityGeneration: number; durableSignature: ActiveStateSignature }
+		| undefined;
 	#restartCleanupCheckedOpen:
 		| {
 				identity: FreshAuditTransitionIdentity;
@@ -9869,7 +9875,7 @@ export class AgentSession {
 			return this.#checkRestartCleanup("turn")?.then(async () => {
 				if (this.sessionManager !== manager || manager.getSessionIdentityGeneration() !== generation) return;
 				this.#assertTranscriptAcceptsTurn();
-				await this.#attachAskToolIfWorkflowActive();
+				await this.#attachAskToolIfWorkflowActive(undefined, true);
 			});
 		};
 		const reclaim = reclaimCurrentSession(manager);
@@ -12082,6 +12088,10 @@ export class AgentSession {
 									const continueQueued = options?.continueQueuedOnly
 										? this.agent.continueQueuedMessages.bind(this.agent)
 										: this.#continueAgentFromTail.bind(this);
+									const queuedBeforeContinuation = new Set([
+										...this.agent.snapshotSteering(),
+										...this.agent.snapshotFollowUp(),
+									]);
 									let continuationRunAccepted = false;
 									try {
 										await continueQueued({
@@ -12168,7 +12178,18 @@ export class AgentSession {
 											// run started and no agent_end will fire. Hand off queued work
 											// (release a deferred SDK follow-up first so it becomes the
 											// sole first message, or otherwise deliver the remaining queue).
-											if (!this.#releaseDeferredSdkFollowUps() && this.agent.hasQueuedMessages()) {
+											const queuedAfterContinuation = [
+												...this.agent.snapshotSteering(),
+												...this.agent.snapshotFollowUp(),
+											];
+											const queuedChanged =
+												queuedAfterContinuation.length !== queuedBeforeContinuation.size ||
+												queuedAfterContinuation.some(message => !queuedBeforeContinuation.has(message));
+											if (
+												!this.#releaseDeferredSdkFollowUps() &&
+												queuedChanged &&
+												this.agent.hasQueuedMessages()
+											) {
 												this.#scheduleQueuedDelivery();
 											}
 										}
@@ -19172,7 +19193,7 @@ export class AgentSession {
 		}
 	}
 
-	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence): Promise<void> {
+	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence, skipConfirmedEmpty = false): Promise<void> {
 		if (this.#isDisposed || this.#sessionAdmissionClosing || (fence && !fence.isCurrent())) return;
 		const sessionId = this.sessionManager.getSessionId();
 		const promptGeneration = this.#promptGeneration;
@@ -19184,7 +19205,40 @@ export class AgentSession {
 				? activeSkillState.skill
 				: undefined;
 		let activeSkill = inMemoryActiveSkill;
+		let signatureBeforeRead: ActiveStateSignature | undefined;
 		if (!activeSkill) {
+			const identityGeneration = this.sessionManager.getSessionIdentityGeneration();
+			const confirmedEmpty = this.#workflowHydrationConfirmedEmpty;
+			if (
+				skipConfirmedEmpty &&
+				this.#workflowHydrationRetrySessionId !== sessionId &&
+				!this.#durableWorkflowSkillState &&
+				confirmedEmpty?.sessionId === sessionId &&
+				confirmedEmpty.identityGeneration === identityGeneration
+			) {
+				let currentSignature: ActiveStateSignature | undefined;
+				try {
+					currentSignature = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+				} catch {
+					currentSignature = undefined;
+				}
+				if (
+					this.#isDisposed ||
+					this.#sessionAdmissionClosing ||
+					this.sessionManager.getSessionId() !== sessionId ||
+					this.#promptGeneration !== promptGeneration ||
+					this.#activeSkillState !== activeSkillState
+				)
+					return;
+				if (currentSignature && activeStateSignaturesEqual(confirmedEmpty.durableSignature, currentSignature))
+					return;
+				this.#workflowHydrationConfirmedEmpty = undefined;
+			}
+			try {
+				signatureBeforeRead = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+			} catch {
+				signatureBeforeRead = undefined;
+			}
 			let retryHydration = false;
 			try {
 				const result = await readVisibleSkillActiveStateWithStatus(this.sessionManager.getCwd(), sessionId);
@@ -19225,11 +19279,13 @@ export class AgentSession {
 				return;
 			if (retryHydration && !activeSkill) {
 				this.#workflowHydrationRetrySessionId = sessionId;
+				this.#workflowHydrationConfirmedEmpty = undefined;
 				return;
 			}
 		}
 		this.#workflowHydrationRetrySessionId = undefined;
 		if (activeSkill && isCanonicalGjcWorkflowSkill(activeSkill.trim())) {
+			this.#workflowHydrationConfirmedEmpty = undefined;
 			if (!inMemoryActiveSkill) this.#durableWorkflowSkillState = { skill: activeSkill.trim(), sessionId };
 			if (fence) {
 				// Exact view restoration must join prompt rebuilding and fence its publication.
@@ -19248,8 +19304,34 @@ export class AgentSession {
 			} else {
 				this.#attachAskTool();
 			}
-		} else if (this.#durableWorkflowSkillState?.sessionId === sessionId) {
-			this.#durableWorkflowSkillState = undefined;
+		} else {
+			if (this.#durableWorkflowSkillState?.sessionId === sessionId) this.#durableWorkflowSkillState = undefined;
+			if (!inMemoryActiveSkill) {
+				let signatureAfterRead: ActiveStateSignature | undefined;
+				try {
+					signatureAfterRead = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+				} catch {
+					signatureAfterRead = undefined;
+				}
+				if (
+					signatureBeforeRead &&
+					signatureAfterRead &&
+					activeStateSignaturesEqual(signatureBeforeRead, signatureAfterRead) &&
+					!this.#isDisposed &&
+					!this.#sessionAdmissionClosing &&
+					this.sessionManager.getSessionId() === sessionId &&
+					this.#promptGeneration === promptGeneration &&
+					this.#activeSkillState === activeSkillState
+				) {
+					this.#workflowHydrationConfirmedEmpty = {
+						sessionId,
+						identityGeneration: this.sessionManager.getSessionIdentityGeneration(),
+						durableSignature: signatureBeforeRead,
+					};
+				} else {
+					this.#workflowHydrationConfirmedEmpty = undefined;
+				}
+			}
 		}
 	}
 
@@ -20690,6 +20772,7 @@ export class AgentSession {
 			this.#durableWorkflowSkillState = undefined;
 		}
 		this.#activeSkillState = active ? { skill, sessionId } : undefined;
+		this.#workflowHydrationConfirmedEmpty = undefined;
 		if (active) {
 			if (!canonicalWorkflowSkill) await this.#attachAskToolIfWorkflowActive();
 			await this.refreshGjcSubskillTools();
