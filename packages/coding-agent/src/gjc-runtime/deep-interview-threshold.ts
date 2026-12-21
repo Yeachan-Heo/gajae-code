@@ -100,11 +100,7 @@ export async function resolveSkillActivationAmbiguityThreshold(
 	const leading = parseLeadingThresholdOptions(options.args);
 	if (leading.threshold !== undefined)
 		return { threshold: leading.threshold, source: leading.thresholdSource || "flag:--threshold" };
-	const configured = await resolveConfiguredAmbiguityThreshold(
-		cwd,
-		options.agentDir,
-		options.skipProjectSettings,
-	);
+	const configured = await resolveConfiguredAmbiguityThreshold(cwd, options.agentDir, options.skipProjectSettings);
 	if (configured) return configured;
 	if (leading.resolutions.length === 1) {
 		const [resolution] = leading.resolutions;
