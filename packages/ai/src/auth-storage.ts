@@ -4482,9 +4482,9 @@ export class AuthStorage {
 	 *
 	 * @param configuredProviders every configured provider, reconciled so endpoint-owned status is
 	 * updated for each one.
-	 * @param endpointOwnedProviders the subset whose stored credentials are bound to the configured
-	 * endpoint (`credential: store`). Only this subset is quarantined for later reloads and imports;
-	 * api-key indirections and locally written credentials keep their provider-scoped legacy behavior.
+	 * @param endpointOwnedProviders the subset whose runtime can resolve stored credentials for its
+	 * configured endpoint (`credential: store`, applicable `apiKeyEnv`, or no literal config key).
+	 * Only this subset stays quarantined for later reloads and imports.
 	 */
 	reconcileAmbiguousLegacyCredentialOrigins(
 		configuredProviders: Iterable<string>,
@@ -4524,6 +4524,16 @@ export class AuthStorage {
 	/** Restore a previously captured quarantine set. */
 	restoreOriginBoundProviders(providers: Iterable<string>): void {
 		this.#originBoundProviders = new Set(providers);
+	}
+
+	/** Snapshot the endpoint-owned provider set so staged reloads can roll it back. */
+	getEndpointOwnedProviders(): ReadonlySet<string> {
+		return new Set(this.#endpointOwnedProviders);
+	}
+
+	/** Restore a previously captured endpoint-owned provider set. */
+	restoreEndpointOwnedProviders(providers: Iterable<string>): void {
+		this.#endpointOwnedProviders = new Set(providers);
 	}
 
 	/** Whether `credential` may serve `provider` at `baseUrl`; ambiguous originless rows fail closed. */

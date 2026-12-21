@@ -156,10 +156,19 @@ export { isAuthenticated, kNoAuth };
 const MAX_SESSION_CANONICAL_VARIANTS = 64;
 const GENERATED_AUTH_HEADER = Symbol("generated-auth-header");
 
-/** Providers that declare `credential: store`, whose stored rows are bound to their configured endpoint. */
-function storeCredentialProviderIds(providers: ModelsConfig["providers"]): string[] {
+/**
+ * Configured providers whose runtime can resolve a stored credential for their configured
+ * endpoint: `credential: store`, `apiKeyEnv` indirections (a stored API key outranks the env
+ * value), OAuth providers, and providers with no literal config key.
+ */
+function endpointOwnedCredentialProviderIds(providers: ModelsConfig["providers"]): string[] {
 	return Object.entries(providers ?? {})
-		.filter(([, config]) => config.credential === PROVIDER_CREDENTIAL_STORE)
+		.filter(([, config]) => {
+			if (config.auth === "none") return false;
+			// A literal config key always returns before stored rows are consulted.
+			if (config.apiKey || config.openaiCompat?.apiKey) return false;
+			return true;
+		})
 		.map(([provider]) => provider);
 }
 function firstPositiveDiscoveryNumber(...values: readonly unknown[]): number | undefined {
@@ -3433,6 +3442,7 @@ export class ModelRegistry {
 		let pendingDeclarationWarnings: string[] = [];
 		let prunedDeclarationWarned: string[] = [];
 		let previousOriginBoundProviders: ReadonlySet<string> | undefined;
+		let previousEndpointOwnedProviders: ReadonlySet<string> | undefined;
 		const commit = () => {
 			if (finished) throw new Error("Models config reload candidate is no longer active");
 			if (!diagnostics.valid) throw new Error("Cannot commit an invalid models config reload candidate");
@@ -3450,10 +3460,11 @@ export class ModelRegistry {
 			}
 			rebaseProviderDiscoveryAfterQueuedRefresh();
 			previousOriginBoundProviders ??= this.authStorage.getOriginBoundProviders();
+			previousEndpointOwnedProviders ??= this.authStorage.getEndpointOwnedProviders();
 			this.#swapReloadableState(registry);
 			this.authStorage.reconcileAmbiguousLegacyCredentialOrigins(
 				this.#configuredProviderIds,
-				storeCredentialProviderIds(nextConfigValue?.providers),
+				endpointOwnedCredentialProviderIds(nextConfigValue?.providers),
 			);
 			try {
 				this.#reconcileOwnedConfigApiKeys(this.#ownedConfigApiKeys, registry.#ownedConfigApiKeys);
@@ -3480,6 +3491,9 @@ export class ModelRegistry {
 				if (previousOriginBoundProviders !== undefined) {
 					this.authStorage.restoreOriginBoundProviders(previousOriginBoundProviders);
 				}
+				if (previousEndpointOwnedProviders !== undefined) {
+					this.authStorage.restoreEndpointOwnedProviders(previousEndpointOwnedProviders);
+				}
 				throw error;
 			}
 		};
@@ -3499,6 +3513,10 @@ export class ModelRegistry {
 				if (previousOriginBoundProviders !== undefined) {
 					this.authStorage.restoreOriginBoundProviders(previousOriginBoundProviders);
 					previousOriginBoundProviders = undefined;
+				}
+				if (previousEndpointOwnedProviders !== undefined) {
+					this.authStorage.restoreEndpointOwnedProviders(previousEndpointOwnedProviders);
+					previousEndpointOwnedProviders = undefined;
 				}
 				committed = false;
 			}
@@ -5376,7 +5394,7 @@ export class ModelRegistry {
 		if (!this.#stagedReloadCandidate) {
 			this.authStorage.reconcileAmbiguousLegacyCredentialOrigins(
 				configuredProviders,
-				storeCredentialProviderIds(value.providers),
+				endpointOwnedCredentialProviderIds(value.providers),
 			);
 		}
 

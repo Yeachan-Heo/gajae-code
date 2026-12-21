@@ -92,7 +92,7 @@ export interface ProviderSetupSaved {
 	 * the env reference was written but the credential store could not be read or a stored key's
 	 * resolution is unknown, so a stored key may outrank it.
 	 */
-	credential?: "stored" | "environment" | "unverified";
+	credential?: "stored" | "environment" | "unverified" | "unavailable";
 	/** The saved endpoint does not apply: an environment endpoint takes precedence (Azure). */
 	shadowedBy?: "env";
 	/** The changed provider's catalog was fetched from its address and lists models. */
@@ -783,12 +783,30 @@ export class ProviderSetupControls {
 	 */
 	#reportedCredential(
 		provider: string,
+		baseUrl: string,
 		result: Pick<
 			ProviderSetupResult,
 			"credentialSource" | "storedCredentialShadow" | "storedCredentialShadowUnverified"
 		>,
-	): "stored" | "environment" | "unverified" {
-		if (result.credentialSource === "literal") return "stored";
+		keptStoredKey: boolean,
+	): "stored" | "environment" | "unverified" | "unavailable" {
+		if (result.credentialSource === "literal") {
+			if (!keptStoredKey) return "stored";
+			// A kept legacy row was pinned to the previous endpoint on a confirmed move; report the
+			// credential as unavailable when no kept row can serve the new endpoint.
+			const auth = this.#session.modelRegistry.authStorage;
+			const activeIds = new Set(this.#storedKeyRows(provider));
+			const rows = auth
+				.exportSnapshot()
+				.credentials.filter(row => activeIds.has(row.id) && row.credential.type === "api_key");
+			const atEndpoint = rows.filter(row =>
+				auth.credentialMatchesProviderOrigin(provider, row.credential, baseUrl),
+			);
+			if (atEndpoint.some(row => auth.getStoredApiKeyUsability(provider, row.id) === true)) return "stored";
+			if (atEndpoint.some(row => auth.getStoredApiKeyUsability(provider, row.id) === undefined))
+				return "unverified";
+			return "unavailable";
+		}
 		if (result.storedCredentialShadowUnverified) return "unverified";
 		if (!result.storedCredentialShadow) return "environment";
 		const auth = this.#session.modelRegistry.authStorage;
@@ -902,7 +920,12 @@ export class ProviderSetupControls {
 		return {
 			provider: result.providerId,
 			saved: true,
-			credential: this.#reportedCredential(result.providerId, result),
+			credential: this.#reportedCredential(
+				result.providerId,
+				baseUrl,
+				result,
+				setup.keepStoredKey === true && setup.apiKey === undefined,
+			),
 			...catalog,
 		};
 	}

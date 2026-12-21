@@ -2078,7 +2078,7 @@ describe("SDK secure-local provider setup controls", () => {
 					replace: true,
 					keepStoredKey: true,
 				}),
-			).toMatchObject({ saved: true });
+			).toMatchObject({ saved: true, credential: "unavailable" });
 			expect(auth.get(provider)).toEqual({
 				type: "api_key",
 				key: "sk-legacy-implicit",
