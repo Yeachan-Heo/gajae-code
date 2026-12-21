@@ -442,7 +442,10 @@ selected, is treated as an interrupted saved-chain selection: only a model resol
 the saved chain may survive, and the SDK rebinds that exact provider/model to the
 committed catalog before building the agent. A fallback chosen outside the saved chain
 after such a commit (settings fallback, recovery, or first-available fallback) fails
-startup instead. A commit queued after the model was already selected — for example
+startup instead. If no model is selected at all, such as when an unavailable saved
+credential pin leaves the session model-less with its re-pin diagnostic, startup still
+returns that model-less session instead of failing. A commit queued after the model was
+already selected — for example
 during extension loading after a settings fallback — keeps the exact selected
 provider/model and rebinds it to the committed catalog; it never reselects another
 model. A discovered model must also be listed by the provider's current endpoint; if it

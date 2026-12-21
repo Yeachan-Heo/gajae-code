@@ -5883,12 +5883,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// the saved model's provider. An interrupted restore, or a fallback chosen after a commit that
 		// landed following initial cleanup and discovery, may only keep a model resolved from the saved
 		// chain; fallback selected outside it is not admissible after the configuration changed. A model
-		// already selected before the commit still exact-rebinds below.
+		// already selected before the commit still exact-rebinds below. A model-less startup has no
+		// fallback to reject and keeps its diagnostic, such as an unavailable saved credential pin.
 		// No await may separate the final check from the Agent construction.
 		const commitBeforeModelSelection =
 			selectedCommitGeneration !== undefined &&
 			(modelSelectedCommitGeneration ?? modelRegistry.savedModelCommitGeneration) !== selectedCommitGeneration;
-		if ((selectionInterrupted || commitBeforeModelSelection) && (!model || !modelFromSavedChain)) {
+		if ((selectionInterrupted || commitBeforeModelSelection) && model && !modelFromSavedChain) {
 			const head = defaultModelEntries[0] ? parseModelString(defaultModelEntries[0]) : undefined;
 			const headLabel = head ? `${head.provider}/${head.id}` : (defaultModelEntries[0] ?? "saved model");
 			throw new Error(`Model ${headLabel} is no longer available after its provider configuration changed.`);

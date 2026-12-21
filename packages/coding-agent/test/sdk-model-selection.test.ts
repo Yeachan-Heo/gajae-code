@@ -2558,6 +2558,19 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			};
 		}
 
+		/** A resumed transcript pinned to a credential that no longer exists for its provider. */
+		function unavailablePinSession(selector: string): SessionManager {
+			const manager = SessionManager.inMemory(tempDir);
+			manager.appendModelChange(selector, "default");
+			manager.appendCustomEntry("auth-credential-pin", {
+				v: 1,
+				provider: selector.slice(0, selector.indexOf("/")),
+				scopeId: commitScope,
+				pin: { kind: "email", value: "removed@example.com" },
+			});
+			return manager;
+		}
+
 		/** Starts a session whose startup must fail; returns the error. */
 		async function startupError(options: Parameters<typeof createAgentSession>[0]): Promise<Error> {
 			const outcome = await createAgentSession(options).catch((error: unknown) => error);
@@ -2967,6 +2980,64 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(hosts.seen[0]).toBe(OLD);
 			// Reject before attempting to rebind the unrelated fallback at either endpoint.
 			expect(hosts.afterHold).toEqual([]);
+		});
+
+		test("a commit before selection keeps a model-less unavailable-pin session and its diagnostic", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using hosts = recordHosts();
+			let commit: Promise<void> | undefined;
+			// Called under the reservation after cleanup, right before selection.
+			const profiles = modelRegistry.getModelProfiles.bind(modelRegistry);
+			using _profiles = vi.spyOn(modelRegistry, "getModelProfiles").mockImplementation(() => {
+				if (!commit) {
+					commit = queueCommit({ "fixture-commit": NEW });
+					hosts.held = true;
+				}
+				return profiles();
+			});
+			const { session, modelFallbackMessage } = await createAgentSession(
+				commitSessionOptions(unavailablePinSession(`fixture-commit/${commitModel}`)),
+			);
+			try {
+				expect(commit).toBeDefined();
+				await commit;
+				expect(session.model).toBeUndefined();
+				expect(modelFallbackMessage).toContain("Saved session credential is unavailable");
+				expect(modelFallbackMessage).toContain("Re-pin a credential or select AUTO explicitly");
+				expect(authStorage.hasSessionCredentialUnavailable("fixture-commit", commitScope)).toBe(true);
+			} finally {
+				await session.dispose();
+			}
+		});
+
+		test("a commit pending at acquisition keeps a model-less unavailable-pin session and its diagnostic", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using hosts = recordHosts();
+			await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+			const written = Promise.withResolvers<void>();
+			const commit = modelRegistry.refresh("offline", commitScope, written.promise);
+			const reserve = modelRegistry.reserveSavedModelRestore.bind(modelRegistry);
+			using _reserve = vi.spyOn(modelRegistry, "reserveSavedModelRestore").mockImplementation(scope => {
+				const reservation = reserve(scope);
+				if (!hosts.held) {
+					writeProviders({ "fixture-commit": NEW });
+					written.resolve();
+					hosts.held = true;
+				}
+				return reservation;
+			});
+			const { session, modelFallbackMessage } = await createAgentSession(
+				commitSessionOptions(unavailablePinSession(`fixture-commit/${commitModel}`)),
+			);
+			try {
+				await commit;
+				expect(session.model).toBeUndefined();
+				expect(modelFallbackMessage).toContain("Saved session credential is unavailable");
+				expect(modelFallbackMessage).toContain("Re-pin a credential or select AUTO explicitly");
+				expect(authStorage.hasSessionCredentialUnavailable("fixture-commit", commitScope)).toBe(true);
+			} finally {
+				await session.dispose();
+			}
 		});
 
 		for (const auth of [
