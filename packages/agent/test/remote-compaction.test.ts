@@ -693,6 +693,50 @@ describe("Codex inline remote compaction", () => {
 		expect(result.retainedUserEntryIds).toEqual(["turn-python-old", "turn-rust", "turn-python-new", null]);
 	});
 
+	test("persists a payload rewrite in replacement history while preserving turn identity", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: {
+				systemPrompt: ["Live system prompt"],
+				messages: [{ role: "user", content: "raw secret", timestamp: Date.now() }],
+			},
+			retainedUserMessages: [{ role: "user", content: "raw secret", timestamp: Date.now() }],
+			retainedUserTurnIds: ["turn-secret"],
+			onPayload: payload => {
+				const body = payload as { input: Array<Record<string, unknown>> };
+				return {
+					...body,
+					input: body.input.map(item =>
+						JSON.stringify(item).includes("raw secret")
+							? { ...item, content: [{ type: "input_text", text: "REDACTED" }] }
+							: item,
+					),
+				};
+			},
+		});
+		expect(JSON.stringify(result.replacementHistory)).toContain("REDACTED");
+		expect(JSON.stringify(result.replacementHistory)).not.toContain("raw secret");
+		expect(result.retainedUserEntryIds).toEqual(["turn-secret", null]);
+	});
+
+	test("fails closed when a payload rewrite removes a retained user turn", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		await expect(
+			requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+				providerContext: {
+					systemPrompt: ["Live system prompt"],
+					messages: [{ role: "user", content: "Turn 1", timestamp: Date.now() }],
+				},
+				retainedUserMessages: [{ role: "user", content: "Turn 1", timestamp: Date.now() }],
+				retainedUserTurnIds: ["turn-1"],
+				onPayload: payload => {
+					const body = payload as { input: Array<Record<string, unknown>> };
+					return { ...body, input: body.input.filter(item => item.type === "compaction_trigger") };
+				},
+			}),
+		).rejects.toThrow("removed a retained user turn");
+	});
+
 	test("fails when the stream has no compaction item, so local summarization runs", async () => {
 		let failure: unknown;
 		try {

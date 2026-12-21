@@ -680,7 +680,120 @@ type CodexCompactionStreamEvent = {
 type CodexRetainedCandidate = {
 	item: Record<string, unknown>;
 	entryId?: string;
+	fromPrevious?: true;
 };
+
+function normalizeCodexPayloadItem(item: Record<string, unknown>): Record<string, unknown> {
+	return item.type === undefined && typeof item.role === "string" ? { type: "message", ...item } : item;
+}
+
+function sameCodexPayloadItem(left: Record<string, unknown>, right: Record<string, unknown>): boolean {
+	return JSON.stringify(normalizeCodexPayloadItem(left)) === JSON.stringify(normalizeCodexPayloadItem(right));
+}
+
+/**
+ * Rebuild retained-user provenance from the final validated outbound input. A payload
+ * policy rewrite is persisted as sent; entry ids survive only when the rewritten item
+ * maps back to its source turn unambiguously. A removed retained turn fails closed so
+ * stale pre-hook content cannot be replayed from preserveData.
+ */
+function resolveFinalCodexRetainedCandidates(
+	preInput: Array<Record<string, unknown>>,
+	finalInput: Array<Record<string, unknown>>,
+	candidates: CodexRetainedCandidate[],
+): CodexRetainedCandidate[] {
+	const preProvenance: Array<CodexRetainedCandidate | undefined> = new Array(preInput.length);
+	const unmatchedCandidates: CodexRetainedCandidate[] = [];
+	const usedCandidates = new Set<number>();
+	const candidateOrder = candidates
+		.map((_, index) => index)
+		.sort(
+			(left, right) =>
+				Number(Boolean(candidates[left]?.fromPrevious)) - Number(Boolean(candidates[right]?.fromPrevious)),
+		);
+	for (let preIndex = 0; preIndex < preInput.length; preIndex++) {
+		const item = preInput[preIndex];
+		if (!item || item.type === "compaction_trigger") continue;
+		const matchIndex = candidateOrder.find(
+			candidateIndex =>
+				!usedCandidates.has(candidateIndex) && sameCodexPayloadItem(candidates[candidateIndex]!.item, item),
+		);
+		if (matchIndex !== undefined) {
+			usedCandidates.add(matchIndex);
+			preProvenance[preIndex] = candidates[matchIndex];
+		}
+	}
+	for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
+		if (!usedCandidates.has(candidateIndex)) unmatchedCandidates.push(candidates[candidateIndex]!);
+	}
+	const finalToPre = new Array<number | undefined>(finalInput.length);
+	const usedPre = new Set<number>();
+	const exactAnchors: Array<{ finalIndex: number; preIndex: number }> = [];
+	for (let finalIndex = 0; finalIndex < finalInput.length; finalIndex++) {
+		const item = finalInput[finalIndex];
+		if (!item || item.type === "compaction_trigger") continue;
+		const preIndex = preInput.findIndex(
+			(candidate, candidateIndex) => !usedPre.has(candidateIndex) && sameCodexPayloadItem(candidate, item),
+		);
+		if (preIndex >= 0) {
+			usedPre.add(preIndex);
+			finalToPre[finalIndex] = preIndex;
+			exactAnchors.push({ finalIndex, preIndex });
+		}
+	}
+	const anchorsMonotonic = exactAnchors.every(
+		(anchor, index) => index === 0 || anchor.preIndex > exactAnchors[index - 1]!.preIndex,
+	);
+	if (anchorsMonotonic && exactAnchors.length > 0) {
+		const unmatchedPre: number[] = [];
+		for (let preIndex = 0; preIndex < preInput.length; preIndex++) {
+			if (!usedPre.has(preIndex) && preInput[preIndex]?.type !== "compaction_trigger") unmatchedPre.push(preIndex);
+		}
+		const unmatchedFinal: number[] = [];
+		for (let finalIndex = 0; finalIndex < finalInput.length; finalIndex++) {
+			if (finalToPre[finalIndex] === undefined && finalInput[finalIndex]?.type !== "compaction_trigger") {
+				unmatchedFinal.push(finalIndex);
+			}
+		}
+		if (unmatchedPre.length === unmatchedFinal.length) {
+			for (let index = 0; index < unmatchedFinal.length; index++) {
+				finalToPre[unmatchedFinal[index]!] = unmatchedPre[index];
+			}
+		}
+	}
+	const mappedPre = new Set<number>();
+	const finalCandidates: CodexRetainedCandidate[] = [];
+	for (let finalIndex = 0; finalIndex < finalInput.length; finalIndex++) {
+		const preIndex = finalToPre[finalIndex];
+		if (preIndex === undefined) continue;
+		mappedPre.add(preIndex);
+		const provenance = preProvenance[preIndex];
+		if (!provenance) continue;
+		const item = finalInput[finalIndex];
+		if (!item) continue;
+		finalCandidates.push({
+			item: normalizeCodexPayloadItem(item),
+			...(provenance.entryId ? { entryId: provenance.entryId } : {}),
+		});
+	}
+	for (let preIndex = 0; preIndex < preInput.length; preIndex++) {
+		if (!preProvenance[preIndex] || mappedPre.has(preIndex)) continue;
+		if (preInput[preIndex]?.type === "compaction_trigger") continue;
+		throw new Error(
+			"Codex compaction payload replacement removed a retained user turn; refusing to persist stale replay history",
+		);
+	}
+	const seenEntryIds = new Set<string>();
+	const result: CodexRetainedCandidate[] = [];
+	for (const candidate of [...unmatchedCandidates, ...finalCandidates]) {
+		if (candidate.entryId) {
+			if (seenEntryIds.has(candidate.entryId)) continue;
+			seenEntryIds.add(candidate.entryId);
+		}
+		result.push(candidate);
+	}
+	return result;
+}
 
 async function serializeCodexRetainedUserMessages(
 	model: Model<"openai-codex-responses">,
@@ -721,7 +834,7 @@ async function resolveCodexRetainedCandidates(
 	const previousEntryIds = options.previousReplacementHistoryEntryIds ?? [];
 	const previousCandidates = previous.map((item, index): CodexRetainedCandidate => {
 		const entryId = previousEntryIds[index];
-		return typeof entryId === "string" ? { item, entryId } : { item };
+		return typeof entryId === "string" ? { item, entryId, fromPrevious: true } : { item, fromPrevious: true };
 	});
 	const seenEntryIds = new Set(previousEntryIds.filter((entryId): entryId is string => typeof entryId === "string"));
 	const deduped = serialized.filter(candidate => {
@@ -830,6 +943,11 @@ async function streamCodexInlineCompaction(
 	const idleTimeoutMs = getOpenAIStreamIdleTimeoutMs(model.provider, model.id);
 	const replacedBody = onPayload ? await onPayload(body, model, undefined, signal) : undefined;
 	const outboundBody = validateCodexCompactionRequestBody(replacedBody ?? body);
+	const preInput = (body.input as Array<Record<string, unknown>>).filter(item => item.type !== "compaction_trigger");
+	const finalInput = (outboundBody.input as Array<Record<string, unknown>>).filter(
+		item => item.type !== "compaction_trigger",
+	);
+	const finalRetainedCandidates = resolveFinalCodexRetainedCandidates(preInput, finalInput, retainedCandidates);
 	const response = await fetch(endpoint, {
 		method: "POST",
 		headers: { ...headers, accept: "text/event-stream" },
@@ -883,7 +1001,7 @@ async function streamCodexInlineCompaction(
 			`Remote compaction response missing compaction item (rawOutputLength=${outputTypes.length}, outputTypes=${outputTypes.join(",")}, replacementHistoryLength=0)`,
 		);
 	}
-	const retained = retainCodexCompactionUserMessages(retainedCandidates);
+	const retained = retainCodexCompactionUserMessages(finalRetainedCandidates);
 	const retainedUserEntryIds = retained.entryIds.some(entryId => entryId !== null)
 		? [...retained.entryIds, null]
 		: undefined;

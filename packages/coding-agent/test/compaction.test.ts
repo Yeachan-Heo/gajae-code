@@ -961,7 +961,43 @@ describe("remote compaction setting", () => {
 		const serialized = JSON.stringify(remote?.replacementHistory);
 		expect(serialized).toContain("[redacted]");
 		expect(serialized).not.toContain("raw secret");
-		expect(remote?.retainedUserEntryIds).toEqual([userEntry.id, null]);
+		// A context transform that supplies no entry ids gets no guessed positional provenance.
+		expect(remote?.retainedUserEntryIds).toBeUndefined();
+	});
+
+	it("routes codex compaction fallback summaries through the payload policy and stops on denial", async () => {
+		const baseModel = getBundledModel("openai", "gpt-5.1");
+		if (!baseModel) throw new Error("Expected openai/gpt-5.1 model to exist");
+		const model: Model = {
+			...baseModel,
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+		};
+		const preparation = prepareCompaction(
+			[
+				createMessageEntry(createUserMessage("Turn 1")),
+				createMessageEntry(createOpenAiAssistantMessage("Answer 1", model, createMockUsage(0, 100, 9000, 0))),
+			],
+			{ ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1, remoteEnabled: true },
+		);
+		if (!preparation) throw new Error("Expected compaction preparation");
+		const fetchSpy = vi.fn();
+		using _hook = hookFetch(fetchSpy);
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, _context, options) => {
+			await options?.onPayload?.({ model: "summary" }, model, undefined, undefined);
+			return createAssistantMessage("Should not reach");
+		});
+		const deny = vi.fn(() => {
+			throw new Error("payload policy denied");
+		});
+
+		await expect(
+			compact(preparation, model, "test-api-key", undefined, undefined, { onPayload: deny }),
+		).rejects.toThrow("payload policy denied");
+
+		expect(fetchSpy).not.toHaveBeenCalled();
+		expect(deny).toHaveBeenCalledTimes(2);
 	});
 
 	it("applies the session payload hook to the serialized codex compaction request", async () => {

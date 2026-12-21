@@ -3885,12 +3885,19 @@ function projectSessionContext(
 				if (entry.id === compaction.firstKeptEntryId) collectingKept = true;
 				if (collectingKept && isWireUserEntry(entry)) keptWireUserEntries.push(entry);
 			}
-			for (const entry of keptWireUserEntries) {
+			for (let index = keptWireUserEntries.length - 1; index >= 0; index--) {
+				const entry = keptWireUserEntries[index];
+				if (!entry) continue;
 				if (codexRetained.entryIds.has(entry.id)) {
 					suppressedKeptEntryIds.add(entry.id);
 					continue;
 				}
-				const content = entry.type === "message" ? entry.message.content : entry.content;
+				const content =
+					entry.type === "message"
+						? (entry.message as { content?: unknown }).content
+						: entry.type === "custom_message"
+							? entry.content
+							: undefined;
 				const signature = codexRetained.unmatchedContentCounts.size > 0 ? userContentSignature(content) : undefined;
 				const remaining = signature ? (codexRetained.unmatchedContentCounts.get(signature) ?? 0) : 0;
 				if (signature && remaining > 0) {

@@ -32135,13 +32135,35 @@ export class AgentSession {
 		retained: AgentMessage[],
 		signal: AbortSignal | undefined,
 		model: Model,
+		messageEntryIds?: ReadonlyMap<AgentMessage, string>,
 	): Promise<CompactionProviderContext> {
 		const messages = retained.length > 0 ? [...summarized, ...retained] : summarized;
+		const sourceIdByMessage = new Map<AgentMessage, string>();
+		const sourceIdBySignature = new Map<string, string | null>();
+		for (const message of messages) {
+			const entryId = messageEntryIds?.get(message) ?? getSessionMessageEntryId(message);
+			if (!entryId) continue;
+			sourceIdByMessage.set(message, entryId);
+			const signature = JSON.stringify(message);
+			const existing = sourceIdBySignature.get(signature);
+			sourceIdBySignature.set(signature, existing === undefined ? entryId : null);
+		}
 		const transformedMessages = await this.#transformContext(messages, signal);
 		const converted = await this.#convertToLlm(transformedMessages);
 		// Retained Codex history is serialized from these transformed messages, so a context
 		// handler that rewrote or redacted a kept user turn is what later replay restores.
-		const retainedUserMessages = await this.#convertToLlm(transformedMessages.filter(isUserAuthoredQueuedMessage));
+		const retainedSourceMessages = transformedMessages.filter(isUserAuthoredQueuedMessage);
+		const retainedUserMessages = await this.#convertToLlm(retainedSourceMessages);
+		// Carry source entry identity with the transformed messages: object identity survives
+		// reordering (including the built-in no-op), and unique content matches cloned messages.
+		// Ambiguous or rewritten turns omit provenance instead of guessing by position.
+		const retainedUserEntryIds = retainedSourceMessages.map(message => {
+			const direct = sourceIdByMessage.get(message);
+			if (direct) return direct;
+			const signature = JSON.stringify(message);
+			const matched = sourceIdBySignature.get(signature);
+			return matched === null ? undefined : matched;
+		});
 		return {
 			context: {
 				systemPrompt: [...this.agent.state.systemPrompt],
@@ -32149,6 +32171,7 @@ export class AgentSession {
 				tools: normalizeTools(this.agent.state.tools, this.agent.intentTracing),
 			},
 			retainedUserMessages,
+			...(retainedUserMessages.length === retainedUserEntryIds.length ? { retainedUserEntryIds } : {}),
 		};
 	}
 
@@ -32212,8 +32235,8 @@ export class AgentSession {
 					...this.#maintenanceProviderTransport(),
 					buildProviderContext:
 						options?.buildProviderContext ??
-						((summarized, retained, sig, compactModel) =>
-							this.#buildCompactionProviderContext(summarized, retained, sig, compactModel)),
+						((summarized, retained, sig, compactModel, messageEntryIds) =>
+							this.#buildCompactionProviderContext(summarized, retained, sig, compactModel, messageEntryIds)),
 					isUserAuthored: options?.isUserAuthored ?? isUserAuthoredQueuedMessage,
 					metadata: this.agent.metadataForProvider(candidate.provider),
 					convertToLlm: messages => this.#summaryConvertToLlm(messages),
@@ -32794,8 +32817,14 @@ export class AgentSession {
 
 							compactResult = await compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
 								...this.#maintenanceProviderTransport(),
-								buildProviderContext: (summarized, retained, sig, compactModel) =>
-									this.#buildCompactionProviderContext(summarized, retained, sig, compactModel),
+								buildProviderContext: (summarized, retained, sig, compactModel, messageEntryIds) =>
+									this.#buildCompactionProviderContext(
+										summarized,
+										retained,
+										sig,
+										compactModel,
+										messageEntryIds,
+									),
 								isUserAuthored: isUserAuthoredQueuedMessage,
 								promptOverride: compactionPrep.hookPrompt,
 								extraContext: compactionPrep.hookContext,

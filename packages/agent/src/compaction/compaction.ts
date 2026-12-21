@@ -904,6 +904,7 @@ export interface SummaryOptions {
 		retained: AgentMessage[],
 		signal: AbortSignal | undefined,
 		model: Model,
+		messageEntryIds?: ReadonlyMap<AgentMessage, string>,
 	) => Promise<CompactionProviderContext>;
 	/**
 	 * Session outbound payload policy. Applied to the fully serialized Codex
@@ -1569,6 +1570,17 @@ export async function generateSummary(
 		);
 	}
 
+	let payloadHookError: unknown;
+	const onPayload: SimpleStreamOptions["onPayload"] = options?.onPayload
+		? async (payload, payloadModel, scope, payloadSignal) => {
+				try {
+					return await options.onPayload!(payload, payloadModel, scope, payloadSignal);
+				} catch (error) {
+					payloadHookError = error;
+					throw error;
+				}
+			}
+		: undefined;
 	const response = await instrumentedCompleteSimple(
 		model,
 		{ systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT], messages: summarizationMessages },
@@ -1586,10 +1598,12 @@ export async function generateSummary(
 			preferWebsockets: options?.preferWebsockets,
 			endpointConfiguration: options?.endpointConfiguration,
 			authCredentialType: options?.authCredentialType,
+			onPayload,
 		},
 		{ telemetry: options?.telemetry, oneshotKind: "compaction_summary" },
 	);
 
+	if (payloadHookError !== undefined) throw payloadHookError;
 	if (response.stopReason === "error") {
 		const Failure = isSummarizationRefusalResponse(response) ? SummarizationRefusedError : SummarizationProviderError;
 		throw new Failure("Summarization", response);
@@ -2123,7 +2137,6 @@ export async function compact(
 			retainedUserMessages && retainedUserMessages.length === authoredMessages.length
 				? authoredMessages.map(message => preparation.messageEntryIds?.get(message))
 				: undefined;
-		const authoredEntryIds = authoredMessages.map(message => preparation.messageEntryIds?.get(message));
 		const previousReplacementHistoryEntryIds =
 			previousRemoteCompaction?.provider === model.provider
 				? previousRemoteCompaction.retainedUserEntryIds
@@ -2165,7 +2178,7 @@ export async function compact(
 						: undefined;
 				const liveMessages = previousSummaryMessage ? [previousSummaryMessage, ...remoteMessages] : remoteMessages;
 				const builtProviderContext = summaryOptions.buildProviderContext
-					? await summaryOptions.buildProviderContext(liveMessages, [], signal, model)
+					? await summaryOptions.buildProviderContext(liveMessages, [], signal, model, preparation.messageEntryIds)
 					: ({
 							context: {
 								systemPrompt: summaryOptions.remoteSystemPrompt ?? [remoteInstructions],
@@ -2176,11 +2189,9 @@ export async function compact(
 				// Retained users come from the transformed context, never the raw messages, so a
 				// context handler that rewrote or redacted a kept turn is what replay persists.
 				const transformedRetainedUsers = builtProviderContext.retainedUserMessages;
-				const transformedRetainedEntryIds =
-					builtProviderContext.retainedUserEntryIds ??
-					(transformedRetainedUsers && transformedRetainedUsers.length === authoredMessages.length
-						? authoredEntryIds
-						: undefined);
+				// Never infer per-turn provenance from list length: a context handler can
+				// reorder same-count messages. Only the provider context's explicit ids count.
+				const transformedRetainedEntryIds = builtProviderContext.retainedUserEntryIds;
 				if (builtProviderContext.context.messages.length > 0 || (previousReplacementHistory?.length ?? 0) > 0) {
 					remote = await requestOpenAiRemoteCompaction(model, apiKey, [], remoteInstructions, signal, {
 						...requestOptions,
@@ -2427,6 +2438,17 @@ async function generateTurnPrefixSummary(
 		},
 	];
 
+	let payloadHookError: unknown;
+	const onPayload: SimpleStreamOptions["onPayload"] = options?.onPayload
+		? async (payload, payloadModel, scope, payloadSignal) => {
+				try {
+					return await options.onPayload!(payload, payloadModel, scope, payloadSignal);
+				} catch (error) {
+					payloadHookError = error;
+					throw error;
+				}
+			}
+		: undefined;
 	const response = await instrumentedCompleteSimple(
 		model,
 		{ systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT], messages: summarizationMessages },
@@ -2444,10 +2466,12 @@ async function generateTurnPrefixSummary(
 			preferWebsockets: options?.preferWebsockets,
 			endpointConfiguration: options?.endpointConfiguration,
 			authCredentialType: options?.authCredentialType,
+			onPayload,
 		},
 		{ telemetry: options?.telemetry, oneshotKind: "compaction_turn_prefix" },
 	);
 
+	if (payloadHookError !== undefined) throw payloadHookError;
 	if (response.stopReason === "error") {
 		const Failure = isSummarizationRefusalResponse(response) ? SummarizationRefusedError : SummarizationProviderError;
 		throw new Failure("Turn prefix summarization", response);
