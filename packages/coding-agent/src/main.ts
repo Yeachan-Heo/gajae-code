@@ -105,6 +105,7 @@ import { probeHeldSessions, resolveSessionOwnership } from "./session/internal/s
 import { SessionMigrationBusyError } from "./session/internal/session-open-errors";
 import { composeOperatorMessage, operatorErrorMessage } from "./session/operator-error-message";
 import { markInteractiveParent, setPrimaryControlSurface } from "./session/primary-control-surface";
+import { excludeMetadataOnlySessions } from "./session/resume-picker-filter";
 import { checkSessionHandover, handOverSession, type SessionHandoverWaitOptions } from "./session/session-handover";
 import {
 	resolveResumableSession,
@@ -567,6 +568,7 @@ async function applyStartupModelProfilesWithPolicy(
 			tolerateUnknownDefault?: boolean;
 			runtimeBindingsOnly?: boolean;
 			userSelectionRevision?: number;
+			projectSourcedDefault?: boolean;
 		} = {},
 	): Promise<boolean> => {
 		const isCurrent =
@@ -583,12 +585,19 @@ async function applyStartupModelProfilesWithPolicy(
 						modelRegistry: args.modelRegistry,
 						settings: args.settings,
 						profileName,
+						...(options.projectSourcedDefault ? { projectSourcedDefault: true } : {}),
 					},
 					isCurrent,
 				);
 			} else {
 				await activateModelProfile(
-					{ session: args.session, modelRegistry: args.modelRegistry, settings: args.settings, profileName },
+					{
+						session: args.session,
+						modelRegistry: args.modelRegistry,
+						settings: args.settings,
+						profileName,
+						...(options.projectSourcedDefault ? { projectSourcedDefault: true } : {}),
+					},
 					{
 						persistDefault,
 						thinkingLevelOverride: options.thinkingLevelOverride,
@@ -642,6 +651,11 @@ async function applyStartupModelProfilesWithPolicy(
 	// deferred `--model <pattern>` path resolved inside createAgentSession.
 	const explicitModel = args.parsedArgs.model ? (args.startupModel ?? args.session.model) : undefined;
 	const defaultProfile = args.settings.get("modelProfile.default");
+	const defaultProfileResolution = args.settings.getResolutionSnapshot()["modelProfile.default"];
+	const defaultProfileProjectSourced =
+		defaultProfile !== undefined &&
+		defaultProfileResolution.origin === "project" &&
+		defaultProfileResolution.layers.includes("project");
 	const preferCachedProfiles =
 		(args.preferCachedModels === true && args.parsedArgs.mpreset !== undefined) ||
 		(args.preferCachedDefaultProfile === true && defaultProfile !== undefined);
@@ -665,6 +679,7 @@ async function applyStartupModelProfilesWithPolicy(
 						onUnknownDefault !== undefined || (allowMissingDefault && tolerateDefaultProfileFailure),
 					runtimeBindingsOnly: args.session.hasRecoveredDefaultFallbackChain(),
 					userSelectionRevision,
+					projectSourcedDefault: defaultProfileProjectSourced,
 				})) && applied;
 		}
 		if (args.parsedArgs.mpreset && (!profileNames || profileNames.has(args.parsedArgs.mpreset))) {
@@ -2390,7 +2405,7 @@ export async function runRootCommand(
 		const managedAgentDir = parsedArgs.sessionDir
 			? undefined
 			: (deps.resolveManagedAgentDirForScope ?? resolveManagedAgentDirForScope)(resumeCwd);
-		const sessions = parsedArgs.sessionDir
+		const listedSessions = parsedArgs.sessionDir
 			? await (deps.listForResumePickerReadOnly ?? SessionManager.listForResumePickerReadOnly)(
 					resumeCwd,
 					parsedArgs.sessionDir,
@@ -2401,6 +2416,8 @@ export async function runRootCommand(
 					undefined,
 					legacyResumeCwds,
 				);
+		// Picker-only visibility rule (#8028): the inventory above stays complete.
+		const sessions = await excludeMetadataOnlySessions(listedSessions);
 		if (sessions.length === 0) {
 			process.stdout.write(`${chalk.dim("No sessions found")}\n`);
 			return;

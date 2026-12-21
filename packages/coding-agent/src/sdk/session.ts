@@ -1,6 +1,7 @@
 import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as util from "node:util";
 import {
 	Agent,
 	type AgentEvent,
@@ -74,6 +75,7 @@ import { resolveProfileBindings } from "../config/model-profiles";
 import { kNoAuth, ModelRegistry } from "../config/model-registry";
 import {
 	formatModelString,
+	type ModelMatchPreferences,
 	parseModelPattern,
 	parseModelString,
 	refreshMissingQualifiedModelProviders,
@@ -256,7 +258,8 @@ import {
 	computeEssentialBuiltinNames,
 	createTools,
 	HIDDEN_TOOLS,
-	LazyAgentTool,
+	hasMcpCatalogSource,
+	type LazyAgentTool,
 	resolveEffectiveDiscoveryMode,
 	type Tool,
 	type ToolSession,
@@ -648,8 +651,10 @@ export interface CreateAgentSessionOptions {
 	 * Whether conventional MCP autoload is enabled for a top-level standalone
 	 * session (default: true). When false, native user `~/.gjc/agent/mcp.json`
 	 * and project `.gjc/mcp.json` registrations are not discovered or connected
-	 * at startup. Plugin-bundle MCPs and `mcpConfigPath` exact-file sessions
-	 * are unaffected. CLI: `--no-mcp`.
+	 * at startup or after a `move_session` rescope. Plugin-bundle MCPs and `mcpConfigPath` exact-file sessions
+	 * are unaffected. CLI: `--no-mcp`. With no `mcpConfigPath` and no supplied or
+	 * inherited manager either, MCP-only tool discovery is turned off because no
+	 * catalog can reach the session. A task child receives its parent's value.
 	 */
 	enableMcpAutoload?: boolean;
 	/**
@@ -1706,6 +1711,35 @@ function validateAutomationTools(options: CreateAgentSessionOptions): Automation
 	return automationTools;
 }
 
+/** Match a resolved model against a persisted chain selector under the saved-chain resolver's semantics. */
+function modelMatchesSavedSelector(
+	model: Model<Api>,
+	selector: string,
+	options: {
+		availableModels: Model<Api>[];
+		modelRegistry: ModelRegistry;
+		settings: Settings;
+		matchPreferences: ModelMatchPreferences;
+		sessionId?: string;
+		credentialSessionId?: string;
+		aliasIntent?: "preset-equivalent";
+	},
+): boolean {
+	const resolved = resolveModelRoleValue(selector, options.availableModels, {
+		settings: options.settings,
+		matchPreferences: options.matchPreferences,
+		modelRegistry: options.modelRegistry,
+		sessionId: options.sessionId,
+		credentialSessionId: options.credentialSessionId,
+		...(options.aliasIntent ? { aliasIntent: options.aliasIntent } : {}),
+	}).model;
+	return (
+		resolved !== undefined &&
+		resolved.provider.toLowerCase() === model.provider.toLowerCase() &&
+		resolved.id.toLowerCase() === model.id.toLowerCase()
+	);
+}
+
 /** User/global `mcp.enableProjectConfig` only. A project file cannot set it.
  *  Unset keeps non-stdio project MCP and does not approve a project stdio spawn.
  */
@@ -1785,6 +1819,17 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const cwd = options.cwd ?? getProjectDir();
 	const explicitMcpConfigPath = !isCanonicalSubSession && !options.mcpManager ? options.mcpConfigPath : undefined;
 	const lifecycleMcpOrigin = options.lifecycleMcpOrigin === true && explicitMcpConfigPath !== undefined;
+	const mcpCatalogSourceAvailable = hasMcpCatalogSource({
+		enableMcpAutoload: options.enableMcpAutoload,
+		hasSuppliedMcpManager:
+			options.mcpManager !== undefined || (isCanonicalSubSession && options.inheritedMcpManager !== undefined),
+		// Inline bridge tools are deferred behind discovery like a manager's catalog; an
+		// ordinary custom tool that merely uses an `mcp__` name is not a catalog.
+		hasInlineMcpBridgeTools: options.customTools?.some(isMCPBridgeTool) ?? false,
+		// Canonical children skip conventional autoload, so the parent's autoload setting is
+		// not a catalog source unless a usable manager is actually handed to the child.
+		conventionalAutoloadAllowed: !isCanonicalSubSession,
+	});
 	const agentDir = options.agentDir ?? options.settings?.getAgentDir() ?? getDefaultAgentDir();
 	const profileAuthority =
 		options.profileAuthority ??
@@ -2546,6 +2591,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// first attempt may have cached a previous endpoint's rows, which cleanup and discovery skip.
 		// Cleared only by an exact rebind with current-endpoint evidence.
 		let selectionInterrupted = false;
+		// Selector that produced the restored saved-chain model, so a commit-interrupted restore can
+		// validate the model under that entry's semantics (concrete id, fallback entry, or glob).
+		let restoredSavedSelector: string | undefined;
 		const restoreSavedModelProviders = async (selectors: readonly string[], discover: boolean): Promise<boolean> => {
 			const providers = new Set(selectors.map(entry => parseModelString(entry)?.provider));
 			for (const provider of providers) {
@@ -2600,6 +2648,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			releaseSavedModelRestore?.();
 			releaseSavedModelRestore = undefined;
 		};
+		// A bare saved alias has no provider prefix for discovery; its persisted scalar default
+		// names the provider whose endpoint must be refreshed before the alias can resolve.
+		const restoreDiscoverySelectors = (selectors: readonly string[]): readonly string[] => {
+			const fallback = existingSession.models.default;
+			if (!fallback || !parseModelString(fallback) || !selectors.some(selector => !parseModelString(selector)))
+				return selectors;
+			return [...selectors, fallback];
+		};
 		if (
 			(startupRegistryMutationAuthorized || options.refreshSavedModelProviders === true) &&
 			(!options.credentialSelector || options.credentialSelector.provider) &&
@@ -2609,8 +2665,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		) {
 			// Discover after credential replay but before taking the default-role snapshot: the
 			// configured default may itself be the model this lookup makes available.
-			if (options.refreshSavedModelProviders === true) await beginSavedModelRestore(defaultModelEntries, true, true);
-			else await refreshMissingQualifiedModelProviders(defaultModelEntries, modelRegistry, credentialSessionId);
+			const discoverySelectors = restoreDiscoverySelectors(defaultModelEntries);
+			if (options.refreshSavedModelProviders === true) await beginSavedModelRestore(discoverySelectors, true, true);
+			else await refreshMissingQualifiedModelProviders(discoverySelectors, modelRegistry, credentialSessionId);
 		}
 		const modelMatchPreferences = {
 			usageOrder: settings.getStorage()?.getModelUsageOrder(),
@@ -2728,6 +2785,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					];
 				}
 				model = restoredDefaultResolution.model;
+				restoredSavedSelector = model ? defaultModelEntries[restoredDefaultResolution.activeIndex] : undefined;
 				// Track if the model was successfully resolved before preference filtering
 				const savedModelWasResolved = !!model;
 				savedDefaultCredentialUnavailable =
@@ -2742,6 +2800,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// another provider would strand it without any error.
 				if (model && preferredCredentialProvider && model.provider !== preferredCredentialProvider) {
 					model = undefined;
+					restoredSavedSelector = undefined;
 				}
 				savedDefaultWasUnresolved = !model;
 				if (!model && resumeModelBehavior !== "useCurrentDefault") {
@@ -2761,6 +2820,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							(!preferredCredentialProvider || recovery.model.provider === preferredCredentialProvider)
 						) {
 							model = recovery.model;
+							restoredSavedSelector = undefined;
 							recoveredSessionDefault = recovery;
 							startupActiveModelProfile = undefined;
 							modelFallbackMessage =
@@ -2805,6 +2865,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// defaultRoleSpec.model already comes from modelRegistry.getAvailable(),
 				// so re-validating auth here just repeats the expensive lookup path.
 				model = settingsDefaultModel;
+				restoredSavedSelector = undefined;
 			});
 		}
 
@@ -3218,13 +3279,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				let nextManager: MCPManager | undefined;
 				const projectMcp = nativeProjectMcpAutoload(settings);
 				try {
-					const loaded = await loadAllMCPConfigs(to, {
-						agentDir,
-						enableProjectConfig: projectMcp.enableProjectConfig,
-						autoloadOnly: true,
-						nativeOnly: true,
-						settings,
-					});
+					// `--no-mcp` covers the whole session: a rescope must not autoload the
+					// target's conventional configs after startup skipped them.
+					const loaded =
+						options.enableMcpAutoload === false
+							? { configs: {}, sources: {} }
+							: await loadAllMCPConfigs(to, {
+									agentDir,
+									enableProjectConfig: projectMcp.enableProjectConfig,
+									autoloadOnly: true,
+									nativeOnly: true,
+									settings,
+								});
 					omitUnapprovedProjectStdio(loaded.configs, loaded.sources, projectMcp.allowProjectStdio);
 					const { configs: pluginConfigs } = await buildPluginMcpConfigs({ cwd: to });
 					const pluginNames = new Set(Object.keys(pluginConfigs));
@@ -3420,6 +3486,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				return !requestedToolNames || requestedToolNames.includes("edit");
 			},
 			skipPythonPreflight: options.skipPythonPreflight,
+			enableMcpAutoload: options.enableMcpAutoload,
+			mcpCatalogSourceAvailable,
 			// Getters, not snapshots: subagents launched after a rescope inherit the
 			// CURRENT cwd's context files, skills, and tree rather than the launch
 			// root's, which would otherwise pair the new cwd with retired instructions.
@@ -5227,7 +5295,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// catalog before retaining a durable runtime fallback.
 		if (savedDefaultWasUnresolved && defaultModelEntries.length > 0) {
 			// Rows another context published while extensions loaded are unverified here.
-			if (revalidateOnLateRestore) await beginSavedModelRestore();
+			if (revalidateOnLateRestore) await beginSavedModelRestore(restoreDiscoverySelectors(defaultModelEntries));
 			const restoredAfterExtensions = await resolveModelChainWithAuth(
 				savedHeadPinBlocked() ? defaultModelEntries.slice(0, 1) : defaultModelEntries,
 				modelRegistry,
@@ -5254,6 +5322,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				(!preferredCredentialProvider || restoredAfterExtensions.model.provider === preferredCredentialProvider)
 			) {
 				model = restoredAfterExtensions.model;
+				restoredSavedSelector = defaultModelEntries[restoredAfterExtensions.activeIndex];
 				retainedRecoveryBindingsAfterLateRestore = savedDefaultWasUnresolved;
 				if (options.thinkingLevel !== undefined) {
 					thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
@@ -5295,6 +5364,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						(!preferredCredentialProvider || recovery.model.provider === preferredCredentialProvider)
 					) {
 						model = recovery.model;
+						restoredSavedSelector = undefined;
 						if (options.thinkingLevel !== undefined) {
 							thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
 						} else if (restoredThinkingLevel !== undefined && restoredThinkingLevel !== ThinkingLevel.Inherit) {
@@ -5324,6 +5394,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// normal unavailable-model path below.
 				if (!lateRecoveryAccepted && hadProvisionalRecovery) {
 					model = undefined;
+					restoredSavedSelector = undefined;
 					recoveredSessionDefault = undefined;
 					startupActiveModelProfile = undefined;
 					modelFallbackMessage = `Could not restore model ${defaultModelEntries.join(" -> ")}`;
@@ -5549,6 +5620,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			settings,
 		});
 		const toolContextStore = new ToolContextStore(getSessionContext);
+		toolSession.getToolUIContext = () => toolContextStore.getUIContext();
 
 		const registeredTools = extensionRunner?.getAllRegisteredTools() ?? [];
 		let wrappedExtensionTools: Tool[];
@@ -5871,7 +5943,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const normalizedRequested = requestedToolNames.filter(name => toolRegistry.has(name));
 		const explicitRequestedToolNames = hasExplicitToolNames ? normalizedRequested : [];
 		const requestedToolNameSet = new Set(normalizedRequested);
-		const effectiveDiscoveryMode = resolveEffectiveDiscoveryMode(settings, explicitMcpConfigPath);
+		const effectiveDiscoveryMode = resolveEffectiveDiscoveryMode(
+			settings,
+			explicitMcpConfigPath,
+			mcpCatalogSourceAvailable,
+		);
 		const mcpDiscoveryEnabled = effectiveDiscoveryMode !== "off";
 		const discoveryDefaultServerNames = new Set(settings.get("mcp.discoveryDefaultServers") ?? []);
 		const deferConventionalMcpAutoload = mcpDiscoveryEnabled && settings.get("mcp.discoveryDeferAutoload");
@@ -6108,9 +6184,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// session-owned barrier makes any pre-admission artifact transformation
 			// visible before this provider context is normalized.
 			await session?.awaitPendingContextTransformations();
-			return !trustedPromptOnly && extensionRunner
-				? await extensionRunner.emitContext(messages, scope, signal)
-				: messages;
+			const snapshot =
+				session && !trustedPromptOnly && extensionRunner?.hasHandlers("context")
+					? structuredClone(messages)
+					: undefined;
+			const transformed =
+				!trustedPromptOnly && extensionRunner
+					? await extensionRunner.emitContext(messages, scope, signal)
+					: messages;
+			if (snapshot && !util.isDeepStrictEqual(snapshot, transformed)) {
+				session?.noteProviderRequestContextTransform(snapshot, transformed);
+			}
+			return transformed;
 		};
 		const onPayload =
 			!trustedPromptOnly && extensionRunner
@@ -6156,6 +6241,30 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// A provider-setup commit since `model` was selected may have moved its provider. Rebind the
 		// exact provider/id to the committed catalog, or fail closed: never reselect, which could leave
 		// the saved model's provider. No await may separate the final check from the Agent construction.
+		// A commit that interrupted the saved-model restore must not be papered over by a fallback that
+		// selects a different id on the committed endpoint: the saved selector is authoritative, so
+		// rebind it or fail closed instead of starting on a model the transcript never named.
+		if (model && selectionInterrupted) {
+			const selectedSavedSelector = restoredSavedSelector ?? defaultModelEntries[0];
+			if (
+				selectedSavedSelector &&
+				!modelMatchesSavedSelector(model, selectedSavedSelector, {
+					availableModels: modelRegistry.getAvailable(credentialSessionId),
+					modelRegistry,
+					settings,
+					matchPreferences: modelMatchPreferences,
+					sessionId: providerSessionId,
+					credentialSessionId,
+					...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
+				})
+			) {
+				const saved = parseModelString(selectedSavedSelector);
+				throw new Error(
+					`Model ${saved ? `${saved.provider}/${saved.id}` : selectedSavedSelector} is no longer available after its provider configuration changed.`,
+				);
+			}
+		}
+
 		while (model && savedModelCommitChanged()) {
 			const { provider, id, api } = model;
 			const findRebound = (): Model | undefined =>

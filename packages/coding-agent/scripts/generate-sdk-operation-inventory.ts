@@ -27,6 +27,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal run-resource ledger domain lookup for exact consuming-run ownership; not a public SDK operation",
 	"agent_session:getTaskPool":
 		"internal session-wide task concurrency pool enforcement; not a user-facing SDK control seam",
+	"agent_session:abortInheritedSeed":
+		"internal inherited-run cancellation guard checked by the parent host when a delegated SDK run token is revoked; not a user-facing SDK control seam",
 	"agent_session:cancelPendingPreflightForTerminalAbort":
 		"internal terminal-abort bus seam, threaded via terminalAbortSeams; not a user-facing SDK control seam",
 	"agent_session:pendingToolExecutions":
@@ -44,9 +46,10 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"agent_session:clearPlanModeBinding":
 		"internal plan-mode rollback when plan tool activation fails; not a user-facing SDK control seam",
 	"agent_session:publishRestartCleanupWarning":
-		"internal restart-cleanup warning delivery shared by live restart and open-time recovery; not a user-facing SDK control seam",
+		"internal restart-recovery warning delivery shared by live recovery and open-time recovery; not a user-facing SDK control seam",
 	"slash_command:routing":
 		"visual/local-only autorouting settings toggle and smart-routing panel entry, not a user-facing SDK control seam",
+	"slash_command:modelpreset": "local saved model-profile selector, not a user-facing SDK control seam",
 	"slash_command:mcp":
 		"interactive exact-config MCP status and session control command; terminal-only handleTui surface is not dispatched through ACP or the public SDK",
 	"slash_command:settings": "visual/local-only command, not a user-facing SDK control seam",
@@ -56,7 +59,6 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"slash_command:copy": "visual/local-only command, not a user-facing SDK control seam",
 	"slash_command:changelog": "visual/local-only command, not a user-facing SDK control seam",
 	"slash_command:help": "visual/local-only command, not a user-facing SDK control seam",
-	"slash_command:hub": "local Agent Hub navigation only; opening a tab does not dispatch an SDK operation",
 	"slash_command:hotkeys": "visual/local-only command, not a user-facing SDK control seam",
 	"slash_command:agents": "visual/local-only command, not a user-facing SDK control seam",
 	"slash_command:monitors": "visual/local-only command, not a user-facing SDK control seam",
@@ -110,6 +112,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal session-scoped startup-profile recovery status for UI rendering, not a public SDK operation",
 	"agent_session:getActivatedModelProfile":
 		"internal model-profile activation provenance used to gate role-only materialization, not a user-facing SDK control seam",
+	"agent_session:getMaterializableModelProfile":
+		"internal model-profile materialization predicate used to gate profile role installation, not a user-facing SDK control seam",
 	"agent_session:getConfigurationPaths":
 		"internal config hot-reload path identity projection, not a user-facing SDK control seam",
 	"agent_session:validateConfiguration":
@@ -223,6 +227,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal CLI startup-readiness fence composition, not a user-facing SDK control seam",
 	"agent_session:awaitPendingContextTransformations":
 		"internal context-transformation lifecycle barrier, not a user-facing SDK control seam",
+	"agent_session:noteProviderRequestContextTransform":
+		"internal provider request context-transformation audit note, not a user-facing SDK control seam",
 	"agent_session:awaitSessionSettlement":
 		"internal agent-event settlement barrier, not a user-facing SDK control seam",
 	"agent_session:drainAsyncJobDeliveriesForAcp": "internal accessor/plumbing, not a user-facing control seam",
@@ -362,8 +368,6 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"agent_session:runIdleCompaction": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:abortBranchSummary": "internal accessor/plumbing, not a user-facing control seam",
 	"agent_session:abortHandoff": "internal accessor/plumbing, not a user-facing control seam",
-	"agent_session:abortInheritedSeed":
-		"internal inherited-child compare-and-cancel seam, reachable only after Broker lease/run authentication; not public turn.abort authority",
 	"agent_session:abortPromptAndWait":
 		"internal SDK prompt-terminalization resource fence over a host-captured run handle, not an independent public SDK control seam",
 	"agent_session:prepareContributionPrep": "internal accessor/plumbing, not a user-facing control seam",
