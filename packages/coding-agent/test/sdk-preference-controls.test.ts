@@ -40,10 +40,11 @@ import { AgentSession, type AgentSessionEvent } from "../src/session/agent-sessi
 import { AuthStorage } from "../src/session/auth-storage";
 import {
 	ManagedAppendNoSpaceError,
+	ManagedAppendRepairUnavailableError,
 	ManagedCommittedMutationError,
 	ManagedSessionDescendantStore,
 } from "../src/session/internal/managed-session-storage";
-import { SessionManager } from "../src/session/session-manager";
+import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 import { TaskTool } from "../src/task";
 import * as discoveryModule from "../src/task/discovery";
 import type { runSubprocess } from "../src/task/executor";
@@ -274,6 +275,21 @@ function managedIdentityFromStore(store: ManagedSessionDescendantStore, relative
 		ctimeNs: BigInt(bounded.ctimeNs),
 		sha256: bounded.sha256,
 	};
+}
+
+/** Append a compaction boundary and retire the managed prefix so selections use the cold path. */
+async function activateManagedCold(f: Fixture): Promise<void> {
+	const manager = f.session.sessionManager;
+	const coldOldId = manager.appendMessage({ role: "user", content: "cold-old", timestamp: 2 });
+	manager.appendMessage({ role: "user", content: "cold-kept", timestamp: 3 });
+	manager.appendCompaction("cold summary", undefined, coldOldId, 1_000);
+	await manager.flush();
+	manager.setSessionMemoryMode("enabled");
+	expect(manager.getSessionMemoryStats()).toMatchObject({
+		sidecarEnabled: true,
+		coldRetirementActive: true,
+		sidecarIneligible: false,
+	});
 }
 
 async function reopenSession(f: Fixture, sessionFile: string) {
@@ -1876,6 +1892,252 @@ describe("SDK preference controls", () => {
 		expect(f.session.getConfiguredModelChainState("default")?.entries ?? []).not.toContainEqual(
 			expect.stringContaining("fixture/nested/second"),
 		);
+		expect(
+			f.session.sessionManager
+				.getBranch()
+				.some(entry => entry.type === "model_change" && entry.model === "fixture/nested/second"),
+		).toBe(false);
+		expect(await Bun.file(sessionFile).text()).toBe(beforeTranscript);
+		await f.session.sessionManager.flush();
+		expect(await Bun.file(sessionFile).text()).toBe(beforeTranscript);
+		const { session, manager, settings } = await reopenSession(f, sessionFile);
+		try {
+			expect(session.model).toBe(first);
+			expect(session.getSessionDefaultModelSelector() ?? "").not.toContain("fixture/nested/second");
+		} finally {
+			await session.dispose();
+			await manager.close();
+			await settings.close();
+		}
+	});
+
+	it("keeps a cold managed preserved selection and the following message after direct reopen", async () => {
+		if (process.platform === "win32") return;
+		const f = await fixture(true, true, undefined, undefined, true);
+		await f.controls.writeModelDefaults({
+			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
+		});
+		await activateManagedCold(f);
+		const sessionFile = f.session.sessionFile;
+		if (!sessionFile) throw new Error("Expected durable session file");
+		const originalAppend = ManagedSessionDescendantStore.prototype.appendExpectedSync;
+		const originalReplace = ManagedSessionDescendantStore.prototype.replaceExpectedIdentitySync;
+		const appendSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedSync")
+			.mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args: Parameters<typeof originalAppend>
+			) {
+				return originalAppend.apply(this, args);
+			});
+		const replaceSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync")
+			.mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args: Parameters<typeof originalReplace>
+			) {
+				return originalReplace.apply(this, args);
+			});
+		let result: Awaited<ReturnType<SdkPreferenceControls["selectModel"]>>;
+		try {
+			result = await f.controls.selectModel({
+				provider: "fixture",
+				modelId: "nested/second",
+				scope: "session",
+				preserveGlobalProfile: true,
+			});
+			expect(appendSpy).toHaveBeenCalledTimes(1);
+			expect(replaceSpy).not.toHaveBeenCalled();
+			expect(f.session.sessionManager.getSessionMemoryStats()).toMatchObject({
+				coldRetirementActive: true,
+			});
+			expect(f.session.model).toBe(second);
+			f.session.sessionManager.appendMessage({
+				role: "user",
+				content: "after cold selection",
+				timestamp: Date.now(),
+			});
+			await f.session.sessionManager.flush();
+		} finally {
+			appendSpy.mockRestore();
+			replaceSpy.mockRestore();
+		}
+		expect(result).toMatchObject({ scope: "session", durability: "session", applied: true });
+		const transcript = await Bun.file(sessionFile).text();
+		expect(transcript).toContain("after cold selection");
+		expect(transcript).toContain('"identity":"session-local-preserved-global-profile"');
+		const { session, manager, settings } = await reopenSession(f, sessionFile);
+		try {
+			expect(session.model).toBe(second);
+			expect(session.getSessionDefaultModelSelector()).toBe("fixture/nested/second");
+			expect(JSON.stringify(session.sessionManager.getEntries())).toContain("cold-old");
+			expect(
+				session.sessionManager
+					.getBranch()
+					.some(
+						entry =>
+							entry.type === "message" &&
+							entry.message.role === "user" &&
+							entry.message.content === "after cold selection",
+					),
+			).toBe(true);
+		} finally {
+			await session.dispose();
+			await manager.close();
+			await settings.close();
+		}
+	});
+
+	it.each([
+		["an interruption after the marker line with post-write identity", "partial", true],
+		["a full write with post-write identity", "full", true],
+		["an uncertain write without post-write identity", "full", false],
+	] as const)("restores the cold managed previous prefix after %s", async (_label, write, withIdentity) => {
+		if (process.platform === "win32") return;
+		const f = await fixture(true, true, undefined, undefined, true);
+		await f.controls.writeModelDefaults({
+			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
+		});
+		await activateManagedCold(f);
+		const sessionFile = f.session.sessionFile;
+		if (!sessionFile) throw new Error("Expected durable session file");
+		const beforeTranscript = await Bun.file(sessionFile).text();
+		const originalAppend = ManagedSessionDescendantStore.prototype.appendExpectedSync;
+		let failed = false;
+		const appendSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedSync")
+			.mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args: Parameters<typeof originalAppend>
+			) {
+				if (failed) return originalAppend.apply(this, args);
+				failed = true;
+				const [relativePath, bytes, expected] = args;
+				let markerCut = bytes.byteLength - 1;
+				while (markerCut > 0 && bytes[markerCut - 1] !== 0x0a) markerCut--;
+				const written = write === "partial" && markerCut > 0 ? bytes.subarray(0, markerCut) : bytes;
+				originalAppend.call(this, relativePath, written, expected);
+				throw new ManagedCommittedMutationError(
+					"append",
+					withIdentity
+						? new ManagedAppendNoSpaceError(managedIdentityFromStore(this, relativePath))
+						: new ManagedAppendRepairUnavailableError(),
+				);
+			});
+		const previousEagerLimit = SessionManagerTestHooks.eagerHydrationMaxBytesOverride;
+		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
+		let result: Awaited<ReturnType<SdkPreferenceControls["selectModel"]>>;
+		try {
+			result = await f.controls.selectModel({
+				provider: "fixture",
+				modelId: "nested/second",
+				scope: "session",
+				preserveGlobalProfile: true,
+			});
+		} finally {
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = previousEagerLimit;
+			appendSpy.mockRestore();
+		}
+		expect(failed).toBe(true);
+		expect(result).toMatchObject({
+			provider: "fixture",
+			modelId: "nested/second",
+			scope: "session",
+			durability: "unknown",
+			applied: false,
+			application: "recovery-required",
+		});
+		expect(f.session.model).toBe(first);
+		expect(f.session.getSessionDefaultModelSelector()).not.toBe("fixture/nested/second");
+		expect(f.session.getConfiguredModelChainState("default")?.entries ?? []).not.toContainEqual(
+			expect.stringContaining("fixture/nested/second"),
+		);
+		expect(
+			f.session.sessionManager
+				.getBranch()
+				.some(entry => entry.type === "model_change" && entry.model === "fixture/nested/second"),
+		).toBe(false);
+		expect(await Bun.file(sessionFile).text()).toBe(beforeTranscript);
+		expect(f.session.sessionManager.getSessionMemoryStats()).toMatchObject({
+			sidecarEnabled: true,
+			coldRetirementActive: true,
+		});
+		await f.session.sessionManager.flush();
+		expect(await Bun.file(sessionFile).text()).toBe(beforeTranscript);
+		expect(f.session.model).toBe(first);
+		expect(f.session.sessionManager.getSessionMemoryStats()).toMatchObject({
+			sidecarEnabled: true,
+			coldRetirementActive: true,
+		});
+		const { session, manager, settings } = await reopenSession(f, sessionFile);
+		try {
+			expect(session.model).toBe(first);
+			expect(session.getSessionDefaultModelSelector() ?? "").not.toContain("fixture/nested/second");
+			expect(JSON.stringify(session.sessionManager.getEntries())).toContain("cold-old");
+		} finally {
+			await session.dispose();
+			await manager.close();
+			await settings.close();
+		}
+	});
+
+	it("classifies a post-replacement managed identity lookup failure as an uncertain commit", async () => {
+		const f = await fixture(true, true, undefined, undefined, true);
+		await f.controls.writeModelDefaults({
+			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
+		});
+		const sessionFile = f.session.sessionFile;
+		if (!sessionFile) throw new Error("Expected durable session file");
+		const beforeTranscript = await Bun.file(sessionFile).text();
+		const originalReplace = ManagedSessionDescendantStore.prototype.replaceExpectedIdentitySync;
+		const originalDescriptor = ManagedSessionDescendantStore.prototype.descriptorExpected;
+		let replaced = false;
+		let lookupFailed = false;
+		const replaceSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync")
+			.mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args: Parameters<typeof originalReplace>
+			) {
+				const result = originalReplace.apply(this, args);
+				replaced = true;
+				return result;
+			});
+		const descriptorSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "descriptorExpected")
+			.mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args: Parameters<typeof originalDescriptor>
+			) {
+				if (replaced && !lookupFailed) {
+					lookupFailed = true;
+					throw new Error("post_replace_descriptor_unavailable");
+				}
+				return originalDescriptor.apply(this, args);
+			});
+		let result: Awaited<ReturnType<SdkPreferenceControls["selectModel"]>>;
+		try {
+			result = await f.controls.selectModel({
+				provider: "fixture",
+				modelId: "nested/second",
+				scope: "session",
+				preserveGlobalProfile: true,
+			});
+		} finally {
+			replaceSpy.mockRestore();
+			descriptorSpy.mockRestore();
+		}
+		expect(lookupFailed).toBe(true);
+		expect(result).toMatchObject({
+			provider: "fixture",
+			modelId: "nested/second",
+			scope: "session",
+			durability: "unknown",
+			applied: false,
+			application: "recovery-required",
+		});
+		expect(f.session.model).toBe(first);
+		expect(f.session.getSessionDefaultModelSelector()).not.toBe("fixture/nested/second");
 		expect(
 			f.session.sessionManager
 				.getBranch()

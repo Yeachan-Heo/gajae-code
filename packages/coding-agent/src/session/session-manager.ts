@@ -18452,18 +18452,25 @@ export class SessionManager {
 					if (isPreWriteIdentityRefusal(err)) throw new ManagedAppendIdentityMismatchError(relativePath);
 					throw err;
 				}
-				const descriptor = store.descriptorExpected(relativePath);
-				if (!descriptor) throw new Error("managed_replace_identity_unavailable");
-				// The replace returns no identity, so it is read back: only the bytes just written may
-				// become this manager's identity. An append that landed in between is another writer's,
-				// and adopting it would let the next rewrite drop it.
-				const written = this.#captureManagedPersistIdentity(sessionFile);
-				if (
-					written.size !== bytes.byteLength ||
-					written.sha256 !== crypto.createHash("sha256").update(bytes).digest("hex")
-				)
-					// The kept, now stale identity fails every later write closed; undefined would not.
-					throw new ManagedAppendIdentityMismatchError(relativePath);
+				let written: ManagedFileIdentity;
+				try {
+					const descriptor = store.descriptorExpected(relativePath);
+					if (!descriptor) throw new Error("managed_replace_identity_unavailable");
+					// The replace returns no identity, so it is read back: only the bytes just written may
+					// become this manager's identity. An append that landed in between is another writer's,
+					// and adopting it would let the next rewrite drop it.
+					written = this.#captureManagedPersistIdentity(sessionFile);
+					if (
+						written.size !== bytes.byteLength ||
+						written.sha256 !== crypto.createHash("sha256").update(bytes).digest("hex")
+					)
+						throw new Error("managed_replace_identity_mismatch");
+				} catch (error) {
+					// The replacement already committed at the destination; failing to read back
+					// its identity is an uncertain committed outcome, not a pre-write refusal.
+					if (error instanceof ManagedCommittedMutationError) throw error;
+					throw new ManagedCommittedMutationError("replace", error);
+				}
 				this.#managedPersistExpectedIdentity = written;
 				this.#publishCommitMarkerFromCurrentTranscriptSync();
 				return;
@@ -18997,11 +19004,23 @@ export class SessionManager {
 								),
 							),
 						);
-						this.#managedTranscriptStore(this.#sessionFile).appendExpectedSync(
+						const receipt = this.#managedTranscriptStore(this.#sessionFile).appendExpectedSync(
 							path.basename(this.#sessionFile),
 							bytes,
 							stage.managedAppendExpectation,
 						);
+						// The receipt names the bytes just installed; keeping the pre-append identity
+						// would fence the next ordinary managed append out of its own transcript.
+						this.#managedPersistExpectedIdentity = receipt.identity;
+						this.#managedRangeExpectedDescriptor = {
+							dev: receipt.descriptor.dev,
+							ino: receipt.descriptor.ino,
+							nlink: receipt.descriptor.nlink,
+							size: receipt.descriptor.size,
+							mtimeNs: receipt.descriptor.mtimeNs,
+							ctimeNs: receipt.descriptor.ctimeNs,
+						};
+						this.#publishSessionCommitMarkerSync(receipt.descriptor);
 					} else {
 						const persistedEntries = materializeResidentEntriesForPersistenceSync(
 							[...stage.entries],
@@ -19165,6 +19184,27 @@ export class SessionManager {
 	): void {
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile) return;
+		if (stage.boundedCold) {
+			const restored = stage.managedAppendExpectation
+				? this.#restoreManagedTranscriptPrefixSync(
+						sessionFile,
+						stage.managedAppendExpectation,
+						diskFullAppendIdentity(error),
+					)
+				: false;
+			if (restored) {
+				const runtime = this.#sidecarRuntime;
+				if (runtime?.enabled) {
+					this.#publishCommitMarkerFromCurrentTranscriptSync();
+					runtime.terminalTransition = this.#classifySidecarReopen();
+				}
+				return;
+			}
+			this.#needsFullRewriteOnNextPersist = true;
+			this.#flushed = false;
+			if (this.#readOnlyResume) this.#strictResumeMutationPending = true;
+			return;
+		}
 		let repairIdentity = diskFullAppendIdentity(error);
 		if (!repairIdentity) {
 			try {
@@ -19196,6 +19236,129 @@ export class SessionManager {
 			// Keep the rewrite debt: the next flush retries from the old resident state,
 			// never from the refused staged selection.
 		}
+	}
+
+	/**
+	 * Restore a managed cold transcript to its verified pre-selection prefix after an
+	 * uncertain append. The cold resident view cannot be rehydrated from the possibly
+	 * changed disk, so only the bytes proven by the staged expectation are reinstated.
+	 */
+	#restoreManagedTranscriptPrefixSync(
+		sessionFile: string,
+		expectation: ManagedBoundedAppendExpectation,
+		postWriteIdentity: ManagedFileIdentity | undefined,
+	): boolean {
+		const prefixSize = Number(expectation.size);
+		if (!Number.isSafeInteger(prefixSize) || prefixSize < 0) return false;
+		const relativePath = path.basename(sessionFile);
+		const store = this.#managedTranscriptStore(sessionFile);
+		let currentIdentity: ManagedFileIdentity;
+		try {
+			currentIdentity = this.#captureManagedPersistIdentity(sessionFile);
+		} catch {
+			return false;
+		}
+		if (!currentIdentity.sha256) return false;
+		if (
+			postWriteIdentity &&
+			(currentIdentity.dev !== postWriteIdentity.dev ||
+				currentIdentity.ino !== postWriteIdentity.ino ||
+				currentIdentity.nlink !== postWriteIdentity.nlink ||
+				currentIdentity.size !== postWriteIdentity.size ||
+				currentIdentity.mtimeNs !== postWriteIdentity.mtimeNs ||
+				currentIdentity.ctimeNs !== postWriteIdentity.ctimeNs ||
+				(postWriteIdentity.sha256 !== undefined && currentIdentity.sha256 !== postWriteIdentity.sha256))
+		)
+			return false;
+		if (currentIdentity.size < prefixSize) return false;
+		const expectedDescriptor = {
+			dev: currentIdentity.dev,
+			ino: currentIdentity.ino,
+			nlink: currentIdentity.nlink,
+			size: currentIdentity.size,
+			mtimeNs: currentIdentity.mtimeNs,
+			ctimeNs: currentIdentity.ctimeNs,
+		};
+		let prefix: Buffer;
+		try {
+			prefix = Buffer.allocUnsafe(prefixSize);
+			const hash = crypto.createHash("sha256");
+			let offset = 0;
+			while (offset < prefixSize) {
+				const length = Math.min(64 * 1024, prefixSize - offset);
+				const chunk = store.readRangeExpectedSync(relativePath, offset, length, expectedDescriptor).bytes;
+				prefix.set(chunk, offset);
+				hash.update(chunk);
+				offset += length;
+			}
+			if (hash.digest("hex") !== expectation.sha256) return false;
+		} catch {
+			return false;
+		}
+		let descriptor: SessionStorageStat | null;
+		try {
+			descriptor = store.descriptorExpected(relativePath);
+		} catch {
+			return false;
+		}
+		if (
+			!descriptor ||
+			descriptor.dev !== currentIdentity.dev ||
+			descriptor.ino !== currentIdentity.ino ||
+			descriptor.nlink !== currentIdentity.nlink ||
+			descriptor.size !== currentIdentity.size ||
+			descriptor.mtimeNs !== currentIdentity.mtimeNs ||
+			descriptor.ctimeNs !== currentIdentity.ctimeNs
+		)
+			return false;
+		if (currentIdentity.size === prefixSize && currentIdentity.sha256 === expectation.sha256) {
+			this.#managedPersistExpectedIdentity = currentIdentity;
+			this.#managedRangeExpectedDescriptor = {
+				dev: descriptor.dev,
+				ino: descriptor.ino,
+				nlink: descriptor.nlink,
+				size: descriptor.size,
+				mtimeNs: descriptor.mtimeNs,
+				ctimeNs: descriptor.ctimeNs,
+			};
+			return true;
+		}
+		try {
+			store.replaceExpectedIdentitySync(relativePath, prefix, currentIdentity);
+		} catch {
+			// A committed replacement may have installed the prefix before a
+			// post-publication verification or cleanup failure surfaced; confirm below.
+		}
+		let restored: ManagedFileIdentity;
+		let restoredDescriptor: SessionStorageStat | null;
+		try {
+			restored = this.#captureManagedPersistIdentity(sessionFile);
+			restoredDescriptor = store.descriptorExpected(relativePath);
+		} catch {
+			return false;
+		}
+		if (
+			!restoredDescriptor ||
+			restored.dev !== restoredDescriptor.dev ||
+			restored.ino !== restoredDescriptor.ino ||
+			restored.nlink !== restoredDescriptor.nlink ||
+			restored.size !== prefixSize ||
+			restored.sha256 !== expectation.sha256 ||
+			restoredDescriptor.size !== prefixSize ||
+			restored.mtimeNs !== restoredDescriptor.mtimeNs ||
+			restored.ctimeNs !== restoredDescriptor.ctimeNs
+		)
+			return false;
+		this.#managedPersistExpectedIdentity = restored;
+		this.#managedRangeExpectedDescriptor = {
+			dev: restoredDescriptor.dev,
+			ino: restoredDescriptor.ino,
+			nlink: restoredDescriptor.nlink,
+			size: restoredDescriptor.size,
+			mtimeNs: restoredDescriptor.mtimeNs,
+			ctimeNs: restoredDescriptor.ctimeNs,
+		};
+		return true;
 	}
 
 	async discardDefaultModelSelectionStage(stage: DefaultModelSelectionStage): Promise<void> {
