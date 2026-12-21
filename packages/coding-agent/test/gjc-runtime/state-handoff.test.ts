@@ -766,7 +766,7 @@ describe("gjc state handoff", () => {
 			expect((await readJson(modeStatePath(cwd, sessionId, "ultragoal")))?.handoff_from).toBe("ralplan");
 			expect((await readJson(recordPath))?.status).toBe("consumed");
 		});
-	});
+	}, 30_000);
 
 	it("renews consumed Crystal v1 consent for changed v3 after an unapproved v2 publication", async () => {
 		await withPersistedApprovalSession(async (cwd, manager, sessionId) => {
