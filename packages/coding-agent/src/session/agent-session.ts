@@ -26174,6 +26174,11 @@ export class AgentSession {
 						}
 						restoredFallbackController = this.#defaultFallbackController;
 					}
+				} else if (preserved && this.#hasPreservedSessionLocalDefaultChain()) {
+					// Restoration fell back to the configured Settings default without a
+					// profile chain. Drop the old session-local marker so direct reopen
+					// follows the restored model instead of the predecessor's pick.
+					this.setConfiguredModelChain("default", [], "user-selection");
 				}
 				if (
 					preparedRoute === undefined &&
@@ -29144,7 +29149,29 @@ export class AgentSession {
 					: this.#beginTemporaryProviderSessionScope(options?.reason ?? "other", true)))
 			: undefined;
 		const ownsScope = scope !== undefined && !suppliedScope;
+		const preservesGlobalProfileDefault =
+			preserveGlobalProfile && options?.persistAsSessionDefault === true && options.cause !== "profile-activation";
 		try {
+			if (preservesGlobalProfileDefault) {
+				// Publish the preservation marker and its resume-default mirror as one
+				// atomic batch before changing the live model, so a near-limit or append
+				// refusal leaves both live and persisted state on the previous selection.
+				const effectiveLevel = thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel;
+				this.sessionManager.appendConfiguredModelChainWithModelChange(
+					{
+						role: "default",
+						entries: [formatModelSelectorValue(`${model.provider}/${model.id}`, effectiveLevel)],
+						origin: "model_selection",
+						identity: SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY,
+						explicitHead: true,
+						cleared: false,
+					},
+					`${model.provider}/${model.id}`,
+					"default",
+				);
+				this.#defaultFallbackController = undefined;
+				this.#defaultFallbackExhaustedLastTurn = false;
+			}
 			if (isTemporaryOperation) {
 				this.#setAgentModelWithReasoningContext(model);
 				this.#syncAppendOnlyContext(model);
@@ -29154,25 +29181,12 @@ export class AgentSession {
 			if (options?.cause === "user-selection") {
 				this.#unavailableModelProfile = undefined;
 			}
-			const preservesGlobalProfileDefault =
-				preserveGlobalProfile &&
-				options?.persistAsSessionDefault === true &&
-				options.cause !== "profile-activation";
-			if (preservesGlobalProfileDefault) {
-				// Persist the selected model and preservation intent together before the
-				// resume-default mirror so an interrupted append cannot lose either.
-				const effectiveLevel = thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel;
-				this.setConfiguredModelChain(
-					"default",
-					[formatModelSelectorValue(`${model.provider}/${model.id}`, effectiveLevel)],
-					"model_selection",
-					SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY,
+			if (!preservesGlobalProfileDefault) {
+				this.sessionManager.appendModelChange(
+					`${model.provider}/${model.id}`,
+					options?.persistAsSessionDefault ? "default" : "temporary",
 				);
 			}
-			this.sessionManager.appendModelChange(
-				`${model.provider}/${model.id}`,
-				options?.persistAsSessionDefault ? "default" : "temporary",
-			);
 			// A run-scoped CLI override and a rollback to a captured model are not usage
 			// choices. A profile activation records its DEFAULT only once the whole
 			// activation succeeds, so a failed or superseded switch leaves no trace.

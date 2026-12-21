@@ -37,7 +37,7 @@ import {
 import { createAgentSession } from "../src/sdk/session";
 import { AgentSession, type AgentSessionEvent } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
-import { SessionManager } from "../src/session/session-manager";
+import { SessionManager, SessionNearLimitAppendError } from "../src/session/session-manager";
 import { TaskTool } from "../src/task";
 import * as discoveryModule from "../src/task/discovery";
 import type { runSubprocess } from "../src/task/executor";
@@ -1574,6 +1574,104 @@ describe("SDK preference controls", () => {
 			await session.dispose();
 			await reopenedManager.close();
 			await reopenedSettings.close();
+		}
+	});
+
+	it("restores the Settings default on direct reopen after a preserved pick starts a new session", async () => {
+		const f = await fixture(true);
+		await f.controls.writeModelDefaults({
+			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
+		});
+		const pick = await f.controls.selectModel({
+			provider: "fixture",
+			modelId: "nested/second",
+			scope: "session",
+			preserveGlobalProfile: true,
+		});
+		expect(pick).toMatchObject({ scope: "session", durability: "session", applied: true });
+		expect(f.session.model).toBe(second);
+		expect(f.session.getConfiguredModelChainState("default")).toMatchObject({
+			entries: [expect.stringContaining("fixture/nested/second")],
+			origin: "model_selection",
+			identity: "session-local-preserved-global-profile",
+		});
+		await f.session.newSession();
+		expect(f.session.model).toBe(first);
+		expect(f.session.getSessionDefaultModelSelector()).toBe("fixture/first");
+		const successorEntries = f.session.getConfiguredModelChainState("default")?.entries ?? [];
+		expect(successorEntries.some(entry => entry.includes("fixture/nested/second"))).toBe(false);
+		const sessionFile = f.session.sessionFile;
+		if (!sessionFile) throw new Error("Expected durable successor session file");
+		await f.session.sessionManager.flush();
+		const { session, manager, settings } = await reopenSession(f, sessionFile);
+		try {
+			expect(session.model).toBe(first);
+			expect(session.getSessionDefaultModelSelector()).toBe("fixture/first");
+			const entries = session.getConfiguredModelChainState("default")?.entries ?? [];
+			expect(entries.some(entry => entry.includes("fixture/nested/second"))).toBe(false);
+		} finally {
+			await session.dispose();
+			await manager.close();
+			await settings.close();
+		}
+	});
+
+	it("rejects a near-cap preserved selection without changing the live model or retaining a conflicting marker", async () => {
+		const f = await fixture(true);
+		await f.controls.writeModelDefaults({
+			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
+		});
+		const sessionFile = f.session.sessionFile;
+		if (!sessionFile) throw new Error("Expected durable session file");
+		const persist = f.session.sessionManager._persist.bind(f.session.sessionManager);
+		let failedMarker = false;
+		const persistSpy = vi
+			.spyOn(f.session.sessionManager, "_persist")
+			.mockImplementation((entry: Parameters<SessionManager["_persist"]>[0]) => {
+				if (
+					entry.type === "configured_model_chain" &&
+					entry.role === "default" &&
+					entry.origin === "model_selection" &&
+					entry.identity === "session-local-preserved-global-profile"
+				) {
+					failedMarker = true;
+					throw new SessionNearLimitAppendError({
+						entryBytes: 1024,
+						liveBytes: 128 * 1024 * 1024 - 1,
+						capBytes: 128 * 1024 * 1024,
+						entryRetained: true,
+					});
+				}
+				persist(entry);
+			});
+		await expect(
+			f.controls.selectModel({
+				provider: "fixture",
+				modelId: "nested/second",
+				scope: "session",
+				preserveGlobalProfile: true,
+			}),
+		).rejects.toMatchObject({ code: "preference_failed" });
+		expect(failedMarker).toBe(true);
+		expect(f.session.model).toBe(first);
+		expect(f.session.getSessionDefaultModelSelector()).not.toBe("fixture/nested/second");
+		const entries = f.session.getConfiguredModelChainState("default")?.entries ?? [];
+		expect(entries.some(entry => entry.includes("fixture/nested/second"))).toBe(false);
+		expect(
+			f.session.sessionManager
+				.getBranch()
+				.some(entry => entry.type === "model_change" && entry.model === "fixture/nested/second"),
+		).toBe(false);
+		persistSpy.mockRestore();
+		await f.session.sessionManager.flush();
+		const { session, manager, settings } = await reopenSession(f, sessionFile);
+		try {
+			expect(session.model).toBe(first);
+			expect(session.getSessionDefaultModelSelector() ?? "").not.toContain("fixture/nested/second");
+		} finally {
+			await session.dispose();
+			await manager.close();
+			await settings.close();
 		}
 	});
 

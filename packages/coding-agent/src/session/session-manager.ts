@@ -7511,9 +7511,14 @@ class NdjsonFileWriter {
 	 * persist path enforces this via `#flushed`/`#needsFullRewriteOnNextPersist`).
 	 */
 	writeSync(entry: FileEntry | SessionPatchRecord): void {
+		this.writeSyncEntries([entry]);
+	}
+
+	writeSyncEntries(entries: readonly (FileEntry | SessionPatchRecord)[]): void {
+		if (entries.length === 0) return;
 		if (this.#closed || this.#closing) throw new Error("Writer closed");
 		if (this.#error) throw this.#error;
-		const line = `${JSON.stringify(entry)}\n`;
+		const line = entries.map(entry => `${JSON.stringify(entry)}\n`).join("");
 		try {
 			this.#writer.writeLineSync(line);
 		} catch (err) {
@@ -21472,8 +21477,9 @@ export class SessionManager {
 			throw error;
 		}
 	}
-	_persist(entry: SessionEntry): void {
+	_persist(entry: SessionEntry, additionalEntries?: readonly SessionEntry[]): void {
 		if (!this.persist || !this.#sessionFile) return;
+		const entriesToPersist = additionalEntries?.length ? [entry, ...additionalEntries] : [entry];
 		if (this.#strictClosePending) throw new Error("Session manager is closing.");
 		if (this.#persistError) throw this.#persistError;
 		try {
@@ -21523,14 +21529,16 @@ export class SessionManager {
 		let persisted = false;
 		try {
 			this.#withSessionPersistenceFenceSync(() => {
-				if (this.destination.kind === "managed") {
+				const persistedEntries = entriesToPersist.map(candidate => {
 					const materializedEntry = materializeResidentEntryForPersistenceSync(
-						entry,
+						candidate,
 						this.#residentBlobStores(),
 						new Map(),
 					);
-					const persistedEntry = prepareEntryForPersistenceSync(materializedEntry, this.#blobStore);
-					this.#appendManagedRecordsSync([persistedEntry]);
+					return prepareEntryForPersistenceSync(materializedEntry, this.#blobStore);
+				});
+				if (this.destination.kind === "managed") {
+					this.#appendManagedRecordsSync(persistedEntries);
 					persisted = true;
 					return;
 				}
@@ -21543,13 +21551,7 @@ export class SessionManager {
 					this.#flushed = false;
 					return;
 				}
-				const materializedEntry = materializeResidentEntryForPersistenceSync(
-					entry,
-					this.#residentBlobStores(),
-					new Map(),
-				);
-				const persistedEntry = prepareEntryForPersistenceSync(materializedEntry, this.#blobStore);
-				writer.writeSync(persistedEntry);
+				writer.writeSyncEntries(persistedEntries);
 				if (this.#sessionFile) this.#rememberPlainTranscriptAfterAppend(this.#sessionFile, writer);
 				persisted = true;
 			});
@@ -21576,15 +21578,19 @@ export class SessionManager {
 				// that already committed (e.g. a source edit).
 				const entryBytes = (() => {
 					try {
-						const materialized = materializeResidentEntryForPersistenceSync(
-							entry,
-							this.#residentBlobStores(),
-							new Map(),
-						);
-						return Buffer.byteLength(
-							`${JSON.stringify(prepareEntryForPersistenceSync(materialized, this.#blobStore))}\n`,
-							"utf8",
-						);
+						let total = 0;
+						for (const candidate of entriesToPersist) {
+							const materialized = materializeResidentEntryForPersistenceSync(
+								candidate,
+								this.#residentBlobStores(),
+								new Map(),
+							);
+							total += Buffer.byteLength(
+								`${JSON.stringify(prepareEntryForPersistenceSync(materialized, this.#blobStore))}\n`,
+								"utf8",
+							);
+						}
+						return total;
 					} catch {
 						return 0;
 					}
@@ -21594,7 +21600,7 @@ export class SessionManager {
 						entryBytes,
 						liveBytes,
 						capBytes: MANAGED_ARTIFACT_MAX_FILE_BYTES,
-						entryRetained: this.#byId.has(entry.id),
+						entryRetained: entriesToPersist.every(candidate => this.#byId.has(candidate.id)),
 					});
 				// A rewrite-scoped overflow reports the rejected live-transcript size and
 				// proves the rewrite already ran and failed, so it is not repeated: the
@@ -21625,7 +21631,9 @@ export class SessionManager {
 				// entry leaves an effect/receipt gap and must be reported, never
 				// silently swallowed as a successful append.
 				const liveBytesAfter = this.getTranscriptFileBytes();
-				const entryRetained = liveBytesAfter <= MANAGED_ARTIFACT_MAX_FILE_BYTES && this.#byId.has(entry.id);
+				const entryRetained =
+					liveBytesAfter <= MANAGED_ARTIFACT_MAX_FILE_BYTES &&
+					entriesToPersist.every(candidate => this.#byId.has(candidate.id));
 				if (!entryRetained) {
 					this.#needsFullRewriteOnNextPersist = true;
 					throw nearLimit(liveBytesAfter || liveBytesBefore);
@@ -21674,23 +21682,41 @@ export class SessionManager {
 		});
 	}
 
-	#appendEntry(entry: SessionEntry): void {
-		this.#withSessionPersistenceFenceSync(() => this.#appendEntryWithinPersistenceFence(entry));
+	#appendEntry(
+		entry: SessionEntry,
+		options?: { additionalEntries?: readonly SessionEntry[]; rollbackOnFailure?: boolean },
+	): void {
+		this.#withSessionPersistenceFenceSync(() => this.#appendEntryWithinPersistenceFence(entry, options));
 	}
 
-	#appendEntryWithinPersistenceFence(entry: SessionEntry): void {
+	#appendEntryWithinPersistenceFence(
+		entry: SessionEntry,
+		options?: { additionalEntries?: readonly SessionEntry[]; rollbackOnFailure?: boolean },
+	): void {
 		this.#assertRecoveryHydrationWritable();
+		const additionalEntries = options?.additionalEntries ?? [];
+		const rollbackOnFailure = options?.rollbackOnFailure === true;
 		const stageEviction =
 			entry.type === "compaction" &&
 			this.destination.kind === "managed" &&
 			this.#needsFullRewriteOnNextPersist &&
 			!this.#flushed &&
 			!this.#persistError;
-		if (this.#sidecarBranchActivationDirty || (stageEviction && this.#coldSidecarActive())) {
+		if (
+			this.#sidecarBranchActivationDirty ||
+			(stageEviction && this.#coldSidecarActive()) ||
+			(additionalEntries.length > 0 && this.#coldSidecarActive())
+		) {
 			this.#deactivateColdForBranchMutation();
 		}
 		const normalizedEntry = normalizeSessionEntryForStorage(entry);
 		const residentEntry = this.#prepareEntryForCurrentResidentStore(normalizedEntry) as SessionEntry;
+		const residentAdditionalEntries = additionalEntries.map(
+			additional =>
+				this.#prepareEntryForCurrentResidentStore(normalizeSessionEntryForStorage(additional)) as SessionEntry,
+		);
+		const residentAppendedEntries =
+			residentAdditionalEntries.length > 0 ? [residentEntry, ...residentAdditionalEntries] : [residentEntry];
 		let sidecarAppendCharge = 0;
 		let sidecarTailCharge = 0;
 		const activeRuntime = this.#sidecarRuntime;
@@ -21730,24 +21756,38 @@ export class SessionManager {
 			label: this.#labelRevision,
 		};
 		const priorPersistenceError = this.#persistError;
+		const priorPersistenceErrorReported = this.#persistErrorReported;
+		const priorNeedsFullRewriteOnNextPersist = this.#needsFullRewriteOnNextPersist;
 		const previousHasResidentSentinel = this.#hasResidentSentinel;
-		this.#fileEntries.push(residentEntry);
-		this.#byId.set(residentEntry.id, residentEntry);
-		if (this.#hasResidentSentinel === false && containsResidentSentinel(residentEntry)) {
-			this.#hasResidentSentinel = true;
+		for (const appendedEntry of residentAppendedEntries) {
+			this.#fileEntries.push(appendedEntry);
+			this.#byId.set(appendedEntry.id, appendedEntry);
+			if (this.#hasResidentSentinel === false && containsResidentSentinel(appendedEntry)) {
+				this.#hasResidentSentinel = true;
+			}
+			this.#leafId = appendedEntry.id;
+			this.#bumpEntryRevision();
+			this.#leafRevision++;
+			if (appendedEntry.type === "label") this.#labelRevision++;
 		}
-		this.#leafId = residentEntry.id;
-		this.#bumpEntryRevision();
-		this.#leafRevision++;
-		if (entry.type === "label") this.#labelRevision++;
 		// A refused rewrite may only fit after eviction. Publish the summary and
 		// markers together, retaining originals until the replacement commits.
 		const originals = stageEviction ? ([] as SessionEntry[]) : undefined;
+		const rollbackResidentEntries = (): void => {
+			for (let index = residentAppendedEntries.length - 1; index >= 0; index--) {
+				const removed = this.#fileEntries.pop();
+				if (removed !== residentAppendedEntries[index])
+					throw new Error("Session append rollback lost resident ordering.");
+				this.#byId.delete(residentAppendedEntries[index]!.id);
+			}
+			this.#hasResidentSentinel = previousHasResidentSentinel;
+			this.#leafId = previousLeafId;
+		};
 		try {
 			if (originals && entry.type === "compaction") {
 				this.#evictCompactedContent(entry.firstKeptEntryId, entry.id, originals);
 			}
-			this._persist(residentEntry);
+			this._persist(residentEntry, residentAdditionalEntries.length > 0 ? residentAdditionalEntries : undefined);
 		} catch (error) {
 			if (error instanceof ManagedCommittedMutationError) {
 				if (sidecarAppendCharge > 0) activeRuntime?.accountant.release(sidecarAppendCharge);
@@ -21764,37 +21804,51 @@ export class SessionManager {
 			if (error instanceof SessionNearLimitAppendError) {
 				if (sidecarAppendCharge > 0) activeRuntime?.accountant.release(sidecarAppendCharge);
 				if (sidecarTailCharge > 0) activeRuntime?.tailCache.release(sidecarTailCharge);
-				if (this.#readOnlyResume) this.#strictResumeMutationPending = true;
-				throw error;
+				if (!rollbackOnFailure) {
+					if (this.#readOnlyResume) this.#strictResumeMutationPending = true;
+					throw error;
+				}
+				rollbackResidentEntries();
+				this.#entryRevision = previousRevisions.entry;
+				this.#leafRevision = previousRevisions.leaf;
+				this.#labelRevision = previousRevisions.label;
+				this.#resetMaterializedCaches();
+				this.#persistError = priorPersistenceError;
+				this.#persistErrorReported = priorPersistenceErrorReported;
+				this.#needsFullRewriteOnNextPersist = priorNeedsFullRewriteOnNextPersist;
+				throw new SessionNearLimitAppendError({
+					entryBytes: error.entryBytes,
+					liveBytes: error.liveBytes,
+					capBytes: error.capBytes,
+					entryRetained: false,
+				});
 			}
 			if (originals) {
 				for (const original of originals) this.#replaceCanonicalEntry(original);
 			}
-			const removed = this.#fileEntries.pop();
-			if (removed !== residentEntry)
-				throw new Error("Session append rollback lost resident ordering.", { cause: error });
-			this.#byId.delete(residentEntry.id);
-			this.#hasResidentSentinel = previousHasResidentSentinel;
-			this.#leafId = previousLeafId;
+			rollbackResidentEntries();
 			// A refusal before writing leaves the resident state exactly as it was, so its
 			// revisions are too, unless persistence moved them itself (a recovery rewrite
 			// can rebuild the resident store before it is refused). Any other failure is
 			// reported as a change. Caches built while the entry was resident go either way.
 			const refusedBeforeWrite =
 				isPreWriteIdentityRefusal(error) || isOwnershipWriteRefusal(error) || isTranscriptBusy(error);
+			const appendedLabelCount = residentAppendedEntries.filter(appended => appended.type === "label").length;
 			const onlyThisAppendMoved =
-				this.#entryRevision === previousRevisions.entry + 1 &&
-				this.#leafRevision === previousRevisions.leaf + 1 &&
-				this.#labelRevision === previousRevisions.label + (entry.type === "label" ? 1 : 0);
+				this.#entryRevision === previousRevisions.entry + residentAppendedEntries.length &&
+				this.#leafRevision === previousRevisions.leaf + residentAppendedEntries.length &&
+				this.#labelRevision === previousRevisions.label + appendedLabelCount;
 			if (refusedBeforeWrite && onlyThisAppendMoved) {
 				this.#entryRevision = previousRevisions.entry;
 				this.#leafRevision = previousRevisions.leaf;
 				this.#labelRevision = previousRevisions.label;
 				this.#resetMaterializedCaches();
 			} else {
-				this.#bumpEntryRevision();
-				this.#leafRevision++;
-				if (entry.type === "label") this.#labelRevision++;
+				for (const appendedEntry of residentAppendedEntries) {
+					this.#bumpEntryRevision();
+					this.#leafRevision++;
+					if (appendedEntry.type === "label") this.#labelRevision++;
+				}
 			}
 			if (sidecarAppendCharge > 0) activeRuntime?.accountant.release(sidecarAppendCharge);
 			if (sidecarTailCharge > 0) activeRuntime?.tailCache.release(sidecarTailCharge);
@@ -21915,6 +21969,42 @@ export class SessionManager {
 	/** Append a configured fallback chain as child of current leaf, then advance leaf. Returns entry id. */
 	appendConfiguredModelChain(chain: ConfiguredModelChain): string {
 		return this.#appendConfiguredModelChainWithId(chain, this.#generateEntryId());
+	}
+
+	/**
+	 * Append a configured chain marker and its model-change receipt as one atomic batch.
+	 * A failure before commit rolls both entries back so in-memory state and the
+	 * persisted transcript keep agreeing with the caller's unchanged live model.
+	 */
+	appendConfiguredModelChainWithModelChange(
+		chain: ConfiguredModelChain,
+		model: string,
+		role?: string,
+	): { chainEntryId: string; modelChangeEntryId: string } {
+		const chainEntryId = this.#generateEntryId();
+		const chainEntry: ConfiguredModelChainEntry = {
+			type: "configured_model_chain",
+			id: chainEntryId,
+			parentId: this.#leafId,
+			timestamp: new Date().toISOString(),
+			role: chain.role,
+			entries: [...chain.entries],
+			origin: chain.origin,
+			identity: chain.identity,
+			explicitHead: chain.explicitHead,
+			cleared: chain.cleared,
+		};
+		const modelChangeEntryId = this.#generateEntryId();
+		const modelEntry: ModelChangeEntry = {
+			type: "model_change",
+			id: modelChangeEntryId,
+			parentId: chainEntryId,
+			timestamp: new Date().toISOString(),
+			model,
+			role,
+		};
+		this.#appendEntry(chainEntry, { additionalEntries: [modelEntry], rollbackOnFailure: true });
+		return { chainEntryId, modelChangeEntryId };
 	}
 
 	#appendConfiguredModelChainWithId(chain: ConfiguredModelChain, id: string): string {
