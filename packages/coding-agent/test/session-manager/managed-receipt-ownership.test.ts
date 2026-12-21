@@ -4,6 +4,15 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as native from "@gajae-code/natives";
 import {
+	listManagedCandidates,
+	ManagedSessionScopeTestHooks,
+	resolveManagedScope,
+} from "../../src/sdk/session-readonly/scope";
+import {
+	deleteManagedSessionCandidate,
+	reconcileManagedTombstones,
+} from "../../src/session/internal/managed-session-scope";
+import {
 	ManagedSessionDescendantStore,
 	managedDirectoryRoot,
 } from "../../src/session/internal/managed-session-storage";
@@ -117,4 +126,94 @@ describe.skipIf(process.platform === "linux")("installed-native receipt publicat
 		it(`preserves the active writer's receipt at ${phase}`, async () => {
 			await scenario(phase);
 		});
+});
+
+async function managedDeletionFixture() {
+	const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "managed-completion-resume-"));
+	roots.push(root);
+	const cwd = path.join(root, "work");
+	const agentDir = path.join(root, "agent");
+	fs.mkdirSync(cwd);
+	fs.mkdirSync(agentDir);
+	const destination = SessionManager.managedDestination(cwd, agentDir);
+	if (destination.kind !== "managed") throw new Error("Expected managed destination");
+	const manager = SessionManager.create(cwd, destination);
+	manager.appendMessage(makeAssistantMessage());
+	await manager.flush();
+	const transcript = manager.getSessionFile();
+	if (!transcript) throw new Error("Expected managed session transcript");
+	await manager.close().catch(() => {});
+	const artifacts = transcript.slice(0, -6);
+	fs.mkdirSync(artifacts, { recursive: true });
+	fs.writeFileSync(path.join(artifacts, "artifact.txt"), "artifact payload");
+	const sessionsRoot = path.join(agentDir, "sessions");
+	const resolved = resolveManagedScope({ cwd, agentDir, sessionsRoot });
+	if (resolved.kind !== "resolved") throw new Error(resolved.message);
+	const listed = listManagedCandidates(resolved.scope);
+	if (listed.kind !== "complete") throw new Error(listed.message);
+	const candidate = listed.owned.find(entry => entry.path === transcript) ?? listed.owned[0];
+	if (!candidate) throw new Error("Missing managed candidate");
+	return { cwd, agentDir, sessionsRoot, scope: resolved.scope, transcript, candidate };
+}
+
+async function interruptAfterArtifactsRemovedReceipt(
+	fixture: Awaited<ReturnType<typeof managedDeletionFixture>>,
+): Promise<string> {
+	const remove = vi.spyOn(native, "exactRemoveDirectoryTree").mockImplementation(pathname => {
+		fs.rmSync(pathname, { recursive: true, force: true });
+		return { ok: true };
+	});
+	let interrupted = false;
+	ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
+		if (event.flow === "direct" && event.stage === "transcript-after-artifacts-removed") {
+			interrupted = true;
+			throw new Error("interrupt_after_artifacts_removed_receipt");
+		}
+	};
+	try {
+		await expect(deleteManagedSessionCandidate(fixture.scope, fixture.candidate)).resolves.toMatchObject({
+			kind: "error",
+			message: "interrupt_after_artifacts_removed_receipt",
+		});
+	} finally {
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+		remove.mockRestore();
+	}
+	expect(interrupted).toBe(true);
+	expect(fs.existsSync(fixture.transcript)).toBe(true);
+	expect(fs.existsSync(fixture.transcript.slice(0, -6))).toBe(false);
+	const tombstones = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
+	const receiptName = fs.readdirSync(tombstones).find(name => name.includes(".cleanup-artifacts_removed-"));
+	if (!receiptName) throw new Error("Missing artifacts_removed receipt");
+	const receipt = JSON.parse(fs.readFileSync(path.join(tombstones, receiptName), "utf8")) as {
+		state?: string;
+		retainedArtifactsRoot?: unknown;
+	};
+	expect(receipt.state).toBe("artifacts_removed");
+	expect(receipt.retainedArtifactsRoot).toBeUndefined();
+	return tombstones;
+}
+
+describe("managed artifact completion receipt resume", () => {
+	for (const resumeFlow of ["direct", "reconcile"] as const) {
+		it(`resumes transcript deletion via ${resumeFlow} after a durable completion receipt without a retained root`, async () => {
+			const fixture = await managedDeletionFixture();
+			const tombstones = await interruptAfterArtifactsRemovedReceipt(fixture);
+			if (resumeFlow === "direct") {
+				const result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
+				expect(["deleted", "already_deleted"]).toContain(result.kind);
+			} else {
+				const restarted = resolveManagedScope({
+					cwd: fixture.cwd,
+					agentDir: fixture.agentDir,
+					sessionsRoot: fixture.sessionsRoot,
+				});
+				if (restarted.kind !== "resolved") throw new Error(restarted.message);
+				await reconcileManagedTombstones(restarted.scope);
+			}
+			expect(fs.existsSync(fixture.transcript)).toBe(false);
+			expect(fs.existsSync(fixture.transcript.slice(0, -6))).toBe(false);
+			expect(fs.readdirSync(tombstones).some(name => name.includes(".cleanup-completed-"))).toBe(true);
+		});
+	}
 });

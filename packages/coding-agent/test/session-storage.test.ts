@@ -5219,8 +5219,8 @@ describe("FileSessionStorage.deleteSessionVerified artifact-first", () => {
 		const quarantineName = `.pi-tree-detached-${createHash("sha256")
 			.update(`artifact.txt\0${expectedFile.dev}\0${expectedFile.ino}`, "utf8")
 			.digest("hex")}`;
-		await fsp.rename(path.join(retainedPath, "artifact.txt"), path.join(retainedPath, quarantineName));
-		await fsp.truncate(path.join(retainedPath, quarantineName), 0);
+		const quarantinePath = path.join(retainedPath, quarantineName);
+		await fsp.rename(path.join(retainedPath, "artifact.txt"), quarantinePath);
 		const target: VerifiedSessionDeleteTarget = {
 			sessionsRoot: tempDir,
 			transcriptPath,
@@ -5234,6 +5234,16 @@ describe("FileSessionStorage.deleteSessionVerified artifact-first", () => {
 			expectedArtifactsIdentity,
 			expectedArtifactsTree: expectedTree.snapshot,
 		};
+		const payloadErr = await storage.deleteSessionVerified(target).catch(error => error);
+		expect(payloadErr).toBeInstanceOf(SessionDeleteVerificationError);
+		expect((payloadErr as SessionDeleteVerificationError).kind).toBe("artifacts");
+		expect((payloadErr as SessionDeleteVerificationError).message).toBe(
+			"Retained artifact tree still contains payload before transcript cleanup",
+		);
+		expect(fs.existsSync(transcriptPath)).toBe(true);
+		expect(await fsp.readFile(quarantinePath, "utf8")).toBe("payload");
+
+		await fsp.truncate(quarantinePath, 0);
 		expect(await storage.deleteSessionVerified(target)).toEqual({ kind: "deleted" });
 		expect(fs.existsSync(transcriptPath)).toBe(false);
 
@@ -5274,6 +5284,49 @@ describe("FileSessionStorage.deleteSessionVerified artifact-first", () => {
 			"Partial artifact cleanup expanded retained tree authority",
 		);
 		expect(fs.existsSync(foreignTranscriptPath)).toBe(true);
+	});
+
+	it("accepts recorded artifact evidence after completed removal without a retained root", async () => {
+		const transcriptPath = await createTranscript("completed-without-retained-root");
+		const artifactsDir = transcriptPath.slice(0, -6);
+		await fsp.mkdir(artifactsDir, { recursive: true });
+		await Bun.write(path.join(artifactsDir, "artifact.txt"), "payload");
+		const stat = fs.lstatSync(artifactsDir, { bigint: true });
+		const expectedTree = native.snapshotDirectoryTree(artifactsDir);
+		if (!expectedTree.ok || !expectedTree.snapshot) throw new Error("Expected artifact tree snapshot");
+		const plannedArtifactsPath = path.join(tempDir, ".gjc-delete-completed-artifacts");
+		const target: VerifiedSessionDeleteTarget = {
+			sessionsRoot: tempDir,
+			transcriptPath,
+			sessionId: "session-id",
+			cwd: tempDir,
+			transcriptIdentity: verifiedIdentity(transcriptPath),
+			plannedArtifactsPath,
+			plannedTranscriptPath: path.join(tempDir, ".gjc-delete-completed-transcript"),
+			artifactsRemoved: true,
+			expectedArtifactsIdentity: {
+				dev: stat.dev,
+				ino: stat.ino,
+				nlink: stat.nlink,
+				size: Number(stat.size),
+				mtimeNs: stat.mtimeNs,
+				sha256: "",
+			},
+			expectedArtifactsTree: expectedTree.snapshot,
+		};
+		await fsp.rm(artifactsDir, { recursive: true, force: true });
+		await fsp.mkdir(plannedArtifactsPath);
+		const rootErr = await storage.deleteSessionVerified(target).catch(error => error);
+		expect(rootErr).toBeInstanceOf(SessionDeleteVerificationError);
+		expect((rootErr as SessionDeleteVerificationError).kind).toBe("artifacts");
+		expect((rootErr as SessionDeleteVerificationError).message).toBe(
+			"Authorized artifact removal root remains after restart",
+		);
+		expect(fs.existsSync(transcriptPath)).toBe(true);
+
+		await fsp.rm(plannedArtifactsPath, { recursive: true, force: true });
+		expect(await storage.deleteSessionVerified(target)).toEqual({ kind: "deleted" });
+		expect(fs.existsSync(transcriptPath)).toBe(false);
 	});
 
 	it("rejects incomplete retained artifact evidence before transcript mutation", async () => {

@@ -48,6 +48,7 @@ import {
 } from "./internal/task-artifact-owner-transcript";
 import { parseFirstJsonlLine } from "./session-transcript-header";
 import {
+	EMPTY_PAYLOAD_SHA256,
 	normalizeRetainedTreeSnapshot,
 	parseTaskArtifactOwnerDeletionEvidence,
 	parseTaskArtifactOwnerRetirementOutcome,
@@ -898,6 +899,14 @@ function retainedTreeDoesNotExpandAuthority(
 	retained: NativeDirectoryTreeSnapshot,
 ): boolean {
 	return normalizeRetainedArtifactTree(expected, retained) !== undefined;
+}
+
+function retainedTreeHasNoPayload(snapshot: NativeDirectoryTreeSnapshot): boolean {
+	return snapshot.entries.every(
+		entry =>
+			entry.kind === "directory" ||
+			(entry.kind === "file" && entry.size === "0" && entry.sha256 === EMPTY_PAYLOAD_SHA256),
+	);
 }
 
 function removeDirectoryTreeExact(
@@ -2922,16 +2931,15 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		const retainedArtifactRoot = (input: string): string =>
 			input.endsWith(".removing") ? input : `${input}.removing`;
 		const assertRetainedArtifactsCompletionEvidence = (): void => {
-			if (
-				(detachedArtifactsPath !== undefined || expectedArtifactsIdentity !== undefined) &&
-				!(detachedArtifactsPath && expectedArtifactsIdentity && expectedArtifactsTree)
-			) {
+			// A completed artifact phase without a retained root carries the original
+			// identity/tree only as authorization history; there is no root left to bind.
+			if (detachedArtifactsPath === undefined) return;
+			if (!expectedArtifactsIdentity || !expectedArtifactsTree) {
 				throw new SessionDeleteVerificationError(
 					"artifacts",
 					"Retained artifact evidence is incomplete after durable artifact-phase completion",
 				);
 			}
-			if (!detachedArtifactsPath || !expectedArtifactsIdentity || !expectedArtifactsTree) return;
 			const retainedIdentity = this.#optionalDirectoryIdentity(detachedArtifactsPath);
 			if (
 				!retainedIdentity ||
@@ -2947,6 +2955,11 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				throw new SessionDeleteVerificationError(
 					"artifacts",
 					"Partial artifact cleanup expanded retained tree authority",
+				);
+			if (!retainedTreeHasNoPayload(retainedTree))
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Retained artifact tree still contains payload before transcript cleanup",
 				);
 		};
 
