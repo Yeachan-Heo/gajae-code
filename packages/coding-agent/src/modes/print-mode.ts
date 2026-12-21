@@ -6,7 +6,7 @@
  * - `gjc --mode json "prompt"` - JSON event stream
  */
 import { createHash } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
@@ -143,13 +143,14 @@ function formatContextOverflowError(message: AssistantMessage, autoCompactionEna
  */
 function isExhaustedRateLimitFailure(message: AssistantMessage | undefined): boolean {
 	if (message?.stopReason !== "error") return false;
-	if (
-		message.errorStatus === 429 ||
-		message.transportFailure?.status === 429 ||
-		message.providerDiagnostic?.httpStatus === 429
-	) {
-		return true;
-	}
+	// Structured HTTP status is authoritative when present: a 503 response whose body
+	// mentions "rate limit" is not an exhausted 429 retry budget.
+	const statuses = [
+		message.errorStatus,
+		message.transportFailure?.status,
+		message.providerDiagnostic?.httpStatus,
+	].filter((status): status is number => typeof status === "number");
+	if (statuses.length > 0) return statuses.includes(429);
 	return /(^|\D)429(\D|$)|rate.?limit|too many requests|usage limit/i.test(message.errorMessage ?? "");
 }
 
@@ -185,8 +186,41 @@ function trustedRecoverablePatchDestination(): string | undefined {
  * read the patch and nobody can pre-create a symlink at the target. The file itself is
  * created exclusively with mode 0600.
  */
-function writePrivatePatchArtifact(patch: string): string {
-	const dir = mkdtempSync(path.join(os.tmpdir(), "gjc-recoverable-patch-"));
+function pathWithin(candidate: string, root: string): boolean {
+	const relative = path.relative(path.resolve(root), path.resolve(candidate));
+	return relative.length === 0 || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+/** Select a temporary base that is outside every recovered workspace. */
+function safeTempBase(workspaceRoots: readonly string[]): string {
+	const roots = workspaceRoots.map(root => {
+		try {
+			return realpathSync(root);
+		} catch {
+			return path.resolve(root);
+		}
+	});
+	const candidates = [os.tmpdir()];
+	if (process.platform === "win32") {
+		candidates.push(path.join(process.env.SystemRoot ?? "C:\\Windows", "Temp"));
+	} else {
+		candidates.push("/tmp", "/var/tmp");
+	}
+	for (const candidate of candidates) {
+		let resolved: string;
+		try {
+			resolved = realpathSync(candidate);
+		} catch {
+			continue;
+		}
+		if (roots.some(root => pathWithin(resolved, root) || pathWithin(candidate, root))) continue;
+		return resolved;
+	}
+	throw new Error("No temporary directory outside every recovered workspace is available.");
+}
+
+function writePrivatePatchArtifact(patch: string, workspaceRoots: readonly string[]): string {
+	const dir = mkdtempSync(path.join(safeTempBase(workspaceRoots), "gjc-recoverable-patch-"));
 	const file = path.join(dir, "recovered.patch");
 	writeFileSync(file, patch, { mode: 0o600, flag: "wx" });
 	return file;
@@ -228,7 +262,9 @@ async function exposeRecoverablePatch(
 	}
 	const baseWorkspace = session.sessionManager.getCwd();
 	const requested = trustedRecoverablePatchDestination();
+	const workspaceRoots = baselines.map(baseline => baseline.workspace);
 	const scopes: RecoverablePatchScope[] = result.status === "patch" ? [result] : result.patches;
+	const unavailable = result.status === "patches" ? (result.unavailable ?? []) : [];
 	const written: { scope: RecoverablePatchScope; file: string }[] = [];
 	try {
 		for (const scope of scopes) {
@@ -238,7 +274,7 @@ async function exposeRecoverablePatch(
 				file = scopes.length === 1 ? resolved : rootScopedPatchFile(resolved, scope.workspace);
 				await Bun.write(file, scope.patch);
 			} else {
-				file = writePrivatePatchArtifact(scope.patch);
+				file = writePrivatePatchArtifact(scope.patch, workspaceRoots);
 			}
 			written.push({ scope, file });
 		}
@@ -250,7 +286,11 @@ async function exposeRecoverablePatch(
 		await writeStderr(`Recoverable patch could not be written: ${sanitizeText(message)}\n`);
 		return;
 	}
-	if (written.length === 1) {
+	const reportedUnavailable = unavailable.map(scope => ({
+		workspace: scope.workspace,
+		reason: sanitizeText(scope.reason),
+	}));
+	if (written.length === 1 && reportedUnavailable.length === 0) {
 		const { scope, file } = written[0]!;
 		if (mode === "json") {
 			write(
@@ -280,11 +320,15 @@ async function exposeRecoverablePatch(
 					sha256: scope.sha256,
 					files: scope.files,
 				})),
+				...(reportedUnavailable.length > 0 ? { partial: true, unavailable: reportedUnavailable } : {}),
 			})}\n`,
 		);
 	}
 	for (const { scope, file } of written) {
 		await writeStderr(`Recoverable patch written to ${file} for ${scope.workspace} (${scope.bytes} bytes)\n`);
+	}
+	for (const scope of reportedUnavailable) {
+		await writeStderr(`Recoverable patch is incomplete: no baseline for ${scope.workspace} (${scope.reason})\n`);
 	}
 }
 
@@ -654,10 +698,20 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 
 					runFailed = true;
 					if (!options.suppressProcessExit) process.exitCode = exitCode;
-					await writeStderrAndQuiesce(`${errorLine}\n`);
+					try {
+						await writeStderrAndQuiesce(`${errorLine}\n`);
+					} catch (error) {
+						failures.push(error);
+					}
 					if (!isOverflow) {
 						const safetyStopHint = resolveProviderSafetyStopHint(assistantMsg, session);
-						if (safetyStopHint) await writeStderrAndQuiesce(`${sanitizeText(safetyStopHint)}\n`);
+						if (safetyStopHint) {
+							try {
+								await writeStderrAndQuiesce(`${sanitizeText(safetyStopHint)}\n`);
+							} catch (error) {
+								failures.push(error);
+							}
+						}
 					}
 					printContent = false;
 				}

@@ -218,7 +218,7 @@ function normalizeStdin(input: CommandOptions["stdin"]): "ignore" | Uint8Array {
 // Never let dotenv, a later PATH mutation, or an empty search component select
 // the executable. In particular, config inspection precedes the version probe.
 let pinnedGit: { binary: string; searchPath: string } | undefined;
-function inertGitExecutable(): { binary: string; searchPath: string } {
+export function inertGitExecutable(): { binary: string; searchPath: string } {
 	if (pinnedGit) return pinnedGit;
 	const snapshot = startupProjectEnvSnapshot();
 	const inherited = "incomplete" in snapshot && snapshot.incomplete ? undefined : $inheritedEnv("PATH");

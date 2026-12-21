@@ -1,7 +1,7 @@
 /** Print-mode recoverable-patch exposure on exhausted HTTP 429 exits (#8688). */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AssistantMessage, Message } from "@gajae-code/ai";
@@ -15,6 +15,8 @@ import { SessionManager } from "../src/session/session-manager";
 
 const dirs: string[] = [];
 const savedPatchFileEnv = process.env.GJC_RECOVERABLE_PATCH_FILE;
+const savedTmpdir = process.env.TMPDIR;
+const savedTemp = process.env.TEMP;
 
 function tempDir(prefix: string): string {
 	const dir = mkdtempSync(path.join(os.tmpdir(), `gjc-recoverable-print-${prefix}-`));
@@ -155,6 +157,10 @@ afterEach(() => {
 	process.exitCode = 0;
 	if (savedPatchFileEnv === undefined) delete process.env.GJC_RECOVERABLE_PATCH_FILE;
 	else process.env.GJC_RECOVERABLE_PATCH_FILE = savedPatchFileEnv;
+	if (savedTmpdir === undefined) delete process.env.TMPDIR;
+	else process.env.TMPDIR = savedTmpdir;
+	if (savedTemp === undefined) delete process.env.TEMP;
+	else process.env.TEMP = savedTemp;
 	while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true });
 });
 
@@ -272,6 +278,112 @@ describe("print-mode recoverable patch on exhausted 429", () => {
 		expect(streams.stdout.join("")).toContain("recovered answer");
 		expect([...streams.stdout, ...streams.stderr].join("")).not.toContain("Recoverable patch");
 		expect(existsSync(patchPath)).toBe(false);
+	});
+
+	it("does not recover a non-429 structured error whose message mentions rate limits", async () => {
+		const repo = initRepo();
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		const streams = installStreamMocks();
+		const tracking = createTrackingSession({
+			cwd: repo,
+			onPrompt: append => {
+				writeFileSync(path.join(repo, "tracked.txt"), "line-1\nrun-edit\n");
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 503,
+						errorMessage: "upstream unavailable: rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "text", initialMessage: "do work" });
+
+		expect(process.exitCode).toBe(1);
+		expect(existsSync(patchPath)).toBe(false);
+		expect([...streams.stdout, ...streams.stderr].join("")).not.toContain("Recoverable patch");
+	});
+
+	it("still writes the recovery artifact when the terminal stderr diagnostic fails", async () => {
+		const repo = initRepo();
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		const streams = installStreamMocks();
+		vi.spyOn(process.stderr, "write").mockImplementation((...args: unknown[]) => {
+			const chunk = String(args[0]);
+			streams.stderr.push(chunk);
+			const callback = args[args.length - 1];
+			if (typeof callback === "function")
+				callback(chunk.includes("rate limit exceeded") ? new Error("EIO") : undefined);
+			return true;
+		});
+		const tracking = createTrackingSession({
+			cwd: repo,
+			onPrompt: append => {
+				writeFileSync(path.join(repo, "tracked.txt"), "line-1\nrun-edit\n");
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		let rejection: unknown;
+		try {
+			await runPrintMode(tracking.session, { mode: "text", initialMessage: "do work" });
+		} catch (error) {
+			rejection = error;
+		}
+
+		expect(process.exitCode).toBe(1);
+		expect(existsSync(patchPath)).toBe(true);
+		expect(readFileSync(patchPath, "utf8")).toContain("+run-edit");
+		expect(String(rejection)).toContain("EIO");
+	});
+
+	it("keeps the default artifact outside the workspace when TMPDIR points inside it", async () => {
+		const repo = initRepo();
+		const insideTmp = path.join(repo, "tmp");
+		mkdirSync(insideTmp);
+		process.env.TMPDIR = insideTmp;
+		process.env.TEMP = insideTmp;
+		delete process.env.GJC_RECOVERABLE_PATCH_FILE;
+		const streams = installStreamMocks();
+		const tracking = createTrackingSession({
+			cwd: repo,
+			onPrompt: append => {
+				writeFileSync(path.join(repo, "tracked.txt"), "line-1\nrun-edit\n");
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "text", initialMessage: "do work" });
+
+		expect(process.exitCode).toBe(1);
+		const reported = streams.stderr.find(line => line.includes("Recoverable patch written to "));
+		expect(reported).toBeDefined();
+		const file = reported!.split("Recoverable patch written to ")[1]!.split(" (")[0]!;
+		const dir = path.dirname(file);
+		try {
+			expect(path.relative(repo, file).startsWith("..")).toBe(true);
+			expect(readFileSync(file, "utf8")).toContain("+run-edit");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 
 	it("reports a collection failure distinctly without masking the 429 status", async () => {
@@ -481,6 +593,52 @@ describe("print-mode recoverable patch on exhausted 429", () => {
 		expect(process.exitCode).toBe(1);
 		expect(existsSync(patchPath)).toBe(true);
 		expect(readFileSync(patchPath, "utf8")).toContain("+run-edit");
+	});
+
+	it("reports unavailable scopes alongside recovered patches after a move", async () => {
+		const outer = tempDir("outer");
+		const repo = initRepo();
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		const streams = installStreamMocks();
+		const cwd = { value: outer };
+		let calls = 0;
+		const tracking = createTrackingSession({
+			cwd,
+			onPrompt: async (append, moveTo) => {
+				calls += 1;
+				if (calls === 1) {
+					writeFileSync(path.join(outer, "lost.txt"), "edit before move\n");
+					await moveTo(repo);
+					append(makeAssistantMessage({ content: [{ type: "text", text: "moved" }] }));
+					return;
+				}
+				writeFileSync(path.join(repo, "tracked.txt"), "line-1\nrun-edit\n");
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "json", initialMessage: "one", messages: ["two"] });
+
+		expect(process.exitCode).toBe(1);
+		const events = streams.stdout
+			.join("")
+			.split("\n")
+			.filter(Boolean)
+			.map(line => JSON.parse(line) as Record<string, unknown>);
+		const recovered = events.find(event => event.type === "recoverable_patch");
+		expect(recovered).toMatchObject({ type: "recoverable_patch", status: "patches", partial: true });
+		expect(recovered?.unavailable).toEqual([
+			{ workspace: outer, reason: "workspace is not a git work tree with a baseline commit" },
+		]);
+		expect(streams.stderr.join("")).toContain("Recoverable patch is incomplete");
 	});
 
 	it("captures the destination baseline at an in-prompt move before edits and exhausted 429", async () => {

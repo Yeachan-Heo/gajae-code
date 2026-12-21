@@ -44,6 +44,7 @@ import * as path from "node:path";
 import type { ProjectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { trustedCoordinatorEnv } from "../gjc-runtime/sidecar-bootstrap-env";
+import { inertGitExecutable } from "../utils/git";
 
 const GIT_NULL_PATH = process.platform === "win32" ? "NUL" : "/dev/null";
 const SYMLINK_MODE = 0o120000;
@@ -92,6 +93,8 @@ export interface RecoverablePatchBaseline {
 	untracked: Map<string, RecoverablePatchBaselineEntry>;
 	/** Temp mirror of baseline untracked contents, used to diff later edits to them. */
 	mirrorDir: string | null;
+	/** Disposable object store holding baseline trees/blobs; removed on dispose. */
+	objectDir: string | null;
 	/** Set when the workspace itself is not a git work tree. */
 	unavailableReason?: string;
 	/** Set when a git work tree exists but its baseline could not be captured. */
@@ -107,23 +110,54 @@ export interface RecoverablePatchScope {
 	sha256: string;
 }
 
+export interface RecoverablePatchUnavailable {
+	/** Workspace scope that has no baseline and whose changes are not in the patch. */
+	workspace: string;
+	reason: string;
+}
+
 export type RecoverablePatchResult =
 	| ({ status: "patch" } & RecoverablePatchScope)
-	| { status: "patches"; patches: RecoverablePatchScope[] }
+	| { status: "patches"; patches: RecoverablePatchScope[]; unavailable?: RecoverablePatchUnavailable[] }
 	| { status: "empty" }
 	| { status: "collection-failed"; error: string }
-	| { status: "unavailable"; reason: string };
+	| { status: "unavailable"; workspace: string; reason: string };
 
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-function git(workspace: string, args: string[], env?: Record<string, string>): string {
-	return execFileSync("git", args, {
-		env: env ? { ...projectSafeSpawnEnv(), ...env } : projectSafeSpawnEnv(),
+let pinnedGit: { binary: string; searchPath: string } | undefined;
+
+function resolveTrustedGit(): { binary: string; searchPath: string } {
+	if (pinnedGit === undefined) pinnedGit = inertGitExecutable();
+	return pinnedGit;
+}
+
+/** Build a spawn env with the pinned Git executable's trusted PATH and no project Git redirection. */
+function trustedGitEnv(extra?: Record<string, string | undefined>): Record<string, string | undefined> {
+	const pinned = resolveTrustedGit();
+	const env: Record<string, string | undefined> = { ...projectSafeSpawnEnv() };
+	for (const key of Object.keys(env)) {
+		if (key.toUpperCase() === "PATH") delete env[key];
+		else if (
+			/^(?:GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)|GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_ATTR_NOSYSTEM)$/i.test(
+				key,
+			)
+		) {
+			delete env[key];
+		}
+	}
+	env.PATH = pinned.searchPath;
+	return extra ? { ...env, ...extra } : env;
+}
+
+function git(workspace: string, args: string[], env?: Record<string, string | undefined>): string {
+	return execFileSync(resolveTrustedGit().binary, args, {
+		env: trustedGitEnv(env),
 		cwd: workspace,
 		encoding: "utf8",
-		stdio: ["ignore", "pipe", "ignore"],
+		stdio: ["ignore", "pipe", "pipe"],
 		maxBuffer: 64 * 1024 * 1024,
 	});
 }
@@ -199,6 +233,35 @@ function pathSnapshot(absolute: string): PathSnapshot {
 	}
 }
 
+/**
+ * Resolve a repository-relative path without following any symlinked ancestor.
+ * A baseline-untracked nested path can have its parent directory replaced by a
+ * symlink to an external directory; lstat on the final component alone follows
+ * the intermediate link and would read external contents into the patch.
+ */
+function inspectWorkspacePath(root: string, rel: string): PathSnapshot {
+	const absolute = path.resolve(root, rel);
+	const relative = path.relative(root, absolute);
+	if (relative.length === 0 || relative.startsWith("..") || path.isAbsolute(relative)) {
+		throw new Error(`path escapes workspace: ${rel}`);
+	}
+	const parts = relative.split(path.sep);
+	let current = root;
+	for (const part of parts.slice(0, -1)) {
+		current = path.join(current, part);
+		let info: Stats;
+		try {
+			info = lstatSync(current);
+		} catch (error) {
+			if (isMissingFsError(error)) return { kind: "missing" };
+			throw error;
+		}
+		if (info.isSymbolicLink()) throw new Error(`symlinked ancestor for ${rel}`);
+		if (!info.isDirectory()) return { kind: "missing" };
+	}
+	return pathSnapshot(absolute);
+}
+
 interface DiffScratch {
 	dir: string | null;
 	counter: number;
@@ -264,15 +327,65 @@ function resolveRepoRoot(workspace: string): string | null {
 		if (inside !== "true") return null;
 		const root = git(workspace, ["rev-parse", "--show-toplevel"]).trim();
 		return root.length > 0 ? path.resolve(root) : null;
-	} catch {
-		return null;
+	} catch (error) {
+		if ((error as { status?: unknown }).status === 128) return null;
+		throw error;
 	}
 }
 
-function captureBaselineTree(repoRoot: string): string {
-	const tempDir = mkdtempSync(path.join(os.tmpdir(), "gjc-recoverable-index-"));
+/** Neutralize configured clean/smudge/process filters and excludes for baseline staging. */
+function inertFilterConfigEnv(repoRoot: string): Record<string, string> {
+	const overrides: [string, string][] = [
+		["core.excludesFile", ""],
+		["core.attributesFile", ""],
+		["core.fsmonitor", "false"],
+	];
+	let listed = "";
+	try {
+		listed = git(repoRoot, ["config", "--name-only", "-z", "--get-regexp", "^filter\\."], {
+			GIT_NO_LAZY_FETCH: "1",
+		});
+	} catch (error) {
+		if ((error as { status?: unknown }).status !== 1) throw error;
+	}
+	const drivers = new Set<string>();
+	for (const key of listed.split("\0")) {
+		if (!key.startsWith("filter.")) continue;
+		const last = key.lastIndexOf(".");
+		if (last >= "filter.".length) drivers.add(key.slice("filter.".length, last));
+	}
+	for (const driver of drivers) {
+		overrides.push(
+			[`filter.${driver}.clean`, ""],
+			[`filter.${driver}.smudge`, ""],
+			[`filter.${driver}.process`, ""],
+			[`filter.${driver}.required`, "false"],
+		);
+	}
+	const env: Record<string, string> = {
+		GIT_CONFIG_COUNT: String(overrides.length + 1),
+		GIT_CONFIG_KEY_0: "safe.bareRepository",
+		GIT_CONFIG_VALUE_0: "explicit",
+	};
+	for (const [index, [key, value]] of overrides.entries()) {
+		env[`GIT_CONFIG_KEY_${index + 1}`] = key;
+		env[`GIT_CONFIG_VALUE_${index + 1}`] = value;
+	}
+	return env;
+}
+
+function captureBaselineTree(repoRoot: string, tempDir: string): { tree: string; objectDir: string } {
 	const tempIndex = path.join(tempDir, "index");
-	const env = { GIT_INDEX_FILE: tempIndex };
+	const objectDir = path.join(tempDir, "objects");
+	mkdirSync(objectDir, { recursive: true });
+	const repoObjects = path.resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-path", "objects"]).trim());
+	const env: Record<string, string> = {
+		...inertFilterConfigEnv(repoRoot),
+		GIT_INDEX_FILE: tempIndex,
+		GIT_OBJECT_DIRECTORY: objectDir,
+		GIT_ALTERNATE_OBJECT_DIRECTORIES: repoObjects,
+		GIT_NO_LAZY_FETCH: "1",
+	};
 	try {
 		const indexPath = path.resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-path", "index"]).trim());
 		if (existsSync(indexPath)) copyFileSync(indexPath, tempIndex);
@@ -289,9 +402,14 @@ function captureBaselineTree(repoRoot: string): string {
 		git(repoRoot, ["add", "-u", "--", "."], env);
 		const tree = git(repoRoot, ["write-tree"], env).trim();
 		if (!tree) throw new Error("git write-tree returned no baseline tree");
-		return tree;
-	} finally {
-		rmSync(tempDir, { recursive: true, force: true });
+		return { tree, objectDir: tempDir };
+	} catch (error) {
+		try {
+			rmSync(tempDir, { recursive: true, force: true });
+		} catch {
+			// Preserve the capture failure.
+		}
+		throw error;
 	}
 }
 
@@ -301,15 +419,32 @@ function captureBaselineTree(repoRoot: string): string {
  * through a private temporary index and dangling tree objects only.
  */
 export function captureRecoverablePatchBaseline(workspace: string): RecoverablePatchBaseline {
-	const repoRoot = resolveRepoRoot(workspace);
+	let repoRoot: string | null;
+	try {
+		resolveTrustedGit();
+		repoRoot = resolveRepoRoot(workspace);
+	} catch (error) {
+		return {
+			workspace,
+			baselineRef: null,
+			untracked: new Map(),
+			mirrorDir: null,
+			objectDir: null,
+			captureError: errorMessage(error),
+		};
+	}
 	if (repoRoot === null) {
-		return { workspace, baselineRef: null, untracked: new Map(), mirrorDir: null };
+		return { workspace, baselineRef: null, untracked: new Map(), mirrorDir: null, objectDir: null };
 	}
 
 	let baselineRef: string | null = null;
+	let objectDir: string | null = null;
 	let captureError: string | undefined;
 	try {
-		baselineRef = captureBaselineTree(repoRoot);
+		const tempDir = mkdtempSync(path.join(os.tmpdir(), "gjc-recoverable-index-"));
+		const captured = captureBaselineTree(repoRoot, tempDir);
+		baselineRef = captured.tree;
+		objectDir = tempDir;
 	} catch (error) {
 		captureError = errorMessage(error);
 	}
@@ -321,10 +456,9 @@ export function captureRecoverablePatchBaseline(workspace: string): RecoverableP
 			const output = git(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z", "--full-name"]);
 			for (const rel of splitNulPaths(output)) {
 				try {
-					const absolute = path.join(repoRoot, rel);
-					// Inspect without following symlinks and without opening special files:
-					// an untracked FIFO or device would block forever during baseline capture.
-					const snapshot = pathSnapshot(absolute);
+					// Inspect without following symlinks (including ancestors) and without
+					// opening special files: an untracked FIFO or device would block forever.
+					const snapshot = inspectWorkspacePath(repoRoot, rel);
 					if (snapshot.kind === "missing" || snapshot.kind === "special") continue;
 					if (snapshot.kind === "symlink") {
 						untracked.set(rel, {
@@ -369,16 +503,20 @@ export function captureRecoverablePatchBaseline(workspace: string): RecoverableP
 		baselineRef,
 		untracked,
 		mirrorDir,
+		objectDir,
 		...(captureError === undefined ? {} : { captureError }),
 	};
 }
 
 export function disposeRecoverablePatchBaseline(baseline: RecoverablePatchBaseline | null): void {
-	if (!baseline?.mirrorDir) return;
-	try {
-		rmSync(baseline.mirrorDir, { recursive: true, force: true });
-	} catch {
-		// A leftover temp mirror never changes the caller-visible patch.
+	if (!baseline) return;
+	for (const dir of [baseline.mirrorDir, baseline.objectDir]) {
+		if (!dir) continue;
+		try {
+			rmSync(dir, { recursive: true, force: true });
+		} catch {
+			// A leftover temp directory never changes the caller-visible patch.
+		}
 	}
 }
 
@@ -479,6 +617,7 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 	if (baseline.baselineRef === null) {
 		return {
 			status: "unavailable",
+			workspace: baseline.workspace,
 			reason: baseline.unavailableReason ?? "workspace is not a git work tree with a baseline commit",
 		};
 	}
@@ -487,31 +626,44 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 		const root = baseline.workspace;
 		const parts: string[] = [];
 		const files = new Set<string>();
+		const collectionEnv: Record<string, string> = { GIT_NO_LAZY_FETCH: "1" };
+		if (baseline.objectDir !== null) {
+			collectionEnv.GIT_ALTERNATE_OBJECT_DIRECTORIES = path.join(baseline.objectDir, "objects");
+		}
+		// Baseline-untracked paths are reconciled against their saved snapshots below,
+		// even if the run staged them. Exclude them from the tree-relative diff so an
+		// unchanged staged file is neither reported as new nor duplicated.
+		const baselineUntrackedExcludes = [...baseline.untracked.keys()].map(rel => `:(exclude,literal)${rel}`);
+		const trackedSpec = ["--", ".", ...baselineUntrackedExcludes];
 
-		const tracked = git(root, ["diff", ...DIFF_FLAGS, "--binary", baseline.baselineRef, "--"]);
+		const tracked = git(
+			root,
+			["diff", ...DIFF_FLAGS, "--binary", baseline.baselineRef, ...trackedSpec],
+			collectionEnv,
+		);
 		if (tracked.trim().length > 0) {
 			parts.push(tracked.endsWith("\n") ? tracked : `${tracked}\n`);
 			const names = splitNulPaths(
-				git(root, ["diff", "--name-only", "-z", ...DIFF_FLAGS, baseline.baselineRef, "--"]),
+				git(
+					root,
+					["diff", "--name-only", "-z", ...DIFF_FLAGS, baseline.baselineRef, ...trackedSpec],
+					collectionEnv,
+				),
 			);
 			for (const name of names) files.add(name);
 		}
 
 		const currentUntracked = new Set(
-			splitNulPaths(git(root, ["ls-files", "--others", "--exclude-standard", "-z", "--full-name"])),
+			splitNulPaths(git(root, ["ls-files", "--others", "--exclude-standard", "-z", "--full-name"], collectionEnv)),
 		);
-		// A baseline-untracked path may have been indexed during the run. The tracked
-		// diff above already reports it, so the mirror comparison must skip it.
-		const indexed = new Set(splitNulPaths(git(root, ["ls-files", "-z", "--full-name"])));
 		const candidates = [...new Set([...baseline.untracked.keys(), ...currentUntracked])].sort();
 		for (const rel of candidates) {
 			const entry = baseline.untracked.get(rel);
 			const present = currentUntracked.has(rel);
-			const absolute = path.join(root, rel);
 
 			let snapshot: PathSnapshot;
 			try {
-				snapshot = pathSnapshot(absolute);
+				snapshot = inspectWorkspacePath(root, rel);
 			} catch (error) {
 				throw new Error(`could not inspect ${rel}: ${errorMessage(error)}`);
 			}
@@ -525,8 +677,6 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 				appendPart(parts, files, rel, diff);
 				continue;
 			}
-
-			if (indexed.has(rel)) continue;
 
 			if (snapshot.kind === "missing") {
 				const oldPath = baselineSnapshotPath(baseline, rel, entry, scratch);
@@ -600,11 +750,17 @@ export function combineRecoverablePatches(results: RecoverablePatchResult[]): Re
 	const patches = results.filter(
 		(result): result is Extract<RecoverablePatchResult, { status: "patch" }> => result.status === "patch",
 	);
+	const unavailable: RecoverablePatchUnavailable[] = results
+		.filter(
+			(result): result is Extract<RecoverablePatchResult, { status: "unavailable" }> =>
+				result.status === "unavailable",
+		)
+		.map(result => ({ workspace: result.workspace, reason: result.reason }));
 	if (patches.length === 0) {
-		const unavailable = results.find(result => result.status === "unavailable");
-		return unavailable ?? { status: "empty" };
+		const first = unavailable[0];
+		return first === undefined ? { status: "empty" } : { status: "unavailable", ...first };
 	}
-	if (patches.length === 1) return patches[0]!;
+	if (patches.length === 1 && unavailable.length === 0) return patches[0]!;
 	return {
 		status: "patches",
 		patches: patches.map(({ workspace, patch, files, bytes, sha256: digest }) => ({
@@ -614,5 +770,6 @@ export function combineRecoverablePatches(results: RecoverablePatchResult[]): Re
 			bytes,
 			sha256: digest,
 		})),
+		...(unavailable.length > 0 ? { unavailable } : {}),
 	};
 }

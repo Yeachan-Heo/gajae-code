@@ -143,6 +143,7 @@ describe("recoverable patch after an exhausted rate-limit exit", () => {
 		const baseline = captureRecoverablePatchBaseline(workspace);
 		expect(collectRecoverablePatch(baseline)).toEqual({
 			status: "unavailable",
+			workspace,
 			reason: "workspace is not a git work tree with a baseline commit",
 		});
 	});
@@ -497,6 +498,156 @@ describe("recoverable patch after an exhausted rate-limit exit", () => {
 
 			applyPatch(replay, result.patch);
 			expect(statSync(path.join(replay, "script.sh")).mode & 0o111).toBe(0o111);
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"fails closed instead of running a project-selected git when launch PATH is empty",
+		() => {
+			const project = tempDir("project");
+			const repo = path.join(project, "repo");
+			mkdirSync(path.join(repo, ".git"), { recursive: true });
+			const fakeBin = path.join(project, "fake-bin");
+			mkdirSync(fakeBin);
+			const marker = path.join(project, "fake-git-ran");
+			writeFileSync(path.join(fakeBin, "git"), `#!/bin/sh\ntouch "${marker}"\nexit 1\n`);
+			chmodSync(path.join(fakeBin, "git"), 0o755);
+			writeFileSync(path.join(repo, ".env"), `PATH=${fakeBin}\n`);
+			const source = path.resolve(import.meta.dir, "../src/session/recoverable-patch.ts");
+			const script = `const { captureRecoverablePatchBaseline } = await import(${JSON.stringify(source)}); const baseline = captureRecoverablePatchBaseline(${JSON.stringify(repo)}); console.log(JSON.stringify({ error: baseline.captureError ?? null }));`;
+			const output = execFileSync(process.execPath, ["-e", script], {
+				cwd: repo,
+				env: {
+					HOME: process.env.HOME ?? "",
+					PATH: "",
+					...(process.env.BUN_INSTALL ? { BUN_INSTALL: process.env.BUN_INSTALL } : {}),
+				},
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "ignore"],
+			});
+			expect(output).toContain("trusted launch PATH");
+			expect(existsSync(marker)).toBe(false);
+		},
+	);
+
+	test("captures baseline without invoking configured clean filters", () => {
+		const repo = initRepo();
+		const marker = path.join(repo, "filter-ran");
+		writeFileSync(path.join(repo, ".gitattributes"), "*.txt filter=evil\n");
+		git(repo, ["add", ".gitattributes"]);
+		git(repo, ["commit", "-qm", "attributes"]);
+		git(repo, ["config", "filter.evil.clean", `sh -c "touch '${marker}'; cat"`]);
+		writeFileSync(path.join(repo, "tracked.txt"), "line-1\npre-existing\n");
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			expect(baseline.captureError).toBeUndefined();
+			expect(existsSync(marker)).toBe(false);
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test("keeps baseline objects out of the repository object store", () => {
+		const repo = initRepo();
+		writeFileSync(path.join(repo, "tracked.txt"), "line-1\npre-existing\n");
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			expect(baseline.baselineRef).not.toBeNull();
+			expect(() =>
+				execFileSync("git", ["cat-file", "-t", baseline.baselineRef!], {
+					cwd: repo,
+					encoding: "utf8",
+					stdio: ["ignore", "pipe", "ignore"],
+				}),
+			).toThrow();
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"rejects a baseline-untracked path whose ancestor becomes a symlink",
+		() => {
+			const repo = initRepo();
+			mkdirSync(path.join(repo, "nested"));
+			writeFileSync(path.join(repo, "nested", "leaf.txt"), "baseline leaf\n");
+			const baseline = captureRecoverablePatchBaseline(repo);
+			const external = tempDir("external");
+			writeFileSync(path.join(external, "leaf.txt"), "external secret\n");
+			try {
+				rmSync(path.join(repo, "nested"), { recursive: true, force: true });
+				symlinkSync(external, path.join(repo, "nested"));
+				const result = collectRecoverablePatch(baseline);
+				expect(result.status).toBe("collection-failed");
+				if (result.status === "collection-failed") expect(result.error).toContain("symlinked ancestor");
+			} finally {
+				disposeRecoverablePatchBaseline(baseline);
+			}
+		},
+	);
+
+	test("reconciles baseline-untracked files even after they are staged", () => {
+		const unchanged = initRepo();
+		writeFileSync(path.join(unchanged, "scratch.txt"), "pre-existing\n");
+		const baselineUnchanged = captureRecoverablePatchBaseline(unchanged);
+		try {
+			git(unchanged, ["add", "scratch.txt"]);
+			expect(collectRecoverablePatch(baselineUnchanged)).toEqual({ status: "empty" });
+		} finally {
+			disposeRecoverablePatchBaseline(baselineUnchanged);
+		}
+
+		const edited = initRepo();
+		writeFileSync(path.join(edited, "scratch.txt"), "pre-existing\n");
+		const baselineEdited = captureRecoverablePatchBaseline(edited);
+		try {
+			writeFileSync(path.join(edited, "scratch.txt"), "pre-existing\nrun-edit\n");
+			git(edited, ["add", "scratch.txt"]);
+			const result = collectRecoverablePatch(baselineEdited);
+			expect(result.status).toBe("patch");
+			if (result.status === "patch") {
+				expect(result.files).toEqual(["scratch.txt"]);
+				expect(result.patch).toContain("+run-edit");
+				expect(result.patch.match(/diff --git/g)?.length).toBe(1);
+			}
+		} finally {
+			disposeRecoverablePatchBaseline(baselineEdited);
+		}
+
+		const deleted = initRepo();
+		writeFileSync(path.join(deleted, "scratch.txt"), "pre-existing\n");
+		const baselineDeleted = captureRecoverablePatchBaseline(deleted);
+		try {
+			git(deleted, ["add", "scratch.txt"]);
+			rmSync(path.join(deleted, "scratch.txt"));
+			const result = collectRecoverablePatch(baselineDeleted);
+			expect(result.status).toBe("patch");
+			if (result.status === "patch") {
+				expect(result.files).toEqual(["scratch.txt"]);
+				expect(result.patch).toContain("deleted file mode");
+			}
+		} finally {
+			disposeRecoverablePatchBaseline(baselineDeleted);
+		}
+	});
+
+	test("preserves unavailable scopes alongside recovered patches", () => {
+		const repo = initRepo();
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			writeFileSync(path.join(repo, "tracked.txt"), "line-1\nrun-edit\n");
+			const patched = collectRecoverablePatch(baseline);
+			const combined = combineRecoverablePatches([
+				{ status: "unavailable", workspace: "/missing/worktree", reason: "not a git work tree" },
+				patched,
+			]);
+			expect(combined.status).toBe("patches");
+			if (combined.status === "patches") {
+				expect(combined.patches).toHaveLength(1);
+				expect(combined.unavailable).toEqual([{ workspace: "/missing/worktree", reason: "not a git work tree" }]);
+			}
 		} finally {
 			disposeRecoverablePatchBaseline(baseline);
 		}
