@@ -2934,6 +2934,54 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 
+		test("an interrupted restore accepts a persisted bare alias resolving to a supported model", async () => {
+			const profileName = "fixture-alias-profile";
+			const aliasedId = `synthetic/${commitModel}`;
+			const aliasEntry = commitModel;
+			const profile: ModelProfileDefinition = {
+				name: profileName,
+				source: "user",
+				requiredProviders: [],
+				modelMapping: { default: `fixture-commit/${aliasedId}` },
+			};
+			await seedProviders({ "fixture-commit": OLD });
+			const profiles = modelRegistry.getModelProfiles.bind(modelRegistry);
+			using _profiles = vi.spyOn(modelRegistry, "getModelProfiles").mockImplementation(() => {
+				const next = new Map(profiles());
+				next.set(profileName, profile);
+				return next;
+			});
+			using hosts = recordHosts(() => [aliasedId]);
+			await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+			const reserve = modelRegistry.reserveSavedModelRestore.bind(modelRegistry);
+			let commit: Promise<void> | undefined;
+			using _reserve = vi.spyOn(modelRegistry, "reserveSavedModelRestore").mockImplementation(async scope => {
+				const release = await reserve(scope);
+				if (!commit) {
+					commit = queueCommit({ "fixture-commit": NEW });
+					hosts.held = true;
+				}
+				return release;
+			});
+			const manager = commitSession(`fixture-commit/${aliasedId}`);
+			manager.appendConfiguredModelChain({
+				role: "default",
+				entries: [aliasEntry],
+				origin: "profile-activation",
+				identity: profileName,
+				explicitHead: true,
+			});
+			const { session } = await createAgentSession(commitSessionOptions(manager));
+			try {
+				await commit;
+				expect(session.model?.id).toBe(aliasedId);
+				expect(session.model?.baseUrl).toContain(NEW);
+				expect(hosts.afterHold).not.toContain(OLD);
+			} finally {
+				await session.dispose();
+			}
+		});
+
 		test("an interrupted restore still rejects an unlisted model substitution", async () => {
 			await seedProviders({ "fixture-commit": OLD });
 			using hosts = recordHosts(host => (host === NEW ? ["unlisted-model"] : [commitModel]));

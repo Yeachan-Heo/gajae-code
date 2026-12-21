@@ -75,6 +75,7 @@ import { resolveProfileBindings } from "../config/model-profiles";
 import { kNoAuth, ModelRegistry } from "../config/model-registry";
 import {
 	formatModelString,
+	type ModelMatchPreferences,
 	parseModelPattern,
 	parseModelString,
 	refreshMissingQualifiedModelProviders,
@@ -240,7 +241,6 @@ import { SessionTaskPool } from "../task/task-pool";
 import {
 	parseThinkingLevel,
 	resolveThinkingLevelForModel,
-	splitSelectorThinkingSuffix,
 	toReasoningEffort,
 } from "../thinking";
 import {
@@ -1698,17 +1698,33 @@ function validateAutomationTools(options: CreateAgentSessionOptions): Automation
 	return automationTools;
 }
 
-/** Match a resolved model against a persisted chain selector under the resolver's selector semantics. */
-function modelMatchesSavedSelector(model: Model<Api>, selector: string): boolean {
-	const suffix = splitSelectorThinkingSuffix(selector);
-	const baseSelector = suffix.thinkingLevel ? suffix.selector : selector;
-	if (/[*?[]/.test(baseSelector)) {
-		const glob = new Bun.Glob(baseSelector.toLowerCase());
-		return glob.match(formatModelString(model).toLowerCase()) || glob.match(model.id.toLowerCase());
-	}
-	const parsed = parseModelString(selector);
-	if (!parsed) return false;
-	return parsed.provider.toLowerCase() === model.provider.toLowerCase() && parsed.id === model.id;
+/** Match a resolved model against a persisted chain selector under the saved-chain resolver's semantics. */
+function modelMatchesSavedSelector(
+	model: Model<Api>,
+	selector: string,
+	options: {
+		availableModels: Model<Api>[];
+		modelRegistry: ModelRegistry;
+		settings: Settings;
+		matchPreferences: ModelMatchPreferences;
+		sessionId?: string;
+		credentialSessionId?: string;
+		aliasIntent?: "preset-equivalent";
+	},
+): boolean {
+	const resolved = resolveModelRoleValue(selector, options.availableModels, {
+		settings: options.settings,
+		matchPreferences: options.matchPreferences,
+		modelRegistry: options.modelRegistry,
+		sessionId: options.sessionId,
+		credentialSessionId: options.credentialSessionId,
+		...(options.aliasIntent ? { aliasIntent: options.aliasIntent } : {}),
+	}).model;
+	return (
+		resolved !== undefined &&
+		resolved.provider.toLowerCase() === model.provider.toLowerCase() &&
+		resolved.id.toLowerCase() === model.id.toLowerCase()
+	);
 }
 
 /** User/global `mcp.enableProjectConfig` only. A project file cannot set it.
@@ -5886,7 +5902,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// rebind it or fail closed instead of starting on a model the transcript never named.
 		if (model && selectionInterrupted) {
 			const selectedSavedSelector = restoredSavedSelector ?? defaultModelEntries[0];
-			if (selectedSavedSelector && !modelMatchesSavedSelector(model, selectedSavedSelector)) {
+			if (
+				selectedSavedSelector &&
+				!modelMatchesSavedSelector(model, selectedSavedSelector, {
+					availableModels: modelRegistry.getAvailable(credentialSessionId),
+					modelRegistry,
+					settings,
+					matchPreferences: modelMatchPreferences,
+					sessionId: providerSessionId,
+					credentialSessionId,
+					...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
+				})
+			) {
 				const saved = parseModelString(selectedSavedSelector);
 				throw new Error(
 					`Model ${saved ? `${saved.provider}/${saved.id}` : selectedSavedSelector} is no longer available after its provider configuration changed.`,
