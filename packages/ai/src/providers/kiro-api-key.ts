@@ -1169,6 +1169,7 @@ export const streamKiroApiKey: StreamFunction<"kiro-codewhisperer-stream"> = (
 			if (replacementPayload !== undefined) {
 				request = replacementPayload;
 			}
+			options?.onPayloadObserved?.(request, snapshotModel, options?.attemptScope, options?.signal);
 
 			const response = await (options.fetch ?? globalThis.fetch)(endpoint, {
 				method: "POST",

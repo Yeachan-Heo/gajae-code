@@ -16,6 +16,23 @@ async function workflow(): Promise<string> {
 async function publicSiteWorkflow(): Promise<string> {
 	return Bun.file(publicSiteWorkflowPath).text();
 }
+
+function evaluateConcurrencyGroup(concurrency: string, github: Record<string, unknown>, inputs: Record<string, unknown> = {}): string {
+	const expression = concurrency.match(/^\s*group:\s*\$\{\{\s*(.*?)\s*\}\}\s*$/m)?.[1];
+	expect(expression).toBeDefined();
+	return new Function(
+		"github",
+		"inputs",
+		"format",
+		"startsWith",
+		`return (${expression});`,
+	)(
+		github,
+		inputs,
+		(template: string, ...values: unknown[]) => template.replace(/\{(\d+)\}/g, (_, index: string) => String(values[Number(index)])),
+		(value: string, prefix: string) => value.startsWith(prefix),
+	) as string;
+}
 function jobSection(workflowText: string, jobName: string): string {
 	const jobs = [...workflowText.matchAll(/^ {3}[a-z_][a-z0-9_]*:$/gmu)];
 	const current = jobs.find(job => job[0] === `   ${jobName}:`);
@@ -60,7 +77,44 @@ describe("stable release policy", () => {
 		expect(concurrency).toContain("gajae-npm-release");
 		expect(concurrency).toContain("startsWith(github.ref, 'refs/tags/v')");
 		expect(concurrency).toContain("inputs.rehearsal == 'nightly-release'");
+		expect(concurrency).not.toContain("inputs.rehearsal == 'tag-build-verify'");
 		expect(concurrency).not.toContain("cancel-in-progress: true");
+		expect(concurrency).toContain("cancel-in-progress: ${{ github.event_name == 'pull_request' }}");
+		expect(concurrency).toContain("ci-pr-");
+
+		const releaseGroup = "gajae-npm-release";
+		expect(evaluateConcurrencyGroup(concurrency, { event_name: "push", ref: "refs/tags/v1.2.3" })).toBe(releaseGroup);
+		expect(evaluateConcurrencyGroup(concurrency, { event_name: "schedule", ref: "refs/heads/main" })).toBe(releaseGroup);
+		expect(
+			evaluateConcurrencyGroup(concurrency, { event_name: "workflow_dispatch", ref: "refs/heads/dev" }, { rehearsal: "nightly-release" }),
+		).toBe(releaseGroup);
+		const rehearsalGroup = evaluateConcurrencyGroup(
+			concurrency,
+			{ event_name: "workflow_dispatch", ref: "refs/heads/main" },
+			{ rehearsal: "tag-build-verify" },
+		);
+		expect(rehearsalGroup).not.toBe(releaseGroup);
+		expect(rehearsalGroup).toBe("ci-refs/heads/main-tag-build-verify");
+		expect(
+			evaluateConcurrencyGroup(concurrency, { event_name: "pull_request", ref: "refs/pull/8656/merge", event: { pull_request: { number: 8656 } } }),
+		).toBe("ci-pr-8656");
+		const cancelExpression = concurrency.match(/cancel-in-progress:\s*\$\{\{\s*(.*?)\s*\}\}/)?.[1];
+		expect(cancelExpression).toBeDefined();
+		const cancelFor = (github: Record<string, unknown>) =>
+			new Function("github", `return (${cancelExpression});`)(github) as boolean;
+		expect(cancelFor({ event_name: "pull_request" })).toBe(true);
+		expect(cancelFor({ event_name: "push" })).toBe(false);
+		expect(cancelFor({ event_name: "workflow_dispatch" })).toBe(false);
+	});
+
+	test("public site sync is path-filtered and only PR runs are cancellable", async () => {
+		const publicSync = await publicSiteWorkflow();
+		expect(publicSync).toContain("docs/**");
+		expect(publicSync).toContain("package.json");
+		expect(publicSync).toContain("scripts/check-public-version-sync.ts");
+		expect(publicSync).toContain("paths:");
+		expect(publicSync).toContain("cancel-in-progress: ${{ github.event_name == 'pull_request' }}");
+		expect(publicSync).not.toContain("cancel-in-progress: true");
 	});
 
 	test("publishes through npm trusted publishing, with no long-lived credential in the release path", async () => {

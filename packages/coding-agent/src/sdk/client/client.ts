@@ -474,6 +474,44 @@ export class SdkClient {
 		return this.global("session.release_idle", target, options);
 	}
 
+	/** Query the durable exit receipt for an exact session host identity. */
+	async exitReceipt(
+		filter: {
+			sessionId: string;
+			receiptId?: string;
+			endpointGeneration?: number;
+			pid?: number;
+			hostIncarnation?: string;
+			processIncarnation?: string;
+			endpointIncarnation?: string;
+			stateRoot?: string;
+		},
+		options: SdkRequestOptions = {},
+	): Promise<unknown> {
+		return this.global("session.exit_receipt", filter, options);
+	}
+
+	/**
+	 * Acknowledge one durable exit receipt by its exact identity. Provide
+	 * `receiptId` or a filter that matches exactly one receipt; a filter matching
+	 * multiple receipts is rejected so unrelated incarnations are not cleared.
+	 */
+	async acknowledgeExitReceipt(
+		filter: {
+			sessionId: string;
+			receiptId?: string;
+			endpointGeneration?: number;
+			pid?: number;
+			hostIncarnation?: string;
+			processIncarnation?: string;
+			endpointIncarnation?: string;
+			stateRoot?: string;
+		},
+		options: SdkRequestOptions = {},
+	): Promise<unknown> {
+		return this.global("session.acknowledge_exit_receipt", filter, options);
+	}
+
 	async global(
 		operation: string,
 		input: Record<string, unknown> = {},
