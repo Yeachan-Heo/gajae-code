@@ -48,6 +48,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal committed-switch subscription used by the interactive mode to reconcile plan and goal controllers; not a user-facing SDK control seam",
 	"agent_session:clearPlanModeBinding":
 		"internal plan-mode rollback when plan tool activation fails; not a user-facing SDK control seam",
+	"agent_session:publishRestartCleanupWarning":
+		"internal restart-recovery warning delivery shared by live recovery and open-time recovery; not a user-facing SDK control seam",
 	"slash_command:routing":
 		"visual/local-only autorouting settings toggle and smart-routing panel entry, not a user-facing SDK control seam",
 	"slash_command:mcp":

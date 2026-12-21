@@ -13,6 +13,7 @@ import { MODEL_NOT_SELECTED_CODE, MODEL_NOT_SELECTED_PUBLIC_MESSAGE } from "../.
 import { validateRequiredPromptText } from "../../protocol/adapter-validation";
 import { isSecureLocalOperation } from "../../protocol/client-control-contracts";
 import { OPERATIONS, type Operation } from "../../protocol/operation-registry";
+import { hasVerifiedExecutionApproval } from "../../secure-local-controls";
 import { SdkSideConversationError } from "../../side-conversation";
 import {
 	ABORT_AND_PROMPT_STEER_CLIENT_REF_PREFIX,
@@ -35,6 +36,8 @@ export interface ControlRequest {
 	expectedRevision?: string;
 	idempotencyKey?: string;
 	confirm?: boolean;
+	/** Host-verified human-origin execution approval grant; never read from a wire field. */
+	executionApprovalVerified?: boolean;
 	/** Internal request lifetime; never populated from a wire frame. */
 	signal?: AbortSignal;
 }
@@ -155,6 +158,7 @@ export function controlRequestFromFrame(frame: Record<string, unknown>): Control
 		expectedRevision: typeof frame.expectedRevision === "string" ? frame.expectedRevision : undefined,
 		idempotencyKey: typeof frame.idempotencyKey === "string" ? frame.idempotencyKey : undefined,
 		confirm: frame.confirm === true,
+		...(hasVerifiedExecutionApproval(frame) ? { executionApprovalVerified: true } : {}),
 	};
 }
 
@@ -279,6 +283,7 @@ function invoke(
 	confirm: boolean | undefined,
 	idempotencyKey: string | undefined,
 	signal: AbortSignal | undefined,
+	executionApprovalVerified?: boolean,
 ): Promise<ControlValue> | ControlValue {
 	switch (operation) {
 		case "turn.prompt":
@@ -327,15 +332,24 @@ function invoke(
 			)
 				invalidInput("ask.answer requires exactly id and answer.");
 			return surface.answerAsk(text(input, "id"), input.answer);
-		case "workflow.gate_answer":
+		case "workflow.gate_answer": {
+			const approval = executionApprovalVerified === true ? { executionApprovalVerified: true } : undefined;
 			if (idempotencyKey === undefined)
-				return surface.answerGate(text(input, "id"), input.response, input.expectedSessionId as string | undefined);
+				return surface.answerGate(
+					text(input, "id"),
+					input.response,
+					input.expectedSessionId as string | undefined,
+					undefined,
+					approval,
+				);
 			return surface.answerGate(
 				text(input, "id"),
 				input.response,
 				input.expectedSessionId as string | undefined,
 				idempotencyKey,
+				approval,
 			);
+		}
 		case "workflow.plan_approve":
 			return surface.approvePlan(text(input, "id"), input.choice, input.expectedSessionId as string | undefined);
 		case "skill.invoke":
@@ -557,6 +571,7 @@ async function execute(surface: ControlSurface, row: Operation, request: Control
 				request.confirm,
 				request.idempotencyKey,
 				request.signal,
+				request.executionApprovalVerified,
 			),
 		};
 	} catch (error) {

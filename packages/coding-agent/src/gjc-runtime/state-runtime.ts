@@ -36,6 +36,7 @@ import {
 	type WorkflowStateMutationOwner,
 	type WorkflowStateReceipt,
 } from "../skill-state/workflow-state-contract";
+import { getAutoresearchPaths, readAutoresearchHandoffState } from "./autoresearch-runtime";
 import { renderCliWriteReceipt } from "./cli-write-receipt";
 import { applyAmbiguityFloorToEnvelope } from "./deep-interview-ambiguity";
 import { crystalMarkdown, crystalSnapshotDigest, type DeepInterviewCrystal } from "./deep-interview-crystallize";
@@ -52,6 +53,12 @@ import {
 	mergeDeepInterviewEnvelope,
 	normalizeDeepInterviewEnvelope,
 } from "./deep-interview-state";
+import {
+	parseRalplanExecutionBoundary,
+	parseRalplanExecutionBoundaryArgs,
+	RALPLAN_HANDOFF_BOUNDARY_FIELD,
+	type RalplanExecutionBoundary,
+} from "./ralplan-execution-boundary";
 import { captureRepositoryBinding, publicRepositoryBinding } from "./repository-binding";
 import {
 	activeEntryPath,
@@ -1943,6 +1950,14 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<StateC
 			}
 			if (mode === "ralplan" && !freshRalplan)
 				assertRalplanRunIdUnchanged(existingPayload, merged, "generic state write");
+			if (
+				mode === "ralplan" &&
+				ralplanClearFrom === undefined &&
+				(merged.execution_boundary !== existingPayload.execution_boundary ||
+					merged[RALPLAN_HANDOFF_BOUNDARY_FIELD] !== existingPayload[RALPLAN_HANDOFF_BOUNDARY_FIELD])
+			) {
+				throw new StateCommandError(2, "Ralplan execution boundary cannot change through generic state write");
+			}
 			if (mode === "deep-interview") {
 				assertDeepInterviewEvidenceUnchanged(existingPayload, merged, "generic state write");
 			}
@@ -2444,6 +2459,10 @@ async function handleClear(
 				updated_at: clearedAt,
 				version: WORKFLOW_STATE_VERSION,
 			};
+			if (mode === "ralplan") {
+				delete cleared.execution_boundary;
+				delete cleared[RALPLAN_HANDOFF_BOUNDARY_FIELD];
+			}
 			cleared.skill = mode;
 			if (planRetired) discardUltragoalPlanProjection(cleared);
 			if (mode === "ultragoal") {
@@ -2936,6 +2955,12 @@ export async function executionApprovalLineage(
 	return inner.crystal !== undefined || receipt.command === "gjc deep-interview crystallize" ? "crystal" : "ordinary";
 }
 
+export type ExecutionApprovalAnswerProvenance = "interactive-ui" | "sdk-human-approval";
+
+function isExecutionApprovalAnswerProvenance(value: unknown): value is ExecutionApprovalAnswerProvenance {
+	return value === "interactive-ui" || value === "sdk-human-approval";
+}
+
 interface NonCrystalExecutionApprovalRecord {
 	schema_version: 1;
 	status: "pending" | "consumed" | "revoked";
@@ -2953,6 +2978,7 @@ interface NonCrystalExecutionApprovalRecord {
 	transcript_path: string;
 	transcript_sha256: string;
 	transcript_boundary: ExecutionApprovalTranscriptBoundary;
+	answer_provenance?: ExecutionApprovalAnswerProvenance;
 	created_at: string;
 	expires_at: string;
 }
@@ -3172,6 +3198,7 @@ async function readNonCrystalApproval(
 		!path.isAbsolute(value.transcript_path) ||
 		!isSha256(value.transcript_sha256) ||
 		!isExecutionApprovalTranscriptBoundary(value.transcript_boundary) ||
+		(value.answer_provenance !== undefined && !isExecutionApprovalAnswerProvenance(value.answer_provenance)) ||
 		typeof value.expires_at !== "string" ||
 		!Number.isFinite(Date.parse(value.expires_at))
 	)
@@ -3194,6 +3221,7 @@ export async function recordNonCrystalExecutionApproval(options: {
 	transcriptPath: string;
 	transcriptSha256: string;
 	toolCallId: string;
+	answerProvenance: ExecutionApprovalAnswerProvenance;
 	presentation: ExecutionApprovalPresentation;
 }): Promise<void> {
 	const { sessionId, approvalStage: stage } = options;
@@ -3202,6 +3230,7 @@ export async function recordNonCrystalExecutionApproval(options: {
 		!isExecutionApprovalId(options.questionId) ||
 		!isExecutionApprovalId(options.gateId) ||
 		!isExecutionApprovalId(options.toolCallId) ||
+		!isExecutionApprovalAnswerProvenance(options.answerProvenance) ||
 		!options.presentation ||
 		options.target !== "ultragoal" ||
 		options.selectedOptions.length !== 1
@@ -3247,6 +3276,7 @@ export async function recordNonCrystalExecutionApproval(options: {
 							options.transcriptSha256,
 							options.toolCallId,
 						),
+						answer_provenance: options.answerProvenance,
 						created_at: nowIso(),
 						expires_at: new Date(Date.now() + DEEP_INTERVIEW_EXECUTION_APPROVAL_MAX_AGE_MS).toISOString(),
 					});
@@ -3268,6 +3298,8 @@ async function assertNonCrystalApprovalCurrent(
 	const record = await readNonCrystalApproval(cwd, sessionId, stage);
 	if (!record || record.status !== status || (status === "pending" && Date.parse(record.expires_at) <= Date.now()))
 		throw new StateCommandError(2, "ordinary execution approval is missing, expired or consumed");
+	if (!isExecutionApprovalAnswerProvenance(record.answer_provenance))
+		throw new StateCommandError(2, "ordinary execution approval answer provenance is invalid");
 	const publication = await nonCrystalApprovalPublication(
 		cwd,
 		sessionId,
@@ -3356,6 +3388,7 @@ export interface DeepInterviewExecutionApprovalRecord {
 	transcript_path: string;
 	transcript_sha256: string;
 	transcript_boundary: ExecutionApprovalTranscriptBoundary;
+	answer_provenance?: ExecutionApprovalAnswerProvenance;
 	approval_stage?: "deep-interview" | "ralplan";
 	ralplan_state_path?: string;
 	ralplan_state_revision?: number;
@@ -3404,6 +3437,7 @@ function assertExecutionApprovalRecordShape(value: unknown): asserts value is De
 		"transcript_path",
 		"transcript_sha256",
 		"transcript_boundary",
+		"answer_provenance",
 		"approval_stage",
 		"ralplan_state_path",
 		"ralplan_state_revision",
@@ -3440,6 +3474,7 @@ function assertExecutionApprovalRecordShape(value: unknown): asserts value is De
 		!path.isAbsolute(value.transcript_path) ||
 		!isSha256(value.transcript_sha256) ||
 		!isExecutionApprovalTranscriptBoundary(value.transcript_boundary) ||
+		(value.answer_provenance !== undefined && !isExecutionApprovalAnswerProvenance(value.answer_provenance)) ||
 		typeof value.created_at !== "string" ||
 		typeof value.expires_at !== "string"
 	)
@@ -3599,6 +3634,7 @@ export async function recordDeepInterviewExecutionApproval(options: {
 	transcriptPath: string;
 	transcriptSha256: string;
 	toolCallId: string;
+	answerProvenance: ExecutionApprovalAnswerProvenance;
 	approvalStage?: "deep-interview" | "ralplan";
 	presentation: ExecutionApprovalPresentation;
 }): Promise<{ path: string; record: DeepInterviewExecutionApprovalRecord }> {
@@ -3609,6 +3645,7 @@ export async function recordDeepInterviewExecutionApproval(options: {
 		!isExecutionApprovalId(options.sessionId) ||
 		!isExecutionApprovalId(options.questionId) ||
 		!isExecutionApprovalId(options.toolCallId) ||
+		!isExecutionApprovalAnswerProvenance(options.answerProvenance) ||
 		!options.presentation
 	)
 		throw new StateCommandError(2, "deep-interview execution approval descriptor is invalid");
@@ -3749,6 +3786,7 @@ export async function recordDeepInterviewExecutionApproval(options: {
 					options.transcriptSha256,
 					options.toolCallId,
 				),
+				answer_provenance: options.answerProvenance,
 				approval_stage: options.approvalStage ?? "deep-interview",
 				...(ralplanFinal
 					? {
@@ -3766,6 +3804,7 @@ export async function recordDeepInterviewExecutionApproval(options: {
 				recordPath,
 				async () => {
 					const existing = await readDeepInterviewExecutionApprovalRecord(recordPath);
+					const existingTrusted = isExecutionApprovalAnswerProvenance(existing?.answer_provenance);
 					if (existing?.status === "consumed") {
 						if (record.gate_id === existing.gate_id)
 							throw new StateCommandError(2, "deep-interview execution approval record is already consumed");
@@ -3797,7 +3836,7 @@ export async function recordDeepInterviewExecutionApproval(options: {
 							);
 						}
 					}
-					if (existing?.status === "pending") {
+					if (existing?.status === "pending" && existingTrusted) {
 						await assertExecutionApprovalSpecIdentity(existing);
 						try {
 							await assertExecutionApprovalRecordMatchesCurrentState(existing, {
@@ -4501,7 +4540,8 @@ async function assertDeepInterviewHandoffReady(
 				approval.crystal_source_digest !== (crystal.source as Record<string, unknown>).digest ||
 				typeof approval.transcript_path !== "string" ||
 				!path.isAbsolute(approval.transcript_path) ||
-				!isSha256(approval.transcript_sha256)
+				!isSha256(approval.transcript_sha256) ||
+				!isExecutionApprovalAnswerProvenance(approval.answer_provenance)
 			)
 				throw new StateCommandError(2, "deep-interview execution approval lacks explicit provenance");
 			await assertExecutionApprovalTranscriptBoundary(
@@ -4578,11 +4618,16 @@ async function verifiedRalplanFinalEvidence(
 	}
 	const admission = isPlainObject(state.auto_handoff) ? state.auto_handoff : undefined;
 	if (!admission) return undefined;
+	const rawExecutionBoundary = state.execution_boundary;
+	const executionBoundary =
+		rawExecutionBoundary === undefined ? undefined : parseRalplanExecutionBoundary(rawExecutionBoundary);
+	if (rawExecutionBoundary !== undefined && executionBoundary === undefined) return undefined;
 	if (
 		typeof admission.effectiveTarget !== "string" ||
 		admission.degradationReason === "planning_stuck" ||
 		typeof admission.source !== "string" ||
-		!admission.source.trim()
+		!admission.source.trim() ||
+		admission.executionBoundary !== executionBoundary
 	)
 		return undefined;
 	const ralplanPath = modeStateFile(cwd, "ralplan", sessionId);
@@ -4643,6 +4688,7 @@ async function verifiedRalplanFinalEvidence(
 		indexedAdmission.effectiveTarget !== admission.effectiveTarget ||
 		indexedAdmission.degradationReason !== admission.degradationReason ||
 		indexedAdmission.source !== admission.source ||
+		indexedAdmission.executionBoundary !== admission.executionBoundary ||
 		typeof finalRow.path !== "string" ||
 		typeof finalRow.sha256 !== "string" ||
 		!/^[0-9a-f]{64}$/.test(finalRow.sha256)
@@ -4679,6 +4725,7 @@ async function hasSanctionedRalplanFinalAdmission(
 	return (
 		admission?.effectiveTarget === "ultragoal" &&
 		admission.degradationReason === null &&
+		admission.executionBoundary === undefined &&
 		(await verifiedRalplanFinalEvidence(cwd, sessionId, state)) !== undefined
 	);
 }
@@ -4703,6 +4750,9 @@ async function assertRalplanApprovalRecordCurrent(
 		if (read.kind !== "valid")
 			throw new StateCommandError(2, "Ralplan execution approval final state is unavailable");
 		ralplanState = migrateWorkflowState(read.value, "ralplan").state;
+	}
+	if (ralplanState.execution_boundary === "plan-only") {
+		throw new StateCommandError(2, "Ralplan plan-only execution boundary forbids execution approval");
 	}
 	const evidence = await verifiedRalplanFinalEvidence(cwd, sessionId, ralplanState);
 	if (!evidence) throw new StateCommandError(2, "Ralplan execution approval final evidence is unavailable");
@@ -5186,6 +5236,20 @@ async function handleHandoffUnlocked(
 		throw new StateCommandError(2, "Ultragoal is on hold; refusing handoff. Start a new run in a new session.");
 	}
 	const forced = hasFlag(args, "--force");
+	const executionBoundaryFlag = parseRalplanExecutionBoundaryArgs(args);
+	let cliExecutionBoundary: RalplanExecutionBoundary | undefined;
+	if (executionBoundaryFlag.present) {
+		if ("error" in executionBoundaryFlag) throw new StateCommandError(2, executionBoundaryFlag.error);
+		cliExecutionBoundary = executionBoundaryFlag.value;
+	}
+	if (cliExecutionBoundary && !(caller === "autoresearch" && callee === "ralplan")) {
+		throw new StateCommandError(2, "--execution-boundary is only supported on autoresearch handoff to ralplan");
+	}
+	const expectedAutoresearchMissionId = flagValue(args, "--mission-id")?.trim() || undefined;
+	if (args.includes("--mission-id") && !expectedAutoresearchMissionId)
+		throw new StateCommandError(2, "--mission-id requires a non-empty mission id");
+	if (expectedAutoresearchMissionId && caller !== "autoresearch")
+		throw new StateCommandError(2, "--mission-id is only supported on autoresearch handoff");
 	const callerRead = await readExistingStateForMutation(callerPath);
 	if (callerRead.kind === "corrupt" && !forced) {
 		throw new StateCommandError(
@@ -5208,6 +5272,65 @@ async function handleHandoffUnlocked(
 		!(existingCaller.current_phase === "handoff" && existingCaller.handoff_to === callee)
 	)
 		throw new StateCommandError(2, `gjc state ${caller} handoff: caller is not active`);
+	let ralplanHandoffBoundary: RalplanExecutionBoundary | undefined;
+	if (caller === "autoresearch") {
+		const handoffState = await readAutoresearchHandoffState(cwd, sessionId);
+		if (expectedAutoresearchMissionId) {
+			if (!handoffState.missionExists || handoffState.missionId !== expectedAutoresearchMissionId) {
+				throw new StateCommandError(
+					2,
+					"autoresearch mission generation changed; refusing handoff for a different mission",
+				);
+			}
+		}
+		if (handoffState.ambiguousLegacyConclusive && !handoffState.conclusive) {
+			throw new StateCommandError(
+				2,
+				"ambiguous legacy conclusive autoresearch verdict cannot be identity-matched; issue a fresh verdict or run `gjc autoresearch clear` before handoff",
+			);
+		}
+		const selection = handoffState.selection;
+		if (selection && !handoffState.missionId) {
+			throw new StateCommandError(2, "autoresearch handoff choice is not bound to the active mission generation");
+		}
+		if (selection) {
+			if (selection.target !== callee) {
+				throw new StateCommandError(
+					2,
+					`autoresearch handoff selection targets "${selection.target}" and conflicts with --to ${callee}`,
+				);
+			}
+			if (callee === "ralplan") {
+				const selectedBoundary = parseRalplanExecutionBoundary(selection.executionBoundary);
+				if (!selectedBoundary) {
+					throw new StateCommandError(
+						2,
+						"autoresearch handoff selection is missing its Ralplan execution boundary",
+					);
+				}
+				if (cliExecutionBoundary && cliExecutionBoundary !== selectedBoundary) {
+					throw new StateCommandError(
+						2,
+						`Ralplan execution boundary "${cliExecutionBoundary}" conflicts with the selected "${selectedBoundary}" boundary`,
+					);
+				}
+				ralplanHandoffBoundary = selectedBoundary;
+			}
+		} else if (handoffState.verdictIssued) {
+			if (callee === "ralplan") {
+				throw new StateCommandError(
+					2,
+					"autoresearch handoff to ralplan requires a selected Ralplan execution boundary; answer the verdict handoff choice first",
+				);
+			}
+			throw new StateCommandError(
+				2,
+				`post-verdict autoresearch handoff to ${callee} requires a recorded post-verdict handoff choice`,
+			);
+		} else if (callee === "ralplan" && cliExecutionBoundary) {
+			ralplanHandoffBoundary = cliExecutionBoundary;
+		}
+	}
 	const exactRecovery = existingCaller.active === false && existingCaller.handoff_to === callee;
 	if (caller === "deep-interview" && callee === "ultragoal") {
 		if ((!exactRecovery && existingCaller.active !== true) || existingCaller.current_phase !== "handoff")
@@ -5232,6 +5355,13 @@ async function handleHandoffUnlocked(
 	}
 	if (caller === "ralplan" && (await hasDurableRalplanPlanningStuck(cwd, sessionId, existingCaller)))
 		throw new StateCommandError(2, "planning-stuck Ralplan is terminal and cannot hand off");
+	if (caller === "ralplan" && existingCaller.execution_boundary !== undefined) {
+		const executionBoundary = parseRalplanExecutionBoundary(existingCaller.execution_boundary);
+		if (!executionBoundary) throw new StateCommandError(2, "Ralplan execution boundary is invalid");
+		if (executionBoundary === "plan-only") {
+			throw new StateCommandError(2, "Ralplan plan-only execution boundary forbids all workflow handoffs");
+		}
+	}
 	let ralplanExecutionFinal: VerifiedRalplanFinalEvidence | undefined;
 	let requiresOrdinaryApproval = false;
 	if (caller === "ralplan" && callee === "ultragoal") {
@@ -5789,6 +5919,20 @@ async function handleHandoffUnlocked(
 		receipt: calleeReceipt,
 	};
 	const ralplanGeneration = workflowCallee === "ralplan" ? randomUUID() : undefined;
+	if (workflowCallee === "ralplan" && ralplanHandoffBoundary) {
+		if (!retiredRalplan && existingCallee.execution_boundary !== undefined) {
+			const existingBoundary = parseRalplanExecutionBoundary(existingCallee.execution_boundary);
+			if (!existingBoundary) throw new StateCommandError(2, "existing Ralplan execution boundary is invalid");
+			if (existingBoundary !== ralplanHandoffBoundary) {
+				throw new StateCommandError(
+					2,
+					`Ralplan execution boundary "${existingBoundary}" conflicts with the selected "${ralplanHandoffBoundary}" boundary`,
+				);
+			}
+		}
+		mergedCalleeState.execution_boundary = ralplanHandoffBoundary;
+		mergedCalleeState[RALPLAN_HANDOFF_BOUNDARY_FIELD] = ralplanHandoffBoundary;
+	}
 	if (ralplanGeneration) {
 		mergedCalleeState.ralplan_generation = ralplanGeneration;
 		delete mergedCalleeState.ralplan_clear_from_sha256;
@@ -6023,12 +6167,18 @@ async function handleHandoff(args: readonly string[], cwd: string): Promise<Stat
 	// `{ cwd }` so the sentinel resolves against the handoff cwd rather than
 	// `process.cwd()`.
 	const handoffLock = path.join(sessionStateDir(cwd, selectors.gjcSessionId), "handoff");
+	const runHandoff = () =>
+		withWorkflowStateLock(callerPath, () => handleHandoffUnlocked(args, cwd, resolved, { callerLockHeld: true }), {
+			cwd,
+		});
 	return withWorkflowStateLock(
 		handoffLock,
 		() =>
-			withWorkflowStateLock(callerPath, () => handleHandoffUnlocked(args, cwd, resolved, { callerLockHeld: true }), {
-				cwd,
-			}),
+			resolved.caller === "autoresearch"
+				? withWorkflowStateLock(getAutoresearchPaths(cwd, selectors.gjcSessionId).missionPath, runHandoff, {
+						cwd,
+					})
+				: runHandoff(),
 		{ cwd },
 	);
 }
@@ -6293,6 +6443,9 @@ async function handleApproveExecutionRecordLocked(
 	const approvalRecord = await readDeepInterviewExecutionApprovalRecord(approvalRecordPath);
 	if (!approvalRecord)
 		throw new StateCommandError(2, "approve-execution requires a user-origin execution approval record");
+	const approvalProvenance = approvalRecord.answer_provenance;
+	if (!isExecutionApprovalAnswerProvenance(approvalProvenance))
+		throw new StateCommandError(2, "approve-execution requires authenticated human-origin approval provenance");
 	await assertExecutionApprovalSpecIdentity(approvalRecord);
 	await assertExecutionApprovalTranscriptBoundary(
 		cwd,
@@ -6327,6 +6480,7 @@ async function handleApproveExecutionRecordLocked(
 			!(await isSamePathIdentity(existingReceipt.transcript_path, approvalRecord.transcript_path)) ||
 			existingReceipt.transcript_sha256 !== approvalRecord.transcript_sha256 ||
 			JSON.stringify(existingReceipt.transcript_boundary) !== JSON.stringify(approvalRecord.transcript_boundary) ||
+			existingReceipt.answer_provenance !== approvalProvenance ||
 			existingReceipt.target !== approvalRecord.target ||
 			existingReceipt.approval_stage !== (approvalRecord.approval_stage ?? "deep-interview") ||
 			!(await samePathIdentityOrBothAbsent(existingReceipt.ralplan_state_path, approvalRecord.ralplan_state_path)) ||
@@ -6455,6 +6609,7 @@ async function handleApproveExecutionRecordLocked(
 		transcript_path: approvalRecord.transcript_path,
 		transcript_sha256: approvalRecord.transcript_sha256,
 		transcript_boundary: approvalRecord.transcript_boundary,
+		answer_provenance: approvalProvenance,
 		target: approvalRecord.target,
 		approval_stage: approvalRecord.approval_stage ?? "deep-interview",
 		...(approvalRecord.approval_stage === "ralplan"

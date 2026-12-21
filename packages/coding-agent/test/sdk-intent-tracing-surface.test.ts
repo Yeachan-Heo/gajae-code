@@ -13,7 +13,7 @@ import { Snowflake } from "@gajae-code/utils";
 setDefaultTimeout(30_000);
 
 /**
- * `_i` is a model-facing reasoning aid whose string becomes
+ * `intent` is a model-facing reasoning aid whose string becomes
  * `tool_execution_start.intent` for every consumer. Gating it on `hasUI` made
  * headless top-level surfaces (ACP, print, SDK embedders) silently run a
  * different prompt and a different tool schema than the TUI, so these assert on

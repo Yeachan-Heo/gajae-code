@@ -355,6 +355,13 @@ describe("Anthropic cache placement eval (deterministic sequential three-request
 		).toThrow();
 		expect(() =>
 			validateSource(
+				{ ...artifact, source: { ...artifact.source, providerSourceSha256: "0".repeat(64) } },
+				identity,
+				fixtureSha256,
+			),
+		).toThrow("Provider source SHA-256 does not match committed evidence");
+		expect(() =>
+			validateSource(
 				{ ...artifact, source: { ...artifact.source, inputFixtureSha256: "0".repeat(64) } },
 				identity,
 				fixtureSha256,

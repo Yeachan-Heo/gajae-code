@@ -43,6 +43,10 @@ import {
 	getBrokerIdentityKey,
 } from "../src/sdk/broker/identity";
 import {
+	BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG,
+	brokerLaunchEnvProvenanceFrame,
+} from "../src/sdk/broker/launch-environment-provenance";
+import {
 	deriveLifecycleDeadlines,
 	readSessionLifecycleLaunchRequest,
 	type SessionLifecycleLaunchRequest,
@@ -2376,12 +2380,30 @@ describe("SDK broker identity and discovery", () => {
 	});
 	it("leaves exactly one live detached broker after concurrent process startup", async () => {
 		const dir = await temp();
+		const provenanceFrame = brokerLaunchEnvProvenanceFrame({ kind: "trusted" });
 		const children = [0, 1].map(() =>
-			Bun.spawn([process.execPath, "run", brokerEntrypoint, "sdk", "broker-internal", "--agent-dir", dir], {
-				stdout: "ignore",
-				stderr: "ignore",
-			}),
+			Bun.spawn(
+				[
+					process.execPath,
+					"run",
+					brokerEntrypoint,
+					"sdk",
+					"broker-internal",
+					"--agent-dir",
+					dir,
+					BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG,
+				],
+				{
+					stdin: "pipe",
+					stdout: "ignore",
+					stderr: "ignore",
+				},
+			),
 		);
+		for (const child of children) {
+			child.stdin.write(provenanceFrame);
+			child.stdin.end();
+		}
 		try {
 			const discovery = await waitForDiscovery(dir, children);
 			// The losing broker exits once it observes the winner's discovery record.
@@ -2391,6 +2413,7 @@ describe("SDK broker identity and discovery", () => {
 				await sleep(25);
 			const exited = children.filter(child => child.exitCode !== null);
 			expect(exited).toHaveLength(1);
+			expect(exited[0]?.exitCode).toBe(0);
 			const owner = children.find(child => child.exitCode === null);
 			expect(owner).toBeDefined();
 			expect(discovery.pid).toBe(owner!.pid!);
