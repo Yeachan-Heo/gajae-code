@@ -237,7 +237,12 @@ import {
 } from "../system-prompt";
 import { AgentOutputManager } from "../task/output-manager";
 import { SessionTaskPool } from "../task/task-pool";
-import { parseThinkingLevel, resolveThinkingLevelForModel, toReasoningEffort } from "../thinking";
+import {
+	parseThinkingLevel,
+	resolveThinkingLevelForModel,
+	splitSelectorThinkingSuffix,
+	toReasoningEffort,
+} from "../thinking";
 import {
 	isMCPBridgeTool,
 	isMCPToolName,
@@ -1693,6 +1698,19 @@ function validateAutomationTools(options: CreateAgentSessionOptions): Automation
 	return automationTools;
 }
 
+/** Match a resolved model against a persisted chain selector under the resolver's selector semantics. */
+function modelMatchesSavedSelector(model: Model<Api>, selector: string): boolean {
+	const suffix = splitSelectorThinkingSuffix(selector);
+	const baseSelector = suffix.thinkingLevel ? suffix.selector : selector;
+	if (/[*?[]/.test(baseSelector)) {
+		const glob = new Bun.Glob(baseSelector.toLowerCase());
+		return glob.match(formatModelString(model).toLowerCase()) || glob.match(model.id.toLowerCase());
+	}
+	const parsed = parseModelString(selector);
+	if (!parsed) return false;
+	return parsed.provider.toLowerCase() === model.provider.toLowerCase() && parsed.id === model.id;
+}
+
 /** User/global `mcp.enableProjectConfig` only. A project file cannot set it.
  *  Unset keeps non-stdio project MCP and does not approve a project stdio spawn.
  */
@@ -2520,6 +2538,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// first attempt may have cached a previous endpoint's rows, which cleanup and discovery skip.
 		// Cleared only by an exact rebind with current-endpoint evidence.
 		let selectionInterrupted = false;
+		// Selector that produced the restored saved-chain model, so a commit-interrupted restore can
+		// validate the model under that entry's semantics (concrete id, fallback entry, or glob).
+		let restoredSavedSelector: string | undefined;
 		const restoreSavedModelProviders = async (selectors: readonly string[], discover: boolean): Promise<boolean> => {
 			const providers = new Set(selectors.map(entry => parseModelString(entry)?.provider));
 			for (const provider of providers) {
@@ -2702,6 +2723,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					];
 				}
 				model = restoredDefaultResolution.model;
+				restoredSavedSelector = model ? defaultModelEntries[restoredDefaultResolution.activeIndex] : undefined;
 				// Track if the model was successfully resolved before preference filtering
 				const savedModelWasResolved = !!model;
 				savedDefaultCredentialUnavailable =
@@ -2716,6 +2738,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// another provider would strand it without any error.
 				if (model && preferredCredentialProvider && model.provider !== preferredCredentialProvider) {
 					model = undefined;
+					restoredSavedSelector = undefined;
 				}
 				savedDefaultWasUnresolved = !model;
 				if (!model && resumeModelBehavior !== "useCurrentDefault") {
@@ -2735,6 +2758,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							(!preferredCredentialProvider || recovery.model.provider === preferredCredentialProvider)
 						) {
 							model = recovery.model;
+							restoredSavedSelector = undefined;
 							recoveredSessionDefault = recovery;
 							startupActiveModelProfile = undefined;
 							modelFallbackMessage =
@@ -2779,6 +2803,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// defaultRoleSpec.model already comes from modelRegistry.getAvailable(),
 				// so re-validating auth here just repeats the expensive lookup path.
 				model = settingsDefaultModel;
+				restoredSavedSelector = undefined;
 			});
 		}
 
@@ -4941,6 +4966,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				(!preferredCredentialProvider || restoredAfterExtensions.model.provider === preferredCredentialProvider)
 			) {
 				model = restoredAfterExtensions.model;
+				restoredSavedSelector = defaultModelEntries[restoredAfterExtensions.activeIndex];
 				retainedRecoveryBindingsAfterLateRestore = savedDefaultWasUnresolved;
 				if (options.thinkingLevel !== undefined) {
 					thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
@@ -4982,6 +5008,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						(!preferredCredentialProvider || recovery.model.provider === preferredCredentialProvider)
 					) {
 						model = recovery.model;
+						restoredSavedSelector = undefined;
 						if (options.thinkingLevel !== undefined) {
 							thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
 						} else if (restoredThinkingLevel !== undefined && restoredThinkingLevel !== ThinkingLevel.Inherit) {
@@ -5011,6 +5038,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// normal unavailable-model path below.
 				if (!lateRecoveryAccepted && hadProvisionalRecovery) {
 					model = undefined;
+					restoredSavedSelector = undefined;
 					recoveredSessionDefault = undefined;
 					startupActiveModelProfile = undefined;
 					modelFallbackMessage = `Could not restore model ${defaultModelEntries.join(" -> ")}`;
@@ -5857,14 +5885,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// selects a different id on the committed endpoint: the saved selector is authoritative, so
 		// rebind it or fail closed instead of starting on a model the transcript never named.
 		if (model && selectionInterrupted) {
-			const savedHead = defaultModelEntries.length > 0 ? parseModelString(defaultModelEntries[0]) : undefined;
-			if (
-				savedHead &&
-				(model.provider.toLowerCase() !== savedHead.provider.toLowerCase() || model.id !== savedHead.id)
-			)
+			const selectedSavedSelector = restoredSavedSelector ?? defaultModelEntries[0];
+			if (selectedSavedSelector && !modelMatchesSavedSelector(model, selectedSavedSelector)) {
+				const saved = parseModelString(selectedSavedSelector);
 				throw new Error(
-					`Model ${savedHead.provider}/${savedHead.id} is no longer available after its provider configuration changed.`,
+					`Model ${saved ? `${saved.provider}/${saved.id}` : selectedSavedSelector} is no longer available after its provider configuration changed.`,
 				);
+			}
 		}
 
 		while (model && savedModelCommitChanged()) {
