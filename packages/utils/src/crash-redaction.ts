@@ -1675,6 +1675,41 @@ function collectMultilineAuthorizationRanges(text: string, out: RedactionRange[]
 	}
 }
 
+/** Mask multiline quoted credential values line-by-line so continuation content is not left readable. */
+function collectMultilineQuotedCredentialRanges(
+	text: string,
+	rules: CredentialRedactionRules,
+	out: RedactionRange[],
+): void {
+	for (const prefix of [rules.assignmentPrefix, rules.camelAssignmentPrefix]) {
+		const pattern = new RegExp(`${prefix}(["\x27\x60])`, prefix === rules.assignmentPrefix ? "gi" : "g");
+		for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
+			const valueStart = pattern.lastIndex;
+			const quote = match[2];
+			let valueEnd = valueStart;
+			for (; valueEnd < text.length; valueEnd++) {
+				if (text[valueEnd] === "\\") {
+					valueEnd++;
+					continue;
+				}
+				if (text[valueEnd] === quote) break;
+			}
+			const value = text.slice(valueStart, valueEnd);
+			if (value.includes("\n")) {
+				let segmentStart = valueStart;
+				for (const segment of value.split("\n")) {
+					const segmentEnd = segmentStart + segment.length;
+					if (segmentEnd > segmentStart) {
+						out.push({ start: segmentStart, end: segmentEnd, label: "«redacted»" });
+					}
+					segmentStart = segmentEnd + 1;
+				}
+			}
+			pattern.lastIndex = Math.min(valueEnd + 1, text.length);
+		}
+	}
+}
+
 /**
  * Every mask of one original text, in one classification pass: the structural ranges above plus
  * the line-bounded rules, which return their own ranges instead of editing text. Callers pass
@@ -1688,6 +1723,14 @@ export function collectCrashRedactionRanges(
 	structure: CrashMaskStructure = "structured",
 ): RedactionRanges {
 	const folded: RedactionRange[] = [];
+	if (
+		CURRENT_CREDENTIAL_REDACTION_RULES !== V1_CREDENTIAL_REDACTION_RULES &&
+		original.includes(":") &&
+		original.includes("\n") &&
+		CREDENTIAL_KEY_WORD_PATTERN.test(original)
+	) {
+		collectMultilineQuotedCredentialRanges(original, CURRENT_CREDENTIAL_REDACTION_RULES, folded);
+	}
 	collectFoldedHeaderRanges(original, CURRENT_CREDENTIAL_REDACTION_RULES, folded);
 	collectMultilineAuthorizationRanges(original, folded);
 	return [
