@@ -32666,6 +32666,17 @@ export class AgentSession {
 		return true;
 	}
 
+	/** Builds the live provider context only when the candidate is the active session model. */
+	#compactionProviderContextForCandidate(
+		candidate: Model,
+	): NonNullable<SummaryOptions["buildProviderContext"]> | undefined {
+		const live = this.agent.state.model;
+		// Credential fallbacks may receive the summary transcript, not live turn context.
+		if (!live || !modelsAreEqual(candidate, live)) return undefined;
+		return (summarized, retained, sig, compactModel, messageEntryIds) =>
+			this.#buildCompactionProviderContext(summarized, retained, sig, compactModel, messageEntryIds);
+	}
+
 	#summaryConvertToLlm(messages: AgentMessage[]): Message[] {
 		const converted = convertToLlm(messages);
 		const obfuscator = this.#obfuscator;
@@ -32810,14 +32821,13 @@ export class AgentSession {
 
 			attemptedCredentials.push(apiKey);
 			try {
+				const liveProviderContext =
+					options?.buildProviderContext ?? this.#compactionProviderContextForCandidate(candidate);
 				return await compact(preparation, candidate, apiKey, customInstructions, signal, {
 					...options,
 					...this.#maintenanceProviderTransport(),
 					...this.#nativeCompactionRequestOptions(candidate),
-					buildProviderContext:
-						options?.buildProviderContext ??
-						((summarized, retained, sig, compactModel, messageEntryIds) =>
-							this.#buildCompactionProviderContext(summarized, retained, sig, compactModel, messageEntryIds)),
+					...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
 					isUserAuthored: options?.isUserAuthored ?? isUserAuthoredQueuedMessage,
 					metadata: this.agent.metadataForProvider(candidate.provider),
 					convertToLlm: messages => this.#summaryConvertToLlm(messages),
@@ -33396,16 +33406,10 @@ export class AgentSession {
 						try {
 							if (autoCompactionSignal.aborted) return await emitAborted();
 
+							const liveProviderContext = this.#compactionProviderContextForCandidate(candidate);
 							compactResult = await compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
 								...this.#maintenanceProviderTransport(),
-								buildProviderContext: (summarized, retained, sig, compactModel, messageEntryIds) =>
-									this.#buildCompactionProviderContext(
-										summarized,
-										retained,
-										sig,
-										compactModel,
-										messageEntryIds,
-									),
+								...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
 								isUserAuthored: isUserAuthoredQueuedMessage,
 								promptOverride: compactionPrep.hookPrompt,
 								extraContext: compactionPrep.hookContext,

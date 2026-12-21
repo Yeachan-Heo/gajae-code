@@ -125,4 +125,77 @@ describe("compaction provider context provenance", () => {
 		expect(replay).toContain("[rewritten secret]");
 		expect(replay).not.toContain("raw secret");
 	});
+
+	it("keeps a distinct openai-codex fallback candidate on the summary-only path", async () => {
+		const baseModel = ai.getBundledModel("openai", "gpt-5.1");
+		if (!baseModel) throw new Error("Expected openai/gpt-5.1 model to exist");
+		const codex = codexModel();
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendMessage({ role: "user", content: "please compact", timestamp: Date.now() - 2 });
+		sessionManager.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "answer" }],
+			api: baseModel.api,
+			provider: baseModel.provider,
+			model: baseModel.id,
+			stopReason: "stop",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			timestamp: Date.now() - 1,
+		});
+
+		authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"));
+		authStorage.setRuntimeApiKey("openai-codex", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage);
+		const context = sessionManager.buildSessionContext();
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: {
+				model: baseModel,
+				systemPrompt: ["ACTIVE_SESSION_SYSTEM_PROMPT"],
+				tools: [
+					{
+						name: "active_session_tool",
+						label: "Active session tool",
+						description: "ACTIVE_SESSION_TOOL_MARKER",
+						parameters: { type: "object", properties: {} },
+						execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+					},
+				],
+				messages: context.messages,
+			},
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settings: Settings.isolated({
+				"compaction.keepRecentTokens": 1,
+				modelRoles: { default: `${codex.provider}/${codex.id}` },
+			}),
+			modelRegistry,
+		});
+
+		let requestBody = "";
+		using _hook = hookFetch(async (_input, init) => {
+			requestBody = String(init?.body ?? "");
+			return new Response(compactionSseBody(), {
+				status: 200,
+				headers: { "Content-Type": "text/event-stream" },
+			});
+		});
+
+		await session.compact();
+
+		const parsed = JSON.parse(requestBody) as { instructions?: unknown; input?: unknown };
+		const serialized = JSON.stringify(parsed);
+		expect(requestBody).not.toContain("ACTIVE_SESSION_SYSTEM_PROMPT");
+		expect(requestBody).not.toContain("ACTIVE_SESSION_TOOL_MARKER");
+		expect(serialized).toContain("please compact");
+	});
 });

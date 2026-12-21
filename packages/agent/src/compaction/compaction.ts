@@ -2299,20 +2299,49 @@ export async function compact(
 						} satisfies CompactionProviderContext);
 				// Retained users come from the transformed context, never the raw messages, so a
 				// context handler that rewrote or redacted a kept turn is what replay persists.
-				const transformedRetainedUsers = builtProviderContext.retainedUserMessages;
+				// A builder that omits the optional retention field falls back to transformed
+				// user turns, excluding unchanged non-user-authored context items such as hooks.
+				let transformedRetainedUsers = builtProviderContext.retainedUserMessages;
+				if (!transformedRetainedUsers) {
+					const nonAuthoredKeys = new Map<string, number>();
+					const contentKey = (message: Message): string =>
+						JSON.stringify({ role: message.role, content: message.content });
+					const isUserAuthored =
+						summaryOptions.isUserAuthored ?? ((message: AgentMessage): boolean => message.role === "user");
+					for (const message of liveMessages) {
+						if (isUserAuthored(message)) continue;
+						for (const converted of convertMessages([message])) {
+							const key = contentKey(converted);
+							nonAuthoredKeys.set(key, (nonAuthoredKeys.get(key) ?? 0) + 1);
+						}
+					}
+					transformedRetainedUsers = builtProviderContext.context.messages.filter(message => {
+						if (message.role !== "user") return false;
+						const key = contentKey(message);
+						const remaining = nonAuthoredKeys.get(key) ?? 0;
+						if (remaining > 0) {
+							nonAuthoredKeys.set(key, remaining - 1);
+							return false;
+						}
+						return true;
+					});
+				}
 				// Never infer per-turn provenance from list length: a context handler can
 				// reorder same-count messages. Only the provider context's explicit ids count.
-				const transformedRetainedEntryIds = builtProviderContext.retainedUserEntryIds;
+				const transformedRetainedEntryIds = builtProviderContext.retainedUserMessages
+					? builtProviderContext.retainedUserEntryIds
+					: undefined;
+				const {
+					retainedUserMessages: _rawRetainedUserMessages,
+					retainedUserTurnIds: _rawRetainedUserTurnIds,
+					...liveRequestOptions
+				} = requestOptions;
 				if (builtProviderContext.context.messages.length > 0 || (previousReplacementHistory?.length ?? 0) > 0) {
 					remote = await requestOpenAiRemoteCompaction(model, apiKey, [], remoteInstructions, signal, {
-						...requestOptions,
+						...liveRequestOptions,
 						providerContext: builtProviderContext.context,
-						...(transformedRetainedUsers
-							? {
-									retainedUserMessages: transformedRetainedUsers,
-									retainedUserTurnIds: transformedRetainedEntryIds,
-								}
-							: {}),
+						retainedUserMessages: transformedRetainedUsers,
+						...(transformedRetainedEntryIds ? { retainedUserTurnIds: transformedRetainedEntryIds } : {}),
 					});
 				}
 			} else {

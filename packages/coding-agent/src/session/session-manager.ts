@@ -3806,7 +3806,7 @@ function projectSessionContext(
 	};
 
 	if (compaction) {
-		const providerPayload: ProviderPayload | undefined = (() => {
+		let providerPayload: ProviderPayload | undefined = (() => {
 			const anthropic = getAnthropicNativeCompactionProviderPayload(compaction.preserveData);
 			if (anthropic) return anthropic;
 			const candidate = compaction.preserveData?.openaiRemoteCompaction;
@@ -3859,6 +3859,36 @@ function projectSessionContext(
 			}
 			return normalized.length > 0 ? JSON.stringify(normalized) : undefined;
 		};
+		const toolResultImageKey = (content: unknown): string | undefined => {
+			if (!Array.isArray(content)) return undefined;
+			const images: string[] = [];
+			for (const block of content) {
+				if (!block || typeof block !== "object") continue;
+				const record = block as Record<string, unknown>;
+				if (record.type === "image" && typeof record.mimeType === "string" && typeof record.data === "string") {
+					images.push(`data:${record.mimeType};base64,${record.data}`);
+				} else if (record.type === "input_image" && typeof record.image_url === "string") {
+					images.push(record.image_url);
+				}
+			}
+			return images.length > 0 ? JSON.stringify(images) : undefined;
+		};
+		const legacyToolResultImageKey = (content: unknown): string | undefined => {
+			if (!Array.isArray(content) || content.length < 2) return undefined;
+			const first = content[0];
+			if (!first || typeof first !== "object") return undefined;
+			const head = first as Record<string, unknown>;
+			if (head.type !== "input_text" || head.text !== "Attached image(s) from tool result:") return undefined;
+			const images: string[] = [];
+			for (let index = 1; index < content.length; index++) {
+				const block = content[index];
+				if (!block || typeof block !== "object") return undefined;
+				const record = block as Record<string, unknown>;
+				if (record.type !== "input_image" || typeof record.image_url !== "string") return undefined;
+				images.push(record.image_url);
+			}
+			return JSON.stringify(images);
+		};
 		const codexRetained = (() => {
 			if (providerPayload?.provider !== "openai-codex" || !remoteReplacementHistory) return undefined;
 			const candidate = compaction.preserveData?.openaiRemoteCompaction;
@@ -3869,6 +3899,7 @@ function projectSessionContext(
 			const rawEntryIds = Array.isArray(raw) && raw.length === remoteReplacementHistory.length ? raw : undefined;
 			const entryIds = new Set<string>();
 			const unmatchedContentCounts = new Map<string, number>();
+			const legacyToolImageIndicesByKey = new Map<string, number[]>();
 			for (let index = 0; index < remoteReplacementHistory.length; index++) {
 				const item = remoteReplacementHistory[index];
 				if (!item || typeof item !== "object") continue;
@@ -3881,10 +3912,17 @@ function projectSessionContext(
 				}
 				// Legacy ID-less items have no turn identity; only an exact content correspondence
 				// establishes that a kept entry is already present in replacement history.
+				const imageKey = legacyToolResultImageKey(record.content);
+				if (imageKey) {
+					const indices = legacyToolImageIndicesByKey.get(imageKey);
+					if (indices) indices.push(index);
+					else legacyToolImageIndicesByKey.set(imageKey, [index]);
+					continue;
+				}
 				const signature = userContentSignature(record.content);
 				if (signature) unmatchedContentCounts.set(signature, (unmatchedContentCounts.get(signature) ?? 0) + 1);
 			}
-			return { entryIds, unmatchedContentCounts };
+			return { entryIds, unmatchedContentCounts, legacyToolImageIndicesByKey };
 		})();
 		const suppressedKeptEntryIds = new Set<string>();
 		if (codexRetained) {
@@ -3914,6 +3952,37 @@ function projectSessionContext(
 					codexRetained.unmatchedContentCounts.set(signature, remaining - 1);
 					suppressedKeptEntryIds.add(entry.id);
 				}
+			}
+		}
+
+		// A legacy Codex record can hold a synthetic user image item produced by a kept
+		// tool-result entry; drop that old copy from provider history so replaying the kept
+		// tool result does not serialize the same image twice.
+		if (codexRetained && codexRetained.legacyToolImageIndicesByKey.size > 0) {
+			const legacyImageIndicesToDrop = new Set<number>();
+			let firstKeptIndex = -1;
+			for (let i = 0; i < compactionIdx; i++) {
+				if (path[i]?.id === compaction.firstKeptEntryId) {
+					firstKeptIndex = i;
+					break;
+				}
+			}
+			if (firstKeptIndex >= 0) {
+				for (let i = compactionIdx - 1; i >= firstKeptIndex; i--) {
+					const entry = path[i];
+					if (entry?.type !== "message" || entry.message.role !== "toolResult") continue;
+					const key = toolResultImageKey(entry.message.content);
+					if (!key) continue;
+					const indices = codexRetained.legacyToolImageIndicesByKey.get(key);
+					const matched = indices?.pop();
+					if (matched !== undefined) legacyImageIndicesToDrop.add(matched);
+				}
+			}
+			if (legacyImageIndicesToDrop.size > 0 && providerPayload?.type === "openaiResponsesHistory") {
+				providerPayload = {
+					...providerPayload,
+					items: providerPayload.items.filter((_, index) => !legacyImageIndicesToDrop.has(index)),
+				};
 			}
 		}
 

@@ -687,8 +687,8 @@ function normalizeCodexPayloadItem(item: Record<string, unknown>): Record<string
 	return item.type === undefined && typeof item.role === "string" ? { type: "message", ...item } : item;
 }
 
-function sameCodexPayloadItem(left: Record<string, unknown>, right: Record<string, unknown>): boolean {
-	return JSON.stringify(normalizeCodexPayloadItem(left)) === JSON.stringify(normalizeCodexPayloadItem(right));
+function codexPayloadItemKey(item: Record<string, unknown>): string {
+	return JSON.stringify(normalizeCodexPayloadItem(item));
 }
 
 /**
@@ -709,47 +709,74 @@ function resolveFinalCodexRetainedCandidates(
 	// can share identical content across the previous replacement history and new turns; matching
 	// greedily with new candidates first swaps their entry ids, so maximize matched turns first
 	// (breaking ties toward new turns) and keep their relative order.
+	const preKeys = preInput.map(item => (item ? codexPayloadItemKey(item) : ""));
+	const candidateKeys = candidates.map(candidate => codexPayloadItemKey(candidate.item));
 	const tieWeight = candidates.length + 1;
-	const best: number[][] = Array.from({ length: preInput.length + 1 }, () =>
-		new Array<number>(candidates.length + 1).fill(0),
-	);
-	for (let preIndex = preInput.length - 1; preIndex >= 0; preIndex--) {
-		const item = preInput[preIndex];
-		for (let candidateIndex = candidates.length - 1; candidateIndex >= 0; candidateIndex--) {
-			let score = Math.max(best[preIndex + 1]![candidateIndex]!, best[preIndex]![candidateIndex + 1]!);
+	const alignmentWork = preInput.length * candidates.length;
+	if (alignmentWork <= 250_000) {
+		const best: number[][] = Array.from({ length: preInput.length + 1 }, () =>
+			new Array<number>(candidates.length + 1).fill(0),
+		);
+		for (let preIndex = preInput.length - 1; preIndex >= 0; preIndex--) {
+			const item = preInput[preIndex];
+			for (let candidateIndex = candidates.length - 1; candidateIndex >= 0; candidateIndex--) {
+				let score = Math.max(best[preIndex + 1]![candidateIndex]!, best[preIndex]![candidateIndex + 1]!);
+				if (item && item.type !== "compaction_trigger" && candidateKeys[candidateIndex] === preKeys[preIndex]) {
+					const gain = tieWeight + (candidates[candidateIndex]!.fromPrevious ? 0 : 1);
+					score = Math.max(score, gain + best[preIndex + 1]![candidateIndex + 1]!);
+				}
+				best[preIndex]![candidateIndex] = score;
+			}
+		}
+		let inputCursor = 0;
+		let candidateCursor = 0;
+		while (inputCursor < preInput.length && candidateCursor < candidates.length) {
+			const item = preInput[inputCursor];
+			const candidate = candidates[candidateCursor]!;
 			if (
 				item &&
 				item.type !== "compaction_trigger" &&
-				sameCodexPayloadItem(candidates[candidateIndex]!.item, item)
+				candidateKeys[candidateCursor] === preKeys[inputCursor] &&
+				tieWeight + (candidate.fromPrevious ? 0 : 1) + best[inputCursor + 1]![candidateCursor + 1]! ===
+					best[inputCursor]![candidateCursor]!
 			) {
-				const gain = tieWeight + (candidates[candidateIndex]!.fromPrevious ? 0 : 1);
-				score = Math.max(score, gain + best[preIndex + 1]![candidateIndex + 1]!);
+				usedCandidates.add(candidateCursor);
+				preProvenance[inputCursor] = candidate;
+				inputCursor++;
+				candidateCursor++;
+				continue;
 			}
-			best[preIndex]![candidateIndex] = score;
+			if (best[inputCursor]![candidateCursor]! === best[inputCursor + 1]![candidateCursor]!) {
+				inputCursor++;
+			} else {
+				candidateCursor++;
+			}
 		}
-	}
-	let inputCursor = 0;
-	let candidateCursor = 0;
-	while (inputCursor < preInput.length && candidateCursor < candidates.length) {
-		const item = preInput[inputCursor];
-		const candidate = candidates[candidateCursor]!;
-		if (
-			item &&
-			item.type !== "compaction_trigger" &&
-			sameCodexPayloadItem(candidate.item, item) &&
-			tieWeight + (candidate.fromPrevious ? 0 : 1) + best[inputCursor + 1]![candidateCursor + 1]! ===
-				best[inputCursor]![candidateCursor]!
-		) {
-			usedCandidates.add(candidateCursor);
-			preProvenance[inputCursor] = candidate;
-			inputCursor++;
-			candidateCursor++;
-			continue;
+	} else {
+		// Bounded fallback for large histories: match each candidate to the next equal pre-hook
+		// item in order, preserving repeated-turn identity without a quadratic matrix.
+		const positionsByKey = new Map<string, number[]>();
+		for (let preIndex = 0; preIndex < preInput.length; preIndex++) {
+			const item = preInput[preIndex];
+			if (!item || item.type === "compaction_trigger") continue;
+			const positions = positionsByKey.get(preKeys[preIndex]!);
+			if (positions) positions.push(preIndex);
+			else positionsByKey.set(preKeys[preIndex]!, [preIndex]);
 		}
-		if (best[inputCursor]![candidateCursor]! === best[inputCursor + 1]![candidateCursor]!) {
-			inputCursor++;
-		} else {
-			candidateCursor++;
+		const nextPositionByKey = new Map<string, number>();
+		let cursor = 0;
+		for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
+			const key = candidateKeys[candidateIndex]!;
+			const positions = positionsByKey.get(key);
+			if (!positions) continue;
+			let pointer = nextPositionByKey.get(key) ?? 0;
+			while (pointer < positions.length && positions[pointer]! < cursor) pointer++;
+			const preIndex = positions[pointer];
+			if (preIndex === undefined) continue;
+			nextPositionByKey.set(key, pointer + 1);
+			usedCandidates.add(candidateIndex);
+			preProvenance[preIndex] = candidates[candidateIndex]!;
+			cursor = preIndex + 1;
 		}
 	}
 	for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
@@ -758,37 +785,59 @@ function resolveFinalCodexRetainedCandidates(
 	const finalToPre = new Array<number | undefined>(finalInput.length);
 	const usedPre = new Set<number>();
 	const exactAnchors: Array<{ finalIndex: number; preIndex: number }> = [];
+	const prePositionsByKey = new Map<string, number[]>();
+	for (let preIndex = 0; preIndex < preInput.length; preIndex++) {
+		const item = preInput[preIndex];
+		if (!item || item.type === "compaction_trigger") continue;
+		const positions = prePositionsByKey.get(preKeys[preIndex]!);
+		if (positions) positions.push(preIndex);
+		else prePositionsByKey.set(preKeys[preIndex]!, [preIndex]);
+	}
+	const nextPrePositionByKey = new Map<string, number>();
 	for (let finalIndex = 0; finalIndex < finalInput.length; finalIndex++) {
 		const item = finalInput[finalIndex];
 		if (!item || item.type === "compaction_trigger") continue;
-		const preIndex = preInput.findIndex(
-			(candidate, candidateIndex) => !usedPre.has(candidateIndex) && sameCodexPayloadItem(candidate, item),
-		);
-		if (preIndex >= 0) {
-			usedPre.add(preIndex);
-			finalToPre[finalIndex] = preIndex;
-			exactAnchors.push({ finalIndex, preIndex });
-		}
+		const key = codexPayloadItemKey(item);
+		const positions = prePositionsByKey.get(key);
+		if (!positions) continue;
+		const pointer = nextPrePositionByKey.get(key) ?? 0;
+		const preIndex = positions[pointer];
+		if (preIndex === undefined) continue;
+		nextPrePositionByKey.set(key, pointer + 1);
+		usedPre.add(preIndex);
+		finalToPre[finalIndex] = preIndex;
+		exactAnchors.push({ finalIndex, preIndex });
 	}
 	const anchorsMonotonic = exactAnchors.every(
 		(anchor, index) => index === 0 || anchor.preIndex > exactAnchors[index - 1]!.preIndex,
 	);
-	if (anchorsMonotonic && exactAnchors.length > 0) {
-		const unmatchedPre: number[] = [];
-		for (let preIndex = 0; preIndex < preInput.length; preIndex++) {
-			if (!usedPre.has(preIndex) && preInput[preIndex]?.type !== "compaction_trigger") unmatchedPre.push(preIndex);
-		}
-		const unmatchedFinal: number[] = [];
-		for (let finalIndex = 0; finalIndex < finalInput.length; finalIndex++) {
-			if (finalToPre[finalIndex] === undefined && finalInput[finalIndex]?.type !== "compaction_trigger") {
-				unmatchedFinal.push(finalIndex);
+	if (anchorsMonotonic) {
+		// Only a single rewritten item between exact anchors is an unambiguous 1:1 mapping.
+		// Larger unmatched gaps may be reordered rewrites, so leave them unmapped and fail closed.
+		const pairUnambiguousGap = (preStart: number, preEnd: number, finalStart: number, finalEnd: number) => {
+			const unmatchedPre: number[] = [];
+			for (let preIndex = preStart; preIndex < preEnd; preIndex++) {
+				if (preInput[preIndex]?.type !== "compaction_trigger" && !usedPre.has(preIndex))
+					unmatchedPre.push(preIndex);
 			}
-		}
-		if (unmatchedPre.length === unmatchedFinal.length) {
-			for (let index = 0; index < unmatchedFinal.length; index++) {
-				finalToPre[unmatchedFinal[index]!] = unmatchedPre[index];
+			const unmatchedFinal: number[] = [];
+			for (let finalIndex = finalStart; finalIndex < finalEnd; finalIndex++) {
+				if (finalToPre[finalIndex] === undefined && finalInput[finalIndex]?.type !== "compaction_trigger") {
+					unmatchedFinal.push(finalIndex);
+				}
 			}
+			if (unmatchedPre.length === 1 && unmatchedFinal.length === 1) {
+				finalToPre[unmatchedFinal[0]!] = unmatchedPre[0];
+			}
+		};
+		let previousPre = -1;
+		let previousFinal = -1;
+		for (const anchor of exactAnchors) {
+			pairUnambiguousGap(previousPre + 1, anchor.preIndex, previousFinal + 1, anchor.finalIndex);
+			previousPre = anchor.preIndex;
+			previousFinal = anchor.finalIndex;
 		}
+		pairUnambiguousGap(previousPre + 1, preInput.length, previousFinal + 1, finalInput.length);
 	}
 	const mappedPre = new Set<number>();
 	const finalCandidates: CodexRetainedCandidate[] = [];

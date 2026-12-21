@@ -965,6 +965,62 @@ describe("remote compaction setting", () => {
 		expect(remote?.retainedUserEntryIds).toBeUndefined();
 	});
 
+	it("never persists raw retained turns when a custom context builder redacts and omits retained users", async () => {
+		const baseModel = getBundledModel("openai", "gpt-5.1");
+		if (!baseModel) throw new Error("Expected openai/gpt-5.1 model to exist");
+		const model: Model = {
+			...baseModel,
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+		};
+
+		const userEntry = createMessageEntry(createUserMessage("raw secret"));
+		const assistantEntry = createMessageEntry(
+			createOpenAiAssistantMessage("Answer", model, createMockUsage(0, 100, 4000, 0)),
+		);
+		const preparation = prepareCompaction([userEntry, assistantEntry], {
+			...DEFAULT_COMPACTION_SETTINGS,
+			keepRecentTokens: 1,
+			remoteEnabled: true,
+		});
+		if (!preparation) throw new Error("Expected compaction preparation");
+
+		const sseBody = [
+			{ type: "response.created", response: { id: "resp_1" } },
+			{ type: "response.output_item.done", item: { type: "compaction", encrypted_content: "new_encrypted" } },
+			{ type: "response.completed", response: { id: "resp_1" } },
+		]
+			.map(event => `data: ${JSON.stringify(event)}\n\n`)
+			.join("");
+		const fetchSpy = vi.fn(
+			(_input, _init, _next) =>
+				new Response(sseBody, { status: 200, headers: { "Content-Type": "text/event-stream" } }),
+		);
+		using _hook = hookFetch(fetchSpy);
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("Short summary"));
+
+		const result = await compact(preparation, model, "test-api-key", undefined, undefined, {
+			buildProviderContext: async summarized => ({
+				context: {
+					systemPrompt: ["Live agent system prompt"],
+					messages: convertToLlm(
+						summarized.map(message => (message.role === "user" ? createUserMessage("[redacted]") : message)),
+					),
+					tools: [],
+				},
+			}),
+			isUserAuthored: message => message.role === "user",
+		});
+
+		const remote = (
+			result.preserveData as { openaiRemoteCompaction?: { replacementHistory: Array<Record<string, unknown>> } }
+		)?.openaiRemoteCompaction;
+		const serialized = JSON.stringify(remote?.replacementHistory);
+		expect(serialized).toContain("[redacted]");
+		expect(serialized).not.toContain("raw secret");
+	});
+
 	it("routes codex compaction fallback summaries through the payload policy and stops on denial", async () => {
 		const baseModel = getBundledModel("openai", "gpt-5.1");
 		if (!baseModel) throw new Error("Expected openai/gpt-5.1 model to exist");

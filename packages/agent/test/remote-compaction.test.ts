@@ -693,6 +693,22 @@ describe("Codex inline remote compaction", () => {
 		expect(result.retainedUserEntryIds).toEqual(["turn-python-old", "turn-rust", "turn-python-new", null]);
 	});
 
+	test("bounds retained-user alignment for large histories without losing repeated-turn order", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		const count = 510;
+		const messages = Array.from({ length: count }, (_, index) => ({
+			role: "user" as const,
+			content: "repeat",
+			timestamp: index + 1,
+		}));
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: { systemPrompt: ["Live system prompt"], messages },
+			retainedUserMessages: messages,
+			retainedUserTurnIds: messages.map((_, index) => `turn-${index}`),
+		});
+		expect(result.retainedUserEntryIds).toEqual([...messages.map((_, index) => `turn-${index}`), null]);
+	});
+
 	test("persists a payload rewrite in replacement history while preserving turn identity", async () => {
 		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
 		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
@@ -758,6 +774,38 @@ describe("Codex inline remote compaction", () => {
 					const index = body.input.findIndex(item => JSON.stringify(item).includes("Turn 1"));
 					if (index >= 0) body.input.splice(index, 1);
 					return undefined;
+				},
+			}),
+		).rejects.toThrow("removed a retained user turn");
+	});
+
+	test("fails closed when a payload rewrite reorders retained user turns", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		await expect(
+			requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+				providerContext: {
+					systemPrompt: ["Live system prompt"],
+					messages: [
+						{ role: "user", content: "Turn A", timestamp: 1 },
+						{ role: "user", content: "Turn B", timestamp: 2 },
+					],
+				},
+				retainedUserMessages: [
+					{ role: "user", content: "Turn A", timestamp: 1 },
+					{ role: "user", content: "Turn B", timestamp: 2 },
+				],
+				retainedUserTurnIds: ["turn-a", "turn-b"],
+				onPayload: payload => {
+					const body = payload as { input: Array<Record<string, unknown>> };
+					const trigger = body.input.at(-1);
+					const rewritten = body.input
+						.slice(0, -1)
+						.map((item, index) => ({
+							...item,
+							content: [{ type: "input_text", text: `rewritten-${index}` }],
+						}))
+						.reverse();
+					return { ...body, input: trigger ? [...rewritten, trigger] : rewritten };
 				},
 			}),
 		).rejects.toThrow("removed a retained user turn");
