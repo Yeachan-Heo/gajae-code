@@ -2818,6 +2818,33 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 		endSavedModelRestore();
 
+		// A current-default resume has no saved-model restore. Resolve the receipt's chain
+		// independently so a rejected chain does not suppress normal provider selection.
+		if (interruptedMaterialization && resumeModelBehavior === "useCurrentDefault" && !hasExplicitModel && !model) {
+			const resolved = await resolveModelChainWithAuth(
+				settingsDefaultEntries,
+				modelRegistry,
+				settings,
+				credentialSessionId,
+				{
+					managedFallback: settingsDefaultEntries.length > 1,
+					canonicalSessionId: providerSessionId,
+					isCredentialUnavailable: isCredentialPinBlocking,
+				},
+			);
+			if (
+				resolved.model &&
+				(!preferredCredentialProvider || resolved.model.provider === preferredCredentialProvider)
+			) {
+				model = resolved.model;
+				recoveredMaterializationDefaultChain = {
+					entries: [...settingsDefaultEntries],
+					activeIndex: resolved.activeIndex,
+					skips: [...resolved.skips],
+				};
+			}
+		}
+
 		// If still no model, try settings default.
 		// Skip settings fallback when an explicit model was requested.
 		if (
@@ -2833,16 +2860,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// defaultRoleSpec.model already comes from modelRegistry.getAvailable(),
 				// so re-validating auth here just repeats the expensive lookup path.
 				model = settingsDefaultModel;
-				if (interruptedMaterialization) {
-					const entries = defaultModelEntries.length > 0 ? [...defaultModelEntries] : [...settingsDefaultEntries];
-					if (entries.length > 0) {
-						recoveredMaterializationDefaultChain = {
-							entries,
-							activeIndex: 0,
-							skips: [],
-						};
-					}
-				}
 			});
 		}
 

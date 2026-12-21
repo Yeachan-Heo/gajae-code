@@ -447,6 +447,67 @@ describe("SDK model-profile materialization recovery", () => {
 		expect(await Bun.file(target.file).text()).toBe(before);
 	});
 
+	it("leaves the transcript unchanged when useCurrentDefault selects a managed-rejected Cursor head and the fallback is unregistered", async () => {
+		const oldHead = model("old-head");
+		const oldChain = [selector(oldHead)];
+		const cursorSelector = "cursor/composer-2.5";
+		const newChain = [cursorSelector, "missing-provider/missing-fallback"];
+		authStorage.setRuntimeApiKey("cursor", "test-key");
+
+		const settings = recoverySettings({ "session.resumeModelBehavior": "useCurrentDefault" });
+		const target = await createInterruptedTarget({
+			settings,
+			oldModel: oldHead,
+			oldChain,
+			newChain,
+		});
+		const before = await Bun.file(target.file).text();
+		const manager = await SessionManager.open(target.file);
+		const cold = await createSdkSessionWithManager(manager, settings);
+		sessions.push(cold);
+		expect(cold.model?.provider).toBe("cursor");
+		expect(cold.model?.id).toBe("composer-2.5");
+		expect(cold.getConfiguredModelChain("default")).toEqual(oldChain);
+		expect(await Bun.file(target.file).text()).toBe(before);
+	});
+
+	it("skips a managed-rejected Cursor head and installs the actual activeIndex and skips when the fallback succeeds", async () => {
+		const oldHead = model("old-head");
+		const newHead = model("new-head");
+		const oldChain = [selector(oldHead)];
+		const cursorSelector = "cursor/composer-2.5";
+		const newChain = [cursorSelector, selector(newHead)];
+		authStorage.setRuntimeApiKey("cursor", "test-key");
+
+		const settings = recoverySettings({ "session.resumeModelBehavior": "useCurrentDefault" });
+		const target = await createInterruptedTarget({
+			settings,
+			oldModel: oldHead,
+			oldChain,
+			newChain,
+		});
+		const before = await Bun.file(target.file).text();
+		const manager = await SessionManager.openReadOnlySnapshot(target.file);
+		try {
+			const cold = await createSdkSessionWithManager(manager, settings);
+			sessions.push(cold);
+			expect(cold.model?.id).toBe(newHead.id);
+			expect(cold.getConfiguredModelChain("default")).toEqual(oldChain);
+			const runtimeState = cold.getDefaultFallbackRuntimeState();
+			expect(runtimeState.chain.entries).toEqual(newChain);
+			expect(runtimeState.controller.activeIndex).toBe(1);
+			expect(runtimeState.controller.skips).toEqual([
+				{
+					selector: cursorSelector,
+					reason: `Cursor model ${cursorSelector} requires provider-side tool execution and cannot be used in a retryable fallback chain`,
+				},
+			]);
+			expect(await Bun.file(target.file).text()).toBe(before);
+		} finally {
+			await manager.close();
+		}
+	});
+
 	it("keeps read-only runtime recovery equal to the persisted chain without writing", async () => {
 		const oldHead = model("old-head");
 		const oldFallback = model("old-fallback");
