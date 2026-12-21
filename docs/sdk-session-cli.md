@@ -519,6 +519,8 @@ operation and returns the broker/host response:
 - `raw global --op <operation>` — one broker global. Lifecycle globals
   (`session.create`, `session.fork`, `session.resume`, `session.close`,
   `session.delete`, `session.revise`, `session.reconcile_uncertain`, `session.lookup`) require
+  `--idempotency-key`. Exit-receipt operations (`session.exit_receipt`,
+  `session.acknowledge_exit_receipt`) are also available on this route without
   `--idempotency-key`.
 
 `btw.ask` answers one ephemeral side question (`/btw`) from the selected
@@ -793,6 +795,49 @@ request cannot succeed until the session restarts on a current gjc.
 `session.get_endpoint` is refused unconditionally: endpoint credentials remain
 an SDK-core implementation detail. The raw hatch validates operation names and
 adapter dispositions up front and never renders endpoint-disclosure results.
+
+## Durable session exit receipts
+
+The Broker keeps a durable exit receipt for every session host incarnation that
+provably ended, independent of heartbeat freshness and later incarnations
+reusing the same session id. A receipt carries `source` (`terminal_event` or
+`process_exit`), `sessionId`, `locator`, `endpointGeneration`, `pid`, the
+effective `hostIncarnation`, `reason` (`host_unregistered`, `process_exited`,
+`detached_idle`, `session_closed`, or `session_deleted`), `endedAt`, and for a
+terminal-event receipt the terminal event `indexSeq`. A receipt synthesized from
+direct process-exit proof has no terminal index event and therefore omits
+`indexSeq`. It survives a Broker or client restart because it is stored beside
+the session index. When a terminal index event has no receipt sidecar — an
+interrupted write or history from before receipts existed — replay and receipt
+queries reconstruct the missing receipt from the retained terminal event without
+disturbing an existing acknowledged tombstone; an older unacknowledged sidecar is
+replaced when the retained terminal event has a newer `indexSeq`.
+
+`session.exit_receipt` queries unacknowledged receipts by exact `sessionId` and
+identity fields (`receiptId`, `endpointGeneration`, `pid`, `hostIncarnation`,
+`processIncarnation`, `endpointIncarnation`, `stateRoot`) and returns the latest
+matching receipt or `null`. A missing receipt is not proof of exit. Callers
+must match the receipt's session and host incarnation before settling a held
+turn. When a query finds no receipt for a dead indexed host, the Broker proves
+that exact process exit at once instead of waiting for the periodic dead-host
+sweep, including a dead superseded generation whose exit is recorded without
+changing current-generational authority.
+
+`session.acknowledge_exit_receipt` marks one matching receipt acknowledged and
+is idempotent; acknowledged receipts are retained as tombstones and excluded
+from later queries. Acknowledging requires `receiptId` or a filter that matches
+exactly one receipt; a filter matching multiple receipts (for example a reused
+PID or shared generation) is rejected as `invalid_input` and clears nothing.
+The same rule applies to the SDK client's `acknowledgeExitReceipt` method.
+Both operations are available through the raw global CLI:
+
+```sh
+gjc sdk session raw global --op session.exit_receipt \
+  --json-input '{"sessionId":"<session-id>","hostIncarnation":"<incarnation>"}'
+
+gjc sdk session raw global --op session.acknowledge_exit_receipt \
+  --json-input '{"sessionId":"<session-id>","receiptId":"<receipt-id>"}'
+```
 
 ## Lossless prompt results
 

@@ -1,6 +1,7 @@
 import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as util from "node:util";
 import {
 	Agent,
 	type AgentEvent,
@@ -5795,9 +5796,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// session-owned barrier makes any pre-admission artifact transformation
 			// visible before this provider context is normalized.
 			await session?.awaitPendingContextTransformations();
-			return !trustedPromptOnly && extensionRunner
-				? await extensionRunner.emitContext(messages, scope, signal)
-				: messages;
+			const snapshot =
+				session && !trustedPromptOnly && extensionRunner?.hasHandlers("context")
+					? structuredClone(messages)
+					: undefined;
+			const transformed =
+				!trustedPromptOnly && extensionRunner
+					? await extensionRunner.emitContext(messages, scope, signal)
+					: messages;
+			if (snapshot && !util.isDeepStrictEqual(snapshot, transformed)) {
+				session?.noteProviderRequestContextTransform(snapshot, transformed);
+			}
+			return transformed;
 		};
 		const onPayload =
 			!trustedPromptOnly && extensionRunner

@@ -265,6 +265,9 @@ export class IrcSplitViewComponent implements ViewportAnchorProvider {
 	getRenderRevision(): bigint {
 		return this.#renderRevision + (this.leftPane.getRenderRevision?.() ?? 0n);
 	}
+	isTranscriptSettled(): boolean {
+		return this.leftPane.isTranscriptSettled?.() ?? true;
+	}
 
 	#advanceRenderRevision(): void {
 		this.#renderRevision += 1n;
