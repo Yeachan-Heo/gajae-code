@@ -73,9 +73,13 @@ import {
 	toError,
 } from "@gajae-code/utils";
 import {
+	InvalidModelProfileMaterializationError,
 	InvalidModelProfileOwnershipError,
+	MODEL_PROFILE_MATERIALIZATION_ENTRY,
 	MODEL_PROFILE_OWNERSHIP_ENTRY,
+	type ModelProfileMaterializationMarker,
 	type ModelProfileOwnershipMarker,
+	validateModelProfileMaterializationMarker,
 	validateModelProfileOwnershipMarker,
 } from "../config/model-profile-ownership";
 import { EDIT_SNAPSHOT_EXTERNALIZED_NOTICE, editSnapshotReceipt } from "../edit/renderer";
@@ -2570,6 +2574,8 @@ export interface SessionContext {
 	configuredModelChains: Record<string, ConfiguredModelChain>;
 	/** Effective-branch profile owner decision; absent means the legacy inherit marker. */
 	modelProfileOwnershipMarker?: ModelProfileOwnershipMarker;
+	/** Roles whose profile materialization committed settings but has not appended its session chain. */
+	pendingModelProfileMaterializations?: Record<string, readonly string[]>;
 
 	/** Names of TTSR rules that have been injected this session */
 	injectedTtsrRules: string[];
@@ -3652,6 +3658,7 @@ function projectSessionContext(
 	const models: Record<string, string> = {};
 	const configuredModelChains: Record<string, ConfiguredModelChain> = {};
 	let modelProfileOwnershipMarker: ModelProfileOwnershipMarker | undefined;
+	const pendingModelProfileMaterializations: Record<string, readonly string[]> = {};
 
 	let compaction: CompactionEntry | null = null;
 	const injectedTtsrRulesSet = new Set<string>();
@@ -3700,6 +3707,11 @@ function projectSessionContext(
 			const validated = validateModelProfileOwnershipMarker(entry.data);
 			if (!validated) throw new InvalidModelProfileOwnershipError();
 			modelProfileOwnershipMarker = validated;
+		} else if (entry.type === "custom" && entry.customType === MODEL_PROFILE_MATERIALIZATION_ENTRY) {
+			const validated = validateModelProfileMaterializationMarker(entry.data);
+			if (validated?.state === "pending")
+				pendingModelProfileMaterializations[validated.role] = [...validated.targetEntries];
+			else if (validated) delete pendingModelProfileMaterializations[validated.role];
 		} else if (entry.type === "service_tier_change") {
 			serviceTier = entry.serviceTier ?? undefined;
 		} else if (entry.type === "message" && entry.message.role === "assistant") {
@@ -3913,6 +3925,7 @@ function projectSessionContext(
 		models,
 		configuredModelChains,
 		...(modelProfileOwnershipMarker ? { modelProfileOwnershipMarker } : {}),
+		...(Object.keys(pendingModelProfileMaterializations).length > 0 ? { pendingModelProfileMaterializations } : {}),
 
 		injectedTtsrRules,
 		injectedTtsrRuleRecords: injectedTtsrRuleRecordsArray,
@@ -3958,6 +3971,14 @@ function cloneSessionContext(context: SessionContext): SessionContext {
 		models: { ...context.models },
 		modelProfileOwnershipMarker: context.modelProfileOwnershipMarker
 			? { ...context.modelProfileOwnershipMarker }
+			: undefined,
+		pendingModelProfileMaterializations: context.pendingModelProfileMaterializations
+			? Object.fromEntries(
+					Object.entries(context.pendingModelProfileMaterializations).map(([role, entries]) => [
+						role,
+						[...entries],
+					]),
+				)
 			: undefined,
 		configuredModelChains: cloneConfiguredModelChains(context.configuredModelChains),
 
@@ -22524,6 +22545,11 @@ export class SessionManager {
 		const validated = validateModelProfileOwnershipMarker(marker);
 		if (!validated) throw new InvalidModelProfileOwnershipError();
 		return this.appendCustomEntry(MODEL_PROFILE_OWNERSHIP_ENTRY, validated);
+	}
+	appendModelProfileMaterializationMarker(marker: ModelProfileMaterializationMarker): string {
+		const validated = validateModelProfileMaterializationMarker(marker);
+		if (!validated) throw new InvalidModelProfileMaterializationError();
+		return this.appendCustomEntry(MODEL_PROFILE_MATERIALIZATION_ENTRY, validated);
 	}
 
 	/**

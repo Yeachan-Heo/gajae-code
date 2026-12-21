@@ -611,6 +611,38 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		expect(session.thinkingLevel).toBe(Effort.Medium);
 	});
 
+	it("keeps an ordinary saved modelRoles chain when the default settings change", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const settings = Settings.isolated({ "compaction.enabled": false });
+
+		const targetFile = await createPersistedTarget(sonnet, settings);
+		targetSession!.setConfiguredModelChain("default", [`${sonnet.provider}/${sonnet.id}`], "modelRoles");
+		targetSession!.sessionManager.appendMessage({
+			role: "user",
+			content: "preserved transcript",
+			timestamp: Date.now(),
+		});
+		await targetSession!.sessionManager.ensureOnDisk();
+		await targetSession!.sessionManager.flush();
+
+		// An unrelated settings change has no session-bound interrupted-materialization
+		// evidence and must not rewrite the saved chain under keepSessionModel.
+		settings.setModelRole("default", `${opus.provider}/${opus.id}`);
+
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings,
+			modelRegistry,
+		});
+
+		expect(await session.switchSession(targetFile)).toBe(true);
+		expect(session.model?.id).toBe(sonnet.id);
+		expect(session.getConfiguredModelChain?.("default")).toEqual([`${sonnet.provider}/${sonnet.id}`]);
+		expect(session.sessionManager.getBranch().some(entry => entry.type === "message")).toBe(true);
+	});
+
 	it("drops a stale modelRoles chain left by an interrupted profile materialization", async () => {
 		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
@@ -622,8 +654,10 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		await targetSession!.sessionManager.flush();
 
 		// Materialization commits durable role settings before it appends the matching
-		// session chain. The process dies in that window, so the journal still records
-		// the pre-materialization default while `modelRoles.default` is already new.
+		// session chain. The process dies in that window: the pending marker and new
+		// `modelRoles.default` are durable while the chain still records Sonnet.
+		targetSession!.beginModelProfileMaterialization("default", [`${opus.provider}/${opus.id}`]);
+		await targetSession!.sessionManager.flush();
 		settings.setModelRole("default", `${opus.provider}/${opus.id}`);
 
 		session = new AgentSession({
@@ -636,5 +670,34 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		expect(await session.switchSession(targetFile)).toBe(true);
 		expect(session.model?.id).toBe(opus.id);
 		expect(session.getConfiguredModelChain?.("default")).toEqual([`${opus.provider}/${opus.id}`]);
+		expect(session.getPendingModelProfileMaterializations().default).toBeUndefined();
+	});
+
+	it("does not repair a chain for a pending marker targeting a different default", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const settings = Settings.isolated({ "compaction.enabled": false });
+
+		const targetFile = await createPersistedTarget(sonnet, settings);
+		targetSession!.setConfiguredModelChain("default", [`${sonnet.provider}/${sonnet.id}`], "modelRoles");
+		await targetSession!.sessionManager.ensureOnDisk();
+		targetSession!.beginModelProfileMaterialization("default", [`${opus.provider}/${opus.id}`]);
+		await targetSession!.sessionManager.flush();
+
+		// Settings changed to a different default than the pending target: not evidence
+		// that this settings write interrupted that materialization.
+		const haiku = getBundledModel("anthropic", "claude-haiku-4-5")!;
+		settings.setModelRole("default", `${haiku.provider}/${haiku.id}`);
+
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings,
+			modelRegistry,
+		});
+
+		expect(await session.switchSession(targetFile)).toBe(true);
+		expect(session.model?.id).toBe(sonnet.id);
+		expect(session.getConfiguredModelChain?.("default")).toEqual([`${sonnet.provider}/${sonnet.id}`]);
 	});
 });

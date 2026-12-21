@@ -2075,6 +2075,84 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			await session.dispose();
 		}
 	});
+	test("keeps an ordinary saved modelRoles chain on SDK cold open when the default settings change", async () => {
+		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "sessions"));
+		sessionManager.appendMessage({
+			role: "user",
+			content: "saved ordinary transcript",
+			timestamp: Date.now(),
+		});
+		sessionManager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["runtime-provider/runtime-model"],
+			origin: "modelRoles",
+			explicitHead: true,
+		});
+		await sessionManager.ensureOnDisk();
+		await sessionManager.flush();
+		const sessionFile = sessionManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected persisted session file");
+		await sessionManager.close();
+
+		authStorage.setRuntimeApiKey("runtime-provider", "test-key");
+		const settings = Settings.isolated();
+		settings.setModelRole("default", "runtime-provider/runtime-global-b");
+		const resumedManager = await SessionManager.open(sessionFile, tempDir);
+		const { session } = await createAgentSession({
+			...buildSessionOptions(""),
+			modelPattern: undefined,
+			settings,
+			sessionManager: resumedManager,
+		});
+
+		try {
+			expect(session.model?.provider).toBe("runtime-provider");
+			expect(session.model?.id).toBe("runtime-model");
+			expect(session.getConfiguredModelChain("default")).toEqual(["runtime-provider/runtime-model"]);
+			expect(session.messages.some(message => message.role === "user")).toBe(true);
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	test("repairs a saved modelRoles chain on SDK cold open with interrupted materialization evidence", async () => {
+		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "sessions"));
+		sessionManager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["runtime-provider/runtime-model"],
+			origin: "modelRoles",
+			explicitHead: true,
+		});
+		sessionManager.appendModelProfileMaterializationMarker({
+			role: "default",
+			state: "pending",
+			targetEntries: ["runtime-provider/runtime-global-b"],
+		});
+		await sessionManager.ensureOnDisk();
+		await sessionManager.flush();
+		const sessionFile = sessionManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected persisted session file");
+		await sessionManager.close();
+
+		authStorage.setRuntimeApiKey("runtime-provider", "test-key");
+		const settings = Settings.isolated();
+		settings.setModelRole("default", "runtime-provider/runtime-global-b");
+		const resumedManager = await SessionManager.open(sessionFile, tempDir);
+		const { session } = await createAgentSession({
+			...buildSessionOptions(""),
+			modelPattern: undefined,
+			settings,
+			sessionManager: resumedManager,
+		});
+
+		try {
+			expect(session.model).toMatchObject({ provider: "runtime-provider", id: "runtime-global-b" });
+			expect(session.getConfiguredModelChain("default")).toEqual(["runtime-provider/runtime-global-b"]);
+		} finally {
+			await session.dispose();
+		}
+	});
+
 	test("falls back to the global default without seeding an exhausted persisted controller", async () => {
 		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "sessions"));
 		sessionManager.appendConfiguredModelChain({

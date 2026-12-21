@@ -141,6 +141,8 @@ type ModelProfileActivationSession = Pick<
 	> &
 		Partial<Pick<ModelRegistry, "seedCanonicalVariant">>;
 	getConfiguredModelChainState?: (role: string) => ConfiguredModelChainState | undefined;
+	beginModelProfileMaterialization?: (role: string, targetEntries: readonly string[]) => void;
+	finishModelProfileMaterialization?: (role: string) => void;
 };
 
 type ConfiguredModelChainState = {
@@ -337,6 +339,8 @@ export interface MaterializeModelProfileAssignmentOptions {
 		| "getConfiguredModelChain"
 		| "getConfiguredModelChainState"
 		| "setConfiguredModelChain"
+		| "beginModelProfileMaterialization"
+		| "finishModelProfileMaterialization"
 		| "setActiveModelProfile"
 		| "getActiveModelProfile"
 		| "getActivatedModelProfile"
@@ -372,6 +376,8 @@ export interface MaterializeModelProfileAssignmentsOptions {
 		| "getConfiguredModelChain"
 		| "getConfiguredModelChainState"
 		| "setConfiguredModelChain"
+		| "beginModelProfileMaterialization"
+		| "finishModelProfileMaterialization"
 		| "setActiveModelProfile"
 		| "getActiveModelProfile"
 		| "getActivatedModelProfile"
@@ -907,6 +913,7 @@ async function commitMaterializedProfileAssignments(
 	let committed: DurableModelProfileOwnership | undefined;
 	let nextModelRoles: Record<string, ModelSelectorValue> | undefined;
 	let nextAgentModelOverrides: Record<string, ModelSelectorValue> | undefined;
+	let materializationPendingMarked = false;
 	try {
 		if (!options.session.dispose) throw new Error("Session cannot fail closed after profile materialization");
 		assertCurrent();
@@ -937,6 +944,13 @@ async function commitMaterializedProfileAssignments(
 						roleMaps.concretizeAgentModelOverrides,
 					);
 					if (roleWritePatch) patches.push(roleWritePatch);
+					if (writesChain && !materializationPendingMarked) {
+						materializationPendingMarked = true;
+						options.session.beginModelProfileMaterialization?.(
+							"default",
+							normalizeModelSelectorValue(nextModelRoles.default),
+						);
+					}
 					return patches;
 				},
 				assertCurrent,
@@ -997,6 +1011,7 @@ async function commitMaterializedProfileAssignments(
 				undefined,
 				true,
 			);
+			options.session.finishModelProfileMaterialization?.("default");
 		}
 		options.session.setActiveModelProfile?.(undefined);
 		options.session.clearProfileInstalledOverrides?.();

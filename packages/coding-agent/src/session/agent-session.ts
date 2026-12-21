@@ -302,6 +302,7 @@ import {
 	buildDurableModelProfileRoleWriteRestorePatch,
 	commitDurableModelProfileOwnershipWithResult,
 	type DurableModelProfileOwnership,
+	interruptedModelProfileMaterializationTarget,
 	MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
 	ModelProfileApplyCommittedError,
 	ModelProfileOwnershipConflictError,
@@ -27877,6 +27878,34 @@ export class AgentSession {
 		};
 	}
 
+	/**
+	 * Session-bound evidence that a profile materialization is writing its
+	 * durable role settings before the matching session chain is appended.
+	 * Reopen paths repair a saved chain only when this marker is pending and
+	 * the committed settings default matches its target.
+	 */
+	beginModelProfileMaterialization(role: string, targetEntries: readonly string[]): void {
+		this.#assertRecoveryPublicationSafe();
+		this.sessionManager.appendModelProfileMaterializationMarker({
+			role,
+			state: "pending",
+			targetEntries: [...targetEntries],
+		});
+	}
+
+	finishModelProfileMaterialization(role: string): void {
+		this.#assertRecoveryPublicationSafe();
+		this.sessionManager.appendModelProfileMaterializationMarker({
+			role,
+			state: "completed",
+			targetEntries: [],
+		});
+	}
+
+	getPendingModelProfileMaterializations(): Readonly<Record<string, readonly string[]>> {
+		return getSessionContextForInternalRead(this.sessionManager).pendingModelProfileMaterializations ?? {};
+	}
+
 	/** Persist the configured fallback selectors for a model role. */
 	setConfiguredModelChain(
 		role: string,
@@ -38248,16 +38277,24 @@ export class AgentSession {
 				// Profile materialization commits durable ownership and role settings
 				// first, then appends the matching session chain. A crash in that window
 				// leaves a "modelRoles" chain describing the pre-materialization default
-				// next to the already-committed settings. The settings write is the
-				// durable authority for that origin, so a mismatch means the persisted
-				// chain is stale and must not resume as the active model.
+				// next to the already-committed settings. Only session-bound pending
+				// materialization evidence targeting the current settings default
+				// justifies repairing the chain; an unrelated default change must not
+				// rewrite an ordinary saved chain.
 				const persistedChainIsStale =
-					configuredDefaultChain?.origin === "modelRoles" &&
-					configuredDefaultChain.entries.length > 0 &&
-					settingsDefaultEntries.length > 0 &&
-					!util.isDeepStrictEqual([...configuredDefaultChain.entries], settingsDefaultEntries);
-				if (persistedChainIsStale && !this.#recoveryPublicationBlocked()) {
+					interruptedModelProfileMaterializationTarget({
+						origin: configuredDefaultChain?.origin,
+						chainEntries: configuredDefaultChain?.entries,
+						settingsEntries: settingsDefaultEntries,
+						pendingTargetEntries: sessionContext.pendingModelProfileMaterializations?.default,
+					}) !== undefined;
+				if (
+					persistedChainIsStale &&
+					!this.#recoveryPublicationBlocked() &&
+					!this.sessionManager.isReadOnlySnapshot()
+				) {
 					this.setConfiguredModelChain("default", settingsDefaultEntries, "modelRoles");
+					this.finishModelProfileMaterialization("default");
 				}
 				const defaultEntries =
 					resumeModelBehavior === "useCurrentDefault" || persistedChainIsStale

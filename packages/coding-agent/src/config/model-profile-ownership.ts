@@ -34,6 +34,58 @@ export interface DurableModelProfileOwnershipStore extends ModelProfileOwnership
 }
 
 export const MODEL_PROFILE_OWNERSHIP_ENTRY = "model_profile_ownership";
+export const MODEL_PROFILE_MATERIALIZATION_ENTRY = "model_profile_materialization";
+export class InvalidModelProfileMaterializationError extends Error {
+	readonly code = "model_profile_materialization_invalid";
+	constructor() {
+		super("Persisted model-profile materialization marker is invalid.");
+		this.name = "InvalidModelProfileMaterializationError";
+	}
+}
+
+export interface ModelProfileMaterializationMarker {
+	role: string;
+	state: "pending" | "completed";
+	targetEntries: readonly string[];
+}
+
+export function validateModelProfileMaterializationMarker(
+	value: unknown,
+): ModelProfileMaterializationMarker | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const record = value as Record<string, unknown>;
+	if (typeof record.role !== "string" || record.role.length === 0) return undefined;
+	if (record.state !== "pending" && record.state !== "completed") return undefined;
+	if (!Array.isArray(record.targetEntries) || record.targetEntries.some(entry => typeof entry !== "string"))
+		return undefined;
+	return {
+		role: record.role,
+		state: record.state,
+		targetEntries: [...record.targetEntries],
+	};
+}
+
+/**
+ * A saved `modelRoles` chain is stale only with session-bound evidence of an
+ * interrupted profile materialization: a pending marker for that exact target
+ * alongside a committed settings default that no longer matches the chain.
+ * An unrelated default change has no pending marker and must not repair the
+ * saved chain.
+ */
+export function interruptedModelProfileMaterializationTarget(input: {
+	origin: string | undefined;
+	chainEntries: readonly string[] | undefined;
+	settingsEntries: readonly string[];
+	pendingTargetEntries: readonly string[] | undefined;
+}): readonly string[] | undefined {
+	if (input.origin !== "modelRoles") return undefined;
+	if (!input.chainEntries || input.chainEntries.length === 0) return undefined;
+	if (input.settingsEntries.length === 0) return undefined;
+	if (!input.pendingTargetEntries) return undefined;
+	if (!util.isDeepStrictEqual([...input.pendingTargetEntries], [...input.settingsEntries])) return undefined;
+	if (util.isDeepStrictEqual([...input.chainEntries], [...input.settingsEntries])) return undefined;
+	return [...input.settingsEntries];
+}
 export const MODEL_PROFILE_ROLE_WRITES_SETTING_PATH = "modelProfile.roleWrites" as const;
 export const MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS = 256;
 

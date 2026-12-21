@@ -71,6 +71,7 @@ import {
 } from "../config/model-profile-activation";
 import { resolveModelProfileName } from "../config/model-profile-contract";
 import type { ModelProfileOwnershipMarker } from "../config/model-profile-ownership";
+import { interruptedModelProfileMaterializationTarget } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
 import { kNoAuth, ModelRegistry } from "../config/model-registry";
 import {
@@ -2511,14 +2512,46 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const hasExplicitModel = options.model !== undefined || options.modelPattern !== undefined;
 		const resumeModelBehavior = settings.get("session.resumeModelBehavior");
 		const persistedDefaultChain = existingSession.configuredModelChains.default;
+		const settingsDefaultEntries = normalizeModelSelectorValue(settings.getModelRole("default"));
+		const interruptedMaterializationEntries =
+			resumeModelBehavior === "useCurrentDefault"
+				? undefined
+				: interruptedModelProfileMaterializationTarget({
+						origin: persistedDefaultChain?.origin,
+						chainEntries: persistedDefaultChain?.entries,
+						settingsEntries: settingsDefaultEntries,
+						pendingTargetEntries: existingSession.pendingModelProfileMaterializations?.default,
+					});
+		if (interruptedMaterializationEntries && !sessionManager.isReadOnlySnapshot()) {
+			try {
+				sessionManager.appendConfiguredModelChain({
+					role: "default",
+					entries: [...interruptedMaterializationEntries],
+					origin: "modelRoles",
+					explicitHead: true,
+					cleared: false,
+				});
+				sessionManager.appendModelProfileMaterializationMarker({
+					role: "default",
+					state: "completed",
+					targetEntries: [],
+				});
+			} catch (error) {
+				logger.warn("Failed to repair interrupted model-profile materialization chain on cold open", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
 		const defaultModelEntries =
 			resumeModelBehavior === "useCurrentDefault"
 				? []
-				: persistedDefaultChain?.entries && persistedDefaultChain.entries.length > 0
-					? persistedDefaultChain.entries
-					: existingSession.models.default
-						? [existingSession.models.default]
-						: [];
+				: interruptedMaterializationEntries
+					? [...interruptedMaterializationEntries]
+					: persistedDefaultChain?.entries && persistedDefaultChain.entries.length > 0
+						? persistedDefaultChain.entries
+						: existingSession.models.default
+							? [existingSession.models.default]
+							: [];
 		// An opt-in resume holds a registry reservation from saved-model cleanup through
 		// selection, so another context's refresh cannot republish its rows in between.
 		// Extension loading runs unreserved; late recovery reserves and cleans again.
