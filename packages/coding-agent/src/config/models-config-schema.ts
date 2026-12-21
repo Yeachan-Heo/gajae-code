@@ -217,7 +217,7 @@ export const ProviderDiscoverySchema = z.object({
 		"models-dev",
 	]),
 	apiByModelPrefix: z.record(z.string().min(1), z.enum(["openai-completions", "anthropic-messages"])).optional(),
-	catalogFormat: z.enum(["impact-relay", "kunavo"]).optional(),
+	catalogFormat: z.enum(["impact-relay", "kunavo", "aigrow"]).optional(),
 	modelsDevProvider: z.string().min(1).optional(),
 	outputModalities: z.array(z.string().min(1)).min(1).optional(),
 	inputModalities: z.array(z.string().min(1)).min(1).optional(),

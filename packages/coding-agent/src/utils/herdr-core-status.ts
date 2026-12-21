@@ -9,30 +9,43 @@
  * Agents sidebar, attention sounds, `hc wait` and `hc send`'s blocked guard
  * all see gjc's lifecycle:
  *
- *   ESC ] 7501 ; state=<idle|working|blocked>[:kind=question]:app=gjc ESC \
+ *   ESC ] 7501 ; state=<idle|working|blocked|done>[:kind=question]:app=gjc ESC \
  *
  * States come from the same lifecycle mapping as the herdr TUI reporter. On
  * exit the report is retracted with `state=clear`, since herdr-core keeps the
  * last report while the terminal returns to its shell.
  *
- * Reporting is best-effort: it is a no-op outside an hc terminal or when stdout
- * is not a TTY (a nested `gjc -p` whose output a tool captures), and a failed
- * write never reaches the session. Only interactive sessions report: a `--mode
- * json` or `-p` run still owns stdout as its output stream, and an OSC sequence
- * between records would break a consumer reading that stream through a PTY.
+ * Reporting is best-effort: it is a no-op outside a supported terminal
+ * (herdr-core `HC_TERMINAL_ID`, or a direct non-multiplexed Tern terminal
+ * `TERM_PROGRAM=tern`) or when stdout is not a TTY (a nested `gjc -p` whose
+ * output a tool captures), and a failed write never reaches the session. Tern
+ * distinguishes `done` (finished a turn, result unseen) from `idle` (at rest at
+ * the prompt), so Tern sessions report `done` when a turn ends; herdr-core keeps
+ * its `idle` completion state. Set
+ * `GJC_OSC7501=0` (or `off`/`false`, or legacy `PI_OSC7501`) to opt out. Only
+ * interactive sessions report: a `--mode json` or `-p` run still owns stdout
+ * as its output stream, and an OSC sequence between records would break a
+ * consumer reading that stream through a PTY.
  */
 import * as fs from "node:fs";
+import { isUnderTerminalMultiplexer } from "@gajae-code/tui";
 import { logger } from "@gajae-code/utils";
 import { createHerdrLifecycleListener, type HerdrAgentState, type HerdrSessionEvent } from "./herdr-pane";
 
 const HC_TERMINAL_ID_ENV = "HC_TERMINAL_ID";
+const OSC7501_OPT_OUT_ENV = "GJC_OSC7501";
+const LEGACY_OSC7501_OPT_OUT_ENV = "PI_OSC7501";
+const OSC7501_DISABLED_VALUES = new Set(["0", "false", "off"]);
 const APP_NAME = "gjc";
 /** Retries for a synchronous write that makes no progress (EAGAIN, EINTR, 0 bytes). */
 const SYNC_WRITE_STALL_LIMIT = 50;
 const SYNC_WRITE_STALL_MS = 2;
 const RETRYABLE_WRITE_CODES = new Set(["EAGAIN", "EINTR"]);
 
-export type HerdrCoreStatus = HerdrAgentState | "clear";
+export type HerdrCoreStatus = HerdrAgentState | "done" | "clear";
+
+/** State reported when a turn ends: Tern separates `done` from resting `idle`. */
+type HerdrCoreCompletionState = Extract<HerdrCoreStatus, "idle" | "done">;
 
 /** Build one OSC 7501 report. Exported for tests. */
 export function encodeHerdrCoreStatus(state: HerdrCoreStatus): string {
@@ -83,6 +96,8 @@ export interface HerdrCoreStatusOptions {
 	write?: (data: string) => void;
 	/** The retraction on release. Synchronous: a buffered stdout write is dropped at process exit. */
 	writeSync?: (data: string) => void;
+	/** End-of-turn state. Defaults to `idle` for herdr-core; Tern reports `done`. */
+	completionState?: HerdrCoreCompletionState;
 }
 
 export interface HerdrCoreStatusReporter {
@@ -92,11 +107,40 @@ export interface HerdrCoreStatusReporter {
 	release(): void;
 }
 
+/** Whether the user explicitly opted out of OSC 7501 status reporting. */
+export function isOsc7501Suppressed(env: NodeJS.ProcessEnv = process.env): boolean {
+	for (const key of [OSC7501_OPT_OUT_ENV, LEGACY_OSC7501_OPT_OUT_ENV]) {
+		const raw = env[key]?.trim().toLowerCase();
+		if (raw && OSC7501_DISABLED_VALUES.has(raw)) return true;
+	}
+	return false;
+}
+
 /** Whether this process runs directly in an herdr-core terminal. */
 export function isHerdrCoreTerminal(options: Omit<HerdrCoreStatusOptions, "interactive"> = {}): boolean {
 	const env = options.env ?? process.env;
 	const isTTY = options.isTTY ?? (() => process.stdout.isTTY === true);
 	return Boolean(env[HC_TERMINAL_ID_ENV]?.trim()) && isTTY();
+}
+
+/**
+ * Whether this process runs directly in a Tern terminal (`TERM_PROGRAM=tern`)
+ * outside a multiplexer. Tern ignores tmux DCS passthrough (`ESC P tmux;`), so
+ * raw OSC 7501 emitted inside tmux/screen/zellij does not reach the outer pane.
+ */
+export function isTernOsc7501Terminal(options: Omit<HerdrCoreStatusOptions, "interactive"> = {}): boolean {
+	const env = options.env ?? process.env;
+	const isTTY = options.isTTY ?? (() => process.stdout.isTTY === true);
+	if (!isTTY() || isOsc7501Suppressed(env)) return false;
+	if (env.TERM_PROGRAM?.trim().toLowerCase() !== "tern") return false;
+	return !isUnderTerminalMultiplexer(env);
+}
+
+/** Whether OSC 7501 lifecycle reporting should be enabled for this session. */
+export function isOsc7501StatusTerminal(options: Omit<HerdrCoreStatusOptions, "interactive"> = {}): boolean {
+	const env = options.env ?? process.env;
+	if (isOsc7501Suppressed(env)) return false;
+	return isHerdrCoreTerminal(options) || isTernOsc7501Terminal(options);
 }
 
 export function createHerdrCoreStatusReporter(
@@ -125,7 +169,10 @@ export function createHerdrCoreStatusReporter(
 
 	let unsubscribe: (() => void) | null = subscribe(
 		createHerdrLifecycleListener(state => {
-			if (!released) send(state);
+			if (released) return;
+			// The shared lifecycle mapping ends a turn at `idle`; a terminal that
+			// distinguishes `done` from resting-at-prompt substitutes it here.
+			send(state === "idle" ? (options.completionState ?? "idle") : state);
 		}),
 	);
 	send("idle");
@@ -148,8 +195,12 @@ export function installHerdrCoreStatusReporter(
 	subscribe: (listener: (event: HerdrSessionEvent) => void) => () => void,
 	options: HerdrCoreStatusOptions,
 ): HerdrCoreStatusReporter | null {
-	if (!options.interactive || !isHerdrCoreTerminal(options)) return null;
-	const reporter = createHerdrCoreStatusReporter(subscribe, options);
+	if (!options.interactive || !isOsc7501StatusTerminal(options)) return null;
+	// Overlapping detection (a herdr-core terminal that also exports
+	// TERM_PROGRAM=tern) keeps herdr-core precedence: one reporter, one stream,
+	// and the completion state herdr-core already expects.
+	const completionState = isHerdrCoreTerminal(options) ? "idle" : "done";
+	const reporter = createHerdrCoreStatusReporter(subscribe, { ...options, completionState });
 	// `exit` handlers must be synchronous; release() writes with writeSync.
 	process.once("exit", reporter.release);
 	return reporter;

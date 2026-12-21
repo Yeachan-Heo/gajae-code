@@ -428,6 +428,7 @@ export const streamOllama: StreamFunction<"ollama-chat"> = (
 			if (replacementPayload !== undefined) {
 				body = replacementPayload as typeof body;
 			}
+			options?.onPayloadObserved?.(body, model, options?.attemptScope, options?.signal);
 			rawRequestDump = {
 				provider: model.provider,
 				api: model.api,
