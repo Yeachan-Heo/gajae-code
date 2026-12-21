@@ -2942,6 +2942,33 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(hosts.afterHold).not.toContain(OLD);
 		});
 
+		test("a commit before selection rejects a fallback outside the saved chain", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using hosts = recordHosts(() => ["other-model"]);
+			let commit: Promise<void> | undefined;
+			// Called under the reservation after cleanup and discovery, right before selection.
+			const profiles = modelRegistry.getModelProfiles.bind(modelRegistry);
+			using _profiles = vi.spyOn(modelRegistry, "getModelProfiles").mockImplementation(() => {
+				if (hosts.seen.length > 0 && !commit) {
+					commit = queueCommit({ "fixture-commit": NEW });
+					hosts.held = true;
+				}
+				return profiles();
+			});
+			const error = await startupError(
+				commitSessionOptions(
+					commitSession("fixture-commit/missing-model"),
+					Settings.isolated({ modelRoles: { default: "fixture-commit/other-model" } }),
+				),
+			);
+			expect(error.message).toContain("Model fixture-commit/missing-model is no longer available");
+			expect(commit).toBeDefined();
+			await commit;
+			expect(hosts.seen[0]).toBe(OLD);
+			// Reject before attempting to rebind the unrelated fallback at either endpoint.
+			expect(hosts.afterHold).toEqual([]);
+		});
+
 		for (const auth of [
 			{ pin: false, keyless: false },
 			{ pin: false, keyless: true },

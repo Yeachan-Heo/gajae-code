@@ -2619,6 +2619,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const configuredDefaultPatterns = normalizeModelSelectorValue(settings.getModelRole("default"));
 		let model = options.model;
 		let modelFromSavedChain = false;
+		// Commit generation at which `model` was chosen. A commit between restore acquisition and
+		// this selection means an out-of-chain fallback was picked under a moved configuration.
+		let modelSelectedCommitGeneration: number | undefined =
+			model !== undefined ? modelRegistry.savedModelCommitGeneration : undefined;
 		let modelFallbackMessage: string | undefined;
 		if (!hasExplicitModel && configuredDefaultPatterns.length > 0 && !defaultRoleSpec.model) {
 			modelFallbackMessage = `Model ${configuredDefaultPatterns.join(" -> ")} not found`;
@@ -2704,6 +2708,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				}
 				model = restoredDefaultResolution.model;
 				modelFromSavedChain = model !== undefined;
+				modelSelectedCommitGeneration = model === undefined ? undefined : modelRegistry.savedModelCommitGeneration;
 				// Track if the model was successfully resolved before preference filtering
 				const savedModelWasResolved = !!model;
 				savedDefaultCredentialUnavailable =
@@ -2719,6 +2724,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (model && preferredCredentialProvider && model.provider !== preferredCredentialProvider) {
 					model = undefined;
 					modelFromSavedChain = false;
+					modelSelectedCommitGeneration = undefined;
 				}
 				savedDefaultWasUnresolved = !model;
 				if (!model && resumeModelBehavior !== "useCurrentDefault") {
@@ -2739,6 +2745,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						) {
 							model = recovery.model;
 							modelFromSavedChain = false;
+							modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
 							recoveredSessionDefault = recovery;
 							startupActiveModelProfile = undefined;
 							modelFallbackMessage =
@@ -2784,6 +2791,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// so re-validating auth here just repeats the expensive lookup path.
 				model = settingsDefaultModel;
 				modelFromSavedChain = false;
+				modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
 			});
 		}
 
@@ -4943,6 +4951,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			if (savedDefaultCredentialUnavailable) {
 				model = undefined;
 				modelFromSavedChain = false;
+				modelSelectedCommitGeneration = undefined;
 			}
 			if (
 				restoredAfterExtensions.model &&
@@ -4950,6 +4959,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			) {
 				model = restoredAfterExtensions.model;
 				modelFromSavedChain = true;
+				modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
 				retainedRecoveryBindingsAfterLateRestore = savedDefaultWasUnresolved;
 				if (options.thinkingLevel !== undefined) {
 					thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
@@ -4992,6 +5002,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					) {
 						model = recovery.model;
 						modelFromSavedChain = false;
+						modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
 						if (options.thinkingLevel !== undefined) {
 							thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
 						} else if (restoredThinkingLevel !== undefined && restoredThinkingLevel !== ThinkingLevel.Inherit) {
@@ -5022,6 +5033,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (!lateRecoveryAccepted && hadProvisionalRecovery) {
 					model = undefined;
 					modelFromSavedChain = false;
+					modelSelectedCommitGeneration = undefined;
 					recoveredSessionDefault = undefined;
 					startupActiveModelProfile = undefined;
 					modelFallbackMessage = `Could not restore model ${defaultModelEntries.join(" -> ")}`;
@@ -5070,12 +5082,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				startupCredentialModelRejected = true;
 				if (model?.provider === startupModelReference.provider && model.id === startupModelReference.id) {
 					model = undefined;
+					modelSelectedCommitGeneration = undefined;
 				}
 				modelFallbackMessage = `Model "${
 					options.modelPattern ?? `${startupModelReference.provider}/${startupModelReference.id}`
 				}" not found`;
 			} else if (model?.provider === startupModelReference.provider && model.id === startupModelReference.id) {
 				model = currentStartupModel;
+				modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
 			}
 		}
 
@@ -5097,6 +5111,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			);
 			if (resolved) {
 				model = resolved;
+				modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
 				modelFallbackMessage = undefined;
 				if (resolvedThinkingLevel !== undefined) {
 					thinkingLevel = resolvedThinkingLevel;
@@ -5162,6 +5177,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (await hasModelApiKey(candidate)) {
 					model = candidate;
 					modelFromSavedChain = false;
+					modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
 					break;
 				}
 			}
@@ -5864,10 +5880,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		// A provider-setup commit since `model` was selected may have moved its provider. Rebind the
 		// exact provider/id to the committed catalog, or fail closed: never reselect, which could leave
-		// the saved model's provider. An interrupted restore may only keep a model resolved from the
-		// saved chain; fallback selected outside it is not admissible after the configuration changed.
+		// the saved model's provider. An interrupted restore, or a fallback chosen after a commit that
+		// landed following initial cleanup and discovery, may only keep a model resolved from the saved
+		// chain; fallback selected outside it is not admissible after the configuration changed. A model
+		// already selected before the commit still exact-rebinds below.
 		// No await may separate the final check from the Agent construction.
-		if (selectionInterrupted && (!model || !modelFromSavedChain)) {
+		const commitBeforeModelSelection =
+			selectedCommitGeneration !== undefined &&
+			(modelSelectedCommitGeneration ?? modelRegistry.savedModelCommitGeneration) !== selectedCommitGeneration;
+		if ((selectionInterrupted || commitBeforeModelSelection) && (!model || !modelFromSavedChain)) {
 			const head = defaultModelEntries[0] ? parseModelString(defaultModelEntries[0]) : undefined;
 			const headLabel = head ? `${head.provider}/${head.id}` : (defaultModelEntries[0] ?? "saved model");
 			throw new Error(`Model ${headLabel} is no longer available after its provider configuration changed.`);
@@ -5906,6 +5927,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			if (!rebound || rebound.api !== api)
 				throw new Error(`Model ${provider}/${id} is no longer available after its provider configuration changed.`);
 			model = rebound;
+			modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
 			thinkingLevel = resolveThinkingLevelForModel(model, thinkingLevel);
 			selectionInterrupted = false;
 		}
