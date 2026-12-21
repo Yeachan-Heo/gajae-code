@@ -1690,4 +1690,110 @@ describe("ACP event mapper", () => {
 			{ seed: 7264026, numRuns: 64 },
 		);
 	});
+
+	it("publishes namespaced subsession child handles and attach targets without mixing child deltas", () => {
+		const start = mapAgentSessionEventToAcpSessionUpdates(
+			{
+				type: "tool_execution_start",
+				toolCallId: "toolu_sub",
+				toolName: "subsession",
+				args: { action: "spawn", prompt: "review this" },
+			} as AgentSessionEvent,
+			"session-1",
+		);
+		expectAcpNotifications(start);
+		expect((start[0]!.update as { _meta?: unknown })._meta).toEqual({
+			gjcSubsession: { parentSessionId: "session-1", action: "spawn" },
+		});
+		const end = mapAgentSessionEventToAcpSessionUpdates(
+			{
+				type: "tool_execution_end",
+				toolCallId: "toolu_sub",
+				toolName: "subsession",
+				isError: false,
+				result: {
+					content: [{ type: "text", text: '{"action":"spawn"}' }],
+					details: {
+						action: "spawn",
+						handle: "handle-1",
+						sessionId: "child-session-123",
+						label: "review",
+						hostState: "open",
+					},
+				},
+			} as AgentSessionEvent,
+			"session-1",
+		);
+		expectAcpNotifications(end);
+		expect((end[0]!.update as { _meta?: unknown })._meta).toEqual({
+			gjcSubsession: {
+				parentSessionId: "session-1",
+				action: "spawn",
+				handle: "handle-1",
+				childSessionId: "child-session-123",
+				attachCommand: "gjc attach child-session-123",
+				label: "review",
+				hostState: "open",
+			},
+		});
+		const list = mapAgentSessionEventToAcpSessionUpdates(
+			{
+				type: "tool_execution_end",
+				toolCallId: "toolu_sub_list",
+				toolName: "subsession",
+				isError: false,
+				result: {
+					details: {
+						action: "list",
+						children: [
+							{ handle: "handle-1", sessionId: "child-session-123", label: "review", hostState: "closed" },
+						],
+					},
+				},
+			} as AgentSessionEvent,
+			"session-1",
+		);
+		expect((list[0]!.update as { _meta?: unknown })._meta).toEqual({
+			gjcSubsession: {
+				parentSessionId: "session-1",
+				action: "list",
+				children: [
+					{
+						handle: "handle-1",
+						childSessionId: "child-session-123",
+						attachCommand: "gjc attach child-session-123",
+						label: "review",
+						hostState: "closed",
+					},
+				],
+			},
+		});
+		const capacity = mapAgentSessionEventToAcpSessionUpdates(
+			{
+				type: "tool_execution_end",
+				toolCallId: "toolu_sub_capacity",
+				toolName: "subsession",
+				isError: true,
+				result: {
+					details: {
+						action: "spawn",
+						error: { code: "capacity", message: "Subsession capacity has been reached." },
+					},
+				},
+			} as AgentSessionEvent,
+			"session-1",
+		);
+		expect((capacity[0]!.update as { _meta?: unknown })._meta).toMatchObject({
+			gjcSubsession: { parentSessionId: "session-1", action: "spawn", errorCode: "capacity" },
+		});
+		const assistant = mapAgentSessionEventToAcpSessionUpdates(
+			{
+				type: "message_update",
+				message: makeAssistantMessage("parent answer"),
+				assistantMessageEvent: { type: "text_delta", delta: "parent answer" },
+			} as AgentSessionEvent,
+			"session-1",
+		);
+		expect((assistant[0]!.update as { _meta?: unknown })._meta).toBeUndefined();
+	});
 });

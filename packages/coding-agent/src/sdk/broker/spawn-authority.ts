@@ -14,6 +14,7 @@ import { canonicalJson } from "./canonical-json";
 
 /** Nested hosted enrollment is disabled; the enrolled top-level parent is the root. */
 export const HOSTED_CHILDREN_PER_ROOT = 4;
+export const HOSTED_CHILDREN_MAX_DEPTH = 2;
 
 export type SpawnClaimV2 = {
 	version: 2;
@@ -21,8 +22,10 @@ export type SpawnClaimV2 = {
 	lifecycleIdentity: string;
 	/** Opaque binding of the raw selector request, retained for catalog-independent replay. */
 	requestBindingMac?: string;
-	/** Persisted before launch, including children without registration/authority yet. */
+	/** Budget owner: the enrolled top-level parent whose capacity and depth cover this child. */
 	parentRootSessionId?: string;
+	/** Immediate hosted parent that owns this claim; distinct from the budget root for nested children. */
+	parentSessionId?: string;
 	bindingMac: string;
 	/** Durable worktree intent and pre-effect ownership, persisted before preparation. */
 	worktree?: SpawnWorktreeIntentV1;
@@ -256,6 +259,7 @@ export type SpawnClaimDecision =
 	| { kind: "terminal_uncertain"; claim: SpawnClaimV2 }
 	| { kind: "idempotency_conflict"; claim: SpawnClaimV2 }
 	| { kind: "capacity"; cap: number }
+	| { kind: "depth"; maxDepth: number }
 	| { kind: "worktree_in_use"; claim: SpawnClaimV2 }
 	| { kind: "managed_key_conflict" };
 
@@ -332,6 +336,7 @@ const CLAIM_KEYS = new Set([
 	"lifecycleIdentity",
 	"requestBindingMac",
 	"parentRootSessionId",
+	"parentSessionId",
 	"bindingMac",
 	"worktree",
 	"state",
@@ -608,6 +613,7 @@ export function isSpawnClaimV2(value: unknown): value is SpawnClaimV2 {
 		isOpaque(claim.claimId) &&
 		isOpaque(claim.lifecycleIdentity) &&
 		(claim.parentRootSessionId === undefined || isOpaque(claim.parentRootSessionId)) &&
+		(claim.parentSessionId === undefined || isOpaque(claim.parentSessionId)) &&
 		(claim.requestBindingMac === undefined ||
 			(typeof claim.requestBindingMac === "string" && /^[0-9a-f]{64}$/i.test(claim.requestBindingMac))) &&
 		/^[0-9a-f]{64}$/i.test(String(claim.bindingMac)) &&
@@ -1093,10 +1099,16 @@ export class SpawnAuthorityStore {
 		requestBindingMac = bindingMac,
 		parentRootSessionId?: string,
 		worktreeIntent?: SpawnWorktreeIntentV1,
+		parentDepth = 0,
+		parentSessionId = parentRootSessionId,
 	): Promise<SpawnClaimDecision> {
 		if (
 			!isOpaque(lifecycleIdentity) ||
 			(parentRootSessionId !== undefined && !isOpaque(parentRootSessionId)) ||
+			(parentSessionId !== undefined && !isOpaque(parentSessionId)) ||
+			!Number.isInteger(parentDepth) ||
+			parentDepth < 0 ||
+			parentDepth > 64 ||
 			(bindingMac !== undefined && !/^[0-9a-f]{64}$/i.test(bindingMac)) ||
 			requestBindingMac === undefined ||
 			!/^[0-9a-f]{64}$/i.test(requestBindingMac) ||
@@ -1113,6 +1125,8 @@ export class SpawnAuthorityStore {
 					if (conflict) return { kind: "worktree_in_use", claim: cloneClaim(conflict) };
 				}
 				if (parentRootSessionId !== undefined) {
+					if (parentDepth >= HOSTED_CHILDREN_MAX_DEPTH)
+						return { kind: "depth", maxDepth: HOSTED_CHILDREN_MAX_DEPTH };
 					let occupied = 0;
 					for (const claim of this.#latest.values()) {
 						const authority = this.#authorities.get(claim.lifecycleIdentity);
@@ -1137,6 +1151,7 @@ export class SpawnAuthorityStore {
 					lifecycleIdentity,
 					requestBindingMac,
 					...(parentRootSessionId === undefined ? {} : { parentRootSessionId }),
+					...(parentSessionId === undefined ? {} : { parentSessionId }),
 					...(worktreeIntent === undefined ? {} : { worktree: { ...worktreeIntent } }),
 					bindingMac,
 					state: "prepared",
@@ -1155,6 +1170,7 @@ export class SpawnAuthorityStore {
 			if (
 				!requestMatches ||
 				current.parentRootSessionId !== parentRootSessionId ||
+				(current.parentSessionId ?? current.parentRootSessionId) !== parentSessionId ||
 				(bindingMac !== undefined &&
 					!timingSafeEqual(Buffer.from(current.bindingMac, "hex"), Buffer.from(bindingMac, "hex")))
 			)
@@ -1238,7 +1254,8 @@ export class SpawnAuthorityStore {
 						authority.claimId !== current.claimId ||
 						authority.lifecycleIdentity !== current.lifecycleIdentity ||
 						(current.parentRootSessionId !== undefined &&
-							(authority.ownerKind !== "parent" || authority.ownerSessionId !== current.parentRootSessionId)) ||
+							(authority.ownerKind !== "parent" ||
+								authority.ownerSessionId !== (current.parentSessionId ?? current.parentRootSessionId))) ||
 						authority.childId !== transition.childId ||
 						authority.closeState !== "active" ||
 						current.childId !== transition.childId ||

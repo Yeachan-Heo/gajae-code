@@ -48,6 +48,9 @@ const REQUIRED_SNIPPETS: Partial<Record<AgentHubShowcaseStateId, string[]>> = {
 	"sessions-completed-task": ["Finished Task is read-only"],
 	"sessions-closed-gjc": ["Last recorded host state", "Host closed; transcript retained."],
 	"sessions-follow-new-output": ["New output — G to follow"],
+	"sessions-print-child": ["Review · print parent"],
+	"sessions-acp-child": ["Review · ACP parent"],
+	"sessions-nested-owner-closing": ["Nested review · depth 2"],
 	"jobs-list": ["CI delivery", "Build watch"],
 	"jobs-detail": ["Build watch", "latest output"],
 	"jobs-confirm": ["No, keep it", "Yes, cancel this monitor"],
@@ -66,6 +69,10 @@ const REQUIRED_SNIPPETS: Partial<Record<AgentHubShowcaseStateId, string[]>> = {
 	"attach-roster": ["Sessions [1]", "detach"],
 	"attach-read-only-scroll": ["Attach transcript line"],
 	"attach-cjk-narrow": ["리뷰 세션", "한국어"],
+	"attach-print-child": ["Review · print parent", "print parent"],
+	"attach-acp-child": ["Review · ACP parent", "editor disconnect"],
+	"attach-pending-permission": ["Pending interactions [3]", "PERMISSION", "Allow once"],
+	"attach-capacity-refusal": ["capacity refused", "Hosted child cap 4 reached"],
 };
 
 async function verifyEntry(
@@ -119,7 +126,10 @@ async function verifyEntry(
 		}
 	} else {
 		expect(terminalAnsi.includes("\x1b["), `${key} unicode-color must preserve SGR sequences`);
-		expect(terminalTxt === Bun.stripANSI(terminalAnsi), `${key} terminal.txt must match stripped ANSI rows`);
+		expect(
+			terminalTxt === Bun.stripANSI(terminalAnsi.replaceAll("\x1b_pi:c\x07", "")),
+			`${key} terminal.txt must match stripped ANSI rows`,
+		);
 	}
 	const textLines = plainLines(terminalTxt);
 	expect(textLines.length === rows, `${key} expected ${rows} lines, got ${textLines.length}`);

@@ -293,6 +293,7 @@ async function createFixture(yaml: string, options: { primaryControlSurface?: "c
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		exitReceipts: 1,
+		acpParentEnrollment: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		incarnation: processIncarnation,

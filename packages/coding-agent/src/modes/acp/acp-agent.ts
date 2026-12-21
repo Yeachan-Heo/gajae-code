@@ -48,7 +48,7 @@ import {
 } from "../../sdk/acp";
 import { hasAcpFinalTextContent, resolveAcpFinalText } from "../../sdk/acp/final-text";
 import type { SessionLifecycleMcpServer } from "../../sdk/acp/mcp";
-import { readBrokerDiscovery } from "../../sdk/broker/discovery";
+import { readAcpParentBootstrap, readBrokerDiscovery } from "../../sdk/broker/discovery";
 import { ensureBroker } from "../../sdk/broker/ensure";
 import { brokerLockRefusalApiMessage, normalizeBrokerLockRefusalError } from "../../sdk/broker/lock-refusal";
 import { canonicalSessionCwd } from "../../sdk/broker/session-index";
@@ -5305,9 +5305,11 @@ export class AcpAgent implements AcpAgentHandlers {
 				await ensureBroker({ agentDir: this.#agentDir });
 				const discovery = await readSdkBrokerDiscovery(this.#agentDir);
 				if (!discovery) throw new AcpSdkAdapterError("unavailable", "SDK broker discovery is unavailable.");
+				const acpBootstrapToken = await readAcpParentBootstrap(this.#agentDir);
 				this.#brokerEndpoint = { connection: pending, url: discovery.url, token: discovery.token };
 				const client = await SdkClient.connect(discovery.url, discovery.token, {
 					...ACP_SESSION_RECONNECT,
+					...(acpBootstrapToken === null ? {} : { acpParentEnrollment: true, acpBootstrapToken }),
 				});
 				const adapter = new AcpSdkAdapter({ client });
 				adapter.onReconnectFailed(() => {

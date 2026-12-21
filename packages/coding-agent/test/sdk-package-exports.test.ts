@@ -92,6 +92,8 @@ describe("SDK package exports", () => {
 		"@gajae-code/coding-agent/sdk/startup-capability.js",
 		"@gajae-code/coding-agent/sdk/providers",
 		"@gajae-code/coding-agent/sdk/providers.js",
+		"@gajae-code/coding-agent/session/primary-control-surface",
+		"@gajae-code/coding-agent/session/primary-control-surface.js",
 	])("rejects resolution of the private %s subpath", async subpath => {
 		const child = Bun.spawn([process.execPath, "-e", `await import(${JSON.stringify(subpath)})`], {
 			cwd: import.meta.dir,
@@ -146,6 +148,8 @@ describe("SDK package exports", () => {
 			"./sdk/startup-capability.js",
 			"./sdk/providers",
 			"./sdk/providers.js",
+			"./session/primary-control-surface",
+			"./session/primary-control-surface.js",
 		] as const)
 			expect(packageJson.exports[subpath]).toBeNull();
 	});

@@ -101,6 +101,10 @@ export interface SdkClientOptions {
 	deadline?: number;
 	/** Optional client capabilities sent in the protocol hello handshake. */
 	capabilities?: readonly string[];
+	/** Request the broker-issued ACP parent-enrollment capability for this connection. */
+	acpParentEnrollment?: boolean;
+	/** Private ACP bootstrap credential; required before the broker issues the capability. */
+	acpBootstrapToken?: string;
 
 	reconnectAttempts?: number;
 	reconnectBackoffMs?: number;
@@ -314,6 +318,9 @@ export class SdkClient {
 	readonly #closeGraceMs: number;
 	readonly #deadline?: number;
 	readonly #capabilities?: readonly string[];
+	readonly #acpParentEnrollment: boolean;
+	readonly #acpBootstrapToken?: string;
+	#acpParentCapability?: string;
 	#currentSocketRecord: Incarnation | null = null;
 	#opening: Cycle | null = null;
 	#cycleGeneration = 0;
@@ -338,6 +345,8 @@ export class SdkClient {
 		this.#deadline =
 			typeof options.deadline === "number" && Number.isFinite(options.deadline) ? options.deadline : undefined;
 		this.#capabilities = options.capabilities;
+		this.#acpParentEnrollment = options.acpParentEnrollment === true;
+		this.#acpBootstrapToken = options.acpBootstrapToken;
 
 		this.#reconnectAttempts = options.reconnectAttempts ?? 3;
 		this.#reconnectBackoffMs = options.reconnectBackoffMs ?? 25;
@@ -438,6 +447,11 @@ export class SdkClient {
 	get supportsIdleRelease(): boolean {
 		const current = this.#currentSocketRecord;
 		return current?.idleReleaseV1 === true && this.#isActive(current);
+	}
+
+	/** Broker-issued capability for ACP parent enrollment on the active connection. */
+	get acpParentCapability(): string | undefined {
+		return this.#acpParentCapability;
 	}
 
 	async control(
@@ -954,6 +968,10 @@ export class SdkClient {
 		try {
 			const url = new URL(this.#url);
 			url.searchParams.set("token", this.#token);
+			if (this.#acpParentEnrollment && this.#acpBootstrapToken) {
+				url.searchParams.set("acpParentEnrollment", "1");
+				url.searchParams.set("acpBootstrap", this.#acpBootstrapToken);
+			}
 			const socket = new WebSocket(url);
 			const incarnation: Incarnation = {
 				generation: ++this.#incarnationGeneration,
@@ -1175,6 +1193,12 @@ export class SdkClient {
 		incarnation.connectionId = connectionId;
 		incarnation.idleReleaseV1 =
 			Array.isArray(frame.capabilities) && frame.capabilities.includes("session.release_idle.v1");
+		this.#acpParentCapability =
+			this.#acpParentEnrollment &&
+			typeof frame.acpParentCapability === "string" &&
+			frame.acpParentCapability.length > 0
+				? frame.acpParentCapability
+				: undefined;
 		this.connectionId = connectionId;
 		incarnation.phase = "active";
 		this.#currentSocketRecord = incarnation;

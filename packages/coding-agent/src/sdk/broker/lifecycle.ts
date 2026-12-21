@@ -759,6 +759,8 @@ export interface SessionLifecycleLaunchRequestBase {
 	spawnProvenance?: SpawnRelationV1;
 	/** Absent means the stock immediate contract; `deferred` prepares the session. */
 	readiness?: SessionLifecycleReadiness;
+	/** Trusted parent-owner enrollment provenance named by the broker launch request. */
+	parentSurface?: "acp";
 	receivedAt: number;
 	requestedReadinessTimeoutMs: number;
 	semanticReadyDeadlineAt: number;
@@ -972,6 +974,7 @@ export function readSessionLifecycleLaunchRequest(
 		(request.worktree !== undefined && !isLifecycleWorktreeTarget(request.worktree)) ||
 		(request.readiness !== undefined && request.readiness !== "immediate" && request.readiness !== "deferred") ||
 		(request.readiness === "deferred" && request.operation !== "session.create") ||
+		(request.parentSurface !== undefined && request.parentSurface !== "acp") ||
 		(request.ephemeral !== undefined && typeof request.ephemeral !== "boolean") ||
 		(request.operation === "session.resume" &&
 			!hasValidTranscriptAuthority(request.sessionPath, request.sessionIdentity)) ||
@@ -1029,6 +1032,7 @@ type SessionLaunch = {
 	coordinatorSidecarKeyId?: string;
 	worktree?: SessionLifecycleWorktreeTarget;
 	readiness?: SessionLifecycleReadiness;
+	parentSurface?: "acp";
 	worktreePlan?: GjcLaunchWorktreePlan;
 };
 
@@ -1975,6 +1979,7 @@ export function prepareSpawnChildHostLaunch(
 		receivedAt?: number;
 		ephemeral?: boolean;
 		spawnProvenance?: SpawnRelationV1;
+		parentSurface?: "acp";
 	},
 ): SpawnChildHostLaunch {
 	const cwd = path.resolve(input.cwd);
@@ -1994,6 +1999,7 @@ export function prepareSpawnChildHostLaunch(
 		...(input.modelId === undefined ? {} : { modelId: input.modelId }),
 		...(input.modelPreset === undefined ? {} : { modelPreset: input.modelPreset }),
 		...(input.spawnProvenance === undefined ? {} : { spawnProvenance: input.spawnProvenance }),
+		...(input.parentSurface === undefined ? {} : { parentSurface: input.parentSurface }),
 	};
 	const cmd = command(broker, input.ephemeral === true);
 	const inherited = sessionHostInheritedEnv(broker, cmd);
@@ -6624,6 +6630,9 @@ async function launchInput(
 	const readiness = input.readiness as SessionLifecycleReadiness | undefined;
 	if (readiness === "deferred" && operation !== "session.create")
 		return fail("invalid_input", "readiness deferred is only supported for session.create.");
+	if (input.parentSurface !== undefined && input.parentSurface !== "acp")
+		return fail("invalid_input", "parentSurface must be acp when present.");
+	const parentSurface = input.parentSurface as "acp" | undefined;
 
 	// Coordinator-correlation env scoped to this designated launch only (#2549).
 	// The coordinator passes these so the broker-spawned runtime writes terminal
@@ -6667,6 +6676,7 @@ async function launchInput(
 			worktree,
 			worktreePlan,
 			...(readiness ? { readiness } : {}),
+			...(parentSurface ? { parentSurface } : {}),
 			...(coordinatorStateDir ? { coordinatorStateDir } : {}),
 			...(coordinatorSessionId ? { coordinatorSessionId } : {}),
 			...(coordinatorSessionBranch ? { coordinatorSessionBranch } : {}),
@@ -6690,6 +6700,7 @@ async function launchInput(
 			...sessionEnv,
 			worktree,
 			worktreePlan,
+			...(parentSurface ? { parentSurface } : {}),
 			...(coordinatorStateDir ? { coordinatorStateDir } : {}),
 			...(coordinatorSessionId ? { coordinatorSessionId } : {}),
 			...(coordinatorSessionBranch ? { coordinatorSessionBranch } : {}),
@@ -6726,6 +6737,7 @@ async function launchInput(
 		...sessionEnv,
 		worktree,
 		worktreePlan,
+		...(parentSurface ? { parentSurface } : {}),
 		...(coordinatorStateDir ? { coordinatorStateDir } : {}),
 		...(coordinatorSessionId ? { coordinatorSessionId } : {}),
 		...(coordinatorSessionBranch ? { coordinatorSessionBranch } : {}),
@@ -7894,6 +7906,7 @@ async function executeLifecycleResponse(
 			...(launch.mcpServers ? { mcpServers: launch.mcpServers } : {}),
 			...(launch.worktree ? { worktree: launch.worktree } : {}),
 			...(launch.readiness ? { readiness: launch.readiness } : {}),
+			...(launch.parentSurface ? { parentSurface: launch.parentSurface } : {}),
 			...coordinatorSidecarTarget,
 			...(launch.coordinatorSessionId ? { coordinatorSessionId: launch.coordinatorSessionId } : {}),
 			...(launch.coordinatorSessionBranch ? { coordinatorSessionBranch: launch.coordinatorSessionBranch } : {}),

@@ -12,15 +12,21 @@ import * as mcpClient from "../src/runtime-mcp/client";
 import { computeMCPImplementationIdentity } from "../src/runtime-mcp/pool-key";
 import { MCPTool } from "../src/runtime-mcp/tool-bridge";
 import type { MCPServerConnection, MCPToolDefinition } from "../src/runtime-mcp/types";
+import { HOSTED_CHILDREN_MAX_DEPTH } from "../src/sdk/broker/spawn-authority";
 import {
 	credentialStoreFingerprint,
+	hostedChildToolAllowlist,
 	type InheritedContext,
 	type InheritedContextBinding,
 	InheritedContextGate,
 	inheritedContextFrame,
 	isInheritedContext,
 	isInheritedLaunchBinding,
+	isInheritedRuntimeAuth,
+	MAX_SEALED_RUNTIME_AUTH_CIPHERTEXT_CHARS,
+	openRuntimeAuth,
 	scopedSeedAbortInput,
+	sealRuntimeAuth,
 } from "../src/sdk/inherited-context";
 import { AgentSession } from "../src/session/agent-session";
 import { convertToLlm } from "../src/session/messages";
@@ -60,12 +66,24 @@ function gate(enableMcpAutoload = true) {
 }
 
 describe("private inherited context", () => {
+	it("includes subsession in signed child tools only while the child may spawn within the root depth budget", () => {
+		const active = ["read", "write", "bash", "subsession", "goal"];
+		expect(hostedChildToolAllowlist(active, 1, false)).toEqual(["read", "write", "bash", "subsession", "goal"]);
+		expect(hostedChildToolAllowlist(active, 1, true)).toEqual(["read", "write", "bash", "subsession"]);
+		expect(hostedChildToolAllowlist(active, HOSTED_CHILDREN_MAX_DEPTH, false)).toEqual([
+			"read",
+			"write",
+			"bash",
+			"goal",
+		]);
+	});
+
 	it("rejects missing or malformed MCP policy before launch and installation", () => {
 		for (const enableMcpAutoload of [undefined, null, "false", 0]) {
 			expect(isInheritedLaunchBinding({ ...binding, credentialRowId: 1, enableMcpAutoload })).toBe(false);
 			expect(isInheritedContext({ ...context, enableMcpAutoload })).toBe(false);
 		}
-		expect(isInheritedLaunchBinding({ ...binding, enableMcpAutoload: true })).toBe(false);
+		expect(isInheritedLaunchBinding({ ...binding, enableMcpAutoload: true })).toBe(true);
 		for (const credentialRowId of [undefined, null, 0, -1, 1.5]) {
 			if (credentialRowId !== undefined) {
 				const sample = { ...binding, enableMcpAutoload: true, credentialRowId };
@@ -417,6 +435,24 @@ describe("private inherited context", () => {
 		expect(child.installed).toBe(true);
 	});
 
+	it("authenticates nested lineage and client-only capability metadata", () => {
+		const lineage: InheritedContext = {
+			...context,
+			rootSessionId: "root-session-lineage",
+			depth: 1,
+			clientOnlyCapabilities: ["permission", "fs.readTextFile"],
+		};
+		expect(isInheritedContext(lineage)).toBe(true);
+		const child = gate();
+		const frame = inheritedContextFrame(key, binding, lineage);
+		expect(child.install({ ...frame, context: { ...lineage, depth: 2 } })).toBe(false);
+		expect(child.install(inheritedContextFrame(key, binding, lineage))).toBe(true);
+		const installed = child.context;
+		expect(installed?.rootSessionId).toBe("root-session-lineage");
+		expect(installed?.depth).toBe(1);
+		expect(installed?.clientOnlyCapabilities).toEqual(["permission", "fs.readTextFile"]);
+	});
+
 	it("a missing installation expires closed and cannot be revived by a delayed valid frame", async () => {
 		const child = gate();
 		expect(await child.awaitInstallation(0)).toBe(false);
@@ -573,6 +609,73 @@ describe("private inherited context", () => {
 		} finally {
 			parent.close();
 			child?.close();
+		}
+	});
+
+	it("sealed runtime credential handoff authenticates a child only after exact frame installation", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-runtime-auth-"));
+		const parent = await AuthStorage.create(path.join(root, "parent.db"));
+		const childAuth = await AuthStorage.create(path.join(root, "child.db"));
+		const previous = process.env.OPENAI_API_KEY;
+		try {
+			process.env.OPENAI_API_KEY = "broker-ambient-secret";
+			parent.setRuntimeApiKey("openai", "runtime-secret-do-not-echo");
+			const handoff = parent.exportRuntimeCredentialHandoff("openai");
+			expect(handoff).toEqual({ kind: "api_key", provider: "openai", apiKey: "runtime-secret-do-not-echo" });
+			const sealed = sealRuntimeAuth(key, handoff!);
+			expect(openRuntimeAuth(key, sealed)).toEqual(handoff);
+			expect(openRuntimeAuth("c".repeat(64), sealed)).toBeUndefined();
+			const runtimeContext: InheritedContext = {
+				...context,
+				agentDir: root,
+				auth: "runtime",
+				runtimeAuth: sealed,
+			};
+			expect(isInheritedContext(runtimeContext)).toBe(true);
+			expect(JSON.stringify(runtimeContext)).not.toContain("runtime-secret-do-not-echo");
+			const child = new InheritedContextGate(key, { ...binding, enableMcpAutoload: true }, root, context.modelId);
+			child.bindCredentialStore("persisted-store");
+			const installed = Promise.withResolvers<unknown>();
+			child.onInstall((_context, runtimeAuth) => installed.resolve(runtimeAuth));
+			expect(child.install(inheritedContextFrame(key, binding, runtimeContext))).toBe(true);
+			expect(await installed.promise).toEqual(handoff);
+
+			await childAuth.set("openai", { type: "api_key", key: "!printf command-backed-secret" });
+			childAuth.requirePersistedCredentials("openai");
+			childAuth.setRuntimeApiKey("openai", "runtime-secret-do-not-echo");
+			await expect(childAuth.getApiKey("openai")).rejects.toThrow("persisted auth login");
+			childAuth.allowInheritedRuntimeAuth("openai", "api_key");
+			expect(await childAuth.getApiKey("openai")).toBe("runtime-secret-do-not-echo");
+			await expect(childAuth.peekApiKey("openai")).resolves.toBe("runtime-secret-do-not-echo");
+		} finally {
+			parent.close();
+			childAuth.close();
+			if (previous === undefined) delete process.env.OPENAI_API_KEY;
+			else process.env.OPENAI_API_KEY = previous;
+		}
+	});
+
+	it("seals large runtime API keys within the validated ciphertext ceiling", () => {
+		for (const size of [13 * 1024, 32_768]) {
+			const runtimeAuth = { kind: "api_key" as const, provider: "openai", apiKey: "a".repeat(size) };
+			expect(isInheritedRuntimeAuth(runtimeAuth)).toBe(true);
+			const sealed = sealRuntimeAuth(key, runtimeAuth);
+			expect(sealed.ciphertext.length).toBeLessThanOrEqual(MAX_SEALED_RUNTIME_AUTH_CIPHERTEXT_CHARS);
+			const runtimeContext: InheritedContext = {
+				...context,
+				auth: "runtime",
+				runtimeAuth: sealed,
+			};
+			expect(isInheritedContext(runtimeContext)).toBe(true);
+			expect(openRuntimeAuth(key, sealed)).toEqual(runtimeAuth);
+		}
+	});
+
+	it("rejects runtime credentials beyond the sealed handoff limit before handoff", () => {
+		for (const apiKey of ["a".repeat(32_769), "\u0001".repeat(32_768)]) {
+			const runtimeAuth = { kind: "api_key" as const, provider: "openai", apiKey };
+			expect(isInheritedRuntimeAuth(runtimeAuth)).toBe(false);
+			expect(() => sealRuntimeAuth(key, runtimeAuth)).toThrow("sealed handoff limit");
 		}
 	});
 

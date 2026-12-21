@@ -1377,6 +1377,11 @@ export interface AuthCredentialSelector {
 	value: string;
 }
 
+export type RuntimeCredentialHandoff =
+	| { kind: "api_key"; provider: string; apiKey: string }
+	| { kind: "credential_selector"; provider: string; selector: AuthCredentialSelector }
+	| { kind: "preferred_credential_selector"; provider: string; selector: AuthCredentialSelector };
+
 /**
  * Whether an OAuth credential belongs to the organization named by an `org:`
  * selector value: the organization id, or its display name (case-insensitive).
@@ -1792,6 +1797,8 @@ export class AuthStorage {
 	#persistedCredentialsRequired = false;
 	#persistedCredentialProvider: string | undefined;
 	#persistedCredentialRowId: number | undefined;
+	#inheritedRuntimeAuthProviders = new Set<string>();
+	#inheritedRuntimeApiKeyProviders = new Set<string>();
 	#configOverrides: Map<string, string> = new Map();
 	/** Effective config override registrations, including owner-scoped model registries. */
 	#configOverrideRegistrations: Map<string, Map<object, ConfigApiKeyRegistration>> = new Map();
@@ -2704,6 +2711,22 @@ export class AuthStorage {
 		return Boolean(this.#runtimeOverrides.get(resolveOAuthStorageProvider(provider)));
 	}
 
+	/** Private snapshot for a parent to hand off to a hosted child; never persisted or logged. */
+	exportRuntimeCredentialHandoff(provider: string, sessionId?: string): RuntimeCredentialHandoff | undefined {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const runtimeKey = this.#runtimeOverrides.get(storageProvider);
+		if (runtimeKey) return { kind: "api_key", provider: storageProvider, apiKey: runtimeKey };
+		const selector = this.#getCredentialSelector(storageProvider, undefined, sessionId);
+		if (selector) {
+			return { kind: "credential_selector", provider: storageProvider, selector: { ...selector } };
+		}
+		const preferred = this.#runtimePreferredCredentialSelectors.get(storageProvider);
+		if (preferred) {
+			return { kind: "preferred_credential_selector", provider: storageProvider, selector: { ...preferred } };
+		}
+		return undefined;
+	}
+
 	/** Whether this storage only permits persisted credentials for its bound provider. */
 	get persistedCredentialsRequired(): boolean {
 		return this.#persistedCredentialsRequired;
@@ -2727,23 +2750,38 @@ export class AuthStorage {
 		this.#persistedCredentialProvider = canonical;
 	}
 
+	/** Permit credentials explicitly installed by a sealed inherited-context handoff. */
+	allowInheritedRuntimeAuth(
+		provider: string,
+		kind: "api_key" | "credential_selector" | "preferred_credential_selector",
+	): void {
+		const canonical = resolveOAuthStorageProvider(provider);
+		this.#inheritedRuntimeAuthProviders.add(canonical);
+		if (kind === "api_key") this.#inheritedRuntimeApiKeyProviders.add(canonical);
+	}
+
 	assertPersistedCredentialContext(provider: string, sessionId?: string, owner?: object): void {
 		provider = resolveOAuthStorageProvider(provider);
+		const inheritedRuntimeAllowed = this.#inheritedRuntimeAuthProviders.has(provider);
+		const runtimeKey = this.hasRuntimeApiKey(provider);
+		const inheritedRuntimeApiKey = runtimeKey && this.#inheritedRuntimeApiKeyProviders.has(provider);
+		const effectiveSelector = this.hasEffectiveCredentialSelector(provider, sessionId);
+		const preferredSelector = this.hasRuntimePreferredCredentialSelector(provider);
+		const credentials = this.#getCredentialsForProvider(provider);
+		const hasRuntimeAuthority = runtimeKey || effectiveSelector || preferredSelector;
 		if (
 			(this.#persistedCredentialProvider !== undefined && this.#persistedCredentialProvider !== provider) ||
-			this.hasRuntimeApiKey(provider) ||
-			this.hasEffectiveCredentialSelector(provider, sessionId) ||
-			this.hasRuntimePreferredCredentialSelector(provider) ||
+			(!inheritedRuntimeAllowed && hasRuntimeAuthority) ||
 			(this.#persistedCredentialRowId !== undefined &&
 				!this.#getStoredCredentials(provider).some(entry => entry.id === this.#persistedCredentialRowId)) ||
 			this.#hasConfigOverride(provider, owner) ||
-			this.#getCredentialsForProvider(provider).length === 0 ||
-			this.#getCredentialsForProvider(provider).some(
-				credential => credential.type === "api_key" && isStoredApiKeyReference(credential.key),
-			)
+			(!inheritedRuntimeApiKey &&
+				credentials.some(credential => credential.type === "api_key" && isStoredApiKeyReference(credential.key))) ||
+			(!inheritedRuntimeAllowed && credentials.length === 0) ||
+			(inheritedRuntimeAllowed && !hasRuntimeAuthority && credentials.length === 0)
 		)
 			throw new Error(
-				"Hosted children require persisted auth login without runtime keys, selectors or command-backed credentials.",
+				"Hosted children require persisted auth login or sealed inherited runtime credentials without command-backed credentials.",
 			);
 	}
 
@@ -8181,7 +8219,10 @@ export class AuthStorage {
 		provider = resolveOAuthStorageProvider(provider);
 		if (this.#persistedCredentialsRequired) {
 			this.assertPersistedCredentialContext(provider, options?.sessionId, options?.owner);
-			if (options?.credentialSelector || options?.preferredCredentialSelector)
+			if (
+				(options?.credentialSelector || options?.preferredCredentialSelector) &&
+				!this.#inheritedRuntimeAuthProviders.has(provider)
+			)
 				throw new Error("Hosted children require persisted auth without runtime selectors.");
 		}
 		const runtimeKey = this.#runtimeOverrides.get(provider);
@@ -8336,7 +8377,10 @@ export class AuthStorage {
 		provider = resolveOAuthStorageProvider(provider);
 		if (this.#persistedCredentialsRequired) {
 			this.assertPersistedCredentialContext(provider, sessionId, options?.owner);
-			if (options?.credentialSelector || options?.preferredCredentialSelector)
+			if (
+				(options?.credentialSelector || options?.preferredCredentialSelector) &&
+				!this.#inheritedRuntimeAuthProviders.has(provider)
+			)
 				throw new Error("Hosted children require persisted auth without runtime selectors.");
 		}
 		const selectedCredential = this.#resolveSelectedStoredCredential(provider, options, sessionId);
@@ -8515,7 +8559,10 @@ export class AuthStorage {
 		provider = resolveOAuthStorageProvider(provider);
 		if (this.#persistedCredentialsRequired) {
 			this.assertPersistedCredentialContext(provider, sessionId, options?.owner);
-			if (options?.credentialSelector || options?.preferredCredentialSelector)
+			if (
+				(options?.credentialSelector || options?.preferredCredentialSelector) &&
+				!this.#inheritedRuntimeAuthProviders.has(provider)
+			)
 				throw new Error("Hosted children require persisted auth without runtime selectors.");
 		}
 		// Runtime / config overrides intentionally short-circuit OAuth: when the

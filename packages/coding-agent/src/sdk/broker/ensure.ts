@@ -742,6 +742,7 @@ export function isBrokerGenerationCompatible(discovery: BrokerDiscovery | null):
 	if (discovery.filtersSessionEnv !== 1) return false;
 	if (discovery.filtersEmbeddedLaunchEnv !== 1) return false;
 	if (discovery.exitReceipts !== 1) return false;
+	if (discovery.acpParentEnrollment !== 1) return false;
 	return discovery.packageGeneration === resolveExpectedBrokerGeneration();
 }
 
