@@ -1490,6 +1490,71 @@ describe("SDK preference controls", () => {
 		}
 	});
 
+	it("keeps project-sourced profile provenance across reopen restore and does not materialize its roles globally", async () => {
+		const f = await fixture(true);
+		const third: Model = { ...first, id: "nested/third", name: "Third" };
+		const globalProfile = firstDefaultProfile;
+		const projectProfile: ModelProfileDefinition = {
+			name: "fixture/project-default-profile",
+			source: "user",
+			requiredProviders: ["fixture"],
+			modelMapping: {
+				default: "fixture/nested/third:high",
+				executor: "fixture/nested/third:low",
+				planner: "fixture/nested/third:high",
+			},
+		};
+		installProfiles(f, globalProfile, projectProfile);
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third]);
+		await f.controls.selectProfile({ name: globalProfile.name, scope: "global" });
+		await f.controls.selectModel({
+			provider: "fixture",
+			modelId: "nested/second",
+			scope: "session",
+			preserveGlobalProfile: true,
+		});
+		const sessionFile = f.session.sessionFile;
+		if (!sessionFile) throw new Error("Expected durable session file");
+		await f.session.sessionManager.flush();
+		await fs.mkdir(path.join(f.cwd, ".gjc"), { recursive: true });
+		await Bun.write(
+			path.join(f.cwd, ".gjc", "config.yml"),
+			YAML.stringify({ modelProfile: { default: projectProfile.name } }),
+		);
+		const { session, manager, settings } = await reopenSession(f, sessionFile);
+		try {
+			expect(settings.get("modelProfile.default")).toBe(projectProfile.name);
+			expect(settings.getGlobal("modelProfile.default")).toBe(globalProfile.name);
+			await session.newSession();
+			expect(session.model).toBe(third);
+			expect(session.getActiveModelProfile()).toBe(projectProfile.name);
+			expect(session.getMaterializableModelProfile()).toBeUndefined();
+			const globalBefore = await globalConfig(f);
+			const ownershipBefore = readDurableModelProfileOwnership(settings);
+			const controls = createSdkPreferenceControls(session);
+			try {
+				const selected = await controls.selectModel({
+					provider: "fixture",
+					modelId: "nested/third",
+					scope: "session",
+				});
+				expect(selected).toMatchObject({ scope: "session", durability: "session", applied: true });
+				const role = await controls.setRole({ role: "executor", modelId: "fixture/nested/second" });
+				expect(role).toMatchObject({ role: "executor", scope: "session", durability: "session", applied: true });
+			} finally {
+				controls.dispose();
+			}
+			expect(await globalConfig(f)).toEqual(globalBefore);
+			expect(readDurableModelProfileOwnership(settings)).toEqual(ownershipBefore);
+			expect(settings.getGlobal("modelProfile.default")).toBe(globalProfile.name);
+		} finally {
+			await session.dispose();
+			await manager.close();
+			await settings.close();
+		}
+	});
+
 	it("keeps the effective proxy default and roles when a preserved pick starts a new session under proxyMode always", async () => {
 		const f = await fixture(true);
 		const direct: Model = {
@@ -1616,10 +1681,8 @@ describe("SDK preference controls", () => {
 		const sessionFile = f.session.sessionFile!;
 		await f.session.sessionManager.flush();
 		const { session, manager, settings } = await reopenSession(f, sessionFile);
-		let release!: () => void;
-		const gate = new Promise<void>(resolve => (release = resolve));
-		let entered!: () => void;
-		const started = new Promise<void>(resolve => (entered = resolve));
+		const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+		const { promise: started, resolve: entered } = Promise.withResolvers<void>();
 		let blocked = false;
 		vi.spyOn(f.registry, "getApiKeyForProvider").mockImplementation(async () => {
 			if (!blocked) {
@@ -1664,10 +1727,8 @@ describe("SDK preference controls", () => {
 		if (!sessionFile) throw new Error("Expected durable session file");
 		await f.session.sessionManager.flush();
 		const { session, manager, settings } = await reopenSession(f, sessionFile);
-		let release!: () => void;
-		const gate = new Promise<void>(resolve => (release = resolve));
-		let entered!: () => void;
-		const started = new Promise<void>(resolve => (entered = resolve));
+		const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+		const { promise: started, resolve: entered } = Promise.withResolvers<void>();
 		let blocked = false;
 		vi.spyOn(f.registry, "getApiKey").mockImplementation(async () => {
 			if (!blocked) {
@@ -1717,10 +1778,8 @@ describe("SDK preference controls", () => {
 		const f = await fixture(true);
 		const third = await preparePreservedProfileRestoreFixture(f);
 		expect(f.session.getActiveModelProfile()).toBe(firstDefaultProfile.name);
-		let release!: () => void;
-		const gate = new Promise<void>(resolve => (release = resolve));
-		let entered!: () => void;
-		const started = new Promise<void>(resolve => (entered = resolve));
+		const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+		const { promise: started, resolve: entered } = Promise.withResolvers<void>();
 		let blocked = false;
 		vi.spyOn(f.registry, "getApiKey").mockImplementation(async () => {
 			if (!blocked) {
@@ -1759,10 +1818,8 @@ describe("SDK preference controls", () => {
 		const f = await fixture(true);
 		const third = await preparePreservedProfileRestoreFixture(f);
 		expect(f.session.getActiveModelProfile()).toBe(firstDefaultProfile.name);
-		let release!: () => void;
-		const gate = new Promise<void>(resolve => (release = resolve));
-		let entered!: () => void;
-		const started = new Promise<void>(resolve => (entered = resolve));
+		const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+		const { promise: started, resolve: entered } = Promise.withResolvers<void>();
 		let blocked = false;
 		vi.spyOn(f.registry, "getApiKey").mockImplementation(async () => {
 			if (!blocked) {
@@ -2005,6 +2062,39 @@ describe("SDK preference controls", () => {
 		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/first"]);
 	});
 
+	it("keeps the successor blocked when a tool transition cleanup fails after adoption", async () => {
+		const f = await fixture(true);
+		await preparePreservedProfileRestoreFixture(f);
+		const previousSessionId = f.session.sessionManager.getSessionId();
+		const providerSessionId = f.session.sessionId;
+		let cleanupAttempts = 0;
+		const unregister = f.session.registerToolSessionTransitionCleanup(() => {
+			cleanupAttempts += 1;
+			if (cleanupAttempts === 1) throw new Error("post-adoption cleanup failed once");
+		});
+		try {
+			await expect(f.session.newSession()).rejects.toThrow("Tool session transition cleanup failed");
+			expect(cleanupAttempts).toBe(1);
+			expect(f.session.sessionManager.getSessionId()).not.toBe(previousSessionId);
+			expect(f.session.sessionId).toBe(providerSessionId);
+			const requests: Model[] = [];
+			f.session.agent.streamFn = model => {
+				requests.push(model);
+				return successfulStream(model);
+			};
+			await expect(f.session.prompt("blocked after cleanup failure")).rejects.toMatchObject({ code: "busy" });
+			await expect(f.session.newSession()).resolves.toBe(true);
+			expect(f.session.model).toBe(first);
+			expect(f.session.getActiveModelProfile()).toBe(firstDefaultProfile.name);
+			requests.length = 0;
+			await f.session.prompt("admitted after cleanup recovery");
+			await f.session.waitForIdle();
+			expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/first"]);
+		} finally {
+			unregister();
+		}
+	});
+
 	it("keeps a sibling's same-valued role override when a stale restore rolls back", async () => {
 		const f = await fixture(true);
 		const third: Model = { ...first, id: "nested/third", name: "Third" };
@@ -2043,10 +2133,8 @@ describe("SDK preference controls", () => {
 		await f.session.sessionManager.flush();
 		const { session, manager, settings } = await reopenSession(f, sessionFile);
 		const originalSyncEagerDelegation = session.syncEagerDelegation.bind(session);
-		let release!: () => void;
-		const gate = new Promise<void>(resolve => (release = resolve));
-		let entered!: () => void;
-		const started = new Promise<void>(resolve => (entered = resolve));
+		const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+		const { promise: started, resolve: entered } = Promise.withResolvers<void>();
 		let blocked = false;
 		vi.spyOn(session, "syncEagerDelegation").mockImplementation(async () => {
 			if (!blocked) {
@@ -2085,6 +2173,90 @@ describe("SDK preference controls", () => {
 			await session.dispose();
 			await manager.close();
 			await settings.close();
+		}
+	});
+
+	it("preserves a sibling preset's same-valued role during new-session cleanup delay and failure", async () => {
+		for (const outcome of ["delayed", "failed"] as const) {
+			const f = await fixture(true);
+			const third: Model = { ...first, id: "nested/third", name: "Third" };
+			const sourceProfile: ModelProfileDefinition = {
+				name: "fixture/same-role-source",
+				source: "user",
+				requiredProviders: ["fixture"],
+				modelMapping: {
+					default: "fixture/first:high",
+					executor: "fixture/first:low",
+					planner: "fixture/nested/second:high",
+				},
+			};
+			const siblingProfile: ModelProfileDefinition = {
+				name: "fixture/same-role-sibling",
+				source: "user",
+				requiredProviders: ["fixture"],
+				modelMapping: {
+					default: "fixture/nested/third:high",
+					executor: "fixture/first:low",
+					planner: "fixture/nested/second:high",
+				},
+			};
+			installProfiles(f, sourceProfile, siblingProfile);
+			vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third]);
+			vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third]);
+			await f.controls.selectProfile({ name: sourceProfile.name, scope: "global" });
+			await f.controls.selectModel({
+				provider: "fixture",
+				modelId: "nested/second",
+				scope: "session",
+				preserveGlobalProfile: true,
+			});
+			const sibling = createSession(f.settings, f.registry, SessionManager.inMemory(f.cwd));
+			f.sessions.push(sibling);
+			const siblingControls = createSdkPreferenceControls(sibling);
+			try {
+				await siblingControls.selectProfile({ name: siblingProfile.name, scope: "global" });
+			} finally {
+				siblingControls.dispose();
+			}
+			const readSiblingRole = () => ({
+				override: structuredClone(f.settings.getOverride("task.agentModelOverrides")),
+				planner: sibling.resolveRoleModelWithThinking("planner"),
+			});
+			const expectedSiblingRole = {
+				override: { planner: expect.stringContaining("fixture/nested/second") },
+				planner: { model: second, thinkingLevel: Effort.High },
+			};
+			expect(readSiblingRole()).toMatchObject(expectedSiblingRole);
+			if (outcome === "delayed") {
+				const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+				const { promise: started, resolve: entered } = Promise.withResolvers<void>();
+				let blocked = false;
+				vi.spyOn(f.registry, "getApiKeyForProvider").mockImplementation(async () => {
+					if (!blocked) {
+						blocked = true;
+						entered();
+						await gate;
+					}
+					return "fixture-key";
+				});
+				const transition = f.session.newSession();
+				try {
+					await started;
+					expect(readSiblingRole()).toMatchObject(expectedSiblingRole);
+				} finally {
+					release();
+				}
+				await expect(transition).resolves.toBe(true);
+				expect(readSiblingRole()).toMatchObject(expectedSiblingRole);
+			} else {
+				const available = vi.spyOn(f.registry, "getAvailable").mockReturnValue([]);
+				const all = vi.spyOn(f.registry, "getAll").mockReturnValue([]);
+				await expect(f.session.newSession()).rejects.toThrow(/No usable model/);
+				expect(readSiblingRole().override).toMatchObject(expectedSiblingRole.override);
+				available.mockReturnValue([first, second, third]);
+				all.mockReturnValue([first, second, third]);
+				expect(readSiblingRole()).toMatchObject(expectedSiblingRole);
+			}
 		}
 	});
 
@@ -2209,6 +2381,7 @@ describe("SDK preference controls", () => {
 			"fixture/first",
 			"fixture/nested/third",
 		]);
+		expect(switches).toEqual([]);
 		switches.length = 0;
 		await f.session.prompt("unavailable one");
 		await f.session.waitForIdle();
@@ -2224,10 +2397,7 @@ describe("SDK preference controls", () => {
 		requests.length = 0;
 		await f.session.prompt("profile candidate fails");
 		await f.session.waitForIdle();
-		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual([
-			"fixture/first",
-			"fixture/nested/third",
-		]);
+		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/first", "fixture/nested/third"]);
 		expect(f.session.model).toBe(third);
 		expect(switches).toEqual([expect.objectContaining({ from: "fixture/first", to: "fixture/nested/third" })]);
 		f.settings.set("retry.fallbackRevertPolicy", "never");
@@ -2238,6 +2408,63 @@ describe("SDK preference controls", () => {
 		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/nested/third"]);
 		expect(switches).toHaveLength(switchCount);
 		expect(f.session.model).toBe(third);
+	});
+
+	it("skips a catalog-present Settings default whose credential fails and reports the recovery switch", async () => {
+		const f = await fixture(true);
+		const alt: Model = { ...first, id: "alt", name: "Alt", provider: "fixture-alt" };
+		const third: Model = { ...first, id: "nested/third", name: "Third", provider: "fixture-blocked" };
+		const chainProfile: ModelProfileDefinition = {
+			name: "fixture/auth-failing-default-profile",
+			source: "user",
+			requiredProviders: ["fixture"],
+			modelMapping: {
+				default: "fixture-alt/alt",
+				executor: "fixture/first:low",
+				planner: "fixture/first:low",
+			},
+		};
+		installProfiles(f, chainProfile);
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, alt, third]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, alt, third]);
+		await f.controls.selectProfile({ name: chainProfile.name, scope: "global" });
+		f.settings.setGlobalModelRole("default", "fixture-blocked/nested/third");
+		await f.settings.flush();
+		await f.controls.selectModel({
+			provider: "fixture-blocked",
+			modelId: "nested/third",
+			scope: "session",
+			preserveGlobalProfile: true,
+		});
+		vi.spyOn(f.registry, "getApiKey").mockImplementation(async model =>
+			model.provider === "fixture" ? "fixture-key" : undefined,
+		);
+		vi.spyOn(f.registry, "getApiKeyForProvider").mockImplementation(async provider =>
+			provider === "fixture" ? "fixture-key" : undefined,
+		);
+		const switches: Array<Extract<AgentSessionEvent, { type: "model_fallback_switched" }>> = [];
+		f.session.subscribe(event => {
+			if (event.type === "model_fallback_switched") switches.push(event);
+		});
+		const switchesBeforeRestore = switches.length;
+		await f.session.newSession();
+		expect(f.session.model).toBe(first);
+		const runtime = f.session.getDefaultFallbackRuntimeState();
+		expect(runtime.chain.entries[runtime.controller.activeIndex]).toContain("fixture/first");
+		const restoreSwitches = switches.slice(switchesBeforeRestore);
+		expect(restoreSwitches.at(-1)).toMatchObject({
+			type: "model_fallback_switched",
+			to: expect.stringContaining("fixture/first"),
+			activeIndex: runtime.controller.activeIndex,
+		});
+		const requests: Model[] = [];
+		f.session.agent.streamFn = model => {
+			requests.push(model);
+			return successfulStream(model);
+		};
+		await f.session.prompt("first request after authenticated fallback");
+		await f.session.waitForIdle();
+		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/first"]);
 	});
 
 	it("does not resolve raw profile providers after required proxy validation fails during restore", async () => {
@@ -2287,6 +2514,66 @@ describe("SDK preference controls", () => {
 			await session.dispose();
 			await manager.close();
 			await settings.close();
+		}
+	});
+
+	it("revalidates the current required proxy policy during live preserved restore", async () => {
+		for (const proxyCase of [
+			{ provider: "missing-proxy", configured: ["litellm"], unauthenticated: undefined },
+			{ provider: "openrouter", configured: ["litellm", "openrouter"], unauthenticated: "openrouter" },
+		] as const) {
+			const f = await fixture(true);
+			const third: Model = { ...first, id: "nested/third", name: "Third" };
+			const direct: Model = {
+				...first,
+				id: "grok-4.3",
+				name: "Grok",
+				provider: "xai",
+				thinking: { mode: "effort", minLevel: Effort.Low, maxLevel: Effort.XHigh },
+			};
+			const proxied: Model = { ...direct, id: "xai/grok-4.3", name: "Proxied Grok", provider: "litellm" };
+			const proxyProfile: ModelProfileDefinition = {
+				name: "proxy-grok",
+				source: "builtin",
+				requiredProviders: ["xai"],
+				modelMapping: { default: "xai/grok-4.3:medium", executor: "xai/grok-4.3:high" },
+			};
+			installProfiles(f, proxyProfile);
+			vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third, direct, proxied]);
+			vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third, direct, proxied]);
+			vi.spyOn(f.registry, "getConfiguredProviderIds").mockReturnValue([...proxyCase.configured]);
+			f.settings.set("modelProfile.proxyProvider", "litellm");
+			f.settings.set("modelProfile.proxyMode", "always");
+			await f.settings.flush();
+			const profilePick = await f.controls.selectProfile({ name: proxyProfile.name, scope: "global" });
+			expect(profilePick).toMatchObject({ scope: "global", durability: "persisted", applied: true });
+			await f.controls.selectModel({
+				provider: "fixture",
+				modelId: "nested/third",
+				scope: "session",
+				preserveGlobalProfile: true,
+			});
+			f.settings.setGlobalModelRole("default", "fixture/nested/third");
+			f.settings.set("modelProfile.proxyProvider", proxyCase.provider);
+			await f.settings.flush();
+			if (proxyCase.unauthenticated) {
+				vi.spyOn(f.registry, "getApiKeyForProvider").mockImplementation(async provider =>
+					provider === proxyCase.unauthenticated ? undefined : "fixture-key",
+				);
+			}
+			const requests: Model[] = [];
+			f.session.agent.streamFn = model => {
+				requests.push(model);
+				return successfulStream(model);
+			};
+			await f.session.newSession();
+			expect(f.session.model).toMatchObject({ provider: "fixture", id: "nested/third" });
+			const entries = f.session.getConfiguredModelChainState("default")?.entries ?? [];
+			expect(entries).not.toContain("xai/grok-4.3:medium");
+			expect(entries).not.toContain("litellm/xai/grok-4.3:medium");
+			await f.session.prompt("request after live proxy revalidation");
+			await f.session.waitForIdle();
+			expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/nested/third"]);
 		}
 	});
 

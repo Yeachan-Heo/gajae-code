@@ -3397,6 +3397,8 @@ export interface AgentSessionProfileInstalledOverrideState {
 	configuredDefaultChain?: readonly string[];
 	preProfileModel: Model | undefined;
 	projectSourcedActivation?: boolean;
+	modelRolesOverrideRevision?: symbol;
+	agentModelOverridesOverrideRevision?: symbol;
 	activationRoleWrites?: Readonly<Record<string, number>>;
 	activationDurableModelRoles?: Readonly<Record<string, ModelSelectorValue>>;
 	activationDurableAgentModelOverrides?: Readonly<Record<string, ModelSelectorValue>>;
@@ -3412,6 +3414,7 @@ interface RestoredProfileRuntimeBindingPublication {
 	previousAgentModelOverridesOverride: Record<string, ModelSelectorValue> | undefined;
 	previousActiveModelProfile: string | undefined;
 	previousActivatedModelProfile: string | undefined;
+	previousProjectSourcedActivation: boolean;
 	previousProfileInstalledOverrideState: AgentSessionProfileInstalledOverrideState;
 }
 
@@ -3771,6 +3774,8 @@ export class AgentSession {
 	#activeProfileInstalledAgentOverrides = new Map<string, ModelSelectorValue | undefined>();
 	#activeProfileInstalledRoleValues = new Map<string, ModelSelectorValue>();
 	#activeProfileInstalledAgentOverrideValues = new Map<string, ModelSelectorValue>();
+	#activeProfileModelRolesOverrideRevision: symbol | undefined;
+	#activeProfileAgentModelOverridesOverrideRevision: symbol | undefined;
 	#activeProfileActivationRoleWrites: Record<string, number> = {};
 	#activeProfileActivationDurableRoles:
 		| {
@@ -25294,14 +25299,16 @@ export class AgentSession {
 				// Only this transition's prepared successor counts as its own adoption,
 				// including when the manager adopts and then throws during retirement.
 				if (
-					auditSource &&
 					this.sessionManager === transcript &&
 					transcript.getSessionId() === prepared.sessionId &&
 					transcript.getSessionFile() === prepared.sessionFile
 				) {
-					this.#adoptedAuditIdentity = captureFreshAuditTransitionIdentity(transcript);
-					this.#auditRuntimeNeedsInitialization = true;
-					this.#commitSessionTransition();
+					if (restoreSessionLocalModel) this.#pendingSessionModelRestore = true;
+					if (auditSource) {
+						this.#adoptedAuditIdentity = captureFreshAuditTransitionIdentity(transcript);
+						this.#auditRuntimeNeedsInitialization = true;
+						this.#commitSessionTransition();
+					}
 				}
 			}
 			if (!audit || !auditSource) {
@@ -25669,15 +25676,19 @@ export class AgentSession {
 			previousAgentModelOverridesOverride,
 			previousActiveModelProfile,
 			previousActivatedModelProfile,
+			previousProjectSourcedActivation,
 			previousProfileInstalledOverrideState,
 		} = publication;
 		// A sibling that published a same-valued override still owns the newer revision;
 		// restore only the paths this restore wrote and nobody has replaced since.
-		if (this.settings.getOverrideRevision("modelRoles") === modelRolesRevision) {
+		const restoredModelRoles = this.settings.getOverrideRevision("modelRoles") === modelRolesRevision;
+		if (restoredModelRoles) {
 			if (previousModelRolesOverride === undefined) this.settings.clearOverride("modelRoles");
 			else this.settings.override("modelRoles", previousModelRolesOverride);
 		}
-		if (this.settings.getOverrideRevision("task.agentModelOverrides") === agentModelOverridesRevision) {
+		const restoredAgentModelOverrides =
+			this.settings.getOverrideRevision("task.agentModelOverrides") === agentModelOverridesRevision;
+		if (restoredAgentModelOverrides) {
 			if (previousAgentModelOverridesOverride === undefined) this.settings.clearOverride("task.agentModelOverrides");
 			else this.settings.override("task.agentModelOverrides", previousAgentModelOverridesOverride);
 		}
@@ -25685,9 +25696,23 @@ export class AgentSession {
 			this.setActiveModelProfile(
 				previousActiveModelProfile,
 				previousActivatedModelProfile === previousActiveModelProfile,
+				previousProjectSourcedActivation,
 			);
 		}
 		this.restoreProfileInstalledOverrideState(previousProfileInstalledOverrideState);
+		if (restoredModelRoles) {
+			this.#activeProfileModelRolesOverrideRevision = this.settings.getOverrideRevision("modelRoles");
+		} else {
+			this.#activeProfileModelRolesOverrideRevision =
+				previousProfileInstalledOverrideState.modelRolesOverrideRevision;
+		}
+		if (restoredAgentModelOverrides) {
+			this.#activeProfileAgentModelOverridesOverrideRevision =
+				this.settings.getOverrideRevision("task.agentModelOverrides");
+		} else {
+			this.#activeProfileAgentModelOverridesOverrideRevision =
+				previousProfileInstalledOverrideState.agentModelOverridesOverrideRevision;
+		}
 	}
 
 	async #applyRestoredProfileRuntimeBindings(
@@ -25701,11 +25726,13 @@ export class AgentSession {
 			settings: this.settings,
 			profileName,
 			preserveCanonicalVariant: true,
+			...(this.#isProjectSourcedModelProfileDefault(profileName) ? { projectSourcedDefault: true } : {}),
 		});
 		const previousModelRolesOverride = this.settings.getOverride("modelRoles");
 		const previousAgentModelOverridesOverride = this.settings.getOverride("task.agentModelOverrides");
 		const previousActiveModelProfile = this.getActiveModelProfile();
 		const previousActivatedModelProfile = this.getActivatedModelProfile();
+		const previousProjectSourcedActivation = this.#activatedModelProfileProjectSourced;
 		const previousProfileInstalledOverrideState = this.getProfileInstalledOverrideState();
 		const modelRolesRevision = Symbol("restored-profile-model-roles");
 		const agentModelOverridesRevision = Symbol("restored-profile-agent-overrides");
@@ -25717,6 +25744,7 @@ export class AgentSession {
 			previousAgentModelOverridesOverride,
 			previousActiveModelProfile,
 			previousActivatedModelProfile,
+			previousProjectSourcedActivation,
 			previousProfileInstalledOverrideState,
 		};
 		let published = false;
@@ -25735,7 +25763,7 @@ export class AgentSession {
 				{ ...prepared.baseAgentModelOverrides, ...prepared.agentModelOverrides },
 				agentModelOverridesRevision,
 			);
-			this.setActiveModelProfile(prepared.profileName, true);
+			this.setActiveModelProfile(prepared.profileName, true, prepared.projectSourcedDefault);
 			try {
 				await this.syncEagerDelegation();
 			} catch (error) {
@@ -25771,6 +25799,8 @@ export class AgentSession {
 				},
 				prepared.defaultChain,
 			);
+			this.#activeProfileModelRolesOverrideRevision = modelRolesRevision;
+			this.#activeProfileAgentModelOverridesOverrideRevision = agentModelOverridesRevision;
 			return { status: "applied", publication };
 		} catch (error) {
 			if (published) this.#releaseRestoredProfileRuntimeBindings(publication);
@@ -25799,15 +25829,18 @@ export class AgentSession {
 			activeProfile !== undefined &&
 			!this.#modelProfileNamesMatch(this.settings.get("modelProfile.default"), activeProfile);
 		const preProfileModel = this.#preProfileModel;
+		const previousModelBeforeRestore = this.model;
 		const profileDefinitions = this.#modelRegistry.getModelProfiles?.() ?? new Map<string, unknown>();
 		this.#resetSessionScopedModelProfileState();
 		// A dropped session-only profile or a preserved global-profile selection must
 		// not leak its concrete model into the successor: restore the configured
 		// global default model before it is recorded as the new session's model.
 		let restoredDefault: Model | undefined;
+		let restoredFallbackController: FallbackChainController | undefined;
+		let restoreSessionId: string | undefined;
 		let restoreOwnershipChanged = false;
 		if (restoreSessionLocalModel) {
-			const restoreSessionId = this.sessionId;
+			restoreSessionId = this.sessionId;
 			this.#pendingSessionModelRestore = true;
 			const maxRestoreAttempts = 4;
 			let restoreResolved = false;
@@ -25886,33 +25919,52 @@ export class AgentSession {
 								preserved.settingsFallbackEntries,
 								preserved.identity,
 								preserved.skips,
+								{
+									settingsActiveIndex: preserved.settingsFallbackActiveIndex,
+									settingsSkips: preserved.settingsFallbackSkips,
+									emitResolutionEvent: false,
+								},
 							);
 						} else {
-							this.seedDefaultFallbackResolution(preserved.activeIndex, preserved.skips);
+							this.seedDefaultFallbackResolution(preserved.activeIndex, preserved.skips, {
+								emitResolutionEvent: false,
+							});
 						}
+						restoredFallbackController = this.#defaultFallbackController;
 					}
 				}
 				restoredDefault = preserved?.model;
 				if (!restoredDefault) {
-					throw new Error(
-						"No usable model was resolved while restoring the preserved global default.",
-					);
+					throw new Error("No usable model was resolved while restoring the preserved global default.");
 				}
 				restoreResolved = true;
 				break;
 			}
 			if (!restoreResolved && this.sessionId === restoreSessionId) {
-				throw new Error(
-					"Model profile ownership changed repeatedly while restoring the preserved global default.",
-				);
+				throw new Error("Model profile ownership changed repeatedly while restoring the preserved global default.");
 			}
-			if (restoreResolved || this.sessionId !== restoreSessionId) this.#pendingSessionModelRestore = false;
+			if (this.sessionId !== restoreSessionId) this.#pendingSessionModelRestore = false;
 		} else if (droppingSessionOnlyProfile) {
 			// A session-only profile has no durable default, so its pre-activation
 			// model is the only correct restore target.
 			restoredDefault = this.resolveConfiguredDefaultModel() ?? preProfileModel;
 		}
-		if (restoredDefault && (!this.model || !modelsAreEqual(this.model, restoredDefault))) {
+		const restoreChangesModel =
+			restoredDefault !== undefined &&
+			(!previousModelBeforeRestore || !modelsAreEqual(previousModelBeforeRestore, restoredDefault));
+		if (restoreChangesModel && restoredFallbackController) {
+			const previousModelSelector = previousModelBeforeRestore
+				? formatModelString(previousModelBeforeRestore)
+				: undefined;
+			const previousSelector =
+				previousModelSelector !== undefined
+					? (restoredFallbackController.chain.entries.find(
+							entry => entry === previousModelSelector || entry.startsWith(`${previousModelSelector}:`),
+						) ?? previousModelSelector)
+					: undefined;
+			this.#emitResolutionFallbackSwitch(restoredFallbackController, previousSelector);
+		}
+		if (restoreChangesModel && restoredDefault) {
 			this.#setModelAuthoritatively(restoredDefault, "restore");
 		}
 		this.#clearConstructorToolSelectionAuthority();
@@ -25944,6 +25996,9 @@ export class AgentSession {
 			this.sessionManager.appendModelChange(`${this.model.provider}/${this.model.id}`);
 		}
 		this.sessionManager.appendServiceTierChange(this.serviceTier ?? null);
+		if (restoreSessionId !== undefined && this.sessionId === restoreSessionId) {
+			this.#pendingSessionModelRestore = false;
+		}
 		if (nextDiscoverySessionToolNames) {
 			// Avoid a full system-prompt rebuild when the active set is unchanged; rebuild
 			// can block on shared workspace-tree work across repeated /new transitions.
@@ -27490,36 +27545,47 @@ export class AgentSession {
 		const hadInstalledKeys =
 			this.#activeProfileInstalledRoles.size > 0 || this.#activeProfileInstalledAgentOverrides.size > 0;
 		if (hadInstalledKeys) {
-			const modelRoles = { ...this.settings.get("modelRoles") };
-			const agentOverrides = { ...this.settings.get("task.agentModelOverrides") };
-			for (const [role, baseline] of this.#activeProfileInstalledRoles) {
-				const installed = this.#activeProfileInstalledRoleValues.get(role);
-				if (
-					installed !== undefined &&
-					!util.isDeepStrictEqual(
-						normalizeModelSelectorValue(modelRoles[role]),
-						normalizeModelSelectorValue(installed),
+			const modelRolesOverrideOwned =
+				this.#activeProfileModelRolesOverrideRevision === undefined ||
+				this.settings.getOverrideRevision("modelRoles") === this.#activeProfileModelRolesOverrideRevision;
+			if (modelRolesOverrideOwned) {
+				const modelRoles = { ...this.settings.get("modelRoles") };
+				for (const [role, baseline] of this.#activeProfileInstalledRoles) {
+					const installed = this.#activeProfileInstalledRoleValues.get(role);
+					if (
+						installed !== undefined &&
+						!util.isDeepStrictEqual(
+							normalizeModelSelectorValue(modelRoles[role]),
+							normalizeModelSelectorValue(installed),
+						)
 					)
-				)
-					continue;
-				if (role === "default" || baseline === undefined) delete modelRoles[role];
-				else modelRoles[role] = baseline;
+						continue;
+					if (role === "default" || baseline === undefined) delete modelRoles[role];
+					else modelRoles[role] = baseline;
+				}
+				this.settings.override("modelRoles", modelRoles);
 			}
-			for (const [role, baseline] of this.#activeProfileInstalledAgentOverrides) {
-				const installed = this.#activeProfileInstalledAgentOverrideValues.get(role);
-				if (
-					installed !== undefined &&
-					!util.isDeepStrictEqual(
-						normalizeModelSelectorValue(agentOverrides[role]),
-						normalizeModelSelectorValue(installed),
+			const agentModelOverridesOwned =
+				this.#activeProfileAgentModelOverridesOverrideRevision === undefined ||
+				this.settings.getOverrideRevision("task.agentModelOverrides") ===
+					this.#activeProfileAgentModelOverridesOverrideRevision;
+			if (agentModelOverridesOwned) {
+				const agentOverrides = { ...this.settings.get("task.agentModelOverrides") };
+				for (const [role, baseline] of this.#activeProfileInstalledAgentOverrides) {
+					const installed = this.#activeProfileInstalledAgentOverrideValues.get(role);
+					if (
+						installed !== undefined &&
+						!util.isDeepStrictEqual(
+							normalizeModelSelectorValue(agentOverrides[role]),
+							normalizeModelSelectorValue(installed),
+						)
 					)
-				)
-					continue;
-				if (baseline === undefined) delete agentOverrides[role];
-				else agentOverrides[role] = baseline;
+						continue;
+					if (baseline === undefined) delete agentOverrides[role];
+					else agentOverrides[role] = baseline;
+				}
+				this.settings.override("task.agentModelOverrides", agentOverrides);
 			}
-			this.settings.override("modelRoles", modelRoles);
-			this.settings.override("task.agentModelOverrides", agentOverrides);
 			this.#activeProfileInstalledRoles.clear();
 			this.#activeProfileInstalledAgentOverrides.clear();
 			this.#activeProfileInstalledRoleValues.clear();
@@ -27528,6 +27594,8 @@ export class AgentSession {
 			this.#activeProfileActivationRoleWrites = {};
 			this.#activeProfileActivationDurableRoles = undefined;
 		}
+		this.#activeProfileModelRolesOverrideRevision = undefined;
+		this.#activeProfileAgentModelOverridesOverrideRevision = undefined;
 		if (hadInstalledKeys || this.getActiveModelProfile() !== undefined) {
 			this.#modelRegistry.reapplyConfiguredModelBindings(this.settings);
 		}
@@ -27565,6 +27633,9 @@ export class AgentSession {
 		configuredDefaultChain?: readonly string[],
 	): void {
 		const bindings = this.#modelRegistry.getConfiguredModelBindings?.();
+		this.#activeProfileModelRolesOverrideRevision = this.settings.getOverrideRevision("modelRoles");
+		this.#activeProfileAgentModelOverridesOverrideRevision =
+			this.settings.getOverrideRevision("task.agentModelOverrides");
 		if (this.#preProfileModel === undefined) this.#preProfileModel = preProfileModel;
 		const modelRoleSet = new Set(modelRoles);
 		const agentOverrideSet = new Set(agentModelOverrides);
@@ -27656,6 +27727,12 @@ export class AgentSession {
 				: undefined,
 			preProfileModel: this.#preProfileModel,
 			projectSourcedActivation: this.#activatedModelProfileProjectSourced,
+			...(this.#activeProfileModelRolesOverrideRevision !== undefined
+				? { modelRolesOverrideRevision: this.#activeProfileModelRolesOverrideRevision }
+				: {}),
+			...(this.#activeProfileAgentModelOverridesOverrideRevision !== undefined
+				? { agentModelOverridesOverrideRevision: this.#activeProfileAgentModelOverridesOverrideRevision }
+				: {}),
 			activationRoleWrites: { ...this.#activeProfileActivationRoleWrites },
 			...(this.#activeProfileActivationDurableRoles
 				? {
@@ -27694,6 +27771,8 @@ export class AgentSession {
 		this.#preProfileModel = state.preProfileModel;
 		this.#activatedModelProfileProjectSourced =
 			state.projectSourcedActivation === true && this.#activatedModelProfile === this.#activeModelProfile;
+		this.#activeProfileModelRolesOverrideRevision = state.modelRolesOverrideRevision;
+		this.#activeProfileAgentModelOverridesOverrideRevision = state.agentModelOverridesOverrideRevision;
 		this.#activeProfileActivationRoleWrites = state.activationRoleWrites ? { ...state.activationRoleWrites } : {};
 		this.#activeProfileActivationDurableRoles =
 			state.activationDurableModelRoles !== undefined ||
@@ -27719,6 +27798,8 @@ export class AgentSession {
 		this.#activeProfileManualAgentModelOverrides.clear();
 		this.#activeProfileConfiguredAgentModelOverrides.clear();
 		this.#activeProfileConfiguredDefaultChain = undefined;
+		this.#activeProfileModelRolesOverrideRevision = undefined;
+		this.#activeProfileAgentModelOverridesOverrideRevision = undefined;
 		this.#activeProfileActivationRoleWrites = {};
 		this.#activeProfileActivationDurableRoles = undefined;
 	}
@@ -28196,6 +28277,11 @@ export class AgentSession {
 		settingsEntries: readonly string[],
 		identity: string | undefined,
 		skips: Array<{ selector: string; reason: string }>,
+		options?: {
+			settingsActiveIndex?: number;
+			settingsSkips?: Array<{ selector: string; reason: string }>;
+			emitResolutionEvent?: boolean;
+		},
 	): void {
 		this.#defaultFallbackController = new FallbackChainController(
 			{
@@ -28210,7 +28296,11 @@ export class AgentSession {
 		this.#providerRetryMaxAttempts = undefined;
 		this.#managedFallbackProviderAttemptCount = 0;
 		this.#defaultFallbackExhaustedLastTurn = false;
-		this.seedDefaultFallbackResolution(profileEntries.length, skips);
+		this.seedDefaultFallbackResolution(
+			profileEntries.length + (options?.settingsActiveIndex ?? 0),
+			[...skips, ...(options?.settingsSkips ?? [])],
+			{ emitResolutionEvent: options?.emitResolutionEvent },
+		);
 	}
 
 	markStartupRecoveryBindingsRequired(): void {
@@ -28225,8 +28315,17 @@ export class AgentSession {
 	 * Seed default fallback state after guarded auth-aware model resolution skips chain entries.
 	 * The configured chain's role, origin, and identity are retained by the controller.
 	 */
-	seedDefaultFallbackResolution(activeIndex: number, skips: Array<{ selector: string; reason: string }>): void {
-		this.#seedDefaultFallbackResolutionForController(this.#defaultFallbackChain(), activeIndex, skips);
+	seedDefaultFallbackResolution(
+		activeIndex: number,
+		skips: Array<{ selector: string; reason: string }>,
+		options?: { emitResolutionEvent?: boolean },
+	): void {
+		this.#seedDefaultFallbackResolutionForController(
+			this.#defaultFallbackChain(),
+			activeIndex,
+			skips,
+			options?.emitResolutionEvent,
+		);
 	}
 
 	/** Seed an already-selected runtime controller without legacy-chain materialization. */
@@ -28314,6 +28413,8 @@ export class AgentSession {
 				activeIndex: number;
 				skips: Array<{ selector: string; reason: string }>;
 				settingsFallbackEntries?: readonly string[];
+				settingsFallbackActiveIndex?: number;
+				settingsFallbackSkips?: Array<{ selector: string; reason: string }>;
 		  }
 		| undefined
 	> {
@@ -28334,7 +28435,15 @@ export class AgentSession {
 			const profile = name ? this.#modelRegistry.getModelProfile?.(name) : undefined;
 			return profile ? normalizeModelSelectorValue(resolveProfileBindings(profile).defaultSelector) : [];
 		};
-		if (activeMatchesConfigured && this.#activeProfileConfiguredDefaultChain?.length) {
+		const activeProfileDefinition =
+			activeMatchesConfigured && configuredProfileIdentity
+				? this.#modelRegistry.getModelProfile?.(configuredProfileIdentity)
+				: undefined;
+		if (
+			activeMatchesConfigured &&
+			activeProfileDefinition?.source === "user" &&
+			this.#activeProfileConfiguredDefaultChain?.length
+		) {
 			patterns = this.#activeProfileConfiguredDefaultChain;
 			identity = configuredProfileIdentity;
 		} else if (configuredProfileIdentity && profileDefinitions.has(configuredProfileIdentity)) {
@@ -28346,15 +28455,6 @@ export class AgentSession {
 					credentialSessionId: this.credentialSessionId,
 				});
 				identity = resolved.profileName;
-				if (resolved.model) {
-					return {
-						model: resolved.model,
-						entries: resolved.entries,
-						identity: resolved.profileName,
-						activeIndex: resolved.activeIndex,
-						skips: resolved.skips,
-					};
-				}
 				patterns = resolved.entries;
 				activeIndex = resolved.activeIndex;
 				skips = resolved.skips;
@@ -28398,14 +28498,36 @@ export class AgentSession {
 				});
 			}
 		}
-		const fallback = this.resolveConfiguredDefaultModel();
+		const settingsEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
+		const settingsResolution =
+			settingsEntries.length === 0
+				? undefined
+				: await resolveModelChainWithAuth(
+						settingsEntries,
+						this.#modelRegistry,
+						this.settings,
+						this.credentialSessionId,
+						{
+							managedFallback: true,
+							...(this.#persistedModelProfileAliasIntent("default") ?? {}),
+							canonicalSessionId: this.sessionId,
+							circuitProbeOwner: this.sessionId,
+							chatRoleFilter: "chat",
+							isCredentialUnavailable: provider =>
+								isSessionCredentialPinBlocking(this.#modelRegistry, provider, this.credentialSessionId),
+						},
+					).catch((error: unknown) => {
+						logger.warn("Failed to resolve preserved Settings default", { error: safeErrorDescription(error) });
+						return undefined;
+					});
+		const fallback = settingsResolution?.model;
 		const cachedPreProfileModel =
 			fallback || !preProfileModel ? undefined : await this.#resolveAvailablePreProfileModel(preProfileModel);
 		const restoredFallback = fallback ?? cachedPreProfileModel;
 		if (!restoredFallback && patterns.length === 0) return undefined;
 		const settingsFallbackEntries =
 			fallback && patterns.length > 0
-				? normalizeModelSelectorValue(this.settings.getModelRole("default"))
+				? settingsEntries
 				: cachedPreProfileModel && patterns.length > 0 && preProfileModel
 					? [formatModelString(preProfileModel)]
 					: undefined;
@@ -28415,7 +28537,13 @@ export class AgentSession {
 			identity,
 			activeIndex,
 			skips,
-			...(settingsFallbackEntries && settingsFallbackEntries.length > 0 ? { settingsFallbackEntries } : {}),
+			...(settingsFallbackEntries && settingsFallbackEntries.length > 0
+				? {
+						settingsFallbackEntries,
+						settingsFallbackActiveIndex: fallback ? (settingsResolution?.activeIndex ?? 0) : 0,
+						settingsFallbackSkips: fallback ? (settingsResolution?.skips ?? []) : [],
+					}
+				: {}),
 		};
 	}
 
@@ -34725,10 +34853,7 @@ export class AgentSession {
 		controller.seedResolution(activeIndex, skips);
 		if (!resolution.model) throw new Error(this.#fallbackExhaustionError(controller));
 		const model = resolution.model;
-		if (
-			(!this.model || !modelsAreEqual(this.model, model)) &&
-			controller.currentSelector() !== previousSelector
-		) {
+		if ((!this.model || !modelsAreEqual(this.model, model)) && controller.currentSelector() !== previousSelector) {
 			this.#emitResolutionFallbackSwitch(controller, previousSelector);
 		}
 		const previousEditMode = this.#resolveActiveEditMode();
@@ -38546,6 +38671,9 @@ export class AgentSession {
 			const previousActiveProfileInstalledAgentOverrideValues = new Map(
 				this.#activeProfileInstalledAgentOverrideValues,
 			);
+			const previousActiveProfileModelRolesOverrideRevision = this.#activeProfileModelRolesOverrideRevision;
+			const previousActiveProfileAgentModelOverridesOverrideRevision =
+				this.#activeProfileAgentModelOverridesOverrideRevision;
 			const previousActiveProfileActivationRoleWrites = { ...this.#activeProfileActivationRoleWrites };
 			const previousActiveProfileActivationDurableRoles = this.#activeProfileActivationDurableRoles
 				? structuredClone(this.#activeProfileActivationDurableRoles)
@@ -39213,6 +39341,14 @@ export class AgentSession {
 				this.#activeProfileInstalledAgentOverrideValues = new Map(
 					previousActiveProfileInstalledAgentOverrideValues,
 				);
+				this.#activeProfileModelRolesOverrideRevision =
+					previousActiveProfileModelRolesOverrideRevision === undefined
+						? undefined
+						: this.settings.getOverrideRevision("modelRoles");
+				this.#activeProfileAgentModelOverridesOverrideRevision =
+					previousActiveProfileAgentModelOverridesOverrideRevision === undefined
+						? undefined
+						: this.settings.getOverrideRevision("task.agentModelOverrides");
 				this.#activeProfileActivationRoleWrites = { ...previousActiveProfileActivationRoleWrites };
 				this.#activeProfileActivationDurableRoles = previousActiveProfileActivationDurableRoles;
 				this.#activeProfileManualModelRoles = new Set(previousActiveProfileManualModelRoles);
