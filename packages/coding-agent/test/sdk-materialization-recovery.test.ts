@@ -106,7 +106,17 @@ function model(id: string): Model<Api> {
 	return found;
 }
 
-function recoverySettings(extra: { "session.resumeModelBehavior"?: "useCurrentDefault" } = {}): Settings {
+function registeredModel(provider: string, id: string): Model<Api> {
+	const found =
+		modelRegistry.find(provider, id) ??
+		modelRegistry.getAll().find(candidate => candidate.provider === provider && candidate.id === id);
+	if (!found) throw new Error(`Missing test model ${provider}/${id}`);
+	return found;
+}
+
+function recoverySettings(
+	extra: { "session.resumeModelBehavior"?: "useCurrentDefault"; enabledModels?: string[] } = {},
+): Settings {
 	return Settings.isolated({
 		"compaction.enabled": false,
 		"sessionMemory.mode": "off",
@@ -506,6 +516,235 @@ describe("SDK model-profile materialization recovery", () => {
 		} finally {
 			await manager.close();
 		}
+	});
+
+	it("leaves the transcript and chain unchanged when useCurrentDefault resolves an image-only head with an unregistered fallback", async () => {
+		const oldHead = model("old-head");
+		const oldChain = [selector(oldHead)];
+		const imageOnly = registeredModel("openai", "gpt-image-2.6-flare");
+		const imageOnlySelector = selector(imageOnly);
+		const newChain = [imageOnlySelector, "missing-provider/missing-fallback"];
+		authStorage.setRuntimeApiKey("openai", "test-key");
+
+		const settings = recoverySettings({ "session.resumeModelBehavior": "useCurrentDefault" });
+		const target = await createInterruptedTarget({
+			settings,
+			oldModel: oldHead,
+			oldChain,
+			newChain,
+		});
+		const before = await Bun.file(target.file).text();
+		const manager = await SessionManager.open(target.file);
+		const cold = await createSdkSessionWithManager(manager, settings);
+		sessions.push(cold);
+		expect(cold.getConfiguredModelChain("default")).toEqual(oldChain);
+		expect(cold.getDefaultFallbackRuntimeState().chain.entries).toEqual(oldChain);
+		expect(await Bun.file(target.file).text()).toBe(before);
+	});
+
+	it("skips an image-only head and installs the actual activeIndex and image_only_model skip when a chat fallback succeeds", async () => {
+		const oldHead = model("old-head");
+		const newHead = model("new-head");
+		const oldChain = [selector(oldHead)];
+		const imageOnly = registeredModel("openai", "gpt-image-2.6-flare");
+		const imageOnlySelector = selector(imageOnly);
+		const newChain = [imageOnlySelector, selector(newHead)];
+		authStorage.setRuntimeApiKey("openai", "test-key");
+
+		const settings = recoverySettings({ "session.resumeModelBehavior": "useCurrentDefault" });
+		const target = await createInterruptedTarget({
+			settings,
+			oldModel: oldHead,
+			oldChain,
+			newChain,
+		});
+		const before = await Bun.file(target.file).text();
+		const manager = await SessionManager.openReadOnlySnapshot(target.file);
+		try {
+			const cold = await createSdkSessionWithManager(manager, settings);
+			sessions.push(cold);
+			expect(cold.model?.id).toBe(newHead.id);
+			expect(cold.getConfiguredModelChain("default")).toEqual(oldChain);
+			const runtimeState = cold.getDefaultFallbackRuntimeState();
+			expect(runtimeState.chain.entries).toEqual(newChain);
+			expect(runtimeState.controller.activeIndex).toBe(1);
+			expect(runtimeState.controller.skips).toEqual([
+				{
+					selector: imageOnlySelector,
+					reason: "image_only_model",
+				},
+			]);
+			expect(await Bun.file(target.file).text()).toBe(before);
+		} finally {
+			await manager.close();
+		}
+
+		const requestSettings = recoverySettings({ "session.resumeModelBehavior": "useCurrentDefault" });
+		const requestTarget = await createInterruptedTarget({
+			settings: requestSettings,
+			oldModel: oldHead,
+			oldChain,
+			newChain,
+		});
+		const requestSession = await createSdkColdSession(requestTarget.file, requestSettings);
+		sessions.push(requestSession);
+		expect(requestSession.model?.id).toBe(newHead.id);
+
+		requestedModels = [];
+		await requestSession.prompt("first chat request after skipping image-only head");
+		await requestSession.waitForIdle();
+		expect(requestedModels).toEqual([selector(newHead)]);
+		expect(requestSession.model?.id).toBe(newHead.id);
+		expect(lastAssistantMessage(requestSession)).toMatchObject({
+			content: [{ type: "text", text: "recovered" }],
+			stopReason: "stop",
+		});
+	});
+
+	it("skips an image-only head during keepSessionModel receipt recovery and runs the chat fallback", async () => {
+		const oldHead = model("old-head");
+		const newHead = model("new-head");
+		const oldChain = [selector(oldHead)];
+		const imageOnly = registeredModel("openai", "gpt-image-2.6-flare");
+		const imageOnlySelector = selector(imageOnly);
+		const newChain = [imageOnlySelector, selector(newHead)];
+		authStorage.setRuntimeApiKey("openai", "test-key");
+
+		const settings = recoverySettings();
+		const target = await createInterruptedTarget({
+			settings,
+			oldModel: oldHead,
+			oldChain,
+			newChain,
+		});
+		const cold = await createSdkColdSession(target.file, settings);
+		sessions.push(cold);
+		expect(cold.model?.id).toBe(newHead.id);
+		expect(cold.getConfiguredModelChain("default")).toEqual(newChain);
+
+		requestedModels = [];
+		await cold.prompt("first chat request after image-only skip");
+		await cold.waitForIdle();
+		expect(requestedModels).toEqual([selector(newHead)]);
+		const runtimeState = cold.getDefaultFallbackRuntimeState();
+		expect(runtimeState.controller.activeIndex).toBe(1);
+		expect(runtimeState.controller.skips).toEqual([
+			{
+				selector: imageOnlySelector,
+				reason: "image_only_model",
+			},
+		]);
+		expect(lastAssistantMessage(cold)).toMatchObject({
+			content: [{ type: "text", text: "recovered" }],
+			stopReason: "stop",
+		});
+	});
+
+	it("keeps the enabledModels allow-list during keepSessionModel receipt recovery", async () => {
+		const oldHead = model("old-head");
+		const newHead = model("new-head");
+		const oldChain = [selector(oldHead)];
+		const newChain = [selector(newHead)];
+		const settings = recoverySettings({ enabledModels: [selector(oldHead)] });
+		const target = await createInterruptedTarget({
+			settings,
+			oldModel: oldHead,
+			oldChain,
+			newChain,
+		});
+		const before = await Bun.file(target.file).text();
+		const cold = await createSdkColdSession(target.file, settings);
+		sessions.push(cold);
+		expect(cold.model?.id).not.toBe(newHead.id);
+		expect(cold.getConfiguredModelChain("default")).toEqual(oldChain);
+		expect(await Bun.file(target.file).text()).toBe(before);
+	});
+
+	it("keeps the enabledModels allow-list on useCurrentDefault recovery and the first request", async () => {
+		const oldHead = model("old-head");
+		const newHead = model("new-head");
+		const oldChain = [selector(oldHead)];
+		const newChain = [selector(newHead)];
+
+		const settings = recoverySettings({
+			"session.resumeModelBehavior": "useCurrentDefault",
+			enabledModels: [selector(oldHead)],
+		});
+		const target = await createInterruptedTarget({
+			settings,
+			oldModel: oldHead,
+			oldChain,
+			newChain,
+		});
+		const before = await Bun.file(target.file).text();
+		const manager = await SessionManager.open(target.file);
+		const cold = await createSdkSessionWithManager(manager, settings);
+		sessions.push(cold);
+		expect(cold.model).toBeUndefined();
+		expect(cold.getConfiguredModelChain("default")).toEqual(oldChain);
+		expect(cold.getDefaultFallbackRuntimeState().chain.entries).toEqual(oldChain);
+		expect(await Bun.file(target.file).text()).toBe(before);
+
+		requestedModels = [];
+		await expect(cold.prompt("first request with disallowed chain")).rejects.toThrow();
+		await cold.waitForIdle();
+		expect(requestedModels).toEqual([]);
+		expect(cold.model).toBeUndefined();
+
+		const switchSettings = recoverySettings({
+			"session.resumeModelBehavior": "useCurrentDefault",
+			enabledModels: [selector(oldHead)],
+		});
+		const switchTarget = await createInterruptedTarget({
+			settings: switchSettings,
+			oldModel: oldHead,
+			oldChain,
+			newChain,
+		});
+		const switchBefore = await Bun.file(switchTarget.file).text();
+		const switching = await openRecoverySwitchSession(switchSettings, oldHead);
+		expect(await switching.switchSession(switchTarget.file)).toBe(false);
+		expect(switching.model?.id).toBe(oldHead.id);
+		expect(await Bun.file(switchTarget.file).text()).toBe(switchBefore);
+	});
+
+	it("skips an enabledModels-disallowed authenticated head and runs the allowed fallback on the first request", async () => {
+		const allowedHead = model("old-head");
+		const disallowedHead = model("new-head");
+		const oldChain = [selector(allowedHead)];
+		const newChain = [selector(disallowedHead), selector(allowedHead)];
+		const settings = recoverySettings({
+			"session.resumeModelBehavior": "useCurrentDefault",
+			enabledModels: [selector(allowedHead)],
+		});
+		const target = await createInterruptedTarget({
+			settings,
+			oldModel: allowedHead,
+			oldChain,
+			newChain,
+		});
+		const cold = await createSdkColdSession(target.file, settings);
+		sessions.push(cold);
+		expect(cold.model?.id).toBe(allowedHead.id);
+
+		requestedModels = [];
+		await cold.prompt("first allowed fallback request");
+		await cold.waitForIdle();
+		expect(requestedModels).toEqual([selector(allowedHead)]);
+		expect(cold.model?.id).toBe(allowedHead.id);
+		const runtimeState = cold.getDefaultFallbackRuntimeState();
+		expect(runtimeState.chain.entries).toEqual(newChain);
+		expect(runtimeState.controller.activeIndex).toBe(1);
+		expect(runtimeState.controller.skips).toEqual([
+			{
+				selector: selector(disallowedHead),
+				reason: "unknown_model",
+			},
+		]);
+		expect(lastAssistantMessage(cold)).toMatchObject({
+			content: [{ type: "text", text: "recovered" }],
+			stopReason: "stop",
+		});
 	});
 
 	it("keeps read-only runtime recovery equal to the persisted chain without writing", async () => {

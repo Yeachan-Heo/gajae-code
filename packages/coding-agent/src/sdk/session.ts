@@ -80,6 +80,7 @@ import {
 import { resolveProfileBindings } from "../config/model-profiles";
 import { kNoAuth, ModelRegistry } from "../config/model-registry";
 import {
+	type ChainResolutionRegistry,
 	formatModelString,
 	parseModelPattern,
 	parseModelString,
@@ -1715,6 +1716,21 @@ function nativeProjectMcpAutoload(settings: Settings): {
 	return { enableProjectConfig: true, allowProjectStdio: false };
 }
 
+function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: Model<Api>[]): ChainResolutionRegistry {
+	return {
+		getAvailable: () => allowedModels,
+		getApiKey: modelRegistry.getApiKey.bind(modelRegistry),
+		isSelectorCircuitOpen: modelRegistry.isSelectorCircuitOpen.bind(modelRegistry),
+		resolveCanonicalModel: modelRegistry.resolveCanonicalModel?.bind(modelRegistry),
+		getCanonicalVariants: modelRegistry.getCanonicalVariants?.bind(modelRegistry),
+		getCanonicalId: modelRegistry.getCanonicalId?.bind(modelRegistry),
+		seedCanonicalVariant: modelRegistry.seedCanonicalVariant?.bind(modelRegistry),
+		resolveModelByLookupAlias: modelRegistry.resolveModelByLookupAlias?.bind(modelRegistry),
+		lookupAliasExists: modelRegistry.lookupAliasExists?.bind(modelRegistry),
+		clearCanonicalVariant: modelRegistry.clearCanonicalVariant?.bind(modelRegistry),
+	};
+}
+
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
 	const trustedPromptOnly = options.trustedPromptOnly === true;
 	const trustedSystemPrompt = trustedPromptOnly ? options.systemPrompt : undefined;
@@ -2731,13 +2747,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			await logger.time("restoreSessionModel", async () => {
 				const restoredDefaultResolution = await resolveModelChainWithAuth(
 					savedHeadPinBlocked() ? defaultModelEntries.slice(0, 1) : defaultModelEntries,
-					modelRegistry,
+					interruptedMaterialization ? allowedModelChainRegistry(modelRegistry, allowedModels) : modelRegistry,
 					settings,
 					credentialSessionId,
 					{
 						managedFallback: defaultModelEntries.length > 1,
 						canonicalSessionId: providerSessionId,
 						isCredentialUnavailable: isCredentialPinBlocking,
+						...(interruptedMaterialization ? { chatRoleFilter: "chat" as const } : {}),
 						...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
 					},
 				);
@@ -2823,13 +2840,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (interruptedMaterialization && resumeModelBehavior === "useCurrentDefault" && !hasExplicitModel && !model) {
 			const resolved = await resolveModelChainWithAuth(
 				settingsDefaultEntries,
-				modelRegistry,
+				allowedModelChainRegistry(modelRegistry, allowedModels),
 				settings,
 				credentialSessionId,
 				{
 					managedFallback: settingsDefaultEntries.length > 1,
 					canonicalSessionId: providerSessionId,
 					isCredentialUnavailable: isCredentialPinBlocking,
+					chatRoleFilter: "chat",
 				},
 			);
 			if (
@@ -5003,15 +5021,22 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (savedDefaultWasUnresolved && defaultModelEntries.length > 0) {
 			// Rows another context published while extensions loaded are unverified here.
 			if (revalidateOnLateRestore) await beginSavedModelRestore();
+			const restoredAfterExtensionsRegistry = interruptedMaterialization
+				? allowedModelChainRegistry(
+						modelRegistry,
+						await resolveAllowedModels(modelRegistry, settings, modelMatchPreferences, credentialSessionId),
+					)
+				: modelRegistry;
 			const restoredAfterExtensions = await resolveModelChainWithAuth(
 				savedHeadPinBlocked() ? defaultModelEntries.slice(0, 1) : defaultModelEntries,
-				modelRegistry,
+				restoredAfterExtensionsRegistry,
 				settings,
 				credentialSessionId,
 				{
 					managedFallback: defaultModelEntries.length > 1,
 					canonicalSessionId: providerSessionId,
 					isCredentialUnavailable: isCredentialPinBlocking,
+					...(interruptedMaterialization ? { chatRoleFilter: "chat" as const } : {}),
 					...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
 				},
 			);

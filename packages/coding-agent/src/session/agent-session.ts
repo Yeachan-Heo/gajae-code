@@ -330,12 +330,14 @@ import {
 	type ModelsConfigReloadCandidate,
 } from "../config/model-registry";
 import {
+	type ChainResolutionRegistry,
 	extractExplicitThinkingSelector,
 	formatModelSelectorValue,
 	formatModelString,
 	managedCursorFallbackUnavailableReason,
 	parseModelString,
 	type ResolvedModelRoleValue,
+	resolveAllowedModels,
 	resolveConfiguredModelPatterns,
 	resolveModelChainWithAuth,
 	resolveModelRoleValue,
@@ -3695,6 +3697,21 @@ function compactionFailureDiagnostics(error: unknown): {
 function reportQueuedResultListenerFailure(): void {
 	// A listener can throw an object whose own error properties throw on access.
 	logger.warn("Queued awaited result listener failed");
+}
+
+function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: Model[]): ChainResolutionRegistry {
+	return {
+		getAvailable: () => allowedModels,
+		getApiKey: modelRegistry.getApiKey.bind(modelRegistry),
+		isSelectorCircuitOpen: modelRegistry.isSelectorCircuitOpen.bind(modelRegistry),
+		resolveCanonicalModel: modelRegistry.resolveCanonicalModel?.bind(modelRegistry),
+		getCanonicalVariants: modelRegistry.getCanonicalVariants?.bind(modelRegistry),
+		getCanonicalId: modelRegistry.getCanonicalId?.bind(modelRegistry),
+		seedCanonicalVariant: modelRegistry.seedCanonicalVariant?.bind(modelRegistry),
+		resolveModelByLookupAlias: modelRegistry.resolveModelByLookupAlias?.bind(modelRegistry),
+		lookupAliasExists: modelRegistry.lookupAliasExists?.bind(modelRegistry),
+		clearCanonicalVariant: modelRegistry.clearCanonicalVariant?.bind(modelRegistry),
+	};
 }
 
 export class AgentSession {
@@ -34289,9 +34306,15 @@ export class AgentSession {
 		const controller = this.#defaultFallbackChain();
 		if (controller.chain.entries.length < 2) return;
 		const resolutionStart = controller.activeIndex;
+		const allowedModels = await resolveAllowedModels(
+			this.#modelRegistry,
+			this.settings,
+			{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+			this.credentialSessionId,
+		);
 		const resolution = await resolveModelChainWithAuth(
 			controller.chain.entries.slice(resolutionStart),
-			this.#modelRegistry,
+			allowedModelChainRegistry(this.#modelRegistry, allowedModels),
 			this.settings,
 			this.credentialSessionId,
 			{
@@ -34865,6 +34888,13 @@ export class AgentSession {
 		this.#managedFallbackNextCredentialOverride = undefined;
 		this.#managedFallbackActiveCredentialRows.clear();
 		this.#managedFallbackCapturedCredential.clear();
+		const allowedModels = await resolveAllowedModels(
+			this.#modelRegistry,
+			this.settings,
+			{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+			this.credentialSessionId,
+		);
+		const chainResolutionRegistry = allowedModelChainRegistry(this.#modelRegistry, allowedModels);
 		while (!controller.isExhausted()) {
 			const selector = controller.currentSelector();
 			if (!selector) return false;
@@ -34896,7 +34926,7 @@ export class AgentSession {
 						try {
 							const pendingResolution = resolveModelChainWithAuth(
 								[selector],
-								this.#modelRegistry,
+								chainResolutionRegistry,
 								this.settings,
 								this.credentialSessionId,
 								{
@@ -34924,7 +34954,7 @@ export class AgentSession {
 			const resolved =
 				profileResolution?.kind === "resolved"
 					? profileResolution.value
-					: resolveModelRoleValue(selector, this.#modelRegistry.getAvailable(this.credentialSessionId), {
+					: resolveModelRoleValue(selector, allowedModels, {
 							settings: this.settings,
 							matchPreferences: { usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
 							modelRegistry: this.#modelRegistry,
@@ -34939,6 +34969,10 @@ export class AgentSession {
 				return await rollbackCancelled();
 			if (!resolved.model) {
 				controller.onResolutionSkip("unknown_model");
+				continue;
+			}
+			if (isImageOnlyModel(resolved.model)) {
+				controller.onResolutionSkip("image_only_model");
 				continue;
 			}
 			const resolvedModel = resolved.model;
@@ -38384,9 +38418,21 @@ export class AgentSession {
 				);
 				this.#defaultFallbackController = undefined;
 				if (defaultEntries.length > 0) {
+					const chainResolutionRegistry =
+						persistedChainIsStale || resumeModelBehavior === "useCurrentDefault"
+							? allowedModelChainRegistry(
+									this.#modelRegistry,
+									await resolveAllowedModels(
+										this.#modelRegistry,
+										this.settings,
+										{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+										this.credentialSessionId,
+									),
+								)
+							: this.#modelRegistry;
 					const resolution = await resolveModelChainWithAuth(
 						defaultEntries,
-						this.#modelRegistry,
+						chainResolutionRegistry,
 						this.settings,
 						this.credentialSessionId,
 						{
