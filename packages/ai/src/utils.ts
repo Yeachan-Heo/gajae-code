@@ -1,6 +1,12 @@
 import { $env } from "@gajae-code/utils";
 import type { ResponseInput } from "openai/resources/responses/responses";
-import type { CacheRetention, OpenAIResponsesHistoryPayload, ProviderPayload } from "./types";
+import type {
+	AnthropicCompactionBlock,
+	AnthropicCompactionPayload,
+	CacheRetention,
+	OpenAIResponsesHistoryPayload,
+	ProviderPayload,
+} from "./types";
 
 type OpenAIResponsesReplayItem = ResponseInput[number];
 
@@ -524,6 +530,55 @@ export function getOpenAIResponsesHistoryItems(
 	fallbackProvider?: string,
 ): Array<Record<string, unknown>> | undefined {
 	return getOpenAIResponsesHistoryPayload(providerPayload, currentProvider, fallbackProvider)?.items;
+}
+
+export function isAnthropicCompactionBlock(value: unknown): value is AnthropicCompactionBlock {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	const block = value as Record<string, unknown>;
+	return (
+		block.type === "compaction" &&
+		typeof block.content === "string" &&
+		typeof block.signature === "string" &&
+		block.signature.trim().length > 0
+	);
+}
+
+/**
+ * Non-secret endpoint identity for replay binding: scheme, host and normalized
+ * path only, with userinfo, query and fragment discarded. Returns undefined for
+ * an unparseable URL so a signed block is never bound to a secret or invalid locator.
+ */
+export function getAnthropicEndpointIdentity(endpoint: string | undefined): string | undefined {
+	const trimmed = endpoint?.trim();
+	if (!trimmed) return undefined;
+	try {
+		const url = new URL(trimmed);
+		let pathname = url.pathname.replace(/\/+$/, "");
+		if (pathname.endsWith("/v1")) pathname = pathname.slice(0, -3);
+		return `${url.origin}${pathname}`;
+	} catch {
+		return undefined;
+	}
+}
+
+export function createAnthropicCompactionPayload(
+	provider: string,
+	block: AnthropicCompactionBlock,
+	endpoint?: string,
+): AnthropicCompactionPayload {
+	const identity = endpoint === undefined ? undefined : getAnthropicEndpointIdentity(endpoint);
+	return { type: "anthropicCompaction", provider, ...(identity ? { endpoint: identity } : {}), block };
+}
+
+export function getAnthropicCompactionPayload(
+	providerPayload: ProviderPayload | undefined,
+	currentProvider: string,
+): AnthropicCompactionPayload | undefined {
+	if (providerPayload?.type !== "anthropicCompaction" || !isAnthropicCompactionBlock(providerPayload.block)) {
+		return undefined;
+	}
+	if (providerPayload.provider !== currentProvider) return undefined;
+	return providerPayload;
 }
 
 /**
