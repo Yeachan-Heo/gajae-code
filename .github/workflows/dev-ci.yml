@@ -68,6 +68,7 @@ concurrency:
     && !(github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null) }}
 
 jobs:
+
   wsl-drvfs-qualification:
     name: Opt-in real WSLv2/NTFS DrvFS qualification
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.wsl_drvfs == true }}
@@ -122,6 +123,7 @@ jobs:
   # effective base is the current dev tip, and the PR must contain it (cumulative
   # integration validation). Outputs effective_base_ref and effective_base_sha for
   # downstream jobs to override event-provided values for stacked PR scenarios.
+
   resolve-effective-base:
     name: Resolve effective base for stacked PRs
     # Runs for every event: downstream jobs `need` it, and a skipped need would
@@ -189,6 +191,7 @@ jobs:
   # fan the plan out into per-task shards. Emits the matrix, has_tasks/has_native
   # flags, and the resolved changed paths so every downstream job reuses this
   # exact diff via CI_DEV_CHANGED_PATHS instead of re-resolving the base ref.
+
   affected-plan:
     name: Affected path validation / plan
     # A PR body/title edit without a base change changes no code, so the DAG is
@@ -211,6 +214,16 @@ jobs:
       plan_mode: ${{ steps.plan.outputs.plan_mode }}
       plan_digest: ${{ steps.plan.outputs.plan_digest }}
       plan_source_sha: ${{ steps.plan.outputs.plan_source_sha }}
+      matrix_fast: ${{ steps.plan.outputs.matrix_fast }}
+      matrix_native_shards: ${{ steps.plan.outputs.matrix_native_shards }}
+      has_fast_tasks: ${{ steps.plan.outputs.has_fast_tasks }}
+      has_native_tasks: ${{ steps.plan.outputs.has_native_tasks }}
+      native_build_matrix: ${{ steps.plan.outputs.native_build_matrix }}
+      has_native_build: ${{ steps.plan.outputs.has_native_build }}
+      has_windows_dev_doctor: ${{ steps.plan.outputs.has_windows_dev_doctor }}
+      has_windows_native_toolchain: ${{ steps.plan.outputs.has_windows_native_toolchain }}
+      has_windows_telegram_safety: ${{ steps.plan.outputs.has_windows_telegram_safety }}
+      has_rss_checkpoint: ${{ steps.plan.outputs.has_rss_checkpoint }}
     env:
       GITHUB_EVENT_BEFORE: ${{ github.event.before }}
       GITHUB_BASE_SHA: ${{ (github.event_name == 'pull_request' && needs.resolve-effective-base.outputs.effective_base_sha) || (github.event_name == 'workflow_dispatch' && inputs.base_sha) || github.event.before }}
@@ -296,6 +309,104 @@ jobs:
   # affected-plan (no `needs`), runs in parallel with the rest of the DAG, and costs
   # one install plus ~18s of measured test time. The required affected aggregate
   # fails closed on its result, so a failure cannot be masked by a skipped shard.
+
+  native-build:
+    name: Native addon / ${{ matrix.target }}
+    needs: [affected-plan]
+    if: ${{ needs.affected-plan.outputs.has_native_build == 'true' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CI_DEV_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.affected-plan.outputs.native_build_matrix) }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify checked-out source head
+        shell: bash
+        run: |
+          head="$(git rev-parse HEAD)"
+          test "$head" = "$CI_DEV_SOURCE_SHA" || { echo "Checked-out SHA $head does not match $CI_DEV_SOURCE_SHA"; exit 1; }
+      - name: Restore validated native addon cache
+        id: native_cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+        with:
+          path: |
+            packages/natives/native/${{ matrix.addon }}
+            packages/natives/native/${{ matrix.addon }}.provenance.json
+            packages/natives/native/${{ matrix.addon }}.build.json
+          key: native-addon-v1-${{ matrix.target }}-${{ hashFiles('package.json', 'bun.lock', 'bunfig.toml', '.github/darwin-arm64/.bun-version', 'crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**', 'packages/natives/native/index.d.ts', 'scripts/ci-build-native.ts') }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
+        if: ${{ steps.native_cache.outputs.cache-hit != 'true' }}
+        with:
+          node-version: "24"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
+        with:
+          bun-version-file: ${{ matrix.bun_version_file }}
+      - uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2  # nightly
+        if: ${{ steps.native_cache.outputs.cache-hit != 'true' }}
+        with:
+          toolchain: nightly-2026-08-12
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32  # v2
+        if: ${{ steps.native_cache.outputs.cache-hit != 'true' }}
+        with:
+          shared-key: dev-native-${{ matrix.target }}
+          cache-on-failure: true
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' || github.event_name == 'pull_request' }}
+          cache-workspace-crates: true
+      - name: Restore bun dependency cache
+        if: ${{ steps.native_cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-1.4.0-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}
+          restore-keys: |
+            bun-1.4.0-${{ runner.os }}-
+      - name: Install system deps
+        if: ${{ matrix.platform == 'linux' && steps.native_cache.outputs.cache-hit != 'true' }}
+        run: bash scripts/ci-install-system-deps.sh
+      - name: Install dependencies for native build
+        if: ${{ steps.native_cache.outputs.cache-hit != 'true' }}
+        run: bun install --frozen-lockfile
+      - name: Build required native addon variant
+        if: ${{ steps.native_cache.outputs.cache-hit != 'true' }}
+        env:
+          TARGET_PLATFORM: ${{ matrix.platform }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          TARGET_VARIANTS: ${{ matrix.variant }}
+        run: bun run ci:build:native
+      - name: Verify required native addon variant
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "packages/natives/native/${{ matrix.addon }}"
+          test -f "packages/natives/native/${{ matrix.addon }}.provenance.json"
+          bun scripts/verify-diagnostic-artifact-provenance.ts --rebuild-from-sidecars packages/natives/native
+          bun scripts/verify-diagnostic-artifact-provenance.ts --verify packages/natives/native
+      - name: Save validated native addon cache
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && steps.native_cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+        with:
+          path: |
+            packages/natives/native/${{ matrix.addon }}
+            packages/natives/native/${{ matrix.addon }}.provenance.json
+            packages/natives/native/${{ matrix.addon }}.build.json
+          key: native-addon-v1-${{ matrix.target }}-${{ hashFiles('package.json', 'bun.lock', 'bunfig.toml', '.github/darwin-arm64/.bun-version', 'crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**', 'packages/natives/native/index.d.ts', 'scripts/ci-build-native.ts') }}
+      - name: Upload native addon
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: dev-native-${{ github.run_id }}-${{ matrix.target }}
+          path: |
+            packages/natives/native/${{ matrix.addon }}
+            packages/natives/native/${{ matrix.addon }}.provenance.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+
   ci-meta-tests:
     name: CI meta-script unit tests
     # Same non-code events as affected-plan: a metadata-only edit validates nothing,
@@ -332,7 +443,6 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Run CI meta-script unit tests
         run: bun test ./scripts/ci-dev-affected.test.ts ./scripts/run-bun-test-files.test.ts ./scripts/dev-ci-guard-topology.test.ts ./scripts/ci-risk-canary-manifest.test.ts ./scripts/ci-virtual-integration.test.ts ./scripts/ci-gjc-state-gates.test.ts
-
 
   telegram-daemon-generation:
     name: Telegram daemon generation guard
@@ -437,9 +547,10 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun scripts/telegram-daemon-generation-guard.ts --check-authority
       - run: bun scripts/telegram-daemon-generation-guard.ts
+
   windows-dev-doctor:
     name: Windows dev:doctor + session-path regression
-    needs: [affected-plan]
+    needs: [affected-plan, native-build]
     if: ${{ needs.affected-plan.outputs.relevant == 'true' && (contains(needs.affected-plan.outputs.changed_paths, 'packages/coding-agent/src/cli/install-activation.ts') || contains(needs.affected-plan.outputs.changed_paths, 'packages/coding-agent/test/acl-diagnostic.test.ts') || contains(needs.affected-plan.outputs.changed_paths, 'scripts/dev-link') || needs.affected-plan.outputs.has_windows_session_path == 'true' || contains(needs.affected-plan.outputs.changed_paths, 'packages/coding-agent/src/session/blob-store.ts') || contains(needs.affected-plan.outputs.changed_paths, 'packages/coding-agent/src/session/session-manager.ts') || contains(needs.affected-plan.outputs.changed_paths, 'packages/coding-agent/src/capability/fs.ts') || contains(needs.affected-plan.outputs.changed_paths, 'packages/coding-agent/test/pr-4834-home-isolation.test.ts') || contains(needs.affected-plan.outputs.changed_paths, 'packages/coding-agent/test/session/resident-cache-win32-gate.windows.test.ts') || contains(needs.affected-plan.outputs.changed_paths, 'packages/coding-agent/src/cli/doctor') || contains(needs.affected-plan.outputs.changed_paths, 'packages/coding-agent/test/doctor-windows-repair-gate.test.ts') || contains(needs.affected-plan.outputs.changed_paths, 'packages/coding-agent/src/config/file-lock.ts') || contains(needs.affected-plan.outputs.changed_paths, 'packages/coding-agent/test/file-lock-empty-dir.test.ts') || contains(needs.affected-plan.outputs.changed_paths, 'crates/pi-natives/src/path_identity.rs')) }}
     runs-on: windows-latest
     timeout-minutes: 60
@@ -477,12 +588,20 @@ jobs:
           path: ~/.bun/install/cache
           key: bun-1.4.0-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}
       - run: bun install --frozen-lockfile
-      - name: Build native addon (win32-x64 baseline)
-        env:
-          TARGET_PLATFORM: win32
-          TARGET_ARCH: x64
-          TARGET_VARIANTS: baseline
-        run: bun run ci:build:native
+      - name: Download native addon (win32-x64 baseline)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          pattern: dev-native-${{ github.run_id }}-win32-x64-*
+          path: packages/natives/native
+          merge-multiple: true
+      - name: Verify downloaded native provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f packages/natives/native/pi_natives.win32-x64-baseline.node
+          test -f packages/natives/native/pi_natives.win32-x64-baseline.node.provenance.json
+          bun scripts/verify-diagnostic-artifact-provenance.ts --rebuild-from-sidecars packages/natives/native
+          bun scripts/verify-diagnostic-artifact-provenance.ts --verify packages/natives/native
       - name: Verify Windows native lock retirement semantics
         shell: pwsh
         run: |
@@ -573,7 +692,6 @@ jobs:
           cargo test -p pi-shell --lib embedded_external_command_console_window_visibility
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-
   windows-native-build-toolchain:
     name: Windows native build toolchain path
     needs: [affected-plan]
@@ -605,15 +723,11 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Run native build toolchain tests
         run: bun test packages/natives/test/build-native-profile.test.ts
-      - name: Build native addon (win32-x64 baseline)
-        env:
-          TARGET_PLATFORM: win32
-          TARGET_ARCH: x64
-          TARGET_VARIANTS: baseline
-        run: bun run ci:build:native
+
+
   windows-telegram-daemon-safety:
     name: Windows Telegram daemon safety
-    needs: [affected-plan]
+    needs: [affected-plan, native-build]
     if: ${{ needs.affected-plan.outputs.relevant == 'true' && (contains(needs.affected-plan.outputs.changed_paths, 'telegram-daemon') || contains(needs.affected-plan.outputs.changed_paths, 'chat-daemon-control.ts') || contains(needs.affected-plan.outputs.changed_paths, 'packages/coding-agent/src/sdk/broker/process-incarnation.ts') || contains(needs.affected-plan.outputs.changed_paths, 'daemon-control.test.ts') || contains(needs.affected-plan.outputs.changed_paths, 'notifications-telegram-daemon.test.ts') || contains(needs.affected-plan.outputs.changed_paths, 'chat-daemon') || contains(needs.affected-plan.outputs.changed_paths, 'crates/pi-natives/src/path_identity.rs') || contains(needs.affected-plan.outputs.changed_paths, 'crates/pi-natives/src/ps.rs') || contains(needs.affected-plan.outputs.changed_paths, 'crates/pi-shell/src/process.rs') || contains(needs.affected-plan.outputs.changed_paths, 'packages/natives/native/index.d.ts') || contains(needs.affected-plan.outputs.changed_paths, 'packages/natives/native/index.js') || contains(needs.affected-plan.outputs.changed_paths, 'packages/natives/test/path-identity-windows.test.ts')) }}
     runs-on: windows-latest
     timeout-minutes: 60
@@ -631,31 +745,26 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
         with:
           bun-version-file: package.json
-      - uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2  # nightly
-        with:
-          toolchain: nightly-2026-08-12
-      - name: Prepend rustup toolchain bin to PATH
-        shell: bash
-        run: |
-          toolchain_bin="$(dirname "$(rustup which cargo)")"
-          echo "$toolchain_bin" >> "$GITHUB_PATH"
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32  # v2
-        with:
-          shared-key: windows-telegram-daemon-safety-win32-x64
-          cache-on-failure: true
-          cache-workspace-crates: true
       - name: Cache bun dependencies
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
         with:
           path: ~/.bun/install/cache
           key: bun-1.4.0-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}
       - run: bun install --frozen-lockfile
-      - name: Build native addon (win32-x64 baseline)
-        env:
-          TARGET_PLATFORM: win32
-          TARGET_ARCH: x64
-          TARGET_VARIANTS: baseline
-        run: bun run ci:build:native
+      - name: Download native addon (win32-x64 baseline)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          pattern: dev-native-${{ github.run_id }}-win32-x64-*
+          path: packages/natives/native
+          merge-multiple: true
+      - name: Verify downloaded native provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f packages/natives/native/pi_natives.win32-x64-baseline.node
+          test -f packages/natives/native/pi_natives.win32-x64-baseline.node.provenance.json
+          bun scripts/verify-diagnostic-artifact-provenance.ts --rebuild-from-sidecars packages/natives/native
+          bun scripts/verify-diagnostic-artifact-provenance.ts --verify packages/natives/native
       - name: Run Windows daemon provenance safety contract
         shell: pwsh
         run: |
@@ -688,9 +797,10 @@ jobs:
   # entrypoints -- cli.ts, cli-main.ts, cli-ordinary.ts, cli-commands.ts, whose module
   # graph decides what the measured startup processes load -- native addon sources,
   # session manager, or the harness itself).
+
   rss-checkpoint:
     name: RSS checkpoint compare (S1,S2,S3)
-    needs: [affected-plan]
+    needs: [affected-plan, native-build]
     if: ${{ needs.affected-plan.outputs.relevant == 'true' && (contains(needs.affected-plan.outputs.changed_paths, 'packages/coding-agent/scripts/build-binary.ts') || contains(needs.affected-plan.outputs.changed_paths, 'packages/coding-agent/scripts/compile-args.ts') || contains(needs.affected-plan.outputs.changed_paths, 'packages/coding-agent/src/cli.ts') || contains(needs.affected-plan.outputs.changed_paths, 'packages/coding-agent/src/cli-main.ts') || contains(needs.affected-plan.outputs.changed_paths, 'packages/coding-agent/src/cli-ordinary.ts') || contains(needs.affected-plan.outputs.changed_paths, 'packages/coding-agent/src/cli-commands.ts') || contains(needs.affected-plan.outputs.changed_paths, 'scripts/verify-rss-checkpoints.ts') || contains(needs.affected-plan.outputs.changed_paths, 'scripts/ci-build-native.ts') || contains(needs.affected-plan.outputs.changed_paths, 'packages/natives/native') || contains(needs.affected-plan.outputs.changed_paths, 'packages/natives/scripts') || contains(needs.affected-plan.outputs.changed_paths, 'crates/pi-natives/src') || contains(needs.affected-plan.outputs.changed_paths, 'packages/coding-agent/src/session/session-manager.ts') || contains(needs.affected-plan.outputs.changed_paths, 'packages/coding-agent/src/session/blob-store.ts')) }}
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -710,15 +820,6 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
         with:
           bun-version-file: package.json
-      - uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2  # nightly
-        with:
-          toolchain: nightly-2026-08-12
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32  # v2
-        with:
-          shared-key: dev-rss-checkpoint-linux-x64
-          cache-on-failure: true
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
-          cache-workspace-crates: true
       - name: Cache bun dependencies
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
         with:
@@ -727,12 +828,20 @@ jobs:
       - name: Install system deps
         run: bash scripts/ci-install-system-deps.sh
       - run: bun install --frozen-lockfile
-      - name: Build required Linux native addon variants
-        env:
-          TARGET_PLATFORM: linux
-          TARGET_ARCH: x64
-          TARGET_VARIANTS: baseline modern
-        run: bun run ci:build:native
+      - name: Download Linux native addon(s)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          pattern: dev-native-${{ github.run_id }}-linux-x64-*
+          path: packages/natives/native
+          merge-multiple: true
+      - name: Verify downloaded native provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f packages/natives/native/pi_natives.linux-x64-baseline.node
+          test -f packages/natives/native/pi_natives.linux-x64-modern.node
+          bun scripts/verify-diagnostic-artifact-provenance.ts --rebuild-from-sidecars packages/natives/native
+          bun scripts/verify-diagnostic-artifact-provenance.ts --verify packages/natives/native
       - name: Build compiled gjc binary
         run: bun run --cwd=packages/coding-agent build
       - name: Install GNU time
@@ -804,94 +913,15 @@ jobs:
           overwrite: true
 
 
-  # Native addon build runs at most once per run and publishes the built `.node`
-  # files as an artifact the runtime-dependent shards download. A content-hash
-  # cache of the native sources lets PRs that don't touch crates/natives restore
-  # the prebuilt addon and skip the Rust/native source build entirely; only a
-  # cache miss (native source actually changed) recompiles. Skipped when the plan
-  # needs no native build at all.
-  affected-native:
-    name: Affected path validation / native-build
-    needs: [affected-plan]
-    if: ${{ needs.affected-plan.outputs.has_native == 'true' }}
-    runs-on: ubuntu-22.04
-    timeout-minutes: 30
-    env:
-      CI_DEV_CHANGED_PATHS: ${{ needs.affected-plan.outputs.changed_paths }}
-      CI_DEV_PLAN_MODE: ${{ needs.affected-plan.outputs.plan_mode }}
-      CI_DEV_AFFECTED_PLAN: .ci-dev-affected-plan.json
-      CI_DEV_PLAN_DIGEST: ${{ needs.affected-plan.outputs.plan_digest }}
-      CI_DEV_PLAN_SOURCE_SHA: ${{ needs.affected-plan.outputs.plan_source_sha }}
-      CI_DEV_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Verify checked-out source head
-        shell: bash
-        run: |
-          head="$(git rev-parse HEAD)"
-          test "$head" = "$CI_DEV_SOURCE_SHA" || { echo "Checked-out SHA $head does not match $CI_DEV_SOURCE_SHA"; exit 1; }
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
-        with:
-          node-version: "24"
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
-        with:
-          bun-version-file: package.json
-      - name: Download and validate canonical affected plan
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
-        with:
-          name: dev-affected-plan-${{ github.run_id }}
-          path: .
-      - run: bun scripts/ci-dev-affected.ts --validate-plan
-      - uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2  # nightly
-        with:
-          toolchain: nightly-2026-08-12
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32  # v2
-        with:
-          shared-key: dev-affected-native-linux-x64
-          cache-on-failure: true
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' || github.event_name == 'pull_request' }}
-          cache-workspace-crates: true
-      - name: Cache bun dependencies
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
-        with:
-          path: ~/.bun/install/cache
-          key: bun-1.4.0-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}
-      - name: Install system deps
-        run: bash scripts/ci-install-system-deps.sh
-      - run: bun install --frozen-lockfile
-      - name: Build affected native addon(s)
-        run: bun scripts/ci-dev-affected.ts --native-build
-      - name: Verify required native addon variants
-        run: |
-          test -f packages/natives/native/pi_natives.linux-x64-baseline.node
-          test -f packages/natives/native/pi_natives.linux-x64-modern.node
-      # `if-no-files-found: error` only proves the glob matched something, so assert every
-      # named producer sidecar exists before the upload claims to transport trust.
-      - name: Verify producer provenance sidecars
-        run: |
-          test -f packages/natives/native/pi_natives.linux-x64-baseline.node.provenance.json
-          test -f packages/natives/native/pi_natives.linux-x64-modern.node.provenance.json
-      - name: Upload native addon(s)
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
-        with:
-          name: dev-affected-native-${{ github.run_id }}
-          path: |
-            packages/natives/native/pi_natives.linux-x64-baseline.node
-            packages/natives/native/pi_natives.linux-x64-modern.node
-            packages/natives/native/pi_natives.linux-x64-baseline.node.provenance.json
-            packages/natives/native/pi_natives.linux-x64-modern.node.provenance.json
-          if-no-files-found: error
-          retention-days: 1
-          overwrite: true
-
-
-  # Darwin arm64 builds the checked-out PR head end-to-end for every compiled
-  # tab-worker smoke-graph path. The planner emits this canonical relevance flag.
+  # One native build job per run (matrix per target variant) publishes the
+  # built `.node` files as artifacts every runtime-dependent job downloads.
+  # Validated addons are also cached across runs by native source hash and target
+  # variant so unchanged native sources skip the Cargo compile; the verification
+  # steps still run on every cache hit. Release/tag builds in ci.yml never reuse
+  # this cache.
   affected-darwin-arm64-tab-worker-smoke:
     name: Affected path validation / darwin-arm64 tab-worker smoke
-    needs: [affected-plan]
+    needs: [affected-plan, native-build]
     if: ${{ needs.affected-plan.outputs.has_darwin_arm64_tab_worker_smoke == 'true' }}
     runs-on: macos-15
     timeout-minutes: 45
@@ -914,26 +944,26 @@ jobs:
         with:
           # Exercise the same qualified diagnostic runtime as the Darwin arm64 binary.
           bun-version-file: .github/darwin-arm64/.bun-version
-      - uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2  # nightly
-        with:
-          toolchain: nightly-2026-08-12
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32  # v2
-        with:
-          shared-key: dev-affected-darwin-arm64-tab-worker
-          cache-on-failure: true
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' || github.event_name == 'pull_request' }}
-          cache-workspace-crates: true
       - name: Cache bun dependencies
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
         with:
           path: ~/.bun/install/cache
           key: bun-1.4.0-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}
       - run: bun install --frozen-lockfile
-      - name: Build native addon (darwin-arm64)
-        env:
-          TARGET_PLATFORM: darwin
-          TARGET_ARCH: arm64
-        run: bun run ci:build:native
+      - name: Download native addon (darwin-arm64)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          pattern: dev-native-${{ github.run_id }}-darwin-arm64
+          path: packages/natives/native
+          merge-multiple: true
+      - name: Verify downloaded native provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f packages/natives/native/pi_natives.darwin-arm64.node
+          test -f packages/natives/native/pi_natives.darwin-arm64.node.provenance.json
+          bun scripts/verify-diagnostic-artifact-provenance.ts --rebuild-from-sidecars packages/natives/native
+          bun scripts/verify-diagnostic-artifact-provenance.ts --verify packages/natives/native
       - name: Build darwin-arm64 coding-agent binary
         run: bun --cwd=packages/coding-agent run build
       - name: Verify local diagnostic manifests on Darwin arm64
@@ -967,12 +997,13 @@ jobs:
           overwrite: true
 
   # One shard per planned task on the broad runner. Native build tasks are
-  # excluded (they run in affected-native); shards that load the native addon at
+  # excluded (they run in native-build); shards that load the native addon at
   # runtime download the prebuilt artifact instead of rebuilding it.
+
   affected-shards:
     name: Affected path validation / ${{ matrix.key }}
-    needs: [affected-plan, affected-native, resolve-effective-base]
-    if: ${{ always() && needs.affected-plan.outputs.has_tasks == 'true' && needs.affected-native.result != 'failure' && needs.affected-native.result != 'cancelled' }}
+    needs: [affected-plan, native-build, resolve-effective-base]
+    if: ${{ always() && needs.affected-plan.outputs.has_native_tasks == 'true' && needs.native-build.result != 'failure' && needs.native-build.result != 'cancelled' }}
     runs-on: ubuntu-22.04
     # Broad push-mode coding-agent/root test shards can need up to 90 minutes, but
     # the bounded root-check must retain the same 30-minute fail-fast contract as
@@ -981,7 +1012,7 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: 8
-      matrix: ${{ fromJSON(needs.affected-plan.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.affected-plan.outputs.matrix_native_shards) }}
     env:
       CI_DEV_CHANGED_PATHS: ${{ needs.affected-plan.outputs.changed_paths }}
       CI_DEV_PLAN_MODE: ${{ needs.affected-plan.outputs.plan_mode }}
@@ -990,7 +1021,7 @@ jobs:
       CI_DEV_PLAN_SOURCE_SHA: ${{ needs.affected-plan.outputs.plan_source_sha }}
       CI_DEV_MATRIX_KEY: ${{ matrix.key }}
       CI_DEV_MATRIX_IDENTITY: ${{ matrix.identity }}
-      CI_DEV_SHARD_INDEX: ${{ strategy.job-index }}
+      CI_DEV_SHARD_INDEX: ${{ matrix.slot }}
       CI_DEV_MATRIX_RUST: ${{ matrix.rust }}
       CI_DEV_MATRIX_NEXTEST: ${{ matrix.nextest }}
       CI_DEV_MATRIX_NATIVE: ${{ matrix.native }}
@@ -1044,8 +1075,9 @@ jobs:
         if: ${{ matrix.native }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
-          name: dev-affected-native-${{ github.run_id }}
+          pattern: dev-native-${{ github.run_id }}-linux-x64-*
           path: packages/natives/native
+          merge-multiple: true
       # The transferred addons are only trusted through their producer sidecars: rebuild
       # the record from them and verify every addon in the directory before anything in
       # the shard can load one. Version/digest mismatches stay fail-closed.
@@ -1070,8 +1102,8 @@ jobs:
       - name: Upload shard completion receipt
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
-          name: dev-affected-shard-${{ github.run_id }}-${{ strategy.job-index }}
-          path: .ci-dev-shard-receipts/${{ strategy.job-index }}.json
+          name: dev-affected-shard-${{ github.run_id }}-${{ matrix.slot }}
+          path: .ci-dev-shard-receipts/${{ matrix.slot }}.json
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
@@ -1080,12 +1112,109 @@ jobs:
 
   # This producer is deliberately not the protected status: the downstream job
   # validates the finalized bundle downloaded by its immutable artifact ID.
+
+  affected-fast-shards:
+    name: Affected path validation / fast / ${{ matrix.key }}
+    needs: [affected-plan, resolve-effective-base]
+    if: ${{ always() && needs.affected-plan.outputs.has_fast_tasks == 'true' }}
+    runs-on: ubuntu-22.04
+    # Broad push-mode coding-agent/root test shards can need up to 90 minutes, but
+    # the bounded root-check must retain the same 30-minute fail-fast contract as
+    # Main CI. SDK closure remains outside that CI command.
+    timeout-minutes: ${{ matrix.key == 'root-check' && 30 || 90 }}
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: ${{ fromJSON(needs.affected-plan.outputs.matrix_fast) }}
+    env:
+      CI_DEV_CHANGED_PATHS: ${{ needs.affected-plan.outputs.changed_paths }}
+      CI_DEV_PLAN_MODE: ${{ needs.affected-plan.outputs.plan_mode }}
+      CI_DEV_AFFECTED_PLAN: .ci-dev-affected-plan.json
+      CI_DEV_PLAN_DIGEST: ${{ needs.affected-plan.outputs.plan_digest }}
+      CI_DEV_PLAN_SOURCE_SHA: ${{ needs.affected-plan.outputs.plan_source_sha }}
+      CI_DEV_MATRIX_KEY: ${{ matrix.key }}
+      CI_DEV_MATRIX_IDENTITY: ${{ matrix.identity }}
+      CI_DEV_SHARD_INDEX: ${{ matrix.slot }}
+      CI_DEV_MATRIX_RUST: ${{ matrix.rust }}
+      CI_DEV_MATRIX_NEXTEST: ${{ matrix.nextest }}
+      CI_DEV_MATRIX_NATIVE: ${{ matrix.native }}
+      CI_DEV_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - name: Verify checked-out source head
+        shell: bash
+        run: |
+          head="$(git rev-parse HEAD)"
+          test "$head" = "$CI_DEV_SOURCE_SHA" || { echo "Checked-out SHA $head does not match $CI_DEV_SOURCE_SHA"; exit 1; }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
+        with:
+          node-version: "24"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
+        with:
+          bun-version-file: package.json
+      - name: Download and validate canonical affected plan
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          name: dev-affected-plan-${{ github.run_id }}
+          path: .
+      - run: bun scripts/ci-dev-affected.ts --validate-plan
+      - uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2  # nightly
+        if: ${{ matrix.rust }}
+        with:
+          toolchain: nightly-2026-08-12
+      - uses: taiki-e/install-action@56545b37b57562edd73171cb6c62cc509db4c34e  # v2
+        if: ${{ matrix.nextest }}
+        with:
+          tool: nextest@0.9.137
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32  # v2
+        if: ${{ matrix.rust }}
+        with:
+          shared-key: dev-affected-rust-linux-x64
+          cache-on-failure: true
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' || github.event_name == 'pull_request' }}
+          cache-workspace-crates: true
+      - name: Cache bun dependencies
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-1.4.0-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}
+      - name: Install system deps
+        run: bash scripts/ci-install-system-deps.sh
+      - run: bun install --frozen-lockfile
+      - name: Run affected task shard
+        env:
+          AFFECTED_TASK_KEY: ${{ matrix.key }}
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+          GITHUB_BASE_SHA: ${{ (github.event_name == 'pull_request' && needs.resolve-effective-base.outputs.effective_base_sha) || (github.event_name == 'workflow_dispatch' && inputs.base_sha) || github.event.before }}
+        run: bun scripts/ci-dev-affected.ts --task="$AFFECTED_TASK_KEY"
+      - name: Write shard completion receipt
+        run: |
+          bun -e 'await Bun.write(`.ci-dev-shard-receipts/${process.env.CI_DEV_SHARD_INDEX}.json`, JSON.stringify({ key: process.env.AFFECTED_TASK_KEY, identity: process.env.CI_DEV_MATRIX_IDENTITY }))'
+        env:
+          AFFECTED_TASK_KEY: ${{ matrix.key }}
+      - name: Upload shard completion receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: dev-affected-shard-${{ github.run_id }}-${{ matrix.slot }}
+          path: .ci-dev-shard-receipts/${{ matrix.slot }}.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+
+  # This producer is deliberately not the protected status: the downstream job
+  # validates the finalized bundle downloaded by its immutable artifact ID.
+
   affected-evidence-producer:
     name: Affected path validation / evidence producer
     # `always()` would otherwise run this after a skipped plan and fail trying to
     # download the plan artifact that was never produced.
     if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.head_sha != '') && !(github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null) }}
-    needs: [affected-plan, affected-native, affected-shards, telegram-daemon-generation, windows-dev-doctor, windows-native-build-toolchain, windows-telegram-daemon-safety, affected-darwin-arm64-tab-worker-smoke]
+    needs: [affected-plan, native-build, affected-shards, affected-fast-shards, telegram-daemon-generation, windows-dev-doctor, windows-native-build-toolchain, windows-telegram-daemon-safety, affected-darwin-arm64-tab-worker-smoke]
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     outputs:
@@ -1117,14 +1246,14 @@ jobs:
           name: dev-affected-plan-${{ github.run_id }}
           path: .
       - name: Download shard completion receipts
-        if: ${{ needs.affected-plan.result == 'success' && needs.affected-plan.outputs.has_tasks == 'true' && needs.affected-shards.result == 'success' }}
+        if: ${{ needs.affected-plan.result == 'success' && needs.affected-plan.outputs.has_tasks == 'true' && needs.affected-shards.result != 'failure' && needs.affected-shards.result != 'cancelled' && needs.affected-fast-shards.result != 'failure' && needs.affected-fast-shards.result != 'cancelled' }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
           pattern: dev-affected-shard-${{ github.run_id }}-*
           path: .ci-dev-shard-receipts
           merge-multiple: true
       - name: Validate canonical shard completion
-        if: ${{ needs.affected-plan.result == 'success' && needs.affected-plan.outputs.has_tasks == 'true' && needs.affected-shards.result == 'success' }}
+        if: ${{ needs.affected-plan.result == 'success' && needs.affected-plan.outputs.has_tasks == 'true' && needs.affected-shards.result != 'failure' && needs.affected-shards.result != 'cancelled' && needs.affected-fast-shards.result != 'failure' && needs.affected-fast-shards.result != 'cancelled' }}
         run: bun scripts/ci-dev-affected.ts --validate-shard-receipts
       - name: Download Darwin smoke receipt
         if: ${{ needs.affected-plan.result == 'success' && needs.affected-plan.outputs.has_darwin_arm64_tab_worker_smoke == 'true' && needs.affected-darwin-arm64-tab-worker-smoke.result == 'success' }}
@@ -1138,8 +1267,8 @@ jobs:
       - name: Produce affected evidence
         env:
           CI_DEV_PLAN_RESULT: ${{ needs.affected-plan.result }}
-          CI_DEV_NATIVE_RESULT: ${{ needs.affected-native.result }}
-          CI_DEV_SHARDS_RESULT: ${{ needs.affected-shards.result }}
+          CI_DEV_NATIVE_RESULT: ${{ (needs.native-build.result == 'failure' || needs.native-build.result == 'cancelled') && 'failure' || (needs.affected-plan.outputs.has_native == 'true' && needs.native-build.result || 'skipped') }}
+          CI_DEV_SHARDS_RESULT: ${{ ((needs.affected-fast-shards.result == 'success' || needs.affected-fast-shards.result == 'skipped') && (needs.affected-shards.result == 'success' || needs.affected-shards.result == 'skipped') && (needs.affected-plan.outputs.has_fast_tasks != 'true' || needs.affected-fast-shards.result == 'success') && (needs.affected-plan.outputs.has_native_tasks != 'true' || needs.affected-shards.result == 'success')) && (needs.affected-plan.outputs.has_tasks == 'true' && 'success' || 'skipped') || 'failure' }}
           CI_DEV_HAS_NATIVE: ${{ needs.affected-plan.outputs.has_native }}
           CI_DEV_HAS_TASKS: ${{ needs.affected-plan.outputs.has_tasks }}
           CI_DEV_HAS_PYTHON: ${{ needs.affected-plan.outputs.has_python }}
@@ -1175,7 +1304,7 @@ jobs:
     # Skipped jobs still publish success: non-code runs must use distinct contexts.
     name: ${{ ((github.event_name == 'workflow_dispatch' && inputs.head_sha != '') || (github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null)) && 'Not code evidence - affected validation skipped' || 'Affected path validation' }}
     if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.head_sha != '') && !(github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null) }}
-    needs: [affected-evidence-producer, affected-plan, affected-native, affected-shards, ci-meta-tests, telegram-daemon-generation, windows-dev-doctor, windows-native-build-toolchain, windows-telegram-daemon-safety, affected-darwin-arm64-tab-worker-smoke]
+    needs: [affected-evidence-producer, affected-plan, native-build, affected-shards, affected-fast-shards, ci-meta-tests, telegram-daemon-generation, windows-dev-doctor, windows-native-build-toolchain, windows-telegram-daemon-safety, affected-darwin-arm64-tab-worker-smoke]
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     env:
@@ -1184,8 +1313,8 @@ jobs:
       CI_DEV_PLAN_MODE: ${{ needs.affected-plan.outputs.plan_mode }}
       CI_DEV_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       CI_DEV_PLAN_RESULT: ${{ needs.affected-plan.result }}
-      CI_DEV_NATIVE_RESULT: ${{ needs.affected-native.result }}
-      CI_DEV_SHARDS_RESULT: ${{ needs.affected-shards.result }}
+      CI_DEV_NATIVE_RESULT: ${{ (needs.native-build.result == 'failure' || needs.native-build.result == 'cancelled') && 'failure' || (needs.affected-plan.outputs.has_native == 'true' && needs.native-build.result || 'skipped') }}
+      CI_DEV_SHARDS_RESULT: ${{ ((needs.affected-fast-shards.result == 'success' || needs.affected-fast-shards.result == 'skipped') && (needs.affected-shards.result == 'success' || needs.affected-shards.result == 'skipped') && (needs.affected-plan.outputs.has_fast_tasks != 'true' || needs.affected-fast-shards.result == 'success') && (needs.affected-plan.outputs.has_native_tasks != 'true' || needs.affected-shards.result == 'success')) && (needs.affected-plan.outputs.has_tasks == 'true' && 'success' || 'skipped') || 'failure' }}
       CI_DEV_HAS_NATIVE: ${{ needs.affected-plan.outputs.has_native }}
       CI_DEV_HAS_TASKS: ${{ needs.affected-plan.outputs.has_tasks }}
       CI_DEV_HAS_PYTHON: ${{ needs.affected-plan.outputs.has_python }}
@@ -1252,6 +1381,7 @@ jobs:
         run: bun scripts/ci-dev-affected.ts --validate-aggregate
 
   # Resolve relevance without installing dependencies or provisioning natives.
+
   gjc-state-gates-relevance:
     name: gjc-state-gates / relevance
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.head_sha != '') && !(github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null) }}
@@ -1276,68 +1406,12 @@ jobs:
         run: bun scripts/ci-gjc-state-gates.ts --emit-relevance
 
   # Relevant state-gate tests need both Linux x64 ISA variants on every shard.
-  gjc-state-gates-native:
-    name: gjc-state-gates / native addon
-    if: ${{ needs.gjc-state-gates-relevance.result == 'success' && needs.gjc-state-gates-relevance.outputs.relevant == 'true' }}
-    needs: [gjc-state-gates-relevance]
-    runs-on: ubuntu-22.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
-        with:
-          node-version: "24"
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
-        with:
-          bun-version-file: package.json
-      - uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2  # nightly
-        with:
-          toolchain: nightly-2026-08-12
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32  # v2
-        with:
-          shared-key: dev-state-gates-native-linux-x64
-          cache-on-failure: true
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' || github.event_name == 'pull_request' }}
-          cache-workspace-crates: true
-      - name: Restore bun dependency cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
-        with:
-          path: ~/.bun/install/cache
-          key: bun-1.4.0-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}
-          restore-keys: |
-            bun-1.4.0-${{ runner.os }}-
-      - name: Install system deps
-        run: bash scripts/ci-install-system-deps.sh
-      - run: bun install --frozen-lockfile
-      - name: Build required Linux native addon variants
-        env:
-          TARGET_PLATFORM: linux
-          TARGET_ARCH: x64
-          TARGET_VARIANTS: baseline modern
-        run: bun run ci:build:native
-      - name: Verify required native addon variants
-        run: |
-          test -f packages/natives/native/pi_natives.linux-x64-baseline.node
-          test -f packages/natives/native/pi_natives.linux-x64-modern.node
-      - name: Upload state-gate native addon(s)
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
-        with:
-          name: dev-state-gates-native-${{ github.run_id }}
-          path: |
-            packages/natives/native/pi_natives.linux-x64-baseline.node
-            packages/natives/native/pi_natives.linux-x64-modern.node
-          if-no-files-found: error
-          retention-days: 1
-          overwrite: true
 
   gjc-state-gates-matrix:
     name: gjc-state-gates / ${{ matrix.group }}
     # Inherit dispatch/metadata-edit filtering from the successful relevance job.
     if: ${{ needs.gjc-state-gates-relevance.result == 'success' && needs.gjc-state-gates-relevance.outputs.relevant == 'true' }}
-    needs: [gjc-state-gates-relevance, gjc-state-gates-native, resolve-effective-base]
+    needs: [gjc-state-gates-relevance, native-build, resolve-effective-base]
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     strategy:
@@ -1369,20 +1443,26 @@ jobs:
       - name: Download state-gate native addon(s)
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
-          name: dev-state-gates-native-${{ github.run_id }}
+          pattern: dev-native-${{ github.run_id }}-linux-x64-*
           path: packages/natives/native
+          merge-multiple: true
       - name: Verify state-gate native addon variants
+        shell: bash
         run: |
+          set -euo pipefail
           test -f packages/natives/native/pi_natives.linux-x64-baseline.node
           test -f packages/natives/native/pi_natives.linux-x64-modern.node
+          bun scripts/verify-diagnostic-artifact-provenance.ts --rebuild-from-sidecars packages/natives/native
+          bun scripts/verify-diagnostic-artifact-provenance.ts --verify packages/natives/native
       - name: Run GJC state gate shard
         run: bun scripts/ci-gjc-state-gates.ts --group=${{ matrix.group }}
 
   # Branch protection must keep requiring this stable aggregate status.
+
   gjc-state-gates:
     name: ${{ ((github.event_name == 'workflow_dispatch' && inputs.head_sha != '') || (github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null)) && 'Not code evidence - state gates skipped' || 'gjc-state-gates' }}
     if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.head_sha != '') && !(github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null) }}
-    needs: [gjc-state-gates-relevance, gjc-state-gates-native, gjc-state-gates-matrix]
+    needs: [gjc-state-gates-relevance, gjc-state-gates-matrix, native-build]
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
@@ -1390,12 +1470,21 @@ jobs:
         run: |
           relevance_result='${{ needs.gjc-state-gates-relevance.result }}'
           relevant='${{ needs.gjc-state-gates-relevance.outputs.relevant }}'
-          native='${{ needs.gjc-state-gates-native.result }}'
           shards='${{ needs.gjc-state-gates-matrix.result }}'
+          native_build='${{ needs.native-build.result }}'
           test "$relevance_result" = success || exit 1
           case "$relevant" in
-            true) test "$native" = success && test "$shards" = success ;;
-            false) test "$native" = skipped && test "$shards" = skipped ;;
+            true)
+              if test "$shards" = success; then
+                :
+              elif test "$shards" = skipped && test "$native_build" = skipped; then
+                echo "GJC state gate shards skipped because native-build was legitimately skipped"
+              else
+                echo "GJC state gate shards failed: shards=$shards native-build=$native_build"
+                exit 1
+              fi
+              ;;
+            false) test "$shards" = skipped ;;
             *) echo "Missing or invalid GJC state gate relevance"; exit 1 ;;
           esac
 
@@ -1406,9 +1495,10 @@ jobs:
   # selects and materializes against dev, so overlapping candidates could otherwise
   # validate against incompatible integration state. Keep up to 100 candidates
   # pending with queue: max instead of replacing the previous pending validation.
+
   virtual-integration:
     name: ${{ (github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null) && 'Not code evidence - virtual integration skipped' || 'Virtual integration validation' }}
-    needs: [affected-plan, affected]
+    needs: [affected-plan, affected, native-build]
     if: ${{ always() && ((github.event_name == 'pull_request' && needs.affected.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.head_sha != '')) }}
     concurrency:
       group: dev-ci-virtual-integration
@@ -1477,13 +1567,29 @@ jobs:
           CI_VI_BASE_RUN_ID: ${{ steps.green-dev.outputs.base_run_id }}
           CI_VI_BASE_CONCLUSION: ${{ steps.green-dev.outputs.base_conclusion }}
         run: bun scripts/ci-virtual-integration.ts --validate
+      - name: Download Linux native addon(s) for canaries
+        if: ${{ env.CI_VI_REQUIRED == 'true' && needs.native-build.result == 'success' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          pattern: dev-native-${{ github.run_id }}-linux-x64-*
+          path: packages/natives/native
+          merge-multiple: true
+      - name: Verify canary native addon provenance
+        if: ${{ env.CI_VI_REQUIRED == 'true' && needs.native-build.result == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f packages/natives/native/pi_natives.linux-x64-baseline.node
+          test -f packages/natives/native/pi_natives.linux-x64-modern.node
+          bun scripts/verify-diagnostic-artifact-provenance.ts --rebuild-from-sidecars packages/natives/native
+          bun scripts/verify-diagnostic-artifact-provenance.ts --verify packages/natives/native
       - name: Provision pinned Rust toolchain for canary native build
-        if: ${{ env.CI_VI_REQUIRED == 'true' }}
+        if: ${{ env.CI_VI_REQUIRED == 'true' && needs.native-build.result != 'success' }}
         uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2  # nightly
         with:
           toolchain: nightly-2026-08-12
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32  # v2
-        if: ${{ env.CI_VI_REQUIRED == 'true' }}
+        if: ${{ env.CI_VI_REQUIRED == 'true' && needs.native-build.result != 'success' }}
         with:
           shared-key: dev-virtual-integration-linux-x64
       - name: Run risk-selected canaries in the materialized merge
@@ -1491,6 +1597,7 @@ jobs:
         env:
           CI_VI_BASE_SHA: ${{ steps.green-dev.outputs.base_sha }}
           CI_VI_BASE_RUN_ID: ${{ steps.green-dev.outputs.base_run_id }}
+          CI_VI_PREBUILT_NATIVE_DIR: ${{ needs.native-build.result == 'success' && 'packages/natives/native' || '' }}
         run: bun scripts/ci-virtual-integration.ts --run-canaries
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         if: ${{ env.CI_VI_REQUIRED == 'true' }}
@@ -1505,6 +1612,7 @@ jobs:
   # Only this context authorizes dev integration, together with owner-enforced
   # up-to-date branch rules. Stack contexts are immutable snapshot evidence, not
   # freshness or merge-readiness signals. Never reuse their name for the dev gate.
+
   integration-gate:
     name: ${{ (github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null) && 'Not code evidence - integration gate skipped' || (github.event_name == 'pull_request' && github.base_ref == 'dev') && 'Dev integration gate' || 'Advisory stack snapshot' }}
     if: ${{ always() && github.event_name == 'pull_request' && !(github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null) }}

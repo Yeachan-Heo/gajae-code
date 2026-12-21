@@ -799,12 +799,9 @@ export class ProviderSetupControls {
 			const rows = auth
 				.exportSnapshot()
 				.credentials.filter(row => activeIds.has(row.id) && row.credential.type === "api_key");
-			const atEndpoint = rows.filter(row =>
-				auth.credentialMatchesProviderOrigin(provider, row.credential, baseUrl),
-			);
+			const atEndpoint = rows.filter(row => auth.credentialMatchesProviderOrigin(provider, row.credential, baseUrl));
 			if (atEndpoint.some(row => auth.getStoredApiKeyUsability(provider, row.id) === true)) return "stored";
-			if (atEndpoint.some(row => auth.getStoredApiKeyUsability(provider, row.id) === undefined))
-				return "unverified";
+			if (atEndpoint.some(row => auth.getStoredApiKeyUsability(provider, row.id) === undefined)) return "unverified";
 			return "unavailable";
 		}
 		if (result.storedCredentialShadowUnverified) return "unverified";

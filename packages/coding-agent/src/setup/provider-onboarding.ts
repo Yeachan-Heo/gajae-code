@@ -16,12 +16,13 @@ import {
 	MODELS_LIST_REQUEST_TIMEOUT_MS,
 	readBoundedModelsJson,
 } from "@gajae-code/ai/utils/discovery/openai-compatible";
-import { fetchDiscovery, isDirectLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
-import { getAgentDbPath, getAgentDir, logger } from "@gajae-code/utils";
+import { isDirectLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
+import { getAgentDbPath, getAgentDir, isRecord, logger } from "@gajae-code/utils";
 import { $rotatingCredentialEnv } from "@gajae-code/utils/env";
 import { YAML } from "bun";
 import { absoluteConfigPath, type LoadResult } from "../config/config-file";
 import { withFileLock } from "../config/file-lock";
+import { admitsDiscoveredEndpointTypes, fetchOpenAIModelsDiscovery } from "../config/internal/openai-models-discovery";
 import {
 	type ModelsConfig,
 	ModelsConfigSchema,
@@ -1545,8 +1546,10 @@ export async function probeOpenAIModelsList(input: ProviderDiscoveryProbeInput):
 				AbortSignal.timeout(input.timeoutMs ?? MODELS_LIST_REQUEST_TIMEOUT_MS),
 			]),
 		};
-		// The registry's discovery transport: a loopback bearer never reaches HTTP(S)_PROXY.
-		response = await fetchDiscovery(modelsUrl, init);
+		// The registry's discovery transport with same-origin redirect enforcement:
+		// a loopback bearer never reaches HTTP(S)_PROXY, and cross-origin redirects
+		// fail closed before forwarding the bearer.
+		response = await fetchOpenAIModelsDiscovery(modelsUrl, init);
 	} catch (error) {
 		// Transport layers may echo request details (including the bearer)
 		// in failure text: scrub resolved credential material before the
@@ -1582,10 +1585,10 @@ export async function probeOpenAIModelsList(input: ProviderDiscoveryProbeInput):
 	for (const item of (payload as { data: unknown[] }).data) {
 		// P1: the wire catalog is attacker-controlled — drop IDs that fail the
 		// shared catalog safety check (control chars, OSC/ANSI, oversize)
-		// before they can reach the setup-screen renderer.
-		const rawId = typeof item === "object" && item !== null ? (item as { id?: unknown }).id : undefined;
-		if (!isSafeCatalogModelId(rawId)) continue;
-		ids.add(rawId.trim());
+		// before they can reach the setup-screen renderer, and apply the same
+		// chat endpoint-type admission used by runtime discovery.
+		if (!isRecord(item) || !isSafeCatalogModelId(item.id) || !admitsDiscoveredEndpointTypes(item)) continue;
+		ids.add(item.id.trim());
 	}
 	return { models: [...ids].sort((a, b) => a.localeCompare(b)), endpoint };
 }
