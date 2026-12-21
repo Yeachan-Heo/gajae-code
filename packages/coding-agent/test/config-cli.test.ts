@@ -6,7 +6,7 @@ import { getConfigRootDir, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { inspectConfigFile, runConfigCommand } from "../src/cli/config-cli";
 import { FileLockTestHooks } from "../src/config/file-lock";
-import { resetSettingsForTest, settings } from "../src/config/settings";
+import { resetSettingsForTest, Settings, settings } from "../src/config/settings";
 import { getType, SETTINGS_SCHEMA, type SettingPath } from "../src/config/settings-schema";
 import { initTheme } from "../src/modes/theme/theme";
 
@@ -109,6 +109,71 @@ describe("config CLI schema coverage", () => {
 		await expect(
 			runConfigCommand({ action: "reset", key: "modelProfile.default", flags: { json: true } }),
 		).rejects.toThrow("process.exit");
+	});
+
+	it("hides the internal model-profile role-write record from config CLI operations", async () => {
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		vi.spyOn(process, "exit").mockImplementation((() => {
+			throw new Error("process.exit");
+		}) as never);
+		const roleWrites = { schemaVersion: 1, generations: { "modelRoles:default": 2 } } as const;
+		await Settings.init();
+		settings.set("modelProfile.roleWrites", roleWrites as never);
+
+		await runConfigCommand({ action: "list", flags: { json: true } });
+		const listed = JSON.parse(String(logSpy.mock.calls.at(-1)?.[0])) as Record<string, unknown>;
+		expect(listed).not.toHaveProperty("modelProfile.roleWrites");
+
+		await expect(
+			runConfigCommand({ action: "get", key: "modelProfile.roleWrites", flags: { json: true } }),
+		).rejects.toThrow("process.exit");
+		await expect(
+			runConfigCommand({
+				action: "set",
+				key: "modelProfile.roleWrites",
+				value: '{"schemaVersion":1,"generations":{}}',
+				flags: { json: true },
+			}),
+		).rejects.toThrow("process.exit");
+		await expect(
+			runConfigCommand({ action: "reset", key: "modelProfile.roleWrites", flags: { json: true } }),
+		).rejects.toThrow("process.exit");
+		expect(settings.getGlobal("modelProfile.roleWrites") as unknown).toEqual(roleWrites);
+	});
+
+	it("advances and persists role-write generations for generic role-record config writes", async () => {
+		vi.spyOn(console, "log").mockImplementation(() => {});
+
+		await runConfigCommand({
+			action: "set",
+			key: "task.agentModelOverrides",
+			value: '{"executor":"provider/durable"}',
+			flags: { json: true },
+		});
+		expect(settings.getGlobal("modelProfile.roleWrites") as unknown).toEqual({
+			schemaVersion: 1,
+			generations: { "task.agentModelOverrides:executor": 1 },
+		});
+
+		await runConfigCommand({
+			action: "set",
+			key: "task.agentModelOverrides",
+			value: '{"executor":"provider/durable"}',
+			flags: { json: true },
+		});
+		expect(settings.getGlobal("modelProfile.roleWrites") as unknown).toEqual({
+			schemaVersion: 1,
+			generations: { "task.agentModelOverrides:executor": 2 },
+		});
+
+		const persisted = YAML.parse(await fs.readFile(path.join(testAgentDir, "config.yml"), "utf8")) as {
+			modelProfile?: { roleWrites?: unknown };
+		};
+		expect(persisted.modelProfile?.roleWrites).toEqual({
+			schemaVersion: 1,
+			generations: { "task.agentModelOverrides:executor": 2 },
+		});
 	});
 
 	it("sets and gets record settings as JSON objects", async () => {
