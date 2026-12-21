@@ -30,6 +30,7 @@ import {
 	COMPOSER_BASH_POLICY_RECOVERY_PROMPT,
 	isCurrentComposerBashPolicyBlockedError,
 } from "@gajae-code/ai/providers/composer-discipline";
+import { RETRIED_ATTEMPT_ERROR_CODE, SILENT_ABORT_MARKER } from "@gajae-code/ai/providers/transform-messages";
 import {
 	isInvalidPromptError,
 	isReasoningContentReplayError,
@@ -5056,6 +5057,8 @@ async function runLoopBody(
 						...message,
 						content: [],
 						stopReason: "aborted",
+						errorCode: RETRIED_ATTEMPT_ERROR_CODE,
+						errorMessage: SILENT_ABORT_MARKER,
 						providerPayload: undefined,
 					});
 					escapedToolTransaction.replacePendingAssistantMessage(sanitized);

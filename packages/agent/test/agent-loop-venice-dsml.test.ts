@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { agentLoop } from "@gajae-code/agent-core/agent-loop";
-import type { AgentContext, AgentLoopConfig, StreamFn } from "@gajae-code/agent-core/types";
+import type { AgentContext, AgentLoopConfig, AgentMessage, StreamFn } from "@gajae-code/agent-core/types";
 import { streamOpenAICompletions } from "@gajae-code/ai/providers/openai-completions";
+import {
+	RETRIED_ATTEMPT_ERROR_CODE,
+	SILENT_ABORT_MARKER,
+	transformMessages,
+} from "@gajae-code/ai/providers/transform-messages";
 import type { Model } from "@gajae-code/ai/types";
 import * as z from "zod/v4";
 import { createUserMessage, identityConverter } from "./helpers";
@@ -85,12 +90,14 @@ async function run(
 		streamFn,
 	);
 	const published: string[] = [];
+	const ended: AgentMessage[] = [];
 	for await (const event of stream) {
+		if (event.type === "message_end") ended.push(event.message);
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			for (const block of event.message.content) if (block.type === "text") published.push(block.text);
 		}
 	}
-	return { requests, executions, published, messages: await stream.result() };
+	return { requests, executions, published, ended, messages: await stream.result() };
 }
 
 describe("Venice DeepSeek malformed DSML recovery", () => {
@@ -143,6 +150,21 @@ describe("non-Venice DeepSeek malformed DSML recovery", () => {
 		expect(result.executions).toBe(1);
 		expect(result.published).toEqual(["done"]);
 		expect(result.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		const retried = result.ended.filter(message => message.role === "assistant" && message.stopReason === "aborted");
+		expect(retried).toHaveLength(1);
+		expect(retried[0]).toMatchObject({
+			content: [],
+			errorCode: RETRIED_ATTEMPT_ERROR_CODE,
+			errorMessage: SILENT_ABORT_MARKER,
+		});
+		const nextTurn = transformMessages(
+			[...result.ended, { role: "user", content: "next", timestamp: Date.now() }] as Parameters<
+				typeof transformMessages
+			>[0],
+			{ ...model, provider: "opencodex" },
+		);
+		expect(nextTurn.some(message => message.role === "developer")).toBe(false);
+		expect(nextTurn.filter(message => message.role === "assistant")).toHaveLength(2);
 	});
 	it("stops after a second malformed response", async () => {
 		const result = await run([[malformed], [malformed]], {}, "opencodex");
