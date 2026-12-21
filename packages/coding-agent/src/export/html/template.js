@@ -13,6 +13,8 @@
       }
       const data = JSON.parse(new TextDecoder('utf-8').decode(bytes));
       const { header, entries, leafId: defaultLeafId, systemPrompt, tools } = data;
+      // `null` means ownership was not supplied (file-only export): keep `intent` as data.
+      const intentOwnedTools = Array.isArray(data.intentOwnedTools) ? new Set(data.intentOwnedTools) : null;
 
       // ============================================================
       // URL PARAMETER HANDLING
@@ -263,6 +265,12 @@
       let filterMode = 'default';
       let searchQuery = '';
 
+      const SILENT_ABORT_MARKER = '__gjc.silent_abort__';
+
+      function isSilentAbort(msg) {
+        return msg.stopReason === 'aborted' && msg.errorMessage === SILENT_ABORT_MARKER;
+      }
+
       function hasTextContent(content) {
         if (typeof content === 'string') return content.trim().length > 0;
         if (Array.isArray(content)) {
@@ -339,7 +347,7 @@
           if (entry.type === 'message' && entry.message.role === 'assistant') {
             const msg = entry.message;
             const hasText = hasTextContent(msg.content);
-            const isErrorOrAborted = msg.stopReason && msg.stopReason !== 'stop' && msg.stopReason !== 'toolUse';
+            const isErrorOrAborted = msg.stopReason && msg.stopReason !== 'stop' && msg.stopReason !== 'toolUse' && !isSilentAbort(msg);
             if (!hasText && !isErrorOrAborted) return false;
           }
 
@@ -395,6 +403,14 @@
       }
 
       function formatToolCall(name, args) {
+        const visibleArgs = {};
+        const ownsIntent = intentOwnedTools === null || intentOwnedTools.has(name);
+        for (const key of Object.keys(args || {})) {
+          if (key === '_i') continue;
+          if (key === 'intent' && !ownsIntent) continue;
+          visibleArgs[key] = args[key];
+        }
+        args = visibleArgs;
         switch (name) {
           case 'read': {
             const path = shortenPath(String(args.path || args.file_path || ''));
@@ -500,10 +516,10 @@
               if (textContent) {
                 return labelHtml + `<span class="tree-role-assistant">assistant:</span> ${escapeHtml(textContent)}`;
               }
-              if (msg.stopReason === 'aborted') {
+              if (msg.stopReason === 'aborted' && !isSilentAbort(msg)) {
                 return labelHtml + `<span class="tree-role-assistant">assistant:</span> <span class="tree-muted">(aborted)</span>`;
               }
-              if (msg.errorMessage) {
+              if (msg.errorMessage && !isSilentAbort(msg)) {
                 return labelHtml + `<span class="tree-role-assistant">assistant:</span> <span class="tree-error">${escapeHtml(truncate(msg.errorMessage))}</span>`;
               }
               return labelHtml + `<span class="tree-role-assistant">assistant:</span> <span class="tree-muted">(no text)</span>`;
@@ -1593,14 +1609,19 @@
         const isError = result?.isError || false;
         const statusClass = result ? (isError ? 'error' : 'success') : 'pending';
         const rawArgs = call.arguments || {};
-        const intent = typeof rawArgs._i === 'string' ? rawArgs._i.trim() : '';
-        // Strip internal _i intent so renderers don't dump it as JSON.
+        const name = call.name;
+        const ownsIntent = intentOwnedTools === null || intentOwnedTools.has(name);
+        let intent = '';
+        if (!ownsIntent && typeof rawArgs.intent === 'string') intent = rawArgs.intent.trim();
+        else if (typeof rawArgs._i === 'string') intent = rawArgs._i.trim();
+        // Strip tracing metadata (and legacy `_i`) so renderers don't dump it as JSON.
+        // A tool-owned `intent` argument is domain data and stays visible.
         const args = {};
         for (const k of Object.keys(rawArgs)) {
-          if (k !== '_i') args[k] = rawArgs[k];
+          if (k === '_i') continue;
+          if (k === 'intent' && !ownsIntent) continue;
+          args[k] = rawArgs[k];
         }
-        const name = call.name;
-
         const ctx = {
           intent,
           getResultText: () => {
@@ -1764,6 +1785,7 @@
           }
 
           if (msg.role === 'assistant') {
+            if (isSilentAbort(msg) && msg.content.length === 0) return '';
             let html = `<div class="assistant-message" id="${entryId}">${copyBtnHtml}${tsHtml}`;
 
             for (const block of msg.content) {
@@ -1784,7 +1806,7 @@
             }
 
             if (msg.stopReason === 'aborted') {
-              html += '<div class="error-text">Aborted</div>';
+              if (!isSilentAbort(msg)) html += '<div class="error-text">Aborted</div>';
             } else if (msg.stopReason === 'error') {
               html += `<div class="error-text">Error: ${escapeHtml(msg.errorMessage || 'Unknown error')}</div>`;
             }

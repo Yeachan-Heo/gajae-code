@@ -148,27 +148,31 @@ export function streamProxy(model: Model, context: Context, options: ProxyStream
 		}
 
 		try {
+			const requestBody = {
+				model,
+				// The local stored-credential row id means nothing to the proxy server.
+				context: { ...context, messages: stripCredentialIds(context.messages) },
+				options: {
+					temperature: options.temperature,
+					topP: options.topP,
+					topK: options.topK,
+					minP: options.minP,
+					presencePenalty: options.presencePenalty,
+					repetitionPenalty: options.repetitionPenalty,
+					maxTokens: options.maxTokens,
+					reasoning: options.reasoning,
+				},
+			};
+			// Observe the exact local proxy payload so the agent loop can admit
+			// repaired calls against the tools actually forwarded.
+			options.onPayloadObserved?.(requestBody, model, options.attemptScope, options.signal);
 			response = await fetch(`${options.proxyUrl}/api/stream`, {
 				method: "POST",
 				headers: {
 					Authorization: `Bearer ${options.authToken}`,
 					"Content-Type": "application/json",
 				},
-				body: JSON.stringify({
-					model,
-					// The local stored-credential row id means nothing to the proxy server.
-					context: { ...context, messages: stripCredentialIds(context.messages) },
-					options: {
-						temperature: options.temperature,
-						topP: options.topP,
-						topK: options.topK,
-						minP: options.minP,
-						presencePenalty: options.presencePenalty,
-						repetitionPenalty: options.repetitionPenalty,
-						maxTokens: options.maxTokens,
-						reasoning: options.reasoning,
-					},
-				}),
+				body: JSON.stringify(requestBody),
 				signal: options.signal,
 			});
 

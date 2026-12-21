@@ -65,10 +65,12 @@ import {
 	isSessionTitleGenerationCurrent,
 } from "../../utils/session-title-generation";
 import {
-	buildConversationTitleInput,
+	buildConversationTitleInputWithFallback,
 	generateSessionTitle,
 	setSessionTerminalTitle,
 	titleInputObfuscator,
+	titlePersistedHistoryAllowed,
+	titleSummaryFallbackAllowed,
 } from "../../utils/title-generator";
 import { addChatChild, prepareTranscriptRebuild, syncPendingExecutionComponents } from "../utils/ui-helpers";
 
@@ -1423,7 +1425,15 @@ export class CommandController {
 				const generation = beginSessionTitleGeneration(this.ctx.sessionManager);
 				const activeCwd = this.ctx.sessionManager.getCwd();
 				const obfuscateText = await titleInputObfuscator(this.ctx.settings, activeCwd);
-				const input = buildConversationTitleInput(this.ctx.session.messages, obfuscateText);
+				const input = buildConversationTitleInputWithFallback(
+					this.ctx.session.messages,
+					this.ctx.sessionManager,
+					obfuscateText,
+					{
+						allowPersistedUserText: titlePersistedHistoryAllowed(this.ctx.settings),
+						allowSummaryFallback: titleSummaryFallbackAllowed(this.ctx.settings, this.ctx.sessionManager),
+					},
+				);
 				if (!input) {
 					this.ctx.showError("Nothing to summarize yet — pass a title: /rename <title>");
 					return;
@@ -1438,11 +1448,7 @@ export class CommandController {
 					provider => this.ctx.session.agent.metadataForProvider(provider),
 					activeCwd,
 				);
-				if (
-					!isSessionTitleGenerationCurrent(this.ctx.sessionManager, generation) ||
-					buildConversationTitleInput(this.ctx.session.messages, obfuscateText) !== input
-				)
-					return;
+				if (!isSessionTitleGenerationCurrent(this.ctx.sessionManager, generation)) return;
 				if (!generated) {
 					this.ctx.showError("Could not generate a session title — pass one: /rename <title>");
 					return;

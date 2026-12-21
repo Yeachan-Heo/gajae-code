@@ -264,6 +264,19 @@ export function streamMock(
 	}
 
 	model.calls.push({ context, options });
+	options?.onPayloadObserved?.(
+		{
+			model: model.id,
+			tools: (context.tools ?? []).map(tool => ({
+				type: "function",
+				function: { name: tool.customWireName ?? tool.name },
+			})),
+			...(options.toolChoice !== undefined ? { tool_choice: options.toolChoice } : {}),
+		},
+		model,
+		options.attemptScope,
+		options.signal,
+	);
 	void runMock(stream, model, context, options);
 	return stream;
 }

@@ -1,4 +1,4 @@
-import { INTENT_FIELD, type ThinkingLevel } from "@gajae-code/agent-core";
+import { INTENT_FIELD, LEGACY_INTENT_FIELD, type ThinkingLevel } from "@gajae-code/agent-core";
 import type { Api, Model } from "@gajae-code/ai/core";
 import { Markdown } from "@gajae-code/tui";
 import { prompt, sanitizeText } from "@gajae-code/utils";
@@ -262,7 +262,7 @@ function formatToolArgs(args?: Record<string, unknown>): string[] {
 		}
 	};
 	for (const [key, value] of Object.entries(args)) {
-		if (key === INTENT_FIELD) continue;
+		if (key === INTENT_FIELD || key === LEGACY_INTENT_FIELD) continue;
 		visit(value, key);
 	}
 	return lines;

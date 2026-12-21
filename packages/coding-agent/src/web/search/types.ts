@@ -26,6 +26,7 @@ export type SearchProviderId =
 	| "keenable"
 	| "specstream"
 	| "sofya"
+	| "contextdev"
 	| "openai-compatible";
 
 export type WebSearchMode = "on" | "off" | "auto";
@@ -77,6 +78,7 @@ export const CONFIGURABLE_SEARCH_PROVIDER_IDS = [
 	"keenable",
 	"specstream",
 	"sofya",
+	"contextdev",
 ] as const satisfies readonly SearchProviderId[];
 
 const SEARCH_PROVIDER_IDS = [...CONFIGURABLE_SEARCH_PROVIDER_IDS, "openai-compatible"] as const;

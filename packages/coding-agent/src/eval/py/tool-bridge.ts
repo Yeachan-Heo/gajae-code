@@ -85,6 +85,7 @@ async function startServer(): Promise<BridgeServer> {
 					session: registration.toolSession,
 					signal: registration.signal,
 					emitStatus: registration.emitStatus,
+					intentLabel: "py prelude",
 				});
 				return Response.json({ ok: true, value });
 			} catch (err) {
