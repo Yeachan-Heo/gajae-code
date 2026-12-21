@@ -2880,6 +2880,198 @@ describe("SDK preference controls", () => {
 		}
 	});
 
+	it("does not keep the previous direct executor when a valid required proxy becomes invalid during restore", async () => {
+		for (const proxyCase of [
+			{ provider: "missing-proxy", configured: ["litellm"], unauthenticated: undefined },
+			{ provider: "openrouter", configured: ["litellm", "openrouter"], unauthenticated: "openrouter" },
+		] as const) {
+			const f = await fixture(true);
+			const third: Model = { ...first, id: "nested/third", name: "Third" };
+			const direct: Model = {
+				...first,
+				id: "grok-4.3",
+				name: "Grok",
+				provider: "xai",
+				thinking: { mode: "effort", minLevel: Effort.Low, maxLevel: Effort.XHigh },
+			};
+			const proxied: Model = { ...direct, id: "xai/grok-4.3", name: "Proxied Grok", provider: "litellm" };
+			const proxyProfile: ModelProfileDefinition = {
+				name: "proxy-grok",
+				source: "builtin",
+				requiredProviders: ["xai"],
+				modelMapping: { default: "xai/grok-4.3:medium", executor: "xai/grok-4.3:high" },
+			};
+			installProfiles(f, proxyProfile);
+			vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third, direct, proxied]);
+			vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third, direct, proxied]);
+			const profilePick = await f.controls.selectProfile({ name: proxyProfile.name, scope: "global" });
+			expect(profilePick).toMatchObject({ scope: "global", durability: "persisted", applied: true });
+			expect(f.session.model).toMatchObject({ provider: "xai", id: "grok-4.3" });
+			expect(f.session.getAgentModelOverrides().executor).toBe("xai/grok-4.3:high");
+			await f.controls.selectModel({
+				provider: "fixture",
+				modelId: "nested/third",
+				scope: "session",
+				preserveGlobalProfile: true,
+			});
+			expect(f.session.model).toMatchObject({ provider: "fixture", id: "nested/third" });
+			f.settings.setGlobalModelRole("default", "fixture/nested/third");
+			const configuredProviders = vi
+				.spyOn(f.registry, "getConfiguredProviderIds")
+				.mockReturnValue([...proxyCase.configured]);
+			if (proxyCase.unauthenticated) {
+				vi.spyOn(f.registry, "getApiKeyForProvider").mockImplementation(async provider =>
+					provider === proxyCase.unauthenticated ? undefined : "fixture-key",
+				);
+			}
+			f.settings.set("modelProfile.proxyProvider", "litellm");
+			f.settings.set("modelProfile.proxyMode", "always");
+			await f.settings.flush();
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const originalSyncEagerDelegation = f.session.syncEagerDelegation.bind(f.session);
+			let blocked = false;
+			vi.spyOn(f.session, "syncEagerDelegation").mockImplementation(async () => {
+				if (!blocked) {
+					blocked = true;
+					entered.resolve();
+					await release.promise;
+				}
+				await originalSyncEagerDelegation();
+			});
+			const transition = f.session.newSession();
+			try {
+				await entered.promise;
+				f.settings.set("modelProfile.proxyProvider", proxyCase.provider);
+				await f.settings.flush();
+			} finally {
+				release.resolve();
+			}
+			await expect(transition).resolves.toBe(true);
+			expect(f.session.model).toMatchObject({ provider: "fixture", id: "nested/third" });
+			const entries = f.session.getConfiguredModelChainState("default")?.entries ?? [];
+			expect(entries).not.toContain("xai/grok-4.3:medium");
+			expect(entries).not.toContain("litellm/xai/grok-4.3:medium");
+			expect(f.settings.getOverride("task.agentModelOverrides")?.executor).not.toBe("xai/grok-4.3:high");
+			expect(f.settings.get("task.agentModelOverrides").executor).toEqual(["fixture/first:low"]);
+			expect(f.session.getAgentModelOverrides().executor).toEqual(["fixture/first:low"]);
+			expect(f.session.resolveRoleModelWithThinking("executor")).toMatchObject({
+				model: first,
+				thinkingLevel: Effort.Low,
+			});
+			const requests: Model[] = [];
+			f.session.agent.streamFn = model => {
+				requests.push(model);
+				return successfulStream(model);
+			};
+			await f.session.prompt("request after valid proxy became invalid during restore");
+			await f.session.waitForIdle();
+			expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/nested/third"]);
+			configuredProviders.mockReturnValue(["litellm"]);
+			f.settings.set("modelProfile.proxyProvider", "litellm");
+			f.settings.set("modelProfile.proxyMode", "always");
+			await f.settings.flush();
+			await expect(f.session.newSession()).resolves.toBe(true);
+			expect(f.session.model).toMatchObject({ provider: "litellm", id: "xai/grok-4.3" });
+			expect(f.session.getActiveModelProfile()).toBe(proxyProfile.name);
+			expect(f.session.getAgentModelOverrides().executor).toBe("litellm/xai/grok-4.3:high");
+			expect(f.session.resolveRoleModelWithThinking("executor")).toMatchObject({
+				model: proxied,
+				thinkingLevel: Effort.High,
+			});
+		}
+	});
+
+	it("keeps a sibling's same-valued executor override when failed restore cleanup does not own the shared revision", async () => {
+		const f = await fixture(true);
+		const third: Model = { ...first, id: "nested/third", name: "Third" };
+		const direct: Model = {
+			...first,
+			id: "grok-4.3",
+			name: "Grok",
+			provider: "xai",
+			thinking: { mode: "effort", minLevel: Effort.Low, maxLevel: Effort.XHigh },
+		};
+		const proxied: Model = { ...direct, id: "xai/grok-4.3", name: "Proxied Grok", provider: "litellm" };
+		const proxyProfile: ModelProfileDefinition = {
+			name: "proxy-grok",
+			source: "builtin",
+			requiredProviders: ["xai"],
+			modelMapping: { default: "xai/grok-4.3:medium", executor: "xai/grok-4.3:high" },
+		};
+		installProfiles(f, proxyProfile);
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third, direct, proxied]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third, direct, proxied]);
+		const profilePick = await f.controls.selectProfile({ name: proxyProfile.name, scope: "global" });
+		expect(profilePick).toMatchObject({ scope: "global", durability: "persisted", applied: true });
+		expect(f.session.getAgentModelOverrides().executor).toBe("xai/grok-4.3:high");
+		await f.controls.selectModel({
+			provider: "fixture",
+			modelId: "nested/third",
+			scope: "session",
+			preserveGlobalProfile: true,
+		});
+		expect(f.session.model).toMatchObject({ provider: "fixture", id: "nested/third" });
+		f.settings.setGlobalModelRole("default", "fixture/nested/third");
+		const sibling = createSession(f.settings, f.registry, SessionManager.inMemory(f.cwd));
+		f.sessions.push(sibling);
+		const siblingRevision = Symbol("sibling-same-executor-override");
+		f.settings.override(
+			"task.agentModelOverrides",
+			{
+				...f.settings.getOverride("task.agentModelOverrides"),
+				executor: "xai/grok-4.3:high",
+			},
+			siblingRevision,
+		);
+		const siblingOverride = structuredClone(f.settings.getOverride("task.agentModelOverrides"));
+		expect(f.settings.getOverrideRevision("task.agentModelOverrides")).toBe(siblingRevision);
+		expect(sibling.resolveRoleModelWithThinking("executor")).toMatchObject({
+			model: direct,
+			thinkingLevel: Effort.High,
+		});
+		const configuredProviders = vi.spyOn(f.registry, "getConfiguredProviderIds").mockReturnValue(["litellm"]);
+		f.settings.set("modelProfile.proxyProvider", "missing-proxy");
+		f.settings.set("modelProfile.proxyMode", "always");
+		await f.settings.flush();
+		const requests: Model[] = [];
+		f.session.agent.streamFn = model => {
+			requests.push(model);
+			return successfulStream(model);
+		};
+		await expect(f.session.newSession()).resolves.toBe(true);
+		expect(f.session.model).toMatchObject({ provider: "fixture", id: "nested/third" });
+		const entries = f.session.getConfiguredModelChainState("default")?.entries ?? [];
+		expect(entries).not.toContain("xai/grok-4.3:medium");
+		expect(entries).not.toContain("litellm/xai/grok-4.3:medium");
+		expect(structuredClone(f.settings.getOverride("task.agentModelOverrides"))).toEqual(siblingOverride);
+		expect(f.settings.getOverrideRevision("task.agentModelOverrides")).toBe(siblingRevision);
+		expect(sibling.resolveRoleModelWithThinking("executor")).toMatchObject({
+			model: direct,
+			thinkingLevel: Effort.High,
+		});
+		expect(f.session.getAgentModelOverrides().executor).toEqual(["fixture/first:low"]);
+		expect(f.session.resolveRoleModelWithThinking("executor")).toMatchObject({
+			model: first,
+			thinkingLevel: Effort.Low,
+		});
+		await f.session.prompt("request after failed restore with sibling executor override");
+		await f.session.waitForIdle();
+		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/nested/third"]);
+		configuredProviders.mockReturnValue(["litellm"]);
+		f.settings.set("modelProfile.proxyProvider", "litellm");
+		f.settings.set("modelProfile.proxyMode", "always");
+		await f.settings.flush();
+		await expect(f.session.newSession()).resolves.toBe(true);
+		expect(f.session.model).toMatchObject({ provider: "litellm", id: "xai/grok-4.3" });
+		expect(f.session.getActiveModelProfile()).toBe(proxyProfile.name);
+		expect(f.session.getAgentModelOverrides().executor).toBe("litellm/xai/grok-4.3:high");
+		expect(f.session.resolveRoleModelWithThinking("executor")).toMatchObject({
+			model: proxied,
+			thinkingLevel: Effort.High,
+		});
+	});
+
 	it("republishes proxied task roles when fallback mode loses direct provider auth during preserved restore", async () => {
 		const f = await fixture(true);
 		const direct: Model = {

@@ -3391,6 +3391,8 @@ export interface AgentSessionProfileInstalledOverrideState {
 	agentModelOverrides: ReadonlyMap<string, ModelSelectorValue | undefined>;
 	installedModelRoles: ReadonlyMap<string, ModelSelectorValue>;
 	installedAgentModelOverrides: ReadonlyMap<string, ModelSelectorValue>;
+	failedModelRoleExclusions?: ReadonlyMap<string, ModelSelectorValue | undefined>;
+	failedAgentModelOverrideExclusions?: ReadonlyMap<string, ModelSelectorValue | undefined>;
 	manualModelRoles: ReadonlySet<string>;
 	manualAgentModelOverrides: ReadonlySet<string>;
 	configuredAgentModelOverrides: ReadonlySet<string>;
@@ -3775,6 +3777,8 @@ export class AgentSession {
 	#activeProfileInstalledAgentOverrides = new Map<string, ModelSelectorValue | undefined>();
 	#activeProfileInstalledRoleValues = new Map<string, ModelSelectorValue>();
 	#activeProfileInstalledAgentOverrideValues = new Map<string, ModelSelectorValue>();
+	#failedProfileModelRoleExclusions = new Map<string, ModelSelectorValue | undefined>();
+	#failedProfileAgentModelOverrideExclusions = new Map<string, ModelSelectorValue | undefined>();
 	#activeProfileModelRolesOverrideRevision: symbol | undefined;
 	#activeProfileAgentModelOverridesOverrideRevision: symbol | undefined;
 	#activeProfileActivationRoleWrites: Record<string, number> = {};
@@ -19481,8 +19485,15 @@ export class AgentSession {
 
 	/** Effective task-role selectors, detached from both Settings and this session. */
 	getAgentModelOverrides(): Record<string, ModelSelectorValue> {
-		return structuredClone({
+		const agentOverrides: Record<string, ModelSelectorValue> = {
 			...this.settings.get("task.agentModelOverrides"),
+		};
+		for (const [role, baseline] of this.#failedProfileAgentModelOverrideExclusions) {
+			if (baseline === undefined) delete agentOverrides[role];
+			else agentOverrides[role] = baseline;
+		}
+		return structuredClone({
+			...agentOverrides,
 			...this.#ownedSessionAgentModelSelections(),
 		});
 	}
@@ -25856,6 +25867,7 @@ export class AgentSession {
 		let restoredFallbackController: FallbackChainController | undefined;
 		let restoreSessionId: string | undefined;
 		let restoreOwnershipChanged = false;
+		let preservedProfileRestoreUnapplied = false;
 		if (restoreSessionLocalModel) {
 			restoreSessionId = this.sessionId;
 			this.#pendingSessionModelRestore = true;
@@ -25865,6 +25877,21 @@ export class AgentSession {
 				const observedProfileName = this.settings.get("modelProfile.default");
 				const observedProfileOwnership = readDurableModelProfileOwnership(this.settings);
 				const observedProxyPolicyKey = this.#currentModelProfileProxyPolicyKey();
+				const onlyProxyPolicyChanged = (): boolean => {
+					if (this.sessionId !== restoreSessionId) return false;
+					try {
+						return (
+							this.settings.get("modelProfile.default") === observedProfileName &&
+							util.isDeepStrictEqual(
+								readDurableModelProfileOwnership(this.settings),
+								observedProfileOwnership,
+							) &&
+							this.#currentModelProfileProxyPolicyKey() !== observedProxyPolicyKey
+						);
+					} catch {
+						return false;
+					}
+				};
 				const profileRestoreIsCurrent = (): boolean => {
 					if (this.sessionId !== restoreSessionId) return false;
 					try {
@@ -25914,7 +25941,7 @@ export class AgentSession {
 							preparedRoute = outcome.prepared;
 						} else if (this.sessionId !== restoreSessionId) break;
 						else {
-							this.#releaseSessionModelProfileCache();
+							if (!onlyProxyPolicyChanged()) this.#releaseSessionModelProfileCache();
 							restoreOwnershipChanged = true;
 							continue;
 						}
@@ -25933,7 +25960,7 @@ export class AgentSession {
 				if (!profileRestoreIsCurrent()) {
 					if (publication) this.#releaseRestoredProfileRuntimeBindings(publication);
 					if (this.sessionId !== restoreSessionId) break;
-					this.#releaseSessionModelProfileCache();
+					if (!onlyProxyPolicyChanged()) this.#releaseSessionModelProfileCache();
 					restoreOwnershipChanged = true;
 					continue;
 				}
@@ -25967,7 +25994,7 @@ export class AgentSession {
 					if (!profileRestoreIsCurrent()) {
 						if (publication) this.#releaseRestoredProfileRuntimeBindings(publication);
 						if (this.sessionId !== restoreSessionId) break;
-						this.#releaseSessionModelProfileCache();
+						if (!onlyProxyPolicyChanged()) this.#releaseSessionModelProfileCache();
 						restoreOwnershipChanged = true;
 						continue;
 					}
@@ -26001,6 +26028,14 @@ export class AgentSession {
 						restoredFallbackController = this.#defaultFallbackController;
 					}
 				}
+				if (
+					preparedRoute === undefined &&
+					configuredProfileIdentity !== undefined &&
+					profileDefinitions.has(configuredProfileIdentity) &&
+					(preserved?.entries.length ?? 0) === 0
+				) {
+					preservedProfileRestoreUnapplied = true;
+				}
 				restoredDefault = preserved?.model;
 				if (!restoredDefault) {
 					throw new Error("No usable model was resolved while restoring the preserved global default.");
@@ -26010,6 +26045,11 @@ export class AgentSession {
 			}
 			if (!restoreResolved && this.sessionId === restoreSessionId) {
 				throw new Error("Model profile ownership changed repeatedly while restoring the preserved global default.");
+			}
+			if (restoreResolved && preservedProfileRestoreUnapplied && this.sessionId === restoreSessionId) {
+				// The durable profile could not be applied, so this session still holds a
+				// session-local fallback preserving the global profile; retry on the next new session.
+				this.#sessionLocalModelSelection = true;
 			}
 			if (this.sessionId !== restoreSessionId) this.#pendingSessionModelRestore = false;
 		} else if (droppingSessionOnlyProfile) {
@@ -26760,6 +26800,7 @@ export class AgentSession {
 	/** History may restore the identity without proving this process activated the profile. */
 	setActiveModelProfile(name: string | undefined, activatedByThisProcess = false, projectSourced = false): void {
 		if (name !== this.#activeModelProfile) {
+			this.#clearFailedProfileRoleExclusions();
 			this.#activeProfileManualModelRoles.clear();
 			this.#activeProfileManualAgentModelOverrides.clear();
 			if (name !== undefined) this.#sessionLocalModelSelection = false;
@@ -26768,6 +26809,8 @@ export class AgentSession {
 		} else if (!activatedByThisProcess) {
 			this.#activeProfileActivationRoleWrites = {};
 			this.#activeProfileActivationDurableRoles = undefined;
+		} else {
+			this.#clearFailedProfileRoleExclusions();
 		}
 		this.#activeModelProfile = name;
 		this.#activatedModelProfile = activatedByThisProcess ? name : undefined;
@@ -26779,8 +26822,13 @@ export class AgentSession {
 
 	markProfileRoleOverrideManual(path: "modelRoles" | "task.agentModelOverrides", role: string): void {
 		if (this.#activeModelProfile === undefined) return;
-		if (path === "modelRoles") this.#activeProfileManualModelRoles.add(role);
-		else this.#activeProfileManualAgentModelOverrides.add(role);
+		if (path === "modelRoles") {
+			this.#failedProfileModelRoleExclusions.delete(role);
+			this.#activeProfileManualModelRoles.add(role);
+		} else {
+			this.#failedProfileAgentModelOverrideExclusions.delete(role);
+			this.#activeProfileManualAgentModelOverrides.add(role);
+		}
 	}
 
 	getActiveModelProfile(): string | undefined {
@@ -27613,13 +27661,41 @@ export class AgentSession {
 		);
 	}
 
+	#effectiveModelRoleValue(role: string): ModelSelectorValue | undefined {
+		if (this.#failedProfileModelRoleExclusions.has(role)) {
+			return this.#failedProfileModelRoleExclusions.get(role);
+		}
+		return this.settings.getModelRole(role);
+	}
+
+	#effectiveAgentModelOverrideValue(role: string): ModelSelectorValue | undefined {
+		if (this.#failedProfileAgentModelOverrideExclusions.has(role)) {
+			return this.#failedProfileAgentModelOverrideExclusions.get(role);
+		}
+		return this.settings.get("task.agentModelOverrides")[role];
+	}
+
+	#clearFailedProfileRoleExclusions(): void {
+		this.#failedProfileModelRoleExclusions.clear();
+		this.#failedProfileAgentModelOverrideExclusions.clear();
+	}
+
 	/**
 	 * Drop only role overrides installed by this session's failed profile route.
 	 * Values changed by a sibling or manually are left intact, as are roles the
-	 * profile never installed.
+	 * profile never installed. When a sibling has replaced the shared override
+	 * revision, shared Settings is left untouched and the invalid role is
+	 * excluded for this session only.
 	 */
 	#releaseFailedProfileRoleOverrides(): void {
 		if (this.#activeProfileInstalledRoles.size === 0 && this.#activeProfileInstalledAgentOverrides.size === 0) return;
+		const modelRolesOverrideOwned =
+			this.#activeProfileModelRolesOverrideRevision === undefined ||
+			this.settings.getOverrideRevision("modelRoles") === this.#activeProfileModelRolesOverrideRevision;
+		const agentModelOverridesOwned =
+			this.#activeProfileAgentModelOverridesOverrideRevision === undefined ||
+			this.settings.getOverrideRevision("task.agentModelOverrides") ===
+				this.#activeProfileAgentModelOverridesOverrideRevision;
 		const globalModelRoles = this.settings.getGlobal("modelRoles");
 		const modelRoles = { ...(this.settings.getOverride("modelRoles") ?? {}) };
 		let modelRolesChanged = false;
@@ -27635,6 +27711,10 @@ export class AgentSession {
 			)
 				continue;
 			const restoredBaseline = baseline ?? (role === "default" ? undefined : globalModelRoles?.[role as never]);
+			if (!modelRolesOverrideOwned) {
+				this.#failedProfileModelRoleExclusions.set(role, baseline ?? globalModelRoles?.[role as never]);
+				continue;
+			}
 			if (restoredBaseline === undefined) {
 				if (Object.hasOwn(modelRoles, role)) {
 					delete modelRoles[role];
@@ -27669,6 +27749,10 @@ export class AgentSession {
 			)
 				continue;
 			const restoredBaseline = baseline ?? globalAgentOverrides?.[role as never];
+			if (!agentModelOverridesOwned) {
+				this.#failedProfileAgentModelOverrideExclusions.set(role, restoredBaseline);
+				continue;
+			}
 			if (restoredBaseline === undefined) {
 				if (Object.hasOwn(agentOverrides, role)) {
 					delete agentOverrides[role];
@@ -27798,6 +27882,7 @@ export class AgentSession {
 		) {
 			this.setConfiguredModelChain("default", [], "user-selection");
 		}
+		this.#clearFailedProfileRoleExclusions();
 		this.setActiveModelProfile(undefined);
 		this.#activeProfileConfiguredDefaultChain = undefined;
 		this.#activeProfileProxyPolicyKey = undefined;
@@ -27820,6 +27905,7 @@ export class AgentSession {
 		manual?: { modelRoles: readonly string[]; agentModelOverrides: readonly string[] },
 		configuredDefaultChain?: readonly string[],
 	): void {
+		this.#clearFailedProfileRoleExclusions();
 		const bindings = this.#modelRegistry.getConfiguredModelBindings?.();
 		const persistedRoleBaseline = this.#profileActivationPersistedRoleBaseline;
 		this.#activeProfileModelRolesOverrideRevision = this.settings.getOverrideRevision("modelRoles");
@@ -27909,6 +27995,12 @@ export class AgentSession {
 			agentModelOverrides: new Map(this.#activeProfileInstalledAgentOverrides),
 			installedModelRoles: new Map(this.#activeProfileInstalledRoleValues),
 			installedAgentModelOverrides: new Map(this.#activeProfileInstalledAgentOverrideValues),
+			...(this.#failedProfileModelRoleExclusions.size > 0
+				? { failedModelRoleExclusions: new Map(this.#failedProfileModelRoleExclusions) }
+				: {}),
+			...(this.#failedProfileAgentModelOverrideExclusions.size > 0
+				? { failedAgentModelOverrideExclusions: new Map(this.#failedProfileAgentModelOverrideExclusions) }
+				: {}),
 			manualModelRoles: new Set(this.#activeProfileManualModelRoles),
 			manualAgentModelOverrides: new Set(this.#activeProfileManualAgentModelOverrides),
 			configuredAgentModelOverrides: new Set(this.#activeProfileConfiguredAgentModelOverrides),
@@ -27953,6 +28045,12 @@ export class AgentSession {
 		this.#activeProfileInstalledAgentOverrides = new Map(state.agentModelOverrides);
 		this.#activeProfileInstalledRoleValues = new Map(state.installedModelRoles);
 		this.#activeProfileInstalledAgentOverrideValues = new Map(state.installedAgentModelOverrides);
+		this.#failedProfileModelRoleExclusions = state.failedModelRoleExclusions
+			? new Map(state.failedModelRoleExclusions)
+			: new Map<string, ModelSelectorValue | undefined>();
+		this.#failedProfileAgentModelOverrideExclusions = state.failedAgentModelOverrideExclusions
+			? new Map(state.failedAgentModelOverrideExclusions)
+			: new Map<string, ModelSelectorValue | undefined>();
 		this.#activeProfileManualModelRoles = new Set(state.manualModelRoles);
 		this.#activeProfileManualAgentModelOverrides = new Set(state.manualAgentModelOverrides);
 		this.#activeProfileConfiguredAgentModelOverrides = new Set(state.configuredAgentModelOverrides);
@@ -27995,6 +28093,7 @@ export class AgentSession {
 		this.#activeProfileAgentModelOverridesOverrideRevision = undefined;
 		this.#activeProfileActivationRoleWrites = {};
 		this.#activeProfileActivationDurableRoles = undefined;
+		this.#clearFailedProfileRoleExclusions();
 	}
 
 	/** Current profile-installed override keys, for deriving the activation base. */
@@ -28702,7 +28801,7 @@ export class AgentSession {
 				});
 			}
 		}
-		const settingsEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
+		const settingsEntries = normalizeModelSelectorValue(this.#effectiveModelRoleValue("default"));
 		const settingsResolution =
 			settingsEntries.length === 0
 				? undefined
@@ -29654,8 +29753,8 @@ export class AgentSession {
 		for (const role of roleOrder) {
 			const roleModelStr =
 				role === "default"
-					? (this.settings.getModelRole("default") ?? `${currentModel.provider}/${currentModel.id}`)
-					: this.settings.getModelRole(role);
+					? (this.#effectiveModelRoleValue("default") ?? `${currentModel.provider}/${currentModel.id}`)
+					: this.#effectiveModelRoleValue(role);
 			if (!roleModelStr) continue;
 
 			const resolved = resolveModelRoleValue(roleModelStr, availableModels, {
@@ -29718,7 +29817,7 @@ export class AgentSession {
 					roleCycle: {
 						role: next.role,
 						chain: normalizeModelSelectorValue(
-							this.settings.getModelRole(next.role) ?? `${next.model.provider}/${next.model.id}`,
+							this.#effectiveModelRoleValue(next.role) ?? `${next.model.provider}/${next.model.id}`,
 						),
 					},
 				},
@@ -32866,7 +32965,7 @@ export class AgentSession {
 		if (thinkingLevelOverride !== undefined) {
 			return formatModelSelectorValue(modelKey, thinkingLevelOverride);
 		}
-		const existingRoleValue = this.settings.getModelRole(role);
+		const existingRoleValue = this.#effectiveModelRoleValue(role);
 		if (!existingRoleValue) return modelKey;
 
 		const thinkingLevel = extractExplicitThinkingSelector(existingRoleValue, this.settings);
@@ -32893,11 +32992,11 @@ export class AgentSession {
 		const target = GJC_MODEL_ASSIGNMENT_TARGETS[role as keyof typeof GJC_MODEL_ASSIGNMENT_TARGETS];
 		const roleModelStr =
 			target?.settingsPath === "task.agentModelOverrides"
-				? (this.#ownedSessionAgentModelSelections()[role] ?? this.settings.get("task.agentModelOverrides")[role])
+				? (this.#ownedSessionAgentModelSelections()[role] ?? this.#effectiveAgentModelOverrideValue(role))
 				: role === "default"
-					? (this.settings.getModelRole("default") ??
+					? (this.#effectiveModelRoleValue("default") ??
 						(currentModel ? `${currentModel.provider}/${currentModel.id}` : undefined))
-					: this.settings.getModelRole(role);
+					: this.#effectiveModelRoleValue(role);
 
 		if (!roleModelStr) {
 			return { model: undefined, thinkingLevel: undefined, explicitThinkingLevel: false, warning: undefined };
@@ -32963,7 +33062,7 @@ export class AgentSession {
 		const profileChain = role === "default" ? this.getConfiguredModelChainState("default") : undefined;
 		let roleModelValue: ModelSelectorValue | undefined;
 		let aliasIntent: { aliasIntent: "preset-equivalent" } | undefined;
-		if (profileChain?.origin === "profile-activation") {
+		if (profileChain?.origin === "profile-activation" && !this.#failedProfileModelRoleExclusions.has(role)) {
 			roleModelValue = profileChain.entries;
 			// Same alias intent #resolveRoleModelFull applies, so a profile's preset alias
 			// resolves to the same model here as everywhere else.
@@ -32972,11 +33071,11 @@ export class AgentSession {
 			const target = GJC_MODEL_ASSIGNMENT_TARGETS[role as keyof typeof GJC_MODEL_ASSIGNMENT_TARGETS];
 			roleModelValue =
 				target?.settingsPath === "task.agentModelOverrides"
-					? (this.#ownedSessionAgentModelSelections()[role] ?? this.settings.get("task.agentModelOverrides")[role])
+					? (this.#ownedSessionAgentModelSelections()[role] ?? this.#effectiveAgentModelOverrideValue(role))
 					: role === "default"
-						? (this.settings.getModelRole("default") ??
+						? (this.#effectiveModelRoleValue("default") ??
 							(currentModel ? `${currentModel.provider}/${currentModel.id}` : undefined))
-						: this.settings.getModelRole(role);
+						: this.#effectiveModelRoleValue(role);
 			aliasIntent = this.hasSessionAgentModelOverride(role)
 				? undefined
 				: this.#persistedModelProfileAliasIntent(role);
@@ -35075,7 +35174,7 @@ export class AgentSession {
 		const configuredChain = getSessionContextForInternalRead(this.sessionManager).configuredModelChains.default;
 
 		const settingsEntries = normalizeModelSelectorValue(
-			this.settings.getModelRole("default") ?? (this.model ? formatModelString(this.model) : undefined),
+			this.#effectiveModelRoleValue("default") ?? (this.model ? formatModelString(this.model) : undefined),
 		);
 		const materializeSettingsChain =
 			configuredChain?.origin === "legacy_session" &&
@@ -35084,11 +35183,13 @@ export class AgentSession {
 		if (materializeSettingsChain && materializeLegacyChain && !this.#recoveryPublicationBlocked()) {
 			this.setConfiguredModelChain("default", settingsEntries, "modelRoles");
 		}
-		const chain: ConfiguredFallbackChain = materializeSettingsChain
-			? { role: "default", entries: settingsEntries, origin: "modelRoles", explicitHead: true }
-			: configuredChain
-				? { ...configuredChain, entries: [...configuredChain.entries] }
-				: { role: "default", entries: settingsEntries, origin: "session", explicitHead: true };
+		const defaultRoleExcluded = this.#failedProfileModelRoleExclusions.has("default");
+		const chain: ConfiguredFallbackChain =
+			materializeSettingsChain || defaultRoleExcluded
+				? { role: "default", entries: settingsEntries, origin: "modelRoles", explicitHead: true }
+				: configuredChain
+					? { ...configuredChain, entries: [...configuredChain.entries] }
+					: { role: "default", entries: settingsEntries, origin: "session", explicitHead: true };
 		const existing = this.#defaultFallbackController;
 		if (
 			existing &&
@@ -39082,7 +39183,7 @@ export class AgentSession {
 						preserveDefaultConfiguredChain: true,
 						force: true,
 					});
-				const settingsDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
+				const settingsDefaultEntries = normalizeModelSelectorValue(this.#effectiveModelRoleValue("default"));
 				const defaultEntries =
 					resumeModelBehavior === "useCurrentDefault"
 						? settingsDefaultEntries
