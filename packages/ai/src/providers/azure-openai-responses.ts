@@ -11,6 +11,7 @@ import type {
 	ResponseCreateParamsStreaming,
 	ResponseInput,
 } from "openai/resources/responses/responses";
+import { isProviderSafetyStopAdapterInvocation } from "../adapter-internals/provider-safety-stop";
 import { getEnvApiKey } from "../stream";
 import type {
 	AssistantMessage,
@@ -146,6 +147,7 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 			if (replacementPayload !== undefined) {
 				params = replacementPayload as typeof params;
 			}
+			options?.onPayloadObserved?.(params, model, options?.attemptScope, options?.signal);
 			rawRequestDump = {
 				provider: model.provider,
 				api: output.api,
@@ -206,6 +208,10 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 					onFirstToken: () => {
 						if (!firstTokenTime) firstTokenTime = Date.now();
 					},
+					providerSafetyStop: {
+						callerTransport: options?.fetch,
+						adapterInvocation: isProviderSafetyStopAdapterInvocation(options),
+					},
 				},
 			);
 
@@ -242,8 +248,10 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 			output.transportFailure = transportFailureFacts(firstEventTimeoutError ?? normalizedError);
 			const streamFailureCode = responsesStreamFailureCode(firstEventTimeoutError ?? normalizedError);
 			if (streamFailureCode !== undefined) output.errorCode = streamFailureCode;
-			output.errorMessage =
-				firstEventTimeoutError?.message ?? (await finalizeErrorMessage(normalizedError, rawRequestDump));
+			if (output.errorKind !== "provider_safety_stop" || !output.errorMessage) {
+				output.errorMessage =
+					firstEventTimeoutError?.message ?? (await finalizeErrorMessage(normalizedError, rawRequestDump));
+			}
 			output.duration = Date.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
 			stream.push({ type: "error", reason: output.stopReason, error: output });

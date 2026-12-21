@@ -2,7 +2,7 @@
  * Plain-text / markdown session formatting (same shape as /dump clipboard export).
  */
 import type { AgentMessage, ThinkingLevel } from "@gajae-code/agent-core";
-import { INTENT_FIELD } from "@gajae-code/agent-core";
+import { INTENT_FIELD, LEGACY_INTENT_FIELD, toolParametersOwnIntentField } from "@gajae-code/agent-core";
 import type { AssistantMessage, Model } from "@gajae-code/ai/core";
 import {
 	applyRedactions,
@@ -622,6 +622,7 @@ function formatArgsAsXml(
 	args: Record<string, unknown>,
 	mode: "arguments" | "schema" = "arguments",
 	indent = "\t",
+	hiddenKeys?: ReadonlySet<string>,
 ): string {
 	const decoded = decodeValueStrings(args) as Record<string, unknown>;
 	const plan = createValueRedactionPlan(decoded);
@@ -642,7 +643,7 @@ function formatArgsAsXml(
 		// The intent field is the literal key the agent loop destructures: a field whose name
 		// merely resolves to it is an ordinary argument, so only that exact spelling is dropped.
 		// A dropped entry still owns its leaves in the plan, so they are skipped explicitly.
-		if (key === INTENT_FIELD) {
+		if (hiddenKeys ? hiddenKeys.has(key) : key === INTENT_FIELD) {
 			skipValueLeaves(plan, value);
 			continue;
 		}
@@ -684,6 +685,15 @@ export function formatSessionDumpText(options: FormatSessionDumpTextOptions): st
 	lines.push("\n");
 
 	const tools = options.tools ?? [];
+	const toolParametersByName = new Map(tools.map(tool => [tool.name, tool.parameters]));
+	const hiddenIntentKeysForTool = (name: string): ReadonlySet<string> => {
+		const parameters = toolParametersByName.get(name);
+		const hidden = new Set<string>();
+		if (parameters === undefined || !toolParametersOwnIntentField(parameters, INTENT_FIELD)) hidden.add(INTENT_FIELD);
+		if (parameters === undefined || !toolParametersOwnIntentField(parameters, LEGACY_INTENT_FIELD))
+			hidden.add(LEGACY_INTENT_FIELD);
+		return hidden;
+	};
 	if (tools.length > 0) {
 		lines.push("## Available Tools\n");
 		for (const tool of tools) {
@@ -737,7 +747,14 @@ export function formatSessionDumpText(options: FormatSessionDumpTextOptions): st
 					if (redactedText !== undefined) lines.push(redactedText);
 					lines.push(`<invoke name="${redactDumpText(c.name)}">`);
 					if (c.arguments && typeof c.arguments === "object") {
-						lines.push(formatArgsAsXml(c.arguments as Record<string, unknown>, "arguments"));
+						lines.push(
+							formatArgsAsXml(
+								c.arguments as Record<string, unknown>,
+								"arguments",
+								"\t",
+								hiddenIntentKeysForTool(c.name),
+							),
+						);
 					}
 					lines.push("<" + "/invoke>\n");
 				}

@@ -82,7 +82,7 @@ function assistantWithProxyAsk(): AssistantMessage {
 				id: "ask-1",
 				name: "proxy_ask",
 				arguments: {
-					_i: "Deciding guardrail package",
+					intent: "Deciding guardrail package",
 					questions: [
 						{
 							id: "r6_guardrails",
@@ -146,6 +146,46 @@ describe("formatSessionDumpText tool calls", () => {
 		expect(dumped).toContain("literal control marker: \\u000a");
 		expect(dumped).toContain("c1 marker: \\u0085");
 		expect(dumped).toContain("surrogate marker: \\ud800");
+	});
+
+	it("keeps a tool-owned intent argument and hides tracing and legacy _i metadata", () => {
+		const tool = {
+			name: "custom",
+			description: "Custom tool",
+			parameters: {
+				type: "object",
+				properties: { path: { type: "string" }, intent: { type: "string" } },
+			},
+		};
+		const dumped = formatSessionDumpText({
+			messages: [
+				{
+					...assistantWithProxyAsk(),
+					content: [
+						{
+							type: "toolCall",
+							id: "custom-1",
+							name: "custom",
+							arguments: { path: "a.ts", intent: "domain intent" },
+						},
+						{
+							type: "toolCall",
+							id: "read-1",
+							name: "read",
+							arguments: { path: "b.ts", intent: "Tracing narration", _i: "Legacy narration" },
+						},
+					],
+				},
+			],
+			model: null,
+			thinkingLevel: null,
+			tools: [tool, { name: "read", description: "Read", parameters: { type: "object" } }],
+		});
+
+		expect(dumped).toContain('<parameter name="intent">domain intent</parameter>');
+		expect(dumped).not.toContain("Tracing narration");
+		expect(dumped).not.toContain("Legacy narration");
+		expect(dumped).not.toContain('name="_i"');
 	});
 
 	it("applies XML escaping after decoding readable Unicode escapes", () => {

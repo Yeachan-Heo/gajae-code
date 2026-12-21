@@ -217,7 +217,7 @@ export function enrichModelThinking<TApi extends Api>(model: ApiModel<TApi>): Ap
 		result =
 			normalizedThinking === undefined && model.thinking === undefined ? model : { ...model, thinking: undefined };
 	} else {
-		const thinking = normalizedThinking ?? inferModelThinking(model);
+		const thinking = normalizedThinking ?? thinkingFromReasoningEffortMap(model) ?? inferModelThinking(model);
 		result = thinkingsEqual(normalizedThinking, thinking) ? model : { ...model, thinking };
 	}
 	// Stash the enriched copy on a non-enumerable slot so callers that hand us
@@ -302,6 +302,10 @@ function refreshModelThinkingInternal<TApi extends Api>(
 			const normalizedThinking = normalizeThinkingConfig(model.thinking);
 			if (normalizedThinking) {
 				return normalizedThinking === model.thinking ? model : { ...model, thinking: normalizedThinking };
+			}
+			const mappedThinking = thinkingFromReasoningEffortMap(model);
+			if (mappedThinking) {
+				return thinkingsEqual(model.thinking, mappedThinking) ? model : { ...model, thinking: mappedThinking };
 			}
 		}
 	}
@@ -705,6 +709,27 @@ export function supportsAnthropicAdaptiveThinkingDisplay(modelId: string): boole
 	const parsed = parseAnthropicModel(getCanonicalModelId(modelId));
 	if (parsed?.kind === "sonnet" && semverGte(parsed.version, "5.0")) return true;
 	return hasOpus47ApiRestrictions(modelId) || isAnthropicHaikuAdaptiveModel(modelId);
+}
+
+/**
+ * On-demand compaction (`compaction: {type: "summarize"}`, beta `compact-2026-09-04`) is
+ * documented for Fable 5+, Mythos, Opus 4.6+, Sonnet 4.6+, and Haiku 5.5+.
+ * https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand
+ */
+export function supportsAnthropicOnDemandCompaction(modelId: string): boolean {
+	const canonicalId = getCanonicalModelId(modelId);
+	if (/claude-mythos-/.test(canonicalId)) return true;
+	const parsed = parseAnthropicModel(canonicalId);
+	if (!parsed) return false;
+	switch (parsed.kind) {
+		case "fable":
+			return true;
+		case "opus":
+		case "sonnet":
+			return semverGte(parsed.version, "4.6");
+		case "haiku":
+			return semverGte(parsed.version, "5.5");
+	}
 }
 
 function anthropicModelHasRealXHighEffort<TApi extends Api>(model: ApiModel<TApi>): boolean {
@@ -1115,6 +1140,26 @@ function normalizeThinkingConfig(thinking: ThinkingConfig | undefined): Thinking
 		return undefined;
 	}
 	return thinking;
+}
+
+function thinkingFromReasoningEffortMap<TApi extends Api>(model: ApiModel<TApi>): ThinkingConfig | undefined {
+	if (model.api !== "openai-completions") return undefined;
+	const reasoningEffortMap = (model as ApiModel<"openai-completions">).compat?.reasoningEffortMap;
+	if (!reasoningEffortMap) return undefined;
+	const map = reasoningEffortMap as Record<string, unknown>;
+	const levels = THINKING_EFFORTS.filter(effort => {
+		const mapped = map[effort];
+		return typeof mapped === "string" && mapped.trim().length > 0;
+	});
+	if (levels.length === 0) return undefined;
+	const defaultLevel = levels.includes(Effort.Medium) ? Effort.Medium : levels[Math.floor(levels.length / 2)]!;
+	return {
+		mode: "effort",
+		minLevel: levels[0]!,
+		maxLevel: levels[levels.length - 1]!,
+		defaultLevel,
+		levels: [...levels],
+	};
 }
 
 function thinkingsEqual(left: ThinkingConfig | undefined, right: ThinkingConfig | undefined): boolean {

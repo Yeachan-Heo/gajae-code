@@ -13,6 +13,7 @@ import type {
 	ResponseInput,
 } from "openai/resources/responses/responses";
 import packageJson from "../../package.json" with { type: "json" };
+import { isProviderSafetyStopAdapterInvocation } from "../adapter-internals/provider-safety-stop";
 import { IMAGE_ONLY_CHAT_MESSAGE, isImageOnlyModel } from "../models";
 import { getEnvApiKey } from "../stream";
 import {
@@ -381,6 +382,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 			if (replacementPayload !== undefined) {
 				params = replacementPayload as typeof params;
 			}
+			options?.onPayloadObserved?.(params, undefined, options?.attemptScope, options?.signal);
 			rawRequestDump = {
 				provider: model.provider,
 				api: output.api,
@@ -465,6 +467,10 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 						nativeOutputItems.push(structuredCloneJSON<unknown>(item) as unknown as Record<string, unknown>);
 					},
 					serviceTier: (params as unknown as Record<string, unknown>).service_tier as ServiceTier | undefined,
+					providerSafetyStop: {
+						callerTransport: options?.fetch,
+						adapterInvocation: isProviderSafetyStopAdapterInvocation(options),
+					},
 				},
 			);
 			if (premiumRequestsTotal !== undefined) output.usage.premiumRequests = premiumRequestsTotal;
@@ -524,8 +530,10 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 			}
 			const streamFailureCode = responsesStreamFailureCode(localAbortReason ?? normalizedError);
 			if (streamFailureCode !== undefined) output.errorCode = streamFailureCode;
-			output.errorMessage =
-				localAbortReason?.message ?? (await finalizeErrorMessage(normalizedError, rawRequestDump));
+			if (output.errorKind !== "provider_safety_stop" || !output.errorMessage) {
+				output.errorMessage =
+					localAbortReason?.message ?? (await finalizeErrorMessage(normalizedError, rawRequestDump));
+			}
 			output.errorMessage = rewriteCopilotError(
 				output.errorMessage,
 				normalizedError,

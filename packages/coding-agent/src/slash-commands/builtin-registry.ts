@@ -65,7 +65,13 @@ import {
 	invalidateSessionTitleGeneration,
 	isSessionTitleGenerationCurrent,
 } from "../utils/session-title-generation";
-import { buildConversationTitleInput, generateSessionTitle, titleInputObfuscator } from "../utils/title-generator";
+import {
+	buildConversationTitleInputWithFallback,
+	generateSessionTitle,
+	titleInputObfuscator,
+	titlePersistedHistoryAllowed,
+	titleSummaryFallbackAllowed,
+} from "../utils/title-generator";
 import { handleAsideAcp } from "./helpers/aside";
 import { buildAutoroutingStatusReport } from "./helpers/autorouting-status";
 import { buildContextReportText } from "./helpers/context-report";
@@ -168,7 +174,15 @@ async function regenerateSessionTitle(runtime: SlashCommandRuntime): Promise<Sla
 		const generation = beginSessionTitleGeneration(runtime.sessionManager);
 		const activeCwd = runtime.sessionManager.getCwd();
 		const obfuscateText = await titleInputObfuscator(runtime.settings, activeCwd);
-		const input = buildConversationTitleInput(runtime.session.messages, obfuscateText);
+		const input = buildConversationTitleInputWithFallback(
+			runtime.session.messages,
+			runtime.sessionManager,
+			obfuscateText,
+			{
+				allowPersistedUserText: titlePersistedHistoryAllowed(runtime.settings),
+				allowSummaryFallback: titleSummaryFallbackAllowed(runtime.settings, runtime.sessionManager),
+			},
+		);
 		if (!input) {
 			return usage("Nothing to summarize yet — pass a title: /rename <title>", runtime);
 		}
@@ -182,11 +196,7 @@ async function regenerateSessionTitle(runtime: SlashCommandRuntime): Promise<Sla
 			provider => runtime.session.agent.metadataForProvider(provider),
 			activeCwd,
 		);
-		if (
-			!isSessionTitleGenerationCurrent(runtime.sessionManager, generation) ||
-			buildConversationTitleInput(runtime.session.messages, obfuscateText) !== input
-		)
-			return commandConsumed();
+		if (!isSessionTitleGenerationCurrent(runtime.sessionManager, generation)) return commandConsumed();
 		if (!generated) {
 			return usage("Could not generate a session title — pass one: /rename <title>", runtime);
 		}
@@ -301,7 +311,7 @@ function providerSetupUsage(): string {
 	return [
 		"Provider onboarding",
 		"Presets: /provider add --preset <id> [--force]",
-		"Preset IDs and aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, requesty, llmtr, worldrouter, teamorouter, atlara, airub, straitly, impact-relay, hopscotch, and kunavo.",
+		"Preset IDs and aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, requesty, llmtr, worldrouter, teamorouter, atlara, aigrow, airub, straitly, impact-relay, hopscotch, morse, kunavo, bf16, and xindu.",
 		`API providers: ${MODEL_ONBOARDING_API_PROVIDER_COMMAND} [--force]`,
 		`Available presets:\n${formatProviderPresetList()}`,
 		"Credential status: /provider status",
@@ -730,6 +740,26 @@ function formatModelAssignmentSuccess(
 	}
 	if (targetId === "default") return `Default model set to ${selector}.`;
 	return `${targetId} agent model set to ${selector}.`;
+}
+
+async function switchSessionPreset(runtime: SlashCommandRuntime, presetName: string): Promise<SlashCommandResult> {
+	try {
+		const { session, settings } = runtime;
+		const { modelRegistry } = session;
+		const profileLabel = formatModelProfileDisplayLabel(
+			modelRegistry.getModelProfile(presetName) ?? { name: presetName },
+		);
+		session.markUserModelSelection();
+		await session.withSdkControlMutation(() =>
+			activateModelProfile({ session, modelRegistry, settings, profileName: presetName }, { persistDefault: false }),
+		);
+		await runtime.output(`Model profile: ${profileLabel}`);
+		await runtime.notifyTitleChanged?.();
+		await runtime.notifyConfigChanged?.();
+		return commandConsumed();
+	} catch (err) {
+		return usage(`Failed to activate model profile: ${errorMessage(err)}`, runtime);
+	}
 }
 
 function modelSelectionUsage(runtime: SlashCommandRuntime, currentModelLine?: string): string {
@@ -1217,31 +1247,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 				// including `/model default <preset>`, remain ordinary assignments.
 				if (parsedArgs.targetId === "default" && !parsedArgs.hasExplicitTarget) {
 					const presetName = resolvePresetSelector(modelId, runtime.session.modelRegistry);
-					if (presetName) {
-						try {
-							const profileLabel = formatModelProfileDisplayLabel(
-								runtime.session.modelRegistry.getModelProfile(presetName) ?? { name: presetName },
-							);
-							runtime.session.markUserModelSelection();
-							await runtime.session.withSdkControlMutation(() =>
-								activateModelProfile(
-									{
-										session: runtime.session,
-										modelRegistry: runtime.session.modelRegistry,
-										settings: runtime.settings,
-										profileName: presetName,
-									},
-									{ persistDefault: false },
-								),
-							);
-							await runtime.output(`Model profile: ${profileLabel}`);
-							await runtime.notifyTitleChanged?.();
-							await runtime.notifyConfigChanged?.();
-							return commandConsumed();
-						} catch (err) {
-							return usage(`Failed to activate model profile: ${errorMessage(err)}`, runtime);
-						}
-					}
+					if (presetName) return switchSessionPreset(runtime, presetName);
 				}
 				const observedOwnership = readDurableModelProfileOwnership(runtime.settings);
 				const resolution = await resolveModelCommandSelection(runtime, modelId);
@@ -1359,6 +1365,26 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 			}
 			runtime.ctx.showModelSelector();
 			runtime.ctx.editor.setText("");
+		},
+	},
+	{
+		name: "modelpreset",
+		description: "Switch to a saved model preset for this session",
+		acp: false,
+		handleTui: async (_command, runtime) => {
+			const { ctx } = runtime;
+			ctx.editor.setText("");
+			const names = [...ctx.session.modelRegistry.getModelProfiles().values()]
+				.filter(profile => profile.source === "user")
+				.map(profile => profile.name)
+				.sort();
+			if (!names.length) {
+				ctx.showStatus("No model presets saved. Open /model and press F2 to create one.");
+				return;
+			}
+			const picked = await ctx.showHookSelector("Switch to model preset", names);
+			if (picked === undefined) return;
+			return switchSessionPreset(toSlashCommandRuntime(runtime), picked);
 		},
 	},
 	{
