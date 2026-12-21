@@ -436,6 +436,12 @@ interface Discovery {
 	/** An unplaced row's reason changed: only what it shows, nothing to save. */
 	unplacedChanged: boolean;
 }
+interface PendingSessionDeletion {
+	id: string;
+	file: string;
+	scope?: SessionScope;
+	sessionId?: string;
+}
 interface Catalog {
 	version: 1;
 	projects: DesktopProject[];
@@ -447,6 +453,8 @@ interface Catalog {
 	 * that deleted its transcript drops its identity again, so the list holds no finished history.
 	 */
 	released?: string[];
+	/** Retryable deletion attempts, replayed at startup until the transcript is confirmed gone. */
+	pendingDeletes?: PendingSessionDeletion[];
 }
 /** Every conversation the app writes is claimed as the app, so other processes name it as such. */
 const APP_OWNER = { surface: "app" } as const;
@@ -877,6 +885,7 @@ export class DesktopHost {
 	#cleanupOwners = new Map<SessionCandidate, Promise<void>>();
 	#unsavedDisposals = new Set<unknown>();
 	#pendingForks = new Set<string>();
+	#deletingSessions = new Set<string>();
 	/**
 	 * Every transcript this process created or held, by SDK identity and resolved file. Discovery
 	 * never lists them as another surface's conversations, including ones the app deliberately
@@ -1141,8 +1150,34 @@ export class DesktopHost {
 				(!Array.isArray(released) || released.some(id => typeof id !== "string" || !ID.test(id)))
 			)
 				throw new Error("Invalid desktop catalog");
-			this.#catalog = { version: 1, projects, sessions, ...(released?.length ? { released } : {}) };
+			const pendingDeletes = catalog.pendingDeletes;
+			let parsedPendingDeletes: PendingSessionDeletion[] | undefined;
+			if (pendingDeletes !== undefined) {
+				if (!Array.isArray(pendingDeletes)) throw new Error("Invalid desktop catalog");
+				parsedPendingDeletes = pendingDeletes.map(value => {
+					const item = record(value);
+					if (!item) throw new Error("Invalid desktop catalog");
+					const scope = item.scope === "desktop" || item.scope === "managed" ? item.scope : undefined;
+					if (item.scope !== undefined && scope === undefined) throw new Error("Invalid desktop catalog");
+					const deletion: PendingSessionDeletion = {
+						id: identifier(item, "id"),
+						file: requiredString(item, "file"),
+						...(scope === undefined ? {} : { scope }),
+						...(item.sessionId === undefined ? {} : { sessionId: identifier(item, "sessionId") }),
+					};
+					this.#sessionPath(deletion.file, deletion.scope);
+					return deletion;
+				});
+			}
+			this.#catalog = {
+				version: 1,
+				projects,
+				sessions,
+				...(released?.length ? { released } : {}),
+				...(parsedPendingDeletes?.length ? { pendingDeletes: parsedPendingDeletes } : {}),
+			};
 		}
+		await this.#replayPendingDeletions();
 		this.#control = await createEmbeddedAgentSession({
 			cwd: this.dataDir,
 			agentDir: this.agentDir,
@@ -1497,18 +1532,18 @@ export class DesktopHost {
 			throw new Error(`Managed session storage is unavailable for this workspace: ${result.message}`);
 		return result.scope.directoryPath;
 	}
-	/** Saves enqueued during a tentative removal must not publish it if the removal rolls back. */
-	readonly #pendingRemovals = new Set<{ rollback?: (catalog: Catalog) => void }>();
+	/** Saves enqueued during a tentative catalog mutation must not publish it if it rolls back. */
+	readonly #pendingCatalogRollbacks = new Set<{ rollback?: (catalog: Catalog) => void }>();
 	/** Writes the catalog. A failure is kept for `close()` to report. */
 	#save(): Promise<void> {
 		let content = JSON.stringify(this.#catalog);
-		const removals = [...this.#pendingRemovals].reverse();
+		const rollbacks = [...this.#pendingCatalogRollbacks].reverse();
 		const save = this.#saving.then(async () => {
-			// Repair only failed removals in this snapshot. Serializing the live catalog here
+			// Repair only failed mutations in this snapshot. Serializing the live catalog here
 			// would prematurely commit unrelated changes enqueued after this save.
-			if (removals.some(removal => removal.rollback)) {
+			if (rollbacks.some(removal => removal.rollback)) {
 				const snapshot: Catalog = JSON.parse(content);
-				for (const removal of removals) removal.rollback?.(snapshot);
+				for (const removal of rollbacks) removal.rollback?.(snapshot);
 				content = JSON.stringify(snapshot);
 			}
 			const temporary = path.join(this.dataDir, `catalog.${crypto.randomUUID()}.tmp`);
@@ -2036,6 +2071,144 @@ export class DesktopHost {
 		this.#publishSnapshot();
 		return "placed";
 	}
+	#transcriptIdentity(metadata: SavedSession): string | undefined {
+		return metadata.sessionId ?? (metadata.managed ? metadata.id : undefined);
+	}
+	#addPendingDeletion(metadata: SavedSession): { deletion: PendingSessionDeletion; added: boolean } {
+		const pending = this.#catalog.pendingDeletes ?? [];
+		const identity = this.#transcriptIdentity(metadata);
+		const existing = pending.find(item => item.id === metadata.id);
+		if (existing) {
+			existing.file = metadata.file!;
+			if (metadata.scope === undefined) delete existing.scope;
+			else existing.scope = metadata.scope;
+			if (identity === undefined) delete existing.sessionId;
+			else existing.sessionId = identity;
+			return { deletion: existing, added: false };
+		}
+		const deletion: PendingSessionDeletion = {
+			id: metadata.id,
+			file: metadata.file!,
+			...(metadata.scope === undefined ? {} : { scope: metadata.scope }),
+			...(identity === undefined ? {} : { sessionId: identity }),
+		};
+		this.#catalog.pendingDeletes = [...pending, deletion];
+		return { deletion, added: true };
+	}
+	#removePendingDeletion(deletion: PendingSessionDeletion): void {
+		const pending = this.#catalog.pendingDeletes;
+		if (!pending) return;
+		const rest = pending.filter(item => item !== deletion && item.id !== deletion.id);
+		if (rest.length) this.#catalog.pendingDeletes = rest;
+		else delete this.#catalog.pendingDeletes;
+	}
+	#rememberDeletedTranscript(deletion: PendingSessionDeletion): void {
+		if (deletion.sessionId) this.#heldTranscripts.add(deletion.sessionId);
+		this.#heldTranscripts.add(path.resolve(this.#sessionPath(deletion.file, deletion.scope)));
+	}
+	/** Replays interrupted deletions before any listing can hide a surviving transcript. */
+	async #replayPendingDeletions(): Promise<void> {
+		const pending = [...(this.#catalog.pendingDeletes ?? [])];
+		if (pending.length === 0) return;
+		let changed = false;
+		for (const deletion of pending) {
+			const metadata = this.#catalog.sessions.find(session => session.id === deletion.id);
+			if (metadata) {
+				const exact =
+					metadata.file === deletion.file &&
+					metadata.scope === deletion.scope &&
+					this.#transcriptIdentity(metadata) === deletion.sessionId;
+				if (!exact) {
+					console.error("Desktop refused to replay a pending deletion whose catalog identity changed");
+					this.#removePendingDeletion(deletion);
+					changed = true;
+					continue;
+				}
+			}
+			let deletionError: unknown;
+			try {
+				await this.#deleteTranscript(deletion.file, deletion.scope);
+			} catch (error) {
+				deletionError = error;
+			}
+			if (deletionError) {
+				const held = heldRefusal(deletionError);
+				if (held && metadata) this.#held.set(metadata.id, held);
+				console.error(`Desktop could not finish a pending conversation deletion: ${this.#diagnostic(deletionError)}`);
+				continue;
+			}
+			if (metadata) {
+				this.#catalog.sessions = this.#catalog.sessions.filter(session => session !== metadata);
+				await this.#forgetDeliveries(metadata);
+			}
+			this.#removePendingDeletion(deletion);
+			this.#rememberDeletedTranscript(deletion);
+			changed = true;
+			try {
+				await this.#save();
+				changed = false;
+			} catch (error) {
+				console.error(`Desktop could not persist a replayed conversation deletion: ${this.#diagnostic(error)}`);
+			}
+		}
+		if (changed) {
+			try {
+				await this.#save();
+			} catch (error) {
+				console.error(`Desktop could not persist pending deletion cleanup: ${this.#diagnostic(error)}`);
+			}
+		}
+	}
+	async #deleteMetadataTranscript(metadata: SavedSession): Promise<null> {
+		const file = metadata.file!;
+		const { deletion, added } = this.#addPendingDeletion(metadata);
+		const rollback: { rollback?: (catalog: Catalog) => void } = {};
+		if (added) this.#pendingCatalogRollbacks.add(rollback);
+		try {
+			await this.#save();
+		} catch (error) {
+			if (added) {
+				rollback.rollback = catalog => {
+					const pending = catalog.pendingDeletes;
+					if (!pending) return;
+					const rest = pending.filter(item => item.id !== deletion.id);
+					if (rest.length) catalog.pendingDeletes = rest;
+					else delete catalog.pendingDeletes;
+				};
+				rollback.rollback(this.#catalog);
+			}
+			throw error;
+		} finally {
+			if (added) this.#pendingCatalogRollbacks.delete(rollback);
+		}
+		let deletionError: unknown;
+		try {
+			await this.#deleteTranscript(file, metadata.scope);
+		} catch (error) {
+			deletionError = error;
+		}
+		if (deletionError) {
+			const held = heldRefusal(deletionError);
+			if (held) {
+				this.#held.set(metadata.id, held);
+				this.#publishSnapshot();
+				throw held;
+			}
+			this.#publishSnapshot();
+			throw deletionError;
+		}
+		// The row stays until deletion is confirmed; remove it and clear the intent together.
+		this.#catalog.sessions = this.#catalog.sessions.filter(item => item !== metadata);
+		this.#removePendingDeletion(deletion);
+		this.#rememberDeletedTranscript(deletion);
+		await this.#forgetDeliveries(metadata);
+		try {
+			await this.#save();
+		} finally {
+			this.#publishSnapshot();
+		}
+		return null;
+	}
 	/**
 	 * Remove a catalog row durably, then its transcript and SDK-owned sidecars/artifacts. A row with
 	 * no live owner left (a disposed one, or none) is the only kind passed here. `release`: false
@@ -2046,57 +2219,33 @@ export class DesktopHost {
 		// Two unopened deletes can both pass the asynchronous missing-file check. Only
 		// the caller that still owns the catalog row may record a removal or roll it back.
 		if (index < 0) throw new Error("Session not found");
+		if (release && metadata.file) {
+			if (this.#deletingSessions.has(metadata.id)) throw new Error("Session not found");
+			this.#deletingSessions.add(metadata.id);
+			try {
+				return await this.#deleteMetadataTranscript(metadata);
+			} finally {
+				this.#deletingSessions.delete(metadata.id);
+			}
+		}
 		this.#catalog.sessions = this.#catalog.sessions.filter(item => item !== metadata);
-		// The row leaves and its identity is released in one save, before the transcript is touched.
 		const released = release ? this.#release(metadata) : undefined;
-		const removal: { rollback?: (catalog: Catalog) => void } = {};
-		this.#pendingRemovals.add(removal);
+		const rollback: { rollback?: (catalog: Catalog) => void } = {};
+		this.#pendingCatalogRollbacks.add(rollback);
 		try {
 			await this.#save();
 		} catch (error) {
-			removal.rollback = catalog => {
-				catalog.sessions.splice(index, 0, metadata);
+			rollback.rollback = catalog => {
+				catalog.sessions.splice(Math.min(index, catalog.sessions.length), 0, metadata);
 				this.#unrelease(released, catalog);
 			};
-			removal.rollback(this.#catalog);
+			rollback.rollback(this.#catalog);
 			throw error;
 		} finally {
-			this.#pendingRemovals.delete(removal);
-		}
-		if (!metadata.file) {
-			await this.#forgetDeliveries(metadata);
-			this.#publishSnapshot();
-			return null;
-		}
-		let deletionError: unknown;
-		try {
-			await this.#deleteTranscript(metadata.file, metadata.scope);
-		} catch (error) {
-			deletionError = error;
-		}
-		if (deletionError instanceof SessionHeldError) {
-			// Another surface claimed the transcript between disposal and the SDK delete
-			// claim. The transcript still exists, so restore the row and its hidden
-			// identity instead of stranding it behind the release marker.
-			if (!this.#catalog.sessions.includes(metadata))
-				this.#catalog.sessions.splice(Math.min(index, this.#catalog.sessions.length), 0, metadata);
-			this.#unrelease(released);
-			this.#held.set(metadata.id, deletionError);
-			try {
-				await this.#save();
-			} catch (saveError) {
-				throw new AggregateError([deletionError, saveError], "Session deletion refusal could not be restored");
-			}
-			this.#publishSnapshot();
-			throw deletionError;
+			this.#pendingCatalogRollbacks.delete(rollback);
 		}
 		await this.#forgetDeliveries(metadata);
-		if (deletionError) throw deletionError;
-		try {
-			await this.#settleRelease(released);
-		} finally {
-			this.#publishSnapshot();
-		}
+		this.#publishSnapshot();
 		return null;
 	}
 	/**
@@ -4464,12 +4613,30 @@ export class DesktopHost {
 			if (reordered.some(project => !project)) throw new Error("Invalid project order");
 			let cursor = 0;
 			const next = previous.map(project => (project.closed ? project : reordered[cursor++]!));
+			const previousOrder = previous.map(project => project.id);
 			this.#catalog.projects = next;
+			const rollback: { rollback?: (catalog: Catalog) => void } = {};
+			this.#pendingCatalogRollbacks.add(rollback);
 			try {
 				await this.#save();
 			} catch (error) {
-				this.#catalog.projects = previous;
+				const restoreOrder = (catalog: Catalog) => {
+					const byId = new Map(catalog.projects.map(project => [project.id, project]));
+					const restored: DesktopProject[] = [];
+					for (const id of previousOrder) {
+						const project = byId.get(id);
+						if (!project) continue;
+						restored.push(project);
+						byId.delete(id);
+					}
+					for (const project of catalog.projects) if (byId.has(project.id)) restored.push(project);
+					catalog.projects = restored;
+				};
+				rollback.rollback = restoreOrder;
+				restoreOrder(this.#catalog);
 				throw error;
+			} finally {
+				this.#pendingCatalogRollbacks.delete(rollback);
 			}
 			this.#publishSnapshot();
 			return null;
@@ -4484,6 +4651,7 @@ export class DesktopHost {
 			const reordered = ids.map(id => current.find(session => session.id === id));
 			if (reordered.some(session => !session)) throw new Error("Invalid session order");
 			const previous = this.#catalog.sessions;
+			const previousOrder = previous.map(session => session.id);
 			const next: SavedSession[] = [];
 			let cursor = 0;
 			for (const session of previous) {
@@ -4491,11 +4659,28 @@ export class DesktopHost {
 				else next.push(reordered[cursor++]!);
 			}
 			this.#catalog.sessions = next;
+			const rollback: { rollback?: (catalog: Catalog) => void } = {};
+			this.#pendingCatalogRollbacks.add(rollback);
 			try {
 				await this.#save();
 			} catch (error) {
-				this.#catalog.sessions = previous;
+				const restoreOrder = (catalog: Catalog) => {
+					const byId = new Map(catalog.sessions.map(session => [session.id, session]));
+					const restored: SavedSession[] = [];
+					for (const id of previousOrder) {
+						const session = byId.get(id);
+						if (!session) continue;
+						restored.push(session);
+						byId.delete(id);
+					}
+					for (const session of catalog.sessions) if (byId.has(session.id)) restored.push(session);
+					catalog.sessions = restored;
+				};
+				rollback.rollback = restoreOrder;
+				restoreOrder(this.#catalog);
 				throw error;
+			} finally {
+				this.#pendingCatalogRollbacks.delete(rollback);
 			}
 			this.#publishSnapshot();
 			return null;
@@ -5811,15 +5996,6 @@ export class DesktopHost {
 		if (rest.length) catalog.released = rest;
 		else delete catalog.released;
 		return true;
-	}
-	/**
-	 * A removal deleted its transcript, so its identity needs no hiding after this run and leaves the
-	 * saved list. Until then it is held: a listing that began before the deletion may still return it.
-	 */
-	async #settleRelease(id: string | undefined): Promise<void> {
-		if (id === undefined) return;
-		this.#heldTranscripts.add(id);
-		if (this.#unrelease(id)) await this.#save();
 	}
 	#holdTranscript(manager: SessionManager): void {
 		this.#heldTranscripts.add(manager.getSessionId());

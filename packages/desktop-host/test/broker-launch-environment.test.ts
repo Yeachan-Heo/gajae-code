@@ -24,8 +24,9 @@ test("a broker the Host launches gets the user's environment, without the deskto
 		HOME: "/Users/someone",
 		ANTHROPIC_API_KEY: "user-key",
 		GJC_SESSION_OWNERSHIP: "observe",
-		// Project plugin bundles are never trusted by the Desktop Host's broker either.
-		GJC_DISABLE_PROJECT_PLUGINS: "1",
+		// Desktop's broker-owned project-MCP consent policy reaches lifecycle children,
+		// but shared independent clients keep normal project plugin behavior.
+		GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN: "1",
 		// The agent directory the Host resolved, so the broker and the app share one.
 		GJC_CODING_AGENT_DIR: "/agents/desktop",
 		PI_CODING_AGENT_DIR: "/agents/desktop",
@@ -71,4 +72,5 @@ test("an isolated QA Host's broker keeps the Host's hermetic roots", () => {
 	expect(broker).not.toHaveProperty("GJC_DESKTOP_ISOLATED");
 	expect(broker).not.toHaveProperty("GJC_DESKTOP_DATA_DIR");
 	expect(broker.GJC_DISABLE_PROJECT_PLUGINS).toBe("1");
+	expect(broker.GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN).toBe("1");
 });

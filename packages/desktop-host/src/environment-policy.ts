@@ -73,6 +73,9 @@ const desktopOnlyVariables = [
  * - the agent directory (`GJC_CODING_AGENT_DIR`, `PI_CODING_AGENT_DIR`), set to the one the Host
  *   resolved, so the broker and its hosts use the Host's (`GJC_DESKTOP_AGENT_DIR` may have chosen
  *   it).
+ * - project plugin suppression stays on the Desktop Host's own sessions; the broker's
+ *   lifecycle children share the broker with independent ACP/CLI clients and must not inherit it,
+ *   while a broker-owned project-MCP opt-in policy is propagated to all of its children.
  * Everything else the Host sets for itself (its log directory `GJC_LOG_DIR`, `USERPROFILE`) is not
  * in what it inherited, so it never reaches the broker. Isolated QA keeps its hermetic roots: the
  * broker then gets the Host's own prepared environment.
@@ -86,11 +89,14 @@ export function brokerLaunchEnvironment(
 		const hermetic = { ...prepared };
 		for (const key of desktopOnlyVariables) delete hermetic[key];
 		hermetic.GJC_DISABLE_PROJECT_PLUGINS = "1";
+		hermetic.GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN = "1";
 		return hermetic;
 	}
 	const environment = { ...inherited };
 	for (const key of desktopOnlyVariables) delete environment[key];
-	environment.GJC_DISABLE_PROJECT_PLUGINS = "1";
+	// The broker-owned policy applies to Desktop lifecycle children without disabling
+	// project plugins for independent clients that share this broker.
+	environment.GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN = "1";
 	environment.GJC_CODING_AGENT_DIR = agentDir;
 	environment.PI_CODING_AGENT_DIR = agentDir;
 	return environment;
