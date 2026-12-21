@@ -31,6 +31,13 @@ const malformed = {
 	content:
 		'Rejected draft.\n<｜DSML｜ invoke name="intent" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="command" string="true">sample</｜DSML｜ parameter>',
 };
+const thinkingThenMalformed = [
+	{ reasoning_content: "Plan the lookup." },
+	{
+		content:
+			'<｜DSML｜ invoke name="intent" string="true">probe</｜DSML｜ parameter><｜DSML｜ parameter name="command" string="true">sample</｜DSML｜ parameter>',
+	},
+];
 const structured = {
 	tool_calls: [{ index: 0, id: "call_real", type: "function", function: { name: "probe", arguments: "{}" } }],
 };
@@ -141,8 +148,8 @@ describe("Venice DeepSeek malformed DSML recovery", () => {
 });
 
 describe("non-Venice DeepSeek malformed DSML recovery", () => {
-	it("retries once after the rejected attempt already streamed", async () => {
-		const result = await run([[malformed], [structured], [{ content: "done" }]], {}, "opencodex");
+	it("retries once after the rejected attempt streamed only reasoning", async () => {
+		const result = await run([thinkingThenMalformed, [structured], [{ content: "done" }]], {}, "opencodex");
 		expect(result.requests).toHaveLength(3);
 		expect(result.requests[1].messages).toEqual(result.requests[0].messages);
 		expect(result.requests[1].tool_choice).toBe("required");
@@ -166,8 +173,21 @@ describe("non-Venice DeepSeek malformed DSML recovery", () => {
 		expect(nextTurn.some(message => message.role === "developer")).toBe(false);
 		expect(nextTurn.filter(message => message.role === "assistant")).toHaveLength(2);
 	});
+	it("does not retry once visible text was published, so clients never keep a rejected draft", async () => {
+		const result = await run([[malformed], [structured], [{ content: "done" }]], {}, "opencodex");
+		expect(result.requests).toHaveLength(1);
+		expect(result.executions).toBe(0);
+		expect(result.ended.some(message => message.role === "assistant" && message.stopReason === "aborted")).toBe(
+			false,
+		);
+		expect(result.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "error",
+			errorCode: "deepseek_malformed_tool_call",
+		});
+	});
 	it("stops after a second malformed response", async () => {
-		const result = await run([[malformed], [malformed]], {}, "opencodex");
+		const result = await run([thinkingThenMalformed, thinkingThenMalformed], {}, "opencodex");
 		expect(result.requests).toHaveLength(2);
 		expect(result.executions).toBe(0);
 		expect(result.messages.at(-1)).toMatchObject({

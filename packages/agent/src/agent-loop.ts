@@ -5049,6 +5049,10 @@ async function runLoopBody(
 				message.stopReason === "error" &&
 				message.errorCode === "deepseek_malformed_tool_call" &&
 				!message.content.some(block => block.type === "toolCall") &&
+				!(
+					escapedToolTransaction.committed &&
+					message.content.some(block => block.type === "text" && block.text.trim().length > 0)
+				) &&
 				currentContext.messages.at(-1) === message
 			) {
 				retriedMalformedDsmlCall = true;
