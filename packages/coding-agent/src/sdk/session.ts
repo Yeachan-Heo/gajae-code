@@ -72,6 +72,7 @@ import {
 } from "../config/model-profile-activation";
 import { resolveModelProfileName } from "../config/model-profile-contract";
 import {
+	isCurrentInterruptedModelProfileMaterialization,
 	isInterruptedModelProfileMaterialization,
 	type ModelProfileOwnershipMarker,
 	readConfiguredModelChainEntryId,
@@ -6673,18 +6674,33 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (interruptedMaterialization && !hasExplicitModel && model && !recoveredSessionDefault) {
 			const recovered = recoveredMaterializationDefaultChain;
 			if (recovered && recovered.entries.length > 0) {
-				if (sessionManager.isReadOnlySnapshot()) {
-					session.installRecoveredDefaultFallbackChain(
-						recovered.entries,
-						undefined,
-						recovered.activeIndex,
-						recovered.skips,
-						{
-							emitResolutionEvent: false,
-						},
-					);
-				} else {
-					session.setConfiguredModelChain("default", recovered.entries, "modelRoles");
+				// Startup awaits can outlive a newer durable default write or chain append.
+				// Re-read both the receipt and the persisted target chain before publishing.
+				const currentDefaultEntries = normalizeModelSelectorValue(settings.getModelRole("default"));
+				const recoveryStillCurrent =
+					currentDefaultEntries.length === recovered.entries.length &&
+					currentDefaultEntries.every((entry, index) => entry === recovered.entries[index]) &&
+					isCurrentInterruptedModelProfileMaterialization({
+						settings,
+						sessionId: sessionManager.getSessionId(),
+						persistedChain: session.getConfiguredModelChainState("default"),
+						persistedChainEntryId: readConfiguredModelChainEntryId(session.sessionManager.getBranch(), "default"),
+						currentDefaultEntries,
+					});
+				if (recoveryStillCurrent) {
+					if (sessionManager.isReadOnlySnapshot()) {
+						session.installRecoveredDefaultFallbackChain(
+							recovered.entries,
+							undefined,
+							recovered.activeIndex,
+							recovered.skips,
+							{
+								emitResolutionEvent: false,
+							},
+						);
+					} else {
+						session.setConfiguredModelChain("default", recovered.entries, "modelRoles");
+					}
 				}
 			}
 		}

@@ -303,6 +303,7 @@ import {
 	commitDurableModelProfileOwnershipWithResult,
 	createModelProfileMaterializationReceiptDigest,
 	type DurableModelProfileOwnership,
+	isCurrentInterruptedModelProfileMaterialization,
 	isInterruptedModelProfileMaterialization,
 	MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
 	ModelProfileApplyCommittedError,
@@ -38652,6 +38653,21 @@ export class AgentSession {
 					const entries = pendingRecoveredDefaultChain;
 					pendingRecoveredDefaultChain = undefined;
 					if (this.#recoveryPublicationBlocked() || this.sessionManager.isReadOnlySnapshot()) return;
+					// Recovery resolution awaits can outlive a newer durable default write or chain append.
+					// Re-read both the receipt and the persisted target chain before publishing.
+					const currentDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
+					if (currentDefaultEntries.length !== entries.length) return;
+					if (!currentDefaultEntries.every((entry, index) => entry === entries[index])) return;
+					if (
+						!isCurrentInterruptedModelProfileMaterialization({
+							settings: this.settings,
+							sessionId: this.sessionManager.getSessionId(),
+							persistedChain: this.getConfiguredModelChainState("default"),
+							persistedChainEntryId: readConfiguredModelChainEntryId(this.sessionManager.getBranch(), "default"),
+							currentDefaultEntries,
+						})
+					)
+						return;
 					this.setConfiguredModelChain("default", entries, "modelRoles");
 				};
 				let cleanupFailure: { error: unknown } | undefined;

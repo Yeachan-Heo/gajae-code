@@ -22,6 +22,10 @@ export interface ModelProfileOwnershipSettings {
 	getGlobal(path: "modelProfile.ownership" | "modelProfile.default"): unknown;
 }
 
+export interface ModelProfileMaterializationEvidenceSettings {
+	getGlobal(path: "modelProfile.roleWrites" | "modelProfile.ownership" | "modelProfile.default"): unknown;
+}
+
 export interface DurableModelProfileOwnershipCommit {
 	ownership: DurableModelProfileOwnership;
 	wrote: boolean;
@@ -374,6 +378,33 @@ export function isInterruptedModelProfileMaterialization(input: {
 		input.receiptDigest.defaultRoleGeneration,
 	);
 	return expectedDigest === input.receiptDigest.digest;
+}
+
+/**
+ * Re-read the durable materialization evidence and persisted chain from current state.
+ * Import and switch paths perform asynchronous work between their initial read and
+ * the recovery append; a newer durable default write or chain append during that
+ * window invalidates the earlier evidence and must prevent the stale append.
+ */
+export function isCurrentInterruptedModelProfileMaterialization(input: {
+	settings: ModelProfileMaterializationEvidenceSettings;
+	sessionId: string | undefined;
+	persistedChain: ModelProfileMaterializationChainSnapshot | undefined;
+	persistedChainEntryId?: string;
+	currentDefaultEntries: readonly string[];
+}): boolean {
+	const receiptDigest = readDurableModelProfileMaterializationReceipt(
+		input.settings.getGlobal("modelProfile.roleWrites"),
+	);
+	if (receiptDigest === undefined) return false;
+	return isInterruptedModelProfileMaterialization({
+		sessionId: input.sessionId,
+		persistedChain: input.persistedChain,
+		persistedChainEntryId: input.persistedChainEntryId,
+		ownership: readDurableModelProfileOwnership(input.settings),
+		receiptDigest,
+		currentDefaultEntries: input.currentDefaultEntries,
+	});
 }
 
 /** Process-independent evidence that the durable config file changed since a snapshot. */
