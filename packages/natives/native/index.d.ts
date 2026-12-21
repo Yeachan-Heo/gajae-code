@@ -1075,11 +1075,15 @@ export declare function confinedOpenRead(root: string, rootId: string, relative:
 
 /**
  * Detect every process of the current user that runs under a confined-shell
- * profile granting `inside` but not `outside`. On platforms with an
- * identity-bound signal primitive, signal each matching process and return how
- * many were signalled. On macOS this is detection-only: it never signals a
- * process and fails closed with an `Unsupported` error when a matching process
- * exists.
+ * profile granting `inside` but not `outside`.
+ *
+ * On platforms with an identity-bound signal primitive, signal each matching
+ * process and return how many were signalled; on macOS this is detection-only
+ * and never signals a process, returning an `Unsupported` error when a
+ * matching process exists.
+ *
+ * The calling process is always excluded from the sweep and must run outside
+ * the target profile; a caller that matches the target profile is left alive.
  *
  * `inside` is an existing directory only the profile grants (the container's
  * home) and `outside` an existing directory the profile denies but an
