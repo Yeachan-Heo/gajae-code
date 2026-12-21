@@ -4,7 +4,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as native from "@gajae-code/natives";
 import {
+	type ListedManagedCandidate,
 	listManagedCandidates,
+	type ManagedScope,
 	ManagedSessionScopeTestHooks,
 	resolveManagedScope,
 } from "../../src/sdk/session-readonly/scope";
@@ -142,10 +144,10 @@ async function managedDeletionFixture() {
 	await manager.flush();
 	const transcript = manager.getSessionFile();
 	if (!transcript) throw new Error("Expected managed session transcript");
-	await manager.close().catch(() => {});
+	await manager.close();
 	const artifacts = transcript.slice(0, -6);
 	fs.mkdirSync(artifacts, { recursive: true });
-	fs.writeFileSync(path.join(artifacts, "artifact.txt"), "artifact payload");
+	await Bun.write(path.join(artifacts, "artifact.txt"), "artifact payload");
 	const sessionsRoot = path.join(agentDir, "sessions");
 	const resolved = resolveManagedScope({ cwd, agentDir, sessionsRoot });
 	if (resolved.kind !== "resolved") throw new Error(resolved.message);
@@ -156,11 +158,24 @@ async function managedDeletionFixture() {
 	return { cwd, agentDir, sessionsRoot, scope: resolved.scope, transcript, candidate };
 }
 
-async function interruptAfterArtifactsRemovedReceipt(
-	fixture: Awaited<ReturnType<typeof managedDeletionFixture>>,
-): Promise<string> {
+async function interruptAfterArtifactsRemovedReceipt(fixture: {
+	scope: ManagedScope;
+	candidate: ListedManagedCandidate;
+	transcript: string;
+}): Promise<string> {
+	const artifacts = fixture.transcript.slice(0, -6);
+	const unlink = native.exactUnlink;
+	let detachedPath: string | undefined;
+	const detach = vi.spyOn(native, "exactUnlink").mockImplementation((target, expected) => {
+		if (target !== artifacts || !expected.directory) return unlink(target, expected);
+		if (!expected.quarantineName) throw new Error("Missing artifact quarantine name");
+		detachedPath = path.join(path.dirname(target), expected.quarantineName);
+		fs.renameSync(target, detachedPath);
+		return { ok: true, detachedPath };
+	});
 	const remove = vi.spyOn(native, "exactRemoveDirectoryTree").mockImplementation(pathname => {
-		fs.rmSync(pathname, { recursive: true, force: true });
+		if (pathname !== detachedPath) throw new Error("Unexpected removal target");
+		fs.rmSync(pathname, { recursive: true });
 		return { ok: true };
 	});
 	let interrupted = false;
@@ -178,6 +193,7 @@ async function interruptAfterArtifactsRemovedReceipt(
 	} finally {
 		ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
 		remove.mockRestore();
+		detach.mockRestore();
 	}
 	expect(interrupted).toBe(true);
 	expect(fs.existsSync(fixture.transcript)).toBe(true);
@@ -185,7 +201,7 @@ async function interruptAfterArtifactsRemovedReceipt(
 	const tombstones = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
 	const receiptName = fs.readdirSync(tombstones).find(name => name.includes(".cleanup-artifacts_removed-"));
 	if (!receiptName) throw new Error("Missing artifacts_removed receipt");
-	const receipt = JSON.parse(fs.readFileSync(path.join(tombstones, receiptName), "utf8")) as {
+	const receipt = (await Bun.file(path.join(tombstones, receiptName)).json()) as {
 		state?: string;
 		retainedArtifactsRoot?: unknown;
 	};
@@ -195,11 +211,11 @@ async function interruptAfterArtifactsRemovedReceipt(
 }
 
 describe("managed artifact completion receipt resume", () => {
-	for (const resumeFlow of ["direct", "reconcile"] as const) {
+	for (const resumeFlow of ["public API retry", "reconcile"] as const) {
 		it(`resumes transcript deletion via ${resumeFlow} after a durable completion receipt without a retained root`, async () => {
 			const fixture = await managedDeletionFixture();
 			const tombstones = await interruptAfterArtifactsRemovedReceipt(fixture);
-			if (resumeFlow === "direct") {
+			if (resumeFlow === "public API retry") {
 				const result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
 				expect(["deleted", "already_deleted"]).toContain(result.kind);
 			} else {
