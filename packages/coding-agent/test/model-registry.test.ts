@@ -2364,13 +2364,14 @@ describe("ModelRegistry", () => {
 				},
 			});
 			await authStorage.set("beta", [
-				{ type: "api_key", key: "stored-beta-key" },
+				{ type: "api_key", key: "stored-beta-key", origin: "https://beta.example.com" },
 				{
 					type: "oauth",
 					access: "beta-oauth-access",
 					refresh: "beta-oauth-refresh",
 					expires: Date.now() + 120_000,
 					email: "beta@example.com",
+					origin: "https://beta.example.com",
 				},
 			]);
 
@@ -2444,12 +2445,13 @@ describe("ModelRegistry", () => {
 					},
 				});
 				await authStorage.set("anthropic", [
-					{ type: "api_key", key: "!missing-anthropic-key" },
+					{ type: "api_key", key: "!missing-anthropic-key", origin: "https://api.anthropic.com" },
 					{
 						type: "oauth",
 						access: "anthropic-oauth-access",
 						refresh: "anthropic-oauth-refresh",
 						expires: Date.now() + 60 * 60_000,
+						origin: "https://api.anthropic.com",
 					},
 				]);
 
@@ -7930,7 +7932,7 @@ describe("ModelRegistry", () => {
 			expect(await registry.getApiKeyForProvider("local")).toBe("LOCAL_TEST_KEY");
 		});
 		test("uses stored credentials for OpenAI-compatible providers without inline auth", async () => {
-			await authStorage.set("local", [{ type: "api_key", key: "STORED_TEST_KEY" }]);
+			await authStorage.set("local", [{ type: "api_key", key: "STORED_TEST_KEY", origin: "http://127.0.0.1:1234" }]);
 			writeRawModelsJson({
 				local: {
 					openaiCompat: {
@@ -9412,7 +9414,9 @@ describe("ModelRegistry", () => {
 				contextWindow: 128000,
 				maxTokens: 8192,
 			};
-			await authStorage.set("stored-discovery", [{ type: "api_key", key: "stored-discovery-key" }]);
+			await authStorage.set("stored-discovery", [
+				{ type: "api_key", key: "stored-discovery-key", origin: "http://localhost:4000" },
+			]);
 			writeRawModelsJson({
 				"stored-discovery": {
 					baseUrl: endpoint,
@@ -9718,7 +9722,9 @@ describe("ModelRegistry", () => {
 					discovery: { type: "openai-models-list" },
 				},
 			});
-			await authStorage.set("discovery-provider", [{ type: "api_key", key: "!discovery-key" }]);
+			await authStorage.set("discovery-provider", [
+				{ type: "api_key", key: "!discovery-key", origin: "https://discovery.example.com" },
+			]);
 			using _hook = hookFetch(
 				() =>
 					new Response(JSON.stringify({ data: [{ id: "discovered-model" }] }), {
@@ -10162,8 +10168,8 @@ describe("ModelRegistry", () => {
 				},
 			});
 			await authStorage.set("discovery-provider", [
-				{ type: "api_key", key: "credential-a" },
-				{ type: "api_key", key: "credential-b" },
+				{ type: "api_key", key: "credential-a", origin: "https://discovery.example.com" },
+				{ type: "api_key", key: "credential-b", origin: "https://discovery.example.com" },
 			]);
 			const requestKeys: string[] = [];
 			using _hook = hookFetch((_input, init) => {
@@ -10354,8 +10360,8 @@ describe("ModelRegistry", () => {
 				},
 			});
 			await authStorage.set("discovery-provider", [
-				{ type: "api_key", key: "credential-a" },
-				{ type: "api_key", key: "credential-b" },
+				{ type: "api_key", key: "credential-a", origin: "https://discovery.example.com" },
+				{ type: "api_key", key: "credential-b", origin: "https://discovery.example.com" },
 			]);
 			const requestKeys: string[] = [];
 			using _hook = hookFetch((_input, init) => {
@@ -10399,7 +10405,9 @@ describe("ModelRegistry", () => {
 					return config === "!credential-b" ? "credential-b" : undefined;
 				},
 			});
-			await authStorage.set("discovery-provider", [{ type: "api_key", key: "!credential-a" }]);
+			await authStorage.set("discovery-provider", [
+				{ type: "api_key", key: "!credential-a", origin: "https://discovery.example.com" },
+			]);
 			const requestKeys: string[] = [];
 			using _hook = hookFetch((_input, init) => {
 				requestKeys.push((init?.headers as Record<string, string>).Authorization);
@@ -10412,7 +10420,9 @@ describe("ModelRegistry", () => {
 
 			const staleRefresh = registry.refreshProvider("discovery-provider", "online");
 			await firstKeyRequested.promise;
-			await authStorage.set("discovery-provider", [{ type: "api_key", key: "!credential-b" }]);
+			await authStorage.set("discovery-provider", [
+				{ type: "api_key", key: "!credential-b", origin: "https://discovery.example.com" },
+			]);
 			firstKeyResolution.resolve("credential-a");
 			await staleRefresh;
 
@@ -13840,6 +13850,7 @@ describe("ModelRegistry config reload", () => {
 					refresh: "unresolved-pin-oauth-refresh",
 					expires: Date.now() + 60_000,
 					email: "unresolved-pin@example.com",
+					origin: "https://unresolved-pin.example",
 				},
 			]);
 			authStorage.acquireCredentialScope(sessionId);
@@ -13885,7 +13896,11 @@ describe("ModelRegistry config reload", () => {
 			).rejects.toThrow(/aborted/);
 			expect(authStorage.hasConfigApiKey(provider, pinnedRegistry.getAuthStorageOwner())).toBe(false);
 			await expect(
-				authStorage.peekApiKey(provider, { sessionId, owner: pinnedRegistry.getAuthStorageOwner() }),
+				authStorage.peekApiKey(provider, {
+					sessionId,
+					owner: pinnedRegistry.getAuthStorageOwner(),
+					baseUrl: "https://unresolved-pin.example/v1",
+				}),
 			).resolves.toBe("unresolved-pin-oauth-access");
 			authStorage.releaseCredentialScope(sessionId);
 			await expect(pinnedRegistry.getApiKeyForProvider(provider)).resolves.toBe("late-conflicting-config-key");
@@ -13927,6 +13942,7 @@ describe("ModelRegistry config reload", () => {
 					refresh: "rotating-pin-oauth-refresh",
 					expires: Date.now() + 60 * 60_000,
 					email: "rotating-pin@example.com",
+					origin: "https://rotating-pin.example",
 				},
 			]);
 			pinnedRegistry = new ModelRegistry(authStorage, modelsPathForTest, undefined, {
@@ -13938,7 +13954,9 @@ describe("ModelRegistry config reload", () => {
 				value: "rotating-pin@example.com",
 			});
 			expect(authStorage.hasEffectiveCredentialSelector(provider, sessionId)).toBe(true);
-			await expect(authStorage.peekApiKey(provider, { sessionId })).resolves.toBe("rotating-pin-oauth-access");
+			await expect(
+				authStorage.peekApiKey(provider, { sessionId, baseUrl: "https://rotating-pin.example/v1" }),
+			).resolves.toBe("rotating-pin-oauth-access");
 			Bun.env[apiKeyEnv] = "late-conflicting-config-key";
 			const controller = new AbortController();
 			controller.abort(new Error("stop after credential refresh check"));
@@ -13948,7 +13966,11 @@ describe("ModelRegistry config reload", () => {
 			).rejects.toThrow(/aborted/);
 			expect(authStorage.hasConfigApiKey(provider, pinnedRegistry.getAuthStorageOwner())).toBe(false);
 			await expect(
-				authStorage.peekApiKey(provider, { sessionId, owner: pinnedRegistry.getAuthStorageOwner() }),
+				authStorage.peekApiKey(provider, {
+					sessionId,
+					owner: pinnedRegistry.getAuthStorageOwner(),
+					baseUrl: "https://rotating-pin.example/v1",
+				}),
 			).resolves.toBe("rotating-pin-oauth-access");
 		} finally {
 			authStorage.releaseCredentialScope(sessionId);
