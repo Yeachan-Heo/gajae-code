@@ -2833,6 +2833,45 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				expect(hosts.afterHold).toEqual([NEW]);
 			});
 
+		for (const auth of [
+			{ pin: false, keyless: false },
+			{ pin: false, keyless: true },
+		])
+			test(`a commit pending at acquisition keeps a valid saved-chain successor (${auth.keyless ? "keyless" : "unpinned"})`, async () => {
+				const DROPPED = "dropped.commit.example.test";
+				const KEPT = "kept.commit.example.test";
+				await seedProviders({ "fixture-commit-a": OLD, "fixture-commit-b": OLD }, auth);
+				using hosts = recordHosts(host => (host === DROPPED ? ["other-model"] : [commitModel]));
+				const written = Promise.withResolvers<void>();
+				const commit = modelRegistry.refresh("offline", commitScope, written.promise);
+				const reserve = modelRegistry.reserveSavedModelRestore.bind(modelRegistry);
+				using _reserve = vi.spyOn(modelRegistry, "reserveSavedModelRestore").mockImplementation(scope => {
+					const reservation = reserve(scope);
+					if (!hosts.held) {
+						writeProviders({ "fixture-commit-a": DROPPED, "fixture-commit-b": KEPT });
+						written.resolve();
+						hosts.held = true;
+					}
+					return reservation;
+				});
+				const { session } = await createAgentSession(
+					commitSessionOptions(
+						commitSession(`fixture-commit-a/${commitModel}`, `fixture-commit-b/${commitModel}`),
+					),
+				);
+				try {
+					await commit;
+					expect(hosts.afterHold).not.toContain(OLD);
+					expect(hosts.afterHold).toContain(DROPPED);
+					expect(hosts.afterHold).toContain(KEPT);
+					expect(session.model?.provider).toBe("fixture-commit-b");
+					expect(session.model?.id).toBe(commitModel);
+					expect(session.model?.baseUrl).toContain(KEPT);
+				} finally {
+					await session.dispose();
+				}
+			});
+
 		test("an extension-time commit whose reload fails rejects startup without OLD discovery", async () => {
 			await seedProviders({ "fixture-commit": OLD });
 			using hosts = recordHosts();

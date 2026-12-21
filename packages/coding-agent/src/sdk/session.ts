@@ -2618,6 +2618,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		);
 		const configuredDefaultPatterns = normalizeModelSelectorValue(settings.getModelRole("default"));
 		let model = options.model;
+		let modelFromSavedChain = false;
 		let modelFallbackMessage: string | undefined;
 		if (!hasExplicitModel && configuredDefaultPatterns.length > 0 && !defaultRoleSpec.model) {
 			modelFallbackMessage = `Model ${configuredDefaultPatterns.join(" -> ")} not found`;
@@ -2702,6 +2703,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					];
 				}
 				model = restoredDefaultResolution.model;
+				modelFromSavedChain = model !== undefined;
 				// Track if the model was successfully resolved before preference filtering
 				const savedModelWasResolved = !!model;
 				savedDefaultCredentialUnavailable =
@@ -2716,6 +2718,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// another provider would strand it without any error.
 				if (model && preferredCredentialProvider && model.provider !== preferredCredentialProvider) {
 					model = undefined;
+					modelFromSavedChain = false;
 				}
 				savedDefaultWasUnresolved = !model;
 				if (!model && resumeModelBehavior !== "useCurrentDefault") {
@@ -2735,6 +2738,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							(!preferredCredentialProvider || recovery.model.provider === preferredCredentialProvider)
 						) {
 							model = recovery.model;
+							modelFromSavedChain = false;
 							recoveredSessionDefault = recovery;
 							startupActiveModelProfile = undefined;
 							modelFallbackMessage =
@@ -2779,6 +2783,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// defaultRoleSpec.model already comes from modelRegistry.getAvailable(),
 				// so re-validating auth here just repeats the expensive lookup path.
 				model = settingsDefaultModel;
+				modelFromSavedChain = false;
 			});
 		}
 
@@ -4935,12 +4940,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			savedDefaultCredentialUnavailable =
 				!restoredAfterExtensions.model &&
 				restoredAfterExtensions.skips.some(skip => skip.reason === "credential_unavailable");
-			if (savedDefaultCredentialUnavailable) model = undefined;
+			if (savedDefaultCredentialUnavailable) {
+				model = undefined;
+				modelFromSavedChain = false;
+			}
 			if (
 				restoredAfterExtensions.model &&
 				(!preferredCredentialProvider || restoredAfterExtensions.model.provider === preferredCredentialProvider)
 			) {
 				model = restoredAfterExtensions.model;
+				modelFromSavedChain = true;
 				retainedRecoveryBindingsAfterLateRestore = savedDefaultWasUnresolved;
 				if (options.thinkingLevel !== undefined) {
 					thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
@@ -4982,6 +4991,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						(!preferredCredentialProvider || recovery.model.provider === preferredCredentialProvider)
 					) {
 						model = recovery.model;
+						modelFromSavedChain = false;
 						if (options.thinkingLevel !== undefined) {
 							thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
 						} else if (restoredThinkingLevel !== undefined && restoredThinkingLevel !== ThinkingLevel.Inherit) {
@@ -5011,6 +5021,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// normal unavailable-model path below.
 				if (!lateRecoveryAccepted && hadProvisionalRecovery) {
 					model = undefined;
+					modelFromSavedChain = false;
 					recoveredSessionDefault = undefined;
 					startupActiveModelProfile = undefined;
 					modelFallbackMessage = `Could not restore model ${defaultModelEntries.join(" -> ")}`;
@@ -5150,6 +5161,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			)) {
 				if (await hasModelApiKey(candidate)) {
 					model = candidate;
+					modelFromSavedChain = false;
 					break;
 				}
 			}
@@ -5852,7 +5864,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		// A provider-setup commit since `model` was selected may have moved its provider. Rebind the
 		// exact provider/id to the committed catalog, or fail closed: never reselect, which could leave
-		// the saved model's provider. No await may separate the final check from the Agent construction.
+		// the saved model's provider. An interrupted restore may only keep a model resolved from the
+		// saved chain; fallback selected outside it is not admissible after the configuration changed.
+		// No await may separate the final check from the Agent construction.
+		if (selectionInterrupted && (!model || !modelFromSavedChain)) {
+			const head = defaultModelEntries[0] ? parseModelString(defaultModelEntries[0]) : undefined;
+			const headLabel = head ? `${head.provider}/${head.id}` : (defaultModelEntries[0] ?? "saved model");
+			throw new Error(`Model ${headLabel} is no longer available after its provider configuration changed.`);
+		}
 		while (model && savedModelCommitChanged()) {
 			const { provider, id, api } = model;
 			const findRebound = (): Model | undefined =>
