@@ -289,14 +289,39 @@ export interface ToolDiscoverySettingsSource {
 export function resolveEffectiveDiscoveryMode(
 	settings: ToolDiscoverySettingsSource,
 	explicitMcpConfigPath?: string,
+	mcpCatalogSourceAvailable = true,
 ): EffectiveToolDiscoveryMode {
 	const configured = settings.get("tools.discoveryMode");
-	if (configured !== "off") return configured === "mcp-only" ? "mcp-only" : "all";
-	return settings.get("mcp.discoveryMode") || explicitMcpConfigPath !== undefined ? "mcp-only" : "off";
+	if (configured !== "off" && configured !== "mcp-only") return "all";
+	if (explicitMcpConfigPath !== undefined) return "mcp-only";
+	// MCP-only discovery defers a catalog behind `search_tool_bm25`; without a source for that
+	// catalog the search tool is a dead schema, so the mode collapses to "off".
+	if (!mcpCatalogSourceAvailable) return "off";
+	return configured === "mcp-only" || settings.get("mcp.discoveryMode") ? "mcp-only" : "off";
+}
+
+/**
+ * Whether an MCP catalog can reach a session without an exact config path: conventional
+ * autoload when the session may autoload, a supplied/inherited manager, or MCP bridge tools
+ * the caller passed inline. Canonical sub-sessions never autoload, so they must pass
+ * `conventionalAutoloadAllowed: false` and rely only on what they actually receive.
+ */
+export function hasMcpCatalogSource(source: {
+	enableMcpAutoload?: boolean;
+	hasSuppliedMcpManager: boolean;
+	hasInlineMcpBridgeTools?: boolean;
+	conventionalAutoloadAllowed?: boolean;
+}): boolean {
+	const conventionalAutoloadAvailable =
+		(source.conventionalAutoloadAllowed ?? true) && source.enableMcpAutoload !== false;
+	return conventionalAutoloadAvailable || source.hasSuppliedMcpManager || source.hasInlineMcpBridgeTools === true;
 }
 
 function resolveDiscoveryActive(session: ToolSession): boolean {
-	return resolveEffectiveDiscoveryMode(session.settings, session.mcpConfigPath) !== "off";
+	return (
+		resolveEffectiveDiscoveryMode(session.settings, session.mcpConfigPath, session.mcpCatalogSourceAvailable) !==
+		"off"
+	);
 }
 
 function defaultAvailabilityContext(session: ToolSession): ToolAvailabilityContext {

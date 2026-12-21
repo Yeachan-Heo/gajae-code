@@ -435,37 +435,19 @@ The proxy provider is a normal `providers:` entry. Add it with `gjc setup provid
 - Only providers the bundled preset catalog treats as routable are rewritten; providers outside that set (for example a custom `acme-private`) keep the direct credential error.
 - A routed selector must have exactly one matching proxy catalog model. Exact `<direct-provider>/<model>` proxy ids win over suffix matches; missing or ambiguous matches fail activation before any role can run.
 
-The `/model` command opens to a preset landing view: presets are grouped by provider with live auth marks (✓/✗), highlighting a group expands its tiers, and selecting a tier shows the full role→model preview before applying for the session or as default. Typing jumps straight to model search, and `Browse all models` opens the classic tabbed model selector. In `/login`, `Add custom provider` is the first option for configuring credentials needed by custom or profile-required providers; after a successful provider login, the matching preset is recommended automatically. Custom providers participate in provider-agnostic alias resolution but require manual preset selection.
+`/model` (Ctrl+L) opens **Roles**. Move to a role and press Enter to search from its current assignment. Enter saves the highlighted model for that role only, after any requested thinking choice. Esc backs out one step without saving. F2 from Roles opens provider presets for preview and session or default activation. On a Roles row, `f` appends a fallback retry (shown as indented `retry N` rows, or `alt N` for image), Enter on a retry replaces it, `t` cycles thinking effort, `x` clears the row or chain, `[`/`]` reorder retries or cycle order, `c` toggles text-role cycle membership, `l` cycles the compaction threshold, and `n` creates a custom role. Each action commits atomically; Esc cancels the current picker or name entry without changing settings. The footer shows the current cycle order and compaction limit.
 
-Press **Shift+R** on the `/model` preset landing to edit **global defaults**.
-Saving does not switch the running conversation or overwrite session, profile
-or project overrides. Auto previews the startup choice from available models
-and the default used for inheritance; an image provider is chosen separately.
-SDK clients read the same draft from `model.roles.get` (`defaults`) and write it
+`/modelpreset` opens **Switch to model preset** with just your saved `models.yml` profile names. Use Up/Down and Enter to switch for this session without changing the saved default, or Esc to cancel. To create a preset or browse built-in and registry profiles, use `/model` then F2. `/modelpreset` is TUI-only and unavailable over ACP.
+
+Type from Roles or Tab to **All models** to browse without a target. Tab/Shift+Tab or Right/Left cycle scopes including providers and Recent. Search by name, ID, `provider/id`, or `@role` for assigned models. Up/Down move one row; Page Up/Down move ten. Without a target, Enter opens the assignment menu; confirm the target and any requested thinking level to save. In the model picker, Ctrl+V filters image-capable input models, Ctrl+R filters reasoning models, and Ctrl+P pins the selected model for side-by-side catalog cost, context/output limit, and session tok/s comparison.
+
+Alt+P opens the compact **session-only** picker on the current model. Alt+Left/Right adjusts supported thinking levels. Enter switches without saving a default, prompting for effort when needed. Direct `/model` arguments still use the command syntax, not the picker.
+
+In `/login`, `Add custom provider` is the first option for configuring credentials needed by custom or profile-required providers; after a successful provider login, the matching preset is recommended automatically. Custom providers participate in provider-agnostic alias resolution but require manual preset selection.
+
+SDK clients read global model role defaults from `model.roles.get` (`defaults`) and write them
 atomically with `model.defaults.write` (global, durable, `machine_only` on the
 daemon CLI); see [Scoped model and configuration preferences](./sdk.md#scoped-model-and-configuration-preferences).
-
-- **Up/Down** selects a primary or numbered retry. **Enter** picks a replacement,
-  **f** appends a retry, **t** cycles supported thinking levels on a concrete model,
-  **[** / **]** moves a retry, and **x** removes one retry or clears the whole
-  role on the primary row. Saving a chain uses the native selector array;
-  retry conditions and per-model attempt budgets are unchanged. For **image**,
-  **f** adds an alternative, not a retry. Resolution skips unavailable models,
-  but a failed generation request does not advance to the next model.
-- In the picker, type to search, **Tab** to focus All, Recent or a provider,
-  **Ctrl+V** for image input, **Ctrl+R** for reasoning and **Ctrl+P** to pin
-  a comparison. Prices are catalog dollars per million tokens, not invoices.
-  Speed is measured from the last successful session reply for that provider
-  and model, not a benchmark. Missing timing data shows as unknown.
-- In Roles, **Tab** filters assigned, automatic, agent or cycling rows.
-  **n** names a custom model role (not a new task agent). **c** toggles
-  a text model role in `cycleOrder`; use **[** / **]** on primary rows to
-  reorder it. **l** cycles `compaction.thresholdTokens` including default.
-- **s** saves the draft together; **Esc** backs out of a picker or discards
-  the draft. Back on the landing, use the create-preset action to name and
-  save the current mapping when eligible, or preview a saved preset and
-  apply it for the session or as default. Presets do not store cycle or
-  compaction settings.
 
 External SDK/ACP clients (e.g. the Paseo TUI) can select profiles like ordinary models: the SDK `models.list/current` (Q10) catalog exposes every usable profile as a synthetic `gajae-code/<profile>` entry (e.g. `gajae-code/codex-eco`), and selecting one through `model.set` (or the ACP Model picker) activates the profile for the live session only. Persisting a profile remains an explicit TUI choice, mirroring `gjc --mpreset <profile> --default`. See [SDK model profiles](./sdk.md#model-profiles-as-synthetic-models-gajae-codeprofile).
 
