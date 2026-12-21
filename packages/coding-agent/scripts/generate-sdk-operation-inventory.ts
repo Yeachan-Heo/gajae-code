@@ -47,6 +47,7 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal restart-recovery warning delivery shared by live recovery and open-time recovery; not a user-facing SDK control seam",
 	"slash_command:routing":
 		"visual/local-only autorouting settings toggle and smart-routing panel entry, not a user-facing SDK control seam",
+	"slash_command:modelpreset": "local saved model-profile selector, not a user-facing SDK control seam",
 	"slash_command:mcp":
 		"interactive exact-config MCP status and session control command; terminal-only handleTui surface is not dispatched through ACP or the public SDK",
 	"slash_command:settings": "visual/local-only command, not a user-facing SDK control seam",
