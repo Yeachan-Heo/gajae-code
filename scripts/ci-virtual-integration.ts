@@ -329,6 +329,23 @@ export async function runCanaries(options: {
 		const prepare = options.prepare ?? (async (cwd: string) => {
 			const install = await $`bun install --frozen-lockfile`.cwd(cwd).quiet().nothrow();
 			if (install.exitCode !== 0) throw virtualIntegrationError("cannot install merged worktree dependencies");
+			const prebuiltNativeDir = Bun.env.CI_VI_PREBUILT_NATIVE_DIR?.trim();
+			if (prebuiltNativeDir) {
+				const entries = await fs.readdir(prebuiltNativeDir);
+				const addons = entries.filter(entry => entry.endsWith(".node"));
+				if (addons.length === 0) throw virtualIntegrationError("prebuilt native addon directory contains no addons");
+				const nativeDir = path.join(cwd, "packages/natives/native");
+				await fs.mkdir(nativeDir, { recursive: true });
+				for (const entry of entries) {
+					if (!entry.endsWith(".node") && !entry.endsWith(".node.provenance.json") && !entry.endsWith(".node.build.json")) continue;
+					await fs.copyFile(path.join(prebuiltNativeDir, entry), path.join(nativeDir, entry));
+				}
+				const rebuild = await $`bun scripts/verify-diagnostic-artifact-provenance.ts --rebuild-from-sidecars packages/natives/native`.cwd(cwd).quiet().nothrow();
+				if (rebuild.exitCode !== 0) throw virtualIntegrationError("prebuilt native addon provenance rebuild failed");
+				const verify = await $`bun scripts/verify-diagnostic-artifact-provenance.ts --verify packages/natives/native`.cwd(cwd).quiet().nothrow();
+				if (verify.exitCode !== 0) throw virtualIntegrationError("prebuilt native addon provenance verification failed");
+				return;
+			}
 			const native = await $`bun run ci:build:native`.cwd(cwd).quiet().nothrow();
 			if (native.exitCode !== 0) throw virtualIntegrationError("cannot build merged worktree native addon");
 		});
