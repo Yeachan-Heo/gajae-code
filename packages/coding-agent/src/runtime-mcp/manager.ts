@@ -53,6 +53,7 @@ import type { MCPToolDetails } from "./tool-bridge";
 import { DeferredMCPTool, MCPTool } from "./tool-bridge";
 import type { MCPToolCache } from "./tool-cache";
 import { HttpTransport } from "./transports/http";
+import { stdioChildEnvironment } from "./transports/stdio";
 import type {
 	MCPGetPromptResult,
 	MCPInputRequestHandler,
@@ -245,6 +246,17 @@ function canonicalMCPWorkingDirectory(candidate: string): string {
 		return fs.realpathSync.native(absolute);
 	} catch {
 		return absolute;
+	}
+}
+
+function isExecutableCommandFile(candidate: string): boolean {
+	try {
+		const stat = fs.statSync(candidate);
+		if (!stat.isFile()) return false;
+		fs.accessSync(candidate, fs.constants.X_OK);
+		return true;
+	} catch {
+		return false;
 	}
 }
 
@@ -3989,6 +4001,7 @@ export class MCPManager {
 		if (resolved.type !== "http" && resolved.type !== "sse") {
 			if (confinedStdioCwd !== undefined) {
 				resolved = { ...resolved, cwd: confinedStdioCwd };
+				this.#assertConfinedStdioCommand(resolved as MCPStdioServerConfig, confinedStdioCwd);
 			} else if (resolved.type === "stdio") {
 				resolved = { ...resolved, cwd: canonicalMCPWorkingDirectory(resolved.cwd ?? this.cwd) };
 			}
@@ -4006,18 +4019,7 @@ export class MCPManager {
 		neutralDirectory: () => Promise<string>,
 	): Promise<string> {
 		const { command, cwd } = config;
-		if (command.includes("/") || command.includes(path.sep)) {
-			if (!path.isAbsolute(command)) {
-				throw new Error(
-					`a relative MCP server command (${command}) is not run in a confined session: it would resolve inside the confined directory`,
-				);
-			}
-			if (isInsideConfinedRoot(this.cwd, command)) {
-				throw new Error(
-					`an MCP server command inside the confined directory (${command}) is not run in a confined session: the model can change it`,
-				);
-			}
-		}
+		this.#assertConfinedCommandPath(command);
 		if (cwd === undefined) return neutralDirectory();
 		if (!path.isAbsolute(cwd)) {
 			throw new Error(
@@ -4030,6 +4032,58 @@ export class MCPManager {
 			);
 		}
 		return canonicalMCPWorkingDirectory(cwd);
+	}
+
+	#assertConfinedCommandPath(command: string): void {
+		if (!command.includes("/") && !command.includes(path.sep)) return;
+		if (!path.isAbsolute(command)) {
+			throw new Error(
+				`a relative MCP server command (${command}) is not run in a confined session: it would resolve inside the confined directory`,
+			);
+		}
+		if (isInsideConfinedRoot(this.cwd, command)) {
+			throw new Error(
+				`an MCP server command inside the confined directory (${command}) is not run in a confined session: the model can change it`,
+			);
+		}
+	}
+
+	/**
+	 * Refuse a confined stdio command the way the transport will resolve it: PATH entries
+	 * inside the model-writable root are rejected, a bare command is looked up in the
+	 * effective child PATH, and every resolved target is realpath-checked for containment.
+	 */
+	#assertConfinedStdioCommand(config: MCPStdioServerConfig, spawnCwd: string): void {
+		const { command } = config;
+		this.#assertConfinedCommandPath(command);
+		const env = stdioChildEnvironment(config);
+		const pathValue = Object.entries(env).find(([key]) => key.toUpperCase() === "PATH")?.[1] ?? "";
+		const entries = pathValue.split(path.delimiter);
+		const resolvedEntries: string[] = [];
+		for (const entry of entries) {
+			if (entry.length === 0) {
+				resolvedEntries.push(spawnCwd);
+				continue;
+			}
+			const candidate = path.resolve(spawnCwd, entry);
+			if (isInsideConfinedRoot(this.cwd, candidate)) {
+				throw new Error(
+					`an MCP server PATH entry (${entry}) inside the confined directory is not used in a confined session: the model can change it`,
+				);
+			}
+			resolvedEntries.push(candidate);
+		}
+		if (command.includes("/") || command.includes(path.sep)) return;
+		for (const entry of resolvedEntries) {
+			const candidate = path.join(entry, command);
+			if (!isExecutableCommandFile(candidate)) continue;
+			if (isInsideConfinedRoot(this.cwd, candidate)) {
+				throw new Error(
+					`an MCP server command (${command}) resolves inside the confined directory (${canonicalMCPWorkingDirectory(candidate)}) and is not run in a confined session: the model can change it`,
+				);
+			}
+			return;
+		}
 	}
 }
 

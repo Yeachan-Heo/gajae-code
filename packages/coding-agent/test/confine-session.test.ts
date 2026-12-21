@@ -605,6 +605,52 @@ describe("--confine session selection", () => {
 			}
 		});
 	}
+	it.skipIf(process.platform === "win32")(
+		"refuses a confined resume whose transcript records another root before writing sidecars or breadcrumbs",
+		async () => {
+			const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-open-root-race-")));
+			const root = path.join(base, "root");
+			const expectedRoot = path.join(base, "expected-root");
+			const sessions = path.join(base, "sessions");
+			await fs.mkdir(root);
+			await fs.mkdir(expectedRoot);
+			await fs.mkdir(sessions);
+			const file = path.join(sessions, "confined.jsonl");
+			writeTranscript(file, "foreign-root", root, true);
+			const snapshot = async (dir: string): Promise<string[]> => {
+				const entries = await fs.readdir(dir, { withFileTypes: true });
+				const found: string[] = [];
+				for (const entry of entries) {
+					const full = path.join(dir, entry.name);
+					found.push(path.relative(base, full));
+					if (entry.isDirectory()) found.push(...(await snapshot(full)));
+				}
+				return found.sort();
+			};
+			try {
+				const before = await snapshot(base);
+				const contentBefore = await fs.readFile(file, "utf8");
+				await expect(
+					SessionManager.open(
+						file,
+						SessionManager.explicitDestination(sessions),
+						undefined,
+						"copy-retain",
+						"enabled",
+						undefined,
+						"resume",
+						undefined,
+						expectedRoot,
+					),
+				).rejects.toThrow(/confined to/);
+				expect(await snapshot(base)).toEqual(before);
+				expect(await fs.readFile(file, "utf8")).toBe(contentBefore);
+			} finally {
+				await fs.rm(base, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("rejects an opposite-scope direct-path resume before opening or rewriting the transcript", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "confine-path-mismatch-"));
 		const ordinary = path.join(dir, "ordinary.jsonl");

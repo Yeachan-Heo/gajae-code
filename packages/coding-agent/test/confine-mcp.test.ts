@@ -306,6 +306,83 @@ describe("MCP in a confined session", () => {
 		}
 	}, 30_000);
 
+	it("refuses a confined bare command resolved from PATH inside the root or through a symlink", async () => {
+		const manager = new MCPManager(projectDir, null, { confined: true });
+		const userSource = nativeMcpSource("user", getMCPConfigPath("user", projectDir));
+		const insideBin = path.join(projectDir, "bin");
+		const insideHelper = path.join(insideBin, "helper");
+		const outsideBin = path.join(base, "outside-bin");
+		try {
+			await fs.mkdir(insideBin, { recursive: true });
+			await fs.mkdir(outsideBin, { recursive: true });
+			await fs.writeFile(insideHelper, "#!/bin/sh\nexit 0\n");
+			await fs.chmod(insideHelper, 0o755);
+			await fs.symlink(insideHelper, path.join(outsideBin, "helper"));
+			const hostPath = process.env.PATH ?? "";
+
+			const direct = await manager.connectServers(
+				{
+					inside_path: {
+						type: "stdio",
+						command: "helper",
+						args: [],
+						env: { PATH: `${insideBin}${path.delimiter}${hostPath}` },
+					},
+				},
+				{ inside_path: userSource },
+			);
+			expect(direct.connectedServers).toEqual([]);
+			expect(direct.errors.get("inside_path")).toContain("confined directory");
+
+			const linked = await manager.connectServers(
+				{
+					linked_path: {
+						type: "stdio",
+						command: "helper",
+						args: [],
+						env: { PATH: `${outsideBin}${path.delimiter}${hostPath}` },
+					},
+				},
+				{ linked_path: userSource },
+			);
+			expect(linked.connectedServers).toEqual([]);
+			expect(linked.errors.get("linked_path")).toContain("resolves inside the confined directory");
+		} finally {
+			await manager.disconnectAll();
+		}
+	}, 30_000);
+
+	it("allows a confined bare command resolved from a PATH outside the root", async () => {
+		const manager = new MCPManager(projectDir, null, { confined: true });
+		const userSource = nativeMcpSource("user", getMCPConfigPath("user", projectDir));
+		const outsideBin = path.join(base, "outside-allowed-bin");
+		const marker = path.join(base, "bare-outside-started");
+		try {
+			await fs.mkdir(outsideBin, { recursive: true });
+			await fs.symlink(process.execPath, path.join(outsideBin, "demo-helper"));
+			const hostPath = process.env.PATH ?? "";
+			const result = await manager.connectServers(
+				{
+					bare_allowed: {
+						type: "stdio",
+						command: "demo-helper",
+						args: ["-e", DEMO_MCP_SERVER_SCRIPT],
+						env: {
+							MARKER: marker,
+							PATH: `${outsideBin}${path.delimiter}${hostPath}`,
+						},
+						timeout: 5_000,
+					},
+				},
+				{ bare_allowed: userSource },
+			);
+			expect(result.connectedServers).toEqual(["bare_allowed"]);
+			expect(await Bun.file(marker).exists()).toBe(true);
+		} finally {
+			await manager.disconnectAll();
+		}
+	}, 30_000);
+
 	it("runs a server's `!command` config values in a neutral directory, not the root", async () => {
 		const manager = new MCPManager(projectDir, null, { confined: true });
 		const spy = vi.spyOn(configValue, "resolveConfigValueIn");

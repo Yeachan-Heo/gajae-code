@@ -67,3 +67,16 @@ export function recordsConfinedRoot(session: { readonly cwd: string | undefined 
 		resolveEquivalentPath(session.cwd) === resolveEquivalentPath(root)
 	);
 }
+
+/**
+ * Refusal for opening a transcript whose recorded scope or root does not match the
+ * confined launch root `expectedRoot`, or `undefined` when it matches.
+ */
+export function confinedTranscriptRootRefusal(
+	recorded: { readonly confined: boolean; readonly cwd: string | undefined },
+	expectedRoot: string,
+): string | undefined {
+	if (!recorded.confined) return "Cannot open an unconfined transcript as a confined session.";
+	if (recordsConfinedRoot(recorded, expectedRoot)) return undefined;
+	return `--confine refused: the session is confined to ${recorded.cwd === undefined ? "an unknown root" : printableRecordedPath(recorded.cwd)}, not to this directory (${printableRecordedPath(expectedRoot)}). A confined session resumes only in its own root: run gjc --confine there.`;
+}

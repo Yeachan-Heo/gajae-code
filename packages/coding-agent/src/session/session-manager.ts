@@ -324,6 +324,7 @@ import {
 } from "./recap";
 import {
 	assertConfinementSupported,
+	confinedTranscriptRootRefusal,
 	type FilesystemScope,
 	isConfinedScope,
 	parseFilesystemScope,
@@ -8835,6 +8836,8 @@ export class SessionManager {
 	// Both truthy states require a rewrite on persist; only true denotes outstanding writes on flush.
 	#needsFullRewriteOnNextPersist: boolean | "migration" = false;
 	#readOnlyResume = false;
+	/** Launch root a confined resume must match; set only while opening a resumed transcript. */
+	#expectedConfinedRoot: string | undefined;
 	/**
 	 * Set only by {@link SessionManager.openReadOnlySnapshot}. Refused with `read_only_snapshot`: every
 	 * method behind {@link #assertRecoveryHydrationWritable}, non-`"off"` session-memory modes, and the
@@ -9120,8 +9123,10 @@ export class SessionManager {
 		private destination: SessionDestination = explicitDestination(sessionDir),
 		skipEnsureSessionDir = false,
 		private filesystemScope?: FilesystemScope,
+		expectedConfinedRoot?: string,
 	) {
 		if (filesystemScope) assertConfinementSupported();
+		this.#expectedConfinedRoot = expectedConfinedRoot;
 		this.#ownershipClaims = new SessionClaimSet(persist ? ownership : "exempt", sessionId =>
 			sessionId === this.#sessionId ? this.#sessionFile : undefined,
 		);
@@ -11401,6 +11406,21 @@ export class SessionManager {
 		let strictManagedFallbackMigrationApplied = false;
 		let inspectedDigest = strictResume?.inspection.identity.sha256;
 		const resolvedSessionFile = this.#storage instanceof FileSessionStorage ? path.resolve(sessionFile) : sessionFile;
+		if (this.#expectedConfinedRoot !== undefined) {
+			const inspectedHeader = inspectTranscriptHeaderBounded(
+				resolvedSessionFile,
+				this.#storage,
+				BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES,
+				{ growing: true },
+			);
+			if (inspectedHeader.ok) {
+				const refusal = confinedTranscriptRootRefusal(
+					{ confined: inspectedHeader.inspection.confined, cwd: inspectedHeader.inspection.cwd },
+					this.#expectedConfinedRoot,
+				);
+				if (refusal) throw new Error(refusal);
+			}
+		}
 		const revalidateStrictResume = (): void => {
 			if (
 				strictResume &&
@@ -11490,6 +11510,13 @@ export class SessionManager {
 		}
 		revalidateStrictResume();
 		const header = entries.find(entry => entry.type === "session") as SessionHeader | undefined;
+		if (this.#expectedConfinedRoot !== undefined && header) {
+			const refusal = confinedTranscriptRootRefusal(
+				{ confined: isConfinedScope(header), cwd: header.cwd },
+				this.#expectedConfinedRoot,
+			);
+			if (refusal) throw new Error(refusal);
+		}
 		assertExpectedSwitchSessionId(expectedSessionId, header?.id);
 		if (entries.length === 0) {
 			if (stagedRollbackCandidate) throw new Error("Could not open session: unstable");
@@ -11580,6 +11607,13 @@ export class SessionManager {
 		// Strict inspection creates these entries solely for this hydration path. Adopt that
 		// final, validated representation instead of cloning the complete transcript again.
 		const header = entries[0] as SessionHeader;
+		if (this.#expectedConfinedRoot !== undefined) {
+			const refusal = confinedTranscriptRootRefusal(
+				{ confined: isConfinedScope(header), cwd: header.cwd },
+				this.#expectedConfinedRoot,
+			);
+			if (refusal) throw new Error(refusal);
+		}
 		const resolvedSessionFile = this.#storage instanceof FileSessionStorage ? path.resolve(sessionFile) : sessionFile;
 		await SessionManagerTestHooks.beforeExistingSessionHydration?.(resolvedSessionFile);
 		await resolveBlobRefsInEntries(entries, this.#blobStore);
@@ -25970,6 +26004,7 @@ export class SessionManager {
 		ownership?: SessionOwnershipDecision,
 		confinement: SessionOpenConfinement = "none",
 		missingCwd?: string,
+		expectedConfinedRoot?: string,
 	): Promise<SessionManager> {
 		const owner = resolveSessionOwnership(ownership);
 		// A confined open of an existing unconfined transcript is refused from its header
@@ -25981,6 +26016,13 @@ export class SessionManager {
 				growing: true,
 			});
 			if (header.ok && !header.inspection.confined) throw new Error(UNCONFINED_TRANSCRIPT_ERROR);
+			if (header.ok && expectedConfinedRoot !== undefined) {
+				const refusal = confinedTranscriptRootRefusal(
+					{ confined: header.inspection.confined, cwd: header.inspection.cwd },
+					expectedConfinedRoot,
+				);
+				if (refusal) throw new Error(refusal);
+			}
 			if (!header.ok) {
 				if (header.error.reason !== "missing")
 					throw new Error(`Cannot determine transcript confinement: ${header.error.reason}.`);
@@ -25999,6 +26041,7 @@ export class SessionManager {
 				owner,
 				confinement,
 				missingCwd,
+				expectedConfinedRoot,
 			);
 		} finally {
 			// The manager took its own share of the claim; this one only covered the open.
@@ -26116,6 +26159,7 @@ export class SessionManager {
 		owner: ResolvedSessionOwnership,
 		confinement: SessionOpenConfinement,
 		missingCwd?: string,
+		expectedConfinedRoot?: string,
 	): Promise<SessionManager> {
 		const destination =
 			destinationInput === undefined
@@ -26137,6 +26181,7 @@ export class SessionManager {
 				owner,
 				confinement,
 				missingCwd,
+				expectedConfinedRoot,
 			);
 
 		const store = managedStoreFromContext(destination.securityContext, destination.directory);
@@ -26215,6 +26260,7 @@ export class SessionManager {
 					owner,
 					confinement,
 					missingCwd,
+					expectedConfinedRoot,
 				);
 				constructed = manager;
 				scope.assertOwned();
@@ -26246,6 +26292,7 @@ export class SessionManager {
 		owner: ResolvedSessionOwnership,
 		confinement: SessionOpenConfinement,
 		missingCwd?: string,
+		expectedConfinedRoot?: string,
 	): Promise<SessionManager> {
 		if (isStagedSessionPath(filePath)) throw new Error("Staged session paths are not resumable");
 		const missingScope = confinement === "create" ? "cwd" : undefined;
@@ -26291,6 +26338,7 @@ export class SessionManager {
 							sessionMemoryMode,
 							missingScope,
 							missingCwd,
+							expectedConfinedRoot,
 						);
 					}
 					if (inspected.reason === "oversized") throw new SessionTranscriptOversizedError(inspected.size ?? 0);
@@ -26306,6 +26354,7 @@ export class SessionManager {
 					destination,
 					false,
 					parseFilesystemScope(header.filesystemScope),
+					expectedConfinedRoot,
 				);
 				manager.#sessionMemoryMode = sessionMemoryMode;
 				if (manager.#ownershipClaims.claiming) await manager.#ownershipClaims.claim(header.id);
@@ -26339,6 +26388,7 @@ export class SessionManager {
 						sessionMemoryMode,
 						missingScope,
 						missingCwd,
+						expectedConfinedRoot,
 					);
 				}
 				if (inspected.error.reason === "oversized")
@@ -26352,6 +26402,9 @@ export class SessionManager {
 				owner,
 				storage,
 				destination,
+				false,
+				undefined,
+				expectedConfinedRoot,
 			);
 			manager.#sessionMemoryMode = sessionMemoryMode;
 			try {
@@ -26429,6 +26482,7 @@ export class SessionManager {
 					destination,
 					true,
 					missingScope,
+					expectedConfinedRoot,
 				);
 				manager.#sessionMemoryMode = sessionMemoryMode;
 				let publishedTranscript: ManagedFileSnapshot | null | undefined;
@@ -26514,7 +26568,17 @@ export class SessionManager {
 		}
 
 		if (managedResumeBounded && sameManagedDirectory) {
-			const manager = new SessionManager(getProjectDir(), destination.directory, true, owner, storage, destination);
+			const manager = new SessionManager(
+				getProjectDir(),
+				destination.directory,
+				true,
+				owner,
+				storage,
+				destination,
+				false,
+				undefined,
+				expectedConfinedRoot,
+			);
 			manager.#sessionMemoryMode = sessionMemoryMode;
 			try {
 				await manager.#initSessionFile(
@@ -26595,6 +26659,7 @@ export class SessionManager {
 					sessionMemoryMode,
 					missingScope,
 					missingCwd,
+					expectedConfinedRoot,
 				);
 			}
 			if (inspected.reason === "oversized") throw new SessionTranscriptOversizedError(inspected.size ?? 0);
@@ -26608,6 +26673,7 @@ export class SessionManager {
 			migrationPolicy,
 			sessionMemoryMode,
 			owner,
+			expectedConfinedRoot,
 		);
 		if (opened.kind === "error") {
 			throw SessionManager.#typedStrictOpenError(opened) ?? new Error(`Could not open session: ${opened.reason}`);
@@ -26631,6 +26697,7 @@ export class SessionManager {
 		sessionMemoryMode: SessionMemoryMode,
 		filesystemScope?: FilesystemScope,
 		cwdOverride?: string,
+		expectedConfinedRoot?: string,
 	): Promise<SessionManager> {
 		const directory = destination.directory;
 		const managerCwd = cwdOverride ?? getProjectDir();
@@ -26652,6 +26719,7 @@ export class SessionManager {
 			destination,
 			false,
 			filesystemScope,
+			expectedConfinedRoot,
 		);
 		manager.#sessionMemoryMode = sessionMemoryMode;
 		const created = createdHere ? await fs.promises.lstat(directory, { bigint: true }) : undefined;
@@ -27954,6 +28022,7 @@ export class SessionManager {
 		migrationPolicy: SessionDirectoryMigrationPolicy = "copy-retain",
 		sessionMemoryMode: SessionMemoryMode = "shadow",
 		ownership?: SessionOwnershipDecision,
+		expectedConfinedRoot?: string,
 	): Promise<StrictSessionOpenResult> {
 		const owner = resolveSessionOwnership(ownership);
 		// `off` and exempt run the open exactly as before ownership, with no added await.
@@ -27966,6 +28035,7 @@ export class SessionManager {
 				sessionMemoryMode,
 				owner,
 				{ claim: undefined, outcome: { status: "none" } },
+				expectedConfinedRoot,
 			);
 		return SessionManager.#openExistingStrictUnderClaim(
 			identity,
@@ -27974,6 +28044,7 @@ export class SessionManager {
 			migrationPolicy,
 			sessionMemoryMode,
 			owner,
+			expectedConfinedRoot,
 		);
 	}
 
@@ -27984,6 +28055,7 @@ export class SessionManager {
 		migrationPolicy: SessionDirectoryMigrationPolicy,
 		sessionMemoryMode: SessionMemoryMode,
 		owner: ResolvedSessionOwnership,
+		expectedConfinedRoot?: string,
 	): Promise<StrictSessionOpenResult> {
 		// Claimed before the migration and the sanitize persist; handed to the manager once it exists,
 		// and released on every path that ends before that. Enforce refuses here, before anything exists.
@@ -28003,6 +28075,7 @@ export class SessionManager {
 				sessionMemoryMode,
 				owner,
 				pending,
+				expectedConfinedRoot,
 			);
 		} finally {
 			pending.claim?.release();
@@ -28017,6 +28090,7 @@ export class SessionManager {
 		sessionMemoryMode: SessionMemoryMode,
 		owner: ResolvedSessionOwnership,
 		pending: { claim: SessionOwnerClaim | undefined; readonly outcome: SessionClaimOutcome },
+		expectedConfinedRoot?: string,
 	): Promise<StrictSessionOpenResult> {
 		const destination =
 			destinationInput === undefined
@@ -28055,8 +28129,25 @@ export class SessionManager {
 
 		const entries = inspected.entries;
 		const header = entries[0] as SessionHeader;
+		if (expectedConfinedRoot !== undefined) {
+			const refusal = confinedTranscriptRootRefusal(
+				{ confined: isConfinedScope(header), cwd: header.cwd },
+				expectedConfinedRoot,
+			);
+			if (refusal) throw new Error(refusal);
+		}
 		const dir = destination.directory;
-		const manager = new SessionManager(header.cwd || getProjectDir(), dir, true, owner, storage, destination);
+		const manager = new SessionManager(
+			header.cwd || getProjectDir(),
+			dir,
+			true,
+			owner,
+			storage,
+			destination,
+			false,
+			undefined,
+			expectedConfinedRoot,
+		);
 		manager.#ownershipClaims.noteOutcome(identity.sessionId, pending.outcome);
 		if (pending.claim) manager.#ownershipClaims.add(pending.claim);
 		pending.claim = undefined;
@@ -28233,6 +28324,8 @@ export class SessionManager {
 						candidateSessionMemoryMode,
 						owner,
 						confined ? "resume" : "none",
+						undefined,
+						confined ? cwd : undefined,
 					);
 				} catch (error) {
 					if (confined && error instanceof Error && error.message === CONFINED_MISSING_TRANSCRIPT_ERROR)
@@ -28267,6 +28360,7 @@ export class SessionManager {
 				candidateMigrationPolicy,
 				candidateSessionMemoryMode,
 				owner,
+				confined ? cwd : undefined,
 			);
 			if (opened.kind === "error") {
 				const typed = SessionManager.#typedStrictOpenError(opened);

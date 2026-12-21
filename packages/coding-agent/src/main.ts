@@ -986,6 +986,9 @@ type OpenExistingSessionStrict = (
 	destination: SessionDestination,
 	storage?: undefined,
 	migrationPolicy?: SessionDirectoryMigrationPolicy,
+	sessionMemoryMode?: undefined,
+	ownership?: unknown,
+	expectedConfinedRoot?: string,
 ) => Promise<StrictSessionOpenResult>;
 
 export const BARE_RESUME_CONFLICT_ERROR =
@@ -1894,6 +1897,8 @@ export async function createSessionManager(
 					sessionMemoryMode,
 					ownership,
 					parsed.confine === true ? "resume" : "none",
+					undefined,
+					parsed.confine === true ? cwd : undefined,
 				);
 				if (opened.isFilesystemConfined() !== (parsed.confine === true)) {
 					await opened.close();
@@ -1950,6 +1955,8 @@ export async function createSessionManager(
 				sessionMemoryMode,
 				ownership,
 				parsed.confine === true ? "resume" : "none",
+				undefined,
+				parsed.confine === true ? cwd : undefined,
 			);
 			if (opened.isFilesystemConfined() !== (parsed.confine === true)) {
 				await opened.close();
@@ -2852,6 +2859,7 @@ export async function runRootCommand(
 								resumeMigrationPolicy,
 								undefined,
 								ownership,
+								confinedLaunch ? resumeCwd : undefined,
 							);
 			} catch (error) {
 				const fork = sessionHeldForkSourceFor(parsedArgs, resumeCwd);
