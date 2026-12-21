@@ -2201,6 +2201,40 @@ describe("SDK secure-local provider setup controls", () => {
 		});
 	});
 
+	it("reports environment when a concurrent legacy key is pinned to the previous endpoint", async () => {
+		process.env.LITELLM_API_KEY = "env-key";
+		const oldUrl = "https://old-litellm.example.test/v1";
+		const newUrl = "https://new-litellm.example.test/v1";
+		// A hand-configured entry without credential: store keeps its stored row across an env replacement.
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({ providers: { litellm: { baseUrl: oldUrl, api: "openai-completions" } } }),
+		);
+		const peer = await AuthStorage.create(path.join(dir, "auth.db"));
+		restore.push(() => peer.close());
+		const originalReload = auth.reload.bind(auth);
+		let reads = 0;
+		const reload = spyOn(auth, "reload").mockImplementation(async () => {
+			if (++reads === 1) await peer.set("litellm", { type: "api_key", key: "sk-peer-legacy" });
+			await originalReload();
+		});
+		restore.push(() => reload.mockRestore());
+		expect(
+			await controls.execute("provider.preset.add", {
+				presetId: "litellm",
+				baseUrl: newUrl,
+				replace: true,
+				keepStoredKey: true,
+			}),
+		).toMatchObject({ saved: true, credential: "environment" });
+		expect(auth.get("litellm")).toEqual({
+			type: "api_key",
+			key: "sk-peer-legacy",
+			origin: new URL(oldUrl).origin,
+		});
+		expect((await models()).litellm).toMatchObject({ baseUrl: newUrl, apiKeyEnv: "LITELLM_API_KEY" });
+	});
+
 	it("refuses query strings in endpoint input and leaves a query-bearing entry alone", async () => {
 		await expect(
 			controls.execute("provider.endpoint.set", {

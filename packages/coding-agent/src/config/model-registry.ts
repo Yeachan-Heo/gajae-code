@@ -45,6 +45,13 @@ import {
 	unregisterCustomApis,
 } from "@gajae-code/ai/core";
 import { fetchModelsDevPayload, isRapidMlxCatalogRecord } from "@gajae-code/ai/provider-models/openai-compat";
+import {
+	isKiroOriginBaseUrl,
+	kiroApiBaseUrl,
+	kiroApiRegion,
+	kiroOAuthBaseUrl,
+	kiroOAuthRegion,
+} from "@gajae-code/ai/providers/kiro-api-key";
 import { resolveOpenAIProviderBaseUrl } from "@gajae-code/ai/providers/openai-base-url";
 import { CODEX_BASE_URL } from "@gajae-code/ai/providers/openai-codex/constants";
 import { isDirectXaiReasoningEffortModel } from "@gajae-code/ai/providers/openai-completions-compat";
@@ -5866,7 +5873,7 @@ export class ModelRegistry {
 			} catch {
 				authGenerationThrew = true;
 			}
-			const providerBaseUrl = this.#getProviderBaseUrlForDiscovery(provider);
+			const providerBaseUrl = this.#getProviderBaseUrlForDiscovery(provider, credentialSessionId);
 			const state: BuiltInProviderEvidenceState = {
 				evidence: this.#descriptorDiscoveryEvidence.get(provider),
 				expectedAuthGeneration,
@@ -6677,7 +6684,9 @@ export class ModelRegistry {
 		// Pin the credential row identity used for key resolution so expiry check and refresh
 		// use the same row, and detect selector changes during async refresh.
 		const peekKey = async (descriptor: { providerId: string; discoveryBaseUrl?: string }) => {
-			const baseUrl = descriptor.discoveryBaseUrl ?? this.#getProviderBaseUrlForDiscovery(descriptor.providerId);
+			const baseUrl =
+				descriptor.discoveryBaseUrl ??
+				this.#getProviderBaseUrlForDiscovery(descriptor.providerId, credentialSessionId);
 			// Pin existing soft session affinity as well as hard selectors. Initial resolution
 			// may establish affinity; explicit switches are fenced by switchGeneration below.
 			const hasSessionRow =
@@ -6780,7 +6789,7 @@ export class ModelRegistry {
 			const descriptor = standardProviderDescriptors[i];
 			const { apiKey, authGeneration, credentialRowId, isCurrentSelection } = standardProviderCredentials[i];
 			const requestApiKey = isVllmNoAuthToken(descriptor.providerId, apiKey) ? undefined : apiKey;
-			const baseUrl = this.#getProviderBaseUrlForDiscovery(descriptor.providerId);
+			const baseUrl = this.#getProviderBaseUrlForDiscovery(descriptor.providerId, credentialSessionId);
 			if (standardProviderCredentials[i].baseUrl !== baseUrl) continue;
 			const allowsKeylessDiscovery =
 				descriptor.allowUnauthenticated &&
@@ -6894,7 +6903,9 @@ export class ModelRegistry {
 			this.#getProviderEvidenceGeneration(options.providerId, apiKey) === authGeneration &&
 			(isCurrentContext?.() ?? true) &&
 			(endpoint ===
-				this.#normalizeDiscoveryEvidenceEndpoint(this.#getProviderBaseUrlForDiscovery(options.providerId) ?? "") ||
+				this.#normalizeDiscoveryEvidenceEndpoint(
+					this.#getProviderBaseUrlForDiscovery(options.providerId, credentialSessionId) ?? "",
+				) ||
 				(canUseCredentialDerivedXiaomiEndpoint && credentialDerivedEndpoint !== undefined));
 		const isCurrentProviderRefresh = () =>
 			providerRefresh === undefined ||
@@ -7018,7 +7029,7 @@ export class ModelRegistry {
 					? "online"
 					: strategy;
 			const result = await manager.refresh(refreshStrategy);
-			const liveBaseUrl = this.#getProviderBaseUrlForDiscovery(options.providerId);
+			const liveBaseUrl = this.#getProviderBaseUrlForDiscovery(options.providerId, credentialSessionId);
 			const models = result.models.map(model => {
 				const baseUrl = this.#restoreLiveDiscoveryBaseUrl(model.baseUrl, liveBaseUrl);
 				return {
@@ -7923,11 +7934,44 @@ export class ModelRegistry {
 		};
 	}
 
-	#getProviderBaseUrlForDiscovery(provider: string): string | undefined {
-		return (
+	#kiroEffectiveCredentialBaseUrl(sessionId?: string): string | undefined {
+		const credentialType = this.authStorage.getEffectiveCredentialType("kiro", sessionId, {
+			owner: this.#authStorageConfigOwner,
+		});
+		if (credentialType === "oauth") return kiroOAuthBaseUrl(kiroOAuthRegion());
+		if (credentialType === "api_key") return kiroApiBaseUrl(kiroApiRegion());
+		return undefined;
+	}
+
+	/**
+	 * Kiro OAuth transport always speaks to the effective OAuth region's CodeWhisperer host, while
+	 * API-key region overrides remain independent. Align official model destinations with OAuth mode
+	 * so an imported social credential is not rejected by a bundled or API-region static model.
+	 */
+	#credentialBaseUrlForProvider(
+		provider: string,
+		baseUrl: string | undefined,
+		sessionId?: string,
+	): string | undefined {
+		if (resolveOAuthStorageProvider(provider) !== "kiro" || !isKiroOriginBaseUrl(baseUrl)) return baseUrl;
+		return this.authStorage.getEffectiveCredentialType(provider, sessionId, {
+			owner: this.#authStorageConfigOwner,
+		}) === "oauth"
+			? kiroOAuthBaseUrl(kiroOAuthRegion())
+			: baseUrl;
+	}
+
+	#getProviderBaseUrlForDiscovery(provider: string, sessionId?: string): string | undefined {
+		const explicitBaseUrl =
 			this.#runtimeProviderOverrides.get(provider)?.baseUrl ??
 			this.#providerOverrides.get(provider)?.baseUrl ??
-			resolveProviderBaseUrlFromEnv(provider) ??
+			resolveProviderBaseUrlFromEnv(provider);
+		if (explicitBaseUrl !== undefined) return explicitBaseUrl;
+		if (provider === "kiro") {
+			const kiroBaseUrl = this.#kiroEffectiveCredentialBaseUrl(sessionId);
+			if (kiroBaseUrl !== undefined) return kiroBaseUrl;
+		}
+		return (
 			(provider === "commandcode-goat"
 				? providerPresets.find(preset => preset.id === provider)?.baseUrl
 				: undefined) ??
@@ -9231,7 +9275,7 @@ export class ModelRegistry {
 		for (const destination of destinations) {
 			const id = this.authStorage.getProspectiveCredentialRowId(provider, sessionId, {
 				owner: this.getAuthStorageOwner(),
-				baseUrl: destination,
+				baseUrl: this.#credentialBaseUrlForProvider(provider, destination, sessionId),
 			});
 			if (id !== undefined) rows.add(id);
 		}
@@ -9262,6 +9306,8 @@ export class ModelRegistry {
 					model.api === "openai-codex-responses" && model.baseUrl === ""
 						? CODEX_BASE_URL
 						: modelCredentialBaseUrl(model);
+				if (storageProvider === "kiro" && isKiroOriginBaseUrl(baseUrl) && isKiroOriginBaseUrl(destination))
+					continue;
 				const url = new URL(destination);
 				if (url.protocol !== protocol || url.origin !== origin) return undefined;
 			}
@@ -9347,7 +9393,7 @@ export class ModelRegistry {
 		this.#refreshRotatingConfigApiKey(model.provider);
 		const apiKey = await this.#getApiKeyOrNoAuth(model.provider, () =>
 			this.authStorage.getApiKey(model.provider, sessionId, {
-				baseUrl: modelCredentialBaseUrl(model),
+				baseUrl: this.#credentialBaseUrlForProvider(model.provider, modelCredentialBaseUrl(model), sessionId),
 				modelId: model.id,
 				credentialSelector: options.credentialSelector,
 				preferredCredentialSelector: options.preferredCredentialSelector,
@@ -9373,7 +9419,7 @@ export class ModelRegistry {
 		let credentialRowId: number | undefined;
 		const apiKey = await this.#getApiKeyOrNoAuth(model.provider, async () => {
 			const resolved = await this.authStorage.getApiKeyWithCredentialRowId(model.provider, sessionId, {
-				baseUrl: modelCredentialBaseUrl(model),
+				baseUrl: this.#credentialBaseUrlForProvider(model.provider, modelCredentialBaseUrl(model), sessionId),
 				modelId: model.id,
 				credentialSelector: options.credentialSelector,
 				preferredCredentialSelector: options.preferredCredentialSelector,
@@ -9447,7 +9493,11 @@ export class ModelRegistry {
 		this.#refreshRotatingConfigApiKey(provider);
 		const apiKey = await this.#getApiKeyOrNoAuth(provider, () =>
 			this.authStorage.getApiKey(provider, sessionId, {
-				baseUrl: baseUrl ?? this.getCredentialBaseUrl(provider),
+				baseUrl: this.#credentialBaseUrlForProvider(
+					provider,
+					baseUrl ?? this.getCredentialBaseUrl(provider),
+					sessionId,
+				),
 				credentialSelector: options.credentialSelector,
 				preferredCredentialSelector: options.preferredCredentialSelector,
 				owner: this.#authStorageConfigOwner,
@@ -9473,7 +9523,11 @@ export class ModelRegistry {
 		let credentialRowId: number | undefined;
 		const apiKey = await this.#getApiKeyOrNoAuth(provider, async () => {
 			const resolved = await this.authStorage.getApiKeyWithCredentialRowId(provider, sessionId, {
-				baseUrl: baseUrl ?? this.getCredentialBaseUrl(provider),
+				baseUrl: this.#credentialBaseUrlForProvider(
+					provider,
+					baseUrl ?? this.getCredentialBaseUrl(provider),
+					sessionId,
+				),
 				credentialSelector: options.credentialSelector,
 				preferredCredentialSelector: options.preferredCredentialSelector,
 				owner: this.#authStorageConfigOwner,

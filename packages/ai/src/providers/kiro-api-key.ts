@@ -120,6 +120,13 @@ function isRegionDerivedKiroApiBaseUrl(baseUrl: string): boolean {
 	}
 }
 
+export function isKiroOriginBaseUrl(baseUrl: string | undefined): boolean {
+	return (
+		typeof baseUrl === "string" &&
+		(isRegionDerivedKiroApiBaseUrl(baseUrl) || isRegionDerivedKiroOAuthBaseUrl(baseUrl))
+	);
+}
+
 function isRegionDerivedKiroOAuthBaseUrl(baseUrl: string): boolean {
 	try {
 		const url = new URL(baseUrl);
@@ -335,9 +342,9 @@ const STATIC_KIRO_API_CATALOG: Array<{
 	},
 ];
 
-export function kiroApiStaticModels(): Model<"kiro-codewhisperer-stream">[] {
-	const baseUrl = kiroApiBaseUrl(kiroApiRegion());
+function kiroStaticModels(baseUrl: string): Model<"kiro-codewhisperer-stream">[] {
 	const models: Model<"kiro-codewhisperer-stream">[] = [];
+	const trustedEndpoint = isKiroOriginBaseUrl(baseUrl);
 	for (const item of STATIC_KIRO_API_CATALOG) {
 		const model = toModel(
 			{
@@ -349,20 +356,28 @@ export function kiroApiStaticModels(): Model<"kiro-codewhisperer-stream">[] {
 			baseUrl,
 		);
 		// Register as trusted identity if baseUrl is an official region-derived endpoint
-		if (isRegionDerivedKiroApiBaseUrl(baseUrl)) {
+		if (trustedEndpoint) {
 			registerProviderSafetyStopModel(model);
 		}
 		models.push(model);
 		const dashed = toGjcModelId(item.modelId);
 		if (dashed !== item.modelId) {
 			const dashedModel = { ...model, id: dashed };
-			if (isRegionDerivedKiroApiBaseUrl(baseUrl)) {
+			if (trustedEndpoint) {
 				registerProviderSafetyStopModel(dashedModel);
 			}
 			models.push(dashedModel);
 		}
 	}
 	return models;
+}
+
+export function kiroApiStaticModels(): Model<"kiro-codewhisperer-stream">[] {
+	return kiroStaticModels(kiroApiBaseUrl(kiroApiRegion()));
+}
+
+export function kiroOAuthStaticModels(): Model<"kiro-codewhisperer-stream">[] {
+	return kiroStaticModels(kiroOAuthBaseUrl(kiroOAuthRegion()));
 }
 
 /** Discover models available to a Kiro API key. */

@@ -807,11 +807,15 @@ export class ProviderSetupControls {
 		if (result.storedCredentialShadowUnverified) return "unverified";
 		if (!result.storedCredentialShadow) return "environment";
 		const auth = this.#session.modelRegistry.authStorage;
-		const rows = this.#storedKeyRows(provider);
-		if (rows.some(id => auth.getStoredApiKeyUsability(provider, id) === true)) return "stored";
+		const activeIds = new Set(this.#storedKeyRows(provider));
+		const rows = auth
+			.exportSnapshot()
+			.credentials.filter(row => activeIds.has(row.id) && row.credential.type === "api_key");
+		const atEndpoint = rows.filter(row => auth.credentialMatchesProviderOrigin(provider, row.credential, baseUrl));
+		if (atEndpoint.some(row => auth.getStoredApiKeyUsability(provider, row.id) === true)) return "stored";
 		if (
 			rows.length < result.storedCredentialShadow.storedApiKeys ||
-			rows.some(id => auth.getStoredApiKeyUsability(provider, id) === undefined)
+			atEndpoint.some(row => auth.getStoredApiKeyUsability(provider, row.id) === undefined)
 		)
 			return "unverified";
 		return "environment";

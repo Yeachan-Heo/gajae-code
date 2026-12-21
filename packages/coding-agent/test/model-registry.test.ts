@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
@@ -37,6 +38,8 @@ import {
 } from "@gajae-code/coding-agent/config/provider-selection-policy";
 import { resetSettingsForTest, Settings, settings } from "@gajae-code/coding-agent/config/settings";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
+import { runExternalCredentialAutoImport } from "@gajae-code/coding-agent/setup/credential-auto-import";
+import { discoverExternalCredentials } from "@gajae-code/coding-agent/setup/credential-import";
 import { addApiCompatibleProvider } from "@gajae-code/coding-agent/setup/provider-onboarding";
 import { $credentialEnv, hookFetch, Snowflake } from "@gajae-code/utils";
 import { routeDiscoveryThroughGlobalFetch } from "./helpers/discovery-through-fetch";
@@ -4447,6 +4450,93 @@ describe("ModelRegistry", () => {
 				m => m.id === "anthropic/claude-sonnet-4",
 			)?.name;
 			expect(restoredName).not.toBe("Custom Name");
+		});
+	});
+
+	describe("Kiro OAuth region alignment", () => {
+		test("discovers and retrieves an imported social token when API and OAuth regions differ", async () => {
+			const restoreApiRegion = setEnvForTest("KIRO_API_REGION", "eu-west-3");
+			const restoreRegion = setEnvForTest("KIRO_REGION", "ap-northeast-1");
+			const restoreBaseUrl = unsetEnvForTest("KIRO_BASE_URL");
+			try {
+				const importHome = path.join(tempDir, "kiro-import-home");
+				const databasePath = path.join(importHome, "kiro-cli", "data.sqlite3");
+				fs.mkdirSync(path.dirname(databasePath), { recursive: true });
+				const database = new Database(databasePath);
+				try {
+					database.exec("CREATE TABLE auth_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+					database.prepare("INSERT INTO auth_kv (key, value) VALUES (?, ?)").run(
+						"kirocli:social:token",
+						JSON.stringify({
+							access_token: "social-access",
+							refresh_token: "social-refresh",
+							expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+							profile_arn: "arn:aws:codewhisperer:ap-northeast-1:123456789012:profile/social",
+							provider: "github",
+						}),
+					);
+				} finally {
+					database.close();
+				}
+				const discovery = await discoverExternalCredentials({
+					homeDir: importHome,
+					env: {},
+					platform: "linux",
+					kiroCliDatabasePath: databasePath,
+				});
+				expect(discovery.importable[0]?.credential.origin).toBe(
+					"https://codewhisperer.ap-northeast-1.amazonaws.com",
+				);
+				const imported = await runExternalCredentialAutoImport({
+					authStorage,
+					discover: async () => discovery,
+					trigger: "startup",
+				});
+				expect(imported.imported).toHaveLength(1);
+
+				let discoveryRequest: { url: string; authorization: string | null } | undefined;
+				using _hook = hookFetch((input, init) => {
+					const url = input instanceof Request ? input.url : String(input);
+					if (url === "https://codewhisperer.ap-northeast-1.amazonaws.com/") {
+						discoveryRequest = {
+							url,
+							authorization: new Headers(init?.headers).get("Authorization"),
+						};
+						return new Response(
+							JSON.stringify({ models: [{ modelId: "discovery-only", modelName: "Discovery Only" }] }),
+							{ status: 200, headers: { "Content-Type": "application/json" } },
+						);
+					}
+					throw new Error(`Unexpected URL: ${url}`);
+				});
+				const registry = new ModelRegistry(authStorage, modelsJsonPath);
+				try {
+					// The bundled static fallback model has an OAuth-region-independent URL; its credential
+					// lookup must still align with the effective OAuth region.
+					const bundled = registry.find("kiro", "auto");
+					expect(bundled?.baseUrl).toBe("https://q.us-east-1.amazonaws.com/");
+					const bundledKey = await registry.getApiKey(bundled!);
+					expect(JSON.parse(bundledKey!)).toMatchObject({ token: "social-access" });
+
+					await registry.refreshProvider("kiro", "online");
+					expect(discoveryRequest).toEqual({
+						url: "https://codewhisperer.ap-northeast-1.amazonaws.com/",
+						authorization: "Bearer social-access",
+					});
+					const staticFallback = registry.find("kiro", "auto");
+					expect(staticFallback?.baseUrl).toBe("https://codewhisperer.ap-northeast-1.amazonaws.com/");
+					const dynamic = registry.find("kiro", "discovery-only");
+					expect(dynamic?.baseUrl).toBe("https://codewhisperer.ap-northeast-1.amazonaws.com/");
+					const key = await registry.getApiKey(dynamic!);
+					expect(JSON.parse(key!)).toMatchObject({ token: "social-access" });
+				} finally {
+					await registry.dispose();
+				}
+			} finally {
+				restoreBaseUrl();
+				restoreRegion();
+				restoreApiRegion();
+			}
 		});
 	});
 
