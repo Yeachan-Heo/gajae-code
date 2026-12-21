@@ -15,6 +15,7 @@ import {
 	parseTaskArtifactOwnerRetirementContinuation,
 	parseTaskArtifactOwnerRetirementOutcome,
 	retainedTreeDoesNotExpandAuthority,
+	sameOwnerParentIdentity,
 	sameTreeContents,
 	type TaskArtifactOwnerStorageContext,
 } from "../src/session/task-artifact-owner-codec";
@@ -480,5 +481,23 @@ describe("task artifact owner codec", () => {
 				extra: true,
 			}),
 		).toThrow();
+	});
+
+	it("decodes a base-format Windows owner parent device without weakening identity checks", () => {
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		try {
+			const legacy = parseTaskArtifactOwnerDeletionEvidence({
+				...evidence,
+				parentIdentity: { dev: "18446744073709551615", ino: "21" },
+			});
+			expect(legacy.parentIdentity).toEqual({ dev: "4294967295", ino: "21" });
+			expect(sameOwnerParentIdentity(legacy.parentIdentity, { dev: "4294967295", ino: "21" })).toBe(true);
+			expect(sameOwnerParentIdentity(legacy.parentIdentity, { dev: "4294967294", ino: "21" })).toBe(false);
+			expect(sameOwnerParentIdentity(legacy.parentIdentity, { dev: "4294967295", ino: "22" })).toBe(false);
+			expect(sameOwnerParentIdentity({ dev: "0", ino: "0" }, { dev: "0", ino: "0" })).toBe(true);
+		} finally {
+			if (platform) Object.defineProperty(process, "platform", platform);
+		}
 	});
 });

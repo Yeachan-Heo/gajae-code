@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 import * as path from "node:path";
 import type { NativeExactUnlinkResult } from "@gajae-code/natives";
 import { isRecord } from "@gajae-code/utils";
+import { canonicalPersistedDeviceId } from "../sdk/session-readonly/inspection";
 import type { ManagedDirectoryRoot, ManagedSessionSecurityPolicy } from "./internal/managed-session-storage";
 import type { NativeDirectoryTreeSnapshot } from "./session-storage";
 
@@ -336,14 +337,18 @@ function parseParentIdentity(value: unknown): TaskArtifactOwnerParentIdentity {
 		!isCanonicalNativeId(value.ino)
 	)
 		throw new Error("task_artifact_owner_evidence_invalid");
-	return Object.freeze({ dev: value.dev, ino: value.ino });
+	// Base-version owner evidence stored a sign-extended Windows serial as a canonical u64.
+	return Object.freeze({ dev: canonicalPersistedDeviceId(BigInt(value.dev)).toString(), ino: value.ino });
 }
 
 export function sameOwnerParentIdentity(
 	left: TaskArtifactOwnerParentIdentity,
 	right: TaskArtifactOwnerParentIdentity,
 ): boolean {
-	return left.dev === right.dev && left.ino === right.ino;
+	return (
+		canonicalPersistedDeviceId(BigInt(left.dev)) === canonicalPersistedDeviceId(BigInt(right.dev)) &&
+		left.ino === right.ino
+	);
 }
 
 export function immutableDeletionEvidence(

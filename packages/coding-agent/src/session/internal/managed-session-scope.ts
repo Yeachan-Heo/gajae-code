@@ -22,6 +22,7 @@ import {
 	isBinding,
 	isRetiredIn,
 	type ListedManagedCandidate,
+	legacyStableOperationName,
 	listManagedCandidates,
 	MANAGED_INTERNAL_DIRECTORY,
 	MANAGED_RECEIPTS_DIRECTORY,
@@ -5752,7 +5753,12 @@ export function matchesMigrationArtifactRoot(
 ): boolean {
 	try {
 		const stat = fs.lstatSync(pathname, { bigint: true });
-		if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== identity.dev || stat.ino !== identity.ino)
+		if (
+			!stat.isDirectory() ||
+			stat.isSymbolicLink() ||
+			canonicalPersistedDeviceId(stat.dev, platform) !== canonicalPersistedDeviceId(identity.dev, platform) ||
+			stat.ino !== identity.ino
+		)
 			return false;
 		const observed = nativeScope().snapshotDirectoryTree(pathname);
 		const expectedRoot = expectedTree.entries.find(entry => entry.relativePath === "" && entry.kind === "directory");
@@ -5765,7 +5771,8 @@ export function matchesMigrationArtifactRoot(
 			!expectedRoot ||
 			!observedRoot ||
 			(platform === "win32" &&
-				(observedRoot.dev !== identity.dev.toString() ||
+				(canonicalPersistedDeviceId(BigInt(observedRoot.dev), platform) !==
+					canonicalPersistedDeviceId(identity.dev, platform) ||
 					observedRoot.ino !== identity.ino.toString() ||
 					BigInt(observedRoot.size) !== identity.size ||
 					BigInt(observedRoot.mtimeNs) !== identity.mtimeNs)) ||
@@ -5851,14 +5858,23 @@ export function detachArtifactRootForMigration(
 	return { detached, detachOutcome: "cleanup_pending", cleanup };
 }
 
+function migrationReceiptPath(scope: ManagedScope, source: ManagedCandidate): string {
+	const candidates = [receiptPathFor(scope, source, "detached"), receiptPathFor(scope, source, "prepared")];
+	const legacyOperation = legacyStableOperationName(source);
+	if (legacyOperation !== undefined)
+		candidates.push(
+			receiptPathFor(scope, source, "detached", legacyOperation),
+			receiptPathFor(scope, source, "prepared", legacyOperation),
+		);
+	return candidates.find(candidate => fs.existsSync(candidate)) ?? candidates[1]!;
+}
+
 export function restorePreparedArtifactRoot(
 	scope: ManagedScope,
 	source: ManagedCandidate,
 	lock?: ManagedStorageLock,
 ): void {
-	const preparedReceipt = receiptPathFor(scope, source, "prepared");
-	const detachedReceipt = receiptPathFor(scope, source, "detached");
-	const receipt = fs.existsSync(detachedReceipt) ? detachedReceipt : preparedReceipt;
+	const receipt = migrationReceiptPath(scope, source);
 	let record: {
 		sourceArtifactQuarantine?: {
 			path?: unknown;
@@ -5921,7 +5937,7 @@ export function restorePreparedArtifactRoot(
 		)
 			throw new Error("durability_failed");
 	};
-	if (receipt === detachedReceipt) {
+	if (receipt.endsWith(".detached.json")) {
 		if (quarantine.role !== "detached_artifact_root") throw new Error("durability_failed");
 		if (record.detachOutcome === "clean") {
 			if (record.sourceArtifactCleanup !== undefined) throw new Error("durability_failed");

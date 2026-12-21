@@ -8,8 +8,17 @@ import * as native from "@gajae-code/natives";
 import {
 	bindManagedCandidateDigest,
 	cleanupAuthorityMatches,
+	isRetiredIn,
+	legacyStableOperationName,
 	listManagedCandidates,
+	MANAGED_TOMBSTONES_DIRECTORY,
+	managedInternalDirectory,
+	mayBeRetiredIn,
+	receiptPathFor,
 	resolveManagedScope,
+	retiredTargetKeys,
+	scopeDigest,
+	stableOperationName,
 } from "../../src/sdk/session-readonly/scope";
 import {
 	canonicalBindingOpenFlags,
@@ -546,5 +555,88 @@ describe("managed session Windows durability", () => {
 		const legacy = listed && bindManagedCandidateDigest(listed);
 		if (!legacy) throw new Error("Missing restarted legacy candidate");
 		expect(() => restorePreparedArtifactRoot(resolved.scope, legacy)).toThrow("durability_failed");
+	});
+
+	it("matches a base-format tombstone against a normalized Windows candidate identity", async () => {
+		const { cwd, scope } = await fixture();
+		const winScope = { ...scope, platform: "win32" as const };
+		const tombstoneDirectory = path.join(managedInternalDirectory(winScope), MANAGED_TOMBSTONES_DIRECTORY);
+		await fs.mkdir(tombstoneDirectory, { recursive: true });
+		const transcriptPath = path.join(cwd, "pending-windows-serial.jsonl");
+		const identity = {
+			canonicalPath: transcriptPath,
+			sessionId: "pending-windows-serial",
+			dev: 4_294_967_295n,
+			ino: 7n,
+			nlink: 1n,
+			size: 10,
+			mtimeMs: 1,
+			mtimeNs: 5n,
+			ctimeNs: 6n,
+			sha256: "a".repeat(64),
+		};
+		const candidate = {
+			sessionId: "pending-windows-serial",
+			path: transcriptPath,
+			cwd,
+			provenance: "legacy" as const,
+			identity,
+			migrationState: "legacy_unmigrated" as const,
+		};
+		await fs.writeFile(
+			path.join(tombstoneDirectory, "base-tombstone.json"),
+			JSON.stringify({
+				schemaVersion: 2,
+				state: "retired",
+				scope: scopeDigest("win32", winScope.canonicalCwd),
+				targets: [
+					{
+						path: candidate.path,
+						sessionId: candidate.sessionId,
+						cwd,
+						identity: {
+							canonicalPath: identity.canonicalPath,
+							sessionId: identity.sessionId,
+							dev: "18446744073709551615",
+							ino: identity.ino.toString(),
+							size: identity.size,
+							mtimeNs: identity.mtimeNs.toString(),
+							sha256: identity.sha256,
+						},
+					},
+				],
+			}),
+		);
+		const retired = retiredTargetKeys(winScope);
+		expect(mayBeRetiredIn(retired, candidate)).toBe(true);
+		expect(isRetiredIn(retired, candidate)).toBe(true);
+	});
+
+	it("derives the base-version receipt key for a high-bit Windows device", async () => {
+		const { cwd, scope } = await fixture();
+		const candidate = {
+			sessionId: "base-receipt-key",
+			path: path.join(cwd, "base-receipt-key.jsonl"),
+			cwd,
+			provenance: "legacy" as const,
+			identity: {
+				canonicalPath: path.join(cwd, "base-receipt-key.jsonl"),
+				sessionId: "base-receipt-key",
+				dev: 4_294_967_295n,
+				ino: 11n,
+				nlink: 1n,
+				size: 22,
+				mtimeMs: 1,
+				mtimeNs: 33n,
+				ctimeNs: 44n,
+				sha256: "b".repeat(64),
+			},
+			migrationState: "legacy_unmigrated" as const,
+		};
+		const legacy = legacyStableOperationName(candidate);
+		expect(legacy).toBeDefined();
+		expect(legacy).not.toBe(stableOperationName(candidate));
+		expect(receiptPathFor(scope, candidate, "detached", legacy)).toEndWith(`${legacy}.detached.json`);
+		expect(legacyStableOperationName({ ...candidate, identity: { ...candidate.identity, dev: 3n } })).toBeUndefined();
 	});
 });

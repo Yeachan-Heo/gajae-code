@@ -9,6 +9,7 @@ import { isSessionTranscriptFileName } from "./format";
 import type { ManagedFileSnapshot } from "./inspection";
 import {
 	canonicalDeviceId,
+	canonicalPersistedDeviceId,
 	captureManagedFileNoFollow,
 	captureManagedFileNoFollowBounded,
 	captureManagedFilePrefixNoFollow,
@@ -933,10 +934,14 @@ export function managedInternalDirectory(scope: ManagedScope): string {
 }
 
 export function stableOperationName(candidate: ManagedCandidate): string {
+	return operationNameFor(candidate, candidate.identity.dev);
+}
+
+function operationNameFor(candidate: ManagedCandidate, dev: bigint): string {
 	return createHash("sha256")
 		.update(candidate.identity.canonicalPath)
 		.update("\0")
-		.update(candidate.identity.dev.toString())
+		.update(dev.toString())
 		.update("\0")
 		.update(candidate.identity.ino.toString())
 		.update("\0")
@@ -948,17 +953,24 @@ export function stableOperationName(candidate: ManagedCandidate): string {
 		.digest("hex");
 }
 
+/**
+ * Operation name a base-version record wrote for the same Windows file identity.
+ * Base persisted a sign-extended i32 volume serial as a canonical u64, while a
+ * head identity carries the equivalent u32 value; both name one volume.
+ */
+export function legacyStableOperationName(candidate: ManagedCandidate): string | undefined {
+	if (candidate.identity.dev >= 1n << 32n || candidate.identity.dev < 1n << 31n) return undefined;
+	return operationNameFor(candidate, BigInt.asUintN(64, BigInt.asIntN(32, candidate.identity.dev)));
+}
+
 export function receiptPathFor(
 	scope: ManagedScope,
 	source: ManagedCandidate,
 	state: "prepared" | "detached" | "published" | "committed" = "committed",
+	operationName: string = stableOperationName(source),
 ): string {
 	const suffix = state === "committed" ? "" : `.${state}`;
-	return path.join(
-		managedInternalDirectory(scope),
-		MANAGED_RECEIPTS_DIRECTORY,
-		`${stableOperationName(source)}${suffix}.json`,
-	);
+	return path.join(managedInternalDirectory(scope), MANAGED_RECEIPTS_DIRECTORY, `${operationName}${suffix}.json`);
 }
 
 /** Destination path a readable receipt names, or `undefined` when the receipt cannot match any destination. */
@@ -1328,7 +1340,10 @@ function candidateRetiredStatIdentity(candidate: ListedManagedCandidate): Retire
 }
 
 /** Returns the target's identity only when every field has the type a candidate can carry. */
-function parseRetiredTargetIdentity(target: unknown): { stat: RetiredTargetStatIdentity; sha256: string } | undefined {
+function parseRetiredTargetIdentity(
+	target: unknown,
+	platform: NodeJS.Platform,
+): { stat: RetiredTargetStatIdentity; sha256: string } | undefined {
 	if (!target || typeof target !== "object") return undefined;
 	const value = target as { path?: unknown; sessionId?: unknown; cwd?: unknown; identity?: unknown };
 	if (!value.identity || typeof value.identity !== "object") return undefined;
@@ -1352,13 +1367,20 @@ function parseRetiredTargetIdentity(target: unknown): { stat: RetiredTargetStatI
 		typeof identity.sha256 !== "string"
 	)
 		return undefined;
+	let dev: string;
+	try {
+		// Base-version tombstones stored a sign-extended Windows serial as a canonical u64.
+		dev = canonicalPersistedDeviceId(BigInt(identity.dev), platform).toString();
+	} catch {
+		return undefined;
+	}
 	return {
 		stat: [
 			value.path,
 			value.sessionId,
 			value.cwd,
 			identity.canonicalPath,
-			identity.dev,
+			dev,
 			identity.ino,
 			identity.size,
 			identity.mtimeNs,
@@ -1392,6 +1414,7 @@ export function retiredTargetKeys(scope: ManagedScope): RetiredTargets {
 	const keys = new Map<string, Set<string>>();
 	const directory = path.join(managedInternalDirectory(scope), MANAGED_TOMBSTONES_DIRECTORY);
 	const digest = scopeDigest(scope.platform, scope.canonicalCwd);
+	const platform: NodeJS.Platform = scope.platform === "win32" ? "win32" : "linux";
 	try {
 		for (const name of fs.readdirSync(directory)) {
 			const pathname = path.join(directory, name);
@@ -1406,7 +1429,7 @@ export function retiredTargetKeys(scope: ManagedScope): RetiredTargets {
 			)
 				continue;
 			for (const target of record.targets) {
-				const identity = parseRetiredTargetIdentity(target);
+				const identity = parseRetiredTargetIdentity(target, platform);
 				if (!identity) continue;
 				const key = retiredIdentityKey(identity.stat);
 				const digests = keys.get(key) ?? new Set<string>();
