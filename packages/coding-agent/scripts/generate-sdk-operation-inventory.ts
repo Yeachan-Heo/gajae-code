@@ -15,8 +15,6 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"agent_session:beginSkillSelectionWait": "interactive skill draft ownership during selection, not an SDK operation",
 	"agent_session:prepareCloseIfIdle":
 		"internal Broker-authorized idle close admission fence; not an independent public SDK operation",
-	"agent_session:publishRestartCleanupWarning":
-		"internal restart-recovery warning publication bound to a verified cleanup; not a user-facing SDK control seam",
 	"agent_session:getSdkPermissionProvider":
 		"internal approval callback inheritance for task descendants; not an independent public SDK operation",
 	"agent_session:reloadSkills":
