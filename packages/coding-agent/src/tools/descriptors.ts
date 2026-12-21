@@ -302,18 +302,19 @@ export function resolveEffectiveDiscoveryMode(
 
 /**
  * Whether an MCP catalog can reach a session without an exact config path: conventional
- * autoload when the session may autoload, or a supplied/inherited manager. Canonical
- * sub-sessions never autoload, so they must pass `conventionalAutoloadAllowed: false` and
- * rely only on a manager they actually receive.
+ * autoload when the session may autoload, a supplied/inherited manager, or MCP bridge tools
+ * the caller passed inline. Canonical sub-sessions never autoload, so they must pass
+ * `conventionalAutoloadAllowed: false` and rely only on what they actually receive.
  */
 export function hasMcpCatalogSource(source: {
 	enableMcpAutoload?: boolean;
 	hasSuppliedMcpManager: boolean;
+	hasInlineMcpBridgeTools?: boolean;
 	conventionalAutoloadAllowed?: boolean;
 }): boolean {
 	const conventionalAutoloadAvailable =
 		(source.conventionalAutoloadAllowed ?? true) && source.enableMcpAutoload !== false;
-	return conventionalAutoloadAvailable || source.hasSuppliedMcpManager;
+	return conventionalAutoloadAvailable || source.hasSuppliedMcpManager || source.hasInlineMcpBridgeTools === true;
 }
 
 function resolveDiscoveryActive(session: ToolSession): boolean {

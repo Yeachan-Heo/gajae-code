@@ -636,7 +636,7 @@ export interface CreateAgentSessionOptions {
 	 * Whether conventional MCP autoload is enabled for a top-level standalone
 	 * session (default: true). When false, native user `~/.gjc/agent/mcp.json`
 	 * and project `.gjc/mcp.json` registrations are not discovered or connected
-	 * at startup. Plugin-bundle MCPs and `mcpConfigPath` exact-file sessions
+	 * at startup or after a `move_session` rescope. Plugin-bundle MCPs and `mcpConfigPath` exact-file sessions
 	 * are unaffected. CLI: `--no-mcp`. With no `mcpConfigPath` and no supplied or
 	 * inherited manager either, MCP-only tool discovery is turned off because no
 	 * catalog can reach the session. A task child receives its parent's value.
@@ -1769,6 +1769,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		enableMcpAutoload: options.enableMcpAutoload,
 		hasSuppliedMcpManager:
 			options.mcpManager !== undefined || (isCanonicalSubSession && options.inheritedMcpManager !== undefined),
+		// Inline bridge tools are deferred behind discovery like a manager's catalog; an
+		// ordinary custom tool that merely uses an `mcp__` name is not a catalog.
+		hasInlineMcpBridgeTools: options.customTools?.some(isMCPBridgeTool) ?? false,
 		// Canonical children skip conventional autoload, so the parent's autoload setting is
 		// not a catalog source unless a usable manager is actually handed to the child.
 		conventionalAutoloadAllowed: !isCanonicalSubSession,
@@ -3203,13 +3206,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				let nextManager: MCPManager | undefined;
 				const projectMcp = nativeProjectMcpAutoload(settings);
 				try {
-					const loaded = await loadAllMCPConfigs(to, {
-						agentDir,
-						enableProjectConfig: projectMcp.enableProjectConfig,
-						autoloadOnly: true,
-						nativeOnly: true,
-						settings,
-					});
+					// `--no-mcp` covers the whole session: a rescope must not autoload the
+					// target's conventional configs after startup skipped them.
+					const loaded =
+						options.enableMcpAutoload === false
+							? { configs: {}, sources: {} }
+							: await loadAllMCPConfigs(to, {
+									agentDir,
+									enableProjectConfig: projectMcp.enableProjectConfig,
+									autoloadOnly: true,
+									nativeOnly: true,
+									settings,
+								});
 					omitUnapprovedProjectStdio(loaded.configs, loaded.sources, projectMcp.allowProjectStdio);
 					const { configs: pluginConfigs } = await buildPluginMcpConfigs({ cwd: to });
 					const pluginNames = new Set(Object.keys(pluginConfigs));

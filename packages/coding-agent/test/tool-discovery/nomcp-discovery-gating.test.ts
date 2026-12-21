@@ -3,8 +3,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AuthStorage, getBundledModel } from "@gajae-code/ai";
+import * as z from "zod/v4";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
+import type { CustomTool } from "../../src/extensibility/custom-tools/types";
 import { MCPManager } from "../../src/runtime-mcp/manager";
 import { type CreateAgentSessionOptions, createAgentSession } from "../../src/sdk";
 import { SessionManager } from "../../src/session/session-manager";
@@ -181,6 +183,40 @@ describe("createAgentSession MCP-only discovery under --no-mcp", () => {
 			const exactConfigParentChild = await discoveryEnabledFor(() => ({ parentTaskPrefix: "0-ExactConfig" }));
 			expect(exactConfigParentChild.enabled).toBe(false);
 			expect(exactConfigParentChild.activeToolNames).not.toContain("search_tool_bm25");
+		},
+		SESSION_TIMEOUT_MS,
+	);
+
+	test(
+		"inline MCP bridge tools keep discovery and stay deferred, unlike an ordinary mcp__-named tool",
+		async () => {
+			const inlineTool = (bridge: boolean): CustomTool =>
+				({
+					name: "mcp__docs_lookup",
+					label: "docs/lookup",
+					description: "Look up docs",
+					...(bridge ? { mcpServerName: "docs", mcpToolName: "lookup" } : {}),
+					parameters: z.object({ query: z.string() }),
+					async execute() {
+						return { content: [{ type: "text", text: "ok" }] };
+					},
+				}) as CustomTool;
+
+			const bridge = await discoveryEnabledFor(() => ({
+				enableMcpAutoload: false,
+				customTools: [inlineTool(true)],
+			}));
+			expect(bridge.enabled).toBe(true);
+			expect(bridge.activeToolNames).toContain("search_tool_bm25");
+			expect(bridge.activeToolNames).not.toContain("mcp__docs_lookup");
+
+			const local = await discoveryEnabledFor(() => ({
+				enableMcpAutoload: false,
+				customTools: [inlineTool(false)],
+			}));
+			expect(local.enabled).toBe(false);
+			expect(local.activeToolNames).not.toContain("search_tool_bm25");
+			expect(local.activeToolNames).toContain("mcp__docs_lookup");
 		},
 		SESSION_TIMEOUT_MS,
 	);
