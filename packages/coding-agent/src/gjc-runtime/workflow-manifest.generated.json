@@ -251,6 +251,49 @@
       },
       {
         "appliesToVerbs": [
+          "intake",
+          "write",
+          "handoff-choice"
+        ],
+        "enumValues": [
+          "ralplan",
+          "deep-interview",
+          "stop"
+        ],
+        "name": "handoff-target",
+        "type": "enum"
+      },
+      {
+        "appliesToVerbs": [
+          "intake",
+          "write",
+          "handoff-choice"
+        ],
+        "name": "handoff-option",
+        "type": "string"
+      },
+      {
+        "appliesToVerbs": [
+          "intake",
+          "write",
+          "handoff-choice"
+        ],
+        "enumValues": [
+          "plan-only",
+          "approval-required"
+        ],
+        "name": "execution-boundary",
+        "type": "enum"
+      },
+      {
+        "appliesToVerbs": [
+          "handoff-choice"
+        ],
+        "name": "mission-id",
+        "type": "string"
+      },
+      {
+        "appliesToVerbs": [
           "write"
         ],
         "name": "goal",
@@ -275,6 +318,7 @@
           "write",
           "clear",
           "intake",
+          "handoff-choice",
           "handoff"
         ],
         "name": "json",
@@ -318,6 +362,10 @@
       },
       {
         "name": "intake",
+        "surface": "command-positional"
+      },
+      {
+        "name": "handoff-choice",
         "surface": "command-positional"
       },
       {

@@ -583,6 +583,28 @@
 					],
 					"additionalProperties": false
 				},
+				"roleWrites": {
+					"type": "object",
+					"properties": {
+						"schemaVersion": {
+							"type": "integer",
+							"const": 1
+						},
+						"generations": {
+							"type": "object",
+							"additionalProperties": {
+								"type": "integer",
+								"minimum": 0,
+								"maximum": 9007199254740991
+							}
+						}
+					},
+					"required": [
+						"schemaVersion",
+						"generations"
+					],
+					"additionalProperties": false
+				},
 				"proxyProvider": {
 					"type": "string",
 					"description": "Configured OpenAI-compatible proxy/gateway provider id (e.g. litellm) used by built-in model presets. Leave unset to keep direct provider endpoints."
@@ -2737,7 +2759,8 @@
 						"searxng",
 						"keenable",
 						"specstream",
-						"sofya"
+						"sofya",
+						"contextdev"
 					],
 					"default": "auto"
 				},
@@ -2765,7 +2788,8 @@
 							"searxng",
 							"keenable",
 							"specstream",
-							"sofya"
+							"sofya",
+							"contextdev"
 						]
 					},
 					"description": "Ordered fallback web search providers after the active model native provider",
@@ -3224,7 +3248,8 @@
 						"searxng",
 						"keenable",
 						"specstream",
-						"sofya"
+						"sofya",
+						"contextdev"
 					],
 					"description": "Provider for web search tool",
 					"default": "auto"

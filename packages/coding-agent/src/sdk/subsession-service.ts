@@ -152,7 +152,10 @@ export class SubsessionService {
 	readonly #mayPersistChildren: boolean;
 	readonly #children = new Map<string, ChildRecord>();
 	readonly #rosterListeners = new Set<() => void>();
-	readonly #spawns = new Map<string, { digest: string; result?: Promise<SubsessionReceipt> }>();
+	readonly #spawns = new Map<
+		string,
+		{ digest: string; request: SubsessionSpawnInput; result?: Promise<SubsessionReceipt> }
+	>();
 	#disposed = false;
 	#disposal: Promise<readonly SubsessionReceipt[]> | undefined;
 
@@ -285,12 +288,25 @@ export class SubsessionService {
 				if (admission) this.#jobs!.manager.releaseCapacity(admission);
 			}
 		});
-		const entry = { digest: binding, result: result as Promise<SubsessionReceipt> | undefined };
+		const entry = {
+			digest: binding,
+			request,
+			result: result as Promise<SubsessionReceipt> | undefined,
+		};
 		this.#spawns.set(request.requestKey, entry);
 		void result.catch(() => {
 			if (entry.result === result) entry.result = undefined;
 		});
 		return result;
+	}
+
+	/** Re-enter the Broker with the original spawn request and tool-call key. */
+	reconcile(reference: string, signal?: AbortSignal): Promise<SubsessionReceipt> {
+		this.#assertOpen();
+		const key = text(reference, 256, "reference");
+		const existing = this.#spawns.get(key);
+		if (!existing) throw new SubsessionError("not_owned", "This parent did not retain that spawn reference.");
+		return this.spawn(existing.request, signal);
 	}
 
 	prompt(handle: string, prompt: string, requestKey: string): Promise<SubsessionTurn> {

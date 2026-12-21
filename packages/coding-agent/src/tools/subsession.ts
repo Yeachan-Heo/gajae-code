@@ -13,8 +13,9 @@ const referenceSchema = z
 	.max(256)
 	.refine(value => value.trim().length > 0);
 const subsessionSchema = z.strictObject({
-	action: z.enum(["spawn", "prompt", "steer", "read", "wait", "cancel", "list"]),
+	action: z.enum(["spawn", "reconcile", "prompt", "steer", "read", "wait", "cancel", "list"]),
 	handle: referenceSchema.optional().describe("Opaque child handle issued to this parent"),
+	reference: referenceSchema.optional().describe("Opaque spawn reference returned with an uncertain spawn result"),
 	prompt: z
 		.string()
 		.min(1)
@@ -47,6 +48,7 @@ type Receipt = Record<string, unknown>;
 
 const allowedFields: Record<SubsessionParams["action"], readonly (keyof SubsessionParams)[]> = {
 	spawn: ["prompt", "label"],
+	reconcile: ["reference"],
 	prompt: ["handle", "prompt"],
 	steer: ["handle", "turn", "prompt"],
 	read: ["handle", "turn", "cursor", "limit"],
@@ -63,7 +65,8 @@ const errorMessages = {
 	closed: "The parent or child is closed for this operation.",
 	unavailable: "The subsession service or operation is unavailable; completion is not confirmed.",
 	aborted: "The subsession operation was aborted.",
-	uncertain: "The subsession operation outcome is uncertain; retry the same request to reconcile.",
+	uncertain:
+		"The subsession operation outcome is uncertain. Reconcile with the spawn reference returned in this result before starting another spawn.",
 } as const;
 
 /** Reconstruct local errors without trusting backend or persisted receipt messages. */
@@ -124,6 +127,7 @@ export class SubsessionTool implements AgentTool<typeof subsessionSchema, Receip
 		params: SubsessionParams,
 		signal?: AbortSignal,
 	): Promise<AgentToolResult<Receipt>> {
+		let uncertainReference: string | undefined;
 		try {
 			const parsed = subsessionSchema.safeParse(params);
 			if (!parsed.success) throw new SubsessionError("invalid_input", errorMessages.invalid_input);
@@ -141,9 +145,11 @@ export class SubsessionTool implements AgentTool<typeof subsessionSchema, Receip
 			switch (input.action) {
 				case "spawn": {
 					if (signal?.aborted) throw new SubsessionError("aborted", errorMessages.aborted);
+					const spawnKey = requestKey(toolCallId);
+					uncertainReference = spawnKey;
 					const spawned = await service.spawn(
 						{
-							requestKey: requestKey(toolCallId),
+							requestKey: spawnKey,
 							prompt: required(input.prompt),
 							...(input.label === undefined ? {} : { label: input.label }),
 						},
@@ -163,6 +169,10 @@ export class SubsessionTool implements AgentTool<typeof subsessionSchema, Receip
 						throw new SubsessionError("aborted", errorMessages.aborted);
 					}
 					return receipt({ action: input.action, ...spawned });
+				}
+				case "reconcile": {
+					const reconciled = await service.reconcile(required(input.reference), signal);
+					return receipt({ action: input.action, ...reconciled });
 				}
 				case "prompt":
 					return receipt({
@@ -226,7 +236,16 @@ export class SubsessionTool implements AgentTool<typeof subsessionSchema, Receip
 		} catch (error) {
 			// Backend messages, causes, stacks, and validation inputs can contain credentials.
 			const code = error instanceof SubsessionError || error instanceof SdkClientError ? error.code : undefined;
-			return receipt({ error: safeSubsessionError(code) }, true);
+			const safe = safeSubsessionError(code);
+			return receipt(
+				{
+					error:
+						safe.code === "uncertain" && uncertainReference !== undefined
+							? { ...safe, reference: uncertainReference }
+							: safe,
+				},
+				true,
+			);
 		}
 	}
 }

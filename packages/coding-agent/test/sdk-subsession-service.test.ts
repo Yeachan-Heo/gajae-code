@@ -9,6 +9,7 @@ import type { CreateAgentSessionOptions } from "../src/sdk/session";
 import {
 	SubsessionService as Service,
 	type SubsessionChild,
+	SubsessionError,
 	type SubsessionParentAuthority,
 	type SubsessionTurn,
 } from "../src/sdk/subsession-service";
@@ -894,6 +895,7 @@ describe("hosted tool registration and control", () => {
 		const tool = new SubsessionTool(() => service);
 		for (const field of [
 			"requestKey",
+			"reference",
 			"allowPersistedChildren",
 			"cwd",
 			"model",
@@ -1346,6 +1348,34 @@ describe("SubsessionService ownership and observation", () => {
 		expect(() => service.spawn({ ...seed, requestKey: "over-capacity" })).toThrow("retained child limit");
 		await Promise.all(spawns);
 		expect(await service.dispose()).toHaveLength(256);
+	});
+
+	test("uncertain spawn returns an opaque reference and reconcile retries the original key only", async () => {
+		const fixture = childFixture("one");
+		const keys: string[] = [];
+		const service = new SubsessionService({
+			spawn: async input => {
+				keys.push(input.requestKey);
+				if (keys.length === 1) throw new SubsessionError("uncertain", "private backend detail");
+				return fixture.child;
+			},
+		});
+		const tool = new SubsessionTool(() => service);
+		try {
+			const failed = await tool.execute("call-one", { action: "spawn", prompt: "start" });
+			expect(failed.isError).toBe(true);
+			const reference = (failed.details?.error as { reference?: unknown } | undefined)?.reference;
+			if (typeof reference !== "string") throw new Error("uncertain spawn did not return a reference");
+			expect(reference).not.toBe("call-one");
+			expect(JSON.stringify(failed)).not.toContain("private backend detail");
+			const reconciled = await tool.execute("call-two", { action: "reconcile", reference });
+			expect(reconciled.details?.sessionId).toBe("one");
+			expect(keys).toEqual([reference, reference]);
+			const foreign = await tool.execute("call-three", { action: "reconcile", reference: "x".repeat(64) });
+			expect(foreign.details?.error).toMatchObject({ code: "not_owned" });
+		} finally {
+			await service.dispose();
+		}
 	});
 
 	test("uncertain admission can reconcile using the same request key", async () => {

@@ -84,6 +84,14 @@ describe("forced stale-endpoint worktree release", () => {
 		expect(released?.terminalUncertain).toBe(true);
 		expect(released?.forcedStaleRelease).toBe(true);
 		expect(worktreeOccupantForTest(index.listSessions().sessions, WORKTREE, uncertain)).toBeNull();
+		const receipts = await index.listExitReceipts({ sessionId: "stale", endpointGeneration: 7 });
+		expect(receipts).toHaveLength(1);
+		expect(receipts[0]).toMatchObject({
+			sessionId: "stale",
+			endpointGeneration: 7,
+			processIncarnation: "stale-incarnation",
+			reason: "process_exited",
+		});
 	});
 
 	it("releases the worktree when the forced stale process state is uncertain (#5581)", async () => {
@@ -112,6 +120,7 @@ describe("forced stale-endpoint worktree release", () => {
 		expect(released?.terminalUncertain).toBe(true);
 		expect(released?.forcedStaleRelease).toBe(true);
 		expect(worktreeOccupantForTest(index.listSessions().sessions, WORKTREE, uncertain)).toBeNull();
+		expect(await index.listExitReceipts({ sessionId: "uncertain", endpointGeneration: 7 })).toEqual([]);
 	});
 
 	it("keeps the worktree occupied for a fail-closed teardown that never proved the child gone", async () => {

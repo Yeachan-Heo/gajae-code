@@ -643,6 +643,7 @@ export function createSpawnSubstrateProvider(
 				ok: false as const,
 				code: "substrate_proof_failed" as const,
 				message: messageFor("substrate_proof_failed"),
+				cleanupUnproven: true,
 			};
 		}
 		const providerIdentity = crypto.randomUUID();
@@ -663,6 +664,7 @@ export function createSpawnSubstrateProvider(
 				ok: false as const,
 				code: "substrate_proof_failed" as const,
 				message: messageFor("substrate_proof_failed"),
+				cleanupUnproven: true,
 			};
 		}
 		return await completeLaunch(spec, {
@@ -723,6 +725,7 @@ export function createSpawnSubstrateProvider(
 									? cleanupFailureMessage(selected, error)
 									: cleanupUncertaintyMessage(selected)
 							}`,
+							cleanupUnproven: true,
 						};
 					try {
 						const fallback = await launchHeadlessSubstrate(spec, launchEnv);
@@ -731,6 +734,7 @@ export function createSpawnSubstrateProvider(
 							ok: false,
 							code: fallback.code,
 							message: `${failure}; headless substrate failed: ${fallback.message}`,
+							...(fallback.cleanupUnproven ? { cleanupUnproven: true } : {}),
 						};
 					} catch (fallbackError) {
 						return {
@@ -756,6 +760,7 @@ export function createSpawnSubstrateProvider(
 							ok: false,
 							code: "substrate_proof_failed",
 							message: `${failure}; ${cleanupFailureMessage(selected, cleanupError)}`,
+							cleanupUnproven: true,
 						};
 					const fallback = await launchHeadlessSubstrate(spec, launchEnv);
 					if (fallback.ok) return fallback;
@@ -763,6 +768,7 @@ export function createSpawnSubstrateProvider(
 						ok: false,
 						code: fallback.code,
 						message: `${failure}; headless substrate failed: ${fallback.message}`,
+						...(fallback.cleanupUnproven ? { cleanupUnproven: true } : {}),
 					};
 				}
 				return await completeLaunch(spec, {
