@@ -63,6 +63,11 @@ export interface DurableModelProfileRoleWrites {
 	generations: Record<string, number>;
 }
 
+export interface DurableModelProfileMaterializationReceipt {
+	digest: number;
+	defaultRoleGeneration: number;
+}
+
 export class InvalidModelProfileRoleWritesError extends Error {
 	readonly code = "model_profile_role_writes_invalid";
 
@@ -159,9 +164,21 @@ export function readDurableModelProfileRoleWritesFromRaw(
 	return readDurableModelProfileRoleWrites(rawValueAtPath(raw, MODEL_PROFILE_ROLE_WRITES_SETTING_PATH));
 }
 
-export function readDurableModelProfileMaterializationReceipt(value: unknown): number | undefined {
-	if (value === undefined) return undefined;
+function readDurableModelProfileMaterializationReceiptValue(value: unknown): number | undefined {
 	return validateDurableModelProfileRoleWrites(value)?.generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY];
+}
+
+export function readDurableModelProfileMaterializationReceipt(
+	value: unknown,
+): DurableModelProfileMaterializationReceipt | undefined {
+	const generations = validateDurableModelProfileRoleWrites(value)?.generations;
+	if (!generations) return undefined;
+	const digest = generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY];
+	if (digest === undefined) return undefined;
+	return {
+		digest,
+		defaultRoleGeneration: generations[modelProfileRoleWriteKey("modelRoles", "default")] ?? 0,
+	};
 }
 
 export function readConfiguredModelChainEntryId(
@@ -184,7 +201,7 @@ export function buildDurableModelProfileRoleWritePatch(
 ): SettingsAtomicPatch | undefined {
 	const rawRoleWrites = rawValueAtPath(current, MODEL_PROFILE_ROLE_WRITES_SETTING_PATH);
 	const generations = readDurableModelProfileRoleWrites(rawRoleWrites);
-	const materializationReceipt = readDurableModelProfileMaterializationReceipt(rawRoleWrites);
+	const materializationReceipt = readDurableModelProfileMaterializationReceiptValue(rawRoleWrites);
 	let changed = false;
 	let defaultRoleWritten = false;
 	for (const [settingsPath, role] of roles) {
@@ -296,6 +313,16 @@ export function createModelProfileMaterializationReceiptDigest(input: {
 	});
 }
 
+function bindModelProfileMaterializationReceiptDigest(digest: number, defaultRoleGeneration: number): number {
+	const payload = JSON.stringify([
+		"gjc.model-profile.materialization-receipt-generation.v1",
+		digest,
+		defaultRoleGeneration,
+	]);
+	const bound = createHash("sha256").update(payload).digest("hex");
+	return Number.parseInt(bound.slice(0, 13), 16);
+}
+
 export function withModelProfileMaterializationReceiptDigest(
 	patch: SettingsAtomicPatch | undefined,
 	digest: number | undefined,
@@ -306,7 +333,12 @@ export function withModelProfileMaterializationReceiptDigest(
 	delete generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY];
 	if (digest !== undefined) {
 		if (!Number.isSafeInteger(digest) || digest < 0) return patch;
-		generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY] = digest;
+		const defaultRoleGeneration = generations[modelProfileRoleWriteKey("modelRoles", "default")] ?? 0;
+		if (!Number.isSafeInteger(defaultRoleGeneration) || defaultRoleGeneration < 0) return patch;
+		generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY] = bindModelProfileMaterializationReceiptDigest(
+			digest,
+			defaultRoleGeneration,
+		);
 	}
 	return { ...patch, value: { schemaVersion: 1, generations } };
 }
@@ -316,9 +348,13 @@ export function isInterruptedModelProfileMaterialization(input: {
 	persistedChain: ModelProfileMaterializationChainSnapshot | undefined;
 	persistedChainEntryId?: string;
 	ownership: DurableModelProfileOwnership | undefined;
-	receiptDigest: number | undefined;
+	receiptDigest: DurableModelProfileMaterializationReceipt | undefined;
 	currentDefaultEntries: readonly string[];
 }): boolean {
+	// No receipt means there is no session/chain-bound evidence of an interrupted
+	// materialization. A durable default that differs from the saved chain can also
+	// come from a legitimate unrelated default change (or a pre-receipt writer), so
+	// never infer interruption from that mismatch or auto-repair it without evidence.
 	if (input.receiptDigest === undefined) return false;
 	if (!input.sessionId || input.sessionId.trim() === "") return false;
 	if (!input.persistedChain) return false;
@@ -327,14 +363,17 @@ export function isInterruptedModelProfileMaterialization(input: {
 	const currentDefaultEntries = normalizeModelSelectorValue(input.currentDefaultEntries);
 	if (currentDefaultEntries.length === 0) return false;
 	const persisted = normalizeMaterializationChain(input.persistedChain);
-	const expectedDigest = modelProfileMaterializationReceiptDigest({
-		sessionId: input.sessionId,
-		previousChainEntryId: normalizeMaterializationChainEntryId(input.persistedChainEntryId),
-		previousChain: persisted,
-		committedDefaultEntries: currentDefaultEntries,
-		ownershipVersion: ownership.version,
-	});
-	return expectedDigest === input.receiptDigest;
+	const expectedDigest = bindModelProfileMaterializationReceiptDigest(
+		modelProfileMaterializationReceiptDigest({
+			sessionId: input.sessionId,
+			previousChainEntryId: normalizeMaterializationChainEntryId(input.persistedChainEntryId),
+			previousChain: persisted,
+			committedDefaultEntries: currentDefaultEntries,
+			ownershipVersion: ownership.version,
+		}),
+		input.receiptDigest.defaultRoleGeneration,
+	);
+	return expectedDigest === input.receiptDigest.digest;
 }
 
 /** Process-independent evidence that the durable config file changed since a snapshot. */
@@ -383,7 +422,7 @@ export function buildDurableModelProfileRoleWriteRestorePatch(
 ): SettingsAtomicPatch {
 	const rawRoleWrites = rawValueAtPath(current, MODEL_PROFILE_ROLE_WRITES_SETTING_PATH);
 	const currentGenerations = readDurableModelProfileRoleWrites(rawRoleWrites);
-	const materializationReceipt = readDurableModelProfileMaterializationReceipt(rawRoleWrites);
+	const materializationReceipt = readDurableModelProfileMaterializationReceiptValue(rawRoleWrites);
 	const defaultRoleKey = modelProfileRoleWriteKey("modelRoles", "default");
 	const defaultRoleRestored = changedGenerations.has(defaultRoleKey);
 	for (const key of changedGenerations.keys()) {
