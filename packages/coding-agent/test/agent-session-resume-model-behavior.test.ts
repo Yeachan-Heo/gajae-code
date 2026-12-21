@@ -156,6 +156,121 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		expect(session.model?.id).toBe(opus.id);
 	});
 
+	it("keeps durable roles and existing durable agent overrides responsive after cross-file profile cleanup", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const sonnetSelector = `${sonnet.provider}/${sonnet.id}`;
+		const opusSelector = `${opus.provider}/${opus.id}`;
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"modelProfile.default": "opus-codex",
+			"session.resumeModelBehavior": "useCurrentDefault",
+			modelRoles: { image: sonnetSelector, reviewer: sonnetSelector },
+			"task.agentModelOverrides": { executor: sonnetSelector, critic: sonnetSelector },
+		});
+		const sessionFile = await createPersistedTarget(sonnet, settings);
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings,
+			modelRegistry,
+		});
+
+		// The profile installs `image` and `executor` over durable baselines, while
+		// `reviewer` and `critic` are durable keys it never installed.
+		settings.override("modelRoles", { default: opusSelector, image: opusSelector });
+		settings.override("task.agentModelOverrides", { executor: opusSelector });
+		session.setActiveModelProfile("codex-medium");
+		session.noteProfileInstalledOverrides(["default", "image"], ["executor"], sonnet);
+
+		expect(await session.switchSession(sessionFile)).toBe(true);
+		expect(session.getActiveModelProfile()).toBeUndefined();
+		expect(settings.getOverride("modelRoles")).toEqual({});
+		expect(settings.getOverride("task.agentModelOverrides")).toEqual({});
+		expect(settings.get("modelRoles").reviewer).toBe(sonnetSelector);
+		expect(settings.get("modelRoles").image).toBe(sonnetSelector);
+		expect(settings.get("task.agentModelOverrides").executor).toBe(sonnetSelector);
+		expect(settings.get("task.agentModelOverrides").critic).toBe(sonnetSelector);
+
+		// Later durable edits must not be shadowed by stale profile runtime values.
+		settings.setGlobalModelRole("reviewer", opusSelector);
+		settings.setGlobalModelRole("image", opusSelector);
+		settings.set("task.agentModelOverrides", { executor: opusSelector, critic: opusSelector });
+		expect(settings.get("modelRoles").reviewer).toBe(opusSelector);
+		expect(settings.get("modelRoles").image).toBe(opusSelector);
+		expect(session.resolveRoleModelWithThinking("reviewer").model?.id).toBe(opus.id);
+		expect(settings.get("task.agentModelOverrides").executor).toBe(opusSelector);
+		expect(settings.get("task.agentModelOverrides").critic).toBe(opusSelector);
+		expect(session.getAgentModelOverrides()).toEqual({ executor: opusSelector, critic: opusSelector });
+	});
+
+	it("preserves runtime and registry-owned role layers across cross-file profile cleanup", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const sonnetSelector = `${sonnet.provider}/${sonnet.id}`;
+		const opusSelector = `${opus.provider}/${opus.id}`;
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"modelProfile.default": "opus-codex",
+			"session.resumeModelBehavior": "useCurrentDefault",
+			modelRoles: { summarizer: sonnetSelector },
+			"task.agentModelOverrides": { planner: sonnetSelector },
+		});
+		const sessionFile = await createPersistedTarget(sonnet, settings);
+		vi.spyOn(modelRegistry, "getConfiguredModelBindings").mockReturnValue({
+			modelRoles: { image: opusSelector },
+			agentModelOverrides: { architect: opusSelector },
+		});
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings,
+			modelRegistry,
+		});
+
+		settings.override("modelRoles", {
+			default: opusSelector,
+			designer: opusSelector,
+			image: opusSelector,
+			reviewer: sonnetSelector,
+		});
+		settings.override("task.agentModelOverrides", {
+			executor: opusSelector,
+			architect: opusSelector,
+			critic: sonnetSelector,
+		});
+		session.setActiveModelProfile("codex-medium");
+		session.noteProfileInstalledOverrides(["default", "designer", "image"], ["executor", "architect"], sonnet, {
+			modelRoles: { designer: sonnetSelector },
+			agentModelOverrides: { executor: sonnetSelector },
+		});
+
+		expect(await session.switchSession(sessionFile)).toBe(true);
+		expect(session.getActiveModelProfile()).toBeUndefined();
+		expect(settings.getOverride("modelRoles")).toEqual({
+			designer: sonnetSelector,
+			image: opusSelector,
+			reviewer: sonnetSelector,
+		});
+		expect(settings.getOverride("task.agentModelOverrides")).toEqual({
+			executor: sonnetSelector,
+			architect: opusSelector,
+			critic: sonnetSelector,
+		});
+		expect(settings.get("modelRoles").summarizer).toBe(sonnetSelector);
+		expect(settings.get("task.agentModelOverrides").planner).toBe(sonnetSelector);
+
+		// Runtime and registry-owned layers stay authoritative, while durable-only
+		// keys continue to follow later durable edits.
+		settings.setGlobalModelRole("summarizer", opusSelector);
+		settings.setGlobalModelRole("designer", opusSelector);
+		settings.set("task.agentModelOverrides", { planner: opusSelector, executor: opusSelector });
+		expect(settings.get("modelRoles").summarizer).toBe(opusSelector);
+		expect(settings.get("modelRoles").designer).toBe(sonnetSelector);
+		expect(settings.get("task.agentModelOverrides").planner).toBe(opusSelector);
+		expect(settings.get("task.agentModelOverrides").executor).toBe(sonnetSelector);
+	});
+
 	it("clears a saved profile marker when its runtime layer is removed during cross-file resume", async () => {
 		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;

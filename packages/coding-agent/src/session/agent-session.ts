@@ -27967,7 +27967,7 @@ export class AgentSession {
 				this.settings.getOverride("task.agentModelOverrides") === undefined);
 		if (hadInstalledKeys) {
 			if (modelRolesOverrideOwned) {
-				const modelRoles = { ...this.settings.get("modelRoles") };
+				const modelRoles = { ...(this.settings.getOverride("modelRoles") ?? {}) };
 				for (const [role, baseline] of this.#activeProfileInstalledRoles) {
 					const installed = this.#activeProfileInstalledRoleValues.get(role);
 					if (
@@ -27984,7 +27984,7 @@ export class AgentSession {
 				this.settings.override("modelRoles", modelRoles);
 			}
 			if (agentModelOverridesOwned) {
-				const agentOverrides = { ...this.settings.get("task.agentModelOverrides") };
+				const agentOverrides = { ...(this.settings.getOverride("task.agentModelOverrides") ?? {}) };
 				for (const [role, baseline] of this.#activeProfileInstalledAgentOverrides) {
 					const installed = this.#activeProfileInstalledAgentOverrideValues.get(role);
 					if (
@@ -28094,6 +28094,8 @@ export class AgentSession {
 				this.#activeProfileConfiguredAgentModelOverrides.delete(role);
 			}
 		}
+		// Without an explicit pre-profile baseline, only a registry-owned binding is
+		// restorable into the runtime layer; durable global roles stay layered.
 		for (const role of modelRoles) {
 			if (!this.#activeProfileInstalledRoles.has(role)) {
 				const bindingValue = bindings?.modelRoles?.[role];
@@ -28103,7 +28105,7 @@ export class AgentSession {
 						? Object.hasOwn(baseline.modelRoles, role)
 							? baseline.modelRoles[role]
 							: persistedRoleBaseline?.modelRoles[role]
-						: (bindingValue ?? this.settings.getGlobal("modelRoles")?.[role as never]),
+						: bindingValue,
 				);
 			}
 			const installedValue = installed?.modelRoles[role] ?? this.settings.get("modelRoles")[role];
@@ -28123,7 +28125,7 @@ export class AgentSession {
 						? Object.hasOwn(baseline.agentModelOverrides, role)
 							? baseline.agentModelOverrides[role]
 							: persistedRoleBaseline?.agentModelOverrides[role]
-						: (bindingValue ?? this.settings.getGlobal("task.agentModelOverrides")?.[role as never]),
+						: bindingValue,
 				);
 			}
 			const installedValue =
