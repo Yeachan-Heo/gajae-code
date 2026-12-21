@@ -520,7 +520,7 @@ export class SelectorController {
 	refreshConfiguration(): void {
 		if (this.ctx.isStopped?.()) return;
 		this.#applyStatusLineSettings();
-		const activeModelProfile = this.ctx.session.getActiveModelProfile();
+		const activeModelProfile = this.ctx.session.getActiveModelProfile?.();
 		this.#modelSelector?.refreshRoleAssignments({
 			currentModel: this.ctx.session.model,
 			currentThinkingLevel: this.ctx.session.thinkingLevel,
@@ -3106,7 +3106,7 @@ export class SelectorController {
 			return;
 		}
 
-		const activeProfile = this.ctx.session.getActiveModelProfile?.();
+		const activeProfile = this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default");
 		if (activeProfile) {
 			this.ctx.showStatus(`Preset ${recommendedProfile.name} is available in /model.`);
 			return;
