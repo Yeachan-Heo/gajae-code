@@ -151,39 +151,6 @@ const CURRENT_WRITERS: Record<string, Writer> = {
 	appendCompaction: (m, { first }) => m.appendCompaction("summary", undefined, first, 1),
 	appendCustomEntry: m => m.appendCustomEntry("inventory", { v: 1 }),
 	appendModelProfileOwnershipMarker: m => m.appendModelProfileOwnershipMarker({ kind: "cleared" }),
-	appendRestartCleanupWarning: {
-		setup: async (m, { cwd, agentDir }) => {
-			const sourceSessionId = m.getSessionId();
-			const successorSessionId = crypto.randomUUID();
-			const intent: FreshAuditRestartCleanupIntent = {
-				version: 1,
-				kind: "fresh_audit_restart_cleanup",
-				sourceSessionId,
-				sourceArtifact: "artifact://1",
-				successorSessionId,
-				seedId: crypto.randomUUID(),
-				createdAt: new Date().toISOString(),
-				runs: "unknown",
-				status: "pending",
-			};
-			const entry = { id: "seed", parentId: null, timestamp: new Date().toISOString() };
-			const content = "restart seed";
-			const sessionFile = await writeRestartCleanupSeed(cwd, intent, entry, content);
-			await recordRestartSeedProvenance(agentDir, intent, successorSessionId, entry, content, undefined, {
-				intentDigest: restartCleanupDigest(cwd, intent),
-				sessionFile,
-			});
-			return { intent, agentDir, cwd };
-		},
-		run: (m, _context, prepared) => {
-			const { intent, agentDir, cwd } = prepared as {
-				intent: FreshAuditRestartCleanupIntent;
-				agentDir: string;
-				cwd: string;
-			};
-			m.appendRestartCleanupWarning(intent, agentDir, cwd);
-		},
-	},
 	appendContextClearEntry: m => m.appendContextClearEntry({ sessionId: m.getSessionId() }),
 	applyEntryMessageUpdates: (m, { first }) =>
 		m.applyEntryMessageUpdates([{ ...m.getEntry(first), message: user("rewritten") } as never]),
