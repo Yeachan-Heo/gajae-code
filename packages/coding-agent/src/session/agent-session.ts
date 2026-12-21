@@ -5220,6 +5220,10 @@ export class AgentSession {
 	readonly #toolSessionTransitionCleanups = new Set<() => Promise<void> | void>();
 	readonly #postToolSessionCleanups = new Set<() => Promise<void> | void>();
 	readonly #toolCleanupRuns = new Map<Set<() => Promise<void> | void>, Promise<void>>();
+	readonly #toolCleanupRunSnapshots = new Map<
+		Set<() => Promise<void> | void>,
+		ReadonlySet<() => Promise<void> | void>
+	>();
 	#fullToolCleanupRun: Promise<readonly ToolCleanupFailure[]> | undefined;
 	#fullToolCleanupAttempts: Map<Set<() => Promise<void> | void>, Promise<void>> | undefined;
 	#toolCleanupRegistrationClosed = false;
@@ -9639,15 +9643,20 @@ export class AgentSession {
 	 * unregister direct callbacks; a signal arriving while that transition is pending
 	 * immediately starts the not-yet-started direct set once within its bounded budget.
 	 * Signal teardown closes cleanup registration after taking its snapshot so a callback
-	 * registered later cannot be skipped before owned resources close.
+	 * registered later cannot be skipped before owned resources close. When a normal
+	 * transition run is already in flight, shutdown immediately starts only callbacks
+	 * accepted after that run's snapshot and shares both results without rerunning or
+	 * retrying the already-claimed callbacks.
 	 */
 	#runFullToolSessionCleanups(owner: "graceful" | "signal"): Promise<readonly ToolCleanupFailure[]> {
 		if (this.#fullToolCleanupRun) {
 			if (owner === "signal") {
 				this.#toolCleanupRegistrationClosed = true;
 				if (this.#fullToolCleanupAttempts) {
-					void this.#startFullRunCleanupSet(this.#fullToolCleanupAttempts, this.#toolSessionCleanups, () =>
-						this.#runToolSessionCleanups(),
+					void this.#startFullRunCleanupSet(
+						this.#fullToolCleanupAttempts,
+						this.#toolSessionCleanups,
+						"Tool session cleanup failed.",
 					).catch(() => {});
 				}
 			}
@@ -9662,15 +9671,19 @@ export class AgentSession {
 		void (async () => {
 			const failures: ToolCleanupFailure[] = [];
 			try {
-				const transitionRun = this.#startFullRunCleanupSet(attempts, this.#toolSessionTransitionCleanups, () =>
-					this.#runToolSessionTransitionCleanups(),
+				const transitionRun = this.#startFullRunCleanupSet(
+					attempts,
+					this.#toolSessionTransitionCleanups,
+					"Tool session transition cleanup failed.",
 				);
 				// Graceful transitions can unregister direct callbacks before the direct
 				// set is snapshotted. A signal run starts both sets immediately, and a
 				// signal arriving during this wait starts the direct set from above.
 				if (owner === "graceful") await Promise.allSettled([transitionRun]);
-				const toolRun = this.#startFullRunCleanupSet(attempts, this.#toolSessionCleanups, () =>
-					this.#runToolSessionCleanups(),
+				const toolRun = this.#startFullRunCleanupSet(
+					attempts,
+					this.#toolSessionCleanups,
+					"Tool session cleanup failed.",
 				);
 				const results = await Promise.allSettled([transitionRun, toolRun]);
 				const transitionResult = results[0]!;
@@ -9682,8 +9695,10 @@ export class AgentSession {
 					failures.push({ label: "tool session cleanups", error: toolResult.reason });
 				}
 				try {
-					const postToolRun = this.#startFullRunCleanupSet(attempts, this.#postToolSessionCleanups, () =>
-						this.#runPostToolSessionCleanups(),
+					const postToolRun = this.#startFullRunCleanupSet(
+						attempts,
+						this.#postToolSessionCleanups,
+						"Post-tool session cleanup failed.",
 					);
 					await postToolRun;
 				} catch (error) {
@@ -9703,11 +9718,34 @@ export class AgentSession {
 	#startFullRunCleanupSet(
 		attempts: Map<Set<() => Promise<void> | void>, Promise<void>>,
 		cleanups: Set<() => Promise<void> | void>,
-		start: () => Promise<void>,
+		message: string,
 	): Promise<void> {
 		const existing = attempts.get(cleanups);
 		if (existing) return existing;
-		const run = start();
+		const inFlight = this.#toolCleanupRuns.get(cleanups);
+		let run: Promise<void>;
+		if (!inFlight) {
+			run = this.#runRegisteredToolCleanups(cleanups, message);
+		} else {
+			// A normal transition may have snapshotted before shutdown started. Start only
+			// callbacks accepted after that snapshot and share both results without rerunning
+			// or retrying the already-claimed callbacks.
+			const claimed = this.#toolCleanupRunSnapshots.get(cleanups);
+			const remaining = claimed ? Array.from(cleanups).filter(cleanup => !claimed.has(cleanup)) : [];
+			if (remaining.length === 0) {
+				run = inFlight;
+			} else {
+				const deltaRun = this.#invokeToolCleanups(cleanups, remaining, message);
+				run = (async () => {
+					const results = await Promise.allSettled([inFlight, deltaRun]);
+					const failures = results
+						.filter((result): result is PromiseRejectedResult => result.status === "rejected")
+						.map(result => result.reason);
+					if (failures.length === 1) throw failures[0];
+					if (failures.length > 1) throw new AggregateError(failures, message);
+				})();
+			}
+		}
 		attempts.set(cleanups, run);
 		return run;
 	}
@@ -9725,26 +9763,38 @@ export class AgentSession {
 		const teardownAttempt = this.#fullToolCleanupAttempts?.get(cleanups);
 		if (teardownAttempt) return teardownAttempt;
 		const completion = Promise.withResolvers<void>();
+		const snapshot = Array.from(cleanups);
 		this.#toolCleanupRuns.set(cleanups, completion.promise);
+		this.#toolCleanupRunSnapshots.set(cleanups, new Set(snapshot));
 		void (async () => {
 			try {
-				const snapshot = Array.from(cleanups);
-				const results = await Promise.allSettled(snapshot.map(async cleanup => await cleanup()));
-				const failures: unknown[] = [];
-				for (let index = 0; index < results.length; index++) {
-					const result = results[index]!;
-					if (result.status === "fulfilled") cleanups.delete(snapshot[index]!);
-					else failures.push(result.reason);
-				}
-				if (failures.length > 0) throw new AggregateError(failures, message);
+				await this.#invokeToolCleanups(cleanups, snapshot, message);
 				completion.resolve();
 			} catch (error) {
 				completion.reject(error);
 			} finally {
-				if (this.#toolCleanupRuns.get(cleanups) === completion.promise) this.#toolCleanupRuns.delete(cleanups);
+				if (this.#toolCleanupRuns.get(cleanups) === completion.promise) {
+					this.#toolCleanupRuns.delete(cleanups);
+					this.#toolCleanupRunSnapshots.delete(cleanups);
+				}
 			}
 		})();
 		return completion.promise;
+	}
+
+	async #invokeToolCleanups(
+		cleanups: Set<() => Promise<void> | void>,
+		snapshot: readonly (() => Promise<void> | void)[],
+		message: string,
+	): Promise<void> {
+		const results = await Promise.allSettled(snapshot.map(async cleanup => await cleanup()));
+		const failures: unknown[] = [];
+		for (let index = 0; index < results.length; index++) {
+			const result = results[index]!;
+			if (result.status === "fulfilled") cleanups.delete(snapshot[index]!);
+			else failures.push(result.reason);
+		}
+		if (failures.length > 0) throw new AggregateError(failures, message);
 	}
 
 	getBackgroundActivity() {

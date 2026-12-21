@@ -535,3 +535,73 @@ test("duplicate signal teardown does not retry a failed tool cleanup while trans
 	expect(disposeRegistry).toHaveBeenCalledTimes(1);
 	expect(order).toEqual(["transition.cleanup.start", "tool.cleanup.1", "transition.cleanup.end", "registry.dispose"]);
 });
+
+test("signal teardown starts transition cleanup accepted after an in-flight newSession snapshot", async () => {
+	const aEntered = Promise.withResolvers<void>();
+	const releaseA = Promise.withResolvers<void>();
+	const bEntered = Promise.withResolvers<void>();
+	const releaseB = Promise.withResolvers<void>();
+	const order: string[] = [];
+	let aRuns = 0;
+	let bRuns = 0;
+	const harness = await createSessionWithExtension(
+		() => {},
+		() => {
+			releaseA.resolve();
+			releaseB.resolve();
+		},
+	);
+	const disposeRegistry = vi.spyOn(harness.session.modelRegistry, "dispose").mockImplementation(async () => {
+		order.push("registry.dispose");
+	});
+	harness.session.registerToolSessionTransitionCleanup(async () => {
+		aRuns += 1;
+		order.push("transition.a.start");
+		aEntered.resolve();
+		await releaseA.promise;
+		order.push("transition.a.end");
+	});
+	const transition = harness.session.newSession();
+	void transition.catch(() => {});
+	await aEntered.promise;
+	harness.session.registerToolSessionTransitionCleanup(async () => {
+		bRuns += 1;
+		order.push("transition.b.start");
+		bEntered.resolve();
+		await releaseB.promise;
+		order.push("transition.b.end");
+	});
+
+	const teardown = harness.session.disposeChildSubprocesses(25);
+	await bEntered.promise;
+	expect(order).toEqual(["transition.a.start", "transition.b.start"]);
+	expect(aRuns).toBe(1);
+	expect(bRuns).toBe(1);
+	await teardown;
+	expect(bRuns).toBe(1);
+	expect(disposeRegistry).not.toHaveBeenCalled();
+
+	const disposing = harness.session.dispose();
+	expect(await isStillPending(disposing)).toBe(true);
+	expect(disposeRegistry).not.toHaveBeenCalled();
+
+	releaseA.resolve();
+	await Promise.allSettled([transition]);
+	expect(aRuns).toBe(1);
+	expect(bRuns).toBe(1);
+	expect(disposeRegistry).not.toHaveBeenCalled();
+	expect(await isStillPending(disposing)).toBe(true);
+
+	releaseB.resolve();
+	await disposing;
+	expect(aRuns).toBe(1);
+	expect(bRuns).toBe(1);
+	expect(disposeRegistry).toHaveBeenCalledTimes(1);
+	expect(order).toEqual([
+		"transition.a.start",
+		"transition.b.start",
+		"transition.a.end",
+		"transition.b.end",
+		"registry.dispose",
+	]);
+});
