@@ -12,12 +12,7 @@
 import * as crypto from "node:crypto";
 import { logger } from "@gajae-code/utils";
 import { isNoAuthBrowserOriginRequest, timingSafeEqual } from "../auth-gateway/http";
-import {
-	type AuthCredential,
-	type AuthCredentialSnapshotEntry,
-	type AuthStorage,
-	bindCredentialToOrigin,
-} from "../auth-storage";
+import type { AuthCredential, AuthCredentialSnapshotEntry, AuthStorage } from "../auth-storage";
 import type { Provider } from "../types";
 import { assertAuthenticatedOrLoopback, hostHeaderMatchesBind, parseBind } from "../utils/parse-bind";
 import { AUTH_BROKER_EPOCH_HEADER } from "./client";
@@ -177,8 +172,10 @@ const DISABLE_ROUTE = /^\/v1\/credential\/(\d+)\/disable$/;
 const MAX_SNAPSHOT_WAIT_MS = 30_000;
 const DISABLED_NEXT_SWEEP_IN_MS = Number.MAX_SAFE_INTEGER;
 const BROKER_EPOCH_SEQUENCE_CACHE_KEY = "auth-broker:epoch-sequence";
-const ORIGIN_PIN_CACHE_PREFIX = "auth-broker:origin-pin:";
-const ORIGIN_PIN_TTL_SECONDS = 315_360_000;
+const ORIGIN_REQUIRED_CACHE_PREFIX = "auth-broker:origin-required:";
+/** Pre-fix brokers persisted the last bound origin here; treat it as an origin requirement only. */
+const LEGACY_ORIGIN_PIN_CACHE_PREFIX = "auth-broker:origin-pin:";
+const ORIGIN_REQUIRED_TTL_SECONDS = 315_360_000;
 
 function snapshotHeaders(epoch: string, generation: number, includeEpoch: boolean): Record<string, string> {
 	return {
@@ -648,28 +645,36 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 			});
 	refresher?.start();
 	const generationGate = new GenerationGate(opts.storage);
-	const pinnedOrigins = new Map<string, string>();
-	const originPinCacheKey = (provider: string): string => `${ORIGIN_PIN_CACHE_PREFIX}${provider}`;
-	const pinnedOriginFor = (provider: string): string | undefined => {
-		const cached = pinnedOrigins.get(provider);
-		if (cached !== undefined) return cached;
-		const persisted = opts.storage.getCache(originPinCacheKey(provider), { includeExpired: true });
-		if (persisted === null || persisted.length === 0) return undefined;
-		pinnedOrigins.set(provider, persisted);
-		return persisted;
+	const originRequiredProviders = new Set<string>();
+	const originRequiredCacheKey = (provider: string): string => `${ORIGIN_REQUIRED_CACHE_PREFIX}${provider}`;
+	const legacyOriginPinCacheKey = (provider: string): string => `${LEGACY_ORIGIN_PIN_CACHE_PREFIX}${provider}`;
+	const originRequiredFor = (provider: string): boolean => {
+		if (originRequiredProviders.has(provider)) return true;
+		// Expired entries still record that the provider went through an origin transition; the
+		// legacy pin value is deliberately not reused as a destination for future uploads.
+		const required =
+			opts.storage.getCache(originRequiredCacheKey(provider), { includeExpired: true }) !== null ||
+			opts.storage.getCache(legacyOriginPinCacheKey(provider), { includeExpired: true }) !== null;
+		if (required) originRequiredProviders.add(provider);
+		return required;
 	};
-	const persistPinnedOrigin = (provider: string, origin: string): void => {
-		const key = originPinCacheKey(provider);
-		opts.storage.setCache(key, origin, Math.floor(Date.now() / 1000) + ORIGIN_PIN_TTL_SECONDS);
-		if (opts.storage.getCache(key) !== origin) {
-			throw new Error(`Credential origin pin could not be persisted for ${provider}`);
+	const markOriginRequired = (provider: string): void => {
+		const key = originRequiredCacheKey(provider);
+		opts.storage.setCache(key, "1", Math.floor(Date.now() / 1000) + ORIGIN_REQUIRED_TTL_SECONDS);
+		if (opts.storage.getCache(key) !== "1") {
+			throw new Error(`Credential origin requirement could not be persisted for ${provider}`);
 		}
-		pinnedOrigins.set(provider, origin);
+		originRequiredProviders.add(provider);
 	};
-	const pinCredentialOrigin = (provider: string, credential: AuthCredential): AuthCredential => {
-		if (credential.origin !== undefined) return credential;
-		const origin = pinnedOriginFor(provider);
-		return origin === undefined ? credential : ({ ...credential, origin } as AuthCredential);
+	const rejectMissingCredentialOrigin = (
+		provider: string,
+		credentials: readonly AuthCredential[],
+	): Response | undefined => {
+		if (!originRequiredFor(provider)) return undefined;
+		if (credentials.every(credential => credential.origin !== undefined)) return undefined;
+		return json(400, {
+			error: `Explicit credential origin is required for ${provider} after an endpoint origin change`,
+		});
 	};
 	const ORIGIN_GUARD_TTL_MS = 30_000;
 	const originGuards = new Map<string, { token: string; expiresAt: number }>();
@@ -841,11 +846,10 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					if (blocked) return blocked;
 					const rejected = rejectLocalInferenceBrokerWrite(provider, [credential]);
 					if (rejected) return rejected;
+					const missingOrigin = rejectMissingCredentialOrigin(provider, [credential]);
+					if (missingOrigin) return missingOrigin;
 					try {
-						const result = await opts.storage.importCredentialIfAbsent(
-							provider,
-							pinCredentialOrigin(provider, credential),
-						);
+						const result = await opts.storage.importCredentialIfAbsent(provider, credential);
 						logger.info("auth-broker credential import-if-absent", {
 							provider,
 							type: credential.type,
@@ -874,13 +878,12 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					if (blocked) return blocked;
 					const rejected = rejectLocalInferenceBrokerWrite(provider, [credential]);
 					if (rejected) return rejected;
+					const missingOrigin = rejectMissingCredentialOrigin(provider, [credential]);
+					if (missingOrigin) return missingOrigin;
 					try {
 						// Checked and inserted in the broker store's transaction: a row another client
 						// committed first makes this skipped-existing, never an update of that row.
-						const result = await opts.storage.importCredentialIfProviderEmpty(
-							provider,
-							pinCredentialOrigin(provider, credential),
-						);
+						const result = await opts.storage.importCredentialIfProviderEmpty(provider, credential);
 						logger.info("auth-broker credential import-if-provider-empty", {
 							provider,
 							type: credential.type,
@@ -968,10 +971,10 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					if (guardToken)
 						originGuards.set(provider, { token: guardToken, expiresAt: Date.now() + ORIGIN_GUARD_TTL_MS });
 					try {
+						markOriginRequired(provider);
 						const bound = await opts.storage.bindUnboundCredentialsToOrigin(provider, baseUrl, {
 							excludeBrokerRestrictedLocalInference: true,
 						});
-						persistPinnedOrigin(provider, bindCredentialToOrigin({ type: "api_key", key: "" }, baseUrl).origin);
 						logger.info("auth-broker credential origins bound", {
 							provider,
 							bound,
@@ -997,12 +1000,11 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					if (blocked) return blocked;
 					const rejected = rejectLocalInferenceBrokerWrite(provider, credentials);
 					if (rejected) return rejected;
+					const missingOrigin = rejectMissingCredentialOrigin(provider, credentials);
+					if (missingOrigin) return missingOrigin;
 					try {
 						// AuthStorage.set replaces all provider rows in one SQLite transaction.
-						await opts.storage.set(
-							provider,
-							credentials.map(credential => pinCredentialOrigin(provider, credential)),
-						);
+						await opts.storage.set(provider, credentials);
 						return json(200, { ok: true });
 					} catch {
 						logger.warn("auth-broker credential replacement failed", { provider, peer });
@@ -1017,8 +1019,10 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					if (blocked) return blocked;
 					const rejected = rejectLocalInferenceBrokerWrite(provider, [credential]);
 					if (rejected) return rejected;
+					const missingOrigin = rejectMissingCredentialOrigin(provider, [credential]);
+					if (missingOrigin) return missingOrigin;
 					try {
-						const entries = opts.storage.upsertCredential(provider, pinCredentialOrigin(provider, credential));
+						const entries = opts.storage.upsertCredential(provider, credential);
 						const identity =
 							credential.type === "oauth"
 								? (credential.email ?? credential.accountId ?? credential.projectId ?? "(no identity)")

@@ -202,6 +202,76 @@ describe("SDK secure-local provider setup controls", () => {
 			}
 		});
 
+		it("refuses a quarantined originless preset key before committing unusable auth", async () => {
+			const provider = "minimax-code";
+			await Bun.write(
+				modelsPath,
+				YAML.stringify({
+					providers: {
+						[provider]: {
+							baseUrl: "https://api.minimax.io/v1",
+							api: "openai-completions",
+							credential: "store",
+							models: [{ id: "MiniMax-M3" }],
+						},
+					},
+				}),
+			);
+			await auth.set(provider, { type: "api_key", key: "sk-legacy-originless" });
+			auth.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+			const presets = (await controls.execute("provider.presets.list", {})) as ProviderPresetSummary[];
+			expect(presets.find(preset => preset.id === "minimax")).toMatchObject({
+				configured: true,
+				keyStored: false,
+				needsKey: true,
+			});
+			await expect(
+				controls.execute("provider.preset.add", { presetId: "minimax", replace: true }),
+			).rejects.toMatchObject({ code: "invalid_input", message: "This preset needs an API key." });
+			expect(auth.get(provider)).toEqual({ type: "api_key", key: "sk-legacy-originless" });
+			expect(
+				await controls.execute("provider.preset.add", {
+					presetId: "minimax",
+					apiKey: "sk-replacement",
+					replace: true,
+				}),
+			).toMatchObject({
+				saved: true,
+				credential: "stored",
+			});
+			expect(auth.get(provider)).toEqual({
+				type: "api_key",
+				key: "sk-replacement",
+				origin: "https://api.minimax.io",
+			});
+		});
+
+		it("accepts an environment key when a preset's stored key is quarantined", async () => {
+			const provider = "minimax-code";
+			await Bun.write(
+				modelsPath,
+				YAML.stringify({
+					providers: {
+						[provider]: {
+							baseUrl: "https://api.minimax.io/v1",
+							api: "openai-completions",
+							credential: "store",
+							models: [{ id: "MiniMax-M3" }],
+						},
+					},
+				}),
+			);
+			await auth.set(provider, { type: "api_key", key: "sk-legacy-originless" });
+			auth.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+			process.env.MINIMAX_CODE_API_KEY = "sk-env-replacement";
+			expect(await controls.execute("provider.preset.add", { presetId: "minimax", replace: true })).toMatchObject({
+				saved: true,
+				credential: "environment",
+			});
+			expect((await models())[provider]).toMatchObject({ apiKeyEnv: "MINIMAX_CODE_API_KEY" });
+			expect(auth.listCredentialInventory(provider).every(row => row.disabled)).toBe(true);
+		});
+
 		it("distinguishes stored from configured after a confirmed move", async () => {
 			const provider = "azure-openai";
 			await controls.execute("provider.endpoint.set", { provider, values: { resourceName: "res-a" } });

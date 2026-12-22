@@ -674,10 +674,16 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 			{ type: "api_key", key: "legacy-unbound", origin: oldOrigin },
 		]);
 		await transition.release();
-		await peerClient.uploadCredential(provider, { type: "api_key", key: "peer-after" });
+		await expect(peerClient.uploadCredential(provider, { type: "api_key", key: "peer-after" })).rejects.toMatchObject(
+			{
+				status: 400,
+			},
+		);
+		const newOrigin = "https://new.guarded.example";
+		await peerClient.uploadCredential(provider, { type: "api_key", key: "peer-after", origin: newOrigin });
 		expect(serverStore!.listAuthCredentials(provider).map(row => row.credential)).toEqual([
 			{ type: "api_key", key: "legacy-unbound", origin: oldOrigin },
-			{ type: "api_key", key: "peer-after", origin: oldOrigin },
+			{ type: "api_key", key: "peer-after", origin: newOrigin },
 		]);
 		clientStorage.close();
 		remoteStore.close();
@@ -709,7 +715,14 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 			"snapshot refresh failed",
 		);
 		refresh.mockRestore();
-		await peerClient.uploadCredential(provider, { type: "api_key", key: "peer-after-refresh-failure" });
+		await expect(
+			peerClient.uploadCredential(provider, { type: "api_key", key: "peer-after-refresh-failure" }),
+		).rejects.toMatchObject({ status: 400 });
+		await peerClient.uploadCredential(provider, {
+			type: "api_key",
+			key: "peer-after-refresh-failure",
+			origin: oldOrigin,
+		});
 		expect(serverStore!.listAuthCredentials(provider).map(row => row.credential)).toEqual([
 			{ type: "api_key", key: "legacy-unbound", origin: oldOrigin },
 			{ type: "api_key", key: "peer-after-refresh-failure", origin: oldOrigin },

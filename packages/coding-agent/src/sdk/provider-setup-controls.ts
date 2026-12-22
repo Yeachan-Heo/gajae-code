@@ -1,7 +1,6 @@
 import {
 	AuthBrokerOriginBindingUnsupportedError,
 	type CredentialOriginTransition,
-	credentialMatchesOrigin,
 	getBundledProviders,
 	getEnvApiKey,
 	getOAuthProviders,
@@ -510,7 +509,7 @@ export class ProviderSetupControls {
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		return auth.exportSnapshot().credentials.some(row => {
 			if (row.provider !== storageProvider || row.credential.type !== "api_key") return false;
-			if (!credentialMatchesOrigin(row.credential, baseUrl)) return false;
+			if (!auth.credentialMatchesProviderOrigin(provider, row.credential, baseUrl)) return false;
 			if (auth.getStoredApiKeyUsability(provider, row.id) !== true) return false;
 			const rawKey = row.credential.key;
 			if (rawKey.startsWith("!")) return true;
@@ -637,15 +636,27 @@ export class ProviderSetupControls {
 	 * For a query: a stored key row exists that is not already known to yield nothing (a `!command`
 	 * whose last run failed or printed nothing). Runs no command; an unresolved command counts.
 	 */
-	#storedKeyNotKnownUnusable(provider: string): boolean {
+	#storedKeyNotKnownUnusable(provider: string, baseUrl?: string): boolean {
 		const auth = this.#session.modelRegistry.authStorage;
-		return this.#storedKeyRows(provider).some(id => auth.getStoredApiKeyUsability(provider, id) !== false);
+		const activeIds = new Set(this.#storedKeyRows(provider));
+		return auth
+			.exportSnapshot()
+			.credentials.some(
+				row =>
+					activeIds.has(row.id) &&
+					row.credential.type === "api_key" &&
+					auth.credentialMatchesProviderOrigin(provider, row.credential, baseUrl) &&
+					auth.getStoredApiKeyUsability(provider, row.id) !== false,
+			);
 	}
 
 	async #presets(): Promise<ProviderPresetSummary[]> {
 		const configured = await readModelsConfigProviders(this.#modelsPath());
 		return PROVIDER_PRESETS.map(preset => {
-			const keyStored = this.#storedKeyNotKnownUnusable(preset.providerId);
+			const keyStored = this.#storedKeyNotKnownUnusable(
+				preset.providerId,
+				preset.baseUrl ?? configured[preset.providerId]?.baseUrl,
+			);
 			return {
 				id: preset.id,
 				name: preset.name,

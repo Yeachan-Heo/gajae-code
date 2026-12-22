@@ -149,32 +149,38 @@ describe("auth-broker wire surface", () => {
 		);
 	});
 
-	test("broker pins later unbound uploads to the last bound provider origin", async () => {
+	test("broker binds legacy rows and requires explicit origins for later uploads", async () => {
 		const client = new AuthBrokerClient({ url: handle!.url, token });
 		const provider = "litellm";
+		const oldOrigin = "https://old.litellm.example.test";
+		const newOrigin = "https://new.litellm.example.test";
 		await storage!.set(provider, { type: "api_key", key: "legacy-key" });
-		expect(await client.bindCredentialsToOrigin(provider, "https://old.litellm.example.test/v1")).toEqual({
-			bound: 1,
-		});
-		await client.uploadCredential(provider, { type: "api_key", key: "concurrent-key" });
+		expect(await client.bindCredentialsToOrigin(provider, `${oldOrigin}/v1`)).toEqual({ bound: 1 });
+		await expect(client.uploadCredential(provider, { type: "api_key", key: "concurrent-key" })).rejects.toMatchObject(
+			{
+				status: 400,
+			},
+		);
+		await client.uploadCredential(provider, { type: "api_key", key: "concurrent-key", origin: newOrigin });
 		let rows = store!.listAuthCredentials(provider);
 		expect(
 			rows.find(row => row.credential.type === "api_key" && row.credential.key === "concurrent-key")?.credential
 				.origin,
-		).toBe("https://old.litellm.example.test");
-		await client.replaceCredentials(provider, [{ type: "api_key", key: "replacement-key" }]);
+		).toBe(newOrigin);
+		await expect(
+			client.replaceCredentials(provider, [{ type: "api_key", key: "replacement-key" }]),
+		).rejects.toMatchObject({ status: 400 });
+		await client.replaceCredentials(provider, [{ type: "api_key", key: "replacement-key", origin: newOrigin }]);
 		rows = store!.listAuthCredentials(provider);
-		expect(
-			rows.find(row => row.credential.type === "api_key" && row.credential.key === "replacement-key")?.credential
-				.origin,
-		).toBe("https://old.litellm.example.test");
+		expect(rows.map(row => row.credential)).toEqual([{ type: "api_key", key: "replacement-key", origin: newOrigin }]);
 	});
 
-	test("broker restores a persisted provider origin pin after restart and keeps originless uploads off the new endpoint", async () => {
+	test("broker keeps the explicit-origin requirement after restart without reusing the prior endpoint", async () => {
 		const provider = "moved-restart";
 		const oldBase = "https://old.moved.example.test/v1";
 		const oldOrigin = "https://old.moved.example.test";
 		const newBase = "https://new.moved.example.test/v1";
+		const newOrigin = "https://new.moved.example.test";
 		await storage!.set(provider, { type: "api_key", key: "legacy-moved" });
 		const firstClient = new AuthBrokerClient({ url: handle!.url, token });
 		expect(await firstClient.bindCredentialsToOrigin(provider, oldBase)).toEqual({ bound: 1 });
@@ -197,12 +203,21 @@ describe("auth-broker wire surface", () => {
 			});
 			try {
 				const client = new AuthBrokerClient({ url: restartedHandle.url, token });
-				await client.uploadCredential(provider, { type: "api_key", key: "post-restart-originless" });
+				await expect(
+					client.uploadCredential(provider, { type: "api_key", key: "post-restart-originless" }),
+				).rejects.toMatchObject({ status: 400 });
+				await client.uploadCredential(provider, {
+					type: "api_key",
+					key: "post-restart-explicit",
+					origin: newOrigin,
+				});
 				expect(restartedStore.listAuthCredentials(provider).map(row => row.credential)).toEqual([
 					{ type: "api_key", key: "legacy-moved", origin: oldOrigin },
-					{ type: "api_key", key: "post-restart-originless", origin: oldOrigin },
+					{ type: "api_key", key: "post-restart-explicit", origin: newOrigin },
 				]);
-				expect(await restartedStorage.getApiKey(provider, undefined, { baseUrl: newBase })).toBeUndefined();
+				expect(await restartedStorage.getApiKey(provider, undefined, { baseUrl: newBase })).toBe(
+					"post-restart-explicit",
+				);
 				expect(await restartedStorage.getApiKey(provider, undefined, { baseUrl: oldBase })).toBe("legacy-moved");
 			} finally {
 				await restartedHandle.close();
