@@ -16,6 +16,8 @@ import { BASH_SHELL_WORKER_ARG, isHelperArgv } from "../src/exec/bash-shell-work
 import { isolatedShellWorkerArgv } from "../src/exec/isolated-shell";
 import { exportSessionToHtml } from "../src/export/html";
 import { resolveTaskRepositoryBinding } from "../src/gjc-runtime/repository-binding";
+import { CommandController } from "../src/modes/controllers/command-controller";
+import type { InteractiveModeContext } from "../src/modes/types";
 import { SessionManager } from "../src/session/session-manager";
 import { handleTodoAcp } from "../src/slash-commands/helpers/todo";
 import type { SlashCommandRuntime } from "../src/slash-commands/types";
@@ -301,6 +303,19 @@ await resolveAwsCredentials({ profile: "probe" });
 				await expect(
 					exportSessionToHtml(session, undefined, `${parent}/into-root/../../root/x.html`),
 				).rejects.toThrow("confined session root");
+				const exit = spyOn(process, "exit").mockImplementation((): never => {
+					throw new Error("exit");
+				});
+				const stderr = spyOn(console, "error").mockImplementation(() => {});
+				try {
+					for (const file of ["TODO.md", "reports/secret.md"]) {
+						await expect(processFileArguments([path.join(root, file)])).rejects.toThrow("exit");
+						expect(String(stderr.mock.lastCall?.[0])).toContain("confined session root");
+					}
+				} finally {
+					stderr.mockRestore();
+					exit.mockRestore();
+				}
 				await expect(todo("export")).rejects.toThrow("confined session root");
 				await todo("import");
 				expect(output.at(-1)).toContain("confined session root");
@@ -320,8 +335,40 @@ await resolveAwsCredentials({ profile: "probe" });
 				expect(await resolvePromptInput(path.join(root, "notes.md"), "system prompt")).toBe("notes");
 				expect((await processFileArguments([path.join(root, "notes.md")])).text).toContain("notes");
 				expect(await resolvePromptInput("Be brief.", "system prompt")).toBe("Be brief.");
+				const cwd = process.cwd();
+				process.chdir(root); // prompt text is a relative path to the check
+				try {
+					for (const text of ["Answer briefly. ".repeat(40), "Use src/a or src/b. ".repeat(80)]) {
+						expect(await resolvePromptInput(text, "system prompt")).toBe(text);
+					}
+				} finally {
+					process.chdir(cwd);
+				}
+				// Beneath the root: a missing name and a directory are the prompt's own text.
+				for (const text of ["missing", "docs"]) {
+					const input = path.join(root, text);
+					expect(await resolvePromptInput(input, "system prompt")).toBe(input);
+				}
 			} finally {
 				await session.close();
+			}
+		});
+	});
+
+	it("opens an export in the browser only outside a confined root", async () => {
+		await withRoot(async (root, parent) => {
+			WorkspaceConfinement.forRoot(root);
+			for (const [file, opened] of [
+				[path.join(root, "session.html"), 0],
+				[path.join(parent, "session.html"), 1],
+			] as const) {
+				const controller = new CommandController({
+					session: { exportToHtml: async () => file },
+					showStatus: () => {},
+				} as unknown as InteractiveModeContext);
+				const open = spyOn(controller, "openInBrowser").mockImplementation(() => {});
+				await controller.handleExportCommand(`/export ${file}`);
+				expect(open, file).toHaveBeenCalledTimes(opened);
 			}
 		});
 	});
@@ -410,6 +457,7 @@ await resolveAwsCredentials({ profile: "probe" });
 				["GIT_ASKPASS", path.join(root, "askpass")],
 				["TMPDIR", path.join(root, "tmp")],
 				["TMPDIR", "tmp"],
+				["TMUX_TMPDIR", "tmp"],
 			]) {
 				expect(refusal({ PATH: "/usr/bin", [name]: value }), name).toContain(name);
 			}

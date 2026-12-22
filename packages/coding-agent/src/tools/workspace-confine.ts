@@ -518,6 +518,7 @@ const SINGLE_PATH_VARIABLES = new Set([
 	"AWS_SHARED_CREDENTIALS_FILE",
 	"BASH_ENV",
 	"BUN_RUNTIME_TRANSPILER_CACHE_PATH",
+	"CLOUDSDK_CONFIG",
 	"GH_CONFIG_DIR",
 	"GIT_CONFIG_GLOBAL",
 	"GOOGLE_APPLICATION_CREDENTIALS",
@@ -525,6 +526,7 @@ const SINGLE_PATH_VARIABLES = new Set([
 	"TEMP",
 	"TMP",
 	"TMPDIR",
+	"TMUX_TMPDIR",
 	"ZDOTDIR",
 ]);
 
@@ -553,8 +555,8 @@ function searchDenied(directory: string): boolean {
  * directories whose full path is too long to look up.
  */
 function lookUpName(directory: string, name: string): { target: string } | "other" | "missing" | "unreadable" {
-	// macOS volumes allow 255 UTF-16 units in a name (measured), Linux fewer.
-	if (name.length > 255) return "missing";
+	// macOS volumes allow 255 UTF-16 units in a name, counted composed (measured); Linux fewer.
+	if (name.normalize("NFC").length > 255) return "missing";
 	const file = path.join(directory, name);
 	try {
 		return { target: fsSync.readlinkSync(file) };

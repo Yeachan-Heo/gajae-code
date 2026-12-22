@@ -2,7 +2,6 @@
  * System prompt construction and project context loading
  */
 
-import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentTool } from "@gajae-code/agent-core";
@@ -196,11 +195,20 @@ export async function resolvePromptInput(input: string | undefined, description:
 		return input;
 	}
 
-	// A file in a confined root is read without following a link the model placed there. A
-	// refusal is an error: the path must not be taken for the prompt itself.
-	if (await fs.lstat(input).catch(() => undefined)) {
-		const confinement = WorkspaceConfinement.forUserPath(input);
-		if (confinement) return (await confinement.readFile(path.resolve(input))).toString("utf8");
+	// In a confined root only the pinned walk may open the path: by name, a link the model
+	// creates between a check and the read would be followed.
+	const confinement = WorkspaceConfinement.forUserPath(input);
+	if (confinement) {
+		// Too long to name a file, so it is the prompt itself.
+		const longName = input.split(path.sep).some(part => part.normalize("NFC").length > 255);
+		if (longName || Buffer.byteLength(path.resolve(input)) >= 1024) return input;
+		try {
+			return (await confinement.readFile(path.resolve(input))).toString("utf8");
+		} catch (error) {
+			// No such file, so the input is the prompt itself.
+			if (["ENOENT", "ENOTDIR", "EISDIR", "ENAMETOOLONG"].some(code => hasFsCode(error, code))) return input;
+			throw error;
+		}
 	}
 
 	try {

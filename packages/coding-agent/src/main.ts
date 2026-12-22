@@ -1166,6 +1166,9 @@ function confinedForkRootRefusal(
 		: confinedRootMismatch(sourceScope.cwd, launchRoot);
 }
 
+export const CONFINE_EXPORT_ERROR =
+	"--confine cannot be combined with --export, which starts no session. Run the export without --confine, in a directory you trust.";
+
 export const CONFINE_WORKTREE_ERROR =
 	"--confine cannot be combined with --worktree: linked worktrees use external Git metadata outside the confined directory. Omit --worktree and use a standalone checkout for confinement, or omit --confine.";
 
@@ -2113,6 +2116,16 @@ export async function maybeAutoChdir(parsed: Pick<Args, "allowHome" | "cwd" | "c
 	}
 }
 
+/** {@link resolvePromptInput} for a launch argument: a file that may not be read ends the launch with its reason. */
+async function resolvePromptArgument(input: string | undefined, description: string): Promise<string | undefined> {
+	try {
+		return await resolvePromptInput(input, description);
+	} catch (error) {
+		process.stderr.write(`${chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`)}\n`);
+		process.exit(1);
+	}
+}
+
 async function buildSessionOptions(
 	parsed: Args,
 	scopedModels: ScopedModel[],
@@ -2136,9 +2149,9 @@ async function buildSessionOptions(
 	if (parsed.noMcp === true) options.enableMcpAutoload = false;
 
 	const systemPromptSource = parsed.systemPrompt;
-	const resolvedSystemPrompt = await resolvePromptInput(systemPromptSource, "system prompt");
+	const resolvedSystemPrompt = await resolvePromptArgument(systemPromptSource, "system prompt");
 	const appendPromptSource = parsed.appendSystemPrompt ?? (await discoverAppendSystemPromptFile());
-	const resolvedAppendPrompt = await resolvePromptInput(appendPromptSource, "append system prompt");
+	const resolvedAppendPrompt = await resolvePromptArgument(appendPromptSource, "append system prompt");
 
 	if (sessionManager) {
 		options.sessionManager = sessionManager;
@@ -2724,6 +2737,11 @@ export async function runRootCommand(
 	}
 	if (parsedArgs.confine && parsedArgs.mode === "acp") {
 		process.stderr.write(`${CONFINE_ACP_ERROR}\n`);
+		if (!deps.suppressProcessExit) process.exitCode = 1;
+		return;
+	}
+	if (parsedArgs.confine && parsedArgs.export) {
+		process.stderr.write(`${CONFINE_EXPORT_ERROR}\n`);
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		return;
 	}
