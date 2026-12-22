@@ -360,7 +360,7 @@ async function exposeRecoverablePatch(
 			);
 		}
 		await writeStderr(
-			`Recoverable patch is unavailable for ${sanitizeDisplayLine(result.workspace)} (${sanitizeText(result.reason)})\n`,
+			`Recoverable patch is unavailable for ${sanitizeDisplayLine(result.workspace)} (${sanitizeDisplayLine(result.reason)})\n`,
 		);
 		return;
 	}
@@ -368,7 +368,7 @@ async function exposeRecoverablePatch(
 		if (mode === "json") {
 			write(`${JSON.stringify({ type: "recoverable_patch", status: "collection-failed", error: result.error })}\n`);
 		}
-		await writeStderr(`Recoverable patch collection failed: ${sanitizeText(result.error)}\n`);
+		await writeStderr(`Recoverable patch collection failed: ${sanitizeDisplayLine(result.error)}\n`);
 		return;
 	}
 	if (result.status === "empty") {
@@ -775,6 +775,7 @@ function isPositivelyReadOnlyCommand(command: string): boolean {
 		const commandName = segment[index];
 		if (commandName === undefined) return false;
 		const basename = commandName.slice(commandName.lastIndexOf("/") + 1);
+		if (basename === "cd") continue;
 		if (READ_ONLY_COMMAND_NAMES.has(basename)) continue;
 		if (basename === "git") {
 			const args = segment.slice(index + 1);
@@ -938,6 +939,26 @@ function commandWritePathCandidates(command: string): string[] {
 			if (positional.length >= 2) addCandidate(positional[positional.length - 1]!);
 		} else if (name === "dd") {
 			for (const arg of args) if (arg.startsWith("of=")) addCandidate(arg.slice(3));
+		} else if (name === "git") {
+			let gitDir: string | undefined;
+			for (let index = 0; index < args.length; index += 1) {
+				const arg = args[index]!;
+				if (arg === "-C" && index + 1 < args.length) {
+					const dir = args[index + 1]!;
+					gitDir = gitDir === undefined ? dir : path.join(gitDir, dir);
+					index += 1;
+					continue;
+				}
+				let target: string | undefined;
+				if (arg === "--output") {
+					target = args[index + 1];
+					index += 1;
+				} else if (arg.startsWith("--output=")) {
+					target = arg.slice("--output=".length);
+				}
+				if (target === undefined || target.length === 0) continue;
+				addCandidate(gitDir !== undefined && !path.isAbsolute(target) ? path.join(gitDir, target) : target);
+			}
 		} else if (
 			name === "sed" &&
 			args.some(arg => arg === "-i" || arg.startsWith("-i") || arg === "--in-place" || arg.startsWith("--in-place="))
@@ -1113,14 +1134,30 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 				for (const command of commands) {
 					const writeContext = resolveCommandWriteCwd(command, commandBaseCwd);
 					const candidates = commandWritePathCandidates(command);
-					if (writeContext.unresolvedCd && candidates.length > 0) {
+					const commandReadOnly = isPositivelyReadOnlyCommand(command);
+					const hasCd = containsCdCommand(command);
+					if (!commandReadOnly && writeContext.unresolvedCd) {
 						markRecoverableScopeIncomplete(
 							sessionCwd,
 							"relative write target after a shell cd cannot be attributed to a workspace",
 						);
 					}
+					if (
+						!commandReadOnly &&
+						!writeContext.unresolvedCd &&
+						path.resolve(writeContext.cwd) !== path.resolve(commandBaseCwd)
+					) {
+						// A leading resolved cd changes the effective write scope even when the
+						// command itself is opaque (no recognizable writer or redirection target).
+						targets.push({ target: writeContext.cwd, baseCwd: commandBaseCwd });
+					}
 					for (const target of candidates) {
 						targets.push({ target, baseCwd: writeContext.cwd });
+					}
+					if (!commandReadOnly && candidates.length === 0 && !hasCd) {
+						// An opaque non-read-only command with no attributable target can write
+						// outside the tracked repository; never report a complete result.
+						markRecoverableScopeIncomplete(sessionCwd, "command effects could not be attributed to a workspace");
 					}
 				}
 				for (const { target, baseCwd } of targets) trackRecoverableBaselineForToolPath(target, baseCwd);

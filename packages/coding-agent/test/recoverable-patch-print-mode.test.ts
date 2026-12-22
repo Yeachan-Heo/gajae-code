@@ -1256,4 +1256,121 @@ describe("print-mode recoverable patch on exhausted 429", () => {
 		expect(recovered).toMatchObject({ type: "recoverable_patch", status: "unavailable", workspace: outer });
 		expect(streams.stderr.join("")).toContain("Recoverable patch is unavailable");
 	});
+
+	it("tracks another repository baseline for an opaque writer after a leading cd", async () => {
+		const repoA = initRepo();
+		const repoB = initRepo();
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		const streams = installStreamMocks();
+		let tracking: ReturnType<typeof createTrackingSession>;
+		tracking = createTrackingSession({
+			cwd: repoA,
+			onPrompt: async append => {
+				const agent = (
+					tracking.session as unknown as {
+						agent: { beforeToolCall?: (context: unknown, signal?: AbortSignal) => unknown };
+					}
+				).agent;
+				const script = JSON.stringify("require('node:fs').writeFileSync('tracked.txt', 'line-1\\nrun-edit\\n')");
+				const command = `cd ${JSON.stringify(repoB)} && bun -e ${script}`;
+				agent.beforeToolCall?.({ toolCall: { name: "bash" }, args: { command } }, undefined);
+				execFileSync("bash", ["-c", command], { cwd: repoA, stdio: "ignore" });
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "json", initialMessage: "opaque edit repo B" });
+
+		expect(process.exitCode).toBe(1);
+		expect(existsSync(patchPath)).toBe(true);
+		expect(readFileSync(patchPath, "utf8")).toContain("+run-edit");
+		const events = streams.stdout
+			.join("")
+			.split("\n")
+			.filter(Boolean)
+			.map(line => JSON.parse(line) as Record<string, unknown>);
+		const recovered = events.find(event => event.type === "recoverable_patch");
+		expect(recovered).toMatchObject({ type: "recoverable_patch", status: "patch", workspace: repoB });
+	});
+
+	it("tracks a git diff --output target as a recovery scope", async () => {
+		const repoA = initRepo();
+		const repoB = initRepo();
+		const output = path.join(repoB, "out.patch");
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		const streams = installStreamMocks();
+		let tracking: ReturnType<typeof createTrackingSession>;
+		tracking = createTrackingSession({
+			cwd: repoA,
+			onPrompt: async append => {
+				const agent = (
+					tracking.session as unknown as {
+						agent: { beforeToolCall?: (context: unknown, signal?: AbortSignal) => unknown };
+					}
+				).agent;
+				const command = `git -C ${JSON.stringify(repoB)} diff --output=${JSON.stringify(output)}`;
+				agent.beforeToolCall?.({ toolCall: { name: "bash" }, args: { command } }, undefined);
+				execFileSync("bash", ["-c", command], { cwd: repoA, stdio: "ignore" });
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "json", initialMessage: "git diff output repo B" });
+
+		expect(process.exitCode).toBe(1);
+		expect(existsSync(patchPath)).toBe(true);
+		expect(readFileSync(patchPath, "utf8")).toContain("out.patch");
+		const events = streams.stdout
+			.join("")
+			.split("\n")
+			.filter(Boolean)
+			.map(line => JSON.parse(line) as Record<string, unknown>);
+		const recovered = events.find(event => event.type === "recoverable_patch");
+		expect(recovered).toMatchObject({ type: "recoverable_patch", status: "patch", workspace: repoB });
+	});
+
+	it("keeps collection failure stderr on one line for filenames containing LF", async () => {
+		if (process.platform === "win32") return;
+		const repo = initRepo();
+		const forged = path.join(repo, "bad\nforged.txt");
+		writeFileSync(forged, "");
+		truncateSync(forged, MAX_RECOVERABLE_BASELINE_FILE_BYTES + 1);
+		const streams = installStreamMocks();
+		const tracking = createTrackingSession({
+			cwd: repo,
+			onPrompt: append => {
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "json", initialMessage: "fail with oversized ignored name" });
+
+		expect(process.exitCode).toBe(1);
+		const stderr = streams.stderr.join("");
+		expect(stderr).toContain("Recoverable patch collection failed:");
+		expect(stderr.split("\n").some(line => line.startsWith("forged.txt"))).toBe(false);
+	});
 });

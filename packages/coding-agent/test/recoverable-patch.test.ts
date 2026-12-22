@@ -1016,4 +1016,67 @@ describe("recovery temp containment and snapshot budgets", () => {
 			disposeRecoverablePatchBaseline(baseline);
 		}
 	});
+
+	test("fails collection closed when a tracked path has a symlinked ancestor", () => {
+		const repo = initRepo();
+		mkdirSync(path.join(repo, "nested"));
+		writeFileSync(path.join(repo, "nested", "key"), "baseline\n");
+		git(repo, ["add", "."]);
+		git(repo, ["commit", "-qm", "nested tracked file"]);
+		const external = tempDir("external-secret");
+		writeFileSync(path.join(external, "key"), "external-secret\n");
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			rmSync(path.join(repo, "nested"), { recursive: true, force: true });
+			symlinkSync(external, path.join(repo, "nested"));
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("collection-failed");
+			if (result.status === "collection-failed") {
+				expect(result.error).toContain("symlinked ancestor");
+			}
+			expect(JSON.stringify(result)).not.toContain("external-secret");
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test("includes a file first created under an ignored path after baseline", () => {
+		const repo = initRepo();
+		writeFileSync(path.join(repo, ".gitignore"), "*.log\n");
+		git(repo, ["add", ".gitignore"]);
+		git(repo, ["commit", "-qm", "ignore logs"]);
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			writeFileSync(path.join(repo, "debug.log"), "run log\n");
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("patch");
+			if (result.status === "patch") {
+				expect(result.files).toEqual(["debug.log"]);
+				expect(result.patch).toContain("+run log");
+			}
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test("fails collection closed for a tracked pathname with invalid UTF-8 bytes", () => {
+		if (process.platform === "win32") return;
+		const repo = initRepo();
+		const badName = Buffer.concat([Buffer.from("bad-"), Buffer.from([0xff]), Buffer.from(".txt")]);
+		const badPath = Buffer.concat([Buffer.from(`${repo}${path.sep}`), badName]);
+		nodeFs.writeFileSync(badPath, "baseline\n");
+		git(repo, ["add", "-A"]);
+		git(repo, ["commit", "-qm", "invalid utf8 pathname"]);
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			nodeFs.writeFileSync(badPath, "run-edit\n");
+			const result = collectRecoverablePatch(baseline);
+			expect(result.status).toBe("collection-failed");
+			if (result.status === "collection-failed") {
+				expect(result.error).toContain("UTF-8");
+			}
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
 });

@@ -219,8 +219,43 @@ function sha256(input: string | Buffer): string {
 	return createHash("sha256").update(input).digest("hex");
 }
 
-function splitNulPaths(output: string): string[] {
-	return output.split("\0").filter(Boolean);
+function gitBuffer(workspace: string, args: string[], env?: Record<string, string | undefined>): Buffer {
+	assertInertReadGit();
+	return execFileSync(resolveTrustedGit().binary, [...NEUTRAL_GIT_CONFIG_ARGS, ...args], {
+		env: trustedGitEnv(env),
+		cwd: workspace,
+		encoding: "buffer",
+		stdio: ["ignore", "pipe", "pipe"],
+		maxBuffer: 64 * 1024 * 1024,
+	});
+}
+
+function decodeGitPath(bytes: Buffer): string {
+	const decoded = bytes.toString("utf8");
+	// A lossy decode would address a different pathname (or silently skip a file);
+	// fail collection closed instead of omitting a Git-visible change.
+	if (!Buffer.from(decoded, "utf8").equals(bytes)) {
+		throw new Error("Git reported a pathname that is not valid UTF-8; refusing lossy recovery collection.");
+	}
+	return decoded;
+}
+
+/**
+ * Read NUL-delimited Git pathname output as bytes and strictly decode each path.
+ * Ordinary split(" ") on a UTF-8 string would turn an invalid filename byte into
+ * U+FFFD and then target a different (usually missing) path on disk.
+ */
+function gitPaths(workspace: string, args: string[], env?: Record<string, string | undefined>): string[] {
+	const output = gitBuffer(workspace, args, env);
+	const paths: string[] = [];
+	let start = 0;
+	for (let index = 0; index < output.length; index += 1) {
+		if (output[index] !== 0) continue;
+		if (index > start) paths.push(decodeGitPath(output.subarray(start, index)));
+		start = index + 1;
+	}
+	if (start < output.length) paths.push(decodeGitPath(output.subarray(start)));
+	return paths;
 }
 
 /**
@@ -443,6 +478,38 @@ function inspectWorkspacePath(root: string, rel: string, maxFileBytes?: number):
 		if (!info.isDirectory()) return { kind: "missing" };
 	}
 	return pathSnapshot(absolute, maxFileBytes);
+}
+
+/**
+ * Reject any tracked path whose ancestor is a symlink/reparse point before a Git
+ * worktree read. `lstat` each ancestor once per collection; missing ancestors are
+ * fine (the tracked path is deleted), but an ancestor symlink fails closed.
+ */
+function assertNoSymlinkedAncestors(root: string, paths: readonly string[]): void {
+	const checked = new Set<string>();
+	for (const rel of paths) {
+		const absolute = path.resolve(root, rel);
+		const relative = path.relative(root, absolute);
+		if (relative.length === 0 || !isPathWithinRelative(relative)) {
+			throw new Error(`path escapes workspace: ${rel}`);
+		}
+		const parts = relative.split(path.sep);
+		let current = root;
+		for (const part of parts.slice(0, -1)) {
+			current = path.join(current, part);
+			if (checked.has(current)) continue;
+			let info: Stats;
+			try {
+				info = fs.lstatSync(current);
+			} catch (error) {
+				if (isMissingFsError(error)) break;
+				throw error;
+			}
+			if (info.isSymbolicLink()) throw new Error(`symlinked ancestor for ${rel}`);
+			if (!info.isDirectory()) break;
+			checked.add(current);
+		}
+	}
 }
 
 interface DiffScratch {
@@ -669,7 +736,7 @@ export function captureRecoverablePatchBaseline(workspace: string): RecoverableP
 		try {
 			// Names only, with ignored directories collapsed by `--directory`: a path that
 			// was already present but ignored must not be mistaken for a run-created file.
-			const ignoredOutput = git(repoRoot, [
+			const ignoredOutput = gitPaths(repoRoot, [
 				"ls-files",
 				"--others",
 				"--ignored",
@@ -678,16 +745,16 @@ export function captureRecoverablePatchBaseline(workspace: string): RecoverableP
 				"-z",
 				"--full-name",
 			]);
-			for (const rel of splitNulPaths(ignoredOutput)) ignored.add(rel);
+			for (const rel of ignoredOutput) ignored.add(rel);
 		} catch (error) {
 			captureError = errorMessage(error);
 		}
 	}
 	if (captureError === undefined) {
 		try {
-			const output = git(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z", "--full-name"]);
+			const output = gitPaths(repoRoot, ["ls-files", "--others", "--exclude-standard", "-z", "--full-name"]);
 			let snapshotBytes = 0;
-			for (const rel of splitNulPaths(output)) {
+			for (const rel of output) {
 				try {
 					// Inspect without following symlinks (including ancestors) and without
 					// opening special files: an untracked FIFO or device would block forever.
@@ -891,6 +958,12 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 		const baselineUntrackedExcludes = [...baseline.untracked.keys()].map(rel => `:(exclude,literal)${rel}`);
 		const trackedSpec = ["--", ".", ...baselineUntrackedExcludes];
 
+		// Validate every baseline-tracked path before Git reads the worktree. A parent
+		// directory replaced by a symlink to an external directory must fail collection
+		// closed before `git diff` can include external contents.
+		const trackedPaths = gitPaths(root, ["ls-tree", "-r", "-z", "--name-only", baseline.baselineRef], collectionEnv);
+		assertNoSymlinkedAncestors(root, trackedPaths);
+
 		const tracked = git(
 			root,
 			["diff", ...DIFF_FLAGS, "--binary", baseline.baselineRef, ...trackedSpec],
@@ -898,24 +971,47 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 		);
 		if (tracked.trim().length > 0) {
 			parts.push(tracked.endsWith("\n") ? tracked : `${tracked}\n`);
-			const names = splitNulPaths(
-				git(
-					root,
-					["diff", "--name-only", "-z", ...DIFF_FLAGS, baseline.baselineRef, ...trackedSpec],
-					collectionEnv,
-				),
+			const names = gitPaths(
+				root,
+				["diff", "--name-only", "-z", ...DIFF_FLAGS, baseline.baselineRef, ...trackedSpec],
+				collectionEnv,
 			);
 			for (const name of names) files.add(name);
 		}
 
 		const currentUntracked = new Set(
-			splitNulPaths(git(root, ["ls-files", "--others", "--exclude-standard", "-z", "--full-name"], collectionEnv)),
+			gitPaths(root, ["ls-files", "--others", "--exclude-standard", "-z", "--full-name"], collectionEnv),
 		);
-		const candidates = [...new Set([...baseline.untracked.keys(), ...currentUntracked])].sort();
+		// A file first created after baseline under an ignore rule is absent from both
+		// baseline inventories. Include newly appearing ignored paths as run-created
+		// candidates; paths already covered by the baseline ignore inventory stay
+		// excluded so pre-existing ignored contents are never emitted.
+		const runCreatedIgnored = new Set<string>();
+		for (const entry of gitPaths(
+			root,
+			["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z", "--full-name"],
+			collectionEnv,
+		)) {
+			if (baselineIgnoredPath(baseline.ignored, entry)) continue;
+			if (entry.endsWith("/")) {
+				for (const rel of gitPaths(
+					root,
+					["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--full-name", "--", entry],
+					collectionEnv,
+				)) {
+					if (!baselineIgnoredPath(baseline.ignored, rel) && !baseline.untracked.has(rel)) {
+						runCreatedIgnored.add(rel);
+					}
+				}
+			} else if (!baseline.untracked.has(entry)) {
+				runCreatedIgnored.add(entry);
+			}
+		}
+		const candidates = [...new Set([...baseline.untracked.keys(), ...currentUntracked, ...runCreatedIgnored])].sort();
 		let collectionBytes = 0;
 		for (const rel of candidates) {
 			const entry = baseline.untracked.get(rel);
-			const present = currentUntracked.has(rel);
+			const present = currentUntracked.has(rel) || runCreatedIgnored.has(rel);
 			// Enforce both per-file and aggregate budgets before reading any snapshot so a
 			// large or sparse file created after baseline capture cannot exhaust memory.
 			const allowance = Math.max(
