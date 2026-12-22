@@ -24,6 +24,10 @@ export interface TerminalAbortInput {
 	scope?: AbortScope;
 	/** Broker-authorized local override; public SDK callers cannot grant this authority. */
 	operator?: boolean;
+	/** Active SDK turn identity this abort is bound to at effect admission. */
+	expectedTurnId?: string;
+	/** Monotonic awaited-hold boundary generation this abort is bound to at effect admission. */
+	expectedHoldGeneration?: number;
 }
 export type ControlInput = Record<string, unknown>;
 

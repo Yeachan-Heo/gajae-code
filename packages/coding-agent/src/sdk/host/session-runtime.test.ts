@@ -2757,6 +2757,153 @@ describe("SessionSdkSessionRuntime", () => {
 		}
 	});
 
+	test("SDK-only host enforces conditional terminal turn.abort turn and hold generation at admission", async () => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-conditional-abort-"));
+		const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+		const api = {
+			on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+				handlers.set(event, handler);
+			},
+			sendUserMessage: async (_content: string, options: { onPreflightAcceptCommit?: () => Promise<void> }) => {
+				await options?.onPreflightAcceptCommit?.();
+				await neverSettlingPromise();
+			},
+		} as unknown as ExtensionAPI;
+		const transport = memoryTransport();
+		const reconciliationStore = createReconciliationStore({
+			sessionFile: path.join(cwd, "session.json"),
+			sessionId: transport.sessionId,
+		});
+		const seamCalls: Array<{ handle: string; scope: string }> = [];
+		createTestRuntimeExtension(api, {
+			agentDir: cwd,
+			createTransport: async () => transport,
+			terminalAbortSeams: {
+				getReconciliationStore: () => reconciliationStore,
+				getTerminalTurnEpoch: () => 7,
+				getActivePromptHandle: () => "conditional-handle",
+				getActivePromptOwnerConnectionId: () => "client",
+				cancelPendingPreflightForTerminalAbort: () => {},
+				abortPromptAndWaitWithTerminal: async (handle, options) => {
+					seamCalls.push({ handle, scope: options.terminal?.scope ?? "none" });
+					return {
+						status: "settled",
+						terminalScope: { abortedAttemptEpoch: 7, lineageIdHash: "conditional-lineage" },
+					};
+				},
+			},
+		});
+		let sessionEventHandler: ((event: unknown) => void) | undefined;
+		const ctx = {
+			...extensionContext(transport.sessionId, cwd),
+			onSessionEvent: (handler: (event: unknown) => void) => {
+				sessionEventHandler = handler;
+				return () => {
+					if (sessionEventHandler === handler) sessionEventHandler = undefined;
+				};
+			},
+		} as unknown as ExtensionContext;
+		try {
+			await handlers.get("session_start")?.({}, ctx);
+			const waitForFrame = async (id: string) => {
+				const deadline = Date.now() + 15_000;
+				while (!transport.sent.some(frame => frame.id === id)) {
+					if (Date.now() > deadline) throw new Error(`Timed out waiting for control frame ${id}`);
+					await Bun.sleep(20);
+				}
+				return transport.sent.find(frame => frame.id === id) as {
+					ok?: boolean;
+					result?: Record<string, unknown>;
+					error?: Record<string, unknown>;
+				};
+			};
+			transport.feed("client", {
+				type: "control_request",
+				id: "conditional-prompt",
+				operation: "turn.prompt",
+				input: { text: "held turn", holdAwaitedJobs: true },
+			} as SdkFrame);
+			const promptFrame = await waitForFrame("conditional-prompt");
+			const expectedTurnId = promptFrame.result?.turnId;
+			expect(typeof expectedTurnId).toBe("string");
+			await handlers.get("agent_start")?.({ type: "agent_start" }, ctx);
+			sessionEventHandler?.({
+				type: "notice",
+				level: "info",
+				message: "Waiting for awaited jobs.",
+				source: "awaited-jobs-wait",
+			});
+			const abort = async (
+				id: string,
+				key: string,
+				input: { expectedTurnId?: string; expectedHoldGeneration?: number },
+			) => {
+				transport.feed("client", {
+					type: "control_request",
+					id,
+					operation: "turn.abort",
+					input: { mode: "terminal", scope: "owned", ...input },
+					idempotencyKey: key,
+				} as SdkFrame);
+				return await waitForFrame(id);
+			};
+			const mismatched = await abort("conditional-mismatch-turn", "conditional-key-turn", {
+				expectedTurnId: "different-turn",
+				expectedHoldGeneration: 1,
+			});
+			expect(mismatched).toMatchObject({
+				ok: true,
+				result: { turn: "no_effect", terminal: "terminal_no_effect" },
+			});
+			expect(seamCalls).toHaveLength(0);
+			const stopped = await abort("conditional-match", "conditional-key-match", {
+				expectedTurnId: expectedTurnId as string,
+				expectedHoldGeneration: 1,
+			});
+			expect(stopped).toMatchObject({
+				ok: true,
+				result: { turn: "stopped", ownedWork: "stopped" },
+			});
+			expect(seamCalls).toEqual([{ handle: "conditional-handle", scope: "owned" }]);
+			const replayed = await abort("conditional-replay", "conditional-key-match", {
+				expectedTurnId: expectedTurnId as string,
+				expectedHoldGeneration: 1,
+			});
+			expect(replayed).toMatchObject({
+				ok: true,
+				result: { turn: "stopped", ownedWork: "stopped" },
+			});
+			expect(seamCalls).toHaveLength(1);
+			sessionEventHandler?.({
+				type: "notice",
+				level: "info",
+				message: "Awaited job wait released.",
+				source: "awaited-jobs-resume",
+			});
+			const advanced = await abort("conditional-advanced", "conditional-key-advanced", {
+				expectedTurnId: expectedTurnId as string,
+				expectedHoldGeneration: 1,
+			});
+			expect(advanced).toMatchObject({
+				ok: true,
+				result: { turn: "no_effect", terminal: "terminal_no_effect" },
+			});
+			expect(seamCalls).toHaveLength(1);
+			const advancedReplay = await abort("conditional-advanced-replay", "conditional-key-advanced", {
+				expectedTurnId: expectedTurnId as string,
+				expectedHoldGeneration: 1,
+			});
+			expect(advancedReplay).toMatchObject({
+				ok: true,
+				result: { turn: "no_effect", terminal: "terminal_no_effect" },
+			});
+			expect(seamCalls).toHaveLength(1);
+		} finally {
+			await handlers.get("session_shutdown")?.({}, ctx);
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
 	test("SDK-only host correlates a steering-queued prompt when the unwind promotes it to a run", async () => {
 		// Review thread P2: a prompt accepted while the session reports busy
 		// (finished prompt unwinding) is queued as steering with NO pending entry
