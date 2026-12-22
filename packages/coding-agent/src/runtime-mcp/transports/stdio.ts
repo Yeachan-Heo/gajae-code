@@ -58,6 +58,18 @@ function buildMinimalStdioEnv(explicit?: Record<string, string>): Record<string,
 	return { ...env, ...explicit };
 }
 
+/** The final environment a stdio MCP child is spawned with. */
+export function stdioChildEnvironment(
+	config: Pick<MCPStdioServerConfig, "env" | "noInheritEnv">,
+): Record<string, string> {
+	return config.noInheritEnv
+		? buildMinimalStdioEnv(config.env)
+		: {
+				...projectSafeSpawnEnv(),
+				...config.env,
+			};
+}
+
 function combinedOperationAndCleanupFailure(operationError: unknown, cleanupError: unknown): MCPExpectedFailure {
 	return new MCPExpectedFailure(
 		new AggregateError(
@@ -180,12 +192,7 @@ export class StdioTransport implements MCPTransport {
 			cwd: this.config.cwd ?? process.cwd(),
 			registerCleanup: cleanup => this.#registerCleanup(attempt, cleanup),
 		};
-		const env = this.config.noInheritEnv
-			? buildMinimalStdioEnv(this.config.env)
-			: {
-					...projectSafeSpawnEnv(),
-					...this.config.env,
-				};
+		const env = stdioChildEnvironment(this.config);
 		try {
 			this.#assertConnectAttemptActive(attempt);
 			if (this.config.prepareSpawn) launch = await this.config.prepareSpawn(launch);
