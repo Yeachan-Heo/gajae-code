@@ -9,10 +9,10 @@ import {
 	BASH_SHELL_WORKER_ARG,
 	type BashShellWorkerRequest,
 	type BashShellWorkerResponse,
-	helperArgv,
 	type IsolatedShellOptions,
 	type IsolatedShellRunResult,
 } from "./bash-shell-worker-protocol";
+import { helperArgv } from "./helper-argv";
 
 const CLOSE_TIMEOUT_MS = 1_000;
 const STDERR_LIMIT = 8 * 1024;

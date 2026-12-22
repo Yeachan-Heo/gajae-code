@@ -17,7 +17,8 @@ import {
 	selectReleasedPids,
 	signalOwnedProcessAlone,
 } from "./bash-shell-release";
-import { BASH_SHELL_SUPERVISOR_ARG, type BashShellWorkerRequest, helperArgv } from "./bash-shell-worker-protocol";
+import { BASH_SHELL_SUPERVISOR_ARG, type BashShellWorkerRequest } from "./bash-shell-worker-protocol";
+import { helperArgv } from "./helper-argv";
 
 type NativeProcessBindings = { Process: typeof NativeProcess };
 type OwnershipRecord = { pid: number; incarnation: string; darwinUniqueId?: string | null; signature: string };

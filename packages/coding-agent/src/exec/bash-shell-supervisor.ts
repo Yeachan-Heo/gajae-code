@@ -21,8 +21,8 @@ import {
 	BASH_SHELL_RUNTIME_ARG,
 	type BashShellWorkerRequest,
 	type BashShellWorkerResponse,
-	helperArgv,
 } from "./bash-shell-worker-protocol";
+import { helperArgv } from "./helper-argv";
 
 type NativeProcessBindings = { Process: typeof NativeProcess };
 

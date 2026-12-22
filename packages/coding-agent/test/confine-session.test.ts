@@ -350,16 +350,22 @@ describe("--confine CLI launch", () => {
 				expect(refusal(path.join(parent, "sessions"))).toBeUndefined();
 				expect(refusal(path.join(root, ".gjc", "sessions", "x"))).toBeUndefined();
 				expect(refusal(path.join(root, ".GJC", "sessions"))).toBeUndefined();
+				// A link in `.gjc` may stay there or lead outside, but not through a name the model controls.
+				await fs.mkdir(path.join(root, ".gjc"));
+				await fs.symlink("kept", path.join(root, ".gjc", "stays"));
+				await fs.symlink("../link", path.join(root, ".gjc", "through-link"));
+				await fs.symlink(path.join(root, ".gjc", "..", "link"), path.join(parent, "through-gjc"));
+				await fs.symlink(`${root}/.gjc/../link`, path.join(parent, "through-gjc-dotdot"));
+				expect(refusal(path.join(root, ".gjc", "stays"))).toBeUndefined();
+				for (const directory of [
+					path.join(root, ".gjc", "through-link"),
+					path.join(parent, "through-gjc"),
+					path.join(parent, "through-gjc-dotdot"),
+				]) {
+					expect(refusal(directory), directory).toContain("through the confined directory");
+				}
 				if (process.platform === "darwin") {
-					// Another spelling of an in-root link that leads out.
-					const outside = path.join(parent, "sessions-target");
-					await fs.mkdir(outside);
-					await fs.symlink(outside, path.join(root, "leads-out"));
-					const { dev, ino } = await fs.stat(root);
-					expect(refusal(`/.vol/${dev}/${ino}/leads-out`)).toContain("--confine refused");
-					expect(refusal(`/System/Volumes/Data${await fs.realpath(root)}/leads-out`)).toContain(
-						"--confine refused",
-					);
+					expect(refusal(path.join(parent, "ROOT", "link"))).toContain("through the confined directory");
 				}
 				expect(refusal(root)).toContain("is inside the confined directory");
 				expect(refusal(path.join(root, "sessions", "missing"))).toContain("session directory");

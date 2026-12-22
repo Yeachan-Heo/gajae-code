@@ -252,11 +252,13 @@ await resolveAwsCredentials({ profile: "probe" });
 			await fs.symlink(path.join(root, "sub"), toSub);
 			const toDotdot = path.join(parent, "to-dotdot");
 			await fs.symlink("to-sub/../bin", toDotdot);
-			const inRoot = [
+			const refused = [
 				path.join(root, "bin"),
 				"bin",
 				".",
 				"",
+				"../sibling",
+				"~/.dotnet/tools",
 				outside,
 				dangling,
 				through,
@@ -266,17 +268,34 @@ await resolveAwsCredentials({ profile: "probe" });
 			// Other spellings of one directory, also of an in-root link that leads out.
 			if (process.platform === "darwin") {
 				const { dev, ino } = await fs.stat(root);
-				inRoot.push(
+				refused.push(
 					path.join(parent, "ROOT", "out"),
 					`/System/Volumes/Data${root}/out`,
 					`/.vol/${dev}/${ino}/out`,
 					`/.vol/${dev}/${ino}/../root/bin`,
+					`/.nofollow${root}/bin`,
+					`/.resolve/1${root}/bin`,
 				);
 			}
-			inRoot.push("../sibling");
 			// The model can replace `sub` with a link, so a path through it is not safe either.
-			for (const entry of [...inRoot, `${root}/sub/../../elsewhere`]) {
+			for (const entry of [...refused, `${root}/sub/../../elsewhere`]) {
 				expect(refusal({ PATH: `/usr/bin:${entry}` }), JSON.stringify(entry)).toContain("the PATH entry");
+			}
+			if (process.platform === "darwin") {
+				// A relative link and `..` resolve from the inode's real parent after /.vol.
+				const toBin = path.join(parent, "to-bin");
+				await fs.symlink("root/bin", toBin);
+				const link = await fs.lstat(toBin);
+				expect(refusal({ PATH: `/usr/bin:/.vol/${link.dev}/${link.ino}` })).toContain("the PATH entry");
+				// realpath fails on a directory without read permission.
+				const searchOnly = path.join(parent, "search-only");
+				await fs.mkdir(searchOnly);
+				await fs.chmod(searchOnly, 0o111);
+				const throughSearchOnly = refusal({ PATH: `/usr/bin:${searchOnly}/../ROOT/bin` });
+				const searchOnlyItself = refusal({ PATH: `/usr/bin:${searchOnly}` });
+				await fs.chmod(searchOnly, 0o755); // so the fixture can be removed
+				expect(throughSearchOnly).toContain("the PATH entry");
+				expect(searchOnlyItself).toBeUndefined();
 			}
 			const loop = path.join(parent, "loop");
 			await fs.symlink(loop, loop);
@@ -285,7 +304,18 @@ await resolveAwsCredentials({ profile: "probe" });
 			for (const entry of [parent, sibling, `${sibling}/../lib`, loop, `${root}/../sibling`, `${root}-other`]) {
 				expect(refusal({ PATH: `/usr/bin:/bin:${entry}` }), entry).toBeUndefined();
 			}
-			expect(refusal({ PATH: "/usr/bin", GOOGLE_APPLICATION_CREDENTIALS: `${toSub}/../creds` })).toContain("GOOGLE");
+			const google = (file: string) => refusal({ PATH: "/usr/bin", GOOGLE_APPLICATION_CREDENTIALS: file });
+			expect(google(`${toSub}/../creds`)).toContain("GOOGLE");
+			expect(google("creds")).toContain("GOOGLE");
+			// Relative to this process's directory, not to the root.
+			const elsewhere = path.join(parent, "a", "b");
+			await fs.mkdir(elsewhere, { recursive: true });
+			const cwd = spyOn(process, "cwd").mockReturnValue(elsewhere);
+			try {
+				expect(google("../../root/creds")).toContain("GOOGLE");
+			} finally {
+				cwd.mockRestore();
+			}
 			for (const name of ["AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "GOOGLE_APPLICATION_CREDENTIALS"]) {
 				expect(refusal({ PATH: "/usr/bin", [name]: path.join(root, "creds") })).toContain(name);
 				expect(refusal({ PATH: "/usr/bin", [name]: path.join(parent, "creds") })).toBeUndefined();

@@ -467,28 +467,48 @@ const CREDENTIAL_FILE_VARIABLES = [
 	"GOOGLE_APPLICATION_CREDENTIALS",
 ] as const;
 
-function realPathOrSelf(target: string): string {
+/**
+ * macOS path prefixes that name a file by inode or change how links resolve. `..` and
+ * relative links after one do not follow the text, so a path through one is refused.
+ */
+const MAGIC_PATH_NAMES = new Set([".vol", ".nofollow", ".resolve"]);
+
+/** The real path of `target`, or `target` when it is missing; `realRoot` is recognized even where realpath is denied. */
+function canonicalDirectory(target: string, realRoot: string): string {
 	try {
 		return fsSync.realpathSync.native(target);
 	} catch {
-		return target;
+		// realpath needs read permission on macOS; stat does not.
 	}
+	try {
+		const [stat, rootStat] = [target, realRoot].map(file => fsSync.statSync(file, { bigint: true }));
+		if (stat.dev === rootStat.dev && stat.ino === rootStat.ino) return realRoot;
+	} catch {
+		// Missing.
+	}
+	return target;
 }
 
 /**
- * The first name beneath `root` that resolving `target` from `base` looks up, `""` when it
- * ends at the root itself, or `undefined` when it never enters. The model can create or
- * replace every such name, so a link there that leads out again counts too.
+ * Whether resolving `target` from `base` looks up a name beneath `root`, or ends at the
+ * root itself. The model can create or replace every such name, so a link there that leads
+ * out again counts too. With `allowControlDirectory`, names beneath the root's top-level
+ * `.gjc`, which the model cannot change, do not count, but the walk goes on through them.
  *
  * This walks as the kernel does: a link is followed before a later `..` applies. Each
  * directory is compared by its real path, because one directory has many spellings (case,
- * Unicode form, `/System/Volumes/Data`, `/.vol/<device>/<inode>`).
+ * Unicode form, `/System/Volumes/Data`).
  */
-function firstNameInRoot(root: string, base: string, target: string): string | undefined {
-	const realRoot = realPathOrSelf(path.resolve(root));
-	const inRoot = (directory: string) => !relativePathEscapesRoot(path.relative(realRoot, directory));
+function looksUpNameInRoot(root: string, base: string, target: string, allowControlDirectory = false): boolean {
+	const lexicalRoot = path.resolve(root);
+	const realRoot = canonicalDirectory(lexicalRoot, lexicalRoot);
+	const modelControls = (file: string) => {
+		const relative = path.relative(realRoot, file);
+		if (relativePathEscapesRoot(relative)) return false;
+		return !(allowControlDirectory && foldedComponents(relative)[0] === GJC_DIR);
+	};
 	const pending = target.split(path.sep).reverse();
-	let current = path.isAbsolute(target) ? path.sep : realPathOrSelf(path.resolve(base));
+	let current = path.isAbsolute(target) ? path.sep : canonicalDirectory(path.resolve(base), realRoot);
 	let links = 0;
 	while (pending.length > 0) {
 		const part = pending.pop()!;
@@ -497,8 +517,10 @@ function firstNameInRoot(root: string, base: string, target: string): string | u
 			current = path.dirname(current);
 			continue;
 		}
-		if (inRoot(current)) return path.relative(realRoot, path.join(current, part)).split(path.sep)[0];
+		if (MAGIC_PATH_NAMES.has(part.toLowerCase())) return true;
 		const next = path.join(current, part);
+		// Passing through the root itself is fine; ending there is judged below.
+		if (next !== realRoot && modelControls(next)) return true;
 		let link: string | undefined;
 		try {
 			link = fsSync.readlinkSync(next);
@@ -506,15 +528,15 @@ function firstNameInRoot(root: string, base: string, target: string): string | u
 			// Not a link, or missing.
 		}
 		if (link === undefined) {
-			current = realPathOrSelf(next);
+			current = canonicalDirectory(next, realRoot);
 			continue;
 		}
 		// The kernel gives up on longer chains, so nothing is opened through one.
-		if (++links > 40) return undefined;
+		if (++links > 40) return false;
 		pending.push(...link.split(path.sep).reverse());
 		if (path.isAbsolute(link)) current = path.sep;
 	}
-	return inRoot(current) ? path.relative(realRoot, current).split(path.sep)[0] : undefined;
+	return modelControls(current);
 }
 
 /**
@@ -522,9 +544,9 @@ function firstNameInRoot(root: string, base: string, target: string): string | u
  * first, and a relative path may be resolved from the root or from this process's directory.
  */
 function reachesRoot(root: string, target: string): boolean {
-	const bases = path.isAbsolute(target) ? [root] : [...new Set([root, process.cwd()])];
+	const bases = path.isAbsolute(target) ? [root] : [root, process.cwd()];
 	return bases.some(base =>
-		[target, path.resolve(base, target)].some(spelling => firstNameInRoot(root, base, spelling) !== undefined),
+		[...new Set([target, path.resolve(base, target)])].some(spelling => looksUpNameInRoot(root, base, spelling)),
 	);
 }
 
@@ -540,7 +562,12 @@ export function confinedHostEnvironmentRefusal(
 ): string | undefined {
 	for (const entry of env.PATH?.split(path.delimiter) ?? []) {
 		if (path.isAbsolute(entry) && !reachesRoot(root, entry)) continue;
-		return `--confine refused: the PATH entry ${JSON.stringify(entry)} is relative or inside the confined directory ${root}, so the model could replace programs gjc runs outside the sandbox. Remove it from PATH (for example, deactivate a virtual environment) and start again.`;
+		const problem = path.isAbsolute(entry)
+			? `resolves, or may resolve, into the confined directory ${root}`
+			: entry.startsWith("~")
+				? "starts with an unexpanded ~, which makes it relative"
+				: "is empty or relative";
+		return `--confine refused: the PATH entry ${JSON.stringify(entry)} ${problem}, so the model could replace programs gjc runs outside the sandbox. Remove it from PATH or write a full path outside the root (check an active virtual environment, your shell profile, and /etc/paths.d), and start again.`;
 	}
 	for (const name of CREDENTIAL_FILE_VARIABLES) {
 		const file = env[name]?.trim();
@@ -583,9 +610,8 @@ export function confinedStorageRefusal(
 				: `--confine refused: the ${label} (${directory}) is inside the confined directory ${root}. Keep it outside ${root}, \`.gjc\` included.`;
 		}
 	}
-	const entered = firstNameInRoot(root, root, path.resolve(directory));
-	if (entered !== undefined && !(allowControlDirectory && foldedComponents(entered)[0] === GJC_DIR)) {
-		return `--confine refused: the ${label} (${directory}) resolves through the confined directory ${root}, where the model could redirect it. Keep it outside ${root}.`;
+	if (looksUpNameInRoot(root, root, path.resolve(directory), allowControlDirectory)) {
+		return `--confine refused: the ${label} (${directory}) resolves, or may resolve, through the confined directory ${root}, where the model could redirect it. Keep it outside ${root}.`;
 	}
 	for (const candidate of candidates) {
 		const readable = confinedShellReadableLocation(candidate);

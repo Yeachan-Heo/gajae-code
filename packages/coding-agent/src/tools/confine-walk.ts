@@ -12,7 +12,7 @@ import type {
 	grep,
 } from "@gajae-code/natives";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
-import { helperArgv } from "../exec/bash-shell-worker-protocol";
+import { helperArgv } from "../exec/helper-argv";
 import type { BuildDirectoryTreeOptions, DirectoryTree } from "../workspace-tree";
 import { sandboxExecAvailable } from "./confine-sandbox";
 import { confineSourceWorkerRefusal } from "./confine-source-worker";
