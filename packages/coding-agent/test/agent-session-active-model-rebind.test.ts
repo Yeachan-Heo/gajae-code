@@ -1234,6 +1234,67 @@ describe("AgentSession active model rebind after a provider configuration change
 			expect(a.hits.count).toBe(0);
 			expect(b.hits.count).toBe(0);
 		});
+
+		it("refuses a /btw turn when the provider configuration commits during its credential lookup", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			const scope = session.createBtwConversationScope("Answer the side question.");
+
+			const lookupStarted = Promise.withResolvers<void>();
+			const releaseLookup = Promise.withResolvers<void>();
+			const getApiKey = registry.getApiKey.bind(registry);
+			let gated = false;
+			registry.getApiKey = async (model, sessionId, options) => {
+				if (!gated) {
+					gated = true;
+					lookupStarted.resolve();
+					await releaseLookup.promise;
+				}
+				return getApiKey(model, sessionId, options);
+			};
+
+			const asking = session.runEphemeralTurn({ purpose: "btw", turn: { question: "side?", scope } });
+			await lookupStarted.promise;
+			const save = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+			save.release();
+			await save.committing;
+			releaseLookup.resolve();
+
+			await expect(asking).rejects.toThrow(unavailableMessage);
+			expect(a.hits.count).toBe(0);
+			expect(b.hits.count).toBe(0);
+		});
+
+		it("refuses a background ephemeral turn when the provider configuration commits during its credential lookup", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+
+			const lookupStarted = Promise.withResolvers<void>();
+			const releaseLookup = Promise.withResolvers<void>();
+			const getApiKey = registry.getApiKey.bind(registry);
+			let gated = false;
+			registry.getApiKey = async (model, sessionId, options) => {
+				if (!gated) {
+					gated = true;
+					lookupStarted.resolve();
+					await releaseLookup.promise;
+				}
+				return getApiKey(model, sessionId, options);
+			};
+
+			const asking = session.runEphemeralTurn({ promptText: "side?", ircRosterClaim: null });
+			await lookupStarted.promise;
+			const save = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+			save.release();
+			await save.committing;
+			releaseLookup.resolve();
+
+			await expect(asking).rejects.toThrow(unavailableMessage);
+			expect(a.hits.count).toBe(0);
+			expect(b.hits.count).toBe(0);
+		});
 	});
 
 	it("rebinds a row the registry issued even when a refresh replaced it before installation", async () => {

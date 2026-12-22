@@ -27322,6 +27322,22 @@ export class AgentSession {
 	}
 
 	/**
+	 * Synchronous dispatch-boundary guard for a captured model: refuses pending or failed
+	 * catalog commits and any row that is no longer the current catalog binding.
+	 */
+	#assertCapturedModelCurrent(model: Model): void {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) return;
+		if (
+			registry.hasPendingSavedModelCommit() ||
+			registry.hasFailedSavedModelCommit() ||
+			this.#catalogBinding(model) !== "current"
+		) {
+			throw new ModelUnavailableError(model);
+		}
+	}
+
+	/**
 	 * Before a request is admitted, rebind a catalog-owned active model whose row a provider
 	 * configuration change replaced to the current row for the exact same provider/id, or fail
 	 * closed. A stale `Model` would otherwise keep sending to a superseded endpoint. Only the live
@@ -37713,6 +37729,9 @@ export class AgentSession {
 			if (admission) await admission;
 			const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
 			args.signal?.throwIfAborted();
+			const postCredentialAdmission = this.#assertCapturedModelAdmissible(model, args.signal);
+			if (postCredentialAdmission) await postCredentialAdmission;
+			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
 			if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
 			sideAttempt = this.agent.mintSideAttemptScope();
@@ -37756,6 +37775,7 @@ export class AgentSession {
 					signal: args.signal,
 					toolChoice: "none",
 					maintenanceCall: args.maintenanceCall,
+					onProviderDispatch: () => this.#assertCapturedModelCurrent(model),
 				},
 				model.provider,
 				sideScope,
@@ -37763,6 +37783,7 @@ export class AgentSession {
 			args.signal?.throwIfAborted();
 			let replyText = "";
 			this.#assertSessionAdmissionOpen();
+			this.#assertCapturedModelCurrent(model);
 			let assistantMessage: AssistantMessage | undefined;
 			for await (const event of streamSimple(
 				model,
@@ -37896,6 +37917,9 @@ export class AgentSession {
 		// Retain the real lookup, not an abort race that loses its settlement owner.
 		const apiKey = await this.#modelRegistry.getApiKey(model, credentialSessionId);
 		args.signal?.throwIfAborted();
+		const postCredentialAdmission = this.#assertCapturedModelAdmissible(model, args.signal);
+		if (postCredentialAdmission) await postCredentialAdmission;
+		args.signal?.throwIfAborted();
 		if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
 		if (scope.systemPrompt.length === 0) {
 			this.#btwPrefixScopes.delete(scope);
@@ -37905,6 +37929,9 @@ export class AgentSession {
 		// another storage snapshot. Retain this preflight in the existing turn owner.
 		if (args.onProviderCredential) await args.onProviderCredential(apiKey);
 		// Binding can fail, abort, or reenter retirement. None admits a late provider.
+		args.signal?.throwIfAborted();
+		const postCredentialBindingAdmission = this.#assertCapturedModelAdmissible(model, args.signal);
+		if (postCredentialBindingAdmission) await postCredentialBindingAdmission;
 		args.signal?.throwIfAborted();
 		if (scope.systemPrompt.length === 0) {
 			this.#btwPrefixScopes.delete(scope);
@@ -37976,6 +38003,7 @@ export class AgentSession {
 		};
 		const runAttempt = (context: Context, options: SimpleStreamOptions): Promise<BtwAttemptEnd> => {
 			requestSignal.throwIfAborted();
+			this.#assertCapturedModelCurrent(model);
 			const scoped = withAcpWorkspace(scope.model, options, this.sessionManager);
 			const iterator = streamSimple(scope.model, context, scoped)[Symbol.asyncIterator]();
 			const consumption = consume(iterator);
@@ -38011,6 +38039,7 @@ export class AgentSession {
 				streamMaxRetries: 0,
 				streamFirstEventTimeoutMs: 0,
 				attemptScope: sideAttempt.scope,
+				onProviderDispatch: () => this.#assertCapturedModelCurrent(model),
 			};
 			const end = await runAttempt(context, options);
 			requestSignal.throwIfAborted();
@@ -38059,6 +38088,7 @@ export class AgentSession {
 				attemptScope: sideAttempt.scope,
 				providerSessionState,
 				onProviderDispatch: dispatch => {
+					this.#assertCapturedModelCurrent(model);
 					candidate.validateDispatch(dispatch);
 					logger.debug("BTW prefix dispatch accepted");
 				},
@@ -38068,7 +38098,7 @@ export class AgentSession {
 				end = await runAttempt(context, options);
 			} catch (error) {
 				// Caller cancellation, timeouts and partial output keep the original error contract.
-				if (requestSignal.aborted || replyText.trim()) throw error;
+				if (requestSignal.aborted || replyText.trim() || error instanceof ModelUnavailableError) throw error;
 				logger.debug("BTW prefix fallback", { reason: candidate.rejectionReason() ?? "provider_failure" });
 				return false;
 			}
