@@ -130,6 +130,7 @@ import {
 	SESSION_LIST_PREFIX_BYTES,
 	type SessionListHeader,
 	type SessionMetadata,
+	sessionListPrefixCoversFile,
 } from "../sdk/session-readonly/metadata";
 import {
 	bindManagedCandidateDigest,
@@ -5664,7 +5665,11 @@ async function getSortedSessions(
 							!isSupportedSessionVersion(header.version)
 						)
 							return undefined;
-						if (typeof header.version === "number" && header.version >= 4) {
+						if (
+							!sessionListPrefixCoversFile(content, buffer.byteLength) &&
+							typeof header.version === "number" &&
+							header.version >= 4
+						) {
 							for (const patch of await readSessionListTrailingPatches(candidate.path, storage, false)) {
 								applySessionListHeaderPatch(header as unknown as SessionListHeader, patch);
 							}

@@ -42,6 +42,16 @@ function extractTextFromContent(content: Message["content"]): string {
 }
 
 export const SESSION_LIST_PREFIX_BYTES = 4096;
+
+/**
+ * True when a `readSessionListPrefix` result already reached EOF: fewer bytes came back
+ * than the reader budget allowed, so no transcript bytes (and no trailing header patch)
+ * can exist beyond it. UTF-8 decoding only widens a byte sequence, never narrows it, so a
+ * short result cannot be a truncated multibyte prefix.
+ */
+export function sessionListPrefixCoversFile(prefix: string, maxBytes = SESSION_LIST_PREFIX_BYTES): boolean {
+	return Buffer.byteLength(prefix) < maxBytes;
+}
 // Reverse-scan chunk for trailing header patches. Sized independently of the
 // 4 KiB prefix buffer: the scan walks back to BOF whenever a field stays
 // unresolved (#3633), which is the common case because most transcripts carry
@@ -416,7 +426,12 @@ async function collectSessionFromFile(
 		const header = parseSessionListHeader(content, entries);
 		if (!header) return undefined;
 		if (header.starredPatchVersion !== 1) header.starred = undefined;
-		if (typeof header.version === "number" && header.version >= 4 && header.version <= CURRENT_SESSION_VERSION) {
+		if (
+			!sessionListPrefixCoversFile(content, buffer.byteLength) &&
+			typeof header.version === "number" &&
+			header.version >= 4 &&
+			header.version <= CURRENT_SESSION_VERSION
+		) {
 			for (const patch of await readSessionListTrailingPatches(file, storage, header.starredPatchVersion === 1))
 				applySessionListHeaderPatch(header, patch);
 		}
