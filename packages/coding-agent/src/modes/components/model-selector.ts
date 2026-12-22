@@ -778,9 +778,8 @@ export class ModelSelectorComponent extends Container {
 			options?.smartRoutingOnly !== true &&
 			!this.#temporaryOnly &&
 			!options?.initialSearchInput;
-		// Input can arrive before the first render; treat the roles-first browser as wide until
-		// render(width) measures the actual terminal and updates #wideBrowser.
-		if (this.#rolesFirst) this.#wideBrowser = true;
+		// Route keys delivered before the first render using the current terminal width.
+		if (this.#rolesFirst) this.#wideBrowser = (this.#tui.terminal?.columns ?? 0) >= 90;
 		this.#authSessionId = options?.sessionId;
 		this.#smartRoutingPreviewBuilder = options?.smartRoutingPreview;
 		this.#smartRoutingDiscardPreview = options?.smartRoutingDiscardPreview;
@@ -1500,7 +1499,8 @@ export class ModelSelectorComponent extends Container {
 				if (displayedPickingRole) {
 					const target = GJC_MODEL_ASSIGNMENT_TARGET_IDS.find(id => id === pickingRole);
 					const badge = target ? roleBadge(target) : makeInvertedBadge(displayedPickingRole, "muted");
-					const assignment = `${theme.bold(theme.fg("accent", "Assign"))}${badge}· `;
+					const prefix = theme.fg("accent", "Assign");
+					const assignment = `${this.#rolesFirst ? theme.bold(prefix) : prefix}${badge}· `;
 					if (!this.#rolesFirst)
 						return [
 							truncateToWidth(`${assignment}${this.#getActiveTab().label}${theme.fg("dim", preset)}`, width),

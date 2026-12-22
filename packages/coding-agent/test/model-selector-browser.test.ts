@@ -112,7 +112,7 @@ function expectAssignHeader(
 	expect(rawLines[index]).toContain(slot);
 }
 
-async function browser(temporaryOnly = true, reasoning = false, extraModels = 0, rows = 26) {
+async function browser(temporaryOnly = true, reasoning = false, extraModels = 0, rows = 26, columns = 110) {
 	const base = reasoning ? getBundledModel("openai", "o3") : getBundledModel("openai", "gpt-4o");
 	const models = ["alpha", "beta"].map(provider => ({
 		...base,
@@ -150,7 +150,7 @@ async function browser(temporaryOnly = true, reasoning = false, extraModels = 0,
 	const selections: ModelSelectorSelection[] = [];
 	let cancelled = 0;
 	const selector = new ModelSelectorComponent(
-		{ terminal: { rows, columns: 110 }, requestRender() {} } as unknown as TUI,
+		{ terminal: { rows, columns }, requestRender() {} } as unknown as TUI,
 		models[1],
 		settings,
 		registry,
@@ -439,6 +439,12 @@ test("explicit nav.cursor overrides the slim cursor on both panes", async () => 
 	expect(b.render()).toContain("◆  DEFAULT");
 	b.press(KEY.left);
 	expect(b.render()).toContain("◆ Roles");
+});
+
+test("compact tabs accept Right before the first render", async () => {
+	const b = await browser(false, false, 0, 26, 80);
+	b.press(KEY.right);
+	expect(b.render(80)).toContain("Models · All models");
 });
 
 test("PageDown before the first render uses the visible role count on a short terminal", async () => {

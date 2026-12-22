@@ -108,7 +108,7 @@ function createSelector(
 		sessionId?: string;
 	} = {},
 ) {
-	const ui = { requestRender: vi.fn() } as unknown as TUI;
+	const ui = { terminal: { columns: 110, rows: 26 }, requestRender: vi.fn() } as unknown as TUI;
 	return new ModelSelectorComponent(
 		ui,
 		options.currentModel,
