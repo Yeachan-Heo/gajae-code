@@ -47,6 +47,12 @@ interface AssistantRedaction {
 const assistantRedactions = new Map<object, AssistantRedaction>();
 let assistantRedactionBytes = 0;
 
+/** Release cached source strings when a view closes or credential masking changes. */
+export function clearAssistantRedactions(): void {
+	assistantRedactions.clear();
+	assistantRedactionBytes = 0;
+}
+
 function dropAssistantRedaction(key: object, entry: AssistantRedaction): void {
 	assistantRedactions.delete(key);
 	assistantRedactionBytes -= entry.bytes;
@@ -120,6 +126,77 @@ function projectText(
 		text: head ? safe.slice(0, limit) : safe.slice(-limit),
 		truncated: value.length > limit || safe.length > limit,
 	};
+}
+
+/**
+ * Re-redacts assistant text blocks as their rendered text is joined. Per-block redaction cannot see
+ * a multi-line secret split across a block boundary; joining sees it, and only the changed runs are
+ * collapsed into one safe block while untouched blocks keep their content and order.
+ */
+function redactAssistantTextBoundaries(
+	blocks: DesktopMessageBlock[],
+	redact: (text: string) => string,
+): DesktopMessageBlock[] {
+	const indices: number[] = [];
+	for (let index = 0; index < blocks.length; index++) if (blocks[index]!.type === "text") indices.push(index);
+	if (indices.length < 2) return blocks;
+	const texts = indices.map(index => (blocks[index] as Extract<DesktopMessageBlock, { type: "text" }>).text);
+	const joined = texts.join("\n");
+	const safe = redact(joined);
+	if (safe === joined) return blocks;
+
+	const kept = texts.map(() => true);
+	const replacement = [...texts];
+	let cursor = 0;
+	let blockIndex = 0;
+	while (blockIndex < texts.length) {
+		const current = texts[blockIndex]!;
+		const contentEnd = cursor + current.length;
+		const intact =
+			safe.startsWith(current, cursor) &&
+			(blockIndex === texts.length - 1 ? contentEnd === safe.length : safe[contentEnd] === "\n");
+		if (intact) {
+			cursor = blockIndex === texts.length - 1 ? contentEnd : contentEnd + 1;
+			blockIndex++;
+			continue;
+		}
+		let anchor = -1;
+		let anchorStart = -1;
+		for (let candidate = blockIndex + 1; candidate < texts.length; candidate++) {
+			const next = texts[candidate]!;
+			const position =
+				candidate === texts.length - 1
+					? safe.endsWith(next)
+						? safe.length - next.length
+						: -1
+					: safe.indexOf(next, cursor);
+			if (position <= cursor || safe[position - 1] !== "\n") continue;
+			anchor = candidate;
+			anchorStart = position;
+			break;
+		}
+		if (anchor === -1) {
+			replacement[blockIndex] = safe.slice(cursor);
+			for (let remove = blockIndex + 1; remove < texts.length; remove++) kept[remove] = false;
+			break;
+		}
+		replacement[blockIndex] = safe.slice(cursor, anchorStart - 1);
+		for (let remove = blockIndex + 1; remove < anchor; remove++) kept[remove] = false;
+		cursor = anchorStart;
+		blockIndex = anchor;
+	}
+
+	let textIndex = 0;
+	const projected: DesktopMessageBlock[] = [];
+	for (const block of blocks) {
+		if (block.type !== "text") {
+			projected.push(block);
+			continue;
+		}
+		const index = textIndex++;
+		if (kept[index]) projected.push({ ...block, text: replacement[index]! });
+	}
+	return projected;
 }
 
 /** Provider-limited answers are finished too; unknown/error/tool turns are not. */
@@ -296,7 +373,7 @@ function project(
 		copy && value !== copy.streamingMessage && copyableMessageText(value) !== undefined
 			? (entryId ?? getSessionMessageEntryId(value as AgentMessage))
 			: undefined;
-	const blocks: DesktopMessageBlock[] = [];
+	let blocks: DesktopMessageBlock[] = [];
 	const remaining = { text: limit, thinking: limit };
 	const assistant = role === "assistant";
 	const assistantScope =
@@ -382,6 +459,7 @@ function project(
 		}
 	}
 	blocks.reverse();
+	if (assistant) blocks = redactAssistantTextBoundaries(blocks, redact);
 	let text = blocks
 		.filter(block => block.type === "text")
 		.map(block => block.text)

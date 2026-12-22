@@ -90,6 +90,7 @@ import { createDesktopMcpController, type DesktopMcpController } from "./mcp-con
 import {
 	type AnchoredNotice,
 	anchorNotices,
+	clearAssistantRedactions,
 	copyableMessageText,
 	countVisibleMessages,
 	fitDisplay,
@@ -1242,38 +1243,47 @@ export class DesktopHost {
 	#sessionModels(session: AgentSession): Model[] {
 		return getEmbeddedAvailableModels(session);
 	}
-	#rememberCredentials(): void {
+	#credentialSecrets(): Array<string | undefined> {
+		const values: Array<string | undefined> = [];
 		for (const entries of Object.values(this.#auth!.getAll())) {
 			for (const credential of Array.isArray(entries) ? entries : [entries]) {
-				if (credential.type === "api_key") this.#rememberSecret(credential.key);
-				if (credential.type === "oauth") {
-					this.#rememberSecret(credential.access);
-					this.#rememberSecret(credential.refresh);
-				}
+				if (credential.type === "api_key") values.push(credential.key);
+				if (credential.type === "oauth") values.push(credential.access, credential.refresh);
 			}
 		}
+		return values;
+	}
+	#rememberCredentials(): boolean {
+		return this.#rememberSecrets(this.#credentialSecrets());
 	}
 	/**
 	 * Every redaction (errors, transcripts, streams) masks the values registered here. A short value
 	 * is a placeholder, not a secret: the dummy key a keyless local server takes (`none`, `EMPTY`,
 	 * `ollama`) would otherwise turn every occurrence of that word into `[redacted]`, and an empty one
 	 * would mangle all text. A value the stream redactor cannot hold is skipped rather than making
-	 * every later stream fail; keys the app accepts are bounded far below that.
+	 * every later stream fail; keys the app accepts are bounded far below that. Registers one
+	 * credential set before publishing a single redacted generation.
 	 */
-	#rememberSecret(value: string | undefined): void {
-		if (!value || value.length < MIN_REDACTED_SECRET_LENGTH || value.length > MAX_REDACTED_SECRET_LENGTH) return;
-		if (this.#secrets.has(value)) return;
-		this.#secrets.add(value);
+	#rememberSecrets(values: readonly (string | undefined)[]): boolean {
+		let added = false;
+		for (const value of values) {
+			if (!value || value.length < MIN_REDACTED_SECRET_LENGTH || value.length > MAX_REDACTED_SECRET_LENGTH) continue;
+			if (this.#secrets.has(value)) continue;
+			this.#secrets.add(value);
+			added = true;
+		}
+		if (!added) return false;
+		this.#invalidateAnswerStores();
 		// Revoke already displayed text even if credential persistence later fails.
-		if (!this.#closed && (this.#live.size || this.#readOnly.size)) {
-			this.#publishSnapshot();
-			for (const row of this.#catalog.sessions) {
-				if (this.#pendingForks.has(row.id)) continue;
-				if (this.#live.has(row.id) || this.#readOnly.has(row.id)) {
-					this.#emit({ type: "session", session: this.#dto(row) });
-				}
+		if (this.#closed || (!this.#live.size && !this.#readOnly.size)) return false;
+		this.#publishSnapshot();
+		for (const row of this.#catalog.sessions) {
+			if (this.#pendingForks.has(row.id)) continue;
+			if (this.#live.has(row.id) || this.#readOnly.has(row.id)) {
+				this.#emit({ type: "session", session: this.#dto(row) });
 			}
 		}
+		return true;
 	}
 	async #authorizationProviders(): Promise<AuthorizationProviderStatus[]> {
 		const result = await this.#authorization!.execute("auth.providers.status", {});
@@ -1301,7 +1311,10 @@ export class DesktopHost {
 		params: Record<string, unknown>,
 	): Promise<unknown> {
 		// The same bound as `auth.setKey`; an absent key is allowed (a preset that keeps its saved key).
-		if (params.apiKey !== undefined) this.#rememberSecret(requiredString(params, "apiKey", MAX_API_KEY_LENGTH));
+		if (params.apiKey !== undefined) {
+			const key = requiredString(params, "apiKey", MAX_API_KEY_LENGTH);
+			this.#rememberSecrets([key, ...this.#credentialSecrets()]);
+		}
 		const authorization = this.#authorization!;
 		const setup = this.#providerSetup!;
 		const changes =
@@ -1487,7 +1500,8 @@ export class DesktopHost {
 				else this.#failedCatalogRefreshes.delete(this.#registry!);
 				observed = { ...result, catalogRefreshed: result.catalogRefreshed !== false && refreshed };
 			}
-			this.#publishSnapshot();
+			// Register every newly committed credential before any frame can carry it.
+			if (!this.#rememberCredentials()) this.#publishSnapshot();
 		}
 		// Publish completion only after every borrowed live registry has recorded its own refresh outcome.
 		const state = this.#publishAuthorization(observed);
@@ -1590,6 +1604,53 @@ export class DesktopHost {
 		}
 		return store;
 	}
+	/** Drops projections of an older redaction generation before any frame shows the new one. */
+	#invalidateAnswerStores(): void {
+		clearAssistantRedactions();
+		this.#historyRefs.clear();
+		for (const owner of [...this.#live.values(), ...this.#retiredLive, ...this.#readOnly.values()]) {
+			this.#answers.delete(owner);
+			this.#historyAnswers.delete(owner);
+		}
+	}
+	/** Removes history references issued by one discarded or replaced view. */
+	#forgetHistoryToken(sessionId: string, token: symbol): void {
+		const messages = this.#historyRefs.get(sessionId);
+		if (!messages) return;
+		for (const [messageId, hashes] of messages) {
+			for (const [hash, issued] of hashes) if (issued === token) hashes.delete(hash);
+			if (!hashes.size) messages.delete(messageId);
+		}
+		if (!messages.size) this.#historyRefs.delete(sessionId);
+	}
+	#discardOwner(sessionId: string, owner: LiveSession | ReadOnlyView): void {
+		clearAssistantRedactions();
+		this.#answers.delete(owner);
+		this.#historyAnswers.delete(owner);
+		this.#forgetHistoryToken(sessionId, owner.viewOwnerToken);
+	}
+	/** Evicts references whose owner, body page, or redaction generation the body store dropped. */
+	#pruneHistoryRefs(metadata: SavedSession): void {
+		const messages = this.#historyRefs.get(metadata.id);
+		if (!messages) return;
+		const stores = new Map<symbol, Map<string, Set<string>>>();
+		const liveChunks = (owner: LiveSession | ReadOnlyView): Map<string, Set<string>> => {
+			let chunks = stores.get(owner.viewOwnerToken);
+			if (!chunks) {
+				chunks = this.#historyAnswers.get(owner)?.liveChunks() ?? new Map<string, Set<string>>();
+				stores.set(owner.viewOwnerToken, chunks);
+			}
+			return chunks;
+		};
+		for (const [messageId, hashes] of messages) {
+			for (const [hash, token] of hashes) {
+				const owner = this.#historyOwner(metadata, token);
+				if (!owner || !liveChunks(owner).get(messageId)?.has(hash)) hashes.delete(hash);
+			}
+			if (!hashes.size) messages.delete(messageId);
+		}
+		if (!messages.size) this.#historyRefs.delete(metadata.id);
+	}
 	/** Resolves the current view of this conversation when it still matches a history reference's owner token. */
 	#historyOwner(metadata: SavedSession, token: symbol): LiveSession | ReadOnlyView | undefined {
 		const live = this.#live.get(metadata.id);
@@ -1617,6 +1678,7 @@ export class DesktopHost {
 			}
 			for (const hash of ref.chunks) hashes.set(hash, token);
 		}
+		this.#pruneHistoryRefs(metadata);
 	}
 	/** Reads a history-page body from the owner that issued its reference, rejecting a disposed or replaced view. */
 	#readHistoryBody(metadata: SavedSession, params: Record<string, unknown>): { text: string } {
@@ -1722,6 +1784,7 @@ export class DesktopHost {
 			thinking: projectDesktopThinking(live?.sdk),
 			operatorRunning: live?.operator?.isBusy() ?? false,
 			controlGeneration: live?.sdk.sessionLifecycle.generation ?? null,
+			secretEpoch: this.#secrets.size,
 			...(live ? { writerId: live.writerId } : {}),
 			...(live ? { promptEditing: true as const } : {}),
 			imageInput: live
@@ -1885,7 +1948,9 @@ export class DesktopHost {
 			this.#handover.delete(metadata.id);
 			this.#released.delete(metadata.id);
 			const live = await this.#open(metadata);
+			const previousReadOnly = this.#readOnly.get(metadata.id);
 			this.#readOnly.delete(metadata.id);
+			if (previousReadOnly) this.#discardOwner(metadata.id, previousReadOnly);
 			this.#publish(live);
 		} catch (error) {
 			// Still (or again) held: an answer, shown by the row itself.
@@ -2515,7 +2580,9 @@ export class DesktopHost {
 		// away from; a select of it lifts that.
 		if (live.metadata.id !== this.#selected) this.#displace(live.metadata.id);
 		// A read-only stand-in shown while a reopen failed is no longer needed.
+		const standIn = this.#readOnly.get(live.metadata.id);
 		this.#readOnly.delete(live.metadata.id);
+		if (standIn) this.#discardOwner(live.metadata.id, standIn);
 		// Opened without an endpoint just as the broker answered that it supports one (the open had
 		// stopped waiting): reopen it with one once idle (`#publishLateEndpoints`).
 		if (!live.remote && live.metadata.scope === "managed" && this.#ownerCloseProbe?.supported === true) {
@@ -3019,6 +3086,7 @@ export class DesktopHost {
 	async #disposeLive(live: LiveSession): Promise<void> {
 		live.titleAbort?.abort();
 		this.#retiredLive.add(live);
+		this.#discardOwner(live.metadata.id, live);
 		const handoff = live.exclusiveViewHandoff;
 		this.#cancelQuestions(live);
 		const failures: unknown[] = [];
@@ -4303,6 +4371,7 @@ export class DesktopHost {
 			// Another transcript at the recorded path is not this conversation's history.
 			messages: history && (!metadata.sessionId || history.sessionId === metadata.sessionId) ? history.messages : [],
 		};
+		if (cached) this.#discardOwner(metadata.id, cached);
 		this.#readOnly.set(metadata.id, loaded);
 		return loaded;
 	}
@@ -4369,7 +4438,9 @@ export class DesktopHost {
 						throw new Error(heldDeleteText(held.holder));
 					}
 				}
+				const view = this.#readOnly.get(metadata.id);
 				this.#readOnly.delete(metadata.id);
+				if (view) this.#discardOwner(metadata.id, view);
 				return this.#forgetMissingSession(metadata);
 			}
 			default:
@@ -4856,7 +4927,7 @@ export class DesktopHost {
 				throw new Error("Wait for account authorization to finish before saving an API key");
 			const provider = requiredString(params, "provider", 100);
 			const key = requiredString(params, "key", MAX_API_KEY_LENGTH);
-			this.#rememberSecret(key);
+			this.#rememberSecrets([key, ...this.#credentialSecrets()]);
 			if (
 				!(await this.#authorizationProviders()).some(
 					status => status.provider === provider && status.canStoreApiKey,
@@ -5923,7 +5994,9 @@ export class DesktopHost {
 		// Read-only histories of the closed workspace are read again when it reopens.
 		for (const session of this.#catalog.sessions)
 			if (session.projectId === projectId) {
+				const view = this.#readOnly.get(session.id);
 				this.#readOnly.delete(session.id);
+				if (view) this.#discardOwner(session.id, view);
 				this.#historyRefs.delete(session.id);
 			}
 		if (questionFailures.length)

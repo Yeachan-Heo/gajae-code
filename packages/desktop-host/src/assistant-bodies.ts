@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { DesktopMessage } from "./protocol";
 
 // Even worst-case JSON escaping of a slice fits comfortably in a native frame.
@@ -17,6 +18,8 @@ interface Body {
 
 interface FallbackChunk {
 	text: string;
+	messageId: string;
+	hash: string;
 	bytes: number;
 	expiresAt: number;
 }
@@ -41,6 +44,8 @@ export class AssistantBodies {
 	#previousBytes = 0;
 	#fallback = new Map<string, FallbackChunk>();
 	#fallbackBytes = 0;
+	/** Distinguishes references issued by this projection store, even for identical content. */
+	#issuance: string;
 	#now: () => number;
 	#fallbackBytesLimit: number;
 	#fallbackTtlMs: number;
@@ -52,6 +57,7 @@ export class AssistantBodies {
 		options: AssistantBodiesOptions = {},
 	) {
 		this.#now = options.now ?? Date.now;
+		this.#issuance = randomUUID();
 		this.#fallbackBytesLimit = options.fallbackBytes ?? FALLBACK_BYTES;
 		this.#fallbackTtlMs = options.fallbackTtlMs ?? FALLBACK_TTL_MS;
 		this.#previousPageBytes = options.previousPageBytes ?? PREVIOUS_PAGE_BYTES;
@@ -129,7 +135,7 @@ export class AssistantBodies {
 				end <= prefix
 					? previous.chunks[index]!
 					: new Bun.CryptoHasher("sha256")
-							.update(`${this.secretEpoch}\u0000`)
+							.update(`${this.secretEpoch}\u0000${this.#issuance}\u0000`)
 							.update(serialized.slice(offset, end))
 							.digest("hex");
 			chunks.push(hash);
@@ -166,8 +172,26 @@ export class AssistantBodies {
 			this.#fallbackBytes -= oldest[1].bytes;
 		}
 		if (this.#fallbackBytes + bytes > this.#fallbackBytesLimit) return;
-		this.#fallback.set(key, { text, bytes, expiresAt: now + this.#fallbackTtlMs });
+		this.#fallback.set(key, { text, messageId, hash, bytes, expiresAt: now + this.#fallbackTtlMs });
 		this.#fallbackBytes += bytes;
+	}
+
+	/** Every chunk hash this store can still serve, including the previous page and live fallback. */
+	liveChunks(): Map<string, Set<string>> {
+		this.#pruneFallback(this.#now());
+		const live = new Map<string, Set<string>>();
+		const add = (messageId: string, hash: string) => {
+			let hashes = live.get(messageId);
+			if (!hashes) {
+				hashes = new Set();
+				live.set(messageId, hashes);
+			}
+			hashes.add(hash);
+		};
+		for (const [messageId, body] of this.#bodies) for (const hash of body.chunks) add(messageId, hash);
+		for (const [messageId, body] of this.#previous) for (const hash of body.chunks) add(messageId, hash);
+		for (const entry of this.#fallback.values()) add(entry.messageId, entry.hash);
+		return live;
 	}
 
 	#pruneFallback(now: number): void {

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { AssistantBodies } from "../src/assistant-bodies";
 import {
 	ASSISTANT_CACHE_BYTES,
 	anchorNotices,
@@ -591,6 +592,67 @@ describe("desktop message projection", () => {
 			expect(JSON.stringify(input)).toBe(canonical);
 		});
 	}
+
+	test("redacts a multi-line secret split across assistant text blocks inline and in chunks", () => {
+		const secret = "first-line\nsecond-line";
+		const redact = (text: string) => text.replaceAll(secret, "[redacted]");
+		const prefix = `${"가".repeat(40_000)}before `;
+		const suffix = ` after${"나".repeat(40_000)}`;
+		const message = {
+			role: "assistant",
+			stopReason: "stop",
+			content: [
+				{ type: "thinking", thinking: "thinking kept" },
+				{ type: "text", text: `${prefix}first-line` },
+				{ type: "text", text: `second-line${suffix}` },
+				{ type: "text", text: "another block kept" },
+			],
+		};
+		const inline = projectMessages([message], redact)[0]!;
+		expect(inline.text).toBe(`${prefix}[redacted]${suffix}\nanother block kept`);
+		expect(inline.blocks).toEqual([
+			{ type: "thinking", text: "thinking kept" },
+			{ type: "text", text: `${prefix}[redacted]${suffix}` },
+			{ type: "text", text: "another block kept" },
+		]);
+		expect(JSON.stringify(inline)).not.toContain("first-line");
+		expect(JSON.stringify(inline)).not.toContain("second-line");
+
+		const bodies = new AssistantBodies("session", 0);
+		const [chunked] = projectMessages([message], redact, 500_000, undefined, bodies.project);
+		expect(chunked?.bodyRef).toBeDefined();
+		const serialized = chunked!
+			.bodyRef!.chunks.map((hash, index) => bodies.read({ messageId: chunked!.id, index, hash }).text)
+			.join("");
+		expect(serialized).not.toContain("first-line");
+		expect(serialized).not.toContain("second-line");
+		expect(JSON.parse(serialized)).toEqual({ text: inline.text, blocks: inline.blocks });
+
+		const historyBodies = new AssistantBodies("session", 0);
+		const history = projectHistoryPage([message], 0, 10, redact, undefined, historyBodies.project).page[0]!;
+		expect(history.bodyRef).toBeDefined();
+		const historySerialized = history
+			.bodyRef!.chunks.map((hash, index) => historyBodies.read({ messageId: history.id, index, hash }).text)
+			.join("");
+		expect(JSON.parse(historySerialized)).toEqual({ text: inline.text, blocks: inline.blocks });
+
+		const normal = {
+			role: "assistant",
+			stopReason: "stop",
+			content: [
+				{ type: "thinking", thinking: "reason" },
+				{ type: "text", text: "first" },
+				{ type: "text", text: "second" },
+			],
+		};
+		const normalRow = projectMessages([normal], redact)[0]!;
+		expect(normalRow.text).toBe("first\nsecond");
+		expect(normalRow.blocks).toEqual([
+			{ type: "thinking", text: "reason" },
+			{ type: "text", text: "first" },
+			{ type: "text", text: "second" },
+		]);
+	});
 
 	test("withholds oversized strings in full without passing a raw slice to redaction", () => {
 		const maximum = 8 * 1024 * 1024;

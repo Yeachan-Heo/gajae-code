@@ -111,7 +111,7 @@ export interface DesktopMessageBodyIdentity {
 }
 
 export interface DesktopMessageBodyRef extends DesktopMessageBodyIdentity {
-	/** Ordered hashes of the already-redacted JSON {text, blocks} slices. */
+	/** Ordered hashes of the already-redacted JSON {text, blocks} slices, bound to the issuing view. */
 	chunks: string[];
 }
 
@@ -264,6 +264,11 @@ export interface DesktopSession {
 	operatorRunning: boolean;
 	/** Display sequencing only; never authorizes an SDK control. */
 	controlGeneration: number | null;
+	/**
+	 * Redaction generation for body projections of this session. The Host always sets it;
+	 * a client treats a missing value as the initial epoch.
+	 */
+	secretEpoch?: number;
 	/** Identifies this open instance, not the durable conversation or a permission. */
 	writerId?: string;
 	/** The host can rewind this conversation's tree to edit a prompt or show another revision. */

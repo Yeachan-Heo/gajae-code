@@ -17,6 +17,7 @@ import {
 import { SessionManager, SessionNearLimitRewriteError } from "@gajae-code/coding-agent/session/session-manager";
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
 import { ManagedSessionDescendantStore } from "../../coding-agent/src/session/internal/managed-session-storage";
+import { AssistantBodies } from "../src/assistant-bodies";
 import { isolateEnvironment } from "../src/environment-policy";
 import {
 	DesktopHost,
@@ -757,10 +758,13 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		const readOnlyPage = await h.call<DesktopHistory>("history.get", { sessionId: h.source.id });
 		const readOnlyAnswer = readOnlyPage.messages.find(message => message.role === "assistant")!;
 		expect((await read(readOnlyAnswer)).text).toContain("소유권");
+		// Re-issuing the same page from the new view must not revive the previous view's reference.
+		await expect(read(liveAnswer)).rejects.toThrow("answer has changed");
 		await h.call("session.select", { sessionId: h.source.id });
 		await expect(read(readOnlyAnswer)).rejects.toThrow("answer has changed");
 		const liveAgain = await h.call<DesktopHistory>("history.get", { sessionId: h.source.id });
 		const liveAgainAnswer = liveAgain.messages.find(message => message.role === "assistant")!;
+		await expect(read(readOnlyAnswer)).rejects.toThrow("answer has changed");
 		expect((await read(liveAgainAnswer)).text).toContain("소유권");
 	});
 
@@ -799,6 +803,7 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		const readOnlyPage = await h.call<DesktopHistory>("history.get", { sessionId: h.source.id });
 		const readOnlyAnswer = readOnlyPage.messages.find(message => message.role === "assistant")!;
 		expect((await read(readOnlyAnswer)).text).toContain("소유권");
+		await expect(read(liveAnswer)).rejects.toThrow("answer has changed");
 		await h.call("session.select", { sessionId: h.source.id });
 		await expect(read(readOnlyAnswer)).rejects.toThrow("answer has changed");
 		const liveOther = await h.call<DesktopHistory>("history.get", {
@@ -810,7 +815,94 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		await expect(read(readOnlyAnswer)).rejects.toThrow("answer has changed");
 		const liveAgain = await h.call<DesktopHistory>("history.get", { sessionId: h.source.id });
 		const liveAgainAnswer = liveAgain.messages.find(message => message.role === "assistant")!;
+		await expect(read(readOnlyAnswer)).rejects.toThrow("answer has changed");
 		expect((await read(liveAgainAnswer)).text).toContain("소유권");
+	});
+
+	test("reuses chunks within one issuance and separates identical content in a new issuance", () => {
+		const base = "a".repeat(150_000);
+		const first = new AssistantBodies("s", 1);
+		const initial = first.project({ id: "m", role: "assistant", text: base }).bodyRef!;
+		const extended = first.project({ id: "m", role: "assistant", text: `${base}tail` }).bodyRef!;
+		expect(extended.chunks.slice(0, 2)).toEqual(initial.chunks.slice(0, 2));
+		const reissued = new AssistantBodies("s", 1).project({ id: "m", role: "assistant", text: base }).bodyRef!;
+		expect(reissued.chunks).not.toEqual(initial.chunks);
+	});
+
+	test("normal body references are bound to the issuing view across Release and take-back", async () => {
+		const text = `소유권\n${"긴 답변 ".repeat(15_000)}`;
+		const h = await launch({ assistant: { stopReason: "stop", content: [{ type: "text", text }] } });
+		const read = async (row: DesktopSession["messages"][number]) => {
+			const ref = row.bodyRef!;
+			let serialized = "";
+			for (const [index, hash] of ref.chunks.entries()) {
+				const part = await h.call<{ text: string }>("message.body", {
+					sessionId: ref.sessionId,
+					messageId: row.id,
+					index,
+					hash,
+				});
+				serialized += part.text;
+			}
+			return JSON.parse(serialized) as { text: string };
+		};
+		const liveAnswer = h.source.messages.find(message => message.role === "assistant")!;
+		expect(liveAnswer.bodyRef).toBeDefined();
+		expect((await read(liveAnswer)).text).toContain("긴 답변");
+		const released = await h.call<{ released: boolean; session: DesktopSession }>("session.release", {
+			sessionId: h.source.id,
+		});
+		expect(released.released).toBe(true);
+		const readOnlyAnswer = released.session.messages.find(message => message.role === "assistant")!;
+		expect(readOnlyAnswer.bodyRef).toBeDefined();
+		expect(readOnlyAnswer.bodyRef!.chunks).not.toEqual(liveAnswer.bodyRef!.chunks);
+		await expect(read(liveAnswer)).rejects.toThrow("answer has changed");
+		expect((await read(readOnlyAnswer)).text).toContain("긴 답변");
+		const taken = await h.call<DesktopSession>("session.select", { sessionId: h.source.id });
+		const liveAgainAnswer = taken.messages.find(message => message.role === "assistant")!;
+		expect(liveAgainAnswer.bodyRef!.chunks).not.toEqual(readOnlyAnswer.bodyRef!.chunks);
+		await expect(read(readOnlyAnswer)).rejects.toThrow("answer has changed");
+		await expect(read(liveAnswer)).rejects.toThrow("answer has changed");
+		expect((await read(liveAgainAnswer)).text).toContain("긴 답변");
+	});
+
+	test("registers stored credentials together before publishing one redacted generation", async () => {
+		const access = "oauth-access-value-0123456789";
+		const refresh = "oauth-refresh-value-0123456789";
+		const disposable = "sk-disposable-minimax-0123456789";
+		const h = await launch({
+			assistant: { stopReason: "stop", content: [{ type: "text", text: `shown ${access} and ${refresh}` }] },
+		});
+		const initialEpoch = h.source.secretEpoch;
+		if (typeof initialEpoch !== "number") throw new Error("Missing session secret epoch");
+		expect(h.host.snapshot().sessions.find(item => item.id === h.source.id)?.secretEpoch).toBe(initialEpoch);
+		await h.sdk.modelRegistry.authStorage.set("minimax-code", { type: "api_key", key: disposable });
+		await h.sdk.modelRegistry.authStorage.set("google-antigravity", {
+			type: "oauth",
+			access,
+			refresh,
+			expires: Date.now() + 3_600_000,
+			email: "batch@example.com",
+		});
+		const accounts = await h.call<Array<{ id: string }>>("auth.accounts.list", { provider: "minimax-code" });
+		expect(accounts).toHaveLength(1);
+		const epochBefore = h.host.snapshot().sessions.find(item => item.id === h.source.id)?.secretEpoch;
+		if (typeof epochBefore !== "number") throw new Error("Missing session secret epoch");
+		const before = h.frames.length;
+		await h.call("auth.accounts.remove", { provider: "minimax-code", accountId: accounts[0]!.id });
+		const emitted = h.frames.slice(before);
+		expect(JSON.stringify(emitted)).not.toContain(access);
+		expect(JSON.stringify(emitted)).not.toContain(refresh);
+		expect(JSON.stringify(emitted)).not.toContain(disposable);
+		const snapshotFrame = emitted.find(frame => frame.type === "snapshot");
+		if (snapshotFrame?.type !== "snapshot") throw new Error("Missing refreshed snapshot frame");
+		const snapshotEpoch = snapshotFrame.snapshot.sessions.find(item => item.id === h.source.id)?.secretEpoch;
+		if (typeof snapshotEpoch !== "number") throw new Error("Missing snapshot secret epoch");
+		expect(snapshotEpoch).toBeGreaterThan(epochBefore);
+		expect(JSON.stringify(snapshotFrame)).toContain("[redacted]");
+		const sessionFrame = emitted.find(frame => frame.type === "session" && frame.session.id === h.source.id);
+		if (sessionFrame?.type !== "session") throw new Error("Missing refreshed session frame");
+		expect(sessionFrame.session.secretEpoch).toBe(snapshotEpoch);
 	});
 
 	test("answer copy excludes thinking-only, tool, partial, error and unknown terminal messages", async () => {
