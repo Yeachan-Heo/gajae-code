@@ -389,6 +389,61 @@ describe("AgentSession role model thinking behavior", () => {
 		expect(session.resolveRoleModelWithThinking("slow").model?.id).toBe(defaultModel.id);
 	});
 
+	it("retains a runtime role selector when a durable alias carries a longer fallback chain", async () => {
+		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const nextModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
+		const fallbackChain = `${defaultModel.provider}/${defaultModel.id},${nextModel.provider}/${nextModel.id}`;
+		await createSession({
+			initialModelId: defaultModel.id,
+			initialThinkingLevel: Effort.High,
+			modelRoles: { default: fallbackChain, slow: "pi/default" },
+		});
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([defaultModel, nextModel]);
+		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		sessionSettings.override("modelRoles", {
+			default: fallbackChain,
+			slow: `${defaultModel.provider}/${defaultModel.id}`,
+			fast: `${nextModel.provider}/${nextModel.id}`,
+		});
+
+		const result = await session.cycleRoleModels(["default", "fast"]);
+
+		expect(result?.role).toBe("fast");
+		expect(sessionSettings.getModelRole("slow")).toBe(`${defaultModel.provider}/${defaultModel.id}`);
+	});
+
+	it("retains a runtime role selector when non-profile resolution differs from forced alias intent", async () => {
+		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const nextModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
+		const alphaModel = createMockModel({ id: "org/conflict-model", provider: "alpha" });
+		const betaModel = createMockModel({ id: "org/conflict-model", provider: "beta" });
+		await createSession({
+			initialModelId: defaultModel.id,
+			initialThinkingLevel: Effort.High,
+			modelRoles: {
+				default: `${defaultModel.provider}/${defaultModel.id}`,
+				slow: "conflict-model",
+			},
+		});
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([defaultModel, nextModel, alphaModel, betaModel]);
+		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		vi.spyOn(modelRegistry, "lookupAliasExists").mockReturnValue(true);
+		vi.spyOn(modelRegistry, "resolveModelByLookupAlias").mockReturnValue(alphaModel);
+		vi.spyOn(sessionSettings, "getStorage").mockReturnValue({
+			getModelUsageOrder: () => ["beta/org/conflict-model"],
+		} as unknown as AgentStorage);
+		sessionSettings.override("modelRoles", {
+			default: defaultModel.id,
+			slow: "alpha/org/conflict-model",
+			fast: `${nextModel.provider}/${nextModel.id}`,
+		});
+
+		const result = await session.cycleRoleModels(["default", "fast"]);
+
+		expect(result?.role).toBe("fast");
+		expect(sessionSettings.getModelRole("slow")).toBe("alpha/org/conflict-model");
+	});
+
 	it("rejects a role cycle when a newer durable profile wins during credential lookup", async () => {
 		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
 		const slowModel = getAnthropicModelOrThrow("claude-sonnet-4-6");

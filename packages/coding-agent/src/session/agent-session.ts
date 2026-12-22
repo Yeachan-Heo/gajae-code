@@ -28453,12 +28453,13 @@ export class AgentSession {
 	 * map stores the same selection as a provider-qualified selector or as a
 	 * canonical (provider-coalescing) selector, publishing the runtime spelling
 	 * would leave an equivalent entry shadowing the configured one. Only a
-	 * semantically identical chain is rewritten, and it is rewritten to the
-	 * configured value verbatim, so no provider pin is invented from the currently
-	 * selected variant, no synthesized comma-bearing id can become another
-	 * fallback chain, and members that do not resolve against the current catalog
-	 * stay verbatim for a later credential change. Resolution applies the same
-	 * usage-order preference as role-cycle candidate selection.
+	 * semantically identical complete ordered chain is rewritten, evaluated under
+	 * the role consumer's resolution intent against the post-publication role map,
+	 * and it is rewritten to the configured value verbatim, so no provider pin is
+	 * invented from the currently selected variant, no synthesized comma-bearing id
+	 * can become another fallback chain, and members that do not resolve against
+	 * the current catalog stay verbatim for a later credential change. Resolution
+	 * applies the same usage-order preference as role-cycle candidate selection.
 	 */
 	#canonicalizeRuntimeRoleSelectors(
 		role: string,
@@ -28474,30 +28475,34 @@ export class AgentSession {
 		const finalRoleSettings = {
 			getModelRole: (target: string) => finalRoles[target],
 		};
-		const resolveMember = (selector: string) =>
+		// Use the same alias intent the role's actual consumer applies after publication.
+		const aliasIntent = this.hasSessionAgentModelOverride(role)
+			? undefined
+			: this.#persistedModelProfileAliasIntent(role);
+		const resolveValue = (selector: ModelSelectorValue) =>
 			resolveModelRoleValue(selector, availableModels, {
 				settings: finalRoleSettings,
 				matchPreferences,
 				modelRegistry: this.#modelRegistry,
 				sessionId: this.sessionId,
 				credentialSessionId: this.credentialSessionId,
-				aliasIntent: "preset-equivalent",
+				...(aliasIntent ?? {}),
 			});
-		const runtimeMembers = normalizeModelSelectorValue(value);
-		const durableMembers = normalizeModelSelectorValue(durable);
-		if (runtimeMembers.length !== durableMembers.length) return value;
+		const sameResolution = (left: ResolvedModelRoleValue, right: ResolvedModelRoleValue): boolean => {
+			if (!left.model || !right.model) return false;
+			return (
+				left.model.provider === right.model.provider &&
+				left.model.id === right.model.id &&
+				left.explicitThinkingLevel === right.explicitThinkingLevel &&
+				(!left.explicitThinkingLevel || left.thinkingLevel === right.thinkingLevel)
+			);
+		};
+		if (!sameResolution(resolveValue(value), resolveValue(durable))) return value;
+		const runtimeMembers = resolveConfiguredModelPatterns(value, finalRoleSettings);
+		const durableMembers = resolveConfiguredModelPatterns(durable, finalRoleSettings);
+		if (runtimeMembers.length === 0 || runtimeMembers.length !== durableMembers.length) return value;
 		for (let index = 0; index < runtimeMembers.length; index++) {
-			const runtime = resolveMember(runtimeMembers[index]!);
-			const configured = resolveMember(durableMembers[index]!);
-			if (!runtime.model || !configured.model) return value;
-			if (
-				runtime.model.provider !== configured.model.provider ||
-				runtime.model.id !== configured.model.id ||
-				runtime.explicitThinkingLevel !== configured.explicitThinkingLevel ||
-				(runtime.explicitThinkingLevel && runtime.thinkingLevel !== configured.thinkingLevel)
-			) {
-				return value;
-			}
+			if (!sameResolution(resolveValue(runtimeMembers[index]!), resolveValue(durableMembers[index]!))) return value;
 		}
 		return durable;
 	}
