@@ -108,8 +108,10 @@ async function executeCommand(commandConfig: string, cacheScope?: string, cwd?: 
 async function runShellCommand(command: string, timeoutMs: number, cwd?: string): Promise<string | undefined> {
 	try {
 		const executeShell = await executeShellNative();
+		// Loaded here for the same reason as the shell: the module loads the native addon.
+		const { hostCommandCwd } = require("../tools/workspace-confine") as typeof import("../tools/workspace-confine");
 		let output = "";
-		const result = await executeShell({ command, timeoutMs, ...(cwd === undefined ? {} : { cwd }) }, (err, chunk) => {
+		const result = await executeShell({ command, timeoutMs, cwd: hostCommandCwd(cwd) }, (err, chunk) => {
 			if (!err) {
 				output += chunk;
 			}

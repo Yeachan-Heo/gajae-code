@@ -15,6 +15,7 @@ import type { StatusLinePreset, StatusLineSegmentId, StatusLineSeparatorStyle } 
 import { theme } from "../../modes/theme/theme";
 import type { AgentSession } from "../../session/agent-session";
 import { readVisibleSkillActiveState, type SkillActiveEntry } from "../../skill-state/active-state";
+import { hostCommandCwd } from "../../tools/workspace-confine";
 import * as git from "../../utils/git";
 import { getSessionAccentAnsi, getSessionAccentHex } from "../../utils/session-color";
 import type { ActionRegistry, FocusDomain } from "../action-registry";
@@ -704,7 +705,7 @@ export class StatusLineComponent implements Component {
 		}
 
 		void runStatusLineCommand(resolved.command, {
-			cwd: getProjectDir(),
+			cwd: hostCommandCwd(getProjectDir()),
 			shell: shellConfig.shell,
 			shellArgs: shellConfig.args,
 			env: shellConfig.env,

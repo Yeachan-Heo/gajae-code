@@ -1,8 +1,9 @@
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import path from "node:path";
+import { setAgentCliCwdGuard } from "@gajae-code/ai/agent-cli-cwd";
 import { confinedMkdirAll, confinedOpenRead, confinedUnlink, confinedWriteFileAtomic } from "@gajae-code/natives";
-import { pathIsWithin, relativePathEscapesRoot, standardizeMacOSPath } from "@gajae-code/utils";
+import { getAgentDir, pathIsWithin, relativePathEscapesRoot, standardizeMacOSPath } from "@gajae-code/utils";
 import { GJC_DIR } from "../gjc-runtime/session-layout";
 
 /**
@@ -399,6 +400,23 @@ export const BUN_CONFIG_FILE = "bunfig.toml";
 export function isBunConfigPath(relative: string): boolean {
 	return foldedComponents(relative).includes(BUN_CONFIG_FILE);
 }
+
+/**
+ * The directory for a host command an operator or gjc itself runs: `directory`, or the
+ * agent directory when that lies in a confined root. Programs read configuration and code
+ * from their working directory (git's fsmonitor, Python's modules), which the model writes.
+ */
+export function hostCommandCwd(directory: string = process.cwd()): string {
+	return WorkspaceConfinement.rootContaining(directory) === undefined ? directory : getAgentDir();
+}
+
+// An agent CLI (Devin, or Antigravity in agent mode) works in its directory with its own tools,
+// outside the sandbox. Model discovery and usage checks start the same programs.
+setAgentCliCwdGuard(directory =>
+	WorkspaceConfinement.rootContaining(directory) === undefined
+		? undefined
+		: "This model runs its own agent outside the sandbox, so it is unavailable in a confined session. Choose another model.",
+);
 
 /**
  * Why the host must not run git in `directory`, or `undefined` when it may. A model in a

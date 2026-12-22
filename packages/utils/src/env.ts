@@ -529,7 +529,7 @@ const userFileEnv = new Map<string, string>();
  * already read them, such as Bun's proxy settings or the natives directory. Read from argv
  * because this module runs before arguments are parsed; a relaunch passes the flag on.
  */
-export const projectDotenvWithheld = process.argv.includes("--confine");
+export const projectDotenvWithheld = process.argv.some(arg => arg === "--confine" || arg.startsWith("--confine="));
 
 for (const file of projectDotenvWithheld ? userEnvFiles : [projectSnapshot.loadedValues, ...userEnvFiles]) {
 	for (const key in file) {

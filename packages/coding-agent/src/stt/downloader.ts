@@ -1,6 +1,7 @@
 import { $which, logger } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { $ } from "bun";
+import { hostCommandCwd } from "../tools/workspace-confine";
 import { getRecorderInstallHint } from "./setup";
 import { resolvePython } from "./transcriber";
 
@@ -47,6 +48,8 @@ async function ensurePythonWhisper(options?: EnsureOptions): Promise<void> {
 
 	// Check if whisper module is already importable
 	const check = Bun.spawnSync([pythonCmd, "-c", "import whisper"], {
+		// `python -c` imports modules from its working directory first.
+		cwd: hostCommandCwd(),
 		env: projectSafeSpawnEnv(),
 		stdout: "pipe",
 		stderr: "pipe",

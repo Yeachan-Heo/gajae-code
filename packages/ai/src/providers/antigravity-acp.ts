@@ -56,6 +56,7 @@ import {
 } from "@agentclientprotocol/sdk/unstable";
 import { $credentialEnv, extractRetryHint, VERSION } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import { assertAgentCliCwd } from "../agent-cli-cwd";
 import { Effort } from "../model-thinking";
 import type {
 	Api,
@@ -1401,6 +1402,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 		const argv = this.#spawnArgv();
 		this.#stderrTail = "";
 		this.#exitError = null;
+		assertAgentCliCwd(spawnCwd);
 		const proc = Bun.spawn(argv, {
 			cwd: spawnCwd,
 			stdin: "pipe",

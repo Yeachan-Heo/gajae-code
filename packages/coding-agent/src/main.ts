@@ -168,7 +168,12 @@ import { persistTaskTokenLog, resolveTaskTokenLogDir, taskTokenLogFromUsage } fr
 import type { LspStartupServerInfo } from "./tools";
 import { sandboxExecAvailable } from "./tools/confine-sandbox";
 import { confineSourceWorkerRefusal } from "./tools/confine-source-worker";
-import { BUN_CONFIG_FILE, confinedRootRefusal, confinedStorageRefusal } from "./tools/workspace-confine";
+import {
+	BUN_CONFIG_FILE,
+	confinedRootRefusal,
+	confinedStorageRefusal,
+	WorkspaceConfinement,
+} from "./tools/workspace-confine";
 import { getDisplayChangelogEntries, getInstalledVersionChangelogEntry, getNewEntries } from "./utils/changelog";
 import type { EventBus } from "./utils/event-bus";
 import { installHerdrCoreStatusReporter } from "./utils/herdr-core-status";
@@ -2747,6 +2752,9 @@ export async function runRootCommand(
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		return;
 	}
+	// Pinned before the first model refresh or configured command, which must not run in the root.
+	if (parsedArgs.confine) WorkspaceConfinement.forRoot(process.cwd());
+
 	let initialThemeInitialized = false;
 	let autoChdirApplied = false;
 	let bareResumeSessionManager: SessionManager | undefined;

@@ -2,13 +2,19 @@ import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { assertAgentCliCwd } from "@gajae-code/ai/agent-cli-cwd";
+import { fetchAntigravityAcpModels } from "@gajae-code/ai/providers/antigravity-acp";
+import { fetchDevinAcpModels } from "@gajae-code/ai/providers/devin-acp";
+import * as utils from "@gajae-code/utils";
+import { parseArgs } from "../src/cli/args";
 import { buildMallocReexecArgv } from "../src/cli/malloc-env-guard";
+import { resolveConfigValueIn } from "../src/config/resolve-config-value";
 import { resolveTaskRepositoryBinding } from "../src/gjc-runtime/repository-binding";
 import { expandInternalUrls } from "../src/tools/bash-skill-urls";
 import { sandboxExecAvailable } from "../src/tools/confine-sandbox";
 import { confinedGlob } from "../src/tools/confine-walk";
 import { runWithWorkspaceConfine } from "../src/tools/path-utils";
-import { WorkspaceConfinement } from "../src/tools/workspace-confine";
+import { hostCommandCwd, WorkspaceConfinement } from "../src/tools/workspace-confine";
 import * as toolsManager from "../src/utils/tools-manager";
 import { handleYouTube } from "../src/web/scrapers/youtube";
 
@@ -119,7 +125,46 @@ describe("--confine host inputs", () => {
 				return JSON.parse(run.stdout.toString()) as unknown;
 			};
 			expect(probe("--confine")).toEqual([null, "same"]);
+			expect(probe("--confine=true")).toEqual([null, "same"]);
+			expect(() => parseArgs(["--confine=true"])).toThrow("--confine takes no value");
 			expect(probe()).toEqual(["http://127.0.0.1:9", "same"]);
+		});
+	});
+
+	it("never starts an agent CLI in the root, for a turn, model discovery, or a usage check", async () => {
+		await withRoot(async (root, parent) => {
+			const marker = path.join(parent, "started");
+			const cli = path.join(parent, "agent-cli");
+			await fs.writeFile(cli, `#!/bin/sh\npwd >> ${JSON.stringify(marker)}\n`, { mode: 0o755 });
+			const ordinary = path.join(parent, "ordinary");
+			await fs.mkdir(ordinary);
+			// Control: discovery starts the CLI in an ordinary directory.
+			await fetchDevinAcpModels({ cliPath: cli, cwd: ordinary });
+			await fetchAntigravityAcpModels({ cliPath: cli, cwd: ordinary });
+			expect((await fs.readFile(marker, "utf8")).trim().split("\n")).toEqual([ordinary, ordinary]);
+			await fs.rm(marker);
+			WorkspaceConfinement.forRoot(root);
+			expect(await fetchDevinAcpModels({ cliPath: cli, cwd: root })).toBeNull();
+			expect(await fetchAntigravityAcpModels({ cliPath: cli, cwd: root })).toBeNull();
+			expect(() => assertAgentCliCwd(root)).toThrow("unavailable in a confined session");
+			expect(await fs.exists(marker)).toBe(false);
+		});
+	});
+
+	it("runs configured commands outside the root", async () => {
+		await withRoot(async (root, parent) => {
+			expect(await resolveConfigValueIn(root, "!pwd -P")).toBe(root);
+			WorkspaceConfinement.forRoot(root);
+			const agentDir = path.join(parent, "agent");
+			await fs.mkdir(agentDir);
+			const dir = spyOn(utils, "getAgentDir").mockReturnValue(agentDir);
+			try {
+				expect(hostCommandCwd(root)).toBe(agentDir);
+				expect(hostCommandCwd(parent)).toBe(parent);
+				expect(await resolveConfigValueIn(root, "!/bin/pwd -P")).toBe(agentDir);
+			} finally {
+				dir.mockRestore();
+			}
 		});
 	});
 });
