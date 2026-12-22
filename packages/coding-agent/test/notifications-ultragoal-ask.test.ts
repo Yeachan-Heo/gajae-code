@@ -10,7 +10,7 @@ import {
 	recordUltragoalCriticVerdict,
 } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-runtime";
 import { createNotificationsExtension } from "../src/sdk/bus/index";
-import { providerHumanReplyProof } from "../src/sdk/provider-human-reply";
+import { providerHumanReplyProof, slackProviderHumanReplyCredential } from "../src/sdk/provider-human-reply";
 import { AskTool } from "../src/tools/ask";
 import { getAskAnswerSource } from "../src/tools/ask-answer-registry";
 import { listPendingAsks } from "../src/tools/pending-asks";
@@ -85,7 +85,12 @@ async function connectSocket(
 	return { frames, ws, connectionId };
 }
 
-async function setup() {
+interface SetupOptions {
+	settings?: Record<string, string>;
+	ensureProviderDaemon?: (provider: "discord" | "slack", settings: Settings) => Promise<unknown>;
+}
+
+async function setup(options: SetupOptions = {}) {
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	const api = {
 		on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(event, handler),
@@ -97,7 +102,11 @@ async function setup() {
 	const cleanup = await createNotificationFixtureRoot(cwd, agentDir);
 	cleanupRoots.push(cleanup);
 	createNotificationsExtension(api, {
-		settings: isolatedNotificationSettings(agentDir, { "notifications.telegram.botToken": PROVIDER_TOKEN }),
+		settings: isolatedNotificationSettings(
+			agentDir,
+			options.settings ?? { "notifications.telegram.botToken": PROVIDER_TOKEN },
+		),
+		...(options.ensureProviderDaemon ? { ensureProviderDaemon: options.ensureProviderDaemon } : {}),
 	});
 	const sid = `ultragoal-ask-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 	const ctx = {
@@ -227,30 +236,143 @@ test("human-blocked ultragoal ask is delivered to the interactive notification s
 		).toMatchObject({ ok: false, error: { code: "operation_prohibited" } });
 
 		// A generic SDK connection holding only the session token cannot settle a
-		// human-blocked ask by declaring the provider capability.
-		generic.ws.send(JSON.stringify({ type: "reply", id: action.id, answer: 0, token }));
+		// human-blocked ask by declaring the provider capability. The native claim
+		// check rejects it without claiming, so the provider action stays usable
+		// and is never reissued/staled by repeated generic replies.
+		for (let attempt = 0; attempt < 3; attempt++) {
+			generic.ws.send(JSON.stringify({ type: "reply", id: action.id, answer: 0, token }));
+		}
 		await waitFor(
-			() => provider.frames.some(frame => isAsk(frame) && frame.id !== action.id),
+			() => generic.frames.filter(frame => frame.type === "reply_rejected").length >= 3,
 			4000,
-			"reissued human-blocked ask after capability-only reply",
+			"rejected capability-only replies",
 		);
+		expect(
+			generic.frames
+				.filter(frame => frame.type === "reply_rejected")
+				.every(frame => frame.reason === "unauthorized"),
+		).toBe(true);
 		expect(settled).toBe(false);
-		const replacement = provider.frames.findLast(isAsk)!;
-		expect(replacement.id).not.toBe(action.id);
+		expect(provider.frames.filter(isAsk)).toHaveLength(1);
+		expect(provider.frames.findLast(isAsk)!.id).toBe(action.id);
 
 		// Even a valid provider proof is bound to the exact connection that sent it.
-		forged.ws.send(JSON.stringify({ type: "reply", id: replacement.id, answer: 0, token }));
+		forged.ws.send(JSON.stringify({ type: "reply", id: action.id, answer: 0, token }));
 		await waitFor(
-			() => provider.frames.some(frame => isAsk(frame) && frame.id !== action.id && frame.id !== replacement.id),
+			() => forged.frames.some(frame => frame.type === "reply_rejected" && frame.reason === "unauthorized"),
 			4000,
-			"reissued human-blocked ask after cross-connection proof",
+			"rejected cross-connection provider proof",
 		);
 		expect(settled).toBe(false);
-		const finalAsk = provider.frames.findLast(isAsk)!;
-		expect(finalAsk.id).not.toBe(replacement.id);
+		expect(provider.frames.findLast(isAsk)!.id).toBe(action.id);
 
-		// The verified provider connection may answer using its provider credential.
-		provider.ws.send(JSON.stringify({ type: "reply", id: finalAsk.id, answer: 0, token }));
+		// The verified provider connection may answer the original action.
+		provider.ws.send(JSON.stringify({ type: "reply", id: action.id, answer: 0, token }));
+		const result = await execution;
+		expect(result.content).toEqual([{ type: "text", text: "User selected: Vault" }]);
+	} finally {
+		if (prevSession === undefined) delete process.env.GJC_SESSION_ID;
+		else process.env.GJC_SESSION_ID = prevSession;
+		if (prevEnv === undefined) delete process.env.GJC_NOTIFICATIONS;
+		else process.env.GJC_NOTIFICATIONS = prevEnv;
+	}
+}, 20_000);
+
+test("a revoked Slack actor cannot settle a human-blocked ask through a stale daemon credential", async () => {
+	const prevEnv = process.env.GJC_NOTIFICATIONS;
+	const prevSession = process.env.GJC_SESSION_ID;
+	process.env.GJC_NOTIFICATIONS = "1";
+	const slackConfig = {
+		botToken: "slack-bot-token",
+		appToken: "slack-app-token",
+		workspaceId: "T1",
+		channelId: "C1",
+		authorizedUserId: "U-current",
+	};
+	try {
+		const { cwd, sid, token, url } = await setup({
+			settings: {
+				"notifications.slack.botToken": slackConfig.botToken,
+				"notifications.slack.appToken": slackConfig.appToken,
+				"notifications.slack.workspaceId": slackConfig.workspaceId,
+				"notifications.slack.channelId": slackConfig.channelId,
+				"notifications.slack.authorizedUserId": slackConfig.authorizedUserId,
+			},
+			ensureProviderDaemon: async () => "attached",
+		});
+		const staleCredential = slackProviderHumanReplyCredential({
+			...slackConfig,
+			authorizedUserId: "U-revoked",
+		})!;
+		const currentCredential = slackProviderHumanReplyCredential(slackConfig)!;
+		const stale = await connectSocket(url, token, { providerCredential: staleCredential });
+		const provider = await connectSocket(url, token, { providerCredential: currentCredential });
+		process.env.GJC_SESSION_ID = sid;
+		await createUltragoalPlan({ cwd, brief: "Implement the story" });
+		const classification = await recordUltragoalBlockerClassification({
+			cwd,
+			classification: "human_blocked",
+			evidence: "User must provide production API credentials",
+		});
+		await recordUltragoalCriticVerdict({
+			cwd,
+			terminus: "pause",
+			verdict: "OKAY",
+			evidence: "critic reviewed the human-only blocker",
+			classificationEventId: classification.eventId,
+		});
+		const tool = new AskTool({
+			cwd,
+			hasUI: true,
+			getSessionId: () => sid,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated(),
+			getAskAnswerSource: () => getAskAnswerSource(sid),
+		} as never);
+		const context = {
+			hasUI: true,
+			ui: {
+				select: async (_prompt: string, _options: string[], dialogOptions?: { signal?: AbortSignal }) =>
+					await new Promise<string | undefined>(resolve => {
+						dialogOptions?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+					}),
+				editor: async () => undefined,
+			},
+			abort: () => {},
+		} as unknown as AgentToolContext;
+		const execution = tool.execute(
+			"call-human-blocked-slack",
+			{
+				questions: [
+					{ id: "credentials", question: "Which credentials?", options: [{ label: "Vault" }, { label: "Env" }] },
+				],
+			},
+			undefined,
+			undefined,
+			context,
+		);
+		let settled = false;
+		void execution.then(
+			() => {
+				settled = true;
+			},
+			() => {
+				settled = true;
+			},
+		);
+		const isAsk = (frame: Record<string, unknown>) => frame.type === "action_needed" && frame.kind === "ask";
+		await waitFor(() => stale.frames.some(isAsk) && provider.frames.some(isAsk), 4000, "slack human-blocked ask");
+		const action = provider.frames.find(isAsk)!;
+		stale.ws.send(JSON.stringify({ type: "reply", id: action.id, answer: 0, token }));
+		await waitFor(
+			() => stale.frames.some(frame => frame.type === "reply_rejected" && frame.reason === "unauthorized"),
+			4000,
+			"rejected revoked Slack actor proof",
+		);
+		expect(settled).toBe(false);
+		expect(provider.frames.findLast(isAsk)!.id).toBe(action.id);
+		provider.ws.send(JSON.stringify({ type: "reply", id: action.id, answer: 0, token }));
 		const result = await execution;
 		expect(result.content).toEqual([{ type: "text", text: "User selected: Vault" }]);
 	} finally {

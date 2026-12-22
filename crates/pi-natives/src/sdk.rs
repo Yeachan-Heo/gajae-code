@@ -541,6 +541,13 @@ impl NotificationServer {
 		Ok(())
 	}
 
+	fn parse_requires_provider_human_reply(needed_json: &str) -> bool {
+		serde_json::from_str::<serde_json::Value>(needed_json)
+			.ok()
+			.and_then(|value| value.get("requiresProviderHumanReply").and_then(serde_json::Value::as_bool))
+			.unwrap_or(false)
+	}
+
 	/// Register an ask and return an opaque in-process capability. Pass it
 	/// unchanged to [`Self::retire_if_unclaimed`]; do not construct, persist,
 	/// inspect, or treat it as workflow-gate authority. A supplied
@@ -554,6 +561,7 @@ impl NotificationServer {
 	) -> Result<PresentationLease> {
 		let workflow = decode_workflow_gate_action_needed(&needed_json)
 			.map_err(|e| Error::from_reason(format!("invalid arbitrated ActionNeeded: {e}")))?;
+		let requires_provider_human_reply = Self::parse_requires_provider_human_reply(&needed_json);
 		let handle = self.handle()?;
 		let mut arbitrated_presentation = self.arbitrated_presentation.lock();
 		if is_current_arbitrated_presentation(
@@ -567,11 +575,20 @@ impl NotificationServer {
 		}
 		if let Some(workflow) = workflow {
 			handle
-				.register_workflow_gate_ask(workflow.action, workflow.workflow_gate_id, repliable)
+				.register_workflow_gate_ask_with_provider_human_reply(
+					workflow.action,
+					workflow.workflow_gate_id,
+					repliable,
+					requires_provider_human_reply,
+				)
 				.map_err(|error| Error::from_reason(error.to_string()))?;
 		} else {
 			handle
-				.try_register_ask(parse_needed(&needed_json)?, repliable)
+				.try_register_ask_with_provider_human_reply(
+					parse_needed(&needed_json)?,
+					repliable,
+					requires_provider_human_reply,
+				)
 				.map_err(|error| Error::from_reason(error.to_string()))?;
 		}
 		let identity = handle.current_identity();

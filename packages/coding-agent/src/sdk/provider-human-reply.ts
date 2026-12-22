@@ -21,17 +21,41 @@ export function providerHumanReplyProof(credential: string, endpointToken: strin
 		.digest("hex");
 }
 
+/**
+ * Slack provider credential bound to the configured inbound actor authorization.
+ * Rotating `authorizedUserId` invalidates proofs from a daemon that captured the
+ * previous actor, even when the Slack credentials themselves are unchanged.
+ */
+export function slackProviderHumanReplyCredential(slack: {
+	botToken?: string;
+	appToken?: string;
+	authorizedUserId?: string;
+}): string | undefined {
+	const base = slack.botToken ?? slack.appToken;
+	if (typeof base !== "string" || base.length === 0) return undefined;
+	return `${base}\0gjc-slack-actor\0${slack.authorizedUserId ?? ""}`;
+}
+
+export function slackProviderHumanReplyCredentials(slack: {
+	botToken?: string;
+	appToken?: string;
+	authorizedUserId?: string;
+}): string[] {
+	return [slack.botToken, slack.appToken]
+		.filter((base): base is string => typeof base === "string" && base.length > 0)
+		.map(base => `${base}\0gjc-slack-actor\0${slack.authorizedUserId ?? ""}`);
+}
+
 /** Configured provider credentials accepted as proof of notification-provider identity. */
 export function providerHumanReplyCredentials(config: {
 	botToken?: string;
 	discord?: { botToken?: string };
-	slack?: { botToken?: string; appToken?: string };
+	slack?: { botToken?: string; appToken?: string; authorizedUserId?: string };
 }): string[] {
 	const credentials = [
 		config.botToken,
 		config.discord?.botToken,
-		config.slack?.botToken,
-		config.slack?.appToken,
+		...(config.slack ? slackProviderHumanReplyCredentials(config.slack) : []),
 	].filter((credential): credential is string => typeof credential === "string" && credential.length > 0);
 	return [...new Set(credentials)];
 }

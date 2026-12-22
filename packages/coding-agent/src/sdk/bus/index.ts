@@ -184,6 +184,7 @@ import {
 } from "../prompt-tool-boundary";
 import { OPERATIONS } from "../protocol/operation-registry";
 import { providerHumanReplyCredentials } from "../provider-human-reply";
+import { attestHostAskAnswerSource } from "../../session/internal/ask-source-attestation";
 import {
 	lifecycleStartupCapabilityForApi,
 	normalizeSdkStartupFailure,
@@ -621,6 +622,7 @@ interface UnattendedGatePresentation {
 	recommendedIndex?: number;
 	multi: boolean;
 	allowEmpty: boolean;
+	humanBlocked?: boolean;
 	navigationLabel?: "Next" | "Done";
 	selectedOptions: string[];
 	workflowGateId?: string;
@@ -1164,6 +1166,7 @@ export class PresentationArbiter {
 							kind: "ask",
 							sessionId: presentation.sessionId,
 							...(presentation.workflowGateId ? { workflowGateId: presentation.workflowGateId } : {}),
+							...(presentation.humanBlocked ? { requiresProviderHumanReply: true } : {}),
 							question:
 								presentation.selectedOptions.length > 0
 									? `(${presentation.selectedOptions.length} selected) ${presentation.question}`
@@ -2460,7 +2463,7 @@ function registerInteractiveAnswerSource(
 	presentationArbiter: PresentationArbiter,
 	bridgesWorkflowGates: () => boolean,
 ): () => void {
-	return registerAskAnswerSource(id, {
+	const source: AskAnswerSource = attestHostAskAnswerSource({
 		bridgesWorkflowGates,
 		awaitAnswer(question, options, signal) {
 			const result = this.awaitAnswerRequest?.({ question, options, interaction: "selector", controls: [] }, signal);
@@ -2507,6 +2510,7 @@ function registerInteractiveAnswerSource(
 					// on a remote transport instead of an identical repeated prompt.
 					multi: request.multi === true,
 					allowEmpty: false,
+					humanBlocked: request.humanBlocked === true,
 					selectedOptions: [...(request.selectedOptions ?? [])],
 					onActivated: (actionId, lease) => {
 						if (pending.actionId && pendingInteractive.get(pending.actionId) === pending)
@@ -2527,6 +2531,7 @@ function registerInteractiveAnswerSource(
 			});
 		},
 	});
+	return registerAskAnswerSource(id, source);
 }
 
 /** Extract the session id from a `<timestamp>_<uuid>.jsonl` session file path. */

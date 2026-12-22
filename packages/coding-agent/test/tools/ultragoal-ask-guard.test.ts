@@ -23,6 +23,7 @@ import {
 	recordUltragoalHumanBlockedAskReserved,
 } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-runtime";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
+import { attestHostAskAnswerSource } from "../../src/session/internal/ask-source-attestation";
 import type { AskAnswerRequest, AskAnswerSourceResult, ToolSession } from "@gajae-code/coding-agent/tools";
 import { AskTool, isBuiltinAskTool } from "@gajae-code/coding-agent/tools/ask";
 import { getAskAnswerSource, registerAskAnswerSource } from "@gajae-code/coding-agent/tools/ask-answer-registry";
@@ -1416,26 +1417,21 @@ describe("ultragoal ask guard with a verified human-only blocker", () => {
 		expect(await answeredAskRows(cwd)).toBe(1);
 	});
 
-	it("races a registered interactive notification source for a human-blocked ask without publishing a pending ask", async () => {
+	it("rejects a caller-labeled interactive source for a human-blocked ask and keeps the attended UI authoritative", async () => {
 		const cwd = await tempDir();
 		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
 		await createUltragoalPlan({ cwd, brief: "Implement the story" });
 		await recordVerifiedHumanBlock(cwd);
-		const awaitAnswer = vi.fn(async () => {
-			await Bun.sleep(10);
-			return "Vault";
-		});
+		const awaitAnswer = vi.fn(async () => "Vault");
 		const dispose = registerAskAnswerSource(TEST_SESSION_ID, { awaitAnswer });
 		let localSelectCalled = false;
 		const tool = askTool(cwd, { getAskAnswerSource: () => getAskAnswerSource(TEST_SESSION_ID) });
 		const context = {
 			hasUI: true,
 			ui: {
-				select: async (_prompt: string, _options: string[], dialogOptions?: { signal?: AbortSignal }) => {
+				select: async () => {
 					localSelectCalled = true;
-					return await new Promise<string | undefined>(resolve => {
-						dialogOptions?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
-					});
+					return "Vault";
 				},
 				editor: async () => undefined,
 			},
@@ -1444,7 +1440,7 @@ describe("ultragoal ask guard with a verified human-only blocker", () => {
 
 		try {
 			const result = await tool.execute("call-1", QUESTION, undefined, undefined, context);
-			expect(awaitAnswer).toHaveBeenCalledTimes(1);
+			expect(awaitAnswer).not.toHaveBeenCalled();
 			expect(localSelectCalled).toBe(true);
 			expect(listPendingAsks(TEST_SESSION_ID)).toHaveLength(0);
 			expect(result.content).toEqual([{ type: "text", text: "User selected: Vault" }]);
@@ -1474,15 +1470,12 @@ describe("ultragoal ask guard with a verified human-only blocker", () => {
 		}
 	});
 
-	it("routes a human-blocked ask to the interactive source when a protocol source is also registered", async () => {
+	it("ignores both caller-labeled interactive and protocol sources for a human-blocked ask", async () => {
 		const cwd = await tempDir();
 		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
 		await createUltragoalPlan({ cwd, brief: "Implement the story" });
 		await recordVerifiedHumanBlock(cwd);
-		const awaitAnswer = vi.fn(async () => {
-			await Bun.sleep(10);
-			return "Vault";
-		});
+		const awaitAnswer = vi.fn(async () => "Vault");
 		const protocol = { awaitAnswer: vi.fn(async () => "Vault") };
 		const disposeInteractive = registerAskAnswerSource(TEST_SESSION_ID, { awaitAnswer }, "interactive");
 		const disposeProtocol = registerAskAnswerSource(TEST_SESSION_ID, protocol, "protocol");
@@ -1491,11 +1484,9 @@ describe("ultragoal ask guard with a verified human-only blocker", () => {
 		const context = {
 			hasUI: true,
 			ui: {
-				select: async (_prompt: string, _options: string[], dialogOptions?: { signal?: AbortSignal }) => {
+				select: async () => {
 					localSelectCalled = true;
-					return await new Promise<string | undefined>(resolve => {
-						dialogOptions?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
-					});
+					return "Vault";
 				},
 				editor: async () => undefined,
 			},
@@ -1505,7 +1496,7 @@ describe("ultragoal ask guard with a verified human-only blocker", () => {
 		try {
 			const result = await tool.execute("call-1", QUESTION, undefined, undefined, context);
 			expect(protocol.awaitAnswer).not.toHaveBeenCalled();
-			expect(awaitAnswer).toHaveBeenCalledTimes(1);
+			expect(awaitAnswer).not.toHaveBeenCalled();
 			expect(localSelectCalled).toBe(true);
 			expect(listPendingAsks(TEST_SESSION_ID)).toHaveLength(0);
 			expect(result.content).toEqual([{ type: "text", text: "User selected: Vault" }]);
@@ -1527,7 +1518,7 @@ describe("ultragoal ask guard with a verified human-only blocker", () => {
 		}> = [];
 		let changeMode: ((mode: "selector" | "custom_editor" | "clarification_editor") => void) | undefined;
 		const ready = Promise.withResolvers<void>();
-		const source = {
+		const source = attestHostAskAnswerSource({
 			awaitAnswer: vi.fn(async () => undefined),
 			awaitAnswerRequest: vi.fn((request: AskAnswerRequest, signal?: AbortSignal) => {
 				return new Promise<AskAnswerSourceResult>(resolve => {
@@ -1536,7 +1527,7 @@ describe("ultragoal ask guard with a verified human-only blocker", () => {
 					if (changeMode) ready.resolve();
 				});
 			}),
-		};
+		});
 		const dispose = registerAskAnswerSource(TEST_SESSION_ID, source, "interactive");
 		const tool = askTool(cwd, { getAskAnswerSource: () => getAskAnswerSource(TEST_SESSION_ID) });
 		const context = {

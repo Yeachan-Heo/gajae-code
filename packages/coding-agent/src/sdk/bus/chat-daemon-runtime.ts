@@ -28,6 +28,8 @@ import {
 	doctorDaemonOccupancySettled,
 } from "./doctor-daemon-restart";
 import { type NotificationEvent, NotificationPresentationEngine } from "./engine";
+import { slackProviderHumanReplyCredential } from "../provider-human-reply";
+import { isSlackComplete, loadNotificationConfigFile, notificationConfigFromFile, resolveNotificationProvider } from "./config";
 import { SlackNotificationDaemon } from "./slack-daemon";
 import { SlackLiveProvider } from "./slack-live-provider";
 import { SlackProvider, type SlackProviderClient } from "./slack-provider";
@@ -97,6 +99,23 @@ function isLifecycleEvent(name: string | undefined): boolean {
 
 function isReservedIdentity(name: string | undefined): boolean {
 	return isLifecycleEvent(name) || isControlPlaneFrameType(name);
+}
+
+/** Re-read the authoritative Slack actor authorization before each inbound admission. */
+async function currentSlackAuthorizedUserId(agentDir: string, fallback: string | undefined): Promise<string | undefined> {
+	try {
+		const loaded = loadNotificationConfigFile(agentDir);
+		if (loaded.status === "not-found") return fallback;
+		if (loaded.status === "error") return undefined;
+		const cfg = notificationConfigFromFile(loaded.value);
+		if (!cfg.enabled) return undefined;
+		const resolution = resolveNotificationProvider(cfg, "slack");
+		if (!resolution.desiredEnabled || resolution.quarantined || !resolution.configured || !isSlackComplete(cfg))
+			return undefined;
+		return cfg.slack.authorizedUserId;
+	} catch {
+		return undefined;
+	}
 }
 
 /**
@@ -326,7 +345,9 @@ export class ChatDaemonRuntime {
 			providerHumanReplyCredential:
 				input.kind === "discord"
 					? input.config.notifications.discord?.botToken
-					: (input.config.notifications.slack?.botToken ?? input.config.notifications.slack?.appToken),
+					: input.config.notifications.slack
+						? slackProviderHumanReplyCredential(input.config.notifications.slack)
+						: undefined,
 			correlateFrame,
 			deps: {
 				...deps.routerDeps,
@@ -451,7 +472,8 @@ export class ChatDaemonRuntime {
 				teamId: config.workspaceId,
 				channelId: config.channelId,
 				provider: new SlackProvider(provider),
-				authorizeActor: async actorId => config.authorizedUserId === actorId,
+				authorizeActor: async actorId =>
+					(await currentSlackAuthorizedUserId(this.input.agentDir, config.authorizedUserId)) === actorId,
 				resolveAttachment: async sessionId => this.#router.attachment(sessionId),
 				resolveBindingAuthority: async sessionId => await this.#router.bindingAuthority(sessionId),
 				onCommand: async (sessionId, content, attachment, idempotencyKey, beforeDispatch, dispatchFence) =>

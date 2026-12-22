@@ -159,6 +159,14 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		expect(output).toContain("hf_ prefix");
 		expect(output).toContain("glpat-short");
 	});
+
+	it("masks multiline credential continuations with adjacent closing-quote suffixes", () => {
+		const output = sanitized(
+			'Error: auth failed\npassword="first\ncorrect-horse-battery-staple"suffix\n    at main (app.ts:1:1)',
+		);
+		expect(output).not.toContain("correct-horse-battery-staple");
+		expect(output).toContain("at main");
+	});
 });
 
 describe("fenceCrashText", () => {

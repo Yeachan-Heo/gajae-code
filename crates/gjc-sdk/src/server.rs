@@ -1062,11 +1062,19 @@ impl ServerHandle {
 		needed: ActionNeeded,
 		repliable: bool,
 	) -> Result<(), ActionRegistrationError> {
-		self
-			.state
+		self.try_register_ask_with_provider_human_reply(needed, repliable, false)
+	}
+
+	pub fn try_register_ask_with_provider_human_reply(
+		&self,
+		needed: ActionNeeded,
+		repliable: bool,
+		requires_provider_human_reply: bool,
+	) -> Result<(), ActionRegistrationError> {
+		self.state
 			.registry
 			.lock()
-			.try_register_ask(needed, repliable)?;
+			.try_register_ask_with_provider_human_reply(needed, repliable, requires_provider_human_reply)?;
 		self.reevaluate_asks();
 		Ok(())
 	}
@@ -1092,12 +1100,45 @@ impl ServerHandle {
 		)
 	}
 
+	pub fn register_workflow_gate_ask_with_provider_human_reply(
+		&self,
+		needed: ActionNeeded,
+		workflow_gate_id: String,
+		repliable: bool,
+		requires_provider_human_reply: bool,
+	) -> Result<(), WorkflowGateRegistrationError> {
+		self.register_workflow_gate_ask_with_discriminator_and_provider(
+			needed,
+			workflow_gate_id,
+			WorkflowGateWireDiscriminator::ActionNeeded,
+			repliable,
+			requires_provider_human_reply,
+		)
+	}
+
 	pub(crate) fn register_workflow_gate_ask_with_discriminator(
 		&self,
 		needed: ActionNeeded,
 		workflow_gate_id: String,
 		wire_discriminator: WorkflowGateWireDiscriminator,
 		repliable: bool,
+	) -> Result<(), WorkflowGateRegistrationError> {
+		self.register_workflow_gate_ask_with_discriminator_and_provider(
+			needed,
+			workflow_gate_id,
+			wire_discriminator,
+			repliable,
+			false,
+		)
+	}
+
+	pub(crate) fn register_workflow_gate_ask_with_discriminator_and_provider(
+		&self,
+		needed: ActionNeeded,
+		workflow_gate_id: String,
+		wire_discriminator: WorkflowGateWireDiscriminator,
+		repliable: bool,
+		requires_provider_human_reply: bool,
 	) -> Result<(), WorkflowGateRegistrationError> {
 		if workflow_gate_id.is_empty() {
 			return Err(WorkflowGateRegistrationError::EmptyWorkflowGateId);
@@ -1106,11 +1147,12 @@ impl ServerHandle {
 			.state
 			.registry
 			.lock()
-			.try_register_workflow_gate_ask_with_discriminator(
+			.try_register_workflow_gate_ask_with_discriminator_and_provider(
 				needed,
 				workflow_gate_id,
 				wire_discriminator,
 				repliable,
+				requires_provider_human_reply,
 			)
 			.map_err(|error| match error {
 				ActionRegistrationError::ActionIdAlreadyRegistered => {
@@ -2871,22 +2913,23 @@ where
 	// Forward mode: accepted replies go to the host, which must settle the exact
 	// claim receipt after resolving the real gate.
 	if let Some(reply_tx) = &state.reply_tx {
-		let classification = state.registry.lock().claim_reply_if_delivered(
+		let provider_human_reply = state
+			.connections
+			.lock()
+			.get(connection_id)
+			.filter(|connection| connection.generation == generation)
+			.is_some_and(|connection| connection.provider_human_reply);
+		let classification = state.registry.lock().claim_reply_if_delivered_with_provider(
 			delivered.as_ref(),
 			&reply,
 			connection_id,
 			generation,
 			authorized,
 			resolver,
+			provider_human_reply,
 		);
 		return match classification {
-			ClaimOutcome::Forward(mut claim) => {
-				claim.provider_human_reply = state
-					.connections
-					.lock()
-					.get(connection_id)
-					.filter(|connection| connection.generation == generation)
-					.is_some_and(|connection| connection.provider_human_reply);
+			ClaimOutcome::Forward(claim) => {
 				let receipt_id = claim.reply_receipt_id.clone();
 				if reply_tx.send(claim).is_err() {
 					let resolved = state.registry.lock().cancel_claim(&receipt_id);

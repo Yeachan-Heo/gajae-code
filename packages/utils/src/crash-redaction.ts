@@ -601,10 +601,14 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 				}
 			}
 			const value = text.slice(start, end);
-			// Only fold quoted credential continuations across lines when the closing
-			// delimiter sits on a value boundary; otherwise leave the assignment to the
-			// line-bounded rules so later diagnostics stay intact.
-			if (value.includes("\n") && closed && isMultilineQuoteValueBoundary(text, end + 1)) {
+			// Fold closed quoted credential continuations across lines when the closing
+			// delimiter sits on a value boundary OR has a non-boundary suffix whose
+			// value looks like credential continuation (not a separate stack line whose
+			// quoted word starts after whitespace). A suffix must never let the
+			// continuation leak to public crash reports.
+			const suffixAllowsFold =
+				isMultilineQuoteValueBoundary(text, end + 1) || !/[ \t]$/.test(value);
+			if (value.includes("\n") && closed && suffixAllowsFold) {
 				output +=
 					text.slice(copied, start) +
 					value

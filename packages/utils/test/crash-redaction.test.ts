@@ -34,6 +34,16 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		expect(redactCrashSecretsPreservingLines(input)).toBe('password="«redacted»\n«redacted»"\nafter=keep');
 	});
 
+	it("masks a multiline quoted credential even when its closing quote has an adjacent suffix", () => {
+		const input =
+			'Error: auth failed\npassword="first\ncorrect-horse-battery-staple"suffix\n    at main (app.ts:1:1)';
+		const redacted = redactCrashSecrets(input);
+		expect(redacted).not.toContain("correct-horse-battery-staple");
+		expect(redacted).toContain('password="«redacted»\n«redacted»"suffix');
+		expect(redacted).toContain("at main (app.ts:1:1)");
+		expect(redactCrashSecretsPreservingLines(input)).not.toContain("correct-horse-battery-staple");
+	});
+
 	it("preserves exact minimum-length redaction boundaries across all rules", () => {
 		// Global minimum 4-char labeled assignments and containers
 		expect(redactCrashSecrets("")).toBe("");

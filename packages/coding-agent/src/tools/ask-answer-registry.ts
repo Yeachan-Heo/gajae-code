@@ -14,6 +14,7 @@ export const GJC_ASK_TIMEOUT_CODE = "gjc.ask.timeout";
 
 import { logger } from "@gajae-code/utils";
 import type { WorkflowGateEmitter } from "../modes/shared/agent-wire/workflow-gate-broker";
+import { isHostAttestedAskAnswerSource } from "../session/internal/ask-source-attestation";
 import type { AskAnswerSource } from "./index";
 
 export type AskAnswerSourceKind = "protocol" | "interactive";
@@ -58,12 +59,18 @@ export function getAskAnswerSource(sessionId: string): AskAnswerSource | undefin
 }
 
 /**
- * The most recently registered interactive source for `sessionId`, ignoring any
- * higher-priority protocol source. Used where interaction provenance requires an
- * interactive surface, such as human-blocked workflow asks.
+ * The most recently registered host-attested interactive source for `sessionId`,
+ * ignoring protocol sources and arbitrary caller-labeled interactive entries.
+ * Used where interaction provenance requires a verified human surface, such as
+ * human-blocked workflow asks.
  */
 export function getInteractiveAskAnswerSource(sessionId: string | null | undefined): AskAnswerSource | undefined {
-	return sessionId ? sources.get(sessionId)?.findLast(entry => entry.kind === "interactive")?.source : undefined;
+	return sessionId
+		? sources
+				.get(sessionId)
+				?.findLast(entry => entry.kind === "interactive" && isHostAttestedAskAnswerSource(entry.source))
+				?.source
+		: undefined;
 }
 
 /**
