@@ -314,7 +314,7 @@ import {
 	stripInternalDetailsFields,
 	wrapUntrustedContent,
 } from "./messages";
-import { isTranscriptBusyRefusal as isTranscriptBusy } from "./passing-refusal";
+import { isRetryableTranscriptRefusal } from "./passing-refusal";
 import {
 	CurrentSessionRecapWalker,
 	classifyRecapRecord,
@@ -14428,8 +14428,8 @@ export class SessionManager {
 		// Enforce's write gate refused the write before it wrote anything: not a persistence failure,
 		// so nothing latches and the next write is judged on its own.
 		if (isOwnershipWriteRefusal(normalized)) return normalized;
-		// So is a bounded wait for another writer that ran out: nothing was written.
-		if (isTranscriptBusy(normalized)) return normalized;
+		// Neither contention nor pending cleanup of an unpublished copy changed the transcript.
+		if (isRetryableTranscriptRefusal(normalized)) return normalized;
 		// A managed full-disk append that left no validated predecessor identity cannot be
 		// repaired automatically: the torn file no longer matches the caller's stale expected
 		// identity. Surface repair as unavailable instead of arming a rewrite that must fail.
@@ -22068,7 +22068,7 @@ export class SessionManager {
 			// can rebuild the resident store before it is refused). Any other failure is
 			// reported as a change. Caches built while the entry was resident go either way.
 			const refusedBeforeWrite =
-				isPreWriteIdentityRefusal(error) || isOwnershipWriteRefusal(error) || isTranscriptBusy(error);
+				isPreWriteIdentityRefusal(error) || isOwnershipWriteRefusal(error) || isRetryableTranscriptRefusal(error);
 			const onlyThisAppendMoved =
 				this.#entryRevision === previousRevisions.entry + 1 &&
 				this.#leafRevision === previousRevisions.leaf + 1 &&
@@ -22091,8 +22091,8 @@ export class SessionManager {
 			// So is enforce's write gate: another process holds the session, or its claim failed
 			// (nothing was written).
 			if (isOwnershipWriteRefusal(error)) throw error;
-			// A busy transcript wrote nothing either; the next write tries again.
-			if (isTranscriptBusy(error)) throw error;
+			// A retryable refusal wrote nothing either; the next write tries again.
+			if (isRetryableTranscriptRefusal(error)) throw error;
 			throw new SessionAppendPersistenceError(
 				priorPersistenceError ? "prior_failure" : "current_append",
 				residentEntry.id,
@@ -23079,7 +23079,8 @@ export class SessionManager {
 				const committedId = snapshot?.ircObservationEntryId;
 				if (committedId && this.#resolveEntry(committedId)) return committedId;
 
-				const refusedBeforeWrite = isTranscriptBusy(error) || classifyAppendFailure(error).kind === "not_committed";
+				const refusedBeforeWrite =
+					isRetryableTranscriptRefusal(error) || classifyAppendFailure(error).kind === "not_committed";
 				// Only a known refusal can retry behind a newer physical tail. An uncertain
 				// append still needs the committed transcript to end at its parent.
 				const expectedTailId = refusedBeforeWrite ? physicalTailId : parentId;

@@ -54,13 +54,15 @@ export function isTranscriptBusyRefusal(error: unknown): boolean {
 			);
 		}
 	}
-	// Only the typed refusal for an unpublished staging copy proves nothing was published. Other
-	// receipt-cleanup failures can occur after publication and must stay latched.
-	if (error instanceof RefusedReplacementCleanupPendingError) return true;
 	return (
 		error instanceof Error &&
 		(error.message === "transcript_busy" || error.message === "managed_replace_failed:destination_busy")
 	);
+}
+
+/** The manager can retry an unpublished staging cleanup without reporting lock contention to SDK callers. */
+export function isRetryableTranscriptRefusal(error: unknown): boolean {
+	return error instanceof RefusedReplacementCleanupPendingError || isTranscriptBusyRefusal(error);
 }
 
 /**

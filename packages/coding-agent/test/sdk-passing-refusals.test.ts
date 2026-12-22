@@ -66,9 +66,9 @@ test("isTranscriptBusy reuses the session manager's busy types without widening 
 	// Receipt cleanup can fail after the replacement was already published, so retrying with the old
 	// expected identity is unsafe.
 	expect(isTranscriptBusy(new Error("managed_replace_receipt_cleanup_pending:io_error"))).toBe(false);
-	// Only the typed refusal for an unpublished staging copy is retryable, including through pure re-raises.
-	expect(isTranscriptBusy(new RefusedReplacementCleanupPendingError())).toBe(true);
-	expect(isTranscriptBusy(reraisedDeep(new RefusedReplacementCleanupPendingError(), 3))).toBe(true);
+	// The manager can retry staging cleanup, but an I/O failure is not evidence of contention.
+	expect(isTranscriptBusy(new RefusedReplacementCleanupPendingError())).toBe(false);
+	expect(isTranscriptBusy(reraisedDeep(new RefusedReplacementCleanupPendingError(), 3))).toBe(false);
 	expect(isTranscriptBusy(new Error("wrapper", { cause: new RefusedReplacementCleanupPendingError() }))).toBe(false);
 	expect(isTranscriptBusy(new Error("managed_replace_identity_mismatch"))).toBe(false);
 });
