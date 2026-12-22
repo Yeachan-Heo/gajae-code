@@ -107,6 +107,9 @@ pub fn confined_mkdir_all(root: String, root_id: String, relative: String) -> Re
 }
 
 #[cfg(unix)]
+pub(crate) use unix::{discard_staged, file_identity, publish_staged};
+
+#[cfg(unix)]
 mod unix {
 	use std::{
 		ffi::CString,
@@ -767,6 +770,48 @@ mod unix {
 		Err(ConfineError::Io(io::Error::other(
 			"destination was replaced while staging; refusing to overwrite a different file",
 		)))
+	}
+
+	/// `(dev, ino)` of an open file.
+	pub fn file_identity(file: &std::fs::File) -> io::Result<(u64, u64)> {
+		use std::os::unix::fs::MetadataExt;
+		let metadata = file.metadata()?;
+		Ok((metadata.dev(), metadata.ino()))
+	}
+
+	fn sibling_names(parent: &std::fs::File, tmp: &std::path::Path) -> io::Result<(Fd, CString)> {
+		use std::os::{fd::IntoRawFd, unix::ffi::OsStrExt};
+		let name = tmp.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+		Ok((Fd(parent.try_clone()?.into_raw_fd()), CString::new(name.as_bytes())?))
+	}
+
+	/// Publish the staged sibling `tmp` over `target`, both entries of `parent`,
+	/// with the identity checks and race handling of [`write_atomic`].
+	pub fn publish_staged(
+		parent: &std::fs::File,
+		tmp: &std::path::Path,
+		target: &std::path::Path,
+		staged_id: (u64, u64),
+		target_id: (u64, u64),
+	) -> io::Result<()> {
+		let (dir, tmp) = sibling_names(parent, tmp)?;
+		let (_, leaf) = sibling_names(parent, target)?;
+		if !names_file(&dir, &tmp, staged_id) {
+			return Err(io::Error::other(
+				"staging entry was replaced before publication; refusing to publish a different file",
+			));
+		}
+		publish_replacement(&dir, &tmp, &leaf, staged_id, target_id).map_err(|err| match err {
+			ConfineError::Io(err) => err,
+			other => io::Error::other(to_napi(other).reason),
+		})
+	}
+
+	/// Remove the staged sibling `tmp` only while it still names `staged_id`.
+	pub fn discard_staged(parent: &std::fs::File, tmp: &std::path::Path, staged_id: (u64, u64)) {
+		if let Ok((dir, tmp)) = sibling_names(parent, tmp) {
+			unlink_if_names(&dir, &tmp, staged_id);
+		}
 	}
 
 	pub fn write_atomic(

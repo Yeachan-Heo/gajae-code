@@ -315,6 +315,14 @@ fn write_source_file(path: &Path, content: &str, reject_hard_links: bool) -> std
 	// granting a rewrite that the base path would refuse.
 	std::fs::OpenOptions::new().write(true).open(&target)?;
 	let permissions = file.metadata()?.permissions();
+	#[cfg(unix)]
+	let (parent, target_id) = {
+		let parent = target.parent().unwrap_or_else(|| Path::new("."));
+		let native = file.native().ok_or_else(|| {
+			std::io::Error::new(std::io::ErrorKind::Unsupported, "cannot read file identity")
+		})?;
+		(std::fs::File::open(parent)?, crate::confine_fs::file_identity(native)?)
+	};
 	let policy = ReplacementPolicy::capture(file, permissions)?;
 	#[cfg(test)]
 	after_write_link_check();
@@ -324,6 +332,8 @@ fn write_source_file(path: &Path, content: &str, reject_hard_links: bool) -> std
 	// never observe the rewritten bytes. The staging file is created private, so
 	// even a crash before rename leaves no world-readable partial content.
 	let (temp_path, mut temp_file) = create_replacement_file(&target)?;
+	#[cfg(unix)]
+	let staged_id = crate::confine_fs::file_identity(&temp_file)?;
 	let write_result = (|| -> std::io::Result<()> {
 		apply_replacement_policy(&temp_file, &policy)?;
 		#[cfg(test)]
@@ -338,15 +348,26 @@ fn write_source_file(path: &Path, content: &str, reject_hard_links: bool) -> std
 	})();
 	drop(temp_file);
 	drop(policy);
-	if let Err(err) = write_result {
-		let _ = std::fs::remove_file(&temp_path);
-		return Err(err);
+	#[cfg(unix)]
+	{
+		// Another process can rename its own file onto either name, so publication and
+		// cleanup act only on the staged file and the target opened above.
+		let result = write_result.and_then(|()| {
+			crate::confine_fs::publish_staged(&parent, &temp_path, &target, staged_id, target_id)
+		});
+		if result.is_err() {
+			crate::confine_fs::discard_staged(&parent, &temp_path, staged_id);
+		}
+		result
 	}
-	if let Err(err) = std::fs::rename(&temp_path, &target) {
-		let _ = std::fs::remove_file(&temp_path);
-		return Err(err);
+	#[cfg(not(unix))]
+	{
+		let result = write_result.and_then(|()| std::fs::rename(&temp_path, &target));
+		if result.is_err() {
+			let _ = std::fs::remove_file(&temp_path);
+		}
+		result
 	}
-	Ok(())
 }
 
 /// Options for `astGrep`: patterns, scan scope, and match limits.
@@ -1644,6 +1665,53 @@ mod tests {
 			"const a = 1;\n",
 			"a link added after the check must keep the old inode contents"
 		);
+	}
+
+	/// Rename `contents` onto the entry `pick` returns once the rewrite is
+	/// staged.
+	#[cfg(unix)]
+	fn substitute_while_staged(tree: &TempTree, pick: fn(&Path) -> PathBuf) {
+		let root = tree.root.clone();
+		let foreign = root.join("foreign.ts");
+		fs::write(&foreign, "foreign").expect("write foreign file");
+		BEFORE_REPLACEMENT_WRITE.with(|slot| {
+			*slot.borrow_mut() = Some(Box::new(move |_: &fs::File| {
+				fs::rename(&foreign, pick(&root)).expect("substitute the entry");
+			}));
+		});
+	}
+
+	#[cfg(unix)]
+	fn staging_entry(root: &Path) -> Option<PathBuf> {
+		fs::read_dir(root)
+			.expect("list tree")
+			.map(|entry| entry.expect("entry").path())
+			.find(|path| path.to_string_lossy().contains(".gjc-ast-edit-"))
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn replacement_never_publishes_or_deletes_a_substituted_staging_entry() {
+		let tree = make_temp_tree();
+		let source = tree.root.join("a.ts");
+		substitute_while_staged(&tree, |root| staging_entry(root).expect("staging entry"));
+		write_source_file(&source, "const b = 2;\n", true)
+			.expect_err("a substituted staging entry must not be published");
+		assert_eq!(fs::read_to_string(&source).unwrap(), "const a = 1;\n");
+		let kept = staging_entry(&tree.root).expect("the other writer's file is kept");
+		assert_eq!(fs::read_to_string(kept).unwrap(), "foreign");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn replacement_refuses_a_destination_replaced_while_staging() {
+		let tree = make_temp_tree();
+		let source = tree.root.join("a.ts");
+		substitute_while_staged(&tree, |root| root.join("a.ts"));
+		write_source_file(&source, "const b = 2;\n", true)
+			.expect_err("a concurrent save must not be overwritten");
+		assert_eq!(fs::read_to_string(&source).unwrap(), "foreign");
+		assert!(staging_entry(&tree.root).is_none(), "the staged rewrite is removed");
 	}
 
 	#[test]
