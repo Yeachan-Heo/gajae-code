@@ -88,7 +88,13 @@ gjc auth-broker status    [--json]
 Broker startup allocates a durable monotonic sequence for its restart epoch. Any
 custom `AuthCredentialStore` integration must implement atomic
 `allocateMonotonicSequence(key, expiresAtSec)`; stores that cannot provide this
-durability are rejected before the listener binds.
+durability are rejected before the listener binds. Sequence-only stores stay valid
+broker databases without changes: the broker incarnation that snapshots advertise is
+recorded in the store's persistent `getCache`/`setCache` slot (`auth-broker:incarnation`).
+A store that cannot persist cache entries across restarts must implement
+`getOrCreateBrokerIncarnation(): string` instead; it is rejected before the listener
+binds if it cannot provide either. The fallback assumes one broker process owns the
+database, because it is not transactionally raced like the built-in SQLite table.
 
 ### Endpoints
 

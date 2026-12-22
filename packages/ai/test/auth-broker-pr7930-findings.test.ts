@@ -1308,4 +1308,59 @@ describe("PR 7930 public routing regressions", () => {
 			await fs.rm(migrationDir, { recursive: true, force: true });
 		}
 	});
+
+	test("CR6 local provider logout commits the credential disable and marker removal atomically", async () => {
+		local.markBrokerLocalProvider(AUTHORITY, PROVIDER);
+		local.upsertAuthCredentialForProvider(`${AUTHORITY}:${PROVIDER}`, credential);
+		const store = hybrid();
+		const unmark = spyOn(local, "unmarkBrokerLocalProviderIfEmpty").mockImplementation(() => {
+			throw new Error("crash before marker cleanup");
+		});
+		try {
+			await expect(store.deleteAuthCredentialsRemote(PROVIDER, "logout")).rejects.toThrow(
+				"crash before marker cleanup",
+			);
+		} finally {
+			unmark.mockRestore();
+		}
+		// The disable rolled back with the failed marker cleanup: no empty routing marker survives.
+		expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([PROVIDER]);
+		expect(local.listAuthCredentials(`${AUTHORITY}:${PROVIDER}`).map(row => row.credential)).toEqual([credential]);
+		await store.deleteAuthCredentialsRemote(PROVIDER, "logout");
+		expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
+		expect(hybrid().listAuthCredentials(PROVIDER)).toEqual([]);
+	});
+
+	test("CR7 sequence-only custom stores stay valid broker databases", async () => {
+		const dbPath = path.join(dir, "sequence-only.db");
+		const openSequenceOnly = (persistentCache: boolean) => {
+			const store = new SqliteAuthCredentialStore(new Database(dbPath));
+			Object.defineProperty(store, "getOrCreateBrokerIncarnation", { value: undefined });
+			if (!persistentCache) Object.defineProperty(store, "getCache", { value: () => null });
+			return store;
+		};
+		const firstStorage = new AuthStorage(openSequenceOnly(true));
+		const incarnation = firstStorage.getOrCreateBrokerIncarnation();
+		firstStorage.close();
+		const restartedStorage = new AuthStorage(openSequenceOnly(true));
+		expect(restartedStorage.getOrCreateBrokerIncarnation()).toBe(incarnation);
+		const handle = startAuthBroker({
+			storage: restartedStorage,
+			bind: "127.0.0.1:0",
+			bearerTokens: ["token"],
+			disableRefresher: true,
+		});
+		try {
+			expect(handle.port).toBeGreaterThan(0);
+		} finally {
+			await handle.close();
+			restartedStorage.close();
+		}
+		const nonPersistent = new AuthStorage(openSequenceOnly(false));
+		try {
+			expect(() => nonPersistent.getOrCreateBrokerIncarnation()).toThrow("persist a durable broker incarnation");
+		} finally {
+			nonPersistent.close();
+		}
+	});
 });

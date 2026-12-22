@@ -564,9 +564,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			// If this fails, the error propagates and prevents us from deleting local credentials,
 			// ensuring the provider stays marked local until revocation succeeds.
 			await this.#disableBrokerCredentialsForProvider(provider, disabledCause);
-			// Use qualified provider name to isolate credentials by broker authority
-			this.#requireLocal().deleteAuthCredentialsForProvider(this.#qualifyLocalProvider(provider), disabledCause);
-			this.#returnToBrokerIfEmpty(provider);
+			this.#deleteLocalProviderCredentials(provider, disabledCause);
 		}
 	}
 
@@ -1122,6 +1120,26 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 			if (disabled) this.#returnToBrokerIfEmpty(row.provider);
 			return disabled;
 		});
+	}
+
+	/**
+	 * Disable every local row of `provider` and send its next login to the broker in ONE immediate
+	 * transaction. The disable, the active-row check, and the marker removal commit together, so a
+	 * crash can no longer leave an empty local-routing marker that startup reads as fallback
+	 * recovery state and that would keep writing later logins to agent.db instead of the broker.
+	 */
+	#deleteLocalProviderCredentials(provider: string, disabledCause: string): void {
+		const local = this.#requireLocal();
+		const authority = this.#brokerAuthority;
+		// Use qualified provider name to isolate credentials by broker authority
+		const qualified = this.#qualifyLocalProvider(provider);
+		local.withWriteLock(() => {
+			this.#assertNoUnresolvedIntent(provider);
+			this.#assertNoPendingRevocations(provider);
+			local.deleteAuthCredentialsForProvider(qualified, disabledCause);
+			if (authority) local.unmarkBrokerLocalProviderIfEmpty(authority, provider, qualified);
+		});
+		this.#refreshLocalProviders();
 	}
 
 	/** After a logout, send `provider`'s next login to the broker once no local login is left. */

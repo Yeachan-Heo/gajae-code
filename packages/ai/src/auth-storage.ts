@@ -662,7 +662,11 @@ export interface AuthCredentialStore {
 	releaseUsageFetchLease?(key: string, owner: string): void;
 	/** Atomically allocate a durable sequence for broker restart epochs. */
 	allocateMonotonicSequence(key: string, expiresAtSec: number): number;
-	/** Durable identity of the broker database; stable across restarts, replaced with a new database. */
+	/**
+	 * Durable identity of the broker database; stable across restarts, replaced with a new database.
+	 * Stores serving a broker should implement it; a sequence-only store falls back to the persistent
+	 * cache slot documented on `AuthStorage.getOrCreateBrokerIncarnation`.
+	 */
 	getOrCreateBrokerIncarnation?(): string;
 	/** Whether `provider` names a broker-local fallback scope hidden from broker enumeration. */
 	isBrokerLocalOnlyProvider?(provider: string): boolean;
@@ -2020,10 +2024,23 @@ export class AuthStorage {
 	allocateMonotonicSequence(key: string, expiresAtSec: number): number {
 		return this.#store.allocateMonotonicSequence(key, expiresAtSec);
 	}
+	/**
+	 * Durable identity of the broker database, stable across restarts and replaced with a new database.
+	 * Built-in SQLite stores allocate it in their own table. Sequence-only custom stores remain valid
+	 * broker databases: the identity is recorded in the store's persistent cache, and only a store
+	 * that cannot persist it is rejected, before the server binds a listener.
+	 */
 	getOrCreateBrokerIncarnation(): string {
 		const allocate = this.#store.getOrCreateBrokerIncarnation;
-		if (!allocate) throw new Error("Auth broker storage must support durable broker incarnation allocation");
-		return allocate.call(this.#store);
+		if (allocate) return allocate.call(this.#store);
+		const cached = this.getCache(BROKER_INCARNATION_CACHE_KEY);
+		if (cached) return cached;
+		const created = crypto.randomUUID();
+		this.setCache(BROKER_INCARNATION_CACHE_KEY, created, Math.floor(Date.now() / 1000) + BROKER_INCARNATION_TTL_S);
+		if (this.getCache(BROKER_INCARNATION_CACHE_KEY) === created) return created;
+		throw new Error(
+			"Auth broker storage must persist a durable broker incarnation: implement getOrCreateBrokerIncarnation() or a getCache/setCache slot that survives restarts. See docs/auth-broker-gateway.md.",
+		);
 	}
 	isBrokerLocalOnlyProvider(provider: string): boolean {
 		return this.#store.isBrokerLocalOnlyProvider?.(provider) ?? false;
@@ -8993,6 +9010,13 @@ const SQLITE_NOW_EPOCH = "CAST(strftime('%s','now') AS INTEGER)";
 const AUTH_CREDENTIALS_TABLE = "auth_credentials";
 const BROKER_LOCAL_CREDENTIALS_TABLE = "auth_broker_local_credentials";
 const BROKER_LOCAL_CREDENTIAL_ID_BASE = 1_000_000_000_000;
+/** Reserved durable cache slot keeping the broker incarnation for stores without a dedicated allocator. */
+const BROKER_INCARNATION_CACHE_KEY = "auth-broker:incarnation";
+/**
+ * Lifetime of the fallback incarnation slot. A cleared slot allocates a new incarnation, which
+ * clients already treat as a replaced broker database, so it can drop stale pins but never apply one.
+ */
+const BROKER_INCARNATION_TTL_S = 10 * 365 * 24 * 60 * 60;
 
 interface SqliteAuthCredentialStoreOptions {
 	/** Isolate broker-unserved fallback credentials from rows a base broker enumerates. */
