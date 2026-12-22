@@ -64,6 +64,7 @@ export async function buildSubskillInjection(input: {
 	skillName: string;
 	activation?: LoadedSubskillActivation;
 	currentPhase?: string;
+	includeProject?: boolean;
 	/** Test seam runs after validation; injection uses the exact verified bytes. */
 	beforeInject?: (filePath: string) => Promise<void>;
 }): Promise<{ block: string; details?: LoadedSubskillActivation } | null> {
@@ -74,9 +75,14 @@ export async function buildSubskillInjection(input: {
 		parent: input.skillName,
 		explicitPhase: input.currentPhase,
 	});
+	const resolutionOptions = input.includeProject === false ? { includeProject: false } : undefined;
 
 	if (input.activation?.parent === input.skillName && input.activation.phase === resolvedPhase) {
-		const validated = await resolveValidatedActiveSubskill({ cwd: input.cwd, reference: input.activation });
+		const validated = await resolveValidatedActiveSubskill({
+			cwd: input.cwd,
+			reference: input.activation,
+			...resolutionOptions,
+		});
 		if (validated) {
 			await input.beforeInject?.(validated.activation.filePath);
 			return { block: wrapSubskillBlock(validated.activation, validated.body), details: validated.activation };
@@ -90,7 +96,12 @@ export async function buildSubskillInjection(input: {
 		phase: resolvedPhase,
 	});
 	if (!entry) return null;
-	const validated = await resolveValidatedActiveSubskill({ cwd: input.cwd, reference: entry, persisted: true });
+	const validated = await resolveValidatedActiveSubskill({
+		cwd: input.cwd,
+		reference: entry,
+		persisted: true,
+		...resolutionOptions,
+	});
 	if (!validated) return null;
 	await input.beforeInject?.(validated.activation.filePath);
 	return { block: wrapSubskillBlock(validated.activation, validated.body), details: validated.activation };
@@ -100,6 +111,7 @@ export async function buildAgentSubskillInjection(input: {
 	cwd: string;
 	sessionId?: string;
 	agentName: string;
+	includeProject?: boolean;
 	/** Test seam runs after validation; injection uses exact verified bytes. */
 	beforeInject?: (filePath: string) => Promise<void>;
 }): Promise<string> {
@@ -112,9 +124,17 @@ export async function buildAgentSubskillInjection(input: {
 		parent: input.agentName,
 		phase: "prompt",
 	});
+	const resolutionOptions = input.includeProject === false ? { includeProject: false } : undefined;
 	const validated = (
 		await Promise.all(
-			entries.map(entry => resolveValidatedActiveSubskill({ cwd: input.cwd, reference: entry, persisted: true })),
+			entries.map(entry =>
+				resolveValidatedActiveSubskill({
+					cwd: input.cwd,
+					reference: entry,
+					persisted: true,
+					...resolutionOptions,
+				}),
+			),
 		)
 	).filter((item): item is NonNullable<typeof item> => item !== null);
 	if (validated.length === 0) return "";
