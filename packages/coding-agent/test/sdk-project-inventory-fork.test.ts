@@ -1,8 +1,15 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { forkEmbeddedSession, listEmbeddedProjectSessions } from "../src/sdk";
+import { getTerminalSessionsDir } from "@gajae-code/utils";
+import {
+	EmbeddedForkOutcomeUnknownError,
+	forkEmbeddedSession,
+	listEmbeddedProjectSessions,
+	probeSessionOwners,
+} from "../src/sdk";
 import { type SessionDestination, SessionManager } from "../src/session/session-manager";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
@@ -208,6 +215,65 @@ describe("forkEmbeddedSession", () => {
 		expect(sourceHeader).toMatchObject({ type: "session", id: source.id });
 	});
 
+	it("claims the new copy under the specified surface even in the source directory", async () => {
+		const { root, cwd } = await makeSyntheticProject("gjc-fork-owner-");
+		const directory = path.join(root, "sessions");
+		const source = await createBranchedSource(cwd, directory);
+		const fork = await forkEmbeddedSession({ file: source.file, cwd, directory, owner: { surface: "app" } });
+		const id = fork.getSessionId();
+		try {
+			expectForkedTranscript(fork, source);
+			expect((await probeSessionOwners([id])).get(id)).toMatchObject({
+				state: "held",
+				self: true,
+				holder: { surface: "app" },
+			});
+		} finally {
+			await closeManagerStrict(fork);
+		}
+		expect((await probeSessionOwners([id])).get(id)).toEqual({ state: "free" });
+	});
+
+	it("updates the current terminal breadcrumb to the published fork", async () => {
+		const { root, cwd } = await makeSyntheticProject("gjc-fork-tty-");
+		const source = await createBranchedSource(cwd, path.join(root, "source"));
+		const pane = `%fork-${crypto.randomUUID()}`;
+		const file = path.join(getTerminalSessionsDir(), `tmux-${pane}`);
+		const { TMUX, TMUX_PANE } = process.env;
+		process.env.TMUX = "test";
+		process.env.TMUX_PANE = pane;
+		try {
+			const fork = await forkEmbeddedSession({ cwd, directory: path.join(root, "copy"), file: source.file });
+			const target = fork.getSessionFile();
+			await closeManagerStrict(fork);
+			const deadline = Date.now() + 3000;
+			while (!(await Bun.file(file).exists()) && Date.now() < deadline) await Bun.sleep(10);
+			expect(await Bun.file(file).text()).toBe(`${cwd}\n${target}\n`);
+		} finally {
+			if (TMUX === undefined) delete process.env.TMUX;
+			else process.env.TMUX = TMUX;
+			if (TMUX_PANE === undefined) delete process.env.TMUX_PANE;
+			else process.env.TMUX_PANE = TMUX_PANE;
+			await fs.rm(file, { force: true });
+		}
+	});
+
+	it("reports uncertain publication without retrying or removing durability evidence", async () => {
+		const { root, cwd } = await makeSyntheticProject("gjc-fork-durability-");
+		const source = await createBranchedSource(cwd, path.join(root, "source"));
+		const directory = path.join(root, "destination");
+		const open = nodeFs.promises.open;
+		const failure = new Error("parent durability failed");
+		using failedOpen = vi.spyOn(nodeFs.promises, "open").mockImplementation(async (...args) => {
+			if (String(args[0]) === root && args[1] === "r") throw failure;
+			return open(...args);
+		});
+		const result = forkEmbeddedSession({ cwd, directory, file: source.file });
+		await expect(result).rejects.toBeInstanceOf(EmbeddedForkOutcomeUnknownError);
+		await expect(result).rejects.toMatchObject({ cause: failure });
+		expect((await fs.readdir(directory)).filter(file => file.endsWith(".jsonl"))).toHaveLength(1);
+	});
+
 	it("rejects an invalid capture without creating a destination", async () => {
 		const { root, cwd } = await makeSyntheticProject("gjc-sdk-project-fork-invalid-");
 		const sourceDir = path.join(root, "invalid-source");
@@ -245,6 +311,11 @@ describe("forkEmbeddedSession", () => {
 		await expect(forkEmbeddedSession({ file: invalidEntry, cwd, directory: destination })).rejects.toThrow(
 			"Could not create captured session fork",
 		);
+		const agentDir = path.join(root, "managed");
+		await expect(forkEmbeddedSession({ file: invalidEntry, cwd, managed: true, agentDir })).rejects.toBeInstanceOf(
+			EmbeddedForkOutcomeUnknownError,
+		);
+		expect((await listEmbeddedProjectSessions({ cwd, agentDir, directory: destination })).managed).toEqual([]);
 		await expect(fs.access(destination)).rejects.toMatchObject({ code: "ENOENT" });
 	});
 });

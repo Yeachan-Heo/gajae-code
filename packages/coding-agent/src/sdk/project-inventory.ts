@@ -11,6 +11,14 @@ export async function listEmbeddedProjectSessions(input: { cwd: string; agentDir
 	return { managed, local };
 }
 
+/** A destination may exist. Reconcile its inventory before considering a retry. */
+export class EmbeddedForkOutcomeUnknownError extends Error {
+	constructor(cause: unknown) {
+		super("Could not create captured session fork: check the destination before retrying", { cause });
+		this.name = "EmbeddedForkOutcomeUnknownError";
+	}
+}
+
 /** Capture all branches without taking ownership of the source. The caller owns the returned manager. */
 export async function forkEmbeddedSession(
 	input: { file: string; cwd: string; owner?: { readonly surface: SessionOwnerSurface } } & (
@@ -34,8 +42,13 @@ export async function forkEmbeddedSession(
 			undefined,
 			{ surface: input.owner?.surface ?? sessionOwnerSurface() },
 		);
-		if (copied.kind !== "forked") throw new Error("Could not create captured session fork");
+		if (copied.kind !== "forked") throw new EmbeddedForkOutcomeUnknownError(copied);
 		return copied.manager;
+	} catch (error) {
+		// The strict fork may fail a final authority or durability check after publication.
+		// Never delete its evidence or retry implicitly.
+		if (error instanceof EmbeddedForkOutcomeUnknownError) throw error;
+		throw new EmbeddedForkOutcomeUnknownError(error);
 	} finally {
 		capture.snapshot.close();
 	}
