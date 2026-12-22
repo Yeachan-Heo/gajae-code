@@ -1,7 +1,7 @@
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import path from "node:path";
-import { setAgentCliCwdGuard } from "@gajae-code/ai/agent-cli-cwd";
+import { setAgentCliCwdGuard, setCredentialHelperCwd } from "@gajae-code/ai/agent-cli-cwd";
 import { confinedMkdirAll, confinedOpenRead, confinedUnlink, confinedWriteFileAtomic } from "@gajae-code/natives";
 import { getAgentDir, pathIsWithin, relativePathEscapesRoot, standardizeMacOSPath } from "@gajae-code/utils";
 import { GJC_DIR } from "../gjc-runtime/session-layout";
@@ -409,6 +409,8 @@ export function isBunConfigPath(relative: string): boolean {
 export function hostCommandCwd(directory: string = process.cwd()): string {
 	return WorkspaceConfinement.rootContaining(directory) === undefined ? directory : getAgentDir();
 }
+
+setCredentialHelperCwd(hostCommandCwd);
 
 // An agent CLI (Devin, or Antigravity in agent mode) works in its directory with its own tools,
 // outside the sandbox. Model discovery and usage checks start the same programs.

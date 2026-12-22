@@ -9,6 +9,7 @@ import * as readline from "node:readline";
 import type { Process as NativeProcess } from "@gajae-code/natives";
 import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import { WITHHOLD_PROJECT_DOTENV_ARG } from "@gajae-code/utils/withhold-dotenv-arg";
 import packageJson from "../../package.json" with { type: "json" };
 import { BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG } from "../sdk/broker/launch-environment-provenance";
 import { isSdkInternalRuntimeImagePresent, resolveSdkInternalSpawnCommand } from "../sdk/broker/runtime";
@@ -410,12 +411,13 @@ export function createDarwinAncestryTracker(
  */
 export function bashShellSupervisorArgv(): string[] {
 	return isCompiledBinary()
-		? [process.execPath, BASH_SHELL_SUPERVISOR_ARG]
+		? [process.execPath, BASH_SHELL_SUPERVISOR_ARG, WITHHOLD_PROJECT_DOTENV_ARG]
 		: [
 				process.execPath,
 				"--no-env-file",
 				`--config=${os.devNull}`,
 				path.join(import.meta.dir, "bash-shell-supervisor-entry.ts"),
+				WITHHOLD_PROJECT_DOTENV_ARG,
 			];
 }
 

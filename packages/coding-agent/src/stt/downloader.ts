@@ -59,7 +59,11 @@ async function ensurePythonWhisper(options?: EnsureOptions): Promise<void> {
 	options?.onProgress?.({ stage: "Installing openai-whisper (this may take a few minutes)..." });
 	logger.debug("Installing openai-whisper via pip");
 
-	const install = await $`${pythonCmd} -m pip install -q openai-whisper`.env(projectSafeSpawnEnv()).quiet().nothrow();
+	const install = await $`${pythonCmd} -m pip install -q openai-whisper`
+		.cwd(hostCommandCwd())
+		.env(projectSafeSpawnEnv())
+		.quiet()
+		.nothrow();
 	if (install.exitCode !== 0) {
 		const stderr = install.stderr.toString().trim();
 		throw new Error(`Failed to install openai-whisper: ${stderr.split("\n").pop()}`);

@@ -13,6 +13,7 @@ import {
 	BASH_SHELL_RUNTIME_ARG,
 	BASH_SHELL_SUPERVISOR_ARG,
 	BASH_SHELL_WORKER_ARG,
+	isHelperArgv,
 } from "./exec/bash-shell-worker-protocol";
 import { requireDaemonInternalOwnerId } from "./sdk/bus/daemon-internal-cli-args";
 import { CONFINE_WALK_WORKER_ARG } from "./tools/confine-walk-protocol";
@@ -416,22 +417,22 @@ export function routeRootArgv(argv: readonly string[]): string[] {
 
 /** Run the CLI with the given argv (no `process.argv` prefix). */
 export async function runCliAfterAdmission(argv: string[]): Promise<void> {
-	if (argv.length === 1 && argv[0] === BASH_SHELL_WORKER_ARG) {
+	if (isHelperArgv(argv, BASH_SHELL_WORKER_ARG)) {
 		const { runBashShellGuardian } = await import("./exec/bash-shell-guardian");
 		await runBashShellGuardian();
 		return;
 	}
-	if (argv.length === 1 && argv[0] === BASH_SHELL_SUPERVISOR_ARG) {
+	if (isHelperArgv(argv, BASH_SHELL_SUPERVISOR_ARG)) {
 		const { runBashShellSupervisor } = await import("./exec/bash-shell-supervisor");
 		await runBashShellSupervisor();
 		return;
 	}
-	if (argv.length === 1 && argv[0] === BASH_SHELL_RUNTIME_ARG) {
+	if (isHelperArgv(argv, BASH_SHELL_RUNTIME_ARG)) {
 		const { runBashShellWorker } = await import("./exec/bash-shell-worker");
 		await runBashShellWorker();
 		return;
 	}
-	if (argv.length === 1 && argv[0] === CONFINE_WALK_WORKER_ARG) {
+	if (isHelperArgv(argv, CONFINE_WALK_WORKER_ARG)) {
 		const { runConfineWalkWorker } = await import("./tools/confine-walk-worker");
 		await runConfineWalkWorker();
 		return;

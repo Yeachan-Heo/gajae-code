@@ -870,7 +870,7 @@ function renameExistingTmuxWindowIfNeeded(context: TmuxLaunchContext): void {
 	const paneId = env.TMUX_PANE?.trim();
 	if (!paneId) return;
 	const cwd = context.cwd ?? process.cwd();
-	const branch = context.worktreeBranch ?? context.currentBranch ?? readCurrentBranch(cwd);
+	const branch = context.worktreeBranch ?? context.currentBranch ?? readCurrentBranch(cwd, context.parsed.confine);
 	const title = buildGjcTmuxWindowTitle(context.project ?? cwd, branch);
 	const spawnSync = context.spawnSync ?? defaultSpawnSync;
 	renameExistingTmuxWindow(tmuxCommand, paneId, title, spawnSync, {
@@ -883,7 +883,9 @@ function renameExistingTmuxWindowIfNeeded(context: TmuxLaunchContext): void {
 	});
 }
 
-function readCurrentBranch(cwd: string): string | null {
+function readCurrentBranch(cwd: string, confined: boolean | undefined): string | null {
+	// The host runs no git in a confined root, whose configuration the model can write.
+	if (confined) return null;
 	try {
 		const result = Bun.spawnSync(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], {
 			cwd,
@@ -1142,7 +1144,7 @@ export function buildDefaultTmuxLaunchPlan(context: TmuxLaunchContext): TmuxLaun
 
 	const cwd = context.cwd ?? process.cwd();
 	const identityEnv = tmuxLaunchIdentityEnv(env, cwd);
-	const branch = context.worktreeBranch ?? context.currentBranch ?? readCurrentBranch(cwd);
+	const branch = context.worktreeBranch ?? context.currentBranch ?? readCurrentBranch(cwd, context.parsed.confine);
 	const project = context.project ?? cwd;
 	const sessionName = buildGjcTmuxSessionName(identityEnv, { branch });
 	// Pick the most appropriate tmux binary for this platform. On native Windows

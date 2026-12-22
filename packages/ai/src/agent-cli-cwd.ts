@@ -13,3 +13,18 @@ export function assertAgentCliCwd(cwd: string): void {
 	const refusal = guard?.(cwd);
 	if (refusal) throw new Error(refusal);
 }
+
+let credentialCwd: (() => string) | undefined;
+
+/** Set the host's choice of directory for configured credential helpers. */
+export function setCredentialHelperCwd(next: () => string): void {
+	credentialCwd = next;
+}
+
+/**
+ * Where a configured credential helper (AWS `credential_process`, a Google executable
+ * source) starts. It may load code or configuration from its working directory.
+ */
+export function credentialHelperCwd(): string {
+	return credentialCwd?.() ?? process.cwd();
+}

@@ -14,6 +14,7 @@ import type {
 } from "@gajae-code/natives";
 import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import { WITHHOLD_PROJECT_DOTENV_ARG } from "@gajae-code/utils/withhold-dotenv-arg";
 import type { BuildDirectoryTreeOptions, DirectoryTree } from "../workspace-tree";
 import { sandboxExecAvailable } from "./confine-sandbox";
 import { confineSourceWorkerRefusal } from "./confine-source-worker";
@@ -39,12 +40,13 @@ const STDERR_LIMIT = 8 * 1024;
  */
 export function confineWalkWorkerArgv(): string[] {
 	return isCompiledBinary()
-		? [process.execPath, CONFINE_WALK_WORKER_ARG]
+		? [process.execPath, CONFINE_WALK_WORKER_ARG, WITHHOLD_PROJECT_DOTENV_ARG]
 		: [
 				process.execPath,
 				"--no-env-file",
 				`--config=${os.devNull}`,
 				path.join(import.meta.dir, "confine-walk-worker-entry.ts"),
+				WITHHOLD_PROJECT_DOTENV_ARG,
 			];
 }
 

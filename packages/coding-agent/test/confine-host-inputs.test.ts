@@ -9,10 +9,12 @@ import * as utils from "@gajae-code/utils";
 import { parseArgs } from "../src/cli/args";
 import { buildMallocReexecArgv } from "../src/cli/malloc-env-guard";
 import { resolveConfigValueIn } from "../src/config/resolve-config-value";
+import { bashShellSupervisorArgv } from "../src/exec/bash-shell-guardian";
+import { isolatedShellWorkerArgv } from "../src/exec/isolated-shell";
 import { resolveTaskRepositoryBinding } from "../src/gjc-runtime/repository-binding";
 import { expandInternalUrls } from "../src/tools/bash-skill-urls";
 import { sandboxExecAvailable } from "../src/tools/confine-sandbox";
-import { confinedGlob } from "../src/tools/confine-walk";
+import { confinedGlob, confineWalkWorkerArgv } from "../src/tools/confine-walk";
 import { runWithWorkspaceConfine } from "../src/tools/path-utils";
 import { hostCommandCwd, WorkspaceConfinement } from "../src/tools/workspace-confine";
 import * as toolsManager from "../src/utils/tools-manager";
@@ -131,7 +133,7 @@ describe("--confine host inputs", () => {
 		});
 	});
 
-	it("never starts an agent CLI in the root, for a turn, model discovery, or a usage check", async () => {
+	it("never starts an agent CLI in the root, for model discovery or through the guard every start passes", async () => {
 		await withRoot(async (root, parent) => {
 			const marker = path.join(parent, "started");
 			const cli = path.join(parent, "agent-cli");
@@ -165,6 +167,68 @@ describe("--confine host inputs", () => {
 			} finally {
 				dir.mockRestore();
 			}
+		});
+	});
+
+	it("keeps the root's .env out of the shell and walk workers", async () => {
+		await withRoot(async root => {
+			await fs.writeFile(path.join(root, ".env"), `XDG_DATA_HOME=${root}/x\n`);
+			// The real worker command line, with an entry that reports what env.ts installed.
+			const entry = path.join(root, "..", "worker-probe.ts");
+			await fs.writeFile(
+				entry,
+				`import ${JSON.stringify(path.resolve(import.meta.dir, "../../utils/src/env.ts"))};\nprocess.stdout.write(process.env.XDG_DATA_HOME ?? "absent");\n`,
+			);
+			const env = { PATH: process.env.PATH ?? "", HOME: path.dirname(root) };
+			const run = (argv: string[]) => Bun.spawnSync(argv, { cwd: root, env }).stdout.toString();
+			for (const argv of [isolatedShellWorkerArgv(), bashShellSupervisorArgv(), confineWalkWorkerArgv()]) {
+				const script = argv.findIndex(arg => arg.endsWith("-entry.ts"));
+				expect(script).toBeGreaterThan(0);
+				expect(run(argv.with(script, entry))).toBe("absent");
+				// Control: without the worker's own argument the value is installed.
+				expect(run([...argv.slice(0, script), entry])).toBe(`${root}/x`);
+			}
+		});
+	});
+
+	it("starts an AWS credential helper outside the root", async () => {
+		await withRoot(async (root, parent) => {
+			const seen = path.join(parent, "helper-cwd");
+			const helper = path.join(parent, "helper");
+			await fs.writeFile(
+				helper,
+				`#!/bin/sh\n/bin/pwd -P > ${JSON.stringify(seen)}\necho '{"Version":1,"AccessKeyId":"a","SecretAccessKey":"b"}'\n`,
+				{ mode: 0o755 },
+			);
+			const config = path.join(parent, "aws-config");
+			await fs.writeFile(config, `[profile probe]\ncredential_process = ${helper}\n`);
+			const script = path.join(parent, "aws-probe.ts");
+			await fs.writeFile(
+				script,
+				`import { WorkspaceConfinement } from ${JSON.stringify(path.resolve(import.meta.dir, "../src/tools/workspace-confine.ts"))};
+import { resolveAwsCredentials } from ${JSON.stringify(path.resolve(import.meta.dir, "../../ai/src/providers/aws-credentials.ts"))};
+if (process.argv.includes("pin")) WorkspaceConfinement.forRoot(process.cwd());
+await resolveAwsCredentials({ profile: "probe" });
+`,
+			);
+			const agentDir = path.join(parent, "agent");
+			await fs.mkdir(agentDir);
+			const helperCwd = async (...args: string[]) => {
+				const run = Bun.spawnSync([process.execPath, "--no-env-file", script, ...args], {
+					cwd: root,
+					env: {
+						PATH: process.env.PATH ?? "",
+						HOME: parent,
+						AWS_CONFIG_FILE: config,
+						AWS_SHARED_CREDENTIALS_FILE: path.join(parent, "none"),
+						GJC_CODING_AGENT_DIR: agentDir,
+					},
+				});
+				expect(run.exitCode, run.stderr.toString()).toBe(0);
+				return (await fs.readFile(seen, "utf8")).trim();
+			};
+			expect(await helperCwd()).toBe(root);
+			expect(await helperCwd("pin")).toBe(agentDir);
 		});
 	});
 });

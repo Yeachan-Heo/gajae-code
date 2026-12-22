@@ -6,6 +6,7 @@ import * as readline from "node:readline";
 import type { ShellRunOptions } from "@gajae-code/natives";
 import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import { WITHHOLD_PROJECT_DOTENV_ARG } from "@gajae-code/utils/withhold-dotenv-arg";
 import {
 	BASH_SHELL_WORKER_ARG,
 	type BashShellWorkerRequest,
@@ -48,12 +49,13 @@ export interface IsolatedShellLifecycle {
  */
 export function isolatedShellWorkerArgv(): string[] {
 	return isCompiledBinary()
-		? [process.execPath, BASH_SHELL_WORKER_ARG]
+		? [process.execPath, BASH_SHELL_WORKER_ARG, WITHHOLD_PROJECT_DOTENV_ARG]
 		: [
 				process.execPath,
 				"--no-env-file",
 				`--config=${os.devNull}`,
 				path.join(import.meta.dir, "bash-shell-worker-entry.ts"),
+				WITHHOLD_PROJECT_DOTENV_ARG,
 			];
 }
 

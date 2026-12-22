@@ -21,6 +21,7 @@ import {
 	startupBunEnv,
 	TMUX_LAUNCH_PROJECT_ENV,
 } from "./env-file";
+import { WITHHOLD_PROJECT_DOTENV_ARG } from "./withhold-dotenv-arg";
 
 // Re-exported so the public surface of this module is unchanged.
 export { isValidEnvName, parseEnvFile, parseShellEnvFile } from "./env-file";
@@ -525,11 +526,14 @@ const userFileEnv = new Map<string, string>();
 
 /**
  * Whether this process is a confined launch, whose project `.env` files a confined model may
- * have written. Their values are never installed: removing them later would not undo what
- * already read them, such as Bun's proxy settings or the natives directory. Read from argv
- * because this module runs before arguments are parsed; a relaunch passes the flag on.
+ * have written, or a helper started with {@link WITHHOLD_PROJECT_DOTENV_ARG}. Their values
+ * are never installed: removing them later would not undo what already read them, such as
+ * Bun's proxy settings or the natives directory. Read from argv because this module runs
+ * before arguments are parsed; a relaunch passes the flag on.
  */
-export const projectDotenvWithheld = process.argv.some(arg => arg === "--confine" || arg.startsWith("--confine="));
+export const projectDotenvWithheld = process.argv.some(
+	arg => arg === "--confine" || arg.startsWith("--confine=") || arg === WITHHOLD_PROJECT_DOTENV_ARG,
+);
 
 for (const file of projectDotenvWithheld ? userEnvFiles : [projectSnapshot.loadedValues, ...userEnvFiles]) {
 	for (const key in file) {
