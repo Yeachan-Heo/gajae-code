@@ -2998,6 +2998,96 @@ describe("openai-codex streaming", () => {
 		}
 	});
 
+	it("applies model-level idle timeout in persistent mode over SSE", async () => {
+		const tempDir = trackedTempDir("@pi-codex-stream-");
+		setAgentDir(tempDir.path());
+		const encoder = new TextEncoder();
+		global.fetch = (async () =>
+			new Response(
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						for (const event of [
+							{
+								type: "response.output_item.added",
+								item: {
+									type: "message",
+									id: "msg_stalled",
+									role: "assistant",
+									status: "in_progress",
+									content: [],
+								},
+							},
+							{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
+							{ type: "response.output_text.delta", delta: "partial" },
+						]) {
+							controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+						}
+					},
+				}),
+				{ status: 200, headers: { "content-type": "text/event-stream" } },
+			)) as unknown as typeof fetch;
+		const model = {
+			...getBundledModel<"openai-codex-responses">("openai-codex", "gpt-6.3-astra"),
+			baseUrl: "https://chatgpt.com/backend-api",
+			preferWebsockets: false,
+			streamIdleTimeoutMs: 20,
+		};
+		const controller = new AbortController();
+		const deadline = setTimeout(() => controller.abort(), 150);
+		try {
+			const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+				apiKey: createCodexTestToken(),
+				reasoning: "persistent",
+				signal: controller.signal,
+			}).result();
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toBe("OpenAI Codex SSE stream stalled while waiting for the next event");
+		} finally {
+			clearTimeout(deadline);
+		}
+	});
+
+	it("applies model-level idle timeout in persistent mode over websocket", async () => {
+		const tempDir = trackedTempDir("@pi-codex-stream-");
+		setAgentDir(tempDir.path());
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected SSE replay"));
+		class StalledPersistentWebSocket extends MockWebSocket {
+			constructor(url: string, options?: { headers?: WsHeaders }) {
+				super(url, options);
+				this.scheduleOpen();
+			}
+
+			send(): void {
+				this.sendJson({ type: "response.created", response: { id: "resp_stalled", status: "in_progress" } });
+			}
+		}
+		global.WebSocket = StalledPersistentWebSocket as unknown as typeof WebSocket;
+		const model = {
+			...getBundledModel<"openai-codex-responses">("openai-codex", "gpt-6.3-astra"),
+			baseUrl: "https://chatgpt.com/backend-api",
+			preferWebsockets: true,
+			streamIdleTimeoutMs: 20,
+		};
+		const controller = new AbortController();
+		const deadline = setTimeout(() => controller.abort(), 150);
+		try {
+			const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+				apiKey: createCodexTestToken(),
+				sessionId: "ws-persistent-model-idle",
+				preferWebsockets: true,
+				reasoning: "persistent",
+				signal: controller.signal,
+				disableProviderRetries: true,
+				providerSessionState: new Map<string, ProviderSessionState>(),
+			}).result();
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain("idle timeout waiting for websocket");
+			expect(fetchSpy).not.toHaveBeenCalled();
+		} finally {
+			clearTimeout(deadline);
+		}
+	});
+
 	it("parses websocket JSON from non-string payloads", async () => {
 		const tempDir = trackedTempDir("@pi-codex-stream-");
 		setAgentDir(tempDir.path());

@@ -11,6 +11,7 @@ import {
 	logger,
 	postmortem,
 	redactCrashSecrets,
+	redactCrashSecretsPreservingLines,
 } from "@gajae-code/utils";
 import { getResolvedThemeColors, getThemeExportColors } from "../../modes/theme/theme";
 import {
@@ -392,7 +393,7 @@ async function writeSessionHtmlAtomically(
  * cannot turn ordinary quote characters into credential-value delimiters.
  */
 function redactJsonValue(value: unknown): unknown {
-	if (typeof value === "string") return redactCrashSecrets(value);
+	if (typeof value === "string") return redactCrashSecretsPreservingLines(value);
 	if (Array.isArray(value)) {
 		const isFlatKeyValueArray =
 			value.length > 0 &&
@@ -459,7 +460,7 @@ function redactKeyedValue(key: string, value: unknown): unknown {
 	// A recognized key is authoritative for every JSON type, including a short
 	// string, a number, an array, or a nested object.
 	if (isCredentialKey(key)) return "«redacted»";
-	return typeof value === "string" ? redactCrashSecrets(value) : redactJsonValue(value);
+	return typeof value === "string" ? redactCrashSecretsPreservingLines(value) : redactJsonValue(value);
 }
 
 function sessionEmbedJson(value: unknown): string {
