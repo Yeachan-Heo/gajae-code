@@ -432,18 +432,6 @@ export function hostGitRefusal(directory: string): string | undefined {
 		: `gjc does not run git outside the sandbox in a confined session root (${root}): ${directory}`;
 }
 
-/**
- * Why a confined session rooted at `root` may not keep gjc's own files (its transcript
- * and artifacts, the agent directory, or an `--mcp-config` file) at `directory`, or
- * `undefined` when it may.
- * gjc appends transcripts and writes and reads artifacts from the unsandboxed host by
- * pathname, so a directory the model can write would let it plant a symlink that
- * redirects those host reads and writes to any host file. A directory outside the root
- * (as written and as resolved) is fine, and so is one beneath the root's top-level
- * `.gjc`, which the model can neither write, rename, nor read beneath, unless
- * `allowControlDirectory` is false: storage holding secrets or code gjc loads stays
- * outside the root altogether rather than relying on those name-based rules alone.
- */
 /** Lexical and, when resolvable, canonical spellings of a storage path. */
 function storagePathCandidates(directory: string): string[] {
 	const resolved = path.resolve(directory);
@@ -479,15 +467,28 @@ const CREDENTIAL_FILE_VARIABLES = [
 	"GOOGLE_APPLICATION_CREDENTIALS",
 ] as const;
 
+function realPathOrSelf(target: string): string {
+	try {
+		return fsSync.realpathSync.native(target);
+	} catch {
+		return target;
+	}
+}
+
 /**
- * The absolute paths the kernel passes through when it resolves `target` from `base`, in
- * order, ending with the result. Links are followed before a later `..` applies, unlike in
- * `path.resolve`. A link that dangles or leads out again still contributes its hops.
+ * The first name beneath `root` that resolving `target` from `base` looks up, `""` when it
+ * ends at the root itself, or `undefined` when it never enters. The model can create or
+ * replace every such name, so a link there that leads out again counts too.
+ *
+ * This walks as the kernel does: a link is followed before a later `..` applies. Each
+ * directory is compared by its real path, because one directory has many spellings (case,
+ * Unicode form, `/System/Volumes/Data`, `/.vol/<device>/<inode>`).
  */
-function resolutionHops(base: string, target: string): string[] {
+function firstNameInRoot(root: string, base: string, target: string): string | undefined {
+	const realRoot = realPathOrSelf(path.resolve(root));
+	const inRoot = (directory: string) => !relativePathEscapesRoot(path.relative(realRoot, directory));
 	const pending = target.split(path.sep).reverse();
-	const hops: string[] = [];
-	let current = path.isAbsolute(target) ? path.sep : path.resolve(base);
+	let current = path.isAbsolute(target) ? path.sep : realPathOrSelf(path.resolve(base));
 	let links = 0;
 	while (pending.length > 0) {
 		const part = pending.pop()!;
@@ -496,8 +497,8 @@ function resolutionHops(base: string, target: string): string[] {
 			current = path.dirname(current);
 			continue;
 		}
+		if (inRoot(current)) return path.relative(realRoot, path.join(current, part)).split(path.sep)[0];
 		const next = path.join(current, part);
-		hops.push(next);
 		let link: string | undefined;
 		try {
 			link = fsSync.readlinkSync(next);
@@ -505,58 +506,62 @@ function resolutionHops(base: string, target: string): string[] {
 			// Not a link, or missing.
 		}
 		if (link === undefined) {
-			current = next;
+			current = realPathOrSelf(next);
 			continue;
 		}
-		// The kernel gives up on longer chains, so nothing would be opened through one.
-		if (++links > 40) break;
+		// The kernel gives up on longer chains, so nothing is opened through one.
+		if (++links > 40) return undefined;
 		pending.push(...link.split(path.sep).reverse());
 		if (path.isAbsolute(link)) current = path.sep;
 	}
-	hops.push(current);
-	return hops;
+	return inRoot(current) ? path.relative(realRoot, current).split(path.sep)[0] : undefined;
 }
 
 /**
- * Whether `target`, resolved from `base`, names the root or something beneath it, or passes
- * through something beneath it, which the model can replace. Readers that apply `..` as
- * text first are covered by the plain spelling.
+ * Whether `target` resolves into or through the root. Some readers apply `..` as text
+ * first, and a relative path may be resolved from the root or from this process's directory.
  */
-function reachesRoot(root: string, base: string, target: string): boolean {
-	const spellings = rootSpellings(root);
-	const relatives = (candidate: string) =>
-		storagePathCandidates(candidate).flatMap(spelled => spellings.map(spelling => path.relative(spelling, spelled)));
-	const hops = resolutionHops(base, target);
-	return (
-		[path.resolve(base, target), hops.pop()!].some(end =>
-			relatives(end).some(relative => !relativePathEscapesRoot(relative)),
-		) || hops.some(hop => relatives(hop).some(relative => relative !== "" && !relativePathEscapesRoot(relative)))
+function reachesRoot(root: string, target: string): boolean {
+	const bases = path.isAbsolute(target) ? [root] : [...new Set([root, process.cwd()])];
+	return bases.some(base =>
+		[target, path.resolve(base, target)].some(spelling => firstNameInRoot(root, base, spelling) !== undefined),
 	);
 }
 
 /**
  * Why the environment lets a session confined to `root` choose what the host runs, or
  * `undefined`. gjc starts host programs such as `gh` and `tmux` by name, so a `PATH` entry in
- * the root would let the model supply them. An empty or relative entry means the root.
+ * the root would let the model supply them. An empty or relative entry is refused
+ * wherever it leads, because it depends on the directory each program starts in.
  */
 export function confinedHostEnvironmentRefusal(
 	root: string,
 	env: Readonly<Record<string, string | undefined>> = process.env,
 ): string | undefined {
-	// A relative path is resolved where a program starts: the root, or this process's directory.
-	const inRoot = (target: string) => [root, process.cwd()].some(base => reachesRoot(root, base, target));
 	for (const entry of env.PATH?.split(path.delimiter) ?? []) {
-		if (!inRoot(entry)) continue;
-		return `--confine refused: the PATH entry ${JSON.stringify(entry)} is inside the confined directory ${root}, so the model could replace programs gjc runs outside the sandbox. Remove it from PATH (for example, deactivate a virtual environment; an empty or relative entry means the current directory) and start again.`;
+		if (path.isAbsolute(entry) && !reachesRoot(root, entry)) continue;
+		return `--confine refused: the PATH entry ${JSON.stringify(entry)} is relative or inside the confined directory ${root}, so the model could replace programs gjc runs outside the sandbox. Remove it from PATH (for example, deactivate a virtual environment) and start again.`;
 	}
 	for (const name of CREDENTIAL_FILE_VARIABLES) {
 		const file = env[name]?.trim();
-		if (!file || !inRoot(file)) continue;
+		if (!file || !reachesRoot(root, file)) continue;
 		return `--confine refused: ${name} (${file}) is inside the confined directory ${root}, where the model could change which credentials command gjc runs or which file it sends. Keep it outside ${root}.`;
 	}
 	return undefined;
 }
 
+/**
+ * Why a confined session rooted at `root` may not keep gjc's own files (its transcript
+ * and artifacts, the agent directory, or an `--mcp-config` file) at `directory`, or
+ * `undefined` when it may.
+ * gjc appends transcripts and writes and reads artifacts from the unsandboxed host by
+ * pathname, so a directory the model can write would let it plant a symlink that
+ * redirects those host reads and writes to any host file. A directory outside the root
+ * (as written and as resolved) is fine, and so is one beneath the root's top-level
+ * `.gjc`, which the model can neither write, rename, nor read beneath, unless
+ * `allowControlDirectory` is false: storage holding secrets or code gjc loads stays
+ * outside the root altogether rather than relying on those name-based rules alone.
+ */
 export function confinedStorageRefusal(
 	root: string,
 	directory: string,
@@ -578,6 +583,10 @@ export function confinedStorageRefusal(
 				: `--confine refused: the ${label} (${directory}) is inside the confined directory ${root}. Keep it outside ${root}, \`.gjc\` included.`;
 		}
 	}
+	const entered = firstNameInRoot(root, root, path.resolve(directory));
+	if (entered !== undefined && !(allowControlDirectory && foldedComponents(entered)[0] === GJC_DIR)) {
+		return `--confine refused: the ${label} (${directory}) resolves through the confined directory ${root}, where the model could redirect it. Keep it outside ${root}.`;
+	}
 	for (const candidate of candidates) {
 		const readable = confinedShellReadableLocation(candidate);
 		if (readable !== undefined) {
@@ -594,7 +603,8 @@ export function confinedStorageRefusal(
  * holds credentials, outside the root altogether. An explicit MCP config file and
  * explicit extension modules run on the unsandboxed host, so the model must not be able
  * to rewrite the files a session loads them from: they follow the CLI's placement rule
- * for `--mcp-config`. (A confined session loads no hook module at all.)
+ * for `--mcp-config`. (A confined session loads no hook module at all.) Also applies
+ * {@link confinedHostEnvironmentRefusal}.
  */
 export function confinedStoragePlacementRefusal(
 	root: string,
@@ -607,7 +617,7 @@ export function confinedStoragePlacementRefusal(
 		readonly extensionPaths?: readonly string[];
 	},
 ): string | undefined {
-	// Every confined open passes here, so the environment is checked here too.
+	// An open that skips this check must start no program by name.
 	const environmentRefusal = confinedHostEnvironmentRefusal(root);
 	if (environmentRefusal) return environmentRefusal;
 	const rootRefusal = confinedRootRefusal(root);

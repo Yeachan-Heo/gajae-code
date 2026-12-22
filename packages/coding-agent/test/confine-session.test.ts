@@ -350,6 +350,17 @@ describe("--confine CLI launch", () => {
 				expect(refusal(path.join(parent, "sessions"))).toBeUndefined();
 				expect(refusal(path.join(root, ".gjc", "sessions", "x"))).toBeUndefined();
 				expect(refusal(path.join(root, ".GJC", "sessions"))).toBeUndefined();
+				if (process.platform === "darwin") {
+					// Another spelling of an in-root link that leads out.
+					const outside = path.join(parent, "sessions-target");
+					await fs.mkdir(outside);
+					await fs.symlink(outside, path.join(root, "leads-out"));
+					const { dev, ino } = await fs.stat(root);
+					expect(refusal(`/.vol/${dev}/${ino}/leads-out`)).toContain("--confine refused");
+					expect(refusal(`/System/Volumes/Data${await fs.realpath(root)}/leads-out`)).toContain(
+						"--confine refused",
+					);
+				}
 				expect(refusal(root)).toContain("is inside the confined directory");
 				expect(refusal(path.join(root, "sessions", "missing"))).toContain("session directory");
 				// Written beneath the root, so the model can re-point the link.

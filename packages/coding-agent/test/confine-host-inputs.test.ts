@@ -263,6 +263,17 @@ await resolveAwsCredentials({ profile: "probe" });
 				`${toSub}/../bin`,
 				toDotdot,
 			];
+			// Other spellings of one directory, also of an in-root link that leads out.
+			if (process.platform === "darwin") {
+				const { dev, ino } = await fs.stat(root);
+				inRoot.push(
+					path.join(parent, "ROOT", "out"),
+					`/System/Volumes/Data${root}/out`,
+					`/.vol/${dev}/${ino}/out`,
+					`/.vol/${dev}/${ino}/../root/bin`,
+				);
+			}
+			inRoot.push("../sibling");
 			// The model can replace `sub` with a link, so a path through it is not safe either.
 			for (const entry of [...inRoot, `${root}/sub/../../elsewhere`]) {
 				expect(refusal({ PATH: `/usr/bin:${entry}` }), JSON.stringify(entry)).toContain("the PATH entry");
@@ -271,15 +282,7 @@ await resolveAwsCredentials({ profile: "probe" });
 			await fs.symlink(loop, loop);
 			const sibling = path.join(parent, "sibling");
 			await fs.symlink("/usr/bin", sibling);
-			for (const entry of [
-				parent,
-				sibling,
-				`${sibling}/../lib`,
-				loop,
-				"../sibling",
-				`${root}/../sibling`,
-				`${root}-other`,
-			]) {
+			for (const entry of [parent, sibling, `${sibling}/../lib`, loop, `${root}/../sibling`, `${root}-other`]) {
 				expect(refusal({ PATH: `/usr/bin:/bin:${entry}` }), entry).toBeUndefined();
 			}
 			expect(refusal({ PATH: "/usr/bin", GOOGLE_APPLICATION_CREDENTIALS: `${toSub}/../creds` })).toContain("GOOGLE");

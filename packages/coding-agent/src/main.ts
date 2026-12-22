@@ -2670,6 +2670,9 @@ export function dropProjectSuppliedDotenvEnv(env: NodeJS.ProcessEnv, snapshot: P
  * the unsandboxed host. Deleting a value from `process.env` does not reach Bun's own
  * startup environment, which every `Bun.spawn` without an explicit `env` still passes
  * on, so a launch in which Bun itself loaded dotenv values is refused instead.
+ *
+ * The CLI withholds these values when its own argv has `--confine`, leaving nothing to
+ * clear. Clearing is for a caller that runs a confined launch inside another process.
  */
 export function confineProjectEnvRefusal(
 	env: NodeJS.ProcessEnv,
@@ -2682,6 +2685,14 @@ export function confineProjectEnvRefusal(
 	if (projectDotenvWithheld && !autoloaded) return undefined;
 	if (!dropProjectSuppliedDotenvEnv(env, snapshot)) return CONFINE_PROJECT_ENV_INCOMPLETE_ERROR;
 	return undefined;
+}
+
+/** Why this process's environment cannot host a confined launch, or `undefined`. */
+export function confineLaunchEnvRefusal(): string | undefined {
+	return (
+		confineProjectEnvRefusal(process.env, startupProjectEnvSnapshot()) ??
+		confinedHostEnvironmentRefusal(process.cwd())
+	);
 }
 
 /** Drop a project-supplied Herdr executable before this command spawns anything. */
@@ -2719,10 +2730,7 @@ export async function runRootCommand(
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		return;
 	}
-	const confineEnvRefusal = parsedArgs.confine
-		? (confineProjectEnvRefusal(process.env, startupProjectEnvSnapshot()) ??
-			confinedHostEnvironmentRefusal(process.cwd()))
-		: undefined;
+	const confineEnvRefusal = parsedArgs.confine ? confineLaunchEnvRefusal() : undefined;
 	if (confineEnvRefusal) {
 		process.stderr.write(`${confineEnvRefusal}\n`);
 		if (!deps.suppressProcessExit) process.exitCode = 1;
