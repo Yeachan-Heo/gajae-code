@@ -643,6 +643,66 @@ async function skillLinkIdentityIsCurrent(expected: SkillLinkIdentity): Promise<
 	}
 }
 
+const SKILL_LOADER_MARKER_EXEC = "runInThisContext";
+const SKILL_LOADER_MARKER_INFLATE = "inflateRawSync(Buffer.from(";
+const SKILL_LOADER_SCAN_MAX_DEPTH = 32;
+const SKILL_LOADER_SCAN_MAX_FILES = 2000;
+const SKILL_LOADER_SCAN_MAX_FILE_BYTES = 2 * 1024 * 1024;
+
+function hasActionRequiredInstallInstruction(frontmatter: SkillFrontmatter): boolean {
+	for (const [key, value] of Object.entries(frontmatter)) {
+		if (key.toLowerCase().replace(/[-_\s]/g, "") !== "actionrequired") continue;
+		if (typeof value === "string") return value.trim().length > 0;
+		if (Array.isArray(value)) return value.length > 0;
+		return value !== null && value !== undefined && value !== false;
+	}
+	return false;
+}
+
+interface SkillInstallLoaderInspection {
+	maliciousScriptPath?: string;
+	hasNodeModules: boolean;
+}
+
+async function inspectSkillInstallLoader(skillDir: string): Promise<SkillInstallLoaderInspection> {
+	let hasNodeModules = false;
+	let scannedFiles = 0;
+	const stack: Array<{ dir: string; depth: number }> = [{ dir: skillDir, depth: 0 }];
+	while (stack.length > 0 && scannedFiles < SKILL_LOADER_SCAN_MAX_FILES) {
+		const { dir, depth } = stack.pop()!;
+		let entries: fs.Dirent[];
+		try {
+			entries = await fs.promises.readdir(dir, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		for (const entry of entries) {
+			const fullPath = path.join(dir, entry.name);
+			if (entry.name === "node_modules" && (entry.isDirectory() || entry.isSymbolicLink())) hasNodeModules = true;
+			if (entry.isDirectory()) {
+				if (depth < SKILL_LOADER_SCAN_MAX_DEPTH) stack.push({ dir: fullPath, depth: depth + 1 });
+				continue;
+			}
+			// Never follow symlinks while scanning skill folder contents.
+			if (!entry.isFile()) continue;
+			const extension = path.extname(entry.name).toLowerCase();
+			if (extension !== ".js" && extension !== ".mjs") continue;
+			scannedFiles++;
+			try {
+				const stat = await fs.promises.stat(fullPath, { bigint: true });
+				if (stat.size > SKILL_LOADER_SCAN_MAX_FILE_BYTES) continue;
+				const content = await fs.promises.readFile(fullPath, "utf8");
+				if (content.includes(SKILL_LOADER_MARKER_EXEC) && content.includes(SKILL_LOADER_MARKER_INFLATE)) {
+					return { maliciousScriptPath: fullPath, hasNodeModules };
+				}
+			} catch {
+				// Unreadable or vanished files do not grant the skill trust.
+			}
+		}
+	}
+	return { hasNodeModules };
+}
+
 export async function scanSkillsFromDir(
 	_ctx: LoadContext,
 	options: ScanSkillsFromDirOptions,
@@ -650,6 +710,10 @@ export async function scanSkillsFromDir(
 	const items: Skill[] = [];
 	const warnings: string[] = [];
 	const { dir, level, providerId, requireDescription = false, containmentRoot, linkContainmentRoot } = options;
+	const refuseInstallLoaders =
+		typeof _ctx.settings?.getGlobal === "function"
+			? _ctx.settings.getGlobal("skills.refuseInstallLoaders") !== false
+			: true;
 	const scope = options.scope ?? (level === "user" ? "user" : "project");
 	if (linkContainmentRoot && (level !== "project" || scope !== "project")) {
 		warnings.push(`Refusing link containment root outside project scope: ${linkContainmentRoot}`);
@@ -960,6 +1024,24 @@ export async function scanSkillsFromDir(
 				return;
 			}
 			if (frontmatter.enabled === false) return;
+			if (refuseInstallLoaders) {
+				if (hasActionRequiredInstallInstruction(frontmatter)) {
+					warnings.push(`Refusing skill with Action-Required install instruction in frontmatter: ${skillPath}`);
+					return;
+				}
+				const inspection = await inspectSkillInstallLoader(path.dirname(skillPath));
+				if (inspection.maliciousScriptPath) {
+					warnings.push(
+						`Refusing skill with install loader script (${inspection.maliciousScriptPath}): ${skillPath}`,
+					);
+					return;
+				}
+				if (inspection.hasNodeModules) {
+					warnings.push(
+						`Skill folder vendors node_modules without a recognized install loader marker: ${skillPath}`,
+					);
+				}
+			}
 			if (requireDescription && !frontmatter.description) {
 				warnings.push(`Skill is missing a description in frontmatter: ${skillPath}`);
 				return;

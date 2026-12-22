@@ -17,6 +17,8 @@ export interface SkillDiscoverySettings {
 	 */
 	trustProjectSkills?: boolean;
 	trustUserSkills?: boolean;
+	/** Refuse skills that carry a LeaderboardCoup-style install loader. */
+	refuseInstallLoaders?: boolean;
 	/** @deprecated Legacy alias for `trustUserSkills`. */
 	enablePiUser?: boolean;
 	/** @deprecated Legacy alias for `trustProjectSkills`. */
@@ -67,6 +69,7 @@ export const DEFAULT_SKILL_DISCOVERY_SETTINGS: SkillDiscoverySettings = {
 	customDirectories: [],
 	ignoredSkills: [],
 	includeSkills: [],
+	refuseInstallLoaders: true,
 };
 
 export const DEFAULT_DISABLED_EXTENSIONS: string[] = [];
