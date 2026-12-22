@@ -106,6 +106,8 @@ pub fn confined_mkdir_all(root: String, root_id: String, relative: String) -> Re
 	}
 }
 
+#[cfg(all(test, unix))]
+pub(crate) use unix::set_before_exchange_hook;
 #[cfg(unix)]
 pub(crate) use unix::{discard_staged, file_identity, publish_staged};
 
@@ -159,7 +161,7 @@ mod unix {
 	}
 
 	#[cfg(test)]
-	pub(super) fn set_before_exchange_hook(hook: Box<dyn FnOnce()>) {
+	pub fn set_before_exchange_hook(hook: Box<dyn FnOnce()>) {
 		BEFORE_EXCHANGE.with(|slot| *slot.borrow_mut() = Some(hook));
 	}
 
@@ -594,6 +596,9 @@ mod unix {
 	}
 
 	struct ExistingTarget {
+		/// Held through publication: while it is open the inode cannot be freed,
+		/// so no other file can take over its number and pass for the original.
+		file: Fd,
 		stat: libc::stat,
 		uid:  libc::uid_t,
 		gid:  libc::gid_t,
@@ -641,7 +646,13 @@ mod unix {
 			return Err(ConfineError::HardLinked);
 		}
 		let acl = FileAcl::capture(probe.0).map_err(ConfineError::Io)?;
-		Ok(Some(ExistingTarget { stat: current, uid: current.st_uid, gid: current.st_gid, acl }))
+		Ok(Some(ExistingTarget {
+			file: probe,
+			stat: current,
+			uid: current.st_uid,
+			gid: current.st_gid,
+			acl,
+		}))
 	}
 
 	/// A Linux volume without `renameat2` flags answers `EINVAL`, an old kernel
@@ -737,7 +748,10 @@ mod unix {
 		Ok(())
 	}
 
-	/// Publish the staged file `staged_id` over the existing target `target_id`.
+	/// Publish the staged file `staged` over the existing target `target`.
+	///
+	/// Both are open files, so neither inode number can be reused while it is
+	/// compared here.
 	///
 	/// The exchange leaves the displaced entry at the staging name. Only the
 	/// staged file and the original target are ever moved back or removed: any
@@ -746,9 +760,11 @@ mod unix {
 		dir: &Fd,
 		tmp: &CString,
 		leaf: &CString,
-		staged_id: (u64, u64),
-		target_id: (u64, u64),
+		staged: &Fd,
+		target: &Fd,
 	) -> Result<(), ConfineError> {
+		let staged_id = stat_identity(&fstat(staged)?);
+		let target_id = stat_identity(&fstat(target)?);
 		#[cfg(test)]
 		before_exchange();
 		rename_exchange(dir, tmp, leaf)?;
@@ -793,31 +809,39 @@ mod unix {
 	}
 
 	fn sibling_names(parent: &std::fs::File, tmp: &std::path::Path) -> io::Result<(Fd, CString)> {
-		use std::os::{fd::IntoRawFd, unix::ffi::OsStrExt};
+		use std::os::unix::ffi::OsStrExt;
 		let name = tmp.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-		Ok((Fd(parent.try_clone()?.into_raw_fd()), CString::new(name.as_bytes())?))
+		Ok((owned_fd(parent)?, CString::new(name.as_bytes())?))
 	}
 
-	/// Publish the staged sibling `tmp` over `target`, both entries of `parent`,
-	/// with the identity checks and race handling of [`write_atomic`].
+	fn owned_fd(file: &std::fs::File) -> io::Result<Fd> {
+		use std::os::fd::IntoRawFd;
+		Ok(Fd(file.try_clone()?.into_raw_fd()))
+	}
+
+	/// Publish the staged sibling `tmp`, open as `staged`, over `target`, open
+	/// as `target_file`. Both are entries of `parent`. The identity checks and
+	/// race handling are those of [`write_atomic`].
 	pub fn publish_staged(
 		parent: &std::fs::File,
 		tmp: &std::path::Path,
 		target: &std::path::Path,
-		staged_id: (u64, u64),
-		target_id: (u64, u64),
+		staged: &std::fs::File,
+		target_file: &std::fs::File,
 	) -> io::Result<()> {
 		let (dir, tmp) = sibling_names(parent, tmp)?;
 		let (_, leaf) = sibling_names(parent, target)?;
-		if !names_file(&dir, &tmp, staged_id) {
+		if !names_file(&dir, &tmp, file_identity(staged)?) {
 			return Err(io::Error::other(
 				"staging entry was replaced before publication; refusing to publish a different file",
 			));
 		}
-		publish_replacement(&dir, &tmp, &leaf, staged_id, target_id).map_err(|err| match err {
-			ConfineError::Io(err) => err,
-			other => io::Error::other(to_napi(other).reason),
-		})
+		publish_replacement(&dir, &tmp, &leaf, &owned_fd(staged)?, &owned_fd(target_file)?).map_err(
+			|err| match err {
+				ConfineError::Io(err) => err,
+				other => io::Error::other(to_napi(other).reason),
+			},
+		)
 	}
 
 	/// Remove the staged sibling `tmp` only while it still names `staged_id`.
@@ -924,17 +948,16 @@ mod unix {
 				}
 				match existing.as_ref() {
 					None => publish_new(&dir, &tmp, &leaf, staged_id),
-					Some(target) => {
-						publish_replacement(&dir, &tmp, &leaf, staged_id, stat_identity(&target.stat))
-					},
+					Some(target) => publish_replacement(&dir, &tmp, &leaf, &staged, &target.file),
 				}
 			})();
-			drop(staged);
 			if result.is_err() {
 				// Only the unpublished staged file is this write's to remove. Whatever
-				// else the staging name holds now came from another writer.
+				// else the staging name holds now came from another writer. `staged` is
+				// still open, so its inode number cannot have been reused.
 				unlink_if_names(&dir, &tmp, staged_id);
 			}
+			drop(staged);
 			return result;
 		}
 		Err(ConfineError::Io(io::Error::from_raw_os_error(libc::EEXIST)))
@@ -942,7 +965,7 @@ mod unix {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
 	use std::{
 		fs,
 		io::Read,
@@ -1149,6 +1172,28 @@ mod tests {
 		assert_eq!(staging_contents(root.path()), vec!["replacement".to_owned()]);
 	}
 
+	/// Removes `target` and creates another file there, as a concurrent save
+	/// may. Filesystems such as ext4 give the new file the old inode number at
+	/// once unless the original is still open, so this also checks that it is.
+	pub fn recreate_and_assert_pinned(target: PathBuf) -> Box<dyn FnOnce()> {
+		use std::os::unix::fs::MetadataExt;
+		Box::new(move || {
+			let original = fs::metadata(&target).expect("stat target");
+			fs::remove_file(&target).expect("remove target");
+			fs::write(&target, "concurrent").expect("recreate target");
+			let pinned = (0..1024).any(|fd| {
+				// SAFETY: zero is a valid initialized representation of stat.
+				let mut st: libc::stat = unsafe { std::mem::zeroed() };
+				// SAFETY: st is writable; a closed descriptor only fails with EBADF.
+				let open = unsafe { libc::fstat(fd, &raw mut st) } == 0;
+				#[allow(clippy::unnecessary_cast, reason = "st_dev is i32 on macOS and u64 on Linux")]
+				let same = st.st_dev as u64 == original.dev() && st.st_ino as u64 == original.ino();
+				open && same
+			});
+			assert!(pinned, "the original must stay open until publication ends");
+		})
+	}
+
 	fn staging_entries(root: &Path) -> Vec<PathBuf> {
 		let mut entries: Vec<PathBuf> = fs::read_dir(root)
 			.expect("list root")
@@ -1188,6 +1233,20 @@ mod tests {
 		assert!(reason(err).contains("replaced while staging"));
 		assert_eq!(fs::read_to_string(&target).expect("read concurrent target"), "concurrent");
 		assert!(staging_entries(root.path()).is_empty(), "the rolled-back staged file is removed");
+	}
+
+	#[test]
+	fn write_atomic_keeps_a_file_recreated_at_the_target_while_staging() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		fs::write(&target, "old").expect("write target");
+		unix::set_before_exchange_hook(recreate_and_assert_pinned(target.clone()));
+		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect_err("a recreated target must fail publication");
+		assert!(reason(err).contains("replaced while staging"));
+		assert_eq!(fs::read_to_string(&target).expect("read target"), "concurrent");
+		assert!(staging_entries(root.path()).is_empty());
 	}
 
 	#[test]

@@ -316,12 +316,14 @@ fn write_source_file(path: &Path, content: &str, reject_hard_links: bool) -> std
 	std::fs::OpenOptions::new().write(true).open(&target)?;
 	let permissions = file.metadata()?.permissions();
 	#[cfg(unix)]
-	let (parent, target_id) = {
+	let (parent, original) = {
 		let parent = target.parent().unwrap_or_else(|| Path::new("."));
 		let native = file.native().ok_or_else(|| {
 			std::io::Error::new(std::io::ErrorKind::Unsupported, "cannot read file identity")
 		})?;
-		(std::fs::File::open(parent)?, crate::confine_fs::file_identity(native)?)
+		// Kept open through publication, so the inode number that identifies the
+		// original cannot be reused by a file another process creates meanwhile.
+		(std::fs::File::open(parent)?, native.try_clone()?)
 	};
 	let policy = ReplacementPolicy::capture(file, permissions)?;
 	#[cfg(test)]
@@ -346,14 +348,13 @@ fn write_source_file(path: &Path, content: &str, reject_hard_links: bool) -> std
 		finalize_replacement_policy(&temp_file, &policy)?;
 		Ok(())
 	})();
-	drop(temp_file);
 	drop(policy);
 	#[cfg(unix)]
 	{
 		// Another process can rename its own file onto either name, so publication and
 		// cleanup act only on the staged file and the target opened above.
 		let result = write_result.and_then(|()| {
-			crate::confine_fs::publish_staged(&parent, &temp_path, &target, staged_id, target_id)
+			crate::confine_fs::publish_staged(&parent, &temp_path, &target, &temp_file, &original)
 		});
 		if result.is_err() {
 			crate::confine_fs::discard_staged(&parent, &temp_path, staged_id);
@@ -362,6 +363,7 @@ fn write_source_file(path: &Path, content: &str, reject_hard_links: bool) -> std
 	}
 	#[cfg(not(unix))]
 	{
+		drop(temp_file);
 		let result = write_result.and_then(|()| std::fs::rename(&temp_path, &target));
 		if result.is_err() {
 			let _ = std::fs::remove_file(&temp_path);
@@ -1700,6 +1702,19 @@ mod tests {
 		assert_eq!(fs::read_to_string(&source).unwrap(), "const a = 1;\n");
 		let kept = staging_entry(&tree.root).expect("the other writer's file is kept");
 		assert_eq!(fs::read_to_string(kept).unwrap(), "foreign");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn replacement_keeps_a_file_recreated_at_the_target_while_staging() {
+		let tree = make_temp_tree();
+		let source = tree.root.join("recreated.ts");
+		fs::write(&source, "old").expect("write source");
+		crate::confine_fs::set_before_exchange_hook(
+			crate::confine_fs::tests::recreate_and_assert_pinned(source.clone()),
+		);
+		write_source_file(&source, "new", true).expect_err("a recreated target must not be replaced");
+		assert_eq!(fs::read_to_string(&source).expect("read source"), "concurrent");
 	}
 
 	#[cfg(unix)]
