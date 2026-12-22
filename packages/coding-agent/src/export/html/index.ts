@@ -376,6 +376,7 @@ async function writeSessionHtmlAtomically(
 		unregisterTempCleanup();
 	}
 }
+
 function sessionEmbedJson(value: unknown): string {
 	// Session JSON carries MCP/HTTP header collections as flat name/value arrays.
 	return JSON.stringify(redactStructuredSecrets(JSON.parse(JSON.stringify(value)), undefined, { headerPairs: true }));

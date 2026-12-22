@@ -25,7 +25,13 @@ import {
 import { sanitizeText } from "@gajae-code/utils";
 import { assertDeleteInsideWorkspace } from "./cursor-delete-path";
 import { cursorMcpDispatchName } from "./cursor-mcp-name";
-import { resolveToCwd } from "./tools/path-utils";
+import {
+	getActiveWorkspaceConfinement,
+	resolveToCwd,
+	runWithWorkspaceConfine,
+	statInsideActiveWorkspace,
+} from "./tools/path-utils";
+import { WorkspaceConfinement } from "./tools/workspace-confine";
 
 /**
  * Emitter for events this bridge produces.
@@ -45,6 +51,8 @@ interface CursorExecBridgeOptions {
 	getEditReplaceTool?: () => AgentTool | undefined;
 	createSearchTool?: (options: { context?: number; totalMatchLimit?: number }) => AgentTool | undefined;
 	getToolContext?: () => AgentToolContext | undefined;
+	/** Live confined-session root. Absent for an ordinary session. */
+	filesystemRoot?: () => string | undefined;
 	emitEvent?: CursorExecEventEmitter;
 	createEventEmitter?: () => ((event: AgentEvent) => void) | undefined;
 }
@@ -80,6 +88,11 @@ function isCursorExecAdmissionClosedError(error: unknown): boolean {
 		error !== null &&
 		(error as { name?: unknown }).name === "CursorExecAdmissionClosedError"
 	);
+}
+function confineCursorCall<T>(options: CursorExecBridgeOptions, fn: () => T): T {
+	const root = options.filesystemRoot?.();
+	const confinement = root ? WorkspaceConfinement.forRoot(root) : getActiveWorkspaceConfinement();
+	return confinement ? runWithWorkspaceConfine(confinement, fn) : fn();
 }
 
 async function executeTool(
@@ -125,16 +138,18 @@ async function executeTool(
 		const toolContext = options.getToolContext?.();
 		if (execSignal?.aborted) throw cursorAbortError(execSignal);
 		if (tool.nonAbortable) markNonAbortable?.();
-		result = await tool.execute(
-			toolCallId,
-			args as Record<string, unknown>,
-			// Non-abortable tools receive NO signal, matching agent-loop.ts: their
-			// returned promise must represent actual mutation settlement, so an
-			// untilAborted(signal, ...) rejection cannot make the settlement fence
-			// publish the terminal while the mutation is still running.
-			tool.nonAbortable ? undefined : (execSignal ?? undefined),
-			onUpdate,
-			toolContext,
+		result = await confineCursorCall(options, () =>
+			tool.execute(
+				toolCallId,
+				args as Record<string, unknown>,
+				// Non-abortable tools receive NO signal, matching agent-loop.ts: their
+				// returned promise must represent actual mutation settlement, so an
+				// untilAborted(signal, ...) rejection cannot make the settlement fence
+				// publish the terminal while the mutation is still running.
+				tool.nonAbortable ? undefined : (execSignal ?? undefined),
+				onUpdate,
+				toolContext,
+			),
 		);
 	} catch (error) {
 		if (isCursorExecAdmissionClosedError(error)) throw error;
@@ -176,20 +191,42 @@ async function executeDelete(
 	let result: AgentToolResult<unknown>;
 
 	try {
-		let fileStat: fs.Stats | undefined;
-		try {
-			fileStat = fs.statSync(absolutePath);
-		} catch {
-			throw new Error(`File not found: ${pathArg}`);
-		}
-		if (!fileStat.isFile()) {
-			throw new Error(`Path is not a file: ${pathArg}`);
+		let size: number;
+		const confinedRoot = options.filesystemRoot?.();
+		if (confinedRoot) {
+			// A confined session looks the target up and unlinks it through the pinned
+			// walk beneath its root: a by-name stat would report on an outside path.
+			const confinement = WorkspaceConfinement.forRoot(confinedRoot);
+			const target = await runWithWorkspaceConfine(confinement, async () => {
+				try {
+					return await statInsideActiveWorkspace(absolutePath);
+				} catch (error) {
+					const code = (error as NodeJS.ErrnoException | undefined)?.code;
+					if (code === "ENOENT" || code === "ENOTDIR") throw new Error(`File not found: ${pathArg}`);
+					throw error;
+				}
+			});
+			if (target.isDirectory) {
+				throw new Error(`Path is not a file: ${pathArg}`);
+			}
+			await confinement.unlink(absolutePath);
+			size = target.size;
+		} else {
+			let fileStat: fs.Stats | undefined;
+			try {
+				fileStat = fs.statSync(absolutePath);
+			} catch {
+				throw new Error(`File not found: ${pathArg}`);
+			}
+			if (!fileStat.isFile()) {
+				throw new Error(`Path is not a file: ${pathArg}`);
+			}
+			await assertDeleteInsideWorkspace(options.cwd, absolutePath);
+			fs.rmSync(absolutePath);
+			size = fileStat.size;
 		}
 
-		await assertDeleteInsideWorkspace(options.cwd, absolutePath);
-		fs.rmSync(absolutePath);
-
-		const sizeText = fileStat.size ? ` (${fileStat.size} bytes)` : "";
+		const sizeText = size ? ` (${size} bytes)` : "";
 		const message = `Deleted ${pathArg}${sizeText}`;
 		result = { content: [{ type: "text", text: message }], details: {} };
 	} catch (error) {

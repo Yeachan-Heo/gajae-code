@@ -37,8 +37,10 @@ import {
 	JSON_TREE_SCALAR_LEN_EXPANDED,
 	renderJsonTreeLines,
 } from "../../tools/json-tree";
+import { runWithWorkspaceConfine } from "../../tools/path-utils";
 import { formatExpandHint, replaceTabs, resolveImageOptions, truncateToWidth } from "../../tools/render-utils";
 import { toolRenderers } from "../../tools/renderers";
+import { WorkspaceConfinement } from "../../tools/workspace-confine";
 import { renderStatusLine } from "../../tui";
 import {
 	containsSixelSequence,
@@ -670,6 +672,8 @@ export class ToolExecutionComponent extends Container {
 	#intentArgVisibility?: IntentArgumentVisibility;
 	#ui: TUI;
 	#cwd: string;
+	/** Set when `cwd` is beneath a confined session root; edit previews then read through its pinned walk. */
+	#confinement: WorkspaceConfinement | undefined;
 	#result?: {
 		content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
 		isError?: boolean;
@@ -737,6 +741,8 @@ export class ToolExecutionComponent extends Container {
 		this.#intentArgVisibility = intentArgumentVisibilityForParameters(tool?.parameters);
 		this.#ui = ui;
 		this.#cwd = cwd;
+		const confinedRoot = WorkspaceConfinement.rootContaining(cwd);
+		this.#confinement = confinedRoot === undefined ? undefined : WorkspaceConfinement.forRoot(confinedRoot);
 		this.#shareArgsWithRenderer = argsCanBeSharedWithRenderer(toolName, tool);
 		this.#lastArgsReference = args;
 		this.#args = this.#shareArgsWithRenderer ? args : cloneToolArgs(args);
@@ -828,13 +834,18 @@ export class ToolExecutionComponent extends Container {
 
 		try {
 			const isStreaming = !this.#argsComplete;
-			const previews = await strategy.computeDiffPreview(effectiveArgs, {
-				cwd: this.#cwd,
-				signal: controller.signal,
-				fuzzyThreshold: this.#editFuzzyThreshold,
-				allowFuzzy: this.#editAllowFuzzy,
-				isStreaming,
-			});
+			const computePreview = () =>
+				strategy.computeDiffPreview(effectiveArgs, {
+					cwd: this.#cwd,
+					signal: controller.signal,
+					fuzzyThreshold: this.#editFuzzyThreshold,
+					allowFuzzy: this.#editAllowFuzzy,
+					isStreaming,
+				});
+			// The preview opens the model-named files from the host, so a confined session's
+			// preview goes through the same pinned walk as its edit tools.
+			const confinement = this.#confinement;
+			const previews = await (confinement ? runWithWorkspaceConfine(confinement, computePreview) : computePreview());
 			if (this.#disposed || controller.signal.aborted) return;
 			if (previews) {
 				const nextPreview = isStreaming ? stabilizeStreamingPreviews(previews) : previews;

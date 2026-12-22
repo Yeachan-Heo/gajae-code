@@ -177,6 +177,8 @@ export function captureManagedFileNoFollowLimit(
 	maxBytes?: number,
 	rejectOversized = false,
 	admitSize?: (size: number, descriptor: ManagedFileIdentity) => void,
+	// Evidence only. A failed read is never returned as an authoritative snapshot.
+	onChanged?: (read: ManagedFileSnapshot, restat: () => ManagedFileSnapshot["identity"]) => void,
 ): ManagedFileSnapshot {
 	const fd = fs.openSync(pathname, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
 	let failed = false;
@@ -199,12 +201,23 @@ export function captureManagedFileNoFollowLimit(
 			if (count === 0) throw new Error("source_changed");
 			offset += count;
 		}
-		const after = fs.fstatSync(fd, { bigint: true });
-		if (!sameIdentity(identity(before), identity(after))) throw new Error("source_changed");
-		const named = fs.lstatSync(pathname, { bigint: true });
-		if (!named.isFile() || named.isSymbolicLink() || !sameIdentity(identity(before), identity(named)))
-			throw new Error("source_changed");
+		const after = identity(fs.fstatSync(fd, { bigint: true }));
+		const prior = identity(before);
+		// A rename after fstat is a changed capture, not a missing initial open.
+		// Receipt reconciliation needs the descriptor evidence even when ctime did not advance.
+		let named: fs.BigIntStats | undefined;
+		if (sameIdentity(prior, after)) {
+			named = onChanged
+				? fs.lstatSync(pathname, { bigint: true, throwIfNoEntry: false })
+				: fs.lstatSync(pathname, { bigint: true });
+		}
+		const changed = !named?.isFile() || named.isSymbolicLink() || !sameIdentity(prior, identity(named));
+		if (changed && !onChanged) throw new Error("source_changed");
 		snapshot = { bytes, identity: identity(before, createHash("sha256").update(bytes).digest("hex")) };
+		if (changed) {
+			onChanged?.(snapshot, () => identity(fs.fstatSync(fd, { bigint: true })));
+			throw new Error("source_changed");
+		}
 	} catch (error) {
 		failed = true;
 		failure = error;

@@ -113,6 +113,7 @@ const EXTENSION_CONTEXT_MUTATIONS: ReadonlySet<PropertyKey> = new Set([
 	"operateGoal",
 	"setSdkPermissionProvider",
 	"setSdkClientBridge",
+	"setSdkHostTools",
 	"sdkControl",
 ]);
 const MODEL_CHANGE_MUTATIONS: ReadonlySet<PropertyKey> = new Set([
@@ -711,6 +712,7 @@ export class ExtensionUiController {
 			onSessionEvent: listener => this.ctx.session.subscribe(listener, { replayPendingFallbackSwitches: false }),
 			setSdkPermissionProvider: provider => this.ctx.session.setSdkPermissionProvider(provider),
 			setSdkClientBridge: bridge => this.ctx.session.setClientBridge(bridge),
+			setSdkHostTools: (tools, options) => this.ctx.session.refreshHostTools(tools ?? [], options),
 			getSdkClientControlOperations: () => getSdkClientControlOperations(this.ctx.session),
 			sdkControl: this.#sdkControl,
 		};
@@ -947,6 +949,7 @@ export class ExtensionUiController {
 			onSessionEvent: listener => this.ctx.session.subscribe(listener, { replayPendingFallbackSwitches: false }),
 			setSdkPermissionProvider: provider => this.ctx.session.setSdkPermissionProvider(provider),
 			setSdkClientBridge: bridge => this.ctx.session.setClientBridge(bridge),
+			setSdkHostTools: (tools, options) => this.ctx.session.refreshHostTools(tools ?? [], options),
 			getSdkClientControlOperations: () => getSdkClientControlOperations(this.ctx.session),
 			sdkControl: this.#sdkControl,
 		};
