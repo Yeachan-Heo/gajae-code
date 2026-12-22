@@ -9,6 +9,7 @@ import {
 } from "@gajae-code/ai/core";
 import {
 	Container,
+	Ellipsis,
 	fuzzyFilter,
 	fuzzyMatch,
 	getKeybindings,
@@ -1870,8 +1871,7 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#renderRoleRow({ role, index }: ModelRoleRow, selected: boolean, width: number): string {
-		const marker = truncateToWidth(modelCursor(), 2, "");
-		const gutter = selected ? theme.fg("accent", marker + " ".repeat(2 - visibleWidth(marker))) : "  ";
+		const gutter = selected ? theme.fg("accent", truncateToWidth(modelCursor(), 2, Ellipsis.Omit, true)) : "  ";
 		const target = GJC_MODEL_ASSIGNMENT_TARGET_IDS.find(id => id === role.name);
 		const name = index > 0 ? `  ${role.name === "image" ? "alt" : "retry"} ${index}` : cleanRoleText(role.name);
 		const badge = target && index === 0 ? roleBadge(target, true) : truncateToWidth(name, 11);
@@ -4441,7 +4441,7 @@ export class ModelSelectorComponent extends Container {
 		}
 
 		// Activation and PageDown can arrive together before the deferred first frame.
-		if (this.#rolesFirst && !this.#browserMeasured && this.#viewMode === "models") {
+		if (this.#rolesFirst && !this.#browserMeasured && (this.#viewMode === "models" || this.#browseFocused)) {
 			const keys = getKeybindings();
 			if (keys.matches(keyData, "tui.select.pageUp") || keys.matches(keyData, "tui.select.pageDown")) {
 				this.#renderRolesFirstBrowser(this.#tui.terminal?.columns || 80);

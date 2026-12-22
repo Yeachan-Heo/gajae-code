@@ -361,6 +361,10 @@ test("Browse rail paging steps by visible selectable rows instead of the content
 	expect(railCursorLabels(before)).toEqual(["Roles"]);
 	b.press("\x1b[6~");
 	expect(railCursorLabels(b.raw(110))).toEqual(["P11"]);
+
+	const early = await browser(false, false, 0, 26, 110, 22);
+	early.press("\x1bOQ", KEY.left, "\x1b[6~");
+	expect(railCursorLabels(early.raw(110))).toEqual(["P12"]);
 });
 
 test("role table keeps selected, unselected, and header columns aligned with empty and two-cell custom cursors", async () => {
