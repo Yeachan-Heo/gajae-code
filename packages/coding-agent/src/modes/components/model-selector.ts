@@ -675,6 +675,7 @@ export class ModelSelectorComponent extends Container {
 	/** Updated by render(width); true when the wide two-pane browser layout is active. */
 	#wideBrowser = false;
 	#browserMeasured = false;
+	#selectedMenuChild = 0;
 	#browserPageSize = MODEL_PAGE_SIZE;
 	#selectionByTab = new Map<string, ModelItem | CanonicalModelItem>();
 	#presetCursor: number = 0;
@@ -1742,8 +1743,13 @@ export class ModelSelectorComponent extends Container {
 
 	#renderModelListBounded(width: number, height: number): string[] {
 		if (this.#pendingActionItem || this.#pendingThinkingChoice) {
-			const lines = this.#listContainer.render(width);
-			const selected = lines.findIndex(line => Bun.stripANSI(line).trimStart().startsWith(modelCursor()));
+			// Measure wrapped rows before the selection; a custom cursor can be empty or match a label.
+			const lines: string[] = [];
+			let selected = 0;
+			for (const [index, child] of this.#listContainer.children.entries()) {
+				if (index === this.#selectedMenuChild) selected = lines.length;
+				lines.push(...child.render(width));
+			}
 			const start = Math.max(0, Math.min(selected - Math.floor(height / 2), lines.length - height));
 			return lines.slice(start, start + height);
 		}
@@ -4128,6 +4134,7 @@ export class ModelSelectorComponent extends Container {
 		}
 		this.#listContainer.addChild(new Spacer(1));
 		const actionCount = this.#getActionCount(item.model);
+		this.#selectedMenuChild = this.#listContainer.children.length + this.#selectedActionIndex;
 		for (let i = 0; i < actionCount; i++) {
 			const prefix = i === this.#selectedActionIndex ? theme.fg("accent", `${modelCursor()} `) : "  ";
 			const role = GJC_MODEL_ASSIGNMENT_TARGET_IDS[i];
@@ -4227,6 +4234,7 @@ export class ModelSelectorComponent extends Container {
 			new Text(theme.fg("muted", `  Reasoning for ${targetLabel}: ${selectedLevelLabel}`), 0, 0),
 		);
 		this.#listContainer.addChild(new Spacer(1));
+		this.#selectedMenuChild = this.#listContainer.children.length + this.#selectedThinkingIndex;
 		for (let i = 0; i < choice.levels.length; i++) {
 			const level = choice.levels[i];
 			const metadata = getThinkingLevelMetadata(level, choice.item.model);

@@ -452,6 +452,17 @@ test("explicit nav.cursor overrides the slim cursor on both panes", async () => 
 	expect(b.render()).toContain("◆ Roles");
 });
 
+test("short action menus follow the selection even when the cursor matches labels or is empty", async () => {
+	const palette = theme.getSvgPalette() as ConstructorParameters<typeof Theme>[0] &
+		ConstructorParameters<typeof Theme>[1];
+	for (const cursor of ["S", ""]) {
+		setThemeInstance(new Theme(palette, palette, theme.getColorMode(), "unicode", { "nav.cursor": cursor }));
+		const b = await browser(false, false, 0, 11);
+		b.press("\t", "\t", "\r", ...Array<string>(7).fill(KEY.down));
+		expect(b.render(110)).toContain("Set for all targets");
+	}
+});
+
 test("compact tabs accept Right before the first render", async () => {
 	const b = await browser(false, false, 0, 26, 80);
 	b.press(KEY.right);
