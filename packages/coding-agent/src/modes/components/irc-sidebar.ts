@@ -359,11 +359,17 @@ export class IrcSplitViewComponent implements ViewportAnchorProvider {
 			// then pair the sidebar with the rows now beside it.
 			const start = leftOffset + leftRender.preview.start;
 			const compact: string[] = [];
-			for (let i = rightLines.length - 1; i > 0; i--) {
-				compact.push(compose(leftRender.lines[leftRender.preview.start - i] ?? "", rightLines.at(-1 - i)!));
+			const statuses = leftRender.preview.compact;
+			const preceding = Math.max(0, rightLines.length - statuses.length);
+			for (let i = -preceding; i < statuses.length; i++) {
+				const left = i < 0 ? leftRender.lines[leftRender.preview.start + i] : statuses[i];
+				compact.push(compose(left ?? "", rightLines.at(i - statuses.length) ?? ""));
 			}
-			compact.push(compose(leftRender.preview.compact[0]!, rightLines.at(-1) ?? ""));
-			return { lines, anchors, preview: { start, compact, rewind: Math.min(start, compact.length - 1) } };
+			return {
+				lines,
+				anchors,
+				preview: { start, compact, rewind: Math.min(start, preceding), laneWidth: leftWidth },
+			};
 		}
 		return { lines, anchors };
 	}

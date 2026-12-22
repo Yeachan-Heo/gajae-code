@@ -39,7 +39,7 @@ import {
 } from "../../tools/json-tree";
 import { formatExpandHint, replaceTabs, resolveImageOptions, truncateToWidth } from "../../tools/render-utils";
 import { toolRenderers } from "../../tools/renderers";
-import { renderStatusLine } from "../../tui";
+import { renderStatusLine, sanitizeStatusLineText } from "../../tui";
 import {
 	containsSixelSequence,
 	getSixelLineMask,
@@ -1101,7 +1101,7 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	#transcriptLabel(): string {
-		return replaceTabs(sanitizeText(this.#toolLabel)).replace(/[\r\n]+/g, " ");
+		return sanitizeStatusLineText(this.#toolLabel);
 	}
 
 	renderTranscriptStatus(width: number): string {

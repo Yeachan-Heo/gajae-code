@@ -412,7 +412,7 @@ export interface ViewportAnchorRender {
 	anchors: Array<ViewportAnchorRow | null>;
 	/** Live suffix and its compact replacement. A bottom-aligned side pane
 	 * may need to recompose some preceding rows without changing their left lane. */
-	preview?: { start: number; compact: string[]; rewind?: number };
+	preview?: { start: number; compact: string[]; rewind?: number; laneWidth?: number };
 }
 
 export interface ViewportAnchorProvider extends Component {
@@ -807,8 +807,9 @@ export class Container implements ViewportAnchorProvider {
 			if (rendered.preview) {
 				preview = {
 					start: preview?.start ?? lines.length + rendered.preview.start,
-					compact: rendered.preview.compact,
-					rewind: rendered.preview.rewind,
+					compact: preview ? preview.compact.concat(rendered.preview.compact) : rendered.preview.compact,
+					rewind: preview?.rewind ?? rendered.preview.rewind,
+					laneWidth: preview?.laneWidth ?? rendered.preview.laneWidth,
 				};
 				if (child.deferTranscriptResult) {
 					pending ??= [];
@@ -1291,6 +1292,7 @@ export class TUI extends Container {
 	#liveTailActive = false;
 	#liveTailBaselineViewportTop = 0;
 	#livePreviewStart: number | undefined;
+	#liveLaneWidth: number | undefined;
 	#foldedHistory: { rows: string[]; top: number } | undefined;
 	#manualViewportTop: number | undefined;
 	#manualResumeViewportTop: number | undefined; // Preserved through temporary stop/start while manual history is active.
@@ -5553,8 +5555,9 @@ export class TUI extends Container {
 				previewEnd = offset + safeLines.length;
 				preview = {
 					start: preview?.start ?? offset + rendered.preview.start,
-					compact: rendered.preview.compact,
-					rewind: rendered.preview.rewind,
+					compact: preview ? preview.compact.concat(rendered.preview.compact) : rendered.preview.compact,
+					rewind: preview?.rewind ?? rendered.preview.rewind,
+					laneWidth: preview?.laneWidth ?? rendered.preview.laneWidth,
 				};
 			}
 			if (
@@ -5704,7 +5707,14 @@ export class TUI extends Container {
 			) {
 				const prefix = preview?.start ?? sourceTranscriptLineCount;
 				const removed = this.#livePreviewStart - prefix;
-				if (removed > 0 && !this.#foldedHistory) {
+				// Changing the IRC lane rewraps the same transcript without a
+				// terminal resize. Translate the frontier in both directions;
+				// a longer wrapped prefix is not newly appended output.
+				if (preview && this.#liveLaneWidth !== (preview.laneWidth ?? width)) {
+					this.#foldedHistory = undefined;
+					this.#liveTailBaselineViewportTop = Math.max(0, this.#liveTailBaselineViewportTop - removed);
+					this.#nativeScrollbackViewportTop = this.#liveTailBaselineViewportTop;
+				} else if (removed > 0 && !this.#foldedHistory) {
 					this.#foldedHistory = { rows: this.#latestRaw, top: this.#liveTailBaselineViewportTop };
 				}
 				if (this.#foldedHistory && removed !== 0) {
@@ -5719,8 +5729,9 @@ export class TUI extends Container {
 				}
 			}
 			this.#livePreviewStart = preview?.start;
+			this.#liveLaneWidth = preview?.laneWidth ?? width;
 			// A growing preview must not cover rows that are not yet in terminal
-			// history. Reserve one status row under pressure, never a screenful
+			// history. Reserve a row per running tool, never a screenful
 			// of temporary output that would strand spacers on contraction.
 			if (
 				preview &&

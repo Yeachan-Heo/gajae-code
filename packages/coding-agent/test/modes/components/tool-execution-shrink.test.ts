@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { type Component, Container, TUI } from "@gajae-code/tui";
+import { type Component, Container, Text, TUI } from "@gajae-code/tui";
 import { VirtualTerminal } from "../../../../tui/test/virtual-terminal";
 import { resetSettingsForTest, Settings } from "../../../src/config/settings";
 import {
@@ -425,6 +425,162 @@ describe("tool completion compacts the pinned TUI", () => {
 			} finally {
 				toolA.dispose();
 				toolB.dispose();
+				tui.stop();
+			}
+		});
+	}
+
+	for (const isProcessTerminal of [false, true]) {
+		it(`keeps both running tool labels visible when compacting adjacent live previews in the direct TUI (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const terminal = new VirtualTerminal(80, 24, { isProcessTerminal });
+			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+			const history = Array.from({ length: 36 }, (_, i) => `history-${i}`);
+			const toolA = new ToolExecutionComponent("bash", { command: "printf a" }, {}, undefined, tui);
+			const toolB = new ToolExecutionComponent("custom-tool", { command: "printf b" }, {}, undefined, tui);
+			const footer = fixed(["editor", "footer"]);
+			tui.addChild(fixed(history));
+			tui.addChild(toolA);
+			tui.addChild(toolB);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			const render = async () => {
+				tui.requestRender();
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+			};
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				const stream = (prefix: string) => Array.from({ length: 40 }, (_, i) => `${prefix}-stream-${i}`).join("\n");
+				toolA.updateResult({ content: [{ type: "text", text: stream("a") }] }, true);
+				toolB.updateResult({ content: [{ type: "text", text: stream("b") }] }, true);
+				await render();
+
+				expect(toolA.render(80).length + toolB.render(80).length).toBeGreaterThan(tui.getLiveTranscriptRowBudget());
+				const viewport = plain(terminal.getViewport());
+				expect(viewport.slice(-4)).toEqual(["bash running…", "custom-tool running…", "editor", "footer"]);
+				const scrollBuffer = plain(terminal.getScrollBuffer());
+				expect(scrollBuffer.filter(line => line.startsWith("history-"))).toEqual(history);
+				expect(scrollBuffer.some(line => line.includes("stream-"))).toBe(false);
+			} finally {
+				toolA.dispose();
+				toolB.dispose();
+				tui.stop();
+			}
+		});
+	}
+
+	for (const sidebarVisible of [false, true]) {
+		for (const isProcessTerminal of [false, true]) {
+			it(`keeps both running tool labels visible when compacting adjacent live previews through a container and IRC split (sidebar=${sidebarVisible}, ${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+				const width = 100;
+				const terminal = new VirtualTerminal(width, 24, { isProcessTerminal });
+				const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+				const chatContainer = new Container();
+				const split = new IrcSplitViewComponent(chatContainer, new IrcObservationLedger(), sidebarTheme);
+				split.setVisible(sidebarVisible);
+				const leftWidth = computeIrcWorkLaneWidths(width, sidebarVisible).leftWidth;
+				const history = Array.from({ length: 36 }, (_, i) => `history-${i}`);
+				const toolA = new ToolExecutionComponent("bash", { command: "printf a" }, {}, undefined, tui);
+				const toolB = new ToolExecutionComponent("custom-tool", { command: "printf b" }, {}, undefined, tui);
+				const footer = fixed(["editor", "footer"]);
+				chatContainer.addChild(fixed(history));
+				chatContainer.addChild(toolA);
+				chatContainer.addChild(toolB);
+				tui.addChild(split);
+				tui.addChild(footer);
+				tui.setBottomPinnedComponent(footer);
+				const render = async () => {
+					tui.requestRender();
+					await terminal.waitForRender();
+					await terminal.waitForRender();
+				};
+				const leftLane = (lines: string[]): string[] =>
+					lines.map(line => (sidebarVisible ? line.slice(0, leftWidth).trimEnd() : line));
+				try {
+					tui.start();
+					await terminal.waitForRender();
+					const stream = (prefix: string) =>
+						Array.from({ length: 40 }, (_, i) => `${prefix}-stream-${i}`).join("\n");
+					toolA.updateResult({ content: [{ type: "text", text: stream("a") }] }, true);
+					toolB.updateResult({ content: [{ type: "text", text: stream("b") }] }, true);
+					await render();
+
+					expect(toolA.render(leftWidth).length + toolB.render(leftWidth).length).toBeGreaterThan(
+						tui.getLiveTranscriptRowBudget(),
+					);
+					const viewport = leftLane(plain(terminal.getViewport()));
+					expect(viewport.slice(-4)).toEqual(["bash running…", "custom-tool running…", "editor", "footer"]);
+					expect(viewport).toContain("bash running…");
+					expect(viewport).toContain("custom-tool running…");
+					const scrollBuffer = plain(terminal.getScrollBuffer());
+					expect(
+						scrollBuffer
+							.map(line => (sidebarVisible ? line.slice(0, leftWidth).trimEnd() : line))
+							.filter(line => line.startsWith("history-")),
+					).toEqual(history);
+					expect(scrollBuffer.some(line => line.includes("stream-"))).toBe(false);
+				} finally {
+					toolA.dispose();
+					toolB.dispose();
+					tui.stop();
+				}
+			});
+		}
+	}
+
+	for (const isProcessTerminal of [false, true]) {
+		it(`does not duplicate committed scrollback tokens when the IRC sidebar toggles off-on-off during a wrapping live tool (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const width = 100;
+			const terminal = new VirtualTerminal(width, 24, { isProcessTerminal });
+			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+			const chatContainer = new Container();
+			const split = new IrcSplitViewComponent(chatContainer, new IrcObservationLedger(), sidebarTheme);
+			split.setVisible(false);
+			const history = Array.from({ length: 30 }, (_, i) => `chat-${String(i).padStart(2, "0")}-${"x".repeat(80)}`);
+			const historyText = new Text(history.join("\n"), 0, 0);
+			const leftWidth = computeIrcWorkLaneWidths(width, true).leftWidth;
+			expect(historyText.render(leftWidth).length).toBeGreaterThan(historyText.render(width).length);
+			chatContainer.addChild(historyText);
+			const tool = new ToolExecutionComponent("bash", { command: "printf output" }, {}, undefined, tui);
+			chatContainer.addChild(tool);
+			const footer = fixed(["editor", "footer"]);
+			tui.addChild(split);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			const render = async () => {
+				tui.requestRender();
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+			};
+			const tokens = (lines: string[]): string[] => lines.flatMap(line => line.match(/chat-\d{2}/g) ?? []);
+			const scrollbackTokens = (): string[] => tokens(plain(terminal.getScrollBuffer()).slice(0, -terminal.rows));
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				tool.updateResult(
+					{
+						content: [{ type: "text", text: Array.from({ length: 40 }, (_, i) => `stream-${i}`).join("\n") }],
+					},
+					true,
+				);
+				await render();
+				const before = scrollbackTokens();
+				expect(before.length).toBeGreaterThan(0);
+				expect(new Set(before).size).toBe(before.length);
+
+				split.setVisible(true);
+				await render();
+				expect(scrollbackTokens()).toEqual(before);
+
+				split.setVisible(false);
+				await render();
+				const after = scrollbackTokens();
+				expect(after).toEqual(before);
+				expect(new Set(after).size).toBe(after.length);
+				expect(plain(terminal.getScrollBuffer()).some(line => line.includes("stream-"))).toBe(false);
+			} finally {
+				tool.dispose();
 				tui.stop();
 			}
 		});
