@@ -52,11 +52,7 @@ export function isTranscriptBusyRefusal(error: unknown): boolean {
 	}
 	return (
 		error instanceof Error &&
-		(error.message === "transcript_busy" ||
-			error.message === "managed_replace_failed:destination_busy" ||
-			// A refused pre-rename attempt whose staging copy could not be reclaimed yet: the next
-			// write retries that cleanup first, and no replacement was attempted.
-			error.message === "managed_replace_receipt_cleanup_pending:io_error")
+		(error.message === "transcript_busy" || error.message === "managed_replace_failed:destination_busy")
 	);
 }
 

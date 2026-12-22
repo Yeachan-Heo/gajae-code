@@ -59,6 +59,9 @@ test("isTranscriptBusy reuses the session manager's busy types without widening 
 	expect(
 		isTranscriptBusy(new ManagedReplaceError({ ok: false, code: "destination_busy" }, "receipt", "receipt_cleanup")),
 	).toBe(false);
+	// Receipt cleanup can fail after the replacement was already published, so retrying with the old
+	// expected identity is unsafe.
+	expect(isTranscriptBusy(new Error("managed_replace_receipt_cleanup_pending:io_error"))).toBe(false);
 	expect(isTranscriptBusy(new Error("managed_replace_identity_mismatch"))).toBe(false);
 });
 
