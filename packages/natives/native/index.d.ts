@@ -1113,9 +1113,11 @@ export declare function confinedUnlink(root: string, rootId: string, relative: s
  * exclusive rename or a rename exchange against that same descriptor. An
  * existing target keeps its mode, ownership, and ACL. A symlinked,
  * hard-linked, or non-regular target is rejected. Missing parent directories
- * are created only when `create_parents` is set. When another process changes
- * the destination during publication, the call fails and leaves that
- * process's file in place.
+ * are created only when `create_parents` is set. When another process replaces
+ * the destination during publication, the call fails and keeps that process's
+ * file; the error names a sibling entry that may hold another version. The
+ * volume must support exclusive and exchange renames; one that does not fails
+ * with `confine:unsupported`.
  */
 export declare function confinedWriteFileAtomic(root: string, rootId: string, relative: string, data: Buffer, createParents: boolean): void
 

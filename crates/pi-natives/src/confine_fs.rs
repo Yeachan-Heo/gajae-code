@@ -48,9 +48,11 @@ pub fn confined_open_read(root: String, root_id: String, relative: String) -> Re
 /// exclusive rename or a rename exchange against that same descriptor. An
 /// existing target keeps its mode, ownership, and ACL. A symlinked,
 /// hard-linked, or non-regular target is rejected. Missing parent directories
-/// are created only when `create_parents` is set. When another process changes
-/// the destination during publication, the call fails and leaves that
-/// process's file in place.
+/// are created only when `create_parents` is set. When another process replaces
+/// the destination during publication, the call fails and keeps that process's
+/// file; the error names a sibling entry that may hold another version. The
+/// volume must support exclusive and exchange renames; one that does not fails
+/// with `confine:unsupported`.
 #[napi]
 pub fn confined_write_file_atomic(
 	root: String,
@@ -133,6 +135,8 @@ mod unix {
 			const { std::cell::RefCell::new(None) };
 		static AFTER_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
 			const { std::cell::RefCell::new(None) };
+		static BEFORE_EXCHANGE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+			const { std::cell::RefCell::new(None) };
 		static BEFORE_ROLLBACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
 			const { std::cell::RefCell::new(None) };
 		static BEFORE_MODE: std::cell::RefCell<Option<Box<dyn FnOnce(libc::c_int)>>> =
@@ -149,6 +153,11 @@ mod unix {
 	#[cfg(test)]
 	pub(super) fn set_after_publish_hook(hook: Box<dyn FnOnce()>) {
 		AFTER_PUBLISH.with(|slot| *slot.borrow_mut() = Some(hook));
+	}
+
+	#[cfg(test)]
+	pub(super) fn set_before_exchange_hook(hook: Box<dyn FnOnce()>) {
+		BEFORE_EXCHANGE.with(|slot| *slot.borrow_mut() = Some(hook));
 	}
 
 	#[cfg(test)]
@@ -178,6 +187,15 @@ mod unix {
 	#[cfg(test)]
 	fn after_publish() {
 		AFTER_PUBLISH.with(|slot| {
+			if let Some(hook) = slot.borrow_mut().take() {
+				hook();
+			}
+		});
+	}
+
+	#[cfg(test)]
+	fn before_exchange() {
+		BEFORE_EXCHANGE.with(|slot| {
 			if let Some(hook) = slot.borrow_mut().take() {
 				hook();
 			}
@@ -224,7 +242,7 @@ mod unix {
 		MultiplyLinked,
 		/// A concurrent replacement raced publication and rollback could not
 		/// restore the previous entry; the staged bytes may remain published.
-		Indeterminate,
+		Indeterminate(String),
 		Io(io::Error),
 	}
 
@@ -243,15 +261,17 @@ mod unix {
 			ConfineError::MultiplyLinked => "confine:multiply_linked: the file has another hard \
 			                                 link, which may lie outside the confined session root"
 				.to_owned(),
-			ConfineError::Indeterminate => "confine:indeterminate: destination changed during \
-			                                publication and rollback failed; staged data may remain \
-			                                published"
-				.to_owned(),
+			ConfineError::Indeterminate(staging) => format!(
+				"confine:indeterminate: another process changed the destination during publication; \
+				 check the destination and {staging} beside it, which may hold another version"
+			),
 			ConfineError::Io(err) => {
 				let code = err.raw_os_error().unwrap_or(0);
 				let reason = match code {
 					libc::EACCES | libc::EPERM => "permission_denied",
 					libc::EROFS => "read_only",
+					// The volume lacks the exclusive or exchange rename publication needs.
+					libc::ENOTSUP => "unsupported",
 					_ => "io",
 				};
 				format!("confine:{reason}: {err}")
@@ -713,30 +733,36 @@ mod unix {
 		staged_id: (u64, u64),
 		target_id: (u64, u64),
 	) -> Result<(), ConfineError> {
+		#[cfg(test)]
+		before_exchange();
 		rename_exchange(dir, tmp, leaf)?;
 		#[cfg(test)]
 		after_publish();
+		let indeterminate = || ConfineError::Indeterminate(tmp.to_string_lossy().into_owned());
 		let displaced_target = names_file(dir, tmp, target_id);
 		if !names_file(dir, leaf, staged_id) {
-			// Another writer replaced the destination after the exchange published
-			// the staged file. Its entry is the newer one; only the original target
-			// this write displaced is removed, as a completed replacement would.
-			if displaced_target {
-				unlink_if_names(dir, tmp, target_id);
-			}
-			return Err(ConfineError::Io(io::Error::other(REPLACED_AFTER_PUBLICATION)));
+			// Either another writer saved over the published file, or the staging name
+			// was replaced just before the exchange and that entry was published. The
+			// two look the same, and in the second the staging name now holds the
+			// only copy of the original, so nothing is moved or removed.
+			return Err(indeterminate());
 		}
 		if displaced_target {
 			unlink_if_names(dir, tmp, target_id);
 			return Ok(());
 		}
 		// The destination was replaced while staging, so the exchange displaced a
-		// concurrent writer's file. Swap it back; the staged file must return to the
-		// staging name, or the outcome is unknown.
+		// concurrent writer's file. Swap it back.
 		#[cfg(test)]
 		before_rollback();
-		if rename_exchange(dir, tmp, leaf).is_err() || !names_file(dir, tmp, staged_id) {
-			return Err(ConfineError::Indeterminate);
+		if rename_exchange(dir, tmp, leaf).is_err() {
+			return Err(indeterminate());
+		}
+		if !names_file(dir, tmp, staged_id) {
+			// A later save landed before the swap and was moved to the staging name.
+			// Put the newest file back at the destination; both are kept.
+			let _ = rename_exchange(dir, tmp, leaf);
+			return Err(indeterminate());
 		}
 		Err(ConfineError::Io(io::Error::other(
 			"destination was replaced while staging; refusing to overwrite a different file",
@@ -1120,15 +1146,36 @@ mod tests {
 		}));
 		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
 			.expect_err("a replacement after publication must be reported");
-		assert!(reason(err).contains("after publication"));
+		assert!(reason(err).contains("confine:indeterminate"));
 		assert_eq!(
 			fs::read_to_string(&target).expect("the later save must remain"),
 			"concurrent",
 			"rollback must not swap the later save away"
 		);
-		assert!(
-			staging_entries(root.path()).is_empty(),
-			"only the displaced original target is removed"
+		assert_eq!(staging_contents(root.path()), vec!["old".to_owned()], "the original is kept too");
+	}
+
+	#[test]
+	fn write_atomic_keeps_the_original_when_staging_is_replaced_before_the_exchange() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		let foreign = root.path().join("foreign.txt");
+		fs::write(&target, "old").expect("write target");
+		fs::write(&foreign, "foreign").expect("write foreign file");
+		let hook_root = root.path().to_path_buf();
+		unix::set_before_exchange_hook(Box::new(move || {
+			let staging = staging_entries(&hook_root).pop().expect("staging entry");
+			fs::rename(&foreign, staging).expect("replace staging entry");
+		}));
+		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect_err("a replaced staging entry must be reported");
+		assert!(reason(err).contains("confine:indeterminate"));
+		assert_eq!(fs::read_to_string(&target).expect("read target"), "foreign");
+		assert_eq!(
+			staging_contents(root.path()),
+			vec!["old".to_owned()],
+			"the only copy of the original must not be removed"
 		);
 	}
 
@@ -1155,14 +1202,12 @@ mod tests {
 		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
 			.expect_err("an interrupted rollback must be reported");
 		assert!(reason(err).contains("confine:indeterminate"));
-		let mut contents = staging_contents(root.path());
-		contents.push(fs::read_to_string(&target).expect("read target"));
-		contents.sort();
 		assert_eq!(
-			contents,
-			vec!["concurrent".to_owned(), "foreign".to_owned()],
-			"neither concurrent writer's file may be removed"
+			fs::read_to_string(&target).expect("read target"),
+			"foreign",
+			"the newest save is live"
 		);
+		assert_eq!(staging_contents(root.path()), vec!["concurrent".to_owned()]);
 	}
 
 	#[test]
