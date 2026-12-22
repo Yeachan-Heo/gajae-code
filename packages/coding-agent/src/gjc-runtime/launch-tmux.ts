@@ -533,9 +533,10 @@ function resolveCurrentGjcCommand(context: CommandResolutionContext): string[] {
 		// `.env` autoload could reintroduce the malloc variables the pane scrubs and
 		// make the CLI malloc guard re-exec below the pane PID, so source launches
 		// disable it like a compiled binary does. In a worktree, the autoloaded values
-		// would win over the `.env` of the checkout that gjc was launched from.
+		// would win over the `.env` of the checkout that gjc was launched from. Its
+		// `bunfig.toml` is not loaded either, as through the shipped entrypoints.
 		return (context.managedOwnerSupervisor && context.platform === "darwin") || context.launchProjectDir
-			? [executable, "--no-env-file", resolvedEntrypoint]
+			? [executable, "--config=/dev/null", "--no-env-file", resolvedEntrypoint]
 			: [executable, resolvedEntrypoint];
 	}
 

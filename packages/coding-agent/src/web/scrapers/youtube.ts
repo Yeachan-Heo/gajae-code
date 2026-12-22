@@ -5,6 +5,7 @@ import { ptree, Snowflake } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import type { Settings } from "../../config/settings";
 import type { AgentStorage } from "../../session/agent-storage";
+import { getActiveWorkspaceConfinement } from "../../tools/path-utils";
 import { throwIfAborted } from "../../tools/tool-errors";
 import { ensureTool } from "../../utils/tools-manager";
 import { extractWithParallel, findParallelApiKey, getParallelExtractContent } from "../parallel";
@@ -159,6 +160,11 @@ export const handleYouTube: SpecialHandler = async (
 	}
 
 	// Ensure yt-dlp is available (auto-download if missing)
+	// yt-dlp runs on the host and loads `yt-dlp.conf`, which can import Python plugins, from
+	// its working directory. A confined model can write that file, so the page is fetched
+	// like any other URL instead.
+	if (getActiveWorkspaceConfinement()) return null;
+
 	const ytdlp = await ensureTool("yt-dlp", { signal, silent: true });
 	if (!ytdlp) {
 		return {

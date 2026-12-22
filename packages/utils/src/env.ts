@@ -523,7 +523,15 @@ const launcherOnlyKeys = new Set<string>(LAUNCHER_ONLY_ENV_NAMES.map(canonicalEn
 /** What the loop below fills from the user's own files, by canonical name. */
 const userFileEnv = new Map<string, string>();
 
-for (const file of [projectSnapshot.loadedValues, ...userEnvFiles]) {
+/**
+ * Whether this process is a confined launch, whose project `.env` files a confined model may
+ * have written. Their values are never installed: removing them later would not undo what
+ * already read them, such as Bun's proxy settings or the natives directory. Read from argv
+ * because this module runs before arguments are parsed; a relaunch passes the flag on.
+ */
+export const projectDotenvWithheld = process.argv.includes("--confine");
+
+for (const file of projectDotenvWithheld ? userEnvFiles : [projectSnapshot.loadedValues, ...userEnvFiles]) {
 	for (const key in file) {
 		if (file === projectSnapshot.loadedValues && projectDeniedKeys.has(key)) continue;
 		if (launcherOnlyKeys.has(canonicalEnvKey(key))) continue;

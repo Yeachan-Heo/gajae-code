@@ -30,7 +30,12 @@ import {
 	setProjectDir,
 	VERSION,
 } from "@gajae-code/utils";
-import { bunDotenvAutoloadRan, isEmbeddedCompiledModule, startupProjectEnvSnapshot } from "@gajae-code/utils/env";
+import {
+	bunDotenvAutoloadRan,
+	isEmbeddedCompiledModule,
+	projectDotenvWithheld,
+	startupProjectEnvSnapshot,
+} from "@gajae-code/utils/env";
 import { canonicalEnvKey, type ProjectEnvSnapshot } from "@gajae-code/utils/env-file";
 import chalk from "chalk";
 import { discoverAppendSystemPromptFile } from "./cli/append-system-prompt";
@@ -2667,6 +2672,8 @@ export function confineProjectEnvRefusal(
 ): string | undefined {
 	const declaresAny = snapshot.incomplete || Object.keys(snapshot.values).length > 0 || snapshot.dynamic.size > 0;
 	if (autoloaded && declaresAny) return CONFINE_DOTENV_AUTOLOAD_ERROR;
+	// Nothing was installed, so a value equal to a project declaration is the operator's own.
+	if (projectDotenvWithheld && !autoloaded) return undefined;
 	if (!dropProjectSuppliedDotenvEnv(env, snapshot)) return CONFINE_PROJECT_ENV_INCOMPLETE_ERROR;
 	return undefined;
 }
