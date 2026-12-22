@@ -443,6 +443,28 @@ describe("AgentSession active model rebind after a provider configuration change
 		});
 	});
 
+	it("skips active-model validation when a session_before_tree hook supplies the branch summary", async () => {
+		const hook: ExtensionFactory = api => {
+			api.on("session_before_tree", async () => ({ summary: { summary: "hook summary" } }));
+		};
+		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }], {
+			extensions: [hook],
+		});
+		const rootId = session.sessionManager.appendMessage({
+			role: "user",
+			content: "root",
+			timestamp: Date.now() - 2,
+		});
+		session.sessionManager.appendMessage({ role: "user", content: "leaf", timestamp: Date.now() - 1 });
+		await reconfigure([{ id: provider, baseUrl: endpointB, models: ["other-model"] }]);
+
+		const result = await session.navigateTree(rootId, { summarize: true });
+
+		expect(result.cancelled).toBe(false);
+		expect(result.summaryEntry?.summary).toBe("hook summary");
+		expect(requests).toEqual([]);
+	});
+
 	describe("at admission against the settled catalog (SDK session, loopback endpoints)", () => {
 		const servers: { stop(force?: boolean): void }[] = [];
 		afterEach(() => {
@@ -585,6 +607,62 @@ describe("AgentSession active model rebind after a provider configuration change
 			}
 			return { admitted, last };
 		}
+
+		it("rebinds a branch summary to the endpoint saved while the active prompt settles", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const started = Promise.withResolvers<void>();
+			const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: a.url }], {
+				stream: (model, request, context, streamOptions) => {
+					if (request !== 1) return undefined;
+					const mock = createMockModel({
+						responses: [
+							async () => {
+								started.resolve();
+								await new Promise<void>(resolve => {
+									const signal = streamOptions?.signal;
+									if (!signal || signal.aborted) resolve();
+									else signal.addEventListener("abort", () => resolve(), { once: true });
+								});
+								return { content: [], stopReason: "aborted" };
+							},
+						],
+					});
+					return mock.stream(model, context, streamOptions);
+				},
+			});
+			const rootId = session.sessionManager.appendMessage({
+				role: "user",
+				content: "root",
+				timestamp: Date.now() - 2,
+			});
+			session.sessionManager.appendMessage({ role: "user", content: "leaf", timestamp: Date.now() - 1 });
+			const prompting = session.prompt("running").catch(() => undefined);
+			await started.promise;
+			const cleanupStarted = Promise.withResolvers<void>();
+			const releaseCleanup = Promise.withResolvers<void>();
+			const abort = session.abort.bind(session);
+			session.abort = async options => {
+				if (options?.cause === "session_switch") {
+					cleanupStarted.resolve();
+					await releaseCleanup.promise;
+				}
+				return abort(options);
+			};
+
+			const navigating = session.navigateTree(rootId, { summarize: true });
+			await cleanupStarted.promise;
+			await reconfigure([{ id: provider, baseUrl: b.url }]);
+			releaseCleanup.resolve();
+			const result = await navigating;
+			await prompting;
+
+			expect(result.cancelled).toBe(false);
+			expect(result.summaryEntry?.summary).toContain("ok");
+			expect(requests.map(model => model.baseUrl)).toEqual([a.url]);
+			expect([a.hits.count, b.hits.count]).toEqual([0, 1]);
+			expect(session.model?.baseUrl).toBe(b.url);
+		});
 
 		it("waits for a save queued while the prompt's row verdict is taken, then sends to its endpoint", async () => {
 			const a = endpoint();

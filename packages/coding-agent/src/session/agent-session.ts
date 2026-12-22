@@ -39696,16 +39696,20 @@ export class AgentSession {
 			}
 
 			const needsBuiltInSummary = options.summarize && entriesToSummarize.length > 0 && !hookSummary;
+			const summarySignal = this.#branchSummaryAbortController.signal;
+			const revalidateSummaryBinding = async (): Promise<boolean> => {
+				try {
+					await this.#revalidateActiveModelBinding(summarySignal);
+					return false;
+				} catch (error) {
+					if (summarySignal.aborted) return true;
+					throw error;
+				}
+			};
 			if (needsBuiltInSummary) {
 				// A branch summary is a new request on the active model: admitted before any teardown,
 				// so a refusal leaves an in-flight prompt untouched, and like a prompt otherwise.
-				const summarySignal = this.#branchSummaryAbortController.signal;
-				try {
-					await this.#revalidateActiveModelBinding(summarySignal);
-				} catch (error) {
-					if (summarySignal.aborted) return { cancelled: true, aborted: true };
-					throw error;
-				}
+				if (await revalidateSummaryBinding()) return { cancelled: true, aborted: true };
 			}
 
 			this.#settleTrackedQueuedInputsBeforeAgentDisconnect();
@@ -39716,6 +39720,9 @@ export class AgentSession {
 			let summaryText: string | undefined;
 			let summaryDetails: unknown;
 			if (needsBuiltInSummary) {
+				// The provider configuration can change while the previous prompt settles: decide on
+				// the current row again before the summary request is sent.
+				if (await revalidateSummaryBinding()) return { cancelled: true, aborted: true };
 				const model = this.#getMaintenanceModel();
 				if (!model) throw new Error("No model available for summarization");
 				const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
