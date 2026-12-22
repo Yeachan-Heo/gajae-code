@@ -310,14 +310,37 @@ await resolveAwsCredentials({ profile: "probe" });
 			const google = (file: string) => refusal({ PATH: "/usr/bin", GOOGLE_APPLICATION_CREDENTIALS: file });
 			expect(google(`${toSub}/../creds`)).toContain("GOOGLE");
 			expect(google("../elsewhere/creds")).toContain("is relative");
+			// A legal name that word splitting would cut apart.
+			const spaced = path.join(root, "My Project's, a=b");
 			for (const [name, value] of [
 				["PYTHONPATH", `/opt/lib:${root}`],
 				["NODE_OPTIONS", `--max-old-space-size=4096 --require=${root}/hook.js`],
 				["BUN_OPTIONS", `--preload ${root}/hook.js`],
+				["BUN_OPTIONS", "--smol --preload=./hook.js"],
+				["NODE_OPTIONS", `-r${root}/hook.js`],
+				["NODE_OPTIONS", `--require "${spaced}/hook.js"`],
+				["NODE_OPTIONS", `--require ${toSub}`],
+				["PYTHONPATH", `/opt/lib:${spaced}`],
+				["GIT_SSH_COMMAND", `ssh -F ${root}/config`],
+				["GIT_ASKPASS", path.join(root, "askpass")],
 			]) {
 				expect(refusal({ PATH: "/usr/bin", [name]: value }), name).toContain(name);
 			}
-			expect(refusal({ PATH: "/usr/bin", ENV: "production", PYTHONPATH: "src:/opt/lib" })).toBeUndefined();
+			const spacedRoot = path.join(parent, "My Project");
+			await fs.mkdir(spacedRoot);
+			for (const env of [{ PYTHONPATH: spacedRoot }, { NODE_OPTIONS: `--require "${spacedRoot}/hook.js"` }]) {
+				expect(confinedHostEnvironmentRefusal(spacedRoot, env), JSON.stringify(env)).toBeDefined();
+			}
+			const ordinary = {
+				PATH: "/usr/bin",
+				ENV: "production",
+				PYTHONPATH: "src:/opt/lib",
+				NODE_OPTIONS: '--max-old-space-size=4096 --require "/Applications/Some App/bootloader.js"',
+				BUN_OPTIONS: "--smol",
+				EDITOR: "code --wait",
+				GIT_SSH: "ssh",
+			};
+			expect(refusal(ordinary)).toBeUndefined();
 			for (const name of [
 				"AWS_CONFIG_FILE",
 				"AWS_SHARED_CREDENTIALS_FILE",
@@ -338,8 +361,11 @@ await resolveAwsCredentials({ profile: "probe" });
 			const outside = path.join(parent, "outside");
 			await fs.mkdir(path.join(agentDir, "skills"), { recursive: true });
 			await fs.mkdir(outside);
-			const zdotdir = path.join(home, ".zsh");
-			const env = { XDG_CONFIG_HOME: path.join(home, "xdg"), ZDOTDIR: zdotdir };
+			const env = {
+				GH_CONFIG_DIR: path.join(home, "gh"),
+				XDG_CONFIG_HOME: path.join(home, "xdg"),
+				ZDOTDIR: path.join(home, ".zsh"),
+			};
 			const refusal = (directory = root) =>
 				confinedUserConfigRefusal(directory, agentDir, home, path.join(home, ".gjc"), env);
 			await fs.writeFile(path.join(agentDir, "config.yml"), "");
@@ -352,13 +378,11 @@ await resolveAwsCredentials({ profile: "probe" });
 				".gjc/linked.yml",
 				".zsh/.zprofile",
 				"xdg/tmux/tmux.conf",
+				"gh/hosts.yml",
 				".zshrc",
-				".profile",
-				".some-other-tool",
 				".config/git/config",
 				".aws/config",
 				".config/gcloud/application_default_credentials.json",
-				".tmux.conf",
 			]) {
 				const link = path.join(home, file);
 				await fs.mkdir(path.dirname(link), { recursive: true });

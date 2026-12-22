@@ -469,33 +469,60 @@ function confinedShellReadableLocation(candidate: string): string | undefined {
 
 /**
  * Variables naming one file or directory that a program on the host takes credentials,
- * settings or startup commands from.
+ * settings or startup code from. A relative value is refused too.
  */
 const HOST_PATH_VARIABLES = [
 	"AWS_CONFIG_FILE",
 	"AWS_SHARED_CREDENTIALS_FILE",
 	"BASH_ENV",
+	"BUN_INSPECT_PRELOAD",
 	"GH_CONFIG_DIR",
 	"GIT_CONFIG_GLOBAL",
 	"GOOGLE_APPLICATION_CREDENTIALS",
-	"PYTHONHOME",
 	"PYTHONUSERBASE",
 	"ZDOTDIR",
 ] as const;
 
 /**
- * Variables whose value may contain paths that programs load code or settings from. Only
- * the absolute ones are checked: configured commands do not start in the root, and `ENV`
- * often holds a word such as `production`.
+ * Variables holding a path, or several separated by `:`, that a program loads code or
+ * settings from. Only absolute paths count: these programs do not start in the root, and a
+ * value may be a word, such as `ENV=production` or `GIT_SSH=ssh`.
  */
 const HOST_PATH_LIST_VARIABLES = [
-	"BUN_OPTIONS",
+	"CLOUDSDK_CONFIG",
+	"DYLD_FALLBACK_FRAMEWORK_PATH",
+	"DYLD_FALLBACK_LIBRARY_PATH",
+	"DYLD_FRAMEWORK_PATH",
+	"DYLD_INSERT_LIBRARIES",
+	"DYLD_LIBRARY_PATH",
 	"ENV",
-	"NODE_OPTIONS",
+	"GIT_ASKPASS",
+	"GIT_CONFIG_SYSTEM",
+	"GIT_EXEC_PATH",
+	"GIT_SSH",
 	"NODE_PATH",
+	"PERL5LIB",
+	"PYTHONHOME",
 	"PYTHONPATH",
+	"RUBYLIB",
+	"SHELL",
+	"SSH_ASKPASS",
+	"TMUX_TMPDIR",
 	"XDG_CONFIG_HOME",
 ] as const;
+
+/** Variables holding a command line or options, in which a path can stand anywhere. */
+const HOST_COMMAND_VARIABLES = [
+	"BUN_OPTIONS",
+	"EDITOR",
+	"GIT_EDITOR",
+	"GIT_SSH_COMMAND",
+	"NODE_OPTIONS",
+	"VISUAL",
+] as const;
+
+/** Bun options that load code or settings. gjc's own helpers are Bun programs that start in the root. */
+const BUN_LOADING_OPTION = /(?:^|[\s"'])(?:-r|-c|--preload|--require|--import|--config|--cwd|--env-file)/;
 
 /**
  * Names that, directly beneath `/` on macOS, address a file by inode or change how links
@@ -666,7 +693,8 @@ function linksIn(directory: string, depth: number, skipped: ReadonlySet<string> 
 		entries = fsSync.readdirSync(directory, { withFileTypes: true });
 	} catch (error) {
 		const { code } = error as NodeJS.ErrnoException;
-		if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP" || searchDenied(directory)) return [];
+		// macOS answers EPERM for folders it keeps private from this process, files included.
+		if (["ENOENT", "ENOTDIR", "ELOOP", "EPERM"].includes(code ?? "") || searchDenied(directory)) return [];
 		throw error;
 	}
 	return entries.flatMap(entry => {
@@ -701,19 +729,24 @@ export function confinedUserConfigRefusal(
 	);
 	let file: string | undefined;
 	try {
+		const files = [
+			...HOME_CONFIG_FILES.map(name => path.join(home, name)),
+			...configHomes.flatMap(directory => XDG_CONFIG_FILES.map(name => path.join(directory, name))),
+			// Deep enough for `skills/<name>/SKILL.md` and `extensions/<name>/index.ts`.
+			...gjcDirectories.flatMap(directory => linksIn(directory, 3, data)),
+		];
+		const links = [
+			...[home, ...(env.ZDOTDIR ? [env.ZDOTDIR] : [])]
+				.flatMap(directory => linksIn(directory, 1))
+				.filter(link => path.basename(link).startsWith(".")),
+			...configHomes.flatMap(directory => linksIn(directory, 2)),
+			...(env.GH_CONFIG_DIR ? linksIn(env.GH_CONFIG_DIR, 1) : []),
+		];
+		// A root beneath `~/.config` may hold links of its own, so a link counts only when its
+		// directory is outside the root.
 		file =
-			[
-				...HOME_CONFIG_FILES.map(name => path.join(home, name)),
-				...configHomes.flatMap(directory => XDG_CONFIG_FILES.map(name => path.join(directory, name))),
-				// Deep enough for `skills/<name>/SKILL.md` and `extensions/<name>/index.ts`.
-				...gjcDirectories.flatMap(directory => linksIn(directory, 3, data)),
-			].find(candidate => reachesRoot(root, candidate)) ??
-			[
-				...linksIn(home, 1).filter(link => path.basename(link).startsWith(".")),
-				...configHomes.flatMap(directory => linksIn(directory, 2)),
-				...[env.ZDOTDIR, env.GH_CONFIG_DIR].flatMap(directory => (directory ? linksIn(directory, 1) : [])),
-				// A root beneath `~/.config` may hold links of its own.
-			].find(link => reachesRoot(root, link) && !reachesRoot(root, path.dirname(link)));
+			files.find(candidate => reachesRoot(root, candidate)) ??
+			links.find(link => reachesRoot(root, link) && !reachesRoot(root, path.dirname(link)));
 	} catch (error) {
 		return `--confine refused: the user configuration cannot be checked for links into the confined directory ${root}: ${(error as Error).message}`;
 	}
@@ -721,6 +754,21 @@ export function confinedUserConfigRefusal(
 		file &&
 		`--confine refused: ${file} is in, or may resolve into, the confined directory ${root}, where the model could change configuration that is used outside the sandbox. If it is a link, replace it with a copy, or start gjc in another directory.`
 	);
+}
+
+/**
+ * Whether a path in the command line `value` leads into the root. Quoting differs between
+ * programs, so the text from every `/` on is tried as a path: what follows the path then only
+ * lengthens its last name, which does not hide a directory above it. The single words are
+ * tried as well, for a path that ends at a link or at the root.
+ */
+function commandNamesRoot(root: string, value: string): boolean {
+	const tails = [...value.matchAll(/\//g)].map(match => value.slice(match.index));
+	const words = [...value.split(/["']/), ...value.split(/[\s=,"']+/)].flatMap(word => {
+		const start = word.indexOf(path.sep);
+		return start === -1 ? [] : [word.slice(start)];
+	});
+	return [...tails, ...words].some(candidate => reachesRoot(root, candidate));
 }
 
 function hostVariableRefusal(root: string, name: string, file: string): string {
@@ -761,8 +809,15 @@ export function confinedHostEnvironmentRefusal(
 		if (reachesRoot(root, file)) return hostVariableRefusal(root, name, file);
 	}
 	for (const name of HOST_PATH_LIST_VARIABLES) {
-		const file = env[name]?.split(/[\s:=,"']+/).find(part => path.isAbsolute(part) && reachesRoot(root, part));
+		const file = env[name]?.split(path.delimiter).find(part => path.isAbsolute(part) && reachesRoot(root, part));
 		if (file) return hostVariableRefusal(root, name, file);
+	}
+	for (const name of HOST_COMMAND_VARIABLES) {
+		const value = env[name];
+		if (value && commandNamesRoot(root, value)) return hostVariableRefusal(root, name, value);
+	}
+	if (env.BUN_OPTIONS && BUN_LOADING_OPTION.test(env.BUN_OPTIONS)) {
+		return `--confine refused: BUN_OPTIONS (${env.BUN_OPTIONS}) makes Bun load code or settings, and gjc starts Bun programs in the confined directory ${root} before their sandbox applies. Unset BUN_OPTIONS.`;
 	}
 	return undefined;
 }
