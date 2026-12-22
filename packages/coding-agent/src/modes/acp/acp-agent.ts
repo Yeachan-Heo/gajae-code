@@ -1593,10 +1593,12 @@ export async function collectModelCatalogAndActiveProviders(
 	};
 }
 
-const THINKING_CONFIG_OPTIONS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"].map(value => ({
-	value,
-	name: value,
-}));
+const THINKING_CONFIG_OPTIONS = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"].map(
+	value => ({
+		value,
+		name: value,
+	}),
+);
 
 function thinkingConfigOptions(query: unknown, currentModel: string | undefined): { value: string; name: string }[] {
 	if (!currentModel) return THINKING_CONFIG_OPTIONS;
