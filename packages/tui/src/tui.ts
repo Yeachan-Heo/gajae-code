@@ -1000,6 +1000,40 @@ function reflowBoundaryText(line: string): string {
 	return Bun.stripANSI(line).replace(/\s+/g, "");
 }
 
+type LaneHistory = { rows: string[]; top: number; width: number; offset: number };
+
+// Ignore box edges that repeat on every wrapped row and the variable-length
+// horizontal fill of a card header. Keep text inside a card in reading order.
+function laneText(line: string, width: number): string {
+	return reflowBoundaryText(sliceByColumn(line, 0, width, false))
+		.replace(/^│(.*)│$/u, "$1")
+		.replace(/^([┌├└])─+(.*?)─*([┐┤┘])$/u, "$1$2$3");
+}
+
+function mapLaneHistory(
+	previous: LaneHistory,
+	current: LaneHistory,
+	fragment = "",
+): { row: number; prefix?: string } | undefined {
+	const committed =
+		previous.rows
+			.slice(previous.offset, previous.top)
+			.map(line => laneText(line, previous.width))
+			.join("") + fragment;
+	let matched = 0;
+	let row = current.offset;
+	while (row < current.top && matched < committed.length) {
+		const text = laneText(current.rows[row], current.width);
+		if (!committed.startsWith(text, matched)) {
+			const rest = committed.slice(matched);
+			return text.startsWith(rest) ? { row, prefix: rest } : undefined;
+		}
+		matched += text.length;
+		row++;
+	}
+	return matched === committed.length ? { row } : undefined;
+}
+
 function findSafeReflowSuffixStart(previousFrameLines: string[], nextFrameLines: string[]): number {
 	const previousVisibleRows = previousFrameLines.map(line => Bun.stripANSI(line).replace(/[ \t]+$/g, ""));
 	const nextVisibleRows = nextFrameLines.map(line => Bun.stripANSI(line).replace(/[ \t]+$/g, ""));
@@ -1296,7 +1330,7 @@ export class TUI extends Container {
 	#liveLaneWidth: number | undefined;
 	#liveLaneOffset = 0;
 	#partialLaneRow: { row: number; prefix: string } | undefined;
-	#foldedHistory: { rows: string[]; top: number; width: number; offset: number } | undefined;
+	#foldedHistory: LaneHistory | undefined;
 	#manualViewportTop: number | undefined;
 	#manualResumeViewportTop: number | undefined; // Preserved through temporary stop/start while manual history is active.
 	#viewportAnchorComponent: Component | null = null;
@@ -5763,23 +5797,15 @@ export class TUI extends Container {
 							: restartViewportRepaintPending
 								? this.#restartDurableRawLines
 								: this.#latestRenderedLines;
-						const committed =
-							previous
-								.slice(previousOffset, oldTop)
-								.map(line => reflowBoundaryText(sliceByColumn(line, 0, this.#liveLaneWidth ?? width, false)))
-								.join("") + (partial?.prefix ?? "");
-						let matched = 0;
-						let row = widthChanged ? 0 : laneOffset;
-						while (row < prefix && matched < committed.length) {
-							const text = reflowBoundaryText(sliceByColumn(newLines[row], 0, laneWidth, false));
-							if (!committed.startsWith(text, matched)) {
-								const rest = committed.slice(matched);
-								if (text.startsWith(rest)) this.#partialLaneRow = { row, prefix: rest };
-								break;
-							}
-							matched += text.length;
-							row++;
-						}
+						const mapped = mapLaneHistory(
+							{ rows: previous, offset: previousOffset, top: oldTop, width: this.#liveLaneWidth ?? width },
+							{ rows: newLines, offset: widthChanged ? 0 : laneOffset, top: prefix, width: laneWidth },
+							partial?.prefix,
+						);
+						// An unmatched historical mutation is not evidence of an append.
+						// Repaint the reflowed viewport without replaying its old prefix.
+						const row = mapped?.row ?? Math.max(0, prefix + suffixRowCount - height);
+						if (mapped?.prefix) this.#partialLaneRow = { row, prefix: mapped.prefix };
 						this.#liveTailBaselineViewportTop = row;
 						this.#nativeScrollbackViewportTop = row;
 					}
@@ -5792,25 +5818,19 @@ export class TUI extends Container {
 					};
 				}
 				if (this.#foldedHistory && removed !== 0 && !laneChanged) {
-					const { rows, top, width: oldWidth, offset } = this.#foldedHistory;
+					const { rows, top, width: oldWidth } = this.#foldedHistory;
 					let shared = 0;
 					if (oldWidth === laneWidth) {
 						while (shared < top && shared < prefix && rows[shared] === newLines[shared]) shared++;
 					} else {
-						// Expanded cards have borders and padding sized to the old lane.
-						// Compare their content, not the adjacent IRC messages or fill.
-						const body = (line: string, columns: number) =>
-							reflowBoundaryText(sliceByColumn(line, 0, columns, false)).replace(/─+/g, "─");
-						shared = laneOffset;
-						let old = offset;
-						while (
-							old < top &&
-							shared < prefix &&
-							body(rows[old], oldWidth) === body(newLines[shared], laneWidth)
-						) {
-							old++;
-							shared++;
-						}
+						const mapped = mapLaneHistory(this.#foldedHistory, {
+							rows: newLines,
+							offset: laneOffset,
+							top: prefix,
+							width: laneWidth,
+						});
+						shared = mapped?.row ?? Math.max(0, prefix + suffixRowCount - height);
+						if (mapped?.prefix) this.#partialLaneRow = { row: shared, prefix: mapped.prefix };
 					}
 					this.#liveTailBaselineViewportTop = Math.max(
 						shared,

@@ -656,6 +656,7 @@ describe("tool completion compacts the pinned TUI", () => {
 			const toolA = new ToolExecutionComponent("bash", { command: "printf a" }, {}, undefined, tui);
 			const toolB = new ToolExecutionComponent("bash", { command: "printf b" }, {}, undefined, tui);
 			const footer = fixed(["editor", "footer"]);
+			chatContainer.addChild(new Text(`preceding-${"x".repeat(80)}`, 0, 0));
 			chatContainer.addChild(toolA);
 			chatContainer.addChild(toolB);
 			tui.addChild(split);
@@ -677,7 +678,10 @@ describe("tool completion compacts the pinned TUI", () => {
 					},
 					true,
 				);
-				toolA.updateResult({ content: [{ type: "text", text: toolAIds.join("\n") }] }, false);
+				toolA.updateResult(
+					{ content: [{ type: "text", text: toolAIds.map(id => `${id}-${"x".repeat(75)}`).join("\n") }] },
+					false,
+				);
 				await render();
 
 				toolA.setExpanded(true);
@@ -693,10 +697,16 @@ describe("tool completion compacts the pinned TUI", () => {
 				toolA.setExpanded(true);
 				await render();
 
-				const finalTokens = tokens(plain(terminal.getScrollBuffer()));
-				for (const id of nativeBefore) {
-					expect(finalTokens.filter(token => token === id)).toHaveLength(1);
-				}
+				expect(tokens(plain(terminal.getScrollBuffer()))).toEqual(toolAIds);
+				tui.suspend();
+				await terminal.flush();
+				terminal.resize(60, 24);
+				tui.start();
+				await terminal.waitForRender();
+				toolB.updateResult({ content: [{ type: "text", text: "done-b" }] }, false);
+				await render();
+				expect(tokens(plain(terminal.getScrollBuffer()))).toEqual(toolAIds);
+				expect(plain(terminal.getViewport()).join("\n")).toContain("done-b");
 			} finally {
 				toolA.dispose();
 				toolB.dispose();
