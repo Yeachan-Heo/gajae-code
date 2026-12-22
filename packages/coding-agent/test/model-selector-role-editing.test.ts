@@ -26,6 +26,32 @@ const enter = "\r";
 const esc = "\x1b";
 const enterText = (text: string): string[] => [...text];
 
+function invertedBadge(label: string, color: Parameters<typeof theme.getFgAnsi>[0]): string {
+	const bgAnsi = theme.getFgAnsi(color).replace(/\x1b\[38;/g, "\x1b[48;");
+	return `${bgAnsi}\x1b[30m ${label} \x1b[39m\x1b[49m`;
+}
+
+function roleRow(rawLines: string[], tag: string): { plain: string; raw: string } {
+	const plainLines = rawLines.map(line => Bun.stripANSI(line));
+	const index = plainLines.findIndex(line => line.includes(tag));
+	expect(index).toBeGreaterThanOrEqual(0);
+	return { plain: plainLines[index]!, raw: rawLines[index]! };
+}
+
+function expectAssignHeader(
+	rawLines: string[],
+	label: string,
+	color: Parameters<typeof theme.getFgAnsi>[0],
+	slot: string,
+): void {
+	const plainLines = rawLines.map(line => Bun.stripANSI(line));
+	const index = plainLines.findIndex(line => line.includes("Assign"));
+	expect(index).toBeGreaterThanOrEqual(0);
+	expect(plainLines[index]).toContain(`Assign ${label} · ${slot}`);
+	expect(rawLines[index]).toContain(invertedBadge(label, color));
+	expect(rawLines[index]).toContain(slot);
+}
+
 let previousTheme: typeof theme;
 beforeAll(async () => {
 	previousTheme = theme;
@@ -130,7 +156,7 @@ test("Roles renders fallback retry rows, cycle/compaction footer, and stays boun
 
 	const rendered = s.view(140);
 	expect(rendered).toContain("Role       Model / thinking");
-	expect(rendered).toContain("default");
+	expect(rendered).toContain("DEFAULT");
 	expect(rendered).toContain("retry 1");
 	expect(rendered).toContain(id(gpt4o));
 	expect(rendered).toContain("Cycle: default");
@@ -140,7 +166,108 @@ test("Roles renders fallback retry rows, cycle/compaction footer, and stays boun
 
 	// Narrow terminals keep every line bounded and still show the selected role cursor.
 	const narrow = s.view(28);
-	expect(narrow).toContain("› default");
+	expect(narrow).toContain("›  DEFAULT");
+});
+
+test("Roles preserves an unresolved retry label and keeps black badges readable", async () => {
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", [id(o3), "inherits.invalid/missing"]);
+	const s = createSelector(settings);
+	await settle();
+	expect(
+		s
+			.view()
+			.split("\n")
+			.find(line => line.includes("retry 1")),
+	).toMatch(/retry 1\s+inherits\.invalid\/missing \(unavailable\)/);
+	const palette = theme.getSvgPalette();
+	const colors = spyOn(theme, "getSvgPalette").mockReturnValue({ ...palette, muted: "#000000" });
+	try {
+		expect(roleRow(s.selector.render(120), "ARCHITECT").raw).toContain("\x1b[97m ARCHITECT ");
+	} finally {
+		colors.mockRestore();
+	}
+});
+
+test("Roles renders built-in roles as 11-cell badges and keeps role colors through selection", async () => {
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", id(o3));
+	settings.setGlobalModelRole("image", id(o3));
+	settings.setGlobalModelRole("fast", id(o3));
+	settings.set("task.agentModelOverrides", {
+		executor: id(o3),
+		architect: id(o3),
+		planner: id(o3),
+		critic: id(o3),
+	});
+	const s = createSelector(settings);
+	await settle();
+
+	const builtins = [
+		["DEFAULT", "success"],
+		["EXECUTOR", "accent"],
+		["ARCHITECT", "muted"],
+		["PLANNER", "warning"],
+		["CRITIC", "error"],
+		["IMAGE", "mdLink"],
+	] as const;
+	const assertRows = (selectedTag: string): void => {
+		const rawLines = s.selector.render(80);
+		for (const [tag, color] of builtins) {
+			const row = roleRow(rawLines, tag);
+			expect(row.raw).toContain(invertedBadge(tag.padEnd(9), color));
+			expect(row.plain.indexOf(tag)).toBe(3);
+			expect(row.plain.indexOf("openai/")).toBe(14);
+			if (tag === selectedTag) {
+				expect(row.plain.startsWith("› ")).toBe(true);
+				expect(row.raw).toContain(theme.fg("accent", "› "));
+				expect(row.raw).toContain(theme.fg("dim", "openai/") + theme.fg("accent", "o3"));
+			} else {
+				expect(row.raw).not.toContain(theme.fg("accent", "› "));
+				expect(row.raw).toContain(theme.fg("dim", "openai/") + theme.fg("text", "o3"));
+				expect(row.raw).not.toContain(theme.fg("accent", "o3"));
+			}
+		}
+		const customRow = roleRow(rawLines, "fast");
+		expect(customRow.plain.indexOf("fast")).toBe(2);
+		expect(customRow.plain).not.toContain("FAST");
+		expect(customRow.raw).not.toContain("\x1b[48;");
+		expect(customRow.plain.indexOf("openai/")).toBe(14);
+	};
+
+	assertRows("DEFAULT");
+	for (const [tag] of builtins.slice(1)) {
+		s.press(down);
+		assertRows(tag);
+	}
+});
+
+test("Roles shows full long resolved labels at wide widths, truncates to one line when narrow, and restores on widen", async () => {
+	const longModel: Model = {
+		...o3,
+		provider: "opengateway",
+		id: "deepseek/deepseek-v4.1-flash-eco",
+		name: "DeepSeek V4.1 Flash Eco",
+	};
+	const fullLabel = "opengateway/deepseek/deepseek-v4.1-flash-eco (high)";
+	expect(fullLabel.length).toBeGreaterThan(48);
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", `${id(longModel)}:high`);
+	const s = createSelector(settings, [...DEFAULT_MODELS, longModel]);
+	await settle();
+
+	const wide = s.view(140);
+	expect(wide.split("\n").filter(line => line.includes("opengateway"))).toEqual([expect.stringContaining(fullLabel)]);
+
+	const narrowRows = s
+		.view(48)
+		.split("\n")
+		.filter(line => line.includes("opengateway"));
+	expect(narrowRows).toHaveLength(1);
+	expect(narrowRows[0]).toContain("…");
+	expect(narrowRows[0]).not.toContain(fullLabel);
+
+	expect(s.view(140)).toBe(wide);
 });
 
 test("f adds a fallback retry, rejects duplicates, Esc cancels without settings changes", async () => {
@@ -289,7 +416,7 @@ test("image role rows use alternative labels, image-only picker filtering, and a
 
 	s.press("f");
 	const picker = s.view(140);
-	expect(picker).toContain("Assign image");
+	expectAssignHeader(s.selector.render(140), "IMAGE", "mdLink", "alternative 2");
 	expect(picker).toContain("img-one");
 	expect(picker).not.toContain("gpt-4o");
 });
@@ -318,8 +445,8 @@ test("role picker shows catalog cost, session rate, filters, pin comparison, and
 
 	// Open executor role picker; beta is preselected and its catalog/rate details render.
 	s.press(down, enter);
+	expectAssignHeader(s.selector.render(140), "EXECUTOR", "accent", "primary model");
 	let picker = s.view(140);
-	expect(picker).toContain("Assign executor");
 	expect(picker).toContain("Catalog $/1M in 2 out 8 · Cache R 0.2 W 3");
 	expect(picker).toContain("Session output: 42.3 tok/s");
 
@@ -347,7 +474,7 @@ test("role picker shows catalog cost, session rate, filters, pin comparison, and
 
 	// Esc backs out to Roles without applying a selection or mutating settings.
 	s.press("z", esc);
-	expect(s.view()).toContain("› executor");
+	expect(s.view()).toContain("›  EXECUTOR");
 	expect(s.selections).toEqual([]);
 	expect(settings.getGlobal("task.agentModelOverrides")?.executor).toBe(id(beta));
 
@@ -478,7 +605,7 @@ test("remapped confirm and cancel take precedence over role shortcuts and picker
 		const s = createSelector(settings);
 		await settle();
 		s.press("j", "k", "f");
-		expect(s.view()).toContain("Assign default");
+		expectAssignHeader(s.selector.render(120), "DEFAULT", "success", "primary model");
 		s.press(...enterText("mini"), "f");
 		await settle();
 		expect(s.selections).toHaveLength(1);
@@ -535,10 +662,11 @@ test("role picker header sanitizes custom role names without changing the edited
 	await settle();
 	for (let i = 0; i < 6; i++) s.press(down);
 	s.press(enter);
-	const raw = s.selector.render(140).join("\n");
+	const rawLines = s.selector.render(140);
+	const raw = rawLines.join("\n");
 	expect(raw).not.toContain("\u001b]52");
 	expect(raw).not.toContain("\u0007");
-	expect(s.view(140)).toContain("Assign evil");
+	expectAssignHeader(rawLines, "evil", "muted", "primary model");
 });
 
 test("role chain picker rejects confirmation after a config reload drops profile ownership", async () => {
