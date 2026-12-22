@@ -38,10 +38,11 @@ describe.skipIf(process.platform === "win32")("installer CI command contract", (
 	for (const suiteExitCode of [0, 71]) {
 		test(`runs binary upgrade regressions before builds and propagates exit ${suiteExitCode}`, async () => {
 			const suite = "scripts/install-tests/install-sh-binary-upgrade.test.ts";
-			for (const tasks of [
-				planTasks(["scripts/install.sh"], []),
-				planTargetedTasks(["scripts/install.sh"], [], [suite]),
-			]) {
+			const plannedTasks = [
+				await planTasks(["scripts/install.sh"], []),
+				await planTargetedTasks(["scripts/install.sh"], [], [suite]),
+			];
+			for (const tasks of plannedTasks) {
 				expect(tasks.find(task => task.key === "install-methods")?.command).toEqual([
 					"bun", "run", "ci:test:install-methods",
 				]);

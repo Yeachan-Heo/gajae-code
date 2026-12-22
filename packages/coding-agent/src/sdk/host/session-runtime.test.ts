@@ -8,6 +8,7 @@ import { deflateSync } from "node:zlib";
 import {
 	Agent,
 	type AgentOptions,
+	type AgentTool,
 	type AgentToolContext,
 	createRunResourceLedger,
 	markNonDispatchedToolEvent,
@@ -236,6 +237,89 @@ test("thinking.set uses the control setter and reports the applied session level
 	}
 });
 
+test("SDK responder negotiation enables headless asks and releases the emitter channel", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "sdk-gate-answer-channel-"));
+	const transport = memoryTransport();
+	const emitter = new BrokerWorkflowGateEmitter(transport.sessionId, new FileGateStore(path.join(cwd, "gates.json")));
+	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+	const api = {
+		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+			handlers.set(event, handler);
+		},
+		sendUserMessage: async () => {},
+	} as unknown as ExtensionAPI;
+	let negotiate: ((connectionId: string, capabilities: readonly string[]) => void) | undefined;
+	let disconnect: ((connectionId: string) => void) | undefined;
+	createSdkSessionRuntimeExtension(api, {
+		agentDir: cwd,
+		ensureBrokerImpl: async () => testBrokerDiscovery,
+		createTransport: async () => ({
+			...transport,
+			onNegotiatedCapabilities(handler) {
+				negotiate = handler;
+				return () => {
+					negotiate = undefined;
+				};
+			},
+			onConnectionClose(handler) {
+				disconnect = handler;
+				return () => {
+					disconnect = undefined;
+				};
+			},
+		}),
+	});
+	const ctx: ExtensionContext = { ...extensionContext(transport.sessionId, cwd), workflowGate: emitter };
+	const tool = new AskTool({
+		cwd,
+		hasUI: false,
+		getSessionId: () => transport.sessionId,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		getWorkflowGateEmitter: () => emitter,
+		settings: Settings.isolated(),
+	});
+	const controller = new AbortController();
+	try {
+		await handlers.get("session_start")!({}, ctx);
+		if (!negotiate || !disconnect) throw new Error("Missing transport lifecycle callbacks");
+		negotiate("observer", [SESSION_HOST_OBSERVER_CAPABILITY]);
+		negotiate("poller", []);
+		expect(tool.description).toContain("No interactive or remote answer channel is available");
+		negotiate("responder", ["gate_responder_v1"]);
+		expect(tool.description).toContain("An interactive or remote answer channel is available");
+		const gateEmitted = Promise.withResolvers<string>();
+		const dispose = emitter.onGateEmitted(gate => gateEmitted.resolve(gate.gate_id));
+		const execution = tool
+			.execute(
+				"sdk-headless-gate",
+				{ questions: [{ id: "confirm", question: "Proceed?", options: [{ label: "Yes" }] }] },
+				controller.signal,
+			)
+			.then(
+				() => "answered",
+				() => "aborted",
+			);
+		const gateId = await gateEmitted.promise;
+		expect(emitter.listPendingGates().map(gate => gate.gate_id)).toContain(gateId);
+		controller.abort();
+		expect(await execution).toBe("aborted");
+		dispose();
+		negotiate("responder-2", ["gate_responder_v1"]);
+		disconnect("responder");
+		expect(emitter.hasRemoteGateAnswerChannel()).toBe(true);
+		disconnect("responder-2");
+		expect(tool.description).toContain("No interactive or remote answer channel is available");
+		negotiate("responder-2", ["gate_responder_v1"]);
+		expect(emitter.hasRemoteGateAnswerChannel()).toBe(true);
+	} finally {
+		controller.abort();
+		await handlers.get("session_shutdown")?.({}, ctx);
+		await rm(cwd, { recursive: true, force: true });
+	}
+	expect(emitter.hasRemoteGateAnswerChannel()).toBe(false);
+});
+
 test.each(["settled", "deadline"] as const)("canonical gate drain warns only when %s wins", async winner => {
 	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-canonical-gate-drain-"));
 	const transport = memoryTransport();
@@ -294,7 +378,7 @@ test.each(["settled", "deadline"] as const)("canonical gate drain warns only whe
 	try {
 		await handlers.get("session_start")!({}, ctx);
 		emitter.onGateEmitted!(gate => gateEmitted.resolve(gate.gate_id));
-		continuation = emitter.emitGate({ stage: "ralplan", kind: "approval", schema: { type: "string" } });
+		continuation = emitter.emitGate({ stage: "deep-interview", kind: "question", schema: { type: "string" } });
 		void continuation.catch(() => {});
 		const gateId = await gateEmitted.promise;
 		expect(gateId).not.toBe("");
@@ -416,8 +500,8 @@ test.each([
 		await handlers.get("session_start")!({}, ctx);
 		emitter.onGateEmitted!(gate => gateEmitted.resolve(gate.gate_id));
 		const continuation = emitter.emitGate({
-			stage: "ralplan",
-			kind: "approval",
+			stage: "deep-interview",
+			kind: "question",
 			schema: { type: "string", enum: ["approve"] },
 		});
 		void continuation.catch(() => {});
@@ -2116,10 +2200,12 @@ describe("SessionSdkSessionRuntime", () => {
 			connectionCapabilities: connectionId =>
 				connectionId === "observer"
 					? new Set([TURN_STREAM_CAPABILITY, SESSION_HOST_OBSERVER_CAPABILITY])
-					: new Set(),
+					: undefined,
 		});
 		await runtime.start();
 		transport.feed("observer", { type: "event_replay", id: "replay", sinceSeq: 0 });
+		transport.feed("unregistered", { type: "event_replay", id: "unregistered", sinceSeq: 0 });
+		expect(runtime.hasRemoteGateAnswerChannel()).toBe(false);
 		runtime.sendFrameToCapabilities([TURN_STREAM_CAPABILITY, SESSION_HOST_OBSERVER_CAPABILITY], {
 			type: "event",
 			kind: "message_update",
@@ -2127,6 +2213,49 @@ describe("SessionSdkSessionRuntime", () => {
 		});
 		expect(transport.sent).toContainEqual({ type: "event", kind: "message_update", payload: {} });
 		await runtime.stop();
+	});
+	test("excludes passive SDK observers from live workflow-gate answer channels", async () => {
+		const transport = memoryTransport();
+		let closeConnection: ((connectionId: string) => void) | undefined;
+		let negotiateCapabilities: ((connectionId: string, capabilities: readonly string[]) => void) | undefined;
+		const hookedTransport: SessionSdkTransport = {
+			...transport,
+			onConnectionClose(handler) {
+				closeConnection = handler;
+				return () => {
+					if (closeConnection === handler) closeConnection = undefined;
+				};
+			},
+			onNegotiatedCapabilities(handler) {
+				negotiateCapabilities = handler;
+				return () => {
+					if (negotiateCapabilities === handler) negotiateCapabilities = undefined;
+				};
+			},
+		};
+		const runtime = new SessionSdkSessionRuntime({ transport: hookedTransport });
+		const availability: boolean[] = [];
+		const disposeListener = runtime.onConnectionStateChanged(() =>
+			availability.push(runtime.hasRemoteGateAnswerChannel()),
+		);
+		await runtime.start();
+		try {
+			if (!closeConnection || !negotiateCapabilities)
+				throw new Error("transport connection callbacks were not registered");
+			expect(runtime.hasRemoteGateAnswerChannel()).toBe(false);
+			negotiateCapabilities("passive-observer", [SESSION_HOST_OBSERVER_CAPABILITY]);
+			expect(runtime.hasRemoteGateAnswerChannel()).toBe(false);
+			negotiateCapabilities("polling-client", []);
+			expect(runtime.hasRemoteGateAnswerChannel()).toBe(false); // empty capabilities = passive client
+			negotiateCapabilities("gate-responder", ["gate_responder_v1"]);
+			expect(runtime.hasRemoteGateAnswerChannel()).toBe(true);
+			closeConnection("gate-responder");
+			expect(runtime.hasRemoteGateAnswerChannel()).toBe(false);
+			expect(availability).toEqual([false, false, false, true, false]);
+		} finally {
+			disposeListener();
+			await runtime.stop();
+		}
 	});
 	test("applies authoritative replay capabilities before live delivery when the native callback lags", async () => {
 		const replayResponse = Promise.withResolvers<SdkFrame>();
@@ -5604,6 +5733,7 @@ async function invocationHarness(
 				  ) => Promise<ClientBridgePermissionOutcome>)
 				| undefined,
 		) => void;
+		setSdkHostTools?: (tools: readonly AgentTool[] | undefined) => void | Promise<void>;
 		sdkControl?: (operation: string, input: Record<string, unknown>) => Promise<unknown>;
 		/** The session's compaction, context clear and active-tool selection, as the control surface calls them. */
 		compact?: () => Promise<void>;
@@ -5744,6 +5874,7 @@ async function invocationHarness(
 			...(hooks.sdkControl ? ["sdkControl"] : []),
 		],
 		...(hooks.setSdkPermissionProvider ? { setSdkPermissionProvider: hooks.setSdkPermissionProvider } : {}),
+		...(hooks.setSdkHostTools ? { setSdkHostTools: hooks.setSdkHostTools } : {}),
 		...(hooks.sdkControl ? { sdkControl: hooks.sdkControl } : {}),
 		...(hooks.compact ? { compact: hooks.compact } : {}),
 		...(hooks.clearContext ? { clearContext: hooks.clearContext } : {}),
@@ -5974,6 +6105,177 @@ test("ordinary asks expose a public pending page and a settling session-bound an
 	} finally {
 		controller.abort();
 		closePendingAsks(sessionId);
+		await harness.stop();
+		await fsPromises.rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("host_tools reverse provider installs and removes tools through the SDK-only host", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "sdk-host-tools-"));
+	let installed: readonly AgentTool[] | undefined;
+	const harness = await invocationHarness("host-tools-session", cwd, {
+		setSdkHostTools: tools => {
+			installed = tools;
+		},
+	});
+	try {
+		const registration = await harness.requestOnSession("host-tools-session", {
+			type: "register_provider",
+			connectionId: "client",
+			capability: "host_tools",
+			definitions: [
+				{
+					name: "host_board",
+					description: "Read the host board.",
+					parameters: { type: "object", properties: { value: { type: "string" } } },
+				},
+			],
+		});
+		expect(registration).toMatchObject({ type: "register_provider_result" });
+		expect(installed?.map(tool => tool.name)).toEqual(["host_board"]);
+
+		const updates: unknown[] = [];
+		const execution = installed![0]!.execute("call-1", { value: "hello" } as never, undefined, update =>
+			updates.push(update),
+		);
+		const invoke = harness
+			.sent("host-tools-session")
+			.find(
+				frame =>
+					frame.type === "reverse_request" &&
+					(frame as { payload?: { method?: string } }).payload?.method === "invoke",
+			) as
+			| {
+					id: string;
+					leaseId: string;
+					payload?: { payload?: unknown };
+			  }
+			| undefined;
+		expect(invoke?.payload?.payload).toMatchObject({
+			toolCallId: "call-1",
+			toolName: "host_board",
+			arguments: { value: "hello" },
+		});
+		const progress = { content: [{ type: "text", text: "working" }] };
+		harness.sendToSession("host-tools-session", {
+			type: "reverse_update",
+			id: invoke!.id,
+			connectionId: "client",
+			leaseId: invoke!.leaseId,
+			update: progress,
+		});
+		for (let attempt = 0; attempt < 100 && updates.length === 0; attempt++) await Bun.sleep(1);
+		expect(updates).toEqual([progress]);
+		harness.sendToSession("host-tools-session", {
+			type: "reverse_response",
+			id: invoke!.id,
+			connectionId: "client",
+			leaseId: invoke!.leaseId,
+			ok: true,
+			result: { content: [{ type: "text", text: "board ok" }] },
+		});
+		await expect(execution).resolves.toEqual({ content: [{ type: "text", text: "board ok" }] });
+
+		harness.sendToSession("host-tools-session", {
+			type: "lease_release",
+			connectionId: "client",
+			leaseId: (registration as unknown as { leaseId: string }).leaseId,
+		});
+		await Promise.resolve();
+		expect(installed).toBeUndefined();
+	} finally {
+		await harness.stop();
+		await fsPromises.rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("SDK-only capability discovery tracks installed host_tools providers", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "sdk-host-tools-capabilities-"));
+	const harness = await invocationHarness("host-tools-capabilities", cwd, {
+		setSdkHostTools: () => {},
+	});
+	const hostToolsCapability = async (): Promise<boolean | undefined> => {
+		const frame = await harness.query("runtime.capabilities", {});
+		return (frame as unknown as { page?: { items?: Array<{ hostTools?: boolean }> } }).page?.items?.[0]?.hostTools;
+	};
+	try {
+		expect(await hostToolsCapability()).toBe(false);
+		const registration = await harness.requestOnSession("host-tools-capabilities", {
+			type: "register_provider",
+			connectionId: "client",
+			capability: "host_tools",
+			definitions: [
+				{
+					name: "host_board",
+					description: "Read the host board.",
+					parameters: { type: "object" },
+				},
+			],
+		});
+		expect(registration).toMatchObject({ type: "register_provider_result" });
+		expect(await hostToolsCapability()).toBe(true);
+		harness.sendToSession("host-tools-capabilities", {
+			type: "lease_release",
+			connectionId: "client",
+			leaseId: (registration as unknown as { leaseId: string }).leaseId,
+		});
+		for (let attempt = 0; attempt < 100 && (await hostToolsCapability()) !== false; attempt++) await Bun.sleep(1);
+		expect(await hostToolsCapability()).toBe(false);
+	} finally {
+		await harness.stop();
+		await fsPromises.rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("session_branch fences stale host_tools reconciliation from a replaced runtime", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "sdk-host-tools-branch-"));
+	const staleInstall = Promise.withResolvers<void>();
+	let installCalls = 0;
+	let installed: readonly AgentTool[] | undefined;
+	const removals: Array<readonly AgentTool[] | undefined> = [];
+	const harness = await invocationHarness("host-tools-branch", cwd, {
+		setSdkHostTools: async tools => {
+			if (tools !== undefined) {
+				installCalls += 1;
+				if (installCalls === 1) {
+					await staleInstall.promise;
+					return;
+				}
+				installed = tools;
+				return;
+			}
+			removals.push(tools);
+			installed = tools;
+		},
+	});
+	try {
+		void harness
+			.requestOnSession("host-tools-branch", {
+				type: "register_provider",
+				connectionId: "client",
+				capability: "host_tools",
+				definitions: [{ name: "host_old", description: "Old host tool.", parameters: { type: "object" } }],
+			})
+			.catch(() => undefined);
+		for (let attempt = 0; attempt < 200 && installCalls === 0; attempt++) await Bun.sleep(5);
+		expect(installCalls).toBe(1);
+
+		await harness.branch("host-tools-branch");
+		const successor = await harness.requestOnSession("host-tools-branch", {
+			type: "register_provider",
+			connectionId: "client",
+			capability: "host_tools",
+			definitions: [{ name: "host_new", description: "New host tool.", parameters: { type: "object" } }],
+		});
+		expect(successor).toMatchObject({ type: "register_provider_result" });
+		expect(installed?.map(tool => tool.name)).toEqual(["host_new"]);
+
+		staleInstall.resolve();
+		await Bun.sleep(20);
+		expect(installed?.map(tool => tool.name)).toEqual(["host_new"]);
+		expect(removals).toEqual([]);
+	} finally {
+		staleInstall.resolve();
 		await harness.stop();
 		await fsPromises.rm(cwd, { recursive: true, force: true });
 	}
@@ -12469,10 +12771,12 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 				sessionId: transport.sessionId,
 			});
 			let executionBlocked: { resolve: () => void } | undefined;
+			const preflightAccepted = Promise.withResolvers<void>();
 			const harness = await invocationHarness("abort-after-preflight-accept", cwd, {
 				sendUserMessage: async (_content, options) => {
 					// Accept the preflight (triggering durable write), then block on execution
 					await options?.onPreflightAcceptCommit?.();
+					preflightAccepted.resolve();
 					await new Promise<void>(resolve => {
 						executionBlocked = { resolve };
 					});
@@ -12491,8 +12795,8 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 			});
 			// Start the prompt (this triggers sendUserMessage which accepts the preflight)
 			void harness.control("turn.prompt", { text: "original" });
-			// Give the preflight time to be accepted and row persisted
-			await Bun.sleep(50);
+			// Wait for the durable acceptance to commit before aborting.
+			await preflightAccepted.promise;
 			// Abort while the preflight is accepted but execution hasn't started.
 			// The fix ensures preflightsCancelledByAbort tracks actual cancellations
 			// (the boolean return value from cancelPreflight), so the row settles as
@@ -12541,10 +12845,12 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 				sessionId: transport.sessionId,
 			});
 			let agentStartEmitted = false;
+			const preflightAccepted = Promise.withResolvers<void>();
 			const harness = await invocationHarness("abort-after-agent-start", cwd, {
 				sendUserMessage: async (_content, options) => {
 					// Accept the preflight (triggering durable write)
 					await options?.onPreflightAcceptCommit?.();
+					preflightAccepted.resolve();
 					// Wait for agent_start to be emitted
 					await new Promise<void>(resolve => {
 						const checkInterval = setInterval(() => {
@@ -12570,8 +12876,8 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 			});
 			// Start the prompt (this triggers sendUserMessage which accepts the preflight)
 			void harness.control("turn.prompt", { text: "original" });
-			// Give the preflight time to be accepted
-			await Bun.sleep(50);
+			// Wait for the durable acceptance to commit before emitting agent_start.
+			await preflightAccepted.promise;
 			// Emit agent_start to simulate execution starting
 			agentStartEmitted = true;
 			await harness.emit("agent_start");
@@ -13311,6 +13617,47 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 			// renewed lease while their cumulative duration exceeds the original.
 			for (let i = 0; i < 3; i += 1) {
 				await harness.emit("tool_execution_start");
+				await Bun.sleep(800);
+			}
+			const midRun = await harness.query("turn.prompt_status", ids);
+			expect(midRun.result?.status).not.toBe("failed");
+			await harness.emit("agent_end", { messages: [{ role: "assistant", content: "completed" }] });
+			const final = await harness.query("turn.prompt_status", ids);
+			expect(final.result?.status).toBe("terminal_ok");
+			await harness.stop();
+		} finally {
+			await Bun.sleep(50);
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+	test("tool execution updates renew the prompt deadline", async () => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-renew-tool-update-"));
+		try {
+			const renewalSettings = {
+				get: (key: string) =>
+					key === "sdk.promptDeadlineMs" ? 2_000 : key === "sdk.promptMaxRuntimeMs" ? 60_000 : undefined,
+			} as unknown as Settings;
+			const harness = await invocationHarness("renew-tool-update", cwd, {
+				settings: renewalSettings,
+				sendUserMessage: async (_content, options) => {
+					await options?.onPreflightAcceptCommit?.();
+					await neverSettlingPromise();
+				},
+			});
+			const submitted = await harness.control("turn.prompt", { text: "long tool" });
+			expect(submitted.ok).toBe(true);
+			await harness.emit("agent_start");
+			const ids = { commandId: submitted.result?.commandId, turnId: submitted.result?.turnId };
+			// Progress updates past the initial 2s lease keep the prompt alive while
+			// their cumulative duration exceeds that original lease.
+			for (let i = 0; i < 3; i += 1) {
+				await harness.emit("tool_execution_update", {
+					type: "tool_execution_update",
+					toolCallId: "call-1",
+					toolName: "host_board",
+					args: {},
+					partialResult: { content: [{ type: "text", text: `chunk-${i}` }] },
+				});
 				await Bun.sleep(800);
 			}
 			const midRun = await harness.query("turn.prompt_status", ids);
@@ -15885,4 +16232,70 @@ describe("gateway prompt lifecycle attribution across host-initiated runs", () =
 			await rm(cwd, { recursive: true, force: true });
 		}
 	});
+});
+
+test("execution-approval gates reject both workflow.plan_approve and unverified gate_answer", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-execution-gate-alias-"));
+	const pending = new Map<string, ReturnType<typeof Promise.withResolvers<Record<string, unknown>>>>();
+	const transport = memoryTransport(frame => {
+		if (frame.type === "control_response" && typeof frame.id === "string") {
+			pending.get(frame.id)?.resolve(frame);
+			pending.delete(frame.id);
+		}
+	});
+	const emitter = new BrokerWorkflowGateEmitter(transport.sessionId, new FileGateStore(path.join(cwd, "gates.json")));
+	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+	const api = {
+		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+			handlers.set(event, handler);
+		},
+		sendUserMessage: async () => {},
+	} as unknown as ExtensionAPI;
+	const ctx: ExtensionContext = { ...extensionContext(transport.sessionId, cwd), workflowGate: emitter };
+	const gateEmitted = Promise.withResolvers<string>();
+	const continuation = emitter.emitGate({
+		stage: "ralplan",
+		kind: "approval",
+		schema: { type: "string", enum: ["approve"] },
+	});
+	void continuation.catch(() => {});
+	try {
+		createSdkSessionRuntimeExtension(api, {
+			agentDir: cwd,
+			createTransport: async () => transport,
+			ensureBrokerImpl: async () => testBrokerDiscovery,
+		});
+		await handlers.get("session_start")!({}, ctx);
+		emitter.onGateEmitted!(gate => gateEmitted.resolve(gate.gate_id));
+		const gateId = await gateEmitted.promise;
+		const ask = async (id: string, operation: "workflow.gate_answer" | "workflow.plan_approve", input: unknown) => {
+			const response = Promise.withResolvers<Record<string, unknown>>();
+			pending.set(id, response);
+			transport.feed("client", {
+				type: "control_request",
+				id,
+				operation,
+				input,
+			} as SdkFrame);
+			return await response.promise;
+		};
+		expect(
+			await ask("plan-approve", "workflow.plan_approve", {
+				id: gateId,
+				choice: "approve",
+				expectedSessionId: transport.sessionId,
+			}),
+		).toMatchObject({ ok: false, error: { code: "operation_prohibited" } });
+		expect(
+			await ask("gate-answer", "workflow.gate_answer", {
+				id: gateId,
+				response: "approve",
+				expectedSessionId: transport.sessionId,
+			}),
+		).toMatchObject({ ok: false, error: { code: "operation_prohibited" } });
+	} finally {
+		emitter.fence();
+		await handlers.get("session_shutdown")?.({}, ctx);
+		await rm(cwd, { recursive: true, force: true });
+	}
 });

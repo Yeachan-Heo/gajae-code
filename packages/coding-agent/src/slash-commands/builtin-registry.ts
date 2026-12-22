@@ -311,7 +311,7 @@ function providerSetupUsage(): string {
 	return [
 		"Provider onboarding",
 		"Presets: /provider add --preset <id> [--force]",
-		"Preset IDs and aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, requesty, llmtr, worldrouter, teamorouter, atlara, airub, straitly, impact-relay, hopscotch, morse, and kunavo.",
+		"Preset IDs and aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, requesty, llmtr, worldrouter, teamorouter, atlara, aigrow, airub, straitly, impact-relay, hopscotch, morse, kunavo, bf16, and xindu.",
 		`API providers: ${MODEL_ONBOARDING_API_PROVIDER_COMMAND} [--force]`,
 		`Available presets:\n${formatProviderPresetList()}`,
 		"Credential status: /provider status",
@@ -742,6 +742,26 @@ function formatModelAssignmentSuccess(
 	return `${targetId} agent model set to ${selector}.`;
 }
 
+async function switchSessionPreset(runtime: SlashCommandRuntime, presetName: string): Promise<SlashCommandResult> {
+	try {
+		const { session, settings } = runtime;
+		const { modelRegistry } = session;
+		const profileLabel = formatModelProfileDisplayLabel(
+			modelRegistry.getModelProfile(presetName) ?? { name: presetName },
+		);
+		session.markUserModelSelection();
+		await session.withSdkControlMutation(() =>
+			activateModelProfile({ session, modelRegistry, settings, profileName: presetName }, { persistDefault: false }),
+		);
+		await runtime.output(`Model profile: ${profileLabel}`);
+		await runtime.notifyTitleChanged?.();
+		await runtime.notifyConfigChanged?.();
+		return commandConsumed();
+	} catch (err) {
+		return usage(`Failed to activate model profile: ${errorMessage(err)}`, runtime);
+	}
+}
+
 function modelSelectionUsage(runtime: SlashCommandRuntime, currentModelLine?: string): string {
 	return [
 		currentModelLine,
@@ -757,8 +777,18 @@ function modelSelectionUsage(runtime: SlashCommandRuntime, currentModelLine?: st
 /** Opt into the paste-a-code OAuth login for browsers that cannot reach this machine. */
 const MANUAL_LOGIN_FLAG = "--manual";
 
-const EFFORT_COMMAND_INPUT_HINT = "[inherit|off|minimal|low|medium|high|xhigh|max]";
-const EFFORT_COMMAND_ACCEPTED_VALUES = ["inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const EFFORT_COMMAND_INPUT_HINT = "[inherit|off|minimal|low|medium|high|xhigh|max|persistent]";
+const EFFORT_COMMAND_ACCEPTED_VALUES = [
+	"inherit",
+	"off",
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max",
+	"persistent",
+] as const;
 
 function effortCommandUsage(prefix?: string): string {
 	return [prefix, `Usage: /effort ${EFFORT_COMMAND_INPUT_HINT}`]
@@ -1227,31 +1257,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 				// including `/model default <preset>`, remain ordinary assignments.
 				if (parsedArgs.targetId === "default" && !parsedArgs.hasExplicitTarget) {
 					const presetName = resolvePresetSelector(modelId, runtime.session.modelRegistry);
-					if (presetName) {
-						try {
-							const profileLabel = formatModelProfileDisplayLabel(
-								runtime.session.modelRegistry.getModelProfile(presetName) ?? { name: presetName },
-							);
-							runtime.session.markUserModelSelection();
-							await runtime.session.withSdkControlMutation(() =>
-								activateModelProfile(
-									{
-										session: runtime.session,
-										modelRegistry: runtime.session.modelRegistry,
-										settings: runtime.settings,
-										profileName: presetName,
-									},
-									{ persistDefault: false },
-								),
-							);
-							await runtime.output(`Model profile: ${profileLabel}`);
-							await runtime.notifyTitleChanged?.();
-							await runtime.notifyConfigChanged?.();
-							return commandConsumed();
-						} catch (err) {
-							return usage(`Failed to activate model profile: ${errorMessage(err)}`, runtime);
-						}
-					}
+					if (presetName) return switchSessionPreset(runtime, presetName);
 				}
 				const observedOwnership = readDurableModelProfileOwnership(runtime.settings);
 				const resolution = await resolveModelCommandSelection(runtime, modelId);
@@ -1369,6 +1375,26 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 			}
 			runtime.ctx.showModelSelector();
 			runtime.ctx.editor.setText("");
+		},
+	},
+	{
+		name: "modelpreset",
+		description: "Switch to a saved model preset for this session",
+		acp: false,
+		handleTui: async (_command, runtime) => {
+			const { ctx } = runtime;
+			ctx.editor.setText("");
+			const names = [...ctx.session.modelRegistry.getModelProfiles().values()]
+				.filter(profile => profile.source === "user")
+				.map(profile => profile.name)
+				.sort();
+			if (!names.length) {
+				ctx.showStatus("No model presets saved. Open /model and press F2 to create one.");
+				return;
+			}
+			const picked = await ctx.showHookSelector("Switch to model preset", names);
+			if (picked === undefined) return;
+			return switchSessionPreset(toSlashCommandRuntime(runtime), picked);
 		},
 	},
 	{

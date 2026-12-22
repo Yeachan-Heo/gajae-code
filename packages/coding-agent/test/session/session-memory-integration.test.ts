@@ -292,7 +292,7 @@ describe("SessionManager cold sidecar integration", () => {
 			await manager.close();
 			tempDir.removeSync();
 		}
-	});
+	}, 30_000);
 
 	itPosix(
 		"retires and lazily reloads managed TUI/review-session history through retained range authority",

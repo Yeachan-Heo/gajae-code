@@ -3,8 +3,11 @@ import { AUTOROUTING_INACTIVE_WARNING } from "../../config/autorouting-contract"
 import { isFileLockAcquireTimeout } from "../../config/file-lock";
 import { findOperatorMessage } from "../../session/operator-error-message";
 import {
+	EXECUTION_APPROVAL_PROOF_FIELD,
+	markVerifiedExecutionApproval,
 	SecureLocalGrantReplayFence,
 	secureLocalFrameOperation,
+	verifyExecutionApprovalFrame,
 	verifySecureLocalFrame,
 } from "../secure-local-controls";
 import { redactBrokerRuntimeCapabilities, redactObservedRequestContent } from "./control/runtime-gate";
@@ -12,7 +15,12 @@ import { clearSessionOutboundRedact, type EventFrame, type EventReplayGap, Sessi
 import { isAutoroutingInactive } from "./internal-autorouting-state";
 import { RESPONSE_CEILING_BYTES } from "./query/handlers";
 import { awaitHostRegistrationTestHold } from "./registration-test-hold";
-import { type ProviderLease, ReverseLeaseError, ReverseLeaseRuntime } from "./reverse-leases";
+import {
+	type ProviderDefinitionRegistration,
+	type ProviderLease,
+	ReverseLeaseError,
+	ReverseLeaseRuntime,
+} from "./reverse-leases";
 import type { BrokerIndexWriter, HostEndpointAdapters, SdkFrame } from "./types";
 
 export type SdkRequestObserver = (kind: "control" | "query", connectionId: string, frame: SdkFrame) => void;
@@ -89,8 +97,12 @@ export interface SessionSdkHostOptions extends HostEndpointAdapters {
 		response: SdkFrame,
 		outcome: "written" | "rejected" | "dropped",
 	) => void | Promise<void>;
-	installProviderDefinitions?: (capability: string, definitions: unknown) => void;
-	onProviderDefinitionsRemoved?: (capability: string) => void;
+	installProviderDefinitions?: (
+		capability: string,
+		definitions: unknown,
+		registration: ProviderDefinitionRegistration,
+	) => void | Promise<void>;
+	onProviderDefinitionsRemoved?: (capability: string) => void | Promise<void>;
 	onReverseCancel?: (requestId: string, reason: "provider_disconnected" | "lease_released") => void;
 	/** Best-effort capabilities mirrored from the native transport for out-of-band consumers. */
 	connectionCapabilities?: (connectionId: string) => ReadonlySet<string> | undefined;
@@ -146,6 +158,13 @@ export const TURN_STREAM_COMPACT_CAPABILITY = "turn_stream_compact_v1";
  * work: the connection does not count as demand for the host's lifetime.
  */
 export const SESSION_HOST_OBSERVER_CAPABILITY = "session_host_observer_v1";
+/**
+ * Capability required by SDK clients that can answer workflow gates (autoresearch asks,
+ * ralplan approvals, etc.). Passive clients that only poll `turn.result` or similar
+ * query endpoints must not negotiate this capability.
+ */
+export const GATE_RESPONDER_CAPABILITY = "gate_responder_v1";
+export const EXECUTION_APPROVAL_RESPONDER_CAPABILITY = "execution_approval_responder_v1";
 /**
  * Opts notification adapters into positioned-only delivery for matching live
  * effects: the host excludes a negotiating connection from the raw native leg
@@ -323,6 +342,7 @@ export class SessionSdkHost {
 	readonly reverse: ReverseLeaseRuntime;
 	readonly #options: SessionSdkHostOptions;
 	readonly #secureLocalGrants = new SecureLocalGrantReplayFence();
+	readonly #executionApprovalGrants = new SecureLocalGrantReplayFence();
 	#started = false;
 	#stopping = false;
 	#dispatches = 0;
@@ -388,8 +408,8 @@ export class SessionSdkHost {
 		return this.reverse.getInstalledDefinitions(capability);
 	}
 	/** Release reverse leases after the transport reports a WebSocket disconnect. */
-	handleDisconnect(connectionId: string): void {
-		this.reverse.disconnect(connectionId);
+	handleDisconnect(connectionId: string): void | Promise<void> {
+		return this.reverse.disconnect(connectionId);
 	}
 	/** Route malformed transport bytes through the host's structured protocol-error seam. */
 	handleMalformedFrame(connectionId: string, message: string): void {
@@ -769,6 +789,29 @@ export class SessionSdkHost {
 					return;
 				}
 			}
+			if (Object.hasOwn(frame, EXECUTION_APPROVAL_PROOF_FIELD)) {
+				const grant =
+					typeof connectionId === "string" &&
+					connectionId.length > 0 &&
+					frame.connectionId === connectionId &&
+					this.#options.secureLocalAuthority &&
+					verifyExecutionApprovalFrame(this.#options.secureLocalAuthority, this.#options.token, frame)
+						? this.#executionApprovalGrants.consume(frame, EXECUTION_APPROVAL_PROOF_FIELD)
+						: "rejected";
+				if (grant !== "accepted") {
+					await this.#send(connectionId, {
+						type: "control_response",
+						id: typeof frame.id === "string" ? frame.id : "",
+						ok: false,
+						error: {
+							code: "operation_prohibited",
+							message: "Execution approval requires an exact authenticated grant.",
+						},
+					});
+					return;
+				}
+				if (frame.type === "control_request") markVerifiedExecutionApproval(frame as Record<string, unknown>);
+			}
 			const admissionFrame = sensitive
 				? { type: frame.type, id: frame.id, operation: frame.operation, query: frame.query }
 				: frame;
@@ -960,7 +1003,7 @@ export class SessionSdkHost {
 					requireConnection(connectionId, frame);
 					const capability = requiredString(frame, "capability");
 					if (!has(frame, "definitions")) throw invalidFrame("definitions is required.");
-					const lease = this.reverse.registerProvider(
+					const lease = await this.reverse.registerProvider(
 						connectionId,
 						capability,
 						frame.definitions,
@@ -985,8 +1028,16 @@ export class SessionSdkHost {
 				case "lease_release": {
 					requireConnection(connectionId, frame);
 					const handoffTo = optionalString(frame, "handoffTo");
-					const lease = this.reverse.release(connectionId, requiredString(frame, "leaseId"), handoffTo);
+					const lease = await this.reverse.release(connectionId, requiredString(frame, "leaseId"), handoffTo);
 					await this.#send(connectionId, leaseState(undefined, lease));
+					break;
+				}
+				case "reverse_update": {
+					const id = requiredString(frame, "id");
+					requireConnection(connectionId, frame);
+					const leaseId = requiredString(frame, "leaseId");
+					if (!has(frame, "update")) throw invalidFrame("update is required.");
+					this.reverse.update(connectionId, id, leaseId, frame.update);
 					break;
 				}
 				case "reverse_response": {

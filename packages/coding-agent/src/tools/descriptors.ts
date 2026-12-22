@@ -12,6 +12,7 @@ import {
 	validateDeferredTodoArguments,
 } from "./descriptor-validation";
 import {
+	askToolDescriptionForSession,
 	evalToolDescriptionForSession,
 	renderTaskDescription,
 	searchToolDescriptionForSession,
@@ -288,14 +289,39 @@ export interface ToolDiscoverySettingsSource {
 export function resolveEffectiveDiscoveryMode(
 	settings: ToolDiscoverySettingsSource,
 	explicitMcpConfigPath?: string,
+	mcpCatalogSourceAvailable = true,
 ): EffectiveToolDiscoveryMode {
 	const configured = settings.get("tools.discoveryMode");
-	if (configured !== "off") return configured === "mcp-only" ? "mcp-only" : "all";
-	return settings.get("mcp.discoveryMode") || explicitMcpConfigPath !== undefined ? "mcp-only" : "off";
+	if (configured !== "off" && configured !== "mcp-only") return "all";
+	if (explicitMcpConfigPath !== undefined) return "mcp-only";
+	// MCP-only discovery defers a catalog behind `search_tool_bm25`; without a source for that
+	// catalog the search tool is a dead schema, so the mode collapses to "off".
+	if (!mcpCatalogSourceAvailable) return "off";
+	return configured === "mcp-only" || settings.get("mcp.discoveryMode") ? "mcp-only" : "off";
+}
+
+/**
+ * Whether an MCP catalog can reach a session without an exact config path: conventional
+ * autoload when the session may autoload, a supplied/inherited manager, or MCP bridge tools
+ * the caller passed inline. Canonical sub-sessions never autoload, so they must pass
+ * `conventionalAutoloadAllowed: false` and rely only on what they actually receive.
+ */
+export function hasMcpCatalogSource(source: {
+	enableMcpAutoload?: boolean;
+	hasSuppliedMcpManager: boolean;
+	hasInlineMcpBridgeTools?: boolean;
+	conventionalAutoloadAllowed?: boolean;
+}): boolean {
+	const conventionalAutoloadAvailable =
+		(source.conventionalAutoloadAllowed ?? true) && source.enableMcpAutoload !== false;
+	return conventionalAutoloadAvailable || source.hasSuppliedMcpManager || source.hasInlineMcpBridgeTools === true;
 }
 
 function resolveDiscoveryActive(session: ToolSession): boolean {
-	return resolveEffectiveDiscoveryMode(session.settings, session.mcpConfigPath) !== "off";
+	return (
+		resolveEffectiveDiscoveryMode(session.settings, session.mcpConfigPath, session.mcpCatalogSourceAvailable) !==
+		"off"
+	);
 }
 
 function defaultAvailabilityContext(session: ToolSession): ToolAvailabilityContext {
@@ -309,7 +335,49 @@ function defaultAvailabilityContext(session: ToolSession): ToolAvailabilityConte
 	};
 }
 
+/**
+ * Built-in tools a confined session may use. Each keeps its file access beneath the root
+ * (pinned walk, sandboxed walk worker, or the sandboxed shell) or touches no files. A tool
+ * not listed here, including any added later, is unavailable until it is audited:
+ * bisect, ssh, github, recipe, and debug run host processes in the root; browser and
+ * computer drive host applications; eval, python, and lsp run unsandboxed interpreters
+ * or servers; skill and skill_discovery read skill trees outside the root; irc reaches
+ * agents outside this session; move_session would re-resolve the root by a name the
+ * confined shell can swap for a symlink.
+ */
+export const CONFINED_SESSION_TOOL_NAMES: ReadonlySet<string> = new Set([
+	"read",
+	"write",
+	"edit",
+	"bash",
+	"search",
+	"find",
+	"ast_grep",
+	"ast_edit",
+	"monitor",
+	"job",
+	"task",
+	"subagent",
+	"todo_write",
+	"ask",
+	"calc",
+	"render_mermaid",
+	"checkpoint",
+	"rewind",
+	"cron",
+	"web_search",
+	"telegram_send",
+	"search_tool_bm25",
+	"goal",
+	"report_issue",
+	"yield",
+	"report_finding",
+	"report_metric",
+	"resolve",
+]);
+
 function availableFor(name: string, session: ToolSession, context = defaultAvailabilityContext(session)): boolean {
+	if (session.filesystemRoot !== undefined && !CONFINED_SESSION_TOOL_NAMES.has(name)) return false;
 	if (name === "goal") return context.goalEnabled === true;
 	if (name === "move_session") return typeof session.rescopeSessionCwd === "function";
 	if (context.goalStateToolNames?.includes(name)) return context.goalEnabled === true;
@@ -411,6 +479,7 @@ const loaders: Record<string, Loader> = {
 				registerSessionCleanup: (cleanup: () => Promise<void> | void) => {
 					return session.registerSessionCleanup?.(cleanup);
 				},
+				getFilesystemRoot: () => session.filesystemRoot,
 				assertEvalExecutionAllowed: () => session.assertEvalExecutionAllowed?.(),
 				trackEvalExecution: <T>(execution: Promise<T>, abortController: AbortController) =>
 					session.trackEvalExecution?.(execution, abortController) ?? execution,
@@ -544,6 +613,7 @@ const names: Array<[name: string, label: string, summary: string | undefined, lo
 	];
 
 const sessionDescriptions: Readonly<Record<string, ToolDescriptorMetadata["descriptionForSession"]>> = {
+	ask: askToolDescriptionForSession,
 	eval: evalToolDescriptionForSession,
 	search: searchToolDescriptionForSession,
 	task: renderTaskDescription,

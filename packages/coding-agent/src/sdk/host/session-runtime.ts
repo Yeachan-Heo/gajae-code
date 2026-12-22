@@ -139,14 +139,18 @@ import {
 } from "./control/runtime-gate";
 import { ExternalPermissionRuntime } from "./external-permissions";
 import {
+	EXECUTION_APPROVAL_RESPONDER_CAPABILITY,
+	GATE_RESPONDER_CAPABILITY,
 	SessionSdkHost,
 	type SessionSdkHostOptions,
 	TURN_STREAM_CAPABILITY,
 	TURN_STREAM_COMPACT_CAPABILITY,
 } from "./host";
+import { createHostToolAdapters, normalizeHostToolDefinitions } from "./host-tools";
 import { clearAutoroutingInactive, isAutoroutingInactive, markAutoroutingInactive } from "./internal-autorouting-state";
 import { PromptImageUploadStore, retirePromptImageReservation } from "./prompt-image-upload";
 import { CursorRegistry, QueryHandlers, RevisionStore, type SessionSurface } from "./query";
+import type { ProviderDefinitionRegistration } from "./reverse-leases";
 import { createSdkRunCapability } from "./sdk-run-capability";
 import {
 	createSdkCapabilities,
@@ -580,6 +584,7 @@ export class SessionSdkSessionRuntime {
 	readonly #capabilitiesDisposer?: () => void;
 	#transportStarted = false;
 	#transportStartPromise?: Promise<{ url: string }>;
+	readonly #connectionStateListeners = new Set<() => void>();
 
 	constructor(options: SessionSdkRuntimeOptions) {
 		this.transport = options.transport;
@@ -629,6 +634,7 @@ export class SessionSdkSessionRuntime {
 							connectionId,
 							new Set([...(this.#connectionCapabilities.get(connectionId) ?? []), ...frame.capabilities]),
 						);
+						this.#notifyConnectionStateChanged();
 					}
 					handler(connectionId, frame);
 				}),
@@ -639,6 +645,7 @@ export class SessionSdkSessionRuntime {
 			for (const controller of this.#btwControllers.get(connectionId) ?? []) controller.abort();
 			options.onDisconnected?.(connectionId);
 			this.host.handleDisconnect(connectionId);
+			this.#notifyConnectionStateChanged();
 		});
 		this.#capabilitiesDisposer = options.transport.onNegotiatedCapabilities?.((connectionId, negotiated) => {
 			if (options.connectionCapabilities && this.#connectionCapabilitiesProvider(connectionId) === undefined) return;
@@ -647,6 +654,7 @@ export class SessionSdkSessionRuntime {
 				connectionId,
 				new Set([...(this.#connectionCapabilities.get(connectionId) ?? []), ...negotiated]),
 			);
+			this.#notifyConnectionStateChanged();
 		});
 		this.#malformedDisposer = options.transport.onMalformedFrame?.((connectionId, message) => {
 			this.host.handleMalformedFrame(connectionId, message);
@@ -793,7 +801,7 @@ export class SessionSdkSessionRuntime {
 			} catch (cleanupError) {
 				hostError = cleanupError;
 			}
-			this.host.reverse.dispose();
+			await this.host.reverse.dispose();
 			this.#transportStarted = false;
 			if (hostError !== undefined)
 				throw new AggregateError([error, hostError], "SDK runtime startup cleanup failed.");
@@ -820,7 +828,7 @@ export class SessionSdkSessionRuntime {
 		} catch (error) {
 			hostError = error;
 		} finally {
-			this.host.reverse.dispose();
+			await this.host.reverse.dispose();
 		}
 		this.#transportStarted = false;
 		try {
@@ -830,6 +838,49 @@ export class SessionSdkSessionRuntime {
 			throw error;
 		}
 		if (hostError !== undefined) throw hostError;
+	}
+
+	/**
+	 * Returns whether any connected client has the gate-responder capability,
+	 * indicating that workflow gates (autoresearch asks, ralplan approvals) can be answered.
+	 * Passive clients that only poll query endpoints do not negotiate this capability.
+	 */
+	hasRemoteGateAnswerChannel(): boolean {
+		return [...this.#connectionIds].some(
+			connectionId => this.#connectionCapabilitiesProvider(connectionId)?.has(GATE_RESPONDER_CAPABILITY) === true,
+		);
+	}
+
+	hasExecutionApprovalAnswerChannel(): boolean {
+		return [...this.#connectionIds].some(
+			connectionId =>
+				this.#connectionCapabilitiesProvider(connectionId)?.has(EXECUTION_APPROVAL_RESPONDER_CAPABILITY) === true,
+		);
+	}
+
+	/**
+	 * Register a listener that is called immediately and whenever the set of connected clients or their
+	 * capabilities changes. This allows callers to monitor whether a gate-answer channel
+	 * becomes available or unavailable.
+	 */
+	onConnectionStateChanged(listener: () => void): () => void {
+		this.#connectionStateListeners.add(listener);
+		try {
+			listener();
+		} catch (error) {
+			logger.warn("Connection state listener threw", { error });
+		}
+		return () => this.#connectionStateListeners.delete(listener);
+	}
+
+	#notifyConnectionStateChanged(): void {
+		for (const listener of this.#connectionStateListeners) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("Connection state listener threw", { error });
+			}
+		}
 	}
 
 	async registerWithBroker(writer: BrokerIndexWriter): Promise<void> {
@@ -2833,6 +2884,7 @@ async function resolveSdkWorkflowGate(
 	expectedSessionId: string | undefined,
 	idempotencyKey: string,
 	canResolve: () => boolean,
+	options: { executionApprovalVerified?: boolean } = {},
 ): Promise<unknown> {
 	if (!canResolve())
 		throw Object.assign(new Error("Workflow gate is no longer answerable."), { code: "resource_gone" });
@@ -2854,7 +2906,22 @@ async function resolveSdkWorkflowGate(
 		typeof clearPreparedTerminalization !== "function"
 	)
 		throw Object.assign(new Error("Workflow gates are unavailable for this session."), { code: "resource_gone" });
+	const pendingGate = workflowGate.listPendingGates?.().find(gate => gate.gate_id === id);
+	const executionApprovalGate =
+		pendingGate !== undefined &&
+		((pendingGate.stage === "deep-interview" && pendingGate.kind === "execution") ||
+			(pendingGate.stage === "ralplan" && pendingGate.kind === "approval"));
+	if (executionApprovalGate && options.executionApprovalVerified !== true) {
+		throw Object.assign(
+			new Error("Execution approval gates require authenticated human-origin proof from a trusted local client."),
+			{ code: "operation_prohibited" },
+		);
+	}
 	const response = { gate_id: id, answer, idempotency_key: idempotencyKey };
+	const resolutionOptions =
+		executionApprovalGate && options.executionApprovalVerified === true
+			? { resolutionOrigin: { kind: "human_approval" as const, channel: "sdk" as const } }
+			: undefined;
 	return await withWorkflowGateTransaction(workflowGate, id, async () => {
 		if (!canResolve())
 			throw Object.assign(new Error("Workflow gate is no longer answerable."), { code: "resource_gone" });
@@ -2878,7 +2945,7 @@ async function resolveSdkWorkflowGate(
 		if (!prepareTerminalization.call(workflowGate, id, "not_published", proofOwner))
 			throw Object.assign(new Error("Workflow gate is no longer answerable."), { code: "resource_gone" });
 		try {
-			const resolution = await resolveGate.call(workflowGate, response);
+			const resolution = await resolveGate.call(workflowGate, response, resolutionOptions);
 			if ((resolution as { status?: unknown }).status === "rejected")
 				clearPreparedTerminalization.call(workflowGate, id, proofOwner);
 			return resolution;
@@ -5007,7 +5074,7 @@ function createControlSurface(
 			);
 		},
 		answerAsk: (requestId, answer) => answerPendingAsk(ctx.sessionManager.getSessionId(), requestId, answer),
-		answerGate: async (id, response, expectedSessionId, idempotencyKey) =>
+		answerGate: async (id, response, expectedSessionId, idempotencyKey, gateOptions) =>
 			await trackGateResolution(
 				resolveSdkWorkflowGate(
 					ctx,
@@ -5017,6 +5084,7 @@ function createControlSurface(
 					expectedSessionId,
 					idempotencyKey ?? id,
 					canResolveGate,
+					gateOptions,
 				),
 			),
 		approvePlan: async (id, choice, expectedSessionId) =>
@@ -5340,7 +5408,7 @@ function quiescingFrame(frame: Record<string, unknown>): Record<string, unknown>
 	if (frame.type === "session_activate")
 		return { type: "session_activate_result", id, ok: false, status: "authority_unavailable", error };
 	if (frame.type === "register_provider") return { type: "register_provider_result", id, ok: false, error };
-	if (frame.type === "reverse_response")
+	if (frame.type === "reverse_response" || frame.type === "reverse_update")
 		return { type: "transport_error", id, code: error.code, message: error.message };
 	if (frame.type === "provider_heartbeat" || frame.type === "lease_release")
 		return { type: "transport_error", code: "session_quiescing", message: error.message };
@@ -5525,6 +5593,8 @@ export function createIdleReleaseHandler(options: {
 
 /** Install a complete SDK host for a session when notifications are inactive. */
 export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: CreateSdkSessionRuntimeOptions): void {
+	let sdkRuntimeGeneration = 0;
+	let retireProviderInstallations: (() => void) | undefined;
 	const acceptedImages = new Map<
 		string,
 		{
@@ -7277,6 +7347,11 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		if (acceptedQueueCancellations.size > 0) await disposeAcceptedQueueCancellations();
 		completeImageCleanups();
 		if (active) return;
+		const runtimeGeneration = ++sdkRuntimeGeneration;
+		let providerInstallationsRetired = false;
+		retireProviderInstallations = () => {
+			providerInstallationsRetired = true;
+		};
 		const sessionId = ctx.sessionManager.getSessionId();
 		const stateRoot = path.join(ctx.cwd, ".gjc", "state");
 		const token = crypto.randomBytes(24).toString("base64url");
@@ -7624,7 +7699,11 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			onDeadlineExceeded: async (_correlation, signal, isCurrent) => {
 				// Project `.gjc` files are not an opt-in. The shared helper reads the
 				// user/global layer and runtime overrides only (#5583).
-				await autosaveWorktreeOnPromptDeadline(ctx.cwd, options.settings, { isCurrent, signal });
+				await autosaveWorktreeOnPromptDeadline(ctx.cwd, options.settings, {
+					isCurrent,
+					signal,
+					confined: ctx.sessionManager.isFilesystemConfined?.() === true,
+				});
 			},
 			onExpired: correlation => {
 				// The manager invokes retirement only after confirmed settlement and
@@ -7706,6 +7785,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			steerStatusLookup: selector => steerReconciliation.lookupSteer(selector),
 			configOverrides: options.configOverrides,
 			settings: options.settings,
+			hostTools: () => runtime?.getProviderDefinitions("host_tools") !== undefined,
 			getRuntimeHost: () => runtime?.host,
 			externalPermissions,
 			// Origin is explicit at the session bootstrap boundary. The low-level
@@ -8173,7 +8253,24 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		const attributeOperatorTerminalAbort = createOperatorTerminalAbortAttribution(message =>
 			ctx.ui.notify(message, "warning"),
 		);
-		const installProviderDefinitions = (capability: string, definitions: unknown): void => {
+		const installProviderDefinitions = (
+			capability: string,
+			definitions: unknown,
+			registration: ProviderDefinitionRegistration,
+		): void | Promise<void> => {
+			if (providerInstallationsRetired || runtimeGeneration !== sdkRuntimeGeneration)
+				throw Object.assign(new Error("SDK runtime was retired before provider definitions could be installed."), {
+					code: "resource_gone",
+				});
+			if (capability === "host_tools") {
+				const hostTools = createHostToolAdapters(
+					normalizeHostToolDefinitions(definitions),
+					(call, signal, onUpdate) => registration.request("invoke", call, signal, onUpdate),
+				);
+				return ctx.setSdkHostTools?.(hostTools, {
+					isCurrent: () => !providerInstallationsRetired && runtimeGeneration === sdkRuntimeGeneration,
+				});
+			}
 			if (capability === "permission") {
 				if (externalPermissions.enabled)
 					throw Object.assign(new Error("External permission polling is enabled."), {
@@ -8238,7 +8335,18 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			};
 			ctx.setSdkClientBridge?.(bridge);
 		};
-		const removeProviderDefinitions = (capability: string): void => {
+		const removeProviderDefinitions = (capability: string): void | Promise<void> => {
+			if (runtimeGeneration !== sdkRuntimeGeneration) return;
+			if (capability === "host_tools") {
+				const pending = ctx.setSdkHostTools?.(undefined);
+				if (!pending) return;
+				return Promise.resolve(pending).catch(error => {
+					logger.warn("sdk: host tool removal failed", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+					throw error;
+				});
+			}
 			if (capability === "permission") ctx.setSdkPermissionProvider?.(undefined);
 			if (capability === "fs") ctx.setSdkClientBridge?.(undefined);
 		};
@@ -8436,6 +8544,24 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		const disposeWorkflowGate = ctx.workflowGate?.onGateEmitted?.(gate =>
 			runtime.emitEvent({ kind: "workflow_gate", payload: gate }),
 		);
+		// Ask admission and its live description consult the emitter, not the SDK
+		// transport. Hold one registration while this runtime has any responders.
+		let disposeAnswerChannel: (() => void) | undefined;
+		let disposeApprovalAnswerChannel: (() => void) | undefined;
+		const disposeConnectionState = runtime.onConnectionStateChanged(() => {
+			if (runtime.hasRemoteGateAnswerChannel()) {
+				disposeAnswerChannel ??= ctx.workflowGate?.registerRemoteGateAnswerChannel?.();
+			} else {
+				disposeAnswerChannel?.();
+				disposeAnswerChannel = undefined;
+			}
+			if (runtime.hasExecutionApprovalAnswerChannel()) {
+				disposeApprovalAnswerChannel ??= ctx.workflowGate?.registerExecutionApprovalAnswerChannel?.();
+			} else {
+				disposeApprovalAnswerChannel?.();
+				disposeApprovalAnswerChannel = undefined;
+			}
+		});
 		// Every fold (steer, chord, auto-background timer, `bash.background`)
 		// publishes one replayable `bash_folded` frame; `runtime.jobs.list`
 		// `foldReason` remains the source of truth clients reconcile against after
@@ -8470,6 +8596,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			externalPermissions.dispose();
 			if (externalPermissionsEnabled) ctx.setSdkPermissionProvider?.(undefined);
 			disposeWorkflowGate?.();
+			disposeConnectionState();
+			disposeAnswerChannel?.();
+			disposeAnswerChannel = undefined;
 			disposeFold?.();
 			disposeStream?.();
 		};
@@ -8577,6 +8706,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								pid: process.pid,
 								endpointMtimeMs,
 								endpointFileId,
+								...(ctx.sessionManager.isFilesystemConfined?.() === true
+									? { filesystemScope: "cwd" as const }
+									: {}),
 								...(options.ephemeral ? { ephemeral: true } : {}),
 								...(options.lifecycleRequestId ? { lifecycleRequestId: options.lifecycleRequestId } : {}),
 								...(masterRole ? { masterRole } : {}),
@@ -8613,6 +8745,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 									? {}
 									: { hostIncarnation: expected.hostIncarnation }),
 								...(expected.masterRole === undefined ? {} : { masterRole: expected.masterRole }),
+								...(expected.filesystemScope === undefined
+									? {}
+									: { filesystemScope: expected.filesystemScope }),
 								activity: input.activity,
 								ts: input.activity.at,
 							});
@@ -8780,6 +8915,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			runtimeOwner.fenceGateResolutions();
 			imageUploads?.close();
 			active = undefined;
+			providerInstallationsRetired = true;
 			let queueCancellationFailure: unknown;
 			try {
 				await disposeAcceptedQueueCancellations();
@@ -8861,6 +8997,8 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			}
 			return;
 		}
+		retireProviderInstallations?.();
+		retireProviderInstallations = undefined;
 		current.quiesceInput();
 		current.fenceGateResolutions();
 		current.runtime.abortBtwQuestions();

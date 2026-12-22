@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { beforeEach, describe, expect, test, vi } from "bun:test";
+import { SqliteAuthCredentialStore } from "@gajae-code/ai/core";
 import { getOAuthProviders } from "@gajae-code/ai/utils/oauth";
 import { OAuthSelectorComponent } from "@gajae-code/coding-agent/modes/components/oauth-selector";
 import { setThemeInstance } from "@gajae-code/coding-agent/modes/theme/theme";
@@ -229,9 +230,12 @@ describe("OAuth selector filtering", () => {
 			authStorage.close();
 		}
 	});
-	test("a disabled OAuth account triggers re-login when selected", async () => {
+	test.each([
+		"before",
+		"after",
+	])("OAuth account disabled %s opening uses its disabled revision for re-login", async timing => {
 		const authStorage = await AuthStorage.create(":memory:");
-		const relogins: number[] = [];
+		const actions: unknown[] = [];
 		let selector: OAuthSelectorComponent | undefined;
 		try {
 			await authStorage.set("anthropic", [
@@ -246,7 +250,8 @@ describe("OAuth selector filtering", () => {
 			]);
 			const credential = authStorage.listCredentialInventory("anthropic")[0];
 			if (!credential) throw new Error("Expected OAuth credential fixture");
-			expect(authStorage.disableCredentialById(credential.id, "oauth refresh failed: invalid_grant")).toBe(true);
+			const disable = () => authStorage.disableCredentialById(credential.id, "oauth refresh failed: invalid_grant");
+			if (timing === "before") expect(disable()).toBe(true);
 
 			selector = new OAuthSelectorComponent(
 				"login",
@@ -255,18 +260,132 @@ describe("OAuth selector filtering", () => {
 				() => {},
 				{
 					accountProviderId: "anthropic",
-					onReloginAccount: (id: number) => {
-						relogins.push(id);
+					onAccountSelect: value => {
+						actions.push(value);
+					},
+					onReloginAccount: target => {
+						actions.push(target);
 					},
 				},
 			);
 
+			if (timing === "after") {
+				expect(disable()).toBe(true);
+				const read = vi.spyOn(authStorage, "listCredentialInventory").mockImplementationOnce(() => {
+					throw new Error("read failed");
+				});
+				try {
+					selector.handleInput("\n");
+					expect(actions).toEqual([]);
+					expect(renderedText(selector)).toContain("Could not read the credential store");
+				} finally {
+					read.mockRestore();
+				}
+			} else {
+				expect(renderedText(selector)).toContain(`disabled: oauth refresh failed: invalid_grant`);
+			}
 			selector.handleInput("\n");
-
-			expect(relogins).toEqual([credential.id]);
-			expect(renderedText(selector)).toContain(`disabled: oauth refresh failed: invalid_grant`);
+			expect(actions).toEqual(authStorage.listCredentialRemovalTargets("anthropic"));
 		} finally {
 			selector?.dispose();
+			authStorage.close();
+		}
+	});
+	test.each([
+		["expired", "refreshable", "pin"],
+		["expired", "in flight", "pin"],
+		["expired", "blocked", "relogin"],
+		["expired", "blocked after opening", "relogin"],
+		["expired", "abandoned lease", "relogin"],
+		["unexpired", "blocked", "relogin"],
+		["unexpired", "in flight", "pin"],
+		["unexpired", "abandoned lease", "pin"],
+	] as const)("%s OAuth account: %s → %s", async (expiry, state, expected) => {
+		const store = await SqliteAuthCredentialStore.open(":memory:");
+		const authStorage = new AuthStorage(store);
+		const selected: unknown[] = [];
+		let selector: OAuthSelectorComponent | undefined;
+		try {
+			await authStorage.reload();
+			await authStorage.set("anthropic", [
+				{
+					type: "oauth",
+					access: "rejected-access",
+					refresh: "rejected-refresh",
+					expires: Date.now() + (expiry === "expired" ? -60_000 : 3_600_000),
+					accountId: "rejected-account",
+					email: "rejected@example.com",
+				},
+			]);
+			const credential = authStorage.listCredentialInventory("anthropic")[0];
+			if (!credential) throw new Error("Expected OAuth credential fixture");
+
+			const claim =
+				state === "refreshable"
+					? undefined
+					: store.claimOAuthRefreshLease(
+							credential.id,
+							"rejected-refresh",
+							false,
+							"peer",
+							state === "abandoned lease" ? Date.now() - 120_000 : Date.now(),
+							60_000,
+						);
+			if (claim && state !== "abandoned lease") {
+				if (claim.kind !== "claimed") throw new Error("Expected refresh lease");
+				store.markRejectedOAuthRefreshAttempt(claim.lease);
+				if (state === "blocked") store.releaseOAuthRefreshLease(claim.lease);
+			}
+
+			selector = new OAuthSelectorComponent(
+				"login",
+				authStorage,
+				() => {},
+				() => {},
+				{
+					accountProviderId: "anthropic",
+					onAccountSelect: value => {
+						selected.push(value);
+					},
+					onReloginAccount: target => {
+						selected.push({ relogin: true, target });
+					},
+				},
+			);
+			if (state === "blocked after opening" && claim?.kind === "claimed")
+				store.releaseOAuthRefreshLease(claim.lease);
+			selector.handleInput("\n");
+
+			if (expected === "pin") {
+				expect(selected).toEqual([{ kind: "id", value: String(credential.id) }]);
+				expect(renderedText(selector)).not.toContain("sign in again");
+			} else {
+				expect(selected).toEqual([{ relogin: true, target: undefined }]);
+				if (state !== "blocked after opening") expect(renderedText(selector)).toContain("sign in again");
+			}
+		} finally {
+			selector?.dispose();
+			authStorage.close();
+		}
+	});
+	test("a missing refresh token does not hide other login accounts", async () => {
+		const authStorage = await AuthStorage.create(":memory:");
+		try {
+			const incomplete = {
+				type: "oauth" as const,
+				email: "old@example.com",
+				access: "old",
+				refresh: "old",
+				expires: 1,
+			};
+			Reflect.deleteProperty(incomplete, "refresh");
+			await authStorage.set("anthropic", [
+				incomplete,
+				{ ...incomplete, email: "other@example.com", refresh: "other" },
+			]);
+			const rows = authStorage.listCredentialInventory("anthropic", { includeLoginState: true });
+			expect(rows.map(row => row.email)).toEqual(["old@example.com", "other@example.com"]);
+		} finally {
 			authStorage.close();
 		}
 	});

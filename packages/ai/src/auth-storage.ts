@@ -322,6 +322,15 @@ export interface CredentialInventoryRecord {
 	organizationName?: string;
 	disabled: boolean;
 	disabledCause: string | null;
+	/** The current OAuth token needs refresh, but replaying it is unsafe. */
+	requiresReauth?: boolean;
+	/** Revision-bound cleanup target for a disabled row after successful login. */
+	disabledTarget?: CredentialRemovalTarget;
+}
+
+export interface CredentialInventoryOptions {
+	/** Include local refresh and replacement state for the interactive login selector. */
+	includeLoginState?: boolean;
 }
 
 /** Safe usage observation supplied by a remote store's presentation cache. */
@@ -594,7 +603,7 @@ export interface AuthCredentialStore {
 	acquireCredentialDispatchTicket?(provider: Provider, signal?: AbortSignal): Promise<CredentialDispatchTicket>;
 	listAuthCredentials(provider?: string): StoredAuthCredential[];
 	/** Payload-free account inventory; active and soft-disabled rows are included. */
-	listCredentialInventory?(provider?: string): CredentialInventoryRecord[];
+	listCredentialInventory?(provider?: string, options?: CredentialInventoryOptions): CredentialInventoryRecord[];
 	/** Local opaque removal targets; remote stores may omit this capability. */
 	listCredentialRemovalTargets?(provider?: string): CredentialRemovalTarget[];
 	/** Transactional local hard removal; remote stores must reject this capability. */
@@ -2559,8 +2568,8 @@ export class AuthStorage {
 	}
 
 	/** Return all local inventory rows, including soft-disabled metadata, without payloads. */
-	listCredentialInventory(provider?: string): CredentialInventoryRecord[] {
-		return this.#store.listCredentialInventory?.(provider) ?? [];
+	listCredentialInventory(provider?: string, options?: CredentialInventoryOptions): CredentialInventoryRecord[] {
+		return this.#store.listCredentialInventory?.(provider, options) ?? [];
 	}
 
 	/**
@@ -2861,6 +2870,71 @@ export class AuthStorage {
 		if (!candidate) return undefined;
 		const usable = this.#storedApiKeyUsability(storageProvider, candidate.credential.key);
 		return candidate.credential.key.startsWith("!") && usable !== true ? undefined : candidate.id;
+	}
+
+	/** Preview dispatch without running commands, refreshing tokens, or fetching usage for ranking. */
+	getProspectiveCredentialRowId(
+		provider: string,
+		sessionId: string,
+		options: Pick<AuthApiKeyOptions, "owner" | "baseUrl"> = {},
+	): number | undefined {
+		provider = resolveOAuthStorageProvider(provider);
+		if (!sessionId || this.hasRuntimeApiKey(provider) || this.hasSessionCredentialUnavailable(provider, sessionId))
+			return undefined;
+		const config = this.#configOverrideRegistration(provider, options.owner);
+		if (config?.apiKey && !config.envSourced) return undefined;
+		let selected: IndexedStoredCredential | undefined;
+		try {
+			selected = this.#resolveSelectedStoredCredential(provider, options, sessionId);
+		} catch {
+			return undefined;
+		}
+		const matches = (credential: AuthCredential) => credentialMatchesOrigin(credential, options.baseUrl);
+		if (selected && (selected.credential.type === "api_key" || !config?.apiKey)) {
+			if (!matches(selected.credential)) return undefined;
+			return selected.credential.type === "oauth" || this.#storedApiKeyUsability(provider, selected.credential.key)
+				? selected.id
+				: undefined;
+		}
+
+		const sticky = this.#getSessionCredential(provider, sessionId);
+		const oauth = config?.apiKey
+			? []
+			: this.#getStoredCredentials(provider)
+					.filter(entry => entry.credential.type === "oauth")
+					.map((entry, index) => ({ id: entry.id, index, credential: entry.credential }))
+					.filter(entry => matches(entry.credential));
+		const providerKey = this.#getProviderTypeKey(provider, "oauth");
+		const available = (entry: { index: number }) => !this.#isCredentialBlocked(providerKey, entry.index);
+		if (sticky?.type === "oauth" && oauth.length) {
+			const current = oauth.find(entry => entry.index === sticky.index && available(entry));
+			if (current) return current.id;
+		} else {
+			const skipped = new Set<number>();
+			for (;;) {
+				const key = this.#selectApiKeyCredential(provider, sessionId, skipped);
+				if (!key) break;
+				if (matches(key.credential))
+					return this.#storedApiKeyUsability(provider, key.credential.key) ? key.id : undefined;
+				skipped.add(key.index);
+			}
+		}
+		if (!oauth.length) return undefined;
+		if (this.#getPreferredCredentialSelector(provider)) {
+			const preferred = this.getPreferredOAuthCredentialRowId(provider);
+			if (oauth.some(entry => entry.id === preferred && available(entry))) return preferred;
+		} else {
+			const preferences = this.#configuredCredentialPreferences.get(provider);
+			if (preferences && this.#duplicateConfiguredPreferenceRow(provider, preferences) === undefined) {
+				// As in dispatch with unknown usage, a cap alone does not disqualify a row.
+				for (const { selector } of preferences) {
+					const id = this.#findPreferredCredential(provider, selector)?.id;
+					if (oauth.some(entry => entry.id === id && available(entry))) return id;
+				}
+			}
+		}
+		const ordered = this.#getCredentialOrder(providerKey, sessionId, oauth.length).map(index => oauth[index]);
+		return (ordered.find(available) ?? ordered[0]).id;
 	}
 
 	/** Cached usability of a stored API key; never resolves command-backed values. */
@@ -9491,21 +9565,48 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		return results;
 	}
 
-	listCredentialInventory(provider?: string): CredentialInventoryRecord[] {
+	listCredentialInventory(provider?: string, options?: CredentialInventoryOptions): CredentialInventoryRecord[] {
+		// Keep credentials, leases and rejection markers on one SQLite snapshot.
+		if (options?.includeLoginState) {
+			return this.#db.transaction(() => this.#readInventory(provider, true)).deferred();
+		}
+		return this.#readInventory(provider, false);
+	}
+
+	#readInventory(provider: string | undefined, includeLoginState: boolean): CredentialInventoryRecord[] {
 		const rows =
 			provider === undefined
 				? (this.#listAllStmt.all() as AuthRow[])
 				: (this.#listAllByProviderStmt.all(provider) as AuthRow[]);
 		const results: CredentialInventoryRecord[] = [];
+		const now = Date.now();
 		for (const row of rows) {
 			const credential = deserializeCredential(row);
 			if (!credential) continue;
 			const identityLabel = credential.type === "oauth" ? formatOAuthIdentityLabel(credential) : null;
+			let requiresReauth = false;
+			if (
+				includeLoginState &&
+				row.disabled_cause === null &&
+				credential.type === "oauth" &&
+				typeof credential.refresh === "string"
+			) {
+				const fingerprint = crypto.createHash("sha256").update(credential.refresh).digest("hex");
+				const { blocked, hasMarker } = this.#readOAuthRefreshState(row.id, fingerprint, now);
+				// A 401 can precede expiry. A stale lease alone does not invalidate a fresh access token.
+				requiresReauth = blocked && (hasMarker || credential.expires <= now + OAUTH_REFRESH_SKEW_MS);
+			}
 			results.push({
 				id: row.id,
 				provider: row.provider,
 				credentialKind: credential.type,
 				identityLabel,
+				...(requiresReauth && { requiresReauth }),
+				...(includeLoginState &&
+					row.disabled_cause !== null &&
+					credential.type === "oauth" && {
+						disabledTarget: { id: row.id, provider: row.provider, expectedRevision: row.revision },
+					}),
 				...(credential.type === "oauth" && credential.accountId ? { accountId: credential.accountId } : {}),
 				...(credential.type === "oauth" && credential.email ? { email: credential.email } : {}),
 				...(credential.type === "oauth" && credential.projectId ? { projectId: credential.projectId } : {}),
@@ -9568,6 +9669,26 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		});
 		return remove.immediate();
 	}
+
+	#readOAuthRefreshState(credentialId: number, tokenFingerprint: string, now: number, owner?: string) {
+		const active = this.#withStatement(
+			"SELECT owner, expires_at, token_fingerprint FROM oauth_refresh_leases WHERE credential_id = ?",
+			statement =>
+				statement.get(credentialId) as { owner: string; expires_at: number; token_fingerprint: string } | undefined,
+		);
+		const indeterminate = this.#withStatement(
+			"SELECT token_fingerprint FROM oauth_rejected_refresh_attempts WHERE credential_id = ?",
+			statement => statement.get(credentialId) as { token_fingerprint: string } | undefined,
+		);
+		// A live peer can still commit a known outcome. Legacy owners left only
+		// the lease after interruption; expiry does not make replay safe.
+		const livePeer = active && active.owner !== owner && active.expires_at > now;
+		const hasMarker = indeterminate?.token_fingerprint === tokenFingerprint;
+		const blocked =
+			(active?.token_fingerprint === tokenFingerprint && active.expires_at <= now) || (hasMarker && !livePeer);
+		return { active, blocked, hasMarker };
+	}
+
 	claimOAuthRefreshLease(
 		credentialId: number,
 		expectedRefresh: string,
@@ -9604,30 +9725,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			if (fresh && !force && credential.refresh !== expectedRefresh && canAdoptRejected) {
 				return { kind: "adopted", credential };
 			}
-			const active = this.#withStatement(
-				"SELECT owner, expires_at, token_fingerprint FROM oauth_refresh_leases WHERE credential_id = ?",
-				statement =>
-					statement.get(credentialId) as
-						| { owner: string; expires_at: number; token_fingerprint: string }
-						| undefined,
-			);
-			const indeterminate = this.#withStatement(
-				"SELECT token_fingerprint FROM oauth_rejected_refresh_attempts WHERE credential_id = ?",
-				statement => statement.get(credentialId) as { token_fingerprint: string } | undefined,
-			);
-			// A live peer can still commit a known outcome. Once its lease expires,
-			// neither restart nor force may replay a token whose outcome is unknown.
-			if (
-				// Legacy owners left only the lease after interruption. Expiry
-				// does not prove that the provider never consumed this token.
-				(active?.token_fingerprint === tokenFingerprint && active.expires_at <= effectiveNowMs) ||
-				(indeterminate?.token_fingerprint === tokenFingerprint &&
-					!(
-						active?.owner !== owner &&
-						typeof active?.expires_at === "number" &&
-						active.expires_at > effectiveNowMs
-					))
-			) {
+			const { active, blocked } = this.#readOAuthRefreshState(credentialId, tokenFingerprint, effectiveNowMs, owner);
+			if (blocked) {
 				// Commit the marker before surfacing the rejection so a base-version
 				// claimer cannot delete this lease and replay the token by inserting a
 				// new one without a matching marker.

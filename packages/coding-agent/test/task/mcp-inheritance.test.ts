@@ -35,7 +35,7 @@ function makeResult(): SingleResult {
 	};
 }
 
-function createSession(manager: MCPManager): ToolSession {
+function createSession(manager: MCPManager, extra: Partial<ToolSession> = {}): ToolSession {
 	return {
 		cwd: "/repo",
 		hasUI: false,
@@ -52,12 +52,16 @@ function createSession(manager: MCPManager): ToolSession {
 			getAvailable: () => [],
 			getApiKey: async () => null,
 		} as unknown as ModelRegistry,
+		...extra,
 	} as unknown as ToolSession;
 }
 
-async function runTask(manager: MCPManager): Promise<Parameters<typeof executorModule.runSubprocess>[0]> {
+async function runTask(
+	manager: MCPManager,
+	extra: Partial<ToolSession> = {},
+): Promise<Parameters<typeof executorModule.runSubprocess>[0]> {
 	const runSubprocess = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult());
-	const tool = await TaskTool.create(createSession(manager));
+	const tool = await TaskTool.create(createSession(manager, extra));
 	const jobs = new AsyncJobManager({ onJobComplete: async () => {} });
 	AsyncJobManager.setInstance(jobs);
 
@@ -119,5 +123,28 @@ describe("task MCP inheritance", () => {
 		const options = await runTask(reusableManager);
 
 		expect(options.parentMcpManager).toBe(reusableManager);
+		expect(options.parentEnableMcpAutoload).toBeUndefined();
+	});
+
+	it("passes the parent's --no-mcp setting into a sub-session", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [AGENT], projectAgentsDir: null });
+		vi.spyOn(repositoryBindingModule, "resolveTaskRepositoryBinding").mockResolvedValue({
+			schema: "gjc.repository_binding.v1",
+			worktreeRoot: "/repo",
+			commonDir: null,
+			displayPath: "/repo",
+		});
+		vi.spyOn(repositoryBindingModule, "assertExecutionRootMatchesRepositoryBinding").mockResolvedValue({
+			schema: "gjc.repository_binding.v1",
+			worktreeRoot: "/repo",
+			commonDir: null,
+			displayPath: "/repo",
+		});
+		const toolsOnlyManager = { isToolsOnly: () => true } as unknown as MCPManager;
+
+		const options = await runTask(toolsOnlyManager, { enableMcpAutoload: false });
+
+		expect(options.parentMcpManager).toBeUndefined();
+		expect(options.parentEnableMcpAutoload).toBe(false);
 	});
 });

@@ -3,13 +3,14 @@ import { ThinkingLevel } from "@gajae-code/agent-core";
 import type { Model } from "@gajae-code/ai";
 import type { ModelProfileDefinition } from "@gajae-code/coding-agent/config/model-profiles";
 import { kNoAuth } from "@gajae-code/coding-agent/config/model-registry";
+import { recordProviderAuthHealth } from "@gajae-code/coding-agent/config/provider-auth-health";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import {
 	ModelSelectorComponent,
 	type ModelSelectorSelection,
 } from "@gajae-code/coding-agent/modes/components/model-selector";
 import { SelectorController } from "@gajae-code/coding-agent/modes/controllers/selector-controller";
-import { setThemeInstance } from "@gajae-code/coding-agent/modes/theme/theme";
+import { setThemeInstance, theme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { PreparedProfileModelSelection } from "@gajae-code/coding-agent/session/agent-session";
 import type { TUI } from "@gajae-code/tui";
 import { loadTestTheme } from "./helpers/test-theme";
@@ -24,7 +25,14 @@ function normalizeRenderedText(text: string): string {
 		.trim();
 }
 
+function invertedBadge(label: string, color: Parameters<typeof theme.getFgAnsi>[0]): string {
+	const bgAnsi = theme.getFgAnsi(color).replace(/\x1b\[38;/g, "\x1b[48;");
+	return `${bgAnsi}\x1b[30m ${label} \x1b[39m\x1b[49m`;
+}
+
 let testTheme = await loadTestTheme();
+
+const MODEL_CURSOR = "›";
 
 const defaultModel = model("provider-a", "default");
 const alternateModel = model("provider-a", "alternate");
@@ -51,11 +59,13 @@ function createRegistry(options: { missingCredentials?: boolean } = {}) {
 	]);
 	return {
 		refresh: vi.fn(async () => {}),
+		refreshProvider: vi.fn(async () => {}),
 		getError: () => undefined,
 		getAvailable: () => [defaultModel, alternateModel, aliasModel, providerBDefault],
 		getAll: () => [defaultModel, alternateModel, aliasModel, providerBDefault],
 		hasConfiguredProviderAuth: () => false,
 		getDiscoverableProviders: () => [],
+		getProviderDiscoveryState: () => undefined,
 		getCanonicalModels: () => [],
 		getCanonicalModelSelections: () => [],
 		resolveCanonicalModel: () => undefined,
@@ -87,6 +97,7 @@ function createSelector(
 	onSelect: (selection: ModelSelectorSelection) => void,
 	options: {
 		temporaryOnly?: boolean;
+		rolesFirst?: boolean;
 		initialSearchInput?: string;
 		settings?: Settings;
 		currentModel?: Model;
@@ -95,9 +106,10 @@ function createSelector(
 		configuredDefaultChain?: readonly string[];
 		registry?: TestModelRegistry;
 		sessionId?: string;
+		rows?: number;
 	} = {},
 ) {
-	const ui = { requestRender: vi.fn() } as unknown as TUI;
+	const ui = { terminal: { columns: 110, rows: options.rows ?? 26 }, requestRender: vi.fn() } as unknown as TUI;
 	return new ModelSelectorComponent(
 		ui,
 		options.currentModel,
@@ -110,15 +122,19 @@ function createSelector(
 	);
 }
 
-test("R opens global roles from presets and Escape returns without a session assignment", async () => {
+test("rolesFirst opens on Roles and Escape cancels without a session assignment", async () => {
 	setThemeInstance(testTheme);
 	const select = vi.fn();
-	const picker = createSelector(select);
-	picker.handleInput("R");
+	const picker = createSelector(select, { rolesFirst: true });
 	await Bun.sleep(0);
-	expect(normalizeRenderedText(picker.render(80).join("\n"))).toContain("Auto: provider-a/default");
+	const raw = picker.render(80).join("\n");
+	const rendered = normalizeRenderedText(raw);
+	expect(rendered).toContain("Roles");
+	for (const tag of ["DEFAULT", "EXECUTOR", "ARCHITECT", "PLANNER", "CRITIC", "IMAGE"]) {
+		expect(rendered).toContain(tag);
+	}
+	expect(raw).toContain(invertedBadge("DEFAULT  ", "success"));
 	picker.handleInput("\x1b");
-	expect(normalizeRenderedText(picker.render(80).join("\n"))).toContain("Model presets");
 	expect(select).not.toHaveBeenCalled();
 	picker.dispose();
 });
@@ -159,8 +175,15 @@ function createControllerContext(options: { missingCredentials?: boolean } = {})
 		thinkingLevel: ThinkingLevel.Low as ThinkingLevel | undefined,
 		sessionId: "session-1",
 		scopedModels: [],
+		messages: [],
 		modelRegistry: createRegistry(options),
 		markUserModelSelection,
+		isFastForProvider: () => false,
+		isFastForSubagentProvider: () => false,
+		isFastModeActive: () => false,
+		isUltrafastForProvider: () => false,
+		isUltrafastForSubagentProvider: () => false,
+		isUltrafastActive: () => false,
 		async withSdkControlMutation<T>(body: () => Promise<T>): Promise<T> {
 			return body();
 		},
@@ -1280,5 +1303,1131 @@ describe("model selector profiles", () => {
 		expect(session.setModelTemporaryCalls).toEqual([]);
 		expect(session.model).toBe(alternateModel);
 		expect(settings.get("modelProfile.default")).toBe("old-profile");
+	});
+
+	test("inline role edit under an active preset materializes effective roles and shows custom", async () => {
+		setThemeInstance(testTheme);
+		const { ctx, settings, session } = createControllerContext();
+		settings.set("modelProfile.default", "profile-a");
+		settings.set("modelProfile.ownership", {
+			schemaVersion: 1,
+			version: 1,
+			marker: { kind: "profile", profile: "profile-a" },
+		} as never);
+		settings.override("modelRoles", {});
+		settings.override("task.agentModelOverrides", { executor: "provider-a/alternate" });
+		session.setActiveModelProfile("profile-a", true);
+		session.model = defaultModel;
+		session.thinkingLevel = ThinkingLevel.High;
+		session.configuredChains.default = ["provider-a/default:high"];
+		const controller = new SelectorController(ctx as never);
+
+		controller.showModelSelector();
+		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		let rendered = normalizeRenderedText(selector.render(220).join("\n"));
+		expect(rendered).toContain("Preset: Profile Alpha");
+		expect(rendered).toContain("provider-a/alternate");
+
+		// Add a retry inline to the preset-overridden executor row (the old global chain was empty).
+		selector.handleInput("\x1b[B");
+		selector.handleInput("f");
+		for (const char of "provider-a/default") selector.handleInput(char);
+		selector.handleInput("\r");
+		for (let i = 0; i < 100; i++) {
+			const ownership = settings.getGlobal("modelProfile.ownership") as { marker?: { kind?: string } } | undefined;
+			if (ownership?.marker?.kind === "cleared") break;
+			await Bun.sleep(5);
+		}
+		await Bun.sleep(0);
+
+		rendered = normalizeRenderedText(selector.render(220).join("\n"));
+		expect(rendered).toContain("Preset: custom");
+		expect(rendered).not.toContain("Preset: Profile Alpha");
+		expect(rendered).toContain("retry 1");
+		expect(rendered).toContain("provider-a/default");
+		expect(settings.get("task.agentModelOverrides").executor).toEqual(["provider-a/alternate", "provider-a/default"]);
+		expect(session.getActiveModelProfile()).toBeUndefined();
+		expect(settings.getGlobal("modelProfile.default")).toBeUndefined();
+	});
+
+	test("inline default role edit under an active preset validates and materializes the session default chain", async () => {
+		setThemeInstance(testTheme);
+		const { ctx, settings, session } = createControllerContext();
+		settings.set("modelRoles", { default: "provider-b/default" });
+		settings.set("modelProfile.default", "profile-a");
+		settings.set("modelProfile.ownership", {
+			schemaVersion: 1,
+			version: 1,
+			marker: { kind: "profile", profile: "profile-a" },
+		} as never);
+		settings.override("modelRoles", {});
+		session.setActiveModelProfile("profile-a", true);
+		session.model = defaultModel;
+		session.thinkingLevel = ThinkingLevel.High;
+		session.configuredChains.default = ["provider-a/default:high"];
+		const controller = new SelectorController(ctx as never);
+
+		controller.showModelSelector();
+		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		selector.handleInput("f");
+		for (const char of "provider-a/alternate") selector.handleInput(char);
+		selector.handleInput("\r");
+		for (let i = 0; i < 100; i++) {
+			const ownership = settings.getGlobal("modelProfile.ownership") as { marker?: { kind?: string } } | undefined;
+			if (ownership?.marker?.kind === "cleared") break;
+			await Bun.sleep(5);
+		}
+		await Bun.sleep(0);
+
+		const rendered = normalizeRenderedText(selector.render(220).join("\n"));
+		expect(rendered).not.toContain("Save failed");
+		expect(settings.get("modelRoles").default).toEqual(["provider-a/default:high", "provider-a/alternate"]);
+		expect(session.getConfiguredModelChain("default")).toEqual(["provider-a/default:high", "provider-a/alternate"]);
+	});
+
+	test("fresh active preset renders its own role rows and thinking levels", async () => {
+		setThemeInstance(testTheme);
+		const settings = Settings.isolated({
+			modelRoles: { default: "provider-a/global-default:low", executor: "provider-a/global-executor" },
+			"task.agentModelOverrides": { executor: "provider-a/global-executor" },
+		});
+		settings.override("task.agentModelOverrides", { executor: "provider-a/alternate" });
+		const selector = createSelector(() => {}, {
+			rolesFirst: true,
+			settings,
+			currentModel: defaultModel,
+			currentThinkingLevel: ThinkingLevel.High,
+			activeModelProfile: "profile-a",
+			configuredDefaultChain: ["provider-a/default:high"],
+		});
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const rendered = normalizeRenderedText(selector.render(220).join("\n"));
+		expect(rendered).toContain("Preset: Profile Alpha");
+		expect(rendered).toContain("provider-a/default (high)");
+		expect(rendered).toContain("provider-a/alternate");
+		expect(rendered).not.toContain("provider-a/global-default");
+		expect(rendered).not.toContain("provider-a/global-executor");
+	});
+
+	test("switching the active preset refreshes label and rows without leaking the previous preset", async () => {
+		setThemeInstance(testTheme);
+		const settings = Settings.isolated();
+		settings.override("task.agentModelOverrides", { executor: "provider-a/alternate" });
+		const selector = createSelector(() => {}, {
+			rolesFirst: true,
+			settings,
+			currentModel: defaultModel,
+			currentThinkingLevel: ThinkingLevel.High,
+			activeModelProfile: "profile-a",
+			configuredDefaultChain: ["provider-a/default:high"],
+		});
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		expect(normalizeRenderedText(selector.render(220).join("\n"))).toContain("provider-a/alternate");
+
+		settings.clearOverride("task.agentModelOverrides");
+		selector.refreshRoleAssignments({
+			activeModelProfile: "codex-eco",
+			configuredDefaultChain: ["provider-b/default"],
+			currentModel: providerBDefault,
+			currentThinkingLevel: ThinkingLevel.Inherit,
+		});
+		const rendered = normalizeRenderedText(selector.render(220).join("\n"));
+		expect(rendered).toContain("Preset: Codex Eco");
+		expect(rendered).toContain("provider-b/default");
+		expect(rendered).not.toContain("provider-a/alternate");
+		expect(rendered).toContain("Auto · inherits default");
+	});
+
+	test("direct /model <preset> state renders only the selected preset mapping", async () => {
+		setThemeInstance(testTheme);
+		const selector = createSelector(() => {}, {
+			rolesFirst: true,
+			settings: Settings.isolated(),
+			currentModel: providerBDefault,
+			currentThinkingLevel: ThinkingLevel.Inherit,
+			activeModelProfile: "codex-eco",
+			configuredDefaultChain: ["provider-b/default"],
+		});
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const rendered = normalizeRenderedText(selector.render(220).join("\n"));
+		expect(rendered).toContain("Preset: Codex Eco");
+		expect(rendered).toContain("provider-b/default");
+		expect(rendered).not.toContain("provider-a/alternate");
+		expect(rendered).toContain("Auto · inherits default");
+	});
+
+	test("no active preset renders no preset label even when a saved default exists", async () => {
+		setThemeInstance(testTheme);
+		const { ctx } = createControllerContext();
+		const controller = new SelectorController(ctx as never);
+		controller.showModelSelector();
+		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const rendered = normalizeRenderedText(selector.render(220).join("\n"));
+		expect(rendered).not.toContain("Preset:");
+		expect(rendered).not.toContain("old-profile");
+		expect(rendered).toContain("provider-a/original-executor");
+	});
+
+	test("rolesFirst wide F2 preset preview keeps the action menu inside the frame and applies the selected scope", async () => {
+		setThemeInstance(testTheme);
+		const select = vi.fn();
+		const selector = createSelector(select, { rolesFirst: true });
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const frameHeight = selector.render(110).length;
+		const renderWide = () => normalizeRenderedText(selector.render(110).join("\n"));
+		const footer = () => Bun.stripANSI(selector.render(110).at(-2) ?? "");
+		const cursor = MODEL_CURSOR;
+		const countOf = (text: string, needle: string) => text.split(needle).length - 1;
+
+		selector.handleInput("\x1bOQ");
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		expect(selector.__testViewMode()).toBe("presets");
+		expect(selector.render(110).length).toBe(frameHeight);
+		expect(renderWide()).toContain("Model presets");
+
+		selector.handleInput("\x1b[B");
+		selector.handleInput("\n");
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("group:CUSTOM");
+		selector.handleInput("\x1b[B");
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("profile:CUSTOM:profile-a");
+		expect(renderWide()).toContain("Enter preview");
+		expect(footer()).toContain("Esc back");
+
+		selector.handleInput("\n");
+		let rendered = renderWide();
+		expect(selector.render(110).length).toBe(frameHeight);
+		expect(rendered).toContain("Preset preview: Profile Alpha");
+		expect(rendered).toContain("DEFAULT: provider-a/default");
+		expect(rendered).toContain("EXECUTOR: provider-a/alternate");
+		expect(footer()).toContain("Enter choose scope · d set default · Esc back");
+		expect(countOf(rendered, "Enter choose scope")).toBe(1);
+		expect(rendered).not.toContain("Apply for this session");
+		expect(rendered).not.toContain("Select a model before creating a custom preset");
+		expect(countOf(rendered, cursor)).toBe(0);
+
+		selector.handleInput("\n");
+		rendered = renderWide();
+		expect(selector.render(110).length).toBe(frameHeight);
+		expect(footer()).toContain("Enter select");
+		expect(rendered).toContain("Apply for this session");
+		expect(rendered).toContain("Set as default");
+		expect(rendered).toContain("Rename");
+		expect(rendered).toContain("Delete");
+		expect(rendered).toContain("↑↓ move · Enter select · d set default · Esc back");
+		expect(countOf(rendered, "d set default")).toBe(1);
+		expect(countOf(rendered, cursor)).toBe(1);
+		expect(rendered).toContain(`${cursor} Apply for this session`);
+
+		selector.handleInput("\x1b[B");
+		rendered = renderWide();
+		expect(selector.render(110).length).toBe(frameHeight);
+		expect(rendered).toContain(`${cursor} Set as default`);
+		expect(rendered).not.toContain(`${cursor} Apply for this session`);
+		expect(countOf(rendered, cursor)).toBe(1);
+
+		selector.handleInput("\x1b");
+		rendered = renderWide();
+		expect(selector.render(110).length).toBe(frameHeight);
+		expect(rendered).toContain("Preset preview: Profile Alpha");
+		expect(rendered).not.toContain("Apply for this session");
+		expect(countOf(rendered, "Enter choose scope")).toBe(1);
+
+		selector.handleInput("\x1b");
+		rendered = renderWide();
+		expect(selector.render(110).length).toBe(frameHeight);
+		expect(rendered).not.toContain("Preset preview:");
+		expect(rendered).toContain("Profile Alpha");
+		expect(rendered).toContain("CUSTOM");
+
+		selector.handleInput("\n");
+		selector.handleInput("\n");
+		selector.handleInput("\x1b[B");
+		selector.handleInput("\n");
+		expect(select).toHaveBeenCalledTimes(1);
+		expect(select).toHaveBeenCalledWith({ kind: "profile", profileName: "profile-a", setDefault: true });
+		selector.dispose();
+	});
+
+	test("rolesFirst wide preset landing marks unavailable presets without leaving presets view", async () => {
+		setThemeInstance(testTheme);
+		const selector = createSelector(() => {}, {
+			rolesFirst: true,
+			registry: createRegistry({ missingCredentials: true }),
+		});
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const frameHeight = selector.render(110).length;
+
+		selector.handleInput("\x1bOQ");
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		let rendered = normalizeRenderedText(selector.render(110).join("\n"));
+		expect(selector.__testViewMode()).toBe("presets");
+		expect(rendered).toContain("✗ CODEX");
+		expect(rendered).toContain("✗ CUSTOM");
+		expect(rendered).not.toContain("✓ CODEX");
+		expect(rendered).not.toContain("✓ CUSTOM");
+		expect(selector.render(110).length).toBe(frameHeight);
+
+		selector.handleInput("\x1b[B");
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("group:CUSTOM");
+		selector.handleInput("\n");
+		rendered = normalizeRenderedText(selector.render(110).join("\n"));
+		expect(rendered).toContain("Run /login provider-a");
+		expect(rendered).not.toContain("Preset preview:");
+		expect(selector.render(110).length).toBe(frameHeight);
+		selector.dispose();
+	});
+
+	test("browse provider Right, Enter and Escape refresh online-if-uncached like Tab while preview stays offline", async () => {
+		for (const openKey of ["\x1b[C", "\r", "\x1b"]) {
+			setThemeInstance(testTheme);
+			const registry = createRegistry();
+			const selector = createSelector(() => {}, {
+				rolesFirst: true,
+				registry,
+				sessionId: "browse-provider-session",
+			});
+			await Bun.sleep(10);
+			setThemeInstance(testTheme);
+
+			selector.handleInput("\x1b[D");
+			let previewedProvider = false;
+			for (let step = 0; step < 12; step++) {
+				const rendered = normalizeRenderedText(selector.render(110).join("\n"));
+				if (rendered.includes("Models · PROVIDER A")) {
+					previewedProvider = true;
+					break;
+				}
+				selector.handleInput("\x1b[B");
+			}
+			expect(previewedProvider).toBe(true);
+			expect(registry.refreshProvider).not.toHaveBeenCalled();
+
+			selector.handleInput(openKey);
+			await Bun.sleep(10);
+			expect(registry.refreshProvider).toHaveBeenCalledTimes(1);
+			expect(registry.refreshProvider).toHaveBeenCalledWith(
+				"provider-a",
+				"online-if-uncached",
+				"browse-provider-session",
+			);
+			selector.dispose();
+		}
+	});
+
+	test("returning from presets via Tab rematerializes a catalog changed while presets was open", async () => {
+		setThemeInstance(testTheme);
+		const freshModel = model("provider-a", "fresh-after-presets");
+		let models = [defaultModel, alternateModel, aliasModel, providerBDefault];
+		let catalogChanged: (() => void) | undefined;
+		const registry = createRegistry() as unknown as TestModelRegistry & {
+			getAvailable: () => Model[];
+			getAll: () => Model[];
+			onCatalogChanged: (listener: () => void) => () => void;
+		};
+		registry.getAvailable = () => models;
+		registry.getAll = () => models;
+		registry.onCatalogChanged = listener => {
+			catalogChanged = listener;
+			return () => {};
+		};
+		const selector = createSelector(() => {}, { rolesFirst: true, registry });
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+
+		selector.handleInput("\x1bOQ");
+		await Bun.sleep(10);
+		expect(selector.__testViewMode()).toBe("presets");
+
+		models = [defaultModel, freshModel, aliasModel, providerBDefault];
+		catalogChanged?.();
+		await Bun.sleep(0);
+
+		selector.handleInput("\t");
+		await Bun.sleep(10);
+		const rendered = normalizeRenderedText(selector.render(220).join("\n"));
+		expect(selector.__testViewMode()).toBe("models");
+		expect(rendered).toContain("fresh-after-presets");
+		expect(rendered).not.toContain("provider-a/alternate");
+		selector.dispose();
+	});
+
+	test("returning from presets via the browse rail rematerializes a catalog changed while presets was open", async () => {
+		setThemeInstance(testTheme);
+		const freshModel = model("provider-a", "fresh-via-browse");
+		let models = [defaultModel, alternateModel, aliasModel, providerBDefault];
+		let catalogChanged: (() => void) | undefined;
+		const baseRegistry = createRegistry();
+		const refreshProvider = baseRegistry.refreshProvider;
+		const registry = baseRegistry as unknown as TestModelRegistry & {
+			getAvailable: () => Model[];
+			getAll: () => Model[];
+			onCatalogChanged: (listener: () => void) => () => void;
+		};
+		registry.getAvailable = () => models;
+		registry.getAll = () => models;
+		registry.onCatalogChanged = listener => {
+			catalogChanged = listener;
+			return () => {};
+		};
+		const selector = createSelector(() => {}, { rolesFirst: true, registry });
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+
+		selector.handleInput("\x1bOQ");
+		await Bun.sleep(10);
+		expect(selector.__testViewMode()).toBe("presets");
+
+		models = [defaultModel, freshModel, aliasModel, providerBDefault];
+		catalogChanged?.();
+		await Bun.sleep(0);
+
+		selector.handleInput("\x1b[D");
+		let previewedProvider = false;
+		for (let step = 0; step < 12; step++) {
+			const rendered = normalizeRenderedText(selector.render(110).join("\n"));
+			if (rendered.includes("Models · PROVIDER A")) {
+				previewedProvider = true;
+				break;
+			}
+			selector.handleInput("\x1b[B");
+			await Bun.sleep(0);
+		}
+		expect(previewedProvider).toBe(true);
+		const rendered = normalizeRenderedText(selector.render(110).join("\n"));
+		expect(rendered).toContain("fresh-via-browse");
+		expect(rendered).not.toContain("provider-a/alternate");
+		expect(refreshProvider).not.toHaveBeenCalled();
+		selector.dispose();
+	});
+
+	test("F2 from an executor assignment into Presets and Image Role does not reuse the stale executor target", async () => {
+		setThemeInstance(testTheme);
+		const imageModel = {
+			...model("provider-a", "image-1"),
+			input: ["text", "image"],
+			output: ["image"],
+		} as Model;
+		const select = vi.fn();
+		const registry = createRegistry();
+		registry.getAvailable = () => [defaultModel, alternateModel, imageModel, aliasModel, providerBDefault];
+		registry.getAll = registry.getAvailable;
+		const selector = createSelector(select, {
+			rolesFirst: true,
+			registry,
+			settings: Settings.isolated({
+				"task.agentModelOverrides": { executor: "provider-a/alternate" },
+			}),
+		});
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+
+		selector.handleInput("\x1b[B");
+		selector.handleInput("\r");
+		await Bun.sleep(0);
+		selector.handleInput("\x1bOQ");
+		await Bun.sleep(10);
+		expect(selector.__testViewMode()).toBe("presets");
+
+		for (let step = 0; step < 12 && selector.__testSelectedPresetRowIdentity() !== "imageRole"; step++) {
+			selector.handleInput("\x1b[B");
+		}
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("imageRole");
+		selector.handleInput("\n");
+		await Bun.sleep(0);
+
+		const rendered = normalizeRenderedText(selector.render(220).join("\n"));
+		expect(selector.__testViewMode()).toBe("models");
+		expect(rendered).toContain("image-1");
+		expect(rendered).not.toContain("provider-a/default");
+		expect(rendered).not.toContain("Assign EXECUTOR");
+
+		selector.handleInput("\r");
+		await Bun.sleep(0);
+		expect(select).not.toHaveBeenCalledWith(expect.objectContaining({ role: "executor" }));
+		expect(select).not.toHaveBeenCalled();
+		selector.dispose();
+	});
+
+	test("rolesFirst wide Browse dims unavailable providers and models and preserves dim ANSI across cursor moves", async () => {
+		setThemeInstance(testTheme);
+		const dimAnsi = theme.getFgAnsi("dim");
+		const normalModel = { ...model("provider-normal", "normal-model"), name: "Normal Model Display" } as Model;
+		const normalAlternate = {
+			...model("provider-normal", "normal-alternate"),
+			name: "Normal Alternate Display",
+		} as Model;
+		const failedModel = { ...model("provider-fail", "failed-model"), name: "Failed Model Display" } as Model;
+		const failedAlternate = {
+			...model("provider-fail", "failed-alternate"),
+			name: "Failed Alternate Display",
+		} as Model;
+		const authStorage = {
+			getGeneration: () => 1,
+			hasAuth: (provider: string) => provider === "provider-normal" || provider === "provider-fail",
+		} as unknown as Parameters<typeof recordProviderAuthHealth>[0];
+		const models = [normalModel, normalAlternate, failedModel, failedAlternate];
+		const registry = createRegistry() as unknown as TestModelRegistry & {
+			authStorage: Parameters<typeof recordProviderAuthHealth>[0];
+			getAvailable: () => Model[];
+			getAll: () => Model[];
+			hasConfiguredProviderAuth: (provider: string) => boolean;
+			getDiscoverableProviders: () => string[];
+			getProviderDiscoveryState: () => undefined;
+			getApiKeyForProvider: (provider: string) => Promise<string | undefined>;
+		};
+		registry.authStorage = authStorage;
+		registry.getAvailable = () => models;
+		registry.getAll = () => models;
+		registry.hasConfiguredProviderAuth = provider =>
+			provider === "provider-normal" || provider === "provider-fail" || provider === "local-llama";
+		registry.getDiscoverableProviders = () => ["local-llama"];
+		registry.getProviderDiscoveryState = () => undefined;
+		registry.getApiKeyForProvider = async provider => {
+			if (provider === "local-llama") return kNoAuth;
+			if (provider === "provider-normal" || provider === "provider-fail") return "key";
+			return undefined;
+		};
+		recordProviderAuthHealth(authStorage, "provider-normal", "valid");
+		recordProviderAuthHealth(authStorage, "provider-fail", "invalid");
+
+		const selector = createSelector(() => {}, { rolesFirst: true, registry });
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+
+		const renderRaw = (): string[] => {
+			setThemeInstance(testTheme);
+			return selector.render(110);
+		};
+		const splitRail = (rawLine: string): { rail: string; content: string } | undefined => {
+			const separator = rawLine.indexOf("│");
+			if (separator < 0) return undefined;
+			return { rail: rawLine.slice(0, separator), content: rawLine.slice(separator + 1) };
+		};
+		const railFor = (label: string): string => {
+			const line = renderRaw().find(candidate => {
+				const rail = splitRail(candidate)?.rail;
+				return rail !== undefined && Bun.stripANSI(rail).includes(label);
+			});
+			expect(line).toBeDefined();
+			const rail = splitRail(line!)!.rail;
+			return rail.slice(0, rail.indexOf(label) + label.length);
+		};
+		const modelRowFor = (id: string): string => {
+			const line = renderRaw().find(candidate => {
+				const content = splitRail(candidate)?.content;
+				if (content === undefined) return false;
+				const plain = Bun.stripANSI(content);
+				return plain.includes(id) && !plain.includes("Model Name:");
+			});
+			expect(line).toBeDefined();
+			return splitRail(line!)!.content;
+		};
+		const previewProvider = async (label: string): Promise<void> => {
+			for (let step = 0; step < 24; step++) {
+				const rendered = normalizeRenderedText(renderRaw().join("\n"));
+				if (rendered.includes(`Models · ${label}`)) return;
+				selector.handleInput("\x1b[B");
+				await Bun.sleep(0);
+			}
+			throw new Error(`Did not preview provider ${label}`);
+		};
+		const selectedModelId = (ids: readonly string[]): string | undefined => {
+			for (const line of renderRaw()) {
+				const content = splitRail(line)?.content;
+				if (content === undefined) continue;
+				const plain = Bun.stripANSI(content);
+				if (!plain.includes(MODEL_CURSOR)) continue;
+				const id = ids.find(candidate => plain.includes(candidate));
+				if (id) return id;
+			}
+			return undefined;
+		};
+
+		// Initial Browse render: configured credentialless local provider without model
+		// candidates and an invalid-auth provider with catalog models are both dim.
+		expect(railFor("PROVIDER NORMAL")).not.toContain(dimAnsi);
+		expect(railFor("PROVIDER FAIL")).toContain(dimAnsi);
+		expect(railFor("LOCAL LLAMA")).toContain(dimAnsi);
+
+		selector.handleInput("\x1b[D");
+		await previewProvider("PROVIDER FAIL");
+		expect(railFor("PROVIDER FAIL")).toContain(dimAnsi);
+		expect(railFor("PROVIDER NORMAL")).not.toContain(dimAnsi);
+		expect(railFor("LOCAL LLAMA")).toContain(dimAnsi);
+		expect(modelRowFor("failed-model")).toContain(dimAnsi);
+		expect(modelRowFor("failed-alternate")).toContain(dimAnsi);
+
+		// Moving the content cursor onto and between failed-auth models keeps their dim
+		// styling while the provider rail row stays dim as the cursor moves.
+		selector.handleInput("\x1b[C");
+		await Bun.sleep(10);
+		const firstFailedSelection = selectedModelId(["failed-model", "failed-alternate"]);
+		expect(firstFailedSelection).toBeDefined();
+		expect(modelRowFor(firstFailedSelection!)).toContain(dimAnsi);
+		selector.handleInput("\x1b[B");
+		await Bun.sleep(0);
+		const secondFailedSelection = selectedModelId(["failed-model", "failed-alternate"]);
+		expect(secondFailedSelection).toBeDefined();
+		expect(secondFailedSelection).not.toBe(firstFailedSelection);
+		expect(modelRowFor("failed-model")).toContain(dimAnsi);
+		expect(modelRowFor("failed-alternate")).toContain(dimAnsi);
+		expect(railFor("PROVIDER FAIL")).toContain(dimAnsi);
+
+		selector.handleInput("\x1b[D");
+		await Bun.sleep(0);
+		await previewProvider("LOCAL LLAMA");
+		expect(railFor("LOCAL LLAMA")).toContain(dimAnsi);
+		expect(railFor("PROVIDER FAIL")).toContain(dimAnsi);
+		expect(railFor("PROVIDER NORMAL")).not.toContain(dimAnsi);
+
+		await previewProvider("PROVIDER NORMAL");
+		expect(railFor("PROVIDER NORMAL")).not.toContain(dimAnsi);
+		expect(railFor("PROVIDER FAIL")).toContain(dimAnsi);
+		expect(railFor("LOCAL LLAMA")).toContain(dimAnsi);
+		expect(modelRowFor("normal-model")).not.toContain(dimAnsi);
+		expect(modelRowFor("normal-alternate")).not.toContain(dimAnsi);
+
+		selector.handleInput("\x1b[C");
+		await Bun.sleep(10);
+		const firstNormalSelection = selectedModelId(["normal-model", "normal-alternate"]);
+		expect(firstNormalSelection).toBeDefined();
+		expect(modelRowFor(firstNormalSelection!)).not.toContain(dimAnsi);
+		selector.handleInput("\x1b[B");
+		await Bun.sleep(0);
+		expect(modelRowFor("normal-model")).not.toContain(dimAnsi);
+		expect(modelRowFor("normal-alternate")).not.toContain(dimAnsi);
+		selector.dispose();
+	});
+
+	test("rolesFirst wide puts available providers above dim local providers", async () => {
+		setThemeInstance(testTheme);
+		const dimAnsi = theme.getFgAnsi("dim");
+		const normalModel = model("provider-normal", "normal-model");
+		const authStorage = {
+			getGeneration: () => 1,
+			hasAuth: (provider: string) => provider === "provider-normal",
+		} as unknown as Parameters<typeof recordProviderAuthHealth>[0];
+		const registry = createRegistry() as unknown as TestModelRegistry & {
+			authStorage: Parameters<typeof recordProviderAuthHealth>[0];
+			getAvailable: () => Model[];
+			getAll: () => Model[];
+			hasConfiguredProviderAuth: (provider: string) => boolean;
+			getDiscoverableProviders: () => string[];
+			getApiKeyForProvider: (provider: string) => Promise<string | undefined>;
+		};
+		registry.authStorage = authStorage;
+		registry.getAvailable = () => [normalModel];
+		registry.getAll = () => [normalModel];
+		registry.hasConfiguredProviderAuth = provider => provider === "provider-normal" || provider === "local-llama";
+		registry.getDiscoverableProviders = () => ["local-llama"];
+		registry.getApiKeyForProvider = async provider => {
+			if (provider === "local-llama") return kNoAuth;
+			if (provider === "provider-normal") return "key";
+			return undefined;
+		};
+		recordProviderAuthHealth(authStorage, "provider-normal", "valid");
+
+		const selector = createSelector(() => {}, { rolesFirst: true, registry });
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+
+		const railLines = () =>
+			selector.render(110).map(line => {
+				const separator = line.indexOf("│");
+				return separator < 0 ? "" : line.slice(0, separator);
+			});
+		const railIndex = (label: string): number => {
+			const index = railLines().findIndex(line => Bun.stripANSI(line).includes(label));
+			expect(index).toBeGreaterThanOrEqual(0);
+			return index;
+		};
+		const railLabel = (label: string): string => railLines().find(line => Bun.stripANSI(line).includes(label)) ?? "";
+
+		expect(railIndex("PROVIDER NORMAL")).toBeLessThan(railIndex("LOCAL LLAMA"));
+		expect(railLabel("PROVIDER NORMAL")).toContain(`${theme.getFgAnsi("text")}PROVIDER NORMAL`);
+		expect(railLabel("LOCAL LLAMA")).toContain(`${dimAnsi}LOCAL LLAMA`);
+		selector.dispose();
+	});
+
+	test("All models ranks available models above unauthenticated defaults and search matches", async () => {
+		setThemeInstance(testTheme);
+		const normalTarget = model("provider-normal", "normal-target");
+		const failedTarget = model("provider-fail", "target");
+		const authStorage = {
+			getGeneration: () => 1,
+			hasAuth: (provider: string) => provider === "provider-normal" || provider === "provider-fail",
+		} as unknown as Parameters<typeof recordProviderAuthHealth>[0];
+		const models = [failedTarget, normalTarget];
+		const registry = createRegistry() as unknown as TestModelRegistry & {
+			authStorage: Parameters<typeof recordProviderAuthHealth>[0];
+			getAvailable: () => Model[];
+			getAll: () => Model[];
+			hasConfiguredProviderAuth: (provider: string) => boolean;
+			getApiKeyForProvider: (provider: string) => Promise<string | undefined>;
+		};
+		registry.authStorage = authStorage;
+		registry.getAvailable = () => models;
+		registry.getAll = () => models;
+		registry.hasConfiguredProviderAuth = provider => provider === "provider-normal" || provider === "provider-fail";
+		registry.getApiKeyForProvider = async provider => (provider === "provider-normal" ? "key" : undefined);
+		recordProviderAuthHealth(authStorage, "provider-normal", "valid");
+		recordProviderAuthHealth(authStorage, "provider-fail", "invalid");
+		const settings = Settings.isolated({ modelRoles: { default: "provider-fail/target" } });
+		const selector = createSelector(() => {}, { rolesFirst: true, registry, settings });
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+
+		selector.handleInput("\x1b[D");
+		let previewedAllModels = false;
+		for (let step = 0; step < 12; step++) {
+			if (normalizeRenderedText(selector.render(110).join("\n")).includes("Models · All models")) {
+				previewedAllModels = true;
+				break;
+			}
+			selector.handleInput("\x1b[B");
+			await Bun.sleep(0);
+		}
+		expect(previewedAllModels).toBe(true);
+
+		const contentLines = (): string[] =>
+			selector.render(110).map(line => {
+				const separator = line.indexOf("│");
+				return Bun.stripANSI(separator < 0 ? line : line.slice(separator + 1));
+			});
+		const rowIndex = (needle: string): number => contentLines().findIndex(line => line.includes(needle));
+		const expectAvailableFirst = () => {
+			const availableIndex = rowIndex("provider-normal/normal-target");
+			const unavailableIndex = rowIndex("provider-fail/target");
+			expect(availableIndex).toBeGreaterThanOrEqual(0);
+			expect(unavailableIndex).toBeGreaterThanOrEqual(0);
+			expect(availableIndex).toBeLessThan(unavailableIndex);
+		};
+
+		expectAvailableFirst();
+
+		selector.handleInput("\x1b[C");
+		await Bun.sleep(0);
+		for (const char of "target") selector.handleInput(char);
+		await Bun.sleep(0);
+		expect(selector.getSearchInput().getValue()).toBe("target");
+		expectAvailableFirst();
+		selector.dispose();
+	});
+
+	test("rolesFirst preset groups and expanded profiles rank available entries first", async () => {
+		setThemeInstance(testTheme);
+		const unavailableCustom: ModelProfileDefinition = {
+			name: "aaa-custom",
+			displayName: "Custom Unavailable",
+			providerGroup: "CUSTOM",
+			requiredProviders: ["provider-b"],
+			modelMapping: { default: "provider-b/default" },
+			source: "user",
+		};
+		const profiles = new Map<string, ModelProfileDefinition>([
+			[profile.name, profile],
+			[profileB.name, profileB],
+			[unavailableCustom.name, unavailableCustom],
+		]);
+		const registry = createRegistry() as unknown as TestModelRegistry & {
+			getModelProfiles: () => ReadonlyMap<string, ModelProfileDefinition>;
+			getModelProfile: (name: string) => ModelProfileDefinition | undefined;
+			getAvailableModelProfileNames: () => string[];
+			getApiKeyForProvider: (provider: string) => Promise<string | undefined>;
+		};
+		registry.getModelProfiles = () => new Map(profiles);
+		registry.getModelProfile = name => profiles.get(name);
+		registry.getAvailableModelProfileNames = () => [...profiles.keys()];
+		registry.getApiKeyForProvider = async provider => (provider === "provider-a" ? "key" : undefined);
+		const selector = createSelector(() => {}, { rolesFirst: true, registry });
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+
+		selector.handleInput("\x1bOQ");
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		expect(selector.__testViewMode()).toBe("presets");
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("group:CUSTOM");
+		let rendered = normalizeRenderedText(selector.render(110).join("\n"));
+		expect(rendered).toContain("✓ CUSTOM");
+		expect(rendered).toContain("✗ CODEX");
+		expect(rendered.indexOf("✓ CUSTOM")).toBeLessThan(rendered.indexOf("✗ CODEX"));
+
+		selector.handleInput("\n");
+		rendered = normalizeRenderedText(selector.render(110).join("\n"));
+		expect(rendered.indexOf("✓ CUSTOM")).toBeLessThan(rendered.indexOf("✓ Profile Alpha"));
+		expect(rendered.indexOf("✓ Profile Alpha")).toBeLessThan(rendered.indexOf("✗ Custom Unavailable"));
+		expect(rendered.indexOf("✗ Custom Unavailable")).toBeLessThan(rendered.indexOf("✗ CODEX"));
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("group:CUSTOM");
+		selector.handleInput("\x1b[B");
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("profile:CUSTOM:profile-a");
+		selector.handleInput("\x1b[B");
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("profile:CUSTOM:aaa-custom");
+		selector.dispose();
+	});
+
+	test("rolesFirst presets keeps the selected group when availability reorders groups", async () => {
+		setThemeInstance(testTheme);
+		const authenticatedProviders = new Set(["provider-a", "provider-b"]);
+		let authGenerationChanged: (() => void) | undefined;
+		const registry = createRegistry() as unknown as TestModelRegistry & {
+			authStorage: { onGenerationChanged: (listener: () => void) => () => void };
+			getApiKeyForProvider: (provider: string) => Promise<string | undefined>;
+		};
+		registry.authStorage = {
+			onGenerationChanged: listener => {
+				authGenerationChanged = listener;
+				return () => {};
+			},
+		};
+		registry.getApiKeyForProvider = async provider => (authenticatedProviders.has(provider) ? "key" : undefined);
+		const selector = createSelector(() => {}, { rolesFirst: true, registry });
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		selector.handleInput("\x1bOQ");
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		expect(selector.__testViewMode()).toBe("presets");
+		let rendered = normalizeRenderedText(selector.render(110).join("\n"));
+		expect(rendered).toContain("✓ CODEX");
+		expect(rendered).toContain("✓ CUSTOM");
+
+		selector.handleInput("\x1b[B");
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("group:CUSTOM");
+
+		authenticatedProviders.delete("provider-b");
+		authGenerationChanged?.();
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		rendered = normalizeRenderedText(selector.render(110).join("\n"));
+		expect(rendered).toContain("✓ CUSTOM");
+		expect(rendered).toContain("✗ CODEX");
+		expect(rendered.indexOf("✓ CUSTOM")).toBeLessThan(rendered.indexOf("✗ CODEX"));
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("group:CUSTOM");
+		selector.dispose();
+	});
+
+	test("rolesFirst presets keeps the selected expanded profile when availability reorders profiles", async () => {
+		setThemeInstance(testTheme);
+		const unavailableCustom: ModelProfileDefinition = {
+			name: "aaa-custom",
+			displayName: "Custom Unavailable",
+			providerGroup: "CUSTOM",
+			requiredProviders: ["provider-b"],
+			modelMapping: { default: "provider-b/default" },
+			source: "user",
+		};
+		const profiles = new Map<string, ModelProfileDefinition>([
+			[profile.name, profile],
+			[unavailableCustom.name, unavailableCustom],
+		]);
+		const authenticatedProviders = new Set(["provider-a", "provider-b"]);
+		let authGenerationChanged: (() => void) | undefined;
+		const registry = createRegistry() as unknown as TestModelRegistry & {
+			authStorage: { onGenerationChanged: (listener: () => void) => () => void };
+			getModelProfiles: () => ReadonlyMap<string, ModelProfileDefinition>;
+			getModelProfile: (name: string) => ModelProfileDefinition | undefined;
+			getAvailableModelProfileNames: () => string[];
+			getApiKeyForProvider: (provider: string) => Promise<string | undefined>;
+		};
+		registry.authStorage = {
+			onGenerationChanged: listener => {
+				authGenerationChanged = listener;
+				return () => {};
+			},
+		};
+		registry.getModelProfiles = () => new Map(profiles);
+		registry.getModelProfile = name => profiles.get(name);
+		registry.getAvailableModelProfileNames = () => [...profiles.keys()];
+		registry.getApiKeyForProvider = async provider => (authenticatedProviders.has(provider) ? "key" : undefined);
+		const selector = createSelector(() => {}, { rolesFirst: true, registry });
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		selector.handleInput("\x1bOQ");
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		expect(selector.__testViewMode()).toBe("presets");
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("group:CUSTOM");
+
+		selector.handleInput("\n");
+		selector.handleInput("\x1b[B");
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("profile:CUSTOM:aaa-custom");
+		selector.handleInput("\x1b[B");
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("profile:CUSTOM:profile-a");
+
+		authenticatedProviders.delete("provider-b");
+		authGenerationChanged?.();
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const rendered = normalizeRenderedText(selector.render(110).join("\n"));
+		expect(rendered.indexOf("✓ Profile Alpha")).toBeGreaterThanOrEqual(0);
+		expect(rendered.indexOf("✗ Custom Unavailable")).toBeGreaterThanOrEqual(0);
+		expect(rendered.indexOf("✓ Profile Alpha")).toBeLessThan(rendered.indexOf("✗ Custom Unavailable"));
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("profile:CUSTOM:profile-a");
+		selector.dispose();
+	});
+
+	test("rolesFirst wide All models keeps the selected model when availability reorders models", async () => {
+		setThemeInstance(testTheme);
+		let generationChanged: (() => void) | undefined;
+		const normalModel = model("provider-normal", "normal-model");
+		const failedModel = model("provider-fail", "failed-model");
+		const authStorage = {
+			onGenerationChanged(listener: () => void) {
+				generationChanged = listener;
+				return () => {};
+			},
+			getGeneration: () => 1,
+			hasAuth: (provider: string) => provider === "provider-normal" || provider === "provider-fail",
+		} as unknown as Parameters<typeof recordProviderAuthHealth>[0];
+		let catalogChanged: (() => void) | undefined;
+		const registry = createRegistry() as unknown as TestModelRegistry & {
+			authStorage: Parameters<typeof recordProviderAuthHealth>[0];
+			getAvailable: () => Model[];
+			getAll: () => Model[];
+			hasConfiguredProviderAuth: (provider: string) => boolean;
+			getApiKeyForProvider: (provider: string) => Promise<string | undefined>;
+			onCatalogChanged: (listener: () => void) => () => void;
+		};
+		registry.authStorage = authStorage;
+		registry.getAvailable = () => [normalModel, failedModel];
+		registry.getAll = () => [normalModel, failedModel];
+		registry.hasConfiguredProviderAuth = provider => provider === "provider-normal" || provider === "provider-fail";
+		registry.getApiKeyForProvider = async provider => (provider === "provider-normal" ? "key" : undefined);
+		registry.onCatalogChanged = listener => {
+			catalogChanged = listener;
+			return () => {};
+		};
+		recordProviderAuthHealth(authStorage, "provider-normal", "valid");
+		recordProviderAuthHealth(authStorage, "provider-fail", "valid");
+		const selector = createSelector(() => {}, { rolesFirst: true, registry });
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+
+		selector.handleInput("\x1b[D");
+		let previewedAllModels = false;
+		for (let step = 0; step < 12; step++) {
+			if (normalizeRenderedText(selector.render(110).join("\n")).includes("Models · All models")) {
+				previewedAllModels = true;
+				break;
+			}
+			selector.handleInput("\x1b[B");
+			await Bun.sleep(0);
+		}
+		expect(previewedAllModels).toBe(true);
+		selector.handleInput("\x1b[C");
+		await Bun.sleep(0);
+
+		const contentLines = (): string[] =>
+			selector.render(110).map(line => {
+				const separator = line.indexOf("│");
+				return Bun.stripANSI(separator < 0 ? line : line.slice(separator + 1));
+			});
+		const rowIndex = (needle: string): number => contentLines().findIndex(line => line.includes(needle));
+		const selectedRowHas = (needle: string): boolean =>
+			contentLines().some(line => line.includes(MODEL_CURSOR) && line.includes(needle));
+
+		expect(rowIndex("provider-fail/failed-model")).toBeGreaterThanOrEqual(0);
+		expect(rowIndex("provider-fail/failed-model")).toBeLessThan(rowIndex("provider-normal/normal-model"));
+		expect(selectedRowHas("provider-fail/failed-model")).toBe(true);
+
+		recordProviderAuthHealth(authStorage, "provider-fail", "invalid");
+		catalogChanged?.();
+		await Bun.sleep(0);
+		setThemeInstance(testTheme);
+		expect(rowIndex("provider-normal/normal-model")).toBeGreaterThanOrEqual(0);
+		expect(rowIndex("provider-normal/normal-model")).toBeLessThan(rowIndex("provider-fail/failed-model"));
+		expect(selectedRowHas("provider-fail/failed-model")).toBe(true);
+
+		// A refresh while Presets owns focus must reorder the rail without changing the remembered model.
+		selector.handleInput("\x1b[Z");
+		await Bun.sleep(10);
+		expect(selector.__testViewMode()).toBe("presets");
+		recordProviderAuthHealth(authStorage, "provider-fail", "valid");
+		generationChanged?.();
+		await Bun.sleep(10);
+		const rail = selector.render(110).map(line => Bun.stripANSI(line).split("│")[0].trim());
+		expect(rail.indexOf("PROVIDER FAIL")).toBeGreaterThanOrEqual(0);
+		expect(rail.indexOf("PROVIDER FAIL")).toBeLessThan(rail.indexOf("PROVIDER NORMAL"));
+		selector.handleInput("\t");
+		expect(rowIndex("provider-fail/failed-model")).toBeLessThan(rowIndex("provider-normal/normal-model"));
+		expect(selectedRowHas("provider-fail/failed-model")).toBe(true);
+		selector.dispose();
+	});
+
+	test("rolesFirst wide keeps the active provider tab when availability reorders providers", async () => {
+		setThemeInstance(testTheme);
+		const normalModel = model("provider-normal", "normal-model");
+		const failedModel = model("provider-fail", "failed-model");
+		const authStorage = {
+			getGeneration: () => 1,
+			hasAuth: (provider: string) => provider === "provider-normal" || provider === "provider-fail",
+		} as unknown as Parameters<typeof recordProviderAuthHealth>[0];
+		let catalogChanged: (() => void) | undefined;
+		const registry = createRegistry() as unknown as TestModelRegistry & {
+			authStorage: Parameters<typeof recordProviderAuthHealth>[0];
+			getAvailable: () => Model[];
+			getAll: () => Model[];
+			hasConfiguredProviderAuth: (provider: string) => boolean;
+			getApiKeyForProvider: (provider: string) => Promise<string | undefined>;
+			onCatalogChanged: (listener: () => void) => () => void;
+		};
+		registry.authStorage = authStorage;
+		registry.getAvailable = () => [normalModel, failedModel];
+		registry.getAll = () => [normalModel, failedModel];
+		registry.hasConfiguredProviderAuth = provider => provider === "provider-normal" || provider === "provider-fail";
+		registry.getApiKeyForProvider = async provider => (provider === "provider-normal" ? "key" : undefined);
+		registry.onCatalogChanged = listener => {
+			catalogChanged = listener;
+			return () => {};
+		};
+		recordProviderAuthHealth(authStorage, "provider-normal", "valid");
+		recordProviderAuthHealth(authStorage, "provider-fail", "valid");
+		const selector = createSelector(() => {}, { rolesFirst: true, registry });
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+
+		selector.handleInput("\x1b[D");
+		let previewedFailedProvider = false;
+		for (let step = 0; step < 12; step++) {
+			if (normalizeRenderedText(selector.render(110).join("\n")).includes("Models · PROVIDER FAIL")) {
+				previewedFailedProvider = true;
+				break;
+			}
+			selector.handleInput("\x1b[B");
+			await Bun.sleep(0);
+		}
+		expect(previewedFailedProvider).toBe(true);
+
+		recordProviderAuthHealth(authStorage, "provider-fail", "invalid");
+		catalogChanged?.();
+		await Bun.sleep(0);
+		setThemeInstance(testTheme);
+		expect(normalizeRenderedText(selector.render(110).join("\n"))).toContain("Models · PROVIDER FAIL");
+		const railLines = () =>
+			selector.render(110).map(line => {
+				const separator = line.indexOf("│");
+				return separator < 0 ? "" : Bun.stripANSI(line.slice(0, separator));
+			});
+		const railIndex = (label: string): number => {
+			const index = railLines().findIndex(line => line.includes(label));
+			expect(index).toBeGreaterThanOrEqual(0);
+			return index;
+		};
+		expect(railIndex("PROVIDER NORMAL")).toBeLessThan(railIndex("PROVIDER FAIL"));
+		selector.dispose();
+	});
+
+	test("12-row preset preview keeps proposed role bindings visible with a current model and three assigned roles", async () => {
+		setThemeInstance(testTheme);
+		const settings = Settings.isolated({
+			"task.agentModelOverrides": {
+				executor: "provider-b/default",
+				architect: "provider-b/org/flare-alias",
+				planner: "provider-a/alternate",
+			},
+		});
+		const selector = createSelector(() => {}, {
+			rolesFirst: true,
+			rows: 12,
+			settings,
+			currentModel: defaultModel,
+		});
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		selector.handleInput("\x1bOQ");
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const landing = normalizeRenderedText(selector.render(110).join("\n"));
+		expect(landing).toContain("Current: provider-a/default");
+		expect(landing).toContain("EXECUTOR: provider-b/default");
+		expect(landing).toContain("ARCHITECT: provider-b/org/flare-alias");
+		expect(landing).toContain("PLANNER: provider-a/alternate");
+
+		selector.handleInput("\x1b[B");
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("group:CUSTOM");
+		selector.handleInput("\n");
+		selector.handleInput("\x1b[B");
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("profile:CUSTOM:profile-a");
+		selector.handleInput("\n");
+
+		const frame = selector.render(110);
+		expect(frame.length).toBe(8);
+		const rendered = normalizeRenderedText(frame.join("\n"));
+		expect(rendered).toContain("Preset preview: Profile Alpha");
+		expect(rendered).toContain("DEFAULT: provider-a/default");
+		expect(rendered).toContain("EXECUTOR: provider-a/alternate");
+		selector.dispose();
+	});
+
+	test("removing a preset while tabbed away or in its scope menu restores list input", async () => {
+		for (const openScope of [false, true]) {
+			setThemeInstance(testTheme);
+			const profiles = new Map<string, ModelProfileDefinition>([
+				[profile.name, profile],
+				[profileB.name, profileB],
+			]);
+			let catalogChanged: (() => void) | undefined;
+			const registry = createRegistry() as unknown as TestModelRegistry & {
+				onCatalogChanged: (listener: () => void) => () => void;
+			};
+			registry.getModelProfiles = () => new Map(profiles);
+			registry.getModelProfile = (name: string) => profiles.get(name);
+			registry.getAvailableModelProfileNames = () => [...profiles.keys()];
+			registry.onCatalogChanged = listener => {
+				catalogChanged = listener;
+				return () => {};
+			};
+			const select = vi.fn();
+			const selector = createSelector(select, { rolesFirst: true, registry });
+			await Bun.sleep(10);
+			setThemeInstance(testTheme);
+			selector.handleInput("\x1bOQ");
+			await Bun.sleep(10);
+			setThemeInstance(testTheme);
+			selector.handleInput("\x1b[B");
+			selector.handleInput("\n");
+			selector.handleInput("\x1b[B");
+			expect(selector.__testSelectedPresetRowIdentity()).toBe("profile:CUSTOM:profile-a");
+			selector.handleInput("\n");
+			let rendered = normalizeRenderedText(selector.render(110).join("\n"));
+			expect(rendered).toContain("Preset preview: Profile Alpha");
+			if (openScope) {
+				selector.handleInput("\n");
+				rendered = normalizeRenderedText(selector.render(110).join("\n"));
+				expect(rendered).toContain("Apply for this session");
+			} else {
+				selector.handleInput("\t");
+				expect(selector.__testViewMode()).toBe("models");
+			}
+			profiles.delete(profile.name);
+			catalogChanged?.();
+			await Bun.sleep(0);
+			setThemeInstance(testTheme);
+			if (!openScope) selector.handleInput("\x1b[Z");
+			await Bun.sleep(10);
+			setThemeInstance(testTheme);
+			expect(selector.__testViewMode()).toBe("presets");
+			rendered = normalizeRenderedText(selector.render(110).join("\n"));
+			expect(rendered).not.toContain("Preset preview: Profile Alpha");
+			expect(selector.__testSelectedPresetRowIdentity()).toBe("imageRole");
+			selector.handleInput("\n");
+			expect(selector.__testViewMode()).toBe("models");
+			expect(select).not.toHaveBeenCalled();
+			selector.dispose();
+		}
 	});
 });
