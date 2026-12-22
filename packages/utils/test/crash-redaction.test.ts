@@ -46,6 +46,21 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		expect(redactCrashSecrets(quoted)).not.toContain("secret");
 	});
 
+	it("redacts standalone multiline quoted credentials without a colon", () => {
+		const closed = 'password="first-secret\nsecret-continuation"';
+		expect(redactCrashSecretsPreservingLines(closed)).toBe('password="«redacted»\n«redacted»"');
+		expect(redactCrashSecretsPreservingLines(closed)).not.toContain("secret");
+		expect(redactCrashSecretsPreservingLines(closed).split("\n")).toHaveLength(2);
+	});
+
+	it("masks complete credential containers without preserving a value-bearing first line", () => {
+		const input = 'password={ note: "opaque-value-xyz", nested: {\n  enabled: true\n}}';
+		const redacted = redactCrashSecretsPreservingLines(input);
+		expect(redacted).not.toContain("opaque-value-xyz");
+		expect(redacted).toContain("«redacted»");
+		expect(redacted.split("\n")).toHaveLength(input.split("\n").length);
+	});
+
 	it("preserves exact minimum-length redaction boundaries across all rules", () => {
 		// Global minimum 4-char labeled assignments and containers
 		expect(redactCrashSecrets("")).toBe("");
