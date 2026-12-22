@@ -286,36 +286,20 @@ await resolveAwsCredentials({ profile: "probe" });
 				const throughUnreadableRoot = refusal({ PATH: `/usr/bin:${parent}/ROOT/bin` });
 				await fs.chmod(root, 0o755);
 				expect(throughUnreadableRoot).toContain("the PATH entry");
-				// The kernel reaches `link` through short links although its full path is too long to look up.
-				const name = "d".repeat(200);
-				const makeDeep = `for i in 1 2 3 4; do mkdir "$1" && cd -P "$1" || exit 1; done; ln -s "$1/$1" hop
-					for i in 5 6; do mkdir "$1" && cd -P "$1" || exit 1; done; ln -s "$2" link`;
-				const made = Bun.spawnSync(["/bin/sh", "-c", makeDeep, "sh", name, path.join(root, "bin")], {
-					cwd: parent,
-				});
-				expect(made.exitCode, made.stderr.toString()).toBe(0);
-				await fs.symlink(Array(4).fill(name).join("/"), path.join(parent, "deep"));
-				const deepLink = path.join(parent, "deep-link");
-				await fs.symlink("deep/hop/link", deepLink);
-				const throughDeepLink = refusal({ PATH: `/usr/bin:${deepLink}` });
-				const reached = Bun.spawnSync([
-					"/bin/sh",
-					"-c",
-					'cd -P "$1" && /bin/pwd',
-					"sh",
-					deepLink,
-				]).stdout.toString();
-				Bun.spawnSync(["/bin/rm", "-rf", name], { cwd: parent }); // too deep for fs.rm
-				expect(reached.trim()).toBe(path.join(root, "bin"));
-				expect(throughDeepLink).toContain("the PATH entry");
-				// Only special directly beneath `/`.
-				expect(refusal({ PATH: `/usr/bin:${parent}/.resolve/bin` })).toBeUndefined();
 			}
 			const loop = path.join(parent, "loop");
 			await fs.symlink(loop, loop);
 			const sibling = path.join(parent, "sibling");
 			await fs.symlink("/usr/bin", sibling);
-			for (const entry of [parent, sibling, `${sibling}/../lib`, loop, `${root}/../sibling`, `${root}-other`]) {
+			for (const entry of [
+				parent,
+				sibling,
+				`${sibling}/../lib`,
+				loop,
+				`${root}/../sibling`,
+				`${root}-other`,
+				`${parent}/.resolve/bin`,
+			]) {
 				expect(refusal({ PATH: `/usr/bin:/bin:${entry}` }), entry).toBeUndefined();
 			}
 			const google = (file: string) => refusal({ PATH: "/usr/bin", GOOGLE_APPLICATION_CREDENTIALS: file });
@@ -336,6 +320,54 @@ await resolveAwsCredentials({ profile: "probe" });
 			}
 		});
 	});
+
+	it.skipIf(process.platform !== "darwin")(
+		"refuses links the kernel follows but this process cannot read",
+		async () => {
+			await withRoot(async (root, parent) => {
+				const refusal = (entry: string) => confinedHostEnvironmentRefusal(root, { PATH: `/usr/bin:${entry}` });
+				const run = (script: string, ...args: string[]) =>
+					Bun.spawnSync(["/bin/sh", "-c", script, "sh", ...args], { cwd: parent });
+				await fs.mkdir(path.join(root, "bin"));
+				await fs.symlink("/usr/bin", path.join(root, "leads-out"));
+				const name = "d".repeat(200);
+				try {
+					for (const target of ["not-yet", "leads-out"]) {
+						for (const [index, command] of [
+							"chmod -h 000",
+							'chmod -h +a "everyone deny read,readattr"',
+						].entries()) {
+							const link = path.join(parent, `${target}-${index}`);
+							const made = run(`ln -s "$2" "$1" && ${command} "$1"`, link, path.join(root, target));
+							expect(made.exitCode, made.stderr.toString()).toBe(0);
+							expect(refusal(link), link).toContain("the PATH entry");
+						}
+					}
+					// Nothing opens through a directory this process cannot search.
+					await fs.mkdir(path.join(parent, "closed", "bin"), { recursive: true });
+					await fs.chmod(path.join(parent, "closed"), 0o600);
+					expect(refusal(path.join(parent, "closed", "bin"))).toBeUndefined();
+
+					// Reached through short links, although its full path is too long to look up.
+					const deep = run(
+						`for i in 1 2 3 4; do mkdir "$1" && cd -P "$1" || exit 1; done; ln -s "$1/$1" hop
+					for i in 5 6; do mkdir "$1" && cd -P "$1" || exit 1; done; ln -s "$2" link`,
+						name,
+						path.join(root, "bin"),
+					);
+					expect(deep.exitCode, deep.stderr.toString()).toBe(0);
+					await fs.symlink(Array(4).fill(name).join("/"), path.join(parent, "deep"));
+					const deepLink = path.join(parent, "deep-link");
+					await fs.symlink("deep/hop/link", deepLink);
+					expect(run('cd -P "$1" && /bin/pwd', deepLink).stdout.toString().trim()).toBe(path.join(root, "bin"));
+					expect(refusal(deepLink)).toContain("the PATH entry");
+				} finally {
+					// fs.rm cannot remove the closed directory or the deep tree.
+					run('chmod 755 closed; rm -rf "$1"', name);
+				}
+			});
+		},
+	);
 
 	it.skipIf(process.platform !== "darwin" || !sandboxExecAvailable())(
 		"runs no program planted on an in-root PATH entry before refusing the launch",

@@ -474,8 +474,38 @@ const CREDENTIAL_FILE_VARIABLES = [
  */
 const MAGIC_PATH_NAMES = new Set([".vol", ".nofollow", ".resolve"]);
 
-/** `readlink` failures that mean a name is no link, or that nothing can be opened through it. */
-const NOT_A_LINK_CODES = new Set(["EINVAL", "ENOENT", "ENOTDIR", "EACCES", "EPERM"]);
+function errorCode(run: () => unknown): string | undefined {
+	try {
+		run();
+		return undefined;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code ?? "UNKNOWN";
+	}
+}
+
+/**
+ * The target of the link `name` in `directory`; `undefined` when `name` is no link or
+ * nothing can be opened through it; `"unreadable"` when it may be a link the kernel follows
+ * but this process cannot read. The kernel needs no read permission on a link, and it
+ * follows short relative links into directories whose full path is too long to look up.
+ */
+function linkTarget(directory: string, name: string): { target: string } | "unreadable" | undefined {
+	const file = path.join(directory, name);
+	try {
+		return { target: fsSync.readlinkSync(file) };
+	} catch {
+		// Decided below.
+	}
+	let isLink = false;
+	const failure = errorCode(() => {
+		isLink = fsSync.lstatSync(file).isSymbolicLink();
+	});
+	if (failure === undefined) return isLink ? "unreadable" : undefined;
+	if (failure === "ENOENT" || failure === "ENOTDIR") return undefined;
+	// In a directory this process cannot search, the kernel cannot look the name up either.
+	const searchable = errorCode(() => fsSync.accessSync(directory, fsSync.constants.X_OK));
+	return failure === "EACCES" && searchable === "EACCES" ? undefined : "unreadable";
+}
 
 /** The real path of `target`, or `target` when it is missing; `realRoot` is recognized even where realpath is denied. */
 function canonicalDirectory(target: string, realRoot: string): string {
@@ -525,22 +555,16 @@ function looksUpNameInRoot(root: string, base: string, target: string, allowCont
 		const next = path.join(current, part);
 		// Passing through the root itself is fine; ending there is judged below.
 		if (next !== realRoot && modelControls(next)) return true;
-		let link: string | undefined;
-		try {
-			link = fsSync.readlinkSync(next);
-		} catch (error) {
-			// Any other failure leaves a link unread. ENAMETOOLONG is one: the kernel follows
-			// short relative links into directories whose full path is too long to look up.
-			if (!NOT_A_LINK_CODES.has((error as NodeJS.ErrnoException).code ?? "")) return true;
-		}
+		const link = linkTarget(current, part);
+		if (link === "unreadable") return true;
 		if (link === undefined) {
 			current = canonicalDirectory(next, realRoot);
 			continue;
 		}
 		// The kernel gives up on longer chains, so nothing is opened through one.
 		if (++links > 40) return false;
-		pending.push(...link.split(path.sep).reverse());
-		if (path.isAbsolute(link)) current = path.sep;
+		pending.push(...link.target.split(path.sep).reverse());
+		if (path.isAbsolute(link.target)) current = path.sep;
 	}
 	return modelControls(current);
 }

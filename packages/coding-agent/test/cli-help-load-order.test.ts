@@ -92,7 +92,7 @@ describe("CLI help load order", () => {
 	it("keeps utils/env out of the eager CLI module graph", async () => {
 		// Importing it installs the project .env, which must not happen before routing and
 		// the malloc-guard re-exec.
-		const graph = await eagerModuleGraph(cliMainPath);
+		const graph = await eagerModuleGraph(path.join(path.dirname(cliMainPath), "cli-ordinary.ts"));
 		expect(graph.some(entry => entry.endsWith("bash-shell-worker-protocol.ts"))).toBe(true);
 		expect(graph.filter(entry => entry.endsWith(path.join("utils", "src", "env.ts")))).toEqual([]);
 	}, 60_000);
