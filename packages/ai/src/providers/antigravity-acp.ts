@@ -137,6 +137,7 @@ const EFFORT_RANK: Record<Effort, number> = {
 	[Effort.High]: 3,
 	[Effort.XHigh]: 4,
 	[Effort.Max]: 5,
+	[Effort.Persistent]: 6,
 };
 
 const KNOWN_EFFORT_SUFFIXES: readonly Effort[] = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
