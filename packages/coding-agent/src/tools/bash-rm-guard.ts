@@ -4242,6 +4242,13 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 			state.cwds = [...nextCwds];
 		}
 		unwrapped.child = { ...unwrapped.child, cwds: state.cwds, cwdUnknown: state.cwdUnknown };
+		if (state.cwdUnknown) {
+			// A nested shell can recompute PWD after the wrapper changes directories.
+			// Leave the parent's variables intact for already-expanded arguments.
+			unwrapped.child.vars = new Map(unwrapped.child.vars);
+			unwrapped.child.vars.set("PWD", [unknown()]);
+			unwrapped.child.vars.set("OLDPWD", [unknown()]);
+		}
 	}
 	if (unwrapped.unmodeledScope && !ctx.unmodeledScope) {
 		const previousScope = ctx.unmodeledScope;
@@ -4287,6 +4294,9 @@ function checkUnwrappedSimple(
 	}
 	const identity = resolveExecutableIdentity(program, unwrapped.child, ctx, unwrapped.executableSearch ?? "path");
 	const base = identity.base;
+	if (unwrapped.child.cwdUnknown && identity.pathQualified && !ctx.pathApi.isAbsolute(program)) {
+		return refusal("a relative executable cannot be resolved from an unknown working directory");
+	}
 	if (
 		unwrapped.executableSearch === "default" &&
 		identity.unresolved &&

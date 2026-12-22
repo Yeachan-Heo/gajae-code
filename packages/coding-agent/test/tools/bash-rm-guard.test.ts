@@ -353,6 +353,17 @@ describe("checkRecursiveDeletion analysis limits", () => {
 		expect(checkRecursiveDeletion(`${overCap}\nrm -rf ..`, options).block).toBe(true);
 	});
 
+	it("does not reuse a stale PWD in a wrapped shell after the cwd cap", () => {
+		const wrapped = `${cwdTransitionScript(ANALYSIS_CWD_LIMIT - 1)}\nPWD=/tmp/scratch; env -C / bash -c`;
+		expect(checkRecursiveDeletion(`${wrapped} 'rm -rf "$PWD"'`, options).block).toBe(true);
+		expect(checkRecursiveDeletion(`${wrapped} 'echo ok'`, options).block).toBe(false);
+	});
+
+	it("refuses relative executables whose shell identity is unknown after the cwd cap", () => {
+		const script = `${cwdTransitionScript(ANALYSIS_CWD_LIMIT)}\n./custom-shell -c 'rm -rf /'`;
+		expect(checkRecursiveDeletion(script, options).reason).toContain("relative executable");
+	});
+
 	it("allows ordinary scripts visiting many sibling directories", () => {
 		const siblingBuild = Array.from({ length: 15 }, (_, index) => `cd p${index}\nmake\ncd ..`).join("\n");
 		expect(checkRecursiveDeletion(siblingBuild, options).block).toBe(false);
