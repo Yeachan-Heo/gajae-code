@@ -127,6 +127,8 @@ mod unix {
 			const { std::cell::RefCell::new(None) };
 		static BEFORE_ROLLBACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
 			const { std::cell::RefCell::new(None) };
+		static BEFORE_MODE: std::cell::RefCell<Option<Box<dyn FnOnce(libc::c_int)>>> =
+			const { std::cell::RefCell::new(None) };
 		static BEFORE_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce(libc::c_int)>>> =
 			const { std::cell::RefCell::new(None) };
 	}
@@ -144,6 +146,11 @@ mod unix {
 	#[cfg(test)]
 	pub(super) fn set_before_rollback_hook(hook: Box<dyn FnOnce()>) {
 		BEFORE_ROLLBACK.with(|slot| *slot.borrow_mut() = Some(hook));
+	}
+
+	#[cfg(test)]
+	pub(super) fn set_before_mode_hook(hook: Box<dyn FnOnce(libc::c_int)>) {
+		BEFORE_MODE.with(|slot| *slot.borrow_mut() = Some(hook));
 	}
 
 	#[cfg(test)]
@@ -174,6 +181,15 @@ mod unix {
 		BEFORE_ROLLBACK.with(|slot| {
 			if let Some(hook) = slot.borrow_mut().take() {
 				hook();
+			}
+		});
+	}
+
+	#[cfg(test)]
+	fn before_mode(fd: libc::c_int) {
+		BEFORE_MODE.with(|slot| {
+			if let Some(hook) = slot.borrow_mut().take() {
+				hook(fd);
 			}
 		});
 	}
@@ -695,13 +711,17 @@ mod unix {
 							return Err(last_os_error());
 						}
 					}
+					// Install the target ACL before the mode and before any payload bytes.
+					// The staged inode may carry an ACL inherited from the parent; a mode
+					// change widens that ACL's mask and would briefly admit a principal the
+					// target denies, who could keep the descriptor and read later bytes.
+					target.acl.apply(staged.0).map_err(ConfineError::Io)?;
+					#[cfg(test)]
+					before_mode(staged.0);
 					// SAFETY: staged is live; restores the target mode the umask masked.
 					if unsafe { libc::fchmod(staged.0, mode) } != 0 {
 						return Err(last_os_error());
 					}
-					// Install the target ACL before any payload bytes exist, so a reader
-					// admitted by an inherited parent ACL cannot observe staged contents.
-					target.acl.apply(staged.0).map_err(ConfineError::Io)?;
 					let applied = fstat(&staged)?;
 					if applied.st_uid != target.uid || applied.st_gid != target.gid {
 						return Err(ConfineError::Io(io::Error::other(
@@ -1231,6 +1251,15 @@ mod tests {
 		}
 
 		let expected = target_acl.clone();
+		unix::set_before_mode_hook(Box::new(move |fd| {
+			assert_eq!(
+				fd_xattr(fd, ACCESS).expect("read staged ACL"),
+				Some(expected),
+				"a mode change on the inherited ACL would widen its mask; the target ACL must come \
+				 first"
+			);
+		}));
+		let expected = target_acl.clone();
 		unix::set_before_write_hook(Box::new(move |fd| {
 			assert_eq!(
 				fd_xattr(fd, ACCESS).expect("read staged ACL"),
@@ -1247,5 +1276,79 @@ mod tests {
 			.expect("atomic replace with inherited default ACL");
 		assert_eq!(fs::read_to_string(&target).expect("read target"), "new");
 		assert_eq!(linux_xattr(&target, ACCESS).expect("read ACL"), Some(target_acl));
+	}
+
+	/// Number of entries in the extended ACL of `fd`.
+	#[cfg(target_os = "macos")]
+	fn macos_acl_entries(fd: libc::c_int) -> usize {
+		unsafe extern "C" {
+			fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+			fn acl_get_entry(
+				acl: *mut libc::c_void,
+				entry_id: libc::c_int,
+				entry: *mut *mut libc::c_void,
+			) -> libc::c_int;
+			fn acl_free(object: *mut libc::c_void) -> libc::c_int;
+		}
+		const ACL_FIRST_ENTRY: libc::c_int = 0;
+		const ACL_NEXT_ENTRY: libc::c_int = -1;
+		// SAFETY: fd is live; a non-null result is an owned ACL freed below.
+		let acl = unsafe { acl_get_fd(fd) };
+		if acl.is_null() {
+			return 0;
+		}
+		let mut entry = std::ptr::null_mut();
+		let mut count = 0;
+		// SAFETY: acl is live and entry is writable.
+		while unsafe {
+			acl_get_entry(
+				acl,
+				if count == 0 {
+					ACL_FIRST_ENTRY
+				} else {
+					ACL_NEXT_ENTRY
+				},
+				&raw mut entry,
+			)
+		} == 0
+		{
+			count += 1;
+		}
+		// SAFETY: acl is the allocation returned by acl_get_fd.
+		unsafe { acl_free(acl) };
+		count
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn write_atomic_installs_target_acl_before_mode_and_bytes_on_macos() {
+		use std::os::fd::AsRawFd;
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		fs::write(&target, "old").expect("write target");
+		// Every file created in the root inherits an entry granting everyone read;
+		// the target, created before it, carries no ACL.
+		let granted = std::process::Command::new("/bin/chmod")
+			.args(["+a", "everyone allow read,file_inherit"])
+			.arg(root.path())
+			.status()
+			.expect("run chmod");
+		let probe = root.path().join("probe");
+		fs::write(&probe, "").expect("write probe");
+		let inherits = macos_acl_entries(fs::File::open(&probe).expect("open probe").as_raw_fd()) > 0;
+		if !granted.success() || !inherits {
+			return;
+		}
+		unix::set_before_mode_hook(Box::new(|fd| {
+			assert_eq!(macos_acl_entries(fd), 0, "the inherited grant must be gone before the mode");
+		}));
+		unix::set_before_write_hook(Box::new(|fd| {
+			assert_eq!(macos_acl_entries(fd), 0, "the inherited grant must be gone before the bytes");
+		}));
+		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect("atomic replace under an inheriting parent");
+		assert_eq!(fs::read_to_string(&target).expect("read target"), "new");
+		assert_eq!(macos_acl_entries(fs::File::open(&target).expect("open target").as_raw_fd()), 0);
 	}
 }
