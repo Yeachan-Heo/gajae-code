@@ -664,6 +664,44 @@ describe("AgentSession active model rebind after a provider configuration change
 			expect(session.model?.baseUrl).toBe(b.url);
 		});
 
+		it("refuses a branch summary when the provider configuration commits during its credential lookup", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await setup([{ id: provider, baseUrl: a.url }]);
+			const rootId = session.sessionManager.appendMessage({
+				role: "user",
+				content: "root",
+				timestamp: Date.now() - 2,
+			});
+			session.sessionManager.appendMessage({ role: "user", content: "leaf", timestamp: Date.now() - 1 });
+
+			const lookupStarted = Promise.withResolvers<void>();
+			const releaseLookup = Promise.withResolvers<void>();
+			const getApiKey = registry.getApiKey.bind(registry);
+			let gated = false;
+			registry.getApiKey = async (model, sessionId, options) => {
+				if (!gated) {
+					gated = true;
+					lookupStarted.resolve();
+					await releaseLookup.promise;
+				}
+				return getApiKey(model, sessionId, options);
+			};
+
+			const navigating = session.navigateTree(rootId, { summarize: true });
+			await lookupStarted.promise;
+			const save = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+			save.release();
+			await save.committing;
+			releaseLookup.resolve();
+
+			await expect(navigating).rejects.toMatchObject({
+				code: MODEL_UNAVAILABLE_CODE,
+				message: unavailableMessage,
+			});
+			expect([a.hits.count, b.hits.count]).toEqual([0, 0]);
+		});
+
 		it("waits for a save queued while the prompt's row verdict is taken, then sends to its endpoint", async () => {
 			const a = endpoint();
 			const b = endpoint();

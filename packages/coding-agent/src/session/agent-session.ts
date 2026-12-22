@@ -39725,7 +39725,25 @@ export class AgentSession {
 				if (await revalidateSummaryBinding()) return { cancelled: true, aborted: true };
 				const model = this.#getMaintenanceModel();
 				if (!model) throw new Error("No model available for summarization");
-				const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
+				const registry = this.#modelRegistry;
+				const savedModelCommitGeneration = registry.savedModelCommitGeneration;
+				const apiKey = await registry.getApiKey(model, this.credentialSessionId);
+				// A provider-setup commit can republish or queue the catalog while credentials resolve.
+				// Compare the captured row and saved state synchronously so the superseded endpoint
+				// never receives the summary request.
+				const catalogOwned = registry.isCatalogModel?.(model) === true;
+				if (
+					this.model !== model ||
+					this.#getMaintenanceModel() !== model ||
+					(catalogOwned &&
+						(registry.savedModelCommitGeneration !== savedModelCommitGeneration ||
+							registry.hasPendingSavedModelCommit() ||
+							registry.hasFailedSavedModelCommit() ||
+							this.#catalogBinding(model) !== "current"))
+				) {
+					if (summarySignal.aborted) return { cancelled: true, aborted: true };
+					throw new ModelUnavailableError(model);
+				}
 				if (!apiKey) {
 					throw new Error(`No API key for ${model.provider}`);
 				}
