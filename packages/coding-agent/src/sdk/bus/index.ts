@@ -86,6 +86,7 @@ import {
 	isOwnedAttemptRegistrationIncomplete,
 	settleOwnedWork,
 } from "../../session/terminal-abort";
+import { isOrdinaryGoalOperation } from "../../goals/state";
 import { parseThinkingLevel } from "../../thinking";
 import type {
 	AskAnswerRequest,
@@ -3982,11 +3983,11 @@ function sdkControlSurface(
 		operateGoal: (op, objective) => {
 			if (!bindings.has("operateGoal") || !ctx.operateGoal)
 				return unavailable("mode.goal.operate", "no goal-mode seam is installed")();
-			if (!["create", "get", "resume", "pause", "complete", "drop"].includes(op))
+			if (!isOrdinaryGoalOperation(op))
 				throw Object.assign(new Error("mode.goal.operate requires a supported op."), { code: "invalid_input" });
 			if (objective !== undefined && typeof objective !== "string")
 				throw Object.assign(new Error("mode.goal.operate objective must be a string."), { code: "invalid_input" });
-			return ctx.operateGoal(op as "create" | "get" | "resume" | "pause" | "complete" | "drop", objective);
+			return ctx.operateGoal(op, objective);
 		},
 		replaceTodo: items => typed("todo.replace", { items }),
 		preferenceControl: (operation, input) => typed(operation, input),

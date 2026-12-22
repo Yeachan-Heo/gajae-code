@@ -36,7 +36,7 @@ import {
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../extensibility/extensions";
 import { tagSdkLifecycleObserver } from "../../extensibility/extensions/function-hooks-internal";
 import type { AgentEndEvent } from "../../extensibility/shared-events";
-import { normalizeGoal } from "../../goals/state";
+import { isOrdinaryGoalOperation, normalizeGoal } from "../../goals/state";
 import { toAgentWireEventPayload, toCompactTurnStreamEventPayload } from "../../modes/shared/agent-wire/event-envelope";
 import type { AgentSessionEvent, QueuedRunStartFailure } from "../../session/agent-session";
 import { clearContextForCommand } from "../../session/context-clear";
@@ -5123,8 +5123,15 @@ function createControlSurface(
 			);
 		},
 		setPlanMode: on => (ctx.setPlanMode ? ctx.setPlanMode(on) : unavailable("mode.plan.set")()),
-		operateGoal: (op, objective) =>
-			ctx.operateGoal ? ctx.operateGoal(op as never, objective) : unavailable("mode.goal.operate")(),
+		operateGoal: (op, objective) => {
+			// The SDK surface has no force-drop capability; fail closed on any
+			// non-ordinary operation before the ordinary drop path can run.
+			if (!isOrdinaryGoalOperation(op))
+				throw Object.assign(new Error("mode.goal.operate requires a supported op."), { code: "invalid_input" });
+			if (objective !== undefined && typeof objective !== "string")
+				throw Object.assign(new Error("mode.goal.operate objective must be a string."), { code: "invalid_input" });
+			return ctx.operateGoal ? ctx.operateGoal(op, objective) : unavailable("mode.goal.operate")();
+		},
 		replaceTodo: items => typed("todo.replace", { items }),
 		preferenceControl: (operation, input) => typed(operation, input),
 

@@ -10,6 +10,7 @@ import {
 	sessionOwnerHolderSummary,
 } from "../../../session/session-owner-holder";
 import { MODEL_NOT_SELECTED_CODE, MODEL_NOT_SELECTED_PUBLIC_MESSAGE } from "../../../setup/model-onboarding-guidance";
+import { isOrdinaryGoalOperation } from "../../../goals/state";
 import { validateRequiredPromptText } from "../../protocol/adapter-validation";
 import { isSecureLocalOperation } from "../../protocol/client-control-contracts";
 import { OPERATIONS, type Operation } from "../../protocol/operation-registry";
@@ -662,10 +663,25 @@ export function dispatchControl(
 		);
 	if (!isInput(request.input))
 		return Promise.resolve(failure(request.id, "invalid_input", "Control input must be an object."));
-	if (row.sdkId === "mode.goal.operate" && Object.hasOwn(request.input, "force"))
-		return Promise.resolve(
-			failure(request.id, "operation_prohibited", "Confirm /goal drop --force in the owning terminal instead."),
-		);
+	if (row.sdkId === "mode.goal.operate") {
+		const goalInput = request.input;
+		if (Object.hasOwn(goalInput, "force"))
+			return Promise.resolve(
+				failure(request.id, "operation_prohibited", "Confirm /goal drop --force in the owning terminal instead."),
+			);
+		if (Object.keys(goalInput).some(key => key !== "op" && key !== "objective"))
+			return Promise.resolve(
+				failure(request.id, "invalid_input", "mode.goal.operate accepts only ordinary op and objective fields."),
+			);
+		if (!isOrdinaryGoalOperation(goalInput.op))
+			return Promise.resolve(
+				failure(request.id, "invalid_input", "mode.goal.operate requires a supported op."),
+			);
+		if (goalInput.objective !== undefined && typeof goalInput.objective !== "string")
+			return Promise.resolve(
+				failure(request.id, "invalid_input", "mode.goal.operate objective must be a string."),
+			);
+	}
 	if (
 		row.sdkId === "turn.steer" &&
 		Object.hasOwn(request.input, "expectedSdkRunToken") &&

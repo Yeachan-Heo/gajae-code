@@ -19,9 +19,17 @@ export function inlineGoalCancellationMarker(publicationPending: boolean): { hel
 	return publicationPending ? { held: true, publicationPending: true } : { held: true };
 }
 
-/** The shared run-level fence records the inline goal active at confirmation time. */
-export function humanCancellationMarker(goalId?: string): { held: true; goalId?: string } {
-	return goalId ? { held: true, goalId } : { held: true };
+export type HumanCancellationMarker =
+	| { held: true; goalId: string }
+	| { held: true; scope: "run" };
+
+/**
+ * The shared run-level fence records the inline goal active at confirmation time.
+ * A stop confirmed without a captured goal writes an explicit run-only fence so
+ * later ordinary goals are not mistaken for the cancelled goal.
+ */
+export function humanCancellationMarker(goalId?: string): HumanCancellationMarker {
+	return goalId ? { held: true, goalId } : { held: true, scope: "run" };
 }
 
 /** Read the identity carried by an existing shared fence without following symlinks. */
@@ -62,11 +70,20 @@ export async function humanCancellationHoldsGoal(cwd: string, sessionId: string,
 	}
 	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return true;
 	const record = parsed as Record<string, unknown>;
-	const markerGoalId = record.goalId;
-	// Every present marker that is not a valid identity-bearing fence fails
-	// closed. Only a well-formed marker naming a different goal excludes this one.
-	if (record.held !== true || typeof markerGoalId !== "string" || markerGoalId.length === 0) return true;
-	return markerGoalId === goalId;
+	if (record.held !== true) return true;
+	const keys = Object.keys(record);
+	if (Object.hasOwn(record, "goalId")) {
+		// A goal-bearing fence must name one valid identity and nothing else.
+		if (keys.some(key => key !== "held" && key !== "goalId")) return true;
+		const markerGoalId = record.goalId;
+		if (typeof markerGoalId !== "string" || markerGoalId.length === 0) return true;
+		return markerGoalId === goalId;
+	}
+	// Only the explicit run-only fence excludes ordinary goals; a missing or
+	// malformed identity remains fail-closed.
+	if (record.scope === "run" && keys.length === 2 && keys.every(key => key === "held" || key === "scope"))
+		return false;
+	return true;
 }
 
 /**

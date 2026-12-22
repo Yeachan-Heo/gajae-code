@@ -19,6 +19,12 @@ export interface Goal {
 	provenance?: GoalProvenance;
 }
 
+export const ORDINARY_GOAL_OPERATIONS = ["create", "get", "resume", "pause", "complete", "drop"] as const;
+export type OrdinaryGoalOperation = (typeof ORDINARY_GOAL_OPERATIONS)[number];
+export function isOrdinaryGoalOperation(value: unknown): value is OrdinaryGoalOperation {
+	return typeof value === "string" && (ORDINARY_GOAL_OPERATIONS as readonly string[]).includes(value);
+}
+
 export interface GoalModeState {
 	enabled: boolean;
 	mode: "active" | "exiting";

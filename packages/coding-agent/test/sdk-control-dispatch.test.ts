@@ -132,6 +132,8 @@ function request(row: (typeof OPERATIONS)[number]): ControlRequest {
 			? {}
 			: row.sdkId === "ask.answer"
 				? { id: "id", answer: "answer" }
+				: row.sdkId === "mode.goal.operate"
+					? { op: "create", objective: "goal" }
 				: {
 						text: "text",
 						images: [],

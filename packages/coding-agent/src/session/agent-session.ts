@@ -497,7 +497,14 @@ import {
 } from "../gjc-runtime/workflow-recovery-projection";
 import { bindInteractiveGoalStop } from "../goals/interactive-stop";
 import { GoalRuntime } from "../goals/runtime";
-import { type Goal, type GoalModeState, isInheritedUltragoalGoal, normalizeGoal } from "../goals/state";
+import {
+	type Goal,
+	type GoalModeState,
+	isInheritedUltragoalGoal,
+	isOrdinaryGoalOperation,
+	normalizeGoal,
+	type OrdinaryGoalOperation,
+} from "../goals/state";
 import type { HindsightSessionState } from "../hindsight/state";
 import {
 	buildSkillStopOutput,
@@ -19667,12 +19674,14 @@ export class AgentSession {
 		return { cancelled: true, execution };
 	}
 
-	async operateGoal(
-		op: "create" | "get" | "resume" | "pause" | "complete" | "drop",
-		objective?: string,
-	): Promise<unknown> {
+	async operateGoal(op: OrdinaryGoalOperation, objective?: string): Promise<unknown> {
+		const requestedOp: unknown = op;
+		if (!isOrdinaryGoalOperation(requestedOp))
+			throw Object.assign(new Error("mode.goal.operate requires a supported op."), { code: "invalid_input" });
+		if (objective !== undefined && typeof objective !== "string")
+			throw Object.assign(new Error("mode.goal.operate objective must be a string."), { code: "invalid_input" });
 		try {
-			switch (op) {
+			switch (requestedOp) {
 				case "create":
 					return await this.#goalRuntime.createGoal({ objective: objective ?? "" });
 				case "get":

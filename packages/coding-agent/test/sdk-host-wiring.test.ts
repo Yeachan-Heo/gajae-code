@@ -11105,6 +11105,34 @@ test("SDK endpoint applies typed skill, plan, goal, and config controls with obs
 		ok: true,
 		page: { items: [{ enabled: true, goal: { objective: "Ship it", status: "active" } }] },
 	});
+	expect(
+		await request("goal-force", {
+			type: "control_request",
+			id: "goal-force",
+			operation: "mode.goal.operate",
+			input: { op: "drop", force: true },
+		}),
+	).toMatchObject({ ok: false, error: { code: "operation_prohibited" } });
+	expect(
+		await request("goal-force-field", {
+			type: "control_request",
+			id: "goal-force-field",
+			operation: "mode.goal.operate",
+			input: { op: "drop", forceDrop: true },
+		}),
+	).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+	expect(
+		await request("goal-force-op", {
+			type: "control_request",
+			id: "goal-force-op",
+			operation: "mode.goal.operate",
+			input: { op: "drop --force" },
+		}),
+	).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+	expect(await request("q04", { type: "query_request", id: "q04", query: "Q04" })).toMatchObject({
+		ok: true,
+		page: { items: [{ enabled: true, goal: { objective: "Ship it", status: "active" } }] },
+	});
 
 	expect(
 		await request("skill-error", {
