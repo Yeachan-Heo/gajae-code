@@ -4,6 +4,7 @@
 
 import { APP_NAME, getAgentDir, setProjectDir } from "@gajae-code/utils";
 import { Args, Command } from "@gajae-code/utils/cli";
+import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { assertLocalLaunchArgs, parseArgs } from "../cli/args";
 import { ROOT_LAUNCH_FLAGS } from "../cli/root-flags";
 import { asConfigDirectoryError, ConfigDirectoryError } from "../config/machine-identity";
@@ -23,11 +24,13 @@ import {
 	GJC_COORDINATOR_SESSION_STATE_FILE_ENV,
 	GJC_TMUX_OWNER_GENERATION_ENV,
 } from "../gjc-runtime/session-state-sidecar";
-import { runRootCommand } from "../main";
+import { CONFINE_PROJECT_ENV_INCOMPLETE_ERROR, dropProjectSuppliedDotenvEnv, runRootCommand } from "../main";
 import { assertMasterLaunchArgs } from "../master-mode/context";
 import { prepareAcpTerminalAuthArgs } from "../modes/acp/terminal-auth";
 import { type IndexedSession, SessionIndex } from "../sdk/broker/session-index";
 import { worktreeOccupant } from "../sdk/broker/worktree-occupancy";
+import { isConfinementSupported } from "../session/session-confinement";
+import { sandboxExecAvailable } from "../tools/confine-sandbox";
 
 export async function persistCoordinatorLaunchFailure(
 	error: unknown,
@@ -147,6 +150,9 @@ export default class Index extends Command {
 		`# Persist a model profile as the default\n  ${APP_NAME} --mpreset opencodego --default`,
 		`# Export a session file to HTML\n  ${APP_NAME} --export ~/.gjc/agent/sessions/v2-<scope>/session.jsonl`,
 		`# Use an explicit session storage directory\n  ${APP_NAME} --session-dir ./sessions`,
+		`# Confine a session to this directory and keep it out of ordinary resume\n  ${APP_NAME} --confine`,
+		`# Resume that confined session (the same flag is required)\n  ${APP_NAME} --confine --continue`,
+		`# Confine a session with outbound internet but no loopback or listening\n  ${APP_NAME} --confine --confine-network internet`,
 	];
 
 	static strict = false;
@@ -156,8 +162,23 @@ export default class Index extends Command {
 		const parsed = parseArgs([...args], "deferred");
 		if (parsed.mode !== "acp") assertLocalLaunchArgs(parsed);
 		assertMasterLaunchArgs(parsed);
-		if (parsed.help || parsed.version) {
+		// Let the root command report unsupported confinement before reserving a worktree or starting tmux.
+		if (
+			parsed.help ||
+			parsed.version ||
+			(parsed.confine &&
+				(!(isConfinementSupported() && sandboxExecAvailable()) ||
+					parsed.mode === "acp" ||
+					parseLaunchWorktreeMode(args).mode.enabled))
+		) {
 			await runRootCommand(parsed, args);
+			return;
+		}
+		// The launch failure record and the tmux launch below read GJC_* coordinator and
+		// tmux values, which a confined root's dotenv must not supply.
+		if (parsed.confine && !dropProjectSuppliedDotenvEnv(process.env, startupProjectEnvSnapshot())) {
+			process.stderr.write(`${CONFINE_PROJECT_ENV_INCOMPLETE_ERROR}\n`);
+			process.exitCode = 1;
 			return;
 		}
 

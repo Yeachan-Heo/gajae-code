@@ -422,8 +422,12 @@ async function loadOneHook(
 export async function loadConstrainedPluginHooks(input: {
 	cwd: string;
 	activationGeneration?: number;
+	includeProject?: boolean;
 }): Promise<ConstrainedHookLoadResult> {
-	const effective = await loadEffectiveGjcPluginRegistry(input.cwd);
+	const effective = await loadEffectiveGjcPluginRegistry(
+		input.cwd,
+		input.includeProject === false ? { includeProject: false } : undefined,
+	);
 	if (effective.length === 0) return { hooks: [], quarantine: [] };
 	const preQuarantine: SessionQuarantine[] = [];
 	const invalidHookIds = new Set<string>();
