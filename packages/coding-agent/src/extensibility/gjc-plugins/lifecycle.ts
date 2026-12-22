@@ -66,6 +66,8 @@ import { validateInstallPlan } from "./validation";
 
 export interface GjcLifecycleContext {
 	cwd: string;
+	/** False when confined sessions must ignore repository-local plugin bundles. */
+	includeProject?: boolean;
 }
 
 function fail(code: GjcLifecycleError["code"], message: string, recovery?: string): GjcLifecycleError {
@@ -227,8 +229,10 @@ export const storedSourceLocatorForTest = storedSourceLocator;
 /** Exposed so a test can pin parity with the installer's source predicates. */
 export const isLocalDirectorySourceForTest = isLocalDirectorySource;
 
-async function readEffective(cwd: string): Promise<GjcPluginRegistryEntry[]> {
-	const [user, project] = await Promise.all([readRegistry("user", cwd), readRegistry("project", cwd)]);
+async function readEffective(cwd: string, includeProject = true): Promise<GjcPluginRegistryEntry[]> {
+	const user = await readRegistry("user", cwd);
+	if (!includeProject) return sortRegistryEntries(user.plugins);
+	const project = await readRegistry("project", cwd);
 	return sortRegistryEntries([...user.plugins, ...project.plugins]);
 }
 
@@ -1147,5 +1151,5 @@ export async function setGjcBundleSurfaceEnabled(
 
 /** Deterministic activation generation for the current persisted state. */
 export async function currentActivationFingerprint(ctx: GjcLifecycleContext): Promise<string> {
-	return activationFingerprint(await readEffective(ctx.cwd));
+	return activationFingerprint(await readEffective(ctx.cwd, ctx.includeProject !== false));
 }

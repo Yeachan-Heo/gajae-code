@@ -49,6 +49,8 @@ pub struct GlobOptions<'env> {
 	pub max_results:          Option<u32>,
 	/// Respect .gitignore files (default: true).
 	pub gitignore:            Option<bool>,
+	/// Skip multiply-linked files and ignore sources, for confined walks.
+	pub reject_hard_links:    Option<bool>,
 	/// Enable walker scan caching (default: false).
 	pub cache:                Option<bool>,
 	/// Sort results by mtime (most recent first) before applying limit.
@@ -82,6 +84,7 @@ struct GlobConfig {
 	file_type_filter:      Option<FileType>,
 	max_results:           usize,
 	use_gitignore:         bool,
+	reject_hard_links:     bool,
 	mentions_node_modules: bool,
 	sort_by_mtime:         bool,
 	cache:                 bool,
@@ -196,6 +199,7 @@ fn run_glob(
 	let base_request = pi_walker::WalkRequest::new(config.root.clone())
 		.hidden(config.include_hidden)
 		.gitignore(config.use_gitignore)
+		.reject_hard_links(config.reject_hard_links)
 		.skip_git(true)
 		.skip_node_modules(!config.mentions_node_modules)
 		.follow_links(pi_walker::FollowLinks::Never)
@@ -264,6 +268,7 @@ pub fn glob(
 		hidden,
 		max_results,
 		gitignore,
+		reject_hard_links,
 		sort_by_mtime,
 		cache,
 		include_node_modules,
@@ -288,6 +293,7 @@ pub fn glob(
 				recursive: recursive.unwrap_or(true),
 				max_results: max_results.map_or(usize::MAX, |value| value as usize),
 				use_gitignore: gitignore.unwrap_or(true),
+				reject_hard_links: reject_hard_links.unwrap_or(false),
 				mentions_node_modules: include_node_modules
 					.unwrap_or_else(|| pattern.contains("node_modules")),
 				sort_by_mtime: sort_by_mtime.unwrap_or(false),
@@ -366,6 +372,7 @@ mod tests {
 				file_type_filter:      Some(super::FileType::File),
 				max_results:           usize::MAX,
 				use_gitignore:         true,
+				reject_hard_links:     false,
 				mentions_node_modules: false,
 				sort_by_mtime:         false,
 				cache:                 false,
@@ -410,6 +417,7 @@ mod tests {
 					file_type_filter:      None,
 					max_results:           100,
 					use_gitignore:         true,
+					reject_hard_links:     false,
 					mentions_node_modules: false,
 					sort_by_mtime:         true,
 					cache:                 false,
