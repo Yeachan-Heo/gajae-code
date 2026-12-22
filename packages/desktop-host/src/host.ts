@@ -5054,7 +5054,8 @@ export class DesktopHost {
 			if (!this.#writable(target)) return this.#dispatchReadOnly(request, target);
 			const live = this.#activeLive(target.id);
 			if (!live) {
-				if (!this.#writable(target)) return this.#dispatchReadOnly(request, target);
+				if (!this.#live.has(target.id) && this.#readOnly.has(target.id))
+					return this.#dispatchReadOnly(request, target);
 				throw new Error("Session changed. Select the conversation again.");
 			}
 			const offset = params.offset === undefined ? 0 : params.offset;
