@@ -19,6 +19,7 @@ import {
 	CLOUDFLARE_FALLBACK_MODEL,
 	Effort,
 	linkOpenAIPromotionTargets,
+	modelSupportsPersistentReasoning,
 } from "../src/model-thinking";
 import {
 	allowsUnauthenticatedCatalogDiscovery,
@@ -1064,6 +1065,13 @@ export async function generateModels(args: string[], catalogPath = path.join(pac
 	// would otherwise overwrite known limits with unknown markers.
 	allModels = restoreSeedLimits(allModels, seedLimits);
 	applyGeneratedModelPolicies(allModels);
+	// Persistent reasoning is an opt-in catalog capability derived by the policy
+	// source. Fail generation if a supported first-party model omits the level.
+	for (const model of allModels) {
+		if (modelSupportsPersistentReasoning(model) && !model.thinking?.levels?.includes(Effort.Persistent)) {
+			throw new Error(`Generated ${model.provider}/${model.id} is missing persistent thinking level`);
+		}
+	}
 	// This provider-specific correction must run after generic policy inference,
 	// which otherwise caps unknown OpenAI-compatible models at `high`.
 	injectMuseSparkModels(allModels);

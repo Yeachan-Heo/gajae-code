@@ -1,10 +1,21 @@
 import { describe, expect, test } from "bun:test";
 import {
 	MAX_REVERSE_PAYLOAD_BYTES,
+	type ProviderDefinitionRegistration,
+	type ProviderLease,
 	REVERSE_RECLAIM_GRACE_MS,
 	ReverseLeaseError,
 	ReverseLeaseRuntime,
 } from "../src/sdk/host";
+
+function syncRegister(
+	runtime: ReverseLeaseRuntime,
+	...args: Parameters<ReverseLeaseRuntime["registerProvider"]>
+): ProviderLease {
+	const lease = runtime.registerProvider(...args);
+	if (lease instanceof Promise) throw new Error("expected a synchronous provider lease");
+	return lease;
+}
 
 describe("directed reverse RPC leases", () => {
 	test("bootstraps atomically, conflicts, reclaims, and hands off", () => {
@@ -14,29 +25,34 @@ describe("directed reverse RPC leases", () => {
 		const runtime = new ReverseLeaseRuntime({
 			now: () => now,
 			sendFrame: () => {},
-			installDefinitions: capability => installed.push(capability),
-			onDefinitionsRemoved: capability => removed.push(capability),
+			installDefinitions: capability => {
+				installed.push(capability);
+			},
+			onDefinitionsRemoved: capability => {
+				removed.push(capability);
+			},
 		});
-		const first = runtime.registerProvider("a", "terminal", { commands: [] }, undefined, "key");
-		expect(runtime.registerProvider("a", "terminal", { commands: [] }, undefined, "key").leaseId).toBe(first.leaseId);
-		expect(() => runtime.registerProvider("a", "terminal", { ignored: true }, undefined, "key")).toThrow(
+		const first = syncRegister(runtime, "a", "terminal", { commands: [] }, undefined, "key");
+		expect(syncRegister(runtime, "a", "terminal", { commands: [] }, undefined, "key").leaseId).toBe(first.leaseId);
+		expect(() => syncRegister(runtime, "a", "terminal", { ignored: true }, undefined, "key")).toThrow(
 			"idempotency_conflict",
 		);
-		expect(() => runtime.registerProvider("a", "ui", { commands: [] }, undefined, "key")).toThrow(
+		expect(() => syncRegister(runtime, "a", "ui", { commands: [] }, undefined, "key")).toThrow(
 			"idempotency_conflict",
 		);
 		expect(installed).toEqual(["terminal"]);
-		expect(() => runtime.registerProvider("b", "terminal", {})).toThrow(ReverseLeaseError);
+		expect(() => syncRegister(runtime, "b", "terminal", {})).toThrow(ReverseLeaseError);
 		runtime.disconnect("a");
 		now = 1;
-		expect(runtime.registerProvider("b", "terminal", {}, first.leaseId).leaseId).toBe(first.leaseId);
+		expect(syncRegister(runtime, "b", "terminal", {}, first.leaseId).leaseId).toBe(first.leaseId);
 		const reclaimed = runtime.getLease("terminal")!;
 		runtime.release("b", reclaimed.leaseId, "c");
 		expect(runtime.getLease("terminal")).toBeUndefined();
 		expect(() => runtime.request("terminal", "run", {})).toThrow("lease_unavailable");
 		expect(removed).toEqual(["terminal", "terminal"]);
-		expect(() => runtime.registerProvider("c", "terminal", {})).toThrow("provider_lease_conflict");
-		const handedOff = runtime.registerProvider(
+		expect(() => syncRegister(runtime, "c", "terminal", {})).toThrow("provider_lease_conflict");
+		const handedOff = syncRegister(
+			runtime,
 			"c",
 			"terminal",
 			{ commands: [{ name: "replacement" }] },
@@ -51,7 +67,7 @@ describe("directed reverse RPC leases", () => {
 		runtime.release("c", handedOff.leaseId, "d");
 		now += 15_000;
 		expect(() => runtime.request("terminal", "run", {})).toThrow("provider_required");
-		expect(runtime.registerProvider("d", "terminal", {}).leaseId).not.toBe(handedOff.leaseId);
+		expect(syncRegister(runtime, "d", "terminal", {}).leaseId).not.toBe(handedOff.leaseId);
 		expect(() => runtime.release("b", reclaimed.leaseId)).toThrow("not_lease_owner");
 	});
 
@@ -64,7 +80,7 @@ describe("directed reverse RPC leases", () => {
 			},
 			onCancel: requestId => cancelled.push(requestId),
 		});
-		runtime.registerProvider("owner", "ui", {});
+		syncRegister(runtime, "owner", "ui", {});
 		const pending = runtime.request("ui", "select", { options: ["yes"] });
 		const requestId = String(sent[0].frame.id);
 		const leaseId = runtime.getLease("ui")!.leaseId;
@@ -91,7 +107,7 @@ describe("directed reverse RPC leases", () => {
 				sent.push(frame);
 			},
 		});
-		const lease = runtime.registerProvider("owner", "terminal", {});
+		const lease = syncRegister(runtime, "owner", "terminal", {});
 		const pending = runtime.request("terminal", "terminal.output", {});
 		void pending.catch(() => {});
 		const id = String(sent[0].id);
@@ -121,7 +137,7 @@ describe("directed reverse RPC leases", () => {
 				sent.push(frame);
 			},
 		});
-		runtime.registerProvider("owner", "ui", {});
+		syncRegister(runtime, "owner", "ui", {});
 		const controller = new AbortController();
 		const pending = runtime.request("ui", "ui.elicit", {}, controller.signal);
 		const requestId = String(sent[0]?.id);
@@ -150,7 +166,7 @@ describe("directed reverse RPC leases", () => {
 				}
 			},
 		});
-		const lease = runtime.registerProvider("owner", "ui", {});
+		const lease = syncRegister(runtime, "owner", "ui", {});
 		const controller = new AbortController();
 		const pending = runtime.request("ui", "ui.elicit", {}, controller.signal);
 		let rejectionCount = 0;
@@ -179,7 +195,7 @@ describe("directed reverse RPC leases", () => {
 				}
 			},
 		});
-		const lease = runtime.registerProvider("owner", "ui", {});
+		const lease = syncRegister(runtime, "owner", "ui", {});
 		const controller = new AbortController();
 		const pending = runtime.request("ui", "ui.elicit", {}, controller.signal);
 		let rejectionCount = 0;
@@ -211,7 +227,7 @@ describe("directed reverse RPC leases", () => {
 				cancelled.push(requestId);
 			},
 		});
-		runtime.registerProvider("owner", "permission", [{ name: "request" }], undefined, "first");
+		syncRegister(runtime, "owner", "permission", [{ name: "request" }], undefined, "first");
 		const pending = runtime.request("permission", "request", { toolCallId: "call-1" });
 		const requestId = String(sent[0].id);
 		runtime.dispose();
@@ -221,7 +237,7 @@ describe("directed reverse RPC leases", () => {
 		expect(runtime.getLease("permission")).toBeUndefined();
 		expect(runtime.getInstalledDefinitions("permission")).toBeUndefined();
 		expect(() => runtime.request("permission", "request", {})).toThrow("provider_required");
-		expect(runtime.registerProvider("next", "permission", [], undefined, "first").connectionId).toBe("next");
+		expect(syncRegister(runtime, "next", "permission", [], undefined, "first").connectionId).toBe("next");
 		runtime.dispose();
 	});
 
@@ -235,7 +251,7 @@ describe("directed reverse RPC leases", () => {
 			},
 			onDefinitionsRemoved: () => {
 				try {
-					runtime.registerProvider("reentrant", "permission", []);
+					syncRegister(runtime, "reentrant", "permission", []);
 				} catch (error) {
 					reentryErrors.push(String(error));
 				}
@@ -250,7 +266,7 @@ describe("directed reverse RPC leases", () => {
 				throw new Error("cancel hook failed");
 			},
 		});
-		runtime.registerProvider("owner", "permission", [{ name: "request" }], undefined, "key");
+		syncRegister(runtime, "owner", "permission", [{ name: "request" }], undefined, "key");
 		const pending = runtime.request("permission", "request", {});
 		expect(() => runtime.dispose()).not.toThrow();
 		await expect(pending).rejects.toThrow("request_cancelled");
@@ -259,7 +275,7 @@ describe("directed reverse RPC leases", () => {
 		expect(() => runtime.respond("owner", requestId, "missing", {})).toThrow("unknown_request");
 		expect(reentryErrors).toHaveLength(2);
 		expect(reentryErrors.every(error => error.includes("reverse runtime is disposing"))).toBe(true);
-		expect(runtime.registerProvider("next", "permission", [], undefined, "key").connectionId).toBe("next");
+		expect(syncRegister(runtime, "next", "permission", [], undefined, "key").connectionId).toBe("next");
 		runtime.dispose();
 	});
 
@@ -271,7 +287,7 @@ describe("directed reverse RPC leases", () => {
 				throw new Error("send failed");
 			},
 		});
-		const lease = runtime.registerProvider("owner", "ui", {});
+		const lease = syncRegister(runtime, "owner", "ui", {});
 		await expect(runtime.request("ui", "select", {})).rejects.toThrow("send failed");
 		expect(() => runtime.respond("owner", requestId, lease.leaseId, {})).toThrow("unknown_request");
 		runtime.dispose();
@@ -284,7 +300,7 @@ describe("directed reverse RPC leases", () => {
 				sent.push(frame);
 			},
 		});
-		runtime.registerProvider("owner", "ui", {});
+		syncRegister(runtime, "owner", "ui", {});
 		const pending = runtime.request("ui", "select", {});
 		runtime.respond("owner", String(sent[0].id), String(sent[0].leaseId), undefined, {
 			code: "lease_expired",
@@ -295,9 +311,9 @@ describe("directed reverse RPC leases", () => {
 
 	test("single winner wins a two-client bootstrap race", () => {
 		const runtime = new ReverseLeaseRuntime({ sendFrame: () => {} });
-		const winner = runtime.registerProvider("one", "filesystem", {});
+		const winner = syncRegister(runtime, "one", "filesystem", {});
 		expect(winner.connectionId).toBe("one");
-		expect(() => runtime.registerProvider("two", "filesystem", {})).toThrow("provider_lease_conflict");
+		expect(() => syncRegister(runtime, "two", "filesystem", {})).toThrow("provider_lease_conflict");
 	});
 
 	test("expires installed definitions without a subsequent lease operation", async () => {
@@ -305,9 +321,11 @@ describe("directed reverse RPC leases", () => {
 		const runtime = new ReverseLeaseRuntime({
 			leaseTtlMs: 30,
 			sendFrame: () => {},
-			onDefinitionsRemoved: capability => removed.push(capability),
+			onDefinitionsRemoved: capability => {
+				removed.push(capability);
+			},
 		});
-		const lease = runtime.registerProvider("owner", "ui", [{ name: "select" }]);
+		const lease = syncRegister(runtime, "owner", "ui", [{ name: "select" }]);
 		expect(runtime.getInstalledDefinitions("ui")).toEqual([{ name: "select" }]);
 		await Bun.sleep(60);
 		expect(runtime.getInstalledDefinitions("ui")).toBeUndefined();
@@ -316,7 +334,7 @@ describe("directed reverse RPC leases", () => {
 		expect(() => runtime.heartbeat("owner", lease.leaseId)).toThrow("lease_expired");
 		expect(runtime.getInstalledDefinitions("ui")).toBeUndefined();
 		// A new provider can acquire the expired capability.
-		const replacement = runtime.registerProvider("next", "ui", [{ name: "confirm" }]);
+		const replacement = syncRegister(runtime, "next", "ui", [{ name: "confirm" }]);
 		expect(replacement.connectionId).toBe("next");
 		expect(runtime.getInstalledDefinitions("ui")).toEqual([{ name: "confirm" }]);
 		runtime.dispose();
@@ -328,30 +346,32 @@ describe("directed reverse RPC leases", () => {
 		const runtime = new ReverseLeaseRuntime({
 			now: () => now,
 			sendFrame: () => {},
-			onDefinitionsRemoved: capability => removed.push(capability),
+			onDefinitionsRemoved: capability => {
+				removed.push(capability);
+			},
 		});
-		const lease = runtime.registerProvider("acp", "permission", []);
+		const lease = syncRegister(runtime, "acp", "permission", []);
 		expect(runtime.getInstalledDefinitions("permission")).toEqual([]);
-		expect(() => runtime.registerProvider("intruder", "permission", [])).toThrow("provider_lease_conflict");
+		expect(() => syncRegister(runtime, "intruder", "permission", [])).toThrow("provider_lease_conflict");
 		runtime.disconnect("acp");
 		expect(runtime.getLease("permission")).toBeUndefined();
 		expect(removed).toEqual(["permission"]);
-		const rebound = runtime.registerProvider("acp", "permission", [], lease.leaseId);
+		const rebound = syncRegister(runtime, "acp", "permission", [], lease.leaseId);
 		expect(rebound).toMatchObject({
 			leaseId: lease.leaseId,
 			connectionId: "acp",
 			active: true,
 		});
 		expect(runtime.getInstalledDefinitions("permission")).toEqual([]);
-		expect(() => runtime.registerProvider("intruder", "permission", [])).toThrow("provider_lease_conflict");
+		expect(() => syncRegister(runtime, "intruder", "permission", [])).toThrow("provider_lease_conflict");
 		runtime.disconnect("acp");
 		now += REVERSE_RECLAIM_GRACE_MS + 1;
 		expect(() => runtime.heartbeat("acp", lease.leaseId)).toThrow("lease_expired");
-		const afterGrace = runtime.registerProvider("acp", "permission", [], lease.leaseId);
+		const afterGrace = syncRegister(runtime, "acp", "permission", [], lease.leaseId);
 		expect(afterGrace.connectionId).toBe("acp");
 		expect(afterGrace.active).toBe(true);
 		expect(runtime.getInstalledDefinitions("permission")).toEqual([]);
-		expect(() => runtime.registerProvider("intruder", "permission", [])).toThrow("provider_lease_conflict");
+		expect(() => syncRegister(runtime, "intruder", "permission", [])).toThrow("provider_lease_conflict");
 		runtime.dispose();
 	});
 
@@ -362,16 +382,280 @@ describe("directed reverse RPC leases", () => {
 			now: () => now,
 			leaseTtlMs: 1_000,
 			sendFrame: () => {},
-			installDefinitions: capability => installed.push(capability),
+			installDefinitions: capability => {
+				installed.push(capability);
+			},
 		});
-		const first = runtime.registerProvider("acp", "permission", []);
+		const first = syncRegister(runtime, "acp", "permission", []);
 		expect(installed).toEqual(["permission"]);
 		now = 100;
-		const refreshed = runtime.registerProvider("acp", "permission", []);
+		const refreshed = syncRegister(runtime, "acp", "permission", []);
 		expect(refreshed.leaseId).toBe(first.leaseId);
 		expect(refreshed.expiresAt).toBe(now + 1_000);
 		expect(installed).toEqual(["permission"]);
 		expect(runtime.getInstalledDefinitions("permission")).toEqual([]);
 		runtime.dispose();
+	});
+
+	test("reserves a capability while async installation is pending", async () => {
+		const release = Promise.withResolvers<void>();
+		const installed: string[] = [];
+		const runtime = new ReverseLeaseRuntime({
+			sendFrame: () => {},
+			installDefinitions: (_capability, definitions) => {
+				installed.push((definitions as { name: string }).name);
+				return release.promise;
+			},
+		});
+		const pending = runtime.registerProvider("one", "host_tools", { name: "first" });
+		expect(pending).toBeInstanceOf(Promise);
+		expect(() => runtime.registerProvider("two", "host_tools", { name: "second" })).toThrow(
+			"provider_lease_conflict",
+		);
+		expect(() => runtime.request("host_tools", "invoke", {})).toThrow("lease_unavailable");
+		expect(runtime.getLease("host_tools")).toBeUndefined();
+		release.resolve();
+		const lease = await pending;
+		expect(lease.connectionId).toBe("one");
+		expect(runtime.getLease("host_tools")).toMatchObject({ connectionId: "one" });
+		expect(runtime.getInstalledDefinitions("host_tools")).toEqual({ name: "first" });
+		expect(installed).toEqual(["first"]);
+		runtime.dispose();
+	});
+
+	test("disconnect invalidates pending installation and removes late definitions", async () => {
+		const release = Promise.withResolvers<void>();
+		const removed: string[] = [];
+		const runtime = new ReverseLeaseRuntime({
+			sendFrame: () => {},
+			installDefinitions: (_capability, definitions) => {
+				const name = (definitions as { name: string }).name;
+				return name === "late" ? release.promise : undefined;
+			},
+			onDefinitionsRemoved: capability => {
+				removed.push(capability);
+			},
+		});
+		const pending = runtime.registerProvider("owner", "host_tools", { name: "late" });
+		expect(pending).toBeInstanceOf(Promise);
+		runtime.disconnect("owner");
+		await expect(pending).rejects.toMatchObject({ code: "not_lease_owner" });
+		expect(runtime.getLease("host_tools")).toBeUndefined();
+		const replacement = runtime.registerProvider("replacement", "host_tools", { name: "replacement" });
+		expect(replacement).toMatchObject({ connectionId: "replacement" });
+		release.resolve();
+		await Bun.sleep(0);
+		expect(runtime.getLease("host_tools")?.connectionId).toBe("replacement");
+		expect(runtime.getInstalledDefinitions("host_tools")).toEqual({ name: "replacement" });
+		// The late owner's installation must not remove the replacement owner's definitions.
+		expect(removed).not.toContain("host_tools");
+		runtime.dispose();
+	});
+
+	test("late install completion after disconnect removes definitions", async () => {
+		const release = Promise.withResolvers<void>();
+		const removed: string[] = [];
+		const runtime = new ReverseLeaseRuntime({
+			sendFrame: () => {},
+			installDefinitions: (_capability, definitions) => {
+				const name = (definitions as { name: string }).name;
+				return name === "late" ? release.promise : undefined;
+			},
+			onDefinitionsRemoved: capability => {
+				removed.push(capability);
+			},
+		});
+		const pending = Promise.resolve(runtime.registerProvider("owner", "host_tools", { name: "late" }));
+		runtime.disconnect("owner");
+		await expect(pending).rejects.toMatchObject({ code: "not_lease_owner" });
+		release.resolve();
+		await Bun.sleep(0);
+		expect(removed).toEqual(["host_tools"]);
+		expect(runtime.getInstalledDefinitions("host_tools")).toBeUndefined();
+		const replacement = runtime.registerProvider("replacement", "host_tools", { name: "replacement" });
+		expect(replacement).toMatchObject({ connectionId: "replacement" });
+		runtime.dispose();
+	});
+
+	test("competing registration after disconnect wins and reconciles a late install", async () => {
+		const release = Promise.withResolvers<void>();
+		const installs: string[] = [];
+		const runtime = new ReverseLeaseRuntime({
+			sendFrame: () => {},
+			installDefinitions: (_capability, definitions) => {
+				const name = (definitions as { name: string }).name;
+				installs.push(name);
+				if (name === "stale") return release.promise;
+				return undefined;
+			},
+		});
+		const stale = Promise.resolve(runtime.registerProvider("stale-owner", "host_tools", { name: "stale" }));
+		const staleError = stale.catch(error => error);
+		runtime.disconnect("stale-owner");
+		await expect(staleError).resolves.toMatchObject({ code: "not_lease_owner" });
+		const replacement = runtime.registerProvider("replacement", "host_tools", { name: "replacement" });
+		expect(replacement).toMatchObject({ connectionId: "replacement" });
+		expect(installs).toEqual(["stale", "replacement"]);
+		release.resolve();
+		await Bun.sleep(0);
+		expect(installs).toEqual(["stale", "replacement", "replacement"]);
+		expect(runtime.getLease("host_tools")?.connectionId).toBe("replacement");
+		expect(runtime.getInstalledDefinitions("host_tools")).toEqual({ name: "replacement" });
+		runtime.dispose();
+	});
+
+	test("binds installed definition requests to their registration generation", async () => {
+		const sent: Array<{ connectionId: string; frame: Record<string, unknown> }> = [];
+		const registrations: ProviderDefinitionRegistration[] = [];
+		const runtime = new ReverseLeaseRuntime({
+			sendFrame: (connectionId, frame) => {
+				sent.push({ connectionId, frame });
+			},
+			installDefinitions: (_capability, _definitions, registration) => {
+				registrations.push(registration);
+			},
+		});
+		const first = await runtime.registerProvider("one", "host_tools", { name: "first" });
+		const pending = registrations[0]!.request("invoke", { toolCallId: "call-1" });
+		const firstRequest = sent[0]!.frame;
+		expect(firstRequest).toMatchObject({ type: "reverse_request", connectionId: "one", leaseId: first.leaseId });
+		runtime.respond("one", String(firstRequest.id), first.leaseId, { content: [] });
+		await expect(pending).resolves.toEqual({ content: [] });
+
+		await runtime.release("one", first.leaseId);
+		await runtime.registerProvider("two", "host_tools", { name: "second" });
+		let staleError: unknown;
+		try {
+			registrations[0]!.request("invoke", { toolCallId: "call-2" });
+		} catch (error) {
+			staleError = error;
+		}
+		expect(staleError).toMatchObject({ code: "not_lease_owner" });
+		expect(sent).toHaveLength(1);
+		runtime.dispose();
+	});
+
+	test("release awaits asynchronous definition removal before settling", async () => {
+		const removal = Promise.withResolvers<void>();
+		let removalStarted = false;
+		const runtime = new ReverseLeaseRuntime({
+			sendFrame: () => {},
+			onDefinitionsRemoved: () => {
+				removalStarted = true;
+				return removal.promise;
+			},
+		});
+		const lease = await runtime.registerProvider("owner", "host_tools", { name: "first" });
+		const releasing = runtime.release("owner", lease.leaseId);
+		expect(releasing).toBeInstanceOf(Promise);
+		expect(removalStarted).toBe(true);
+		let settled = false;
+		void Promise.resolve(releasing).then(() => {
+			settled = true;
+		});
+		await Bun.sleep(0);
+		expect(settled).toBe(false);
+		removal.resolve();
+		await expect(releasing).resolves.toMatchObject({ leaseId: lease.leaseId });
+		expect(settled).toBe(true);
+		await runtime.dispose();
+	});
+
+	test("successor installation waits for asynchronous removal", async () => {
+		const removal = Promise.withResolvers<void>();
+		const events: string[] = [];
+		const runtime = new ReverseLeaseRuntime({
+			sendFrame: () => {},
+			installDefinitions: (_capability, definitions) => {
+				events.push(`install:${(definitions as { name: string }).name}`);
+			},
+			onDefinitionsRemoved: () => {
+				events.push("remove:start");
+				return removal.promise.then(() => {
+					events.push("remove:done");
+				});
+			},
+		});
+		const first = await runtime.registerProvider("one", "host_tools", { name: "first" });
+		const releasing = runtime.release("one", first.leaseId);
+		const successor = runtime.registerProvider("two", "host_tools", { name: "second" });
+		expect(successor).toBeInstanceOf(Promise);
+		expect(events).toEqual(["install:first", "remove:start"]);
+		removal.resolve();
+		await Promise.all([releasing, successor]);
+		expect(events).toEqual(["install:first", "remove:start", "remove:done", "install:second"]);
+		await runtime.dispose();
+	});
+
+	test("retries failed asynchronous definition removal", async () => {
+		let attempts = 0;
+		const runtime = new ReverseLeaseRuntime({
+			leaseTtlMs: 20,
+			sendFrame: () => {},
+			onDefinitionsRemoved: async () => {
+				attempts += 1;
+				if (attempts === 1) throw new Error("cleanup failed");
+			},
+		});
+		const lease = await runtime.registerProvider("owner", "host_tools", { name: "first" });
+		await runtime.release("owner", lease.leaseId);
+		expect(attempts).toBe(1);
+		await Bun.sleep(40);
+		expect(attempts).toBe(2);
+		await Bun.sleep(30);
+		expect(attempts).toBe(2);
+		await runtime.dispose();
+	});
+
+	test("retries failed async removal when a pending successor installation fails", async () => {
+		let removalAttempts = 0;
+		const runtime = new ReverseLeaseRuntime({
+			leaseTtlMs: 60_000,
+			sendFrame: () => {},
+			installDefinitions: (_capability, definitions) => {
+				if ((definitions as { name: string }).name === "invalid") {
+					return Promise.reject(Object.assign(new Error("invalid successor"), { code: "invalid_input" }));
+				}
+			},
+			onDefinitionsRemoved: async () => {
+				removalAttempts += 1;
+				if (removalAttempts === 1) throw new Error("cleanup failed");
+			},
+		});
+		const lease = await runtime.registerProvider("owner", "host_tools", { name: "first" });
+		const releasing = runtime.release("owner", lease.leaseId);
+		const successor = runtime.registerProvider("successor", "host_tools", { name: "invalid" });
+		await expect(successor).rejects.toMatchObject({ message: "invalid successor" });
+		await releasing;
+		expect(removalAttempts).toBe(2);
+		await runtime.dispose();
+	});
+
+	test("forwards reverse updates to the invoke progress callback", async () => {
+		const sent: Array<{ connectionId: string; frame: Record<string, unknown> }> = [];
+		const registrations: ProviderDefinitionRegistration[] = [];
+		const runtime = new ReverseLeaseRuntime({
+			sendFrame: (connectionId, frame) => {
+				sent.push({ connectionId, frame });
+			},
+			installDefinitions: (_capability, _definitions, registration) => {
+				registrations.push(registration);
+			},
+		});
+		const lease = await runtime.registerProvider("owner", "host_tools", { name: "host_board" });
+		const updates: unknown[] = [];
+		const pending = registrations[0]!.request("invoke", { toolCallId: "call-1" }, undefined, update =>
+			updates.push(update),
+		);
+		const requestId = String(sent[0]!.frame.id);
+		const update = { content: [{ type: "text", text: "working" }] };
+		runtime.update("owner", requestId, lease.leaseId, update);
+		expect(updates).toEqual([update]);
+		expect(() => runtime.update("intruder", requestId, lease.leaseId, update)).toThrow("not_lease_owner");
+		expect(() => runtime.update("owner", requestId, "wrong-lease", update)).toThrow("not_lease_owner");
+		runtime.respond("owner", requestId, lease.leaseId, { content: [{ type: "text", text: "done" }] });
+		await expect(pending).resolves.toEqual({ content: [{ type: "text", text: "done" }] });
+		expect(() => runtime.update("owner", requestId, lease.leaseId, update)).toThrow("unknown_request");
+		await runtime.dispose();
 	});
 });
