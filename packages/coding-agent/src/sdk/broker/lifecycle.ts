@@ -58,6 +58,7 @@ import {
 	hasSiblingTaskArtifactOwnerTranscript,
 	taskArtifactOwnerLocatorFromTranscriptBytes,
 } from "../../session/internal/task-artifact-owner-transcript";
+import { CONFINE_LIFECYCLE_HOST_ERROR, SessionManager } from "../../session/session-manager";
 import {
 	probeSessionOwner,
 	SessionHeldError,
@@ -6659,6 +6660,11 @@ async function launchInput(
 		if (!savedPath) return fail("invalid_input", "sessionPath is required to resume a saved session.");
 		const saved = await validateSavedTranscript(broker, cwd, savedPath, requested, "Saved", input.sessionIdentity);
 		if ("ok" in saved) return saved;
+		// Read-only, bounded header peek: refuses a confined target before a host is spawned
+		// with its cwd in the confined root, so the root's project settings and `.env` are
+		// never read by an unsandboxed process for it.
+		if (await SessionManager.isConfinedTranscriptHeader(saved.path))
+			return fail("confined_host_refused", CONFINE_LIFECYCLE_HOST_ERROR);
 		return {
 			id: requested,
 			cwd,
@@ -6692,6 +6698,10 @@ async function launchInput(
 		input.sourceSessionIdentity,
 	);
 	if ("ok" in source) return source;
+	// Same read-only, bounded peek as the resume path above: refuses a confined fork source
+	// before a host is spawned with its cwd in the confined root.
+	if (await SessionManager.isConfinedTranscriptHeader(source.path))
+		return fail("confined_host_refused", CONFINE_LIFECYCLE_HOST_ERROR);
 	return {
 		id: randomUUID(),
 		cwd,

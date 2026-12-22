@@ -35,7 +35,7 @@ import {
 	searchSmitheryRegistry,
 	toConfigName,
 } from "../../runtime-mcp/smithery-registry";
-import type { MCPAuthConfig, MCPServerConfig } from "../../runtime-mcp/types";
+import type { MCPAuthConfig, MCPConfigFile, MCPServerConfig } from "../../runtime-mcp/types";
 import type { OAuthCredential } from "../../session/auth-storage";
 import { mcpTerminalLabel } from "../../slash-commands/helpers/mcp";
 import { shortenPath } from "../../tools/render-utils";
@@ -107,6 +107,19 @@ type MCPSearchParsed = {
 
 export class MCPCommandController {
 	constructor(private ctx: InteractiveModeContext) {}
+
+	/** True when the session is confined (`gjc --confine`): the model controls `ctx` cwd. */
+	#confined(): boolean {
+		return this.ctx.sessionManager.isFilesystemConfined();
+	}
+
+	/** Refuses a project-scope MCP write or connect in a confined session. */
+	#refuseIfConfinedProjectScope(scope: "user" | "project"): string | undefined {
+		if (scope === "project" && this.#confined()) {
+			return "project MCP config is not read or written in a confined session";
+		}
+		return undefined;
+	}
 
 	/**
 	 * Handle /mcp command and route to subcommands
@@ -822,22 +835,28 @@ export class MCPCommandController {
 		const manager =
 			this.ctx.mcpManager ??
 			new MCPManager(getProjectDir(), null, {
+				confined: this.#confined(),
 				sharedPoolIdleMs: this.ctx.settings.get("mcp.sharedPoolIdleMs"),
 			});
 		if (!this.ctx.mcpManager) manager.setAuthStorage(this.ctx.session.modelRegistry.authStorage);
 		await manager.withPreparedLease(testName, config, async () => {}, { source });
 	}
 
+	/**
+	 * A confined session reads no project MCP file (see {@link MCPCommandController.#confined}):
+	 * only the user-scope config is consulted.
+	 */
 	async #findConfiguredServer(
 		name: string,
 	): Promise<{ filePath: string; scope: "user" | "project"; config: MCPServerConfig } | null> {
 		const cwd = getProjectDir();
 		const userPath = getMCPConfigPath("user", cwd);
 		const projectPath = getMCPConfigPath("project", cwd);
+		const confined = this.#confined();
 
 		const [userConfig, projectConfig] = await Promise.all([
 			readMCPConfigFile(userPath),
-			readMCPConfigFile(projectPath),
+			confined ? Promise.resolve<MCPConfigFile>({}) : readMCPConfigFile(projectPath),
 		]);
 
 		if (userConfig.mcpServers?.[name]) {
@@ -846,6 +865,7 @@ export class MCPCommandController {
 		if (projectConfig.mcpServers?.[name]) {
 			return { filePath: projectPath, scope: "project", config: projectConfig.mcpServers[name] };
 		}
+		if (confined) return null;
 
 		// Check standalone fallback files (mcp.json, .mcp.json) in the project root —
 		// these match the discovery paths used by the mcp-json provider. Reads run in
@@ -984,6 +1004,11 @@ export class MCPCommandController {
 	}
 
 	async #handleWizardComplete(name: string, config: MCPServerConfig, scope: "user" | "project"): Promise<void> {
+		const confinedRefusal = this.#refuseIfConfinedProjectScope(scope);
+		if (confinedRefusal) {
+			this.ctx.showError(confinedRefusal);
+			return;
+		}
 		try {
 			// Determine file path
 			const cwd = getProjectDir();
@@ -1230,6 +1255,11 @@ export class MCPCommandController {
 			this.ctx.showError("Server name required. Usage: /mcp remove <name> [--scope project|user]");
 			return;
 		}
+		const confinedRefusal = this.#refuseIfConfinedProjectScope(scope);
+		if (confinedRefusal) {
+			this.ctx.showError(confinedRefusal);
+			return;
+		}
 
 		try {
 			const cwd = getProjectDir();
@@ -1299,6 +1329,7 @@ export class MCPCommandController {
 			const manager =
 				this.ctx.mcpManager ??
 				new MCPManager(getProjectDir(), null, {
+					confined: this.#confined(),
 					sharedPoolIdleMs: this.ctx.settings.get("mcp.sharedPoolIdleMs"),
 				});
 			if (!this.ctx.mcpManager) manager.setAuthStorage(this.ctx.session.modelRegistry.authStorage);
@@ -1633,8 +1664,12 @@ export class MCPCommandController {
 		await this.ctx.mcpManager.disconnectAll();
 
 		// Rediscover and connect (native `.gjc` scopes only: Claude Code/Codex
-		// MCP files are explicit import sources, not runtime authorities).
-		const result = await this.ctx.mcpManager.discoverAndConnect({ nativeOnly: true });
+		// MCP files are explicit import sources, not runtime authorities). A confined
+		// session denies repository-controlled project MCP config.
+		const result = await this.ctx.mcpManager.discoverAndConnect({
+			nativeOnly: true,
+			enableProjectConfig: !this.ctx.sessionManager.isFilesystemConfined(),
+		});
 		await this.ctx.session.refreshMCPTools(this.ctx.mcpManager.getTools());
 
 		// Show any connection errors
