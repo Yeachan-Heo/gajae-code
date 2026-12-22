@@ -17,6 +17,9 @@ function bundled(provider: "anthropic" | "minimax", id: string) {
 describe("Off on always-on models", () => {
 	const fable52 = bundled("anthropic", "claude-fable-5-2");
 	const fable51 = bundled("anthropic", "claude-fable-5-1");
+	const opus56 = bundled("anthropic", "claude-opus-5-6");
+	const sonnet56 = bundled("anthropic", "claude-sonnet-5-6");
+	const sonnet55 = bundled("anthropic", "claude-sonnet-5-5");
 
 	it("hides Off for MiniMax-M4 and maps saved or explicit Off to Low", () => {
 		const model = bundled("minimax", "MiniMax-M4[1m]");
@@ -45,6 +48,26 @@ describe("Off on always-on models", () => {
 		expect(resolved).toBe(Effort.Minimal);
 		expect(toReasoningEffort(resolved)).toBe(Effort.Minimal);
 		expect(clampExplicitThinkingLevelForModel(fable52, ThinkingLevel.Off)).toBe(Effort.Minimal);
+	});
+
+	it("treats Claude Opus 5.6 and Sonnet 5.6 on Anthropic direct as always-on adaptive with medium default effort", () => {
+		for (const model of [opus56, sonnet56]) {
+			expect(model.api).toBe("anthropic-messages");
+			expect(model.provider).toBe("anthropic");
+			expect(model.thinking).toMatchObject({
+				mode: "anthropic-adaptive",
+				defaultLevel: Effort.Medium,
+			});
+			expect(modelSupportsThinkingOff(model)).toBe(false);
+			expect(resolveThinkingLevelForModel(model, ThinkingLevel.Off)).toBe(Effort.Minimal);
+			expect(resolveThinkingLevelForModel(model, model.thinking?.defaultLevel)).toBe(Effort.Medium);
+			expect(clampExplicitThinkingLevelForModel(model, ThinkingLevel.Off)).toBe(Effort.Minimal);
+		}
+	});
+
+	it("still allows Off for Sonnet 5.5 and other models that support between_tools", () => {
+		expect(modelSupportsThinkingOff(sonnet55)).toBe(true);
+		expect(resolveThinkingLevelForModel(sonnet55, ThinkingLevel.Off)).toBe(ThinkingLevel.Off);
 	});
 
 	it("still preserves an explicit Off where the model can disable thinking", () => {
