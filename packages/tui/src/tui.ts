@@ -1032,7 +1032,7 @@ function mapLaneHistory(
 	previous: LaneHistory,
 	current: LaneHistory,
 	fragment = "",
-): { row: number; prefix?: string } | undefined {
+): { row: number; prefix?: string; complete: boolean } {
 	const committed =
 		previous.rows
 			.slice(previous.offset, previous.top)
@@ -1044,12 +1044,12 @@ function mapLaneHistory(
 		const text = laneText(current.rows[row], current.width);
 		if (!committed.startsWith(text, matched)) {
 			const rest = committed.slice(matched);
-			return text.startsWith(rest) ? { row, prefix: rest } : undefined;
+			return text.startsWith(rest) ? { row, prefix: rest, complete: true } : { row, complete: false };
 		}
 		matched += text.length;
 		row++;
 	}
-	return matched === committed.length ? { row } : undefined;
+	return { row, complete: matched === committed.length };
 }
 
 function findSafeReflowSuffixStart(previousFrameLines: string[], nextFrameLines: string[]): number {
@@ -5841,7 +5841,7 @@ export class TUI extends Container {
 						);
 						// A fold can coincide with the pane toggle. Retain the expanded
 						// evidence even though the current frame cannot represent it.
-						if (!mapped && preview) this.#foldedHistory ??= admitted;
+						if (!mapped.complete && preview) this.#foldedHistory ??= admitted;
 						// Reopening may also coincide with a lane change. Prefer the
 						// expanded snapshot only when it actually matches the new frame.
 						const restored =
@@ -5853,11 +5853,11 @@ export class TUI extends Container {
 										width: laneWidth,
 									})
 								: undefined;
-						const frontier = restored && (!mapped || restored.row > mapped.row) ? restored : mapped;
-						// An unmatched historical mutation is not evidence of an append.
-						// Repaint the reflowed viewport without replaying its old prefix.
-						const row = frontier?.row ?? Math.max(0, prefix + suffixRowCount - height);
-						if (frontier?.prefix) this.#partialLaneRow = { row, prefix: frontier.prefix };
+						// Only matching rows are evidence of prior admission. A guessed
+						// viewport top could skip a long newly settled result.
+						const frontier = restored && restored.row > mapped.row ? restored : mapped;
+						const row = frontier.row;
+						if (frontier.prefix) this.#partialLaneRow = { row, prefix: frontier.prefix };
 						this.#liveTailBaselineViewportTop = row;
 						this.#nativeScrollbackViewportTop = row;
 					}
@@ -5909,8 +5909,8 @@ export class TUI extends Container {
 							top: prefix,
 							width: laneWidth,
 						});
-						shared = mapped?.row ?? Math.max(0, prefix + suffixRowCount - height);
-						if (mapped?.prefix) this.#partialLaneRow = { row: shared, prefix: mapped.prefix };
+						shared = mapped.row;
+						if (mapped.prefix) this.#partialLaneRow = { row: shared, prefix: mapped.prefix };
 					}
 					this.#liveTailBaselineViewportTop = Math.max(
 						shared,

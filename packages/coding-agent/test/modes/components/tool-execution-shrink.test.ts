@@ -731,7 +731,7 @@ describe("tool completion compacts the pinned TUI", () => {
 				tui.stop();
 			}
 		});
-		for (const coalesced of [false, true]) {
+		for (const coalesced of [false, true, "stay-folded"]) {
 			it(`does not duplicate committed tool rows when folding across an IRC lane change (coalesced=${coalesced}, ${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
 				const width = 100;
 				const terminal = new VirtualTerminal(width, 24, { isProcessTerminal });
@@ -782,6 +782,15 @@ describe("tool completion compacts the pinned TUI", () => {
 					if (!coalesced) await render();
 					split.setVisible(true);
 					await render();
+					if (coalesced === "stay-folded") {
+						toolB.setExpanded(true);
+						toolB.updateResult({ content: [{ type: "text", text: "result-b\n".repeat(50) }] }, false);
+						await render();
+						const buffer = plain(terminal.getScrollBuffer());
+						expect(buffer.filter(line => line.includes("preceding-"))).toHaveLength(1);
+						expect(buffer.filter(line => line.includes("result-b"))).toHaveLength(50);
+						return;
+					}
 					toolA.setExpanded(true);
 					await render();
 
