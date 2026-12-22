@@ -606,8 +606,7 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 			// value looks like credential continuation (not a separate stack line whose
 			// quoted word starts after whitespace). A suffix must never let the
 			// continuation leak to public crash reports.
-			const suffixAllowsFold =
-				isMultilineQuoteValueBoundary(text, end + 1) || !/[ \t]$/.test(value);
+			const suffixAllowsFold = isMultilineQuoteValueBoundary(text, end + 1) || !/[ \t]$/.test(value);
 			if (value.includes("\n") && closed && suffixAllowsFold) {
 				output +=
 					text.slice(copied, start) +

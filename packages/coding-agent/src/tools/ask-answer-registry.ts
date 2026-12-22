@@ -68,8 +68,7 @@ export function getInteractiveAskAnswerSource(sessionId: string | null | undefin
 	return sessionId
 		? sources
 				.get(sessionId)
-				?.findLast(entry => entry.kind === "interactive" && isHostAttestedAskAnswerSource(entry.source))
-				?.source
+				?.findLast(entry => entry.kind === "interactive" && isHostAttestedAskAnswerSource(entry.source))?.source
 		: undefined;
 }
 

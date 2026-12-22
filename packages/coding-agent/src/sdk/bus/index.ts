@@ -75,6 +75,7 @@ import {
 import type { AgentSessionEvent, QueuedRunStartFailure } from "../../session/agent-session";
 import type { BtwTextExchange } from "../../session/btw-contract";
 import type { ClientBridge } from "../../session/client-bridge";
+import { attestHostAskAnswerSource } from "../../session/internal/ask-source-attestation";
 import {
 	createSessionWorkLease,
 	type SessionWorkLease,
@@ -184,7 +185,6 @@ import {
 } from "../prompt-tool-boundary";
 import { OPERATIONS } from "../protocol/operation-registry";
 import { providerHumanReplyCredentials } from "../provider-human-reply";
-import { attestHostAskAnswerSource } from "../../session/internal/ask-source-attestation";
 import {
 	lifecycleStartupCapabilityForApi,
 	normalizeSdkStartupFailure,

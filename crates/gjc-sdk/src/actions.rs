@@ -65,9 +65,9 @@ impl std::error::Error for ActionRegistrationError {}
 /// A pending action that may still be resolved.
 #[derive(Debug, Clone)]
 struct PendingAction {
-	repliable:                      bool,
-	claim:                          Option<Claim>,
-	requires_provider_human_reply:  bool,
+	repliable: bool,
+	claim: Option<Claim>,
+	requires_provider_human_reply: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -207,7 +207,8 @@ impl ActionRegistry {
 	}
 
 	/// Register an `ask` that may only be claimed by a connection with verified
-	/// provider human-reply provenance when `requires_provider_human_reply` is true.
+	/// provider human-reply provenance when `requires_provider_human_reply` is
+	/// true.
 	pub fn try_register_ask_with_provider_human_reply(
 		&mut self,
 		needed: ActionNeeded,
@@ -275,8 +276,7 @@ impl ActionRegistry {
 					&& self.pending.get(&needed.id).is_some_and(|pending| {
 						pending.repliable == repliable
 							&& pending.requires_provider_human_reply == requires_provider_human_reply
-					})
-				{
+					}) {
 					return Ok(());
 				}
 			} else if current.action_id == needed.id {
@@ -317,10 +317,11 @@ impl ActionRegistry {
 			workflow_gate.map_or((None, None), |(id, identity)| (Some(id), Some(identity)));
 		self.workflow_gate_id = workflow_gate_id;
 		self.workflow_gate_registration = workflow_gate_registration;
-		self.pending.insert(
-			needed.id,
-			PendingAction { repliable, claim: None, requires_provider_human_reply },
-		);
+		self.pending.insert(needed.id, PendingAction {
+			repliable,
+			claim: None,
+			requires_provider_human_reply,
+		});
 		Ok(())
 	}
 
@@ -638,8 +639,8 @@ impl ActionRegistry {
 			generation:    generation.to_owned(),
 		});
 		ClaimOutcome::Forward(ClaimedReply {
-			reply:                reply.clone(),
-			reply_receipt_id:     receipt_id,
+			reply: reply.clone(),
+			reply_receipt_id: receipt_id,
 			provider_human_reply,
 		})
 	}

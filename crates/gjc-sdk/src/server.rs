@@ -1071,10 +1071,15 @@ impl ServerHandle {
 		repliable: bool,
 		requires_provider_human_reply: bool,
 	) -> Result<(), ActionRegistrationError> {
-		self.state
+		self
+			.state
 			.registry
 			.lock()
-			.try_register_ask_with_provider_human_reply(needed, repliable, requires_provider_human_reply)?;
+			.try_register_ask_with_provider_human_reply(
+				needed,
+				repliable,
+				requires_provider_human_reply,
+			)?;
 		self.reevaluate_asks();
 		Ok(())
 	}
@@ -2919,15 +2924,18 @@ where
 			.get(connection_id)
 			.filter(|connection| connection.generation == generation)
 			.is_some_and(|connection| connection.provider_human_reply);
-		let classification = state.registry.lock().claim_reply_if_delivered_with_provider(
-			delivered.as_ref(),
-			&reply,
-			connection_id,
-			generation,
-			authorized,
-			resolver,
-			provider_human_reply,
-		);
+		let classification = state
+			.registry
+			.lock()
+			.claim_reply_if_delivered_with_provider(
+				delivered.as_ref(),
+				&reply,
+				connection_id,
+				generation,
+				authorized,
+				resolver,
+				provider_human_reply,
+			);
 		return match classification {
 			ClaimOutcome::Forward(claim) => {
 				let receipt_id = claim.reply_receipt_id.clone();

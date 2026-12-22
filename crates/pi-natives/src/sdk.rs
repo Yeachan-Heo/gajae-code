@@ -544,7 +544,11 @@ impl NotificationServer {
 	fn parse_requires_provider_human_reply(needed_json: &str) -> bool {
 		serde_json::from_str::<serde_json::Value>(needed_json)
 			.ok()
-			.and_then(|value| value.get("requiresProviderHumanReply").and_then(serde_json::Value::as_bool))
+			.and_then(|value| {
+				value
+					.get("requiresProviderHumanReply")
+					.and_then(serde_json::Value::as_bool)
+			})
 			.unwrap_or(false)
 	}
 

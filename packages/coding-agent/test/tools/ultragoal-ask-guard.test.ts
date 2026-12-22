@@ -23,7 +23,6 @@ import {
 	recordUltragoalHumanBlockedAskReserved,
 } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-runtime";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
-import { attestHostAskAnswerSource } from "../../src/session/internal/ask-source-attestation";
 import type { AskAnswerRequest, AskAnswerSourceResult, ToolSession } from "@gajae-code/coding-agent/tools";
 import { AskTool, isBuiltinAskTool } from "@gajae-code/coding-agent/tools/ask";
 import { getAskAnswerSource, registerAskAnswerSource } from "@gajae-code/coding-agent/tools/ask-answer-registry";
@@ -35,6 +34,7 @@ import {
 	guardToolForUltragoalAsk,
 	isHumanBlockedAskReceiptCurrent,
 } from "@gajae-code/coding-agent/tools/ultragoal-ask-guard";
+import { attestHostAskAnswerSource } from "../../src/session/internal/ask-source-attestation";
 
 const TEST_SESSION_ID = "ultragoal-ask-guard-test-session";
 const ORIGINAL_GJC_SESSION_ID = process.env.GJC_SESSION_ID;
