@@ -1636,7 +1636,8 @@ describe("recursive deletion preflight (parser only)", () => {
 				);
 				if (!bash) return;
 				await fs.promises.symlink(bash, path.join(bin, "shell-fixture"));
-				const local = { home, cwd: root, sessionRoot: root, env: { HOME: home }, platform: "linux" as const };
+				// Use the host platform: simulated platforms skip filesystem identity probes.
+				const local = { home, cwd: root, sessionRoot: root, env: { HOME: home } };
 				const overCap = `${Array.from({ length: 64 }, (_, index) => `cd /tmp/gjc-cwd-budget-${index} && true`).join("\n")}\n`;
 				// With cwd known, a relative PATH entry is resolved against the cwd.
 				expect(checkRecursiveDeletion(`PATH=missing:${bin} echo-fixture ok`, local)).toEqual({
