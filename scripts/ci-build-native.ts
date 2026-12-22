@@ -44,6 +44,8 @@ async function runNativeBuild(env: Record<string, string | undefined>, label: st
 
 	console.log(`Building natives [${label}]...`);
 	await $`bun --cwd=packages/natives run build`.cwd(repoRoot).env(env);
+	// Check every variant before a subsequent build can overwrite its declarations.
+	await $`git diff --exit-code -- packages/natives/native/index.d.ts`.cwd(repoRoot);
 }
 
 async function main(): Promise<void> {
