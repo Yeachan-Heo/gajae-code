@@ -2769,13 +2769,30 @@ export class AuthStorage {
 		const preferredSelector = this.hasRuntimePreferredCredentialSelector(provider);
 		const credentials = this.#getCredentialsForProvider(provider);
 		const hasRuntimeAuthority = runtimeKey || effectiveSelector || preferredSelector;
+		const inheritedSelector = inheritedRuntimeAllowed
+			? (this.#getCredentialSelector(provider, undefined, sessionId) ??
+				this.#getPreferredCredentialSelector(provider))
+			: undefined;
+		let inheritedSelectorSafe = false;
+		if (inheritedSelector) {
+			try {
+				const selected = this.#findCredentialBySelector(provider, inheritedSelector);
+				inheritedSelectorSafe =
+					selected !== undefined &&
+					!(selected.credential.type === "api_key" && isStoredApiKeyReference(selected.credential.key));
+			} catch {
+				inheritedSelectorSafe = false;
+			}
+		}
+		const commandBackedCredentialGuard = !inheritedRuntimeApiKey && !inheritedSelectorSafe;
 		if (
 			(this.#persistedCredentialProvider !== undefined && this.#persistedCredentialProvider !== provider) ||
 			(!inheritedRuntimeAllowed && hasRuntimeAuthority) ||
 			(this.#persistedCredentialRowId !== undefined &&
 				!this.#getStoredCredentials(provider).some(entry => entry.id === this.#persistedCredentialRowId)) ||
 			this.#hasConfigOverride(provider, owner) ||
-			(!inheritedRuntimeApiKey &&
+			(inheritedSelector !== undefined && !inheritedSelectorSafe) ||
+			(commandBackedCredentialGuard &&
 				credentials.some(credential => credential.type === "api_key" && isStoredApiKeyReference(credential.key))) ||
 			(!inheritedRuntimeAllowed && credentials.length === 0) ||
 			(inheritedRuntimeAllowed && !hasRuntimeAuthority && credentials.length === 0)
@@ -4156,11 +4173,13 @@ export class AuthStorage {
 		excludedIndices: ReadonlySet<number> = new Set(),
 		includeKnownUnusable = false,
 	): IndexedStoredCredential<ApiKeyCredential> | undefined {
+		const skipCommandBacked = this.#persistedCredentialsRequired && this.#inheritedRuntimeAuthProviders.has(provider);
 		const credentials = this.#getStoredCredentials(provider)
 			.map((entry, index) => ({ entry, index }))
 			.filter(
 				(item): item is { entry: StoredCredential & { credential: ApiKeyCredential }; index: number } =>
-					item.entry.credential.type === "api_key",
+					item.entry.credential.type === "api_key" &&
+					(!skipCommandBacked || !isStoredApiKeyReference(item.entry.credential.key)),
 			)
 			.map(({ entry, index }) => ({ id: entry.id, credential: entry.credential, index, revision: entry.revision }));
 		if (credentials.length === 0) return undefined;

@@ -2976,13 +2976,19 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 				.is_some_and(valid_sealed_runtime_auth),
 			_ => false,
 		} && value.get("authStore").is_some_and(hex_locator)
-		&& value
-			.get("credentialRowId")
-			.and_then(serde_json::Value::as_u64)
-			.is_some_and(|row| (1..=9_007_199_254_740_991).contains(&row))
-		&& value
-			.get("enableMcpAutoload")
-			.is_some_and(serde_json::Value::is_boolean)
+		&& match auth {
+			Some("persisted") => value
+				.get("credentialRowId")
+				.and_then(serde_json::Value::as_u64)
+				.is_some_and(|row| (1..=9_007_199_254_740_991).contains(&row)),
+			Some("runtime") => value.get("credentialRowId").is_none_or(|row| {
+				row.as_u64()
+					.is_some_and(|row| (1..=9_007_199_254_740_991).contains(&row))
+			}),
+			_ => false,
+		} && value
+		.get("enableMcpAutoload")
+		.is_some_and(serde_json::Value::is_boolean)
 		&& value
 			.get("agentDir")
 			.and_then(serde_json::Value::as_str)
@@ -4195,6 +4201,29 @@ mod tests {
 		runtime["context"]["depth"] = serde_json::json!(0);
 		runtime["context"]["clientOnlyCapabilities"] = serde_json::json!([]);
 		assert!(is_v3_frame(&runtime.to_string()));
+
+		let mut producer_runtime = runtime.clone();
+		producer_runtime["context"]
+			.as_object_mut()
+			.unwrap()
+			.remove("credentialRowId");
+		assert!(is_v3_frame(&producer_runtime.to_string()));
+		let producer_result = serde_json::json!({
+			"type": "parent_capability_verify_result",
+			"id": "verify",
+			"ok": true,
+			"nonce": "nonce",
+			"epoch": "epoch",
+			"context": producer_runtime["context"].clone(),
+		});
+		assert!(validate_directed_frame(producer_result.to_string()).is_some());
+
+		let mut persisted_without_row = context_install_fixture();
+		persisted_without_row["context"]
+			.as_object_mut()
+			.unwrap()
+			.remove("credentialRowId");
+		assert!(!is_v3_frame(&persisted_without_row.to_string()));
 		let result = serde_json::json!({
 			"type": "parent_capability_verify_result",
 			"id": "verify",
