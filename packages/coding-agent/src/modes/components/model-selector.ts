@@ -674,6 +674,7 @@ export class ModelSelectorComponent extends Container {
 	#browseFocused = false;
 	/** Updated by render(width); true when the wide two-pane browser layout is active. */
 	#wideBrowser = false;
+	#browserMeasured = false;
 	#browserPageSize = MODEL_PAGE_SIZE;
 	#selectionByTab = new Map<string, ModelItem | CanonicalModelItem>();
 	#presetCursor: number = 0;
@@ -1588,6 +1589,7 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#renderRolesFirstBrowser(width: number): string[] {
+		this.#browserMeasured = true;
 		const totalHeight = this.#browserFrameHeight();
 		const bodyHeight = totalHeight - 2;
 		const wide = width >= 90;
@@ -4399,6 +4401,13 @@ export class ModelSelectorComponent extends Container {
 			return;
 		}
 
+		// Activation and PageDown can arrive together before the deferred first frame.
+		if (this.#rolesFirst && !this.#browserMeasured && this.#viewMode === "models") {
+			const keys = getKeybindings();
+			if (keys.matches(keyData, "tui.select.pageUp") || keys.matches(keyData, "tui.select.pageDown")) {
+				this.#renderRolesFirstBrowser(this.#tui.terminal?.columns || 80);
+			}
+		}
 		const canBrowse = this.#canFocusBrowseRail();
 		if (canBrowse && !this.#browseFocused && this.#viewMode === "models" && matchesKey(keyData, "right")) return;
 		if (!canBrowse) this.#browseFocused = false;

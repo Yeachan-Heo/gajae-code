@@ -136,7 +136,7 @@ async function browser(temporaryOnly = true, reasoning = false, extraModels = 0,
 	const selections: ModelSelectorSelection[] = [];
 	let cancelled = 0;
 	const selector = new ModelSelectorComponent(
-		{ terminal: { rows }, requestRender() {} } as unknown as TUI,
+		{ terminal: { rows, columns: 110 }, requestRender() {} } as unknown as TUI,
 		models[1],
 		settings,
 		registry,
@@ -425,6 +425,12 @@ test("explicit nav.cursor overrides the slim cursor on both panes", async () => 
 	expect(b.render()).toContain("◆  DEFAULT");
 	b.press(KEY.left);
 	expect(b.render()).toContain("◆ Roles");
+});
+
+test("PageDown before the first render uses the visible role count on a short terminal", async () => {
+	const b = await browser(false, false, 0, 10);
+	b.press("\x1b[6~");
+	expect(b.render()).toContain("›  EXECUTOR");
 });
 
 test("short scoped menus preserve Escape and narrow pickers advertise Tab", async () => {
