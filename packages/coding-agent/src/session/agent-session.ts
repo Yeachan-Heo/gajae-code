@@ -15731,6 +15731,20 @@ export class AgentSession {
 		await this.#agentEndHandlingPromise;
 	}
 
+	/**
+	 * Cancel and settle this session's owned async jobs before a caller snapshots the
+	 * shared workspace. Without this a `task` job started with `await: false` can keep
+	 * writing into the captured scope after the snapshot reads it, so the artifact would
+	 * omit final edits. Returns false when settlement could not be proven; the caller
+	 * must then report its snapshot as incomplete.
+	 */
+	async settleOwnedJobsForWorkspaceSnapshot(): Promise<boolean> {
+		const manager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
+		const ownerId = this.#agentId;
+		if (!manager || !ownerId) return true;
+		return manager.cancelAndSettleOwnerJobs(ownerId);
+	}
+
 	async drainAsyncJobDeliveriesForAcp(options?: { timeoutMs?: number }): Promise<boolean> {
 		const manager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
 		if (!manager) return false;
