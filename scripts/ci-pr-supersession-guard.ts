@@ -8,6 +8,30 @@
 
 const SHA = /^[a-f0-9]{40}$/;
 const PR_NUMBER = /^[1-9][0-9]*$/;
+const DEFAULT_LOOKUP_TIMEOUT_MS = 60_000;
+
+function lookupTimeoutMs(): number {
+	const raw = Bun.env.GUARD_LOOKUP_TIMEOUT_MS?.trim();
+	if (!raw) return DEFAULT_LOOKUP_TIMEOUT_MS;
+	const parsed = Number.parseInt(raw, 10);
+	return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_LOOKUP_TIMEOUT_MS;
+}
+
+function killLookupProcess(proc: ReturnType<typeof Bun.spawn>): void {
+	if (process.platform !== "win32") {
+		try {
+			process.kill(-proc.pid, "SIGKILL");
+			return;
+		} catch {
+			// Fall back to the direct child if the process group is already gone.
+		}
+	}
+	try {
+		proc.kill("SIGKILL");
+	} catch {
+		// The process may have exited between the timeout firing and the kill.
+	}
+}
 
 function fail(message: string): never {
 	console.error(`::error::${message}`);
@@ -15,17 +39,34 @@ function fail(message: string): never {
 }
 
 async function resolvePullRequestHead(remote: string, pullNumber: string): Promise<string> {
+	const timeoutMs = lookupTimeoutMs();
 	const proc = Bun.spawn(["git", "ls-remote", "--refs", remote, `refs/pull/${pullNumber}/head`], {
 		cwd: Bun.env.GUARD_CWD || process.cwd(),
 		env: process.env,
 		stdout: "pipe",
 		stderr: "pipe",
+		detached: process.platform !== "win32",
 	});
-	const [stdout, stderr, exitCode] = await Promise.all([
-		new Response(proc.stdout).text(),
-		new Response(proc.stderr).text(),
-		proc.exited,
-	]);
+	let timedOut = false;
+	const timer = setTimeout(() => {
+		timedOut = true;
+		killLookupProcess(proc);
+	}, timeoutMs);
+	let stdout: string;
+	let stderr: string;
+	let exitCode: number;
+	try {
+		[stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+	if (timedOut) {
+		throw new Error(`timed out resolving refs/pull/${pullNumber}/head from ${remote} after ${timeoutMs}ms`);
+	}
 	if (exitCode !== 0) {
 		throw new Error(`could not resolve refs/pull/${pullNumber}/head from ${remote}: ${stderr.trim() || `git exit ${exitCode}`}`);
 	}

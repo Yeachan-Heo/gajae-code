@@ -734,6 +734,42 @@ describe("dev-ci pull request supersession guard", () => {
 		expect(nonPrRun.exitCode).toBe(0);
 		expect(nonPrRun.stdout).toContain("skipped");
 	});
+
+	test("times out a stalled PR-head lookup, kills git, and fails closed", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "ci-pr-guard-stall-"));
+		tempDirs.push(root);
+		const bin = path.join(root, "bin");
+		await fs.mkdir(bin);
+		const pidFile = path.join(root, "git.pid");
+		const fakeGit = path.join(bin, "git");
+		await Bun.write(fakeGit, `#!/bin/sh\necho $$ > "$GUARD_TEST_PID_FILE"\nexec sleep 30\n`);
+		await fs.chmod(fakeGit, 0o755);
+		const startedAt = performance.now();
+		const stalled = await runGuard({
+			PR_NUMBER: "7",
+			CI_DEV_SOURCE_SHA: "a".repeat(40),
+			GUARD_REMOTE: "origin",
+			GUARD_LOOKUP_TIMEOUT_MS: "250",
+			GUARD_TEST_PID_FILE: pidFile,
+			PATH: `${bin}:${process.env.PATH ?? ""}`,
+		});
+		expect(stalled.exitCode).toBe(1);
+		expect(stalled.stderr).toContain("timed out resolving");
+		expect(performance.now() - startedAt).toBeLessThan(5_000);
+		const pid = Number.parseInt((await Bun.file(pidFile).text()).trim(), 10);
+		expect(Number.isInteger(pid) && pid > 0).toBe(true);
+		let alive = true;
+		for (let attempt = 0; attempt < 50; attempt += 1) {
+			try {
+				process.kill(pid, 0);
+				await Bun.sleep(20);
+			} catch {
+				alive = false;
+				break;
+			}
+		}
+		expect(alive).toBe(false);
+	});
 });
 
 async function resolverScript(): Promise<string> {

@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import telegramDaemonGenerationManifest from "./telegram-daemon-generation-manifest.json" with { type: "json" };
-import { batchTaskShards, describeTasks, estimateTaskCost, expandWithDependents, isDarwinArm64TabWorkerSmokePath, isPackageTestPath, isSchemaContractPath, isTelegramDaemonGenerationGuardFile, isWindowsSessionPathRegressionPath, loadBuildInventory, matrixBatchIdentity, needsDarwinArm64TabWorkerSmoke, needsTelegramDaemonGenerationGuard, needsWindowsSessionPathRegression, normalizeChangedPaths, omittedPackageTestPaths, packageScriptCommand, planFullTasks, planTargetedTasks, planTasks, requiresCargoWorkspaceEmergency, resolvePackageCwd, runCommand, runCommandWithTimeout, taskTimeoutMinutes, validateAffectedAggregate, type AffectedAggregateResults, type CargoInventoryUnit, type TaskMatrixEntry, type WorkspacePackage } from "./ci-dev-affected";
+import { BATCH_OVERHEAD_MINUTES, batchTaskShards, describeTasks, estimateTaskCost, expandWithDependents, isDarwinArm64TabWorkerSmokePath, isPackageTestPath, isSchemaContractPath, isTelegramDaemonGenerationGuardFile, isWindowsSessionPathRegressionPath, loadBuildInventory, matrixBatchIdentity, needsDarwinArm64TabWorkerSmoke, needsTelegramDaemonGenerationGuard, needsWindowsSessionPathRegression, normalizeChangedPaths, omittedPackageTestPaths, packageScriptCommand, planFullTasks, planTargetedTasks, planTasks, requiresCargoWorkspaceEmergency, resolvePackageCwd, runCommand, runCommandWithTimeout, taskTimeoutMinutes, validateAffectedAggregate, type AffectedAggregateResults, type CargoInventoryUnit, type TaskMatrixEntry, type WorkspacePackage } from "./ci-dev-affected";
 import fc from "fast-check";
 import { enumerateTestFiles } from "./run-bun-test-files";
 import {
@@ -1332,12 +1332,14 @@ describe("--matrix-json and --task CLI fan-out", () => {
 				const plannedTasks = tasks.map(task => expectedByKey.get(task.key)!.task);
 				expect(batch.rust).toBe(plannedTasks.some(task => task.capabilities.rust));
 				expect(batch.nextest).toBe(plannedTasks.some(task => task.capabilities.nextest));
-				expect(batch.timeout_minutes).toBe(Math.min(360, plannedTasks.reduce((sum, task) => sum + taskTimeoutMinutes(task.key), 0)));
+				const taskBudget = plannedTasks.reduce((sum, task) => sum + taskTimeoutMinutes(task.key), 0);
+				expect(taskBudget + BATCH_OVERHEAD_MINUTES).toBeLessThanOrEqual(360);
+				expect(batch.timeout_minutes).toBe(taskBudget + BATCH_OVERHEAD_MINUTES);
 			}
 		}
 		expect(seenKeys.size).toBe(expected.length);
 		expect(seenKeys).toEqual(new Set(expected.map(task => task.key)));
-		expect(native.some(batch => batch.task_count === 4)).toBe(true);
+		expect(native.every(batch => batch.task_count <= 3)).toBe(true);
 	});
 
 	test("batchTaskShards balances deterministic per-class batches and preserves root-check timeout", () => {
@@ -1369,15 +1371,30 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		})).toBe(true);
 		const rootCheckBatch = batches.fast.find(batch => (JSON.parse(batch.keys) as string[]).includes("root-check"));
 		expect(rootCheckBatch?.task_count).toBe(1);
-		expect(rootCheckBatch?.timeout_minutes).toBe(30);
+		expect(rootCheckBatch?.timeout_minutes).toBe(30 + BATCH_OVERHEAD_MINUTES);
 		expect(taskTimeoutMinutes("root-check")).toBe(30);
 		expect(taskTimeoutMinutes("rust-test")).toBe(90);
-		// Equal-cost tasks fill the minimum number of batches evenly.
+		// Equal-cost tasks fill the minimum number of batches evenly while respecting
+		// the task budget left after runner overhead (3 x 90 + 20 <= 360).
 		const equalCost = Array.from({ length: 8 }, (_, index) => entry(`test:packages/equal/t${index}.test.ts`, index, false));
 		const balanced = batchTaskShards(equalCost).fast;
-		expect(balanced.map(batch => batch.task_count)).toEqual([4, 4]);
+		expect(balanced.map(batch => batch.task_count)).toEqual([3, 3, 2]);
+		for (const batch of balanced) {
+			const budget = (JSON.parse(batch.tasks) as Array<{ key: string }>).reduce(
+				(sum, task) => sum + taskTimeoutMinutes(task.key),
+				0,
+			);
+			expect(budget + BATCH_OVERHEAD_MINUTES).toBeLessThanOrEqual(360);
+			expect(batch.timeout_minutes).toBe(budget + BATCH_OVERHEAD_MINUTES);
+		}
 		const batchCosts = balanced.map(batch => (JSON.parse(batch.tasks) as Array<{ key: string }>).reduce((sum, task) => sum + estimateTaskCost({ key: task.key, description: task.key }), 0));
 		expect(batchCosts[0]).toBe(batchCosts[1]);
+		// Four maximum-length tasks cannot share one job: their sum plus overhead
+		// would exceed the 360-minute job ceiling.
+		const heavy = Array.from({ length: 4 }, (_, index) => entry(`test:@gajae-code/coding-agent:shard-${index + 1}-of-4`, index, true));
+		const splitHeavy = batchTaskShards(heavy).native;
+		expect(splitHeavy.map(batch => batch.task_count)).toEqual([2, 2]);
+		expect(splitHeavy.every(batch => batch.timeout_minutes === 2 * 90 + BATCH_OVERHEAD_MINUTES)).toBe(true);
 	});
 
 	test("--validate-plan validates batched matrix descriptors and rejects tampering", async () => {

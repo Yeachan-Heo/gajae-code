@@ -443,6 +443,11 @@ export interface TaskMatrixBatchEntry {
 
 const MAX_TASKS_PER_BATCH = 4;
 const MAX_BATCH_TIMEOUT_MINUTES = 360;
+// Runner checkout, toolchain setup, dependency installation, and receipt writing
+// share the batch job's timeout with the task budgets. Reserve headroom so the
+// job timeout cannot cut off the last task or its failure report.
+export const BATCH_OVERHEAD_MINUTES = 20;
+const MAX_BATCH_TASK_BUDGET_MINUTES = MAX_BATCH_TIMEOUT_MINUTES - BATCH_OVERHEAD_MINUTES;
 const SINGLETON_BATCH_KEYS: ReadonlySet<string> = new Set(["root-check"]);
 
 export function taskTimeoutMinutes(key: string): number {
@@ -486,6 +491,7 @@ export type TaskMatrixShard = Pick<TaskMatrixEntry, "key" | "identity" | "descri
 interface PendingBatch {
 	items: TaskMatrixShard[];
 	cost: number;
+	taskBudgetMinutes: number;
 }
 
 function firstBatchSlot(batch: PendingBatch): number {
@@ -504,12 +510,16 @@ function buildClassBatches(items: readonly TaskMatrixShard[], maxPerBatch: numbe
 			left.slot - right.slot ||
 			left.key.localeCompare(right.key),
 		);
-	const binCount = Math.ceil(rest.length / maxPerBatch);
-	const bins: PendingBatch[] = Array.from({ length: binCount }, () => ({ items: [], cost: 0 }));
+	const binCount = Math.max(
+		Math.ceil(rest.length / maxPerBatch),
+		Math.ceil(rest.reduce((sum, item) => sum + taskTimeoutMinutes(item.key), 0) / MAX_BATCH_TASK_BUDGET_MINUTES),
+	);
+	const bins: PendingBatch[] = Array.from({ length: binCount }, () => ({ items: [], cost: 0, taskBudgetMinutes: 0 }));
 	for (const item of rest) {
 		let target: PendingBatch | undefined;
 		for (const bin of bins) {
 			if (bin.items.length >= maxPerBatch) continue;
+			if (bin.taskBudgetMinutes + taskTimeoutMinutes(item.key) > MAX_BATCH_TASK_BUDGET_MINUTES) continue;
 			if (
 				!target ||
 				bin.cost < target.cost ||
@@ -519,15 +529,20 @@ function buildClassBatches(items: readonly TaskMatrixShard[], maxPerBatch: numbe
 			}
 		}
 		if (!target) {
-			target = { items: [], cost: 0 };
+			target = { items: [], cost: 0, taskBudgetMinutes: 0 };
 			bins.push(target);
 		}
 		target.items.push(item);
 		target.cost += estimateTaskCost(item);
+		target.taskBudgetMinutes += taskTimeoutMinutes(item.key);
 	}
 	const batches = [
 		...bins,
-		...singletons.map(item => ({ items: [item], cost: estimateTaskCost(item) })),
+		...singletons.map(item => ({
+			items: [item],
+			cost: estimateTaskCost(item),
+			taskBudgetMinutes: taskTimeoutMinutes(item.key),
+		})),
 	];
 	for (const batch of batches) batch.items.sort((left, right) => left.slot - right.slot);
 	return batches.sort((left, right) => firstBatchSlot(left) - firstBatchSlot(right) || left.cost - right.cost);
@@ -560,7 +575,7 @@ export function batchTaskShards(shards: readonly TaskMatrixShard[], maxPerBatch 
 			nextest: batch.items.some(item => item.nextest),
 			timeout_minutes: Math.min(
 				MAX_BATCH_TIMEOUT_MINUTES,
-				batch.items.reduce((sum, item) => sum + taskTimeoutMinutes(item.key), 0),
+				batch.items.reduce((sum, item) => sum + taskTimeoutMinutes(item.key), BATCH_OVERHEAD_MINUTES),
 			),
 		};
 		if (batchClass === "fast") fast.push(entry);
