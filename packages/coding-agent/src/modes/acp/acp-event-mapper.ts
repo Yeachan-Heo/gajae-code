@@ -14,6 +14,7 @@ export type { AgentSessionEvent };
 import { boundAcpFinalText } from "../../sdk/acp/final-text";
 import { resolveToCwd } from "../../tools/path-utils";
 import type { TodoStatus } from "../../tools/todo-write";
+import { formatAttachCommand } from "../attach-command";
 import type {
 	AgentWireMappableEventPayload,
 	AgentWireTurnStreamCompactMessageUpdateEvent,
@@ -35,6 +36,8 @@ interface AcpEventMapperOptions {
 	 * before emitting `ToolCallLocation` entries.
 	 */
 	cwd?: string;
+	/** ACP host's explicit agent directory so advertised attach commands target the same broker. */
+	agentDir?: string;
 	/** Phase to expose after compaction ends. Prompt-bound compaction resumes responding; idle maintenance returns idle. */
 	compactionEndPhase?: "responding" | "idle";
 }
@@ -185,7 +188,7 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 				intent: event.intent,
 				cwd: options.cwd,
 			});
-			const subsession = subsessionToolMeta(sessionId, event.toolName, event.args, undefined);
+			const subsession = subsessionToolMeta(sessionId, event.toolName, event.args, undefined, options.agentDir);
 			if (subsession) return [toSessionNotification(sessionId, withSubsessionMeta(update, subsession))];
 			return [toSessionNotification(sessionId, update)];
 		}
@@ -207,7 +210,13 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 			if (locations.length > 0) {
 				update.locations = locations;
 			}
-			const subsession = subsessionToolMeta(sessionId, event.toolName, event.args, event.partialResult);
+			const subsession = subsessionToolMeta(
+				sessionId,
+				event.toolName,
+				event.args,
+				event.partialResult,
+				options.agentDir,
+			);
 			return [toSessionNotification(sessionId, subsession ? withSubsessionMeta(update, subsession) : update)];
 		}
 		case "tool_execution_end": {
@@ -238,7 +247,7 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 			if (locations.length > 0) {
 				update.locations = locations;
 			}
-			const subsession = subsessionToolMeta(sessionId, event.toolName, args, event.result);
+			const subsession = subsessionToolMeta(sessionId, event.toolName, args, event.result, options.agentDir);
 			const notifications = [
 				toSessionNotification(sessionId, subsession ? withSubsessionMeta(update, subsession) : update),
 			];
@@ -441,7 +450,7 @@ function safeSubsessionString(value: unknown, limit = 256): string | undefined {
 	return sanitized.length > limit ? sanitized.slice(0, limit) : sanitized;
 }
 
-function subsessionTargetRecord(record: Record<string, unknown>): Record<string, unknown> {
+function subsessionTargetRecord(record: Record<string, unknown>, agentDir?: string): Record<string, unknown> {
 	const childSessionId = safeSubsessionString(record.sessionId);
 	const handle = safeSubsessionString(record.handle);
 	const label = safeSubsessionString(record.label);
@@ -449,7 +458,9 @@ function subsessionTargetRecord(record: Record<string, unknown>): Record<string,
 	return {
 		...(handle ? { handle } : {}),
 		...(childSessionId ? { childSessionId } : {}),
-		...(childSessionId && hostState === "open" ? { attachCommand: `gjc attach ${childSessionId}` } : {}),
+		...(childSessionId && hostState === "open" && agentDir
+			? { attachCommand: formatAttachCommand(childSessionId, agentDir) }
+			: {}),
 		...(label ? { label } : {}),
 		...(hostState ? { hostState } : {}),
 	};
@@ -460,6 +471,7 @@ function subsessionToolMeta(
 	toolName: string,
 	args: unknown,
 	result: unknown,
+	agentDir?: string,
 ): Record<string, unknown> | undefined {
 	if (toolName !== "subsession") return undefined;
 	const input = asPlainRecord(args);
@@ -468,7 +480,7 @@ function subsessionToolMeta(
 	const action = safeSubsessionString(output?.action, 32) ?? safeSubsessionString(input?.action, 32);
 	const meta: Record<string, unknown> = { parentSessionId };
 	if (action) meta.action = action;
-	const target = output ? subsessionTargetRecord(output) : {};
+	const target = output ? subsessionTargetRecord(output, agentDir) : {};
 	Object.assign(meta, target);
 	if (!meta.handle) {
 		const handle = safeSubsessionString(input?.handle) ?? safeSubsessionString(output?.handle);
@@ -480,7 +492,7 @@ function subsessionToolMeta(
 			.slice(0, 100)
 			.map(asPlainRecord)
 			.filter((child): child is Record<string, unknown> => child !== undefined)
-			.map(subsessionTargetRecord)
+			.map(child => subsessionTargetRecord(child, agentDir))
 			.filter(child => Object.keys(child).length > 0);
 		if (boundedChildren.length > 0) meta.children = boundedChildren;
 	}

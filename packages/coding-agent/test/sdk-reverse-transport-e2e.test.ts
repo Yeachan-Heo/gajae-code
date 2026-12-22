@@ -30,8 +30,12 @@ test("reverse transport keeps typed lease frames isolated across reconnect and h
 				onFrame = undefined;
 			};
 		},
-		installProviderDefinitions: (capability, definitions) => installedDefinitions.set(capability, definitions),
-		onProviderDefinitionsRemoved: capability => installedDefinitions.delete(capability),
+		installProviderDefinitions: (capability, definitions) => {
+			installedDefinitions.set(capability, definitions);
+		},
+		onProviderDefinitionsRemoved: capability => {
+			installedDefinitions.delete(capability);
+		},
 	});
 	server.onSdkFrame((_error, event) => {
 		if (!event) return;
@@ -63,7 +67,7 @@ test("reverse transport keeps typed lease frames isolated across reconnect and h
 		const expectRoutingCapabilities = (hello: Record<string, unknown>) => {
 			expect(hello.capabilities).toBeArray();
 			expect(hello.capabilities).toContain("parent_capability_verify_v1");
-			expect(hello.capabilities).toContain("inherited_context_install_v1");
+			expect(hello.capabilities).not.toContain("inherited_context_install_v1");
 			expect(hello.capabilities).toContain("inherited_context_install_v2");
 			expect(hello.capabilities).not.toContain("session.release_idle.v1");
 		};

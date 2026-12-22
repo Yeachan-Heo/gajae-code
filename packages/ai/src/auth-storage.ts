@@ -322,6 +322,15 @@ export interface CredentialInventoryRecord {
 	organizationName?: string;
 	disabled: boolean;
 	disabledCause: string | null;
+	/** The current OAuth token needs refresh, but replaying it is unsafe. */
+	requiresReauth?: boolean;
+	/** Revision-bound cleanup target for a disabled row after successful login. */
+	disabledTarget?: CredentialRemovalTarget;
+}
+
+export interface CredentialInventoryOptions {
+	/** Include local refresh and replacement state for the interactive login selector. */
+	includeLoginState?: boolean;
 }
 
 /** Safe usage observation supplied by a remote store's presentation cache. */
@@ -594,7 +603,7 @@ export interface AuthCredentialStore {
 	acquireCredentialDispatchTicket?(provider: Provider, signal?: AbortSignal): Promise<CredentialDispatchTicket>;
 	listAuthCredentials(provider?: string): StoredAuthCredential[];
 	/** Payload-free account inventory; active and soft-disabled rows are included. */
-	listCredentialInventory?(provider?: string): CredentialInventoryRecord[];
+	listCredentialInventory?(provider?: string, options?: CredentialInventoryOptions): CredentialInventoryRecord[];
 	/** Local opaque removal targets; remote stores may omit this capability. */
 	listCredentialRemovalTargets?(provider?: string): CredentialRemovalTarget[];
 	/** Transactional local hard removal; remote stores must reject this capability. */
@@ -2578,8 +2587,8 @@ export class AuthStorage {
 	}
 
 	/** Return all local inventory rows, including soft-disabled metadata, without payloads. */
-	listCredentialInventory(provider?: string): CredentialInventoryRecord[] {
-		return this.#store.listCredentialInventory?.(provider) ?? [];
+	listCredentialInventory(provider?: string, options?: CredentialInventoryOptions): CredentialInventoryRecord[] {
+		return this.#store.listCredentialInventory?.(provider, options) ?? [];
 	}
 
 	/**
@@ -2725,6 +2734,22 @@ export class AuthStorage {
 			return { kind: "preferred_credential_selector", provider: storageProvider, selector: { ...preferred } };
 		}
 		return undefined;
+	}
+
+	/** Validate a runtime credential selector before sealing it into a hosted child handoff. */
+	assertTransferableRuntimeCredentialSelector(
+		provider: string,
+		selector: AuthCredentialSelector,
+		owner?: object,
+	): void {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		this.#assertCredentialSelectorUsable(storageProvider, selector, owner);
+		const selected = this.#findCredentialBySelector(storageProvider, selector);
+		if (selected?.credential.type === "api_key" && isStoredApiKeyReference(selected.credential.key)) {
+			throw new Error(
+				"Hosted children require persisted auth login or sealed inherited runtime credentials without command-backed credentials.",
+			);
+		}
 	}
 
 	/** Whether this storage only permits persisted credentials for its bound provider. */
@@ -9746,21 +9771,48 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		return results;
 	}
 
-	listCredentialInventory(provider?: string): CredentialInventoryRecord[] {
+	listCredentialInventory(provider?: string, options?: CredentialInventoryOptions): CredentialInventoryRecord[] {
+		// Keep credentials, leases and rejection markers on one SQLite snapshot.
+		if (options?.includeLoginState) {
+			return this.#db.transaction(() => this.#readInventory(provider, true)).deferred();
+		}
+		return this.#readInventory(provider, false);
+	}
+
+	#readInventory(provider: string | undefined, includeLoginState: boolean): CredentialInventoryRecord[] {
 		const rows =
 			provider === undefined
 				? (this.#listAllStmt.all() as AuthRow[])
 				: (this.#listAllByProviderStmt.all(provider) as AuthRow[]);
 		const results: CredentialInventoryRecord[] = [];
+		const now = Date.now();
 		for (const row of rows) {
 			const credential = deserializeCredential(row);
 			if (!credential) continue;
 			const identityLabel = credential.type === "oauth" ? formatOAuthIdentityLabel(credential) : null;
+			let requiresReauth = false;
+			if (
+				includeLoginState &&
+				row.disabled_cause === null &&
+				credential.type === "oauth" &&
+				typeof credential.refresh === "string"
+			) {
+				const fingerprint = crypto.createHash("sha256").update(credential.refresh).digest("hex");
+				const { blocked, hasMarker } = this.#readOAuthRefreshState(row.id, fingerprint, now);
+				// A 401 can precede expiry. A stale lease alone does not invalidate a fresh access token.
+				requiresReauth = blocked && (hasMarker || credential.expires <= now + OAUTH_REFRESH_SKEW_MS);
+			}
 			results.push({
 				id: row.id,
 				provider: row.provider,
 				credentialKind: credential.type,
 				identityLabel,
+				...(requiresReauth && { requiresReauth }),
+				...(includeLoginState &&
+					row.disabled_cause !== null &&
+					credential.type === "oauth" && {
+						disabledTarget: { id: row.id, provider: row.provider, expectedRevision: row.revision },
+					}),
 				...(credential.type === "oauth" && credential.accountId ? { accountId: credential.accountId } : {}),
 				...(credential.type === "oauth" && credential.email ? { email: credential.email } : {}),
 				...(credential.type === "oauth" && credential.projectId ? { projectId: credential.projectId } : {}),
@@ -9823,6 +9875,26 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		});
 		return remove.immediate();
 	}
+
+	#readOAuthRefreshState(credentialId: number, tokenFingerprint: string, now: number, owner?: string) {
+		const active = this.#withStatement(
+			"SELECT owner, expires_at, token_fingerprint FROM oauth_refresh_leases WHERE credential_id = ?",
+			statement =>
+				statement.get(credentialId) as { owner: string; expires_at: number; token_fingerprint: string } | undefined,
+		);
+		const indeterminate = this.#withStatement(
+			"SELECT token_fingerprint FROM oauth_rejected_refresh_attempts WHERE credential_id = ?",
+			statement => statement.get(credentialId) as { token_fingerprint: string } | undefined,
+		);
+		// A live peer can still commit a known outcome. Legacy owners left only
+		// the lease after interruption; expiry does not make replay safe.
+		const livePeer = active && active.owner !== owner && active.expires_at > now;
+		const hasMarker = indeterminate?.token_fingerprint === tokenFingerprint;
+		const blocked =
+			(active?.token_fingerprint === tokenFingerprint && active.expires_at <= now) || (hasMarker && !livePeer);
+		return { active, blocked, hasMarker };
+	}
+
 	claimOAuthRefreshLease(
 		credentialId: number,
 		expectedRefresh: string,
@@ -9859,30 +9931,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			if (fresh && !force && credential.refresh !== expectedRefresh && canAdoptRejected) {
 				return { kind: "adopted", credential };
 			}
-			const active = this.#withStatement(
-				"SELECT owner, expires_at, token_fingerprint FROM oauth_refresh_leases WHERE credential_id = ?",
-				statement =>
-					statement.get(credentialId) as
-						| { owner: string; expires_at: number; token_fingerprint: string }
-						| undefined,
-			);
-			const indeterminate = this.#withStatement(
-				"SELECT token_fingerprint FROM oauth_rejected_refresh_attempts WHERE credential_id = ?",
-				statement => statement.get(credentialId) as { token_fingerprint: string } | undefined,
-			);
-			// A live peer can still commit a known outcome. Once its lease expires,
-			// neither restart nor force may replay a token whose outcome is unknown.
-			if (
-				// Legacy owners left only the lease after interruption. Expiry
-				// does not prove that the provider never consumed this token.
-				(active?.token_fingerprint === tokenFingerprint && active.expires_at <= effectiveNowMs) ||
-				(indeterminate?.token_fingerprint === tokenFingerprint &&
-					!(
-						active?.owner !== owner &&
-						typeof active?.expires_at === "number" &&
-						active.expires_at > effectiveNowMs
-					))
-			) {
+			const { active, blocked } = this.#readOAuthRefreshState(credentialId, tokenFingerprint, effectiveNowMs, owner);
+			if (blocked) {
 				// Commit the marker before surfacing the rejection so a base-version
 				// claimer cannot delete this lease and replay the token by inserting a
 				// new one without a matching marker.

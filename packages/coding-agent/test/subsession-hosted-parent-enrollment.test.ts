@@ -119,6 +119,54 @@ test("a runtime-auth-only hosted child keeps descendant enrollment until authent
 	}
 });
 
+test("refuses a command-backed selected credential row before exposing subsession", async () => {
+	using temp = TempDir.createSync("@gjc-command-backed-parent-");
+	const cwd = temp.path();
+	const agentDir = path.join(cwd, "agent");
+	await fs.mkdir(agentDir, { recursive: true });
+	const auth = await AuthStorage.create(getAgentDbPath(agentDir));
+	let rowId: number;
+	try {
+		await auth.set("anthropic", { type: "api_key", key: "!printf command-backed-secret" });
+		const row = auth.listCredentialInventory("anthropic").find(item => item.credentialKind === "api_key");
+		if (!row) throw new Error("Expected stored command-backed API key row");
+		rowId = row.id;
+	} finally {
+		auth.close();
+	}
+	const settings = Settings.isolated({ "compaction.enabled": false, "goal.enabled": false });
+	let session: AgentSession | undefined;
+	try {
+		const created = await createLifecycleAgentSession({
+			cwd,
+			agentDir,
+			settings,
+			sessionManager: SessionManager.inMemory(cwd),
+			modelId,
+			model: bundledModel,
+			credentialSelector: {
+				provider: "anthropic",
+				selector: { kind: "id", value: String(rowId) },
+				raw: `id:${rowId}`,
+			},
+			toolNames: ["read", "write", "bash", "subsession"],
+			allowPersistedChildren: true,
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableLsp: false,
+		});
+		if ("failure" in created) throw new Error(`Lifecycle construction failed: ${created.failure.message}`);
+		session = created.session;
+		expect(session.getActiveToolNames()).not.toContain("subsession");
+	} finally {
+		await session?.dispose();
+		await settings.close();
+	}
+});
+
 test("a hosted child's descendant grant stays within its installed inherited tool allowlist", async () => {
 	using temp = TempDir.createSync("@gjc-hosted-parent-allowlist-");
 	const cwd = temp.path();

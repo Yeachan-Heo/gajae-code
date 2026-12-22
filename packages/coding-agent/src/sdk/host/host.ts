@@ -17,7 +17,12 @@ import { clearSessionOutboundRedact, type EventFrame, type EventReplayGap, Sessi
 import { isAutoroutingInactive } from "./internal-autorouting-state";
 import { RESPONSE_CEILING_BYTES } from "./query/handlers";
 import { awaitHostRegistrationTestHold } from "./registration-test-hold";
-import { type ProviderLease, ReverseLeaseError, ReverseLeaseRuntime } from "./reverse-leases";
+import {
+	type ProviderDefinitionRegistration,
+	type ProviderLease,
+	ReverseLeaseError,
+	ReverseLeaseRuntime,
+} from "./reverse-leases";
 import type { BrokerIndexWriter, HostEndpointAdapters, SdkFrame } from "./types";
 
 export type SdkRequestObserver = (kind: "control" | "query", connectionId: string, frame: SdkFrame) => void;
@@ -94,8 +99,12 @@ export interface SessionSdkHostOptions extends HostEndpointAdapters {
 		response: SdkFrame,
 		outcome: "written" | "rejected" | "dropped",
 	) => void | Promise<void>;
-	installProviderDefinitions?: (capability: string, definitions: unknown) => void;
-	onProviderDefinitionsRemoved?: (capability: string) => void;
+	installProviderDefinitions?: (
+		capability: string,
+		definitions: unknown,
+		registration: ProviderDefinitionRegistration,
+	) => void | Promise<void>;
+	onProviderDefinitionsRemoved?: (capability: string) => void | Promise<void>;
 	onReverseCancel?: (requestId: string, reason: "provider_disconnected" | "lease_released") => void;
 	/** Best-effort capabilities mirrored from the native transport for out-of-band consumers. */
 	connectionCapabilities?: (connectionId: string) => ReadonlySet<string> | undefined;
@@ -406,8 +415,8 @@ export class SessionSdkHost {
 		return this.reverse.getInstalledDefinitions(capability);
 	}
 	/** Release reverse leases after the transport reports a WebSocket disconnect. */
-	handleDisconnect(connectionId: string): void {
-		this.reverse.disconnect(connectionId);
+	handleDisconnect(connectionId: string): void | Promise<void> {
+		return this.reverse.disconnect(connectionId);
 	}
 	/** Route malformed transport bytes through the host's structured protocol-error seam. */
 	handleMalformedFrame(connectionId: string, message: string): void {
@@ -1078,7 +1087,7 @@ export class SessionSdkHost {
 					requireConnection(connectionId, frame);
 					const capability = requiredString(frame, "capability");
 					if (!has(frame, "definitions")) throw invalidFrame("definitions is required.");
-					const lease = this.reverse.registerProvider(
+					const lease = await this.reverse.registerProvider(
 						connectionId,
 						capability,
 						frame.definitions,
@@ -1103,8 +1112,16 @@ export class SessionSdkHost {
 				case "lease_release": {
 					requireConnection(connectionId, frame);
 					const handoffTo = optionalString(frame, "handoffTo");
-					const lease = this.reverse.release(connectionId, requiredString(frame, "leaseId"), handoffTo);
+					const lease = await this.reverse.release(connectionId, requiredString(frame, "leaseId"), handoffTo);
 					await this.#send(connectionId, leaseState(undefined, lease));
+					break;
+				}
+				case "reverse_update": {
+					const id = requiredString(frame, "id");
+					requireConnection(connectionId, frame);
+					const leaseId = requiredString(frame, "leaseId");
+					if (!has(frame, "update")) throw invalidFrame("update is required.");
+					this.reverse.update(connectionId, id, leaseId, frame.update);
 					break;
 				}
 				case "reverse_response": {

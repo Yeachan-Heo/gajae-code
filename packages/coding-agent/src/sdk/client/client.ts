@@ -1,5 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { SECURE_LOCAL_PROOF_FIELD, secureLocalFrameOperation } from "../secure-local-controls";
+import {
+	EXECUTION_APPROVAL_PROOF_FIELD,
+	SECURE_LOCAL_PROOF_FIELD,
+	secureLocalFrameOperation,
+} from "../secure-local-controls";
 import { lifecycleFingerprint } from "./lifecycle-fingerprint";
 
 export type SdkErrorCode =
@@ -608,13 +612,18 @@ export class SdkClient {
 		frame = snapshot as Frame;
 		if (frame.type === "query_request" && Object.hasOwn(frame, "operation"))
 			throw new SdkClientError("invalid_input", "Query requests cannot shadow their query with an operation.");
-		// Only secure-local frames preserve the exact correlation identity covered
-		// by their proof. A proof field on an ordinary request grants no identity.
-		const signed = secureLocalFrameOperation(frame) !== undefined && Object.hasOwn(frame, SECURE_LOCAL_PROOF_FIELD);
-		if (
-			signed &&
-			(typeof frame[SECURE_LOCAL_PROOF_FIELD] !== "string" || typeof frame.id !== "string" || frame.id.length === 0)
-		)
+		// Only frames carrying a supported SDK proof preserve the exact correlation
+		// identity covered by that proof. A proof field on an ordinary request
+		// grants no identity.
+		const secureLocalSigned =
+			secureLocalFrameOperation(frame) !== undefined && Object.hasOwn(frame, SECURE_LOCAL_PROOF_FIELD);
+		const executionApprovalSigned =
+			frame.type === "control_request" &&
+			frame.operation === "workflow.gate_answer" &&
+			Object.hasOwn(frame, EXECUTION_APPROVAL_PROOF_FIELD);
+		const signed = secureLocalSigned || executionApprovalSigned;
+		const proofField = secureLocalSigned ? SECURE_LOCAL_PROOF_FIELD : EXECUTION_APPROVAL_PROOF_FIELD;
+		if (signed && (typeof frame[proofField] !== "string" || typeof frame.id !== "string" || frame.id.length === 0))
 			throw new SdkClientError(
 				"invalid_input",
 				"Signed SDK requests require an exact nonempty correlation identity.",

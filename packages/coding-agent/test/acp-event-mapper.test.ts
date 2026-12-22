@@ -1705,6 +1705,11 @@ describe("ACP event mapper", () => {
 		expect((start[0]!.update as { _meta?: unknown })._meta).toEqual({
 			gjcSubsession: { parentSessionId: "session-1", action: "spawn" },
 		});
+		const acpAgentDir = "/tmp/acp agent/it's";
+		const expectedAttach = (sessionId: string) =>
+			process.platform === "win32"
+				? `gjc attach '${sessionId}' --agent-dir '/tmp/acp agent/it''s'`
+				: `gjc attach ${sessionId} --agent-dir '/tmp/acp agent/it'\\''s'`;
 		const end = mapAgentSessionEventToAcpSessionUpdates(
 			{
 				type: "tool_execution_end",
@@ -1723,6 +1728,7 @@ describe("ACP event mapper", () => {
 				},
 			} as AgentSessionEvent,
 			"session-1",
+			{ agentDir: acpAgentDir },
 		);
 		expectAcpNotifications(end);
 		expect((end[0]!.update as { _meta?: unknown })._meta).toEqual({
@@ -1731,7 +1737,7 @@ describe("ACP event mapper", () => {
 				action: "spawn",
 				handle: "handle-1",
 				childSessionId: "child-session-123",
-				attachCommand: "gjc attach child-session-123",
+				attachCommand: expectedAttach("child-session-123"),
 				label: "review",
 				hostState: "open",
 			},
@@ -1753,6 +1759,7 @@ describe("ACP event mapper", () => {
 				},
 			} as AgentSessionEvent,
 			"session-1",
+			{ agentDir: acpAgentDir },
 		);
 		expect((list[0]!.update as { _meta?: unknown })._meta).toEqual({
 			gjcSubsession: {
@@ -1768,7 +1775,7 @@ describe("ACP event mapper", () => {
 					{
 						handle: "handle-2",
 						childSessionId: "child-session-456",
-						attachCommand: "gjc attach child-session-456",
+						attachCommand: expectedAttach("child-session-456"),
 						label: "work",
 						hostState: "open",
 					},

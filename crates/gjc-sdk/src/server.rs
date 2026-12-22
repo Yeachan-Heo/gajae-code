@@ -2304,7 +2304,6 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 		}
 		hello.capabilities.extend([
 			capabilities::PARENT_CAPABILITY_VERIFY_V1.to_owned(),
-			capabilities::INHERITED_CONTEXT_INSTALL_V1.to_owned(),
 			capabilities::INHERITED_CONTEXT_INSTALL_V2.to_owned(),
 		]);
 	}
@@ -3114,6 +3113,7 @@ fn is_v3_frame(text: &str) -> bool {
 				| "provider_heartbeat"
 				| "lease_release"
 				| "reverse_response"
+				| "reverse_update"
 				| "session_activate"
 				| "master_capability_verify"
 		)
@@ -4089,6 +4089,7 @@ mod tests {
 		// Prepared-session activation is a v3 session frame: the transport must
 		// forward it to the host instead of dropping it as an unknown message.
 		assert!(is_v3_frame(r#"{"type":"session_activate","id":"activate-1"}"#));
+		assert!(is_v3_frame(r#"{"type":"reverse_update","id":"r1"}"#));
 		assert!(!is_v3_frame(r#"{"type":"user_message","id":"inbound-1"}"#));
 	}
 
@@ -4425,7 +4426,7 @@ mod tests {
 				.any(|cap| cap == capabilities::PARENT_CAPABILITY_VERIFY_V1)
 		);
 		assert!(
-			hello
+			!hello
 				.capabilities
 				.contains(&capabilities::INHERITED_CONTEXT_INSTALL_V1.into())
 		);
