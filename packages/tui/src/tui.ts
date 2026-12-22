@@ -1290,6 +1290,7 @@ export class TUI extends Container {
 	#transcriptIdentityResetPending = false;
 	#liveTailActive = false;
 	#liveTailBaselineViewportTop = 0;
+	#livePreviewStart: number | undefined;
 	#manualViewportTop: number | undefined;
 	#manualResumeViewportTop: number | undefined; // Preserved through temporary stop/start while manual history is active.
 	#viewportAnchorComponent: Component | null = null;
@@ -1813,6 +1814,7 @@ export class TUI extends Container {
 		this.#nativeScrollbackAdmissionPending = false;
 		this.#liveTailActive = false;
 		this.#liveTailBaselineViewportTop = 0;
+		this.#livePreviewStart = undefined;
 		this.#manualResumeViewportTop = undefined;
 		this.#transcriptIdentityResetPending = true;
 		this.#manualOutputNotice = false;
@@ -5687,6 +5689,24 @@ export class TUI extends Container {
 				renderedLines = merged;
 			}
 			newLines = this.#constrainPinnedSuffix(renderedLines, height, renderedChildren);
+			// Folding a completed card above a running tool changes the logical
+			// coordinates of the frontier, not the terminal's existing history.
+			// Do not count changes to the preview itself (or a resize) as a fold.
+			if (
+				wasLiveTailActive &&
+				this.#livePreviewStart !== undefined &&
+				!widthChanged &&
+				!heightChanged &&
+				this.#manualViewportTop === undefined &&
+				!this.overlayStack.length
+			) {
+				const removed = this.#livePreviewStart - (preview?.start ?? sourceTranscriptLineCount);
+				if (removed > 0) {
+					this.#liveTailBaselineViewportTop = Math.max(0, this.#liveTailBaselineViewportTop - removed);
+					this.#nativeScrollbackViewportTop = this.#liveTailBaselineViewportTop;
+				}
+			}
+			this.#livePreviewStart = preview?.start;
 			// A growing preview must not cover rows that are not yet in terminal
 			// history. Reserve one status row under pressure, never a screenful
 			// of temporary output that would strand spacers on contraction.

@@ -352,6 +352,72 @@ describe("tool completion compacts the pinned TUI", () => {
 		});
 	}
 
+	it("keeps a completed expanded and collapsed bash result, a following tool result, and a long reply in order without gaps (process terminal)", async () => {
+		const terminal = new VirtualTerminal(80, 24, { isProcessTerminal: true });
+		const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+		const footer = fixed(["editor", "footer"]);
+		const chat = new Container();
+		const transcript = new Container();
+		chat.addChild(transcript);
+		const toolA = new ToolExecutionComponent("bash", { command: "seq 1 100" }, {}, undefined, tui);
+		const toolB = new ToolExecutionComponent("bash", { command: "printf b" }, {}, undefined, tui);
+		transcript.addChild(toolA);
+		transcript.addChild(toolB);
+		tui.addChild(chat);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		const render = async () => {
+			tui.requestRender();
+			await terminal.waitForRender();
+			await terminal.waitForRender();
+		};
+		const combined = (): string[] => [
+			...plain(terminal.getScrollBuffer()).slice(0, -terminal.rows),
+			...plain(terminal.getViewport()),
+		];
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			toolA.updateResult(
+				{
+					content: [{ type: "text", text: Array.from({ length: 100 }, (_, i) => `${i + 1}`).join("\n") }],
+				},
+				false,
+			);
+			await render();
+
+			toolA.setExpanded(true);
+			await render();
+			const expandedHeight = toolA.render(80).length;
+			expect(expandedHeight).toBeGreaterThan(100);
+
+			toolA.setExpanded(false);
+			await render();
+			expect(toolA.render(80).length).toBeLessThan(expandedHeight);
+
+			toolB.updateResult({ content: [{ type: "text", text: "result-b" }] }, false);
+			await render();
+			const beforeReply = combined();
+			const beforeReplyViewport = plain(terminal.getViewport());
+			expect(beforeReplyViewport.join("\n")).toContain("result-b");
+			expect(beforeReply.filter(line => line.includes("result-b"))).toHaveLength(1);
+			expect(beforeReplyViewport.slice(-2)).toEqual(["editor", "footer"]);
+			expect(beforeReplyViewport.at(-3)).not.toBe("");
+
+			const reply = Array.from({ length: 60 }, (_, i) => `reply-${i}`);
+			transcript.addChild(fixed(reply));
+			await render();
+			const final = combined();
+			expect(final.filter(line => line.includes("result-b"))).toHaveLength(1);
+			expect(final.filter(line => line.startsWith("reply-"))).toEqual(reply);
+			expect(final.slice(-62)).toEqual([...reply, "editor", "footer"]);
+		} finally {
+			toolA.dispose();
+			toolB.dispose();
+			tui.stop();
+		}
+	});
+
 	class FailingScrollTerminal extends VirtualTerminal {
 		scrollWrites = 0;
 		failOnScrollNumber = 0;
