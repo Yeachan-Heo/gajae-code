@@ -28460,16 +28460,23 @@ export class AgentSession {
 	 * stay verbatim for a later credential change. Resolution applies the same
 	 * usage-order preference as role-cycle candidate selection.
 	 */
-	#canonicalizeRuntimeRoleSelectors(role: string, value: ModelSelectorValue): ModelSelectorValue {
+	#canonicalizeRuntimeRoleSelectors(
+		role: string,
+		value: ModelSelectorValue,
+		finalRoles: Readonly<Record<string, ModelSelectorValue>>,
+	): ModelSelectorValue {
 		const durable = this.settings.getGlobal("modelRoles")?.[role];
 		if (durable === undefined) return value;
 		const availableModels = this.#modelRegistry
 			.getAvailable(this.credentialSessionId)
 			.filter(model => !isImageOnlyModel(model));
 		const matchPreferences = { usageOrder: this.settings.getStorage()?.getModelUsageOrder() };
+		const finalRoleSettings = {
+			getModelRole: (target: string) => finalRoles[target],
+		};
 		const resolveMember = (selector: string) =>
 			resolveModelRoleValue(selector, availableModels, {
-				settings: this.settings,
+				settings: finalRoleSettings,
 				matchPreferences,
 				modelRegistry: this.#modelRegistry,
 				sessionId: this.sessionId,
@@ -28517,9 +28524,17 @@ export class AgentSession {
 					role === "default"
 						? (this.settings.getGlobal("modelRoles")?.default ??
 							formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel))
-						: canonicalizeRoleOverrides
-							? this.#canonicalizeRuntimeRoleSelectors(role, value)
-							: value;
+						: value;
+			}
+			if (canonicalizeRoleOverrides) {
+				const finalRoles: Record<string, ModelSelectorValue> = { ...this.settings.getModelRoles() };
+				if (Object.hasOwn(published, "default")) finalRoles.default = published.default!;
+				for (const [role, value] of Object.entries(roleOverrides)) {
+					if (role === "default") continue;
+					const canonical = this.#canonicalizeRuntimeRoleSelectors(role, value, finalRoles);
+					published[role] = canonical;
+					finalRoles[role] = canonical;
+				}
 			}
 			this.settings.override("modelRoles", published);
 		}
