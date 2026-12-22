@@ -21,27 +21,52 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		);
 	});
 
-	it("keeps quoted assignments line-bounded when another colon exists in the log", () => {
-		const input = 'note: keep\npassword="secret\nstack "frame"\nafter=keep';
-		const expected = 'note: keep\npassword="«redacted»\nstack "frame"\nafter=keep';
-		expect(redactCrashSecrets(input)).toBe(expected);
-		expect(redactCrashSecretsPreservingLines(input)).toBe(expected);
-	});
-
-	it("redacts closed multiline quoted credential values without an unrelated colon", () => {
-		const input = 'password="first\nsecond"\nafter=keep';
-		expect(redactCrashSecrets(input)).toBe('password="«redacted»\n«redacted»"\nafter=keep');
-		expect(redactCrashSecretsPreservingLines(input)).toBe('password="«redacted»\n«redacted»"\nafter=keep');
-	});
-
-	it("masks a multiline quoted credential even when its closing quote has an adjacent suffix", () => {
-		const input =
-			'Error: auth failed\npassword="first\ncorrect-horse-battery-staple"suffix\n    at main (app.ts:1:1)';
+	it("redacts multiline quoted credentials with whitespace suffixes", () => {
+		const input = 'Error: auth failed\npassword="first\ncorrect-horse-battery-staple "suffix';
 		const redacted = redactCrashSecrets(input);
 		expect(redacted).not.toContain("correct-horse-battery-staple");
 		expect(redacted).toContain('password="«redacted»\n«redacted»"suffix');
-		expect(redacted).toContain("at main (app.ts:1:1)");
 		expect(redactCrashSecretsPreservingLines(input)).not.toContain("correct-horse-battery-staple");
+	});
+
+	it("redacts unterminated multiline quoted credential values", () => {
+		const input = 'Error: failure\npassword="first-secret\nsecret-continuation\nfinal-secret';
+		expect(redactCrashSecrets(input)).toBe('Error: failure\npassword="«redacted»\n«redacted»\n«redacted»');
+		expect(redactCrashSecrets(input)).not.toContain("secret");
+		const preserving = redactCrashSecretsPreservingLines(input);
+		expect(preserving).not.toContain("secret");
+		expect(preserving.split("\n")).toHaveLength(input.split("\n").length);
+		expect(redactCrashSecretsPreservingLines('password="first-secret\nsecret-continuation')).toBe(
+			'password="«redacted»\n«redacted»',
+		);
+	});
+
+	it("redacts closed multiline quoted credential values followed by expressions", () => {
+		const template = "database: sqlite\npassword=`first-secret\nsecret-continuation` + suffix";
+		expect(redactCrashSecrets(template)).toBe("database: sqlite\npassword=`«redacted»\n«redacted»` + suffix");
+		expect(redactCrashSecrets(template)).not.toContain("secret");
+		expect(redactCrashSecretsPreservingLines(template)).toBe(
+			"database: sqlite\npassword=`«redacted»\n«redacted»` + suffix",
+		);
+		expect(redactCrashSecretsPreservingLines(template)).not.toContain("secret");
+		const quoted = 'database: sqlite\npassword="first-secret\nsecret-continuation" + suffix';
+		expect(redactCrashSecrets(quoted)).toBe('database: sqlite\npassword="«redacted»\n«redacted»" + suffix');
+		expect(redactCrashSecrets(quoted)).not.toContain("secret");
+	});
+
+	it("redacts standalone multiline quoted credentials without a colon", () => {
+		const closed = 'password="first-secret\nsecret-continuation"';
+		expect(redactCrashSecretsPreservingLines(closed)).toBe('password="«redacted»\n«redacted»"');
+		expect(redactCrashSecretsPreservingLines(closed)).not.toContain("secret");
+		expect(redactCrashSecretsPreservingLines(closed).split("\n")).toHaveLength(2);
+	});
+
+	it("masks complete credential containers without preserving a value-bearing first line", () => {
+		const input = 'password={ note: "opaque-value-xyz", nested: {\n  enabled: true\n}}';
+		const redacted = redactCrashSecretsPreservingLines(input);
+		expect(redacted).not.toContain("opaque-value-xyz");
+		expect(redacted).toContain("«redacted»");
+		expect(redacted.split("\n")).toHaveLength(input.split("\n").length);
 	});
 
 	it("preserves exact minimum-length redaction boundaries across all rules", () => {

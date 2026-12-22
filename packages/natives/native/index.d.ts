@@ -232,8 +232,9 @@ export declare class NotificationServer {
   onConnectionClose(callback: (err: null | Error, connectionId: string) => void): void
   /**
    * Configure provider credentials accepted as server-side proof of provider
-   * provenance for human-blocked ask replies. Must be called before
-   * [`Self::start`].
+   * provenance for human-blocked ask replies. May be called before or after
+   * [`Self::start`]; replacing credentials clears provenance on connections
+   * attested with a removed credential.
    */
   configureProviderHumanReplyCredentials(credentials: Array<string>): void
   /**
@@ -797,6 +798,8 @@ export interface AstFindOptions {
   timeoutMs?: number
   /** When true, `path` was already checked and is not trimmed. */
   literalPath?: boolean
+  /** Skip files whose opened inode has more than one hard link. */
+  rejectHardLinks?: boolean
 }
 
 /** Aggregated search statistics and any parse or compile diagnostics. */
@@ -959,6 +962,8 @@ export interface AstReplaceOptions {
   timeoutMs?: number
   /** When true, `path` was already checked and is not trimmed. */
   literalPath?: boolean
+  /** Skip files whose opened inode has more than one hard link. */
+  rejectHardLinks?: boolean
 }
 
 /** Summary of an ast-grep rewrite pass, including whether disk writes occurred. */
@@ -1047,6 +1052,57 @@ export interface ComputerScreenshot {
   /** Process-local opaque capture id. */
   captureId: number
 }
+
+/**
+ * Create `relative` and any missing ancestors beneath `root` without following
+ * a symlink at any component.
+ */
+export declare function confinedMkdirAll(root: string, rootId: string, relative: string): void
+
+/**
+ * Open `relative` beneath `root` for reading and return an owned descriptor.
+ *
+ * `root_id` is the `"<dev>:<ino>"` identity pinned for `root`; every helper
+ * rejects an opened root descriptor whose identity differs.
+ *
+ * `relative` must be a normalized relative path with no `..` component. A
+ * symlink at any component below `root` is rejected, and so is a file with
+ * more than one hard link: another link to the same file may lie outside
+ * `root`. The caller owns the returned descriptor and must close it.
+ */
+export declare function confinedOpenRead(root: string, rootId: string, relative: string): number
+
+/**
+ * Kill every process of the current user that runs under a confined-shell
+ * profile granting `inside` but not `outside`, and return how many were
+ * signalled.
+ *
+ * `inside` is an existing directory only the profile grants (the container's
+ * home) and `outside` an existing directory the profile denies but an
+ * unsandboxed process may read (the directory that holds the container). Both
+ * must be canonical. A process is checked again immediately before its
+ * `SIGKILL`, and the scan repeats until a pass finds none, so children forked
+ * during the sweep are caught too. Other platforms have no confined shell and
+ * return zero.
+ */
+export declare function confinedSandboxKill(inside: string, outside: string): number
+
+/**
+ * Remove the file `relative` beneath `root` through the pinned parent
+ * descriptor.
+ */
+export declare function confinedUnlink(root: string, rootId: string, relative: string): void
+
+/**
+ * Atomically replace or create `relative` beneath `root` with `data`.
+ *
+ * The bytes are staged in an exclusively created sibling temp file opened
+ * through the pinned parent descriptor, synced, and published with
+ * `renameat` against that same descriptor. An existing target keeps its
+ * mode. A symlinked, hard-linked, or non-regular target is rejected. Missing
+ * parent directories are created only when `create_parents` is set.
+ */
+export declare function confinedWriteFileAtomic(root: string, rootId: string, relative: string, data: Buffer, createParents: boolean): void
 
 /** A context line (before or after a match). */
 export interface ContextLine {
@@ -1668,6 +1724,8 @@ export interface GlobOptions {
   maxResults?: number
   /** Respect .gitignore files (default: true). */
   gitignore?: boolean
+  /** Skip multiply-linked files and ignore sources, for confined walks. */
+  rejectHardLinks?: boolean
   /** Enable walker scan caching (default: false). */
   cache?: boolean
   /** Sort results by mtime (most recent first) before applying limit. */
@@ -1765,6 +1823,8 @@ export interface GrepOptions {
   signal?: unknown
   /** Timeout in milliseconds for the operation. */
   timeoutMs?: number
+  /** Skip files whose opened inode has more than one hard link. */
+  rejectHardLinks?: boolean
 }
 
 /** Output mode for [`search`] and [`grep`] (string values match JS callers). */

@@ -304,13 +304,18 @@ impl NotificationServer {
 	}
 
 	/// Configure provider credentials accepted as server-side proof of provider
-	/// provenance for human-blocked ask replies. Must be called before
-	/// [`Self::start`].
+	/// provenance for human-blocked ask replies. May be called before or after
+	/// [`Self::start`]; replacing credentials clears provenance on connections
+	/// attested with a removed credential.
 	#[napi]
 	pub fn configure_provider_human_reply_credentials(
 		&self,
 		credentials: Vec<String>,
 	) -> Result<()> {
+		if let Some(handle) = self.handle.lock().clone() {
+			handle.set_provider_human_reply_credentials(credentials);
+			return Ok(());
+		}
 		let mut guard = self.config.lock();
 		let config = guard
 			.as_mut()

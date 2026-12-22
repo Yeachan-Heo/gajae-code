@@ -84,10 +84,10 @@ impl ProviderHumanReplyCredentials {
 		}
 	}
 
-	fn verify(&self, token: &str, connection_id: &str, proof: &str) -> bool {
-		self.credentials.iter().any(|credential| {
+	fn matching_credential(&self, token: &str, connection_id: &str, proof: &str) -> Option<String> {
+		self.credentials.iter().find_map(|credential| {
 			let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(credential.as_bytes()) else {
-				return false;
+				return None;
 			};
 			mac.update(PROVIDER_HUMAN_REPLY_PROOF_DOMAIN.as_bytes());
 			mac.update(b"\0");
@@ -98,8 +98,15 @@ impl ProviderHumanReplyCredentials {
 			for byte in mac.finalize().into_bytes() {
 				let _ = write!(expected, "{byte:02x}");
 			}
-			tokens_match(&expected, proof)
+			tokens_match(&expected, proof).then(|| credential.clone())
 		})
+	}
+
+	fn contains(&self, credential: &str) -> bool {
+		self
+			.credentials
+			.iter()
+			.any(|candidate| candidate == credential)
 	}
 }
 
@@ -682,6 +689,7 @@ struct Connection {
 	negotiation:            Negotiation,
 	delivered:              Option<Delivered>,
 	provider_human_reply:   bool,
+	provider_credential:    Option<String>,
 	queued_directed_frames: Arc<AtomicUsize>,
 	tx:                     mpsc::UnboundedSender<DirectCommand>,
 }
@@ -952,7 +960,7 @@ struct ServerState {
 	/// Connection lifecycle notifications for provider lease cleanup.
 	close_tx:             mpsc::UnboundedSender<String>,
 	connections:          Mutex<HashMap<String, Connection>>,
-	provider_credentials: ProviderHumanReplyCredentials,
+	provider_credentials: Mutex<ProviderHumanReplyCredentials>,
 	acks:                 Mutex<AckRegistry>,
 	closing:              AtomicBool,
 	/// Buffered last readiness frame, replayed to late-connecting clients so a
@@ -1044,6 +1052,28 @@ impl ServerHandle {
 	#[must_use]
 	pub fn url(&self) -> String {
 		format!("ws://{}", self.addr)
+	}
+
+	/// Replace provider credentials accepted for human-blocked ask replies while
+	/// the server is running. Connections attested with a removed credential
+	/// lose provider provenance and must re-attest against the current
+	/// credential set.
+	pub fn set_provider_human_reply_credentials(&self, credentials: Vec<String>) {
+		let next = ProviderHumanReplyCredentials::new(credentials);
+		let mut provider_credentials = self.state.provider_credentials.lock();
+		let mut connections = self.state.connections.lock();
+		for connection in connections.values_mut() {
+			if connection.provider_human_reply
+				&& connection
+					.provider_credential
+					.as_deref()
+					.map_or(true, |credential| !next.contains(credential))
+			{
+				connection.provider_human_reply = false;
+				connection.provider_credential = None;
+			}
+		}
+		*provider_credentials = next;
 	}
 
 	/// Register an `ask` action and queue a connection-local reevaluation for
@@ -2176,7 +2206,7 @@ pub async fn start(config: ServerConfig) -> std::io::Result<ServerHandle> {
 		cap_tx,
 		close_tx,
 		connections: Mutex::new(HashMap::new()),
-		provider_credentials: config.provider_credentials,
+		provider_credentials: Mutex::new(config.provider_credentials),
 		acks: Mutex::new(AckRegistry::default()),
 		closing: AtomicBool::new(false),
 		session_ready: Mutex::new(None),
@@ -2431,6 +2461,7 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 			negotiation:            Negotiation::AwaitingHello,
 			delivered:              None,
 			provider_human_reply:   false,
+			provider_credential:    None,
 			queued_directed_frames: Arc::clone(&queued_directed_frames),
 			tx:                     direct_tx.clone(),
 		});
@@ -2755,14 +2786,22 @@ where
 				.get("connectionId")
 				.and_then(serde_json::Value::as_str);
 			let proof = frame.get("proof").and_then(serde_json::Value::as_str);
-			if claimed_connection == Some(connection_id)
-				&& proof.is_some_and(|proof| {
-					state
-						.provider_credentials
-						.verify(&state.token, connection_id, proof)
-				}) && let Some(connection) = state.connections.lock().get_mut(connection_id)
+			let matched_credential = if claimed_connection == Some(connection_id) {
+				proof.and_then(|proof| {
+					state.provider_credentials.lock().matching_credential(
+						&state.token,
+						connection_id,
+						proof,
+					)
+				})
+			} else {
+				None
+			};
+			if let Some(credential) = matched_credential
+				&& let Some(connection) = state.connections.lock().get_mut(connection_id)
 			{
 				connection.provider_human_reply = true;
+				connection.provider_credential = Some(credential);
 			}
 			return true;
 		}
@@ -3173,6 +3212,7 @@ fn is_v3_frame(text: &str) -> bool {
 				| "provider_heartbeat"
 				| "lease_release"
 				| "reverse_response"
+				| "reverse_update"
 				| "session_activate"
 				| "master_capability_verify"
 		)
@@ -3220,6 +3260,42 @@ mod tests {
 	static PAUSED_TIME_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 	#[tokio::test]
+	async fn replacing_provider_credentials_clears_removed_attestations() {
+		let mut config = ServerConfig::new("s", "secret");
+		config.set_provider_human_reply_credentials(vec!["removed".into(), "shared".into()]);
+		let handle = start(config).await.unwrap();
+		let mut channels = ["removed", "shared"].map(|id| {
+			let (tx, rx) = mpsc::unbounded_channel();
+			handle
+				.state
+				.connections
+				.lock()
+				.insert(id.into(), Connection {
+					generation: id.into(),
+					capabilities: Vec::new(),
+					negotiation: Negotiation::Negotiated,
+					delivered: None,
+					provider_human_reply: true,
+					provider_credential: Some(id.into()),
+					queued_directed_frames: Arc::new(AtomicUsize::new(0)),
+					tx,
+				});
+			rx
+		});
+		handle.set_provider_human_reply_credentials(vec!["shared".into()]);
+		let connections = handle.state.connections.lock();
+		let removed = connections.get("removed").unwrap();
+		assert!(!removed.provider_human_reply);
+		assert_eq!(removed.provider_credential, None);
+		let shared = connections.get("shared").unwrap();
+		assert!(shared.provider_human_reply);
+		assert_eq!(shared.provider_credential.as_deref(), Some("shared"));
+		drop(connections);
+		channels.iter_mut().for_each(|rx| rx.close());
+		handle.stop_and_wait().await;
+	}
+
+	#[tokio::test]
 	async fn broadcast_shares_large_message_across_subscribers() {
 		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
 		let mut a = handle.state.tx.subscribe();
@@ -3249,6 +3325,7 @@ mod tests {
 					negotiation: Negotiation::Negotiated,
 					delivered: None,
 					provider_human_reply: false,
+					provider_credential: None,
 					queued_directed_frames: Arc::new(AtomicUsize::new(0)),
 					tx,
 				});
@@ -3461,6 +3538,7 @@ mod tests {
 				negotiation: Negotiation::Negotiated,
 				delivered: None,
 				provider_human_reply: false,
+				provider_credential: None,
 				queued_directed_frames: Arc::clone(&queued),
 				tx,
 			});
@@ -3563,6 +3641,7 @@ mod tests {
 				negotiation:            Negotiation::Negotiated,
 				delivered:              None,
 				provider_human_reply:   false,
+				provider_credential:    None,
 				queued_directed_frames: Arc::clone(&unauthorized_queue),
 				tx:                     unauthorized_tx,
 			});
@@ -3591,6 +3670,7 @@ mod tests {
 				negotiation:            Negotiation::Negotiated,
 				delivered:              None,
 				provider_human_reply:   false,
+				provider_credential:    None,
 				queued_directed_frames: Arc::clone(&backlog_queue),
 				tx:                     backlog_tx,
 			});
@@ -3808,6 +3888,7 @@ mod tests {
 				negotiation: Negotiation::Negotiated,
 				delivered: None,
 				provider_human_reply: false,
+				provider_credential: None,
 				queued_directed_frames: Arc::clone(&queued),
 				tx,
 			});
@@ -3892,6 +3973,7 @@ mod tests {
 				negotiation: Negotiation::Negotiated,
 				delivered: None,
 				provider_human_reply: false,
+				provider_credential: None,
 				queued_directed_frames: Arc::clone(&queued),
 				tx,
 			});
@@ -4002,6 +4084,7 @@ mod tests {
 				negotiation: Negotiation::Negotiated,
 				delivered: None,
 				provider_human_reply: false,
+				provider_credential: None,
 				queued_directed_frames: Arc::new(AtomicUsize::new(0)),
 				tx,
 			});
@@ -4155,6 +4238,7 @@ mod tests {
 		// Prepared-session activation is a v3 session frame: the transport must
 		// forward it to the host instead of dropping it as an unknown message.
 		assert!(is_v3_frame(r#"{"type":"session_activate","id":"activate-1"}"#));
+		assert!(is_v3_frame(r#"{"type":"reverse_update","id":"r1"}"#));
 		assert!(!is_v3_frame(r#"{"type":"user_message","id":"inbound-1"}"#));
 	}
 
@@ -6374,6 +6458,7 @@ mod tests {
 				negotiation: Negotiation::Negotiated,
 				delivered: None,
 				provider_human_reply: false,
+				provider_credential: None,
 				queued_directed_frames: Arc::new(AtomicUsize::new(0)),
 				tx,
 			});

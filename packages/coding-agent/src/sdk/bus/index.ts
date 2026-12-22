@@ -144,10 +144,12 @@ import {
 	createOperatorTerminalAbortAttribution,
 } from "../host/control/runtime-gate";
 import { ExternalPermissionRuntime } from "../host/external-permissions";
+import { createHostToolAdapters, normalizeHostToolDefinitions } from "../host/host-tools";
 import { isAutoroutingInactive, markAutoroutingInactive } from "../host/internal-autorouting-state";
 import { PromptImageUploadStore, retirePromptImageReservation } from "../host/prompt-image-upload";
 import { CursorRegistry, QueryHandlers, RevisionStore, type SessionSurface } from "../host/query";
 import { RESPONSE_CEILING_BYTES } from "../host/query/handlers";
+import type { ProviderDefinitionRegistration } from "../host/reverse-leases";
 import { createIdleReleaseHandler } from "../host/session-runtime";
 import type { SdkFrame } from "../host/types";
 import {
@@ -2547,7 +2549,11 @@ function safeLifecycleRequestId(value: string | undefined): string | undefined {
 }
 
 function validateProviderDefinitions(capability: string, definitions: unknown): void {
-	if (capability !== "host_tools" && capability !== "host_uri") return;
+	if (capability === "host_tools") {
+		normalizeHostToolDefinitions(definitions);
+		return;
+	}
+	if (capability !== "host_uri") return;
 	const invalid = (message: string): never => {
 		throw Object.assign(new Error(message), { code: "invalid_input" });
 	};
@@ -2556,13 +2562,7 @@ function validateProviderDefinitions(capability: string, definitions: unknown): 
 		if (!definition || typeof definition !== "object" || Array.isArray(definition))
 			invalid(`${capability} definitions must contain objects.`);
 		const entry = definition as Record<string, unknown>;
-		if (capability === "host_tools") {
-			if (typeof entry.name !== "string" || entry.name.trim() === "")
-				invalid("host_tools definitions require a non-empty string name.");
-			if (typeof entry.description !== "string") invalid("host_tools definitions require a string description.");
-			if (!entry.parameters || typeof entry.parameters !== "object" || Array.isArray(entry.parameters))
-				invalid("host_tools definitions require an object parameters.");
-		} else if (
+		if (
 			typeof entry.scheme !== "string" ||
 			!/^[a-z][a-z0-9+.-]*$/.test(entry.scheme) ||
 			["http", "https", "file", "ws", "wss"].includes(entry.scheme)
@@ -4568,7 +4568,8 @@ function sdkInboundFrame(commandJson: string | undefined): Record<string, unknow
 			type === "register_provider" ||
 			type === "provider_heartbeat" ||
 			type === "lease_release" ||
-			type === "reverse_response"
+			type === "reverse_response" ||
+			type === "reverse_update"
 			? (frame as Record<string, unknown>)
 			: undefined;
 	} catch {
@@ -4726,6 +4727,7 @@ export function createNotificationsExtension(
 	// declares itself ineligible, so nothing was ever delivered).
 	const telegramTopicsEnabled = (): boolean => isTelegramSessionEligible(resolveSettings(options.settings).cfg);
 	const runtimes = new Map<string, SessionRuntime>();
+	const sdkRuntimeGenerations = new Map<string, number>();
 	let permissionProviderOwner: symbol | undefined;
 	const controller =
 		options.controller ??
@@ -5119,7 +5121,7 @@ export function createNotificationsExtension(
 				logger.warn(`sdk host: stop failed: ${String(e)}`);
 			}
 		}
-		rt.host.reverse.dispose();
+		await rt.host.reverse.dispose();
 		const pollingEnabled = rt.externalPermissions.enabled;
 		rt.externalPermissions.dispose();
 		if (pollingEnabled) rt.clearPermissionProvider();
@@ -5260,6 +5262,10 @@ export function createNotificationsExtension(
 			}
 			return { status: "already", runtime: existingRuntime };
 		}
+		// Advance the generation only for a genuinely new runtime. Joined startup
+		// callers must not invalidate the owning runtime's provider callbacks.
+		const runtimeGeneration = (sdkRuntimeGenerations.get(id) ?? 0) + 1;
+		sdkRuntimeGenerations.set(id, runtimeGeneration);
 
 		const stateRoot = path.join(ctx.cwd, ".gjc", "state");
 		let isolateChatEndpoint = forceIsolatedChatSessions.delete(id);
@@ -5454,8 +5460,25 @@ export function createNotificationsExtension(
 				"protocol",
 			);
 		};
-		const installProviderDefinitions = (capability: string, definitions: unknown) => {
+		const installProviderDefinitions = (
+			capability: string,
+			definitions: unknown,
+			registration: ProviderDefinitionRegistration,
+		): void | Promise<void> => {
+			if (sdkRuntimeGenerations.get(id) !== runtimeGeneration)
+				throw Object.assign(new Error("SDK runtime was retired before provider definitions could be installed."), {
+					code: "resource_gone",
+				});
 			validateProviderDefinitions(capability, definitions);
+			if (capability === "host_tools") {
+				const hostTools = createHostToolAdapters(
+					normalizeHostToolDefinitions(definitions),
+					(call, signal, onUpdate) => registration.request("invoke", call, signal, onUpdate),
+				);
+				return ctx.setSdkHostTools?.(hostTools, {
+					isCurrent: () => sdkRuntimeGenerations.get(id) === runtimeGeneration,
+				});
+			}
 			if (capability === "permission") {
 				if (externalPermissions.enabled)
 					throw Object.assign(new Error("External permission polling is enabled."), {
@@ -5539,7 +5562,20 @@ export function createNotificationsExtension(
 			if (!canWrite) delete bridge.writeTextFile;
 			ctx.setSdkClientBridge?.(bridge);
 		};
-		const removeProviderDefinitions = (capability: string) => {
+		const removeProviderDefinitions = (capability: string): void | Promise<void> => {
+			if (capability === "host_tools") {
+				// The owning runtime must clear tools it installed even if a newer
+				// runtime generation has since been created.
+				const pending = ctx.setSdkHostTools?.(undefined);
+				if (!pending) return;
+				return Promise.resolve(pending).catch(error => {
+					logger.warn("sdk: host tool removal failed", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+					throw error;
+				});
+			}
+			if (sdkRuntimeGenerations.get(id) !== runtimeGeneration) return;
 			if (capability === "permission") {
 				setPermissionProvider(undefined);
 				permissionCapabilityActive = false;
@@ -10559,6 +10595,10 @@ export function createNotificationsExtension(
 			// identity, silently refused legitimate Telegram inbound forever.
 			runtime.notificationOwnerKey = key;
 			runtime.notificationOwnerState = "retry";
+			// Replace credentials on the already-running notification server so
+			// provider replies keep working after actor/token changes and stale
+			// provider attestations are cleared.
+			runtime.server.configureProviderHumanReplyCredentials(providerHumanReplyCredentials(cfg));
 			if (runtime.notificationsActive) await stopSession(sessionIdForOwnership, "notifications");
 			kickDaemonOwnership(settings, cfg, (outcome, outcomeKey) => {
 				const current = runtimes.get(sessionIdForOwnership);
@@ -10762,7 +10802,7 @@ export function createNotificationsExtension(
 		predecessor.hostStopped = true;
 		predecessor.brokerRegistrationReleased = !predecessor.brokerRegistrationActive || predecessor.hostStopped;
 		if (predecessor.brokerRegistrationActive && predecessor.hostStopped) predecessor.brokerRegistrationActive = false;
-		predecessor.host.reverse.dispose();
+		await predecessor.host.reverse.dispose();
 	};
 
 	const rotateSessionAuthority = async (

@@ -520,6 +520,13 @@ export async function runFreshAudit(
 	session: AgentSession,
 	options: RunFreshAuditOptions = {},
 ): Promise<FreshAuditResult> {
+	// The critic is a fresh unconfined session with its own read/search tools and the
+	// session's client bridge; it would read a confined root by pathname outside the sandbox.
+	if (session.sessionManager.isFilesystemConfined()) {
+		throw new Error(
+			"/fresh-audit is unavailable in a confined session: its critic would run outside the confinement.",
+		);
+	}
 	session[assertFreshAuditAdmission]();
 	if (isFreshAuditRunning(session)) throw new Error("A fresh audit is already running in this session.");
 	if (session.isStreaming) {

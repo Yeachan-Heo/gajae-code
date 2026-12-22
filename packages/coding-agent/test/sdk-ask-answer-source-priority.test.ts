@@ -4,6 +4,7 @@ import {
 	getInteractiveAskAnswerSource,
 	registerAskAnswerSource,
 } from "@gajae-code/coding-agent/tools/ask-answer-registry";
+import { attestHostAskAnswerSource } from "../src/session/internal/ask-source-attestation";
 
 describe("ask answer source priority", () => {
 	it("selects the protocol source when it registers after an interactive source", () => {
@@ -91,7 +92,7 @@ describe("ask answer source priority", () => {
 
 	it("selects the interactive source independently of a protocol-priority winner", () => {
 		const sessionId = "priority-interactive-mixed";
-		const interactive = { awaitAnswer: async () => undefined };
+		const interactive = attestHostAskAnswerSource({ awaitAnswer: async () => undefined });
 		const protocol = { awaitAnswer: async () => undefined };
 		const disposeInteractive = registerAskAnswerSource(sessionId, interactive, "interactive");
 		const disposeProtocol = registerAskAnswerSource(sessionId, protocol, "protocol");

@@ -371,9 +371,8 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 	) {
 		redacted = redactYamlBlockScalars(redacted, rules);
 	}
-	if (rules !== V1_CREDENTIAL_REDACTION_RULES && hasCredentialKeyWord && redacted.includes("\n")) {
-		redacted = redactMultilineQuotedCredentials(redacted, rules);
-		if (hasColon) redacted = redactFoldedHeaders(redacted, rules);
+	if (rules !== V1_CREDENTIAL_REDACTION_RULES && hasCredentialKeyWord && hasColon && redacted.includes("\n")) {
+		redacted = redactFoldedHeaders(redactMultilineQuotedCredentials(redacted, rules), rules);
 	}
 	if (redacted.length >= 14 && AUTH_SCHEME_CANDIDATE_PATTERN.test(redacted)) {
 		redacted = redacted.replace(AUTH_HEADER_SCHEME_PATTERN, "«redacted-auth»");
@@ -573,12 +572,6 @@ function redactSourceCredentials(content: string): string {
 	return redacted;
 }
 
-function isMultilineQuoteValueBoundary(text: string, index: number): boolean {
-	const next = text[index];
-	if (next === undefined || /[\s,;)}:.\]]/.test(next)) return true;
-	return next === ">" || (next === "/" && text[index + 1] === ">");
-}
-
 /** Scan credential values independently in each projected side before line-bounded rules. */
 function redactMultilineQuotedCredentials(text: string, rules: CredentialRedactionRules): string {
 	for (const prefix of [rules.assignmentPrefix, rules.camelAssignmentPrefix]) {
@@ -589,25 +582,18 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 			const start = pattern.lastIndex;
 			const quote = match[2];
 			let end = start;
-			let closed = false;
 			for (; end < text.length; end++) {
 				if (text[end] === "\\") {
 					end++;
 					continue;
 				}
-				if (text[end] === quote) {
-					closed = true;
-					break;
-				}
+				if (text[end] === quote) break;
 			}
 			const value = text.slice(start, end);
-			// Fold closed quoted credential continuations across lines when the closing
-			// delimiter sits on a value boundary OR has a non-boundary suffix whose
-			// value looks like credential continuation (not a separate stack line whose
-			// quoted word starts after whitespace). A suffix must never let the
-			// continuation leak to public crash reports.
-			const suffixAllowsFold = isMultilineQuoteValueBoundary(text, end + 1) || !/[ \t]$/.test(value);
-			if (value.includes("\n") && closed && suffixAllowsFold) {
+			// Redact every multiline value through its boundary, including an unterminated
+			// quote and a closed value followed by a suffix expression. The closing quote
+			// and any suffix stay untouched because `copied` resumes at `end`.
+			if (value.includes("\n")) {
 				output +=
 					text.slice(copied, start) +
 					value
@@ -912,13 +898,13 @@ function linePreservingPlaceholderHook(matchedText: string, placeholder: string)
 	// Multi-line: preserve structure
 	const result: string[] = [];
 
-	// First line: keep verbatim if only brackets/whitespace, or if it ends with an opening bracket
+	// First line: keep verbatim only if it is purely structural; any other content is
+	// credential material and must be masked even when the line ends with an opening
+	// bracket. Retaining arbitrary first-line bytes to preserve bracket shape leaks
+	// values such as `{ note: "opaque-value", nested: {`.
 	const firstLine = lines[0];
 	if (/^[\s[\]{},]*$/.test(firstLine)) {
 		// Only brackets/whitespace/commas: keep as-is
-		result.push(firstLine);
-	} else if (/[[{][ \t]*$/.test(firstLine)) {
-		// Ends with an opening bracket: preserve the line as-is to maintain bracket structure
 		result.push(firstLine);
 	} else {
 		// Has content: use placeholder
