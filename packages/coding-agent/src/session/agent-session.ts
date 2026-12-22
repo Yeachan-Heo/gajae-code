@@ -251,6 +251,7 @@ import {
 	isUnexpectedSocketCloseMessage,
 	logger,
 	prompt,
+	resolveEquivalentPath,
 	Snowflake,
 	safeErrorDescription,
 } from "@gajae-code/utils";
@@ -565,7 +566,7 @@ import {
 	selectRestorableDiscoveredBuiltinToolNames,
 } from "../tool-discovery/tool-index";
 import type { AskAnswerSource, NestedToolScope, ToolSession } from "../tools";
-import { computeEssentialBuiltinNames } from "../tools";
+import { CONFINED_SESSION_TOOL_NAMES, computeEssentialBuiltinNames } from "../tools";
 import { AskTool } from "../tools/ask";
 import {
 	getAskAnswerSource as getAskAnswerSourceFromRegistry,
@@ -574,15 +575,17 @@ import {
 import { assertEditableFile } from "../tools/auto-generated-guard";
 import { expireBrowserReleaseForOwner, releaseTabsForOwner } from "../tools/browser/tab-supervisor";
 import type { CheckpointState } from "../tools/checkpoint";
+import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { githubPermissionIntent } from "../tools/github-side-effect";
 import { outputMeta, wrapToolWithMetaNotice } from "../tools/output-meta";
-import { normalizeLocalScheme, resolveReadPath, resolveToCwd } from "../tools/path-utils";
+import { normalizeLocalScheme, resolveReadPath, resolveToCwd, runWithWorkspaceConfine } from "../tools/path-utils";
 import { closePendingAsks } from "../tools/pending-asks";
 import { registerResourceGcSession } from "../tools/resource-gc";
 import { getLatestTodoPhasesFromEntries, type TodoItem, type TodoPhase } from "../tools/todo-write";
 import { ToolAbortError, ToolError } from "../tools/tool-errors";
 import { clampTimeout } from "../tools/tool-timeouts";
 import { guardToolForUltragoalAsk } from "../tools/ultragoal-ask-guard";
+import { WorkspaceConfinement } from "../tools/workspace-confine";
 import { parseCommandArgs } from "../utils/command-args";
 import { type EditMode, resolveEditMode } from "../utils/edit-mode";
 import { extractFileMentions, generateFileMentionMessages } from "../utils/file-mentions";
@@ -680,6 +683,7 @@ import {
 	recordedSummaryLanguage,
 } from "./response-language";
 import { readSdkRunCapability } from "./sdk-run-capability";
+import { printableRecordedPath } from "./session-confinement";
 import { formatSessionDumpText } from "./session-dump-format";
 import type {
 	BranchSummaryEntry,
@@ -1172,6 +1176,12 @@ export interface AgentSessionConfig {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
+	/**
+	 * The confined shell's network reach ({@link ConfineNetworkMode}), an operator
+	 * launch choice. Meaningful only while `sessionManager.isFilesystemConfined()`;
+	 * ignored otherwise. Default `"none"` for a confined session.
+	 */
+	confineNetworkMode?: ConfineNetworkMode;
 	/** Keep prompt text literal and omit automatic per-turn prompt context. */
 	trustedPromptOnly?: boolean;
 	/** Only this exact provider/model may receive maintenance requests. */
@@ -3701,6 +3711,8 @@ export class AgentSession {
 	readonly agent: Agent;
 	sessionManager: SessionManager;
 	readonly settings: Settings;
+	/** The confined shell's network reach; see {@link AgentSessionConfig.confineNetworkMode}. */
+	readonly #confineNetworkMode: ConfineNetworkMode | undefined;
 	readonly #requestedAgentDir: string | undefined;
 
 	/**
@@ -5064,6 +5076,7 @@ export class AgentSession {
 				...identity,
 				sessionFile: this.sessionManager.getSessionFile(),
 				stateFile: this.#runtimeStateMarkerFile(identity),
+				filesystemConfined: this.sessionManager.isFilesystemConfined(),
 			};
 		};
 		this.#unregisterRuntimeStateFinalizer = registerCoordinatorRuntimeStateFinalizer(
@@ -7460,6 +7473,8 @@ export class AgentSession {
 		});
 		this.agent.bindRunCancellationDomainBridge(this.#runCancellationDomains, this.#agentSessionClaimKey);
 		this.sessionManager = config.sessionManager;
+		this.sessionManager.bindAgentSession();
+		this.#confineNetworkMode = config.confineNetworkMode;
 		this.settings = config.settings;
 		this.#requestedAgentDir = config.agentDir ? path.resolve(config.agentDir) : undefined;
 		this.sessionManager.setRestartSeedProjectionPolicy(this.getSessionAgentDir(), config.obfuscator);
@@ -13972,6 +13987,9 @@ export class AgentSession {
 	}
 
 	#preCacheStreamingEditFile(event: AgentEvent): void {
+		// These streaming pre-checks open the model's path by name on the host, before the
+		// tool call and outside its confinement; a confined edit is checked by the tool itself.
+		if (this.sessionManager.isFilesystemConfined()) return;
 		if (this.#streamingEditAbortTriggered) return;
 		if (event.type !== "message_update") return;
 
@@ -14153,6 +14171,7 @@ export class AgentSession {
 	}
 
 	#maybeAbortStreamingEdit(event: AgentEvent, generation: number): void {
+		if (this.sessionManager.isFilesystemConfined()) return;
 		if (!this.settings.get("edit.streamingAbort")) return;
 		if (this.#streamingEditAbortTriggered) return;
 		if (event.type !== "message_update") return;
@@ -17326,6 +17345,29 @@ export class AgentSession {
 	}
 
 	/**
+	 * Run each tool call of a confined session with its WorkspaceConfinement
+	 * active, so path helpers and file I/O enforce the session root. A built-in
+	 * outside CONFINED_SESSION_TOOL_NAMES is refused here, however it reached the
+	 * registry: registration filters built-ins once, and later reloads must not
+	 * be the only line of defense.
+	 */
+	#wrapToolForWorkspaceConfine<T extends AgentTool>(tool: T, builtin: boolean): T {
+		if (!this.sessionManager.isFilesystemConfined()) return tool;
+		const withheld = builtin && !CONFINED_SESSION_TOOL_NAMES.has(tool.name);
+		return new Proxy(tool, {
+			get: (target, prop) => {
+				if (prop !== "execute") return Reflect.get(target, prop, target);
+				return (toolCallId: string, args: unknown, signal: AbortSignal | undefined, onUpdate: never, ctx: never) =>
+					withheld
+						? Promise.reject(new ToolError(`The ${target.name} tool is not available in a confined session.`))
+						: runWithWorkspaceConfine(WorkspaceConfinement.forRoot(this.sessionManager.getCwd()), () =>
+								target.execute(toolCallId, args as never, signal, onUpdate, ctx),
+							);
+			},
+		}) as T;
+	}
+
+	/**
 	/** Wrap a tool with the workflow mutation guard before permissions or execution. */
 	#wrapToolForWorkflowMutationGuard<T extends AgentTool>(tool: T): T {
 		if (!isWorkflowMutationTool(tool.name) && tool.name !== "debug") return tool;
@@ -17402,17 +17444,20 @@ export class AgentSession {
 		if (cached) return cached as T;
 		wrappersByVersion?.clear();
 		const innerTool = tool instanceof ExtensionToolWrapper ? tool.getInnerTool() : tool;
-		const guarded = this.#wrapToolForCwdTransitionFence(
-			this.#wrapToolForWorkflowMutationGuard(
-				this.#wrapToolForAcpPermission(
-					guardToolForUltragoalAsk(
-						innerTool,
-						() => this.sessionManager.getCwd(),
-						() => ({ sessionId: this.sessionManager.getSessionId() }),
-						() => this.getSessionAgentDir(),
+		const guarded = this.#wrapToolForWorkspaceConfine(
+			this.#wrapToolForCwdTransitionFence(
+				this.#wrapToolForWorkflowMutationGuard(
+					this.#wrapToolForAcpPermission(
+						guardToolForUltragoalAsk(
+							innerTool,
+							() => this.sessionManager.getCwd(),
+							() => ({ sessionId: this.sessionManager.getSessionId() }),
+							() => this.getSessionAgentDir(),
+						),
 					),
 				),
 			),
+			this.#builtinToolIdentities.has(tool),
 		);
 		const extensionWrapped = (
 			this.#extensionRunner ? new ExtensionToolWrapper(guarded, this.#extensionRunner) : guarded
@@ -17614,6 +17659,9 @@ export class AgentSession {
 	 * refreshed definition visible to the next model call without restarting.
 	 */
 	async refreshSshTool(options?: { activateIfAvailable?: boolean }): Promise<void> {
+		// `ssh` is withheld from a confined session (CONFINED_SESSION_TOOL_NAMES), and its host
+		// discovery reads project config in the root; leave the registry as it is.
+		if (this.sessionManager.isFilesystemConfined()) return;
 		resetCapabilities();
 		if (!this.#reloadSshTool) return;
 		const previousSshTool = this.#toolRegistry.get("ssh");
@@ -18059,7 +18107,14 @@ export class AgentSession {
 		const reservedToolNames = Array.from(this.#toolRegistry.keys()).filter(
 			name => !this.#gjcSubskillToolNames.has(name),
 		);
-		const customTools = await loadActiveSubskillTools({ cwd, sessionId, parent, phase, reservedToolNames });
+		const customTools = await loadActiveSubskillTools({
+			cwd,
+			sessionId,
+			parent,
+			phase,
+			reservedToolNames,
+			includeProject: !this.sessionManager.isFilesystemConfined(),
+		});
 		const nextToolNames = customTools.map(tool => tool.name);
 		const uniqueToolNames = new Set(nextToolNames);
 		if (uniqueToolNames.size !== nextToolNames.length) {
@@ -18761,6 +18816,7 @@ export class AgentSession {
 				sessionId: this.sessionId,
 				skillName: skill.name,
 				args,
+				includeProject: !this.sessionManager.isFilesystemConfined(),
 			}),
 		);
 		assertPromptAdmission();
@@ -18771,6 +18827,7 @@ export class AgentSession {
 				subskillActivationSet: activation.activeSubskillsToPersist,
 				cwd: this.sessionManager.getCwd(),
 				sessionId: this.sessionId,
+				includeProject: !this.sessionManager.isFilesystemConfined(),
 			}),
 		);
 		assertPromptAdmission();
@@ -20192,6 +20249,9 @@ export class AgentSession {
 			includeTree = this.#cachedWorkspaceTree;
 		} else if (
 			!this.#skipIgnoreFiles &&
+			// The host walker opens a confined root by pathname, so a swapped directory could
+			// list outside it; a confined session gets no workspace tree.
+			!this.sessionManager.isFilesystemConfined() &&
 			(this.#pendingWorkspaceTreeRescope || Date.now() - this.#cachedWorkspaceTreeAt >= VOLATILE_TREE_TTL_MS)
 		) {
 			// A rescope retires the cached tree regardless of TTL, and must re-scan
@@ -21331,7 +21391,11 @@ export class AgentSession {
 							this.agent.setSystemPrompt(withOverlay);
 						}
 					}
-					const fileMentions = extractFileMentions(effectivePrompt);
+					// Mentions are read by pathname on the host after a realpath check; in a confined
+					// session the model reads mentioned files with its tools instead.
+					const fileMentions = this.sessionManager.isFilesystemConfined()
+						? []
+						: extractFileMentions(effectivePrompt);
 					if (fileMentions.length > 0) {
 						const cwd = this.sessionManager.getCwd();
 						// Collect resolved paths already shown (read or mentioned) in the
@@ -26187,6 +26251,8 @@ export class AgentSession {
 					undefined,
 					"copy-retain",
 					this.settings.get("sessionMemory.mode"),
+					undefined,
+					{ confined: previousManager.isFilesystemConfined() },
 				);
 				forkedManager.setRestartSeedProjectionPolicy(this.getSessionAgentDir(), this.#obfuscator);
 				let exactRetirement: PreparedExactMcpRetirement | undefined;
@@ -26204,6 +26270,7 @@ export class AgentSession {
 					exactRetirement = await this.#prepareExactMcpControlRetirement(previousManager.getSessionId(), true);
 					if (exactRetirement && !exactRetirement.canCommit())
 						throw new Error("Exact MCP control retirement changed before session adoption");
+					forkedManager.bindAgentSession();
 					this.sessionManager = forkedManager;
 					adopted = true;
 					if (!exactRetirement) revokeExactMcpControls(this);
@@ -36402,6 +36469,10 @@ export class AgentSession {
 		const identityGeneration = manager.getSessionIdentityGeneration();
 		const generation = this.#sessionTransitionGeneration;
 		const cwd = manager.getCwd();
+		// A user `!` command in a confined session runs in the bash tool's sandbox;
+		// the executor refuses it where no sandbox exists.
+		const sandboxRoot = manager.isFilesystemConfined() ? cwd : undefined;
+		const confineNetworkMode = sandboxRoot ? (this.#confineNetworkMode ?? "none") : undefined;
 		const publishArtifact = manager.captureArtifactPublication();
 		const excludeFromContext = options?.excludeFromContext === true;
 		this.#markRetryReplayUnsafe();
@@ -36457,6 +36528,8 @@ export class AgentSession {
 				signal,
 				sessionKey: sessionId,
 				cwd,
+				sandboxRoot,
+				confineNetworkMode,
 				timeout: clampTimeout("bash") * 1000,
 				env: buildGjcRuntimeSessionEnv({
 					sessionFile: null,
@@ -36574,6 +36647,9 @@ export class AgentSession {
 		onChunk?: (chunk: string) => void,
 		options?: { excludeFromContext?: boolean; onPersisted?: () => void; signal?: AbortSignal },
 	): Promise<PythonResult> {
+		if (this.sessionManager.isFilesystemConfined()) {
+			throw new Error("Python is unavailable in a confined session because its kernel is not sandboxed.");
+		}
 		this.#assertRecoveryPublicationSafe();
 		const manager = this.sessionManager;
 		const sessionId = this.sessionId;
@@ -38043,6 +38119,33 @@ export class AgentSession {
 				assertAuditIdentity();
 				if (result?.cancel) {
 					return false;
+				}
+			}
+			// Tool wrappers were built for the current scope, so a switch must not
+			// cross between confined and ordinary transcripts, and a confined session
+			// never leaves its root: it keeps its cwd, so another root's transcript
+			// would collect this root's work. Checked before any session state
+			// changes, so a rejected switch needs no rollback.
+			const currentConfined = this.sessionManager.isFilesystemConfined();
+			if (currentConfined && !fs.existsSync(sessionPath)) {
+				throw new Error(`Cannot switch a confined session to ${sessionPath}: the transcript does not exist.`);
+			}
+			if (fs.existsSync(sessionPath)) {
+				const target = SessionManager.inspectTranscriptScope(sessionPath);
+				if (!target) throw new Error(`Could not read the filesystem scope of session ${sessionPath}`);
+				if (target.confined !== currentConfined) {
+					throw new Error(
+						`Cannot switch between confined and unconfined sessions: current is ${currentConfined ? "confined" : "unconfined"}, target is ${target.confined ? "confined" : "unconfined"}`,
+					);
+				}
+				const root = this.sessionManager.getCwd();
+				if (
+					currentConfined &&
+					(target.cwd === undefined || resolveEquivalentPath(target.cwd) !== resolveEquivalentPath(root))
+				) {
+					throw new Error(
+						`Cannot switch a session confined to ${printableRecordedPath(root)} to one confined to ${target.cwd === undefined ? "an unknown root" : printableRecordedPath(target.cwd)}.`,
+					);
 				}
 			}
 			options?.onTransitionMutationStarted?.();

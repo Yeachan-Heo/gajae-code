@@ -25,7 +25,16 @@ import {
 	invalidateFsScanAfterWrite,
 } from "../../tools/fs-cache-invalidation";
 import { outputMeta } from "../../tools/output-meta";
-import { resolveToCwd } from "../../tools/path-utils";
+import {
+	assertRealpathInsideActiveWorkspace,
+	existsInsideActiveWorkspace,
+	getActiveWorkspaceConfinement,
+	mkdirInsideActiveWorkspace,
+	readFileBytesInsideActiveWorkspace,
+	resolveToCwd,
+	unlinkInsideActiveWorkspace,
+	writeFileTextInsideActiveWorkspace,
+} from "../../tools/path-utils";
 import { enforcePlanModeWrite, resolvePlanPath } from "../../tools/plan-mode-guard";
 import { ToolError } from "../../tools/tool-errors";
 import { ApplyPatchError, generateUnifiedDiffString, normalizeCreateContent } from "../diff";
@@ -103,22 +112,22 @@ export interface ApplyPatchOptions {
 /** Default filesystem implementation using Bun APIs */
 export const defaultFileSystem: FileSystem = {
 	async exists(path: string): Promise<boolean> {
-		return Bun.file(path).exists();
+		return existsInsideActiveWorkspace(path, candidate => Bun.file(candidate).exists());
 	},
 	async read(path: string): Promise<string> {
 		return readEditFileText(path, path);
 	},
 	async readBinary(path: string): Promise<Uint8Array> {
-		return fs.promises.readFile(path);
+		return readFileBytesInsideActiveWorkspace(path);
 	},
 	async write(path: string, content: string): Promise<void> {
-		await Bun.write(path, await serializeEditFileText(path, path, content));
+		await writeFileTextInsideActiveWorkspace(path, await serializeEditFileText(path, path, content));
 	},
 	async delete(path: string): Promise<void> {
-		await fs.promises.unlink(path);
+		await unlinkInsideActiveWorkspace(path);
 	},
 	async mkdir(path: string): Promise<void> {
-		await fs.promises.mkdir(path, { recursive: true });
+		await mkdirInsideActiveWorkspace(path);
 	},
 };
 
@@ -173,6 +182,10 @@ async function resolvePatchDeletePath(
 	signal?: AbortSignal,
 ): Promise<string> {
 	signal?.throwIfAborted();
+	// A confined delete goes through WorkspaceConfinement.unlink, which resolves the
+	// parent and removes a final symlink itself through the pinned walk. Resolving it
+	// here by name would only report on a path swapped after the check.
+	if (getActiveWorkspaceConfinement()) return absolutePath;
 	let realRoot: string;
 	try {
 		realRoot = await fs.promises.realpath(root);
@@ -210,6 +223,9 @@ async function resolvePatchMkdirPath(
 	signal?: AbortSignal,
 ): Promise<string> {
 	signal?.throwIfAborted();
+	// A confined mkdir goes through WorkspaceConfinement.mkdir, which admits the path and
+	// creates it through the pinned walk; see resolvePatchDeletePath.
+	if (getActiveWorkspaceConfinement()) return parentDir;
 	const boundary = path.resolve(boundaryForPatchDelete(cwd, absolutePath, localRoot, agentDir));
 	const lexicalParent = path.resolve(parentDir);
 	if (!pathIsWithin(lexicalParent, boundary)) return parentDir;
@@ -601,7 +617,7 @@ class LspFileSystem implements FileSystem {
 	}
 
 	async exists(path: string): Promise<boolean> {
-		return this.#getFile(path).exists();
+		return existsInsideActiveWorkspace(path, candidate => this.#getFile(candidate).exists());
 	}
 
 	async read(path: string): Promise<string> {
@@ -609,8 +625,7 @@ class LspFileSystem implements FileSystem {
 	}
 
 	async readBinary(path: string): Promise<Uint8Array> {
-		const bytes = await fs.promises.readFile(path);
-		return bytes;
+		return readFileBytesInsideActiveWorkspace(path);
 	}
 
 	async write(path: string, content: string): Promise<void> {
@@ -631,11 +646,11 @@ class LspFileSystem implements FileSystem {
 	}
 
 	async delete(path: string): Promise<void> {
-		await this.#getFile(path).unlink();
+		await unlinkInsideActiveWorkspace(path);
 	}
 
 	async mkdir(path: string): Promise<void> {
-		await fs.promises.mkdir(path, { recursive: true });
+		await mkdirInsideActiveWorkspace(path);
 	}
 
 	getDiagnostics(): FileDiagnosticsResult | undefined {
@@ -684,7 +699,9 @@ export async function executePatchSingle(
 
 	enforcePlanModeWrite(session, path, { op, move: rename });
 	const resolvedPath = resolvePlanPath(session, path);
+	await assertRealpathInsideActiveWorkspace(resolvedPath);
 	const resolvedRename = rename ? resolvePlanPath(session, rename) : undefined;
+	if (resolvedRename) await assertRealpathInsideActiveWorkspace(resolvedRename);
 
 	signal?.throwIfAborted();
 	await assertEditableFile(resolvedPath, path, session.settings);
@@ -708,7 +725,7 @@ export async function executePatchSingle(
 	let preEditContent: Uint8Array | undefined;
 	if (op === "update") {
 		try {
-			preEditContent = await fs.promises.readFile(resolvedPath);
+			preEditContent = await readFileBytesInsideActiveWorkspace(resolvedPath);
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
 		}
@@ -747,7 +764,7 @@ export async function executePatchSingle(
 	) {
 		let postEditContent: Uint8Array | undefined;
 		try {
-			postEditContent = await fs.promises.readFile(resolvedPath);
+			postEditContent = await readFileBytesInsideActiveWorkspace(resolvedPath);
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
 		}

@@ -7,6 +7,7 @@ import { $pickenv, logger } from "@gajae-code/utils";
 import { CliParseError } from "@gajae-code/utils/cli";
 import { parseThinkingLevel } from "../thinking";
 import { BUILTIN_TOOLS } from "../tools";
+import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import {
 	type ConsumerLaunchFlagName,
 	LAUNCH_PARSE_FLAGS,
@@ -77,6 +78,16 @@ export interface Args {
 	noSession?: boolean;
 	/** Trusted invocation-only consent; never loaded from environment or settings. */
 	allowPersistedChildren?: boolean;
+	/**
+	 * Confine this session to its cwd and descendants, and keep its transcript in a
+	 * separate store that ordinary --continue/--resume cannot open.
+	 */
+	confine?: boolean;
+	/**
+	 * The confined shell's network reach: `--confine-network <none|internet|open>`.
+	 * Requires `confine`. Default when `confine` is set and this is omitted: `"none"`.
+	 */
+	confineNetwork?: ConfineNetworkMode;
 	sessionDir?: string;
 	providerSessionId?: string;
 	fork?: string;
@@ -308,6 +319,14 @@ export function parseArgs(args: string[], authority: ParseArgsAuthority = "local
 		} else if (arg === "--allow-persisted-children") {
 			if (hasInlineValue) throw new CliParseError("--allow-persisted-children does not accept a value");
 			result.allowPersistedChildren = true;
+		} else if (arg === "--confine") {
+			result.confine = true;
+		} else if (arg === "--confine-network") {
+			const mode = takeFlagValue(args, i++, "--confine-network");
+			if (mode !== "none" && mode !== "internet" && mode !== "open") {
+				throw new CliParseError(`invalid --confine-network value: ${mode} (expected none, internet, or open)`);
+			}
+			result.confineNetwork = mode;
 		} else if (arg === "--session-dir") {
 			result.sessionDir = takeFlagValue(args, i++, "--session-dir");
 		} else if (arg === "--models") {
@@ -410,6 +429,9 @@ export function parseArgs(args: string[], authority: ParseArgsAuthority = "local
 	if (result.master === true && result.masterScope === undefined) result.masterScope = "repo";
 	if (result.default && !result.mpreset) {
 		throw new CliParseError("--default requires --mpreset <name>");
+	}
+	if (result.confineNetwork !== undefined && result.confine !== true) {
+		throw new CliParseError("--confine-network requires --confine");
 	}
 	if (result.credential && result.preferCredential) {
 		throw new CliParseError("--credential and --prefer-credential cannot be used together");

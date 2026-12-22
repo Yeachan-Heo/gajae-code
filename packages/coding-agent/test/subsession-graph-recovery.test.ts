@@ -200,6 +200,7 @@ describe("durable subsession graph and recovery", () => {
 			SessionManager.explicitDestination(temp.path()),
 			undefined,
 			undefined,
+			false,
 			{ spawnProvenance: provenance },
 		);
 		const file = manager.getSessionFile();

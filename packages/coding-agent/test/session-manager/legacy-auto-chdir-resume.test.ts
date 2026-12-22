@@ -83,6 +83,7 @@ describe("legacy auto-chdir workspace resume discovery", () => {
 			undefined,
 			undefined,
 			undefined,
+			false,
 			[legacyWorkspace],
 		);
 		try {
