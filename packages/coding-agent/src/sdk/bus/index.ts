@@ -173,6 +173,7 @@ import {
 	hasLocalRefusalEvidence,
 	isSafePromptFailureCode,
 	PROMPT_FAILURE_MESSAGE_DEADLINE,
+	promptFailureCategory,
 	providerDiagnosticField,
 	publishedPromptFailure,
 	sanitizePromptFailure,
@@ -11192,7 +11193,15 @@ export function createNotificationsExtension(
 						// Untrusted adapter accessors cannot prevent terminalization.
 					}
 				}
-				const providerCode = modelFailureCode ?? assistantFailureCode(terminalAssistant);
+				// Keep the legacy error discriminator separate from the retry classifier.
+				// A provider can send the reserved token alongside a genuine transport failure.
+				let providerCode = localRefusal ? MODEL_UNAVAILABLE_CODE : assistantFailureCode(terminalAssistant);
+				if (
+					modelFailureCode === "provider_rejected" &&
+					promptFailureCategory(providerCode, "agent_failed") !== "provider_transport"
+				) {
+					providerCode = modelFailureCode;
+				}
 				outcome = failedPromptOutcome({
 					code: "prompt_failed",
 					provenance: "agent_failed",

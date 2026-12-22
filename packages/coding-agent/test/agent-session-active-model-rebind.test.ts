@@ -1972,14 +1972,19 @@ describe("AgentSession active model rebind after a provider configuration change
 		}
 	}, 30_000);
 
-	for (const [label, metadata] of [
-		["direct", { errorCode: MODEL_UNAVAILABLE_CODE }],
+	for (const [label, metadata, expected] of [
+		[
+			"direct",
+			{ errorCode: MODEL_UNAVAILABLE_CODE },
+			{ category: "provider_rejected", providerCode: "provider_rejected" },
+		],
 		[
 			"direct with transport classifier",
 			{
 				errorCode: MODEL_UNAVAILABLE_CODE,
 				transportFailure: { kind: "transport", status: 404, providerCode: "invalid_request_error" },
 			},
+			{ category: "provider_rejected", providerCode: "provider_rejected" },
 		],
 		[
 			"transport with direct classifier",
@@ -1987,6 +1992,23 @@ describe("AgentSession active model rebind after a provider configuration change
 				errorCode: "invalid_request_error",
 				transportFailure: { kind: "transport", status: 404, providerCode: MODEL_UNAVAILABLE_CODE },
 			},
+			{ category: "provider_rejected", providerCode: "provider_rejected" },
+		],
+		[
+			"model_unavailable direct with server_is_overloaded transport",
+			{
+				errorCode: MODEL_UNAVAILABLE_CODE,
+				transportFailure: { kind: "transport", providerCode: "server_is_overloaded" },
+			},
+			{ category: "provider_transport", providerCode: "server_is_overloaded" },
+		],
+		[
+			"server_is_overloaded direct with model_unavailable transport",
+			{
+				errorCode: "server_is_overloaded",
+				transportFailure: { kind: "transport", providerCode: MODEL_UNAVAILABLE_CODE },
+			},
+			{ category: "provider_transport", providerCode: "server_is_overloaded" },
 		],
 	] as const) {
 		it(`keeps a provider error that reports model_unavailable non-local on the bus host's agent_end (${label})`, async () => {
@@ -2028,7 +2050,7 @@ describe("AgentSession active model rebind after a provider configuration change
 				const terminal = await waitForBusTerminal(frames, commandId, turnId, "bus provider failure");
 				const rejection = {
 					error: { code: "provider_rejected" },
-					outcome: { kind: "failed", category: "provider_rejected", providerCode: "provider_rejected" },
+					outcome: { kind: "failed", category: expected.category, providerCode: expected.providerCode },
 				};
 				expect(terminal).toMatchObject(rejection);
 				const result = await client.query("turn.result", { kind: "prompt", commandId, turnId });

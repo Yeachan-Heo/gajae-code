@@ -473,7 +473,9 @@ with `error.code: "model_unavailable"`, `outcome.providerCode: "model_unavailabl
 provider was asked to resume the turn, though the accepted turn may already have called the
 provider before the refusal. A provider that itself reports `model_unavailable` is a provider
 failure: its error code stays `provider_rejected` or `provider_http_<status>`, and the outcome
-never carries the local classifier or its recovery message. Recovery and replay keep a
+never carries the local classifier or its recovery message. If the same failure also carries
+an independent transport code such as `server_is_overloaded`, `outcome.providerCode` keeps
+that code and `category` remains `provider_transport` (transient). Recovery and replay keep a
 record's own classification: a stored outcome with `providerCode: "model_unavailable"` and
 any category other than `agent_runtime`, as older hosts recorded a provider 404, stays
 `category: "unknown"` with the standard message.
