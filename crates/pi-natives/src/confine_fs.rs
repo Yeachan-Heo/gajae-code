@@ -232,6 +232,9 @@ mod unix {
 		/// Another process put its file on the staging name of a failed creation,
 		/// and it could not be moved back; it is kept at this path.
 		Indeterminate(String),
+		/// A creation failed and its emptied staging file, named here, could not
+		/// be removed.
+		Leftover(Box<Self>, String),
 		Io(io::Error),
 	}
 
@@ -250,6 +253,9 @@ mod unix {
 			ConfineError::MultiplyLinked => "confine:multiply_linked: the file has another hard \
 			                                 link, which may lie outside the confined session root"
 				.to_owned(),
+			ConfineError::Leftover(error, name) => {
+				format!("{}; an empty staging file is left at {name} beside it", to_napi(*error).reason)
+			},
 			ConfineError::Indeterminate(kept) => format!(
 				"confine:indeterminate: the write failed, and a file another process put in its place \
 				 is kept at {kept} beside the destination"
@@ -925,18 +931,15 @@ mod unix {
 	///
 	/// Another writer may have renamed its own file onto the name, so whatever
 	/// the name holds is first moved where it can be checked and removed safely,
-	/// and moved back when it is not the staged file.
+	/// and moved back when it is not the staged file. When it cannot be moved,
+	/// as on a full APFS volume, it is left rather than removed by name.
 	fn discard_staged(dir: &Fd, tmp: &CString, staged: &Fd) -> Result<(), ConfineError> {
 		if !names_open_file(dir, tmp, staged) {
 			return Ok(());
 		}
-		// A full volume may have no room for the directory while the bytes remain,
-		// and APFS frees them only once the change is synced.
+		// A full volume may have no room for the directory while the bytes remain.
 		// SAFETY: staged is live and was never published.
-		unsafe {
-			libc::ftruncate(staged.0, 0);
-			libc::fsync(staged.0);
-		}
+		unsafe { libc::ftruncate(staged.0, 0) };
 		// An inherited ACL may deny moving the file.
 		#[cfg(target_os = "macos")]
 		let _ = FileAcl::clear(staged.0);
@@ -999,7 +1002,8 @@ mod unix {
 			};
 			return Err(match discard_staged(dir, &tmp, &staged) {
 				Err(kept @ ConfineError::Indeterminate(_)) => kept,
-				_ => error,
+				Err(_) => ConfineError::Leftover(Box::new(error), tmp.to_string_lossy().into_owned()),
+				Ok(()) => error,
 			});
 		}
 		Err(ConfineError::Io(io::Error::from_raw_os_error(libc::EEXIST)))
@@ -1315,6 +1319,29 @@ pub(crate) mod tests {
 	}
 
 	#[test]
+	fn write_atomic_names_a_staged_file_it_could_not_remove() {
+		// SAFETY: geteuid cannot fail. root bypasses the directory mode below.
+		if unsafe { libc::geteuid() } == 0 {
+			return;
+		}
+		let root = Root::new();
+		let root_id = root.id();
+		let hook_root = root.path().to_path_buf();
+		unix::set_before_publish_hook(Box::new(move || {
+			fs::write(hook_root.join("target.txt"), "concurrent").expect("create the target first");
+			fs::set_permissions(&hook_root, fs::Permissions::from_mode(0o500)).expect("chmod root");
+		}));
+		let message = reason(
+			unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+				.expect_err("a creation in a read-only directory fails"),
+		);
+		fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).expect("restore root");
+		let left = staging_entries(root.path()).pop().expect("staged file");
+		assert!(message.contains(&*left.file_name().unwrap().to_string_lossy()), "{message}");
+		assert_eq!(fs::read_to_string(&left).expect("read staged file"), "");
+	}
+
+	#[test]
 	fn checked_rename_moves_only_to_a_free_name() {
 		use std::os::fd::IntoRawFd;
 		let root = Root::new();
@@ -1469,7 +1496,7 @@ pub(crate) mod tests {
 
 		// The parent grants a named principal read by default; the target denies
 		// it while leaving read in the ACL mask. Without an early target ACL the
-		// staged sibling inherits the broader parent ACL and is readable.
+		// staged file inherits the broader ACL through its staging directory.
 		// Entries follow the kernel's required ACL order: user_obj, named user,
 		// group_obj, mask, other.
 		let default_acl = posix_acl_v2(&[
