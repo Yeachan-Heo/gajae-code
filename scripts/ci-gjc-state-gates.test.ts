@@ -203,7 +203,10 @@ describe("GJC state gate workflow dependency contract", () => {
 		const jobs = await workflowJobs();
 		const relevance = jobs["gjc-state-gates-relevance"];
 		expect(relevance.outputs?.relevant).toBe("${{ steps.relevance.outputs.relevant }}");
-		expect(relevance.steps.map(step => step.run).filter(Boolean)).toEqual(["bun scripts/ci-gjc-state-gates.ts --emit-relevance"]);
+		expect(relevance.steps.map(step => step.run).filter(Boolean)).toEqual([
+			"bun scripts/ci-pr-supersession-guard.ts",
+			"bun scripts/ci-gjc-state-gates.ts --emit-relevance",
+		]);
 		expect(relevance.steps.filter(step => step.uses).map(step => step.uses?.split("@")[0])).toEqual(["actions/checkout", "oven-sh/setup-bun"]);
 		expect(relevance.steps.at(-1)?.id).toBe("relevance");
 		for (const name of ["gjc-state-gates-matrix"]) {

@@ -229,36 +229,90 @@ describe("private inherited context", () => {
 		expect(() => child.assertTool("mcp__remote_read", identity)).not.toThrow();
 	});
 
-	it("partitions inherited stdio MCP identity by the effective command-resolution environment", () => {
+	it("partitions inherited stdio MCP identity by the effective spawn environment", () => {
 		const pathKey = Object.keys(process.env).find(name => name.toUpperCase() === "PATH") ?? "PATH";
 		const originalPath = process.env[pathKey];
+		const originalPathExt = process.env.PATHEXT;
+		const originalProfile = process.env.AWS_PROFILE;
 		const cwd = "/tmp/gjc-mcp-identity";
 		const base = { type: "stdio" as const, command: "fixture-mcp", cwd };
 		const explicitPath = { ...base, env: { PATH: "/fixed/bin", PATHEXT: ".EXE;.CMD" } };
-		const absolute = { ...base, command: "/usr/bin/env" };
-		const originalPathExt = process.env.PATHEXT;
+		const explicitProfile = { ...base, env: { AWS_PROFILE: "fixed-profile" } };
 		try {
 			process.env[pathKey] = "/first/bin";
 			process.env.PATHEXT = ".COM;.EXE";
+			process.env.AWS_PROFILE = "first-profile";
 			const first = computeMCPImplementationIdentity("stdio", base);
-			const firstExplicit = computeMCPImplementationIdentity("stdio", explicitPath);
-			const firstAbsolute = computeMCPImplementationIdentity("stdio", absolute);
+			const firstExplicitPath = computeMCPImplementationIdentity("stdio", explicitPath);
+			const firstExplicitProfile = computeMCPImplementationIdentity("stdio", explicitProfile);
+			process.env.AWS_PROFILE = "second-profile";
+			expect(computeMCPImplementationIdentity("stdio", base)).not.toBe(first);
+			expect(computeMCPImplementationIdentity("stdio", explicitPath)).not.toBe(firstExplicitPath);
+			expect(computeMCPImplementationIdentity("stdio", explicitProfile)).toBe(firstExplicitProfile);
+			process.env.AWS_PROFILE = "first-profile";
 			process.env[pathKey] = "/second/bin";
 			process.env.PATHEXT = ".EXE;.CMD";
 			expect(computeMCPImplementationIdentity("stdio", base)).not.toBe(first);
-			expect(computeMCPImplementationIdentity("stdio", explicitPath)).toBe(firstExplicit);
-			expect(computeMCPImplementationIdentity("stdio", absolute)).toBe(firstAbsolute);
+			expect(computeMCPImplementationIdentity("stdio", explicitPath)).toBe(firstExplicitPath);
 		} finally {
 			if (originalPath === undefined) delete process.env[pathKey];
 			else process.env[pathKey] = originalPath;
 			if (originalPathExt === undefined) delete process.env.PATHEXT;
 			else process.env.PATHEXT = originalPathExt;
+			if (originalProfile === undefined) delete process.env.AWS_PROFILE;
+			else process.env.AWS_PROFILE = originalProfile;
+		}
+	});
+
+	it("ignores per-child lifecycle metadata while retaining server-relevant stdio MCP environment", () => {
+		const cwd = "/tmp/gjc-mcp-identity-lifecycle";
+		const base = { type: "stdio" as const, command: "fixture-mcp", cwd };
+		const baseline = computeMCPImplementationIdentity("stdio", base);
+		const lifecycle: Record<string, string> = {
+			GJC_AGENT_DIR: "/tmp/agent",
+			GJC_CODING_AGENT_DIR: "/tmp/agent",
+			GJC_NOTIFY: "off",
+			GJC_NOTIFICATIONS: "0",
+			GJC_SESSION_ID: "child-session-id",
+			GJC_STATE_ROOT: "/tmp/state-root",
+			GJC_LIFECYCLE_REQUEST_ID: "lifecycle-effect-marker",
+			GJC_SDK_LIFECYCLE_REQUEST: '{"operation":"session.create"}',
+			GJC_SPAWNED_BY_SESSION: "parent-session-id",
+			GJC_COORDINATOR_SESSION_ID: "coordinator-session-id",
+			GJC_COORDINATOR_SIDECAR_SIGNING_KEY: "sidecar-signing-key",
+			GJC_TMUX_LAUNCHED: "1",
+			TMUX: "/tmp/tmux-1000/default,1,0",
+			TMUX_PANE: "%1",
+		};
+		const previous = new Map<string, string | undefined>();
+		for (const [name, value] of Object.entries(lifecycle)) {
+			previous.set(name, process.env[name]);
+			process.env[name] = value;
+		}
+		const originalProfile = process.env.AWS_PROFILE;
+		try {
+			expect(computeMCPImplementationIdentity("stdio", base)).toBe(baseline);
+			const explicitSession = { ...base, env: { GJC_SESSION_ID: "explicit-config-session" } };
+			const explicitSessionOther = { ...base, env: { GJC_SESSION_ID: "other-config-session" } };
+			expect(computeMCPImplementationIdentity("stdio", explicitSession)).not.toBe(
+				computeMCPImplementationIdentity("stdio", explicitSessionOther),
+			);
+			process.env.AWS_PROFILE = "lifecycle-identity-profile";
+			expect(computeMCPImplementationIdentity("stdio", base)).not.toBe(baseline);
+		} finally {
+			for (const [name, value] of previous) {
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			}
+			if (originalProfile === undefined) delete process.env.AWS_PROFILE;
+			else process.env.AWS_PROFILE = originalProfile;
 		}
 	});
 
 	it("blocks a stdio MCP tool when the child resolves commands from a different PATH", async () => {
 		const pathKey = Object.keys(process.env).find(name => name.toUpperCase() === "PATH") ?? "PATH";
 		const originalPath = process.env[pathKey];
+		const originalProfile = process.env.AWS_PROFILE;
 		const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-mcp-stdio-"));
 		const serverDefinition: MCPToolDefinition = { name: "read", inputSchema: { type: "object", properties: {} } };
 		const config = { type: "stdio" as const, command: "fixture-mcp", cwd };
@@ -312,10 +366,17 @@ describe("private inherited context", () => {
 			process.env[pathKey] = originalPath ?? "";
 			await session.getToolForExecution(toolName)!.execute("child", {}, undefined, undefined);
 			expect(callTool).toHaveBeenCalledTimes(1);
+			process.env.AWS_PROFILE = "different-ambient-profile";
+			expect(() => session.getToolForExecution(toolName)!.execute("child", {}, undefined, undefined)).toThrow(
+				"inherited parent restrictions",
+			);
+			expect(callTool).toHaveBeenCalledTimes(1);
 		} finally {
 			callTool.mockRestore();
 			if (originalPath === undefined) delete process.env[pathKey];
 			else process.env[pathKey] = originalPath;
+			if (originalProfile === undefined) delete process.env.AWS_PROFILE;
+			else process.env.AWS_PROFILE = originalProfile;
 			await session.dispose();
 		}
 	});
