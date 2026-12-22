@@ -96,8 +96,10 @@ import { disposeKernelSessionsByOwner } from "../eval/py/executor";
 import type { MasterModeContext } from "../master-mode/context";
 import { describeFoldReceipt } from "../session/fold-coordinator";
 import type { BashRestrictionProfile } from "../tools/bash-allowed-prefixes";
+import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { wrapUntrustedContent } from "../tools/fetch";
 import { SearchTool } from "../tools/search";
+import { confinedStoragePlacementRefusal, WorkspaceConfinement } from "../tools/workspace-confine";
 import { escapeXmlAttribute } from "../utils/xml-escape";
 import "../discovery";
 import { resolveApiKeyConfigValue } from "../config/resolve-config-value";
@@ -150,6 +152,7 @@ import { loadActiveSubskillTools } from "../extensibility/gjc-plugins/tools";
 import { discoverAndLoadHookExtensions } from "../extensibility/hooks/loader";
 import { loadSkills, type Skill, type SkillWarning, setActiveSkills } from "../extensibility/skills";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
+import { resolvePath } from "../extensibility/utils";
 import { auditSdkHosts } from "../fresh-audit/seed-transition";
 import type { HindsightSessionState } from "../hindsight/state";
 import { normalizePluginHook } from "../hooks/normalize";
@@ -209,6 +212,7 @@ import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "../ses
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
 import { type CustomMessage, convertToLlm } from "../session/messages";
 import { primaryControlSurfaceFor } from "../session/primary-control-surface";
+import { assertConfinementSupported } from "../session/session-confinement";
 import { createReadonlySessionManager, SessionManager, sessionArtifactCapability } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
@@ -739,6 +743,19 @@ export interface CreateAgentSessionOptions {
 	sessionManager?: SessionManager;
 
 	/**
+	 * The confined shell's network reach, an operator launch choice (never the model's);
+	 * mirrors the CLI's `--confine-network <none|internet|open>`. Meaningful only when
+	 * `sessionManager` is filesystem-confined (or this call confines a freshly created
+	 * one); ignored otherwise. Not persisted to the transcript: a resumed confined
+	 * session uses whatever this option is on the resuming launch, default `"none"`.
+	 *
+	 * - `"none"` (default): no IP networking at all.
+	 * - `"internet"`: outbound to remote hosts and DNS; loopback denied; nothing may listen.
+	 * - `"open"`: unrestricted IP networking (today's pre-confinement network behavior).
+	 */
+	confineNetwork?: ConfineNetworkMode;
+
+	/**
 	 * How this process is named to others while it holds the session it creates (design §3.4).
 	 * Default: `sdk`. A supplied `sessionManager` keeps the surface its factory claimed under; pass
 	 * the same `{ surface }` as that factory's ownership argument. When the session is open for
@@ -750,7 +767,10 @@ export interface CreateAgentSessionOptions {
 	/** Override local:// protocol options for subagent local:// sharing. Default: uses the session's agent directory, artifacts dir, and session ID. */
 	localProtocolOptions?: LocalProtocolOptions;
 
-	/** Settings instance. Default: a scope-local Settings.loadForScope({ cwd, agentDir }). */
+	/**
+	 * Settings instance. Default: a scope-local Settings.loadForScope({ cwd, agentDir }),
+	 * without the project layer when the supplied session manager is filesystem-confined.
+	 */
 	settings?: Settings;
 	/** Internal/advanced runtime-service injection. Omitted services use session defaults. */
 	runtimeServices?: OptionalRuntimeServicesOverrides;
@@ -990,6 +1010,15 @@ export async function discoverPromptTemplates(cwd?: string, agentDir?: string): 
 		cwd: cwd ?? getProjectDir(),
 		agentDir: agentDir ?? getDefaultAgentDir(),
 	});
+}
+
+/**
+ * Skill-discovery overrides for a confined session. The root and its ancestors are
+ * model-writable or outside the confinement, and custom directories can point
+ * anywhere, so only user-scope and bundled skills load.
+ */
+function confinedSkillScope(manager: SessionManager): Pick<SkillsSettings, "trustProjectSkills" | "customDirectories"> {
+	return manager.isFilesystemConfined() ? { trustProjectSkills: false, customDirectories: [] } : {};
 }
 
 /**
@@ -1728,11 +1757,19 @@ function modelMatchesSavedSelector(
 
 /** User/global `mcp.enableProjectConfig` only. A project file cannot set it.
  *  Unset keeps non-stdio project MCP and does not approve a project stdio spawn.
+ *  A confined session gets neither: a project file is repository content, not an
+ *  operator grant. Its callers also pass `confined: true` to `loadAllMCPConfigs`, which
+ *  skips the user's own MCP file too, since no native file is a grant named for this
+ *  launch and either server would run, and its tools be called, outside the sandbox.
  */
-function nativeProjectMcpAutoload(settings: Settings): {
+function nativeProjectMcpAutoload(
+	settings: Settings,
+	confined: boolean,
+): {
 	enableProjectConfig: boolean;
 	allowProjectStdio: boolean;
 } {
+	if (confined) return { enableProjectConfig: false, allowProjectStdio: false };
 	const configured = settings.getGlobal("mcp.enableProjectConfig");
 	if (configured === true) return { enableProjectConfig: true, allowProjectStdio: true };
 	if (configured === false) return { enableProjectConfig: false, allowProjectStdio: false };
@@ -1834,6 +1871,20 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	// Default factory-created managers remain on the existing fresh bootstrap path.
 	const suppliedSessionManager = options.sessionManager;
 	if (suppliedSessionManager) {
+		// A confined manager may come from a resumed transcript rather than a confined create;
+		// either way it is refused where confinement cannot run, before anything is written.
+		if (suppliedSessionManager.isFilesystemConfined()) {
+			assertConfinementSupported();
+			const refusal = confinedStoragePlacementRefusal(suppliedSessionManager.getCwd(), {
+				sessionDir: suppliedSessionManager.getSessionDir() || undefined,
+				sessionFile: suppliedSessionManager.getSessionFile(),
+				agentDir,
+				mcpConfigPath: explicitMcpConfigPath,
+				// Resolved as the extension loader resolves them.
+				extensionPaths: (options.additionalExtensionPaths ?? []).map(extension => resolvePath(extension, cwd)),
+			});
+			if (refusal) throw new Error(refusal);
+		}
 		// Enforce's refusal comes before the pending rewrite below, the first write to the transcript.
 		// The caller's manager stays the caller's: it holds no claim for a refused session.
 		const suppliedClaims = sessionClaimSetOf(suppliedSessionManager);
@@ -1854,7 +1905,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	}
 	const settingsPromise =
 		options.settings === undefined
-			? logger.time("settings", Settings.loadForScope, { cwd, agentDir })
+			? logger.time("settings", Settings.loadForScope, {
+					cwd,
+					agentDir,
+					// A confined root is model-writable, so its settings layer must not configure the host.
+					projectSettings: suppliedSessionManager?.isFilesystemConfined() !== true,
+				})
 			: Promise.resolve(options.settings);
 	type StartupValue<T> = { ok: true; value: T } | { ok: false; error: unknown };
 	const captureStartupValue = <T>(pending: Promise<T>): Promise<StartupValue<T>> =>
@@ -2055,7 +2111,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		localProtocolOverrideReleased = true;
 		disposeLocalProtocolOverride?.();
 	};
-	const enableLsp = options.enableLsp ?? true;
 	let authStorageClosed = false;
 	let credentialScopeId: string | undefined;
 	let credentialScopeLeased = false;
@@ -2195,8 +2250,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			totalLines: 0,
 			agentsMdFiles: [],
 		};
-		// With no ignore file read, no scan either; see `skipIgnoreFiles`.
-		const noWorkspaceScan = trustedPromptOnly || options.skipIgnoreFiles === true;
+		// With no ignore file read, no scan either; see `skipIgnoreFiles`. A confined root is
+		// not scanned either: the host walker opens directories and ignore files by pathname,
+		// so a directory swapped for an outside symlink would list outside the root.
+		const noWorkspaceScan =
+			trustedPromptOnly ||
+			options.skipIgnoreFiles === true ||
+			suppliedSessionManager?.isFilesystemConfined() === true;
 		let workspaceTreePromise: Promise<WorkspaceTree> = options.workspaceTree
 			? Promise.resolve(options.workspaceTree)
 			: workspaceTreeMode === "lazy" || noWorkspaceScan
@@ -2209,13 +2269,21 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Independent discoveries that depend only on cwd/agentDir — kicked off in parallel and awaited
 		// at their respective consumer sites. Their work can overlap with model resolution, secret loading,
 		// session-context build, tool creation, MCP discovery, and extension discovery.
+		// Explicit content is caller-owned; automatic providers are not pinned to
+		// the confinement root and must not run for confined sessions.
 		const contextFilesResultPromise = options.contextFiles
 			? Promise.resolve({ contextFiles: options.contextFiles, warnings: [] })
-			: logger.time("discoverContextFiles", loadContextFilesResultInternal, { cwd, agentDir, profileAuthority });
+			: suppliedSessionManager?.isFilesystemConfined()
+				? Promise.resolve({ contextFiles: [], warnings: [] })
+				: logger.time("discoverContextFiles", loadContextFilesResultInternal, { cwd, agentDir, profileAuthority });
 		contextFilesResultPromise.catch(() => {});
 		const promptTemplatesPromise = options.promptTemplates
 			? Promise.resolve(options.promptTemplates)
-			: logger.time("discoverPromptTemplates", discoverPromptTemplates, cwd, agentDir);
+			: logger.time("discoverPromptTemplates", loadPromptTemplatesInternal, {
+					cwd,
+					agentDir,
+					includeProject: !suppliedSessionManager?.isFilesystemConfined(),
+				});
 		promptTemplatesPromise.catch(() => {});
 		const slashCommandsPromise = options.slashCommands ? Promise.resolve(options.slashCommands) : Promise.resolve([]);
 		slashCommandsPromise.catch(() => {});
@@ -2246,6 +2314,20 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				});
 			}));
 		liveSessionManager = sessionManager;
+		// List the root before anything runs host git: a resumed root may already hold
+		// git config that an earlier confined session wrote. Its identity is pinned here,
+		// before the model runs, and every tool, shell profile, and walk worker of the
+		// session checks against that pin; a root that cannot be pinned starts nothing.
+		if (sessionManager.isFilesystemConfined()) WorkspaceConfinement.forRoot(sessionManager.getCwd()).verifiedRoot();
+		// Project plugins run with the language server's authority, outside the shell sandbox.
+		const enableLsp = !sessionManager.isFilesystemConfined() && (options.enableLsp ?? true);
+		const includeProjectPlugins = !sessionManager.isFilesystemConfined();
+		// A confined session loads no GJC plugin bundle at all (tools, hooks, system
+		// appendices, MCP servers), project or user scope: the user's own install is
+		// an operator grant that still runs outside the sandbox with the operator's
+		// authority, and no CLI/SDK option names a specific plugin for this launch
+		// the way `--mcp-config`/`--extension` name a specific file or path.
+		const loadInstalledPlugins = options.loadGjcPlugins !== false && includeProjectPlugins;
 		// The claim gate for the manager created here (a supplied one was checked on entry): `create`
 		// claims its fresh id in the background, and enforce refuses a failed claim now, before any
 		// write. The manager is ours, so it is closed; `create` wrote nothing.
@@ -2917,6 +2999,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		} else if (settings.get("skills.enabled")) {
 			const skillsResult = await logger.time("discoverSkills", loadSkills, {
 				...settings.getGroup("skills"),
+				...confinedSkillScope(sessionManager),
 				agentDir,
 				profileAuthority,
 				cwd,
@@ -2944,7 +3027,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const rulesResult =
 				options.rules !== undefined
 					? { items: options.rules, warnings: undefined }
-					: await loadCapability<Rule>(ruleCapability.id, { cwd, agentDir, profileAuthority, settings });
+					: await loadCapability<Rule>(ruleCapability.id, {
+							cwd,
+							agentDir,
+							profileAuthority,
+							settings,
+							// A confined root and its ancestors must not inject rules.
+							excludeProjectLevel: sessionManager.isFilesystemConfined(),
+						});
 			const rulebookRules: Rule[] = [];
 			const alwaysApplyRules: Rule[] = [];
 			for (const rule of rulesResult.items) {
@@ -3216,11 +3306,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const nextCwdCapturing: string[] = [];
 			const nextPluginToolNames: string[] = [];
 			const nextCustomTools: CustomTool[] = [];
-			if (options.loadGjcPlugins !== false) {
+			if (loadInstalledPlugins) {
 				try {
-					const declarations = await getGjcPluginToolDeclarations(to);
+					const declarations = await getGjcPluginToolDeclarations(to, { includeProject: includeProjectPlugins });
 					const pluginToolResult = await loadAlwaysOnPluginTools({
 						cwd: to,
+						includeProject: includeProjectPlugins,
 						// A captured name is free only while the outgoing cwd still owns its registry entry:
 						// its MCP tool or the exact plugin object. Any other owner keeps the name reserved.
 						reservedToolNames: session.getAllToolNames().filter(name => {
@@ -3250,7 +3341,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				ownedMcpManagerTools = [];
 				publishOwnedMcpTools = false;
 				let nextManager: MCPManager | undefined;
-				const projectMcp = nativeProjectMcpAutoload(settings);
+				const confinedMcp = session.sessionManager.isFilesystemConfined();
+				const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp);
 				try {
 					// `--no-mcp` covers the whole session: a rescope must not autoload the
 					// target's conventional configs after startup skipped them.
@@ -3263,9 +3355,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 									autoloadOnly: true,
 									nativeOnly: true,
 									settings,
+									confined: confinedMcp,
 								});
 					omitUnapprovedProjectStdio(loaded.configs, loaded.sources, projectMcp.allowProjectStdio);
-					const { configs: pluginConfigs } = await buildPluginMcpConfigs({ cwd: to });
+					const { configs: pluginConfigs } = loadInstalledPlugins
+						? await buildPluginMcpConfigs({ cwd: to, includeProject: includeProjectPlugins })
+						: { configs: {} };
 					const pluginNames = new Set(Object.keys(pluginConfigs));
 					const mergedConfigs = { ...loaded.configs, ...pluginConfigs };
 					const mergedSources = {
@@ -3293,6 +3388,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
 								toolCacheServerNames: conventionalCacheServerNames,
 								allowUntrustedProjectStdio: projectMcp.allowProjectStdio,
+								confined: confinedMcp,
 							},
 						);
 						nextManager.setAuthStorage(authStorage);
@@ -3448,6 +3544,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			get cwd() {
 				return sessionManager.getCwd();
 			},
+			get filesystemRoot() {
+				return sessionManager.isFilesystemConfined() ? sessionManager.getCwd() : undefined;
+			},
+			get confineNetworkMode() {
+				return sessionManager.isFilesystemConfined() ? (options.confineNetwork ?? "none") : undefined;
+			},
 			hasUI: options.hasUI ?? false,
 			profileAuthority,
 			workflowGateEligible: true,
@@ -3500,7 +3602,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			(options.bashAllowedPrefixes ?? []).length === 0 &&
 			!options.mcpManager &&
 			explicitMcpConfigPath === undefined &&
-			options.workspaceTree === undefined
+			options.workspaceTree === undefined &&
+			// SessionManager.moveTo refuses a confined session (CONFINED_SESSION_MOVE_ERROR).
+			!sessionManager.isFilesystemConfined()
 				? {
 						rescopeSessionCwd: (() => {
 							let moveConsumed = false;
@@ -3911,7 +4015,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const localProtocolOptions = getLocalProtocolOptions();
 		if (!options.parentTaskPrefix) {
 			setActiveSkills(skills);
-			setActiveRules(sessionRules);
+			setActiveRules(
+				sessionRules,
+				sessionManager.isFilesystemConfined()
+					? WorkspaceConfinement.forRoot(sessionManager.getCwd()).root
+					: undefined,
+			);
 			// Claim process-cwd authority for the FIRST top-level session launched at
 			// the process cwd. A later sibling launched at the same root does not get
 			// the claim, so its rescope leaves process-global state (chdir,
@@ -4021,7 +4130,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Registry load performs v1-to-v2 metadata migration without importing
 		// plugin implementations. Keep this declaration phase before any subskill
 		// tool activation so an entry cannot be live on both paths.
-		const gjcToolDeclarations = trustedPromptOnly ? undefined : await getGjcPluginToolDeclarations(cwd);
+		const gjcToolDeclarations = trustedPromptOnly
+			? undefined
+			: await getGjcPluginToolDeclarations(cwd, { includeProject: includeProjectPlugins });
 
 		const gjcSubskillToolContext = options.gjcSubskillToolContext;
 		if (gjcSubskillToolContext?.parent.trim() && gjcSubskillToolContext.phase.trim()) {
@@ -4031,6 +4142,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				parent: gjcSubskillToolContext.parent,
 				phase: gjcSubskillToolContext.phase,
 				reservedToolNames: getReservedSubskillToolNames(),
+				includeProject: includeProjectPlugins,
 			});
 			if (pluginTools.length > 0) {
 				customTools.push(...pluginTools);
@@ -4048,6 +4160,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					parent: skill.name,
 					phase,
 					reservedToolNames: getReservedSubskillToolNames(),
+					includeProject: includeProjectPlugins,
 				});
 				if (pluginTools.length > 0) {
 					customTools.push(...pluginTools);
@@ -4063,7 +4176,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		let gjcActivationGeneration = 0;
 		if (!trustedPromptOnly) {
 			try {
-				gjcActivationGeneration = gjcActivationGenerationFor(await currentActivationFingerprint({ cwd }));
+				gjcActivationGeneration = gjcActivationGenerationFor(
+					await currentActivationFingerprint({ cwd, includeProject: includeProjectPlugins }),
+				);
 			} catch (error) {
 				// Without a readable activation generation no snapshot can be proven
 				// current, so publish nothing rather than a snapshot consumers cannot
@@ -4077,12 +4192,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Always-on GJC plugin bundle tools (validated registry surfaces). This is
 		// additive and a no-op when no plugins are installed for the cwd. Surfaces
 		// are hash-verified and collision-checked; declared names are authoritative.
-		if (options.loadGjcPlugins !== false) {
+		if (loadInstalledPlugins) {
 			try {
 				const pluginToolResult = await loadAlwaysOnPluginTools({
 					cwd,
 					reservedToolNames: [...getReservedSubskillToolNames(), ...customTools.map(tool => tool.name)],
 					declarations: gjcToolDeclarations,
+					includeProject: includeProjectPlugins,
 				});
 				if (pluginToolResult.tools.length > 0) {
 					customTools.push(...pluginToolResult.tools);
@@ -4298,6 +4414,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (explicitMcpConfigPath !== undefined) {
 			const owned = new MCPManager(cwd, null, {
 				toolsOnly: true,
+				confined: sessionManager.isFilesystemConfined(),
 				sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
 				...(lifecycleMcpStartupTimeoutMs !== undefined
 					? { maxStartupTimeoutMs: lifecycleMcpStartupTimeoutMs }
@@ -4341,7 +4458,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// `--mcp-config` exact-file sessions never reach here. The owned manager's
 			// tools are surfaced as always-on custom tools (like plugin MCPs), so an
 			// ordinary session exposes them without needing MCP discovery mode.
-			const projectMcp = nativeProjectMcpAutoload(settings);
+			const confinedMcp = sessionManager.isFilesystemConfined();
+			const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp);
 			let conventionalConfigs: Record<string, MCPServerConfig> = {};
 			let conventionalSources: Record<string, SourceMeta> = {};
 			if (options.enableMcpAutoload !== false) {
@@ -4361,6 +4479,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						// `.gjc`, not implicit competing runtime authorities.
 						nativeOnly: true,
 						settings,
+						// A confined session autoloads neither native scope: the user's own
+						// `~/.gjc/agent/mcp.json` is an operator grant that still runs, and
+						// whose tools are still called, outside the sandbox.
+						confined: confinedMcp,
 					});
 					omitUnapprovedProjectStdio(loaded.configs, loaded.sources, projectMcp.allowProjectStdio);
 					conventionalConfigs = loaded.configs;
@@ -4383,7 +4505,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// tools are surfaced as always-on tools rather than gated behind MCP
 			// selection.
 			try {
-				const { configs, quarantine, serverProvenance: pluginMcpProvenance } = await buildPluginMcpConfigs({ cwd });
+				const {
+					configs,
+					quarantine,
+					serverProvenance: pluginMcpProvenance,
+				} = loadInstalledPlugins
+					? await buildPluginMcpConfigs({ cwd, includeProject: includeProjectPlugins })
+					: { configs: {}, quarantine: [], serverProvenance: new Map() };
 				for (const q of quarantine) {
 					gjcFindings.add({
 						identity: q.identity,
@@ -4436,6 +4564,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
 							toolCacheServerNames: conventionalCacheServerNames,
 							allowUntrustedProjectStdio: projectMcp.allowProjectStdio,
+							confined: confinedMcp,
 							...(maxPluginMcpStartupWaitMs === undefined
 								? {}
 								: { maxStartupTimeoutMs: maxPluginMcpStartupWaitMs }),
@@ -4546,7 +4675,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (customTools.length > 0) {
 			inlineExtensions.push(createCustomToolsExtension(omitPluginMcpNameShadows(customTools)));
 		}
-		if (!options.disableExtensionDiscovery) {
+		if (!options.disableExtensionDiscovery && !sessionManager.isFilesystemConfined()) {
 			try {
 				const hookExtensions = await discoverAndLoadHookExtensions(options.hookPaths ?? [], cwd);
 				discoveredHookExtensions.push(...hookExtensions.factories);
@@ -4560,11 +4689,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		// Always-on constrained plugin hooks (validated registry surfaces). Additive
 		// and a no-op without installed plugins; the loader denies all dangerous APIs.
-		if (options.loadGjcPlugins !== false) {
+		if (loadInstalledPlugins) {
 			try {
 				const pluginHookResult = await loadConstrainedPluginHooks({
 					cwd,
 					activationGeneration: gjcActivationGeneration,
+					includeProject: includeProjectPlugins,
 				});
 				if (pluginHookResult.hooks.length > 0) {
 					inlineExtensions.push(createPluginHooksExtension(pluginHookResult.hooks));
@@ -4620,22 +4750,30 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			getConfig: () => getNotificationConfig(settings),
 			spawnedByGjc,
 		});
+		// A confined session hosts no SDK endpoint: its token file lands under the root, where
+		// the sandbox can read it, and the endpoint drives the unsandboxed host. Lifecycle hosts
+		// refuse confined sessions before they get here (CONFINE_LIFECYCLE_HOST_ERROR).
+		const sdkEndpointAllowed = !sessionManager.isFilesystemConfined();
 		// Lifecycle hosts need the SDK identity stream even when the controller
 		// above denies managed delivery. Never grant controller eligibility here.
-		const notificationsExtensionEligible = Boolean(
-			lifecycleStartupCapability ||
-				(notificationHostEligible &&
-					shouldRegisterGenericNotificationsExtension({
-						env: notificationRegistrationEnv,
-						cfg: notificationCfg,
-						taskDepth,
-						parentTaskPrefix: options.parentTaskPrefix,
-						currentAgentType: options.currentAgentType,
-						spawnedByGjc,
-					})),
-		);
+		const notificationsExtensionEligible =
+			sdkEndpointAllowed &&
+			Boolean(
+				lifecycleStartupCapability ||
+					(notificationHostEligible &&
+						shouldRegisterGenericNotificationsExtension({
+							env: notificationRegistrationEnv,
+							cfg: notificationCfg,
+							taskDepth,
+							parentTaskPrefix: options.parentTaskPrefix,
+							currentAgentType: options.currentAgentType,
+							spawnedByGjc,
+						})),
+			);
 		const sdkHostEligible =
-			shouldHostSdk(notificationCfg, isTopLevelSdkSession) && (options.sdkHostModeSupported ?? true);
+			sdkEndpointAllowed &&
+			shouldHostSdk(notificationCfg, isTopLevelSdkSession) &&
+			(options.sdkHostModeSupported ?? true);
 		const ownerEndpointGeneration = masterModeContext
 			? createOwnerEndpointGenerationTracker(
 					masterModeContext.ownerSessionId,
@@ -4890,26 +5028,30 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Discovery must never block session creation: a filesystem or plugin-registry
 		// failure degrades to the explicit paths and then to no extensions at all, and
 		// the failure stays observable in `extensionsResult.errors`.
+		// A confined session loads no discovered extension module: no native user-scope
+		// module, installed-plugin extension entry point, or user/global `extensions`
+		// setting is an operator grant named for this launch. Only `additionalExtensionPaths`
+		// (CLI `--extension`/`-e`, or an SDK caller's explicit option) still loads, the same
+		// opt-out `disableExtensionDiscovery` already gives every caller.
+		const skipExtensionDiscovery = options.disableExtensionDiscovery || sessionManager.isFilesystemConfined();
 		const loadStartupExtensions = async (): Promise<LoadExtensionsResult> => {
 			try {
-				return options.disableExtensionDiscovery
+				return skipExtensionDiscovery
 					? await loadExtensions(explicitExtensionPaths, cwd, eventBus)
 					: await discoverAndLoadExtensions(
 							[...explicitExtensionPaths, ...extensionsSettingPaths],
 							cwd,
 							eventBus,
 							settings.get("disabledExtensions"),
-							{ agentDir, profileAuthority, settings },
+							{ agentDir, profileAuthority, settings, includeProject: includeProjectPlugins },
 						);
 			} catch (error) {
 				logger.warn(
-					options.disableExtensionDiscovery
-						? "Failed to load extension modules"
-						: "Failed to discover extension modules",
+					skipExtensionDiscovery ? "Failed to load extension modules" : "Failed to discover extension modules",
 					{ error: safeErrorForLog(error) },
 				);
 				const failure = { path: "<extension-discovery>", error: safeErrorDescription(error) };
-				if (options.disableExtensionDiscovery) {
+				if (skipExtensionDiscovery) {
 					return { extensions: [], errors: [failure], runtime: new ExtensionRuntime() };
 				}
 				try {
@@ -5445,7 +5587,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 
 		const reloadSshTool = async (): Promise<AgentTool | null> => {
-			if (!requestedToolNameSet.has("ssh")) return null;
+			// `ssh` is withheld from a confined session (CONFINED_SESSION_TOOL_NAMES).
+			if (!requestedToolNameSet.has("ssh") || sessionManager.isFilesystemConfined()) return null;
 			const { loadSshTool } = await import("../tools/ssh");
 			const sshTool = (await loadSshTool({
 				...toolSession,
@@ -5471,6 +5614,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			getToolContext: () => toolContextStore.getContext(),
 			emitEvent: event => cursorEventEmitter?.(event),
 			createEventEmitter: () => agent.createExternalEventEmitterForCurrentRun(),
+			filesystemRoot: () => (sessionManager.isFilesystemConfined() ? sessionManager.getCwd() : undefined),
 		});
 
 		const repeatToolDescriptions = settings.get("repeatToolDescriptions");
@@ -5546,12 +5690,24 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				: undefined;
 
 			const browserBackend = resolveBrowserBackend(settings);
+			const confinementNotice = sessionManager.isFilesystemConfined()
+				? [
+						"This session is confined to its current working directory and descendants.",
+						"Do not read, write, search, or run commands against a parent directory or any other path outside that root.",
+						"On macOS the shell process is sandboxed to that root, so command text cannot read or write outside it either.",
+					].join(" ")
+				: undefined;
 			const appendPrompt =
-				[memoryInstructions, browserBackend.developerInstructions].filter(Boolean).join("\n\n") || undefined;
+				[memoryInstructions, browserBackend.developerInstructions, confinementNotice]
+					.filter(Boolean)
+					.join("\n\n") || undefined;
 			let pluginSystemAppendices = "";
-			if (options.loadGjcPlugins !== false) {
+			if (loadInstalledPlugins) {
 				try {
-					pluginSystemAppendices = await renderAlwaysOnSystemAppendices({ cwd: getLiveCwd() });
+					pluginSystemAppendices = await renderAlwaysOnSystemAppendices({
+						cwd: getLiveCwd(),
+						includeProject: includeProjectPlugins,
+					});
 				} catch (error) {
 					gjcProducersComplete = false;
 					logger.warn("Failed to render GJC plugin system appendices", { error: safeErrorForLog(error) });
@@ -6294,14 +6450,17 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (deferredMcpTurnReady) void deferredMcpTurnReady.promise.catch(() => {});
 
 		const listDeclaredSessionMcpServers = async (): Promise<SessionMcpDeclaredServer[]> => {
-			const projectMcp = nativeProjectMcpAutoload(settings);
-			const loaded = await loadAllMCPConfigs(session?.sessionManager.getCwd() ?? cwd, {
+			const currentSessionManager = session?.sessionManager ?? sessionManager;
+			const currentConfinedMcp = currentSessionManager.isFilesystemConfined();
+			const projectMcp = nativeProjectMcpAutoload(settings, currentConfinedMcp);
+			const loaded = await loadAllMCPConfigs(currentSessionManager.getCwd(), {
 				agentDir,
 				enableProjectConfig: projectMcp.enableProjectConfig,
 				autoloadOnly: false,
 				includeDisabled: true,
 				nativeOnly: true,
 				settings,
+				confined: currentConfinedMcp,
 			});
 			// omitUnapprovedProjectStdio deletes the source entry too; keep a copy so
 			// an unapproved server can still be reported as disabled.
@@ -6425,6 +6584,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			agent,
 			thinkingLevel,
 			sessionManager,
+			confineNetworkMode: sessionManager.isFilesystemConfined() ? (options.confineNetwork ?? "none") : undefined,
 			settings,
 			trustedPromptOnly,
 			requiredMaintenanceModel: options.requiredMaintenanceModel,
@@ -6465,6 +6625,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							} else {
 								const reloaded = await loadSkills({
 									...settings.getGroup("skills"),
+									...confinedSkillScope(sessionManager),
 									agentDir,
 									profileAuthority,
 									cwd: reloadCwd,

@@ -82,6 +82,7 @@ function createMockSession(
 		sessionManager: {
 			getHeader: () => undefined,
 			getCwd: () => import.meta.dir,
+			isFilesystemConfined: () => false,
 			getLeafId: () => manager.getLeafId(),
 			getBranch: () => manager.getBranch(),
 			getEntry: (id: string) => manager.getEntry(id),
@@ -162,6 +163,7 @@ function createPrintModeTrackingSession(
 		sessionManager: {
 			getHeader: () => header,
 			getCwd: () => import.meta.dir,
+			isFilesystemConfined: () => false,
 			getLeafId: () => manager.getLeafId(),
 			getBranch: () => manager.getBranch(),
 			getEntry: (id: string) => manager.getEntry(id),
