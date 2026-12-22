@@ -2304,7 +2304,6 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 		}
 		hello.capabilities.extend([
 			capabilities::PARENT_CAPABILITY_VERIFY_V1.to_owned(),
-			capabilities::INHERITED_CONTEXT_INSTALL_V1.to_owned(),
 			capabilities::INHERITED_CONTEXT_INSTALL_V2.to_owned(),
 		]);
 	}
@@ -4392,7 +4391,7 @@ mod tests {
 				.any(|cap| cap == capabilities::PARENT_CAPABILITY_VERIFY_V1)
 		);
 		assert!(
-			hello
+			!hello
 				.capabilities
 				.contains(&capabilities::INHERITED_CONTEXT_INSTALL_V1.into())
 		);

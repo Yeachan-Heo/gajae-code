@@ -6010,6 +6010,7 @@ export class AcpAgent implements AcpAgentHandlers {
 		}
 		const mapperOptions = {
 			cwd: record.cwd,
+			agentDir: this.#agentDir,
 			getToolArgs: (id: string) => record.toolArgs.get(id),
 			getMessageProgress: (message: unknown) => {
 				if (!object(message)) return undefined;
@@ -6817,7 +6818,7 @@ export class AcpAgent implements AcpAgentHandlers {
 					isError: true,
 				} as never,
 				id,
-				{ cwd, getToolArgs: () => tool.args },
+				{ cwd, agentDir: this.#agentDir, getToolArgs: () => tool.args },
 			)) {
 				const record = this.#sessions.get(id);
 				if (!record || record.adapter !== expectedAdapter) return undefined;
@@ -7089,7 +7090,11 @@ export class AcpAgent implements AcpAgentHandlers {
 							isError: message.isError === true,
 						} as never,
 						id,
-						{ cwd: record.cwd, getToolArgs: toolCallId => replayTools.get(toolCallId)?.args },
+						{
+							cwd: record.cwd,
+							agentDir: this.#agentDir,
+							getToolArgs: toolCallId => replayTools.get(toolCallId)?.args,
+						},
 					)) {
 						await this.#publishSessionUpdate(id, notification, adapter);
 					}

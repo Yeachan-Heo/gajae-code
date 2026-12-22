@@ -2736,6 +2736,22 @@ export class AuthStorage {
 		return undefined;
 	}
 
+	/** Validate a runtime credential selector before sealing it into a hosted child handoff. */
+	assertTransferableRuntimeCredentialSelector(
+		provider: string,
+		selector: AuthCredentialSelector,
+		owner?: object,
+	): void {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		this.#assertCredentialSelectorUsable(storageProvider, selector, owner);
+		const selected = this.#findCredentialBySelector(storageProvider, selector);
+		if (selected?.credential.type === "api_key" && isStoredApiKeyReference(selected.credential.key)) {
+			throw new Error(
+				"Hosted children require persisted auth login or sealed inherited runtime credentials without command-backed credentials.",
+			);
+		}
+	}
+
 	/** Whether this storage only permits persisted credentials for its bound provider. */
 	get persistedCredentialsRequired(): boolean {
 		return this.#persistedCredentialsRequired;

@@ -775,6 +775,45 @@ describe("private inherited context", () => {
 		}
 	});
 
+	it("rejects command-backed runtime credential selectors before hosted handoff", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-transferable-"));
+		const auth = await AuthStorage.create(path.join(root, "agent.db"));
+		try {
+			await auth.set("anthropic", [
+				{ type: "api_key", key: "!printf command-backed-secret" },
+				{
+					type: "oauth",
+					access: "access-safe",
+					refresh: "refresh-safe",
+					expires: Date.now() + 60 * 60_000,
+					email: "safe@example.test",
+				},
+			]);
+			const commandRow = auth.listCredentialInventory("anthropic").find(row => row.credentialKind === "api_key");
+			expect(commandRow).toBeDefined();
+			expect(() =>
+				auth.assertTransferableRuntimeCredentialSelector("anthropic", {
+					kind: "id",
+					value: String(commandRow!.id),
+				}),
+			).toThrow("without command-backed credentials");
+			expect(() =>
+				auth.assertTransferableRuntimeCredentialSelector("anthropic", {
+					kind: "email",
+					value: "safe@example.test",
+				}),
+			).not.toThrow();
+			auth.setRuntimeApiKey("openai", "literal-runtime-key");
+			expect(auth.exportRuntimeCredentialHandoff("openai")).toEqual({
+				kind: "api_key",
+				provider: "openai",
+				apiKey: "literal-runtime-key",
+			});
+		} finally {
+			auth.close();
+		}
+	});
+
 	it("seals large runtime API keys within the validated ciphertext ceiling", () => {
 		for (const size of [13 * 1024, 32_768]) {
 			const runtimeAuth = { kind: "api_key" as const, provider: "openai", apiKey: "a".repeat(size) };

@@ -1278,12 +1278,12 @@ pub mod capabilities {
 	/// Transport support for private parent enrollment verification, not
 	/// authority. Advertised only with a live raw frame consumer.
 	pub const PARENT_CAPABILITY_VERIFY_V1: &str = "parent_capability_verify_v1";
-	/// Private, credential-free inherited context installation on the owning
-	/// connection. Advertised only with a live raw frame consumer.
+	/// Legacy inherited context installation on the owning connection. Retained
+	/// for older brokers' frame validation but no longer advertised by hosts.
 	pub const INHERITED_CONTEXT_INSTALL_V1: &str = "inherited_context_install_v1";
 	/// Expanded inherited context installation (hosted lineage, runtime
-	/// credential handoff and client-only capabilities). V1 remains advertised
-	/// for older brokers; new brokers require this contract.
+	/// credential handoff and client-only capabilities). New brokers require
+	/// this contract; V1 is not advertised.
 	pub const INHERITED_CONTEXT_INSTALL_V2: &str = "inherited_context_install_v2";
 }
 

@@ -4976,6 +4976,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 			return undefined;
 		};
+		const assertTransferableRuntimeAuth = (runtimeAuth: InheritedRuntimeAuth): void => {
+			if (runtimeAuth.kind === "api_key") return;
+			authStorage.assertTransferableRuntimeCredentialSelector(
+				runtimeAuth.provider,
+				runtimeAuth.selector as AuthCredentialSelector,
+				modelRegistry.getAuthStorageOwner(),
+			);
+		};
 		const createParentGrant = async (cwdRoot: string): Promise<ParentCapabilityGrant> => {
 			const expectedSessionFile = sessionManager.getSessionFile();
 			return await createParentCapabilityGrant(
@@ -5001,7 +5009,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					)
 						throw new Error("Hosted children require trusted parent enrollment and transferable tools.");
 					const runtimeAuth = runtimeAuthForParent();
-					if (!runtimeAuth) {
+					if (runtimeAuth) {
+						assertTransferableRuntimeAuth(runtimeAuth);
+					} else {
 						authStorage.assertPersistedCredentialContext(
 							currentModel.provider,
 							session.credentialSessionId,
@@ -5106,12 +5116,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// A hosted child receives sealed runtime credentials only when its
 				// authenticated inherited context is installed after construction. The
 				// Broker challenge re-runs this credential check once that install exists.
-				if (parentSurface !== "hosted" && !runtimeAuthForParent()) {
-					authStorage.assertPersistedCredentialContext(
-						model.provider,
-						credentialSessionId,
-						modelRegistry.getAuthStorageOwner(),
-					);
+				if (parentSurface !== "hosted") {
+					const runtimeAuth = runtimeAuthForParent();
+					if (runtimeAuth) assertTransferableRuntimeAuth(runtimeAuth);
+					else
+						authStorage.assertPersistedCredentialContext(
+							model.provider,
+							credentialSessionId,
+							modelRegistry.getAuthStorageOwner(),
+						);
 				}
 			} catch {
 				parentCapabilityGrant.revoke();
