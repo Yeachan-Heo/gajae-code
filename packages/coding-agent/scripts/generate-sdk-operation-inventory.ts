@@ -11,6 +11,8 @@ const inventoryPath = process.env.GJC_SDK_OPERATION_INVENTORY
 
 /** Reviewed seams deliberately excluded from the public SDK operation surface. */
 const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
+	"agent_session:refreshHostTools":
+		"internal SDK host-tool provider installation seam backed by host_tools reverse leases; not an independent public SDK control operation",
 	"agent_session:waitForModelSelection": "internal selection barrier, not an independent SDK operation",
 	"agent_session:beginSkillSelectionWait": "interactive skill draft ownership during selection, not an SDK operation",
 	"agent_session:prepareCloseIfIdle":
@@ -86,6 +88,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"slash_command:tutorial": "visual/local-only onboarding selector, not a user-facing SDK control seam",
 	"slash_command:transcript": "visual/local-only transcript viewer, not a user-facing SDK control seam",
 	"slash_command:sessions": "visual/local-only sessions dashboard, not a user-facing SDK control seam",
+	"slash_command:modelpreset":
+		"interactive saved-profile selector; terminal-only handleTui surface is not dispatched through ACP or the public SDK",
 	"slash_command:star":
 		"local transcript-discovery metadata command; no SDK operation counterpart or runtime/retention authority",
 	"slash_command:unstar":

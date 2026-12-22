@@ -791,6 +791,14 @@ export interface DiscoverExtensionsOptions {
 	profileAuthority?: "default" | "custom";
 	/** Session settings whose provider policy applies to this load. */
 	settings?: Settings;
+	/**
+	 * Whether to read project-level plugin overrides and config when resolving
+	 * installed-plugin extension entry points. A confined session passes `false`
+	 * (`!sessionManager.isFilesystemConfined()`): a project `.gemini/plugin-overrides.json`
+	 * the model wrote could otherwise enable an extension entry point the user never
+	 * approved. Default: `true`.
+	 */
+	includeProject?: boolean;
 }
 
 /**
@@ -848,7 +856,7 @@ export async function discoverAndLoadExtensions(
 
 	// 2. Discover extension entry points from installed plugins
 	try {
-		addPaths(await getAllPluginExtensionPaths(cwd));
+		addPaths(await getAllPluginExtensionPaths(cwd, options.includeProject ?? true));
 	} catch (error) {
 		discoveryErrors.push({
 			path: "<plugin-registry>",

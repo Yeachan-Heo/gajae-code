@@ -226,6 +226,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			onSessionEvent: listener => session.subscribe(listener, { replayPendingFallbackSwitches: false }),
 			setSdkPermissionProvider: provider => session.setSdkPermissionProvider(provider),
 			setSdkClientBridge: bridge => session.setClientBridge(bridge),
+			setSdkHostTools: (tools, options) => session.refreshHostTools(tools ?? [], options),
 			getSdkClientControlOperations: () => getSdkClientControlOperations(session),
 			sdkControl: async (operation, input) => {
 				if (isAuthorizationControlOperation(operation))

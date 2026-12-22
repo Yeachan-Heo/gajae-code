@@ -1207,10 +1207,17 @@ export class AcpSdkAdapter {
 	}
 
 	#ownsReverseLease(connectionId: string, capability: string, leaseId: string): boolean {
+		// Readiness is per capability, not per batch. registerProvider only commits a
+		// lease after the session acknowledged it, and that acknowledgement is the
+		// session's promise that the capability is live. Requiring the batch-wide
+		// #providersActivated flag here dropped valid reverse requests for a lease the
+		// adapter had already acknowledged while a later provider in the same
+		// sequential activation batch was still registering (for example host_tools
+		// tools that were just published into AgentSession, or a permission/fs lease
+		// restored during a partial reclaim), leaving the model turn unresolved.
 		return (
 			this.#router !== undefined &&
 			this.#routerConnectionReady &&
-			this.#providersActivated &&
 			this.#connectionId === connectionId &&
 			this.#leases.get(capability) === leaseId
 		);
