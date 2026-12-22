@@ -310,7 +310,21 @@ await resolveAwsCredentials({ profile: "probe" });
 			const google = (file: string) => refusal({ PATH: "/usr/bin", GOOGLE_APPLICATION_CREDENTIALS: file });
 			expect(google(`${toSub}/../creds`)).toContain("GOOGLE");
 			expect(google("../elsewhere/creds")).toContain("is relative");
-			for (const name of ["AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "GOOGLE_APPLICATION_CREDENTIALS"]) {
+			for (const [name, value] of [
+				["PYTHONPATH", `/opt/lib:${root}`],
+				["NODE_OPTIONS", `--max-old-space-size=4096 --require=${root}/hook.js`],
+				["BUN_OPTIONS", `--preload ${root}/hook.js`],
+			]) {
+				expect(refusal({ PATH: "/usr/bin", [name]: value }), name).toContain(name);
+			}
+			expect(refusal({ PATH: "/usr/bin", ENV: "production", PYTHONPATH: "src:/opt/lib" })).toBeUndefined();
+			for (const name of [
+				"AWS_CONFIG_FILE",
+				"AWS_SHARED_CREDENTIALS_FILE",
+				"GOOGLE_APPLICATION_CREDENTIALS",
+				"ZDOTDIR",
+				"BASH_ENV",
+			]) {
 				expect(refusal({ PATH: "/usr/bin", [name]: path.join(root, "creds") })).toContain(name);
 				expect(refusal({ PATH: "/usr/bin", [name]: path.join(parent, "creds") })).toBeUndefined();
 			}
@@ -324,14 +338,20 @@ await resolveAwsCredentials({ profile: "probe" });
 			const outside = path.join(parent, "outside");
 			await fs.mkdir(path.join(agentDir, "skills"), { recursive: true });
 			await fs.mkdir(outside);
-			const refusal = () => confinedUserConfigRefusal(root, agentDir, home, path.join(home, ".gjc"));
+			const zdotdir = path.join(home, ".zsh");
+			const env = { XDG_CONFIG_HOME: path.join(home, "xdg"), ZDOTDIR: zdotdir };
+			const refusal = (directory = root) =>
+				confinedUserConfigRefusal(directory, agentDir, home, path.join(home, ".gjc"), env);
 			await fs.writeFile(path.join(agentDir, "config.yml"), "");
 			await fs.symlink(outside, path.join(agentDir, "skills", "kept-elsewhere"));
 			expect(refusal()).toBeUndefined();
 			for (const file of [
 				".gjc/agent/models.yml",
 				".gjc/agent/skills/mine/SKILL.md",
+				".gjc/agent/skills/runtime/SKILL.md",
 				".gjc/linked.yml",
+				".zsh/.zprofile",
+				"xdg/tmux/tmux.conf",
 				".zshrc",
 				".profile",
 				".some-other-tool",
@@ -352,9 +372,16 @@ await resolveAwsCredentials({ profile: "probe" });
 			expect(refusal()).toContain(path.join(home, ".aws", "config"));
 			await fs.unlink(path.join(home, ".aws"));
 			// The root may itself be where a program keeps its configuration.
-			expect(confinedUserConfigRefusal(path.join(home, ".config", "tmux"), agentDir, home, agentDir)).toContain(
-				"tmux.conf",
-			);
+			expect(refusal(path.join(home, ".config", "tmux"))).toContain("tmux.conf");
+			// A root beneath ~/.config may hold links of its own.
+			const editor = path.join(home, ".config", "editor");
+			await fs.mkdir(editor);
+			await fs.symlink("init", path.join(editor, "current"));
+			expect(refusal(editor)).toBeUndefined();
+			// A linked directory is listed as well.
+			await fs.symlink(path.join(root, "index.ts"), path.join(outside, "index.ts"));
+			expect(refusal()).toContain(path.join("kept-elsewhere", "index.ts"));
+			await fs.unlink(path.join(outside, "index.ts"));
 			await fs.symlink(root, path.join(home, "project"));
 			expect(refusal()).toBeUndefined();
 			// Files open by name in a directory that cannot be listed.

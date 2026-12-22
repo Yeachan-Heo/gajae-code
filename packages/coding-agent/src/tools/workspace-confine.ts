@@ -467,11 +467,34 @@ function confinedShellReadableLocation(candidate: string): string | undefined {
 	return undefined;
 }
 
-/** Files whose content picks a host command, or a file the host sends out, for cloud credentials. */
-const CREDENTIAL_FILE_VARIABLES = [
+/**
+ * Variables naming one file or directory that a program on the host takes credentials,
+ * settings or startup commands from.
+ */
+const HOST_PATH_VARIABLES = [
 	"AWS_CONFIG_FILE",
 	"AWS_SHARED_CREDENTIALS_FILE",
+	"BASH_ENV",
+	"GH_CONFIG_DIR",
+	"GIT_CONFIG_GLOBAL",
 	"GOOGLE_APPLICATION_CREDENTIALS",
+	"PYTHONHOME",
+	"PYTHONUSERBASE",
+	"ZDOTDIR",
+] as const;
+
+/**
+ * Variables whose value may contain paths that programs load code or settings from. Only
+ * the absolute ones are checked: configured commands do not start in the root, and `ENV`
+ * often holds a word such as `production`.
+ */
+const HOST_PATH_LIST_VARIABLES = [
+	"BUN_OPTIONS",
+	"ENV",
+	"NODE_OPTIONS",
+	"NODE_PATH",
+	"PYTHONPATH",
+	"XDG_CONFIG_HOME",
 ] as const;
 
 /**
@@ -596,6 +619,9 @@ const HOST_PROGRAMS = [
 	"osascript",
 	"pbcopy",
 	"pbpaste",
+	"pip",
+	"pip3",
+	"py",
 	"python",
 	"python3",
 	"sox",
@@ -605,26 +631,16 @@ const HOST_PROGRAMS = [
 ] as const;
 
 /**
- * Files in the home directory that gjc, a shell it starts, or a program in
- * {@link HOST_PROGRAMS} takes settings, commands or credentials from.
+ * Files in subdirectories of the home directory that gjc or a program in
+ * {@link HOST_PROGRAMS} takes settings, commands or credentials from. Links directly in the
+ * home directory, such as `~/.zshrc`, are found by listing it.
  */
 const HOME_CONFIG_FILES = [
 	".aws/config",
 	".aws/credentials",
-	".bash_login",
-	".bash_profile",
-	".bashrc",
 	".cursor/settings.json",
-	".env",
 	".gemini/settings.json",
-	".gitconfig",
-	".profile",
 	".ssh/config",
-	".tmux.conf",
-	".zlogin",
-	".zprofile",
-	".zshenv",
-	".zshrc",
 ] as const;
 
 /** The same for files beneath `~/.config`, which `XDG_CONFIG_HOME` may move for some programs. */
@@ -636,26 +652,29 @@ const XDG_CONFIG_FILES = [
 	"tmux/tmux.conf",
 ] as const;
 
-/** Directories holding only data gjc writes, often tens of thousands of files, and no configuration. */
-const GJC_DATA_DIRECTORIES = new Set(["blobs", "runtime", "sessions"]);
+/** Directories of the gjc and agent directories that hold only data gjc writes, often tens of thousands of files. */
+const GJC_DATA_DIRECTORIES = ["blobs", "runtime", "sessions"];
 
 /**
- * The links in `directory` down to `depth` levels, leaving out {@link GJC_DATA_DIRECTORIES}. Throws when a directory cannot be listed although
- * files in it can be opened.
+ * The links in `directory` down to `depth` levels, also through linked directories, but not
+ * beneath a path in `skipped`. Throws when a directory cannot be listed although files in it
+ * can be opened.
  */
-function linksIn(directory: string, depth: number): string[] {
+function linksIn(directory: string, depth: number, skipped: ReadonlySet<string> = new Set()): string[] {
 	let entries: fsSync.Dirent[];
 	try {
 		entries = fsSync.readdirSync(directory, { withFileTypes: true });
 	} catch (error) {
 		const { code } = error as NodeJS.ErrnoException;
-		if (code === "ENOENT" || code === "ENOTDIR" || searchDenied(directory)) return [];
+		if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP" || searchDenied(directory)) return [];
 		throw error;
 	}
 	return entries.flatMap(entry => {
 		const file = path.join(directory, entry.name);
-		if (entry.isSymbolicLink()) return [file];
-		return entry.isDirectory() && depth > 1 && !GJC_DATA_DIRECTORIES.has(entry.name) ? linksIn(file, depth - 1) : [];
+		const isLink = entry.isSymbolicLink();
+		const beneath =
+			depth > 1 && (isLink || entry.isDirectory()) && !skipped.has(file) ? linksIn(file, depth - 1, skipped) : [];
+		return isLink ? [file, ...beneath] : beneath;
 	});
 }
 
@@ -671,28 +690,41 @@ export function confinedUserConfigRefusal(
 	agentDir: string = getAgentDir(),
 	home: string = getTrustedHomeDir(),
 	configRoot: string = getConfigRootDir(),
+	env: Readonly<Record<string, string | undefined>> = process.env,
 ): string | undefined {
-	const xdgConfig = process.env.XDG_CONFIG_HOME;
-	const configHomes = [path.join(home, ".config"), ...(xdgConfig && path.isAbsolute(xdgConfig) ? [xdgConfig] : [])];
+	const configHomes = [path.join(home, ".config"), env.XDG_CONFIG_HOME].filter(
+		(directory): directory is string => directory !== undefined && path.isAbsolute(directory),
+	);
+	const gjcDirectories = [...new Set([configRoot, path.resolve(agentDir)])];
+	const data = new Set(
+		gjcDirectories.flatMap(directory => GJC_DATA_DIRECTORIES.map(name => path.join(directory, name))),
+	);
 	let file: string | undefined;
 	try {
-		file = [
-			...HOME_CONFIG_FILES.map(name => path.join(home, name)),
-			...configHomes.flatMap(directory => [
-				...XDG_CONFIG_FILES.map(name => path.join(directory, name)),
-				...linksIn(directory, 2),
-			]),
-			...linksIn(home, 1).filter(link => path.basename(link).startsWith(".")),
-			// Deep enough for `skills/<name>/SKILL.md` and `extensions/<name>/index.ts`.
-			...[...new Set([configRoot, path.resolve(agentDir)])].flatMap(directory => linksIn(directory, 3)),
-		].find(candidate => reachesRoot(root, candidate));
+		file =
+			[
+				...HOME_CONFIG_FILES.map(name => path.join(home, name)),
+				...configHomes.flatMap(directory => XDG_CONFIG_FILES.map(name => path.join(directory, name))),
+				// Deep enough for `skills/<name>/SKILL.md` and `extensions/<name>/index.ts`.
+				...gjcDirectories.flatMap(directory => linksIn(directory, 3, data)),
+			].find(candidate => reachesRoot(root, candidate)) ??
+			[
+				...linksIn(home, 1).filter(link => path.basename(link).startsWith(".")),
+				...configHomes.flatMap(directory => linksIn(directory, 2)),
+				...[env.ZDOTDIR, env.GH_CONFIG_DIR].flatMap(directory => (directory ? linksIn(directory, 1) : [])),
+				// A root beneath `~/.config` may hold links of its own.
+			].find(link => reachesRoot(root, link) && !reachesRoot(root, path.dirname(link)));
 	} catch (error) {
 		return `--confine refused: the user configuration cannot be checked for links into the confined directory ${root}: ${(error as Error).message}`;
 	}
 	return (
 		file &&
-		`--confine refused: ${file} is, or may resolve, in the confined directory ${root}, where the model could change configuration that is used outside the sandbox. If it is a link, replace it with a copy, or start gjc in another directory.`
+		`--confine refused: ${file} is in, or may resolve into, the confined directory ${root}, where the model could change configuration that is used outside the sandbox. If it is a link, replace it with a copy, or start gjc in another directory.`
 	);
+}
+
+function hostVariableRefusal(root: string, name: string, file: string): string {
+	return `--confine refused: ${name} (${file}) resolves, or may resolve, into the confined directory ${root}, where the model could change what programs outside the sandbox load or which credentials they use. Keep it outside ${root}, or unset ${name}.`;
 }
 
 /**
@@ -720,14 +752,17 @@ export function confinedHostEnvironmentRefusal(
 			return `--confine refused: ${program} is a link that resolves, or may resolve, into the confined directory ${root}, so the model could replace a program gjc runs outside the sandbox. Remove the link or its directory from PATH, and start again.`;
 		}
 	}
-	for (const name of CREDENTIAL_FILE_VARIABLES) {
+	for (const name of HOST_PATH_VARIABLES) {
 		const file = env[name]?.trim();
 		if (!file) continue;
 		if (!path.isAbsolute(file)) {
-			return `--confine refused: ${name} (${file}) is relative, so the file it names depends on the current directory. Write its full path.`;
+			return `--confine refused: ${name} (${file}) is relative, so what it names depends on the current directory. Write its full path.`;
 		}
-		if (!reachesRoot(root, file)) continue;
-		return `--confine refused: ${name} (${file}) resolves, or may resolve, into the confined directory ${root}, where the model could change which credentials command gjc runs or which file it sends. Keep it outside ${root}.`;
+		if (reachesRoot(root, file)) return hostVariableRefusal(root, name, file);
+	}
+	for (const name of HOST_PATH_LIST_VARIABLES) {
+		const file = env[name]?.split(/[\s:=,"']+/).find(part => path.isAbsolute(part) && reachesRoot(root, part));
+		if (file) return hostVariableRefusal(root, name, file);
 	}
 	return undefined;
 }
