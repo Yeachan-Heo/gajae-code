@@ -630,6 +630,11 @@ export function createSpawnSubstrateProvider(
 		try {
 			child = launchHeadless(spec, launchEnv);
 		} catch {
+			if (launchStateRoot !== undefined) {
+				const recoveryDirectory = launchRecoveryDirectory(launchStateRoot, spec.childSessionId);
+				await clearPendingLaunch(path.join(recoveryDirectory, PENDING_LAUNCH_FILE));
+				await fs.rmdir(recoveryDirectory).catch(() => undefined);
+			}
 			return {
 				ok: false as const,
 				code: "substrate_unavailable" as const,
