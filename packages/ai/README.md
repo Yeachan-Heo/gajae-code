@@ -476,6 +476,29 @@ for (const block of response.content) {
 }
 ```
 
+### Independent completions (completeBatch)
+
+Use `completeBatch` only for independent `completeSimple` calls. Keep dependent conversation turns and tool loops sequential.
+
+```typescript
+import { completeBatch, getModel, type CompletionBatchRequest } from "@gajae-code/ai";
+
+const model = getModel("openai", "gpt-5-mini");
+const requests: CompletionBatchRequest[] = ["Explain tides", "Explain rain", "Explain fog"].map(content => ({
+	model,
+	context: { messages: [{ role: "user", content, timestamp: Date.now() }] },
+}));
+const results = await completeBatch(requests, { concurrency: 2, shard: { index: 0, count: 2 } });
+// Original indices 0 and 2, even if 2 finishes first.
+for (const { index, result } of results) {
+	console.log(index, result.status === "fulfilled" ? result.value.stopReason : result.reason);
+}
+```
+
+Omit `shard` to process every request. Each shard selects `inputIndex % count === index` from the same ordered input. `concurrency` and `count` must be positive safe integers; `index` must be a safe integer from zero through `count - 1`. The concurrency limit applies **per shard invocation**, not across processes or providers. Two simultaneous shards with concurrency 2 can run four calls at once.
+
+Each result preserves the promise settlement of `completeSimple`: a returned message with `stopReason: "error"` or `"aborted"` is still fulfilled. A request's `options.signal` affects only that call. Aborting the batch `signal` stops scheduling, signals all active calls, and rejects with the abort reason after those calls settle.
+
 ### Provider-Specific Options (stream/complete)
 
 For fine-grained control, use the provider-specific options:
