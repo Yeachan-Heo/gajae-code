@@ -27,6 +27,8 @@ function normalizeRenderedText(text: string): string {
 
 let testTheme = await loadTestTheme();
 
+const MODEL_CURSOR = "›";
+
 const defaultModel = model("provider-a", "default");
 const alternateModel = model("provider-a", "alternate");
 const aliasModel = model("provider-b", "org/flare-alias");
@@ -1473,7 +1475,7 @@ describe("model selector profiles", () => {
 		setThemeInstance(testTheme);
 		const frameHeight = selector.render(110).length;
 		const renderWide = () => normalizeRenderedText(selector.render(110).join("\n"));
-		const cursor = theme.nav.cursor;
+		const cursor = MODEL_CURSOR;
 		const countOf = (text: string, needle: string) => text.split(needle).length - 1;
 
 		selector.handleInput("\x1bOQ");
@@ -1834,7 +1836,7 @@ describe("model selector profiles", () => {
 				const content = splitRail(line)?.content;
 				if (content === undefined) continue;
 				const plain = Bun.stripANSI(content);
-				if (!plain.includes(theme.nav.cursor)) continue;
+				if (!plain.includes(MODEL_CURSOR)) continue;
 				const id = ids.find(candidate => plain.includes(candidate));
 				if (id) return id;
 			}
@@ -2223,7 +2225,7 @@ describe("model selector profiles", () => {
 			});
 		const rowIndex = (needle: string): number => contentLines().findIndex(line => line.includes(needle));
 		const selectedRowHas = (needle: string): boolean =>
-			contentLines().some(line => line.includes(theme.nav.cursor) && line.includes(needle));
+			contentLines().some(line => line.includes(MODEL_CURSOR) && line.includes(needle));
 
 		expect(rowIndex("provider-fail/failed-model")).toBeGreaterThanOrEqual(0);
 		expect(rowIndex("provider-fail/failed-model")).toBeLessThan(rowIndex("provider-normal/normal-model"));

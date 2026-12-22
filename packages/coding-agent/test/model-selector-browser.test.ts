@@ -16,7 +16,7 @@ const KEY = {
 	down: "\x1b[B",
 } as const;
 
-const ROLE_CURSOR = "›";
+const MODEL_CURSOR = "›";
 
 let previous: typeof theme;
 beforeEach(async () => {
@@ -29,12 +29,8 @@ function stripAnsiLines(rawLines: string[]): string[] {
 	return rawLines.map(line => Bun.stripANSI(line));
 }
 
-function cursorGlyphs(): string[] {
-	return [...new Set([ROLE_CURSOR, theme.nav.cursor])].filter(Boolean);
-}
-
 function countCursors(text: string): number {
-	return cursorGlyphs().reduce((count, glyph) => count + text.split(glyph).length - 1, 0);
+	return text.split(MODEL_CURSOR).length - 1;
 }
 
 function totalCursorCount(rawLines: string[]): number {
@@ -53,8 +49,7 @@ function railCursorLabels(rawLines: string[]): string[] {
 	for (const rawLine of rawLines) {
 		const rail = railCell(rawLine);
 		if (!rail || countCursors(rail.plain) === 0) continue;
-		let label = rail.plain;
-		for (const glyph of cursorGlyphs()) label = label.split(glyph).join("");
+		const label = rail.plain.split(MODEL_CURSOR).join("");
 		labels.push(label.trim());
 	}
 	return labels;

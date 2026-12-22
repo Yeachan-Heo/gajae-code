@@ -366,6 +366,10 @@ const RECENT_TAB = "RECENT";
 const ROLES_TAB = "ROLES";
 const MODEL_PAGE_SIZE = 10;
 
+function modelCursor(): string {
+	return theme.getSymbolPreset() === "ascii" ? ">" : "›";
+}
+
 const STATIC_PROVIDER_TABS: ProviderTabState[] = [
 	{ id: ALL_TAB, label: ALL_TAB },
 	{ id: CANONICAL_TAB, label: CANONICAL_TAB },
@@ -1564,7 +1568,7 @@ export class ModelSelectorComponent extends Container {
 					.slice(start, start + count)
 					.map((tab, i) =>
 						i + start === this.#activeTabIndex
-							? theme.fg("accent", `› ${tab.label}`)
+							? theme.fg("accent", `${modelCursor()} ${tab.label}`)
 							: theme.fg("dim", `  ${tab.label}`),
 					),
 			];
@@ -1717,7 +1721,7 @@ export class ModelSelectorComponent extends Container {
 				continue;
 			}
 			const active = entry.index === activeIndex;
-			const cursor = active && this.#browseFocused ? theme.fg("accent", "› ") : "  ";
+			const cursor = active && this.#browseFocused ? theme.fg("accent", `${modelCursor()} `) : "  ";
 			const labelColor = !entry.available ? "dim" : active ? "accent" : "text";
 			const label = theme.fg(labelColor, truncateToWidth(entry.label, 17));
 			lines.push(`${cursor}${active ? theme.bold(label) : label}`);
@@ -1729,7 +1733,7 @@ export class ModelSelectorComponent extends Container {
 	#renderModelListBounded(width: number, height: number): string[] {
 		if (this.#pendingActionItem || this.#pendingThinkingChoice) {
 			const lines = this.#listContainer.render(width);
-			const selected = lines.findIndex(line => Bun.stripANSI(line).trimStart().startsWith(theme.nav.cursor));
+			const selected = lines.findIndex(line => Bun.stripANSI(line).trimStart().startsWith(modelCursor()));
 			const start = Math.max(0, Math.min(selected - Math.floor(height / 2), lines.length - height));
 			return lines.slice(start, start + height);
 		}
@@ -1845,7 +1849,7 @@ export class ModelSelectorComponent extends Container {
 					: `  ${row.role.name === "image" ? "alt" : "retry"} ${row.index}`;
 			const roleLabel = truncateToWidth(rawLabel, 11);
 			const pad = " ".repeat(Math.max(1, 11 - visibleWidth(roleLabel)));
-			const cursor = selected ? theme.fg("accent", "› ") : "  ";
+			const cursor = selected ? theme.fg("accent", `${modelCursor()} `) : "  ";
 			lines.push(`${cursor}${theme.fg(selected ? "accent" : "text", `${roleLabel}${pad}${label}`)}`);
 		}
 		if (indicator) lines.push(indicator);
@@ -1933,7 +1937,7 @@ export class ModelSelectorComponent extends Container {
 			lines.push(
 				theme.fg(
 					selected ? "accent" : "text",
-					truncateToWidth(`${selected ? "›" : " "} ${roleLabel}${pad}${label}`, width),
+					truncateToWidth(`${selected ? modelCursor() : " "} ${roleLabel}${pad}${label}`, width),
 				),
 			);
 		}
@@ -3563,7 +3567,7 @@ export class ModelSelectorComponent extends Container {
 	#formatPresetRowLine(row: PresetLandingRow, index: number): string {
 		const selected = index === this.#presetCursor;
 		const focusedSelected = selected && !this.#browseFocused;
-		const prefix = focusedSelected ? theme.fg("accent", `${theme.nav.cursor} `) : "  ";
+		const prefix = focusedSelected ? theme.fg("accent", `${modelCursor()} `) : "  ";
 		if (row.kind === "smartRouting") {
 			const stale = this.#smartRoutingIsStale();
 			const label = this.#smartRoutingUnknown()
@@ -3657,7 +3661,7 @@ export class ModelSelectorComponent extends Container {
 				const label = actionLabels[i] ?? "";
 				const selected = i === this.#presetScopeIndex;
 				const focusedSelected = selected && !this.#browseFocused;
-				const prefix = focusedSelected ? theme.fg("accent", `${theme.nav.cursor} `) : "  ";
+				const prefix = focusedSelected ? theme.fg("accent", `${modelCursor()} `) : "  ";
 				actions.push(fit(`${prefix}${focusedSelected ? theme.fg("accent", label) : label}`));
 			}
 		}
@@ -3965,7 +3969,7 @@ export class ModelSelectorComponent extends Container {
 
 			let line = "";
 			if (providerDim.dimmed) {
-				const prefix = isSelected ? theme.fg("accent", `${theme.nav.cursor} `) : "  ";
+				const prefix = isSelected ? theme.fg("accent", `${modelCursor()} `) : "  ";
 				let content = isCanonicalTab
 					? `${item.id} [${canonicalItem?.variantCount ?? 0}] -> ${item.model.provider}/${item.model.id}${badgeText}`
 					: showProvider
@@ -3976,7 +3980,7 @@ export class ModelSelectorComponent extends Container {
 				if (providerDim.checking) content += " …";
 				line = `${prefix}${theme.fg("dim", content)}`;
 			} else if (isSelected) {
-				const prefix = theme.fg("accent", `${theme.nav.cursor} `);
+				const prefix = theme.fg("accent", `${modelCursor()} `);
 				if (isCanonicalTab) {
 					const variants = theme.fg("dim", ` [${canonicalItem?.variantCount ?? 0}]`);
 					const backing = theme.fg("dim", ` -> ${item.model.provider}/${item.model.id}`);
@@ -4123,7 +4127,7 @@ export class ModelSelectorComponent extends Container {
 		this.#listContainer.addChild(new Spacer(1));
 		const actionCount = this.#getActionCount(item.model);
 		for (let i = 0; i < actionCount; i++) {
-			const prefix = i === this.#selectedActionIndex ? theme.fg("accent", `${theme.nav.cursor} `) : "  ";
+			const prefix = i === this.#selectedActionIndex ? theme.fg("accent", `${modelCursor()} `) : "  ";
 			const role = GJC_MODEL_ASSIGNMENT_TARGET_IDS[i];
 			const label = role
 				? `Set as ${GJC_MODEL_ASSIGNMENT_TARGETS[role].tag ?? role.toUpperCase()} (${GJC_MODEL_ASSIGNMENT_TARGETS[role].name}) — now: ${this.#formatRoleBinding(role)}`
@@ -4223,7 +4227,7 @@ export class ModelSelectorComponent extends Container {
 		for (let i = 0; i < choice.levels.length; i++) {
 			const level = choice.levels[i];
 			const metadata = getThinkingLevelMetadata(level, choice.item.model);
-			const prefix = i === this.#selectedThinkingIndex ? theme.fg("accent", `${theme.nav.cursor} `) : "  ";
+			const prefix = i === this.#selectedThinkingIndex ? theme.fg("accent", `${modelCursor()} `) : "  ";
 			const label = `${metadata.label} — ${metadata.description}`;
 			this.#listContainer.addChild(
 				new Text(`${prefix}${i === this.#selectedThinkingIndex ? theme.fg("accent", label) : label}`, 0, 0),
