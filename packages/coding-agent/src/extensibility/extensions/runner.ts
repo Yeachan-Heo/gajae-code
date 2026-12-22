@@ -334,6 +334,7 @@ export class ExtensionRunner {
 	#getSdkClientControlOperationsFn: ExtensionContextActions["getSdkClientControlOperations"] = undefined;
 	#setSdkPermissionProviderFn: ExtensionContextActions["setSdkPermissionProvider"] = undefined;
 	#setSdkClientBridgeFn: ExtensionContextActions["setSdkClientBridge"] = undefined;
+	#setSdkHostToolsFn: ExtensionContextActions["setSdkHostTools"] = undefined;
 
 	#invokeSkillFn: ExtensionContextActions["invokeSkill"] = undefined;
 	#setPlanModeFn: ExtensionContextActions["setPlanMode"] = undefined;
@@ -493,6 +494,7 @@ export class ExtensionRunner {
 		this.#getSdkClientControlOperationsFn = contextActions.getSdkClientControlOperations;
 		this.#setSdkPermissionProviderFn = contextActions.setSdkPermissionProvider;
 		this.#setSdkClientBridgeFn = contextActions.setSdkClientBridge;
+		this.#setSdkHostToolsFn = contextActions.setSdkHostTools;
 
 		// Command context actions (optional, only for interactive mode)
 		if (commandContextActions) {
@@ -868,6 +870,7 @@ export class ExtensionRunner {
 				: {}),
 			setSdkPermissionProvider: provider => this.#setSdkPermissionProviderFn?.(provider),
 			setSdkClientBridge: bridge => this.#setSdkClientBridgeFn?.(bridge),
+			setSdkHostTools: (tools, options) => this.#setSdkHostToolsFn?.(tools, options),
 			sdkBindings: () => [
 				...(this.#cycleModelFn ? ["cycleModel"] : []),
 				...(this.#setModelProfileFn ? ["setModelProfile"] : []),
