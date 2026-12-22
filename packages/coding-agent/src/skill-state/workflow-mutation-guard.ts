@@ -3687,6 +3687,22 @@ function unquoteGitPatchPath(raw: string): string | null {
 	return out;
 }
 
+const GIT_WORKTREE_OVERRIDE_OPTIONS = new Set(["-C", "--git-dir", "--work-tree"]);
+const GIT_MUTATING_SUBCOMMANDS = new Set([
+	"checkout",
+	"cherry-pick",
+	"clean",
+	"merge",
+	"mv",
+	"rebase",
+	"reset",
+	"restore",
+	"revert",
+	"rm",
+	"stash",
+	"switch",
+	"am",
+]);
 const PATCH_APPLIER_OPTIONS_WITH_VALUE = new Set([
 	"-p",
 	"-C",
@@ -3931,14 +3947,10 @@ async function collectPatchApplicationWrites(
 			.map(cleanShellWord)
 			.filter(Boolean);
 		let index = 0;
-		let isApply = false;
+		let subcommand: string | undefined;
+		let worktreeOverride = false;
 		while (index < words.length) {
 			const word = words[index]!;
-			if (word === "apply") {
-				isApply = true;
-				index++;
-				break;
-			}
 			if (/^\w+=/.test(word)) {
 				index++;
 				continue;
@@ -3951,6 +3963,7 @@ async function collectPatchApplicationWrites(
 				word === "--namespace" ||
 				word === "--config-env"
 			) {
+				if (GIT_WORKTREE_OVERRIDE_OPTIONS.has(word)) worktreeOverride = true;
 				index += 2;
 				continue;
 			}
@@ -3958,42 +3971,110 @@ async function collectPatchApplicationWrites(
 				index++;
 				continue;
 			}
+			subcommand = word.toLowerCase();
+			index++;
 			break;
 		}
-		if (!isApply) continue;
-		targets.explicitMutation = true;
-		let directoryPrefix: string | undefined;
-		const patchFiles: string[] = [];
-		let expectsValue: string | undefined;
-		for (; index < words.length; index++) {
-			const word = words[index]!;
-			if (expectsValue) {
-				if (expectsValue === "--directory") directoryPrefix = word;
-				expectsValue = undefined;
-				continue;
+		if (subcommand === "apply") {
+			targets.explicitMutation = true;
+			let directoryPrefix: string | undefined;
+			const patchFiles: string[] = [];
+			let expectsValue: string | undefined;
+			for (; index < words.length; index++) {
+				const word = words[index]!;
+				if (expectsValue) {
+					if (expectsValue === "--directory") directoryPrefix = word;
+					expectsValue = undefined;
+					continue;
+				}
+				if (word === "--") {
+					patchFiles.push(...words.slice(index + 1));
+					break;
+				}
+				if (word === "--directory") {
+					expectsValue = "--directory";
+					continue;
+				}
+				if (word.startsWith("--directory=")) {
+					directoryPrefix = word.slice("--directory=".length);
+					continue;
+				}
+				if (PATCH_APPLIER_OPTIONS_WITH_VALUE.has(word)) {
+					expectsValue = word;
+					continue;
+				}
+				if (word.startsWith("-") || word.startsWith("<") || word.startsWith(">")) continue;
+				patchFiles.push(word);
 			}
-			if (word === "--") {
-				patchFiles.push(...words.slice(index + 1));
-				break;
-			}
-			if (word === "--directory") {
-				expectsValue = "--directory";
-				continue;
-			}
-			if (word.startsWith("--directory=")) {
-				directoryPrefix = word.slice("--directory=".length);
-				continue;
-			}
-			if (PATCH_APPLIER_OPTIONS_WITH_VALUE.has(word)) {
-				expectsValue = word;
-				continue;
-			}
-			if (word.startsWith("-") || word.startsWith("<") || word.startsWith(">")) continue;
-			patchFiles.push(word);
+			const files = patchFiles.filter(file => file !== "-");
+			const readsStdin = patchFiles.length === 0 || patchFiles.includes("-");
+			await collectPatchSourceTargets(command, masked, cwd, targets, directoryPrefix, files, readsStdin);
+			continue;
 		}
-		const files = patchFiles.filter(file => file !== "-");
-		const readsStdin = patchFiles.length === 0 || patchFiles.includes("-");
-		await collectPatchSourceTargets(command, masked, cwd, targets, directoryPrefix, files, readsStdin);
+		if (subcommand !== "clean" && !GIT_MUTATING_SUBCOMMANDS.has(subcommand ?? "")) continue;
+		targets.explicitMutation = true;
+		// A worktree override or a subcommand whose pathspecs we cannot model
+		// fails closed: the real target can no longer be established.
+		if (worktreeOverride || subcommand !== "clean") {
+			targets.unknown = true;
+			continue;
+		}
+		let dryRun = false;
+		let endOfOptions = false;
+		let expectsExclude = false;
+		const pathspecs: string[] = [];
+		for (const word of words.slice(index)) {
+			if (expectsExclude) {
+				expectsExclude = false;
+				continue;
+			}
+			if (!endOfOptions) {
+				if (word === "--") {
+					endOfOptions = true;
+					continue;
+				}
+				if (word === "-n" || word === "--dry-run") {
+					dryRun = true;
+					continue;
+				}
+				if (word === "-e" || word === "--exclude") {
+					expectsExclude = true;
+					continue;
+				}
+				if (word.startsWith("--exclude=")) continue;
+				if (word.startsWith("--")) continue;
+				if (word.startsWith("-") && word.length > 1) {
+					if (word.slice(1).includes("n")) dryRun = true;
+					if (word === "-e" || (word.startsWith("-e") && word.length > 2)) continue;
+					continue;
+				}
+			}
+			pathspecs.push(word);
+		}
+		if (dryRun) continue;
+		if (expectsExclude || pathspecs.length === 0) {
+			if (expectsExclude) {
+				targets.unknown = true;
+				continue;
+			}
+			pathspecs.push(".");
+		}
+		for (const rawPath of pathspecs) {
+			if (
+				hasUnresolvedShellExpansion(rawPath) ||
+				!rawPath ||
+				/[*?[\]{}]/.test(rawPath) ||
+				rawPath.startsWith(":") ||
+				rawPath.startsWith("!") ||
+				rawPath.startsWith("^")
+			) {
+				targets.unknown = true;
+				continue;
+			}
+			addPath(targets, rawPath);
+			// `git clean` removes entries recursively beneath each pathspec.
+			addRecursivePath(targets, rawPath);
+		}
 	}
 }
 

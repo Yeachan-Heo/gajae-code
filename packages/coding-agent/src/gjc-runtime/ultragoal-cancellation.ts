@@ -61,8 +61,12 @@ export async function humanCancellationHoldsGoal(cwd: string, sessionId: string,
 		return true;
 	}
 	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return true;
-	const markerGoalId = (parsed as Record<string, unknown>).goalId;
-	return typeof markerGoalId === "string" && markerGoalId === goalId;
+	const record = parsed as Record<string, unknown>;
+	const markerGoalId = record.goalId;
+	// Every present marker that is not a valid identity-bearing fence fails
+	// closed. Only a well-formed marker naming a different goal excludes this one.
+	if (record.held !== true || typeof markerGoalId !== "string" || markerGoalId.length === 0) return true;
+	return markerGoalId === goalId;
 }
 
 /**

@@ -1222,6 +1222,13 @@ describe("workflow mutation guard", () => {
 			"find . -maxdepth 0 -exec sh -c 'mkdir -p .gjc/_session-session-a/ultragoal; printf x > .gjc/_session-session-a/ultragoal/human-cancellation.json' \\;",
 			"find . -maxdepth 0 -execdir sh -c 'touch .gjc/_session-session-a/ultragoal/human-cancellation.json' \\;",
 			`find . -maxdepth 0 -exec python3 -c "open('.gjc/_session-session-a/ultragoal/human-cancellation.json', 'w').write('{}')" \\;`,
+			`git clean -fx -- ${marker}`,
+			"git clean -fdx -- .gjc/_session-session-a/ultragoal",
+			"git clean -fdx",
+			"git clean -fx -- .",
+			'git clean -fx -- "$GJC_ROOT/.gjc/_session-session-a/ultragoal/human-cancellation.json"',
+			"git clean -fx -- .gjc/*/ultragoal/human-cancellation.json",
+			"git -C .gjc clean -fx -- _session-session-a/ultragoal/human-cancellation.json",
 			"rm -rf .",
 		]) {
 			const decision = await getWorkflowMutationDecision({
@@ -1245,6 +1252,8 @@ describe("workflow mutation guard", () => {
 			"ln -sf stage/pwn.txt src/product.ts",
 			"cd .gjc/_session-session-a/ultragoal && cat human-cancellation.json",
 			`git apply <<'EOF'\n--- a/src/product.ts\n+++ b/src/product.ts\n@@ -1 +1 @@\n-a\n+b\nEOF`,
+			`git clean -n -- ${marker}`,
+			`git clean -fx -- src/scratch.ts`,
 		]) {
 			const decision = await getWorkflowMutationDecision({
 				cwd,

@@ -13,7 +13,11 @@ import { consumePendingGoalModeRequest, writePendingGoalModeRequest } from "../s
 import { auditPath, modeStatePath, sessionStateDir } from "../src/gjc-runtime/session-layout";
 import { runNativeStateCommand } from "../src/gjc-runtime/state-runtime";
 import * as stateWriter from "../src/gjc-runtime/state-writer";
-import { humanCancellationPath, inlineGoalCancellationPath } from "../src/gjc-runtime/ultragoal-cancellation";
+import {
+	humanCancellationHoldsGoal,
+	humanCancellationPath,
+	inlineGoalCancellationPath,
+} from "../src/gjc-runtime/ultragoal-cancellation";
 import { formatUltragoalNudgeMessage, isUltragoalPauseBlocked } from "../src/gjc-runtime/ultragoal-guard";
 import {
 	cancelUltragoalRun,
@@ -1068,6 +1072,64 @@ describe("human-authoritative Ultragoal stop", () => {
 			expect(lookupOwnedRegistration("unrelated-idle-job", "gen-1", sessionId)).toEqual(unrelated);
 		} finally {
 			unregisterOwnedRegistration(unrelated);
+		}
+	});
+
+	test("malformed human-cancellation markers fail closed while a mismatched valid fence names only its goal", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const goal = h.session.getGoalModeState()!.goal;
+		const hold = humanCancellationPath(cwd, sessionId);
+		await fs.mkdir(path.dirname(hold), { recursive: true });
+		for (const marker of [
+			{},
+			{ held: true },
+			{ held: true, goalId: 7 },
+			{ held: false, goalId: goal.id },
+			[goal.id],
+			"x",
+		]) {
+			await Bun.write(hold, JSON.stringify(marker));
+			expect(await humanCancellationHoldsGoal(cwd, sessionId, goal.id), JSON.stringify(marker)).toBe(true);
+			expect(await h.session.isGoalRunCancelled(), JSON.stringify(marker)).toBe(true);
+		}
+		await Bun.write(hold, JSON.stringify({ held: true, goalId: "different-goal" }));
+		expect(await humanCancellationHoldsGoal(cwd, sessionId, goal.id)).toBe(false);
+		expect(await h.session.isGoalRunCancelled()).toBe(false);
+		await Bun.write(hold, JSON.stringify({ held: true, goalId: goal.id }));
+		expect(await humanCancellationHoldsGoal(cwd, sessionId, goal.id)).toBe(true);
+	});
+
+	test("idle force-drop settles owned work retained by an ordinary goal drop", async () => {
+		const h = await harness("steer", false, false, { goal: "user" });
+		const sessionId = h.manager.getSessionId();
+		const savedGoal = h.session.getGoalModeState()!.goal;
+		const key: TurnRegistrationKey = {
+			endpointGeneration: 1,
+			lineageIdHash: "ordinary-drop-lineage",
+			promptAttemptEpoch: 1,
+			endpointId: sessionId,
+			jobId: "ordinary-drop-job",
+			jobGeneration: "gen-1",
+			goalId: savedGoal.id,
+			goalSource: "user",
+			goalRunId: sessionId,
+		};
+		vi.spyOn(AsyncJobManager, "endpointIdOf").mockReturnValue(sessionId);
+		registerOwnedRegistration(key, { isJobTerminal: () => false });
+		try {
+			// Ordinary drop clears the inline goal and persists mode:none while the
+			// goal-owned background job remains registered.
+			await h.session.goalRuntime.dropGoal();
+			expect(h.session.getGoalModeState()).toBeUndefined();
+			const result = await h.stop();
+			expect(result).toMatchObject({ cancelled: true, execution: { ownedWork: "uncertain" } });
+			await expect(h.session.prompt("Continue beside surviving owned work")).rejects.toMatchObject({
+				code: "owned_work_unsettled",
+			});
+		} finally {
+			unregisterOwnedRegistration(key);
 		}
 	});
 

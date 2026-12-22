@@ -735,6 +735,7 @@ import { getEntriesForInternalRead, getSessionContextForInternalRead } from "./s
 import {
 	bindToolLineage,
 	classifyOwnedEnvelope,
+	findOwnedRegistrationsForEndpoint,
 	findOwnedRegistrationsForGoal,
 	findOwnedRegistrationsForTurn,
 	isOwnedAttemptRegistrationIncomplete,
@@ -4844,6 +4845,11 @@ export class AgentSession {
 	#humanGoalStopGeneration = 0;
 	#humanStoppedGoalSessions = new Map<string, HumanGoalStopRecord>();
 	#humanGoalStopRetries = new Map<string, HumanGoalStopRecord>();
+	/** Last goal ownership observed on this session, retained across an ordinary drop
+	 *  so an idle force-drop can settle background work bound to that goal. */
+	#lastGoalOwnership:
+		| { sessionId: string; cwd: string; identity: GoalStopIdentity; provenanceGoalId?: string }
+		| undefined;
 	#independentPostStopTurnLineages = new Set<string>();
 	/** Sessions whose human force-drop left owned work unsettled; a same-session turn must not overlap it. */
 	#unsettledHumanStopOwnedWork = new Map<string, GoalStopIdentity>();
@@ -19338,6 +19344,16 @@ export class AgentSession {
 	 */
 	async #settleEndpointOwnedWork(identity: GoalStopIdentity): Promise<"stopped" | "uncertain"> {
 		const endpointId = this.#ownedRegistrationEndpoint();
+		if (identity.goalId === undefined) {
+			// Without an authoritative goal/run identity an empty identity-filtered
+			// result is not proof of settlement while endpoint-owned work remains.
+			if (
+				findOwnedRegistrationsForEndpoint(endpointId).length > 0 ||
+				isOwnedRegistrationIncompleteForEndpoint(endpointId)
+			)
+				return "uncertain";
+			return "stopped";
+		}
 		const jobs = findOwnedRegistrationsForGoal(endpointId, identity);
 		// Same manager whose endpoint minted the registrations, so settlement can
 		// resolve and cancel the exact captured jobs.
@@ -19407,7 +19423,13 @@ export class AgentSession {
 		const source = provenance?.source;
 		const runId = provenance?.source === "ultragoal" ? provenance.runId : sessionId;
 		const provenanceGoalId = provenance?.source === "ultragoal" ? provenance.goalId : undefined;
-		const identity: GoalStopIdentity = { goalId, provenanceGoalId, source, runId };
+		const remembered =
+			goal === undefined && this.#lastGoalOwnership?.sessionId === sessionId && this.#lastGoalOwnership.cwd === cwd
+				? this.#lastGoalOwnership
+				: undefined;
+		const identity: GoalStopIdentity = remembered
+			? { ...remembered.identity, provenanceGoalId: remembered.provenanceGoalId }
+			: { goalId, provenanceGoalId, source, runId };
 		const generation = this.#promptGeneration;
 		const stopGeneration = this.#humanGoalStopGeneration;
 		const current = () => {
@@ -19755,6 +19777,20 @@ export class AgentSession {
 				this.#suppressNextGoalReminderAfterAbortGoalId !== state.goal.id)
 		) {
 			this.#suppressNextGoalReminderAfterAbortGoalId = undefined;
+		}
+		if (state?.goal) {
+			const provenance = state.goal.provenance;
+			const sessionId = this.sessionManager.getSessionId();
+			this.#lastGoalOwnership = {
+				sessionId,
+				cwd: this.sessionManager.getCwd(),
+				identity: {
+					goalId: state.goal.id,
+					source: provenance?.source,
+					runId: provenance?.source === "ultragoal" ? provenance.runId : sessionId,
+				},
+				provenanceGoalId: provenance?.source === "ultragoal" ? provenance.goalId : undefined,
+			};
 		}
 		this.#goalModeState = state;
 	}
