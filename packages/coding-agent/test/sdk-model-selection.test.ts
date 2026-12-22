@@ -3088,6 +3088,49 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 
+		test("a preset recovery taken while the saved id is missing is rebound after a commit", async () => {
+			const profileName = "fixture-preset-recovery-profile";
+			const profile: ModelProfileDefinition = {
+				name: profileName,
+				source: "user",
+				requiredProviders: [],
+				modelMapping: { default: `fixture-commit/${commitModel}` },
+			};
+			await seedProviders({ "fixture-commit": OLD });
+			using hosts = recordHosts();
+			const profiles = modelRegistry.getModelProfiles.bind(modelRegistry);
+			using _profiles = vi.spyOn(modelRegistry, "getModelProfiles").mockImplementation(() => {
+				const next = new Map(profiles());
+				next.set(profileName, profile);
+				return next;
+			});
+			let commit: Promise<void> | undefined;
+			const { session } = await createAgentSession({
+				...commitSessionOptions(
+					commitSession("fixture-commit/missing-model"),
+					Settings.isolated({ "modelProfile.default": profileName }),
+				),
+				extensions: [
+					async () => {
+						commit = queueCommit({ "fixture-commit": NEW });
+						hosts.held = true;
+						await commit;
+						// The committed endpoint's listing repopulates the catalog the profile recovery reads.
+						await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+					},
+				],
+			});
+			try {
+				expect(commit).toBeDefined();
+				expect(hosts.seen[0]).toBe(OLD);
+				expect(hosts.afterHold).not.toContain(OLD);
+				expect(session.model?.id).toBe(commitModel);
+				expect(session.model?.baseUrl).toContain(NEW);
+			} finally {
+				await session.dispose();
+			}
+		});
+
 		test("a commit during selection that drops the model fails closed instead of switching provider", async () => {
 			await seedProviders({ "fixture-commit": OLD });
 			using hosts = recordHosts(host => (host === NEW ? [] : [commitModel]));

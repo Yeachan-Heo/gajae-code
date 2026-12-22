@@ -2729,6 +2729,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		let savedDefaultModelProvider: string | undefined;
 		let deferredMissingSessionRecovery = false;
 		let retainedRecoveryBindingsAfterLateRestore = false;
+		// Provider/id the provisional preset recovery selected before extension loading. Late recovery
+		// resolving the same model did not choose it after a commit, so it keeps the earlier selection
+		// generation and exact-rebinds through the final guard instead of failing closed.
+		let provisionalRecoveryModel: { provider: string; id: string } | undefined;
 		let recoveredSessionDefault:
 			| {
 					entries: string[];
@@ -2805,6 +2809,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							restoredSavedSelector = undefined;
 							modelFromSavedChain = false;
 							modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
+							provisionalRecoveryModel = { provider: recovery.model.provider, id: recovery.model.id };
 							recoveredSessionDefault = recovery;
 							startupActiveModelProfile = undefined;
 							modelFallbackMessage =
@@ -5071,7 +5076,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						model = recovery.model;
 						restoredSavedSelector = undefined;
 						modelFromSavedChain = false;
-						modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
+						// Re-resolving the model provisional recovery already selected does not move the
+						// selection generation: a commit landed while extensions loaded, so the model still
+						// has to exact-rebind below. A different model chosen after the commit keeps the
+						// current generation and is rejected by the final guard instead.
+						if (
+							provisionalRecoveryModel?.provider !== recovery.model.provider ||
+							provisionalRecoveryModel.id !== recovery.model.id
+						)
+							modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
 						if (options.thinkingLevel !== undefined) {
 							thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
 						} else if (restoredThinkingLevel !== undefined && restoredThinkingLevel !== ThinkingLevel.Inherit) {
@@ -6025,7 +6038,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			if (!rebound || rebound.api !== api)
 				throw new Error(`Model ${provider}/${id} is no longer available after its provider configuration changed.`);
 			model = rebound;
-			modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
 			thinkingLevel = resolveThinkingLevelForModel(model, thinkingLevel);
 			selectionInterrupted = false;
 		}
