@@ -35,6 +35,7 @@ import {
 	mapEffortToAnthropicAdaptiveEffort,
 	mapEffortToGoogleThinkingLevel,
 	requireSupportedEffort,
+	type StandardEffort,
 } from "./model-thinking";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import type { AnthropicOptions } from "./providers/anthropic";
@@ -1203,6 +1204,7 @@ export const ANTHROPIC_THINKING: Record<Effort, number> = {
 	high: 16384,
 	xhigh: 32768,
 	max: 65536,
+	persistent: 65536,
 };
 
 const BEDROCK_CLAUDE_THINKING: Record<Effort, number> = {
@@ -1212,6 +1214,7 @@ const BEDROCK_CLAUDE_THINKING: Record<Effort, number> = {
 	high: 16384,
 	xhigh: 16384,
 	max: 32768,
+	persistent: 32768,
 };
 
 function resolveBedrockThinkingBudget(
@@ -1277,6 +1280,17 @@ function resolveOpenAiReasoningEffort<TApi extends Api>(
 	return requireSupportedEffort(model, reasoning);
 }
 
+function resolveOpenAiStandardReasoningEffort<TApi extends Api>(
+	model: Model<TApi>,
+	options?: SimpleStreamOptions,
+): StandardEffort | undefined {
+	const reasoning = resolveOpenAiReasoningEffort(model, options);
+	if (reasoning === Effort.Persistent) {
+		throw new Error(`Persistent reasoning is not supported by ${model.provider}/${model.id}`);
+	}
+	return reasoning;
+}
+
 const castApi = <TApi extends Api>(api: OptionsForApi<TApi>): OptionsForApi<Api> => api as OptionsForApi<Api>;
 
 export function resolveDefaultRequestMaxTokens<TApi extends Api>(model: Model<TApi>, requested?: number): number {
@@ -1294,6 +1308,13 @@ function mapOptionsForApi<TApi extends Api>(
 	options?: SimpleStreamOptions,
 	apiKey?: string,
 ): OptionsForApi<TApi> {
+	if (
+		options?.reasoning === Effort.Persistent &&
+		model.api !== "openai-responses" &&
+		model.api !== "openai-codex-responses"
+	) {
+		throw new Error(`Persistent reasoning is not supported by ${model.provider}/${model.id}`);
+	}
 	const base = copyProviderSafetyStopAdapterInvocation(options, {
 		temperature: options?.temperature,
 		topP: options?.topP,
@@ -1492,7 +1513,7 @@ function mapOptionsForApi<TApi extends Api>(
 		case "openai-completions":
 			return castApi<"openai-completions">({
 				...base,
-				reasoning: resolveOpenAiReasoningEffort(model, options),
+				reasoning: resolveOpenAiStandardReasoningEffort(model, options),
 				// Agent-level off is represented by an absent effort. MiniMax's
 				// native OpenAI endpoint defaults to on, so send an explicit switch.
 				disableReasoning:
@@ -1516,7 +1537,7 @@ function mapOptionsForApi<TApi extends Api>(
 		case "azure-openai-responses":
 			return castApi<"azure-openai-responses">({
 				...base,
-				reasoning: resolveOpenAiReasoningEffort(model, options),
+				reasoning: resolveOpenAiStandardReasoningEffort(model, options),
 				toolChoice: mapOpenAiToolChoice(options?.toolChoice),
 				serviceTier: options?.serviceTier,
 				reasoningSummary: options?.hideThinkingSummary ? null : undefined,
@@ -1623,7 +1644,7 @@ function mapOptionsForApi<TApi extends Api>(
 		case "ollama-chat":
 			return castApi<"ollama-chat">({
 				...base,
-				reasoning: resolveOpenAiReasoningEffort(model, options),
+				reasoning: resolveOpenAiStandardReasoningEffort(model, options),
 				toolChoice: options?.toolChoice,
 			});
 

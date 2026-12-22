@@ -17,7 +17,7 @@
  * - pid and exact timestamps are never included (coarse dates only)
  * - per-field and whole-body byte caps
  */
-import { redactCrashSecrets, replaceAbsolutePaths } from "@gajae-code/utils";
+import { redactCrashSecrets, redactCrashSecretsPreservingLines, replaceAbsolutePaths } from "@gajae-code/utils";
 
 /** High-entropy identifiers: account/session/request ids carry no triage value. */
 const UUID_PATTERN = /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g;
@@ -102,7 +102,7 @@ export function sanitizeExternalCrashV1(text: string, maxBytes: number = CRASH_F
 	// Redact each URL separately so an unquoted query value cannot absorb prose
 	// after the URL; then sanitize the remaining crash text normally.
 	value = value.replace(URL_PATTERN, match => sanitizeUrl(redactCrashSecrets(match)));
-	value = redactCrashSecrets(value);
+	value = redactCrashSecretsPreservingLines(value);
 	value = replaceAbsolutePaths(value);
 	value = value.replace(UUID_PATTERN, "<uuid>");
 	value = value.replace(HEX_RUN_PATTERN, match => (/[a-fA-F]/.test(match) ? "<hex>" : "<num>"));
