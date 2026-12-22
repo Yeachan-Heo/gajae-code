@@ -423,6 +423,34 @@ describe("CPA tool alias restore failure under managed fallback (issue #4338)", 
 		expect(lastUserContent(bodies[2])).not.toContain("callable tool");
 	});
 
+	it("does not carry recorded managed CPA steering into a compaction request", async () => {
+		const bodies: unknown[] = [];
+		let attempt = 0;
+		const create = ((body: unknown) => {
+			bodies.push(JSON.parse(JSON.stringify(body)));
+			attempt += 1;
+			if (attempt === 1) return createCpaAlias500(CPA_ALIAS_FIND) as never;
+			return createSuccessfulRequest() as never;
+		}) as unknown as Anthropic["messages"]["create"];
+		const client = { messages: { create } } as Anthropic;
+		const providerSessionState = new Map<string, ProviderSessionState>();
+
+		const context = makeContext([userMessage("find me the config")], [findTool, searchTool, bashTool]);
+		const options = { client, fallbackManaged: true, providerSessionState };
+		const first = await streamAnthropic(model, context, options).result();
+		expect(first.stopReason).toBe("error");
+		expect(bodies).toHaveLength(1);
+
+		const compaction = await streamAnthropic(model, context, {
+			...options,
+			compaction: { type: "summarize", instructions: "Summarize." },
+		}).result();
+		expect(compaction.stopReason).toBe("stop");
+		expect(bodies).toHaveLength(2);
+		expect(JSON.stringify(bodies[1])).not.toContain("Your previous tool call");
+		expect(lastUserContent(bodies[1])).not.toContain("callable tool");
+	});
+
 	it("terminalizes on recurrence after the steering was already applied", async () => {
 		const bodies: unknown[] = [];
 		const create = ((body: unknown) => {

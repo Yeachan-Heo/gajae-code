@@ -1,4 +1,5 @@
 import { copyProviderSafetyStopAdapterInvocation } from "../adapter-internals/provider-safety-stop";
+import { Effort } from "../model-thinking";
 import { ANTHROPIC_THINKING, mapAnthropicToolChoice } from "../stream";
 import type { Api, Context, FetchImpl, Model, SimpleStreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
@@ -261,6 +262,9 @@ export function streamGitLabDuo(
 			};
 
 			const reasoningEffort = options.reasoning;
+			if (reasoningEffort === Effort.Persistent) {
+				throw new Error("Persistent reasoning is not supported by gitlab-duo");
+			}
 
 			const inner =
 				mapping.provider === "anthropic"
@@ -296,6 +300,7 @@ export function streamGitLabDuo(
 								sessionId: options.sessionId,
 								providerSessionState: options.providerSessionState,
 								onPayload: options.onPayload,
+								onPayloadObserved: options.onPayloadObserved,
 								onStreamCreated: options.onStreamCreated,
 								attemptScope: options?.attemptScope,
 								onResponse: options.onResponse,
@@ -341,6 +346,7 @@ export function streamGitLabDuo(
 									sessionId: options.sessionId,
 									providerSessionState: options.providerSessionState,
 									onPayload: options.onPayload,
+									onPayloadObserved: options.onPayloadObserved,
 									onStreamCreated: options.onStreamCreated,
 									attemptScope: options?.attemptScope,
 									onResponse: options.onResponse,
@@ -381,6 +387,7 @@ export function streamGitLabDuo(
 									sessionId: options.sessionId,
 									providerSessionState: options.providerSessionState,
 									onPayload: options.onPayload,
+									onPayloadObserved: options.onPayloadObserved,
 									onStreamCreated: options.onStreamCreated,
 									attemptScope: options?.attemptScope,
 									onResponse: options.onResponse,

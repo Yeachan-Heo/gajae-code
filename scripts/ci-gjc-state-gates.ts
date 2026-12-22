@@ -2,45 +2,11 @@
 import { $ } from "bun";
 import * as path from "node:path";
 import * as fs from "node:fs/promises";
-import { expandWithDependents, getWorkspacePackages, isDocOrChangelogPath, isFullWorkspacePath, isRustPath, type WorkspacePackage } from "./ci-dev-affected";
+import { getWorkspacePackages, relevantStateGatePaths } from "./ci-dev-affected";
+
+export { relevantStateGatePaths };
 
 const repoRoot = path.join(import.meta.dir, "..");
-const runtimeMarkdownPrefixes = [
-	"packages/coding-agent/src/",
-	"packages/agent/src/",
-	"packages/ai/src/",
-] as const;
-
-// Used by both the lightweight relevance job and local/sharded gate execution.
-export function relevantStateGatePaths(files: readonly string[] | null, packages: readonly WorkspacePackage[]): string[] {
-	if (files === null) throw new Error("gjc-state-gates: changed paths are unresolved");
-	const names = new Set(packages.map(pkg => pkg.name));
-	if (!packages.some(pkg => pkg.dir === "packages/coding-agent") || names.size !== packages.length) {
-		throw new Error("gjc-state-gates: coding-agent workspace graph is unresolved");
-	}
-	for (const pkg of packages) {
-		for (const scope of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] as const) {
-			for (const [name, version] of Object.entries(pkg.manifest[scope] ?? {})) {
-				if (version.startsWith("workspace:") && !names.has(name)) {
-					throw new Error(`gjc-state-gates: unresolved workspace dependency ${name}`);
-				}
-			}
-		}
-	}
-	return files.filter(file => {
-		if (!file || path.posix.isAbsolute(file) || file.split("/").includes("..")) {
-			throw new Error("gjc-state-gates: invalid changed path");
-		}
-		// Markdown under runtime package source is bundled input, not documentation-only.
-		if (isDocOrChangelogPath(file) && !runtimeMarkdownPrefixes.some(prefix => file.startsWith(prefix))) return false;
-		if (isFullWorkspacePath(file) || isRustPath(file)) return true;
-		const touched = packages.filter(pkg => file === pkg.dir || file.startsWith(`${pkg.dir}/`));
-		// Unknown paths include lockfiles, CI harnesses and deleted packages. They
-		// cannot establish irrelevance; only known unrelated packages may skip.
-		if (touched.length === 0) return true;
-		return expandWithDependents(touched, packages).some(pkg => pkg.dir === "packages/coding-agent");
-	});
-}
 
 const boundedGateGroups: Record<string, readonly (readonly string[])[]> = {
 	static: [
