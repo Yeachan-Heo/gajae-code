@@ -8,7 +8,7 @@ import {
 } from "@gajae-code/ai/model-thinking";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { type RequestBody, transformRequestBody } from "@gajae-code/ai/providers/openai-codex/request-transformer";
-import { buildParams } from "@gajae-code/ai/providers/openai-responses";
+import { buildParams, streamOpenAIResponses } from "@gajae-code/ai/providers/openai-responses";
 import type { Context, Model } from "@gajae-code/ai/types";
 import {
 	FirstEventTimeoutError,
@@ -123,6 +123,26 @@ describe("persistent reasoning request shaping", () => {
 		expect(params.tools as unknown).toEqual([{ type: "clock" }]);
 	});
 
+	it("rejects persistent reasoning through the exported stream path for a reasoning-less model", async () => {
+		const model = {
+			...getBundledModel<"openai-responses">("openai", "gpt-6.3-astra"),
+			reasoning: false,
+		};
+		const context: Context = { messages: [{ role: "user", content: "hello", timestamp: 0 }] };
+		const fetchMock = vi.fn(async () => new Response("unexpected", { status: 500 }));
+
+		const stream = streamOpenAIResponses(model, context, {
+			apiKey: "test-key",
+			reasoning: "persistent",
+			fetch: fetchMock,
+		});
+		const result = await stream.result();
+
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("Persistent reasoning is not supported");
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
 	it("leaves ordinary OpenAI Responses reasoning requests untouched", () => {
 		const model = getBundledModel<"openai-responses">("openai", "gpt-6.3-astra");
 		const context: Context = {
@@ -196,6 +216,7 @@ describe("persistent reasoning model support", () => {
 
 		const customCodex = { ...officialCodex, baseUrl: "https://gateway.example.com/v1" };
 		expect(modelSupportsPersistentReasoning(customCodex)).toBe(false);
+		expect(modelSupportsPersistentReasoning({ ...officialOpenAI, reasoning: false })).toBe(false);
 	});
 
 	it("rejects persistent requests on a custom endpoint that did not opt in", async () => {

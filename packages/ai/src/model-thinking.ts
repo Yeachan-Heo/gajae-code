@@ -1343,8 +1343,13 @@ function inferSupportedEfforts<TApi extends Api>(
  * endpoint must opt in explicitly by mapping the `persistent` effort.
  */
 export function modelSupportsPersistentReasoning(
-	model: Pick<ApiModel<Api>, "id" | "provider" | "api"> & { baseUrl?: string; compat?: unknown },
+	model: Pick<ApiModel<Api>, "id" | "provider" | "api"> & {
+		baseUrl?: string;
+		compat?: unknown;
+		reasoning?: boolean;
+	},
 ): boolean {
+	if (model.reasoning === false) return false;
 	if (getCanonicalModelId(model.id) !== "gpt-6.3-astra") return false;
 	const supportedTransport =
 		(model.provider === "openai" && model.api === "openai-responses") ||
