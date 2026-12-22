@@ -289,28 +289,27 @@ describe("SDK model-profile materialization recovery", () => {
 		tempDir.removeSync();
 	});
 
-	it("repairs a pre-receipt interrupted materialization through the upgrade discriminator", async () => {
+	it("does not repair a receiptless interrupted materialization without session-bound evidence", async () => {
 		const oldHead = model("old-head");
 		const oldChain = [selector(oldHead)];
 		const newChain = [selector(model("new-head")), selector(model("new-fallback"))];
 		const settings = recoverySettings();
 		const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
-		// Simulate a ledger written by the pre-receipt version: the durable default
-		// advanced but no session-bound receipt or receipt schema marker was written.
+		// A pre-receipt writer leaves the durable default advanced but without any
+		// session-bound receipt; recovery must not infer the interruption.
 		const ledger = settings.getGlobal("modelProfile.roleWrites") as unknown as {
 			generations: Record<string, number>;
 		};
 		const generations = { ...ledger.generations };
 		delete generations.$materializationReceipt;
 		delete generations.$materializationReceiptGeneration;
-		delete generations.$receiptSchema;
 		settings.set("modelProfile.roleWrites", { schemaVersion: 1, generations } as never);
 
-		const recovered = await createSdkColdSession(target.file, settings);
-		sessions.push(recovered);
+		const opened = await createSdkColdSession(target.file, settings);
+		sessions.push(opened);
 
-		expect(recovered.getConfiguredModelChain("default")).toEqual(newChain);
-		expect(recovered.model?.id).toBe("new-head");
+		expect(opened.getConfiguredModelChain("default")).toEqual(oldChain);
+		expect(opened.model?.id).toBe(oldHead.id);
 	});
 
 	it("does not revive a completed recovery when a branch returns to its exact predecessor", async () => {

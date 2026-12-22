@@ -5,6 +5,7 @@ import { Effort, getBundledModel, type Model } from "@gajae-code/ai";
 import { materializeActiveModelProfileAssignments } from "@gajae-code/coding-agent/config/model-profile-activation";
 import {
 	MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS,
+	MODEL_PROFILE_MATERIALIZATION_RECEIPT_GENERATION_KEY,
 	MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY,
 } from "@gajae-code/coding-agent/config/model-profile-ownership";
 import type { ModelProfileDefinition } from "@gajae-code/coding-agent/config/model-profiles";
@@ -122,7 +123,9 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		const evidenceKeys = Object.keys(generations).filter(
 			key => !key.startsWith("modelRoles:") && !key.startsWith("task.agentModelOverrides:"),
 		);
-		expect(evidenceKeys).toEqual([MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY]);
+		expect(evidenceKeys.sort()).toEqual(
+			[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY, MODEL_PROFILE_MATERIALIZATION_RECEIPT_GENERATION_KEY].sort(),
+		);
 		const digest = generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY];
 		expect(typeof digest).toBe("number");
 		expect(Number.isSafeInteger(digest)).toBe(true);
@@ -855,7 +858,11 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 			modelRoles: { default: "provider/default", "role-0": "provider/initial" },
 			"modelProfile.roleWrites": {
 				schemaVersion: 1,
-				generations: { ...generations, [MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY]: 42 },
+				generations: {
+					...generations,
+					[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY]: 42,
+					[MODEL_PROFILE_MATERIALIZATION_RECEIPT_GENERATION_KEY]: 0,
+				},
 			},
 		});
 

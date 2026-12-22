@@ -77,7 +77,6 @@ import {
 	type ModelProfileOwnershipMarker,
 	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
-	readLegacyModelProfileMaterializationUpgradeEvidence,
 } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
 import { kNoAuth, ModelRegistry } from "../config/model-registry";
@@ -2652,9 +2651,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const settingsDefaultEntries = normalizeModelSelectorValue(settings.getModelRole("default"));
 		const roleWrites = settings.getGlobal("modelProfile.roleWrites");
 		const materializationReceiptDigest = readDurableModelProfileMaterializationReceipt(roleWrites);
-		const legacyMaterializationUpgrade =
-			materializationReceiptDigest === undefined && readLegacyModelProfileMaterializationUpgradeEvidence(roleWrites);
-		const hasMaterializationEvidence = materializationReceiptDigest !== undefined || legacyMaterializationUpgrade;
 		const persistedChainEntryId =
 			materializationReceiptDigest !== undefined
 				? sessionManager.getModelProfileMaterializationKey(existingBranch)
@@ -2663,9 +2659,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			sessionId: sessionManager.getSessionId(),
 			persistedChain: persistedDefaultChain,
 			persistedChainEntryId,
-			ownership: hasMaterializationEvidence ? readDurableModelProfileOwnership(settings) : undefined,
+			ownership: materializationReceiptDigest !== undefined ? readDurableModelProfileOwnership(settings) : undefined,
 			receiptDigest: materializationReceiptDigest,
-			legacyUpgradeEvidence: legacyMaterializationUpgrade,
 			currentDefaultEntries: settingsDefaultEntries,
 		});
 		const defaultModelEntries =

@@ -16,7 +16,6 @@ import {
 	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
 	readDurableModelProfileOwnershipFromRaw,
-	readLegacyModelProfileMaterializationUpgradeEvidence,
 	resolveEffectiveModelProfileMarker,
 	resolveOwnedModelProfileName,
 	UnresolvedModelProfileOwnershipError,
@@ -688,35 +687,14 @@ describe("model-profile materialization receipt evidence", () => {
 		expect(readDurableModelProfileMaterializationReceipt(ledgerValue(defaultWrite))).toBeUndefined();
 	});
 
-	it("repairs a pre-receipt interrupted materialization only through the upgrade discriminator", () => {
-		const preReceiptLedger = { schemaVersion: 1, generations: { [defaultKey]: 2 } };
-		expect(readLegacyModelProfileMaterializationUpgradeEvidence(preReceiptLedger)).toBe(true);
+	it("never infers an interrupted materialization from a receiptless ledger", () => {
 		expect(
 			isInterruptedModelProfileMaterialization({
 				sessionId: "session-a",
 				persistedChain: savedChain,
 				ownership: clearedOwnership,
 				receiptDigest: undefined,
-				legacyUpgradeEvidence: true,
 				currentDefaultEntries: ["test/new-head", "test/new-fallback"],
-			}),
-		).toBe(true);
-		// The repaired chain already matches the committed default: no second repair.
-		expect(
-			isInterruptedModelProfileMaterialization({
-				sessionId: "session-a",
-				persistedChain: { ...savedChain, entries: ["test/new-head", "test/new-fallback"] },
-				ownership: clearedOwnership,
-				receiptDigest: undefined,
-				legacyUpgradeEvidence: true,
-				currentDefaultEntries: ["test/new-head", "test/new-fallback"],
-			}),
-		).toBe(false);
-		// A ledger stamped by a receipt-aware writer never falls back to legacy inference.
-		expect(
-			readLegacyModelProfileMaterializationUpgradeEvidence({
-				schemaVersion: 1,
-				generations: { [defaultKey]: 2, $receiptSchema: 1 },
 			}),
 		).toBe(false);
 		expect(
@@ -725,7 +703,6 @@ describe("model-profile materialization receipt evidence", () => {
 				persistedChain: savedChain,
 				ownership: clearedOwnership,
 				receiptDigest: undefined,
-				legacyUpgradeEvidence: false,
 				currentDefaultEntries: ["test/new-head"],
 			}),
 		).toBe(false);
