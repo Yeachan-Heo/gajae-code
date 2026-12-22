@@ -272,7 +272,6 @@ await resolveAwsCredentials({ profile: "probe" });
 					path.join(parent, "ROOT", "out"),
 					`/System/Volumes/Data${root}/out`,
 					`/.vol/${dev}/${ino}/out`,
-					`/.vol/${dev}/${ino}/../root/bin`,
 					`/.nofollow${root}/bin`,
 					`/.resolve/1${root}/bin`,
 				);
@@ -282,20 +281,35 @@ await resolveAwsCredentials({ profile: "probe" });
 				expect(refusal({ PATH: `/usr/bin:${entry}` }), JSON.stringify(entry)).toContain("the PATH entry");
 			}
 			if (process.platform === "darwin") {
-				// A relative link and `..` resolve from the inode's real parent after /.vol.
-				const toBin = path.join(parent, "to-bin");
-				await fs.symlink("root/bin", toBin);
-				const link = await fs.lstat(toBin);
-				expect(refusal({ PATH: `/usr/bin:/.vol/${link.dev}/${link.ino}` })).toContain("the PATH entry");
 				// realpath fails on a directory without read permission.
-				const searchOnly = path.join(parent, "search-only");
-				await fs.mkdir(searchOnly);
-				await fs.chmod(searchOnly, 0o111);
-				const throughSearchOnly = refusal({ PATH: `/usr/bin:${searchOnly}/../ROOT/bin` });
-				const searchOnlyItself = refusal({ PATH: `/usr/bin:${searchOnly}` });
-				await fs.chmod(searchOnly, 0o755); // so the fixture can be removed
-				expect(throughSearchOnly).toContain("the PATH entry");
-				expect(searchOnlyItself).toBeUndefined();
+				await fs.chmod(root, 0o111);
+				const throughUnreadableRoot = refusal({ PATH: `/usr/bin:${parent}/ROOT/bin` });
+				await fs.chmod(root, 0o755);
+				expect(throughUnreadableRoot).toContain("the PATH entry");
+				// The kernel reaches `link` through short links although its full path is too long to look up.
+				const name = "d".repeat(200);
+				const makeDeep = `for i in 1 2 3 4; do mkdir "$1" && cd -P "$1" || exit 1; done; ln -s "$1/$1" hop
+					for i in 5 6; do mkdir "$1" && cd -P "$1" || exit 1; done; ln -s "$2" link`;
+				const made = Bun.spawnSync(["/bin/sh", "-c", makeDeep, "sh", name, path.join(root, "bin")], {
+					cwd: parent,
+				});
+				expect(made.exitCode, made.stderr.toString()).toBe(0);
+				await fs.symlink(Array(4).fill(name).join("/"), path.join(parent, "deep"));
+				const deepLink = path.join(parent, "deep-link");
+				await fs.symlink("deep/hop/link", deepLink);
+				const throughDeepLink = refusal({ PATH: `/usr/bin:${deepLink}` });
+				const reached = Bun.spawnSync([
+					"/bin/sh",
+					"-c",
+					'cd -P "$1" && /bin/pwd',
+					"sh",
+					deepLink,
+				]).stdout.toString();
+				Bun.spawnSync(["/bin/rm", "-rf", name], { cwd: parent }); // too deep for fs.rm
+				expect(reached.trim()).toBe(path.join(root, "bin"));
+				expect(throughDeepLink).toContain("the PATH entry");
+				// Only special directly beneath `/`.
+				expect(refusal({ PATH: `/usr/bin:${parent}/.resolve/bin` })).toBeUndefined();
 			}
 			const loop = path.join(parent, "loop");
 			await fs.symlink(loop, loop);

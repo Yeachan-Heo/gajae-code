@@ -89,6 +89,14 @@ describe("CLI help load order", () => {
 		expect(graph.length).toBeLessThan(150);
 	}, 60_000);
 
+	it("keeps utils/env out of the eager CLI module graph", async () => {
+		// Importing it installs the project .env, which must not happen before routing and
+		// the malloc-guard re-exec.
+		const graph = await eagerModuleGraph(cliMainPath);
+		expect(graph.some(entry => entry.endsWith("bash-shell-worker-protocol.ts"))).toBe(true);
+		expect(graph.filter(entry => entry.endsWith(path.join("utils", "src", "env.ts")))).toEqual([]);
+	}, 60_000);
+
 	it("keeps model preset command out of the eager CLI module graph", async () => {
 		const source = await fs.readFile(cliMainPath, "utf8");
 		expect(source).not.toContain('import ModelPresets from "./commands/model-presets"');

@@ -468,10 +468,14 @@ const CREDENTIAL_FILE_VARIABLES = [
 ] as const;
 
 /**
- * macOS path prefixes that name a file by inode or change how links resolve. `..` and
- * relative links after one do not follow the text, so a path through one is refused.
+ * Names that, directly beneath `/` on macOS, address a file by inode or change how links
+ * resolve. `..` and relative links after one do not follow the text, so a path through one
+ * is refused.
  */
 const MAGIC_PATH_NAMES = new Set([".vol", ".nofollow", ".resolve"]);
+
+/** `readlink` failures that mean a name is no link, or that nothing can be opened through it. */
+const NOT_A_LINK_CODES = new Set(["EINVAL", "ENOENT", "ENOTDIR", "EACCES", "EPERM"]);
 
 /** The real path of `target`, or `target` when it is missing; `realRoot` is recognized even where realpath is denied. */
 function canonicalDirectory(target: string, realRoot: string): string {
@@ -517,15 +521,17 @@ function looksUpNameInRoot(root: string, base: string, target: string, allowCont
 			current = path.dirname(current);
 			continue;
 		}
-		if (MAGIC_PATH_NAMES.has(part.toLowerCase())) return true;
+		if (current === path.sep && MAGIC_PATH_NAMES.has(part.toLowerCase())) return true;
 		const next = path.join(current, part);
 		// Passing through the root itself is fine; ending there is judged below.
 		if (next !== realRoot && modelControls(next)) return true;
 		let link: string | undefined;
 		try {
 			link = fsSync.readlinkSync(next);
-		} catch {
-			// Not a link, or missing.
+		} catch (error) {
+			// Any other failure leaves a link unread. ENAMETOOLONG is one: the kernel follows
+			// short relative links into directories whose full path is too long to look up.
+			if (!NOT_A_LINK_CODES.has((error as NodeJS.ErrnoException).code ?? "")) return true;
 		}
 		if (link === undefined) {
 			current = canonicalDirectory(next, realRoot);
@@ -572,7 +578,7 @@ export function confinedHostEnvironmentRefusal(
 	for (const name of CREDENTIAL_FILE_VARIABLES) {
 		const file = env[name]?.trim();
 		if (!file || !reachesRoot(root, file)) continue;
-		return `--confine refused: ${name} (${file}) is inside the confined directory ${root}, where the model could change which credentials command gjc runs or which file it sends. Keep it outside ${root}.`;
+		return `--confine refused: ${name} (${file}) resolves, or may resolve, into the confined directory ${root}, where the model could change which credentials command gjc runs or which file it sends. Keep it outside ${root}.`;
 	}
 	return undefined;
 }
@@ -597,6 +603,8 @@ export function confinedStorageRefusal(
 ): string | undefined {
 	const rootRefusal = confinedRootRefusal(root);
 	if (rootRefusal) return rootRefusal;
+	// Kept beside the walk below: this also covers a root that does not exist yet, and its
+	// message is more specific.
 	const spellings = rootSpellings(root);
 	const candidates = storagePathCandidates(directory);
 	for (const candidate of candidates) {
