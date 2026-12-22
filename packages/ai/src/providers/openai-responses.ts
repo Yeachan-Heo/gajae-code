@@ -151,7 +151,7 @@ export function normalizeOpenAIResponsesPromptCacheKey(sessionId: string | undef
 
 // OpenAI Responses-specific options
 export interface OpenAIResponsesOptions extends StreamOptions {
-	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
 	reasoningSummary?: "auto" | "detailed" | "concise" | null;
 	serviceTier?: ServiceTier;
 	toolChoice?: ToolChoice;
@@ -342,6 +342,10 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 			const cacheSessionId = getOpenAIResponsesCacheSessionId(options);
 			const cacheRetention = resolveCacheRetention(options?.cacheRetention ?? model.cacheRetention);
 			const apiKey = options?.apiKey || getEnvApiKey(model.provider, options?.endpointConfiguration) || "";
+			const persistentReasoning = options?.reasoning === "persistent";
+			const idleTimeoutMs =
+				options?.streamIdleTimeoutMs ??
+				getOpenAIStreamIdleTimeoutMs(model.provider, model.id, model.streamIdleTimeoutMs, persistentReasoning);
 			const { client, copilotPremiumRequests, baseUrl, requestBaseUrl, requestQuery, expectedAuthorization } =
 				createClient(
 					model,
@@ -359,20 +363,18 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 					options?.maxRetryDelayMs,
 					options?.attemptScope,
 					options?.streamFirstEventTimeoutMs,
-					options?.streamIdleTimeoutMs,
+					idleTimeoutMs,
 					options?.endpointConfiguration,
 					authorization => {
 						dispatchedAuthorization = authorization;
 						observedDispatch = true;
 					},
+					persistentReasoning,
 				);
 			expectedCredentialAuthorization = expectedAuthorization;
 			const premiumRequestsTotal = copilotPremiumRequests;
 			const providerSessionState = getOpenAIResponsesProviderSessionState(model, options?.providerSessionState);
 			let { params } = buildParams(model, context, options, providerSessionState, cacheRetention, baseUrl);
-			const idleTimeoutMs =
-				options?.streamIdleTimeoutMs ??
-				getOpenAIStreamIdleTimeoutMs(model.provider, model.id, model.streamIdleTimeoutMs);
 			const replacementPayload = await options?.onPayload?.(
 				params,
 				undefined,
@@ -382,6 +384,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 			if (replacementPayload !== undefined) {
 				params = replacementPayload as typeof params;
 			}
+			options?.onPayloadObserved?.(params, undefined, options?.attemptScope, options?.signal);
 			rawRequestDump = {
 				provider: model.provider,
 				api: output.api,
@@ -584,6 +587,7 @@ function createClient(
 	effectiveIdleTimeoutOverride?: number,
 	endpointConfiguration?: EndpointConfiguration,
 	onAuthorization?: (authorization: string | undefined) => void,
+	persistentReasoning = false,
 ): {
 	client: OpenAI;
 	copilotPremiumRequests: number | undefined;
@@ -669,6 +673,7 @@ function createClient(
 		model.id,
 		model.streamIdleTimeoutMs,
 		effectiveIdleTimeoutOverride,
+		persistentReasoning,
 	);
 	return {
 		client: new OpenAI({
@@ -792,6 +797,19 @@ export function buildParams(
 		if (params.tools.some(t => (t as { type?: string }).type === "custom")) {
 			params.parallel_tool_calls = false;
 		}
+	}
+
+	if (options?.reasoning === "persistent") {
+		const tools: unknown[] = Array.isArray(params.tools) ? [...params.tools] : [];
+		const hasClock = tools.some(
+			tool =>
+				tool !== null &&
+				typeof tool === "object" &&
+				"type" in tool &&
+				(tool as { type?: unknown }).type === "clock",
+		);
+		if (!hasClock) tools.push({ type: "clock" });
+		params.tools = tools as typeof params.tools;
 	}
 
 	applyResponsesReasoningParams(params, model, options, messages, effort =>

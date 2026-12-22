@@ -7,6 +7,7 @@ import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import workerPrompt from "../prompts/contribution-prep.md" with { type: "text" };
 import { resolveGjcCommand } from "../task/gjc-command";
 import { shortenPath } from "../tools/render-utils";
+import { hostGitRefusal } from "../tools/workspace-confine";
 
 export const CONTRIBUTION_PREP_SCHEMA_VERSION = 1;
 
@@ -129,6 +130,23 @@ function redactAwsLabeledValues(text: string, state: RedactionState): string {
 	);
 }
 
+function redactProviderLabeledValues(text: string, state: RedactionState): string {
+	const redacted = replaceRegex(
+		text,
+		/(^|[^A-Za-z0-9_-])(["']?(?:ANTHROPIC|OPENAI|GITHUB|GOOGLE|GEMINI|KAGI|TAVILY|EXA|PERPLEXITY|ZAI|KIMI|BRAVE|SEARXNG|SPECSTREAM|CONTEXT_DEV|AWS)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET|COOKIE|PASSWORD)["']?\s*[=:]\s*)(\$?)(["'`])([^"'`\r\n]+)\4/gi,
+		"$1$2$3$4[REDACTED_SECRET]$4",
+		state,
+		"provider_keys",
+	);
+	return replaceRegex(
+		redacted,
+		/(^|[^A-Za-z0-9_-])(["']?(?:ANTHROPIC|OPENAI|GITHUB|GOOGLE|GEMINI|KAGI|TAVILY|EXA|PERPLEXITY|ZAI|KIMI|BRAVE|SEARXNG|SPECSTREAM|CONTEXT_DEV|AWS)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET|COOKIE|PASSWORD)["']?\s*[=:]\s*)[^\s"'`,;{}[\]()&<>#]+/gi,
+		"$1$2[REDACTED_SECRET]",
+		state,
+		"provider_keys",
+	);
+}
+
 function redactAwsJsonStrings(text: string, state: RedactionState, depth = 0): string {
 	const tokens = [...text.matchAll(/"(?:\\(?:["\\/bfnrt]|u[0-9A-Fa-f]{4})|[^"\\\r\n])*"/g)].map(match => ({
 		start: match.index,
@@ -140,6 +158,7 @@ function redactAwsJsonStrings(text: string, state: RedactionState, depth = 0): s
 		return "[REDACTED_OVERSIZED_CONTENT]";
 	}
 	const replacements = new Map<number, { end: number; value: string }>();
+	let redactedAwsField = false;
 
 	for (const [index, token] of tokens.entries()) {
 		let decoded: string;
@@ -159,13 +178,15 @@ function redactAwsJsonStrings(text: string, state: RedactionState, depth = 0): s
 				} catch {
 					value = "";
 				}
-				if (value.length >= 8)
+				if (value.length >= 8) {
+					redactedAwsField = true;
 					replacements.set(valueToken.start, { end: valueToken.end, value: JSON.stringify("[REDACTED_SECRET]") });
+				}
 			}
 		}
 
 		const nestedRedacted = depth >= 3 ? "[REDACTED_NESTED_CONTENT]" : redactAwsJsonStrings(decoded, state, depth + 1);
-		const redacted = redactAwsLabeledValues(nestedRedacted, state);
+		const redacted = redactProviderLabeledValues(redactAwsLabeledValues(nestedRedacted, state), state);
 		if (redacted !== decoded && !replacements.has(token.start)) {
 			replacements.set(token.start, { end: token.end, value: JSON.stringify(redacted) });
 		}
@@ -176,7 +197,7 @@ function redactAwsJsonStrings(text: string, state: RedactionState, depth = 0): s
 		state.labels.add("oversized_content");
 		return "[REDACTED_OVERSIZED_CONTENT]";
 	}
-	state.labels.add("aws_keys");
+	if (redactedAwsField) state.labels.add("aws_keys");
 	const chunks: string[] = [];
 	let cursor = 0;
 	for (const [start, replacement] of [...replacements.entries()].sort(([left], [right]) => left - right)) {
@@ -206,6 +227,7 @@ export function redactContributionPrepText(
 	}
 	let redacted = redactAwsJsonStrings(text, state);
 	redacted = redactAwsLabeledValues(redacted, state);
+	redacted = redactProviderLabeledValues(redacted, state);
 	redacted = replaceRegex(
 		redacted,
 		/\b(?:sk|pk|rk|xox[baprs])-[-_A-Za-z0-9]{12,}\b/g,
@@ -219,13 +241,6 @@ export function redactContributionPrepText(
 		"[REDACTED_TOKEN]",
 		state,
 		"tokens",
-	);
-	redacted = replaceRegex(
-		redacted,
-		/\b((?:ANTHROPIC|OPENAI|GITHUB|GOOGLE|GEMINI|KAGI|TAVILY|EXA|PERPLEXITY|ZAI|KIMI|BRAVE|SEARXNG|SPECSTREAM|AWS)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET|COOKIE|PASSWORD))\s*=\s*[^\s\n]+/gi,
-		"$1=[REDACTED_SECRET]",
-		state,
-		"provider_keys",
 	);
 	redacted = replaceRegex(
 		redacted,
@@ -314,6 +329,7 @@ async function gitOutput(
 	state: RedactionState,
 	maxChars = MAX_GIT_OUTPUT_CHARS,
 ): Promise<string> {
+	if (hostGitRefusal(cwd)) return "";
 	try {
 		const proc = Bun.spawn(["git", ...args], {
 			env: projectSafeSpawnEnv(),
