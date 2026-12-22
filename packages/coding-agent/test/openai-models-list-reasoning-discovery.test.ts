@@ -192,4 +192,48 @@ describe("OpenAI Models List Discovery - ModelRegistry Integration", () => {
 		expect(modelFromAll?.thinking).toBeDefined();
 		expect(modelFromAll?.thinking?.mode).toBe("effort");
 	});
+
+	test("drops an unsupported persistent effort instead of inferring it as the default", async () => {
+		fs.writeFileSync(
+			modelsJsonPath,
+			JSON.stringify({
+				providers: {
+					"test-provider": {
+						baseUrl: "https://api.test.example.com/v1",
+						apiKey: "test-key",
+						api: "openai-completions",
+						compat: { supportsReasoningEffort: true },
+						discovery: { type: "openai-models-list" },
+					},
+				},
+			}),
+		);
+		using _hook = hookFetch(input => {
+			const url = String(input);
+			if (url === "https://api.test.example.com/v1/models") {
+				return new Response(
+					JSON.stringify({
+						data: [
+							{
+								id: "gpt-6.3-astra",
+								reasoning_efforts: [
+									{ value: "high", default: false },
+									{ value: "persistent", default: true },
+								],
+							},
+						],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		await registry.refresh();
+		const model = registry.find("test-provider", "gpt-6.3-astra");
+		expect(model).toBeDefined();
+		expect(model?.thinking?.levels).toEqual([Effort.High]);
+		expect(model?.thinking?.maxLevel).toBe(Effort.High);
+		expect(model?.thinking?.defaultLevel).toBe(Effort.High);
+	});
 });

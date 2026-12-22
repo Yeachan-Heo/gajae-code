@@ -32,6 +32,7 @@ import {
 	isGroqCompoundReasoningUnsupported,
 	modelSupportsReasoningControl,
 	requireSupportedEffort,
+	type StandardEffort,
 } from "../model-thinking";
 import { calculateCost } from "../models";
 import { getEnvApiKey } from "../stream";
@@ -2608,7 +2609,7 @@ function buildParams(
 		if (model.provider === "opencode-go" && model.id === "kimi-k3.1-pro") {
 			requireSupportedEffort(model, options.reasoning as Effort);
 		}
-		params.reasoning_effort = mapReasoningEffort(options.reasoning, compat.reasoningEffortMap) as Effort;
+		params.reasoning_effort = mapReasoningEffort(options.reasoning, compat.reasoningEffortMap) as StandardEffort;
 	} else if (
 		supportsReasoningParams &&
 		options?.disableReasoning &&
@@ -2623,7 +2624,10 @@ function buildParams(
 		if (minEffort === undefined) {
 			throw new Error(`Model ${model.provider}/${model.id} has no supported reasoning efforts`);
 		}
-		params.reasoning_effort = mapReasoningEffort(minEffort, compat.reasoningEffortMap) as Effort;
+		params.reasoning_effort = mapReasoningEffort(
+			minEffort as StandardEffort,
+			compat.reasoningEffortMap,
+		) as StandardEffort;
 	}
 
 	// OpenRouter provider routing preferences
