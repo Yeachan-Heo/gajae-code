@@ -1288,7 +1288,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		const refreshVersion = ++this.#slashCommandRefreshVersion;
 		const basePath = cwd ?? this.sessionManager.getCwd();
 		this.#refreshSessionBuiltinSlashCommandVisibility(basePath);
-		const fileCommands = await loadSlashCommands({ cwd: basePath });
+		const fileCommands = await loadSlashCommands({
+			cwd: basePath,
+			// A confined root is model-writable; its command files must not become prompts.
+			includeProject: !this.sessionManager.isFilesystemConfined(),
+		});
 		if (this.#stopped || refreshVersion !== this.#slashCommandRefreshVersion) return;
 		this.#refreshSessionBuiltinSlashCommandVisibility(basePath);
 		const fileCommandNames = new Set(fileCommands.map(cmd => cmd.name));
