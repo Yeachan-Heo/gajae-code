@@ -27635,11 +27635,45 @@ export class AgentSession {
 		return patches;
 	}
 
+	#runtimeRoleMatchesDurable(
+		path: "modelRoles" | "task.agentModelOverrides",
+		role: string,
+		runtimeValue: ModelSelectorValue,
+	): boolean {
+		const durableValue =
+			path === "modelRoles"
+				? this.settings.getGlobal("modelRoles")?.[role]
+				: this.settings.getGlobal("task.agentModelOverrides")?.[role];
+		if (durableValue === undefined) return false;
+		const runtimeSelectors = normalizeModelSelectorValue(runtimeValue);
+		const durableSelectors = normalizeModelSelectorValue(durableValue);
+		if (runtimeSelectors.length === 0 || runtimeSelectors.length !== durableSelectors.length) return false;
+		const availableModels = this.#modelRegistry.getAvailable(this.credentialSessionId);
+		const resolve = (selector: string) =>
+			resolveModelRoleValue([selector], availableModels, {
+				settings: this.settings,
+				modelRegistry: this.#modelRegistry,
+				sessionId: this.sessionId,
+				credentialSessionId: this.credentialSessionId,
+			});
+		return runtimeSelectors.every((runtimeSelector, index) => {
+			const runtime = resolve(runtimeSelector);
+			const durable = resolve(durableSelectors[index]!);
+			return (
+				runtime.model !== undefined &&
+				durable.model !== undefined &&
+				modelsAreEqual(runtime.model, durable.model) &&
+				runtime.thinkingLevel === durable.thinkingLevel
+			);
+		});
+	}
+
 	#publishConcreteDefaultProfileState(materialized: boolean): void {
 		this.settings.clearOverride("modelProfile.default");
 		if (materialized) {
-			// Materialized profile bindings now live in durable global config. Drop only
-			// those runtime keys so unrelated runtime role layers remain intact.
+			// Materialized profile bindings now live in durable global config. Drop installed
+			// runtime keys and equivalent aliases so durable explicit pins win; unrelated
+			// runtime role layers remain intact.
 			const installed = this.getProfileInstalledOverrideState();
 			const consumeRuntimeRoles = (
 				path: "modelRoles" | "task.agentModelOverrides",
@@ -27651,6 +27685,9 @@ export class AgentSession {
 				const remaining: Record<string, ModelSelectorValue> = { ...overrides };
 				for (const role of installedRoles) delete remaining[role];
 				if (clearDefault) delete remaining.default;
+				for (const [role, value] of Object.entries(remaining)) {
+					if (this.#runtimeRoleMatchesDurable(path, role, value)) delete remaining[role];
+				}
 				if (Object.keys(remaining).length > 0) this.settings.override(path, remaining);
 				else this.settings.clearOverride(path);
 			};
