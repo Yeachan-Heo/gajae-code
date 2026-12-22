@@ -345,6 +345,32 @@ describe("stored credentials respect the saved destination", () => {
 		});
 	});
 
+	test("non-endpoint-owned configured provider keeps stored apiKeyEnv precedence across broker snapshot reloads", async () => {
+		const listeners = new Set<() => void>();
+		const snapshotStore = new Proxy(store, {
+			get(target, property) {
+				if (property === "onSnapshotChanged") {
+					return (listener: () => void) => {
+						listeners.add(listener);
+						return () => listeners.delete(listener);
+					};
+				}
+				const value = Reflect.get(target, property, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const auth = new AuthStorage(snapshotStore);
+		await auth.set(provider, key);
+		auth.setConfigApiKey(provider, "fixture-env", { envSourced: true });
+		auth.reconcileAmbiguousLegacyCredentialOrigins([provider], []);
+		await auth.reloadFresh();
+		expect(auth.getOriginBoundProviders().has(provider)).toBe(false);
+		expect(await auth.getApiKey(provider, undefined, { baseUrl: other })).toBe(key.key);
+		for (const listener of listeners) listener();
+		expect(auth.getOriginBoundProviders().has(provider)).toBe(false);
+		expect(await auth.peekApiKey(provider, { baseUrl: other })).toBe(key.key);
+	});
+
 	test("post-startup broker imports are quarantined for configured providers", async () => {
 		const listeners = new Set<() => void>();
 		const snapshotStore = new Proxy(store, {
