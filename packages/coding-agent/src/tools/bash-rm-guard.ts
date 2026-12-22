@@ -1244,9 +1244,14 @@ function queryWindowsGitInstallPathFromWhere(): string | undefined {
 	}
 }
 
-let cachedBrushWindowsSetup: { installRoots: string[]; gitPaths: string[] } | undefined;
+export interface BrushWindowsSetup {
+	installRoots: string[];
+	gitPaths: string[];
+}
 
-function discoverBrushWindowsSetup(): { installRoots: string[]; gitPaths: string[] } {
+let cachedBrushWindowsSetup: BrushWindowsSetup | undefined;
+
+export function discoverBrushWindowsSetup(): BrushWindowsSetup {
 	if (process.platform !== "win32") return { installRoots: [], gitPaths: [] };
 	if (cachedBrushWindowsSetup) return cachedBrushWindowsSetup;
 	const installPaths = [queryWindowsGitInstallPathFromRegistry(), queryWindowsGitInstallPathFromWhere()].filter(
@@ -2226,30 +2231,40 @@ function executablePathQualified(program: string, ctx: Context): boolean {
 	return /[\\/]/u.test(program) || (ctx.windows && /^[A-Za-z]:/u.test(program));
 }
 
+interface ExecutableCandidateList {
+	candidates: string[];
+	/** A cwd-dependent PATH entry was skipped because the working directory is unknown. */
+	ambiguous: boolean;
+}
+
 function executableCandidates(
 	program: string,
 	state: State,
 	ctx: Context,
 	search: ExecutableSearch = "path",
-): string[] | undefined {
+): ExecutableCandidateList | undefined {
 	const { pathApi } = ctx;
 	if (executablePathQualified(program, ctx)) {
-		if (pathApi.isAbsolute(program)) return [program];
+		if (pathApi.isAbsolute(program)) return { candidates: [program], ambiguous: false };
 		if (state.cwdUnknown || state.cwds.length === 0) return undefined;
-		return state.cwds.map(cwd => pathApi.resolve(cwd, program));
+		return { candidates: state.cwds.map(cwd => pathApi.resolve(cwd, program)), ambiguous: false };
 	}
 	if (search === "default") {
 		const directories = defaultStandardUtilityDirectories(ctx);
 		if (!directories) return undefined;
-		return directories.map(directory => pathApi.join(directory, program));
+		return { candidates: directories.map(directory => pathApi.join(directory, program)), ambiguous: false };
 	}
 	const pathValue = pathVariableValue(state);
 	if (!pathValue.known || pathValue.text === undefined) return undefined;
 	const directories: string[] = [];
+	let ambiguous = false;
 	for (const rawEntry of pathValue.text.split(ctx.windows ? ";" : ":")) {
 		const entry = ctx.windows ? rawEntry.trim().replace(/^"|"$/gu, "") : rawEntry;
 		if (!entry) {
-			if (state.cwdUnknown || state.cwds.length === 0) return undefined;
+			if (state.cwdUnknown || state.cwds.length === 0) {
+				ambiguous = true;
+				break;
+			}
 			directories.push(...state.cwds);
 			continue;
 		}
@@ -2257,7 +2272,10 @@ function executableCandidates(
 			directories.push(entry);
 			continue;
 		}
-		if (state.cwdUnknown || state.cwds.length === 0) return undefined;
+		if (state.cwdUnknown || state.cwds.length === 0) {
+			ambiguous = true;
+			break;
+		}
 		for (const cwd of state.cwds) directories.push(pathApi.resolve(cwd, entry));
 	}
 	const candidates: string[] = [];
@@ -2269,7 +2287,7 @@ function executableCandidates(
 	} else {
 		for (const directory of directories) candidates.push(pathApi.join(directory, program));
 	}
-	return candidates;
+	return { candidates, ambiguous };
 }
 
 /** Match Brush's `command -p` standard-utility search (confstr(_CS_PATH) or platform defaults). */
@@ -2296,9 +2314,9 @@ function resolveExecutableIdentity(
 		return { base: lexical, pathQualified, unresolved: true, uncertain: true };
 	}
 	if (!ctx.realpath) return { base: lexical, pathQualified, unresolved: false, uncertain: false };
-	const candidates = executableCandidates(program, state, ctx, search);
-	if (!candidates) return { base: lexical, pathQualified, unresolved: true, uncertain: true };
-	for (const candidate of candidates) {
+	const candidateList = executableCandidates(program, state, ctx, search);
+	if (!candidateList) return { base: lexical, pathQualified, unresolved: true, uncertain: true };
+	for (const candidate of candidateList.candidates) {
 		try {
 			const stat = fs.statSync(candidate);
 			if (!stat.isFile()) continue;
@@ -2327,6 +2345,7 @@ function resolveExecutableIdentity(
 			return { base: lexical, pathQualified, unresolved: true, uncertain: true };
 		}
 	}
+	if (candidateList.ambiguous) return { base: lexical, pathQualified, unresolved: true, uncertain: true };
 	return { base: lexical, pathQualified, unresolved: true, uncertain: false };
 }
 
@@ -4302,6 +4321,9 @@ function checkUnwrappedSimple(
 	if (unwrapped.child.cwdUnknown && identity.pathQualified && !ctx.pathApi.isAbsolute(program)) {
 		return refusal("a relative executable cannot be resolved from an unknown working directory");
 	}
+	// An ambiguous PATH lookup can hide whether this command is a shell, a
+	// wrapper or a deletion tool; isolate it from persistent shell state.
+	if (identity.unresolved && identity.uncertain) ctx.requiresFreshShell = true;
 	if (
 		unwrapped.executableSearch === "default" &&
 		identity.unresolved &&

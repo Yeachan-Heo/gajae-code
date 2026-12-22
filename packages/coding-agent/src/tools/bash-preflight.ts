@@ -1,5 +1,5 @@
 import { isEmbeddedCompiledModule } from "@gajae-code/utils/env";
-import type { RecursiveDeleteGuardOptions, RecursiveDeleteGuardResult } from "./bash-rm-guard";
+import type { BrushWindowsSetup, RecursiveDeleteGuardOptions, RecursiveDeleteGuardResult } from "./bash-rm-guard";
 import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 
 export interface BashPreflightRequest {
@@ -8,6 +8,8 @@ export interface BashPreflightRequest {
 		env: Record<string, string | undefined>;
 	};
 	overlay: Record<string, string>;
+	/** Brush Windows discovery cached by the caller across workers. */
+	windowsBrushSetup?: BrushWindowsSetup;
 }
 
 // The executor's timeout starts only after admission. Bound worker startup and
@@ -17,6 +19,7 @@ const MAX_PREFLIGHT_MS = 5_000;
 // not just until their caller times out, even before job manager admission.
 const MAX_LIVE_PREFLIGHTS = 32;
 const livePreflights = new Set<Worker>();
+let cachedWindowsBrushSetup: BrushWindowsSetup | undefined;
 
 export async function runBashPreflight(
 	request: BashPreflightRequest,
@@ -41,7 +44,11 @@ export async function runBashPreflight(
 	const fail = () => reject(new ToolError("Bash preflight failed; the command was not run."));
 	const abort = () => reject(new ToolAbortError("Command aborted"));
 	const receive: EventListener = event => {
-		const result = (event as MessageEvent<RecursiveDeleteGuardResult>).data;
+		const message = (
+			event as MessageEvent<{ result?: RecursiveDeleteGuardResult; windowsBrushSetup?: BrushWindowsSetup }>
+		).data;
+		if (message?.windowsBrushSetup) cachedWindowsBrushSetup = message.windowsBrushSetup;
+		const result = message?.result;
 		if (result?.block === true || (result?.block === false && typeof result.requiresFreshShell === "boolean")) {
 			resolve(result);
 		} else fail();
@@ -57,7 +64,9 @@ export async function runBashPreflight(
 		worker.addEventListener("close", fail);
 		signal?.addEventListener("abort", abort, { once: true });
 		try {
-			worker.postMessage(request);
+			worker.postMessage(
+				cachedWindowsBrushSetup ? { ...request, windowsBrushSetup: cachedWindowsBrushSetup } : request,
+			);
 		} catch {
 			fail();
 		}
