@@ -2066,12 +2066,14 @@ export class InputController {
 					sessionId: this.ctx.session.sessionId,
 					skillName: invocation.skill.name,
 					args: invocation.args,
+					includeProject: !this.ctx.sessionManager.isFilesystemConfined(),
 				});
 				const built = await buildSkillPromptMessage(invocation.skill, activationResult.cleanedArgs, {
 					subskillActivation: activationResult.activation,
 					subskillActivationSet: activationResult.activeSubskillsToPersist,
 					cwd: this.ctx.sessionManager.getCwd(),
 					sessionId: this.ctx.session.sessionId,
+					includeProject: !this.ctx.sessionManager.isFilesystemConfined(),
 				});
 				// Skills bypass prompt(). Fence before choosing idle vs streaming delivery
 				// or registering a display twin, including for each skill in a chain.
