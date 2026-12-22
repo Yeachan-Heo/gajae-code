@@ -2231,6 +2231,20 @@ describe("model selector profiles", () => {
 		expect(rowIndex("provider-normal/normal-model")).toBeGreaterThanOrEqual(0);
 		expect(rowIndex("provider-normal/normal-model")).toBeLessThan(rowIndex("provider-fail/failed-model"));
 		expect(selectedRowHas("provider-fail/failed-model")).toBe(true);
+
+		// A refresh while Presets owns focus must reorder the rail without changing the remembered model.
+		selector.handleInput("\x1b[Z");
+		await Bun.sleep(10);
+		expect(selector.__testViewMode()).toBe("presets");
+		recordProviderAuthHealth(authStorage, "provider-fail", "valid");
+		catalogChanged?.();
+		await Bun.sleep(10);
+		const rail = selector.render(110).map(line => Bun.stripANSI(line).split("│")[0].trim());
+		expect(rail.indexOf("PROVIDER FAIL")).toBeGreaterThanOrEqual(0);
+		expect(rail.indexOf("PROVIDER FAIL")).toBeLessThan(rail.indexOf("PROVIDER NORMAL"));
+		selector.handleInput("\t");
+		expect(rowIndex("provider-fail/failed-model")).toBeLessThan(rowIndex("provider-normal/normal-model"));
+		expect(selectedRowHas("provider-fail/failed-model")).toBe(true);
 		selector.dispose();
 	});
 

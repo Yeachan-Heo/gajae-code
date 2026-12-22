@@ -665,7 +665,7 @@ export class ModelSelectorComponent extends Container {
 	/** Updated by render(width); true when the wide two-pane browser layout is active. */
 	#wideBrowser = false;
 	#browserPageSize = MODEL_PAGE_SIZE;
-	#selectedIndexByTab = new Map<string, number>();
+	#selectionByTab = new Map<string, ModelItem | CanonicalModelItem>();
 	#presetCursor: number = 0;
 	#presetCursorMovedByUser = false;
 	#presetAvailabilitySettled = false;
@@ -866,6 +866,7 @@ export class ModelSelectorComponent extends Container {
 				if (this.#disposed) return;
 				if (this.#viewMode === "presets") {
 					if (this.#presetCatalogRefreshPending) return;
+					if (this.#rolesFirst && this.#catalogLoaded) this.#refreshCatalogView();
 					this.#rebuildRoleModels();
 					this.#clampPresetCursor();
 					void this.#refreshProviderAuth();
@@ -1470,8 +1471,8 @@ export class ModelSelectorComponent extends Container {
 				this.#returnToRoles();
 				return;
 			}
-			this.#selectedIndex = this.#selectedIndexByTab.get(this.#getActiveTabId()) ?? 0;
-			this.#applyTabFilter();
+			this.#selectedIndex = 0;
+			this.#filterModels(this.#searchInput.getValue(), this.#selectionByTab.get(this.#getActiveTabId()));
 			this.#refreshSelectedProviderInBackground();
 		};
 		this.#tabBar = tabBar;
@@ -2417,17 +2418,19 @@ export class ModelSelectorComponent extends Container {
 		if (this.#viewMode !== "models") return;
 		const tabId = this.#getActiveTabId();
 		if (tabId === ROLES_TAB) return;
-		this.#selectedIndexByTab.set(tabId, this.#selectedIndex);
+		const item = this.#getSelectedItem();
+		if (item) this.#selectionByTab.set(tabId, item);
 	}
 
 	#restoreModelSelection(tabId: string): void {
-		const stored = this.#selectedIndexByTab.get(tabId);
-		if (stored === undefined) {
-			this.#selectedIndex = 0;
-			return;
-		}
-		const count = tabId === CANONICAL_TAB ? this.#filteredCanonicalModels.length : this.#filteredModels.length;
-		this.#selectedIndex = count === 0 ? 0 : Math.min(Math.max(0, stored), count - 1);
+		const stored = this.#selectionByTab.get(tabId);
+		const visible = tabId === CANONICAL_TAB ? this.#filteredCanonicalModels : this.#filteredModels;
+		this.#selectedIndex = stored
+			? Math.max(
+					0,
+					visible.findIndex(item => item.selector === stored.selector && modelsAreEqual(item.model, stored.model)),
+				)
+			: 0;
 	}
 
 	#filterModels(query: string, previous?: ModelItem | CanonicalModelItem): void {
@@ -3082,6 +3085,7 @@ export class ModelSelectorComponent extends Container {
 		)
 			return;
 		if (this.#expandedPresetProviderId === selected.groupId) return;
+		this.#presetCursorMovedByUser = true;
 		const targetIdentity = presetRowIdentity(selected);
 		this.#expandedPresetProviderId = selected.groupId;
 		if (!this.#relocatePresetCursor(targetIdentity)) this.#clampPresetCursor();
@@ -3128,6 +3132,7 @@ export class ModelSelectorComponent extends Container {
 			void this.#initializeCatalogView();
 			return;
 		}
+		if (this.#rolesFirst && this.#catalogLoaded) this.#refreshCatalogView();
 		this.#rebuildRoleModels();
 		this.#clampPresetCursor();
 		if (this.#openSmartRoutingAfterPresetRefresh) {
@@ -3156,11 +3161,14 @@ export class ModelSelectorComponent extends Container {
 		this.#presetScopeIndex = 0;
 		this.#presetLoginHint = undefined;
 		this.#activeTabIndex = this.#providers.findIndex(tab => tab.id === ALL_TAB);
-		this.#selectedIndex =
-			options?.imageRoleFilter || seed !== undefined ? 0 : (this.#selectedIndexByTab.get(ALL_TAB) ?? 0);
+		this.#selectedIndex = 0;
 		this.#imageRoleFilter = options?.imageRoleFilter ?? false;
 		this.#setSearchInputValue(seed ?? this.#searchInput.getValue());
 		void this.#initializeCatalogView();
+		if (this.#catalogLoaded && !options?.imageRoleFilter && seed === undefined) {
+			this.#restoreModelSelection(ALL_TAB);
+			this.#updateList();
+		}
 	}
 
 	async #initializeCatalogView(): Promise<void> {
@@ -4295,7 +4303,7 @@ export class ModelSelectorComponent extends Container {
 			this.#updateList();
 			this.#requestRender();
 		} else {
-			this.#selectedIndex = this.#selectedIndexByTab.get(targetTab.id) ?? 0;
+			this.#selectedIndex = 0;
 			void this.#initializeCatalogView();
 			this.#requestRender();
 		}
