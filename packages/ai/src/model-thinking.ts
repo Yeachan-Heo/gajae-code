@@ -661,18 +661,22 @@ export function requiresAnthropicThinkingDisableWhenOff(modelId: string): boolea
 }
 
 /**
- * Fable 5.2+ thinks whenever `thinking` is omitted and rejects an explicit
- * `type: "disabled"`, so a user-facing Off choice cannot be honored. Selectors must not
- * offer Off for these models; requests keep omitting the provider-rejected field.
+ * Fable 5.2+, Opus 5.5+, and Sonnet 5.6+ think whenever `thinking` is omitted and reject an
+ * explicit `type: "disabled"`, so a user-facing Off choice cannot be honored. Selectors must
+ * not offer Off for these models; requests keep omitting the provider-rejected field.
  */
 export function isAnthropicThinkingAlwaysOn(modelId: string): boolean {
 	const parsed = parseAnthropicModel(getCanonicalModelId(modelId));
-	return parsed?.kind === "fable" && semverGte(parsed.version, "5.2");
+	if (!parsed) return false;
+	if (parsed.kind === "fable") return semverGte(parsed.version, "5.2");
+	if (parsed.kind === "opus") return semverGte(parsed.version, "5.5");
+	if (parsed.kind === "sonnet") return semverGte(parsed.version, "5.6");
+	return false;
 }
 
 /**
- * Model-aware always-on predicate: Fable 5.2+ by id, plus MiniMax-M4 on its
- * first-party Anthropic-compatible route.
+ * Model-aware always-on predicate: Fable 5.2+, Opus 5.5+, Sonnet 5.6+, plus
+ * MiniMax-M4 on its first-party Anthropic-compatible route.
  */
 export function isAnthropicThinkingAlwaysOnModel(model: ApiModel<Api>): boolean {
 	return isMiniMaxM4AnthropicModel(model) || isAnthropicThinkingAlwaysOn(model.id);
@@ -1123,6 +1127,16 @@ function inferDefaultEffort<TApi extends Api>(model: ApiModel<TApi>, parsedModel
 		// Haiku 5.5 defaults to medium adaptive effort instead of the global high.
 		return Effort.Medium;
 	}
+	if (
+		parsedModel.family === "anthropic" &&
+		(parsedModel.kind === "opus" || parsedModel.kind === "sonnet") &&
+		semverEqual(parsedModel.version, "5.6") &&
+		((model.provider === "anthropic" && model.api === "anthropic-messages") ||
+			(model.provider === "amazon-bedrock" && model.api === "bedrock-converse-stream"))
+	) {
+		// Claude Opus 5.6 and Sonnet 5.6 default to medium adaptive effort.
+		return Effort.Medium;
+	}
 	return undefined;
 }
 
@@ -1450,7 +1464,10 @@ function inferThinkingControlMode<TApi extends Api>(
 			if (parsedModel.family === "anthropic") {
 				if (
 					semverGte(parsedModel.version, "4.6") &&
-					(parsedModel.kind === "opus" || parsedModel.kind === "fable" || parsedModel.kind === "haiku")
+					(parsedModel.kind === "opus" ||
+						parsedModel.kind === "fable" ||
+						parsedModel.kind === "haiku" ||
+						(parsedModel.kind === "sonnet" && semverGte(parsedModel.version, "5.6")))
 				) {
 					return "anthropic-adaptive";
 				}
