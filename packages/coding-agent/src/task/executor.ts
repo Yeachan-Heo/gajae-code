@@ -1304,9 +1304,11 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 	const skipPythonPreflight = Array.isArray(toolNames) && !toolNames.includes("eval");
 
 	const outputChunks: string[] = [];
-	const finalOutputChunks: string[] = [];
+	let hasFinalOutput = false;
+	const tracksProgress = Boolean(onProgress || options.eventBus);
 	const RECENT_OUTPUT_TAIL_BYTES = 8 * 1024;
 	let recentOutputTail = "";
+	let recentOutputDirty = false;
 	let stderr = "";
 	let resolved = false;
 	type AbortReason = "signal" | "terminate" | "timeout";
@@ -1424,6 +1426,12 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 	let progressTimeoutId: NodeJS.Timeout | null = null;
 
 	const emitProgressNow = () => {
+		// Streaming deltas can arrive much faster than we publish snapshots.
+		if (recentOutputDirty) {
+			const lines = recentOutputTail.split("\n").filter(line => line.trim());
+			progress.recentOutput = lines.slice(-8).reverse();
+			recentOutputDirty = false;
+		}
 		progress.durationMs = Date.now() - startTime;
 		const progressSnapshot = structuredClone(progress);
 		onProgress?.(progressSnapshot);
@@ -1442,6 +1450,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 	};
 
 	const scheduleProgress = (flush = false) => {
+		if (!tracksProgress) return;
 		if (flush) {
 			if (progressTimeoutId) {
 				clearTimeout(progressTimeoutId);
@@ -1562,23 +1571,19 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 		return isProviderStreamingUpdate(event);
 	};
 
-	const updateRecentOutputLines = () => {
-		const lines = recentOutputTail.split("\n").filter(line => line.trim());
-		progress.recentOutput = lines.slice(-8).reverse();
-	};
-
 	const appendRecentOutputTail = (text: string) => {
 		if (!text) return;
 		recentOutputTail += text;
 		if (recentOutputTail.length > RECENT_OUTPUT_TAIL_BYTES) {
 			recentOutputTail = recentOutputTail.slice(-RECENT_OUTPUT_TAIL_BYTES);
 		}
-		updateRecentOutputLines();
+		recentOutputDirty = true;
 	};
 
 	const resetRecentOutput = () => {
 		recentOutputTail = "";
-		progress.recentOutput = [];
+		recentOutputDirty = false;
+		progress.recentOutput.length = 0;
 	};
 
 	const forwardSubagentEvent = (
@@ -1745,8 +1750,10 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					progress.retryState = undefined;
 					flushProgress = true;
 				}
-				const textDelta = getProviderTextDelta(event);
-				if (textDelta !== undefined) appendRecentOutputTail(textDelta);
+				if (tracksProgress) {
+					const textDelta = getProviderTextDelta(event);
+					if (textDelta !== undefined) appendRecentOutputTail(textDelta);
+				}
 				break;
 			}
 
@@ -1757,7 +1764,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					if (isSuccessfulProviderAssistantMessage(event.message)) lastProviderProgressAtMs = now;
 					const messageContent =
 						getMessageContent(event.message) || (event as AgentEvent & { content?: unknown }).content;
-					if (messageContent && Array.isArray(messageContent)) {
+					if (!hasFinalOutput && messageContent && Array.isArray(messageContent)) {
 						for (const block of messageContent) {
 							if (block.type === "text" && block.text) {
 								outputChunks.push(block.text);
@@ -1837,7 +1844,12 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 						if (messageContent && Array.isArray(messageContent)) {
 							for (const block of messageContent) {
 								if (block.type === "text" && block.text) {
-									finalOutputChunks.push(block.text);
+									// The first nonempty final block supersedes all message_end fallback text.
+									if (!hasFinalOutput) {
+										outputChunks.length = 0;
+										hasFinalOutput = true;
+									}
+									outputChunks.push(block.text);
 								}
 							}
 						}
@@ -2906,8 +2918,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 		stderr = done.error;
 	}
 
-	// Use final output if available, otherwise accumulated output
-	let rawOutput = finalOutputChunks.length > 0 ? finalOutputChunks.join("") : outputChunks.join("");
+	let rawOutput = outputChunks.join("");
 	const yieldItems = progress.extractedToolData?.yield as YieldItem[] | undefined;
 	const reportFindingDetails = progress.extractedToolData?.report_finding as ReportFindingDetails[] | undefined;
 	const finalized = finalizeSubprocessOutput({
