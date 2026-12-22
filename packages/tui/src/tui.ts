@@ -412,7 +412,9 @@ export interface ViewportAnchorRender {
 	anchors: Array<ViewportAnchorRow | null>;
 	/** Live suffix and its compact replacement. A bottom-aligned side pane
 	 * may need to recompose some preceding rows without changing their left lane. */
-	preview?: { start: number; compact: string[]; rewind?: number; laneWidth?: number };
+	preview?: { start: number; compact: string[]; rewind?: number };
+	/** Available even if the final tool settles in the same frame as a pane toggle. */
+	laneWidth?: number;
 }
 
 export interface ViewportAnchorProvider extends Component {
@@ -809,7 +811,6 @@ export class Container implements ViewportAnchorProvider {
 					start: preview?.start ?? lines.length + rendered.preview.start,
 					compact: preview ? preview.compact.concat(rendered.preview.compact) : rendered.preview.compact,
 					rewind: preview?.rewind ?? rendered.preview.rewind,
-					laneWidth: preview?.laneWidth ?? rendered.preview.laneWidth,
 				};
 				if (child.deferTranscriptResult) {
 					pending ??= [];
@@ -5526,7 +5527,8 @@ export class TUI extends Container {
 		let unsettledLiveTailStart: number | null = null;
 		let preview: ViewportAnchorRender["preview"];
 		let previewEnd = 0;
-		let laneOffset = 0;
+		let laneOffset = this.#liveLaneOffset;
+		let laneWidth = width;
 		const anchorRenderFailureCountBefore = viewportAnchorRenderFailureCount;
 		for (let childIndex = 0; childIndex < this.children.length; childIndex++) {
 			const child = this.children[childIndex];
@@ -5568,6 +5570,10 @@ export class TUI extends Container {
 			}
 			renderedChildren.set(child, safeLines);
 			const childStart = renderedLines.length;
+			if (rendered.laneWidth !== undefined) {
+				laneWidth = rendered.laneWidth;
+				laneOffset = childStart + (reusedAnchor?.lines.length ?? 0);
+			}
 			if (rendered.preview && (!hasStickySuffix || childIndex < pinnedChildIndex)) {
 				const offset = childStart + (reusedAnchor?.lines.length ?? 0);
 				if (!preview) laneOffset = offset;
@@ -5576,7 +5582,6 @@ export class TUI extends Container {
 					start: preview?.start ?? offset + rendered.preview.start,
 					compact: preview ? preview.compact.concat(rendered.preview.compact) : rendered.preview.compact,
 					rewind: preview?.rewind ?? rendered.preview.rewind,
-					laneWidth: preview?.laneWidth ?? rendered.preview.laneWidth,
 				};
 			}
 			if (
@@ -5729,7 +5734,7 @@ export class TUI extends Container {
 				// Changing the IRC lane rewraps the same transcript without a
 				// terminal resize. Translate the frontier in both directions;
 				// a longer wrapped prefix is not newly appended output.
-				if (preview && this.#liveLaneWidth !== (preview.laneWidth ?? width)) {
+				if (this.#liveLaneWidth !== laneWidth) {
 					this.#foldedHistory = undefined;
 					// Match only the previously admitted left-lane text. Rows below
 					// that boundary can wrap independently, and the IRC column is not
@@ -5747,9 +5752,7 @@ export class TUI extends Container {
 						let matched = 0;
 						let row = laneOffset;
 						while (row < prefix && matched < committed.length) {
-							const text = reflowBoundaryText(
-								sliceByColumn(newLines[row], 0, preview.laneWidth ?? width, false),
-							);
+							const text = reflowBoundaryText(sliceByColumn(newLines[row], 0, laneWidth, false));
 							if (!committed.startsWith(text, matched)) {
 								const rest = committed.slice(matched);
 								if (text.startsWith(rest)) this.#partialLaneRow = { row, prefix: rest };
@@ -5776,7 +5779,7 @@ export class TUI extends Container {
 				}
 			}
 			this.#livePreviewStart = preview?.start;
-			this.#liveLaneWidth = preview?.laneWidth ?? width;
+			this.#liveLaneWidth = laneWidth;
 			this.#liveLaneOffset = laneOffset;
 			// A growing preview must not cover rows that are not yet in terminal
 			// history. Reserve a row per running tool, never a screenful

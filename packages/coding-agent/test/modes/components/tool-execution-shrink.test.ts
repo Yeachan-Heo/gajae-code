@@ -530,8 +530,8 @@ describe("tool completion compacts the pinned TUI", () => {
 	}
 
 	for (const isProcessTerminal of [false, true]) {
-		for (const keepOpen of [false, true]) {
-			it(`preserves wrapped history across live IRC reflow and settlement (keepOpen=${keepOpen}, process=${isProcessTerminal})`, async () => {
+		for (const transition of ["stay-open", "close", "close-on-completion"]) {
+			it(`preserves wrapped history across live IRC reflow and settlement (${transition}, process=${isProcessTerminal})`, async () => {
 				const width = 100;
 				const terminal = new VirtualTerminal(width, 24, { isProcessTerminal });
 				const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
@@ -581,8 +581,8 @@ describe("tool completion compacts the pinned TUI", () => {
 					expect(opened.slice(0, before.length)).toEqual(before);
 					expect(tokens(plain(terminal.getScrollBuffer()))).toEqual(tokens(history));
 
-					if (!keepOpen) {
-						split.setVisible(false);
+					if (transition !== "stay-open") split.setVisible(false);
+					if (transition === "close") {
 						await render();
 						expect(scrollbackTokens()).toEqual(opened);
 					}
