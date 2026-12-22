@@ -1661,6 +1661,16 @@ export class AttachedSession {
 		this.#pollTimer.unref?.();
 	}
 
+	#isCurrentActiveTurn(queried: ActiveTurn): boolean {
+		const current = this.#activeTurn;
+		if (!current) return false;
+		if (queried.commandId && queried.turnId) {
+			return current.commandId === queried.commandId && current.turnId === queried.turnId;
+		}
+		if (queried.clientRef) return current.clientRef === queried.clientRef;
+		return false;
+	}
+
 	async #refreshTurnStatus(): Promise<void> {
 		if (this.#disposed || this.#connectionState !== "attached") return;
 		const active = this.#activeTurn;
@@ -1674,6 +1684,9 @@ export class AttachedSession {
 		} else return;
 		try {
 			const raw = await this.#query("turn.result", selector);
+			// A poll for an older turn can resolve after a newer turn became active.
+			// Discard its status instead of mutating state for the newer turn.
+			if (!this.#isCurrentActiveTurn(active)) return;
 			const result = resultRecord(raw);
 			const status = stringField(result, "status");
 			if (!status) return;

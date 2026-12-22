@@ -10,7 +10,7 @@ import type { HostedFocusTarget, HostedSessionSummary, RetainedSubsessionSummary
 import { isSilentAbort } from "../../session/messages";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-manager";
 import { parseSessionEntries } from "../../session/session-manager";
-import { formatAttachCommand } from "../attach-command";
+import { formatAttachCommand, formatAttachCommandAffordance } from "../attach-command";
 import { type FocusService, HostedFocus } from "../hosted-focus";
 import {
 	type HubSessionKind,
@@ -768,7 +768,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			...(attachTarget
 				? [
 						truncateToWidth(
-							theme.fg("dim", `attach from another terminal: ${singleLine(attachTarget.command)}`),
+							theme.fg(
+								"dim",
+								`attach from another terminal: ${singleLine(formatAttachCommandAffordance(attachTarget.command))}`,
+							),
 							width,
 						),
 					]
@@ -832,7 +835,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			if (attachTarget && height >= 5)
 				header.push(
 					truncateToWidth(
-						theme.fg("dim", `attach from another terminal: ${sanitizeText(attachTarget.command)} (a:copy)`),
+						theme.fg(
+							"dim",
+							`attach from another terminal: ${sanitizeText(formatAttachCommandAffordance(attachTarget.command))} (a:copy)`,
+						),
 						width,
 					),
 				);
@@ -1043,12 +1049,13 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			const target = this.#attachTarget();
 			if (target) {
 				const command = target.command;
+				const display = formatAttachCommandAffordance(command);
 				this.#copyToClipboard?.(command);
 				const suffix = this.#copyToClipboard ? " (copied)" : "";
 				this.#notice =
 					target.hostState === "open"
-						? `Attach from another terminal: ${command}${suffix}`
-						: `Child host is ${target.hostState}; once running, attach with: ${command}${suffix}`;
+						? `Attach from another terminal: ${display}${suffix}`
+						: `Child host is ${target.hostState}; once running, attach with: ${display}${suffix}`;
 				this.#requestRender();
 				return;
 			}
