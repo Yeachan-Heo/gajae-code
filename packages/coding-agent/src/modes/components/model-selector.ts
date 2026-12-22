@@ -1633,7 +1633,8 @@ export class ModelSelectorComponent extends Container {
 					: this.#pendingActionItem || this.#pendingThinkingChoice
 						? this.#wrapHintText("↑↓ move · Enter select · Esc back", bodyWidth)
 						: this.#renderModelHintLines(bodyWidth);
-				const footerBudget = Math.max(0, bodyHeight - headerLines.length - searchLines.length - 1);
+				const minRows = this.#pinnedCompare && !this.#pendingActionItem && !this.#pendingThinkingChoice ? 2 : 1;
+				const footerBudget = Math.max(0, bodyHeight - headerLines.length - searchLines.length - minRows);
 				const footerLines =
 					hints.length + scopeLines.length <= footerBudget
 						? [...scopeLines, ...hints]
@@ -1772,6 +1773,18 @@ export class ModelSelectorComponent extends Container {
 			if (selected) {
 				const summary = (model: Model) =>
 					`${model.contextWindow} ctx · ${model.maxTokens} out · $/1M ${model.cost?.input ?? "?"} in / ${model.cost?.output ?? "?"} out`;
+				if (height < 4) {
+					const compact = (model: Model, title: string) => {
+						const name = truncateToWidth(sanitizeText(modelIdentity(model)), Math.max(8, Math.floor(width / 3)));
+						return `${title}: ${name} · ${summary(model)}`;
+					};
+					const cursor = height === 2 && !this.#browseFocused ? theme.fg("accent", `${modelCursor()} `) : "";
+					return [
+						...(height === 3 ? [lines[0]] : []),
+						compact(this.#pinnedCompare, "Pinned"),
+						cursor + compact(selected, "Current"),
+					];
+				}
 				return [
 					lines[0],
 					theme.fg("muted", `Pinned comparison: ${sanitizeText(modelIdentity(this.#pinnedCompare))}`),
@@ -4412,7 +4425,10 @@ export class ModelSelectorComponent extends Container {
 			}
 		}
 		const canBrowse = this.#canFocusBrowseRail();
-		if (canBrowse && !this.#browseFocused && this.#viewMode === "models" && matchesKey(keyData, "right")) return;
+		if (canBrowse && !this.#browseFocused && this.#viewMode === "models" && matchesKey(keyData, "right")) {
+			if (this.#getActiveTabId() !== ROLES_TAB) this.#searchInput.handleInput(keyData);
+			return;
+		}
 		if (!canBrowse) this.#browseFocused = false;
 		if (
 			canBrowse &&

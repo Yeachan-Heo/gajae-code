@@ -418,6 +418,17 @@ test("shrinking from 90 to 89 columns hides the Browse rail and returns focus to
 	expect(b.selections).toEqual([]);
 });
 
+test("short comparison panes show both sides and Right moves the search caret", async () => {
+	for (const rows of [12, 13]) {
+		const b = await browser(false, false, 30, rows);
+		b.press("\t", "\t", "\x10", KEY.down);
+		expect(b.render()).toContain("Pinned:");
+		expect(b.render()).toContain("Current:");
+		b.press("\x10", ..."Orhid", "\x01", KEY.right, KEY.right, "c");
+		expect(b.render()).toContain("> Orchid");
+	}
+});
+
 test("short terminals keep role validation and pinned comparisons visible", async () => {
 	const roles = await browser(false, false, 0, 11);
 	roles.press("n", ..."default", "\r");
