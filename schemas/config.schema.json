@@ -2773,7 +2773,8 @@
 						"specstream",
 						"sofya",
 						"contextdev",
-						"tinyfish"
+						"tinyfish",
+						"searchapi"
 					],
 					"default": "auto"
 				},
@@ -2803,7 +2804,8 @@
 							"specstream",
 							"sofya",
 							"contextdev",
-							"tinyfish"
+							"tinyfish",
+							"searchapi"
 						]
 					},
 					"description": "Ordered fallback web search providers after the active model native provider",
@@ -3275,7 +3277,8 @@
 						"specstream",
 						"sofya",
 						"contextdev",
-						"tinyfish"
+						"tinyfish",
+						"searchapi"
 					],
 					"description": "Provider for web search tool",
 					"default": "auto"
