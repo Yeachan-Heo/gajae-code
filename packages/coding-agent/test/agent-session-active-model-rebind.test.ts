@@ -1972,58 +1972,76 @@ describe("AgentSession active model rebind after a provider configuration change
 		}
 	}, 30_000);
 
-	it("keeps a provider error that reports model_unavailable non-local on the bus host's agent_end", async () => {
-		const { session, root } = await setup([{ id: provider, baseUrl: endpointA }], {
-			busHost: true,
-			stream: model => {
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					const message: AssistantMessage = {
-						role: "assistant",
-						content: [],
-						api: model.api,
-						provider: model.provider,
-						model: model.id,
-						usage: {
-							input: 0,
-							output: 0,
-							cacheRead: 0,
-							cacheWrite: 0,
-							totalTokens: 0,
-							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-						},
-						stopReason: "error",
-						errorMessage: unavailableMessage,
-						errorCode: MODEL_UNAVAILABLE_CODE,
-						timestamp: Date.now(),
-					};
-					stream.push({ type: "start", partial: message });
-					stream.push({ type: "error", reason: "error", error: message });
-				});
-				return stream;
+	for (const [label, metadata] of [
+		["direct", { errorCode: MODEL_UNAVAILABLE_CODE }],
+		[
+			"direct with transport classifier",
+			{
+				errorCode: MODEL_UNAVAILABLE_CODE,
+				transportFailure: { kind: "transport", status: 404, providerCode: "invalid_request_error" },
 			},
-		});
-		const { client, frames } = await connectBusHost(session, root);
-		try {
-			const accepted = await client.control("turn.prompt", { text: "go" });
-			expect(accepted).toMatchObject({ ok: true });
-			const { commandId, turnId } = acceptedCorrelation(accepted);
-			const terminal = await waitForBusTerminal(frames, commandId, turnId, "bus provider failure");
-			const rejection = {
-				error: { code: "provider_rejected" },
-				outcome: { kind: "failed", category: "provider_rejected", providerCode: "provider_rejected" },
-			};
-			expect(terminal).toMatchObject(rejection);
-			const result = await client.query("turn.result", { kind: "prompt", commandId, turnId });
-			expect(result).toMatchObject({ ok: true, result: { status: "failed", ...rejection } });
-			const wire = JSON.stringify([terminal, result]);
-			expect(wire).not.toContain(MODEL_UNAVAILABLE_CODE);
-			expect(wire).not.toContain(MODEL_UNAVAILABLE_RECOVERY_MESSAGE);
-			expect(wire).not.toContain("Choose the model again");
-		} finally {
-			await client.close();
-		}
-	}, 30_000);
+		],
+		[
+			"transport with direct classifier",
+			{
+				errorCode: "invalid_request_error",
+				transportFailure: { kind: "transport", status: 404, providerCode: MODEL_UNAVAILABLE_CODE },
+			},
+		],
+	] as const) {
+		it(`keeps a provider error that reports model_unavailable non-local on the bus host's agent_end (${label})`, async () => {
+			const { session, root } = await setup([{ id: provider, baseUrl: endpointA }], {
+				busHost: true,
+				stream: model => {
+					const stream = new AssistantMessageEventStream();
+					queueMicrotask(() => {
+						const message: AssistantMessage = {
+							role: "assistant",
+							content: [],
+							api: model.api,
+							provider: model.provider,
+							model: model.id,
+							usage: {
+								input: 0,
+								output: 0,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 0,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+							stopReason: "error",
+							errorMessage: unavailableMessage,
+							...metadata,
+							timestamp: Date.now(),
+						};
+						stream.push({ type: "start", partial: message });
+						stream.push({ type: "error", reason: "error", error: message });
+					});
+					return stream;
+				},
+			});
+			const { client, frames } = await connectBusHost(session, root);
+			try {
+				const accepted = await client.control("turn.prompt", { text: "go" });
+				expect(accepted).toMatchObject({ ok: true });
+				const { commandId, turnId } = acceptedCorrelation(accepted);
+				const terminal = await waitForBusTerminal(frames, commandId, turnId, "bus provider failure");
+				const rejection = {
+					error: { code: "provider_rejected" },
+					outcome: { kind: "failed", category: "provider_rejected", providerCode: "provider_rejected" },
+				};
+				expect(terminal).toMatchObject(rejection);
+				const result = await client.query("turn.result", { kind: "prompt", commandId, turnId });
+				expect(result).toMatchObject({ ok: true, result: { status: "failed", ...rejection } });
+				const wire = JSON.stringify([terminal, result]);
+				expect(wire).not.toContain(MODEL_UNAVAILABLE_CODE);
+				expect(wire).not.toContain(MODEL_UNAVAILABLE_RECOVERY_MESSAGE);
+				expect(wire).not.toContain("Choose the model again");
+			} finally {
+				await client.close();
+			}
+		}, 30_000);
+	}
 
 	it("publishes a refused queued follow-up with model_unavailable recovery through the bus host", async () => {
 		const { session, root, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }], {

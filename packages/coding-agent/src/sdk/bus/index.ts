@@ -11176,9 +11176,8 @@ export function createNotificationsExtension(
 				// assistant message; the phase is finalized against the durable record
 				// (startedAt) when the outcome is claimed.
 				const localRefusal = isLocalModelRefusal(terminalAssistant);
-				const classifier = localRefusal ? undefined : assistantFailureCode(terminalAssistant);
 				if (localRefusal) modelFailureCode = MODEL_UNAVAILABLE_CODE;
-				else if (classifier === undefined && terminalAssistant?.stopReason === "error") {
+				else if (terminalAssistant?.stopReason === "error") {
 					try {
 						const failure = terminalAssistant as {
 							errorCode?: unknown;
@@ -11193,7 +11192,7 @@ export function createNotificationsExtension(
 						// Untrusted adapter accessors cannot prevent terminalization.
 					}
 				}
-				const providerCode = modelFailureCode ?? classifier;
+				const providerCode = modelFailureCode ?? assistantFailureCode(terminalAssistant);
 				outcome = failedPromptOutcome({
 					code: "prompt_failed",
 					provenance: "agent_failed",
