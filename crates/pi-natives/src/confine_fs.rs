@@ -121,6 +121,8 @@ mod unix {
 	std::thread_local! {
 		static BEFORE_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
 			const { std::cell::RefCell::new(None) };
+		static AFTER_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+			const { std::cell::RefCell::new(None) };
 		static BEFORE_ROLLBACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
 			const { std::cell::RefCell::new(None) };
 		static BEFORE_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce(libc::c_int)>>> =
@@ -130,6 +132,11 @@ mod unix {
 	#[cfg(test)]
 	pub(super) fn set_before_publish_hook(hook: Box<dyn FnOnce()>) {
 		BEFORE_PUBLISH.with(|slot| *slot.borrow_mut() = Some(hook));
+	}
+
+	#[cfg(test)]
+	pub(super) fn set_after_publish_hook(hook: Box<dyn FnOnce()>) {
+		AFTER_PUBLISH.with(|slot| *slot.borrow_mut() = Some(hook));
 	}
 
 	#[cfg(test)]
@@ -145,6 +152,15 @@ mod unix {
 	#[cfg(test)]
 	fn before_publish() {
 		BEFORE_PUBLISH.with(|slot| {
+			if let Some(hook) = slot.borrow_mut().take() {
+				hook();
+			}
+		});
+	}
+
+	#[cfg(test)]
+	fn after_publish() {
+		AFTER_PUBLISH.with(|slot| {
 			if let Some(hook) = slot.borrow_mut().take() {
 				hook();
 			}
@@ -877,6 +893,14 @@ mod unix {
 				#[cfg(test)]
 				before_write(staged.0);
 				write_all(&staged, data)?;
+				if existing.is_some() {
+					// Writing clears setuid/setgid bits on POSIX; restore the documented
+					// full mode before publication.
+					// SAFETY: staged is live.
+					if unsafe { libc::fchmod(staged.0, mode) } != 0 {
+						return Err(last_os_error());
+					}
+				}
 				// SAFETY: staged is live.
 				if unsafe { libc::fsync(staged.0) } != 0 {
 					return Err(last_os_error());
@@ -887,6 +911,8 @@ mod unix {
 					None => {
 						rename_noreplace(&dir, &tmp, &leaf)?;
 						cleanup_temp = false;
+						#[cfg(test)]
+						after_publish();
 						let staged_stat = fstat(&staged)?;
 						let published = lstat_at(&dir, &leaf);
 						let published_matches = matches!(
@@ -897,10 +923,9 @@ mod unix {
 									&& current.st_ino == staged_stat.st_ino
 						);
 						if !published_matches {
-							unlink_at(&dir, &leaf);
 							return Err(ConfineError::Io(io::Error::other(
-								"staging entry was replaced before publication; refusing to publish a \
-								 different file",
+								"staging entry was replaced before or after publication; refusing to \
+								 remove a different file",
 							)));
 						}
 					},
@@ -1116,7 +1141,10 @@ mod tests {
 		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
 			.expect_err("replaced staging entry must not be published");
 		assert!(reason(err).contains("staging entry was replaced"));
-		assert!(!root.path().join("target.txt").exists());
+		assert_eq!(
+			fs::read_to_string(&root.path().join("target.txt")).expect("substitute remains"),
+			"substitute"
+		);
 
 		let target = root.path().join("target.txt");
 		fs::write(&target, "old").expect("write target");
@@ -1202,6 +1230,46 @@ mod tests {
 		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
 			.expect_err("concurrent creation must fail publication");
 		assert_eq!(fs::read_to_string(&target).expect("read concurrent target"), "concurrent");
+	}
+
+	#[test]
+	fn write_atomic_replacement_after_publication_is_not_deleted() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		let replacement = root.path().join("replacement.txt");
+		fs::write(&replacement, "concurrent").expect("write replacement");
+		let hook_target = target.clone();
+		let hook_replacement = replacement.clone();
+		unix::set_after_publish_hook(Box::new(move || {
+			fs::rename(&hook_replacement, &hook_target).expect("replace published file");
+		}));
+		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect_err("post-publication replacement must fail verification");
+		assert!(reason(err).contains("after publication"));
+		assert_eq!(
+			fs::read_to_string(&target).expect("concurrent replacement must remain"),
+			"concurrent"
+		);
+	}
+
+	#[test]
+	fn write_atomic_preserves_special_mode_bits() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		fs::write(&target, "old").expect("write target");
+		fs::set_permissions(&target, fs::Permissions::from_mode(0o6755)).expect("chmod target");
+		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect("atomic replace");
+		assert_eq!(fs::read_to_string(&target).expect("read target"), "new");
+		assert_eq!(
+			fs::metadata(&target)
+				.expect("target metadata")
+				.permissions()
+				.mode() & 0o7777,
+			0o6755
+		);
 	}
 
 	#[cfg(target_os = "linux")]
