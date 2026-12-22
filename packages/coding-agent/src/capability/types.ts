@@ -122,6 +122,12 @@ export interface LoadOptions {
 	/** Include items disabled via settings. Default: false */
 	includeDisabled?: boolean;
 	/**
+	 * Drop project-level items before deduplication, so they neither load nor shadow
+	 * a user item with the same key. A confined session sets this: its root is
+	 * model-writable and its ancestors are outside the confinement. Default: false
+	 */
+	excludeProjectLevel?: boolean;
+	/**
 	 * Include providers disabled via settings (for diagnostics). Default: false.
 	 * Items loaded from a disabled provider are not marked by the registry; callers
 	 * compare `_source.provider` against the disabled-provider set themselves.

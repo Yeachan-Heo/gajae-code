@@ -476,6 +476,29 @@ for (const block of response.content) {
 }
 ```
 
+### Independent completions (completeBatch)
+
+Use `completeBatch` only for independent `completeSimple` calls. Keep dependent conversation turns and tool loops sequential.
+
+```typescript
+import { completeBatch, getModel, type CompletionBatchRequest } from "@gajae-code/ai";
+
+const model = getModel("openai", "gpt-5-mini");
+const requests: CompletionBatchRequest[] = ["Explain tides", "Explain rain", "Explain fog"].map(content => ({
+	model,
+	context: { messages: [{ role: "user", content, timestamp: Date.now() }] },
+}));
+const results = await completeBatch(requests, { concurrency: 2, shard: { index: 0, count: 2 } });
+// Original indices 0 and 2, even if 2 finishes first.
+for (const { index, result } of results) {
+	console.log(index, result.status === "fulfilled" ? result.value.stopReason : result.reason);
+}
+```
+
+Omit `shard` to process every request. Each shard selects `inputIndex % count === index` from the same ordered input. `concurrency` and `count` must be positive safe integers; `index` must be a safe integer from zero through `count - 1`. The concurrency limit applies **per shard invocation**, not across processes or providers. Two simultaneous shards with concurrency 2 can run four calls at once.
+
+Each result preserves the promise settlement of `completeSimple`: a returned message with `stopReason: "error"` or `"aborted"` is still fulfilled. A request's `options.signal` affects only that call. Aborting the batch `signal` stops scheduling, signals all active calls, and rejects with the abort reason after those calls settle.
+
 ### Provider-Specific Options (stream/complete)
 
 For fine-grained control, use the provider-specific options:
@@ -665,6 +688,24 @@ A **provider** offers models through a specific API. For example:
 - **Google** models use the `google-generative-ai` API
 - **OpenAI** models use the `openai-responses` API
 - **Mistral, xAI, Cerebras, Groq, etc.** models use the `openai-completions` API (OpenAI-compatible)
+
+### Adding a bundled model
+
+From the repository root, use an exact catalog key to generate only the new entry in `packages/ai/src/models.json`. Repeat `--only` to request several entries together. Everything after the first slash is the model ID.
+
+```sh
+bun run generate-models --only provider/model-id --only provider/vendor/model-id
+```
+
+Quote keys such as `--only 'minimax/MiniMax-M3[1m]'` so the shell passes the brackets literally.
+
+The generator checks models.dev first, then tries endpoint discovery for selected providers with missing keys. The source must report both input and output prices. Explicit zeroes are valid. Endpoints that only list IDs or inherit pricing, including the Codex catalog, cannot supply a new key on their own.
+
+If a requested key is unavailable, matches multiple eligible source rows, lacks explicit prices or limits, or needs an unselected new promotion target, the whole selection fails before writing. Existing rows keep their original text and order. The command reports field changes for review.
+
+Full refreshes and `--only` runs share the same write lock. If two runs overlap, retry the one that reports a conflict. An interrupted write can leave a `models.json.lock` file beside the catalog. Remove it only after confirming that no generator is still writing.
+
+Run the usual pricing and autorouting checks for additions. Running `bun run generate-models` without arguments still refreshes the entire catalog.
 
 ### Querying Providers and Models
 

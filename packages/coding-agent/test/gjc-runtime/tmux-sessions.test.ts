@@ -170,6 +170,18 @@ function installPsmuxAuthorityFixture(
  */
 const itKernelSignalClose = it.skipIf(process.platform === "darwin");
 
+/**
+ * Session creation probes the live tmux server through the real `tmux` client
+ * before planning. Point that probe at an empty socket directory so a server the
+ * developer is running (gjc's own tmux) cannot answer it and turn a stubbed
+ * "absent" plan into a server race.
+ */
+function isolatedTmuxSocketDir(): string {
+	const directory = fsSync.mkdtempSync(path.join(os.tmpdir(), "gjc-tmux-socket-"));
+	fixtureDirectories.push(directory);
+	return directory;
+}
+
 describe("GJC tmux session management", () => {
 	beforeEach(() => {
 		__setBinaryResolverForTests(candidate => (candidate === "tmux" ? "C:\\tools\\tmux.exe" : null));
@@ -877,6 +889,7 @@ describe("GJC tmux session management", () => {
 					GJC_TMUX_SESSION: "psmux-session",
 					GJC_COORDINATOR_SESSION_ID: "operators-session",
 					GJC_COORDINATOR_SESSION_STATE_FILE: stateFile,
+					TMUX_TMPDIR: isolatedTmuxSocketDir(),
 				},
 				{ platform: "win32" },
 			),
@@ -1155,7 +1168,7 @@ describe("GJC tmux session management", () => {
 			try {
 				expect(() =>
 					createGjcTmuxSession(
-						{ GJC_TMUX_COMMAND: "tmux", GJC_TMUX_SESSION: "unmanaged" },
+						{ GJC_TMUX_COMMAND: "tmux", GJC_TMUX_SESSION: "unmanaged", TMUX_TMPDIR: isolatedTmuxSocketDir() },
 						{ platform: "darwin" },
 					),
 				).toThrow("gjc_tmux_owner_isolation_scope_bootstrap_failed:test-stop");
@@ -1201,7 +1214,7 @@ describe("GJC tmux session management", () => {
 				let error: unknown;
 				try {
 					createGjcTmuxSession(
-						{ GJC_TMUX_COMMAND: "tmux", GJC_TMUX_SESSION: "unmanaged" },
+						{ GJC_TMUX_COMMAND: "tmux", GJC_TMUX_SESSION: "unmanaged", TMUX_TMPDIR: isolatedTmuxSocketDir() },
 						{ platform: cgroup ? "linux" : "darwin" },
 					);
 				} catch (caught) {

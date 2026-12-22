@@ -4,6 +4,9 @@ import type { ParsedIrcMessage } from "./utils/irc-message";
 
 type InlineMode = "persistent" | "ephemeral";
 
+/** Inline lifetime of an observation whose full record was released by eviction. */
+export type IrcObservationLifetime = Readonly<{ mode: InlineMode; expiresAt?: number }>;
+
 export const IRC_OBSERVATION_LEDGER_MAX_RECORDS = 10_000;
 export const IRC_OBSERVATION_LEDGER_MAX_RETAINED_UTF8_BYTES = 16 * 1024 * 1024;
 export const IRC_OBSERVATION_LEDGER_MAX_SEEN_IDENTITIES = 100_000;
@@ -59,6 +62,7 @@ function tombstoneIdentity(observationId: string): string {
 export class IrcObservationLedger {
 	#records = new Map<string, IrcObservationRecord>();
 	#retainedUtf8Bytes = 0;
+	#releasedLifetimes = new Map<string, IrcObservationLifetime>();
 	#nextSequence = 0;
 	#seenObservationIdentities = new Set<string>();
 	#identityCapacityExhausted = false;
@@ -103,11 +107,30 @@ export class IrcObservationLedger {
 		}
 	}
 
+	/**
+	 * Eviction must stay distinguishable from cold resume: durable transcript rows
+	 * outlive this bounded ledger, so their inline lifetime has to survive the
+	 * record itself. Only the lifetime (mode + deadline) is retained, never text.
+	 */
+	#rememberReleasedLifetime(record: IrcObservationRecord): void {
+		this.#releasedLifetimes.delete(record.observationId);
+		this.#releasedLifetimes.set(
+			record.observationId,
+			record.mode === "persistent" ? { mode: "persistent" } : { mode: "ephemeral", expiresAt: record.expiresAt! },
+		);
+		while (this.#releasedLifetimes.size > IRC_OBSERVATION_LEDGER_MAX_RECORDS) {
+			const oldestObservationId = this.#releasedLifetimes.keys().next().value;
+			if (oldestObservationId === undefined) return;
+			this.#releasedLifetimes.delete(oldestObservationId);
+		}
+	}
+
 	#evict(observationId: string): void {
 		const record = this.#records.get(observationId);
 		if (!record) return;
 		this.#records.delete(observationId);
 		this.#retainedUtf8Bytes -= record.retainedUtf8Bytes;
+		this.#rememberReleasedLifetime(record);
 		this.#evictedObservationIds.add(observationId);
 	}
 
@@ -156,6 +179,14 @@ export class IrcObservationLedger {
 		return this.#records.get(observationId);
 	}
 
+	/**
+	 * Inline lifetime of a record released by eviction or reset. `undefined` means
+	 * this runtime never observed the ID, i.e. a genuinely cold-resumed row.
+	 */
+	getReleasedLifetime(observationId: string): IrcObservationLifetime | undefined {
+		return this.#releasedLifetimes.get(observationId);
+	}
+
 	getSidebarRecords(): readonly IrcObservationRecord[] {
 		return [...this.#records.values()];
 	}
@@ -176,8 +207,9 @@ export class IrcObservationLedger {
 		if (options?.retireCurrentSessionIdentities) this.#retireCurrentSessionIdentities();
 		else this.#retiredSessionIdentities.clear();
 		if (retainedRecordsChanged) {
-			for (const observationId of this.#records.keys()) {
-				this.#evictedObservationIds.add(observationId);
+			for (const record of this.#records.values()) {
+				this.#evictedObservationIds.add(record.observationId);
+				this.#rememberReleasedLifetime(record);
 			}
 			this.#records.clear();
 			this.#retainedUtf8Bytes = 0;
