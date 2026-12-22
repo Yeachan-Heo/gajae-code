@@ -1,11 +1,16 @@
-import * as threads from "node:worker_threads";
 import type { BashPreflightRequest } from "./bash-preflight";
 import { applyBrushWindowsPath, checkRecursiveDeletion, discoverBrushWindowsSetup } from "./bash-rm-guard";
 
-const port = threads.parentPort;
-if (!port) throw new Error("Bash preflight requires a worker port");
+interface BashPreflightWorkerScope {
+	onmessage: ((event: MessageEvent<BashPreflightRequest>) => void) | null;
+	postMessage(message: unknown): void;
+}
 
-port.once("message", ({ command, options, overlay, windowsBrushSetup }: BashPreflightRequest) => {
+// Keep both sides on the Web Worker protocol used by the global `Worker`
+// constructor. Node's `parentPort` is not available in every Bun worker host.
+const scope = globalThis as unknown as BashPreflightWorkerScope;
+
+scope.onmessage = ({ data: { command, options, overlay, windowsBrushSetup } }) => {
 	const { env } = options;
 	let discoveredSetup = windowsBrushSetup;
 	// Brush discovers Git directories before applying command-level overrides.
@@ -25,5 +30,5 @@ port.once("message", ({ command, options, overlay, windowsBrushSetup }: BashPref
 		}
 	}
 	Object.assign(env, overlay);
-	port.postMessage({ result: checkRecursiveDeletion(command, options), windowsBrushSetup: discoveredSetup });
-});
+	scope.postMessage({ result: checkRecursiveDeletion(command, options), windowsBrushSetup: discoveredSetup });
+};
