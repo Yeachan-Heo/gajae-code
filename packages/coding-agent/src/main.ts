@@ -2688,7 +2688,7 @@ export function confineProjectEnvRefusal(
 	return undefined;
 }
 
-/** Why this process's environment cannot host a confined launch, or `undefined`. */
+/** Why this process's environment or the user's configuration rules out a confined launch, or `undefined`. */
 export function confineLaunchEnvRefusal(): string | undefined {
 	return (
 		confineProjectEnvRefusal(process.env, startupProjectEnvSnapshot()) ??

@@ -481,6 +481,16 @@ const CREDENTIAL_FILE_VARIABLES = [
  */
 const MAGIC_PATH_NAMES = new Set([".vol", ".nofollow", ".resolve"]);
 
+/** Whether this process cannot search `directory`, so the kernel opens nothing beneath it either. */
+function searchDenied(directory: string): boolean {
+	try {
+		fsSync.accessSync(directory, fsSync.constants.X_OK);
+		return false;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EACCES";
+	}
+}
+
 /**
  * The target of the link `name` in `directory`; `undefined` when `name` is no link or
  * nothing can be opened through it; `"unreadable"` when it may be a link the kernel follows
@@ -501,13 +511,7 @@ function linkTarget(directory: string, name: string): { target: string } | "unre
 		if (code === "ENOENT" || code === "ENOTDIR") return undefined;
 		if (code !== "EACCES") return "unreadable";
 	}
-	// In a directory this process cannot search, the kernel cannot look the name up either.
-	try {
-		fsSync.accessSync(directory, fsSync.constants.X_OK);
-		return "unreadable";
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "EACCES" ? undefined : "unreadable";
-	}
+	return searchDenied(directory) ? undefined : "unreadable";
 }
 
 /** The real path of `target`, or `target` when it is missing; `realRoot` is recognized even where realpath is denied. */
@@ -577,56 +581,117 @@ function reachesRoot(root: string, target: string): boolean {
 	return [...new Set([target, path.resolve(target)])].some(spelling => looksUpNameInRoot(root, spelling));
 }
 
-/** Programs gjc itself starts by name on the host, also in a confined session. */
-const HOST_PROGRAMS = ["bun", "ffmpeg", "gh", "git", "node", "python", "python3", "sox", "tmux"] as const;
-
-/** Files in the home directory that gjc, or `tmux` when gjc starts it, takes commands or credentials from. */
-const HOME_CONFIG_FILES = [
-	".env",
-	".aws/config",
-	".aws/credentials",
-	".config/gcloud/application_default_credentials.json",
-	".config/opencode/opencode.json",
-	".config/tmux/tmux.conf",
-	".cursor/settings.json",
-	".gemini/settings.json",
-	".tmux.conf",
+/** Programs gjc itself starts by name on the host. */
+const HOST_PROGRAMS = [
+	"arecord",
+	"bun",
+	"cmux",
+	"defaults",
+	"ffmpeg",
+	"gh",
+	"git",
+	"herdr",
+	"node",
+	"open",
+	"osascript",
+	"pbcopy",
+	"pbpaste",
+	"python",
+	"python3",
+	"sox",
+	"ssh",
+	"tmux",
+	"uv",
 ] as const;
 
-/** The links directly in `directory` and in its immediate subdirectories. */
-function linksIn(directory: string, depth = 2): string[] {
+/**
+ * Files in the home directory that gjc, a shell it starts, or a program in
+ * {@link HOST_PROGRAMS} takes settings, commands or credentials from.
+ */
+const HOME_CONFIG_FILES = [
+	".aws/config",
+	".aws/credentials",
+	".bash_login",
+	".bash_profile",
+	".bashrc",
+	".cursor/settings.json",
+	".env",
+	".gemini/settings.json",
+	".gitconfig",
+	".profile",
+	".ssh/config",
+	".tmux.conf",
+	".zlogin",
+	".zprofile",
+	".zshenv",
+	".zshrc",
+] as const;
+
+/** The same for files beneath `~/.config`, which `XDG_CONFIG_HOME` may move for some programs. */
+const XDG_CONFIG_FILES = [
+	"gcloud/application_default_credentials.json",
+	"gh/config.yml",
+	"git/config",
+	"opencode/opencode.json",
+	"tmux/tmux.conf",
+] as const;
+
+/** Directories holding only data gjc writes, often tens of thousands of files, and no configuration. */
+const GJC_DATA_DIRECTORIES = new Set(["blobs", "runtime", "sessions"]);
+
+/**
+ * The links in `directory` down to `depth` levels, leaving out {@link GJC_DATA_DIRECTORIES}. Throws when a directory cannot be listed although
+ * files in it can be opened.
+ */
+function linksIn(directory: string, depth: number): string[] {
 	let entries: fsSync.Dirent[];
 	try {
 		entries = fsSync.readdirSync(directory, { withFileTypes: true });
-	} catch {
-		return [];
+	} catch (error) {
+		const { code } = error as NodeJS.ErrnoException;
+		if (code === "ENOENT" || code === "ENOTDIR" || searchDenied(directory)) return [];
+		throw error;
 	}
 	return entries.flatMap(entry => {
 		const file = path.join(directory, entry.name);
 		if (entry.isSymbolicLink()) return [file];
-		return entry.isDirectory() && depth > 1 ? linksIn(file, depth - 1) : [];
+		return entry.isDirectory() && depth > 1 && !GJC_DATA_DIRECTORIES.has(entry.name) ? linksIn(file, depth - 1) : [];
 	});
 }
 
 /**
  * Why the user's own configuration cannot serve a session confined to `root`, or
  * `undefined`. A configuration file kept in a repository and linked from the home or agent
- * directory is the model's to edit when that repository is the root, and gjc runs commands
- * from it on the host.
+ * directory is the model's to edit when that repository is the root, and gjc or a program it
+ * starts acts on it on the host. Besides the known files, every hidden link in the home
+ * directory counts, because each program reads its own.
  */
 export function confinedUserConfigRefusal(
 	root: string,
 	agentDir: string = getAgentDir(),
-	home: string | undefined = getTrustedHomeDir(),
+	home: string = getTrustedHomeDir(),
+	configRoot: string = getConfigRootDir(),
 ): string | undefined {
-	const files = [
-		...HOME_CONFIG_FILES.map(file => path.join(home, file)),
-		...[...new Set([getConfigRootDir(), path.resolve(agentDir)])].flatMap(directory => linksIn(directory)),
-	];
-	const file = files.find(candidate => reachesRoot(root, candidate));
+	const xdgConfig = process.env.XDG_CONFIG_HOME;
+	const configHomes = [path.join(home, ".config"), ...(xdgConfig && path.isAbsolute(xdgConfig) ? [xdgConfig] : [])];
+	let file: string | undefined;
+	try {
+		file = [
+			...HOME_CONFIG_FILES.map(name => path.join(home, name)),
+			...configHomes.flatMap(directory => [
+				...XDG_CONFIG_FILES.map(name => path.join(directory, name)),
+				...linksIn(directory, 2),
+			]),
+			...linksIn(home, 1).filter(link => path.basename(link).startsWith(".")),
+			// Deep enough for `skills/<name>/SKILL.md` and `extensions/<name>/index.ts`.
+			...[...new Set([configRoot, path.resolve(agentDir)])].flatMap(directory => linksIn(directory, 3)),
+		].find(candidate => reachesRoot(root, candidate));
+	} catch (error) {
+		return `--confine refused: the user configuration cannot be checked for links into the confined directory ${root}: ${(error as Error).message}`;
+	}
 	return (
 		file &&
-		`--confine refused: ${file} resolves, or may resolve, into the confined directory ${root}, where the model could change configuration that gjc uses outside the sandbox. Replace the link with a copy, or start gjc in another directory.`
+		`--confine refused: ${file} is, or may resolve, in the confined directory ${root}, where the model could change configuration that is used outside the sandbox. If it is a link, replace it with a copy, or start gjc in another directory.`
 	);
 }
 
@@ -641,18 +706,17 @@ export function confinedHostEnvironmentRefusal(
 	env: Readonly<Record<string, string | undefined>> = process.env,
 ): string | undefined {
 	for (const entry of env.PATH?.split(path.delimiter) ?? []) {
-		if (path.isAbsolute(entry) && !reachesRoot(root, entry)) continue;
-		const problem = path.isAbsolute(entry)
-			? `resolves, or may resolve, into the confined directory ${root}`
-			: entry.startsWith("~")
-				? "starts with an unexpanded ~, which makes it relative"
-				: "is empty or relative";
-		return `--confine refused: the PATH entry ${JSON.stringify(entry)} ${problem}, so the model could replace programs gjc runs outside the sandbox. Remove it from PATH or write a full path outside the root (check an active virtual environment, your shell profile, and /etc/paths.d), and start again.`;
-	}
-	for (const directory of env.PATH?.split(path.delimiter) ?? []) {
+		if (!path.isAbsolute(entry) || reachesRoot(root, entry)) {
+			const problem = path.isAbsolute(entry)
+				? `resolves, or may resolve, into the confined directory ${root}`
+				: entry.startsWith("~")
+					? "starts with an unexpanded ~, which makes it relative"
+					: "is empty or relative";
+			return `--confine refused: the PATH entry ${JSON.stringify(entry)} ${problem}, so the model could replace programs gjc runs outside the sandbox. Remove it from PATH or write a full path outside the root (check an active virtual environment, your shell profile, and /etc/paths.d), and start again.`;
+		}
 		for (const name of HOST_PROGRAMS) {
-			const program = path.join(directory, name);
-			if (linkTarget(directory, name) === undefined || !reachesRoot(root, program)) continue;
+			const program = path.join(entry, name);
+			if (linkTarget(entry, name) === undefined || !reachesRoot(root, program)) continue;
 			return `--confine refused: ${program} is a link that resolves, or may resolve, into the confined directory ${root}, so the model could replace a program gjc runs outside the sandbox. Remove the link or its directory from PATH, and start again.`;
 		}
 	}

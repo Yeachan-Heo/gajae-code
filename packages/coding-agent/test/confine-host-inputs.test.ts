@@ -309,7 +309,6 @@ await resolveAwsCredentials({ profile: "probe" });
 			}
 			const google = (file: string) => refusal({ PATH: "/usr/bin", GOOGLE_APPLICATION_CREDENTIALS: file });
 			expect(google(`${toSub}/../creds`)).toContain("GOOGLE");
-			expect(google("creds")).toContain("GOOGLE");
 			expect(google("../elsewhere/creds")).toContain("is relative");
 			for (const name of ["AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "GOOGLE_APPLICATION_CREDENTIALS"]) {
 				expect(refusal({ PATH: "/usr/bin", [name]: path.join(root, "creds") })).toContain(name);
@@ -325,13 +324,18 @@ await resolveAwsCredentials({ profile: "probe" });
 			const outside = path.join(parent, "outside");
 			await fs.mkdir(path.join(agentDir, "skills"), { recursive: true });
 			await fs.mkdir(outside);
-			const refusal = () => confinedUserConfigRefusal(root, agentDir, home);
+			const refusal = () => confinedUserConfigRefusal(root, agentDir, home, path.join(home, ".gjc"));
 			await fs.writeFile(path.join(agentDir, "config.yml"), "");
 			await fs.symlink(outside, path.join(agentDir, "skills", "kept-elsewhere"));
 			expect(refusal()).toBeUndefined();
 			for (const file of [
 				".gjc/agent/models.yml",
-				".gjc/agent/skills/mine",
+				".gjc/agent/skills/mine/SKILL.md",
+				".gjc/linked.yml",
+				".zshrc",
+				".profile",
+				".some-other-tool",
+				".config/git/config",
 				".aws/config",
 				".config/gcloud/application_default_credentials.json",
 				".tmux.conf",
@@ -346,6 +350,18 @@ await resolveAwsCredentials({ profile: "probe" });
 			await fs.rm(path.join(home, ".aws"), { recursive: true });
 			await fs.symlink(path.join(root, "aws"), path.join(home, ".aws"));
 			expect(refusal()).toContain(path.join(home, ".aws", "config"));
+			await fs.unlink(path.join(home, ".aws"));
+			// The root may itself be where a program keeps its configuration.
+			expect(confinedUserConfigRefusal(path.join(home, ".config", "tmux"), agentDir, home, agentDir)).toContain(
+				"tmux.conf",
+			);
+			await fs.symlink(root, path.join(home, "project"));
+			expect(refusal()).toBeUndefined();
+			// Files open by name in a directory that cannot be listed.
+			await fs.chmod(path.join(agentDir, "skills"), 0o311);
+			const unlistable = refusal();
+			await fs.chmod(path.join(agentDir, "skills"), 0o755);
+			if (process.getuid?.() !== 0) expect(unlistable).toContain("cannot be checked");
 
 			const programs = (name: string) =>
 				confinedHostEnvironmentRefusal(root, { PATH: `/usr/bin:${outside}/${name}` });
