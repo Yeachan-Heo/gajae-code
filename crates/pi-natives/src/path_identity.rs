@@ -12188,14 +12188,6 @@ int main(int argc, char **argv) {
 }
 
 #[cfg(windows)]
-pub(crate) fn harden_owner_only_file_handle(
-	handle: std::os::windows::io::RawHandle,
-	kind: &str,
-) -> bool {
-	platform::harden_owner_only_handle(handle.cast(), kind)
-}
-
-#[cfg(windows)]
 pub(crate) fn copy_file_security(
 	source: std::os::windows::io::RawHandle,
 	dest: std::os::windows::io::RawHandle,
@@ -14823,7 +14815,7 @@ mod platform {
 		let sid = current_user_sid().map_err(|()| {
 			std::io::Error::new(std::io::ErrorKind::PermissionDenied, "cannot read current user SID")
 		})?;
-		let mut dacl = owner_only_dacl(&sid, "file").map_err(|()| {
+		let dacl = owner_only_dacl(&sid, "file").map_err(|()| {
 			std::io::Error::new(std::io::ErrorKind::PermissionDenied, "cannot build owner-only DACL")
 		})?;
 		// SAFETY: zero is a valid initialization for SECURITY_DESCRIPTOR.
@@ -14876,13 +14868,6 @@ mod platform {
 	#[cfg(test)]
 	pub(super) fn verify_owner_only_handle_for_test(handle: HANDLE, kind: &str) -> bool {
 		verify_owner_only_handle(handle, kind).ok
-	}
-
-	pub(super) fn harden_owner_only_handle(handle: HANDLE, kind: &str) -> bool {
-		let Ok(sid) = current_user_sid() else {
-			return false;
-		};
-		set_owner_only_acl(handle, kind, &sid, false).ok && verify_owner_only_handle(handle, kind).ok
 	}
 
 	pub(super) fn copy_handle_security(source: HANDLE, dest: HANDLE) -> bool {
