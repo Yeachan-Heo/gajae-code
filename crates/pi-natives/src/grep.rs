@@ -1148,7 +1148,7 @@ fn build_grep_walk_request(
 	use_gitignore: bool,
 	skip_node_modules: bool,
 	order: pi_walker::WalkOrder,
-	reject_hard_links: bool,
+	params: &SearchParams,
 ) -> Result<pi_walker::WalkRequest> {
 	let mut filter = pi_walker::WalkFilter::files_only();
 	if let Some(glob) = glob.map(str::trim).filter(|value| !value.is_empty()) {
@@ -1162,7 +1162,7 @@ fn build_grep_walk_request(
 		.filesystem(fs.clone())
 		.hidden(include_hidden)
 		.gitignore(use_gitignore)
-		.reject_hard_links(reject_hard_links)
+		.reject_hard_links(params.reject_hard_links)
 		.skip_git(true)
 		.skip_node_modules(skip_node_modules)
 		.follow_links(pi_walker::FollowLinks::Never)
@@ -1185,7 +1185,7 @@ fn collect_grep_candidates(
 	use_gitignore: bool,
 	skip_node_modules: bool,
 	order: pi_walker::WalkOrder,
-	reject_hard_links: bool,
+	params: &SearchParams,
 	ct: &task::CancelToken,
 ) -> Result<Option<Vec<pi_walker::FileCandidate>>> {
 	let request = build_grep_walk_request(
@@ -1196,7 +1196,7 @@ fn collect_grep_candidates(
 		use_gitignore,
 		skip_node_modules,
 		order,
-		reject_hard_links,
+		params,
 	)?;
 	let mut candidates = match request.collect_file_candidates_with_heartbeat(|| ct.heartbeat()) {
 		Ok(candidates) => candidates,
@@ -1555,7 +1555,7 @@ fn run_sequential_grep<M: Matcher + Sync>(
 		use_gitignore,
 		skip_node_modules,
 		pi_walker::WalkOrder::Path,
-		params.reject_hard_links,
+		&params,
 		ct,
 	)?
 	else {
@@ -1588,7 +1588,7 @@ fn run_parallel_streaming_grep<M: Matcher + Sync>(
 		use_gitignore,
 		skip_node_modules,
 		pi_walker::WalkOrder::Unordered,
-		params.reject_hard_links,
+		&params,
 	)?;
 	let file_params = per_file_params(params);
 	let state = PassState::new(fs);
@@ -1682,7 +1682,7 @@ fn run_windowed_streaming_grep<M: Matcher + Sync>(
 		use_gitignore,
 		skip_node_modules,
 		pi_walker::WalkOrder::Path,
-		params.reject_hard_links,
+		&params,
 	)?;
 	let file_params = per_file_params(params);
 	let state = PassState::new(fs);
