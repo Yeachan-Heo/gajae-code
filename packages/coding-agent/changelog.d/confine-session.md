@@ -24,7 +24,7 @@
 - Confined `ast_grep` and `ast_edit` on macOS run in the same sandboxed worker, so they neither read nor rewrite a file outside the session root through an in-root symlink.
 - Confined `read` of images, converted documents, archives, and `:conflicts`, `vim` buffer loads, archive rewrites through `write`, `generate_image` input images, and `telegram_send` read and write through the pinned walk instead of reopening the checked path by name.
 - SQLite reads and writes are refused in a confined session, because SQLite reopens the database by path outside the sandbox; `sqlite3` in the confined shell still works.
-- `--confine` is refused on any system without macOS `sandbox-exec`, Linux included, where the confined shell and file walks cannot run, and cannot be combined with `--worktree` or `--mode acp` on any platform. Launch rejects these before creating a worktree or a session.
+- `--confine` is refused on any system without macOS `sandbox-exec`, Linux included, where the confined shell and file walks cannot run, and cannot be combined with `--worktree`, `--export`, or `--mode acp` on any platform. Launch rejects these before creating a worktree or a session.
 - A confined transcript whose long cwd pushes its scope past the session-list prefix is still listed as confined, so confined `--continue` and `--resume` find it.
 - Confined `search` streams matches from the sandboxed worker as they are found instead of after the walk ends.
 - Shell container directories a killed gjc process left in the temp directory are removed when the next process creates its own.
@@ -89,3 +89,4 @@
 - The SDK broker and its session host (also used by `gjc acp`) refuse a confined resume or fork target before starting a host process in the root or reading its project settings and `.env`.
 - Confined `search`, `ast_grep`, and `ast_edit` skip a file beneath the root that has another hard link, checked on the opened file, so they no longer read or rewrite a file shared with a name outside the root.
 - Files the user names in a confined root (`@file`, `--system-prompt`, `--append-system-prompt`, dropped images, `/export`, `/todo export`, and `/todo import`) are no longer opened through a link the model placed there.
+- A confined print-mode run no longer captures a recoverable patch: that ran host git in the root, where a hook the model wrote would run outside the sandbox. An exhausted HTTP 429 reports the patch as unavailable.

@@ -338,7 +338,11 @@ await resolveAwsCredentials({ profile: "probe" });
 				const cwd = process.cwd();
 				process.chdir(root); // prompt text is a relative path to the check
 				try {
-					for (const text of ["Answer briefly. ".repeat(40), "Use src/a or src/b. ".repeat(80)]) {
+					for (const text of [
+						"Answer briefly. ".repeat(40),
+						"Use src/a or src/b. ".repeat(80),
+						"Do not write a/../../b style paths",
+					]) {
 						expect(await resolvePromptInput(text, "system prompt")).toBe(text);
 					}
 				} finally {

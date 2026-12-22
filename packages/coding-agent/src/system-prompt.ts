@@ -19,7 +19,7 @@ import volatileProjectContextTemplate from "./prompts/system/volatile-project-co
 import { escapePromptMetadata, wrapUntrustedContent } from "./session/messages";
 import { DEFAULT_ESSENTIAL_TOOL_NAMES } from "./tools";
 import { shortenPath } from "./tools/render-utils";
-import { WorkspaceConfinement } from "./tools/workspace-confine";
+import { namesNothing, WorkspaceConfinement } from "./tools/workspace-confine";
 import { AGENTS_MD_LIMIT, buildWorkspaceTree, type WorkspaceTree } from "./workspace-tree";
 
 interface AlwaysApplyRule {
@@ -197,18 +197,13 @@ export async function resolvePromptInput(input: string | undefined, description:
 
 	// In a confined root only the pinned walk may open the path: by name, a link the model
 	// creates between a check and the read would be followed.
-	const confinement = WorkspaceConfinement.forUserPath(input);
-	if (confinement) {
-		// Too long to name a file, so it is the prompt itself.
-		const longName = input.split(path.sep).some(part => part.normalize("NFC").length > 255);
-		if (longName || Buffer.byteLength(path.resolve(input)) >= 1024) return input;
-		try {
-			return (await confinement.readFile(path.resolve(input))).toString("utf8");
-		} catch (error) {
-			// No such file, so the input is the prompt itself.
-			if (["ENOENT", "ENOTDIR", "EISDIR", "ENAMETOOLONG"].some(code => hasFsCode(error, code))) return input;
-			throw error;
-		}
+	try {
+		const confinement = WorkspaceConfinement.forUserPath(input);
+		if (confinement) return (await confinement.readFile(path.resolve(input))).toString("utf8");
+	} catch (error) {
+		// No such file, or a directory, so the input is the prompt itself.
+		if (["ENOENT", "ENOTDIR", "EISDIR"].some(code => hasFsCode(error, code)) || namesNothing(input)) return input;
+		throw error;
 	}
 
 	try {

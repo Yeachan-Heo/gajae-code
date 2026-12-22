@@ -200,6 +200,26 @@ describe("--confine CLI launch", () => {
 	}, 30_000);
 
 	it.skipIf(!confineLaunchAvailable)(
+		"rejects --export, and names the reason a prompt file is refused",
+		async () => {
+			const exported = await launchConfined(["--export", "session.jsonl"]);
+			expect(exported.exitCode).toBe(1);
+			expect(exported.stderr).toContain("--confine cannot be combined with --export");
+			expect(exported.cwdEntries).toEqual([]);
+
+			const refused = await launchConfined(
+				["-p", "--system-prompt", "link.md", "hi"],
+				{},
+				{ "link.md": "/etc/hosts" },
+			);
+			expect(refused.exitCode).toBe(1);
+			expect(refused.stderr).toContain("confined session root");
+			expect(refused.stdout).toBe("");
+		},
+		60_000,
+	);
+
+	it.skipIf(!confineLaunchAvailable)(
 		"rejects --mode acp before any session exists",
 		async () => {
 			const { stdout, stderr, exitCode, cwdEntries, sessionsCreated } = await launchConfined(["--mode", "acp"]);

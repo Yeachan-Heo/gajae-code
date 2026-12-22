@@ -663,6 +663,16 @@ export async function writeUserRequestedFile(file: string, write: (file: string)
 	}
 }
 
+/** Whether `file` as written names nothing, so no open of it could succeed. */
+export function namesNothing(file: string): boolean {
+	try {
+		fsSync.lstatSync(file);
+		return false;
+	} catch (error) {
+		return ["ENOENT", "ENOTDIR", "ENAMETOOLONG"].includes((error as NodeJS.ErrnoException).code ?? "");
+	}
+}
+
 /** Read a file the user named, without following a link the model placed in a confined root. */
 export async function readUserRequestedFile(file: string): Promise<Buffer> {
 	const confinement = WorkspaceConfinement.forUserPath(file);

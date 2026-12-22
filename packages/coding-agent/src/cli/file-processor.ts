@@ -9,7 +9,7 @@ import { getProjectDir, isEnoent, parseImageMetadata, readImageMetadata } from "
 import chalk from "chalk";
 import { resolveReadPath } from "../tools/path-utils";
 import { formatBytes } from "../tools/render-utils";
-import { WorkspaceConfinement } from "../tools/workspace-confine";
+import { namesNothing, WorkspaceConfinement } from "../tools/workspace-confine";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 
 // Keep CLI startup responsive and avoid OOM when users pass huge files.
@@ -33,13 +33,13 @@ export interface ProcessFileOptions {
  * opened. `undefined` when there is no such file.
  */
 async function openFileArgument(file: string): Promise<{ size: number; bytes?: Buffer } | undefined> {
-	const confinement = WorkspaceConfinement.forUserPath(file);
-	if (!confinement) return fs.statSync(file, { throwIfNoEntry: false });
 	let handle: FileHandle;
 	try {
+		const confinement = WorkspaceConfinement.forUserPath(file);
+		if (!confinement) return fs.statSync(file, { throwIfNoEntry: false });
 		handle = await confinement.openFile(file);
 	} catch (error) {
-		if (isEnoent(error)) return undefined;
+		if (isEnoent(error) || namesNothing(file)) return undefined;
 		throw error;
 	}
 	try {
@@ -72,7 +72,9 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 			process.exit(1);
 		}
 
-		const imageMetadata = source.bytes ? parseImageMetadata(source.bytes) : await readImageMetadata(absolutePath);
+		let imageMetadata = source.bytes ? parseImageMetadata(source.bytes) : null;
+		// A file over the larger limit is skipped whatever it is.
+		if (!source.bytes && source.size <= MAX_CLI_IMAGE_BYTES) imageMetadata = await readImageMetadata(absolutePath);
 		const mimeType = imageMetadata?.mimeType;
 		const maxBytes = mimeType ? MAX_CLI_IMAGE_BYTES : MAX_CLI_TEXT_BYTES;
 		if (source.size > maxBytes) {
