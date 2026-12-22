@@ -19,7 +19,10 @@ import type {
 	ExtensionEvent,
 	ExtensionFactory,
 } from "../src/extensibility/extensions/types";
+import { initializeExtensions } from "../src/modes/runtime-init";
 import { createAgentSession } from "../src/sdk";
+import { createNotificationsExtension } from "../src/sdk/bus";
+import { SdkClient } from "../src/sdk/client";
 import { type ControlSurface, dispatchControl } from "../src/sdk/host/control";
 import { createBtwAskHandler } from "../src/sdk/host/control/btw-ask";
 import { createSdkRunCapability } from "../src/sdk/host/sdk-run-capability";
@@ -37,6 +40,12 @@ import {
 import { MODEL_UNAVAILABLE_CODE, MODEL_UNAVAILABLE_RECOVERY_MESSAGE } from "../src/setup/model-onboarding-guidance";
 import { EventBus } from "../src/utils/event-bus";
 import { providerSse } from "./helpers/managed-empty-stop-harness";
+import {
+	cleanupFixtureRoots,
+	createNotificationFixtureRoot,
+	type FixtureRootCleanup,
+	isolatedNotificationSettings,
+} from "./helpers/notification-settings";
 import { testBrokerDiscovery } from "./sdk-test-broker-discovery";
 
 interface ControlResponse {
@@ -50,6 +59,14 @@ const modelId = "active-model";
 const endpointA = "http://127.0.0.1:18001/v1";
 const endpointB = "http://127.0.0.1:18002/v1";
 const unavailableMessage = `Provider configuration changed. Model ${provider}/${modelId} is no longer available with the current configuration. Choose the model again.`;
+
+async function waitFor(predicate: () => boolean | Promise<boolean>, label: string, timeoutMs = 10_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!(await predicate())) {
+		if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+		await Bun.sleep(10);
+	}
+}
 
 interface ProviderEntry {
 	id: string;
@@ -78,6 +95,8 @@ interface SetupOptions {
 	) => AssistantMessageEventStream | undefined;
 	extensions?: ExtensionFactory[];
 	extensionRunner?: AgentSessionConfig["extensionRunner"];
+	/** Loads the production notification/SDK bus host into the session's extension runner. */
+	busHost?: boolean;
 }
 
 function modelsText(entries: ProviderEntry[]): string {
@@ -147,6 +166,7 @@ describe("AgentSession active model rebind after a provider configuration change
 	let session: AgentSession | undefined;
 	let registry: ModelRegistry | undefined;
 	let auth: AuthStorage | undefined;
+	const busRoots: FixtureRootCleanup[] = [];
 
 	afterEach(async () => {
 		await session?.dispose();
@@ -155,6 +175,7 @@ describe("AgentSession active model rebind after a provider configuration change
 		registry = undefined;
 		auth?.close();
 		auth = undefined;
+		await cleanupFixtureRoots(busRoots);
 		if (tempDir) await fs.rm(tempDir, { recursive: true, force: true });
 		tempDir = undefined;
 	});
@@ -192,12 +213,44 @@ describe("AgentSession active model rebind after a provider configuration change
 			},
 		});
 		const sessionManager = SessionManager.inMemory(root);
-		const settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, ...options.settings });
+		const agentDir = path.join(root, "agent");
+		let settings: Settings;
+		if (options.busHost) {
+			busRoots.push(await createNotificationFixtureRoot(root, agentDir));
+			settings = isolatedNotificationSettings(agentDir, {
+				"compaction.enabled": false,
+				"retry.enabled": false,
+				...options.settings,
+			});
+		} else {
+			settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, ...options.settings });
+		}
 		let extensionRunner = options.extensionRunner;
-		if (options.extensions) {
+		let liveSession: AgentSession | undefined;
+		const extensionFactories: ExtensionFactory[] = [...(options.extensions ?? [])];
+		if (options.busHost) {
+			extensionFactories.push(api => {
+				createNotificationsExtension(api, {
+					settings,
+					terminalAbortSeams: {
+						getTerminalRunOwnerForEvent: event => liveSession?.getTerminalRunOwnerForEvent(event),
+						getRunOwnerDomain: handle => liveSession?.getRunOwnerDomain(handle),
+						getTerminalTurnEpoch: () => liveSession?.getTerminalTurnEpoch(),
+						cancelPendingPreflightForTerminalAbort: () => liveSession?.cancelPendingPreflightForTerminalAbort(),
+						abortPromptAndWaitWithTerminal: (handle, seamOptions) =>
+							liveSession!.abortPromptAndWait(handle, seamOptions),
+						pendingToolExecutions: handle => liveSession?.pendingToolExecutions(handle) ?? [],
+						getImageAdmissionSession: () => liveSession!,
+						waitForRunSettlement: handle =>
+							liveSession!.agent.resourceLedger.waitForSettlement(handle, { graceMs: null }),
+					},
+				});
+			});
+		}
+		if (extensionFactories.length > 0) {
 			const runtime = new ExtensionRuntime();
 			const extensions = await Promise.all(
-				options.extensions.map((factory, index) =>
+				extensionFactories.map((factory, index) =>
 					loadExtensionFromFactory(factory, root, new EventBus(), runtime, `rebind-test-${index}`),
 				),
 			);
@@ -219,7 +272,14 @@ describe("AgentSession active model rebind after a provider configuration change
 			...(options.skills ? { skills: options.skills } : {}),
 			...(extensionRunner ? { extensionRunner } : {}),
 		});
+		liveSession = live;
 		session = live;
+		if (options.busHost) {
+			await initializeExtensions(live, {
+				reportSendError: () => {},
+				reportRuntimeError: () => {},
+			});
+		}
 		const selectionRecords = () =>
 			sessionManager
 				.getEntries()
@@ -230,6 +290,7 @@ describe("AgentSession active model rebind after a provider configuration change
 		};
 		return {
 			session: live,
+			root,
 			registry: modelRegistry,
 			registrySettings,
 			modelsPath,
@@ -1459,8 +1520,11 @@ describe("AgentSession active model rebind after a provider configuration change
 	 * compaction threshold: the loop stops for a maintenance checkpoint (a prune, no summary request),
 	 * and the resume of its still-open run is refused at admission.
 	 */
-	async function refusedMaintenanceResume(options: Pick<SetupOptions, "extensionRunner"> = {}) {
-		const threshold = 100_000;
+	async function refusedMaintenanceResume(
+		options: Pick<SetupOptions, "extensionRunner" | "extensions" | "busHost"> & { thresholdTokens?: number } = {},
+	) {
+		const { thresholdTokens = 100_000, ...setupOptions } = options;
+		const threshold = thresholdTokens;
 		let onTool: () => Promise<void> = async () => {};
 		const reconfigureTool: AgentTool = {
 			name: "reconfigure",
@@ -1472,7 +1536,7 @@ describe("AgentSession active model rebind after a provider configuration change
 				return { content: [{ type: "text" as const, text: "ok" }] };
 			},
 		};
-		const { session, requests, reconfigure } = await setup(
+		const { session, root, requests, reconfigure } = await setup(
 			[{ id: provider, baseUrl: endpointA, contextWindow: 200_000 }],
 			{
 				tools: [reconfigureTool],
@@ -1493,7 +1557,7 @@ describe("AgentSession active model rebind after a provider configuration change
 					// The refusal is terminal: auto-retry must not resubmit it.
 					"retry.enabled": true,
 				},
-				...options,
+				...setupOptions,
 			},
 		);
 		onTool = () => reconfigure([{ id: provider, baseUrl: endpointB, models: ["other-model"] }]);
@@ -1520,7 +1584,7 @@ describe("AgentSession active model rebind after a provider configuration change
 			if (event.type === "agent_end" && event.stopReason === "maintenance")
 				checkpoints.push(String(event.maintenanceOutcome));
 		});
-		return { session, requests, checkpoints };
+		return { session, root, requests, checkpoints };
 	}
 
 	it("ends a maintenance resume's run with one failure terminal when admission refuses its model", async () => {
@@ -1793,6 +1857,249 @@ describe("AgentSession active model rebind after a provider configuration change
 		});
 		expectProviderFailure(published, "provider_rejected");
 	});
+
+	type BusTerminal = {
+		type?: string;
+		error?: { code?: string; message?: string };
+		outcome?: {
+			kind?: string;
+			code?: string;
+			message?: string;
+			provenance?: string;
+			category?: string;
+			providerCode?: string;
+		};
+	};
+
+	async function connectBusHost(activeSession: AgentSession, root: string) {
+		const endpointFile = path.join(
+			root,
+			".gjc",
+			"state",
+			"sdk",
+			`${activeSession.sessionManager.getSessionId()}.json`,
+		);
+		let endpoint: { url: string; token: string } | undefined;
+		await waitFor(async () => {
+			try {
+				const parsed = JSON.parse(await fs.readFile(endpointFile, "utf8")) as { url?: unknown; token?: unknown };
+				if (typeof parsed.url !== "string" || typeof parsed.token !== "string") return false;
+				endpoint = { url: parsed.url, token: parsed.token };
+				return true;
+			} catch {
+				return false;
+			}
+		}, "bus endpoint");
+		const client = await SdkClient.connect(endpoint!.url, endpoint!.token);
+		const frames: Record<string, unknown>[] = [];
+		client.onFrame(frame => frames.push(frame));
+		return { client, frames };
+	}
+
+	const findBusTerminal = (frames: readonly Record<string, unknown>[], commandId: string, turnId: string) =>
+		frames.find(
+			frame =>
+				(frame.type === "agent_failed" || frame.type === "agent_end") &&
+				frame.commandId === commandId &&
+				frame.turnId === turnId &&
+				typeof frame.outcome === "object" &&
+				frame.outcome !== null,
+		) as BusTerminal | undefined;
+
+	async function waitForBusTerminal(
+		frames: readonly Record<string, unknown>[],
+		commandId: string,
+		turnId: string,
+		label: string,
+	): Promise<BusTerminal> {
+		await waitFor(() => findBusTerminal(frames, commandId, turnId) !== undefined, label);
+		return findBusTerminal(frames, commandId, turnId)!;
+	}
+
+	function acceptedCorrelation(response: unknown): { commandId: string; turnId: string } {
+		const result = (response as { result?: { commandId?: unknown; turnId?: unknown } }).result;
+		expect(typeof result?.commandId).toBe("string");
+		expect(typeof result?.turnId).toBe("string");
+		return { commandId: String(result!.commandId), turnId: String(result!.turnId) };
+	}
+
+	it("publishes the bus host's agent_end model refusal with model_unavailable recovery", async () => {
+		const { session, root, requests, checkpoints } = await refusedMaintenanceResume({
+			busHost: true,
+			thresholdTokens: 150_000,
+		});
+		const { client, frames } = await connectBusHost(session, root);
+		try {
+			const accepted = await client.control("turn.prompt", { text: "go" });
+			expect(accepted).toMatchObject({ ok: true });
+			const { commandId, turnId } = acceptedCorrelation(accepted);
+			const terminal = await waitForBusTerminal(frames, commandId, turnId, "bus agent_end refusal");
+			expect(terminal).toMatchObject({
+				type: "agent_failed",
+				error: { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE },
+				outcome: {
+					kind: "failed",
+					code: "prompt_failed",
+					message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+					provenance: "agent_failed",
+					category: "agent_runtime",
+					providerCode: MODEL_UNAVAILABLE_CODE,
+				},
+			});
+			const result = await client.query("turn.result", { kind: "prompt", commandId, turnId });
+			expect(result).toMatchObject({
+				ok: true,
+				result: {
+					status: "failed",
+					error: { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE },
+					outcome: {
+						kind: "failed",
+						code: "prompt_failed",
+						message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+						provenance: "agent_failed",
+						category: "agent_runtime",
+						providerCode: MODEL_UNAVAILABLE_CODE,
+					},
+				},
+			});
+			expect(requests).toHaveLength(1);
+			expect(checkpoints).toEqual(["pruned"]);
+			const wire = JSON.stringify([terminal, result]);
+			expect(wire).not.toContain("agent_error");
+			expect(wire).not.toContain(endpointB);
+		} finally {
+			await client.close();
+		}
+	}, 30_000);
+
+	it("keeps a provider error that reports model_unavailable non-local on the bus host's agent_end", async () => {
+		const { session, root } = await setup([{ id: provider, baseUrl: endpointA }], {
+			busHost: true,
+			stream: model => {
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					const message: AssistantMessage = {
+						role: "assistant",
+						content: [],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 0,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "error",
+						errorMessage: unavailableMessage,
+						errorCode: MODEL_UNAVAILABLE_CODE,
+						timestamp: Date.now(),
+					};
+					stream.push({ type: "start", partial: message });
+					stream.push({ type: "error", reason: "error", error: message });
+				});
+				return stream;
+			},
+		});
+		const { client, frames } = await connectBusHost(session, root);
+		try {
+			const accepted = await client.control("turn.prompt", { text: "go" });
+			expect(accepted).toMatchObject({ ok: true });
+			const { commandId, turnId } = acceptedCorrelation(accepted);
+			const terminal = await waitForBusTerminal(frames, commandId, turnId, "bus provider failure");
+			expect(terminal.outcome?.providerCode).not.toBe(MODEL_UNAVAILABLE_CODE);
+			expect(terminal.outcome?.message).not.toBe(MODEL_UNAVAILABLE_RECOVERY_MESSAGE);
+			expect(terminal.error?.code).not.toBe(MODEL_UNAVAILABLE_CODE);
+			const result = await client.query("turn.result", { kind: "prompt", commandId, turnId });
+			expect(result).toMatchObject({ ok: true, result: { status: "failed" } });
+			const wire = JSON.stringify([terminal, result]);
+			expect(wire).not.toContain(MODEL_UNAVAILABLE_CODE);
+			expect(wire).not.toContain(MODEL_UNAVAILABLE_RECOVERY_MESSAGE);
+			expect(wire).not.toContain("Choose the model again");
+		} finally {
+			await client.close();
+		}
+	}, 30_000);
+
+	it("publishes a refused queued follow-up with model_unavailable recovery through the bus host", async () => {
+		const { session, root, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }], {
+			busHost: true,
+		});
+		await session.prompt("hello");
+		await session.waitForIdle();
+		await reconfigure([{ id: provider, baseUrl: endpointB, models: ["other-model"] }]);
+		const { client, frames } = await connectBusHost(session, root);
+		try {
+			const accepted = await client.control("turn.follow_up", { text: "later" });
+			expect(accepted).toMatchObject({ ok: true });
+			const { commandId, turnId } = acceptedCorrelation(accepted);
+			const terminal = await waitForBusTerminal(frames, commandId, turnId, "bus queued refusal");
+			expect(terminal).toMatchObject({
+				type: "agent_failed",
+				error: { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE },
+				outcome: {
+					kind: "failed",
+					code: "prompt_failed",
+					message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+					provenance: "agent_failed",
+					category: "agent_runtime",
+					providerCode: MODEL_UNAVAILABLE_CODE,
+				},
+			});
+			expect(requests).toHaveLength(1);
+			const wire = JSON.stringify([terminal, accepted]);
+			expect(wire).not.toContain("agent_error");
+			expect(wire).not.toContain(endpointB);
+			await session.waitForIdle();
+		} finally {
+			await client.close();
+		}
+	}, 30_000);
+
+	it("keeps a provider-supplied model_unavailable queued rejection non-local on the bus host", async () => {
+		const { session, root } = await setup([{ id: provider, baseUrl: endpointA }], { busHost: true });
+		const originalSendUserMessage = session.sendUserMessage;
+		const sendOriginal = originalSendUserMessage.bind(session);
+		const patchedSendUserMessage = (async (
+			content: Parameters<AgentSession["sendUserMessage"]>[0],
+			options?: Parameters<AgentSession["sendUserMessage"]>[1],
+		): Promise<void> => {
+			if (options?.deliverAs === "followUp") {
+				await options.onPreflightAcceptCommit?.();
+				throw Object.assign(new Error("Provider rejected the request."), { code: MODEL_UNAVAILABLE_CODE });
+			}
+			return await sendOriginal(content, options);
+		}) as AgentSession["sendUserMessage"];
+		session.sendUserMessage = patchedSendUserMessage;
+		const { client, frames } = await connectBusHost(session, root);
+		try {
+			const accepted = await client.control("turn.follow_up", { text: "later" });
+			expect(accepted).toMatchObject({ ok: true });
+			const { commandId, turnId } = acceptedCorrelation(accepted);
+			const terminal = await waitForBusTerminal(frames, commandId, turnId, "bus provider queued failure");
+			expect(terminal).toMatchObject({
+				type: "agent_failed",
+				error: { code: "provider_rejected", message: "Prompt submission failed." },
+				outcome: {
+					kind: "failed",
+					code: "prompt_failed",
+					message: "Prompt submission failed.",
+					provenance: "agent_failed",
+					category: "provider_rejected",
+					providerCode: "provider_rejected",
+				},
+			});
+			const wire = JSON.stringify([terminal, accepted]);
+			expect(wire).not.toContain(MODEL_UNAVAILABLE_CODE);
+			expect(wire).not.toContain(MODEL_UNAVAILABLE_RECOVERY_MESSAGE);
+			expect(wire).not.toContain("Choose the model again");
+		} finally {
+			await client.close();
+			session.sendUserMessage = originalSendUserMessage;
+		}
+	}, 30_000);
 
 	it("falls back from a statusless retry-eligible provider model_unavailable error to the healthy backup", async () => {
 		const primary = `${provider}/${modelId}`;
