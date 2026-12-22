@@ -214,6 +214,34 @@ function relativizeInApp(location: string, installRoot: string): string | undefi
 	return undefined;
 }
 
+function normalizedCrashFrameLine(line: string, installRoot: string): string | undefined {
+	const parsed = parseStackFrame(line);
+	if (!parsed) return undefined;
+	const relative = relativizeInApp(stripLocation(parsed.location), installRoot);
+	if (relative === undefined) return undefined;
+	return truncateUtf8(`${relative}#${normalizeFunctionName(parsed.functionName)}`, FRAME_MAX_BYTES);
+}
+
+export interface SelectedCrashFrameLine {
+	readonly index: number;
+	readonly line: string;
+	readonly normalized: string;
+}
+
+/** Original stack lines that participate in fingerprint identity, newest first, capped at three. */
+export function selectCrashFrameLines(stack: string, options: CrashFingerprintOptions = {}): SelectedCrashFrameLine[] {
+	const installRoot = options.installRoot ?? defaultInstallRoot();
+	const selected: SelectedCrashFrameLine[] = [];
+	const lines = stack.split("\n");
+	for (let index = 0; index < lines.length && selected.length < MAX_FRAMES; index++) {
+		const line = lines[index] ?? "";
+		const normalized = normalizedCrashFrameLine(line, installRoot);
+		if (normalized === undefined) continue;
+		selected.push({ index, line, normalized });
+	}
+	return selected;
+}
+
 /**
  * Normalized in-app frames, newest first, capped at three.
  *
@@ -223,16 +251,7 @@ function relativizeInApp(location: string, installRoot: string): string | undefi
  * accepted and documented v1 property.
  */
 export function normalizeCrashFrames(stack: string, options: CrashFingerprintOptions = {}): string[] {
-	const installRoot = options.installRoot ?? defaultInstallRoot();
-	const frames: string[] = [];
-	for (const line of stack.split("\n")) {
-		if (frames.length >= MAX_FRAMES) break;
-		const parsed = parseStackFrame(line);
-		if (!parsed) continue;
-		const relative = relativizeInApp(stripLocation(parsed.location), installRoot);
-		if (relative === undefined) continue;
-		frames.push(truncateUtf8(`${relative}#${normalizeFunctionName(parsed.functionName)}`, FRAME_MAX_BYTES));
-	}
+	const frames = selectCrashFrameLines(stack, options).map(selected => selected.normalized);
 	return frames.length > 0 ? frames : [NO_APP_FRAME];
 }
 

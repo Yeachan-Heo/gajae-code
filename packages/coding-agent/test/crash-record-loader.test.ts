@@ -209,6 +209,27 @@ describe("parseCrashRecords", () => {
 		expect(parseRecoverableCrashRecords(valid.text).map(record => record.fingerprint)).toEqual([valid.fingerprint]);
 	});
 
+	it("recovers a bounded expanded equals-only multiline fatal record by relay id", () => {
+		const dir = tempDirs.mkdtempSync(path.join(os.tmpdir(), "crash-expanded-"));
+		const target = path.join(dir, "gjc-crash.log");
+		const continuation = Array.from({ length: 9000 }, (_, index) => `line-${index}`).join("\n");
+		const message = `password="first\n${continuation}\nlast"`;
+		const frame = `    at crashSite (${path.resolve(import.meta.dir, "../src/site.ts")}:1:1)`;
+		const error = new Error(message);
+		error.stack = `Error: ${message}\n${frame}`;
+
+		expect(postmortem.recordFatalCrash("Uncaught Exception", error, { path: target })).toBe(target);
+
+		const text = fs.readFileSync(target, "utf8");
+		const recovered = parseRecoverableCrashRecords(text);
+		expect(recovered).toHaveLength(1);
+		const record = recovered[0]!;
+		expect(record.recordId).toHaveLength(16);
+		expect(record.body).toContain("packages/coding-agent/src/site.ts");
+		expect(findRecordById(text, record.fingerprint, record.recordId)?.recordId).toBe(record.recordId);
+		expect(findLatestRecord(text, record.fingerprint)?.recordId).toBe(record.recordId);
+	});
+
 	it("rebinds a name-only empty-message stack with its frame", () => {
 		const root = path.resolve(import.meta.dir, "..", "..");
 		const frame = `    at emptySite (${path.join(root, "packages/coding-agent/src/empty-message.ts")}:3:1)`;

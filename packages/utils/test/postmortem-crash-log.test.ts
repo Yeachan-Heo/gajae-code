@@ -293,7 +293,25 @@ describe("recordFatalCrash", () => {
 		expect(size).toBeLessThanOrEqual(CRASH_RECORD_MAX_BYTES);
 		const contents = fs.readFileSync(target, "utf8");
 		expect(contents).toContain("[crash record truncated]");
-		expect(contents).not.toContain("�");
+		expect(contents).not.toContain("\uFFFD");
+	});
+
+	it("keeps an expanded equals-only multiline record bound to its stack frame", () => {
+		const target = tempCrashLog();
+		const continuation = Array.from({ length: 9000 }, (_, index) => `line-${index}`).join("\n");
+		const message = `password="first\n${continuation}\nlast"`;
+		const frame = `    at crashSite (${path.resolve(import.meta.dir, "../src/site.ts")}:1:1)`;
+		const error = new Error(message);
+		error.stack = `Error: ${message}\n${frame}`;
+
+		recordFatalCrash("Uncaught Exception", error, { path: target });
+
+		const contents = fs.readFileSync(target, "utf8");
+		expect(Buffer.byteLength(contents, "utf8")).toBeLessThanOrEqual(CRASH_RECORD_MAX_BYTES);
+		expect(contents).toContain("[crash record truncated]");
+		expect(contents).toContain("gjc-crash-record.v1");
+		expect(contents).toContain("packages/utils/src/site.ts");
+		expect(contents).not.toContain("line-8999");
 	});
 
 	it("redacts credential material before persisting", () => {
