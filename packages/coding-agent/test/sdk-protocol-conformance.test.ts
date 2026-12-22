@@ -88,6 +88,12 @@ describe("SDK v3 TypeScript/Rust wire conformance", () => {
 				payload: {},
 			}),
 			frame("reverse_response", { id: "r1", connectionId: "conn", leaseId: "lease", ok: true, result: {} }),
+			frame("reverse_update", {
+				id: "r1",
+				connectionId: "conn",
+				leaseId: "lease",
+				update: { content: [{ type: "text", text: "progress" }] },
+			}),
 			frame("ephemeral_turn", {
 				sessionId: "s1",
 				requestId: "turn-1",

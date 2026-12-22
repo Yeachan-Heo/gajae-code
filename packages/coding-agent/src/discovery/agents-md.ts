@@ -107,6 +107,10 @@ async function readBoundedAgentsMdFile(
 
 /**
  * Load standalone AGENTS.md files.
+ *
+ * This is ordinary discovery, not a filesystem-confinement boundary: it walks
+ * ancestors and opens candidates by pathname. Confined sessions must disable
+ * automatic context discovery until it uses pinned in-root directory handles.
  */
 export async function loadAgentsMd(
 	ctx: LoadContext,

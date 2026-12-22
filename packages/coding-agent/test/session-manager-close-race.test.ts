@@ -119,11 +119,14 @@ class CloseHoldingStorage implements SessionStorage {
 	readSnapshotSync(p: string): SessionStorageSnapshot {
 		return this.#inner.readSnapshotSync!(p);
 	}
+	readRangeSync(path: string, start: number, length: number) {
+		return this.#inner.readRangeSync!(path, start, length);
+	}
+	readRange(path: string, start: number, length: number) {
+		return this.#inner.readRange!(path, start, length);
+	}
 	statSync(p: string) {
 		return this.#inner.statSync(p);
-	}
-	readRangeSync(p: string, start: number, length: number) {
-		return this.#inner.readRangeSync(p, start, length);
 	}
 	listFilesSync(dir: string, pattern: string): string[] {
 		return this.#inner.listFilesSync(dir, pattern);
@@ -454,11 +457,20 @@ class RetryableFirstCloseStorage implements SessionStorage {
 	readTextSync(p: string): string {
 		return this.#inner.readTextSync(p);
 	}
+	readBytesSync(p: string): Uint8Array {
+		return this.#inner.readBytesSync!(p);
+	}
+	readSnapshotSync(p: string): SessionStorageSnapshot {
+		return this.#inner.readSnapshotSync!(p);
+	}
+	readRangeSync(path: string, start: number, length: number) {
+		return this.#inner.readRangeSync!(path, start, length);
+	}
+	readRange(path: string, start: number, length: number) {
+		return this.#inner.readRange!(path, start, length);
+	}
 	statSync(p: string) {
 		return this.#inner.statSync(p);
-	}
-	readRangeSync(p: string, start: number, length: number) {
-		return this.#inner.readRangeSync(p, start, length);
 	}
 	listFilesSync(dir: string, pattern: string): string[] {
 		return this.#inner.listFilesSync(dir, pattern);
