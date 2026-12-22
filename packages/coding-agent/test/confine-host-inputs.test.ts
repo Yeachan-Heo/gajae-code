@@ -6,10 +6,12 @@ import { assertAgentCliCwd } from "@gajae-code/ai/agent-cli-cwd";
 import { fetchAntigravityAcpModels } from "@gajae-code/ai/providers/antigravity-acp";
 import { fetchDevinAcpModels } from "@gajae-code/ai/providers/devin-acp";
 import * as utils from "@gajae-code/utils";
+import { WITHHOLD_PROJECT_DOTENV_ARG } from "@gajae-code/utils/withhold-dotenv-arg";
 import { parseArgs } from "../src/cli/args";
 import { buildMallocReexecArgv } from "../src/cli/malloc-env-guard";
 import { resolveConfigValueIn } from "../src/config/resolve-config-value";
 import { bashShellSupervisorArgv } from "../src/exec/bash-shell-guardian";
+import { BASH_SHELL_WORKER_ARG, isHelperArgv } from "../src/exec/bash-shell-worker-protocol";
 import { isolatedShellWorkerArgv } from "../src/exec/isolated-shell";
 import { resolveTaskRepositoryBinding } from "../src/gjc-runtime/repository-binding";
 import { expandInternalUrls } from "../src/tools/bash-skill-urls";
@@ -378,4 +380,10 @@ await manager.close();
 		},
 		30_000,
 	);
+
+	it("dispatches a compiled worker only with the argument that withholds the project .env", () => {
+		expect(isHelperArgv([BASH_SHELL_WORKER_ARG, WITHHOLD_PROJECT_DOTENV_ARG], BASH_SHELL_WORKER_ARG)).toBe(true);
+		expect(isHelperArgv([BASH_SHELL_WORKER_ARG], BASH_SHELL_WORKER_ARG)).toBe(false);
+		expect(isHelperArgv([BASH_SHELL_WORKER_ARG, "other"], BASH_SHELL_WORKER_ARG)).toBe(false);
+	});
 });
