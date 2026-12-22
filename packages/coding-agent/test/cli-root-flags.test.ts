@@ -21,6 +21,7 @@ describe("CLI root flag parity", () => {
 			}
 			const argv = [`--${name}`];
 			if (name === "default") argv.unshift("--mpreset", "test");
+			if (name === "confine-network") argv.unshift("--confine");
 			if (descriptor.kind === "string") argv.push(descriptor.options?.[0] ?? FLAG_VALUES[name] ?? "value");
 			expect(() => assertLocalLaunchArgs(parseArgs(argv))).not.toThrow();
 		}
