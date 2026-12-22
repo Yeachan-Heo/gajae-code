@@ -337,7 +337,11 @@ const [mode, root, store, file] = process.argv.slice(2);
 const destination = SessionManager.explicitDestination(store);
 const manager = mode === "create"
 	? SessionManager.create(root, destination, undefined, undefined, true)
-	: await SessionManager.open(file, destination, undefined, undefined, undefined, undefined, "resume");
+	: mode === "resume"
+		? await SessionManager.open(file, destination, undefined, undefined, undefined, undefined, "resume")
+			: mode === "recent"
+				? await SessionManager.continueRecent(root, destination, undefined, undefined, undefined, undefined, undefined, true)
+				: await SessionManager.open(file, destination);
 await manager.ensureOnDisk();
 console.log(manager.getSessionFile());
 await manager.close();
@@ -362,6 +366,13 @@ await manager.close();
 					const run = embed(planted, ...args);
 					expect(run.stderr.toString(), args[0]).toContain("--confine refused: the PATH entry");
 					expect(await fs.exists(marker), args[0]).toBe(false);
+				}
+				// These open the transcript before createAgentSession checks the environment, so
+				// they must start nothing by name.
+				for (const mode of ["default", "recent"]) {
+					const run = embed(planted, mode, root, store, file);
+					expect(run.stdout.toString().trim(), `${mode}: ${run.stderr.toString()}`).toBe(file);
+					expect(await fs.exists(marker), mode).toBe(false);
 				}
 			});
 		},
