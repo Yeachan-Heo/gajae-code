@@ -9,7 +9,7 @@ import {
 	type ModelSelectorSelection,
 } from "@gajae-code/coding-agent/modes/components/model-selector";
 import { SelectorController } from "@gajae-code/coding-agent/modes/controllers/selector-controller";
-import { setThemeInstance } from "@gajae-code/coding-agent/modes/theme/theme";
+import { setThemeInstance, theme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { PreparedProfileModelSelection } from "@gajae-code/coding-agent/session/agent-session";
 import type { TUI } from "@gajae-code/tui";
 import { loadTestTheme } from "./helpers/test-theme";
@@ -1460,5 +1460,115 @@ describe("model selector profiles", () => {
 		expect(rendered).not.toContain("Preset:");
 		expect(rendered).not.toContain("old-profile");
 		expect(rendered).toContain("provider-a/original-executor");
+	});
+
+	test("rolesFirst wide F2 preset preview keeps the action menu inside the frame and applies the selected scope", async () => {
+		setThemeInstance(testTheme);
+		const select = vi.fn();
+		const selector = createSelector(select, { rolesFirst: true });
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const frameHeight = selector.render(110).length;
+		const renderWide = () => normalizeRenderedText(selector.render(110).join("\n"));
+		const cursor = theme.nav.cursor;
+		const countOf = (text: string, needle: string) => text.split(needle).length - 1;
+
+		selector.handleInput("\x1bOQ");
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		expect(selector.__testViewMode()).toBe("presets");
+		expect(selector.render(110).length).toBe(frameHeight);
+		expect(renderWide()).toContain("Model presets");
+
+		selector.handleInput("\x1b[B");
+		selector.handleInput("\n");
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("group:CUSTOM");
+		selector.handleInput("\x1b[B");
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("profile:CUSTOM:profile-a");
+		expect(renderWide()).toContain("Enter preview");
+
+		selector.handleInput("\n");
+		let rendered = renderWide();
+		expect(selector.render(110).length).toBe(frameHeight);
+		expect(rendered).toContain("Preset preview: Profile Alpha");
+		expect(rendered).toContain("DEFAULT: provider-a/default");
+		expect(rendered).toContain("EXECUTOR: provider-a/alternate");
+		expect(rendered).toContain("Enter choose scope · d set default · Esc back");
+		expect(countOf(rendered, "Enter choose scope")).toBe(1);
+		expect(rendered).not.toContain("Apply for this session");
+		expect(rendered).not.toContain("Select a model before creating a custom preset");
+		expect(countOf(rendered, cursor)).toBe(0);
+
+		selector.handleInput("\n");
+		rendered = renderWide();
+		expect(selector.render(110).length).toBe(frameHeight);
+		expect(rendered).toContain("Apply for this session");
+		expect(rendered).toContain("Set as default");
+		expect(rendered).toContain("Rename");
+		expect(rendered).toContain("Delete");
+		expect(rendered).toContain("↑↓ move · Enter select · d set default · Esc back");
+		expect(countOf(rendered, "d set default")).toBe(1);
+		expect(countOf(rendered, cursor)).toBe(1);
+		expect(rendered).toContain(`${cursor} Apply for this session`);
+
+		selector.handleInput("\x1b[B");
+		rendered = renderWide();
+		expect(selector.render(110).length).toBe(frameHeight);
+		expect(rendered).toContain(`${cursor} Set as default`);
+		expect(rendered).not.toContain(`${cursor} Apply for this session`);
+		expect(countOf(rendered, cursor)).toBe(1);
+
+		selector.handleInput("\x1b");
+		rendered = renderWide();
+		expect(selector.render(110).length).toBe(frameHeight);
+		expect(rendered).toContain("Preset preview: Profile Alpha");
+		expect(rendered).not.toContain("Apply for this session");
+		expect(countOf(rendered, "Enter choose scope")).toBe(1);
+
+		selector.handleInput("\x1b");
+		rendered = renderWide();
+		expect(selector.render(110).length).toBe(frameHeight);
+		expect(rendered).not.toContain("Preset preview:");
+		expect(rendered).toContain("Profile Alpha");
+		expect(rendered).toContain("CUSTOM");
+
+		selector.handleInput("\n");
+		selector.handleInput("\n");
+		selector.handleInput("\x1b[B");
+		selector.handleInput("\n");
+		expect(select).toHaveBeenCalledTimes(1);
+		expect(select).toHaveBeenCalledWith({ kind: "profile", profileName: "profile-a", setDefault: true });
+		selector.dispose();
+	});
+
+	test("rolesFirst wide preset landing marks unavailable presets without leaving presets view", async () => {
+		setThemeInstance(testTheme);
+		const selector = createSelector(() => {}, {
+			rolesFirst: true,
+			registry: createRegistry({ missingCredentials: true }),
+		});
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const frameHeight = selector.render(110).length;
+
+		selector.handleInput("\x1bOQ");
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		let rendered = normalizeRenderedText(selector.render(110).join("\n"));
+		expect(selector.__testViewMode()).toBe("presets");
+		expect(rendered).toContain("✗ CODEX");
+		expect(rendered).toContain("✗ CUSTOM");
+		expect(rendered).not.toContain("✓ CODEX");
+		expect(rendered).not.toContain("✓ CUSTOM");
+		expect(selector.render(110).length).toBe(frameHeight);
+
+		selector.handleInput("\x1b[B");
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("group:CUSTOM");
+		selector.handleInput("\n");
+		rendered = normalizeRenderedText(selector.render(110).join("\n"));
+		expect(rendered).toContain("Run /login provider-a");
+		expect(rendered).not.toContain("Preset preview:");
+		expect(selector.render(110).length).toBe(frameHeight);
+		selector.dispose();
 	});
 });

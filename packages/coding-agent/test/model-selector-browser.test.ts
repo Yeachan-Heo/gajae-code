@@ -10,6 +10,14 @@ import { setThemeInstance, theme } from "@gajae-code/coding-agent/modes/theme/th
 import { type TUI, visibleWidth } from "@gajae-code/tui";
 import { loadTestTheme } from "./helpers/test-theme";
 
+const KEY = {
+	left: "\x1b[D",
+	right: "\x1b[C",
+	down: "\x1b[B",
+} as const;
+
+const ROLE_CURSOR = "›";
+
 let previous: typeof theme;
 beforeEach(async () => {
 	previous = theme;
@@ -17,7 +25,72 @@ beforeEach(async () => {
 });
 afterEach(() => setThemeInstance(previous));
 
-async function browser(temporaryOnly = true, reasoning = false) {
+function stripAnsiLines(rawLines: string[]): string[] {
+	return rawLines.map(line => Bun.stripANSI(line));
+}
+
+function cursorGlyphs(): string[] {
+	return [...new Set([ROLE_CURSOR, theme.nav.cursor])].filter(Boolean);
+}
+
+function countCursors(text: string): number {
+	return cursorGlyphs().reduce((count, glyph) => count + text.split(glyph).length - 1, 0);
+}
+
+function totalCursorCount(rawLines: string[]): number {
+	return rawLines.reduce((count, line) => count + countCursors(Bun.stripANSI(line)), 0);
+}
+
+function railCell(rawLine: string): { plain: string; raw: string } | undefined {
+	const plain = Bun.stripANSI(rawLine);
+	const separator = plain.indexOf("│");
+	if (separator < 0) return undefined;
+	return { plain: plain.slice(0, separator), raw: rawLine.slice(0, rawLine.indexOf("│")) };
+}
+
+function railCursorLabels(rawLines: string[]): string[] {
+	const labels: string[] = [];
+	for (const rawLine of rawLines) {
+		const rail = railCell(rawLine);
+		if (!rail || countCursors(rail.plain) === 0) continue;
+		let label = rail.plain;
+		for (const glyph of cursorGlyphs()) label = label.split(glyph).join("");
+		labels.push(label.trim());
+	}
+	return labels;
+}
+
+function contentCursorCount(rawLines: string[]): number {
+	let count = 0;
+	for (const rawLine of rawLines) {
+		const plain = Bun.stripANSI(rawLine);
+		const separator = plain.indexOf("│");
+		count += countCursors(separator >= 0 ? plain.slice(separator + 1) : plain);
+	}
+	return count;
+}
+
+function contentLines(rawLines: string[]): string[] {
+	return rawLines.map(rawLine => {
+		const plain = Bun.stripANSI(rawLine);
+		const separator = plain.indexOf("│");
+		return separator >= 0 ? plain.slice(separator + 1) : plain;
+	});
+}
+
+function findRailLine(rawLines: string[], label: string): string | undefined {
+	return rawLines.find(rawLine => railCell(rawLine)?.plain.includes(label) === true);
+}
+
+function expectActiveRail(rawLine: string | undefined): { plain: string; raw: string } {
+	expect(rawLine).toBeDefined();
+	const rail = railCell(rawLine!);
+	expect(rail).toBeDefined();
+	expect(rail!.raw).toContain(theme.getFgAnsi("accent"));
+	return rail!;
+}
+
+async function browser(temporaryOnly = true, reasoning = false, extraModels = 0) {
 	const base = reasoning ? getBundledModel("openai", "o3") : getBundledModel("openai", "gpt-4o");
 	const models = ["alpha", "beta"].map(provider => ({
 		...base,
@@ -26,6 +99,15 @@ async function browser(temporaryOnly = true, reasoning = false) {
 		name: provider === "alpha" ? "Orchid" : "漢字".repeat(40),
 		reasoning,
 	}));
+	for (let index = 0; index < extraModels; index++) {
+		models.push({
+			...base,
+			provider: "alpha",
+			id: `extra-${index}`,
+			name: `Extra model ${index}`,
+			reasoning,
+		});
+	}
 	const settings = Settings.isolated(
 		temporaryOnly
 			? {}
@@ -36,6 +118,9 @@ async function browser(temporaryOnly = true, reasoning = false) {
 	);
 	const registry = {
 		getAll: () => models,
+		getAvailable: () => models,
+		getError: () => undefined,
+		getModelProfiles: () => new Map(),
 		getCanonicalModelSelections: () => [],
 		getDiscoverableProviders: () => [],
 		hasConfiguredProviderAuth: () => false,
@@ -60,13 +145,15 @@ async function browser(temporaryOnly = true, reasoning = false) {
 	const press = (...keys: string[]) => {
 		for (const key of keys) selector.handleInput(key);
 	};
-	const render = (width = 110) => Bun.stripANSI(selector.render(width).join("\n"));
-	return { selector, settings, selections, press, render, cancelled: () => cancelled, models };
+	const raw = (width = 110) => selector.render(width);
+	const lines = (width = 110) => stripAnsiLines(raw(width));
+	const render = (width = 110) => lines(width).join("\n");
+	return { selector, settings, selections, press, raw, lines, render, cancelled: () => cancelled, models };
 }
 
 test("Roles opens the exact executor assignment and applies once without a second target menu", async () => {
 	const b = await browser(false);
-	expect(b.render()).toMatch(/› Roles[\s\S]*All models/);
+	expect(b.render()).toMatch(/Roles[\s\S]*All models/);
 	expect(b.render()).toMatch(/executor\s+beta\/shared/);
 	b.press("\x1b[B", "\r");
 	expect(b.render()).toContain("Assign executor");
@@ -150,8 +237,8 @@ test("search uses display name and qualified id; empty results and Escape never 
 });
 test("wide assignment rail collapses on resize; qualified search targets saved default only after confirmation", async () => {
 	const b = await browser(false);
-	expect(b.render()).toContain("Scopes");
-	expect(b.render(32)).not.toContain("Scopes");
+	expect(b.render()).toContain("Browse");
+	expect(b.render(32)).not.toContain("Browse");
 	for (const line of b.selector.render(32)) expect(visibleWidth(line)).toBeLessThanOrEqual(32);
 	b.press(..."beta/shared", "\r");
 	expect(b.selections).toEqual([]);
@@ -159,4 +246,138 @@ test("wide assignment rail collapses on resize; qualified search targets saved d
 	expect(b.selections).toEqual([
 		expect.objectContaining({ role: "default", selector: "beta/shared", model: b.models[1] }),
 	]);
+});
+
+test("wide Browse opens with a single right-side cursor and color-only active category", async () => {
+	const b = await browser(false);
+	const raw = b.raw(110);
+	expect(totalCursorCount(raw)).toBe(1);
+	expect(railCursorLabels(raw)).toEqual([]);
+	expect(contentCursorCount(raw)).toBe(1);
+	const cursorLine = b.lines(110).find(line => countCursors(line) > 0);
+	expect(cursorLine).toContain("default");
+	const rolesRail = expectActiveRail(findRailLine(raw, "Roles"));
+	expect(countCursors(rolesRail.plain)).toBe(0);
+	expect(b.lines(110).join("\n")).toContain("All models");
+});
+
+test("wide Browse rail moves from Roles to Presets then All models with one cursor", async () => {
+	const b = await browser(false);
+	b.press(KEY.left);
+	const roles = b.raw(110);
+	expect(totalCursorCount(roles)).toBe(1);
+	expect(contentCursorCount(roles)).toBe(0);
+	expect(railCursorLabels(roles)).toEqual(["Roles"]);
+	expectActiveRail(findRailLine(roles, "Roles"));
+
+	b.press(KEY.down);
+	const presets = b.raw(110);
+	expect(totalCursorCount(presets)).toBe(1);
+	expect(contentCursorCount(presets)).toBe(0);
+	expect(railCursorLabels(presets)).toEqual(["Presets"]);
+	expect(expectActiveRail(findRailLine(presets, "Presets")).plain).toContain("Presets");
+
+	b.press(KEY.down);
+	const allModels = b.raw(110);
+	expect(totalCursorCount(allModels)).toBe(1);
+	expect(contentCursorCount(allModels)).toBe(0);
+	expect(railCursorLabels(allModels)).toEqual(["All models"]);
+	expect(expectActiveRail(findRailLine(allModels, "All models")).plain).toContain("All models");
+});
+
+test("Right and Enter focus All models content from the Browse rail without applying", async () => {
+	for (const key of [KEY.right, "\r"]) {
+		const b = await browser(false);
+		b.press(KEY.left, KEY.down, KEY.down, key);
+		expect(b.selections).toEqual([]);
+		expect(b.cancelled()).toBe(0);
+		expect(b.settings.getModelRole("default")).toBe("alpha/shared");
+		expect(b.settings.get("task.agentModelOverrides").executor).toBe("beta/shared");
+		expect(b.render(110)).toContain("shared");
+
+		const raw = b.raw(110);
+		expect(totalCursorCount(raw)).toBe(1);
+		expect(railCursorLabels(raw)).toEqual([]);
+		expect(contentCursorCount(raw)).toBe(1);
+		const allModelsRail = expectActiveRail(findRailLine(raw, "All models"));
+		expect(countCursors(allModelsRail.plain)).toBe(0);
+		const cursorLine = contentLines(raw).find(line => countCursors(line) > 0);
+		expect(cursorLine).toContain("shared");
+	}
+});
+
+test("wide browser keeps a stable frame height for empty search results and long lists", async () => {
+	const short = await browser(false);
+	const baselineHeight = short.raw(110).length;
+	short.press(KEY.left, KEY.down);
+	expect(railCursorLabels(short.raw(110))).toEqual(["Presets"]);
+	expect(short.raw(110).length).toBe(baselineHeight);
+	short.press(KEY.down, KEY.right);
+	expect(short.raw(110).length).toBe(baselineHeight);
+	short.press(..."no-such-model");
+	expect(short.render(110)).toContain("No matching models");
+	expect(short.raw(110).length).toBe(baselineHeight);
+
+	const long = await browser(false, false, 80);
+	expect(long.raw(110).length).toBe(baselineHeight);
+	long.press(KEY.left, KEY.down, KEY.down, KEY.right);
+	expect(long.render(110)).toContain("shared");
+	expect(long.raw(110).length).toBe(baselineHeight);
+});
+
+test("shrinking from 90 to 89 columns hides the Browse rail and returns focus to the content", async () => {
+	const b = await browser(false);
+	const raw90 = b.raw(90);
+	expect(findRailLine(raw90, "Roles")).toBeDefined();
+	b.press(KEY.left);
+	expect(railCursorLabels(b.raw(90))).toEqual(["Roles"]);
+
+	const raw89 = b.raw(89);
+	for (const line of raw89) expect(visibleWidth(line)).toBeLessThanOrEqual(89);
+	expect(b.render(89)).not.toContain("Browse");
+	expect(b.render(89)).toContain("Roles");
+	expect(totalCursorCount(raw89)).toBe(1);
+	expect(contentCursorCount(raw89)).toBe(1);
+	expect(railCursorLabels(raw89)).toEqual([]);
+	const cursorLine = b.lines(89).find(line => countCursors(line) > 0);
+	expect(cursorLine).toContain("default");
+
+	b.press(KEY.down);
+	expect(b.render(89)).toMatch(/›\s+executor/);
+	expect(b.selections).toEqual([]);
+});
+
+test("navigation hints follow focus and the assignment menu owns the cursor", async () => {
+	const b = await browser(false);
+	expect(b.render()).toContain("← Browse");
+	b.press(KEY.left);
+	expect(b.render()).toContain("→/Enter open");
+	expect(b.render()).not.toContain("x clear");
+	b.press("x", KEY.down, KEY.down, KEY.right);
+	expect(b.settings.getModelRole("default")).toBe("alpha/shared");
+	expect(b.render()).toContain("Ctrl+P pin");
+	b.press("\r");
+	expect(b.render()).toContain("Enter select");
+	expect(totalCursorCount(b.raw())).toBe(1);
+	b.press("\x1b[A");
+	expect(b.render(32)).toContain("Set for all targets");
+	expect(b.selections).toEqual([]);
+});
+
+test("Tab keeps the existing category order and never activates Presets", async () => {
+	const b = await browser(false);
+	b.press("\t");
+	expect(b.render(110)).not.toContain("Cycle:");
+	expect(b.render(110)).not.toMatch(/·\s*Presets\s*·/);
+	b.press(..."shared");
+	b.press("\t");
+	expect(b.render(110)).toContain("CANONICAL");
+	expect(b.render(110)).not.toMatch(/·\s*Presets\s*·/);
+	b.press("\t");
+	expect(b.render(110)).toContain("ALPHA");
+	expect(b.render(110)).toContain("Orchid");
+	expect(b.render(110)).not.toMatch(/·\s*Presets\s*·/);
+	b.press("\t");
+	expect(b.render(110)).toContain("BETA");
+	expect(b.render(110)).not.toMatch(/·\s*Presets\s*·/);
 });

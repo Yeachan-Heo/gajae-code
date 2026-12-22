@@ -3,7 +3,15 @@
 ## Model browser
 
 Existing design system: keep the composer borders, preset landing, shared Input
-and GJC role badges. `/model` starts on Roles with a separate role cursor.
+and GJC role badges. `/model` starts focused on the Roles list. At 90 cells
+and above, Left focuses Browse, Up/Down preview categories and providers,
+and Right or Enter returns to the content without applying a selection.
+Show one navigation cursor; distinguish the active category by color alone
+when the list owns focus. Presets and F2 share the grouped preset catalog.
+Use normal foreground for available entries, dim for unavailable entries,
+and retain status markers on focus. Keep the frame height stable across
+categories, window each pane independently and pad short lists. Recompute
+the row budget on terminal resize; prioritize focused rows over extra hints.
 Enter drills into search for that role, Esc restores the cursor, and F2
 opens presets. Role rows support inline editing without a separate full-screen
 editor: `f` appends a fallback shown as indented `retry N`/`alt N` rows, `t`

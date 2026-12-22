@@ -264,7 +264,7 @@ async function openReadySelector(ctx: Parameters<typeof openSelector>[0]): Promi
 }
 
 function selectMenuAction(selector: ModelSelectorComponent, actionIndex: number): void {
-	if (Bun.stripANSI(selector.render(110).join("\n")).includes("› Roles")) selector.handleInput("\t");
+	if (Bun.stripANSI(selector.render(110).join("\n")).includes("Models · Roles")) selector.handleInput("\t");
 	selector.handleInput("\n");
 	for (let index = 0; index < actionIndex; index += 1) selector.handleInput("\x1b[B");
 	selector.handleInput("\n");
