@@ -480,56 +480,78 @@ const CREDENTIAL_FILE_VARIABLES = [
 ] as const;
 
 /**
- * Every absolute path that resolving `target` passes through, one link at a time. A link
- * into the root counts even when it dangles or leads out again: the model can create or
- * replace what it names.
+ * The absolute paths the kernel passes through when it resolves `target` from `base`, in
+ * order, ending with the result. Links are followed before a later `..` applies, unlike in
+ * `path.resolve`. A link that dangles or leads out again still contributes its hops.
  */
-function linkHops(target: string): string[] {
-	const hops = [path.resolve(target)];
-	let current = hops[0]!;
-	for (let hop = 0; hop < 40; hop++) {
-		const parts = current.split(path.sep).filter(Boolean);
-		let next: string | undefined;
-		for (let depth = 1; depth <= parts.length && next === undefined; depth++) {
-			const prefix = path.sep + parts.slice(0, depth).join(path.sep);
-			let link: string;
-			try {
-				link = fsSync.readlinkSync(prefix);
-			} catch {
-				continue;
-			}
-			next = path.resolve(path.dirname(prefix), link, ...parts.slice(depth));
+function resolutionHops(base: string, target: string): string[] {
+	const pending = target.split(path.sep).reverse();
+	const hops: string[] = [];
+	let current = path.isAbsolute(target) ? path.sep : path.resolve(base);
+	let links = 0;
+	while (pending.length > 0) {
+		const part = pending.pop()!;
+		if (part === "" || part === ".") continue;
+		if (part === "..") {
+			current = path.dirname(current);
+			continue;
 		}
-		if (next === undefined) break;
+		const next = path.join(current, part);
 		hops.push(next);
-		current = next;
+		let link: string | undefined;
+		try {
+			link = fsSync.readlinkSync(next);
+		} catch {
+			// Not a link, or missing.
+		}
+		if (link === undefined) {
+			current = next;
+			continue;
+		}
+		// The kernel gives up on longer chains, so nothing would be opened through one.
+		if (++links > 40) break;
+		pending.push(...link.split(path.sep).reverse());
+		if (path.isAbsolute(link)) current = path.sep;
 	}
+	hops.push(current);
 	return hops;
 }
 
-function reachesRoot(root: string, target: string): boolean {
+/**
+ * Whether `target`, resolved from `base`, names the root or something beneath it, or passes
+ * through something beneath it, which the model can replace. Readers that apply `..` as
+ * text first are covered by the plain spelling.
+ */
+function reachesRoot(root: string, base: string, target: string): boolean {
 	const spellings = rootSpellings(root);
-	return [...storagePathCandidates(target), ...linkHops(target)].some(candidate =>
-		spellings.some(spelling => !relativePathEscapesRoot(path.relative(spelling, candidate))),
+	const relatives = (candidate: string) =>
+		storagePathCandidates(candidate).flatMap(spelled => spellings.map(spelling => path.relative(spelling, spelled)));
+	const hops = resolutionHops(base, target);
+	return (
+		[path.resolve(base, target), hops.pop()!].some(end =>
+			relatives(end).some(relative => !relativePathEscapesRoot(relative)),
+		) || hops.some(hop => relatives(hop).some(relative => relative !== "" && !relativePathEscapesRoot(relative)))
 	);
 }
 
 /**
  * Why the environment lets a session confined to `root` choose what the host runs, or
- * `undefined`. gjc starts host programs such as `ps` and `gh` by name, so a `PATH` entry in
+ * `undefined`. gjc starts host programs such as `gh` and `tmux` by name, so a `PATH` entry in
  * the root would let the model supply them. An empty or relative entry means the root.
  */
 export function confinedHostEnvironmentRefusal(
 	root: string,
 	env: Readonly<Record<string, string | undefined>> = process.env,
 ): string | undefined {
+	// A relative path is resolved where a program starts: the root, or this process's directory.
+	const inRoot = (target: string) => [root, process.cwd()].some(base => reachesRoot(root, base, target));
 	for (const entry of env.PATH?.split(path.delimiter) ?? []) {
-		if (!reachesRoot(root, path.resolve(root, entry))) continue;
+		if (!inRoot(entry)) continue;
 		return `--confine refused: the PATH entry ${JSON.stringify(entry)} is inside the confined directory ${root}, so the model could replace programs gjc runs outside the sandbox. Remove it from PATH (for example, deactivate a virtual environment; an empty or relative entry means the current directory) and start again.`;
 	}
 	for (const name of CREDENTIAL_FILE_VARIABLES) {
 		const file = env[name]?.trim();
-		if (!file || !reachesRoot(root, path.resolve(root, file))) continue;
+		if (!file || !inRoot(file)) continue;
 		return `--confine refused: ${name} (${file}) is inside the confined directory ${root}, where the model could change which credentials command gjc runs or which file it sends. Keep it outside ${root}.`;
 	}
 	return undefined;
@@ -585,7 +607,7 @@ export function confinedStoragePlacementRefusal(
 		readonly extensionPaths?: readonly string[];
 	},
 ): string | undefined {
-	// Checked with placement because opening a session already starts host programs by name.
+	// Every confined open passes here, so the environment is checked here too.
 	const environmentRefusal = confinedHostEnvironmentRefusal(root);
 	if (environmentRefusal) return environmentRefusal;
 	const rootRefusal = confinedRootRefusal(root);

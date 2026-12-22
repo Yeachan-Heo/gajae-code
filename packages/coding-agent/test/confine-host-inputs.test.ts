@@ -246,10 +246,43 @@ await resolveAwsCredentials({ profile: "probe" });
 			const through = path.join(parent, "through");
 			await fs.symlink("/usr/bin", path.join(root, "out"));
 			await fs.symlink(path.join(root, "out"), through);
-			for (const entry of [path.join(root, "bin"), "bin", ".", "", outside, dangling, through]) {
+			// The kernel follows a link before a later `..`, so these name directories in the root.
+			await fs.mkdir(path.join(root, "sub"));
+			const toSub = path.join(parent, "to-sub");
+			await fs.symlink(path.join(root, "sub"), toSub);
+			const toDotdot = path.join(parent, "to-dotdot");
+			await fs.symlink("to-sub/../bin", toDotdot);
+			const inRoot = [
+				path.join(root, "bin"),
+				"bin",
+				".",
+				"",
+				outside,
+				dangling,
+				through,
+				`${toSub}/../bin`,
+				toDotdot,
+			];
+			// The model can replace `sub` with a link, so a path through it is not safe either.
+			for (const entry of [...inRoot, `${root}/sub/../../elsewhere`]) {
 				expect(refusal({ PATH: `/usr/bin:${entry}` }), JSON.stringify(entry)).toContain("the PATH entry");
 			}
-			expect(refusal({ PATH: `/usr/bin:/bin:${parent}` })).toBeUndefined();
+			const loop = path.join(parent, "loop");
+			await fs.symlink(loop, loop);
+			const sibling = path.join(parent, "sibling");
+			await fs.symlink("/usr/bin", sibling);
+			for (const entry of [
+				parent,
+				sibling,
+				`${sibling}/../lib`,
+				loop,
+				"../sibling",
+				`${root}/../sibling`,
+				`${root}-other`,
+			]) {
+				expect(refusal({ PATH: `/usr/bin:/bin:${entry}` }), entry).toBeUndefined();
+			}
+			expect(refusal({ PATH: "/usr/bin", GOOGLE_APPLICATION_CREDENTIALS: `${toSub}/../creds` })).toContain("GOOGLE");
 			for (const name of ["AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "GOOGLE_APPLICATION_CREDENTIALS"]) {
 				expect(refusal({ PATH: "/usr/bin", [name]: path.join(root, "creds") })).toContain(name);
 				expect(refusal({ PATH: "/usr/bin", [name]: path.join(parent, "creds") })).toBeUndefined();
