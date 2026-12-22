@@ -580,7 +580,10 @@ describe("SessionManager compacted cold-spill eviction", () => {
 		expect(compactionMessage.summary).toBe(summary);
 		expect(JSON.stringify(compactionMessage.providerPayload)).not.toContain("__gjcResidentBlob");
 		expect(compactionMessage.providerPayload?.type).toBe("openaiResponsesHistory");
-		const items = compactionMessage.providerPayload?.items;
+		const items =
+			compactionMessage.providerPayload?.type === "openaiResponsesHistory"
+				? compactionMessage.providerPayload.items
+				: undefined;
 		expect(items).toBeArray();
 		expect(items?.[0]?.encrypted_content).toBe(encryptedContent);
 		const messageItem = items?.[1] as { content?: Array<{ text?: unknown }> } | undefined;

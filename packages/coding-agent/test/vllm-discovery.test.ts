@@ -449,4 +449,42 @@ describe("ModelRegistry vLLM Discovery", () => {
 		await registry.refreshProvider("vllm", "offline");
 		expect(registry.find("vllm", "cached-vllm-model")).toBeUndefined();
 	});
+
+	test("retires a withdrawn configured vLLM chat model when a later catalog only advertises embedding endpoints", async () => {
+		fs.writeFileSync(
+			modelsJsonPath,
+			JSON.stringify({
+				providers: {
+					vllm: {
+						baseUrl: "http://127.0.0.1:8000/v1",
+						api: "openai-completions",
+						auth: "none",
+						discovery: { type: "vllm" },
+					},
+				},
+			}),
+		);
+		let catalogData: unknown[] = [{ id: "chat-model", max_model_len: 131072 }];
+		using _hook = hookFetch(input => {
+			if (!String(input).includes(":8000/v1/models")) return new Response(null, { status: 404 });
+			return Response.json({ object: "list", data: catalogData });
+		});
+
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		try {
+			await registry.refreshProvider("vllm", "online");
+			expect(registry.find("vllm", "chat-model")).toBeDefined();
+
+			// The shared /models parser filters every row out of this catalog, which
+			// is an authoritative empty result for vLLM too: the previously
+			// discovered dynamic chat row must not remain selectable.
+			catalogData = [{ id: "embed-only", supported_endpoint_types: ["embeddings"] }];
+			await registry.refreshProvider("vllm", "online");
+			expect(registry.find("vllm", "chat-model")).toBeUndefined();
+			expect(registry.getAll().filter(model => model.provider === "vllm")).toEqual([]);
+			expect(registry.getProviderDiscoveryState("vllm")).toMatchObject({ status: "empty", stale: false });
+		} finally {
+			await registry.dispose();
+		}
+	});
 });

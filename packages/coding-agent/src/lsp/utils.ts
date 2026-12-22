@@ -5,7 +5,12 @@ import path from "node:path";
 import { isEnoent } from "@gajae-code/utils";
 import { type Theme, theme } from "../modes/theme/theme";
 import { formatGroupedFiles } from "../tools/grouped-file-output";
-import { formatPathRelativeToCwd, readTextFromDisk, resolveToCwd } from "../tools/path-utils";
+import {
+	formatPathRelativeToCwd,
+	getActiveWorkspaceConfinement,
+	readFileTextInsideActiveWorkspace,
+	resolveToCwd,
+} from "../tools/path-utils";
 import type {
 	CodeAction,
 	Command,
@@ -627,7 +632,7 @@ function parseSymbolSpec(spec: string): { symbol: string; occurrence: number } {
 export async function resolveSymbolColumn(filePath: string, line: number, symbolSpec?: string): Promise<number> {
 	const lineNumber = Math.max(1, line);
 	try {
-		const fileText = await readTextFromDisk(filePath);
+		const fileText = await readFileTextInsideActiveWorkspace(filePath);
 		const lines = fileText.split("\n");
 		const targetLine = lines[lineNumber - 1] ?? "";
 		if (!symbolSpec) {
@@ -657,8 +662,11 @@ export async function resolveSymbolColumn(filePath: string, line: number, symbol
 export async function readLocationContext(filePath: string, line: number, contextLines = 1): Promise<string[]> {
 	const targetLine = Math.max(1, line);
 	const surrounding = Math.max(0, contextLines);
+	// A server may return locations outside a confined root (e.g. library
+	// definitions); report the location without reading its text.
+	if (await getActiveWorkspaceConfinement()?.realpathEscapes(filePath)) return [];
 	try {
-		const fileText = await readTextFromDisk(filePath);
+		const fileText = await readFileTextInsideActiveWorkspace(filePath);
 		const lines = fileText.split("\n");
 		if (lines.length === 0) return [];
 

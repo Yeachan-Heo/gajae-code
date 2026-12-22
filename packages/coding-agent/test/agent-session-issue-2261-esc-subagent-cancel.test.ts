@@ -319,6 +319,9 @@ describe("AgentSession Issue #2261 /new owner-subagent cancellation", () => {
 			});
 			expect(appendMessage).toHaveBeenCalledWith(
 				expect.objectContaining({ content: "predecessor bridge restored" }),
+				// No thinking-prefix provenance for a user message: the activation seam passes its
+				// optional provenance slot explicitly.
+				undefined,
 			);
 			expect(resumeStarts).toBe(1);
 			const resumedJobId = ownerManager.getSubagentRecord("queued-child")?.currentJobId;
@@ -687,6 +690,7 @@ describe("AgentSession Issue #2261 /new owner-subagent cancellation", () => {
 			});
 			expect(appendMessage).toHaveBeenCalledWith(
 				expect.objectContaining({ content: "successor remains connected" }),
+				undefined,
 			);
 		} finally {
 			retryAllowed.resolve();

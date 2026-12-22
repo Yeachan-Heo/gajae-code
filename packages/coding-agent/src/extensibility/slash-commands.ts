@@ -235,6 +235,8 @@ export interface LoadSlashCommandsOptions {
 	agentDir?: LoadOptions["agentDir"];
 	/** Session settings whose provider policy applies to this load. */
 	settings?: LoadOptions["settings"];
+	/** Load project-level commands from `cwd` and its ancestors. Default: true */
+	includeProject?: boolean;
 }
 
 /**
@@ -246,6 +248,7 @@ export async function loadSlashCommands(options: LoadSlashCommandsOptions = {}):
 		cwd: options.cwd,
 		agentDir: options.agentDir,
 		settings: options.settings,
+		excludeProjectLevel: options.includeProject === false,
 	});
 
 	const fileCommands: FileSlashCommand[] = [];

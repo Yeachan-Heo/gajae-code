@@ -1,6 +1,6 @@
-# Terminal app integrations (Paseo · Orca · T3 Code · Herdr)
+# Terminal app integrations (Paseo · Orca · T3 Code · Herdr · Tern)
 
-GJC is a terminal-first coding agent, but it does not have to be the outermost window. Four external
+GJC is a terminal-first coding agent, but it does not have to be the outermost window. Five external
 "agent shells" — desktop/mobile orchestrators and agent-aware multiplexers that run agents for you —
 can host GJC today, at different levels of support.
 
@@ -10,6 +10,7 @@ can host GJC today, at different levels of support.
 | [Orca](https://onorca.dev) | ★★★☆☆ | Override a built-in agent's command with `gjc`, or run `gjc` directly in the worktree terminal | [manual workaround](#orca) |
 | [T3 Code](https://t3.codes) | ★★★☆☆ (experimental) | No built-in GJC harness upstream yet; drive GJC beside it | [read this first](#t3-code) |
 | [Herdr](https://herdr.dev) | ★★★☆☆ | Run `gjc` in a Herdr pane or terminal; GJC reports its lifecycle state to Herdr automatically | [none required](#herdr) |
+| [Tern](https://github.com/stencil-hq/tern) | ★★★☆☆ | Native `gjc` chat, plus a custom stdio agent that runs `gjc acp` | [register the agent](#tern) |
 
 Ratings describe how much of GJC's surface the host actually reaches — model/mode pickers, permission
 prompts, cancel semantics, session listing — not how good the host is.
@@ -349,6 +350,68 @@ folder, which Herdr rewrites on start.
 
 ---
 
+## Tern
+
+[Tern](https://github.com/stencil-hq/tern) is a terminal emulator with its own agent chat surface. GJC
+works there two ways: as the shell command you run in a Tern tab, and as a custom stdio agent Tern
+starts for a native chat.
+
+### Register GJC as a custom agent
+
+Tern's [custom agents][tern-agents] are commands that speak ACP over stdio. Open Settings › Agents ›
+Custom agents and add GJC with command `gjc` and argument `acp`, so Tern speaks ACP to GJC over
+stdin/stdout. Do not wrap it in a shell script that prints anything else on that stream.
+
+| Field | Value |
+| --- | --- |
+| Command | `gjc` (an absolute path if Tern does not inherit your `PATH`) |
+| Arguments | `acp` |
+
+The [shell environment][tern-shell] guide covers how Tern builds the environment for the agents it
+launches.
+
+### Status reporting
+
+Start `gjc` interactively in a Tern tab and GJC reports its lifecycle with the same OSC 7501
+transport it uses for herdr-core, without needing `HC_TERMINAL_ID`: Tern sets `TERM_PROGRAM=tern` and
+GJC writes `ESC ] 7501 ; state=<state>:app=gjc ESC \` to its own terminal.
+
+| State | When |
+| --- | --- |
+| `working` | While an agent turn is running, and again after you answer an `ask` prompt |
+| `blocked` | While the `ask` tool waits for your answer |
+| `done` | When a turn ends and the result is ready for you |
+
+Tern's `done` is deliberately not `idle`: Tern keeps a finished turn visible until you look at it, so
+the state you see after completion is `done`, not the resting `idle` herdr-core uses. On exit GJC
+retracts the report. Tern ignores tmux DCS passthrough, so GJC stays silent inside `tmux`, `screen`,
+and `zellij` rather than emitting a sequence that would never reach the outer pane. Set
+`GJC_OSC7501=0` to opt out. Protocol details are in Tern's [terminal status][tern-status] source.
+
+### Verify a native chat
+
+1. Register the agent as above and restart Tern so it reloads the settings.
+2. Open a native chat with the GJC agent and send a prompt that runs a tool, for example
+   `read package.json`.
+3. Confirm the turn completes and the answer renders in the chat, then send a follow-up in the same
+   chat to confirm the ACP session survives multiple turns.
+4. Start an interactive run in a Tern tab and ask GJC to call the `ask` tool; Tern should show
+   `blocked` while the question waits, `working` after you answer, and `done` when the turn finishes.
+
+### Troubleshooting
+
+- **No status in Tern's tab sidebar.** Check `echo $TERM_PROGRAM` inside the tab (it must be `tern`),
+  that you are not inside `tmux`/`screen`/`zellij`, that the run is interactive (not `-p` or
+  `--mode json`), and that `GJC_OSC7501` is not set to `0`.
+- **The custom agent fails to start.** Run `gjc acp` by hand and confirm it stays attached to the
+  terminal without printing startup text; fix the `command` path if Tern reports a spawn error.
+
+[tern-agents]: https://github.com/stencil-hq/tern/blob/main/docs/src/guide/agents.md
+[tern-shell]: https://github.com/stencil-hq/tern/blob/main/docs/src/guides/shell.md
+[tern-status]: https://github.com/stencil-hq/tern/blob/main/lib/term/src/status.rs
+
+---
+
 ## Choosing between them
 
 - Want the deepest, best-supported integration with model/mode/thinking pickers and real permission
@@ -356,5 +419,6 @@ folder, which Herdr rewrites on start.
 - Want many GJC sessions racing in isolated worktrees with first-class diff review → **Orca**.
 - Want to watch several agents' working/idle/blocked state side by side in one terminal workspace,
   with no setup → **Herdr**.
+- Want a native chat and status lights inside your terminal emulator → **Tern** (register `gjc acp`).
 - Want GJC on your phone right now → skip the host apps and use GJC's own
   [Telegram](./telegram-onboarding.md) or [bot](./bot-integration.md) surfaces.

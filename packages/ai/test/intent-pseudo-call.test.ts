@@ -12,6 +12,10 @@ import { verifyUnicodeEscapeEvidence } from "../src/utils/json-parse";
 import { validateToolArguments } from "../src/utils/validation";
 
 const originalFetch = global.fetch;
+function openAIResponseItems(message: AssistantMessage): Array<Record<string, unknown>> | undefined {
+	const payload = message.providerPayload;
+	return payload?.type === "openaiResponsesHistory" ? payload.items : undefined;
+}
 afterEach(() => {
 	global.fetch = originalFetch;
 });
@@ -343,7 +347,7 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 		const stats = repairAssistantMessageIntentPseudoToolCalls(message, tools, { intentTracing: true });
 		expect(stats.merged).toBe(1);
 		expect(message.content).toHaveLength(1);
-		const items = message.providerPayload?.items;
+		const items = openAIResponseItems(message);
 		expect(items).toHaveLength(2);
 		expect(items?.[0]).toEqual({ type: "reasoning", id: "rs_1", summary: [] });
 		expect(items?.[1]).toMatchObject({
@@ -401,7 +405,7 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 
 		const stats = repairAssistantMessageIntentPseudoToolCalls(message, tools, { intentTracing: true });
 		expect(stats.inferred).toBe(1);
-		const items = message.providerPayload?.items;
+		const items = openAIResponseItems(message);
 		expect(items).toHaveLength(1);
 		expect(items?.[0]).toMatchObject({
 			type: "function_call",
@@ -1230,8 +1234,8 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 			customWireName: "apply_patch",
 			arguments: { input: "*** Begin Patch" },
 		});
-		const items = message.providerPayload?.items as Array<Record<string, unknown>>;
-		expect(items[0]).toMatchObject({ type: "custom_tool_call", name: "apply_patch", input: "*** Begin Patch" });
+		const items = openAIResponseItems(message);
+		expect(items![0]).toMatchObject({ type: "custom_tool_call", name: "apply_patch", input: "*** Begin Patch" });
 		const responsesModel: Model<"openai-responses"> = {
 			id: "gpt-5",
 			name: "GPT-5",
@@ -1249,7 +1253,7 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 			Record<string, unknown>
 		>;
 		expect(declaredTools[0]).toMatchObject({ type: "custom", name: "apply_patch" });
-		const replayItems = sanitizeOpenAIResponsesHistoryItemsForReplay(items);
+		const replayItems = sanitizeOpenAIResponsesHistoryItemsForReplay(items!);
 		expect(replayItems[0]).toMatchObject({
 			type: "custom_tool_call",
 			name: "apply_patch",
@@ -1911,5 +1915,55 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 		expect(repaired.calls).toHaveLength(1);
 		expect(repaired.calls[0].name).toBe("record");
 		expect(repaired.calls[0].arguments).toEqual({ intent: "Owned intent", value: "hello" });
+	});
+});
+
+describe("streamed tool name whitespace", () => {
+	it("preserves a whitespace-padded tool name instead of trimming it into a dispatchable name", async () => {
+		const bash: Tool = {
+			name: "bash",
+			description: "Run commands",
+			parameters: { type: "object", properties: {}, additionalProperties: false },
+		};
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_padded",
+							type: "function",
+							function: { name: " bash ", arguments: "{}" },
+						},
+					],
+				},
+			],
+			{ tools: [bash] },
+		);
+		expect(calls(result).map(call => call.name)).toEqual([" bash "]);
+	});
+
+	it("still strips the Harmony functions. namespace prefix", async () => {
+		const bash: Tool = {
+			name: "bash",
+			description: "Run commands",
+			parameters: { type: "object", properties: {}, additionalProperties: false },
+		};
+		const result = await response(
+			[
+				{
+					tool_calls: [
+						{
+							index: 0,
+							id: "call_namespaced",
+							type: "function",
+							function: { name: "functions.bash", arguments: "{}" },
+						},
+					],
+				},
+			],
+			{ tools: [bash] },
+		);
+		expect(calls(result).map(call => call.name)).toEqual(["bash"]);
 	});
 });
