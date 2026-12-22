@@ -45,6 +45,16 @@ pub struct ReverseResponse {
 	pub error:         Option<ReverseError>,
 }
 
+/// A provider's progress update for a pending reverse request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReverseUpdate {
+	pub id:            String,
+	pub connection_id: String,
+	pub lease_id:      String,
+	pub update:        Value,
+}
+
 /// A reverse-RPC error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -122,6 +132,7 @@ pub enum ReverseServerFrame {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ReverseClientFrame {
+	ReverseUpdate(ReverseUpdate),
 	ReverseResponse(ReverseResponse),
 	RegisterProvider(RegisterProvider),
 	ProviderHeartbeat(ProviderHeartbeat),
@@ -142,6 +153,20 @@ mod tests {
 	use serde_json::json;
 
 	use super::*;
+
+	#[test]
+	fn reverse_update_round_trips() {
+		let update = ReverseClientFrame::ReverseUpdate(ReverseUpdate {
+			id:            "rr1".into(),
+			connection_id: "c1".into(),
+			lease_id:      "l1".into(),
+			update:        json!({"content":[{"type":"text","text":"progress"}]}),
+		});
+		let value = serde_json::to_value(&update).unwrap();
+		assert_eq!(value["type"], "reverse_update");
+		assert_eq!(value["connectionId"], "c1");
+		assert_eq!(serde_json::from_value::<ReverseClientFrame>(value).unwrap(), update);
+	}
 
 	#[test]
 	fn reverse_request_and_response_round_trip() {

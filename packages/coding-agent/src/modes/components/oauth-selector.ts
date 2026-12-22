@@ -1,5 +1,5 @@
 import type { AuthCredentialSelector, CredentialInventoryRecord, CredentialRemovalTarget } from "@gajae-code/ai/core";
-import { getEnvApiKey } from "@gajae-code/ai/core";
+import { getEnvApiKey, isSqliteCorruptionError } from "@gajae-code/ai/core";
 import { getOAuthProviders } from "@gajae-code/ai/utils/oauth";
 import type { OAuthProviderInfo } from "@gajae-code/ai/utils/oauth/types";
 import { Container, fuzzyFilter, Input, matchesKey, Spacer, TruncatedText } from "@gajae-code/tui";
@@ -8,6 +8,7 @@ import { compareRankedProviders, type ProviderAuthState } from "../../config/pro
 import { theme } from "../../modes/theme/theme";
 import { matchesSelectCancel } from "../../modes/utils/keybinding-matchers";
 import type { AuthStorage } from "../../session/auth-storage";
+import { CREDENTIAL_STORE_UNREADABLE_MESSAGE } from "../../session/credential-store-errors";
 import type { ImportableCredential } from "../../setup/credential-import";
 import { DynamicBorder } from "./dynamic-border";
 
@@ -19,7 +20,7 @@ export interface OAuthSelectorAccountOptions {
 	onAccountSelect?: (selector: AuthCredentialSelector) => void | Promise<void>;
 	onAutoSelect?: () => void | Promise<void>;
 	onAddAccount?: () => void | Promise<void>;
-	onReloginAccount?: (id: number) => void | Promise<void>;
+	onReloginAccount?: (disabledTarget?: CredentialRemovalTarget) => void | Promise<void>;
 	onAccountRemove?: (targets: readonly CredentialRemovalTarget[]) => void | Promise<void>;
 }
 
@@ -68,7 +69,7 @@ export class OAuthSelectorComponent extends Container {
 	#onAccountSelect?: (selector: AuthCredentialSelector) => void | Promise<void>;
 	#onAutoSelect?: () => void | Promise<void>;
 	#onAddAccount?: () => void | Promise<void>;
-	#onReloginAccount?: (id: number) => void | Promise<void>;
+	#onReloginAccount?: OAuthSelectorAccountOptions["onReloginAccount"];
 	#onAccountRemove?: (targets: readonly CredentialRemovalTarget[]) => void | Promise<void>;
 	#pendingAccountRemovalTargets?: readonly CredentialRemovalTarget[];
 
@@ -142,7 +143,7 @@ export class OAuthSelectorComponent extends Container {
 		const provider = this.#accountProviderId;
 		if (!provider) return;
 		const inventory = this.#authStorage
-			.listCredentialInventory(provider)
+			.listCredentialInventory(provider, { includeLoginState: this.#mode === "login" })
 			.filter(row => row.provider === provider)
 			.sort((left, right) => left.id - right.id);
 		const targets = new Map(
@@ -261,7 +262,9 @@ export class OAuthSelectorComponent extends Container {
 						: `API key · row ${entry.row.id}`;
 				const status = entry.row.disabled
 					? `disabled${entry.row.disabledCause ? `: ${safeLabel(entry.row.disabledCause, "disabled")}` : ""}`
-					: "active";
+					: entry.row.requiresReauth
+						? "sign in again"
+						: "active";
 				return `${identity} (${status})`;
 			}
 		}
@@ -448,11 +451,28 @@ export class OAuthSelectorComponent extends Container {
 			this.stopValidation();
 			if (selected.kind === "account") {
 				if (this.#mode === "login") {
-					if (selected.row.credentialKind !== "oauth") return;
-					if (selected.row.disabled) {
-						void this.#onReloginAccount?.(selected.row.id);
+					// A peer may have completed or abandoned a refresh while the picker was open.
+					let row: CredentialInventoryRecord | undefined;
+					try {
+						row = this.#authStorage
+							.listCredentialInventory(this.#accountProviderId, { includeLoginState: true })
+							.find(entry => entry.id === selected.row.id && entry.credentialKind === "oauth");
+					} catch (error) {
+						this.#statusMessage = isSqliteCorruptionError(error)
+							? CREDENTIAL_STORE_UNREADABLE_MESSAGE
+							: "Could not read the credential store. Retry /login.";
+						this.#updateList();
+						return;
+					}
+					if (!row) {
+						this.#statusMessage = "Account no longer available. Reopen /login.";
+						this.#updateList();
+						return;
+					}
+					if (row.disabled || row.requiresReauth) {
+						void this.#onReloginAccount?.(row.disabledTarget);
 					} else {
-						void this.#onAccountSelect?.({ kind: "id", value: String(selected.row.id) });
+						void this.#onAccountSelect?.({ kind: "id", value: String(row.id) });
 					}
 				} else if (selected.target) {
 					this.#confirmOrArmAccountRemoval([selected.target], "Remove this account?");

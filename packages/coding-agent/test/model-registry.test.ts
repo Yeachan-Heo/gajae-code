@@ -949,7 +949,7 @@ describe("ModelRegistry", () => {
 			});
 
 			const registry = new ModelRegistry(authStorage, modelsJsonPath);
-			const opusVariants = registry.getCanonicalVariants("claude-opus-5-5");
+			const opusVariants = registry.getCanonicalVariants("claude-opus-5-6");
 			const haikuVariants = registry.getCanonicalVariants("claude-haiku-5-5");
 			const legacyHaikuVariants = registry.getCanonicalVariants("claude-haiku-4-5");
 
