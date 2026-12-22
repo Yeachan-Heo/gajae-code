@@ -2824,14 +2824,24 @@ export function publishPreparedModelProfileActivation(
 		prepared.session.setThinkingLevel?.(options.thinkingLevelOverride);
 		prepared.thinkingLevelPublished = true;
 	}
-	prepared.settings.override("modelRoles", {
-		...prepared.baseModelRoles,
-		...prepared.modelRoles,
-	});
-	prepared.settings.override("task.agentModelOverrides", {
-		...prepared.baseAgentModelOverrides,
-		...prepared.agentModelOverrides,
-	});
+	prepared.settings.override(
+		"modelRoles",
+		{
+			...prepared.baseModelRoles,
+			...prepared.modelRoles,
+		},
+		Symbol(),
+		{ claimedKeys: Object.keys(prepared.modelRoles) },
+	);
+	prepared.settings.override(
+		"task.agentModelOverrides",
+		{
+			...prepared.baseAgentModelOverrides,
+			...prepared.agentModelOverrides,
+		},
+		Symbol(),
+		{ claimedKeys: Object.keys(prepared.agentModelOverrides) },
+	);
 	prepared.session.setActiveModelProfile?.(prepared.profileName, true, prepared.projectSourcedDefault);
 	prepared.session.noteProfileInstalledOverrides?.(
 		Object.keys(prepared.modelRoles),
@@ -3115,17 +3125,27 @@ export async function applyPreparedModelProfileActivation(
 		}
 		if (!options.deferRuntimePublication) {
 			activationStage = "model role overrides";
-			prepared.settings.override("modelRoles", {
-				...prepared.baseModelRoles,
-				...prepared.modelRoles,
-			});
+			prepared.settings.override(
+				"modelRoles",
+				{
+					...prepared.baseModelRoles,
+					...prepared.modelRoles,
+				},
+				Symbol(),
+				{ claimedKeys: Object.keys(prepared.modelRoles) },
+			);
 			activatedModelRolesOverride = prepared.settings.getOverride("modelRoles");
 			modelRolesChanged = true;
 			activationStage = "agent role overrides";
-			prepared.settings.override("task.agentModelOverrides", {
-				...prepared.baseAgentModelOverrides,
-				...prepared.agentModelOverrides,
-			});
+			prepared.settings.override(
+				"task.agentModelOverrides",
+				{
+					...prepared.baseAgentModelOverrides,
+					...prepared.agentModelOverrides,
+				},
+				Symbol(),
+				{ claimedKeys: Object.keys(prepared.agentModelOverrides) },
+			);
 			activatedAgentModelOverridesOverride = prepared.settings.getOverride("task.agentModelOverrides");
 			overridesChanged = true;
 		}
@@ -3625,15 +3645,25 @@ export async function applyModelProfileRuntimeBindings(
 	try {
 		if (isCurrent && !isCurrent()) return;
 		assertProfileSessionIdentity(prepared);
-		prepared.settings.override("modelRoles", {
-			...prepared.baseModelRoles,
-			...prepared.modelRoles,
-		});
+		prepared.settings.override(
+			"modelRoles",
+			{
+				...prepared.baseModelRoles,
+				...prepared.modelRoles,
+			},
+			Symbol(),
+			{ claimedKeys: Object.keys(prepared.modelRoles) },
+		);
 		activatedModelRolesOverride = prepared.settings.getOverride("modelRoles");
-		prepared.settings.override("task.agentModelOverrides", {
-			...prepared.baseAgentModelOverrides,
-			...prepared.agentModelOverrides,
-		});
+		prepared.settings.override(
+			"task.agentModelOverrides",
+			{
+				...prepared.baseAgentModelOverrides,
+				...prepared.agentModelOverrides,
+			},
+			Symbol(),
+			{ claimedKeys: Object.keys(prepared.agentModelOverrides) },
+		);
 		activatedAgentModelOverridesOverride = prepared.settings.getOverride("task.agentModelOverrides");
 		prepared.session.setActiveModelProfile?.(prepared.profileName, true, prepared.projectSourcedDefault);
 		try {

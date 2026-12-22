@@ -3396,6 +3396,49 @@ describe("SDK preference controls", () => {
 		}
 	});
 
+	it("retires an unchanged profile role override after a disjoint sibling profile publication", async () => {
+		const f = await fixture(true);
+		const third: Model = { ...first, id: "nested/third", name: "Third" };
+		const sourceProfile: ModelProfileDefinition = {
+			name: "fixture/disjoint-role-source",
+			source: "user",
+			requiredProviders: ["fixture"],
+			modelMapping: { default: "fixture/first:high", executor: "fixture/nested/second:low" },
+		};
+		const siblingProfile: ModelProfileDefinition = {
+			name: "fixture/disjoint-role-sibling",
+			source: "user",
+			requiredProviders: ["fixture"],
+			modelMapping: { default: "fixture/nested/third:high" },
+		};
+		installProfiles(f, sourceProfile, siblingProfile);
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third]);
+		await f.controls.selectProfile({ name: sourceProfile.name, scope: "global" });
+		expect(f.settings.getOverride("task.agentModelOverrides")?.executor).toContain("fixture/nested/second");
+		await f.controls.selectModel({
+			provider: "fixture",
+			modelId: "nested/second",
+			scope: "session",
+			preserveGlobalProfile: true,
+		});
+		const sibling = createSession(f.settings, f.registry, SessionManager.inMemory(f.cwd));
+		f.sessions.push(sibling);
+		const siblingControls = createSdkPreferenceControls(sibling);
+		try {
+			await siblingControls.selectProfile({ name: siblingProfile.name, scope: "global" });
+		} finally {
+			siblingControls.dispose();
+		}
+		expect(f.settings.getOverride("task.agentModelOverrides")?.executor).toContain("fixture/nested/second");
+		await expect(f.session.newSession()).resolves.toBe(true);
+		expect(f.settings.getOverride("task.agentModelOverrides")?.executor ?? "").not.toContain("fixture/nested/second");
+		expect(sibling.resolveRoleModelWithThinking("executor").model).not.toMatchObject({
+			provider: "fixture",
+			id: "nested/second",
+		});
+	});
+
 	it("preserves a sibling preset's same-valued role over a different configured binding during new-session cleanup delay and failure", async () => {
 		for (const outcome of ["delayed", "failed"] as const) {
 			const f = await fixture(true, true, undefined, {

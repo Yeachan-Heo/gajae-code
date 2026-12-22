@@ -859,6 +859,7 @@ export class Settings implements NotificationSettingsReader {
 	/** Runtime intent is separate from durable-path CAS ownership. */
 	#runtimeGeneration = 0;
 	#overrideRevisions = new Map<SettingPath, { generation: number; token: symbol }>();
+	#overrideEntryRevisions = new Map<SettingPath, Map<string, symbol>>();
 	#pathRevisions = new Map<string, number>();
 	#pendingDurableReservations = new Map<string, DurableBatchRevision>();
 	#nextRevision = 0;
@@ -1500,6 +1501,9 @@ export class Settings implements NotificationSettingsReader {
 			global: this.#global,
 			overrides: structuredClone(this.#overrides),
 			overrideRevisions: new Map(this.#overrideRevisions),
+			overrideEntryRevisions: new Map(
+				[...this.#overrideEntryRevisions].map(([settingPath, entries]) => [settingPath, new Map(entries)]),
+			),
 			rawNotificationConfig: this.#rawNotificationConfig,
 			durableRawNotificationConfig: this.#durableRawNotificationConfig,
 			durableNotificationFingerprint: this.#durableNotificationFingerprint,
@@ -1521,6 +1525,7 @@ export class Settings implements NotificationSettingsReader {
 			this.#global = previous.global;
 			this.#overrides = previous.overrides;
 			this.#overrideRevisions = previous.overrideRevisions;
+			this.#overrideEntryRevisions = previous.overrideEntryRevisions;
 			this.#rawNotificationConfig = previous.rawNotificationConfig;
 			this.#durableRawNotificationConfig = previous.durableRawNotificationConfig;
 			this.#durableNotificationFingerprint = previous.durableNotificationFingerprint;
@@ -2045,14 +2050,35 @@ export class Settings implements NotificationSettingsReader {
 	 * Apply runtime overrides (not persisted).
 	 * @param revision Internal ownership token, installed before synchronous publication.
 	 */
-	override<P extends SettingPath>(path: P, value: SettingValue<P>, revision = Symbol()): void {
+	override<P extends SettingPath>(
+		path: P,
+		value: SettingValue<P>,
+		revision = Symbol(),
+		options?: { claimedKeys?: readonly string[] },
+	): void {
 		if (isNotificationSettingsPath(path)) throw new NotificationSettingsOverrideError(path);
 		const previous = this.get(path);
 		const clonedValue = structuredClone(value);
+		const previousEntries = this.#overrideEntryRevisions.get(path);
+		const nextEntries = new Map<string, symbol>();
+		const claimed = options?.claimedKeys === undefined ? undefined : new Set(options.claimedKeys);
+		if (clonedValue !== null && typeof clonedValue === "object" && !Array.isArray(clonedValue)) {
+			for (const key of Object.keys(clonedValue as Record<string, unknown>)) {
+				if (claimed === undefined) nextEntries.set(key, Symbol());
+				else if (claimed.has(key)) nextEntries.set(key, Symbol());
+				else nextEntries.set(key, previousEntries?.get(key) ?? Symbol());
+			}
+		}
+		this.#overrideEntryRevisions.set(path, nextEntries);
 		this.#overrideRevisions.set(path, { generation: ++this.#runtimeGeneration, token: revision });
 		setByPath(this.#overrides, path.split("."), clonedValue);
 		this.#rebuildMerged();
 		this.#publishSettingsChanges(new Map([[path, previous]]));
+	}
+
+	/** Per-key ownership token for an override record, preserving tokens for inherited keys. */
+	getOverrideEntryRevision(path: SettingPath, key: string): symbol | undefined {
+		return this.#overrideEntryRevisions.get(path)?.get(key);
 	}
 
 	/** Runtime ownership token, including newer writes to an ancestor or descendant. */
@@ -2092,6 +2118,7 @@ export class Settings implements NotificationSettingsReader {
 		// Every explicit runtime mutation invalidates prepared builders, including a clear whose
 		// path had no own override: the caller's intent is a new runtime generation.
 		this.#overrideRevisions.set(path, { generation: ++this.#runtimeGeneration, token: Symbol() });
+		this.#overrideEntryRevisions.delete(path);
 		if (!this.hasOverride(path)) return;
 		deleteByPath(this.#overrides, path.split("."));
 		this.#rebuildMerged();

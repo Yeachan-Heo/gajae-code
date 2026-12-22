@@ -3418,6 +3418,8 @@ export interface AgentSessionProfileInstalledOverrideState {
 	agentModelOverrides: ReadonlyMap<string, ModelSelectorValue | undefined>;
 	installedModelRoles: ReadonlyMap<string, ModelSelectorValue>;
 	installedAgentModelOverrides: ReadonlyMap<string, ModelSelectorValue>;
+	installedModelRoleEntryRevisions?: ReadonlyMap<string, symbol | undefined>;
+	installedAgentModelOverrideEntryRevisions?: ReadonlyMap<string, symbol | undefined>;
 	failedModelRoleExclusions?: ReadonlyMap<string, ModelSelectorValue | undefined>;
 	failedAgentModelOverrideExclusions?: ReadonlyMap<string, ModelSelectorValue | undefined>;
 	manualModelRoles: ReadonlySet<string>;
@@ -3812,6 +3814,8 @@ export class AgentSession {
 	#activeProfileInstalledAgentOverrides = new Map<string, ModelSelectorValue | undefined>();
 	#activeProfileInstalledRoleValues = new Map<string, ModelSelectorValue>();
 	#activeProfileInstalledAgentOverrideValues = new Map<string, ModelSelectorValue>();
+	#activeProfileInstalledRoleEntryRevisions = new Map<string, symbol | undefined>();
+	#activeProfileInstalledAgentOverrideEntryRevisions = new Map<string, symbol | undefined>();
 	#failedProfileModelRoleExclusions = new Map<string, ModelSelectorValue | undefined>();
 	#failedProfileAgentModelOverrideExclusions = new Map<string, ModelSelectorValue | undefined>();
 	#activeProfileModelRolesOverrideRevision: symbol | undefined;
@@ -28277,6 +28281,94 @@ export class AgentSession {
 			return;
 		const hadInstalledKeys =
 			this.#activeProfileInstalledRoles.size > 0 || this.#activeProfileInstalledAgentOverrides.size > 0;
+		if (hadInstalledKeys) {
+			const modelRoles = { ...(this.settings.getOverride("modelRoles") ?? {}) };
+			let modelRolesChanged = false;
+			for (const [role, baseline] of this.#activeProfileInstalledRoles) {
+				if (this.#activeProfileManualModelRoles.has(role)) continue;
+				const installed = this.#activeProfileInstalledRoleValues.get(role);
+				if (
+					installed !== undefined &&
+					!util.isDeepStrictEqual(
+						normalizeModelSelectorValue(modelRoles[role]),
+						normalizeModelSelectorValue(installed),
+					)
+				)
+					continue;
+				const ownedEntryRevision = this.#activeProfileInstalledRoleEntryRevisions.get(role);
+				if (
+					ownedEntryRevision !== undefined &&
+					this.settings.getOverrideEntryRevision("modelRoles", role) !== ownedEntryRevision
+				)
+					continue;
+				if (role === "default" || baseline === undefined) {
+					if (Object.hasOwn(modelRoles, role)) {
+						delete modelRoles[role];
+						modelRolesChanged = true;
+					}
+				} else if (
+					!util.isDeepStrictEqual(
+						normalizeModelSelectorValue(modelRoles[role]),
+						normalizeModelSelectorValue(baseline),
+					)
+				) {
+					modelRoles[role] = baseline;
+					modelRolesChanged = true;
+				}
+			}
+			if (modelRolesChanged) {
+				this.settings.override("modelRoles", modelRoles);
+				this.#activeProfileModelRolesOverrideRevision = this.settings.getOverrideRevision("modelRoles");
+			}
+			const agentOverrides = { ...(this.settings.getOverride("task.agentModelOverrides") ?? {}) };
+			let agentOverridesChanged = false;
+			for (const [role, baseline] of this.#activeProfileInstalledAgentOverrides) {
+				if (this.#activeProfileManualAgentModelOverrides.has(role)) continue;
+				const installed = this.#activeProfileInstalledAgentOverrideValues.get(role);
+				if (
+					installed !== undefined &&
+					!util.isDeepStrictEqual(
+						normalizeModelSelectorValue(agentOverrides[role]),
+						normalizeModelSelectorValue(installed),
+					)
+				)
+					continue;
+				const ownedEntryRevision = this.#activeProfileInstalledAgentOverrideEntryRevisions.get(role);
+				if (
+					ownedEntryRevision !== undefined &&
+					this.settings.getOverrideEntryRevision("task.agentModelOverrides", role) !== ownedEntryRevision
+				)
+					continue;
+				if (baseline === undefined) {
+					if (Object.hasOwn(agentOverrides, role)) {
+						delete agentOverrides[role];
+						agentOverridesChanged = true;
+					}
+				} else if (
+					!util.isDeepStrictEqual(
+						normalizeModelSelectorValue(agentOverrides[role]),
+						normalizeModelSelectorValue(baseline),
+					)
+				) {
+					agentOverrides[role] = baseline;
+					agentOverridesChanged = true;
+				}
+			}
+			if (agentOverridesChanged) {
+				this.settings.override("task.agentModelOverrides", agentOverrides);
+				this.#activeProfileAgentModelOverridesOverrideRevision =
+					this.settings.getOverrideRevision("task.agentModelOverrides");
+			}
+			this.#activeProfileInstalledRoles.clear();
+			this.#activeProfileInstalledAgentOverrides.clear();
+			this.#activeProfileInstalledRoleValues.clear();
+			this.#activeProfileInstalledAgentOverrideValues.clear();
+			this.#activeProfileInstalledRoleEntryRevisions.clear();
+			this.#activeProfileInstalledAgentOverrideEntryRevisions.clear();
+			this.#activeProfileConfiguredAgentModelOverrides.clear();
+			this.#activeProfileActivationRoleWrites = {};
+			this.#activeProfileActivationDurableRoles = undefined;
+		}
 		const modelRolesOverrideOwned =
 			this.#activeProfileModelRolesOverrideRevision !== undefined &&
 			this.settings.getOverrideRevision("modelRoles") === this.#activeProfileModelRolesOverrideRevision;
@@ -28295,49 +28387,6 @@ export class AgentSession {
 			agentModelOverridesOwned ||
 			(this.#activeProfileAgentModelOverridesOverrideRevision === undefined &&
 				this.settings.getOverride("task.agentModelOverrides") === undefined);
-		if (hadInstalledKeys) {
-			if (modelRolesOverrideOwned) {
-				const modelRoles = { ...(this.settings.getOverride("modelRoles") ?? {}) };
-				for (const [role, baseline] of this.#activeProfileInstalledRoles) {
-					const installed = this.#activeProfileInstalledRoleValues.get(role);
-					if (
-						installed !== undefined &&
-						!util.isDeepStrictEqual(
-							normalizeModelSelectorValue(modelRoles[role]),
-							normalizeModelSelectorValue(installed),
-						)
-					)
-						continue;
-					if (role === "default" || baseline === undefined) delete modelRoles[role];
-					else modelRoles[role] = baseline;
-				}
-				this.settings.override("modelRoles", modelRoles);
-			}
-			if (agentModelOverridesOwned) {
-				const agentOverrides = { ...(this.settings.getOverride("task.agentModelOverrides") ?? {}) };
-				for (const [role, baseline] of this.#activeProfileInstalledAgentOverrides) {
-					const installed = this.#activeProfileInstalledAgentOverrideValues.get(role);
-					if (
-						installed !== undefined &&
-						!util.isDeepStrictEqual(
-							normalizeModelSelectorValue(agentOverrides[role]),
-							normalizeModelSelectorValue(installed),
-						)
-					)
-						continue;
-					if (baseline === undefined) delete agentOverrides[role];
-					else agentOverrides[role] = baseline;
-				}
-				this.settings.override("task.agentModelOverrides", agentOverrides);
-			}
-			this.#activeProfileInstalledRoles.clear();
-			this.#activeProfileInstalledAgentOverrides.clear();
-			this.#activeProfileInstalledRoleValues.clear();
-			this.#activeProfileInstalledAgentOverrideValues.clear();
-			this.#activeProfileConfiguredAgentModelOverrides.clear();
-			this.#activeProfileActivationRoleWrites = {};
-			this.#activeProfileActivationDurableRoles = undefined;
-		}
 		this.#activeProfileModelRolesOverrideRevision = undefined;
 		this.#activeProfileAgentModelOverridesOverrideRevision = undefined;
 		// Restore configured overrides and bindings only into override paths this cleanup
@@ -28464,6 +28513,18 @@ export class AgentSession {
 		}
 		this.#activeProfileManualModelRoles = new Set(manual?.modelRoles ?? []);
 		this.#activeProfileManualAgentModelOverrides = new Set(manual?.agentModelOverrides ?? []);
+		this.#activeProfileInstalledRoleEntryRevisions = new Map();
+		for (const role of this.#activeProfileInstalledRoles.keys())
+			this.#activeProfileInstalledRoleEntryRevisions.set(
+				role,
+				this.settings.getOverrideEntryRevision("modelRoles", role),
+			);
+		this.#activeProfileInstalledAgentOverrideEntryRevisions = new Map();
+		for (const role of this.#activeProfileInstalledAgentOverrides.keys())
+			this.#activeProfileInstalledAgentOverrideEntryRevisions.set(
+				role,
+				this.settings.getOverrideEntryRevision("task.agentModelOverrides", role),
+			);
 		if (this.#activeProfileActivationDurableRoles === undefined) {
 			this.#activeProfileActivationDurableRoles = {
 				modelRoles: structuredClone(this.settings.getGlobal("modelRoles") ?? {}),
@@ -28493,6 +28554,8 @@ export class AgentSession {
 			agentModelOverrides: new Map(this.#activeProfileInstalledAgentOverrides),
 			installedModelRoles: new Map(this.#activeProfileInstalledRoleValues),
 			installedAgentModelOverrides: new Map(this.#activeProfileInstalledAgentOverrideValues),
+			installedModelRoleEntryRevisions: new Map(this.#activeProfileInstalledRoleEntryRevisions),
+			installedAgentModelOverrideEntryRevisions: new Map(this.#activeProfileInstalledAgentOverrideEntryRevisions),
 			...(this.#failedProfileModelRoleExclusions.size > 0
 				? { failedModelRoleExclusions: new Map(this.#failedProfileModelRoleExclusions) }
 				: {}),
@@ -28543,6 +28606,12 @@ export class AgentSession {
 		this.#activeProfileInstalledAgentOverrides = new Map(state.agentModelOverrides);
 		this.#activeProfileInstalledRoleValues = new Map(state.installedModelRoles);
 		this.#activeProfileInstalledAgentOverrideValues = new Map(state.installedAgentModelOverrides);
+		this.#activeProfileInstalledRoleEntryRevisions = state.installedModelRoleEntryRevisions
+			? new Map(state.installedModelRoleEntryRevisions)
+			: new Map();
+		this.#activeProfileInstalledAgentOverrideEntryRevisions = state.installedAgentModelOverrideEntryRevisions
+			? new Map(state.installedAgentModelOverrideEntryRevisions)
+			: new Map();
 		this.#failedProfileModelRoleExclusions = state.failedModelRoleExclusions
 			? new Map(state.failedModelRoleExclusions)
 			: new Map<string, ModelSelectorValue | undefined>();
@@ -28582,6 +28651,8 @@ export class AgentSession {
 		this.#activeProfileInstalledAgentOverrides.clear();
 		this.#activeProfileInstalledRoleValues.clear();
 		this.#activeProfileInstalledAgentOverrideValues.clear();
+		this.#activeProfileInstalledRoleEntryRevisions.clear();
+		this.#activeProfileInstalledAgentOverrideEntryRevisions.clear();
 		this.#activeProfileManualModelRoles.clear();
 		this.#activeProfileManualAgentModelOverrides.clear();
 		this.#activeProfileConfiguredAgentModelOverrides.clear();
@@ -39671,6 +39742,12 @@ export class AgentSession {
 			const previousActiveProfileInstalledAgentOverrideValues = new Map(
 				this.#activeProfileInstalledAgentOverrideValues,
 			);
+			const previousActiveProfileInstalledRoleEntryRevisions = new Map(
+				this.#activeProfileInstalledRoleEntryRevisions,
+			);
+			const previousActiveProfileInstalledAgentOverrideEntryRevisions = new Map(
+				this.#activeProfileInstalledAgentOverrideEntryRevisions,
+			);
 			const previousActiveProfileModelRolesOverrideRevision = this.#activeProfileModelRolesOverrideRevision;
 			const previousActiveProfileAgentModelOverridesOverrideRevision =
 				this.#activeProfileAgentModelOverridesOverrideRevision;
@@ -40353,6 +40430,10 @@ export class AgentSession {
 				this.#activeProfileInstalledRoleValues = new Map(previousActiveProfileInstalledRoleValues);
 				this.#activeProfileInstalledAgentOverrideValues = new Map(
 					previousActiveProfileInstalledAgentOverrideValues,
+				);
+				this.#activeProfileInstalledRoleEntryRevisions = new Map(previousActiveProfileInstalledRoleEntryRevisions);
+				this.#activeProfileInstalledAgentOverrideEntryRevisions = new Map(
+					previousActiveProfileInstalledAgentOverrideEntryRevisions,
 				);
 				this.#activeProfileModelRolesOverrideRevision =
 					previousActiveProfileModelRolesOverrideRevision === undefined
