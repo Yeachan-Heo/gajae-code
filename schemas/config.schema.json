@@ -2771,7 +2771,8 @@
 						"keenable",
 						"specstream",
 						"sofya",
-						"contextdev"
+						"contextdev",
+						"tinyfish"
 					],
 					"default": "auto"
 				},
@@ -2800,7 +2801,8 @@
 							"keenable",
 							"specstream",
 							"sofya",
-							"contextdev"
+							"contextdev",
+							"tinyfish"
 						]
 					},
 					"description": "Ordered fallback web search providers after the active model native provider",
@@ -3271,7 +3273,8 @@
 						"keenable",
 						"specstream",
 						"sofya",
-						"contextdev"
+						"contextdev",
+						"tinyfish"
 					],
 					"description": "Provider for web search tool",
 					"default": "auto"
