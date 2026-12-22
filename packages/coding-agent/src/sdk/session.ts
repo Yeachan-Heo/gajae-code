@@ -2550,6 +2550,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					: existingSession.models.default
 						? [existingSession.models.default]
 						: [];
+		// Only this startup path restores a saved chain (reserved or not). Explicit models skip the
+		// lookup and a fresh session has no chain, so the pre-extension generation is not their baseline.
+		const restoresSavedChain = !hasExplicitModel && hasExistingSession && defaultModelEntries.length > 0;
 		// An opt-in resume holds a registry reservation from saved-model cleanup through
 		// selection, so another context's refresh cannot republish its rows in between.
 		// Extension loading runs unreserved; late recovery reserves and cleans again.
@@ -2614,8 +2617,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 			revalidateOnLateRestore = true;
 		};
-		const commitSinceSelection = (): boolean =>
-			modelRegistry.savedModelCommitGeneration !== (selectedCommitGeneration ?? preExtensionCommitGeneration);
+		const commitSinceSelection = (): boolean => {
+			const baseline = selectedCommitGeneration ?? (restoresSavedChain ? preExtensionCommitGeneration : undefined);
+			return baseline !== undefined && modelRegistry.savedModelCommitGeneration !== baseline;
+		};
 		const savedModelCommitChanged = (): boolean => selectionInterrupted || commitSinceSelection();
 		const endSavedModelRestore = (): void => {
 			releaseSavedModelRestore?.();
@@ -6028,9 +6033,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				);
 			}
 		}
+		const selectionCommitBaseline =
+			selectedCommitGeneration ?? (restoresSavedChain ? preExtensionCommitGeneration : undefined);
 		const commitBeforeModelSelection =
-			(modelSelectedCommitGeneration ?? modelRegistry.savedModelCommitGeneration) !==
-			(selectedCommitGeneration ?? preExtensionCommitGeneration);
+			selectionCommitBaseline !== undefined &&
+			(modelSelectedCommitGeneration ?? modelRegistry.savedModelCommitGeneration) !== selectionCommitBaseline;
 		if (
 			(selectionInterrupted || commitBeforeModelSelection || postCommitFallbackSelected) &&
 			model &&

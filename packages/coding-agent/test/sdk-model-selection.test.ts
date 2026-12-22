@@ -3069,6 +3069,42 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(hosts.afterHold).not.toContain(OLD);
 		});
 
+		test("a fresh session keeps an explicit model across a provider-setup commit", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using _hosts = recordHosts();
+			const callerModel: Model = {
+				provider: "caller-provider",
+				id: "caller-model",
+				name: "Caller Model",
+				api: "openai-completions",
+				baseUrl: "https://caller.example.test/v1",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128000,
+				maxTokens: 4096,
+			};
+			let commit: Promise<void> | undefined;
+			const { session } = await createAgentSession({
+				...sharedRegistrySessionOptions(SessionManager.inMemory(tempDir)),
+				model: callerModel,
+				extensions: [
+					() => {
+						commit = queueCommit({ "fixture-commit": NEW });
+					},
+				],
+			});
+			try {
+				expect(commit).toBeDefined();
+				await commit;
+				expect(session.model?.provider).toBe(callerModel.provider);
+				expect(session.model?.id).toBe(callerModel.id);
+				expect(session.model?.baseUrl).toBe(callerModel.baseUrl);
+			} finally {
+				await session.dispose();
+			}
+		});
+
 		test("a settings fallback taken while the saved id is missing is rebound after a commit", async () => {
 			await seedProviders({ "fixture-commit": OLD });
 			using hosts = recordHosts(() => ["fallback-model"]);
