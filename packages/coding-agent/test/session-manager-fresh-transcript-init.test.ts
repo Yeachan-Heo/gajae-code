@@ -57,6 +57,28 @@ describe("fresh transcript initialization at a missing path", () => {
 		expectFreshTranscript(manager, file);
 	});
 
+	it("confined create initializes a missing explicit transcript at the supplied child cwd", async () => {
+		const dir = makeTempDir();
+		const childCwd = path.join(dir, "child");
+		fs.mkdirSync(childCwd);
+		const file = path.join(dir, "confined.jsonl");
+		const manager = await SessionManager.open(
+			file,
+			SessionManager.explicitDestination(dir),
+			new FileSessionStorage(),
+			"copy-retain",
+			"off",
+			"exempt",
+			"create",
+			childCwd,
+		);
+		managers.push(manager);
+		expect(manager.isFilesystemConfined()).toBe(true);
+		expect(manager.getCwd()).toBe(childCwd);
+		expectFreshTranscript(manager, file);
+		expect(readLines(file)[0]).toMatchObject({ version: 6, filesystemScope: "cwd", cwd: childCwd });
+	});
+
 	it("two opens of different missing paths get different session ids", async () => {
 		const dir = makeTempDir();
 		const first = await SessionManager.open(path.join(dir, "a.jsonl"));

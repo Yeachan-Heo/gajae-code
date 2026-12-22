@@ -228,6 +228,8 @@ export function parseRuleConditionAndScope(
 }
 
 let activeRules: readonly Rule[] = [];
+/** Root of the confined session that loaded {@link activeRules}; `undefined` when an ordinary session did. */
+let activeRulesConfinedRoot: string | undefined;
 
 /**
  * Process-global snapshot of rules the active session loaded.
@@ -237,14 +239,21 @@ export function getActiveRules(): readonly Rule[] {
 	return activeRules;
 }
 
+/** The confinement root of the session that loaded the active rules, if it was confined. */
+export function getActiveRulesConfinedRoot(): string | undefined {
+	return activeRulesConfinedRoot;
+}
+
 /** Replace the active rule snapshot. Called once per top-level session. */
-export function setActiveRules(value: readonly Rule[]): void {
+export function setActiveRules(value: readonly Rule[], confinedRoot?: string): void {
 	activeRules = value;
+	activeRulesConfinedRoot = confinedRoot;
 }
 
 /** Reset the active rule snapshot. Test-only. */
 export function resetActiveRulesForTests(): void {
 	activeRules = [];
+	activeRulesConfinedRoot = undefined;
 }
 
 export const ruleCapability = defineCapability<Rule>({

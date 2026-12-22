@@ -52,39 +52,38 @@ interface ConfigValueResolverModule {
 	resolveApiKeyConfigValue(config: string, cacheScope?: string, provider?: string): Promise<string | undefined>;
 }
 
+// A lazy module import that never memoizes a rejection: a wizard retry after the
+// environment is fixed has to be able to load the module again, while a resolved
+// module stays loaded for the rest of the process.
+export function createRetryingModuleLoader<T>(load: () => Promise<T>): () => Promise<T> {
+	let loading: Promise<T> | undefined;
+	return () => {
+		if (!loading) {
+			const attempt = load();
+			loading = attempt;
+			attempt.catch(() => {
+				if (loading === attempt) loading = undefined;
+			});
+		}
+		return loading;
+	};
+}
+
 // The models-config validator and loader live in model-registry, which is
 // deliberately kept out of the eager `gjc setup <component>` module graph
 // (#5949). Setup pays for it only when it validates or re-reads a provider
 // config.
-let modelRegistryModule: Promise<ModelRegistryModule> | undefined;
-function loadModelRegistryModule(): Promise<ModelRegistryModule> {
-	if (!modelRegistryModule) {
-		const loading = import("../config/model-registry");
-		modelRegistryModule = loading;
-		// A rejected import must not memoize: a wizard retry after the environment
-		// is fixed has to be able to load the module again.
-		loading.catch(() => {
-			if (modelRegistryModule === loading) modelRegistryModule = undefined;
-		});
-	}
-	return modelRegistryModule;
-}
+const loadModelRegistryModule = createRetryingModuleLoader(
+	() => import("../config/model-registry") as Promise<ModelRegistryModule>,
+);
 
 // Stored credential values may be `!<command>` or env-name references. The
 // runtime resolves them with this module's resolver, and setup must resolve
 // them the same way before any value can reach a discovery request. Kept
 // dynamic for the same eager-graph reason as the models registry.
-let configValueResolverModule: Promise<ConfigValueResolverModule> | undefined;
-function loadConfigValueResolverModule(): Promise<ConfigValueResolverModule> {
-	if (!configValueResolverModule) {
-		const loading = import("../config/resolve-config-value");
-		configValueResolverModule = loading;
-		loading.catch(() => {
-			if (configValueResolverModule === loading) configValueResolverModule = undefined;
-		});
-	}
-	return configValueResolverModule;
-}
+const loadConfigValueResolverModule = createRetryingModuleLoader(
+	() => import("../config/resolve-config-value") as Promise<ConfigValueResolverModule>,
+);
 
 function assertModelsConfigPath(modelsPath: string): void {
 	if (MODELS_CONFIG_PATH_EXTENSIONS.some(extension => modelsPath.endsWith(extension))) return;

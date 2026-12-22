@@ -9,6 +9,7 @@ import {
 	injectMuseSparkModels,
 	restoreSeedLimits,
 } from "../scripts/generate-models";
+import { applyGeneratedModelPolicies, Effort } from "../src/model-thinking";
 import modelsJson from "../src/models.json" with { type: "json" };
 import { UNK_CONTEXT_WINDOW, UNK_MAX_TOKENS } from "../src/provider-models/openai-compat";
 import type { Model } from "../src/types";
@@ -685,5 +686,40 @@ describe("injectGemini4CarbonModels", () => {
 		expect(googleCarbon?.cost.output).toBe(20);
 		expect(googleCarbon?.cost.cacheRead).toBe(0.2);
 		expect(models.length).toBe(2); // No duplicates
+	});
+});
+
+describe("generated persistent reasoning catalog rows", () => {
+	const sourceModel = (provider: "openai" | "openai-codex", baseUrl: string): Model =>
+		({
+			id: "gpt-6.3-astra",
+			name: "GPT-6.3 Astra",
+			api: provider === "openai" ? "openai-responses" : "openai-codex-responses",
+			provider,
+			baseUrl,
+			reasoning: true,
+			input: ["text", "image"],
+			cost: { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10 },
+			contextWindow: 1_050_000,
+			maxTokens: 128_000,
+		}) as Model;
+
+	it("derives the bundled persistent levels from the generator policy source", () => {
+		const generated = [sourceModel("openai", ""), sourceModel("openai-codex", "https://chatgpt.com/backend-api")];
+		applyGeneratedModelPolicies(generated);
+
+		const expectedLevels = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max, Effort.Persistent];
+		for (const model of generated) {
+			expect(model.thinking?.levels).toEqual(expectedLevels);
+			const bundled = (modelsJson as Record<string, Record<string, Model>>)[model.provider]?.[model.id];
+			expect(bundled?.thinking).toEqual(model.thinking);
+		}
+	});
+
+	it("does not grant persistent on a custom endpoint without explicit opt-in", () => {
+		const [custom] = [sourceModel("openai", "https://example.com/v1")];
+		applyGeneratedModelPolicies([custom]);
+
+		expect(custom.thinking?.levels ?? []).not.toContain(Effort.Persistent);
 	});
 });

@@ -217,6 +217,16 @@ describe("resolveOpenAISdkRequestTimeoutMs(provider, override)", () => {
 		expect(resolveOpenAISdkRequestTimeoutMs("alibaba-token-plan", 0)).toBeUndefined();
 	});
 
+	it("preserves an explicit first-event override in persistent reasoning mode", () => {
+		const persistentIdle = 24 * 60 * 60 * 1000;
+		expect(resolveOpenAISdkRequestTimeoutMs("openai", 5_000, "gpt-6.3-astra", undefined, persistentIdle, true)).toBe(
+			5_000,
+		);
+		expect(resolveOpenAISdkRequestTimeoutMs("openai", 5_000, "gpt-6.3-astra", persistentIdle, undefined, true)).toBe(
+			5_000,
+		);
+	});
+
 	it("lets PI_STREAM_FIRST_EVENT_TIMEOUT_MS pin Azure setup bounds", () => {
 		Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS = "5000";
 		expect(resolveOpenAISdkRequestTimeoutMs("azure")).toBe(5_000);
