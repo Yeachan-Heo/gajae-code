@@ -2167,9 +2167,14 @@ describe("model selector profiles", () => {
 
 	test("rolesFirst wide All models keeps the selected model when availability reorders models", async () => {
 		setThemeInstance(testTheme);
+		let generationChanged: (() => void) | undefined;
 		const normalModel = model("provider-normal", "normal-model");
 		const failedModel = model("provider-fail", "failed-model");
 		const authStorage = {
+			onGenerationChanged(listener: () => void) {
+				generationChanged = listener;
+				return () => {};
+			},
 			getGeneration: () => 1,
 			hasAuth: (provider: string) => provider === "provider-normal" || provider === "provider-fail",
 		} as unknown as Parameters<typeof recordProviderAuthHealth>[0];
@@ -2237,7 +2242,7 @@ describe("model selector profiles", () => {
 		await Bun.sleep(10);
 		expect(selector.__testViewMode()).toBe("presets");
 		recordProviderAuthHealth(authStorage, "provider-fail", "valid");
-		catalogChanged?.();
+		generationChanged?.();
 		await Bun.sleep(10);
 		const rail = selector.render(110).map(line => Bun.stripANSI(line).split("│")[0].trim());
 		expect(rail.indexOf("PROVIDER FAIL")).toBeGreaterThanOrEqual(0);

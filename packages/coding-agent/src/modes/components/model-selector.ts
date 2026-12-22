@@ -866,7 +866,6 @@ export class ModelSelectorComponent extends Container {
 				if (this.#disposed) return;
 				if (this.#viewMode === "presets") {
 					if (this.#presetCatalogRefreshPending) return;
-					if (this.#rolesFirst && this.#catalogLoaded) this.#refreshCatalogView();
 					this.#rebuildRoleModels();
 					this.#clampPresetCursor();
 					void this.#refreshProviderAuth();
@@ -2886,6 +2885,8 @@ export class ModelSelectorComponent extends Container {
 
 	async #refreshProviderAuth(): Promise<void> {
 		const refreshGeneration = ++this.#providerAuthRefreshGeneration;
+		// Credential and provider policy changes need not emit a catalog event.
+		if (this.#rolesFirst && this.#catalogLoaded && this.#viewMode === "presets") this.#refreshCatalogView();
 		const previousSelection = this.#rolesFirst ? this.#capturePresetSelectionIdentity() : undefined;
 		this.#providerAuthById = new Map();
 		this.#credentiallessProviders = new Set();
@@ -3132,7 +3133,6 @@ export class ModelSelectorComponent extends Container {
 			void this.#initializeCatalogView();
 			return;
 		}
-		if (this.#rolesFirst && this.#catalogLoaded) this.#refreshCatalogView();
 		this.#rebuildRoleModels();
 		this.#clampPresetCursor();
 		if (this.#openSmartRoutingAfterPresetRefresh) {
