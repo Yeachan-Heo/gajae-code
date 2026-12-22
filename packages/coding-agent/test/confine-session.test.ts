@@ -177,6 +177,79 @@ describe("--confine CLI launch", () => {
 		30_000,
 	);
 
+	it.skipIf(process.platform === "win32")(
+		"does not execute a root bunfig preload when a shipped source entrypoint refuses --confine",
+		async () => {
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "confine-source-preload-"));
+			const cwd = path.join(root, "workspace");
+			const home = path.join(root, "home");
+			const agentDir = path.join(root, "agent");
+			const binDir = path.join(root, "bin");
+			const marker = path.join(root, "preload-ran");
+			try {
+				await fs.mkdir(cwd);
+				await fs.mkdir(home);
+				await fs.mkdir(agentDir);
+				await fs.mkdir(binDir);
+				await fs.symlink(process.execPath, path.join(binDir, "bun"));
+				await fs.writeFile(
+					path.join(cwd, "preload.ts"),
+					`import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "ran");\n`,
+				);
+				await fs.writeFile(path.join(cwd, "bunfig.toml"), 'preload = ["./preload.ts"]\n');
+				const env = {
+					...process.env,
+					PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+					HOME: home,
+					USERPROFILE: home,
+					XDG_CONFIG_HOME: path.join(root, "xdg"),
+					XDG_DATA_HOME: path.join(root, "xdg"),
+					PI_CODING_AGENT_DIR: agentDir,
+					PI_NO_TITLE: "1",
+					NO_COLOR: "1",
+				};
+				// Control: plain Bun in this root does run the preload.
+				const control = Bun.spawn([path.join(binDir, "bun"), "-e", "0"], {
+					cwd,
+					stdout: "pipe",
+					stderr: "pipe",
+					env,
+				});
+				expect(await control.exited).toBe(0);
+				expect(await fs.readFile(marker, "utf8")).toBe("ran");
+				await fs.rm(marker);
+
+				const entries = [
+					path.resolve(import.meta.dir, "../bin/gjc.js"),
+					path.resolve(import.meta.dir, "../bin/gajaessi.js"),
+					path.resolve(import.meta.dir, "../src/cli.ts"),
+					path.resolve(import.meta.dir, "../../gajae-code/bin/gjc.js"),
+					path.resolve(import.meta.dir, "../../gajae-code/bin/gajaessi.js"),
+				];
+				for (const entry of entries) {
+					const proc = Bun.spawn([entry, "--confine", "-p", "hello"], {
+						cwd,
+						stdin: "ignore",
+						stdout: "pipe",
+						stderr: "pipe",
+						env,
+					});
+					const [stdout, stderr, exitCode] = await Promise.all([
+						new Response(proc.stdout).text(),
+						new Response(proc.stderr).text(),
+						proc.exited,
+					]);
+					expect(exitCode, `${entry}\n${stdout}\n${stderr}`).toBe(1);
+					expect(stderr).not.toBe("");
+					await expect(fs.stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
+				}
+			} finally {
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		},
+		60_000,
+	);
+
 	it.skipIf(!confineLaunchAvailable)(
 		"refuses a session directory inside the root before the model runs",
 		async () => {

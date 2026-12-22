@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env -S bun --config=/dev/null
 
 /**
  * CLI entry point — registers all commands explicitly and delegates to the
