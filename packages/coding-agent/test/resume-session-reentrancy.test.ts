@@ -55,6 +55,7 @@ function createContext(session: { switchSession: (path: string, options?: unknow
 		sessionManager: {
 			getSessionId: () => "before",
 			isManagedDestination: () => false,
+			isFilesystemConfined: () => false,
 			switchTargetAdmission: () => undefined,
 			getSessionName: () => undefined,
 			getCwd: () => "/tmp",
@@ -115,6 +116,33 @@ describe("resume of a session another process holds (design §1 row 3)", () => {
 			expect(context.showStatus).toHaveBeenLastCalledWith(
 				"Forked into a new session. The original stays with another terminal (pid 4242).",
 			);
+		} finally {
+			forkFrom.mockRestore();
+			ui.stop();
+		}
+	});
+
+	it("makes a confined session's Fork copy confined to its root", async () => {
+		const error = new SessionHeldError("01a21a7f-82ff-7332-bee3-31b605a15de0", { surface: "terminal", pid: 4242 });
+		const { context, ui } = createContext({ switchSession: vi.fn(async () => true) });
+		const forkFrom = vi.spyOn(SessionManager, "forkFrom").mockResolvedValue({
+			getSessionFile: () => "/tmp/fork.jsonl",
+			close: vi.fn(async () => undefined),
+		} as unknown as SessionManager);
+		Object.assign(context.sessionManager, {
+			isFilesystemConfined: () => true,
+			switchTargetAdmission: (file: string) =>
+				file === "/tmp/held.jsonl" ? Promise.reject(error) : Promise.resolve({ release: vi.fn() }),
+			getDestinationForFork: () => ({ kind: "explicit", directory: "/tmp" }),
+			getSessionFile: () => "/tmp/fork.jsonl",
+			dropSession: vi.fn(async () => undefined),
+		});
+		const { options } = heldSessionWarningDialog(error);
+		Object.assign(context, { showHookSelector: vi.fn(async () => options[0]) });
+		try {
+			await new SelectorController(context).handleResumeSession("/tmp/held.jsonl");
+			expect(forkFrom).toHaveBeenCalledTimes(1);
+			expect(forkFrom.mock.calls[0]?.[7]).toEqual({ writeBreadcrumb: false, confined: true });
 		} finally {
 			forkFrom.mockRestore();
 			ui.stop();

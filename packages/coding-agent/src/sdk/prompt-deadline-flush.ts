@@ -223,8 +223,14 @@ export function deadlineFlushSuppressed(settings: DeadlineFlushSettings | undefi
 export async function autosaveWorktreeOnPromptDeadline(
 	cwd: string,
 	settings: DeadlineFlushSettings | undefined,
-	options?: { readonly isCurrent?: () => boolean; readonly signal?: AbortSignal },
+	options?: {
+		readonly isCurrent?: () => boolean;
+		readonly signal?: AbortSignal;
+		/** The session is filesystem-confined: its root controls git config (filters, hooks), so no host git runs. */
+		readonly confined?: boolean;
+	},
 ): Promise<PromptDeadlineFlushResult | undefined> {
+	if (options?.confined === true) return undefined;
 	if (deadlineFlushSuppressed(settings)) return undefined;
 	return flushWorktreeOnPromptDeadline(cwd, {
 		agentDir: settings?.getAgentDir?.(),
