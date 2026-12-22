@@ -122,4 +122,21 @@ describe("resolveResumableSession exact id", () => {
 			{ seed: PROPERTY_SEED, numRuns: 64 },
 		);
 	});
+
+	it("matches a confined prefix only among the launch root's sessions, and an equal id in any root", async () => {
+		const { pickResumableSession } = await import("../src/session/session-manager");
+		const confinedInfo = (id: string, cwd: string): SessionInfo => ({
+			...info(id, id),
+			cwd,
+			filesystemScope: "cwd",
+		});
+		// Listed newest first: another root's session shares the prefix with an older one of this root.
+		const otherRoot = confinedInfo("abc-newer", "/other");
+		const ownRoot = confinedInfo("abc-older", "/work");
+		const sessions = [otherRoot, ownRoot];
+		expect(pickResumableSession(sessions, "abc", true, "/work")).toBe(ownRoot);
+		expect(pickResumableSession(sessions, "abc-newer", true, "/work")).toBe(otherRoot);
+		expect(pickResumableSession([otherRoot], "abc", true, "/work")).toBeUndefined();
+		expect(pickResumableSession(sessions, "abc", true)).toBe(otherRoot);
+	});
 });
