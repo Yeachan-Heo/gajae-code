@@ -7,6 +7,7 @@ import {
 	enrichModelThinking,
 	getAnthropicModelFamily,
 	getSupportedEfforts,
+	isAnthropicThinkingAlwaysOn,
 	linkOpenAIPromotionTargets,
 	mapEffortToAnthropicAdaptiveEffort,
 	mapEffortToGoogleThinkingLevel,
@@ -65,6 +66,28 @@ describe("thinking control modes", () => {
 });
 
 describe("model thinking metadata", () => {
+	it("infers Claude Opus 5.6 and Sonnet 5.6 as always-on adaptive with medium default effort", () => {
+		for (const id of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
+			const direct = createModel({ id, api: "anthropic-messages", provider: "anthropic" });
+			expect(direct.thinking).toMatchObject({
+				mode: "anthropic-adaptive",
+				defaultLevel: Effort.Medium,
+			});
+			expect(isAnthropicThinkingAlwaysOn(id)).toBe(true);
+
+			const bedrock = createModel({
+				id: `global.anthropic.${id}`,
+				api: "bedrock-converse-stream",
+				provider: "amazon-bedrock",
+			});
+			expect(bedrock.thinking).toMatchObject({
+				mode: "anthropic-adaptive",
+				defaultLevel: Effort.Medium,
+			});
+		}
+		expect(isAnthropicThinkingAlwaysOn("claude-sonnet-5-5")).toBe(false);
+	});
+
 	it("fails closed when a reasoning model lacks thinking metadata", () => {
 		const model = createModel({
 			id: "claude-sonnet-4-5",
