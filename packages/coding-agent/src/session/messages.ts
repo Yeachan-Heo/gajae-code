@@ -19,6 +19,7 @@ import type {
 	TextContent,
 	ToolResultMessage,
 } from "@gajae-code/ai/core";
+import { SILENT_ABORT_MARKER } from "@gajae-code/ai/providers/transform-messages";
 
 export {
 	type BranchSummaryMessage,
@@ -148,19 +149,7 @@ export function consumeExplicitSkillAppend(details: unknown): boolean {
 	return typeof details === "object" && details !== null && explicitSkillAppends.delete(details);
 }
 
-/** Sentinel value for `AssistantMessage.errorMessage` indicating that the abort
- *  was an *expected internal transition* (plan-mode → execution compaction)
- *  and must NOT surface as a red "Operation aborted" line. Distinct from
- *  `undefined` (default) so user-cancel aborts with no errorMessage still
- *  render normally. Persists through SessionManager so history replay
- *  branches identically.
- *
- *  Consumers: `AgentSession.#handleAgentEvent` (stamper) writes this value;
- *  `EventController.#handleMessageEnd`, `AssistantMessageComponent`,
- *  `ui-helpers.addMessageToChat` (renderers), `SessionObserverOverlay
- *  #buildTranscriptLines`, `runPrintMode`, and `AcpAgent#replayAssistantMessage`
- *  (fallback error emission) read it via `isSilentAbort`. */
-export const SILENT_ABORT_MARKER = "__gjc.silent_abort__";
+export { SILENT_ABORT_MARKER };
 
 /** Type-guard for `SILENT_ABORT_MARKER`. Renderers MUST branch on this rather
  *  than string-comparing inline so refactors to the marker constant (e.g.,

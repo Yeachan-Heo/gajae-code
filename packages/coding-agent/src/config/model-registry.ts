@@ -397,9 +397,10 @@ export function getKnownRoleIds(settings: Settings): string[] {
 		roles.push(role);
 	};
 
-	for (const role of settings.get("cycleOrder")) addRole(role);
-	for (const role of Object.keys(settings.getModelRoles())) addRole(role);
-	for (const role of Object.keys(settings.get("modelTags"))) addRole(role);
+	// Settings implementations and legacy configs may omit these collections entirely.
+	for (const role of settings.get("cycleOrder") ?? []) addRole(role);
+	for (const role of Object.keys(settings.get("modelRoles") ?? {})) addRole(role);
+	for (const role of Object.keys(settings.get("modelTags") ?? {})) addRole(role);
 
 	return roles;
 }
@@ -410,7 +411,7 @@ export function getKnownRoleIds(settings: Settings): string[] {
  */
 export function getRoleInfo(role: string, settings: Settings): RoleInfo {
 	const builtIn = role in MODEL_ROLES ? MODEL_ROLES[role as ModelRole] : undefined;
-	const configured = settings.get("modelTags")[role];
+	const configured = settings.get("modelTags")?.[role];
 
 	if (configured) {
 		return {

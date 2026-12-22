@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -107,6 +107,10 @@ function createStreamForDiff(filePath: string, diff: string): Agent["streamFn"] 
 }
 
 describe("StreamingEditFileCache", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
 	it("enforces the 16 entry cap with LRU eviction", () => {
 		const cache = new StreamingEditFileCache();
 		for (let i = 0; i < 16; i++) cache.set(`file-${i}`, `content-${i}`);
@@ -145,6 +149,36 @@ describe("StreamingEditFileCache", () => {
 				authStorage.close();
 				fs.rmSync(tempDir, { recursive: true, force: true });
 			}
+		}
+	});
+
+	it("runs no host pre-check of a streaming edit in a confined session", async () => {
+		const tempDir = path.join(os.tmpdir(), `streaming-edit-cache-${Snowflake.next()}`);
+		fs.mkdirSync(tempDir, { recursive: true });
+		await Bun.write(path.join(tempDir, "note.txt"), "keep\n");
+		const run = async (confined: boolean): Promise<number> => {
+			const executed = { count: 0 };
+			// The diff removes a line the file lacks, so the host pre-check aborts the stream.
+			const streamFn = createStreamForDiff("note.txt", "@@\n-missing\n+added\n");
+			const { session, authStorage } = await createSession(tempDir, streamFn, buildEditTool(executed));
+			if (confined) vi.spyOn(session.sessionManager, "isFilesystemConfined").mockReturnValue(true);
+			try {
+				await session.prompt("edit the file");
+				return executed.count;
+			} finally {
+				try {
+					await session.dispose();
+				} finally {
+					authStorage.close();
+				}
+			}
+		};
+		try {
+			expect(await run(false)).toBe(0);
+			// Confined, the host opens no model-named path; the tool itself rejects the edit.
+			expect(await run(true)).toBe(1);
+		} finally {
+			fs.rmSync(tempDir, { recursive: true, force: true });
 		}
 	});
 });
