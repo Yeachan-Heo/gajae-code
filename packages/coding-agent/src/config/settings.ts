@@ -308,6 +308,13 @@ export interface SettingsOptions {
 	 * doctor`). When true, inMemory must be false so config.yml is still read.
 	 */
 	readonly?: boolean;
+	/**
+	 * Load the project layer (every settings provider at level `project`) and run the
+	 * project workflow migration. `false` keeps the instance and every clone or
+	 * snapshot of it on global settings only: a confined root is model-writable, so
+	 * its files must not configure the unsandboxed host. Default: true.
+	 */
+	projectSettings?: boolean;
 }
 
 function summarizeSettingsOptions(options: SettingsOptions | null): {
@@ -896,6 +903,8 @@ export class Settings implements NotificationSettingsReader {
 	#persist: boolean;
 	/** Read-only inspection mode: config.yml is read but never written/migrated. */
 	#readonly: boolean;
+	/** Whether the project layer is ever read; see {@link SettingsOptions.projectSettings}. */
+	#projectSettings: boolean;
 
 	private constructor(options: SettingsOptions = {}, isolatedStorage = false) {
 		this.#cwd = path.normalize(options.cwd ?? getProjectDir());
@@ -903,6 +912,7 @@ export class Settings implements NotificationSettingsReader {
 		this.#configPath = options.inMemory ? null : path.resolve(this.#agentDir, "config.yml");
 		this.#persist = !options.inMemory && !options.readonly;
 		this.#readonly = options.readonly === true;
+		this.#projectSettings = options.projectSettings !== false;
 		this.#isolatedStorage = isolatedStorage;
 
 		if (options.overrides) {
@@ -924,6 +934,12 @@ export class Settings implements NotificationSettingsReader {
 	 */
 	static init(options: SettingsOptions = {}): Promise<Settings> {
 		if (globalInstancePromise) {
+			// Reusing a singleton that already read the project layer would silently undo the request.
+			if (options.projectSettings === false && globalInitOptions?.projectSettings !== false) {
+				return Promise.reject(
+					new Error("Settings were already initialized with project settings; cannot drop the project layer."),
+				);
+			}
 			if (JSON.stringify(options) !== JSON.stringify(globalInitOptions)) {
 				logger.warn("Settings.init called again with different options; reusing existing settings instance", {
 					initialOptions: summarizeSettingsOptions(globalInitOptions),
@@ -956,7 +972,7 @@ export class Settings implements NotificationSettingsReader {
 	 * Load settings for an explicit workspace without changing the global singleton.
 	 * Managed-session policy resolution must be bound to the workspace being opened.
 	 */
-	static loadForScope(options: { cwd: string; agentDir?: string }): Promise<Settings> {
+	static loadForScope(options: { cwd: string; agentDir?: string; projectSettings?: boolean }): Promise<Settings> {
 		const instance = new Settings(options, true);
 		return instance.#load();
 	}
@@ -2147,7 +2163,12 @@ export class Settings implements NotificationSettingsReader {
 
 	/** Copy execution settings without reloading, persisting, or sharing mutable layers. */
 	snapshot(): Settings {
-		const cloned = new Settings({ cwd: this.#cwd, agentDir: this.#agentDir, inMemory: true });
+		const cloned = new Settings({
+			cwd: this.#cwd,
+			agentDir: this.#agentDir,
+			inMemory: true,
+			projectSettings: this.#projectSettings,
+		});
 		cloned.#global = structuredClone(this.#global);
 		cloned.#project = structuredClone(this.#project);
 		cloned.#overrides = structuredClone(this.#overrides);
@@ -2189,6 +2210,7 @@ export class Settings implements NotificationSettingsReader {
 			cwd,
 			agentDir: this.#agentDir,
 			inMemory: !this.#persist,
+			projectSettings: this.#projectSettings,
 		});
 		cloned.#storage = this.#storage;
 		cloned.#schemaReport = structuredClone(this.#schemaReport);
@@ -2526,7 +2548,7 @@ export class Settings implements NotificationSettingsReader {
 				// project layer is scanned - otherwise settings.get()/gjc config
 				// get/list return the schema default for one cycle.
 				await this.#migrateConfigRootWorkflowSettings();
-				await this.#migrateProjectWorkflowSettings();
+				if (this.#projectSettings) await this.#migrateProjectWorkflowSettings();
 				if (!this.#storage) {
 					// The database was unavailable during the merge: re-open it now
 					// (an unavailable/corrupt database still fails the full load, as
@@ -2693,6 +2715,7 @@ export class Settings implements NotificationSettingsReader {
 	}
 
 	async #loadProjectSettings(bypassCache = false): Promise<RawSettings> {
+		if (!this.#projectSettings) return {};
 		try {
 			const result = await loadCapability(settingsCapability.id, {
 				cwd: this.#cwd,

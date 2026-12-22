@@ -13,6 +13,8 @@ import {
 	getWorkflowMutationDecision,
 	readWorkflowGuardContext,
 } from "@gajae-code/coding-agent/skill-state/workflow-mutation-guard";
+import { runWithWorkspaceConfine } from "@gajae-code/coding-agent/tools/path-utils";
+import { WorkspaceConfinement } from "@gajae-code/coding-agent/tools/workspace-confine";
 import fc from "fast-check";
 
 const roots: string[] = [];
@@ -286,5 +288,40 @@ describe("hardlink guard entry points", () => {
 		expect((await decision(cwd, command, true)).blocked).toBe(false);
 		await fs.rm(modeStatePath(cwd, sessionId, "deep-interview"));
 		expect((await decision(cwd, command)).blocked).toBe(false);
+	});
+});
+
+describe("confined planning guard", () => {
+	it("blocks outside targets without looking at them, whatever they are", async () => {
+		const { cwd, scratch, product } = await fixture();
+		const single = path.join(scratch, "single.md");
+		const alias = path.join(scratch, "alias.ts");
+		await Bun.write(single, "x");
+		await fs.link(product, alias);
+		await fs.symlink(scratch, path.join(cwd, "link"));
+		const write = (target: string) =>
+			getWorkflowMutationDecision({ cwd, sessionId, tool: tool("write"), args: { path: target, content: "x" } });
+		// Unconfined, the link count of neutral scratch decides the outcome.
+		expect((await write(single)).blocked).toBe(false);
+		expect((await write(alias)).blocked).toBe(true);
+
+		const confinement = WorkspaceConfinement.forRoot(cwd);
+		await confinement.realpathEscapes(cwd);
+		const stat = vi.spyOn(fs, "stat");
+		const outcomes = await runWithWorkspaceConfine(confinement, () =>
+			Promise.all(
+				[
+					single,
+					alias,
+					path.join(scratch, "missing.md"),
+					path.join(cwd, "link", "single.md"),
+					path.join(cwd, "link", "alias.ts"),
+					path.join(cwd, "link", "missing.md"),
+				].map(async target => (await write(target)).blocked),
+			),
+		);
+		expect(outcomes).toEqual([true, true, true, true, true, true]);
+		const statted = stat.mock.calls.map(([target]) => String(target));
+		expect(statted.filter(target => target.startsWith(scratch) || target.includes(`${path.sep}link`))).toEqual([]);
 	});
 });
