@@ -34425,30 +34425,42 @@ export class AgentSession {
 			configuredChain?.origin === "legacy_session" &&
 			configuredChain.entries.length === 1 &&
 			settingsEntries.length > 1;
-		const materializationReceiptDigest =
-			materializeSettingsChain && materializeLegacyChain
-				? readDurableModelProfileMaterializationReceipt(this.settings.getGlobal("modelProfile.roleWrites"))
-				: undefined;
-		const interruptedLegacyMaterialization =
-			materializationReceiptDigest !== undefined &&
-			configuredChain !== undefined &&
-			isInterruptedModelProfileMaterialization({
+		const materializationReceiptDigest = materializeSettingsChain
+			? readDurableModelProfileMaterializationReceipt(this.settings.getGlobal("modelProfile.roleWrites"))
+			: undefined;
+		let interruptedLegacyMaterialization = false;
+		let completedOnAnotherBranch = false;
+		if (materializationReceiptDigest && configuredChain) {
+			const evidence = {
 				sessionId: this.sessionManager.getSessionId(),
 				persistedChain: configuredChain,
-				persistedChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
 				ownership: readDurableModelProfileOwnership(this.settings),
 				receiptDigest: materializationReceiptDigest,
 				currentDefaultEntries: settingsEntries,
+			};
+			const persistedChainEntryId = this.sessionManager.getModelProfileMaterializationKey();
+			interruptedLegacyMaterialization = isInterruptedModelProfileMaterialization({
+				...evidence,
+				persistedChainEntryId,
 			});
+			// A scalar-only predecessor had no configured-chain id. If only that original
+			// evidence matches, a sibling has already published the chain; honor the rewind.
+			completedOnAnotherBranch =
+				!interruptedLegacyMaterialization &&
+				persistedChainEntryId !== undefined &&
+				this.settings.get("session.resumeModelBehavior") !== "useCurrentDefault" &&
+				isInterruptedModelProfileMaterialization(evidence);
+		}
+		const useSettingsChain = materializeSettingsChain && !completedOnAnotherBranch;
 		if (
-			materializeSettingsChain &&
+			useSettingsChain &&
 			materializeLegacyChain &&
 			!this.#recoveryPublicationBlocked() &&
 			!interruptedLegacyMaterialization
 		) {
 			this.setConfiguredModelChain("default", settingsEntries, "modelRoles");
 		}
-		const chain: ConfiguredFallbackChain = materializeSettingsChain
+		const chain: ConfiguredFallbackChain = useSettingsChain
 			? { role: "default", entries: settingsEntries, origin: "modelRoles", explicitHead: true }
 			: configuredChain
 				? { ...configuredChain, entries: [...configuredChain.entries] }
@@ -38591,6 +38603,7 @@ export class AgentSession {
 					if (!resolvedModel) {
 						if (resumeModelBehavior === "keepSessionModel") {
 							try {
+								const usageOrder = this.settings.getStorage()?.getModelUsageOrder();
 								const recovery = await resolveMissingSessionModelRecovery({
 									modelRegistry: this.#modelRegistry,
 									settings: this.settings,
@@ -38599,6 +38612,7 @@ export class AgentSession {
 									savedDefault: sessionContext.models.default,
 									credentialSessionId: this.credentialSessionId,
 									...(this.#persistedModelProfileAliasIntent("default") ?? {}),
+									...(usageOrder ? { usageOrder } : {}),
 								});
 								assertStagedAuditSource();
 								if (recovery?.model) {

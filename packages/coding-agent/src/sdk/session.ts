@@ -2933,6 +2933,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							savedDefault: existingSession.models.default,
 							credentialSessionId,
 							...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
+							...(modelMatchPreferences.usageOrder ? { usageOrder: modelMatchPreferences.usageOrder } : {}),
 						});
 						deferredMissingSessionRecovery = true;
 						if (
@@ -5299,6 +5300,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						savedDefault: existingSession.models.default,
 						credentialSessionId,
 						...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
+						...(modelMatchPreferences.usageOrder ? { usageOrder: modelMatchPreferences.usageOrder } : {}),
 					});
 					if (
 						recovery?.model &&

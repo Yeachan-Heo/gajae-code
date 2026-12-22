@@ -1607,6 +1607,7 @@ export async function resolveMissingSessionModelRecovery(options: {
 	savedDefault: string | undefined;
 	credentialSessionId: string;
 	aliasIntent?: "preset-equivalent";
+	usageOrder?: string[];
 }): Promise<
 	| {
 			profileName: string;
@@ -1656,6 +1657,7 @@ export async function resolveMissingSessionModelRecovery(options: {
 		settings: options.settings,
 		profileName: durableProfile,
 		credentialSessionId: options.credentialSessionId,
+		...(options.usageOrder ? { usageOrder: options.usageOrder } : {}),
 	});
 }
 
@@ -1665,6 +1667,7 @@ export async function resolveModelProfileDefaultChain(options: {
 	settings: Pick<Settings, "get">;
 	profileName: string;
 	credentialSessionId: string;
+	usageOrder?: string[];
 }): Promise<{
 	profileName: string;
 	entries: string[];
@@ -1780,7 +1783,7 @@ export async function resolveModelProfileDefaultChain(options: {
 			getCanonicalVariants: options.modelRegistry.getCanonicalVariants.bind(options.modelRegistry),
 		},
 		options.settings as Settings,
-		undefined,
+		options.usageOrder ? { usageOrder: options.usageOrder } : undefined,
 		options.credentialSessionId,
 	);
 	let bindings = resolveProfileBindings(profile);

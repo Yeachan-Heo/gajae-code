@@ -299,6 +299,38 @@ describe("SDK model-profile materialization recovery", () => {
 		expect(reopened.model?.id).toBe(oldHead.id);
 	});
 
+	it("keeps the legacy scalar on the first request after rewinding a completed multi-chain recovery", async () => {
+		const oldHead = model("old-head");
+		const oldChain = [selector(oldHead)];
+		const newChain = [selector(model("new-head")), selector(model("new-fallback"))];
+		const settings = recoverySettings();
+		const target = await createInterruptedTarget({
+			settings,
+			oldModel: oldHead,
+			oldChain,
+			newChain,
+			legacyScalarTranscript: true,
+		});
+		const predecessor = target.target.sessionManager.getLeafId();
+		if (!predecessor) throw new Error("Missing legacy predecessor");
+		const recovered = await createSdkColdSession(target.file, settings);
+		sessions.push(recovered);
+		expect(recovered.getConfiguredModelChain("default")).toEqual(newChain);
+		const manager = recovered.sessionManager;
+		manager.branch(predecessor);
+		manager.appendMessage({ role: "user", content: "rewind legacy", timestamp: Date.now() });
+		await manager.flush();
+		await recovered.dispose();
+		sessions.pop();
+		const reopened = await createSdkColdSession(target.file, settings);
+		sessions.push(reopened);
+		requestedModels = [];
+		await reopened.prompt("continue legacy");
+		await reopened.waitForIdle();
+		expect(requestedModels).toEqual(oldChain);
+		expect(reopened.sessionManager.getBranch().filter(entry => entry.type === "configured_model_chain")).toEqual([]);
+	});
+
 	it("runs the recovered multi-chain on the first request for SDK cold open and switch", async () => {
 		const oldHead = model("old-head");
 		const oldFallback = model("old-fallback");
@@ -1197,6 +1229,96 @@ describe("SDK model-profile materialization recovery", () => {
 		expect(runtimeState.chain.entries).toEqual([disallowedHeadSelector, allowedHeadSelector]);
 		expect(runtimeState.controller.activeIndex).toBe(1);
 		expect(runtimeState.controller.skips).toEqual([{ selector: disallowedHeadSelector, reason: "unknown_model" }]);
+	});
+
+	it("blocks ambiguous enabledModels profile recovery outside the usage-ordered allow-list during startup and session switch", async () => {
+		const oldHead = model("old-head");
+		const excludedHead = registeredModel("openai", "gpt-6-sol");
+		const preferredModel = registeredModel("openai", "gpt-6.1-sol");
+		const retired = retiredModel();
+		const oldChain = [selector(retired)];
+		const newChain = ["missing-provider/missing-head"];
+		const profileName = "policy-ambiguous-profile";
+		const preferredSelector = selector(preferredModel);
+		authStorage.setRuntimeApiKey("openai", "test-key");
+		installRecoveryProfile(profileName, selector(excludedHead), ["openai"]);
+
+		const coldSettings = recoverySettings({ enabledModels: ["sol"] });
+		const coldTarget = await createInterruptedTarget({
+			settings: coldSettings,
+			oldModel: retired,
+			oldChain,
+			newChain,
+			profileName,
+		});
+		coldSettings.override("modelProfile.default", profileName);
+		vi.spyOn(coldSettings, "getStorage").mockReturnValue({
+			getModelUsageOrder: () => [preferredSelector],
+			recordModelUsage: () => {},
+		} as unknown as NonNullable<ReturnType<Settings["getStorage"]>>);
+		const coldBefore = await Bun.file(coldTarget.file).text();
+		const cold = await createSdkColdSession(coldTarget.file, coldSettings);
+		sessions.push(cold);
+		expect(cold.model?.id).not.toBe(excludedHead.id);
+		expect(cold.getConfiguredModelChain("default")).toEqual(oldChain);
+		expect(await Bun.file(coldTarget.file).text()).toBe(coldBefore);
+
+		const switchSettings = recoverySettings({ enabledModels: ["sol"] });
+		const switchTarget = await createInterruptedTarget({
+			settings: switchSettings,
+			oldModel: retired,
+			oldChain,
+			newChain,
+			profileName,
+		});
+		switchSettings.override("modelProfile.default", profileName);
+		vi.spyOn(switchSettings, "getStorage").mockReturnValue({
+			getModelUsageOrder: () => [preferredSelector],
+			recordModelUsage: () => {},
+		} as unknown as NonNullable<ReturnType<Settings["getStorage"]>>);
+		const switchBefore = await Bun.file(switchTarget.file).text();
+		const switching = await openRecoverySwitchSession(switchSettings, oldHead);
+		expect(await switching.switchSession(switchTarget.file)).toBe(false);
+		expect(switching.model?.id).toBe(oldHead.id);
+		expect(await Bun.file(switchTarget.file).text()).toBe(switchBefore);
+	});
+
+	it("blocks ambiguous enabledModels late profile recovery outside the usage-ordered allow-list", async () => {
+		const excludedHead = registeredModel("openai", "gpt-6-sol");
+		const preferredModel = registeredModel("openai", "gpt-6.1-sol");
+		const retired = retiredModel();
+		const oldChain = [selector(retired)];
+		const newChain = ["missing-provider/missing-head"];
+		const profileName = "policy-ambiguous-late";
+		const preferredSelector = selector(preferredModel);
+		installRecoveryProfile(profileName, selector(excludedHead), ["openai"]);
+
+		const settings = recoverySettings({ enabledModels: ["sol"] });
+		const target = await createInterruptedTarget({
+			settings,
+			oldModel: retired,
+			oldChain,
+			newChain,
+			profileName,
+		});
+		settings.override("modelProfile.default", profileName);
+		vi.spyOn(settings, "getStorage").mockReturnValue({
+			getModelUsageOrder: () => [preferredSelector],
+			recordModelUsage: () => {},
+		} as unknown as NonNullable<ReturnType<Settings["getStorage"]>>);
+		let extensionRan = false;
+		const manager = await SessionManager.open(target.file);
+		const cold = await createSdkSessionWithManager(manager, settings, {
+			extensions: [
+				async () => {
+					extensionRan = true;
+					authStorage.setRuntimeApiKey("openai", "test-key");
+				},
+			],
+		});
+		sessions.push(cold);
+		expect(extensionRan).toBe(true);
+		expect(cold.model?.id).not.toBe(excludedHead.id);
 	});
 });
 
