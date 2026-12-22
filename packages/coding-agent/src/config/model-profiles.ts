@@ -255,15 +255,15 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfileDefinition[] = [
 		architect: "gpt-5.6-luna:xhigh",
 	}),
 	profile("claude-opus", ["anthropic"], {
-		default: ["anthropic/claude-opus-5-5:medium", "anthropic/claude-opus-4-6:xhigh"],
-		executor: "anthropic/claude-sonnet-5-5",
-		planner: ["anthropic/claude-opus-5-5:medium", "anthropic/claude-opus-4-6:low"],
-		critic: ["anthropic/claude-opus-5-5:high", "anthropic/claude-opus-4-6:high"],
-		architect: ["anthropic/claude-opus-5-5:high", "anthropic/claude-opus-4-6:xhigh"],
+		default: ["anthropic/claude-opus-5-6:medium", "anthropic/claude-opus-4-6:xhigh"],
+		executor: "anthropic/claude-sonnet-5-6",
+		planner: ["anthropic/claude-opus-5-6:medium", "anthropic/claude-opus-4-6:low"],
+		critic: ["anthropic/claude-opus-5-6:high", "anthropic/claude-opus-4-6:high"],
+		architect: ["anthropic/claude-opus-5-6:high", "anthropic/claude-opus-4-6:xhigh"],
 	}),
 	profile("claude-fable", ["anthropic"], {
 		default: "anthropic/claude-fable-5-2:xhigh",
-		executor: "anthropic/claude-sonnet-5-5",
+		executor: "anthropic/claude-sonnet-5-6",
 		planner: "anthropic/claude-fable-5-2:low",
 		critic: "anthropic/claude-fable-5-2:high",
 		architect: "anthropic/claude-fable-5-2:xhigh",
@@ -489,9 +489,9 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfileDefinition[] = [
 		critic: "alibaba-token-plan/glm-5.3:max",
 	}),
 	profile("opus-codex", ["anthropic", "openai-codex"], {
-		default: "anthropic/claude-opus-5-5:medium",
+		default: "anthropic/claude-opus-5-6:medium",
 		executor: "openai-codex/gpt-6.2-sol:low",
-		planner: "anthropic/claude-sonnet-5-5",
+		planner: "anthropic/claude-sonnet-5-6",
 		critic: "openai-codex/gpt-6.2-sol:xhigh",
 		architect: "openai-codex/gpt-6.2-sol:high",
 	}),
@@ -505,8 +505,8 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfileDefinition[] = [
 	profile("fable-opus-codex", ["anthropic", "openai-codex"], {
 		default: "anthropic/claude-fable-5-2:high",
 		executor: "openai-codex/gpt-6.2-sol:medium",
-		planner: "anthropic/claude-opus-5-5:medium",
-		critic: "anthropic/claude-opus-5-5:high",
+		planner: "anthropic/claude-opus-5-6:medium",
+		critic: "anthropic/claude-opus-5-6:high",
 		architect: "openai-codex/gpt-6.2-sol:xhigh",
 	}),
 	profile("astra-fable", ["openai-codex", "anthropic"], {
@@ -519,7 +519,7 @@ export const BUILTIN_MODEL_PROFILES: readonly ModelProfileDefinition[] = [
 	profile("astra-fable-opus", ["openai-codex", "anthropic"], {
 		default: "openai-codex/gpt-6.3-astra:medium",
 		executor: "openai-codex/gpt-6-luna:max",
-		planner: "anthropic/claude-opus-5-5:medium",
+		planner: "anthropic/claude-opus-5-6:medium",
 		critic: "anthropic/claude-fable-5-2:xhigh",
 		architect: "anthropic/claude-fable-5-2:xhigh",
 	}),

@@ -8,6 +8,7 @@
 import * as fssync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { WorkspaceConfinement } from "../tools/workspace-confine";
 import { type GitRepository, head, repo } from "../utils/git";
 
 export const REPOSITORY_BINDING_SCHEMA = "gjc.repository_binding.v1" as const;
@@ -230,6 +231,15 @@ export async function resolveTaskRepositoryBinding(
 	const sessionBinding = await captureRepositoryBinding(sessionCwd, { displayPath: sessionCwd });
 	if (declared === undefined || declared === null) {
 		return publicRepositoryBinding(sessionBinding);
+	}
+	// A confined task runs in the session root. Resolving a declared root or subdirectory
+	// would follow model-made symlinks on the host and report what lies outside the root.
+	const confinedRoot = WorkspaceConfinement.rootContaining(sessionCwd);
+	if (confinedRoot !== undefined) {
+		throw new RepositoryBindingError(
+			"invalid_binding",
+			`A confined session takes no declared repository binding; tasks run in the session root (${confinedRoot}).`,
+		);
 	}
 	const taskBinding = parseRepositoryBinding(declared);
 	await assertCwdMatchesRepositoryBinding(sessionCwd, taskBinding);

@@ -1,10 +1,12 @@
 /**
  * Shared file-read helper for edit-mode utilities.
  *
- * Reads a file via Bun and rethrows ENOENT as a user-facing "File not found"
+ * Reads a file through one descriptor and rethrows ENOENT as a user-facing "File not found"
  * error referencing the display path.
  */
+
 import { isEnoent } from "@gajae-code/utils";
+import { openFileInsideActiveWorkspace } from "../tools/path-utils";
 import { isNotebookPath, readEditableNotebookText, serializeEditedNotebookText } from "./notebook";
 
 /**
@@ -16,27 +18,33 @@ export const MAX_EDIT_FILE_BYTES = 8 * 1024 * 1024;
 
 const UTF8_BOM = [0xef, 0xbb, 0xbf] as const;
 
-async function fileHasUtf8Bom(file: Bun.BunFile): Promise<boolean> {
-	const bytes = await file.slice(0, UTF8_BOM.length).bytes();
-	return UTF8_BOM.every((byte, index) => bytes[index] === byte);
-}
-
 export async function readEditFileText(absolutePath: string, path: string): Promise<string> {
 	try {
-		const file = Bun.file(absolutePath);
-		const size = file.size; // 0 for a missing file; the read below then throws ENOENT.
-		if (size > MAX_EDIT_FILE_BYTES) {
-			throw new Error(
-				`File too large to edit safely: ${path} is ${size} bytes (limit ${MAX_EDIT_FILE_BYTES}). ` +
-					`Editing loads and diffs the whole file on the main thread; make a more targeted change, ` +
-					`split the file, or use a specialized tool.`,
-			);
+		// The size check and the bytes come from one descriptor, so a path swapped between
+		// them cannot size one file and return another; a confined session opens it through
+		// the pinned walk.
+		const handle = await openFileInsideActiveWorkspace(absolutePath);
+		let bytes: Buffer;
+		try {
+			const { size } = await handle.stat();
+			if (size > MAX_EDIT_FILE_BYTES) {
+				throw new Error(
+					`File too large to edit safely: ${path} is ${size} bytes (limit ${MAX_EDIT_FILE_BYTES}). ` +
+						`Editing loads and diffs the whole file on the main thread; make a more targeted change, ` +
+						`split the file, or use a specialized tool.`,
+				);
+			}
+			// Guard BEFORE the notebook fast-path: a >8 MiB .ipynb would otherwise load + JSON-parse
+			// + convert the whole file via readEditableNotebookText, bypassing the F19 freeze guard.
+			if (isNotebookPath(absolutePath)) return await readEditableNotebookText(absolutePath, path);
+			bytes = Buffer.from(await handle.readFile());
+		} finally {
+			await handle.close();
 		}
-		// Guard BEFORE the notebook fast-path: a >8 MiB .ipynb would otherwise load + JSON-parse
-		// + convert the whole file via readEditableNotebookText, bypassing the F19 freeze guard.
-		if (isNotebookPath(absolutePath)) return await readEditableNotebookText(absolutePath, path);
-		const text = await file.text();
-		return (await fileHasUtf8Bom(file)) && !text.startsWith("\uFEFF") ? `\uFEFF${text}` : text;
+		// Buffer decoding keeps a leading UTF-8 BOM, which the edit modes preserve on write.
+		const text = bytes.toString("utf8");
+		const hasBom = UTF8_BOM.every((byte, index) => bytes[index] === byte);
+		return hasBom && !text.startsWith("\uFEFF") ? `\uFEFF${text}` : text;
 	} catch (error) {
 		if (isEnoent(error)) {
 			throw new Error(`File not found: ${path}`);
