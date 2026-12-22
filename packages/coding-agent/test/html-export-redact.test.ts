@@ -157,6 +157,28 @@ describe("session HTML export embed", () => {
 			await fs.rm(tempDir, { recursive: true, force: true });
 		}
 	});
+	it("redacts standalone multiline quoted credentials without a colon", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-html-export-multiline-no-colon-"));
+		let session: SessionManager | undefined;
+		try {
+			session = SessionManager.create(tempDir, path.join(tempDir, "sessions"));
+			session.appendMessage({
+				role: "user",
+				content: 'password="first-secret\nsecret-continuation"',
+				timestamp: 1,
+			});
+			const outputPath = path.join(tempDir, "export.html");
+			await exportSessionToHtml(session, undefined, { outputPath });
+			const embedded = embeddedSessionText(await Bun.file(outputPath).text());
+			expect(embedded).not.toContain("first-secret");
+			expect(embedded).not.toContain("secret-continuation");
+			expect(embedded).toContain("«redacted»");
+		} finally {
+			await session?.close();
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	});
+
 	it("scrubs a labeled secret that contains a quotation mark", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-html-export-quote-"));
 		let session: SessionManager | undefined;

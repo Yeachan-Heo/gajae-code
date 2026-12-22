@@ -382,8 +382,8 @@ Built-in profiles are grouped by provider mix and tier:
 - `commandcode-goat` — Command Code GOAT preset (GLM-5.3 default, DeepSeek V4 Flash executor, Kimi K3 planner, GLM-5.3 critic, and DeepSeek V4 Pro architect)
 - Provider-agnostic open-model profiles are named by the model families they require. Single-family choices are `open-weights-{glm,deepseek,kimi,luna}`; two-family choices are `open-weights-glm-deepseek`, `open-weights-kimi-deepseek`, and `open-weights-kimi-glm`; `open-weights-kimi-glm-deepseek` uses all three open-weight families; `open-weights-all` retains GPT-5.6 Luna for provider-agnostic resolution. Choose the smallest combination covered by the models available through your configured providers. Every selector is a bare final-segment alias with `required_providers: []`, so each family may come from any authenticated bundled or custom provider under Provider Priority. GPT-5.6 Luna is proprietary despite its inclusion in this group.
 - `macos-omlx-{fast,balanced,quality}` — oMLX presets for local Apple Silicon inference, tuned by measured same-machine throughput. `fast` pins the 4-bit and `balanced` the 8-bit quant of Qwen 3.6 35B A3B; `quality` keeps the 8-bit MoE for the default, executor, planner, and architect roles and routes the critic to the official dense `Qwen3.8-27B-8bit` checkpoint; `macos-omlx-abliterated-{fast,balanced}` both pin `Qwen3.8-27B-Uncensored-MLX-4bit`, the faster of the measured uncensored quants. Every preset uses one role-effort ladder — critic and architect `high`, planner `medium`, executor and default `low` — and `fast`, `balanced`, and the abliterated presets serve a single model, so sub-agents never trigger an oMLX model unload/reload; `quality` swaps models only for the critic role. Selectors use the ids the local server returns from `/v1/models`; activate after starting oMLX on its default loopback endpoint (see [Implicit oMLX discovery](#implicit-omlx-discovery)) — the provider is keyless, so no `/login` is needed.
-- `claude-opus` — Anthropic OAuth preset that prefers `claude-opus-5-5` at medium default/planner effort and high critic/architect effort, with deterministic fallback to `claude-opus-4-6`
-- `claude-fable` — Anthropic OAuth preset on `claude-fable-5-2` (default/architect `xhigh`, critic `high`, planner `low`) with `claude-sonnet-5-5` on the executor role. Fable is served only by Anthropic's first-party API; its compatibility fingerprint is maintained by the Anthropic adapter.
+- `claude-opus` — Anthropic OAuth preset that prefers `claude-opus-5-6` at medium default/planner effort and high critic/architect effort, with deterministic fallback to `claude-opus-4-6`
+- `claude-fable` — Anthropic OAuth preset on `claude-fable-5-2` (default/architect `xhigh`, critic `high`, planner `low`) with `claude-sonnet-5-6` on the executor role. Fable is served only by Anthropic's first-party API; its compatibility fingerprint is maintained by the Anthropic adapter.
 - Single-provider tiers: `glm-{eco,medium,pro}`, `kimi-coding-plan-{eco,medium,pro}`, `mimo-{eco,medium,pro}`, `grok-{eco,medium,pro}`, `grok-45-{eco,medium,pro}`, `grok-46-{eco,medium,pro}`, `cursor-{eco,medium,pro}`, `minimax-{eco,medium,pro}`. The versioned Grok profiles use the existing xAI OAuth/subscription provider: `/login xai` authenticates both versions. Direct `/model` assignment requires an explicit effort for `xai/grok-4.5` (`low`, `medium`, or `high`) and `xai/grok-4.6` (`low`, `medium`, `high`, or `xhigh`) instead of leaving the role at `(inherit)`.
 - Alibaba Token Plan: `alibaba-token-plan-balanced` uses Qwen4 Max, DeepSeek V4 Pro, and GLM-5.3; `alibaba-token-plan-pro` raises execution and independent criticism with DeepSeek V4.1 Flash 1017 max and GLM-5.3 xhigh; `alibaba-token-plan-qwenmaxxing` stays Qwen4 Max only; `alibaba-token-plan-qwen-deepseek` keeps Qwen4 Max (`qwen4-max`) on the expensive default (high)/architect (xhigh)/critic (xhigh) roles and spends DeepSeek V4.1 Flash 1017 on the cheap planner (max) and executor (high) roles; `alibaba-token-plan-glm-deepseek` does the same with GLM-5.3 (`glm-5.3`) as the expensive model
 - Combos: `opus-codex`, `codex-opencodego`, `fable-opus-codex`, `astra-fable`, and `astra-fable-opus`
@@ -395,9 +395,9 @@ Gemini 3.7 Flash is bundled wherever Gemini 3.6 Flash already was (`google/gemin
 Gemini 4 Carbon (`gemini-4-carbon`) is bundled in the `google` and `google-vertex` providers with a 1,048,576-token context window. Maximum output is 32,768 tokens on `google`  and `google-vertex`, following models.dev. It accepts text and image input and uses `google-level` thinking with `low`, `medium`, and `high` levels. It is not bundled for Antigravity until that transport is confirmed to serve it.
 
 
-The `eco`, `medium`, and `pro` Codex profile mappings are current product judgments: Eco assigns Luna low/Luna low/Luna high/Luna xhigh/Luna high to default/executor/planner/critic/architect, which is Medium with Sol lowered to Luna at the same effort; Medium assigns Sol low/Sol low/Sol high/Sol xhigh/Sol high; Pro assigns Sol medium/Sol medium/Sol high/Sol max/Sol xhigh; Sol is `openai-codex/gpt-6.2-sol` and Luna is `openai-codex/gpt-6-luna`; and LunaMaxxing assigns Luna medium/Luna xhigh/Luna max/Luna max/Luna max. `opus-codex` retains the Medium Codex executor, critic, and architect roles but uses `anthropic/claude-sonnet-5-5` for planner; `codex-opencodego` retains the Medium Codex default and architect roles; and `fable-opus-codex` uses the Pro Codex executor and architect roles with `anthropic/claude-opus-5-5:medium` for planner.
+The `eco`, `medium`, and `pro` Codex profile mappings are current product judgments: Eco assigns Luna low/Luna low/Luna high/Luna xhigh/Luna high to default/executor/planner/critic/architect, which is Medium with Sol lowered to Luna at the same effort; Medium assigns Sol low/Sol low/Sol high/Sol xhigh/Sol high; Pro assigns Sol medium/Sol medium/Sol high/Sol max/Sol xhigh; Sol is `openai-codex/gpt-6.2-sol` and Luna is `openai-codex/gpt-6-luna`; and LunaMaxxing assigns Luna medium/Luna xhigh/Luna max/Luna max/Luna max. `opus-codex` retains the Medium Codex executor, critic, and architect roles but uses `anthropic/claude-sonnet-5-6` for planner; `codex-opencodego` retains the Medium Codex default and architect roles; and `fable-opus-codex` uses the Pro Codex executor and architect roles with `anthropic/claude-opus-5-6:medium` for planner.
 
-GPT-6.3 Astra and GPT-6.2 Sol support `low`, `medium`, `high`, `xhigh`, and `max`; the ASTRA profiles use only those catalog-backed levels, with Astra as `openai-codex/gpt-6.3-astra` and Sol as `openai-codex/gpt-6.2-sol`. In default/executor/architect/planner/critic order, `astra-lite` assigns Astra medium/Luna xhigh/Sol xhigh/Astra xhigh/Sol high; `astra-default` assigns Astra medium/Luna max/Sol xhigh/Astra xhigh/Sol xhigh; and `astra-heavy` assigns Astra medium/Sol max/Astra max/Sol max/Astra max. `astra-fable` keeps the ASTRA-Default default, executor, and planner bindings while routing architect and critic to `anthropic/claude-fable-5-2:xhigh`; `astra-fable-opus` additionally routes planner to `anthropic/claude-opus-5-5:medium`.
+GPT-6.3 Astra and GPT-6.2 Sol support `low`, `medium`, `high`, `xhigh`, and `max`; the ASTRA profiles use only those catalog-backed levels, with Astra as `openai-codex/gpt-6.3-astra` and Sol as `openai-codex/gpt-6.2-sol`. In default/executor/architect/planner/critic order, `astra-lite` assigns Astra medium/Luna xhigh/Sol xhigh/Astra xhigh/Sol high; `astra-default` assigns Astra medium/Luna max/Sol xhigh/Astra xhigh/Sol xhigh; and `astra-heavy` assigns Astra medium/Sol max/Astra max/Sol max/Astra max. `astra-fable` keeps the ASTRA-Default default, executor, and planner bindings while routing architect and critic to `anthropic/claude-fable-5-2:xhigh`; `astra-fable-opus` additionally routes planner to `anthropic/claude-opus-5-6:medium`.
 
 [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra), released [December 11, 2026](https://developers.openai.com/api/docs/changelog), shares the existing Astra/Sol prompt overlay and is bundled with text/image input. OpenAI also documents native audio and the Responses API's `video_read` tool, but GJC's model input schema does not yet represent audio or video. The API context window remains 1,050,000 tokens with 128,000 maximum output, unchanged from GPT-6.2 Astra. Codex retains the existing generator convention of inheriting API limits from models.dev; its [upstream catalog](https://github.com/openai/codex/blob/068d87debb8c0a3af38a3d88c0baa9ecd7c20409/codex-rs/models-manager/models.json) separately advertises a 272,000 default and 872,000 maximum context window, so account/backend limits may be lower. GPT-6.3 Astra does not support Pro or Ultrafast mode. Existing GPT-6.2 catalog entries remain available; GPT-6.2 Sol and the hard-coded GPT-5.5 Codex provider default are unchanged.
 
@@ -435,37 +435,19 @@ The proxy provider is a normal `providers:` entry. Add it with `gjc setup provid
 - Only providers the bundled preset catalog treats as routable are rewritten; providers outside that set (for example a custom `acme-private`) keep the direct credential error.
 - A routed selector must have exactly one matching proxy catalog model. Exact `<direct-provider>/<model>` proxy ids win over suffix matches; missing or ambiguous matches fail activation before any role can run.
 
-The `/model` command opens to a preset landing view: presets are grouped by provider with live auth marks (✓/✗), highlighting a group expands its tiers, and selecting a tier shows the full role→model preview before applying for the session or as default. Typing jumps straight to model search, and `Browse all models` opens the classic tabbed model selector. In `/login`, `Add custom provider` is the first option for configuring credentials needed by custom or profile-required providers; after a successful provider login, the matching preset is recommended automatically. Custom providers participate in provider-agnostic alias resolution but require manual preset selection.
+`/model` (Ctrl+L) opens **Roles**. Move to a role and press Enter to search from its current assignment. Enter saves the highlighted model for that role only, after any requested thinking choice. Esc backs out one step without saving. F2 from Roles opens provider presets for preview and session or default activation. On a Roles row, `f` appends a fallback retry (shown as indented `retry N` rows, or `alt N` for image), Enter on a retry replaces it, `t` cycles thinking effort, `x` clears the row or chain, `[`/`]` reorder retries or cycle order, `c` toggles text-role cycle membership, `l` cycles the compaction threshold, and `n` creates a custom role. Each action commits atomically; Esc cancels the current picker or name entry without changing settings. The footer shows the current cycle order and compaction limit.
 
-Press **Shift+R** on the `/model` preset landing to edit **global defaults**.
-Saving does not switch the running conversation or overwrite session, profile
-or project overrides. Auto previews the startup choice from available models
-and the default used for inheritance; an image provider is chosen separately.
-SDK clients read the same draft from `model.roles.get` (`defaults`) and write it
+`/modelpreset` opens **Switch to model preset** with just your saved `models.yml` profile names. Use Up/Down and Enter to switch for this session without changing the saved default, or Esc to cancel. To create a preset or browse built-in and registry profiles, use `/model` then F2. `/modelpreset` is TUI-only and unavailable over ACP.
+
+Type from Roles or Tab to **All models** to browse without a target. Tab/Shift+Tab or Right/Left cycle scopes including providers and Recent. Search by name, ID, `provider/id`, or `@role` for assigned models. Up/Down move one row; Page Up/Down move ten. Without a target, Enter opens the assignment menu; confirm the target and any requested thinking level to save. In the model picker, Ctrl+V filters image-capable input models, Ctrl+R filters reasoning models, and Ctrl+P pins the selected model for side-by-side catalog cost, context/output limit, and session tok/s comparison.
+
+Alt+P opens the compact **session-only** picker on the current model. Alt+Left/Right adjusts supported thinking levels. Enter switches without saving a default, prompting for effort when needed. Direct `/model` arguments still use the command syntax, not the picker.
+
+In `/login`, `Add custom provider` is the first option for configuring credentials needed by custom or profile-required providers; after a successful provider login, the matching preset is recommended automatically. Custom providers participate in provider-agnostic alias resolution but require manual preset selection.
+
+SDK clients read global model role defaults from `model.roles.get` (`defaults`) and write them
 atomically with `model.defaults.write` (global, durable, `machine_only` on the
 daemon CLI); see [Scoped model and configuration preferences](./sdk.md#scoped-model-and-configuration-preferences).
-
-- **Up/Down** selects a primary or numbered retry. **Enter** picks a replacement,
-  **f** appends a retry, **t** cycles supported thinking levels on a concrete model,
-  **[** / **]** moves a retry, and **x** removes one retry or clears the whole
-  role on the primary row. Saving a chain uses the native selector array;
-  retry conditions and per-model attempt budgets are unchanged. For **image**,
-  **f** adds an alternative, not a retry. Resolution skips unavailable models,
-  but a failed generation request does not advance to the next model.
-- In the picker, type to search, **Tab** to focus All, Recent or a provider,
-  **Ctrl+V** for image input, **Ctrl+R** for reasoning and **Ctrl+P** to pin
-  a comparison. Prices are catalog dollars per million tokens, not invoices.
-  Speed is measured from the last successful session reply for that provider
-  and model, not a benchmark. Missing timing data shows as unknown.
-- In Roles, **Tab** filters assigned, automatic, agent or cycling rows.
-  **n** names a custom model role (not a new task agent). **c** toggles
-  a text model role in `cycleOrder`; use **[** / **]** on primary rows to
-  reorder it. **l** cycles `compaction.thresholdTokens` including default.
-- **s** saves the draft together; **Esc** backs out of a picker or discards
-  the draft. Back on the landing, use the create-preset action to name and
-  save the current mapping when eligible, or preview a saved preset and
-  apply it for the session or as default. Presets do not store cycle or
-  compaction settings.
 
 External SDK/ACP clients (e.g. the Paseo TUI) can select profiles like ordinary models: the SDK `models.list/current` (Q10) catalog exposes every usable profile as a synthetic `gajae-code/<profile>` entry (e.g. `gajae-code/codex-eco`), and selecting one through `model.set` (or the ACP Model picker) activates the profile for the live session only. Persisting a profile remains an explicit TUI choice, mirroring `gjc --mpreset <profile> --default`. See [SDK model profiles](./sdk.md#model-profiles-as-synthetic-models-gajae-codeprofile).
 
@@ -1045,7 +1027,7 @@ So a model can exist in registry but not be selectable until auth is available.
 - exact model id (provider inferred)
 - fuzzy/substring matching
 - glob scope patterns in `--models` (e.g. `openai/*`, `*sonnet*`)
-- optional `:thinkingLevel` suffix (`off|minimal|low|medium|high|xhigh`)
+- optional `:thinkingLevel` suffix (`off|minimal|low|medium|high|xhigh|max|persistent`)
 
 `--provider` is legacy; `--model` is preferred.
 
@@ -1207,7 +1189,7 @@ Request shaping:
 Reasoning / thinking:
 
 - `supportsReasoningEffort` — accept OpenAI-style `reasoning_effort`. Default: auto for bundled/audited providers and recognized first-party endpoints; `false` for unknown custom endpoints. Set `true` only from provider documentation or probe evidence, and pair it with explicit `reasoning: true` plus `thinking` metadata.
-- `reasoningEffortMap` — partial map from internal effort levels (`minimal|low|medium|high|xhigh`) to provider-specific strings (e.g. DeepSeek maps `xhigh -> "max"`).
+- `reasoningEffortMap` — partial map from internal effort levels (`minimal|low|medium|high|xhigh|max|persistent`) to provider-specific strings (e.g. DeepSeek maps `xhigh -> "max"`).
 - `thinkingFormat` — request shape for thinking: `"openai"` (`reasoning_effort`), `"openrouter"` (`reasoning: { effort }`), `"zai"` (`thinking: { type: "enabled" }`), `"qwen"` (top-level `enable_thinking`), or `"qwen-chat-template"` (`chat_template_kwargs.enable_thinking`). Default: `"openai"`.
 - `reasoningContentField` — assistant field carrying chain-of-thought: `"reasoning_content"`, `"reasoning"`, or `"reasoning_text"`. Default: auto.
 - `requiresReasoningContentForToolCalls` — assistant tool-call turns must round-trip the reasoning field (DeepSeek-R1, Kimi, OpenRouter when reasoning is on). Default: `false`.
@@ -1267,6 +1249,33 @@ providers:
 ```
 
 Other Anthropic-side compatibility knobs such as `disableAdaptiveThinking` and `supportsEagerToolInputStreaming` remain built-in catalog metadata rather than `models.yml` fields. `disableStrictTools` stays a provider-level setting (below).
+
+### Persistent reasoning (`gpt-6.3-astra`)
+
+`gpt-6.3-astra` on `openai` (`openai-responses`) and `openai-codex` (`openai-codex-responses`) supports the opt-in `persistent` thinking level, selected with `--thinking persistent`, `:persistent`, or the thinking selector. Persistent mode is not a reasoning depth: when the selected model does not advertise it, the request falls back to the model's default thinking level instead of sending it.
+
+Persistent mode is opt-in twice. An endpoint advertising only `persistent` never makes it a default: startup and ordinary effort clamping stay on the standard depths, and only an explicit selection sends it. The first-party `api.openai.com` and `chatgpt.com/backend-api` routes are the only endpoints assumed to implement the persistent contract; a custom Responses-compatible base URL must declare `reasoningEffortMap.persistent` in its `compat` block to opt the endpoint in. Without that declaration a persistent request is rejected instead of sending the experimental field and hosted clock tool to an endpoint that may not implement them.
+
+For a persistent request, both providers omit `reasoning.effort` and send:
+
+```json
+{
+  "reasoning": {
+    "experimental": {
+      "persistent": { "deadline": "24h" }
+    }
+  },
+  "tools": [{ "type": "clock" }]
+}
+```
+
+The hosted `clock` tool is appended to the existing tool roster (or becomes the only tool when none were supplied). The stream idle/first-event watchdog uses the 24-hour server deadline as its built-in fallback in persistent mode only; explicit model timeouts, caller options, and environment overrides still take precedence, while ordinary requests keep the shared OpenAI-family default.
+
+This shape follows the official Responses API contract:
+
+- [Responses create API reference](https://developers.openai.com/api/reference/resources/responses/methods/create)
+- [Reasoning guide](https://developers.openai.com/api/docs/guides/reasoning)
+
 
 ### Strict tool schemas (`disableStrictTools`)
 

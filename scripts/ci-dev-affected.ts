@@ -9,6 +9,7 @@ import telegramDaemonGenerationManifest from "./telegram-daemon-generation-manif
 
 
 const repoRoot = path.join(import.meta.dir, "..");
+const AFFECTED_PLAN_NAME = ".ci-dev-affected-plan.json";
 const ZERO_SHA = /^0+$/;
 const PACKAGE_SCOPES = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] as const;
 const telegramDaemonGenerationGuardFiles = new Set([
@@ -419,6 +420,170 @@ export interface TaskMatrixEntry {
 	nativeBuild: boolean;
 }
 
+export interface TaskMatrixBatchTask {
+	key: string;
+	identity: string;
+	slot: number;
+}
+
+// A single runner job executes at most this many same-class tasks in order.
+export interface TaskMatrixBatchEntry {
+	slot: number;
+	key: string;
+	identity: string;
+	description: string;
+	tasks: string;
+	keys: string;
+	task_count: number;
+	native: boolean;
+	rust: boolean;
+	nextest: boolean;
+	timeout_minutes: number;
+}
+
+const MAX_TASKS_PER_BATCH = 4;
+const MAX_BATCH_TIMEOUT_MINUTES = 360;
+// Runner checkout, toolchain setup, dependency installation, and receipt writing
+// share the batch job's timeout with the task budgets. Reserve headroom so the
+// job timeout cannot cut off the last task or its failure report.
+export const BATCH_OVERHEAD_MINUTES = 20;
+const MAX_BATCH_TASK_BUDGET_MINUTES = MAX_BATCH_TIMEOUT_MINUTES - BATCH_OVERHEAD_MINUTES;
+const SINGLETON_BATCH_KEYS: ReadonlySet<string> = new Set(["root-check"]);
+
+export function taskTimeoutMinutes(key: string): number {
+	return key === "root-check" ? 30 : 90;
+}
+
+// Deterministic cost proxy used only to balance batches; it never changes what
+// runs. Heavy suites and full-workspace checks dominate wall time, while small
+// focused tests and meta checks pack cheaply together.
+export function estimateTaskCost(entry: Pick<TaskMatrixEntry, "key" | "description">): number {
+	const key = entry.key;
+	if (key === "root-check") return 100;
+	if (key.startsWith("test:@gajae-code/coding-agent:shard-")) return 60;
+	if (key === "test:@gajae-code/coding-agent:sdk-production-host-isolated") return 35;
+	if (isRustTestKey(key)) return 55;
+	if (key === "rust-check") return 30;
+	if (key === "test:@gajae-code/ai") return 45;
+	if (key === "test:@gajae-code/natives") return 30;
+	if (key === "install-methods") return 30;
+	if (key === "root-test" || key === "root-test:release") return 25;
+	if (key.startsWith("cargo-build:")) return 20;
+	if (key.startsWith("ts-build:")) return 18;
+	if (key === "runtime-check" || key === "cli-smoke") return 15;
+	if (key === "sdk-package-smoke" || key === "release-publish-contract" || key.startsWith("release-publish")) return 12;
+	if (key.startsWith("check:") || key === "check-schemas") return 10;
+	if (key.startsWith("test:@gajae-code/")) return 12;
+	if (key.startsWith("test:")) return 8;
+	if (key === "ci-selftest" || key === "affected-selftest" || key === "ci-dry-run" || key === "affected-dry-run") return 8;
+	return 5;
+}
+
+export function matrixBatchIdentity(tasks: readonly TaskMatrixBatchTask[]): string {
+	const canonical = tasks.map(task => ({ key: task.key, identity: task.identity, slot: task.slot }));
+	return new Bun.CryptoHasher("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
+export type TaskMatrixShard = Pick<TaskMatrixEntry, "key" | "identity" | "description" | "native" | "rust" | "nextest"> & {
+	slot: number;
+};
+
+interface PendingBatch {
+	items: TaskMatrixShard[];
+	cost: number;
+	taskBudgetMinutes: number;
+}
+
+function firstBatchSlot(batch: PendingBatch): number {
+	return batch.items.length === 0 ? Number.POSITIVE_INFINITY : Math.min(...batch.items.map(item => item.slot));
+}
+
+function buildClassBatches(items: readonly TaskMatrixShard[], maxPerBatch: number): PendingBatch[] {
+	const singletons = items
+		.filter(item => SINGLETON_BATCH_KEYS.has(item.key))
+		.sort((left, right) => left.slot - right.slot || left.key.localeCompare(right.key));
+	const rest = items
+		.filter(item => !SINGLETON_BATCH_KEYS.has(item.key))
+		.slice()
+		.sort((left, right) =>
+			estimateTaskCost(right) - estimateTaskCost(left) ||
+			left.slot - right.slot ||
+			left.key.localeCompare(right.key),
+		);
+	const binCount = Math.max(
+		Math.ceil(rest.length / maxPerBatch),
+		Math.ceil(rest.reduce((sum, item) => sum + taskTimeoutMinutes(item.key), 0) / MAX_BATCH_TASK_BUDGET_MINUTES),
+	);
+	const bins: PendingBatch[] = Array.from({ length: binCount }, () => ({ items: [], cost: 0, taskBudgetMinutes: 0 }));
+	for (const item of rest) {
+		let target: PendingBatch | undefined;
+		for (const bin of bins) {
+			if (bin.items.length >= maxPerBatch) continue;
+			if (bin.taskBudgetMinutes + taskTimeoutMinutes(item.key) > MAX_BATCH_TASK_BUDGET_MINUTES) continue;
+			if (
+				!target ||
+				bin.cost < target.cost ||
+				(bin.cost === target.cost && firstBatchSlot(bin) < firstBatchSlot(target))
+			) {
+				target = bin;
+			}
+		}
+		if (!target) {
+			target = { items: [], cost: 0, taskBudgetMinutes: 0 };
+			bins.push(target);
+		}
+		target.items.push(item);
+		target.cost += estimateTaskCost(item);
+		target.taskBudgetMinutes += taskTimeoutMinutes(item.key);
+	}
+	const batches = [
+		...bins,
+		...singletons.map(item => ({
+			items: [item],
+			cost: estimateTaskCost(item),
+			taskBudgetMinutes: taskTimeoutMinutes(item.key),
+		})),
+	];
+	for (const batch of batches) batch.items.sort((left, right) => left.slot - right.slot);
+	return batches.sort((left, right) => firstBatchSlot(left) - firstBatchSlot(right) || left.cost - right.cost);
+}
+
+export function batchTaskShards(shards: readonly TaskMatrixShard[], maxPerBatch = MAX_TASKS_PER_BATCH): {
+	fast: TaskMatrixBatchEntry[];
+	native: TaskMatrixBatchEntry[];
+} {
+	const fastPending = buildClassBatches(shards.filter(shard => !shard.native), maxPerBatch);
+	const nativePending = buildClassBatches(shards.filter(shard => shard.native), maxPerBatch);
+	const combined = [
+		...fastPending.map(batch => ({ class: "fast" as const, batch })),
+		...nativePending.map(batch => ({ class: "native" as const, batch })),
+	].sort((left, right) => firstBatchSlot(left.batch) - firstBatchSlot(right.batch));
+	const fast: TaskMatrixBatchEntry[] = [];
+	const native: TaskMatrixBatchEntry[] = [];
+	for (const [slot, { class: batchClass, batch }] of combined.entries()) {
+		const tasks = batch.items.map(item => ({ key: item.key, identity: item.identity, slot: item.slot }));
+		const entry: TaskMatrixBatchEntry = {
+			slot,
+			key: `batch-${slot}`,
+			identity: matrixBatchIdentity(tasks),
+			description: batch.items.map(item => item.description).join("; "),
+			tasks: JSON.stringify(tasks),
+			keys: JSON.stringify(batch.items.map(item => item.key)),
+			task_count: batch.items.length,
+			native: batchClass === "native",
+			rust: batch.items.some(item => item.rust),
+			nextest: batch.items.some(item => item.nextest),
+			timeout_minutes: Math.min(
+				MAX_BATCH_TIMEOUT_MINUTES,
+				batch.items.reduce((sum, item) => sum + taskTimeoutMinutes(item.key), BATCH_OVERHEAD_MINUTES),
+			),
+		};
+		if (batchClass === "fast") fast.push(entry);
+		else native.push(entry);
+	}
+	return { fast, native };
+}
+
 async function main(): Promise<void> {
 	const dryRun = process.argv.includes("--dry-run");
 
@@ -438,6 +603,10 @@ async function main(): Promise<void> {
 		await validateShardReceipts();
 		return;
 	}
+	if (process.argv.includes("--write-shard-receipts")) {
+		await writeShardReceipts();
+		return;
+	}
 	if (process.argv.includes("--validate-aggregate")) {
 		await validateAggregate();
 		return;
@@ -454,9 +623,20 @@ async function main(): Promise<void> {
 		await runNativeBuild();
 		return;
 	}
-	const taskArg = process.argv.find(arg => arg.startsWith("--task="));
-	if (taskArg) {
-		await runSingleTask(taskArg.slice("--task=".length));
+	const batchArg = process.argv.find(arg => arg.startsWith("--batch="));
+	if (batchArg) {
+		await runTaskBatch(batchArg.slice("--batch=".length));
+		return;
+	}
+	const taskArgs = process.argv
+		.filter(arg => arg.startsWith("--task="))
+		.map(arg => arg.slice("--task=".length));
+	if (taskArgs.length === 1) {
+		await runSingleTask(taskArgs[0]!);
+		return;
+	}
+	if (taskArgs.length > 1) {
+		await runTaskBatch(JSON.stringify(taskArgs));
 		return;
 	}
 	const changedPaths = await getChangedPaths();
@@ -1064,7 +1244,11 @@ async function emitMatrix(): Promise<void> {
 	const entries = await describeTasks(tasks);
 	const canonical = JSON.stringify({ schemaVersion: 1, sourceSha, mode, paths, tasks: await serializeTasks(tasks) });
 	const digest = new Bun.CryptoHasher("sha256").update(canonical).digest("hex");
-	await Bun.write(path.join(repoRoot, ".ci-dev-affected-plan.json"), canonical);
+	// Tests and isolated replays redirect the plan file away from the checkout so
+	// they cannot overwrite or delete a canonical plan downloaded by a CI shard.
+	const planOutput = Bun.env.CI_DEV_AFFECTED_PLAN_OUTPUT?.trim();
+	const planPath = planOutput ? path.resolve(repoRoot, planOutput) : path.join(repoRoot, AFFECTED_PLAN_NAME);
+	await Bun.write(planPath, canonical);
 	console.log(JSON.stringify(entries));
 
 	const githubOutput = process.env.GITHUB_OUTPUT;
@@ -1087,13 +1271,9 @@ async function emitMatrix(): Promise<void> {
 	const windowsTelegramSafety = needsWindowsTelegramSafety(paths);
 	const rssCheckpoint = needsRssCheckpoint(paths);
 	const stateGateRelevant = relevantStateGatePaths(paths, await getWorkspacePackages()).length > 0;
-	const fastShards: typeof shards = [];
-	const nativeShards: typeof shards = [];
-	shards.forEach((shard, index) => {
-		const entry = { ...shard, slot: index };
-		if (shard.native) nativeShards.push(entry);
-		else fastShards.push(entry);
-	});
+	const { fast: fastShards, native: nativeShards } = batchTaskShards(
+		shards.map((shard, index) => ({ ...shard, slot: index })),
+	);
 	const nativeBuildEntries: Array<Record<string, string>> = [];
 	if (hasNative || stateGateRelevant || rssCheckpoint || hasRiskCanaries) {
 		nativeBuildEntries.push(
@@ -1209,6 +1389,185 @@ async function runSingleTask(key: string): Promise<void> {
 	if (exitCode !== 0) {
 		process.exit(exitCode);
 	}
+}
+
+function parseBatchKeys(raw: string): string[] {
+	let decoded: unknown;
+	try {
+		decoded = JSON.parse(raw);
+	} catch {
+		throw new Error("invalid --batch: expected a JSON array of task keys");
+	}
+	if (!Array.isArray(decoded) || decoded.length === 0) {
+		throw new Error("invalid --batch: expected a non-empty JSON array of task keys");
+	}
+	if (decoded.length > MAX_TASKS_PER_BATCH) {
+		throw new Error(`invalid --batch: at most ${MAX_TASKS_PER_BATCH} tasks per batch`);
+	}
+	if (decoded.some(key => typeof key !== "string" || key.length === 0)) {
+		throw new Error("invalid --batch: task keys must be non-empty strings");
+	}
+	if (new Set(decoded).size !== decoded.length) {
+		throw new Error("invalid --batch: duplicate task keys");
+	}
+	return decoded as string[];
+}
+
+// `--batch=<JSON array>` executes a planned task batch in one runner. Each task
+// keeps its own process, log group, timeout, and failure report, and a failure
+// does not prevent later tasks in the batch from running.
+async function runTaskBatch(raw: string): Promise<void> {
+	const keys = parseBatchKeys(raw);
+	const tasks = await resolvePlannedTasks(await getChangedPaths());
+	const rawMatrixTasks = Bun.env.CI_DEV_MATRIX_TASKS?.trim();
+	if (rawMatrixTasks) {
+		const descriptors = parseMatrixBatchTasks(rawMatrixTasks);
+		validateMatrixBatchTasks(tasks, descriptors);
+		const matrixKeys = descriptors.map(descriptor => descriptor.key);
+		if (matrixKeys.length !== keys.length || matrixKeys.some((key, index) => key !== keys[index])) {
+			throw new Error("ci-dev-affected: --batch keys do not match CI_DEV_MATRIX_TASKS");
+		}
+	}
+	const byKey = new Map(tasks.map(task => [task.key, task]));
+	const selected: Task[] = [];
+	for (const key of keys) {
+		const task = byKey.get(key);
+		if (!task) {
+			const known = tasks.map(candidate => candidate.key).join(", ") || "(none)";
+			throw new Error(`ci-dev-affected: task '${key}' is not in the current plan. Planned tasks: ${known}`);
+		}
+		selected.push(task);
+	}
+	const described = await describeTasks(selected);
+	if (new Set(described.map(entry => entry.native)).size > 1) {
+		throw new Error("ci-dev-affected: batch mixes fast and native task classes");
+	}
+	const failures: Array<{ key: string; exitCode: number; timedOut: boolean }> = [];
+	console.log(`Affected task batch (${selected.length} task(s)): ${keys.join(", ")}`);
+	for (const task of selected) {
+		console.log(`\n::group::${task.description}`);
+		const timeoutMinutes = taskTimeoutMinutes(task.key);
+		const result = await runCommandWithTimeout(task.command, task.cwd ?? repoRoot, timeoutMinutes * 60_000);
+		console.log("::endgroup::");
+		if (result.timedOut) {
+			console.error(`::error::affected task '${task.key}' timed out after ${timeoutMinutes} minutes`);
+			failures.push({ key: task.key, exitCode: 124, timedOut: true });
+		} else if (result.exitCode !== 0) {
+			console.error(`::error::affected task '${task.key}' failed with exit code ${result.exitCode}`);
+			failures.push({ key: task.key, exitCode: result.exitCode, timedOut: false });
+		} else {
+			console.log(`affected task passed: ${task.key}`);
+		}
+	}
+	if (failures.length > 0) {
+		console.error(
+			`Affected task batch failed (${failures.length}/${selected.length}): ${failures
+				.map(failure => `${failure.key}=${failure.timedOut ? "timeout" : failure.exitCode}`)
+				.join(", ")}`,
+		);
+		process.exit(failures[0]!.exitCode || 1);
+	}
+	console.log(`Affected task batch passed (${selected.length} task(s))`);
+}
+
+function parseMatrixBatchTasks(raw: string): TaskMatrixBatchTask[] {
+	let decoded: unknown;
+	try {
+		decoded = JSON.parse(raw);
+	} catch {
+		throw new Error("affected-plan-invalid: matrix batch is not JSON");
+	}
+	if (!Array.isArray(decoded) || decoded.length === 0 || decoded.length > MAX_TASKS_PER_BATCH) {
+		throw new Error("affected-plan-invalid: matrix batch must contain 1-4 tasks");
+	}
+	const tasks: TaskMatrixBatchTask[] = [];
+	const seenKeys = new Set<string>();
+	const seenSlots = new Set<number>();
+	for (const value of decoded) {
+		if (!isRecord(value) || Object.keys(value).length !== 3 || Object.keys(value).some(key => !["key", "identity", "slot"].includes(key))) {
+			throw new Error("affected-plan-invalid: malformed matrix batch task");
+		}
+		if (!isString(value.key) || !isString(value.identity) || !Number.isInteger(value.slot) || (value.slot as number) < 0) {
+			throw new Error("affected-plan-invalid: malformed matrix batch task");
+		}
+		if (seenKeys.has(value.key) || seenSlots.has(value.slot as number)) {
+			throw new Error("affected-plan-invalid: duplicate matrix batch task");
+		}
+		seenKeys.add(value.key);
+		seenSlots.add(value.slot as number);
+		tasks.push({ key: value.key, identity: value.identity, slot: value.slot as number });
+	}
+	return tasks;
+}
+
+function validateMatrixBatchTasks(
+	tasks: readonly Task[],
+	descriptors: readonly TaskMatrixBatchTask[],
+): { rust: boolean; nextest: boolean; native: boolean } {
+	if (descriptors.length === 0 || descriptors.length > MAX_TASKS_PER_BATCH) {
+		throw new Error("affected-plan-invalid: matrix batch must contain 1-4 tasks");
+	}
+	const shardTasks = tasks.filter(task => task.capabilities?.nativeProducer !== true && task.phase !== "python");
+	const byKey = new Map(shardTasks.map((task, slot) => [task.key, { task, slot }]));
+	let classNative: boolean | undefined;
+	let rust = false;
+	let nextest = false;
+	for (const descriptor of descriptors) {
+		const expected = byKey.get(descriptor.key);
+		if (!expected || !expected.task.capabilities) throw new Error("affected-plan-invalid: matrix task mismatch");
+		if (descriptor.slot !== expected.slot) throw new Error("affected-plan-invalid: matrix batch slot mismatch");
+		if (descriptor.identity !== canonicalTaskIdentity(expected.task)) {
+			throw new Error("affected-plan-invalid: matrix batch identity mismatch");
+		}
+		const taskNative = expected.task.capabilities.nativeConsumer;
+		if (classNative === undefined) classNative = taskNative;
+		else if (classNative !== taskNative) throw new Error("affected-plan-invalid: matrix batch mixes fast and native classes");
+		rust ||= expected.task.capabilities.rust;
+		nextest ||= expected.task.capabilities.nextest;
+	}
+	const expectedIdentity = matrixBatchIdentity(descriptors);
+	const configuredIdentity = Bun.env.CI_DEV_MATRIX_IDENTITY?.trim();
+	if (configuredIdentity && configuredIdentity !== expectedIdentity) {
+		throw new Error("affected-plan-invalid: matrix batch identity mismatch");
+	}
+	if (
+		(Bun.env.CI_DEV_MATRIX_NATIVE === "true") !== Boolean(classNative) ||
+		(Bun.env.CI_DEV_MATRIX_RUST === "true") !== rust ||
+		(Bun.env.CI_DEV_MATRIX_NEXTEST === "true") !== nextest
+	) {
+		throw new Error("affected-plan-invalid: matrix capabilities mismatch");
+	}
+	return { rust, nextest, native: Boolean(classNative) };
+}
+
+async function writeShardReceipts(): Promise<void> {
+	const tasks = await loadCanonicalPlan();
+	if (!tasks) throw new Error("affected-plan-invalid: shard receipt writing requires a canonical plan");
+	const shardTasks = expectedEvidenceTasks(tasks);
+	const rawBatch = Bun.env.CI_DEV_MATRIX_TASKS?.trim();
+	let descriptors: TaskMatrixBatchTask[];
+	if (rawBatch) {
+		descriptors = parseMatrixBatchTasks(rawBatch);
+		validateMatrixBatchTasks(tasks, descriptors);
+		const configuredIdentity = Bun.env.CI_DEV_MATRIX_IDENTITY?.trim();
+		if (!configuredIdentity) throw new Error("affected-plan-invalid: matrix batch identity is required for shard receipts");
+		if (configuredIdentity !== matrixBatchIdentity(descriptors)) {
+			throw new Error("affected-plan-invalid: matrix batch identity mismatch");
+		}
+	} else {
+		const key = Bun.env.AFFECTED_TASK_KEY?.trim() || Bun.env.CI_DEV_MATRIX_KEY?.trim();
+		if (!key) throw new Error("affected-plan-invalid: shard receipt writing requires matrix tasks");
+		const slot = shardTasks.findIndex(entry => entry.key === key);
+		if (slot < 0) throw new Error("affected-plan-invalid: matrix task mismatch");
+		descriptors = [{ key, identity: shardTasks[slot]!.identity, slot }];
+	}
+	const dir = path.resolve(repoRoot, Bun.env.CI_DEV_SHARD_RECEIPTS?.trim() || AFFECTED_SHARD_DIR);
+	await fs.mkdir(dir, { recursive: true });
+	for (const descriptor of descriptors) {
+		const target = path.join(dir, `${descriptor.slot}.json`);
+		await fs.writeFile(target, JSON.stringify({ key: descriptor.key, identity: descriptor.identity }), { flag: "wx" });
+	}
+	console.log(`wrote ${descriptors.length} shard receipt(s)`);
 }
 
 function printPlan(paths: readonly string[], plannedTasks: readonly Task[]): void {
@@ -1855,7 +2214,7 @@ export function omittedPackageTestPaths(
 }
 
 function isCiHarnessScriptPath(changedPath: string): boolean {
-	return changedPath === "scripts/ci-dev-affected.ts" || changedPath === "scripts/ci-dev-affected.test.ts" || changedPath === "scripts/run-bun-test-files.ts" || changedPath === "scripts/run-bun-test-files.test.ts" || changedPath === "scripts/dev-ci-guard-topology.test.ts" || changedPath === "scripts/check-workflow-yaml.ts" || changedPath === "scripts/check-workflow-permissions.ts" || changedPath === "scripts/check-workflow-permissions.test.ts" || changedPath === "scripts/ci-risk-canary-manifest.ts" || changedPath === "scripts/ci-risk-canary-manifest.test.ts" || changedPath === "scripts/ci-virtual-integration.ts" || changedPath === "scripts/ci-virtual-integration.test.ts";
+	return changedPath === "scripts/ci-dev-affected.ts" || changedPath === "scripts/ci-dev-affected.test.ts" || changedPath === "scripts/ci-pr-supersession-guard.ts" || changedPath === "scripts/run-bun-test-files.ts" || changedPath === "scripts/run-bun-test-files.test.ts" || changedPath === "scripts/dev-ci-guard-topology.test.ts" || changedPath === "scripts/check-workflow-yaml.ts" || changedPath === "scripts/check-workflow-permissions.ts" || changedPath === "scripts/check-workflow-permissions.test.ts" || changedPath === "scripts/ci-risk-canary-manifest.ts" || changedPath === "scripts/ci-risk-canary-manifest.test.ts" || changedPath === "scripts/ci-virtual-integration.ts" || changedPath === "scripts/ci-virtual-integration.test.ts";
 }
 
 
@@ -2328,6 +2687,7 @@ function isWorkflowHarnessPath(changedPath: string): boolean {
 		isWorkflowPath(changedPath) ||
 		changedPath === "scripts/ci-dev-affected.ts" ||
 		changedPath === "scripts/ci-dev-affected.test.ts" ||
+		changedPath === "scripts/ci-pr-supersession-guard.ts" ||
 		changedPath === "scripts/run-bun-test-files.ts" ||
 		changedPath === "scripts/run-bun-test-files.test.ts" ||
 		changedPath === "scripts/dev-ci-guard-topology.test.ts" ||
@@ -2381,6 +2741,59 @@ export async function runCommand(command: readonly string[], cwd: string): Promi
 		stderr: "inherit",
 	});
 	return proc.exited;
+}
+
+async function waitForProcessGroupExit(pid: number, timeoutMs: number): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		try {
+			process.kill(-pid, 0);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
+		}
+		await Bun.sleep(20);
+	}
+}
+
+export async function runCommandWithTimeout(
+	command: readonly string[],
+	cwd: string,
+	timeoutMs: number,
+): Promise<{ exitCode: number; timedOut: boolean }> {
+	const [head, ...rest] = command;
+	const proc = Bun.spawn([head, ...rest], {
+		cwd,
+		env: process.env,
+		stdin: "inherit",
+		stdout: "inherit",
+		stderr: "inherit",
+		detached: process.platform !== "win32",
+	});
+	let timedOut = false;
+	const timer = setTimeout(() => {
+		timedOut = true;
+		if (process.platform === "win32") {
+			try {
+				proc.kill("SIGKILL");
+			} catch {
+				// The process may have exited between the timeout firing and the kill.
+			}
+			return;
+		}
+		try {
+			process.kill(-proc.pid, "SIGKILL");
+		} catch {
+			try {
+				proc.kill("SIGKILL");
+			} catch {
+				// The process group may already have exited.
+			}
+		}
+	}, timeoutMs);
+	const exitCode = await proc.exited;
+	clearTimeout(timer);
+	if (timedOut && process.platform !== "win32") await waitForProcessGroupExit(proc.pid, 5_000);
+	return { exitCode, timedOut };
 }
 
 async function serializeTasks(tasks: readonly Task[]): Promise<Task[]> {
@@ -2506,7 +2919,6 @@ function validatePlanCapabilities(tasks: readonly Task[], results: Pick<Affected
 
 const AFFECTED_EVIDENCE_MANIFEST = ".ci-dev-affected-evidence.json";
 const AFFECTED_EVIDENCE_RECEIPT = ".ci-dev-affected-evidence.receipt.json";
-const AFFECTED_PLAN_NAME = ".ci-dev-affected-plan.json";
 const AFFECTED_SHARD_DIR = ".ci-dev-shard-receipts";
 const SHA256 = /^[a-f0-9]{64}$/;
 const SOURCE_SHA = /^[a-f0-9]{40}$/;
@@ -2770,9 +3182,12 @@ async function validateShardReceipts(): Promise<void> {
 	}
 	if (!receiptDirStat.isDirectory()) throw new Error(`affected-plan-invalid: shard receipt path is not a directory: ${path.relative(repoRoot, receiptDir) || receiptDir}`);
 	const actual: Array<{ key: string; identity: string }> = [];
+	const seenKeys = new Set<string>();
 	for await (const entry of new Bun.Glob("*.json").scan({ cwd: receiptDir })) {
 		const value = await Bun.file(path.join(receiptDir, entry)).json();
 		if (!isRecord(value) || !isString(value.key) || !isString(value.identity) || Object.keys(value).length !== 2) throw new Error("affected-plan-invalid: malformed shard receipt");
+		if (seenKeys.has(value.key)) throw new Error("affected-plan-invalid: shard receipt set does not match canonical plan");
+		seenKeys.add(value.key);
 		actual.push({ key: value.key, identity: value.identity });
 	}
 	actual.sort((left, right) => left.key.localeCompare(right.key));
@@ -2811,6 +3226,11 @@ async function loadCanonicalPlan(): Promise<Task[] | null> {
 	if (decoded.mode === "pr") {
 		const omitted = omittedPackageTestPaths(paths, tasks.map(task => task.key));
 		if (omitted.length > 0) throw new Error(`affected-plan-invalid: changed package test omitted from canonical plan: ${omitted.join(", ")}`);
+	}
+	const rawMatrixTasks = Bun.env.CI_DEV_MATRIX_TASKS?.trim();
+	if (rawMatrixTasks) {
+		validateMatrixBatchTasks(tasks, parseMatrixBatchTasks(rawMatrixTasks));
+		return tasks;
 	}
 	const matrixKey = Bun.env.CI_DEV_MATRIX_KEY?.trim();
 	if (matrixKey) {
