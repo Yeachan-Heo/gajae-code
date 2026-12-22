@@ -666,6 +666,7 @@ export class ToolExecutionComponent extends Container {
 	#editFuzzyThreshold: number | undefined;
 	#editAllowFuzzy: boolean | undefined;
 	#isPartial = true;
+	#deferredResult?: { start: Component; append: (start: Component) => void };
 	#tool?: AgentTool;
 	#intentArgVisibility?: IntentArgumentVisibility;
 	#ui: TUI;
@@ -864,6 +865,11 @@ export class ToolExecutionComponent extends Container {
 		this.#result = result;
 		this.#invalidateStaleKittyConversions();
 		this.#isPartial = isPartial;
+		if (!isPartial && this.#deferredResult) {
+			const { start, append } = this.#deferredResult;
+			this.#deferredResult = undefined;
+			append(start);
+		}
 		// When tool is complete, ensure args are marked complete so spinner stops
 		if (!isPartial) {
 			this.#argsComplete = true;
@@ -1005,7 +1011,7 @@ export class ToolExecutionComponent extends Container {
 			this.#toolName === "task" &&
 			(this.#result?.details as { async?: { state?: string } } | undefined)?.async?.state === "running";
 		const isPartialTask = this.#isPartial && this.#toolName === "task" && !isBackgroundAsyncTask;
-		const needsSpinner = isStreamingArgs || isPartialTask;
+		const needsSpinner = !this.#deferredResult && (isStreamingArgs || isPartialTask);
 		if (needsSpinner && !this.#spinnerAnimation) {
 			this.#spinnerAnimation = registerAnimationCallback(() => {
 				if (this.#disposed) return;
@@ -1037,6 +1043,7 @@ export class ToolExecutionComponent extends Container {
 	override dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;
+		this.#deferredResult = undefined;
 		this.#imageConversionGenerations.clear();
 		this.#imageConversionsInFlight.clear();
 		this.#convertedImages.clear();
@@ -1073,6 +1080,7 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	override render(width: number): string[] {
+		if (this.#deferredResult) return this.#deferredResult.start.render(width);
 		if (this.#displayBuiltWithGraphicsFallback !== isTerminalGraphicsFallbackActive()) {
 			this.#updateDisplay();
 		}
@@ -1092,9 +1100,26 @@ export class ToolExecutionComponent extends Container {
 		return typeof getBudget === "function" ? Math.max(1, getBudget.call(this.#ui)) : undefined;
 	}
 
-	/** Running tool cards are unsettled until a final result arrives. */
+	#transcriptLabel(): string {
+		return replaceTabs(sanitizeText(this.#toolLabel)).replace(/[\r\n]+/g, " ");
+	}
+
+	renderTranscriptStatus(width: number): string {
+		return theme.fg("dim", truncateToWidth(`${this.#transcriptLabel()} running…`, width));
+	}
+
+	deferTranscriptResult(append: (start: Component) => void): void {
+		const label = this.#transcriptLabel();
+		const start: Component = {
+			render: width => [theme.fg("dim", truncateToWidth(`${label} started`, width))],
+			invalidate() {},
+		};
+		this.#deferredResult = { start, append };
+		this.stopAnimation();
+	}
+
 	isTranscriptSettled(): boolean {
-		return !this.#isPartial && this.#result !== undefined;
+		return this.#deferredResult !== undefined || (!this.#isPartial && this.#result !== undefined);
 	}
 
 	#updateDisplay(): void {

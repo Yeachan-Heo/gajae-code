@@ -343,16 +343,27 @@ export class IrcSplitViewComponent implements ViewportAnchorProvider {
 		const anchors: ViewportAnchorRender["anchors"] = [];
 		const leftOffset = lineCount - leftRender.lines.length;
 		const rightOffset = lineCount - rightLines.length;
+		const compose = (leftRaw: string, rightRaw: string): string => {
+			const right = truncateToWidth(rightRaw, rightWidth);
+			if (TERMINAL.isImageLine(leftRaw)) return leftRaw + padding(leftWidth) + separator + right;
+			const left = truncateToWidth(leftRaw, leftWidth);
+			return left + padding(Math.max(0, leftWidth - visibleWidth(left))) + separator + right;
+		};
 		for (let index = 0; index < lineCount; index++) {
 			const leftIndex = index - leftOffset;
-			const leftRaw = leftRender.lines[leftIndex] ?? "";
-			const right = truncateToWidth(rightLines[index - rightOffset] ?? "", rightWidth);
-			if (TERMINAL.isImageLine(leftRaw)) lines.push(leftRaw + padding(leftWidth) + separator + right);
-			else {
-				const left = truncateToWidth(leftRaw, leftWidth);
-				lines.push(left + padding(Math.max(0, leftWidth - visibleWidth(left))) + separator + right);
-			}
+			lines.push(compose(leftRender.lines[leftIndex] ?? "", rightLines[index - rightOffset] ?? ""));
 			anchors.push(leftRender.anchors[leftIndex] ?? null);
+		}
+		if (leftRender.preview) {
+			// The right lane is bottom-aligned. Compact only the left preview,
+			// then pair the sidebar with the rows now beside it.
+			const start = leftOffset + leftRender.preview.start;
+			const compact: string[] = [];
+			for (let i = rightLines.length - 1; i > 0; i--) {
+				compact.push(compose(leftRender.lines[leftRender.preview.start - i] ?? "", rightLines.at(-1 - i)!));
+			}
+			compact.push(compose(leftRender.preview.compact[0]!, rightLines.at(-1) ?? ""));
+			return { lines, anchors, preview: { start, compact, rewind: Math.min(start, compact.length - 1) } };
 		}
 		return { lines, anchors };
 	}

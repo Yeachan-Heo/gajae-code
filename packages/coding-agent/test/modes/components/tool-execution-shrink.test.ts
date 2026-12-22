@@ -141,9 +141,15 @@ describe("tool completion compacts the pinned TUI", () => {
 					const streamingViewport = plain(terminal.getViewport());
 					expect(streamingViewport.at(-2)).toBe("editor");
 					expect(streamingViewport.at(-1)).toBe("footer");
-					const streamingScrollback = plain(terminal.getScrollBuffer()).slice(0, -24);
+					const streamingBuffer = plain(terminal.getScrollBuffer());
+					const streamingScrollback = streamingBuffer.slice(0, -24);
 					expect(streamingScrollback.some(line => line.includes("stream-"))).toBe(false);
 					expect(streamingScrollback.filter(line => line.startsWith("shell-history-"))).toEqual(shellRows);
+					expect(
+						streamingBuffer
+							.map(line => (sidebarVisible ? line.slice(0, leftWidth).trimEnd() : line))
+							.filter(line => line.startsWith("history-")),
+					).toEqual(history);
 
 					tool.updateResult({ content: [{ type: "text", text: "finished" }] }, false);
 					tui.requestRender();
@@ -168,6 +174,56 @@ describe("tool completion compacts the pinned TUI", () => {
 				}
 			});
 		}
+	}
+
+	for (const isProcessTerminal of [false, true]) {
+		it(`keeps the full conversation and a one-line running status in a nested container, then places the completed tool result in order (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const terminal = new VirtualTerminal(80, 24, { isProcessTerminal });
+			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+			const transcript = new Container();
+			const shortConversation = Array.from({ length: 4 }, (_, i) => `short-${i}`);
+			const followUp = Array.from({ length: 60 }, (_, i) => `reply-${i}`);
+			const footer = fixed(["editor", "footer"]);
+			transcript.addChild(fixed(shortConversation));
+			tui.addChild(transcript);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			const combined = (): string[] => [
+				...plain(terminal.getScrollBuffer()).slice(0, -terminal.rows),
+				...plain(terminal.getViewport()),
+			];
+			const tool = new ToolExecutionComponent("bash", { command: "printf output" }, {}, undefined, tui);
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				expect(plain(terminal.getViewport()).filter(line => line.startsWith("short-"))).toEqual(shortConversation);
+
+				transcript.addChild(fixed(followUp));
+				transcript.addChild(tool);
+				transcript.addChild(new Container());
+				tui.requestRender();
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+
+				const running = combined();
+				expect(running).toEqual([...shortConversation, ...followUp, "bash running…", "editor", "footer"]);
+
+				tool.updateResult({ content: [{ type: "text", text: "bash-finished-ok" }] }, false);
+				tui.requestRender();
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+
+				const completed = plain(tool.render(80));
+				const final = combined();
+				expect(final).toEqual([...shortConversation, ...followUp, ...completed, "editor", "footer"]);
+				expect(final.at(-3)).not.toBe("");
+				expect(final.filter(line => line.includes("bash-finished-ok"))).toHaveLength(1);
+				expect(final.some(line => line.includes("bash running…"))).toBe(false);
+			} finally {
+				tool.dispose();
+				tui.stop();
+			}
+		});
 	}
 
 	it("propagates unsettled transcript state through nested containers", () => {
@@ -222,6 +278,72 @@ describe("tool completion compacts the pinned TUI", () => {
 				await terminal.waitForRender();
 				const settledScrollback = plain(terminal.getScrollBuffer()).slice(0, -terminal.rows);
 				expect(settledScrollback.some(line => line.includes("stream-"))).toBe(false);
+			} finally {
+				toolA.dispose();
+				toolB.dispose();
+				tui.stop();
+			}
+		});
+	}
+
+	for (const isProcessTerminal of [false, true]) {
+		it(`pins an unfinished tool while later cards and replies settle and appends its result last (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const terminal = new VirtualTerminal(80, 24, { isProcessTerminal });
+			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+			const toolA = new ToolExecutionComponent("bash", { command: "printf a" }, {}, undefined, tui);
+			const toolB = new ToolExecutionComponent("bash", { command: "printf b" }, {}, undefined, tui);
+			const footer = fixed(["editor", "footer"]);
+			const chat = new Container();
+			const transcript = new Container();
+			chat.addChild(transcript);
+			transcript.addChild(toolA);
+			transcript.addChild(toolB);
+			tui.addChild(chat);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			const render = async () => {
+				tui.requestRender();
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+			};
+			const combined = (): string[] => [
+				...plain(terminal.getScrollBuffer()).slice(0, -terminal.rows),
+				...plain(terminal.getViewport()),
+			];
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				const stream = (prefix: string) => Array.from({ length: 6 }, (_, i) => `${prefix}-stream-${i}`).join("\n");
+				toolA.updateResult({ content: [{ type: "text", text: stream("a") }] }, true);
+				toolB.updateResult({ content: [{ type: "text", text: stream("b") }] }, true);
+				await render();
+
+				toolB.updateResult({ content: [{ type: "text", text: "result-b" }] }, false);
+				await render();
+				const reply = Array.from({ length: 60 }, (_, i) => `reply-${i}`);
+				transcript.addChild(fixed(reply));
+				await render();
+
+				const before = combined();
+				expect(
+					before
+						.filter(line => line.includes("result-b") || line.startsWith("reply-"))
+						.map(line => (line.includes("result-b") ? "result-b" : line)),
+				).toEqual(["result-b", ...reply]);
+				expect(before.some(line => line.includes("a-stream-") || line.includes("b-stream-"))).toBe(false);
+
+				toolA.updateResult({ content: [{ type: "text", text: "result-a" }] }, false);
+				await render();
+
+				const after = combined();
+				expect(
+					after
+						.filter(line => line.includes("result-a") || line.includes("result-b") || line.startsWith("reply-"))
+						.map(line =>
+							line.includes("result-a") ? "result-a" : line.includes("result-b") ? "result-b" : line,
+						),
+				).toEqual(["result-b", ...reply, "result-a"]);
+				expect(after.some(line => line.includes("a-stream-") || line.includes("b-stream-"))).toBe(false);
 			} finally {
 				toolA.dispose();
 				toolB.dispose();

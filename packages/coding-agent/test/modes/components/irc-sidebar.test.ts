@@ -83,6 +83,44 @@ function addRecord(ledger: IrcObservationLedger, text: string, observationId = t
 	);
 }
 
+it("keeps the complete sidebar when a live preview must shrink to one row", async () => {
+	const terminal = new VirtualTerminal(100, 12, { isProcessTerminal: true });
+	const tui = new TUI(terminal);
+	const ledger = new IrcObservationLedger();
+	addRecord(ledger, "first line\nsecond line");
+	const chat = new Container();
+	const history = Array.from({ length: 20 }, (_, i) => `history-${i}`);
+	chat.addChild(new TestPane(history));
+	const split = new IrcSplitViewComponent(chat, ledger, sidebarTheme);
+	split.setVisible(true);
+	tui.addChild(split);
+	try {
+		tui.start();
+		await terminal.waitForRender();
+		chat.addChild({
+			render: () => Array(8).fill("preview"),
+			renderTranscriptStatus: () => "running",
+			isTranscriptSettled: () => false,
+			invalidate() {},
+		});
+		tui.requestRender();
+		await terminal.waitForRender();
+		const screen = terminal.getViewport().join("\n");
+		expect(screen).toContain("running");
+		expect(screen).toContain("alice");
+		expect(screen).toContain("first line");
+		expect(screen).toContain("second line");
+		expect(
+			terminal
+				.getScrollBuffer()
+				.map(line => line.match(/^history-\d+/)?.[0])
+				.filter(Boolean),
+		).toEqual(history);
+	} finally {
+		tui.stop();
+	}
+});
+
 function image(): Image {
 	return new Image(
 		BASE64_ONE_PIXEL_PNG,

@@ -318,6 +318,11 @@ export interface Component {
 	 */
 	isTranscriptSettled?(): boolean;
 
+	/** Freeze a running preview to a stable start row when later content needs to scroll past it. */
+	deferTranscriptResult?(appendResult: (start: Component) => void): void;
+	/** Single-row substitute when a preview would obscure durable history. */
+	renderTranscriptStatus?(width: number): string;
+
 	/**
 	 * Optional handler for keyboard input when component has focus
 	 */
@@ -405,6 +410,9 @@ export interface ViewportAnchorRow {
 export interface ViewportAnchorRender {
 	lines: string[];
 	anchors: Array<ViewportAnchorRow | null>;
+	/** Live suffix and its compact replacement. A bottom-aligned side pane
+	 * may need to recompose some preceding rows without changing their left lane. */
+	preview?: { start: number; compact: string[]; rewind?: number };
 }
 
 export interface ViewportAnchorProvider extends Component {
@@ -452,7 +460,11 @@ export function renderComponentWithViewportAnchors(component: Component, width: 
 		return rendered;
 	}
 	const lines = component.render(width);
-	return { lines, anchors: lines.map(() => null) };
+	const result: ViewportAnchorRender = { lines, anchors: lines.map(() => null) };
+	if (component.renderTranscriptStatus && component.isTranscriptSettled?.() === false) {
+		result.preview = { start: 0, compact: [component.renderTranscriptStatus(width)] };
+	}
+	return result;
 }
 
 export function renderComponentWithViewportAnchorSource(
@@ -782,6 +794,8 @@ export class Container implements ViewportAnchorProvider {
 
 	renderWithViewportAnchors(width: number): ViewportAnchorRender {
 		width = Math.max(1, width);
+		let preview: ViewportAnchorRender["preview"];
+		let pending: { child: Component; start: number; count: number }[] | undefined;
 		const lines: string[] = [];
 		const anchors: Array<ViewportAnchorRow | null> = [];
 		for (const child of this.children) {
@@ -790,13 +804,62 @@ export class Container implements ViewportAnchorProvider {
 				source === undefined
 					? safeRenderComponentWithViewportAnchors(child, width, "container-child")
 					: safeRenderComponentWithViewportAnchorSource(child, width, source, "container-anchor-child");
+			if (rendered.preview) {
+				preview = {
+					start: preview?.start ?? lines.length + rendered.preview.start,
+					compact: rendered.preview.compact,
+					rewind: rendered.preview.rewind,
+				};
+				if (child.deferTranscriptResult) {
+					pending ??= [];
+					pending.push({ child, start: lines.length, count: rendered.lines.length });
+				}
+			} else if (preview && rendered.lines.length > 0) {
+				// A real sibling (not an empty placeholder) must be able to scroll
+				// past these previews. Replace them before composing the IRC pane.
+				for (const item of pending?.reverse() ?? []) {
+					deferTranscriptResult(this, item.child, null);
+					const marker = safeRenderComponent(item.child, width, "transcript-start");
+					lines.splice(item.start, item.count, ...marker);
+					anchors.splice(item.start, item.count, ...marker.map(() => null));
+				}
+				pending = undefined;
+				preview = undefined;
+			}
 			for (let index = 0; index < rendered.lines.length; index++) {
 				lines.push(rendered.lines[index]);
 				anchors.push(rendered.anchors[index] ?? null);
 			}
 		}
-		return { lines, anchors };
+		return preview ? { lines, anchors, preview } : { lines, anchors };
 	}
+}
+
+/** Only a trailing run of previews may hold the scrollback frontier. Once a
+ * durable sibling follows, its rows cannot be inserted into history later. */
+function prepareTranscriptTail(parent: Container, pinned: Component | null): void {
+	const children = parent.children;
+	const boundary = pinned === null ? -1 : children.indexOf(pinned);
+	const end = boundary < 0 ? children.length : boundary;
+	for (let i = 0; i < end - 1; i++) {
+		const child = children[i];
+		if (!child.deferTranscriptResult || child.isTranscriptSettled?.() !== false) continue;
+		let next = i + 1;
+		while (next < end && children[next].isTranscriptSettled?.() === false) next++;
+		if (next === end) return;
+		deferTranscriptResult(parent, child, pinned);
+	}
+}
+
+function deferTranscriptResult(parent: Container, child: Component, pinned: Component | null): void {
+	child.deferTranscriptResult?.(start => {
+		if (!parent.hasLiveChild(child)) return;
+		const index = parent.children.indexOf(child);
+		parent.detachChild(child);
+		parent.children.splice(index, 0, start);
+		const footer = pinned === null ? -1 : parent.children.indexOf(pinned);
+		parent.children.splice(footer < 0 ? parent.children.length : footer, 0, child);
+	});
 }
 
 const MAX_REPORTED_RENDER_ERRORS = 200;
@@ -5433,10 +5496,13 @@ export class TUI extends Container {
 			this.#previousLines === this.#latestRenderedLines;
 		let previousKittyPlacementSpans = this.#kittyPlacementSpans;
 		const placementOwners = new Map<string, KittyPlacementOwner>();
+		prepareTranscriptTail(this, this.#bottomPinnedComponent);
 		const pinnedChildIndex =
 			this.#bottomPinnedComponent === null ? -1 : this.children.indexOf(this.#bottomPinnedComponent);
 		const hasStickySuffix = pinnedChildIndex >= 0;
 		let unsettledLiveTailStart: number | null = null;
+		let preview: ViewportAnchorRender["preview"];
+		let previewEnd = 0;
 		const anchorRenderFailureCountBefore = viewportAnchorRenderFailureCount;
 		for (let childIndex = 0; childIndex < this.children.length; childIndex++) {
 			const child = this.children[childIndex];
@@ -5478,6 +5544,15 @@ export class TUI extends Container {
 			}
 			renderedChildren.set(child, safeLines);
 			const childStart = renderedLines.length;
+			if (rendered.preview && (!hasStickySuffix || childIndex < pinnedChildIndex)) {
+				const offset = childStart + (reusedAnchor?.lines.length ?? 0);
+				previewEnd = offset + safeLines.length;
+				preview = {
+					start: preview?.start ?? offset + rendered.preview.start,
+					compact: rendered.preview.compact,
+					rewind: rendered.preview.rewind,
+				};
+			}
 			if (
 				unsettledLiveTailStart === null &&
 				child !== this.#bottomPinnedComponent &&
@@ -5520,7 +5595,7 @@ export class TUI extends Container {
 		const settlingLiveTail = wasLiveTailActive && !liveTailPresent;
 		let liveTailRetainedFrontier = false;
 		const frameLineCount = renderedLines.length + (reusedAnchor?.lines.length ?? 0);
-		const sourceTranscriptLineCount = hasStickySuffix
+		let sourceTranscriptLineCount = hasStickySuffix
 			? this.children
 					.slice(0, pinnedChildIndex)
 					.reduce((count, child) => count + this.#pinnedChildLines(child, renderedChildren).length, 0)
@@ -5612,6 +5687,22 @@ export class TUI extends Container {
 				renderedLines = merged;
 			}
 			newLines = this.#constrainPinnedSuffix(renderedLines, height, renderedChildren);
+			// A growing preview must not cover rows that are not yet in terminal
+			// history. Reserve one status row under pressure, never a screenful
+			// of temporary output that would strand spacers on contraction.
+			if (
+				preview &&
+				!this.#clearOnShrinkReplays() &&
+				this.#manualViewportTop === undefined &&
+				newLines.length > height + this.#nativeScrollbackViewportTop &&
+				preview.start < previewEnd &&
+				suffixRowCount < height
+			) {
+				const start = preview.start - (preview.rewind ?? 0);
+				const count = previewEnd - start;
+				newLines.splice(start, count, ...preview.compact);
+				sourceTranscriptLineCount -= count - preview.compact.length;
+			}
 			if (hasStickySuffix && height > 0 && this.#manualViewportTop === undefined) {
 				// Rebuilds start at their new transcript frontier. Forced redraws use the
 				// captured rendered dimensions rather than their -1 invalidation sentinels.
@@ -6113,10 +6204,8 @@ export class TUI extends Container {
 			}
 		}
 		const useViewportRepaintPath = this.#viewportRepaintHost();
-		// Running/unsettled transcript content stays in the live viewport. Repainting
-		// in place (never scrolling) keeps its transient rows out of native scrollback,
-		// so a later contraction only shrinks live rows instead of stranding committed
-		// history behind spacer rows. Initial renders still use the full-render path.
+		// Only rows before the preview are safe to scroll. Repaint the preview
+		// in place so its contraction never strands temporary rows in history.
 		if (liveTailPresent && !initialRender) {
 			if (!this.#liveTailActive) {
 				this.#liveTailActive = true;
@@ -6129,8 +6218,23 @@ export class TUI extends Container {
 					committedFrontier,
 				);
 			}
+			const top = Math.max(0, newLines.length - height);
+			if (
+				preview &&
+				!widthChanged &&
+				!heightChanged &&
+				!this.overlayStack.length &&
+				this.#manualViewportTop === undefined
+			) {
+				const end = Math.min(top, preview.start);
+				if (
+					end > this.#liveTailBaselineViewportTop &&
+					!this.#commitSettledRowsToScrollback(newLines, width, height, this.#liveTailBaselineViewportTop, end)
+				)
+					return;
+			}
 			this.#nativeScrollbackAdmissionPending = false;
-			viewportRepaint("live transcript tail", Math.max(0, newLines.length - height));
+			viewportRepaint("live transcript tail", top);
 			return;
 		}
 		// The live tail reached its final height. Commit only the settled rows between
