@@ -40,6 +40,7 @@ async function fixture(
 	existingRoot?: string,
 	recoveredChildAlive = false,
 	recovery: SpawnLaunchRecovery = { kind: "uncertain" },
+	initialBeforeClose?: () => Promise<void>,
 ) {
 	const root = existingRoot ?? (await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-admission-")));
 	const cwd = path.join(root, "workspace");
@@ -95,7 +96,7 @@ async function fixture(
 	let rejectSeed = false;
 	let launchCleanupUnproven = false;
 	let closeReleases = true;
-	let beforeClose: (() => Promise<void>) | undefined;
+	let beforeClose: (() => Promise<void>) | undefined = initialBeforeClose;
 	let beforeVerify: (() => Promise<void>) | undefined;
 	let activeSeedToken: string | undefined;
 	let beforeSeedResult: (() => Promise<void>) | undefined;
@@ -390,7 +391,7 @@ async function fixture(
 		setLaunchCleanupUnproven(value: boolean) {
 			launchCleanupUnproven = value;
 		},
-		setBeforeClose(value: () => Promise<void>) {
+		setBeforeClose(value: (() => Promise<void>) | undefined) {
 			beforeClose = value;
 		},
 		setBeforeVerify(value: (() => Promise<void>) | undefined) {
@@ -1195,6 +1196,93 @@ describe("connection-owned parent spawn admission", () => {
 		try {
 			expect((await f.store()).claims()[0]?.state).toBe("closed");
 			expect(f.counts).toEqual({ launches: 0, seeds: 0, closes: 1 });
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("closes a proof-backed uncertain parent launch before admitting new children after restart", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-proof-uncertain-"));
+		const store = new SpawnAuthorityStore(root, await getBrokerIdentityKey(root));
+		await store.open();
+		const mac = "b".repeat(64);
+		await store.claimOrJoin("interrupted", mac, mac, "parent-session");
+		const claimId = store.claim("interrupted")!.claimId;
+		await store.persistTransition("interrupted", {
+			claimId,
+			from: "prepared",
+			to: "substrate_starting",
+			childId: "launched",
+		});
+		await store.persistTransition("interrupted", {
+			claimId,
+			from: "substrate_starting",
+			to: "substrate_starting",
+			childId: "launched",
+			substrateProof: {
+				substrateKind: "headless",
+				providerIdentity: "fixture-parent-child",
+				pid: 4321,
+				processIncarnation: "fixture-incarnation",
+			},
+		});
+		await store.persistTransition("interrupted", {
+			claimId,
+			from: "substrate_starting",
+			to: "uncertain",
+		});
+		const f = await fixture("supported", false, root, true);
+		try {
+			expect((await f.store()).claims()[0]?.state).toBe("closed");
+			expect(f.counts).toEqual({ launches: 0, seeds: 0, closes: 1 });
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("retries proof-backed authorityless uncertain parent claims during reaping while retaining capacity", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-proof-reap-"));
+		const store = new SpawnAuthorityStore(root, await getBrokerIdentityKey(root));
+		await store.open();
+		const mac = "c".repeat(64);
+		for (let i = 0; i < HOSTED_CHILDREN_PER_ROOT; i++) {
+			const identity = `interrupted-${i}`;
+			await store.claimOrJoin(identity, mac, mac, "parent-session");
+			const claimId = store.claim(identity)!.claimId;
+			await store.persistTransition(identity, {
+				claimId,
+				from: "prepared",
+				to: "substrate_starting",
+				childId: `launched-${i}`,
+			});
+			await store.persistTransition(identity, {
+				claimId,
+				from: "substrate_starting",
+				to: "substrate_starting",
+				childId: `launched-${i}`,
+				substrateProof: {
+					substrateKind: "headless",
+					providerIdentity: `fixture-parent-child-${i}`,
+					pid: 4321 + i,
+					processIncarnation: `fixture-incarnation-${i}`,
+				},
+			});
+			await store.persistTransition(identity, {
+				claimId,
+				from: "substrate_starting",
+				to: "uncertain",
+			});
+		}
+		const f = await fixture("supported", false, root, true, { kind: "uncertain" }, async () => {
+			throw new Error("close-unproven");
+		});
+		try {
+			expect((await f.store()).claims().every(claim => claim.state === "uncertain")).toBe(true);
+			await expect(f.spawn("excess")).rejects.toMatchObject({ code: "capacity" });
+			f.setBeforeClose(undefined);
+			await f.broker.reapSpawnOrphansOnce();
+			expect((await f.store()).claims().every(claim => claim.state === "closed")).toBe(true);
+			await f.spawn("replacement");
 		} finally {
 			await f.dispose();
 		}

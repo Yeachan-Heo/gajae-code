@@ -4554,9 +4554,12 @@ export class Broker {
 				if (
 					claim.state === "uncertain" &&
 					claim.parentRootSessionId !== undefined &&
-					claim.authorityRef === undefined &&
-					claim.substrateProof === undefined
+					claim.authorityRef === undefined
 				) {
+					if (claim.substrateProof !== undefined) {
+						await this.#closeSpawnAuthority(claim.lifecycleIdentity);
+						continue;
+					}
 					await this.#recoverNoProofParentLaunch(claim);
 					continue;
 				}
@@ -5255,9 +5258,16 @@ export class Broker {
 					!authority &&
 					claim.parentRootSessionId !== undefined &&
 					claim.authorityRef === undefined &&
-					claim.substrateProof === undefined &&
 					(claim.state === "substrate_starting" || claim.state === "uncertain")
 				) {
+					if (claim.substrateProof !== undefined) {
+						try {
+							await this.#closeSpawnAuthority(claim.lifecycleIdentity);
+						} catch {
+							// One authority's reap failure never blocks the remaining scan.
+						}
+						continue;
+					}
 					await this.#recoverNoProofParentLaunch(claim);
 					continue;
 				}
