@@ -9,6 +9,7 @@ import {
 } from "@gajae-code/ai/core";
 import {
 	Container,
+	Ellipsis,
 	fuzzyFilter,
 	fuzzyMatch,
 	getKeybindings,
@@ -82,13 +83,23 @@ import {
 } from "../../thinking";
 import { getTabBarTheme } from "../shared";
 import { DynamicBorder } from "./dynamic-border";
+import { modelCursor } from "./model-cursor";
 import type { SmartRoutingIntent } from "./smart-routing-panel";
 import { SmartRoutingPanelComponent } from "./smart-routing-panel";
+
+function roleBadge(role: GjcModelAssignmentTargetId, padded = false): string {
+	const info = GJC_MODEL_ASSIGNMENT_TARGETS[role];
+	const tag = info.tag ?? role.toUpperCase();
+	return makeInvertedBadge(padded ? tag.padEnd(9) : tag, role === "image" ? "mdLink" : (info.color ?? "muted"));
+}
 
 function makeInvertedBadge(label: string, color: ThemeColor): string {
 	const fgAnsi = theme.getFgAnsi(color);
 	const bgAnsi = fgAnsi.replace(/\x1b\[38;/g, "\x1b[48;");
-	return `${bgAnsi}\x1b[30m ${label} \x1b[39m\x1b[49m`;
+	if (bgAnsi === fgAnsi) return theme.inverse(` ${label} `);
+	const rgb = Bun.color(theme.getSvgPalette()[color], "{rgb}");
+	const dark = rgb && 0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b < 115;
+	return `${bgAnsi}${dark ? "\x1b[97m" : "\x1b[30m"} ${label} \x1b[39m\x1b[49m`;
 }
 
 function normalizeSearchText(value: string): string {
@@ -659,7 +670,19 @@ export class ModelSelectorComponent extends Container {
 
 	// Preset landing state
 	#viewMode: ModelSelectorViewMode = "presets";
+	/** True for the general roles-first model browser (not temporary pickers or scoped presets). */
+	#rolesFirst = false;
+	#browseFocused = false;
+	/** Updated by render(width); true when the wide two-pane browser layout is active. */
+	#wideBrowser = false;
+	#browserMeasured = false;
+	#selectedMenuChild = 0;
+	#browserPageSize = MODEL_PAGE_SIZE;
+	#railPageSize = 1;
+	#selectionByTab = new Map<string, ModelItem | CanonicalModelItem>();
 	#presetCursor: number = 0;
+	#presetCursorMovedByUser = false;
+	#presetAvailabilitySettled = false;
 	#expandedPresetProviderId?: string;
 	#previewProfileName?: string;
 	#presetScopeMenuOpen: boolean = false;
@@ -753,6 +776,13 @@ export class ModelSelectorComponent extends Container {
 		this.#onSelectCallback = onSelect;
 		this.#onCancelCallback = onCancel;
 		this.#temporaryOnly = options?.temporaryOnly ?? false;
+		this.#rolesFirst =
+			options?.rolesFirst === true &&
+			options?.smartRoutingOnly !== true &&
+			!this.#temporaryOnly &&
+			!options?.initialSearchInput;
+		// Route keys delivered before the first render using the current terminal width.
+		if (this.#rolesFirst) this.#wideBrowser = (this.#tui.terminal?.columns ?? 0) >= 90;
 		this.#authSessionId = options?.sessionId;
 		this.#smartRoutingPreviewBuilder = options?.smartRoutingPreview;
 		this.#smartRoutingDiscardPreview = options?.smartRoutingDiscardPreview;
@@ -789,8 +819,12 @@ export class ModelSelectorComponent extends Container {
 					? this.#isFastForProvider(this.#currentModel.provider, modelSupportsServiceTier(this.#currentModel))
 					: false);
 		const initialSearchInput = options?.initialSearchInput;
-		if (options?.rolesFirst && !options.smartRoutingOnly && !this.#temporaryOnly && !initialSearchInput) {
-			this.#providers = [{ id: ROLES_TAB, label: "Roles" }, ...STATIC_PROVIDER_TABS];
+		if (this.#rolesFirst) {
+			this.#providers = [
+				{ id: ROLES_TAB, label: "Roles" },
+				...STATIC_PROVIDER_TABS,
+				{ id: RECENT_TAB, label: "Recent" },
+			];
 		}
 		this.#smartRoutingOnly = options?.smartRoutingOnly === true;
 		this.#viewMode = this.#smartRoutingOnly
@@ -1306,6 +1340,14 @@ export class ModelSelectorComponent extends Container {
 		this.#filterModels(this.#searchInput.getValue(), selected);
 	}
 
+	#refreshSelectedProviderInBackground(): void {
+		void this.#refreshSelectedProvider().catch(error => {
+			this.#errorMessage = error instanceof Error ? error.message : String(error);
+			this.#updateList();
+			this.#requestRender();
+		});
+	}
+
 	#refreshCatalogView(): boolean {
 		const previousView = this.#captureViewSnapshot();
 		try {
@@ -1333,6 +1375,7 @@ export class ModelSelectorComponent extends Container {
 		for (const item of models) {
 			providerSet.add(item.provider);
 		}
+		const available = this.#rolesFirst ? this.#availableProviderIds(providerSet) : new Set<string>();
 		for (const provider of this.#modelRegistry.getDiscoverableProviders()) {
 			providerSet.add(provider);
 		}
@@ -1340,25 +1383,28 @@ export class ModelSelectorComponent extends Container {
 		for (const provider of providerSet) {
 			providerAuthStateById.set(provider, this.#resolveProviderAuthState(provider));
 		}
-		const sortedProviderIds = Array.from(providerSet).sort((left, right) =>
-			compareRankedProviders(
-				{
-					id: left,
-					label: formatProviderTabLabel(left),
-					authState: providerAuthStateById.get(left) ?? "none",
-				},
-				{
-					id: right,
-					label: formatProviderTabLabel(right),
-					authState: providerAuthStateById.get(right) ?? "none",
-				},
-			),
+		const sortedProviderIds = Array.from(providerSet).sort(
+			(left, right) =>
+				Number(available.has(right)) - Number(available.has(left)) ||
+				compareRankedProviders(
+					{
+						id: left,
+						label: formatProviderTabLabel(left),
+						authState: providerAuthStateById.get(left) ?? "none",
+					},
+					{
+						id: right,
+						label: formatProviderTabLabel(right),
+						authState: providerAuthStateById.get(right) ?? "none",
+					},
+				),
 		);
 		this.#providers = [...STATIC_PROVIDER_TABS, ...sortedProviderIds.map(createProviderTab)];
 		if (!this.#temporaryOnly) {
 			this.#providers[0] = { id: ALL_TAB, label: "All models" };
 			this.#providers.unshift({ id: ROLES_TAB, label: "Roles" });
-			this.#providers.push({ id: RECENT_TAB, label: "Recent" });
+			if (this.#rolesFirst) this.#providers.splice(2, 0, { id: RECENT_TAB, label: "Recent" });
+			else this.#providers.push({ id: RECENT_TAB, label: "Recent" });
 		}
 		const activeIndex = this.#providers.findIndex(tab => tab.id === activeTabId);
 		this.#activeTabIndex =
@@ -1430,6 +1476,7 @@ export class ModelSelectorComponent extends Container {
 		const tabs: Tab[] = this.#providers.map(provider => ({ id: provider.id, label: provider.label }));
 		const tabBar = new TabBar("Models", tabs, getTabBarTheme(), this.#activeTabIndex);
 		tabBar.onTabChange = (_tab, index) => {
+			this.#rememberModelSelection();
 			this.#pickerEffort = undefined;
 			this.#activeTabIndex = index;
 			if (this.#getActiveTabId() === ROLES_TAB && (this.#assigningRole || this.#roleEditRequest)) {
@@ -1437,29 +1484,41 @@ export class ModelSelectorComponent extends Container {
 				return;
 			}
 			this.#selectedIndex = 0;
-			this.#applyTabFilter();
-			void this.#refreshSelectedProvider().catch(error => {
-				this.#errorMessage = error instanceof Error ? error.message : String(error);
-				this.#updateList();
-				this.#requestRender();
-			});
+			this.#filterModels(this.#searchInput.getValue(), this.#selectionByTab.get(this.#getActiveTabId()));
+			this.#refreshSelectedProviderInBackground();
 		};
 		this.#tabBar = tabBar;
 		this.#headerContainer.addChild({
 			invalidate() {},
 			render: width => {
-				const pickingRole = this.#assigningRole ?? this.#roleEditRequest?.role.name;
+				const pickingRole =
+					this.#getActiveTabId() === ROLES_TAB
+						? undefined
+						: (this.#assigningRole ?? this.#roleEditRequest?.role.name);
 				const displayedPickingRole = pickingRole ? cleanRoleText(pickingRole) : undefined;
-				const title = displayedPickingRole
-					? `Assign ${displayedPickingRole}`
-					: this.#temporaryOnly
-						? "Session model"
-						: "Models";
+				const title = this.#temporaryOnly ? "Session model" : "Models";
 				const presetLabel = this.#getActivePresetLabel();
 				const preset = presetLabel ? ` · Preset: ${presetLabel}` : "";
+				if (displayedPickingRole) {
+					const target = GJC_MODEL_ASSIGNMENT_TARGET_IDS.find(id => id === pickingRole);
+					const badge = target ? roleBadge(target) : makeInvertedBadge(displayedPickingRole, "muted");
+					const prefix = theme.fg("accent", "Assign");
+					const assignment = `${this.#rolesFirst ? theme.bold(prefix) : prefix}${badge}· `;
+					if (!this.#rolesFirst)
+						return [
+							truncateToWidth(`${assignment}${this.#getActiveTab().label}${theme.fg("dim", preset)}`, width),
+						];
+					const index = this.#roleEditRequest?.index ?? 0;
+					const slot =
+						index === 0 ? "primary model" : `${pickingRole === "image" ? "alternative" : "retry"} ${index}`;
+					return [
+						truncateToWidth(`${assignment}${slot}`, width),
+						truncateToWidth(`${this.#getActiveTab().label}${theme.fg("dim", preset)}`, width),
+					];
+				}
 				return [
 					truncateToWidth(
-						`${theme.fg("accent", title)} · ${this.#getActiveTab().label} · Tab scope${theme.fg("dim", preset)}`,
+						`${theme.fg("accent", title)} · ${this.#getActiveTab().label}${theme.fg("dim", preset)}`,
 						width,
 					),
 				];
@@ -1467,7 +1526,27 @@ export class ModelSelectorComponent extends Container {
 		});
 	}
 
+	#browserFrameHeight(): number {
+		const rows = this.#tui.terminal?.rows || 26;
+		return Math.max(6, Math.min(22, rows - 4));
+	}
+
+	#padPaneLines(lines: string[], height: number, width: number, footer: string[] = []): string[] {
+		const padded = lines.slice(0, height).map(line => truncateToWidth(line, width));
+		const visibleFooter = footer.slice(0, height - padded.length);
+		while (padded.length + visibleFooter.length < height) padded.push("");
+		return padded.concat(visibleFooter.map(line => truncateToWidth(line, width)));
+	}
+
 	#renderBrowser(width: number): string[] {
+		if (!this.#rolesFirst) return this.#renderLegacyBrowser(width);
+		return this.#renderRolesFirstBrowser(width);
+	}
+
+	#renderLegacyBrowser(width: number): string[] {
+		this.#wideBrowser = false;
+		this.#browseFocused = false;
+		this.#browserPageSize = MODEL_PAGE_SIZE;
 		const rail = !this.#temporaryOnly && width >= 90 ? 21 : 0;
 		const bodyWidth = width - rail;
 		const border = new DynamicBorder().render(width);
@@ -1478,19 +1557,19 @@ export class ModelSelectorComponent extends Container {
 				? this.#renderRoles(bodyWidth)
 				: [...this.#searchInput.render(bodyWidth), ...this.#listContainer.render(bodyWidth)]),
 		];
+		if (this.#scopedModels.length)
+			body.push(theme.fg("warning", truncateToWidth("Showing models from --models scope", bodyWidth)));
 		if (!roles && !this.#pendingActionItem && !this.#pendingThinkingChoice) {
 			const hint = this.#temporaryOnly ? "Enter switch · Alt+←/→ effort" : "Enter assign";
 			const picking = this.#assigningRole || this.#roleEditRequest;
 			const extra = this.#temporaryOnly ? "" : " · Ctrl+V image · Ctrl+R reasoning · Ctrl+P pin";
 			for (const line of this.#wrapHintText(
-				`${hint} · Esc ${picking ? "back" : "cancel"} · ↑↓ move · PgUp/PgDn page · @role filter${extra}`,
+				`${hint} · Esc ${picking ? "back" : "cancel"} · ↑↓ move · Tab next category · PgUp/PgDn page · @role filter${extra}`,
 				bodyWidth,
 			)) {
 				body.push(theme.fg("dim", line));
 			}
 		}
-		if (this.#scopedModels.length)
-			body.push(theme.fg("warning", truncateToWidth("Showing models from --models scope", bodyWidth)));
 		if (rail) {
 			const count = Math.max(6, body.length - 1);
 			const start = Math.max(
@@ -1503,7 +1582,7 @@ export class ModelSelectorComponent extends Container {
 					.slice(start, start + count)
 					.map((tab, i) =>
 						i + start === this.#activeTabIndex
-							? theme.fg("accent", `› ${tab.label}`)
+							? theme.fg("accent", `${modelCursor()} ${tab.label}`)
 							: theme.fg("dim", `  ${tab.label}`),
 					),
 			];
@@ -1513,6 +1592,323 @@ export class ModelSelectorComponent extends Container {
 			}
 		}
 		return [...border, ...body, ...border];
+	}
+
+	#renderRolesFirstBrowser(width: number): string[] {
+		this.#browserMeasured = true;
+		const totalHeight = this.#browserFrameHeight();
+		const bodyHeight = totalHeight - 2;
+		const wide = width >= 90;
+		this.#wideBrowser = wide;
+		if (!wide) this.#browseFocused = false;
+		const rail = wide ? 21 : 0;
+		const bodyWidth = Math.max(1, width - rail);
+		const border = new DynamicBorder().render(width);
+		const scopeLines = this.#scopedModels.length
+			? [theme.fg("warning", truncateToWidth("Showing models from --models scope", bodyWidth))]
+			: [];
+		const browseHintLines = this.#browseFocused
+			? this.#wrapHintText("↑↓ preview · →/Enter open · Tab/Shift+Tab next/prev · F2 presets · Esc back", bodyWidth)
+			: [];
+		let body: string[];
+
+		if (this.#viewMode === "presets") {
+			const frameFooter = [...scopeLines, ...browseHintLines];
+			const paneHeight = Math.max(0, bodyHeight - frameFooter.length);
+			const paneLines = this.#renderPresetPane(bodyWidth, paneHeight);
+			body = [...scopeLines, ...paneLines, ...browseHintLines];
+		} else {
+			const headerLines = this.#headerContainer.render(bodyWidth).map(line => truncateToWidth(line, bodyWidth));
+			if (headerLines.length === 0) headerLines.push("");
+
+			if (this.#getActiveTabId() === ROLES_TAB) {
+				const rolesHeight = Math.max(
+					1,
+					bodyHeight - headerLines.length - scopeLines.length - browseHintLines.length,
+				);
+				const rolesLines = this.#renderRolesBounded(bodyWidth, rolesHeight);
+				body = [...headerLines, ...scopeLines, ...rolesLines, ...browseHintLines];
+			} else {
+				const searchFocused = !this.#browseFocused && !this.#pendingActionItem && !this.#pendingThinkingChoice;
+				const searchLines = this.#renderSearchLine(bodyWidth, searchFocused);
+				const hints = this.#browseFocused
+					? browseHintLines
+					: this.#pendingActionItem || this.#pendingThinkingChoice
+						? this.#wrapHintText("↑↓ move · Enter select · Esc back", bodyWidth)
+						: this.#renderModelHintLines(bodyWidth);
+				const minRows = this.#pinnedCompare && !this.#pendingActionItem && !this.#pendingThinkingChoice ? 2 : 1;
+				const footerBudget = Math.max(0, bodyHeight - headerLines.length - searchLines.length - minRows);
+				const footerLines =
+					hints.length + scopeLines.length <= footerBudget
+						? [...scopeLines, ...hints]
+						: hints.slice(0, footerBudget);
+				const contentHeight = Math.max(
+					1,
+					bodyHeight - headerLines.length - searchLines.length - footerLines.length,
+				);
+				const listLines = this.#renderModelListBounded(bodyWidth, contentHeight);
+				body = [
+					...headerLines,
+					...searchLines,
+					...this.#padPaneLines(listLines, contentHeight, bodyWidth),
+					...footerLines,
+				];
+			}
+		}
+
+		const bodyLines = this.#padPaneLines(body, bodyHeight, bodyWidth);
+		if (rail > 0) {
+			const railLines = this.#renderBrowseRail(bodyHeight);
+			for (let i = 0; i < bodyHeight; i++) {
+				const railLine = truncateToWidth(railLines[i] ?? "", rail - 2);
+				const separator = `${railLine}${" ".repeat(Math.max(0, rail - 2 - visibleWidth(railLine)))}${theme.fg("dim", "│ ")}`;
+				bodyLines[i] = `${separator}${truncateToWidth(bodyLines[i] ?? "", bodyWidth)}`;
+			}
+		}
+		return [...border, ...bodyLines, ...border];
+	}
+
+	#renderSearchLine(width: number, active: boolean): string[] {
+		if (active) return this.#searchInput.render(width).map(line => truncateToWidth(line, width));
+		const value = sanitizeText(this.#searchInput.getValue()).replace(/\s+/g, " ");
+		return [truncateToWidth(`${theme.fg("dim", "> ")}${value}`, width)];
+	}
+
+	#renderModelHintLines(width: number): string[] {
+		const picking = this.#assigningRole || this.#roleEditRequest;
+		const tokens = [
+			...(this.#wideBrowser ? ["← Browse", "Tab/Shift+Tab next/prev"] : ["←/→ category", "Tab next category"]),
+			"↑↓ move",
+			"Enter assign",
+			`Esc ${picking ? "back" : "cancel"}`,
+			"PgUp/PgDn page",
+			"F2 presets",
+			"@role filter",
+			"Ctrl+V image",
+			"Ctrl+R reasoning",
+			"Ctrl+P pin",
+		];
+		return this.#wrapHintText(tokens.join(" · "), width);
+	}
+
+	#renderBrowseRail(height: number): string[] {
+		const items = this.#browseItems();
+		const activeIndex = this.#browseIndex(items);
+		const categories = items
+			.map((item, index) => ({ item, index }))
+			.filter(({ item }) => !(typeof item.tab === "number" && this.#providers[item.tab]?.providerId));
+		const providers = items
+			.map((item, index) => ({ item, index }))
+			.filter(({ item }) => typeof item.tab === "number" && Boolean(this.#providers[item.tab]?.providerId));
+		const entries: Array<
+			{ kind: "header"; label: string } | { kind: "item"; index: number; label: string; available: boolean }
+		> = [
+			{ kind: "header", label: "Browse" },
+			...categories.map(({ item, index }) => ({
+				kind: "item" as const,
+				index,
+				label: item.label,
+				available: item.available,
+			})),
+			{ kind: "header", label: "Providers" },
+			...providers.map(({ item, index }) => ({
+				kind: "item" as const,
+				index,
+				label: item.label,
+				available: item.available,
+			})),
+		];
+		const visibleHeight = Math.max(1, Math.floor(height));
+		let start = 0;
+		if (entries.length > visibleHeight) {
+			const activeEntry = Math.max(
+				0,
+				entries.findIndex(entry => entry.kind === "item" && entry.index === activeIndex),
+			);
+			start = Math.max(0, Math.min(activeEntry - Math.floor(visibleHeight / 2), entries.length - visibleHeight));
+		}
+		const lines: string[] = [];
+		const visibleEntries = entries.slice(start, start + visibleHeight);
+		this.#railPageSize = Math.max(1, visibleEntries.filter(entry => entry.kind === "item").length);
+		for (const entry of visibleEntries) {
+			if (entry.kind === "header") {
+				lines.push(theme.fg("muted", truncateToWidth(entry.label, 19)));
+				continue;
+			}
+			const active = entry.index === activeIndex;
+			const cursor = active && this.#browseFocused ? theme.fg("accent", `${modelCursor()} `) : "  ";
+			const labelColor = !entry.available ? "dim" : active ? "accent" : "text";
+			const label = theme.fg(labelColor, truncateToWidth(entry.label, 17));
+			lines.push(`${cursor}${active ? theme.bold(label) : label}`);
+		}
+		while (lines.length < visibleHeight) lines.push("");
+		return lines;
+	}
+
+	#renderModelListBounded(width: number, height: number): string[] {
+		if (this.#pendingActionItem || this.#pendingThinkingChoice) {
+			// Measure wrapped rows before the selection; a custom cursor can be empty or match a label.
+			const lines: string[] = [];
+			let selected = 0;
+			for (const [index, child] of this.#listContainer.children.entries()) {
+				if (index === this.#selectedMenuChild) selected = lines.length;
+				lines.push(...child.render(width));
+			}
+			const start = Math.max(0, Math.min(selected - Math.floor(height / 2), lines.length - height));
+			return lines.slice(start, start + height);
+		}
+		const visible = this.#isCanonicalTab() ? this.#filteredCanonicalModels : this.#filteredModels;
+		const total = visible.length;
+		const measure = (pageSize: number): string[] => {
+			this.#browserPageSize = pageSize;
+			this.#updateList();
+			return this.#listContainer.render(width);
+		};
+		if (total === 0) {
+			const lines = measure(Math.max(1, height));
+			return lines;
+		}
+		let pageSize = 1;
+		let lines = measure(pageSize);
+		const overhead = Math.max(0, lines.length - 1);
+		pageSize = Math.max(1, height - overhead);
+		if (pageSize !== this.#browserPageSize) lines = measure(pageSize);
+		while (lines.length > height && pageSize > 1) {
+			pageSize--;
+			lines = measure(pageSize);
+		}
+		// When only the selected row fits, prioritize the comparison over static details.
+		if (lines.length > height && this.#pinnedCompare && !this.#errorMessage && height >= 2) {
+			const selected = this.#getSelectedItem()?.model;
+			if (selected) {
+				const summary = (model: Model) =>
+					`${model.contextWindow} ctx · ${model.maxTokens} out · $/1M ${model.cost?.input ?? "?"} in / ${model.cost?.output ?? "?"} out`;
+				if (height < 4) {
+					const compact = (model: Model, title: string) => {
+						const name = truncateToWidth(sanitizeText(modelIdentity(model)), Math.max(8, Math.floor(width / 3)));
+						return `${title}: ${name} · ${summary(model)}`;
+					};
+					const cursor = height === 2 && !this.#browseFocused ? theme.fg("accent", `${modelCursor()} `) : "";
+					return [
+						...(height === 3 ? [lines[0]] : []),
+						compact(this.#pinnedCompare, "Pinned"),
+						cursor + compact(selected, "Current"),
+					];
+				}
+				return [
+					lines[0],
+					theme.fg("muted", `Pinned comparison: ${sanitizeText(modelIdentity(this.#pinnedCompare))}`),
+					`Pinned: ${summary(this.#pinnedCompare)}`,
+					`Current: ${summary(selected)}`,
+				];
+			}
+		}
+		return lines;
+	}
+
+	#renderRolesBounded(width: number, height: number): string[] {
+		const paneHeight = Math.max(0, Math.floor(height));
+		if (paneHeight === 0) return [];
+		const rows = this.#roleRows();
+		if (rows.length === 0) {
+			return this.#padPaneLines(
+				[
+					theme.fg("muted", truncateToWidth("   Role       Model / thinking", width)),
+					theme.fg("muted", truncateToWidth("No roles", width)),
+				],
+				paneHeight,
+				width,
+			);
+		}
+		this.#roleIndex = Math.max(0, Math.min(this.#roleIndex, rows.length - 1));
+		const selectedRow = rows[this.#roleIndex];
+		const image = selectedRow?.role.name === "image";
+		const cycle = [...(this.#settings.getGlobal("cycleOrder") ?? ["default"])];
+		const limit = this.#settings.getGlobal("compaction.thresholdTokens") ?? -1;
+		const tail: string[] = [
+			theme.fg("dim", truncateToWidth(`Cycle: ${cleanRoleText(cycle.join(" > ")) || "none"}`, width)),
+			theme.fg("dim", truncateToWidth(`Compaction: ${limit < 0 ? "default" : `${limit} tokens`}`, width)),
+		];
+		if (this.#newRoleName !== undefined) {
+			return this.#padPaneLines(
+				[
+					theme.fg("accent", `New role: ${this.#newRoleName}_`),
+					...(this.#roleNotice ? [theme.fg("warning", this.#roleNotice)] : []),
+				],
+				paneHeight,
+				width,
+				[theme.fg("dim", "Enter pick · Esc cancel")],
+			);
+		}
+		if (this.#roleNotice) tail.push(theme.fg("warning", truncateToWidth(this.#roleNotice, width)));
+		if (image) {
+			tail.push(
+				theme.fg("dim", truncateToWidth("Image: skip unavailable models only; no retry on request failure", width)),
+			);
+		}
+		const hintLines = this.#browseFocused ? [] : this.#renderRoleHintLines(width, image);
+		const hintReserve = Math.min(hintLines.length, Math.max(0, paneHeight - 1 - tail.length - 3));
+		const rowsBudget = Math.max(1, paneHeight - 1 - tail.length - hintReserve);
+		let visibleRows = Math.min(rows.length, rowsBudget);
+		let indicator = "";
+		if (visibleRows < rows.length && rowsBudget > 1) {
+			visibleRows = rowsBudget - 1;
+			indicator = theme.fg("dim", truncateToWidth(`  (${this.#roleIndex + 1}/${rows.length})`, width));
+		}
+		this.#browserPageSize = visibleRows;
+		const start = Math.max(0, Math.min(this.#roleIndex - Math.floor(visibleRows / 2), rows.length - visibleRows));
+		const end = Math.min(rows.length, start + visibleRows);
+		const lines: string[] = [theme.fg("muted", truncateToWidth("   Role       Model / thinking", width))];
+		for (let i = start; i < end; i++) {
+			const row = rows[i];
+			if (!row) continue;
+			const selected = i === this.#roleIndex && !this.#browseFocused;
+			lines.push(this.#renderRoleRow(row, selected, width));
+		}
+		if (indicator) lines.push(indicator);
+		lines.push(...tail);
+		return this.#padPaneLines(lines, paneHeight, width, hintLines);
+	}
+
+	#renderRoleRow({ role, index }: ModelRoleRow, selected: boolean, width: number): string {
+		const gutter = selected ? theme.fg("accent", truncateToWidth(modelCursor(), 2, Ellipsis.Omit, true)) : "  ";
+		const target = GJC_MODEL_ASSIGNMENT_TARGET_IDS.find(id => id === role.name);
+		const name = index > 0 ? `  ${role.name === "image" ? "alt" : "retry"} ${index}` : cleanRoleText(role.name);
+		const badge = target && index === 0 ? roleBadge(target, true) : truncateToWidth(name, 11);
+		const pad = " ".repeat(12 - visibleWidth(badge));
+		const color = selected ? "accent" : "text";
+		const binding =
+			index === 0
+				? this.#formatRoleBindingFor(role, width, color)
+				: this.#formatRoleChainEntry(role, index, width, color);
+		const label =
+			index > 0
+				? binding
+				: binding === "unset"
+					? "Unassigned"
+					: /^inherits default(?: \([^)]+\))?$/.test(binding)
+						? `Auto · ${binding}`
+						: binding;
+		return truncateToWidth(`${gutter}${badge}${pad}${label}`, width);
+	}
+
+	#renderRoleHintLines(width: number, image: boolean): string[] {
+		const tokens = [
+			...(this.#wideBrowser ? ["← Browse", "Tab/Shift+Tab next/prev"] : ["←/→ category", "Tab next category"]),
+			"↑↓ move",
+			"Enter pick",
+			image ? "f add alternative" : "f add retry",
+			"t thinking",
+			"x clear",
+			"[ ] reorder",
+			"c cycle membership",
+			"l compaction limit",
+			"n new role",
+			"F2 presets",
+			"Esc cancel",
+			"Type to search all",
+		];
+		return this.#wrapHintText(tokens.join(" · "), width);
 	}
 
 	#wrapHintText(text: string, width: number): string[] {
@@ -1540,7 +1936,7 @@ export class ModelSelectorComponent extends Container {
 		const rows = this.#roleRows();
 		if (rows.length === 0) {
 			return [
-				theme.fg("muted", truncateToWidth("  Role       Model / thinking", width)),
+				theme.fg("muted", truncateToWidth("   Role       Model / thinking", width)),
 				theme.fg("muted", truncateToWidth("No roles", width)),
 			];
 		}
@@ -1548,33 +1944,12 @@ export class ModelSelectorComponent extends Container {
 		const maxVisible = 12;
 		const start = Math.max(0, Math.min(this.#roleIndex - Math.floor(maxVisible / 2), rows.length - maxVisible));
 		const end = Math.min(rows.length, start + maxVisible);
-		const lines: string[] = [theme.fg("muted", truncateToWidth("  Role       Model / thinking", width))];
+		const lines: string[] = [theme.fg("muted", truncateToWidth("   Role       Model / thinking", width))];
 		for (let i = start; i < end; i++) {
 			const row = rows[i];
 			if (!row) continue;
 			const selected = i === this.#roleIndex;
-			const binding =
-				row.index === 0 ? this.#formatRoleBindingFor(row.role) : this.#formatRoleChainEntry(row.role, row.index);
-			const label =
-				row.index > 0
-					? binding
-					: binding === "unset"
-						? "Unassigned"
-						: binding.startsWith("inherits")
-							? `Auto · ${binding}`
-							: binding;
-			const rawLabel =
-				row.index === 0
-					? cleanRoleText(row.role.name)
-					: `  ${row.role.name === "image" ? "alt" : "retry"} ${row.index}`;
-			const roleLabel = truncateToWidth(rawLabel, 11);
-			const pad = " ".repeat(Math.max(1, 11 - visibleWidth(roleLabel)));
-			lines.push(
-				theme.fg(
-					selected ? "accent" : "text",
-					truncateToWidth(`${selected ? "›" : " "} ${roleLabel}${pad}${label}`, width),
-				),
-			);
+			lines.push(this.#renderRoleRow(row, selected, width));
 		}
 		if (rows.length > maxVisible) {
 			lines.push(theme.fg("dim", truncateToWidth(`  (${this.#roleIndex + 1}/${rows.length})`, width)));
@@ -1622,13 +1997,18 @@ export class ModelSelectorComponent extends Container {
 		return lines;
 	}
 
-	#returnToRoles(): void {
+	#clearRoleEditState(): void {
 		this.#assigningRole = undefined;
 		this.#roleEditRequest = undefined;
 		this.#preselectModelIdentity = undefined;
 		this.#newRoleName = undefined;
 		this.#roleNotice = "";
 		this.#imageRoleFilter = false;
+	}
+
+	#returnToRoles(): void {
+		this.#browseFocused = false;
+		this.#clearRoleEditState();
 		this.#imageInputFilter = false;
 		this.#reasoningFilter = false;
 		this.#pinnedCompare = undefined;
@@ -1641,6 +2021,7 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#openAllModels(role?: GjcModelAssignmentTargetId): void {
+		this.#browseFocused = false;
 		this.#assigningRole = role;
 		this.#roleEditRequest = undefined;
 		this.#newRoleName = undefined;
@@ -1670,6 +2051,7 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#openRoleChainPicker(role: ModelRoleTarget, index: number, append: boolean): void {
+		this.#browseFocused = false;
 		this.#roleNotice = "";
 		const existing = this.#effectiveRoleChain(role);
 		const existingGlobal = this.#globalRoleChain(role);
@@ -1985,6 +2367,89 @@ export class ModelSelectorComponent extends Container {
 		return this.#getActiveTabId() === CANONICAL_TAB;
 	}
 
+	#hasRecentBrowseCandidates(): boolean {
+		const { mruIndex } = this.#buildSortContext();
+		return this.#allModels.some(item => mruIndex.has(item.selector));
+	}
+
+	#availableProviderIds(providersWithModels: Set<string>): Set<string> {
+		const available = new Set<string>();
+		for (const provider of providersWithModels) {
+			if (this.#providerDisplayState(provider, true) === "valid") available.add(provider);
+		}
+		return available;
+	}
+
+	#providerDisplayState(
+		providerId: string,
+		hasModel = this.#allModels.some(item => item.provider === providerId),
+	): ProviderAuthState {
+		const auth = this.#resolveProviderAuthState(providerId);
+		if (auth !== "valid" && auth !== "configured") return auth;
+		const discovery = this.#modelRegistry.getProviderDiscoveryState?.(providerId);
+		if (discovery?.status === "unavailable" || discovery?.status === "unauthenticated") return "invalid";
+		// Keyless local providers count as configured even without a running service.
+		return hasModel ? "valid" : "none";
+	}
+
+	#browseItems(): { label: string; tab: number | "presets"; available: boolean }[] {
+		const items: { label: string; tab: number | "presets"; available: boolean }[] = [];
+		const tabIndex = (id: string) => this.#providers.findIndex(tab => tab.id === id);
+		const rolesIndex = tabIndex(ROLES_TAB);
+		if (rolesIndex >= 0) items.push({ label: "Roles", tab: rolesIndex, available: true });
+		items.push({ label: "Presets", tab: "presets", available: true });
+		const allIndex = tabIndex(ALL_TAB);
+		if (allIndex >= 0) items.push({ label: "All models", tab: allIndex, available: true });
+		const recentIndex = tabIndex(RECENT_TAB);
+		if (recentIndex >= 0) {
+			items.push({ label: "Recent", tab: recentIndex, available: this.#hasRecentBrowseCandidates() });
+		}
+		const canonicalIndex = tabIndex(CANONICAL_TAB);
+		if (canonicalIndex >= 0) {
+			items.push({ label: "Canonical", tab: canonicalIndex, available: this.#canonicalModels.length > 0 });
+		}
+		for (let index = 0; index < this.#providers.length; index++) {
+			const provider = this.#providers[index];
+			if (!provider?.providerId) continue;
+			const state = this.#providerDisplayState(provider.providerId);
+			items.push({
+				label: `${provider.label}${state === "checking" ? "…" : ""}`,
+				tab: index,
+				available: state === "valid",
+			});
+		}
+		return items;
+	}
+
+	#browseIndex(items = this.#browseItems()): number {
+		if (items.length === 0) return 0;
+		if (this.#viewMode === "presets") {
+			const presetsIndex = items.findIndex(item => item.tab === "presets");
+			return presetsIndex >= 0 ? presetsIndex : 0;
+		}
+		const index = items.findIndex(item => typeof item.tab === "number" && item.tab === this.#activeTabIndex);
+		return index >= 0 ? index : 0;
+	}
+
+	#rememberModelSelection(): void {
+		if (this.#viewMode !== "models") return;
+		const tabId = this.#getActiveTabId();
+		if (tabId === ROLES_TAB) return;
+		const item = this.#getSelectedItem();
+		if (item) this.#selectionByTab.set(tabId, item);
+	}
+
+	#restoreModelSelection(tabId: string): void {
+		const stored = this.#selectionByTab.get(tabId);
+		const visible = tabId === CANONICAL_TAB ? this.#filteredCanonicalModels : this.#filteredModels;
+		this.#selectedIndex = stored
+			? Math.max(
+					0,
+					visible.findIndex(item => item.selector === stored.selector && modelsAreEqual(item.model, stored.model)),
+				)
+			: 0;
+	}
+
 	#filterModels(query: string, previous?: ModelItem | CanonicalModelItem): void {
 		const activeTabId = this.#getActiveTabId();
 		const activeProviderId = this.#getActiveProviderId();
@@ -2072,6 +2537,12 @@ export class ModelSelectorComponent extends Container {
 			this.#filteredCanonicalModels = baseCanonicalModels;
 		}
 
+		if (this.#rolesFirst && activeTabId === ALL_TAB) {
+			// Stable partition after search ranking; Recent keeps its usage order.
+			const providers = new Set(this.#filteredModels.map(item => item.provider));
+			const available = this.#availableProviderIds(providers);
+			this.#filteredModels.sort((a, b) => Number(available.has(b.provider)) - Number(available.has(a.provider)));
+		}
 		const visible = isCanonicalTab ? this.#filteredCanonicalModels : this.#filteredModels;
 		if (previous) {
 			const index = visible.findIndex(
@@ -2217,7 +2688,17 @@ export class ModelSelectorComponent extends Container {
 
 	#getPresetRows(): PresetLandingRow[] {
 		const rows: PresetLandingRow[] = [];
-		for (const [groupId, profiles] of this.#getPresetGroups()) {
+		const groups = [...this.#getPresetGroups()];
+		if (this.#rolesFirst) {
+			groups.sort((a, b) => Number(this.#isPresetGroupUsable(b[1])) - Number(this.#isPresetGroupUsable(a[1])));
+		}
+		for (const [groupId, groupProfiles] of groups) {
+			const profiles =
+				this.#rolesFirst && this.#expandedPresetProviderId === groupId
+					? [...groupProfiles].sort(
+							(a, b) => Number(this.#isPresetAuthenticated(b)) - Number(this.#isPresetAuthenticated(a)),
+						)
+					: groupProfiles;
 			rows.push({ kind: "group", groupId, profiles });
 			if (this.#expandedPresetProviderId === groupId) {
 				for (const profile of profiles) rows.push({ kind: "profile", groupId, profile });
@@ -2422,10 +2903,14 @@ export class ModelSelectorComponent extends Container {
 
 	async #refreshProviderAuth(): Promise<void> {
 		const refreshGeneration = ++this.#providerAuthRefreshGeneration;
+		// Credential and provider policy changes need not emit a catalog event.
+		if (this.#rolesFirst && this.#catalogLoaded && this.#viewMode === "presets") this.#refreshCatalogView();
+		const previousSelection = this.#rolesFirst ? this.#capturePresetSelectionIdentity() : undefined;
 		this.#providerAuthById = new Map();
 		this.#credentiallessProviders = new Set();
 		this.#bareProfileAuthByName = new Map();
 		this.#profileAuthByName = new Map();
+		if (this.#rolesFirst) this.#restorePresetCursor(previousSelection);
 		const availableModels = this.#getProfileAvailableModels();
 		const resolutionRegistry = this.#createProfileResolutionRegistry(availableModels);
 		const providers = new Set<string>();
@@ -2537,12 +3022,22 @@ export class ModelSelectorComponent extends Container {
 				refreshGeneration !== this.#providerAuthRefreshGeneration
 			)
 				return;
+			const profileSelection = this.#rolesFirst ? this.#capturePresetSelectionIdentity() : undefined;
+			const settleAvailability = this.#rolesFirst && !this.#presetAvailabilitySettled;
 			this.#bareProfileAuthByName = new Map(profileAuthEntries);
 			this.#profileAuthByName = new Map(
 				[...this.#getPresetGroups().values()]
 					.flat()
 					.map(profile => [profile.name, this.#isPresetAuthenticated(profile, true)]),
 			);
+			if (this.#rolesFirst) {
+				if (settleAvailability && !this.#presetCursorMovedByUser) {
+					this.#selectFirstAvailablePresetGroup();
+				} else {
+					this.#restorePresetCursor(profileSelection);
+				}
+				this.#presetAvailabilitySettled = true;
+			}
 		} finally {
 			if (
 				!this.#disposed &&
@@ -2561,6 +3056,26 @@ export class ModelSelectorComponent extends Container {
 		this.#presetCursor = Math.min(this.#presetCursor, Math.max(0, rows.length - 1));
 	}
 
+	#capturePresetSelectionIdentity(): string | undefined {
+		const row = this.#getSelectedPresetRow();
+		return row ? presetRowIdentity(row) : undefined;
+	}
+
+	#restorePresetCursor(targetIdentity: string | undefined): void {
+		if (targetIdentity !== undefined && this.#relocatePresetCursor(targetIdentity)) return;
+		this.#clampPresetCursor();
+	}
+
+	#selectFirstAvailablePresetGroup(): void {
+		const rows = this.#getPresetRows();
+		const index = rows.findIndex(row => row.kind === "group" && this.#isPresetGroupUsable(row.profiles));
+		if (index >= 0) {
+			this.#presetCursor = index;
+			return;
+		}
+		this.#clampPresetCursor();
+	}
+
 	#relocatePresetCursor(targetIdentity: string): boolean {
 		const relocated = this.#getPresetRows().findIndex(row => presetRowIdentity(row) === targetIdentity);
 		if (relocated < 0) return false;
@@ -2571,6 +3086,7 @@ export class ModelSelectorComponent extends Container {
 		for (const [groupId, profiles] of this.#getPresetGroups()) {
 			if (!profiles.some(profile => profile.name === profileName)) continue;
 			this.#expandedPresetProviderId = groupId;
+			this.#presetCursorMovedByUser = true;
 			return this.#relocatePresetCursor(`profile:${groupId}:${profileName}`);
 		}
 		return false;
@@ -2588,6 +3104,7 @@ export class ModelSelectorComponent extends Container {
 		)
 			return;
 		if (this.#expandedPresetProviderId === selected.groupId) return;
+		this.#presetCursorMovedByUser = true;
 		const targetIdentity = presetRowIdentity(selected);
 		this.#expandedPresetProviderId = selected.groupId;
 		if (!this.#relocatePresetCursor(targetIdentity)) this.#clampPresetCursor();
@@ -2629,7 +3146,7 @@ export class ModelSelectorComponent extends Container {
 			this.#presetCatalogRefreshPending = false;
 		}
 		if (this.#disposed || this.#viewMode !== "presets") return;
-		if ((this.#modelRegistry.getModelProfiles?.().size ?? 0) === 0) {
+		if (!this.#rolesFirst && (this.#modelRegistry.getModelProfiles?.().size ?? 0) === 0) {
 			this.#viewMode = "models";
 			void this.#initializeCatalogView();
 			return;
@@ -2649,17 +3166,24 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#switchToModelMode(seed?: string, options?: { imageRoleFilter?: boolean }): void {
+		// Presets can stay open across catalog/auth changes; always re-materialize the
+		// latest model list before rebuilding the models view so selections cannot
+		// point into the previous catalog.
+		if (this.#catalogLoaded) this.#refreshCatalogView();
+		if (this.#viewMode === "presets") this.#clearRoleEditState();
 		this.#viewMode = "models";
+		this.#browseFocused = false;
 		this.#expandedPresetProviderId = undefined;
-		this.#previewProfileName = undefined;
-		this.#presetScopeMenuOpen = false;
-		this.#presetScopeIndex = 0;
-		this.#presetLoginHint = undefined;
+		this.#resetPresetPreview();
 		this.#activeTabIndex = this.#providers.findIndex(tab => tab.id === ALL_TAB);
 		this.#selectedIndex = 0;
 		this.#imageRoleFilter = options?.imageRoleFilter ?? false;
 		this.#setSearchInputValue(seed ?? this.#searchInput.getValue());
 		void this.#initializeCatalogView();
+		if (this.#catalogLoaded && !options?.imageRoleFilter && seed === undefined) {
+			this.#restoreModelSelection(ALL_TAB);
+			this.#updateList();
+		}
 	}
 
 	async #initializeCatalogView(): Promise<void> {
@@ -2777,15 +3301,22 @@ export class ModelSelectorComponent extends Container {
 		return undefined;
 	}
 
-	#formatAssignedModelLabel(model: Model, thinkingLevel: ThinkingLevel | undefined): string {
-		const modelLabel = sanitizeText(`${model.provider}/${model.id}`).replace(/\s+/g, " ").trim();
-		let label = modelLabel;
+	#formatAssignedModelLabel(
+		model: Model,
+		thinkingLevel: ThinkingLevel | undefined,
+		maxWidth = ROLE_BINDING_MAX_WIDTH,
+		color?: ThemeColor,
+	): string {
+		const provider = sanitizeText(model.provider).replace(/\s+/g, " ").trim();
+		const id = sanitizeText(model.id).replace(/\s+/g, " ").trim();
+		let label = color ? theme.fg("dim", `${provider}/`) + theme.fg(color, id) : `${provider}/${id}`;
 		if (thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit) {
-			label += ` (${getThinkingLevelMetadata(thinkingLevel, model).label})`;
+			const effort = `(${getThinkingLevelMetadata(thinkingLevel, model).label})`;
+			label += ` ${color ? theme.fg("dim", effort) : effort}`;
 		}
 		const billing = this.#billingPathForModel(model)?.label;
-		if (billing) label += ` [${billing}]`;
-		return truncateToWidth(label, ROLE_BINDING_MAX_WIDTH);
+		if (billing) label += ` ${color ? theme.fg("warning", `[${billing}]`) : `[${billing}]`}`;
+		return truncateToWidth(label, maxWidth);
 	}
 
 	/**
@@ -2873,6 +3404,7 @@ export class ModelSelectorComponent extends Container {
 		const tiers = normalizeTierMap(this.#settings.get("task.autorouting.tiers"));
 		const provenance = this.#settings.get("task.autorouting.provenance");
 		this.#viewMode = "smart-routing";
+		this.#browseFocused = false;
 		this.#smartRoutingPanel = new SmartRoutingPanelComponent({
 			setup,
 			tiers,
@@ -2903,6 +3435,7 @@ export class ModelSelectorComponent extends Container {
 	#switchToPresetMode(): void {
 		this.#smartRoutingPanel = undefined;
 		this.#viewMode = "presets";
+		this.#browseFocused = false;
 		this.#presetCursor = Math.min(this.#presetCursor, Math.max(0, this.#getPresetRows().length - 1));
 		void this.#refreshProviderAuth();
 		this.#renderPresetLanding();
@@ -2967,93 +3500,28 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#renderPresetLanding(): void {
+		// The roles-first browser renders presets directly from state; rebuilding the
+		// legacy containers on every navigation event is wasted work there.
+		if (this.#rolesFirst) return;
 		this.#headerContainer.clear();
 		this.#tabBar = null;
 		this.#listContainer.clear();
-		this.#headerContainer.addChild(
-			new Text(theme.fg("accent", "Model presets") + theme.fg("dim", " · Tab browse · Type to search"), 0, 0),
-		);
-		for (const line of this.#formatCurrentSessionLines()) {
+		for (const line of this.#renderPresetHeaderLines()) {
 			this.#headerContainer.addChild(new Text(line, 0, 0));
 		}
-		if (this.#errorMessage) {
-			for (const line of String(this.#errorMessage).split("\n")) {
-				this.#listContainer.addChild(new Text(theme.fg("error", line), 0, 0));
-			}
-			this.#listContainer.addChild(new Spacer(1));
+		for (const line of this.#renderPresetErrorLines()) {
+			if (line === "") this.#listContainer.addChild(new Spacer(1));
+			else this.#listContainer.addChild(new Text(line, 0, 0));
 		}
 		const rows = this.#getPresetRows();
 		for (let i = 0; i < rows.length; i++) {
 			const row = rows[i];
-			const selected = i === this.#presetCursor;
-			const prefix = selected ? theme.fg("accent", `${theme.nav.cursor} `) : "  ";
-			if (row.kind === "smartRouting") {
-				const stale = this.#smartRoutingIsStale();
-				const label = this.#smartRoutingUnknown()
-					? "Smart routing (unknown)"
-					: stale
-						? "Smart routing (stale)"
-						: "Smart routing setup";
-				this.#listContainer.addChild(new Text(`${prefix}${selected ? theme.fg("accent", label) : label}`, 0, 0));
-				continue;
-			}
-			if (row.kind === "create") {
-				const label = "Create custom preset";
-				this.#listContainer.addChild(new Text(`${prefix}${selected ? theme.fg("accent", label) : label}`, 0, 0));
-				continue;
-			}
-			if (row.kind === "createUnavailable") {
-				const renderedLabel = selected ? theme.fg("accent", row.label) : theme.fg("dim", row.label);
-				this.#listContainer.addChild(new Text(`${prefix}${renderedLabel}`, 0, 0));
-				continue;
-			}
-			if (row.kind === "alreadySaved") {
-				const presentation = getModelProfilePresentation(row.profile);
-				const label = `Already saved as ${presentation.displayName}`;
-				const renderedLabel = selected ? theme.fg("accent", label) : theme.fg("dim", label);
-				this.#listContainer.addChild(new Text(`${prefix}${renderedLabel}`, 0, 0));
-				continue;
-			}
-			if (row.kind === "browse") {
-				const label = "Browse all models";
-				this.#listContainer.addChild(new Text(`${prefix}${selected ? theme.fg("accent", label) : label}`, 0, 0));
-				continue;
-			}
-			if (row.kind === "imageRole") {
-				const imageRoleValue = this.#settings.getModelRole("image");
-				const current = imageRoleValue
-					? Array.isArray(imageRoleValue)
-						? imageRoleValue[0]
-						: imageRoleValue
-					: "No image model set";
-				const label = `Image Role: ${current}`;
-				this.#listContainer.addChild(new Text(`${prefix}${selected ? theme.fg("accent", label) : label}`, 0, 0));
-				continue;
-			}
-			if (row.kind === "group") {
-				const authenticated = this.#isPresetGroupUsable(row.profiles);
-				const mark = this.#isPresetAvailabilityPending() ? "…" : authenticated ? "✓" : "✗";
-				const containsActive =
-					this.#activeModelProfile !== undefined &&
-					row.profiles.some(profile => profile.name === this.#activeModelProfile);
-				const label = `${mark} ${row.groupId}`;
-				const renderedLabel = selected ? theme.fg("accent", label) : authenticated ? label : theme.fg("dim", label);
-				const activeSuffix = containsActive ? theme.fg("muted", " (current)") : "";
-				this.#listContainer.addChild(new Text(`${prefix}${renderedLabel}${activeSuffix}`, 0, 0));
-				continue;
-			}
-			const presentation = getModelProfilePresentation(row.profile);
-			const authenticated = this.#isPresetAuthenticated(row.profile);
-			const mark = this.#isPresetAvailabilityPending() ? "…" : authenticated ? "✓" : "✗";
-			const isActive = row.profile.name === this.#activeModelProfile;
-			const label = `  ${mark} ${presentation.displayName}`;
-			const renderedLabel = selected ? theme.fg("accent", label) : authenticated ? label : theme.fg("dim", label);
-			const activeSuffix = isActive ? theme.fg("muted", " (current)") : "";
-			this.#listContainer.addChild(new Text(`${prefix}${renderedLabel}${activeSuffix}`, 0, 0));
+			if (!row) continue;
+			this.#listContainer.addChild(new Text(this.#formatPresetRowLine(row, i), 0, 0));
 		}
-		if (this.#presetLoginHint) {
-			this.#listContainer.addChild(new Spacer(1));
-			this.#listContainer.addChild(new Text(theme.fg("warning", `  ${this.#presetLoginHint}`), 0, 0));
+		for (const line of this.#renderPresetLoginHintLines()) {
+			if (line === "") this.#listContainer.addChild(new Spacer(1));
+			else this.#listContainer.addChild(new Text(line, 0, 0));
 		}
 		// One-time metered billing notice for the currently selected model (first bind per credential source)
 		try {
@@ -3080,11 +3548,98 @@ export class ModelSelectorComponent extends Container {
 		if (previewProfile) this.#renderPresetPreview(previewProfile);
 	}
 
-	#renderPresetPreview(profile: ModelProfileDefinition): void {
-		this.#listContainer.addChild(new Spacer(1));
-		this.#listContainer.addChild(
-			new Text(theme.fg("muted", `  Preset preview: ${getModelProfilePresentation(profile).displayName}`), 0, 0),
-		);
+	#renderPresetHeaderLines(width?: number): string[] {
+		const title =
+			theme.fg("accent", "Model presets") +
+			(this.#rolesFirst ? "" : theme.fg("dim", " · Tab browse · Type to search"));
+		const lines = [width === undefined ? title : truncateToWidth(title, width)];
+		for (const line of this.#formatCurrentSessionLines()) {
+			lines.push(width === undefined ? line : truncateToWidth(line, width));
+		}
+		return lines;
+	}
+
+	#renderPresetErrorLines(width?: number): string[] {
+		if (!this.#errorMessage) return [];
+		const lines = String(this.#errorMessage)
+			.split("\n")
+			.map(line => theme.fg("error", width === undefined ? line : truncateToWidth(line, width)));
+		lines.push("");
+		return lines;
+	}
+
+	#renderPresetLoginHintLines(width?: number): string[] {
+		if (!this.#presetLoginHint) return [];
+		const hint = `  ${this.#presetLoginHint}`;
+		return ["", theme.fg("warning", width === undefined ? hint : truncateToWidth(hint, width))];
+	}
+
+	#formatPresetRowLine(row: PresetLandingRow, index: number): string {
+		const selected = index === this.#presetCursor;
+		const focusedSelected = selected && !this.#browseFocused;
+		const prefix = focusedSelected ? theme.fg("accent", `${modelCursor()} `) : "  ";
+		if (row.kind === "smartRouting") {
+			const stale = this.#smartRoutingIsStale();
+			const label = this.#smartRoutingUnknown()
+				? "Smart routing (unknown)"
+				: stale
+					? "Smart routing (stale)"
+					: "Smart routing setup";
+			return `${prefix}${focusedSelected ? theme.fg("accent", label) : label}`;
+		}
+		if (row.kind === "create") {
+			const label = "Create custom preset";
+			return `${prefix}${focusedSelected ? theme.fg("accent", label) : label}`;
+		}
+		if (row.kind === "createUnavailable") {
+			return `${prefix}${theme.fg("dim", row.label)}`;
+		}
+		if (row.kind === "alreadySaved") {
+			const presentation = getModelProfilePresentation(row.profile);
+			const label = `Already saved as ${presentation.displayName}`;
+			return `${prefix}${theme.fg("dim", label)}`;
+		}
+		if (row.kind === "browse") {
+			const label = "Browse all models";
+			return `${prefix}${focusedSelected ? theme.fg("accent", label) : label}`;
+		}
+		if (row.kind === "imageRole") {
+			const imageRoleValue = this.#settings.getModelRole("image");
+			const current = imageRoleValue
+				? Array.isArray(imageRoleValue)
+					? imageRoleValue[0]
+					: imageRoleValue
+				: "No image model set";
+			const label = `Image Role: ${current}`;
+			return `${prefix}${focusedSelected ? theme.fg("accent", label) : label}`;
+		}
+		if (row.kind === "group") {
+			const authenticated = this.#isPresetGroupUsable(row.profiles);
+			const mark = this.#isPresetAvailabilityPending() ? "…" : authenticated ? "✓" : "✗";
+			const containsActive =
+				this.#activeModelProfile !== undefined &&
+				row.profiles.some(profile => profile.name === this.#activeModelProfile);
+			const label = `${mark} ${row.groupId}`;
+			const renderedLabel = authenticated ? label : theme.fg("dim", label);
+			const activeSuffix = containsActive ? theme.fg("muted", " (current)") : "";
+			return `${prefix}${renderedLabel}${activeSuffix}`;
+		}
+		const presentation = getModelProfilePresentation(row.profile);
+		const authenticated = this.#isPresetAuthenticated(row.profile);
+		const mark = this.#isPresetAvailabilityPending() ? "…" : authenticated ? "✓" : "✗";
+		const isActive = row.profile.name === this.#activeModelProfile;
+		const label = `  ${mark} ${presentation.displayName}`;
+		const renderedLabel = authenticated ? label : theme.fg("dim", label);
+		const activeSuffix = isActive ? theme.fg("muted", " (current)") : "";
+		return `${prefix}${renderedLabel}${activeSuffix}`;
+	}
+
+	#renderPresetRowLines(width: number): string[] {
+		return this.#getPresetRows().map((row, index) => truncateToWidth(this.#formatPresetRowLine(row, index), width));
+	}
+
+	#formatPresetPreviewRoleLines(profile: ModelProfileDefinition): string[] {
+		const lines: string[] = [];
 		const scopedCatalog = this.#scopedCatalogReader();
 		for (const role of PROFILE_ROLE_PREVIEW_ORDER) {
 			const selector = profile.modelMapping[role];
@@ -3097,28 +3652,184 @@ export class ModelSelectorComponent extends Container {
 				credentialSessionId: this.#authSessionId,
 			});
 			const label = GJC_MODEL_ASSIGNMENT_TARGETS[role].tag ?? role.toUpperCase();
-			this.#listContainer.addChild(
-				new Text(`  ${label}: ${formatClampedModelSelector(selectorHead(selector) ?? "", resolved.model)}`, 0, 0),
-			);
+			lines.push(`  ${label}: ${formatClampedModelSelector(selectorHead(selector) ?? "", resolved.model)}`);
 		}
-		this.#listContainer.addChild(new Spacer(1));
+		return lines;
+	}
+
+	#renderPresetPreviewSections(
+		profile: ModelProfileDefinition,
+		width?: number,
+	): { title: string; roles: string[]; actions: string[]; hintLines: string[] } {
+		const fit = (line: string): string => (width === undefined ? line : truncateToWidth(line, width));
+		const title = fit(theme.fg("muted", `  Preset preview: ${getModelProfilePresentation(profile).displayName}`));
+		const roles = this.#formatPresetPreviewRoleLines(profile).map(fit);
+		const actions: string[] = [];
 		if (this.#presetScopeMenuOpen) {
 			const actionLabels = this.#getPresetScopeLabels(profile);
 			for (let i = 0; i < actionLabels.length; i++) {
 				const label = actionLabels[i] ?? "";
-				const prefix = i === this.#presetScopeIndex ? theme.fg("accent", `${theme.nav.cursor} `) : "  ";
-				this.#listContainer.addChild(
-					new Text(`${prefix}${i === this.#presetScopeIndex ? theme.fg("accent", label) : label}`, 0, 0),
-				);
+				const selected = i === this.#presetScopeIndex;
+				const focusedSelected = selected && !this.#browseFocused;
+				const prefix = focusedSelected ? theme.fg("accent", `${modelCursor()} `) : "  ";
+				actions.push(fit(`${prefix}${focusedSelected ? theme.fg("accent", label) : label}`));
 			}
-			this.#listContainer.addChild(new Spacer(1));
-			this.#listContainer.addChild(
-				new Text(theme.fg("muted", "  Enter: apply | d: set as default | Esc: back"), 0, 0),
+		}
+		const hintTokens = this.#presetScopeMenuOpen
+			? ["↑↓ move", "Enter select", "d set default", "Esc back"]
+			: ["Enter choose scope", "d set default", "Esc back"];
+		if (!this.#presetScopeMenuOpen && this.#rolesFirst && this.#wideBrowser) hintTokens.push("← Browse");
+		const hintLines =
+			width === undefined
+				? [theme.fg("muted", `  ${hintTokens.join(" · ")}`)]
+				: this.#wrapHintText(hintTokens.join(" · "), Math.max(1, width - 2)).map(line => `  ${line}`);
+		return { title, roles, actions, hintLines };
+	}
+
+	#composePresetPreviewLines(sections: {
+		title: string;
+		roles: string[];
+		actions: string[];
+		hintLines: string[];
+	}): string[] {
+		const lines: string[] = ["", sections.title, ...sections.roles, ""];
+		if (sections.actions.length > 0) lines.push(...sections.actions, "");
+		lines.push(...sections.hintLines);
+		return lines;
+	}
+
+	#renderPresetPreviewLines(profile: ModelProfileDefinition, width?: number): string[] {
+		return this.#composePresetPreviewLines(this.#renderPresetPreviewSections(profile, width));
+	}
+
+	#renderPresetHintLines(width: number): string[] {
+		const tokens: string[] = [];
+		const row = this.#getSelectedPresetRow();
+		if (row) {
+			switch (row.kind) {
+				case "group":
+					tokens.push("Enter expand/collapse");
+					if (this.#rolesFirst && this.#wideBrowser) tokens.push("← Browse");
+					else tokens.push("→ expand · ← collapse");
+					break;
+				case "profile":
+					tokens.push("Enter preview");
+					break;
+				case "browse":
+					tokens.push("Enter browse all models");
+					break;
+				case "smartRouting":
+					tokens.push("Enter smart routing");
+					break;
+				case "create":
+					tokens.push("Enter create custom preset");
+					break;
+				case "imageRole":
+					tokens.push("Enter image role");
+					break;
+				case "createUnavailable":
+				case "alreadySaved":
+					break;
+			}
+		}
+		tokens.push("↑↓ move");
+		if (this.#rolesFirst && this.#wideBrowser && row?.kind !== "group") tokens.push("← Browse");
+		tokens.push(this.#wideBrowser ? "Tab/Shift+Tab next/prev" : "Tab browse", "Type to search", "Esc back");
+		return this.#wrapHintText(tokens.join(" · "), width);
+	}
+
+	#padPresetPaneLines(lines: string[], height: number): string[] {
+		if (lines.length >= height) return lines.slice(0, height);
+		return [...lines, ...Array.from({ length: height - lines.length }, () => "")];
+	}
+
+	#renderPresetPane(width: number, height: number): string[] {
+		const paneWidth = Math.max(1, width);
+		const paneHeight = Math.max(0, Math.floor(height));
+		if (paneHeight === 0) return [];
+		const headerLines = this.#renderPresetHeaderLines(paneWidth);
+		const errorLines = this.#renderPresetErrorLines(paneWidth);
+		const profilesAvailable = (this.#modelRegistry.getModelProfiles?.().size ?? 0) > 0;
+		if (!profilesAvailable && this.#isPresetAvailabilityPending()) {
+			return this.#padPresetPaneLines(
+				[...headerLines, ...errorLines, theme.fg("muted", truncateToWidth("Loading model presets...", paneWidth))],
+				paneHeight,
 			);
-		} else {
-			this.#listContainer.addChild(
-				new Text(theme.fg("muted", "  Press Enter to apply or d to set as default"), 0, 0),
-			);
+		}
+		const loginHintLines = this.#renderPresetLoginHintLines(paneWidth);
+		const previewProfile = this.#getProfileByName(this.#previewProfileName);
+		let topLines = [...headerLines, ...errorLines];
+		if (previewProfile) {
+			const sections = this.#renderPresetPreviewSections(previewProfile, paneWidth);
+			const fullLines = [...loginHintLines, ...this.#composePresetPreviewLines({ ...sections, hintLines: [] })];
+			if (topLines.length + fullLines.length + sections.hintLines.length <= paneHeight) {
+				return this.#padPaneLines([...topLines, ...fullLines], paneHeight, paneWidth, sections.hintLines);
+			}
+			// Prefer the proposed bindings over the current session in a compact preview.
+			const loginLines = loginHintLines.filter(line => line.length > 0);
+			const previewRows =
+				1 + sections.roles.length + sections.actions.length + sections.hintLines.length + loginLines.length;
+			const headerBudget = Math.max(0, paneHeight - previewRows - errorLines.length);
+			topLines = [...headerLines.slice(0, headerBudget), ...errorLines].slice(0, paneHeight - 1);
+			let remaining = paneHeight - topLines.length;
+			let visibleActions: string[] = [];
+			if (sections.actions.length > 0) {
+				const actionCount = Math.min(sections.actions.length, remaining);
+				if (actionCount < sections.actions.length) {
+					const selected = Math.max(0, Math.min(this.#presetScopeIndex, sections.actions.length - 1));
+					const start = Math.max(
+						0,
+						Math.min(selected - Math.floor(actionCount / 2), sections.actions.length - actionCount),
+					);
+					visibleActions = sections.actions.slice(start, start + actionCount);
+				} else {
+					visibleActions = sections.actions;
+				}
+				remaining -= visibleActions.length;
+			}
+			let showTitle = false;
+			if (remaining > 0) {
+				showTitle = true;
+				remaining--;
+			}
+			const visibleLogin = loginLines.slice(0, Math.min(loginLines.length, remaining));
+			remaining -= visibleLogin.length;
+			const visibleHint = sections.hintLines.slice(0, Math.min(sections.hintLines.length, remaining));
+			remaining -= visibleHint.length;
+			const visibleRoles = sections.roles.slice(0, Math.min(sections.roles.length, remaining));
+			const compactLines = [
+				...visibleLogin,
+				...(showTitle ? [sections.title] : []),
+				...visibleRoles,
+				...visibleActions,
+			];
+			return this.#padPaneLines([...topLines, ...compactLines], paneHeight, paneWidth, visibleHint);
+		}
+		const rowLines = this.#renderPresetRowLines(paneWidth);
+		const hintLines = this.#browseFocused ? [] : this.#renderPresetHintLines(paneWidth);
+		if (topLines.length >= paneHeight) {
+			if (rowLines.length > 0 && paneHeight > 1) topLines = topLines.slice(0, paneHeight - 1);
+			else return this.#padPresetPaneLines(topLines.slice(0, paneHeight), paneHeight);
+		}
+		const available = paneHeight - topLines.length;
+		let bottomLines = [...loginHintLines, ...hintLines];
+		if (rowLines.length === 0) {
+			bottomLines = bottomLines.slice(0, available);
+			return this.#padPaneLines(topLines, paneHeight, paneWidth, bottomLines);
+		}
+		const maxBottom = Math.max(0, available - 1);
+		if (bottomLines.length > maxBottom) bottomLines = bottomLines.slice(0, maxBottom);
+		const listHeight = Math.min(rowLines.length, available - bottomLines.length);
+		const selectedIndex = Math.max(0, Math.min(this.#presetCursor, rowLines.length - 1));
+		const start = Math.max(0, Math.min(selectedIndex - Math.floor(listHeight / 2), rowLines.length - listHeight));
+		const visibleRows = rowLines.slice(start, start + listHeight);
+		return this.#padPaneLines([...topLines, ...visibleRows], paneHeight, paneWidth, bottomLines);
+	}
+
+	#renderPresetPreview(profile: ModelProfileDefinition): void {
+		for (const line of this.#renderPresetPreviewLines(profile)) {
+			if (line === "") this.#listContainer.addChild(new Spacer(1));
+			else this.#listContainer.addChild(new Text(line, 0, 0));
 		}
 	}
 
@@ -3175,7 +3886,11 @@ export class ModelSelectorComponent extends Container {
 		const modelSelectedIndex = this.#selectedIndex;
 		const visibleItems = isCanonicalTab ? this.#filteredCanonicalModels : this.#filteredModels;
 
-		const maxVisible = MODEL_PAGE_SIZE;
+		if (this.#rolesFirst) {
+			if (this.#pendingThinkingChoice) return this.#renderThinkingMenu(this.#pendingThinkingChoice);
+			if (this.#pendingActionItem) return this.#renderActionMenu(this.#pendingActionItem);
+		}
+		const maxVisible = this.#browserPageSize;
 		const startIndex = Math.max(
 			0,
 			Math.min(modelSelectedIndex - Math.floor(maxVisible / 2), visibleItems.length - maxVisible),
@@ -3183,6 +3898,15 @@ export class ModelSelectorComponent extends Container {
 		const endIndex = Math.min(startIndex + maxVisible, visibleItems.length);
 
 		const showProvider = !this.#getActiveProviderId();
+		const providerDimState = new Map<string, { dimmed: boolean; checking: boolean }>();
+		const getProviderDimState = (providerId: string): { dimmed: boolean; checking: boolean } => {
+			const cached = providerDimState.get(providerId);
+			if (cached) return cached;
+			const auth = this.#providerDisplayState(providerId);
+			const state = { dimmed: auth !== "valid", checking: auth === "checking" };
+			providerDimState.set(providerId, state);
+			return state;
+		};
 
 		// Show visible slice of filtered models
 		for (let i = startIndex; i < endIndex; i++) {
@@ -3191,9 +3915,10 @@ export class ModelSelectorComponent extends Container {
 			const canonicalItem = isCanonicalTab ? (item as CanonicalModelItem) : undefined;
 			const providerItem = isCanonicalTab ? undefined : (item as ModelItem);
 
-			const isSelected = i === this.#selectedIndex;
+			const isSelected = i === this.#selectedIndex && !this.#browseFocused;
+			const providerDim = getProviderDimState(item.model.provider);
 
-			// Build role badges (inverted: color as background, black text)
+			// Keep role colors stable across selection changes.
 			const roleBadgeTokens: string[] = [];
 			// Whether a non-subagent (modelRoles) badge on the CURRENT model row already
 			// rendered the current-model EFFECTIVE glyph. Only that case should suppress
@@ -3204,7 +3929,7 @@ export class ModelSelectorComponent extends Container {
 				const roleInfo = GJC_MODEL_ASSIGNMENT_TARGETS[role];
 				const assigned = this.#roles[role];
 				if (roleInfo.tag && assigned && modelsAreEqual(assigned.model, item.model)) {
-					const badge = makeInvertedBadge(roleInfo.tag, roleInfo.color ?? "muted");
+					const badge = roleBadge(role);
 					const thinkingLabel = getThinkingLevelMetadata(assigned.thinkingLevel, item.model).label;
 
 					// Subagent roles (task.agentModelOverrides) run under task.serviceTier,
@@ -3253,8 +3978,19 @@ export class ModelSelectorComponent extends Container {
 			const badgeText = roleBadgeTokens.length > 0 ? ` ${roleBadgeTokens.join(" ")}` : "";
 
 			let line = "";
-			if (isSelected) {
-				const prefix = theme.fg("accent", `${theme.nav.cursor} `);
+			if (providerDim.dimmed) {
+				const prefix = isSelected ? theme.fg("accent", `${modelCursor()} `) : "  ";
+				let content = isCanonicalTab
+					? `${item.id} [${canonicalItem?.variantCount ?? 0}] -> ${item.model.provider}/${item.model.id}${badgeText}`
+					: showProvider
+						? `${providerItem?.provider ?? ""}/${providerItem?.id ?? item.id}${badgeText}`
+						: `${item.id}${badgeText}`;
+				if (this.#currentModel && modelsAreEqual(this.#currentModel, item.model)) content += " · current";
+				if (this.#pinnedCompare && modelsAreEqual(this.#pinnedCompare, item.model)) content += " · pinned";
+				if (providerDim.checking) content += " …";
+				line = `${prefix}${theme.fg("dim", content)}`;
+			} else if (isSelected) {
+				const prefix = theme.fg("accent", `${modelCursor()} `);
 				if (isCanonicalTab) {
 					const variants = theme.fg("dim", ` [${canonicalItem?.variantCount ?? 0}]`);
 					const backing = theme.fg("dim", ` -> ${item.model.provider}/${item.model.id}`);
@@ -3279,10 +4015,12 @@ export class ModelSelectorComponent extends Container {
 				}
 			}
 
-			if (this.#currentModel && modelsAreEqual(this.#currentModel, item.model))
-				line += theme.fg("success", " · current");
-			if (this.#pinnedCompare && modelsAreEqual(this.#pinnedCompare, item.model)) {
-				line += theme.fg("dim", " · pinned");
+			if (!providerDim.dimmed) {
+				if (this.#currentModel && modelsAreEqual(this.#currentModel, item.model))
+					line += theme.fg("success", " · current");
+				if (this.#pinnedCompare && modelsAreEqual(this.#pinnedCompare, item.model)) {
+					line += theme.fg("dim", " · pinned");
+				}
 			}
 			this.#listContainer.addChild({ invalidate() {}, render: width => [truncateToWidth(line, width)] });
 		}
@@ -3290,92 +4028,101 @@ export class ModelSelectorComponent extends Container {
 		// Add scroll indicator if needed
 		if (startIndex > 0 || endIndex < visibleItems.length) {
 			const scrollInfo = theme.fg("muted", `  (${this.#selectedIndex + 1}/${visibleItems.length})`);
-			this.#listContainer.addChild(new Text(scrollInfo, 0, 0));
+			this.#listContainer.addChild(
+				this.#rolesFirst
+					? { invalidate() {}, render: width => [truncateToWidth(scrollInfo, width)] }
+					: new Text(scrollInfo, 0, 0),
+			);
 		}
 
 		// Show error message or "no results" if empty
 		if (this.#errorMessage) {
 			const errorLines = String(this.#errorMessage).split("\n");
 			for (const line of errorLines) {
-				this.#listContainer.addChild(new Text(theme.fg("error", line), 0, 0));
+				if (this.#rolesFirst) {
+					this.#listContainer.addChild({
+						invalidate() {},
+						render: width => [theme.fg("error", truncateToWidth(line, width))],
+					});
+				} else {
+					this.#listContainer.addChild(new Text(theme.fg("error", line), 0, 0));
+				}
 			}
 		} else if (visibleItems.length === 0) {
 			const statusMessage = this.#getProviderEmptyStateMessage();
-			this.#listContainer.addChild(
-				new Text(
-					theme.fg("muted", statusMessage ?? `  No matching models. ${formatModelOnboardingInlineHint()}`),
-					0,
-					0,
-				),
-			);
+			const noResults = statusMessage ?? `  No matching models. ${formatModelOnboardingInlineHint()}`;
+			if (this.#rolesFirst) {
+				this.#listContainer.addChild({
+					invalidate() {},
+					render: width => [theme.fg("muted", truncateToWidth(noResults, width))],
+				});
+			} else {
+				this.#listContainer.addChild(new Text(theme.fg("muted", noResults), 0, 0));
+			}
 		} else {
 			const selected = visibleItems[modelSelectedIndex];
 			if (!selected) {
 				return;
 			}
-			this.#listContainer.addChild(new Spacer(1));
-			const suffix = isCanonicalTab
-				? ` (${selected.model.provider}/${selected.model.id}, ${(selected as CanonicalModelItem).variantCount} variants)`
-				: "";
-			const detail = `  Model Name: ${sanitizeText(selected.model.name)}${suffix}`;
+			this.#appendModelDetailLines(selected, isCanonicalTab);
+			if (this.#pendingThinkingChoice) this.#renderThinkingMenu(this.#pendingThinkingChoice);
+			else if (this.#pendingActionItem) this.#renderActionMenu(this.#pendingActionItem);
+		}
+	}
+
+	#appendModelDetailLines(selected: ModelItem | CanonicalModelItem, isCanonicalTab: boolean): void {
+		this.#listContainer.addChild(new Spacer(1));
+		const suffix = isCanonicalTab
+			? ` (${selected.model.provider}/${selected.model.id}, ${(selected as CanonicalModelItem).variantCount} variants)`
+			: "";
+		const detail = `  Model Name: ${sanitizeText(selected.model.name)}${suffix}`;
+		this.#listContainer.addChild({
+			invalidate() {},
+			render: width => [theme.fg("muted", truncateToWidth(detail, width))],
+		});
+		const levels = this.#temporaryOnly ? getSelectableThinkingLevels(selected.model) : [];
+		const effort = levels.map(level => (level === this.#pickerEffort ? `[${level}]` : level)).join(" ");
+		const contextLine = `  Context ${selected.model.contextWindow} · Output ${selected.model.maxTokens}${effort ? ` · ${effort}` : ""}`;
+		this.#listContainer.addChild({
+			invalidate() {},
+			render: width => [theme.fg("dim", truncateToWidth(contextLine, width))],
+		});
+		const detailNumber = (value: number): string =>
+			Number.isFinite(value) && value >= 0 ? String(value) : "unknown";
+		const formatRate = (model: Model): string => {
+			try {
+				const rate = this.#roleRate(model);
+				return rate !== null && Number.isFinite(rate) && rate >= 0 ? `${rate.toFixed(1)} tok/s` : "unknown";
+			} catch {
+				return "unknown";
+			}
+		};
+		const costSummary = (model: Model): string => {
+			if (!model.cost) return "unavailable";
+			return `$/1M in ${detailNumber(model.cost.input)} out ${detailNumber(model.cost.output)} · Cache R ${detailNumber(model.cost.cacheRead)} W ${detailNumber(model.cost.cacheWrite)}`;
+		};
+		const addDetailLine = (text: string, color: "dim" | "muted" | "warning" = "dim"): void => {
 			this.#listContainer.addChild({
 				invalidate() {},
-				render: width => [theme.fg("muted", truncateToWidth(detail, width))],
+				render: width => [theme.fg(color, truncateToWidth(text, width))],
 			});
-			const levels = this.#temporaryOnly ? getSelectableThinkingLevels(selected.model) : [];
-			const effort = levels.map(level => (level === this.#pickerEffort ? `[${level}]` : level)).join(" ");
-			this.#listContainer.addChild(
-				new Text(
-					theme.fg(
-						"dim",
-						`  Context ${selected.model.contextWindow} · Output ${selected.model.maxTokens}${effort ? ` · ${effort}` : ""}`,
-					),
-					0,
-					0,
-				),
+		};
+		addDetailLine(`  Catalog ${costSummary(selected.model)}`);
+		addDetailLine(`  Session output: ${formatRate(selected.model)}`);
+		if (this.#imageInputFilter || this.#reasoningFilter) {
+			const filters = [
+				this.#imageInputFilter ? "image input" : undefined,
+				this.#reasoningFilter ? "reasoning" : undefined,
+			].filter(Boolean);
+			addDetailLine(`  Filters: ${filters.join(" · ")}`, "warning");
+		}
+		if (this.#pinnedCompare) {
+			const pinned = this.#pinnedCompare;
+			addDetailLine(`  Pinned comparison: ${sanitizeText(modelIdentity(pinned)).replace(/\s+/g, " ").trim()}`);
+			addDetailLine(`  Pinned ${costSummary(pinned)}`);
+			addDetailLine(
+				`  Pinned context ${detailNumber(pinned.contextWindow)} · max output ${detailNumber(pinned.maxTokens)} · Session ${formatRate(pinned)}`,
 			);
-			const detailNumber = (value: number): string =>
-				Number.isFinite(value) && value >= 0 ? String(value) : "unknown";
-			const formatRate = (model: Model): string => {
-				try {
-					const rate = this.#roleRate(model);
-					return rate !== null && Number.isFinite(rate) && rate >= 0 ? `${rate.toFixed(1)} tok/s` : "unknown";
-				} catch {
-					return "unknown";
-				}
-			};
-			const costSummary = (model: Model): string => {
-				if (!model.cost) return "unavailable";
-				return `$/1M in ${detailNumber(model.cost.input)} out ${detailNumber(model.cost.output)} · Cache R ${detailNumber(model.cost.cacheRead)} W ${detailNumber(model.cost.cacheWrite)}`;
-			};
-			const addDetailLine = (text: string, color: "dim" | "muted" | "warning" = "dim"): void => {
-				this.#listContainer.addChild({
-					invalidate() {},
-					render: width => [theme.fg(color, truncateToWidth(text, width))],
-				});
-			};
-			addDetailLine(`  Catalog ${costSummary(selected.model)}`);
-			addDetailLine(`  Session output: ${formatRate(selected.model)}`);
-			if (this.#imageInputFilter || this.#reasoningFilter) {
-				const filters = [
-					this.#imageInputFilter ? "image input" : undefined,
-					this.#reasoningFilter ? "reasoning" : undefined,
-				].filter(Boolean);
-				addDetailLine(`  Filters: ${filters.join(" · ")}`, "warning");
-			}
-			if (this.#pinnedCompare) {
-				const pinned = this.#pinnedCompare;
-				addDetailLine(`  Pinned comparison: ${sanitizeText(modelIdentity(pinned)).replace(/\s+/g, " ").trim()}`);
-				addDetailLine(`  Pinned ${costSummary(pinned)}`);
-				addDetailLine(
-					`  Pinned context ${detailNumber(pinned.contextWindow)} · max output ${detailNumber(pinned.maxTokens)} · Session ${formatRate(pinned)}`,
-				);
-			}
-			if (this.#pendingThinkingChoice) {
-				this.#renderThinkingMenu(this.#pendingThinkingChoice);
-			} else if (this.#pendingActionItem) {
-				this.#renderActionMenu(this.#pendingActionItem);
-			}
 		}
 	}
 
@@ -3389,8 +4136,9 @@ export class ModelSelectorComponent extends Container {
 		}
 		this.#listContainer.addChild(new Spacer(1));
 		const actionCount = this.#getActionCount(item.model);
+		this.#selectedMenuChild = this.#listContainer.children.length + this.#selectedActionIndex;
 		for (let i = 0; i < actionCount; i++) {
-			const prefix = i === this.#selectedActionIndex ? theme.fg("accent", `${theme.nav.cursor} `) : "  ";
+			const prefix = i === this.#selectedActionIndex ? theme.fg("accent", `${modelCursor()} `) : "  ";
 			const role = GJC_MODEL_ASSIGNMENT_TARGET_IDS[i];
 			const label = role
 				? `Set as ${GJC_MODEL_ASSIGNMENT_TARGETS[role].tag ?? role.toUpperCase()} (${GJC_MODEL_ASSIGNMENT_TARGETS[role].name}) — now: ${this.#formatRoleBinding(role)}`
@@ -3416,7 +4164,7 @@ export class ModelSelectorComponent extends Container {
 		});
 	}
 
-	#formatRoleBindingFor(role: ModelRoleTarget): string {
+	#formatRoleBindingFor(role: ModelRoleTarget, maxWidth = ROLE_BINDING_MAX_WIDTH, color?: ThemeColor): string {
 		const configured =
 			role.path === "modelRoles"
 				? this.#settings.getModelRole(role.name)
@@ -3425,7 +4173,7 @@ export class ModelSelectorComponent extends Container {
 		const head = selectors[0];
 		const assigned = this.#roles[role.name];
 		if (!head) {
-			if (assigned) return this.#formatAssignedModelLabel(assigned.model, assigned.thinkingLevel);
+			if (assigned) return this.#formatAssignedModelLabel(assigned.model, assigned.thinkingLevel, maxWidth, color);
 			return role.name === "default" ? "unset" : "inherits default";
 		}
 		const inheritedThinkingLevel = getDefaultAliasThinkingLevel(head);
@@ -3439,14 +4187,14 @@ export class ModelSelectorComponent extends Container {
 		if (role.name !== "default" && selectors.length === 1 && isInheritedAlias) {
 			return inheritedThinkingLevel ? `inherits default (${inheritedThinkingLevel})` : "inherits default";
 		}
-		if (assigned) return this.#formatAssignedModelLabel(assigned.model, assigned.thinkingLevel);
+		if (assigned) return this.#formatAssignedModelLabel(assigned.model, assigned.thinkingLevel, maxWidth, color);
 		// Configured selectors are permissively validated, so bound and sanitize the raw
 		// value before it reaches the terminal.
-		const displayed = truncateToWidth(sanitizeText(head).replace(/\s+/g, " ").trim(), ROLE_BINDING_MAX_WIDTH);
+		const displayed = truncateToWidth(sanitizeText(head).replace(/\s+/g, " ").trim(), maxWidth);
 		return `${displayed} (unavailable)`;
 	}
 
-	#formatRoleChainEntry(role: ModelRoleTarget, index: number): string {
+	#formatRoleChainEntry(role: ModelRoleTarget, index: number, maxWidth: number, color: ThemeColor): string {
 		const raw = this.#effectiveRoleChain(role)[index];
 		if (!raw) return role.name === "default" ? "unset" : "inherits default";
 		const allModels = this.#modelRegistry.getAll(this.#authSessionId);
@@ -3463,9 +4211,11 @@ export class ModelSelectorComponent extends Container {
 				resolved.explicitThinkingLevel && resolved.thinkingLevel !== undefined
 					? resolved.thinkingLevel
 					: ThinkingLevel.Inherit,
+				maxWidth,
+				color,
 			);
 		}
-		const displayed = truncateToWidth(cleanRoleText(raw).replace(/\s+/g, " ").trim(), ROLE_BINDING_MAX_WIDTH);
+		const displayed = truncateToWidth(cleanRoleText(raw).replace(/\s+/g, " ").trim(), maxWidth);
 		return `${displayed} (unavailable)`;
 	}
 
@@ -3486,10 +4236,11 @@ export class ModelSelectorComponent extends Container {
 			new Text(theme.fg("muted", `  Reasoning for ${targetLabel}: ${selectedLevelLabel}`), 0, 0),
 		);
 		this.#listContainer.addChild(new Spacer(1));
+		this.#selectedMenuChild = this.#listContainer.children.length + this.#selectedThinkingIndex;
 		for (let i = 0; i < choice.levels.length; i++) {
 			const level = choice.levels[i];
 			const metadata = getThinkingLevelMetadata(level, choice.item.model);
-			const prefix = i === this.#selectedThinkingIndex ? theme.fg("accent", `${theme.nav.cursor} `) : "  ";
+			const prefix = i === this.#selectedThinkingIndex ? theme.fg("accent", `${modelCursor()} `) : "  ";
 			const label = `${metadata.label} — ${metadata.description}`;
 			this.#listContainer.addChild(
 				new Text(`${prefix}${i === this.#selectedThinkingIndex ? theme.fg("accent", label) : label}`, 0, 0),
@@ -3511,17 +4262,161 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	render(width: number): string[] {
-		if (this.#viewMode === "models" && this.#tabBar) return this.#renderBrowser(width);
 		// The service does not notify the TUI: observe shared invalidation on the next render.
 		if (this.#viewMode === "presets" && this.#smartRoutingUnknown() && !this.#smartRoutingStateUnknown) {
 			this.#smartRoutingStateUnknown = true;
 			this.#renderPresetLanding();
 		}
+		if (this.#rolesFirst && this.#viewMode === "presets") return this.#renderBrowser(width);
+		if (this.#viewMode === "models" && this.#tabBar) return this.#renderBrowser(width);
 		return super.render(width);
+	}
+
+	#canFocusBrowseRail(): boolean {
+		return this.#rolesFirst && this.#wideBrowser && !this.#temporaryOnly && !this.#smartRoutingOnly;
+	}
+
+	#resetPresetPreview(): void {
+		this.#previewProfileName = undefined;
+		this.#presetScopeMenuOpen = false;
+		this.#presetScopeIndex = 0;
+		this.#presetLoginHint = undefined;
+	}
+
+	#openPresetsFromBrowser(focusContent: boolean, preserveRoleEdit = false): void {
+		if (!preserveRoleEdit) this.#clearRoleEditState();
+		this.#rememberModelSelection();
+		this.#smartRoutingPanel = undefined;
+		const wasPresets = this.#viewMode === "presets";
+		this.#viewMode = "presets";
+		this.#clampPresetCursor();
+		if (focusContent) this.#browseFocused = false;
+		this.#renderPresetLanding();
+		this.#requestRender();
+		if (wasPresets) {
+			void this.#refreshProviderAuth();
+		} else {
+			void this.#initializePresetLanding();
+		}
+	}
+
+	#previewBrowseItem(index: number): void {
+		const items = this.#browseItems();
+		if (items.length === 0) return;
+		const target = items[((index % items.length) + items.length) % items.length];
+		if (!target) return;
+		if (target.tab === "presets") {
+			if (this.#viewMode !== "presets") this.#openPresetsFromBrowser(false, true);
+			else this.#requestRender();
+			return;
+		}
+		const targetTab = this.#providers[target.tab];
+		if (!targetTab) return;
+		if (this.#viewMode === "models" && this.#activeTabIndex === target.tab) {
+			this.#requestRender();
+			return;
+		}
+		const wasPresets = this.#viewMode === "presets";
+		this.#rememberModelSelection();
+		this.#viewMode = "models";
+		this.#smartRoutingPanel = undefined;
+		this.#activeTabIndex = target.tab;
+		this.#pickerEffort = undefined;
+		if (this.#catalogLoaded) {
+			// Presets can sit open while provider auth/catalog changes; re-materialize
+			// the latest model list before presenting the returned provider view.
+			if (wasPresets && this.#refreshCatalogView()) {
+				const refreshedIndex = this.#providers.findIndex(tab => tab.id === targetTab.id);
+				const fallbackIndex = this.#providers.findIndex(tab => tab.id === ALL_TAB);
+				this.#activeTabIndex = refreshedIndex >= 0 ? refreshedIndex : fallbackIndex >= 0 ? fallbackIndex : 0;
+				this.#applyTabFilter();
+			}
+			this.#presentCatalogView();
+			this.#restoreModelSelection(this.#getActiveTabId());
+			this.#updateList();
+			this.#requestRender();
+		} else {
+			this.#selectedIndex = 0;
+			void this.#initializeCatalogView();
+			this.#requestRender();
+		}
+	}
+
+	#focusBrowseContent(action: "open" | "back"): void {
+		if (!this.#browseFocused) return;
+		this.#browseFocused = false;
+		if (this.#viewMode === "presets") {
+			this.#clearRoleEditState();
+			this.#requestRender();
+			return;
+		}
+		if (action === "open" && this.#viewMode === "models" && this.#getActiveTabId() === ROLES_TAB) {
+			this.#returnToRoles();
+			return;
+		}
+		this.#requestRender();
+		if (this.#viewMode === "models") this.#refreshSelectedProviderInBackground();
+	}
+
+	#handleBrowseRailInput(keyData: string): boolean {
+		const bindings = getKeybindings();
+		if (matchesKey(keyData, "escape")) {
+			this.#focusBrowseContent("back");
+			return true;
+		}
+		if (bindings.matches(keyData, "tui.select.cancel")) {
+			this.#onCancelCallback();
+			return true;
+		}
+		if (matchesKey(keyData, "f2")) {
+			this.#openPresetsFromBrowser(true);
+			return true;
+		}
+		if (matchesKey(keyData, "left")) return true;
+		if (
+			matchesKey(keyData, "right") ||
+			bindings.matches(keyData, "tui.select.confirm") ||
+			keyData === "\n" ||
+			keyData === "\r" ||
+			matchesKey(keyData, "enter") ||
+			matchesKey(keyData, "return")
+		) {
+			this.#focusBrowseContent("open");
+			return true;
+		}
+		const items = this.#browseItems();
+		if (items.length === 0) return true;
+		const up = bindings.matches(keyData, "tui.select.up") || matchesKey(keyData, "up");
+		const down = bindings.matches(keyData, "tui.select.down") || matchesKey(keyData, "down");
+		const pageUp = bindings.matches(keyData, "tui.select.pageUp");
+		const pageDown = bindings.matches(keyData, "tui.select.pageDown");
+		if (up || down) {
+			const current = this.#browseIndex(items);
+			this.#previewBrowseItem(current + (up ? -1 : 1));
+			return true;
+		}
+		if (pageUp || pageDown) {
+			const current = this.#browseIndex(items);
+			const next = Math.min(
+				items.length - 1,
+				Math.max(0, current + (pageUp ? -this.#railPageSize : this.#railPageSize)),
+			);
+			if (next !== current) this.#previewBrowseItem(next);
+			return true;
+		}
+		return true;
 	}
 
 	handleInput(keyData: string): void {
 		if (this.#roleSaving) return;
+		if (
+			this.#viewMode === "presets" &&
+			this.#previewProfileName &&
+			!this.#getProfileByName(this.#previewProfileName)
+		) {
+			this.#resetPresetPreview();
+			this.#clampPresetCursor();
+		}
 		if (this.#viewMode === "smart-routing") {
 			if (this.#smartRoutingPanel) {
 				this.#smartRoutingPanel.handleInput(keyData);
@@ -3542,6 +4437,55 @@ export class ModelSelectorComponent extends Container {
 		}
 		if (this.#pendingActionItem) {
 			this.#handleActionMenuInput(keyData);
+			return;
+		}
+
+		// Activation and PageDown can arrive together before the deferred first frame.
+		if (this.#rolesFirst && !this.#browserMeasured && (this.#viewMode === "models" || this.#browseFocused)) {
+			const keys = getKeybindings();
+			if (keys.matches(keyData, "tui.select.pageUp") || keys.matches(keyData, "tui.select.pageDown")) {
+				this.#renderRolesFirstBrowser(this.#tui.terminal?.columns || 80);
+			}
+		}
+		const canBrowse = this.#canFocusBrowseRail();
+		if (canBrowse && !this.#browseFocused && this.#viewMode === "models" && matchesKey(keyData, "right")) {
+			if (this.#getActiveTabId() !== ROLES_TAB) this.#searchInput.handleInput(keyData);
+			return;
+		}
+		if (!canBrowse) this.#browseFocused = false;
+		if (
+			canBrowse &&
+			this.#newRoleName === undefined &&
+			!this.#presetScopeMenuOpen &&
+			(matchesKey(keyData, "tab") || matchesKey(keyData, "shift+tab"))
+		) {
+			// Cycling through a category is not an explicit exit from a role picker.
+			this.#previewBrowseItem(this.#browseIndex() + (matchesKey(keyData, "tab") ? 1 : -1));
+			if (!this.#browseFocused && this.#viewMode === "models" && this.#getActiveProviderId()) {
+				this.#refreshSelectedProviderInBackground();
+			}
+			return;
+		}
+		if (canBrowse && this.#browseFocused) {
+			if (this.#handleBrowseRailInput(keyData)) return;
+		} else if (
+			canBrowse &&
+			this.#newRoleName === undefined &&
+			!this.#presetScopeMenuOpen &&
+			matchesKey(keyData, "left")
+		) {
+			this.#browseFocused = true;
+			this.#requestRender();
+			return;
+		}
+		if (
+			this.#viewMode === "models" &&
+			!this.#temporaryOnly &&
+			this.#newRoleName === undefined &&
+			!this.#presetScopeMenuOpen &&
+			matchesKey(keyData, "f2")
+		) {
+			this.#openPresetsFromBrowser(true);
 			return;
 		}
 
@@ -3613,7 +4557,10 @@ export class ModelSelectorComponent extends Container {
 			}
 			if (pageUp || pageDown) {
 				if (count === 0) return;
-				this.#roleIndex = pageUp ? 0 : count - 1;
+				this.#roleIndex = Math.min(
+					count - 1,
+					Math.max(0, this.#roleIndex + (pageUp ? -this.#browserPageSize : this.#browserPageSize)),
+				);
 				this.#requestRender();
 				return;
 			}
@@ -3622,9 +4569,7 @@ export class ModelSelectorComponent extends Container {
 				return;
 			}
 			if (matchesKey(keyData, "f2")) {
-				this.#viewMode = "presets";
-				this.#renderPresetLanding();
-				void this.#initializePresetLanding();
+				this.#openPresetsFromBrowser(true);
 				return;
 			}
 			if (bindings.matches(keyData, "tui.select.confirm") || keyData === "\n" || keyData === "\r") {
@@ -3714,7 +4659,7 @@ export class ModelSelectorComponent extends Container {
 				pageUp || pageDown
 					? Math.min(
 							itemCount - 1,
-							Math.max(0, this.#selectedIndex + (pageUp ? -MODEL_PAGE_SIZE : MODEL_PAGE_SIZE)),
+							Math.max(0, this.#selectedIndex + (pageUp ? -this.#browserPageSize : this.#browserPageSize)),
 						)
 					: (this.#selectedIndex + (up ? -1 : 1) + itemCount) % itemCount;
 			this.#pickerEffort = undefined;
@@ -3784,6 +4729,7 @@ export class ModelSelectorComponent extends Container {
 				this.#presetScopeIndex = this.#presetScopeIndex === 0 ? actionCount - 1 : this.#presetScopeIndex - 1;
 			} else {
 				this.#presetCursor = this.#presetCursor === 0 ? rows.length - 1 : this.#presetCursor - 1;
+				this.#presetCursorMovedByUser = true;
 				this.#previewProfileName = undefined;
 				this.#presetLoginHint = undefined;
 				this.#clampPresetCursor();
@@ -3798,6 +4744,7 @@ export class ModelSelectorComponent extends Container {
 				this.#presetScopeIndex = (this.#presetScopeIndex + 1) % this.#getPreviewPresetScopeLabels().length;
 			} else {
 				this.#presetCursor = (this.#presetCursor + 1) % rows.length;
+				this.#presetCursorMovedByUser = true;
 				this.#previewProfileName = undefined;
 				this.#presetLoginHint = undefined;
 				this.#clampPresetCursor();
@@ -3909,10 +4856,12 @@ export class ModelSelectorComponent extends Container {
 			return;
 		}
 		if (row.kind === "browse") {
+			this.#clearRoleEditState();
 			this.#switchToModelMode();
 			return;
 		}
 		if (row.kind === "imageRole") {
+			this.#clearRoleEditState();
 			this.#switchToModelMode(undefined, { imageRoleFilter: true });
 			return;
 		}
@@ -3925,7 +4874,8 @@ export class ModelSelectorComponent extends Container {
 			// A group is a list of alternative presets; only surface a login hint
 			// when none of its members are usable. A partially-usable group stays
 			// navigable so the user can drill in and pick a usable member.
-			if (!this.#isPresetGroupUsable(row.profiles)) {
+			if (!this.#isPresetGroupUsable(row.profiles) && this.#expandedPresetProviderId !== row.groupId) {
+				if (this.#rolesFirst) this.#expandSelectedPresetProvider();
 				const missing = this.#getMissingProviders(row.profiles);
 				this.#presetLoginHint =
 					missing.length > 0
@@ -3981,10 +4931,7 @@ export class ModelSelectorComponent extends Container {
 			this.#presetLoginHint = undefined;
 			if (!this.#relocatePresetCursorForProfile(profileName)) this.#clampPresetCursor();
 		} else {
-			this.#previewProfileName = undefined;
-			this.#presetScopeMenuOpen = false;
-			this.#presetScopeIndex = 0;
-			this.#presetLoginHint = undefined;
+			this.#resetPresetPreview();
 			this.#clampPresetCursor();
 		}
 		void this.#refreshProviderAuth();

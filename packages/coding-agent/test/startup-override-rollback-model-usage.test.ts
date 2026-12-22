@@ -29,7 +29,7 @@ import { loadTestTheme } from "./helpers/test-theme";
 // A failed change must leave the MRU exactly as it was before the change.
 const CLI_MODEL = "openai-codex/gpt-5.5";
 const SONNET = "anthropic/claude-sonnet-5-5";
-const OPUS = "anthropic/claude-opus-5-5";
+const OPUS = "anthropic/claude-opus-5-6";
 const PROFILE = "opus-codex";
 
 interface Env {
