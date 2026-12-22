@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
 import { findSessionOwnershipError, isTranscriptBusy, SessionOwnershipError } from "../src/sdk";
-import { ManagedCommittedMutationError, ManagedReplaceError } from "../src/session/internal/managed-session-storage";
+import {
+	ManagedCommittedMutationError,
+	ManagedReplaceError,
+	RefusedReplacementCleanupPendingError,
+} from "../src/session/internal/managed-session-storage";
 import { SessionStorageExactReplacementBusyError } from "../src/session/session-storage";
 
 test("isTranscriptBusy finds a busy refusal itself or purely re-raised, never behind a failure of its own", () => {
@@ -62,6 +66,10 @@ test("isTranscriptBusy reuses the session manager's busy types without widening 
 	// Receipt cleanup can fail after the replacement was already published, so retrying with the old
 	// expected identity is unsafe.
 	expect(isTranscriptBusy(new Error("managed_replace_receipt_cleanup_pending:io_error"))).toBe(false);
+	// Only the typed refusal for an unpublished staging copy is retryable, including through pure re-raises.
+	expect(isTranscriptBusy(new RefusedReplacementCleanupPendingError())).toBe(true);
+	expect(isTranscriptBusy(reraisedDeep(new RefusedReplacementCleanupPendingError(), 3))).toBe(true);
+	expect(isTranscriptBusy(new Error("wrapper", { cause: new RefusedReplacementCleanupPendingError() }))).toBe(false);
 	expect(isTranscriptBusy(new Error("managed_replace_identity_mismatch"))).toBe(false);
 });
 

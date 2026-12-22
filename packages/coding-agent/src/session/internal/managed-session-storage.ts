@@ -351,7 +351,7 @@ class ReplacementReceiptCaptureDeferredError extends Error {
  * cleanup, this must block the next mutation: continuing into another replacement would stage a
  * fresh transcript-sized copy while the previous one and its receipt are still present.
  */
-class RefusedReplacementCleanupPendingError extends Error {
+export class RefusedReplacementCleanupPendingError extends Error {
 	constructor() {
 		super("managed_replace_receipt_cleanup_pending:io_error");
 		this.name = "RefusedReplacementCleanupPendingError";

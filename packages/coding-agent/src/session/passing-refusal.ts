@@ -6,7 +6,11 @@
  * failures, or a write whose outcome is uncertain (its own machine code) is not a refusal to retry:
  * the session may no longer match its transcript.
  */
-import { ManagedCommittedMutationError, ManagedReplaceError } from "./internal/managed-session-storage";
+import {
+	ManagedCommittedMutationError,
+	ManagedReplaceError,
+	RefusedReplacementCleanupPendingError,
+} from "./internal/managed-session-storage";
 import { purelyReraises } from "./operator-error-message";
 import { SessionOwnershipError } from "./session-ownership";
 import { SessionStorageExactReplacementBusyError } from "./session-storage";
@@ -50,6 +54,9 @@ export function isTranscriptBusyRefusal(error: unknown): boolean {
 			);
 		}
 	}
+	// Only the typed refusal for an unpublished staging copy proves nothing was published. Other
+	// receipt-cleanup failures can occur after publication and must stay latched.
+	if (error instanceof RefusedReplacementCleanupPendingError) return true;
 	return (
 		error instanceof Error &&
 		(error.message === "transcript_busy" || error.message === "managed_replace_failed:destination_busy")
