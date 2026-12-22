@@ -30,6 +30,7 @@ function stripAnsiLines(rawLines: string[]): string[] {
 }
 
 function countCursors(text: string): number {
+	expect(text).not.toContain("❯");
 	return text.split(MODEL_CURSOR).length - 1;
 }
 

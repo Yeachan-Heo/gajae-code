@@ -82,6 +82,7 @@ import {
 } from "../../thinking";
 import { getTabBarTheme } from "../shared";
 import { DynamicBorder } from "./dynamic-border";
+import { modelCursor } from "./model-cursor";
 import type { SmartRoutingIntent } from "./smart-routing-panel";
 import { SmartRoutingPanelComponent } from "./smart-routing-panel";
 
@@ -365,10 +366,6 @@ const CANONICAL_TAB = "CANONICAL";
 const RECENT_TAB = "RECENT";
 const ROLES_TAB = "ROLES";
 const MODEL_PAGE_SIZE = 10;
-
-function modelCursor(): string {
-	return theme.getSymbolPreset() === "ascii" ? ">" : "›";
-}
 
 const STATIC_PROVIDER_TABS: ProviderTabState[] = [
 	{ id: ALL_TAB, label: ALL_TAB },
