@@ -783,6 +783,16 @@ describe("--matrix-json and --task CLI fan-out", () => {
 	let preSuitePlanExists = false;
 	let preSuitePlan: string | null = null;
 
+	const assertCheckoutPlanPreserved = async (phase: string) => {
+		const exists = await Bun.file(checkoutPlanPath).exists();
+		if (preSuitePlanExists) {
+			if (!exists) throw new Error(`${phase} deleted the checkout canonical plan`);
+			if ((await Bun.file(checkoutPlanPath).text()) !== preSuitePlan) throw new Error(`${phase} modified the checkout canonical plan`);
+		} else if (exists) {
+			throw new Error(`${phase} created a checkout canonical plan`);
+		}
+	};
+
 	beforeAll(async () => {
 		preSuitePlanExists = await Bun.file(checkoutPlanPath).exists();
 		preSuitePlan = preSuitePlanExists ? await Bun.file(checkoutPlanPath).text() : null;
@@ -790,13 +800,7 @@ describe("--matrix-json and --task CLI fan-out", () => {
 
 	afterAll(async () => {
 		try {
-			const exists = await Bun.file(checkoutPlanPath).exists();
-			if (preSuitePlanExists) {
-				if (!exists) throw new Error("planner test suite deleted the checkout canonical plan");
-				if ((await Bun.file(checkoutPlanPath).text()) !== preSuitePlan) throw new Error("planner test suite modified the checkout canonical plan");
-			} else if (exists) {
-				throw new Error("planner test suite created a checkout canonical plan");
-			}
+			await assertCheckoutPlanPreserved("planner test suite");
 		} finally {
 			await Promise.all(tempDirs.map(dir => fs.rm(dir, { recursive: true, force: true })));
 		}
@@ -1545,64 +1549,50 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		expect(omitted.stderr).toContain(`affected-plan-invalid: changed package test omitted from canonical plan: ${testFile}`);
 	}, 120_000);
 
-	test("the planner test suite preserves a preexisting checkout plan and receipts still generate", async () => {
-		if (Bun.env.CI_DEV_AFFECTED_PLAN_PRESERVATION_CHILD === "1") return;
+	test("planner output stays isolated from a preexisting plan fixture and receipts still generate", async () => {
+		await assertCheckoutPlanPreserved("earlier planner tests");
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-affected-plan-preserve-"));
 		tempDirs.push(tempDir);
+		const fixturePlanPath = path.join(tempDir, "fixture-plan.json");
+		const generatedPlanPath = path.join(tempDir, "generated-plan.json");
+		const outputFile = path.join(tempDir, "github-output.txt");
 		const fixtureTask = {
 			key: "preserve-plan-task",
 			identity: "fixture:preserve-plan-task",
-			description: "Preserve checkout plan fixture",
+			description: "Preserve plan fixture",
 			command: [process.execPath, "-e", "process.exit(0)"],
 			capabilities: { rust: false, nextest: false, nativeConsumer: false, nativeProducer: false },
 			phase: "legacy",
 		};
-		const planRaw = JSON.stringify({ schemaVersion: 1, sourceSha, mode: "push", paths: ["CHANGELOG.md"], tasks: [fixtureTask] });
-		const planDigest = new Bun.CryptoHasher("sha256").update(planRaw).digest("hex");
+		const fixtureRaw = JSON.stringify({ schemaVersion: 1, sourceSha, mode: "push", paths: ["CHANGELOG.md"], tasks: [fixtureTask] });
+		const fixtureDigest = new Bun.CryptoHasher("sha256").update(fixtureRaw).digest("hex");
 		const descriptor = { key: fixtureTask.key, identity: fixtureTask.identity, slot: 0 };
-		try {
-			const exists = await Bun.file(checkoutPlanPath).exists();
-			if (preSuitePlanExists) {
-				if (!exists) throw new Error("earlier planner tests deleted the checkout canonical plan");
-				if ((await Bun.file(checkoutPlanPath).text()) !== preSuitePlan) throw new Error("earlier planner tests modified the checkout canonical plan");
-			} else if (exists) {
-				throw new Error("earlier planner tests created a checkout canonical plan");
-			}
-			await Bun.write(checkoutPlanPath, planRaw);
-			const proc = Bun.spawn(["bun", "test", "scripts/ci-dev-affected.test.ts"], {
-				cwd: repoRoot,
-				env: { ...process.env, CI_DEV_AFFECTED_PLAN_PRESERVATION_CHILD: "1" },
-				stdout: "pipe",
-				stderr: "pipe",
-			});
-			const [stdout, stderr, exitCode] = await Promise.all([
-				new Response(proc.stdout).text(),
-				new Response(proc.stderr).text(),
-				proc.exited,
-			]);
-			if (exitCode !== 0) throw new Error(`nested planner test suite failed (${exitCode}):\n${stdout}\n${stderr}`);
-			expect(await Bun.file(checkoutPlanPath).exists()).toBe(true);
-			expect(await Bun.file(checkoutPlanPath).text()).toBe(planRaw);
-			const receiptDir = path.join(tempDir, "receipts");
-			const wrote = await runScript(["--write-shard-receipts"], "CHANGELOG.md", {
-				CI_DEV_AFFECTED_PLAN: checkoutPlanPath,
-				CI_DEV_PLAN_DIGEST: planDigest,
-				CI_DEV_PLAN_SOURCE_SHA: sourceSha,
-				CI_DEV_PLAN_MODE: "push",
-				CI_DEV_SHARD_RECEIPTS: receiptDir,
-				CI_DEV_MATRIX_TASKS: JSON.stringify([descriptor]),
-				CI_DEV_MATRIX_IDENTITY: matrixBatchIdentity([descriptor]),
-				CI_DEV_MATRIX_NATIVE: "false",
-				CI_DEV_MATRIX_RUST: "false",
-				CI_DEV_MATRIX_NEXTEST: "false",
-			});
-			if (wrote.exitCode !== 0) throw new Error(`receipt write failed (${wrote.exitCode}):\n${wrote.stdout}\n${wrote.stderr}`);
-			expect(await Bun.file(path.join(receiptDir, "0.json")).text()).toBe(JSON.stringify({ key: fixtureTask.key, identity: fixtureTask.identity }));
-		} finally {
-			if (preSuitePlanExists) await Bun.write(checkoutPlanPath, preSuitePlan!);
-			else await fs.rm(checkoutPlanPath, { force: true });
-		}
-	}, 180_000);
+		await Bun.write(fixturePlanPath, fixtureRaw);
+		const generated = await runScript(["--matrix-json"], "CHANGELOG.md", {
+			CI_DEV_AFFECTED_PLAN_OUTPUT: generatedPlanPath,
+			GITHUB_OUTPUT: outputFile,
+		});
+		if (generated.exitCode !== 0) throw new Error(`isolated planner run failed (${generated.exitCode}):\n${generated.stdout}\n${generated.stderr}`);
+		expect(await Bun.file(generatedPlanPath).exists()).toBe(true);
+		expect(await Bun.file(fixturePlanPath).text()).toBe(fixtureRaw);
+		await assertCheckoutPlanPreserved("isolated planner run");
+		const receiptDir = path.join(tempDir, "receipts");
+		const wrote = await runScript(["--write-shard-receipts"], "CHANGELOG.md", {
+			CI_DEV_AFFECTED_PLAN: fixturePlanPath,
+			CI_DEV_PLAN_DIGEST: fixtureDigest,
+			CI_DEV_PLAN_SOURCE_SHA: sourceSha,
+			CI_DEV_PLAN_MODE: "push",
+			CI_DEV_SHARD_RECEIPTS: receiptDir,
+			CI_DEV_MATRIX_TASKS: JSON.stringify([descriptor]),
+			CI_DEV_MATRIX_IDENTITY: matrixBatchIdentity([descriptor]),
+			CI_DEV_MATRIX_NATIVE: "false",
+			CI_DEV_MATRIX_RUST: "false",
+			CI_DEV_MATRIX_NEXTEST: "false",
+		});
+		if (wrote.exitCode !== 0) throw new Error(`receipt write failed (${wrote.exitCode}):\n${wrote.stdout}\n${wrote.stderr}`);
+		expect(await Bun.file(path.join(receiptDir, "0.json")).text()).toBe(JSON.stringify({ key: fixtureTask.key, identity: fixtureTask.identity }));
+		await assertCheckoutPlanPreserved("isolated receipt generation");
+	}, 120_000);
 
 	test("--task runs exactly the selected planned task", async () => {
 		const { stdout, exitCode } = await runScript(["--task=affected-dry-run"], "scripts/ci-dev-affected.ts");
