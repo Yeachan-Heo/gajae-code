@@ -446,6 +446,7 @@ type BrokerSession = {
 	terminal?: boolean;
 	endpointGeneration?: number;
 	endpointMtimeMs?: number;
+	filesystemScope?: string;
 	title?: string;
 	updatedAt?: string;
 };
@@ -2359,10 +2360,15 @@ export class AcpAgent implements AcpAgentHandlers {
 			...(cwd ? { cwd, canonicalCwd } : {}),
 			...(connection.hostSessionStorageModule ? { brokerVerifiedModule: connection.hostSessionStorageModule } : {}),
 		});
+		const visibleScoped = scoped.filter(session => {
+			const candidate = object(session) as BrokerSession | undefined;
+			if (candidate?.filesystemScope === "cwd") return false;
+			return typeof candidate?.sessionId !== "string" || !saved.confinedSessionIds.has(candidate.sessionId);
+		});
 		return mergeAcpSessionHistory(
-			acpIndexedSessionRows(scoped, this.#knownSessionMetadata),
+			acpIndexedSessionRows(visibleScoped, this.#knownSessionMetadata),
 			indexedIds,
-			saved.rows.filter(transcript => !this.#ephemeralSessionIds.has(transcript.sessionId)),
+			saved.transcripts.filter(transcript => !this.#ephemeralSessionIds.has(transcript.sessionId)),
 			{ hostStored: saved.hostStored },
 		);
 	}

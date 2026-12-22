@@ -26,6 +26,7 @@ import { readSessionMetadata } from "../../sdk/session-readonly/metadata";
 import { identityFor } from "../../sdk/session-readonly/scope";
 import type { SessionStorageStat } from "../../sdk/session-readonly/storage";
 import { loadHostSessionStorage } from "../../session/host-session-storage";
+import { SessionManager } from "../../session/session-manager";
 import type { SessionStorage } from "../../session/session-storage";
 
 export const ACP_SESSION_PAGE_SIZE = 50;
@@ -68,27 +69,40 @@ export interface AcpSessionHistoryRow {
 function resolvableTranscripts(
 	listed: Extract<ListManagedSessionCandidatesResult, { kind: "complete" }>,
 	cwd: string,
-): AcpSavedTranscriptRow[] {
+): { rows: AcpSavedTranscriptRow[]; confinedSessionIds: Set<string> } {
 	const invalidIds = new Set(listed.invalid.flatMap(candidate => candidate.sessionId ?? []));
 	const counts = new Map<string, number>();
 	for (const candidate of listed.owned) counts.set(candidate.sessionId, (counts.get(candidate.sessionId) ?? 0) + 1);
-	return listed.owned
-		.filter(
-			candidate =>
-				counts.get(candidate.sessionId) === 1 &&
-				!invalidIds.has(candidate.sessionId) &&
-				candidate.identity.nlink !== undefined &&
-				candidate.identity.ctimeNs !== undefined,
+	const rows: AcpSavedTranscriptRow[] = [];
+	const confinedSessionIds = new Set<string>();
+	for (const candidate of listed.owned) {
+		if (
+			counts.get(candidate.sessionId) !== 1 ||
+			invalidIds.has(candidate.sessionId) ||
+			candidate.identity.nlink === undefined ||
+			candidate.identity.ctimeNs === undefined
 		)
-		.map(candidate => ({
+			continue;
+		// A confined transcript cannot be opened by a lifecycle host; hide both the
+		// transcript row and any matching broker index row before metadata projection.
+		if (SessionManager.inspectTranscriptScope(candidate.path)?.confined === true) {
+			confinedSessionIds.add(candidate.sessionId);
+			continue;
+		}
+		rows.push({
 			sessionId: candidate.sessionId,
 			cwd,
 			path: candidate.path,
 			mtimeMs: candidate.identity.mtimeMs,
-		}));
+		});
+	}
+	return { rows, confinedSessionIds };
 }
 
-async function scanScope(scope: ManagedSessionScope, cwd: string): Promise<AcpSavedTranscriptRow[]> {
+async function scanScope(
+	scope: ManagedSessionScope,
+	cwd: string,
+): Promise<{ rows: AcpSavedTranscriptRow[]; confinedSessionIds: Set<string> }> {
 	const listed = await listManagedSessionCandidates({ scope });
 	if (listed.kind !== "complete")
 		throw new AcpSdkAdapterError("unavailable", `Saved ACP sessions could not be listed: ${listed.message}`);
@@ -249,7 +263,9 @@ async function listHostStoredTranscripts(
  * session root is read and rows carry the scope's canonical workspace path.
  */
 export interface AcpSavedTranscriptListing {
-	rows: AcpSavedTranscriptRow[];
+	transcripts: AcpSavedTranscriptRow[];
+	/** Confined managed transcripts, whose listing rows and index rows must stay hidden. */
+	confinedSessionIds: Set<string>;
 	/** The configured host store is authoritative over managed plaintext transcripts. */
 	hostStored: boolean;
 }
@@ -263,23 +279,29 @@ export async function listAcpSavedTranscripts(input: {
 }): Promise<AcpSavedTranscriptListing> {
 	const hostStorage = await loadAcpHostSessionStorage(input.brokerVerifiedModule);
 	// A configured host store is authoritative: managed plaintext files are not candidates.
-	if (hostStorage) return { rows: await listHostStoredTranscripts(input, hostStorage), hostStored: true };
+	if (hostStorage)
+		return {
+			transcripts: await listHostStoredTranscripts(input, hostStorage),
+			confinedSessionIds: new Set(),
+			hostStored: true,
+		};
 	if (input.cwd !== undefined) {
 		const resolved = await resolveManagedSessionScope({ cwd: input.cwd, agentDir: input.agentDir });
-		return {
-			rows:
-				resolved.kind !== "resolved"
-					? []
-					: await scanScope(resolved.scope, input.canonicalCwd ?? resolved.scope.canonicalCwd),
-			hostStored: false,
-		};
+		if (resolved.kind !== "resolved") return { transcripts: [], confinedSessionIds: new Set(), hostStored: false };
+		const scanned = await scanScope(resolved.scope, input.canonicalCwd ?? resolved.scope.canonicalCwd);
+		return { transcripts: scanned.rows, confinedSessionIds: scanned.confinedSessionIds, hostStored: false };
 	}
 	const scopes = await resolveRecentSessionScopes({ agentDir: input.agentDir, allWorkspaces: true });
 	if (scopes.kind !== "complete")
 		throw new AcpSdkAdapterError("unavailable", `Saved ACP sessions could not be listed: ${scopes.message}`);
-	const rows: AcpSavedTranscriptRow[] = [];
-	for (const scope of scopes.scopes) rows.push(...(await scanScope(scope, scope.canonicalCwd)));
-	return { rows, hostStored: false };
+	const transcripts: AcpSavedTranscriptRow[] = [];
+	const confinedSessionIds = new Set<string>();
+	for (const scope of scopes.scopes) {
+		const scanned = await scanScope(scope, scope.canonicalCwd);
+		transcripts.push(...scanned.rows);
+		for (const sessionId of scanned.confinedSessionIds) confinedSessionIds.add(sessionId);
+	}
+	return { transcripts, confinedSessionIds, hostStored: false };
 }
 
 function compareHistoryRows(left: AcpSessionHistoryRow, right: AcpSessionHistoryRow): number {

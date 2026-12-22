@@ -1,4 +1,3 @@
-import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import type * as natives from "@gajae-code/natives";
@@ -12,7 +11,7 @@ async function findNatives(): Promise<typeof import("@gajae-code/natives")> {
 
 import type { Component } from "@gajae-code/tui";
 import { Text } from "@gajae-code/tui";
-import { isEnoent, prompt, untilAborted } from "@gajae-code/utils";
+import { prompt, untilAborted } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { InternalUrlRouter } from "../internal-urls";
@@ -21,16 +20,20 @@ import findDescription from "../prompts/tools/find.md" with { type: "text" };
 import { type TruncationResult, truncateHead } from "../session/streaming-output";
 import { Ellipsis, fileHyperlink, renderFileList, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
+import { confinedGlob } from "./confine-walk";
 import { applyListLimit } from "./list-limit";
 import { formatFullOutputReference, type OutputMeta } from "./output-meta";
 import {
+	assertRealpathInsideActiveWorkspace,
 	formatPathRelativeToCwd,
+	getActiveWorkspaceConfinement,
 	hasGlobPathChars,
 	normalizeFindPathInput,
 	parseFindPattern,
 	partitionExistingPaths,
 	resolveExplicitFindPatterns,
 	resolveToCwd,
+	statSearchBase,
 } from "./path-utils";
 import {
 	createCachedComponent,
@@ -217,6 +220,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 			const hasGlob = multiPattern ? true : (parsedPattern?.hasGlob ?? false);
 			const globPattern = multiPattern?.globPattern ?? parsedPattern?.globPattern ?? "**/*";
 			const searchPath = resolveToCwd(multiPattern?.basePath ?? parsedPattern?.basePath ?? ".", this.session.cwd);
+			await assertRealpathInsideActiveWorkspace(searchPath);
 			const scopePath = multiPattern?.scopePath ?? formatScopePath(searchPath);
 
 			if (searchPath === "/") {
@@ -318,20 +322,15 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				return buildResult(relativized);
 			}
 
-			let searchStat: fs.Stats;
-			try {
-				searchStat = await fs.promises.stat(searchPath);
-			} catch (err) {
-				if (isEnoent(err)) {
-					throw new ToolError(`Path not found: ${scopePath}`);
-				}
-				throw err;
+			const searchStat = await statSearchBase(searchPath);
+			if (!searchStat) {
+				throw new ToolError(`Path not found: ${scopePath}`);
 			}
 
-			if (!hasGlob && searchStat.isFile()) {
+			if (!hasGlob && searchStat.isFile) {
 				return buildResult([scopePath]);
 			}
-			if (!searchStat.isDirectory()) {
+			if (!searchStat.isDirectory) {
 				throw new ToolError(`Path is not a directory: ${searchPath}`);
 			}
 
@@ -377,13 +376,19 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				emitUpdate();
 			};
 
+			// A confined walk runs in a worker sandboxed to the root, so a directory swapped
+			// for an outside symlink after the check above cannot be walked.
+			const confinedRoot = getActiveWorkspaceConfinement()?.root;
+			const glob: typeof nativeBindings.glob = confinedRoot
+				? (options, callback) => confinedGlob(confinedRoot, options, callback ?? undefined)
+				: nativeBindings.glob;
 			// With a type filter the native glob classifies each symlink by its target's metadata.
 			// Unfiltered, every entry keeps its own type; files are picked here, after the full walk,
 			// so directories cannot use up the limit.
 			const skipSymlinks = this.session.findSkipsSymlinks === true;
 			const doGlob = async (useGitignore: boolean) =>
 				untilAborted(combinedSignal, () =>
-					nativeBindings.glob(
+					glob(
 						{
 							pattern: globPattern,
 							path: searchPath,
