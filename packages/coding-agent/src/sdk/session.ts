@@ -77,6 +77,7 @@ import {
 	type ModelProfileOwnershipMarker,
 	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
+	readLegacyModelProfileMaterializationUpgradeEvidence,
 } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
 import { kNoAuth, ModelRegistry } from "../config/model-registry";
@@ -2649,9 +2650,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const resumeModelBehavior = settings.get("session.resumeModelBehavior");
 		const persistedDefaultChain = existingSession.configuredModelChains.default;
 		const settingsDefaultEntries = normalizeModelSelectorValue(settings.getModelRole("default"));
-		const materializationReceiptDigest = readDurableModelProfileMaterializationReceipt(
-			settings.getGlobal("modelProfile.roleWrites"),
-		);
+		const roleWrites = settings.getGlobal("modelProfile.roleWrites");
+		const materializationReceiptDigest = readDurableModelProfileMaterializationReceipt(roleWrites);
+		const legacyMaterializationUpgrade =
+			materializationReceiptDigest === undefined && readLegacyModelProfileMaterializationUpgradeEvidence(roleWrites);
+		const hasMaterializationEvidence = materializationReceiptDigest !== undefined || legacyMaterializationUpgrade;
 		const persistedChainEntryId =
 			materializationReceiptDigest !== undefined
 				? sessionManager.getModelProfileMaterializationKey(existingBranch)
@@ -2660,8 +2663,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			sessionId: sessionManager.getSessionId(),
 			persistedChain: persistedDefaultChain,
 			persistedChainEntryId,
-			ownership: materializationReceiptDigest !== undefined ? readDurableModelProfileOwnership(settings) : undefined,
+			ownership: hasMaterializationEvidence ? readDurableModelProfileOwnership(settings) : undefined,
 			receiptDigest: materializationReceiptDigest,
+			legacyUpgradeEvidence: legacyMaterializationUpgrade,
 			currentDefaultEntries: settingsDefaultEntries,
 		});
 		const defaultModelEntries =
@@ -3002,18 +3006,29 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		// If still no model, try settings default.
 		// Skip settings fallback when an explicit model was requested.
+		const settingsFallbackModel = defaultRoleSpec.model;
+		// Receipt recovery resolved the committed chain against the enabled chat set. The
+		// generic fallback must not reselect a model that set excluded (or an image-only
+		// head) and otherwise fail closed instead of handing the provider an invalid chat model.
+		const settingsFallbackChatEligible =
+			settingsFallbackModel !== undefined &&
+			(!interruptedMaterialization ||
+				(!isImageOnlyModel(settingsFallbackModel) &&
+					allowedModels.some(
+						candidate =>
+							candidate.provider.toLowerCase() === settingsFallbackModel.provider.toLowerCase() &&
+							candidate.id.toLowerCase() === settingsFallbackModel.id.toLowerCase(),
+					)));
 		if (
 			!hasExplicitModel &&
 			!model &&
 			!savedDefaultCredentialUnavailable &&
-			defaultRoleSpec.model &&
-			// Receipt recovery must remain chat-eligible: the chain resolver already rejected an
-			// image-only committed default, so the unfiltered settings fallback must not reselect it.
-			!(interruptedMaterialization && isImageOnlyModel(defaultRoleSpec.model)) &&
-			!isCredentialPinBlocking(defaultRoleSpec.model.provider) &&
-			(!preferredCredentialProvider || defaultRoleSpec.model.provider === preferredCredentialProvider)
+			settingsFallbackModel &&
+			settingsFallbackChatEligible &&
+			!isCredentialPinBlocking(settingsFallbackModel.provider) &&
+			(!preferredCredentialProvider || settingsFallbackModel.provider === preferredCredentialProvider)
 		) {
-			const settingsDefaultModel = defaultRoleSpec.model;
+			const settingsDefaultModel = settingsFallbackModel;
 			logger.time("resolveSettingsDefaultModel", () => {
 				// defaultRoleSpec.model already comes from modelRegistry.getAvailable(),
 				// so re-validating auth here just repeats the expensive lookup path.

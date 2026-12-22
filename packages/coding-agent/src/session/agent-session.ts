@@ -316,6 +316,7 @@ import {
 	readDurableModelProfileOwnershipFromRaw,
 	readDurableModelProfileRoleWrites,
 	readDurableModelProfileRoleWritesFromRaw,
+	readLegacyModelProfileMaterializationUpgradeEvidence,
 	readSettingsConfigFingerprint,
 	readSettingsDurableWriteEpoch,
 	withModelProfileMaterializationReceiptDigest,
@@ -34425,17 +34426,23 @@ export class AgentSession {
 			configuredChain?.origin === "legacy_session" &&
 			configuredChain.entries.length === 1 &&
 			settingsEntries.length > 1;
+		const roleWrites = materializeSettingsChain ? this.settings.getGlobal("modelProfile.roleWrites") : undefined;
 		const materializationReceiptDigest = materializeSettingsChain
-			? readDurableModelProfileMaterializationReceipt(this.settings.getGlobal("modelProfile.roleWrites"))
+			? readDurableModelProfileMaterializationReceipt(roleWrites)
 			: undefined;
+		const legacyMaterializationUpgrade =
+			materializeSettingsChain &&
+			materializationReceiptDigest === undefined &&
+			readLegacyModelProfileMaterializationUpgradeEvidence(roleWrites);
 		let interruptedLegacyMaterialization = false;
 		let completedOnAnotherBranch = false;
-		if (materializationReceiptDigest && configuredChain) {
+		if ((materializationReceiptDigest || legacyMaterializationUpgrade) && configuredChain) {
 			const evidence = {
 				sessionId: this.sessionManager.getSessionId(),
 				persistedChain: configuredChain,
 				ownership: readDurableModelProfileOwnership(this.settings),
 				receiptDigest: materializationReceiptDigest,
+				legacyUpgradeEvidence: legacyMaterializationUpgrade,
 				currentDefaultEntries: settingsEntries,
 			};
 			const matches = (persistedChainEntryId: string | undefined) =>
@@ -38504,9 +38511,13 @@ export class AgentSession {
 				// settings. Only the exact session/chain receipt written in that atomic
 				// commit proves the interruption; later settings/chain changes and other
 				// sessions preserve keepSessionModel.
-				const materializationReceiptDigest = readDurableModelProfileMaterializationReceipt(
-					this.settings.getGlobal("modelProfile.roleWrites"),
-				);
+				const roleWrites = this.settings.getGlobal("modelProfile.roleWrites");
+				const materializationReceiptDigest = readDurableModelProfileMaterializationReceipt(roleWrites);
+				const legacyMaterializationUpgrade =
+					materializationReceiptDigest === undefined &&
+					readLegacyModelProfileMaterializationUpgradeEvidence(roleWrites);
+				const hasMaterializationEvidence =
+					materializationReceiptDigest !== undefined || legacyMaterializationUpgrade;
 				const persistedChainEntryId =
 					materializationReceiptDigest !== undefined
 						? this.sessionManager.getModelProfileMaterializationKey()
@@ -38515,11 +38526,9 @@ export class AgentSession {
 					sessionId: this.sessionManager.getSessionId(),
 					persistedChain: configuredDefaultChain,
 					persistedChainEntryId,
-					ownership:
-						materializationReceiptDigest !== undefined
-							? readDurableModelProfileOwnership(this.settings)
-							: undefined,
+					ownership: hasMaterializationEvidence ? readDurableModelProfileOwnership(this.settings) : undefined,
 					receiptDigest: materializationReceiptDigest,
+					legacyUpgradeEvidence: legacyMaterializationUpgrade,
 					currentDefaultEntries: settingsDefaultEntries,
 				});
 				if (persistedChainIsStale && (!switchingToDifferentSession || retainsDurableProfileLayer)) {
@@ -38529,11 +38538,9 @@ export class AgentSession {
 						sessionId: this.sessionManager.getSessionId(),
 						persistedChain: configuredDefaultChain,
 						persistedChainEntryId,
-						ownership:
-							materializationReceiptDigest !== undefined
-								? readDurableModelProfileOwnership(this.settings)
-								: undefined,
+						ownership: hasMaterializationEvidence ? readDurableModelProfileOwnership(this.settings) : undefined,
 						receiptDigest: materializationReceiptDigest,
+						legacyUpgradeEvidence: legacyMaterializationUpgrade,
 						currentDefaultEntries: settingsDefaultEntries,
 					});
 				}

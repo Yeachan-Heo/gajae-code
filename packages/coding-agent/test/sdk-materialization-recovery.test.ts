@@ -289,6 +289,30 @@ describe("SDK model-profile materialization recovery", () => {
 		tempDir.removeSync();
 	});
 
+	it("repairs a pre-receipt interrupted materialization through the upgrade discriminator", async () => {
+		const oldHead = model("old-head");
+		const oldChain = [selector(oldHead)];
+		const newChain = [selector(model("new-head")), selector(model("new-fallback"))];
+		const settings = recoverySettings();
+		const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
+		// Simulate a ledger written by the pre-receipt version: the durable default
+		// advanced but no session-bound receipt or receipt schema marker was written.
+		const ledger = settings.getGlobal("modelProfile.roleWrites") as unknown as {
+			generations: Record<string, number>;
+		};
+		const generations = { ...ledger.generations };
+		delete generations.$materializationReceipt;
+		delete generations.$materializationReceiptGeneration;
+		delete generations.$receiptSchema;
+		settings.set("modelProfile.roleWrites", { schemaVersion: 1, generations } as never);
+
+		const recovered = await createSdkColdSession(target.file, settings);
+		sessions.push(recovered);
+
+		expect(recovered.getConfiguredModelChain("default")).toEqual(newChain);
+		expect(recovered.model?.id).toBe("new-head");
+	});
+
 	it("does not revive a completed recovery when a branch returns to its exact predecessor", async () => {
 		const oldHead = model("old-head");
 		const oldChain = [selector(oldHead)];
@@ -1154,6 +1178,27 @@ describe("SDK model-profile materialization recovery", () => {
 		expect(await switching.switchSession(switchTarget.file)).toBe(false);
 		expect(switching.model?.id).toBe(oldHead.id);
 		expect(await Bun.file(switchTarget.file).text()).toBe(switchBefore);
+	});
+
+	it("fails closed when the generic settings fallback resolves a model excluded by enabledModels", async () => {
+		const retired = retiredModel();
+		const excluded = registeredModel("openai", "gpt-5.4");
+		const allowed = registeredModel("openai", "gpt-5.5");
+		authStorage.setRuntimeApiKey("openai", "test-key");
+		const settings = recoverySettings({ enabledModels: [selector(allowed)] });
+		const target = await createInterruptedTarget({
+			settings,
+			oldModel: retired,
+			oldChain: [selector(retired)],
+			newChain: [selector(excluded)],
+		});
+
+		const cold = await createSdkColdSession(target.file, settings);
+		sessions.push(cold);
+
+		// The committed default is outside the enabled set; receipt recovery rejects it and
+		// the unfiltered settings fallback must not install it as the first chat model.
+		expect(cold.model?.id).not.toBe(excluded.id);
 	});
 
 	it("fails closed when late profile recovery resolves an image-only chat candidate", async () => {
