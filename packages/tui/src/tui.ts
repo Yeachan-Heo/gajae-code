@@ -1296,7 +1296,7 @@ export class TUI extends Container {
 	#liveLaneWidth: number | undefined;
 	#liveLaneOffset = 0;
 	#partialLaneRow: { row: number; prefix: string } | undefined;
-	#foldedHistory: { rows: string[]; top: number } | undefined;
+	#foldedHistory: { rows: string[]; top: number; width: number; offset: number } | undefined;
 	#manualViewportTop: number | undefined;
 	#manualResumeViewportTop: number | undefined; // Preserved through temporary stop/start while manual history is active.
 	#viewportAnchorComponent: Component | null = null;
@@ -3158,6 +3158,18 @@ export class TUI extends Container {
 			// emitting a scroll-producing CRLF at the bottom margin. start() redraws the
 			// viewport and pinned suffix on resume.
 			const bottomRow = Math.max(1, this.terminal.rows);
+			// During suspension the terminal can independently reflow visible
+			// conversation rows into history. Remove only the owned, restorable
+			// viewport before handoff, never the native history or shell prefix.
+			if (
+				temporary &&
+				this.#livePreviewStart !== undefined &&
+				this.#manualViewportTop === undefined &&
+				this.#liveTailBaselineViewportTop > 0 &&
+				displayedFrameLines >= bottomRow
+			) {
+				this.#writeTerminal("\x1b[H\x1b[0J");
+			}
 			this.#writeTerminal(`\x1b[${bottomRow};1H\x1b[1L`);
 			this.#hardwareCursorRow = bottomRow - 1;
 		} else if (displayedFrameLines > 0) {
@@ -3194,7 +3206,10 @@ export class TUI extends Container {
 			this.#handoffHeight = this.terminal.rows;
 			this.#restartDurableLineCount = this.#durableLineCount;
 			this.#restartDurableRenderedLines = this.#durableRenderedLines.slice();
-			this.#restartDurableRawLines = this.#durableRawLines.slice();
+			// A live preview can have admitted more rows since the last durable
+			// frame. Resume must match against what was actually on screen.
+			this.#restartDurableRawLines =
+				this.#liveTailActive && this.#latestRaw.length ? this.#latestRaw.slice() : this.#durableRawLines.slice();
 			this.#restartDurableWidth = this.#previousWidth;
 		} else {
 			this.#handoffHeight = 0;
@@ -5725,7 +5740,6 @@ export class TUI extends Container {
 			if (
 				wasLiveTailActive &&
 				this.#livePreviewStart !== undefined &&
-				!widthChanged &&
 				this.#manualViewportTop === undefined &&
 				!this.overlayStack.length
 			) {
@@ -5734,23 +5748,28 @@ export class TUI extends Container {
 				// Changing the IRC lane rewraps the same transcript without a
 				// terminal resize. Translate the frontier in both directions;
 				// a longer wrapped prefix is not newly appended output.
-				if (this.#liveLaneWidth !== laneWidth) {
-					this.#foldedHistory = undefined;
+				const laneChanged = this.#liveLaneWidth !== laneWidth;
+				if (laneChanged) {
 					// Match only the previously admitted left-lane text. Rows below
 					// that boundary can wrap independently, and the IRC column is not
 					// part of the conversation. Never skip an entire partially seen row.
 					const oldTop = this.#liveTailBaselineViewportTop;
 					const partial = this.#partialLaneRow;
 					this.#partialLaneRow = undefined;
-					if (oldTop > this.#liveLaneOffset || partial) {
-						const previous = this.#latestRaw.length ? this.#latestRaw : this.#latestRenderedLines;
+					const previousOffset = widthChanged ? 0 : this.#liveLaneOffset;
+					if (oldTop > previousOffset || partial) {
+						const previous = this.#latestRaw.length
+							? this.#latestRaw
+							: restartViewportRepaintPending
+								? this.#restartDurableRawLines
+								: this.#latestRenderedLines;
 						const committed =
 							previous
-								.slice(this.#liveLaneOffset, oldTop)
+								.slice(previousOffset, oldTop)
 								.map(line => reflowBoundaryText(sliceByColumn(line, 0, this.#liveLaneWidth ?? width, false)))
 								.join("") + (partial?.prefix ?? "");
 						let matched = 0;
-						let row = laneOffset;
+						let row = widthChanged ? 0 : laneOffset;
 						while (row < prefix && matched < committed.length) {
 							const text = reflowBoundaryText(sliceByColumn(newLines[row], 0, laneWidth, false));
 							if (!committed.startsWith(text, matched)) {
@@ -5765,12 +5784,34 @@ export class TUI extends Container {
 						this.#nativeScrollbackViewportTop = row;
 					}
 				} else if (removed > 0 && !this.#foldedHistory) {
-					this.#foldedHistory = { rows: this.#latestRaw, top: this.#liveTailBaselineViewportTop };
+					this.#foldedHistory = {
+						rows: this.#latestRaw,
+						top: this.#liveTailBaselineViewportTop,
+						width: laneWidth,
+						offset: laneOffset,
+					};
 				}
-				if (this.#foldedHistory && removed !== 0) {
-					const { rows, top } = this.#foldedHistory;
+				if (this.#foldedHistory && removed !== 0 && !laneChanged) {
+					const { rows, top, width: oldWidth, offset } = this.#foldedHistory;
 					let shared = 0;
-					while (shared < top && shared < prefix && rows[shared] === newLines[shared]) shared++;
+					if (oldWidth === laneWidth) {
+						while (shared < top && shared < prefix && rows[shared] === newLines[shared]) shared++;
+					} else {
+						// Expanded cards have borders and padding sized to the old lane.
+						// Compare their content, not the adjacent IRC messages or fill.
+						const body = (line: string, columns: number) =>
+							reflowBoundaryText(sliceByColumn(line, 0, columns, false)).replace(/─+/g, "─");
+						shared = laneOffset;
+						let old = offset;
+						while (
+							old < top &&
+							shared < prefix &&
+							body(rows[old], oldWidth) === body(newLines[shared], laneWidth)
+						) {
+							old++;
+							shared++;
+						}
+					}
 					this.#liveTailBaselineViewportTop = Math.max(
 						shared,
 						this.#liveTailBaselineViewportTop - Math.max(0, removed),

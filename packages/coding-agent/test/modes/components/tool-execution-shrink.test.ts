@@ -598,6 +598,112 @@ describe("tool completion compacts the pinned TUI", () => {
 			});
 		}
 	}
+	for (const isProcessTerminal of [false, true]) {
+		it(`preserves chat rows across suspend and width shrink before tool completion (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const terminal = new VirtualTerminal(100, 24, { isProcessTerminal });
+			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+			const history = Array.from({ length: 30 }, (_, i) => `chat-${String(i).padStart(2, "0")}-${"x".repeat(80)}`);
+			const historyText = new Text(history.join("\n"), 0, 0);
+			const toolB = new ToolExecutionComponent("bash", { command: "printf b" }, {}, undefined, tui);
+			const footer = fixed(["editor", "footer"]);
+			tui.addChild(historyText);
+			tui.addChild(toolB);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			const render = async () => {
+				tui.requestRender();
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+			};
+			const tokens = (lines: string[]): string[] => lines.flatMap(line => line.match(/chat-\d{2}/g) ?? []);
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				toolB.updateResult(
+					{
+						content: [{ type: "text", text: Array.from({ length: 40 }, (_, i) => `stream-${i}`).join("\n") }],
+					},
+					true,
+				);
+				await render();
+				const committedBefore = tokens(plain(terminal.getScrollBuffer()).slice(0, -terminal.rows));
+				expect(committedBefore.length).toBeGreaterThan(0);
+
+				tui.suspend();
+				await terminal.flush();
+				terminal.resize(60, 24);
+				tui.start();
+				await terminal.waitForRender();
+
+				toolB.updateResult({ content: [{ type: "text", text: "done-b" }] }, false);
+				await render();
+				expect(tokens(plain(terminal.getScrollBuffer()))).toEqual(tokens(history));
+			} finally {
+				toolB.dispose();
+				tui.stop();
+			}
+		});
+	}
+
+	for (const isProcessTerminal of [false, true]) {
+		it(`does not duplicate committed tool rows when folding across an IRC lane change (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const width = 100;
+			const terminal = new VirtualTerminal(width, 24, { isProcessTerminal });
+			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+			const chatContainer = new Container();
+			const split = new IrcSplitViewComponent(chatContainer, new IrcObservationLedger(), sidebarTheme);
+			split.setVisible(false);
+			const toolA = new ToolExecutionComponent("bash", { command: "printf a" }, {}, undefined, tui);
+			const toolB = new ToolExecutionComponent("bash", { command: "printf b" }, {}, undefined, tui);
+			const footer = fixed(["editor", "footer"]);
+			chatContainer.addChild(toolA);
+			chatContainer.addChild(toolB);
+			tui.addChild(split);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			const toolAIds = Array.from({ length: 100 }, (_, i) => `tool-a-${String(i).padStart(3, "0")}`);
+			const render = async () => {
+				tui.requestRender();
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+			};
+			const tokens = (lines: string[]): string[] => lines.flatMap(line => line.match(/tool-a-\d{3}/g) ?? []);
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				toolB.updateResult(
+					{
+						content: [{ type: "text", text: Array.from({ length: 40 }, (_, i) => `b-stream-${i}`).join("\n") }],
+					},
+					true,
+				);
+				toolA.updateResult({ content: [{ type: "text", text: toolAIds.join("\n") }] }, false);
+				await render();
+
+				toolA.setExpanded(true);
+				await render();
+				expect(toolA.render(width).length).toBeGreaterThan(100);
+				const nativeBefore = tokens(plain(terminal.getScrollBuffer()).slice(0, -terminal.rows));
+				expect(nativeBefore.length).toBeGreaterThan(0);
+
+				toolA.setExpanded(false);
+				await render();
+				split.setVisible(true);
+				await render();
+				toolA.setExpanded(true);
+				await render();
+
+				const finalTokens = tokens(plain(terminal.getScrollBuffer()));
+				for (const id of nativeBefore) {
+					expect(finalTokens.filter(token => token === id)).toHaveLength(1);
+				}
+			} finally {
+				toolA.dispose();
+				toolB.dispose();
+				tui.stop();
+			}
+		});
+	}
 	class FailingScrollTerminal extends VirtualTerminal {
 		scrollWrites = 0;
 		failOnScrollNumber = 0;
