@@ -1,10 +1,24 @@
+import * as os from "node:os";
 import type { MinimizerOptions, ShellOptions, ShellRunOptions, ShellRunResult } from "@gajae-code/natives";
+import { isCompiledBinary } from "@gajae-code/utils/env";
 import { WITHHOLD_PROJECT_DOTENV_ARG } from "@gajae-code/utils/withhold-dotenv-arg";
 import type { ReleasedProcess } from "./bash-shell-release";
 
 export const BASH_SHELL_WORKER_ARG = "--internal-bash-shell-worker";
 export const BASH_SHELL_SUPERVISOR_ARG = "--internal-bash-shell-supervisor";
 export const BASH_SHELL_RUNTIME_ARG = "--internal-bash-shell-runtime";
+
+/**
+ * The command line of gjc's helper `workerArg`, whose source entry is `entryPath`. It may
+ * start in a directory the model can write. A source run must not load a `.env` or a
+ * `bunfig.toml` (and the code it preloads) there; the compiled binary autoloads neither.
+ * gjc itself also installs a project `.env`, in both forms, unless told to withhold it.
+ */
+export function helperArgv(workerArg: string, entryPath: string): string[] {
+	return isCompiledBinary()
+		? [process.execPath, workerArg, WITHHOLD_PROJECT_DOTENV_ARG]
+		: [process.execPath, "--no-env-file", `--config=${os.devNull}`, entryPath, WITHHOLD_PROJECT_DOTENV_ARG];
+}
 
 /** Whether `argv` is exactly what gjc passes to its own helper `workerArg` in a compiled binary. */
 export function isHelperArgv(argv: readonly string[], workerArg: string): boolean {

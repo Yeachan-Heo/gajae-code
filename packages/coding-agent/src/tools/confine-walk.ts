@@ -1,4 +1,3 @@
-import * as os from "node:os";
 import * as path from "node:path";
 import type {
 	AstFindOptions,
@@ -12,9 +11,8 @@ import type {
 	GrepResult,
 	grep,
 } from "@gajae-code/natives";
-import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
-import { WITHHOLD_PROJECT_DOTENV_ARG } from "@gajae-code/utils/withhold-dotenv-arg";
+import { helperArgv } from "../exec/bash-shell-worker-protocol";
 import type { BuildDirectoryTreeOptions, DirectoryTree } from "../workspace-tree";
 import { sandboxExecAvailable } from "./confine-sandbox";
 import { confineSourceWorkerRefusal } from "./confine-source-worker";
@@ -30,24 +28,9 @@ import { WorkspaceConfinement } from "./workspace-confine";
 
 const STDERR_LIMIT = 8 * 1024;
 
-/**
- * The walk worker's command line. A source-run worker is a Bun program started from
- * the session root, and Bun would load a `.env` or `bunfig.toml` the confined model
- * wrote there (or a name the volume folds to one) before the worker applies its
- * sandbox: the first can name the natives addon to load, the second preloads code. So
- * the source entry is started with `--no-env-file` and gjc's own empty configuration.
- * The compiled binary never autoloads either.
- */
+/** The walk worker's command line. The worker starts in the session root and then sandboxes itself. */
 export function confineWalkWorkerArgv(): string[] {
-	return isCompiledBinary()
-		? [process.execPath, CONFINE_WALK_WORKER_ARG, WITHHOLD_PROJECT_DOTENV_ARG]
-		: [
-				process.execPath,
-				"--no-env-file",
-				`--config=${os.devNull}`,
-				path.join(import.meta.dir, "confine-walk-worker-entry.ts"),
-				WITHHOLD_PROJECT_DOTENV_ARG,
-			];
+	return helperArgv(CONFINE_WALK_WORKER_ARG, path.join(import.meta.dir, "confine-walk-worker-entry.ts"));
 }
 
 function abortError(signal: AbortSignal): Error {

@@ -7,9 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import type { Process as NativeProcess } from "@gajae-code/natives";
-import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
-import { WITHHOLD_PROJECT_DOTENV_ARG } from "@gajae-code/utils/withhold-dotenv-arg";
 import { parseLinuxProcParentPid, parseLinuxProcStartTime, parseLinuxProcState } from "../gjc-runtime/linux-proc";
 import { processIncarnation } from "../sdk/broker/process-incarnation";
 import {
@@ -23,6 +21,7 @@ import {
 	BASH_SHELL_RUNTIME_ARG,
 	type BashShellWorkerRequest,
 	type BashShellWorkerResponse,
+	helperArgv,
 } from "./bash-shell-worker-protocol";
 
 type NativeProcessBindings = { Process: typeof NativeProcess };
@@ -47,17 +46,7 @@ function darwinUniqueProcessId(pid: number, incarnation: string): string | undef
 }
 
 function runtimeArgv(): string[] {
-	if (isCompiledBinary()) return [process.execPath, BASH_SHELL_RUNTIME_ARG, WITHHOLD_PROJECT_DOTENV_ARG];
-	// The supervisor already sanitized this environment. Do not let the source
-	// runtime reload a cwd `.env` that may have changed since the snapshot, or load a
-	// cwd `bunfig.toml` and the code it preloads.
-	return [
-		process.execPath,
-		"--no-env-file",
-		`--config=${os.devNull}`,
-		path.join(import.meta.dir, "bash-shell-runtime-entry.ts"),
-		WITHHOLD_PROJECT_DOTENV_ARG,
-	];
+	return helperArgv(BASH_SHELL_RUNTIME_ARG, path.join(import.meta.dir, "bash-shell-runtime-entry.ts"));
 }
 
 function enableLinuxChildSubreaper(): void {
