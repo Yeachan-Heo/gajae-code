@@ -7690,7 +7690,11 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			onDeadlineExceeded: async (_correlation, signal, isCurrent) => {
 				// Project `.gjc` files are not an opt-in. The shared helper reads the
 				// user/global layer and runtime overrides only (#5583).
-				await autosaveWorktreeOnPromptDeadline(ctx.cwd, options.settings, { isCurrent, signal });
+				await autosaveWorktreeOnPromptDeadline(ctx.cwd, options.settings, {
+					isCurrent,
+					signal,
+					confined: ctx.sessionManager.isFilesystemConfined?.() === true,
+				});
 			},
 			onExpired: correlation => {
 				// The manager invokes retirement only after confirmed settlement and
@@ -8664,6 +8668,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								pid: process.pid,
 								endpointMtimeMs,
 								endpointFileId,
+								...(ctx.sessionManager.isFilesystemConfined?.() === true
+									? { filesystemScope: "cwd" as const }
+									: {}),
 								...(options.ephemeral ? { ephemeral: true } : {}),
 								...(options.lifecycleRequestId ? { lifecycleRequestId: options.lifecycleRequestId } : {}),
 								...(masterRole ? { masterRole } : {}),
@@ -8700,6 +8707,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 									? {}
 									: { hostIncarnation: expected.hostIncarnation }),
 								...(expected.masterRole === undefined ? {} : { masterRole: expected.masterRole }),
+								...(expected.filesystemScope === undefined
+									? {}
+									: { filesystemScope: expected.filesystemScope }),
 								activity: input.activity,
 								ts: input.activity.at,
 							});

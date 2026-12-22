@@ -6,7 +6,7 @@ import path from "node:path";
 import type { FallbackTriggerClass } from "@gajae-code/ai/utils/fallback-transport";
 import * as native from "@gajae-code/natives";
 import { getTerminalId } from "@gajae-code/tui";
-import { getTerminalSessionsDir } from "@gajae-code/utils";
+import { getProjectDir, getTerminalSessionsDir } from "@gajae-code/utils";
 import { AsyncJobManager } from "../src/async";
 import { Settings } from "../src/config/settings";
 import * as sdkModule from "../src/sdk";
@@ -1245,6 +1245,43 @@ describe("managed staged publication certainty", () => {
 		// AggregateError cleanup wrapper) instead of silently skipping cleanup.
 		await expect(manager.discardStaged()).rejects.toThrow(/Staged session cleanup failed/);
 	});
+
+	for (const managed of [false, true]) {
+		it(`stages a confined child transcript at its own cwd before publication (${managed ? "managed" : "unmanaged"})`, async () => {
+			const ctx = await createHarnessContext(managed);
+			// Not the process project dir: a confined child is rooted at the cwd it is given.
+			expect(ctx.cwd).not.toBe(getProjectDir());
+			const manager = ctx.managed
+				? await (() => {
+						const store = ctx.parentArtifacts.getManagedStore();
+						if (!store) throw new Error("managed artifact store unavailable");
+						return SessionManager.openStagedNestedManaged(
+							ctx.finalPath,
+							SessionManager.nestedManagedDestination(store, ctx.parentArtifacts.dir),
+							store,
+							undefined,
+							"attempt-confined",
+							"cwd",
+							ctx.cwd,
+						);
+					})()
+				: await SessionManager.openStaged(ctx.finalPath, undefined, "attempt-confined", "cwd", ctx.cwd);
+			expect(manager.isFilesystemConfined()).toBe(true);
+			expect(manager.getCwd()).toBe(ctx.cwd);
+			const stagedFile = manager.getSessionFile();
+			if (!stagedFile) throw new Error("staged transcript path unavailable");
+			const stagedHeader = JSON.parse((await readFile(stagedFile, "utf8")).split(/\r?\n/, 1)[0]!);
+			expect(stagedHeader.filesystemScope).toBe("cwd");
+			expect(stagedHeader.cwd).toBe(ctx.cwd);
+			manager.appendSessionInit({ systemPrompt: "test", task: "confined", tools: [] });
+			if (ctx.managed) await manager.commitStagedNestedManaged();
+			else await manager.commitStaged();
+			const finalHeader = JSON.parse((await readFile(ctx.finalPath, "utf8")).split(/\r?\n/, 1)[0]!);
+			expect(finalHeader.filesystemScope).toBe("cwd");
+			expect(finalHeader.cwd).toBe(ctx.cwd);
+			await manager.close();
+		});
+	}
 
 	it("commits and discards cleanly when exactly one attempt root stays adopted", async () => {
 		const ctx = await createHarnessContext(true);
