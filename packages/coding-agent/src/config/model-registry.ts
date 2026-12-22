@@ -2993,7 +2993,6 @@ export class ModelRegistry {
 	#optionalAuthPreflightGenerations = new Map<string, number>();
 	#optionalAuthPreflightEpoch = 0;
 	#stagedReloadCandidate = false;
-	#loadingInitialModels = false;
 	#leaseWaiters: RegistryLeaseWaiter[] = [];
 	#activeConsumerLeases = 0;
 	#publicationFenceHeld = false;
@@ -3057,12 +3056,7 @@ export class ModelRegistry {
 		}, this.#authStorageConfigOwner);
 		this.#unsubscribeAuthGeneration = this.authStorage.onGenerationChanged(() => this.#invalidateAvailableModels());
 		// Load models synchronously in constructor
-		this.#loadingInitialModels = true;
-		try {
-			this.#loadModels();
-		} finally {
-			this.#loadingInitialModels = false;
-		}
+		this.#loadModels();
 		if (internalOptions) this.#reapplyRuntimeAuthConfiguration();
 		if (!internalOptions) {
 			this.#cancelModelPresetRegistryRefresh = refreshModelPresetRegistryInBackground(
@@ -5481,15 +5475,16 @@ export class ModelRegistry {
 		for (const provider of this.#pendingStoreCredentialDeclarationWarnings) {
 			if (!configuredProviders.has(provider)) this.#pendingStoreCredentialDeclarationWarnings.delete(provider);
 		}
-		// Fail closed for originless credentials paired with a configured endpoint at startup:
-		// a move interrupted in an older version left no provenance, so it must be explicitly rebound.
+		// Fail closed for originless credentials paired with a configured endpoint: a move
+		// interrupted in an older version left no provenance, so it must be explicitly rebound.
+		// This runs on every load, not just startup: a normal reload can move the endpoint or
+		// add a literal key while a pin suppresses that key, leaving the stored row effective.
 		// Staged reload candidates must not mutate live quarantine state; publication applies it.
 		if (!this.#stagedReloadCandidate) {
 			this.authStorage.reconcileAmbiguousLegacyCredentialOrigins(
 				configuredProviders,
-				endpointOwnedCredentialProviderIds(
-					value.providers,
-					provider => this.#loadingInitialModels && this.#credentialPinSuppressesConfigKey(provider),
+				endpointOwnedCredentialProviderIds(value.providers, provider =>
+					this.#credentialPinSuppressesConfigKey(provider),
 				),
 			);
 		}

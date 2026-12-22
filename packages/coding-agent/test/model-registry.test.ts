@@ -7822,6 +7822,7 @@ describe("ModelRegistry", () => {
 					refresh: "runtime-proxy-pinned-oauth-refresh",
 					expires: Date.now() + 60_000,
 					email: "runtime-proxy@example.com",
+					origin: "https://runtime-proxy.example",
 				},
 			]);
 			writeRawModelsJson({
@@ -7877,6 +7878,7 @@ describe("ModelRegistry", () => {
 				authStorage.peekApiKey("runtime-proxy", {
 					sessionId,
 					owner: registry.getAuthStorageOwner(),
+					baseUrl: "https://runtime-proxy.example/v1",
 				}),
 			).resolves.toBe("runtime-proxy-pinned-oauth-access");
 			expect(registry.find("runtime-proxy", "runtime-model")?.headers?.Authorization).toBeUndefined();
@@ -13692,6 +13694,49 @@ describe("ModelRegistry config reload", () => {
 		}
 	});
 
+	test("quarantines an originless legacy row when a non-staged reload runs under an active pin", async () => {
+		const providerId = "pinned-reload-move";
+		const oldUrl = "https://before-pinned-reload.example/v1";
+		const movedUrl = "https://after-pinned-reload.example/v1";
+		const reloadModelsPath = path.join(tempDir, "models-pinned-reload.json");
+		const config = {
+			providers: {
+				[providerId]: {
+					baseUrl: oldUrl,
+					apiKeyEnv: "PINNED_RELOAD_MOVE_KEY",
+					api: "openai-responses",
+					models: [{ id: "pinned-model" }],
+				},
+			},
+		};
+		await Bun.write(reloadModelsPath, JSON.stringify(config));
+		await authStorage.set(providerId, { type: "api_key", key: "sk-originless-reload-pin" });
+		const legacy = authStorage.exportSnapshot().credentials.find(row => row.provider === providerId);
+		if (!legacy) throw new Error("Expected legacy stored credential row");
+		// Pin before registry construction: the stored originless row is quarantined at startup.
+		authStorage.setRuntimeCredentialSelector(providerId, { kind: "id", value: String(legacy.id) });
+		const reloadRegistry = new ModelRegistry(authStorage, reloadModelsPath, undefined, { automaticRefresh: false });
+		try {
+			expect(authStorage.hasAnyCredentialPin(providerId)).toBe(true);
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(true);
+			expect(await reloadRegistry.getApiKeyForProvider(providerId)).toBeUndefined();
+			// A normal refresh that moves the endpoint and adds a literal config key must not drop
+			// the quarantine: the active pin suppresses that literal key, so the stored originless
+			// row would otherwise be dispatched to the changed endpoint.
+			config.providers[providerId].baseUrl = movedUrl;
+			Object.assign(config.providers[providerId], { apiKey: "literal-config-key" });
+			await Bun.write(reloadModelsPath, JSON.stringify(config));
+			await reloadRegistry.refreshStatic({ force: true });
+			expect(authStorage.hasAnyCredentialPin(providerId)).toBe(true);
+			expect(authStorage.getEndpointOwnedProviders().has(providerId)).toBe(true);
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(true);
+			expect(await reloadRegistry.getApiKeyForProvider(providerId)).toBeUndefined();
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: movedUrl })).toBeUndefined();
+		} finally {
+			await reloadRegistry.dispose();
+		}
+	});
+
 	test("rebases provider discovery that drains ahead of a staged reload publication", async () => {
 		const initialConfig = {
 			providers: {
@@ -14069,6 +14114,7 @@ describe("ModelRegistry config reload", () => {
 					refresh: "pinned-oauth-refresh",
 					expires: Date.now() + 60_000,
 					email: "pinned@example.com",
+					origin: "https://pinned.example",
 				},
 			]);
 			authStorage.setSessionCredentialSelector(pinnedSessionId, authProvider, {
@@ -14102,16 +14148,16 @@ describe("ModelRegistry config reload", () => {
 
 			expect(authStorage.hasEffectiveCredentialSelector(authProvider, pinnedSessionId)).toBe(true);
 			expect(authStorage.hasConfigApiKey(authProvider, pinnedRegistry.getAuthStorageOwner())).toBe(false);
-			await expect(authStorage.peekApiKey(authProvider, { sessionId: pinnedSessionId })).resolves.toBe(
-				"pinned-oauth-access",
-			);
+			await expect(
+				authStorage.peekApiKey(authProvider, { sessionId: pinnedSessionId, baseUrl: "https://pinned.example/v1" }),
+			).resolves.toBe("pinned-oauth-access");
 			await pinnedRegistry.refresh("offline", pinnedSessionId);
 
 			expect(authStorage.hasEffectiveCredentialSelector(authProvider, pinnedSessionId)).toBe(true);
 			expect(authStorage.hasConfigApiKey(authProvider, pinnedRegistry.getAuthStorageOwner())).toBe(false);
-			await expect(authStorage.peekApiKey(authProvider, { sessionId: pinnedSessionId })).resolves.toBe(
-				"pinned-oauth-access",
-			);
+			await expect(
+				authStorage.peekApiKey(authProvider, { sessionId: pinnedSessionId, baseUrl: "https://pinned.example/v1" }),
+			).resolves.toBe("pinned-oauth-access");
 			authStorage.clearSessionCredentialSelector(authProvider, pinnedSessionId);
 			expect(await pinnedRegistry.getApiKeyForProvider(authProvider, pinnedSessionId)).not.toBe(
 				"conflicting-literal-key",
