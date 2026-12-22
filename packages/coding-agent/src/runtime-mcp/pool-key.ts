@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import * as path from "node:path";
+import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { resolveMCPProtocolPreference } from "./protocol";
 import type { MCPServerConfig } from "./types";
 
@@ -25,26 +26,62 @@ export class MCPPoolConfigError extends Error {
 }
 
 /**
+ * Per-launch/process lifecycle environment that the broker injects when it spawns
+ * a hosted child. These values identify the host process and its bookkeeping, not
+ * the MCP server implementation, so they must not split parent/child identities.
+ */
+const MCP_IDENTITY_LIFECYCLE_ENV_NAMES = new Set([
+	"GJC_AGENT_DIR",
+	"GJC_CODING_AGENT_DIR",
+	"GJC_NOTIFY",
+	"GJC_NOTIFICATIONS",
+	"GJC_STATE_ROOT",
+	"GJC_SPAWNED_BY_SESSION",
+	"TMUX",
+	"TMUX_PANE",
+]);
+const MCP_IDENTITY_LIFECYCLE_ENV_PREFIXES = [
+	"GJC_COORDINATOR_",
+	"GJC_LIFECYCLE_",
+	"GJC_MANAGED_",
+	"GJC_MASTER_",
+	"GJC_PSMUX_",
+	"GJC_SDK_LIFECYCLE_",
+	"GJC_SESSION_",
+	"GJC_TMUX_",
+];
+
+function isMCPIdentityLifecycleEnvironmentVariable(name: string): boolean {
+	const key = name.toUpperCase();
+	return (
+		MCP_IDENTITY_LIFECYCLE_ENV_NAMES.has(key) ||
+		MCP_IDENTITY_LIFECYCLE_ENV_PREFIXES.some(prefix => key.startsWith(prefix))
+	);
+}
+
+/** Canonical ambient environment used for implementation identity on both parent and child. */
+function canonicalMCPIdentityEnvironment(environment: Record<string, string>): Record<string, string> {
+	return Object.fromEntries(
+		Object.entries(environment).filter(([name]) => !isMCPIdentityLifecycleEnvironmentVariable(name)),
+	);
+}
+
+/**
  * Cross-process implementation identity for an MCP server configuration.
  * Excludes session/environment-specific pool fields so a hosted child can bind
  * its live connection to the server the parent actually authorized.
  */
-function commandResolvesThroughPath(command: string): boolean {
-	return !command.includes("/") && !command.includes("\\") && !/^[A-Za-z]:/.test(command);
+function stdioSpawnEnvironment(config: MCPServerConfig): Record<string, string> {
+	if (config.type === "stdio" && config.noInheritEnv === true) return effectiveEnvironment(config, {});
+	const explicit = config.type === "http" || config.type === "sse" ? {} : (config.env ?? {});
+	return { ...canonicalMCPIdentityEnvironment(projectSafeSpawnEnv()), ...explicit };
 }
 
-function commandResolutionEnvironment(config: MCPServerConfig): { path: string; pathExt: string } {
-	const environment = effectiveEnvironment(config, {});
-	const read = (name: string): string => {
-		const platformName = process.platform === "win32" ? name.toUpperCase() : name;
-		let value = "";
-		for (const [key, entry] of Object.entries(environment)) {
-			const normalized = process.platform === "win32" ? key.toUpperCase() : key;
-			if (normalized === platformName) value = entry;
-		}
-		return sha256(value);
-	};
-	return { path: read("PATH"), pathExt: read("PATHEXT") };
+function environmentFingerprint(environment: Record<string, string>): string {
+	const entries = Object.entries(environment)
+		.map(([name, value]) => [name, sha256(value)] as const)
+		.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+	return sha256(JSON.stringify(entries));
 }
 
 export function computeMCPImplementationIdentity(serverName: string, config: MCPServerConfig): string {
@@ -71,7 +108,7 @@ export function computeMCPImplementationIdentity(serverName: string, config: MCP
 		.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
 	return sha256(
 		JSON.stringify({
-			schemaVersion: 2,
+			schemaVersion: 4,
 			serverName,
 			transport: "stdio",
 			command: config.command,
@@ -79,9 +116,7 @@ export function computeMCPImplementationIdentity(serverName: string, config: MCP
 			cwd: config.cwd ?? "",
 			env,
 			noInheritEnv: config.noInheritEnv === true,
-			...(commandResolvesThroughPath(config.command)
-				? { commandResolutionEnvironment: commandResolutionEnvironment(config) }
-				: {}),
+			spawnEnvironmentFingerprint: environmentFingerprint(stdioSpawnEnvironment(config)),
 		}),
 	);
 }

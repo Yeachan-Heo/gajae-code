@@ -331,7 +331,7 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 246 reclaims scrubbed append lock files after release on Unix.
  * Generation 247 carries hosted subsession parent lifecycle and notification authority changes.
  */
-export const DAEMON_GENERATION = 247;
+export const DAEMON_GENERATION = 248;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

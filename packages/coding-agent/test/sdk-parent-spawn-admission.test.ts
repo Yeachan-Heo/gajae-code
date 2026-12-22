@@ -718,6 +718,35 @@ describe("connection-owned parent spawn admission", () => {
 		}
 	});
 
+	it("reconciles a sent spawn timeout through the Router authority without admitting a duplicate child", async () => {
+		const f = await fixture("supported", true);
+		const authority = new RouterSubsessionParentAuthority(f.parentConnection, f.router, f.cwd);
+		const original = f.parentConnection.spawn.bind(f.parentConnection);
+		let dispatched: Promise<unknown> | undefined;
+		const spawn = spyOn(f.parentConnection, "spawn").mockImplementationOnce(async (input, key, timeout, signal) => {
+			dispatched = original(input, key, timeout, signal);
+			await dispatched;
+			throw new SdkClientError("uncertain_after_send", "simulated sent timeout", {
+				operation: "subsession.spawn",
+				idempotencyKey: key,
+			});
+		});
+		try {
+			await expect(
+				authority.spawn({ requestKey: "router-sent-timeout-reconcile", prompt: "start" }),
+			).rejects.toMatchObject({
+				code: "unavailable",
+				message: expect.stringContaining("reconciled and closed"),
+			});
+			await dispatched;
+			expect(f.counts.closes).toBe(1);
+			expect((await f.store()).claims()[0]?.state).toBe("closed");
+		} finally {
+			spawn.mockRestore();
+			await f.dispose();
+		}
+	});
+
 	it("reconciles a post-send abort through the Router authority without claiming nothing was dispatched", async () => {
 		const f = await fixture("supported", true);
 		const service = new SubsessionService(

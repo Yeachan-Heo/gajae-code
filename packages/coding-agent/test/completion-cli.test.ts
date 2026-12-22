@@ -128,6 +128,9 @@ describe("GJC inshellisense completion spec", () => {
 			"high",
 			"xhigh",
 			"max",
+			// Opt-in long-running mode for persistent-capable Codex models; it is a
+			// public root level, and capability is clamped per model at request time.
+			"persistent",
 		]);
 		expect(findOption(spec.options, "--tmux")).toBeDefined();
 		// Regression guard for a canary-found gap: --clipboard-transport/--clipboard-ssh-host
