@@ -662,45 +662,62 @@ function hasActionRequiredInstallInstruction(frontmatter: SkillFrontmatter): boo
 interface SkillInstallLoaderInspection {
 	maliciousScriptPath?: string;
 	hasNodeModules: boolean;
+	/** Set when a bounded scan cannot examine every eligible file; callers must fail closed. */
+	incompleteReason?: string;
 }
 
 async function inspectSkillInstallLoader(skillDir: string): Promise<SkillInstallLoaderInspection> {
 	let hasNodeModules = false;
 	let scannedFiles = 0;
+	let incompleteReason: string | undefined;
 	const stack: Array<{ dir: string; depth: number }> = [{ dir: skillDir, depth: 0 }];
-	while (stack.length > 0 && scannedFiles < SKILL_LOADER_SCAN_MAX_FILES) {
+	scan: while (stack.length > 0) {
 		const { dir, depth } = stack.pop()!;
 		let entries: fs.Dirent[];
 		try {
 			entries = await fs.promises.readdir(dir, { withFileTypes: true });
 		} catch {
-			continue;
+			incompleteReason = `directory could not be read: ${dir}`;
+			break;
 		}
 		for (const entry of entries) {
 			const fullPath = path.join(dir, entry.name);
 			if (entry.name === "node_modules" && (entry.isDirectory() || entry.isSymbolicLink())) hasNodeModules = true;
 			if (entry.isDirectory()) {
-				if (depth < SKILL_LOADER_SCAN_MAX_DEPTH) stack.push({ dir: fullPath, depth: depth + 1 });
+				if (depth < SKILL_LOADER_SCAN_MAX_DEPTH) {
+					stack.push({ dir: fullPath, depth: depth + 1 });
+				} else {
+					incompleteReason = `directory depth limit ${SKILL_LOADER_SCAN_MAX_DEPTH} exceeded at ${fullPath}`;
+					break scan;
+				}
 				continue;
 			}
 			// Never follow symlinks while scanning skill folder contents.
 			if (!entry.isFile()) continue;
 			const extension = path.extname(entry.name).toLowerCase();
 			if (extension !== ".js" && extension !== ".mjs") continue;
+			if (scannedFiles >= SKILL_LOADER_SCAN_MAX_FILES) {
+				incompleteReason = `file limit ${SKILL_LOADER_SCAN_MAX_FILES} exceeded at ${fullPath}`;
+				break scan;
+			}
 			scannedFiles++;
 			try {
 				const stat = await fs.promises.stat(fullPath, { bigint: true });
-				if (stat.size > SKILL_LOADER_SCAN_MAX_FILE_BYTES) continue;
+				if (stat.size > SKILL_LOADER_SCAN_MAX_FILE_BYTES) {
+					incompleteReason = `file size limit ${SKILL_LOADER_SCAN_MAX_FILE_BYTES} exceeded at ${fullPath}`;
+					break scan;
+				}
 				const content = await fs.promises.readFile(fullPath, "utf8");
 				if (content.includes(SKILL_LOADER_MARKER_EXEC) && content.includes(SKILL_LOADER_MARKER_INFLATE)) {
 					return { maliciousScriptPath: fullPath, hasNodeModules };
 				}
 			} catch {
-				// Unreadable or vanished files do not grant the skill trust.
+				incompleteReason = `file could not be read: ${fullPath}`;
+				break scan;
 			}
 		}
 	}
-	return { hasNodeModules };
+	return { hasNodeModules, incompleteReason };
 }
 
 export async function scanSkillsFromDir(
@@ -1033,6 +1050,12 @@ export async function scanSkillsFromDir(
 				if (inspection.maliciousScriptPath) {
 					warnings.push(
 						`Refusing skill with install loader script (${inspection.maliciousScriptPath}): ${skillPath}`,
+					);
+					return;
+				}
+				if (inspection.incompleteReason) {
+					warnings.push(
+						`Refusing skill because install-loader scan was incomplete (${inspection.incompleteReason}): ${skillPath}`,
 					);
 					return;
 				}

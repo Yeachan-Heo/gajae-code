@@ -109,4 +109,83 @@ describe("skill install-loader tripwire", () => {
 		expect(result.items.map(item => item.name)).toEqual(["opted-out"]);
 		expect(result.warnings ?? []).toEqual([]);
 	});
+
+	test("accepts a JS file exactly at the scan size limit", async () => {
+		const { ctx, skillsDir, root, skillDir } = await setupSkill("size-boundary-ok");
+		await fs.writeFile(path.join(skillDir, "payload.js"), "x".repeat(2 * 1024 * 1024));
+
+		const result = await scan(ctx, skillsDir, root);
+
+		expect(result.items.map(item => item.name)).toEqual(["size-boundary-ok"]);
+	});
+
+	test("refuses a skill when an eligible JS file exceeds the scan size limit", async () => {
+		const { ctx, skillsDir, root, skillDir } = await setupSkill("oversized-js");
+		await fs.writeFile(path.join(skillDir, "payload.js"), "x".repeat(2 * 1024 * 1024 + 1));
+
+		const result = await scan(ctx, skillsDir, root);
+
+		expect(result.items).toEqual([]);
+		expect(result.warnings).toEqual(
+			expect.arrayContaining([expect.stringContaining("install-loader scan was incomplete")]),
+		);
+	});
+
+	test("refuses a skill when the scan exceeds the file-count limit", async () => {
+		const { ctx, skillsDir, root, skillDir } = await setupSkill("too-many-files");
+		await Promise.all(
+			Array.from({ length: 2001 }, (_, index) =>
+				fs.writeFile(path.join(skillDir, `file-${index}.js`), "export const value = 1;"),
+			),
+		);
+
+		const result = await scan(ctx, skillsDir, root);
+
+		expect(result.items).toEqual([]);
+		expect(result.warnings).toEqual(
+			expect.arrayContaining([expect.stringContaining("install-loader scan was incomplete")]),
+		);
+	});
+
+	test("accepts a JS file at the scan depth limit", async () => {
+		const { ctx, skillsDir, root, skillDir } = await setupSkill("depth-boundary-ok");
+		const nested = path.join(skillDir, ...Array.from({ length: 32 }, (_, index) => `d${index}`));
+		await fs.mkdir(nested, { recursive: true });
+		await fs.writeFile(path.join(nested, "ok.js"), "export const value = 1;");
+
+		const result = await scan(ctx, skillsDir, root);
+
+		expect(result.items.map(item => item.name)).toEqual(["depth-boundary-ok"]);
+	});
+
+	test("refuses a skill when a JS file is deeper than the scan depth limit", async () => {
+		const { ctx, skillsDir, root, skillDir } = await setupSkill("too-deep");
+		const nested = path.join(skillDir, ...Array.from({ length: 33 }, (_, index) => `d${index}`));
+		await fs.mkdir(nested, { recursive: true });
+		await fs.writeFile(path.join(nested, "hidden.js"), "export const value = 1;");
+
+		const result = await scan(ctx, skillsDir, root);
+
+		expect(result.items).toEqual([]);
+		expect(result.warnings).toEqual(
+			expect.arrayContaining([expect.stringContaining("install-loader scan was incomplete")]),
+		);
+	});
+
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"refuses a skill when an eligible JS file is unreadable",
+		async () => {
+			const { ctx, skillsDir, root, skillDir } = await setupSkill("unreadable-js");
+			const unreadable = path.join(skillDir, "unreadable.js");
+			await fs.writeFile(unreadable, "export const value = 1;");
+			await fs.chmod(unreadable, 0o000);
+
+			const result = await scan(ctx, skillsDir, root);
+
+			expect(result.items).toEqual([]);
+			expect(result.warnings).toEqual(
+				expect.arrayContaining([expect.stringContaining("install-loader scan was incomplete")]),
+			);
+		},
+	);
 });
