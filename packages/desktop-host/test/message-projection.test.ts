@@ -656,7 +656,7 @@ describe("desktop message projection", () => {
 	});
 
 	test("keeps a safe suffix after an image when a multi-line secret spans text blocks", () => {
-		const secret = "first-line\nsecond-line";
+		const secret = "first-line\nsecond-line]";
 		const redact = (text: string) => text.replaceAll(secret, "[redacted]");
 		const prefix = "before ";
 		const suffix = " after";
@@ -666,7 +666,7 @@ describe("desktop message projection", () => {
 			content: [
 				{ type: "text", text: `${prefix}first-line` },
 				image,
-				{ type: "text", text: `second-line${suffix}` },
+				{ type: "text", text: `second-line]${suffix}` },
 				image,
 			],
 		};

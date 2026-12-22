@@ -170,6 +170,10 @@ function redactAssistantTextBoundaries(
 				remaining[remaining.length - 1 - suffix] === original[original.length - 1 - suffix]
 			)
 				suffix++;
+			// A credential can itself end in part of the replacement marker (for example `]`).
+			const marker = "[redacted]";
+			const markerStart = remaining.lastIndexOf(marker, remaining.length - suffix - 1);
+			if (markerStart >= 0) suffix = Math.min(suffix, remaining.length - markerStart - marker.length);
 			if (!suffix) {
 				kept[index] = false;
 				continue;
