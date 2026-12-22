@@ -1589,8 +1589,8 @@ describe("model selector profiles", () => {
 		selector.dispose();
 	});
 
-	test("browse provider Right and Enter refresh online-if-uncached like Tab while preview stays offline", async () => {
-		for (const openKey of ["\x1b[C", "\r"]) {
+	test("browse provider Right, Enter and Escape refresh online-if-uncached like Tab while preview stays offline", async () => {
+		for (const openKey of ["\x1b[C", "\r", "\x1b"]) {
 			setThemeInstance(testTheme);
 			const registry = createRegistry();
 			const selector = createSelector(() => {}, {

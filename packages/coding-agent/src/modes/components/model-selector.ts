@@ -4344,9 +4344,7 @@ export class ModelSelectorComponent extends Container {
 	#handleBrowseRailInput(keyData: string): boolean {
 		const bindings = getKeybindings();
 		if (matchesKey(keyData, "escape")) {
-			this.#browseFocused = false;
-			if (this.#viewMode === "presets") this.#clearRoleEditState();
-			this.#requestRender();
+			this.#focusBrowseContent();
 			return true;
 		}
 		if (bindings.matches(keyData, "tui.select.cancel")) {
