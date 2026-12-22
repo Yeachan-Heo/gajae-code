@@ -1498,8 +1498,27 @@ export async function cancelUltragoalRun(
 	},
 	durable: boolean,
 	onCommit?: () => void,
+	binding?: {
+		revalidate?: () => void;
+		identity?: () => { goalId?: string; provenanceGoalId?: string } | undefined;
+	},
 ): Promise<boolean> {
 	const committed = await withUltragoalPlanOwnership(cwd, sessionId, async () => {
+		// Bind a pre-hydration stop to the authoritative persisted goal identity and
+		// revalidate scope before publishing any fence. The identity is read again
+		// after asynchronous checks so hydration cannot slip between validation and
+		// the marker write.
+		const bindIdentity = () => {
+			binding?.revalidate?.();
+			const resolved = binding?.identity?.();
+			if (confirmation.goalId === undefined && resolved?.goalId !== undefined) {
+				confirmation.goalId = resolved.goalId;
+			}
+			if (confirmation.provenanceGoalId === undefined && resolved?.provenanceGoalId !== undefined) {
+				confirmation.provenanceGoalId = resolved.provenanceGoalId;
+			}
+		};
+		bindIdentity();
 		// A first writer either published before this lock or must observe the
 		// replacement generation. An inline stop must not hold future runs.
 		if (
@@ -1508,6 +1527,7 @@ export async function cancelUltragoalRun(
 			!(await isUltragoalRunHeld(cwd, sessionId)) &&
 			!(await hasUnfinishedUltragoalState(cwd, sessionId))
 		) {
+			bindIdentity();
 			// Publish the durable goal-scoped fence before the publication generation.
 			// A crash after either write still leaves the saved goal held; writing the
 			// generation first left a window where the persisted goal could restore and
@@ -1541,6 +1561,8 @@ export async function cancelUltragoalRun(
 		// instead of replacing it with an identity-less marker that would let the
 		// saved user goal restore later.
 		const goalId = confirmation.goalId ?? (await readHumanCancellationGoalId(cwd, sessionId));
+		if (goalId !== undefined && confirmation.goalId === undefined) confirmation.goalId = goalId;
+		bindIdentity();
 		// Publish the shared run-level fence before any goal- or plan-scoped markers.
 		// Session recovery and native plan admission/mutation both consume it, so a
 		// crash after this write cannot leave a stopped run restorable or runnable.

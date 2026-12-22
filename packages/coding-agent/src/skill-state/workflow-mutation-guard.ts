@@ -181,11 +181,12 @@ const SHELL_DOT_SOURCE_RE = /(?:^|[;&|\n])\s*(?:(?:if|then|do)\s+)?\.\s+(?:["'$`
  * module is never scanned, so planning fails closed on every spelling of them.
  */
 const NODE_PRELOAD_FLAG_RE = /^(?:-r|--require|--import|--loader|--experimental-loader|--preload)(?:=|$)|^-r./;
-/** Executable Python source evaluation and dynamic imports make payloads opaque; compile() alone is inert. */
+/** Executable Python source evaluation, reflective namespace access, and dynamic imports make payloads opaque; compile() alone is inert. */
 const PYTHON_DYNAMIC_EXECUTION_IDENTIFIER_RE =
-	/^(?:exec|eval|execfile|__import__|exec_module|import_module|run_path|run_module|getattr|setattr|__getattr__|__getattribute__)\b/;
+	/^(?:exec|eval|execfile|__import__|exec_module|import_module|run_path|run_module|getattr|setattr|__getattr__|__getattribute__|__dict__|__builtins__|builtins|__globals__|__subclasses__|__class__|__bases__|__mro__|__loader__|__spec__|vars|globals|locals|importlib)\b/;
 const PYTHON_DYNAMIC_EXECUTION_TOKEN_RE =
-	/\b(?:exec|eval|execfile|__import__|exec_module|import_module|run_path|run_module|getattr|setattr|__getattr__|__getattribute__)\b/;
+	/\b(?:exec|eval|execfile|__import__|exec_module|import_module|run_path|run_module|getattr|setattr|__getattr__|__getattribute__|__dict__|__builtins__|builtins|__globals__|__subclasses__|__class__|__bases__|__mro__|__loader__|__spec__|vars|globals|locals|importlib)\b/;
+const PYTHON_SYS_MODULES_RE = /\bsys\s*\.\s*modules\b/;
 /** JavaScript evaluation exposes unscanned code. */
 const JAVASCRIPT_DYNAMIC_EXECUTION_IDENTIFIER_RE = /^(?:eval|Function)(?![\w$])/;
 const BASH_HEREDOC_OPAQUE_INTERPRETER_WRITE_RE = new RegExp(
@@ -2660,7 +2661,12 @@ function interpreterCodeContainsWriteApi(
 		if (INTERPRETER_OUTPUT_METHOD_ASSIGNMENT_RE.test(script.slice(index))) return true;
 		if (language === "js" && script[index] === "\\") return true;
 		if (language === "js" && javaScriptExposesConstructor(script, index)) return true;
-		if (language === "py" && PYTHON_DYNAMIC_EXECUTION_IDENTIFIER_RE.test(script.slice(index))) return true;
+		if (
+			language === "py" &&
+			(PYTHON_DYNAMIC_EXECUTION_IDENTIFIER_RE.test(script.slice(index)) ||
+				PYTHON_SYS_MODULES_RE.test(script.slice(index)))
+		)
+			return true;
 		if (
 			language === "js" &&
 			!/[\w$]/.test(script[index - 1] ?? "") &&
@@ -4404,7 +4410,10 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 			continue;
 		}
 		const name = ident[0];
-		if (language === "py" && PYTHON_DYNAMIC_EXECUTION_IDENTIFIER_RE.test(name)) {
+		if (
+			language === "py" &&
+			(PYTHON_DYNAMIC_EXECUTION_IDENTIFIER_RE.test(name) || PYTHON_SYS_MODULES_RE.test(code.slice(index)))
+		) {
 			targets.explicitMutation = true;
 			targets.unknown = true;
 			return;

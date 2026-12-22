@@ -4077,6 +4077,11 @@ process.stdout.write(JSON.stringify(decision));`,
 			`from asyncio import create_subprocess_exec as launch; launch("rm", "-f", ${JSON.stringify(marker)})`,
 			`from asyncio import *; create_subprocess_shell("rm -f ${marker}")`,
 			`import asyncio; loop = asyncio.get_event_loop(); loop.subprocess_exec(None, "rm", "-f", ${JSON.stringify(marker)})`,
+			`import builtins; builtins.__dict__["__import__"]("os").remove(${JSON.stringify(marker)})`,
+			`import builtins as b; b.__dict__["__import__"]("os").unlink(${JSON.stringify(marker)})`,
+			`__builtins__["__import__"]("os").remove(${JSON.stringify(marker)})`,
+			`vars(__builtins__)["__import__"]("os").remove(${JSON.stringify(marker)})`,
+			`import sys; sys.modules["os"].remove(${JSON.stringify(marker)})`,
 		];
 		for (const code of blockedScripts) {
 			const decision = await getWorkflowMutationDecision({

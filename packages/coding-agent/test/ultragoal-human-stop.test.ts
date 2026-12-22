@@ -1589,6 +1589,137 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("reflective Python marker deletion is blocked in shared-only interruption and completed-stop states", async () => {
+		const h = await harness();
+		const cwd = h.manager.getCwd();
+		const sessionId = h.manager.getSessionId();
+		const saved = h.session.getGoalModeState()!;
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		const hold = humanCancellationPath(cwd, sessionId);
+		const inline = inlineGoalCancellationPath(cwd, sessionId, saved.goal.id);
+		const reflectiveDeletions = [
+			(path: string) => `import builtins; builtins.__dict__["__import__"]("os").remove(${JSON.stringify(path)})`,
+			(path: string) => `import builtins as b; b.__dict__["__import__"]("os").unlink(${JSON.stringify(path)})`,
+			(path: string) => `__builtins__["__import__"]("os").remove(${JSON.stringify(path)})`,
+			(path: string) => `import sys; sys.modules["os"].remove(${JSON.stringify(path)})`,
+		];
+		// Completed-stop state: both the shared run fence and the inline goal marker exist.
+		for (const path of [hold, inline]) {
+			for (const build of reflectiveDeletions) {
+				const code = build(path);
+				const decision = await getWorkflowMutationDecision({
+					cwd,
+					sessionId,
+					tool: { name: "python" } as never,
+					args: { code },
+				});
+				expect({ code, blocked: decision.blocked, reason: decision.reason }).toEqual({
+					code,
+					blocked: true,
+					reason: "unknown-target",
+				});
+			}
+		}
+		expect(fsSync.existsSync(hold)).toBe(true);
+		expect(fsSync.existsSync(inline)).toBe(true);
+		// Shared-only interruption state: the inline marker is gone, so the shared
+		// fence is the only persisted evidence of the confirmed stop.
+		await fs.rm(inline, { force: true });
+		for (const build of reflectiveDeletions) {
+			const code = build(hold);
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId,
+				tool: { name: "bash" } as never,
+				args: { command: `python3 -c ${JSON.stringify(code)}` },
+			});
+			expect({ code, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				code,
+				blocked: true,
+				reason: "unknown-target",
+			});
+		}
+		expect(await Bun.file(hold).json()).toMatchObject({ held: true, goalId: saved.goal.id });
+		const previous = process.env.GJC_SESSION_ID;
+		process.env.GJC_SESSION_ID = sessionId;
+		try {
+			const complete = await runNativeUltragoalCommand(["complete-goals", "--json"], cwd);
+			expect(complete.status).toBe(1);
+			expect(complete.stderr).toContain("held");
+		} finally {
+			if (previous === undefined) delete process.env.GJC_SESSION_ID;
+			else process.env.GJC_SESSION_ID = previous;
+		}
+	});
+
+	test("startup hydration after force-drop validation preserves the persisted goal hold", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const cwd = h.manager.getCwd();
+		const sessionId = h.manager.getSessionId();
+		const saved = h.session.getGoalModeState()!;
+		for (let attempt = 0; attempt < 50 && h.manager.buildSessionContext().mode !== "goal"; attempt++) {
+			await Bun.sleep(5);
+		}
+		expect(h.manager.buildSessionContext().mode).toBe("goal");
+		const inlineMarker = inlineGoalCancellationPath(cwd, sessionId, saved.goal.id);
+		const restarted = new AgentSession({
+			agent: new Agent({ initialState: { tools: [], messages: [] } }),
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			const originalIsGoalRunCancelled = restarted.isGoalRunCancelled.bind(restarted);
+			const restoreEntered = Promise.withResolvers<void>();
+			const releaseRestore = Promise.withResolvers<void>();
+			let delayedRestore = false;
+			vi.spyOn(restarted, "isGoalRunCancelled").mockImplementation(async options => {
+				if (!delayedRestore) {
+					delayedRestore = true;
+					restoreEntered.resolve();
+					await releaseRestore.promise;
+				}
+				return originalIsGoalRunCancelled(options);
+			});
+			const hydrated = Promise.withResolvers<void>();
+			const originalSetGoalModeState = restarted.setGoalModeState.bind(restarted);
+			vi.spyOn(restarted, "setGoalModeState").mockImplementation(async state => {
+				await originalSetGoalModeState(state);
+				if (state?.goal.id === saved.goal.id) hydrated.resolve();
+			});
+			const write = stateWriter.writeJsonAtomic;
+			vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+				if (args[0] === inlineMarker || path.basename(args[0]) === "publication-generation.json") {
+					await hydrated.promise;
+				}
+				return write(...args);
+			});
+			await restoreEntered.promise;
+			expect(restarted.getGoalModeState()).toBeUndefined();
+			let validatedGoalState: unknown = "unset";
+			const stopping = confirmInteractiveGoalStop(
+				() => restarted,
+				async () => true,
+				() => {
+					validatedGoalState = restarted.getGoalModeState();
+					releaseRestore.resolve();
+				},
+			);
+			const result = (await stopping) as { cancelled?: boolean };
+			expect(result.cancelled).toBe(true);
+			expect(validatedGoalState).toBeUndefined();
+			expect(fsSync.existsSync(inlineMarker)).toBe(true);
+			expect(await Bun.file(inlineMarker).json()).toEqual({ held: true });
+			expect((await restarted.getGoalModeState())?.enabled ?? false).toBe(false);
+			expect(await restarted.isGoalRunCancelled({ goal: saved.goal })).toBe(true);
+			expect(await restarted.goalRuntime.buildContinuationPromptIfAllowed()).toBeUndefined();
+		} finally {
+			await restarted.dispose();
+			h.session.setGoalModeState(undefined);
+		}
+	});
+
 	test("direct Python subprocess marker deletion is blocked and native admission stays held", async () => {
 		const h = await harness();
 		const cwd = h.root.path();

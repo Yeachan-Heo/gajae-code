@@ -19052,11 +19052,23 @@ export class AgentSession {
 		return this.#goalContinuationHeld();
 	}
 
+	#persistedRestorableGoal(): Goal | undefined {
+		try {
+			const context = this.buildDisplaySessionContext();
+			if (context.mode !== "goal" && context.mode !== "goal_paused") return undefined;
+			if (!this.settings.get("goal.enabled")) return undefined;
+			return normalizeGoal(context.modeData?.goal) ?? undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
 	#captureGoalStop() {
 		const sessionId = this.sessionManager.getSessionId();
 		const cwd = this.sessionManager.getCwd();
-		const goalId = this.#goalModeState?.goal.id;
-		const provenance = this.#goalModeState?.goal.provenance;
+		const goal = this.#goalModeState?.goal ?? this.#persistedRestorableGoal();
+		const goalId = goal?.id;
+		const provenance = goal?.provenance;
 		const source = provenance?.source;
 		const runId = provenance?.source === "ultragoal" ? provenance.runId : sessionId;
 		const provenanceGoalId = provenance?.source === "ultragoal" ? provenance.goalId : undefined;
@@ -19064,13 +19076,14 @@ export class AgentSession {
 		const generation = this.#promptGeneration;
 		const stopGeneration = this.#humanGoalStopGeneration;
 		const current = () => {
-			const goal = this.#goalModeState?.goal;
+			if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getCwd() !== cwd) return false;
+			const liveGoal = this.#goalModeState?.goal;
+			const authoritative = liveGoal ?? this.#persistedRestorableGoal();
+			if (goalId === undefined) return liveGoal === undefined && authoritative === undefined;
 			return (
-				this.sessionManager.getSessionId() === sessionId &&
-				this.sessionManager.getCwd() === cwd &&
-				goal?.id === goalId &&
-				goal?.provenance?.source === provenance?.source &&
-				(goal?.provenance?.source !== "ultragoal" || goal.provenance.runId === runId)
+				authoritative?.id === goalId &&
+				authoritative?.provenance?.source === provenance?.source &&
+				(authoritative?.provenance?.source !== "ultragoal" || authoritative.provenance.runId === runId)
 			);
 		};
 		return async (onValidated?: () => void) => {
@@ -19168,8 +19181,22 @@ export class AgentSession {
 				});
 			}
 		};
+		const authoritativeIdentity = () => {
+			const goal = this.#goalModeState?.goal ?? this.#persistedRestorableGoal();
+			if (!goal) return undefined;
+			return {
+				goalId: goal.id,
+				provenanceGoalId: goal.provenance?.source === "ultragoal" ? goal.provenance.goalId : undefined,
+			};
+		};
+		const revalidateIdentity = () => {
+			if (!current()) throw new Error("Goal stop scope changed. Confirm again in the original workspace.");
+		};
 		try {
-			durable = await cancelUltragoalRun(cwd, sessionId, confirmation, durable, retry ? undefined : onCommit);
+			durable = await cancelUltragoalRun(cwd, sessionId, confirmation, durable, retry ? undefined : onCommit, {
+				identity: authoritativeIdentity,
+				revalidate: revalidateIdentity,
+			});
 		} catch (error) {
 			// Only our successful commit can authorize teardown, never a pre-existing file.
 			if (!abortResult && !retry) {
@@ -19350,13 +19377,13 @@ export class AgentSession {
 		// Restored project evidence can veto activation, never authorize deletion.
 		this.#applyGoalModeState(normalized);
 		if (!normalized?.enabled) return Promise.resolve();
-		return this.#vetoHeldGoalModeState(normalized.goal.id);
+		return this.#vetoHeldGoalModeState(normalized.goal);
 	}
 
-	async #vetoHeldGoalModeState(goalId: string): Promise<void> {
-		if (!(await this.#inlineGoalHeld(goalId))) return;
+	async #vetoHeldGoalModeState(goal: Goal): Promise<void> {
+		if (!(await this.#isGoalHeld(goal))) return;
 		const current = this.#goalModeState;
-		if (!current?.enabled || current.goal.id !== goalId) return;
+		if (!current?.enabled || current.goal.id !== goal.id) return;
 		this.#applyGoalModeState({ ...current, enabled: false });
 	}
 
@@ -24346,6 +24373,12 @@ export class AgentSession {
 		// onThreadResumed already commits the state; do not reapply a stale paused
 		// state if the goal was resumed via operateGoal() while this restore was pending.
 		await this.#goalRuntime.onThreadResumed();
+		// A force-drop confirmed before hydration can publish its fence while this
+		// restore is in flight; do not leave the restored goal enabled in memory.
+		const current = this.#goalModeState;
+		if (current?.enabled && current.goal.id === savedGoal.id && (await this.#isGoalHeld(current.goal))) {
+			await this.setGoalModeState({ enabled: false, mode: "active", goal: current.goal });
+		}
 	}
 
 	async #compactionStateSnapshot(
