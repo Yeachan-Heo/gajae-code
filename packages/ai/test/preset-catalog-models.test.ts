@@ -119,6 +119,74 @@ describe("preset catalog model entries", () => {
 		]);
 	});
 
+	test("bundles Claude Opus 5.6 and Sonnet 5.6 with documented limits, pricing, and adaptive thinking", () => {
+		const cases = [
+			{
+				id: "claude-opus-5-6",
+				name: "Anthropic Opus 5.6",
+				cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+				bedrockMaxLevel: Effort.Max,
+			},
+			{
+				id: "claude-sonnet-5-6",
+				name: "Anthropic Sonnet 5.6",
+				cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
+				bedrockMaxLevel: Effort.High,
+			},
+		] as const;
+
+		for (const entry of cases) {
+			const model = getBundledModel("anthropic", entry.id);
+			expect(model).toMatchObject({
+				id: entry.id,
+				name: entry.name,
+				api: "anthropic-messages",
+				provider: "anthropic",
+				baseUrl: "https://api.anthropic.com",
+				reasoning: true,
+				input: ["text", "image"],
+				contextWindow: 1_000_000,
+				maxTokens: 128_000,
+			});
+			expect(model.cost).toEqual(entry.cost);
+			expect(model.thinking).toEqual({
+				mode: "anthropic-adaptive",
+				minLevel: Effort.Minimal,
+				maxLevel: Effort.Max,
+				defaultLevel: Effort.Medium,
+			});
+			expect(getSupportedEfforts(model)).toEqual([
+				Effort.Minimal,
+				Effort.Low,
+				Effort.Medium,
+				Effort.High,
+				Effort.XHigh,
+				Effort.Max,
+			]);
+
+			const bedrock = getBundledModel("amazon-bedrock", `global.anthropic.${entry.id}`);
+			expect(bedrock).toMatchObject({
+				id: `global.anthropic.${entry.id}`,
+				api: "bedrock-converse-stream",
+				provider: "amazon-bedrock",
+				reasoning: true,
+				input: ["text", "image"],
+				contextWindow: 1_000_000,
+				maxTokens: 128_000,
+			});
+			expect(bedrock.cost).toEqual(entry.cost);
+			expect(bedrock.thinking).toMatchObject({
+				mode: "anthropic-adaptive",
+				minLevel: Effort.Minimal,
+				maxLevel: entry.bedrockMaxLevel,
+				defaultLevel: Effort.Medium,
+			});
+			// Only the documented Bedrock global inference profile is bundled.
+			expect(getBundledModel("amazon-bedrock", `anthropic.${entry.id}`)).toBeUndefined();
+			expect(getBundledModel("amazon-bedrock", `us.anthropic.${entry.id}`)).toBeUndefined();
+		}
+	});
+
 	test("bundles Kilo Ox Alpha with its reviewed capability contract", () => {
 		const model = getBundledModel("kilo", "stealth/ox-alpha");
 

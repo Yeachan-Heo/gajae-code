@@ -76,6 +76,10 @@ describe("private inherited context", () => {
 			"bash",
 			"goal",
 		]);
+		expect(hostedChildToolAllowlist(active, 1, false, ["fs.readTextFile", "fs.writeTextFile", "terminal"])).toEqual([
+			"subsession",
+			"goal",
+		]);
 	});
 
 	it("rejects missing or malformed MCP policy before launch and installation", () => {
@@ -453,6 +457,19 @@ describe("private inherited context", () => {
 		expect(installed?.clientOnlyCapabilities).toEqual(["permission", "fs.readTextFile"]);
 	});
 
+	it("denies client-backed tools when their route was client-only on the parent", () => {
+		const child = gate();
+		const clientOnly: InheritedContext = {
+			...context,
+			tools: ["read", "write", "bash"],
+			clientOnlyCapabilities: ["fs.writeTextFile", "terminal"],
+		};
+		expect(child.install(inheritedContextFrame(key, binding, clientOnly))).toBe(true);
+		expect(() => child.assertTool("write")).toThrow("inherited parent restrictions");
+		expect(() => child.assertTool("bash")).toThrow("inherited parent restrictions");
+		expect(() => child.assertTool("read")).not.toThrow();
+	});
+
 	it("a missing installation expires closed and cannot be revived by a delayed valid frame", async () => {
 		const child = gate();
 		expect(await child.awaitInstallation(0)).toBe(false);
@@ -655,6 +672,48 @@ describe("private inherited context", () => {
 		}
 	});
 
+	it("authenticates inherited credential selectors from their safe row despite a command-backed row", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-selector-"));
+		const selected = await AuthStorage.create(path.join(root, "selected.db"));
+		const preferred = await AuthStorage.create(path.join(root, "preferred.db"));
+		const oauth = {
+			type: "oauth" as const,
+			access: "access-safe",
+			refresh: "refresh-safe",
+			expires: Date.now() + 60 * 60_000,
+			email: "safe@example.test",
+		};
+		try {
+			await selected.set("anthropic", [{ type: "api_key", key: "!printf command-backed-secret" }, oauth]);
+			selected.requirePersistedCredentials("anthropic");
+			selected.allowInheritedRuntimeAuth("anthropic", "credential_selector");
+			selected.setSessionCredentialSelector("selector-child", "anthropic", {
+				kind: "email",
+				value: "safe@example.test",
+			});
+			expect(await selected.getApiKey("anthropic", "selector-child")).toBe("access-safe");
+			const commandRow = selected.listCredentialInventory("anthropic").find(row => row.credentialKind === "api_key");
+			expect(commandRow).toBeDefined();
+			selected.setSessionCredentialSelector("selector-unsafe", "anthropic", {
+				kind: "id",
+				value: String(commandRow!.id),
+			});
+			await expect(selected.getApiKey("anthropic", "selector-unsafe")).rejects.toThrow("persisted auth login");
+
+			await preferred.set("anthropic", [{ type: "api_key", key: "!printf command-backed-secret" }, oauth]);
+			preferred.requirePersistedCredentials("anthropic");
+			preferred.allowInheritedRuntimeAuth("anthropic", "preferred_credential_selector");
+			preferred.setRuntimePreferredCredentialSelector("anthropic", {
+				kind: "email",
+				value: "safe@example.test",
+			});
+			expect(await preferred.getApiKey("anthropic", "preferred-child")).toBe("access-safe");
+		} finally {
+			selected.close();
+			preferred.close();
+		}
+	});
+
 	it("seals large runtime API keys within the validated ciphertext ceiling", () => {
 		for (const size of [13 * 1024, 32_768]) {
 			const runtimeAuth = { kind: "api_key" as const, provider: "openai", apiKey: "a".repeat(size) };
@@ -700,6 +759,43 @@ describe("private inherited context", () => {
 			auth.close();
 			if (previousTerm === undefined) delete process.env.TERM;
 			else process.env.TERM = previousTerm;
+		}
+	});
+
+	it("a bound child inspects no credential outside its inherited provider", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-credential-inspection-"));
+		const dbPath = path.join(root, "agent.db");
+		const parent = await AuthStorage.create(dbPath);
+		let child: AuthStorage | undefined;
+		const oauth = (suffix: string) => ({
+			type: "oauth" as const,
+			access: `access-${suffix}`,
+			refresh: `refresh-${suffix}`,
+			expires: Date.now() + 60 * 60_000,
+			accountId: `account-${suffix}`,
+		});
+		try {
+			await parent.set("anthropic", oauth("parent"));
+			// An unbound provider the child must never adopt, even though this store holds it.
+			await parent.set("openai-codex", oauth("unbound"));
+			const rowId = parent.getEffectivePersistedCredentialRowId("anthropic", "parent-session");
+			expect(rowId).toBeDefined();
+			child = await AuthStorage.create(dbPath);
+			const bound = child;
+			bound.requirePersistedCredentials("anthropic", rowId);
+			// Provider registration, model discovery and usage attribution probe unrelated
+			// providers during child startup; a probe answers "none" instead of aborting it.
+			expect(bound.getOAuthCredential("openai-codex")).toBeUndefined();
+			expect(bound.getOAuthAccountId("openai-codex")).toBeUndefined();
+			// The inherited provider still resolves exactly the parent's pinned row.
+			expect(bound.getOAuthCredential("anthropic")?.access).toBe("access-parent");
+			expect(bound.getOAuthAccountId("anthropic")).toBe("account-parent");
+			// Credential-bearing paths still refuse everything outside the bind.
+			await expect(bound.getApiKey("openai-codex")).rejects.toThrow("persisted auth login");
+			await expect(bound.peekApiKey("openai-codex")).rejects.toThrow("persisted auth login");
+		} finally {
+			parent.close();
+			child?.close();
 		}
 	});
 });

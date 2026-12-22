@@ -279,13 +279,23 @@ export function inheritedContextFrame(
  * Signed tool allowlist for a hosted child at `childDepth`. A child may spawn
  * only while its own children remain inside the Broker's root depth budget.
  */
+const CLIENT_ROUTED_TOOL_CAPABILITIES: Record<string, string> = {
+	read: "fs.readTextFile",
+	write: "fs.writeTextFile",
+	bash: "terminal",
+};
+
 export function hostedChildToolAllowlist(
 	activeToolNames: readonly string[],
 	childDepth: number,
 	omitGoal: boolean,
+	clientOnlyCapabilities: readonly string[] = [],
 ): string[] {
 	const allowSubsession = childDepth < HOSTED_CHILDREN_MAX_DEPTH;
+	const clientOnly = new Set(clientOnlyCapabilities);
 	return activeToolNames.filter(name => {
+		const clientCapability = CLIENT_ROUTED_TOOL_CAPABILITIES[name];
+		if (clientCapability && clientOnly.has(clientCapability)) return false;
 		if (name === "subsession") return allowSubsession;
 		return name !== "goal" || !omitGoal;
 	});
@@ -468,8 +478,10 @@ export class InheritedContextGate {
 	assertTool(name: string, mcpServerIdentity?: string | null): void {
 		this.assertTurn();
 		const context = this.#context!;
+		const clientCapability = CLIENT_ROUTED_TOOL_CAPABILITIES[name];
 		if (
 			!context.tools.includes(name) ||
+			(clientCapability !== undefined && context.clientOnlyCapabilities?.includes(clientCapability) === true) ||
 			((context.readOnly || context.plan) && !["read", "find", "search"].includes(name))
 		)
 			throw new Error("Tool execution is prohibited by inherited parent restrictions.");

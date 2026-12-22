@@ -1747,6 +1747,7 @@ describe("ACP event mapper", () => {
 						action: "list",
 						children: [
 							{ handle: "handle-1", sessionId: "child-session-123", label: "review", hostState: "closed" },
+							{ handle: "handle-2", sessionId: "child-session-456", label: "work", hostState: "open" },
 						],
 					},
 				},
@@ -1761,9 +1762,15 @@ describe("ACP event mapper", () => {
 					{
 						handle: "handle-1",
 						childSessionId: "child-session-123",
-						attachCommand: "gjc attach child-session-123",
 						label: "review",
 						hostState: "closed",
+					},
+					{
+						handle: "handle-2",
+						childSessionId: "child-session-456",
+						attachCommand: "gjc attach child-session-456",
+						label: "work",
+						hostState: "open",
 					},
 				],
 			},

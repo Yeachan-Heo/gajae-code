@@ -2732,6 +2732,21 @@ export class AuthStorage {
 		return this.#persistedCredentialsRequired;
 	}
 
+	/**
+	 * Whether this storage holds credential authority for `provider`.
+	 *
+	 * A hosted child holds exactly one persisted row inherited from its parent.
+	 * Its process still registers providers, discovers models and attributes
+	 * usage for providers outside that bind, so inspection there answers "no
+	 * credential" instead of aborting the host before it can register.
+	 * Credential-bearing paths (`getApiKey`, `peekApiKey`, `getOAuthAccess`) keep
+	 * rejecting them in {@link AuthStorage.assertPersistedCredentialContext}.
+	 */
+	#hasCredentialAuthorityFor(provider: string): boolean {
+		if (!this.#persistedCredentialsRequired || this.#persistedCredentialProvider === undefined) return true;
+		return this.#persistedCredentialProvider === resolveOAuthStorageProvider(provider);
+	}
+
 	/** Hosted children cannot adopt a host process's ambient or runtime credential authority. */
 	requirePersistedCredentials(provider: string, credentialRowId?: number): void {
 		const canonical = resolveOAuthStorageProvider(provider);
@@ -2769,13 +2784,30 @@ export class AuthStorage {
 		const preferredSelector = this.hasRuntimePreferredCredentialSelector(provider);
 		const credentials = this.#getCredentialsForProvider(provider);
 		const hasRuntimeAuthority = runtimeKey || effectiveSelector || preferredSelector;
+		const inheritedSelector = inheritedRuntimeAllowed
+			? (this.#getCredentialSelector(provider, undefined, sessionId) ??
+				this.#getPreferredCredentialSelector(provider))
+			: undefined;
+		let inheritedSelectorSafe = false;
+		if (inheritedSelector) {
+			try {
+				const selected = this.#findCredentialBySelector(provider, inheritedSelector);
+				inheritedSelectorSafe =
+					selected !== undefined &&
+					!(selected.credential.type === "api_key" && isStoredApiKeyReference(selected.credential.key));
+			} catch {
+				inheritedSelectorSafe = false;
+			}
+		}
+		const commandBackedCredentialGuard = !inheritedRuntimeApiKey && !inheritedSelectorSafe;
 		if (
 			(this.#persistedCredentialProvider !== undefined && this.#persistedCredentialProvider !== provider) ||
 			(!inheritedRuntimeAllowed && hasRuntimeAuthority) ||
 			(this.#persistedCredentialRowId !== undefined &&
 				!this.#getStoredCredentials(provider).some(entry => entry.id === this.#persistedCredentialRowId)) ||
 			this.#hasConfigOverride(provider, owner) ||
-			(!inheritedRuntimeApiKey &&
+			(inheritedSelector !== undefined && !inheritedSelectorSafe) ||
+			(commandBackedCredentialGuard &&
 				credentials.some(credential => credential.type === "api_key" && isStoredApiKeyReference(credential.key))) ||
 			(!inheritedRuntimeAllowed && credentials.length === 0) ||
 			(inheritedRuntimeAllowed && !hasRuntimeAuthority && credentials.length === 0)
@@ -4156,11 +4188,13 @@ export class AuthStorage {
 		excludedIndices: ReadonlySet<number> = new Set(),
 		includeKnownUnusable = false,
 	): IndexedStoredCredential<ApiKeyCredential> | undefined {
+		const skipCommandBacked = this.#persistedCredentialsRequired && this.#inheritedRuntimeAuthProviders.has(provider);
 		const credentials = this.#getStoredCredentials(provider)
 			.map((entry, index) => ({ entry, index }))
 			.filter(
 				(item): item is { entry: StoredCredential & { credential: ApiKeyCredential }; index: number } =>
-					item.entry.credential.type === "api_key",
+					item.entry.credential.type === "api_key" &&
+					(!skipCommandBacked || !isStoredApiKeyReference(item.entry.credential.key)),
 			)
 			.map(({ entry, index }) => ({ id: entry.id, credential: entry.credential, index, revision: entry.revision }));
 		if (credentials.length === 0) return undefined;
@@ -4871,6 +4905,12 @@ export class AuthStorage {
 		sessionId?: string,
 		options?: Pick<AuthApiKeyOptions, "owner" | "baseUrl">,
 	): OAuthCredential | undefined {
+		// A hosted child owns no credential outside the row its parent bound. Its
+		// own startup (provider registration, model discovery, usage attribution)
+		// asks about other providers, so answer "none" there instead of failing the
+		// host before registration, and never fall through to another provider's
+		// stored row.
+		if (!this.#hasCredentialAuthorityFor(provider)) return undefined;
 		const selected = this.#resolveSelectedStoredCredential(
 			resolveOAuthStorageProvider(provider),
 			options?.owner ? { owner: options.owner } : undefined,
@@ -4899,6 +4939,7 @@ export class AuthStorage {
 		options?: Pick<AuthApiKeyOptions, "owner">,
 	): string | undefined {
 		provider = resolveOAuthStorageProvider(provider);
+		if (!this.#hasCredentialAuthorityFor(provider)) return undefined;
 		const allCredentials = this.#getCredentialsForProvider(provider);
 		const oauthCredentials = allCredentials.filter((c): c is OAuthCredential => c.type === "oauth");
 		if (oauthCredentials.length === 0) return undefined;

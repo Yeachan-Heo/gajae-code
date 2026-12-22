@@ -4878,18 +4878,21 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							);
 					if (!runtimeAuth && credentialRowId === undefined)
 						throw new Error("Hosted children require a bound persisted credential row.");
+					const inheritedLineage = options.inheritedContext?.context;
 					const clientOnlyCapabilities = [
-						...(session.clientBridge?.capabilities.readTextFile ? ["fs.readTextFile"] : []),
-						...(session.clientBridge?.capabilities.writeTextFile ? ["fs.writeTextFile"] : []),
-						...(session.clientBridge?.capabilities.terminal ? ["terminal"] : []),
-						...(session.getSdkPermissionProvider() || session.clientBridge?.capabilities.requestPermission
-							? ["permission"]
-							: []),
+						...new Set([
+							...(inheritedLineage?.clientOnlyCapabilities ?? []),
+							...(session.clientBridge?.capabilities.readTextFile ? ["fs.readTextFile"] : []),
+							...(session.clientBridge?.capabilities.writeTextFile ? ["fs.writeTextFile"] : []),
+							...(session.clientBridge?.capabilities.terminal ? ["terminal"] : []),
+							...(session.getSdkPermissionProvider() || session.clientBridge?.capabilities.requestPermission
+								? ["permission"]
+								: []),
+						]),
 					];
 					const sealedRuntimeAuth = runtimeAuth
 						? sealRuntimeAuth(await getSecureLocalAuthority(agentDir), runtimeAuth)
 						: undefined;
-					const inheritedLineage = options.inheritedContext?.context;
 					if (parentSurface === "hosted" && (!inheritedLineage || !options.inheritedContext?.installed))
 						throw new Error("Hosted child lineage is unavailable before parent enrollment.");
 					const inheritedToolNames = new Set(inheritedLineage?.tools ?? []);
@@ -4899,6 +4902,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						session.getActiveToolNames(),
 						depth + 1,
 						Boolean(options.goalToolAllowedOps),
+						clientOnlyCapabilities,
 					).filter(name => parentSurface !== "hosted" || inheritedToolNames.has(name));
 					const mcpToolEntries: Array<[string, string]> = [];
 					for (const name of activeToolNames) {

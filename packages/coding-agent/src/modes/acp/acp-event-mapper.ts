@@ -448,7 +448,8 @@ function subsessionTargetRecord(record: Record<string, unknown>): Record<string,
 	const hostState = safeSubsessionString(record.hostState, 64);
 	return {
 		...(handle ? { handle } : {}),
-		...(childSessionId ? { childSessionId, attachCommand: `gjc attach ${childSessionId}` } : {}),
+		...(childSessionId ? { childSessionId } : {}),
+		...(childSessionId && hostState === "open" ? { attachCommand: `gjc attach ${childSessionId}` } : {}),
 		...(label ? { label } : {}),
 		...(hostState ? { hostState } : {}),
 	};

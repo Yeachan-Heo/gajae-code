@@ -324,3 +324,69 @@ test("an ACP parent grant delegates subsession in the signed allowlist for a dep
 		await settings.close();
 	}
 });
+
+test("an ACP parent omits client-routed tools from the hosted child allowlist", async () => {
+	using temp = TempDir.createSync("@gjc-acp-parent-client-routes-");
+	const cwd = temp.path();
+	const agentDir = path.join(cwd, "agent");
+	await fs.mkdir(agentDir, { recursive: true });
+	const auth = await AuthStorage.create(getAgentDbPath(agentDir));
+	await auth.set("anthropic", { type: "api_key", key: "persisted-acp-client-routes" });
+	auth.close();
+	const settings = Settings.isolated({ "compaction.enabled": false });
+	const grants: ParentCapabilityGrant[] = [];
+	const createGrant = parentCapability.createParentCapabilityGrant;
+	const grantSpy = spyOn(parentCapability, "createParentCapabilityGrant").mockImplementation(async (...args) => {
+		const grant = await createGrant(...args);
+		grants.push(grant);
+		return grant;
+	});
+	let session: AgentSession | undefined;
+	try {
+		const created = await createLifecycleAgentSession({
+			cwd,
+			agentDir,
+			settings,
+			sessionManager: SessionManager.inMemory(cwd),
+			model: bundledModel,
+			parentSurface: "acp",
+			allowPersistedChildren: true,
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableLsp: false,
+			toolNames: ["read", "write", "bash", "subsession"],
+		});
+		if ("failure" in created) throw new Error(`Lifecycle construction failed: ${created.failure.message}`);
+		session = created.session;
+		expect(grants).toHaveLength(1);
+		session.setClientBridge({
+			capabilities: { readTextFile: true, writeTextFile: true, terminal: true },
+			readTextFile: async () => "client-file",
+			writeTextFile: async () => undefined,
+		});
+		const grant = grants[0]!;
+		const answer = await grant.verify({
+			ownerSessionId: session.sessionManager.getSessionId(),
+			epoch: grant.epoch,
+			capability: grant.capability,
+			cwd,
+			contextRequired: true,
+			nonce: "e".repeat(32),
+		});
+		expect(answer).toMatchObject({ ok: true });
+		expect(answer.context?.clientOnlyCapabilities).toEqual(
+			expect.arrayContaining(["fs.readTextFile", "fs.writeTextFile", "terminal"]),
+		);
+		expect(answer.context?.tools).not.toContain("write");
+		expect(answer.context?.tools).not.toContain("read");
+		expect(answer.context?.tools).not.toContain("bash");
+		expect(answer.context?.tools).toContain("subsession");
+	} finally {
+		grantSpy.mockRestore();
+		await session?.dispose();
+		await settings.close();
+	}
+});

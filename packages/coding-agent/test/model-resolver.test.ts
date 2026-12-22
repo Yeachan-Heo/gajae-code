@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { Effort, type Model } from "@gajae-code/ai";
+import { ThinkingLevel } from "@gajae-code/agent-core/thinking";
+import { Effort, getBundledModel, type Model } from "@gajae-code/ai";
 import {
 	expandRoleAlias,
 	findInitialModel,
@@ -16,6 +17,7 @@ import {
 	resolveSelector,
 } from "@gajae-code/coding-agent/config/model-resolver";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { modelSupportsThinkingOff, resolveThinkingLevelForModel } from "../src/thinking";
 
 test("rejects Cursor transports from retryable managed fallback chains at resolution", () => {
 	const cursor = { ...mockModels[0], api: "cursor-agent", provider: "cursor" } as Model;
@@ -1488,4 +1490,38 @@ test("allows image-only models for image role fallback chains", async () => {
 	// Should accept the image-only model when resolving for image role
 	expect(resolution.model?.output).toEqual(["image"]);
 	expect(resolution.skips).toHaveLength(0);
+});
+
+describe("Claude 5.6 model resolution", () => {
+	test("Anthropic direct Opus 5.6 and Sonnet 5.6 resolve as always-on adaptive with medium default effort", () => {
+		const models = ["claude-opus-5-6", "claude-sonnet-5-6"].map(id => {
+			const model = getBundledModel("anthropic", id);
+			if (!model) throw new Error(`Expected bundled anthropic/${id}`);
+			return model;
+		});
+		for (const model of models) {
+			expect(model.api).toBe("anthropic-messages");
+			expect(model.provider).toBe("anthropic");
+			expect(model.baseUrl).toBe("https://api.anthropic.com");
+			expect(model.thinking).toMatchObject({ mode: "anthropic-adaptive", defaultLevel: Effort.Medium });
+			expect(modelSupportsThinkingOff(model)).toBe(false);
+			expect(resolveThinkingLevelForModel(model, model.thinking?.defaultLevel)).toBe(Effort.Medium);
+			expect(resolveThinkingLevelForModel(model, ThinkingLevel.Off)).toBe(Effort.Minimal);
+		}
+
+		const opus = resolveModelRoleValue("anthropic/claude-opus-5-6", models);
+		expect(opus.model?.id).toBe("claude-opus-5-6");
+		expect(opus.thinkingLevel).toBeUndefined();
+		const sonnet = resolveModelRoleValue("anthropic/claude-sonnet-5-6", models);
+		expect(sonnet.model?.id).toBe("claude-sonnet-5-6");
+		expect(sonnet.thinkingLevel).toBeUndefined();
+	});
+
+	test("preserves an explicit user pin to Claude 5.5", () => {
+		const opus55 = getBundledModel("anthropic", "claude-opus-5-5");
+		const sonnet55 = getBundledModel("anthropic", "claude-sonnet-5-5");
+		if (!opus55 || !sonnet55) throw new Error("Expected bundled Claude 5.5 models");
+		expect(resolveModelRoleValue("anthropic/claude-opus-5-5:medium", [opus55]).model?.id).toBe("claude-opus-5-5");
+		expect(resolveModelRoleValue("anthropic/claude-sonnet-5-5", [sonnet55]).model?.id).toBe("claude-sonnet-5-5");
+	});
 });
