@@ -2559,6 +2559,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			};
 		}
 
+		function sharedRegistrySessionOptions(sessionManager: SessionManager, settings = Settings.isolated()) {
+			return {
+				...buildSessionOptions(undefined, sessionManager),
+				credentialSessionId: commitScope,
+				settings,
+			};
+		}
+
 		/** A resumed transcript pinned to a credential that no longer exists for its provider. */
 		function unavailablePinSession(selector: string): SessionManager {
 			const manager = SessionManager.inMemory(tempDir);
@@ -3210,6 +3218,121 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 
+		test("an unreserved restore rejects a late recovery swap after a commit during provisional recovery", async () => {
+			const profileName = "fixture-unreserved-late-recovery-swap-profile";
+			let mappedModel = commitModel;
+			using hosts = recordHosts(host => (host === NEW ? ["other-model"] : [commitModel]));
+			await seedProviders({ "fixture-commit": OLD });
+			await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+			const profiles = modelRegistry.getModelProfiles.bind(modelRegistry);
+			let profileReads = 0;
+			using _profiles = vi.spyOn(modelRegistry, "getModelProfiles").mockImplementation(() => {
+				profileReads++;
+				const next = new Map(profiles());
+				next.set(profileName, {
+					name: profileName,
+					source: "user",
+					requiredProviders: [],
+					modelMapping: { default: `fixture-commit/${mappedModel}` },
+				});
+				return next;
+			});
+			let commit: Promise<void> | undefined;
+			const getAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+			using _available = vi.spyOn(modelRegistry, "getAvailable").mockImplementation((...args) => {
+				const models = getAvailable(...args);
+				// Profile recovery snapshots `availableModels` right before this point; the commit is
+				// queued while the initial recovery is still suspended on its async preflight.
+				if (profileReads >= 2 && !commit) {
+					commit = queueCommit({ "fixture-commit": NEW });
+					hosts.held = true;
+				}
+				return models;
+			});
+			const error = await startupError({
+				...sharedRegistrySessionOptions(
+					commitSession("fixture-commit/missing-model"),
+					Settings.isolated({ "modelProfile.default": profileName }),
+				),
+				extensions: [
+					async () => {
+						expect(commit).toBeDefined();
+						await commit;
+						mappedModel = "other-model";
+						await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+					},
+				],
+			});
+			expect(commit).toBeDefined();
+			await commit;
+			expect(error.message).toContain("Model fixture-commit/missing-model is no longer available");
+			expect(hosts.afterHold).not.toContain(OLD);
+		});
+
+		test("an unreserved restore exact-rebinds a provisional recovery after a commit during its preflight", async () => {
+			const profileName = "fixture-unreserved-late-recovery-rebind-profile";
+			using hosts = recordHosts();
+			await seedProviders({ "fixture-commit": OLD });
+			await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+			const profiles = modelRegistry.getModelProfiles.bind(modelRegistry);
+			let profileReads = 0;
+			using _profiles = vi.spyOn(modelRegistry, "getModelProfiles").mockImplementation(() => {
+				profileReads++;
+				const next = new Map(profiles());
+				next.set(profileName, {
+					name: profileName,
+					source: "user",
+					requiredProviders: [],
+					modelMapping: { default: `fixture-commit/${commitModel}` },
+				});
+				return next;
+			});
+			let commit: Promise<void> | undefined;
+			let oldModel: Model | undefined;
+			let serveStaleLateCatalog = false;
+			let staleCatalogCalls = 0;
+			const getAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+			using _available = vi.spyOn(modelRegistry, "getAvailable").mockImplementation((...args) => {
+				// Late restore (saved-chain lookup and profile recovery snapshot) still reads the pre-commit
+				// cached row; the final exact-rebind then reads the committed catalog.
+				if (serveStaleLateCatalog && staleCatalogCalls < 2) {
+					staleCatalogCalls++;
+					return oldModel ? [oldModel] : [];
+				}
+				const models = getAvailable(...args);
+				if (profileReads >= 2 && !commit) {
+					oldModel = models.find(model => model.provider === "fixture-commit" && model.id === commitModel);
+					commit = queueCommit({ "fixture-commit": NEW });
+					hosts.held = true;
+				}
+				return models;
+			});
+			const { session } = await createAgentSession({
+				...sharedRegistrySessionOptions(
+					commitSession("fixture-commit/missing-model"),
+					Settings.isolated({ "modelProfile.default": profileName }),
+				),
+				extensions: [
+					async () => {
+						expect(commit).toBeDefined();
+						await commit;
+						await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+						// Late recovery still reads the pre-commit cached row for the same provider/id.
+						serveStaleLateCatalog = true;
+					},
+				],
+			});
+			try {
+				expect(commit).toBeDefined();
+				expect(oldModel?.baseUrl).toContain(OLD);
+				expect(session.model?.id).toBe(commitModel);
+				expect(session.model?.baseUrl).toContain(NEW);
+				expect(hosts.afterHold).not.toContain(OLD);
+			} finally {
+				await session.dispose();
+			}
+		});
+
 		test("a commit during selection that drops the model fails closed instead of switching provider", async () => {
 			await seedProviders({ "fixture-commit": OLD });
 			using hosts = recordHosts(host => (host === NEW ? [] : [commitModel]));
@@ -3227,6 +3350,30 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(error.message).toContain(`Model fixture-commit/${commitModel} is no longer available`);
 			expect(commit).toBeDefined();
 			expect(hosts.afterHold).not.toContain(OLD);
+		});
+
+		test("startup errors sanitize terminal controls in persisted model selectors", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using hosts = recordHosts(() => ["other-model"]);
+			let commit: Promise<void> | undefined;
+			const profiles = modelRegistry.getModelProfiles.bind(modelRegistry);
+			using _profiles = vi.spyOn(modelRegistry, "getModelProfiles").mockImplementation(() => {
+				if (hosts.seen.length > 0 && !commit) {
+					commit = queueCommit({ "fixture-commit": NEW });
+					hosts.held = true;
+				}
+				return profiles();
+			});
+			const error = await startupError(
+				commitSessionOptions(
+					commitSession("fixture-commit/missing-\x07model"),
+					Settings.isolated({ modelRoles: { default: "fixture-commit/other-model" } }),
+				),
+			);
+			expect(commit).toBeDefined();
+			await commit;
+			expect(error.message).not.toContain("\x07");
+			expect(error.message).toContain("Model fixture-commit/missing-model is no longer available");
 		});
 
 		test("a commit before selection rejects a fallback outside the saved chain", async () => {

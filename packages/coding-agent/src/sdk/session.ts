@@ -47,6 +47,7 @@ import {
 	prompt,
 	Snowflake,
 	safeErrorDescription,
+	sanitizeDisplayLine,
 	setProjectDir,
 } from "@gajae-code/utils";
 import {
@@ -2614,8 +2615,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			revalidateOnLateRestore = true;
 		};
 		const commitSinceSelection = (): boolean =>
-			selectedCommitGeneration !== undefined &&
-			modelRegistry.savedModelCommitGeneration !== selectedCommitGeneration;
+			modelRegistry.savedModelCommitGeneration !== (selectedCommitGeneration ?? preExtensionCommitGeneration);
 		const savedModelCommitChanged = (): boolean => selectionInterrupted || commitSinceSelection();
 		const endSavedModelRestore = (): void => {
 			releaseSavedModelRestore?.();
@@ -2757,6 +2757,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// scalar runtime model, which may be a stale fallback from the prior run.
 		if (!hasExplicitModel && !model && hasExistingSession && defaultModelEntries.length > 0) {
 			await logger.time("restoreSessionModel", async () => {
+				// Capture the catalog generation before awaiting resolution: a provider-setup commit queued
+				// while the lookup is suspended must not be stamped onto a model resolved from the old snapshot.
+				const restoredDefaultCommitGeneration = modelRegistry.savedModelCommitGeneration;
 				const restoredDefaultResolution = await resolveModelChainWithAuth(
 					savedHeadPinBlocked() ? defaultModelEntries.slice(0, 1) : defaultModelEntries,
 					modelRegistry,
@@ -2779,7 +2782,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				model = restoredDefaultResolution.model;
 				restoredSavedSelector = model ? defaultModelEntries[restoredDefaultResolution.activeIndex] : undefined;
 				modelFromSavedChain = model !== undefined;
-				modelSelectedCommitGeneration = model === undefined ? undefined : modelRegistry.savedModelCommitGeneration;
+				modelSelectedCommitGeneration = model === undefined ? undefined : restoredDefaultCommitGeneration;
 				// Track if the model was successfully resolved before preference filtering
 				const savedModelWasResolved = !!model;
 				savedDefaultCredentialUnavailable =
@@ -2801,6 +2804,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				savedDefaultWasUnresolved = !model;
 				if (!model && resumeModelBehavior !== "useCurrentDefault") {
 					try {
+						// Profile recovery snapshots the catalog before asynchronous credential preflight, so a
+						// commit queued during the await belongs after this selection, not to it.
+						const recoveryCommitGeneration = modelRegistry.savedModelCommitGeneration;
 						const recovery = await resolveMissingSessionModelRecovery({
 							modelRegistry,
 							settings,
@@ -2818,9 +2824,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							model = recovery.model;
 							restoredSavedSelector = undefined;
 							modelFromSavedChain = false;
-							modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
+							modelSelectedCommitGeneration = recoveryCommitGeneration;
 							provisionalRecoveryModel = { provider: recovery.model.provider, id: recovery.model.id };
-							provisionalRecoveryCommitGeneration = modelSelectedCommitGeneration;
+							provisionalRecoveryCommitGeneration = recoveryCommitGeneration;
 							recoveredSessionDefault = recovery;
 							startupActiveModelProfile = undefined;
 							modelFallbackMessage =
@@ -5011,6 +5017,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (savedDefaultWasUnresolved && defaultModelEntries.length > 0) {
 			// Rows another context published while extensions loaded are unverified here.
 			if (revalidateOnLateRestore) await beginSavedModelRestore(restoreDiscoverySelectors(defaultModelEntries));
+			const lateRestoreCommitGeneration = modelRegistry.savedModelCommitGeneration;
 			const restoredAfterExtensions = await resolveModelChainWithAuth(
 				savedHeadPinBlocked() ? defaultModelEntries.slice(0, 1) : defaultModelEntries,
 				modelRegistry,
@@ -5043,7 +5050,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				model = restoredAfterExtensions.model;
 				restoredSavedSelector = defaultModelEntries[restoredAfterExtensions.activeIndex];
 				modelFromSavedChain = true;
-				modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
+				modelSelectedCommitGeneration = lateRestoreCommitGeneration;
 				retainedRecoveryBindingsAfterLateRestore = savedDefaultWasUnresolved;
 				if (options.thinkingLevel !== undefined) {
 					thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
@@ -5071,6 +5078,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const hadProvisionalRecovery = recoveredSessionDefault !== undefined;
 				let lateRecoveryAccepted = false;
 				try {
+					const lateRecoveryCommitGeneration = modelRegistry.savedModelCommitGeneration;
 					const recovery = await resolveMissingSessionModelRecovery({
 						modelRegistry,
 						settings,
@@ -5096,7 +5104,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							provisionalRecoveryModel !== undefined &&
 							provisionalRecoveryModel.provider === recovery.model.provider &&
 							provisionalRecoveryModel.id === recovery.model.id;
-						if (!matchesProvisionalRecovery) {
+						if (matchesProvisionalRecovery) {
+							modelSelectedCommitGeneration =
+								provisionalRecoveryCommitGeneration ?? lateRecoveryCommitGeneration;
+						} else {
+							modelSelectedCommitGeneration = lateRecoveryCommitGeneration;
 							postCommitFallbackSelected =
 								modelRegistry.savedModelCommitGeneration !==
 								(provisionalRecoveryCommitGeneration ?? preExtensionCommitGeneration);
@@ -5993,6 +6005,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// A commit that interrupted the saved-model restore must not be papered over by a fallback that
 		// selects a different id on the committed endpoint: the saved selector is authoritative, so
 		// rebind it or fail closed instead of starting on a model the transcript never named.
+		const sanitizeSavedSelectorLabel = (selector: string): string => {
+			const parsed = parseModelString(selector);
+			return sanitizeDisplayLine(parsed ? `${parsed.provider}/${parsed.id}` : selector);
+		};
 		if (model && selectionInterrupted) {
 			const selectedSavedSelector = restoredSavedSelector ?? defaultModelEntries[0];
 			if (
@@ -6007,22 +6023,20 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
 				})
 			) {
-				const saved = parseModelString(selectedSavedSelector);
 				throw new Error(
-					`Model ${saved ? `${saved.provider}/${saved.id}` : selectedSavedSelector} is no longer available after its provider configuration changed.`,
+					`Model ${sanitizeSavedSelectorLabel(selectedSavedSelector)} is no longer available after its provider configuration changed.`,
 				);
 			}
 		}
 		const commitBeforeModelSelection =
-			selectedCommitGeneration !== undefined &&
-			(modelSelectedCommitGeneration ?? modelRegistry.savedModelCommitGeneration) !== selectedCommitGeneration;
+			(modelSelectedCommitGeneration ?? modelRegistry.savedModelCommitGeneration) !==
+			(selectedCommitGeneration ?? preExtensionCommitGeneration);
 		if (
 			(selectionInterrupted || commitBeforeModelSelection || postCommitFallbackSelected) &&
 			model &&
 			!modelFromSavedChain
 		) {
-			const head = defaultModelEntries[0] ? parseModelString(defaultModelEntries[0]) : undefined;
-			const headLabel = head ? `${head.provider}/${head.id}` : (defaultModelEntries[0] ?? "saved model");
+			const headLabel = defaultModelEntries[0] ? sanitizeSavedSelectorLabel(defaultModelEntries[0]) : "saved model";
 			throw new Error(`Model ${headLabel} is no longer available after its provider configuration changed.`);
 		}
 		while (model && savedModelCommitChanged()) {
