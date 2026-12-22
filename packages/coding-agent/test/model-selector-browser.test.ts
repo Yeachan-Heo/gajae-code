@@ -417,6 +417,20 @@ test("short terminals keep role validation and pinned comparisons visible", asyn
 	expect(models.raw().length).toBeLessThanOrEqual(16);
 });
 
+test("wrapped keyboard hints end immediately above the border regardless of focus", async () => {
+	const b = await browser(false);
+	const footer = () => b.lines(110).at(-2);
+	expect(footer()).toContain("Type to search all");
+	b.press("n");
+	expect(footer()).toContain("Enter pick · Esc cancel");
+	b.press("\x1b", KEY.left);
+	expect(footer()).toContain("Esc back");
+	b.press(KEY.down, KEY.down, KEY.right);
+	expect(footer()).toContain("Ctrl+P pin");
+	b.press("\r");
+	expect(footer()).toContain("Enter select");
+});
+
 test("navigation hints follow focus and the assignment menu owns the cursor", async () => {
 	const b = await browser(false);
 	expect(b.render()).toContain("← Browse");

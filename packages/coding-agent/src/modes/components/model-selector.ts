@@ -1511,7 +1511,7 @@ export class ModelSelectorComponent extends Container {
 				}
 				return [
 					truncateToWidth(
-						`${theme.fg("accent", title)} · ${this.#getActiveTab().label} · Tab next category${theme.fg("dim", preset)}`,
+						`${theme.fg("accent", title)} · ${this.#getActiveTab().label}${theme.fg("dim", preset)}`,
 						width,
 					),
 				];
@@ -1524,10 +1524,11 @@ export class ModelSelectorComponent extends Container {
 		return Math.max(6, Math.min(22, rows - 4));
 	}
 
-	#padPaneLines(lines: string[], height: number, width: number): string[] {
+	#padPaneLines(lines: string[], height: number, width: number, footer: string[] = []): string[] {
 		const padded = lines.slice(0, height).map(line => truncateToWidth(line, width));
-		while (padded.length < height) padded.push("");
-		return padded;
+		const visibleFooter = footer.slice(0, height - padded.length);
+		while (padded.length + visibleFooter.length < height) padded.push("");
+		return padded.concat(visibleFooter.map(line => truncateToWidth(line, width)));
 	}
 
 	#renderBrowser(width: number): string[] {
@@ -1604,10 +1605,10 @@ export class ModelSelectorComponent extends Container {
 		let body: string[];
 
 		if (this.#viewMode === "presets") {
-			const frameFooter = this.#browseFocused ? [...scopeLines, ...browseHintLines] : scopeLines;
+			const frameFooter = [...scopeLines, ...browseHintLines];
 			const paneHeight = Math.max(0, bodyHeight - frameFooter.length);
 			const paneLines = this.#renderPresetPane(bodyWidth, paneHeight);
-			body = [...this.#padPaneLines(paneLines, paneHeight, bodyWidth), ...frameFooter];
+			body = [...scopeLines, ...paneLines, ...browseHintLines];
 		} else {
 			const headerLines = this.#headerContainer.render(bodyWidth).map(line => truncateToWidth(line, bodyWidth));
 			if (headerLines.length === 0) headerLines.push("");
@@ -1618,22 +1619,17 @@ export class ModelSelectorComponent extends Container {
 					bodyHeight - headerLines.length - scopeLines.length - browseHintLines.length,
 				);
 				const rolesLines = this.#renderRolesBounded(bodyWidth, rolesHeight);
-				body = [
-					...headerLines,
-					...this.#padPaneLines(rolesLines, rolesHeight, bodyWidth),
-					...scopeLines,
-					...browseHintLines,
-				];
+				body = [...headerLines, ...scopeLines, ...rolesLines, ...browseHintLines];
 			} else {
 				const searchFocused = !this.#browseFocused && !this.#pendingActionItem && !this.#pendingThinkingChoice;
 				const searchLines = this.#renderSearchLine(bodyWidth, searchFocused);
 				const footerLines = this.#browseFocused
 					? [...scopeLines, ...browseHintLines]
 					: [
+							...scopeLines,
 							...(this.#pendingActionItem || this.#pendingThinkingChoice
 								? this.#wrapHintText("↑↓ move · Enter select · Esc back", bodyWidth)
 								: this.#renderModelHintLines(bodyWidth)),
-							...scopeLines,
 						];
 				const contentHeight = Math.max(
 					1,
@@ -1808,10 +1804,10 @@ export class ModelSelectorComponent extends Container {
 				[
 					theme.fg("accent", `New role: ${this.#newRoleName}_`),
 					...(this.#roleNotice ? [theme.fg("warning", this.#roleNotice)] : []),
-					theme.fg("dim", "Enter pick · Esc cancel"),
 				],
 				paneHeight,
 				width,
+				[theme.fg("dim", "Enter pick · Esc cancel")],
 			);
 		}
 		if (this.#roleNotice) tail.push(theme.fg("warning", truncateToWidth(this.#roleNotice, width)));
@@ -1841,9 +1837,7 @@ export class ModelSelectorComponent extends Container {
 		}
 		if (indicator) lines.push(indicator);
 		lines.push(...tail);
-		const remaining = Math.max(0, paneHeight - lines.length);
-		lines.push(...hintLines.slice(0, remaining));
-		return this.#padPaneLines(lines, paneHeight, width);
+		return this.#padPaneLines(lines, paneHeight, width, hintLines);
 	}
 
 	#renderRoleRow({ role, index }: ModelRoleRow, selected: boolean, width: number): string {
@@ -3744,9 +3738,9 @@ export class ModelSelectorComponent extends Container {
 			if (topLines.length >= paneHeight) topLines = topLines.slice(0, Math.max(0, paneHeight - 1));
 			const available = paneHeight - topLines.length;
 			const sections = this.#renderPresetPreviewSections(previewProfile, paneWidth);
-			const fullLines = [...loginHintLines, ...this.#composePresetPreviewLines(sections)];
-			if (fullLines.length <= available) {
-				return this.#padPresetPaneLines([...topLines, ...fullLines], paneHeight);
+			const fullLines = [...loginHintLines, ...this.#composePresetPreviewLines({ ...sections, hintLines: [] })];
+			if (fullLines.length + sections.hintLines.length <= available) {
+				return this.#padPaneLines([...topLines, ...fullLines], paneHeight, paneWidth, sections.hintLines);
 			}
 			let remaining = available;
 			let visibleActions: string[] = [];
@@ -3780,9 +3774,8 @@ export class ModelSelectorComponent extends Container {
 				...(showTitle ? [sections.title] : []),
 				...visibleRoles,
 				...visibleActions,
-				...visibleHint,
 			];
-			return this.#padPresetPaneLines([...topLines, ...compactLines], paneHeight);
+			return this.#padPaneLines([...topLines, ...compactLines], paneHeight, paneWidth, visibleHint);
 		}
 		const rowLines = this.#renderPresetRowLines(paneWidth);
 		const hintLines = this.#browseFocused ? [] : this.#renderPresetHintLines(paneWidth);
@@ -3794,7 +3787,7 @@ export class ModelSelectorComponent extends Container {
 		let bottomLines = [...loginHintLines, ...hintLines];
 		if (rowLines.length === 0) {
 			bottomLines = bottomLines.slice(0, available);
-			return this.#padPresetPaneLines([...topLines, ...bottomLines], paneHeight);
+			return this.#padPaneLines(topLines, paneHeight, paneWidth, bottomLines);
 		}
 		const maxBottom = Math.max(0, available - 1);
 		if (bottomLines.length > maxBottom) bottomLines = bottomLines.slice(0, maxBottom);
@@ -3802,7 +3795,7 @@ export class ModelSelectorComponent extends Container {
 		const selectedIndex = Math.max(0, Math.min(this.#presetCursor, rowLines.length - 1));
 		const start = Math.max(0, Math.min(selectedIndex - Math.floor(listHeight / 2), rowLines.length - listHeight));
 		const visibleRows = rowLines.slice(start, start + listHeight);
-		return this.#padPresetPaneLines([...topLines, ...visibleRows, ...bottomLines], paneHeight);
+		return this.#padPaneLines([...topLines, ...visibleRows], paneHeight, paneWidth, bottomLines);
 	}
 
 	#renderPresetPreview(profile: ModelProfileDefinition): void {

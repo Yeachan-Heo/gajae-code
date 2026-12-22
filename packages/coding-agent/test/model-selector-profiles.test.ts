@@ -1484,6 +1484,7 @@ describe("model selector profiles", () => {
 		setThemeInstance(testTheme);
 		const frameHeight = selector.render(110).length;
 		const renderWide = () => normalizeRenderedText(selector.render(110).join("\n"));
+		const footer = () => Bun.stripANSI(selector.render(110).at(-2) ?? "");
 		const cursor = MODEL_CURSOR;
 		const countOf = (text: string, needle: string) => text.split(needle).length - 1;
 
@@ -1500,6 +1501,7 @@ describe("model selector profiles", () => {
 		selector.handleInput("\x1b[B");
 		expect(selector.__testSelectedPresetRowIdentity()).toBe("profile:CUSTOM:profile-a");
 		expect(renderWide()).toContain("Enter preview");
+		expect(footer()).toContain("Esc back");
 
 		selector.handleInput("\n");
 		let rendered = renderWide();
@@ -1507,7 +1509,7 @@ describe("model selector profiles", () => {
 		expect(rendered).toContain("Preset preview: Profile Alpha");
 		expect(rendered).toContain("DEFAULT: provider-a/default");
 		expect(rendered).toContain("EXECUTOR: provider-a/alternate");
-		expect(rendered).toContain("Enter choose scope · d set default · Esc back");
+		expect(footer()).toContain("Enter choose scope · d set default · Esc back");
 		expect(countOf(rendered, "Enter choose scope")).toBe(1);
 		expect(rendered).not.toContain("Apply for this session");
 		expect(rendered).not.toContain("Select a model before creating a custom preset");
@@ -1516,6 +1518,7 @@ describe("model selector profiles", () => {
 		selector.handleInput("\n");
 		rendered = renderWide();
 		expect(selector.render(110).length).toBe(frameHeight);
+		expect(footer()).toContain("Enter select");
 		expect(rendered).toContain("Apply for this session");
 		expect(rendered).toContain("Set as default");
 		expect(rendered).toContain("Rename");
@@ -1602,7 +1605,7 @@ describe("model selector profiles", () => {
 			let previewedProvider = false;
 			for (let step = 0; step < 12; step++) {
 				const rendered = normalizeRenderedText(selector.render(110).join("\n"));
-				if (rendered.includes("Models · PROVIDER A ·")) {
+				if (rendered.includes("Models · PROVIDER A")) {
 					previewedProvider = true;
 					break;
 				}
@@ -1694,7 +1697,7 @@ describe("model selector profiles", () => {
 		let previewedProvider = false;
 		for (let step = 0; step < 12; step++) {
 			const rendered = normalizeRenderedText(selector.render(110).join("\n"));
-			if (rendered.includes("Models · PROVIDER A ·")) {
+			if (rendered.includes("Models · PROVIDER A")) {
 				previewedProvider = true;
 				break;
 			}
@@ -1834,7 +1837,7 @@ describe("model selector profiles", () => {
 		const previewProvider = async (label: string): Promise<void> => {
 			for (let step = 0; step < 24; step++) {
 				const rendered = normalizeRenderedText(renderRaw().join("\n"));
-				if (rendered.includes(`Models · ${label} ·`)) return;
+				if (rendered.includes(`Models · ${label}`)) return;
 				selector.handleInput("\x1b[B");
 				await Bun.sleep(0);
 			}
@@ -1989,7 +1992,7 @@ describe("model selector profiles", () => {
 		selector.handleInput("\x1b[D");
 		let previewedAllModels = false;
 		for (let step = 0; step < 12; step++) {
-			if (normalizeRenderedText(selector.render(110).join("\n")).includes("Models · All models ·")) {
+			if (normalizeRenderedText(selector.render(110).join("\n")).includes("Models · All models")) {
 				previewedAllModels = true;
 				break;
 			}
@@ -2216,7 +2219,7 @@ describe("model selector profiles", () => {
 		selector.handleInput("\x1b[D");
 		let previewedAllModels = false;
 		for (let step = 0; step < 12; step++) {
-			if (normalizeRenderedText(selector.render(110).join("\n")).includes("Models · All models ·")) {
+			if (normalizeRenderedText(selector.render(110).join("\n")).includes("Models · All models")) {
 				previewedAllModels = true;
 				break;
 			}
@@ -2299,7 +2302,7 @@ describe("model selector profiles", () => {
 		selector.handleInput("\x1b[D");
 		let previewedFailedProvider = false;
 		for (let step = 0; step < 12; step++) {
-			if (normalizeRenderedText(selector.render(110).join("\n")).includes("Models · PROVIDER FAIL ·")) {
+			if (normalizeRenderedText(selector.render(110).join("\n")).includes("Models · PROVIDER FAIL")) {
 				previewedFailedProvider = true;
 				break;
 			}
@@ -2312,7 +2315,7 @@ describe("model selector profiles", () => {
 		catalogChanged?.();
 		await Bun.sleep(0);
 		setThemeInstance(testTheme);
-		expect(normalizeRenderedText(selector.render(110).join("\n"))).toContain("Models · PROVIDER FAIL ·");
+		expect(normalizeRenderedText(selector.render(110).join("\n"))).toContain("Models · PROVIDER FAIL");
 		const railLines = () =>
 			selector.render(110).map(line => {
 				const separator = line.indexOf("│");
