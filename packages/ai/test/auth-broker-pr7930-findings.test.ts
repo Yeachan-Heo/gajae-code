@@ -309,9 +309,16 @@ describe("PR 7930 public routing regressions", () => {
 		expect(remote.listAuthCredentials("openai")[0]?.credential).toEqual({ type: "api_key", key: "unrelated" });
 	});
 
-	test("R9 F3 provider-empty import falls back and retains revocation for an unserved insertion", async () => {
-		const snapshot = await remote.refreshSnapshot();
-		const refresh = spyOn(remote, "refreshSnapshot").mockResolvedValue(snapshot);
+	test("R9 F3 provider-empty import falls back and retains revocation for an explicitly unserved insertion", async () => {
+		const originalImport = remote.insertAuthCredentialRemoteIfProviderEmpty.bind(remote);
+		const upload = spyOn(remote, "insertAuthCredentialRemoteIfProviderEmpty").mockImplementation(
+			async (provider, credential) => {
+				await originalImport(provider, credential);
+				const entry = brokerStorage.exportSnapshot().credentials.find(candidate => candidate.provider === provider);
+				if (!entry) throw new Error("missing broker credential entry");
+				throw new AuthBrokerUnservedProviderError(provider, [entry]);
+			},
+		);
 		const disable = spyOn(remote, "disableCredentialsById").mockRejectedValue(new Error("offline"));
 		try {
 			const store = hybrid();
@@ -330,7 +337,7 @@ describe("PR 7930 public routing regressions", () => {
 					.inserted,
 			).toBe(false);
 		} finally {
-			refresh.mockRestore();
+			upload.mockRestore();
 			disable.mockRestore();
 		}
 	});
@@ -742,7 +749,7 @@ describe("PR 7930 public routing regressions", () => {
 		}
 	});
 
-	test("R17 unchanged provider row cannot confirm a disabled upload target", async () => {
+	test("R22 accepted upload disabled before readback stays unresolved instead of resurrecting locally", async () => {
 		const existing = { type: "api_key" as const, key: "existing-key" };
 		const incoming = { type: "api_key" as const, key: "incoming-key" };
 		await brokerStorage.set("openai", existing);
@@ -755,20 +762,24 @@ describe("PR 7930 public routing regressions", () => {
 			);
 			if (!target) throw new Error("missing upload target in receipt");
 			disabledId = target.id;
-			brokerStorage.disableCredentialById(target.id, "revoked before readback");
+			// Simulate another client logging out the accepted row before readback.
+			brokerStorage.disableCredentialById(target.id, "logout before readback");
 			return receipt;
 		});
 		try {
 			const store = hybrid();
-			const rows = await store.upsertAuthCredentialRemote("openai", incoming);
+			await expect(store.upsertAuthCredentialRemote("openai", incoming)).rejects.toBeInstanceOf(
+				AuthBrokerReceiptAuthorityError,
+			);
 			if (disabledId === undefined) throw new Error("missing disabled upload target");
-			expect(rows.map(row => row.credential)).toEqual([incoming]);
-			expect(rows[0]?.id).toBeLessThan(0);
-			expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual(["openai"]);
-			expect(local.listPendingRevocations(AUTHORITY)).toEqual([
-				{ provider: "openai", brokerCredentialId: disabledId },
-			]);
-			expect(local.listFallbackIntents(AUTHORITY)).toEqual([]);
+			expect(brokerStorage.listCredentialInventory("openai").find(row => row.id === disabledId)?.disabled).toBe(
+				true,
+			);
+			expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
+			expect(local.listPendingRevocations(AUTHORITY)).toEqual([]);
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([{ provider: "openai", mode: "upsert" }]);
+			expect(local.listAuthCredentials(`${AUTHORITY}:openai`)).toEqual([]);
+			await expect(hybrid().waitForReady?.()).rejects.toThrow("re-sync");
 			expect(brokerStorage.getAll().openai).toEqual(existing);
 		} finally {
 			upload.mockRestore();
@@ -939,8 +950,22 @@ describe("PR 7930 public routing regressions", () => {
 			email: "fallback@example.com",
 			accountId: "fallback-account",
 		};
-		const snapshot = await remote.refreshSnapshot();
-		const refresh = spyOn(remote, "refreshSnapshot").mockResolvedValue(snapshot);
+		const originalReplace = remote.replaceAuthCredentialsRemote.bind(remote);
+		const replace = spyOn(remote, "replaceAuthCredentialsRemote").mockImplementation(
+			async (provider, credentials) => {
+				await originalReplace(provider, credentials);
+				const brokerId = brokerStorage.listCredentialInventory(provider)[0]?.id;
+				if (brokerId === undefined) throw new Error("missing broker row id");
+				throw new AuthBrokerUnservedProviderError(provider, [
+					{
+						id: brokerId,
+						provider,
+						identityKey: null,
+						credential: { ...oauth, refresh: "__remote__" as const },
+					},
+				]);
+			},
+		);
 		try {
 			const store = hybrid();
 			await store.replaceAuthCredentialsRemote("openai", [oauth]);
@@ -951,7 +976,7 @@ describe("PR 7930 public routing regressions", () => {
 				value: "fallback@example.com",
 			});
 		} finally {
-			refresh.mockRestore();
+			replace.mockRestore();
 		}
 
 		const mismatch = spyOn(remote, "upsertAuthCredentialRemote").mockImplementation(async provider => {

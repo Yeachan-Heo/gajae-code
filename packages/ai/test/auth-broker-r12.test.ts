@@ -8,6 +8,7 @@ import {
 	AuthBrokerClient,
 	AuthBrokerError,
 	type AuthBrokerServerHandle,
+	AuthBrokerUnservedProviderError,
 	AuthStorage,
 	RemoteAuthCredentialStore,
 	SqliteAuthCredentialStore,
@@ -223,14 +224,55 @@ test("R11 F4 unsupported import 404 remains unresolved and blocked, not proof of
 
 for (const operation of ["upsert", "replace", "ifAbsent", "import"] as const) {
 	test(`R12 F2 ${operation} commits fallback and pending state without even an immediate ID-only disable`, async () => {
-		const snapshot = await remote.refreshSnapshot();
-		vi.spyOn(remote, "refreshSnapshot").mockResolvedValue(snapshot);
+		const throwUnserved = async (provider: string): Promise<never> => {
+			const entry = backing.exportSnapshot().credentials.find(candidate => candidate.provider === provider);
+			if (!entry) throw new Error("missing broker credential entry");
+			throw new AuthBrokerUnservedProviderError(provider, [entry]);
+		};
+		let restore: () => void;
+		if (operation === "upsert") {
+			const original = remote.upsertAuthCredentialRemote.bind(remote);
+			const spy = vi.spyOn(remote, "upsertAuthCredentialRemote").mockImplementation(async (provider, cred) => {
+				await original(provider, cred);
+				return throwUnserved(provider);
+			});
+			restore = () => spy.mockRestore();
+		} else if (operation === "replace") {
+			const original = remote.replaceAuthCredentialsRemote.bind(remote);
+			const spy = vi.spyOn(remote, "replaceAuthCredentialsRemote").mockImplementation(async (provider, creds) => {
+				await original(provider, creds);
+				return throwUnserved(provider);
+			});
+			restore = () => spy.mockRestore();
+		} else if (operation === "ifAbsent") {
+			const original = remote.upsertAuthCredentialRemoteIfAbsent!.bind(remote);
+			const spy = vi
+				.spyOn(remote, "upsertAuthCredentialRemoteIfAbsent")
+				.mockImplementation(async (provider, cred) => {
+					await original(provider, cred);
+					return throwUnserved(provider);
+				});
+			restore = () => spy.mockRestore();
+		} else {
+			const original = remote.insertAuthCredentialRemoteIfProviderEmpty.bind(remote);
+			const spy = vi
+				.spyOn(remote, "insertAuthCredentialRemoteIfProviderEmpty")
+				.mockImplementation(async (provider, cred) => {
+					await original(provider, cred);
+					return throwUnserved(provider);
+				});
+			restore = () => spy.mockRestore();
+		}
 		const disable = vi.spyOn(client, "disableCredential");
 		const warn = vi.spyOn(logger, "warn");
-		if (operation === "upsert") await hybrid.upsertAuthCredentialRemote("anthropic", credential);
-		else if (operation === "replace") await hybrid.replaceAuthCredentialsRemote("anthropic", [credential]);
-		else if (operation === "ifAbsent") await hybrid.upsertAuthCredentialRemoteIfAbsent!("anthropic", credential);
-		else await hybrid.insertAuthCredentialRemoteIfProviderEmpty("anthropic", credential);
+		try {
+			if (operation === "upsert") await hybrid.upsertAuthCredentialRemote("anthropic", credential);
+			else if (operation === "replace") await hybrid.replaceAuthCredentialsRemote("anthropic", [credential]);
+			else if (operation === "ifAbsent") await hybrid.upsertAuthCredentialRemoteIfAbsent!("anthropic", credential);
+			else await hybrid.insertAuthCredentialRemoteIfProviderEmpty("anthropic", credential);
+		} finally {
+			restore();
+		}
 		const id = backing.listCredentialInventory("anthropic")[0]!.id;
 		expect(disable).not.toHaveBeenCalled();
 		expect(local.listPendingRevocations("authority")).toEqual([{ provider: "anthropic", brokerCredentialId: id }]);

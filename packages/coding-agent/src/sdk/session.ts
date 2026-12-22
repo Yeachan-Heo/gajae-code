@@ -2352,6 +2352,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						activeBrokerIncarnation
 							? authStorage.resolveFallbackCredentialPin(provider, brokerCredentialId, activeBrokerIncarnation)
 							: undefined,
+					activeCredentialStoreIdentity,
 				);
 			} catch (error) {
 				logger.warn(

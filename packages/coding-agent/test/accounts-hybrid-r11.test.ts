@@ -18,6 +18,7 @@ import { runAccountsCommand } from "../src/cli/accounts-cli";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
 import { listAccounts, removeAccount } from "../src/sdk/authorization-accounts";
 import { createAgentSession, discoverAuthStorage } from "../src/sdk/session";
+import { reconcileFallbackCredentialPins } from "../src/session/account-inventory";
 import { SessionManager } from "../src/session/session-manager";
 import { brokerCredentialStoreIdentity, resolveStartupAuthConfig } from "../src/session/startup-auth-config";
 
@@ -600,6 +601,75 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 			} finally {
 				await session.dispose();
 			}
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("R22 stale fallback pin reconciliation cannot overwrite another broker's pin or identity", async () => {
+		const incarnation = brokerStorage.getOrCreateBrokerIncarnation();
+		const activeStoreIdentity = brokerCredentialStoreIdentity(server.url, incarnation);
+		const otherStoreIdentity = brokerCredentialStoreIdentity("https://broker-b.example", "other-incarnation");
+		const settings = await Settings.loadForScope({ cwd: dir, agentDir: dir });
+		try {
+			await settings.commitAtomicBatchWithCurrent(() => [
+				{ path: "auth.credentialPins", op: "set", value: { anthropic: "id:7" } },
+				{ path: "auth.credentialPinStoreIdentity", op: "set", value: activeStoreIdentity },
+			]);
+			const originalCommit = settings.commitAtomicBatchWithCurrent.bind(settings);
+			vi.spyOn(settings, "commitAtomicBatchWithCurrent").mockImplementation(async build => {
+				// Another broker's `accounts pin` commits after startup read its pin snapshot.
+				await originalCommit(() => [
+					{ path: "auth.credentialPins", op: "set", value: { anthropic: "id:7" } },
+					{ path: "auth.credentialPinStoreIdentity", op: "set", value: otherStoreIdentity },
+				]);
+				return originalCommit(build);
+			});
+			const effective = await reconcileFallbackCredentialPins(
+				settings,
+				{ anthropic: "id:7" },
+				() => ({ kind: "email", value: "broker-a@example.com" }),
+				activeStoreIdentity,
+			);
+			expect(effective).toEqual({ anthropic: "id:7" });
+			const persisted = await resolveStartupAuthConfig(dir);
+			expect(persisted.credentialPins).toEqual({ anthropic: "id:7" });
+			expect(persisted.credentialPinStoreIdentity).toBe(otherStoreIdentity);
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("R22 stale fallback pin reconciliation leaves a concurrently changed provider pin unchanged", async () => {
+		const incarnation = brokerStorage.getOrCreateBrokerIncarnation();
+		const activeStoreIdentity = brokerCredentialStoreIdentity(server.url, incarnation);
+		const settings = await Settings.loadForScope({ cwd: dir, agentDir: dir });
+		try {
+			await settings.commitAtomicBatchWithCurrent(() => [
+				{ path: "auth.credentialPins", op: "set", value: { anthropic: "id:7" } },
+				{ path: "auth.credentialPinStoreIdentity", op: "set", value: activeStoreIdentity },
+			]);
+			const originalCommit = settings.commitAtomicBatchWithCurrent.bind(settings);
+			vi.spyOn(settings, "commitAtomicBatchWithCurrent").mockImplementation(async build => {
+				await originalCommit(() => [
+					{
+						path: "auth.credentialPins",
+						op: "set",
+						value: { anthropic: "id:8", openai: "id:9" },
+					},
+				]);
+				return originalCommit(build);
+			});
+			const effective = await reconcileFallbackCredentialPins(
+				settings,
+				{ anthropic: "id:7" },
+				(_provider, id) => ({ kind: "email", value: `broker-${id}@example.com` }),
+				activeStoreIdentity,
+			);
+			expect(effective).toEqual({ anthropic: "id:7" });
+			const persisted = await resolveStartupAuthConfig(dir);
+			expect(persisted.credentialPins).toEqual({ anthropic: "id:8", openai: "id:9" });
+			expect(persisted.credentialPinStoreIdentity).toBe(activeStoreIdentity);
 		} finally {
 			await settings.close();
 		}

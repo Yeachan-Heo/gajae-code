@@ -1102,10 +1102,10 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	 * snapshot, and the global snapshot is then refreshed in the background so
 	 * any concurrent peer (refresh, generation bump) stays in sync.
 	 *
-	 * If the broker accepts the upload but does not serve the provider (e.g.
-	 * a broker whose version pauses the provider), {@link #confirmServed} re-reads
-	 * the snapshot and throws {@link AuthBrokerUnservedProviderError} when none of
-	 * the uploaded rows come back.
+	 * If the broker accepts the upload, {@link #confirmServed} re-reads the snapshot
+	 * and treats a missing receipt row as unresolved: without authoritative broker
+	 * status, a hidden provider cannot be distinguished from a row disabled before
+	 * readback.
 	 */
 	async upsertAuthCredentialRemote(provider: string, credential: AuthCredential): Promise<StoredAuthCredential[]> {
 		this.#assertNoLoopbackLocalInferenceWrite(provider, [credential]);
@@ -1247,10 +1247,12 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	 * provider rows in the receipt are ignored: an unchanged row must never
 	 * confirm a missing upload target.
 	 *
-	 * If an intended row is absent from the refreshed snapshot (as with a broker
-	 * whose version pauses the provider, or one disabled before readback), throw
-	 * {@link AuthBrokerUnservedProviderError}. {@link HybridAuthCredentialStore}
-	 * catches it and keeps the login in the local `agent.db` instead.
+	 * If an intended row is absent from the refreshed snapshot after a receipt was
+	 * accepted, the broker may have hidden the provider or disabled the row before
+	 * readback. Those outcomes are indistinguishable without authoritative broker
+	 * status, so disappearance is unresolved and preserves the upload intent
+	 * instead of letting {@link HybridAuthCredentialStore} persist a local
+	 * fallback that could resurrect a later logout.
 	 */
 	async #confirmServed(
 		provider: string,
@@ -1291,7 +1293,10 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		}
 		const missing = [...targetReceipts.values()].filter(receipt => !servedById.has(receipt.id));
 		if (missing.length === 0) return;
-		throw new AuthBrokerUnservedProviderError(provider, missing);
+		throw new AuthBrokerReceiptAuthorityError(
+			provider,
+			`The auth broker acknowledged the ${provider} upload but the refreshed snapshot omits the receipt row; the outcome is unresolved. Preserve the upload intent and re-sync with the broker administrator.`,
+		);
 	}
 
 	/**

@@ -731,20 +731,25 @@ export async function reconcileFallbackCredentialPins(
 	settings: Pick<Settings, "commitAtomicBatchWithCurrent">,
 	pins: Readonly<Record<string, string>>,
 	resolveFallbackPin: (provider: string, brokerCredentialId: number) => AuthCredentialSelector | undefined,
+	expectedPinStoreIdentity: string | undefined,
 ): Promise<Readonly<Record<string, string>>> {
-	const candidates = new Map<string, string>();
+	const expectedIdentity = parseCredentialStoreIdentity(expectedPinStoreIdentity);
+	if (!expectedIdentity) return pins;
+	const candidates = new Map<string, { observedId: string; target: string }>();
 	for (const [provider, raw] of Object.entries(pins)) {
 		const selector = parsePersistedCredentialSelector(raw);
 		if (selector?.kind !== "id") continue;
 		const target = resolveFallbackPin(provider, Number(selector.value));
 		if (target?.kind === "email" || target?.kind === "account" || target?.kind === "org") {
-			candidates.set(provider, `${target.kind}:${target.value}`);
+			candidates.set(provider, { observedId: selector.value, target: `${target.kind}:${target.value}` });
 		}
 	}
 	if (candidates.size === 0) return pins;
 	let effective: Readonly<Record<string, string>> = pins;
 	await settings.commitAtomicBatchWithCurrent(current => {
 		const auth = asRecord(current.auth);
+		// A concurrent writer may have switched the pin store since startup read it.
+		if (parseCredentialStoreIdentity(auth?.credentialPinStoreIdentity) !== expectedIdentity) return [];
 		const rawPins = auth?.credentialPins;
 		if (rawPins === undefined) return [];
 		const currentPins = asRecord(rawPins);
@@ -753,15 +758,14 @@ export async function reconcileFallbackCredentialPins(
 			Object.entries(currentPins).map(([key, value]) => [key, String(value).trim()]),
 		);
 		let changed = false;
-		for (const provider of candidates.keys()) {
+		for (const [provider, candidate] of candidates) {
 			const existing = updated[provider];
 			if (existing === undefined) continue;
 			const existingSelector = parsePersistedCredentialSelector(existing);
-			if (existingSelector?.kind !== "id") continue;
-			const resolved = resolveFallbackPin(provider, Number(existingSelector.value));
-			if (resolved?.kind !== "email" && resolved?.kind !== "account" && resolved?.kind !== "org") continue;
-			updated[provider] = `${resolved.kind}:${resolved.value}`;
-			if (updated[provider] !== existing) changed = true;
+			if (existingSelector?.kind !== "id" || existingSelector.value !== candidate.observedId) continue;
+			if (updated[provider] === candidate.target) continue;
+			updated[provider] = candidate.target;
+			changed = true;
 		}
 		if (!changed) return [];
 		effective = updated;
