@@ -1751,7 +1751,7 @@ describe("model selector profiles", () => {
 		expect(selector.__testViewMode()).toBe("models");
 		expect(rendered).toContain("image-1");
 		expect(rendered).not.toContain("provider-a/default");
-		expect(rendered).not.toContain("Assign executor");
+		expect(rendered).not.toContain("Assign EXECUTOR");
 
 		selector.handleInput("\r");
 		await Bun.sleep(0);

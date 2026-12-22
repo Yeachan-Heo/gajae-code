@@ -98,6 +98,20 @@ function roleRow(rawLines: string[], tag: string): { plain: string; raw: string 
 	return { plain: plainLines[index]!, raw: rawLines[index]! };
 }
 
+function expectAssignHeader(
+	rawLines: string[],
+	label: string,
+	color: Parameters<typeof theme.getFgAnsi>[0],
+	slot: string,
+): void {
+	const plainLines = stripAnsiLines(rawLines);
+	const index = plainLines.findIndex(line => line.includes("Assign"));
+	expect(index).toBeGreaterThanOrEqual(0);
+	expect(plainLines[index]).toContain(`Assign ${label} · ${slot}`);
+	expect(rawLines[index]).toContain(invertedBadge(label, color));
+	expect(rawLines[index]).toContain(slot);
+}
+
 async function browser(temporaryOnly = true, reasoning = false, extraModels = 0, rows = 26) {
 	const base = reasoning ? getBundledModel("openai", "o3") : getBundledModel("openai", "gpt-4o");
 	const models = ["alpha", "beta"].map(provider => ({
@@ -164,7 +178,7 @@ test("Roles opens the exact executor assignment and applies once without a secon
 	expect(b.render()).toMatch(/Roles[\s\S]*All models/);
 	expect(b.render()).toMatch(/EXECUTOR\s+beta\/shared/);
 	b.press("\x1b[B", "\r");
-	expect(b.render()).toContain("Assign executor");
+	expectAssignHeader(b.raw(), "EXECUTOR", "accent", "primary model");
 	b.press("\r", "\r");
 	expect(b.selections).toEqual([
 		expect.objectContaining({ role: "executor", selector: "beta/shared", model: b.models[1] }),
@@ -491,7 +505,7 @@ test("cycling through Presets preserves the assignment target and cycling throug
 	role.press(KEY.down, "\r", "\x1b[Z");
 	expect(role.render()).toContain("Model presets");
 	role.press("\t");
-	expect(role.render()).toContain("Assign executor · primary model");
+	expectAssignHeader(role.raw(), "EXECUTOR", "accent", "primary model");
 	role.press("\r", "\r");
 	expect(role.selections).toEqual([expect.objectContaining({ role: "executor", selector: "beta/shared" })]);
 	const search = await browser(false);
@@ -505,8 +519,9 @@ test("role target stays prominent while tabbing across model categories", async 
 	const b = await browser(false);
 	b.press(KEY.down, "\r");
 	for (const label of ["All models", "Recent", "CANONICAL", "ALPHA"]) {
-		expect(contentLines(b.raw()).map(line => line.trim())).toContain(label);
-		expect(contentLines(b.raw()).map(line => line.trim())).toContain("Assign executor · primary model");
+		const rawLines = b.raw();
+		expect(contentLines(rawLines).map(line => line.trim())).toContain(label);
+		expectAssignHeader(rawLines, "EXECUTOR", "accent", "primary model");
 		b.press("\t");
 	}
 	b.press("\x1b[Z");

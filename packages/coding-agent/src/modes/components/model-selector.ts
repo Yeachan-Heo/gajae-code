@@ -1494,19 +1494,22 @@ export class ModelSelectorComponent extends Container {
 						? undefined
 						: (this.#assigningRole ?? this.#roleEditRequest?.role.name);
 				const displayedPickingRole = pickingRole ? cleanRoleText(pickingRole) : undefined;
-				const title = displayedPickingRole
-					? `Assign ${displayedPickingRole}`
-					: this.#temporaryOnly
-						? "Session model"
-						: "Models";
+				const title = this.#temporaryOnly ? "Session model" : "Models";
 				const presetLabel = this.#getActivePresetLabel();
 				const preset = presetLabel ? ` · Preset: ${presetLabel}` : "";
-				if (displayedPickingRole && this.#rolesFirst) {
+				if (displayedPickingRole) {
+					const target = GJC_MODEL_ASSIGNMENT_TARGET_IDS.find(id => id === pickingRole);
+					const badge = target ? roleBadge(target) : makeInvertedBadge(displayedPickingRole, "muted");
+					const assignment = `${theme.bold(theme.fg("accent", "Assign"))}${badge}· `;
+					if (!this.#rolesFirst)
+						return [
+							truncateToWidth(`${assignment}${this.#getActiveTab().label}${theme.fg("dim", preset)}`, width),
+						];
 					const index = this.#roleEditRequest?.index ?? 0;
 					const slot =
 						index === 0 ? "primary model" : `${pickingRole === "image" ? "alternative" : "retry"} ${index}`;
 					return [
-						truncateToWidth(`${theme.bold(theme.fg("accent", title))} · ${slot}`, width),
+						truncateToWidth(`${assignment}${slot}`, width),
 						truncateToWidth(`${this.#getActiveTab().label}${theme.fg("dim", preset)}`, width),
 					];
 				}

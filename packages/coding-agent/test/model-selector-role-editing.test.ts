@@ -38,6 +38,20 @@ function roleRow(rawLines: string[], tag: string): { plain: string; raw: string 
 	return { plain: plainLines[index]!, raw: rawLines[index]! };
 }
 
+function expectAssignHeader(
+	rawLines: string[],
+	label: string,
+	color: Parameters<typeof theme.getFgAnsi>[0],
+	slot: string,
+): void {
+	const plainLines = rawLines.map(line => Bun.stripANSI(line));
+	const index = plainLines.findIndex(line => line.includes("Assign"));
+	expect(index).toBeGreaterThanOrEqual(0);
+	expect(plainLines[index]).toContain(`Assign ${label} · ${slot}`);
+	expect(rawLines[index]).toContain(invertedBadge(label, color));
+	expect(rawLines[index]).toContain(slot);
+}
+
 let previousTheme: typeof theme;
 beforeAll(async () => {
 	previousTheme = theme;
@@ -402,7 +416,7 @@ test("image role rows use alternative labels, image-only picker filtering, and a
 
 	s.press("f");
 	const picker = s.view(140);
-	expect(picker).toContain("Assign image");
+	expectAssignHeader(s.selector.render(140), "IMAGE", "mdLink", "alternative 2");
 	expect(picker).toContain("img-one");
 	expect(picker).not.toContain("gpt-4o");
 });
@@ -431,8 +445,8 @@ test("role picker shows catalog cost, session rate, filters, pin comparison, and
 
 	// Open executor role picker; beta is preselected and its catalog/rate details render.
 	s.press(down, enter);
+	expectAssignHeader(s.selector.render(140), "EXECUTOR", "accent", "primary model");
 	let picker = s.view(140);
-	expect(picker).toContain("Assign executor");
 	expect(picker).toContain("Catalog $/1M in 2 out 8 · Cache R 0.2 W 3");
 	expect(picker).toContain("Session output: 42.3 tok/s");
 
@@ -591,7 +605,7 @@ test("remapped confirm and cancel take precedence over role shortcuts and picker
 		const s = createSelector(settings);
 		await settle();
 		s.press("j", "k", "f");
-		expect(s.view()).toContain("Assign default");
+		expectAssignHeader(s.selector.render(120), "DEFAULT", "success", "primary model");
 		s.press(...enterText("mini"), "f");
 		await settle();
 		expect(s.selections).toHaveLength(1);
@@ -648,10 +662,11 @@ test("role picker header sanitizes custom role names without changing the edited
 	await settle();
 	for (let i = 0; i < 6; i++) s.press(down);
 	s.press(enter);
-	const raw = s.selector.render(140).join("\n");
+	const rawLines = s.selector.render(140);
+	const raw = rawLines.join("\n");
 	expect(raw).not.toContain("\u001b]52");
 	expect(raw).not.toContain("\u0007");
-	expect(s.view(140)).toContain("Assign evil");
+	expectAssignHeader(rawLines, "evil", "muted", "primary model");
 });
 
 test("role chain picker rejects confirmation after a config reload drops profile ownership", async () => {
