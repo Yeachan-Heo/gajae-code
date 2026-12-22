@@ -166,6 +166,8 @@ interface Context {
 	windowsPathKind?: (target: string) => WindowsPathKind;
 	/** Shared even across subshells: they can change the same filesystem. */
 	linksMayChange: boolean;
+	/** Cumulative analysis budget shared by nested and replayed scripts. */
+	analysis: { commandVisits: number; seenCwds: Set<string>; remainingChars: number };
 	unmodeledScope?: string;
 	requiresFreshShell: boolean;
 }
@@ -174,6 +176,18 @@ interface Context {
 const UNKNOWN = "\uE000";
 const MAX_DEPTH = 8;
 const MAX_EXPANSIONS = 64;
+const MAX_COMMAND_VISITS = 4096;
+const MAX_UNIQUE_CWDS = 64;
+// Count intermediate strings too: a single assignment can double a variable
+// without increasing either the expansion count or the nesting depth.
+const MAX_EXPANSION_CHARS = 16 * 1024 * 1024;
+class ExpansionLimitError extends Error {}
+
+function chargeExpansion(ctx: Context, length: number): void {
+	ctx.analysis.remainingChars -= length;
+	if (ctx.analysis.remainingChars < 0) throw new ExpansionLimitError();
+}
+
 const SHELLS = new Set(["sh", "bash", "dash", "zsh", "ksh", "ash", "mksh"]);
 const SHELL_BUILTINS = new Set([
 	".",
@@ -379,9 +393,10 @@ class Parser {
 
 	constructor(readonly source: string) {}
 
-	parse(): Command[] {
+	parse(limit: number): Command[] {
 		const src = this.source;
 		while (this.#index < src.length) {
+			if (this.#commands.length > limit) return this.#commands;
 			const char = src[this.#index]!;
 			if (char === UNKNOWN) {
 				this.#push({ kind: "opaque" });
@@ -888,7 +903,7 @@ function unknown(): Expansion {
 }
 
 /** Expands `{a,b}` in unquoted text; returns undefined for forms it does not model (`{1..9}`). */
-function expandBraces(text: string, budget = MAX_EXPANSIONS): string[] | undefined {
+function expandBraces(text: string, ctx: Context, budget = MAX_EXPANSIONS): string[] | undefined {
 	let depth = 0;
 	let open = -1;
 	for (let index = 0; index < text.length; index += 1) {
@@ -917,7 +932,8 @@ function expandBraces(text: string, budget = MAX_EXPANSIONS): string[] | undefin
 			for (const [at, option] of options.entries()) {
 				// Reserve one result per remaining sibling, bounding recursion depth too.
 				const available = budget - results.length - (options.length - at - 1);
-				const expanded = expandBraces(text.slice(0, open) + option + text.slice(index + 1), available);
+				chargeExpansion(ctx, open + option.length + text.length - index - 1);
+				const expanded = expandBraces(text.slice(0, open) + option + text.slice(index + 1), ctx, available);
 				if (expanded === undefined) return undefined;
 				results.push(...expanded);
 			}
@@ -954,7 +970,7 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 			if (part.quoted) return [literal(part.text)];
 			// Zsh EXTENDED_GLOB negation is not a literal filename.
 			if (part.text.includes("^")) return [unknown()];
-			const variants = expandBraces(part.text);
+			const variants = expandBraces(part.text, ctx);
 			if (variants === undefined) return [unknown()];
 			return variants.map(text => ({ text, glob: text, globbed: hasGlobPattern(text), script: text }));
 		}
@@ -1004,6 +1020,7 @@ function expandWord(word: Word, state: State, ctx: Context): Expansion[] {
 		const combined: Expansion[] = [];
 		for (const base of results) {
 			for (const option of options) {
+				chargeExpansion(ctx, base.glob.length + option.glob.length);
 				const glob = base.glob + option.glob;
 				combined.push({
 					text: base.text === undefined || option.text === undefined ? undefined : base.text + option.text,
@@ -2457,6 +2474,28 @@ function refusal(problem: string): string {
 	return `Blocked: recursive deletion refused because ${problem}. Write the path out, or delete a specific subdirectory instead.`;
 }
 
+function commandAnalysisLimit(): string {
+	return refusal(`the analysis limit of ${MAX_COMMAND_VISITS} command visits was exceeded`);
+}
+
+function cwdAnalysisLimit(): string {
+	return refusal(`the analysis limit of ${MAX_UNIQUE_CWDS} unique working directories was exceeded`);
+}
+
+function chargeCommandVisit(ctx: Context): string | undefined {
+	if (ctx.analysis.commandVisits >= MAX_COMMAND_VISITS) return commandAnalysisLimit();
+	ctx.analysis.commandVisits += 1;
+	return undefined;
+}
+
+function recordCwd(ctx: Context, cwd: string): string | undefined {
+	const seen = ctx.analysis.seenCwds;
+	if (seen.has(cwd)) return undefined;
+	if (seen.size >= MAX_UNIQUE_CWDS) return cwdAnalysisLimit();
+	seen.add(cwd);
+	return undefined;
+}
+
 function parseXargsOptions(
 	args: Word[],
 	state: State,
@@ -2556,15 +2595,20 @@ function parseXargsOptions(
 	return { index, replacement, inputModeUnchecked };
 }
 
-function substituteXargsArg(expansion: Expansion, replacement: string, value: string): Expansion {
+function substituteXargsArg(expansion: Expansion, replacement: string, value: string, ctx: Context): Expansion {
 	if (expansion.text === undefined) return expansion;
-	const text = expansion.text.split(replacement).join(value);
+	function substitute(source: string, insert: string): string {
+		const parts = source.split(replacement);
+		chargeExpansion(ctx, source.length + (parts.length - 1) * (insert.length - replacement.length));
+		return parts.join(insert);
+	}
+	const text = substitute(expansion.text, value);
 	if (!expansion.globbed) return { ...expansion, text, script: text };
 	const escaped = value.replace(GLOB_CHARS, "\\$&");
 	return {
 		...expansion,
 		text,
-		glob: expansion.glob.split(replacement).join(escaped),
+		glob: substitute(expansion.glob, escaped),
 		script: text,
 	};
 }
@@ -3302,7 +3346,7 @@ function splitStringVariable(name: string, state: State): { text: string } | { u
  * itself: only its documented escapes and ${NAME} expansion apply, and the
  * resulting tokens are an argv rather than shell words.
  */
-function splitEnvString(source: string, state: State): string[] | string {
+function splitEnvString(source: string, state: State, ctx: Context): string[] | string {
 	const tokens: string[] = [];
 	let token = "";
 	let started = false;
@@ -3388,6 +3432,7 @@ function splitEnvString(source: string, state: State): string[] | string {
 			if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(name)) return "an env -S variable expansion cannot be interpreted";
 			const value = splitStringVariable(name, state);
 			if ("unknown" in value) return "an env -S variable expansion cannot be checked";
+			chargeExpansion(ctx, value.text.length);
 			append(value.text);
 			index = close + 1;
 			continue;
@@ -3576,7 +3621,12 @@ function scriptsOf(words: Word[], state: State, ctx: Context): string[] {
 	for (const word of words) {
 		const expansions = expandWord(word, state, ctx);
 		if (scripts.length * expansions.length > MAX_EXPANSIONS) return [UNKNOWN];
-		scripts = scripts.flatMap(prefix => expansions.map(expansion => `${prefix} ${expansion.script}`));
+		scripts = scripts.flatMap(prefix =>
+			expansions.map(expansion => {
+				chargeExpansion(ctx, prefix.length + 1 + expansion.script.length);
+				return `${prefix} ${expansion.script}`;
+			}),
+		);
 	}
 	return scripts;
 }
@@ -4175,7 +4225,15 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 				state.cwdUnknown = true;
 				continue;
 			}
-			state.cwds = state.cwds.flatMap(cwd => canonical(ctx.pathApi.resolve(cwd, resolvedDir.host), ctx));
+			const nextCwds = new Set<string>();
+			for (const cwd of state.cwds) {
+				for (const resolved of canonical(ctx.pathApi.resolve(cwd, resolvedDir.host), ctx)) {
+					const limit = recordCwd(ctx, resolved);
+					if (limit) return limit;
+					nextCwds.add(resolved);
+				}
+			}
+			state.cwds = [...nextCwds];
 		}
 		unwrapped.child = { ...unwrapped.child, cwds: state.cwds, cwdUnknown: state.cwdUnknown };
 	}
@@ -4201,7 +4259,7 @@ function checkUnwrappedSimple(
 	if (unwrapped.splitString) {
 		const { script, rest } = unwrapped.splitString;
 		if (depth >= MAX_DEPTH) return refusal("the command is nested too deeply to check");
-		const tokens = splitEnvString(script, unwrapped.child);
+		const tokens = splitEnvString(script, unwrapped.child, ctx);
 		if (typeof tokens === "string") return refusal(tokens);
 		const restWords = envSplitRestWords(rest, state, ctx);
 		if (!restWords) return refusal("the env -S arguments cannot be checked");
@@ -4488,7 +4546,7 @@ function checkUnwrappedSimple(
 					if (item.text === undefined) {
 						return refusal("its targets come from input that cannot be checked before the command runs");
 					}
-					const substituted = fixed.map(expansion => substituteXargsArg(expansion, replacement, item.text!));
+					const substituted = fixed.map(expansion => substituteXargsArg(expansion, replacement, item.text!, ctx));
 					if (!usesReplacement) substituted.push(item);
 					const problem = checkRm(substituted);
 					if (problem) return problem;
@@ -4516,7 +4574,7 @@ function checkUnwrappedSimple(
 					return refusal("its targets come from input that cannot be checked before the command runs");
 				}
 				const substituted = fixedExpansions.map(expansion =>
-					substituteXargsArg(expansion, replacement, item.text!),
+					substituteXargsArg(expansion, replacement, item.text!, ctx),
 				);
 				if (!usesReplacement) substituted.push(item);
 				const words: Word[] = [];
@@ -4591,10 +4649,10 @@ function assign(assignment: Assignment, state: State, ctx: Context) {
 		const previous = isSet(name, state) ? lookupVariable(name, state) : [literal("")];
 		const [before] = previous;
 		const [after] = value;
-		value =
-			previous.length === 1 && value.length === 1 && before?.text !== undefined && after?.text !== undefined
-				? [literal(before.text + after.text)]
-				: [unknown()];
+		if (previous.length === 1 && value.length === 1 && before?.text !== undefined && after?.text !== undefined) {
+			chargeExpansion(ctx, before.text.length + after.text.length);
+			value = [literal(before.text + after.text)];
+		} else value = [unknown()];
 	}
 	state.vars.set(name, value);
 }
@@ -4706,7 +4764,14 @@ function updatePwdAfterChainedCommand(state: State) {
 	state.pendingPwds = [];
 }
 
-function changeDirectory(simple: Simple, program: string, args: Word[], state: State, child: State, ctx: Context) {
+function changeDirectory(
+	simple: Simple,
+	program: string,
+	args: Word[],
+	state: State,
+	child: State,
+	ctx: Context,
+): string | undefined {
 	let index = 0;
 	let physical: boolean | undefined;
 	const priorCwdUnknown = state.cwdUnknown;
@@ -4780,26 +4845,30 @@ function changeDirectory(simple: Simple, program: string, args: Word[], state: S
 				invalidateDirectoryVariables();
 				return;
 			}
+			const limit = recordCwd(ctx, resolved);
+			if (limit) return limit;
 			next.add(resolved);
 		}
 	}
+	const chained = simple.command.next === "&&";
 	updateOldPwdAfterDirectoryChange(state, priorPwd, priorCwdUnknown);
 	if (priorCwdUnknown) {
 		state.vars.set("PWD", [unknown()]);
 	} else {
-		updatePwdAfterDirectoryChange(state, priorPwd, next, simple.command.next === "&&");
+		updatePwdAfterDirectoryChange(state, priorPwd, next, chained);
 	}
 	// Inside `cd dir && ...` the shell is in `dir`; after that chain `cd` may have failed.
-	if (simple.command.next === "&&") {
-		state.pendingCwds.push(...state.cwds);
+	if (chained) {
+		state.pendingCwds = [...new Set([...state.pendingCwds, ...state.cwds])];
 		state.cwds = [...next];
 	} else {
 		state.cwds = [...new Set([...state.cwds, ...next])];
 	}
+	return undefined;
 }
 
 /** Applies what a command does to the shell state: assignments, `cd`, `shopt`, `read`, loops. */
-function applyEffects(simple: Simple, state: State, ctx: Context) {
+function applyEffects(simple: Simple, state: State, ctx: Context): string | undefined {
 	const words = simple.command.words;
 	let index = 0;
 	while (index < words.length && KEYWORDS.has(textOf(words[index], state, ctx) ?? "")) index++;
@@ -4814,7 +4883,7 @@ function applyEffects(simple: Simple, state: State, ctx: Context) {
 	// Assignments with no command persist; before a command they apply to that command alone.
 	if (index === words.length) {
 		for (const assignment of prefixAssignments) assign(assignment, state, ctx);
-		return;
+		return undefined;
 	}
 	const unwrapped = unwrapWords(words.slice(start), state, ctx);
 	const [name, ...args] = unwrapped.words;
@@ -4827,7 +4896,7 @@ function applyEffects(simple: Simple, state: State, ctx: Context) {
 	) {
 		for (const assignment of prefixAssignments) assignPrefixPossibilities(assignment, state, ctx);
 	}
-	if (program === undefined) return;
+	if (program === undefined) return undefined;
 	const forget = (variable: string | undefined) => {
 		if (variable && /^[A-Za-z_][A-Za-z0-9_]*$/u.test(variable)) state.vars.set(variable, [unknown()]);
 	};
@@ -4856,17 +4925,18 @@ function applyEffects(simple: Simple, state: State, ctx: Context) {
 		if (at !== -1) forget(textOf(args[at + 1], state, ctx));
 	} else if (program === "for" || program === "select") {
 		const variable = textOf(args[0], state, ctx);
-		if (!variable) return;
+		if (!variable) return undefined;
 		const inAt = args.findIndex(arg => textOf(arg, state, ctx) === "in");
 		state.vars.set(
 			variable,
 			inAt === -1 ? [unknown()] : args.slice(inAt + 1).flatMap(arg => expandWord(arg, state, ctx)),
 		);
 	} else if (program === "cd" || program === "pushd" || program === "popd") {
-		changeDirectory(simple, program, args, state, unwrapped.child, ctx);
+		return changeDirectory(simple, program, args, state, unwrapped.child, ctx);
 	} else if (program === "trap") {
 		applyTrapEffects(args, state, ctx);
 	}
+	return undefined;
 }
 
 function forgetAllKnownVariables(state: State) {
@@ -5035,11 +5105,20 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 	let previous: Simple | undefined;
 	let conditionalDepth = 0;
 	const loops: State[] = [];
-	const commands = new Parser(script).parse();
+	const remaining = MAX_COMMAND_VISITS - ctx.analysis.commandVisits;
+	if (remaining <= 0) return commandAnalysisLimit();
+	const commands = new Parser(script).parse(remaining);
+	if (commands.length > remaining) return commandAnalysisLimit();
+	if (commands.length === 0) {
+		// Empty scripts still consume budget so repeated empty snippets stay bounded.
+		return chargeCommandVisit(ctx);
+	}
 	let loopStart = -1;
 	let replaying = false;
 	let listStartState: State | undefined;
 	for (let index = 0; index < commands.length; index++) {
+		const visitProblem = chargeCommandVisit(ctx);
+		if (visitProblem) return visitProblem;
 		const command = commands[index]!;
 		const previousSeparator = previous?.command.next;
 		// `&` runs the whole AND-OR list in a background subshell. Snapshot the
@@ -5110,7 +5189,10 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 		const before = uncertain ? cloneState(state) : undefined;
 		const problem = checkSimple(simple, state, ctx, depth);
 		if (problem) return problem;
-		if (!ctx.unmodeledScope) applyEffects(simple, state, ctx);
+		if (!ctx.unmodeledScope) {
+			const effectProblem = applyEffects(simple, state, ctx);
+			if (effectProblem) return effectProblem;
+		}
 		if (before) {
 			for (const [name, values] of state.vars) {
 				if (values !== before.vars.get(name)) state.vars.set(name, [unknown()]);
@@ -5178,6 +5260,7 @@ export function checkRecursiveDeletion(
 		windowsPathKind: options.windowsPathKind,
 		accountIdentity,
 		linksMayChange: false,
+		analysis: { commandVisits: 0, seenCwds: new Set(), remainingChars: MAX_EXPANSION_CHARS },
 		requiresFreshShell: false,
 	};
 	if (windows) {
@@ -5218,10 +5301,15 @@ export function checkRecursiveDeletion(
 	env.PWD = undefined;
 	const bashopts = new Set((env.BASHOPTS ?? "").split(":").filter(Boolean));
 	const shellopts = new Set((env.SHELLOPTS ?? "").split(":").filter(Boolean));
+	const initialCwds = canonical(cwd, ctx);
+	for (const initialCwd of initialCwds) {
+		const limit = recordCwd(ctx, initialCwd);
+		if (limit) return { block: true, reason: limit };
+	}
 	const state: State = {
 		vars: new Map(),
 		env,
-		cwds: canonical(cwd, ctx),
+		cwds: initialCwds,
 		pendingCwds: [],
 		pendingPwds: [],
 		cwdUnknown: false,
@@ -5244,9 +5332,14 @@ export function checkRecursiveDeletion(
 	// The marker stands only for unknown text the guard itself inserts.
 	// PTY paths may execute the raw command; also check the executor's prefixed form.
 	const scripts = options.prefix ? [command, `${options.prefix} ${command}`] : [command];
-	for (const script of scripts) {
-		const reason = checkScript(script, options.prefix ? cloneState(state) : state, ctx, 0);
-		if (reason) return { block: true, reason };
+	try {
+		for (const script of scripts) {
+			const reason = checkScript(script, options.prefix ? cloneState(state) : state, ctx, 0);
+			if (reason) return { block: true, reason };
+		}
+	} catch (error) {
+		if (!(error instanceof ExpansionLimitError)) throw error;
+		return { block: true, reason: refusal("the analysis limit for expanded text was exceeded") };
 	}
 	return { block: false, requiresFreshShell: ctx.requiresFreshShell };
 }

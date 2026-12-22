@@ -76,8 +76,8 @@ import {
 import { applyBashFixups } from "./bash-command-fixup";
 import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
 import { checkBashInterception } from "./bash-interceptor";
+import { runBashPreflight } from "./bash-preflight";
 import { canUseInteractiveBashPty } from "./bash-pty-selection";
-import { applyBrushWindowsPath, checkRecursiveDeletion } from "./bash-rm-guard";
 import { expandInternalUrls, type InternalUrlExpansionOptions } from "./bash-skill-urls";
 import { longSleepAdvisory } from "./bash-sleep-advisory";
 import { checkComposerBashPolicy } from "./composer-bash-policy";
@@ -94,7 +94,7 @@ import { formatToolWorkingDirectory, replaceTabs } from "./render-utils";
 import { assertCwdInsideWorkspace } from "./restricted-cwd";
 import { steerFoldReasonLine, watchSteerForFold } from "./steer-fold";
 import { checkTmuxSelfInjection } from "./tmux-self-injection-guard";
-import { ToolAbortError, ToolError } from "./tool-errors";
+import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
 export { STEER_FOLD_GRACE_MS, steerFoldReasonLine } from "./steer-fold";
@@ -1382,6 +1382,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	async #prepareBashExecution(
 		input: { command: string; env?: Record<string, string>; timeout?: number; cwd?: string },
 		ctx?: AgentToolContext,
+		signal?: AbortSignal,
 		interactive = false,
 		clientTerminalEligible = false,
 	): Promise<{
@@ -1624,23 +1625,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// native command overlay applies explicit values after inherited unsets.
 		delete guardEnv.GJC_LIFECYCLE_REQUEST_ID;
 		for (const name of unsetEnv) delete guardEnv[name];
-		// On Windows, Brush's non-PTY shell setup translates MSYS entries and appends
-		// Git exec directories before the per-command environment is applied.
-		if (process.platform === "win32" && !interactive) {
-			let basePath: string | undefined;
-			for (const [key, value] of Object.entries(guardEnv)) {
-				if (key.toUpperCase() === "PATH" && value !== undefined) basePath = value;
-			}
-			const setupPath = applyBrushWindowsPath(basePath ?? "");
-			if (setupPath !== (basePath ?? "")) {
-				for (const key of Object.keys(guardEnv)) {
-					if (key.toUpperCase() === "PATH") delete guardEnv[key];
-				}
-				if (setupPath !== "" || basePath !== undefined) guardEnv.PATH = setupPath;
-			}
-		}
-		Object.assign(guardEnv, NON_INTERACTIVE_ENV, resolvedEnv);
-		const recursiveDeletion = checkRecursiveDeletion(command, {
+		const requestedTimeoutSec = input.timeout ?? 300;
+		const timeoutSec = clampTimeout("bash", requestedTimeoutSec);
+		const timeoutMs = timeoutSec * 1000;
+		const options = {
 			shell: shellConfig.shell,
 			// Non-PTY execution runs Brush Bash mode rather than launching the configured shell.
 			brushBash: !interactive,
@@ -1656,7 +1644,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			home: getTrustedHomeDir(),
 			inheritedHome: inheritedEnv.HOME,
 			env: guardEnv,
-		});
+		};
+		const recursiveDeletion = await runBashPreflight(
+			{ command, options, overlay: { ...NON_INTERACTIVE_ENV, ...resolvedEnv } },
+			signal,
+			timeoutMs,
+		);
 		if (recursiveDeletion.block) {
 			throw new ToolError(recursiveDeletion.reason ?? "Blocked: recursive deletion of a protected directory.");
 		}
@@ -1700,9 +1693,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			command = normalizedWorkflowCommand;
 		}
 
-		const requestedTimeoutSec = input.timeout ?? 300;
-		const timeoutSec = clampTimeout("bash", requestedTimeoutSec);
-		const timeoutMs = timeoutSec * 1000;
+		throwIfAborted(signal);
 		const notices: string[] = [];
 		const timeoutClampNotice = formatTimeoutClampNotice(requestedTimeoutSec, timeoutSec);
 		if (timeoutClampNotice) notices.push(timeoutClampNotice);
@@ -1808,6 +1799,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			ownerId?: string;
 			label?: string;
 			ctx?: AgentToolContext;
+			signal?: AbortSignal;
 			toolCallId?: string;
 			onRawLine?: (line: string, jobId: string) => void;
 			shouldAcceptRawLine?: (jobId: string) => boolean;
@@ -1829,7 +1821,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			throw new ToolError("Background job limit reached. Wait for running jobs to finish or cancel one.");
 		}
 		const artifactPublication = this.session.captureArtifactPublication?.();
-		const prepared = await this.#prepareBashExecution(input, opts.ctx);
+		const prepared = await this.#prepareBashExecution(input, opts.ctx, opts.signal);
 		const label =
 			opts.label ?? (prepared.command.length > 120 ? `${prepared.command.slice(0, 117)}...` : prepared.command);
 		const monitorTimeoutMs = input.timeout === undefined ? null : prepared.timeoutMs;
@@ -1974,6 +1966,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const prepared = await this.#prepareBashExecution(
 			{ command: rawCommand, env: rawEnv, timeout: rawTimeout, cwd },
 			ctx,
+			signal,
 			Boolean(ptyUi),
 			!asyncRequested && !pty,
 		);
