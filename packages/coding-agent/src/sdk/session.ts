@@ -5092,10 +5092,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						// has to exact-rebind below. A different model chosen after that commit was never
 						// selected before the configuration moved, so it records explicit post-commit state
 						// the final guard rejects even when no selecting acquisition took a generation.
-						if (
-							provisionalRecoveryModel?.provider !== recovery.model.provider ||
-							provisionalRecoveryModel.id !== recovery.model.id
-						) {
+						const matchesProvisionalRecovery =
+							provisionalRecoveryModel !== undefined &&
+							provisionalRecoveryModel.provider === recovery.model.provider &&
+							provisionalRecoveryModel.id === recovery.model.id;
+						if (!matchesProvisionalRecovery) {
 							postCommitFallbackSelected =
 								modelRegistry.savedModelCommitGeneration !==
 								(provisionalRecoveryCommitGeneration ?? preExtensionCommitGeneration);

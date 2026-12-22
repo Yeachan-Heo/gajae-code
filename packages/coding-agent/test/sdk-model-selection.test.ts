@@ -3172,6 +3172,44 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(hosts.afterHold).not.toContain(OLD);
 		});
 
+		test("a late recovery without a provisional recovery selects the newly discovered fallback", async () => {
+			const profileName = "fixture-late-recovery-no-provisional-profile";
+			let discovered = false;
+			using hosts = recordHosts(() => (discovered ? [commitModel] : []));
+			// Provisional recovery finds no model before extension loading starts.
+			await seedProviders({ "fixture-commit": OLD });
+			const profiles = modelRegistry.getModelProfiles.bind(modelRegistry);
+			using _profiles = vi.spyOn(modelRegistry, "getModelProfiles").mockImplementation(() => {
+				const next = new Map(profiles());
+				next.set(profileName, {
+					name: profileName,
+					source: "user",
+					requiredProviders: [],
+					modelMapping: { default: `fixture-commit/${commitModel}` },
+				});
+				return next;
+			});
+			const { session } = await createAgentSession({
+				...commitSessionOptions(
+					commitSession("fixture-commit/missing-model"),
+					Settings.isolated({ "modelProfile.default": profileName }),
+				),
+				extensions: [
+					async () => {
+						discovered = true;
+						await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+					},
+				],
+			});
+			try {
+				expect(hosts.seen[0]).toBe(OLD);
+				expect(session.model?.id).toBe(commitModel);
+				expect(session.model?.baseUrl).toContain(OLD);
+			} finally {
+				await session.dispose();
+			}
+		});
+
 		test("a commit during selection that drops the model fails closed instead of switching provider", async () => {
 			await seedProviders({ "fixture-commit": OLD });
 			using hosts = recordHosts(host => (host === NEW ? [] : [commitModel]));
