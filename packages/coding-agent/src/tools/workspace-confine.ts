@@ -479,9 +479,37 @@ const CREDENTIAL_FILE_VARIABLES = [
 	"GOOGLE_APPLICATION_CREDENTIALS",
 ] as const;
 
+/**
+ * Every absolute path that resolving `target` passes through, one link at a time. A link
+ * into the root counts even when it dangles or leads out again: the model can create or
+ * replace what it names.
+ */
+function linkHops(target: string): string[] {
+	const hops = [path.resolve(target)];
+	let current = hops[0]!;
+	for (let hop = 0; hop < 40; hop++) {
+		const parts = current.split(path.sep).filter(Boolean);
+		let next: string | undefined;
+		for (let depth = 1; depth <= parts.length && next === undefined; depth++) {
+			const prefix = path.sep + parts.slice(0, depth).join(path.sep);
+			let link: string;
+			try {
+				link = fsSync.readlinkSync(prefix);
+			} catch {
+				continue;
+			}
+			next = path.resolve(path.dirname(prefix), link, ...parts.slice(depth));
+		}
+		if (next === undefined) break;
+		hops.push(next);
+		current = next;
+	}
+	return hops;
+}
+
 function reachesRoot(root: string, target: string): boolean {
 	const spellings = rootSpellings(root);
-	return storagePathCandidates(target).some(candidate =>
+	return [...storagePathCandidates(target), ...linkHops(target)].some(candidate =>
 		spellings.some(spelling => !relativePathEscapesRoot(path.relative(spelling, candidate))),
 	);
 }
@@ -497,7 +525,7 @@ export function confinedHostEnvironmentRefusal(
 ): string | undefined {
 	for (const entry of env.PATH?.split(path.delimiter) ?? []) {
 		if (!reachesRoot(root, path.resolve(root, entry))) continue;
-		return `--confine refused: the PATH entry ${JSON.stringify(entry)} is inside the confined directory ${root}, so the model could replace programs gjc runs outside the sandbox. Remove it from PATH (for example, deactivate a virtual environment) and start again.`;
+		return `--confine refused: the PATH entry ${JSON.stringify(entry)} is inside the confined directory ${root}, so the model could replace programs gjc runs outside the sandbox. Remove it from PATH (for example, deactivate a virtual environment; an empty or relative entry means the current directory) and start again.`;
 	}
 	for (const name of CREDENTIAL_FILE_VARIABLES) {
 		const file = env[name]?.trim();
@@ -557,6 +585,9 @@ export function confinedStoragePlacementRefusal(
 		readonly extensionPaths?: readonly string[];
 	},
 ): string | undefined {
+	// Checked with placement because opening a session already starts host programs by name.
+	const environmentRefusal = confinedHostEnvironmentRefusal(root);
+	if (environmentRefusal) return environmentRefusal;
 	const rootRefusal = confinedRootRefusal(root);
 	if (rootRefusal) return rootRefusal;
 	return (

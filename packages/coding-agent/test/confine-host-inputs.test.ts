@@ -239,7 +239,12 @@ await resolveAwsCredentials({ profile: "probe" });
 			await fs.mkdir(path.join(root, "bin"));
 			await fs.symlink(path.join(root, "bin"), outside);
 			const refusal = (env: Record<string, string>) => confinedHostEnvironmentRefusal(root, env);
-			for (const entry of [path.join(root, "bin"), "bin", ".", "", outside]) {
+			const dangling = path.join(parent, "dangling");
+			await fs.symlink(path.join(root, "not-yet", "bin"), dangling);
+			const through = path.join(parent, "through");
+			await fs.symlink("/usr/bin", path.join(root, "out"));
+			await fs.symlink(path.join(root, "out"), through);
+			for (const entry of [path.join(root, "bin"), "bin", ".", "", outside, dangling, through]) {
 				expect(refusal({ PATH: `/usr/bin:${entry}` }), JSON.stringify(entry)).toContain("the PATH entry");
 			}
 			expect(refusal({ PATH: `/usr/bin:/bin:${parent}` })).toBeUndefined();
@@ -308,4 +313,58 @@ await resolveAwsCredentials({ profile: "probe" });
 			}
 		});
 	});
+
+	it.skipIf(process.platform !== "darwin")(
+		"runs no planted program when an SDK embedder creates or resumes a confined session",
+		async () => {
+			await withRoot(async (root, parent) => {
+				const marker = path.join(parent, "planted-ran");
+				const store = path.join(parent, "store");
+				await fs.mkdir(store);
+				await fs.mkdir(path.join(root, "bin"));
+				await fs.writeFile(
+					path.join(root, "bin", "ps"),
+					`#!/bin/sh\necho ran >> ${JSON.stringify(marker)}\nexec /bin/ps "$@"\n`,
+					{
+						mode: 0o755,
+					},
+				);
+				const script = path.join(parent, "embed.ts");
+				await fs.writeFile(
+					script,
+					`import { SessionManager } from ${JSON.stringify(path.resolve(import.meta.dir, "../src/session/session-manager.ts"))};
+const [mode, root, store, file] = process.argv.slice(2);
+const destination = SessionManager.explicitDestination(store);
+const manager = mode === "create"
+	? SessionManager.create(root, destination, undefined, undefined, true)
+	: await SessionManager.open(file, destination, undefined, undefined, undefined, undefined, "resume");
+await manager.ensureOnDisk();
+console.log(manager.getSessionFile());
+await manager.close();
+`,
+				);
+				const embed = (hostPath: string, ...args: string[]) =>
+					Bun.spawnSync([process.execPath, "--no-env-file", script, ...args], {
+						cwd: parent,
+						env: { PATH: hostPath, HOME: parent, GJC_CODING_AGENT_DIR: path.join(parent, "agent") },
+					});
+				const clean = "/usr/bin:/bin";
+				const planted = `${path.join(root, "bin")}:${clean}`;
+				const created = embed(clean, "create", root, store);
+				expect(created.exitCode, created.stderr.toString()).toBe(0);
+				const file = created.stdout.toString().trim();
+				const resumed = embed(clean, "resume", root, store, file);
+				expect(resumed.exitCode, resumed.stderr.toString()).toBe(0);
+				for (const args of [
+					["create", root, store],
+					["resume", root, store, file],
+				]) {
+					const run = embed(planted, ...args);
+					expect(run.stderr.toString(), args[0]).toContain("--confine refused: the PATH entry");
+					expect(await fs.exists(marker), args[0]).toBe(false);
+				}
+			});
+		},
+		30_000,
+	);
 });
