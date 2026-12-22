@@ -607,7 +607,7 @@ function listedCandidate(
 			!named.isFile() ||
 			named.isSymbolicLink() ||
 			canonicalDeviceId(named.dev) !== statIdentity.dev ||
-			canonicalFileId(named.ino) !== statIdentity.ino ||
+			named.ino !== statIdentity.ino ||
 			!sameIdentity(fileIdentity(named), { ...statIdentity, sha256: "" })
 		)
 			return { code: "source_changed" };
