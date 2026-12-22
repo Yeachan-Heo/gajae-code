@@ -1568,7 +1568,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// under its own variable on every bash env so a master-owned child can
 		// still read its OWN id from GJC_SESSION_ID (issue #5374).
 		const masterOwnerSessionId = this.session.getMasterOwnerSessionId?.();
-		const skipProjectSettings = this.session.settings?.skipsProjectSettings === true;
+		const skipProjectSettings =
+			this.session.settings?.skipsProjectSettings === true || this.session.filesystemRoot !== undefined;
 		const commandEnvOverrides = masterCommandEnvOverrides(expandedEnv, directMasterSpawn);
 		const resolvedEnv = {
 			...buildGjcRuntimeSessionEnv({

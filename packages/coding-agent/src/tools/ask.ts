@@ -1307,7 +1307,8 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 			this.session.cwd,
 			{
 				sessionId: this.session.getSessionId?.() ?? null,
-				skipProjectSettings: this.session.settings?.skipsProjectSettings === true,
+				skipProjectSettings:
+					this.session.settings?.skipsProjectSettings === true || this.session.filesystemRoot !== undefined,
 			},
 			this.session.getSessionAgentDir?.() ?? this.session.settings.getAgentDir(),
 			params,

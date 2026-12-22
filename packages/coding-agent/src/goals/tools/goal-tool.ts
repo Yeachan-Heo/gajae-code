@@ -97,7 +97,7 @@ async function executeGoalOperation(session: ToolSession, params: GoalToolInput)
 		const resumed = await runtime.resumeGoal();
 		return buildGoalToolResponse(resumed.goal);
 	}
-	const skipProjectSettings = session.settings?.skipsProjectSettings === true;
+	const skipProjectSettings = session.settings?.skipsProjectSettings === true || session.filesystemRoot !== undefined;
 	if (params.op === "pause") {
 		try {
 			await assertUltragoalPauseAllowed(

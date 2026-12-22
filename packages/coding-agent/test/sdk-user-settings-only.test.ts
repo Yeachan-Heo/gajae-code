@@ -526,6 +526,44 @@ test("project-isolated clone and snapshot reject target cwds whose project setti
 	expect(await listFiles(conflictCwd)).toEqual(before);
 });
 
+test("an isolated singleton checks the retained profile when a new workspace requests isolation", async () => {
+	const f = await fixture();
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			"--no-env-file",
+			"-e",
+			String.raw`
+			import * as path from "node:path";
+			import { Settings } from "./src/config/settings.ts";
+			const root = process.env.HOME;
+			const cwd = path.join(root, "project");
+			const agentDir = path.join(root, ".gjc");
+			const first = await Settings.init({ cwd, agentDir, projectSettings: false, inMemory: true });
+			try {
+				const reused = await Settings.init({ cwd, agentDir, skipProjectSettings: true, inMemory: true });
+				if (reused !== first) throw new Error("Expected the same isolated singleton");
+				await Settings.init({ cwd: root, agentDir: path.join(root, "agent"), skipProjectSettings: true });
+			} catch (error) {
+				if (error.name !== "ProjectSettingsDirectoryConflictError") throw error;
+				process.stdout.write("retained-profile-conflict");
+			} finally {
+				await first.close();
+			}
+		`,
+		],
+		{
+			cwd: path.resolve(import.meta.dir, ".."),
+			env: { ...process.env, HOME: f.root, GJC_CODING_AGENT_DIR: f.agentDir },
+			stdout: "pipe",
+			stderr: "pipe",
+		},
+	);
+	const [status, out, err] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
+	expect(status, err).toBe(0);
+	expect(out).toContain("retained-profile-conflict");
+});
+
 test("a supplied activation profile cannot reintroduce the current project's YAML", async () => {
 	const f = await fixture();
 	const profile = path.join(f.cwd, ".gjc");
@@ -897,20 +935,22 @@ test("BashTool session policy overrides conflicting GJC_SKIP_PROJECT_SETTINGS ac
 async function createAgentSessionForTest(
 	f: SettingsFixture,
 	settings: Settings,
-	options: { agentDir?: string; toolRegistry?: Map<string, AgentTool> } = {},
+	options: { agentDir?: string; toolRegistry?: Map<string, AgentTool>; confined?: boolean } = {},
 ): Promise<AgentSession> {
 	const authStorage = await AuthStorage.create(path.join(f.root, "auth.db"));
 	cleanups.push(() => authStorage.close());
 	authStorage.setRuntimeApiKey("anthropic", "anthropic-test-key");
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("Expected built-in anthropic model to exist");
+	const sessionManager = SessionManager.inMemory(f.cwd);
+	if (options.confined) sessionManager.confineToCwd();
 	const session = new AgentSession({
 		ownedAsyncJobManager: new AsyncJobManager({ onJobComplete: () => {} }),
 		agent: new Agent({
 			getApiKey: provider => `${provider}-test-key`,
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
 		}),
-		sessionManager: SessionManager.inMemory(f.cwd),
+		sessionManager,
 		settings,
 		modelRegistry: new ModelRegistry(authStorage),
 		...(options.agentDir ? { agentDir: options.agentDir } : {}),
@@ -934,60 +974,66 @@ async function prepareUltragoalBudgetFixture(
 	);
 }
 
-test("AskTool consumes session isolation policy for the ultragoal nudge budget", async () => {
-	const f = await fixture();
-	const sessionId = "ask-policy-builtin";
-	await prepareUltragoalBudgetFixture(f.cwd, f.agentDir, 5, 0);
-	await createUltragoalPlan({ cwd: f.cwd, brief: "Implement the story", sessionId });
-	const settings = {
-		skipsProjectSettings: true,
-		getAgentDir: () => f.agentDir,
-		get: () => undefined,
-		has: () => false,
-	} as unknown as Settings;
-	const tool = new AskTool({
-		cwd: f.cwd,
-		hasUI: true,
-		getSessionFile: () => null,
-		getSessionId: () => sessionId,
-		getSessionAgentDir: () => f.agentDir,
-		settings,
-	} as unknown as ToolSession);
+for (const confined of [false, true]) {
+	test(`AskTool consumes session isolation policy for the ultragoal nudge budget (confined: ${confined})`, async () => {
+		const f = await fixture();
+		const sessionId = "ask-policy-builtin";
+		await prepareUltragoalBudgetFixture(f.cwd, f.agentDir, 5, 0);
+		await createUltragoalPlan({ cwd: f.cwd, brief: "Implement the story", sessionId });
+		const settings = {
+			skipsProjectSettings: !confined,
+			getAgentDir: () => f.agentDir,
+			get: () => undefined,
+			has: () => false,
+		} as unknown as Settings;
+		const tool = new AskTool({
+			cwd: f.cwd,
+			filesystemRoot: confined ? f.cwd : undefined,
+			hasUI: true,
+			getSessionFile: () => null,
+			getSessionId: () => sessionId,
+			getSessionAgentDir: () => f.agentDir,
+			settings,
+		} as unknown as ToolSession);
 
-	await expect(tool.execute("call", {} as never)).rejects.toThrow(/record-review-blockers/);
-	const ledger = await readUltragoalLedger(f.cwd, sessionId);
-	expect(ledger.filter(event => event.event === "nudge")).toEqual([]);
-});
-
-test("agent-session ask wrapper forwards session isolation policy to the ultragoal guard", async () => {
-	const f = await fixture();
-	await prepareUltragoalBudgetFixture(f.cwd, f.agentDir, 5, 0);
-	const settings = await Settings.loadForScope({ cwd: f.cwd, agentDir: f.agentDir, skipProjectSettings: true });
-	cleanups.push(() => settings.close());
-	const execute = vi.fn(async () => ({ content: [{ type: "text" as const, text: "asked" }], details: {} }));
-	const askTool = {
-		name: "ask",
-		label: "Ask",
-		summary: "Ask",
-		description: "Ask",
-		parameters: {} as never,
-		strict: true,
-		execute,
-	} as unknown as AgentTool;
-	const session = await createAgentSessionForTest(f, settings, {
-		agentDir: f.agentDir,
-		toolRegistry: new Map([["ask", askTool]]),
+		await expect(tool.execute("call", {} as never)).rejects.toThrow(/record-review-blockers/);
+		const ledger = await readUltragoalLedger(f.cwd, sessionId);
+		expect(ledger.filter(event => event.event === "nudge")).toEqual([]);
 	});
-	const sessionId = session.sessionManager.getSessionId();
-	await createUltragoalPlan({ cwd: f.cwd, brief: "Implement the story", sessionId });
 
-	const guarded = session.getToolForExecution("ask");
-	expect(guarded).toBeDefined();
-	await expect(guarded!.execute("call", {} as never)).rejects.toThrow(/record-review-blockers/);
-	expect(execute).not.toHaveBeenCalled();
-	const ledger = await readUltragoalLedger(f.cwd, sessionId);
-	expect(ledger.filter(event => event.event === "nudge")).toEqual([]);
-});
+	test(`agent-session ask wrapper forwards session isolation policy to the ultragoal guard (confined: ${confined})`, async () => {
+		const f = await fixture();
+		await prepareUltragoalBudgetFixture(f.cwd, f.agentDir, 5, 0);
+		const settings = confined
+			? Settings.isolated()
+			: await Settings.loadForScope({ cwd: f.cwd, agentDir: f.agentDir, skipProjectSettings: true });
+		cleanups.push(() => settings.close());
+		const execute = vi.fn(async () => ({ content: [{ type: "text" as const, text: "asked" }], details: {} }));
+		const askTool = {
+			name: "ask",
+			label: "Ask",
+			summary: "Ask",
+			description: "Ask",
+			parameters: {} as never,
+			strict: true,
+			execute,
+		} as unknown as AgentTool;
+		const session = await createAgentSessionForTest(f, settings, {
+			agentDir: f.agentDir,
+			toolRegistry: new Map([["ask", askTool]]),
+			confined,
+		});
+		const sessionId = session.sessionManager.getSessionId();
+		await createUltragoalPlan({ cwd: f.cwd, brief: "Implement the story", sessionId });
+
+		const guarded = session.getToolForExecution("ask");
+		expect(guarded).toBeDefined();
+		await expect(guarded!.execute("call", {} as never)).rejects.toThrow(/record-review-blockers/);
+		expect(execute).not.toHaveBeenCalled();
+		const ledger = await readUltragoalLedger(f.cwd, sessionId);
+		expect(ledger.filter(event => event.event === "nudge")).toEqual([]);
+	});
+}
 
 test("SDK direct shell forwards the effective session profile and isolation policy to deep-interview", async () => {
 	const f = await fixture();
