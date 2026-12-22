@@ -1291,6 +1291,7 @@ export class TUI extends Container {
 	#liveTailActive = false;
 	#liveTailBaselineViewportTop = 0;
 	#livePreviewStart: number | undefined;
+	#foldedHistory: { rows: string[]; top: number } | undefined;
 	#manualViewportTop: number | undefined;
 	#manualResumeViewportTop: number | undefined; // Preserved through temporary stop/start while manual history is active.
 	#viewportAnchorComponent: Component | null = null;
@@ -1815,6 +1816,7 @@ export class TUI extends Container {
 		this.#liveTailActive = false;
 		this.#liveTailBaselineViewportTop = 0;
 		this.#livePreviewStart = undefined;
+		this.#foldedHistory = undefined;
 		this.#manualResumeViewportTop = undefined;
 		this.#transcriptIdentityResetPending = true;
 		this.#manualOutputNotice = false;
@@ -5691,18 +5693,28 @@ export class TUI extends Container {
 			newLines = this.#constrainPinnedSuffix(renderedLines, height, renderedChildren);
 			// Folding a completed card above a running tool changes the logical
 			// coordinates of the frontier, not the terminal's existing history.
-			// Do not count changes to the preview itself (or a resize) as a fold.
+			// Keep the expanded frame by reference: reopening the same card must
+			// not admit its already recorded rows (or preceding replies) twice.
 			if (
 				wasLiveTailActive &&
 				this.#livePreviewStart !== undefined &&
 				!widthChanged &&
-				!heightChanged &&
 				this.#manualViewportTop === undefined &&
 				!this.overlayStack.length
 			) {
-				const removed = this.#livePreviewStart - (preview?.start ?? sourceTranscriptLineCount);
-				if (removed > 0) {
-					this.#liveTailBaselineViewportTop = Math.max(0, this.#liveTailBaselineViewportTop - removed);
+				const prefix = preview?.start ?? sourceTranscriptLineCount;
+				const removed = this.#livePreviewStart - prefix;
+				if (removed > 0 && !this.#foldedHistory) {
+					this.#foldedHistory = { rows: this.#latestRaw, top: this.#liveTailBaselineViewportTop };
+				}
+				if (this.#foldedHistory && removed !== 0) {
+					const { rows, top } = this.#foldedHistory;
+					let shared = 0;
+					while (shared < top && shared < prefix && rows[shared] === newLines[shared]) shared++;
+					this.#liveTailBaselineViewportTop = Math.max(
+						shared,
+						this.#liveTailBaselineViewportTop - Math.max(0, removed),
+					);
 					this.#nativeScrollbackViewportTop = this.#liveTailBaselineViewportTop;
 				}
 			}
@@ -5731,7 +5743,10 @@ export class TUI extends Container {
 				const clearOnShrinkReplays = this.#clearOnShrinkReplays();
 				const unpaddedViewportTop = Math.max(0, newLines.length - height);
 				liveTailRetainedFrontier =
-					settlingLiveTail && !clearOnShrinkReplays && unpaddedViewportTop < this.#liveTailBaselineViewportTop;
+					settlingLiveTail &&
+					!this.#foldedHistory &&
+					!clearOnShrinkReplays &&
+					unpaddedViewportTop < this.#liveTailBaselineViewportTop;
 				const preserveLiveFrontier =
 					!clearOnShrinkReplays &&
 					!liveTailPresent &&
@@ -6272,7 +6287,8 @@ export class TUI extends Container {
 			}
 			if (viewportRepaint("live transcript tail settled", paintTop)) {
 				this.#liveTailActive = false;
-				this.#scrollbackResumeViewportTop = undefined;
+				this.#scrollbackResumeViewportTop = this.#foldedHistory && baselineTop > paintTop ? baselineTop : undefined;
+				this.#foldedHistory = undefined;
 				this.#durableLineCount = Math.max(this.#durableLineCount, newLines.length);
 				this.#durableRenderedLines = newLines.slice();
 				this.#durableRawLines = rawLines.slice();
@@ -6456,6 +6472,7 @@ export class TUI extends Container {
 		if (this.#clearOnShrinkReplays() && newLines.length < this.#previousLines.length) {
 			logRedraw(`clearOnShrink (prev=${this.#previousLines.length}, new=${newLines.length})`);
 			this.#liveTailActive = false;
+			this.#foldedHistory = undefined;
 			fullRender(true, "clearOnShrink", true, true);
 			return;
 		}
