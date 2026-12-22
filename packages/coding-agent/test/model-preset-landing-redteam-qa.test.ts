@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, test, vi } from "bun:test";
 import { Effort, type Model } from "@gajae-code/ai";
 import { BUILTIN_MODEL_PROFILES, type ModelProfileDefinition } from "@gajae-code/coding-agent/config/model-profiles";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { modelCursor } from "@gajae-code/coding-agent/modes/components/model-cursor";
 import {
 	ModelSelectorComponent,
 	type ModelSelectorSelection,
@@ -175,14 +176,17 @@ async function rendered(selector: ModelSelectorComponent): Promise<string> {
 	return normalizeRenderedText(selector.render(260).join("\n"));
 }
 
-// Returns the label of the row the navigation cursor (❯) currently sits on,
+// Returns the label of the row the model navigation cursor currently sits on,
 // with ANSI/whitespace normalized. Used to assert exact cursor placement after
 // preset list navigation.
 function cursorRowLabel(selector: ModelSelectorComponent): string | undefined {
 	setThemeInstance(testTheme);
-	const lines = selector.render(260).map(line => line.replace(/\x1b\[[0-9;]*m/g, ""));
-	const cursorLine = lines.find(line => line.includes("❯"));
-	return cursorLine?.replace("❯", "").replace(/\s+/g, " ").trim();
+	const cursor = modelCursor();
+	const cursorLine = selector
+		.render(260)
+		.map(normalizeRenderedText)
+		.find(line => line.startsWith(cursor));
+	return cursorLine?.slice(cursor.length).trim();
 }
 
 describe("preset landing adversarial QA", () => {

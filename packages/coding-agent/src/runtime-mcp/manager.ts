@@ -6,6 +6,7 @@
  */
 
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
 import {
@@ -14,11 +15,12 @@ import {
 	resolveMCPOAuthResourceOrigin,
 	type TSchema,
 } from "@gajae-code/ai/core";
-import { logger } from "@gajae-code/utils";
+import { getAgentDir, logger } from "@gajae-code/utils";
 import type { SourceMeta } from "../capability/types";
 import * as configValue from "../config/resolve-config-value";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { AuthStorage, OAuthCredential } from "../session/auth-storage";
+import { pathEscapesWorkspace } from "../tools/workspace-confine";
 import {
 	getPrompt,
 	listPrompts,
@@ -41,6 +43,7 @@ import {
 } from "./pool";
 import {
 	decideUntrustedProjectConfigValue,
+	isProjectMcpFileSource,
 	isUntrustedLifecycleToolsOnlySource,
 	isUntrustedProjectMcpSource,
 } from "./project-host-values";
@@ -50,6 +53,7 @@ import type { MCPToolDetails } from "./tool-bridge";
 import { DeferredMCPTool, MCPTool } from "./tool-bridge";
 import type { MCPToolCache } from "./tool-cache";
 import { HttpTransport } from "./transports/http";
+import { stdioChildEnvironment } from "./transports/stdio";
 import type {
 	MCPGetPromptResult,
 	MCPInputRequestHandler,
@@ -60,6 +64,7 @@ import type {
 	MCPResourceTemplate,
 	MCPServerConfig,
 	MCPServerConnection,
+	MCPStdioServerConfig,
 	MCPToolDefinition,
 } from "./types";
 import { MCPExpectedFailure, MCPHttpRequestError, MCPJsonRpcError, MCPNotificationMethods } from "./types";
@@ -244,6 +249,45 @@ function canonicalMCPWorkingDirectory(candidate: string): string {
 	}
 }
 
+function isExecutableCommandFile(candidate: string): boolean {
+	try {
+		const stat = fs.statSync(candidate);
+		if (!stat.isFile()) return false;
+		fs.accessSync(candidate, fs.constants.X_OK);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+const CONFINED_PROJECT_MCP_REFUSAL = "project MCP servers are not loaded in a confined session";
+
+/** True when `candidate` is the confined `root` or beneath it, as written or once resolved. */
+function isInsideConfinedRoot(root: string, candidate: string): boolean {
+	return (
+		!pathEscapesWorkspace(root, candidate) || !pathEscapesWorkspace(root, canonicalMCPWorkingDirectory(candidate))
+	);
+}
+
+/**
+ * A directory outside the confined `root` for host processes that a confined session
+ * starts: the agent directory, else the home directory. Neither is model-writable.
+ */
+async function confinedSpawnDirectory(root: string): Promise<string> {
+	for (const candidate of [getAgentDir(), os.homedir()]) {
+		const directory = canonicalMCPWorkingDirectory(candidate);
+		if (isInsideConfinedRoot(root, directory)) continue;
+		try {
+			if ((await fs.promises.stat(directory)).isDirectory()) return directory;
+		} catch {
+			// Missing: try the next candidate.
+		}
+	}
+	throw new Error(
+		`MCP server processes are not started in a confined session rooted at ${root}: neither the agent directory nor the home directory is a directory outside it to run them in`,
+	);
+}
+
 export class MCPManagerLifecycleError extends Error {
 	readonly code = "MCP_MANAGER_LIFECYCLE_CLOSED" as const;
 	readonly phase: "disconnect" | "reconnect";
@@ -380,6 +424,20 @@ export interface MCPManagerOptions {
 	 * User-scope servers and an explicit `--mcp-config` file are unaffected.
 	 */
 	allowUntrustedProjectStdio?: boolean;
+	/**
+	 * The session is confined (`gjc --confine`) to `cwd`, which the model can write.
+	 * Every server runs on the host, outside the session's sandbox, so a confined
+	 * manager:
+	 * - never reads a project MCP file or connects a server one declares, whatever a
+	 *   caller passes: its tools would also sit outside the confined tool set. The
+	 *   explicit config of a tools-only manager is the operator's file, not a project one.
+	 * - never starts a process in `cwd`. npx, uvx, python and the like load config and
+	 *   code from their working directory, so stdio servers and `!command` config values
+	 *   run in a neutral directory outside it (the agent directory, else the home
+	 *   directory), and a server whose `cwd` or command path is relative or inside `cwd`
+	 *   is refused.
+	 */
+	confined?: boolean;
 	/**
 	 * Ceiling for the startup wait, in milliseconds. ACP lifecycle launches and
 	 * plugin MCP startup use bounded caller-owned budgets; other consumers keep
@@ -561,6 +619,7 @@ export class MCPManager {
 	#scopedLifecycleEpoch = 0;
 	readonly #toolsOnly: boolean;
 	readonly #allowUntrustedProjectStdio: boolean;
+	readonly #confined: boolean;
 	#toolCacheServerNames: Set<string> | undefined;
 	#toolsOnlyConfigLoaded = false;
 	#connectionSetMutationBlocked = false;
@@ -662,6 +721,15 @@ export class MCPManager {
 
 	#assertRawMCPAccessAllowed(): void {
 		if (this.#toolsOnly) throw new Error("Tools-only MCP manager does not allow raw MCP access");
+	}
+
+	/** A confined manager refuses a server a project MCP file declares; see {@link MCPManagerOptions.confined}. */
+	#deniesProjectSource(source: SourceMeta | undefined): boolean {
+		return this.#confined && !this.#toolsOnly && isProjectMcpFileSource(source);
+	}
+
+	#assertSourceAdmitted(source: SourceMeta | undefined): void {
+		if (this.#deniesProjectSource(source)) throw new Error(CONFINED_PROJECT_MCP_REFUSAL);
 	}
 	#beginScopedLifecycle(phase: "disconnecting" | "reconnecting"): number {
 		for (const name of this.#serverControlTargets.keys()) this.#advanceServerControlTarget(name);
@@ -1119,6 +1187,7 @@ export class MCPManager {
 	) {
 		this.#toolsOnly = options.toolsOnly === true;
 		this.#allowUntrustedProjectStdio = options.allowUntrustedProjectStdio === true;
+		this.#confined = options.confined === true;
 		this.#toolCacheServerNames = options.toolCacheServerNames ? new Set(options.toolCacheServerNames) : undefined;
 		this.#maxStartupTimeoutMs = options.maxStartupTimeoutMs;
 		this.#sleep = options.sleep ?? delay;
@@ -1309,6 +1378,7 @@ export class MCPManager {
 			nativeOnly: options?.nativeOnly,
 			configPath: options?.configPath,
 			lifecycleOrigin: options?.lifecycleOrigin,
+			confined: this.#confined,
 		});
 		omitUnapprovedProjectStdio(configs, sources, this.#allowUntrustedProjectStdio, this.#toolsOnly);
 		if (this.#toolCacheServerNames !== undefined) {
@@ -1354,6 +1424,13 @@ export class MCPManager {
 
 		for (const [name, config] of Object.entries(configs)) {
 			if (this.#suppressedServers.has(name)) continue;
+			if (this.#deniesProjectSource(sources[name])) {
+				const reason = CONFINED_PROJECT_MCP_REFUSAL;
+				errors.set(name, this.#serverError(reason));
+				reportedErrors.add(name);
+				logger.warn("Skipping MCP autoload registration", { path: `mcp:${name}`, serverName: name, reason });
+				continue;
+			}
 			// Another manager sharing the pool may have retried and completed an
 			// abandoned-acquire cleanup. Retire this manager's observation before
 			// applying its reconnect fence; pool ownership remains authoritative.
@@ -2782,6 +2859,7 @@ export class MCPManager {
 		options: { signal?: AbortSignal; source?: SourceMeta } = {},
 	): Promise<T> {
 		this.#assertRawMCPAccessAllowed();
+		this.#assertSourceAdmitted(options.source ?? this.#sources.get(name));
 		if (this.#pendingServerControls.has(name) || this.#suppressedServers.has(name))
 			throw new MCPServerControlError("unavailable");
 		const lifecycleEpoch = this.#assertScopedAdmission();
@@ -3162,6 +3240,7 @@ export class MCPManager {
 	 * Throws a retryable cleanup failure while the previous transport owner remains incomplete.
 	 */
 	async reconnectServer(name: string): Promise<MCPServerConnection | null> {
+		this.#assertSourceAdmitted(this.#sources.get(name) ?? this.#connections.get(name)?._source);
 		if (this.#pendingServerControls.size) return null;
 		return this.#reconnectServer(name);
 	}
@@ -3193,6 +3272,7 @@ export class MCPManager {
 		options?: { restart?: boolean },
 	): Promise<MCPServerConnection> {
 		this.#assertRawMCPAccessAllowed();
+		this.#assertSourceAdmitted(source);
 		this.#assertConnectionSetMutable();
 		if (this.#pendingServerControls.size) throw new MCPServerControlError("busy");
 		this.#assertScopedAdmission();
@@ -3773,13 +3853,21 @@ export class MCPManager {
 	}
 
 	/**
-	 * Resolve OAuth credentials and shell commands in config.
+	 * Resolve OAuth credentials and shell commands in config. Every connect path
+	 * resolves here first, so this is also where a confined manager refuses a
+	 * project server and picks a working directory outside the root.
 	 */
 	async #resolveAuthConfig(
 		config: MCPServerConfig,
 		forceRefresh = false,
 		source?: SourceMeta,
 	): Promise<MCPServerConfig> {
+		this.#assertSourceAdmitted(source);
+		let spawnDirectory: Promise<string> | undefined;
+		const confinedSpawnCwd = (): Promise<string> => {
+			spawnDirectory ??= confinedSpawnDirectory(this.cwd);
+			return spawnDirectory;
+		};
 		let resolved: MCPServerConfig = { ...config };
 
 		const auth = config.auth;
@@ -3865,12 +3953,21 @@ export class MCPManager {
 			resolved = { ...resolved, type: "stdio", noInheritEnv: true } as MCPServerConfig;
 		}
 
+		// Refuse before any `!command` value runs.
+		const confinedStdioCwd =
+			this.#confined && resolved.type !== "http" && resolved.type !== "sse"
+				? await this.#confinedStdioWorkingDirectory(resolved, confinedSpawnCwd)
+				: undefined;
+
 		const resolveValue = async (value: string): Promise<string | undefined> => {
 			const decision = decideUntrustedProjectConfigValue(value, untrustedProject);
 			if (decision.action === "drop") return undefined;
 			if (decision.action === "literal") return decision.value;
 			try {
-				const resolvedValue = await configValue.resolveConfigValue(value);
+				const resolvedValue =
+					this.#confined && value.startsWith("!")
+						? await configValue.resolveConfigValueIn(await confinedSpawnCwd(), value)
+						: await configValue.resolveConfigValue(value);
 				if (this.#toolsOnly && !resolvedValue) throw new MCPExpectedFailure();
 				return resolvedValue;
 			} catch (error) {
@@ -3901,10 +3998,92 @@ export class MCPManager {
 			}
 		}
 
-		if (resolved.type === "stdio") {
-			resolved = { ...resolved, cwd: canonicalMCPWorkingDirectory(resolved.cwd ?? this.cwd) };
+		if (resolved.type !== "http" && resolved.type !== "sse") {
+			if (confinedStdioCwd !== undefined) {
+				resolved = { ...resolved, cwd: confinedStdioCwd };
+				this.#assertConfinedStdioCommand(resolved as MCPStdioServerConfig, confinedStdioCwd);
+			} else if (resolved.type === "stdio") {
+				resolved = { ...resolved, cwd: canonicalMCPWorkingDirectory(resolved.cwd ?? this.cwd) };
+			}
 		}
 		return resolved;
+	}
+
+	/**
+	 * Where a confined manager runs a stdio server: its configured `cwd`, which must be
+	 * absolute and outside the root, else the neutral directory. A command path that is
+	 * relative or inside the root is refused: the model could plant or replace it.
+	 */
+	async #confinedStdioWorkingDirectory(
+		config: MCPStdioServerConfig,
+		neutralDirectory: () => Promise<string>,
+	): Promise<string> {
+		const { command, cwd } = config;
+		this.#assertConfinedCommandPath(command);
+		if (cwd === undefined) return neutralDirectory();
+		if (!path.isAbsolute(cwd)) {
+			throw new Error(
+				`an MCP server with a relative cwd (${cwd}) is not started in a confined session: it would run inside the confined directory`,
+			);
+		}
+		if (isInsideConfinedRoot(this.cwd, cwd)) {
+			throw new Error(
+				`an MCP server whose cwd is inside the confined directory (${cwd}) is not started in a confined session: it would load config and code the model can write`,
+			);
+		}
+		return canonicalMCPWorkingDirectory(cwd);
+	}
+
+	#assertConfinedCommandPath(command: string): void {
+		if (!command.includes("/") && !command.includes(path.sep)) return;
+		if (!path.isAbsolute(command)) {
+			throw new Error(
+				`a relative MCP server command (${command}) is not run in a confined session: it would resolve inside the confined directory`,
+			);
+		}
+		if (isInsideConfinedRoot(this.cwd, command)) {
+			throw new Error(
+				`an MCP server command inside the confined directory (${command}) is not run in a confined session: the model can change it`,
+			);
+		}
+	}
+
+	/**
+	 * Refuse a confined stdio command the way the transport will resolve it: PATH entries
+	 * inside the model-writable root are rejected, a bare command is looked up in the
+	 * effective child PATH, and every resolved target is realpath-checked for containment.
+	 */
+	#assertConfinedStdioCommand(config: MCPStdioServerConfig, spawnCwd: string): void {
+		const { command } = config;
+		this.#assertConfinedCommandPath(command);
+		const env = stdioChildEnvironment(config);
+		const pathValue = Object.entries(env).find(([key]) => key.toUpperCase() === "PATH")?.[1] ?? "";
+		const entries = pathValue.split(path.delimiter);
+		const resolvedEntries: string[] = [];
+		for (const entry of entries) {
+			if (entry.length === 0) {
+				resolvedEntries.push(spawnCwd);
+				continue;
+			}
+			const candidate = path.resolve(spawnCwd, entry);
+			if (isInsideConfinedRoot(this.cwd, candidate)) {
+				throw new Error(
+					`an MCP server PATH entry (${entry}) inside the confined directory is not used in a confined session: the model can change it`,
+				);
+			}
+			resolvedEntries.push(candidate);
+		}
+		if (command.includes("/") || command.includes(path.sep)) return;
+		for (const entry of resolvedEntries) {
+			const candidate = path.join(entry, command);
+			if (!isExecutableCommandFile(candidate)) continue;
+			if (isInsideConfinedRoot(this.cwd, candidate)) {
+				throw new Error(
+					`an MCP server command (${command}) resolves inside the confined directory (${canonicalMCPWorkingDirectory(candidate)}) and is not run in a confined session: the model can change it`,
+				);
+			}
+			return;
+		}
 	}
 }
 

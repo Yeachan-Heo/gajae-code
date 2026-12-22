@@ -809,6 +809,53 @@ describe("conventional MCP autoload in standalone sessions", () => {
 		}
 	}, 30_000);
 
+	it("does not autoload the target's conventional catalog on a cwd move under --no-mcp", async () => {
+		const sourceCwd = path.join(projectDir, "move-source");
+		const targetCwd = path.join(sourceCwd, "move-target");
+		await fs.promises.mkdir(path.join(targetCwd, ".gjc"), { recursive: true });
+		await fs.promises.writeFile(
+			path.join(targetCwd, ".gjc", "mcp.json"),
+			JSON.stringify({
+				mcpServers: {
+					autoload: {
+						type: "stdio",
+						command: process.execPath,
+						args: ["-e", DEMO_MCP_SERVER_SCRIPT],
+						timeout: 5_000,
+					},
+				},
+			}),
+		);
+
+		const originalProcessCwd = process.cwd();
+		const sessionManager = SessionManager.create(sourceCwd, SessionManager.managedDestination(sourceCwd, projectDir));
+		const connectSpy = vi.spyOn(mcpClient, "connectToServer");
+		const created = await createAgentSession({
+			...isolatedSessionOptions(),
+			cwd: sourceCwd,
+			sessionManager,
+			toolNames: ["move_session"],
+			enableMcpAutoload: false,
+			settings: Settings.isolated({
+				"tools.discoveryMode": "off",
+				"mcp.discoveryMode": true,
+				"mcp.enableProjectConfig": true,
+			}),
+		});
+		const { session } = created;
+		try {
+			expect(session.isToolDiscoveryEnabled()).toBe(false);
+			await session.getToolByName("move_session")!.execute("move-under-no-mcp", { path: "move-target" });
+			expect(session.sessionManager.getCwd()).toBe(targetCwd);
+			expect(connectSpy).not.toHaveBeenCalled();
+			expect(session.getAllToolNames()).not.toContain("mcp__autoload_hello");
+			expect(created.mcpManager).toBeUndefined();
+		} finally {
+			await session.dispose();
+			process.chdir(originalProcessCwd);
+		}
+	}, 30_000);
+
 	const demoMcpConfig = JSON.stringify({
 		mcpServers: {
 			autoload: { type: "stdio", command: process.execPath, args: ["-e", DEMO_MCP_SERVER_SCRIPT], timeout: 5_000 },

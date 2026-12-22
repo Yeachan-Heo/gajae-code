@@ -1,0 +1,273 @@
+//! Ending the processes a `--confine` session's shell left running.
+//!
+//! A command can detach a process from the shell (`setsid`, a double fork),
+//! after which it is no longer in the shell's process tree or session and can
+//! drop any environment marker. It still runs under the Seatbelt profile the
+//! command started with, which no process can leave. These helpers find such
+//! processes by that profile: the kernel's `sandbox_check` reports what a given
+//! process may do, so a process allowed to read the session's private container
+//! directory but denied the directory that holds it can only be running under a
+//! profile built for that container. Unsandboxed processes are allowed both,
+//! and processes of other sessions, which have other containers, are denied
+//! both.
+
+use napi::Result;
+use napi_derive::napi;
+
+/// Kill every process of the current user that runs under a confined-shell
+/// profile granting `inside` but not `outside`, and return how many were
+/// signalled.
+///
+/// `inside` is an existing directory only the profile grants (the container's
+/// home) and `outside` an existing directory the profile denies but an
+/// unsandboxed process may read (the directory that holds the container). Both
+/// must be canonical. A process is checked again immediately before its
+/// `SIGKILL`, and the scan repeats until a pass finds none, so children forked
+/// during the sweep are caught too. Other platforms have no confined shell and
+/// return zero.
+#[napi]
+pub fn confined_sandbox_kill(inside: String, outside: String) -> Result<u32> {
+	#[cfg(target_os = "macos")]
+	{
+		macos::kill_sandboxed(&inside, &outside)
+			.map_err(|err| napi::Error::from_reason(err.to_string()))
+	}
+	#[cfg(not(target_os = "macos"))]
+	{
+		let _ = (inside, outside);
+		Ok(0)
+	}
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+	use std::{
+		ffi::{CString, c_char, c_int},
+		io,
+	};
+
+	unsafe extern "C" {
+		/// `libsystem_sandbox`: whether `pid` may perform `operation`; 0 allowed,
+		/// 1 denied, -1 error. Variadic: the filter argument follows
+		/// `filter_type`.
+		fn sandbox_check(
+			pid: libc::pid_t,
+			operation: *const c_char,
+			filter_type: c_int,
+			...
+		) -> c_int;
+		fn proc_listpids(
+			kind: u32,
+			typeinfo: u32,
+			buffer: *mut libc::c_void,
+			buffersize: c_int,
+		) -> c_int;
+	}
+
+	const SANDBOX_FILTER_PATH: c_int = 1;
+	/// Ask without logging a violation for the probed process.
+	const SANDBOX_CHECK_NO_REPORT: c_int = 0x4000_0000;
+	const PROC_UID_ONLY: u32 = 4;
+	/// A process tree forking faster than it is killed is given this many
+	/// passes.
+	const MAX_PASSES: usize = 64;
+
+	struct Probe {
+		operation: CString,
+		inside:    CString,
+		outside:   CString,
+	}
+
+	impl Probe {
+		fn allows(&self, pid: libc::pid_t, path: &CString) -> Option<bool> {
+			// SAFETY: every pointer is a live NUL-terminated string; the variadic
+			// argument is the path `SANDBOX_FILTER_PATH` expects.
+			let verdict = unsafe {
+				sandbox_check(
+					pid,
+					self.operation.as_ptr(),
+					SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT,
+					path.as_ptr(),
+				)
+			};
+			match verdict {
+				0 => Some(true),
+				1 => Some(false),
+				_ => None,
+			}
+		}
+
+		fn confined(&self, pid: libc::pid_t) -> bool {
+			self.allows(pid, &self.inside) == Some(true)
+				&& self.allows(pid, &self.outside) == Some(false)
+		}
+	}
+
+	fn user_pids() -> io::Result<Vec<libc::pid_t>> {
+		// SAFETY: getuid cannot fail.
+		let uid = unsafe { libc::getuid() };
+		let mut pids: Vec<libc::pid_t> = vec![0; 1024];
+		loop {
+			let capacity = c_int::try_from(pids.len() * size_of::<libc::pid_t>())
+				.map_err(|_| io::Error::other("process table too large"))?;
+			// SAFETY: the buffer holds `capacity` bytes.
+			let filled =
+				unsafe { proc_listpids(PROC_UID_ONLY, uid, pids.as_mut_ptr().cast(), capacity) };
+			if filled < 0 {
+				return Err(io::Error::last_os_error());
+			}
+			let count = usize::try_from(filled).unwrap_or(0) / size_of::<libc::pid_t>();
+			// A full buffer may have been truncated; grow and list again.
+			if count < pids.len() {
+				pids.truncate(count);
+				pids.retain(|pid| *pid > 0);
+				return Ok(pids);
+			}
+			pids.resize(pids.len() * 2, 0);
+		}
+	}
+
+	pub fn kill_sandboxed(inside: &str, outside: &str) -> io::Result<u32> {
+		let probe = Probe {
+			operation: CString::new("file-read-data").map_err(io::Error::other)?,
+			inside:    CString::new(inside).map_err(io::Error::other)?,
+			outside:   CString::new(outside).map_err(io::Error::other)?,
+		};
+		// SAFETY: getpid cannot fail.
+		let own = unsafe { libc::getpid() };
+		let mut killed = 0u32;
+		for _ in 0..MAX_PASSES {
+			let mut found = false;
+			for pid in user_pids()? {
+				if pid == own || !probe.confined(pid) {
+					continue;
+				}
+				found = true;
+				// Checked again right before the signal: a pid freed and reused since
+				// the scan names a process this profile does not cover.
+				// SAFETY: plain kill(2) on a pid.
+				if probe.confined(pid) && unsafe { libc::kill(pid, libc::SIGKILL) } == 0 {
+					killed += 1;
+				}
+			}
+			if !found {
+				return Ok(killed);
+			}
+		}
+		Err(io::Error::other("confined processes kept appearing after repeated kills"))
+	}
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+	use std::{
+		path::{Path, PathBuf},
+		process::{Command, Stdio},
+		thread,
+		time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+	};
+
+	use super::macos::kill_sandboxed;
+
+	struct TempDirGuard(PathBuf);
+
+	impl TempDirGuard {
+		fn new() -> Self {
+			let nanos = SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.unwrap()
+				.as_nanos();
+			let path = std::env::temp_dir()
+				.join(format!("pi-confine-proc-test-{}-{nanos}", std::process::id()));
+			std::fs::create_dir_all(&path).unwrap();
+			Self(path)
+		}
+	}
+
+	impl Drop for TempDirGuard {
+		fn drop(&mut self) {
+			let _ = std::fs::remove_dir_all(&self.0);
+		}
+	}
+
+	fn alive(pid: i32) -> bool {
+		// SAFETY: signal 0 only checks for existence.
+		unsafe { libc::kill(pid, 0) == 0 }
+	}
+
+	fn canonical(path: &Path) -> String {
+		std::fs::canonicalize(path)
+			.unwrap()
+			.to_string_lossy()
+			.into_owned()
+	}
+
+	fn wait_for_pid(file: &Path) -> i32 {
+		let deadline = Instant::now() + Duration::from_secs(10);
+		while Instant::now() < deadline {
+			if let Ok(text) = std::fs::read_to_string(file)
+				&& let Ok(pid) = text.trim().parse()
+			{
+				return pid;
+			}
+			thread::sleep(Duration::from_millis(20));
+		}
+		panic!("detached process did not report its pid");
+	}
+
+	/// Start `sh` under a profile that grants `home` and denies its parent, and
+	/// have it detach a process into a new session that writes its pid to
+	/// `pidfile`.
+	fn spawn_detached(container: &Path, home: &Path, pidfile: &Path) -> std::process::Child {
+		let profile = format!(
+			"(version 1)(allow default)(deny file-read-data (subpath \"{}\"))(allow file-read-data \
+			 (subpath \"{}\"))",
+			canonical(container),
+			canonical(home)
+		);
+		let script = format!(
+			"perl -e 'use POSIX; fork and exit; POSIX::setsid(); fork and exit; open(F, \">{}\"); \
+			 print F $$; close F; sleep 60' & wait; sleep 60",
+			pidfile.display()
+		);
+		Command::new("/usr/bin/sandbox-exec")
+			.args(["-p", &profile, "/bin/sh", "-c", &script])
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null())
+			.spawn()
+			.unwrap()
+	}
+
+	#[test]
+	fn kills_a_detached_process_of_its_container_and_spares_others() {
+		let base = TempDirGuard::new();
+		let ours = base.0.join("ours");
+		let theirs = base.0.join("theirs");
+		for dir in [&ours, &theirs] {
+			std::fs::create_dir_all(dir.join("home")).unwrap();
+		}
+		let mut shell = spawn_detached(&ours, &ours.join("home"), &ours.join("home/pid"));
+		let mut other_shell = spawn_detached(&theirs, &theirs.join("home"), &theirs.join("home/pid"));
+		let detached = wait_for_pid(&ours.join("home/pid"));
+		let other_detached = wait_for_pid(&theirs.join("home/pid"));
+		let mut unsandboxed = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+
+		let killed = kill_sandboxed(&canonical(&ours.join("home")), &canonical(&ours)).unwrap();
+
+		assert!(killed >= 2, "the shell and its detached process are both killed, got {killed}");
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while alive(detached) && Instant::now() < deadline {
+			thread::sleep(Duration::from_millis(20));
+		}
+		assert!(!alive(detached), "the detached process outlived the kill");
+		assert!(shell.wait().is_ok());
+		assert!(alive(other_detached), "another container's process was killed");
+		assert!(unsandboxed.try_wait().unwrap().is_none(), "an unsandboxed process was killed");
+
+		kill_sandboxed(&canonical(&theirs.join("home")), &canonical(&theirs)).unwrap();
+		let _ = other_shell.wait();
+		let _ = unsandboxed.kill();
+		let _ = unsandboxed.wait();
+	}
+}

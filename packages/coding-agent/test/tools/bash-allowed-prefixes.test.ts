@@ -1,9 +1,10 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { classifyStateArgv } from "../../src/gjc-runtime/state-argv";
 import { checkBashAllowedPrefixes, type GjcSessionBinding } from "../../src/tools/bash-allowed-prefixes";
+import { WorkspaceConfinement } from "../../src/tools/workspace-confine";
 
 const ROLE_AGENT_PREFIXES = ["gjc ralplan --write", "gjc state"] as const;
 describe("shared state argv classification", () => {
@@ -565,4 +566,43 @@ describe("restricted gjc session and worktree binding", () => {
 			fs.rmSync(parent, { recursive: true, force: true });
 		}
 	});
+
+	it.skipIf(!Bun.which("git") || process.platform === "win32")(
+		"runs no git in a confined root to match a worktree of it",
+		() => {
+			const parent = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gjc-bind-confined-")));
+			const root = path.join(parent, "main");
+			const linked = path.join(parent, "linked");
+			const git = (cwd: string, args: string[]) => {
+				const result = Bun.spawnSync(["git", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe" });
+				if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+			};
+			try {
+				fs.mkdirSync(root);
+				git(root, ["init"]);
+				git(root, ["config", "user.email", "bind@example.com"]);
+				git(root, ["config", "user.name", "bind"]);
+				fs.writeFileSync(path.join(root, "a.txt"), "a\n");
+				git(root, ["add", "a.txt"]);
+				git(root, ["commit", "-m", "init"]);
+				git(root, ["worktree", "add", "--detach", linked]);
+				WorkspaceConfinement.forRoot(root);
+				const spawn = vi.spyOn(Bun, "spawnSync");
+				try {
+					const result = checkBashAllowedPrefixes(
+						`gjc ralplan --write --worktree-root '${linked}' --stage critic --stage_n 1 --artifact x`,
+						ROLE_AGENT_PREFIXES,
+						{ gjcSessionBinding: binding(root) },
+					);
+					expect(result.allowed).toBe(false);
+					expect(result.reason).toContain("current repository");
+					expect(spawn.mock.calls.filter(([argv]) => Array.isArray(argv) && argv.includes(root))).toEqual([]);
+				} finally {
+					spawn.mockRestore();
+				}
+			} finally {
+				fs.rmSync(parent, { recursive: true, force: true });
+			}
+		},
+	);
 });

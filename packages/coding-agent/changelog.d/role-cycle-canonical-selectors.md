@@ -1,0 +1,3 @@
+### Fixed
+
+- Role cycling now republishes a session-scope role selector with the configured durable spelling only when both resolve to the same model chain. Equivalent provider-qualified and canonical coalescing selectors no longer shadow each other, and a cycle no longer invents a provider pin or a comma-split fallback chain. Equivalence is checked against the complete ordered effective chain and the role consumer's post-publication resolution intent under the final role map, so a cycle that changes a role alias target or resolves differently for a non-profile role retains the runtime selector.
