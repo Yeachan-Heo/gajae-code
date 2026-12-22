@@ -1,11 +1,248 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
 import { isEnoent } from "@gajae-code/utils/fs-error";
+import { peekFile } from "@gajae-code/utils/peek-file";
 import { InternalUrlRouter } from "../internal-urls";
 import type { MCPManager } from "../runtime-mcp/manager";
 import { ToolError } from "./tool-errors";
+import type { WorkspaceConfinement } from "./workspace-confine";
+
+/**
+ * The confinement of the session whose tool call is running, if any.
+ *
+ * AgentSession wraps each tool execution of a confined session in
+ * {@link runWithWorkspaceConfine}, so tool code does not thread the instance
+ * through every signature. Outside that scope (ordinary sessions) the helpers
+ * below fall through to plain filesystem calls.
+ */
+const activeConfinement = new AsyncLocalStorage<WorkspaceConfinement>();
+
+/** Run `fn` with `confinement` as the active boundary for every helper below. */
+export function runWithWorkspaceConfine<T>(confinement: WorkspaceConfinement, fn: () => T): T {
+	return activeConfinement.run(confinement, fn);
+}
+
+/** The active session boundary, or `undefined` for an ordinary session. */
+export function getActiveWorkspaceConfinement(): WorkspaceConfinement | undefined {
+	return activeConfinement.getStore();
+}
+
+function assertInsideActiveWorkspace(resolved: string, original: string): void {
+	const confinement = activeConfinement.getStore();
+	if (!confinement?.escapes(resolved)) return;
+	throw new ToolError(
+		`Path escapes the confined session root (${confinement.root}): ${original}. This session can only use its cwd and descendants.`,
+	);
+}
+
+/** Reject a lexically admitted path whose real target leaves the confined root. */
+export async function assertRealpathInsideActiveWorkspace(resolved: string): Promise<void> {
+	const confinement = activeConfinement.getStore();
+	if (!confinement || !(await confinement.realpathEscapes(resolved))) return;
+	throw new ToolError(
+		`Path resolves outside the confined session root (${confinement.root}): ${resolved}. This session can only use its cwd and descendants.`,
+	);
+}
+
+/** Read a file as text; confined sessions read through the pinned walk. */
+export async function readFileTextInsideActiveWorkspace(absolutePath: string): Promise<string> {
+	const confinement = activeConfinement.getStore();
+	if (!confinement) return readTextFromDisk(absolutePath);
+	const handle = await confinement.openFile(absolutePath);
+	try {
+		const kind = specialFileKind(await handle.stat());
+		if (kind) throw new Error(`Cannot open '${absolutePath}': it is a ${kind}, not a regular file or directory.`);
+		return (await handle.readFile()).toString("utf8");
+	} finally {
+		await handle.close();
+	}
+}
+
+/** Open an existing file for reading; confined sessions open it through the pinned walk. */
+export async function openFileInsideActiveWorkspace(absolutePath: string): Promise<fs.promises.FileHandle> {
+	const confinement = activeConfinement.getStore();
+	if (!confinement) return fs.promises.open(absolutePath, "r");
+	return confinement.openFile(absolutePath);
+}
+
+/** Return `op` of up to `maxBytes` from the start of a file; confined sessions read through the pinned walk. */
+export async function peekFileInsideActiveWorkspace<T>(
+	absolutePath: string,
+	maxBytes: number,
+	op: (header: Uint8Array) => T,
+): Promise<T> {
+	const confinement = activeConfinement.getStore();
+	if (!confinement) return peekFile(absolutePath, maxBytes, op);
+	const handle = await confinement.openFile(absolutePath);
+	try {
+		const buffer = Buffer.allocUnsafe(maxBytes);
+		const { bytesRead } = await handle.read(buffer, 0, maxBytes, 0);
+		return op(buffer.subarray(0, bytesRead));
+	} finally {
+		await handle.close();
+	}
+}
+
+/** What a path names: a file (anything that is not a directory), a directory, or nothing. */
+export type WorkspacePathKind = "file" | "directory" | "missing";
+
+function isMissingPathError(error: unknown): boolean {
+	return isEnoent(error) || (error as NodeJS.ErrnoException | undefined)?.code === "ENOTDIR";
+}
+
+async function confinedPathKind(confinement: WorkspaceConfinement, absolutePath: string): Promise<WorkspacePathKind> {
+	try {
+		await (await confinement.openFile(absolutePath)).close();
+		return "file";
+	} catch (error) {
+		if (isMissingPathError(error)) return "missing";
+		if ((error as NodeJS.ErrnoException).code === "EISDIR") return "directory";
+		throw error;
+	}
+}
+
+/** Look up what a path names; confined sessions look it up through the pinned walk. */
+export async function pathKindInsideActiveWorkspace(absolutePath: string): Promise<WorkspacePathKind> {
+	const confinement = activeConfinement.getStore();
+	if (confinement) return confinedPathKind(confinement, absolutePath);
+	try {
+		return (await fs.promises.stat(absolutePath)).isDirectory() ? "directory" : "file";
+	} catch (error) {
+		if (isMissingPathError(error)) return "missing";
+		throw error;
+	}
+}
+
+/**
+ * Kind and size of a read target; throws the lookup error (ENOENT, ENOTDIR, ...) when
+ * there is none. A confined session looks through the pinned walk, so a target swapped
+ * for an outside symlink after its check is not described.
+ */
+export async function statInsideActiveWorkspace(
+	absolutePath: string,
+): Promise<{ isDirectory: boolean; size: number; specialKind: string | undefined }> {
+	const confinement = activeConfinement.getStore();
+	if (!confinement) {
+		const stat = await fs.promises.stat(absolutePath);
+		return { isDirectory: stat.isDirectory(), size: stat.size, specialKind: specialFileKind(stat) };
+	}
+	let handle: fs.promises.FileHandle;
+	try {
+		handle = await confinement.openFile(absolutePath);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EISDIR")
+			return { isDirectory: true, size: 0, specialKind: undefined };
+		throw error;
+	}
+	try {
+		const stat = await handle.stat();
+		return { isDirectory: false, size: stat.size, specialKind: specialFileKind(stat) };
+	} finally {
+		await handle.close();
+	}
+}
+
+/** What a search or find base path names. */
+export interface SearchBaseKind {
+	isFile: boolean;
+	isDirectory: boolean;
+}
+
+/**
+ * Look up a search or find base path, or `undefined` when nothing is there (ENOENT; a
+ * confined lookup also counts ENOTDIR). A confined session admits the path before
+ * looking and looks through the pinned walk: a by-name stat would follow a component
+ * that is, or was swapped for, an outside symlink and report whether its target exists.
+ */
+export async function statSearchBase(absolutePath: string): Promise<SearchBaseKind | undefined> {
+	const confinement = activeConfinement.getStore();
+	if (!confinement) {
+		try {
+			const stat = await fs.promises.stat(absolutePath);
+			return { isFile: stat.isFile(), isDirectory: stat.isDirectory() };
+		} catch (error) {
+			if (isEnoent(error)) return undefined;
+			throw error;
+		}
+	}
+	await assertRealpathInsideActiveWorkspace(absolutePath);
+	const kind = await confinedPathKind(confinement, absolutePath);
+	return kind === "missing" ? undefined : { isFile: kind === "file", isDirectory: kind === "directory" };
+}
+
+/**
+ * Whether a path exists. A confined session looks it up through the pinned walk (a
+ * directory counts as existing); an ordinary session keeps the caller's own check.
+ */
+export async function existsInsideActiveWorkspace(
+	absolutePath: string,
+	unconfinedExists: (absolutePath: string) => Promise<boolean>,
+): Promise<boolean> {
+	const confinement = activeConfinement.getStore();
+	if (!confinement) return unconfinedExists(absolutePath);
+	return (await confinedPathKind(confinement, absolutePath)) !== "missing";
+}
+
+/** Read a file's bytes; confined sessions read through the pinned walk. */
+export async function readFileBytesInsideActiveWorkspace(absolutePath: string): Promise<Uint8Array> {
+	const confinement = activeConfinement.getStore();
+	if (!confinement) {
+		const kind = specialFileKind(await fs.promises.stat(absolutePath));
+		if (kind) throw new Error(`Cannot open '${absolutePath}': it is a ${kind}, not a regular file or directory.`);
+		return fs.promises.readFile(absolutePath);
+	}
+	const handle = await confinement.openFile(absolutePath);
+	try {
+		const kind = specialFileKind(await handle.stat());
+		if (kind) throw new Error(`Cannot open '${absolutePath}': it is a ${kind}, not a regular file or directory.`);
+		return await handle.readFile();
+	} finally {
+		await handle.close();
+	}
+}
+
+/** Replace a file; confined sessions publish atomically through the pinned walk. */
+export async function writeFileTextInsideActiveWorkspace(absolutePath: string, content: string): Promise<void> {
+	const confinement = activeConfinement.getStore();
+	if (!confinement) {
+		await Bun.write(absolutePath, content);
+		return;
+	}
+	await confinement.writeFile(absolutePath, content);
+}
+
+/**
+ * Refuse, before anything is written, a path a confined session may not change: one
+ * that escapes the root, or lies in `.gjc` or names `bunfig.toml`. `followFinal` false
+ * checks the name itself (a delete or a move's source), true the file it resolves to (a
+ * write). An ordinary session admits everything here.
+ */
+export async function assertWritableInsideActiveWorkspace(absolutePath: string, followFinal: boolean): Promise<void> {
+	await activeConfinement.getStore()?.assertWritable(absolutePath, followFinal);
+}
+
+/** Remove a file; confined sessions unlink through the pinned walk. */
+export async function unlinkInsideActiveWorkspace(absolutePath: string): Promise<void> {
+	const confinement = activeConfinement.getStore();
+	if (!confinement) {
+		await fs.promises.unlink(absolutePath);
+		return;
+	}
+	await confinement.unlink(absolutePath);
+}
+
+/** Create a directory tree; confined sessions create it through the pinned walk. */
+export async function mkdirInsideActiveWorkspace(absolutePath: string): Promise<void> {
+	const confinement = activeConfinement.getStore();
+	if (!confinement) {
+		await fs.promises.mkdir(absolutePath, { recursive: true });
+		return;
+	}
+	await confinement.mkdir(absolutePath);
+}
 
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 const FILE_LINE_RANGE_RE = /^(?:L?\d+(?:[-+]L?\d+|-)?(?:,L?\d+(?:[-+]L?\d+|-)?)*|raw|conflicts)$/i;
@@ -84,7 +321,7 @@ function tryShellEscapedPath(filePath: string): string {
 	return filePath.replace(/\\([ \t"'(){}[\]])/g, "$1");
 }
 
-function fileExists(filePath: string): boolean {
+function pathExists(filePath: string): boolean {
 	try {
 		fs.accessSync(filePath, fs.constants.F_OK);
 		return true;
@@ -328,10 +565,9 @@ export function resolveToCwd(filePath: string, cwd: string): string {
 	if (/^\/+$/.test(expanded)) {
 		return cwd;
 	}
-	if (path.isAbsolute(expanded)) {
-		return expanded;
-	}
-	return path.resolve(cwd, expanded);
+	const resolved = path.isAbsolute(expanded) ? expanded : path.resolve(cwd, expanded);
+	if (!isInternalUrlPath(filePath)) assertInsideActiveWorkspace(resolved, filePath);
+	return resolved;
 }
 
 export function formatPathRelativeToCwd(
@@ -541,12 +777,13 @@ async function resolveSearchPathItems(
 		pathItems.map(async item => {
 			const parsedPath = parseSearchPath(item);
 			const absoluteBasePath = resolveToCwd(parsedPath.basePath, cwd);
-			const stat = await fs.promises.stat(absoluteBasePath);
+			const stat = await statSearchBase(absoluteBasePath);
+			if (!stat) throw new ToolError(`Path not found: ${item}`);
 			return { raw: item, parsedPath, absoluteBasePath, stat };
 		}),
 	);
 
-	const allExactFiles = !suffixGlob && parsedItems.every(item => !item.parsedPath.glob && item.stat.isFile());
+	const allExactFiles = !suffixGlob && parsedItems.every(item => !item.parsedPath.glob && item.stat.isFile);
 	const commonBasePath = findCommonBasePath(parsedItems.map(item => item.absoluteBasePath));
 	const combinedPatterns = parsedItems.map(item => {
 		const relativeBasePath = normalizePosixPath(path.relative(commonBasePath, item.absoluteBasePath)) || ".";
@@ -558,7 +795,7 @@ async function resolveSearchPathItems(
 			const pathPrefix = relativeBasePath === "." ? undefined : relativeBasePath;
 			return combineSearchGlobs(pathPrefix, suffixGlob) ?? suffixGlob;
 		}
-		if (item.stat.isDirectory()) {
+		if (item.stat.isDirectory) {
 			return joinRelativeGlob(relativeBasePath, "**/*");
 		}
 		return relativeBasePath === "." ? path.basename(item.absoluteBasePath) : relativeBasePath;
@@ -601,7 +838,8 @@ async function resolveFindPatternItems(
 		patternItems.map(async item => {
 			const parsedPattern = parseFindPattern(item);
 			const absoluteBasePath = resolveToCwd(parsedPattern.basePath, cwd);
-			const stat = await fs.promises.stat(absoluteBasePath);
+			const stat = await statSearchBase(absoluteBasePath);
+			if (!stat) throw new ToolError(`Path not found: ${item}`);
 			return { raw: item, parsedPattern, absoluteBasePath, stat };
 		}),
 	);
@@ -612,7 +850,7 @@ async function resolveFindPatternItems(
 		if (item.parsedPattern.hasGlob) {
 			return joinRelativeGlob(relativeBasePath, item.parsedPattern.globPattern);
 		}
-		if (item.stat.isDirectory()) {
+		if (item.stat.isDirectory) {
 			return joinRelativeGlob(relativeBasePath, "**/*");
 		}
 		return relativeBasePath === "." ? path.basename(item.absoluteBasePath) : relativeBasePath;
@@ -652,9 +890,11 @@ export interface PartitionedPaths {
  *
  * `splitter` is expected to be {@link parseFindPattern} or
  * {@link parseSearchPath}: both return a `basePath` field that this helper
- * resolves against `cwd` and stats. ENOENT is the only swallowed error — every
- * other stat failure (permission, IO, etc.) propagates so callers do not silently
- * skip paths that exist but are unreadable.
+ * resolves against `cwd` and looks up with {@link statSearchBase}. ENOENT is the
+ * only swallowed error — every other stat failure (permission, IO, etc.) propagates
+ * so callers do not silently skip paths that exist but are unreadable. A confined
+ * session rejects an outside entry before looking, so a missing outside target is
+ * never reported as skipped.
  *
  * Order of `valid` and `missing` follows the input order, so callers can rely
  * on `valid[0]` matching the first surviving user-supplied entry.
@@ -667,14 +907,8 @@ export async function partitionExistingPaths(
 	const settled = await Promise.all(
 		items.map(async item => {
 			const { basePath } = splitter(item);
-			const absoluteBasePath = resolveToCwd(basePath, cwd);
-			try {
-				await fs.promises.stat(absoluteBasePath);
-				return { item, exists: true } as const;
-			} catch (err) {
-				if (isEnoent(err)) return { item, exists: false } as const;
-				throw err;
-			}
+			const exists = (await statSearchBase(resolveToCwd(basePath, cwd))) !== undefined;
+			return { item, exists } as const;
 		}),
 	);
 	const valid: string[] = [];
@@ -688,6 +922,10 @@ export async function partitionExistingPaths(
 
 export function resolveReadPath(filePath: string, cwd: string): string {
 	const resolved = resolveToCwd(filePath, cwd);
+	// A confined session probes spellings only beneath its root: through an outside
+	// symlink, which spelling exists would describe outside files.
+	const confinement = activeConfinement.getStore();
+	const fileExists = confinement ? (candidate: string) => confinement.existsBeneathRootSync(candidate) : pathExists;
 	const shellEscapedVariant = tryShellEscapedPath(resolved);
 	const baseCandidates = shellEscapedVariant !== resolved ? [resolved, shellEscapedVariant] : [resolved];
 
@@ -841,15 +1079,24 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 		scopePath = multiSearchPath.scopePath;
 	}
 
+	// Admitted before the lookup below, so an outside target is refused the same way
+	// whether or not it exists.
+	const confinedTargets = [
+		searchPath,
+		...(exactFilePaths ?? []),
+		...(multiTargets?.map(target => target.basePath) ?? []),
+	];
+	for (const target of confinedTargets) await assertRealpathInsideActiveWorkspace(target);
+
 	let isDirectory: boolean;
 	try {
-		const stat = await Bun.file(searchPath).stat();
-		isDirectory = stat.isDirectory();
+		const stat = await statSearchBase(searchPath);
+		if (!stat) throw new Error("missing");
+		isDirectory = stat.isDirectory;
 	} catch {
 		const hint = opts.multipathStatHint && rawPaths.length > 1 ? opts.multipathStatHint : "";
 		throw new ToolError(`Path not found: ${scopePath}${hint}`);
 	}
-
 	return {
 		searchPath,
 		scopePath,

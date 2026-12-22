@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { redactCrashSecrets } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import type { AgentSession } from "../session/agent-session";
+import { hostGitRefusal } from "../tools/workspace-confine";
 import { collectSdkStoredSecrets } from "./credential-secrets";
 
 export const SDK_DIFF_LIMITS = {
@@ -182,6 +183,7 @@ async function readWorkingTreeDiff(
 	};
 	const git = async (directory: string, args: string[], allowed = [0]): Promise<{ data: Buffer; code: number }> => {
 		checkTime();
+		if (hostGitRefusal(directory)) throw new SdkDiffObservationError("git_failure");
 		try {
 			const child = Bun.spawn(
 				["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", ...args],
