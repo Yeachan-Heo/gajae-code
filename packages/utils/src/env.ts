@@ -795,6 +795,15 @@ export function isEmbeddedCompiledModule(moduleUrl: string = import.meta.url): b
 }
 
 /**
+ * True when Bun's own dotenv autoload ran in this process: a source-run Bun program
+ * started without `--no-env-file`. The compiled binary is built without the autoload,
+ * and gjc's shipped entrypoints pass the flag.
+ */
+export function bunDotenvAutoloadRan(): boolean {
+	return !isEmbeddedCompiledModule() && !process.execArgv.includes("--no-env-file");
+}
+
+/**
  * True when this code is running inside a `bun build --compile` standalone
  * binary. Prefers `PI_COMPILED` when the launching process already has it,
  * then {@link isEmbeddedCompiledModule}. Project dotenv cannot install

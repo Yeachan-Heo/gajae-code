@@ -30,7 +30,7 @@ import {
 	setProjectDir,
 	VERSION,
 } from "@gajae-code/utils";
-import { isEmbeddedCompiledModule, startupProjectEnvSnapshot } from "@gajae-code/utils/env";
+import { bunDotenvAutoloadRan, isEmbeddedCompiledModule, startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { canonicalEnvKey, type ProjectEnvSnapshot } from "@gajae-code/utils/env-file";
 import chalk from "chalk";
 import { discoverAppendSystemPromptFile } from "./cli/append-system-prompt";
@@ -2636,6 +2636,9 @@ export function rejectProjectHerdrBinPath(
 export const CONFINE_PROJECT_ENV_INCOMPLETE_ERROR =
 	"--confine refused: the project .env files could not be read in full, so the values they supply to this process cannot be identified and removed.";
 
+export const CONFINE_DOTENV_AUTOLOAD_ERROR =
+	"--confine refused: Bun loaded this directory's .env files before gjc started, because gjc was run without --no-env-file. Bun passes those values to every process gjc starts without an explicit environment, and a confined model can write them. Start gjc through its installed command or the prebuilt binary, which do not load .env files, or omit --confine.";
+
 /**
  * Remove every live value the project dotenv files supplied. A confined root is
  * model-writable, so its dotenv must not configure the unsandboxed host. An
@@ -2648,6 +2651,24 @@ export function dropProjectSuppliedDotenvEnv(env: NodeJS.ProcessEnv, snapshot: P
 		if (isProjectSuppliedEnvValue(env[key], snapshot.values[key], snapshot.dynamic.has(key))) delete env[key];
 	}
 	return true;
+}
+
+/**
+ * Clear the root's dotenv values out of this process before a confined launch, or say
+ * why that cannot be done. The root is model-writable, so its dotenv must not configure
+ * the unsandboxed host. Deleting a value from `process.env` does not reach Bun's own
+ * startup environment, which every `Bun.spawn` without an explicit `env` still passes
+ * on, so a launch in which Bun itself loaded dotenv values is refused instead.
+ */
+export function confineProjectEnvRefusal(
+	env: NodeJS.ProcessEnv,
+	snapshot: ProjectEnvSnapshot,
+	autoloaded = bunDotenvAutoloadRan(),
+): string | undefined {
+	const declaresAny = snapshot.incomplete || Object.keys(snapshot.values).length > 0 || snapshot.dynamic.size > 0;
+	if (autoloaded && declaresAny) return CONFINE_DOTENV_AUTOLOAD_ERROR;
+	if (!dropProjectSuppliedDotenvEnv(env, snapshot)) return CONFINE_PROJECT_ENV_INCOMPLETE_ERROR;
+	return undefined;
 }
 
 /** Drop a project-supplied Herdr executable before this command spawns anything. */
@@ -2685,8 +2706,11 @@ export async function runRootCommand(
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		return;
 	}
-	if (parsedArgs.confine && !dropProjectSuppliedDotenvEnv(process.env, startupProjectEnvSnapshot())) {
-		process.stderr.write(`${CONFINE_PROJECT_ENV_INCOMPLETE_ERROR}\n`);
+	const confineEnvRefusal = parsedArgs.confine
+		? confineProjectEnvRefusal(process.env, startupProjectEnvSnapshot())
+		: undefined;
+	if (confineEnvRefusal) {
+		process.stderr.write(`${confineEnvRefusal}\n`);
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		return;
 	}

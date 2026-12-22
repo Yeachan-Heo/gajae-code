@@ -24,7 +24,7 @@ import {
 	GJC_COORDINATOR_SESSION_STATE_FILE_ENV,
 	GJC_TMUX_OWNER_GENERATION_ENV,
 } from "../gjc-runtime/session-state-sidecar";
-import { CONFINE_PROJECT_ENV_INCOMPLETE_ERROR, dropProjectSuppliedDotenvEnv, runRootCommand } from "../main";
+import { confineProjectEnvRefusal, runRootCommand } from "../main";
 import { assertMasterLaunchArgs } from "../master-mode/context";
 import { prepareAcpTerminalAuthArgs } from "../modes/acp/terminal-auth";
 import { type IndexedSession, SessionIndex } from "../sdk/broker/session-index";
@@ -176,8 +176,11 @@ export default class Index extends Command {
 		}
 		// The launch failure record and the tmux launch below read GJC_* coordinator and
 		// tmux values, which a confined root's dotenv must not supply.
-		if (parsed.confine && !dropProjectSuppliedDotenvEnv(process.env, startupProjectEnvSnapshot())) {
-			process.stderr.write(`${CONFINE_PROJECT_ENV_INCOMPLETE_ERROR}\n`);
+		const confineEnvRefusal = parsed.confine
+			? confineProjectEnvRefusal(process.env, startupProjectEnvSnapshot())
+			: undefined;
+		if (confineEnvRefusal) {
+			process.stderr.write(`${confineEnvRefusal}\n`);
 			process.exitCode = 1;
 			return;
 		}
