@@ -73,7 +73,7 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 
 		const output = sanitized(`Basic\n${token} keep`);
 		expect(output).not.toContain(token);
-		expect(output).toBe("Basic\n«redacted-auth» keep");
+		expect(output).toBe("«redacted-auth»\n keep");
 
 		const escaped = sanitized(`{"detail":"Basic\\n${token} keep"}`);
 		expect(escaped).not.toContain(token);

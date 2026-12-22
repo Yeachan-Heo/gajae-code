@@ -930,7 +930,7 @@ function isCredentialField(options: StructuredRedactionOptions | undefined, key:
  */
 export function redactStructuredSecrets(value: unknown, key?: string, options?: StructuredRedactionOptions): unknown {
 	if (key !== undefined && isCredentialField(options, key)) return "«redacted»";
-	if (typeof value === "string") return redactCrashSecrets(value);
+	if (typeof value === "string") return redactCrashSecretsPreservingLines(value);
 	if (Array.isArray(value)) {
 		const headerPairs = allowsHeaderPairs(options, key);
 		const isFlatKeyValueArray =
@@ -2635,12 +2635,28 @@ export function redactCrashSecretsPreservingLines(text: string): string {
 	return redactCrashSecretsWithRulesPreservingLines(text, CURRENT_CREDENTIAL_REDACTION_RULES);
 }
 
+/** Mask serialized auth continuations without changing the line count. */
+function redactEscapedAuthorizationContinuations(text: string): string {
+	const original = asOriginalText(text);
+	const ranges: RedactionRange[] = [];
+	let lineStart = 0;
+	while (lineStart <= original.length) {
+		let lineEnd = original.indexOf("\n", lineStart);
+		if (lineEnd < 0) lineEnd = original.length;
+		const contentEnd = lineEnd > lineStart && original[lineEnd - 1] === "\r" ? lineEnd - 1 : lineEnd;
+		collectEscapedContinuations(original.slice(lineStart, contentEnd), lineStart, "structured", ranges);
+		lineStart = lineEnd + 1;
+	}
+	return applyRedactions(original, ranges);
+}
+
 /**
  * Internal version of redactCrashSecretsWithRules that preserves line counts.
  */
 function redactCrashSecretsWithRulesPreservingLines(text: string, rules: CredentialRedactionRules): string {
+	let redacted: string = redactEscapedAuthorizationContinuations(text);
 	// Redact folded headers first (already works line-by-line)
-	let redacted = redactFoldedHeaders(redactMultilineQuotedCredentials(text, rules), rules);
+	redacted = redactFoldedHeaders(redactMultilineQuotedCredentials(redacted, rules), rules);
 	// Then container redaction with line-preserving hook
 	redacted = redactCredentialContainersPreservingLines(redacted, rules);
 	// Block scalar bodies (already works line-by-line, preserving structure)
