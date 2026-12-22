@@ -81,7 +81,7 @@ import {
 	iterateWithIdleTimeout,
 	resolveOpenAISdkRequestTimeoutMs,
 } from "../utils/idle-iterator";
-import { INTENT_FIELD } from "../utils/intent-field";
+import { INTENT_FIELD, LEGACY_INTENT_FIELD } from "../utils/intent-field";
 import {
 	INTENT_TOOL_PARAMETER,
 	isIntentPseudoToolName,
@@ -948,15 +948,14 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				return identities;
 			};
 			const normalizeLiveToolName = (name: string): string => {
-				const trimmed = name.trim();
-				if (!trimmed) return trimmed;
-				const stripped = stripToolNamespace(trimmed);
-				if (stripped === trimmed || stripped.length === 0) return trimmed;
+				if (!name) return name;
+				const stripped = stripToolNamespace(name);
+				if (stripped === name || stripped.length === 0) return name;
 				const exact = submittedExactToolIdentities();
-				if (exact.has(trimmed)) return trimmed;
-				if (isIntentPseudoToolName(trimmed, INTENT_TOOL_PARAMETER, exact)) return stripped;
+				if (exact.has(name)) return name;
+				if (isIntentPseudoToolName(name, INTENT_TOOL_PARAMETER, exact)) return stripped;
 				if (exact.has(stripped) || submittedToolNames.has(stripped)) return stripped;
-				return trimmed;
+				return name;
 			};
 			const resolveToolNameFragment = (
 				previous: string,
@@ -1278,44 +1277,45 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				if (stripped && (stripped === flushable || stripped.trim().length > 0)) appendTextDelta(stripped);
 			};
 
-			// Venice can emit an argument label as a wrapperless invocation. This
-			// is not a tool name and must never enter the DSML recovery parser.
-			const malformedVeniceTags = [
-				`<｜DSML｜ invoke name="${INTENT_FIELD}" string="true">`,
-				`<|DSML| invoke name="${INTENT_FIELD}" string="true">`,
-			];
-			const checkMalformedVenice =
-				model.provider === "venice" &&
+			// DeepSeek behind OpenAI-compatible hosts (observed on Venice and OpenCode Go)
+			// can emit an argument label as a wrapperless invocation. This is not a
+			// tool name and must never enter the DSML recovery parser.
+			const malformedDsmlTags = [INTENT_FIELD, LEGACY_INTENT_FIELD].flatMap(field => [
+				`<｜DSML｜ invoke name="${field}" string="true">`,
+				`<|DSML| invoke name="${field}" string="true">`,
+			]);
+			const checkMalformedDsml =
 				/deepseek/i.test(model.id) &&
+				!stripDeepseekChatTemplateTokens &&
 				submittedToolNames.size > 0 &&
 				extractToolChoiceLevel(effectiveToolChoice).requestLevel !== "none" &&
 				requestedToolChoiceLevel(options?.toolChoice).requestedLevel !== "none";
-			let malformedVeniceTail = "";
-			let malformedVeniceCall = false;
+			let malformedDsmlTail = "";
+			let malformedDsmlCall = false;
 			// Markdown quote state of the text already emitted, so a marker inside a
 			// code span or fence is treated as a quoted example rather than a leak.
-			let veniceQuote: MarkdownQuoteState = initialMarkdownQuoteState();
-			let veniceWrapper: DsmlWrapperState = { open: false, tail: "" };
-			const emitVenice = (output: string): string => {
-				veniceQuote = advanceMarkdownQuoteState(veniceQuote, output);
-				veniceWrapper = advanceDsmlWrapperState(veniceWrapper, output);
+			let malformedDsmlQuote: MarkdownQuoteState = initialMarkdownQuoteState();
+			let malformedDsmlWrapper: DsmlWrapperState = { open: false, tail: "" };
+			const emitMalformedDsml = (output: string): string => {
+				malformedDsmlQuote = advanceMarkdownQuoteState(malformedDsmlQuote, output);
+				malformedDsmlWrapper = advanceDsmlWrapperState(malformedDsmlWrapper, output);
 				return output;
 			};
-			const filterMalformedVenice = (delta: string): string => {
-				if (!checkMalformedVenice || !delta) return delta;
-				if (malformedVeniceCall) return "";
-				const text = malformedVeniceTail + delta;
+			const filterMalformedDsml = (delta: string): string => {
+				if (!checkMalformedDsml || !delta) return delta;
+				if (malformedDsmlCall) return "";
+				const text = malformedDsmlTail + delta;
 				let remaining = text;
 				let clean = "";
 				for (
-					let marker = findFirstTag(remaining, malformedVeniceTags);
+					let marker = findFirstTag(remaining, malformedDsmlTags);
 					marker;
-					marker = findFirstTag(remaining, malformedVeniceTags)
+					marker = findFirstTag(remaining, malformedDsmlTags)
 				) {
 					const before = clean + remaining.slice(0, marker.index);
 					if (
-						!advanceDsmlWrapperState(veniceWrapper, before).open &&
-						isMarkdownQuoted(advanceMarkdownQuoteState(veniceQuote, before))
+						!advanceDsmlWrapperState(malformedDsmlWrapper, before).open &&
+						isMarkdownQuoted(advanceMarkdownQuoteState(malformedDsmlQuote, before))
 					) {
 						const next = marker.index + marker.tag.length;
 						clean += remaining.slice(0, next);
@@ -1333,34 +1333,37 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 					const closeIndex = candidate.indexOf(closer);
 					const value = closeIndex < 0 ? "" : candidate.slice(0, closeIndex);
 					const suffix = closeIndex < 0 ? "" : candidate.slice(closeIndex + closer.length).trimStart();
-					const hasValue = closeIndex >= 0 && closeIndex <= 4096 && !!value.trim() && !/[<`]/.test(value);
+					const hasValue = closeIndex >= 0 && closeIndex <= 4096 && !!value.trim() && !value.includes("<");
 					if (hasValue && suffix.startsWith(nextParameter)) {
-						malformedVeniceCall = true;
-						malformedVeniceTail = "";
-						return emitVenice(clean + remaining.slice(0, marker.index));
+						malformedDsmlCall = true;
+						malformedDsmlTail = "";
+						return emitMalformedDsml(clean + remaining.slice(0, marker.index));
 					}
 					const partialCloser = getTrailingPartialTag(candidate, [closer]);
 					if (
 						(closeIndex < 0 &&
 							candidate.length <= 4096 + closer.length &&
-							!/[<`]/.test(candidate.slice(0, candidate.length - partialCloser.length))) ||
+							!candidate.slice(0, candidate.length - partialCloser.length).includes("<")) ||
 						(hasValue && candidate.length <= 8192 && nextParameter.startsWith(suffix))
 					) {
-						malformedVeniceTail = remaining.slice(marker.index);
-						return emitVenice(clean + remaining.slice(0, marker.index));
+						malformedDsmlTail = remaining.slice(marker.index);
+						return emitMalformedDsml(clean + remaining.slice(0, marker.index));
 					}
 					const next = marker.index + marker.tag.length;
 					clean += remaining.slice(0, next);
 					remaining = remaining.slice(next);
 				}
-				malformedVeniceTail = getTrailingPartialTag(remaining, malformedVeniceTags);
-				return emitVenice(clean + remaining.slice(0, remaining.length - malformedVeniceTail.length));
+				malformedDsmlTail = getTrailingPartialTag(remaining, malformedDsmlTags);
+				return emitMalformedDsml(clean + remaining.slice(0, remaining.length - malformedDsmlTail.length));
 			};
 
 			const kimiHealer = modelMayLeakKimiToolCalls(model.provider, model.id) ? new ToolCallHealer() : undefined;
 			const dsmlHealer =
 				/deepseek/i.test(model.id) && !stripDeepseekChatTemplateTokens
-					? new DsmlToolCallHealer(`dsml_${randomUUID().replace(/-/g, "").slice(0, 24)}`, checkMalformedVenice)
+					? new DsmlToolCallHealer(
+							`dsml_${randomUUID().replace(/-/g, "").slice(0, 24)}`,
+							checkMalformedDsml && model.provider === "venice",
+						)
 					: undefined;
 			// DSML reconciliation can insert recovered calls before structured calls,
 			// shifting their content indices. Only an actually recovered call needs
@@ -1514,7 +1517,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 									markProviderSafetyStop("Provider returned a safety refusal");
 								}
 							}
-							const normalizedDeltaText = filterMalformedVenice(
+							const normalizedDeltaText = filterMalformedDsml(
 								normalizeStreamingContentText(choice.delta.content),
 							);
 							if (normalizedDeltaText.length > 0) {
@@ -1798,8 +1801,8 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			// than be reclassified as a decode loop (#5627 r4, commit c2aa25d30).
 			// No abort either — the stream has already ended, so aborting would set
 			// `repetitionSelfAbort` for nothing.
-			if (malformedVeniceTail) {
-				const clean = dsmlHealer ? dsmlHealer.feed(malformedVeniceTail) : malformedVeniceTail;
+			if (malformedDsmlTail) {
+				const clean = dsmlHealer ? dsmlHealer.feed(malformedDsmlTail) : malformedDsmlTail;
 				if (clean) appendTextDelta(clean);
 			}
 			for (const [guard, channel] of [
@@ -2068,13 +2071,13 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 
 			output.errorMessage = strictFallbackErrorMessage;
 			if (
-				malformedVeniceCall &&
+				malformedDsmlCall &&
 				(output.stopReason === "stop" || output.stopReason === "toolUse") &&
 				countStructuredCalls() === 0
 			) {
 				output.stopReason = "error";
-				output.errorCode = "venice_deepseek_malformed_tool_call";
-				output.errorMessage = "Venice DeepSeek returned malformed tool-call markup without a structured tool call.";
+				output.errorCode = "deepseek_malformed_tool_call";
+				output.errorMessage = "DeepSeek returned malformed tool-call markup without a structured tool call.";
 			} else if (isEmptyOpenAICompletionsResponse(output, hasExplicitUsageReport, hasNonzeroUsageEvidence)) {
 				output.stopReason = "error";
 				output.errorMessage = OPENAI_COMPLETIONS_EMPTY_RESPONSE_MESSAGE;
