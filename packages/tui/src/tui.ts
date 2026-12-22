@@ -1028,10 +1028,51 @@ function laneText(line: string, width: number): string {
 		.replace(/^([┌├└])─+(.*?)─*([┐┤┘])$/u, "$1$2$3");
 }
 
+// A fold can interrupt the prefix but leave the conversation across the
+// admission boundary intact. Use text on both sides, excluding the old preview.
+function matchLaneBoundary(
+	previous: LaneHistory,
+	current: LaneHistory,
+	row: number,
+	fragment: string,
+	previewStart: number,
+): { row: number; prefix?: string } {
+	if (previewStart <= previous.top || previous.top <= previous.offset) return { row };
+	const visible = previous.rows
+		.slice(previous.top, previewStart)
+		.map(line => laneText(line, previous.width))
+		.join("")
+		.slice(fragment.length);
+	if (!visible) return { row };
+	const remaining = current.rows.slice(row, current.top).map(line => laneText(line, current.width));
+	const body = remaining.join("");
+	let admitted = fragment;
+	// Extend through repeated rows until the match is unambiguous.
+	for (let i = previous.top - 1; i >= previous.offset; i--) {
+		const part = laneText(previous.rows[i], previous.width);
+		if (!part) continue;
+		admitted = part + admitted;
+		const anchor = admitted + visible;
+		const start = body.indexOf(anchor);
+		if (start < 0) break;
+		if (body.indexOf(anchor, start + 1) >= 0) continue;
+		let boundary = start + admitted.length;
+		for (const text of remaining) {
+			if (boundary < text.length) return { row, prefix: text.slice(0, boundary) };
+			boundary -= text.length;
+			row++;
+			if (!boundary) break;
+		}
+		break;
+	}
+	return { row };
+}
+
 function mapLaneHistory(
 	previous: LaneHistory,
 	current: LaneHistory,
 	fragment = "",
+	previousPreviewStart = previous.top,
 ): { row: number; prefix?: string; complete: boolean } {
 	const committed =
 		previous.rows
@@ -1044,7 +1085,8 @@ function mapLaneHistory(
 		const text = laneText(current.rows[row], current.width);
 		if (!committed.startsWith(text, matched)) {
 			const rest = committed.slice(matched);
-			return text.startsWith(rest) ? { row, prefix: rest, complete: true } : { row, complete: false };
+			if (text.startsWith(rest)) return { row, prefix: rest, complete: true };
+			return { ...matchLaneBoundary(previous, current, row, fragment, previousPreviewStart), complete: false };
 		}
 		matched += text.length;
 		row++;
@@ -5838,6 +5880,7 @@ export class TUI extends Container {
 							admitted,
 							{ rows: newLines, offset: widthChanged ? 0 : laneOffset, top: prefix, width: laneWidth },
 							partial?.prefix,
+							this.#livePreviewStart,
 						);
 						// A fold can coincide with the pane toggle. Retain the expanded
 						// evidence even though the current frame cannot represent it.

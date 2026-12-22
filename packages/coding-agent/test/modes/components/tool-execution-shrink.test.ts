@@ -731,7 +731,7 @@ describe("tool completion compacts the pinned TUI", () => {
 				tui.stop();
 			}
 		});
-		for (const coalesced of [false, true, "stay-folded"]) {
+		for (const coalesced of [false, true, "stay-folded", "settle-together", "repeat-together"]) {
 			it(`does not duplicate committed tool rows when folding across an IRC lane change (coalesced=${coalesced}, ${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
 				const width = 100;
 				const terminal = new VirtualTerminal(width, 24, { isProcessTerminal });
@@ -744,11 +744,19 @@ describe("tool completion compacts the pinned TUI", () => {
 				const footer = fixed(["editor", "footer"]);
 				chatContainer.addChild(new Text(`preceding-${"x".repeat(80)}`, 0, 0));
 				chatContainer.addChild(toolA);
+				const together = coalesced === "settle-together" || coalesced === "repeat-together";
+				const replies = Array.from({ length: 45 }, (_, i) => `between-${coalesced === "repeat-together" ? 0 : i}`);
+				if (together) {
+					toolA.setExpanded(true);
+					chatContainer.addChild(fixed(replies));
+				}
 				chatContainer.addChild(toolB);
 				tui.addChild(split);
 				tui.addChild(footer);
 				tui.setBottomPinnedComponent(footer);
 				const toolAIds = Array.from({ length: 100 }, (_, i) => `tool-a-${String(i).padStart(3, "0")}`);
+				const output = toolAIds.map(id => `${id}-${"x".repeat(75)}`).join("\n");
+				if (together) toolA.updateResult({ content: [{ type: "text", text: output }] }, false);
 				const render = async () => {
 					tui.requestRender();
 					await terminal.waitForRender();
@@ -766,10 +774,7 @@ describe("tool completion compacts the pinned TUI", () => {
 						},
 						true,
 					);
-					toolA.updateResult(
-						{ content: [{ type: "text", text: toolAIds.map(id => `${id}-${"x".repeat(75)}`).join("\n") }] },
-						false,
-					);
+					if (!together) toolA.updateResult({ content: [{ type: "text", text: output }] }, false);
 					await render();
 
 					toolA.setExpanded(true);
@@ -781,13 +786,16 @@ describe("tool completion compacts the pinned TUI", () => {
 					toolA.setExpanded(false);
 					if (!coalesced) await render();
 					split.setVisible(true);
-					await render();
-					if (coalesced === "stay-folded") {
+					if (!together) await render();
+					if (coalesced === "stay-folded" || together) {
 						toolB.setExpanded(true);
 						toolB.updateResult({ content: [{ type: "text", text: "result-b\n".repeat(50) }] }, false);
 						await render();
 						const buffer = plain(terminal.getScrollBuffer());
 						expect(buffer.filter(line => line.includes("preceding-"))).toHaveLength(1);
+						if (together) {
+							expect(buffer.flatMap(line => line.match(/between-\d+/g) ?? [])).toEqual(replies);
+						}
 						const folded = tokens(plain(toolA.render(computeIrcWorkLaneWidths(width, true).leftWidth)));
 						const expected = [...nativeBefore, ...folded.filter(id => !nativeBefore.includes(id))];
 						expect(tokens(buffer.slice(0, -terminal.rows))).toEqual(expected);
