@@ -463,10 +463,18 @@ function createControllerContext(
 	};
 }
 
+// Deliberately minimal: role collections (cycleOrder, modelRoles, modelTags) resolve to undefined
+// so the selector path must tolerate a partial Settings implementation. Only the assignment
+// override map is populated, as the onboarding flow reads it.
 function createSettingsStub(): unknown {
+	const get = (path: string): unknown => {
+		if (path === "task.agentModelOverrides") return {};
+		return undefined;
+	};
 	return {
-		get(path: string) {
-			if (path === "task.agentModelOverrides") return {};
+		get,
+		getGlobal: get,
+		getOverride() {
 			return undefined;
 		},
 		getStorage() {
