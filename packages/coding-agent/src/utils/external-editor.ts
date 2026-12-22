@@ -7,6 +7,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { $pickCredentialEnv } from "@gajae-code/utils";
+import { hostCommandCwd } from "../tools/workspace-confine";
 
 /** Returns the user's preferred editor command, or undefined if not configured. */
 export function getEditorCommand(): string | undefined {
@@ -144,6 +145,8 @@ export async function openInEditor(
 		const child = spawn(editor, [...editorArgs, tmpFile], {
 			stdio,
 			shell: shouldUseExternalEditorShell(editor),
+			// Editors such as Vim with `exrc` run a configuration file from their directory.
+			cwd: hostCommandCwd(),
 		});
 		const { promise, reject, resolve } = Promise.withResolvers<number>();
 		child.once("exit", (code, signal) => resolve(code ?? (signal ? -1 : 0)));

@@ -24,6 +24,7 @@ import {
 	hostCommandCwd,
 	WorkspaceConfinement,
 } from "../src/tools/workspace-confine";
+import { openInEditor } from "../src/utils/external-editor";
 import { runGhDefault } from "../src/utils/gh";
 import * as toolsManager from "../src/utils/tools-manager";
 import { handleYouTube } from "../src/web/scrapers/youtube";
@@ -240,6 +241,24 @@ await resolveAwsCredentials({ profile: "probe" });
 		});
 	});
 
+	it.skipIf(process.platform === "win32")("starts the external editor outside the root", async () => {
+		await withRoot(async (root, parent) => {
+			const editor = path.join(parent, "editor");
+			await fs.writeFile(editor, '#!/bin/sh\n/bin/pwd -P > "$1"\n', { mode: 0o755 });
+			const agentDir = path.join(parent, "agent");
+			await fs.mkdir(agentDir);
+			const cwd = spyOn(process, "cwd").mockReturnValue(root);
+			const dir = spyOn(utils, "getAgentDir").mockReturnValue(agentDir);
+			try {
+				WorkspaceConfinement.forRoot(root);
+				expect((await openInEditor(editor, "draft"))?.trim()).toBe(agentDir);
+			} finally {
+				dir.mockRestore();
+				cwd.mockRestore();
+			}
+		});
+	});
+
 	it("refuses an environment that takes host programs or credential files from the root", async () => {
 		await withRoot(async (root, parent) => {
 			const outside = path.join(parent, "bin");
@@ -310,17 +329,15 @@ await resolveAwsCredentials({ profile: "probe" });
 			const google = (file: string) => refusal({ PATH: "/usr/bin", GOOGLE_APPLICATION_CREDENTIALS: file });
 			expect(google(`${toSub}/../creds`)).toContain("GOOGLE");
 			expect(google("../elsewhere/creds")).toContain("is relative");
-			// A legal name that word splitting would cut apart.
-			const spaced = path.join(root, "My Project's, a=b");
 			for (const [name, value] of [
 				["PYTHONPATH", `/opt/lib:${root}`],
 				["NODE_OPTIONS", `--max-old-space-size=4096 --require=${root}/hook.js`],
-				["BUN_OPTIONS", `--preload ${root}/hook.js`],
-				["BUN_OPTIONS", "--smol --preload=./hook.js"],
+				["BUN_OPTIONS", "--tsconfig-override=./tsconfig.json"],
+				["BUN_INSPECT_PRELOAD", "/opt/hook.js"],
+				["DYLD_LIBRARY_PATH", "/opt/lib:lib"],
+				["npm_config_node_options", `--import=file://${root}/hook.mjs`],
 				["NODE_OPTIONS", `-r${root}/hook.js`],
-				["NODE_OPTIONS", `--require "${spaced}/hook.js"`],
 				["NODE_OPTIONS", `--require ${toSub}`],
-				["PYTHONPATH", `/opt/lib:${spaced}`],
 				["GIT_SSH_COMMAND", `ssh -F ${root}/config`],
 				["GIT_ASKPASS", path.join(root, "askpass")],
 			]) {
@@ -328,7 +345,13 @@ await resolveAwsCredentials({ profile: "probe" });
 			}
 			const spacedRoot = path.join(parent, "My Project");
 			await fs.mkdir(spacedRoot);
-			for (const env of [{ PYTHONPATH: spacedRoot }, { NODE_OPTIONS: `--require "${spacedRoot}/hook.js"` }]) {
+			const escaped = spacedRoot.replace(" ", "\\ ");
+			for (const env of [
+				{ PYTHONPATH: spacedRoot },
+				{ NODE_OPTIONS: `--require "${spacedRoot}/hook.js"` },
+				{ NODE_OPTIONS: `--import=file://${encodeURI(spacedRoot)}/hook.mjs` },
+				{ GIT_SSH_COMMAND: `ssh -F ${escaped}/config` },
+			]) {
 				expect(confinedHostEnvironmentRefusal(spacedRoot, env), JSON.stringify(env)).toBeDefined();
 			}
 			const ordinary = {
@@ -336,7 +359,7 @@ await resolveAwsCredentials({ profile: "probe" });
 				ENV: "production",
 				PYTHONPATH: "src:/opt/lib",
 				NODE_OPTIONS: '--max-old-space-size=4096 --require "/Applications/Some App/bootloader.js"',
-				BUN_OPTIONS: "--smol",
+				DYLD_LIBRARY_PATH: "/opt/lib",
 				EDITOR: "code --wait",
 				GIT_SSH: "ssh",
 			};

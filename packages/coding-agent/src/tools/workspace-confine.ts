@@ -11,6 +11,7 @@ import {
 	relativePathEscapesRoot,
 	standardizeMacOSPath,
 } from "@gajae-code/utils";
+import { selectsSpawnedCode } from "@gajae-code/utils/shell-config";
 import { GJC_DIR } from "../gjc-runtime/session-layout";
 
 /**
@@ -468,61 +469,34 @@ function confinedShellReadableLocation(candidate: string): string | undefined {
 }
 
 /**
- * Variables naming one file or directory that a program on the host takes credentials,
- * settings or startup code from. A relative value is refused too.
+ * Variables besides those of {@link selectsSpawnedCode} whose value names credentials,
+ * settings or a program for something that runs on the host.
  */
-const HOST_PATH_VARIABLES = [
+const HOST_VARIABLES = new Set([
+	"AWS_CONFIG_FILE",
+	"AWS_SHARED_CREDENTIALS_FILE",
+	"CLOUDSDK_CONFIG",
+	"EDITOR",
+	"GH_CONFIG_DIR",
+	"GIT_EDITOR",
+	"GOOGLE_APPLICATION_CREDENTIALS",
+	"NODE_PATH",
+	"SHELL",
+	"TMUX_TMPDIR",
+	"VISUAL",
+]);
+
+/** Of those, the ones that always hold one path, so a relative value is refused too. */
+const SINGLE_PATH_VARIABLES = new Set([
 	"AWS_CONFIG_FILE",
 	"AWS_SHARED_CREDENTIALS_FILE",
 	"BASH_ENV",
-	"BUN_INSPECT_PRELOAD",
 	"GH_CONFIG_DIR",
 	"GIT_CONFIG_GLOBAL",
 	"GOOGLE_APPLICATION_CREDENTIALS",
 	"PYTHONUSERBASE",
 	"ZDOTDIR",
-] as const;
-
-/**
- * Variables holding a path, or several separated by `:`, that a program loads code or
- * settings from. Only absolute paths count: these programs do not start in the root, and a
- * value may be a word, such as `ENV=production` or `GIT_SSH=ssh`.
- */
-const HOST_PATH_LIST_VARIABLES = [
-	"CLOUDSDK_CONFIG",
-	"DYLD_FALLBACK_FRAMEWORK_PATH",
-	"DYLD_FALLBACK_LIBRARY_PATH",
-	"DYLD_FRAMEWORK_PATH",
-	"DYLD_INSERT_LIBRARIES",
-	"DYLD_LIBRARY_PATH",
-	"ENV",
-	"GIT_ASKPASS",
-	"GIT_CONFIG_SYSTEM",
-	"GIT_EXEC_PATH",
-	"GIT_SSH",
-	"NODE_PATH",
-	"PERL5LIB",
-	"PYTHONHOME",
-	"PYTHONPATH",
-	"RUBYLIB",
-	"SHELL",
-	"SSH_ASKPASS",
-	"TMUX_TMPDIR",
-	"XDG_CONFIG_HOME",
-] as const;
-
-/** Variables holding a command line or options, in which a path can stand anywhere. */
-const HOST_COMMAND_VARIABLES = [
-	"BUN_OPTIONS",
-	"EDITOR",
-	"GIT_EDITOR",
-	"GIT_SSH_COMMAND",
-	"NODE_OPTIONS",
-	"VISUAL",
-] as const;
-
-/** Bun options that load code or settings. gjc's own helpers are Bun programs that start in the root. */
-const BUN_LOADING_OPTION = /(?:^|[\s"'])(?:-r|-c|--preload|--require|--import|--config|--cwd|--env-file)/;
+]);
 
 /**
  * Names that, directly beneath `/` on macOS, address a file by inode or change how links
@@ -757,22 +731,27 @@ export function confinedUserConfigRefusal(
 }
 
 /**
- * Whether a path in the command line `value` leads into the root. Quoting differs between
- * programs, so the text from every `/` on is tried as a path: what follows the path then only
- * lengthens its last name, which does not hide a directory above it. The single words are
- * tried as well, for a path that ends at a link or at the root.
+ * Whether a path in `value` leads into the root. The value may be a path, a list of them, or
+ * a command line, and programs quote and encode differently. So the text from every `/` on is
+ * tried as a path: what follows the path only lengthens its last name, which does not hide a
+ * directory above it. The single parts are tried as well, for a path that ends at a link or
+ * at the root. All of it is repeated without quoting characters and with `%20` and the like
+ * decoded.
  */
-function commandNamesRoot(root: string, value: string): boolean {
-	const tails = [...value.matchAll(/\//g)].map(match => value.slice(match.index));
-	const words = [...value.split(/["']/), ...value.split(/[\s=,"']+/)].flatMap(word => {
-		const start = word.indexOf(path.sep);
-		return start === -1 ? [] : [word.slice(start)];
+function valueNamesRoot(root: string, value: string): boolean {
+	const spellings = new Set([value, value.replace(/["'\\]/g, "")]);
+	for (const spelling of [...spellings]) {
+		spellings.add(
+			spelling.replace(/(?:%[0-9a-f]{2})+/gi, encoded => Buffer.from(encoded.replaceAll("%", ""), "hex").toString()),
+		);
+	}
+	return [...spellings].some(spelling => {
+		const tails = [...spelling.matchAll(/\//g)].map(match => spelling.slice(match.index));
+		const parts = [/:/, /["']/, /[\s=,"']+/].flatMap(separator =>
+			spelling.split(separator).flatMap(part => (part.includes("/") ? [part.slice(part.indexOf("/"))] : [])),
+		);
+		return [...new Set([...tails, ...parts])].some(candidate => reachesRoot(root, candidate));
 	});
-	return [...tails, ...words].some(candidate => reachesRoot(root, candidate));
-}
-
-function hostVariableRefusal(root: string, name: string, file: string): string {
-	return `--confine refused: ${name} (${file}) resolves, or may resolve, into the confined directory ${root}, where the model could change what programs outside the sandbox load or which credentials they use. Keep it outside ${root}, or unset ${name}.`;
 }
 
 /**
@@ -800,24 +779,25 @@ export function confinedHostEnvironmentRefusal(
 			return `--confine refused: ${program} is a link that resolves, or may resolve, into the confined directory ${root}, so the model could replace a program gjc runs outside the sandbox. Remove the link or its directory from PATH, and start again.`;
 		}
 	}
-	for (const name of HOST_PATH_VARIABLES) {
-		const file = env[name]?.trim();
-		if (!file) continue;
-		if (!path.isAbsolute(file)) {
-			return `--confine refused: ${name} (${file}) is relative, so what it names depends on the current directory. Write its full path.`;
+	for (const [name, variable] of Object.entries(env)) {
+		const value = variable?.trim();
+		if (!value || !(HOST_VARIABLES.has(name) || selectsSpawnedCode(name))) continue;
+		// gjc's own helpers start in the root before their sandbox applies. They are Bun
+		// programs, and the dynamic loader resolves a relative directory from there.
+		if (name === "BUN_OPTIONS" || name === "BUN_INSPECT_PRELOAD") {
+			return `--confine refused: ${name} (${value}) can make Bun load code, and gjc starts Bun programs in the confined directory ${root} before their sandbox applies. Unset ${name}.`;
 		}
-		if (reachesRoot(root, file)) return hostVariableRefusal(root, name, file);
-	}
-	for (const name of HOST_PATH_LIST_VARIABLES) {
-		const file = env[name]?.split(path.delimiter).find(part => path.isAbsolute(part) && reachesRoot(root, part));
-		if (file) return hostVariableRefusal(root, name, file);
-	}
-	for (const name of HOST_COMMAND_VARIABLES) {
-		const value = env[name];
-		if (value && commandNamesRoot(root, value)) return hostVariableRefusal(root, name, value);
-	}
-	if (env.BUN_OPTIONS && BUN_LOADING_OPTION.test(env.BUN_OPTIONS)) {
-		return `--confine refused: BUN_OPTIONS (${env.BUN_OPTIONS}) makes Bun load code or settings, and gjc starts Bun programs in the confined directory ${root} before their sandbox applies. Unset BUN_OPTIONS.`;
+		const paths = SINGLE_PATH_VARIABLES.has(name)
+			? [value]
+			: name.startsWith("DYLD_")
+				? value.split(path.delimiter)
+				: [];
+		if (paths.some(file => !path.isAbsolute(file))) {
+			return `--confine refused: ${name} (${value}) is relative, so what it names depends on the current directory. Write its full path.`;
+		}
+		if (valueNamesRoot(root, value)) {
+			return `--confine refused: ${name} (${value}) resolves, or may resolve, into the confined directory ${root}, where the model could change what programs outside the sandbox load or which credentials they use. Keep it outside ${root}, or unset ${name}.`;
+		}
 	}
 	return undefined;
 }
