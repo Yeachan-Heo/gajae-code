@@ -43,9 +43,13 @@ async function runNativeBuild(env: Record<string, string | undefined>, label: st
 	}
 
 	console.log(`Building natives [${label}]...`);
+	// Release staging can update the version sentinel before the first build.
+	const declaration = path.join(repoRoot, "packages/natives/native/index.d.ts");
+	const before = await Bun.file(declaration).bytes();
 	await $`bun --cwd=packages/natives run build`.cwd(repoRoot).env(env);
-	// Check every variant before a subsequent build can overwrite its declarations.
-	await $`git diff --exit-code -- packages/natives/native/index.d.ts`.cwd(repoRoot);
+	if (Buffer.compare(before, await Bun.file(declaration).bytes()) !== 0) {
+		throw new Error(`Native build [${label}] changed packages/natives/native/index.d.ts. Regenerate and commit it.`);
+	}
 }
 
 async function main(): Promise<void> {
