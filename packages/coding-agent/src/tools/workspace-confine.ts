@@ -3,7 +3,14 @@ import * as fs from "node:fs/promises";
 import path from "node:path";
 import { setAgentCliCwdGuard, setCredentialHelperCwd } from "@gajae-code/ai/agent-cli-cwd";
 import { confinedMkdirAll, confinedOpenRead, confinedUnlink, confinedWriteFileAtomic } from "@gajae-code/natives";
-import { getAgentDir, pathIsWithin, relativePathEscapesRoot, standardizeMacOSPath } from "@gajae-code/utils";
+import {
+	getAgentDir,
+	getConfigRootDir,
+	getTrustedHomeDir,
+	pathIsWithin,
+	relativePathEscapesRoot,
+	standardizeMacOSPath,
+} from "@gajae-code/utils";
 import { GJC_DIR } from "../gjc-runtime/session-layout";
 
 /**
@@ -474,15 +481,6 @@ const CREDENTIAL_FILE_VARIABLES = [
  */
 const MAGIC_PATH_NAMES = new Set([".vol", ".nofollow", ".resolve"]);
 
-function errorCode(run: () => unknown): string | undefined {
-	try {
-		run();
-		return undefined;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code ?? "UNKNOWN";
-	}
-}
-
 /**
  * The target of the link `name` in `directory`; `undefined` when `name` is no link or
  * nothing can be opened through it; `"unreadable"` when it may be a link the kernel follows
@@ -496,15 +494,20 @@ function linkTarget(directory: string, name: string): { target: string } | "unre
 	} catch {
 		// Decided below.
 	}
-	let isLink = false;
-	const failure = errorCode(() => {
-		isLink = fsSync.lstatSync(file).isSymbolicLink();
-	});
-	if (failure === undefined) return isLink ? "unreadable" : undefined;
-	if (failure === "ENOENT" || failure === "ENOTDIR") return undefined;
+	try {
+		return fsSync.lstatSync(file).isSymbolicLink() ? "unreadable" : undefined;
+	} catch (error) {
+		const { code } = error as NodeJS.ErrnoException;
+		if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+		if (code !== "EACCES") return "unreadable";
+	}
 	// In a directory this process cannot search, the kernel cannot look the name up either.
-	const searchable = errorCode(() => fsSync.accessSync(directory, fsSync.constants.X_OK));
-	return failure === "EACCES" && searchable === "EACCES" ? undefined : "unreadable";
+	try {
+		fsSync.accessSync(directory, fsSync.constants.X_OK);
+		return "unreadable";
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EACCES" ? undefined : "unreadable";
+	}
 }
 
 /** The real path of `target`, or `target` when it is missing; `realRoot` is recognized even where realpath is denied. */
@@ -524,8 +527,8 @@ function canonicalDirectory(target: string, realRoot: string): string {
 }
 
 /**
- * Whether resolving `target` from `base` looks up a name beneath `root`, or ends at the
- * root itself. The model can create or replace every such name, so a link there that leads
+ * Whether resolving the absolute path `target` looks up a name beneath `root`, or ends at
+ * the root itself. The model can create or replace every such name, so a link there that leads
  * out again counts too. With `allowControlDirectory`, names beneath the root's top-level
  * `.gjc`, which the model cannot change, do not count, but the walk goes on through them.
  *
@@ -533,7 +536,7 @@ function canonicalDirectory(target: string, realRoot: string): string {
  * directory is compared by its real path, because one directory has many spellings (case,
  * Unicode form, `/System/Volumes/Data`).
  */
-function looksUpNameInRoot(root: string, base: string, target: string, allowControlDirectory = false): boolean {
+function looksUpNameInRoot(root: string, target: string, allowControlDirectory = false): boolean {
 	const lexicalRoot = path.resolve(root);
 	const realRoot = canonicalDirectory(lexicalRoot, lexicalRoot);
 	const modelControls = (file: string) => {
@@ -542,7 +545,7 @@ function looksUpNameInRoot(root: string, base: string, target: string, allowCont
 		return !(allowControlDirectory && foldedComponents(relative)[0] === GJC_DIR);
 	};
 	const pending = target.split(path.sep).reverse();
-	let current = path.isAbsolute(target) ? path.sep : canonicalDirectory(path.resolve(base), realRoot);
+	let current: string = path.sep;
 	let links = 0;
 	while (pending.length > 0) {
 		const part = pending.pop()!;
@@ -569,14 +572,61 @@ function looksUpNameInRoot(root: string, base: string, target: string, allowCont
 	return modelControls(current);
 }
 
-/**
- * Whether `target` resolves into or through the root. Some readers apply `..` as text
- * first, and a relative path may be resolved from the root or from this process's directory.
- */
+/** Whether the absolute path `target` resolves into or through the root; some readers apply `..` as text first. */
 function reachesRoot(root: string, target: string): boolean {
-	const bases = path.isAbsolute(target) ? [root] : [root, process.cwd()];
-	return bases.some(base =>
-		[...new Set([target, path.resolve(base, target)])].some(spelling => looksUpNameInRoot(root, base, spelling)),
+	return [...new Set([target, path.resolve(target)])].some(spelling => looksUpNameInRoot(root, spelling));
+}
+
+/** Programs gjc itself starts by name on the host, also in a confined session. */
+const HOST_PROGRAMS = ["bun", "ffmpeg", "gh", "git", "node", "python", "python3", "sox", "tmux"] as const;
+
+/** Files in the home directory that gjc, or `tmux` when gjc starts it, takes commands or credentials from. */
+const HOME_CONFIG_FILES = [
+	".env",
+	".aws/config",
+	".aws/credentials",
+	".config/gcloud/application_default_credentials.json",
+	".config/opencode/opencode.json",
+	".config/tmux/tmux.conf",
+	".cursor/settings.json",
+	".gemini/settings.json",
+	".tmux.conf",
+] as const;
+
+/** The links directly in `directory` and in its immediate subdirectories. */
+function linksIn(directory: string, depth = 2): string[] {
+	let entries: fsSync.Dirent[];
+	try {
+		entries = fsSync.readdirSync(directory, { withFileTypes: true });
+	} catch {
+		return [];
+	}
+	return entries.flatMap(entry => {
+		const file = path.join(directory, entry.name);
+		if (entry.isSymbolicLink()) return [file];
+		return entry.isDirectory() && depth > 1 ? linksIn(file, depth - 1) : [];
+	});
+}
+
+/**
+ * Why the user's own configuration cannot serve a session confined to `root`, or
+ * `undefined`. A configuration file kept in a repository and linked from the home or agent
+ * directory is the model's to edit when that repository is the root, and gjc runs commands
+ * from it on the host.
+ */
+export function confinedUserConfigRefusal(
+	root: string,
+	agentDir: string = getAgentDir(),
+	home: string | undefined = getTrustedHomeDir(),
+): string | undefined {
+	const files = [
+		...HOME_CONFIG_FILES.map(file => path.join(home, file)),
+		...[...new Set([getConfigRootDir(), path.resolve(agentDir)])].flatMap(directory => linksIn(directory)),
+	];
+	const file = files.find(candidate => reachesRoot(root, candidate));
+	return (
+		file &&
+		`--confine refused: ${file} resolves, or may resolve, into the confined directory ${root}, where the model could change configuration that gjc uses outside the sandbox. Replace the link with a copy, or start gjc in another directory.`
 	);
 }
 
@@ -599,9 +649,20 @@ export function confinedHostEnvironmentRefusal(
 				: "is empty or relative";
 		return `--confine refused: the PATH entry ${JSON.stringify(entry)} ${problem}, so the model could replace programs gjc runs outside the sandbox. Remove it from PATH or write a full path outside the root (check an active virtual environment, your shell profile, and /etc/paths.d), and start again.`;
 	}
+	for (const directory of env.PATH?.split(path.delimiter) ?? []) {
+		for (const name of HOST_PROGRAMS) {
+			const program = path.join(directory, name);
+			if (linkTarget(directory, name) === undefined || !reachesRoot(root, program)) continue;
+			return `--confine refused: ${program} is a link that resolves, or may resolve, into the confined directory ${root}, so the model could replace a program gjc runs outside the sandbox. Remove the link or its directory from PATH, and start again.`;
+		}
+	}
 	for (const name of CREDENTIAL_FILE_VARIABLES) {
 		const file = env[name]?.trim();
-		if (!file || !reachesRoot(root, file)) continue;
+		if (!file) continue;
+		if (!path.isAbsolute(file)) {
+			return `--confine refused: ${name} (${file}) is relative, so the file it names depends on the current directory. Write its full path.`;
+		}
+		if (!reachesRoot(root, file)) continue;
 		return `--confine refused: ${name} (${file}) resolves, or may resolve, into the confined directory ${root}, where the model could change which credentials command gjc runs or which file it sends. Keep it outside ${root}.`;
 	}
 	return undefined;
@@ -642,7 +703,7 @@ export function confinedStorageRefusal(
 				: `--confine refused: the ${label} (${directory}) is inside the confined directory ${root}. Keep it outside ${root}, \`.gjc\` included.`;
 		}
 	}
-	if (looksUpNameInRoot(root, root, path.resolve(directory), allowControlDirectory)) {
+	if (looksUpNameInRoot(root, path.resolve(directory), allowControlDirectory)) {
 		return `--confine refused: the ${label} (${directory}) resolves, or may resolve, through the confined directory ${root}, where the model could redirect it. Keep it outside ${root}.`;
 	}
 	for (const candidate of candidates) {
@@ -662,7 +723,7 @@ export function confinedStorageRefusal(
  * explicit extension modules run on the unsandboxed host, so the model must not be able
  * to rewrite the files a session loads them from: they follow the CLI's placement rule
  * for `--mcp-config`. (A confined session loads no hook module at all.) Also applies
- * {@link confinedHostEnvironmentRefusal}.
+ * {@link confinedHostEnvironmentRefusal} and {@link confinedUserConfigRefusal}.
  */
 export function confinedStoragePlacementRefusal(
 	root: string,
@@ -676,7 +737,8 @@ export function confinedStoragePlacementRefusal(
 	},
 ): string | undefined {
 	// An open that skips this check must start no program by name.
-	const environmentRefusal = confinedHostEnvironmentRefusal(root);
+	const environmentRefusal =
+		confinedHostEnvironmentRefusal(root) ?? confinedUserConfigRefusal(root, placement.agentDir);
 	if (environmentRefusal) return environmentRefusal;
 	const rootRefusal = confinedRootRefusal(root);
 	if (rootRefusal) return rootRefusal;

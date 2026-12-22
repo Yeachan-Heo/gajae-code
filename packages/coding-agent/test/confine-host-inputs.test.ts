@@ -18,7 +18,12 @@ import { expandInternalUrls } from "../src/tools/bash-skill-urls";
 import { sandboxExecAvailable } from "../src/tools/confine-sandbox";
 import { confinedGlob, confineWalkWorkerArgv } from "../src/tools/confine-walk";
 import { runWithWorkspaceConfine } from "../src/tools/path-utils";
-import { confinedHostEnvironmentRefusal, hostCommandCwd, WorkspaceConfinement } from "../src/tools/workspace-confine";
+import {
+	confinedHostEnvironmentRefusal,
+	confinedUserConfigRefusal,
+	hostCommandCwd,
+	WorkspaceConfinement,
+} from "../src/tools/workspace-confine";
 import { runGhDefault } from "../src/utils/gh";
 import * as toolsManager from "../src/utils/tools-manager";
 import { handleYouTube } from "../src/web/scrapers/youtube";
@@ -305,19 +310,52 @@ await resolveAwsCredentials({ profile: "probe" });
 			const google = (file: string) => refusal({ PATH: "/usr/bin", GOOGLE_APPLICATION_CREDENTIALS: file });
 			expect(google(`${toSub}/../creds`)).toContain("GOOGLE");
 			expect(google("creds")).toContain("GOOGLE");
-			// Relative to this process's directory, not to the root.
-			const elsewhere = path.join(parent, "a", "b");
-			await fs.mkdir(elsewhere, { recursive: true });
-			const cwd = spyOn(process, "cwd").mockReturnValue(elsewhere);
-			try {
-				expect(google("../../root/creds")).toContain("GOOGLE");
-			} finally {
-				cwd.mockRestore();
-			}
+			expect(google("../elsewhere/creds")).toContain("is relative");
 			for (const name of ["AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "GOOGLE_APPLICATION_CREDENTIALS"]) {
 				expect(refusal({ PATH: "/usr/bin", [name]: path.join(root, "creds") })).toContain(name);
 				expect(refusal({ PATH: "/usr/bin", [name]: path.join(parent, "creds") })).toBeUndefined();
 			}
+		});
+	});
+
+	it("refuses user configuration and host programs linked into the root", async () => {
+		await withRoot(async (root, parent) => {
+			const home = path.join(parent, "home");
+			const agentDir = path.join(home, ".gjc", "agent");
+			const outside = path.join(parent, "outside");
+			await fs.mkdir(path.join(agentDir, "skills"), { recursive: true });
+			await fs.mkdir(outside);
+			const refusal = () => confinedUserConfigRefusal(root, agentDir, home);
+			await fs.writeFile(path.join(agentDir, "config.yml"), "");
+			await fs.symlink(outside, path.join(agentDir, "skills", "kept-elsewhere"));
+			expect(refusal()).toBeUndefined();
+			for (const file of [
+				".gjc/agent/models.yml",
+				".gjc/agent/skills/mine",
+				".aws/config",
+				".config/gcloud/application_default_credentials.json",
+				".tmux.conf",
+			]) {
+				const link = path.join(home, file);
+				await fs.mkdir(path.dirname(link), { recursive: true });
+				await fs.symlink(path.join(root, "dotfiles", path.basename(file)), link);
+				expect(refusal(), file).toContain(link);
+				await fs.unlink(link);
+			}
+			// A linked directory holds its files too.
+			await fs.rm(path.join(home, ".aws"), { recursive: true });
+			await fs.symlink(path.join(root, "aws"), path.join(home, ".aws"));
+			expect(refusal()).toContain(path.join(home, ".aws", "config"));
+
+			const programs = (name: string) =>
+				confinedHostEnvironmentRefusal(root, { PATH: `/usr/bin:${outside}/${name}` });
+			for (const name of ["tmux", "my-tool"]) {
+				await fs.mkdir(path.join(outside, name));
+				await fs.symlink(path.join(root, name), path.join(outside, name, name));
+			}
+			expect(programs("tmux")).toContain(path.join(outside, "tmux", "tmux"));
+			// Not started by gjc: a linked command of the project itself does not block the session.
+			expect(programs("my-tool")).toBeUndefined();
 		});
 	});
 
@@ -332,16 +370,11 @@ await resolveAwsCredentials({ profile: "probe" });
 				await fs.symlink("/usr/bin", path.join(root, "leads-out"));
 				const name = "d".repeat(200);
 				try {
-					for (const target of ["not-yet", "leads-out"]) {
-						for (const [index, command] of [
-							"chmod -h 000",
-							'chmod -h +a "everyone deny read,readattr"',
-						].entries()) {
-							const link = path.join(parent, `${target}-${index}`);
-							const made = run(`ln -s "$2" "$1" && ${command} "$1"`, link, path.join(root, target));
-							expect(made.exitCode, made.stderr.toString()).toBe(0);
-							expect(refusal(link), link).toContain("the PATH entry");
-						}
+					for (const [index, command] of ["chmod -h 000", 'chmod -h +a "everyone deny read,readattr"'].entries()) {
+						const link = path.join(parent, `unreadable-${index}`);
+						const made = run(`ln -s "$2" "$1" && ${command} "$1"`, link, path.join(root, "leads-out"));
+						expect(made.exitCode, made.stderr.toString()).toBe(0);
+						expect(refusal(link), link).toContain("the PATH entry");
 					}
 					// Nothing opens through a directory this process cannot search.
 					await fs.mkdir(path.join(parent, "closed", "bin"), { recursive: true });

@@ -173,6 +173,7 @@ import {
 	confinedHostEnvironmentRefusal,
 	confinedRootRefusal,
 	confinedStorageRefusal,
+	confinedUserConfigRefusal,
 	WorkspaceConfinement,
 } from "./tools/workspace-confine";
 import { getDisplayChangelogEntries, getInstalledVersionChangelogEntry, getNewEntries } from "./utils/changelog";
@@ -2691,7 +2692,8 @@ export function confineProjectEnvRefusal(
 export function confineLaunchEnvRefusal(): string | undefined {
 	return (
 		confineProjectEnvRefusal(process.env, startupProjectEnvSnapshot()) ??
-		confinedHostEnvironmentRefusal(process.cwd())
+		confinedHostEnvironmentRefusal(process.cwd()) ??
+		confinedUserConfigRefusal(process.cwd())
 	);
 }
 
