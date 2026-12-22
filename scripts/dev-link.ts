@@ -36,7 +36,7 @@ const targetDir = process.env.GJC_DEV_LINK_DIR ?? path.join(HOME, ".local", "bin
 const BUN_SHIM_VERSION = 5478;
 const MAX_BUN_SHIM_METADATA_BYTES = 64 * 1024;
 const MAX_BUN_SHIM_EXECUTABLE_BYTES = 1024 * 1024;
-const EXPECTED_WORKSPACE_WRAPPER = '#!/usr/bin/env -S bun --config=/dev/null\nimport { runCli } from "@gajae-code/coding-agent/cli";\n\nawait runCli(process.argv.slice(2));\n';
+const EXPECTED_WORKSPACE_WRAPPER = '#!/usr/bin/env -S bun --config=/dev/null --no-env-file\nimport { runCli } from "@gajae-code/coding-agent/cli";\n\nawait runCli(process.argv.slice(2));\n';
 const RECEIPT_VERSION = 1;
 
 function realpath(p: string): string | null {

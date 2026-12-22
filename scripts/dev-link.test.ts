@@ -70,7 +70,7 @@ async function workspaceFixture(): Promise<string> {
 	);
 	await Bun.write(
 		path.join(packageRoot, "bin", "gjc.js"),
-		'#!/usr/bin/env -S bun --config=/dev/null\nimport { runCli } from "@gajae-code/coding-agent/cli";\n\nawait runCli(process.argv.slice(2));\n',
+		'#!/usr/bin/env -S bun --config=/dev/null --no-env-file\nimport { runCli } from "@gajae-code/coding-agent/cli";\n\nawait runCli(process.argv.slice(2));\n',
 	);
 	await Bun.write(path.join(packageRoot, "src", "cli.ts"), "export {};\n");
 	await fs.mkdir(path.join(root, "node_modules", "@gajae-code"), { recursive: true });

@@ -1,4 +1,4 @@
-#!/usr/bin/env -S bun --config=/dev/null
+#!/usr/bin/env -S bun --config=/dev/null --no-env-file
 
 /** Inert CLI entry.
  *
