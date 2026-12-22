@@ -1550,19 +1550,19 @@ export class ModelSelectorComponent extends Container {
 				? this.#renderRoles(bodyWidth)
 				: [...this.#searchInput.render(bodyWidth), ...this.#listContainer.render(bodyWidth)]),
 		];
+		if (this.#scopedModels.length)
+			body.push(theme.fg("warning", truncateToWidth("Showing models from --models scope", bodyWidth)));
 		if (!roles && !this.#pendingActionItem && !this.#pendingThinkingChoice) {
 			const hint = this.#temporaryOnly ? "Enter switch · Alt+←/→ effort" : "Enter assign";
 			const picking = this.#assigningRole || this.#roleEditRequest;
 			const extra = this.#temporaryOnly ? "" : " · Ctrl+V image · Ctrl+R reasoning · Ctrl+P pin";
 			for (const line of this.#wrapHintText(
-				`${hint} · Esc ${picking ? "back" : "cancel"} · ↑↓ move · PgUp/PgDn page · @role filter${extra}`,
+				`${hint} · Esc ${picking ? "back" : "cancel"} · ↑↓ move · Tab next category · PgUp/PgDn page · @role filter${extra}`,
 				bodyWidth,
 			)) {
 				body.push(theme.fg("dim", line));
 			}
 		}
-		if (this.#scopedModels.length)
-			body.push(theme.fg("warning", truncateToWidth("Showing models from --models scope", bodyWidth)));
 		if (rail) {
 			const count = Math.max(6, body.length - 1);
 			const start = Math.max(
@@ -1623,14 +1623,16 @@ export class ModelSelectorComponent extends Container {
 			} else {
 				const searchFocused = !this.#browseFocused && !this.#pendingActionItem && !this.#pendingThinkingChoice;
 				const searchLines = this.#renderSearchLine(bodyWidth, searchFocused);
-				const footerLines = this.#browseFocused
-					? [...scopeLines, ...browseHintLines]
-					: [
-							...scopeLines,
-							...(this.#pendingActionItem || this.#pendingThinkingChoice
-								? this.#wrapHintText("↑↓ move · Enter select · Esc back", bodyWidth)
-								: this.#renderModelHintLines(bodyWidth)),
-						];
+				const hints = this.#browseFocused
+					? browseHintLines
+					: this.#pendingActionItem || this.#pendingThinkingChoice
+						? this.#wrapHintText("↑↓ move · Enter select · Esc back", bodyWidth)
+						: this.#renderModelHintLines(bodyWidth);
+				const footerBudget = Math.max(0, bodyHeight - headerLines.length - searchLines.length - 1);
+				const footerLines =
+					hints.length + scopeLines.length <= footerBudget
+						? [...scopeLines, ...hints]
+						: hints.slice(0, footerBudget);
 				const contentHeight = Math.max(
 					1,
 					bodyHeight - headerLines.length - searchLines.length - footerLines.length,
@@ -1666,7 +1668,7 @@ export class ModelSelectorComponent extends Container {
 	#renderModelHintLines(width: number): string[] {
 		const picking = this.#assigningRole || this.#roleEditRequest;
 		const tokens = [
-			...(this.#wideBrowser ? ["← Browse", "Tab/Shift+Tab next/prev"] : ["←/→ category"]),
+			...(this.#wideBrowser ? ["← Browse", "Tab/Shift+Tab next/prev"] : ["←/→ category", "Tab next category"]),
 			"↑↓ move",
 			"Enter assign",
 			`Esc ${picking ? "back" : "cancel"}`,
@@ -1864,7 +1866,7 @@ export class ModelSelectorComponent extends Container {
 
 	#renderRoleHintLines(width: number, image: boolean): string[] {
 		const tokens = [
-			...(this.#wideBrowser ? ["← Browse", "Tab/Shift+Tab next/prev"] : ["←/→ category"]),
+			...(this.#wideBrowser ? ["← Browse", "Tab/Shift+Tab next/prev"] : ["←/→ category", "Tab next category"]),
 			"↑↓ move",
 			"Enter pick",
 			image ? "f add alternative" : "f add retry",

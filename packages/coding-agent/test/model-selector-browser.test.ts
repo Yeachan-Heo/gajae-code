@@ -417,6 +417,16 @@ test("short terminals keep role validation and pinned comparisons visible", asyn
 	expect(models.raw().length).toBeLessThanOrEqual(16);
 });
 
+test("short scoped menus preserve Escape and narrow pickers advertise Tab", async () => {
+	const b = await browser(false, false, 0, 11);
+	b.press("\t", "\t", "\r");
+	expect(b.lines(32).at(-2)).toContain("Esc back");
+	for (const temporary of [true, false]) {
+		const picker = await browser(temporary);
+		expect(picker.render(80)).toContain("Tab next category");
+	}
+});
+
 test("wrapped keyboard hints end immediately above the border regardless of focus", async () => {
 	const b = await browser(false);
 	const footer = () => b.lines(110).at(-2);
