@@ -29,7 +29,8 @@ export interface AssistantBodiesOptions {
 }
 
 const changed = () => new Error("This answer has changed. Reload the conversation.");
-const fallbackKey = (messageId: string, index: number, hash: string): string => JSON.stringify([messageId, index, hash]);
+const fallbackKey = (messageId: string, index: number, hash: string): string =>
+	JSON.stringify([messageId, index, hash]);
 const utf8Bytes = (value: string): number => Buffer.byteLength(value, "utf8");
 
 /** A display projection only. Never cache raw SDK messages or grant copy/edit authority. */

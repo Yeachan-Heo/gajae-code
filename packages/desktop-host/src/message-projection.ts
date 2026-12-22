@@ -602,8 +602,7 @@ export function projectHistoryPage(
 		if (!visible(messages[index])) continue;
 		if (total++ < offset || full || page.length >= limit) continue;
 		const projected = project(messages[index], index, 32_000, redact, images, copy, calls.get(index), epoch)!;
-		let message =
-			projected.role === "assistant" && storeBody ? storeBody(projected) : projected;
+		let message = projected.role === "assistant" && storeBody ? storeBody(projected) : projected;
 		let size = bytes(message);
 		if (size > budget && message.blocks?.some(block => block.type === "image")) {
 			message = {

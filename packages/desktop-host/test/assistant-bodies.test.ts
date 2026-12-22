@@ -11,8 +11,7 @@ function answer(id: string, text: string, blocks?: DesktopMessage["blocks"]): De
 
 function readAll(bodies: AssistantBodies, sessionId: string, messageId: string, chunks: string[]): string {
 	let serialized = "";
-	for (const [index, hash] of chunks.entries())
-		serialized += bodies.read({ sessionId, messageId, index, hash }).text;
+	for (const [index, hash] of chunks.entries()) serialized += bodies.read({ sessionId, messageId, index, hash }).text;
 	return serialized;
 }
 
@@ -139,7 +138,9 @@ describe("AssistantBodies", () => {
 		const first = owner.project(answer("m", base)).bodyRef!.chunks;
 		owner.project(answer("m", `${base}!`));
 
-		expect(owner.read({ sessionId: "session-a", messageId: "m", index: 2, hash: first[2] }).text.length).toBeGreaterThan(0);
+		expect(
+			owner.read({ sessionId: "session-a", messageId: "m", index: 2, hash: first[2] }).text.length,
+		).toBeGreaterThan(0);
 		expectChanged(owner, { sessionId: "session-b", messageId: "m", index: 2, hash: first[2] });
 		expectChanged(other, { sessionId: "session-b", messageId: "m", index: 2, hash: first[2] });
 		expectChanged(nextEpoch, { sessionId: "session-a", messageId: "m", index: 2, hash: first[2] });
@@ -190,8 +191,7 @@ describe("AssistantBodies", () => {
 
 	test("keeps one previous history page readable and drops older pages", () => {
 		const bodies = new AssistantBodies("s", 1);
-		const page = (fill: string, ids: string[]) =>
-			ids.map(id => bodies.project(answer(id, fill.repeat(70_000))));
+		const page = (fill: string, ids: string[]) => ids.map(id => bodies.project(answer(id, fill.repeat(70_000))));
 		const page1 = page("a", ["p1-a", "p1-b"]);
 		bodies.retain(page1);
 		const page1Refs = page1.map(message => [message.id, message.bodyRef!.chunks] as const);

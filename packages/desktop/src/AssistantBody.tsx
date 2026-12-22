@@ -94,9 +94,7 @@ function applyBody(message: DesktopMessage, body: AssistantBodyPayload): Desktop
 function hasVisibleContent(message: DesktopMessage): boolean {
 	const blocks = message.blocks;
 	if (blocks) {
-		return blocks.some(
-			block => block.type === "image" || block.type === "image-unavailable" || !!block.text.trim(),
-		);
+		return blocks.some(block => block.type === "image" || block.type === "image-unavailable" || !!block.text.trim());
 	}
 	return !!message.text.trim();
 }
@@ -183,9 +181,7 @@ export function AssistantBody({
 	children: (message: DesktopMessage) => ReactNode;
 }) {
 	const bodyRef = message.bodyRef;
-	const identity = bodyRef
-		? `${bodyRef.sessionId}\u0000${message.id}\u0000${bodyRef.secretEpoch}\u0000${view}`
-		: "";
+	const identity = bodyRef ? `${bodyRef.sessionId}\u0000${message.id}\u0000${bodyRef.secretEpoch}\u0000${view}` : "";
 	const chunksKey = bodyRef ? bodyRef.chunks.join("\u0000") : "";
 
 	const [loaded, setLoaded] = useState<LoadedBody | null>(null);
@@ -290,12 +286,9 @@ export function AssistantBody({
 						drop();
 						pump();
 					}, BODY_REQUEST_TIMEOUT_MS);
-					void request<{ text: string }>(
-						"message.body",
-						{ sessionId, messageId, index, hash },
-						undefined,
-						{ signal: controller.signal },
-					)
+					void request<{ text: string }>("message.body", { sessionId, messageId, index, hash }, undefined, {
+						signal: controller.signal,
+					})
 						.then(result => {
 							if (!current()) return;
 							if (!result || typeof result.text !== "string") throw new Error(t("shell.requestFailed"));

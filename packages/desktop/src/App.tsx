@@ -71,6 +71,7 @@ import {
 	useRef,
 	useState,
 } from "react";
+import { AssistantBody } from "./AssistantBody";
 import {
 	AttachmentDropOverlay,
 	AttachmentList,
@@ -80,7 +81,6 @@ import {
 	desktopTransferFiles,
 	readyDesktopAttachments,
 } from "./AttachmentPicker";
-import { AssistantBody } from "./AssistantBody";
 import gajaeMark from "./assets/gajae-mark.png";
 import { BtwDialog } from "./BtwDialog";
 import {
@@ -783,7 +783,13 @@ export default function App() {
 	const sidebarId = useId();
 	const toggleSidebar = () => {
 		setPreviewSidebar(false);
-		requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(sidebarCollapsed ? '.desktop-sidebar .sidebar-toggle' : '.toolbar .sidebar-toggle')?.focus());
+		requestAnimationFrame(() =>
+			document
+				.querySelector<HTMLButtonElement>(
+					sidebarCollapsed ? ".desktop-sidebar .sidebar-toggle" : ".toolbar .sidebar-toggle",
+				)
+				?.focus(),
+		);
 		if (narrow) setNarrowExpanded(value => !value);
 		else setCompactSidebar(value => !value);
 	};
@@ -981,9 +987,11 @@ export default function App() {
 		if (!cardOverlay) return;
 		const card = document.getElementById(request.card === "review" ? reviewCardId : workPanelId);
 		if (!card) return;
-		const target = [...card.querySelectorAll<HTMLElement>(
-			"button:enabled, input:enabled, select:enabled, textarea:enabled, a[href], summary, [tabindex]",
-		)].find(element => element.tabIndex >= 0 && element.getClientRects().length > 0);
+		const target = [
+			...card.querySelectorAll<HTMLElement>(
+				"button:enabled, input:enabled, select:enabled, textarea:enabled, a[href], summary, [tabindex]",
+			),
+		].find(element => element.tabIndex >= 0 && element.getClientRects().length > 0);
 		(target ?? card).focus();
 	}, [cardOverlay, activeCard, selected, reviewCardId, workPanelId]);
 	const scopeError = (scope: string) => {
@@ -995,7 +1003,8 @@ export default function App() {
 	const project = snapshot?.projects.find(item => item.id === session?.projectId);
 	const connected = snapshot !== null && !fatal && recoveryReady;
 	const bodyView = sessionBodyView(session, connected);
-	const forkHistoryView = dialog === "fork" && session && dialogOwner === session.id ? historyPageView(session, connected) : "";
+	const forkHistoryView =
+		dialog === "fork" && session && dialogOwner === session.id ? historyPageView(session, connected) : "";
 	historyOwnerLiveRef.current = forkHistoryView;
 	/** The Providers dialog is its own native modal, so it stacks above Settings when opened there. */
 	const [providersOpen, setProvidersOpen] = useState(false);
@@ -1509,7 +1518,8 @@ export default function App() {
 			// Every crossing into a narrow window starts collapsed again.
 			setNarrowExpanded(false);
 			// Collapsing the sidebar must never strand focus on an inert control.
-			if (hadSidebarFocus) requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(".toolbar .sidebar-toggle")?.focus());
+			if (hadSidebarFocus)
+				requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(".toolbar .sidebar-toggle")?.focus());
 		};
 		media.addEventListener("change", update);
 		return () => media.removeEventListener("change", update);
@@ -1538,7 +1548,7 @@ export default function App() {
 				if (dialog || document.querySelector("dialog[open]")) return;
 				if (previewSidebar) {
 					setPreviewSidebar(false);
-					document.querySelector<HTMLButtonElement>('.toolbar .sidebar-toggle')?.focus();
+					document.querySelector<HTMLButtonElement>(".toolbar .sidebar-toggle")?.focus();
 					return;
 				}
 				if (activeCard !== null) {
@@ -1549,7 +1559,18 @@ export default function App() {
 		};
 		window.addEventListener("keydown", listener);
 		return () => window.removeEventListener("keydown", listener);
-	}, [dialog, closeDialog, menu, setDialog, clearProjectDrag, previewSidebar, activeCard, selected, workToggleId, reviewToggleId]);
+	}, [
+		dialog,
+		closeDialog,
+		menu,
+		setDialog,
+		clearProjectDrag,
+		previewSidebar,
+		activeCard,
+		selected,
+		workToggleId,
+		reviewToggleId,
+	]);
 
 	/**
 	 * A dialog paints its own top layer, so a menu left underneath would be invisible while still
@@ -2218,7 +2239,11 @@ export default function App() {
 		setForkEntryId("");
 		void run(`history:${sessionId}:${generation}`, async () => {
 			const value = await request<DesktopHistory>("history.get", { sessionId, offset: 0, limit: 500 });
-			if (dialogGeneration.current === generation && historyOwnerRef.current === owner && historyOwnerLiveRef.current === owner)
+			if (
+				dialogGeneration.current === generation &&
+				historyOwnerRef.current === owner &&
+				historyOwnerLiveRef.current === owner
+			)
 				setHistory(value);
 		});
 	};
@@ -2259,7 +2284,11 @@ export default function App() {
 				offset,
 				limit: 500,
 			});
-			if (dialogGeneration.current !== generation || historyOwnerRef.current !== owner || historyOwnerLiveRef.current !== owner)
+			if (
+				dialogGeneration.current !== generation ||
+				historyOwnerRef.current !== owner ||
+				historyOwnerLiveRef.current !== owner
+			)
 				return;
 			setHistory(previous =>
 				previous
@@ -2901,21 +2930,21 @@ export default function App() {
 				<FolderOpen size={16} aria-hidden="true" /> <span className="sidebar-label">{t("shell.openProject")}</span>
 			</Button>
 			<input
-					className="sidebar-search"
-					type="search"
-					value={sidebarFilter}
-					aria-label={t("shell.sidebarFilter")}
-					placeholder={t("shell.sidebarFilter")}
-					autoComplete="off"
-					spellCheck={false}
-					onChange={event => setSidebarFilter(event.target.value)}
-					onKeyDown={event => {
-						// Escape clears a search first; an empty field lets it reach the window's own Escape.
-						if (event.key !== "Escape" || !sidebarFilter) return;
-						event.preventDefault();
-						event.stopPropagation();
-						setSidebarFilter("");
-					}}
+				className="sidebar-search"
+				type="search"
+				value={sidebarFilter}
+				aria-label={t("shell.sidebarFilter")}
+				placeholder={t("shell.sidebarFilter")}
+				autoComplete="off"
+				spellCheck={false}
+				onChange={event => setSidebarFilter(event.target.value)}
+				onKeyDown={event => {
+					// Escape clears a search first; an empty field lets it reach the window's own Escape.
+					if (event.key !== "Escape" || !sidebarFilter) return;
+					event.preventDefault();
+					event.stopPropagation();
+					setSidebarFilter("");
+				}}
 			/>
 			{sidebarQuery &&
 				!(snapshot?.projects ?? []).some(
@@ -3518,7 +3547,8 @@ export default function App() {
 				data-floating={sidebarCollapsed || undefined}
 				data-preview={sidebarPreview || undefined}
 				onPointerMove={event => {
-					if (sidebarCollapsed && !previewSidebar && event.pointerType === "mouse" && !event.buttons) setPreviewSidebar(true);
+					if (sidebarCollapsed && !previewSidebar && event.pointerType === "mouse" && !event.buttons)
+						setPreviewSidebar(true);
 				}}
 				onPointerLeave={event => {
 					// Keep the preview live while keyboard focus is inside it or a dialog it opened owns focus.
@@ -3573,7 +3603,8 @@ export default function App() {
 								onClick={() => {
 									const opening = !review;
 									setCardSelection(previous => ({ ...previous, [selected]: opening ? "review" : null }));
-									cardFocusRequest.current = opening && cardOverlay ? { sessionId: selected, card: "review" } : null;
+									cardFocusRequest.current =
+										opening && cardOverlay ? { sessionId: selected, card: "review" } : null;
 								}}
 							>
 								<FileDiff size={15} aria-hidden="true" />
@@ -3591,7 +3622,8 @@ export default function App() {
 								onClick={() => {
 									const opening = !workOpen;
 									setCardSelection(previous => ({ ...previous, [selected]: opening ? "work" : null }));
-									cardFocusRequest.current = opening && cardOverlay ? { sessionId: selected, card: "work" } : null;
+									cardFocusRequest.current =
+										opening && cardOverlay ? { sessionId: selected, card: "work" } : null;
 								}}
 							>
 								<ListChecks size={15} aria-hidden="true" />

@@ -644,13 +644,26 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 			expect(ref.chunks.length).toBeGreaterThan(2);
 			let serialized = "";
 			for (const [index, hash] of ref.chunks.entries()) {
-				const part = await h.call<{ text: string }>("message.body", { sessionId: ref.sessionId, messageId: row.id, index, hash, history });
+				const part = await h.call<{ text: string }>("message.body", {
+					sessionId: ref.sessionId,
+					messageId: row.id,
+					index,
+					hash,
+					history,
+				});
 				serialized += part.text;
 			}
-			expect(JSON.parse(serialized)).toEqual({ text: `${first}\n${last}`, blocks: [
-				{ type: "text", text: first }, { type: "thinking", text: "do not copy thinking" }, { type: "text", text: last },
-			] });
-			await expect(h.call("message.body", { sessionId: ref.sessionId, messageId: row.id, index: 0, hash: "stale", history })).rejects.toThrow("answer has changed");
+			expect(JSON.parse(serialized)).toEqual({
+				text: `${first}\n${last}`,
+				blocks: [
+					{ type: "text", text: first },
+					{ type: "thinking", text: "do not copy thinking" },
+					{ type: "text", text: last },
+				],
+			});
+			await expect(
+				h.call("message.body", { sessionId: ref.sessionId, messageId: row.id, index: 0, hash: "stale", history }),
+			).rejects.toThrow("answer has changed");
 		};
 		await checkBody(answer, false);
 		const history = await h.call<DesktopHistory>("history.get", { sessionId: h.source.id });

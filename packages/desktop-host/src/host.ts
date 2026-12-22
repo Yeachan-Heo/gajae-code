@@ -75,6 +75,7 @@ import type {
 	DesktopActivityRef,
 	DesktopActivityScope,
 } from "./activity-protocol";
+import { AssistantBodies } from "./assistant-bodies";
 import { prepareDesktopAttachmentInput } from "./attachment-input";
 import { createDesktopBtwController, type DesktopBtwController } from "./btw-controls";
 import { DesktopComposerCompletion, readDesktopCompletionInput } from "./composer-completion";
@@ -112,7 +113,6 @@ import {
 	requireAppliedPreference,
 } from "./preferences-controls";
 import type { DesktopPreferenceOutcome, DesktopPreferenceResult } from "./preferences-protocol";
-import { AssistantBodies } from "./assistant-bodies";
 import { PromptRevisions } from "./prompt-revisions";
 import type {
 	DesktopActivityUpdate,
@@ -1633,9 +1633,7 @@ export class DesktopHost {
 				return this.#answerStore(owner, id, true).read(params);
 			}
 		}
-		const owner = !this.#writable(metadata)
-			? this.#readOnly.get(id)
-			: this.#live.get(id) ?? this.#readOnly.get(id);
+		const owner = !this.#writable(metadata) ? this.#readOnly.get(id) : (this.#live.get(id) ?? this.#readOnly.get(id));
 		if (!owner) throw new Error("Session not open");
 		// An unrecorded history reference is stale; it never falls back to the current owner's store.
 		if (typeof messageId === "string" && typeof hash === "string") {

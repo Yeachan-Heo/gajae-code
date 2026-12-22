@@ -229,7 +229,7 @@ describe("desktop message projection", () => {
 		expect(many.truncated).toBeUndefined();
 
 		const maximum = 8 * 1024 * 1024;
-		const body = `${'a'.repeat(maximum)}끝`;
+		const body = `${"a".repeat(maximum)}끝`;
 		const seen: string[] = [];
 		const [message] = projectMessages(
 			[
@@ -249,8 +249,8 @@ describe("desktop message projection", () => {
 		);
 		expect(seen).toEqual([body, body]);
 		expect(message?.blocks).toEqual([
-			{ type: "thinking", text: `${'a'.repeat(maximum)}[끝]` },
-			{ type: "text", text: `${'a'.repeat(maximum)}[끝]` },
+			{ type: "thinking", text: `${"a".repeat(maximum)}[끝]` },
+			{ type: "text", text: `${"a".repeat(maximum)}[끝]` },
 		]);
 		expect(message?.truncated).toBeUndefined();
 	});
@@ -275,12 +275,7 @@ describe("desktop message projection", () => {
 			undefined,
 			store,
 		);
-		expect(projected.map(message => message.text)).toEqual([
-			"질문",
-			"[stored:1:]",
-			"[stored:2:]",
-			"도구 결과",
-		]);
+		expect(projected.map(message => message.text)).toEqual(["질문", "[stored:1:]", "[stored:2:]", "도구 결과"]);
 		expect(received).toEqual([
 			{ id: "2:", text: completed, blocks: undefined },
 			{ id: "1:", text: streamed, blocks: undefined },
@@ -323,20 +318,13 @@ describe("desktop message projection", () => {
 		};
 		const fitted = fitMessages([large, short, user], 200, store);
 		expect(stored).toEqual([large]);
-		expect(fitted.messages).toEqual([
-			{ id: "0:", role: "assistant", text: "[stored]" },
-			short,
-			user,
-		]);
+		expect(fitted.messages).toEqual([{ id: "0:", role: "assistant", text: "[stored]" }, short, user]);
 		expect(fitted.truncated).toBe(false);
 
 		stored.length = 0;
 		const display = fitDisplay([large], [user], 200, store);
 		expect(stored).toEqual([large]);
-		expect(display.messages).toEqual([
-			{ id: "0:", role: "assistant", text: "[stored]" },
-			user,
-		]);
+		expect(display.messages).toEqual([{ id: "0:", role: "assistant", text: "[stored]" }, user]);
 		expect(display.truncated).toBe(false);
 	});
 
@@ -702,7 +690,12 @@ describe("desktop message projection", () => {
 		const stored: DesktopMessage[] = [];
 		const store = (projected: DesktopMessage): DesktopMessage => {
 			stored.push(projected);
-			return { ...projected, text: "", blocks: undefined, bodyRef: { sessionId: "session", secretEpoch: 0, chunks: ["hash"] } };
+			return {
+				...projected,
+				text: "",
+				blocks: undefined,
+				bodyRef: { sessionId: "session", secretEpoch: 0, chunks: ["hash"] },
+			};
 		};
 		const first = projectMessages([message], redact, 500_000, copy, store);
 		const second = projectMessages([message], redact, 500_000, copy, store);
@@ -756,9 +749,7 @@ describe("desktop message projection", () => {
 		expect(redactions).toBe(1);
 
 		block.text = `secret-one secret-two ${"y".repeat(70_000)}`;
-		expect(projectMessages([message], redact, 500_000, copy)[0]?.text).toBe(
-			`[one] secret-two ${"y".repeat(70_000)}`,
-		);
+		expect(projectMessages([message], redact, 500_000, copy)[0]?.text).toBe(`[one] secret-two ${"y".repeat(70_000)}`);
 		expect(redactions).toBe(2);
 
 		secrets.add("secret-two");

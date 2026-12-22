@@ -135,12 +135,9 @@ test("bridge owns each in-flight ID through duplicate admission, fast frames and
 
 		// Aborting releases the pending ID at once and ignores late responses and late write failures.
 		const abort = new AbortController();
-		const cancelled = request<string>(
-			"session.rename",
-			{ sessionId: "owned", name: "cancelled" },
-			"cancelled-id",
-			{ signal: abort.signal },
-		);
+		const cancelled = request<string>("session.rename", { sessionId: "owned", name: "cancelled" }, "cancelled-id", {
+			signal: abort.signal,
+		});
 		void cancelled.catch(() => {});
 		await waitForWrites(6);
 		abort.abort();
