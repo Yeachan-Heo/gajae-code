@@ -1115,8 +1115,23 @@ export class ToolExecutionComponent extends Container {
 		return sanitizeStatusLineText(this.#toolLabel);
 	}
 
-	renderTranscriptStatus(width: number): string {
-		return theme.fg("dim", truncateToWidth(`${this.#transcriptLabel()} running…`, width));
+	renderTranscriptStatus(width: number, rendered: readonly string[] = []): string {
+		// Summarize the existing visible card, not raw arguments or hidden output.
+		// Keep both the call and progress observable before the provider finishes.
+		const status = `${this.#transcriptLabel()} running…`;
+		const details: string[] = [];
+		for (const line of rendered) {
+			if (TERMINAL.isImageLine(line)) continue;
+			const text = Bun.stripANSI(line).trim();
+			if (!text.startsWith("│") || !text.endsWith("│")) continue;
+			const detail = sanitizeStatusLineText(text.slice(1, -1).trim());
+			if (detail) details.push(detail);
+			if (details.length === 2) break;
+		}
+		const available = width - Bun.stringWidth(status) - 3 * details.length;
+		if (!details.length || available < details.length) return theme.fg("dim", truncateToWidth(status, width));
+		const budget = Math.floor(available / details.length);
+		return theme.fg("dim", [status, ...details.map(text => truncateToWidth(text, budget))].join(" · "));
 	}
 
 	deferTranscriptResult(append: (start: Component) => void): void {

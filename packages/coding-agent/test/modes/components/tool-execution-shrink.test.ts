@@ -206,7 +206,13 @@ describe("tool completion compacts the pinned TUI", () => {
 				await terminal.waitForRender();
 
 				const running = combined();
-				expect(running).toEqual([...shortConversation, ...followUp, "bash running…", "editor", "footer"]);
+				expect(running).toEqual([
+					...shortConversation,
+					...followUp,
+					"bash running… · $ printf output",
+					"editor",
+					"footer",
+				]);
 
 				tool.updateResult({ content: [{ type: "text", text: "bash-finished-ok" }] }, false);
 				tui.requestRender();
@@ -458,7 +464,12 @@ describe("tool completion compacts the pinned TUI", () => {
 
 				expect(toolA.render(80).length + toolB.render(80).length).toBeGreaterThan(tui.getLiveTranscriptRowBudget());
 				const viewport = plain(terminal.getViewport());
-				expect(viewport.slice(-4)).toEqual(["bash running…", "custom-tool running…", "editor", "footer"]);
+				expect(viewport.slice(-4)).toEqual([
+					expect.stringMatching(/^bash running… · \$ printf a · /),
+					"custom-tool running…",
+					"editor",
+					"footer",
+				]);
 				const scrollBuffer = plain(terminal.getScrollBuffer());
 				expect(scrollBuffer.filter(line => line.startsWith("history-"))).toEqual(history);
 				expect(scrollBuffer.some(line => line.includes("stream-"))).toBe(false);
@@ -510,9 +521,14 @@ describe("tool completion compacts the pinned TUI", () => {
 						tui.getLiveTranscriptRowBudget(),
 					);
 					const viewport = leftLane(plain(terminal.getViewport()));
-					expect(viewport.slice(-4)).toEqual(["bash running…", "custom-tool running…", "editor", "footer"]);
-					expect(viewport).toContain("bash running…");
-					expect(viewport).toContain("custom-tool running…");
+					expect(viewport.slice(-4)).toEqual([
+						expect.stringMatching(/^bash running… · \$ printf a · /),
+						"custom-tool running…",
+						"editor",
+						"footer",
+					]);
+					expect(viewport.filter(line => line.startsWith("bash running…"))).toHaveLength(1);
+					expect(viewport.filter(line => line.startsWith("custom-tool running…"))).toHaveLength(1);
 					const scrollBuffer = plain(terminal.getScrollBuffer());
 					expect(
 						scrollBuffer

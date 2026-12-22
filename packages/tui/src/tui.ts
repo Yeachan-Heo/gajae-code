@@ -321,7 +321,7 @@ export interface Component {
 	/** Freeze a running preview to a stable start row when later content needs to scroll past it. */
 	deferTranscriptResult?(appendResult: (start: Component) => void): void;
 	/** Single-row substitute when a preview would obscure durable history. */
-	renderTranscriptStatus?(width: number): string;
+	renderTranscriptStatus?(width: number, rendered: readonly string[]): string;
 
 	/**
 	 * Optional handler for keyboard input when component has focus
@@ -464,7 +464,7 @@ export function renderComponentWithViewportAnchors(component: Component, width: 
 	const lines = component.render(width);
 	const result: ViewportAnchorRender = { lines, anchors: lines.map(() => null) };
 	if (component.renderTranscriptStatus && component.isTranscriptSettled?.() === false) {
-		result.preview = { start: 0, compact: [component.renderTranscriptStatus(width)] };
+		result.preview = { start: 0, compact: [component.renderTranscriptStatus(width, lines)] };
 	}
 	return result;
 }
