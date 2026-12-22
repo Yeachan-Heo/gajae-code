@@ -1,5 +1,5 @@
 import { theme } from "../theme/theme";
 
 export function modelCursor(): string {
-	return theme.getSymbolPreset() === "ascii" ? ">" : "›";
+	return theme.cursorOverride ?? (theme.getSymbolPreset() === "ascii" ? ">" : "›");
 }

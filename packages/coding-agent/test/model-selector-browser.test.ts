@@ -6,7 +6,7 @@ import {
 	ModelSelectorComponent,
 	type ModelSelectorSelection,
 } from "@gajae-code/coding-agent/modes/components/model-selector";
-import { setThemeInstance, theme } from "@gajae-code/coding-agent/modes/theme/theme";
+import { setThemeInstance, Theme, theme } from "@gajae-code/coding-agent/modes/theme/theme";
 import { type TUI, visibleWidth } from "@gajae-code/tui";
 import { loadTestTheme } from "./helpers/test-theme";
 
@@ -415,6 +415,16 @@ test("short terminals keep role validation and pinned comparisons visible", asyn
 	expect(models.render()).toContain("Pinned comparison:");
 	expect(models.render()).toContain("Current:");
 	expect(models.raw().length).toBeLessThanOrEqual(16);
+});
+
+test("explicit nav.cursor overrides the slim cursor on both panes", async () => {
+	const palette = theme.getSvgPalette() as ConstructorParameters<typeof Theme>[0] &
+		ConstructorParameters<typeof Theme>[1];
+	setThemeInstance(new Theme(palette, palette, theme.getColorMode(), "unicode", { "nav.cursor": "◆" }));
+	const b = await browser(false);
+	expect(b.render()).toContain("◆  DEFAULT");
+	b.press(KEY.left);
+	expect(b.render()).toContain("◆ Roles");
 });
 
 test("short scoped menus preserve Escape and narrow pickers advertise Tab", async () => {
