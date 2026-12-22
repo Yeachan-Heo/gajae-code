@@ -14,6 +14,7 @@ import patchDescription from "../prompts/tools/patch.md" with { type: "text" };
 import replaceDescription from "../prompts/tools/replace.md" with { type: "text" };
 import type { ToolSession } from "../tools";
 import { assertEditableFile } from "../tools/auto-generated-guard";
+import { assertRealpathInsideActiveWorkspace, assertWritableInsideActiveWorkspace } from "../tools/path-utils";
 import { resolvePlanPath } from "../tools/plan-mode-guard";
 import { VimTool, vimSchema } from "../tools/vim";
 import { type EditMode, resolveEditMode, resolveForcedEnvEditMode } from "../utils/edit-mode";
@@ -175,7 +176,9 @@ function createEditWritethrough(session: ToolSession): WritethroughCallback {
 type PatchGuardFailure = { path: string; errorText: string };
 
 /**
- * Refuse a generated source or rename destination before any entry writes.
+ * Refuse a generated source or rename destination, or a path a confined session may
+ * not change (a move out of `.gjc` would otherwise write its destination first), before
+ * any entry writes.
  * A single entry still throws. Several entries return the per-entry errors
  * the patch aggregators already use, and the caller writes nothing.
  */
@@ -190,11 +193,15 @@ async function collectPatchGuardFailures(
 		signal?.throwIfAborted();
 		try {
 			const resolvedPath = resolvePlanPath(session, entry.path);
+			await assertRealpathInsideActiveWorkspace(resolvedPath);
+			await assertWritableInsideActiveWorkspace(resolvedPath, false);
 			await assertEditableFile(resolvedPath, entry.path, session.settings);
 			signal?.throwIfAborted();
 			if (!entry.rename) continue;
 			const resolvedRename = resolvePlanPath(session, entry.rename);
+			await assertRealpathInsideActiveWorkspace(resolvedRename);
 			if (resolvedRename === resolvedPath) continue;
+			await assertWritableInsideActiveWorkspace(resolvedRename, true);
 			await assertEditableFile(resolvedRename, entry.rename, session.settings);
 			signal?.throwIfAborted();
 		} catch (err) {

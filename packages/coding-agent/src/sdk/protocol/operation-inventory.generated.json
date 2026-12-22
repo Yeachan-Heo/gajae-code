@@ -4798,6 +4798,17 @@
 		}
 	},
 	{
+		"sourceId": "agent_session:refreshHostTools",
+		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
+		"sourceKind": "agent_session",
+		"decision": "exclude",
+		"rationale": "internal SDK host-tool provider installation seam backed by host_tools reverse leases; not an independent public SDK control operation",
+		"exclusionMetadata": {
+			"adapterMappings": "not_applicable",
+			"testIds": "not_applicable"
+		}
+	},
+	{
 		"sourceId": "agent_session:refreshGjcSubskillTools",
 		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
 		"sourceKind": "agent_session",

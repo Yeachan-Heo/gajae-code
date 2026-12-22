@@ -8,7 +8,7 @@ import { type Theme, theme } from "../modes/theme/theme";
 import lspDescription from "../prompts/tools/lsp.md" with { type: "text" };
 import type { ToolSession } from "../tools";
 import { FileWriteNotPublishedError, writeFileAtomically } from "../tools/atomic-file-write";
-import { formatPathRelativeToCwd, resolveToCwd } from "../tools/path-utils";
+import { formatPathRelativeToCwd, getActiveWorkspaceConfinement, resolveToCwd } from "../tools/path-utils";
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
 import { clampTimeout } from "../tools/tool-timeouts";
 import {
@@ -772,17 +772,33 @@ async function writeNoop(
 	file?: BunFile,
 	localProtocolOptions?: LocalProtocolOptions,
 ): Promise<FileDiagnosticsResult | undefined> {
-	if (file !== undefined) {
-		await file.write(content);
-		return undefined;
-	}
-	await writeFileAtomically(dst, content, { localProtocolOptions });
+	await publishWritethroughContent(dst, content, file, localProtocolOptions);
 	return undefined;
 }
 
 /** Create the non-LSP writer with the originating session's local-root context. */
 export function createNoopWritethrough(localProtocolOptions?: LocalProtocolOptions): WritethroughCallback {
 	return async (dst, content, _signal, file) => await writeNoop(dst, content, file, localProtocolOptions);
+}
+
+/**
+ * Publish writethrough bytes. A `--confine` session writes through a
+ * descriptor-pinned walk beneath its root, so a parent swapped for a symlink
+ * after the tool's path check cannot redirect the write outside that root.
+ */
+async function publishWritethroughContent(
+	dst: string,
+	content: string,
+	file?: BunFile,
+	localProtocolOptions?: LocalProtocolOptions,
+): Promise<void> {
+	const confinement = getActiveWorkspaceConfinement();
+	if (confinement) {
+		await confinement.writeFile(dst, content);
+		return;
+	}
+	if (file !== undefined) await file.write(content);
+	else await writeFileAtomically(dst, content, { localProtocolOptions });
 }
 
 interface PendingWritethrough {
@@ -1006,8 +1022,7 @@ async function runLspWritethrough(
 	let publishedContent = false;
 	const writeContent = async (value: string) => {
 		try {
-			if (file !== undefined) await file.write(value);
-			else await writeFileAtomically(dst, value, { localProtocolOptions: options.localProtocolOptions });
+			await publishWritethroughContent(dst, value, file, options.localProtocolOptions);
 			publishedContent = true;
 		} catch (error) {
 			if (error instanceof FileWriteNotPublishedError) {
