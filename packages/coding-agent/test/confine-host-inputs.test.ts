@@ -23,6 +23,7 @@ import {
 	confinedUserConfigRefusal,
 	hostCommandCwd,
 	WorkspaceConfinement,
+	writeUserFileOutsideSandbox,
 } from "../src/tools/workspace-confine";
 import { openInEditor } from "../src/utils/external-editor";
 import { runGhDefault } from "../src/utils/gh";
@@ -259,6 +260,25 @@ await resolveAwsCredentials({ profile: "probe" });
 		});
 	});
 
+	it("exports inside the root only, however the model rearranges its directories", async () => {
+		await withRoot(async (root, parent) => {
+			const outside = path.join(parent, "outside");
+			await fs.mkdir(outside);
+			await fs.writeFile(path.join(outside, "session.html"), "mine");
+			await fs.symlink(outside, path.join(root, "reports"));
+			await fs.symlink(path.join(root, "reports"), path.join(parent, "into-root"));
+			const write = (file: string) => fs.writeFile(file, "export");
+			const exportTo = (file: string) => writeUserFileOutsideSandbox(root, file, write);
+			await expect(exportTo(path.join(root, "reports", "session.html"))).rejects.toThrow("outside the confined");
+			await expect(exportTo(path.join(parent, "into-root", "session.html"))).rejects.toThrow("leads through");
+			expect(await fs.readFile(path.join(outside, "session.html"), "utf8")).toBe("mine");
+			await exportTo(path.join(root, "docs", "session.html"));
+			expect(await fs.readFile(path.join(root, "docs", "session.html"), "utf8")).toBe("export");
+			await exportTo(path.join(outside, "other.html"));
+			expect(await fs.readFile(path.join(outside, "other.html"), "utf8")).toBe("export");
+		});
+	});
+
 	it("refuses an environment that takes host programs or credential files from the root", async () => {
 		await withRoot(async (root, parent) => {
 			const outside = path.join(parent, "bin");
@@ -328,13 +348,14 @@ await resolveAwsCredentials({ profile: "probe" });
 			}
 			const google = (file: string) => refusal({ PATH: "/usr/bin", GOOGLE_APPLICATION_CREDENTIALS: file });
 			expect(google(`${toSub}/../creds`)).toContain("GOOGLE");
-			expect(google("../elsewhere/creds")).toContain("is relative");
+			expect(google("../elsewhere/creds")).toContain("the relative path");
 			for (const [name, value] of [
 				["PYTHONPATH", `/opt/lib:${root}`],
 				["NODE_OPTIONS", `--max-old-space-size=4096 --require=${root}/hook.js`],
 				["BUN_OPTIONS", "--tsconfig-override=./tsconfig.json"],
 				["BUN_INSPECT_PRELOAD", "/opt/hook.js"],
 				["DYLD_LIBRARY_PATH", "/opt/lib:lib"],
+				["NODE_PATH", "lib"],
 				["npm_config_node_options", `--import=file://${root}/hook.mjs`],
 				["NODE_OPTIONS", `-r${root}/hook.js`],
 				["NODE_OPTIONS", `--require ${toSub}`],
@@ -359,7 +380,9 @@ await resolveAwsCredentials({ profile: "probe" });
 				ENV: "production",
 				PYTHONPATH: "src:/opt/lib",
 				NODE_OPTIONS: '--max-old-space-size=4096 --require "/Applications/Some App/bootloader.js"',
-				DYLD_LIBRARY_PATH: "/opt/lib",
+				DYLD_LIBRARY_PATH: "/opt/lib:",
+				PERL5LIB: Array.from({ length: 40 }, (_, index) => path.join(parent, `site-packages-${index}`)).join(":"),
+				NODE_PATH: Array(40).fill(parent).join(":"),
 				EDITOR: "code --wait",
 				GIT_SSH: "ssh",
 			};

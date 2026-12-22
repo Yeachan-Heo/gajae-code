@@ -1,5 +1,6 @@
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import path from "node:path";
 import { setAgentCliCwdGuard, setCredentialHelperCwd } from "@gajae-code/ai/agent-cli-cwd";
 import { confinedMkdirAll, confinedOpenRead, confinedUnlink, confinedWriteFileAtomic } from "@gajae-code/natives";
@@ -475,6 +476,7 @@ function confinedShellReadableLocation(candidate: string): string | undefined {
 const HOST_VARIABLES = new Set([
 	"AWS_CONFIG_FILE",
 	"AWS_SHARED_CREDENTIALS_FILE",
+	"BUN_RUNTIME_TRANSPILER_CACHE_PATH",
 	"CLOUDSDK_CONFIG",
 	"EDITOR",
 	"GH_CONFIG_DIR",
@@ -482,11 +484,14 @@ const HOST_VARIABLES = new Set([
 	"GOOGLE_APPLICATION_CREDENTIALS",
 	"NODE_PATH",
 	"SHELL",
+	"TEMP",
+	"TMP",
+	"TMPDIR",
 	"TMUX_TMPDIR",
 	"VISUAL",
 ]);
 
-/** Of those, the ones that always hold one path, so a relative value is refused too. */
+/** Of the variables checked, the ones that always hold one path, so a relative value is refused too. */
 const SINGLE_PATH_VARIABLES = new Set([
 	"AWS_CONFIG_FILE",
 	"AWS_SHARED_CREDENTIALS_FILE",
@@ -516,12 +521,13 @@ function searchDenied(directory: string): boolean {
 }
 
 /**
- * The target of the link `name` in `directory`; `undefined` when `name` is no link or
- * nothing can be opened through it; `"unreadable"` when it may be a link the kernel follows
- * but this process cannot read. The kernel needs no read permission on a link, and it
- * follows short relative links into directories whose full path is too long to look up.
+ * What `name` in `directory` is to a path walk: the target of a link, `"other"` for a name
+ * that exists and is no link, `"missing"` when nothing can be opened through it, or
+ * `"unreadable"` when it may be a link the kernel follows but this process cannot read. The
+ * kernel needs no read permission on a link, and it follows short relative links into
+ * directories whose full path is too long to look up.
  */
-function linkTarget(directory: string, name: string): { target: string } | "unreadable" | undefined {
+function lookUpName(directory: string, name: string): { target: string } | "other" | "missing" | "unreadable" {
 	const file = path.join(directory, name);
 	try {
 		return { target: fsSync.readlinkSync(file) };
@@ -529,13 +535,12 @@ function linkTarget(directory: string, name: string): { target: string } | "unre
 		// Decided below.
 	}
 	try {
-		return fsSync.lstatSync(file).isSymbolicLink() ? "unreadable" : undefined;
+		return fsSync.lstatSync(file).isSymbolicLink() ? "unreadable" : "other";
 	} catch (error) {
 		const { code } = error as NodeJS.ErrnoException;
-		if (code === "ENOENT" || code === "ENOTDIR") return undefined;
-		if (code !== "EACCES") return "unreadable";
+		if (code === "ENOENT" || code === "ENOTDIR") return "missing";
+		return code === "EACCES" && searchDenied(directory) ? "missing" : "unreadable";
 	}
-	return searchDenied(directory) ? undefined : "unreadable";
 }
 
 /** The real path of `target`, or `target` when it is missing; `realRoot` is recognized even where realpath is denied. */
@@ -586,9 +591,12 @@ function looksUpNameInRoot(root: string, target: string, allowControlDirectory =
 		const next = path.join(current, part);
 		// Passing through the root itself is fine; ending there is judged below.
 		if (next !== realRoot && modelControls(next)) return true;
-		const link = linkTarget(current, part);
+		const link = lookUpName(current, part);
 		if (link === "unreadable") return true;
-		if (link === undefined) {
+		// Nothing opens beyond a missing name. One in the root may still be created, also by gjc
+		// beneath `.gjc`, so only one outside ends the walk.
+		if (link === "missing" && relativePathEscapesRoot(path.relative(realRoot, next))) return false;
+		if (link === "missing" || link === "other") {
 			current = canonicalDirectory(next, realRoot);
 			continue;
 		}
@@ -603,6 +611,37 @@ function looksUpNameInRoot(root: string, target: string, allowControlDirectory =
 /** Whether the absolute path `target` resolves into or through the root; some readers apply `..` as text first. */
 function reachesRoot(root: string, target: string): boolean {
 	return [...new Set([target, path.resolve(target)])].some(spelling => looksUpNameInRoot(root, spelling));
+}
+
+/**
+ * Write a file the user, not the model, asked gjc to create, such as an export. A path in the
+ * root goes through the pinned walk, because the model may have replaced a directory on it
+ * with a link. An outside path must not lead back through the root.
+ */
+export async function writeUserFileOutsideSandbox(
+	root: string,
+	file: string,
+	write: (file: string) => Promise<void>,
+): Promise<void> {
+	const confinement = WorkspaceConfinement.forRoot(root);
+	const output = path.resolve(file);
+	if (confinement.escapes(output)) {
+		if (reachesRoot(root, output)) {
+			throw new Error(
+				`The path leads through the confined session root (${root}), where the model could redirect it: ${file}`,
+			);
+		}
+		await write(output);
+		return;
+	}
+	const directory = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-confined-write-"));
+	try {
+		const draft = path.join(directory, "draft");
+		await write(draft);
+		await confinement.writeFile(output, await fs.readFile(draft));
+	} finally {
+		await fs.rm(directory, { recursive: true, force: true });
+	}
 }
 
 /** Programs gjc itself starts by name on the host. */
@@ -736,7 +775,7 @@ export function confinedUserConfigRefusal(
  * tried as a path: what follows the path only lengthens its last name, which does not hide a
  * directory above it. The single parts are tried as well, for a path that ends at a link or
  * at the root. All of it is repeated without quoting characters and with `%20` and the like
- * decoded.
+ * decoded. It may also refuse an outside path that ends in the root's own path.
  */
 function valueNamesRoot(root: string, value: string): boolean {
 	const spellings = new Set([value, value.replace(/["'\\]/g, "")]);
@@ -775,27 +814,28 @@ export function confinedHostEnvironmentRefusal(
 		}
 		for (const name of HOST_PROGRAMS) {
 			const program = path.join(entry, name);
-			if (linkTarget(entry, name) === undefined || !reachesRoot(root, program)) continue;
+			const found = lookUpName(entry, name);
+			if (found === "missing" || found === "other" || !reachesRoot(root, program)) continue;
 			return `--confine refused: ${program} is a link that resolves, or may resolve, into the confined directory ${root}, so the model could replace a program gjc runs outside the sandbox. Remove the link or its directory from PATH, and start again.`;
 		}
 	}
 	for (const [name, variable] of Object.entries(env)) {
 		const value = variable?.trim();
-		if (!value || !(HOST_VARIABLES.has(name) || selectsSpawnedCode(name))) continue;
+		const loaderVariable = name.startsWith("DYLD_") && !name.startsWith("DYLD_PRINT_");
+		if (!value || !(loaderVariable || HOST_VARIABLES.has(name) || selectsSpawnedCode(name))) continue;
 		// gjc's own helpers start in the root before their sandbox applies. They are Bun
-		// programs, and the dynamic loader resolves a relative directory from there.
+		// programs, which resolve a relative module or library directory from there.
 		if (name === "BUN_OPTIONS" || name === "BUN_INSPECT_PRELOAD") {
 			return `--confine refused: ${name} (${value}) can make Bun load code, and gjc starts Bun programs in the confined directory ${root} before their sandbox applies. Unset ${name}.`;
 		}
-		const paths = SINGLE_PATH_VARIABLES.has(name)
-			? [value]
-			: name.startsWith("DYLD_")
-				? value.split(path.delimiter)
-				: [];
-		if (paths.some(file => !path.isAbsolute(file))) {
-			return `--confine refused: ${name} (${value}) is relative, so what it names depends on the current directory. Write its full path.`;
+		let paths: string[] | undefined;
+		if (SINGLE_PATH_VARIABLES.has(name)) paths = [value];
+		else if (loaderVariable || name === "NODE_PATH") paths = value.split(path.delimiter).filter(part => part !== "");
+		const relative = paths?.find(file => !path.isAbsolute(file));
+		if (relative !== undefined) {
+			return `--confine refused: ${name} contains the relative path ${relative}, so what it names depends on the current directory. Write its full path.`;
 		}
-		if (valueNamesRoot(root, value)) {
+		if (paths ? paths.some(file => reachesRoot(root, file)) : valueNamesRoot(root, value)) {
 			return `--confine refused: ${name} (${value}) resolves, or may resolve, into the confined directory ${root}, where the model could change what programs outside the sandbox load or which credentials they use. Keep it outside ${root}, or unset ${name}.`;
 		}
 	}

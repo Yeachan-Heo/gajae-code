@@ -22,6 +22,7 @@ import {
 	SessionTranscriptOversizedError,
 } from "../../session/session-manager";
 // Pre-generated template (created by scripts/generate-template.ts at publish time)
+import { writeUserFileOutsideSandbox } from "../../tools/workspace-confine";
 import { cssColorOrFallback } from "./css-color";
 import {
 	createHtmlExportTempFile,
@@ -477,7 +478,9 @@ export async function exportSessionToHtml(
 	if (!sessionFile) throw new Error("Cannot export in-memory session to HTML");
 
 	const outputPath = opts.outputPath || `${APP_NAME}-session-${path.basename(sessionFile, ".jsonl")}.html`;
-	await writeSessionHtml(sm, state, outputPath, opts.themeName);
+	const write = (file: string) => writeSessionHtml(sm, state, file, opts.themeName);
+	if (sm.isFilesystemConfined()) await writeUserFileOutsideSandbox(sm.getCwd(), outputPath, write);
+	else await write(outputPath);
 	return outputPath;
 }
 

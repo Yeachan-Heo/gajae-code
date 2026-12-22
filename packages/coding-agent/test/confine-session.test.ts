@@ -357,12 +357,14 @@ describe("--confine CLI launch", () => {
 				await fs.symlink(outside, path.join(root, ".gjc", "leads-out"));
 				await fs.symlink(path.join(root, "link"), path.join(parent, "to-in-root-link"));
 				await fs.symlink(`${root}/.gjc/../link`, path.join(parent, "through-gjc-dotdot"));
+				await fs.symlink(`${root}/.gjc/missing/../../link`, path.join(parent, "through-gjc-missing"));
 				expect(refusal(path.join(root, ".gjc", "stays"))).toBeUndefined();
 				expect(refusal(path.join(root, ".gjc", "leads-out"))).toBeUndefined();
 				for (const directory of [
 					path.join(root, ".gjc", "through-link"),
 					path.join(parent, "to-in-root-link"),
 					path.join(parent, "through-gjc-dotdot"),
+					path.join(parent, "through-gjc-missing"),
 				]) {
 					expect(refusal(directory), directory).toContain("through the confined directory");
 				}
