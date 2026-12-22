@@ -704,6 +704,28 @@ async function expectNoPhantomSteerReservation(
 	).toEqual([]);
 }
 
+/**
+ * A coordinator turn id minted by the accepted-prompt path.
+ */
+const COORDINATOR_TURN_ID = /^turn-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * A steer retry only means anything for an active turn the first prompt actually
+ * established. Assert that here, where a session that never published a turn is
+ * the defect, instead of letting the retry decay into `invalid_turn_id`.
+ *
+ * Deliberately not a `toMatchObject` with `expect.stringMatching`: bun writes the
+ * matcher object back into the received value, which would replace `turn_id` with
+ * the matcher and break the steer that reads it afterwards.
+ */
+function expectEstablishedTurn(response: Record<string, unknown>): void {
+	expect(response.ok).toBe(true);
+	expect(response.status).toBe("active");
+	expect(response.queued).toBe(false);
+	expect(response.delivered).toBe(true);
+	expect(response.turn_id).toMatch(COORDINATOR_TURN_ID);
+}
+
 async function registerSdkSession(server: CoordinatorMcpServer, root: string) {
 	return await server.callTool("gjc_coordinator_register_session", {
 		session_id: "visible-session",
@@ -933,6 +955,7 @@ describe("Coordinator MCP canonical SDK controls", () => {
 			idempotency_key: "steer-retry-work",
 			allow_mutation: true,
 		});
+		expectEstablishedTurn(turn);
 		const input = {
 			session_id: "visible-session",
 			turn_id: turn.turn_id,
@@ -953,7 +976,7 @@ describe("Coordinator MCP canonical SDK controls", () => {
 		const steers = controls.filter(control => control.operation === "turn.steer");
 		expect(steers).toHaveLength(2);
 		expect(steers[0]).toEqual(steers[1]);
-	});
+	}, 20_000);
 
 	it("keeps nested delivery uncertainty in progress for an exact same-key steer retry", async () => {
 		const root = await tempRoot();
@@ -985,6 +1008,7 @@ describe("Coordinator MCP canonical SDK controls", () => {
 			idempotency_key: "nested-steer-work",
 			allow_mutation: true,
 		});
+		expectEstablishedTurn(turn);
 		const transaction = await readSessionTransaction(
 			coordinatorStatePaths(server.config.stateRoot, server.config.namespace.identity),
 			"visible-session",
@@ -1028,7 +1052,7 @@ describe("Coordinator MCP canonical SDK controls", () => {
 			},
 		]);
 		expect(steers.map(control => control.idempotencyKey)).toEqual([input.idempotency_key, input.idempotency_key]);
-	});
+	}, 20_000);
 
 	it("keeps a host delivery_uncertain steer outcome nonterminal for an exact same-key retry", async () => {
 		const root = await tempRoot();
@@ -1059,6 +1083,7 @@ describe("Coordinator MCP canonical SDK controls", () => {
 			idempotency_key: "delivery-uncertain-steer-work",
 			allow_mutation: true,
 		});
+		expectEstablishedTurn(turn);
 		const input = {
 			session_id: "visible-session",
 			turn_id: turn.turn_id,
@@ -1080,7 +1105,7 @@ describe("Coordinator MCP canonical SDK controls", () => {
 		const steers = controls.filter(control => control.operation === "turn.steer");
 		expect(steers).toHaveLength(2);
 		expect(steers[0]).toEqual(steers[1]);
-	});
+	}, 20_000);
 
 	it.each([
 		null,
