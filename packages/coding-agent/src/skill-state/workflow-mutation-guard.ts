@@ -3697,6 +3697,29 @@ const PATCH_APPLIER_OPTIONS_WITH_VALUE = new Set([
 	"--src-prefix",
 	"--dst-prefix",
 ]);
+const PATCH_COMMAND_OPTIONS_WITH_VALUE = new Set([
+	"-p",
+	"--strip",
+	"-r",
+	"--reject-file",
+	"-B",
+	"--prefix",
+	"-V",
+	"--version-control",
+	"-z",
+	"--suffix",
+	"-Y",
+	"--basename-prefix",
+	"-F",
+	"--fuzz",
+	"-D",
+	"--ifdef",
+	"-g",
+	"--get",
+	"--quoting-style",
+	"--exclude",
+	"--include",
+]);
 
 function extractPatchHeaderPaths(
 	text: string,
@@ -3761,6 +3784,63 @@ async function readPatchSourceFile(cwd: string, rawPath: string): Promise<string
 	}
 }
 
+async function collectPatchSourceTargets(
+	command: string,
+	masked: string,
+	cwd: string,
+	targets: ExtractedTargets,
+	directoryPrefix: string | undefined,
+	files: string[],
+	readsStdin: boolean,
+): Promise<void> {
+	if (directoryPrefix && hasUnresolvedShellExpansion(directoryPrefix)) {
+		targets.unresolved = true;
+		targets.unknown = true;
+	}
+	const sources: string[] = [];
+	let sourceKnown = true;
+	for (const file of files) {
+		const text = await readPatchSourceFile(cwd, file);
+		if (text === undefined) {
+			sourceKnown = false;
+			break;
+		}
+		sources.push(text);
+	}
+	if (readsStdin) {
+		const redirects = [...masked.matchAll(/(?<!<)<(?![<>])\s*([^\s;&|()]+)/g)];
+		let foundFileSource = false;
+		for (const redirect of redirects) {
+			const operand = cleanShellWord(redirect[1] ?? "");
+			if (!operand || operand === "/dev/null") continue;
+			const text = await readPatchSourceFile(cwd, operand);
+			if (text === undefined) {
+				sourceKnown = false;
+				break;
+			}
+			sources.push(text);
+			foundFileSource = true;
+		}
+		if (sourceKnown && !foundFileSource) {
+			// Inline heredoc/here-string or piped literal patch content lives in the raw command.
+			if (command.includes("<<")) sources.push(command);
+			else if (sources.length === 0) sourceKnown = false;
+		}
+	}
+	if (!sourceKnown || sources.length === 0) {
+		targets.unknown = true;
+		return;
+	}
+	for (const source of sources) {
+		const { paths: patchPaths, recognized } = extractPatchHeaderPaths(source, directoryPrefix);
+		if (!recognized) {
+			targets.unknown = true;
+			continue;
+		}
+		for (const patchPath of patchPaths) addPath(targets, patchPath);
+	}
+}
+
 async function collectPatchApplicationWrites(
 	command: string,
 	dequoted: string,
@@ -3771,9 +3851,79 @@ async function collectPatchApplicationWrites(
 	const gitMatches = [...dequoted.matchAll(BASH_GIT_COMMAND_RE)];
 	const patchMatches = [...dequoted.matchAll(BASH_PATCH_COMMAND_RE)];
 	if (gitMatches.length === 0 && patchMatches.length === 0) return;
-	if (patchMatches.length > 0) {
+	for (const match of patchMatches) {
 		targets.explicitMutation = true;
-		targets.unknown = true;
+		const words = shellWords(match[1] ?? "")
+			.map(cleanShellWord)
+			.filter(Boolean);
+		let directoryPrefix: string | undefined;
+		let inputFile: string | undefined;
+		let outputRequested = false;
+		const patchFiles: string[] = [];
+		let expectsValue: string | undefined;
+		for (let index = 0; index < words.length; index++) {
+			const word = words[index]!;
+			if (expectsValue) {
+				if (expectsValue === "directory") directoryPrefix = word;
+				else if (expectsValue === "input") inputFile = word;
+				else if (expectsValue === "output") outputRequested = true;
+				expectsValue = undefined;
+				continue;
+			}
+			if (word === "--") {
+				patchFiles.push(...words.slice(index + 1));
+				break;
+			}
+			if (word === "--directory" || word === "-d") {
+				expectsValue = "directory";
+				continue;
+			}
+			if (word.startsWith("--directory=")) {
+				directoryPrefix = word.slice("--directory=".length);
+				continue;
+			}
+			if (word.startsWith("-d") && word.length > 2) {
+				directoryPrefix = word.slice(2);
+				continue;
+			}
+			if (word === "--input" || word === "-i") {
+				expectsValue = "input";
+				continue;
+			}
+			if (word.startsWith("--input=")) {
+				inputFile = word.slice("--input=".length);
+				continue;
+			}
+			if (word.startsWith("-i") && word.length > 2) {
+				inputFile = word.slice(2);
+				continue;
+			}
+			if (word === "--output" || word === "-o") {
+				expectsValue = "output";
+				continue;
+			}
+			if (word.startsWith("--output=") || (word.startsWith("-o") && word.length > 2)) {
+				outputRequested = true;
+				continue;
+			}
+			if (PATCH_COMMAND_OPTIONS_WITH_VALUE.has(word)) {
+				expectsValue = "other";
+				continue;
+			}
+			if (word.startsWith("-") || word.startsWith("<") || word.startsWith(">")) continue;
+			patchFiles.push(word);
+		}
+		if (outputRequested) targets.unknown = true;
+		const files = patchFiles.filter(file => file !== "-");
+		let readsStdin = patchFiles.length === 0 || patchFiles.includes("-");
+		if (inputFile !== undefined) {
+			if (inputFile === "-") readsStdin = true;
+			else {
+				files.push(inputFile);
+				readsStdin = false;
+			}
+		}
+		await collectPatchSourceTargets(command, masked, cwd, targets, directoryPrefix, files, readsStdin);
 	}
 	for (const match of gitMatches) {
 		const words = shellWords(match[1] ?? "")
@@ -3840,54 +3990,9 @@ async function collectPatchApplicationWrites(
 			if (word.startsWith("-") || word.startsWith("<") || word.startsWith(">")) continue;
 			patchFiles.push(word);
 		}
-		if (directoryPrefix && hasUnresolvedShellExpansion(directoryPrefix)) {
-			targets.unresolved = true;
-			targets.unknown = true;
-		}
-		const sources: string[] = [];
-		let sourceKnown = true;
 		const files = patchFiles.filter(file => file !== "-");
 		const readsStdin = patchFiles.length === 0 || patchFiles.includes("-");
-		for (const file of files) {
-			const text = await readPatchSourceFile(cwd, file);
-			if (text === undefined) {
-				sourceKnown = false;
-				break;
-			}
-			sources.push(text);
-		}
-		if (readsStdin) {
-			const redirects = [...masked.matchAll(/(?<!<)<(?![<>])\s*([^\s;&|()]+)/g)];
-			let foundFileSource = false;
-			for (const redirect of redirects) {
-				const operand = cleanShellWord(redirect[1] ?? "");
-				if (!operand || operand === "/dev/null") continue;
-				const text = await readPatchSourceFile(cwd, operand);
-				if (text === undefined) {
-					sourceKnown = false;
-					break;
-				}
-				sources.push(text);
-				foundFileSource = true;
-			}
-			if (sourceKnown && !foundFileSource) {
-				// Inline heredoc/here-string or piped literal patch content lives in the raw command.
-				if (command.includes("<<")) sources.push(command);
-				else if (sources.length === 0) sourceKnown = false;
-			}
-		}
-		if (!sourceKnown || sources.length === 0) {
-			targets.unknown = true;
-			continue;
-		}
-		for (const source of sources) {
-			const { paths: patchPaths, recognized } = extractPatchHeaderPaths(source, directoryPrefix);
-			if (!recognized) {
-				targets.unknown = true;
-				continue;
-			}
-			for (const patchPath of patchPaths) addPath(targets, patchPath);
-		}
+		await collectPatchSourceTargets(command, masked, cwd, targets, directoryPrefix, files, readsStdin);
 	}
 }
 

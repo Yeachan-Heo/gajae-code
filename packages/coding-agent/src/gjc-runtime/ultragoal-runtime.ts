@@ -1535,6 +1535,8 @@ export async function cancelUltragoalRun(
 		revalidate?: () => void;
 		identity?: () => { goalId?: string; provenanceGoalId?: string } | undefined;
 		onExistingCommit?: () => void;
+		onScope?: (scope: "inline" | "durable") => void;
+		retryScope?: "inline" | "durable";
 	},
 ): Promise<boolean> {
 	const cleanupFailures: unknown[] = [];
@@ -1554,6 +1556,25 @@ export async function cancelUltragoalRun(
 			}
 		};
 		bindIdentity();
+		// Retain the original stop scope across cleanup retries. An inline stop's
+		// retry must clear its goal-scoped marker without promoting the stop to a
+		// session-wide durable run hold unless a canonical run fence already exists.
+		if (binding?.retryScope === "inline" && !(await isUltragoalRunHeld(cwd, sessionId))) {
+			binding.onExistingCommit?.();
+			const inlineMarker = confirmation.goalId
+				? inlineGoalCancellationPath(cwd, sessionId, confirmation.goalId)
+				: undefined;
+			if (inlineMarker) {
+				try {
+					await writeJsonAtomic(inlineMarker, inlineGoalCancellationMarker(false), { cwd });
+				} catch (error) {
+					logger.warn("Failed to clear pending inline goal cancellation marker", { error: String(error) });
+					cleanupFailures.push(error);
+				}
+			}
+			if (cleanupFailures.length) throw new AggregateError(cleanupFailures, "Inline goal marker cleanup failed.");
+			return false;
+		}
 		// A first writer either published before this lock or must observe the
 		// replacement generation. An inline stop must not hold future runs.
 		const stopEvidence =
@@ -1577,6 +1598,7 @@ export async function cancelUltragoalRun(
 			// Dispatch owned abort at the publication commit, before the secondary marker
 			// write can fail. A failure below then reports a cleanup gap instead of
 			// leaving the foreground turn running behind a committed fence.
+			binding?.onScope?.("inline");
 			onCommit?.();
 			if (inlineMarker) {
 				try {
@@ -1607,6 +1629,7 @@ export async function cancelUltragoalRun(
 			// Dispatch owned abort at the shared-fence commit, before any secondary
 			// marker write can fail and prevent termination. The callback starts
 			// settlement; it must not wait for it under this lock.
+			binding?.onScope?.("durable");
 			onCommit();
 		} else {
 			// A cleanup retry re-enters after the canonical fence is already durable.

@@ -2304,6 +2304,9 @@ export class AsyncJobManager {
 						endpointGeneration: lineage.endpointGeneration,
 						jobId: queuedGeneration,
 						jobGeneration: queuedGeneration,
+						...(lineage.goalId !== undefined ? { goalId: lineage.goalId } : {}),
+						...(lineage.goalSource !== undefined ? { goalSource: lineage.goalSource } : {}),
+						...(lineage.goalRunId !== undefined ? { goalRunId: lineage.goalRunId } : {}),
 					});
 				}
 			}
@@ -2360,6 +2363,9 @@ export class AsyncJobManager {
 						endpointGeneration: oldReg.endpointGeneration,
 						jobId: queuedGeneration,
 						jobGeneration: queuedGeneration,
+						...(oldReg.goalId !== undefined ? { goalId: oldReg.goalId } : {}),
+						...(oldReg.goalSource !== undefined ? { goalSource: oldReg.goalSource } : {}),
+						...(oldReg.goalRunId !== undefined ? { goalRunId: oldReg.goalRunId } : {}),
 					});
 				}
 				queueEntry.ownedRegistrationEndpointId = successorEndpointId;

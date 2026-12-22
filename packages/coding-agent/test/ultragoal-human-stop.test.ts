@@ -41,6 +41,7 @@ import { AuthStorage } from "../src/session/auth-storage";
 import { convertToLlm } from "../src/session/messages";
 import { SessionManager } from "../src/session/session-manager";
 import {
+	lookupOwnedRegistration,
 	registerOwnedRegistration,
 	type TurnRegistrationKey,
 	unregisterOwnedRegistration,
@@ -984,6 +985,7 @@ describe("human-authoritative Ultragoal stop", () => {
 	test("an uncertain force-drop fences a same-session turn until owned work settles", async () => {
 		const h = await harness();
 		const sessionId = h.manager.getSessionId();
+		const savedGoal = h.session.getGoalModeState()!.goal;
 		vi.spyOn(AsyncJobManager, "endpointIdOf").mockReturnValue(sessionId);
 		const key: TurnRegistrationKey = {
 			endpointGeneration: 1,
@@ -992,6 +994,9 @@ describe("human-authoritative Ultragoal stop", () => {
 			endpointId: sessionId,
 			jobId: "fence-job",
 			jobGeneration: "gen-1",
+			goalId: savedGoal.id,
+			goalSource: "ultragoal",
+			goalRunId: sessionId,
 		};
 		// Live owned work the registered abort cannot prove stopped.
 		registerOwnedRegistration(key, { isJobTerminal: () => false });
@@ -1010,9 +1015,66 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("inline cleanup retry clears the goal marker without promoting to a durable run hold", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const saved = h.session.getGoalModeState()!;
+		const marker = inlineGoalCancellationPath(cwd, sessionId, saved.goal.id);
+		const write = stateWriter.writeJsonAtomic;
+		let failedCleanup = false;
+		const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			if (
+				!failedCleanup &&
+				args[0] === marker &&
+				(args[1] as { publicationPending?: boolean }).publicationPending === undefined
+			) {
+				failedCleanup = true;
+				throw new Error("inline cleanup write failed");
+			}
+			return write(...args);
+		});
+		try {
+			await expect(h.stop()).rejects.toMatchObject({ cancelled: true });
+		} finally {
+			spy.mockRestore();
+		}
+		expect(failedCleanup).toBe(true);
+		expect(await Bun.file(marker).json()).toMatchObject({ held: true, publicationPending: true });
+		await h.stop();
+		expect(h.errors).toEqual([]);
+		expect(await Bun.file(marker).json()).toEqual({ held: true });
+		expect(fsSync.existsSync(humanCancellationPath(cwd, sessionId))).toBe(false);
+		expect(await h.session.isGoalRunCancelled()).toBe(false);
+	});
+
+	test("idle force-drop only settles registrations owned by the stopped goal", async () => {
+		const h = await harness("steer", false, false, { goal: "user" });
+		const sessionId = h.manager.getSessionId();
+		const unrelated: TurnRegistrationKey = {
+			endpointGeneration: 1,
+			lineageIdHash: "unrelated-idle-lineage",
+			promptAttemptEpoch: 1,
+			endpointId: sessionId,
+			jobId: "unrelated-idle-job",
+			jobGeneration: "gen-1",
+		};
+		vi.spyOn(AsyncJobManager, "endpointIdOf").mockReturnValue(sessionId);
+		registerOwnedRegistration(unrelated, { isJobTerminal: () => false });
+		try {
+			const result = await h.stop();
+			expect(result).toMatchObject({ cancelled: true, execution: { ownedWork: "stopped" } });
+			// The unrelated registration survives: endpoint membership alone is not ownership.
+			expect(lookupOwnedRegistration("unrelated-idle-job", "gen-1", sessionId)).toEqual(unrelated);
+		} finally {
+			unregisterOwnedRegistration(unrelated);
+		}
+	});
+
 	test("an uncertain inline force-drop fences a same-session turn without a durable run", async () => {
 		const h = await harness("steer", false, true, { goal: "user" });
 		const sessionId = h.manager.getSessionId();
+		const savedGoal = h.session.getGoalModeState()!.goal;
 		const key: TurnRegistrationKey = {
 			endpointGeneration: 1,
 			lineageIdHash: "inline-fence-lineage",
@@ -1020,6 +1082,9 @@ describe("human-authoritative Ultragoal stop", () => {
 			endpointId: sessionId,
 			jobId: "inline-fence-job",
 			jobGeneration: "gen-1",
+			goalId: savedGoal.id,
+			goalSource: "user",
+			goalRunId: sessionId,
 		};
 		// An ordinary user goal with no Ultragoal state takes the inline branch, and a
 		// hosted terminal abort that cannot prove its owned work stopped must still fence

@@ -50,6 +50,12 @@ export interface TurnRegistrationKey {
 	promptAttemptEpoch: number;
 	jobId: string;
 	jobGeneration: string;
+	/** Goal/run scope active when the tool call was bound. Used by the idle
+	 *  force-drop fallback so endpoint membership alone is never proof of
+	 *  causal ownership. */
+	goalId?: string;
+	goalSource?: "ultragoal" | "user";
+	goalRunId?: string;
 }
 
 /** Per-completion delivery key: registration tuple plus entry identity. */
@@ -523,6 +529,32 @@ export function findOwnedRegistrationsForEndpoint(endpointId: string): TurnRegis
 }
 
 /**
+ * Enumerate endpoint registrations causally owned by one stopped goal/run.
+ * Endpoint membership alone is not proof: unrelated jobs registered to the
+ * same session endpoint must never be settled by an idle force-drop. The
+ * goal identity retained on the lineage binding is required.
+ */
+export function findOwnedRegistrationsForGoal(
+	endpointId: string,
+	identity: { goalId?: string; source?: "ultragoal" | "user"; runId?: string },
+): TurnRegistrationKey[] {
+	if (identity.goalId === undefined) return [];
+	const matches: TurnRegistrationKey[] = [];
+	const matchesIdentity = (key: TurnRegistrationKey) =>
+		key.endpointId === endpointId &&
+		key.goalId === identity.goalId &&
+		key.goalSource === identity.source &&
+		key.goalRunId === identity.runId;
+	for (const key of ownedRegistrations.values()) {
+		if (matchesIdentity(key)) matches.push(key);
+	}
+	for (const key of retainedOwnershipTuples.values()) {
+		if (matchesIdentity(key)) matches.push(key);
+	}
+	return matches;
+}
+
+/**
  * Whether the endpoint has any attempt whose owned-registration set is KNOWN
  * incomplete: an exact endpoint-scoped settlement can never prove that an
  * unregistered job launched from such an attempt is stopped.
@@ -728,6 +760,10 @@ export interface LineageBinding {
 	endpointGeneration: number;
 	/** Endpoint (top-level session) identity that minted this binding. */
 	endpointId?: string;
+	/** Goal/run scope active when this tool call was bound. */
+	goalId?: string;
+	goalSource?: "ultragoal" | "user";
+	goalRunId?: string;
 }
 
 const MAX_LINEAGE_BINDINGS = 8192;
@@ -912,6 +948,9 @@ export function registerOwnedIfLineaged(
 				promptAttemptEpoch: lineage.promptAttemptEpoch,
 				jobId,
 				jobGeneration,
+				...(lineage.goalId !== undefined ? { goalId: lineage.goalId } : {}),
+				...(lineage.goalSource !== undefined ? { goalSource: lineage.goalSource } : {}),
+				...(lineage.goalRunId !== undefined ? { goalRunId: lineage.goalRunId } : {}),
 			},
 			{
 				// Only FINISHED jobs are evictable under the cap, so a long-lived

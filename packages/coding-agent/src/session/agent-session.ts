@@ -727,7 +727,7 @@ import { getEntriesForInternalRead, getSessionContextForInternalRead } from "./s
 import {
 	bindToolLineage,
 	classifyOwnedEnvelope,
-	findOwnedRegistrationsForEndpoint,
+	findOwnedRegistrationsForGoal,
 	findOwnedRegistrationsForTurn,
 	isOwnedAttemptRegistrationIncomplete,
 	isOwnedCompletionEnvelope,
@@ -3721,6 +3721,8 @@ interface HumanGoalStopRecord extends GoalStopIdentity {
 	cancelledAt: string;
 	audited: boolean;
 	turnHandle?: string;
+	/** Original committed scope; a cleanup retry must never promote inline to durable. */
+	scope?: "inline" | "durable";
 }
 
 function goalStopRecordMatches(record: HumanGoalStopRecord, cwd: string, identity: GoalStopIdentity): boolean {
@@ -4820,7 +4822,7 @@ export class AgentSession {
 	#humanGoalStopRetries = new Map<string, HumanGoalStopRecord>();
 	#independentPostStopTurnLineages = new Set<string>();
 	/** Sessions whose human force-drop left owned work unsettled; a same-session turn must not overlap it. */
-	#unsettledHumanStopOwnedWork = new Set<string>();
+	#unsettledHumanStopOwnedWork = new Map<string, GoalStopIdentity>();
 	#committingGoalStops = new Set<string>();
 	#lastInjectedGoalContextSig: string | undefined = undefined;
 	#lastInjectedPlanContextSig: string | undefined = undefined;
@@ -8310,10 +8312,21 @@ export class AgentSession {
 		this.agent.beforeToolCall = (ctx, signal) => {
 			const lineageIdHash = this.#turnLineageIdHash;
 			if (lineageIdHash) {
+				const goal = this.#goalModeState?.goal;
 				bindToolLineage(ctx.toolCall.id, {
 					lineageIdHash,
 					promptAttemptEpoch: this.#promptGeneration,
 					endpointGeneration: this.#terminalEndpointGeneration,
+					...(goal
+						? {
+								goalId: goal.id,
+								...(goal.provenance?.source ? { goalSource: goal.provenance.source } : {}),
+								goalRunId:
+									goal.provenance?.source === "ultragoal"
+										? goal.provenance.runId
+										: this.sessionManager.getSessionId(),
+							}
+						: {}),
 					// Endpoint identity: the owned-registration registry is
 					// process-global and job ids restart per manager, so
 					// concurrent sessions must not collide (review thread P1).
@@ -9995,8 +10008,9 @@ export class AgentSession {
 	 */
 	async #assertOwnedWorkSettledForNewTurn(): Promise<void> {
 		const sessionId = this.sessionManager.getSessionId();
-		if (!this.#unsettledHumanStopOwnedWork.has(sessionId)) return;
-		if ((await this.#settleEndpointOwnedWork()) === "stopped") {
+		const identity = this.#unsettledHumanStopOwnedWork.get(sessionId);
+		if (!identity) return;
+		if ((await this.#settleEndpointOwnedWork(identity)) === "stopped") {
 			this.#unsettledHumanStopOwnedWork.delete(sessionId);
 			return;
 		}
@@ -18996,30 +19010,31 @@ export class AgentSession {
 	}
 
 	/**
-	 * Settle every owned registration minted by this logical session. The
-	 * exact-turn lookup needs a foreground handle; after the handle ends, the
-	 * endpoint-scoped registrations are the only authoritative evidence of
-	 * owned background work that a human force-drop must still cancel.
+	 * Settle owned registrations causally bound to the stopped goal/run. The
+	 * exact-turn lookup needs a foreground handle; after the handle ends, only
+	 * registrations carrying the stopped goal/run identity are authoritative
+	 * owned work. Endpoint membership alone is never proof: unrelated jobs in
+	 * the same session must not be cancelled by an idle force-drop.
 	 */
-	async #settleEndpointOwnedWork(): Promise<"stopped" | "uncertain"> {
+	async #settleEndpointOwnedWork(identity: GoalStopIdentity): Promise<"stopped" | "uncertain"> {
 		const endpointId = this.#ownedRegistrationEndpoint();
-		const jobs = findOwnedRegistrationsForEndpoint(endpointId);
+		const jobs = findOwnedRegistrationsForGoal(endpointId, identity);
 		// Same manager whose endpoint minted the registrations, so settlement can
 		// resolve and cancel the exact captured jobs.
 		const manager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
 		const settled = jobs.length === 0 || (manager && (await settleOwnedWork(manager, jobs, 500)) === "stopped");
-		if (!settled || isOwnedRegistrationIncompleteForEndpoint(endpointId)) return "uncertain";
+		if (!settled || (jobs.length > 0 && isOwnedRegistrationIncompleteForEndpoint(endpointId))) return "uncertain";
 		return "stopped";
 	}
 
-	async #abortLocalGoalTurn() {
+	async #abortLocalGoalTurn(identity: GoalStopIdentity) {
 		const handle = this.activePromptHandle;
 		if (!handle) {
 			this.cancelPendingPreflightForTerminalAbort();
 			// The foreground run may have ended while a goal-owned Bash/task job
 			// stays backgrounded; enumerate and settle the run's owned work
 			// instead of returning uncertainty with the process still running.
-			return { turn: "no_active_turn", ownedWork: await this.#settleEndpointOwnedWork() };
+			return { turn: "no_active_turn", ownedWork: await this.#settleEndpointOwnedWork(identity) };
 		}
 		const proof = await this.abortPromptAndWait(handle, {
 			graceMs: 1000,
@@ -19161,7 +19176,7 @@ export class AgentSession {
 			"turn" in result &&
 			(result as { turn?: unknown }).turn === "no_active_turn";
 		const abortLocally = async (primary?: unknown): Promise<unknown> => {
-			const local = await this.#abortLocalGoalTurn();
+			const local = await this.#abortLocalGoalTurn(identity);
 			if (abortStopped(local)) return local;
 			if (primary !== undefined && !abortNoActiveTurn(primary)) return primary;
 			return local;
@@ -19241,6 +19256,10 @@ export class AgentSession {
 				identity: authoritativeIdentity,
 				revalidate: revalidateIdentity,
 				onExistingCommit,
+				onScope: scope => {
+					confirmation.scope = scope;
+				},
+				retryScope: retry ? existingStop?.scope : undefined,
 			});
 		} catch (error) {
 			// Only our successful commit can authorize teardown, never a pre-existing file.
@@ -19248,7 +19267,9 @@ export class AgentSession {
 				this.#committingGoalStops.delete(sessionId);
 				throw error;
 			}
-			durable = true;
+			// Preserve the original committed scope: cleanup failure must not promote
+			// an inline stop into a session-wide durable run hold.
+			durable = confirmation.scope === undefined ? true : confirmation.scope === "durable";
 			failures.push(error);
 		}
 		try {
@@ -19272,16 +19293,18 @@ export class AgentSession {
 				? execution.ownedWork
 				: "uncertain";
 		if (ownedWork === "stopped") this.#unsettledHumanStopOwnedWork.delete(sessionId);
-		else this.#unsettledHumanStopOwnedWork.add(sessionId);
+		else this.#unsettledHumanStopOwnedWork.set(sessionId, identity);
 		this.#committingGoalStops.delete(sessionId);
-		if (!durable) {
-			this.#humanStoppedGoalSessions.delete(sessionId);
-			this.#humanGoalStopRetries.delete(sessionId);
-			if (failures.length) throw new AggregateError(failures, "Failed to drop the inline goal.");
-		} else if (failures.length === 0) {
-			this.#humanGoalStopRetries.delete(sessionId);
-		} else {
+		const stopScope = confirmation.scope ?? (durable ? "durable" : "inline");
+		durable = stopScope === "durable";
+		const runFenceExists = durable || (await isUltragoalRunHeld(cwd, sessionId).catch(() => true));
+		if (failures.length > 0) {
 			this.#humanGoalStopRetries.set(sessionId, confirmation);
+		} else {
+			this.#humanGoalStopRetries.delete(sessionId);
+		}
+		if (stopScope === "inline" && failures.length === 0 && !runFenceExists) {
+			this.#humanStoppedGoalSessions.delete(sessionId);
 		}
 		if (failures.length > 0) {
 			const stopped =

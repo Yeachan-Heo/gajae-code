@@ -2453,6 +2453,45 @@ describe("bash scanner quoting model", () => {
 		expect(decision.blocked).toBe(false);
 	});
 
+	it("resolves generic patch commands outside planning and blocks .gjc destinations", async () => {
+		const cwd = await makeTempRoot();
+		await Bun.write(
+			path.join(cwd, "product.diff"),
+			"--- a/src/product.ts\n+++ b/src/product.ts\n@@ -1 +1 @@\n-old\n+new\n",
+		);
+		await Bun.write(
+			path.join(cwd, "gjc.diff"),
+			"--- a/.gjc/state/skill-active-state.json\n+++ b/.gjc/state/skill-active-state.json\n@@ -1 +1 @@\n-a\n+b\n",
+		);
+		const product = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("bash"),
+			args: { command: "patch -p1 < product.diff" },
+		});
+		expect(product.blocked).toBe(false);
+
+		const gjc = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("bash"),
+			args: { command: "patch -p1 < gjc.diff" },
+		});
+		expect(gjc.blocked).toBe(true);
+		expect(gjc.reason === "workflow-state-target" || gjc.reason === "gjc-target").toBe(true);
+
+		for (const command of ["cat product.diff | patch -p1", "patch -p1 < missing.diff"]) {
+			const ambiguous = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command },
+			});
+			expect(ambiguous.blocked, command).toBe(true);
+			expect(ambiguous.reason, command).toBe("unknown-target");
+		}
+	});
+
 	it("fails closed when an eval or python write target is not a literal", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "ralplan", "planner");

@@ -12,6 +12,7 @@ import {
 	createTurnContinuationSeam,
 	type DeliveryOrigin,
 	findOwnedRegistrationsForEndpoint,
+	findOwnedRegistrationsForGoal,
 	findOwnedRegistrationsForTurn,
 	isOwnedAttemptRegistrationIncomplete,
 	isOwnedCompletionEnvelopeAllowed,
@@ -105,6 +106,38 @@ test("findOwnedRegistrationsForTurn includes retained-evidence tuples", () => {
 	const oldest = set.find(r => r.jobId === "turn-0")!;
 	unregisterOwnedRegistration(oldest);
 	expect(lookupOwnedRegistration("turn-0", "gen-1", "ep-turn")).toBeUndefined();
+});
+
+test("goal-scoped enumeration never treats endpoint membership as causal ownership", () => {
+	const base: TurnRegistrationKey = {
+		endpointGeneration: 1,
+		lineageIdHash: "goal-lineage",
+		promptAttemptEpoch: 5,
+		endpointId: "ep-goal",
+		jobId: "goal-job",
+		jobGeneration: "gen-1",
+		goalId: "goal-1",
+		goalSource: "ultragoal",
+		goalRunId: "ep-goal",
+	};
+	const unrelated: TurnRegistrationKey = {
+		...base,
+		lineageIdHash: "unrelated-lineage",
+		jobId: "unrelated-job",
+		goalId: undefined,
+		goalSource: undefined,
+		goalRunId: undefined,
+	};
+	const otherGoal: TurnRegistrationKey = { ...base, jobId: "other-goal-job", goalId: "goal-2" };
+	for (const key of [base, unrelated, otherGoal]) registerOwnedRegistration(key, { isJobTerminal: () => false });
+	try {
+		expect(
+			findOwnedRegistrationsForGoal("ep-goal", { goalId: "goal-1", source: "ultragoal", runId: "ep-goal" }),
+		).toEqual([base]);
+		expect(findOwnedRegistrationsForGoal("ep-goal", { runId: "ep-goal" })).toEqual([]);
+	} finally {
+		for (const key of [base, unrelated, otherGoal]) unregisterOwnedRegistration(key);
+	}
 });
 
 test("endpoint-scoped enumeration captures owned work after the foreground handle ends", async () => {
