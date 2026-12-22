@@ -13425,6 +13425,102 @@ describe("ModelRegistry", () => {
 			}
 		});
 
+		test("applies explicit Impact Relay withdrawals from a verified offline snapshot while preserving static and partial models", async () => {
+			const relayProvider = "impact-relay";
+			const relayEndpoint = "https://impact-relay.example.com/v1";
+			const staticId = "relay-pinned-static-offline-model";
+			const partialId = "relay-partial-offline-model";
+			const pricing = {
+				unit: "usd_per_1m_tokens",
+				input: 1,
+				output: 2,
+				cached_input: 0.5,
+				cache_write: 0.25,
+			};
+			writeRawModelsJson({
+				[relayProvider]: {
+					baseUrl: relayEndpoint,
+					api: "openai-completions",
+					apiKey,
+					models: [
+						{
+							id: staticId,
+							name: staticId,
+							contextWindow: 32768,
+							maxTokens: 4096,
+						},
+					],
+					discovery: { type: "openai-models-list", catalogFormat: "impact-relay" },
+				},
+			});
+			let phase: "initial" | "withdrawal" | "offline" = "initial";
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${relayEndpoint}/models`);
+				if (phase === "offline") {
+					throw new Error(`unexpected network request during offline refresh: ${String(input)}`);
+				}
+				requests++;
+				const data =
+					phase === "initial"
+						? [
+								{ id: keptId, pricing },
+								{ id: withdrawnId, pricing },
+								{ id: partialId, pricing },
+							]
+						: [
+								{ id: keptId, pricing },
+								{ id: withdrawnId, pricing, supported_endpoint_types: ["embeddings"] },
+								{ id: staticId, pricing, supported_endpoint_types: ["embeddings"] },
+							];
+				return new Response(JSON.stringify({ data }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			});
+			const reader = createRegistry();
+			let writer: ModelRegistry | undefined;
+			try {
+				await reader.refreshProvider(relayProvider, "online");
+				expect(reader.find(relayProvider, withdrawnId)).toBeDefined();
+				expect(reader.find(relayProvider, partialId)).toBeDefined();
+				expect(reader.find(relayProvider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+
+				phase = "withdrawal";
+				writer = createRegistry();
+				await writer.refreshProvider(relayProvider, "online");
+				expect(writer.find(relayProvider, withdrawnId)).toBeUndefined();
+				expect(writer.find(relayProvider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(
+					readModelCache<Api>(relayProvider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)?.withheldModelIds,
+				).toEqual([withdrawnId, staticId]);
+
+				const requestsBeforeOffline = requests;
+				phase = "offline";
+				await reader.refreshProvider(relayProvider, "offline");
+				expect(requests).toBe(requestsBeforeOffline);
+				expect(reader.find(relayProvider, withdrawnId)).toBeUndefined();
+				expect(reader.find(relayProvider, keptId)).toBeDefined();
+				expect(reader.find(relayProvider, partialId)).toBeDefined();
+				expect(reader.find(relayProvider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(reader.getProviderDiscoveryState(relayProvider)).toMatchObject({
+					status: "cached",
+					stale: false,
+				});
+				const availableIds = reader
+					.getAvailable()
+					.filter(model => model.provider === relayProvider)
+					.map(model => model.id);
+				expect(availableIds).toContain(keptId);
+				expect(availableIds).toContain(partialId);
+				expect(availableIds).toContain(staticId);
+				expect(availableIds).not.toContain(withdrawnId);
+			} finally {
+				await writer?.dispose();
+				await reader.dispose();
+			}
+		});
+
 		test("lets an admitted row win over a withheld duplicate id in the same snapshot", async () => {
 			configureWithdrawalProvider();
 			const sharedId = "duplicate-admitted-and-withheld";

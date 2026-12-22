@@ -5930,7 +5930,6 @@ export class ModelRegistry {
 			const replacesOfflineCatalog = usesStrictCatalogFormat(effectiveProvider) && verifiedOfflineCacheReuse;
 			const appliesOfflineWithdrawals =
 				verifiedOfflineCacheReuse &&
-				!usesImpactRelayCatalog(effectiveProvider) &&
 				!usesStrictCatalogFormat(effectiveProvider) &&
 				(discovery.withheldDiscoveredModelIds?.length ?? 0) > 0;
 			if (authoritativeState || replacesOfflineCatalog || appliesOfflineWithdrawals)
@@ -6012,14 +6011,19 @@ export class ModelRegistry {
 				if (authoritativeRefresh && effective.discovery.catalogFormat !== "kunavo") {
 					withheldIds = result.withheldDiscoveredModelIds ?? [];
 				} else if (
-					(authoritativeCacheReuse || verifiedOfflineCacheReuse) &&
-					!usesImpactRelayCatalog(effective) &&
-					!usesStrictCatalogFormat(effective)
+					(authoritativeCacheReuse && !usesImpactRelayCatalog(effective) && !usesStrictCatalogFormat(effective)) ||
+					(verifiedOfflineCacheReuse && !usesStrictCatalogFormat(effective))
 				) {
 					withheldIds = result.withheldDiscoveredModelIds ?? [];
 				}
+				// A fresh verified offline Impact Relay snapshot applies its explicit
+				// withdrawals without retiring unrelated partial rows; online refresh
+				// and strict offline reuse still replace the full discovered catalog.
+				const offlineImpactRelayWithdrawal = verifiedOfflineCacheReuse && usesImpactRelayCatalog(effective);
 				retireAllDiscovered =
-					usesImpactRelayCatalog(effective) || usesStrictCatalogFormat(effective) || authoritativeEmptyCatalog;
+					usesStrictCatalogFormat(effective) ||
+					(usesImpactRelayCatalog(effective) && !offlineImpactRelayWithdrawal) ||
+					authoritativeEmptyCatalog;
 			} catch {
 				continue;
 			}
