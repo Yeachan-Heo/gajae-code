@@ -88,21 +88,19 @@ it("fails closed when a request cannot be sent to the worker", async () => {
 });
 
 it("speaks the Web Worker protocol in the preflight worker entrypoint", async () => {
-	const entry = path.resolve(import.meta.dir, "../../src/tools/bash-rm-guard-worker.ts");
-	const source = await Bun.file(entry).text();
-	expect(source).not.toContain("node:worker_threads");
 	const worker = new Worker(new URL("../../src/tools/bash-rm-guard-worker.ts", import.meta.url).href, {
 		type: "module",
 	});
-	const { promise, resolve, reject } = Promise.withResolvers<{ result?: { block?: boolean } }>();
-	const timer = setTimeout(() => reject(new Error("worker did not answer")), 5_000);
+	const { promise, resolve, reject } = Promise.withResolvers<unknown>();
 	worker.addEventListener("message", event => resolve((event as MessageEvent).data), { once: true });
 	worker.addEventListener("error", event => reject(new Error(String((event as ErrorEvent).message))), { once: true });
+	worker.addEventListener("close", () => reject(new Error("worker closed before replying")), { once: true });
 	try {
 		worker.postMessage({ command: "rm -rf /", options, overlay: {} });
-		expect((await promise).result?.block).toBe(true);
+		expect(await promise).toMatchObject({
+			result: { block: true, reason: expect.stringContaining("recursive deletion refused") },
+		});
 	} finally {
-		clearTimeout(timer);
 		worker.terminate();
 	}
 });
