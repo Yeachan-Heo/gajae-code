@@ -24,6 +24,7 @@ import {
 	ModelRegistry,
 	type ModelsConfigReloadCandidate,
 	requiresExplicitThinkingChoice,
+	resolveImplicitDefaultEffort,
 } from "@gajae-code/coding-agent/config/model-registry";
 import {
 	type ChainResolutionRegistry,
@@ -79,6 +80,18 @@ describe("model roles", () => {
 			expect(requiresExplicitThinkingChoice(grok(id), null), id).toBe(false);
 		}
 		expect(requiresExplicitThinkingChoice(grok("grok-4.6", "https://proxy.example.com/v1"), null)).toBe(false);
+	});
+});
+
+describe("implicit thinking default resolution", () => {
+	test("never selects the opt-in persistent mode as an implicit default", () => {
+		expect(resolveImplicitDefaultEffort([])).toBeUndefined();
+		expect(resolveImplicitDefaultEffort([Effort.Persistent])).toBeUndefined();
+		expect(resolveImplicitDefaultEffort([Effort.Low, Effort.Persistent])).toBe(Effort.Low);
+		expect(resolveImplicitDefaultEffort([Effort.Low, Effort.Medium, Effort.High, Effort.Persistent])).toBe(
+			Effort.Medium,
+		);
+		expect(resolveImplicitDefaultEffort([Effort.Low, Effort.High, Effort.Max, Effort.Persistent])).toBe(Effort.High);
 	});
 });
 
