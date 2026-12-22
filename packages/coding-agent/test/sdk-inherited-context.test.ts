@@ -264,6 +264,51 @@ describe("private inherited context", () => {
 		}
 	});
 
+	it("ignores per-child lifecycle metadata while retaining server-relevant stdio MCP environment", () => {
+		const cwd = "/tmp/gjc-mcp-identity-lifecycle";
+		const base = { type: "stdio" as const, command: "fixture-mcp", cwd };
+		const baseline = computeMCPImplementationIdentity("stdio", base);
+		const lifecycle: Record<string, string> = {
+			GJC_AGENT_DIR: "/tmp/agent",
+			GJC_CODING_AGENT_DIR: "/tmp/agent",
+			GJC_NOTIFY: "off",
+			GJC_NOTIFICATIONS: "0",
+			GJC_SESSION_ID: "child-session-id",
+			GJC_STATE_ROOT: "/tmp/state-root",
+			GJC_LIFECYCLE_REQUEST_ID: "lifecycle-effect-marker",
+			GJC_SDK_LIFECYCLE_REQUEST: '{"operation":"session.create"}',
+			GJC_SPAWNED_BY_SESSION: "parent-session-id",
+			GJC_COORDINATOR_SESSION_ID: "coordinator-session-id",
+			GJC_COORDINATOR_SIDECAR_SIGNING_KEY: "sidecar-signing-key",
+			GJC_TMUX_LAUNCHED: "1",
+			TMUX: "/tmp/tmux-1000/default,1,0",
+			TMUX_PANE: "%1",
+		};
+		const previous = new Map<string, string | undefined>();
+		for (const [name, value] of Object.entries(lifecycle)) {
+			previous.set(name, process.env[name]);
+			process.env[name] = value;
+		}
+		const originalProfile = process.env.AWS_PROFILE;
+		try {
+			expect(computeMCPImplementationIdentity("stdio", base)).toBe(baseline);
+			const explicitSession = { ...base, env: { GJC_SESSION_ID: "explicit-config-session" } };
+			const explicitSessionOther = { ...base, env: { GJC_SESSION_ID: "other-config-session" } };
+			expect(computeMCPImplementationIdentity("stdio", explicitSession)).not.toBe(
+				computeMCPImplementationIdentity("stdio", explicitSessionOther),
+			);
+			process.env.AWS_PROFILE = "lifecycle-identity-profile";
+			expect(computeMCPImplementationIdentity("stdio", base)).not.toBe(baseline);
+		} finally {
+			for (const [name, value] of previous) {
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			}
+			if (originalProfile === undefined) delete process.env.AWS_PROFILE;
+			else process.env.AWS_PROFILE = originalProfile;
+		}
+	});
+
 	it("blocks a stdio MCP tool when the child resolves commands from a different PATH", async () => {
 		const pathKey = Object.keys(process.env).find(name => name.toUpperCase() === "PATH") ?? "PATH";
 		const originalPath = process.env[pathKey];

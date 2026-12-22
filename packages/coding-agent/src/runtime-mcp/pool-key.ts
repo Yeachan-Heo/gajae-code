@@ -26,6 +26,47 @@ export class MCPPoolConfigError extends Error {
 }
 
 /**
+ * Per-launch/process lifecycle environment that the broker injects when it spawns
+ * a hosted child. These values identify the host process and its bookkeeping, not
+ * the MCP server implementation, so they must not split parent/child identities.
+ */
+const MCP_IDENTITY_LIFECYCLE_ENV_NAMES = new Set([
+	"GJC_AGENT_DIR",
+	"GJC_CODING_AGENT_DIR",
+	"GJC_NOTIFY",
+	"GJC_NOTIFICATIONS",
+	"GJC_STATE_ROOT",
+	"GJC_SPAWNED_BY_SESSION",
+	"TMUX",
+	"TMUX_PANE",
+]);
+const MCP_IDENTITY_LIFECYCLE_ENV_PREFIXES = [
+	"GJC_COORDINATOR_",
+	"GJC_LIFECYCLE_",
+	"GJC_MANAGED_",
+	"GJC_MASTER_",
+	"GJC_PSMUX_",
+	"GJC_SDK_LIFECYCLE_",
+	"GJC_SESSION_",
+	"GJC_TMUX_",
+];
+
+function isMCPIdentityLifecycleEnvironmentVariable(name: string): boolean {
+	const key = name.toUpperCase();
+	return (
+		MCP_IDENTITY_LIFECYCLE_ENV_NAMES.has(key) ||
+		MCP_IDENTITY_LIFECYCLE_ENV_PREFIXES.some(prefix => key.startsWith(prefix))
+	);
+}
+
+/** Canonical ambient environment used for implementation identity on both parent and child. */
+function canonicalMCPIdentityEnvironment(environment: Record<string, string>): Record<string, string> {
+	return Object.fromEntries(
+		Object.entries(environment).filter(([name]) => !isMCPIdentityLifecycleEnvironmentVariable(name)),
+	);
+}
+
+/**
  * Cross-process implementation identity for an MCP server configuration.
  * Excludes session/environment-specific pool fields so a hosted child can bind
  * its live connection to the server the parent actually authorized.
@@ -33,7 +74,7 @@ export class MCPPoolConfigError extends Error {
 function stdioSpawnEnvironment(config: MCPServerConfig): Record<string, string> {
 	if (config.type === "stdio" && config.noInheritEnv === true) return effectiveEnvironment(config, {});
 	const explicit = config.type === "http" || config.type === "sse" ? {} : (config.env ?? {});
-	return { ...projectSafeSpawnEnv(), ...explicit };
+	return { ...canonicalMCPIdentityEnvironment(projectSafeSpawnEnv()), ...explicit };
 }
 
 function environmentFingerprint(environment: Record<string, string>): string {
@@ -67,7 +108,7 @@ export function computeMCPImplementationIdentity(serverName: string, config: MCP
 		.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
 	return sha256(
 		JSON.stringify({
-			schemaVersion: 3,
+			schemaVersion: 4,
 			serverName,
 			transport: "stdio",
 			command: config.command,
