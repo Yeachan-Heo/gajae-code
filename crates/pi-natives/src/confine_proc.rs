@@ -20,8 +20,8 @@ use napi::Result;
 use napi_derive::napi;
 
 /// Kill every process of the current user that runs under a confined-shell
-/// profile granting `inside` but not `outside`, and return how many were
-/// killed.
+/// profile granting `inside` but not `outside`, and return how many
+/// distinct processes were signalled.
 ///
 /// On macOS each match is sent `SIGKILL` bound to the incarnation whose profile
 /// was checked (its pid and pid version). Where that primitive is unavailable,
@@ -156,7 +156,7 @@ mod macos {
 
 	/// One incarnation of a process: its pid and the pid version the kernel
 	/// assigned when it was created.
-	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 	pub(super) struct ProcessIdentity {
 		pub(super) pid:     libc::pid_t,
 		pub(super) uid:     libc::uid_t,
@@ -374,7 +374,8 @@ mod macos {
 		FConfined: FnMut(libc::pid_t) -> Option<bool>,
 		FKill: FnMut(libc::pid_t, ProcessIdentity) -> io::Result<bool>,
 	{
-		let mut killed = 0u32;
+		// A signalled process may still be listed on the next pass; count it once.
+		let mut signalled = HashSet::new();
 		let mut seen_exited = HashSet::new();
 		for pass in 0..MAX_PASSES {
 			if pass > 0 {
@@ -415,11 +416,11 @@ mod macos {
 				}
 				found = true;
 				if kill(pid, checked)? {
-					killed += 1;
+					signalled.insert(checked);
 				}
 			}
 			if !found && !incomplete {
-				return Ok(killed);
+				return Ok(u32::try_from(signalled.len()).unwrap_or(u32::MAX));
 			}
 		}
 		Err(io::Error::other("confined processes kept appearing after repeated kills"))
@@ -651,6 +652,40 @@ mod tests {
 		.expect("a disappeared entry must trigger a fresh pass, not clean completion");
 		assert_eq!(killed, 1);
 		assert_eq!(kills, 1);
+	}
+
+	#[test]
+	fn a_process_still_listed_after_its_signal_is_counted_once() {
+		// SAFETY: getpid and getuid cannot fail.
+		let (own, uid) = unsafe { (libc::getpid(), libc::getuid()) };
+		let (lingering, reused) = (own + 1, own + 2);
+		let mut snapshots =
+			vec![vec![lingering, reused], vec![lingering, reused], vec![]].into_iter();
+		let mut signals = 0;
+		let mut reused_version = 0;
+		let killed = kill_sweep(
+			|| Ok(snapshots.next().unwrap_or_default()),
+			|pid| {
+				// Another process takes over the second pid between the passes.
+				let version = if pid == reused {
+					reused_version += 1;
+					reused_version
+				} else {
+					7
+				};
+				Some(ProcessIdentity { pid, uid, version, exited: false })
+			},
+			|_| Some(true),
+			|_, _| {
+				signals += 1;
+				Ok(true)
+			},
+			own,
+			uid,
+		)
+		.expect("the third pass finds none");
+		assert_eq!(signals, 4);
+		assert_eq!(killed, 3);
 	}
 
 	#[test]

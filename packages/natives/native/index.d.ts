@@ -1076,8 +1076,8 @@ export declare function confinedOpenRead(root: string, rootId: string, relative:
 
 /**
  * Kill every process of the current user that runs under a confined-shell
- * profile granting `inside` but not `outside`, and return how many were
- * killed.
+ * profile granting `inside` but not `outside`, and return how many
+ * distinct processes were signalled.
  *
  * On macOS each match is sent `SIGKILL` bound to the incarnation whose profile
  * was checked (its pid and pid version). Where that primitive is unavailable,
