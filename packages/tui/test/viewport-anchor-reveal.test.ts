@@ -1,6 +1,39 @@
 import { describe, expect, it } from "bun:test";
-import { Container, Text, TUI } from "@gajae-code/tui";
+import { type Component, Container, Text, TUI, type ViewportAnchorRender } from "@gajae-code/tui";
 import { VirtualTerminal, visible } from "./virtual-terminal";
+
+class CompactedPreviewTranscript implements Component {
+	readonly #lines = ["side-0", "entry-0", "entry-1", "preview-0", "preview-1", "preview-2", "preview-3"];
+
+	render(_width: number): string[] {
+		return this.#lines;
+	}
+
+	renderWithViewportAnchors(_width: number): ViewportAnchorRender {
+		return {
+			lines: this.#lines,
+			anchors: this.#lines.map((line, index) =>
+				index === 0
+					? null
+					: {
+							id: line,
+							graphemeStart: 0,
+							graphemeEnd: line.length,
+							cellStart: 0,
+							cellEnd: line.length,
+						},
+			),
+			preview: {
+				start: 3,
+				rewind: 3,
+				compact: ["side-extra", "side-0", "entry-0", "entry-1", "running"],
+				paddingDelta: 1,
+			},
+		};
+	}
+
+	invalidate(): void {}
+}
 
 class AnchoredTranscript extends Container {
 	append(id: string, text = id): void {
@@ -173,6 +206,48 @@ describe("TUI viewport anchor reveal", () => {
 			const after = transcript.renderWithViewportAnchors(term.columns).lines;
 			expect(after).toEqual(before);
 			expect(visible(term)[Math.floor(term.rows / 2)]).toContain("entry-8");
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("keeps painted anchor coordinates aligned after preview compaction and padding", async () => {
+		const term = new VirtualTerminal(30, 8);
+		const tui = new TUI(term);
+		const transcript = new CompactedPreviewTranscript();
+		const status = new Text("status", 0, 0);
+		const editor = new Text("editor", 0, 0);
+		tui.addChild(transcript);
+		tui.addChild(status);
+		tui.addChild(editor);
+		tui.setViewportAnchorComponent(transcript);
+		tui.setBottomPinnedComponent(status);
+		try {
+			tui.start();
+			await settle(term);
+			expect(visible(term)).toEqual([
+				"side-extra",
+				"side-0",
+				"entry-0",
+				"entry-1",
+				"running",
+				"",
+				"status",
+				"editor",
+			]);
+			expect(tui.getViewportObservation()?.semanticAnchor).toMatchObject({
+				id: "entry-0",
+				frameRow: 2,
+				graphemeStart: 0,
+				graphemeEnd: 7,
+				cellStart: 0,
+				cellEnd: 7,
+			});
+			const snapshot = tui.getViewportAnchorSnapshot();
+			const expectedAnchors: Array<string | null> = [null, null, "entry-0", "entry-1", null, null];
+			for (const [row, id] of expectedAnchors.entries()) {
+				expect(snapshot?.anchors[row - (snapshot?.startRow ?? 0)]?.id ?? null).toBe(id);
+			}
 		} finally {
 			tui.stop();
 		}

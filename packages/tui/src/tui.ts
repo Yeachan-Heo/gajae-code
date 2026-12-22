@@ -5066,11 +5066,13 @@ export class TUI extends Container {
 	): boolean {
 		let top = fromTop;
 		const partial = this.#partialLaneRow;
-		if (partial && partial.row === top && reflowBoundaryText(lines[top]).startsWith(partial.prefix)) {
+		const laneWidth = this.#liveLaneWidth ?? width;
+		if (partial && partial.row === top && laneText(lines[top], laneWidth).startsWith(partial.prefix)) {
 			// A wider pane can merge the last committed fragment with text still
 			// on screen. Emit only the unseen suffix, keeping the live frame intact.
-			const plain = Bun.stripANSI(lines[top]);
-			let end = 0;
+			const plain = Bun.stripANSI(sliceByColumn(lines[top], 0, laneWidth, false));
+			// laneText excludes the opening frame from the matched content.
+			let end = /^\s*│.*│\s*$/u.test(plain) ? plain.indexOf("│") + 1 : 0;
 			let remaining = partial.prefix.length;
 			while (remaining && end < plain.length) {
 				if (!/\s/.test(plain[end++])) remaining--;
@@ -5821,6 +5823,28 @@ export class TUI extends Container {
 						this.#liveTailBaselineViewportTop = row;
 						this.#nativeScrollbackViewportTop = row;
 					}
+				} else if (removed < 0 && !this.#foldedHistory && preview) {
+					// First expansion has no saved expanded frame. Shift only if
+					// the previously admitted boundary moved with the unchanged tail;
+					// ordinary growth at the end must still be committed.
+					const oldTop = this.#liveTailBaselineViewportTop;
+					const previous = this.#latestRaw;
+					const sameRow = (row: number, shift: number) =>
+						laneText(previous[row], laneWidth) === laneText(newLines[row + shift], laneWidth);
+					if (
+						oldTop > laneOffset &&
+						previous.length >= this.#livePreviewStart &&
+						oldTop <= this.#livePreviewStart &&
+						!sameRow(oldTop - 1, 0)
+					) {
+						let row = this.#livePreviewStart;
+						while (row >= oldTop && sameRow(row - 1, -removed)) row--;
+						if (row < oldTop) {
+							this.#liveTailBaselineViewportTop -= removed;
+							this.#nativeScrollbackViewportTop = this.#liveTailBaselineViewportTop;
+							if (this.#partialLaneRow) this.#partialLaneRow.row -= removed;
+						}
+					}
 				} else if (removed > 0 && !this.#foldedHistory) {
 					this.#foldedHistory = {
 						rows: this.#latestRaw,
@@ -5873,6 +5897,19 @@ export class TUI extends Container {
 				// Bottom alignment can add padding when the live card shrinks.
 				// Keep the admitted prefix in the coordinates of the actual frame.
 				const delta = preview.paddingDelta ?? 0;
+				if (
+					anchorFrame &&
+					preview.start >= anchorFrame.startRow &&
+					preview.start < anchorFrame.startRow + anchorFrame.anchors.length
+				) {
+					// The compact status replaces the preview, not an anchored chat row.
+					// Retain only the preceding anchors at their painted positions.
+					anchorFrame = {
+						startRow: anchorFrame.startRow + delta,
+						anchors: anchorFrame.anchors.slice(0, preview.start - anchorFrame.startRow),
+					};
+					this.#viewportAnchorFrame = anchorFrame;
+				}
 				if (delta) {
 					this.#liveLaneOffset += delta;
 					this.#liveLanePadding += delta;

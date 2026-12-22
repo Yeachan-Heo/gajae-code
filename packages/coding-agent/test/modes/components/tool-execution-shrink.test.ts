@@ -780,6 +780,110 @@ describe("tool completion compacts the pinned TUI", () => {
 			}
 		});
 	}
+	for (const isProcessTerminal of [false, true]) {
+		it(`does not duplicate chat rows when expanding an earlier folded tool during a live tail (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const terminal = new VirtualTerminal(80, 24, { isProcessTerminal });
+			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+			const chat = new Container();
+			const transcript = new Container();
+			chat.addChild(transcript);
+			const toolA = new ToolExecutionComponent("bash", { command: "printf a" }, {}, undefined, tui);
+			const toolB = new ToolExecutionComponent("bash", { command: "printf b" }, {}, undefined, tui);
+			const chatRows = Array.from({ length: 40 }, (_, i) => `chat-${String(i).padStart(2, "0")}`);
+			transcript.addChild(toolA);
+			transcript.addChild(fixed(chatRows));
+			transcript.addChild(toolB);
+			const footer = fixed(["editor", "footer"]);
+			tui.addChild(chat);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			toolA.updateResult(
+				{
+					content: [
+						{
+							type: "text",
+							text: Array.from({ length: 100 }, (_, i) => `a-${String(i).padStart(3, "0")}`).join("\n"),
+						},
+					],
+				},
+				false,
+			);
+			toolA.setExpanded(false);
+			const render = async () => {
+				tui.requestRender();
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+			};
+			const tokens = (lines: string[]): string[] => lines.flatMap(line => line.match(/chat-\d+/g) ?? []);
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				toolB.updateResult(
+					{
+						content: [{ type: "text", text: Array.from({ length: 40 }, (_, i) => `b-stream-${i}`).join("\n") }],
+					},
+					true,
+				);
+				await render();
+
+				toolA.setExpanded(true);
+				await render();
+				expect(tokens(plain(terminal.getScrollBuffer()))).toEqual(chatRows);
+			} finally {
+				toolA.dispose();
+				toolB.dispose();
+				tui.stop();
+			}
+		});
+	}
+
+	for (const isProcessTerminal of [false, true]) {
+		it(`does not duplicate committed framed rows when closing IRC during a live tail (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const width = 100;
+			const terminal = new VirtualTerminal(width, 24, { isProcessTerminal });
+			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+			const chatContainer = new Container();
+			const split = new IrcSplitViewComponent(chatContainer, new IrcObservationLedger(), sidebarTheme);
+			split.setVisible(true);
+			const narrowWidth = computeIrcWorkLaneWidths(width, true).leftWidth;
+			const framed: Component = {
+				render: renderWidth => (renderWidth <= narrowWidth ? ["│ PREFIX │", "│ SUFFIX │"] : ["│ PREFIXSUFFIX │"]),
+				invalidate() {},
+			};
+			const followingRows = Array.from({ length: 20 }, (_, i) => `follow-${String(i).padStart(2, "0")}`);
+			const tool = new ToolExecutionComponent("bash", { command: "printf b" }, {}, undefined, tui);
+			const footer = fixed(["editor", "footer"]);
+			chatContainer.addChild(framed);
+			chatContainer.addChild(fixed(followingRows));
+			chatContainer.addChild(tool);
+			tui.addChild(split);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			const render = async () => {
+				tui.requestRender();
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+			};
+			const tokens = (lines: string[]): string[] =>
+				lines.flatMap(line => line.match(/PREFIX|SUFFIX|follow-\d+/g) ?? []);
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				expect(tokens(plain(terminal.getScrollBuffer()).slice(0, -terminal.rows))).toEqual(["PREFIX"]);
+
+				split.setVisible(false);
+				await render();
+				tool.updateResult({ content: [{ type: "text", text: "done-b" }] }, false);
+				await render();
+
+				expect(tokens(plain(terminal.getScrollBuffer()))).toEqual(["PREFIX", "SUFFIX", ...followingRows]);
+			} finally {
+				tool.dispose();
+				tui.stop();
+			}
+		});
+	}
+
 	class FailingScrollTerminal extends VirtualTerminal {
 		scrollWrites = 0;
 		failOnScrollNumber = 0;
