@@ -9,6 +9,7 @@ import type { SessionIndex } from "../src/sdk/broker/session-index";
 import { SdkClient } from "../src/sdk/client";
 import type { SessionLifecycleService } from "../src/sdk/lifecycle/service";
 import { type SessionRouterClient, SessionRouterError, type SessionRouterFrame } from "../src/sdk/router";
+import { getSecureLocalAuthority } from "../src/sdk/secure-local-authority";
 
 const flush = async (rounds = 8) => {
 	for (let i = 0; i < rounds; i += 1) await Bun.sleep(0);
@@ -716,6 +717,105 @@ describe("attached session model", () => {
 			code: "stale_request",
 		});
 		await attached.stop();
+	});
+
+	test("pending refresh follows continuation cursors for asks and gates", async () => {
+		const transport = new FakeTransport();
+		transport.queryHandler = async (query, _input, cursor) => {
+			if (query === "ask.requests.list") {
+				return cursor === undefined
+					? {
+							ok: true,
+							page: {
+								items: [{ id: "ask-1", question: "First", options: ["A"], interaction: "selector" }],
+								complete: false,
+								continuationCursor: "asks:2",
+							},
+						}
+					: {
+							ok: true,
+							page: {
+								items: [{ id: "ask-2", question: "Second", options: ["B"], interaction: "selector" }],
+								complete: true,
+							},
+						};
+			}
+			if (query === "workflow.gates.list") {
+				return cursor === undefined
+					? {
+							ok: true,
+							page: {
+								items: [{ gate_id: "gate-1", tag: "pending", stage: "plan", kind: "ask" }],
+								complete: false,
+								continuationCursor: "gates:2",
+							},
+						}
+					: {
+							ok: true,
+							page: {
+								items: [{ gate_id: "gate-2", tag: "pending", stage: "plan", kind: "ask" }],
+								complete: true,
+							},
+						};
+			}
+			return undefined;
+		};
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			transport,
+		});
+		await attached.start();
+		expect(
+			attached
+				.pendingInteractions()
+				.map(item => item.key)
+				.filter(key => key.startsWith("ask:")),
+		).toEqual(["ask:ask-1", "ask:ask-2"]);
+		expect(
+			attached
+				.pendingInteractions()
+				.map(item => item.key)
+				.filter(key => key.startsWith("gate:")),
+		).toEqual(["gate:gate-1", "gate:gate-2"]);
+		expect(transport.queries.filter(query => query.query === "ask.requests.list").map(query => query.cursor)).toEqual(
+			[undefined, "asks:2"],
+		);
+		expect(
+			transport.queries.filter(query => query.query === "workflow.gates.list").map(query => query.cursor),
+		).toEqual([undefined, "gates:2"]);
+		await attached.stop();
+	});
+
+	test("advertises gate and execution-approval responder capabilities", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-responder-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		const sessionId = "responder-session";
+		const endpointMtimeMs = await writeAttachEndpoint(repo, sessionId);
+		await getSecureLocalAuthority(agentDir);
+		let capabilities: readonly string[] | undefined;
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId,
+			pollIntervalMs: 0,
+			routerDeps: {
+				createIndex: () => attachRouterIndex(repo, sessionId, endpointMtimeMs),
+				createClient: async authority => {
+					capabilities = authority.capabilities;
+					return attachRouterClient(sessionId, repo);
+				},
+				setInterval: (() => 0) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			await attached.start();
+			expect(capabilities).toEqual(expect.arrayContaining(["gate_responder_v1", "execution_approval_responder_v1"]));
+		} finally {
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
 	});
 
 	test("keeps router retries alive when a live session connects after the router startup budget", async () => {
