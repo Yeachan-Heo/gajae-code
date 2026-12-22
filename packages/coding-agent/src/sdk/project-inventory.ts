@@ -41,14 +41,17 @@ export async function forkEmbeddedSession(
 			undefined,
 			undefined,
 			{ surface: input.owner?.surface ?? sessionOwnerSurface() },
-		);
-		if (copied.kind !== "forked") throw new EmbeddedForkOutcomeUnknownError(copied);
-		return copied.manager;
-	} catch (error) {
-		// The strict fork may fail a final authority or durability check after publication.
-		// Never delete its evidence or retry implicitly.
-		if (error instanceof EmbeddedForkOutcomeUnknownError) throw error;
-		throw new EmbeddedForkOutcomeUnknownError(error);
+		).catch((error: unknown) => {
+			throw new EmbeddedForkOutcomeUnknownError(error);
+		});
+		if (copied.kind === "forked") return copied.manager;
+		// File-backed forks check schema and size before publication. Identity failures
+		// can also come from the final source check after publication.
+		if (copied.reason === "malformed" || copied.reason === "oversized")
+			throw new Error("Could not create captured session fork: source rejected before publication", {
+				cause: copied,
+			});
+		throw new EmbeddedForkOutcomeUnknownError(copied);
 	} finally {
 		capture.snapshot.close();
 	}

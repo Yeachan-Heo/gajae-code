@@ -258,22 +258,63 @@ describe("forkEmbeddedSession", () => {
 		}
 	});
 
-	it("reports uncertain publication without retrying or removing durability evidence", async () => {
-		const { root, cwd } = await makeSyntheticProject("gjc-fork-durability-");
-		const source = await createBranchedSource(cwd, path.join(root, "source"));
-		const directory = path.join(root, "destination");
-		const open = nodeFs.promises.open;
-		const failure = new Error("parent durability failed");
-		using failedOpen = vi.spyOn(nodeFs.promises, "open").mockImplementation(async (...args) => {
-			if (String(args[0]) === root && args[1] === "r") throw failure;
-			return open(...args);
-		});
-		const result = forkEmbeddedSession({ cwd, directory, file: source.file });
-		await expect(result).rejects.toBeInstanceOf(EmbeddedForkOutcomeUnknownError);
-		await expect(result).rejects.toMatchObject({ cause: failure });
-		expect(failedOpen.mock.calls.filter(([file, flags]) => String(file) === root && flags === "r")).toHaveLength(1);
-		expect((await fs.readdir(directory)).filter(file => file.endsWith(".jsonl"))).toHaveLength(1);
-	});
+	it.skipIf(process.platform === "win32")(
+		"rejects a source changed by managed permission repair without claiming it",
+		async () => {
+			const { cwd, agentDir } = await makeSyntheticProject("gjc-managed-repair-");
+			const destination = SessionManager.managedDestination(cwd, agentDir);
+			const source = await createPersistedSession(cwd, destination, ["source"]);
+			const original = await Bun.file(source.file).text();
+			await fs.chmod(source.file, 0o644);
+			const input = { file: source.file, cwd, agentDir, managed: true } as const;
+			// The bounded repair walk may defer this file. Force the repair between capture and validation.
+			const prepare = SessionManager.managedDestination.bind(SessionManager);
+			using repair = vi.spyOn(SessionManager, "managedDestination").mockImplementationOnce((...args) => {
+				const prepared = prepare(...args);
+				nodeFs.chmodSync(source.file, 0o600);
+				return prepared;
+			});
+			await expect(forkEmbeddedSession(input)).rejects.toMatchObject({ cause: { reason: "identity-mismatch" } });
+			expect(repair).toHaveBeenCalledTimes(1);
+			expect((await fs.stat(source.file)).mode & 0o777).toBe(0o600);
+			expect(await Bun.file(source.file).text()).toBe(original);
+			expect((await fs.readdir(destination.directory)).filter(f => f.endsWith(".jsonl"))).toEqual([
+				path.basename(source.file),
+			]);
+			const copy = await forkEmbeddedSession(input);
+			const id = copy.getSessionId();
+			try {
+				const owners = await probeSessionOwners([source.id, id]);
+				expect(owners.get(source.id)).toEqual({ state: "free" });
+				expect(owners.get(id)).toMatchObject({ state: "held", self: true });
+			} finally {
+				await closeManagerStrict(copy);
+			}
+			expect((await probeSessionOwners([id])).get(id)).toEqual({ state: "free" });
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"reports uncertain publication without retrying or removing durability evidence",
+		async () => {
+			const { root, cwd } = await makeSyntheticProject("gjc-fork-durability-");
+			const source = await createBranchedSource(cwd, path.join(root, "source"));
+			const directory = path.join(root, "destination");
+			const open = nodeFs.promises.open;
+			const failure = new Error("parent durability failed");
+			using failedOpen = vi.spyOn(nodeFs.promises, "open").mockImplementation(async (...args) => {
+				if (String(args[0]) === root && args[1] === "r") throw failure;
+				return open(...args);
+			});
+			const result = forkEmbeddedSession({ cwd, directory, file: source.file });
+			await expect(result).rejects.toBeInstanceOf(EmbeddedForkOutcomeUnknownError);
+			await expect(result).rejects.toMatchObject({ cause: failure });
+			expect(failedOpen.mock.calls.filter(([file, flags]) => String(file) === root && flags === "r")).toHaveLength(
+				1,
+			);
+			expect((await fs.readdir(directory)).filter(file => file.endsWith(".jsonl"))).toHaveLength(1);
+		},
+	);
 
 	it("rejects an invalid capture without creating a destination", async () => {
 		const { root, cwd } = await makeSyntheticProject("gjc-sdk-project-fork-invalid-");
@@ -313,9 +354,13 @@ describe("forkEmbeddedSession", () => {
 			"Could not create captured session fork",
 		);
 		const agentDir = path.join(root, "managed");
-		await expect(forkEmbeddedSession({ file: invalidEntry, cwd, managed: true, agentDir })).rejects.toBeInstanceOf(
-			EmbeddedForkOutcomeUnknownError,
-		);
+		await expect(forkEmbeddedSession({ file: invalidEntry, cwd, managed: true, agentDir })).rejects.toMatchObject({
+			name: "Error",
+			cause: { reason: "malformed" },
+		});
+		const prepared = await fs.readdir(agentDir, { recursive: true });
+		expect(prepared.length).toBeGreaterThan(0);
+		expect(prepared.filter(file => file.endsWith(".jsonl"))).toEqual([]);
 		expect((await listEmbeddedProjectSessions({ cwd, agentDir, directory: destination })).managed).toEqual([]);
 		await expect(fs.access(destination)).rejects.toMatchObject({ code: "ENOENT" });
 	});
