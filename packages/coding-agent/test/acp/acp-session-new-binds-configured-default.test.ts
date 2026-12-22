@@ -159,6 +159,9 @@ async function createBindingFixture(options: BindingFixtureOptions = {}) {
 						const bind = input as { id?: unknown; thinkingLevel?: unknown } | undefined;
 						selectedModel = String(bind?.id ?? "");
 						if (typeof bind?.thinkingLevel === "string") selectedThinking = bind.thinkingLevel;
+					} else if (operation === "thinking.set") {
+						const level = (input as { level?: unknown } | undefined)?.level;
+						if (typeof level === "string") selectedThinking = level;
 					}
 					socket.send(JSON.stringify({ type: "control_response", id: frame.id, ok: true, result }));
 				}
@@ -301,6 +304,46 @@ describe("ACP configured default model binding", () => {
 			});
 			const thinkingOption = response.configOptions?.find(option => option.id === "thinking");
 			expect(thinkingOption?.currentValue).toBe("high");
+		} finally {
+			fixture.dispose();
+		}
+	});
+
+	it("keeps an explicit startup thinking level over the default role's level during binding", async () => {
+		const fixture = await createBindingFixture({
+			effective: { provider: "omniroute", modelId: "resolved-model", thinkingLevel: "high" },
+			startupOptions: { thinkingLevel: "low" },
+		});
+		try {
+			await fixture.agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+			const response = await fixture.agent.newSession({ cwd: fixture.cwd, mcpServers: [] });
+			expect(fixture.controlOperations.map(entry => entry.operation)).toEqual([
+				"permission_mode.set",
+				"thinking.set",
+				"model.startup_bind",
+			]);
+			expect(fixture.controlOperations).toContainEqual({
+				operation: "model.startup_bind",
+				input: { id: "omniroute/resolved-model", thinkingLevel: "low" },
+			});
+			const thinkingOption = response.configOptions?.find(option => option.id === "thinking");
+			expect(thinkingOption?.currentValue).toBe("low");
+		} finally {
+			fixture.dispose();
+		}
+	});
+
+	it("keeps an explicit startup thinking level when the default role has no level suffix", async () => {
+		const fixture = await createBindingFixture({ startupOptions: { thinkingLevel: "low" } });
+		try {
+			await fixture.agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+			const response = await fixture.agent.newSession({ cwd: fixture.cwd, mcpServers: [] });
+			expect(fixture.controlOperations).toContainEqual({
+				operation: "model.startup_bind",
+				input: { id: "omniroute/free-stack", thinkingLevel: "low" },
+			});
+			const thinkingOption = response.configOptions?.find(option => option.id === "thinking");
+			expect(thinkingOption?.currentValue).toBe("low");
 		} finally {
 			fixture.dispose();
 		}

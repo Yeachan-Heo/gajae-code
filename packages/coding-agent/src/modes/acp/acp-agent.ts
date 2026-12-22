@@ -6671,12 +6671,16 @@ export class AcpAgent implements AcpAgentHandlers {
 		const selection = acpDefaultModelSelectionFromRoles(roles);
 		if (!selection) return;
 		if (remaining() < ACP_CONFIGURED_DEFAULT_BINDING_MIN_BUDGET_MS) return;
+		// An explicit startup thinking level was already applied by
+		// applyAcpStartupOptions, so it outranks the default role's suffix (and the
+		// bound model's own default level, which the host would otherwise apply).
+		const thinkingLevel = this.#startupOptions?.thinkingLevel ?? selection.thinkingLevel;
 		try {
 			await record.adapter.control(
 				"model.startup_bind",
 				{
 					id: selection.id,
-					...(selection.thinkingLevel ? { thinkingLevel: selection.thinkingLevel } : {}),
+					...(thinkingLevel ? { thinkingLevel } : {}),
 				},
 				{ deadline },
 			);
