@@ -28827,12 +28827,88 @@ export class AgentSession {
 		});
 	}
 
+	/**
+	 * Align one runtime role selector list with the configured durable role value
+	 * when both resolve to the same model chain.
+	 *
+	 * Role cycling republishes session-scope role overrides. When the durable role
+	 * map stores the same selection as a provider-qualified selector or as a
+	 * canonical (provider-coalescing) selector, publishing the runtime spelling
+	 * would leave an equivalent entry shadowing the configured one. Only a
+	 * semantically identical complete ordered chain is rewritten, evaluated under
+	 * the role consumer's resolution intent against the post-publication role map,
+	 * and it is rewritten to the configured value verbatim, so no provider pin is
+	 * invented from the currently selected variant, no synthesized comma-bearing id
+	 * can become another fallback chain, and members that do not resolve against
+	 * the current catalog stay verbatim for a later credential change. Resolution
+	 * applies the same usage-order preference as role-cycle candidate selection.
+	 */
+	#canonicalizeRuntimeRoleSelectors(
+		role: string,
+		value: ModelSelectorValue,
+		finalRoles: Readonly<Record<string, ModelSelectorValue>>,
+	): ModelSelectorValue {
+		const durable = this.settings.getGlobal("modelRoles")?.[role];
+		if (durable === undefined) return value;
+		const availableModels = this.#modelRegistry
+			.getAvailable(this.credentialSessionId)
+			.filter(model => !isImageOnlyModel(model));
+		const matchPreferences = { usageOrder: this.settings.getStorage()?.getModelUsageOrder() };
+		const finalRoleSettings = {
+			getModelRole: (target: string) => finalRoles[target],
+		};
+		// Use the same alias intent and resolution context (no session affinity) the role's
+		// actual consumer applies after publication. Session stickiness can pick a provider
+		// variant that the consumer would resolve differently, so it must not decide equivalence.
+		const aliasIntent = this.hasSessionAgentModelOverride(role)
+			? undefined
+			: this.#persistedModelProfileAliasIntent(role);
+		const resolveValue = (selector: ModelSelectorValue) =>
+			resolveModelRoleValue(selector, availableModels, {
+				settings: finalRoleSettings,
+				matchPreferences,
+				modelRegistry: this.#modelRegistry,
+				credentialSessionId: this.credentialSessionId,
+				...(aliasIntent ?? {}),
+			});
+		const sameResolution = (left: ResolvedModelRoleValue, right: ResolvedModelRoleValue): boolean => {
+			if (!left.model || !right.model) return false;
+			return (
+				left.model.provider === right.model.provider &&
+				left.model.id === right.model.id &&
+				left.explicitThinkingLevel === right.explicitThinkingLevel &&
+				(!left.explicitThinkingLevel || left.thinkingLevel === right.thinkingLevel)
+			);
+		};
+		// Preserve unresolved selector members for the equivalence check: an alias that does
+		// not resolve against the current role map is still meaningful fallback intent.
+		const expandMembers = (selector: ModelSelectorValue): string[] | undefined => {
+			const members: string[] = [];
+			for (const pattern of normalizeModelSelectorValue(selector)) {
+				const expanded = resolveConfiguredModelPatterns([pattern], finalRoleSettings);
+				if (expanded.length === 0) return undefined;
+				members.push(...expanded);
+			}
+			return members;
+		};
+		const runtimeMembers = expandMembers(value);
+		const durableMembers = expandMembers(durable);
+		if (!runtimeMembers || !durableMembers || runtimeMembers.length === 0) return value;
+		if (!sameResolution(resolveValue(value), resolveValue(durable))) return value;
+		if (runtimeMembers.length !== durableMembers.length) return value;
+		for (let index = 0; index < runtimeMembers.length; index++) {
+			if (!sameResolution(resolveValue(runtimeMembers[index]!), resolveValue(durableMembers[index]!))) return value;
+		}
+		return durable;
+	}
+
 	#publishDefaultModelSelection(
 		model: Model,
 		thinkingLevel: ThinkingLevel,
 		systemPrompt: string[] | undefined,
 		materialized: boolean,
 		recordUsage = true,
+		canonicalizeRoleOverrides = false,
 	): void {
 		this.#clearActiveRetryFallback();
 		// Concrete model selection clears session-scoped profile state (#5919).
@@ -28841,13 +28917,26 @@ export class AgentSession {
 		// is committed. Session ownership is captured in the promotion logic above.
 		this.#publishConcreteDefaultProfileState(materialized);
 		const roleOverrides = this.settings.getOverride("modelRoles");
-		if (roleOverrides && Object.hasOwn(roleOverrides, "default")) {
-			this.settings.override("modelRoles", {
-				...roleOverrides,
-				default:
-					this.settings.getGlobal("modelRoles")?.default ??
-					formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel),
-			});
+		if (roleOverrides && (canonicalizeRoleOverrides || Object.hasOwn(roleOverrides, "default"))) {
+			const published: Record<string, ModelSelectorValue> = {};
+			for (const [role, value] of Object.entries(roleOverrides)) {
+				published[role] =
+					role === "default"
+						? (this.settings.getGlobal("modelRoles")?.default ??
+							formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel))
+						: value;
+			}
+			if (canonicalizeRoleOverrides) {
+				const finalRoles: Record<string, ModelSelectorValue> = { ...this.settings.getModelRoles() };
+				if (Object.hasOwn(published, "default")) finalRoles.default = published.default!;
+				for (const [role, value] of Object.entries(roleOverrides)) {
+					if (role === "default") continue;
+					const canonical = this.#canonicalizeRuntimeRoleSelectors(role, value, finalRoles);
+					published[role] = canonical;
+					finalRoles[role] = canonical;
+				}
+			}
+			this.settings.override("modelRoles", published);
 		}
 		this.markUserModelSelection();
 		this.#unavailableModelProfile = undefined;
@@ -29166,6 +29255,7 @@ export class AgentSession {
 									preparedSystemPrompt,
 									materialized,
 									options?.recordUsage,
+									options?.roleCycle !== undefined,
 								);
 								for (const [role, selector] of requestedAssignments) {
 									if (role === "default") continue;
