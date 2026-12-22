@@ -133,7 +133,7 @@ test("bridge owns each in-flight ID through duplicate admission, fast frames and
 		acknowledgements[4]!.resolve(undefined);
 		expect(invoke).toHaveBeenCalledTimes(5);
 
-		// Aborting releases the pending ID at once and ignores late responses and late write failures.
+		// A cancelled native request may reply after a successor has reused its caller ID.
 		const abort = new AbortController();
 		const cancelled = request<string>("session.rename", { sessionId: "owned", name: "cancelled" }, "cancelled-id", {
 			signal: abort.signal,
@@ -143,9 +143,8 @@ test("bridge owns each in-flight ID through duplicate admission, fast frames and
 		abort.abort();
 		await expect(cancelled).rejects.toBeInstanceOf(DesktopRequestCancelledError);
 		await expect(cancelled).rejects.toMatchObject({ requestId: "cancelled-id", message: "Request cancelled" });
-		acknowledgements[5]!.reject(new Error("Cancelled native write failed late"));
-		receiveFrame({ type: "response", id: "cancelled-id", ok: true, result: "late response" });
-		await Promise.resolve();
+		const cancelledWire = invoke.mock.calls[5]![1] as { request: { id: string } };
+		expect(cancelledWire.request.id).not.toBe("cancelled-id");
 		const afterCancel = request<string>(
 			"session.rename",
 			{ sessionId: "owned", name: "after cancel" },
@@ -153,6 +152,9 @@ test("bridge owns each in-flight ID through duplicate admission, fast frames and
 		);
 		void afterCancel.catch(() => {});
 		await waitForWrites(7);
+		acknowledgements[5]!.reject(new Error("Cancelled native write failed late"));
+		receiveFrame({ type: "response", id: cancelledWire.request.id, ok: true, result: "late response" });
+		await Promise.resolve();
 		receiveFrame({ type: "response", id: "cancelled-id", ok: true, result: "after cancel result" });
 		await expect(afterCancel).resolves.toBe("after cancel result");
 		acknowledgements[6]!.resolve(undefined);

@@ -56,6 +56,7 @@ export function validateDesktopRequest(method: DesktopMethod, params: Record<str
 }
 
 interface PendingRequest {
+	requestId: string;
 	resolve: (value: unknown) => void;
 	reject: (reason: Error) => void;
 }
@@ -72,7 +73,7 @@ function receive(frame: DesktopFrame): void {
 			else
 				waiter.reject(
 					new DesktopRequestError(
-						frame.id,
+						waiter.requestId,
 						frame.error,
 						frame.deliveryDisposition,
 						frame.preferenceOutcome ? structuredClone(frame.preferenceOutcome) : undefined,
@@ -122,25 +123,28 @@ export async function request<T>(
 ): Promise<T> {
 	const { signal } = options;
 	if (signal?.aborted) throw new DesktopRequestCancelledError(id);
-	validateDesktopRequest(method, params, id);
+	// A cancelled request may still receive a frame. Never reuse its wire ID or retain abandoned waiters.
+	const wireId = signal ? crypto.randomUUID() : id;
+	validateDesktopRequest(method, params, wireId);
 	await connect();
 	if (signal?.aborted) throw new DesktopRequestCancelledError(id);
-	if (pending.has(id)) throw new DesktopLocalRequestError(id, "Request ID already in flight");
-	const envelope: DesktopRequest = { id, method, params };
+	if (pending.has(wireId) || [...pending.values()].some(waiter => waiter.requestId === id))
+		throw new DesktopLocalRequestError(id, "Request ID already in flight");
+	const envelope: DesktopRequest = { id: wireId, method, params };
 	const result = Promise.withResolvers<unknown>();
 	// Frames can settle before the invoke write acknowledgement returns.
 	void result.promise.catch(() => {});
-	const waiter = { resolve: result.resolve, reject: result.reject };
+	const waiter: PendingRequest = { requestId: id, resolve: result.resolve, reject: result.reject };
 	const abort = () => {
-		if (pending.get(id) !== waiter) return;
-		pending.delete(id);
+		if (pending.get(wireId) !== waiter) return;
+		pending.delete(wireId);
 		result.reject(new DesktopRequestCancelledError(id));
 	};
 	signal?.addEventListener("abort", abort, { once: true });
-	pending.set(id, waiter);
+	pending.set(wireId, waiter);
 	void invoke("engine_request", { request: envelope }).catch(error => {
-		if (pending.get(id) !== waiter) return;
-		pending.delete(id);
+		if (pending.get(wireId) !== waiter) return;
+		pending.delete(wireId);
 		result.reject(error instanceof Error ? error : new Error(String(error)));
 	});
 	try {
