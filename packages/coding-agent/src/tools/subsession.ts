@@ -3,6 +3,7 @@ import * as path from "node:path";
 import type { AgentTool, AgentToolResult } from "@gajae-code/agent-core";
 import { prompt } from "@gajae-code/utils";
 import * as z from "zod/v4";
+import { shellQuoteArgument } from "../modes/attach-command";
 import subsessionDescription from "../prompts/tools/subsession.md" with { type: "text" };
 import { SdkClientError } from "../sdk/client/client";
 import { SubsessionError, type SubsessionService } from "../sdk/subsession-service";
@@ -96,13 +97,8 @@ function requestKey(toolCallId: string): string {
 	return createHash("sha256").update(toolCallId).digest("hex");
 }
 
-function shellQuote(value: string): string {
-	if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(value)) return value;
-	return `'${value.replaceAll("'", "'\\''")}'`;
-}
-
 function attachCommand(sessionId: string, agentDir: string | undefined): string {
-	const scope = agentDir?.trim() ? ` --agent-dir ${shellQuote(path.resolve(agentDir))}` : "";
+	const scope = agentDir?.trim() ? ` --agent-dir ${shellQuoteArgument(path.resolve(agentDir))}` : "";
 	return `gjc attach ${sessionId}${scope}`;
 }
 
@@ -194,7 +190,11 @@ export class SubsessionTool implements AgentTool<typeof subsessionSchema, Receip
 				}
 				case "reconcile": {
 					const reconciled = await service.reconcile(required(input.reference), signal);
-					return receipt({ action: input.action, ...reconciled });
+					return receipt({
+						action: input.action,
+						...reconciled,
+						attachCommand: attachCommand(reconciled.sessionId, service.agentDir),
+					});
 				}
 				case "prompt":
 					return receipt({

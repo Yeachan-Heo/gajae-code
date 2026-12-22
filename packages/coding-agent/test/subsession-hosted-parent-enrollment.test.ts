@@ -438,3 +438,53 @@ test("an ACP parent omits client-routed tools from the hosted child allowlist", 
 		await settings.close();
 	}
 });
+
+test("subsession discovery guidance respects the discoverable tool allowlist", async () => {
+	using temp = TempDir.createSync("@gjc-hosted-parent-discovery-allowlist-");
+	const cwd = temp.path();
+	const agentDir = path.join(cwd, "agent");
+	await fs.mkdir(agentDir, { recursive: true });
+	const auth = await AuthStorage.create(getAgentDbPath(agentDir));
+	await auth.set("anthropic", { type: "api_key", key: "persisted-hosted-parent" });
+	auth.close();
+
+	for (const [allowlist, shouldGuide] of [
+		[["read", "write"], false],
+		[["read", "write", "subsession"], true],
+	] as const) {
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"goal.enabled": false,
+			"tools.discoveryMode": "all",
+		});
+		let session: AgentSession | undefined;
+		try {
+			const created = await createLifecycleAgentSession({
+				cwd,
+				agentDir,
+				settings,
+				sessionManager: SessionManager.inMemory(cwd),
+				modelId,
+				model: bundledModel,
+				parentSurface: "acp",
+				allowPersistedChildren: true,
+				discoverableToolAllowedNames: [...allowlist],
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableLsp: false,
+			});
+			if ("failure" in created) throw new Error(`Lifecycle construction failed: ${created.failure.message}`);
+			session = created.session;
+			expect(session.getActiveToolNames()).not.toContain("subsession");
+			const promptText = session.systemPrompt.join("\n");
+			if (shouldGuide) expect(promptText).toContain("discover `subsession`");
+			else expect(promptText).not.toContain("discover `subsession`");
+		} finally {
+			await session?.dispose();
+			await settings.close();
+		}
+	}
+});

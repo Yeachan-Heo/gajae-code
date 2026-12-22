@@ -6129,6 +6129,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				toolDiscoveryActive: effectiveDiscoveryMode === "all" || mcpDiscoveryEnabled,
 				subsessionDiscoverable:
 					parentCapabilityGrant !== undefined &&
+					(options.discoverableToolAllowedNames === undefined ||
+						options.discoverableToolAllowedNames.some(name => name.toLowerCase() === "subsession")) &&
 					toolRegistry.has("subsession") &&
 					!toolNames.includes("subsession"),
 				eagerTasks: resolveEagerTasks(),
