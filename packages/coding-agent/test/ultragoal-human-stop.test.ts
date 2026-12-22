@@ -379,10 +379,14 @@ describe("human-authoritative Ultragoal stop", () => {
 			return write(...args);
 		});
 		try {
-			await expect(h.stop()).rejects.toThrow("inline marker cleanup failed");
+			// The publication commit dispatches the owned abort first, so the secondary
+			// marker cleanup failure is reported as a cleanup failure, not as a
+			// cancellation that never started.
+			await expect(h.stop()).rejects.toThrow("cleanup failed");
 		} finally {
 			spy.mockRestore();
 		}
+		expect(h.aborts()).toBe(1);
 		expect(await Bun.file(marker).json()).toMatchObject({ held: true, publicationPending: true });
 		await expect(createUltragoalPlan(input)).rejects.toThrow("held");
 		await h.stop();
@@ -1004,6 +1008,52 @@ describe("human-authoritative Ultragoal stop", () => {
 		} finally {
 			unregisterOwnedRegistration(key);
 		}
+	});
+
+	test("an uncertain inline force-drop fences a same-session turn without a durable run", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const sessionId = h.manager.getSessionId();
+		const key: TurnRegistrationKey = {
+			endpointGeneration: 1,
+			lineageIdHash: "inline-fence-lineage",
+			promptAttemptEpoch: 1,
+			endpointId: sessionId,
+			jobId: "inline-fence-job",
+			jobGeneration: "gen-1",
+		};
+		// An ordinary user goal with no Ultragoal state takes the inline branch, and a
+		// hosted terminal abort that cannot prove its owned work stopped must still fence
+		// a later root turn instead of admitting it beside the surviving work.
+		h.session.registerHumanGoalStopAbort(async () => ({ turn: "no_active_turn", ownedWork: "uncertain" }));
+		// A live endpoint-owned registration is what the admission re-settlement consults:
+		// without the latch the inline stop admits this turn beside the registered work.
+		vi.spyOn(AsyncJobManager, "endpointIdOf").mockReturnValue(sessionId);
+		registerOwnedRegistration(key, { isJobTerminal: () => false });
+		try {
+			await h.drop();
+			expect(h.session.getGoalModeState()).toBeUndefined();
+			await expect(h.session.prompt("Continue in the same session")).rejects.toMatchObject({
+				code: "owned_work_unsettled",
+			});
+			expect(h.session.isStreaming).toBe(false);
+		} finally {
+			unregisterOwnedRegistration(key);
+		}
+	});
+
+	test("resuming a goal inherited from the parent Ultragoal run is refused instead of reporting success", async () => {
+		const h = await harness("steer", false, true, { goal: "none" });
+		await h.session.goalRuntime.createGoal({
+			objective: "Continue the parent run",
+			provenance: { source: "ultragoal", runId: "parent-run", goalId: "G001" },
+		});
+		await h.session.goalRuntime.pauseGoal();
+		// Inherited state normalizes back to paused, so a resume that persisted an active
+		// state would report success and then never continue.
+		await expect(h.session.goalRuntime.resumeGoal()).rejects.toThrow("a fork cannot resume it");
+		const state = h.session.getGoalModeState();
+		expect(state?.enabled).toBe(false);
+		expect(state?.goal.status).toBe("paused");
 	});
 
 	test("without SDK or notification callbacks the TUI commits cancellation before aborting locally", async () => {

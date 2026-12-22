@@ -2188,8 +2188,12 @@ function pythonSystemCallArguments(script: string): { starts: number[]; unclassi
 	const callableCode = `${code}\n${interpolatedCode}`.replace(/\\\r?\n/g, " ");
 	const subprocessMethods = "run|Popen|call|check_call|check_output|getoutput|getstatusoutput";
 	const osLaunchMethods = "popen|spawn[a-zA-Z_]*|exec[a-zA-Z_]*|posix_spawn[a-zA-Z_]*|forkpty|fork";
+	// asyncio spawns through its own module functions and through event-loop methods;
+	// both start a child outside the runner's process group.
+	const asyncioLaunchMethods = "create_subprocess_exec|create_subprocess_shell|subprocess_exec|subprocess_shell";
 	const subprocessModules = new Set<string>(["subprocess"]);
 	const osModules = new Set<string>(["os"]);
+	const asyncioModules = new Set<string>(["asyncio"]);
 	for (const statement of code.split(/[;\n]/)) {
 		const imported = statement.trim().match(/^import\s+(.+)$/);
 		if (!imported) continue;
@@ -2199,6 +2203,7 @@ function pythonSystemCallArguments(script: string): { starts: number[]; unclassi
 			const [, moduleName, alias] = parsed;
 			if (moduleName === "subprocess") subprocessModules.add(alias ?? "subprocess");
 			else if (moduleName === "os") osModules.add(alias ?? "os");
+			else if (moduleName === "asyncio") asyncioModules.add(alias ?? "asyncio");
 		}
 	}
 	for (const alias of subprocessModules) {
@@ -2211,7 +2216,16 @@ function pythonSystemCallArguments(script: string): { starts: number[]; unclassi
 		if (new RegExp(`\\b[A-Za-z_]\\w*\\s*=\\s*${alias}\\s*\\.\\s*(?:system|${osLaunchMethods})\\b`).test(callableCode))
 			unclassifiable = true;
 	}
-	for (const imported of code.matchAll(/\bfrom\s+(subprocess|os)\s+import\s+(?:\(([^)]*)\)|([^;\n]+))/g)) {
+	for (const alias of asyncioModules) {
+		if (new RegExp(`\\b${alias}\\s*\\.\\s*(?:${asyncioLaunchMethods})\\s*\\(`).test(callableCode))
+			unclassifiable = true;
+		if (new RegExp(`\\b[A-Za-z_]\\w*\\s*=\\s*${alias}\\s*\\.\\s*(?:${asyncioLaunchMethods})\\b`).test(callableCode))
+			unclassifiable = true;
+	}
+	// A loop method (`loop.subprocess_exec(...)`) or a re-exported name reaches the same
+	// spawn without the module spelling, so any call by that name stays conservative.
+	if (new RegExp(`(?:^|[^\\w])(?:${asyncioLaunchMethods})\\s*\\(`, "m").test(callableCode)) unclassifiable = true;
+	for (const imported of code.matchAll(/\bfrom\s+(subprocess|os|asyncio)\s+import\s+(?:\(([^)]*)\)|([^;\n]+))/g)) {
 		const moduleName = imported[1];
 		const names = imported[2] ?? imported[3] ?? "";
 		for (const item of names.split(",")) {
@@ -2224,13 +2238,17 @@ function pythonSystemCallArguments(script: string): { starts: number[]; unclassi
 			if (importedName === "*") {
 				if (moduleName === "subprocess") {
 					if (new RegExp(`\\b(?:${subprocessMethods})\\s*\\(`).test(callableCode)) unclassifiable = true;
+				} else if (moduleName === "asyncio") {
+					if (new RegExp(`\\b(?:${asyncioLaunchMethods})\\s*\\(`).test(callableCode)) unclassifiable = true;
 				} else if (new RegExp(`\\b(?:system|${osLaunchMethods})\\s*\\(`).test(callableCode)) unclassifiable = true;
 				continue;
 			}
 			const isProcessLaunch =
 				moduleName === "subprocess"
 					? new RegExp(`^(?:${subprocessMethods})$`).test(importedName)
-					: new RegExp(`^(?:system|${osLaunchMethods})$`).test(importedName);
+					: moduleName === "asyncio"
+						? new RegExp(`^(?:${asyncioLaunchMethods})$`).test(importedName)
+						: new RegExp(`^(?:system|${osLaunchMethods})$`).test(importedName);
 			if (!isProcessLaunch) continue;
 			const localName = alias ?? importedName;
 			if (

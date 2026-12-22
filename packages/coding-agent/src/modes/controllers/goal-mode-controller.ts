@@ -692,6 +692,14 @@ export class GoalModeController {
 
 	async #resume(): Promise<void> {
 		if (!this.#getPausedState()) return this.ctx.showWarning("No paused goal to resume.");
+		const goal = this.ctx.session.getGoalModeState()?.goal;
+		// An inherited Ultragoal goal is paused on purpose: this fork does not own the
+		// run, and goal-state normalization forces it back to paused. Reporting success
+		// here would leave the user with a "resumed" goal that never continues.
+		if (isInheritedUltragoalGoal(goal, this.ctx.sessionManager.getSessionId()))
+			return this.ctx.showWarning(
+				"This goal was inherited from the Ultragoal run that created this session; a fork cannot resume it. Resume the run from the original session, or drop this goal here and create a new one.",
+			);
 		await this.enter({ resume: true, silent: true });
 		this.ctx.showStatus("Goal mode resumed.");
 		this.scheduleContinuation();

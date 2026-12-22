@@ -4071,6 +4071,12 @@ process.stdout.write(JSON.stringify(decision));`,
 			`import os; os.spawnlp(os.P_WAIT, "rm", "rm", "-f", ${JSON.stringify(marker)})`,
 			`from os import popen as p; p("rm -f ${marker}")`,
 			`from os import *; popen("rm -f ${marker}")`,
+			`import asyncio; asyncio.create_subprocess_exec("rm", "-f", ${JSON.stringify(marker)})`,
+			`import asyncio; asyncio.create_subprocess_shell("rm -f ${marker}")`,
+			`import asyncio as aio; aio.create_subprocess_exec("rm", "-f", ${JSON.stringify(marker)})`,
+			`from asyncio import create_subprocess_exec as launch; launch("rm", "-f", ${JSON.stringify(marker)})`,
+			`from asyncio import *; create_subprocess_shell("rm -f ${marker}")`,
+			`import asyncio; loop = asyncio.get_event_loop(); loop.subprocess_exec(None, "rm", "-f", ${JSON.stringify(marker)})`,
 		];
 		for (const code of blockedScripts) {
 			const decision = await getWorkflowMutationDecision({
@@ -4090,6 +4096,8 @@ process.stdout.write(JSON.stringify(decision));`,
 			`import subprocess as sp; print(sp.__doc__)`,
 			`from subprocess import run; print("status")`,
 			`import os as o; print(o.name)`,
+			`import asyncio; print(asyncio.__doc__)`,
+			`import asyncio; async def main(): return await asyncio.sleep(0)`,
 			`import subprocess; print("subprocess.run(['x'])")`,
 			`import subprocess\n# subprocess.run("rm -f x")\nprint("status")`,
 		]) {

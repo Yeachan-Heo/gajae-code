@@ -1519,6 +1519,10 @@ export async function cancelUltragoalRun(
 				await writeJsonAtomic(inlineMarker, inlineGoalCancellationMarker(true), { cwd });
 			}
 			await writeJsonAtomic(publicationPath(cwd, sessionId), { generation: confirmation.eventId }, { cwd });
+			// Dispatch owned abort at the publication commit, before the secondary marker
+			// write can fail. A failure below then reports a cleanup gap instead of
+			// leaving the foreground turn running behind a committed fence.
+			onCommit();
 			if (inlineMarker) {
 				try {
 					await writeJsonAtomic(inlineMarker, inlineGoalCancellationMarker(false), { cwd });
@@ -1527,7 +1531,6 @@ export async function cancelUltragoalRun(
 					throw error;
 				}
 			}
-			onCommit();
 			return false;
 		}
 		// Only the live host can distinguish a first confirmation from cleanup retry.

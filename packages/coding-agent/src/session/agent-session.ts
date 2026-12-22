@@ -8450,6 +8450,17 @@ export class AgentSession {
 		this.#syncTodoPhasesFromBranch();
 		this.#goalRuntime = new GoalRuntime({
 			assertCanActivate: async (operation, provenance) => {
+				// A forked session inherits the parent run's goal but not its run ownership;
+				// inherited state is normalized back to paused, so resume must refuse rather
+				// than persist an active state that can never continue.
+				if (
+					operation === "resume" &&
+					provenance?.source === "ultragoal" &&
+					provenance.runId !== this.sessionManager.getSessionId()
+				)
+					throw new Error(
+						"This goal was inherited from the Ultragoal run that created this session; a fork cannot resume it. Resume the run from the original session, or drop this goal here and create a new one.",
+					);
 				const held =
 					operation === "create" ? await this.#goalCreateHeld(provenance) : await this.#goalContinuationHeld();
 				if (held) throw new Error("This run is held. Confirm /goal drop --force interactively to abandon it.");
@@ -19181,14 +19192,15 @@ export class AgentSession {
 		const execution = abortResult
 			? await abortResult
 			: { turn: "uncertain", ownedWork: "uncertain", reason: "already_cancelled" };
-		if (durable) {
-			const ownedWork =
-				typeof execution === "object" && execution !== null && "ownedWork" in execution
-					? execution.ownedWork
-					: "uncertain";
-			if (ownedWork === "stopped") this.#unsettledHumanStopOwnedWork.delete(sessionId);
-			else this.#unsettledHumanStopOwnedWork.add(sessionId);
-		}
+		// An unproven stop fences the session even for a non-durable inline stop: job
+		// cancellation is cooperative, so a surviving endpoint-owned job outlives the
+		// foreground turn and would otherwise admit a later same-session prompt.
+		const ownedWork =
+			typeof execution === "object" && execution !== null && "ownedWork" in execution
+				? execution.ownedWork
+				: "uncertain";
+		if (ownedWork === "stopped") this.#unsettledHumanStopOwnedWork.delete(sessionId);
+		else this.#unsettledHumanStopOwnedWork.add(sessionId);
 		this.#committingGoalStops.delete(sessionId);
 		if (!durable) {
 			this.#humanStoppedGoalSessions.delete(sessionId);
