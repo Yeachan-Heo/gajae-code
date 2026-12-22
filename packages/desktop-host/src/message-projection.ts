@@ -16,6 +16,11 @@ export const HISTORY_PAGE_BYTES = 2_000_000;
 /** Maximum encoded bytes for one inline preview. The enclosing page has a shared budget too. */
 export const IMAGE_PREVIEW_BYTES = 256_000;
 const MAX_BLOCKS = 128;
+/** Only large settled assistant bodies are worth remembering; small redactions are cheap. */
+const ASSISTANT_CACHE_MIN_CHARS = 32 * 1024;
+/** Bounded UTF-16 storage for reused assistant redactions across frames. */
+export const ASSISTANT_CACHE_BYTES = 32 * 1024 * 1024;
+const ASSISTANT_CACHE_ENTRY_BYTES = 256;
 const withheld = "[withheld: display limit]";
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const unavailable = "Image preview is unavailable.";
@@ -23,6 +28,79 @@ const tooLarge = "Image is too large to preview.";
 const record = (value: unknown): Record<string, unknown> | undefined =>
 	value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 const bytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), "utf8") + 1;
+
+interface AssistantRedaction {
+	epoch: object;
+	generation: number | undefined;
+	kind: "message" | "block";
+	type: "text" | "thinking";
+	source: string;
+	redacted: string;
+	bytes: number;
+}
+
+/**
+ * Reuses the redaction of a large settled assistant body while its source string, redaction scope,
+ * and session generation are unchanged. The caller still applies storeBody every frame, so a body
+ * evicted from that store is rebuilt instead of serving a stale reference.
+ */
+const assistantRedactions = new Map<object, AssistantRedaction>();
+let assistantRedactionBytes = 0;
+
+function dropAssistantRedaction(key: object, entry: AssistantRedaction): void {
+	assistantRedactions.delete(key);
+	assistantRedactionBytes -= entry.bytes;
+}
+
+function rememberAssistantRedaction(
+	key: object,
+	kind: AssistantRedaction["kind"],
+	type: AssistantRedaction["type"],
+	source: string,
+	redacted: string,
+	epoch: object,
+	generation: number | undefined,
+): void {
+	const previous = assistantRedactions.get(key);
+	if (previous) dropAssistantRedaction(key, previous);
+	const size = ASSISTANT_CACHE_ENTRY_BYTES + (source.length + redacted.length) * 2;
+	if (size > ASSISTANT_CACHE_BYTES) return;
+	while (assistantRedactionBytes + size > ASSISTANT_CACHE_BYTES && assistantRedactions.size > 0) {
+		const oldest = assistantRedactions.keys().next().value!;
+		dropAssistantRedaction(oldest, assistantRedactions.get(oldest)!);
+	}
+	assistantRedactions.set(key, { epoch, generation, kind, type, source, redacted, bytes: size });
+	assistantRedactionBytes += size;
+}
+
+function redactAssistantContent(
+	key: object,
+	kind: AssistantRedaction["kind"],
+	type: AssistantRedaction["type"],
+	content: string,
+	scope: { epoch: object; generation: number | undefined } | undefined,
+	redact: (text: string) => string,
+): string {
+	if (!scope || content.length < ASSISTANT_CACHE_MIN_CHARS) return redact(content);
+	const cached = assistantRedactions.get(key);
+	if (
+		cached &&
+		cached.epoch === scope.epoch &&
+		cached.generation === scope.generation &&
+		cached.kind === kind &&
+		cached.type === type &&
+		cached.source === content
+	) {
+		// Refresh the entry's position for least-recently-used eviction.
+		assistantRedactions.delete(key);
+		assistantRedactions.set(key, cached);
+		return cached.redacted;
+	}
+	const redacted = redact(content);
+	rememberAssistantRedaction(key, kind, type, content, redacted, scope.epoch, scope.generation);
+	return redacted;
+}
+
 const messageId = (index: number, timestamp: unknown): string =>
 	`${index}:${typeof timestamp === "number" && Number.isFinite(timestamp) ? timestamp : ""}`;
 /** The source transcript index a projected message id encodes (see `messageId`). */
@@ -220,13 +298,24 @@ function project(
 			: undefined;
 	const blocks: DesktopMessageBlock[] = [];
 	const remaining = { text: limit, thinking: limit };
+	const assistant = role === "assistant";
+	const assistantScope =
+		assistant &&
+		epoch &&
+		value !== copy?.streamingMessage &&
+		typeof message.stopReason === "string" &&
+		message.stopReason !== "error"
+			? { epoch, generation: copy?.sessionGeneration }
+			: undefined;
 	let truncated = false;
 	let rich = false;
+	const rawContent = message.content;
+	const stringContent = typeof rawContent === "string";
 	const parts =
-		typeof message.content === "string"
-			? [{ type: "text", text: message.content }]
-			: Array.isArray(message.content)
-				? message.content
+		typeof rawContent === "string"
+			? [{ type: "text", text: rawContent }]
+			: Array.isArray(rawContent)
+				? rawContent
 				: [];
 	for (let index = parts.length - 1; index >= 0; index--) {
 		const block = record(parts[index]);
@@ -234,6 +323,23 @@ function project(
 		if (block.type === "text" || block.type === "thinking") {
 			const content = block.type === "text" ? block.text : block.thinking;
 			if (typeof content !== "string" || !content) continue;
+			if (assistant) {
+				// Assistant bodies stay whole for Host-side storage; redact the entire string first.
+				const type = block.type === "text" ? "text" : "thinking";
+				blocks.push({
+					type,
+					text: redactAssistantContent(
+						stringContent ? message : block,
+						stringContent ? "message" : "block",
+						type,
+						content,
+						assistantScope,
+						redact,
+					),
+				});
+				if (type === "thinking") rich = true;
+				continue;
+			}
 			const available = remaining[block.type];
 			if (blocks.length >= MAX_BLOCKS || available <= 0) {
 				truncated = true;
@@ -373,6 +479,7 @@ function fitMessage(message: DesktopMessage, budget: number): DesktopMessage | u
 export function fitMessages(
 	messages: DesktopMessage[],
 	budget: number,
+	storeBody?: (message: DesktopMessage) => DesktopMessage,
 ): { messages: DesktopMessage[]; truncated: boolean } {
 	const result: DesktopMessage[] = [];
 	// bytes() includes one comma per item; a nonempty array needs one additional bracket byte.
@@ -381,6 +488,10 @@ export function fitMessages(
 	for (let i = messages.length - 1; i >= 0; i--) {
 		let message = messages[i]!;
 		let size = bytes(message);
+		if (size > remaining && message.role === "assistant" && storeBody) {
+			message = storeBody(message);
+			size = bytes(message);
+		}
 		if (size > remaining && message.blocks?.some(block => block.type === "image")) {
 			message = {
 				...message,
@@ -413,8 +524,9 @@ export function fitDisplay(
 	transcript: readonly DesktopMessage[],
 	live: readonly DesktopMessage[],
 	budget: number,
+	storeBody?: (message: DesktopMessage) => DesktopMessage,
 ): { messages: DesktopMessage[]; truncated: boolean } {
-	const fitted = fitMessages([...transcript.slice(-HISTORY_LIMIT), ...live], budget);
+	const fitted = fitMessages([...transcript.slice(-HISTORY_LIMIT), ...live], budget, storeBody);
 	return { messages: fitted.messages, truncated: fitted.truncated || transcript.length > HISTORY_LIMIT };
 }
 
@@ -455,6 +567,7 @@ export function projectMessages(
 	redact: (text: string) => string = text => text,
 	imageBudget = 500_000,
 	copy?: CopyProjection,
+	storeBody?: (message: DesktopMessage) => DesktopMessage,
 ): DesktopMessage[] {
 	const result: DesktopMessage[] = [];
 	const images = { remaining: imageBudget };
@@ -465,7 +578,7 @@ export function projectMessages(
 	const epoch = copy?.secrets ? secretEpoch(copy.secrets) : undefined;
 	for (let i = messages.length - 1; i >= 0 && result.length < HISTORY_LIMIT; i--) {
 		const message = project(messages[i], i, TEXT_LIMIT, redact, images, copy, calls.get(i), epoch);
-		if (message) result.push(message);
+		if (message) result.push(message.role === "assistant" && storeBody ? storeBody(message) : message);
 	}
 	return result.reverse();
 }
@@ -476,6 +589,7 @@ export function projectHistoryPage(
 	limit: number,
 	redact: (text: string) => string = text => text,
 	copy?: CopyProjection,
+	storeBody?: (message: DesktopMessage) => DesktopMessage,
 ): { total: number; page: DesktopMessage[]; truncated: boolean } {
 	let total = 0;
 	const page: DesktopMessage[] = [];
@@ -487,7 +601,9 @@ export function projectHistoryPage(
 	for (let index = 0; index < messages.length; index++) {
 		if (!visible(messages[index])) continue;
 		if (total++ < offset || full || page.length >= limit) continue;
-		let message = project(messages[index], index, 32_000, redact, images, copy, calls.get(index), epoch)!;
+		const projected = project(messages[index], index, 32_000, redact, images, copy, calls.get(index), epoch)!;
+		let message =
+			projected.role === "assistant" && storeBody ? storeBody(projected) : projected;
 		let size = bytes(message);
 		if (size > budget && message.blocks?.some(block => block.type === "image")) {
 			message = {

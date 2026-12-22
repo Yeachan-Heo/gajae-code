@@ -620,8 +620,8 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 	test.each([
 		"stop",
 		"length",
-	] as const)("answer copy returns complete canonical %s text beyond snapshot and history previews", async stopReason => {
-		const first = `begin\n${"answer ".repeat(6_000)}`;
+	] as const)("answer display and copy return complete canonical %s text beyond frame previews", async stopReason => {
+		const first = `처음\n${"긴 답변 ".repeat(150_000)}`;
 		const last = "last answer block  \n";
 		const h = await launch({
 			assistant: {
@@ -638,14 +638,26 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		const copy = { entryId: h.assistantId, sessionGeneration: h.sdk.sessionLifecycle.generation };
 		expect(answer.copy).toEqual(copy);
 		expect(answer.entryId).toBeUndefined();
-		expect(answer.truncated).toBe(true);
-		expect(answer.text.length).toBeLessThanOrEqual(8_001);
+		const checkBody = async (row: typeof answer, history: boolean) => {
+			expect(row.truncated).toBeUndefined();
+			const ref = row.bodyRef!;
+			expect(ref.chunks.length).toBeGreaterThan(2);
+			let serialized = "";
+			for (const [index, hash] of ref.chunks.entries()) {
+				const part = await h.call<{ text: string }>("message.body", { sessionId: ref.sessionId, messageId: row.id, index, hash, history });
+				serialized += part.text;
+			}
+			expect(JSON.parse(serialized)).toEqual({ text: `${first}\n${last}`, blocks: [
+				{ type: "text", text: first }, { type: "thinking", text: "do not copy thinking" }, { type: "text", text: last },
+			] });
+			await expect(h.call("message.body", { sessionId: ref.sessionId, messageId: row.id, index: 0, hash: "stale", history })).rejects.toThrow("answer has changed");
+		};
+		await checkBody(answer, false);
 		const history = await h.call<DesktopHistory>("history.get", { sessionId: h.source.id });
 		const historyAnswer = history.messages.find(message => message.role === "assistant")!;
 		expect(historyAnswer.copy).toEqual(copy);
-		expect(historyAnswer.truncated).toBe(true);
-		expect(historyAnswer.text.length).toBeLessThanOrEqual(32_001);
-		expect(fitMessages([answer], 1_000).messages[0]?.copy).toEqual(copy);
+		await checkBody(historyAnswer, true);
+		expect(fitMessages([{ ...answer, bodyRef: undefined, text: first }], 1_000).messages[0]?.copy).toEqual(copy);
 		// A same-object streaming publication must not inherit persisted copy authority.
 		const canonical = h.sdk.messages.find(message => message.role === "assistant")!;
 		expect(
@@ -664,6 +676,128 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect(result.text).not.toContain("do not copy thinking");
 		expect(result.text).not.toContain("provider metadata");
 		expect(await Bun.file(h.sourceFile).text()).toBe(h.sourceBytes);
+	});
+
+	test("history page references refresh through history.get after redaction expiry while live re-emission stays readable", async () => {
+		const secret = "history-page-secret";
+		const text = `secret ${secret}\n${"긴 답변 ".repeat(15_000)}`;
+		const h = await launch({ assistant: { stopReason: "stop", content: [{ type: "text", text }] } });
+		const read = async (row: DesktopSession["messages"][number], history: boolean) => {
+			const ref = row.bodyRef!;
+			let serialized = "";
+			for (const [index, hash] of ref.chunks.entries()) {
+				const part = await h.call<{ text: string }>("message.body", {
+					sessionId: ref.sessionId,
+					messageId: row.id,
+					index,
+					hash,
+					history,
+				});
+				serialized += part.text;
+			}
+			return JSON.parse(serialized) as { text: string };
+		};
+		const page = await h.call<DesktopHistory>("history.get", { sessionId: h.source.id });
+		const stale = page.messages.find(message => message.role === "assistant")!;
+		expect((await read(stale, true)).text).toContain(secret);
+		await expect(h.call("auth.setKey", { provider: "unknown-provider", key: secret })).rejects.toThrow();
+		const live = h.frames.findLast(frame => frame.type === "session" && frame.session.id === h.source.id);
+		if (live?.type !== "session") throw new Error("Missing refreshed live session frame");
+		const refreshedLive = live.session.messages.find(message => message.role === "assistant")!;
+		expect(refreshedLive.bodyRef?.secretEpoch).toBeGreaterThan(stale.bodyRef!.secretEpoch);
+		const liveText = (await read(refreshedLive, false)).text;
+		expect(liveText).toContain("[redacted]");
+		expect(liveText).not.toContain(secret);
+		await expect(read(stale, true)).rejects.toThrow("answer has changed");
+		const refreshedPage = await h.call<DesktopHistory>("history.get", { sessionId: h.source.id });
+		const refreshedHistory = refreshedPage.messages.find(message => message.role === "assistant")!;
+		expect(refreshedHistory.bodyRef?.secretEpoch).toBe(refreshedLive.bodyRef?.secretEpoch);
+		expect((await read(refreshedHistory, true)).text).toContain("[redacted]");
+		// Retrying the expired reference does not silently switch to the refreshed page.
+		await expect(read(stale, true)).rejects.toThrow("answer has changed");
+	});
+
+	test("history page references follow the issuing owner across Release and take-back", async () => {
+		const text = `소유권\n${"긴 답변 ".repeat(15_000)}`;
+		const h = await launch({ assistant: { stopReason: "stop", content: [{ type: "text", text }] } });
+		const read = async (row: DesktopSession["messages"][number]) => {
+			const ref = row.bodyRef!;
+			let serialized = "";
+			for (const [index, hash] of ref.chunks.entries()) {
+				const part = await h.call<{ text: string }>("message.body", {
+					sessionId: ref.sessionId,
+					messageId: row.id,
+					index,
+					hash,
+					history: true,
+				});
+				serialized += part.text;
+			}
+			return JSON.parse(serialized) as { text: string };
+		};
+		const livePage = await h.call<DesktopHistory>("history.get", { sessionId: h.source.id });
+		const liveAnswer = livePage.messages.find(message => message.role === "assistant")!;
+		expect((await read(liveAnswer)).text).toContain("소유권");
+		const released = await h.call<{ released: boolean }>("session.release", { sessionId: h.source.id });
+		expect(released.released).toBe(true);
+		await expect(read(liveAnswer)).rejects.toThrow("answer has changed");
+		const readOnlyPage = await h.call<DesktopHistory>("history.get", { sessionId: h.source.id });
+		const readOnlyAnswer = readOnlyPage.messages.find(message => message.role === "assistant")!;
+		expect((await read(readOnlyAnswer)).text).toContain("소유권");
+		await h.call("session.select", { sessionId: h.source.id });
+		await expect(read(readOnlyAnswer)).rejects.toThrow("answer has changed");
+		const liveAgain = await h.call<DesktopHistory>("history.get", { sessionId: h.source.id });
+		const liveAgainAnswer = liveAgain.messages.find(message => message.role === "assistant")!;
+		expect((await read(liveAgainAnswer)).text).toContain("소유권");
+	});
+
+	test("discarded history owners are not rebound to a replacement reading another page", async () => {
+		const text = `소유권\n${"긴 답변 ".repeat(15_000)}`;
+		const h = await launch({ assistant: { stopReason: "stop", content: [{ type: "text", text }] } });
+		const read = async (row: DesktopSession["messages"][number]) => {
+			const ref = row.bodyRef!;
+			let serialized = "";
+			for (const [index, hash] of ref.chunks.entries()) {
+				const part = await h.call<{ text: string }>("message.body", {
+					sessionId: ref.sessionId,
+					messageId: row.id,
+					index,
+					hash,
+					history: true,
+				});
+				serialized += part.text;
+			}
+			return JSON.parse(serialized) as { text: string };
+		};
+		const livePage = await h.call<DesktopHistory>("history.get", { sessionId: h.source.id });
+		const liveAnswer = livePage.messages.find(message => message.role === "assistant")!;
+		expect((await read(liveAnswer)).text).toContain("소유권");
+		await h.call("session.release", { sessionId: h.source.id });
+		await expect(read(liveAnswer)).rejects.toThrow("answer has changed");
+		// The replacement owner reads a different page, which must not revive the discarded ref.
+		const readOnlyOther = await h.call<DesktopHistory>("history.get", {
+			sessionId: h.source.id,
+			offset: 0,
+			limit: 1,
+		});
+		expect(readOnlyOther.messages).toHaveLength(1);
+		expect(readOnlyOther.messages[0]?.bodyRef).toBeUndefined();
+		await expect(read(liveAnswer)).rejects.toThrow("answer has changed");
+		const readOnlyPage = await h.call<DesktopHistory>("history.get", { sessionId: h.source.id });
+		const readOnlyAnswer = readOnlyPage.messages.find(message => message.role === "assistant")!;
+		expect((await read(readOnlyAnswer)).text).toContain("소유권");
+		await h.call("session.select", { sessionId: h.source.id });
+		await expect(read(readOnlyAnswer)).rejects.toThrow("answer has changed");
+		const liveOther = await h.call<DesktopHistory>("history.get", {
+			sessionId: h.source.id,
+			offset: 0,
+			limit: 1,
+		});
+		expect(liveOther.messages).toHaveLength(1);
+		await expect(read(readOnlyAnswer)).rejects.toThrow("answer has changed");
+		const liveAgain = await h.call<DesktopHistory>("history.get", { sessionId: h.source.id });
+		const liveAgainAnswer = liveAgain.messages.find(message => message.role === "assistant")!;
+		expect((await read(liveAgainAnswer)).text).toContain("소유권");
 	});
 
 	test("answer copy excludes thinking-only, tool, partial, error and unknown terminal messages", async () => {

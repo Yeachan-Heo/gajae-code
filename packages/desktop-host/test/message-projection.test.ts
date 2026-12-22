@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+	ASSISTANT_CACHE_BYTES,
 	anchorNotices,
 	copyableMessageText,
 	fitDisplay,
@@ -11,6 +12,7 @@ import {
 	projectMessages,
 	TEXT_LIMIT,
 } from "../src/message-projection";
+import type { DesktopMessage } from "../src/protocol";
 
 const image = { type: "image", mimeType: "image/png", data: "QUFB" } as const;
 
@@ -145,21 +147,197 @@ describe("desktop message projection", () => {
 		expect(projectMessages(input).map(item => item.id)).toEqual(["2:", "3:", "4:", "5:", "6:"]);
 	});
 
-	test("keeps the latest answer independently of long thinking and earlier text", () => {
+	test("keeps the latest answer together with full long thinking and earlier text", () => {
+		const thinking = "t".repeat(12_000);
+		const earlier = "old".repeat(4_000);
 		const message = projectMessages([
 			{
 				role: "assistant",
 				content: [
-					{ type: "thinking", thinking: "t".repeat(12_000) },
-					{ type: "text", text: "old".repeat(4_000) },
+					{ type: "thinking", thinking },
+					{ type: "text", text: earlier },
 					{ type: "text", text: "final answer" },
 				],
 			},
 		])[0]!;
-		expect(message.blocks?.map(block => block.type)).toEqual(["thinking", "text", "text"]);
-		expect(message.blocks?.[0]).toEqual({ type: "thinking", text: "t".repeat(8_000) });
-		expect(message.text.endsWith("final answer")).toBe(true);
-		expect(message.truncated).toBe(true);
+		expect(message.blocks).toEqual([
+			{ type: "thinking", text: thinking },
+			{ type: "text", text: earlier },
+			{ type: "text", text: "final answer" },
+		]);
+		expect(message.text).toBe(`${earlier}\nfinal answer`);
+		expect(message.truncated).toBeUndefined();
+	});
+
+	test("keeps full Korean streaming and completed assistant bodies without storeBody", () => {
+		const text = "한국어 응답입니다. ".repeat(1_500);
+		const thinking = "생각 중입니다. ".repeat(1_200);
+		const content = [
+			{ type: "thinking", thinking },
+			{ type: "text", text },
+		];
+		const messages = projectMessages([
+			{ role: "assistant", content },
+			{ role: "assistant", stopReason: "stop", content },
+		]);
+		expect(messages).toHaveLength(2);
+		for (const message of messages) {
+			expect(message.text).toBe(text);
+			expect(message.blocks).toEqual([
+				{ type: "thinking", text: thinking },
+				{ type: "text", text },
+			]);
+			expect(message.truncated).toBeUndefined();
+		}
+	});
+
+	test("keeps full history assistant text and thinking beyond 32,000 characters", () => {
+		const text = "역사 기록 응답입니다. ".repeat(4_000);
+		const thinking = "역사 생각입니다. ".repeat(3_000);
+		const page = projectHistoryPage(
+			[
+				{
+					role: "assistant",
+					stopReason: "stop",
+					content: [
+						{ type: "thinking", thinking },
+						{ type: "text", text },
+					],
+				},
+			],
+			0,
+			10,
+		);
+		expect(page.page[0]?.text).toBe(text);
+		expect(page.page[0]?.blocks).toEqual([
+			{ type: "thinking", text: thinking },
+			{ type: "text", text },
+		]);
+		expect(page.page[0]?.truncated).toBeUndefined();
+		expect(page.truncated).toBe(false);
+	});
+
+	test("keeps every assistant block and full content past the redaction cap", () => {
+		const blocks = Array.from({ length: 140 }, (_, index) =>
+			index % 2 === 0
+				? { type: "thinking" as const, thinking: `생각 ${index}` }
+				: { type: "text" as const, text: `응답 ${index}` },
+		);
+		const many = projectMessages([{ role: "assistant", stopReason: "stop", content: blocks }])[0]!;
+		expect(many.blocks).toHaveLength(140);
+		expect(many.blocks?.[139]).toEqual({ type: "text", text: "응답 139" });
+		expect(many.truncated).toBeUndefined();
+
+		const maximum = 8 * 1024 * 1024;
+		const body = `${'a'.repeat(maximum)}끝`;
+		const seen: string[] = [];
+		const [message] = projectMessages(
+			[
+				{
+					role: "assistant",
+					stopReason: "stop",
+					content: [
+						{ type: "thinking", thinking: body },
+						{ type: "text", text: body },
+					],
+				},
+			],
+			value => {
+				seen.push(value);
+				return value.replaceAll("끝", "[끝]");
+			},
+		);
+		expect(seen).toEqual([body, body]);
+		expect(message?.blocks).toEqual([
+			{ type: "thinking", text: `${'a'.repeat(maximum)}[끝]` },
+			{ type: "text", text: `${'a'.repeat(maximum)}[끝]` },
+		]);
+		expect(message?.truncated).toBeUndefined();
+	});
+
+	test("storeBody transforms projected assistants before history page budgeting", () => {
+		const streamed = "스트리밍 응답입니다. ".repeat(800);
+		const completed = "완료된 응답입니다. ".repeat(800);
+		const received: Array<{ id: string; text: string; blocks?: number }> = [];
+		const store = (message: DesktopMessage): DesktopMessage => {
+			received.push({ id: message.id, text: message.text, blocks: message.blocks?.length });
+			return { id: message.id, role: message.role, text: `[stored:${message.id}]` };
+		};
+		const projected = projectMessages(
+			[
+				{ role: "user", content: "질문" },
+				{ role: "assistant", content: [{ type: "text", text: streamed }] },
+				{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: completed }] },
+				{ role: "toolResult", content: "도구 결과" },
+			],
+			undefined,
+			500_000,
+			undefined,
+			store,
+		);
+		expect(projected.map(message => message.text)).toEqual([
+			"질문",
+			"[stored:1:]",
+			"[stored:2:]",
+			"도구 결과",
+		]);
+		expect(received).toEqual([
+			{ id: "2:", text: completed, blocks: undefined },
+			{ id: "1:", text: streamed, blocks: undefined },
+		]);
+
+		const long = Array.from({ length: 200 }, (_, index) => ({
+			role: "assistant" as const,
+			stopReason: "stop" as const,
+			content: "z".repeat(32_000),
+			timestamp: index,
+		}));
+		const plain = projectHistoryPage(long, 0, 200);
+		expect(plain.page.length).toBeLessThan(200);
+		expect(plain.truncated).toBe(true);
+		const bodies: string[] = [];
+		const page = projectHistoryPage(long, 0, 200, undefined, undefined, message => {
+			bodies.push(message.text);
+			return { id: message.id, role: "assistant", text: "[stored]" };
+		});
+		expect(page.page).toHaveLength(200);
+		expect(page.truncated).toBe(false);
+		expect(page.page.every(message => message.text === "[stored]")).toBe(true);
+		expect(bodies).toHaveLength(200);
+		expect(bodies.every(body => body.length === 32_000)).toBe(true);
+	});
+
+	test("fitMessages and fitDisplay store over-budget assistant bodies before fitting", () => {
+		const large: DesktopMessage = {
+			id: "0:",
+			role: "assistant",
+			text: "가".repeat(5_000),
+			blocks: [{ type: "text", text: "가".repeat(5_000) }],
+		};
+		const short: DesktopMessage = { id: "1:", role: "assistant", text: "짧은 응답" };
+		const user: DesktopMessage = { id: "2:", role: "user", text: "질문" };
+		const stored: DesktopMessage[] = [];
+		const store = (message: DesktopMessage): DesktopMessage => {
+			stored.push(message);
+			return { id: message.id, role: "assistant", text: "[stored]" };
+		};
+		const fitted = fitMessages([large, short, user], 200, store);
+		expect(stored).toEqual([large]);
+		expect(fitted.messages).toEqual([
+			{ id: "0:", role: "assistant", text: "[stored]" },
+			short,
+			user,
+		]);
+		expect(fitted.truncated).toBe(false);
+
+		stored.length = 0;
+		const display = fitDisplay([large], [user], 200, store);
+		expect(stored).toEqual([large]);
+		expect(display.messages).toEqual([
+			{ id: "0:", role: "assistant", text: "[stored]" },
+			user,
+		]);
+		expect(display.truncated).toBe(false);
 	});
 
 	test("fits the newest rich answer into a small serialized-byte budget", () => {
@@ -284,10 +462,11 @@ describe("desktop message projection", () => {
 				return text.replaceAll(secret, "[redacted]");
 			});
 			expect(messages).toHaveLength(input.length);
-			for (const message of messages) {
+			for (const [index, message] of messages.entries()) {
 				expect(message.text).toBe(expected);
 				expect(message.text).toHaveLength(limit);
-				expect(message.truncated).toBe(true);
+				// Assistant text and thinking stay whole; error messages keep their display cap.
+				expect(message.truncated).toBe(index === 2 || index === 3 ? undefined : true);
 			}
 			expect(messages[3]?.blocks).toEqual([
 				{ type: "thinking", text: expected },
@@ -508,6 +687,110 @@ describe("desktop message projection", () => {
 				).messages,
 		);
 		expect(Buffer.byteLength(JSON.stringify(sessions))).toBeLessThan(510_000);
+	});
+
+	test("reuses redaction for large completed assistant bodies while storeBody still runs", () => {
+		const text = `secret-token ${"x".repeat(70_000)}`;
+		const secrets = new Set(["secret-token"]);
+		const copy = { sessionGeneration: 1, secrets };
+		const message = { role: "assistant", stopReason: "stop", content: [{ type: "text", text }], timestamp: 1 };
+		let redactions = 0;
+		const redact = (value: string) => {
+			redactions++;
+			return value.replaceAll("secret-token", "[redacted]");
+		};
+		const stored: DesktopMessage[] = [];
+		const store = (projected: DesktopMessage): DesktopMessage => {
+			stored.push(projected);
+			return { ...projected, text: "", blocks: undefined, bodyRef: { sessionId: "session", secretEpoch: 0, chunks: ["hash"] } };
+		};
+		const first = projectMessages([message], redact, 500_000, copy, store);
+		const second = projectMessages([message], redact, 500_000, copy, store);
+		expect(redactions).toBe(1);
+		expect(stored).toHaveLength(2);
+		expect(stored[0]?.text).toBe(`[redacted] ${"x".repeat(70_000)}`);
+		expect(stored[1]).toEqual(stored[0]);
+		expect(first).toEqual(second);
+		expect(JSON.stringify(first)).not.toContain("secret-token");
+
+		const stringMessage = { role: "assistant", stopReason: "stop", content: text, timestamp: 2 };
+		projectMessages([stringMessage], redact, 500_000, copy, store);
+		projectMessages([stringMessage], redact, 500_000, copy, store);
+		expect(redactions).toBe(2);
+	});
+
+	test("never caches streaming or incomplete assistant redactions", () => {
+		const text = `secret-token ${"x".repeat(70_000)}`;
+		const secrets = new Set(["secret-token"]);
+		let redactions = 0;
+		const redact = (value: string) => {
+			redactions++;
+			return value.replaceAll("secret-token", "[redacted]");
+		};
+		const streaming = { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] };
+		const liveCopy = { sessionGeneration: 1, secrets, streamingMessage: streaming };
+		projectMessages([streaming], redact, 500_000, liveCopy);
+		projectMessages([streaming], redact, 500_000, liveCopy);
+		expect(redactions).toBe(2);
+		const partial = { role: "assistant", content: [{ type: "text", text }] };
+		projectMessages([partial], redact, 500_000, { sessionGeneration: 1, secrets });
+		projectMessages([partial], redact, 500_000, { sessionGeneration: 1, secrets });
+		expect(redactions).toBe(4);
+	});
+
+	test("invalidates cached assistant redaction when source text or secret scope changes", () => {
+		const block = { type: "text", text: `secret-one ${"x".repeat(70_000)}` };
+		const message = { role: "assistant", stopReason: "stop", content: [block], timestamp: 1 };
+		const secrets = new Set(["secret-one"]);
+		const copy = { sessionGeneration: 1, secrets };
+		let redactions = 0;
+		const redact = (value: string) => {
+			redactions++;
+			let safe = value.replaceAll("secret-one", "[one]");
+			if (secrets.has("secret-two")) safe = safe.replaceAll("secret-two", "[two]");
+			return safe;
+		};
+		expect(projectMessages([message], redact, 500_000, copy)[0]?.text).toBe(`[one] ${"x".repeat(70_000)}`);
+		expect(redactions).toBe(1);
+		projectMessages([message], redact, 500_000, copy);
+		expect(redactions).toBe(1);
+
+		block.text = `secret-one secret-two ${"y".repeat(70_000)}`;
+		expect(projectMessages([message], redact, 500_000, copy)[0]?.text).toBe(
+			`[one] secret-two ${"y".repeat(70_000)}`,
+		);
+		expect(redactions).toBe(2);
+
+		secrets.add("secret-two");
+		expect(projectMessages([message], redact, 500_000, copy)[0]?.text).toBe(`[one] [two] ${"y".repeat(70_000)}`);
+		expect(redactions).toBe(3);
+
+		projectMessages([message], redact, 500_000, { sessionGeneration: 2, secrets });
+		expect(redactions).toBe(4);
+	});
+
+	test("bounds cached assistant redactions by bytes", () => {
+		const chunk = Math.ceil(ASSISTANT_CACHE_BYTES / 10);
+		const secrets = new Set(["secret"]);
+		const copy = { sessionGeneration: 1, secrets };
+		let redactions = 0;
+		const redact = (value: string) => {
+			redactions++;
+			return value;
+		};
+		const messages = Array.from({ length: 3 }, (_, index) => ({
+			role: "assistant",
+			stopReason: "stop",
+			content: `${"x".repeat(chunk)}${index}`,
+			timestamp: index,
+		}));
+		projectMessages([messages[0]], redact, 500_000, copy);
+		projectMessages([messages[0]], redact, 500_000, copy);
+		expect(redactions).toBe(1);
+		projectMessages([messages[1]], redact, 500_000, copy);
+		projectMessages([messages[2]], redact, 500_000, copy);
+		projectMessages([messages[0]], redact, 500_000, copy);
+		expect(redactions).toBe(4);
 	});
 
 	test("live rows come on top of the transcript window, and a budget they crowd reports the cut", () => {

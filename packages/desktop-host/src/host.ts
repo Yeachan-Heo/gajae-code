@@ -112,6 +112,7 @@ import {
 	requireAppliedPreference,
 } from "./preferences-controls";
 import type { DesktopPreferenceOutcome, DesktopPreferenceResult } from "./preferences-protocol";
+import { AssistantBodies } from "./assistant-bodies";
 import { PromptRevisions } from "./prompt-revisions";
 import type {
 	DesktopActivityUpdate,
@@ -128,6 +129,7 @@ import type {
 	DesktopForkResult,
 	DesktopFrame,
 	DesktopHistory,
+	DesktopMessage,
 	DesktopProject,
 	DesktopQuestion,
 	DesktopQueuedInput,
@@ -186,6 +188,7 @@ const persistedUserTurn = (sdk: AgentSession, message: AgentMessage | undefined)
 const PROJECTED_CONTROL_METHODS = new Set<DesktopRequest["method"]>([
 	"composer.complete",
 	"message.copyText",
+	"message.body",
 	"activity.get",
 	"activity.detail",
 	"activity.operate",
@@ -762,6 +765,8 @@ interface ReadOnlyView {
 	/** File identity the history was read from; an unchanged file is not parsed again. */
 	stamp: string;
 	messages: AgentMessage[];
+	/** Identifies this loaded view for history references without retaining it in the reference map. */
+	viewOwnerToken: symbol;
 }
 interface PendingQuestion {
 	ownerToken: symbol;
@@ -1256,8 +1261,19 @@ export class DesktopHost {
 	 * every later stream fail; keys the app accepts are bounded far below that.
 	 */
 	#rememberSecret(value: string | undefined): void {
-		if (value && value.length >= MIN_REDACTED_SECRET_LENGTH && value.length <= MAX_REDACTED_SECRET_LENGTH)
-			this.#secrets.add(value);
+		if (!value || value.length < MIN_REDACTED_SECRET_LENGTH || value.length > MAX_REDACTED_SECRET_LENGTH) return;
+		if (this.#secrets.has(value)) return;
+		this.#secrets.add(value);
+		// Revoke already displayed text even if credential persistence later fails.
+		if (!this.#closed && (this.#live.size || this.#readOnly.size)) {
+			this.#publishSnapshot();
+			for (const row of this.#catalog.sessions) {
+				if (this.#pendingForks.has(row.id)) continue;
+				if (this.#live.has(row.id) || this.#readOnly.has(row.id)) {
+					this.#emit({ type: "session", session: this.#dto(row) });
+				}
+			}
+		}
 	}
 	async #authorizationProviders(): Promise<AuthorizationProviderStatus[]> {
 		const result = await this.#authorization!.execute("auth.providers.status", {});
@@ -1561,6 +1577,72 @@ export class DesktopHost {
 		});
 		return save;
 	}
+	#answers = new WeakMap<LiveSession | ReadOnlyView, AssistantBodies>();
+	#historyAnswers = new WeakMap<LiveSession | ReadOnlyView, AssistantBodies>();
+	/** Which owner token issued each history-page body reference, by session, message and chunk hash. */
+	#historyRefs = new Map<string, Map<string, Map<string, symbol>>>();
+	#answerStore(owner: LiveSession | ReadOnlyView, sessionId: string, history = false): AssistantBodies {
+		const cache = history ? this.#historyAnswers : this.#answers;
+		let store = cache.get(owner);
+		if (!store || store.secretEpoch !== this.#secrets.size) {
+			store = new AssistantBodies(sessionId, this.#secrets.size);
+			cache.set(owner, store);
+		}
+		return store;
+	}
+	/** Resolves the current view of this conversation when it still matches a history reference's owner token. */
+	#historyOwner(metadata: SavedSession, token: symbol): LiveSession | ReadOnlyView | undefined {
+		const live = this.#live.get(metadata.id);
+		if (live?.viewOwnerToken === token) return live;
+		const readOnly = this.#readOnly.get(metadata.id);
+		if (readOnly?.viewOwnerToken === token && (!live || !this.#writable(metadata))) return readOnly;
+		return undefined;
+	}
+	/** Retains one history page and binds its references to the owner token that projected it. */
+	#retainHistoryPage(owner: LiveSession | ReadOnlyView, metadata: SavedSession, page: DesktopMessage[]): void {
+		this.#answerStore(owner, metadata.id, true).retain(page);
+		const token = owner.viewOwnerToken;
+		let messages = this.#historyRefs.get(metadata.id);
+		if (!messages) {
+			messages = new Map();
+			this.#historyRefs.set(metadata.id, messages);
+		}
+		for (const message of page) {
+			const ref = message.bodyRef;
+			if (!ref) continue;
+			let hashes = messages.get(message.id);
+			if (!hashes) {
+				hashes = new Map();
+				messages.set(message.id, hashes);
+			}
+			for (const hash of ref.chunks) hashes.set(hash, token);
+		}
+	}
+	/** Reads a history-page body from the owner that issued its reference, rejecting a disposed or replaced view. */
+	#readHistoryBody(metadata: SavedSession, params: Record<string, unknown>): { text: string } {
+		const { id } = metadata;
+		const messageId = params.messageId;
+		const hash = params.hash;
+		if (typeof messageId === "string" && typeof hash === "string") {
+			const token = this.#historyRefs.get(id)?.get(messageId)?.get(hash);
+			if (token !== undefined) {
+				const owner = this.#historyOwner(metadata, token);
+				if (!owner) {
+					throw new Error("This answer has changed. Reload the conversation.");
+				}
+				return this.#answerStore(owner, id, true).read(params);
+			}
+		}
+		const owner = !this.#writable(metadata)
+			? this.#readOnly.get(id)
+			: this.#live.get(id) ?? this.#readOnly.get(id);
+		if (!owner) throw new Error("Session not open");
+		// An unrecorded history reference is stale; it never falls back to the current owner's store.
+		if (typeof messageId === "string" && typeof hash === "string") {
+			throw new Error("This answer has changed. Reload the conversation.");
+		}
+		return this.#answerStore(owner, id, true).read(params);
+	}
 	#dto(metadata: SavedSession, messageBudget = 2_000_000): DesktopSession {
 		const live = this.#live.get(metadata.id);
 		const readOnly = live ? undefined : this.#readOnly.get(metadata.id);
@@ -1569,6 +1651,8 @@ export class DesktopHost {
 		const awaitingGate = gates?.available && gates.pending.length > 0;
 		// The real transcript. Notices and other Host-synthesized rows join only the display copy
 		// below. Status never reads either list: it must not depend on whether a row is loaded.
+		const owner = live ?? readOnly;
+		const bodies = owner ? this.#answerStore(owner, metadata.id) : undefined;
 		const transcript = live
 			? projectMessages(
 					live.streamingMessage ? [...live.sdk.messages, live.streamingMessage] : live.sdk.messages,
@@ -1580,10 +1664,11 @@ export class DesktopHost {
 						revision: entryId => this.#revisions(live).revision(live.sdk, entryId),
 						secrets: this.#secrets,
 					},
+					bodies?.project,
 				)
 			: readOnly
 				? // Display only: no copy, edit or revision authority without a live writer.
-					projectMessages(readOnly.messages, text => this.#redact(text), messageBudget)
+					projectMessages(readOnly.messages, text => this.#redact(text), messageBudget, undefined, bodies?.project)
 				: [];
 		const notices = (live?.notices ?? []).map(({ anchor, message }) => ({
 			anchor,
@@ -1615,7 +1700,9 @@ export class DesktopHost {
 			anchorNotices(transcript, notices),
 			projectLiveToolCalls(live?.sdk, live?.streamingMessage, text => this.#redact(text), this.#secrets),
 			messageBudget,
+			bodies?.fit,
 		);
+		bodies?.retain(fitted.messages);
 		const awaitedResultGeneration = live && this.#idle(live) ? live.sdk.queuedAwaitedResultGeneration : undefined;
 		return {
 			id: metadata.id,
@@ -2202,6 +2289,7 @@ export class DesktopHost {
 		// The row stays until deletion is confirmed; remove it and clear the intent together.
 		this.#catalog.sessions = this.#catalog.sessions.filter(item => item !== metadata);
 		this.#removePendingDeletion(deletion);
+		this.#historyRefs.delete(metadata.id);
 		this.#rememberDeletedTranscript(deletion);
 		await this.#forgetDeliveries(metadata);
 		try {
@@ -2246,6 +2334,7 @@ export class DesktopHost {
 		} finally {
 			this.#pendingCatalogRollbacks.delete(rollback);
 		}
+		this.#historyRefs.delete(metadata.id);
 		await this.#forgetDeliveries(metadata);
 		this.#publishSnapshot();
 		return null;
@@ -4212,6 +4301,7 @@ export class DesktopHost {
 				: undefined;
 		const loaded: ReadOnlyView = {
 			stamp,
+			viewOwnerToken: Symbol("desktop view owner"),
 			// Another transcript at the recorded path is not this conversation's history.
 			messages: history && (!metadata.sessionId || history.sessionId === metadata.sessionId) ? history.messages : [],
 		};
@@ -4237,9 +4327,20 @@ export class DesktopHost {
 				if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > HISTORY_PAGE_LIMIT)
 					throw new Error("Invalid history limit");
 				const view = await this.#loadReadOnly(metadata);
-				const { total, page, truncated } = projectHistoryPage(view.messages, offset, limit, text =>
-					this.#redact(text),
+				// Ownership can change while the transcript is read: discard this page instead of issuing
+				// references for an owner the next request will no longer resolve.
+				if (this.#readOnly.get(metadata.id) !== view || (this.#writable(metadata) && this.#live.has(metadata.id)))
+					throw new Error("Session changed. Select the conversation again.");
+				const bodies = this.#answerStore(view, metadata.id, true);
+				const { total, page, truncated } = projectHistoryPage(
+					view.messages,
+					offset,
+					limit,
+					text => this.#redact(text),
+					undefined,
+					bodies.project,
 				);
+				this.#retainHistoryPage(view, metadata, page);
 				return { sessionId: metadata.id, total, offset, messages: page, truncated } satisfies DesktopHistory;
 			}
 			case "activity.get":
@@ -4445,7 +4546,15 @@ export class DesktopHost {
 				promptBegun = true;
 			}
 			if (this.#closed && request.method !== "shutdown") throw new Error("Host is closed");
+			const projectionEpoch = this.#secrets.size;
 			const result = await this.#dispatch(request, arrival);
+			// A concurrent credential change invalidates chunks projected before this await.
+			if (
+				(request.method === "message.body" || request.method === "history.get") &&
+				projectionEpoch !== this.#secrets.size
+			) {
+				throw new Error("Answer body expired");
+			}
 			this.#emit(
 				{ type: "response", id: request.id, ok: true, result: result ?? null },
 				PROJECTED_CONTROL_METHODS.has(request.method),
@@ -4516,6 +4625,21 @@ export class DesktopHost {
 		}
 		if (method === "composer.complete") return this.#complete(params);
 		if (method === "message.copyText") return this.#copyText(request);
+		if (method === "message.body") {
+			const metadata = this.#metadata(params);
+			const { id } = metadata;
+			try {
+				if (params.history === true) return this.#readHistoryBody(metadata, params);
+				const owner = this.#live.get(id) ?? this.#readOnly.get(id);
+				if (!owner) throw new Error("Session not open");
+				return this.#answerStore(owner, id, false).read(params);
+			} catch (error) {
+				if (params.history !== true && !this.#pendingForks.has(id)) {
+					this.#emit({ type: "session", session: this.#dto(metadata) });
+				}
+				throw error;
+			}
+		}
 		if (typeof params.sessionId === "string") {
 			// "Remove from list" promises to leave the transcript alone, so it is sent as its own intent
 			// and never becomes a Delete: a row placed in the store since the user chose it is refused.
@@ -4834,12 +4958,15 @@ export class DesktopHost {
 		if (method === "history.get") {
 			const target = this.#metadata(params);
 			if (!this.#writable(target)) return this.#dispatchReadOnly(request, target);
-			const live = await this.#open(target).catch(error => {
+			await this.#open(target).catch(error => {
 				if (!this.#writable(target)) return undefined;
 				// A conversation the app could not reopen is shown from its transcript; so is its history.
 				if (this.#readOnly.has(target.id) && !this.#live.has(target.id)) return undefined;
 				throw error;
 			});
+			// Use the owner current now, not one a Release or reload retired while opening.
+			if (!this.#writable(target)) return this.#dispatchReadOnly(request, target);
+			const live = this.#live.get(target.id);
 			if (!live) return this.#dispatchReadOnly(request, target);
 			const offset = params.offset === undefined ? 0 : params.offset;
 			const limit = params.limit === undefined ? HISTORY_PAGE_LIMIT : params.limit;
@@ -4847,13 +4974,16 @@ export class DesktopHost {
 				throw new Error("Invalid history offset");
 			if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > HISTORY_PAGE_LIMIT)
 				throw new Error("Invalid history limit");
+			const bodies = this.#answerStore(live, live.metadata.id, true);
 			const { total, page, truncated } = projectHistoryPage(
 				live.sdk.messages,
 				offset,
 				limit,
 				text => this.#redact(text),
 				{ sessionGeneration: live.sdk.sessionLifecycle.generation, streamingMessage: live.streamingMessage },
+				bodies.project,
 			);
+			this.#retainHistoryPage(live, target, page);
 			return {
 				sessionId: live.metadata.id,
 				total,
@@ -5794,7 +5924,10 @@ export class DesktopHost {
 		}
 		// Read-only histories of the closed workspace are read again when it reopens.
 		for (const session of this.#catalog.sessions)
-			if (session.projectId === projectId) this.#readOnly.delete(session.id);
+			if (session.projectId === projectId) {
+				this.#readOnly.delete(session.id);
+				this.#historyRefs.delete(session.id);
+			}
 		if (questionFailures.length)
 			throw new AggregateError(questionFailures, "Workspace close could not publish question cancellations");
 	}

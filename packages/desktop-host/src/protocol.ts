@@ -55,6 +55,7 @@ export const DESKTOP_METHODS = [
 	"composer.complete",
 	"history.get",
 	"message.copyText",
+	"message.body",
 	"activity.get",
 	"activity.detail",
 	"activity.operate",
@@ -102,8 +103,24 @@ export type DesktopMessageBlock =
 	| { type: "image"; mimeType: "image/png" | "image/jpeg" | "image/gif" | "image/webp"; data: string }
 	| { type: "image-unavailable"; reason: string };
 
+export interface DesktopMessageBodyIdentity {
+	/** Conversation whose projection produced this body. */
+	sessionId: string;
+	/** Redaction generation; a body from another generation must not be shown or reused. */
+	secretEpoch: number;
+}
+
+export interface DesktopMessageBodyRef extends DesktopMessageBodyIdentity {
+	/** Ordered hashes of the already-redacted JSON {text, blocks} slices. */
+	chunks: string[];
+}
+
 export interface DesktopMessage {
 	id: string;
+	/** Identity of the projection that produced this row's body, inline or referenced. */
+	bodyIdentity?: DesktopMessageBodyIdentity;
+	/** Ordered hashes of the already-redacted JSON {text, blocks} slices for large answers. */
+	bodyRef?: DesktopMessageBodyRef;
 	/** Canonical persisted user-entry identity; display IDs never authorize branching. */
 	entryId?: string;
 	/** Exact persisted prompt or finished answer; never authorizes copying a bounded preview. */
