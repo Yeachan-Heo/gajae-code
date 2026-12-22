@@ -693,17 +693,8 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 			return scan.first;
 		};
 		const nextClosingByQuote = new Map<string, number[]>();
-		const nextAssignmentLines: number[] = new Array<number>(lineStarts.length);
-		{
-			let next = -1;
-			for (let index = lineStarts.length - 1; index >= 0; index -= 1) {
-				if (getLine(index).credentialAssignment) next = index;
-				nextAssignmentLines[index] = next;
-			}
-		}
 		const findNextClosingLine = (fromLine: number, quote: string): number => {
 			if (fromLine >= lineStarts.length) return -1;
-			const nextAssignment = nextAssignmentLines[fromLine] ?? -1;
 			let nextLines = nextClosingByQuote.get(quote);
 			if (!nextLines) {
 				nextLines = new Array<number>(lineStarts.length);
@@ -714,10 +705,27 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 				}
 				nextClosingByQuote.set(quote, nextLines);
 			}
-			const closingLine = nextLines[fromLine] ?? -1;
-			if (closingLine === -1) return -1;
-			if (nextAssignment !== -1 && nextAssignment <= closingLine) return -1;
-			return closingLine;
+			return nextLines[fromLine] ?? -1;
+		};
+		const isStrongDiagnosticLine = (index: number): boolean => {
+			const line = getLine(index);
+			return (
+				line.credentialAssignment ||
+				line.stackDiagnostic ||
+				MULTILINE_ERROR_DIAGNOSTIC_PATTERN.test(text.slice(line.start, line.end))
+			);
+		};
+		const isReliableBoundaryLine = (boundaryLine: number): boolean => {
+			// A benign status-like line alone can still be continuation content inside an
+			// unterminated credential. Trust it only at EOF or when the next non-empty line
+			// begins unambiguous framing (a credential assignment or stack/Error line).
+			if (isStrongDiagnosticLine(boundaryLine)) return true;
+			for (let index = boundaryLine + 1; index < lineStarts.length; index += 1) {
+				const line = getLine(index);
+				if (text.slice(line.start, line.end).trim() === "") continue;
+				return isStrongDiagnosticLine(index);
+			}
+			return true;
 		};
 		let nextVerifiedBoundaryLines: number[] | undefined;
 		const findNextVerifiedBoundaryLine = (fromLine: number): number => {
@@ -786,7 +794,7 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 				continue;
 			}
 			const boundaryLine = findNextVerifiedBoundaryLine(startLine + 1);
-			if (boundaryLine !== -1) {
+			if (boundaryLine !== -1 && isReliableBoundaryLine(boundaryLine)) {
 				const resumeAt = lineStarts[boundaryLine]!;
 				const maskedLines = text.slice(start, resumeAt).split("\n");
 				const maskedValue = `${maskedLines

@@ -153,6 +153,13 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		expect(output).toContain("inference");
 	});
 
+	it("keeps opaque credential tails redacted after a benign status line", () => {
+		const output = sanitized('password="first-line\nstatus: ok\nQWERTYuiopASDFGHJklZXCVBNM');
+		expect(output).not.toContain("first-line");
+		expect(output).not.toContain("QWERTYuiopASDFGHJklZXCVBNM");
+		expect(output).toContain("«redacted»");
+	});
+
 	it("keeps opaque generic-field continuations redacted in unterminated credentials", () => {
 		const output = sanitized('password="first-line\nDiagnostic: opaque-secret');
 		expect(output).not.toContain("first-line");
