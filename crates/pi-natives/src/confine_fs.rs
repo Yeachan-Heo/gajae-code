@@ -44,16 +44,14 @@ pub fn confined_open_read(root: String, root_id: String, relative: String) -> Re
 /// Atomically replace or create `relative` beneath `root` with `data`.
 ///
 /// The bytes are staged through the pinned parent descriptor, synced, and
-/// published by an exclusive rename or a rename exchange against that same
-/// descriptor. A new file is staged beside its final name; a replacement is
-/// staged in an owner-only directory there, and keeps the target's mode,
-/// ownership, and ACL. A symlinked,
+/// renamed into place through that same descriptor. A new file is staged
+/// beside its final name; a replacement is staged in an owner-only directory
+/// there, and keeps the target's mode, ownership, and ACL. A symlinked,
 /// hard-linked, or non-regular target is rejected. Missing parent directories
-/// are created only when `create_parents` is set. When another process replaces
-/// the destination during publication, the call fails and keeps that process's
-/// file; the error names a sibling entry that may hold another version. The
-/// volume must support exclusive and exchange renames; one that does not fails
-/// with `confine:unsupported`.
+/// are created only when `create_parents` is set. A destination that another
+/// process created or replaced while the bytes were staged is kept, and the
+/// call fails. That is checked immediately before the rename; a save that lands
+/// in between is overwritten, as with ordinary user-file writes.
 #[napi]
 pub fn confined_write_file_atomic(
 	root: String,
@@ -110,7 +108,7 @@ pub fn confined_mkdir_all(root: String, root_id: String, relative: String) -> Re
 #[cfg(unix)]
 pub(crate) use unix::ReplacementTarget;
 #[cfg(all(test, unix))]
-pub(crate) use unix::{set_before_exchange_hook, set_before_write_hook};
+pub(crate) use unix::set_before_write_hook;
 
 #[cfg(unix)]
 mod unix {
@@ -139,12 +137,6 @@ mod unix {
 	std::thread_local! {
 		static BEFORE_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
 			const { std::cell::RefCell::new(None) };
-		static AFTER_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-			const { std::cell::RefCell::new(None) };
-		static BEFORE_EXCHANGE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-			const { std::cell::RefCell::new(None) };
-		static BEFORE_ROLLBACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-			const { std::cell::RefCell::new(None) };
 		static BEFORE_DISCARD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
 			const { std::cell::RefCell::new(None) };
 		static BEFORE_MODE: std::cell::RefCell<Option<Box<dyn FnOnce(libc::c_int)>>> =
@@ -158,21 +150,6 @@ mod unix {
 	#[cfg(test)]
 	pub(super) fn set_before_publish_hook(hook: Box<dyn FnOnce()>) {
 		BEFORE_PUBLISH.with(|slot| *slot.borrow_mut() = Some(hook));
-	}
-
-	#[cfg(test)]
-	pub(super) fn set_after_publish_hook(hook: Box<dyn FnOnce()>) {
-		AFTER_PUBLISH.with(|slot| *slot.borrow_mut() = Some(hook));
-	}
-
-	#[cfg(test)]
-	pub fn set_before_exchange_hook(hook: Box<dyn FnOnce()>) {
-		BEFORE_EXCHANGE.with(|slot| *slot.borrow_mut() = Some(hook));
-	}
-
-	#[cfg(test)]
-	pub(super) fn set_before_rollback_hook(hook: Box<dyn FnOnce()>) {
-		BEFORE_ROLLBACK.with(|slot| *slot.borrow_mut() = Some(hook));
 	}
 
 	#[cfg(test)]
@@ -210,24 +187,6 @@ mod unix {
 	}
 
 	#[cfg(test)]
-	fn after_publish() {
-		AFTER_PUBLISH.with(|slot| {
-			if let Some(hook) = slot.borrow_mut().take() {
-				hook();
-			}
-		});
-	}
-
-	#[cfg(test)]
-	fn before_exchange() {
-		BEFORE_EXCHANGE.with(|slot| {
-			if let Some(hook) = slot.borrow_mut().take() {
-				hook();
-			}
-		});
-	}
-
-	#[cfg(test)]
 	pub(super) fn set_before_discard_hook(hook: Box<dyn FnOnce()>) {
 		BEFORE_DISCARD.with(|slot| *slot.borrow_mut() = Some(hook));
 	}
@@ -235,15 +194,6 @@ mod unix {
 	#[cfg(test)]
 	fn before_discard() {
 		BEFORE_DISCARD.with(|slot| {
-			if let Some(hook) = slot.borrow_mut().take() {
-				hook();
-			}
-		});
-	}
-
-	#[cfg(test)]
-	fn before_rollback() {
-		BEFORE_ROLLBACK.with(|slot| {
 			if let Some(hook) = slot.borrow_mut().take() {
 				hook();
 			}
@@ -279,8 +229,8 @@ mod unix {
 		HardLinked,
 		/// A read target has more than one hard link.
 		MultiplyLinked,
-		/// A concurrent replacement raced publication and rollback could not
-		/// restore the previous entry; the staged bytes may remain published.
+		/// Another process put its file on the staging name of a failed creation,
+		/// and it could not be moved back; it is kept at this path.
 		Indeterminate(String),
 		Io(io::Error),
 	}
@@ -300,9 +250,9 @@ mod unix {
 			ConfineError::MultiplyLinked => "confine:multiply_linked: the file has another hard \
 			                                 link, which may lie outside the confined session root"
 				.to_owned(),
-			ConfineError::Indeterminate(staging) => format!(
-				"confine:indeterminate: another process changed the destination during publication; \
-				 check the destination and {staging} beside it, which may hold another version"
+			ConfineError::Indeterminate(kept) => format!(
+				"confine:indeterminate: the write failed, and a file another process put in its place \
+				 is kept at {kept} beside the destination"
 			),
 			ConfineError::Io(err) => {
 				let code = err.raw_os_error().unwrap_or(0);
@@ -618,15 +568,32 @@ mod unix {
 		)
 	}
 
-	/// Remove `name` from the private directory if it is the regular file `id`.
+	/// Remove `name` from the private directory if it is the open file `staged`.
 	///
 	/// No system call unlinks by identity, so a name other writers use must
 	/// never be removed this way: the entry could be replaced after the check.
-	fn unlink_private(private: &PrivateDir<'_>, name: &CString, id: (u64, u64)) {
-		if names_file(&private.dir, name, id) {
+	fn unlink_private(private: &PrivateDir<'_>, name: &CString, staged: &Fd) {
+		// The target's ACL, or an inherited one, may deny deletion.
+		#[cfg(target_os = "macos")]
+		let _ = FileAcl::clear(staged.0);
+		if fstat(staged).is_ok_and(|stat| names_file(&private.dir, name, stat_identity(&stat))) {
 			// SAFETY: the descriptor is live and name is NUL-terminated.
 			unsafe { libc::unlinkat(private.dir.0, name.as_ptr(), 0) };
 		}
+	}
+
+	/// Rename an entry, replacing whatever the destination names.
+	fn rename_into(
+		from_dir: &Fd,
+		from: &CString,
+		to_dir: &Fd,
+		to: &CString,
+	) -> Result<(), ConfineError> {
+		// SAFETY: both directories are live and both names are NUL-terminated.
+		if unsafe { libc::renameat(from_dir.0, from.as_ptr(), to_dir.0, to.as_ptr()) } != 0 {
+			return Err(last_os_error());
+		}
+		Ok(())
 	}
 
 	/// An owner-only directory created beside a file being written.
@@ -652,12 +619,19 @@ mod unix {
 					}
 					return Err(classify(err));
 				}
-				let private = Self { parent, dir: open_dir_at(parent, &name)?, name };
-				let stat = fstat(&private.dir)?;
+				let dir = match open_dir_at(parent, &name) {
+					Ok(dir) => dir,
+					Err(error) => {
+						// SAFETY: parent is live and name is NUL-terminated.
+						unsafe { libc::unlinkat(parent.0, name.as_ptr(), libc::AT_REMOVEDIR) };
+						return Err(error);
+					},
+				};
+				let private = Self { parent, dir, name };
 				// SAFETY: geteuid cannot fail.
-				if stat.st_uid != unsafe { libc::geteuid() } || stat.st_mode & 0o077 != 0 {
+				if fstat(&private.dir)?.st_uid != unsafe { libc::geteuid() } {
 					return Err(ConfineError::Io(io::Error::other(
-						"cannot create a private staging directory",
+						"the private staging directory was replaced",
 					)));
 				}
 				// A macOS ACL entry inherited from the parent grants access whatever the
@@ -689,8 +663,6 @@ mod unix {
 		/// so no other file can take over its number and pass for the original.
 		file: Fd,
 		stat: libc::stat,
-		uid:  libc::uid_t,
-		gid:  libc::gid_t,
 		acl:  FileAcl,
 	}
 
@@ -735,13 +707,7 @@ mod unix {
 			return Err(ConfineError::HardLinked);
 		}
 		let acl = FileAcl::capture(probe.0).map_err(ConfineError::Io)?;
-		Ok(Some(ExistingTarget {
-			file: probe,
-			stat: current,
-			uid: current.st_uid,
-			gid: current.st_gid,
-			acl,
-		}))
+		Ok(Some(ExistingTarget { file: probe, stat: current, acl }))
 	}
 
 	/// A Linux volume without `renameat2` flags answers `EINVAL`, an old kernel
@@ -774,23 +740,6 @@ mod unix {
 		Ok(())
 	}
 
-	#[cfg(target_os = "linux")]
-	fn rename_exchange(
-		from_dir: &Fd,
-		from: &CString,
-		to_dir: &Fd,
-		to: &CString,
-	) -> Result<(), ConfineError> {
-		// SAFETY: both directories are live and both names are NUL-terminated.
-		if unsafe {
-			libc::renameat2(from_dir.0, from.as_ptr(), to_dir.0, to.as_ptr(), libc::RENAME_EXCHANGE)
-		} != 0
-		{
-			return Err(rename_flags_error());
-		}
-		Ok(())
-	}
-
 	#[cfg(target_os = "macos")]
 	fn rename_noreplace(
 		from_dir: &Fd,
@@ -808,23 +757,6 @@ mod unix {
 		Ok(())
 	}
 
-	#[cfg(target_os = "macos")]
-	fn rename_exchange(
-		from_dir: &Fd,
-		from: &CString,
-		to_dir: &Fd,
-		to: &CString,
-	) -> Result<(), ConfineError> {
-		// SAFETY: both directories are live and both names are NUL-terminated.
-		if unsafe {
-			libc::renameatx_np(from_dir.0, from.as_ptr(), to_dir.0, to.as_ptr(), libc::RENAME_SWAP)
-		} != 0
-		{
-			return Err(last_os_error());
-		}
-		Ok(())
-	}
-
 	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 	fn rename_noreplace(
 		_from_dir: &Fd,
@@ -835,73 +767,6 @@ mod unix {
 		Err(ConfineError::Io(io::Error::new(
 			io::ErrorKind::Unsupported,
 			"conditional exclusive rename is unsupported on this platform",
-		)))
-	}
-
-	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-	fn rename_exchange(
-		_from_dir: &Fd,
-		_from: &CString,
-		_to_dir: &Fd,
-		_to: &CString,
-	) -> Result<(), ConfineError> {
-		Err(ConfineError::Io(io::Error::new(
-			io::ErrorKind::Unsupported,
-			"conditional exchange rename is unsupported on this platform",
-		)))
-	}
-
-	/// Publish `staged`, the entry `leaf` of `private`, over the existing target
-	/// `target`, the entry `leaf` of the parent.
-	///
-	/// Both are open files, so neither inode number can be reused while it is
-	/// compared here.
-	///
-	/// The exchange leaves the displaced entry in the private directory. Only
-	/// the staged file and the original target are ever moved back or removed:
-	/// any other entry was put there by a concurrent writer and is kept.
-	fn publish_replacement(
-		private: &PrivateDir<'_>,
-		leaf: &CString,
-		staged: &Fd,
-		target: &Fd,
-	) -> Result<(), ConfineError> {
-		let (dir, tmp) = (private.parent, &private.dir);
-		let staged_id = stat_identity(&fstat(staged)?);
-		let target_id = stat_identity(&fstat(target)?);
-		#[cfg(test)]
-		before_exchange();
-		rename_exchange(tmp, leaf, dir, leaf)?;
-		#[cfg(test)]
-		after_publish();
-		let indeterminate = || ConfineError::Indeterminate(private.describe(leaf));
-		let displaced_target = names_file(tmp, leaf, target_id);
-		if !names_file(dir, leaf, staged_id) {
-			// Either another writer saved over the published file, or the staged entry
-			// was replaced just before the exchange and that entry was published. The
-			// two look the same, and in the second the private directory now holds the
-			// only copy of the original, so nothing is moved or removed.
-			return Err(indeterminate());
-		}
-		if displaced_target {
-			unlink_private(private, leaf, target_id);
-			return Ok(());
-		}
-		// The destination was replaced while staging, so the exchange displaced a
-		// concurrent writer's file. Swap it back.
-		#[cfg(test)]
-		before_rollback();
-		if rename_exchange(tmp, leaf, dir, leaf).is_err() {
-			return Err(indeterminate());
-		}
-		if !names_file(tmp, leaf, staged_id) {
-			// A later save landed before the swap and was moved to the private
-			// directory. Put it back at the destination; both files are kept.
-			let _ = rename_exchange(tmp, leaf, dir, leaf);
-			return Err(indeterminate());
-		}
-		Err(ConfineError::Io(io::Error::other(
-			"destination was replaced while staging; refusing to overwrite a different file",
 		)))
 	}
 
@@ -1001,16 +866,15 @@ mod unix {
 		let private = PrivateDir::create(dir, leaf)?;
 		let staged = create_file(&private.dir, leaf, 0o600)?
 			.ok_or_else(|| ConfineError::Io(io::Error::from_raw_os_error(libc::EEXIST)))?;
-		let staged_id = stat_identity(&fstat(&staged)?);
 		#[cfg(test)]
 		after_stage(private.dir.0, staged.0);
 		let mode = target.stat.st_mode & 0o7777;
 		let result = (|| {
 			let created = fstat(&staged)?;
-			if created.st_uid != target.uid || created.st_gid != target.gid {
+			if created.st_uid != target.stat.st_uid || created.st_gid != target.stat.st_gid {
 				// SAFETY: staged is live; ownership comes from the target being
 				// replaced. Failure fails before publication.
-				if unsafe { libc::fchown(staged.0, target.uid, target.gid) } != 0 {
+				if unsafe { libc::fchown(staged.0, target.stat.st_uid, target.stat.st_gid) } != 0 {
 					return Err(last_os_error());
 				}
 			}
@@ -1021,7 +885,7 @@ mod unix {
 			before_mode(staged.0);
 			set_mode(&staged, mode)?;
 			let applied = fstat(&staged)?;
-			if applied.st_uid != target.uid || applied.st_gid != target.gid {
+			if applied.st_uid != target.stat.st_uid || applied.st_gid != target.stat.st_gid {
 				return Err(ConfineError::Io(io::Error::other(
 					"cannot preserve existing file ownership",
 				)));
@@ -1034,10 +898,15 @@ mod unix {
 			set_mode(&staged, mode)?;
 			target.acl.apply(staged.0).map_err(ConfineError::Io)?;
 			finish_staging(&private.dir, leaf, &staged)?;
-			publish_replacement(&private, leaf, &staged, &target.file)
+			if !names_file(dir, leaf, stat_identity(&fstat(&target.file)?)) {
+				return Err(ConfineError::Io(io::Error::other(
+					"destination was replaced while staging; refusing to overwrite a different file",
+				)));
+			}
+			rename_into(&private.dir, leaf, dir, leaf)
 		})();
 		if result.is_err() {
-			unlink_private(&private, leaf, staged_id);
+			unlink_private(&private, leaf, &staged);
 		}
 		result
 	}
@@ -1048,26 +917,39 @@ mod unix {
 	/// the name holds is first moved where it can be checked and removed safely,
 	/// and moved back when it is not the staged file.
 	fn discard_staged(dir: &Fd, tmp: &CString, staged: &Fd) -> Result<(), ConfineError> {
-		let staged_id = stat_identity(&fstat(staged)?);
-		if !names_file(dir, tmp, staged_id) {
-			return Ok(());
-		}
 		// A full volume may have no room for the directory while the bytes remain.
 		// SAFETY: staged is live and was never published.
 		unsafe { libc::ftruncate(staged.0, 0) };
+		if !names_file(dir, tmp, stat_identity(&fstat(staged)?)) {
+			return Ok(());
+		}
+		// An inherited ACL may deny moving or removing the file.
+		#[cfg(target_os = "macos")]
+		let _ = FileAcl::clear(staged.0);
 		let private = PrivateDir::create(dir, tmp)?;
 		#[cfg(test)]
 		before_discard();
-		// SAFETY: both directories are live and tmp is NUL-terminated.
-		if unsafe { libc::renameat(dir.0, tmp.as_ptr(), private.dir.0, tmp.as_ptr()) } != 0 {
-			return Err(last_os_error());
-		}
-		if names_file(&private.dir, tmp, staged_id) {
-			unlink_private(&private, tmp, staged_id);
+		rename_into(dir, tmp, &private.dir, tmp)?;
+		if names_file(&private.dir, tmp, stat_identity(&fstat(staged)?)) {
+			unlink_private(&private, tmp, staged);
 			return Ok(());
 		}
 		rename_noreplace(&private.dir, tmp, dir, tmp)
 			.map_err(|_| ConfineError::Indeterminate(private.describe(tmp)))
+	}
+
+	/// Give the staged file `tmp` the name `leaf`, which must not exist.
+	fn publish_new(dir: &Fd, tmp: &CString, leaf: &CString) -> Result<(), ConfineError> {
+		match rename_noreplace(dir, tmp, dir, leaf) {
+			Err(ConfineError::Io(err)) if err.raw_os_error() == Some(libc::ENOTSUP) => {},
+			result => return result,
+		}
+		// exFAT and others have no exclusive rename.
+		match lstat_at(dir, leaf) {
+			Err(ConfineError::NotFound) => rename_into(dir, tmp, dir, leaf),
+			Err(error) => Err(error),
+			Ok(_) => Err(ConfineError::Io(io::Error::from_raw_os_error(libc::EEXIST))),
+		}
 	}
 
 	/// Create `leaf` in `dir`, where it does not exist, with `data`.
@@ -1080,25 +962,16 @@ mod unix {
 			let Some(staged) = create_file(dir, &tmp, DEFAULT_FILE_MODE)? else {
 				continue;
 			};
-			let staged_id = stat_identity(&fstat(&staged)?);
-			#[cfg(test)]
-			before_write(staged.0);
-			let written = write_all(&staged, data).and_then(|()| finish_staging(dir, &tmp, &staged));
-			let result = written.and_then(|()| rename_noreplace(dir, &tmp, dir, leaf));
-			if let Err(error) = result {
-				return Err(match discard_staged(dir, &tmp, &staged) {
-					Err(lost @ ConfineError::Indeterminate(_)) => lost,
-					_ => error,
-				});
-			}
-			#[cfg(test)]
-			after_publish();
-			if !names_file(dir, leaf, staged_id) {
-				return Err(ConfineError::Io(io::Error::other(
-					"destination was replaced after publication; the entry now there was left in place",
-				)));
-			}
-			return Ok(());
+			let result = write_all(&staged, data)
+				.and_then(|()| finish_staging(dir, &tmp, &staged))
+				.and_then(|()| publish_new(dir, &tmp, leaf));
+			let Err(error) = result else {
+				return Ok(());
+			};
+			return Err(match discard_staged(dir, &tmp, &staged) {
+				Err(kept @ ConfineError::Indeterminate(_)) => kept,
+				_ => error,
+			});
 		}
 		Err(ConfineError::Io(io::Error::from_raw_os_error(libc::EEXIST)))
 	}
@@ -1314,7 +1187,7 @@ pub(crate) mod tests {
 	/// Removes `target` and creates another file there, as a concurrent save
 	/// may. Filesystems such as ext4 give the new file the old inode number at
 	/// once unless the original is still open, so this also checks that it is.
-	pub fn recreate_and_assert_pinned(target: PathBuf) -> Box<dyn FnOnce()> {
+	fn recreate_and_assert_pinned(target: PathBuf) -> Box<dyn FnOnce()> {
 		use std::os::unix::fs::MetadataExt;
 		Box::new(move || {
 			let original = fs::metadata(&target).expect("stat target");
@@ -1389,125 +1262,12 @@ pub(crate) mod tests {
 		let root_id = root.id();
 		let target = root.path().join("target.txt");
 		fs::write(&target, "old").expect("write target");
-		unix::set_before_exchange_hook(recreate_and_assert_pinned(target.clone()));
+		unix::set_before_publish_hook(recreate_and_assert_pinned(target.clone()));
 		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
 			.expect_err("a recreated target must fail publication");
 		assert!(reason(err).contains("replaced while staging"));
 		assert_eq!(fs::read_to_string(&target).expect("read target"), "concurrent");
 		assert!(staging_entries(root.path()).is_empty());
-	}
-
-	#[test]
-	fn write_atomic_keeps_a_replacement_made_after_the_exchange() {
-		let root = Root::new();
-		let root_id = root.id();
-		let target = root.path().join("target.txt");
-		let replacement = root.path().join("replacement.txt");
-		fs::write(&target, "old").expect("write target");
-		fs::write(&replacement, "concurrent").expect("write replacement");
-		let hook_target = target.clone();
-		unix::set_after_publish_hook(Box::new(move || {
-			fs::rename(&replacement, &hook_target).expect("save over the published file");
-		}));
-		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
-			.expect_err("a replacement after publication must be reported");
-		let message = reason(err);
-		assert!(message.contains("confine:indeterminate"));
-		assert_eq!(
-			fs::read_to_string(&target).expect("the later save must remain"),
-			"concurrent",
-			"rollback must not swap the later save away"
-		);
-		assert_eq!(staging_contents(root.path()), vec!["old".to_owned()], "the original is kept too");
-		let kept = staging_entries(root.path()).pop().expect("kept original");
-		let kept = kept
-			.strip_prefix(root.path())
-			.unwrap()
-			.to_string_lossy()
-			.into_owned();
-		assert!(message.contains(&kept), "the error names the kept file: {message}");
-	}
-
-	#[test]
-	fn write_atomic_keeps_the_original_when_staging_is_replaced_before_the_exchange() {
-		let root = Root::new();
-		let root_id = root.id();
-		let target = root.path().join("target.txt");
-		let foreign = root.path().join("foreign.txt");
-		fs::write(&target, "old").expect("write target");
-		fs::write(&foreign, "foreign").expect("write foreign file");
-		let hook_root = root.path().to_path_buf();
-		unix::set_before_exchange_hook(Box::new(move || {
-			let staging = staging_entries(&hook_root).pop().expect("staging entry");
-			fs::rename(&foreign, staging).expect("replace staging entry");
-		}));
-		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
-			.expect_err("a replaced staging entry must be reported");
-		assert!(reason(err).contains("confine:indeterminate"));
-		assert_eq!(fs::read_to_string(&target).expect("read target"), "foreign");
-		assert_eq!(
-			staging_contents(root.path()),
-			vec!["old".to_owned()],
-			"the only copy of the original must not be removed"
-		);
-	}
-
-	#[test]
-	fn write_atomic_cleanup_spares_a_file_moved_onto_the_staging_name() {
-		let root = Root::new();
-		let root_id = root.id();
-		let target = root.path().join("target.txt");
-		let replacement = root.path().join("replacement.txt");
-		let foreign = root.path().join("foreign.txt");
-		fs::write(&target, "old").expect("write target");
-		fs::write(&replacement, "concurrent").expect("write replacement");
-		fs::write(&foreign, "foreign").expect("write foreign file");
-		let hook_target = target.clone();
-		unix::set_before_publish_hook(Box::new(move || {
-			fs::rename(&replacement, &hook_target).expect("replace target concurrently");
-		}));
-		// A third writer saves over the published name before the rollback, so the
-		// swap back moves its file onto the staging name.
-		let published = target.clone();
-		unix::set_before_rollback_hook(Box::new(move || {
-			fs::rename(&foreign, &published).expect("save over the published file");
-		}));
-		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
-			.expect_err("an interrupted rollback must be reported");
-		assert!(reason(err).contains("confine:indeterminate"));
-		assert_eq!(
-			fs::read_to_string(&target).expect("read target"),
-			"foreign",
-			"the newest save is live"
-		);
-		assert_eq!(staging_contents(root.path()), vec!["concurrent".to_owned()]);
-	}
-
-	#[test]
-	fn write_atomic_rollback_failure_reports_indeterminate() {
-		let root = Root::new();
-		let root_id = root.id();
-		let target = root.path().join("target.txt");
-		let replacement = root.path().join("replacement.txt");
-		fs::write(&target, "old").expect("write target");
-		fs::write(&replacement, "concurrent").expect("write replacement");
-		let hook_target = target.clone();
-		unix::set_before_publish_hook(Box::new(move || {
-			fs::rename(&replacement, &hook_target).expect("replace target concurrently");
-		}));
-		let root_for_cleanup = root.path().to_path_buf();
-		unix::set_before_rollback_hook(Box::new(move || {
-			let displaced = staging_entries(&root_for_cleanup)
-				.pop()
-				.expect("displaced entry");
-			fs::remove_file(displaced).expect("remove displaced entry before rollback");
-		}));
-		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
-			.expect_err("failed rollback must not report an ordinary refusal");
-		assert!(
-			reason(err).contains("confine:indeterminate"),
-			"failed rollback must report an indeterminate publication outcome"
-		);
 	}
 
 	#[test]
@@ -1522,27 +1282,6 @@ pub(crate) mod tests {
 		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
 			.expect_err("concurrent creation must fail publication");
 		assert_eq!(fs::read_to_string(&target).expect("read concurrent target"), "concurrent");
-	}
-
-	#[test]
-	fn write_atomic_replacement_after_publication_is_not_deleted() {
-		let root = Root::new();
-		let root_id = root.id();
-		let target = root.path().join("target.txt");
-		let replacement = root.path().join("replacement.txt");
-		fs::write(&replacement, "concurrent").expect("write replacement");
-		let hook_target = target.clone();
-		let hook_replacement = replacement.clone();
-		unix::set_after_publish_hook(Box::new(move || {
-			fs::rename(&hook_replacement, &hook_target).expect("replace published file");
-		}));
-		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
-			.expect_err("post-publication replacement must fail verification");
-		assert!(reason(err).contains("after publication"));
-		assert_eq!(
-			fs::read_to_string(&target).expect("concurrent replacement must remain"),
-			"concurrent"
-		);
 	}
 
 	#[test]
@@ -1810,6 +1549,29 @@ pub(crate) mod tests {
 		assert_eq!(fs::read_dir(root.path()).expect("list root").count(), 2);
 	}
 
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn write_atomic_failure_leaves_nothing_when_an_acl_denies_deletion() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		fs::write(&target, "old").expect("write target");
+		let denied = std::process::Command::new("/bin/chmod")
+			.args(["+a", "everyone deny delete"])
+			.arg(&target)
+			.status()
+			.expect("run chmod");
+		assert!(denied.success());
+		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect_err("a file that must not be deleted is not replaced");
+		assert_eq!(fs::read_to_string(&target).expect("read target"), "old");
+		assert_eq!(fs::read_dir(root.path()).expect("list root").count(), 1);
+		let _ = std::process::Command::new("/bin/chmod")
+			.arg("-N")
+			.arg(&target)
+			.status();
+	}
+
 	/// A reader that opens the staged file before the target's ACL is on it
 	/// keeps a descriptor to the bytes written later, so no grant may ever be
 	/// there.
@@ -1820,14 +1582,7 @@ pub(crate) mod tests {
 		let root_id = root.id();
 		let target = root.path().join("target.txt");
 		fs::write(&target, "old").expect("write target");
-		let granted = std::process::Command::new("/bin/chmod")
-			.args(["+a", "everyone allow read,search,list,file_inherit,directory_inherit"])
-			.arg(root.path())
-			.status()
-			.expect("run chmod");
-		if !granted.success() {
-			return;
-		}
+		allow_everyone(root.path(), "read,search,list,file_inherit,directory_inherit");
 		let checked = std::rc::Rc::new(std::cell::Cell::new(false));
 		let hook_checked = checked.clone();
 		let hook_root = root.path().to_path_buf();
@@ -1850,6 +1605,16 @@ pub(crate) mod tests {
 	}
 
 	#[cfg(target_os = "macos")]
+	fn allow_everyone(path: &Path, rights: &str) {
+		let granted = std::process::Command::new("/bin/chmod")
+			.args(["+a", &format!("everyone allow {rights}")])
+			.arg(path)
+			.status()
+			.expect("run chmod");
+		assert!(granted.success(), "the temp volume must support ACLs");
+	}
+
+	#[cfg(target_os = "macos")]
 	#[test]
 	fn write_atomic_installs_target_acl_before_mode_and_bytes_on_macos() {
 		use std::os::fd::AsRawFd;
@@ -1857,28 +1622,20 @@ pub(crate) mod tests {
 		let root_id = root.id();
 		let target = root.path().join("target.txt");
 		fs::write(&target, "old").expect("write target");
-		// Every file created in the root inherits an entry granting everyone read;
-		// the target, created before it, carries no ACL.
-		let granted = std::process::Command::new("/bin/chmod")
-			.args(["+a", "everyone allow read,file_inherit"])
-			.arg(root.path())
-			.status()
-			.expect("run chmod");
-		let probe = root.path().join("probe");
-		fs::write(&probe, "").expect("write probe");
-		let inherits = macos_acl_entries(fs::File::open(&probe).expect("open probe").as_raw_fd()) > 0;
-		if !granted.success() || !inherits {
-			return;
-		}
-		unix::set_before_mode_hook(Box::new(|fd| {
-			assert_eq!(macos_acl_entries(fd), 0, "the inherited grant must be gone before the mode");
+		allow_everyone(&target, "read");
+		let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+		let (before_mode, before_write) = (calls.clone(), calls.clone());
+		unix::set_before_mode_hook(Box::new(move |fd| {
+			assert_eq!(macos_acl_entries(fd), 1, "the target ACL must come before the mode");
+			before_mode.set(before_mode.get() + 1);
 		}));
-		unix::set_before_write_hook(Box::new(|fd| {
-			assert_eq!(macos_acl_entries(fd), 0, "the inherited grant must be gone before the bytes");
+		unix::set_before_write_hook(Box::new(move |fd| {
+			assert_eq!(macos_acl_entries(fd), 1, "the target ACL must come before the bytes");
+			before_write.set(before_write.get() + 1);
 		}));
-		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
-			.expect("atomic replace under an inheriting parent");
+		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false).expect("replace");
+		assert_eq!(calls.get(), 2);
 		assert_eq!(fs::read_to_string(&target).expect("read target"), "new");
-		assert_eq!(macos_acl_entries(fs::File::open(&target).expect("open target").as_raw_fd()), 0);
+		assert_eq!(macos_acl_entries(fs::File::open(&target).expect("open target").as_raw_fd()), 1);
 	}
 }

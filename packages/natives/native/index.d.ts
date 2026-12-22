@@ -1110,16 +1110,14 @@ export declare function confinedUnlink(root: string, rootId: string, relative: s
  * Atomically replace or create `relative` beneath `root` with `data`.
  *
  * The bytes are staged through the pinned parent descriptor, synced, and
- * published by an exclusive rename or a rename exchange against that same
- * descriptor. A new file is staged beside its final name; a replacement is
- * staged in an owner-only directory there, and keeps the target's mode,
- * ownership, and ACL. A symlinked,
+ * renamed into place through that same descriptor. A new file is staged
+ * beside its final name; a replacement is staged in an owner-only directory
+ * there, and keeps the target's mode, ownership, and ACL. A symlinked,
  * hard-linked, or non-regular target is rejected. Missing parent directories
- * are created only when `create_parents` is set. When another process replaces
- * the destination during publication, the call fails and keeps that process's
- * file; the error names a sibling entry that may hold another version. The
- * volume must support exclusive and exchange renames; one that does not fails
- * with `confine:unsupported`.
+ * are created only when `create_parents` is set. A destination that another
+ * process created or replaced while the bytes were staged is kept, and the
+ * call fails. That is checked immediately before the rename; a save that lands
+ * in between is overwritten, as with ordinary user-file writes.
  */
 export declare function confinedWriteFileAtomic(root: string, rootId: string, relative: string, data: Buffer, createParents: boolean): void
 

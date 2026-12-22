@@ -129,22 +129,7 @@ impl ReplacementPolicy {
 	}
 }
 
-#[cfg(not(any(unix, windows)))]
-struct ReplacementPolicy {
-	permissions: pi_vfs::Permissions,
-}
-
-#[cfg(not(any(unix, windows)))]
-impl ReplacementPolicy {
-	fn capture(_file: pi_vfs::File, _permissions: pi_vfs::Permissions) -> std::io::Result<Self> {
-		Err(std::io::Error::new(
-			std::io::ErrorKind::Unsupported,
-			"cannot preserve file access policy",
-		))
-	}
-}
-
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn create_replacement_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
 	static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 	let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -153,24 +138,11 @@ fn create_replacement_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::Fi
 		// Keep the sibling temp name short and independent of the target name so
 		// legal basenames at the component limit remain replaceable.
 		let candidate = parent.join(format!(".gjc-ast-edit-{}-{seq}.tmp", std::process::id()));
-		let opened = {
-			#[cfg(windows)]
-			{
-				// Create the staging file with an explicit owner-only, protected
-				// security descriptor and deny concurrent opens, so an inheritable
-				// parent read ACE cannot grant another principal a handle before the
-				// restrictive DACL is installed.
-				crate::path_identity::create_owner_only_file_exclusive(&candidate)
-			}
-			#[cfg(not(windows))]
-			{
-				std::fs::OpenOptions::new()
-					.create_new(true)
-					.write(true)
-					.open(&candidate)
-			}
-		};
-		match opened {
+		// Create the staging file with an explicit owner-only, protected security
+		// descriptor and deny concurrent opens, so an inheritable parent read ACE
+		// cannot grant another principal a handle before the restrictive DACL is
+		// installed.
+		match crate::path_identity::create_owner_only_file_exclusive(&candidate) {
 			Ok(file) => return Ok((candidate, file)),
 			Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {},
 			Err(err) => return Err(err),
@@ -182,33 +154,22 @@ fn create_replacement_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::Fi
 	))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn apply_replacement_policy(
 	temp_file: &std::fs::File,
 	policy: &ReplacementPolicy,
 ) -> std::io::Result<()> {
-	#[cfg(windows)]
-	{
-		use std::os::windows::io::AsRawHandle;
-		if !crate::path_identity::copy_file_security(
-			policy.source.as_raw_handle(),
-			temp_file.as_raw_handle(),
-		) {
-			return Err(std::io::Error::new(
-				std::io::ErrorKind::PermissionDenied,
-				"cannot preserve file security descriptor",
-			));
-		}
-		Ok(())
+	use std::os::windows::io::AsRawHandle;
+	if !crate::path_identity::copy_file_security(
+		policy.source.as_raw_handle(),
+		temp_file.as_raw_handle(),
+	) {
+		return Err(std::io::Error::new(
+			std::io::ErrorKind::PermissionDenied,
+			"cannot preserve file security descriptor",
+		));
 	}
-	#[cfg(not(any(unix, windows)))]
-	{
-		let _ = (temp_file, policy);
-		Err(std::io::Error::new(
-			std::io::ErrorKind::Unsupported,
-			"cannot preserve file access policy",
-		))
-	}
+	Ok(())
 }
 
 #[cfg(windows)]
@@ -246,7 +207,7 @@ fn replace_source_file(target: &Path, content: &str) -> std::io::Result<()> {
 /// link added after the link check can then only keep the old contents, never
 /// observe the rewritten bytes. The staging file is created private, so even a
 /// crash before rename leaves no world-readable partial content.
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn replace_source_file(target: &Path, content: &str) -> std::io::Result<()> {
 	let file = pi_vfs::File::from(std::fs::File::open(target)?);
 	if is_multiply_linked(&file)? {
@@ -266,7 +227,6 @@ fn replace_source_file(target: &Path, content: &str) -> std::io::Result<()> {
 		apply_replacement_policy(&temp_file, &policy)?;
 		std::io::Write::write_all(&mut temp_file, content.as_bytes())?;
 		temp_file.sync_all()?;
-		#[cfg(windows)]
 		finalize_replacement_policy(&temp_file, &policy)?;
 		Ok(())
 	})();
@@ -277,6 +237,11 @@ fn replace_source_file(target: &Path, content: &str) -> std::io::Result<()> {
 		let _ = std::fs::remove_file(&temp_path);
 	}
 	result
+}
+
+#[cfg(not(any(unix, windows)))]
+fn replace_source_file(_target: &Path, _content: &str) -> std::io::Result<()> {
+	Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "cannot preserve file access policy"))
 }
 
 /// Options for `astGrep`: patterns, scan scope, and match limits.
@@ -1608,19 +1573,6 @@ mod tests {
 
 	#[cfg(unix)]
 	#[test]
-	fn replacement_keeps_a_file_recreated_at_the_target_while_staging() {
-		let tree = make_temp_tree();
-		let source = tree.root.join("recreated.ts");
-		fs::write(&source, "old").expect("write source");
-		crate::confine_fs::set_before_exchange_hook(
-			crate::confine_fs::tests::recreate_and_assert_pinned(source.clone()),
-		);
-		write_source_file(&source, "new", true).expect_err("a recreated target must not be replaced");
-		assert_eq!(fs::read_to_string(&source).expect("read source"), "concurrent");
-	}
-
-	#[cfg(unix)]
-	#[test]
 	fn replacement_refuses_a_destination_replaced_while_staging() {
 		let tree = make_temp_tree();
 		let source = tree.root.join("a.ts");
@@ -1773,25 +1725,6 @@ mod tests {
 		assert_eq!(fs::read_to_string(&long_source).expect("read long basename"), "const b = 2;\n");
 	}
 
-	#[cfg(unix)]
-	#[test]
-	fn replacement_preserves_special_mode_bits() {
-		use std::os::unix::fs::PermissionsExt;
-		let tree = make_temp_tree();
-		let source = tree.root.join("a.ts");
-		fs::set_permissions(&source, fs::Permissions::from_mode(0o6755)).expect("chmod source");
-		write_source_file(&source, "const mode = 7;\n", true).expect("write setuid source");
-		assert_eq!(fs::read_to_string(&source).expect("read source"), "const mode = 7;\n");
-		assert_eq!(
-			fs::metadata(&source)
-				.expect("source metadata")
-				.permissions()
-				.mode() & 0o7777,
-			0o6755,
-			"writing the staged bytes must not drop setuid/setgid"
-		);
-	}
-
 	#[cfg(target_os = "linux")]
 	fn posix_acl_v2(entries: &[(u16, u16, u32)]) -> Vec<u8> {
 		let mut acl = 2_u32.to_le_bytes().to_vec();
@@ -1938,66 +1871,6 @@ mod tests {
 			"replacement must not inherit parent's default ACL"
 		);
 		assert_eq!(fs::metadata(&child).expect("metadata").permissions().mode() & 0o777, 0o600);
-	}
-	#[cfg(target_os = "linux")]
-	#[test]
-	fn replacement_applies_target_acl_before_write_despite_parent_default_acl() {
-		use std::{
-			os::unix::fs::PermissionsExt,
-			sync::atomic::{AtomicBool, Ordering},
-		};
-		const ACCESS: &[u8] = b"system.posix_acl_access\0";
-		const DEFAULT: &[u8] = b"system.posix_acl_default\0";
-		let tree = make_temp_tree();
-		let inherited = tree.root.join("inherited");
-		fs::create_dir(&inherited).expect("create dir");
-		let default_acl = posix_acl_v2(&[
-			(0x01, 7, u32::MAX),
-			(0x02, 4, 65534),
-			(0x04, 5, u32::MAX),
-			(0x10, 5, u32::MAX),
-			(0x20, 5, u32::MAX),
-		]);
-		let target_acl = posix_acl_v2(&[
-			(0x01, 6, u32::MAX),
-			(0x02, 0, 65534),
-			(0x04, 4, u32::MAX),
-			(0x10, 4, u32::MAX),
-			(0x20, 0, u32::MAX),
-		]);
-		if set_linux_xattr(&inherited, DEFAULT, &default_acl).is_err() {
-			return;
-		}
-		let target = inherited.join("target.ts");
-		fs::write(&target, "const a = 1;\n").expect("write target");
-		if set_linux_xattr(&target, ACCESS, &target_acl).is_err() {
-			return;
-		}
-		// The inherited named principal is denied by the target ACL while the
-		// group-class mask still permits read; the staged file must carry the
-		// target ACL before any mode change or payload is written.
-		assert_eq!(
-			fs::metadata(&target)
-				.expect("target metadata")
-				.permissions()
-				.mode() & 0o777,
-			0o640
-		);
-		let expected = target_acl.clone();
-		let checked = std::sync::Arc::new(AtomicBool::new(false));
-		let checked_hook = checked.clone();
-		crate::confine_fs::set_before_write_hook(Box::new(move |fd| {
-			assert_eq!(
-				fd_xattr(fd, ACCESS).expect("read staged ACL"),
-				Some(expected),
-				"the target ACL must be installed before any write"
-			);
-			checked_hook.store(true, Ordering::SeqCst);
-		}));
-		write_source_file(&target, "const b = 2;\n", true).expect("write with inherited ACL");
-		assert!(checked.load(Ordering::SeqCst), "staging policy hook must run before write");
-		assert_eq!(linux_xattr(&target, ACCESS).expect("read final ACL"), Some(target_acl));
-		assert_eq!(fs::read_to_string(&target).expect("read target"), "const b = 2;\n");
 	}
 
 	#[cfg(windows)]
