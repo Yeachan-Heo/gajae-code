@@ -7,6 +7,7 @@ import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { Terminal } from "@xterm/headless";
 import type { FileSink } from "bun";
 import { initTheme } from "../src/modes/theme/theme";
+import { getSecureLocalAuthority } from "../src/sdk/secure-local-authority";
 import { claimSessionOwner, SessionOwnershipTestHooks } from "../src/session/session-ownership";
 import { createFixtureBrokerEnvironment } from "./helpers/fixture-broker-cleanup";
 import { type ProductionSdkHost, startProductionSdkHost } from "./helpers/sdk-production-host";
@@ -189,6 +190,7 @@ describe.skipIf(!enabled)("gjc attach two-PTY integration", () => {
 		const agentDir = path.join(root, ".gjc", "agent");
 		const priorOpenAiKey = process.env.OPENAI_API_KEY;
 		process.env.OPENAI_API_KEY = "fixture-key";
+		await getSecureLocalAuthority(agentDir);
 		const host = await startProductionSdkHost(root, { sessionWiredNotificationsHost: true });
 		const provider = installDeterministicProvider(host);
 		seedTranscript(host, 30);

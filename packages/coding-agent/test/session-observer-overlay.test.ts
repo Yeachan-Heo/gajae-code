@@ -1020,6 +1020,25 @@ describe("SessionObserverOverlayComponent hosted roster polling", () => {
 		expect(calls).toBe(3);
 		overlay.dispose();
 	});
+
+	test("renders retained offline relations as nonterminal Offline", () => {
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession();
+		const child = {
+			sessionId: "retained",
+			label: "Retained",
+			cwd: "/repo",
+			hostState: "offline" as const,
+		};
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, [], {
+			hosted: () => [child],
+			requestRender: () => {},
+		});
+		const roster = overlay.renderHubRoster(80, 24, { focused: true }).join("\n");
+		expect(roster).toContain("Offline");
+		expect(roster).not.toContain("Closed");
+		overlay.dispose();
+	});
 });
 
 test("hosted attach copy refuses non-canonical child session ids", () => {

@@ -125,6 +125,7 @@ interface AnswerAttempt {
 }
 
 const MAX_TRANSCRIPT_PAGES = 64;
+const MAX_PENDING_PAGES = 64;
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 const DEFAULT_ATTACHMENT_READY_TIMEOUT_MS = 15_000;
 const ATTACH_LIFECYCLE_ACTOR = { id: "gjc-attach", namespace: "gjc:attach" } as const;
@@ -666,6 +667,8 @@ export class AttachedSession {
 				this.#router = new SessionRouter({
 					agentDir: this.#agentDir,
 					observer: true,
+					gateResponder: true,
+					executionApprovalResponder: true,
 					sessionIds: [this.sessionId],
 					deps: {
 						...this.#routerDeps,
@@ -931,8 +934,32 @@ export class AttachedSession {
 		];
 		for (const source of kinds) {
 			try {
-				const raw = await this.#query(source.query);
-				for (const interaction of source.parse(raw)) next.set(interaction.key, interaction);
+				const interactions: AttachedInteraction[] = [];
+				let cursor: string | undefined;
+				let complete = false;
+				for (let pages = 0; pages < MAX_PENDING_PAGES; pages++) {
+					const raw = await this.#query(source.query, {}, cursor);
+					interactions.push(...source.parse(raw));
+					const page = pageRecord(raw);
+					if (!page) {
+						complete = true;
+						break;
+					}
+					const nextCursor = stringField(page, "continuationCursor") ?? stringField(page, "cursor");
+					if (page.complete === true || !nextCursor) {
+						complete = true;
+						break;
+					}
+					if (nextCursor === cursor) break;
+					cursor = nextCursor;
+				}
+				if (!complete) {
+					throw new AttachedSessionError(
+						"malformed_response",
+						`Pending ${source.kind} listing did not return a complete page set.`,
+					);
+				}
+				for (const interaction of interactions) next.set(interaction.key, interaction);
 			} catch (error) {
 				if (error instanceof SessionRouterError && error.phase === "ambiguous") {
 					throw error;

@@ -40,7 +40,7 @@ import {
 	TURN_STREAM_COMPACT_CAPABILITY,
 } from "../host/host";
 import { isSecureLocalOperation, type SecureLocalOperation } from "../protocol/client-control-contracts";
-import { getSecureLocalAuthority } from "../secure-local-authority";
+import { getSecureLocalAuthority, tryGetSecureLocalAuthority } from "../secure-local-authority";
 import {
 	EXECUTION_APPROVAL_PROOF_FIELD,
 	SECURE_LOCAL_PROOF_FIELD,
@@ -769,8 +769,10 @@ export class SessionRouter {
 			this.#indexRefreshed = false;
 		}
 		try {
-			if (this.#secureLocalOperations.size > 0 || this.#executionApprovalResponder)
+			if (this.#secureLocalOperations.size > 0)
 				this.#secureLocalAuthority = await getSecureLocalAuthority(this.#agentDir);
+			else if (this.#executionApprovalResponder)
+				this.#secureLocalAuthority = await tryGetSecureLocalAuthority(this.#agentDir);
 			// Seed a cold reader from the snapshot before the forced authority refresh.
 			// Forced passes must not reopen the index repeatedly, but startup still
 			// needs the one-time open/replay boundary for compacted indexes.
@@ -1079,12 +1081,14 @@ export class SessionRouter {
 			prepared.operation === "workflow.gate_answer" &&
 			typeof connectionId === "string" &&
 			connectionId.length > 0
-		)
+		) {
+			if (typeof prepared.id !== "string" || prepared.id.length === 0) prepared.id = crypto.randomUUID();
 			prepared[EXECUTION_APPROVAL_PROOF_FIELD] = signExecutionApprovalFrame(
 				this.#secureLocalAuthority,
 				attached.endpoint.token,
 				prepared,
 			);
+		}
 		return prepared;
 	}
 
@@ -1782,7 +1786,9 @@ export class SessionRouter {
 			...(this.#compactTurnStream ? [TURN_STREAM_COMPACT_CAPABILITY] : []),
 			...(this.#positionedNotificationEffects ? [POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY] : []),
 			...(this.#gateResponder ? [GATE_RESPONDER_CAPABILITY] : []),
-			...(this.#executionApprovalResponder ? [EXECUTION_APPROVAL_RESPONDER_CAPABILITY] : []),
+			...(this.#executionApprovalResponder && this.#secureLocalAuthority
+				? [EXECUTION_APPROVAL_RESPONDER_CAPABILITY]
+				: []),
 		];
 		const negotiation = capabilities.length > 0 ? { capabilities } : {};
 		if (createClient) {

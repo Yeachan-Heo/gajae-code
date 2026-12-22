@@ -1,6 +1,7 @@
 import { beforeAll, expect, test } from "bun:test";
 import type { AgentEvent } from "@gajae-code/agent-core";
 import { type MouseEvent, visibleWidth } from "@gajae-code/tui";
+import { formatAttachCommand } from "../src/modes/attach-command";
 import type { JobsOverlayController } from "../src/modes/components/jobs-overlay";
 import { SessionHub } from "../src/modes/components/session-hub";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
@@ -500,6 +501,12 @@ test("attach command quoting preserves an agent directory with spaces and quotes
 	} finally {
 		await f.dispose();
 	}
+});
+
+test("windows attach commands quote with PowerShell rules", () => {
+	expect(formatAttachCommand("alpha", "C:\\Users\\O'Brien\\gjc agent", "win32")).toBe(
+		"gjc attach 'alpha' --agent-dir 'C:\\Users\\O''Brien\\gjc agent'",
+	);
 });
 
 test("long CJK labels keep source and state badges inside narrow width", async () => {

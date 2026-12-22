@@ -10,6 +10,7 @@ export type HubSessionState =
 	| "Paused"
 	| "Closed"
 	| "Cancelled"
+	| "Offline"
 	| "Unavailable";
 
 const SUMMARY_ORDER: readonly HubSessionState[] = [
@@ -20,6 +21,7 @@ const SUMMARY_ORDER: readonly HubSessionState[] = [
 	"Paused",
 	"Closed",
 	"Cancelled",
+	"Offline",
 	"Unavailable",
 ];
 
@@ -45,8 +47,9 @@ export function hostedHubState(hostState: HostedSessionSummary["hostState"], run
 		case "closing":
 			return "Waiting";
 		case "closed":
-		case "offline":
 			return "Closed";
+		case "offline":
+			return "Offline";
 		case "uncertain":
 		case "unavailable":
 			return "Unavailable";

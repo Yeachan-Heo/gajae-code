@@ -3114,6 +3114,7 @@ fn is_v3_frame(text: &str) -> bool {
 				| "provider_heartbeat"
 				| "lease_release"
 				| "reverse_response"
+				| "reverse_update"
 				| "session_activate"
 				| "master_capability_verify"
 		)
@@ -4089,6 +4090,7 @@ mod tests {
 		// Prepared-session activation is a v3 session frame: the transport must
 		// forward it to the host instead of dropping it as an unknown message.
 		assert!(is_v3_frame(r#"{"type":"session_activate","id":"activate-1"}"#));
+		assert!(is_v3_frame(r#"{"type":"reverse_update","id":"r1"}"#));
 		assert!(!is_v3_frame(r#"{"type":"user_message","id":"inbound-1"}"#));
 	}
 

@@ -147,7 +147,10 @@ export class RouterSubsessionParentAuthority implements SubsessionParentAuthorit
 					"The spawn was aborted after dispatch; cleanup could not be confirmed. Retry the same request to reconcile.",
 				);
 			}
-			if (error instanceof SdkClientError && error.code === "terminal_uncertain") {
+			if (
+				error instanceof SdkClientError &&
+				(error.code === "terminal_uncertain" || error.code === "uncertain_after_send")
+			) {
 				const reconciled = await reconcileSpawn(this.connection, input, requestedCwd);
 				if (reconciled === "closed")
 					throw new SubsessionError(
