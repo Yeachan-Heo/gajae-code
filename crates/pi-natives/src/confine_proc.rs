@@ -54,9 +54,12 @@ pub fn confined_sandbox_kill(inside: String, outside: String) -> Result<u32> {
 #[cfg(target_os = "macos")]
 mod macos {
 	use std::{
+		collections::HashSet,
 		ffi::{CString, c_char, c_int, c_void},
 		io,
 		sync::OnceLock,
+		thread,
+		time::Duration,
 	};
 
 	unsafe extern "C" {
@@ -98,6 +101,8 @@ mod macos {
 	/// A process tree forking faster than it is killed is given this many
 	/// passes.
 	const MAX_PASSES: usize = 64;
+	/// Wait between passes, for a killed process to finish exiting.
+	const PASS_INTERVAL: Duration = Duration::from_millis(5);
 
 	/// Darwin `struct proc_bsdinfo`.
 	#[repr(C)]
@@ -133,8 +138,8 @@ mod macos {
 		p_uuid:             [u8; 16],
 		p_uniqueid:         u64,
 		p_puniqueid:        u64,
-		/// The pid version: assigned when the process is created and never
-		/// shared with another process that has the same pid.
+		/// The pid version: set when the process is created and again when it
+		/// execs, and never shared with another process that has the same pid.
 		p_idversion:        i32,
 		p_orig_ppidversion: i32,
 		p_reserve2:         u64,
@@ -340,7 +345,8 @@ mod macos {
 			// SAFETY: the buffer holds `capacity` bytes.
 			let filled =
 				unsafe { proc_listpids(PROC_UID_ONLY, uid, pids.as_mut_ptr().cast(), capacity) };
-			if filled < 0 {
+			// libproc reports a failure as zero; this process is always listed.
+			if filled <= 0 {
 				return Err(io::Error::last_os_error());
 			}
 			let count = usize::try_from(filled).unwrap_or(0) / size_of::<libc::pid_t>();
@@ -369,7 +375,11 @@ mod macos {
 		FKill: FnMut(libc::pid_t, ProcessIdentity) -> io::Result<bool>,
 	{
 		let mut killed = 0u32;
-		for _ in 0..MAX_PASSES {
+		let mut seen_exited = HashSet::new();
+		for pass in 0..MAX_PASSES {
+			if pass > 0 {
+				thread::sleep(PASS_INTERVAL);
+			}
 			let mut found = false;
 			let mut incomplete = false;
 			for pid in list_pids()? {
@@ -383,7 +393,13 @@ mod macos {
 					incomplete = true;
 					continue;
 				};
-				if identity.uid != uid || identity.exited {
+				if identity.exited {
+					// It may have forked a confined child after the snapshot, which only
+					// the next pass lists. One seen exited before has no such child.
+					incomplete |= seen_exited.insert(pid);
+					continue;
+				}
+				if identity.uid != uid {
 					continue;
 				}
 				let Some(is_confined) = confined(pid) else {
@@ -631,6 +647,28 @@ mod tests {
 		.expect("a disappeared entry must trigger a fresh pass, not clean completion");
 		assert_eq!(killed, 1);
 		assert_eq!(kills, 1);
+	}
+
+	#[test]
+	fn a_child_forked_by_a_process_first_seen_exited_is_still_killed() {
+		// SAFETY: getpid and getuid cannot fail.
+		let (own, uid) = unsafe { (libc::getpid(), libc::getuid()) };
+		let (parent, child) = (own + 1, own + 2);
+		// The parent stays unreaped throughout, which must not fail the sweep.
+		let mut snapshots = vec![vec![parent], vec![parent, child]].into_iter();
+		let killed = kill_sweep(
+			|| Ok(snapshots.next().unwrap_or_else(|| vec![parent])),
+			|pid| Some(ProcessIdentity { pid, uid, version: 7, exited: pid == parent }),
+			|_| Some(true),
+			|pid, _| {
+				assert_eq!(pid, child);
+				Ok(true)
+			},
+			own,
+			uid,
+		)
+		.expect("a lasting zombie does not fail the sweep");
+		assert_eq!(killed, 1);
 	}
 
 	#[test]
