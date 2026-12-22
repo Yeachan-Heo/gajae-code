@@ -545,9 +545,23 @@ mod unix {
 		Ok(())
 	}
 
-	fn unlink_at(dir: &Fd, name: &CString) {
-		// SAFETY: dir is live and name is NUL-terminated; cleanup is best effort.
-		unsafe { libc::unlinkat(dir.0, name.as_ptr(), 0) };
+	/// Whether `name` in `dir` is the regular file with identity `id`.
+	fn names_file(dir: &Fd, name: &CString, id: (u64, u64)) -> bool {
+		matches!(
+			lstat_at(dir, name),
+			Ok(st) if file_type(&st) == libc::S_IFREG && stat_identity(&st) == id
+		)
+	}
+
+	/// Remove `name` from `dir` only while it names the regular file `id`, and
+	/// report whether it was removed.
+	///
+	/// Another process may rename its own file onto a name this write uses, so
+	/// cleanup never unlinks by name alone. No system call unlinks by identity;
+	/// the window between the identity check and `unlinkat` is the residual.
+	fn unlink_if_names(dir: &Fd, name: &CString, id: (u64, u64)) -> bool {
+		// SAFETY: dir is live and name is NUL-terminated.
+		names_file(dir, name, id) && unsafe { libc::unlinkat(dir.0, name.as_ptr(), 0) } == 0
 	}
 
 	struct ExistingTarget {
@@ -662,6 +676,67 @@ mod unix {
 		)))
 	}
 
+	const REPLACED_AFTER_PUBLICATION: &str =
+		"destination was replaced after publication; the entry now there was left in place";
+
+	/// Publish the staged file `staged_id` at `leaf`, which did not exist.
+	fn publish_new(
+		dir: &Fd,
+		tmp: &CString,
+		leaf: &CString,
+		staged_id: (u64, u64),
+	) -> Result<(), ConfineError> {
+		rename_noreplace(dir, tmp, leaf)?;
+		#[cfg(test)]
+		after_publish();
+		if !names_file(dir, leaf, staged_id) {
+			return Err(ConfineError::Io(io::Error::other(REPLACED_AFTER_PUBLICATION)));
+		}
+		Ok(())
+	}
+
+	/// Publish the staged file `staged_id` over the existing target `target_id`.
+	///
+	/// The exchange leaves the displaced entry at the staging name. Only the
+	/// staged file and the original target are ever moved back or removed: any
+	/// other entry was put there by a concurrent writer and stays where it is.
+	fn publish_replacement(
+		dir: &Fd,
+		tmp: &CString,
+		leaf: &CString,
+		staged_id: (u64, u64),
+		target_id: (u64, u64),
+	) -> Result<(), ConfineError> {
+		rename_exchange(dir, tmp, leaf)?;
+		#[cfg(test)]
+		after_publish();
+		let displaced_target = names_file(dir, tmp, target_id);
+		if !names_file(dir, leaf, staged_id) {
+			// Another writer replaced the destination after the exchange published
+			// the staged file. Its entry is the newer one; only the original target
+			// this write displaced is removed, as a completed replacement would.
+			if displaced_target {
+				unlink_if_names(dir, tmp, target_id);
+			}
+			return Err(ConfineError::Io(io::Error::other(REPLACED_AFTER_PUBLICATION)));
+		}
+		if displaced_target {
+			unlink_if_names(dir, tmp, target_id);
+			return Ok(());
+		}
+		// The destination was replaced while staging, so the exchange displaced a
+		// concurrent writer's file. Swap it back; the staged file must return to the
+		// staging name, or the outcome is unknown.
+		#[cfg(test)]
+		before_rollback();
+		if rename_exchange(dir, tmp, leaf).is_err() || !names_file(dir, tmp, staged_id) {
+			return Err(ConfineError::Indeterminate);
+		}
+		Err(ConfineError::Io(io::Error::other(
+			"destination was replaced while staging; refusing to overwrite a different file",
+		)))
+	}
+
 	pub fn write_atomic(
 		root: &str,
 		root_id: &str,
@@ -700,7 +775,10 @@ mod unix {
 				return Err(classify(err));
 			}
 			let staged = Fd(fd);
-			let mut cleanup_temp = true;
+			// Every later move or removal of the staging name is bound to this
+			// identity. Without it the entry cannot be told from a substitute, so it
+			// is left in place.
+			let staged_id = stat_identity(&fstat(&staged)?);
 			let result = (|| {
 				if let Some(target) = existing.as_ref() {
 					let created = fstat(&staged)?;
@@ -746,72 +824,26 @@ mod unix {
 				}
 				#[cfg(test)]
 				before_publish();
+				// Publication moves whatever the staging name holds, and any process that
+				// can write the parent can rename its own file onto that name.
+				if !names_file(&dir, &tmp, staged_id) {
+					return Err(ConfineError::Io(io::Error::other(
+						"staging entry was replaced before publication; refusing to publish a different \
+						 file",
+					)));
+				}
 				match existing.as_ref() {
-					None => {
-						rename_noreplace(&dir, &tmp, &leaf)?;
-						cleanup_temp = false;
-						#[cfg(test)]
-						after_publish();
-						let staged_stat = fstat(&staged)?;
-						let published = lstat_at(&dir, &leaf);
-						let published_matches = matches!(
-							published,
-							Ok(current)
-								if file_type(&current) == libc::S_IFREG
-									&& current.st_dev == staged_stat.st_dev
-									&& current.st_ino == staged_stat.st_ino
-						);
-						if !published_matches {
-							return Err(ConfineError::Io(io::Error::other(
-								"staging entry was replaced before or after publication; refusing to \
-								 remove a different file",
-							)));
-						}
-					},
+					None => publish_new(&dir, &tmp, &leaf, staged_id),
 					Some(target) => {
-						rename_exchange(&dir, &tmp, &leaf)?;
-						let displaced = lstat_at(&dir, &tmp);
-						let matches = matches!(
-							displaced,
-							Ok(current)
-								if file_type(&current) == libc::S_IFREG
-									&& current.st_dev == target.stat.st_dev
-									&& current.st_ino == target.stat.st_ino
-						);
-						let staged_stat = fstat(&staged)?;
-						let published = lstat_at(&dir, &leaf);
-						let published_matches = matches!(
-							published,
-							Ok(current)
-								if file_type(&current) == libc::S_IFREG
-									&& current.st_dev == staged_stat.st_dev
-									&& current.st_ino == staged_stat.st_ino
-						);
-						if !matches || !published_matches {
-							#[cfg(test)]
-							before_rollback();
-							if rename_exchange(&dir, &tmp, &leaf).is_err() {
-								cleanup_temp = false;
-								return Err(ConfineError::Indeterminate);
-							}
-							let message = if matches {
-								"staging entry was replaced before publication; refusing to overwrite a \
-								 different file"
-							} else {
-								"destination was replaced while staging; refusing to overwrite a different \
-								 file"
-							};
-							return Err(ConfineError::Io(io::Error::other(message)));
-						}
-						unlink_at(&dir, &tmp);
-						cleanup_temp = false;
+						publish_replacement(&dir, &tmp, &leaf, staged_id, stat_identity(&target.stat))
 					},
 				}
-				Ok(())
 			})();
 			drop(staged);
-			if result.is_err() && cleanup_temp {
-				unlink_at(&dir, &tmp);
+			if result.is_err() {
+				// Only the unpublished staged file is this write's to remove. Whatever
+				// else the staging name holds now came from another writer.
+				unlink_if_names(&dir, &tmp, staged_id);
 			}
 			return result;
 		}
@@ -980,10 +1012,15 @@ mod tests {
 		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
 			.expect_err("replaced staging entry must not be published");
 		assert!(reason(err).contains("staging entry was replaced"));
+		assert!(!root.path().join("target.txt").exists(), "the substitute must not be published");
 		assert_eq!(
-			fs::read_to_string(&root.path().join("target.txt")).expect("substitute remains"),
-			"substitute"
+			staging_contents(root.path()),
+			vec!["substitute".to_owned()],
+			"the substitute is another writer's file and must not be removed"
 		);
+		for path in staging_entries(root.path()) {
+			fs::remove_file(path).expect("clear substitute");
+		}
 
 		let target = root.path().join("target.txt");
 		fs::write(&target, "old").expect("write target");
@@ -1006,7 +1043,30 @@ mod tests {
 		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
 			.expect_err("replaced staging entry must not replace target");
 		assert!(reason(err).contains("staging entry was replaced"));
-		assert_eq!(fs::read_to_string(&target).expect("read restored target"), "old");
+		assert_eq!(fs::read_to_string(&target).expect("read untouched target"), "old");
+		assert_eq!(staging_contents(root.path()), vec!["replacement".to_owned()]);
+	}
+
+	fn staging_entries(root: &Path) -> Vec<PathBuf> {
+		let mut entries: Vec<PathBuf> = fs::read_dir(root)
+			.expect("list root")
+			.map(|entry| entry.expect("entry").path())
+			.filter(|path| {
+				path
+					.file_name()
+					.and_then(|name| name.to_str())
+					.is_some_and(|name| name.ends_with(".gjc-confine.tmp"))
+			})
+			.collect();
+		entries.sort();
+		entries
+	}
+
+	fn staging_contents(root: &Path) -> Vec<String> {
+		staging_entries(root)
+			.iter()
+			.map(|path| fs::read_to_string(path).expect("read staging entry"))
+			.collect()
 	}
 
 	#[test]
@@ -1025,6 +1085,66 @@ mod tests {
 			.expect_err("concurrent replacement must fail publication");
 		assert!(reason(err).contains("replaced while staging"));
 		assert_eq!(fs::read_to_string(&target).expect("read concurrent target"), "concurrent");
+		assert!(staging_entries(root.path()).is_empty(), "the rolled-back staged file is removed");
+	}
+
+	#[test]
+	fn write_atomic_keeps_a_replacement_made_after_the_exchange() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		let replacement = root.path().join("replacement.txt");
+		fs::write(&target, "old").expect("write target");
+		fs::write(&replacement, "concurrent").expect("write replacement");
+		let hook_target = target.clone();
+		unix::set_after_publish_hook(Box::new(move || {
+			fs::rename(&replacement, &hook_target).expect("save over the published file");
+		}));
+		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect_err("a replacement after publication must be reported");
+		assert!(reason(err).contains("after publication"));
+		assert_eq!(
+			fs::read_to_string(&target).expect("the later save must remain"),
+			"concurrent",
+			"rollback must not swap the later save away"
+		);
+		assert!(
+			staging_entries(root.path()).is_empty(),
+			"only the displaced original target is removed"
+		);
+	}
+
+	#[test]
+	fn write_atomic_cleanup_spares_a_file_moved_onto_the_staging_name() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		let replacement = root.path().join("replacement.txt");
+		let foreign = root.path().join("foreign.txt");
+		fs::write(&target, "old").expect("write target");
+		fs::write(&replacement, "concurrent").expect("write replacement");
+		fs::write(&foreign, "foreign").expect("write foreign file");
+		let hook_target = target.clone();
+		unix::set_before_publish_hook(Box::new(move || {
+			fs::rename(&replacement, &hook_target).expect("replace target concurrently");
+		}));
+		// A third writer saves over the published name before the rollback, so the
+		// swap back moves its file onto the staging name.
+		let published = target.clone();
+		unix::set_before_rollback_hook(Box::new(move || {
+			fs::rename(&foreign, &published).expect("save over the published file");
+		}));
+		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect_err("an interrupted rollback must be reported");
+		assert!(reason(err).contains("confine:indeterminate"));
+		let mut contents = staging_contents(root.path());
+		contents.push(fs::read_to_string(&target).expect("read target"));
+		contents.sort();
+		assert_eq!(
+			contents,
+			vec!["concurrent".to_owned(), "foreign".to_owned()],
+			"neither concurrent writer's file may be removed"
+		);
 	}
 
 	#[test]
