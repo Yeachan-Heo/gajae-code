@@ -5981,7 +5981,10 @@ export class TUI extends Container {
 			) {
 				const start = preview.start - (preview.rewind ?? 0);
 				const count = previewEnd - start;
-				newLines.splice(start, count, ...preview.compact);
+				// Compact rows are separate from the sanitized child lines and may
+				// include recomposed historical output from the adjacent pane.
+				TUI.#renderCounters.eraseControlScanRows += preview.compact.length;
+				newLines.splice(start, count, ...preview.compact.map(stripTerminalEraseControls));
 				sourceTranscriptLineCount -= count - preview.compact.length;
 				// Bottom alignment can add padding when the live card shrinks.
 				// Keep the admitted prefix in the coordinates of the actual frame.

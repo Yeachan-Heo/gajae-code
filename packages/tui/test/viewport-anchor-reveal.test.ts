@@ -26,7 +26,7 @@ class CompactedPreviewTranscript implements Component {
 			preview: {
 				start: 3,
 				rewind: 3,
-				compact: ["side-extra", "side-0", "entry-0", "entry-1", "running"],
+				compact: ["side-extra", "side-0", "entry-\x1b[3J0", "entry-\x1b[2J1", "run\x1b[2Kning"],
 				paddingDelta: 1,
 			},
 		};
@@ -225,6 +225,10 @@ describe("TUI viewport anchor reveal", () => {
 		try {
 			tui.start();
 			await settle(term);
+			const writes = term.getWriteLog().join("");
+			expect(writes).not.toContain("\x1b[3J");
+			expect(writes).not.toContain("entry-\x1b[2J");
+			expect(writes).not.toContain("run\x1b[2K");
 			expect(visible(term)).toEqual([
 				"side-extra",
 				"side-0",
