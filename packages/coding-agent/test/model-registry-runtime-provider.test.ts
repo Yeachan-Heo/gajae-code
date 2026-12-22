@@ -160,6 +160,49 @@ describe("ModelRegistry runtime provider registration", () => {
 		}
 	});
 
+	test("a bound child registers an OAuth provider without inspecting an unbound credential", async () => {
+		const provider = "oauth-provider";
+		const baseUrl = "https://api.example.test/v1";
+		const token = { type: "oauth" as const, access: "fixture", refresh: "refresh", expires: Date.now() + 600_000 };
+		await authStorage.set("anthropic", token);
+		const rowId = authStorage.getEffectivePersistedCredentialRowId("anthropic", "parent-session");
+		expect(rowId).toBeDefined();
+		// This storage now behaves like a hosted child: one inherited persisted row,
+		// no authority over any other provider's credentials.
+		authStorage.requirePersistedCredentials("anthropic", rowId);
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		const seen: string[] = [];
+		try {
+			registry.registerProvider(
+				provider,
+				{
+					baseUrl,
+					api: "openai-completions",
+					models: [baseModel],
+					oauth: {
+						name: "Custom OAuth",
+						login: async () => token,
+						refreshToken: async credentials => credentials,
+						getApiKey: credentials => credentials.access,
+						modifyModels(models, credentials) {
+							seen.push(credentials.access);
+							return models;
+						},
+					},
+				},
+				"ext://oauth",
+			);
+			// Registration asks whether this provider has an OAuth credential; a child
+			// outside the bind answers "none" instead of aborting its own startup.
+			expect(seen).toEqual([]);
+			expect(getProviderModels(registry, provider)).toHaveLength(1);
+			// Credential-bearing resolution still refuses the unbound provider.
+			await expect(registry.getApiKeyForProvider(provider)).rejects.toThrow("persisted auth login");
+		} finally {
+			registry.dispose();
+		}
+	});
+
 	test("OpenAI enrollment follows transport defaults and trusted overrides", () => {
 		const { $pickCredentialEnv, readEndpointConfiguration } = utils;
 		for (const override of [undefined, "https://proxy.example.test/v1"]) {
