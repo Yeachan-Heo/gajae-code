@@ -5830,16 +5830,22 @@ export class TUI extends Container {
 					const oldTop = this.#liveTailBaselineViewportTop;
 					const previous = this.#latestRaw;
 					const sameRow = (row: number, shift: number) =>
+						previous[row] === newLines[row + shift] ||
 						laneText(previous[row], laneWidth) === laneText(newLines[row + shift], laneWidth);
 					if (
 						oldTop > laneOffset &&
 						previous.length >= this.#livePreviewStart &&
-						oldTop <= this.#livePreviewStart &&
-						!sameRow(oldTop - 1, 0)
+						oldTop <= this.#livePreviewStart
 					) {
 						let row = this.#livePreviewStart;
 						while (row >= oldTop && sameRow(row - 1, -removed)) row--;
+						// Repeated text can match at both positions. Require a change in
+						// the admitted prefix so a plain append never moves the frontier.
+						let unchanged = oldTop;
 						if (row < oldTop) {
+							while (unchanged > laneOffset && sameRow(unchanged - 1, 0)) unchanged--;
+						}
+						if (unchanged > laneOffset && row < oldTop) {
 							this.#liveTailBaselineViewportTop -= removed;
 							this.#nativeScrollbackViewportTop = this.#liveTailBaselineViewportTop;
 							if (this.#partialLaneRow) this.#partialLaneRow.row -= removed;

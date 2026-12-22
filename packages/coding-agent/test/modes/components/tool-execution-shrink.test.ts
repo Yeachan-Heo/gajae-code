@@ -790,6 +790,8 @@ describe("tool completion compacts the pinned TUI", () => {
 			const toolA = new ToolExecutionComponent("bash", { command: "printf a" }, {}, undefined, tui);
 			const toolB = new ToolExecutionComponent("bash", { command: "printf b" }, {}, undefined, tui);
 			const chatRows = Array.from({ length: 40 }, (_, i) => `chat-${String(i).padStart(2, "0")}`);
+			// Both the old and the shifted boundary can land on identical rows.
+			chatRows.push(...Array.from({ length: 150 }, () => "chat-99"));
 			transcript.addChild(toolA);
 			transcript.addChild(fixed(chatRows));
 			transcript.addChild(toolB);
