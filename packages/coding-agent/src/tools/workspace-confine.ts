@@ -472,6 +472,41 @@ function confinedShellReadableLocation(candidate: string): string | undefined {
 	return undefined;
 }
 
+/** Files whose content picks a host command, or a file the host sends out, for cloud credentials. */
+const CREDENTIAL_FILE_VARIABLES = [
+	"AWS_CONFIG_FILE",
+	"AWS_SHARED_CREDENTIALS_FILE",
+	"GOOGLE_APPLICATION_CREDENTIALS",
+] as const;
+
+function reachesRoot(root: string, target: string): boolean {
+	const spellings = rootSpellings(root);
+	return storagePathCandidates(target).some(candidate =>
+		spellings.some(spelling => !relativePathEscapesRoot(path.relative(spelling, candidate))),
+	);
+}
+
+/**
+ * Why the environment lets a session confined to `root` choose what the host runs, or
+ * `undefined`. gjc starts host programs such as `ps` and `gh` by name, so a `PATH` entry in
+ * the root would let the model supply them. An empty or relative entry means the root.
+ */
+export function confinedHostEnvironmentRefusal(
+	root: string,
+	env: Readonly<Record<string, string | undefined>> = process.env,
+): string | undefined {
+	for (const entry of env.PATH?.split(path.delimiter) ?? []) {
+		if (!reachesRoot(root, path.resolve(root, entry))) continue;
+		return `--confine refused: the PATH entry ${JSON.stringify(entry)} is inside the confined directory ${root}, so the model could replace programs gjc runs outside the sandbox. Remove it from PATH (for example, deactivate a virtual environment) and start again.`;
+	}
+	for (const name of CREDENTIAL_FILE_VARIABLES) {
+		const file = env[name]?.trim();
+		if (!file || !reachesRoot(root, path.resolve(root, file))) continue;
+		return `--confine refused: ${name} (${file}) is inside the confined directory ${root}, where the model could change which credentials command gjc runs or which file it sends. Keep it outside ${root}.`;
+	}
+	return undefined;
+}
+
 export function confinedStorageRefusal(
 	root: string,
 	directory: string,

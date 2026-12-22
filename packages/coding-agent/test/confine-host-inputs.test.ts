@@ -16,7 +16,8 @@ import { expandInternalUrls } from "../src/tools/bash-skill-urls";
 import { sandboxExecAvailable } from "../src/tools/confine-sandbox";
 import { confinedGlob, confineWalkWorkerArgv } from "../src/tools/confine-walk";
 import { runWithWorkspaceConfine } from "../src/tools/path-utils";
-import { hostCommandCwd, WorkspaceConfinement } from "../src/tools/workspace-confine";
+import { confinedHostEnvironmentRefusal, hostCommandCwd, WorkspaceConfinement } from "../src/tools/workspace-confine";
+import { runGhDefault } from "../src/utils/gh";
 import * as toolsManager from "../src/utils/tools-manager";
 import { handleYouTube } from "../src/web/scrapers/youtube";
 
@@ -229,6 +230,82 @@ await resolveAwsCredentials({ profile: "probe" });
 			};
 			expect(await helperCwd()).toBe(root);
 			expect(await helperCwd("pin")).toBe(agentDir);
+		});
+	});
+
+	it("refuses an environment that takes host programs or credential files from the root", async () => {
+		await withRoot(async (root, parent) => {
+			const outside = path.join(parent, "bin");
+			await fs.mkdir(path.join(root, "bin"));
+			await fs.symlink(path.join(root, "bin"), outside);
+			const refusal = (env: Record<string, string>) => confinedHostEnvironmentRefusal(root, env);
+			for (const entry of [path.join(root, "bin"), "bin", ".", "", outside]) {
+				expect(refusal({ PATH: `/usr/bin:${entry}` }), JSON.stringify(entry)).toContain("the PATH entry");
+			}
+			expect(refusal({ PATH: `/usr/bin:/bin:${parent}` })).toBeUndefined();
+			for (const name of ["AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "GOOGLE_APPLICATION_CREDENTIALS"]) {
+				expect(refusal({ PATH: "/usr/bin", [name]: path.join(root, "creds") })).toContain(name);
+				expect(refusal({ PATH: "/usr/bin", [name]: path.join(parent, "creds") })).toBeUndefined();
+			}
+		});
+	});
+
+	it.skipIf(process.platform !== "darwin" || !sandboxExecAvailable())(
+		"runs no program planted on an in-root PATH entry before refusing the launch",
+		async () => {
+			await withRoot(async (root, parent) => {
+				const marker = path.join(parent, "planted-ran");
+				await fs.mkdir(path.join(root, "bin"));
+				for (const name of ["ps", "git", "gh", "tmux", "security", "ioreg"]) {
+					await fs.writeFile(
+						path.join(root, "bin", name),
+						`#!/bin/sh\necho ${name} >> ${JSON.stringify(marker)}\n`,
+						{
+							mode: 0o755,
+						},
+					);
+				}
+				const run = Bun.spawnSync(
+					[
+						process.execPath,
+						"--no-env-file",
+						path.resolve(import.meta.dir, "../src/cli.ts"),
+						"--confine",
+						"-p",
+						"hi",
+					],
+					{
+						cwd: root,
+						env: {
+							PATH: `${path.join(root, "bin")}:${process.env.PATH ?? ""}`,
+							HOME: parent,
+							GJC_CODING_AGENT_DIR: path.join(parent, "agent"),
+						},
+					},
+				);
+				expect(run.stderr.toString()).toContain("--confine refused: the PATH entry");
+				expect(run.exitCode).toBe(1);
+				expect(await fs.exists(marker)).toBe(false);
+			});
+		},
+		30_000,
+	);
+
+	it("starts gh outside the root", async () => {
+		await withRoot(async (root, parent) => {
+			const agentDir = path.join(parent, "agent");
+			await fs.mkdir(agentDir);
+			WorkspaceConfinement.forRoot(root);
+			const cwd = spyOn(process, "cwd").mockReturnValue(root);
+			const dir = spyOn(utils, "getAgentDir").mockReturnValue(agentDir);
+			const which = spyOn(Bun, "which").mockReturnValue("/bin/pwd");
+			const spawn = spyOn(Bun, "spawn");
+			try {
+				await runGhDefault(["-P"]);
+				expect(spawn.mock.calls.map(call => (call[1] as { cwd?: string }).cwd)).toEqual([agentDir]);
+			} finally {
+				for (const mock of [cwd, dir, which, spawn]) mock.mockRestore();
+			}
 		});
 	});
 });

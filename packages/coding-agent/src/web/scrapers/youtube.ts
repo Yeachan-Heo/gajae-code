@@ -159,12 +159,12 @@ export const handleYouTube: SpecialHandler = async (
 		}
 	}
 
-	// Ensure yt-dlp is available (auto-download if missing)
 	// yt-dlp runs on the host and loads `yt-dlp.conf`, which can import Python plugins, from
 	// its working directory. A confined model can write that file, so the page is fetched
 	// like any other URL instead.
 	if (getActiveWorkspaceConfinement()) return null;
 
+	// Ensure yt-dlp is available (auto-download if missing)
 	const ytdlp = await ensureTool("yt-dlp", { signal, silent: true });
 	if (!ytdlp) {
 		return {

@@ -99,7 +99,11 @@ import type { BashRestrictionProfile } from "../tools/bash-allowed-prefixes";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { wrapUntrustedContent } from "../tools/fetch";
 import { SearchTool } from "../tools/search";
-import { confinedStoragePlacementRefusal, WorkspaceConfinement } from "../tools/workspace-confine";
+import {
+	confinedHostEnvironmentRefusal,
+	confinedStoragePlacementRefusal,
+	WorkspaceConfinement,
+} from "../tools/workspace-confine";
 import { escapeXmlAttribute } from "../utils/xml-escape";
 import "../discovery";
 import { resolveApiKeyConfigValue } from "../config/resolve-config-value";
@@ -2318,7 +2322,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// git config that an earlier confined session wrote. Its identity is pinned here,
 		// before the model runs, and every tool, shell profile, and walk worker of the
 		// session checks against that pin; a root that cannot be pinned starts nothing.
-		if (sessionManager.isFilesystemConfined()) WorkspaceConfinement.forRoot(sessionManager.getCwd()).verifiedRoot();
+		if (sessionManager.isFilesystemConfined()) {
+			const environmentRefusal = confinedHostEnvironmentRefusal(sessionManager.getCwd());
+			if (environmentRefusal) throw new Error(environmentRefusal);
+			WorkspaceConfinement.forRoot(sessionManager.getCwd()).verifiedRoot();
+		}
 		// Project plugins run with the language server's authority, outside the shell sandbox.
 		const enableLsp = !sessionManager.isFilesystemConfined() && (options.enableLsp ?? true);
 		const includeProjectPlugins = !sessionManager.isFilesystemConfined();

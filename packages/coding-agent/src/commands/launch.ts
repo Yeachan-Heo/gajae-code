@@ -31,6 +31,7 @@ import { type IndexedSession, SessionIndex } from "../sdk/broker/session-index";
 import { worktreeOccupant } from "../sdk/broker/worktree-occupancy";
 import { isConfinementSupported } from "../session/session-confinement";
 import { sandboxExecAvailable } from "../tools/confine-sandbox";
+import { confinedHostEnvironmentRefusal } from "../tools/workspace-confine";
 
 export async function persistCoordinatorLaunchFailure(
 	error: unknown,
@@ -177,7 +178,8 @@ export default class Index extends Command {
 		// The launch failure record and the tmux launch below read GJC_* coordinator and
 		// tmux values, which a confined root's dotenv must not supply.
 		const confineEnvRefusal = parsed.confine
-			? confineProjectEnvRefusal(process.env, startupProjectEnvSnapshot())
+			? (confineProjectEnvRefusal(process.env, startupProjectEnvSnapshot()) ??
+				confinedHostEnvironmentRefusal(process.cwd()))
 			: undefined;
 		if (confineEnvRefusal) {
 			process.stderr.write(`${confineEnvRefusal}\n`);

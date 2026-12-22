@@ -170,6 +170,7 @@ import { sandboxExecAvailable } from "./tools/confine-sandbox";
 import { confineSourceWorkerRefusal } from "./tools/confine-source-worker";
 import {
 	BUN_CONFIG_FILE,
+	confinedHostEnvironmentRefusal,
 	confinedRootRefusal,
 	confinedStorageRefusal,
 	WorkspaceConfinement,
@@ -2719,7 +2720,8 @@ export async function runRootCommand(
 		return;
 	}
 	const confineEnvRefusal = parsedArgs.confine
-		? confineProjectEnvRefusal(process.env, startupProjectEnvSnapshot())
+		? (confineProjectEnvRefusal(process.env, startupProjectEnvSnapshot()) ??
+			confinedHostEnvironmentRefusal(process.cwd()))
 		: undefined;
 	if (confineEnvRefusal) {
 		process.stderr.write(`${confineEnvRefusal}\n`);
