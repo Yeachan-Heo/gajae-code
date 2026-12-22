@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -1947,7 +1947,13 @@ describe("AgentSession active model rebind after a provider configuration change
 		expect(session.isStreaming).toBe(false);
 	});
 
-	it("hands off an accepted queued follow-up when an overflow retry's model becomes unavailable", async () => {
+	it("hands off an accepted queued follow-up when an overflow retry's model becomes unavailable", () =>
+		refuseOverflowFollowUp(false));
+
+	it("keeps one managed overflow terminal when a queued-only continuation is refused", () =>
+		refuseOverflowFollowUp(true));
+
+	async function refuseOverflowFollowUp(queuedOnly: boolean) {
 		let onCompact: () => Promise<void> = async () => {};
 		const hook: ExtensionFactory = api => {
 			api.on("session_before_compact", async event => {
@@ -1966,7 +1972,7 @@ describe("AgentSession active model rebind after a provider configuration change
 		const overflowStarted = Promise.withResolvers<void>();
 		const releaseOverflow = Promise.withResolvers<void>();
 		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA, models }], {
-			extensions: [hook],
+			extensions: queuedOnly ? [] : [hook],
 			stream: (model, request) => {
 				if (request !== 2) return undefined;
 				overflowStarted.resolve();
@@ -2002,7 +2008,7 @@ describe("AgentSession active model rebind after a provider configuration change
 			settings: {
 				"compaction.enabled": true,
 				"compaction.autoContinue": true,
-				"compaction.keepRecentTokens": 1,
+				"compaction.keepRecentTokens": queuedOnly ? 100_000 : 1,
 				"contextPromotion.enabled": false,
 				"todo.reminders": false,
 				"retry.enabled": true,
@@ -2017,20 +2023,39 @@ describe("AgentSession active model rebind after a provider configuration change
 		await session.waitForIdle();
 		onCompact = () => reconfigure([{ id: provider, baseUrl: endpointA, models: ["backup-model"] }]);
 
+		const ends: Extract<AgentSessionEvent, { type: "agent_end" }>[] = [];
+		using queued = vi.spyOn(session.agent, "continueQueuedMessages");
+		session.subscribe(event => {
+			if (event.type === "agent_end") ends.push(event);
+		});
 		const prompting = session.prompt("overflow");
 		void prompting.catch(() => undefined);
 		await withTimeout(overflowStarted.promise, 5_000, "overflow stream start");
 		const submission = await session.submitUserMessage("later", { deliverAs: "followUp", trackSubmission: true });
-		releaseOverflow.resolve();
+		try {
+			if (queuedOnly) await onCompact();
+		} finally {
+			releaseOverflow.resolve();
+		}
 
 		await expect(
 			withTimeout(submission.terminal, 5_000, "refused follow-up terminal after overflow"),
 		).resolves.toMatchObject({ submissionId: submission.submissionId, disposition: "removed", reason: "refused" });
 		await session.waitForIdle();
+		if (queuedOnly) {
+			expect(queued).toHaveBeenCalledTimes(1);
+			expect(ends).toHaveLength(1);
+			// No-op compaction already closed the managed owner before scheduling the queue drain.
+			expect(ends[0]?.messages.at(-1)).toMatchObject({
+				stopReason: "error",
+				transportFailure: { openaiErrorCode: "context_length_exceeded" },
+			});
+			expect(session.agent.currentManagedLogicalRunId).toBeUndefined();
+		}
 		expect(requests).toHaveLength(2);
 		expect(session.agent.snapshotQueues()).toEqual({ steering: [], followUp: [] });
 		expect(session.getQueuedMessageEntries()).toEqual([]);
-	});
+	}
 
 	it("settles an accepted queued follow-up as refused when its continuation's model is unavailable", async () => {
 		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }]);

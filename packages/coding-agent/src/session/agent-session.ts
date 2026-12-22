@@ -12062,13 +12062,19 @@ export class AgentSession {
 									// The refused batch left the queue, whether refused or wholly parked or dropped
 									// by the consumption hook. Whatever is still queued (or deferred behind it)
 									// gets its own continuation, which revalidates the model again.
-									const handOffAfterRefusal = () => {
+									const handOffAfterRefusal = (refusal: ModelUnavailableError) => {
+										// Close only a matching owner still open after queue settlement. A no-op
+										// overflow may already have published its own terminal before this drain.
+										if (
+											!scheduledSignal.aborted &&
+											(scheduledGeneration === undefined || this.#promptGeneration === scheduledGeneration)
+										)
+											this.#terminalizeRefusedContinuation(options?.resourceRunId, refusal);
 										if (!this.#releaseDeferredSdkFollowUps() && this.agent.hasQueuedMessages())
 											this.#scheduleQueuedDelivery();
 									};
 									if (startRefusal && !options?.continueQueuedOnly) {
-										this.#terminalizeRefusedContinuation(options?.resourceRunId, startRefusal);
-										handOffAfterRefusal();
+										handOffAfterRefusal(startRefusal);
 										throw startRefusal;
 									}
 									if (!options?.skipCompactionCheck && !startRefusal) {
@@ -12219,7 +12225,7 @@ export class AgentSession {
 										// Returning under an armed refusal means the consumption hook took the whole batch.
 										// A filtered queued batch also leaves no run accepted and no agent_end to hand off.
 										if (startRefusal !== undefined) {
-											handOffAfterRefusal();
+											handOffAfterRefusal(startRefusal);
 										} else if (!acceptedRun) {
 											// The consumption hook filtered the whole queued batch, so no
 											// run started and no agent_end will fire. Hand off queued work
@@ -12272,7 +12278,8 @@ export class AgentSession {
 											this.#settleTrackedOwnRunPromotionFailures();
 											this.#restoreDeferredAgentEndAfterContinuationFailure(predecessorAgentEnd);
 										}
-										if (startRefusal !== undefined && error === startRefusal) handOffAfterRefusal();
+										if (startRefusal !== undefined && error === startRefusal)
+											handOffAfterRefusal(startRefusal);
 										throw error;
 									}
 								} catch (error) {
