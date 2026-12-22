@@ -42,26 +42,44 @@ it("bounds the preflight wait before execution and accepts later checks", async 
 	});
 });
 
-it("bounds outstanding workers and restores capacity after cancellation", async () => {
-	const controller = new AbortController();
-	const batch = Promise.allSettled(Array.from({ length: 33 }, () => runBashPreflight(request, controller.signal)));
-	controller.abort();
-	const outcomes = await batch;
-	expect(outcomes.some(result => result.status === "rejected" && /capacity reached/.test(result.reason.message))).toBe(
-		true,
+it("retains cancelled workers until close and releases exactly one slot per close", async () => {
+	// Isolate the Worker double and registry from other tests and real workers still retiring.
+	const entry = path.resolve(import.meta.dir, "../../src/tools/bash-preflight.ts");
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			"--no-env-file",
+			"-e",
+			`
+		import assert from "node:assert/strict";
+		import { runBashPreflight } from ${JSON.stringify(entry)};
+		const workers = [];
+		globalThis.Worker = class extends EventTarget {
+			constructor() { super(); workers.push(this); }
+			postMessage() {}
+			unref() { this.unreferenced = true; }
+			terminate() { this.terminated = true; }
+		};
+		const run = signal => runBashPreflight({command: "echo ok", options: {cwd: process.cwd(), env: {}}, overlay: {}}, signal, 500);
+		const batch = new AbortController();
+		const cancelled = Promise.all(Array.from({length: 32}, () => assert.rejects(run(batch.signal), {name: "ToolAbortError"})));
+		batch.abort();
+		await cancelled;
+		assert.equal(workers.length, 32);
+		assert.ok(workers.every(w => w.unreferenced && w.terminated));
+		await assert.rejects(run(), /capacity reached/);
+		workers[0].dispatchEvent(new Event("close"));
+		const next = new AbortController();
+		const accepted = assert.rejects(run(next.signal), {name: "ToolAbortError"});
+		assert.equal(workers.length, 33);
+		await assert.rejects(run(), /capacity reached/);
+		next.abort();
+		await accepted;
+	`,
+		],
+		{ stderr: "pipe" },
 	);
-	const deadline = performance.now() + 3000;
-	while (true) {
-		try {
-			const result = await runBashPreflight({ ...request, command: "echo ok" });
-			expect(result.block).toBe(false);
-			break;
-		} catch (error) {
-			if (performance.now() >= deadline || !(error instanceof Error) || !error.message.includes("capacity reached"))
-				throw error;
-			await Bun.sleep(10);
-		}
-	}
+	expect(await child.exited, await new Response(child.stderr).text()).toBe(0);
 });
 
 it("fails closed when a request cannot be sent to the worker", async () => {
