@@ -279,6 +279,12 @@ until the actual hook/execution promise settles. Hooks are not forcibly stopped,
 their side effects are not undone, and hook errors still propagate after an abort;
 a cancellation request is not proof that extension work was cleaned up.
 
+## Project inventory and transcript forks
+
+`listEmbeddedProjectSessions({ cwd, agentDir, directory })` returns two independent read-only inventories. `managed` uses the project's resume picker policy, including project sessions. `local` lists the explicitly supplied session directory; callers must scope this directory themselves. Listing does not claim a writer or recover a session.
+
+`forkEmbeddedSession({ file, cwd, directory })` copies the complete captured transcript, including inactive branches, to a new session. Use `{ file, cwd, managed: true, agentDir }` for a managed destination. The source is read without claiming it. The destination uses the caller's `owner.surface` or the current process surface. The caller must close the returned `SessionManager` or transfer it to a session that owns its lifetime. A failed capture or fork rejects instead of substituting a fresh transcript.
+
 ## Session manager behavior (persistent vs in-memory)
 
 `AgentSession` always uses a `SessionManager`; behavior depends on which factory you use.

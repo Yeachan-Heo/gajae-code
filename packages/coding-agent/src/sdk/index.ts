@@ -79,6 +79,7 @@ export * from "./notification-setup";
 export * from "./notification-setup-contract";
 export * from "./operator-controls";
 export * from "./preference-controls";
+export * from "./project-inventory";
 export * from "./prompt-status";
 export * from "./protocol/client-control-contracts";
 export * from "./provider-setup-controls";

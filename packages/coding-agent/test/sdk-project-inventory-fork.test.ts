@@ -1,0 +1,250 @@
+import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { forkEmbeddedSession, listEmbeddedProjectSessions } from "../src/sdk";
+import { type SessionDestination, SessionManager } from "../src/session/session-manager";
+import { trackTempDirs } from "./helpers/tracked-temp-dirs";
+
+const tempDirs = trackTempDirs();
+const TIMESTAMP = "2026-12-22T00:00:00.000Z";
+
+async function closeManagerStrict(manager: SessionManager): Promise<void> {
+	const outcome = await manager.closeStrict();
+	if (outcome.kind !== "closed") throw outcome.error;
+}
+
+async function makeSyntheticProject(prefix: string): Promise<{ root: string; cwd: string; agentDir: string }> {
+	const root = await tempDirs.mkdtemp(path.join(os.tmpdir(), prefix));
+	const cwd = path.join(root, "project");
+	const agentDir = path.join(root, "agent");
+	await fs.mkdir(cwd, { recursive: true });
+	await fs.mkdir(agentDir, { recursive: true, mode: 0o700 });
+	return { root, cwd, agentDir };
+}
+
+async function createPersistedSession(
+	cwd: string,
+	destination: SessionDestination,
+	contents: readonly string[],
+): Promise<{ id: string; file: string }> {
+	const manager = SessionManager.create(cwd, destination);
+	try {
+		for (const [index, content] of contents.entries()) {
+			manager.appendMessage({ role: "user", content, timestamp: index + 1 });
+		}
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected a persisted session file");
+		return { id: manager.getSessionId(), file };
+	} finally {
+		await closeManagerStrict(manager);
+	}
+}
+
+async function writeProjectTranscript(file: string, cwd: string, id: string): Promise<void> {
+	await Bun.write(file, `${JSON.stringify({ type: "session", version: 5, id, timestamp: TIMESTAMP, cwd })}\n`);
+}
+
+interface SourceTranscript {
+	id: string;
+	file: string;
+	rootId: string;
+	mainId: string;
+	sideId: string;
+}
+
+async function createBranchedSource(cwd: string, sourceDir: string): Promise<SourceTranscript> {
+	await fs.mkdir(sourceDir, { recursive: true });
+	const manager = SessionManager.create(cwd, SessionManager.explicitDestination(sourceDir));
+	try {
+		const rootId = manager.appendMessage({ role: "user", content: "shared root", timestamp: 1 });
+		const mainId = manager.appendMessage({ role: "user", content: "main branch", timestamp: 2 });
+		manager.branch(rootId);
+		const sideId = manager.appendMessage({ role: "user", content: "inactive branch", timestamp: 3 });
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected source session file");
+		return { id: manager.getSessionId(), file, rootId, mainId, sideId };
+	} finally {
+		await closeManagerStrict(manager);
+	}
+}
+
+function expectForkedTranscript(forked: SessionManager, source: SourceTranscript): void {
+	const forkFile = forked.getSessionFile();
+	if (!forkFile) throw new Error("Expected forked session file");
+	expect(forkFile).not.toBe(source.file);
+	expect(forked.getSessionId()).not.toBe(source.id);
+
+	const entries = forked.getEntries();
+	const byId = new Map(entries.map(entry => [entry.id, entry]));
+	expect(byId.get(source.rootId)?.parentId).toBeNull();
+	expect(byId.get(source.mainId)?.parentId).toBe(source.rootId);
+	expect(byId.get(source.sideId)?.parentId).toBe(source.rootId);
+	const userContents = entries.flatMap(entry =>
+		entry.type === "message" && entry.message.role === "user" && typeof entry.message.content === "string"
+			? [entry.message.content]
+			: [],
+	);
+	expect(userContents.sort()).toEqual(["inactive branch", "main branch", "shared root"]);
+}
+
+async function expectForkAndClose(forked: SessionManager, source: SourceTranscript): Promise<string> {
+	try {
+		expectForkedTranscript(forked, source);
+		return forked.getSessionId();
+	} finally {
+		await closeManagerStrict(forked);
+	}
+}
+
+describe("listEmbeddedProjectSessions", () => {
+	it("separates managed project inventory from an explicit directory without writing", async () => {
+		const { root, cwd, agentDir } = await makeSyntheticProject("gjc-sdk-project-inventory-");
+		const explicitDir = path.join(root, "explicit");
+		await fs.mkdir(explicitDir, { recursive: true });
+
+		const managedSession = await createPersistedSession(cwd, SessionManager.managedDestination(cwd, agentDir), [
+			"managed session",
+		]);
+		const projectId = "project-session";
+		const projectFile = path.join(cwd, ".gjc", "sessions", "project-scope", "project.jsonl");
+		await writeProjectTranscript(projectFile, cwd, projectId);
+		const localSession = await createPersistedSession(cwd, SessionManager.explicitDestination(explicitDir), [
+			"explicit session",
+		]);
+
+		const inventory = await listEmbeddedProjectSessions({ cwd, agentDir, directory: explicitDir });
+		expect(inventory.managed.map(session => session.id).sort()).toEqual([managedSession.id, projectId].sort());
+		expect(inventory.local.map(session => session.id)).toEqual([localSession.id]);
+		expect(inventory.local.map(session => session.path)).toEqual([localSession.file]);
+		expect(inventory.managed.map(session => session.path)).not.toContain(localSession.file);
+		expect(inventory.local.map(session => session.path)).not.toContain(managedSession.file);
+		expect(inventory.local.map(session => session.path)).not.toContain(projectFile);
+
+		const absentDirectory = path.join(root, "absent-explicit");
+		const managedOnly = await listEmbeddedProjectSessions({ cwd, agentDir, directory: absentDirectory });
+		expect(managedOnly.managed.map(session => session.id).sort()).toEqual([managedSession.id, projectId].sort());
+		expect(managedOnly.local).toEqual([]);
+		await expect(fs.access(absentDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	it("leaves nonexistent inventory paths unchanged when reading", async () => {
+		const root = await tempDirs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-project-inventory-missing-"));
+		const cwd = path.join(root, "project");
+		await fs.mkdir(cwd);
+		const missingCwd = path.join(root, "missing-project");
+		const agentDir = path.join(root, "missing-agent");
+		const directory = path.join(root, "missing-explicit");
+		const before = (await fs.readdir(root)).sort();
+
+		expect(await listEmbeddedProjectSessions({ cwd, agentDir, directory })).toEqual({
+			managed: [],
+			local: [],
+		});
+		expect(await listEmbeddedProjectSessions({ cwd: missingCwd, agentDir, directory })).toEqual({
+			managed: [],
+			local: [],
+		});
+		expect((await fs.readdir(root)).sort()).toEqual(before);
+		expect(await fs.readdir(cwd)).toEqual([]);
+		await expect(fs.access(agentDir)).rejects.toMatchObject({ code: "ENOENT" });
+		await expect(fs.access(directory)).rejects.toMatchObject({ code: "ENOENT" });
+		await expect(fs.access(missingCwd)).rejects.toMatchObject({ code: "ENOENT" });
+		await expect(fs.access(path.join(cwd, ".gjc"))).rejects.toMatchObject({ code: "ENOENT" });
+	});
+});
+
+describe("forkEmbeddedSession", () => {
+	it("copies both branches to a new session id while preserving the original", async () => {
+		const { root, cwd, agentDir } = await makeSyntheticProject("gjc-sdk-project-fork-");
+		const sourceDir = path.join(root, "source");
+		const source = await createBranchedSource(cwd, sourceDir);
+		const originalText = await Bun.file(source.file).text();
+		await expect(listEmbeddedProjectSessions({ cwd, agentDir, directory: "" })).rejects.toThrow(
+			"explicit session directory",
+		);
+		await expect(forkEmbeddedSession({ file: source.file, cwd, directory: "" })).rejects.toThrow(
+			"explicit fork destination",
+		);
+		await expect(forkEmbeddedSession({ file: source.file, cwd, managed: true, agentDir: "" })).rejects.toThrow(
+			"explicit fork destination",
+		);
+
+		const explicitForkDir = path.join(root, "fork-explicit");
+		const explicitForkId = await expectForkAndClose(
+			await forkEmbeddedSession({ file: source.file, cwd, directory: explicitForkDir }),
+			source,
+		);
+		const explicitInventory = await listEmbeddedProjectSessions({
+			cwd,
+			agentDir,
+			directory: explicitForkDir,
+		});
+		expect(explicitInventory.local.map(session => session.id)).toEqual([explicitForkId]);
+		expect(explicitInventory.managed.map(session => session.id)).not.toContain(explicitForkId);
+		expect(explicitInventory.local.map(session => session.id)).not.toContain(source.id);
+
+		const managedForkId = await expectForkAndClose(
+			await forkEmbeddedSession({ file: source.file, cwd, managed: true, agentDir }),
+			source,
+		);
+		const managedInventory = await listEmbeddedProjectSessions({
+			cwd,
+			agentDir,
+			directory: path.join(root, "absent-explicit"),
+		});
+		expect(managedInventory.managed.map(session => session.id)).toContain(managedForkId);
+		expect(managedInventory.local).toEqual([]);
+
+		const sourceInventory = await listEmbeddedProjectSessions({ cwd, agentDir, directory: sourceDir });
+		expect(sourceInventory.local.map(session => session.id)).toEqual([source.id]);
+		expect(await Bun.file(source.file).text()).toBe(originalText);
+		const headerEnd = originalText.indexOf("\n");
+		const sourceHeader = JSON.parse(originalText.slice(0, headerEnd)) as { type?: unknown; id?: unknown };
+		expect(sourceHeader).toMatchObject({ type: "session", id: source.id });
+	});
+
+	it("rejects an invalid capture without creating a destination", async () => {
+		const { root, cwd } = await makeSyntheticProject("gjc-sdk-project-fork-invalid-");
+		const sourceDir = path.join(root, "invalid-source");
+		await fs.mkdir(sourceDir, { recursive: true });
+		const destination = path.join(root, "fork-destination");
+
+		const missing = path.join(sourceDir, "missing.jsonl");
+		await expect(forkEmbeddedSession({ file: missing, cwd, directory: destination })).rejects.toThrow(
+			"Could not capture source transcript for fork",
+		);
+		await expect(fs.access(destination)).rejects.toMatchObject({ code: "ENOENT" });
+
+		const malformed = path.join(sourceDir, "malformed.jsonl");
+		await Bun.write(malformed, "not a transcript\n");
+		await expect(forkEmbeddedSession({ file: malformed, cwd, directory: destination })).rejects.toThrow(
+			"Could not capture source transcript for fork",
+		);
+		await expect(fs.access(destination)).rejects.toMatchObject({ code: "ENOENT" });
+
+		const invalidEntry = path.join(sourceDir, "invalid-entry.jsonl");
+		const invalidHeader = JSON.stringify({
+			type: "session",
+			version: 5,
+			id: "invalid-entry",
+			timestamp: TIMESTAMP,
+			cwd,
+		});
+		const invalidRecord = JSON.stringify({
+			type: "unknown_entry",
+			id: "bad",
+			parentId: null,
+			timestamp: TIMESTAMP,
+		});
+		await Bun.write(invalidEntry, `${invalidHeader}\n${invalidRecord}\n`);
+		await expect(forkEmbeddedSession({ file: invalidEntry, cwd, directory: destination })).rejects.toThrow(
+			"Could not create captured session fork",
+		);
+		await expect(fs.access(destination)).rejects.toMatchObject({ code: "ENOENT" });
+	});
+});
