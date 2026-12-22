@@ -34438,18 +34438,20 @@ export class AgentSession {
 				receiptDigest: materializationReceiptDigest,
 				currentDefaultEntries: settingsEntries,
 			};
-			const persistedChainEntryId = this.sessionManager.getModelProfileMaterializationKey();
-			interruptedLegacyMaterialization = isInterruptedModelProfileMaterialization({
-				...evidence,
-				persistedChainEntryId,
-			});
-			// A scalar-only predecessor had no configured-chain id. If only that original
-			// evidence matches, a sibling has already published the chain; honor the rewind.
-			completedOnAnotherBranch =
-				!interruptedLegacyMaterialization &&
-				persistedChainEntryId !== undefined &&
-				this.settings.get("session.resumeModelBehavior") !== "useCurrentDefault" &&
-				isInterruptedModelProfileMaterialization(evidence);
+			const matches = (persistedChainEntryId: string | undefined) =>
+				isInterruptedModelProfileMaterialization({ ...evidence, persistedChainEntryId });
+			// A scalar branch may already have had siblings when the receipt was written.
+			// Match it against the history just before each subsequent append, not just the root.
+			const keepSaved = this.settings.get("session.resumeModelBehavior") !== "useCurrentDefault";
+			const current = this.sessionManager.getModelProfileMaterializationKey(
+				undefined,
+				keepSaved
+					? key => {
+							completedOnAnotherBranch ||= matches(key);
+						}
+					: undefined,
+			);
+			interruptedLegacyMaterialization = matches(current);
 		}
 		const useSettingsChain = materializeSettingsChain && !completedOnAnotherBranch;
 		if (

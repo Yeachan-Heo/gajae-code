@@ -137,9 +137,22 @@ async function createInterruptedTarget(input: {
 	oldIdentity?: string;
 	profileName?: string;
 	legacyScalarTranscript?: boolean;
+	priorSibling?: boolean;
 }): Promise<{ file: string; sessionId: string; target: AgentSession }> {
 	const manager = SessionManager.create(tempDir.path(), tempDir.path());
 	if (input.legacyScalarTranscript) manager.appendModelChange(selector(input.oldModel), "default");
+	if (input.priorSibling) {
+		const scalar = manager.getLeafId();
+		if (!scalar) throw new Error("Missing legacy scalar");
+		manager.appendConfiguredModelChain({
+			role: "default",
+			entries: [selector(model("old-fallback"))],
+			origin: "modelRoles",
+			explicitHead: true,
+		});
+		manager.branch(scalar);
+		manager.appendMessage({ role: "user", content: "return to scalar", timestamp: Date.now() });
+	}
 	const target = new AgentSession({
 		agent: new Agent({
 			getApiKey: () => "test-key",
@@ -299,38 +312,42 @@ describe("SDK model-profile materialization recovery", () => {
 		expect(reopened.model?.id).toBe(oldHead.id);
 	});
 
-	it("keeps the legacy scalar on the first request after rewinding a completed multi-chain recovery", async () => {
-		const oldHead = model("old-head");
-		const oldChain = [selector(oldHead)];
-		const newChain = [selector(model("new-head")), selector(model("new-fallback"))];
-		const settings = recoverySettings();
-		const target = await createInterruptedTarget({
-			settings,
-			oldModel: oldHead,
-			oldChain,
-			newChain,
-			legacyScalarTranscript: true,
+	for (const priorSibling of [false, true]) {
+		it(`keeps the legacy scalar on the first request after rewinding a completed multi-chain recovery (sibling: ${priorSibling})`, async () => {
+			const oldHead = model("old-head");
+			const oldChain = [selector(oldHead)];
+			const newChain = [selector(model("new-head")), selector(model("new-fallback"))];
+			const settings = recoverySettings();
+			const target = await createInterruptedTarget({
+				settings,
+				oldModel: oldHead,
+				oldChain,
+				newChain,
+				legacyScalarTranscript: true,
+				priorSibling,
+			});
+			const predecessor = target.target.sessionManager.getLeafId();
+			if (!predecessor) throw new Error("Missing legacy predecessor");
+			const recovered = await createSdkColdSession(target.file, settings);
+			sessions.push(recovered);
+			expect(recovered.getConfiguredModelChain("default")).toEqual(newChain);
+			const manager = recovered.sessionManager;
+			manager.branch(predecessor);
+			manager.appendMessage({ role: "user", content: "rewind legacy", timestamp: Date.now() });
+			await manager.flush();
+			await recovered.dispose();
+			sessions.pop();
+			const reopened = await createSdkColdSession(target.file, settings);
+			sessions.push(reopened);
+			requestedModels = [];
+			await reopened.prompt("continue legacy");
+			await reopened.waitForIdle();
+			expect(requestedModels).toEqual(oldChain);
+			expect(reopened.sessionManager.getBranch().filter(entry => entry.type === "configured_model_chain")).toEqual(
+				[],
+			);
 		});
-		const predecessor = target.target.sessionManager.getLeafId();
-		if (!predecessor) throw new Error("Missing legacy predecessor");
-		const recovered = await createSdkColdSession(target.file, settings);
-		sessions.push(recovered);
-		expect(recovered.getConfiguredModelChain("default")).toEqual(newChain);
-		const manager = recovered.sessionManager;
-		manager.branch(predecessor);
-		manager.appendMessage({ role: "user", content: "rewind legacy", timestamp: Date.now() });
-		await manager.flush();
-		await recovered.dispose();
-		sessions.pop();
-		const reopened = await createSdkColdSession(target.file, settings);
-		sessions.push(reopened);
-		requestedModels = [];
-		await reopened.prompt("continue legacy");
-		await reopened.waitForIdle();
-		expect(requestedModels).toEqual(oldChain);
-		expect(reopened.sessionManager.getBranch().filter(entry => entry.type === "configured_model_chain")).toEqual([]);
-	});
-
+	}
 	it("runs the recovered multi-chain on the first request for SDK cold open and switch", async () => {
 		const oldHead = model("old-head");
 		const oldFallback = model("old-fallback");

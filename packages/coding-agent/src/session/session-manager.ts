@@ -22885,9 +22885,19 @@ export class SessionManager {
 	}
 
 	/** A completed default-chain append must invalidate the receipt even after a branch rewind. */
-	getModelProfileMaterializationKey(branch: readonly SessionEntry[] = this.getBranch()): string | undefined {
+	getModelProfileMaterializationKey(
+		branch: readonly SessionEntry[] = this.getBranch(),
+		visitPriorKey?: (key: string | undefined) => void,
+	): string | undefined {
 		const active = readConfiguredModelChainEntryId(branch, "default");
 		let latest: string | undefined;
+		// Preserve the original key for linear history and scalar-only transcripts.
+		const key = () => (active === latest ? active : JSON.stringify([active, latest]));
+		const observe = (entry: FileEntry | SessionPatchRecord) => {
+			if (entry.type !== "configured_model_chain" || entry.role !== "default") return;
+			visitPriorKey?.(key());
+			latest = entry.id;
+		};
 		if (this.#coldSidecarActive() && this.#sessionFile) {
 			// The hot tail alone cannot prove that a sibling has no later chain. Read
 			// metadata in append order without hydrating the full transcript or blobs.
@@ -22900,10 +22910,12 @@ export class SessionManager {
 				size,
 				(_offset, bytes) => {
 					const entry = JSON.parse(decodeBoundedJsonLine(bytes)) as FileEntry | SessionPatchRecord;
-					if (entry.type === "configured_model_chain" && entry.role === "default") latest = entry.id;
+					observe(entry);
 				},
 			);
 			if (failure) throw new Error(`Cannot verify default model chain history: ${failure}`);
+		} else if (visitPriorKey) {
+			for (const entry of this.#fileEntries) observe(entry);
 		} else {
 			for (let i = this.#fileEntries.length - 1; i >= 0; i--) {
 				const entry = this.#fileEntries[i];
@@ -22912,8 +22924,7 @@ export class SessionManager {
 				break;
 			}
 		}
-		// Preserve the original key for linear history and scalar-only transcripts.
-		return active === latest ? active : JSON.stringify([active, latest]);
+		return key();
 	}
 
 	getModelProfileOwnershipMarker(): ModelProfileOwnershipMarker | undefined {
