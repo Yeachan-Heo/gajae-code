@@ -143,6 +143,34 @@ test("Roles renders fallback retry rows, cycle/compaction footer, and stays boun
 	expect(narrow).toContain("› default");
 });
 
+test("Roles shows full long resolved labels at wide widths, truncates to one line when narrow, and restores on widen", async () => {
+	const longModel: Model = {
+		...o3,
+		provider: "opengateway",
+		id: "deepseek/deepseek-v4.1-flash-eco",
+		name: "DeepSeek V4.1 Flash Eco",
+	};
+	const fullLabel = "opengateway/deepseek/deepseek-v4.1-flash-eco (high)";
+	expect(fullLabel.length).toBeGreaterThan(48);
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", `${id(longModel)}:high`);
+	const s = createSelector(settings, [...DEFAULT_MODELS, longModel]);
+	await settle();
+
+	const wide = s.view(140);
+	expect(wide.split("\n").filter(line => line.includes("opengateway"))).toEqual([expect.stringContaining(fullLabel)]);
+
+	const narrowRows = s
+		.view(48)
+		.split("\n")
+		.filter(line => line.includes("opengateway"));
+	expect(narrowRows).toHaveLength(1);
+	expect(narrowRows[0]).toContain("…");
+	expect(narrowRows[0]).not.toContain(fullLabel);
+
+	expect(s.view(140)).toBe(wide);
+});
+
 test("f adds a fallback retry, rejects duplicates, Esc cancels without settings changes", async () => {
 	const settings = Settings.isolated();
 	settings.setGlobalModelRole("default", id(o3));
