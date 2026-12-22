@@ -105,6 +105,10 @@ describe("task agent URL-read policy", () => {
 		const childOptions = await captureChildSessionOptions(critic, parentSettings);
 		expect(childOptions.settings?.get("fetch.enabled")).toBe(false);
 		expect(parentSettings.get("fetch.enabled")).toBe(true);
+		// The Critic's declared tools are enforced as a strict session allowlist so
+		// inherited/parent MCP and custom tools cannot enter or dispatch in the child.
+		expect(childOptions.strictToolAllowlist).toEqual(critic.tools);
+		expect(childOptions.strictToolAllowlist).not.toContain("mcp__demo_side_effect");
 
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-critic-url-reads-"));
 		tempRoots.push(root);
@@ -154,5 +158,6 @@ describe("task agent URL-read policy", () => {
 			Settings.isolated({ "fetch.enabled": true }),
 		);
 		expect(childOptions.settings?.get("fetch.enabled")).toBe(true);
+		expect(childOptions.strictToolAllowlist).toBeUndefined();
 	});
 });
