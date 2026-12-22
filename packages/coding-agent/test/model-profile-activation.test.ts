@@ -143,6 +143,11 @@ function fakeRegistry(options?: { missingProviders?: string[]; profiles?: ModelP
 				minLevel: ThinkingLevel.Low,
 				maxLevel: ThinkingLevel.XHigh,
 			}),
+			model("anthropic", "claude-opus-5-6", {
+				mode: "effort",
+				minLevel: ThinkingLevel.Low,
+				maxLevel: ThinkingLevel.XHigh,
+			}),
 			model("anthropic", "claude-fable-5", {
 				mode: "effort",
 				minLevel: ThinkingLevel.Low,
@@ -160,6 +165,7 @@ function fakeRegistry(options?: { missingProviders?: string[]; profiles?: ModelP
 			}),
 			model("anthropic", "claude-sonnet-5"),
 			model("anthropic", "claude-sonnet-5-5"),
+			model("anthropic", "claude-sonnet-5-6"),
 			model("anthropic", "claude-opus-4-6", {
 				mode: "effort",
 				minLevel: ThinkingLevel.Low,
@@ -774,7 +780,7 @@ describe("model profile activation", () => {
 		}
 	});
 
-	test("materializing a role rejects stale request versions and mismatched live owners", async () => {
+	test("materializing a role rejects stale request versions and skips materialization under a mismatched live owner", async () => {
 		const session = fakeSession();
 		const settings = Settings.isolated();
 		await activateModelProfile(
@@ -796,15 +802,16 @@ describe("model profile activation", () => {
 		).rejects.toMatchObject({ code: "model_profile_ownership_conflict" });
 		expect(readDurableModelProfileOwnership(settings)).toEqual(winner);
 		expect(settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: "provider-c/executor" });
-		await expect(
-			materializeActiveModelProfileAssignment({
+		expect(
+			await materializeActiveModelProfileAssignment({
 				session,
 				settings,
 				role: "executor",
 				selector: "provider-a/architect",
 			}),
-		).rejects.toThrow("does not own durable assignment");
+		).toBe(false);
 		expect(readDurableModelProfileOwnership(settings)).toEqual(winner);
+		expect(settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: "provider-c/executor" });
 		await settings.close();
 	});
 
@@ -2459,11 +2466,11 @@ describe("model profile activation", () => {
 		expect(syncEagerDelegation).toHaveBeenCalledTimes(2);
 	});
 
-	test("built-in claude-opus falls back to Opus 4.6 when Opus 5.5 is absent", async () => {
+	test("built-in claude-opus falls back to Opus 4.6 when Opus 5.6 is absent", async () => {
 		const profile = BUILTIN_MODEL_PROFILES.find(candidate => candidate.name === "claude-opus");
 		expect(profile).toBeDefined();
 		const baseRegistry = fakeRegistry({ profiles: [profile!] });
-		const available = baseRegistry.getAll().filter(candidate => candidate.id !== "claude-opus-5-5");
+		const available = baseRegistry.getAll().filter(candidate => candidate.id !== "claude-opus-5-6");
 		const session = fakeSession();
 
 		const prepared = await prepareModelProfileActivation({
@@ -2479,16 +2486,16 @@ describe("model profile activation", () => {
 
 		expect(prepared.defaultModel).toMatchObject({ provider: "anthropic", id: "claude-opus-4-6" });
 		expect(prepared.defaultThinkingLevel).toBe(ThinkingLevel.XHigh);
-		expect(prepared.defaultChain).toEqual(["anthropic/claude-opus-5-5:medium", "anthropic/claude-opus-4-6:xhigh"]);
+		expect(prepared.defaultChain).toEqual(["anthropic/claude-opus-5-6:medium", "anthropic/claude-opus-4-6:xhigh"]);
 		expect(prepared.agentModelOverrides).toEqual({
-			executor: "anthropic/claude-sonnet-5-5",
-			planner: ["anthropic/claude-opus-5-5:medium", "anthropic/claude-opus-4-6:low"],
-			critic: ["anthropic/claude-opus-5-5:high", "anthropic/claude-opus-4-6:high"],
-			architect: ["anthropic/claude-opus-5-5:high", "anthropic/claude-opus-4-6:xhigh"],
+			executor: "anthropic/claude-sonnet-5-6",
+			planner: ["anthropic/claude-opus-5-6:medium", "anthropic/claude-opus-4-6:low"],
+			critic: ["anthropic/claude-opus-5-6:high", "anthropic/claude-opus-4-6:high"],
+			architect: ["anthropic/claude-opus-5-6:high", "anthropic/claude-opus-4-6:xhigh"],
 		});
 	});
 
-	test("built-in claude-opus retains Opus 5.5 when the catalog exposes it", async () => {
+	test("built-in claude-opus retains Opus 5.6 when the catalog exposes it", async () => {
 		const profile = BUILTIN_MODEL_PROFILES.find(candidate => candidate.name === "claude-opus");
 		expect(profile).toBeDefined();
 
@@ -2499,11 +2506,11 @@ describe("model profile activation", () => {
 			profileName: "claude-opus",
 		});
 
-		expect(prepared.defaultModel).toMatchObject({ provider: "anthropic", id: "claude-opus-5-5" });
+		expect(prepared.defaultModel).toMatchObject({ provider: "anthropic", id: "claude-opus-5-6" });
 		expect(prepared.defaultThinkingLevel).toBe(ThinkingLevel.Medium);
 	});
 
-	test("built-in claude-opus keeps a bundled Opus 5.5 omitted from fresh live catalog evidence", async () => {
+	test("built-in claude-opus keeps a bundled Opus 5.6 omitted from fresh live catalog evidence", async () => {
 		const tempDir = TempDir.createSync("@gjc-profile-live-catalog-");
 		const authStorage = await AuthStorage.create(`${tempDir.path()}/auth.db`);
 		try {
@@ -2539,7 +2546,7 @@ describe("model profile activation", () => {
 				.filter(candidate => candidate.provider === "anthropic")
 				.map(candidate => candidate.id)
 				.sort();
-			expect(anthropicIds).toContain("claude-opus-5-5");
+			expect(anthropicIds).toContain("claude-opus-5-6");
 			expect(anthropicIds).toContain("claude-opus-4-6");
 			expect(anthropicIds).toContain("claude-sonnet-5");
 			const session = fakeSession();
@@ -2553,13 +2560,13 @@ describe("model profile activation", () => {
 				profileName: "claude-opus",
 			});
 
-			expect(prepared.defaultModel).toMatchObject({ provider: "anthropic", id: "claude-opus-5-5" });
+			expect(prepared.defaultModel).toMatchObject({ provider: "anthropic", id: "claude-opus-5-6" });
 			expect(prepared.defaultResolutionSkips).toEqual([]);
 			expect(prepared.agentModelOverrides).toMatchObject({
-				executor: "anthropic/claude-sonnet-5-5",
-				planner: ["anthropic/claude-opus-5-5:medium", "anthropic/claude-opus-4-6:low"],
-				critic: ["anthropic/claude-opus-5-5:high", "anthropic/claude-opus-4-6:high"],
-				architect: ["anthropic/claude-opus-5-5:high", "anthropic/claude-opus-4-6:high"],
+				executor: "anthropic/claude-sonnet-5-6",
+				planner: ["anthropic/claude-opus-5-6:medium", "anthropic/claude-opus-4-6:low"],
+				critic: ["anthropic/claude-opus-5-6:high", "anthropic/claude-opus-4-6:high"],
+				architect: ["anthropic/claude-opus-5-6:high", "anthropic/claude-opus-4-6:high"],
 			});
 		} finally {
 			authStorage.close();
@@ -3075,7 +3082,7 @@ describe("model profile activation", () => {
 		}
 	});
 
-	test("built-in claude-opus retains bundled Opus 5.5 after live catalog discovery fails", async () => {
+	test("built-in claude-opus retains bundled Opus 5.6 after live catalog discovery fails", async () => {
 		const tempDir = TempDir.createSync("@gjc-profile-stale-catalog-");
 		const authStorage = await AuthStorage.create(`${tempDir.path()}/auth.db`);
 		try {
@@ -3103,7 +3110,7 @@ describe("model profile activation", () => {
 				profileName: "claude-opus",
 			});
 
-			expect(prepared.defaultModel).toMatchObject({ provider: "anthropic", id: "claude-opus-5-5" });
+			expect(prepared.defaultModel).toMatchObject({ provider: "anthropic", id: "claude-opus-5-6" });
 			expect(prepared.defaultResolutionSkips).toEqual([]);
 		} finally {
 			authStorage.close();
@@ -4429,9 +4436,9 @@ describe("model profile activation", () => {
 		[
 			"opus-codex",
 			{
-				default: "anthropic/claude-opus-5-5:medium",
+				default: "anthropic/claude-opus-5-6:medium",
 				executor: "openai-codex/gpt-6.2-sol:low",
-				planner: "anthropic/claude-sonnet-5-5",
+				planner: "anthropic/claude-sonnet-5-6",
 				critic: "openai-codex/gpt-6.2-sol:xhigh",
 				architect: "openai-codex/gpt-6.2-sol:high",
 			},
@@ -4461,8 +4468,8 @@ describe("model profile activation", () => {
 			{
 				default: "anthropic/claude-fable-5-2:high",
 				executor: "openai-codex/gpt-6.2-sol:medium",
-				planner: "anthropic/claude-opus-5-5:medium",
-				critic: "anthropic/claude-opus-5-5:high",
+				planner: "anthropic/claude-opus-5-6:medium",
+				critic: "anthropic/claude-opus-5-6:high",
 				architect: "openai-codex/gpt-6.2-sol:xhigh",
 			},
 		],
@@ -4630,6 +4637,90 @@ describe("model profile activation", () => {
 		expect(session.getActiveModelProfile()).toBeUndefined();
 	});
 
+	test.each([
+		[
+			"whole-record settings.set",
+			"task.agentModelOverrides",
+			(settings: Settings) => {
+				settings.set("task.agentModelOverrides", { ...settings.getGlobal("task.agentModelOverrides") });
+			},
+		],
+		[
+			"sub-path settings.set",
+			"task.agentModelOverrides.executor",
+			(settings: Settings) => {
+				settings.set("task.agentModelOverrides.executor" as never, "provider-c/durable-executor" as never);
+			},
+		],
+	])("materialization preserves a same-value %s role write made after staging", async (_label, _path, writeSameValue) => {
+		const session = fakeSession();
+		const settings = Settings.isolated({
+			"modelProfile.default": "profile-a",
+			"task.agentModelOverrides": { executor: "provider-c/durable-executor" },
+		});
+		await activateModelProfile({ session, modelRegistry: fakeRegistry(), settings, profileName: "profile-a" });
+		expect(settings.getOverride("task.agentModelOverrides")?.executor).toBe("provider-b/executor");
+		const originalCommit = settings.commitAtomicBatchWithCurrent.bind(settings);
+		vi.spyOn(settings, "commitAtomicBatchWithCurrent").mockImplementationOnce(async build => {
+			writeSameValue(settings);
+			return originalCommit(build);
+		});
+
+		const materialized = await materializeActiveModelProfileAssignment({
+			session,
+			settings,
+			role: "default",
+			selector: "provider-c/default",
+		});
+
+		expect(materialized).toBe(true);
+		expect(settings.getGlobal("task.agentModelOverrides")?.executor).toBe("provider-c/durable-executor");
+	});
+
+	test("generic role writes advance durable role-write generations for same-value reassertions", async () => {
+		const settings = Settings.isolated({
+			modelRoles: { default: "provider-a/default" },
+			"task.agentModelOverrides": { planner: "provider-b/planner" },
+		});
+
+		settings.set("modelRoles", { default: "provider-a/default" });
+		expect(settings.getGlobal("modelProfile.roleWrites") as unknown).toEqual({
+			schemaVersion: 1,
+			generations: { "modelRoles:default": 1 },
+		});
+
+		settings.setModelRole("default", "provider-a/default");
+		settings.setGlobalModelRole("default", "provider-a/default");
+		settings.setAgentModelOverride("planner", "provider-b/planner");
+		expect(settings.getGlobal("modelProfile.roleWrites") as unknown).toEqual({
+			schemaVersion: 1,
+			generations: {
+				"modelRoles:default": 3,
+				"task.agentModelOverrides:planner": 1,
+			},
+		});
+
+		await settings.commitAtomicBatchWithCurrent(() => [
+			{ path: "modelRoles", op: "set", value: { default: "provider-a/default" } },
+		]);
+		expect(settings.getGlobal("modelProfile.roleWrites") as unknown).toEqual({
+			schemaVersion: 1,
+			generations: {
+				"modelRoles:default": 4,
+				"task.agentModelOverrides:planner": 1,
+			},
+		});
+
+		await settings.setGlobalModelRoleAndFlush("default", "provider-a/default");
+		expect(settings.getGlobal("modelProfile.roleWrites") as unknown).toEqual({
+			schemaVersion: 1,
+			generations: {
+				"modelRoles:default": 5,
+				"task.agentModelOverrides:planner": 1,
+			},
+		});
+	});
+
 	test("materializing one profile assignment concretizes every remaining bare alias before clearing ownership", async () => {
 		const selected = model("provider-b", "shared-model");
 		const registry = {
@@ -4660,6 +4751,40 @@ describe("model profile activation", () => {
 			architect: ["provider-b/shared-model", "provider-c/architect"],
 		});
 		expect(session.getActiveModelProfile()).toBeUndefined();
+	});
+
+	test("materialization preserves unrelated durable stale bare aliases verbatim", async () => {
+		const baseRegistry = fakeRegistry();
+		const registry = {
+			...baseRegistry,
+			getAvailable: () => baseRegistry.getAll(),
+		} as unknown as ModelRegistry;
+		const session = Object.assign(fakeSession(), { modelRegistry: registry });
+		session.setActiveModelProfile("profile-a", true);
+		const settings = Settings.isolated({
+			"modelProfile.default": "profile-a",
+			modelRoles: { image: "retired-bare-alias" },
+			"task.agentModelOverrides": { critic: "retired-bare-alias" },
+		});
+
+		const materialized = await materializeActiveModelProfileAssignments({
+			session,
+			settings,
+			assignments: new Map([
+				["default", "provider-c/default"],
+				["executor", "provider-c/executor"],
+			]),
+		});
+
+		expect(materialized).toBe(true);
+		expect(settings.get("modelRoles")).toEqual({
+			default: "provider-c/default",
+			image: "retired-bare-alias",
+		});
+		expect(settings.get("task.agentModelOverrides")).toEqual({
+			critic: "retired-bare-alias",
+			executor: "provider-c/executor",
+		});
 	});
 
 	test("materialization retains committed ownership and fail-closes when chain publication fails", async () => {
@@ -4994,6 +5119,30 @@ describe("model profile activation", () => {
 		});
 		expect(session.getActiveModelProfile()).toBeUndefined();
 	});
+
+	test("batch materialization preserves fallback chains and clears requested roles", async () => {
+		const session = fakeSession();
+		const settings = Settings.isolated({
+			"modelProfile.default": "profile-a",
+			"task.agentModelOverrides": { critic: "provider-a/old-critic" },
+		});
+		await activateModelProfile({ session, modelRegistry: fakeRegistry(), settings, profileName: "profile-a" });
+
+		const materialized = await materializeActiveModelProfileAssignments({
+			session,
+			settings,
+			assignments: new Map([["executor", ["provider-c/executor:low", "provider-c/architect:medium"]]]),
+			clearRoles: ["critic"],
+		});
+
+		expect(materialized).toBe(true);
+		expect(settings.get("task.agentModelOverrides")).toEqual({
+			architect: "provider-a/architect",
+			executor: ["provider-c/executor:low", "provider-c/architect:medium"],
+		});
+		expect(session.getActiveModelProfile()).toBeUndefined();
+	});
+
 	test("colon-tagged concrete model selector materializes whole with optional effort", async () => {
 		const session = fakeSession();
 		const settings = Settings.isolated({ "task.agentModelOverrides": { executor: "provider-a/old-executor" } });
@@ -6173,11 +6322,11 @@ describe("model-profile-activation: OpenAI-compatible proxy routing", () => {
 			profileName: "opus-codex",
 		});
 		expect(prepared.defaultModel?.provider).toBe("opencodex");
-		expect(prepared.defaultModel?.wireModelId).toBe("anthropic/claude-opus-5-5");
+		expect(prepared.defaultModel?.wireModelId).toBe("anthropic/claude-opus-5-6");
 		expect(prepared.agentModelOverrides).toEqual({
 			executor: "opencodex/opencodex/gpt-6.2-sol:low",
 			architect: "opencodex/opencodex/gpt-6.2-sol:high",
-			planner: "opencodex/opencodex/anthropic/claude-sonnet-5-5",
+			planner: "opencodex/opencodex/anthropic/claude-sonnet-5-6",
 			critic: "opencodex/opencodex/gpt-6.2-sol:xhigh",
 		});
 	});
