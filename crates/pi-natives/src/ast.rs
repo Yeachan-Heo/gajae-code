@@ -275,6 +275,19 @@ fn apply_replacement_policy(
 	}
 }
 
+/// Writing clears setuid/setgid on POSIX, so the target's full mode is
+/// installed again after the bytes, with the ACL whose mask a mode change can
+/// alter.
+#[cfg(unix)]
+fn restore_replacement_mode(
+	temp_file: &std::fs::File,
+	policy: &ReplacementPolicy,
+) -> std::io::Result<()> {
+	use std::os::unix::{fs::PermissionsExt, io::AsRawFd};
+	temp_file.set_permissions(std::fs::Permissions::from_mode(policy.permissions.mode()))?;
+	policy.acl.apply(temp_file.as_raw_fd())
+}
+
 #[cfg(windows)]
 fn finalize_replacement_policy(
 	temp_file: &std::fs::File,
@@ -316,6 +329,8 @@ fn write_source_file(path: &Path, content: &str, reject_hard_links: bool) -> std
 		#[cfg(test)]
 		before_replacement_write(&temp_file);
 		std::io::Write::write_all(&mut temp_file, content.as_bytes())?;
+		#[cfg(unix)]
+		restore_replacement_mode(&temp_file, &policy)?;
 		temp_file.sync_all()?;
 		#[cfg(windows)]
 		finalize_replacement_policy(&temp_file, &policy)?;
@@ -1774,6 +1789,25 @@ mod tests {
 		write_source_file(&long_source, "const b = 2;\n", true)
 			.expect("replace file at component limit");
 		assert_eq!(fs::read_to_string(&long_source).expect("read long basename"), "const b = 2;\n");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn replacement_preserves_special_mode_bits() {
+		use std::os::unix::fs::PermissionsExt;
+		let tree = make_temp_tree();
+		let source = tree.root.join("a.ts");
+		fs::set_permissions(&source, fs::Permissions::from_mode(0o6755)).expect("chmod source");
+		write_source_file(&source, "const mode = 7;\n", true).expect("write setuid source");
+		assert_eq!(fs::read_to_string(&source).expect("read source"), "const mode = 7;\n");
+		assert_eq!(
+			fs::metadata(&source)
+				.expect("source metadata")
+				.permissions()
+				.mode() & 0o7777,
+			0o6755,
+			"writing the staged bytes must not drop setuid/setgid"
+		);
 	}
 
 	#[cfg(target_os = "linux")]
