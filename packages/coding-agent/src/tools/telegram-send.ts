@@ -1,10 +1,13 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import { z } from "zod/v4";
 import { getTelegramFileSink } from "../sdk/bus/attachment-registry";
 import { getNotificationConfig, isProviderEffectivelyEnabled } from "../sdk/bus/config";
 import type { ToolSession } from "./index";
+import { getActiveWorkspaceConfinement, statInsideActiveWorkspace } from "./path-utils";
+import type { WorkspaceConfinement } from "./workspace-confine";
 
 const TELEGRAM_SEND_MAX_FILE_BYTES = 50 * 1024 * 1024;
 const TELEGRAM_SEND_MAX_FILE_MIB = TELEGRAM_SEND_MAX_FILE_BYTES / (1024 * 1024);
@@ -30,6 +33,33 @@ export const TELEGRAM_SEND_DESCRIPTION =
 	"Telegram-compatible photos when possible, including WebP; other files are sent as documents with their MIME " +
 	"type preserved. The path must resolve (after following symlinks) to a regular file inside the project root; " +
 	"paths outside the workspace are rejected.";
+
+/**
+ * {@link TelegramSendTool}'s check in a confined session. A path outside the root reads
+ * as missing before anything is looked up, whether or not it exists: resolving it from
+ * the host would tell the model which outside paths exist, which its sandbox hides.
+ * Inside the root, the lookup goes through the pinned walk.
+ */
+async function resolveConfinedFile(
+	confinement: WorkspaceConfinement,
+	absolute: string,
+	requested: string,
+): Promise<{ ok: true; path: string } | { ok: false; error: string }> {
+	if (confinement.escapes(absolute) || (await confinement.realpathEscapes(absolute))) {
+		return { ok: false, error: `file not found: ${requested}` };
+	}
+	let stat: { isDirectory: boolean; size: number };
+	try {
+		stat = await statInsideActiveWorkspace(absolute);
+	} catch {
+		return { ok: false, error: `file not found: ${requested}` };
+	}
+	if (stat.isDirectory) return { ok: false, error: "not a regular file" };
+	if (stat.size > TELEGRAM_SEND_MAX_FILE_BYTES) {
+		return { ok: false, error: `file exceeds Telegram document limit (${TELEGRAM_SEND_MAX_FILE_MIB} MiB)` };
+	}
+	return { ok: true, path: absolute };
+}
 
 export class TelegramSendTool implements AgentTool<typeof telegramSendSchema, TelegramSendDetails> {
 	readonly name = "telegram_send";
@@ -58,13 +88,15 @@ export class TelegramSendTool implements AgentTool<typeof telegramSendSchema, Te
 	private async resolveContainedFile(
 		requested: string,
 	): Promise<{ ok: true; path: string } | { ok: false; error: string }> {
+		const confinement = getActiveWorkspaceConfinement();
+		if (confinement) return resolveConfinedFile(confinement, path.resolve(this.session.cwd, requested), requested);
 		let root: string;
 		try {
 			root = await fs.promises.realpath(this.session.cwd);
 		} catch {
 			return { ok: false, error: "workspace root is unavailable" };
 		}
-		const absolute = path.isAbsolute(requested) ? requested : path.resolve(root, requested);
+		const absolute = path.resolve(root, requested);
 		let real: string;
 		try {
 			real = await fs.promises.realpath(absolute);
@@ -88,6 +120,31 @@ export class TelegramSendTool implements AgentTool<typeof telegramSendSchema, Te
 			return { ok: false, error: `file exceeds Telegram document limit (${TELEGRAM_SEND_MAX_FILE_MIB} MiB)` };
 		}
 		return { ok: true, path: real };
+	}
+
+	/**
+	 * The sink opens its path by name after this check. In a confined session a shell
+	 * could swap that path for an outside symlink in between, so the sink gets a private
+	 * copy read through the pinned walk instead.
+	 */
+	private async sendThroughConfinement(
+		abs: string,
+		send: (file: string) => Promise<{ ok: boolean; error?: string }>,
+	): Promise<{ ok: boolean; error?: string }> {
+		const confinement = getActiveWorkspaceConfinement();
+		if (!confinement) return send(abs);
+		const bytes = await confinement.readFile(abs);
+		if (bytes.byteLength > TELEGRAM_SEND_MAX_FILE_BYTES) {
+			return { ok: false, error: `file exceeds Telegram document limit (${TELEGRAM_SEND_MAX_FILE_MIB} MiB)` };
+		}
+		const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "gjc-telegram-"));
+		try {
+			const copy = path.join(dir, path.basename(abs));
+			await fs.promises.writeFile(copy, bytes, { flag: "wx", mode: 0o600 });
+			return await send(copy);
+		} finally {
+			await fs.promises.rm(dir, { recursive: true, force: true });
+		}
 	}
 
 	async execute(
@@ -133,7 +190,9 @@ export class TelegramSendTool implements AgentTool<typeof telegramSendSchema, Te
 			};
 		}
 
-		const result = await sink({ path: abs, caption: params.caption, mime });
+		const result = await this.sendThroughConfinement(abs, file =>
+			sink({ path: file, caption: params.caption, mime }),
+		);
 		if (result.ok) {
 			return {
 				content: [{ type: "text", text: `Sent ${path.basename(abs)} to Telegram.` }],
