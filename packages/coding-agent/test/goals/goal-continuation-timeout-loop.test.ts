@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { AsyncJobManager } from "@gajae-code/coding-agent/async/job-manager";
@@ -48,8 +49,11 @@ function installContinuationTimerControl(): void {
 }
 
 async function advanceGoalContinuation(): Promise<void> {
-	for (let i = 0; i < 100 && continuationTimers.length === 0; i++) {
-		await Bun.sleep(0);
+	// Continuation scheduling awaits the goal hold check, so yield real I/O
+	// instead of assuming a fixed number of event-loop turns is enough.
+	const deadline = performance.now() + 2000;
+	while (continuationTimers.length === 0 && performance.now() < deadline) {
+		await fs.lstat(".");
 	}
 	const timer = continuationTimers.shift();
 	expect(timer).toBeDefined();
