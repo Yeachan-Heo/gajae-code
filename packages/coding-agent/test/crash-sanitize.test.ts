@@ -97,6 +97,15 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		}
 	});
 
+	it("masks a multiline object credential without retaining its value-bearing first line", () => {
+		const verdict = sanitizeExternalCrashV1('password={ note: "opaque-value-xyz", nested: {\n  enabled: true\n}}');
+		expect(verdict.ok).toBe(true);
+		if (verdict.ok) {
+			expect(verdict.value).not.toContain("opaque-value-xyz");
+			expect(verdict.value).toContain("«redacted»");
+		}
+	});
+
 	it("refuses rather than guessing when an opaque inline payload survives", () => {
 		// A `data:` URI has no origin to reduce to, so no rule can vouch for it and
 		// the scanner refuses instead of shipping an unreviewed base64 blob.
