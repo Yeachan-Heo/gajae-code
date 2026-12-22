@@ -329,8 +329,9 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 245 recovers abandoned daemon reload reservations without restarting a compatible replacement.
  * Generation 246 reclaims scrubbed append lock files after release on Unix.
  * Generation 247 combines headless notification gate bridging with the human-authoritative goal force-drop seam.
+ * Generation 248 awaits predecessor reverse disposal and fences SDK runtime generation teardown.
  */
-export const DAEMON_GENERATION = 247;
+export const DAEMON_GENERATION = 248;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7
