@@ -17,8 +17,9 @@ import { workflowEnvelopeChecksumStatus } from "../gjc-runtime/state-writer";
 import { getSkillManifest } from "../gjc-runtime/workflow-manifest";
 import { LocalProtocolHandler, resolveLocalUrlToPath } from "../internal-urls/local-protocol";
 import { isGithubReadOnlyArgs } from "../tools/github-side-effect";
-import { resolveToCwd } from "../tools/path-utils";
+import { getActiveWorkspaceConfinement, resolveToCwd } from "../tools/path-utils";
 import { ToolError } from "../tools/tool-errors";
+import type { WorkspaceConfinement } from "../tools/workspace-confine";
 import { listActiveSkills, readVisibleSkillActiveState, type SkillActiveEntry } from "./active-state";
 import {
 	type CanonicalGjcWorkflowSkill,
@@ -4253,12 +4254,35 @@ async function isNeutralTempPath(cwd: string, rawPath: string): Promise<boolean>
 async function hasUnsharedFileTarget(cwd: string, rawPath: string): Promise<boolean> {
 	const { absolutePath, unknown } = resolveRawPath(cwd, rawPath);
 	if (unknown || !absolutePath) return false;
+	const confinement = getActiveWorkspaceConfinement();
+	if (confinement) return hasUnsharedConfinedTarget(confinement, absolutePath);
 	try {
 		const target = await fs.stat(absolutePath);
 		return !target.isFile() || target.nlink === 1;
 	} catch (error) {
 		// New scratch files remain writable; inaccessible or unresolvable targets fail closed.
 		return (error as NodeJS.ErrnoException).code === "ENOENT";
+	}
+}
+
+/**
+ * {@link hasUnsharedFileTarget} for a confined session. A target outside the root, or
+ * reached through an outside symlink, fails closed before any lookup; an admitted one is
+ * looked up through the pinned walk. A by-name stat would follow the symlink, and
+ * whether the call is then blocked would report the outside target's type and links.
+ */
+async function hasUnsharedConfinedTarget(confinement: WorkspaceConfinement, absolutePath: string): Promise<boolean> {
+	if (confinement.escapes(absolutePath) || (await confinement.realpathEscapes(absolutePath))) return false;
+	try {
+		const handle = await confinement.openFile(absolutePath);
+		try {
+			return (await handle.stat()).nlink === 1;
+		} finally {
+			await handle.close();
+		}
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		return code === "ENOENT" || code === "EISDIR";
 	}
 }
 

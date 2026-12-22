@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import { hostGitRefusal } from "../tools/workspace-confine";
 
 export type UltragoalChangeStatus = "added" | "modified" | "deleted" | "renamed" | "copied" | "unknown";
 export type UltragoalChangeCategory =
@@ -131,6 +132,8 @@ export async function spawnText(
 	command: string[],
 	options: { cwd: string; timeoutMs?: number; stdin?: string },
 ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+	const refusal = command[0] === "git" ? hostGitRefusal(options.cwd) : undefined;
+	if (refusal) return { ok: false, stdout: "", stderr: refusal };
 	try {
 		const proc = Bun.spawn(command, {
 			env: projectSafeSpawnEnv(),

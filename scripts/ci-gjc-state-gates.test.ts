@@ -203,7 +203,10 @@ describe("GJC state gate workflow dependency contract", () => {
 		const jobs = await workflowJobs();
 		const relevance = jobs["gjc-state-gates-relevance"];
 		expect(relevance.outputs?.relevant).toBe("${{ steps.relevance.outputs.relevant }}");
-		expect(relevance.steps.map(step => step.run).filter(Boolean)).toEqual(["bun scripts/ci-gjc-state-gates.ts --emit-relevance"]);
+		expect(relevance.steps.map(step => step.run).filter(Boolean)).toEqual([
+			"bun scripts/ci-pr-supersession-guard.ts",
+			"bun scripts/ci-gjc-state-gates.ts --emit-relevance",
+		]);
 		expect(relevance.steps.filter(step => step.uses).map(step => step.uses?.split("@")[0])).toEqual(["actions/checkout", "oven-sh/setup-bun"]);
 		expect(relevance.steps.at(-1)?.id).toBe("relevance");
 		for (const name of ["gjc-state-gates-matrix"]) {
@@ -216,7 +219,7 @@ describe("GJC state gate workflow dependency contract", () => {
 		const aggregate = jobs["gjc-state-gates"];
 		expect(aggregate.name).toBe("${{ ((github.event_name == 'workflow_dispatch' && inputs.head_sha != '') || (github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null)) && 'Not code evidence - state gates skipped' || 'gjc-state-gates' }}");
 		expect(aggregate.if).toContain("always()");
-		expect(aggregate.needs).toEqual(["gjc-state-gates-relevance", "gjc-state-gates-matrix"]);
+		expect(aggregate.needs).toEqual(["gjc-state-gates-relevance", "gjc-state-gates-matrix", "native-build"]);
 	});
 
 	test("aggregate accepts only explicit irrelevance or complete relevant success", async () => {
@@ -226,16 +229,19 @@ describe("GJC state gate workflow dependency contract", () => {
 		for (const relevanceResult of ["success", "failure", "cancelled", "skipped", ""]) {
 			for (const relevant of ["true", "false", "", "invalid"]) {
 				for (const shards of ["success", "failure", "cancelled", "skipped"]) {
-					const command = script
-						.replace("${{ needs.gjc-state-gates-relevance.result }}", relevanceResult)
-						.replace("${{ needs.gjc-state-gates-relevance.outputs.relevant }}", relevant)
-						.replace("${{ needs.gjc-state-gates-matrix.result }}", shards);
-					const result = Bun.spawn(["bash", "-e", "-c", command], { stdout: "ignore", stderr: "ignore" });
-					const expected = relevanceResult === "success" && (
-						(relevant === "true" && shards === "success") ||
-						(relevant === "false" && shards === "skipped")
-					);
-					expect({ relevanceResult, relevant, shards, passed: await result.exited === 0 }).toEqual({ relevanceResult, relevant, shards, passed: expected });
+					for (const nativeBuild of ["success", "failure", "cancelled", "skipped"]) {
+						const command = script
+							.replace("${{ needs.gjc-state-gates-relevance.result }}", relevanceResult)
+							.replace("${{ needs.gjc-state-gates-relevance.outputs.relevant }}", relevant)
+							.replace("${{ needs.gjc-state-gates-matrix.result }}", shards)
+							.replace("${{ needs.native-build.result }}", nativeBuild);
+						const result = Bun.spawn(["bash", "-e", "-c", command], { stdout: "ignore", stderr: "ignore" });
+						const expected = relevanceResult === "success" && (
+							(relevant === "true" && (shards === "success" || (shards === "skipped" && nativeBuild === "skipped"))) ||
+							(relevant === "false" && shards === "skipped")
+						);
+						expect({ relevanceResult, relevant, shards, nativeBuild, passed: await result.exited === 0 }).toEqual({ relevanceResult, relevant, shards, nativeBuild, passed: expected });
+					}
 				}
 			}
 		}

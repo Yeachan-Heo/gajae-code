@@ -133,6 +133,8 @@ import type {
 } from "@gajae-code/ai/core";
 import {
 	classifyContextOverflow,
+	codexToolCanonicalName,
+	codexToolWireName,
 	getSupportedEfforts,
 	isContextOverflow,
 	isFastModeEffectiveForProvider,
@@ -152,6 +154,7 @@ import {
 } from "@gajae-code/ai/core";
 import { clearAnthropicFastModeFallback, normalizeAnthropicBaseUrl } from "@gajae-code/ai/providers/anthropic";
 import { isExplicitCodexTerminalVeto } from "@gajae-code/ai/providers/openai-codex-responses";
+import { resolveReservedToolNames } from "@gajae-code/ai/providers/openai-responses";
 import type { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import {
 	type AuthDisposition,
@@ -251,6 +254,7 @@ import {
 	isUnexpectedSocketCloseMessage,
 	logger,
 	prompt,
+	resolveEquivalentPath,
 	Snowflake,
 	safeErrorDescription,
 } from "@gajae-code/utils";
@@ -527,11 +531,15 @@ import { omitPluginMcpNameShadows, retainPluginMcpMandatoryNames } from "../runt
 import { type ExactMcpControls, getExactMcpControls, revokeExactMcpControls } from "../runtime-mcp/redaction";
 import type { MCPServerConfig } from "../runtime-mcp/types";
 import type { NotificationSessionController } from "../sdk/bus/session-control";
+import { hostToolNameValidationError } from "../sdk/host/host-tools";
 import { buildSyntheticModelId, syntheticNamespaceCollision } from "../sdk/model-profile-model";
 import { sanitizePromptFailure } from "../sdk/prompt-failure";
 import { obfuscateMessages, type SecretObfuscator } from "../secrets/obfuscator";
 import { formatNoCredentialOnboardingError, NoModelSelectedError } from "../setup/model-onboarding-guidance";
 import {
+	type ActiveStateSignature,
+	activeStateSignaturesEqual,
+	computeActiveStateSignature,
 	isCanonicalGjcWorkflowSkill,
 	isWorkflowContinuationInert,
 	readVisibleSkillActiveState,
@@ -560,7 +568,7 @@ import {
 	selectRestorableDiscoveredBuiltinToolNames,
 } from "../tool-discovery/tool-index";
 import type { AskAnswerSource, NestedToolScope, ToolSession } from "../tools";
-import { computeEssentialBuiltinNames } from "../tools";
+import { CONFINED_SESSION_TOOL_NAMES, computeEssentialBuiltinNames } from "../tools";
 import { AskTool } from "../tools/ask";
 import {
 	getAskAnswerSource as getAskAnswerSourceFromRegistry,
@@ -569,15 +577,17 @@ import {
 import { assertEditableFile } from "../tools/auto-generated-guard";
 import { expireBrowserReleaseForOwner, releaseTabsForOwner } from "../tools/browser/tab-supervisor";
 import type { CheckpointState } from "../tools/checkpoint";
+import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { githubPermissionIntent } from "../tools/github-side-effect";
 import { outputMeta, wrapToolWithMetaNotice } from "../tools/output-meta";
-import { normalizeLocalScheme, resolveReadPath, resolveToCwd } from "../tools/path-utils";
+import { normalizeLocalScheme, resolveReadPath, resolveToCwd, runWithWorkspaceConfine } from "../tools/path-utils";
 import { closePendingAsks } from "../tools/pending-asks";
 import { registerResourceGcSession } from "../tools/resource-gc";
 import { getLatestTodoPhasesFromEntries, type TodoItem, type TodoPhase } from "../tools/todo-write";
 import { ToolAbortError, ToolError } from "../tools/tool-errors";
 import { clampTimeout } from "../tools/tool-timeouts";
 import { guardToolForUltragoalAsk } from "../tools/ultragoal-ask-guard";
+import { WorkspaceConfinement } from "../tools/workspace-confine";
 import { parseCommandArgs } from "../utils/command-args";
 import { type EditMode, resolveEditMode } from "../utils/edit-mode";
 import { extractFileMentions, generateFileMentionMessages } from "../utils/file-mentions";
@@ -675,6 +685,7 @@ import {
 	recordedSummaryLanguage,
 } from "./response-language";
 import { readSdkRunCapability } from "./sdk-run-capability";
+import { printableRecordedPath } from "./session-confinement";
 import { formatSessionDumpText } from "./session-dump-format";
 import type {
 	BranchSummaryEntry,
@@ -1169,6 +1180,12 @@ export interface AgentSessionConfig {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
+	/**
+	 * The confined shell's network reach ({@link ConfineNetworkMode}), an operator
+	 * launch choice. Meaningful only while `sessionManager.isFilesystemConfined()`;
+	 * ignored otherwise. Default `"none"` for a confined session.
+	 */
+	confineNetworkMode?: ConfineNetworkMode;
 	/** Keep prompt text literal and omit automatic per-turn prompt context. */
 	trustedPromptOnly?: boolean;
 	/** Only this exact provider/model may receive maintenance requests. */
@@ -3243,6 +3260,14 @@ interface SessionViewRestoreFence {
 	onApplied: () => void;
 }
 
+interface HostToolRefreshOwnership {
+	readonly sessionTransitionGeneration: number;
+	readonly sessionId: string;
+	readonly sessionFile: string | undefined;
+	readonly sessionIdentityGeneration: number;
+	readonly isCurrent?: () => boolean;
+}
+
 /**
  * An entry states its transport with `type`, or implies it: a `command` entry is
  * stdio and a `url` entry is http. Only the discriminator is read — the command
@@ -3695,6 +3720,8 @@ export class AgentSession {
 	readonly agent: Agent;
 	sessionManager: SessionManager;
 	readonly settings: Settings;
+	/** The confined shell's network reach; see {@link AgentSessionConfig.confineNetworkMode}. */
+	readonly #confineNetworkMode: ConfineNetworkMode | undefined;
 	readonly #requestedAgentDir: string | undefined;
 
 	/**
@@ -5058,6 +5085,7 @@ export class AgentSession {
 				...identity,
 				sessionFile: this.sessionManager.getSessionFile(),
 				stateFile: this.#runtimeStateMarkerFile(identity),
+				filesystemConfined: this.sessionManager.isFilesystemConfined(),
 			};
 		};
 		this.#unregisterRuntimeStateFinalizer = registerCoordinatorRuntimeStateFinalizer(
@@ -5307,6 +5335,9 @@ export class AgentSession {
 	#activeSkillState: { skill: string; sessionId?: string } | undefined;
 	#durableWorkflowSkillState: { skill: string; sessionId: string } | undefined;
 	#workflowHydrationRetrySessionId: string | undefined;
+	#workflowHydrationConfirmedEmpty:
+		| { sessionId: string; identityGeneration: number; durableSignature: ActiveStateSignature }
+		| undefined;
 	#restartCleanupCheckedOpen:
 		| {
 				identity: FreshAuditTransitionIdentity;
@@ -5400,6 +5431,8 @@ export class AgentSession {
 	#discoverableToolAllowedNames: ReadonlySet<string> | undefined;
 	#gjcSubskillToolNames = new Set<string>();
 	#gjcSubskillToolSignature: string | undefined;
+	#hostToolNames = new Set<string>();
+	#hostToolRefreshTail: Promise<void> = Promise.resolve();
 	#defaultSelectedMCPServerNames = new Set<string>();
 	#defaultSelectedMCPToolNames = new Set<string>();
 	#defaultSelectedConventionalMCPToolNames = new Set<string>();
@@ -7450,6 +7483,8 @@ export class AgentSession {
 		});
 		this.agent.bindRunCancellationDomainBridge(this.#runCancellationDomains, this.#agentSessionClaimKey);
 		this.sessionManager = config.sessionManager;
+		this.sessionManager.bindAgentSession();
+		this.#confineNetworkMode = config.confineNetworkMode;
 		this.settings = config.settings;
 		this.#requestedAgentDir = config.agentDir ? path.resolve(config.agentDir) : undefined;
 		this.sessionManager.setRestartSeedProjectionPolicy(this.getSessionAgentDir(), config.obfuscator);
@@ -9880,7 +9915,7 @@ export class AgentSession {
 			return this.#checkRestartCleanup("turn")?.then(async () => {
 				if (this.sessionManager !== manager || manager.getSessionIdentityGeneration() !== generation) return;
 				this.#assertTranscriptAcceptsTurn();
-				await this.#attachAskToolIfWorkflowActive();
+				await this.#attachAskToolIfWorkflowActive(undefined, true);
 			});
 		};
 		const reclaim = reclaimCurrentSession(manager);
@@ -12093,6 +12128,10 @@ export class AgentSession {
 									const continueQueued = options?.continueQueuedOnly
 										? this.agent.continueQueuedMessages.bind(this.agent)
 										: this.#continueAgentFromTail.bind(this);
+									const queuedBeforeContinuation = new Set([
+										...this.agent.snapshotSteering(),
+										...this.agent.snapshotFollowUp(),
+									]);
 									let continuationRunAccepted = false;
 									try {
 										await continueQueued({
@@ -12179,7 +12218,18 @@ export class AgentSession {
 											// run started and no agent_end will fire. Hand off queued work
 											// (release a deferred SDK follow-up first so it becomes the
 											// sole first message, or otherwise deliver the remaining queue).
-											if (!this.#releaseDeferredSdkFollowUps() && this.agent.hasQueuedMessages()) {
+											const queuedAfterContinuation = [
+												...this.agent.snapshotSteering(),
+												...this.agent.snapshotFollowUp(),
+											];
+											const queuedChanged =
+												queuedAfterContinuation.length !== queuedBeforeContinuation.size ||
+												queuedAfterContinuation.some(message => !queuedBeforeContinuation.has(message));
+											if (
+												!this.#releaseDeferredSdkFollowUps() &&
+												queuedChanged &&
+												this.agent.hasQueuedMessages()
+											) {
 												this.#scheduleQueuedDelivery();
 											}
 										}
@@ -13951,6 +14001,9 @@ export class AgentSession {
 	}
 
 	#preCacheStreamingEditFile(event: AgentEvent): void {
+		// These streaming pre-checks open the model's path by name on the host, before the
+		// tool call and outside its confinement; a confined edit is checked by the tool itself.
+		if (this.sessionManager.isFilesystemConfined()) return;
 		if (this.#streamingEditAbortTriggered) return;
 		if (event.type !== "message_update") return;
 
@@ -14132,6 +14185,7 @@ export class AgentSession {
 	}
 
 	#maybeAbortStreamingEdit(event: AgentEvent, generation: number): void {
+		if (this.sessionManager.isFilesystemConfined()) return;
 		if (!this.settings.get("edit.streamingAbort")) return;
 		if (this.#streamingEditAbortTriggered) return;
 		if (event.type !== "message_update") return;
@@ -15718,6 +15772,20 @@ export class AgentSession {
 		await this.#agentEndHandlingPromise;
 	}
 
+	/**
+	 * Cancel and settle this session's owned async jobs before a caller snapshots the
+	 * shared workspace. Without this a `task` job started with `await: false` can keep
+	 * writing into the captured scope after the snapshot reads it, so the artifact would
+	 * omit final edits. Returns false when settlement could not be proven; the caller
+	 * must then report its snapshot as incomplete.
+	 */
+	async settleOwnedJobsForWorkspaceSnapshot(): Promise<boolean> {
+		const manager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
+		const ownerId = this.#agentId;
+		if (!manager || !ownerId) return true;
+		return manager.cancelAndSettleOwnerJobs(ownerId);
+	}
+
 	async drainAsyncJobDeliveriesForAcp(options?: { timeoutMs?: number }): Promise<boolean> {
 		const manager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
 		if (!manager) return false;
@@ -16920,6 +16988,13 @@ export class AgentSession {
 	}
 
 	async #syncEditToolModeAfterModelChange(_previousEditMode: EditMode): Promise<void> {
+		const reservedByModel = this.#reservedToolNamesForModel();
+		const omittedHostTools = Array.from(this.#hostToolNames).filter(name => reservedByModel.has(name));
+		if (omittedHostTools.length > 0)
+			logger.warn("SDK host tools are reserved by the active model provider and will be omitted", {
+				model: this.model ? `${this.model.provider}/${this.model.id}` : undefined,
+				tools: omittedHostTools,
+			});
 		if (this.getActiveToolNames().includes("edit")) await this.refreshBaseSystemPrompt();
 	}
 
@@ -17321,6 +17396,29 @@ export class AgentSession {
 	}
 
 	/**
+	 * Run each tool call of a confined session with its WorkspaceConfinement
+	 * active, so path helpers and file I/O enforce the session root. A built-in
+	 * outside CONFINED_SESSION_TOOL_NAMES is refused here, however it reached the
+	 * registry: registration filters built-ins once, and later reloads must not
+	 * be the only line of defense.
+	 */
+	#wrapToolForWorkspaceConfine<T extends AgentTool>(tool: T, builtin: boolean): T {
+		if (!this.sessionManager.isFilesystemConfined()) return tool;
+		const withheld = builtin && !CONFINED_SESSION_TOOL_NAMES.has(tool.name);
+		return new Proxy(tool, {
+			get: (target, prop) => {
+				if (prop !== "execute") return Reflect.get(target, prop, target);
+				return (toolCallId: string, args: unknown, signal: AbortSignal | undefined, onUpdate: never, ctx: never) =>
+					withheld
+						? Promise.reject(new ToolError(`The ${target.name} tool is not available in a confined session.`))
+						: runWithWorkspaceConfine(WorkspaceConfinement.forRoot(this.sessionManager.getCwd()), () =>
+								target.execute(toolCallId, args as never, signal, onUpdate, ctx),
+							);
+			},
+		}) as T;
+	}
+
+	/**
 	/** Wrap a tool with the workflow mutation guard before permissions or execution. */
 	#wrapToolForWorkflowMutationGuard<T extends AgentTool>(tool: T): T {
 		if (!isWorkflowMutationTool(tool.name) && tool.name !== "debug") return tool;
@@ -17380,17 +17478,20 @@ export class AgentSession {
 		if (cached) return cached as T;
 		wrappersByVersion?.clear();
 		const innerTool = tool instanceof ExtensionToolWrapper ? tool.getInnerTool() : tool;
-		const guarded = this.#wrapToolForCwdTransitionFence(
-			this.#wrapToolForWorkflowMutationGuard(
-				this.#wrapToolForAcpPermission(
-					guardToolForUltragoalAsk(
-						innerTool,
-						() => this.sessionManager.getCwd(),
-						() => ({ sessionId: this.sessionManager.getSessionId() }),
-						() => this.getSessionAgentDir(),
+		const guarded = this.#wrapToolForWorkspaceConfine(
+			this.#wrapToolForCwdTransitionFence(
+				this.#wrapToolForWorkflowMutationGuard(
+					this.#wrapToolForAcpPermission(
+						guardToolForUltragoalAsk(
+							innerTool,
+							() => this.sessionManager.getCwd(),
+							() => ({ sessionId: this.sessionManager.getSessionId() }),
+							() => this.getSessionAgentDir(),
+						),
 					),
 				),
 			),
+			this.#builtinToolIdentities.has(tool),
 		);
 		const wrapped = (this.#extensionRunner ? new ExtensionToolWrapper(guarded, this.#extensionRunner) : guarded) as T;
 		// The object published into `agent.state.tools` — and therefore the object the
@@ -17579,6 +17680,9 @@ export class AgentSession {
 	 * refreshed definition visible to the next model call without restarting.
 	 */
 	async refreshSshTool(options?: { activateIfAvailable?: boolean }): Promise<void> {
+		// `ssh` is withheld from a confined session (CONFINED_SESSION_TOOL_NAMES), and its host
+		// discovery reads project config in the root; leave the registry as it is.
+		if (this.sessionManager.isFilesystemConfined()) return;
 		resetCapabilities();
 		if (!this.#reloadSshTool) return;
 		const previousSshTool = this.#toolRegistry.get("ssh");
@@ -17952,6 +18056,234 @@ export class AgentSession {
 		});
 	}
 
+	#reservedToolNamesForModel(): ReadonlySet<string> {
+		const model = this.model;
+		if (!model) return new Set();
+		if (model.api !== "openai-responses") return new Set();
+		return new Set(resolveReservedToolNames(model as Model<"openai-responses">));
+	}
+
+	#captureHostToolRefreshOwnership(options?: { isCurrent?: () => boolean }): HostToolRefreshOwnership {
+		return {
+			sessionTransitionGeneration: this.#sessionTransitionGeneration,
+			sessionId: this.sessionManager.getSessionId(),
+			sessionFile: this.sessionManager.getSessionFile(),
+			sessionIdentityGeneration: this.sessionManager.getSessionIdentityGeneration(),
+			...(options?.isCurrent ? { isCurrent: options.isCurrent } : {}),
+		};
+	}
+
+	#isHostToolRefreshOwned(ownership: HostToolRefreshOwnership): boolean {
+		if (
+			this.#isDisposed ||
+			this.#disposeAbortController.signal.aborted ||
+			this.#sessionAdmissionClosing ||
+			this.#sessionAdmissionClosed ||
+			this.#recoveryPublicationBlocked()
+		)
+			return false;
+		if (ownership.isCurrent) {
+			try {
+				if (!ownership.isCurrent()) return false;
+			} catch {
+				return false;
+			}
+		}
+		return (
+			this.#sessionTransitionGeneration === ownership.sessionTransitionGeneration &&
+			this.sessionManager.getSessionId() === ownership.sessionId &&
+			this.sessionManager.getSessionFile() === ownership.sessionFile &&
+			this.sessionManager.getSessionIdentityGeneration() === ownership.sessionIdentityGeneration
+		);
+	}
+
+	#hostToolRefreshOwnershipError(): Error & { code: string } {
+		const code =
+			this.#isDisposed || this.#sessionAdmissionClosing || this.#sessionAdmissionClosed
+				? "cancelled"
+				: "resource_gone";
+		return Object.assign(new Error("Host tool refresh was superseded by a session change."), { code });
+	}
+
+	#hostToolNameConflictsWithTool(name: string, tool: AgentTool, codex: boolean): boolean {
+		const toolNames = new Set<string>([tool.name.toLowerCase()]);
+		if (tool.customWireName) toolNames.add(tool.customWireName.toLowerCase());
+		if (!codex) return toolNames.has(name);
+		const hostNames = new Set<string>([name]);
+		const hostWireName = codexToolWireName(name);
+		hostNames.add(hostWireName);
+		hostNames.add(codexToolCanonicalName(hostWireName));
+		hostNames.add(codexToolCanonicalName(name));
+		const expandedToolNames = new Set<string>();
+		for (const candidate of toolNames) {
+			expandedToolNames.add(candidate);
+			const wireName = codexToolWireName(candidate);
+			expandedToolNames.add(wireName);
+			expandedToolNames.add(codexToolCanonicalName(wireName));
+			expandedToolNames.add(codexToolCanonicalName(candidate));
+		}
+		for (const candidate of hostNames) if (expandedToolNames.has(candidate)) return true;
+		return false;
+	}
+
+	/**
+	 * Replace SDK host-owned tools and refresh the active tool set before the next model call.
+	 */
+	async refreshHostTools(hostTools: readonly AgentTool[], options?: { isCurrent?: () => boolean }): Promise<void> {
+		const ownership = this.#captureHostToolRefreshOwnership(options);
+		const refresh = this.#hostToolRefreshTail.then(() => this.#refreshHostToolsNow(hostTools, ownership));
+		this.#hostToolRefreshTail = refresh.catch(() => undefined);
+		await refresh;
+	}
+
+	async #refreshHostToolsNow(hostTools: readonly AgentTool[], ownership: HostToolRefreshOwnership): Promise<void> {
+		const assertOwned = (): void => {
+			if (!this.#isHostToolRefreshOwned(ownership)) throw this.#hostToolRefreshOwnershipError();
+		};
+		assertOwned();
+		const nextToolNames = hostTools.map(tool => tool.name);
+		const invalid = (message: string): never => {
+			throw Object.assign(new Error(message), { code: "invalid_input" });
+		};
+		for (const name of nextToolNames) {
+			const nameError = hostToolNameValidationError(name, "Host tool names");
+			if (nameError) invalid(nameError);
+			if (name.trim() !== name) invalid(`Host tool names must not have surrounding whitespace: ${name}`);
+		}
+		const uniqueToolNames = new Set(nextToolNames);
+		if (uniqueToolNames.size !== nextToolNames.length) invalid("Host tool names must be unique");
+		if (uniqueToolNames.has("ask")) invalid('Host tool "ask" is reserved and cannot be supplied by the host');
+		const nonHostTools = Array.from(this.#toolRegistry.values()).filter(tool => !this.#hostToolNames.has(tool.name));
+		const reservedByModel = this.#reservedToolNamesForModel();
+		const codex = this.model?.api === "openai-codex-responses";
+		for (const name of uniqueToolNames) {
+			if (reservedByModel.has(name)) invalid(`Host tool "${name}" is reserved by the active model provider`);
+			if (codex) {
+				const wireName = codexToolWireName(name);
+				const canonicalName = codexToolCanonicalName(wireName);
+				if (canonicalName !== name)
+					invalid(`Host tool "${name}" conflicts with the Codex wire name for "${canonicalName}"`);
+			}
+			for (const tool of nonHostTools) {
+				if (this.#hostToolNameConflictsWithTool(name, tool, codex))
+					invalid(`Host tool "${name}" conflicts with an existing tool`);
+			}
+		}
+
+		assertOwned();
+		const previousHostToolNames = new Set(this.#hostToolNames);
+		if (previousHostToolNames.size === 0 && hostTools.length === 0) return;
+		const previousActiveToolNames = this.getActiveToolNames();
+		const previousHostTools = new Map<string, AgentTool>();
+		const previousHostToolsHidden = new Map<string, boolean>();
+		for (const name of previousHostToolNames) {
+			const previous = this.#toolRegistry.get(name);
+			if (previous) {
+				previousHostTools.set(name, previous);
+				previousHostToolsHidden.set(name, previous.hidden === true);
+			}
+			this.#toolRegistry.delete(name);
+		}
+		this.#hostToolNames.clear();
+
+		const nextHostToolByName = new Map<string, AgentTool>();
+		for (const tool of hostTools) {
+			const finalTool = (
+				this.#extensionRunner ? new ExtensionToolWrapper(tool, this.#extensionRunner) : tool
+			) as AgentTool;
+			this.#toolRegistry.set(finalTool.name, finalTool);
+			this.#hostToolNames.add(finalTool.name);
+			nextHostToolByName.set(finalTool.name, tool);
+		}
+
+		// Registry contents changed — invalidate discovery caches so the next lookup sees
+		// the new host tool set. (#applyActiveToolsByName also invalidates.)
+		this.#invalidateDiscoveryCaches();
+
+		const autoActivatedHostToolNames = hostTools
+			.filter(tool => !tool.hidden && !previousHostToolNames.has(tool.name))
+			.map(tool => tool.name);
+		const computeDesiredToolNames = (baseActiveToolNames: readonly string[]): string[] => {
+			const activeNonHostToolNames = baseActiveToolNames.filter(name => !previousHostToolNames.has(name));
+			const preservedHostToolNames = baseActiveToolNames.filter(name => {
+				if (!previousHostToolNames.has(name) || !this.#hostToolNames.has(name)) return false;
+				const nextTool = nextHostToolByName.get(name);
+				if (!nextTool) return false;
+				if (!nextTool.hidden) return true;
+				// A hidden replacement is only kept active when the prior active tool was
+				// itself hidden (i.e. explicitly activated), never from auto-activation.
+				return previousHostToolsHidden.get(name) === true;
+			});
+			return Array.from(
+				new Set([...activeNonHostToolNames, ...preservedHostToolNames, ...autoActivatedHostToolNames]),
+			);
+		};
+		const restorePreviousHostTools = (): void => {
+			for (const name of Array.from(this.#hostToolNames)) this.#toolRegistry.delete(name);
+			this.#hostToolNames.clear();
+			if (this.#isHostToolRefreshOwned(ownership)) {
+				for (const [name, tool] of previousHostTools) {
+					this.#toolRegistry.set(name, tool);
+					this.#hostToolNames.add(name);
+				}
+			}
+			this.#invalidateDiscoveryCaches();
+		};
+		const dropRetiredHostToolAdapters = (): void => {
+			if (
+				previousHostToolNames.size === 0 ||
+				!this.agent.state.tools.some(tool => previousHostToolNames.has(tool.name))
+			)
+				return;
+			try {
+				this.#setGuardedAgentTools(this.agent.state.tools.filter(tool => !previousHostToolNames.has(tool.name)));
+				this.#invalidateDiscoveryCaches();
+			} catch {}
+		};
+		const fence: SessionViewRestoreFence = {
+			isCurrent: () => this.#isHostToolRefreshOwned(ownership),
+			onApplied: () => {},
+		};
+		let explicitActiveToolSelectionGeneration = this.#explicitActiveToolSelectionGeneration;
+		let desiredToolNames = computeDesiredToolNames(previousActiveToolNames);
+		const rebaseOnExplicitSelection = (): boolean => {
+			if (explicitActiveToolSelectionGeneration === this.#explicitActiveToolSelectionGeneration) return false;
+			explicitActiveToolSelectionGeneration = this.#explicitActiveToolSelectionGeneration;
+			desiredToolNames = computeDesiredToolNames(this.getActiveToolNames());
+			return true;
+		};
+		try {
+			while (true) {
+				const attemptMcpCatalogGeneration = this.#mcpCatalogGeneration;
+				const applied = await this.#applyActiveToolsByName(desiredToolNames, {
+					fence,
+					explicitActiveToolSelectionGeneration,
+				});
+				if (applied !== undefined) return;
+				if (!this.#isHostToolRefreshOwned(ownership)) throw this.#hostToolRefreshOwnershipError();
+				if (rebaseOnExplicitSelection()) continue;
+				if (attemptMcpCatalogGeneration === this.#mcpCatalogGeneration)
+					throw Object.assign(new Error("Host tool refresh was superseded before it could be applied."), {
+						code: "resource_gone",
+					});
+				// The MCP catalog advanced while the base prompt was rebuilding. Wait for the
+				// admitted rebuild to settle, then retry against the latest MCP selection.
+				await this.#waitForAdmittedBaseSystemPromptRebuilds();
+				if (!this.#isHostToolRefreshOwned(ownership)) throw this.#hostToolRefreshOwnershipError();
+				if (rebaseOnExplicitSelection()) continue;
+				const nonMCPToolNames = desiredToolNames.filter(name => {
+					const tool = this.#toolRegistry.get(name.toLowerCase());
+					return tool === undefined || !isMCPBridgeTool(tool);
+				});
+				desiredToolNames = Array.from(new Set([...nonMCPToolNames, ...this.getSelectedMCPToolNames()]));
+			}
+		} catch (error) {
+			restorePreviousHostTools();
+			dropRetiredHostToolAdapters();
+			throw error;
+		}
+	}
+
 	async #hasActiveGjcSubskillTools(parent: string, sessionId: string | undefined): Promise<boolean> {
 		if (!parent.trim()) return false;
 		const cwd = this.sessionManager.getCwd();
@@ -18024,7 +18356,14 @@ export class AgentSession {
 		const reservedToolNames = Array.from(this.#toolRegistry.keys()).filter(
 			name => !this.#gjcSubskillToolNames.has(name),
 		);
-		const customTools = await loadActiveSubskillTools({ cwd, sessionId, parent, phase, reservedToolNames });
+		const customTools = await loadActiveSubskillTools({
+			cwd,
+			sessionId,
+			parent,
+			phase,
+			reservedToolNames,
+			includeProject: !this.sessionManager.isFilesystemConfined(),
+		});
 		const nextToolNames = customTools.map(tool => tool.name);
 		const uniqueToolNames = new Set(nextToolNames);
 		if (uniqueToolNames.size !== nextToolNames.length) {
@@ -18726,6 +19065,7 @@ export class AgentSession {
 				sessionId: this.sessionId,
 				skillName: skill.name,
 				args,
+				includeProject: !this.sessionManager.isFilesystemConfined(),
 			}),
 		);
 		assertPromptAdmission();
@@ -18736,6 +19076,7 @@ export class AgentSession {
 				subskillActivationSet: activation.activeSubskillsToPersist,
 				cwd: this.sessionManager.getCwd(),
 				sessionId: this.sessionId,
+				includeProject: !this.sessionManager.isFilesystemConfined(),
 			}),
 		);
 		assertPromptAdmission();
@@ -19199,7 +19540,7 @@ export class AgentSession {
 		}
 	}
 
-	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence): Promise<void> {
+	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence, skipConfirmedEmpty = false): Promise<void> {
 		if (this.#isDisposed || this.#sessionAdmissionClosing || (fence && !fence.isCurrent())) return;
 		const sessionId = this.sessionManager.getSessionId();
 		const promptGeneration = this.#promptGeneration;
@@ -19211,7 +19552,40 @@ export class AgentSession {
 				? activeSkillState.skill
 				: undefined;
 		let activeSkill = inMemoryActiveSkill;
+		let signatureBeforeRead: ActiveStateSignature | undefined;
 		if (!activeSkill) {
+			const identityGeneration = this.sessionManager.getSessionIdentityGeneration();
+			const confirmedEmpty = this.#workflowHydrationConfirmedEmpty;
+			if (
+				skipConfirmedEmpty &&
+				this.#workflowHydrationRetrySessionId !== sessionId &&
+				!this.#durableWorkflowSkillState &&
+				confirmedEmpty?.sessionId === sessionId &&
+				confirmedEmpty.identityGeneration === identityGeneration
+			) {
+				let currentSignature: ActiveStateSignature | undefined;
+				try {
+					currentSignature = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+				} catch {
+					currentSignature = undefined;
+				}
+				if (
+					this.#isDisposed ||
+					this.#sessionAdmissionClosing ||
+					this.sessionManager.getSessionId() !== sessionId ||
+					this.#promptGeneration !== promptGeneration ||
+					this.#activeSkillState !== activeSkillState
+				)
+					return;
+				if (currentSignature && activeStateSignaturesEqual(confirmedEmpty.durableSignature, currentSignature))
+					return;
+				this.#workflowHydrationConfirmedEmpty = undefined;
+			}
+			try {
+				signatureBeforeRead = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+			} catch {
+				signatureBeforeRead = undefined;
+			}
 			let retryHydration = false;
 			try {
 				const result = await readVisibleSkillActiveStateWithStatus(this.sessionManager.getCwd(), sessionId);
@@ -19252,11 +19626,13 @@ export class AgentSession {
 				return;
 			if (retryHydration && !activeSkill) {
 				this.#workflowHydrationRetrySessionId = sessionId;
+				this.#workflowHydrationConfirmedEmpty = undefined;
 				return;
 			}
 		}
 		this.#workflowHydrationRetrySessionId = undefined;
 		if (activeSkill && isCanonicalGjcWorkflowSkill(activeSkill.trim())) {
+			this.#workflowHydrationConfirmedEmpty = undefined;
 			if (!inMemoryActiveSkill) this.#durableWorkflowSkillState = { skill: activeSkill.trim(), sessionId };
 			if (fence) {
 				// Exact view restoration must join prompt rebuilding and fence its publication.
@@ -19275,8 +19651,34 @@ export class AgentSession {
 			} else {
 				this.#attachAskTool();
 			}
-		} else if (this.#durableWorkflowSkillState?.sessionId === sessionId) {
-			this.#durableWorkflowSkillState = undefined;
+		} else {
+			if (this.#durableWorkflowSkillState?.sessionId === sessionId) this.#durableWorkflowSkillState = undefined;
+			if (!inMemoryActiveSkill) {
+				let signatureAfterRead: ActiveStateSignature | undefined;
+				try {
+					signatureAfterRead = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+				} catch {
+					signatureAfterRead = undefined;
+				}
+				if (
+					signatureBeforeRead &&
+					signatureAfterRead &&
+					activeStateSignaturesEqual(signatureBeforeRead, signatureAfterRead) &&
+					!this.#isDisposed &&
+					!this.#sessionAdmissionClosing &&
+					this.sessionManager.getSessionId() === sessionId &&
+					this.#promptGeneration === promptGeneration &&
+					this.#activeSkillState === activeSkillState
+				) {
+					this.#workflowHydrationConfirmedEmpty = {
+						sessionId,
+						identityGeneration: this.sessionManager.getSessionIdentityGeneration(),
+						durableSignature: signatureBeforeRead,
+					};
+				} else {
+					this.#workflowHydrationConfirmedEmpty = undefined;
+				}
+			}
 		}
 	}
 
@@ -20094,6 +20496,9 @@ export class AgentSession {
 			includeTree = this.#cachedWorkspaceTree;
 		} else if (
 			!this.#skipIgnoreFiles &&
+			// The host walker opens a confined root by pathname, so a swapped directory could
+			// list outside it; a confined session gets no workspace tree.
+			!this.sessionManager.isFilesystemConfined() &&
 			(this.#pendingWorkspaceTreeRescope || Date.now() - this.#cachedWorkspaceTreeAt >= VOLATILE_TREE_TTL_MS)
 		) {
 			// A rescope retires the cached tree regardless of TTL, and must re-scan
@@ -20717,6 +21122,7 @@ export class AgentSession {
 			this.#durableWorkflowSkillState = undefined;
 		}
 		this.#activeSkillState = active ? { skill, sessionId } : undefined;
+		this.#workflowHydrationConfirmedEmpty = undefined;
 		if (active) {
 			if (!canonicalWorkflowSkill) await this.#attachAskToolIfWorkflowActive();
 			await this.refreshGjcSubskillTools();
@@ -21232,7 +21638,11 @@ export class AgentSession {
 							this.agent.setSystemPrompt(withOverlay);
 						}
 					}
-					const fileMentions = extractFileMentions(effectivePrompt);
+					// Mentions are read by pathname on the host after a realpath check; in a confined
+					// session the model reads mentioned files with its tools instead.
+					const fileMentions = this.sessionManager.isFilesystemConfined()
+						? []
+						: extractFileMentions(effectivePrompt);
 					if (fileMentions.length > 0) {
 						const cwd = this.sessionManager.getCwd();
 						// Collect resolved paths already shown (read or mentioned) in the
@@ -26079,6 +26489,8 @@ export class AgentSession {
 					undefined,
 					"copy-retain",
 					this.settings.get("sessionMemory.mode"),
+					undefined,
+					{ confined: previousManager.isFilesystemConfined() },
 				);
 				forkedManager.setRestartSeedProjectionPolicy(this.getSessionAgentDir(), this.#obfuscator);
 				let exactRetirement: PreparedExactMcpRetirement | undefined;
@@ -26096,6 +26508,7 @@ export class AgentSession {
 					exactRetirement = await this.#prepareExactMcpControlRetirement(previousManager.getSessionId(), true);
 					if (exactRetirement && !exactRetirement.canCommit())
 						throw new Error("Exact MCP control retirement changed before session adoption");
+					forkedManager.bindAgentSession();
 					this.sessionManager = forkedManager;
 					adopted = true;
 					if (!exactRetirement) revokeExactMcpControls(this);
@@ -28389,12 +28802,88 @@ export class AgentSession {
 		});
 	}
 
+	/**
+	 * Align one runtime role selector list with the configured durable role value
+	 * when both resolve to the same model chain.
+	 *
+	 * Role cycling republishes session-scope role overrides. When the durable role
+	 * map stores the same selection as a provider-qualified selector or as a
+	 * canonical (provider-coalescing) selector, publishing the runtime spelling
+	 * would leave an equivalent entry shadowing the configured one. Only a
+	 * semantically identical complete ordered chain is rewritten, evaluated under
+	 * the role consumer's resolution intent against the post-publication role map,
+	 * and it is rewritten to the configured value verbatim, so no provider pin is
+	 * invented from the currently selected variant, no synthesized comma-bearing id
+	 * can become another fallback chain, and members that do not resolve against
+	 * the current catalog stay verbatim for a later credential change. Resolution
+	 * applies the same usage-order preference as role-cycle candidate selection.
+	 */
+	#canonicalizeRuntimeRoleSelectors(
+		role: string,
+		value: ModelSelectorValue,
+		finalRoles: Readonly<Record<string, ModelSelectorValue>>,
+	): ModelSelectorValue {
+		const durable = this.settings.getGlobal("modelRoles")?.[role];
+		if (durable === undefined) return value;
+		const availableModels = this.#modelRegistry
+			.getAvailable(this.credentialSessionId)
+			.filter(model => !isImageOnlyModel(model));
+		const matchPreferences = { usageOrder: this.settings.getStorage()?.getModelUsageOrder() };
+		const finalRoleSettings = {
+			getModelRole: (target: string) => finalRoles[target],
+		};
+		// Use the same alias intent and resolution context (no session affinity) the role's
+		// actual consumer applies after publication. Session stickiness can pick a provider
+		// variant that the consumer would resolve differently, so it must not decide equivalence.
+		const aliasIntent = this.hasSessionAgentModelOverride(role)
+			? undefined
+			: this.#persistedModelProfileAliasIntent(role);
+		const resolveValue = (selector: ModelSelectorValue) =>
+			resolveModelRoleValue(selector, availableModels, {
+				settings: finalRoleSettings,
+				matchPreferences,
+				modelRegistry: this.#modelRegistry,
+				credentialSessionId: this.credentialSessionId,
+				...(aliasIntent ?? {}),
+			});
+		const sameResolution = (left: ResolvedModelRoleValue, right: ResolvedModelRoleValue): boolean => {
+			if (!left.model || !right.model) return false;
+			return (
+				left.model.provider === right.model.provider &&
+				left.model.id === right.model.id &&
+				left.explicitThinkingLevel === right.explicitThinkingLevel &&
+				(!left.explicitThinkingLevel || left.thinkingLevel === right.thinkingLevel)
+			);
+		};
+		// Preserve unresolved selector members for the equivalence check: an alias that does
+		// not resolve against the current role map is still meaningful fallback intent.
+		const expandMembers = (selector: ModelSelectorValue): string[] | undefined => {
+			const members: string[] = [];
+			for (const pattern of normalizeModelSelectorValue(selector)) {
+				const expanded = resolveConfiguredModelPatterns([pattern], finalRoleSettings);
+				if (expanded.length === 0) return undefined;
+				members.push(...expanded);
+			}
+			return members;
+		};
+		const runtimeMembers = expandMembers(value);
+		const durableMembers = expandMembers(durable);
+		if (!runtimeMembers || !durableMembers || runtimeMembers.length === 0) return value;
+		if (!sameResolution(resolveValue(value), resolveValue(durable))) return value;
+		if (runtimeMembers.length !== durableMembers.length) return value;
+		for (let index = 0; index < runtimeMembers.length; index++) {
+			if (!sameResolution(resolveValue(runtimeMembers[index]!), resolveValue(durableMembers[index]!))) return value;
+		}
+		return durable;
+	}
+
 	#publishDefaultModelSelection(
 		model: Model,
 		thinkingLevel: ThinkingLevel,
 		systemPrompt: string[] | undefined,
 		materialized: boolean,
 		recordUsage = true,
+		canonicalizeRoleOverrides = false,
 	): void {
 		this.#clearActiveRetryFallback();
 		// Concrete model selection clears session-scoped profile state (#5919).
@@ -28403,13 +28892,26 @@ export class AgentSession {
 		// is committed. Session ownership is captured in the promotion logic above.
 		this.#publishConcreteDefaultProfileState(materialized);
 		const roleOverrides = this.settings.getOverride("modelRoles");
-		if (roleOverrides && Object.hasOwn(roleOverrides, "default")) {
-			this.settings.override("modelRoles", {
-				...roleOverrides,
-				default:
-					this.settings.getGlobal("modelRoles")?.default ??
-					formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel),
-			});
+		if (roleOverrides && (canonicalizeRoleOverrides || Object.hasOwn(roleOverrides, "default"))) {
+			const published: Record<string, ModelSelectorValue> = {};
+			for (const [role, value] of Object.entries(roleOverrides)) {
+				published[role] =
+					role === "default"
+						? (this.settings.getGlobal("modelRoles")?.default ??
+							formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel))
+						: value;
+			}
+			if (canonicalizeRoleOverrides) {
+				const finalRoles: Record<string, ModelSelectorValue> = { ...this.settings.getModelRoles() };
+				if (Object.hasOwn(published, "default")) finalRoles.default = published.default!;
+				for (const [role, value] of Object.entries(roleOverrides)) {
+					if (role === "default") continue;
+					const canonical = this.#canonicalizeRuntimeRoleSelectors(role, value, finalRoles);
+					published[role] = canonical;
+					finalRoles[role] = canonical;
+				}
+			}
+			this.settings.override("modelRoles", published);
 		}
 		this.markUserModelSelection();
 		this.#unavailableModelProfile = undefined;
@@ -28728,6 +29230,7 @@ export class AgentSession {
 									preparedSystemPrompt,
 									materialized,
 									options?.recordUsage,
+									options?.roleCycle !== undefined,
 								);
 								for (const [role, selector] of requestedAssignments) {
 									if (role === "default") continue;
@@ -36257,6 +36760,10 @@ export class AgentSession {
 		const identityGeneration = manager.getSessionIdentityGeneration();
 		const generation = this.#sessionTransitionGeneration;
 		const cwd = manager.getCwd();
+		// A user `!` command in a confined session runs in the bash tool's sandbox;
+		// the executor refuses it where no sandbox exists.
+		const sandboxRoot = manager.isFilesystemConfined() ? cwd : undefined;
+		const confineNetworkMode = sandboxRoot ? (this.#confineNetworkMode ?? "none") : undefined;
 		const publishArtifact = manager.captureArtifactPublication();
 		const excludeFromContext = options?.excludeFromContext === true;
 		this.#markRetryReplayUnsafe();
@@ -36312,6 +36819,8 @@ export class AgentSession {
 				signal,
 				sessionKey: sessionId,
 				cwd,
+				sandboxRoot,
+				confineNetworkMode,
 				timeout: clampTimeout("bash") * 1000,
 				env: buildGjcRuntimeSessionEnv({
 					sessionFile: null,
@@ -36429,6 +36938,9 @@ export class AgentSession {
 		onChunk?: (chunk: string) => void,
 		options?: { excludeFromContext?: boolean; onPersisted?: () => void; signal?: AbortSignal },
 	): Promise<PythonResult> {
+		if (this.sessionManager.isFilesystemConfined()) {
+			throw new Error("Python is unavailable in a confined session because its kernel is not sandboxed.");
+		}
 		this.#assertRecoveryPublicationSafe();
 		const manager = this.sessionManager;
 		const sessionId = this.sessionId;
@@ -37900,6 +38412,33 @@ export class AgentSession {
 					return false;
 				}
 			}
+			// Tool wrappers were built for the current scope, so a switch must not
+			// cross between confined and ordinary transcripts, and a confined session
+			// never leaves its root: it keeps its cwd, so another root's transcript
+			// would collect this root's work. Checked before any session state
+			// changes, so a rejected switch needs no rollback.
+			const currentConfined = this.sessionManager.isFilesystemConfined();
+			if (currentConfined && !fs.existsSync(sessionPath)) {
+				throw new Error(`Cannot switch a confined session to ${sessionPath}: the transcript does not exist.`);
+			}
+			if (fs.existsSync(sessionPath)) {
+				const target = SessionManager.inspectTranscriptScope(sessionPath);
+				if (!target) throw new Error(`Could not read the filesystem scope of session ${sessionPath}`);
+				if (target.confined !== currentConfined) {
+					throw new Error(
+						`Cannot switch between confined and unconfined sessions: current is ${currentConfined ? "confined" : "unconfined"}, target is ${target.confined ? "confined" : "unconfined"}`,
+					);
+				}
+				const root = this.sessionManager.getCwd();
+				if (
+					currentConfined &&
+					(target.cwd === undefined || resolveEquivalentPath(target.cwd) !== resolveEquivalentPath(root))
+				) {
+					throw new Error(
+						`Cannot switch a session confined to ${printableRecordedPath(root)} to one confined to ${target.cwd === undefined ? "an unknown root" : printableRecordedPath(target.cwd)}.`,
+					);
+				}
+			}
 			options?.onTransitionMutationStarted?.();
 			assertAuditIdentity();
 
@@ -38189,8 +38728,22 @@ export class AgentSession {
 						force: true,
 					});
 				const settingsDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
+				// Profile materialization commits durable ownership and role settings
+				// first, then appends the matching session chain. A crash in that window
+				// leaves a "modelRoles" chain describing the pre-materialization default
+				// next to the already-committed settings. The settings write is the
+				// durable authority for that origin, so a mismatch means the persisted
+				// chain is stale and must not resume as the active model.
+				const persistedChainIsStale =
+					configuredDefaultChain?.origin === "modelRoles" &&
+					configuredDefaultChain.entries.length > 0 &&
+					settingsDefaultEntries.length > 0 &&
+					!util.isDeepStrictEqual([...configuredDefaultChain.entries], settingsDefaultEntries);
+				if (persistedChainIsStale && !this.#recoveryPublicationBlocked()) {
+					this.setConfiguredModelChain("default", settingsDefaultEntries, "modelRoles");
+				}
 				const defaultEntries =
-					resumeModelBehavior === "useCurrentDefault"
+					resumeModelBehavior === "useCurrentDefault" || persistedChainIsStale
 						? settingsDefaultEntries
 						: (configuredDefaultChain?.entries ??
 							(sessionContext.models.default ? [sessionContext.models.default] : []));

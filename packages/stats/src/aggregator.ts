@@ -10,6 +10,7 @@ import {
 	getCostTimeSeries,
 	getFailureReport,
 	getFileOffset,
+	getInitialPrefixStats,
 	getMessageById,
 	getMessageCount,
 	getModelPerformanceSeries,
@@ -40,6 +41,7 @@ import type { SyncWorkerRequest, SyncWorkerResponse } from "./sync-worker";
 import type {
 	BehaviorDashboardStats,
 	DashboardStats,
+	InitialPrefixStats,
 	MessageStats,
 	RequestDetails,
 	SessionOwnershipStats,
@@ -431,6 +433,12 @@ export async function getCostDashboardStats(range?: string | null): Promise<Pick
 	return {
 		costSeries: getCostTimeSeries(costSeriesDays, cutoff),
 	};
+}
+
+export async function getInitialPrefixDashboardStats(range?: string | null): Promise<InitialPrefixStats> {
+	await initDb();
+	const { cutoff } = getTimeRangeConfig(range);
+	return getInitialPrefixStats(cutoff ?? undefined);
 }
 export async function getRecentRequests(limit?: number): Promise<MessageStats[]> {
 	await initDb();
