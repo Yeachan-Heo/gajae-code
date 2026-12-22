@@ -259,7 +259,7 @@ mod unix {
 				let reason = match code {
 					libc::EACCES | libc::EPERM => "permission_denied",
 					libc::EROFS => "read_only",
-					// The volume lacks the exclusive or exchange rename publication needs.
+					// The volume cannot store the target's ACL or label.
 					libc::ENOTSUP => "unsupported",
 					_ => "io",
 				};
@@ -287,7 +287,7 @@ mod unix {
 	}
 
 	/// Owned descriptor closed on drop.
-	struct Fd(libc::c_int);
+	pub(super) struct Fd(pub(super) libc::c_int);
 
 	impl Fd {
 		const fn into_raw(self) -> libc::c_int {
@@ -568,18 +568,27 @@ mod unix {
 		)
 	}
 
-	/// Remove `name` from the private directory if it is the open file `staged`.
+	/// Whether `name` in `dir` is the open file `fd`.
+	fn names_open_file(dir: &Fd, name: &CString, fd: &Fd) -> bool {
+		// Read each time: writing to or emptying a file on FAT changes its number.
+		fstat(fd).is_ok_and(|stat| names_file(dir, name, stat_identity(&stat)))
+	}
+
+	/// Remove `name` from the private directory if it is the open file `staged`,
+	/// and report whether it was that file.
 	///
 	/// No system call unlinks by identity, so a name other writers use must
 	/// never be removed this way: the entry could be replaced after the check.
-	fn unlink_private(private: &PrivateDir<'_>, name: &CString, staged: &Fd) {
-		// The target's ACL, or an inherited one, may deny deletion.
+	fn unlink_private(private: &PrivateDir<'_>, name: &CString, staged: &Fd) -> bool {
+		if !names_open_file(&private.dir, name, staged) {
+			return false;
+		}
+		// The target's ACL may deny deletion.
 		#[cfg(target_os = "macos")]
 		let _ = FileAcl::clear(staged.0);
-		if fstat(staged).is_ok_and(|stat| names_file(&private.dir, name, stat_identity(&stat))) {
-			// SAFETY: the descriptor is live and name is NUL-terminated.
-			unsafe { libc::unlinkat(private.dir.0, name.as_ptr(), 0) };
-		}
+		// SAFETY: the descriptor is live and name is NUL-terminated.
+		unsafe { libc::unlinkat(private.dir.0, name.as_ptr(), 0) };
+		true
 	}
 
 	/// Rename an entry, replacing whatever the destination names.
@@ -600,7 +609,8 @@ mod unix {
 	///
 	/// Nobody else can look a name up in it, so a file staged there cannot be
 	/// opened before it carries its final access policy, and no other writer's
-	/// save lands on a name that is checked and then removed there.
+	/// save lands on a name that is checked and then removed there. On a volume
+	/// without permissions, such as exFAT, it is only a separate name.
 	struct PrivateDir<'a> {
 		parent: &'a Fd,
 		name:   CString,
@@ -631,7 +641,7 @@ mod unix {
 				// SAFETY: geteuid cannot fail.
 				if fstat(&private.dir)?.st_uid != unsafe { libc::geteuid() } {
 					return Err(ConfineError::Io(io::Error::other(
-						"the private staging directory was replaced",
+						"the staging directory does not belong to the current user",
 					)));
 				}
 				// A macOS ACL entry inherited from the parent grants access whatever the
@@ -847,7 +857,7 @@ mod unix {
 		}
 		#[cfg(test)]
 		before_publish();
-		if !names_file(dir, name, stat_identity(&fstat(staged)?)) {
+		if !names_open_file(dir, name, staged) {
 			return Err(ConfineError::Io(io::Error::other(
 				"staging entry was replaced before publication; refusing to publish a different file",
 			)));
@@ -898,7 +908,7 @@ mod unix {
 			set_mode(&staged, mode)?;
 			target.acl.apply(staged.0).map_err(ConfineError::Io)?;
 			finish_staging(&private.dir, leaf, &staged)?;
-			if !names_file(dir, leaf, stat_identity(&fstat(&target.file)?)) {
+			if !names_open_file(dir, leaf, &target.file) {
 				return Err(ConfineError::Io(io::Error::other(
 					"destination was replaced while staging; refusing to overwrite a different file",
 				)));
@@ -917,36 +927,55 @@ mod unix {
 	/// the name holds is first moved where it can be checked and removed safely,
 	/// and moved back when it is not the staged file.
 	fn discard_staged(dir: &Fd, tmp: &CString, staged: &Fd) -> Result<(), ConfineError> {
-		// A full volume may have no room for the directory while the bytes remain.
-		// SAFETY: staged is live and was never published.
-		unsafe { libc::ftruncate(staged.0, 0) };
-		if !names_file(dir, tmp, stat_identity(&fstat(staged)?)) {
+		if !names_open_file(dir, tmp, staged) {
 			return Ok(());
 		}
-		// An inherited ACL may deny moving or removing the file.
+		// A full volume may have no room for the directory while the bytes remain,
+		// and APFS frees them only once the change is synced.
+		// SAFETY: staged is live and was never published.
+		unsafe {
+			libc::ftruncate(staged.0, 0);
+			libc::fsync(staged.0);
+		}
+		// An inherited ACL may deny moving the file.
 		#[cfg(target_os = "macos")]
 		let _ = FileAcl::clear(staged.0);
 		let private = PrivateDir::create(dir, tmp)?;
 		#[cfg(test)]
 		before_discard();
 		rename_into(dir, tmp, &private.dir, tmp)?;
-		if names_file(&private.dir, tmp, stat_identity(&fstat(staged)?)) {
-			unlink_private(&private, tmp, staged);
+		if unlink_private(&private, tmp, staged) {
 			return Ok(());
 		}
-		rename_noreplace(&private.dir, tmp, dir, tmp)
+		rename_if_absent(&private.dir, tmp, dir, tmp)
 			.map_err(|_| ConfineError::Indeterminate(private.describe(tmp)))
 	}
 
-	/// Give the staged file `tmp` the name `leaf`, which must not exist.
-	fn publish_new(dir: &Fd, tmp: &CString, leaf: &CString) -> Result<(), ConfineError> {
-		match rename_noreplace(dir, tmp, dir, leaf) {
-			Err(ConfineError::Io(err)) if err.raw_os_error() == Some(libc::ENOTSUP) => {},
-			result => return result,
+	/// Rename an entry to a name that must not exist.
+	fn rename_if_absent(
+		from_dir: &Fd,
+		from: &CString,
+		to_dir: &Fd,
+		to: &CString,
+	) -> Result<(), ConfineError> {
+		match rename_noreplace(from_dir, from, to_dir, to) {
+			Err(ConfineError::Io(err)) if err.raw_os_error() == Some(libc::ENOTSUP) => {
+				checked_rename(from_dir, from, to_dir, to)
+			},
+			result => result,
 		}
-		// exFAT and others have no exclusive rename.
-		match lstat_at(dir, leaf) {
-			Err(ConfineError::NotFound) => rename_into(dir, tmp, dir, leaf),
+	}
+
+	/// [`rename_if_absent`] for a volume without an exclusive rename, such as
+	/// exFAT: a file created between the check and the rename is overwritten.
+	pub(super) fn checked_rename(
+		from_dir: &Fd,
+		from: &CString,
+		to_dir: &Fd,
+		to: &CString,
+	) -> Result<(), ConfineError> {
+		match lstat_at(to_dir, to) {
+			Err(ConfineError::NotFound) => rename_into(from_dir, from, to_dir, to),
 			Err(error) => Err(error),
 			Ok(_) => Err(ConfineError::Io(io::Error::from_raw_os_error(libc::EEXIST))),
 		}
@@ -964,7 +993,7 @@ mod unix {
 			};
 			let result = write_all(&staged, data)
 				.and_then(|()| finish_staging(dir, &tmp, &staged))
-				.and_then(|()| publish_new(dir, &tmp, leaf));
+				.and_then(|()| rename_if_absent(dir, &tmp, dir, leaf));
 			let Err(error) = result else {
 				return Ok(());
 			};
@@ -1206,7 +1235,7 @@ pub(crate) mod tests {
 		})
 	}
 
-	/// Staged and displaced files: beside the target, or in a private directory
+	/// Staged files: beside the target, or in a private directory
 	/// there.
 	pub fn staging_entries(root: &Path) -> Vec<PathBuf> {
 		let list = |dir: &Path| -> Vec<PathBuf> {
@@ -1253,7 +1282,7 @@ pub(crate) mod tests {
 			.expect_err("concurrent replacement must fail publication");
 		assert!(reason(err).contains("replaced while staging"));
 		assert_eq!(fs::read_to_string(&target).expect("read concurrent target"), "concurrent");
-		assert!(staging_entries(root.path()).is_empty(), "the rolled-back staged file is removed");
+		assert!(staging_entries(root.path()).is_empty(), "the staged file is removed");
 	}
 
 	#[test]
@@ -1282,6 +1311,27 @@ pub(crate) mod tests {
 		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
 			.expect_err("concurrent creation must fail publication");
 		assert_eq!(fs::read_to_string(&target).expect("read concurrent target"), "concurrent");
+		assert!(staging_entries(root.path()).is_empty(), "the staged file is removed");
+	}
+
+	#[test]
+	fn checked_rename_moves_only_to_a_free_name() {
+		use std::os::fd::IntoRawFd;
+		let root = Root::new();
+		let dir = unix::Fd(
+			fs::File::open(root.path())
+				.expect("open root")
+				.into_raw_fd(),
+		);
+		fs::write(root.path().join("staged"), "new").expect("write staged");
+		fs::write(root.path().join("taken"), "old").expect("write taken");
+		let rename =
+			|to: &std::ffi::CStr| unix::checked_rename(&dir, &c"staged".into(), &dir, &to.into());
+		rename(c"taken").expect_err("an existing file is kept");
+		assert_eq!(fs::read_to_string(root.path().join("taken")).expect("read taken"), "old");
+		rename(c"free").expect("rename to a free name");
+		assert_eq!(fs::read_to_string(root.path().join("free")).expect("read free"), "new");
+		assert!(!root.path().join("staged").exists());
 	}
 
 	#[test]
@@ -1442,8 +1492,11 @@ pub(crate) mod tests {
 			return;
 		}
 
+		let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+		let (before_mode, before_write) = (calls.clone(), calls.clone());
 		let expected = target_acl.clone();
 		unix::set_before_mode_hook(Box::new(move |fd| {
+			before_mode.set(before_mode.get() + 1);
 			assert_eq!(
 				fd_xattr(fd, ACCESS).expect("read staged ACL"),
 				Some(expected),
@@ -1453,6 +1506,7 @@ pub(crate) mod tests {
 		}));
 		let expected = target_acl.clone();
 		unix::set_before_write_hook(Box::new(move |fd| {
+			before_write.set(before_write.get() + 1);
 			assert_eq!(
 				fd_xattr(fd, ACCESS).expect("read staged ACL"),
 				Some(expected),
@@ -1468,6 +1522,7 @@ pub(crate) mod tests {
 			.expect("atomic replace with inherited default ACL");
 		assert_eq!(fs::read_to_string(&target).expect("read target"), "new");
 		assert_eq!(linux_xattr(&target, ACCESS).expect("read ACL"), Some(target_acl));
+		assert_eq!(calls.get(), 2, "both hooks must run");
 	}
 
 	/// Number of entries in the extended ACL of `fd`.

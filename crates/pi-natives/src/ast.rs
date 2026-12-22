@@ -1763,30 +1763,6 @@ mod tests {
 	}
 
 	#[cfg(target_os = "linux")]
-	fn fd_xattr(fd: libc::c_int, name: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
-		use std::ffi::CString;
-		let cname = CString::new(name).map_err(std::io::Error::other)?;
-		// SAFETY: fd is live, name is NUL-terminated, and null/0 is a size query.
-		let size = unsafe { libc::fgetxattr(fd, cname.as_ptr(), std::ptr::null_mut(), 0) };
-		if size < 0 {
-			let err = std::io::Error::last_os_error();
-			return match err.raw_os_error() {
-				Some(libc::ENODATA) => Ok(None),
-				_ => Err(err),
-			};
-		}
-		let mut value = vec![0u8; usize::try_from(size).map_err(std::io::Error::other)?];
-		// SAFETY: fd is live, name is NUL-terminated, and value is writable.
-		let read =
-			unsafe { libc::fgetxattr(fd, cname.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
-		if read < 0 {
-			return Err(std::io::Error::last_os_error());
-		}
-		value.truncate(read as usize);
-		Ok(Some(value))
-	}
-
-	#[cfg(target_os = "linux")]
 	fn set_linux_xattr(path: &Path, name: &[u8], value: &[u8]) -> std::io::Result<()> {
 		use std::{ffi::CString, os::unix::ffi::OsStrExt};
 		let path = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
