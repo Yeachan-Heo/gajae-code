@@ -13659,6 +13659,48 @@ describe("ModelRegistry config reload", () => {
 		}
 	});
 
+	test("keeps legacy originless credentials when a provider entry configures no endpoint", async () => {
+		const providerId = "anthropic";
+		const overrideModelsPath = path.join(tempDir, "models-overrides-only.json");
+		const overrideConfig = {
+			providers: {
+				[providerId]: {
+					api: "anthropic-messages",
+					modelOverrides: { "claude-sonnet-4-5": { name: "Legacy sign-in" } },
+				},
+			},
+		};
+		await Bun.write(overrideModelsPath, JSON.stringify(overrideConfig));
+		// A pre-origin sign-in has no origin binding. Without a configured endpoint it resolves
+		// against the provider's built-in default, which a models.yml edit cannot move, so the
+		// upgrade must not quarantine it.
+		await authStorage.set(providerId, {
+			type: "oauth",
+			access: "legacy-originless-access",
+			refresh: "legacy-originless-refresh",
+			expires: Date.now() + 3_600_000,
+		});
+		const overrideRegistry = new ModelRegistry(authStorage, overrideModelsPath, undefined, {
+			automaticRefresh: false,
+		});
+		try {
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(false);
+			await expect(overrideRegistry.getApiKeyForProvider(providerId)).resolves.toBe("legacy-originless-access");
+			await expect(authStorage.peekApiKey(providerId, { baseUrl: "https://api.anthropic.com" })).resolves.toBe(
+				"legacy-originless-access",
+			);
+
+			// Configuring an endpoint makes the same row ambiguous again: it fails closed until rebound.
+			Object.assign(overrideConfig.providers[providerId], { baseUrl: "https://api.anthropic.com" });
+			await Bun.write(overrideModelsPath, JSON.stringify(overrideConfig));
+			await overrideRegistry.refreshStatic({ force: true });
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(true);
+			await expect(overrideRegistry.getApiKeyForProvider(providerId)).resolves.toBeUndefined();
+		} finally {
+			await overrideRegistry.dispose();
+		}
+	});
+
 	test("quarantines an originless legacy row when a pre-pinned startup suppresses a literal key at a moved endpoint", async () => {
 		const providerId = "pinned-literal-move";
 		const movedUrl = "https://moved-pinned.example/v1";

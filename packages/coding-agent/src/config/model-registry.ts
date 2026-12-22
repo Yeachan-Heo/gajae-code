@@ -174,6 +174,12 @@ const GENERATED_AUTH_HEADER = Symbol("generated-auth-header");
  * value), OAuth providers, and providers with no literal config key. `auth: none` providers are
  * included when they route through the keyless `openaiCompat` proxy: that path is optional-auth,
  * so a stored row is resolved for the configured compatibility endpoint when one exists.
+ *
+ * An entry that sets no endpoint is not endpoint-owned: its stored rows resolve against the
+ * provider's built-in default origin, which a models.yml edit cannot move. Only a configured
+ * `baseUrl` (or `openaiCompat.baseUrl`) can make an originless row ambiguous, so entries that
+ * carry nothing but `modelOverrides`, `headers`, `compat`, or `cacheRetention` must keep their
+ * legacy sign-ins usable after an upgrade (#8202).
  */
 function endpointOwnedCredentialProviderIds(
 	providers: ModelsConfig["providers"],
@@ -186,6 +192,9 @@ function endpointOwnedCredentialProviderIds(
 			if ((config.apiKey || config.openaiCompat?.apiKey) && !credentialPinSuppressesConfigKey(provider)) {
 				return false;
 			}
+			// An endpoint move always writes a `baseUrl`, so an entry without one cannot be the
+			// aftermath of an interrupted move: its originless rows belong to the default endpoint.
+			if (config.baseUrl === undefined && config.openaiCompat?.baseUrl === undefined) return false;
 			if (config.auth !== "none") return true;
 			// The keyless `openaiCompat` path adds the provider to optional auth, so an originless
 			// stored row would be dispatched to the compatibility endpoint. An `openaiCompat.apiKeyEnv`

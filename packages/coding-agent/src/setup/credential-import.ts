@@ -112,7 +112,7 @@ export interface DiscoveryOptions {
 	 * stop (the default kills `security`) when it aborts.
 	 */
 	readClaudeKeychain?: (signal?: AbortSignal) => Promise<string | null>;
-	/** ABSOLUTE Kiro CLI data.sqlite3 override, primarily for tests and embedders. */
+	/** Absolute Kiro CLI data.sqlite3 override, primarily for tests and embedders. */
 	kiroCliDatabasePath?: string;
 	/**
 	 * Effective Anthropic credential destination (for example from models.yml precedence).
