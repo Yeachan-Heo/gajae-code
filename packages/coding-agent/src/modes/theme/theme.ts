@@ -161,6 +161,7 @@ export type SymbolKey =
 	| "thinking.high"
 	| "thinking.xhigh"
 	| "thinking.max"
+	| "thinking.persistent"
 	// Checkboxes
 	| "checkbox.checked"
 	| "checkbox.unchecked"
@@ -327,6 +328,7 @@ const UNICODE_SYMBOLS: SymbolMap = {
 	"thinking.high": "◕ high",
 	"thinking.xhigh": "◉ xhigh",
 	"thinking.max": "◉ max",
+	"thinking.persistent": "◉ 24h",
 	// Checkboxes
 	"checkbox.checked": "☑",
 	"checkbox.unchecked": "☐",
@@ -580,6 +582,7 @@ const NERD_SYMBOLS: SymbolMap = {
 	// pick: 🧠 xhi | alt:  xhi  xhi
 	"thinking.xhigh": "\u{F06D} xhi",
 	"thinking.max": "\u{F06D} max",
+	"thinking.persistent": "\u{F06D} 24h",
 	// Checkboxes
 	// pick:  | alt:  
 	"checkbox.checked": "\uf14a",
@@ -753,6 +756,7 @@ const ASCII_SYMBOLS: SymbolMap = {
 	"thinking.high": "[high]",
 	"thinking.xhigh": "[xhi]",
 	"thinking.max": "[max]",
+	"thinking.persistent": "[24h]",
 	// Checkboxes
 	"checkbox.checked": "[x]",
 	"checkbox.unchecked": "[ ]",
@@ -1268,6 +1272,7 @@ export class Theme {
 	#fgColors: Record<ThemeColor, string>;
 	#bgColors: Record<ThemeBg, string>;
 	#symbols: SymbolMap;
+	readonly cursorOverride: string | undefined;
 	#svgPalette: Readonly<Record<string, string>>;
 
 	constructor(
@@ -1295,6 +1300,7 @@ export class Theme {
 			this.#bgColors[key] = bgAnsi(value, mode);
 		}
 		// Build symbol map from preset + overrides
+		this.cursorOverride = symbolOverrides["nav.cursor"];
 		const baseSymbols = SYMBOL_PRESETS[symbolPreset];
 		this.#symbols = { ...baseSymbols };
 		for (const [key, value] of Object.entries(symbolOverrides)) {
@@ -1373,6 +1379,7 @@ export class Theme {
 				return (str: string) => this.fg("thinkingHigh", str);
 			case "xhigh":
 			case "max":
+			case "persistent":
 				return (str: string) => this.fg("thinkingXhigh", str);
 			default:
 				return (str: string) => this.fg("thinkingOff", str);
@@ -1547,6 +1554,7 @@ export class Theme {
 			high: this.#symbols["thinking.high"],
 			xhigh: this.#symbols["thinking.xhigh"],
 			max: this.#symbols["thinking.max"],
+			persistent: this.#symbols["thinking.persistent"],
 		};
 	}
 

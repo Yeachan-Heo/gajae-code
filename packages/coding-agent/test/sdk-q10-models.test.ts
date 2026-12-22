@@ -54,6 +54,32 @@ describe("Q10 model projection", () => {
 		});
 	});
 
+	it("accepts an opt-in persistent level outside the standard depth bounds", () => {
+		const persistentModel = model({
+			id: "gpt-6.3-astra",
+			provider: "openai",
+			api: "openai-responses",
+			thinking: {
+				mode: "effort",
+				minLevel: Effort.Low,
+				maxLevel: Effort.Max,
+				levels: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max, Effort.Persistent],
+			},
+		});
+
+		const row = projectQ10Models({ models: [persistentModel] })[0];
+		expect(row?.thinking.validLevels).toEqual([
+			ThinkingLevel.Off,
+			Effort.Low,
+			Effort.Medium,
+			Effort.High,
+			Effort.XHigh,
+			Effort.Max,
+			Effort.Persistent,
+		]);
+		expect(row?.thinking.maxLevel).toBe(Effort.Max);
+	});
+
 	it("projects the exact public rows without leaking model internals", () => {
 		const source = model({
 			thinking: { ...thinking, levels: [Effort.Low, Effort.Medium, Effort.High] },

@@ -133,6 +133,8 @@ import type {
 } from "@gajae-code/ai/core";
 import {
 	classifyContextOverflow,
+	codexToolCanonicalName,
+	codexToolWireName,
 	getSupportedEfforts,
 	isContextOverflow,
 	isFastModeEffectiveForProvider,
@@ -152,6 +154,7 @@ import {
 } from "@gajae-code/ai/core";
 import { clearAnthropicFastModeFallback, normalizeAnthropicBaseUrl } from "@gajae-code/ai/providers/anthropic";
 import { isExplicitCodexTerminalVeto } from "@gajae-code/ai/providers/openai-codex-responses";
+import { resolveReservedToolNames } from "@gajae-code/ai/providers/openai-responses";
 import type { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import {
 	type AuthDisposition,
@@ -538,6 +541,7 @@ import { omitPluginMcpNameShadows, retainPluginMcpMandatoryNames } from "../runt
 import { type ExactMcpControls, getExactMcpControls, revokeExactMcpControls } from "../runtime-mcp/redaction";
 import type { MCPServerConfig } from "../runtime-mcp/types";
 import type { NotificationSessionController } from "../sdk/bus/session-control";
+import { hostToolNameValidationError } from "../sdk/host/host-tools";
 import { buildSyntheticModelId, syntheticNamespaceCollision } from "../sdk/model-profile-model";
 import { sanitizePromptFailure } from "../sdk/prompt-failure";
 import { obfuscateMessages, type SecretObfuscator } from "../secrets/obfuscator";
@@ -3263,6 +3267,14 @@ interface SessionViewRestoreFence {
 	onApplied: () => void;
 }
 
+interface HostToolRefreshOwnership {
+	readonly sessionTransitionGeneration: number;
+	readonly sessionId: string;
+	readonly sessionFile: string | undefined;
+	readonly sessionIdentityGeneration: number;
+	readonly isCurrent?: () => boolean;
+}
+
 /**
  * An entry states its transport with `type`, or implies it: a `command` entry is
  * stdio and a `url` entry is http. Only the discriminator is read — the command
@@ -5440,6 +5452,8 @@ export class AgentSession {
 	#discoverableToolAllowedNames: ReadonlySet<string> | undefined;
 	#gjcSubskillToolNames = new Set<string>();
 	#gjcSubskillToolSignature: string | undefined;
+	#hostToolNames = new Set<string>();
+	#hostToolRefreshTail: Promise<void> = Promise.resolve();
 	#defaultSelectedMCPServerNames = new Set<string>();
 	#defaultSelectedMCPToolNames = new Set<string>();
 	#defaultSelectedConventionalMCPToolNames = new Set<string>();
@@ -15756,6 +15770,20 @@ export class AgentSession {
 		await this.#agentEndHandlingPromise;
 	}
 
+	/**
+	 * Cancel and settle this session's owned async jobs before a caller snapshots the
+	 * shared workspace. Without this a `task` job started with `await: false` can keep
+	 * writing into the captured scope after the snapshot reads it, so the artifact would
+	 * omit final edits. Returns false when settlement could not be proven; the caller
+	 * must then report its snapshot as incomplete.
+	 */
+	async settleOwnedJobsForWorkspaceSnapshot(): Promise<boolean> {
+		const manager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
+		const ownerId = this.#agentId;
+		if (!manager || !ownerId) return true;
+		return manager.cancelAndSettleOwnerJobs(ownerId);
+	}
+
 	async drainAsyncJobDeliveriesForAcp(options?: { timeoutMs?: number }): Promise<boolean> {
 		const manager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
 		if (!manager) return false;
@@ -16958,6 +16986,13 @@ export class AgentSession {
 	}
 
 	async #syncEditToolModeAfterModelChange(_previousEditMode: EditMode): Promise<void> {
+		const reservedByModel = this.#reservedToolNamesForModel();
+		const omittedHostTools = Array.from(this.#hostToolNames).filter(name => reservedByModel.has(name));
+		if (omittedHostTools.length > 0)
+			logger.warn("SDK host tools are reserved by the active model provider and will be omitted", {
+				model: this.model ? `${this.model.provider}/${this.model.id}` : undefined,
+				tools: omittedHostTools,
+			});
 		if (this.getActiveToolNames().includes("edit")) await this.refreshBaseSystemPrompt();
 	}
 
@@ -18017,6 +18052,234 @@ export class AgentSession {
 					? this.#committedExplicitMCPToolSelectionPersistsForContext
 					: hasPersistedMCPToolSelection),
 		});
+	}
+
+	#reservedToolNamesForModel(): ReadonlySet<string> {
+		const model = this.model;
+		if (!model) return new Set();
+		if (model.api !== "openai-responses") return new Set();
+		return new Set(resolveReservedToolNames(model as Model<"openai-responses">));
+	}
+
+	#captureHostToolRefreshOwnership(options?: { isCurrent?: () => boolean }): HostToolRefreshOwnership {
+		return {
+			sessionTransitionGeneration: this.#sessionTransitionGeneration,
+			sessionId: this.sessionManager.getSessionId(),
+			sessionFile: this.sessionManager.getSessionFile(),
+			sessionIdentityGeneration: this.sessionManager.getSessionIdentityGeneration(),
+			...(options?.isCurrent ? { isCurrent: options.isCurrent } : {}),
+		};
+	}
+
+	#isHostToolRefreshOwned(ownership: HostToolRefreshOwnership): boolean {
+		if (
+			this.#isDisposed ||
+			this.#disposeAbortController.signal.aborted ||
+			this.#sessionAdmissionClosing ||
+			this.#sessionAdmissionClosed ||
+			this.#recoveryPublicationBlocked()
+		)
+			return false;
+		if (ownership.isCurrent) {
+			try {
+				if (!ownership.isCurrent()) return false;
+			} catch {
+				return false;
+			}
+		}
+		return (
+			this.#sessionTransitionGeneration === ownership.sessionTransitionGeneration &&
+			this.sessionManager.getSessionId() === ownership.sessionId &&
+			this.sessionManager.getSessionFile() === ownership.sessionFile &&
+			this.sessionManager.getSessionIdentityGeneration() === ownership.sessionIdentityGeneration
+		);
+	}
+
+	#hostToolRefreshOwnershipError(): Error & { code: string } {
+		const code =
+			this.#isDisposed || this.#sessionAdmissionClosing || this.#sessionAdmissionClosed
+				? "cancelled"
+				: "resource_gone";
+		return Object.assign(new Error("Host tool refresh was superseded by a session change."), { code });
+	}
+
+	#hostToolNameConflictsWithTool(name: string, tool: AgentTool, codex: boolean): boolean {
+		const toolNames = new Set<string>([tool.name.toLowerCase()]);
+		if (tool.customWireName) toolNames.add(tool.customWireName.toLowerCase());
+		if (!codex) return toolNames.has(name);
+		const hostNames = new Set<string>([name]);
+		const hostWireName = codexToolWireName(name);
+		hostNames.add(hostWireName);
+		hostNames.add(codexToolCanonicalName(hostWireName));
+		hostNames.add(codexToolCanonicalName(name));
+		const expandedToolNames = new Set<string>();
+		for (const candidate of toolNames) {
+			expandedToolNames.add(candidate);
+			const wireName = codexToolWireName(candidate);
+			expandedToolNames.add(wireName);
+			expandedToolNames.add(codexToolCanonicalName(wireName));
+			expandedToolNames.add(codexToolCanonicalName(candidate));
+		}
+		for (const candidate of hostNames) if (expandedToolNames.has(candidate)) return true;
+		return false;
+	}
+
+	/**
+	 * Replace SDK host-owned tools and refresh the active tool set before the next model call.
+	 */
+	async refreshHostTools(hostTools: readonly AgentTool[], options?: { isCurrent?: () => boolean }): Promise<void> {
+		const ownership = this.#captureHostToolRefreshOwnership(options);
+		const refresh = this.#hostToolRefreshTail.then(() => this.#refreshHostToolsNow(hostTools, ownership));
+		this.#hostToolRefreshTail = refresh.catch(() => undefined);
+		await refresh;
+	}
+
+	async #refreshHostToolsNow(hostTools: readonly AgentTool[], ownership: HostToolRefreshOwnership): Promise<void> {
+		const assertOwned = (): void => {
+			if (!this.#isHostToolRefreshOwned(ownership)) throw this.#hostToolRefreshOwnershipError();
+		};
+		assertOwned();
+		const nextToolNames = hostTools.map(tool => tool.name);
+		const invalid = (message: string): never => {
+			throw Object.assign(new Error(message), { code: "invalid_input" });
+		};
+		for (const name of nextToolNames) {
+			const nameError = hostToolNameValidationError(name, "Host tool names");
+			if (nameError) invalid(nameError);
+			if (name.trim() !== name) invalid(`Host tool names must not have surrounding whitespace: ${name}`);
+		}
+		const uniqueToolNames = new Set(nextToolNames);
+		if (uniqueToolNames.size !== nextToolNames.length) invalid("Host tool names must be unique");
+		if (uniqueToolNames.has("ask")) invalid('Host tool "ask" is reserved and cannot be supplied by the host');
+		const nonHostTools = Array.from(this.#toolRegistry.values()).filter(tool => !this.#hostToolNames.has(tool.name));
+		const reservedByModel = this.#reservedToolNamesForModel();
+		const codex = this.model?.api === "openai-codex-responses";
+		for (const name of uniqueToolNames) {
+			if (reservedByModel.has(name)) invalid(`Host tool "${name}" is reserved by the active model provider`);
+			if (codex) {
+				const wireName = codexToolWireName(name);
+				const canonicalName = codexToolCanonicalName(wireName);
+				if (canonicalName !== name)
+					invalid(`Host tool "${name}" conflicts with the Codex wire name for "${canonicalName}"`);
+			}
+			for (const tool of nonHostTools) {
+				if (this.#hostToolNameConflictsWithTool(name, tool, codex))
+					invalid(`Host tool "${name}" conflicts with an existing tool`);
+			}
+		}
+
+		assertOwned();
+		const previousHostToolNames = new Set(this.#hostToolNames);
+		if (previousHostToolNames.size === 0 && hostTools.length === 0) return;
+		const previousActiveToolNames = this.getActiveToolNames();
+		const previousHostTools = new Map<string, AgentTool>();
+		const previousHostToolsHidden = new Map<string, boolean>();
+		for (const name of previousHostToolNames) {
+			const previous = this.#toolRegistry.get(name);
+			if (previous) {
+				previousHostTools.set(name, previous);
+				previousHostToolsHidden.set(name, previous.hidden === true);
+			}
+			this.#toolRegistry.delete(name);
+		}
+		this.#hostToolNames.clear();
+
+		const nextHostToolByName = new Map<string, AgentTool>();
+		for (const tool of hostTools) {
+			const finalTool = (
+				this.#extensionRunner ? new ExtensionToolWrapper(tool, this.#extensionRunner) : tool
+			) as AgentTool;
+			this.#toolRegistry.set(finalTool.name, finalTool);
+			this.#hostToolNames.add(finalTool.name);
+			nextHostToolByName.set(finalTool.name, tool);
+		}
+
+		// Registry contents changed — invalidate discovery caches so the next lookup sees
+		// the new host tool set. (#applyActiveToolsByName also invalidates.)
+		this.#invalidateDiscoveryCaches();
+
+		const autoActivatedHostToolNames = hostTools
+			.filter(tool => !tool.hidden && !previousHostToolNames.has(tool.name))
+			.map(tool => tool.name);
+		const computeDesiredToolNames = (baseActiveToolNames: readonly string[]): string[] => {
+			const activeNonHostToolNames = baseActiveToolNames.filter(name => !previousHostToolNames.has(name));
+			const preservedHostToolNames = baseActiveToolNames.filter(name => {
+				if (!previousHostToolNames.has(name) || !this.#hostToolNames.has(name)) return false;
+				const nextTool = nextHostToolByName.get(name);
+				if (!nextTool) return false;
+				if (!nextTool.hidden) return true;
+				// A hidden replacement is only kept active when the prior active tool was
+				// itself hidden (i.e. explicitly activated), never from auto-activation.
+				return previousHostToolsHidden.get(name) === true;
+			});
+			return Array.from(
+				new Set([...activeNonHostToolNames, ...preservedHostToolNames, ...autoActivatedHostToolNames]),
+			);
+		};
+		const restorePreviousHostTools = (): void => {
+			for (const name of Array.from(this.#hostToolNames)) this.#toolRegistry.delete(name);
+			this.#hostToolNames.clear();
+			if (this.#isHostToolRefreshOwned(ownership)) {
+				for (const [name, tool] of previousHostTools) {
+					this.#toolRegistry.set(name, tool);
+					this.#hostToolNames.add(name);
+				}
+			}
+			this.#invalidateDiscoveryCaches();
+		};
+		const dropRetiredHostToolAdapters = (): void => {
+			if (
+				previousHostToolNames.size === 0 ||
+				!this.agent.state.tools.some(tool => previousHostToolNames.has(tool.name))
+			)
+				return;
+			try {
+				this.#setGuardedAgentTools(this.agent.state.tools.filter(tool => !previousHostToolNames.has(tool.name)));
+				this.#invalidateDiscoveryCaches();
+			} catch {}
+		};
+		const fence: SessionViewRestoreFence = {
+			isCurrent: () => this.#isHostToolRefreshOwned(ownership),
+			onApplied: () => {},
+		};
+		let explicitActiveToolSelectionGeneration = this.#explicitActiveToolSelectionGeneration;
+		let desiredToolNames = computeDesiredToolNames(previousActiveToolNames);
+		const rebaseOnExplicitSelection = (): boolean => {
+			if (explicitActiveToolSelectionGeneration === this.#explicitActiveToolSelectionGeneration) return false;
+			explicitActiveToolSelectionGeneration = this.#explicitActiveToolSelectionGeneration;
+			desiredToolNames = computeDesiredToolNames(this.getActiveToolNames());
+			return true;
+		};
+		try {
+			while (true) {
+				const attemptMcpCatalogGeneration = this.#mcpCatalogGeneration;
+				const applied = await this.#applyActiveToolsByName(desiredToolNames, {
+					fence,
+					explicitActiveToolSelectionGeneration,
+				});
+				if (applied !== undefined) return;
+				if (!this.#isHostToolRefreshOwned(ownership)) throw this.#hostToolRefreshOwnershipError();
+				if (rebaseOnExplicitSelection()) continue;
+				if (attemptMcpCatalogGeneration === this.#mcpCatalogGeneration)
+					throw Object.assign(new Error("Host tool refresh was superseded before it could be applied."), {
+						code: "resource_gone",
+					});
+				// The MCP catalog advanced while the base prompt was rebuilding. Wait for the
+				// admitted rebuild to settle, then retry against the latest MCP selection.
+				await this.#waitForAdmittedBaseSystemPromptRebuilds();
+				if (!this.#isHostToolRefreshOwned(ownership)) throw this.#hostToolRefreshOwnershipError();
+				if (rebaseOnExplicitSelection()) continue;
+				const nonMCPToolNames = desiredToolNames.filter(name => {
+					const tool = this.#toolRegistry.get(name.toLowerCase());
+					return tool === undefined || !isMCPBridgeTool(tool);
+				});
+				desiredToolNames = Array.from(new Set([...nonMCPToolNames, ...this.getSelectedMCPToolNames()]));
+			}
+		} catch (error) {
+			restorePreviousHostTools();
+			dropRetiredHostToolAdapters();
+			throw error;
+		}
 	}
 
 	async #hasActiveGjcSubskillTools(parent: string, sessionId: string | undefined): Promise<boolean> {
@@ -28597,12 +28860,88 @@ export class AgentSession {
 		});
 	}
 
+	/**
+	 * Align one runtime role selector list with the configured durable role value
+	 * when both resolve to the same model chain.
+	 *
+	 * Role cycling republishes session-scope role overrides. When the durable role
+	 * map stores the same selection as a provider-qualified selector or as a
+	 * canonical (provider-coalescing) selector, publishing the runtime spelling
+	 * would leave an equivalent entry shadowing the configured one. Only a
+	 * semantically identical complete ordered chain is rewritten, evaluated under
+	 * the role consumer's resolution intent against the post-publication role map,
+	 * and it is rewritten to the configured value verbatim, so no provider pin is
+	 * invented from the currently selected variant, no synthesized comma-bearing id
+	 * can become another fallback chain, and members that do not resolve against
+	 * the current catalog stay verbatim for a later credential change. Resolution
+	 * applies the same usage-order preference as role-cycle candidate selection.
+	 */
+	#canonicalizeRuntimeRoleSelectors(
+		role: string,
+		value: ModelSelectorValue,
+		finalRoles: Readonly<Record<string, ModelSelectorValue>>,
+	): ModelSelectorValue {
+		const durable = this.settings.getGlobal("modelRoles")?.[role];
+		if (durable === undefined) return value;
+		const availableModels = this.#modelRegistry
+			.getAvailable(this.credentialSessionId)
+			.filter(model => !isImageOnlyModel(model));
+		const matchPreferences = { usageOrder: this.settings.getStorage()?.getModelUsageOrder() };
+		const finalRoleSettings = {
+			getModelRole: (target: string) => finalRoles[target],
+		};
+		// Use the same alias intent and resolution context (no session affinity) the role's
+		// actual consumer applies after publication. Session stickiness can pick a provider
+		// variant that the consumer would resolve differently, so it must not decide equivalence.
+		const aliasIntent = this.hasSessionAgentModelOverride(role)
+			? undefined
+			: this.#persistedModelProfileAliasIntent(role);
+		const resolveValue = (selector: ModelSelectorValue) =>
+			resolveModelRoleValue(selector, availableModels, {
+				settings: finalRoleSettings,
+				matchPreferences,
+				modelRegistry: this.#modelRegistry,
+				credentialSessionId: this.credentialSessionId,
+				...(aliasIntent ?? {}),
+			});
+		const sameResolution = (left: ResolvedModelRoleValue, right: ResolvedModelRoleValue): boolean => {
+			if (!left.model || !right.model) return false;
+			return (
+				left.model.provider === right.model.provider &&
+				left.model.id === right.model.id &&
+				left.explicitThinkingLevel === right.explicitThinkingLevel &&
+				(!left.explicitThinkingLevel || left.thinkingLevel === right.thinkingLevel)
+			);
+		};
+		// Preserve unresolved selector members for the equivalence check: an alias that does
+		// not resolve against the current role map is still meaningful fallback intent.
+		const expandMembers = (selector: ModelSelectorValue): string[] | undefined => {
+			const members: string[] = [];
+			for (const pattern of normalizeModelSelectorValue(selector)) {
+				const expanded = resolveConfiguredModelPatterns([pattern], finalRoleSettings);
+				if (expanded.length === 0) return undefined;
+				members.push(...expanded);
+			}
+			return members;
+		};
+		const runtimeMembers = expandMembers(value);
+		const durableMembers = expandMembers(durable);
+		if (!runtimeMembers || !durableMembers || runtimeMembers.length === 0) return value;
+		if (!sameResolution(resolveValue(value), resolveValue(durable))) return value;
+		if (runtimeMembers.length !== durableMembers.length) return value;
+		for (let index = 0; index < runtimeMembers.length; index++) {
+			if (!sameResolution(resolveValue(runtimeMembers[index]!), resolveValue(durableMembers[index]!))) return value;
+		}
+		return durable;
+	}
+
 	#publishDefaultModelSelection(
 		model: Model,
 		thinkingLevel: ThinkingLevel,
 		systemPrompt: string[] | undefined,
 		materialized: boolean,
 		recordUsage = true,
+		canonicalizeRoleOverrides = false,
 	): void {
 		this.#clearActiveRetryFallback();
 		// Concrete model selection clears session-scoped profile state (#5919).
@@ -28611,13 +28950,26 @@ export class AgentSession {
 		// is committed. Session ownership is captured in the promotion logic above.
 		this.#publishConcreteDefaultProfileState(materialized);
 		const roleOverrides = this.settings.getOverride("modelRoles");
-		if (roleOverrides && Object.hasOwn(roleOverrides, "default")) {
-			this.settings.override("modelRoles", {
-				...roleOverrides,
-				default:
-					this.settings.getGlobal("modelRoles")?.default ??
-					formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel),
-			});
+		if (roleOverrides && (canonicalizeRoleOverrides || Object.hasOwn(roleOverrides, "default"))) {
+			const published: Record<string, ModelSelectorValue> = {};
+			for (const [role, value] of Object.entries(roleOverrides)) {
+				published[role] =
+					role === "default"
+						? (this.settings.getGlobal("modelRoles")?.default ??
+							formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel))
+						: value;
+			}
+			if (canonicalizeRoleOverrides) {
+				const finalRoles: Record<string, ModelSelectorValue> = { ...this.settings.getModelRoles() };
+				if (Object.hasOwn(published, "default")) finalRoles.default = published.default!;
+				for (const [role, value] of Object.entries(roleOverrides)) {
+					if (role === "default") continue;
+					const canonical = this.#canonicalizeRuntimeRoleSelectors(role, value, finalRoles);
+					published[role] = canonical;
+					finalRoles[role] = canonical;
+				}
+			}
+			this.settings.override("modelRoles", published);
 		}
 		this.markUserModelSelection();
 		this.#unavailableModelProfile = undefined;
@@ -28950,6 +29302,7 @@ export class AgentSession {
 									preparedSystemPrompt,
 									materialized,
 									options?.recordUsage,
+									options?.roleCycle !== undefined,
 								);
 								for (const [role, selector] of requestedAssignments) {
 									if (role === "default") continue;
