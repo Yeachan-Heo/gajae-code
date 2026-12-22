@@ -43,10 +43,13 @@ pub fn confined_open_read(root: String, root_id: String, relative: String) -> Re
 /// Atomically replace or create `relative` beneath `root` with `data`.
 ///
 /// The bytes are staged in an exclusively created sibling temp file opened
-/// through the pinned parent descriptor, synced, and published with
-/// `renameat` against that same descriptor. An existing target keeps its
-/// mode. A symlinked, hard-linked, or non-regular target is rejected. Missing
-/// parent directories are created only when `create_parents` is set.
+/// through the pinned parent descriptor, synced, and published by an
+/// exclusive rename or a rename exchange against that same descriptor. An
+/// existing target keeps its mode, ownership, and ACL. A symlinked,
+/// hard-linked, or non-regular target is rejected. Missing parent directories
+/// are created only when `create_parents` is set. When another process changes
+/// the destination during publication, the call fails and leaves that
+/// process's file in place.
 #[napi]
 pub fn confined_write_file_atomic(
 	root: String,
