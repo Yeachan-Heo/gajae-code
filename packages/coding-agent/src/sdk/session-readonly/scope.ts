@@ -601,13 +601,13 @@ function listedCandidate(
 			mtimeNs: preflight.identity.mtimeNs,
 			ctimeNs: preflight.identity.ctimeNs,
 		};
-		// Compare the raw `dev`/`ino` as `inspectCandidate` does, so a file that binding
-		// would refuse is not listed as openable.
+		// Normalize the raw stat identity as `inspectCandidate` does, so a file that
+		// binding would refuse is not listed as openable.
 		if (
 			!named.isFile() ||
 			named.isSymbolicLink() ||
-			named.dev !== statIdentity.dev ||
-			named.ino !== statIdentity.ino ||
+			canonicalDeviceId(named.dev) !== statIdentity.dev ||
+			canonicalFileId(named.ino) !== statIdentity.ino ||
 			!sameIdentity(fileIdentity(named), { ...statIdentity, sha256: "" })
 		)
 			return { code: "source_changed" };

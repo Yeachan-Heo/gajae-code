@@ -170,6 +170,37 @@ describe("managed session Windows durability", () => {
 		expect(await fs.readFile(binding, "utf8")).toBe(expected);
 	});
 
+	it("lists an unchanged candidate when Windows exposes a signed device id", async () => {
+		const { cwd, sessionsRoot, scope } = await fixture();
+		const legacy = legacyDirectory(sessionsRoot, cwd);
+		await fs.mkdir(legacy, { recursive: true });
+		const candidate = path.join(legacy, "signed-windows-dev.jsonl");
+		await fs.writeFile(candidate, transcript("signed-windows-dev", cwd));
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		const lstatSync = syncFs.lstatSync.bind(syncFs);
+		const fstatSync = syncFs.fstatSync.bind(syncFs);
+		const signed = (stat: syncFs.BigIntStats) =>
+			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: -1n }) as syncFs.BigIntStats;
+		vi.spyOn(syncFs, "lstatSync").mockImplementation(((target: syncFs.PathLike, options?: syncFs.StatSyncOptions) => {
+			const stat = lstatSync(target, options) as syncFs.BigIntStats;
+			if (typeof stat.dev !== "bigint" || path.resolve(String(target)) !== path.resolve(candidate)) return stat;
+			return signed(stat);
+		}) as typeof syncFs.lstatSync);
+		vi.spyOn(syncFs, "fstatSync").mockImplementation(((fd: number, options?: syncFs.StatSyncOptions) => {
+			const stat = fstatSync(fd, options) as syncFs.BigIntStats;
+			return typeof stat.dev !== "bigint" || !stat.isFile() ? stat : signed(stat);
+		}) as typeof syncFs.fstatSync);
+		try {
+			const listed = listManagedCandidates(scope);
+			expect(listed.kind).toBe("complete");
+			if (listed.kind !== "complete") return;
+			expect(listed.owned.some(item => item.path === candidate)).toBe(true);
+		} finally {
+			if (platform) Object.defineProperty(process, "platform", platform);
+		}
+	});
+
 	it("uses native Windows root metadata, tolerates pi-iso directory metadata drift, and rejects same-size content drift", async () => {
 		const root = temporaryDirectory("gjc-native-root-authority-");
 		temporaryDirectories.push(root);
