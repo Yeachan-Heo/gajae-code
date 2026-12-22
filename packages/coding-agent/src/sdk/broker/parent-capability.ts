@@ -123,7 +123,10 @@ class ParentCapabilityGrantImpl implements ParentCapabilityGrant {
 				return denied;
 			if (input.contextRequired === true) {
 				const context = await this.#getContext?.();
-				if (!isInheritedContext(context)) return denied;
+				// Revocation (including a committed CWD move) can land while the
+				// parent-context callback awaits; never return success after it.
+				if (!this.#isCurrent()) this.revoke();
+				if (this.#revoked || !isInheritedContext(context)) return denied;
 				return { ok: true, nonce: input.nonce, epoch: this.epoch, context };
 			}
 			return { ok: true, nonce: input.nonce, epoch: this.epoch };

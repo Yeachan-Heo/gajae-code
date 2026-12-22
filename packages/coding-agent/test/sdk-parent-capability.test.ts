@@ -159,6 +159,48 @@ describe("private live parent enrollment", () => {
 		expect(await grant.verify(frame)).toEqual({ ok: false, nonce: "", epoch: "" });
 		expect(() => grant.capability).toThrow("Parent enrollment has been revoked.");
 	});
+	it("rechecks revocation after an awaited parent-context callback", async () => {
+		const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-context-revoke-"));
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let reads = 0;
+		const grant = await createParentCapabilityGrant(
+			"parent",
+			cwd,
+			() => true,
+			async () => {
+				reads += 1;
+				entered.resolve();
+				await release.promise;
+				return {
+					version: 1 as const,
+					agentDir: cwd,
+					auth: "persisted" as const,
+					authStore: "a".repeat(64),
+					enableMcpAutoload: false,
+					modelId: "anthropic/claude-sonnet-4-5",
+					tools: [],
+					mcpTools: {},
+					readOnly: false,
+					plan: false,
+				};
+			},
+		);
+		const pending = grant.verify({
+			ownerSessionId: "parent",
+			cwd,
+			nonce: "c".repeat(32),
+			epoch: grant.epoch,
+			capability: grant.capability,
+			contextRequired: true,
+		});
+		await entered.promise;
+		expect(reads).toBe(1);
+		grant.revoke();
+		release.resolve();
+		expect(await pending).toEqual({ ok: false, nonce: "", epoch: "" });
+		expect(() => grant.capability).toThrow("Parent enrollment has been revoked.");
+	});
 	it("synchronous revocation cancels a challenge already canonicalizing cwd", async () => {
 		const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-revoke-flight-"));
 		const grant = await createParentCapabilityGrant("parent", cwd);

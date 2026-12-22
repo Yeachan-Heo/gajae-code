@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import path from "node:path";
 import { Broker, type BrokerResponse } from "../src/sdk/broker/broker";
 import { readBrokerExitRecord } from "../src/sdk/broker/broker-exit";
-import { readAcpParentBootstrap } from "../src/sdk/broker/discovery";
+import { acpParentBootstrapPath, readAcpParentBootstrap, writeAcpParentBootstrap } from "../src/sdk/broker/discovery";
 import { deriveIdempotencyIdentity } from "../src/sdk/broker/identity";
 import { brokerShutdownSendAction } from "../src/sdk/broker/transport";
 import { SdkClient } from "../src/sdk/client/client";
@@ -201,6 +201,32 @@ describe("SDK broker WebSocket transport", () => {
 			await plain?.close();
 			await broker.stop();
 			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses to follow a planted ACP bootstrap symlink and only replaces trusted regular files", async () => {
+		const root = await fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-acp-bootstrap-symlink-"));
+		const agentDir = path.join(root, "agent");
+		const sdkDir = path.join(agentDir, "sdk");
+		await fs.mkdir(sdkDir, { recursive: true, mode: 0o700 });
+		const victim = path.join(root, "victim.txt");
+		await fs.writeFile(victim, "unchanged");
+		try {
+			await fs.symlink(victim, acpParentBootstrapPath(agentDir));
+			await expect(writeAcpParentBootstrap(agentDir, "A".repeat(43))).rejects.toThrow(
+				"ACP parent bootstrap target is not a trusted regular file.",
+			);
+			expect(await fs.readFile(victim, "utf8")).toBe("unchanged");
+			await fs.rm(acpParentBootstrapPath(agentDir));
+			await writeAcpParentBootstrap(agentDir, "B".repeat(43));
+			expect(await readAcpParentBootstrap(agentDir)).toBe("B".repeat(43));
+			await fs.chmod(sdkDir, 0o777);
+			await expect(writeAcpParentBootstrap(agentDir, "C".repeat(43))).rejects.toThrow(
+				"ACP parent bootstrap directory is not trusted.",
+			);
+		} finally {
+			await fs.chmod(sdkDir, 0o700).catch(() => undefined);
+			await fs.rm(root, { recursive: true, force: true });
 		}
 	});
 

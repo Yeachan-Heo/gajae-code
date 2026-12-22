@@ -4955,6 +4955,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			options.inheritedContext.bindCredentialStore(startupAuthConfig.credentialStoreIdentity);
 		}
 		const parentSurface = trustedParentSurfaceFor(options);
+		// A resumed hosted child is a lifecycle ACP host without its inherited
+		// context. Its durable spawn provenance proves it is not a fresh root;
+		// never enroll it at depth 0 without re-established lineage.
+		const resumedHostedChild = parentSurface === "acp" && sessionManager.getHeader()?.spawnProvenance !== undefined;
 		const runtimeAuthForParent = (): InheritedRuntimeAuth | undefined => {
 			const currentModel = session?.model ?? model;
 			if (!currentModel) return undefined;
@@ -5107,7 +5111,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			!masterModeContext &&
 			(parentSurface === "acp" || parentSurface === "hosted" || !lifecycleStartupCapability) &&
 			!options.ephemeral &&
-			(parentSurface === "hosted" || !options.inheritedContext)
+			(parentSurface === "hosted" || !options.inheritedContext) &&
+			!resumedHostedChild
 		) {
 			parentCapabilityGrant = await createParentGrant(cwd);
 			// Only the SDK WebSocket host currently supports the private handshake.

@@ -470,10 +470,66 @@ export type BrokerDiscoveryWrite = Omit<BrokerDiscovery, "incarnation"> & { inca
 export const brokerDiscoveryPath = (agentDir: string) => path.join(agentDir, BROKER_ARTIFACT_PATHS.discovery);
 const ACP_PARENT_BOOTSTRAP_PATH = "sdk/acp-parent-bootstrap";
 export const acpParentBootstrapPath = (agentDir: string) => path.join(agentDir, ACP_PARENT_BOOTSTRAP_PATH);
+function isErrnoCode(error: unknown, code: string): boolean {
+	return error instanceof Error && "code" in error && error.code === code;
+}
+function isTrustedBootstrapOwner(stat: { uid: bigint; mode: bigint }, windows: boolean): boolean {
+	if (windows) return true;
+	return (stat.mode & 0o022n) === 0n && (process.getuid === undefined || stat.uid === BigInt(process.getuid()));
+}
 export async function writeAcpParentBootstrap(agentDir: string, token: string): Promise<void> {
 	const file = acpParentBootstrapPath(agentDir);
-	await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-	await fs.writeFile(file, token, { encoding: "utf8", mode: 0o600 });
+	const directory = path.dirname(file);
+	const windows = process.platform === "win32";
+	await fs.mkdir(agentDir, { recursive: true, mode: 0o700 });
+	try {
+		await fs.mkdir(directory, { mode: 0o700 });
+	} catch (error) {
+		if (!isErrnoCode(error, "EEXIST")) throw error;
+	}
+	const directoryStat = await fs.lstat(directory, { bigint: true });
+	if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink())
+		throw new Error("ACP parent bootstrap directory must be a real directory.");
+	if (!isTrustedBootstrapOwner(directoryStat, windows))
+		throw new Error("ACP parent bootstrap directory is not trusted.");
+	const verifyDirectory = async (): Promise<void> => {
+		const current = await fs.lstat(directory, { bigint: true });
+		if (
+			!current.isDirectory() ||
+			current.isSymbolicLink() ||
+			current.dev !== directoryStat.dev ||
+			current.ino !== directoryStat.ino ||
+			!isTrustedBootstrapOwner(current, windows)
+		)
+			throw new Error("ACP parent bootstrap directory changed.");
+	};
+	const temp = path.join(directory, `.acp-parent-bootstrap.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+	const flags =
+		fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_NOFOLLOW;
+	try {
+		const handle = await fs.open(temp, flags, 0o600);
+		try {
+			await handle.chmod(0o600);
+			await handle.writeFile(token, { encoding: "utf8" });
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		let existing: { isFile(): boolean; uid: bigint; mode: bigint } | undefined;
+		try {
+			existing = await fs.lstat(file, { bigint: true });
+		} catch (error) {
+			if (!isErrnoCode(error, "ENOENT")) throw error;
+		}
+		if (existing !== undefined) {
+			if (!existing.isFile() || !isTrustedBootstrapOwner(existing, windows))
+				throw new Error("ACP parent bootstrap target is not a trusted regular file.");
+		}
+		await verifyDirectory();
+		await fs.rename(temp, file);
+	} finally {
+		await fs.rm(temp, { force: true });
+	}
 }
 export async function readAcpParentBootstrap(agentDir: string): Promise<string | null> {
 	try {
