@@ -1411,13 +1411,21 @@ pub(crate) mod tests {
 		}));
 		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
 			.expect_err("a replacement after publication must be reported");
-		assert!(reason(err).contains("confine:indeterminate"));
+		let message = reason(err);
+		assert!(message.contains("confine:indeterminate"));
 		assert_eq!(
 			fs::read_to_string(&target).expect("the later save must remain"),
 			"concurrent",
 			"rollback must not swap the later save away"
 		);
 		assert_eq!(staging_contents(root.path()), vec!["old".to_owned()], "the original is kept too");
+		let kept = staging_entries(root.path()).pop().expect("kept original");
+		let kept = kept
+			.strip_prefix(root.path())
+			.unwrap()
+			.to_string_lossy()
+			.into_owned();
+		assert!(message.contains(&kept), "the error names the kept file: {message}");
 	}
 
 	#[test]
@@ -1822,8 +1830,12 @@ pub(crate) mod tests {
 		}
 		let checked = std::rc::Rc::new(std::cell::Cell::new(false));
 		let hook_checked = checked.clone();
+		let hook_root = root.path().to_path_buf();
 		unix::set_after_stage_hook(Box::new(move |dir, fd| {
 			assert_eq!(macos_acl_entries(dir), 0, "the private directory must grant nobody access");
+			let staging = staging_entries(&hook_root).pop().expect("staged file");
+			let private = fs::metadata(staging.parent().unwrap()).expect("private directory");
+			assert_eq!(private.permissions().mode() & 0o777, 0o700);
 			assert_eq!(macos_acl_entries(fd), 0, "the staged file must be created without a grant");
 			hook_checked.set(true);
 		}));
