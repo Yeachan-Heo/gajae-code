@@ -39,6 +39,21 @@ export async function resolveConfigValue(config: string, cacheScope?: string): P
 }
 
 /**
+ * {@link resolveConfigValue}, with a `!command` value run in `cwd` instead of the process
+ * cwd. A confined session's MCP manager keeps these commands out of the model-writable root.
+ */
+export async function resolveConfigValueIn(
+	cwd: string,
+	config: string,
+	cacheScope?: string,
+): Promise<string | undefined> {
+	if (config.startsWith("!")) {
+		return await executeCommand(config, cacheScope, cwd);
+	}
+	return await resolveConfigValue(config, cacheScope);
+}
+
+/**
  * Resolve a stored API key config value (`!command`, environment variable name, or literal)
  * while enforcing provider-aware header compatibility. Command syntax is determined from the raw
  * stored reference in `resolveConfigValue`; resolved values that begin with `!` are accepted as
@@ -61,8 +76,9 @@ export async function resolveApiKeyConfigValue(
 	return resolved;
 }
 
-async function executeCommand(commandConfig: string, cacheScope?: string): Promise<string | undefined> {
-	const cacheKey = cacheScope === undefined ? commandConfig : `${cacheScope}\u0000${commandConfig}`;
+async function executeCommand(commandConfig: string, cacheScope?: string, cwd?: string): Promise<string | undefined> {
+	const scope = cwd === undefined ? cacheScope : `${cacheScope ?? ""}\u0000${cwd}`;
+	const cacheKey = scope === undefined ? commandConfig : `${scope}\u0000${commandConfig}`;
 	const cached = commandResultCache.get(cacheKey);
 	if (cached !== undefined) {
 		return cached;
@@ -74,7 +90,7 @@ async function executeCommand(commandConfig: string, cacheScope?: string): Promi
 	}
 
 	const command = commandConfig.slice(1);
-	const promise = runShellCommand(command, 10_000)
+	const promise = runShellCommand(command, 10_000, cwd)
 		.then(result => {
 			if (result !== undefined) {
 				commandResultCache.set(cacheKey, result);
@@ -89,11 +105,11 @@ async function executeCommand(commandConfig: string, cacheScope?: string): Promi
 	return await promise;
 }
 
-async function runShellCommand(command: string, timeoutMs: number): Promise<string | undefined> {
+async function runShellCommand(command: string, timeoutMs: number, cwd?: string): Promise<string | undefined> {
 	try {
 		const executeShell = await executeShellNative();
 		let output = "";
-		const result = await executeShell({ command, timeoutMs }, (err, chunk) => {
+		const result = await executeShell({ command, timeoutMs, ...(cwd === undefined ? {} : { cwd }) }, (err, chunk) => {
 			if (!err) {
 				output += chunk;
 			}
