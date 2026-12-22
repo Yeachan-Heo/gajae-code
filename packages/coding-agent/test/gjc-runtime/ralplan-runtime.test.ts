@@ -3653,6 +3653,30 @@ describe("ralplan HUD lane verdict carriage", () => {
 		}
 	});
 
+	it("replays a distinct-stage orphan Architect receipt without replacing the newer Critic projection", async () => {
+		const root = await tempDir();
+		const runId = "distinct-stage-orphan-architect";
+		expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
+		const criticContent = "## Verdict\n**OKAY**";
+		expect((await writeRalplanLaneVerdictArtifact(root, runId, "critic", 3, criticContent, "OKAY")).status).toBe(0);
+		const runDir = ralplanRunDir(root, runId);
+		const architectContent = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n";
+		await fs.writeFile(path.join(runDir, "stage-02-architect.md"), architectContent, "utf-8");
+		const stateBefore = await fs.readFile(ralplanStatePath(root), "utf-8");
+		const replay = await writeRalplanLaneVerdictArtifact(root, runId, "architect", 2, architectContent, "CLEAR");
+		expect(replay.status, replay.stderr).toBe(0);
+		expect(JSON.parse(replay.stdout ?? "{}")).toMatchObject({
+			deduplicated: true,
+			lane_verdict: { lane: "architect", verdict: "CLEAR" },
+		});
+		expect(await fs.readFile(ralplanStatePath(root), "utf-8")).toBe(stateBefore);
+		const indexRows = (await fs.readFile(path.join(runDir, "index.jsonl"), "utf-8"))
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line) as { stage?: string; stage_n?: number });
+		expect(indexRows.some(row => row.stage === "architect" && row.stage_n === 2)).toBe(true);
+	});
+
 	it("replays an unindexed Critic receipt through the shell-independent env route with an apostrophe workspace path", async () => {
 		const root = await tempDir();
 		const workspace = path.join(root, "apostrophe's workspace");

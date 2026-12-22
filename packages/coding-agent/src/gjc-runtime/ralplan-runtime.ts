@@ -1626,14 +1626,30 @@ async function applyLaneVerdictUpdate(
 		if (typeof existing.run_id !== "string") return false;
 		const index = await loadRalplanIndexForCap(cwd, sessionId, existing.run_id);
 		const latest = index.rows.at(-1);
-		if (
+		// A consensus pass is opened by planner/revision append order; stage_n
+		// values may differ across lanes in the same pass (Planner-1,
+		// Architect-2, Critic-3), so membership cannot be stage_n equality.
+		let openerIndex = -1;
+		for (let i = index.rows.length - 1; i >= 0; i--) {
+			const row = index.rows[i];
+			if (row?.stage === "planner" || row?.stage === "revision") {
+				openerIndex = i;
+				break;
+			}
+		}
+		const replayRowIndex = index.rows.findLastIndex(row => row.stage === update.lane && row.stageN === update.stageN);
+		if (replayRowIndex < 0) return false;
+		if (openerIndex >= 0) {
+			if (replayRowIndex <= openerIndex) return false;
+			const openerStageN = index.rows[openerIndex]?.stageN;
+			if (typeof openerStageN === "number" && update.stageN < openerStageN) return false;
+		} else if (
 			(latest?.stage !== "architect" && latest?.stage !== "critic") ||
 			latest?.stageN !== update.stageN ||
-			index.rows.some(row => (row.stageN ?? 0) > update.stageN) ||
-			(typeof existing.last_review_verdict_stage_n === "number" &&
-				existing.last_review_verdict_stage_n > update.stageN)
-		)
+			index.rows.some(row => (row.stageN ?? 0) > update.stageN)
+		) {
 			return false;
+		}
 		// State is authoritative for a completed same-stage write, including
 		// older artifacts that did not carry a machine-readable verdict.
 		if (
@@ -1659,7 +1675,30 @@ async function applyLaneVerdictUpdate(
 				"cannot repair ralplan review without a matching artifact-bound lane verdict",
 			);
 		}
-		if (latest.stage !== update.lane) return true;
+		if (latest?.stage !== update.lane) return true;
+		// Never replace a newer routing projection already persisted for this
+		// pass by a sibling lane; still return the artifact-bound verdict for
+		// the replayed lane. A newer same-lane replay may repair the projection.
+		const persistedLane = existing.last_review_verdict_lane;
+		const persistedStageN = existing.last_review_verdict_stage_n;
+		const hasPersistedVerdict =
+			typeof existing.last_review_verdict === "string" &&
+			(persistedLane === "architect" || persistedLane === "critic") &&
+			typeof persistedStageN === "number";
+		if (hasPersistedVerdict) {
+			const persistedRowIndex = index.rows.findLastIndex(
+				row => row.stage === persistedLane && row.stageN === persistedStageN,
+			);
+			const persistedInCurrentPass = openerIndex >= 0 ? persistedRowIndex > openerIndex : persistedRowIndex >= 0;
+			if (persistedInCurrentPass) {
+				if (persistedLane === update.lane) {
+					if (persistedStageN > update.stageN) return false;
+					if (persistedStageN === update.stageN) return true;
+				} else if (persistedStageN >= update.stageN) {
+					return true;
+				}
+			}
+		}
 	}
 	Object.assign(existing, {
 		last_review_verdict: update.verdict,
