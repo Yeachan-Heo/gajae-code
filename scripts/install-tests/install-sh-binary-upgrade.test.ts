@@ -904,7 +904,7 @@ if [ "$1" = "pm" ] && [ "$2" = "bin" ] && [ "$3" = "-g" ]; then exit 1; fi
 printf '%s\n' "$*" >> "$GJC_DEV_COMMAND_LOG"
 printf '%s\n' "$(pwd)" >> "$GJC_DEV_CWD_LOG"
 case "$*" in
-  "run build") exit 0 ;;
+  "install"|"run build") exit 0 ;;
   "run install:dev:bin") exit 1 ;;
   *) echo "unexpected bun command: $*" >&2; exit 98 ;;
 esac
@@ -924,6 +924,7 @@ esac
 		expect(result.exitCode).not.toBe(0);
 		expect(result.stderr + result.stdout).toContain("--dev install failed.");
 		expect(fs.readFileSync(commandLog, "utf8").trim().split("\n")).toEqual([
+			"install",
 			"run build",
 			"run install:dev:bin",
 		]);
