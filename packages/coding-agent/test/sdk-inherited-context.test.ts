@@ -761,4 +761,41 @@ describe("private inherited context", () => {
 			else process.env.TERM = previousTerm;
 		}
 	});
+
+	it("a bound child inspects no credential outside its inherited provider", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-credential-inspection-"));
+		const dbPath = path.join(root, "agent.db");
+		const parent = await AuthStorage.create(dbPath);
+		let child: AuthStorage | undefined;
+		const oauth = (suffix: string) => ({
+			type: "oauth" as const,
+			access: `access-${suffix}`,
+			refresh: `refresh-${suffix}`,
+			expires: Date.now() + 60 * 60_000,
+			accountId: `account-${suffix}`,
+		});
+		try {
+			await parent.set("anthropic", oauth("parent"));
+			// An unbound provider the child must never adopt, even though this store holds it.
+			await parent.set("openai-codex", oauth("unbound"));
+			const rowId = parent.getEffectivePersistedCredentialRowId("anthropic", "parent-session");
+			expect(rowId).toBeDefined();
+			child = await AuthStorage.create(dbPath);
+			const bound = child;
+			bound.requirePersistedCredentials("anthropic", rowId);
+			// Provider registration, model discovery and usage attribution probe unrelated
+			// providers during child startup; a probe answers "none" instead of aborting it.
+			expect(bound.getOAuthCredential("openai-codex")).toBeUndefined();
+			expect(bound.getOAuthAccountId("openai-codex")).toBeUndefined();
+			// The inherited provider still resolves exactly the parent's pinned row.
+			expect(bound.getOAuthCredential("anthropic")?.access).toBe("access-parent");
+			expect(bound.getOAuthAccountId("anthropic")).toBe("account-parent");
+			// Credential-bearing paths still refuse everything outside the bind.
+			await expect(bound.getApiKey("openai-codex")).rejects.toThrow("persisted auth login");
+			await expect(bound.peekApiKey("openai-codex")).rejects.toThrow("persisted auth login");
+		} finally {
+			parent.close();
+			child?.close();
+		}
+	});
 });
