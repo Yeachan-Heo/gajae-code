@@ -15,7 +15,7 @@ import {
 	Settings,
 } from "@gajae-code/coding-agent/sdk";
 import { SessionManager, SessionNearLimitRewriteError } from "@gajae-code/coding-agent/session/session-manager";
-import { getAgentDir, setAgentDir } from "@gajae-code/utils";
+import { getAgentDir, hookFetch, setAgentDir } from "@gajae-code/utils";
 import { ManagedSessionDescendantStore } from "../../coding-agent/src/session/internal/managed-session-storage";
 import { AssistantBodies } from "../src/assistant-bodies";
 import { isolateEnvironment } from "../src/environment-policy";
@@ -28,6 +28,7 @@ import {
 } from "../src/host";
 import { fitMessages, projectHistoryPage, projectMessages } from "../src/message-projection";
 import type {
+	DesktopAuthState,
 	DesktopDiffResult,
 	DesktopForkResult,
 	DesktopFrame,
@@ -905,6 +906,130 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect(sessionFrame.session.secretEpoch).toBe(snapshotEpoch);
 	});
 
+	test("redacts an existing answer body while a stored sign-in waits on authorization status", async () => {
+		const key = "sk-body-before-settlement-0123456789";
+		const text = `shown ${key}\n${"긴 답변 ".repeat(15_000)}`;
+		const fetchHook = hookFetch((input, init) => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (url !== "https://api.minimax.io/v1/chat/completions")
+				throw new Error(`Unexpected validation endpoint: ${url}`);
+			expect(init?.method).toBe("POST");
+			return Response.json({});
+		});
+		cleanups.push(async () => fetchHook[Symbol.dispose]());
+		const h = await launch({ assistant: { stopReason: "stop", content: [{ type: "text", text }] } });
+		const readBody = async (row: DesktopSession["messages"][number]) => {
+			const ref = row.bodyRef!;
+			let serialized = "";
+			for (const [index, hash] of ref.chunks.entries()) {
+				const part = await h.call<{ text: string }>("message.body", {
+					sessionId: ref.sessionId,
+					messageId: row.id,
+					index,
+					hash,
+				});
+				serialized += part.text;
+			}
+			return JSON.parse(serialized) as { text: string };
+		};
+		const original = h.source.messages.find(message => message.role === "assistant")!;
+		expect(original.bodyRef).toBeDefined();
+		const initialEpoch = original.bodyRef!.secretEpoch;
+		expect((await readBody(original)).text).toContain(key);
+
+		const refreshProvider = vi.spyOn(ModelRegistry.prototype, "refreshProvider").mockResolvedValue(undefined);
+		spies.push(refreshProvider);
+		const realExecute = sdk.AuthorizationControls.prototype.execute;
+		const statusGate = Promise.withResolvers<void>();
+		releases.push(() => statusGate.resolve());
+		let statusGated = false;
+		const execute = vi.spyOn(sdk.AuthorizationControls.prototype, "execute").mockImplementation(async function (
+			this: sdk.AuthorizationControls,
+			operation,
+			input,
+		) {
+			const result = await realExecute.call(this, operation, input);
+			if (operation === "auth.status" && !statusGated) {
+				statusGated = true;
+				await statusGate.promise;
+			}
+			return result;
+		});
+		spies.push(execute);
+
+		const flow = await h.call<DesktopAuthState>("auth.login", { provider: "minimax-code" });
+		let waiting: DesktopAuthState | undefined;
+		for (let attempt = 0; attempt < 200; attempt++) {
+			const state = await h.call<DesktopAuthState | null>("auth.state");
+			if (state?.id === flow.id && state.status === "waiting") {
+				waiting = state;
+				break;
+			}
+			await Bun.sleep(5);
+		}
+		const prompt = waiting?.prompt;
+		if (!prompt) throw new Error("Expected a sign-in prompt");
+		const before = h.frames.length;
+		const answered = await h.call<DesktopAuthState>("auth.answer", {
+			flowId: flow.id,
+			promptId: prompt.id,
+			value: key,
+		});
+		expect(answered).toMatchObject({ id: flow.id, status: "authorizing" });
+
+		let refreshed: DesktopSession | undefined;
+		for (let attempt = 0; attempt < 400; attempt++) {
+			const frame = h.frames
+				.slice(before)
+				.findLast(frame => frame.type === "session" && frame.session.id === h.source.id);
+			const epoch = frame?.type === "session" ? frame.session.secretEpoch : undefined;
+			if (statusGated && typeof epoch === "number" && epoch > initialEpoch && frame?.type === "session") {
+				refreshed = frame.session;
+				break;
+			}
+			await Bun.sleep(5);
+		}
+		if (!refreshed) throw new Error("Existing answer body was not redacted while status settlement waited");
+		expect(h.sdk.modelRegistry.authStorage.get("minimax-code")).toMatchObject({ type: "api_key", key });
+		const latestAuth = h.frames
+			.slice(before)
+			.flatMap(frame => (frame.type === "auth" ? [frame.auth.status] : []))
+			.at(-1);
+		expect(latestAuth).toBe("authorizing");
+		expect(JSON.stringify(h.frames.slice(before))).not.toContain(key);
+		const refreshedAnswer = refreshed.messages.find(message => message.role === "assistant")!;
+		expect(refreshedAnswer.bodyRef).toBeDefined();
+		expect(refreshedAnswer.bodyRef!.secretEpoch).toBeGreaterThan(initialEpoch);
+		const refreshedBody = await readBody(refreshedAnswer);
+		expect(refreshedBody.text).toContain("[redacted]");
+		expect(refreshedBody.text).not.toContain(key);
+		await expect(readBody(original)).rejects.toThrow("answer has changed");
+		const snapshot = h.frames.slice(before).findLast(frame => frame.type === "snapshot");
+		if (snapshot?.type !== "snapshot") throw new Error("Missing redacted snapshot while waiting");
+		expect(snapshot.snapshot.sessions.find(item => item.id === h.source.id)?.secretEpoch).toBeGreaterThan(
+			initialEpoch,
+		);
+		const snapshotAnswer = snapshot.snapshot.sessions
+			.find(item => item.id === h.source.id)
+			?.messages.find(message => message.id === original.id);
+		if (!snapshotAnswer?.bodyRef) throw new Error("Missing refreshed snapshot body reference");
+		expect(await readBody(snapshotAnswer)).toEqual(refreshedBody);
+
+		statusGate.resolve();
+		let complete: DesktopAuthState | undefined;
+		for (let attempt = 0; attempt < 400; attempt++) {
+			const frame = h.frames
+				.slice(before)
+				.findLast(frame => frame.type === "auth" && frame.auth.id === flow.id && frame.auth.status === "complete");
+			if (frame?.type === "auth") {
+				complete = frame.auth;
+				break;
+			}
+			await Bun.sleep(5);
+		}
+		expect(complete).toEqual({ id: flow.id, provider: "minimax-code", status: "complete" });
+	});
+
 	test("answer copy excludes thinking-only, tool, partial, error and unknown terminal messages", async () => {
 		const h = await launch();
 		const manager = h.sdk.sessionManager;
@@ -1654,6 +1779,62 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect((await h.call<DesktopSnapshot>("bootstrap")).sessions).toEqual([]);
 		await h.close();
 		expect((await h.restart()).sessions).toEqual([]);
+	});
+
+	test("delayed deletion rejects retired owner answer reads without reissuing bodies", async () => {
+		const text = `퇴역\n${"긴 답변 ".repeat(15_000)}`;
+		const h = await launch({ assistant: { stopReason: "stop", content: [{ type: "text", text }] } });
+		const read = async (row: DesktopSession["messages"][number], history = false) => {
+			const ref = row.bodyRef!;
+			let serialized = "";
+			for (const [index, hash] of ref.chunks.entries()) {
+				const part = await h.call<{ text: string }>("message.body", {
+					sessionId: ref.sessionId,
+					messageId: row.id,
+					index,
+					hash,
+					...(history ? { history: true } : {}),
+				});
+				serialized += part.text;
+			}
+			return JSON.parse(serialized) as { text: string };
+		};
+		const liveAnswer = h.source.messages.find(message => message.role === "assistant")!;
+		expect(liveAnswer.bodyRef).toBeDefined();
+		expect((await read(liveAnswer)).text).toContain("긴 답변");
+		const liveHistory = await h.call<DesktopHistory>("history.get", { sessionId: h.source.id });
+		const historyAnswer = liveHistory.messages.find(message => message.role === "assistant")!;
+		expect(historyAnswer.bodyRef).toBeDefined();
+		expect((await read(historyAnswer, true)).text).toContain("긴 답변");
+		const entered = Promise.withResolvers<void>();
+		const release = heldRelease();
+		const dispose = h.sdk.dispose.bind(h.sdk);
+		spies.push(
+			vi.spyOn(h.sdk, "dispose").mockImplementation(async () => {
+				entered.resolve();
+				await release.promise;
+				return dispose();
+			}),
+		);
+		const deletion = h.start("session.delete", { sessionId: h.source.id });
+		await bounded(entered.promise, "deletion disposal entry");
+		const before = h.frames.length;
+		try {
+			await expect(read(liveAnswer)).rejects.toThrow("Session not open");
+			await expect(read(historyAnswer, true)).rejects.toThrow("Session not open");
+			await expect(h.call("history.get", { sessionId: h.source.id })).rejects.toThrow("Session changed");
+			const snapshot = h.host.snapshot().sessions.find(session => session.id === h.source.id);
+			expect(snapshot?.messages.some(message => message.bodyRef)).toBe(false);
+			for (const frame of h.frames.slice(before)) {
+				if (frame.type !== "session") continue;
+				expect(frame.session.messages.filter(message => message.bodyRef)).toEqual([]);
+			}
+		} finally {
+			release.resolve();
+		}
+		await deletion.result();
+		expect(h.sdk.sessionLifecycle.disposed).toBe(true);
+		expect(await Bun.file(h.sourceFile).exists()).toBe(false);
 	});
 
 	test("wrapped ownership refusal during delete restores the catalog row and release marker", async () => {

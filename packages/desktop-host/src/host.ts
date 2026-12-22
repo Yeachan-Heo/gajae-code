@@ -1469,6 +1469,9 @@ export class DesktopHost {
 		const assertCurrent = () => {
 			if (this.#closed || epoch !== this.#authEpoch) throw new Error("Authorization flow was replaced");
 		};
+		// Credential persistence can precede both status settlement and catalog refresh.
+		// Revoke old projections before either wait, even if a newer flow superseded this one.
+		if (result.stored || result.status === "stored") this.#rememberCredentials();
 		assertCurrent();
 		let observed = result;
 		let settled = true;
@@ -1500,7 +1503,7 @@ export class DesktopHost {
 				else this.#failedCatalogRefreshes.delete(this.#registry!);
 				observed = { ...result, catalogRefreshed: result.catalogRefreshed !== false && refreshed };
 			}
-			// Register every newly committed credential before any frame can carry it.
+			// Include credentials added during refresh, then publish the updated catalog.
 			if (!this.#rememberCredentials()) this.#publishSnapshot();
 		}
 		// Publish completion only after every borrowed live registry has recorded its own refresh outcome.
@@ -1629,6 +1632,11 @@ export class DesktopHost {
 		this.#historyAnswers.delete(owner);
 		this.#forgetHistoryToken(sessionId, owner.viewOwnerToken);
 	}
+	/** A live owner that can still issue or serve projections; retired or disposed owners never can. */
+	#activeLive(sessionId: string): LiveSession | undefined {
+		const live = this.#live.get(sessionId);
+		return live && !this.#retiredLive.has(live) && !live.sdk.sessionLifecycle.disposed ? live : undefined;
+	}
 	/** Evicts references whose owner, body page, or redaction generation the body store dropped. */
 	#pruneHistoryRefs(metadata: SavedSession): void {
 		const messages = this.#historyRefs.get(metadata.id);
@@ -1653,7 +1661,7 @@ export class DesktopHost {
 	}
 	/** Resolves the current view of this conversation when it still matches a history reference's owner token. */
 	#historyOwner(metadata: SavedSession, token: symbol): LiveSession | ReadOnlyView | undefined {
-		const live = this.#live.get(metadata.id);
+		const live = this.#activeLive(metadata.id);
 		if (live?.viewOwnerToken === token) return live;
 		const readOnly = this.#readOnly.get(metadata.id);
 		if (readOnly?.viewOwnerToken === token && (!live || !this.#writable(metadata))) return readOnly;
@@ -1695,7 +1703,9 @@ export class DesktopHost {
 				return this.#answerStore(owner, id, true).read(params);
 			}
 		}
-		const owner = !this.#writable(metadata) ? this.#readOnly.get(id) : (this.#live.get(id) ?? this.#readOnly.get(id));
+		const owner = !this.#writable(metadata)
+			? this.#readOnly.get(id)
+			: (this.#activeLive(id) ?? this.#readOnly.get(id));
 		if (!owner) throw new Error("Session not open");
 		// An unrecorded history reference is stale; it never falls back to the current owner's store.
 		if (typeof messageId === "string" && typeof hash === "string") {
@@ -1704,7 +1714,7 @@ export class DesktopHost {
 		return this.#answerStore(owner, id, true).read(params);
 	}
 	#dto(metadata: SavedSession, messageBudget = 2_000_000): DesktopSession {
-		const live = this.#live.get(metadata.id);
+		const live = this.#activeLive(metadata.id);
 		const readOnly = live ? undefined : this.#readOnly.get(metadata.id);
 		const question = [...this.#questions.values()].find(item => item.question.sessionId === metadata.id)?.question;
 		const gates = live?.activityUpdate?.activity.sessionState?.gates;
@@ -1999,7 +2009,12 @@ export class DesktopHost {
 	#publish(live: LiveSession): void {
 		if (live.timer) clearTimeout(live.timer);
 		live.timer = undefined;
-		if (!this.#live.has(live.metadata.id)) return;
+		if (
+			this.#live.get(live.metadata.id) !== live ||
+			this.#retiredLive.has(live) ||
+			live.sdk.sessionLifecycle.disposed
+		)
+			return;
 		this.#refreshSessionServices(live);
 		this.#emit({ type: "session", session: this.#dto(live.metadata) });
 	}
@@ -2065,6 +2080,8 @@ export class DesktopHost {
 		if (pending) return pending;
 		const existing = this.#live.get(metadata.id);
 		if (existing) {
+			if (this.#retiredLive.has(existing) || existing.sdk.sessionLifecycle.disposed)
+				throw new Error("Session changed. Select the conversation again.");
 			this.#refreshSessionServices(existing);
 			return existing;
 		}
@@ -4699,7 +4716,7 @@ export class DesktopHost {
 			const { id } = metadata;
 			try {
 				if (params.history === true) return this.#readHistoryBody(metadata, params);
-				const owner = this.#live.get(id) ?? this.#readOnly.get(id);
+				const owner = this.#activeLive(id) ?? this.#readOnly.get(id);
 				if (!owner) throw new Error("Session not open");
 				return this.#answerStore(owner, id, false).read(params);
 			} catch (error) {
@@ -5035,8 +5052,11 @@ export class DesktopHost {
 			});
 			// Use the owner current now, not one a Release or reload retired while opening.
 			if (!this.#writable(target)) return this.#dispatchReadOnly(request, target);
-			const live = this.#live.get(target.id);
-			if (!live) return this.#dispatchReadOnly(request, target);
+			const live = this.#activeLive(target.id);
+			if (!live) {
+				if (!this.#writable(target)) return this.#dispatchReadOnly(request, target);
+				throw new Error("Session changed. Select the conversation again.");
+			}
 			const offset = params.offset === undefined ? 0 : params.offset;
 			const limit = params.limit === undefined ? HISTORY_PAGE_LIMIT : params.limit;
 			if (typeof offset !== "number" || !Number.isInteger(offset) || offset < 0)
