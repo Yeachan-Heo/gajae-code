@@ -561,6 +561,9 @@ pub struct WalkOptions {
 	pub include_hidden:    bool,
 	/// Honor `.ignore`, `.gitignore`, repository excludes, and global gitignore.
 	pub use_gitignore:     bool,
+	/// Skip multiply-linked ignore/exclude files, for walks confined beneath a
+	/// root.
+	pub reject_hard_links: bool,
 	/// Prune `.git` directories during traversal.
 	pub skip_git:          bool,
 	/// Prune `node_modules` directories during traversal.
@@ -592,6 +595,7 @@ impl Default for WalkOptions {
 		Self {
 			include_hidden:    true,
 			use_gitignore:     false,
+			reject_hard_links: false,
 			skip_git:          false,
 			skip_node_modules: false,
 			follow_links:      FollowLinks::Never,
@@ -703,6 +707,13 @@ impl WalkRequest {
 	/// Enable or disable `.ignore`/gitignore matching.
 	pub const fn gitignore(mut self, use_gitignore: bool) -> Self {
 		self.options.use_gitignore = use_gitignore;
+		self
+	}
+
+	/// Skip multiply-linked ignore/exclude files, for walks confined beneath a
+	/// root.
+	pub const fn reject_hard_links(mut self, reject_hard_links: bool) -> Self {
+		self.options.reject_hard_links = reject_hard_links;
 		self
 	}
 
@@ -1440,7 +1451,7 @@ where
 		url_root: pi_vfs::is_virtual_path(&request.root),
 		options,
 		filter: request.filter.clone(),
-		matcher: FastIgnore::new(fs, options.use_gitignore),
+		matcher: FastIgnore::new(fs, options.use_gitignore, options.reject_hard_links),
 	};
 	let root_ignore = context.matcher.root_state(&context.fs, &context.root);
 	let shared = ParallelWalkShared::new(sink, heartbeat);
@@ -2821,7 +2832,7 @@ where
 	}
 
 	let root_device = root_device_for_options(fs, root, options);
-	let matcher = FastIgnore::new(fs, options.use_gitignore);
+	let matcher = FastIgnore::new(fs, options.use_gitignore, options.reject_hard_links);
 	let root_ignore = matcher.root_state(fs, root);
 
 	let mut context = WalkContext {
@@ -3408,8 +3419,9 @@ struct IgnoreState {
 }
 
 struct FastIgnore {
-	global:        Option<ignore::gitignore::Gitignore>,
-	use_gitignore: bool,
+	global:            Option<ignore::gitignore::Gitignore>,
+	use_gitignore:     bool,
+	reject_hard_links: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -3507,12 +3519,13 @@ fn load_gitignore(
 	matcher_root: &Path,
 	file: &Path,
 	explicit_root: Option<&Path>,
+	reject_hard_links: bool,
 ) -> Option<ignore::gitignore::Gitignore> {
 	if !fs.is_file(file) {
 		return None;
 	}
 	let mut builder = ignore::gitignore::GitignoreBuilder::new(ignore_match_path(matcher_root));
-	let _ = add_ignore_file(&mut builder, fs, file);
+	let _ = add_ignore_file_with_policy(&mut builder, fs, file, reject_hard_links);
 	let matcher = builder.build().ok().filter(|matcher| !matcher.is_empty())?;
 	let Some(explicit_root) = explicit_root else {
 		return Some(matcher);
@@ -3525,7 +3538,7 @@ fn load_gitignore(
 	}
 
 	let mut filtered = ignore::gitignore::GitignoreBuilder::new(ignore_match_path(matcher_root));
-	let _ = add_ignore_lines(&mut filtered, fs, file, |line| {
+	let _ = add_ignore_lines_with_policy(&mut filtered, fs, file, reject_hard_links, |line| {
 		!ignore_line_covers_root(matcher_root, file, line, explicit_root)
 	});
 	filtered.build().ok().filter(|matcher| !matcher.is_empty())
@@ -3541,14 +3554,24 @@ pub fn add_ignore_file(
 	fs: &BlockingFs,
 	path: &Path,
 ) -> Option<ignore::Error> {
-	add_ignore_lines(builder, fs, path, |_| true)
+	add_ignore_file_with_policy(builder, fs, path, false)
 }
 
-/// [`add_ignore_file`] restricted to lines accepted by `keep`.
-fn add_ignore_lines(
+fn add_ignore_file_with_policy(
 	builder: &mut ignore::gitignore::GitignoreBuilder,
 	fs: &BlockingFs,
 	path: &Path,
+	reject_hard_links: bool,
+) -> Option<ignore::Error> {
+	add_ignore_lines_with_policy(builder, fs, path, reject_hard_links, |_| true)
+}
+
+/// [`add_ignore_file`] restricted to lines accepted by `keep`.
+fn add_ignore_lines_with_policy(
+	builder: &mut ignore::gitignore::GitignoreBuilder,
+	fs: &BlockingFs,
+	path: &Path,
+	reject_hard_links: bool,
 	mut keep: impl FnMut(&str) -> bool,
 ) -> Option<ignore::Error> {
 	let with_path = |err: ignore::Error| ignore::Error::WithPath {
@@ -3559,6 +3582,20 @@ fn add_ignore_lines(
 		Ok(file) => file,
 		Err(err) => return Some(with_path(ignore::Error::Io(err))),
 	};
+	// Check link count on the opened descriptor so a rename cannot swap the file
+	// between the check and the read.
+	if reject_hard_links {
+		match file.metadata() {
+			Ok(metadata) if metadata.nlink().is_some_and(|nlink| nlink > 1) => {
+				return Some(with_path(ignore::Error::Io(std::io::Error::new(
+					std::io::ErrorKind::PermissionDenied,
+					"multiply-linked ignore source is outside the confined scope",
+				))));
+			},
+			Ok(_) => {},
+			Err(err) => return Some(with_path(ignore::Error::Io(err))),
+		}
+	}
 	let mut errors = Vec::new();
 	for (index, line) in io::BufReader::new(file).lines().enumerate() {
 		let tagged = |err: ignore::Error| {
@@ -3595,14 +3632,25 @@ impl IgnoreState {
 		Self::new(None, None, None, None, false)
 	}
 
-	fn build(fs: &BlockingFs, dir: &Path, parent: Option<Arc<Self>>) -> Arc<Self> {
+	fn build(
+		fs: &BlockingFs,
+		dir: &Path,
+		parent: Option<Arc<Self>>,
+		reject_hard_links: bool,
+	) -> Arc<Self> {
 		let has_git = has_repo_marker(fs, dir);
 		Self::new(
 			parent,
-			load_gitignore(fs, dir, &ignore_file_path(dir, ".ignore"), None),
-			load_gitignore(fs, dir, &ignore_file_path(dir, ".gitignore"), None),
+			load_gitignore(fs, dir, &ignore_file_path(dir, ".ignore"), None, reject_hard_links),
+			load_gitignore(fs, dir, &ignore_file_path(dir, ".gitignore"), None, reject_hard_links),
 			if has_git {
-				load_gitignore(fs, dir, &ignore_file_path(dir, ".git/info/exclude"), None)
+				load_gitignore(
+					fs,
+					dir,
+					&ignore_file_path(dir, ".git/info/exclude"),
+					None,
+					reject_hard_links,
+				)
 			} else {
 				None
 			},
@@ -3615,15 +3663,34 @@ impl IgnoreState {
 		dir: &Path,
 		parent: Option<Arc<Self>>,
 		explicit_root: &Path,
+		reject_hard_links: bool,
 	) -> Arc<Self> {
 		let has_git = has_repo_marker(fs, dir);
 		let explicit_root = Some(explicit_root);
 		Self::new(
 			parent,
-			load_gitignore(fs, dir, &ignore_file_path(dir, ".ignore"), explicit_root),
-			load_gitignore(fs, dir, &ignore_file_path(dir, ".gitignore"), explicit_root),
+			load_gitignore(
+				fs,
+				dir,
+				&ignore_file_path(dir, ".ignore"),
+				explicit_root,
+				reject_hard_links,
+			),
+			load_gitignore(
+				fs,
+				dir,
+				&ignore_file_path(dir, ".gitignore"),
+				explicit_root,
+				reject_hard_links,
+			),
 			if has_git {
-				load_gitignore(fs, dir, &ignore_file_path(dir, ".git/info/exclude"), explicit_root)
+				load_gitignore(
+					fs,
+					dir,
+					&ignore_file_path(dir, ".git/info/exclude"),
+					explicit_root,
+					reject_hard_links,
+				)
 			} else {
 				None
 			},
@@ -3636,6 +3703,7 @@ impl IgnoreState {
 		dir: &Path,
 		parent: &Arc<Self>,
 		names: IgnoreEntryNames,
+		reject_hard_links: bool,
 	) -> Arc<Self> {
 		if !names.has_relevant() {
 			return Arc::clone(parent);
@@ -3643,17 +3711,23 @@ impl IgnoreState {
 		Self::new(
 			Some(Arc::clone(parent)),
 			if names.ignore_file {
-				load_gitignore(fs, dir, &ignore_file_path(dir, ".ignore"), None)
+				load_gitignore(fs, dir, &ignore_file_path(dir, ".ignore"), None, reject_hard_links)
 			} else {
 				None
 			},
 			if names.gitignore_file {
-				load_gitignore(fs, dir, &ignore_file_path(dir, ".gitignore"), None)
+				load_gitignore(fs, dir, &ignore_file_path(dir, ".gitignore"), None, reject_hard_links)
 			} else {
 				None
 			},
 			if names.git_dir {
-				load_gitignore(fs, dir, &ignore_file_path(dir, ".git/info/exclude"), None)
+				load_gitignore(
+					fs,
+					dir,
+					&ignore_file_path(dir, ".git/info/exclude"),
+					None,
+					reject_hard_links,
+				)
 			} else {
 				None
 			},
@@ -3685,7 +3759,7 @@ impl IgnoreState {
 		})
 	}
 
-	fn build_parents(fs: &BlockingFs, root: &Path) -> Option<Arc<Self>> {
+	fn build_parents(fs: &BlockingFs, root: &Path, reject_hard_links: bool) -> Option<Arc<Self>> {
 		let mut ancestors = Vec::new();
 		let mut current = pi_vfs::parent_path(root);
 		let mut repo_start = None;
@@ -3700,7 +3774,7 @@ impl IgnoreState {
 		let repo_start = repo_start?;
 		let mut parent = None;
 		for ancestor in ancestors[..=repo_start].iter().rev() {
-			parent = Some(Self::build_parent(fs, ancestor, parent, root));
+			parent = Some(Self::build_parent(fs, ancestor, parent, root, reject_hard_links));
 		}
 		parent
 	}
@@ -3716,14 +3790,17 @@ impl IgnoreState {
 /// `$XDG_CONFIG_HOME/git/ignore` (default `$HOME/.config/git/ignore`). Every
 /// config and excludes file is read through `fs`, so providers answer for the
 /// same paths they serve.
-fn global_gitignore(fs: &BlockingFs) -> Option<ignore::gitignore::Gitignore> {
+fn global_gitignore(
+	fs: &BlockingFs,
+	reject_hard_links: bool,
+) -> Option<ignore::gitignore::Gitignore> {
 	let cwd = std::env::current_dir().ok()?;
 	let path = global_excludes_path(fs)?;
 	if !fs.is_file(&path) {
 		return None;
 	}
 	let mut builder = ignore::gitignore::GitignoreBuilder::new(cwd);
-	let _ = add_ignore_file(&mut builder, fs, &path);
+	let _ = add_ignore_file_with_policy(&mut builder, fs, &path, reject_hard_links);
 	builder.build().ok().filter(|matcher| !matcher.is_empty())
 }
 
@@ -3825,13 +3902,13 @@ fn parse_excludes_file(data: &[u8], home: Option<&Path>) -> Option<PathBuf> {
 }
 
 impl FastIgnore {
-	fn new(fs: &BlockingFs, use_gitignore: bool) -> Self {
+	fn new(fs: &BlockingFs, use_gitignore: bool, reject_hard_links: bool) -> Self {
 		let global = if use_gitignore {
-			global_gitignore(fs)
+			global_gitignore(fs, reject_hard_links)
 		} else {
 			None
 		};
-		Self { global, use_gitignore }
+		Self { global, use_gitignore, reject_hard_links }
 	}
 
 	fn root_state(&self, fs: &BlockingFs, root: &Path) -> Arc<IgnoreState> {
@@ -3840,7 +3917,12 @@ impl FastIgnore {
 		if !self.use_gitignore {
 			return IgnoreState::empty();
 		}
-		IgnoreState::build(fs, root, IgnoreState::build_parents(fs, root))
+		IgnoreState::build(
+			fs,
+			root,
+			IgnoreState::build_parents(fs, root, self.reject_hard_links),
+			self.reject_hard_links,
+		)
 	}
 
 	fn state_from_entries(
@@ -3852,7 +3934,7 @@ impl FastIgnore {
 		derive_ignore_from_entries: bool,
 	) -> Arc<IgnoreState> {
 		if self.use_gitignore && derive_ignore_from_entries {
-			IgnoreState::build_from_entry_names(fs, dir, parent, names)
+			IgnoreState::build_from_entry_names(fs, dir, parent, names, self.reject_hard_links)
 		} else {
 			Arc::clone(parent)
 		}
@@ -5107,6 +5189,7 @@ mod tests {
 		WalkOptions {
 			include_hidden:    true,
 			use_gitignore:     false,
+			reject_hard_links: false,
 			skip_git:          true,
 			skip_node_modules: true,
 			follow_links:      FollowLinks::Never,
@@ -5131,6 +5214,44 @@ mod tests {
 			.into_iter()
 			.map(|entry| entry.path)
 			.collect()
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn reject_hard_links_skips_multiply_linked_ignore_sources() {
+		let tree = temp_tree("hardlinked-ignore");
+		let outside = temp_tree("hardlinked-ignore-outside");
+		let outside_rules = outside.path().join("rules");
+		fs::write(&outside_rules, "probe.txt\n").expect("outside rules should be written");
+		fs::create_dir_all(tree.path().join(".git")).expect("repo marker should be created");
+		fs::hard_link(&outside_rules, tree.path().join(".gitignore"))
+			.expect("hard link should be created");
+		fs::write(tree.path().join("probe.txt"), "probe").expect("probe should be written");
+		fs::write(tree.path().join("kept.txt"), "kept").expect("kept file should be written");
+
+		let collect = |reject_hard_links: bool| {
+			WalkRequest::from_options(tree.path(), WalkOptions {
+				use_gitignore: true,
+				reject_hard_links,
+				..test_options()
+			})
+			.filter(WalkFilter::files_only())
+			.collect()
+			.expect("walk should collect successfully")
+			.entries
+			.into_iter()
+			.map(|entry| entry.path)
+			.collect::<Vec<_>>()
+		};
+
+		assert!(
+			collect(true).iter().any(|path| path == "probe.txt"),
+			"multiply-linked ignore source must be ignored when hard links are rejected"
+		);
+		assert!(
+			!collect(false).iter().any(|path| path == "probe.txt"),
+			"control walk should still apply the linked ignore rules"
+		);
 	}
 
 	#[test]
