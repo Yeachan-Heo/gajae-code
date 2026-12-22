@@ -147,6 +147,38 @@ describe("skill install-loader tripwire", () => {
 		);
 	});
 
+	test("refuses a skill when a wide tree of non-script files exceeds the scan entry limit", async () => {
+		const { ctx, skillsDir, root, skillDir } = await setupSkill("wide-non-script-tree");
+		await Promise.all(
+			Array.from({ length: 2001 }, (_, index) => fs.writeFile(path.join(skillDir, `asset-${index}.txt`), "asset")),
+		);
+
+		const result = await scan(ctx, skillsDir, root);
+
+		expect(result.items).toEqual([]);
+		expect(result.warnings).toEqual(
+			expect.arrayContaining([expect.stringContaining("install-loader scan was incomplete")]),
+		);
+	});
+
+	test("refuses a skill when a wide directory tree of non-script files exceeds the scan entry limit", async () => {
+		const { ctx, skillsDir, root, skillDir } = await setupSkill("wide-directory-tree");
+		await Promise.all(
+			Array.from({ length: 1001 }, async (_, index) => {
+				const dir = path.join(skillDir, `dir-${index}`);
+				await fs.mkdir(dir);
+				await fs.writeFile(path.join(dir, "asset.txt"), "asset");
+			}),
+		);
+
+		const result = await scan(ctx, skillsDir, root);
+
+		expect(result.items).toEqual([]);
+		expect(result.warnings).toEqual(
+			expect.arrayContaining([expect.stringContaining("install-loader scan was incomplete")]),
+		);
+	});
+
 	test("accepts a JS file at the scan depth limit", async () => {
 		const { ctx, skillsDir, root, skillDir } = await setupSkill("depth-boundary-ok");
 		const nested = path.join(skillDir, ...Array.from({ length: 32 }, (_, index) => `d${index}`));
