@@ -306,7 +306,8 @@ pub const fn pi_natives_two_pass_prune_sentinel() {}
 /// Confined filesystem capability sentinel.
 ///
 /// The loader and embedder require this sentinel so a same-version artifact
-/// built before the confined file operations were exported fails closed.
+/// whose confined writes publish without the exclusive or exchange rename
+/// fails closed.
 #[napi(js_name = "__piNativesConfinedFsV1")]
 pub const fn pi_natives_confined_fs_sentinel() {}
 

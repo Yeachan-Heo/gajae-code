@@ -676,7 +676,8 @@ export declare function __gjcInstallTokioRuntime(): void
  * Confined filesystem capability sentinel.
  *
  * The loader and embedder require this sentinel so a same-version artifact
- * built before the confined file operations were exported fails closed.
+ * whose confined writes publish without the exclusive or exchange rename
+ * fails closed.
  */
 export declare function __piNativesConfinedFsV1(): void
 

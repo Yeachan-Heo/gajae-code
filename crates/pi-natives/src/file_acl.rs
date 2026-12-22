@@ -168,7 +168,8 @@ impl FileAcl {
 			unsafe { acl_free(acl) };
 		}
 		match err {
-			Some(err) if err.raw_os_error() != Some(libc::ENOTSUP) => Err(err),
+			// Without an ACL to restore, a volume that has none is already right.
+			Some(err) if self.acl.is_some() || err.raw_os_error() != Some(libc::ENOTSUP) => Err(err),
 			_ => Ok(()),
 		}
 	}
