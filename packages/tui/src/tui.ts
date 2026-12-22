@@ -1038,19 +1038,21 @@ function matchLaneBoundary(
 	previewStart: number,
 ): { row: number; prefix?: string } {
 	if (previewStart <= previous.top || previous.top <= previous.offset) return { row };
+	// laneText strips all whitespace, so a newline can represent a whole
+	// blank row without colliding with text or soft-wrapped fragments.
+	const boundaryText = (line: string, width: number) => laneText(line, width) || "\n";
 	const visible = previous.rows
 		.slice(previous.top, previewStart)
-		.map(line => laneText(line, previous.width))
+		.map(line => boundaryText(line, previous.width))
 		.join("")
 		.slice(fragment.length);
 	if (!visible) return { row };
-	const remaining = current.rows.slice(row, current.top).map(line => laneText(line, current.width));
+	const remaining = current.rows.slice(row, current.top).map(line => boundaryText(line, current.width));
 	const body = remaining.join("");
 	let admitted = fragment;
 	// Extend through repeated rows until the match is unambiguous.
 	for (let i = previous.top - 1; i >= previous.offset; i--) {
-		const part = laneText(previous.rows[i], previous.width);
-		if (!part) continue;
+		const part = boundaryText(previous.rows[i], previous.width);
 		admitted = part + admitted;
 		const anchor = admitted + visible;
 		const start = body.indexOf(anchor);

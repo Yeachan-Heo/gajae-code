@@ -731,7 +731,7 @@ describe("tool completion compacts the pinned TUI", () => {
 				tui.stop();
 			}
 		});
-		for (const coalesced of [false, true, "stay-folded", "settle-together", "repeat-together"]) {
+		for (const coalesced of [false, true, "stay-folded", "settle-together", "repeat-together", "blank-together"]) {
 			it(`does not duplicate committed tool rows when folding across an IRC lane change (coalesced=${coalesced}, ${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
 				const width = 100;
 				const terminal = new VirtualTerminal(width, 24, { isProcessTerminal });
@@ -744,11 +744,13 @@ describe("tool completion compacts the pinned TUI", () => {
 				const footer = fixed(["editor", "footer"]);
 				chatContainer.addChild(new Text(`preceding-${"x".repeat(80)}`, 0, 0));
 				chatContainer.addChild(toolA);
-				const together = coalesced === "settle-together" || coalesced === "repeat-together";
+				const together = typeof coalesced === "string" && coalesced.endsWith("-together");
 				const replies = Array.from({ length: 45 }, (_, i) => `between-${coalesced === "repeat-together" ? 0 : i}`);
 				if (together) {
 					toolA.setExpanded(true);
-					chatContainer.addChild(fixed(replies));
+					chatContainer.addChild(
+						fixed(coalesced === "blank-together" ? [...replies, ...Array(24).fill("")] : replies),
+					);
 				}
 				chatContainer.addChild(toolB);
 				tui.addChild(split);
