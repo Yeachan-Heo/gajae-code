@@ -5,6 +5,7 @@
  * createAgentSession() options. The SDK does the heavy lifting.
  */
 
+import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -12,16 +13,25 @@ import { createInterface } from "node:readline/promises";
 import type { ImageContent } from "@gajae-code/ai/core";
 import {
 	$pickenv,
+	getAgentDbPath,
 	getAgentDir,
+	getConfigRootDir,
+	getEffectiveLogsDir,
+	getNativesDir,
+	getPluginsDir,
 	getProjectDir,
+	getReportsDir,
+	getToolIssuesDbPath,
+	isEnoent,
 	logger,
 	normalizePathForComparison,
 	postmortem,
+	resolveEquivalentPath,
 	setProjectDir,
 	VERSION,
 } from "@gajae-code/utils";
-import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
-import { canonicalEnvKey } from "@gajae-code/utils/env-file";
+import { isEmbeddedCompiledModule, startupProjectEnvSnapshot } from "@gajae-code/utils/env";
+import { canonicalEnvKey, type ProjectEnvSnapshot } from "@gajae-code/utils/env-file";
 import chalk from "chalk";
 import { discoverAppendSystemPromptFile } from "./cli/append-system-prompt";
 import { type Args, resolvePlanModelOverride } from "./cli/args";
@@ -58,6 +68,7 @@ import { initializeWithSettings } from "./discovery";
 import { findExactMCPConfigPathSymlink, formatExactMCPConfigSymlinkWarning } from "./discovery/mcp-json";
 import { exportFromFile } from "./export/html";
 import type { ExtensionUIContext } from "./extensibility/extensions/types";
+import { parseLaunchWorktreeMode } from "./gjc-runtime/launch-worktree";
 import { releaseLaunchWorktreeReservationAfterRegistration } from "./gjc-runtime/launch-worktree-reservation";
 import { persistCoordinatorRuntimeInputReady } from "./gjc-runtime/session-state-sidecar";
 import { assertMasterLaunchArgs, assertMasterLaunchDisposition, createMasterModeContext } from "./master-mode/context";
@@ -106,6 +117,12 @@ import { SessionMigrationBusyError } from "./session/internal/session-open-error
 import { composeOperatorMessage, operatorErrorMessage } from "./session/operator-error-message";
 import { markInteractiveParent, setPrimaryControlSurface } from "./session/primary-control-surface";
 import { excludeMetadataOnlySessions } from "./session/resume-picker-filter";
+import {
+	isConfinementSupported,
+	printableRecordedPath,
+	recordsConfinedRoot,
+	sessionMatchesConfinement,
+} from "./session/session-confinement";
 import { checkSessionHandover, handOverSession, type SessionHandoverWaitOptions } from "./session/session-handover";
 import {
 	resolveResumableSession,
@@ -144,6 +161,9 @@ import { parseSlashCommand } from "./slash-commands/helpers/parse";
 import { resolvePromptInput } from "./system-prompt";
 import { persistTaskTokenLog, resolveTaskTokenLogDir, taskTokenLogFromUsage } from "./task/token-log";
 import type { LspStartupServerInfo } from "./tools";
+import { sandboxExecAvailable } from "./tools/confine-sandbox";
+import { confineSourceWorkerRefusal } from "./tools/confine-source-worker";
+import { BUN_CONFIG_FILE, confinedRootRefusal, confinedStorageRefusal } from "./tools/workspace-confine";
 import { getDisplayChangelogEntries, getInstalledVersionChangelogEntry, getNewEntries } from "./utils/changelog";
 import type { EventBus } from "./utils/event-bus";
 import { installHerdrCoreStatusReporter } from "./utils/herdr-core-status";
@@ -291,6 +311,7 @@ export function resolveAcpStartupOptions(
 		| "providerSessionId"
 		| "resume"
 		| "sessionDir"
+		| "confine"
 		| "skills"
 		| "plan"
 		| "systemPrompt"
@@ -332,6 +353,7 @@ export function resolveAcpStartupOptions(
 		...(parsed.providerSessionId ? ["--provider-session-id"] : []),
 		...(parsed.resume ? ["--resume"] : []),
 		...(parsed.sessionDir ? ["--session-dir"] : []),
+		...(parsed.confine ? ["--confine"] : []),
 		...(parsed.skills !== undefined ? ["--skills"] : []),
 		...(parsed.plan ? ["--plan"] : []),
 		...(parsed.systemPrompt ? ["--system-prompt"] : []),
@@ -980,11 +1002,162 @@ type OpenExistingSessionStrict = (
 	destination: SessionDestination,
 	storage?: undefined,
 	migrationPolicy?: SessionDirectoryMigrationPolicy,
+	sessionMemoryMode?: undefined,
+	ownership?: unknown,
+	expectedConfinedRoot?: string,
 ) => Promise<StrictSessionOpenResult>;
 
 export const BARE_RESUME_CONFLICT_ERROR =
 	"--resume without a session cannot be combined with --continue, --fork, or --no-session.";
 export const BARE_RESUME_INTERACTIVE_ERROR = "--resume requires an interactive terminal; use --resume <id>.";
+export const CONFINE_UNSUPPORTED_PLATFORM_ERROR =
+	"--confine needs macOS: the confined shell and file walks run under /usr/bin/sandbox-exec, which this system lacks.";
+export const CONFINE_ACP_ERROR =
+	"--confine cannot be combined with --mode acp: an ACP client opens sessions in directories it chooses, and its file and terminal bridge runs outside the sandbox.";
+/**
+ * A source-run gjc is a Bun program, and Bun loads `bunfig.toml` from its working
+ * directory, running any code it preloads, before gjc starts; the compiled binary is
+ * built not to. A check inside gjc runs too late to stop that, so confinement is refused
+ * where a later launch would run code the confined model could have changed:
+ *
+ * - Under the source runtime, any root `bunfig.toml`: this launch already loaded it.
+ * - Under the compiled binary, a root `bunfig.toml` with a top-level `preload`, or one
+ *   that is linked or cannot be parsed to rule one out: the model could rewrite the
+ *   preloaded files, and the next source-run gjc (or other Bun program) started in the
+ *   root would run them on the host before anything could refuse.
+ *
+ * The model cannot create or change a `bunfig.toml` itself (`isBunConfigPath`), and Bun
+ * reads only the one in its working directory, so a root without a preload cannot gain one.
+ */
+export async function confineBunConfigRefusal(
+	root: string,
+	compiled = isEmbeddedCompiledModule(),
+): Promise<string | undefined> {
+	const configFile = path.join(root, BUN_CONFIG_FILE);
+	let config: Stats | undefined;
+	try {
+		config = await fs.lstat(configFile);
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+	}
+	if (!compiled) {
+		return `--confine refused: ${root} has a ${BUN_CONFIG_FILE}, which Bun loads, including any code it preloads, before a source-run gjc starts, and a confined model could change that code. Run the prebuilt gjc binary, which does not read ${BUN_CONFIG_FILE}, or omit --confine.`;
+	}
+	// A link (symbolic or hard) could put the configuration's bytes in a file the model may write.
+	if (config?.isFile() && config.nlink === 1 && !bunConfigPreloads(await fs.readFile(configFile, "utf8")))
+		return undefined;
+	return `--confine refused: ${configFile} has a top-level preload, or is linked or could not be read to rule one out. Bun runs preloaded code before any later source-run gjc or other Bun program started in ${root}, and a confined model could change that code. Remove the preload, or omit --confine.`;
+}
+
+/** True when `bunfig.toml` text names code to preload at Bun startup, or cannot be parsed. */
+function bunConfigPreloads(text: string): boolean {
+	let parsed: unknown;
+	try {
+		parsed = Bun.TOML.parse(text);
+	} catch {
+		return true;
+	}
+	const preload = (parsed as { preload?: unknown }).preload;
+	return preload !== undefined && !(Array.isArray(preload) && preload.length === 0);
+}
+/**
+ * A confined session's transcript, artifacts, and agent directory are written and read
+ * by the host by pathname, so none may live where the confined model can write
+ * ({@link confinedStorageRefusal}). `sessionDir` is `--session-dir` as given: the
+ * session manager resolves an in-root link to it once, but a later launch with the same
+ * argument follows whatever the model re-pointed that link to. `mcpConfig` is
+ * `--mcp-config` as given: its servers run on the host, outside the sandbox, so the model
+ * must not be able to rewrite the file a later launch reads.
+ */
+export function confineStorageLaunchRefusal(
+	sessionManager: Pick<SessionManager, "getCwd" | "getSessionFile">,
+	agentDir: string = getAgentDir(),
+	sessionDir?: string,
+	mcpConfig?: string,
+	userStorage: readonly string[] = gjcUserStorageDirs(),
+): string | undefined {
+	const root = sessionManager.getCwd();
+	const rootRefusal = confinedRootRefusal(root);
+	if (rootRefusal) return rootRefusal;
+	const sessionFile = sessionManager.getSessionFile();
+	// The agent directory (credentials, every project's transcripts, the SDK broker's
+	// token) and gjc's user-wide storage (plugins and natives it loads, its databases and
+	// logs) stay outside the root, `.gjc` included, rather than relying on the name-based
+	// rules that close `.gjc` to the model alone.
+	const unreadable = { allowControlDirectory: false };
+	let refusal =
+		(sessionDir ? confinedStorageRefusal(root, sessionDir, "session directory") : undefined) ??
+		(sessionFile ? confinedStorageRefusal(root, path.dirname(sessionFile), "session directory") : undefined) ??
+		confinedStorageRefusal(root, agentDir, "agent directory", unreadable) ??
+		(mcpConfig ? confinedStorageRefusal(root, mcpConfig, "MCP config file") : undefined);
+	for (const directory of userStorage) {
+		refusal ??= confinedStorageRefusal(root, directory, "gjc data directory", unreadable);
+	}
+	return refusal;
+}
+
+/**
+ * Where gjc keeps user-wide state outside the agent directory: the config root, the
+ * data, state, and cache roots (which XDG variables may move), its plugins, and its logs.
+ */
+function gjcUserStorageDirs(): string[] {
+	return [
+		...new Set([
+			getConfigRootDir(),
+			path.dirname(getToolIssuesDbPath()),
+			path.dirname(getReportsDir()),
+			path.dirname(getNativesDir()),
+			path.dirname(getAgentDbPath()),
+			getPluginsDir(),
+			getEffectiveLogsDir(),
+		]),
+	];
+}
+/** True when a `--resume` argument names a transcript file rather than a session id. */
+function isSessionPathArgument(sessionArg: string): boolean {
+	return sessionArg.includes("/") || sessionArg.includes("\\") || sessionArg.endsWith(".jsonl");
+}
+
+/**
+ * Why a confined session rooted at `sessionRoot` may not run in a launch from `launchRoot`,
+ * or `undefined` when they are the same directory. A confined session never moves: it
+ * resumes in the root it was created in, and only from there.
+ */
+export function confinedRootMismatch(sessionRoot: string, launchRoot: string): string | undefined {
+	if (resolveEquivalentPath(sessionRoot) === resolveEquivalentPath(launchRoot)) return undefined;
+	return `--confine refused: the session is confined to ${printableRecordedPath(sessionRoot)}, not to this directory (${printableRecordedPath(launchRoot)}). A confined session resumes only in its own root: run gjc --confine there.`;
+}
+
+function confinedUnknownRootRefusal(launchRoot: string): string {
+	return `--confine refused: the session does not record the root it is confined to, so it cannot run in this directory (${printableRecordedPath(launchRoot)}). A confined session resumes only in its own root: run gjc --confine there.`;
+}
+
+/**
+ * {@link confinedRootMismatch} for a transcript named by path, read from its header
+ * before anything opens it. A missing or unreadable header is left to the open, which
+ * refuses it.
+ */
+function confinedResumeRootRefusal(sessionFile: string, launchRoot: string): string | undefined {
+	const header = SessionManager.inspectTranscriptScope(sessionFile);
+	if (!header?.confined) return undefined;
+	return header.cwd === undefined
+		? confinedUnknownRootRefusal(launchRoot)
+		: confinedRootMismatch(header.cwd, launchRoot);
+}
+
+/** {@link confinedRootMismatch} for a confined fork source, rejecting a source with no recorded root. */
+function confinedForkRootRefusal(
+	sourceScope: { readonly confined: boolean; readonly cwd: string | undefined },
+	launchRoot: string,
+): string | undefined {
+	if (!sourceScope.confined) return undefined;
+	return sourceScope.cwd === undefined
+		? confinedUnknownRootRefusal(launchRoot)
+		: confinedRootMismatch(sourceScope.cwd, launchRoot);
+}
+
+export const CONFINE_WORKTREE_ERROR =
+	"--confine cannot be combined with --worktree: linked worktrees use external Git metadata outside the confined directory. Omit --worktree and use a standalone checkout for confinement, or omit --confine.";
 
 /** Resolves only the managed agent root needed for pre-consent picker inventory. */
 export function resolveManagedAgentDirForScope(_cwd: string): string {
@@ -1029,6 +1202,16 @@ export class SessionNotFoundError extends Error {
 
 	get sessionId(): string {
 		return this.#sessionId;
+	}
+}
+
+/** `--confine --resume <id>` matched a confined session recorded for another root; nothing was opened. */
+export class ConfinedResumeRootError extends Error {
+	readonly code = "confined_root_mismatch" as const;
+
+	constructor(message: string) {
+		super(message);
+		this.name = "ConfinedResumeRootError";
 	}
 }
 
@@ -1084,6 +1267,7 @@ export function operatorFacingSessionOpenMessage(
 	if (value instanceof SessionHeldError)
 		return sessionHeldCliMessage(value, options.print === true, options.fork ?? {});
 	if (value instanceof SessionOwnershipError) return value.operatorMessage;
+	if (value instanceof ConfinedResumeRootError) return value.message;
 	const code =
 		value instanceof SessionForkDeclinedError
 			? value.code
@@ -1565,6 +1749,16 @@ export async function createSessionManager(
 		}
 		const forkSource = parsed.fork;
 		if (forkSource.includes("/") || forkSource.includes("\\") || forkSource.endsWith(".jsonl")) {
+			// Inspect the source read-only: opening it would create a missing path
+			// as an ordinary transcript before the scope check could reject it.
+			const sourceScope = SessionManager.inspectTranscriptScope(path.resolve(forkSource));
+			if (!sourceScope || sourceScope.confined !== (parsed.confine === true)) {
+				throw new SessionNotFoundError(forkSource);
+			}
+			if (parsed.confine === true) {
+				const rootRefusal = confinedForkRootRefusal(sourceScope, cwd);
+				if (rootRefusal) throw new ConfinedResumeRootError(rootRefusal);
+			}
 			return await SessionManager.forkFrom(
 				forkSource,
 				cwd,
@@ -1573,6 +1767,7 @@ export async function createSessionManager(
 				migrationPolicy,
 				sessionMemoryMode,
 				ownership,
+				{ confined: parsed.confine === true },
 			);
 		}
 		const match = await resolveResumableSession(
@@ -1581,9 +1776,16 @@ export async function createSessionManager(
 			parsed.sessionDir,
 			undefined,
 			parsed.sessionDir ? undefined : activeSettings.getAgentDir(),
+			parsed.confine === true,
 		);
 		if (!match) {
 			throw new SessionNotFoundError(forkSource);
+		}
+		if (parsed.confine === true) {
+			const sourceScope = SessionManager.inspectTranscriptScope(match.session.path);
+			if (!sourceScope?.confined) throw new SessionNotFoundError(forkSource);
+			const rootRefusal = confinedForkRootRefusal(sourceScope, cwd);
+			if (rootRefusal) throw new ConfinedResumeRootError(rootRefusal);
 		}
 		return await SessionManager.forkFrom(
 			match.session.path,
@@ -1593,11 +1795,14 @@ export async function createSessionManager(
 			migrationPolicy,
 			sessionMemoryMode,
 			ownership,
+			{ confined: parsed.confine === true },
 		);
 	}
 
 	if (parsed.noSession) {
-		return SessionManager.inMemory();
+		const ephemeral = SessionManager.inMemory();
+		if (parsed.confine) ephemeral.confineToCwd();
+		return ephemeral;
 	}
 	if (typeof parsed.resume === "string") {
 		const sessionArg = parsed.resume;
@@ -1623,6 +1828,11 @@ export async function createSessionManager(
 		): Promise<HeldStartupResolution | undefined> => {
 			const probed = await probe;
 			if (!probed) return undefined;
+			// A held transcript of the other scope is not this launch's session; offering to fork it
+			// would bypass the same-flag resume contract the open below enforces.
+			const sourceScope = SessionManager.inspectTranscriptScope(sourcePath);
+			if (!sourceScope || sourceScope.confined !== (parsed.confine === true))
+				throw new SessionNotFoundError(sessionArg);
 			const agentDir = activeSettings.getAgentDir();
 			const check = continueHere
 				? await checkSessionHandover(probed, agentDir, { onWaiting: held.waiting })
@@ -1661,6 +1871,7 @@ export async function createSessionManager(
 				migrationPolicy,
 				sessionMemoryMode,
 				ownership,
+				{ confined: parsed.confine === true },
 			);
 			held.forked(sessionHeldForkedNotice(refusal));
 			return { kind: "forked", manager: forked };
@@ -1675,16 +1886,42 @@ export async function createSessionManager(
 				if (held?.kind === "continued") held.admission?.release();
 			}
 		};
-		if (sessionArg.includes("/") || sessionArg.includes("\\") || sessionArg.endsWith(".jsonl")) {
+		if (isSessionPathArgument(sessionArg)) {
+			// Read-only root check before fork or open: opening hydrates and may sanitize and persist
+			// the transcript, which a wrong-root confined resume must never do.
+			if (parsed.confine === true) {
+				const rootRefusal = confinedResumeRootRefusal(path.resolve(sessionArg), cwd);
+				if (rootRefusal) throw new ConfinedResumeRootError(rootRefusal);
+			}
 			const forking = forkIfHeld(sessionArg, true);
 			const held = forking && (await forking);
 			if (held?.kind === "forked") return held.manager;
 			const destination = parsed.sessionDir
 				? SessionManager.explicitDestination(parsed.sessionDir)
 				: SessionManager.explicitDestination(path.dirname(sessionArg));
-			return await openAfterHandover(held, () =>
-				SessionManager.open(sessionArg, destination, undefined, migrationPolicy, sessionMemoryMode, ownership),
-			);
+			return await openAfterHandover(held, async () => {
+				// Read-only header check first: opening hydrates and may sanitize and persist
+				// the transcript, which a rejected opposite-scope resume must never do.
+				const headerScope = SessionManager.inspectTranscriptScope(sessionArg);
+				if (headerScope && headerScope.confined !== (parsed.confine === true))
+					throw new SessionNotFoundError(sessionArg);
+				const opened = await SessionManager.open(
+					sessionArg,
+					destination,
+					undefined,
+					migrationPolicy,
+					sessionMemoryMode,
+					ownership,
+					parsed.confine === true ? "resume" : "none",
+					undefined,
+					parsed.confine === true ? cwd : undefined,
+				);
+				if (opened.isFilesystemConfined() !== (parsed.confine === true)) {
+					await opened.close();
+					throw new SessionNotFoundError(sessionArg);
+				}
+				return opened;
+			});
 		}
 		const match = await resolveResumableSession(
 			sessionArg,
@@ -1692,10 +1929,15 @@ export async function createSessionManager(
 			parsed.sessionDir,
 			undefined,
 			parsed.sessionDir ? undefined : activeSettings.getAgentDir(),
+			parsed.confine === true,
 		);
 		if (!match) {
 			throw new SessionNotFoundError(sessionArg);
 		}
+		// A confined session resumes only in its own root, and is never forked into another: refused
+		// from its header before the open below hydrates, sanitizes, or forks the transcript.
+		const rootRefusal = parsed.confine === true ? confinedResumeRootRefusal(match.session.path, cwd) : undefined;
+		if (rootRefusal) throw new ConfinedResumeRootError(rootRefusal);
 		// A session from another folder is only ever forked here, so the held warning offers Fork
 		// (which answers this question too), not Continue here.
 		const otherFolder =
@@ -1718,22 +1960,33 @@ export async function createSessionManager(
 					migrationPolicy,
 					sessionMemoryMode,
 					ownership,
+					{ confined: parsed.confine === true },
 				);
 			}
-			return await SessionManager.open(
+			const opened = await SessionManager.open(
 				match.session.path,
 				sessionDestination(),
 				undefined,
 				migrationPolicy,
 				sessionMemoryMode,
 				ownership,
+				parsed.confine === true ? "resume" : "none",
+				undefined,
+				parsed.confine === true ? cwd : undefined,
 			);
+			if (opened.isFilesystemConfined() !== (parsed.confine === true)) {
+				await opened.close();
+				throw new SessionNotFoundError(sessionArg);
+			}
+			return opened;
 		});
 	}
 	// Enforce ends `continueRecent`'s search at a held session it would continue (design §1 row 4):
 	// gjc then starts fresh with a notice, except `-p --continue`, which asked for that session and
 	// refuses (row 10).
-	const legacyResumeCwds = parsed.sessionDir ? [] : await resolveLegacyAutoChdirResumeCwds(os.homedir(), cwd);
+	// A confined session continues only in its own root, never in a legacy auto-chdir workspace.
+	const legacyResumeCwds =
+		parsed.sessionDir || parsed.confine ? [] : await resolveLegacyAutoChdirResumeCwds(os.homedir(), cwd);
 	const resolveLegacyScopePolicy = async (candidateCwd: string) => {
 		const scopedSettings = await loadSettingsForScope({
 			cwd: candidateCwd,
@@ -1761,31 +2014,42 @@ export async function createSessionManager(
 				sessionMemoryMode,
 				ownership,
 				activeSettings.getAgentDir(),
+				parsed.confine === true,
 				legacyResumeCwds,
 				resolveLegacyScopePolicy,
 			);
 		} catch (error) {
 			if (!(error instanceof SessionHeldError) || refuseWhenHeld) throw error;
 			startup.notice(heldContinueNotice(error));
-			return SessionManager.create(cwd, sessionDestination(), undefined, ownership);
+			return SessionManager.create(cwd, sessionDestination(), undefined, ownership, parsed.confine === true);
 		}
 	};
 	if (parsed.continue) return await continueOrStartFresh(!startup.interactive);
 	// --resume without value is handled separately (needs picker UI)
 	// If --session-dir provided without --continue/--resume, create new session there
 	if (parsed.sessionDir) {
-		return SessionManager.create(cwd, SessionManager.explicitDestination(parsed.sessionDir), undefined, ownership);
+		return SessionManager.create(
+			cwd,
+			SessionManager.explicitDestination(parsed.sessionDir),
+			undefined,
+			ownership,
+			parsed.confine === true,
+		);
 	}
 	// A lifecycle `/session_create` child must start a FRESH session that adopts
 	// the pre-allocated id (GJC_SESSION_ID), never auto-resume existing history in
 	// the target cwd — otherwise the daemon/tmux id and the session header id
 	// diverge and close/resume-by-create-id break. Resume children are launched
 	// with `--resume <id>` (handled above) and carry no GJC_LIFECYCLE_REQUEST_ID.
+	// A confined launch creates its fresh manager here, confined (it adopts the same
+	// id): the session factory's fallback would create an ordinary one.
 	if (
 		process.env.GJC_LIFECYCLE_REQUEST_ID &&
 		/^[A-Za-z0-9._-]{1,128}$/.test(process.env.GJC_SESSION_ID?.trim() ?? "")
 	) {
-		return undefined;
+		return parsed.confine === true
+			? SessionManager.create(cwd, sessionDestination(), undefined, ownership, true)
+			: undefined;
 	}
 	// Auto-resume: behave like --continue if the setting is enabled and a prior
 	// session exists. When a prior session is resumed, mark parsed.continue so
@@ -1804,11 +2068,13 @@ export async function createSessionManager(
 		SessionManager.managedDestination(cwd, activeSettings.getAgentDir()),
 		undefined,
 		ownership,
+		parsed.confine === true,
 	);
 }
 
-export async function maybeAutoChdir(parsed: Pick<Args, "allowHome" | "cwd">): Promise<void> {
-	if (parsed.allowHome || parsed.cwd) {
+export async function maybeAutoChdir(parsed: Pick<Args, "allowHome" | "cwd" | "confine">): Promise<void> {
+	// A confined session is rooted where it is launched; it is never moved elsewhere.
+	if (parsed.allowHome || parsed.cwd || parsed.confine) {
 		return;
 	}
 
@@ -1867,6 +2133,9 @@ async function buildSessionOptions(
 
 	if (sessionManager) {
 		options.sessionManager = sessionManager;
+	}
+	if (parsed.confine === true) {
+		options.confineNetwork = parsed.confineNetwork ?? "none";
 	}
 	if (parsed.providerSessionId) {
 		options.providerSessionId = parsed.providerSessionId;
@@ -2030,7 +2299,9 @@ export interface RunRootCommandDependencies {
 	loadSettingsForScope?: typeof Settings.loadForScope;
 }
 
-type DirectSessionManager = Pick<SessionManager, "getCwd" | "getSessionFile" | "getSessionId">;
+type DirectSessionManager = Pick<SessionManager, "getCwd" | "getSessionFile" | "getSessionId"> & {
+	isFilesystemConfined?: () => boolean;
+};
 
 /**
  * Direct CLI liveness is meaningful only for sessions with a durable transcript.
@@ -2113,6 +2384,7 @@ export async function registerDirectSession(
 				locator,
 				endpointGeneration: 0,
 				pid: process.pid,
+				...(activeManager.isFilesystemConfined?.() === true ? { filesystemScope: "cwd" as const } : {}),
 				...(directSessionIncarnation ? { processIncarnation: directSessionIncarnation } : {}),
 				...(dependencies.masterRole && directSessionIncarnation
 					? {
@@ -2337,15 +2609,14 @@ export function applyTerminalControlFlagsToEnv(
 }
 
 /**
- * Whether the live `HERDR_BIN_PATH` must not be used as Herdr's executable.
+ * Whether a live environment value must be treated as supplied by the project dotenv.
  *
- * A static project declaration is rejected when the live value is that
- * declaration, including surrounding whitespace. A dynamic declaration is
- * ambiguous with Bun's preload, so any live value is rejected and Herdr falls
- * back to `PATH`. A shell export is kept when the project declaration is
- * absent or is a different static string.
+ * A static project declaration matches when the live value is that declaration,
+ * including surrounding whitespace. A dynamic declaration is ambiguous with Bun's
+ * preload, so any live value matches. A shell export is kept when the project
+ * declaration is absent or is a different static string.
  */
-export function rejectProjectHerdrBinPath(
+export function isProjectSuppliedEnvValue(
 	runtime: string | undefined,
 	declared: string | undefined,
 	dynamic: boolean,
@@ -2354,6 +2625,32 @@ export function rejectProjectHerdrBinPath(
 	if (dynamic) return true;
 	if (declared === undefined) return false;
 	return runtime === declared || runtime.trim() === declared;
+}
+
+/** Whether the live `HERDR_BIN_PATH` must not be used as Herdr's executable; Herdr then falls back to `PATH`. */
+export function rejectProjectHerdrBinPath(
+	runtime: string | undefined,
+	declared: string | undefined,
+	dynamic: boolean,
+): boolean {
+	return isProjectSuppliedEnvValue(runtime, declared, dynamic);
+}
+
+export const CONFINE_PROJECT_ENV_INCOMPLETE_ERROR =
+	"--confine refused: the project .env files could not be read in full, so the values they supply to this process cannot be identified and removed.";
+
+/**
+ * Remove every live value the project dotenv files supplied. A confined root is
+ * model-writable, so its dotenv must not configure the unsandboxed host. An
+ * incomplete snapshot cannot decide provenance: `env` is left unchanged and
+ * `false` is returned so the caller refuses the launch.
+ */
+export function dropProjectSuppliedDotenvEnv(env: NodeJS.ProcessEnv, snapshot: ProjectEnvSnapshot): boolean {
+	if (snapshot.incomplete) return false;
+	for (const key of new Set([...Object.keys(snapshot.values), ...snapshot.dynamic])) {
+		if (isProjectSuppliedEnvValue(env[key], snapshot.values[key], snapshot.dynamic.has(key))) delete env[key];
+	}
+	return true;
 }
 
 /** Drop a project-supplied Herdr executable before this command spawns anything. */
@@ -2373,6 +2670,55 @@ export async function runRootCommand(
 	dropProjectSuppliedSessionOwnershipOverride(process.env, startupProjectEnvSnapshot());
 	const parsedArgs = parsed;
 	assertMasterLaunchArgs(parsedArgs);
+	// Refuse before any session exists: without the macOS sandbox every confined shell and
+	// walk would fail (and on Windows every confined file tool). Checked first, so such a
+	// system is not told to drop --worktree for a mode it cannot run at all.
+	if (parsedArgs.confine && !(isConfinementSupported() && sandboxExecAvailable())) {
+		process.stderr.write(`${CONFINE_UNSUPPORTED_PLATFORM_ERROR}\n`);
+		if (!deps.suppressProcessExit) process.exitCode = 1;
+		return;
+	}
+	if (parsedArgs.confine && parsedArgs.mode === "acp") {
+		process.stderr.write(`${CONFINE_ACP_ERROR}\n`);
+		if (!deps.suppressProcessExit) process.exitCode = 1;
+		return;
+	}
+	if (parsedArgs.confine && parseLaunchWorktreeMode(rawArgs).mode.enabled) {
+		process.stderr.write(`${CONFINE_WORKTREE_ERROR}\n`);
+		if (!deps.suppressProcessExit) process.exitCode = 1;
+		return;
+	}
+	if (parsedArgs.confine && !dropProjectSuppliedDotenvEnv(process.env, startupProjectEnvSnapshot())) {
+		process.stderr.write(`${CONFINE_PROJECT_ENV_INCOMPLETE_ERROR}\n`);
+		if (!deps.suppressProcessExit) process.exitCode = 1;
+		return;
+	}
+	// The launch directory is the root: a confined session resumes only in its own root,
+	// checked again once the session is open. Checked here as well because opening a
+	// session already writes beneath its directory, and a transcript named by path says
+	// which root it belongs to in a header the model may have written.
+	const launchSessionDir = parsedArgs.sessionDir ? path.resolve(process.cwd(), parsedArgs.sessionDir) : undefined;
+	const launchMcpConfig = parsedArgs.mcpConfig ? path.resolve(process.cwd(), parsedArgs.mcpConfig) : undefined;
+	const launchResumePath =
+		typeof parsedArgs.resume === "string" && isSessionPathArgument(parsedArgs.resume)
+			? path.resolve(process.cwd(), parsedArgs.resume)
+			: undefined;
+	const earlyStorageRefusal = parsedArgs.confine
+		? (confinedRootRefusal(process.cwd()) ??
+			confineSourceWorkerRefusal(process.cwd()) ??
+			confineStorageLaunchRefusal(
+				{ getCwd: () => process.cwd(), getSessionFile: () => launchResumePath },
+				getAgentDir(),
+				launchSessionDir,
+				launchMcpConfig,
+			) ??
+			(launchResumePath ? confinedResumeRootRefusal(launchResumePath, process.cwd()) : undefined))
+		: undefined;
+	if (earlyStorageRefusal) {
+		process.stderr.write(`${earlyStorageRefusal}\n`);
+		if (!deps.suppressProcessExit) process.exitCode = 1;
+		return;
+	}
 	let initialThemeInitialized = false;
 	let autoChdirApplied = false;
 	let bareResumeSessionManager: SessionManager | undefined;
@@ -2399,12 +2745,14 @@ export async function runRootCommand(
 		await logger.time("maybeAutoChdir", maybeAutoChdir, parsedArgs);
 		autoChdirApplied = true;
 		const resumeCwd = getProjectDir();
-		const legacyResumeCwds = parsedArgs.sessionDir
-			? []
-			: await resolveLegacyAutoChdirResumeCwds(os.homedir(), resumeCwd);
+		const legacyResumeCwds =
+			parsedArgs.sessionDir || parsedArgs.confine
+				? []
+				: await resolveLegacyAutoChdirResumeCwds(os.homedir(), resumeCwd);
 		const managedAgentDir = parsedArgs.sessionDir
 			? undefined
 			: (deps.resolveManagedAgentDirForScope ?? resolveManagedAgentDirForScope)(resumeCwd);
+		const confinedLaunch = parsedArgs.confine === true;
 		const listedSessions = parsedArgs.sessionDir
 			? await (deps.listForResumePickerReadOnly ?? SessionManager.listForResumePickerReadOnly)(
 					resumeCwd,
@@ -2417,7 +2765,13 @@ export async function runRootCommand(
 					legacyResumeCwds,
 				);
 		// Picker-only visibility rule (#8028): the inventory above stays complete.
-		const sessions = await excludeMetadataOnlySessions(listedSessions);
+		const sessions = await excludeMetadataOnlySessions(
+			listedSessions.filter(
+				session =>
+					sessionMatchesConfinement(session, confinedLaunch) &&
+					(!confinedLaunch || recordsConfinedRoot(session, resumeCwd)),
+			),
+		);
 		if (sessions.length === 0) {
 			process.stdout.write(`${chalk.dim("No sessions found")}\n`);
 			return;
@@ -2462,14 +2816,29 @@ export async function runRootCommand(
 			)
 				? selectedSession.cwd
 				: undefined;
-		const destinationCwd = selection.kind === "fork" ? resumeCwd : (selectedLegacyCwd ?? resumeCwd);
-		// Released in the `finally` below once loaded; a failed load must release it here.
-		const scopedSettings = await (deps.loadSettingsForScope ?? Settings.loadForScope)({ cwd: destinationCwd }).catch(
-			(error: unknown) => {
+		// A confined launch opens only a session of its own root, with its own scope: never a
+		// legacy auto-chdir workspace's.
+		const destinationCwd =
+			parsedArgs.confine === true || selection.kind === "fork" ? resumeCwd : (selectedLegacyCwd ?? resumeCwd);
+		if (parsedArgs.confine === true) {
+			const rootRefusal = confinedResumeRootRefusal(selection.path, resumeCwd);
+			if (rootRefusal) {
 				handoverAdmission?.release();
-				throw error;
-			},
-		);
+				process.stderr.write(
+					`${operatorFacingSessionOpenMessage(new ConfinedResumeRootError(rootRefusal)) ?? BARE_RESUME_OPEN_ERROR}\n`,
+				);
+				if (!deps.suppressProcessExit) process.exitCode = 1;
+				return;
+			}
+		}
+		// Released in the `finally` below once loaded; a failed load must release it here. A confined
+		// root is model-writable, so its project settings layer must not configure the host.
+		const scopedSettings = await (deps.loadSettingsForScope ?? Settings.loadForScope)(
+			parsedArgs.confine ? { cwd: resumeCwd, projectSettings: false } : { cwd: destinationCwd },
+		).catch((error: unknown) => {
+			handoverAdmission?.release();
+			throw error;
+		});
 		try {
 			const resumeMigrationPolicy =
 				scopedSettings.get("session.directoryMigration") === "disabled" ? "disabled" : "copy-retain";
@@ -2488,6 +2857,7 @@ export async function runRootCommand(
 					selection.kind === "fork"
 						? {
 								kind: "opened",
+								// A confined launch's copy is confined to its root, as the scope check below requires.
 								manager: await SessionManager.forkFrom(
 									selection.path,
 									resumeCwd,
@@ -2496,6 +2866,7 @@ export async function runRootCommand(
 									resumeMigrationPolicy,
 									undefined,
 									ownership,
+									{ confined: confinedLaunch },
 								),
 							}
 						: await (deps.openExistingSessionStrict ?? SessionManager.openExistingStrict)(
@@ -2505,6 +2876,7 @@ export async function runRootCommand(
 								resumeMigrationPolicy,
 								undefined,
 								ownership,
+								confinedLaunch ? resumeCwd : undefined,
 							);
 			} catch (error) {
 				const fork = sessionHeldForkSourceFor(parsedArgs, resumeCwd);
@@ -2614,8 +2986,14 @@ export async function runRootCommand(
 	}
 
 	const cwd = getProjectDir();
+	// A confined root is model-writable, so its project settings layer must not configure the host.
 	let settingsInstance =
-		deps.settings ?? (await logger.time("settings:init", deps.initializeSettings ?? Settings.init, { cwd }));
+		deps.settings ??
+		(await logger.time(
+			"settings:init",
+			deps.initializeSettings ?? Settings.init,
+			parsedArgs.confine ? { cwd, projectSettings: false } : { cwd },
+		));
 	if (parsedArgs.mode === "acp") {
 		applyAcpDefaultSettingOverrides(settingsInstance);
 	}
@@ -2855,6 +3233,40 @@ export async function runRootCommand(
 			return;
 		}
 	}
+	// Every route (fresh, continue, resume by id or path, picker, fork) must hand the
+	// tools a manager whose persisted scope matches this launch; a mismatch never starts.
+	// --confine without a manager fails closed: the session factory would create an ordinary one.
+	if (
+		sessionManager
+			? sessionManager.isFilesystemConfined() !== (parsedArgs.confine === true)
+			: parsedArgs.confine === true
+	) {
+		await sessionManager?.close().catch(() => undefined);
+		process.stderr.write(
+			`${!sessionManager ? "No confined session was opened, so --confine refused to start." : parsedArgs.confine === true ? "The opened session is not confined; --confine cannot use it." : "The opened session is confined; resume it with --confine."}\n`,
+		);
+		if (!deps.suppressProcessExit) process.exitCode = 1;
+		authStorage.close();
+		stopThemeWatcher();
+		await postmortem.cleanup();
+		return;
+	}
+	const confineLaunchRefusal = sessionManager?.isFilesystemConfined()
+		? (confinedRootRefusal(sessionManager.getCwd()) ??
+			confinedRootMismatch(sessionManager.getCwd(), cwd) ??
+			confineSourceWorkerRefusal(sessionManager.getCwd()) ??
+			(await confineBunConfigRefusal(sessionManager.getCwd())) ??
+			confineStorageLaunchRefusal(sessionManager, getAgentDir(), launchSessionDir, launchMcpConfig))
+		: undefined;
+	if (sessionManager && confineLaunchRefusal) {
+		await sessionManager.close().catch(() => undefined);
+		process.stderr.write(`${confineLaunchRefusal}\n`);
+		if (!deps.suppressProcessExit) process.exitCode = 1;
+		authStorage.close();
+		stopThemeWatcher();
+		await postmortem.cleanup();
+		return;
+	}
 
 	// Restore the resumed session's working directory so the HUD branch, the
 	// project path, and the agent's tools all match where the session was
@@ -2875,7 +3287,8 @@ export async function runRootCommand(
 			}
 		}
 	}
-	if (restoredLegacySessionCwd && !deps.settings && isSettingsInitialized()) {
+	// A confined session's settings never take a project layer, so a legacy workspace's does not apply.
+	if (restoredLegacySessionCwd && !parsedArgs.confine && !deps.settings && isSettingsInitialized()) {
 		const legacyScopes = await resolveLegacyAutoChdirResumeCwds(os.homedir(), cwd);
 		if (
 			legacyScopes.some(

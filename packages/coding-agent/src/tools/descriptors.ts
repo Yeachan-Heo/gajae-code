@@ -336,8 +336,51 @@ function defaultAvailabilityContext(session: ToolSession): ToolAvailabilityConte
 	};
 }
 
+/**
+ * Built-in tools a confined session may use. Each keeps its file access beneath the root
+ * (pinned walk, sandboxed walk worker, or the sandboxed shell) or touches no files. A tool
+ * not listed here, including any added later, is unavailable until it is audited:
+ * bisect, ssh, github, recipe, and debug run host processes in the root; browser and
+ * computer drive host applications; eval, python, and lsp run unsandboxed interpreters
+ * or servers; skill and skill_discovery read skill trees outside the root; irc reaches
+ * agents outside this session; move_session would re-resolve the root by a name the
+ * confined shell can swap for a symlink.
+ */
+export const CONFINED_SESSION_TOOL_NAMES: ReadonlySet<string> = new Set([
+	"read",
+	"write",
+	"edit",
+	"bash",
+	"search",
+	"find",
+	"ast_grep",
+	"ast_edit",
+	"monitor",
+	"job",
+	"task",
+	"subagent",
+	"todo_write",
+	"ask",
+	"calc",
+	"render_mermaid",
+	"checkpoint",
+	"rewind",
+	"cron",
+	"web_search",
+	"telegram_send",
+	"search_tool_bm25",
+	"goal",
+	"report_issue",
+	"yield",
+	"report_finding",
+	"report_metric",
+	"resolve",
+]);
+
 function availableFor(name: string, session: ToolSession, context = defaultAvailabilityContext(session)): boolean {
+	if (session.filesystemRoot !== undefined && !CONFINED_SESSION_TOOL_NAMES.has(name)) return false;
 	if (name === "subsession") return session.getSubsessions?.() !== undefined;
+	if (session.filesystemRoot !== undefined && !CONFINED_SESSION_TOOL_NAMES.has(name)) return false;
 	if (name === "goal") return context.goalEnabled === true;
 	if (name === "move_session") return typeof session.rescopeSessionCwd === "function";
 	if (context.goalStateToolNames?.includes(name)) return context.goalEnabled === true;
@@ -444,6 +487,7 @@ const loaders: Record<string, Loader> = {
 				registerSessionCleanup: (cleanup: () => Promise<void> | void) => {
 					return session.registerSessionCleanup?.(cleanup);
 				},
+				getFilesystemRoot: () => session.filesystemRoot,
 				assertEvalExecutionAllowed: () => session.assertEvalExecutionAllowed?.(),
 				trackEvalExecution: <T>(execution: Promise<T>, abortController: AbortController) =>
 					session.trackEvalExecution?.(execution, abortController) ?? execution,
