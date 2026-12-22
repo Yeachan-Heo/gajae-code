@@ -9,6 +9,7 @@ import telegramDaemonGenerationManifest from "./telegram-daemon-generation-manif
 
 
 const repoRoot = path.join(import.meta.dir, "..");
+const AFFECTED_PLAN_NAME = ".ci-dev-affected-plan.json";
 const ZERO_SHA = /^0+$/;
 const PACKAGE_SCOPES = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] as const;
 const telegramDaemonGenerationGuardFiles = new Set([
@@ -1228,7 +1229,11 @@ async function emitMatrix(): Promise<void> {
 	const entries = await describeTasks(tasks);
 	const canonical = JSON.stringify({ schemaVersion: 1, sourceSha, mode, paths, tasks: await serializeTasks(tasks) });
 	const digest = new Bun.CryptoHasher("sha256").update(canonical).digest("hex");
-	await Bun.write(path.join(repoRoot, ".ci-dev-affected-plan.json"), canonical);
+	// Tests and isolated replays redirect the plan file away from the checkout so
+	// they cannot overwrite or delete a canonical plan downloaded by a CI shard.
+	const planOutput = Bun.env.CI_DEV_AFFECTED_PLAN_OUTPUT?.trim();
+	const planPath = planOutput ? path.resolve(repoRoot, planOutput) : path.join(repoRoot, AFFECTED_PLAN_NAME);
+	await Bun.write(planPath, canonical);
 	console.log(JSON.stringify(entries));
 
 	const githubOutput = process.env.GITHUB_OUTPUT;
@@ -2899,7 +2904,6 @@ function validatePlanCapabilities(tasks: readonly Task[], results: Pick<Affected
 
 const AFFECTED_EVIDENCE_MANIFEST = ".ci-dev-affected-evidence.json";
 const AFFECTED_EVIDENCE_RECEIPT = ".ci-dev-affected-evidence.receipt.json";
-const AFFECTED_PLAN_NAME = ".ci-dev-affected-plan.json";
 const AFFECTED_SHARD_DIR = ".ci-dev-shard-receipts";
 const SHA256 = /^[a-f0-9]{64}$/;
 const SOURCE_SHA = /^[a-f0-9]{40}$/;

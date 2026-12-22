@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -779,10 +779,27 @@ describe("--matrix-json and --task CLI fan-out", () => {
 	const repoRoot = path.join(import.meta.dir, "..");
 	const tempDirs: string[] = [];
 	const sourceSha = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: repoRoot }).stdout.toString().trim();
+	const checkoutPlanPath = path.join(repoRoot, ".ci-dev-affected-plan.json");
+	let preSuitePlanExists = false;
+	let preSuitePlan: string | null = null;
+
+	beforeAll(async () => {
+		preSuitePlanExists = await Bun.file(checkoutPlanPath).exists();
+		preSuitePlan = preSuitePlanExists ? await Bun.file(checkoutPlanPath).text() : null;
+	});
 
 	afterAll(async () => {
-		await Promise.all(tempDirs.map(dir => fs.rm(dir, { recursive: true, force: true })));
-		await fs.rm(path.join(repoRoot, ".ci-dev-affected-plan.json"), { force: true });
+		try {
+			const exists = await Bun.file(checkoutPlanPath).exists();
+			if (preSuitePlanExists) {
+				if (!exists) throw new Error("planner test suite deleted the checkout canonical plan");
+				if ((await Bun.file(checkoutPlanPath).text()) !== preSuitePlan) throw new Error("planner test suite modified the checkout canonical plan");
+			} else if (exists) {
+				throw new Error("planner test suite created a checkout canonical plan");
+			}
+		} finally {
+			await Promise.all(tempDirs.map(dir => fs.rm(dir, { recursive: true, force: true })));
+		}
 	});
 
 	async function runScript(
@@ -790,6 +807,9 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		changedPaths: string,
 		extraEnv: Record<string, string | undefined> = {},
 	): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+		const planDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-affected-plan-run-"));
+		tempDirs.push(planDir);
+		const planOutputFile = path.join(planDir, "plan.json");
 		const proc = Bun.spawn(["bun", scriptPath, ...args], {
 			cwd: repoRoot,
 			// Default to push (broad) mode so these CLI cases stay deterministic
@@ -799,6 +819,7 @@ describe("--matrix-json and --task CLI fan-out", () => {
 			env: {
 				...process.env,
 				CI_DEV_AFFECTED_PLAN: undefined,
+				CI_DEV_AFFECTED_PLAN_OUTPUT: planOutputFile,
 				CI_DEV_PLAN_DIGEST: undefined,
 				CI_DEV_PLAN_SOURCE_SHA: undefined,
 				GITHUB_SHA: undefined,
@@ -891,11 +912,13 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-affected-docs-matrix-"));
 		tempDirs.push(tempDir);
 		const outputFile = path.join(tempDir, "github-output.txt");
+		const planFile = path.join(tempDir, "plan.json");
 
 		const { stdout, exitCode } = await runScript(["--matrix-json"], "docs/acp-local-development.md", {
 			GITHUB_EVENT_NAME: "pull_request",
 			CI_DEV_PLAN_MODE: "pr",
 			GITHUB_OUTPUT: outputFile,
+			CI_DEV_AFFECTED_PLAN_OUTPUT: planFile,
 		});
 		expect(exitCode).toBe(0);
 		expect((JSON.parse(stdout.trim()) as Array<{ key: string }>).map(entry => entry.key)).toEqual([
@@ -921,7 +944,7 @@ describe("--matrix-json and --task CLI fan-out", () => {
 			await Bun.write(path.join(receiptDir, `${index}.json`), JSON.stringify({ key: entry.key, identity: entry.identity }));
 		}
 		const validation = await runScript(["--validate-shard-receipts"], "", {
-			CI_DEV_AFFECTED_PLAN: path.join(repoRoot, ".ci-dev-affected-plan.json"),
+			CI_DEV_AFFECTED_PLAN: planFile,
 			CI_DEV_SHARD_RECEIPTS: receiptDir,
 			CI_DEV_PLAN_DIGEST: planDigest,
 			CI_DEV_PLAN_SOURCE_SHA: planSourceSha,
@@ -961,6 +984,7 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-affected-pr-base-"));
 		tempDirs.push(tempDir);
 		const outputFile = path.join(tempDir, "github-output.txt");
+		const planFile = path.join(tempDir, "plan.json");
 		const head = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: repoRoot }).stdout.toString().trim();
 		// Shard checkouts are depth-one, so use the canonical head as an available
 		// event-base commit while the mutable base ref deliberately does not exist.
@@ -972,6 +996,7 @@ describe("--matrix-json and --task CLI fan-out", () => {
 			GITHUB_SHA: "f".repeat(40),
 			CI_DEV_SOURCE_SHA: head,
 			GITHUB_OUTPUT: outputFile,
+			CI_DEV_AFFECTED_PLAN_OUTPUT: planFile,
 		});
 
 		expect(result.exitCode).toBe(0);
@@ -979,7 +1004,7 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		const output = await Bun.file(outputFile).text();
 		expect(output).toContain(`plan_source_sha=${head}`);
 		expect(output).toContain("plan_digest=");
-		expect(await Bun.file(path.join(repoRoot, ".ci-dev-affected-plan.json")).exists()).toBe(true);
+		expect(await Bun.file(planFile).exists()).toBe(true);
 	});
 	test("Cargo selection includes transitive dependents and never emits vendored shards", async () => {
 		const sdk = await runScript(["--matrix-json"], "crates/gjc-sdk/src/lib.rs");
@@ -1071,9 +1096,9 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		const generated = await runScript(["--matrix-json"], "packages/stats/src/index.ts", {
 			GITHUB_OUTPUT: outputFile,
 			CI_DEV_SOURCE_SHA: head,
+			CI_DEV_AFFECTED_PLAN_OUTPUT: planFile,
 		});
 		expect(generated.exitCode).toBe(0);
-		await Bun.write(planFile, Bun.file(path.join(repoRoot, ".ci-dev-affected-plan.json")));
 		const output = await Bun.file(outputFile).text();
 		const digest = output.split("\n").find(line => line.startsWith("plan_digest="))?.slice("plan_digest=".length);
 		expect(digest).toBeDefined();
@@ -1205,9 +1230,11 @@ describe("--matrix-json and --task CLI fan-out", () => {
 
 		const outputFile = path.join(tempDir, "github-output.txt");
 		const plannedPlanFile = path.join(tempDir, "planned-plan.json");
-		const generated = await runScript(["--matrix-json"], "packages/stats/src/index.ts", { GITHUB_OUTPUT: outputFile });
+		const generated = await runScript(["--matrix-json"], "packages/stats/src/index.ts", {
+			GITHUB_OUTPUT: outputFile,
+			CI_DEV_AFFECTED_PLAN_OUTPUT: plannedPlanFile,
+		});
 		expect(generated.exitCode).toBe(0);
-		await Bun.write(plannedPlanFile, Bun.file(path.join(repoRoot, ".ci-dev-affected-plan.json")));
 		const output = await Bun.file(outputFile).text();
 		const plannedDigest = output.split("\n").find(line => line.startsWith("plan_digest="))?.slice("plan_digest=".length);
 		expect(plannedDigest).toBeDefined();
@@ -1248,7 +1275,11 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		tempDirs.push(tempDir);
 		const outputFile = path.join(tempDir, "github-output.txt");
 		const secondOutputFile = path.join(tempDir, "github-output-second.txt");
-		const first = await runScript(["--matrix-json"], changed, { GITHUB_OUTPUT: outputFile });
+		const planFile = path.join(tempDir, "plan.json");
+		const first = await runScript(["--matrix-json"], changed, {
+			GITHUB_OUTPUT: outputFile,
+			CI_DEV_AFFECTED_PLAN_OUTPUT: planFile,
+		});
 		expect(first.exitCode).toBe(0);
 		const second = await runScript(["--matrix-json"], changed, { GITHUB_OUTPUT: secondOutputFile });
 		expect(second.exitCode).toBe(0);
@@ -1265,7 +1296,7 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		type BatchTask = { key: string; identity: string; slot: number };
 		const fast = (JSON.parse(outputLine(firstOutput, "matrix_fast")) as { include: Batch[] }).include;
 		const native = (JSON.parse(outputLine(firstOutput, "matrix_native_shards")) as { include: Batch[] }).include;
-		const plan = JSON.parse(await Bun.file(path.join(repoRoot, ".ci-dev-affected-plan.json")).text()) as {
+		const plan = JSON.parse(await Bun.file(planFile).text()) as {
 			tasks: Array<{ key: string; identity: string; capabilities: { rust: boolean; nextest: boolean; nativeConsumer: boolean; nativeProducer: boolean }; phase: string }>;
 		};
 		const expected = plan.tasks.filter(task => !task.capabilities.nativeProducer && task.phase !== "python");
@@ -1350,10 +1381,12 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-batch-validate-"));
 		tempDirs.push(tempDir);
 		const outputFile = path.join(tempDir, "github-output.txt");
-		const generated = await runScript(["--matrix-json"], changedPath, { GITHUB_OUTPUT: outputFile });
-		expect(generated.exitCode).toBe(0);
 		const planFile = path.join(tempDir, "plan.json");
-		await Bun.write(planFile, Bun.file(path.join(repoRoot, ".ci-dev-affected-plan.json")));
+		const generated = await runScript(["--matrix-json"], changedPath, {
+			GITHUB_OUTPUT: outputFile,
+			CI_DEV_AFFECTED_PLAN_OUTPUT: planFile,
+		});
+		expect(generated.exitCode).toBe(0);
 		const output = await Bun.file(outputFile).text();
 		const outputLine = (name: string) => output.split("\n").find(line => line.startsWith(`${name}=`))?.slice(name.length + 1) ?? "";
 		const digest = outputLine("plan_digest");
@@ -1480,12 +1513,12 @@ describe("--matrix-json and --task CLI fan-out", () => {
 			GITHUB_OUTPUT: outputFile,
 			CI_DEV_PLAN_MODE: "pr",
 			GITHUB_EVENT_NAME: "pull_request",
+			CI_DEV_AFFECTED_PLAN_OUTPUT: planFile,
 		});
 		expect(generated.exitCode).toBe(0);
 		const generatedKeys = (JSON.parse(generated.stdout.trim()) as Array<{ key: string }>).map(entry => entry.key);
 		expect(generatedKeys).toContain(`test:${testFile}`);
-		const original = await Bun.file(path.join(repoRoot, ".ci-dev-affected-plan.json")).text();
-		await Bun.write(planFile, original);
+		const original = await Bun.file(planFile).text();
 		const output = await Bun.file(outputFile).text();
 		const digest = output.split("\n").find(line => line.startsWith("plan_digest="))?.slice("plan_digest=".length);
 		expect(digest).toBeDefined();
@@ -1511,6 +1544,65 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		expect(omitted.exitCode).toBe(1);
 		expect(omitted.stderr).toContain(`affected-plan-invalid: changed package test omitted from canonical plan: ${testFile}`);
 	}, 120_000);
+
+	test("the planner test suite preserves a preexisting checkout plan and receipts still generate", async () => {
+		if (Bun.env.CI_DEV_AFFECTED_PLAN_PRESERVATION_CHILD === "1") return;
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-affected-plan-preserve-"));
+		tempDirs.push(tempDir);
+		const fixtureTask = {
+			key: "preserve-plan-task",
+			identity: "fixture:preserve-plan-task",
+			description: "Preserve checkout plan fixture",
+			command: [process.execPath, "-e", "process.exit(0)"],
+			capabilities: { rust: false, nextest: false, nativeConsumer: false, nativeProducer: false },
+			phase: "legacy",
+		};
+		const planRaw = JSON.stringify({ schemaVersion: 1, sourceSha, mode: "push", paths: ["CHANGELOG.md"], tasks: [fixtureTask] });
+		const planDigest = new Bun.CryptoHasher("sha256").update(planRaw).digest("hex");
+		const descriptor = { key: fixtureTask.key, identity: fixtureTask.identity, slot: 0 };
+		try {
+			const exists = await Bun.file(checkoutPlanPath).exists();
+			if (preSuitePlanExists) {
+				if (!exists) throw new Error("earlier planner tests deleted the checkout canonical plan");
+				if ((await Bun.file(checkoutPlanPath).text()) !== preSuitePlan) throw new Error("earlier planner tests modified the checkout canonical plan");
+			} else if (exists) {
+				throw new Error("earlier planner tests created a checkout canonical plan");
+			}
+			await Bun.write(checkoutPlanPath, planRaw);
+			const proc = Bun.spawn(["bun", "test", "scripts/ci-dev-affected.test.ts"], {
+				cwd: repoRoot,
+				env: { ...process.env, CI_DEV_AFFECTED_PLAN_PRESERVATION_CHILD: "1" },
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const [stdout, stderr, exitCode] = await Promise.all([
+				new Response(proc.stdout).text(),
+				new Response(proc.stderr).text(),
+				proc.exited,
+			]);
+			if (exitCode !== 0) throw new Error(`nested planner test suite failed (${exitCode}):\n${stdout}\n${stderr}`);
+			expect(await Bun.file(checkoutPlanPath).exists()).toBe(true);
+			expect(await Bun.file(checkoutPlanPath).text()).toBe(planRaw);
+			const receiptDir = path.join(tempDir, "receipts");
+			const wrote = await runScript(["--write-shard-receipts"], "CHANGELOG.md", {
+				CI_DEV_AFFECTED_PLAN: checkoutPlanPath,
+				CI_DEV_PLAN_DIGEST: planDigest,
+				CI_DEV_PLAN_SOURCE_SHA: sourceSha,
+				CI_DEV_PLAN_MODE: "push",
+				CI_DEV_SHARD_RECEIPTS: receiptDir,
+				CI_DEV_MATRIX_TASKS: JSON.stringify([descriptor]),
+				CI_DEV_MATRIX_IDENTITY: matrixBatchIdentity([descriptor]),
+				CI_DEV_MATRIX_NATIVE: "false",
+				CI_DEV_MATRIX_RUST: "false",
+				CI_DEV_MATRIX_NEXTEST: "false",
+			});
+			if (wrote.exitCode !== 0) throw new Error(`receipt write failed (${wrote.exitCode}):\n${wrote.stdout}\n${wrote.stderr}`);
+			expect(await Bun.file(path.join(receiptDir, "0.json")).text()).toBe(JSON.stringify({ key: fixtureTask.key, identity: fixtureTask.identity }));
+		} finally {
+			if (preSuitePlanExists) await Bun.write(checkoutPlanPath, preSuitePlan!);
+			else await fs.rm(checkoutPlanPath, { force: true });
+		}
+	}, 180_000);
 
 	test("--task runs exactly the selected planned task", async () => {
 		const { stdout, exitCode } = await runScript(["--task=affected-dry-run"], "scripts/ci-dev-affected.ts");
