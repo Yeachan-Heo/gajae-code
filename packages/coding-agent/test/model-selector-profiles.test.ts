@@ -25,6 +25,11 @@ function normalizeRenderedText(text: string): string {
 		.trim();
 }
 
+function invertedBadge(label: string, color: Parameters<typeof theme.getFgAnsi>[0]): string {
+	const bgAnsi = theme.getFgAnsi(color).replace(/\x1b\[38;/g, "\x1b[48;");
+	return `${bgAnsi}\x1b[30m ${label} \x1b[39m\x1b[49m`;
+}
+
 let testTheme = await loadTestTheme();
 
 const MODEL_CURSOR = "›";
@@ -121,9 +126,13 @@ test("rolesFirst opens on Roles and Escape cancels without a session assignment"
 	const select = vi.fn();
 	const picker = createSelector(select, { rolesFirst: true });
 	await Bun.sleep(0);
-	const rendered = normalizeRenderedText(picker.render(80).join("\n"));
+	const raw = picker.render(80).join("\n");
+	const rendered = normalizeRenderedText(raw);
 	expect(rendered).toContain("Roles");
-	expect(rendered).toContain("default");
+	for (const tag of ["DEFAULT", "EXECUTOR", "ARCHITECT", "PLANNER", "CRITIC", "IMAGE"]) {
+		expect(rendered).toContain(tag);
+	}
+	expect(raw).toContain(invertedBadge("DEFAULT  ", "success"));
 	picker.handleInput("\x1b");
 	expect(select).not.toHaveBeenCalled();
 	picker.dispose();

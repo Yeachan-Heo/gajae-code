@@ -86,6 +86,12 @@ import { modelCursor } from "./model-cursor";
 import type { SmartRoutingIntent } from "./smart-routing-panel";
 import { SmartRoutingPanelComponent } from "./smart-routing-panel";
 
+function roleBadge(role: GjcModelAssignmentTargetId, padded = false): string {
+	const info = GJC_MODEL_ASSIGNMENT_TARGETS[role];
+	const tag = info.tag ?? role.toUpperCase();
+	return makeInvertedBadge(padded ? tag.padEnd(9) : tag, role === "image" ? "mdLink" : (info.color ?? "muted"));
+}
+
 function makeInvertedBadge(label: string, color: ThemeColor): string {
 	const fgAnsi = theme.getFgAnsi(color);
 	const bgAnsi = fgAnsi.replace(/\x1b\[38;/g, "\x1b[48;");
@@ -1778,7 +1784,7 @@ export class ModelSelectorComponent extends Container {
 		if (rows.length === 0) {
 			return this.#padPaneLines(
 				[
-					theme.fg("muted", truncateToWidth("  Role       Model / thinking", width)),
+					theme.fg("muted", truncateToWidth("   Role       Model / thinking", width)),
 					theme.fg("muted", truncateToWidth("No roles", width)),
 				],
 				paneHeight,
@@ -1823,37 +1829,33 @@ export class ModelSelectorComponent extends Container {
 		this.#browserPageSize = visibleRows;
 		const start = Math.max(0, Math.min(this.#roleIndex - Math.floor(visibleRows / 2), rows.length - visibleRows));
 		const end = Math.min(rows.length, start + visibleRows);
-		const lines: string[] = [theme.fg("muted", truncateToWidth("  Role       Model / thinking", width))];
+		const lines: string[] = [theme.fg("muted", truncateToWidth("   Role       Model / thinking", width))];
 		for (let i = start; i < end; i++) {
 			const row = rows[i];
 			if (!row) continue;
 			const selected = i === this.#roleIndex && !this.#browseFocused;
-			const binding =
-				row.index === 0
-					? this.#formatRoleBindingFor(row.role, width)
-					: this.#formatRoleChainEntry(row.role, row.index, width);
-			const label =
-				row.index > 0
-					? binding
-					: binding === "unset"
-						? "Unassigned"
-						: binding.startsWith("inherits")
-							? `Auto · ${binding}`
-							: binding;
-			const rawLabel =
-				row.index === 0
-					? cleanRoleText(row.role.name)
-					: `  ${row.role.name === "image" ? "alt" : "retry"} ${row.index}`;
-			const roleLabel = truncateToWidth(rawLabel, 11);
-			const pad = " ".repeat(Math.max(1, 11 - visibleWidth(roleLabel)));
-			const cursor = selected ? theme.fg("accent", `${modelCursor()} `) : "  ";
-			lines.push(`${cursor}${theme.fg(selected ? "accent" : "text", `${roleLabel}${pad}${label}`)}`);
+			lines.push(this.#renderRoleRow(row, selected, width));
 		}
 		if (indicator) lines.push(indicator);
 		lines.push(...tail);
 		const remaining = Math.max(0, paneHeight - lines.length);
 		lines.push(...hintLines.slice(0, remaining));
 		return this.#padPaneLines(lines, paneHeight, width);
+	}
+
+	#renderRoleRow({ role, index }: ModelRoleRow, selected: boolean, width: number): string {
+		const cursor = selected ? theme.fg("accent", `${modelCursor()} `) : "  ";
+		const target = GJC_MODEL_ASSIGNMENT_TARGET_IDS.find(id => id === role.name);
+		const name = index > 0 ? `  ${role.name === "image" ? "alt" : "retry"} ${index}` : cleanRoleText(role.name);
+		const badge = target && index === 0 ? roleBadge(target, true) : truncateToWidth(name, 11);
+		const pad = " ".repeat(12 - visibleWidth(badge));
+		const color = selected ? "accent" : "text";
+		const binding =
+			index === 0
+				? this.#formatRoleBindingFor(role, width, color)
+				: this.#formatRoleChainEntry(role, index, width, color);
+		const label = binding === "unset" ? "Unassigned" : binding.startsWith("inherits") ? `Auto · ${binding}` : binding;
+		return truncateToWidth(`${cursor}${badge}${pad}${label}`, width);
 	}
 
 	#renderRoleHintLines(width: number, image: boolean): string[] {
@@ -1900,7 +1902,7 @@ export class ModelSelectorComponent extends Container {
 		const rows = this.#roleRows();
 		if (rows.length === 0) {
 			return [
-				theme.fg("muted", truncateToWidth("  Role       Model / thinking", width)),
+				theme.fg("muted", truncateToWidth("   Role       Model / thinking", width)),
 				theme.fg("muted", truncateToWidth("No roles", width)),
 			];
 		}
@@ -1908,35 +1910,12 @@ export class ModelSelectorComponent extends Container {
 		const maxVisible = 12;
 		const start = Math.max(0, Math.min(this.#roleIndex - Math.floor(maxVisible / 2), rows.length - maxVisible));
 		const end = Math.min(rows.length, start + maxVisible);
-		const lines: string[] = [theme.fg("muted", truncateToWidth("  Role       Model / thinking", width))];
+		const lines: string[] = [theme.fg("muted", truncateToWidth("   Role       Model / thinking", width))];
 		for (let i = start; i < end; i++) {
 			const row = rows[i];
 			if (!row) continue;
 			const selected = i === this.#roleIndex;
-			const binding =
-				row.index === 0
-					? this.#formatRoleBindingFor(row.role, width)
-					: this.#formatRoleChainEntry(row.role, row.index, width);
-			const label =
-				row.index > 0
-					? binding
-					: binding === "unset"
-						? "Unassigned"
-						: binding.startsWith("inherits")
-							? `Auto · ${binding}`
-							: binding;
-			const rawLabel =
-				row.index === 0
-					? cleanRoleText(row.role.name)
-					: `  ${row.role.name === "image" ? "alt" : "retry"} ${row.index}`;
-			const roleLabel = truncateToWidth(rawLabel, 11);
-			const pad = " ".repeat(Math.max(1, 11 - visibleWidth(roleLabel)));
-			lines.push(
-				theme.fg(
-					selected ? "accent" : "text",
-					truncateToWidth(`${selected ? modelCursor() : " "} ${roleLabel}${pad}${label}`, width),
-				),
-			);
+			lines.push(this.#renderRoleRow(row, selected, width));
 		}
 		if (rows.length > maxVisible) {
 			lines.push(theme.fg("dim", truncateToWidth(`  (${this.#roleIndex + 1}/${rows.length})`, width)));
@@ -3295,14 +3274,17 @@ export class ModelSelectorComponent extends Container {
 		model: Model,
 		thinkingLevel: ThinkingLevel | undefined,
 		maxWidth = ROLE_BINDING_MAX_WIDTH,
+		color?: ThemeColor,
 	): string {
-		const modelLabel = sanitizeText(`${model.provider}/${model.id}`).replace(/\s+/g, " ").trim();
-		let label = modelLabel;
+		const provider = sanitizeText(model.provider).replace(/\s+/g, " ").trim();
+		const id = sanitizeText(model.id).replace(/\s+/g, " ").trim();
+		let label = color ? theme.fg("dim", `${provider}/`) + theme.fg(color, id) : `${provider}/${id}`;
 		if (thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit) {
-			label += ` (${getThinkingLevelMetadata(thinkingLevel, model).label})`;
+			const effort = `(${getThinkingLevelMetadata(thinkingLevel, model).label})`;
+			label += ` ${color ? theme.fg("dim", effort) : effort}`;
 		}
 		const billing = this.#billingPathForModel(model)?.label;
-		if (billing) label += ` [${billing}]`;
+		if (billing) label += ` ${color ? theme.fg("warning", `[${billing}]`) : `[${billing}]`}`;
 		return truncateToWidth(label, maxWidth);
 	}
 
@@ -3916,7 +3898,7 @@ export class ModelSelectorComponent extends Container {
 				const roleInfo = GJC_MODEL_ASSIGNMENT_TARGETS[role];
 				const assigned = this.#roles[role];
 				if (roleInfo.tag && assigned && modelsAreEqual(assigned.model, item.model)) {
-					const badge = makeInvertedBadge(roleInfo.tag, roleInfo.color ?? "muted");
+					const badge = roleBadge(role);
 					const thinkingLabel = getThinkingLevelMetadata(assigned.thinkingLevel, item.model).label;
 
 					// Subagent roles (task.agentModelOverrides) run under task.serviceTier,
@@ -4150,7 +4132,7 @@ export class ModelSelectorComponent extends Container {
 		});
 	}
 
-	#formatRoleBindingFor(role: ModelRoleTarget, maxWidth = ROLE_BINDING_MAX_WIDTH): string {
+	#formatRoleBindingFor(role: ModelRoleTarget, maxWidth = ROLE_BINDING_MAX_WIDTH, color?: ThemeColor): string {
 		const configured =
 			role.path === "modelRoles"
 				? this.#settings.getModelRole(role.name)
@@ -4159,7 +4141,7 @@ export class ModelSelectorComponent extends Container {
 		const head = selectors[0];
 		const assigned = this.#roles[role.name];
 		if (!head) {
-			if (assigned) return this.#formatAssignedModelLabel(assigned.model, assigned.thinkingLevel, maxWidth);
+			if (assigned) return this.#formatAssignedModelLabel(assigned.model, assigned.thinkingLevel, maxWidth, color);
 			return role.name === "default" ? "unset" : "inherits default";
 		}
 		const inheritedThinkingLevel = getDefaultAliasThinkingLevel(head);
@@ -4173,14 +4155,14 @@ export class ModelSelectorComponent extends Container {
 		if (role.name !== "default" && selectors.length === 1 && isInheritedAlias) {
 			return inheritedThinkingLevel ? `inherits default (${inheritedThinkingLevel})` : "inherits default";
 		}
-		if (assigned) return this.#formatAssignedModelLabel(assigned.model, assigned.thinkingLevel, maxWidth);
+		if (assigned) return this.#formatAssignedModelLabel(assigned.model, assigned.thinkingLevel, maxWidth, color);
 		// Configured selectors are permissively validated, so bound and sanitize the raw
 		// value before it reaches the terminal.
 		const displayed = truncateToWidth(sanitizeText(head).replace(/\s+/g, " ").trim(), maxWidth);
 		return `${displayed} (unavailable)`;
 	}
 
-	#formatRoleChainEntry(role: ModelRoleTarget, index: number, maxWidth: number): string {
+	#formatRoleChainEntry(role: ModelRoleTarget, index: number, maxWidth: number, color: ThemeColor): string {
 		const raw = this.#effectiveRoleChain(role)[index];
 		if (!raw) return role.name === "default" ? "unset" : "inherits default";
 		const allModels = this.#modelRegistry.getAll(this.#authSessionId);
@@ -4198,6 +4180,7 @@ export class ModelSelectorComponent extends Container {
 					? resolved.thinkingLevel
 					: ThinkingLevel.Inherit,
 				maxWidth,
+				color,
 			);
 		}
 		const displayed = truncateToWidth(cleanRoleText(raw).replace(/\s+/g, " ").trim(), maxWidth);

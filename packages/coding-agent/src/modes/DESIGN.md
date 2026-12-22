@@ -8,7 +8,10 @@ and above, Left focuses Browse, Up/Down preview categories and providers,
 and Right or Enter returns to the content without applying a selection.
 Show one navigation cursor; emphasize the active category in bold when the
 list owns focus. Tab and Shift+Tab follow the displayed order, including
-Presets. Keep the target role and slot above the model picker. Presets and F2 share the grouped preset catalog.
+Presets. Keep the target role and slot above the model picker. Use the same inverted
+role badges in Roles and All models, reserving 11 cells in the Roles table.
+Keep badge colors stable on selection; accent the cursor and model ID,
+dim the provider and effort, and use warning text for billing labels. Presets and F2 share the grouped preset catalog.
 Use normal foreground for available entries, dim for unavailable entries,
 and retain status markers on focus. Keep the frame height stable across
 categories, window each pane independently and pad short lists. Recompute
