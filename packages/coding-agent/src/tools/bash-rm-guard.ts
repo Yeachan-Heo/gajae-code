@@ -4226,13 +4226,19 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 				continue;
 			}
 			const nextCwds = new Set<string>();
+			let limitReached = false;
 			for (const cwd of state.cwds) {
 				for (const resolved of canonical(ctx.pathApi.resolve(cwd, resolvedDir.host), ctx)) {
-					const limit = recordCwd(ctx, resolved);
-					if (limit) return limit;
+					if (recordCwd(ctx, resolved)) {
+						state.cwdUnknown = true;
+						limitReached = true;
+						break;
+					}
 					nextCwds.add(resolved);
 				}
+				if (limitReached) break;
 			}
+			if (limitReached) break;
 			state.cwds = [...nextCwds];
 		}
 		unwrapped.child = { ...unwrapped.child, cwds: state.cwds, cwdUnknown: state.cwdUnknown };
@@ -4845,8 +4851,13 @@ function changeDirectory(
 				invalidateDirectoryVariables();
 				return;
 			}
-			const limit = recordCwd(ctx, resolved);
-			if (limit) return limit;
+			if (recordCwd(ctx, resolved)) {
+				// Too many possible directories means the shell's cwd is unknown, not
+				// that a deletion-free script should be refused.
+				state.cwdUnknown = true;
+				invalidateDirectoryVariables();
+				return undefined;
+			}
 			next.add(resolved);
 		}
 	}

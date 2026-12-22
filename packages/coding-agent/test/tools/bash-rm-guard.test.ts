@@ -309,12 +309,13 @@ describe("checkRecursiveDeletion analysis limits", () => {
 		expect(result.reason).toMatch(/analysis limit/i);
 	}
 
-	it("bounds branching eval and relative directory combinations without a deletion command", () => {
+	it("bounds branching eval and keeps branching relative directories conservative", () => {
 		const choices = `{${Array(9).fill("x").join(",")}}`;
 		expectAnalysisLimit(
 			`a=': #'; b='eval "$a" ${choices} #'; c='eval "$b" ${choices} #'; d='eval "$c" ${choices} #'; eval "$d" ${choices}`,
 		);
-		expectAnalysisLimit("cd a; cd b; cd c; cd d; cd e; cd f; cd g");
+		expect(checkRecursiveDeletion("cd a; cd b; cd c; cd d; cd e; cd f; cd g", options).block).toBe(false);
+		expect(checkRecursiveDeletion("cd a; cd b; cd c; cd d; cd e; cd f; cd g; rm -rf ..", options).block).toBe(true);
 	});
 
 	it("bounds the product of xargs replacements and input length before joining", () => {
@@ -342,10 +343,27 @@ describe("checkRecursiveDeletion analysis limits", () => {
 		expectAnalysisLimit(scopedEvalScript(ANALYSIS_VISIT_LIMIT + 1));
 	});
 
-	it("allows 64 unique cwds including pending transitions and refuses the 65th", () => {
+	it("allows deletion-free scripts past the unique cwd cap and treats the cwd as unknown", () => {
 		const underCap = `${cwdTransitionScript(ANALYSIS_CWD_LIMIT - 1)}\nrm -rf /tmp/build-output`;
 		expect(checkRecursiveDeletion(underCap, options).block).toBe(false);
-		expectAnalysisLimit(cwdTransitionScript(ANALYSIS_CWD_LIMIT));
+		const overCap = cwdTransitionScript(ANALYSIS_CWD_LIMIT);
+		expect(checkRecursiveDeletion(overCap, options).block).toBe(false);
+		expect(checkRecursiveDeletion(`${overCap}\nrm -rf /tmp/build-output`, options).block).toBe(false);
+		expect(checkRecursiveDeletion(`${overCap}\nrm -rf "$PWD"`, options).block).toBe(true);
+		expect(checkRecursiveDeletion(`${overCap}\nrm -rf ..`, options).block).toBe(true);
+	});
+
+	it("allows ordinary scripts visiting many sibling directories", () => {
+		const siblingBuild = Array.from({ length: 15 }, (_, index) => `cd p${index}\nmake\ncd ..`).join("\n");
+		expect(checkRecursiveDeletion(siblingBuild, options).block).toBe(false);
+		const packageTests = Array.from({ length: 15 }, (_, index) => `cd packages/p${index} && bun test; cd ../..`).join(
+			"\n",
+		);
+		expect(checkRecursiveDeletion(packageTests, options).block).toBe(false);
+		const subshellBuild = Array.from({ length: 15 }, (_, index) => `(cd p${index} && make)`).join("\n");
+		expect(checkRecursiveDeletion(subshellBuild, options).block).toBe(false);
+		const chainedBuild = Array.from({ length: 15 }, (_, index) => `cd p${index} && make && cd ..`).join("\n");
+		expect(checkRecursiveDeletion(chainedBuild, options).block).toBe(false);
 	});
 
 	it("does not charge repeated transitions to the same cwd against the unique cap", () => {
