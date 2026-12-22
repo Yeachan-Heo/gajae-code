@@ -271,6 +271,7 @@ describe("forkEmbeddedSession", () => {
 		const result = forkEmbeddedSession({ cwd, directory, file: source.file });
 		await expect(result).rejects.toBeInstanceOf(EmbeddedForkOutcomeUnknownError);
 		await expect(result).rejects.toMatchObject({ cause: failure });
+		expect(failedOpen.mock.calls.filter(([file, flags]) => String(file) === root && flags === "r")).toHaveLength(1);
 		expect((await fs.readdir(directory)).filter(file => file.endsWith(".jsonl"))).toHaveLength(1);
 	});
 
