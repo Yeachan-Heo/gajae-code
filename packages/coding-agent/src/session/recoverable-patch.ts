@@ -25,33 +25,20 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { Stats } from "node:fs";
-import {
-	chmodSync,
-	closeSync,
-	constants,
-	copyFileSync,
-	existsSync,
-	fstatSync,
-	lstatSync,
-	mkdirSync,
-	mkdtempSync,
-	openSync,
-	readFileSync,
-	readlinkSync,
-	realpathSync,
-	rmSync,
-	writeFileSync,
-} from "node:fs";
+import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { applyOwnerOnlyPathSecurity, verifyOwnerOnlyPathSecurity } from "@gajae-code/natives";
 import type { ProjectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { trustedCoordinatorEnv } from "../gjc-runtime/sidecar-bootstrap-env";
-import { inertGitExecutable, inertSpawnEnv } from "../utils/git";
+import { gitVersionAtLeastInertRead, inertGitExecutable, inertSpawnEnv } from "../utils/git";
 
 const GIT_NULL_PATH = process.platform === "win32" ? "NUL" : "/dev/null";
 const SYMLINK_MODE = 0o120000;
-const O_NOFOLLOW = (constants as { O_NOFOLLOW?: number }).O_NOFOLLOW ?? 0;
+const O_NOFOLLOW = (fs.constants as { O_NOFOLLOW?: number }).O_NOFOLLOW ?? 0;
+const O_NONBLOCK = (fs.constants as { O_NONBLOCK?: number }).O_NONBLOCK ?? 0;
+const SNAPSHOT_READ_CHUNK_BYTES = 1024 * 1024;
 const DIFF_FLAGS = [
 	"--no-color",
 	"--no-ext-diff",
@@ -193,7 +180,32 @@ const NEUTRAL_GIT_CONFIG_ARGS = [
 	"core.attributesFile=",
 ] as const;
 
+let pinnedGitSupportsInertRead: boolean | undefined;
+
+/**
+ * Refuse to run any recovery Git subprocess with a Git older than 2.38: older
+ * versions ignore the inert-read config overrides and a configured clean or
+ * process filter on a tracked file could execute. Mirrors the shared async
+ * inert-read preflight in utils/git.ts against the same pinned executable.
+ */
+function assertInertReadGit(): void {
+	if (pinnedGitSupportsInertRead === undefined) {
+		const output = execFileSync(resolveTrustedGit().binary, ["--version"], {
+			env: trustedGitEnv({
+				GIT_NO_LAZY_FETCH: "1",
+			}),
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		pinnedGitSupportsInertRead = gitVersionAtLeastInertRead(output);
+	}
+	if (!pinnedGitSupportsInertRead) {
+		throw new Error("git 2.38 or newer is required for an inert recovery Git read.");
+	}
+}
+
 function git(workspace: string, args: string[], env?: Record<string, string | undefined>): string {
+	assertInertReadGit();
 	return execFileSync(resolveTrustedGit().binary, [...NEUTRAL_GIT_CONFIG_ARGS, ...args], {
 		env: trustedGitEnv(env),
 		cwd: workspace,
@@ -232,10 +244,45 @@ function pathWithin(candidate: string, root: string): boolean {
  * points inside a repository must never make collector-owned mirror/scratch files
  * visible to the collector's own untracked inventory.
  */
+export /**
+ * Restrict a freshly created recovery temp root to the current user on Windows
+ * before any index, object, mirror, or scratch data is written into it. POSIX
+ * mkdtemp already creates the directory with mode 0700. Fail closed if the
+ * owner-only security cannot be applied or verified.
+ */
+function restrictRecoveryTempRoot(dir: string): void {
+	if (process.platform !== "win32") return;
+	const applied = applyOwnerOnlyPathSecurity(dir, "directory");
+	if (applied?.ok !== true) {
+		const code = applied && typeof applied === "object" && "code" in applied ? String(applied.code) : "unknown";
+		throw new Error(`could not restrict recovery temp directory: ${code}`);
+	}
+	const verified = verifyOwnerOnlyPathSecurity(dir, "directory");
+	if (verified?.ok !== true) {
+		const code = verified && typeof verified === "object" && "code" in verified ? String(verified.code) : "unknown";
+		throw new Error(`could not verify recovery temp directory security: ${code}`);
+	}
+}
+
+function createRecoveryTempRoot(workspaceRoots: readonly string[], prefix: string): string {
+	const dir = fs.mkdtempSync(path.join(recoveryTempBase(workspaceRoots), prefix));
+	try {
+		restrictRecoveryTempRoot(dir);
+		return dir;
+	} catch (error) {
+		try {
+			fs.rmSync(dir, { recursive: true, force: true });
+		} catch {
+			// Preserve the fail-closed security error.
+		}
+		throw error;
+	}
+}
+
 export function recoveryTempBase(workspaceRoots: readonly string[]): string {
 	const roots = workspaceRoots.map(root => {
 		try {
-			return realpathSync(root);
+			return fs.realpathSync(root);
 		} catch {
 			return path.resolve(root);
 		}
@@ -249,7 +296,7 @@ export function recoveryTempBase(workspaceRoots: readonly string[]): string {
 	for (const candidate of candidates) {
 		let resolved: string;
 		try {
-			resolved = realpathSync(candidate);
+			resolved = fs.realpathSync(candidate);
 		} catch {
 			continue;
 		}
@@ -263,7 +310,7 @@ function gitFileMode(info: Stats): number {
 	return (info.mode & 0o111) === 0 ? 0o100644 : 0o100755;
 }
 
-type PathSnapshot =
+export type PathSnapshot =
 	| { kind: "missing" }
 	| { kind: "special" }
 	| { kind: "oversized"; size: number }
@@ -288,17 +335,17 @@ function isMissingFsError(error: unknown): boolean {
  * file is opened with O_NOFOLLOW and re-checked through the descriptor so a race
  * cannot swap a FIFO or symlink in between the lstat and the read.
  */
-function pathSnapshot(absolute: string, maxFileBytes = MAX_RECOVERABLE_BASELINE_FILE_BYTES): PathSnapshot {
+export function pathSnapshot(absolute: string, maxFileBytes = MAX_RECOVERABLE_BASELINE_FILE_BYTES): PathSnapshot {
 	let info: Stats;
 	try {
-		info = lstatSync(absolute);
+		info = fs.lstatSync(absolute);
 	} catch (error) {
 		if (isMissingFsError(error)) return { kind: "missing" };
 		throw error;
 	}
 	if (info.isSymbolicLink()) {
 		try {
-			return { kind: "symlink", target: readlinkSync(absolute), mode: SYMLINK_MODE };
+			return { kind: "symlink", target: fs.readlinkSync(absolute), mode: SYMLINK_MODE };
 		} catch (error) {
 			if (isMissingFsError(error)) return { kind: "missing" };
 			throw error;
@@ -307,14 +354,16 @@ function pathSnapshot(absolute: string, maxFileBytes = MAX_RECOVERABLE_BASELINE_
 	if (!info.isFile()) return { kind: "special" };
 	let fd: number;
 	try {
-		fd = openSync(absolute, constants.O_RDONLY | O_NOFOLLOW);
+		// O_NONBLOCK prevents a raced FIFO replacement from blocking the open on
+		// POSIX; the descriptor is re-checked below before any data is read.
+		fd = fs.openSync(absolute, fs.constants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
 	} catch (error) {
 		if (isMissingFsError(error)) return { kind: "missing" };
 		if ((error as NodeJS.ErrnoException | null | undefined)?.code === "ELOOP") {
 			// The path became a symlink between lstat and open; read its link text
 			// without ever opening the target.
 			try {
-				return { kind: "symlink", target: readlinkSync(absolute), mode: SYMLINK_MODE };
+				return { kind: "symlink", target: fs.readlinkSync(absolute), mode: SYMLINK_MODE };
 			} catch (linkError) {
 				if (isMissingFsError(linkError)) return { kind: "missing" };
 				throw linkError;
@@ -323,14 +372,47 @@ function pathSnapshot(absolute: string, maxFileBytes = MAX_RECOVERABLE_BASELINE_
 		throw error;
 	}
 	try {
-		const descriptorInfo = fstatSync(fd);
+		const descriptorInfo = fs.fstatSync(fd);
 		if (!descriptorInfo.isFile()) return { kind: "special" };
+		// On platforms without O_NOFOLLOW (Windows), a raced reparse-point swap can
+		// make open follow another target; reject descriptor identity drift before
+		// returning any bytes.
+		if (descriptorInfo.dev !== info.dev || descriptorInfo.ino !== info.ino) {
+			throw new Error("recovery snapshot path changed while opening");
+		}
 		// Check the descriptor's size before reading so an oversized untracked file is
 		// never allocated or mirrored into the private baseline.
 		if (descriptorInfo.size > maxFileBytes) return { kind: "oversized", size: descriptorInfo.size };
-		return { kind: "file", contents: readFileSync(fd), mode: gitFileMode(descriptorInfo) };
+		// Read in bounded chunks: a file can grow after fstat, so never retain more
+		// than the allowance plus one overflow byte.
+		const chunks: Buffer[] = [];
+		let total = 0;
+		for (;;) {
+			const remaining = maxFileBytes + 1 - total;
+			if (remaining <= 0) return { kind: "oversized", size: total };
+			const chunkSize = Math.min(SNAPSHOT_READ_CHUNK_BYTES, remaining);
+			const buffer = Buffer.allocUnsafe(chunkSize);
+			const count = fs.readSync(fd, buffer, 0, chunkSize, null);
+			if (count === 0) break;
+			total += count;
+			if (total > maxFileBytes) return { kind: "oversized", size: total };
+			chunks.push(count === chunkSize ? buffer : buffer.subarray(0, count));
+		}
+		// Revalidate the path identity after reading as well as the descriptor
+		// identity before it, so a raced swap can never return external bytes.
+		const after = fs.lstatSync(absolute);
+		if (
+			!after.isFile() ||
+			after.isSymbolicLink() ||
+			after.dev !== descriptorInfo.dev ||
+			after.ino !== descriptorInfo.ino
+		) {
+			throw new Error("recovery snapshot path changed while reading");
+		}
+		const contents = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
+		return { kind: "file", contents, mode: gitFileMode(descriptorInfo) };
 	} finally {
-		closeSync(fd);
+		fs.closeSync(fd);
 	}
 }
 
@@ -352,7 +434,7 @@ function inspectWorkspacePath(root: string, rel: string, maxFileBytes?: number):
 		current = path.join(current, part);
 		let info: Stats;
 		try {
-			info = lstatSync(current);
+			info = fs.lstatSync(current);
 		} catch (error) {
 			if (isMissingFsError(error)) return { kind: "missing" };
 			throw error;
@@ -376,8 +458,8 @@ function materializeSnapshot(
 	// A symlink's target text is materialized as a regular file: `git diff --no-index`
 	// must never be handed a real symlink, because a target that is a FIFO would block.
 	const filePath = path.join(scratch.dir, `blob-${scratch.counter}`);
-	writeFileSync(filePath, snapshot.kind === "symlink" ? snapshot.target : snapshot.contents);
-	chmodSync(filePath, snapshot.kind === "symlink" ? 0o644 : snapshot.mode & 0o777);
+	fs.writeFileSync(filePath, snapshot.kind === "symlink" ? snapshot.target : snapshot.contents);
+	fs.chmodSync(filePath, snapshot.kind === "symlink" ? 0o644 : snapshot.mode & 0o777);
 	return filePath;
 }
 
@@ -496,7 +578,7 @@ function inertGitConfigEnv(repoRoot: string): Record<string, string> {
 function captureBaselineTree(repoRoot: string, tempDir: string): { tree: string; objectDir: string } {
 	const tempIndex = path.join(tempDir, "index");
 	const objectDir = path.join(tempDir, "objects");
-	mkdirSync(objectDir, { recursive: true });
+	fs.mkdirSync(objectDir, { recursive: true });
 	const repoObjects = path.resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-path", "objects"]).trim());
 	const env: Record<string, string> = {
 		...inertGitConfigEnv(repoRoot),
@@ -507,8 +589,8 @@ function captureBaselineTree(repoRoot: string, tempDir: string): { tree: string;
 	};
 	try {
 		const indexPath = path.resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-path", "index"]).trim());
-		if (existsSync(indexPath)) copyFileSync(indexPath, tempIndex);
-		if (!existsSync(tempIndex)) {
+		if (fs.existsSync(indexPath)) fs.copyFileSync(indexPath, tempIndex);
+		if (!fs.existsSync(tempIndex)) {
 			try {
 				git(repoRoot, ["read-tree", "HEAD"], env);
 			} catch {
@@ -524,7 +606,7 @@ function captureBaselineTree(repoRoot: string, tempDir: string): { tree: string;
 		return { tree, objectDir: tempDir };
 	} catch (error) {
 		try {
-			rmSync(tempDir, { recursive: true, force: true });
+			fs.rmSync(tempDir, { recursive: true, force: true });
 		} catch {
 			// Preserve the capture failure.
 		}
@@ -572,7 +654,7 @@ export function captureRecoverablePatchBaseline(workspace: string): RecoverableP
 	let objectDir: string | null = null;
 	let captureError: string | undefined;
 	try {
-		const tempDir = mkdtempSync(path.join(recoveryTempBase([repoRoot]), "gjc-recoverable-index-"));
+		const tempDir = createRecoveryTempRoot([repoRoot], "gjc-recoverable-index-");
 		const captured = captureBaselineTree(repoRoot, tempDir);
 		baselineRef = captured.tree;
 		objectDir = tempDir;
@@ -628,13 +710,12 @@ export function captureRecoverablePatchBaseline(workspace: string): RecoverableP
 						});
 						continue;
 					}
-					if (mirrorDir === null)
-						mirrorDir = mkdtempSync(path.join(recoveryTempBase([repoRoot]), "gjc-recoverable-baseline-"));
+					if (mirrorDir === null) mirrorDir = createRecoveryTempRoot([repoRoot], "gjc-recoverable-baseline-");
 					const mirrorPath = path.join(mirrorDir, rel);
-					mkdirSync(path.dirname(mirrorPath), { recursive: true });
-					writeFileSync(mirrorPath, snapshot.contents);
+					fs.mkdirSync(path.dirname(mirrorPath), { recursive: true });
+					fs.writeFileSync(mirrorPath, snapshot.contents);
 					snapshotBytes += snapshot.contents.length;
-					chmodSync(mirrorPath, snapshot.mode & 0o777);
+					fs.chmodSync(mirrorPath, snapshot.mode & 0o777);
 					untracked.set(rel, {
 						kind: "file",
 						sha256: sha256(snapshot.contents),
@@ -652,7 +733,7 @@ export function captureRecoverablePatchBaseline(workspace: string): RecoverableP
 
 	if (captureError !== undefined && mirrorDir !== null) {
 		try {
-			rmSync(mirrorDir, { recursive: true, force: true });
+			fs.rmSync(mirrorDir, { recursive: true, force: true });
 		} catch {
 			// The capture already failed; a leftover temp mirror changes no outcome.
 		}
@@ -675,7 +756,7 @@ export function disposeRecoverablePatchBaseline(baseline: RecoverablePatchBaseli
 	for (const dir of [baseline.mirrorDir, baseline.objectDir]) {
 		if (!dir) continue;
 		try {
-			rmSync(dir, { recursive: true, force: true });
+			fs.rmSync(dir, { recursive: true, force: true });
 		} catch {
 			// A leftover temp directory never changes the caller-visible patch.
 		}
@@ -758,7 +839,7 @@ function modeOnlyDiff(rel: string, oldMode: number, newMode: number): string {
 function baselineMirrorPath(baseline: RecoverablePatchBaseline, rel: string): string {
 	if (baseline.mirrorDir === null) throw new Error(`baseline mirror is unavailable for ${rel}`);
 	const mirrorPath = path.join(baseline.mirrorDir, rel);
-	if (!existsSync(mirrorPath)) throw new Error(`baseline mirror is missing for ${rel}`);
+	if (!fs.existsSync(mirrorPath)) throw new Error(`baseline mirror is missing for ${rel}`);
 	return mirrorPath;
 }
 
@@ -800,7 +881,7 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 		// The collector reads the worktree: clear configured helpers, filters, fsmonitor,
 		// order files, and index refresh exactly like the inert worktree-read path.
 		const collectionEnv: Record<string, string> = { ...inertGitConfigEnv(root) };
-		scratch.dir = mkdtempSync(path.join(recoveryTempBase([root]), "gjc-recoverable-diff-"));
+		scratch.dir = createRecoveryTempRoot([root], "gjc-recoverable-diff-");
 		if (baseline.objectDir !== null) {
 			collectionEnv.GIT_ALTERNATE_OBJECT_DIRECTORIES = path.join(baseline.objectDir, "objects");
 		}
@@ -919,7 +1000,7 @@ export function collectRecoverablePatch(baseline: RecoverablePatchBaseline): Rec
 	} finally {
 		if (scratch.dir.length > 0) {
 			try {
-				rmSync(scratch.dir, { recursive: true, force: true });
+				fs.rmSync(scratch.dir, { recursive: true, force: true });
 			} catch {
 				// Scratch cleanup never changes the collection result.
 			}

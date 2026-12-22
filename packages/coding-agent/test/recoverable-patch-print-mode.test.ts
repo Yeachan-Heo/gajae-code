@@ -1004,6 +1004,148 @@ describe("print-mode recoverable patch on exhausted 429", () => {
 		expect(streams.stderr.join("")).not.toContain("collection failed");
 	});
 
+	it("attributes relative writes after a leading shell cd to the effective cwd", async () => {
+		const repoA = initRepo();
+		const repoB = initRepo();
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		const streams = installStreamMocks();
+		let tracking: ReturnType<typeof createTrackingSession>;
+		tracking = createTrackingSession({
+			cwd: repoA,
+			onPrompt: async append => {
+				const agent = (
+					tracking.session as unknown as {
+						agent: { beforeToolCall?: (context: unknown, signal?: AbortSignal) => unknown };
+					}
+				).agent;
+				const command = `cd ${JSON.stringify(repoB)} && printf 'line-1\\nrun-edit\\n' > tracked.txt`;
+				agent.beforeToolCall?.({ toolCall: { name: "bash" }, args: { command } }, undefined);
+				execFileSync("bash", ["-c", command], { cwd: repoA, stdio: "ignore" });
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "json", initialMessage: "edit repo B" });
+
+		expect(process.exitCode).toBe(1);
+		expect(existsSync(patchPath)).toBe(true);
+		expect(readFileSync(patchPath, "utf8")).toContain("+run-edit");
+		const events = streams.stdout
+			.join("")
+			.split("\n")
+			.filter(Boolean)
+			.map(line => JSON.parse(line) as Record<string, unknown>);
+		const recovered = events.find(event => event.type === "recoverable_patch");
+		expect(recovered).toMatchObject({ type: "recoverable_patch", status: "patch", workspace: repoB });
+	});
+
+	it("does not treat an explicit Bash cwd on a read-only command as a write scope", async () => {
+		const repoA = initRepo();
+		const repoB = initRepo();
+		const huge = path.join(repoB, "huge.bin");
+		writeFileSync(huge, "");
+		truncateSync(huge, MAX_RECOVERABLE_BASELINE_FILE_BYTES + 1);
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		const streams = installStreamMocks();
+		let tracking: ReturnType<typeof createTrackingSession>;
+		tracking = createTrackingSession({
+			cwd: repoA,
+			onPrompt: async append => {
+				const agent = (
+					tracking.session as unknown as {
+						agent: { beforeToolCall?: (context: unknown, signal?: AbortSignal) => unknown };
+					}
+				).agent;
+				agent.beforeToolCall?.(
+					{ toolCall: { name: "bash" }, args: { command: "git status", cwd: repoB } },
+					undefined,
+				);
+				writeFileSync(path.join(repoA, "tracked.txt"), "line-1\nrun-edit\n");
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "json", initialMessage: "edit repo A" });
+
+		expect(process.exitCode).toBe(1);
+		expect(existsSync(patchPath)).toBe(true);
+		expect(readFileSync(patchPath, "utf8")).toContain("+run-edit");
+		const events = streams.stdout
+			.join("")
+			.split("\n")
+			.filter(Boolean)
+			.map(line => JSON.parse(line) as Record<string, unknown>);
+		const recovered = events.find(event => event.type === "recoverable_patch");
+		expect(recovered).toMatchObject({ type: "recoverable_patch", status: "patch", workspace: repoA });
+	});
+
+	it("reports unresolved relative write scopes after an unsupported shell cd as incomplete", async () => {
+		const repoA = initRepo();
+		const repoB = initRepo();
+		const patchPath = path.join(tempDir("patch"), "recovered.patch");
+		process.env.GJC_RECOVERABLE_PATCH_FILE = patchPath;
+		const streams = installStreamMocks();
+		let tracking: ReturnType<typeof createTrackingSession>;
+		tracking = createTrackingSession({
+			cwd: repoA,
+			onPrompt: async append => {
+				const agent = (
+					tracking.session as unknown as {
+						agent: { beforeToolCall?: (context: unknown, signal?: AbortSignal) => unknown };
+					}
+				).agent;
+				agent.beforeToolCall?.(
+					{
+						toolCall: { name: "bash" },
+						args: { command: `cd ${JSON.stringify(repoB)}; printf x > tracked.txt` },
+					},
+					undefined,
+				);
+				writeFileSync(path.join(repoA, "tracked.txt"), "line-1\nrun-edit\n");
+				append(
+					makeAssistantMessage({
+						content: [],
+						stopReason: "error",
+						errorStatus: 429,
+						errorMessage: "rate limit exceeded",
+					}),
+				);
+			},
+		});
+
+		await runPrintMode(tracking.session, { mode: "json", initialMessage: "edit repo A" });
+
+		expect(process.exitCode).toBe(1);
+		const events = streams.stdout
+			.join("")
+			.split("\n")
+			.filter(Boolean)
+			.map(line => JSON.parse(line) as Record<string, unknown>);
+		const recovered = events.find(event => event.type === "recoverable_patch");
+		expect(recovered).toMatchObject({
+			type: "recoverable_patch",
+			status: "patches",
+			partial: true,
+		});
+		expect(JSON.stringify(recovered)).toContain("shell cd");
+	});
+
 	it("sanitizes workspace paths in multi-workspace diagnostics without altering JSON", async () => {
 		const outer = tempDir("outer");
 		const weirdRepo = initRepoAt(path.join(outer, "repo-\nforged-\x1b[2J"));

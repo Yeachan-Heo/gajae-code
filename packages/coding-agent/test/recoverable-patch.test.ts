@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
+import * as nodeFs from "node:fs";
 import {
 	chmodSync,
 	cpSync,
@@ -24,6 +25,7 @@ import {
 	combineRecoverablePatches,
 	disposeRecoverablePatchBaseline,
 	MAX_RECOVERABLE_BASELINE_FILE_BYTES,
+	pathSnapshot,
 	RECOVERABLE_PATCH_ATTRIBUTION,
 	recoveryTempBase,
 	trustedRecoverablePatchFile,
@@ -115,6 +117,133 @@ describe("recoverable patch after an exhausted rate-limit exit", () => {
 			disposeRecoverablePatchBaseline(baseline);
 		}
 	});
+
+	test("creates recovery baseline temp roots with owner-only permissions", () => {
+		const repo = initRepo();
+		writeFileSync(path.join(repo, "scratch.txt"), "scratch\n");
+		const baseline = captureRecoverablePatchBaseline(repo);
+		try {
+			expect(baseline.captureError).toBeUndefined();
+			if (process.platform !== "win32") {
+				expect(statSync(baseline.objectDir!).mode & 0o777).toBe(0o700);
+				expect(statSync(baseline.mirrorDir!).mode & 0o777).toBe(0o700);
+			}
+		} finally {
+			disposeRecoverablePatchBaseline(baseline);
+		}
+	});
+
+	test("refuses recovery Git subprocesses when the pinned git predates the inert-read version", () => {
+		const repo = initRepo();
+		const binDir = tempDir("old-git");
+		const marker = path.join(tempDir("old-git-marker"), "ran");
+		const fakeGit = path.join(binDir, "git");
+		writeFileSync(
+			fakeGit,
+			`#!/bin/sh\nif [ "$1" = "--version" ]; then echo "git version 2.37.0"; exit 0; fi\necho ran > "$FAKE_GIT_MARKER"\nexit 1\n`,
+			{ mode: 0o755 },
+		);
+		const modulePath = path.resolve(import.meta.dir, "../src/session/recoverable-patch.ts");
+		const script = `import { captureRecoverablePatchBaseline, collectRecoverablePatch } from ${JSON.stringify(modulePath)}; const b = captureRecoverablePatchBaseline(${JSON.stringify(repo)}); console.log(JSON.stringify({ captureError: b.captureError ?? null, result: collectRecoverablePatch(b) }));`;
+		const child = Bun.spawnSync([process.execPath, "-e", script], {
+			cwd: process.cwd(),
+			env: {
+				...process.env,
+				PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+				FAKE_GIT_MARKER: marker,
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		expect(child.exitCode).toBe(0);
+		const parsed = JSON.parse(child.stdout.toString()) as { captureError: string | null };
+		expect(parsed.captureError).toContain("git 2.38");
+		expect(existsSync(marker)).toBe(false);
+	});
+
+	test("rejects a symlink swap when opening a snapshot without O_NOFOLLOW", () => {
+		const dir = tempDir("reparse");
+		const outside = tempDir("outside");
+		const secret = path.join(outside, "secret.txt");
+		writeFileSync(secret, "OUTSIDE_SECRET\n");
+		const file = path.join(dir, "target.txt");
+		writeFileSync(file, "inside\n");
+		const link = path.join(dir, "link");
+		symlinkSync(secret, link);
+		const realLstat = nodeFs.lstatSync;
+		let swapped = false;
+		const lstatSpy = spyOn(nodeFs, "lstatSync").mockImplementation(((target: unknown, options?: unknown) => {
+			const info = realLstat(target as string, options as never);
+			if (!swapped && typeof target === "string" && path.resolve(target) === path.resolve(file)) {
+				swapped = true;
+				nodeFs.renameSync(link, file);
+			}
+			return info;
+		}) as typeof nodeFs.lstatSync);
+		const realOpen = nodeFs.openSync;
+		const openSpy = spyOn(nodeFs, "openSync").mockImplementation(((
+			target: unknown,
+			flags: unknown,
+			...rest: unknown[]
+		) => {
+			const stripped = typeof flags === "number" ? flags & ~(nodeFs.constants.O_NOFOLLOW ?? 0) : flags;
+			return realOpen(target as string, stripped as never, ...(rest as never[]));
+		}) as typeof nodeFs.openSync);
+		try {
+			expect(() => pathSnapshot(file, 1024)).toThrow(/changed/);
+		} finally {
+			lstatSpy.mockRestore();
+			openSpy.mockRestore();
+		}
+	});
+
+	test("bounds snapshot reads when a file grows after the descriptor size check", () => {
+		const dir = tempDir("growth");
+		const file = path.join(dir, "grow.txt");
+		writeFileSync(file, "0123456789");
+		const realFstat = nodeFs.fstatSync;
+		let grew = false;
+		const fstatSpy = spyOn(nodeFs, "fstatSync").mockImplementation(((fd: unknown, options?: unknown) => {
+			const info = realFstat(fd as number, options as never);
+			if (!grew) {
+				grew = true;
+				nodeFs.truncateSync(file, 100);
+			}
+			return info;
+		}) as typeof nodeFs.fstatSync);
+		try {
+			expect(pathSnapshot(file, 16)).toEqual({ kind: "oversized", size: 17 });
+		} finally {
+			fstatSpy.mockRestore();
+		}
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"does not block when a regular file is swapped for a FIFO between lstat and open",
+		() => {
+			const dir = tempDir("fifo-race");
+			const file = path.join(dir, "target.txt");
+			writeFileSync(file, "data\n");
+			const fifo = path.join(dir, "swapped-fifo");
+			execFileSync("mkfifo", [fifo]);
+			const realLstat = nodeFs.lstatSync;
+			let swapped = false;
+			const lstatSpy = spyOn(nodeFs, "lstatSync").mockImplementation(((target: unknown, options?: unknown) => {
+				const info = realLstat(target as string, options as never);
+				if (!swapped && typeof target === "string" && path.resolve(target) === path.resolve(file)) {
+					swapped = true;
+					nodeFs.renameSync(fifo, file);
+				}
+				return info;
+			}) as typeof nodeFs.lstatSync);
+			try {
+				expect(pathSnapshot(file, 1024).kind).toBe("special");
+			} finally {
+				lstatSpy.mockRestore();
+			}
+		},
+		4000,
+	);
 
 	test("reports no net change when the run reverts tracked and untracked edits to baseline", () => {
 		const repo = initRepo();

@@ -40,12 +40,14 @@ import {
 	RECOVERABLE_PATCH_ATTRIBUTION,
 	type RecoverablePatchBaseline,
 	type RecoverablePatchScope,
+	type RecoverablePatchUnavailable,
 	recoveryTempBase,
 	resolveRecoverablePatchWorkspace,
 	trustedRecoverablePatchFile,
 } from "../session/recoverable-patch";
 import { getSessionMessageEntryId } from "../session/session-manager";
 import { executeLocalHeadlessBuiltinSlashCommand } from "../slash-commands/builtin-registry";
+import { extractLeadingCdCwd } from "../tools/bash";
 import { initializeExtensions } from "./runtime-init";
 
 /**
@@ -323,6 +325,7 @@ const SETTLEMENT_INCOMPLETE_REASON = "owned async jobs did not settle before the
 
 async function exposeRecoverablePatch(
 	baselines: RecoverablePatchBaseline[],
+	incompleteScopes: RecoverablePatchUnavailable[],
 	mode: "text" | "json",
 	write: (chunk: string) => void,
 	writeStderr: (chunk: string) => Promise<void>,
@@ -330,6 +333,13 @@ async function exposeRecoverablePatch(
 	settled: boolean,
 ): Promise<void> {
 	const results = baselines.map(collectRecoverablePatch);
+	const seenIncomplete = new Set<string>();
+	for (const scope of incompleteScopes) {
+		const key = `${scope.workspace}\0${scope.reason}`;
+		if (seenIncomplete.has(key)) continue;
+		seenIncomplete.add(key);
+		results.push({ status: "unavailable", workspace: scope.workspace, reason: scope.reason });
+	}
 	if (!settled) {
 		// A snapshot taken while an owned job may still write can silently miss its edits,
 		// so the result is reported incomplete rather than as an authoritative patch.
@@ -633,20 +643,149 @@ function throwCollectedErrors(errors: unknown[]): void {
 
 const TOOL_TARGET_PATH_KEYS = new Set(["path", "file_path", "file", "paths", "files", "cwd", "directory"]);
 const TOOL_COMMAND_KEYS = new Set(["command", "script", "code"]);
+const BASH_NON_TARGET_KEYS = new Set(["cwd"]);
+const READ_ONLY_COMMAND_NAMES = new Set([
+	"ls",
+	"pwd",
+	"cat",
+	"head",
+	"tail",
+	"wc",
+	"stat",
+	"file",
+	"which",
+	"whoami",
+	"uname",
+	"echo",
+	"true",
+	"false",
+	"rg",
+	"grep",
+]);
+const READ_ONLY_GIT_SUBCOMMANDS = new Set([
+	"status",
+	"diff",
+	"log",
+	"show",
+	"rev-parse",
+	"ls-files",
+	"grep",
+	"blame",
+	"branch",
+	"describe",
+	"cat-file",
+]);
 
-function collectToolTargetPaths(value: unknown, found: string[], depth = 0): void {
+function collectToolTargetPaths(value: unknown, found: string[], depth = 0, skipKeys?: ReadonlySet<string>): void {
 	if (typeof value === "string") {
 		found.push(value);
 		return;
 	}
 	if (depth > 4 || value === null || typeof value !== "object") return;
 	if (Array.isArray(value)) {
-		for (const item of value) collectToolTargetPaths(item, found, depth + 1);
+		for (const item of value) collectToolTargetPaths(item, found, depth + 1, skipKeys);
 		return;
 	}
 	for (const [key, entry] of Object.entries(value)) {
-		if (TOOL_TARGET_PATH_KEYS.has(key)) collectToolTargetPaths(entry, found, depth + 1);
+		if (TOOL_TARGET_PATH_KEYS.has(key) && !skipKeys?.has(key)) {
+			collectToolTargetPaths(entry, found, depth + 1, skipKeys);
+		}
 	}
+}
+
+function collectToolExplicitCwd(args: unknown): string | undefined {
+	if (args === null || typeof args !== "object" || Array.isArray(args)) return undefined;
+	const cwd = (args as Record<string, unknown>).cwd;
+	return typeof cwd === "string" && cwd.length > 0 ? cwd : undefined;
+}
+
+function containsCdCommand(command: string): boolean {
+	let expectCommand = true;
+	let skipNext = false;
+	for (const token of tokenizeShellCommand(command)) {
+		if (token.operator) {
+			if (SHELL_SEGMENT_SEPARATORS.has(token.text)) {
+				expectCommand = true;
+				skipNext = false;
+			} else if (/[<>]/.test(token.text)) {
+				skipNext = true;
+			}
+			continue;
+		}
+		if (skipNext) {
+			skipNext = false;
+			continue;
+		}
+		if (!expectCommand) continue;
+		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token.text)) continue;
+		if (token.text === "cd" || token.text.endsWith("/cd")) return true;
+		expectCommand = false;
+	}
+	return false;
+}
+
+function resolveShellDirectory(raw: string, baseCwd: string): string | null {
+	if (raw === "-" || raw.startsWith("~") || raw.includes("$") || raw.includes("`")) return null;
+	return path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(baseCwd, raw);
+}
+
+function resolveCommandWriteCwd(command: string, baseCwd: string): { cwd: string; unresolvedCd: boolean } {
+	const extracted = extractLeadingCdCwd(command);
+	if (extracted) {
+		const cwd = resolveShellDirectory(extracted.cwd, baseCwd);
+		if (cwd === null) return { cwd: baseCwd, unresolvedCd: true };
+		return { cwd, unresolvedCd: containsCdCommand(extracted.command) };
+	}
+	return { cwd: baseCwd, unresolvedCd: containsCdCommand(command) };
+}
+
+function gitSubcommand(args: readonly string[]): string | undefined {
+	for (let index = 0; index < args.length; index += 1) {
+		const arg = args[index]!;
+		if (arg === "-C" || arg === "-c" || arg === "--git-dir" || arg === "--work-tree" || arg === "--namespace") {
+			index += 1;
+			continue;
+		}
+		if (arg.startsWith("-")) continue;
+		return arg;
+	}
+	return undefined;
+}
+
+/** Whether a shell command is positively read-only (no write redirection or write command). */
+function isPositivelyReadOnlyCommand(command: string): boolean {
+	if (/[<>`]|\$\(/.test(command)) return false;
+	const segments: string[][] = [];
+	let current: string[] = [];
+	for (const token of tokenizeShellCommand(command)) {
+		if (token.operator) {
+			if (SHELL_SEGMENT_SEPARATORS.has(token.text)) {
+				if (current.length > 0) segments.push(current);
+				current = [];
+			}
+			continue;
+		}
+		current.push(token.text);
+	}
+	if (current.length > 0) segments.push(current);
+	if (segments.length === 0) return false;
+	for (const segment of segments) {
+		let index = 0;
+		while (index < segment.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(segment[index]!)) index += 1;
+		const commandName = segment[index];
+		if (commandName === undefined) return false;
+		const basename = commandName.slice(commandName.lastIndexOf("/") + 1);
+		if (READ_ONLY_COMMAND_NAMES.has(basename)) continue;
+		if (basename === "git") {
+			const args = segment.slice(index + 1);
+			const subcommand = gitSubcommand(args);
+			if (subcommand === undefined || !READ_ONLY_GIT_SUBCOMMANDS.has(subcommand)) return false;
+			if (args.some(arg => arg === "--output" || arg.startsWith("--output="))) return false;
+			continue;
+		}
+		return false;
+	}
+	return true;
 }
 
 function collectToolCommandStrings(value: unknown, found: string[], depth = 0): void {
@@ -896,6 +1035,11 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 	 * captured before the first prompt can belong to the wrong scope.
 	 */
 	const recoverableBaselines: RecoverablePatchBaseline[] = [];
+	const recoverableIncompleteScopes: RecoverablePatchUnavailable[] = [];
+	const markRecoverableScopeIncomplete = (workspace: string, reason: string): void => {
+		if (recoverableIncompleteScopes.some(scope => scope.workspace === workspace && scope.reason === reason)) return;
+		recoverableIncompleteScopes.push({ workspace, reason });
+	};
 	const trackRecoverableBaselineAt = (cwd: string): void => {
 		if (cwd === recoverableCwd) return;
 		recoverableCwd = cwd;
@@ -916,10 +1060,9 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 	 * it, so a later move into a nested repository cannot absorb pre-move edits as
 	 * pre-existing baseline state.
 	 */
-	const trackRecoverableBaselineForToolPath = (rawTarget: string): void => {
+	const trackRecoverableBaselineForToolPath = (rawTarget: string, baseCwd = session.sessionManager.getCwd()): void => {
 		if (!isFilesystemToolTarget(rawTarget)) return;
-		const cwd = session.sessionManager.getCwd();
-		const target = path.isAbsolute(rawTarget) ? rawTarget : path.resolve(cwd, rawTarget);
+		const target = path.isAbsolute(rawTarget) ? rawTarget : path.resolve(baseCwd, rawTarget);
 		const directory = nearestExistingDirectory(target);
 		if (directory === null) return;
 		const workspace = resolveRecoverablePatchWorkspace(directory);
@@ -943,14 +1086,44 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 			const previousBeforeToolCall = agent.beforeToolCall;
 			const wrappedBeforeToolCall: NonNullable<AgentSession["agent"]["beforeToolCall"]> = (context, signal) => {
 				const toolName = context.toolCall?.name?.toLowerCase();
-				const targets: string[] = [];
+				const sessionCwd = session.sessionManager.getCwd();
+				const explicitCwd = collectToolExplicitCwd(context.args);
+				const targets: { target: string; baseCwd: string }[] = [];
 				if (toolName === undefined || !READ_ONLY_TOOL_NAMES.has(toolName)) {
-					collectToolTargetPaths(context.args, targets);
+					const rawTargets: string[] = [];
+					collectToolTargetPaths(
+						context.args,
+						rawTargets,
+						0,
+						toolName === "bash" ? BASH_NON_TARGET_KEYS : undefined,
+					);
+					for (const target of rawTargets) targets.push({ target, baseCwd: sessionCwd });
 				}
 				const commands: string[] = [];
 				collectToolCommandStrings(context.args, commands);
-				for (const command of commands) targets.push(...commandWritePathCandidates(command));
-				for (const target of targets) trackRecoverableBaselineForToolPath(target);
+				const commandBaseCwd = explicitCwd !== undefined ? path.resolve(sessionCwd, explicitCwd) : sessionCwd;
+				// An explicit Bash cwd is a write scope only for established writes or
+				// commands whose effects are uncertain; a positively read-only command
+				// such as `git status` must not make an unrelated root required.
+				const bashReadOnly =
+					toolName === "bash" && commands.length > 0 && commands.every(isPositivelyReadOnlyCommand);
+				if (toolName === "bash" && explicitCwd !== undefined && !bashReadOnly) {
+					targets.push({ target: explicitCwd, baseCwd: sessionCwd });
+				}
+				for (const command of commands) {
+					const writeContext = resolveCommandWriteCwd(command, commandBaseCwd);
+					const candidates = commandWritePathCandidates(command);
+					if (writeContext.unresolvedCd && candidates.length > 0) {
+						markRecoverableScopeIncomplete(
+							sessionCwd,
+							"relative write target after a shell cd cannot be attributed to a workspace",
+						);
+					}
+					for (const target of candidates) {
+						targets.push({ target, baseCwd: writeContext.cwd });
+					}
+				}
+				for (const { target, baseCwd } of targets) trackRecoverableBaselineForToolPath(target, baseCwd);
 				return previousBeforeToolCall?.(context, signal);
 			};
 			agent.beforeToolCall = wrappedBeforeToolCall;
@@ -1150,12 +1323,13 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 
 		// Once every prompt has settled and before workspace teardown, hand the
 		// caller the unowned baseline-to-snapshot worktree delta. No model call is involved.
-		if (rateLimitExhausted && recoverableBaselines.length > 0) {
+		if (rateLimitExhausted && (recoverableBaselines.length > 0 || recoverableIncompleteScopes.length > 0)) {
 			// Settle jobs that can still write into the captured scopes; the collector must
 			// not read a workspace an unawaited `task` job is still editing.
 			const settled = await session.settleOwnedJobsForWorkspaceSnapshot();
 			await exposeRecoverablePatch(
 				recoverableBaselines,
+				recoverableIncompleteScopes,
 				mode,
 				chunk => stdout.write(chunk),
 				message => writeStderrAndQuiesce(message),
