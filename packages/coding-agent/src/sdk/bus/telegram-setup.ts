@@ -268,6 +268,10 @@ async function ensureTelegramSetupLeaseDir(): Promise<string> {
 	return await ensurePrivateLeaseDir(path.join(parent, `${LEGACY_TELEGRAM_SETUP_LEASE_DIR}-${uid}`), uid);
 }
 
+function hasErrnoCode(error: unknown, code: string): boolean {
+	return typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === code;
+}
+
 async function ensurePrivateLeaseDir(dir: string, uid: number): Promise<string> {
 	await fs.mkdir(dir, { recursive: true, mode: 0o700 });
 	const stat = await fs.lstat(dir);
@@ -287,24 +291,57 @@ async function ensurePrivateLeaseDir(dir: string, uid: number): Promise<string> 
 /**
  * Releases before the per-uid directory lock only `$TMPDIR/gjc-telegram-setup`.
  * During an upgrade an old and a new client for the same bot must still exclude
- * each other, so the new client also takes the legacy lock. That directory is
- * created when absent, but an existing invalid legacy path (foreign-owned,
- * symlinked, or not a private directory) fails closed: proceeding without the
- * legacy lock would let a pre-upgrade client poll concurrently, while writing
- * through it would violate the no-write-through guarantee.
+ * each other, so the new client also takes the legacy lock when that directory is
+ * ours (creating it when absent). A symlinked or non-directory legacy path fails
+ * closed: writing through it could expose the lock, and an old client following it
+ * could poll concurrently. A foreign-owned legacy directory is not ours to lock
+ * through and its creator may not be a pre-upgrade client at all (on a shared
+ * sticky temp root any UID can create it), so an empty foreign directory must not
+ * block this user's lease: this user's pre-upgrade clients could not lock there
+ * either. If a legacy lock for this bot already exists inside the foreign
+ * directory, fail closed because we cannot acquire or observe that lock through a
+ * directory we do not own and skipping it could let a pre-upgrade client poll
+ * concurrently.
  */
-async function resolveLegacyTelegramSetupLeaseDir(): Promise<string | undefined> {
+async function resolveLegacyTelegramSetupLeaseDir(lockName: string): Promise<string | undefined> {
 	const uid = process.getuid?.();
 	if (uid === undefined) return undefined;
 	const parent = await assertOwnerProtectedPosixTempParent(os.tmpdir(), "Telegram setup lease");
-	return await ensurePrivateLeaseDir(path.join(parent, LEGACY_TELEGRAM_SETUP_LEASE_DIR), uid);
+	const legacyDir = path.join(parent, LEGACY_TELEGRAM_SETUP_LEASE_DIR);
+	try {
+		await fs.mkdir(legacyDir, { mode: 0o700 });
+	} catch (error) {
+		if (!hasErrnoCode(error, "EEXIST")) throw error;
+	}
+	const stat = await fs.lstat(legacyDir);
+	if (stat.isSymbolicLink() || !stat.isDirectory()) {
+		throw new Error(`Telegram setup lease directory ${legacyDir} is not a private directory owned by this user.`);
+	}
+	if (stat.uid === uid) {
+		return await ensurePrivateLeaseDir(legacyDir, uid);
+	}
+	const legacyLockPath = `${path.join(legacyDir, lockName)}.lock`;
+	let legacyLockExists = false;
+	try {
+		await fs.lstat(legacyLockPath);
+		legacyLockExists = true;
+	} catch (error) {
+		// An unreadable foreign directory cannot be locked by this user's legacy clients either.
+		if (!hasErrnoCode(error, "ENOENT") && !hasErrnoCode(error, "EACCES")) throw error;
+	}
+	if (legacyLockExists) {
+		throw new Error(
+			`Telegram setup lease directory ${legacyDir} is owned by another user and holds a legacy setup lock for this bot.`,
+		);
+	}
+	return undefined;
 }
 
 export async function withTelegramSetupLease<T>(token: string, operation: () => Promise<T>): Promise<T> {
 	const lockName = tokenFingerprint(token.trim());
 	const dir = await ensureTelegramSetupLeaseDir();
 	return await withFileLock(path.join(dir, lockName), async () => {
-		const legacyDir = await resolveLegacyTelegramSetupLeaseDir();
+		const legacyDir = await resolveLegacyTelegramSetupLeaseDir(lockName);
 		if (!legacyDir) return await operation();
 		return await withFileLock(path.join(legacyDir, lockName), operation, {
 			reclaimEmptyOwnerlessAfterMs: TELEGRAM_SETUP_LEGACY_EMPTY_LOCK_RECLAIM_AGE_MS,

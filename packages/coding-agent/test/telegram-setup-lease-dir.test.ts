@@ -1,8 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { withFileLock } from "../src/config/file-lock";
+import { FileLockTestHooks, withFileLock } from "../src/config/file-lock";
 import { tokenFingerprint } from "../src/sdk/bus/config";
 import { withTelegramSetupLease } from "../src/sdk/bus/telegram-setup";
 
@@ -19,8 +19,8 @@ describe.skipIf(!posix)("Telegram setup lease directory", () => {
 		sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-tg-lease-dir-"));
 		sharedTemp = path.join(sandbox, "shared-tmp");
 		victimTarget = path.join(sandbox, "redirect-target");
-		await fs.mkdir(sharedTemp);
-		await fs.mkdir(victimTarget);
+		await fs.mkdir(sharedTemp, { mode: 0o700 });
+		await fs.mkdir(victimTarget, { mode: 0o700 });
 		previousTmpdir = process.env.TMPDIR;
 		process.env.TMPDIR = sharedTemp;
 	});
@@ -60,6 +60,7 @@ describe.skipIf(!posix)("Telegram setup lease directory", () => {
 		const token = "123:token";
 		const legacyDir = path.join(sharedTemp, "gjc-telegram-setup");
 		await fs.mkdir(legacyDir, { mode: 0o700 });
+		const legacyLockFile = path.join(legacyDir, tokenFingerprint(token));
 		const events: string[] = [];
 		let releaseOld!: () => void;
 		const oldHeld = new Promise<void>(resolve => {
@@ -70,7 +71,7 @@ describe.skipIf(!posix)("Telegram setup lease directory", () => {
 			oldAcquired = resolve;
 		});
 		// A pre-upgrade release locked exactly this path and nothing else.
-		const oldClient = withFileLock(path.join(legacyDir, tokenFingerprint(token)), async () => {
+		const oldClient = withFileLock(legacyLockFile, async () => {
 			events.push("old-start");
 			oldAcquired();
 			await oldHeld;
@@ -78,14 +79,91 @@ describe.skipIf(!posix)("Telegram setup lease directory", () => {
 		});
 		await oldReady;
 
-		const newClient = withTelegramSetupLease(token, async () => {
-			events.push("new-start");
-		});
-		await Bun.sleep(50);
-		releaseOld();
-		await Promise.all([oldClient, newClient]);
+		// Wait until the new client has actually reached the legacy lock acquisition
+		// before releasing the holder, so a regression that skips the bridge cannot
+		// pass merely because the callback started after the release.
+		const expectedLegacyLockPath = `${legacyLockFile}.lock`;
+		const legacyContended = Promise.withResolvers<void>();
+		const previousAfterParentMkdir = FileLockTestHooks.afterParentMkdir;
+		FileLockTestHooks.afterParentMkdir = lockPath => {
+			if (lockPath === expectedLegacyLockPath) legacyContended.resolve();
+			return previousAfterParentMkdir?.(lockPath);
+		};
+		let newClient: Promise<string> | undefined;
+		try {
+			newClient = withTelegramSetupLease(token, async () => {
+				events.push("new-start");
+				return "new";
+			});
+			const outcome = await Promise.race([
+				legacyContended.promise.then(() => "contended" as const),
+				newClient.then(() => "completed" as const),
+			]);
+			expect(outcome).toBe("contended");
+			releaseOld();
+			await Promise.all([oldClient, newClient]);
+		} finally {
+			if (previousAfterParentMkdir) FileLockTestHooks.afterParentMkdir = previousAfterParentMkdir;
+			else delete FileLockTestHooks.afterParentMkdir;
+			releaseOld();
+			await Promise.allSettled([oldClient, newClient]);
+		}
 
 		expect(events).toEqual(["old-start", "old-end", "new-start"]);
+	});
+
+	it("does not let a foreign-owned empty legacy directory block this user's lease", async () => {
+		const token = "123:token";
+		const legacyDir = path.join(sharedTemp, "gjc-telegram-setup");
+		await fs.mkdir(legacyDir, { mode: 0o700 });
+		const originalLstat = fs.lstat.bind(fs);
+		const foreignUid = (uid ?? 0) + 1;
+		const lstatSpy = spyOn(fs, "lstat").mockImplementation((async (...args: Parameters<typeof fs.lstat>) => {
+			const stat = await originalLstat(...args);
+			if (String(args[0]) !== legacyDir) return stat;
+			return new Proxy(stat, {
+				get(target, property) {
+					if (property === "uid") return foreignUid;
+					return Reflect.get(target, property, target);
+				},
+			});
+		}) as typeof fs.lstat);
+		try {
+			expect(await withTelegramSetupLease(token, async () => "done")).toBe("done");
+			expect(await fs.readdir(legacyDir)).toEqual([]);
+		} finally {
+			lstatSpy.mockRestore();
+		}
+	});
+
+	it("fails closed when a foreign-owned legacy directory holds a legacy lock for this bot", async () => {
+		const token = "123:token";
+		const legacyDir = path.join(sharedTemp, "gjc-telegram-setup");
+		await fs.mkdir(legacyDir, { mode: 0o700 });
+		await fs.mkdir(path.join(legacyDir, `${tokenFingerprint(token)}.lock`), { mode: 0o700 });
+		const originalLstat = fs.lstat.bind(fs);
+		const foreignUid = (uid ?? 0) + 1;
+		const lstatSpy = spyOn(fs, "lstat").mockImplementation((async (...args: Parameters<typeof fs.lstat>) => {
+			const stat = await originalLstat(...args);
+			if (String(args[0]) !== legacyDir) return stat;
+			return new Proxy(stat, {
+				get(target, property) {
+					if (property === "uid") return foreignUid;
+					return Reflect.get(target, property, target);
+				},
+			});
+		}) as typeof fs.lstat);
+		let ran = false;
+		try {
+			await expect(
+				withTelegramSetupLease(token, async () => {
+					ran = true;
+				}),
+			).rejects.toThrow("owned by another user and holds a legacy setup lock");
+			expect(ran).toBe(false);
+		} finally {
+			lstatSpy.mockRestore();
+		}
 	});
 
 	it("fails closed for a symlinked legacy directory without writing through it", async () => {
