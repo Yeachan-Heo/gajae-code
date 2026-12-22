@@ -1076,6 +1076,62 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(h.session.getGoalModeState()).toBeUndefined();
 	});
 
+	test("force drop falls back to session-local abort when the hosted abort callback fails", async () => {
+		const h = await harness();
+		const prompt = h.session.prompt("Execute despite host failure");
+		await h.started.promise;
+		h.session.registerHumanGoalStopAbort(async () => {
+			throw new Error("host unavailable");
+		});
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		await prompt;
+		expect(h.session.isStreaming).toBe(false);
+		expect(h.session.activePromptHandle).toBeUndefined();
+		expect(h.session.getGoalModeState()).toBeUndefined();
+		expect((await getUltragoalStatus(h.root.path(), h.manager.getSessionId())).status).toBe("held");
+	});
+
+	test("invalid goal-scoped marker destination still aborts the live turn and retries cleanup", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const marker = inlineGoalCancellationPath(cwd, sessionId, "aggregate");
+		await fs.mkdir(marker, { recursive: true });
+		const prompt = h.session.prompt("Execute with an invalid marker destination");
+		await h.started.promise;
+		await expect(h.stop()).rejects.toMatchObject({
+			cancelled: true,
+			execution: { turn: "stopped", ownedWork: "stopped" },
+		});
+		expect(h.aborts()).toBe(1);
+		expect(await Bun.file(humanCancellationPath(cwd, sessionId)).json()).toMatchObject({ held: true });
+		await prompt;
+		expect(h.session.isStreaming).toBe(false);
+		await fs.rmdir(marker);
+		await h.stop();
+		expect(await Bun.file(marker).json()).toEqual({ held: true });
+	});
+
+	test("malformed plan state still commits the fence and aborts the live turn", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const { paths } = await getUltragoalStatus(cwd, sessionId);
+		await Bun.write(paths.goalsPath, "{");
+		const prompt = h.session.prompt("Execute with damaged plan state");
+		await h.started.promise;
+		await expect(h.stop()).rejects.toMatchObject({
+			cancelled: true,
+			execution: { turn: "stopped", ownedWork: "stopped" },
+		});
+		expect(h.aborts()).toBe(1);
+		expect(await Bun.file(humanCancellationPath(cwd, sessionId)).json()).toMatchObject({ held: true });
+		await prompt;
+		expect(h.session.isStreaming).toBe(false);
+		expect(await Bun.file(paths.goalsPath).text()).toBe("{");
+	});
+
 	for (const evidence of ['{"source":"human","at":"2000-01-01T00:00:00Z"}', "{"]) {
 		test(`project evidence ${evidence} holds continuation but requires fresh consent`, async () => {
 			const h = await harness();

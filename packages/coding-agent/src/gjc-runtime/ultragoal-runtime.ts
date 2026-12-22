@@ -1472,17 +1472,50 @@ function isCompletePlan(plan: UltragoalPlan): boolean {
 	return plan.goals.length > 0 && plan.goals.every(goal => TERMINAL_OR_SKIPPED_STATUSES.has(goal.status));
 }
 
-export async function hasUnfinishedUltragoalState(cwd: string, sessionId: string): Promise<boolean> {
-	if (await pendingGoalModeRequestExists(cwd, sessionId)) return true;
-	const file = getUltragoalPaths(cwd, sessionId).goalsPath;
+interface UltragoalStopEvidence {
+	unfinished: boolean;
+	cleanupErrors: unknown[];
+}
+
+/**
+ * Force-drop evidence must not depend on parsing durable state. Existence of a
+ * pending request or plan path is enough to take the shared-fence path; a
+ * damaged/unreadable plan is unfinished evidence and is reported to the caller
+ * as a retryable cleanup failure after the fence and abort commit.
+ */
+async function inspectUltragoalStopEvidence(cwd: string, sessionId: string): Promise<UltragoalStopEvidence> {
+	const cleanupErrors: unknown[] = [];
 	try {
-		const stat = fsSync.lstatSync(file, { throwIfNoEntry: false });
-		if (!stat) return false;
-		return !stat.isFile() || !isCompletePlan(normalizePlan(await Bun.file(file).json()));
-	} catch {
-		// Damaged or inaccessible state is not evidence of completion.
-		return true;
+		if (await pendingGoalModeRequestExists(cwd, sessionId)) return { unfinished: true, cleanupErrors };
+	} catch (error) {
+		cleanupErrors.push(error);
+		return { unfinished: true, cleanupErrors };
 	}
+	const file = getUltragoalPaths(cwd, sessionId).goalsPath;
+	let stat: fsSync.Stats;
+	try {
+		const observed = await fs.lstat(file);
+		stat = observed;
+	} catch (error) {
+		if (isEnoent(error)) return { unfinished: false, cleanupErrors };
+		cleanupErrors.push(error);
+		return { unfinished: true, cleanupErrors };
+	}
+	if (!stat.isFile()) {
+		cleanupErrors.push(new Error("Ultragoal plan path is not a regular file."));
+		return { unfinished: true, cleanupErrors };
+	}
+	try {
+		return { unfinished: !isCompletePlan(normalizePlan(await Bun.file(file).json())), cleanupErrors };
+	} catch (error) {
+		// Damaged or inaccessible state is not evidence of completion.
+		cleanupErrors.push(error);
+		return { unfinished: true, cleanupErrors };
+	}
+}
+
+export async function hasUnfinishedUltragoalState(cwd: string, sessionId: string): Promise<boolean> {
+	return (await inspectUltragoalStopEvidence(cwd, sessionId)).unfinished;
 }
 
 /** Called only by the human-stop service, never a CLI mutation verb. */
@@ -1501,8 +1534,10 @@ export async function cancelUltragoalRun(
 	binding?: {
 		revalidate?: () => void;
 		identity?: () => { goalId?: string; provenanceGoalId?: string } | undefined;
+		onExistingCommit?: () => void;
 	},
 ): Promise<boolean> {
+	const cleanupFailures: unknown[] = [];
 	const committed = await withUltragoalPlanOwnership(cwd, sessionId, async () => {
 		// Bind a pre-hydration stop to the authoritative persisted goal identity and
 		// revalidate scope before publishing any fence. The identity is read again
@@ -1521,12 +1556,12 @@ export async function cancelUltragoalRun(
 		bindIdentity();
 		// A first writer either published before this lock or must observe the
 		// replacement generation. An inline stop must not hold future runs.
-		if (
-			onCommit &&
-			!durable &&
-			!(await isUltragoalRunHeld(cwd, sessionId)) &&
-			!(await hasUnfinishedUltragoalState(cwd, sessionId))
-		) {
+		const stopEvidence =
+			onCommit && !durable && !(await isUltragoalRunHeld(cwd, sessionId))
+				? await inspectUltragoalStopEvidence(cwd, sessionId)
+				: undefined;
+		if (stopEvidence && stopEvidence.cleanupErrors.length > 0) cleanupFailures.push(...stopEvidence.cleanupErrors);
+		if (stopEvidence && !stopEvidence.unfinished) {
 			bindIdentity();
 			// Publish the durable goal-scoped fence before the publication generation.
 			// A crash after either write still leaves the saved goal held; writing the
@@ -1542,15 +1577,16 @@ export async function cancelUltragoalRun(
 			// Dispatch owned abort at the publication commit, before the secondary marker
 			// write can fail. A failure below then reports a cleanup gap instead of
 			// leaving the foreground turn running behind a committed fence.
-			onCommit();
+			onCommit?.();
 			if (inlineMarker) {
 				try {
 					await writeJsonAtomic(inlineMarker, inlineGoalCancellationMarker(false), { cwd });
 				} catch (error) {
 					logger.warn("Failed to clear pending inline goal cancellation marker", { error: String(error) });
-					throw error;
+					cleanupFailures.push(error);
 				}
 			}
+			if (cleanupFailures.length) throw new AggregateError(cleanupFailures, "Inline goal marker cleanup failed.");
 			return false;
 		}
 		// Only the live host can distinguish a first confirmation from cleanup retry.
@@ -1572,13 +1608,27 @@ export async function cancelUltragoalRun(
 			// marker write can fail and prevent termination. The callback starts
 			// settlement; it must not wait for it under this lock.
 			onCommit();
+		} else {
+			// A cleanup retry re-enters after the canonical fence is already durable.
+			// Let the owning session still attempt local terminal abort if its live
+			// turn survived the earlier attempt.
+			binding?.onExistingCommit?.();
 		}
 		// Persist the goal-scoped fences too. User-provenance goals do not otherwise
 		// consult the run hold, so the shared fence carries their live goal id above;
 		// the provenance marker remains for native admission when workspace markers
-		// are reset without parsing marker contents.
+		// are reset without parsing marker contents. A marker destination failure is
+		// a retryable cleanup failure; it must not skip accounting or conceal abort.
+		const writeSecondaryMarker = async (file: string) => {
+			try {
+				await writeJsonAtomic(file, { held: true }, { cwd });
+			} catch (error) {
+				logger.warn("Failed to persist goal-scoped cancellation marker", { error: String(error) });
+				cleanupFailures.push(error);
+			}
+		};
 		const inlineMarker = goalId ? inlineGoalCancellationPath(cwd, sessionId, goalId) : undefined;
-		if (inlineMarker) await writeJsonAtomic(inlineMarker, { held: true }, { cwd });
+		if (inlineMarker) await writeSecondaryMarker(inlineMarker);
 		// Ultragoal plan goals use plan-local ids (G001, ...), while the live
 		// goal mode id is a generated id. Persist the provenance goal marker too
 		// so native Ultragoal admission can honor the stop after a workspace
@@ -1587,7 +1637,7 @@ export async function cancelUltragoalRun(
 			confirmation.provenanceGoalId && confirmation.provenanceGoalId !== confirmation.goalId
 				? inlineGoalCancellationPath(cwd, sessionId, confirmation.provenanceGoalId)
 				: undefined;
-		if (provenanceInlineMarker) await writeJsonAtomic(provenanceInlineMarker, { held: true }, { cwd });
+		if (provenanceInlineMarker) await writeSecondaryMarker(provenanceInlineMarker);
 		if (!confirmation.audited) {
 			await appendAuditEntry(cwd, sessionId, {
 				ts: cancelledAt,
@@ -1600,20 +1650,35 @@ export async function cancelUltragoalRun(
 			});
 			confirmation.audited = true;
 		}
-		await withWorkflowStateLock(
-			getUltragoalPaths(cwd, sessionId).ledgerPath,
-			async () => {
-				if (!onCommit) {
-					const rows = await readUltragoalLedger(cwd, sessionId);
-					if (rows.some(row => row.eventId === eventId && row.event === "human_cancelled")) return;
-				}
-				await appendLedger(cwd, { eventId, event: "human_cancelled", source: "human", cancelledAt }, sessionId);
-			},
-			{ cwd },
-		);
+		try {
+			await withWorkflowStateLock(
+				getUltragoalPaths(cwd, sessionId).ledgerPath,
+				async () => {
+					if (!onCommit) {
+						const rows = await readUltragoalLedger(cwd, sessionId);
+						if (rows.some(row => row.eventId === eventId && row.event === "human_cancelled")) return;
+					}
+					await appendLedger(cwd, { eventId, event: "human_cancelled", source: "human", cancelledAt }, sessionId);
+				},
+				{ cwd },
+			);
+		} catch (error) {
+			cleanupFailures.push(error);
+		}
 		return true;
 	});
-	if (committed) await reconcileUltragoalState(cwd, undefined, sessionId, true);
+	if (committed) {
+		try {
+			await reconcileUltragoalState(cwd, undefined, sessionId, true);
+		} catch (error) {
+			cleanupFailures.push(error);
+		}
+	}
+	if (cleanupFailures.length > 0) {
+		throw cleanupFailures.length === 1
+			? cleanupFailures[0]
+			: new AggregateError(cleanupFailures, "Human cancellation cleanup failed.");
+	}
 	return committed;
 }
 

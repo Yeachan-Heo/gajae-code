@@ -19150,35 +19150,79 @@ export class AgentSession {
 		this.#deferredAutoContinueDuringTransition = undefined;
 		const abortOwned = this.#humanGoalStopAbort;
 		const generation = this.#promptGeneration;
+		const abortStopped = (result: unknown): boolean =>
+			typeof result === "object" &&
+			result !== null &&
+			"turn" in result &&
+			(result as { turn?: unknown }).turn === "stopped";
+		const abortNoActiveTurn = (result: unknown): boolean =>
+			typeof result === "object" &&
+			result !== null &&
+			"turn" in result &&
+			(result as { turn?: unknown }).turn === "no_active_turn";
+		const abortLocally = async (primary?: unknown): Promise<unknown> => {
+			const local = await this.#abortLocalGoalTurn();
+			if (abortStopped(local)) return local;
+			if (primary !== undefined && !abortNoActiveTurn(primary)) return primary;
+			return local;
+		};
 		const abortOriginalTurn = async () => {
 			// The plan lock may have outlived the original turn or even this session.
 			if (!current() || generation !== this.#promptGeneration)
 				return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
-			if (!abortOwned) return this.#abortLocalGoalTurn();
-			const result = await abortOwned(`goal-stop:${confirmation.eventId}`);
+			if (!abortOwned) return abortLocally();
+			let result: unknown;
+			try {
+				result = await abortOwned(`goal-stop:${confirmation.eventId}`);
+			} catch {
+				// SDK hosting can be unavailable and notifications absent. The durable
+				// fence is already committed, so the session-local terminal abort must
+				// still be attempted instead of leaving the live turn running.
+				if (!current() || generation !== this.#promptGeneration)
+					return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
+				return abortLocally();
+			}
 			// An in-memory session can have an SDK reconciliation store with no file
 			// path; terminalAbort then returns no_store before aborting any work.
-			if (!isNoStoreTerminalAbortResult(result)) return result;
+			if (!isNoStoreTerminalAbortResult(result)) {
+				if (!abortStopped(result) && this.activePromptHandle) {
+					if (!current() || generation !== this.#promptGeneration)
+						return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
+					return abortLocally(result);
+				}
+				return result;
+			}
 			if (!current() || generation !== this.#promptGeneration)
 				return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
-			return this.#abortLocalGoalTurn();
+			return abortLocally();
 		};
 		// Commit the restart fence before abort can terminate this process. A failed
 		// cancellation write must not dispatch terminal abort or report a durable stop.
 		const failures: unknown[] = [];
 		let abortResult: Promise<unknown> | undefined;
-		const onCommit = () => {
-			this.#humanStoppedGoalSessions.set(sessionId, confirmation);
-			this.#humanGoalStopRetries.set(sessionId, confirmation);
+		const dispatchAbort = (task: () => Promise<unknown>) => {
 			// Dispatch synchronously, but never await terminal settlement under the plan lock.
-			abortResult = abortOriginalTurn().catch(error => ({
+			abortResult = task().catch(error => ({
 				turn: "uncertain",
 				reason: error instanceof Error ? error.message : String(error),
 			}));
+		};
+		const onCommit = () => {
+			this.#humanStoppedGoalSessions.set(sessionId, confirmation);
+			this.#humanGoalStopRetries.set(sessionId, confirmation);
+			dispatchAbort(abortOriginalTurn);
 			if (current()) {
 				void this.#emitSessionEvent({ type: "goal_updated", goal: null }).catch(error => {
 					logger.warn("Failed to publish human goal stop", { error: String(error) });
 				});
+			}
+		};
+		const onExistingCommit = () => {
+			// The fence already committed on an earlier attempt. If that attempt's
+			// abort did not settle the same live turn, retry the session-local
+			// terminal abort now; a retry after a stopped turn must not re-abort.
+			if (confirmation.turnHandle !== undefined && this.activePromptHandle === confirmation.turnHandle) {
+				dispatchAbort(() => abortLocally());
 			}
 		};
 		const authoritativeIdentity = () => {
@@ -19196,6 +19240,7 @@ export class AgentSession {
 			durable = await cancelUltragoalRun(cwd, sessionId, confirmation, durable, retry ? undefined : onCommit, {
 				identity: authoritativeIdentity,
 				revalidate: revalidateIdentity,
+				onExistingCommit,
 			});
 		} catch (error) {
 			// Only our successful commit can authorize teardown, never a pre-existing file.
