@@ -2413,6 +2413,19 @@ function normalizeSuppressedSelector(selector: string): string {
 	return `${parsed.provider}/${parsed.id}`;
 }
 
+/**
+ * Picks the implicit default effort from discovered or configured levels.
+ *
+ * `persistent` is an opt-in long-running mode, not a reasoning depth, so it is
+ * never selected implicitly: a persistent-only endpoint leaves the default
+ * unset and startup stays on the ordinary path until the user asks for it.
+ */
+export function resolveImplicitDefaultEffort(supportedEfforts: readonly Effort[]): Effort | undefined {
+	const depths = supportedEfforts.filter(effort => effort !== Effort.Persistent);
+	if (depths.length === 0) return undefined;
+	return depths.includes(Effort.Medium) ? Effort.Medium : depths[Math.floor(depths.length / 2)];
+}
+
 function getDisabledProviderIdsFromSettings(settingsReader: Pick<Settings, "get"> = settings): Set<string> {
 	try {
 		return new Set(settingsReader.get("disabledProviders"));
@@ -7436,24 +7449,14 @@ export class ModelRegistry {
 				resolvedDefaultEffort = defaultEntry.mapped;
 			}
 		}
-		// If no explicit default or it wasn't found, use medium if available, else middle of range
-		if (!resolvedDefaultEffort) {
-			const depthLevels = supportedEfforts.filter(effort => effort !== Effort.Persistent);
-			const candidates = depthLevels.length > 0 ? depthLevels : supportedEfforts;
-			if (candidates.includes(Effort.Medium)) {
-				resolvedDefaultEffort = Effort.Medium;
-			} else {
-				const midIndex = Math.floor(candidates.length / 2);
-				resolvedDefaultEffort = candidates[midIndex];
-			}
-		}
+		resolvedDefaultEffort ??= resolveImplicitDefaultEffort(supportedEfforts);
 
 		return {
 			thinking: {
 				mode: "effort" as const,
 				minLevel,
 				maxLevel,
-				defaultLevel: resolvedDefaultEffort,
+				...(resolvedDefaultEffort !== undefined ? { defaultLevel: resolvedDefaultEffort } : {}),
 				levels: supportedEfforts,
 			} as ThinkingConfig,
 			compat: {
@@ -7635,7 +7638,13 @@ export class ModelRegistry {
 				(providerConfig.compat as { supportsReasoningEffort?: boolean } | undefined)?.supportsReasoningEffort,
 				{
 					impactRelay,
-					supportsPersistent: modelSupportsPersistentReasoning({ id, provider: providerConfig.provider, api }),
+					supportsPersistent: modelSupportsPersistentReasoning({
+						id,
+						provider: providerConfig.provider,
+						api,
+						baseUrl: providerConfig.baseUrl,
+						compat: providerConfig.compat,
+					}),
 				},
 			);
 			const hasEndpointReasoning = endpointReasoningConfig?.thinking !== undefined;
@@ -8095,11 +8104,9 @@ export class ModelRegistry {
 					if (supportedEfforts.length > 0) {
 						const minLevel = supportedEfforts[0] as Effort;
 						const maxLevel = supportedEfforts[supportedEfforts.length - 1] as Effort;
-						const depthLevels = supportedEfforts.filter(effort => effort !== Effort.Persistent);
-						const defaultCandidates = depthLevels.length > 0 ? depthLevels : supportedEfforts;
-						const defaultLevel = defaultCandidates.includes(Effort.Medium)
-							? Effort.Medium
-							: (defaultCandidates[Math.floor(defaultCandidates.length / 2)] as Effort);
+						// A persistent-only mapping is an explicit opt-in, not a default:
+						// leaving the default unset keeps startup on the ordinary path.
+						const defaultLevel = resolveImplicitDefaultEffort(supportedEfforts as Effort[]);
 						return {
 							...restored,
 							compat: endpointCompat,
@@ -8107,7 +8114,7 @@ export class ModelRegistry {
 								mode: "effort" as const,
 								minLevel,
 								maxLevel,
-								defaultLevel,
+								...(defaultLevel !== undefined ? { defaultLevel } : {}),
 								levels: supportedEfforts as Effort[],
 							},
 						};

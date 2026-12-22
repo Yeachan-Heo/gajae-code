@@ -570,15 +570,23 @@ export function clampThinkingLevelForModel<TApi extends Api>(
 		return undefined;
 	}
 
+	// `persistent` is an opt-in mode, not a reasoning depth: an ordinary request
+	// must never be clamped onto it just because the endpoint advertises nothing
+	// else. Selecting it requires the explicit persistent choice above.
+	const depths = levels.filter(effort => effort !== Effort.Persistent);
+	if (depths.length === 0) {
+		return undefined;
+	}
+
 	let clamped: Effort | undefined;
-	for (const effort of levels) {
+	for (const effort of depths) {
 		if (THINKING_EFFORTS.indexOf(effort) > requestedIndex) {
 			break;
 		}
 		clamped = effort;
 	}
 
-	return clamped ?? levels[0];
+	return clamped ?? depths[0];
 }
 
 export function requireSupportedEffort<TApi extends Api>(model: ApiModel<TApi>, effort: Effort): Effort {
@@ -1326,13 +1334,43 @@ function inferSupportedEfforts<TApi extends Api>(
 	return efforts;
 }
 
-/** Whether this model accepts the opt-in `persistent` reasoning mode. */
-export function modelSupportsPersistentReasoning(model: Pick<ApiModel<Api>, "id" | "provider" | "api">): boolean {
+/**
+ * Whether this model accepts the opt-in `persistent` reasoning mode.
+ *
+ * The experimental persistent field and hosted clock tool are only guaranteed on
+ * the first-party endpoints that serve this model. A custom Responses-compatible
+ * base URL may proxy them, but the model id alone does not establish it, so that
+ * endpoint must opt in explicitly by mapping the `persistent` effort.
+ */
+export function modelSupportsPersistentReasoning(
+	model: Pick<ApiModel<Api>, "id" | "provider" | "api"> & { baseUrl?: string; compat?: unknown },
+): boolean {
 	if (getCanonicalModelId(model.id) !== "gpt-6.3-astra") return false;
-	return (
+	const supportedTransport =
 		(model.provider === "openai" && model.api === "openai-responses") ||
-		(model.provider === "openai-codex" && model.api === "openai-codex-responses")
-	);
+		(model.provider === "openai-codex" && model.api === "openai-codex-responses");
+	if (!supportedTransport) return false;
+	if (isFirstPartyPersistentEndpoint(model)) return true;
+	const map = (model.compat as { reasoningEffortMap?: Partial<Record<Effort, string>> } | undefined)
+		?.reasoningEffortMap;
+	const declared = map?.[Effort.Persistent];
+	return typeof declared === "string" && declared.trim().length > 0;
+}
+
+/** The endpoints whose operators ship the experimental persistent contract. */
+function isFirstPartyPersistentEndpoint(model: { provider: string; baseUrl?: string }): boolean {
+	const baseUrl = model.baseUrl?.trim();
+	// No override means the provider's own endpoint, which is first-party by definition.
+	if (!baseUrl) return true;
+	try {
+		const url = new URL(baseUrl);
+		if (url.hostname === "api.openai.com") return true;
+		return (
+			model.provider === "openai-codex" && url.hostname === "chatgpt.com" && url.pathname.startsWith("/backend-api")
+		);
+	} catch {
+		return false;
+	}
 }
 
 function inferOpenAISupportedEfforts(model: OpenAIModel): readonly Effort[] {

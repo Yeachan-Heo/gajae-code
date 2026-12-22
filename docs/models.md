@@ -1254,6 +1254,8 @@ Other Anthropic-side compatibility knobs such as `disableAdaptiveThinking` and `
 
 `gpt-6.3-astra` on `openai` (`openai-responses`) and `openai-codex` (`openai-codex-responses`) supports the opt-in `persistent` thinking level, selected with `--thinking persistent`, `:persistent`, or the thinking selector. Persistent mode is not a reasoning depth: when the selected model does not advertise it, the request falls back to the model's default thinking level instead of sending it.
 
+Persistent mode is opt-in twice. An endpoint advertising only `persistent` never makes it a default: startup and ordinary effort clamping stay on the standard depths, and only an explicit selection sends it. The first-party `api.openai.com` and `chatgpt.com/backend-api` routes are the only endpoints assumed to implement the persistent contract; a custom Responses-compatible base URL must declare `reasoningEffortMap.persistent` in its `compat` block to opt the endpoint in. Without that declaration a persistent request is rejected instead of sending the experimental field and hosted clock tool to an endpoint that may not implement them.
+
 For a persistent request, both providers omit `reasoning.effort` and send:
 
 ```json

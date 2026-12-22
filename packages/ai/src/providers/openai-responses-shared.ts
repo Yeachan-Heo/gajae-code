@@ -16,7 +16,12 @@ import {
 	PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
 	type ProviderSafetyStopAdapterInvocation,
 } from "../adapter-internals/provider-safety-stop";
-import { modelSupportsPersistentReasoning, modelSupportsReasoningControl } from "../model-thinking";
+import {
+	Effort,
+	modelSupportsPersistentReasoning,
+	modelSupportsReasoningControl,
+	requireSupportedEffort,
+} from "../model-thinking";
 import { calculateCost } from "../models";
 import {
 	type Api,
@@ -1412,6 +1417,13 @@ export function applyResponsesReasoningParams<P extends OpenAI.Responses.Respons
 	if (!modelSupportsReasoningControl(model)) return;
 
 	if (options?.reasoning === "persistent") {
+		// The experimental persistent field and hosted clock tool are first-party
+		// capabilities: reject routes that only inherited the model id instead of
+		// opting this endpoint in explicitly.
+		requireSupportedEffort(model, Effort.Persistent);
+		if (!modelSupportsPersistentReasoning(model)) {
+			throw new Error(`Persistent reasoning is not supported by ${model.provider}/${model.id}`);
+		}
 		type ReasoningParam = NonNullable<OpenAI.Responses.ResponseCreateParamsStreaming["reasoning"]>;
 		const reasoningParams: Record<string, unknown> = {
 			experimental: { persistent: { deadline: "24h" } },

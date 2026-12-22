@@ -4,6 +4,7 @@ import {
 	Effort,
 	enrichModelThinking,
 	getSupportedEfforts,
+	modelSupportsPersistentReasoning,
 } from "@gajae-code/ai/model-thinking";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { type RequestBody, transformRequestBody } from "@gajae-code/ai/providers/openai-codex/request-transformer";
@@ -150,6 +151,94 @@ describe("persistent reasoning model support", () => {
 		const ordinary = createCodexModel("gpt-5.1-codex");
 		expect(getSupportedEfforts(ordinary)).not.toContain(Effort.Persistent);
 		expect(clampThinkingLevelForModel(ordinary, Effort.Persistent)).not.toBe(Effort.Max);
+	});
+
+	it("never clamps an ordinary level onto persistent-only capabilities", () => {
+		const persistentOnly = {
+			...getBundledModel<"openai-codex-responses">("openai-codex", "gpt-6.3-astra"),
+			thinking: {
+				mode: "effort" as const,
+				minLevel: Effort.Persistent,
+				maxLevel: Effort.Persistent,
+				levels: [Effort.Persistent],
+			},
+		};
+
+		// Startup and ordinary selectors must never inherit the 24h mode.
+		expect(clampThinkingLevelForModel(persistentOnly, Effort.Medium)).toBeUndefined();
+		expect(clampThinkingLevelForModel(persistentOnly, Effort.Max)).toBeUndefined();
+		expect(clampThinkingLevelForModel(persistentOnly, Effort.Low)).toBeUndefined();
+		// The explicit persistent choice is still honored.
+		expect(clampThinkingLevelForModel(persistentOnly, Effort.Persistent)).toBe(Effort.Persistent);
+	});
+
+	it("requires the first-party endpoint or an explicit endpoint opt-in", () => {
+		const officialOpenAI = getBundledModel<"openai-responses">("openai", "gpt-6.3-astra");
+		const officialCodex = getBundledModel<"openai-codex-responses">("openai-codex", "gpt-6.3-astra");
+		expect(modelSupportsPersistentReasoning(officialOpenAI)).toBe(true);
+		expect(modelSupportsPersistentReasoning(officialCodex)).toBe(true);
+
+		const customEndpoint = { ...officialOpenAI, baseUrl: "https://gateway.example.com/v1" };
+		expect(modelSupportsPersistentReasoning(customEndpoint)).toBe(false);
+
+		const optedIn = {
+			...customEndpoint,
+			compat: {
+				...customEndpoint.compat,
+				supportsReasoningEffort: true,
+				reasoningEffortMap: { persistent: "persistent" },
+			},
+		};
+		expect(modelSupportsPersistentReasoning(optedIn)).toBe(true);
+
+		const customCodex = { ...officialCodex, baseUrl: "https://gateway.example.com/v1" };
+		expect(modelSupportsPersistentReasoning(customCodex)).toBe(false);
+	});
+
+	it("rejects persistent requests on a custom endpoint that did not opt in", async () => {
+		const official = getBundledModel<"openai-responses">("openai", "gpt-6.3-astra");
+		const custom = { ...official, baseUrl: "https://gateway.example.com/v1" };
+		const context: Context = { messages: [{ role: "user", content: "hello", timestamp: 0 }] };
+
+		expect(() => buildParams(custom, context, { reasoning: "persistent" }, undefined, "short")).toThrow(
+			/Persistent reasoning is not supported/,
+		);
+
+		const officialCodex = getBundledModel<"openai-codex-responses">("openai-codex", "gpt-6.3-astra");
+		const customCodex = {
+			...officialCodex,
+			baseUrl: "https://gateway.example.com/v1",
+			compat: { ...officialCodex.compat, supportsReasoningEffort: true },
+		};
+		await expect(
+			transformRequestBody({ model: customCodex.id, input: [] }, customCodex, {
+				reasoningEffort: "persistent",
+			}),
+		).rejects.toThrow(/Persistent reasoning is not supported/);
+	});
+
+	it("sends the persistent contract to a custom endpoint that opted in", () => {
+		const official = getBundledModel<"openai-responses">("openai", "gpt-6.3-astra");
+		const optedIn = {
+			...official,
+			baseUrl: "https://gateway.example.com/v1",
+			compat: {
+				...official.compat,
+				supportsReasoningEffort: true,
+				reasoningEffortMap: { persistent: "persistent" },
+			},
+		};
+		const context: Context = { messages: [{ role: "user", content: "hello", timestamp: 0 }] };
+
+		const { params } = buildParams(
+			optedIn,
+			context,
+			{ reasoning: "persistent", reasoningSummary: null },
+			undefined,
+			"short",
+		);
+		expect(params.reasoning as unknown).toEqual(PERSISTENT_REASONING);
+		expect(params.tools as unknown).toEqual([{ type: "clock" }]);
 	});
 
 	it("filters persistent effort maps on unsupported transports and does not infer it as a default", () => {
