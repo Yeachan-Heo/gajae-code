@@ -175,6 +175,16 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		expect(output).toContain("«redacted»");
 	});
 
+	it("does not resume unterminated credentials at Error-like or status-like lines", () => {
+		for (const input of ['password="first\nTypeError: opaque-secret', 'password="first\nstatus: 12345678']) {
+			const output = sanitized(input);
+			expect(output).not.toContain("first");
+			expect(output).not.toContain("opaque-secret");
+			expect(output).not.toContain("12345678");
+			expect(output).toContain("«redacted»");
+		}
+	});
+
 	it("keeps prefix lookalikes that are too short to be tokens", () => {
 		const output = sanitized("npm install express and the hf_ prefix and glpat-short");
 		expect(output).toContain("npm install express");

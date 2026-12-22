@@ -581,31 +581,11 @@ function redactSourceCredentials(content: string): string {
 const MULTILINE_DIAGNOSTIC_BOUNDARY_PATTERN =
 	/^\s*(?:[A-Za-z_][A-Za-z0-9_.-]*\s*(?::|=(?!=)(?=[ \t]*\S))|(?:at|stack)\s|[A-Za-z_$][\w$]*Error:)/u;
 const MULTILINE_STACK_DIAGNOSTIC_PATTERN = /^\s*(?:at|stack)\s/u;
-const MULTILINE_ERROR_DIAGNOSTIC_PATTERN = /^\s*[A-Za-z_$][\w$]*Error:/u;
-// Generic field-shaped lines are ambiguous continuation content in an unterminated
-// credential. Only exempt a field when it is a benign, lowercase diagnostic status
-// rather than arbitrary text that could still be credential material.
-const MULTILINE_VERIFIED_FIELD_DIAGNOSTIC_PATTERN =
-	/^\s*([a-z][a-z0-9_.-]{0,63})\s*(?::|=(?!=))[ \t]*([A-Za-z0-9_-]+)\s*\r?$/u;
-const MULTILINE_VERIFIED_DIAGNOSTIC_VALUE_PATTERN =
-	/^(?:ok|okay|true|false|null|none|yes|no|on|off|fail|failed|failure|pass|passed|success|successful|succeeded|error|warning|warn|info|debug|trace|skipped|pending|running|done|complete|completed|active|inactive|stopped|idle|started|disabled|enabled|keep(?:-[a-z]+)*|\d{1,8})$/i;
-
-function isVerifiedMultilineDiagnosticLine(lineText: string): boolean {
-	if (MULTILINE_STACK_DIAGNOSTIC_PATTERN.test(lineText)) return true;
-	if (MULTILINE_ERROR_DIAGNOSTIC_PATTERN.test(lineText)) return true;
-	const match = MULTILINE_VERIFIED_FIELD_DIAGNOSTIC_PATTERN.exec(lineText);
-	if (!match) return false;
-	const key = match[1]!;
-	if (CREDENTIAL_KEY_WORD_PATTERN.test(key)) return false;
-	return MULTILINE_VERIFIED_DIAGNOSTIC_VALUE_PATTERN.test(match[2]!);
-}
-
 interface MultilineScanLine {
 	readonly start: number;
 	readonly end: number;
 	readonly stackDiagnostic: boolean;
 	readonly diagnosticLine: boolean;
-	readonly verifiedDiagnostic: boolean;
 	readonly credentialAssignment: boolean;
 }
 
@@ -641,7 +621,6 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 				end,
 				stackDiagnostic,
 				diagnosticLine: stackDiagnostic || MULTILINE_DIAGNOSTIC_BOUNDARY_PATTERN.test(lineText),
-				verifiedDiagnostic: credentialAssignment || isVerifiedMultilineDiagnosticLine(lineText),
 				credentialAssignment,
 			};
 			lineInfoCache[index] = info;
@@ -735,40 +714,6 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 			}
 			return nextLines[fromLine] ?? -1;
 		};
-		const isStrongDiagnosticLine = (index: number): boolean => {
-			const line = getLine(index);
-			return (
-				line.credentialAssignment ||
-				line.stackDiagnostic ||
-				MULTILINE_ERROR_DIAGNOSTIC_PATTERN.test(text.slice(line.start, line.end))
-			);
-		};
-		const isReliableBoundaryLine = (boundaryLine: number): boolean => {
-			// A benign status-like line alone can still be continuation content inside an
-			// unterminated credential. Trust it only at EOF or when the next non-empty line
-			// begins unambiguous framing (a credential assignment or stack/Error line).
-			if (isStrongDiagnosticLine(boundaryLine)) return true;
-			for (let index = boundaryLine + 1; index < lineStarts.length; index += 1) {
-				const line = getLine(index);
-				if (text.slice(line.start, line.end).trim() === "") continue;
-				return isStrongDiagnosticLine(index);
-			}
-			return true;
-		};
-		let nextVerifiedBoundaryLines: number[] | undefined;
-		const findNextVerifiedBoundaryLine = (fromLine: number): number => {
-			if (fromLine >= lineStarts.length) return -1;
-			if (!nextVerifiedBoundaryLines) {
-				const nextLines = new Array<number>(lineStarts.length);
-				let next = -1;
-				for (let index = lineStarts.length - 1; index >= 0; index -= 1) {
-					if (getLine(index).verifiedDiagnostic) next = index;
-					nextLines[index] = next;
-				}
-				nextVerifiedBoundaryLines = nextLines;
-			}
-			return nextVerifiedBoundaryLines[fromLine] ?? -1;
-		};
 		const findLineIndex = (position: number): number => {
 			let low = 0;
 			let high = lineStarts.length - 1;
@@ -821,19 +766,9 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 				pattern.lastIndex = start;
 				continue;
 			}
-			const boundaryLine = findNextVerifiedBoundaryLine(startLine + 1);
-			if (boundaryLine !== -1 && isReliableBoundaryLine(boundaryLine)) {
-				const resumeAt = lineStarts[boundaryLine]!;
-				const maskedLines = text.slice(start, resumeAt).split("\n");
-				const maskedValue = `${maskedLines
-					.slice(0, -1)
-					.map(() => "«redacted»")
-					.join("\n")}\n`;
-				output += text.slice(copied, start) + maskedValue;
-				copied = resumeAt;
-				pattern.lastIndex = resumeAt;
-				continue;
-			}
+			// There is no closing delimiter in the remaining text. Diagnostic-looking
+			// lines are still attacker-controlled content inside the quoted value, so
+			// keep the ambiguous tail masked through EOF.
 			const end = text.length;
 			const maskedValue = text
 				.slice(start, end)
