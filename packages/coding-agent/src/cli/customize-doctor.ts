@@ -799,7 +799,12 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 	const customDirs = activeSettings.get("skills.customDirectories") ?? [];
 	for (const dir of [...customDirs].sort()) {
 		const scan = await scanSkillsFromDir(
-			{ cwd, home: os.homedir(), repoRoot: null },
+			{
+				cwd,
+				home: os.homedir(),
+				repoRoot: null,
+				refuseInstallLoaders: activeSettings.getGlobal("skills.refuseInstallLoaders") !== false,
+			},
 			{
 				dir: expandTilde(dir),
 				providerId: "custom",

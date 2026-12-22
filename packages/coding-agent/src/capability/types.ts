@@ -44,6 +44,13 @@ export interface LoadContext {
 	bypassCache?: boolean;
 	/** Owning session settings for provider policy decisions. */
 	settings?: Settings;
+	/**
+	 * Resolved global skills.refuseInstallLoaders policy for callers without a
+	 * Settings instance (loadSkills). When unset, skill scans read
+	 * settings.getGlobal("skills.refuseInstallLoaders") and fail closed without
+	 * settings.
+	 */
+	refuseInstallLoaders?: boolean;
 	/** User-owned permission to follow skill links outside a user scan root. */
 	allowExternalUserSkillSymlinks?: boolean;
 }

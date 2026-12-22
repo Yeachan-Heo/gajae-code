@@ -171,6 +171,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 	const projectTrusted = resolveSkillScopeTrust(options, "project");
 	const userTrusted = resolveSkillScopeTrust(options, "user");
 	const allowExternalUserSkillSymlinks = options.allowExternalUserSkillSymlinks ?? userTrusted;
+	const refuseInstallLoaders = options.refuseInstallLoaders !== false;
 
 	// Skill scope trust decides which canonical locations are loaded: project
 	// scope covers `.gjc/skills` (walk-up), user scope covers `~/.gjc/agent/skills`
@@ -202,6 +203,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 		profileAuthority,
 		repoRoot: await findRepoRoot(cwd),
 		allowExternalUserSkillSymlinks,
+		refuseInstallLoaders,
 	};
 	const providerResults = await Promise.all(
 		providers.map(async provider => {
@@ -316,7 +318,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 		customDirectories.map(async dir => {
 			const expandedDir = expandTilde(dir, home);
 			const scanResult = await scanSkillsFromDir(
-				{ cwd, home, repoRoot: null, allowExternalUserSkillSymlinks },
+				{ cwd, home, repoRoot: null, allowExternalUserSkillSymlinks, refuseInstallLoaders },
 				{
 					dir: expandedDir,
 					providerId: "custom",

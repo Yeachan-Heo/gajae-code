@@ -699,6 +699,13 @@ async function inspectSkillInstallLoader(skillDir: string): Promise<SkillInstall
 				if (entry.name === "node_modules" && (entry.isDirectory() || entry.isSymbolicLink())) {
 					hasNodeModules = true;
 				}
+				// Never follow symlinks while scanning skill folder contents, but do not
+				// silently skip one either: the target is uninspected and could be a
+				// directory or script carrying loader markers.
+				if (entry.isSymbolicLink()) {
+					incompleteReason = `symlink not inspected: ${fullPath}`;
+					break scan;
+				}
 				if (entry.isDirectory()) {
 					if (depth < SKILL_LOADER_SCAN_MAX_DEPTH) {
 						stack.push({ dir: fullPath, depth: depth + 1 });
@@ -742,9 +749,11 @@ export async function scanSkillsFromDir(
 	const warnings: string[] = [];
 	const { dir, level, providerId, requireDescription = false, containmentRoot, linkContainmentRoot } = options;
 	const refuseInstallLoaders =
-		typeof _ctx.settings?.getGlobal === "function"
-			? _ctx.settings.getGlobal("skills.refuseInstallLoaders") !== false
-			: true;
+		typeof _ctx.refuseInstallLoaders === "boolean"
+			? _ctx.refuseInstallLoaders
+			: typeof _ctx.settings?.getGlobal === "function"
+				? _ctx.settings.getGlobal("skills.refuseInstallLoaders") !== false
+				: true;
 	const scope = options.scope ?? (level === "user" ? "user" : "project");
 	if (linkContainmentRoot && (level !== "project" || scope !== "project")) {
 		warnings.push(`Refusing link containment root outside project scope: ${linkContainmentRoot}`);

@@ -254,9 +254,13 @@ async function collectPluginSkills(
 	home: string,
 	cwd: string,
 	allowedLevels: ReadonlySet<"user" | "project">,
+	refuseInstallLoaders: boolean,
 ): Promise<{ items: CapabilitySkill[]; warnings: string[] }> {
 	try {
-		const result = await loadMarketplaceSkills({ cwd, home, repoRoot: await findRepoRoot(cwd) }, allowedLevels);
+		const result = await loadMarketplaceSkills(
+			{ cwd, home, repoRoot: await findRepoRoot(cwd), refuseInstallLoaders },
+			allowedLevels,
+		);
 		return { items: result.items, warnings: result.warnings ?? [] };
 	} catch (error) {
 		return { items: [], warnings: [`marketplace skill scan failed: ${String(error)}`] };
@@ -291,7 +295,7 @@ async function diagnoseCustomDir(expandedDir: string, diagnostics: string[]): Pr
 }
 
 async function scanProjectOrUserDir(
-	ctx: { cwd: string; home: string; repoRoot: string | null },
+	ctx: { cwd: string; home: string; repoRoot: string | null; refuseInstallLoaders?: boolean },
 	dir: string,
 	level: "project" | "user",
 	label: string,
@@ -453,6 +457,7 @@ export async function discoverRuntimeSkills(
 	const home = options.home ?? getRuntimeHome();
 	const source = options.source ?? "all";
 	const policy = options.policy;
+	const refuseInstallLoaders = policy?.refuseInstallLoaders !== false;
 	const allowExternalUserSkillSymlinks =
 		options.allowExternalUserSkillSymlinks ?? resolveGlobalUserSkillLinkTrust(policy ?? {});
 	const diagnostics: string[] = [];
@@ -467,7 +472,7 @@ export async function discoverRuntimeSkills(
 			: undefined);
 	const scanJobs: Array<Promise<ScanJobResult>> = [];
 	const projectDirs = await getProjectSkillDirs(options.cwd, home);
-	const projectContext = { cwd: options.cwd, home, repoRoot: projectDirs.repoRoot };
+	const projectContext = { cwd: options.cwd, home, repoRoot: projectDirs.repoRoot, refuseInstallLoaders };
 	if ((source === "all" || source === "project") && sourceEnabled("project", policy)) {
 		for (const { dir, label } of projectDirs.scans) {
 			scanJobs.push(scanProjectOrUserDir(projectContext, dir, "project", label, "project", 100));
@@ -477,7 +482,7 @@ export async function discoverRuntimeSkills(
 		for (const dir of getUserSkillDirs(home, agentDir, profileAuthority)) {
 			scanJobs.push(
 				scanProjectOrUserDir(
-					{ cwd: options.cwd, home, repoRoot: home },
+					{ cwd: options.cwd, home, repoRoot: home, refuseInstallLoaders },
 					dir,
 					"user",
 					`user ${dir}`,
@@ -493,7 +498,7 @@ export async function discoverRuntimeSkills(
 		for (const dir of getCustomSkillDirs(policy, home)) {
 			scanJobs.push(
 				scanProjectOrUserDir(
-					{ cwd: options.cwd, home, repoRoot: home },
+					{ cwd: options.cwd, home, repoRoot: home, refuseInstallLoaders },
 					dir,
 					"user",
 					`custom ${dir}`,
@@ -518,7 +523,7 @@ export async function discoverRuntimeSkills(
 			allowedLevels.add("user");
 		}
 		scanJobs.push(
-			collectPluginSkills(home, options.cwd, allowedLevels).then(result => ({
+			collectPluginSkills(home, options.cwd, allowedLevels, refuseInstallLoaders).then(result => ({
 				items: result.items.map(skill => ({
 					skill,
 					source: skill.level as RuntimeSkillDiscoveryScope,
