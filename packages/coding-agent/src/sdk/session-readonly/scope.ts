@@ -9,6 +9,7 @@ import { isSessionTranscriptFileName } from "./format";
 import type { ManagedFileSnapshot } from "./inspection";
 import {
 	canonicalDeviceId,
+	canonicalFileId,
 	canonicalPersistedDeviceId,
 	captureManagedFileNoFollow,
 	captureManagedFileNoFollowBounded,
@@ -22,6 +23,8 @@ import {
 	sameIdentity,
 	validateManagedArtifactTree,
 	validateNativeSecurityResult,
+	windowsVolumeGuidForDirectory,
+	windowsVolumeGuidFromCanonicalPath,
 } from "./inspection";
 import type { ResumeSessionIdentity } from "./storage";
 
@@ -1343,7 +1346,7 @@ function candidateRetiredStatIdentity(candidate: ListedManagedCandidate): Retire
 function parseRetiredTargetIdentity(
 	target: unknown,
 	platform: NodeJS.Platform,
-): { stat: RetiredTargetStatIdentity; sha256: string } | undefined {
+): { stat: RetiredTargetStatIdentity; sha256: string; path: string; volumeGuid?: string } | undefined {
 	if (!target || typeof target !== "object") return undefined;
 	const value = target as { path?: unknown; sessionId?: unknown; cwd?: unknown; identity?: unknown };
 	if (!value.identity || typeof value.identity !== "object") return undefined;
@@ -1355,6 +1358,14 @@ function parseRetiredTargetIdentity(
 		mtimeNs?: unknown;
 		sha256?: unknown;
 	};
+	let volumeGuid: string | undefined;
+	if (Object.hasOwn(value, "volumeGuid")) {
+		const raw = (value as { volumeGuid?: unknown }).volumeGuid;
+		if (typeof raw !== "string") return undefined;
+		const normalized = windowsVolumeGuidFromCanonicalPath(raw);
+		if (normalized === undefined || normalized.length !== raw.length) return undefined;
+		volumeGuid = normalized;
+	}
 	if (
 		typeof value.path !== "string" ||
 		typeof value.sessionId !== "string" ||
@@ -1386,7 +1397,53 @@ function parseRetiredTargetIdentity(
 			identity.mtimeNs,
 		],
 		sha256: identity.sha256,
+		path: value.path,
+		...(volumeGuid === undefined ? {} : { volumeGuid }),
 	};
+}
+
+/** Rebind a tombstone target key after verifying same-volume provenance and the unchanged file. */
+function rebindRetiredListIdentity(
+	scope: ManagedScope,
+	platform: NodeJS.Platform,
+	identity: { stat: RetiredTargetStatIdentity; path: string; volumeGuid?: string },
+): RetiredTargetStatIdentity {
+	if (platform !== "win32" || identity.volumeGuid === undefined) return identity.stat;
+	try {
+		const observedScopeGuid = windowsVolumeGuidForDirectory(
+			scope.directoryPath,
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+		);
+		if (observedScopeGuid !== identity.volumeGuid) return identity.stat;
+		const observedDirectoryGuid = windowsVolumeGuidForDirectory(
+			path.dirname(identity.path),
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+		);
+		if (observedDirectoryGuid !== identity.volumeGuid) return identity.stat;
+		const observed = fs.lstatSync(identity.path, { bigint: true });
+		if (
+			!observed.isFile() ||
+			observed.isSymbolicLink() ||
+			String(canonicalFileId(observed.ino)) !== identity.stat[5] ||
+			Number(observed.size) !== identity.stat[6] ||
+			String(observed.mtimeNs) !== identity.stat[7]
+		)
+			return identity.stat;
+		const liveDev = canonicalDeviceId(observed.dev, platform).toString();
+		if (liveDev === identity.stat[4]) return identity.stat;
+		return [
+			identity.stat[0],
+			identity.stat[1],
+			identity.stat[2],
+			identity.stat[3],
+			liveDev,
+			identity.stat[5],
+			identity.stat[6],
+			identity.stat[7],
+		];
+	} catch {
+		return identity.stat;
+	}
 }
 
 /**
@@ -1431,7 +1488,7 @@ export function retiredTargetKeys(scope: ManagedScope): RetiredTargets {
 			for (const target of record.targets) {
 				const identity = parseRetiredTargetIdentity(target, platform);
 				if (!identity) continue;
-				const key = retiredIdentityKey(identity.stat);
+				const key = retiredIdentityKey(rebindRetiredListIdentity(scope, platform, identity));
 				const digests = keys.get(key) ?? new Set<string>();
 				digests.add(identity.sha256);
 				keys.set(key, digests);

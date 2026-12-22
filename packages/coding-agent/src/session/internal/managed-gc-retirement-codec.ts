@@ -9,6 +9,7 @@ import {
 	parseTaskArtifactOwnerLocator,
 	parseTaskArtifactOwnerRetirementContinuation,
 	parseTaskArtifactOwnerRetirementOutcome,
+	rebindTaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerLocator,
 	type TaskArtifactOwnerRetirementContinuation,
@@ -244,9 +245,60 @@ export function parseManagedGcRetirementReceipt(
 	}
 	if (evidence.sessionId !== target.sessionId || JSON.stringify(evidence.locator) !== JSON.stringify(targetLocator))
 		throw new Error("task_artifact_owner_continuation_locator_mismatch");
+	const persistedEvidence = evidence;
+	const evidenceRebound = reboundWindowsDev && persistedEvidence.volumeGuid !== undefined;
+	if (evidenceRebound) {
+		try {
+			evidence = rebindTaskArtifactOwnerDeletionEvidence(
+				evidence,
+				identity.dev,
+				normalizedTargetIdentity.dev,
+				platform,
+				verifiedScopeVolumeGuid!,
+			);
+		} catch {
+			throw new Error("task_artifact_owner_continuation_evidence_corrupt");
+		}
+	}
+	const rebindContinuation = (
+		continuation: TaskArtifactOwnerRetirementContinuation,
+	): TaskArtifactOwnerRetirementContinuation => {
+		if (!evidenceRebound) return continuation;
+		const rebindDev = (value: string): string => {
+			try {
+				return canonicalPersistedDeviceId(BigInt(value), platform) ===
+					canonicalPersistedDeviceId(identity.dev, platform)
+					? canonicalPersistedDeviceId(normalizedTargetIdentity.dev, platform).toString()
+					: value;
+			} catch {
+				return value;
+			}
+		};
+		return {
+			...continuation,
+			parentIdentity: { ...continuation.parentIdentity, dev: rebindDev(continuation.parentIdentity.dev) },
+			retainedTreeSnapshot: {
+				...continuation.retainedTreeSnapshot,
+				rootDev: rebindDev(continuation.retainedTreeSnapshot.rootDev),
+				entries: continuation.retainedTreeSnapshot.entries.map(entry => ({
+					...entry,
+					dev: rebindDev(entry.dev),
+				})),
+			},
+		};
+	};
+	const rebindOutcome = (value: TaskArtifactOwnerRetirementOutcome): TaskArtifactOwnerRetirementOutcome => {
+		if (!evidenceRebound) return value;
+		const reboundOutcome = { ...value, evidence } as TaskArtifactOwnerRetirementOutcome;
+		if (value.kind === "completed") return reboundOutcome;
+		return {
+			...reboundOutcome,
+			continuation: rebindContinuation(value.continuation),
+		} as TaskArtifactOwnerRetirementOutcome;
+	};
 	let outcome: TaskArtifactOwnerRetirementOutcome | undefined;
 	if (state === "owner_pending" || state === "owner_retired") {
-		outcome = parseTaskArtifactOwnerRetirementOutcome(ownerContext, evidence, outcomeValue);
+		outcome = rebindOutcome(parseTaskArtifactOwnerRetirementOutcome(ownerContext, persistedEvidence, outcomeValue));
 		if (
 			(state === "owner_pending" && outcome.kind === "completed") ||
 			(state === "owner_retired" && outcome.kind !== "completed")
@@ -257,12 +309,13 @@ export function parseManagedGcRetirementReceipt(
 			try {
 				receiptContinuation = parseTaskArtifactOwnerRetirementContinuation(
 					ownerContext,
-					evidence,
+					persistedEvidence,
 					record.taskArtifactOwnerRetirementContinuation,
 				);
 			} catch {
 				throw new Error("task_artifact_owner_continuation_outcome_mismatch");
 			}
+			receiptContinuation = rebindContinuation(receiptContinuation);
 			if (JSON.stringify(receiptContinuation) !== JSON.stringify(outcome.continuation))
 				throw new Error("task_artifact_owner_continuation_outcome_mismatch");
 			if (
@@ -281,7 +334,7 @@ export function parseManagedGcRetirementReceipt(
 		sessionId: target.sessionId,
 		cwd: target.cwd,
 		transcriptIdentity: reboundWindowsDev ? normalizedTargetIdentity : identity,
-		taskArtifactOwnerLocator: targetLocator,
+		taskArtifactOwnerLocator: evidenceRebound ? evidence.locator : targetLocator,
 		taskArtifactOwnerDeletionEvidence: evidence,
 		...(state !== "prepared" ? { artifactsRemoved: true as const } : {}),
 		...(state === "owner_pending" ? { ownerRetirementAttempt: record.ownerRetirementAttempt as number } : {}),

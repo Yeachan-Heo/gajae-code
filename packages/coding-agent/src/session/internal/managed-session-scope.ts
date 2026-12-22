@@ -102,6 +102,7 @@ import { parseFirstJsonlLine } from "../session-transcript-header";
 import {
 	parseTaskArtifactOwnerDeletionEvidence,
 	parseTaskArtifactOwnerRetirementOutcome,
+	rebindTaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerStorageContext,
 } from "../task-artifact-owner-codec";
@@ -4309,28 +4310,47 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 				throw new Error("task_artifact_owner_legacy_scope_unsupported", { cause });
 			}
 		}
-		targets.push(
-			rebindRetiredTargetWindowsIdentity(scope, {
-				...(taskArtifactOwnerDeletionEvidence ? { taskArtifactOwnerDeletionEvidence } : {}),
-				...(volumeGuid === undefined ? {} : { volumeGuid }),
-				persistedDev,
-				path: item.path,
+		let retiredTarget = rebindRetiredTargetWindowsIdentity(scope, {
+			...(taskArtifactOwnerDeletionEvidence ? { taskArtifactOwnerDeletionEvidence } : {}),
+			...(volumeGuid === undefined ? {} : { volumeGuid }),
+			persistedDev,
+			path: item.path,
+			sessionId: item.sessionId,
+			cwd: item.cwd,
+			provenance,
+			migrationState: provenance === "v2" ? "native_v2" : "legacy_unmigrated",
+			identity: {
+				canonicalPath: fields.canonicalPath,
+				dev: persistedDev,
+				ino: BigInt(fields.ino),
+				size: fields.size,
+				mtimeMs: fields.mtimeMs,
+				mtimeNs: BigInt(fields.mtimeNs),
+				sha256: fields.sha256,
 				sessionId: item.sessionId,
-				cwd: item.cwd,
-				provenance,
-				migrationState: provenance === "v2" ? "native_v2" : "legacy_unmigrated",
-				identity: {
-					canonicalPath: fields.canonicalPath,
-					dev: persistedDev,
-					ino: BigInt(fields.ino),
-					size: fields.size,
-					mtimeMs: fields.mtimeMs,
-					mtimeNs: BigInt(fields.mtimeNs),
-					sha256: fields.sha256,
-					sessionId: item.sessionId,
-				},
-			}),
-		);
+			},
+		});
+		if (
+			retiredTarget.taskArtifactOwnerDeletionEvidence &&
+			retiredTarget.volumeGuid !== undefined &&
+			retiredTarget.identity.dev !== persistedDev
+		) {
+			try {
+				retiredTarget = {
+					...retiredTarget,
+					taskArtifactOwnerDeletionEvidence: rebindTaskArtifactOwnerDeletionEvidence(
+						retiredTarget.taskArtifactOwnerDeletionEvidence,
+						persistedDev,
+						retiredTarget.identity.dev,
+						managedScopePlatform(scope),
+						retiredTarget.volumeGuid,
+					),
+				};
+			} catch (cause) {
+				throw new Error("task_artifact_owner_legacy_scope_unsupported", { cause });
+			}
+		}
+		targets.push(retiredTarget);
 	}
 	return targets;
 }
@@ -4442,9 +4462,13 @@ function cleanupOperationName(target: RetiredTarget): string {
 }
 
 function cleanupOperationNames(target: RetiredTarget): readonly string[] {
-	const persisted = cleanupOperationName(target);
-	const current = stableOperationName(target);
-	return persisted === current ? [persisted] : [persisted, current];
+	const names = new Set<string>([cleanupOperationName(target), stableOperationName(target)]);
+	for (const dev of [target.persistedDev, target.identity.dev]) {
+		if (dev === undefined) continue;
+		const legacy = legacyStableOperationName({ ...target, identity: { ...target.identity, dev } });
+		if (legacy !== undefined) names.add(legacy);
+	}
+	return [...names];
 }
 
 function cleanupReceiptPaths(
@@ -6258,9 +6282,12 @@ export async function reconcileManagedTombstones(
 			continue;
 		let lock: ManagedStorageLock | undefined;
 		try {
-			lock = await acquireManagedLock(
+			lock = await acquireManagedOperationLocks(
 				path.join(managedInternalDirectory(scope), MANAGED_LOCKS_DIRECTORY),
-				path.basename(tombstone, ".json"),
+				[
+					path.basename(tombstone, ".json"),
+					...discoveredTargets.flatMap(target => [stableOperationName(target), legacyStableOperationName(target)]),
+				],
 				scopeRoot(scope),
 			);
 			const discoveredLockedTargets = retiredTargets(scope, tombstone);
@@ -6632,6 +6659,47 @@ export async function prepareManagedSessionScopeForWrite(
 	}
 }
 
+async function acquireManagedOperationLocks(
+	locksDirectory: string,
+	names: readonly (string | undefined)[],
+	root: ReturnType<typeof scopeRoot>,
+): Promise<ManagedStorageLock> {
+	const unique = [...new Set(names.filter((name): name is string => name !== undefined))].sort();
+	if (unique.length === 0) throw new Error("invalid_request");
+	if (unique.length === 1) return acquireManagedLock(locksDirectory, unique[0]!, root);
+	const locks: ManagedStorageLock[] = [];
+	try {
+		for (const name of unique) locks.push(await acquireManagedLock(locksDirectory, name, root));
+	} catch (error) {
+		for (const lock of [...locks].reverse()) {
+			try {
+				await lock.release();
+			} catch {
+				// Preserve the acquisition failure while releasing already-held locks.
+			}
+		}
+		throw error;
+	}
+	return {
+		path: locks[0]!.path,
+		attemptId: locks.map(lock => lock.attemptId).join("+"),
+		assertOwned: () => {
+			for (const lock of locks) lock.assertOwned();
+		},
+		release: async () => {
+			let firstError: unknown;
+			for (const lock of [...locks].reverse()) {
+				try {
+					await lock.release();
+				} catch (error) {
+					firstError ??= error;
+				}
+			}
+			if (firstError !== undefined) throw firstError;
+		},
+	};
+}
+
 async function openManagedCandidateForWriteInternal(
 	scope: ManagedScope,
 	candidate: ManagedCandidate,
@@ -6686,7 +6754,11 @@ async function openManagedCandidateForWriteInternal(
 
 	try {
 		revalidatePickerConsent(scope, current, expectedIdentity);
-		lock = await acquireManagedLock(path.join(internal, MANAGED_LOCKS_DIRECTORY), operation, scopeRoot(scope));
+		lock = await acquireManagedOperationLocks(
+			path.join(internal, MANAGED_LOCKS_DIRECTORY),
+			[operation, legacyStableOperationName(current)],
+			scopeRoot(scope),
+		);
 		const heldLock = lock;
 
 		const afterLock = revalidatePickerConsent(scope, current, expectedIdentity);
@@ -7043,9 +7115,14 @@ async function deleteManagedSessionCandidateInternal(
 	const operation = path.basename(tombstone, ".json");
 	let lock: ManagedStorageLock | undefined;
 	try {
-		lock = await acquireManagedLock(
+		lock = await acquireManagedOperationLocks(
 			path.join(managedInternalDirectory(scope), MANAGED_LOCKS_DIRECTORY),
-			operation,
+			[
+				operation,
+				stableOperationName(logical),
+				legacyStableOperationName(logical),
+				...(current ? [stableOperationName(current), legacyStableOperationName(current)] : []),
+			],
 			scopeRoot(scope),
 		);
 		let targets = retiredTargets(scope, tombstone);

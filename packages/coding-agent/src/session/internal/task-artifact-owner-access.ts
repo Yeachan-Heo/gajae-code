@@ -424,7 +424,11 @@ export function captureTaskArtifactOwnerDeletionEvidence(
 		const parentAfter = rootStore.captureDirectoryIdentity(OWNER_DIRECTORY);
 		if (!sameOwnerParentIdentity(parentIdentity, parentAfter))
 			throw new Error("task_artifact_owner_parent_changed_during_capture");
-		return immutableDeletionEvidence(sessionId, locator, parentIdentity, treeSnapshot);
+		const volumeGuid =
+			ownerPlatform() === "win32"
+				? captureOwnerVolumeGuid(path.join(context.sessionsRoot, ownerRelativePath(locator.ownerId)))
+				: undefined;
+		return immutableDeletionEvidence(sessionId, locator, parentIdentity, treeSnapshot, volumeGuid);
 	} finally {
 		rootStore.close();
 	}
