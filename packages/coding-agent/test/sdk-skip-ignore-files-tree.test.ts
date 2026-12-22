@@ -33,33 +33,39 @@ function reply(): AssistantMessage {
 
 describe("createAgentSession with skipIgnoreFiles", () => {
 	/**
-	 * Workspace tree scans of a session started with `skipIgnoreFiles` that then
-	 * runs turns, each past the tree refresh interval.
+	 * Workspace tree scans of a session started with `skipIgnoreFiles` (or confined)
+	 * that then runs turns, each past the tree refresh interval.
 	 */
-	async function scansOver(skipIgnoreFiles: boolean, turns: number): Promise<number> {
+	async function scansOver(skipIgnoreFiles: boolean, turns: number, confined = false): Promise<number> {
 		const temp = TempDir.createSync("@gjc-sdk-skip-ignore-");
-		fs.writeFileSync(path.join(temp.path(), "a.txt"), "a\n");
+		const workspace = path.join(temp.path(), "workspace");
+		const agentDir = path.join(temp.path(), "agent");
+		fs.mkdirSync(workspace);
+		fs.mkdirSync(agentDir);
+		fs.writeFileSync(path.join(workspace, "a.txt"), "a\n");
 		const scans = spyOn(workspaceTreeModule, "buildWorkspaceTree");
 		const realNow = Date.now;
 		let offset = 0;
 		const now = spyOn(Date, "now").mockImplementation(() => realNow() + offset);
 		const auth = await AuthStorage.create(path.join(temp.path(), "auth.db"));
 		auth.setRuntimeApiKey("anthropic", "test-key");
-		const modelRegistry = new ModelRegistry(auth, path.join(temp.path(), "models.yml"), undefined, {
+		const modelRegistry = new ModelRegistry(auth, path.join(agentDir, "models.yml"), undefined, {
 			automaticRefresh: false,
 		});
 		try {
 			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 			if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+			const sessionManager = SessionManager.inMemory(workspace);
+			if (confined) sessionManager.confineToCwd();
 			const result = await createAgentSession({
-				cwd: temp.path(),
-				agentDir: temp.path(),
+				cwd: workspace,
+				agentDir,
 				authStorage: auth,
 				modelRegistry,
 				model,
 				settings: Settings.isolated({ "workspaceTree.mode": "eager", "compaction.enabled": false }),
 				agentRegistry: new AgentRegistry(),
-				sessionManager: SessionManager.inMemory(temp.path()),
+				sessionManager,
 				disableExtensionDiscovery: true,
 				toolNames: [],
 				skills: [],
@@ -105,5 +111,9 @@ describe("createAgentSession with skipIgnoreFiles", () => {
 		expect(startupScans).toBeGreaterThan(0);
 		expect(await scansOver(false, 3)).toBeGreaterThan(startupScans);
 		expect(await scansOver(true, 3)).toBe(0);
+	}, 30_000);
+
+	it("never scans a confined session's workspace tree on the host, at startup or on later turns", async () => {
+		expect(await scansOver(false, 3, true)).toBe(0);
 	}, 30_000);
 });

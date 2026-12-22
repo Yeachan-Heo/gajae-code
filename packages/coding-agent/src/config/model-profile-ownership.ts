@@ -459,7 +459,7 @@ export async function commitDurableModelProfileOwnershipWithResult(
 	settings: DurableModelProfileOwnershipStore,
 	marker: ModelProfileOwnershipMarker,
 	extraPatches: DurableModelProfileOwnershipExtraPatches = [],
-	validateCurrent?: () => Promise<void> | void,
+	validateCurrent?: (current?: Readonly<Record<string, unknown>>) => Promise<void> | void,
 	observedOwnership?: DurableModelProfileOwnership,
 ): Promise<DurableModelProfileOwnershipCommit> {
 	const requestedMarker = validateModelProfileOwnershipMarker(marker);
@@ -473,7 +473,7 @@ export async function commitDurableModelProfileOwnershipWithResult(
 		if (actual.version !== expected.version || !markersEqual(actual.marker, expected.marker)) {
 			throw new ModelProfileOwnershipConflictError(expected.version, actual.version, actual.marker);
 		}
-		await validateCurrent?.();
+		await validateCurrent?.(current);
 		const patches = typeof extraPatches === "function" ? await extraPatches(current) : extraPatches;
 		assertOwnershipExtraPatchPaths(patches);
 		if (
@@ -501,7 +501,7 @@ export async function commitDurableModelProfileOwnership(
 	settings: DurableModelProfileOwnershipStore,
 	marker: ModelProfileOwnershipMarker,
 	extraPatches: DurableModelProfileOwnershipExtraPatches = [],
-	validateCurrent?: () => Promise<void> | void,
+	validateCurrent?: (current?: Readonly<Record<string, unknown>>) => Promise<void> | void,
 	observedOwnership?: DurableModelProfileOwnership,
 ): Promise<DurableModelProfileOwnership> {
 	return (

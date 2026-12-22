@@ -145,7 +145,7 @@ const OBSERVABLE_INPUT_LITERAL_FIELDS: Readonly<Record<string, ReadonlySet<strin
 	]),
 	scope: new Set(["turn", "owned"]),
 	kind: new Set(["prompt", "skill"]),
-	level: new Set(["inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"]),
+	level: new Set(["inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"]),
 };
 
 const OBSERVABLE_INPUT_TYPED_FIELDS: Readonly<Record<string, "boolean">> = {
