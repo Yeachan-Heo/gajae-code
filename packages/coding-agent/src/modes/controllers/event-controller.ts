@@ -3,6 +3,7 @@ import { INTENT_FIELD } from "@gajae-code/agent-core";
 import { calculatePromptTokens } from "@gajae-code/agent-core/compaction/compaction";
 import type { AssistantMessage, ImageContent } from "@gajae-code/ai/core";
 import { parseRateLimitReason } from "@gajae-code/ai/core";
+import { isProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import { toolParametersOwnIntentField } from "@gajae-code/ai/utils/intent-field";
 import { type Component, Loader, TERMINAL, Text } from "@gajae-code/tui";
 import { logger } from "@gajae-code/utils";
@@ -964,7 +965,24 @@ export class EventController {
 				this.ctx.streamingComponent.updateContent(this.ctx.streamingMessage, { streaming: false });
 			}
 
-			if (this.ctx.streamingMessage.stopReason !== "aborted" && this.ctx.streamingMessage.stopReason !== "error") {
+			if (aborted || event.message.stopReason === "error") {
+				// The loop only synthesizes cancellation results for locally dispatched
+				// calls. Close provider-owned previews in the UI without asserting a
+				// remote execution outcome or changing the persisted conversation.
+				for (const block of event.message.content) {
+					if (block.type !== "toolCall" || !isProviderResolvedToolCall(block)) continue;
+					const component = this.ctx.pendingTools.get(block.id);
+					if (!component || this.#backgroundToolCallIds.has(block.id)) continue;
+					component.updateResult(
+						{ content: [{ type: "text", text: "Response interrupted" }], isError: true },
+						false,
+						block.id,
+					);
+					this.#consumeToolVisibleChange(component);
+					this.ctx.pendingTools.delete(block.id);
+					this.#clearReadToolCall(block.id);
+				}
+			} else {
 				for (const [toolCallId, component] of this.ctx.pendingTools.entries()) {
 					component.setArgsComplete(toolCallId);
 					this.#consumeToolVisibleChange(component);

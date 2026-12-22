@@ -4,6 +4,7 @@ import { isNonDispatchedToolEvent } from "@gajae-code/agent-core/tool-dispatch-i
 import type { AgentTool } from "@gajae-code/agent-core/types";
 import { processResponsesStream } from "@gajae-code/ai/providers/openai-responses-shared";
 import type { AssistantMessage, AssistantMessageEvent, Message, Model } from "@gajae-code/ai/types";
+import { kProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { Container, Text, TUI } from "@gajae-code/tui";
 import type { ResponseStreamEvent } from "openai/resources/responses/responses";
@@ -99,9 +100,17 @@ function createFixture(historyRows: number) {
 			getToolByName: () => undefined,
 			isTtsrAbortPending: false,
 			retryAttempt: 0,
+			getLastAssistantMessage: () => undefined,
 		},
-		sessionManager: { getCwd: () => process.cwd() },
+		sessionManager: {
+			getCwd: () => process.cwd(),
+			getSessionName: () => "responses-visibility",
+			getSessionId: () => "session:responses-visibility",
+		},
+		setWorkingMessage() {},
+		planModeController: { flushPendingModelSwitch: async () => {} },
 		updateEditorTopBorder() {},
+		updateEditorBorderColor() {},
 		recordVisibleTranscriptMutation() {
 			revision += 1n;
 			ui.setViewportOutputSource({ identity, revision });
@@ -292,6 +301,85 @@ describe("Responses tools remain visible during uninterrupted reasoning", () => 
 				controller.resumeAssistantTextPresentation();
 				await terminal.waitForRender();
 				expect(terminal.getScrollBuffer().join("\n")).not.toContain("STALE-DRAFT-MUST-NOT-APPEAR");
+			} finally {
+				controller.dispose();
+				chatContainer.clear();
+				ui.stop();
+				await terminal.flush();
+			}
+		});
+	}
+});
+
+describe("Cancelled streamed tool calls settle across follow-up turns", () => {
+	for (const providerResolved of [true, false] as const) {
+		it(`${providerResolved ? "provider-resolved" : "ordinary"} cancellation leaves no permanent started marker`, async () => {
+			const { terminal, ui, chatContainer, ctx, controller } = createFixture(0);
+			const call = {
+				type: "toolCall" as const,
+				id: "call_cancelled",
+				name: "bash",
+				arguments: { command: "printf CANCELLED" },
+				...(providerResolved ? { [kProviderResolvedToolCall]: true as const } : {}),
+			};
+			const start = makeMessage();
+			const streaming = makeMessage();
+			streaming.content = [call];
+			const aborted = makeMessage();
+			aborted.content = [call];
+			aborted.stopReason = "aborted";
+			try {
+				ui.start();
+				await controller.handleEvent({ type: "message_start", message: start });
+				await controller.handleEvent({
+					type: "message_update",
+					message: streaming,
+					assistantMessageEvent: {
+						type: "toolcall_end",
+						contentIndex: 0,
+						toolCall: call,
+						partial: streaming,
+					},
+				});
+				expect(ctx.pendingTools.has(call.id)).toBe(true);
+				await expectVisible(terminal, "printf CANCELLED");
+				ctx.session.getLastAssistantMessage = () => aborted;
+				await controller.handleEvent({ type: "message_end", message: aborted });
+				expect(ctx.pendingTools.has(call.id)).toBe(!providerResolved);
+				if (!providerResolved) {
+					// Ordinary cancellations get a synthesized result pair from the loop.
+					await controller.handleEvent({
+						type: "tool_execution_start",
+						toolCallId: call.id,
+						toolName: "bash",
+						args: call.arguments,
+					});
+					await controller.handleEvent({
+						type: "tool_execution_end",
+						toolCallId: call.id,
+						toolName: "bash",
+						result: { content: [{ type: "text", text: "Tool execution was aborted." }], details: {} },
+						isError: true,
+					});
+				}
+				await controller.handleEvent({
+					type: "agent_end",
+					messages: [aborted],
+					stopReason: "cancelled",
+				});
+				expect(ctx.pendingTools.size).toBe(0);
+
+				const followUp = makeMessage();
+				followUp.content = [{ type: "text", text: "FOLLOW-UP-MESSAGE" }];
+				await controller.handleEvent({ type: "message_start", message: followUp });
+				await controller.handleEvent({ type: "message_end", message: followUp });
+				await expectVisible(terminal, "FOLLOW-UP-MESSAGE", "printf CANCELLED");
+				await expectVisible(terminal, providerResolved ? "Response interrupted" : "Tool execution was aborted");
+
+				const transcript = terminal.getScrollBuffer().join("\n");
+				expect(transcript).not.toContain("bash started");
+				expect(transcript).not.toContain("bash running");
+				expect(ctx.pendingTools.size).toBe(0);
 			} finally {
 				controller.dispose();
 				chatContainer.clear();
