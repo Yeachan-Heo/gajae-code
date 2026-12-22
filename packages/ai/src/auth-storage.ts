@@ -9584,17 +9584,18 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			const credential = deserializeCredential(row);
 			if (!credential) continue;
 			const identityLabel = credential.type === "oauth" ? formatOAuthIdentityLabel(credential) : null;
-			const requiresReauth =
+			let requiresReauth = false;
+			if (
 				includeLoginState &&
 				row.disabled_cause === null &&
 				credential.type === "oauth" &&
-				typeof credential.refresh === "string" &&
-				credential.expires <= now + OAUTH_REFRESH_SKEW_MS &&
-				this.#readOAuthRefreshState(
-					row.id,
-					crypto.createHash("sha256").update(credential.refresh).digest("hex"),
-					now,
-				).blocked;
+				typeof credential.refresh === "string"
+			) {
+				const fingerprint = crypto.createHash("sha256").update(credential.refresh).digest("hex");
+				const { blocked, hasMarker } = this.#readOAuthRefreshState(row.id, fingerprint, now);
+				// A 401 can precede expiry. A stale lease alone does not invalidate a fresh access token.
+				requiresReauth = blocked && (hasMarker || credential.expires <= now + OAUTH_REFRESH_SKEW_MS);
+			}
 			results.push({
 				id: row.id,
 				provider: row.provider,
@@ -9682,10 +9683,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		// A live peer can still commit a known outcome. Legacy owners left only
 		// the lease after interruption; expiry does not make replay safe.
 		const livePeer = active && active.owner !== owner && active.expires_at > now;
+		const hasMarker = indeterminate?.token_fingerprint === tokenFingerprint;
 		const blocked =
-			(active?.token_fingerprint === tokenFingerprint && active.expires_at <= now) ||
-			(indeterminate?.token_fingerprint === tokenFingerprint && !livePeer);
-		return { active, blocked };
+			(active?.token_fingerprint === tokenFingerprint && active.expires_at <= now) || (hasMarker && !livePeer);
+		return { active, blocked, hasMarker };
 	}
 
 	claimOAuthRefreshLease(

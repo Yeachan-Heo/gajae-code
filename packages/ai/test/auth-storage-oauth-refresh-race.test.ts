@@ -205,6 +205,8 @@ describe("AuthStorage OAuth refresh race", () => {
 		authStorage = new AuthStorage(store);
 		authStorage.setUsageProbeMode("cache-only");
 		await authStorage.reload();
+		const loginRow = authStorage.listCredentialInventory("anthropic", { includeLoginState: true })[0];
+		expect(loginRow).toMatchObject({ disabled: false, requiresReauth: true });
 		expect(await authStorage.refreshRejectedOAuthCredential("anthropic", "early-access")).toBe(false);
 		expect(refresh).toHaveBeenCalledTimes(1);
 		const rowId = store.listAuthCredentials("anthropic")[0]!.id;

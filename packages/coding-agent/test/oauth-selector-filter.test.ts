@@ -292,12 +292,15 @@ describe("OAuth selector filtering", () => {
 		}
 	});
 	test.each([
-		"refreshable",
-		"in flight",
-		"blocked",
-		"blocked after opening",
-		"abandoned lease",
-	] as const)("expired OAuth account: %s", async state => {
+		["expired", "refreshable", "pin"],
+		["expired", "in flight", "pin"],
+		["expired", "blocked", "relogin"],
+		["expired", "blocked after opening", "relogin"],
+		["expired", "abandoned lease", "relogin"],
+		["unexpired", "blocked", "relogin"],
+		["unexpired", "in flight", "pin"],
+		["unexpired", "abandoned lease", "pin"],
+	] as const)("%s OAuth account: %s → %s", async (expiry, state, expected) => {
 		const store = await SqliteAuthCredentialStore.open(":memory:");
 		const authStorage = new AuthStorage(store);
 		const selected: unknown[] = [];
@@ -309,7 +312,7 @@ describe("OAuth selector filtering", () => {
 					type: "oauth",
 					access: "rejected-access",
 					refresh: "rejected-refresh",
-					expires: Date.now() - 60_000,
+					expires: Date.now() + (expiry === "expired" ? -60_000 : 3_600_000),
 					accountId: "rejected-account",
 					email: "rejected@example.com",
 				},
@@ -353,8 +356,9 @@ describe("OAuth selector filtering", () => {
 				store.releaseOAuthRefreshLease(claim.lease);
 			selector.handleInput("\n");
 
-			if (state === "refreshable" || state === "in flight") {
+			if (expected === "pin") {
 				expect(selected).toEqual([{ kind: "id", value: String(credential.id) }]);
+				expect(renderedText(selector)).not.toContain("sign in again");
 			} else {
 				expect(selected).toEqual([{ relogin: true, target: undefined }]);
 				if (state !== "blocked after opening") expect(renderedText(selector)).toContain("sign in again");
