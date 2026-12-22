@@ -183,3 +183,27 @@ test.skipIf(!canSymlink)("generated project rule paths stay inside the repositor
 	const second = await loadNames();
 	expect(second).toEqual(first);
 });
+
+test.skipIf(process.platform === "win32")(
+	"a FIFO planted at a project rule path does not block discovery and yields no content",
+	async () => {
+		const rulesDir = path.join(project, ".gjc", "rules");
+		fs.mkdirSync(rulesDir, { recursive: true });
+		const fifoRule = path.join(rulesDir, "blocked.md");
+		const created = Bun.spawnSync(["mkfifo", fifoRule]);
+		expect(created.exitCode).toBe(0);
+		writeFile(path.join(project, ".gjc", "RULES.md"), "STICKY_AFTER_FIFO\n");
+
+		// Opening a FIFO for read blocks until a writer appears, so a hang here (rather
+		// than resolving quickly with no content from the FIFO) means discovery leaked a
+		// blocked fs-pool thread for a candidate the model planted.
+		const rules = await Promise.race([
+			projectRules(project),
+			Bun.sleep(2_000).then(() => {
+				throw new Error("project rule discovery blocked on a planted FIFO");
+			}),
+		]);
+		expect(rules.some(rule => rule.name === "blocked")).toBe(false);
+		expect(rules.some(rule => rule.name === "RULES" && rule.content.includes("STICKY_AFTER_FIFO"))).toBe(true);
+	},
+);

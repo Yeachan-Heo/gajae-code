@@ -9,7 +9,7 @@ import * as internalUrls from "@gajae-code/coding-agent/internal-urls";
 import { resolveLocalRoot, resolveLocalUrlToPath } from "@gajae-code/coding-agent/internal-urls";
 import { createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@gajae-code/coding-agent/session/messages";
-import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { CONFINED_SESSION_MOVE_ERROR, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import {
 	getAgentDir,
 	getLocalRootsDir,
@@ -904,6 +904,43 @@ describe("move_session tool (agent-invokable session rescope)", () => {
 				expect(sessionManager.getCwd()).toBe(fs.realpathSync(repoB));
 				expect(textContent(result)).toContain("repo-b");
 			} finally {
+				await session.dispose();
+			}
+		},
+		{ timeout: 15_000 },
+	);
+
+	it(
+		"never moves a confined session, so its root cannot be re-resolved through a swapped name",
+		async () => {
+			const tempDir = fs.realpathSync(
+				fs.mkdtempSync(path.join(os.tmpdir(), `gjc-move-session-${Snowflake.next()}-`)),
+			);
+			tempDirs.push(tempDir);
+			const cwdA = path.join(tempDir, "root");
+			const repoB = path.join(cwdA, "repo-b");
+			fs.mkdirSync(repoB, { recursive: true });
+			const sessionManager = SessionManager.create(
+				cwdA,
+				SessionManager.managedDestination(cwdA, tempDir),
+				undefined,
+				undefined,
+				true,
+			);
+			const { session } = await makeSession(cwdA, sessionManager, { toolNames: ["move_session", "read"] });
+			const realpath = spyOn(fs.promises, "realpath");
+			try {
+				// The model is never offered the tool, and the session exposes no rescope hook.
+				expect(session.getToolByName("move_session")).toBeUndefined();
+				expect(session.getToolByName("read")).toBeDefined();
+				// Every host path (/move, extensions, the SDK) funnels into moveTo, which
+				// refuses before it resolves or opens the target.
+				await expect(sessionManager.moveTo(repoB)).rejects.toThrow(CONFINED_SESSION_MOVE_ERROR);
+				expect(realpath).not.toHaveBeenCalled();
+				expect(sessionManager.getCwd()).toBe(cwdA);
+				expect(sessionManager.isFilesystemConfined()).toBe(true);
+			} finally {
+				realpath.mockRestore();
 				await session.dispose();
 			}
 		},
