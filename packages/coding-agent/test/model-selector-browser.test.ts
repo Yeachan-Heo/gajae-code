@@ -528,7 +528,7 @@ test("cycling through Presets preserves the assignment target and cycling throug
 	const search = await browser(false);
 	search.press(..."Orchid", "\x1b[Z", "\x1b[Z");
 	expect(search.render()).toContain("Cycle:");
-	search.press("\t", "\t");
+	search.press(KEY.left, "\x1b", "\t", "\t");
 	expect(search.render()).toContain("> Orchid");
 });
 

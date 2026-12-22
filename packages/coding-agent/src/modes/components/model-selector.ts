@@ -4325,7 +4325,7 @@ export class ModelSelectorComponent extends Container {
 		}
 	}
 
-	#focusBrowseContent(): void {
+	#focusBrowseContent(action: "open" | "back"): void {
 		if (!this.#browseFocused) return;
 		this.#browseFocused = false;
 		if (this.#viewMode === "presets") {
@@ -4333,7 +4333,7 @@ export class ModelSelectorComponent extends Container {
 			this.#requestRender();
 			return;
 		}
-		if (this.#viewMode === "models" && this.#getActiveTabId() === ROLES_TAB) {
+		if (action === "open" && this.#viewMode === "models" && this.#getActiveTabId() === ROLES_TAB) {
 			this.#returnToRoles();
 			return;
 		}
@@ -4344,7 +4344,7 @@ export class ModelSelectorComponent extends Container {
 	#handleBrowseRailInput(keyData: string): boolean {
 		const bindings = getKeybindings();
 		if (matchesKey(keyData, "escape")) {
-			this.#focusBrowseContent();
+			this.#focusBrowseContent("back");
 			return true;
 		}
 		if (bindings.matches(keyData, "tui.select.cancel")) {
@@ -4364,7 +4364,7 @@ export class ModelSelectorComponent extends Container {
 			matchesKey(keyData, "enter") ||
 			matchesKey(keyData, "return")
 		) {
-			this.#focusBrowseContent();
+			this.#focusBrowseContent("open");
 			return true;
 		}
 		const items = this.#browseItems();
