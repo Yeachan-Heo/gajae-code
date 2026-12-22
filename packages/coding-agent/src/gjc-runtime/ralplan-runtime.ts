@@ -908,12 +908,14 @@ function assertArtifactWithinRoot(realRoot: string, resolved: string, candidate:
 }
 
 /**
- * Windows has no `/proc/self/fd` and no `O_NOFOLLOW`. Resolve the candidate first,
- * verify confinement, then prove the opened regular file is the same unmodified
- * incarnation before reading any bytes; recheck the resolved path after opening so
- * a swapped directory link cannot redirect the read outside the invoking cwd.
+ * Portable confined read for platforms without a usable `/proc/self/fd`
+ * (Windows, macOS) and Windows, which also lacks `O_NOFOLLOW`. Resolve the
+ * candidate first, verify confinement, then prove the opened regular file is the
+ * same unmodified incarnation before reading any bytes; recheck the resolved
+ * path after opening so a swapped directory link cannot redirect the read
+ * outside the invoking cwd.
  */
-async function readConfinedArtifactFileWindows(candidate: string, realRoot: string): Promise<string> {
+async function readConfinedArtifactFilePortable(candidate: string, realRoot: string): Promise<string> {
 	let candidateStat: BigIntStats;
 	try {
 		candidateStat = await fs.lstat(candidate, { bigint: true });
@@ -945,9 +947,13 @@ async function readConfinedArtifactFileWindows(candidate: string, realRoot: stri
 	if (before.isSymbolicLink() || !before.isFile()) {
 		throw new RalplanCommandError(2, `ralplan --artifact is not a regular file: ${candidate}`);
 	}
+	const openFlags =
+		process.platform === "win32"
+			? fssync.constants.O_RDONLY
+			: fssync.constants.O_RDONLY | fssync.constants.O_NOFOLLOW;
 	let handle: fs.FileHandle;
 	try {
-		handle = await fs.open(resolved, fssync.constants.O_RDONLY);
+		handle = await fs.open(resolved, openFlags);
 	} catch (error) {
 		const err = error as NodeJS.ErrnoException;
 		throw new RalplanCommandError(2, `failed to read --artifact ${candidate}: ${err.message}`);
@@ -985,6 +991,16 @@ async function readConfinedArtifactFileWindows(candidate: string, realRoot: stri
 	}
 }
 
+async function procFdAvailable(): Promise<boolean> {
+	if (process.platform !== "linux") return false;
+	try {
+		await fs.access("/proc/self/fd");
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 async function readConfinedArtifactFile(candidate: string, confineRoot: string): Promise<string> {
 	let realRoot: string;
 	try {
@@ -993,7 +1009,7 @@ async function readConfinedArtifactFile(candidate: string, confineRoot: string):
 		const err = error as NodeJS.ErrnoException;
 		throw new RalplanCommandError(2, `failed to read --artifact ${candidate}: ${err.message}`);
 	}
-	if (process.platform === "win32") return await readConfinedArtifactFileWindows(candidate, realRoot);
+	if (!(await procFdAvailable())) return await readConfinedArtifactFilePortable(candidate, realRoot);
 	let handle: fs.FileHandle;
 	try {
 		handle = await fs.open(candidate, fssync.constants.O_RDONLY | fssync.constants.O_NOFOLLOW);

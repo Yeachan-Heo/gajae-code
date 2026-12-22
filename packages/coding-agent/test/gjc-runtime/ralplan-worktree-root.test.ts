@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -924,6 +924,81 @@ describe("ralplan --worktree-root explicit target binding (#4693)", () => {
 			});
 			expect(await Bun.file(receipt.path).text()).toContain("Windows-safe replay");
 		} finally {
+			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+		}
+	});
+
+	it("replays and recovers explicit-target artifacts when /proc is unavailable (macOS)", async () => {
+		const session = "wt-artifact-darwin-recovery";
+		const target = await initRepo("gjc-ralplan-target-");
+		const dispatcher = await initRepo("gjc-ralplan-dispatcher-");
+		expect(
+			(
+				await runNativeRalplanCommand(
+					["--worktree-root", target, "--session-id", session, "darwin replay task"],
+					dispatcher,
+				)
+			).status,
+		).toBe(0);
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		const originalRealpath = fs.realpath;
+		const procSpy = spyOn(fs, "realpath").mockImplementation((async (
+			file: Parameters<typeof fs.realpath>[0],
+			options?: unknown,
+		) => {
+			if (typeof file === "string" && file.startsWith("/proc/self/fd/")) {
+				throw Object.assign(new Error("ENOENT: no /proc/self/fd on this platform"), { code: "ENOENT" });
+			}
+			return await originalRealpath(file, options as never);
+		}) as typeof fs.realpath);
+		try {
+			Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+			await fs.writeFile(path.join(dispatcher, "plan.md"), "# Plan\nPortable macOS replay\n");
+			const planner = await runNativeRalplanCommand(
+				explicitWriteArgs({
+					worktreeRoot: target,
+					stage: "planner",
+					stageN: 1,
+					session,
+					artifact: "plan.md",
+					extra: ["--json"],
+				}),
+				dispatcher,
+			);
+			expect(planner.status, planner.stderr).toBe(0);
+
+			const artifactPath = path.join(runDir(target, session, session), "stage-02-critic.md");
+			const original = "# Verdict\nOKAY\n# Analysis\nPortable recovery\n";
+			await fs.writeFile(artifactPath, original);
+			const recovery = await runNativeRalplanCommand(
+				[
+					"--write",
+					"--worktree-root",
+					target,
+					"--session-id",
+					session,
+					"--run-id",
+					session,
+					"--stage",
+					"critic",
+					"--stage_n",
+					"2",
+					"--artifact",
+					artifactPath,
+					"--json",
+				],
+				target,
+			);
+			expect(recovery.status, recovery.stderr).toBe(0);
+			expect(JSON.parse(recovery.stdout ?? "{}")).toMatchObject({
+				stage: "critic",
+				stage_n: 2,
+				path: artifactPath,
+				deduplicated: true,
+			});
+			expect(await Bun.file(artifactPath).text()).toBe(original);
+		} finally {
+			procSpy.mockRestore();
 			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
 		}
 	});
