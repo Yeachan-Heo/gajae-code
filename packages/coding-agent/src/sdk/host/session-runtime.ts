@@ -7912,9 +7912,14 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					if (remaining <= 1) {
 						// Prompts use the deadline lease; skills have no prompt lease and
 						// must use their kind-aware durable retry owner instead.
-						if (kind === "skill")
-							scheduleSkillRecovery(correlation, { code: error.code, message: error.message });
-						else
+						if (kind === "skill") {
+							// The recovery replay rebuilds its wrapped failure from this intent,
+							// so it must keep the local-refusal carrier or the reserved
+							// `model_unavailable` code re-classifies as a provider rejection.
+							const intent = { code: error.code, message: error.message };
+							if (isLocalModelRefusal(error)) markLocalModelRefusal(intent);
+							scheduleSkillRecovery(correlation, intent);
+						} else
 							deadlineManager.noteTerminalTransition(correlation, { code: error.code, message: error.message });
 						logger.error("SDK abandoned submission failed to record its failure reason", {
 							kind,

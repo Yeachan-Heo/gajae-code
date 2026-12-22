@@ -48,7 +48,11 @@ import {
 	type TurnRegistrationKey,
 	unregisterOwnedRegistration,
 } from "../../session/terminal-abort";
-import { MODEL_UNAVAILABLE_CODE, MODEL_UNAVAILABLE_RECOVERY_MESSAGE } from "../../setup/model-onboarding-guidance";
+import {
+	MODEL_UNAVAILABLE_CODE,
+	MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+	markLocalModelRefusal,
+} from "../../setup/model-onboarding-guidance";
 import { AskTool } from "../../tools/ask";
 import { closePendingAsks, openPendingAsk } from "../../tools/pending-asks";
 import { Broker } from "../broker/broker";
@@ -14282,6 +14286,70 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 				evidence: "structured_code",
 			});
 			expect(JSON.stringify(settled)).not.toContain("sk-ant-secret-SCHEDULED");
+			await harness.stop();
+		} finally {
+			await Bun.sleep(50);
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("scheduled skill recovery preserves local model refusal provenance after failed initial writes", async () => {
+		// An accepted queued skill is refused locally (model_unavailable). The
+		// abandoned-submission terminalizer fails all three of its initial failure
+		// reason writes, so it hands the failure to scheduleSkillRecovery. The
+		// recovery intent must keep the local-refusal carrier, otherwise replay
+		// sanitizes the reserved model_unavailable code as a provider rejection.
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-skill-local-refusal-recovery-"));
+		let agentFailedWriteAttempts = 0;
+		try {
+			const harness = await invocationHarness("skill-local-refusal-recovery", cwd, {
+				isIdle: () => false,
+				invokeSkill: async (_name, _args, options) => {
+					await options?.onPreflightAcceptCommit?.();
+					options?.onDispatchDisposition?.({ startsOwnRun: false });
+					const localRefusal = { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE };
+					markLocalModelRefusal(localRefusal);
+					options?.onQueuedRunStartFailed?.({ disposition: "not-started", error: localRefusal });
+					await neverSettlingPromise();
+				},
+				persistInterceptor: transition => {
+					if (transition.type === "agent_failed") agentFailedWriteAttempts += 1;
+				},
+				agentFailedWriteFailures: 3,
+			});
+			const submitted = await harness.control("skill.invoke", {
+				name: "queued-local-refusal",
+				args: "",
+				clientRef: "queued-local-refusal-ref",
+			});
+			expect(submitted.ok).toBe(true);
+			let settled:
+				| { status?: string; error?: { code?: string; message?: string }; outcome?: Record<string, unknown> }
+				| undefined;
+			for (let attempt = 0; attempt < 600 && settled === undefined; attempt += 1) {
+				const frame = await harness.query("skill.invoke_status", { clientRef: "queued-local-refusal-ref" });
+				const result = frame.result as
+					| { status?: string; error?: { code?: string; message?: string }; outcome?: Record<string, unknown> }
+					| undefined;
+				if (result?.status === "failed" || result?.status === "terminal_ok") settled = result;
+				else await Bun.sleep(10);
+			}
+			if (settled === undefined) throw new Error("scheduled skill recovery never converged on a terminal status");
+			// All three initial reason writes failed before scheduled recovery owned
+			// the terminalization.
+			expect(agentFailedWriteAttempts).toBe(3);
+			expect(settled.status).toBe("failed");
+			expect(settled.error).toMatchObject({
+				code: MODEL_UNAVAILABLE_CODE,
+				message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+			});
+			expect(settled.outcome).toMatchObject({
+				kind: "failed",
+				provenance: "agent_failed",
+				category: "agent_runtime",
+				providerCode: MODEL_UNAVAILABLE_CODE,
+				message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+			});
 			await harness.stop();
 		} finally {
 			await Bun.sleep(50);
