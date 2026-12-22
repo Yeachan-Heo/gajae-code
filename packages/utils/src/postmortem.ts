@@ -484,10 +484,7 @@ function boundedMessagePreservingClass(message: string, targetClass: string, max
 	if (maxBytes <= 0) return "";
 	const prefix = truncateCrashText(message, maxBytes);
 	if (normalizeCrashMessage(prefix) === targetClass) return prefix;
-	if (
-		Buffer.byteLength(targetClass, "utf8") <= maxBytes &&
-		normalizeCrashMessage(targetClass) === targetClass
-	)
+	if (Buffer.byteLength(targetClass, "utf8") <= maxBytes && normalizeCrashMessage(targetClass) === targetClass)
 		return targetClass;
 	return prefix;
 }
@@ -790,11 +787,7 @@ function writeCrashRecord(
 			? computeHandledErrorFingerprint(persisted)
 			: computeCrashFingerprint(persisted);
 		const recordId = randomBytes(8).toString("hex");
-		const markerProbe = formatCrashRecordMarker(
-			"0".repeat(32),
-			preFingerprint.version,
-			"0".repeat(recordId.length),
-		);
+		const markerProbe = formatCrashRecordMarker("0".repeat(32), preFingerprint.version, "0".repeat(recordId.length));
 		const markerLineBudget = Buffer.byteLength(`${markerProbe}\n`, "utf8");
 		const maxBodyBytes = CRASH_RECORD_MAX_BYTES - markerLineBudget - 1;
 		const prefix =
