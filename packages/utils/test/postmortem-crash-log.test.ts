@@ -1184,6 +1184,26 @@ after=keep`;
 		for (const secret of ["first", "nested", "third"]) expect(contents).not.toContain(secret);
 	});
 
+	it("masks a closing quote on a nested credential assignment line", async () => {
+		const inputs = [
+			"password: \"first\napi_key='nested' QWERTYopaqueTAIL\"",
+			'password: "first\napi_key="nested" QWERTYopaqueTAIL"',
+		];
+		for (const input of inputs) {
+			for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+				const redacted = redact(input);
+				for (const secret of ["first", "nested", "QWERTYopaqueTAIL"]) {
+					expect(redacted).not.toContain(secret);
+				}
+				expect(redacted).toContain("«redacted»");
+			}
+		}
+		const target = tempCrashLog();
+		recordFatalCrash("Uncaught Exception", new Error(inputs[0]!), { path: target });
+		const contents = await Bun.file(target).text();
+		for (const secret of ["first", "nested", "QWERTYopaqueTAIL"]) expect(contents).not.toContain(secret);
+	});
+
 	it("keeps opaque generic field continuations masked in unterminated credentials", async () => {
 		for (const input of [
 			'password="first-line\nDiagnostic: opaque-secret',

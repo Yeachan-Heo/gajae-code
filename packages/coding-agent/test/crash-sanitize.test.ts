@@ -153,6 +153,14 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		expect(output).toContain("inference");
 	});
 
+	it("redacts a closing quote on a nested credential assignment line", () => {
+		const output = sanitized("password: \"first\napi_key='nested' QWERTYopaqueTAIL\"");
+		for (const secret of ["first", "nested", "QWERTYopaqueTAIL"]) {
+			expect(output).not.toContain(secret);
+		}
+		expect(output).toContain("«redacted»");
+	});
+
 	it("keeps opaque credential tails redacted after a benign status line", () => {
 		const output = sanitized('password="first-line\nstatus: ok\nQWERTYuiopASDFGHJklZXCVBNM');
 		expect(output).not.toContain("first-line");

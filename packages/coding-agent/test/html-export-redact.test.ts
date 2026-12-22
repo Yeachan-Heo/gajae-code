@@ -652,7 +652,7 @@ describe("session HTML export embed", () => {
 		try {
 			session = SessionManager.create(tempDir, path.join(tempDir, "sessions"));
 			const note =
-				'safe=keep credentials=["alpha","beta"] secrets={primary:alpha,secondary:{nested:[beta]}} metadata=["public"] credentials={primary:\\`a}x\\`,secondary:\\`second-secret\\`} escaped-note=keep\nCookie: theme=dark; sid=opaque-cookie-session\nafter=keep\nCookie: theme=light\\nserialized-after=keep';
+				'safe=keep credentials=["alpha","beta"] secrets={primary:alpha,secondary:{nested:[beta]}} metadata=["public"] credentials={primary:\\`a}x\\`,secondary:\\`second-secret\\`} escaped-note=keep\nCookie: theme=dark; sid=opaque-cookie-session\nafter=keep\nCookie: theme=light\\nserialized-after=keep\npassword: "opaqueFirstLine\napi_key=\'nested\' QWERTYopaqueTAIL"';
 			session.appendMessage({
 				role: "assistant",
 				content: [
@@ -687,6 +687,9 @@ describe("session HTML export embed", () => {
 			expect(exportedNote).toContain("after=keep");
 			expect(exportedNote).toContain("Cookie: «redacted»\\nserialized-after=keep");
 			expect(exportedNote).toContain("serialized-after=keep");
+			expect(embedded).not.toContain("opaqueFirstLine");
+			expect(embedded).not.toContain("QWERTYopaqueTAIL");
+			expect(exportedNote).toContain('password: "«redacted»\n«redacted»"');
 		} finally {
 			await session?.close();
 			await fs.rm(tempDir, { recursive: true, force: true });

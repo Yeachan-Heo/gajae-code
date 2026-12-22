@@ -675,9 +675,37 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 			scans[lineIndex] = scan;
 			return scan;
 		};
+		const findUnescapedQuote = (source: string, quote: string, from: number): number => {
+			for (let index = from; index < source.length; index += 1) {
+				if (source[index] === "\\") {
+					index += 1;
+					continue;
+				}
+				if (source[index] === quote) return index;
+			}
+			return -1;
+		};
+		const closingPositionOnAssignmentLine = (line: MultilineScanLine, quote: string): number => {
+			const lineText = text.slice(line.start, line.end);
+			let nestedOpen = -1;
+			for (const assignmentPattern of credentialAssignmentLinePatterns) {
+				const match = assignmentPattern.exec(lineText);
+				if (match) {
+					nestedOpen = match[0].length - 1;
+					break;
+				}
+			}
+			if (nestedOpen === -1) return -1;
+			const nestedClose = findUnescapedQuote(lineText, lineText[nestedOpen]!, nestedOpen + 1);
+			if (nestedClose === -1) return -1;
+			// Skip the nested assignment's own quoted value before looking for an
+			// unpaired outer quote in the remainder of the line.
+			const outerClose = findUnescapedQuote(lineText, quote, nestedClose + 1);
+			return outerClose === -1 ? -1 : line.start + outerClose;
+		};
 		const closingPositionOnLine = (lineIndex: number, quote: string): number => {
 			const line = getLine(lineIndex);
-			if (line.credentialAssignment) return -1;
+			if (line.credentialAssignment) return closingPositionOnAssignmentLine(line, quote);
 			const scan = getQuoteScan(lineIndex, quote);
 			if (line.stackDiagnostic) {
 				// A balanced quoted literal on a stack/at line is unrelated diagnostic text;
