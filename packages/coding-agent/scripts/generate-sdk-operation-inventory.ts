@@ -11,6 +11,8 @@ const inventoryPath = process.env.GJC_SDK_OPERATION_INVENTORY
 
 /** Reviewed seams deliberately excluded from the public SDK operation surface. */
 const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
+	"agent_session:refreshHostTools":
+		"internal SDK host-tool provider installation seam backed by host_tools reverse leases; not an independent public SDK control operation",
 	"agent_session:waitForModelSelection": "internal selection barrier, not an independent SDK operation",
 	"agent_session:beginSkillSelectionWait": "interactive skill draft ownership during selection, not an SDK operation",
 	"agent_session:prepareCloseIfIdle":
@@ -86,6 +88,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"slash_command:tutorial": "visual/local-only onboarding selector, not a user-facing SDK control seam",
 	"slash_command:transcript": "visual/local-only transcript viewer, not a user-facing SDK control seam",
 	"slash_command:sessions": "visual/local-only sessions dashboard, not a user-facing SDK control seam",
+	"slash_command:modelpreset":
+		"interactive saved-profile selector; terminal-only handleTui surface is not dispatched through ACP or the public SDK",
 	"slash_command:star":
 		"local transcript-discovery metadata command; no SDK operation counterpart or runtime/retention authority",
 	"slash_command:unstar":
@@ -109,6 +113,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal session-scoped startup-profile recovery status for UI rendering, not a public SDK operation",
 	"agent_session:getActivatedModelProfile":
 		"internal model-profile activation provenance used to gate role-only materialization, not a user-facing SDK control seam",
+	"agent_session:getMaterializableModelProfile":
+		"internal model-profile materialization predicate used to gate profile role installation, not a user-facing SDK control seam",
 	"agent_session:getConfigurationPaths":
 		"internal config hot-reload path identity projection, not a user-facing SDK control seam",
 	"agent_session:validateConfiguration":
@@ -222,6 +228,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal CLI startup-readiness fence composition, not a user-facing SDK control seam",
 	"agent_session:awaitPendingContextTransformations":
 		"internal context-transformation lifecycle barrier, not a user-facing SDK control seam",
+	"agent_session:noteProviderRequestContextTransform":
+		"internal provider request context-transformation audit note, not a user-facing SDK control seam",
 	"agent_session:awaitSessionSettlement":
 		"internal agent-event settlement barrier, not a user-facing SDK control seam",
 	"agent_session:drainAsyncJobDeliveriesForAcp": "internal accessor/plumbing, not a user-facing control seam",

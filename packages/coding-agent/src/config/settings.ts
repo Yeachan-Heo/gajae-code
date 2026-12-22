@@ -319,6 +319,13 @@ export interface SettingsOptions {
 	 * the selected agent profile is still read and may be migrated.
 	 */
 	skipProjectSettings?: boolean;
+	/**
+	 * Load the project layer (every settings provider at level `project`) and run the
+	 * project workflow migration. `false` keeps the instance and every clone or
+	 * snapshot of it on global settings only: a confined root is model-writable, so
+	 * its files must not configure the unsandboxed host. Default: true.
+	 */
+	projectSettings?: boolean;
 }
 
 function summarizeSettingsOptions(options: SettingsOptions | null): {
@@ -924,6 +931,8 @@ export class Settings implements NotificationSettingsReader {
 	#readonly: boolean;
 	/** Project-scope discovery and migration are disabled for this scope. */
 	#skipProjectSettings: boolean;
+	/** Whether the project layer is ever read; see {@link SettingsOptions.projectSettings}. */
+	#projectSettings: boolean;
 
 	private constructor(options: SettingsOptions = {}, isolatedStorage = false) {
 		const cwd = path.normalize(options.cwd ?? getProjectDir());
@@ -936,6 +945,7 @@ export class Settings implements NotificationSettingsReader {
 		this.#persist = !options.inMemory && !options.readonly;
 		this.#readonly = options.readonly === true;
 		this.#skipProjectSettings = skipProjectSettings;
+		this.#projectSettings = options.projectSettings !== false;
 		this.#isolatedStorage = isolatedStorage;
 
 		if (options.overrides) {
@@ -957,6 +967,12 @@ export class Settings implements NotificationSettingsReader {
 	 */
 	static init(options: SettingsOptions = {}): Promise<Settings> {
 		if (globalInstancePromise) {
+			// Reusing a singleton that already read the project layer would silently undo the request.
+			if (options.projectSettings === false && globalInitOptions?.projectSettings !== false) {
+				return Promise.reject(
+					new Error("Settings were already initialized with project settings; cannot drop the project layer."),
+				);
+			}
 			if (JSON.stringify(options) !== JSON.stringify(globalInitOptions)) {
 				logger.warn("Settings.init called again with different options; reusing existing settings instance", {
 					initialOptions: summarizeSettingsOptions(globalInitOptions),
@@ -999,6 +1015,7 @@ export class Settings implements NotificationSettingsReader {
 		cwd: string;
 		agentDir?: string;
 		skipProjectSettings?: boolean;
+		projectSettings?: boolean;
 	}): Promise<Settings> {
 		const instance = new Settings(options, true);
 		return instance.#load();
@@ -2195,6 +2212,7 @@ export class Settings implements NotificationSettingsReader {
 			agentDir: this.#agentDir,
 			inMemory: true,
 			skipProjectSettings: this.#skipProjectSettings,
+			projectSettings: this.#projectSettings,
 		});
 		cloned.#global = structuredClone(this.#global);
 		cloned.#project = structuredClone(this.#project);
@@ -2240,6 +2258,7 @@ export class Settings implements NotificationSettingsReader {
 			agentDir: this.#agentDir,
 			inMemory: !this.#persist,
 			skipProjectSettings: this.#skipProjectSettings,
+			projectSettings: this.#projectSettings,
 		});
 		cloned.#storage = this.#storage;
 		cloned.#schemaReport = structuredClone(this.#schemaReport);
@@ -2276,7 +2295,7 @@ export class Settings implements NotificationSettingsReader {
 
 	/** Whether project-scope settings discovery and migration are disabled. */
 	get skipsProjectSettings(): boolean {
-		return this.#skipProjectSettings;
+		return this.#skipProjectSettings || !this.#projectSettings;
 	}
 
 	getStorage(): AgentStorage | null {
@@ -2588,7 +2607,7 @@ export class Settings implements NotificationSettingsReader {
 				// workspace's .gjc/settings.json, which this scope must not touch.
 				if (!this.#skipProjectSettings) {
 					await this.#migrateConfigRootWorkflowSettings();
-					await this.#migrateProjectWorkflowSettings();
+					if (this.#projectSettings) await this.#migrateProjectWorkflowSettings();
 				}
 				if (!this.#storage) {
 					// The database was unavailable during the merge: re-open it now
@@ -2756,6 +2775,7 @@ export class Settings implements NotificationSettingsReader {
 	}
 
 	async #loadProjectSettings(bypassCache = false): Promise<RawSettings> {
+		if (!this.#projectSettings) return {};
 		try {
 			const result = await loadCapability(settingsCapability.id, {
 				cwd: this.#cwd,

@@ -91,6 +91,35 @@ describe("direct CLI session-index registration", () => {
 		}
 	});
 
+	test("confined direct session with explicit transcript directory persists filesystem scope", async () => {
+		const root = await makeTempRoot("gjc-direct-confined-explicit-");
+		try {
+			const agentDir = path.join(root, "agent");
+			const manager = SessionManager.create(
+				root,
+				SessionManager.explicitDestination(path.join(root, ".gjc", "explicit-sessions")),
+			);
+			manager.confineToCwd();
+			manager.appendMessage({ role: "user", content: "confined", timestamp: Date.now() });
+			await manager.ensureOnDisk();
+			await registerDirectSession(manager, agentDir, undefined, {
+				processIncarnation: () => undefined,
+				registerPostmortem: () => () => {},
+			});
+
+			const index = await new SessionIndex(agentDir).open();
+			expect(index.listSessions().sessions).toEqual([
+				expect.objectContaining({
+					sessionId: manager.getSessionId(),
+					filesystemScope: "cwd",
+				}),
+			]);
+			await manager.close();
+		} finally {
+			await removeTempRoot(root);
+		}
+	});
+
 	test("durable registration surfaces genuine index contention", async () => {
 		const root = await makeTempRoot("gjc-5438-contention-");
 		try {
