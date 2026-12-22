@@ -3,6 +3,7 @@ import { AssistantBodies } from "../src/assistant-bodies";
 import {
 	ASSISTANT_CACHE_BYTES,
 	anchorNotices,
+	clearAssistantRedactions,
 	copyableMessageText,
 	fitDisplay,
 	fitMessages,
@@ -654,6 +655,33 @@ describe("desktop message projection", () => {
 		]);
 	});
 
+	test("keeps a safe suffix after an image when a multi-line secret spans text blocks", () => {
+		const secret = "first-line\nsecond-line";
+		const redact = (text: string) => text.replaceAll(secret, "[redacted]");
+		const prefix = "before ";
+		const suffix = " after";
+		const message = {
+			role: "assistant",
+			stopReason: "stop",
+			content: [
+				{ type: "text", text: `${prefix}first-line` },
+				image,
+				{ type: "text", text: `second-line${suffix}` },
+				image,
+			],
+		};
+		const [row] = projectMessages([message], redact);
+		expect(row?.text).toBe(`${prefix}[redacted]\n${suffix}`);
+		expect(row?.blocks).toEqual([
+			{ type: "text", text: `${prefix}[redacted]` },
+			image,
+			{ type: "text", text: suffix },
+			image,
+		]);
+		expect(JSON.stringify(row)).not.toContain("first-line");
+		expect(JSON.stringify(row)).not.toContain("second-line");
+	});
+
 	test("withholds oversized strings in full without passing a raw slice to redaction", () => {
 		const maximum = 8 * 1024 * 1024;
 		const huge = "s".repeat(maximum + 1);
@@ -820,6 +848,25 @@ describe("desktop message projection", () => {
 
 		projectMessages([message], redact, 500_000, { sessionGeneration: 2, secrets });
 		expect(redactions).toBe(4);
+	});
+
+	test("re-redacts the same assistant body after cached redactions are cleared", () => {
+		const text = `secret-token ${"x".repeat(70_000)}`;
+		const secrets = new Set(["secret-token"]);
+		const copy = { sessionGeneration: 1, secrets };
+		const message = { role: "assistant", stopReason: "stop", content: [{ type: "text", text }], timestamp: 1 };
+		let redactions = 0;
+		const redact = (value: string) => {
+			redactions++;
+			return value.replaceAll("secret-token", "[redacted]");
+		};
+		projectMessages([message], redact, 500_000, copy);
+		projectMessages([message], redact, 500_000, copy);
+		expect(redactions).toBe(1);
+
+		clearAssistantRedactions();
+		expect(projectMessages([message], redact, 500_000, copy)[0]?.text).toBe(`[redacted] ${"x".repeat(70_000)}`);
+		expect(redactions).toBe(2);
 	});
 
 	test("bounds cached assistant redactions by bytes", () => {

@@ -43,11 +43,15 @@ interface AssistantRedaction {
  * Reuses the redaction of a large settled assistant body while its source string, redaction scope,
  * and session generation are unchanged. The caller still applies storeBody every frame, so a body
  * evicted from that store is rebuilt instead of serving a stale reference.
+ *
+ * Entries live in a shared 32 MiB LRU, so sources for off-display pages can remain cached after
+ * those pages are replaced. Owner revocation and secret generation changes call
+ * `clearAssistantRedactions`, releasing those retained sources.
  */
 const assistantRedactions = new Map<object, AssistantRedaction>();
 let assistantRedactionBytes = 0;
 
-/** Release cached source strings when a view closes or credential masking changes. */
+/** Release cached source strings when a view closes, an owner retires, or secret scope changes. */
 export function clearAssistantRedactions(): void {
 	assistantRedactions.clear();
 	assistantRedactionBytes = 0;
@@ -130,8 +134,9 @@ function projectText(
 
 /**
  * Re-redacts assistant text blocks as their rendered text is joined. Per-block redaction cannot see
- * a multi-line secret split across a block boundary; joining sees it, and only the changed runs are
- * collapsed into one safe block while untouched blocks keep their content and order.
+ * a multi-line secret split across a block boundary; joining sees it. Changed runs collapse into one
+ * safe block unless a non-text block intervenes, in which case each text block keeps its position
+ * and untouched safe suffix while untouched blocks keep their content and order.
  */
 function redactAssistantTextBoundaries(
 	blocks: DesktopMessageBlock[],
@@ -147,6 +152,33 @@ function redactAssistantTextBoundaries(
 
 	const kept = texts.map(() => true);
 	const replacement = [...texts];
+	const assign = (start: number, end: number, slice: string): void => {
+		const crossesNonText = indices[end - 1]! - indices[start]! > end - start - 1;
+		if (!crossesNonText) {
+			replacement[start] = slice;
+			for (let remove = start + 1; remove < end; remove++) kept[remove] = false;
+			return;
+		}
+		// Non-text blocks keep their position: leave each later block's untouched safe suffix in place.
+		let remaining = slice;
+		for (let index = end - 1; index > start; index--) {
+			const original = texts[index]!;
+			let suffix = 0;
+			while (
+				suffix < remaining.length &&
+				suffix < original.length &&
+				remaining[remaining.length - 1 - suffix] === original[original.length - 1 - suffix]
+			)
+				suffix++;
+			if (!suffix) {
+				kept[index] = false;
+				continue;
+			}
+			replacement[index] = remaining.slice(remaining.length - suffix);
+			remaining = remaining.slice(0, remaining.length - suffix);
+		}
+		replacement[start] = remaining;
+	};
 	let cursor = 0;
 	let blockIndex = 0;
 	while (blockIndex < texts.length) {
@@ -176,12 +208,10 @@ function redactAssistantTextBoundaries(
 			break;
 		}
 		if (anchor === -1) {
-			replacement[blockIndex] = safe.slice(cursor);
-			for (let remove = blockIndex + 1; remove < texts.length; remove++) kept[remove] = false;
+			assign(blockIndex, texts.length, safe.slice(cursor));
 			break;
 		}
-		replacement[blockIndex] = safe.slice(cursor, anchorStart - 1);
-		for (let remove = blockIndex + 1; remove < anchor; remove++) kept[remove] = false;
+		assign(blockIndex, anchor, safe.slice(cursor, anchorStart - 1));
 		cursor = anchorStart;
 		blockIndex = anchor;
 	}
