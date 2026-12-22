@@ -231,10 +231,15 @@ const sessionBodyView = (session: DesktopSession | undefined, connected: boolean
 	session
 		? `${session.connection?.state ?? "connected"}\u0000${session.writerId ?? ""}\u0000${session.controlGeneration ?? "none"}\u0000${connected}`
 		: "";
+/** The session's explicit redaction generation, when the Host provides one. */
+const sessionSecretEpoch = (session: DesktopSession): number => {
+	const value = session.secretEpoch;
+	return typeof value === "number" && Number.isSafeInteger(value) ? value : -1;
+};
 /** The history page's owner, view and redaction generation; a change refreshes the page. */
 function historyPageView(session: DesktopSession | undefined, connected: boolean): string {
 	if (!session) return "";
-	let secretEpoch = -1;
+	let secretEpoch = sessionSecretEpoch(session);
 	for (const message of session.messages) {
 		const scope = message.bodyRef ?? message.bodyIdentity;
 		if (scope && Number.isSafeInteger(scope.secretEpoch)) secretEpoch = Math.max(secretEpoch, scope.secretEpoch);
@@ -780,7 +785,19 @@ export default function App() {
 	}, [compactSidebar]);
 	const sidebarCollapsed = narrow ? !narrowExpanded : compactSidebar;
 	const [previewSidebar, setPreviewSidebar] = useState(false);
+	const sidebarPointerDown = useRef(false);
 	const sidebarId = useId();
+	useEffect(() => {
+		const release = () => {
+			sidebarPointerDown.current = false;
+		};
+		window.addEventListener("pointerup", release, true);
+		window.addEventListener("pointercancel", release, true);
+		return () => {
+			window.removeEventListener("pointerup", release, true);
+			window.removeEventListener("pointercancel", release, true);
+		};
+	}, []);
 	const toggleSidebar = () => {
 		setPreviewSidebar(false);
 		requestAnimationFrame(() =>
@@ -967,15 +984,6 @@ export default function App() {
 	const review = activeCard === "review";
 	const workOpen = activeCard === "work";
 	useLayoutEffect(() => {
-		if (!cardOverlay || activeCard === null) return;
-		const card = document.getElementById(activeCard === "review" ? reviewCardId : workPanelId);
-		const active = document.activeElement;
-		if (!card || !(active instanceof HTMLElement) || active === document.body || card.contains(active)) return;
-		if (focusHiddenByCard(card, active)) {
-			setCardSelection(previous => ({ ...previous, [selected]: null }));
-		}
-	}, [cardOverlay, activeCard, selected, reviewCardId, workPanelId]);
-	useLayoutEffect(() => {
 		const request = cardFocusRequest.current;
 		if (!request) return;
 		if (request.sessionId !== selected) {
@@ -994,6 +1002,30 @@ export default function App() {
 		].find(element => element.tabIndex >= 0 && element.getClientRects().length > 0);
 		(target ?? card).focus();
 	}, [cardOverlay, activeCard, selected, reviewCardId, workPanelId]);
+	useLayoutEffect(() => {
+		const cardName = activeCard;
+		if (!cardOverlay || cardName === null) return;
+		const card = document.getElementById(cardName === "review" ? reviewCardId : workPanelId);
+		if (!card) return;
+		const check = () => {
+			const request = cardFocusRequest.current;
+			if (request?.sessionId === selected && request.card === cardName) return;
+			const active = document.activeElement;
+			if (!(active instanceof HTMLElement) || active === document.body || card.contains(active)) return;
+			if (focusHiddenByCard(card, active)) {
+				setCardSelection(previous => ({ ...previous, [selected]: null }));
+			}
+		};
+		check();
+		const observer = new ResizeObserver(check);
+		observer.observe(card);
+		if (card.parentElement) observer.observe(card.parentElement);
+		window.addEventListener("resize", check);
+		return () => {
+			observer.disconnect();
+			window.removeEventListener("resize", check);
+		};
+	}, [cardOverlay, activeCard, selected, reviewCardId, workPanelId]);
 	const scopeError = (scope: string) => {
 		const owner = errorOwners[scope];
 		return owner && owner.sessionId === session?.id && owner.requestId === session?.errorOwner
@@ -1005,6 +1037,8 @@ export default function App() {
 	const bodyView = sessionBodyView(session, connected);
 	const forkHistoryView =
 		dialog === "fork" && session && dialogOwner === session.id ? historyPageView(session, connected) : "";
+	const forkHistoryCurrent = dialog === "fork" && historyOwnerRef.current === forkHistoryView;
+	const visibleHistory = forkHistoryCurrent ? history : null;
 	historyOwnerLiveRef.current = forkHistoryView;
 	/** The Providers dialog is its own native modal, so it stacks above Settings when opened there. */
 	const [providersOpen, setProvidersOpen] = useState(false);
@@ -3550,6 +3584,9 @@ export default function App() {
 					if (sidebarCollapsed && !previewSidebar && event.pointerType === "mouse" && !event.buttons)
 						setPreviewSidebar(true);
 				}}
+				onPointerDownCapture={event => {
+					if (event.isPrimary) sidebarPointerDown.current = true;
+				}}
 				onPointerLeave={event => {
 					// Keep the preview live while keyboard focus is inside it or a dialog it opened owns focus.
 					if (event.currentTarget.contains(document.activeElement)) return;
@@ -3559,6 +3596,8 @@ export default function App() {
 				onBlur={event => {
 					const next = event.relatedTarget;
 					if (next instanceof Node && event.currentTarget.contains(next)) return;
+					// WebKit can drop focus to the body before a click inside the preview finishes.
+					if (sidebarPointerDown.current) return;
 					// A dialog opened from the preview must not make its trigger inert before focus returns.
 					if (dialog || document.querySelector("dialog[open]")) return;
 					setPreviewSidebar(false);
@@ -3605,6 +3644,7 @@ export default function App() {
 									setCardSelection(previous => ({ ...previous, [selected]: opening ? "review" : null }));
 									cardFocusRequest.current =
 										opening && cardOverlay ? { sessionId: selected, card: "review" } : null;
+									if (!opening) document.getElementById(reviewToggleId)?.focus();
 								}}
 							>
 								<FileDiff size={15} aria-hidden="true" />
@@ -3624,6 +3664,7 @@ export default function App() {
 									setCardSelection(previous => ({ ...previous, [selected]: opening ? "work" : null }));
 									cardFocusRequest.current =
 										opening && cardOverlay ? { sessionId: selected, card: "work" } : null;
+									if (!opening) document.getElementById(workToggleId)?.focus();
 								}}
 							>
 								<ListChecks size={15} aria-hidden="true" />
@@ -4579,9 +4620,9 @@ export default function App() {
 					)}
 					{dialog === "fork" && (
 						<ForkPanel
-							history={history}
+							history={visibleHistory}
 							selectedEntryId={forkEntryId}
-							pending={!!pending[dialogOwner] || !!pending[historyScope]}
+							pending={!!pending[dialogOwner] || !!pending[historyScope] || !forkHistoryCurrent}
 							disabled={!connected}
 							onSelect={setForkEntryId}
 							onFork={forkSession}
@@ -4589,8 +4630,8 @@ export default function App() {
 						/>
 					)}
 					{dialog === "fork" &&
-						history === null &&
-						(errors[historyScope] ? (
+						visibleHistory === null &&
+						(forkHistoryCurrent && errors[historyScope] ? (
 							<ErrorBanner>{errors[historyScope]}</ErrorBanner>
 						) : (
 							<p>{t("shell.loadingFullHistory")}</p>

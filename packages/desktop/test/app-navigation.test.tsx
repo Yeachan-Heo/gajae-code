@@ -753,6 +753,59 @@ suite("mounted desktop navigation", () => {
 		}, 30000);
 	}
 
+	test("a newer session secretEpoch immediately hides and rereads a user-only fork history", async () => {
+		const { context, page } = await fixture();
+		try {
+			await page.click('.session-select[title="Oldest conversation · Idle"]');
+			await page.waitForSelector('.session-select[title="Oldest conversation · Idle"][aria-current="page"]');
+			await page.evaluate(() => {
+				const current = window.navigationFixture.snapshot().sessions.find(item => item.id === "old")!;
+				const next: DesktopSession & { secretEpoch?: number } = {
+					...current,
+					secretEpoch: 0,
+					messages: [{ id: "prompt", entryId: "prompt", role: "user", text: "user-only prompt" }],
+				};
+				window.navigationFixture.emit({ type: "session", session: next });
+			});
+			await holdRequest(page, "history.get");
+			await conversationAction(page, "Fork conversation");
+			const first = await heldRequest(page, "history.get");
+			await page.evaluate(id => window.navigationFixture.emit({ type: "response", id, ok: true, result: {
+				sessionId: "old", total: 1, offset: 0, truncated: false,
+				messages: [{ id: "secret-preview", entryId: "secret-preview", role: "user", text: "credential-bearing prompt" }],
+			} }), first.id);
+			await page.waitForSelector('.fork-panel [aria-label="User message to fork from"]:not([disabled])');
+			await page.click('.fork-panel [aria-label="User message to fork from"]');
+			await page.waitForSelector('.fork-panel [role="option"]');
+			await page.evaluate(() => [...document.querySelectorAll<HTMLButtonElement>('.fork-panel [role="option"]')]
+				.find(button => button.textContent?.includes("credential-bearing prompt"))!.click());
+			await page.waitForFunction(() => (document.querySelector(".fork-panel textarea") as HTMLTextAreaElement)?.value === "credential-bearing prompt");
+			await page.evaluate(() => {
+				const current = window.navigationFixture.snapshot().sessions.find(item => item.id === "old")!;
+				const next = { ...current, secretEpoch: 1 };
+				window.navigationFixture.emit({ type: "session", session: next as DesktopSession });
+			});
+			// The retired preview disappears before the replacement read is answered.
+			await page.waitForFunction(() => {
+				const dialog = document.querySelector("dialog[open]");
+				const preview = dialog?.querySelector<HTMLTextAreaElement>(".fork-panel textarea");
+				return !!dialog && !dialog.textContent?.includes("credential-bearing prompt") && preview?.value === "";
+			});
+			const refreshed = await heldRequest(page, "history.get", 2);
+			expect(refreshed.params).toEqual({ sessionId: "old", offset: 0, limit: 500 });
+			await page.evaluate(id => window.navigationFixture.emit({ type: "response", id, ok: true, result: {
+				sessionId: "old", total: 1, offset: 0, truncated: false,
+				messages: [{ id: "redacted-preview", entryId: "redacted-preview", role: "user", text: "redacted prompt" }],
+			} }), refreshed.id);
+			await page.waitForSelector('.fork-panel [aria-label="User message to fork from"]:not([disabled])');
+			await page.click('.fork-panel [aria-label="User message to fork from"]');
+			await page.waitForSelector('.fork-panel [role="option"]');
+			await page.evaluate(() => [...document.querySelectorAll<HTMLButtonElement>('.fork-panel [role="option"]')]
+				.find(button => button.textContent?.includes("redacted prompt"))!.click());
+			await page.waitForFunction(() => (document.querySelector(".fork-panel textarea") as HTMLTextAreaElement)?.value === "redacted prompt");
+		} finally { await context.close(); }
+	}, 30000);
+
 	for (const selection of ["unchanged", "different", "roundtrip"] as const) {
 		test(`new conversation respects ${selection} selection while creation is pending`, async () => {
 			const { context, page } = await fixture();
@@ -1209,6 +1262,34 @@ suite("mounted desktop navigation", () => {
 				const active = document.activeElement;
 				return active instanceof HTMLElement && active.classList.contains("sidebar-toggle") && !!active.closest(".toolbar");
 			});
+		} finally { await context.close(); }
+	}, 30000);
+
+	test("a WebKit-style null blur during a preview search result pointer activation keeps the click working", async () => {
+		const { context, page } = await fixture();
+		try {
+			await page.click('.desktop-sidebar .sidebar-toggle');
+			await page.waitForSelector('.desktop-sidebar[data-floating][inert]');
+			await waitForSidebarSlide(page, true);
+			await page.mouse.move(3, 450);
+			await page.waitForSelector('.desktop-sidebar[data-floating][data-preview]:not([inert])');
+			await waitForSidebarSlide(page, false);
+			await page.click("input.sidebar-search");
+			await page.type("input.sidebar-search", "oldest");
+			await waitForWorkspaceTitles(page, "p", ["Oldest conversation"]);
+			const result = '.desktop-sidebar .session-select[title="Oldest conversation · Idle"]';
+			const { x, y } = await point(page, result);
+			await page.mouse.move(x, y);
+			await page.mouse.down();
+			// WebKit drops focus to the body (relatedTarget null) before a pointer activation finishes.
+			await page.evaluate(() => {
+				if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+			});
+			expect(await sidebarState(page)).toMatchObject({ floating: true, preview: true, inert: false });
+			await page.mouse.up();
+			await page.waitForSelector(`${result}[aria-current="page"]`);
+			expect(await sidebarState(page)).toMatchObject({ floating: true, preview: true, inert: false });
+			expect(await page.evaluate(() => window.navigationFixture.requests().filter(request => request.method === "session.select").at(-1)?.params)).toEqual({ sessionId: "old" });
 		} finally { await context.close(); }
 	}, 30000);
 

@@ -2220,6 +2220,114 @@ suite("mounted Session work", () => {
 			})).toBe(true);
 		} finally { await closeFixture(context, page); }
 	}, 30000);
+
+	test("an explicit narrow work open wins over a previously focused covered transcript control", async () => {
+		const { context, page } = await fixture();
+		const work = '.toolbar button[aria-label="Session work"]';
+		const transcriptControl = ".conversation .thinking-disclosure > summary";
+		try {
+			await select(page);
+			await publishResponse(page);
+			await page.setViewport({ width: 390, height: 900 });
+			await page.waitForSelector(".desktop-sidebar[data-floating][inert]");
+			await page.focus(transcriptControl);
+			// WebKit pointer activation leaves focus on the covered transcript control.
+			await page.evaluate(() => document.querySelector<HTMLButtonElement>('.toolbar button[aria-label="Session work"]')!.click());
+			await page.waitForSelector(".session-work-card");
+			await page.waitForFunction(() => {
+				const active = document.activeElement;
+				return active instanceof HTMLElement && !!active.closest(".session-work-card");
+			});
+			expect(await page.$(".session-work-card")).not.toBeNull();
+			expect(await page.$eval(work, element => element.getAttribute("aria-expanded"))).toBe("true");
+			expect(await page.evaluate(selector => {
+				const target = document.querySelector(selector)!.getBoundingClientRect();
+				const hit = document.elementFromPoint(target.left + target.width / 2, target.top + target.height / 2);
+				return !!hit && !!hit.closest(".session-work-card");
+			}, transcriptControl)).toBe(true);
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+
+	test("growing a narrow work card closes it when it newly covers focused transcript work", async () => {
+		const { context, page } = await fixture();
+		const work = '.toolbar button[aria-label="Session work"]';
+		try {
+			await select(page);
+			await publishResponse(page, responseSession({
+				messages: Array.from({ length: 8 }, (_, index) => ({
+					id: `growth-${index}`,
+					role: "assistant" as const,
+					text: `answer ${index}`,
+					blocks: [{ type: "thinking" as const, text: "reasoning" }, { type: "text" as const, text: `answer ${index}` }],
+					copy: { entryId: `growth-entry-${index}`, sessionGeneration: 1 },
+				})),
+			}));
+			await page.setViewport({ width: 390, height: 900 });
+			await page.waitForSelector(".desktop-sidebar[data-floating][inert]");
+			await page.click(work);
+			await page.waitForSelector(".session-work-card");
+			const candidate = await page.evaluate(() => {
+				const card = document.querySelector(".session-work-card")!.getBoundingClientRect();
+				const workspace = document.querySelector(".workspace-body")!.getBoundingClientRect();
+				const maxBottom = workspace.top + 12 + innerHeight * 0.3 - 8;
+				const controls = [...document.querySelectorAll<HTMLElement>(".conversation summary, .conversation button")];
+				const target = controls.find(element => {
+					const rect = element.getBoundingClientRect();
+					if (rect.width <= 0 || rect.height <= 0) return false;
+					const x = rect.left + rect.width / 2;
+					const y = rect.top + rect.height / 2;
+					if (x < card.left || x > card.right) return false;
+					if (y <= card.bottom + 4 || y >= maxBottom) return false;
+					const hit = document.elementFromPoint(x, y);
+					return !!hit && !hit.closest(".session-work-card");
+				});
+				if (!target) return null;
+				target.dataset.workCardGrowthTarget = "1";
+				return { y: target.getBoundingClientRect().top + target.getBoundingClientRect().height / 2, cardBottom: card.bottom, maxBottom };
+			});
+			expect(candidate).not.toBeNull();
+			await page.focus('[data-work-card-growth-target="1"]');
+			expect(await page.evaluate(() => document.activeElement?.hasAttribute("data-work-card-growth-target"))).toBe(true);
+			const heavy = workActivity("a");
+			if (heavy.available) {
+				const base = heavy.tasks[0]!;
+				heavy.tasks = Array.from({ length: 16 }, (_, index) => ({
+					...base,
+					id: `growth-task-${index}`,
+					ref: { ...base.ref, key: `growth-task-${index}` },
+				}));
+			}
+			await page.evaluate(activity => {
+				window.fixture.setActivity("a", activity);
+				window.fixture.emit({ type: "activity", update: { sessionId: "a", revision: 200, activity } });
+			}, heavy);
+			await page.waitForSelector(".session-work-card", { hidden: true });
+			expect(await page.$(".session-work-card")).toBeNull();
+			expect(await page.evaluate(() => document.activeElement?.hasAttribute("data-work-card-growth-target"))).toBe(true);
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+
+	test("closing a card from its toggle returns focus to the toggle for non-focusing activation", async () => {
+		const { context, page } = await fixture();
+		const work = '.toolbar button[aria-label="Session work"]';
+		const review = '.toolbar button[aria-label="Review changes"]';
+		try {
+			await select(page);
+			await page.setViewport({ width: 390, height: 900 });
+			await page.waitForSelector(".desktop-sidebar[data-floating][inert]");
+			for (const [selector, card] of [[work, ".session-work-card"], [review, ".review-card"]] as const) {
+				await page.evaluate(selector => document.querySelector<HTMLButtonElement>(selector)!.click(), selector);
+				await page.waitForSelector(card);
+				// WebKit leaves focus where it was (or drops it when the card unmounts).
+				await page.evaluate(() => {
+					if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+				});
+				await page.evaluate(selector => document.querySelector<HTMLButtonElement>(selector)!.click(), selector);
+				await page.waitForSelector(card, { hidden: true });
+				expect(await page.evaluate(selector => document.querySelector(selector) === document.activeElement, selector)).toBe(true);
+			}
+		} finally { await closeFixture(context, page); }
+	}, 30000);
 });
 
 suite("mounted composer autocomplete", () => {
