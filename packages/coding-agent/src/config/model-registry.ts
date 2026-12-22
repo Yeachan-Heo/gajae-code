@@ -2443,10 +2443,17 @@ interface ProviderActivityEvidence {
 	endpoint: string;
 }
 
+interface ConfiguredDiscoveryEvidence {
+	authGeneration: string;
+	configurationGeneration: number;
+	endpoint: string;
+	modelIds: ReadonlySet<string>;
+}
+
 interface PreservedProviderDiscovery {
 	models: Model<Api>[];
 	discoveryState: ProviderDiscoveryState | undefined;
-	configuredEvidence: { authGeneration: string; endpoint: string; modelIds: ReadonlySet<string> } | undefined;
+	configuredEvidence: ConfiguredDiscoveryEvidence | undefined;
 	descriptorEvidence:
 		| {
 				fresh: boolean;
@@ -2872,10 +2879,7 @@ export class ModelRegistry {
 		}
 	>();
 	#descriptorDiscoveryGenerations = new Map<string, number>();
-	#configuredDiscoveryEvidence = new Map<
-		string,
-		{ authGeneration: string; endpoint: string; modelIds: ReadonlySet<string> }
-	>();
+	#configuredDiscoveryEvidence = new Map<string, ConfiguredDiscoveryEvidence>();
 	#discoveryManager = new ModelDiscoveryManager<DiscoveryProviderConfig>();
 	#customModelOverlays: CustomModelOverlay[] = [];
 	#providerOverrides: Map<string, ProviderOverride> = new Map();
@@ -4948,6 +4952,10 @@ export class ModelRegistry {
 				) {
 					this.#configuredDiscoveryEvidence.set(effectiveConfig.provider, {
 						authGeneration: expectedAuthGeneration,
+						configurationGeneration: this.authStorage.getProviderConfigurationGeneration(
+							effectiveConfig.provider,
+							this.#authStorageConfigOwner,
+						),
 						endpoint: expectedEndpoint,
 						modelIds: new Set(cache.dynamicModelIds),
 					});
@@ -5887,6 +5895,7 @@ export class ModelRegistry {
 					result.provider,
 					{
 						authGeneration: result.authGeneration,
+						configurationGeneration: result.configurationGeneration,
 						endpoint: result.endpoint,
 						modelIds: new Set(result.models.map(model => model.id)),
 					},
@@ -6372,10 +6381,35 @@ export class ModelRegistry {
 			offlineCacheSnapshot !== null &&
 			offlineCacheSnapshot.dynamicModelIds !== undefined &&
 			offlineCacheSnapshot.dynamicModelProvenance === cacheDynamicModelProvenance;
+		const rejectedPersistedProvenance =
+			cacheDynamicModelProvenance !== undefined && requiresCurrentOfflineProvenance && !offlineCacheAdmitted;
 		if (
 			(cacheDynamicModelProvenance === undefined || (requiresCurrentOfflineProvenance && !offlineCacheAdmitted)) &&
 			strategy === "offline"
 		) {
+			// A rejected persisted row does not invalidate still-current in-memory
+			// discovery evidence: another (older) process may have rewritten the shared
+			// cache row. Retain the admitted catalog and its withdrawal evidence for
+			// the same auth, configuration, and endpoint instead of clearing it.
+			const evidenceIsCurrent =
+				rejectedPersistedProvenance &&
+				evidence !== undefined &&
+				evidence.authGeneration === authGenerationBeforeDiscovery &&
+				evidence.configurationGeneration === preflightAuthConfigurationGeneration &&
+				evidence.endpoint === endpoint &&
+				isCurrentAuthConfiguration() &&
+				isCurrentEndpoint();
+			if (evidenceIsCurrent) {
+				return {
+					provider: effectiveProviderConfig.provider,
+					current: true,
+					models: this.#models.filter(model => model.provider === provider && evidence.modelIds.has(model.id)),
+					authGeneration: authGenerationBeforeDiscovery,
+					configurationGeneration: preflightAuthConfigurationGeneration,
+					endpoint,
+					fetched: false,
+				};
+			}
 			let previouslyPublishedModelIds = [...(evidence?.modelIds ?? [])];
 			if (usesStrictCatalogFormat(effectiveProviderConfig)) {
 				this.#discoveryManager.invalidate(provider);

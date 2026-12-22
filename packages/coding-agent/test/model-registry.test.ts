@@ -13843,6 +13843,8 @@ describe("ModelRegistry", () => {
 				expect(reader.getAvailable().some(model => model.provider === provider && model.id === withdrawnId)).toBe(
 					false,
 				);
+				expect(reader.find(provider, keptId)).toBeDefined();
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === keptId)).toBe(true);
 			} finally {
 				await reader.dispose();
 			}
