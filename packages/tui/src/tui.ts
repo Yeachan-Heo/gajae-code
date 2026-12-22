@@ -1293,6 +1293,8 @@ export class TUI extends Container {
 	#liveTailBaselineViewportTop = 0;
 	#livePreviewStart: number | undefined;
 	#liveLaneWidth: number | undefined;
+	#liveLaneOffset = 0;
+	#partialLaneRow: { row: number; prefix: string } | undefined;
 	#foldedHistory: { rows: string[]; top: number } | undefined;
 	#manualViewportTop: number | undefined;
 	#manualResumeViewportTop: number | undefined; // Preserved through temporary stop/start while manual history is active.
@@ -1818,6 +1820,7 @@ export class TUI extends Container {
 		this.#liveTailActive = false;
 		this.#liveTailBaselineViewportTop = 0;
 		this.#livePreviewStart = undefined;
+		this.#partialLaneRow = undefined;
 		this.#foldedHistory = undefined;
 		this.#manualResumeViewportTop = undefined;
 		this.#transcriptIdentityResetPending = true;
@@ -5008,6 +5011,19 @@ export class TUI extends Container {
 		toTop: number,
 	): boolean {
 		let top = fromTop;
+		const partial = this.#partialLaneRow;
+		if (partial && partial.row === top && reflowBoundaryText(lines[top]).startsWith(partial.prefix)) {
+			// A wider pane can merge the last committed fragment with text still
+			// on screen. Emit only the unseen suffix, keeping the live frame intact.
+			const plain = Bun.stripANSI(lines[top]);
+			let end = 0;
+			let remaining = partial.prefix.length;
+			while (remaining && end < plain.length) {
+				if (!/\s/.test(plain[end++])) remaining--;
+			}
+			lines = lines.slice();
+			lines[top] = sliceByColumn(lines[top], visibleWidth(plain.slice(0, end)), width, false);
+		}
 		while (top < toTop) {
 			const chunk = Math.min(height, toTop - top);
 			const painted = this.#repaintViewportFromLines(
@@ -5029,6 +5045,7 @@ export class TUI extends Container {
 			const scroll = `\x1b[${Math.max(1, height)};1H${"\r\x1bD".repeat(chunk)}`;
 			if (!this.#writeTerminal(scroll)) return false;
 			top += chunk;
+			this.#partialLaneRow = undefined;
 			// Persist the committed cursor after every successful chunk so a later
 			// write or repaint failure retries only the uncommitted suffix.
 			this.#liveTailBaselineViewportTop = top;
@@ -5509,6 +5526,7 @@ export class TUI extends Container {
 		let unsettledLiveTailStart: number | null = null;
 		let preview: ViewportAnchorRender["preview"];
 		let previewEnd = 0;
+		let laneOffset = 0;
 		const anchorRenderFailureCountBefore = viewportAnchorRenderFailureCount;
 		for (let childIndex = 0; childIndex < this.children.length; childIndex++) {
 			const child = this.children[childIndex];
@@ -5552,6 +5570,7 @@ export class TUI extends Container {
 			const childStart = renderedLines.length;
 			if (rendered.preview && (!hasStickySuffix || childIndex < pinnedChildIndex)) {
 				const offset = childStart + (reusedAnchor?.lines.length ?? 0);
+				if (!preview) laneOffset = offset;
 				previewEnd = offset + safeLines.length;
 				preview = {
 					start: preview?.start ?? offset + rendered.preview.start,
@@ -5712,8 +5731,36 @@ export class TUI extends Container {
 				// a longer wrapped prefix is not newly appended output.
 				if (preview && this.#liveLaneWidth !== (preview.laneWidth ?? width)) {
 					this.#foldedHistory = undefined;
-					this.#liveTailBaselineViewportTop = Math.max(0, this.#liveTailBaselineViewportTop - removed);
-					this.#nativeScrollbackViewportTop = this.#liveTailBaselineViewportTop;
+					// Match only the previously admitted left-lane text. Rows below
+					// that boundary can wrap independently, and the IRC column is not
+					// part of the conversation. Never skip an entire partially seen row.
+					const oldTop = this.#liveTailBaselineViewportTop;
+					const partial = this.#partialLaneRow;
+					this.#partialLaneRow = undefined;
+					if (oldTop > this.#liveLaneOffset || partial) {
+						const previous = this.#latestRaw.length ? this.#latestRaw : this.#latestRenderedLines;
+						const committed =
+							previous
+								.slice(this.#liveLaneOffset, oldTop)
+								.map(line => reflowBoundaryText(sliceByColumn(line, 0, this.#liveLaneWidth ?? width, false)))
+								.join("") + (partial?.prefix ?? "");
+						let matched = 0;
+						let row = laneOffset;
+						while (row < prefix && matched < committed.length) {
+							const text = reflowBoundaryText(
+								sliceByColumn(newLines[row], 0, preview.laneWidth ?? width, false),
+							);
+							if (!committed.startsWith(text, matched)) {
+								const rest = committed.slice(matched);
+								if (text.startsWith(rest)) this.#partialLaneRow = { row, prefix: rest };
+								break;
+							}
+							matched += text.length;
+							row++;
+						}
+						this.#liveTailBaselineViewportTop = row;
+						this.#nativeScrollbackViewportTop = row;
+					}
 				} else if (removed > 0 && !this.#foldedHistory) {
 					this.#foldedHistory = { rows: this.#latestRaw, top: this.#liveTailBaselineViewportTop };
 				}
@@ -5730,6 +5777,7 @@ export class TUI extends Container {
 			}
 			this.#livePreviewStart = preview?.start;
 			this.#liveLaneWidth = preview?.laneWidth ?? width;
+			this.#liveLaneOffset = laneOffset;
 			// A growing preview must not cover rows that are not yet in terminal
 			// history. Reserve a row per running tool, never a screenful
 			// of temporary output that would strand spacers on contraction.

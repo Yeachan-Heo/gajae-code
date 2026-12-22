@@ -530,62 +530,74 @@ describe("tool completion compacts the pinned TUI", () => {
 	}
 
 	for (const isProcessTerminal of [false, true]) {
-		it(`does not duplicate committed scrollback tokens when the IRC sidebar toggles off-on-off during a wrapping live tool (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
-			const width = 100;
-			const terminal = new VirtualTerminal(width, 24, { isProcessTerminal });
-			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
-			const chatContainer = new Container();
-			const split = new IrcSplitViewComponent(chatContainer, new IrcObservationLedger(), sidebarTheme);
-			split.setVisible(false);
-			const history = Array.from({ length: 30 }, (_, i) => `chat-${String(i).padStart(2, "0")}-${"x".repeat(80)}`);
-			const historyText = new Text(history.join("\n"), 0, 0);
-			const leftWidth = computeIrcWorkLaneWidths(width, true).leftWidth;
-			expect(historyText.render(leftWidth).length).toBeGreaterThan(historyText.render(width).length);
-			chatContainer.addChild(historyText);
-			const tool = new ToolExecutionComponent("bash", { command: "printf output" }, {}, undefined, tui);
-			chatContainer.addChild(tool);
-			const footer = fixed(["editor", "footer"]);
-			tui.addChild(split);
-			tui.addChild(footer);
-			tui.setBottomPinnedComponent(footer);
-			const render = async () => {
-				tui.requestRender();
-				await terminal.waitForRender();
-				await terminal.waitForRender();
-			};
-			const tokens = (lines: string[]): string[] => lines.flatMap(line => line.match(/chat-\d{2}/g) ?? []);
-			const scrollbackTokens = (): string[] => tokens(plain(terminal.getScrollBuffer()).slice(0, -terminal.rows));
-			try {
-				tui.start();
-				await terminal.waitForRender();
-				tool.updateResult(
-					{
-						content: [{ type: "text", text: Array.from({ length: 40 }, (_, i) => `stream-${i}`).join("\n") }],
-					},
-					true,
-				);
-				await render();
-				const before = scrollbackTokens();
-				expect(before.length).toBeGreaterThan(0);
-				expect(new Set(before).size).toBe(before.length);
-
-				split.setVisible(true);
-				await render();
-				expect(scrollbackTokens()).toEqual(before);
-
+		for (const keepOpen of [false, true]) {
+			it(`preserves wrapped history across live IRC reflow and settlement (keepOpen=${keepOpen}, process=${isProcessTerminal})`, async () => {
+				const width = 100;
+				const terminal = new VirtualTerminal(width, 24, { isProcessTerminal });
+				const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+				const chatContainer = new Container();
+				const split = new IrcSplitViewComponent(chatContainer, new IrcObservationLedger(), sidebarTheme);
 				split.setVisible(false);
-				await render();
-				const after = scrollbackTokens();
-				expect(after).toEqual(before);
-				expect(new Set(after).size).toBe(after.length);
-				expect(plain(terminal.getScrollBuffer()).some(line => line.includes("stream-"))).toBe(false);
-			} finally {
-				tool.dispose();
-				tui.stop();
-			}
-		});
-	}
+				const history = Array.from(
+					{ length: 30 },
+					(_, i) => `chat-${String(i).padStart(2, "0")}-${"x".repeat(80)}`,
+				);
+				const historyText = new Text(history.join("\n"), 0, 0);
+				const leftWidth = computeIrcWorkLaneWidths(width, true).leftWidth;
+				expect(historyText.render(leftWidth).length).toBeGreaterThan(historyText.render(width).length);
+				chatContainer.addChild(historyText);
+				const tool = new ToolExecutionComponent("bash", { command: "printf output" }, {}, undefined, tui);
+				chatContainer.addChild(tool);
+				const footer = fixed(["editor", "footer"]);
+				tui.addChild(split);
+				tui.addChild(footer);
+				tui.setBottomPinnedComponent(footer);
+				const render = async () => {
+					tui.requestRender();
+					await terminal.waitForRender();
+					await terminal.waitForRender();
+				};
+				const tokens = (lines: string[]): string[] => lines.flatMap(line => line.match(/chat-\d{2}/g) ?? []);
+				const scrollbackTokens = (): string[] => tokens(plain(terminal.getScrollBuffer()).slice(0, -terminal.rows));
+				try {
+					tui.start();
+					await terminal.waitForRender();
+					tool.updateResult(
+						{
+							content: [{ type: "text", text: Array.from({ length: 40 }, (_, i) => `stream-${i}`).join("\n") }],
+						},
+						true,
+					);
+					await render();
+					const before = scrollbackTokens();
+					expect(before.length).toBeGreaterThan(0);
+					expect(new Set(before).size).toBe(before.length);
 
+					split.setVisible(true);
+					await render();
+					// Narrowing the transcript displaces additional real content. Only
+					// the prefix already committed before the toggle must stay unchanged.
+					const opened = scrollbackTokens();
+					expect(opened.slice(0, before.length)).toEqual(before);
+					expect(tokens(plain(terminal.getScrollBuffer()))).toEqual(tokens(history));
+
+					if (!keepOpen) {
+						split.setVisible(false);
+						await render();
+						expect(scrollbackTokens()).toEqual(opened);
+					}
+					tool.setExpanded(true);
+					tool.updateResult({ content: [{ type: "text", text: "done\n".repeat(40) }] }, false);
+					await render();
+					expect(tokens(plain(terminal.getScrollBuffer()))).toEqual(tokens(history));
+					expect(plain(terminal.getScrollBuffer()).some(line => line.includes("stream-"))).toBe(false);
+				} finally {
+					tool.dispose();
+					tui.stop();
+				}
+			});
+		}
+	}
 	class FailingScrollTerminal extends VirtualTerminal {
 		scrollWrites = 0;
 		failOnScrollNumber = 0;
