@@ -317,17 +317,28 @@ describe("ModelRegistry", () => {
 		authEvidence: string,
 		endpoint: string,
 		api: Api,
-		options?: { catalogPolicy?: string },
+		options?: {
+			catalogPolicy?: string;
+			metadataParserPolicy?: string | null;
+			aigrowCatalog?: string;
+			apiByModelPrefix?: Array<[string, string]>;
+		},
 	): string {
+		const metadataParserPolicy =
+			options?.metadataParserPolicy === null
+				? undefined
+				: (options?.metadataParserPolicy ?? "advertised-metadata-v2");
 		const context = JSON.stringify({
 			authEvidence,
 			endpoint,
 			headers: [],
 			discoveryType: "openai-models-list",
 			api,
-			apiByModelPrefix: [],
+			apiByModelPrefix: options?.apiByModelPrefix ?? [],
 			modelsDevProvider: "",
+			...(metadataParserPolicy ? { metadataParserPolicy } : {}),
 			...(options?.catalogPolicy ? { catalogPolicy: options.catalogPolicy } : {}),
+			...(options?.aigrowCatalog ? { aigrowCatalog: options.aigrowCatalog } : {}),
 		});
 		return crypto.createHash("sha256").update("gajae:model-discovery-provenance\0").update(context).digest("hex");
 	}
@@ -938,7 +949,7 @@ describe("ModelRegistry", () => {
 			});
 
 			const registry = new ModelRegistry(authStorage, modelsJsonPath);
-			const opusVariants = registry.getCanonicalVariants("claude-opus-5-5");
+			const opusVariants = registry.getCanonicalVariants("claude-opus-5-6");
 			const haikuVariants = registry.getCanonicalVariants("claude-haiku-5-5");
 			const legacyHaikuVariants = registry.getCanonicalVariants("claude-haiku-4-5");
 
@@ -8252,6 +8263,7 @@ describe("ModelRegistry", () => {
 				authStorage.getProviderEvidenceGeneration(provider, apiKey),
 				endpoint,
 				"openai-completions",
+				{ metadataParserPolicy: null },
 			);
 			writeModelCache(provider, Date.now(), [cachedModel], true, "", cacheDbPath, [modelId], provenance);
 
@@ -8310,6 +8322,221 @@ describe("ModelRegistry", () => {
 			}
 		});
 
+		test("refetches fresh base-version generic discovery cache to apply advertised pricing and reasoning", async () => {
+			const provider = "advertised-metadata-gateway";
+			const modelId = "gateway/base-cache-reasoner";
+			const endpoint = "https://gateway.example.com/v1";
+			const apiKey = "base-cache-gateway-key";
+			const cachedModel: Model<"openai-completions"> = {
+				id: modelId,
+				name: modelId,
+				api: "openai-completions",
+				provider,
+				baseUrl: endpoint,
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128000,
+				maxTokens: 8192,
+			};
+			authStorage.setRuntimeApiKey(provider, apiKey);
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					discovery: { type: "openai-models-list" },
+				},
+			});
+			// Base discovery fingerprint before metadataParserPolicy was added.
+			const baseProvenance = configuredDiscoveryProvenance(
+				authStorage.getProviderEvidenceGeneration(provider, apiKey),
+				endpoint,
+				"openai-completions",
+				{ metadataParserPolicy: null },
+			);
+			writeModelCache(provider, Date.now(), [cachedModel], true, "", cacheDbPath, [modelId], baseProvenance);
+
+			const requestedUrls: string[] = [];
+			using _hook = hookFetch(input => {
+				const url = String(input);
+				requestedUrls.push(url);
+				if (url !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${url}`);
+				return new Response(
+					JSON.stringify({
+						data: [
+							{
+								id: modelId,
+								supports_reasoning: true,
+								pricing: {
+									prompt: "0.000002",
+									completion: "0.000008",
+									input_cache_read: "0.0000005",
+									input_cache_write: "0.0000025",
+								},
+							},
+						],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				expect(registry.find(provider, modelId)).toBeUndefined();
+				expect(requestedUrls).toEqual([]);
+
+				await registry.refreshProvider(provider, "online-if-uncached");
+
+				expect(requestedUrls).toEqual([`${endpoint}/models`]);
+				expect(registry.find(provider, modelId)).toMatchObject({
+					reasoning: true,
+					cost: { input: 2, output: 8, cacheRead: 0.5, cacheWrite: 2.5 },
+				});
+				expect(registry.getProviderDiscoveryState(provider)).toMatchObject({
+					status: "ok",
+					stale: false,
+					models: [modelId],
+				});
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("rejects prior-version models-list cache rows on startup and offline recovery", async () => {
+			const provider = "xindu";
+			const embeddingId = "text-embedding-3-large";
+			const endpoint = "https://xindu.xyz/v1";
+			const apiKey = "prior-version-xindu-key";
+			const cachedModel: Model<"openai-completions"> = {
+				id: embeddingId,
+				name: embeddingId,
+				api: "openai-completions",
+				provider,
+				baseUrl: endpoint,
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128000,
+				maxTokens: 8192,
+			};
+			authStorage.setRuntimeApiKey(provider, apiKey);
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					discovery: { type: "openai-models-list" },
+				},
+			});
+			// Base-version provenance before chat-only endpoint-type admission.
+			const previousProvenance = configuredDiscoveryProvenance(
+				authStorage.getProviderEvidenceGeneration(provider, apiKey),
+				endpoint,
+				"openai-completions",
+				{ metadataParserPolicy: "advertised-metadata-v1" },
+			);
+			writeModelCache(provider, Date.now(), [cachedModel], true, "", cacheDbPath, [embeddingId], previousProvenance);
+			using _hook = hookFetch(input => {
+				throw new Error(`unexpected network request during offline startup: ${String(input)}`);
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				expect(registry.find(provider, embeddingId)).toBeUndefined();
+				expect(registry.getAvailable().some(model => model.provider === provider && model.id === embeddingId)).toBe(
+					false,
+				);
+				expect(registry.getProviderDiscoveryState(provider)?.status).toBe("idle");
+
+				await registry.refreshProvider(provider, "offline");
+
+				expect(registry.find(provider, embeddingId)).toBeUndefined();
+				expect(registry.getAvailable().some(model => model.provider === provider && model.id === embeddingId)).toBe(
+					false,
+				);
+				expect(registry.getAll().some(model => model.provider === provider && model.id === embeddingId)).toBe(
+					false,
+				);
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("refetches prior-version models-list cache under online-if-uncached to filter non-chat rows", async () => {
+			const provider = "xindu";
+			const embeddingId = "text-embedding-3-large";
+			const chatId = "gpt-5.4";
+			const endpoint = "https://xindu.xyz/v1";
+			const apiKey = "prior-version-xindu-online-key";
+			const cachedModel: Model<"openai-completions"> = {
+				id: embeddingId,
+				name: embeddingId,
+				api: "openai-completions",
+				provider,
+				baseUrl: endpoint,
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128000,
+				maxTokens: 8192,
+			};
+			authStorage.setRuntimeApiKey(provider, apiKey);
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					discovery: { type: "openai-models-list" },
+				},
+			});
+			const previousProvenance = configuredDiscoveryProvenance(
+				authStorage.getProviderEvidenceGeneration(provider, apiKey),
+				endpoint,
+				"openai-completions",
+				{ metadataParserPolicy: "advertised-metadata-v1" },
+			);
+			writeModelCache(provider, Date.now(), [cachedModel], true, "", cacheDbPath, [embeddingId], previousProvenance);
+
+			const requestedUrls: string[] = [];
+			using _hook = hookFetch(input => {
+				const url = String(input);
+				requestedUrls.push(url);
+				if (url !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${url}`);
+				return new Response(
+					JSON.stringify({
+						data: [
+							{ id: chatId, supported_endpoint_types: ["openai"] },
+							{ id: embeddingId, supported_endpoint_types: ["embeddings"] },
+						],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				expect(registry.find(provider, embeddingId)).toBeUndefined();
+				expect(requestedUrls).toEqual([]);
+
+				await registry.refreshProvider(provider, "online-if-uncached");
+
+				expect(requestedUrls).toEqual([`${endpoint}/models`]);
+				expect(registry.find(provider, chatId)).toBeDefined();
+				expect(registry.find(provider, embeddingId)).toBeUndefined();
+				expect(registry.getAvailable().some(model => model.provider === provider && model.id === embeddingId)).toBe(
+					false,
+				);
+				expect(registry.getProviderDiscoveryState(provider)).toMatchObject({
+					status: "ok",
+					stale: false,
+					models: [chatId],
+				});
+			} finally {
+				await registry.dispose();
+			}
+		});
+
 		test("Impact Relay offline refresh refuses provenance-mismatched base-version cache rows", async () => {
 			const provider = "impact-relay";
 			const modelId = "impact-relay-offline-cache-regression";
@@ -8335,11 +8562,12 @@ describe("ModelRegistry", () => {
 					discovery: { type: "openai-models-list" },
 				},
 			});
-			// Base discovery fingerprint before catalogPolicy was added.
+			// Base discovery fingerprint before catalogPolicy and metadataParserPolicy were added.
 			const previousProvenance = configuredDiscoveryProvenance(
 				authStorage.getProviderEvidenceGeneration(provider, apiKey),
 				endpoint,
 				"openai-completions",
+				{ metadataParserPolicy: null },
 			);
 			writeModelCache(provider, Date.now(), [cachedModel], true, "", cacheDbPath, [modelId], previousProvenance);
 			using _hook = hookFetch(input => {
@@ -8358,6 +8586,285 @@ describe("ModelRegistry", () => {
 					false,
 				);
 				expect(registry.getAll().some(model => model.provider === provider && model.id === modelId)).toBe(false);
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("AIGROW offline refresh refuses base-era provenance-mismatched image-only cache rows", async () => {
+			const provider = "aigrow";
+			const endpoint = "https://aigrow.gg/v1";
+			const imageModelId = "gpt-image-2.6-flare";
+			const apiKey = "offline-aigrow-key";
+			const apiByModelPrefix: Array<[string, string]> = [
+				["anthropic/claude", "openai-completions"],
+				["claude", "openai-completions"],
+			];
+			authStorage.setRuntimeApiKey(provider, apiKey);
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					discovery: {
+						type: "openai-models-list",
+						catalogFormat: "aigrow",
+						apiByModelPrefix: Object.fromEntries(apiByModelPrefix),
+					},
+				},
+			});
+			const cachedImageModel = {
+				id: imageModelId,
+				name: imageModelId,
+				api: "openai-completions",
+				provider,
+				baseUrl: endpoint,
+				reasoning: false,
+				input: ["text"],
+				output: ["image"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128000,
+				maxTokens: 8192,
+			} as Model<"openai-completions">;
+			// Base-era fingerprint before the AIGROW catalog policy was added.
+			const baseProvenance = configuredDiscoveryProvenance(
+				authStorage.getProviderEvidenceGeneration(provider, apiKey),
+				endpoint,
+				"openai-completions",
+				{ apiByModelPrefix },
+			);
+			writeModelCache(
+				provider,
+				Date.now(),
+				[cachedImageModel],
+				true,
+				"",
+				cacheDbPath,
+				[imageModelId],
+				baseProvenance,
+			);
+			using _hook = hookFetch(input => {
+				throw new Error(`unexpected network request during offline refresh: ${String(input)}`);
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				expect(registry.find(provider, imageModelId)).toBeUndefined();
+
+				await registry.refreshProvider(provider, "offline");
+
+				expect(registry.find(provider, imageModelId)).toBeUndefined();
+				expect(registry.getAll().some(model => model.provider === provider && model.id === imageModelId)).toBe(
+					false,
+				);
+				expect(
+					registry.getAvailable().some(model => model.provider === provider && model.id === imageModelId),
+				).toBe(false);
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("AIGROW image-only catalog retires removed chat models without stale fallback", async () => {
+			const provider = "aigrow";
+			const endpoint = "https://aigrow.gg/v1";
+			const chatId = "claude-haiku-5.5";
+			const imageModelId = "gpt-image-2.6-flare";
+			authStorage.setRuntimeApiKey(provider, "online-aigrow-key");
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					discovery: {
+						type: "openai-models-list",
+						catalogFormat: "aigrow",
+						apiByModelPrefix: { claude: "openai-completions", "anthropic/claude": "openai-completions" },
+					},
+				},
+			});
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				if (String(input) !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${String(input)}`);
+				requests++;
+				return Response.json({ data: requests === 1 ? [{ id: chatId }] : [{ id: imageModelId }] });
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				await registry.refreshProvider(provider, "online");
+				expect(registry.find(provider, chatId)?.api).toBe("openai-completions");
+
+				await registry.refreshProvider(provider, "online");
+
+				expect(registry.find(provider, chatId)).toBeUndefined();
+				expect(registry.getAll().some(model => model.provider === provider && model.id === chatId)).toBe(false);
+				expect(registry.getProviderDiscoveryState(provider)).toMatchObject({
+					status: "empty",
+					stale: false,
+					models: [],
+				});
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("AIGROW image-only catalog mixed with malformed rows is not authoritative", async () => {
+			const provider = "aigrow";
+			const endpoint = "https://aigrow.gg/v1";
+			const chatId = "claude-haiku-5.5";
+			const imageModelId = "gpt-image-2.6-flare";
+			authStorage.setRuntimeApiKey(provider, "malformed-aigrow-key");
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					discovery: {
+						type: "openai-models-list",
+						catalogFormat: "aigrow",
+						apiByModelPrefix: { claude: "openai-completions", "anthropic/claude": "openai-completions" },
+					},
+				},
+			});
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				if (String(input) !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${String(input)}`);
+				requests++;
+				const data = requests === 1 ? [{ id: chatId }] : [{ id: imageModelId }, { id: "unsafe\nrow" }];
+				return Response.json({ data });
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				await registry.refreshProvider(provider, "online");
+				expect(registry.find(provider, chatId)).toBeDefined();
+
+				await registry.refreshProvider(provider, "online");
+
+				expect(registry.find(provider, chatId)).toBeDefined();
+				expect(registry.getProviderDiscoveryState(provider)?.error).toBeDefined();
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("response-only supported_endpoint_types rows are withheld from a Chat Completions provider", async () => {
+			const provider = "xindu";
+			const endpoint = "https://xindu.xyz/v1";
+			const responseOnlyId = "gpt-6-response-only";
+			const chatId = "gpt-6-chat";
+			const anthropicId = "claude-sonnet-5";
+			authStorage.setRuntimeApiKey(provider, "endpoint-admission-key");
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					discovery: {
+						type: "openai-models-list",
+						apiByModelPrefix: { claude: "openai-completions", "anthropic/claude": "openai-completions" },
+					},
+				},
+			});
+			using _hook = hookFetch(input => {
+				if (String(input) !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${String(input)}`);
+				return Response.json({
+					data: [
+						{ id: responseOnlyId, supported_endpoint_types: ["openai-responses"] },
+						{ id: chatId, supported_endpoint_types: ["openai"] },
+						{ id: anthropicId, supported_endpoint_types: ["anthropic"] },
+					],
+				});
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				await registry.refreshProvider(provider, "online");
+
+				// The Chat Completions adapter posts to /chat/completions, which the row did
+				// not advertise, so it must not become selectable.
+				expect(registry.find(provider, responseOnlyId)).toBeUndefined();
+				expect(registry.find(provider, chatId)?.api).toBe("openai-completions");
+				expect(registry.find(provider, anthropicId)?.api).toBe("anthropic-messages");
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("response-only supported_endpoint_types rows are admitted when the provider routes Responses", async () => {
+			const provider = "xindu";
+			const endpoint = "https://xindu.xyz/v1";
+			const responseOnlyId = "gpt-6-response-only";
+			authStorage.setRuntimeApiKey(provider, "endpoint-admission-responses-key");
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-responses",
+					discovery: { type: "openai-models-list" },
+				},
+			});
+			using _hook = hookFetch(input => {
+				if (String(input) !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${String(input)}`);
+				return Response.json({ data: [{ id: responseOnlyId, supported_endpoint_types: ["openai-responses"] }] });
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				await registry.refreshProvider(provider, "online");
+
+				expect(registry.find(provider, responseOnlyId)?.api).toBe("openai-responses");
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("AIGROW endpoint-only catalog retires previously discovered chat models", async () => {
+			const provider = "aigrow";
+			const endpoint = "https://aigrow.gg/v1";
+			const chatId = "claude-haiku-5.5";
+			authStorage.setRuntimeApiKey(provider, "endpoint-only-aigrow-key");
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					discovery: {
+						type: "openai-models-list",
+						catalogFormat: "aigrow",
+						apiByModelPrefix: { claude: "openai-completions", "anthropic/claude": "openai-completions" },
+					},
+				},
+			});
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				if (String(input) !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${String(input)}`);
+				requests++;
+				const data =
+					requests === 1 ? [{ id: chatId }] : [{ id: "embed-only-row", supported_endpoint_types: ["embeddings"] }];
+				return Response.json({ data });
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				await registry.refreshProvider(provider, "online");
+				expect(registry.find(provider, chatId)).toBeDefined();
+
+				await registry.refreshProvider(provider, "online");
+
+				// A safely recognized AIGROW catalog that withholds every row by advertised
+				// endpoint capability is authoritative: the stale chat row is retired
+				// instead of being served from the discovery cache.
+				expect(registry.find(provider, chatId)).toBeUndefined();
+				expect(registry.getAvailable().some(model => model.provider === provider && model.id === chatId)).toBe(
+					false,
+				);
+				expect(registry.getProviderDiscoveryState(provider)).toMatchObject({
+					status: "empty",
+					stale: false,
+					models: [],
+				});
 			} finally {
 				await registry.dispose();
 			}
@@ -8728,6 +9235,52 @@ describe("ModelRegistry", () => {
 					stale: false,
 					models: [modelId, "relay-second"],
 				});
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("admits Anthropic-only supported_endpoint_types chat rows and routes them to anthropic-messages", async () => {
+			const provider = "anthropic-only-gateway";
+			const endpoint = "https://gateway.example.com/v1";
+			const claudeId = "claude-sonnet-4-6";
+			const anthropicOwnedId = "route-specific-chat-model";
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					apiKey: "anthropic-only-gateway-key",
+					discovery: { type: "openai-models-list" },
+				},
+			});
+			using _hook = hookFetch(input => {
+				const url = String(input);
+				if (url !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${url}`);
+				return new Response(
+					JSON.stringify({
+						data: [
+							{ id: claudeId, owned_by: "anthropic", supported_endpoint_types: ["anthropic"] },
+							{
+								id: anthropicOwnedId,
+								owned_by: "anthropic",
+								supported_endpoint_types: ["anthropic"],
+							},
+							{ id: "text-embedding-3-large", supported_endpoint_types: ["embeddings"] },
+							{ id: "sora-2", supported_endpoint_types: ["openai-video"] },
+						],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				await registry.refreshProvider(provider, "online");
+				expect(registry.find(provider, claudeId)?.api).toBe("anthropic-messages");
+				expect(registry.find(provider, anthropicOwnedId)?.api).toBe("anthropic-messages");
+				expect(registry.find(provider, "text-embedding-3-large")).toBeUndefined();
+				expect(registry.find(provider, "sora-2")).toBeUndefined();
 			} finally {
 				await registry.dispose();
 			}

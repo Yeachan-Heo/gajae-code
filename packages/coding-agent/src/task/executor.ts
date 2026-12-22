@@ -31,7 +31,7 @@ import {
 } from "@gajae-code/ai/utils/fallback-transport";
 import { type JsonSchemaValidationIssue, validateJsonSchemaValue } from "@gajae-code/ai/utils/schema";
 import * as canonicalSdk from "@gajae-code/coding-agent/sdk";
-import { logger, prompt, untilAborted } from "@gajae-code/utils";
+import { logger, prompt, resolveEquivalentPath, untilAborted } from "@gajae-code/utils";
 import { AsyncJobManager } from "../async";
 import { AUTOROUTING_SELECTOR_MAX_LENGTH, type AutoroutingReasonCode } from "../config/autorouting-contract";
 import type { ModelProfileOwnershipMarker } from "../config/model-profile-ownership";
@@ -72,10 +72,12 @@ import { isCanonicalGjcWorkflowSkillFilesystemAlias } from "../skill-state/canon
 import "../tools/yield";
 import type { ContextFileEntry } from "../tools";
 import type { BashRestrictionProfile } from "../tools/bash-allowed-prefixes";
+import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { jtdToJsonSchema, normalizeSchema } from "../tools/jtd-to-json-schema";
 import { mergeReportMetric, type ReportMetricDetails } from "../tools/report-metric";
 import type { ReportFindingDetails } from "../tools/review";
 import { ToolAbortError } from "../tools/tool-errors";
+import { directoryEscapesWorkspace } from "../tools/workspace-confine";
 import type { EventBus } from "../utils/event-bus";
 import { buildNamedToolChoiceResult } from "../utils/tool-choice";
 import type { WorkspaceTree } from "../workspace-tree";
@@ -317,6 +319,9 @@ export function resolveChildBashRestriction(input: {
 export interface ExecutorOptions {
 	cwd: string;
 	worktree?: string;
+	parentFilesystemRoot?: string;
+	/** The parent session's confined network mode; a confined task child inherits it. */
+	parentConfineNetworkMode?: ConfineNetworkMode;
 	agent: AgentDefinition;
 	task: string;
 	assignment?: string;
@@ -471,6 +476,8 @@ export interface ExecutorOptions {
 	 * always-on MCP tools without the removed process-global singleton.
 	 */
 	parentMcpManager?: import("../runtime-mcp/manager").MCPManager;
+	/** The parent's conventional MCP autoload setting; `false` (`--no-mcp`) keeps a child without an inherited manager out of MCP-only discovery. */
+	parentEnableMcpAutoload?: boolean;
 	/** Parent session's task pool for nested sessions; shared to enforce session-tree-wide concurrency limits. */
 	parentTaskPool?: SessionTaskPool;
 }
@@ -488,7 +495,11 @@ export class ManagedTaskPersistence {
 			throw new Error("Managed task persistence authority is unavailable");
 	}
 
-	async openSession(cwd: string, sessionMemoryMode: SessionMemoryMode = "shadow"): Promise<SessionManager> {
+	async openSession(
+		cwd: string,
+		sessionMemoryMode: SessionMemoryMode = "shadow",
+		filesystemScope?: "cwd",
+	): Promise<SessionManager> {
 		const artifacts = this.#getArtifacts();
 		const store = artifacts.getManagedStore();
 		if (!store) throw new Error("Managed task persistence authority is unavailable");
@@ -501,12 +512,13 @@ export class ManagedTaskPersistence {
 			undefined,
 			cwd,
 			sessionMemoryMode,
+			filesystemScope,
 		);
 		artifacts.assertManagedBinding();
 		session.registerManagedTranscriptRelocationResolver(this.#getArtifacts);
 		return session;
 	}
-	async openStagedSession(attemptId = this.#taskId): Promise<SessionManager> {
+	async openStagedSession(cwd: string, attemptId = this.#taskId, filesystemScope?: "cwd"): Promise<SessionManager> {
 		const store = this.#artifacts.getManagedStore();
 		if (!store) throw new Error("Managed task persistence authority is unavailable");
 		this.#artifacts.assertManagedBinding();
@@ -517,6 +529,8 @@ export class ManagedTaskPersistence {
 			store,
 			undefined,
 			attemptId,
+			filesystemScope,
+			cwd,
 		);
 		const stagedArtifacts = this.#artifacts.createAttemptStaging(attemptId);
 		session.adoptArtifactManager(stagedArtifacts, this.#artifacts);
@@ -1304,9 +1318,11 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 	const skipPythonPreflight = Array.isArray(toolNames) && !toolNames.includes("eval");
 
 	const outputChunks: string[] = [];
-	const finalOutputChunks: string[] = [];
+	let hasFinalOutput = false;
+	const tracksProgress = Boolean(onProgress || options.eventBus);
 	const RECENT_OUTPUT_TAIL_BYTES = 8 * 1024;
 	let recentOutputTail = "";
+	let recentOutputDirty = false;
 	let stderr = "";
 	let resolved = false;
 	type AbortReason = "signal" | "terminate" | "timeout";
@@ -1424,6 +1440,12 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 	let progressTimeoutId: NodeJS.Timeout | null = null;
 
 	const emitProgressNow = () => {
+		// Streaming deltas can arrive much faster than we publish snapshots.
+		if (recentOutputDirty) {
+			const lines = recentOutputTail.split("\n").filter(line => line.trim());
+			progress.recentOutput = lines.slice(-8).reverse();
+			recentOutputDirty = false;
+		}
 		progress.durationMs = Date.now() - startTime;
 		const progressSnapshot = structuredClone(progress);
 		onProgress?.(progressSnapshot);
@@ -1442,6 +1464,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 	};
 
 	const scheduleProgress = (flush = false) => {
+		if (!tracksProgress) return;
 		if (flush) {
 			if (progressTimeoutId) {
 				clearTimeout(progressTimeoutId);
@@ -1562,23 +1585,19 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 		return isProviderStreamingUpdate(event);
 	};
 
-	const updateRecentOutputLines = () => {
-		const lines = recentOutputTail.split("\n").filter(line => line.trim());
-		progress.recentOutput = lines.slice(-8).reverse();
-	};
-
 	const appendRecentOutputTail = (text: string) => {
 		if (!text) return;
 		recentOutputTail += text;
 		if (recentOutputTail.length > RECENT_OUTPUT_TAIL_BYTES) {
 			recentOutputTail = recentOutputTail.slice(-RECENT_OUTPUT_TAIL_BYTES);
 		}
-		updateRecentOutputLines();
+		recentOutputDirty = true;
 	};
 
 	const resetRecentOutput = () => {
 		recentOutputTail = "";
-		progress.recentOutput = [];
+		recentOutputDirty = false;
+		progress.recentOutput.length = 0;
 	};
 
 	const forwardSubagentEvent = (
@@ -1745,8 +1764,10 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					progress.retryState = undefined;
 					flushProgress = true;
 				}
-				const textDelta = getProviderTextDelta(event);
-				if (textDelta !== undefined) appendRecentOutputTail(textDelta);
+				if (tracksProgress) {
+					const textDelta = getProviderTextDelta(event);
+					if (textDelta !== undefined) appendRecentOutputTail(textDelta);
+				}
 				break;
 			}
 
@@ -1757,7 +1778,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					if (isSuccessfulProviderAssistantMessage(event.message)) lastProviderProgressAtMs = now;
 					const messageContent =
 						getMessageContent(event.message) || (event as AgentEvent & { content?: unknown }).content;
-					if (messageContent && Array.isArray(messageContent)) {
+					if (!hasFinalOutput && messageContent && Array.isArray(messageContent)) {
 						for (const block of messageContent) {
 							if (block.type === "text" && block.text) {
 								outputChunks.push(block.text);
@@ -1837,7 +1858,12 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 						if (messageContent && Array.isArray(messageContent)) {
 							for (const block of messageContent) {
 								if (block.type === "text" && block.text) {
-									finalOutputChunks.push(block.text);
+									// The first nonempty final block supersedes all message_end fallback text.
+									if (!hasFinalOutput) {
+										outputChunks.length = 0;
+										hasFinalOutput = true;
+									}
+									outputChunks.push(block.text);
 								}
 							}
 						}
@@ -2082,16 +2108,33 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 			effectiveThinkingLevelForWarning = effectiveThinkingLevel;
 
 			preflightOperation = "session_open";
+			const childCwd = worktree ?? cwd;
+			if (
+				options.parentFilesystemRoot &&
+				(await directoryEscapesWorkspace(options.parentFilesystemRoot, childCwd))
+			) {
+				throw new Error(`Task worktree escapes the confined session root (${options.parentFilesystemRoot}).`);
+			}
 			const sessionManager = options.preflightProbe
 				? SessionManager.inMemory(worktree ?? cwd)
 				: options.preflightDurable
 					? options.managedPersistence
 						? await awaitAbortable(
-								options.managedPersistence.openStagedSession(options.autoroutingAttemptId ?? id),
+								options.managedPersistence.openStagedSession(
+									childCwd,
+									options.autoroutingAttemptId ?? id,
+									options.parentFilesystemRoot ? "cwd" : undefined,
+								),
 							)
 						: sessionFile
 							? await awaitAbortable(
-									SessionManager.openStaged(sessionFile, undefined, options.autoroutingAttemptId ?? id),
+									SessionManager.openStaged(
+										sessionFile,
+										undefined,
+										options.autoroutingAttemptId ?? id,
+										options.parentFilesystemRoot ? "cwd" : undefined,
+										childCwd,
+									),
 								)
 							: SessionManager.inMemory(worktree ?? cwd)
 					: options.managedPersistence
@@ -2099,6 +2142,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 								options.managedPersistence.openSession(
 									worktree ?? cwd,
 									subagentSettings.get("sessionMemory.mode"),
+									options.parentFilesystemRoot ? "cwd" : undefined,
 								),
 							)
 						: sessionFile
@@ -2113,10 +2157,27 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 										subagentSettings.get("sessionMemory.mode"),
 										// Subagent children claim nothing yet (single-owner design §13 L2).
 										"exempt",
+										options.parentFilesystemRoot ? "create" : "none",
+										options.parentFilesystemRoot ? childCwd : undefined,
 									),
 								)
 							: SessionManager.inMemory(worktree ?? cwd);
 			openedSessionManager = sessionManager;
+			if (options.parentFilesystemRoot) {
+				const sessionCwd = sessionManager.getCwd();
+				if (
+					resolveEquivalentPath(sessionCwd) !== resolveEquivalentPath(childCwd) ||
+					(await directoryEscapesWorkspace(options.parentFilesystemRoot, sessionCwd))
+				) {
+					await sessionManager.close().catch(() => {});
+					if (openedSessionManager === sessionManager) openedSessionManager = null;
+					throw new Error(`Task session root ${sessionCwd} does not match the confined child cwd (${childCwd}).`);
+				}
+				// Managed, explicit, and staged opens already carry the scope; only an
+				// in-memory manager (a parent with no session store persists no child)
+				// still needs it, and confineToCwd() rejects a published unconfined transcript.
+				if (!sessionManager.isFilesystemConfined()) sessionManager.confineToCwd();
+			}
 			if (options.parentArtifactManager && !options.preflightProbe && !options.preflightDurable) {
 				sessionManager.adoptArtifactManager(options.parentArtifactManager);
 			} else if (options.preflightDurable && !options.managedPersistence) {
@@ -2199,18 +2260,24 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					? `This subagent was started with a forked snapshot of the parent conversation. Included ${forkContextSeed.metadata.includedMessages} message(s), skipped ${forkContextSeed.metadata.skippedMessages}, approximately ${forkContextSeed.metadata.approximateTokens} tokens. The snapshot is not live.${ircEnabled ? " Use IRC for live coordination." : " Rely on the explicit assignment and supplied context for coordination."}`
 					: "";
 
+			const includeProjectPlugins = !options.parentFilesystemRoot;
 			const agentSubskillBlock = options.trustedPromptOnly
 				? ""
 				: await buildAgentSubskillInjection({
 						cwd,
 						sessionId: options.parentSessionId,
 						agentName: agent.name,
+						includeProject: includeProjectPlugins,
 					});
 
 			let agentPromptAdditions = { appendix: "", advertisement: "" };
 			if (!options.trustedPromptOnly) {
 				try {
-					agentPromptAdditions = await renderAgentPromptAdditions({ cwd, agentName: agent.name });
+					agentPromptAdditions = await renderAgentPromptAdditions({
+						cwd,
+						agentName: agent.name,
+						includeProject: includeProjectPlugins,
+					});
 				} catch (error) {
 					logger.warn("Failed to render GJC plugin agent prompt additions", { error });
 				}
@@ -2227,6 +2294,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					cwd: worktree ?? cwd,
 					agentDir: options.agentDir,
 					profileAuthority: options.profileAuthority,
+					confineNetwork: options.parentConfineNetworkMode,
 					authStorage,
 					modelRegistry,
 					settings: subagentSettings,
@@ -2301,6 +2369,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					parentTaskPrefix: id,
 					inheritedAsyncJobManager: options.asyncJobManager,
 					inheritedMcpManager: options.parentMcpManager,
+					enableMcpAutoload: options.parentEnableMcpAutoload,
 					agentId: id,
 					agentDisplayName: agent.name,
 					agentRosterLabel: options.description,
@@ -2617,7 +2686,9 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 			if (!options.trustedPromptOnly && options.autoloadSkills?.length) {
 				for (const skill of options.autoloadSkills) {
 					if (!projectAgentMayPreloadSkill(options.agent.source, skill.name)) continue;
-					const { message } = await buildSkillPromptMessage(skill, "");
+					const { message } = await buildSkillPromptMessage(skill, "", {
+						includeProject: includeProjectPlugins,
+					});
 					await session.sendCustomMessage(
 						{
 							customType: SKILL_PROMPT_MESSAGE_TYPE,
@@ -2905,8 +2976,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 		stderr = done.error;
 	}
 
-	// Use final output if available, otherwise accumulated output
-	let rawOutput = finalOutputChunks.length > 0 ? finalOutputChunks.join("") : outputChunks.join("");
+	let rawOutput = outputChunks.join("");
 	const yieldItems = progress.extractedToolData?.yield as YieldItem[] | undefined;
 	const reportFindingDetails = progress.extractedToolData?.report_finding as ReportFindingDetails[] | undefined;
 	const finalized = finalizeSubprocessOutput({

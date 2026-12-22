@@ -4,6 +4,7 @@ export * from "./auth-broker";
 export { type AuthGatewayBootOptions, type ModelResolver, startAuthGateway } from "./auth-gateway/server";
 export * from "./auth-gateway/types";
 export * from "./auth-storage";
+export * from "./completion-batch";
 export * from "./context-cap-policy";
 export * from "./credential-exposure";
 export * from "./model-cache";
@@ -47,6 +48,7 @@ export * from "./utils/credential-id";
 export * from "./utils/discovery";
 export * from "./utils/event-stream";
 export * from "./utils/fallback-transport";
+export * from "./utils/intent-field";
 export * from "./utils/oauth";
 export type { GoogleAiUltraClient } from "./utils/oauth/google-ai-ultra";
 export type {

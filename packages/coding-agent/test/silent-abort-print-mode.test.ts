@@ -4,6 +4,7 @@ import type { AssistantMessage, Message, ToolResultMessage } from "@gajae-code/a
 import { CONTEXT_OVERFLOW_EXIT_CODE, runPrintMode } from "../src/modes/print-mode";
 import { type AgentSession, SessionDisposalIncompleteError } from "../src/session/agent-session";
 import { ManagedAppendIdentityMismatchError } from "../src/session/internal/managed-session-storage";
+import { PromptPreflightCancelledError } from "../src/session/internal/prompt-ingress-refusal";
 import { SILENT_ABORT_MARKER } from "../src/session/messages";
 import { SessionManager, transferSessionMessageIdentity } from "../src/session/session-manager";
 
@@ -81,6 +82,7 @@ function createMockSession(
 		sessionManager: {
 			getHeader: () => undefined,
 			getCwd: () => import.meta.dir,
+			isFilesystemConfined: () => false,
 			getLeafId: () => manager.getLeafId(),
 			getBranch: () => manager.getBranch(),
 			getEntry: (id: string) => manager.getEntry(id),
@@ -161,6 +163,7 @@ function createPrintModeTrackingSession(
 		sessionManager: {
 			getHeader: () => header,
 			getCwd: () => import.meta.dir,
+			isFilesystemConfined: () => false,
 			getLeafId: () => manager.getLeafId(),
 			getBranch: () => manager.getBranch(),
 			getEntry: (id: string) => manager.getEntry(id),
@@ -230,6 +233,41 @@ describe("Print mode", () => {
 		tracking.prompt.mockRejectedValue(new ManagedAppendIdentityMismatchError("session.jsonl"));
 		await expect(runPrintMode(tracking.session, { mode: "text", initialMessage: "hello" })).rejects.toBe(failure);
 	});
+	it("reports a cancelled prompt preflight once in text mode without rejecting", async () => {
+		const output: string[] = [];
+		installImmediateStderrMock(output);
+		installImmediateStdoutMock();
+		const tracking = createPrintModeTrackingSession();
+		tracking.prompt.mockRejectedValue(new PromptPreflightCancelledError());
+		await expect(runPrintMode(tracking.session, { mode: "text", initialMessage: "hi" })).resolves.toBeUndefined();
+		expect(process.exitCode).toBe(1);
+		expect(output).toEqual(["Prompt preflight was cancelled before execution.\n"]);
+		expect(tracking.dispose).toHaveBeenCalledTimes(1);
+	});
+
+	it("emits an agent_failed event for a cancelled prompt preflight in JSON mode", async () => {
+		const stdoutOutput: string[] = [];
+		installImmediateStderrMock([]);
+		installImmediateStdoutMock(stdoutOutput);
+		const tracking = createPrintModeTrackingSession();
+		tracking.prompt.mockRejectedValue(new PromptPreflightCancelledError());
+		await expect(runPrintMode(tracking.session, { mode: "json", initialMessage: "hi" })).resolves.toBeUndefined();
+		expect(process.exitCode).toBe(1);
+		expect(
+			stdoutOutput
+				.join("")
+				.trim()
+				.split("\n")
+				.map(line => JSON.parse(line)),
+		).toEqual([
+			{
+				type: "agent_failed",
+				error: { code: "cancelled", message: "Prompt preflight was cancelled before execution." },
+			},
+		]);
+		expect(tracking.dispose).toHaveBeenCalledTimes(1);
+	});
+
 	it("prints each session configuration warning to stderr once", async () => {
 		const stderrOutput: string[] = [];
 		installImmediateStderrMock(stderrOutput);

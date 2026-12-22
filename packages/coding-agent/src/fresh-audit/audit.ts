@@ -9,6 +9,7 @@
  * workspace. Only the runtime collects Git evidence, not the critic.
  */
 import * as path from "node:path";
+import { toolParametersOwnIntentField } from "@gajae-code/ai/utils/intent-field";
 import { prompt, Snowflake } from "@gajae-code/utils";
 import { isAuthenticatedOrKeyless } from "../config/model-auth";
 import {
@@ -519,6 +520,13 @@ export async function runFreshAudit(
 	session: AgentSession,
 	options: RunFreshAuditOptions = {},
 ): Promise<FreshAuditResult> {
+	// The critic is a fresh unconfined session with its own read/search tools and the
+	// session's client bridge; it would read a confined root by pathname outside the sandbox.
+	if (session.sessionManager.isFilesystemConfined()) {
+		throw new Error(
+			"/fresh-audit is unavailable in a confined session: its critic would run outside the confinement.",
+		);
+	}
 	session[assertFreshAuditAdmission]();
 	if (isFreshAuditRunning(session)) throw new Error("A fresh audit is already running in this session.");
 	if (session.isStreaming) {
@@ -552,6 +560,9 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 	// obfuscation only matches literal values, so it misses a secret once it is escaped or cut.
 	const obfuscator = session.secretObfuscator;
 	const redact = obfuscator?.hasSecrets() ? checkedRedactor(text => obfuscator.obfuscate(text)) : undefined;
+	const intentOwnedTools = session.agent.state.tools
+		.filter(tool => toolParametersOwnIntentField(tool.parameters))
+		.map(tool => tool.name);
 	const { bundle, bundleHash, evidenceHash, attachments } = await collectEvidenceBundle({
 		sessionId,
 		cwd,
@@ -559,6 +570,7 @@ async function runAdmittedFreshAudit(session: AgentSession, options: RunFreshAud
 		images: requestImageStore(session, (content, type) => stage.reserve(content, type)),
 		knownImages: await priorAuditImages(session, entries),
 		recordedSeeds: recordedRestartSeeds(session, entries),
+		intentOwnedTools,
 		userFocus: options.focus,
 		...(redact && obfuscator ? { redact, redactGit: checkedRedactor(obfuscator.createGitRedactor()) } : {}),
 		signal: options.signal,

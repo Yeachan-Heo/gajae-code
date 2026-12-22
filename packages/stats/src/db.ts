@@ -15,6 +15,8 @@ import type {
 	CostTimeSeriesPoint,
 	FailureReport,
 	FolderStats,
+	InitialPrefixModelStats,
+	InitialPrefixStats,
 	MessageStats,
 	ModelPerformancePoint,
 	ModelStats,
@@ -887,6 +889,106 @@ export function getCacheMissAttribution(cutoff?: number): CacheMissAttribution {
 	result.byCause = byCause;
 	result.clientCausedShare = result.prefixMisses > 0 ? result.clientCausedMisses / result.prefixMisses : 0;
 	return result;
+}
+
+function computeMedian(values: readonly number[]): number {
+	if (values.length === 0) return 0;
+	const sorted = [...values].sort((a, b) => a - b);
+	const mid = Math.floor(sorted.length / 2);
+	return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/**
+ * Summarize first-request (`prefix_change = 'initial'`) prompt sizes and
+ * warm-start rates (`cache_read_tokens > 0`), optionally filtered by `cutoff`.
+ */
+export function getInitialPrefixStats(cutoff?: number): InitialPrefixStats {
+	const empty: InitialPrefixStats = {
+		initialRequests: 0,
+		warmInitialRequests: 0,
+		coldInitialRequests: 0,
+		warmStartRate: 0,
+		avgInitialInputTokens: 0,
+		medianInitialInputTokens: 0,
+		avgInitialCacheReadTokens: 0,
+		byModel: [],
+	};
+	if (!db) return empty;
+	const hasCutoff = cutoff !== undefined && cutoff > 0;
+	const stmt = db.prepare(`
+		SELECT
+			provider,
+			model,
+			(input_tokens + cache_read_tokens + cache_write_tokens) AS total_input,
+			cache_read_tokens AS cache_read
+		FROM messages
+		WHERE prefix_change = 'initial'
+		${hasCutoff ? "AND timestamp >= ?" : ""}
+	`);
+	const rows = (hasCutoff ? stmt.all(cutoff) : stmt.all()) as Array<{
+		provider: string;
+		model: string;
+		total_input: number;
+		cache_read: number;
+	}>;
+	if (rows.length === 0) return empty;
+
+	const allInputs: number[] = [];
+	let allCacheRead = 0;
+	let allWarm = 0;
+	const groups = new Map<
+		string,
+		{ provider: string; model: string; inputs: number[]; cacheRead: number; warm: number }
+	>();
+
+	for (const row of rows) {
+		const totalInput = Number(row.total_input) || 0;
+		const cacheRead = Number(row.cache_read) || 0;
+		const isWarm = cacheRead > 0;
+		allInputs.push(totalInput);
+		allCacheRead += cacheRead;
+		if (isWarm) allWarm += 1;
+
+		const key = `${row.provider}\0${row.model}`;
+		let g = groups.get(key);
+		if (!g) {
+			g = { provider: row.provider, model: row.model, inputs: [], cacheRead: 0, warm: 0 };
+			groups.set(key, g);
+		}
+		g.inputs.push(totalInput);
+		g.cacheRead += cacheRead;
+		if (isWarm) g.warm += 1;
+	}
+
+	const byModel: InitialPrefixModelStats[] = [...groups.values()]
+		.map(g => {
+			const count = g.inputs.length;
+			const sumInput = g.inputs.reduce((a, b) => a + b, 0);
+			return {
+				provider: g.provider,
+				model: g.model,
+				initialRequests: count,
+				warmInitialRequests: g.warm,
+				warmStartRate: count > 0 ? g.warm / count : 0,
+				avgInitialInputTokens: count > 0 ? sumInput / count : 0,
+				medianInitialInputTokens: computeMedian(g.inputs),
+				avgInitialCacheReadTokens: count > 0 ? g.cacheRead / count : 0,
+			};
+		})
+		.sort((a, b) => a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model));
+
+	const totalCount = rows.length;
+	const totalInputSum = allInputs.reduce((a, b) => a + b, 0);
+	return {
+		initialRequests: totalCount,
+		warmInitialRequests: allWarm,
+		coldInitialRequests: totalCount - allWarm,
+		warmStartRate: totalCount > 0 ? allWarm / totalCount : 0,
+		avgInitialInputTokens: totalCount > 0 ? totalInputSum / totalCount : 0,
+		medianInitialInputTokens: computeMedian(allInputs),
+		avgInitialCacheReadTokens: totalCount > 0 ? allCacheRead / totalCount : 0,
+		byModel,
+	};
 }
 
 /**

@@ -1,12 +1,19 @@
 import { Database } from "bun:sqlite";
-import * as fs from "node:fs/promises";
+import type * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import type { ImageContent, TextContent } from "@gajae-code/ai/core";
 import type { SummaryResult } from "@gajae-code/natives";
 import type { Component } from "@gajae-code/tui";
 import { Text } from "@gajae-code/tui";
-import { getRemoteDir, logger, prompt, readImageMetadata, untilAborted } from "@gajae-code/utils";
+import {
+	DEFAULT_IMAGE_METADATA_HEADER_BYTES,
+	getRemoteDir,
+	logger,
+	parseImageMetadata,
+	prompt,
+	untilAborted,
+} from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { isNotebookPath, readEditableNotebookText } from "../edit/notebook";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
@@ -34,9 +41,10 @@ import { CachedOutputBlock } from "../tui/output-block";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { MAX_IMAGE_INPUT_BYTES } from "../utils/image-limits";
 import { ImageInputTooLargeError, loadImageInput } from "../utils/image-loading";
-import { convertFileWithMarkit } from "../utils/markit";
+import { convertBufferWithMarkit, convertFileWithMarkit } from "../utils/markit";
 import { buildDirectoryTree, type DirectoryTree } from "../workspace-tree";
 import { type ArchiveReader, openArchive, parseArchivePathCandidates } from "./archive-reader";
+import { confinedDirectoryTree, confinedGlob } from "./confine-walk";
 import {
 	type ConflictEntry,
 	type ConflictScope,
@@ -68,12 +76,18 @@ import {
 	stripOutputNotice,
 } from "./output-meta";
 import {
+	assertRealpathInsideActiveWorkspace,
 	expandPath,
 	formatPathRelativeToCwd,
+	getActiveWorkspaceConfinement,
+	openFileInsideActiveWorkspace,
+	peekFileInsideActiveWorkspace,
+	readFileBytesInsideActiveWorkspace,
+	readFileTextInsideActiveWorkspace,
 	resolveReadPath,
-	specialFileKind,
 	splitInternalUrlSel,
 	splitPathAndSel,
+	statInsideActiveWorkspace,
 } from "./path-utils";
 import {
 	configuredReadBudget,
@@ -83,6 +97,7 @@ import {
 } from "./read-internals";
 import { formatBytes, replaceTabs, shortenPath, wrapBrackets } from "./render-utils";
 import {
+	assertSqliteAvailableInActiveWorkspace,
 	enforceSqliteQueryOnly,
 	executeReadQuery,
 	getRowByKey,
@@ -813,7 +828,7 @@ export async function streamLinesFromFile(
 	setupLineState();
 
 	try {
-		fileHandle = await fs.open(filePath, "r");
+		fileHandle = await openFileInsideActiveWorkspace(filePath);
 		while (true) {
 			throwIfAborted(signal);
 			const { bytesRead } = await fileHandle.read(bufferChunk, 0, bufferChunk.length, null);
@@ -1138,7 +1153,11 @@ async function findUniqueSuffixMatch(
 	const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
 	let matches: string[];
-	const { glob } = await nativeRead();
+	// A confined session walks in the sandboxed worker, like `find`, and fails closed without it.
+	const confinedRoot = getActiveWorkspaceConfinement()?.root;
+	const glob: NativeReadBindings["glob"] = confinedRoot
+		? options => confinedGlob(confinedRoot, options)
+		: (await nativeRead()).glob;
 	try {
 		const result = await untilAborted(combinedSignal, () =>
 			glob({
@@ -1473,11 +1492,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const candidates = parseArchivePathCandidates(readPath);
 		for (const candidate of candidates) {
 			let absolutePath = resolveReadPath(candidate.archivePath, this.session.cwd);
+			await assertRealpathInsideActiveWorkspace(absolutePath);
 			let suffixResolution: { from: string; to: string } | undefined;
 
 			try {
-				const stat = await Bun.file(absolutePath).stat();
-				if (stat.isDirectory()) continue;
+				const stat = await statInsideActiveWorkspace(absolutePath);
+				if (stat.isDirectory) continue;
 				return {
 					absolutePath,
 					archiveSubPath: candidate.archivePath === readPath ? "" : candidate.subPath,
@@ -1490,8 +1510,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				if (!suffixMatch) continue;
 
 				try {
-					const retryStat = await Bun.file(suffixMatch.absolutePath).stat();
-					if (retryStat.isDirectory()) continue;
+					await assertRealpathInsideActiveWorkspace(suffixMatch.absolutePath);
+					const retryStat = await statInsideActiveWorkspace(suffixMatch.absolutePath);
+					if (retryStat.isDirectory) continue;
 
 					absolutePath = suffixMatch.absolutePath;
 					suffixResolution = { from: candidate.archivePath, to: suffixMatch.displayPath };
@@ -1515,14 +1536,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const candidates = parseSqlitePathCandidates(readPath);
 		for (const candidate of candidates) {
 			let absolutePath = resolveReadPath(candidate.sqlitePath, this.session.cwd);
+			await assertRealpathInsideActiveWorkspace(absolutePath);
 			let suffixResolution: { from: string; to: string } | undefined;
 
 			try {
-				const stat = await Bun.file(absolutePath).stat();
-				if (stat.isDirectory()) continue;
-				const kind = specialFileKind(stat);
-				if (kind) {
-					throw new ToolError(`Cannot open '${readPath}': it is a ${kind}, not a regular file or directory.`);
+				const stat = await statInsideActiveWorkspace(absolutePath);
+				if (stat.isDirectory) continue;
+				if (stat.specialKind) {
+					throw new ToolError(
+						`Cannot open '${readPath}': it is a ${stat.specialKind}, not a regular file or directory.`,
+					);
 				}
 				if (!(await isSqliteFile(absolutePath))) continue;
 
@@ -1540,11 +1563,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				if (!suffixMatch) continue;
 
 				try {
-					const retryStat = await Bun.file(suffixMatch.absolutePath).stat();
-					if (retryStat.isDirectory()) continue;
-					const kind = specialFileKind(retryStat);
-					if (kind) {
-						throw new ToolError(`Cannot open '${readPath}': it is a ${kind}, not a regular file or directory.`);
+					await assertRealpathInsideActiveWorkspace(suffixMatch.absolutePath);
+					const retryStat = await statInsideActiveWorkspace(suffixMatch.absolutePath);
+					if (retryStat.isDirectory) continue;
+					if (retryStat.specialKind) {
+						throw new ToolError(
+							`Cannot open '${readPath}': it is a ${retryStat.specialKind}, not a regular file or directory.`,
+						);
 					}
 					if (!(await isSqliteFile(suffixMatch.absolutePath))) continue;
 
@@ -1965,7 +1990,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		// Directional multi-range reads use the same materialized window oracle as
 		// ACP so each block has identical bytes, anchors, and cache entries.
 		if (direction !== "head") {
-			const diskText = await Bun.file(absolutePath).text();
+			const diskText = await readFileTextInsideActiveWorkspace(absolutePath);
 			const result = this.#buildInMemoryMultiRangeResult(diskText, ranges, {
 				details: { resolvedPath: absolutePath, suffixResolution },
 				sourcePath: absolutePath,
@@ -2180,6 +2205,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		truncationParam?: TruncationDirection,
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		throwIfAborted(signal);
+		assertSqliteAvailableInActiveWorkspace();
 
 		const selectorInput = {
 			subPath: resolvedSqlitePath.sqliteSubPath,
@@ -2324,6 +2350,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		absolutePath: string,
 		options?: { line?: number; limit?: number },
 	): Promise<string> | undefined {
+		// The bridge host is not sandboxed and opens the path by name; a confined read stays on the pinned walk.
+		if (this.session.filesystemRoot !== undefined) return undefined;
 		const bridge = this.session.getClientBridge?.();
 		if (!bridge?.capabilities.readTextFile || !bridge.readTextFile) return undefined;
 		return bridge.readTextFile({ path: absolutePath, ...options });
@@ -2386,10 +2414,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					code = await bridgePromise;
 				} catch (error) {
 					if (isClientAuthorityDenial(error)) throw error;
-					code = await Bun.file(absolutePath).text();
+					code = await readFileTextInsideActiveWorkspace(absolutePath);
 				}
 			} else {
-				code = await Bun.file(absolutePath).text();
+				code = await readFileTextInsideActiveWorkspace(absolutePath);
 			}
 			throwIfAborted(signal);
 			if (countTextLines(code) > MAX_SUMMARY_LINES) return null;
@@ -2665,9 +2693,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		const archivePath = await this.#resolveArchiveReadPath(readPath, signal);
 		if (archivePath) {
-			const kind = specialFileKind(await Bun.file(archivePath.absolutePath).stat());
-			if (kind) {
-				throw new ToolError(`Cannot open '${readPath}': it is a ${kind}, not a regular file or directory.`);
+			const stat = await statInsideActiveWorkspace(archivePath.absolutePath);
+			if (stat.specialKind) {
+				throw new ToolError(
+					`Cannot open '${readPath}': it is a ${stat.specialKind}, not a regular file or directory.`,
+				);
 			}
 			const archiveSubPath = splitPathAndSel(archivePath.archiveSubPath);
 			const archiveParsed = parseSel(archiveSubPath.sel);
@@ -2690,14 +2720,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const parsed = parseSel(localTarget.sel);
 
 		let absolutePath = resolveReadPath(localReadPath, this.session.cwd);
+		await assertRealpathInsideActiveWorkspace(absolutePath);
 		let suffixResolution: { from: string; to: string } | undefined;
 
 		let isDirectory = false;
 		let fileSize = 0;
 		try {
-			const stat = await Bun.file(absolutePath).stat();
+			const stat = await statInsideActiveWorkspace(absolutePath);
 			fileSize = stat.size;
-			isDirectory = stat.isDirectory();
+			isDirectory = stat.isDirectory;
 		} catch (error) {
 			if (isNotFoundError(error)) {
 				const bridged = await this.#readMissingPathThroughBridge(
@@ -2713,10 +2744,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					const suffixMatch = await this.#findUniqueSuffixMatch(localReadPath, signal);
 					if (suffixMatch) {
 						try {
-							const retryStat = await Bun.file(suffixMatch.absolutePath).stat();
+							await assertRealpathInsideActiveWorkspace(suffixMatch.absolutePath);
+							const retryStat = await statInsideActiveWorkspace(suffixMatch.absolutePath);
 							absolutePath = suffixMatch.absolutePath;
 							fileSize = retryStat.size;
-							isDirectory = retryStat.isDirectory();
+							isDirectory = retryStat.isDirectory;
 							suffixResolution = { from: localReadPath, to: suffixMatch.displayPath };
 						} catch {
 							// Suffix match candidate no longer stats — fall through to error path
@@ -2753,16 +2785,22 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		// Refuse special files (FIFOs, devices, sockets) before any path-backed reader: their reads
 		// can block indefinitely or never end.
-		const kind = specialFileKind(await Bun.file(absolutePath).stat());
-		if (kind) {
-			throw new ToolError(`Cannot open '${localReadPath}': it is a ${kind}, not a regular file or directory.`);
+		const stat = await statInsideActiveWorkspace(absolutePath);
+		if (stat.specialKind) {
+			throw new ToolError(
+				`Cannot open '${localReadPath}': it is a ${stat.specialKind}, not a regular file or directory.`,
+			);
 		}
 
 		if (parsed.kind === "conflicts") {
 			return this.#readFileConflicts(absolutePath, suffixResolution, signal, params.truncation);
 		}
 
-		const imageMetadata = await readImageMetadata(absolutePath);
+		const imageMetadata = await peekFileInsideActiveWorkspace(
+			absolutePath,
+			DEFAULT_IMAGE_METADATA_HEADER_BYTES,
+			parseImageMetadata,
+		);
 		const ext = path.extname(absolutePath).toLowerCase();
 		const mimeType = imageMetadata?.mimeType ?? (ext === ".svg" ? "image/svg+xml" : undefined);
 		const shouldConvertWithMarkit = CONVERTIBLE_EXTENSIONS.has(ext);
@@ -2848,7 +2886,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				truncationDirection: direction,
 			});
 		} else if (shouldConvertWithMarkit) {
-			const result = await convertFileWithMarkit(absolutePath, signal);
+			// markit opens the path itself; a confined read hands it bytes from the pinned walk.
+			const result = getActiveWorkspaceConfinement()
+				? await convertBufferWithMarkit(await readFileBytesInsideActiveWorkspace(absolutePath), ext, signal)
+				: await convertFileWithMarkit(absolutePath, signal);
 			if (result.ok) {
 				const direction = resolveEffectiveDirection(params.truncation, "converted", this.session.settings);
 				const { offset, limit } = selToOffsetLimit(parsed);
@@ -3488,12 +3529,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		throwIfAborted(signal);
 		let tree: DirectoryTree;
 		try {
-			tree = await buildDirectoryTree(absolutePath, {
+			const confinement = getActiveWorkspaceConfinement();
+			const options = {
 				maxDepth: READ_DIRECTORY_MAX_DEPTH,
 				perDirLimit: READ_DIRECTORY_CHILD_LIMIT,
 				rootLimit: null,
 				lineCap: limit ?? null,
-			});
+			};
+			tree = confinement
+				? await confinedDirectoryTree(confinement.root, absolutePath, options, signal)
+				: await buildDirectoryTree(absolutePath, options);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			throw new ToolError(`Cannot read directory: ${message}`);

@@ -47,12 +47,14 @@ export const TIER_MAP_VERSION = 1;
 export const CURATED_TIER_LABELS = {
 	"anthropic/claude-haiku-5-5": [{ tier: "fast", rank: 1 }],
 	"anthropic/claude-haiku-4-5": [{ tier: "fast", rank: 2 }],
-	"anthropic/claude-sonnet-5-5": [{ tier: "balanced", rank: 1 }],
-	"anthropic/claude-sonnet-5": [{ tier: "balanced", rank: 2 }],
-	"anthropic/claude-sonnet-4-6": [{ tier: "balanced", rank: 3 }],
-	"anthropic/claude-opus-5-5": [{ tier: "strong", effort: "high", rank: 1 }],
-	"anthropic/claude-opus-5": [{ tier: "strong", effort: "high", rank: 2 }],
-	"anthropic/claude-opus-4-8": [{ tier: "strong", effort: "high", rank: 3 }],
+	"anthropic/claude-sonnet-5-6": [{ tier: "balanced", rank: 1 }],
+	"anthropic/claude-sonnet-5-5": [{ tier: "balanced", rank: 2 }],
+	"anthropic/claude-sonnet-5": [{ tier: "balanced", rank: 3 }],
+	"anthropic/claude-sonnet-4-6": [{ tier: "balanced", rank: 4 }],
+	"anthropic/claude-opus-5-6": [{ tier: "strong", effort: "high", rank: 1 }],
+	"anthropic/claude-opus-5-5": [{ tier: "strong", effort: "high", rank: 2 }],
+	"anthropic/claude-opus-5": [{ tier: "strong", effort: "high", rank: 3 }],
+	"anthropic/claude-opus-4-8": [{ tier: "strong", effort: "high", rank: 4 }],
 	"openai-codex/gpt-5.6-terra": [
 		{ tier: "fast", effort: "low", rank: 2 },
 		{ tier: "balanced", effort: "medium", rank: 2 },
@@ -85,6 +87,12 @@ export const CURATED_TIER_LABELS = {
 
 /** Generated from packages/ai/src/models.json at feature land: 3936 in-scope baseline skips. */
 export const TIER_MAP_SKIP_LIST = {
+	"amazon-bedrock/global.anthropic.claude-opus-5-6": {
+		rationale: "Claude Opus 5.6 catalog addition (#8720); not yet curated",
+	},
+	"amazon-bedrock/global.anthropic.claude-sonnet-5-6": {
+		rationale: "Claude Sonnet 5.6 catalog addition (#8720); not yet curated",
+	},
 	"amazon-bedrock/anthropic.claude-haiku-5-5": {
 		rationale: "Haiku 5.5 Bedrock catalog addition; not yet curated",
 	},

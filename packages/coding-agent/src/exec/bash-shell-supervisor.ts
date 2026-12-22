@@ -48,8 +48,14 @@ function darwinUniqueProcessId(pid: number, incarnation: string): string | undef
 function runtimeArgv(): string[] {
 	if (isCompiledBinary()) return [process.execPath, BASH_SHELL_RUNTIME_ARG];
 	// The supervisor already sanitized this environment. Do not let the source
-	// runtime reload a cwd `.env` that may have changed since the snapshot.
-	return [process.execPath, "--no-env-file", path.join(import.meta.dir, "bash-shell-runtime-entry.ts")];
+	// runtime reload a cwd `.env` that may have changed since the snapshot, or load a
+	// cwd `bunfig.toml` and the code it preloads.
+	return [
+		process.execPath,
+		"--no-env-file",
+		`--config=${os.devNull}`,
+		path.join(import.meta.dir, "bash-shell-runtime-entry.ts"),
+	];
 }
 
 function enableLinuxChildSubreaper(): void {
