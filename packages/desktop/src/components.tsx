@@ -838,18 +838,38 @@ export function QuestionCard({
 		</section>
 	);
 }
+function canRestoreFocus(element: Element | null | undefined): element is HTMLElement {
+	return (
+		element instanceof HTMLElement &&
+		element.isConnected &&
+		element !== document.body &&
+		!element.closest("[inert]") &&
+		!element.matches(":disabled") &&
+		element.getClientRects().length > 0
+	);
+}
 export function Modal({
 	title,
 	children,
 	onClose,
 	className = "",
+	returnFocus,
+	fallbackFocus,
 }: {
 	title: string;
 	children: ReactNode;
 	/** Omit to make the dialog non-dismissible: no close button, and backdrop and Escape do nothing. */
 	onClose?: () => void;
 	className?: string;
+	/** Explicit element to focus when the dialog closes instead of the element focused when it opened. */
+	returnFocus?: HTMLElement | null;
+	/** Resolves a replacement when the preferred return target is hidden, inert, or disabled. */
+	fallbackFocus?: () => HTMLElement | null;
 }) {
+	const returnFocusRef = useRef(returnFocus);
+	returnFocusRef.current = returnFocus;
+	const fallbackFocusRef = useRef(fallbackFocus);
+	fallbackFocusRef.current = fallbackFocus;
 	const ref = useRef<HTMLDialogElement>(null);
 	const mounted = useRef(false);
 	const backdropPointer = useRef<number | null>(null);
@@ -868,7 +888,13 @@ export function Modal({
 		return () => {
 			mounted.current = false;
 			dialog?.close();
-			if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+			const preferred = returnFocusRef.current ?? previous;
+			if (canRestoreFocus(preferred)) preferred.focus();
+			else {
+				const fallback = fallbackFocusRef.current?.();
+				if (canRestoreFocus(fallback)) fallback.focus();
+				else if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+			}
 		};
 	}, []);
 	return (

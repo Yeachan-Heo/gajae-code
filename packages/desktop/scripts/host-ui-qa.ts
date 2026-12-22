@@ -178,6 +178,7 @@ const allowed = new Set<DesktopMethod>([
 ]);
 if (fixtureMode) {
 	allowed.add("project.close");
+	allowed.add("message.body");
 	allowed.add("thinking.set");
 	allowed.add("auth.setKey");
 	allowed.add("tools.set");

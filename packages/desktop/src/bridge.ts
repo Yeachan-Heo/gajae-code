@@ -34,6 +34,17 @@ export class DesktopLocalRequestError extends DesktopRequestError {
 	}
 }
 
+export class DesktopRequestCancelledError extends DesktopRequestError {
+	constructor(requestId: string) {
+		super(requestId, "Request cancelled");
+		this.name = "DesktopRequestCancelledError";
+	}
+}
+
+export interface RequestOptions {
+	signal?: AbortSignal;
+}
+
 /** Validate the exact envelope sent over the wire before any durable draft handoff. */
 export function validateDesktopRequest(method: DesktopMethod, params: Record<string, unknown>, id: string): void {
 	if (method !== "prompt") return;
@@ -107,22 +118,36 @@ export async function request<T>(
 	method: DesktopMethod,
 	params: Record<string, unknown> = {},
 	id: string = crypto.randomUUID(),
+	options: RequestOptions = {},
 ): Promise<T> {
+	const { signal } = options;
+	if (signal?.aborted) throw new DesktopRequestCancelledError(id);
 	validateDesktopRequest(method, params, id);
 	await connect();
+	if (signal?.aborted) throw new DesktopRequestCancelledError(id);
 	if (pending.has(id)) throw new DesktopLocalRequestError(id, "Request ID already in flight");
 	const envelope: DesktopRequest = { id, method, params };
 	const result = Promise.withResolvers<unknown>();
 	// Frames can settle before the invoke write acknowledgement returns.
 	void result.promise.catch(() => {});
 	const waiter = { resolve: result.resolve, reject: result.reject };
+	const abort = () => {
+		if (pending.get(id) !== waiter) return;
+		pending.delete(id);
+		result.reject(new DesktopRequestCancelledError(id));
+	};
+	signal?.addEventListener("abort", abort, { once: true });
 	pending.set(id, waiter);
 	void invoke("engine_request", { request: envelope }).catch(error => {
 		if (pending.get(id) !== waiter) return;
 		pending.delete(id);
 		result.reject(error instanceof Error ? error : new Error(String(error)));
 	});
-	return (await result.promise) as T;
+	try {
+		return (await result.promise) as T;
+	} finally {
+		signal?.removeEventListener("abort", abort);
+	}
 }
 
 export async function openExternalUrl(url: string): Promise<void> {

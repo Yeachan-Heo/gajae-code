@@ -41,7 +41,6 @@ import type {
 import type { DesktopSessionInfo, DesktopSessionPullRequest } from "@gajae-code/desktop-host/session-info-protocol";
 import {
 	ChevronRight,
-	ChevronUp,
 	Command,
 	FileDiff,
 	FileOutput,
@@ -81,6 +80,7 @@ import {
 	desktopTransferFiles,
 	readyDesktopAttachments,
 } from "./AttachmentPicker";
+import { AssistantBody } from "./AssistantBody";
 import gajaeMark from "./assets/gajae-mark.png";
 import { BtwDialog } from "./BtwDialog";
 import {
@@ -226,6 +226,21 @@ const isFinalDelivery = (disposition: DesktopDeliveryReceipt["disposition"]) =>
 /** The host accepts a selection or preference write once the session is no longer live. */
 const isSettled = (session: DesktopSession) =>
 	!["running", "waiting"].includes(session.status) && !session.operatorRunning && (session.queued?.length ?? 0) === 0;
+/** Ownership and generation of the view that renders a row's body; a change discards old responses. */
+const sessionBodyView = (session: DesktopSession | undefined, connected: boolean) =>
+	session
+		? `${session.connection?.state ?? "connected"}\u0000${session.writerId ?? ""}\u0000${session.controlGeneration ?? "none"}\u0000${connected}`
+		: "";
+/** The history page's owner, view and redaction generation; a change refreshes the page. */
+function historyPageView(session: DesktopSession | undefined, connected: boolean): string {
+	if (!session) return "";
+	let secretEpoch = -1;
+	for (const message of session.messages) {
+		const scope = message.bodyRef ?? message.bodyIdentity;
+		if (scope && Number.isSafeInteger(scope.secretEpoch)) secretEpoch = Math.max(secretEpoch, scope.secretEpoch);
+	}
+	return `${session.id}\u0000${sessionBodyView(session, connected)}\u0000${secretEpoch}`;
+}
 
 type GoalOp = "create" | "get" | "resume" | "pause" | "complete" | "drop";
 /**
@@ -304,8 +319,18 @@ function restoreSidebarFocus(target: { control: HTMLElement; group: HTMLElement 
 	}
 }
 
-/** Windows narrower than this start with the sidebar collapsed to its rail. */
+/** True when a floating card paints over the control the user just focused. */
+function focusHiddenByCard(card: HTMLElement, target: HTMLElement) {
+	const box = target.getBoundingClientRect();
+	if (box.width <= 0 || box.height <= 0) return false;
+	const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+	return !!hit && card.contains(hit);
+}
+
+/** Windows narrower than this start with the sidebar collapsed to their rail. */
 const NARROW_LAYOUT = "(max-width: 719px)";
+/** Cards dock beside the transcript until this width, then float over it. */
+const OVERLAY_CARD_LAYOUT = "(max-width: 1099px)";
 export default function App() {
 	useLocale();
 	const updates = useDesktopUpdates();
@@ -732,12 +757,13 @@ export default function App() {
 	const dialogGeneration = useRef(0);
 	const [dialogOwner, setDialogOwner] = useState("");
 	/**
-	 * A narrow window collapses the sidebar to its rail instead of hiding it. Expanding it there is
+	 * Narrow windows hide the sidebar by default. Expanding it there is
 	 * a transient choice: it lasts until the window narrows again, and never rewrites the saved
 	 * preference that applies once the window is wide enough.
 	 */
 	const [narrow, setNarrow] = useState(() => window.matchMedia(NARROW_LAYOUT).matches);
 	const [narrowExpanded, setNarrowExpanded] = useState(false);
+	const [cardOverlay, setCardOverlay] = useState(() => window.matchMedia(OVERLAY_CARD_LAYOUT).matches);
 	const [compactSidebar, setCompactSidebar] = useState(() => {
 		try {
 			return localStorage.getItem("gjc.desktop.sidebar-compact") === "true";
@@ -753,12 +779,18 @@ export default function App() {
 		}
 	}, [compactSidebar]);
 	const sidebarCollapsed = narrow ? !narrowExpanded : compactSidebar;
+	const [previewSidebar, setPreviewSidebar] = useState(false);
+	const sidebarId = useId();
 	const toggleSidebar = () => {
+		setPreviewSidebar(false);
+		requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(sidebarCollapsed ? '.desktop-sidebar .sidebar-toggle' : '.toolbar .sidebar-toggle')?.focus());
 		if (narrow) setNarrowExpanded(value => !value);
 		else setCompactSidebar(value => !value);
 	};
 	// Missing means automatic discovery; null is an explicit choice to close the shared card slot.
 	const [cardSelection, setCardSelection] = useState<Record<string, "work" | "review" | null>>({});
+	/** Narrow explicit opens move focus into the card so its actions precede covered transcript controls. */
+	const cardFocusRequest = useRef<{ sessionId: string; card: "work" | "review" } | null>(null);
 	const reviewCardId = useId();
 	const reviewToggleId = useId();
 	const workPanelId = useId();
@@ -772,6 +804,8 @@ export default function App() {
 	const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
 	const settingsPanelPrefix = useId();
 	const settingsPanelsRef = useRef<HTMLDivElement>(null);
+	/** The actual Settings trigger survives pointer activation even where WebKit does not focus buttons. */
+	const settingsTrigger = useRef<HTMLButtonElement | null>(null);
 	// Each workspace shows a bounded list; "Show more" grows it by a page and "Show less" resets it.
 	const [sessionLimits, setSessionLimits] = useState<Record<string, number>>({});
 	/** Workspace whose paging control was just used; if that control unmounts, focus stays in the workspace. */
@@ -791,8 +825,7 @@ export default function App() {
 	const [collapsedProjects, setCollapsedProjects] = useState<string[]>([]);
 	/** Sidebar search text. Searching never writes the page limits or folded workspaces above. */
 	const [sidebarFilter, setSidebarFilter] = useState("");
-	/** The compact rail has no search field, so a search left in it does not hide anything there. */
-	const sidebarQuery = sidebarCollapsed ? "" : sidebarFilter.trim().toLocaleLowerCase();
+	const sidebarQuery = sidebarFilter.trim().toLocaleLowerCase();
 	/** Every conversation in display order; filtering a workspace from it keeps that order. */
 	const orderedSessions = useMemo(() => displayOrder(snapshot?.sessions ?? []), [snapshot?.sessions]);
 	// Activity can move a row while it has keyboard focus. React re-inserts moved rows, which can
@@ -870,6 +903,8 @@ export default function App() {
 	const transcriptView = useRef<TranscriptView | null>(null);
 	const [, setTranscriptRevision] = useState(0);
 	const [history, setHistory] = useState<DesktopHistory | null>(null);
+	const historyOwnerRef = useRef("");
+	const historyOwnerLiveRef = useRef("");
 	const [forkEntryId, setForkEntryId] = useState("");
 	const [btwOwner, setBtwOwner] = useState<{
 		sessionId: string;
@@ -925,6 +960,32 @@ export default function App() {
 				: null;
 	const review = activeCard === "review";
 	const workOpen = activeCard === "work";
+	useLayoutEffect(() => {
+		if (!cardOverlay || activeCard === null) return;
+		const card = document.getElementById(activeCard === "review" ? reviewCardId : workPanelId);
+		const active = document.activeElement;
+		if (!card || !(active instanceof HTMLElement) || active === document.body || card.contains(active)) return;
+		if (focusHiddenByCard(card, active)) {
+			setCardSelection(previous => ({ ...previous, [selected]: null }));
+		}
+	}, [cardOverlay, activeCard, selected, reviewCardId, workPanelId]);
+	useLayoutEffect(() => {
+		const request = cardFocusRequest.current;
+		if (!request) return;
+		if (request.sessionId !== selected) {
+			cardFocusRequest.current = null;
+			return;
+		}
+		if (activeCard !== request.card) return;
+		cardFocusRequest.current = null;
+		if (!cardOverlay) return;
+		const card = document.getElementById(request.card === "review" ? reviewCardId : workPanelId);
+		if (!card) return;
+		const target = [...card.querySelectorAll<HTMLElement>(
+			"button:enabled, input:enabled, select:enabled, textarea:enabled, a[href], summary, [tabindex]",
+		)].find(element => element.tabIndex >= 0 && element.getClientRects().length > 0);
+		(target ?? card).focus();
+	}, [cardOverlay, activeCard, selected, reviewCardId, workPanelId]);
 	const scopeError = (scope: string) => {
 		const owner = errorOwners[scope];
 		return owner && owner.sessionId === session?.id && owner.requestId === session?.errorOwner
@@ -933,6 +994,9 @@ export default function App() {
 	};
 	const project = snapshot?.projects.find(item => item.id === session?.projectId);
 	const connected = snapshot !== null && !fatal && recoveryReady;
+	const bodyView = sessionBodyView(session, connected);
+	const forkHistoryView = dialog === "fork" && session && dialogOwner === session.id ? historyPageView(session, connected) : "";
+	historyOwnerLiveRef.current = forkHistoryView;
 	/** The Providers dialog is its own native modal, so it stacks above Settings when opened there. */
 	const [providersOpen, setProvidersOpen] = useState(false);
 	const defaultsWriteEpoch = useRef(0);
@@ -1438,10 +1502,21 @@ export default function App() {
 	useEffect(() => {
 		const media = window.matchMedia(NARROW_LAYOUT);
 		const update = () => {
+			const active = document.activeElement;
+			const hadSidebarFocus = active instanceof HTMLElement && active.closest(".desktop-sidebar") !== null;
 			setNarrow(media.matches);
+			setPreviewSidebar(false);
 			// Every crossing into a narrow window starts collapsed again.
 			setNarrowExpanded(false);
+			// Collapsing the sidebar must never strand focus on an inert control.
+			if (hadSidebarFocus) requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(".toolbar .sidebar-toggle")?.focus());
 		};
+		media.addEventListener("change", update);
+		return () => media.removeEventListener("change", update);
+	}, []);
+	useEffect(() => {
+		const media = window.matchMedia(OVERLAY_CARD_LAYOUT);
+		const update = () => setCardOverlay(media.matches);
 		media.addEventListener("change", update);
 		return () => media.removeEventListener("change", update);
 	}, []);
@@ -1461,6 +1536,11 @@ export default function App() {
 				// A dialog owns its own Escape (its cancel request closes it); the work/review card stays
 				// put so one press never dismisses two layers.
 				if (dialog || document.querySelector("dialog[open]")) return;
+				if (previewSidebar) {
+					setPreviewSidebar(false);
+					document.querySelector<HTMLButtonElement>('.toolbar .sidebar-toggle')?.focus();
+					return;
+				}
 				if (activeCard !== null) {
 					setCardSelection(previous => ({ ...previous, [selected]: null }));
 					document.getElementById(activeCard === "review" ? reviewToggleId : workToggleId)?.focus();
@@ -1469,7 +1549,7 @@ export default function App() {
 		};
 		window.addEventListener("keydown", listener);
 		return () => window.removeEventListener("keydown", listener);
-	}, [dialog, closeDialog, menu, setDialog, clearProjectDrag, activeCard, selected, workToggleId, reviewToggleId]);
+	}, [dialog, closeDialog, menu, setDialog, clearProjectDrag, previewSidebar, activeCard, selected, workToggleId, reviewToggleId]);
 
 	/**
 	 * A dialog paints its own top layer, so a menu left underneath would be invisible while still
@@ -1563,6 +1643,26 @@ export default function App() {
 			});
 		};
 		const observer = new ResizeObserver(schedule);
+		const observeContent = () => {
+			for (const child of node.querySelectorAll<HTMLElement>(":scope > *, [data-transcript-message] > .message"))
+				observer.observe(child);
+		};
+		// A bodyRef message mounts its article only after its chunks arrive inside a display:contents
+		// wrapper, which never resizes. Observe those insertions so follow and the saved anchor update.
+		const mutations = new MutationObserver(records => {
+			if (!current()) return;
+			const structural = records.some(record =>
+				[...record.addedNodes, ...record.removedNodes].some(
+					entry =>
+						entry instanceof HTMLElement &&
+						(entry.matches(".message, [data-transcript-message]") || !!entry.querySelector(".message")),
+				),
+			);
+			if (!structural) return;
+			observeContent();
+			schedule();
+		});
+		mutations.observe(node, { childList: true, subtree: true });
 		const view: TranscriptView = {
 			sessionId,
 			position,
@@ -1606,8 +1706,7 @@ export default function App() {
 				observer.observe(node);
 				// Observe intrinsic content too: the pane's own size need not change when text,
 				// images, disclosures, a question or font metrics change its scroll height.
-				for (const child of node.querySelectorAll<HTMLElement>(":scope > *, [data-transcript-message] > .message"))
-					observer.observe(child);
+				observeContent();
 			},
 		};
 		transcriptView.current = view;
@@ -1618,6 +1717,7 @@ export default function App() {
 			// Never sample outgoing DOM here: React may already have painted the next transcript.
 			if (transcriptView.current === view) transcriptView.current = null;
 			observer.disconnect();
+			mutations.disconnect();
 			if (frame !== null) cancelAnimationFrame(frame);
 			window.removeEventListener("pageshow", schedule);
 			window.removeEventListener("focus", schedule);
@@ -1774,6 +1874,9 @@ export default function App() {
 	// Zero-argument so entry points can pass this by reference without a click
 	// event leaking into the tab state.
 	const openSettings = () => openSettingsTab("general");
+	const settingsFallbackFocus = () =>
+		document.querySelector<HTMLElement>(".toolbar .sidebar-toggle") ??
+		document.querySelector<HTMLElement>(".desktop-sidebar .sidebar-toggle");
 	const saveSetting = (path: string, value: unknown) => {
 		const sessionId = dialogOwner;
 		const generation = dialogGeneration.current;
@@ -2107,12 +2210,16 @@ export default function App() {
 		});
 	const openFork = () => {
 		const sessionId = selected;
+		const owner = historyPageView(session, connected);
+		historyOwnerRef.current = owner;
+		historyOwnerLiveRef.current = owner;
 		const generation = setDialog("fork");
 		setHistory(null);
 		setForkEntryId("");
 		void run(`history:${sessionId}:${generation}`, async () => {
 			const value = await request<DesktopHistory>("history.get", { sessionId, offset: 0, limit: 500 });
-			if (dialogGeneration.current === generation) setHistory(value);
+			if (dialogGeneration.current === generation && historyOwnerRef.current === owner && historyOwnerLiveRef.current === owner)
+				setHistory(value);
 		});
 	};
 	const forkSession = (entryId?: string) => {
@@ -2143,6 +2250,7 @@ export default function App() {
 	const loadMoreHistory = () => {
 		const sessionId = dialogOwner;
 		if (!history) return;
+		const owner = historyOwnerRef.current;
 		const generation = dialogGeneration.current;
 		const offset = history.offset + history.messages.length;
 		void run(`history:${sessionId}:${generation}`, async () => {
@@ -2151,7 +2259,8 @@ export default function App() {
 				offset,
 				limit: 500,
 			});
-			if (dialogGeneration.current !== generation) return;
+			if (dialogGeneration.current !== generation || historyOwnerRef.current !== owner || historyOwnerLiveRef.current !== owner)
+				return;
 			setHistory(previous =>
 				previous
 					? { ...value, offset: previous.offset, messages: [...previous.messages, ...value.messages] }
@@ -2159,6 +2268,29 @@ export default function App() {
 			);
 		});
 	};
+	// Ownership or redaction generation changed while Fork is open: refresh its history page and
+	// discard responses from the retired owner instead of keeping a reference the Host now rejects.
+	useEffect(() => {
+		if (dialog !== "fork" || !dialogOwner) {
+			historyOwnerRef.current = "";
+			return;
+		}
+		if (historyOwnerRef.current === forkHistoryView) return;
+		historyOwnerRef.current = forkHistoryView;
+		const sessionId = dialogOwner;
+		const generation = ++dialogGeneration.current;
+		setHistory(null);
+		setForkEntryId("");
+		void run(`history:${sessionId}:${generation}`, async () => {
+			const value = await request<DesktopHistory>("history.get", { sessionId, offset: 0, limit: 500 });
+			if (
+				dialogGeneration.current === generation &&
+				historyOwnerRef.current === forkHistoryView &&
+				historyOwnerLiveRef.current === forkHistoryView
+			)
+				setHistory(value);
+		});
+	}, [dialog, dialogOwner, forkHistoryView, run]);
 	useEffect(() => {
 		setDiff(null);
 		setDiffIndex("0");
@@ -2602,7 +2734,11 @@ export default function App() {
 		// Escape, Tab, the scrim and an item that only closes the menu leave focus on the removed menu;
 		// an item that moved focus on purpose (a dialog, the composer) keeps it.
 		restoreSidebarFocus(trigger);
-	}, [menu]);
+		// A pointer dismissal can retire the preview under a focused trigger; keep focus on a live control.
+		if (document.activeElement === document.body && trigger?.control.closest(".desktop-sidebar")) {
+			document.querySelector<HTMLButtonElement>(".toolbar .sidebar-toggle")?.focus();
+		}
+	}, [menu, sidebarCollapsed]);
 	/** Roving focus over the enabled items: arrows wrap, Home/End jump, a letter finds the next match. */
 	const moveMenuFocus = (event: ReactKeyboardEvent<HTMLDivElement>) => {
 		const items = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)')];
@@ -2723,6 +2859,29 @@ export default function App() {
 			}
 		});
 	};
+	const sidebarPreview = sidebarCollapsed && (previewSidebar || !!menu || !!dragProject);
+	const sidebarToggleLabel = sidebarPreview
+		? "Pin sidebar"
+		: t(sidebarCollapsed ? "shell.expandSidebar" : "shell.collapseSidebar");
+	useLayoutEffect(() => {
+		if (!sidebarCollapsed || sidebarPreview) return;
+		const active = document.activeElement;
+		if (active instanceof HTMLElement && active.closest(".desktop-sidebar")) {
+			document.querySelector<HTMLButtonElement>(".toolbar .sidebar-toggle")?.focus();
+		}
+	}, [sidebarCollapsed, sidebarPreview]);
+	const sidebarToggle = (
+		<Button
+			className="sidebar-toggle"
+			aria-label={sidebarToggleLabel}
+			title={sidebarToggleLabel}
+			aria-controls={sidebarId}
+			aria-expanded={!sidebarCollapsed || sidebarPreview}
+			onClick={toggleSidebar}
+		>
+			{sidebarCollapsed ? <PanelLeftOpen aria-hidden="true" /> : <PanelLeftClose aria-hidden="true" />}
+		</Button>
+	);
 	const sidebarContent = (
 		<>
 			<header className="sidebar-heading">
@@ -2730,6 +2889,7 @@ export default function App() {
 					<img className="brand-mark" src={gajaeMark} alt="" aria-hidden="true" />{" "}
 					<span className="sidebar-label">Gajae Code</span>
 				</strong>
+				{sidebarToggle}
 			</header>
 			<Button
 				className="sidebar-open-project"
@@ -2740,8 +2900,7 @@ export default function App() {
 			>
 				<FolderOpen size={16} aria-hidden="true" /> <span className="sidebar-label">{t("shell.openProject")}</span>
 			</Button>
-			{!sidebarCollapsed && (
-				<input
+			<input
 					className="sidebar-search"
 					type="search"
 					value={sidebarFilter}
@@ -2757,8 +2916,7 @@ export default function App() {
 						event.stopPropagation();
 						setSidebarFilter("");
 					}}
-				/>
-			)}
+			/>
 			{sidebarQuery &&
 				!(snapshot?.projects ?? []).some(
 					item =>
@@ -2832,7 +2990,6 @@ export default function App() {
 							aria-labelledby={`${projectHeadingPrefix}-${encodeURIComponent(item.id)}`}
 							onContextMenu={event => {
 								event.preventDefault();
-								// The toggle stays visible in the compact rail, so it can take focus back.
 								const trigger =
 									event.currentTarget.querySelector<HTMLElement>(".project-toggle") ?? event.currentTarget;
 								openMenu({ kind: "project", id: item.id, x: event.clientX, y: event.clientY }, trigger);
@@ -2898,9 +3055,6 @@ export default function App() {
 										aria-hidden="true"
 										data-open={collapsed ? undefined : true}
 									/>
-									<span className="project-initials" aria-hidden="true">
-										{Array.from(item.name).slice(0, 2).join("")}
-									</span>
 								</Button>
 								<h2 id={`${projectHeadingPrefix}-${encodeURIComponent(item.id)}`} title={item.path}>
 									{item.name}
@@ -2990,7 +3144,6 @@ export default function App() {
 											<span className="sidebar-label">
 												{t("shell.showMoreConversations", { count: Math.min(SESSION_PAGE, remaining) })}
 											</span>
-											<MoreHorizontal className="compact-more" aria-hidden="true" />
 										</Button>
 									)}
 									{expanded && (
@@ -3006,7 +3159,6 @@ export default function App() {
 											}}
 										>
 											<span className="sidebar-label">{t("shell.showLessConversations")}</span>
-											<ChevronUp className="compact-more" aria-hidden="true" />
 										</Button>
 									)}
 								</>
@@ -3017,21 +3169,15 @@ export default function App() {
 			</nav>
 			<footer>
 				<Button
-					onClick={openSettings}
+					onClick={event => {
+						settingsTrigger.current = event.currentTarget;
+						openSettings();
+					}}
 					disabled={!connected}
 					aria-label={t("shell.settings")}
 					title={t("shell.settings")}
 				>
 					<Settings2 size={16} aria-hidden="true" /> <span className="sidebar-label">{t("shell.settings")}</span>
-				</Button>
-				<Button
-					className="sidebar-toggle"
-					aria-label={t(sidebarCollapsed ? "shell.expandSidebar" : "shell.collapseSidebar")}
-					title={t(sidebarCollapsed ? "shell.expandSidebar" : "shell.collapseSidebar")}
-					aria-expanded={!sidebarCollapsed}
-					onClick={toggleSidebar}
-				>
-					{sidebarCollapsed ? <PanelLeftOpen aria-hidden="true" /> : <PanelLeftClose aria-hidden="true" />}
 				</Button>
 			</footer>
 		</>
@@ -3228,6 +3374,7 @@ export default function App() {
 						// Tab leaves the menu the way Escape does: closed, with focus back on its trigger.
 						event.preventDefault();
 						if (event.key === "Escape") menuEscapeAt.current = event.timeStamp;
+						if (sidebarCollapsed) setPreviewSidebar(true);
 						setMenu(null);
 						return;
 					}
@@ -3366,13 +3513,42 @@ export default function App() {
 				}
 			}}
 		>
-			<aside className="sidebar desktop-sidebar" data-compact={sidebarCollapsed || undefined}>
-				{sidebarContent}
-			</aside>
+			<div
+				className="sidebar-slot"
+				data-floating={sidebarCollapsed || undefined}
+				data-preview={sidebarPreview || undefined}
+				onPointerMove={event => {
+					if (sidebarCollapsed && !previewSidebar && event.pointerType === "mouse" && !event.buttons) setPreviewSidebar(true);
+				}}
+				onPointerLeave={event => {
+					// Keep the preview live while keyboard focus is inside it or a dialog it opened owns focus.
+					if (event.currentTarget.contains(document.activeElement)) return;
+					if (dialog || document.querySelector("dialog[open]")) return;
+					setPreviewSidebar(false);
+				}}
+				onBlur={event => {
+					const next = event.relatedTarget;
+					if (next instanceof Node && event.currentTarget.contains(next)) return;
+					// A dialog opened from the preview must not make its trigger inert before focus returns.
+					if (dialog || document.querySelector("dialog[open]")) return;
+					setPreviewSidebar(false);
+				}}
+			>
+				<aside
+					id={sidebarId}
+					className="sidebar desktop-sidebar"
+					data-floating={sidebarCollapsed || undefined}
+					data-preview={sidebarPreview || undefined}
+					inert={sidebarCollapsed && !sidebarPreview}
+				>
+					{sidebarContent}
+				</aside>
+			</div>
 			{contextMenu}
 			<main className="main-pane">
 				<UpdatesNotification updates={updates} />
 				<header className="toolbar">
+					{sidebarCollapsed && sidebarToggle}
 					<div className="toolbar-title">
 						{project && (
 							<small>
@@ -3395,7 +3571,9 @@ export default function App() {
 								aria-pressed={review}
 								disabled={!connected || !writable}
 								onClick={() => {
-									setCardSelection(previous => ({ ...previous, [selected]: review ? null : "review" }));
+									const opening = !review;
+									setCardSelection(previous => ({ ...previous, [selected]: opening ? "review" : null }));
+									cardFocusRequest.current = opening && cardOverlay ? { sessionId: selected, card: "review" } : null;
 								}}
 							>
 								<FileDiff size={15} aria-hidden="true" />
@@ -3411,7 +3589,9 @@ export default function App() {
 								className="session-work-toggle"
 								disabled={!connected}
 								onClick={() => {
-									setCardSelection(previous => ({ ...previous, [selected]: workOpen ? null : "work" }));
+									const opening = !workOpen;
+									setCardSelection(previous => ({ ...previous, [selected]: opening ? "work" : null }));
+									cardFocusRequest.current = opening && cardOverlay ? { sessionId: selected, card: "work" } : null;
 								}}
 							>
 								<ListChecks size={15} aria-hidden="true" />
@@ -3449,7 +3629,18 @@ export default function App() {
 						</>
 					)}
 				</header>
-				<div className="workspace-body">
+				<div
+					className="workspace-body"
+					onFocus={event => {
+						if (!cardOverlay || activeCard === null) return;
+						const target = event.target;
+						if (!(target instanceof HTMLElement)) return;
+						const card = document.getElementById(activeCard === "review" ? reviewCardId : workPanelId);
+						if (card && !card.contains(target) && focusHiddenByCard(card, target)) {
+							setCardSelection(previous => ({ ...previous, [selected]: null }));
+						}
+					}}
+				>
 					<div className="conversation-column">
 						{connection && fatal && (
 							<ErrorBanner>
@@ -3511,11 +3702,15 @@ export default function App() {
 												directory={project?.path}
 												connected={connected}
 												renderMessage={message => (
-													<Message
-														message={message}
-														onCopy={readResponse(session.id, message)}
-														prompt={promptControls(session, message)}
-													/>
+													<AssistantBody message={message} view={bodyView}>
+														{body => (
+															<Message
+																message={body}
+																onCopy={readResponse(session.id, message)}
+																prompt={promptControls(session, message)}
+															/>
+														)}
+													</AssistantBody>
 												)}
 											/>
 										</div>
@@ -3792,6 +3987,7 @@ export default function App() {
 							id={review ? reviewCardId : workPanelId}
 							className={review ? "review-card" : "session-work-card"}
 							aria-label={t(review ? "shell.reviewChanges" : "shell.sessionWork")}
+							tabIndex={-1}
 						>
 							{review ? <div className="review-card-panel">{reviewContent}</div> : workContent}
 						</aside>
@@ -3918,6 +4114,8 @@ export default function App() {
 						}[dialog]
 					}
 					onClose={closeDialog}
+					returnFocus={dialog === "settings" ? settingsTrigger.current : undefined}
+					fallbackFocus={dialog === "settings" ? settingsFallbackFocus : undefined}
 				>
 					{[settingsScope, "goal", selected, connectionScope(selected)].map(scope =>
 						scopeError(scope) ? <ErrorBanner key={scope}>{scopeError(scope)}</ErrorBanner> : null,

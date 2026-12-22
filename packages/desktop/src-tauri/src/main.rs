@@ -607,6 +607,7 @@ fn encode_engine_request(request: &Value) -> Result<Vec<u8>, String> {
 			| "composer.complete"
 			| "history.get"
 			| "message.copyText"
+			| "message.body"
 			| "activity.get"
 			| "activity.detail"
 			| "activity.operate"

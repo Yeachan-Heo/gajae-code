@@ -2,7 +2,13 @@ import { expect, test, vi } from "bun:test";
 import type { DesktopFrame } from "@gajae-code/desktop-host/protocol";
 import * as core from "@tauri-apps/api/core";
 import * as events from "@tauri-apps/api/event";
-import { DesktopLocalRequestError, DesktopRequestError, request, subscribe } from "../src/bridge";
+import {
+	DesktopLocalRequestError,
+	DesktopRequestCancelledError,
+	DesktopRequestError,
+	request,
+	subscribe,
+} from "../src/bridge";
 
 test("bridge owns each in-flight ID through duplicate admission, fast frames and late invoke failures", async () => {
 	const acknowledgements: Array<PromiseWithResolvers<unknown>> = [];
@@ -126,6 +132,46 @@ test("bridge owns each in-flight ID through duplicate admission, fast frames and
 		expect(failure.message).toContain("was applied");
 		acknowledgements[4]!.resolve(undefined);
 		expect(invoke).toHaveBeenCalledTimes(5);
+
+		// Aborting releases the pending ID at once and ignores late responses and late write failures.
+		const abort = new AbortController();
+		const cancelled = request<string>(
+			"session.rename",
+			{ sessionId: "owned", name: "cancelled" },
+			"cancelled-id",
+			{ signal: abort.signal },
+		);
+		void cancelled.catch(() => {});
+		await waitForWrites(6);
+		abort.abort();
+		await expect(cancelled).rejects.toBeInstanceOf(DesktopRequestCancelledError);
+		await expect(cancelled).rejects.toMatchObject({ requestId: "cancelled-id", message: "Request cancelled" });
+		acknowledgements[5]!.reject(new Error("Cancelled native write failed late"));
+		receiveFrame({ type: "response", id: "cancelled-id", ok: true, result: "late response" });
+		await Promise.resolve();
+		const afterCancel = request<string>(
+			"session.rename",
+			{ sessionId: "owned", name: "after cancel" },
+			"cancelled-id",
+		);
+		void afterCancel.catch(() => {});
+		await waitForWrites(7);
+		receiveFrame({ type: "response", id: "cancelled-id", ok: true, result: "after cancel result" });
+		await expect(afterCancel).resolves.toBe("after cancel result");
+		acknowledgements[6]!.resolve(undefined);
+		expect(invoke).toHaveBeenCalledTimes(7);
+
+		// A signal aborted before dispatch never reaches the native write.
+		const preAborted = new AbortController();
+		preAborted.abort();
+		const refusedBeforeSend = request(
+			"session.rename",
+			{ sessionId: "owned", name: "never sent" },
+			"pre-aborted-id",
+			{ signal: preAborted.signal },
+		);
+		await expect(refusedBeforeSend).rejects.toBeInstanceOf(DesktopRequestCancelledError);
+		expect(invoke).toHaveBeenCalledTimes(7);
 	} finally {
 		receiveFrame({ type: "fatal", error: "Bridge test cleanup" });
 		for (const acknowledgement of acknowledgements) acknowledgement.resolve(undefined);

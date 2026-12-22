@@ -1,3 +1,4 @@
+import { mkdir } from "node:fs/promises";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Browser, BrowserContext, Page } from "puppeteer-core";
 import type { DesktopMethod, DesktopRequest, DesktopSession } from "@gajae-code/desktop-host/protocol";
@@ -238,6 +239,56 @@ async function pagingControls(page: Page, projectId: string): Promise<{ more: st
 }
 
 const twelveByActivity = (): ActivityRow[] => Array.from({ length: 12 }, (_, i) => ({ id: `s${i}`, at: (i + 1) * 1000 }));
+
+const SIDEBAR_WIDTH = 264;
+
+/** Waits until no CSS animation or transition is still running in the document. */
+async function waitForAnimations(page: Page): Promise<void> {
+	await page.waitForFunction(() => document.getAnimations().every(animation => animation.playState !== "running"), { polling: "raf" });
+}
+
+/** Lets layout and the sidebar's transform transition settle before reading geometry. */
+async function settleFrames(page: Page): Promise<void> {
+	await waitForAnimations(page);
+	await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+}
+
+/** Waits until the sidebar rests at its exact hidden or visible geometry with no running transition. */
+async function waitForSidebarSlide(page: Page, hidden: boolean): Promise<void> {
+	await page.waitForFunction(({ hidden, width }) => {
+		const node = document.querySelector<HTMLElement>(".desktop-sidebar");
+		if (!node) return false;
+		const rect = node.getBoundingClientRect();
+		const expectedX = hidden ? -width : 0;
+		if (Math.abs(rect.left - expectedX) > 0.01 || Math.abs(rect.width - width) > 0.01) return false;
+		return node.getAnimations().every(animation => animation.playState !== "running");
+	}, { polling: "raf" }, { hidden, width: SIDEBAR_WIDTH });
+}
+
+async function sidebarState(page: Page): Promise<{ floating: boolean; preview: boolean; inert: boolean; x: number; width: number }> {
+	return page.$eval(".desktop-sidebar", node => {
+		const rect = node.getBoundingClientRect();
+		return {
+			floating: node.hasAttribute("data-floating"),
+			preview: node.hasAttribute("data-preview"),
+			inert: node.hasAttribute("inert"),
+			x: rect.left,
+			width: rect.width,
+		};
+	});
+}
+
+/** Full-page proof for a sidebar state, written only when GJC_UI_PROOF names a directory. */
+async function proof(page: Page, name: string): Promise<void> {
+	const directory = process.env.GJC_UI_PROOF;
+	if (!directory) return;
+	const hidden = await page.$eval(".desktop-sidebar", node => node.hasAttribute("data-floating") && !node.hasAttribute("data-preview"));
+	await waitForSidebarSlide(page, hidden);
+	await settleFrames(page);
+	await waitForSidebarSlide(page, hidden);
+	await mkdir(directory, { recursive: true });
+	await Bun.write(`${directory}/sidebar-${name}.png`, await page.screenshot({ captureBeyondViewport: false }));
+}
 
 suite("mounted desktop navigation", () => {
 	test("restores a reading anchor across navigation, active streaming and background frames", async () => {
@@ -857,17 +908,30 @@ suite("mounted desktop navigation", () => {
 		}, 30000);
 	}
 
-	test("compact initials drag without collapsing or creating a conversation; ordinary clicks retain focus", async () => {
+	test("dragging in a hover preview reorders without pinning or reflowing and ordinary clicks retain focus", async () => {
 		const { context, page } = await fixture();
 		try {
 			await page.click('.desktop-sidebar .sidebar-toggle');
-			await page.waitForSelector('.desktop-sidebar[data-compact]');
+			await page.waitForSelector('.desktop-sidebar[data-floating][inert]');
+			await waitForSidebarSlide(page, true);
+			const main = () => page.$eval('.main-pane', node => {
+				const box = node.getBoundingClientRect();
+				return { left: box.left, width: box.width };
+			});
+			const hiddenMain = await main();
+			await page.mouse.move(3, 450);
+			await page.waitForSelector('.desktop-sidebar[data-floating][data-preview]:not([inert])');
+			await waitForSidebarSlide(page, false);
+			expect(await sidebarState(page)).toMatchObject({ floating: true, preview: true, inert: false, x: 0, width: 264 });
+			expect(await main()).toEqual(hiddenMain);
 			await startProjectPointer(page, "p", "q", "after", ".desktop-sidebar", ".project-toggle");
 			await page.waitForSelector('[data-project-id="q"].drop-after');
+			expect(await main()).toEqual(hiddenMain);
 			await page.mouse.up();
 			await page.waitForFunction(() => window.navigationFixture.requests().some(request => request.method === "project.reorder"));
 			expect(await page.$eval('[data-project-id="p"] .project-toggle', node => node.getAttribute("aria-expanded"))).toBe("true");
-			expect(await page.$eval('.desktop-sidebar', node => node.getBoundingClientRect().width)).toBe(64);
+			expect(await sidebarState(page)).toMatchObject({ floating: true, preview: true, inert: false, x: 0, width: 264 });
+			expect(await main()).toEqual(hiddenMain);
 			expect(await page.evaluate(() => window.navigationFixture.requests().some(request => request.method === "session.create"))).toBe(false);
 			const toggle = '.desktop-sidebar [data-project-id="p"] .project-toggle';
 			await page.click(toggle);
@@ -986,31 +1050,196 @@ suite("mounted desktop navigation", () => {
 		} finally { await context.close(); }
 	}, 30000);
 
-	test("a narrow window collapses the sidebar to its rail, which expands in place and still reorders", async () => {
+	test("a narrow window hides the sidebar inert, and pinning reserves its width and still reorders", async () => {
 		const { context, page } = await fixture();
 		try {
 			await page.setViewport({ width: 700, height: 800 });
-			await page.waitForSelector('.desktop-sidebar[data-compact]');
-			expect(await page.$eval('.desktop-sidebar', node => node.getBoundingClientRect().width)).toBe(64);
-			expect(await page.$('.toolbar .mobile-only, dialog.sidebar-drawer')).toBeNull();
-			expect(await page.$eval('.sidebar-toggle', node => node.getAttribute("aria-expanded"))).toBe("false");
-			await page.click('.desktop-sidebar .sidebar-toggle');
-			await page.waitForFunction(() => !document.querySelector('.desktop-sidebar[data-compact]'));
-			expect(await page.$eval('.desktop-sidebar', node => node.getBoundingClientRect().width)).toBe(264);
+			await page.waitForSelector('.desktop-sidebar[data-floating][inert]');
+			await waitForSidebarSlide(page, true);
+			expect(await sidebarState(page)).toMatchObject({ floating: true, preview: false, inert: true, x: -264, width: 264 });
+			expect(await page.$('.toolbar .sidebar-toggle')).not.toBeNull();
+			expect(await page.$eval('.toolbar .sidebar-toggle', node => node.getAttribute("aria-expanded"))).toBe("false");
+			expect(await page.$eval('.sidebar-slot', node => node.getBoundingClientRect().width)).toBe(8);
+			expect(await page.$eval('.main-pane', node => node.getBoundingClientRect().left)).toBe(0);
+			await proof(page, "narrow-hidden");
+			await page.click('.toolbar .sidebar-toggle');
+			await page.waitForFunction(() => !document.querySelector('.desktop-sidebar[data-floating]'));
+			await waitForSidebarSlide(page, false);
+			expect(await sidebarState(page)).toMatchObject({ floating: false, preview: false, inert: false, x: 0, width: 264 });
+			expect(await page.$('.toolbar .sidebar-toggle')).toBeNull();
+			expect(await page.$eval('.desktop-sidebar .sidebar-toggle', node => node.getAttribute("aria-expanded"))).toBe("true");
+			expect(await page.$eval('.main-pane', node => {
+				const box = node.getBoundingClientRect();
+				return { left: box.left, width: box.width };
+			})).toEqual({ left: 264, width: 436 });
 			expect(await page.$$eval('.desktop-sidebar .session-title', nodes => nodes.every(node => node.getBoundingClientRect().width > 0))).toBe(true);
+			await proof(page, "narrow-pinned");
 			// Collapsing the sidebar mid-gesture retires the drag instead of dropping it somewhere.
 			await startProjectPointer(page, "p", "q", "after");
 			await page.waitForSelector('.desktop-sidebar .drop-after');
 			await page.evaluate(() => document.querySelector<HTMLButtonElement>('.desktop-sidebar .sidebar-toggle')!.click());
-			await page.waitForSelector('.desktop-sidebar[data-compact]');
+			await page.waitForSelector('.desktop-sidebar[data-floating][inert]');
 			await page.mouse.up();
 			expect(await reorderRequests(page)).toEqual([]);
-			await page.click('.desktop-sidebar .sidebar-toggle');
-			await page.waitForFunction(() => !document.querySelector('.desktop-sidebar[data-compact]'));
+			await waitForSidebarSlide(page, true);
+			await page.click('.toolbar .sidebar-toggle');
+			await page.waitForFunction(() => !document.querySelector('.desktop-sidebar[data-floating]'));
+			await waitForSidebarSlide(page, false);
 			await startProjectPointer(page, "p", "q", "after");
 			await page.mouse.up();
 			await page.waitForFunction(() => window.navigationFixture.requests().some(request => request.method === "project.reorder"));
 			expect(await reorderRequests(page)).toEqual([{ ids: ["q", "p"] }]);
+		} finally { await context.close(); }
+	}, 30000);
+
+	test("hovering the leftmost 8px previews the floating sidebar without reflow and leaving hides it inert", async () => {
+		const { context, page } = await fixture();
+		const layout = () => page.evaluate(() => {
+			const box = (selector: string) => {
+				const node = document.querySelector(selector);
+				if (!node) throw new Error(`Missing ${selector}`);
+				const rect = node.getBoundingClientRect();
+				return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+			};
+			return { main: box(".main-pane"), conversation: box(".conversation"), composer: box(".composer-area") };
+		});
+		try {
+			await page.click('.session-select[title="Newest conversation · Done"]');
+			await page.waitForSelector(".conversation");
+			await waitForSidebarSlide(page, false);
+			expect(await sidebarState(page)).toMatchObject({ floating: false, preview: false, inert: false, x: 0, width: 264 });
+			expect(await page.$eval('.desktop-sidebar .sidebar-toggle', node => node.getAttribute("aria-expanded"))).toBe("true");
+			expect(await page.$('.toolbar .sidebar-toggle')).toBeNull();
+			expect(await page.$eval(".main-pane", node => node.getBoundingClientRect().left)).toBe(264);
+			await proof(page, "pinned");
+			await page.click('.desktop-sidebar .sidebar-toggle');
+			await page.waitForSelector('.desktop-sidebar[data-floating][inert]');
+			await waitForSidebarSlide(page, true);
+			expect(await sidebarState(page)).toMatchObject({ floating: true, preview: false, inert: true, x: -264, width: 264 });
+			expect(await page.$eval('.toolbar .sidebar-toggle', node => [node.getAttribute("aria-label"), node.getAttribute("aria-expanded")])).toEqual(["Expand sidebar", "false"]);
+			expect(await page.$eval('.sidebar-slot', node => node.getBoundingClientRect().width)).toBe(8);
+			const hiddenLayout = await layout();
+			expect(hiddenLayout.main.left).toBe(0);
+			expect(hiddenLayout.main.width).toBe(1400);
+			await proof(page, "hidden");
+			// Only the leftmost 8px opens the preview.
+			await page.mouse.move(10, 450);
+			await settleFrames(page);
+			expect((await sidebarState(page)).preview).toBe(false);
+			await page.mouse.move(3, 450);
+			await page.waitForSelector('.desktop-sidebar[data-floating][data-preview]:not([inert])');
+			await waitForSidebarSlide(page, false);
+			expect(await sidebarState(page)).toMatchObject({ floating: true, preview: true, inert: false, x: 0, width: 264 });
+			expect(await page.$eval('.sidebar-slot', node => node.getBoundingClientRect().width)).toBe(264);
+			expect(await layout()).toEqual(hiddenLayout);
+			expect(await page.$eval('.desktop-sidebar .sidebar-toggle', node => [node.getAttribute("aria-label"), node.getAttribute("aria-expanded")])).toEqual(["Pin sidebar", "true"]);
+			expect(await page.$('.toolbar .sidebar-toggle')).not.toBeNull();
+			await proof(page, "preview");
+			await page.mouse.move(500, 450);
+			await page.waitForSelector('.desktop-sidebar[data-floating][inert]:not([data-preview])');
+			await waitForSidebarSlide(page, true);
+			expect(await sidebarState(page)).toMatchObject({ floating: true, preview: false, inert: true, x: -264, width: 264 });
+			expect(await layout()).toEqual(hiddenLayout);
+			expect(await page.$eval('.sidebar-slot', node => node.getBoundingClientRect().width)).toBe(8);
+		} finally { await context.close(); }
+	}, 30000);
+
+	test("a focused preview stays open and menu or resize never strands focus on an inert sidebar", async () => {
+		const { context, page } = await fixture();
+		const activeIsLiveToggle = () => page.evaluate(() => {
+			const active = document.activeElement;
+			return active instanceof HTMLElement && active.classList.contains("sidebar-toggle") && !!active.closest(".toolbar");
+		});
+		try {
+			await page.waitForFunction(() => localStorage.getItem("gjc.desktop.sidebar-compact") === "false");
+			await page.click('.desktop-sidebar .sidebar-toggle');
+			await page.waitForSelector('.desktop-sidebar[data-floating][inert]');
+			await waitForSidebarSlide(page, true);
+			await page.mouse.move(3, 450);
+			await page.waitForSelector('.desktop-sidebar[data-floating][data-preview]:not([inert])');
+			await waitForSidebarSlide(page, false);
+			// Keyboard focus inside the preview survives the pointer leaving it.
+			await page.click("input.sidebar-search");
+			await page.mouse.move(500, 450);
+			await settleFrames(page);
+			expect(await sidebarState(page)).toMatchObject({ floating: true, preview: true, inert: false });
+			expect(await page.evaluate(() => document.activeElement?.classList.contains("sidebar-search"))).toBe(true);
+			const openMenu = async () => {
+				await page.evaluate(() => {
+					const heading = document.querySelector(".desktop-sidebar .project-heading") as HTMLElement | null;
+					heading?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 240, clientY: 120 }));
+				});
+				await page.waitForSelector('.context-menu [role="menuitem"]');
+				// Put the real pointer over the menu, outside the sidebar slot.
+				const menu = await point(page, ".context-menu");
+				await page.mouse.move(menu.x, menu.y);
+				await settleFrames(page);
+			};
+			for (const reverse of [false, true]) {
+				await openMenu();
+				if (reverse) await page.keyboard.down("Shift");
+				try {
+					await page.keyboard.press("Tab");
+				} finally {
+					if (reverse) await page.keyboard.up("Shift");
+				}
+				await page.waitForFunction(() => !document.querySelector(".context-menu"));
+				expect(await sidebarState(page)).toMatchObject({ preview: true, inert: false });
+				expect(await page.evaluate(() => {
+					const active = document.activeElement;
+					return active instanceof HTMLElement && !!active.closest(".desktop-sidebar") && !active.closest("[inert]");
+				})).toBe(true);
+				await page.click("input.sidebar-search");
+				await page.mouse.move(500, 450);
+				await settleFrames(page);
+			}
+			// A pointer dismissal retires the preview and restores focus to a live toolbar control.
+			await openMenu();
+			await page.mouse.click(500, 450);
+			await page.waitForFunction(() => !document.querySelector(".context-menu"));
+			expect(await sidebarState(page)).toMatchObject({ preview: false, inert: true });
+			expect(await activeIsLiveToggle()).toBe(true);
+			// Resizing away from a focused preview cannot leave focus inside the inert sidebar.
+			await page.mouse.move(3, 450);
+			await page.waitForSelector('.desktop-sidebar[data-preview]:not([inert])');
+			await page.click("input.sidebar-search");
+			await page.setViewport({ width: 700, height: 800 });
+			await page.waitForSelector('.desktop-sidebar[data-floating][inert]');
+			await page.waitForFunction(() => {
+				const active = document.activeElement;
+				return active instanceof HTMLElement && active.classList.contains("sidebar-toggle") && !!active.closest(".toolbar");
+			});
+		} finally { await context.close(); }
+	}, 30000);
+
+	test("pinning from the toolbar or preview toggles the floating sidebar and persists the preference", async () => {
+		const { context, page } = await fixture();
+		try {
+			await page.click('.desktop-sidebar .sidebar-toggle');
+			await page.waitForSelector('.desktop-sidebar[data-floating][inert]');
+			await page.waitForFunction(() => localStorage.getItem("gjc.desktop.sidebar-compact") === "true");
+			await waitForSidebarSlide(page, true);
+			await page.click('.toolbar .sidebar-toggle');
+			await page.waitForFunction(() => !document.querySelector('.desktop-sidebar[data-floating]'));
+			await waitForSidebarSlide(page, false);
+			expect(await sidebarState(page)).toMatchObject({ floating: false, preview: false, inert: false, x: 0, width: 264 });
+			expect(await page.$('.toolbar .sidebar-toggle')).toBeNull();
+			expect(await page.$eval('.desktop-sidebar .sidebar-toggle', node => node.getAttribute("aria-expanded"))).toBe("true");
+			expect(await page.$eval('.main-pane', node => node.getBoundingClientRect().left)).toBe(264);
+			await page.waitForFunction(() => localStorage.getItem("gjc.desktop.sidebar-compact") === "false");
+			await page.click('.desktop-sidebar .sidebar-toggle');
+			await page.waitForSelector('.desktop-sidebar[data-floating][inert]');
+			await waitForSidebarSlide(page, true);
+			await page.mouse.move(3, 450);
+			await page.waitForSelector('.desktop-sidebar[data-floating][data-preview]:not([inert])');
+			await waitForSidebarSlide(page, false);
+			await page.click('.desktop-sidebar .sidebar-toggle');
+			await page.waitForFunction(() => !document.querySelector('.desktop-sidebar[data-floating]'));
+			await waitForSidebarSlide(page, false);
+			expect(await sidebarState(page)).toMatchObject({ floating: false, preview: false, inert: false, x: 0, width: 264 });
+			expect(await page.$('.toolbar .sidebar-toggle')).toBeNull();
+			expect(await page.$eval('.main-pane', node => node.getBoundingClientRect().left)).toBe(264);
+			await page.waitForFunction(() => localStorage.getItem("gjc.desktop.sidebar-compact") === "false");
 		} finally { await context.close(); }
 	}, 30000);
 
@@ -1036,57 +1265,110 @@ suite("mounted desktop navigation", () => {
 		} finally { await context.close(); }
 	}, 30000);
 
-	test("keeps projects and status-only conversations usable in a persistent compact rail", async () => {
+	test("the unpinned sidebar persists across reload and keeps projects, search and conversations usable in preview", async () => {
 		const { context, page } = await fixture();
+		const saved = () => page.evaluate(() => localStorage.getItem("gjc.desktop.sidebar-compact"));
 		try {
+			await page.waitForFunction(() => localStorage.getItem("gjc.desktop.sidebar-compact") === "false");
 			await page.click('.desktop-sidebar .sidebar-toggle');
-			await page.waitForSelector('.desktop-sidebar[data-compact]');
-			expect(await page.$$eval('.desktop-sidebar .project-initials', nodes => nodes.map(node => node.textContent))).toEqual(["pa", "한글"]);
-			expect(await page.$eval('.desktop-sidebar', node => node.getBoundingClientRect().width)).toBe(64);
-			expect(await page.$$eval('.desktop-sidebar .session-title', nodes => nodes.every(node => getComputedStyle(node).display === "none"))).toBe(true);
+			await page.waitForSelector('.desktop-sidebar[data-floating][inert]');
+			await waitForSidebarSlide(page, true);
+			await page.waitForFunction(() => localStorage.getItem("gjc.desktop.sidebar-compact") === "true");
+			expect(await page.$('.toolbar .sidebar-toggle')).not.toBeNull();
+			expect(await page.$eval('.desktop-sidebar .sidebar-toggle', node => node.closest('.desktop-sidebar')!.hasAttribute("inert"))).toBe(true);
+			expect(await page.$eval('.main-pane', node => node.getBoundingClientRect().left)).toBe(0);
+			await page.reload();
+			await page.waitForSelector('.desktop-sidebar[data-floating][inert] .session-row');
+			await waitForSidebarSlide(page, true);
+			expect(await sidebarState(page)).toMatchObject({ floating: true, preview: false, inert: true, x: -264, width: 264 });
+			expect(await saved()).toBe("true");
+			expect(await page.$eval('.toolbar .sidebar-toggle', node => node.getAttribute("aria-label"))).toBe("Expand sidebar");
+			// Hovering the left edge reveals the same full sidebar over the conversation.
+			await page.mouse.move(3, 450);
+			await page.waitForSelector('.desktop-sidebar[data-floating][data-preview]:not([inert])');
+			await waitForSidebarSlide(page, false);
+			expect(await page.$$eval('.desktop-sidebar .session-title', nodes => nodes.every(node => node.getBoundingClientRect().width > 0))).toBe(true);
 			expect(await page.$$eval('.desktop-sidebar .session-state', nodes => nodes.filter(node => node.getBoundingClientRect().width > 0).length)).toBe(4);
 			const newest = '.desktop-sidebar .session-select[title="Newest conversation · Done"]';
 			await page.click(newest);
 			await page.waitForSelector(`${newest}[aria-current="page"]`);
 			expect(await page.evaluate(() => window.navigationFixture.requests().filter(request => request.method === "session.select").at(-1)?.params)).toEqual({ sessionId: "new" });
-			await page.reload();
-			await page.waitForSelector('.desktop-sidebar[data-compact] .session-row');
-			expect(await page.$eval('.sidebar-toggle', node => node.getAttribute("aria-expanded"))).toBe("false");
+			// Search works while previewing, and Escape clears it before closing the preview.
+			await page.click("input.sidebar-search");
+			await page.type("input.sidebar-search", "oldest");
+			await waitForWorkspaceTitles(page, "p", ["Oldest conversation"]);
+			expect(await page.$$eval(".desktop-sidebar .project-group", nodes => nodes.map(node => (node as HTMLElement).dataset.projectId))).toEqual(["p"]);
+			await page.keyboard.press("Escape");
+			await waitForWorkspaceTitles(page, "p", ["Newest conversation", "Middle conversation", "Oldest conversation"]);
+			expect(await page.$eval("input.sidebar-search", node => (node as HTMLInputElement).value)).toBe("");
+			expect(await page.$('.desktop-sidebar[data-preview]')).not.toBeNull();
+			await page.keyboard.press("Escape");
+			await page.waitForSelector('.desktop-sidebar[data-floating][inert]:not([data-preview])');
+			await waitForSidebarSlide(page, true);
+			expect(await page.$eval('.toolbar .sidebar-toggle', node => node === document.activeElement)).toBe(true);
+			// Pinning from the preview persists the expanded preference.
+			await page.mouse.move(3, 450);
+			await page.waitForSelector('.desktop-sidebar[data-floating][data-preview]:not([inert])');
+			await waitForSidebarSlide(page, false);
 			await page.click('.desktop-sidebar .sidebar-toggle');
-			await page.waitForFunction(() => !document.querySelector('.desktop-sidebar[data-compact]'));
-			expect(await page.$eval('.desktop-sidebar', node => node.getBoundingClientRect().width)).toBe(264);
-			expect(await page.$$eval('.desktop-sidebar .session-title', nodes => nodes.every(node => node.getBoundingClientRect().width > 0))).toBe(true);
+			await page.waitForFunction(() => !document.querySelector('.desktop-sidebar[data-floating]'));
+			await waitForSidebarSlide(page, false);
+			await page.waitForFunction(() => localStorage.getItem("gjc.desktop.sidebar-compact") === "false");
+			expect(await sidebarState(page)).toMatchObject({ floating: false, preview: false, inert: false, x: 0, width: 264 });
+			expect(await page.$('.toolbar .sidebar-toggle')).toBeNull();
+			expect(await page.$eval('.desktop-sidebar .sidebar-toggle', node => node.getAttribute("aria-expanded"))).toBe("true");
+			expect(await page.$eval('.main-pane', node => node.getBoundingClientRect().left)).toBe(264);
+			await page.reload();
+			await page.waitForSelector('.desktop-sidebar:not([data-floating]) .session-row');
+			await waitForSidebarSlide(page, false);
+			expect(await sidebarState(page)).toMatchObject({ floating: false, preview: false, inert: false, x: 0, width: 264 });
+			expect(await saved()).toBe("false");
+			expect(await page.$('.toolbar .sidebar-toggle')).toBeNull();
 		} finally { await context.close(); }
 	}, 30000);
 
-	test("narrow auto-collapse is transient and never rewrites the saved sidebar preference", async () => {
+	test("narrow auto-hide is transient and never rewrites the saved sidebar preference", async () => {
 		const { context, page } = await fixture();
-		const collapsed = () => page.evaluate(() => document.querySelector('.desktop-sidebar')!.hasAttribute("data-compact"));
+		const floating = () => page.evaluate(() => document.querySelector('.desktop-sidebar')!.hasAttribute("data-floating"));
+		const inert = () => page.evaluate(() => document.querySelector('.desktop-sidebar')!.hasAttribute("inert"));
 		const saved = () => page.evaluate(() => localStorage.getItem("gjc.desktop.sidebar-compact"));
 		try {
-			expect(await collapsed()).toBe(false);
+			expect(await floating()).toBe(false);
+			expect(await inert()).toBe(false);
+			await page.waitForFunction(() => localStorage.getItem("gjc.desktop.sidebar-compact") === "false");
 			await page.setViewport({ width: 700, height: 800 });
-			await page.waitForSelector('.desktop-sidebar[data-compact]');
-			await page.click('.desktop-sidebar .sidebar-toggle');
-			await page.waitForFunction(() => !document.querySelector('.desktop-sidebar[data-compact]'));
+			await page.waitForSelector('.desktop-sidebar[data-floating][inert]');
+			await waitForSidebarSlide(page, true);
+			expect(await page.$('.toolbar .sidebar-toggle')).not.toBeNull();
+			await page.click('.toolbar .sidebar-toggle');
+			await page.waitForFunction(() => !document.querySelector('.desktop-sidebar[data-floating]'));
+			await waitForSidebarSlide(page, false);
+			expect(await inert()).toBe(false);
+			expect(await page.$('.toolbar .sidebar-toggle')).toBeNull();
+			expect(await page.$eval('.desktop-sidebar .sidebar-toggle', node => node.getAttribute("aria-expanded"))).toBe("true");
+			expect(await page.$eval('.main-pane', node => node.getBoundingClientRect().left)).toBe(264);
 			expect(await saved()).toBe("false");
-			// Narrowing again starts collapsed; widening restores the saved expanded sidebar.
+			// Narrowing again starts hidden; widening restores the saved pinned sidebar.
 			await page.setViewport({ width: 1400, height: 900 });
 			await page.setViewport({ width: 700, height: 800 });
-			await page.waitForSelector('.desktop-sidebar[data-compact]');
+			await page.waitForSelector('.desktop-sidebar[data-floating][inert]');
 			await page.setViewport({ width: 1400, height: 900 });
-			await page.waitForFunction(() => !document.querySelector('.desktop-sidebar[data-compact]'));
-			// A saved compact rail survives expanding the sidebar in a narrow window.
+			await page.waitForFunction(() => !document.querySelector('.desktop-sidebar[data-floating]'));
+			// A saved unpinned preference survives pinning in a narrow window.
 			await page.click('.desktop-sidebar .sidebar-toggle');
-			await page.waitForSelector('.desktop-sidebar[data-compact]');
+			await page.waitForSelector('.desktop-sidebar[data-floating][inert]');
+			await page.waitForFunction(() => localStorage.getItem("gjc.desktop.sidebar-compact") === "true");
 			expect(await saved()).toBe("true");
 			await page.setViewport({ width: 700, height: 800 });
-			await page.click('.desktop-sidebar .sidebar-toggle');
-			await page.waitForFunction(() => !document.querySelector('.desktop-sidebar[data-compact]'));
+			await waitForSidebarSlide(page, true);
+			await page.click('.toolbar .sidebar-toggle');
+			await page.waitForFunction(() => !document.querySelector('.desktop-sidebar[data-floating]'));
+			await waitForSidebarSlide(page, false);
 			expect(await saved()).toBe("true");
 			await page.setViewport({ width: 1400, height: 900 });
-			await page.waitForSelector('.desktop-sidebar[data-compact]');
-			expect(await collapsed()).toBe(true);
+			await page.waitForSelector('.desktop-sidebar[data-floating][inert]');
+			expect(await floating()).toBe(true);
+			expect(await inert()).toBe(true);
 		} finally { await context.close(); }
 	}, 30000);
 

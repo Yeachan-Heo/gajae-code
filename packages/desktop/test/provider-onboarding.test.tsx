@@ -101,6 +101,13 @@ async function fixture(launch: Launch = {}): Promise<{ context: BrowserContext; 
 
 async function select(page: Page, title: string): Promise<void> {
 	await page.waitForSelector(".session-row");
+	if (await page.$(".desktop-sidebar[data-floating][inert]")) {
+		await page.mouse.move(3, 300);
+		await page.waitForFunction(() => {
+			const sidebar = document.querySelector(".desktop-sidebar[data-preview]:not([inert])");
+			return sidebar && sidebar.getBoundingClientRect().left >= 0;
+		});
+	}
 	await page.click(`.session-select[title="${title}"]`);
 	await page.waitForSelector(`.session-select[title="${title}"][aria-current="page"]`);
 }

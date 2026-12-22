@@ -30,7 +30,7 @@ interface FixtureControl {
 	failPostHandoffDraftSave(count?: number): void;
 	holdDeliveryJournal(hold: boolean): void;
 	journalHeld(): boolean;
-	holdPreferences(method: "preferences.get" | "preferences.apply" | "composer.complete" | "session.info" | "session.pullRequest" | "session.create", hold: boolean): void;
+	holdPreferences(method: "preferences.get" | "preferences.apply" | "composer.complete" | "session.info" | "session.pullRequest" | "session.create" | "history.get", hold: boolean): void;
 	setModels(models: DesktopModel[]): void;
 	setDiff(diff: DesktopDiffResult): void;
 	setActivity(sessionId: string, activity: DesktopActivitySnapshot): void;
@@ -90,6 +90,58 @@ async function step<T>(page: Page, label: string, action: () => Promise<T>): Pro
 		const detail = error instanceof Error ? error.message : String(error);
 		throw new Error(`${label}: ${detail}`, { cause: error });
 	}
+}
+
+const DIAGNOSTIC_TIMEOUT_MS = 3500;
+
+async function withDiagnosticTimeout<T>(label: string, promise: Promise<T>, ms = DIAGNOSTIC_TIMEOUT_MS): Promise<T> {
+	const deadline = Promise.withResolvers<never>();
+	const timer = setTimeout(() => deadline.reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+	try {
+		return await Promise.race([promise, deadline.promise]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** Waits until animations finish and the visible layout geometry stops changing. */
+async function waitForUiSettled(page: Page, timeout = DIAGNOSTIC_TIMEOUT_MS - 500): Promise<void> {
+	await page.evaluate((timeout: number) => new Promise<void>((resolve, reject) => {
+		const started = performance.now();
+		let previous = "";
+		const check = () => {
+			const snapshot = [".desktop-sidebar", ".sidebar-slot", ".session-work-card", ".session-work-panel", ".conversation", ".composer"]
+				.map(selector => {
+					const node = document.querySelector<HTMLElement>(selector);
+					if (!node) return `${selector}:-`;
+					const rect = node.getBoundingClientRect();
+					return `${selector}:${rect.left},${rect.top},${rect.width},${rect.height},${node.scrollTop}`;
+				})
+				.join("|");
+			const settled = document.getAnimations().every(animation => animation.playState !== "running");
+			if (settled && snapshot === previous) {
+				resolve();
+				return;
+			}
+			if (performance.now() - started > timeout) {
+				reject(new Error(`UI geometry did not settle within ${timeout}ms: ${snapshot}`));
+				return;
+			}
+			previous = snapshot;
+			requestAnimationFrame(check);
+		};
+		requestAnimationFrame(check);
+	}), timeout);
+}
+
+/** Full-page proof for a UI state, written only when GJC_UI_PROOF names a directory. */
+async function saveUiProof(page: Page, name: string, { fullPage = true }: { fullPage?: boolean } = {}): Promise<void> {
+	const directory = process.env.GJC_UI_PROOF;
+	if (!directory) return;
+	await withDiagnosticTimeout(`UI geometry before ${name}`, waitForUiSettled(page));
+	await fs.mkdir(directory, { recursive: true });
+	const screenshot = await page.screenshot({ fullPage, captureBeyondViewport: false });
+	await Bun.write(path.join(directory, name), screenshot);
 }
 
 async function fixture(observeRecoveryNotices = false): Promise<{ context: BrowserContext; page: Page }> {
@@ -212,7 +264,7 @@ async function fixture(observeRecoveryNotices = false): Promise<{ context: Brows
 					queueMicrotask(() => emit({ type: "response", id: request.id, ok: false, error: refusal.error, connectionRefusal: refusal.state } as DesktopFrame));
 					return;
 				}
-				if (request.method === "prompt" || request.method === "message.copyText" || heldPreferences.has(request.method)) return;
+				if (request.method === "message.body" || request.method === "prompt" || request.method === "message.copyText" || heldPreferences.has(request.method)) return;
 				if (request.method === "bootstrap" && sessionStorage.getItem("bufferedReceipts")) {
 					const receipts = JSON.parse(sessionStorage.getItem("bufferedReceipts")!) as DesktopDeliveryReceipt[];
 					sessionStorage.removeItem("bufferedReceipts");
@@ -255,6 +307,7 @@ async function fixture(observeRecoveryNotices = false): Promise<{ context: Brows
 					}
 				}
 				if (request.method === "diff.get") result = diff;
+				if (request.method === "history.get") result = { sessionId: String(request.params.sessionId), total: 0, offset: 0, truncated: false, messages: [] };
 				if (request.method === "session.create") {
 					const created = session("created", "New conversation");
 					result = created;
@@ -632,6 +685,253 @@ suite("mounted session status HUD", () => {
 });
 
 suite("desktop response copy mounted App", () => {
+	test("streaming answers keep the Korean heading and table through chunk growth and completion", async () => {
+		const { context, page } = await fixture();
+		try {
+			await select(page);
+			const first = "# 첫 문장\n\n| 항목 | 값 |\n| --- | --- |\n| 범위 | 전체 |\n\n";
+			const text = first + "본문을 보존합니다. ".repeat(900);
+			const publish = async (message: DesktopSession["messages"][number]) => {
+				await page.evaluate(session => window.fixture.emit({ type: "session", session }), responseSession({ messages: [message] }));
+			};
+			const row = { id: "1:100", role: "assistant" as const };
+			await publish({ ...row, text });
+			await step(page, "initial Korean answer table", () => page.waitForSelector(".assistant table", { timeout: DIAGNOSTIC_TIMEOUT_MS }));
+			let requests = 0;
+			const answerBodies = async (chunks: string[], indices: number[]) => {
+				for (const index of indices) {
+					await step(page, `message.body request for chunk ${index}`, () =>
+						page.waitForFunction(count => window.fixture.requests().filter(r => r.method === "message.body").length >= count, { timeout: DIAGNOSTIC_TIMEOUT_MS }, ++requests),
+					);
+					const call = await page.evaluate(i => window.fixture.requests().filter(r => r.method === "message.body")[i], requests - 1);
+					expect(call?.params?.index).toBe(index);
+					await page.evaluate(({ id, text }) => window.fixture.emit({ type: "response", id, ok: true, result: { text } }), { id: call!.id, text: chunks[index]! });
+				}
+			};
+			let finalChunks: string[] = [];
+			for (const ending of ["작성 중", "최종 결론"]) {
+				const serialized = JSON.stringify({ text: text + "더 긴 답변입니다. ".repeat(6000) + ending });
+				const chunks = [serialized.slice(0, 65536), serialized.slice(65536)];
+				finalChunks = chunks;
+				await publish({ ...row, text: "", bodyRef: { sessionId: "a", secretEpoch: 0, chunks: ["same", ending] } });
+				await answerBodies(chunks, ending === "작성 중" ? [0, 1] : [1]);
+				await step(page, `streamed Korean answer ending ${ending}`, () =>
+					page.waitForFunction(end => document.querySelector(".assistant")?.textContent?.includes(end), { timeout: DIAGNOSTIC_TIMEOUT_MS }, ending),
+				);
+				expect(await page.$eval(".assistant h1", el => el.textContent)).toBe("첫 문장");
+				expect(await page.$eval(".assistant td", el => el.textContent)).toBe("범위");
+				expect(await page.$(".assistant .truncation-notice")).toBeNull();
+			}
+			const scrollAnswer = async (position: "top" | "middle" | "bottom") => {
+				await step(page, `position Korean answer at ${position}`, () =>
+					page.$eval(".conversation", (node, position) => {
+						const max = Math.max(0, node.scrollHeight - node.clientHeight);
+						const top = position === "top" ? 0 : position === "middle" ? max / 2 : max;
+						node.scrollTop = top;
+						node.dispatchEvent(new Event("scroll"));
+					}, position),
+				);
+				await step(page, `settled ${position} scroll position`, () =>
+					page.waitForFunction(position => {
+						const node = document.querySelector(".conversation");
+						if (!node) return false;
+						const max = Math.max(0, node.scrollHeight - node.clientHeight);
+						if (position === "top") return node.scrollTop <= 1;
+						if (position === "bottom") return max > 0 && max - node.scrollTop <= 1;
+						return max > 0 && node.scrollTop >= max * 0.25 && node.scrollTop <= max * 0.75;
+					}, { polling: "raf", timeout: DIAGNOSTIC_TIMEOUT_MS }, position),
+				);
+			};
+			if (process.env.GJC_UI_PROOF) {
+				for (const position of ["top", "middle", "bottom"] as const) {
+					await scrollAnswer(position);
+					await saveUiProof(page, `streaming-korean-${position}.png`, { fullPage: false });
+				}
+			}
+			// The completed answer survives a session switch and renders in full when the session returns.
+			await step(page, "select Session B", () => select(page, 1));
+			await step(page, "return to Session A", () => select(page, 0));
+			await step(page, "returning Session A body chunks requested", () =>
+				page.waitForFunction(count => window.fixture.requests().filter(r => r.method === "message.body").length >= count, { timeout: DIAGNOSTIC_TIMEOUT_MS }, requests + 2),
+			);
+			const refetched = await page.evaluate(start => window.fixture.requests().filter(r => r.method === "message.body").slice(start), requests);
+			requests += refetched.length;
+			expect(refetched.map(request => Number(request.params?.index)).sort((a, b) => a - b)).toEqual([0, 1]);
+			for (const request of refetched) {
+				const index = Number(request.params?.index);
+				await page.evaluate(({ id, text }) => window.fixture.emit({ type: "response", id, ok: true, result: { text } }), { id: request.id, text: finalChunks[index]! });
+			}
+			await step(page, "completed Korean answer after session switch", () =>
+				page.waitForFunction(() => document.querySelector(".assistant")?.textContent?.includes("최종 결론"), { timeout: DIAGNOSTIC_TIMEOUT_MS }),
+			);
+			expect(await page.$eval(".assistant h1", el => el.textContent)).toBe("첫 문장");
+			expect(await page.$eval(".assistant td", el => el.textContent)).toBe("범위");
+			expect(await page.$(".assistant .truncation-notice")).toBeNull();
+			if (process.env.GJC_UI_PROOF) {
+				await scrollAnswer("top");
+				await saveUiProof(page, "streaming-korean-complete.png", { fullPage: false });
+			}
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+	test("an inline answer keeps its Korean heading and table across a same-generation bodyRef switch until the first chunk arrives", async () => {
+		const { context, page } = await fixture();
+		try {
+			await select(page);
+			const heading = "# 첫 문장\n\n| 항목 | 값 |\n| --- | --- |\n| 범위 | 전체 |\n\n";
+			const text = heading + "본문을 보존합니다. ".repeat(900);
+			const row = { id: "1:100", role: "assistant" as const };
+			const publish = async (message: DesktopSession["messages"][number]) => {
+				await page.evaluate(session => window.fixture.emit({ type: "session", session }), responseSession({ messages: [message] }));
+			};
+			const shown = async () => {
+				await step(page, "Korean heading and table shown", () =>
+					page.waitForFunction(() => {
+						const answer = document.querySelector(".assistant");
+						return answer?.querySelector("h1")?.textContent === "첫 문장" && answer.querySelector("td")?.textContent === "범위";
+					}, { timeout: DIAGNOSTIC_TIMEOUT_MS }),
+				);
+			};
+			const hidden = async (label: string) => {
+				await step(page, label, () =>
+					page.waitForFunction(() => !document.querySelector(".assistant h1") && !document.querySelector(".assistant td"), { timeout: DIAGNOSTIC_TIMEOUT_MS }),
+				);
+			};
+			await publish({ ...row, text, bodyIdentity: { sessionId: "a", secretEpoch: 0 } });
+			await shown();
+			await publish({ ...row, text: "", bodyRef: { sessionId: "a", secretEpoch: 0, chunks: ["first"] } });
+			await step(page, "first body chunk requested", () =>
+				page.waitForFunction(() => window.fixture.requests().some(request => request.method === "message.body"), { timeout: DIAGNOSTIC_TIMEOUT_MS }),
+			);
+			expect(await page.evaluate(() => window.fixture.requests().filter(request => request.method === "message.body").length)).toBe(1);
+			await shown();
+			await publish({ ...row, text: "", bodyRef: { sessionId: "a", secretEpoch: 1, chunks: ["next"] } });
+			await hidden("old secret generation removed before its chunks arrive");
+			// A missing epoch never authorizes reusing a body from the previous generation.
+			await publish({ ...row, text, bodyIdentity: { sessionId: "a", secretEpoch: 1 } });
+			await shown();
+			await publish({
+				...row,
+				text: "",
+				bodyRef: { sessionId: "a", chunks: ["missing"] } as unknown as NonNullable<DesktopSession["messages"][number]["bodyRef"]>,
+			});
+			await hidden("missing epoch does not reuse the previous body");
+			// An inline row without a generation identity cannot seed the bodyRef fallback either.
+			await publish({ ...row, text });
+			await shown();
+			await publish({ ...row, text: "", bodyRef: { sessionId: "a", secretEpoch: 0, chunks: ["legacy"] } });
+			await hidden("inline row without an epoch does not seed the fallback");
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+	test("an ownership transition discards a late body response from the previous view", async () => {
+		const { context, page } = await fixture();
+		try {
+			await select(page);
+			const row = { id: "1:100", role: "assistant" as const };
+			const message = { ...row, text: "", bodyRef: { sessionId: "a", secretEpoch: 0, chunks: ["same"] } };
+			await page.evaluate(session => window.fixture.emit({ type: "session", session }), responseSession({ writerId: "owner-a", messages: [message] }));
+			await page.waitForFunction(() => window.fixture.requests().filter(request => request.method === "message.body").length === 1, { timeout: DIAGNOSTIC_TIMEOUT_MS });
+			const stale = await page.evaluate(() => window.fixture.requests().find(request => request.method === "message.body")!);
+			await page.evaluate(session => window.fixture.emit({ type: "session", session }), responseSession({ writerId: "owner-b", messages: [message] }));
+			await page.waitForFunction(count => window.fixture.requests().filter(request => request.method === "message.body").length >= count, { timeout: DIAGNOSTIC_TIMEOUT_MS }, 2);
+			const fresh = await page.evaluate(() => window.fixture.requests().filter(request => request.method === "message.body").at(-1)!);
+			expect(fresh.id).not.toBe(stale.id);
+			await page.evaluate(({ id, text }) => window.fixture.emit({ type: "response", id, ok: true, result: { text } }), { id: stale.id, text: JSON.stringify({ text: "stale previous view" }) });
+			await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+			expect(await page.$eval(".conversation", node => node.textContent)).not.toContain("stale previous view");
+			await page.evaluate(({ id, text }) => window.fixture.emit({ type: "response", id, ok: true, result: { text } }), { id: fresh.id, text: JSON.stringify({ text: "fresh current view" }) });
+			await page.waitForFunction(() => document.querySelector(".conversation")?.textContent?.includes("fresh current view"), { timeout: DIAGNOSTIC_TIMEOUT_MS });
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+	test("an ownership transition refreshes the open Fork history page and discards the retired response", async () => {
+		const { context, page } = await fixture();
+		try {
+			await select(page);
+			const historyMessage = (text: string) => ({ id: "history-user", entryId: "history-user", role: "user" as const, text });
+			await page.evaluate(() => window.fixture.holdPreferences("history.get", true));
+			await page.evaluate(session => window.fixture.emit({ type: "session", session }), responseSession({ writerId: "owner-a", messages: [] }));
+			await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+			await page.click('button[aria-label="Conversation actions menu"]');
+			await page.waitForSelector(".command-list");
+			await page.evaluate(() => [...document.querySelectorAll<HTMLButtonElement>(".command-list button")].find(button => button.textContent?.trim() === "Fork conversation")!.click());
+			await page.waitForFunction(() => window.fixture.requests().filter(request => request.method === "history.get").length === 1, { timeout: DIAGNOSTIC_TIMEOUT_MS });
+			const stale = await page.evaluate(() => window.fixture.requests().find(request => request.method === "history.get")!);
+			await page.evaluate(session => window.fixture.emit({ type: "session", session }), responseSession({ writerId: "owner-b", messages: [] }));
+			await page.waitForFunction(() => window.fixture.requests().filter(request => request.method === "history.get").length === 2, { timeout: DIAGNOSTIC_TIMEOUT_MS });
+			const fresh = await page.evaluate(() => window.fixture.requests().filter(request => request.method === "history.get").at(-1)!);
+			expect(fresh.id).not.toBe(stale.id);
+			await page.evaluate(({ id, messages }) => window.fixture.emit({ type: "response", id, ok: true, result: { sessionId: "a", total: 1, offset: 0, truncated: false, messages } }), { id: stale.id, messages: [historyMessage("stale history")] });
+			await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+			expect(await page.$eval("dialog[open]", node => node.textContent)).not.toContain("stale history");
+			await page.evaluate(({ id, messages }) => window.fixture.emit({ type: "response", id, ok: true, result: { sessionId: "a", total: 1, offset: 0, truncated: false, messages } }), { id: fresh.id, messages: [historyMessage("fresh history")] });
+			await page.waitForSelector('.fork-panel [aria-label="User message to fork from"]:not([disabled])', { timeout: DIAGNOSTIC_TIMEOUT_MS });
+			await page.click('.fork-panel [aria-label="User message to fork from"]');
+			await page.waitForSelector('.fork-panel [role="option"]', { timeout: DIAGNOSTIC_TIMEOUT_MS });
+			const options = await page.$$eval('.fork-panel [role="option"]', nodes => nodes.map(node => node.textContent ?? ""));
+			expect(options.some(text => text.includes("fresh history"))).toBe(true);
+			expect(options.some(text => text.includes("stale history"))).toBe(false);
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+	test("late body chunks keep bottom follow and restore the saved anchor without manual scrolling", async () => {
+		const { context, page } = await fixture();
+		try {
+			await select(page);
+			const filler = (index: number) => ({
+				id: `m${index}`,
+				role: "user" as const,
+				text: `anchor marker ${index}\n` + "filler line\n".repeat(18),
+			});
+			const messages: DesktopSession["messages"] = Array.from({ length: 12 }, (_, index) => filler(index));
+			messages.splice(2, 0, { id: "late-bottom", role: "assistant", text: "", bodyRef: { sessionId: "a", secretEpoch: 0, chunks: ["bottom"] } });
+			messages.splice(9, 0, { id: "late-anchor", role: "assistant", text: "", bodyRef: { sessionId: "a", secretEpoch: 0, chunks: ["anchor"] } });
+			await page.evaluate(session => window.fixture.emit({ type: "session", session }), responseSession({ messages }));
+			await page.waitForFunction(() => window.fixture.requests().filter(request => request.method === "message.body").length >= 2);
+			const bodyCall = async (messageId: string) => {
+				await page.waitForFunction(id => window.fixture.requests().some(request => request.method === "message.body" && request.params?.messageId === id), {}, messageId);
+				return page.evaluate(id => window.fixture.requests().find(request => request.method === "message.body" && request.params?.messageId === id)!, messageId);
+			};
+			const bottomCall = await bodyCall("late-bottom");
+			const anchorCall = await bodyCall("late-anchor");
+			const conversationAtBottom = () => page.waitForFunction(() => {
+				const node = document.querySelector(".conversation");
+				if (!node) return false;
+				return node.scrollHeight - node.clientHeight > 100 && node.scrollHeight - node.clientHeight - node.scrollTop < 1;
+			}, { polling: "raf", timeout: DIAGNOSTIC_TIMEOUT_MS });
+			await conversationAtBottom();
+			// The late body mounts a brand-new article above the viewport; follow must reach the new bottom.
+			await page.evaluate(({ id, text }) => window.fixture.emit({ type: "response", id, ok: true, result: { text } }), {
+				id: bottomCall.id,
+				text: JSON.stringify({ text: "late bottom body\n".repeat(240) }),
+			});
+			await page.waitForFunction(() => document.querySelector(".conversation")?.textContent?.includes("late bottom body"), { timeout: DIAGNOSTIC_TIMEOUT_MS });
+			await conversationAtBottom();
+			// Read a later message, then let an earlier late body insert above it.
+			const saved = await page.evaluate(() => {
+				const node = document.querySelector(".conversation")!;
+				const target = [...node.querySelectorAll<HTMLElement>(".message")]
+					.find(message => message.textContent?.includes("anchor marker 8"))!;
+				// Keep marker 8 as the first visible message, with a positive offset to restore.
+				node.scrollTop += target.getBoundingClientRect().top - node.getBoundingClientRect().top - 8;
+				node.dispatchEvent(new Event("scroll"));
+				const top = node.getBoundingClientRect().top + node.clientTop;
+				return { top: node.scrollTop, offset: target.getBoundingClientRect().top - top };
+			});
+			await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
+			await page.evaluate(({ id, text }) => window.fixture.emit({ type: "response", id, ok: true, result: { text } }), {
+				id: anchorCall.id,
+				text: JSON.stringify({ text: "late anchor body\n".repeat(240) }),
+			});
+			await page.waitForFunction(() => document.querySelector(".conversation")?.textContent?.includes("late anchor body"), { timeout: DIAGNOSTIC_TIMEOUT_MS });
+			await page.waitForFunction(saved => {
+				const node = document.querySelector(".conversation");
+				const target = node && [...node.querySelectorAll<HTMLElement>(".message")]
+					.find(message => message.textContent?.includes("anchor marker 8"));
+				if (!node || !target) return false;
+				const top = node.getBoundingClientRect().top + node.clientTop;
+				return Math.abs(target.getBoundingClientRect().top - top - saved.offset) < 1;
+			}, { polling: "raf", timeout: DIAGNOSTIC_TIMEOUT_MS }, saved);
+			expect(saved.offset).toBeGreaterThan(0);
+		} finally { await closeFixture(context, page); }
+	}, 30000);
 	test("response copy reads the entire canonical answer once, excludes reasoning/tools, and registers clipboard during the click", async () => {
 		const { context, page } = await fixture();
 		try {
@@ -1687,11 +1987,14 @@ suite("mounted Session work", () => {
 				const conversation = document.querySelector(".conversation")!.getBoundingClientRect();
 				const composer = document.querySelector(".composer")!.getBoundingClientRect();
 				const overlaps = (other: DOMRect) => card.left < other.right && card.right > other.left && card.top < other.bottom && card.bottom > other.top;
-				return { conversationOverlap: overlaps(conversation), composerOverlap: overlaps(composer), height: card.height, viewport: innerHeight };
+				return { conversationOverlap: overlaps(conversation), composerOverlap: overlaps(composer), conversationRight: conversation.right, composerRight: composer.right, cardLeft: card.left, height: card.height, viewport: innerHeight };
 			});
 			expect(bounds.conversationOverlap).toBe(false);
 			expect(bounds.composerOverlap).toBe(false);
+			expect(bounds.conversationRight).toBeLessThanOrEqual(bounds.cardLeft);
+			expect(bounds.composerRight).toBeLessThanOrEqual(bounds.cardLeft);
 			expect(bounds.height).toBeLessThan(bounds.viewport / 2);
+			await saveUiProof(page, "session-work-wide-open.png");
 			const updated = workActivity("a");
 			if (updated.available) updated.tasks[0]!.id = "task-a-updated";
 			await page.evaluate(activity => { window.fixture.setActivity("a", activity); window.fixture.emit({ type: "activity", update: { sessionId: "a", revision: 101, activity } }); }, updated);
@@ -1701,6 +2004,7 @@ suite("mounted Session work", () => {
 			expect(await page.$('.session-work-header button')).toBeNull();
 			await page.click('.toolbar button[aria-label="Session work"]');
 			await page.waitForSelector(".session-work-card", { hidden: true });
+			await saveUiProof(page, "session-work-wide-closed.png");
 			await page.evaluate(activity => window.fixture.emit({ type: "activity", update: { sessionId: "a", revision: 102, activity } }), updated);
 			expect(await page.$(".session-work-card")).toBeNull();
 			await select(page, 1);
@@ -1726,8 +2030,16 @@ suite("mounted Session work", () => {
 		} finally { await closeFixture(context, page); }
 	}, 30000);
 
-	test("keeps the narrow card nonmodal and closes nested detail before work without losing draft or queue", async () => {
+	test("keeps the narrow card as a top-right overlay and closes nested detail before work without losing draft or queue", async () => {
 		const { context, page } = await fixture();
+		const conversationBounds = () =>
+			page.evaluate(() => {
+				const rect = (selector: string) => {
+					const box = document.querySelector(selector)!.getBoundingClientRect();
+					return { left: box.left, top: box.top, right: box.right, bottom: box.bottom, width: box.width, height: box.height };
+				};
+				return { conversation: rect(".conversation"), composer: rect(".composer") };
+			});
 		try {
 			await select(page);
 			await page.click('.toolbar button[aria-label="Session work"]');
@@ -1737,7 +2049,7 @@ suite("mounted Session work", () => {
 			expect(await page.$('.session-work-header button')).toBeNull();
 			await page.click('.toolbar button[aria-label="Session work"]');
 			await page.waitForSelector(".session-work-card", { hidden: true });
-			await page.evaluate(({ activity, session }) => { window.fixture.setActivity("a", activity); window.fixture.emit({ type: "session", session }); window.fixture.emit({ type: "activity", update: { sessionId: "a", revision: 100, activity } }); }, { activity: workActivity("a"), session: responseSession({ queued: [{ id: "queued-work", text: "keep queued work", deliverAs: "steer", cancelable: true }] }) });
+			await page.evaluate(({ activity, session }) => { window.fixture.setActivity("a", activity); window.fixture.emit({ type: "session", session }); window.fixture.emit({ type: "activity", update: { sessionId: "a", revision: 100, activity } }); }, { activity: workActivity("a"), session: responseSession({ queued: [{ id: "queued-work", text: "keep queued work", deliverAs: "steer", cancelable: true }], messages: responseSession().messages.map(message => ({ ...message, truncated: false })) }) });
 			await page.type(".composer textarea", "keep this draft");
 			await page.click('.toolbar button[aria-label="Session work"]');
 			await page.waitForSelector(".session-work-body .activity-actions button");
@@ -1751,24 +2063,161 @@ suite("mounted Session work", () => {
 			await page.waitForSelector("dialog[open]", { hidden: true });
 			expect(await page.$(".session-work-card")).not.toBeNull();
 			expect(await page.$('.session-work-card[aria-modal="true"], .session-work-backdrop')).toBeNull();
-			const narrow = await page.evaluate(() => {
-				const card = document.querySelector(".session-work-card")!.getBoundingClientRect();
-				const conversation = document.querySelector(".conversation")!.getBoundingClientRect();
-				return { bottom: card.bottom, conversationTop: conversation.top, height: card.height, viewport: innerHeight };
+			const heavy = workActivity("a");
+			if (heavy.available) {
+				const base = heavy.tasks[0]!;
+				heavy.tasks = Array.from({ length: 16 }, (_, index) => ({
+					...base,
+					id: `task-a-${index + 1}`,
+					ref: { ...base.ref, key: `task-a-${index + 1}` },
+				}));
+			}
+			await page.evaluate(activity => {
+				window.fixture.setActivity("a", activity);
+				window.fixture.emit({ type: "activity", update: { sessionId: "a", revision: 101, activity } });
+			}, heavy);
+			await page.waitForFunction(() => document.querySelectorAll(".session-work-card .activity-entry").length === 16);
+			const open = await page.evaluate(() => {
+				const rect = (selector: string) => {
+					const box = document.querySelector(selector)!.getBoundingClientRect();
+					return { left: box.left, top: box.top, right: box.right, bottom: box.bottom, width: box.width, height: box.height };
+				};
+				const card = rect(".session-work-card");
+				const conversation = rect(".conversation");
+				const body = rect(".workspace-body");
+				const scroller = document.querySelector(".session-work-body")!;
+				return {
+					card,
+					panel: rect(".session-work-panel"),
+					toolbar: rect(".toolbar"),
+					body,
+					conversation,
+					viewport: { width: innerWidth, height: innerHeight },
+					scroll: { height: scroller.clientHeight, content: scroller.scrollHeight },
+					overlapsConversation: card.left < conversation.right && card.right > conversation.left && card.top < conversation.bottom && card.bottom > conversation.top,
+				};
 			});
-			expect(narrow.bottom).toBeLessThanOrEqual(narrow.conversationTop);
-			expect(narrow.height).toBeLessThan(narrow.viewport / 2);
+			expect(open.card.top).toBeGreaterThanOrEqual(open.toolbar.bottom);
+			expect(open.card.top - open.toolbar.bottom).toBeLessThanOrEqual(24);
+			expect(open.body.right - open.card.right).toBeGreaterThanOrEqual(0);
+			expect(open.body.right - open.card.right).toBeLessThanOrEqual(16);
+			expect(open.card.left).toBeGreaterThanOrEqual(open.body.left);
+			expect(open.card.right).toBeLessThanOrEqual(open.body.right);
+			expect(open.card.width).toBeLessThanOrEqual(Math.min(380, open.body.width - 24) + 0.5);
+			expect(open.panel.height).toBeLessThanOrEqual(Math.ceil(open.viewport.height * 0.3) + 0.5);
+			expect(open.card.height).toBeLessThanOrEqual(Math.ceil(open.viewport.height * 0.3) + 2.5);
+			expect(open.scroll.content).toBeGreaterThan(open.scroll.height);
+			expect(open.overlapsConversation).toBe(true);
+			const openBounds = await conversationBounds();
+			expect(openBounds.conversation).toEqual(open.conversation);
+			await saveUiProof(page, "session-work-narrow-open.png");
 			await page.keyboard.press("Escape");
 			await page.waitForSelector(".session-work-panel", { hidden: true });
+			const closedBounds = await conversationBounds();
+			expect(closedBounds).toEqual(openBounds);
+			await saveUiProof(page, "session-work-narrow-closed.png");
 			expect(await page.$eval(".composer textarea", (el: HTMLTextAreaElement) => el.value)).toBe("keep this draft");
 			expect(await page.$eval(".queued-input", el => el.textContent)).toContain("keep queued work");
 			await page.click('.toolbar button[aria-label="Session work"]');
 			await page.waitForSelector(".session-work-card");
+			expect(await conversationBounds()).toEqual(closedBounds);
 			expect(await page.$("dialog[open]")).toBeNull();
 			expect(await page.$('.session-work-header button')).toBeNull();
 			await page.click('.toolbar button[aria-label="Session work"]');
 			await page.waitForSelector(".session-work-panel", { hidden: true });
+			expect(await conversationBounds()).toEqual(openBounds);
 			expect(await page.evaluate(() => window.fixture.requests().filter(r => r.method === "prompt" || r.method === "queue.cancel"))).toHaveLength(0);
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+
+	test("a narrow work card yields to keyboard focus instead of covering transcript controls", async () => {
+		const { context, page } = await fixture();
+		const work = '.toolbar button[aria-label="Session work"]';
+		const transcriptControl = ".conversation .thinking-disclosure > summary";
+		try {
+			await select(page);
+			await publishResponse(page);
+			await page.setViewport({ width: 390, height: 900 });
+			await page.waitForSelector(".desktop-sidebar[data-floating][inert]");
+			await page.click(work);
+			await page.waitForSelector(".session-work-card");
+			expect(await page.evaluate(selector => {
+				const target = document.querySelector(selector)!.getBoundingClientRect();
+				const hit = document.elementFromPoint(target.left + target.width / 2, target.top + target.height / 2);
+				return !!hit && !!hit.closest(".session-work-card");
+			}, transcriptControl)).toBe(true);
+			await page.focus(transcriptControl);
+			await page.waitForSelector(".session-work-card", { hidden: true });
+			expect(await page.$(".session-work-card")).toBeNull();
+			expect(await page.evaluate(selector => document.activeElement === document.querySelector(selector), transcriptControl)).toBe(true);
+			expect(await page.$('.session-work-card[aria-modal="true"], .session-work-backdrop')).toBeNull();
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+
+	test("an auto-opened narrow work card closes when Tab reaches a covered transcript control", async () => {
+		const { context, page } = await fixture();
+		const work = '.toolbar button[aria-label="Session work"]';
+		try {
+			await select(page);
+			await publishResponse(page);
+			await page.setViewport({ width: 390, height: 900 });
+			await page.waitForSelector(".desktop-sidebar[data-floating][inert]");
+			await page.focus(work);
+			await page.evaluate(activity => window.fixture.emit({ type: "activity", update: { sessionId: "a", revision: 100, activity } }), workActivity("a"));
+			await page.waitForSelector(".session-work-card");
+			let entered = false;
+			for (let index = 0; index < 8; index++) {
+				await page.keyboard.press("Tab");
+				if (await page.evaluate(() => !!document.activeElement?.closest(".conversation-column"))) {
+					entered = true;
+					break;
+				}
+			}
+			expect(entered).toBe(true);
+			await page.waitForSelector(".session-work-card", { hidden: true });
+			expect(await page.$(".session-work-card")).toBeNull();
+			expect(await page.evaluate(() => {
+				const active = document.activeElement as HTMLElement | null;
+				if (!active || active === document.body) return false;
+				const box = active.getBoundingClientRect();
+				const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+				return !(hit && hit.closest(".session-work-card"));
+			})).toBe(true);
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+
+	test("a keyboard-opened narrow work card moves focus into its controls and Escape returns to the toggle", async () => {
+		const { context, page } = await fixture();
+		const work = '.toolbar button[aria-label="Session work"]';
+		try {
+			await select(page);
+			await page.setViewport({ width: 390, height: 900 });
+			await page.waitForSelector(".desktop-sidebar[data-floating][inert]");
+			await page.evaluate(activity => window.fixture.emit({ type: "activity", update: { sessionId: "a", revision: 100, activity } }), workActivity("a"));
+			await page.waitForSelector(".session-work-card .activity-actions button");
+			// The automatic card closes without moving focus, leaving an explicit keyboard open.
+			await page.keyboard.press("Escape");
+			await page.waitForSelector(".session-work-card", { hidden: true });
+			await page.focus(work);
+			await page.keyboard.press("Enter");
+			await page.waitForSelector(".session-work-card .activity-actions button");
+			await page.waitForFunction(() => !!document.activeElement?.closest(".session-work-card"));
+			let reachedAction = false;
+			for (let index = 0; index < 6; index++) {
+				if (await page.evaluate(() => !!document.activeElement?.closest(".session-work-card .activity-actions"))) {
+					reachedAction = true;
+					break;
+				}
+				await page.keyboard.press("Tab");
+			}
+			expect(reachedAction).toBe(true);
+			expect(await page.$(".session-work-card")).not.toBeNull();
+			await page.keyboard.press("Escape");
+			await page.waitForSelector(".session-work-card", { hidden: true });
+			expect(await page.evaluate(() => {
+				const active = document.activeElement;
+				return active instanceof HTMLElement && active.getAttribute("aria-label") === "Session work" && active.closest(".toolbar") !== null;
+			})).toBe(true);
 		} finally { await closeFixture(context, page); }
 	}, 30000);
 });
@@ -2887,7 +3336,7 @@ suite("mounted composer delivery recovery", () => {
 		}
 	}, 30000);
 
-	test("a narrow window keeps the sidebar rail and its context menu behind one Escape at a time", async () => {
+	test("a narrow window hides the sidebar, previews it from the edge, and closes its layers one Escape at a time", async () => {
 		const { context, page } = await fixture();
 		try {
 			await page.setViewport({ width: 700, height: 900 });
@@ -2916,24 +3365,153 @@ suite("mounted composer delivery recovery", () => {
 					},
 				});
 			});
-			await page.waitForSelector(".desktop-sidebar[data-compact] .project-heading");
+			await page.waitForSelector(".desktop-sidebar[data-floating][inert]");
 			expect(await page.$(".mobile-only, dialog.sidebar-drawer")).toBeNull();
+			expect(await page.$(".toolbar .sidebar-toggle")).not.toBeNull();
+			// Hovering the left edge previews the hidden sidebar.
+			await page.mouse.move(400, 300);
+			await page.mouse.move(3, 300);
+			await page.waitForSelector(".desktop-sidebar[data-preview]:not([inert])");
 			await page.evaluate(() => {
 				const heading = document.querySelector(".desktop-sidebar .project-heading") as HTMLElement | null;
 				heading?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 40, clientY: 120 }));
 			});
 			await page.waitForSelector(".context-menu");
 			expect(await page.evaluate(() => document.querySelectorAll(".context-menu").length)).toBe(1);
-			// One Escape dismisses only the menu; the rail stays.
+			// One Escape dismisses only the menu; the preview stays.
 			await page.keyboard.press("Escape");
 			await page.waitForFunction(() => !document.querySelector(".context-menu"));
-			expect(await page.$(".desktop-sidebar[data-compact]")).not.toBeNull();
-			// A dialog over the rail owns Escape and closes alone.
+			expect(await page.$(".desktop-sidebar[data-preview]:not([inert])")).not.toBeNull();
+			// A second Escape closes the preview and returns focus to the toolbar toggle.
+			await page.keyboard.press("Escape");
+			await page.waitForSelector(".desktop-sidebar[data-floating][inert]");
+			expect(await page.evaluate(() => {
+				const active = document.activeElement;
+				return active instanceof HTMLElement && active.classList.contains("sidebar-toggle") && active.closest(".toolbar") !== null;
+			})).toBe(true);
+			// Clicking the toolbar toggle pins the sidebar in place.
+			await page.click(".toolbar .sidebar-toggle");
+			await page.waitForSelector(".desktop-sidebar:not([data-floating]):not([inert])");
+			expect(await page.$(".toolbar .sidebar-toggle")).toBeNull();
+			// A dialog over the pinned sidebar owns Escape and closes alone.
 			await page.click('button[aria-label="Settings"]');
 			await page.waitForSelector("dialog[open] .settings-tabs");
 			await page.keyboard.press("Escape");
 			await page.waitForFunction(() => document.querySelector("dialog[open]") === null);
-			expect(await page.$(".desktop-sidebar[data-compact]")).not.toBeNull();
+			expect(await page.$(".desktop-sidebar:not([data-floating]):not([inert])")).not.toBeNull();
+		} finally {
+			await closeFixture(context, page);
+		}
+	}, 30000);
+
+	test("closing Settings opened from the narrow sidebar preview restores focus to its live trigger", async () => {
+		const { context, page } = await fixture();
+		try {
+			await page.setViewport({ width: 700, height: 900 });
+			await page.waitForSelector(".desktop-sidebar[data-floating][inert]");
+			await page.mouse.move(400, 300);
+			await page.mouse.move(3, 300);
+			await page.waitForSelector(".desktop-sidebar[data-preview]:not([inert])");
+			await waitForUiSettled(page);
+			await page.click('.desktop-sidebar button[aria-label="Settings"]');
+			await page.waitForSelector("dialog[open] .settings-tabs");
+			expect(await page.$(".desktop-sidebar[data-preview]:not([inert])")).not.toBeNull();
+			await page.keyboard.press("Escape");
+			await page.waitForFunction(() => document.querySelector("dialog[open]") === null);
+			expect(await page.evaluate(() => {
+				const active = document.activeElement;
+				return (
+					active instanceof HTMLElement &&
+					active.getAttribute("aria-label") === "Settings" &&
+					!!active.closest(".desktop-sidebar") &&
+					!active.closest("[inert]")
+				);
+			})).toBe(true);
+			expect(await page.$(".desktop-sidebar[data-preview]:not([inert])")).not.toBeNull();
+			// Escape closes the preview after the dialog has consumed its own Escape.
+			await page.keyboard.press("Escape");
+			await page.waitForSelector(".desktop-sidebar[data-floating][inert]");
+			expect(await page.evaluate(() => {
+				const active = document.activeElement;
+				return active instanceof HTMLElement && active.classList.contains("sidebar-toggle") && active.closest(".toolbar") !== null;
+			})).toBe(true);
+		} finally {
+			await closeFixture(context, page);
+		}
+	}, 30000);
+
+	test("closing Settings restores focus to its trigger when pointer activation left focus elsewhere", async () => {
+		const { context, page } = await fixture();
+		try {
+			await page.setViewport({ width: 700, height: 900 });
+			await page.waitForSelector(".desktop-sidebar[data-floating][inert]");
+			await page.mouse.move(400, 300);
+			await page.mouse.move(3, 300);
+			await page.waitForSelector(".desktop-sidebar[data-preview]:not([inert])");
+			await waitForUiSettled(page);
+			// WebKit does not focus a button on pointer activation. A programmatic click mirrors
+			// that path while focus stays outside the trigger.
+			const activated = await page.evaluate(() => {
+				const button = document.querySelector<HTMLButtonElement>(
+					'.desktop-sidebar button[aria-label="Settings"]',
+				);
+				if (!button) return null;
+				if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+				const focusedBefore = document.activeElement === button;
+				button.click();
+				return { focusedBefore, focusedAfter: document.activeElement === button };
+			});
+			expect(activated).toEqual({ focusedBefore: false, focusedAfter: false });
+			await page.waitForSelector("dialog[open] .settings-tabs");
+			await page.keyboard.press("Escape");
+			await page.waitForFunction(() => document.querySelector("dialog[open]") === null);
+			expect(
+				await page.evaluate(() => {
+					const active = document.activeElement;
+					const trigger = document.querySelector('.desktop-sidebar button[aria-label="Settings"]');
+					return {
+						activeIsTrigger: active === trigger,
+						hidden: !!trigger?.closest("[inert]"),
+						visible: active instanceof HTMLElement && active.getClientRects().length > 0,
+					};
+				}),
+			).toEqual({ activeIsTrigger: true, hidden: false, visible: true });
+		} finally {
+			await closeFixture(context, page);
+		}
+	}, 30000);
+
+	test("closing Settings falls back to the toolbar sidebar toggle when its trigger becomes hidden", async () => {
+		const { context, page } = await fixture();
+		try {
+			await page.evaluate(() => localStorage.setItem("gjc.desktop.sidebar-compact", "true"));
+			await page.reload();
+			await page.waitForSelector('.desktop-sidebar button[aria-label="Settings"]:not([disabled])');
+			await page.waitForSelector(".desktop-sidebar[data-floating][inert]");
+			await page.mouse.move(400, 300);
+			await page.mouse.move(3, 300);
+			await page.waitForSelector(".desktop-sidebar[data-preview]:not([inert])");
+			await waitForUiSettled(page);
+			await page.evaluate(() => {
+				if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+				document.querySelector<HTMLButtonElement>('.desktop-sidebar button[aria-label="Settings"]')?.click();
+			});
+			await page.waitForSelector("dialog[open] .settings-tabs");
+			// Crossing into the narrow layout closes the preview while the dialog stays open.
+			await page.setViewport({ width: 700, height: 900 });
+			await page.waitForSelector(".desktop-sidebar[data-floating][inert]");
+			await page.keyboard.press("Escape");
+			await page.waitForFunction(() => document.querySelector("dialog[open]") === null);
+			expect(
+				await page.evaluate(() => {
+					const active = document.activeElement;
+					return (
+						active instanceof HTMLElement &&
+						active.classList.contains("sidebar-toggle") &&
+						active.closest(".toolbar") !== null
+					);
+				}),
+			).toBe(true);
 		} finally {
 			await closeFixture(context, page);
 		}
@@ -4288,21 +4866,19 @@ suite("mounted composer delivery recovery", () => {
 			await page.reload();
 			await page.waitForFunction(() => document.querySelectorAll(".conversation-column > .recovery-card").length === 3);
 			// A 656 px column (the reviewed width), the minimum 720 px window (456 px beside the open sidebar),
-			// and a 390 px window, where the open sidebar leaves the column 126 px.
+			// and a 390 px window, where the pinned sidebar leaves the column 126 px.
 			for (const [width, columnWidth] of [[920, 656], [720, 456], [390, 126]] as const) {
 				const wasNarrow = await page.evaluate(() => window.matchMedia("(max-width: 719px)").matches);
 				await page.setViewport({ width, height: 900 });
-				// Crossing below 720 px collapses the sidebar to its rail, but only once the shell's media
-				// listener runs, a frame or more after the viewport changes. Until then the still-open
-				// sidebar already leaves the column at this viewport's width, so a check made in that gap
-				// passes and the collapse can land just before the measurement below. Wait for the collapse
-				// first, so what is measured is the settled layout.
-				if (width < 720 && !wasNarrow) await page.waitForSelector(".desktop-sidebar[data-compact]");
-				// This case measures the tightest column, beside the open sidebar, so keep reopening the
-				// sidebar (as a user would) until the column has this viewport's width.
+				// Crossing below 720 px hides the sidebar, but only once the shell's media listener runs,
+				// a frame or more after the viewport changes. Wait for the hidden sidebar first, so what is
+				// measured is the settled layout.
+				if (width < 720 && !wasNarrow) await page.waitForSelector(".desktop-sidebar[data-floating][inert]");
+				// This case measures the tightest column, beside the pinned sidebar, so click the toolbar
+				// toggle until the sidebar is open and the column has this viewport's width.
 				await page.waitForFunction(
 					expected => {
-						document.querySelector<HTMLButtonElement>('button[aria-label="Expand sidebar"]')?.click();
+						document.querySelector<HTMLButtonElement>('.toolbar .sidebar-toggle')?.click();
 						return (
 							Math.round(document.querySelector(".conversation-column")!.getBoundingClientRect().width) === expected
 						);

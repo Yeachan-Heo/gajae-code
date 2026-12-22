@@ -149,28 +149,13 @@ p, h1, h2, h3, button, label, small, summary, .message-text { word-break: keep-a
 .session-menu-trigger { display: grid; place-items: center; flex: none; width: 26px; height: 26px; margin-right: 3px; padding: 0; color: var(--muted); border: 0; border-radius: var(--radius-xs); background: transparent; }
 .session-menu-trigger:is(:hover, :focus-visible, [aria-expanded=true]) { color: var(--text); background: var(--surface); }
 .session-star { flex: none; color: var(--accent); fill: currentColor; }
-.desktop-sidebar[data-compact] :is(.session-menu-trigger, .session-star) { display: none; }
-.project-initials, .compact-more { display: none; }
-/* A compact sidebar remains a navigation rail, never a hidden drawer: narrow windows collapse
-   to it automatically and its toggle still expands the full sidebar in place. */
-.desktop-sidebar[data-compact] { width: 64px; flex-basis: 64px; padding-inline: 6px; }
-.desktop-sidebar[data-compact] .sidebar-label,
-.desktop-sidebar[data-compact] .project-heading > h2,
-.desktop-sidebar[data-compact] .project-heading > .button:not(.project-toggle),
-.desktop-sidebar[data-compact] .project-toggle > svg,
-.desktop-sidebar[data-compact] .path,
-.desktop-sidebar[data-compact] .session-title { display: none; }
-.desktop-sidebar[data-compact] .sidebar-heading,
-.desktop-sidebar[data-compact] .sidebar-heading strong,
-.desktop-sidebar[data-compact] .project-heading { justify-content: center; }
-.desktop-sidebar[data-compact] .sidebar-heading strong { gap: 0; }
-.desktop-sidebar[data-compact] .project-initials { display: inline; }
-.desktop-sidebar[data-compact] .project-toggle { width: 100%; height: 32px; font-size: 0.8125rem; font-weight: 600; }
-.desktop-sidebar[data-compact] .session-select { justify-content: center; min-height: 32px; padding: 8px; }
-.desktop-sidebar[data-compact] .compact-more { display: block; }
-.desktop-sidebar[data-compact] footer { flex-direction: column; align-items: center; }
-.desktop-sidebar[data-compact] footer > .button { width: 36px; padding-inline: 0; }
-.desktop-sidebar[data-compact] .sidebar-toggle { margin-left: 0; }
+.sidebar-slot { flex: none; }
+.sidebar-slot[data-floating] { position: fixed; inset: 0 auto 0 0; width: 8px; z-index: 20; }
+/* Keep the pointer over the slot even while the panel is still sliding into place. */
+.sidebar-slot[data-preview] { width: 264px; }
+.desktop-sidebar { height: 100%; }
+.desktop-sidebar[data-floating] { transform: translateX(-100%); transition: transform 180ms ease-out; }
+.desktop-sidebar[data-preview] { transform: translateX(0); box-shadow: var(--shadow-soft); }
 .sidebar-heading, .project-heading, .toolbar, .modal header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .project-heading { justify-content: flex-start; }
 .sidebar-heading { padding: 4px; }
@@ -456,7 +441,8 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .toolbar .review-toggle[aria-pressed="true"], .toolbar .session-work-toggle[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 22%, var(--surface)); color: var(--accent); border-color: var(--accent); }
 .session-work-toggle .activity-badge { position: absolute; top: -6px; right: -6px; padding: 1px 5px; pointer-events: none; }
 @media (max-width: 1099px) {
-	.workspace-body { flex-direction: column; }
+	.workspace-body { flex-direction: column; position: relative; }
+	.workspace-body > .session-work-card { position: absolute; top: 0; right: 0; z-index: 3; box-shadow: var(--shadow-soft); }
 	.session-work-card, .review-card { order: -1; flex: none; align-self: flex-end; width: min(380px, calc(100% - 24px)); margin: 12px; }
 	.session-work-card .session-work-panel, .review-card .review-card-panel { max-height: 30dvh; }
 }
@@ -1213,7 +1199,6 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .connection-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border: 1px solid var(--border-soft); border-radius: var(--radius-pill); color: var(--muted); font-size: 0.6875rem; font-weight: 500; line-height: 1.4; vertical-align: 0.15em; white-space: nowrap; }
 .connection-badge svg, .connection-mark svg { width: 0.75rem; height: 0.75rem; }
 .connection-mark { flex: none; display: inline-flex; color: var(--muted); }
-.desktop-sidebar[data-compact] .connection-mark { display: none; }
 .release-confirmation p { word-break: keep-all; overflow-wrap: anywhere; }
 @media (max-width: 480px) {
 	.connection-notice-action { flex: 1 1 100%; width: 100%; }
