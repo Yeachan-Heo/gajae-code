@@ -8,7 +8,8 @@
 //! when the session started, then walk every
 //! component with `openat(..., O_NOFOLLOW)`. The final read or write uses
 //! descriptors from that walk, so a symlink anywhere below the root fails the
-//! operation instead of redirecting it.
+//! operation instead of redirecting it; an unlink removes a final symlink
+//! itself without following it.
 //!
 //! Errors carry a stable `confine:<reason>` prefix that the TypeScript caller
 //! maps to filesystem error codes.
@@ -71,6 +72,10 @@ pub fn confined_write_file_atomic(
 
 /// Remove the file `relative` beneath `root` through the pinned parent
 /// descriptor.
+///
+/// A symlink at a parent component fails the operation. A symlink at the final
+/// component is removed itself and never followed, so its target, inside the
+/// root or not, is left untouched.
 #[napi]
 pub fn confined_unlink(root: String, root_id: String, relative: String) -> Result<()> {
 	#[cfg(unix)]
@@ -487,10 +492,8 @@ mod unix {
 	pub fn unlink(root: &str, root_id: &str, relative: &str) -> Result<(), ConfineError> {
 		let (parents, leaf) = split_leaf(relative)?;
 		let dir = walk_parents(open_root(root, root_id)?, &parents, false)?;
-		match file_type(&lstat_at(&dir, &leaf)?) {
-			libc::S_IFLNK => return Err(ConfineError::Escape),
-			libc::S_IFDIR => return Err(ConfineError::IsDirectory),
-			_ => {},
+		if file_type(&lstat_at(&dir, &leaf)?) == libc::S_IFDIR {
+			return Err(ConfineError::IsDirectory);
 		}
 		// SAFETY: dir is live and leaf is NUL-terminated. unlinkat removes the
 		// entry itself and never follows a symlink at the final component.
@@ -965,7 +968,7 @@ mod tests {
 	}
 
 	#[test]
-	fn unlink_and_mkdir_all_reject_final_and_ancestor_symlinks() {
+	fn unlink_removes_a_final_symlink_itself_and_mkdir_all_rejects_symlink_ancestors() {
 		let root = Root::new();
 		let root_id = root.id();
 		let regular = root.path().join("regular.txt");
@@ -973,13 +976,25 @@ mod tests {
 		unix::unlink(root.str(), &root_id, "regular.txt").expect("unlink regular file");
 		assert!(!regular.exists());
 
-		let outside = root.path().join("outside.txt");
+		let outside = std::env::temp_dir().join(format!(
+			"gjc-confine-unlink-target-{}",
+			root.path().file_name().unwrap().to_string_lossy()
+		));
 		fs::write(&outside, "outside").expect("write outside");
 		symlink(&outside, root.path().join("link.txt")).expect("create final symlink");
-		let err =
-			unix::unlink(root.str(), &root_id, "link.txt").expect_err("final symlink rejection");
+		unix::unlink(root.str(), &root_id, "link.txt").expect("remove the final symlink");
+		assert!(root.path().join("link.txt").symlink_metadata().is_err());
+		assert_eq!(fs::read_to_string(&outside).expect("the link target is not followed"), "outside");
+		fs::remove_file(&outside).expect("remove outside target");
+
+		let inner = root.path().join("inner");
+		fs::create_dir(&inner).expect("create inner dir");
+		fs::write(inner.join("kept.txt"), "kept").expect("write kept");
+		symlink(&inner, root.path().join("inner-link")).expect("create dir symlink ancestor");
+		let err = unix::unlink(root.str(), &root_id, "inner-link/kept.txt")
+			.expect_err("symlink ancestor rejection");
 		assert!(reason(err).contains("confine:escape"));
-		assert!(root.path().join("link.txt").symlink_metadata().is_ok());
+		assert!(inner.join("kept.txt").exists());
 
 		unix::mkdir_all(root.str(), &root_id, "a/b/c").expect("mkdir_all");
 		assert!(root.path().join("a/b/c").is_dir());

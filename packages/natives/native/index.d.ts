@@ -1098,6 +1098,10 @@ export declare function confinedSandboxKill(inside: string, outside: string): nu
 /**
  * Remove the file `relative` beneath `root` through the pinned parent
  * descriptor.
+ *
+ * A symlink at a parent component fails the operation. A symlink at the final
+ * component is removed itself and never followed, so its target, inside the
+ * root or not, is left untouched.
  */
 export declare function confinedUnlink(root: string, rootId: string, relative: string): void
 
