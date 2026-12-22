@@ -28475,7 +28475,9 @@ export class AgentSession {
 		const finalRoleSettings = {
 			getModelRole: (target: string) => finalRoles[target],
 		};
-		// Use the same alias intent the role's actual consumer applies after publication.
+		// Use the same alias intent and resolution context (no session affinity) the role's
+		// actual consumer applies after publication. Session stickiness can pick a provider
+		// variant that the consumer would resolve differently, so it must not decide equivalence.
 		const aliasIntent = this.hasSessionAgentModelOverride(role)
 			? undefined
 			: this.#persistedModelProfileAliasIntent(role);
@@ -28484,7 +28486,6 @@ export class AgentSession {
 				settings: finalRoleSettings,
 				matchPreferences,
 				modelRegistry: this.#modelRegistry,
-				sessionId: this.sessionId,
 				credentialSessionId: this.credentialSessionId,
 				...(aliasIntent ?? {}),
 			});
@@ -28497,10 +28498,22 @@ export class AgentSession {
 				(!left.explicitThinkingLevel || left.thinkingLevel === right.thinkingLevel)
 			);
 		};
+		// Preserve unresolved selector members for the equivalence check: an alias that does
+		// not resolve against the current role map is still meaningful fallback intent.
+		const expandMembers = (selector: ModelSelectorValue): string[] | undefined => {
+			const members: string[] = [];
+			for (const pattern of normalizeModelSelectorValue(selector)) {
+				const expanded = resolveConfiguredModelPatterns([pattern], finalRoleSettings);
+				if (expanded.length === 0) return undefined;
+				members.push(...expanded);
+			}
+			return members;
+		};
+		const runtimeMembers = expandMembers(value);
+		const durableMembers = expandMembers(durable);
+		if (!runtimeMembers || !durableMembers || runtimeMembers.length === 0) return value;
 		if (!sameResolution(resolveValue(value), resolveValue(durable))) return value;
-		const runtimeMembers = resolveConfiguredModelPatterns(value, finalRoleSettings);
-		const durableMembers = resolveConfiguredModelPatterns(durable, finalRoleSettings);
-		if (runtimeMembers.length === 0 || runtimeMembers.length !== durableMembers.length) return value;
+		if (runtimeMembers.length !== durableMembers.length) return value;
 		for (let index = 0; index < runtimeMembers.length; index++) {
 			if (!sameResolution(resolveValue(runtimeMembers[index]!), resolveValue(durableMembers[index]!))) return value;
 		}

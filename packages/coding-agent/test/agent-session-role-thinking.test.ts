@@ -444,6 +444,57 @@ describe("AgentSession role model thinking behavior", () => {
 		expect(sessionSettings.getModelRole("slow")).toBe("alpha/org/conflict-model");
 	});
 
+	it("retains a runtime provider pin when sticky affinity disagrees with provider ranking", async () => {
+		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const nextModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
+		const alphaModel = createMockModel({ id: "claude-sonnet-4-5", provider: "alpha" });
+		const betaModel = createMockModel({ id: "claude-sonnet-4-5", provider: "beta" });
+		await createSession({
+			initialModelId: defaultModel.id,
+			initialThinkingLevel: Effort.High,
+			modelRoles: { slow: "claude-sonnet-4-5" },
+		});
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([defaultModel, nextModel, alphaModel, betaModel]);
+		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		vi.spyOn(modelRegistry, "resolveCanonicalModel").mockImplementation((canonicalId, options) => {
+			if (canonicalId !== "claude-sonnet-4-5") return undefined;
+			return options?.sessionId === session.sessionId ? alphaModel : betaModel;
+		});
+		sessionSettings.override("modelRoles", {
+			default: `${defaultModel.provider}/${defaultModel.id}`,
+			slow: `${alphaModel.provider}/${alphaModel.id}`,
+			fast: `${nextModel.provider}/${nextModel.id}`,
+		});
+
+		const result = await session.cycleRoleModels(["default", "fast"]);
+
+		expect(result?.role).toBe("fast");
+		expect(sessionSettings.getModelRole("slow")).toBe(`${alphaModel.provider}/${alphaModel.id}`);
+		expect(session.resolveRoleModelWithThinking("slow").model?.provider).toBe("alpha");
+	});
+
+	it("retains a runtime role selector when an unresolved alias member is present", async () => {
+		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const slowModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
+		const fastModel = getAnthropicModelOrThrow("claude-opus-4-5");
+		await createSession({
+			initialModelId: defaultModel.id,
+			initialThinkingLevel: Effort.High,
+			modelRoles: { slow: `${slowModel.provider}/${slowModel.id}` },
+		});
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([defaultModel, slowModel, fastModel]);
+		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		sessionSettings.override("modelRoles", {
+			slow: ["pi/default", `${slowModel.provider}/${slowModel.id}`],
+			fast: `${fastModel.provider}/${fastModel.id}`,
+		});
+
+		const result = await session.cycleRoleModels(["slow", "fast"]);
+
+		expect(result?.role).toBe("fast");
+		expect(sessionSettings.getModelRole("slow")).toEqual(["pi/default", `${slowModel.provider}/${slowModel.id}`]);
+	});
+
 	it("rejects a role cycle when a newer durable profile wins during credential lookup", async () => {
 		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
 		const slowModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
