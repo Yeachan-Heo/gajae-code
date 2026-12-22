@@ -109,7 +109,7 @@ pub fn confined_mkdir_all(root: String, root_id: String, relative: String) -> Re
 #[cfg(all(test, unix))]
 pub(crate) use unix::set_before_exchange_hook;
 #[cfg(unix)]
-pub(crate) use unix::{discard_staged, file_identity, publish_staged};
+pub(crate) use unix::{cleanup_staging_dir, discard_staged, file_identity, publish_staged};
 
 #[cfg(unix)]
 mod unix {
@@ -532,6 +532,46 @@ mod unix {
 		walk_parents(open_root(root, root_id)?, &components(relative)?, true).map(drop)
 	}
 
+	/// Create an owner-only, ACL-stripped private staging directory beneath
+	/// `parent`. A named stage inside a shared parent can inherit a read ACE
+	/// that the target denies, so macOS staging must stay in a non-searchable
+	/// location until the target ACL is installed.
+	fn create_private_stage_dir(parent: &Fd) -> Result<(Fd, CString), ConfineError> {
+		for _ in 0..TEMP_CREATE_ATTEMPTS {
+			let nanos = SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.map_or(0, |elapsed| elapsed.as_nanos());
+			let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+			let name = c_name(
+				format!(".gjc-confine-stage-{}-{nanos:x}-{counter}", std::process::id()).as_bytes(),
+			)?;
+			// SAFETY: parent is live and name is NUL-terminated.
+			if unsafe { libc::mkdirat(parent.0, name.as_ptr(), 0o700) } != 0 {
+				let err = io::Error::last_os_error();
+				if err.raw_os_error() == Some(libc::EEXIST) {
+					continue;
+				}
+				return Err(classify(err));
+			}
+			let dir = open_dir_at(parent, &name)?;
+			FileAcl::clear_inherited(dir.0).map_err(ConfineError::Io)?;
+			// SAFETY: dir is live; ensure the private directory stays owner-only.
+			if unsafe { libc::fchmod(dir.0, 0o700) } != 0 {
+				return Err(last_os_error());
+			}
+			return Ok((dir, name));
+		}
+		Err(ConfineError::Io(io::Error::from_raw_os_error(libc::EEXIST)))
+	}
+
+	fn remove_stage_dir(parent: &Fd, name: &CString) {
+		// SAFETY: parent is live and name is NUL-terminated. AT_REMOVEDIR removes
+		// only an empty directory and never follows a symlink.
+		unsafe {
+			libc::unlinkat(parent.0, name.as_ptr(), libc::AT_REMOVEDIR);
+		}
+	}
+
 	fn temp_name(leaf: &CString) -> Result<CString, ConfineError> {
 		let nanos = SystemTime::now()
 			.duration_since(UNIX_EPOCH)
@@ -669,10 +709,15 @@ mod unix {
 	}
 
 	#[cfg(target_os = "linux")]
-	fn rename_noreplace(dir: &Fd, from: &CString, to: &CString) -> Result<(), ConfineError> {
-		// SAFETY: dir is live and both names are NUL-terminated entries of it.
+	fn rename_noreplace_across(
+		from_dir: &Fd,
+		from: &CString,
+		to_dir: &Fd,
+		to: &CString,
+	) -> Result<(), ConfineError> {
+		// SAFETY: both directories are live and both names are NUL-terminated.
 		if unsafe {
-			libc::renameat2(dir.0, from.as_ptr(), dir.0, to.as_ptr(), libc::RENAME_NOREPLACE)
+			libc::renameat2(from_dir.0, from.as_ptr(), to_dir.0, to.as_ptr(), libc::RENAME_NOREPLACE)
 		} != 0
 		{
 			return Err(rename_flags_error());
@@ -681,10 +726,16 @@ mod unix {
 	}
 
 	#[cfg(target_os = "linux")]
-	fn rename_exchange(dir: &Fd, from: &CString, to: &CString) -> Result<(), ConfineError> {
-		// SAFETY: dir is live and both names are NUL-terminated entries of it.
-		if unsafe { libc::renameat2(dir.0, from.as_ptr(), dir.0, to.as_ptr(), libc::RENAME_EXCHANGE) }
-			!= 0
+	fn rename_exchange(
+		from_dir: &Fd,
+		from: &CString,
+		to_dir: &Fd,
+		to: &CString,
+	) -> Result<(), ConfineError> {
+		// SAFETY: both directories are live and both names are NUL-terminated.
+		if unsafe {
+			libc::renameat2(from_dir.0, from.as_ptr(), to_dir.0, to.as_ptr(), libc::RENAME_EXCHANGE)
+		} != 0
 		{
 			return Err(rename_flags_error());
 		}
@@ -692,10 +743,16 @@ mod unix {
 	}
 
 	#[cfg(target_os = "macos")]
-	fn rename_noreplace(dir: &Fd, from: &CString, to: &CString) -> Result<(), ConfineError> {
-		// SAFETY: dir is live and both names are NUL-terminated entries of it.
-		if unsafe { libc::renameatx_np(dir.0, from.as_ptr(), dir.0, to.as_ptr(), libc::RENAME_EXCL) }
-			!= 0
+	fn rename_noreplace_across(
+		from_dir: &Fd,
+		from: &CString,
+		to_dir: &Fd,
+		to: &CString,
+	) -> Result<(), ConfineError> {
+		// SAFETY: both directories are live and both names are NUL-terminated.
+		if unsafe {
+			libc::renameatx_np(from_dir.0, from.as_ptr(), to_dir.0, to.as_ptr(), libc::RENAME_EXCL)
+		} != 0
 		{
 			return Err(last_os_error());
 		}
@@ -703,10 +760,16 @@ mod unix {
 	}
 
 	#[cfg(target_os = "macos")]
-	fn rename_exchange(dir: &Fd, from: &CString, to: &CString) -> Result<(), ConfineError> {
-		// SAFETY: dir is live and both names are NUL-terminated entries of it.
-		if unsafe { libc::renameatx_np(dir.0, from.as_ptr(), dir.0, to.as_ptr(), libc::RENAME_SWAP) }
-			!= 0
+	fn rename_exchange(
+		from_dir: &Fd,
+		from: &CString,
+		to_dir: &Fd,
+		to: &CString,
+	) -> Result<(), ConfineError> {
+		// SAFETY: both directories are live and both names are NUL-terminated.
+		if unsafe {
+			libc::renameatx_np(from_dir.0, from.as_ptr(), to_dir.0, to.as_ptr(), libc::RENAME_SWAP)
+		} != 0
 		{
 			return Err(last_os_error());
 		}
@@ -714,7 +777,12 @@ mod unix {
 	}
 
 	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-	fn rename_noreplace(_dir: &Fd, _from: &CString, _to: &CString) -> Result<(), ConfineError> {
+	fn rename_noreplace_across(
+		_from_dir: &Fd,
+		_from: &CString,
+		_to_dir: &Fd,
+		_to: &CString,
+	) -> Result<(), ConfineError> {
 		Err(ConfineError::Io(io::Error::new(
 			io::ErrorKind::Unsupported,
 			"conditional exclusive rename is unsupported on this platform",
@@ -722,7 +790,12 @@ mod unix {
 	}
 
 	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-	fn rename_exchange(_dir: &Fd, _from: &CString, _to: &CString) -> Result<(), ConfineError> {
+	fn rename_exchange(
+		_from_dir: &Fd,
+		_from: &CString,
+		_to_dir: &Fd,
+		_to: &CString,
+	) -> Result<(), ConfineError> {
 		Err(ConfineError::Io(io::Error::new(
 			io::ErrorKind::Unsupported,
 			"conditional exchange rename is unsupported on this platform",
@@ -734,12 +807,13 @@ mod unix {
 
 	/// Publish the staged file `staged_id` at `leaf`, which did not exist.
 	fn publish_new(
+		stage_dir: &Fd,
 		dir: &Fd,
 		tmp: &CString,
 		leaf: &CString,
 		staged_id: (u64, u64),
 	) -> Result<(), ConfineError> {
-		rename_noreplace(dir, tmp, leaf)?;
+		rename_noreplace_across(stage_dir, tmp, dir, leaf)?;
 		#[cfg(test)]
 		after_publish();
 		if !names_file(dir, leaf, staged_id) {
@@ -757,6 +831,7 @@ mod unix {
 	/// staged file and the original target are ever moved back or removed: any
 	/// other entry was put there by a concurrent writer and stays where it is.
 	fn publish_replacement(
+		stage_dir: &Fd,
 		dir: &Fd,
 		tmp: &CString,
 		leaf: &CString,
@@ -767,11 +842,11 @@ mod unix {
 		let target_id = stat_identity(&fstat(target)?);
 		#[cfg(test)]
 		before_exchange();
-		rename_exchange(dir, tmp, leaf)?;
+		rename_exchange(stage_dir, tmp, dir, leaf)?;
 		#[cfg(test)]
 		after_publish();
 		let indeterminate = || ConfineError::Indeterminate(tmp.to_string_lossy().into_owned());
-		let displaced_target = names_file(dir, tmp, target_id);
+		let displaced_target = names_file(stage_dir, tmp, target_id);
 		if !names_file(dir, leaf, staged_id) {
 			// Either another writer saved over the published file, or the staging name
 			// was replaced just before the exchange and that entry was published. The
@@ -780,20 +855,24 @@ mod unix {
 			return Err(indeterminate());
 		}
 		if displaced_target {
-			unlink_if_names(dir, tmp, target_id);
+			// The displaced original is inside this operation's private staging
+			// directory, not the shared destination directory.
+			if !unlink_if_names(stage_dir, tmp, target_id) {
+				return Err(indeterminate());
+			}
 			return Ok(());
 		}
 		// The destination was replaced while staging, so the exchange displaced a
 		// concurrent writer's file. Swap it back.
 		#[cfg(test)]
 		before_rollback();
-		if rename_exchange(dir, tmp, leaf).is_err() {
+		if rename_exchange(stage_dir, tmp, dir, leaf).is_err() {
 			return Err(indeterminate());
 		}
-		if !names_file(dir, tmp, staged_id) {
+		if !names_file(stage_dir, tmp, staged_id) {
 			// A later save landed before the swap and was moved to the staging name.
 			// Put it back at the destination; both files are kept.
-			let _ = rename_exchange(dir, tmp, leaf);
+			let _ = rename_exchange(stage_dir, tmp, dir, leaf);
 			return Err(indeterminate());
 		}
 		Err(ConfineError::Io(io::Error::other(
@@ -829,25 +908,62 @@ mod unix {
 		staged: &std::fs::File,
 		target_file: &std::fs::File,
 	) -> io::Result<()> {
-		let (dir, tmp) = sibling_names(parent, tmp)?;
-		let (_, leaf) = sibling_names(parent, target)?;
-		if !names_file(&dir, &tmp, file_identity(staged)?) {
+		let tmp_parent = std::fs::File::open(
+			tmp.parent()
+				.ok_or_else(|| io::Error::other("staging path has no parent"))?,
+		)?;
+		let (stage_dir, tmp_name) = sibling_names(&tmp_parent, tmp)?;
+		let (dir, leaf) = sibling_names(parent, target)?;
+		if !names_file(&stage_dir, &tmp_name, file_identity(staged)?) {
 			return Err(io::Error::other(
 				"staging entry was replaced before publication; refusing to publish a different file",
 			));
 		}
-		publish_replacement(&dir, &tmp, &leaf, &owned_fd(staged)?, &owned_fd(target_file)?).map_err(
-			|err| match err {
-				ConfineError::Io(err) => err,
-				other => io::Error::other(to_napi(other).reason),
-			},
+		publish_replacement(
+			&stage_dir,
+			&dir,
+			&tmp_name,
+			&leaf,
+			&owned_fd(staged)?,
+			&owned_fd(target_file)?,
 		)
+		.map_err(|err| match err {
+			ConfineError::Io(err) => err,
+			other => io::Error::other(to_napi(other).reason),
+		})
 	}
 
 	/// Remove the staged sibling `tmp` only while it still names `staged_id`.
 	pub fn discard_staged(parent: &std::fs::File, tmp: &std::path::Path, staged_id: (u64, u64)) {
-		if let Ok((dir, tmp)) = sibling_names(parent, tmp) {
-			unlink_if_names(&dir, &tmp, staged_id);
+		if let Ok(tmp_parent) = std::fs::File::open(match tmp.parent() {
+			Some(parent) => parent,
+			None => return,
+		}) && let Ok((dir, name)) = sibling_names(&tmp_parent, tmp)
+		{
+			unlink_if_names(&dir, &name, staged_id);
+		}
+		let _ = parent;
+	}
+
+	/// Remove the now-empty private staging directory that held `tmp`, if it is
+	/// distinct from the target's parent directory.
+	pub fn cleanup_staging_dir(parent: &std::fs::File, tmp: &std::path::Path) {
+		use std::os::unix::fs::MetadataExt;
+		let Some(tmp_parent) = tmp.parent() else {
+			return;
+		};
+		let same = match (
+			tmp_parent
+				.metadata()
+				.ok()
+				.map(|meta| (meta.dev(), meta.ino())),
+			parent.metadata().ok().map(|meta| (meta.dev(), meta.ino())),
+		) {
+			(Some(left), Some(right)) => left == right,
+			_ => false,
+		};
+		if !same {
+			let _ = std::fs::remove_dir(tmp_parent);
 		}
 	}
 
@@ -869,13 +985,14 @@ mod unix {
 		// expose the staged bytes first. A new target keeps the umask-applied
 		// mode the final entry will have.
 		let stage_mode = if existing.is_some() { 0o600 } else { mode };
+		let (stage_dir, stage_name) = create_private_stage_dir(&dir)?;
 		for _ in 0..TEMP_CREATE_ATTEMPTS {
 			let tmp = temp_name(&leaf)?;
-			// SAFETY: dir is live and tmp is NUL-terminated. O_EXCL|O_NOFOLLOW never
-			// reuses or follows a pre-existing entry.
+			// SAFETY: stage_dir is private and live, and tmp is NUL-terminated.
+			// O_EXCL|O_NOFOLLOW never reuses or follows a pre-existing entry.
 			let fd = unsafe {
 				libc::openat(
-					dir.0,
+					stage_dir.0,
 					tmp.as_ptr(),
 					libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
 					libc::c_uint::from(stage_mode),
@@ -940,26 +1057,30 @@ mod unix {
 				before_publish();
 				// Publication moves whatever the staging name holds, and any process that
 				// can write the parent can rename its own file onto that name.
-				if !names_file(&dir, &tmp, staged_id) {
+				if !names_file(&stage_dir, &tmp, staged_id) {
 					return Err(ConfineError::Io(io::Error::other(
 						"staging entry was replaced before publication; refusing to publish a different \
 						 file",
 					)));
 				}
 				match existing.as_ref() {
-					None => publish_new(&dir, &tmp, &leaf, staged_id),
-					Some(target) => publish_replacement(&dir, &tmp, &leaf, &staged, &target.file),
+					None => publish_new(&stage_dir, &dir, &tmp, &leaf, staged_id),
+					Some(target) => {
+						publish_replacement(&stage_dir, &dir, &tmp, &leaf, &staged, &target.file)
+					},
 				}
 			})();
 			if result.is_err() {
 				// Only the unpublished staged file is this write's to remove. Whatever
 				// else the staging name holds now came from another writer. `staged` is
 				// still open, so its inode number cannot have been reused.
-				unlink_if_names(&dir, &tmp, staged_id);
+				unlink_if_names(&stage_dir, &tmp, staged_id);
 			}
 			drop(staged);
+			remove_stage_dir(&dir, &stage_name);
 			return result;
 		}
+		remove_stage_dir(&dir, &stage_name);
 		Err(ConfineError::Io(io::Error::from_raw_os_error(libc::EEXIST)))
 	}
 }
@@ -1123,15 +1244,8 @@ pub(crate) mod tests {
 		let hook_root = root.path().to_path_buf();
 		let hook_substitute = substitute.clone();
 		unix::set_before_publish_hook(Box::new(move || {
-			for entry in fs::read_dir(&hook_root).expect("list root") {
-				let path = entry.expect("entry").path();
-				if path
-					.file_name()
-					.and_then(|name| name.to_str())
-					.is_some_and(|name| name.ends_with(".gjc-confine.tmp"))
-				{
-					fs::rename(&hook_substitute, &path).expect("replace staging entry");
-				}
+			for path in staging_entries(&hook_root) {
+				fs::rename(&hook_substitute, &path).expect("replace staging entry");
 			}
 		}));
 		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
@@ -1154,15 +1268,8 @@ pub(crate) mod tests {
 		let hook_root = root.path().to_path_buf();
 		let hook_replacement = replacement.clone();
 		unix::set_before_publish_hook(Box::new(move || {
-			for entry in fs::read_dir(&hook_root).expect("list root") {
-				let path = entry.expect("entry").path();
-				if path
-					.file_name()
-					.and_then(|name| name.to_str())
-					.is_some_and(|name| name.ends_with(".gjc-confine.tmp"))
-				{
-					fs::rename(&hook_replacement, &path).expect("replace staging entry");
-				}
+			for path in staging_entries(&hook_root) {
+				fs::rename(&hook_replacement, &path).expect("replace staging entry");
 			}
 		}));
 		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
@@ -1195,16 +1302,22 @@ pub(crate) mod tests {
 	}
 
 	fn staging_entries(root: &Path) -> Vec<PathBuf> {
-		let mut entries: Vec<PathBuf> = fs::read_dir(root)
-			.expect("list root")
-			.map(|entry| entry.expect("entry").path())
-			.filter(|path| {
-				path
+		fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+			for entry in fs::read_dir(dir).expect("list root") {
+				let path = entry.expect("entry").path();
+				if path.is_dir() {
+					walk(&path, out);
+				} else if path
 					.file_name()
 					.and_then(|name| name.to_str())
 					.is_some_and(|name| name.ends_with(".gjc-confine.tmp"))
-			})
-			.collect();
+				{
+					out.push(path);
+				}
+			}
+		}
+		let mut entries = Vec::new();
+		walk(root, &mut entries);
 		entries.sort();
 		entries
 	}
@@ -1341,12 +1454,8 @@ pub(crate) mod tests {
 		}));
 		let root_for_cleanup = root.path().to_path_buf();
 		unix::set_before_rollback_hook(Box::new(move || {
-			for entry in fs::read_dir(&root_for_cleanup).expect("list root") {
-				let path = entry.expect("entry").path();
-				let name = path.file_name().unwrap().to_string_lossy().into_owned();
-				if name.ends_with(".gjc-confine.tmp") {
-					fs::remove_file(&path).expect("remove displaced sibling before rollback");
-				}
+			for path in staging_entries(&root_for_cleanup) {
+				fs::remove_file(&path).expect("remove displaced sibling before rollback");
 			}
 		}));
 		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
@@ -1650,5 +1759,57 @@ pub(crate) mod tests {
 			.expect("atomic replace under an inheriting parent");
 		assert_eq!(fs::read_to_string(&target).expect("read target"), "new");
 		assert_eq!(macos_acl_entries(fs::File::open(&target).expect("open target").as_raw_fd()), 0);
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn macos_staging_hides_inherited_read_ace_from_parent_on_macos() {
+		use std::os::fd::AsRawFd;
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		fs::write(&target, "old").expect("write target");
+		let granted = std::process::Command::new("/bin/chmod")
+			.args(["+a", "everyone allow read,file_inherit"])
+			.arg(root.path())
+			.status()
+			.expect("run chmod");
+		if !granted.success() {
+			return;
+		}
+		let probe = root.path().join("probe");
+		fs::write(&probe, "").expect("write probe");
+		if macos_acl_entries(fs::File::open(&probe).expect("open probe").as_raw_fd()) == 0 {
+			return;
+		}
+		let hook_root = root.path().to_path_buf();
+		unix::set_before_mode_hook(Box::new(move |fd| {
+			assert_eq!(macos_acl_entries(fd), 0, "staging must not inherit the parent read ACE");
+			// The staging file lives inside an owner-only, ACL-free private directory,
+			// so a principal denied by the target policy cannot open it (or retain a
+			// pre-policy descriptor) before the target ACL is installed.
+			assert!(
+				staging_entries(&hook_root).is_empty(),
+				"no staging entry may be visible in the shared parent before policy installation"
+			);
+			let stages: Vec<PathBuf> = fs::read_dir(&hook_root)
+				.expect("list root")
+				.map(|entry| entry.expect("entry").path())
+				.filter(|path| {
+					path
+						.file_name()
+						.and_then(|name| name.to_str())
+						.is_some_and(|name| name.starts_with(".gjc-confine-stage-"))
+				})
+				.collect();
+			assert_eq!(stages.len(), 1, "one private staging directory");
+			let metadata = fs::metadata(&stages[0]).expect("stage metadata");
+			assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+			let dir = fs::File::open(&stages[0]).expect("open stage directory");
+			assert_eq!(macos_acl_entries(dir.as_raw_fd()), 0, "stage directory must have no ACL");
+		}));
+		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect("atomic replace under an inheriting parent");
+		assert_eq!(fs::read_to_string(&target).expect("read target"), "new");
 	}
 }

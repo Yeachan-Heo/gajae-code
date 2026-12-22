@@ -184,14 +184,35 @@ impl ReplacementPolicy {
 	}
 }
 
+#[cfg(unix)]
+fn fs_set_mode_0700(file: &std::fs::File) -> std::io::Result<()> {
+	use std::os::unix::fs::PermissionsExt;
+	file.set_permissions(std::fs::Permissions::from_mode(0o700))
+}
+
 fn create_replacement_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
 	static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 	let parent = path.parent().unwrap_or_else(|| Path::new("."));
+	#[cfg(unix)]
+	let stage_dir = {
+		use std::os::unix::{fs::DirBuilderExt, io::AsRawFd};
+		let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		let dir = parent.join(format!(".gjc-ast-stage-{}-{seq}", std::process::id()));
+		let mut builder = std::fs::DirBuilder::new();
+		builder.mode(0o700);
+		builder.create(&dir)?;
+		let opened = std::fs::File::open(&dir)?;
+		FileAcl::clear_inherited(opened.as_raw_fd())?;
+		fs_set_mode_0700(&opened)?;
+		dir
+	};
+	#[cfg(not(unix))]
+	let stage_dir = parent.to_path_buf();
 	for _ in 0..64 {
 		let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		// Keep the sibling temp name short and independent of the target name so
 		// legal basenames at the component limit remain replaceable.
-		let candidate = parent.join(format!(".gjc-ast-edit-{}-{seq}.tmp", std::process::id()));
+		let candidate = stage_dir.join(format!(".gjc-ast-edit-{}-{seq}.tmp", std::process::id()));
 		let opened = {
 			#[cfg(windows)]
 			{
@@ -359,6 +380,7 @@ fn write_source_file(path: &Path, content: &str, reject_hard_links: bool) -> std
 		if result.is_err() {
 			crate::confine_fs::discard_staged(&parent, &temp_path, staged_id);
 		}
+		crate::confine_fs::cleanup_staging_dir(&parent, &temp_path);
 		result
 	}
 	#[cfg(not(unix))]
@@ -1685,10 +1707,20 @@ mod tests {
 
 	#[cfg(unix)]
 	fn staging_entry(root: &Path) -> Option<PathBuf> {
-		fs::read_dir(root)
-			.expect("list tree")
-			.map(|entry| entry.expect("entry").path())
-			.find(|path| path.to_string_lossy().contains(".gjc-ast-edit-"))
+		fn walk(dir: &Path) -> Option<PathBuf> {
+			for entry in fs::read_dir(dir).expect("list tree") {
+				let path = entry.expect("entry").path();
+				if path.is_dir() {
+					if let Some(found) = walk(&path) {
+						return Some(found);
+					}
+				} else if path.to_string_lossy().contains(".gjc-ast-edit-") {
+					return Some(path);
+				}
+			}
+			None
+		}
+		walk(root)
 	}
 
 	#[cfg(unix)]
@@ -2116,6 +2148,78 @@ mod tests {
 		assert!(checked.load(Ordering::SeqCst), "staging policy hook must run before write");
 		assert_eq!(linux_xattr(&target, ACCESS).expect("read final ACL"), Some(target_acl));
 		assert_eq!(fs::read_to_string(&target).expect("read target"), "const b = 2;\n");
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn macos_staging_is_private_and_acl_free_despite_inheritable_parent_read_ace() {
+		use std::os::fd::AsRawFd;
+
+		fn acl_entries(fd: libc::c_int) -> usize {
+			unsafe extern "C" {
+				fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+				fn acl_get_entry(
+					acl: *mut libc::c_void,
+					entry_id: libc::c_int,
+					entry: *mut *mut libc::c_void,
+				) -> libc::c_int;
+				fn acl_free(object: *mut libc::c_void) -> libc::c_int;
+			}
+			// SAFETY: fd is live; a non-null result is an owned ACL freed below.
+			let acl = unsafe { acl_get_fd(fd) };
+			if acl.is_null() {
+				return 0;
+			}
+			let mut entry = std::ptr::null_mut();
+			let mut count = 0;
+			// SAFETY: acl is live and entry is writable.
+			while unsafe { acl_get_entry(acl, if count == 0 { 0 } else { -1 }, &raw mut entry) } == 0 {
+				count += 1;
+			}
+			// SAFETY: acl is the allocation returned by acl_get_fd.
+			unsafe { acl_free(acl) };
+			count
+		}
+
+		let tree = make_temp_tree();
+		let source = tree.root.join("a.ts");
+		fs::write(&source, "const a = 1;\n").expect("write source");
+		let status = std::process::Command::new("/bin/chmod")
+			.args(["+a", "everyone allow read,file_inherit"])
+			.arg(&tree.root)
+			.status()
+			.expect("run chmod");
+		let probe = tree.root.join("probe");
+		fs::write(&probe, "").expect("write probe");
+		if !status.success()
+			|| acl_entries(fs::File::open(&probe).expect("open probe").as_raw_fd()) == 0
+		{
+			return;
+		}
+		let (temp_path, temp_file) =
+			create_replacement_file(&source).expect("create private staging file");
+		assert_eq!(
+			acl_entries(temp_file.as_raw_fd()),
+			0,
+			"staging inode must not inherit a parent read ACE at creation"
+		);
+		let stage_dir = temp_path.parent().expect("staging directory");
+		assert_ne!(stage_dir, tree.root.as_path(), "staging must not be a shared sibling");
+		assert_eq!(
+			fs::metadata(stage_dir)
+				.expect("stage metadata")
+				.permissions()
+				.mode() & 0o777,
+			0o700
+		);
+		let opened_dir = fs::File::open(stage_dir).expect("open staging directory");
+		assert_eq!(acl_entries(opened_dir.as_raw_fd()), 0, "staging directory must be ACL-free");
+		drop(temp_file);
+		fs::remove_file(&temp_path).expect("remove staging file");
+		fs::remove_dir(stage_dir).expect("remove staging directory");
+
+		write_source_file(&source, "const b = 2;\n", true).expect("write under inheriting parent");
+		assert_eq!(fs::read_to_string(&source).expect("read source"), "const b = 2;\n");
 	}
 
 	#[cfg(windows)]

@@ -30,6 +30,9 @@ unsafe extern "C" {
 const POSIX_ACL_ACCESS_XATTR: &[u8] = b"system.posix_acl_access\0";
 
 #[cfg(target_os = "linux")]
+const POSIX_ACL_DEFAULT_XATTR: &[u8] = b"system.posix_acl_default\0";
+
+#[cfg(target_os = "linux")]
 const SELINUX_CONTEXT_XATTR: &[u8] = b"security.selinux\0";
 
 /// The extended access policy captured from an open file.
@@ -77,6 +80,49 @@ fn read_xattr(fd: libc::c_int, name: &[u8]) -> io::Result<Option<Vec<u8>>> {
 }
 
 impl FileAcl {
+	/// Remove inherited ACL state from the open directory `fd` so entries
+	/// created inside it start without an inherited access grant.
+	#[cfg(target_os = "linux")]
+	pub fn clear_inherited(fd: libc::c_int) -> io::Result<()> {
+		for name in [POSIX_ACL_ACCESS_XATTR, POSIX_ACL_DEFAULT_XATTR] {
+			// SAFETY: fd is live and name is NUL-terminated.
+			if unsafe { libc::fremovexattr(fd, name.as_ptr().cast()) } != 0 {
+				let err = io::Error::last_os_error();
+				if !matches!(err.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) {
+					return Err(err);
+				}
+			}
+		}
+		Ok(())
+	}
+
+	/// Remove inherited ACL state from the open directory `fd` so entries
+	/// created inside it start without an inherited access grant.
+	#[cfg(target_os = "macos")]
+	pub fn clear_inherited(fd: libc::c_int) -> io::Result<()> {
+		// SAFETY: creates an empty owned ACL allocation freed below.
+		let empty = unsafe { acl_init(0) };
+		if empty.is_null() {
+			return Err(io::Error::last_os_error());
+		}
+		// SAFETY: fd is live and empty is a live ACL allocation.
+		let result = unsafe { acl_set_fd(fd, empty) };
+		let err = (result != 0).then(io::Error::last_os_error);
+		// SAFETY: this owns the empty ACL allocation.
+		unsafe { acl_free(empty) };
+		match err {
+			Some(err) if err.raw_os_error() != Some(libc::ENOTSUP) => Err(err),
+			_ => Ok(()),
+		}
+	}
+
+	/// Remove inherited ACL state from the open directory `fd` so entries
+	/// created inside it start without an inherited access grant.
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	pub fn clear_inherited(_fd: libc::c_int) -> io::Result<()> {
+		Ok(())
+	}
+
 	/// Capture the ACL of the open file `fd`.
 	#[cfg(target_os = "linux")]
 	pub fn capture(fd: libc::c_int) -> io::Result<Self> {
