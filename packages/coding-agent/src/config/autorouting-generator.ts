@@ -124,7 +124,7 @@ function catalogFingerprint(catalog: readonly Model<Api>[]): string {
 }
 
 function splitAllowlistSelector(selector: string): string {
-	const suffixMatch = selector.match(/:(minimal|low|medium|high|xhigh)$/u);
+	const suffixMatch = selector.match(/:(minimal|low|medium|high|xhigh|max|persistent)$/u);
 	return suffixMatch ? selector.slice(0, -suffixMatch[0].length) : selector;
 }
 

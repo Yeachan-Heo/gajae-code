@@ -148,9 +148,11 @@ import {
 	TURN_STREAM_CAPABILITY,
 	TURN_STREAM_COMPACT_CAPABILITY,
 } from "./host";
+import { createHostToolAdapters, normalizeHostToolDefinitions } from "./host-tools";
 import { clearAutoroutingInactive, isAutoroutingInactive, markAutoroutingInactive } from "./internal-autorouting-state";
 import { PromptImageUploadStore, retirePromptImageReservation } from "./prompt-image-upload";
 import { CursorRegistry, QueryHandlers, RevisionStore, type SessionSurface } from "./query";
+import type { ProviderDefinitionRegistration } from "./reverse-leases";
 import { createSdkRunCapability } from "./sdk-run-capability";
 import {
 	createSdkCapabilities,
@@ -831,7 +833,7 @@ export class SessionSdkSessionRuntime {
 			} catch (cleanupError) {
 				hostError = cleanupError;
 			}
-			this.host.reverse.dispose();
+			await this.host.reverse.dispose();
 			this.#transportStarted = false;
 			if (hostError !== undefined)
 				throw new AggregateError([error, hostError], "SDK runtime startup cleanup failed.");
@@ -858,7 +860,7 @@ export class SessionSdkSessionRuntime {
 		} catch (error) {
 			hostError = error;
 		} finally {
-			this.host.reverse.dispose();
+			await this.host.reverse.dispose();
 		}
 		this.#transportStarted = false;
 		try {
@@ -5440,7 +5442,7 @@ function quiescingFrame(frame: Record<string, unknown>): Record<string, unknown>
 	if (frame.type === "session_activate")
 		return { type: "session_activate_result", id, ok: false, status: "authority_unavailable", error };
 	if (frame.type === "register_provider") return { type: "register_provider_result", id, ok: false, error };
-	if (frame.type === "reverse_response")
+	if (frame.type === "reverse_response" || frame.type === "reverse_update")
 		return { type: "transport_error", id, code: error.code, message: error.message };
 	if (frame.type === "provider_heartbeat" || frame.type === "lease_release")
 		return { type: "transport_error", code: "session_quiescing", message: error.message };
@@ -5654,6 +5656,8 @@ function isNotificationAdapterConnection(
 export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: CreateSdkSessionRuntimeOptions): void {
 	const notificationsOptedOut = (): boolean =>
 		options.notificationsOptOut === true || isNotificationsEnvOptedOut(process.env);
+	let sdkRuntimeGeneration = 0;
+	let retireProviderInstallations: (() => void) | undefined;
 	const acceptedImages = new Map<
 		string,
 		{
@@ -7409,6 +7413,11 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		if (acceptedQueueCancellations.size > 0) await disposeAcceptedQueueCancellations();
 		completeImageCleanups();
 		if (active) return;
+		const runtimeGeneration = ++sdkRuntimeGeneration;
+		let providerInstallationsRetired = false;
+		retireProviderInstallations = () => {
+			providerInstallationsRetired = true;
+		};
 		const sessionId = ctx.sessionManager.getSessionId();
 		const stateRoot = path.join(ctx.cwd, ".gjc", "state");
 		const token = crypto.randomBytes(24).toString("base64url");
@@ -7756,7 +7765,11 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			onDeadlineExceeded: async (_correlation, signal, isCurrent) => {
 				// Project `.gjc` files are not an opt-in. The shared helper reads the
 				// user/global layer and runtime overrides only (#5583).
-				await autosaveWorktreeOnPromptDeadline(ctx.cwd, options.settings, { isCurrent, signal });
+				await autosaveWorktreeOnPromptDeadline(ctx.cwd, options.settings, {
+					isCurrent,
+					signal,
+					confined: ctx.sessionManager.isFilesystemConfined?.() === true,
+				});
 			},
 			onExpired: correlation => {
 				// The manager invokes retirement only after confirmed settlement and
@@ -7838,6 +7851,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			steerStatusLookup: selector => steerReconciliation.lookupSteer(selector),
 			configOverrides: options.configOverrides,
 			settings: options.settings,
+			hostTools: () => runtime?.getProviderDefinitions("host_tools") !== undefined,
 			getRuntimeHost: () => runtime?.host,
 			externalPermissions,
 			// Origin is explicit at the session bootstrap boundary. The low-level
@@ -8305,7 +8319,24 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		const attributeOperatorTerminalAbort = createOperatorTerminalAbortAttribution(message =>
 			ctx.ui.notify(message, "warning"),
 		);
-		const installProviderDefinitions = (capability: string, definitions: unknown): void => {
+		const installProviderDefinitions = (
+			capability: string,
+			definitions: unknown,
+			registration: ProviderDefinitionRegistration,
+		): void | Promise<void> => {
+			if (providerInstallationsRetired || runtimeGeneration !== sdkRuntimeGeneration)
+				throw Object.assign(new Error("SDK runtime was retired before provider definitions could be installed."), {
+					code: "resource_gone",
+				});
+			if (capability === "host_tools") {
+				const hostTools = createHostToolAdapters(
+					normalizeHostToolDefinitions(definitions),
+					(call, signal, onUpdate) => registration.request("invoke", call, signal, onUpdate),
+				);
+				return ctx.setSdkHostTools?.(hostTools, {
+					isCurrent: () => !providerInstallationsRetired && runtimeGeneration === sdkRuntimeGeneration,
+				});
+			}
 			if (capability === "permission") {
 				if (externalPermissions.enabled)
 					throw Object.assign(new Error("External permission polling is enabled."), {
@@ -8370,7 +8401,18 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			};
 			ctx.setSdkClientBridge?.(bridge);
 		};
-		const removeProviderDefinitions = (capability: string): void => {
+		const removeProviderDefinitions = (capability: string): void | Promise<void> => {
+			if (runtimeGeneration !== sdkRuntimeGeneration) return;
+			if (capability === "host_tools") {
+				const pending = ctx.setSdkHostTools?.(undefined);
+				if (!pending) return;
+				return Promise.resolve(pending).catch(error => {
+					logger.warn("sdk: host tool removal failed", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+					throw error;
+				});
+			}
 			if (capability === "permission") ctx.setSdkPermissionProvider?.(undefined);
 			if (capability === "fs") ctx.setSdkClientBridge?.(undefined);
 		};
@@ -8738,6 +8780,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								pid: process.pid,
 								endpointMtimeMs,
 								endpointFileId,
+								...(ctx.sessionManager.isFilesystemConfined?.() === true
+									? { filesystemScope: "cwd" as const }
+									: {}),
 								...(options.ephemeral ? { ephemeral: true } : {}),
 								notificationsOptOut,
 								...(options.lifecycleRequestId ? { lifecycleRequestId: options.lifecycleRequestId } : {}),
@@ -8775,6 +8820,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 									? {}
 									: { hostIncarnation: expected.hostIncarnation }),
 								...(expected.masterRole === undefined ? {} : { masterRole: expected.masterRole }),
+								...(expected.filesystemScope === undefined
+									? {}
+									: { filesystemScope: expected.filesystemScope }),
 								activity: input.activity,
 								ts: input.activity.at,
 							});
@@ -8942,6 +8990,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			runtimeOwner.fenceGateResolutions();
 			imageUploads?.close();
 			active = undefined;
+			providerInstallationsRetired = true;
 			let queueCancellationFailure: unknown;
 			try {
 				await disposeAcceptedQueueCancellations();
@@ -9023,6 +9072,8 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			}
 			return;
 		}
+		retireProviderInstallations?.();
+		retireProviderInstallations = undefined;
 		current.quiesceInput();
 		current.fenceGateResolutions();
 		current.runtime.abortBtwQuestions();

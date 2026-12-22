@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env -S bun --config=/dev/null
 import { runCli } from "@gajae-code/coding-agent/cli";
 
 await runCli(process.argv.slice(2));

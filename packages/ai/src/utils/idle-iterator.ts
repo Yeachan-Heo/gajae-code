@@ -3,6 +3,8 @@ import { STREAM_FIRST_EVENT_TIMEOUT_PROVIDER_CODE } from "./fallback-transport";
 
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 900_000;
 const DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS = 900_000;
+/** Persistent reasoning turns may wait up to the server-side 24h task deadline. */
+export const PERSISTENT_REASONING_STREAM_IDLE_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const ALIBABA_TOKEN_PLAN_FIRST_EVENT_TIMEOUT_MS = 600_000;
 const KIMI_CODE_FIRST_EVENT_TIMEOUT_MS = 300_000;
 // Local LM Studio models can spend several minutes loading weights and filling
@@ -90,16 +92,19 @@ export function getStreamIdleTimeoutRemediationMs(): number {
  * When `provider` is given, long-reasoning hosts (xAI Grok and Grok Build) use that floor instead of the 120s default.
  * Grok models reached through other OpenAI-compatible hosts (`openrouter/x-ai/grok-*`, kilo, litellm, …) get the
  * same floor keyed on the model id, because long-reasoning silence is a property of the model (#4797).
+ * Persistent reasoning uses the server's 24h deadline as its built-in fallback so long-running turns are not cut off.
  */
 export function getOpenAIStreamIdleTimeoutMs(
 	provider?: string,
 	modelId?: string,
 	configuredTimeoutMs?: number,
+	persistentReasoning = false,
 ): number | undefined {
-	const builtInFallback =
-		getProviderStreamIdleTimeoutFallbackMs(provider ?? "") ??
-		(isGrokModelId(modelId) ? LONG_REASONING_STREAM_IDLE_TIMEOUT_MS : undefined) ??
-		DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+	const builtInFallback = persistentReasoning
+		? PERSISTENT_REASONING_STREAM_IDLE_TIMEOUT_MS
+		: (getProviderStreamIdleTimeoutFallbackMs(provider ?? "") ??
+			(isGrokModelId(modelId) ? LONG_REASONING_STREAM_IDLE_TIMEOUT_MS : undefined) ??
+			DEFAULT_STREAM_IDLE_TIMEOUT_MS);
 	let configuredFallback: number | undefined = builtInFallback;
 	if (configuredTimeoutMs === 0) {
 		configuredFallback = undefined;
@@ -146,7 +151,8 @@ export function getStreamFirstEventTimeoutMs(
  *   nonzero override as-is, even when shorter than the fallback.
  * - Other providers floor an explicit override at the env/default first-event
  *   window so a short post-connect first-event budget cannot kill legitimate
- *   slow setup.
+ *   slow setup, unless the caller's persistent-reasoning window preserves the
+ *   explicit pre-header timeout as-is.
  */
 export function resolveOpenAISdkRequestTimeoutMs(
 	provider: string,
@@ -154,6 +160,7 @@ export function resolveOpenAISdkRequestTimeoutMs(
 	modelId?: string,
 	configuredIdleTimeoutMs?: number,
 	effectiveIdleTimeoutOverride?: number,
+	preserveExplicitFirstEventTimeout = false,
 ): number | undefined {
 	const providerFirstEventFallbackMs = getProviderFirstEventTimeoutFallbackMs(provider);
 	const envSdkTimeoutMs = getStreamFirstEventTimeoutMs(
@@ -164,7 +171,7 @@ export function resolveOpenAISdkRequestTimeoutMs(
 	let sdkTimeoutMs: number | undefined;
 	if (streamFirstEventTimeoutOverride !== undefined) {
 		sdkTimeoutMs =
-			providerFirstEventFallbackMs !== undefined
+			providerFirstEventFallbackMs !== undefined || preserveExplicitFirstEventTimeout
 				? streamFirstEventTimeoutOverride
 				: Math.max(envSdkTimeoutMs ?? 0, streamFirstEventTimeoutOverride);
 	} else {

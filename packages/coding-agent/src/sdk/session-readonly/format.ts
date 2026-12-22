@@ -6,6 +6,22 @@ import { isRecord, parseJsonlLenient } from "@gajae-code/utils";
  */
 export const CURRENT_SESSION_VERSION = 5;
 
+/**
+ * Version 6 marks a `--confine` transcript (`filesystemScope: "cwd"`). Readers that only
+ * know v5 refuse it instead of resuming it without confinement. Ordinary transcripts stay v5.
+ */
+export const CONFINED_SESSION_VERSION = 6;
+
+/** The header version a writer records for a transcript with this filesystem scope. */
+export function sessionVersionForScope(filesystemScope: unknown): number {
+	return filesystemScope === "cwd" ? CONFINED_SESSION_VERSION : CURRENT_SESSION_VERSION;
+}
+
+/** True when a header carries exactly the version its scope requires. */
+export function isCurrentSessionHeaderVersion(header: { version?: unknown; filesystemScope?: unknown }): boolean {
+	return header.version === sessionVersionForScope(header.filesystemScope);
+}
+
 export interface MutableSessionHeaderFields {
 	/** Auto-generated title from the first message, unless explicitly renamed. */
 	title?: string;
@@ -53,8 +69,16 @@ export function isSessionTranscriptFileName(name: string): boolean {
 export function isSupportedSessionVersion(version: unknown): boolean {
 	return (
 		version === undefined ||
-		(typeof version === "number" && Number.isInteger(version) && version <= CURRENT_SESSION_VERSION)
+		(typeof version === "number" && Number.isInteger(version) && version <= CONFINED_SESSION_VERSION)
 	);
+}
+
+/** True when a header is readable: a supported version, and v6 only with the confined scope it marks. */
+export function isSupportedSessionHeader(
+	header: { version?: unknown; filesystemScope?: unknown } | undefined,
+): boolean {
+	if (!isSupportedSessionVersion(header?.version)) return false;
+	return header?.version !== CONFINED_SESSION_VERSION || isCurrentSessionHeaderVersion(header);
 }
 
 export function isHeaderPatchRecord(
@@ -105,7 +129,7 @@ export function buildStoredSessionEntries<T extends StoredSessionRecord>(
 	records: Array<T | StoredSessionPatchRecord>,
 ): T[] {
 	const rawHeader = records.find((record): record is T => record.type === "session");
-	if (!isSupportedSessionVersion(rawHeader?.version)) {
+	if (!isSupportedSessionHeader(rawHeader)) {
 		throw new Error(`Unsupported session version: ${String(rawHeader?.version)}`);
 	}
 	const entries: T[] = [];

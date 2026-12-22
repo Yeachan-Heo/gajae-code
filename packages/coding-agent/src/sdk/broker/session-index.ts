@@ -11,6 +11,7 @@ import {
 	isFileLockAcquireTimeout,
 	withFileLock,
 } from "../../config/file-lock";
+import type { FilesystemScope } from "../../session/session-confinement";
 import { repo } from "../../utils/git";
 import { endpointIncarnation } from "./endpoint-authority";
 import { brokerLockHostIdentity } from "./lock-host-identity";
@@ -146,6 +147,8 @@ export interface SessionIndexEvent {
 	ephemeral?: boolean;
 	/** Session opted out of managed notification delivery; notification daemons skip attachment. */
 	notificationsOptOut?: boolean;
+	/** Persisted `--confine` scope copied from the registering session manager. */
+	filesystemScope?: FilesystemScope;
 	locator: SessionLocatorV2;
 	endpointGeneration: number;
 	pid: number;
@@ -195,6 +198,8 @@ export interface IndexedSession {
 	ephemeral?: boolean;
 	/** Session opted out of managed notification delivery; notification daemons skip attachment. */
 	notificationsOptOut?: boolean;
+	/** Persisted `--confine` provenance; ACP session/list hides these indexed rows. */
+	filesystemScope?: FilesystemScope;
 	locator: SessionLocatorV2;
 	endpointGeneration: number;
 	pid: number;
@@ -758,6 +763,9 @@ function projectIdentity(
 		hostIncarnation: latest.hostIncarnation,
 		masterRole: latest.masterRole,
 		identityProvenance: recordedIncarnation === undefined ? "legacy" : "composite",
+		...(latest.filesystemScope === "cwd" || state.registration?.filesystemScope === "cwd"
+			? { filesystemScope: "cwd" as const }
+			: {}),
 		activity: heartbeat?.activity,
 		lastHeartbeatAt: heartbeat?.ts,
 		...(state.registration?.ephemeral || (!state.registration && state.ephemeralLaunch) ? { ephemeral: true } : {}),
@@ -3665,6 +3673,7 @@ export class SessionIndex {
 							...(row.processIncarnation === undefined ? {} : { processIncarnation: row.processIncarnation }),
 							...(row.hostIncarnation === undefined ? {} : { hostIncarnation: row.hostIncarnation }),
 							...(row.masterRole === undefined ? {} : { masterRole: row.masterRole }),
+							...(row.filesystemScope === undefined ? {} : { filesystemScope: row.filesystemScope }),
 							// Preserve the host's last observed activity state while this
 							// broker-owned heartbeat only renews liveness. A live idle host
 							// must not be rewritten as active merely because its pid is alive.
@@ -3759,6 +3768,7 @@ export class SessionIndex {
 					masterRole: event.masterRole,
 					...(event.ephemeral ? { ephemeral: true } : {}),
 					notificationsOptOut: event.notificationsOptOut,
+					...(event.filesystemScope === undefined ? {} : { filesystemScope: event.filesystemScope }),
 					identityProvenance: event.hostIncarnation === undefined ? "legacy" : "composite",
 					ambiguous: false,
 					live: alive(event.pid),
