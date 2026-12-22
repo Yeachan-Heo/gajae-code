@@ -115,6 +115,12 @@ impl FileAcl {
 		Err(io::Error::new(io::ErrorKind::Unsupported, "cannot preserve POSIX ACL on this platform"))
 	}
 
+	/// Remove every ACL entry from the open file `fd`.
+	#[cfg(target_os = "macos")]
+	pub fn clear(fd: libc::c_int) -> io::Result<()> {
+		Self { acl: None }.apply(fd)
+	}
+
 	/// Install this ACL on the open file `fd`, replacing the one it has.
 	#[cfg(target_os = "linux")]
 	pub fn apply(&self, fd: libc::c_int) -> io::Result<()> {

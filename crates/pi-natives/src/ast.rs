@@ -19,8 +19,6 @@ use pi_ast::{
 	ops::{self as shared_ops},
 };
 
-#[cfg(unix)]
-use crate::file_acl::FileAcl;
 use crate::{fs_cache, glob_util, task};
 
 const DEFAULT_FIND_LIMIT: u32 = 50;
@@ -101,9 +99,6 @@ fn read_source_file(path: &Path, reject_hard_links: bool) -> std::io::Result<Str
 thread_local! {
 	static AFTER_WRITE_LINK_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
 		const { std::cell::RefCell::new(None) };
-	static BEFORE_REPLACEMENT_WRITE: std::cell::RefCell<
-		Option<Box<dyn FnOnce(&std::fs::File)>>,
-	> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -113,41 +108,6 @@ fn after_write_link_check() {
 			hook();
 		}
 	});
-}
-
-#[cfg(test)]
-fn before_replacement_write(file: &std::fs::File) {
-	BEFORE_REPLACEMENT_WRITE.with(|slot| {
-		if let Some(hook) = slot.borrow_mut().take() {
-			hook(file);
-		}
-	});
-}
-
-#[cfg(unix)]
-struct ReplacementPolicy {
-	permissions: pi_vfs::Permissions,
-	uid:         u32,
-	gid:         u32,
-	acl:         FileAcl,
-}
-
-#[cfg(unix)]
-impl ReplacementPolicy {
-	fn capture(file: pi_vfs::File, permissions: pi_vfs::Permissions) -> std::io::Result<Self> {
-		use std::os::unix::{fs::MetadataExt, io::AsRawFd};
-		let metadata = file.metadata()?;
-		let native_metadata = metadata.native().ok_or_else(|| {
-			std::io::Error::new(std::io::ErrorKind::Unsupported, "cannot read file ownership")
-		})?;
-		let uid = native_metadata.uid();
-		let gid = native_metadata.gid();
-		let native = file.native().ok_or_else(|| {
-			std::io::Error::new(std::io::ErrorKind::Unsupported, "cannot read file ACL")
-		})?;
-		let acl = FileAcl::capture(native.as_raw_fd())?;
-		Ok(Self { permissions, uid, gid, acl })
-	}
 }
 
 #[cfg(windows)]
@@ -184,6 +144,7 @@ impl ReplacementPolicy {
 	}
 }
 
+#[cfg(not(unix))]
 fn create_replacement_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
 	static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 	let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -203,14 +164,10 @@ fn create_replacement_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::Fi
 			}
 			#[cfg(not(windows))]
 			{
-				let mut options = std::fs::OpenOptions::new();
-				options.create_new(true).write(true);
-				#[cfg(unix)]
-				{
-					use std::os::unix::fs::OpenOptionsExt;
-					options.mode(0o600);
-				}
-				options.open(&candidate)
+				std::fs::OpenOptions::new()
+					.create_new(true)
+					.write(true)
+					.open(&candidate)
 			}
 		};
 		match opened {
@@ -225,32 +182,11 @@ fn create_replacement_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::Fi
 	))
 }
 
+#[cfg(not(unix))]
 fn apply_replacement_policy(
 	temp_file: &std::fs::File,
 	policy: &ReplacementPolicy,
 ) -> std::io::Result<()> {
-	#[cfg(unix)]
-	{
-		use std::os::unix::{
-			fs::{MetadataExt, PermissionsExt},
-			io::AsRawFd,
-		};
-		let fd = temp_file.as_raw_fd();
-		let current = temp_file.metadata()?;
-		if current.uid() != policy.uid || current.gid() != policy.gid {
-			// SAFETY: fd is live; uid/gid come from the target file being replaced.
-			if unsafe { libc::fchown(fd, policy.uid, policy.gid) } != 0 {
-				return Err(std::io::Error::last_os_error());
-			}
-		}
-		// Install the target ACL on the empty staged inode before any mode change
-		// or payload bytes, so an inherited parent default ACL cannot expose the
-		// rewrite. A second apply after chmod restores the target ACL if the mode
-		// update altered the ACL mask.
-		policy.acl.apply(fd)?;
-		temp_file.set_permissions(std::fs::Permissions::from_mode(policy.permissions.mode()))?;
-		policy.acl.apply(fd)
-	}
 	#[cfg(windows)]
 	{
 		use std::os::windows::io::AsRawHandle;
@@ -275,19 +211,6 @@ fn apply_replacement_policy(
 	}
 }
 
-/// Writing clears setuid/setgid on POSIX, so the target's full mode is
-/// installed again after the bytes, with the ACL whose mask a mode change can
-/// alter.
-#[cfg(unix)]
-fn restore_replacement_mode(
-	temp_file: &std::fs::File,
-	policy: &ReplacementPolicy,
-) -> std::io::Result<()> {
-	use std::os::unix::{fs::PermissionsExt, io::AsRawFd};
-	temp_file.set_permissions(std::fs::Permissions::from_mode(policy.permissions.mode()))?;
-	policy.acl.apply(temp_file.as_raw_fd())
-}
-
 #[cfg(windows)]
 fn finalize_replacement_policy(
 	temp_file: &std::fs::File,
@@ -305,71 +228,55 @@ fn write_source_file(path: &Path, content: &str, reject_hard_links: bool) -> std
 	// Resolve a symlink so replacing the entry keeps the link semantics of
 	// writing through `path`.
 	let target = std::fs::canonicalize(path)?;
-	let file = pi_vfs::File::from(std::fs::File::open(&target)?);
+	replace_source_file(&target, content)
+}
+
+/// Replace the directory entry instead of truncating the opened inode: a hard
+/// link added after the link check can then only keep the old contents, never
+/// observe the rewritten bytes.
+#[cfg(unix)]
+fn replace_source_file(target: &Path, content: &str) -> std::io::Result<()> {
+	let opened = crate::confine_fs::ReplacementTarget::open(target)?;
+	#[cfg(test)]
+	after_write_link_check();
+	opened.replace(content.as_bytes())
+}
+
+/// Replace the directory entry instead of truncating the opened inode: a hard
+/// link added after the link check can then only keep the old contents, never
+/// observe the rewritten bytes. The staging file is created private, so even a
+/// crash before rename leaves no world-readable partial content.
+#[cfg(not(unix))]
+fn replace_source_file(target: &Path, content: &str) -> std::io::Result<()> {
+	let file = pi_vfs::File::from(std::fs::File::open(target)?);
 	if is_multiply_linked(&file)? {
 		return Err(multiply_linked_error());
 	}
-	// Base astEdit writes through `path`, so the caller must be able to open the
+	// Base astEdit writes through the path, so the caller must be able to open the
 	// target for data writing. Renaming a staged replacement only needs parent
 	// directory write access, so probe the target's write access here instead of
 	// granting a rewrite that the base path would refuse.
-	std::fs::OpenOptions::new().write(true).open(&target)?;
+	std::fs::OpenOptions::new().write(true).open(target)?;
 	let permissions = file.metadata()?.permissions();
-	#[cfg(unix)]
-	let (parent, original) = {
-		let parent = target.parent().unwrap_or_else(|| Path::new("."));
-		let native = file.native().ok_or_else(|| {
-			std::io::Error::new(std::io::ErrorKind::Unsupported, "cannot read file identity")
-		})?;
-		// Kept open through publication, so the inode number that identifies the
-		// original cannot be reused by a file another process creates meanwhile.
-		(std::fs::File::open(parent)?, native.try_clone()?)
-	};
 	let policy = ReplacementPolicy::capture(file, permissions)?;
 	#[cfg(test)]
 	after_write_link_check();
-
-	// Replace the directory entry instead of truncating the opened inode: a
-	// hard link added after the check above can then only keep the old contents,
-	// never observe the rewritten bytes. The staging file is created private, so
-	// even a crash before rename leaves no world-readable partial content.
-	let (temp_path, mut temp_file) = create_replacement_file(&target)?;
-	#[cfg(unix)]
-	let staged_id = crate::confine_fs::file_identity(&temp_file)?;
+	let (temp_path, mut temp_file) = create_replacement_file(target)?;
 	let write_result = (|| -> std::io::Result<()> {
 		apply_replacement_policy(&temp_file, &policy)?;
-		#[cfg(test)]
-		before_replacement_write(&temp_file);
 		std::io::Write::write_all(&mut temp_file, content.as_bytes())?;
-		#[cfg(unix)]
-		restore_replacement_mode(&temp_file, &policy)?;
 		temp_file.sync_all()?;
 		#[cfg(windows)]
 		finalize_replacement_policy(&temp_file, &policy)?;
 		Ok(())
 	})();
 	drop(policy);
-	#[cfg(unix)]
-	{
-		// Another process can rename its own file onto either name, so publication and
-		// cleanup act only on the staged file and the target opened above.
-		let result = write_result.and_then(|()| {
-			crate::confine_fs::publish_staged(&parent, &temp_path, &target, &temp_file, &original)
-		});
-		if result.is_err() {
-			crate::confine_fs::discard_staged(&parent, &temp_path, staged_id);
-		}
-		result
+	drop(temp_file);
+	let result = write_result.and_then(|()| std::fs::rename(&temp_path, target));
+	if result.is_err() {
+		let _ = std::fs::remove_file(&temp_path);
 	}
-	#[cfg(not(unix))]
-	{
-		drop(temp_file);
-		let result = write_result.and_then(|()| std::fs::rename(&temp_path, &target));
-		if result.is_err() {
-			let _ = std::fs::remove_file(&temp_path);
-		}
-		result
-	}
+	result
 }
 
 /// Options for `astGrep`: patterns, scan scope, and match limits.
@@ -1676,19 +1583,14 @@ mod tests {
 		let root = tree.root.clone();
 		let foreign = root.join("foreign.ts");
 		fs::write(&foreign, "foreign").expect("write foreign file");
-		BEFORE_REPLACEMENT_WRITE.with(|slot| {
-			*slot.borrow_mut() = Some(Box::new(move |_: &fs::File| {
-				fs::rename(&foreign, pick(&root)).expect("substitute the entry");
-			}));
-		});
+		crate::confine_fs::set_before_write_hook(Box::new(move |_| {
+			fs::rename(&foreign, pick(&root)).expect("substitute the entry");
+		}));
 	}
 
 	#[cfg(unix)]
 	fn staging_entry(root: &Path) -> Option<PathBuf> {
-		fs::read_dir(root)
-			.expect("list tree")
-			.map(|entry| entry.expect("entry").path())
-			.find(|path| path.to_string_lossy().contains(".gjc-ast-edit-"))
+		crate::confine_fs::tests::staging_entries(root).pop()
 	}
 
 	#[cfg(unix)]
@@ -1848,22 +1750,6 @@ mod tests {
 			Edit::<String> { position: 2, deleted_length: 1, inserted_text: b"y".to_vec() },
 		];
 		assert!(apply_edits(source, &edits).is_err());
-	}
-
-	#[cfg(unix)]
-	#[test]
-	fn replacement_temp_is_private_and_short_named() {
-		use std::os::unix::fs::PermissionsExt;
-		let tree = make_temp_tree();
-		let source = tree.root.join("a.ts");
-		let (temp_path, file) = create_replacement_file(&source).expect("create staging file");
-		let metadata = fs::metadata(&temp_path).expect("staging metadata");
-		assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-		assert_eq!(metadata.len(), 0, "staging file is empty before writing");
-		let name = temp_path.file_name().unwrap().to_string_lossy();
-		assert!(name.len() < 64, "temp name must stay short: {name}");
-		drop(file);
-		fs::remove_file(&temp_path).expect("remove staging file");
 	}
 
 	#[cfg(unix)]
@@ -2057,7 +1943,7 @@ mod tests {
 	#[test]
 	fn replacement_applies_target_acl_before_write_despite_parent_default_acl() {
 		use std::{
-			os::unix::{fs::PermissionsExt, io::AsRawFd},
+			os::unix::fs::PermissionsExt,
 			sync::atomic::{AtomicBool, Ordering},
 		};
 		const ACCESS: &[u8] = b"system.posix_acl_access\0";
@@ -2100,18 +1986,14 @@ mod tests {
 		let expected = target_acl.clone();
 		let checked = std::sync::Arc::new(AtomicBool::new(false));
 		let checked_hook = checked.clone();
-		BEFORE_REPLACEMENT_WRITE.with(|slot| {
-			*slot.borrow_mut() = Some(Box::new(move |file: &std::fs::File| {
-				let fd = file.as_raw_fd();
-				assert_eq!(
-					fd_xattr(fd, ACCESS).expect("read staged ACL"),
-					Some(expected),
-					"the target ACL must be installed before any mode change or write"
-				);
-				assert_eq!(file.metadata().expect("staged metadata").len(), 0);
-				checked_hook.store(true, Ordering::SeqCst);
-			}));
-		});
+		crate::confine_fs::set_before_write_hook(Box::new(move |fd| {
+			assert_eq!(
+				fd_xattr(fd, ACCESS).expect("read staged ACL"),
+				Some(expected),
+				"the target ACL must be installed before any write"
+			);
+			checked_hook.store(true, Ordering::SeqCst);
+		}));
 		write_source_file(&target, "const b = 2;\n", true).expect("write with inherited ACL");
 		assert!(checked.load(Ordering::SeqCst), "staging policy hook must run before write");
 		assert_eq!(linux_xattr(&target, ACCESS).expect("read final ACL"), Some(target_acl));

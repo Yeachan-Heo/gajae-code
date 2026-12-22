@@ -1109,10 +1109,11 @@ export declare function confinedUnlink(root: string, rootId: string, relative: s
 /**
  * Atomically replace or create `relative` beneath `root` with `data`.
  *
- * The bytes are staged in an exclusively created sibling temp file opened
- * through the pinned parent descriptor, synced, and published by an
- * exclusive rename or a rename exchange against that same descriptor. An
- * existing target keeps its mode, ownership, and ACL. A symlinked,
+ * The bytes are staged through the pinned parent descriptor, synced, and
+ * published by an exclusive rename or a rename exchange against that same
+ * descriptor. A new file is staged beside its final name; a replacement is
+ * staged in an owner-only directory there, and keeps the target's mode,
+ * ownership, and ACL. A symlinked,
  * hard-linked, or non-regular target is rejected. Missing parent directories
  * are created only when `create_parents` is set. When another process replaces
  * the destination during publication, the call fails and keeps that process's
