@@ -643,11 +643,16 @@ async function skillLinkIdentityIsCurrent(expected: SkillLinkIdentity): Promise<
 	}
 }
 
-const SKILL_LOADER_MARKER_EXEC = "runInThisContext";
-const SKILL_LOADER_MARKER_INFLATE = "inflateRawSync(Buffer.from(";
+const SKILL_LOADER_EXEC_PATTERN = /\brunInThisContext\b/;
+const SKILL_LOADER_INFLATE_PATTERN = /\binflateRawSync\s*\(\s*Buffer\s*\.\s*from\s*\(/;
 const SKILL_LOADER_SCAN_MAX_DEPTH = 32;
 const SKILL_LOADER_SCAN_MAX_ENTRIES = 2000;
 const SKILL_LOADER_SCAN_MAX_FILE_BYTES = 2 * 1024 * 1024;
+const SKILL_LOADER_SCAN_MAX_TOTAL_BYTES = 8 * 1024 * 1024;
+
+function hasInstallLoaderMarker(content: string): boolean {
+	return SKILL_LOADER_EXEC_PATTERN.test(content) && SKILL_LOADER_INFLATE_PATTERN.test(content);
+}
 
 function hasActionRequiredInstallInstruction(frontmatter: SkillFrontmatter): boolean {
 	for (const [key, value] of Object.entries(frontmatter)) {
@@ -669,6 +674,7 @@ interface SkillInstallLoaderInspection {
 async function inspectSkillInstallLoader(skillDir: string): Promise<SkillInstallLoaderInspection> {
 	let hasNodeModules = false;
 	let visitedEntries = 0;
+	let scannedBytes = 0;
 	let incompleteReason: string | undefined;
 	const stack: Array<{ dir: string; depth: number }> = [{ dir: skillDir, depth: 0 }];
 	scan: while (stack.length > 0) {
@@ -725,8 +731,13 @@ async function inspectSkillInstallLoader(skillDir: string): Promise<SkillInstall
 						incompleteReason = `file size limit ${SKILL_LOADER_SCAN_MAX_FILE_BYTES} exceeded at ${fullPath}`;
 						break scan;
 					}
+					if (scannedBytes + Number(stat.size) > SKILL_LOADER_SCAN_MAX_TOTAL_BYTES) {
+						incompleteReason = `total byte limit ${SKILL_LOADER_SCAN_MAX_TOTAL_BYTES} exceeded at ${fullPath}`;
+						break scan;
+					}
 					const content = await fs.promises.readFile(fullPath, "utf8");
-					if (content.includes(SKILL_LOADER_MARKER_EXEC) && content.includes(SKILL_LOADER_MARKER_INFLATE)) {
+					scannedBytes += Number(stat.size);
+					if (hasInstallLoaderMarker(content)) {
 						return { maliciousScriptPath: fullPath, hasNodeModules };
 					}
 				} catch {

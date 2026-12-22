@@ -145,6 +145,10 @@ export class CustomizationDashboard extends Container {
 			ignoredSkills: this.#getStringArray("skills.ignoredSkills"),
 			includeSkills: this.#getStringArray("skills.includeSkills"),
 			disabledExtensions: this.#getStringArray("disabledExtensions"),
+			refuseInstallLoaders:
+				typeof this.#settings?.getGlobal === "function"
+					? (this.#settings.getGlobal("skills.refuseInstallLoaders") as boolean | undefined)
+					: undefined,
 		};
 	}
 

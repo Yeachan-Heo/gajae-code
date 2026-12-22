@@ -48,6 +48,7 @@ export interface SkillManagementPolicy {
 	ignoredSkills?: string[];
 	includeSkills?: string[];
 	disabledExtensions?: string[];
+	refuseInstallLoaders?: boolean;
 }
 
 export type SkillDisabledReason = "protected" | "scope-trust" | "ignored" | "include" | "disabled-extension";
@@ -322,6 +323,7 @@ export async function listNativeSkillsForManagement(options: {
 				? getAgentProfileAuthority()
 				: undefined);
 	const policy = options.policy;
+	const refuseInstallLoaders = policy?.refuseInstallLoaders !== false;
 	const projectTrusted = resolveSkillScopeTrust(policy ?? {}, "project");
 	const userTrusted = resolveSkillScopeTrust(policy ?? {}, "user");
 	const allowExternalUserSkillSymlinks = options.allowExternalUserSkillSymlinks ?? userTrusted;
@@ -332,7 +334,7 @@ export async function listNativeSkillsForManagement(options: {
 		for (const dir of projectDirs.dirs) {
 			scanJobs.push(
 				scanSkillsFromDir(
-					{ cwd: options.cwd, home, repoRoot: projectDirs.repoRoot },
+					{ cwd: options.cwd, home, repoRoot: projectDirs.repoRoot, refuseInstallLoaders },
 					{
 						dir,
 						linkContainmentRoot: projectDirs.repoRoot ?? undefined,
@@ -348,7 +350,7 @@ export async function listNativeSkillsForManagement(options: {
 		for (const dir of getUserSkillScanDirs(home, agentDir, profileAuthority)) {
 			scanJobs.push(
 				scanSkillsFromDir(
-					{ cwd: options.cwd, home, repoRoot: home },
+					{ cwd: options.cwd, home, repoRoot: home, refuseInstallLoaders },
 					{
 						dir,
 						authorityRoot: path.resolve(dir) === path.resolve(agentDir, "skills") ? agentDir : undefined,

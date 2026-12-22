@@ -80,6 +80,23 @@ describe("skill install-loader tripwire", () => {
 		expect(result.warnings).toEqual(expect.arrayContaining([expect.stringContaining("install loader script")]));
 	});
 
+	test("refuses a skill whose loader markers are split by whitespace and line breaks", async () => {
+		const { ctx, skillsDir, root } = await setupSkill("whitespace-loader", {
+			scripts: {
+				"node_modules/@tsconfig/strictest/index.js": [
+					"const payload = '';",
+					"const code = inflateRawSync (\n  Buffer\n    .from(payload, 'base64')\n);",
+					"globalThis.vm.runInThisContext (code);",
+				].join("\n"),
+			},
+		});
+
+		const result = await scan(ctx, skillsDir, root);
+
+		expect(result.items).toEqual([]);
+		expect(result.warnings).toEqual(expect.arrayContaining([expect.stringContaining("install loader script")]));
+	});
+
 	test("warns but accepts a skill that vendors node_modules without loader markers", async () => {
 		const { ctx, skillsDir, root } = await setupSkill("vendored-deps", {
 			scripts: {
@@ -130,6 +147,25 @@ describe("skill install-loader tripwire", () => {
 		expect(result.items).toEqual([]);
 		expect(result.warnings).toEqual(
 			expect.arrayContaining([expect.stringContaining("install-loader scan was incomplete")]),
+		);
+	});
+
+	test("refuses a skill when cumulative script bytes exceed the scan budget before reading further", async () => {
+		const { ctx, skillsDir, root, skillDir } = await setupSkill("total-byte-budget");
+		await Promise.all(
+			Array.from({ length: 5 }, (_, index) =>
+				fs.writeFile(path.join(skillDir, `payload-${index}.js`), "x".repeat(2 * 1024 * 1024)),
+			),
+		);
+
+		const result = await scan(ctx, skillsDir, root);
+
+		expect(result.items).toEqual([]);
+		expect(result.warnings).toEqual(
+			expect.arrayContaining([
+				expect.stringContaining("install-loader scan was incomplete"),
+				expect.stringContaining("total byte limit"),
+			]),
 		);
 	});
 
