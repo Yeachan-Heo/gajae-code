@@ -622,6 +622,46 @@ test.each(["missing", "empty"] as const)("retains young legacy UUID staging with
 });
 
 test.each([
+	"missing",
+	"empty",
+] as const)("retains aged hostless legacy UUID staging with %s info during forced inspection", async kind => {
+	const { staging } = await legacyFixture(kind);
+	await ageStaging(staging);
+
+	const result = await inspectFileLockStagingDir(staging, () => "dead", true, LOCAL_HOST_ID);
+	expect(result).toMatchObject({
+		pid: DEAD_PID,
+		status: "unknown",
+		removed: false,
+		reason: "unverified_staging_directory",
+	});
+	expect(await fs.exists(staging)).toBe(true);
+});
+
+test.each([
+	"missing",
+	"empty",
+] as const)("retains aged hostless legacy UUID .removing staging with %s info", async kind => {
+	const { file, staging } = await legacyFixture(kind, ".removing");
+	await ageStaging(staging);
+	deadPid();
+
+	const result = await inspectFileLockStagingDir(staging, undefined, true, LOCAL_HOST_ID);
+	expect(result).toMatchObject({
+		pid: DEAD_PID,
+		status: "unknown",
+		removed: false,
+		reason: "unverified_staging_directory",
+	});
+	expect(await fs.exists(staging)).toBe(true);
+	expect(await fs.exists(`${staging}.owner`)).toBe(false);
+	const summary = await reapOrphanedLockStagingDirs(`${file}.lock`, { ownerHostId: LOCAL_HOST_ID });
+	expect(summary.removed).toEqual([]);
+	expect(summary.retained).toMatchObject([{ path: staging, reason: "unverified_staging_directory" }]);
+	expect(await fs.exists(staging)).toBe(true);
+});
+
+test.each([
 	"fresh",
 	"future",
 ] as const)("retains legacy UUID staging with %s empty info after the root is aged", async kind => {
