@@ -90,7 +90,7 @@ function expectActiveRail(rawLine: string | undefined): { plain: string; raw: st
 	return rail!;
 }
 
-async function browser(temporaryOnly = true, reasoning = false, extraModels = 0) {
+async function browser(temporaryOnly = true, reasoning = false, extraModels = 0, rows = 26) {
 	const base = reasoning ? getBundledModel("openai", "o3") : getBundledModel("openai", "gpt-4o");
 	const models = ["alpha", "beta"].map(provider => ({
 		...base,
@@ -128,7 +128,7 @@ async function browser(temporaryOnly = true, reasoning = false, extraModels = 0)
 	const selections: ModelSelectorSelection[] = [];
 	let cancelled = 0;
 	const selector = new ModelSelectorComponent(
-		{ requestRender() {} } as unknown as TUI,
+		{ terminal: { rows }, requestRender() {} } as unknown as TUI,
 		models[1],
 		settings,
 		registry,
@@ -345,6 +345,19 @@ test("shrinking from 90 to 89 columns hides the Browse rail and returns focus to
 	b.press(KEY.down);
 	expect(b.render(89)).toMatch(/›\s+executor/);
 	expect(b.selections).toEqual([]);
+});
+
+test("short terminals keep role validation and pinned comparisons visible", async () => {
+	const roles = await browser(false, false, 0, 11);
+	roles.press("n", ..."default", "\r");
+	expect(roles.render()).toContain("New role: default");
+	expect(roles.render()).toContain("Choose a unique lowercase name");
+	expect(roles.raw().length).toBeLessThanOrEqual(11);
+	const models = await browser(false, false, 30, 16);
+	models.press("\t", "\x10", KEY.down);
+	expect(models.render()).toContain("Pinned comparison:");
+	expect(models.render()).toContain("Current:");
+	expect(models.raw().length).toBeLessThanOrEqual(16);
 });
 
 test("navigation hints follow focus and the assignment menu owns the cursor", async () => {

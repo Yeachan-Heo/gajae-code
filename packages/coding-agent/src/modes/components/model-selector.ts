@@ -1325,6 +1325,14 @@ export class ModelSelectorComponent extends Container {
 		this.#filterModels(this.#searchInput.getValue(), selected);
 	}
 
+	#refreshSelectedProviderInBackground(): void {
+		void this.#refreshSelectedProvider().catch(error => {
+			this.#errorMessage = error instanceof Error ? error.message : String(error);
+			this.#updateList();
+			this.#requestRender();
+		});
+	}
+
 	#refreshCatalogView(): boolean {
 		const previousView = this.#captureViewSnapshot();
 		try {
@@ -1458,11 +1466,7 @@ export class ModelSelectorComponent extends Container {
 			}
 			this.#selectedIndex = this.#selectedIndexByTab.get(this.#getActiveTabId()) ?? 0;
 			this.#applyTabFilter();
-			void this.#refreshSelectedProvider().catch(error => {
-				this.#errorMessage = error instanceof Error ? error.message : String(error);
-				this.#updateList();
-				this.#requestRender();
-			});
+			this.#refreshSelectedProviderInBackground();
 		};
 		this.#tabBar = tabBar;
 		this.#headerContainer.addChild({
@@ -1733,6 +1737,20 @@ export class ModelSelectorComponent extends Container {
 			pageSize--;
 			lines = measure(pageSize);
 		}
+		// When only the selected row fits, prioritize the comparison over static details.
+		if (lines.length > height && this.#pinnedCompare && !this.#errorMessage && height >= 2) {
+			const selected = this.#getSelectedItem()?.model;
+			if (selected) {
+				const summary = (model: Model) =>
+					`${model.contextWindow} ctx · ${model.maxTokens} out · $/1M ${model.cost?.input ?? "?"} in / ${model.cost?.output ?? "?"} out`;
+				return [
+					lines[0],
+					theme.fg("muted", `Pinned comparison: ${sanitizeText(modelIdentity(this.#pinnedCompare))}`),
+					`Pinned: ${summary(this.#pinnedCompare)}`,
+					`Current: ${summary(selected)}`,
+				];
+			}
+		}
 		return lines;
 	}
 
@@ -1760,9 +1778,14 @@ export class ModelSelectorComponent extends Container {
 			theme.fg("dim", truncateToWidth(`Compaction: ${limit < 0 ? "default" : `${limit} tokens`}`, width)),
 		];
 		if (this.#newRoleName !== undefined) {
-			tail.push(
-				theme.fg("accent", truncateToWidth(`New role: ${this.#newRoleName}_`, width)),
-				theme.fg("dim", truncateToWidth("Enter pick · Esc cancel", width)),
+			return this.#padPaneLines(
+				[
+					theme.fg("accent", `New role: ${this.#newRoleName}_`),
+					...(this.#roleNotice ? [theme.fg("warning", this.#roleNotice)] : []),
+					theme.fg("dim", "Enter pick · Esc cancel"),
+				],
+				paneHeight,
+				width,
 			);
 		}
 		if (this.#roleNotice) tail.push(theme.fg("warning", truncateToWidth(this.#roleNotice, width)));
@@ -1771,8 +1794,7 @@ export class ModelSelectorComponent extends Container {
 				theme.fg("dim", truncateToWidth("Image: skip unavailable models only; no retry on request failure", width)),
 			);
 		}
-		const hintLines =
-			this.#browseFocused || this.#newRoleName !== undefined ? [] : this.#renderRoleHintLines(width, image);
+		const hintLines = this.#browseFocused ? [] : this.#renderRoleHintLines(width, image);
 		const hintReserve = Math.min(hintLines.length, Math.max(0, paneHeight - 1 - tail.length - 3));
 		const rowsBudget = Math.max(1, paneHeight - 1 - tail.length - hintReserve);
 		let visibleRows = Math.min(rows.length, rowsBudget);
@@ -1941,14 +1963,18 @@ export class ModelSelectorComponent extends Container {
 		return lines;
 	}
 
-	#returnToRoles(): void {
-		this.#browseFocused = false;
+	#clearRoleEditState(): void {
 		this.#assigningRole = undefined;
 		this.#roleEditRequest = undefined;
 		this.#preselectModelIdentity = undefined;
 		this.#newRoleName = undefined;
 		this.#roleNotice = "";
 		this.#imageRoleFilter = false;
+	}
+
+	#returnToRoles(): void {
+		this.#browseFocused = false;
+		this.#clearRoleEditState();
 		this.#imageInputFilter = false;
 		this.#reasoningFilter = false;
 		this.#pinnedCompare = undefined;
@@ -3038,6 +3064,11 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#switchToModelMode(seed?: string, options?: { imageRoleFilter?: boolean }): void {
+		// Presets can stay open across catalog/auth changes; always re-materialize the
+		// latest model list before rebuilding the models view so selections cannot
+		// point into the previous catalog.
+		if (this.#catalogLoaded) this.#refreshCatalogView();
+		if (options?.imageRoleFilter) this.#clearRoleEditState();
 		this.#viewMode = "models";
 		this.#browseFocused = false;
 		this.#expandedPresetProviderId = undefined;
@@ -4109,7 +4140,8 @@ export class ModelSelectorComponent extends Container {
 		return this.#rolesFirst && this.#wideBrowser && !this.#temporaryOnly && !this.#smartRoutingOnly;
 	}
 
-	#openPresetsFromBrowser(focusContent: boolean): void {
+	#openPresetsFromBrowser(focusContent: boolean, preserveRoleEdit = false): void {
+		if (!preserveRoleEdit) this.#clearRoleEditState();
 		this.#rememberModelSelection();
 		this.#smartRoutingPanel = undefined;
 		const wasPresets = this.#viewMode === "presets";
@@ -4131,28 +4163,37 @@ export class ModelSelectorComponent extends Container {
 		const target = items[((index % items.length) + items.length) % items.length];
 		if (!target) return;
 		if (target.tab === "presets") {
-			if (this.#viewMode !== "presets") this.#openPresetsFromBrowser(false);
+			if (this.#viewMode !== "presets") this.#openPresetsFromBrowser(false, true);
 			else this.#requestRender();
 			return;
 		}
-		const tab = this.#providers[target.tab];
-		if (!tab) return;
+		const targetTab = this.#providers[target.tab];
+		if (!targetTab) return;
 		if (this.#viewMode === "models" && this.#activeTabIndex === target.tab) {
 			this.#requestRender();
 			return;
 		}
+		const wasPresets = this.#viewMode === "presets";
 		this.#rememberModelSelection();
 		this.#viewMode = "models";
 		this.#smartRoutingPanel = undefined;
 		this.#activeTabIndex = target.tab;
 		this.#pickerEffort = undefined;
 		if (this.#catalogLoaded) {
+			// Presets can sit open while provider auth/catalog changes; re-materialize
+			// the latest model list before presenting the returned provider view.
+			if (wasPresets && this.#refreshCatalogView()) {
+				const refreshedIndex = this.#providers.findIndex(tab => tab.id === targetTab.id);
+				const fallbackIndex = this.#providers.findIndex(tab => tab.id === ALL_TAB);
+				this.#activeTabIndex = refreshedIndex >= 0 ? refreshedIndex : fallbackIndex >= 0 ? fallbackIndex : 0;
+				this.#applyTabFilter();
+			}
 			this.#presentCatalogView();
-			this.#restoreModelSelection(tab.id);
+			this.#restoreModelSelection(this.#getActiveTabId());
 			this.#updateList();
 			this.#requestRender();
 		} else {
-			this.#selectedIndex = this.#selectedIndexByTab.get(tab.id) ?? 0;
+			this.#selectedIndex = this.#selectedIndexByTab.get(targetTab.id) ?? 0;
 			void this.#initializeCatalogView();
 			this.#requestRender();
 		}
@@ -4161,11 +4202,17 @@ export class ModelSelectorComponent extends Container {
 	#focusBrowseContent(): void {
 		if (!this.#browseFocused) return;
 		this.#browseFocused = false;
+		if (this.#viewMode === "presets") {
+			this.#clearRoleEditState();
+			this.#requestRender();
+			return;
+		}
 		if (this.#viewMode === "models" && this.#getActiveTabId() === ROLES_TAB) {
 			this.#returnToRoles();
 			return;
 		}
 		this.#requestRender();
+		if (this.#viewMode === "models") this.#refreshSelectedProviderInBackground();
 	}
 
 	#handleBrowseRailInput(keyData: string): boolean {
@@ -4173,6 +4220,7 @@ export class ModelSelectorComponent extends Container {
 		const bindings = getKeybindings();
 		if (matchesKey(keyData, "escape")) {
 			this.#browseFocused = false;
+			if (this.#viewMode === "presets") this.#clearRoleEditState();
 			this.#requestRender();
 			return true;
 		}
@@ -4350,9 +4398,7 @@ export class ModelSelectorComponent extends Container {
 				return;
 			}
 			if (matchesKey(keyData, "f2")) {
-				this.#viewMode = "presets";
-				this.#renderPresetLanding();
-				void this.#initializePresetLanding();
+				this.#openPresetsFromBrowser(true);
 				return;
 			}
 			if (bindings.matches(keyData, "tui.select.confirm") || keyData === "\n" || keyData === "\r") {
@@ -4637,10 +4683,12 @@ export class ModelSelectorComponent extends Container {
 			return;
 		}
 		if (row.kind === "browse") {
+			this.#clearRoleEditState();
 			this.#switchToModelMode();
 			return;
 		}
 		if (row.kind === "imageRole") {
+			this.#clearRoleEditState();
 			this.#switchToModelMode(undefined, { imageRoleFilter: true });
 			return;
 		}

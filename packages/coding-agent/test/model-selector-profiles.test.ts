@@ -51,6 +51,7 @@ function createRegistry(options: { missingCredentials?: boolean } = {}) {
 	]);
 	return {
 		refresh: vi.fn(async () => {}),
+		refreshProvider: vi.fn(async () => {}),
 		getError: () => undefined,
 		getAvailable: () => [defaultModel, alternateModel, aliasModel, providerBDefault],
 		getAll: () => [defaultModel, alternateModel, aliasModel, providerBDefault],
@@ -1569,6 +1570,177 @@ describe("model selector profiles", () => {
 		expect(rendered).toContain("Run /login provider-a");
 		expect(rendered).not.toContain("Preset preview:");
 		expect(selector.render(110).length).toBe(frameHeight);
+		selector.dispose();
+	});
+
+	test("browse provider Right and Enter refresh online-if-uncached like Tab while preview stays offline", async () => {
+		for (const openKey of ["\x1b[C", "\r"]) {
+			setThemeInstance(testTheme);
+			const registry = createRegistry();
+			const selector = createSelector(() => {}, {
+				rolesFirst: true,
+				registry,
+				sessionId: "browse-provider-session",
+			});
+			await Bun.sleep(10);
+			setThemeInstance(testTheme);
+
+			selector.handleInput("\x1b[D");
+			let previewedProvider = false;
+			for (let step = 0; step < 12; step++) {
+				const rendered = normalizeRenderedText(selector.render(110).join("\n"));
+				if (rendered.includes("Models · PROVIDER A ·")) {
+					previewedProvider = true;
+					break;
+				}
+				selector.handleInput("\x1b[B");
+			}
+			expect(previewedProvider).toBe(true);
+			expect(registry.refreshProvider).not.toHaveBeenCalled();
+
+			selector.handleInput(openKey);
+			await Bun.sleep(10);
+			expect(registry.refreshProvider).toHaveBeenCalledTimes(1);
+			expect(registry.refreshProvider).toHaveBeenCalledWith(
+				"provider-a",
+				"online-if-uncached",
+				"browse-provider-session",
+			);
+			selector.dispose();
+		}
+	});
+
+	test("returning from presets via Tab rematerializes a catalog changed while presets was open", async () => {
+		setThemeInstance(testTheme);
+		const freshModel = model("provider-a", "fresh-after-presets");
+		let models = [defaultModel, alternateModel, aliasModel, providerBDefault];
+		let catalogChanged: (() => void) | undefined;
+		const registry = createRegistry() as unknown as TestModelRegistry & {
+			getAvailable: () => Model[];
+			getAll: () => Model[];
+			onCatalogChanged: (listener: () => void) => () => void;
+		};
+		registry.getAvailable = () => models;
+		registry.getAll = () => models;
+		registry.onCatalogChanged = listener => {
+			catalogChanged = listener;
+			return () => {};
+		};
+		const selector = createSelector(() => {}, { rolesFirst: true, registry });
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+
+		selector.handleInput("\x1bOQ");
+		await Bun.sleep(10);
+		expect(selector.__testViewMode()).toBe("presets");
+
+		models = [defaultModel, freshModel, aliasModel, providerBDefault];
+		catalogChanged?.();
+		await Bun.sleep(0);
+
+		selector.handleInput("\t");
+		await Bun.sleep(10);
+		const rendered = normalizeRenderedText(selector.render(220).join("\n"));
+		expect(selector.__testViewMode()).toBe("models");
+		expect(rendered).toContain("fresh-after-presets");
+		expect(rendered).not.toContain("provider-a/alternate");
+		selector.dispose();
+	});
+
+	test("returning from presets via the browse rail rematerializes a catalog changed while presets was open", async () => {
+		setThemeInstance(testTheme);
+		const freshModel = model("provider-a", "fresh-via-browse");
+		let models = [defaultModel, alternateModel, aliasModel, providerBDefault];
+		let catalogChanged: (() => void) | undefined;
+		const baseRegistry = createRegistry();
+		const refreshProvider = baseRegistry.refreshProvider;
+		const registry = baseRegistry as unknown as TestModelRegistry & {
+			getAvailable: () => Model[];
+			getAll: () => Model[];
+			onCatalogChanged: (listener: () => void) => () => void;
+		};
+		registry.getAvailable = () => models;
+		registry.getAll = () => models;
+		registry.onCatalogChanged = listener => {
+			catalogChanged = listener;
+			return () => {};
+		};
+		const selector = createSelector(() => {}, { rolesFirst: true, registry });
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+
+		selector.handleInput("\x1bOQ");
+		await Bun.sleep(10);
+		expect(selector.__testViewMode()).toBe("presets");
+
+		models = [defaultModel, freshModel, aliasModel, providerBDefault];
+		catalogChanged?.();
+		await Bun.sleep(0);
+
+		selector.handleInput("\x1b[D");
+		let previewedProvider = false;
+		for (let step = 0; step < 12; step++) {
+			const rendered = normalizeRenderedText(selector.render(110).join("\n"));
+			if (rendered.includes("Models · PROVIDER A ·")) {
+				previewedProvider = true;
+				break;
+			}
+			selector.handleInput("\x1b[B");
+			await Bun.sleep(0);
+		}
+		expect(previewedProvider).toBe(true);
+		const rendered = normalizeRenderedText(selector.render(110).join("\n"));
+		expect(rendered).toContain("fresh-via-browse");
+		expect(rendered).not.toContain("provider-a/alternate");
+		expect(refreshProvider).not.toHaveBeenCalled();
+		selector.dispose();
+	});
+
+	test("F2 from an executor assignment into Presets and Image Role does not reuse the stale executor target", async () => {
+		setThemeInstance(testTheme);
+		const imageModel = {
+			...model("provider-a", "image-1"),
+			input: ["text", "image"],
+			output: ["image"],
+		} as Model;
+		const select = vi.fn();
+		const registry = createRegistry();
+		registry.getAvailable = () => [defaultModel, alternateModel, imageModel, aliasModel, providerBDefault];
+		registry.getAll = registry.getAvailable;
+		const selector = createSelector(select, {
+			rolesFirst: true,
+			registry,
+			settings: Settings.isolated({
+				"task.agentModelOverrides": { executor: "provider-a/alternate" },
+			}),
+		});
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+
+		selector.handleInput("\x1b[B");
+		selector.handleInput("\r");
+		await Bun.sleep(0);
+		selector.handleInput("\x1bOQ");
+		await Bun.sleep(10);
+		expect(selector.__testViewMode()).toBe("presets");
+
+		for (let step = 0; step < 12 && selector.__testSelectedPresetRowIdentity() !== "imageRole"; step++) {
+			selector.handleInput("\x1b[B");
+		}
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("imageRole");
+		selector.handleInput("\n");
+		await Bun.sleep(0);
+
+		const rendered = normalizeRenderedText(selector.render(220).join("\n"));
+		expect(selector.__testViewMode()).toBe("models");
+		expect(rendered).toContain("image-1");
+		expect(rendered).not.toContain("provider-a/default");
+		expect(rendered).not.toContain("Assign executor");
+
+		selector.handleInput("\r");
+		await Bun.sleep(0);
+		expect(select).not.toHaveBeenCalledWith(expect.objectContaining({ role: "executor" }));
+		expect(select).not.toHaveBeenCalled();
 		selector.dispose();
 	});
 });
