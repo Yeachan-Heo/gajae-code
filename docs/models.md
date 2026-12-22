@@ -435,11 +435,13 @@ The proxy provider is a normal `providers:` entry. Add it with `gjc setup provid
 - Only providers the bundled preset catalog treats as routable are rewritten; providers outside that set (for example a custom `acme-private`) keep the direct credential error.
 - A routed selector must have exactly one matching proxy catalog model. Exact `<direct-provider>/<model>` proxy ids win over suffix matches; missing or ambiguous matches fail activation before any role can run.
 
-`/model` (Ctrl+L) opens **Roles**. Move to a role and press Enter to search from its current assignment. Enter saves the highlighted model for that role only, after any requested thinking choice. Esc backs out one step without saving. F2 from Roles opens provider presets for preview and session or default activation. On a Roles row, `f` appends a fallback retry (shown as indented `retry N` rows, or `alt N` for image), Enter on a retry replaces it, `t` cycles thinking effort, `x` clears the row or chain, `[`/`]` reorder retries or cycle order, `c` toggles text-role cycle membership, `l` cycles the compaction threshold, and `n` creates a custom role. Each action commits atomically; Esc cancels the current picker or name entry without changing settings. The footer shows the current cycle order and compaction limit.
+`/model` (Ctrl+L) opens **Roles**. Move to a role and press Enter to search from its current assignment. Enter saves the highlighted model for that role only, after any requested thinking choice. Esc backs out one step without saving. F2 from Roles opens the grouped provider preset catalog for preview and session or default activation; from that catalog, Tab opens the model browser. On a Roles row, `f` appends a fallback retry (shown as indented `retry N` rows, or `alt N` for image), Enter on a retry replaces it, `t` cycles thinking effort, `x` clears the row or chain, `[`/`]` reorder retries or cycle order, `c` toggles text-role cycle membership, `l` cycles the compaction threshold, and `n` creates a custom role. Each action commits atomically; Esc cancels the current picker or name entry without changing settings. The footer shows the current cycle order and compaction limit.
 
 `/modelpreset` opens **Switch to model preset** with just your saved `models.yml` profile names. Use Up/Down and Enter to switch for this session without changing the saved default, or Esc to cancel. To create a preset or browse built-in and registry profiles, use `/model` then F2. `/modelpreset` is TUI-only and unavailable over ACP.
 
-Type from Roles or Tab to **All models** to browse without a target. Tab/Shift+Tab or Right/Left cycle scopes including providers and Recent. Search by name, ID, `provider/id`, or `@role` for assigned models. Up/Down move one row; Page Up/Down move ten. Without a target, Enter opens the assignment menu; confirm the target and any requested thinking level to save. In the model picker, Ctrl+V filters image-capable input models, Ctrl+R filters reasoning models, and Ctrl+P pins the selected model for side-by-side catalog cost, context/output limit, and session tok/s comparison.
+At 90 terminal columns and wider, the model browser's Browse rail lists the `Roles`, `Presets`, `All models`, `Recent`, and `Canonical` scopes followed by a Providers section for individual providers; F2 opens the same grouped preset catalog as `Presets`. Left focuses Browse, Up/Down preview a scope or provider, and Right or Enter returns to the content without applying a selection. Tab and Shift+Tab follow the displayed order in either direction. Recent shows previously used models; Canonical groups provider variants under a shared model selector. When editing a role, the heading names the role and the primary or retry slot. Providers, All models (including search results), preset groups and the presets within each group list available entries first. Recent keeps its usage order. Dimmed providers and models reflect the last known authentication and discovery state, not a live connection test. Below 90 columns, the previous tabbed layout remains: type from Roles or Tab to **All models** to browse without a target, and Tab/Shift+Tab or Right/Left cycle scopes including providers and Recent; the current scope is shown above search.
+
+Search by name, ID, `provider/id`, or `@role` for assigned models. Up/Down move one row; Page Up/Down move by the visible list height. Without a target, Enter opens the assignment menu; confirm the target and any requested thinking level to save. In the model picker, Ctrl+V filters image-capable input models, Ctrl+R filters reasoning models, and Ctrl+P pins the selected model for side-by-side catalog cost, context/output limit, and session tok/s comparison.
 
 Alt+P opens the compact **session-only** picker on the current model. Alt+Left/Right adjusts supported thinking levels. Enter switches without saving a default, prompting for effort when needed. Direct `/model` arguments still use the command syntax, not the picker.
 
@@ -1027,7 +1029,7 @@ So a model can exist in registry but not be selectable until auth is available.
 - exact model id (provider inferred)
 - fuzzy/substring matching
 - glob scope patterns in `--models` (e.g. `openai/*`, `*sonnet*`)
-- optional `:thinkingLevel` suffix (`off|minimal|low|medium|high|xhigh`)
+- optional `:thinkingLevel` suffix (`off|minimal|low|medium|high|xhigh|max|persistent`)
 
 `--provider` is legacy; `--model` is preferred.
 
@@ -1104,7 +1106,7 @@ Both surfaces keep provider-prefixed models visible and selectable.
 
 They now also expose canonical/coalesced models:
 
-- `/model` includes a canonical view alongside provider tabs
+- `/model` exposes `Canonical` as a Browse scope at 90 columns and wider (a tab below that width) alongside All models, Recent, Presets, and provider views
 - `--list-models` prints a canonical section plus the concrete provider rows
 
 Selecting a canonical entry stores the canonical selector. Selecting a provider row stores the explicit `provider/modelId`.
@@ -1189,7 +1191,7 @@ Request shaping:
 Reasoning / thinking:
 
 - `supportsReasoningEffort` — accept OpenAI-style `reasoning_effort`. Default: auto for bundled/audited providers and recognized first-party endpoints; `false` for unknown custom endpoints. Set `true` only from provider documentation or probe evidence, and pair it with explicit `reasoning: true` plus `thinking` metadata.
-- `reasoningEffortMap` — partial map from internal effort levels (`minimal|low|medium|high|xhigh`) to provider-specific strings (e.g. DeepSeek maps `xhigh -> "max"`).
+- `reasoningEffortMap` — partial map from internal effort levels (`minimal|low|medium|high|xhigh|max|persistent`) to provider-specific strings (e.g. DeepSeek maps `xhigh -> "max"`).
 - `thinkingFormat` — request shape for thinking: `"openai"` (`reasoning_effort`), `"openrouter"` (`reasoning: { effort }`), `"zai"` (`thinking: { type: "enabled" }`), `"qwen"` (top-level `enable_thinking`), or `"qwen-chat-template"` (`chat_template_kwargs.enable_thinking`). Default: `"openai"`.
 - `reasoningContentField` — assistant field carrying chain-of-thought: `"reasoning_content"`, `"reasoning"`, or `"reasoning_text"`. Default: auto.
 - `requiresReasoningContentForToolCalls` — assistant tool-call turns must round-trip the reasoning field (DeepSeek-R1, Kimi, OpenRouter when reasoning is on). Default: `false`.
@@ -1249,6 +1251,33 @@ providers:
 ```
 
 Other Anthropic-side compatibility knobs such as `disableAdaptiveThinking` and `supportsEagerToolInputStreaming` remain built-in catalog metadata rather than `models.yml` fields. `disableStrictTools` stays a provider-level setting (below).
+
+### Persistent reasoning (`gpt-6.3-astra`)
+
+`gpt-6.3-astra` on `openai` (`openai-responses`) and `openai-codex` (`openai-codex-responses`) supports the opt-in `persistent` thinking level, selected with `--thinking persistent`, `:persistent`, or the thinking selector. Persistent mode is not a reasoning depth: when the selected model does not advertise it, the request falls back to the model's default thinking level instead of sending it.
+
+Persistent mode is opt-in twice. An endpoint advertising only `persistent` never makes it a default: startup and ordinary effort clamping stay on the standard depths, and only an explicit selection sends it. The first-party `api.openai.com` and `chatgpt.com/backend-api` routes are the only endpoints assumed to implement the persistent contract; a custom Responses-compatible base URL must declare `reasoningEffortMap.persistent` in its `compat` block to opt the endpoint in. Without that declaration a persistent request is rejected instead of sending the experimental field and hosted clock tool to an endpoint that may not implement them.
+
+For a persistent request, both providers omit `reasoning.effort` and send:
+
+```json
+{
+  "reasoning": {
+    "experimental": {
+      "persistent": { "deadline": "24h" }
+    }
+  },
+  "tools": [{ "type": "clock" }]
+}
+```
+
+The hosted `clock` tool is appended to the existing tool roster (or becomes the only tool when none were supplied). The stream idle/first-event watchdog uses the 24-hour server deadline as its built-in fallback in persistent mode only; explicit model timeouts, caller options, and environment overrides still take precedence, while ordinary requests keep the shared OpenAI-family default.
+
+This shape follows the official Responses API contract:
+
+- [Responses create API reference](https://developers.openai.com/api/reference/resources/responses/methods/create)
+- [Reasoning guide](https://developers.openai.com/api/docs/guides/reasoning)
+
 
 ### Strict tool schemas (`disableStrictTools`)
 
