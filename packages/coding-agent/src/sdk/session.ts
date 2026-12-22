@@ -2729,10 +2729,20 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		let savedDefaultModelProvider: string | undefined;
 		let deferredMissingSessionRecovery = false;
 		let retainedRecoveryBindingsAfterLateRestore = false;
-		// Provider/id the provisional preset recovery selected before extension loading. Late recovery
-		// resolving the same model did not choose it after a commit, so it keeps the earlier selection
-		// generation and exact-rebinds through the final guard instead of failing closed.
+		// Provider/id the provisional preset recovery selected before extension loading, and the commit
+		// generation it was chosen at. Late recovery resolving the same model did not choose it after a
+		// commit, so it keeps the earlier selection generation and exact-rebinds through the final guard
+		// instead of failing closed.
 		let provisionalRecoveryModel: { provider: string; id: string } | undefined;
+		let provisionalRecoveryCommitGeneration: number | undefined;
+		// Commit generation the pre-extension model resolution started under. A commit that lands while
+		// extensions load moves the catalog beneath it, so a fallback a late recovery picks afterwards
+		// was never selected against the configuration this startup began with.
+		const preExtensionCommitGeneration = modelRegistry.savedModelCommitGeneration;
+		// Late recovery accepted a fallback other than the provisional one after a commit landed. It was
+		// not selected before the configuration moved, so the final guard fails closed instead of
+		// admitting a model the saved transcript never named.
+		let postCommitFallbackSelected = false;
 		let recoveredSessionDefault:
 			| {
 					entries: string[];
@@ -2810,6 +2820,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							modelFromSavedChain = false;
 							modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
 							provisionalRecoveryModel = { provider: recovery.model.provider, id: recovery.model.id };
+							provisionalRecoveryCommitGeneration = modelSelectedCommitGeneration;
 							recoveredSessionDefault = recovery;
 							startupActiveModelProfile = undefined;
 							modelFallbackMessage =
@@ -5076,15 +5087,19 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						model = recovery.model;
 						restoredSavedSelector = undefined;
 						modelFromSavedChain = false;
-						// Re-resolving the model provisional recovery already selected does not move the
+						// Re-resolving the model provisional recovery already selected keeps the earlier
 						// selection generation: a commit landed while extensions loaded, so the model still
-						// has to exact-rebind below. A different model chosen after the commit keeps the
-						// current generation and is rejected by the final guard instead.
+						// has to exact-rebind below. A different model chosen after that commit was never
+						// selected before the configuration moved, so it records explicit post-commit state
+						// the final guard rejects even when no selecting acquisition took a generation.
 						if (
 							provisionalRecoveryModel?.provider !== recovery.model.provider ||
 							provisionalRecoveryModel.id !== recovery.model.id
-						)
-							modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
+						) {
+							postCommitFallbackSelected =
+								modelRegistry.savedModelCommitGeneration !==
+								(provisionalRecoveryCommitGeneration ?? preExtensionCommitGeneration);
+						}
 						if (options.thinkingLevel !== undefined) {
 							thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
 						} else if (restoredThinkingLevel !== undefined && restoredThinkingLevel !== ThinkingLevel.Inherit) {
@@ -5967,11 +5982,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		// A provider-setup commit since `model` was selected may have moved its provider. Rebind the
 		// exact provider/id to the committed catalog, or fail closed: never reselect, which could leave
-		// the saved model's provider. An interrupted restore, or a fallback chosen after a commit that
-		// landed following initial cleanup and discovery, may only keep a model resolved from the saved
-		// chain; fallback selected outside it is not admissible after the configuration changed. A model
-		// already selected before the commit still exact-rebinds below. A model-less startup has no
-		// fallback to reject and keeps its diagnostic, such as an unavailable saved credential pin.
+		// the saved model's provider. An interrupted restore, a fallback chosen after a commit that
+		// landed following initial cleanup and discovery, or a late recovery that swapped provisional
+		// recovery for a different fallback across that commit, may only keep a model resolved from the
+		// saved chain; fallback selected outside it is not admissible after the configuration changed.
+		// A model already selected before the commit still exact-rebinds below. A model-less startup has
+		// no fallback to reject and keeps its diagnostic, such as an unavailable saved credential pin.
 		// No await may separate the final check from the Agent construction.
 		// A commit that interrupted the saved-model restore must not be papered over by a fallback that
 		// selects a different id on the committed endpoint: the saved selector is authoritative, so
@@ -5999,7 +6015,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const commitBeforeModelSelection =
 			selectedCommitGeneration !== undefined &&
 			(modelSelectedCommitGeneration ?? modelRegistry.savedModelCommitGeneration) !== selectedCommitGeneration;
-		if ((selectionInterrupted || commitBeforeModelSelection) && model && !modelFromSavedChain) {
+		if (
+			(selectionInterrupted || commitBeforeModelSelection || postCommitFallbackSelected) &&
+			model &&
+			!modelFromSavedChain
+		) {
 			const head = defaultModelEntries[0] ? parseModelString(defaultModelEntries[0]) : undefined;
 			const headLabel = head ? `${head.provider}/${head.id}` : (defaultModelEntries[0] ?? "saved model");
 			throw new Error(`Model ${headLabel} is no longer available after its provider configuration changed.`);

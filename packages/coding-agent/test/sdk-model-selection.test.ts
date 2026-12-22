@@ -3131,6 +3131,47 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 
+		test("a late recovery that swaps in a different fallback after a commit fails closed", async () => {
+			const profileName = "fixture-late-recovery-swap-profile";
+			let mappedModel = commitModel;
+			using hosts = recordHosts(host => (host === NEW ? ["other-model"] : [commitModel]));
+			// Provisional recovery needs the pre-commit catalog before extension loading starts.
+			await seedProviders({ "fixture-commit": OLD });
+			await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+			const profiles = modelRegistry.getModelProfiles.bind(modelRegistry);
+			using _profiles = vi.spyOn(modelRegistry, "getModelProfiles").mockImplementation(() => {
+				const next = new Map(profiles());
+				next.set(profileName, {
+					name: profileName,
+					source: "user",
+					requiredProviders: [],
+					modelMapping: { default: `fixture-commit/${mappedModel}` },
+				});
+				return next;
+			});
+			let commit: Promise<void> | undefined;
+			const error = await startupError({
+				...buildSessionOptions(undefined, commitSession("fixture-commit/missing-model")),
+				credentialSessionId: commitScope,
+				settings: Settings.isolated({ "modelProfile.default": profileName }),
+				extensions: [
+					async () => {
+						// Provisional recovery selected the preset's pre-commit model; the commit then moves
+						// the durable preset onto an unrelated id.
+						commit = queueCommit({ "fixture-commit": NEW });
+						hosts.held = true;
+						await commit;
+						mappedModel = "other-model";
+						await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+					},
+				],
+			});
+			expect(commit).toBeDefined();
+			await commit;
+			expect(error.message).toContain("Model fixture-commit/missing-model is no longer available");
+			expect(hosts.afterHold).not.toContain(OLD);
+		});
+
 		test("a commit during selection that drops the model fails closed instead of switching provider", async () => {
 			await seedProviders({ "fixture-commit": OLD });
 			using hosts = recordHosts(host => (host === NEW ? [] : [commitModel]));
