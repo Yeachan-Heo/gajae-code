@@ -712,73 +712,96 @@ describe("tool completion compacts the pinned TUI", () => {
 	}
 
 	for (const isProcessTerminal of [false, true]) {
-		it(`does not duplicate committed tool rows when folding across an IRC lane change (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
-			const width = 100;
-			const terminal = new VirtualTerminal(width, 24, { isProcessTerminal });
-			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
-			const chatContainer = new Container();
-			const split = new IrcSplitViewComponent(chatContainer, new IrcObservationLedger(), sidebarTheme);
-			split.setVisible(false);
-			const toolA = new ToolExecutionComponent("bash", { command: "printf a" }, {}, undefined, tui);
-			const toolB = new ToolExecutionComponent("bash", { command: "printf b" }, {}, undefined, tui);
+		it(`keeps a root preview before empty settled siblings (process=${isProcessTerminal})`, async () => {
+			const terminal = new VirtualTerminal(80, 24, { isProcessTerminal });
+			const tui = new TUI(terminal);
+			const tool = new ToolExecutionComponent("bash", { command: "printf live-root" }, {}, undefined, tui);
 			const footer = fixed(["editor", "footer"]);
-			chatContainer.addChild(new Text(`preceding-${"x".repeat(80)}`, 0, 0));
-			chatContainer.addChild(toolA);
-			chatContainer.addChild(toolB);
-			tui.addChild(split);
+			tui.addChild(tool);
+			tui.addChild(new Container());
+			tui.addChild(fixed([]));
 			tui.addChild(footer);
 			tui.setBottomPinnedComponent(footer);
-			const toolAIds = Array.from({ length: 100 }, (_, i) => `tool-a-${String(i).padStart(3, "0")}`);
-			const render = async () => {
-				tui.requestRender();
-				await terminal.waitForRender();
-				await terminal.waitForRender();
-			};
-			const tokens = (lines: string[]): string[] => lines.flatMap(line => line.match(/tool-a-\d{3}/g) ?? []);
 			try {
 				tui.start();
 				await terminal.waitForRender();
-				toolB.updateResult(
-					{
-						content: [{ type: "text", text: Array.from({ length: 40 }, (_, i) => `b-stream-${i}`).join("\n") }],
-					},
-					true,
-				);
-				toolA.updateResult(
-					{ content: [{ type: "text", text: toolAIds.map(id => `${id}-${"x".repeat(75)}`).join("\n") }] },
-					false,
-				);
-				await render();
-
-				toolA.setExpanded(true);
-				await render();
-				expect(toolA.render(width).length).toBeGreaterThan(100);
-				const nativeBefore = tokens(plain(terminal.getScrollBuffer()).slice(0, -terminal.rows));
-				expect(nativeBefore.length).toBeGreaterThan(0);
-
-				toolA.setExpanded(false);
-				await render();
-				split.setVisible(true);
-				await render();
-				toolA.setExpanded(true);
-				await render();
-
-				expect(tokens(plain(terminal.getScrollBuffer()))).toEqual(toolAIds);
-				tui.suspend();
-				await terminal.flush();
-				terminal.resize(60, 24);
-				tui.start();
-				await terminal.waitForRender();
-				toolB.updateResult({ content: [{ type: "text", text: "done-b" }] }, false);
-				await render();
-				expect(tokens(plain(terminal.getScrollBuffer()))).toEqual(toolAIds);
-				expect(plain(terminal.getViewport()).join("\n")).toContain("done-b");
+				expect(plain(terminal.getViewport()).join("\n")).toContain("printf live-root");
 			} finally {
-				toolA.dispose();
-				toolB.dispose();
+				tool.dispose();
 				tui.stop();
 			}
 		});
+		for (const coalesced of [false, true]) {
+			it(`does not duplicate committed tool rows when folding across an IRC lane change (coalesced=${coalesced}, ${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+				const width = 100;
+				const terminal = new VirtualTerminal(width, 24, { isProcessTerminal });
+				const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+				const chatContainer = new Container();
+				const split = new IrcSplitViewComponent(chatContainer, new IrcObservationLedger(), sidebarTheme);
+				split.setVisible(false);
+				const toolA = new ToolExecutionComponent("bash", { command: "printf a" }, {}, undefined, tui);
+				const toolB = new ToolExecutionComponent("bash", { command: "printf b" }, {}, undefined, tui);
+				const footer = fixed(["editor", "footer"]);
+				chatContainer.addChild(new Text(`preceding-${"x".repeat(80)}`, 0, 0));
+				chatContainer.addChild(toolA);
+				chatContainer.addChild(toolB);
+				tui.addChild(split);
+				tui.addChild(footer);
+				tui.setBottomPinnedComponent(footer);
+				const toolAIds = Array.from({ length: 100 }, (_, i) => `tool-a-${String(i).padStart(3, "0")}`);
+				const render = async () => {
+					tui.requestRender();
+					await terminal.waitForRender();
+					await terminal.waitForRender();
+				};
+				const tokens = (lines: string[]): string[] => lines.flatMap(line => line.match(/tool-a-\d{3}/g) ?? []);
+				try {
+					tui.start();
+					await terminal.waitForRender();
+					toolB.updateResult(
+						{
+							content: [
+								{ type: "text", text: Array.from({ length: 40 }, (_, i) => `b-stream-${i}`).join("\n") },
+							],
+						},
+						true,
+					);
+					toolA.updateResult(
+						{ content: [{ type: "text", text: toolAIds.map(id => `${id}-${"x".repeat(75)}`).join("\n") }] },
+						false,
+					);
+					await render();
+
+					toolA.setExpanded(true);
+					await render();
+					expect(toolA.render(width).length).toBeGreaterThan(100);
+					const nativeBefore = tokens(plain(terminal.getScrollBuffer()).slice(0, -terminal.rows));
+					expect(nativeBefore.length).toBeGreaterThan(0);
+
+					toolA.setExpanded(false);
+					if (!coalesced) await render();
+					split.setVisible(true);
+					await render();
+					toolA.setExpanded(true);
+					await render();
+
+					expect(tokens(plain(terminal.getScrollBuffer()))).toEqual(toolAIds);
+					tui.suspend();
+					await terminal.flush();
+					terminal.resize(60, 24);
+					tui.start();
+					await terminal.waitForRender();
+					toolB.updateResult({ content: [{ type: "text", text: "done-b" }] }, false);
+					await render();
+					expect(tokens(plain(terminal.getScrollBuffer()))).toEqual(toolAIds);
+					expect(plain(terminal.getViewport()).join("\n")).toContain("done-b");
+				} finally {
+					toolA.dispose();
+					toolB.dispose();
+					tui.stop();
+				}
+			});
+		}
 	}
 	for (const isProcessTerminal of [false, true]) {
 		it(`does not duplicate chat rows when expanding an earlier folded tool during a live tail (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {

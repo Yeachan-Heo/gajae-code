@@ -842,7 +842,12 @@ export class Container implements ViewportAnchorProvider {
 
 /** Only a trailing run of previews may hold the scrollback frontier. Once a
  * durable sibling follows, its rows cannot be inserted into history later. */
-function prepareTranscriptTail(parent: Container, pinned: Component | null): void {
+function prepareTranscriptTail(
+	parent: Container,
+	pinned: Component | null,
+	width: number,
+): Map<number, ViewportAnchorRender> | undefined {
+	let prepared: Map<number, ViewportAnchorRender> | undefined;
 	const children = parent.children;
 	const boundary = pinned === null ? -1 : children.indexOf(pinned);
 	const end = boundary < 0 ? children.length : boundary;
@@ -850,10 +855,20 @@ function prepareTranscriptTail(parent: Container, pinned: Component | null): voi
 		const child = children[i];
 		if (!child.deferTranscriptResult || child.isTranscriptSettled?.() !== false) continue;
 		let next = i + 1;
-		while (next < end && children[next].isTranscriptSettled?.() === false) next++;
-		if (next === end) return;
+		for (; next < end; next++) {
+			const sibling = children[next];
+			if (sibling.isTranscriptSettled?.() === false) continue;
+			// A settled sibling is a boundary only if it contributes a row.
+			// Reuse this render in the main pass, including empty results.
+			prepared ??= new Map();
+			const rendered = prepared.get(next) ?? safeRenderComponentWithViewportAnchors(sibling, width, "tui-child");
+			prepared.set(next, rendered);
+			if (rendered.lines.length) break;
+		}
+		if (next === end) break;
 		deferTranscriptResult(parent, child, pinned);
 	}
+	return prepared;
 }
 
 function deferTranscriptResult(parent: Container, child: Component, pinned: Component | null): void {
@@ -5575,7 +5590,8 @@ export class TUI extends Container {
 			this.#previousLines === this.#latestRenderedLines;
 		let previousKittyPlacementSpans = this.#kittyPlacementSpans;
 		const placementOwners = new Map<string, KittyPlacementOwner>();
-		prepareTranscriptTail(this, this.#bottomPinnedComponent);
+		const anchorRenderFailureCountBefore = viewportAnchorRenderFailureCount;
+		const prepared = prepareTranscriptTail(this, this.#bottomPinnedComponent, width);
 		const pinnedChildIndex =
 			this.#bottomPinnedComponent === null ? -1 : this.children.indexOf(this.#bottomPinnedComponent);
 		const hasStickySuffix = pinnedChildIndex >= 0;
@@ -5585,13 +5601,14 @@ export class TUI extends Container {
 		let laneOffset = this.#liveLaneOffset - this.#liveLanePadding;
 		let lanePadding = 0;
 		let laneWidth = width;
-		const anchorRenderFailureCountBefore = viewportAnchorRenderFailureCount;
 		for (let childIndex = 0; childIndex < this.children.length; childIndex++) {
 			const child = this.children[childIndex];
 			const componentRevision = child.getRenderRevision?.();
 			const source = child === this.#viewportAnchorComponent ? this.#viewportOutputSource : null;
 			const cached = this.#viewportAnchorRenderCache;
+			const preparedChild = prepared?.get(childIndex);
 			const reuseCached =
+				!preparedChild &&
 				renderScope === "layout" &&
 				componentRevision !== undefined &&
 				source !== null &&
@@ -5602,7 +5619,7 @@ export class TUI extends Container {
 				cached.sourceRevision === source.revision;
 			const rendered = reuseCached
 				? cached.rendered
-				: safeRenderComponentWithViewportAnchors(child, width, "tui-child");
+				: (preparedChild ?? safeRenderComponentWithViewportAnchors(child, width, "tui-child"));
 			const safeLines = reuseCached ? cached.safeLines : this.#sanitizeChildLines(child, rendered.lines);
 			const kittyPlacements = reuseCached
 				? cached.kittyPlacements
@@ -5811,15 +5828,36 @@ export class TUI extends Container {
 							: restartViewportRepaintPending
 								? this.#restartDurableRawLines
 								: this.#latestRenderedLines;
+						const admitted = {
+							rows: previous,
+							offset: previousOffset,
+							top: oldTop,
+							width: this.#liveLaneWidth ?? width,
+						};
 						const mapped = mapLaneHistory(
-							{ rows: previous, offset: previousOffset, top: oldTop, width: this.#liveLaneWidth ?? width },
+							admitted,
 							{ rows: newLines, offset: widthChanged ? 0 : laneOffset, top: prefix, width: laneWidth },
 							partial?.prefix,
 						);
+						// A fold can coincide with the pane toggle. Retain the expanded
+						// evidence even though the current frame cannot represent it.
+						if (!mapped && preview) this.#foldedHistory ??= admitted;
+						// Reopening may also coincide with a lane change. Prefer the
+						// expanded snapshot only when it actually matches the new frame.
+						const restored =
+							this.#foldedHistory && this.#foldedHistory !== admitted
+								? mapLaneHistory(this.#foldedHistory, {
+										rows: newLines,
+										offset: laneOffset,
+										top: prefix,
+										width: laneWidth,
+									})
+								: undefined;
+						const frontier = restored && (!mapped || restored.row > mapped.row) ? restored : mapped;
 						// An unmatched historical mutation is not evidence of an append.
 						// Repaint the reflowed viewport without replaying its old prefix.
-						const row = mapped?.row ?? Math.max(0, prefix + suffixRowCount - height);
-						if (mapped?.prefix) this.#partialLaneRow = { row, prefix: mapped.prefix };
+						const row = frontier?.row ?? Math.max(0, prefix + suffixRowCount - height);
+						if (frontier?.prefix) this.#partialLaneRow = { row, prefix: frontier.prefix };
 						this.#liveTailBaselineViewportTop = row;
 						this.#nativeScrollbackViewportTop = row;
 					}
