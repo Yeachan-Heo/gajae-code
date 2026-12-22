@@ -2428,6 +2428,29 @@ describe("AuthStorage OAuth refresh race", () => {
 		if (firstClaim.kind === "claimed") expect(firstClaim.lease.tokenFingerprint).not.toContain("first-secret");
 	});
 
+	test("login inventory follows a peer's refresh without replaying its token", async () => {
+		if (!authStorage || !(store instanceof SqliteAuthCredentialStore)) throw new Error("test setup failed");
+		const reader = store;
+		await authStorage.set("anthropic", { type: "oauth", access: "old", refresh: "token", expires: 1 });
+		const loginRow = () => reader.listCredentialInventory("anthropic", { includeLoginState: true })[0]!;
+		const peer = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		try {
+			const claim = peer.claimOAuthRefreshLease(loginRow().id, "token", false, "peer", Date.now(), 60_000);
+			if (claim.kind !== "claimed") throw new Error("Expected peer lease");
+			peer.markRejectedOAuthRefreshAttempt(claim.lease);
+			expect(loginRow().requiresReauth).toBeUndefined();
+			peer.releaseOAuthRefreshLease(claim.lease);
+			expect(loginRow().requiresReauth).toBe(true);
+			const id = claim.lease.credentialId;
+			peer.updateAuthCredential(id, { type: "oauth", access: "new", refresh: "replacement", expires: 1 });
+			const updated = loginRow();
+			expect(updated).toMatchObject({ id, disabled: false });
+			expect(updated.requiresReauth).toBeUndefined();
+		} finally {
+			peer.close();
+		}
+	});
+
 	test("commits an indeterminate marker when rejecting an expired legacy lease and fences base claimers", async () => {
 		if (!authStorage || !(store instanceof SqliteAuthCredentialStore)) throw new Error("test setup failed");
 		const sqliteStore = store;

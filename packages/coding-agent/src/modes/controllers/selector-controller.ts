@@ -3352,11 +3352,7 @@ export class SelectorController {
 									done();
 									await this.#handleOAuthLogin(selectedProviderId, options);
 								},
-								onReloginAccount: async (credentialId: number) => {
-									const authStorage = this.ctx.session.modelRegistry.authStorage;
-									const removalTargets = authStorage.listCredentialRemovalTargets(selectedProviderId);
-									const targetToRemove = removalTargets.find(target => target.id === credentialId);
-									// Keep the disabled credential until new login succeeds; pass it to handleOAuthLogin
+								onReloginAccount: async targetToRemove => {
 									const reloginOptions = {
 										...options,
 										credentialsToRemoveAfterLogin: targetToRemove ? [targetToRemove] : undefined,
