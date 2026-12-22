@@ -298,7 +298,7 @@ mod tests {
 		time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 	};
 
-	use super::macos::{kill_sandboxed, process_identity};
+	use super::macos::{ProcessIdentity, kill_sandboxed, kill_sweep, process_identity};
 
 	struct TempDirGuard(PathBuf);
 
@@ -409,7 +409,6 @@ mod tests {
 
 	#[test]
 	fn disappeared_snapshot_entry_forces_another_inventory_pass() {
-		use super::macos::kill_sweep;
 		let own = unsafe { libc::getpid() };
 		let uid = unsafe { libc::getuid() };
 		let vanished = own + 1;
@@ -442,7 +441,6 @@ mod tests {
 
 	#[test]
 	fn persistent_indeterminate_snapshot_entry_fails_closed() {
-		use super::macos::kill_sweep;
 		let own = unsafe { libc::getpid() };
 		let uid = unsafe { libc::getuid() };
 		let vanished = own + 1;
