@@ -170,6 +170,9 @@ describe("persistent reasoning model support", () => {
 		expect(clampThinkingLevelForModel(persistentOnly, Effort.Low)).toBeUndefined();
 		// The explicit persistent choice is still honored.
 		expect(clampThinkingLevelForModel(persistentOnly, Effort.Persistent)).toBe(Effort.Persistent);
+
+		// Startup consumes `thinking.defaultLevel` directly, so it must stay unset.
+		expect(enrichModelThinking(persistentOnly).thinking?.defaultLevel).toBeUndefined();
 	});
 
 	it("requires the first-party endpoint or an explicit endpoint opt-in", () => {
