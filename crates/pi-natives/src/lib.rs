@@ -38,6 +38,8 @@ pub mod doctor_link;
 
 pub mod edit;
 pub mod fd;
+#[cfg(unix)]
+pub(crate) mod file_acl;
 pub mod file_lock;
 pub mod fs_cache;
 pub mod glob;

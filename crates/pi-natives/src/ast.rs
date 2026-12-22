@@ -19,6 +19,8 @@ use pi_ast::{
 	ops::{self as shared_ops},
 };
 
+#[cfg(unix)]
+use crate::file_acl::FileAcl;
 use crate::{fs_cache, glob_util, task};
 
 const DEFAULT_FIND_LIMIT: u32 = 50;
@@ -122,194 +124,18 @@ fn before_replacement_write(file: &std::fs::File) {
 	});
 }
 
-#[cfg(all(target_os = "macos", unix))]
-struct MacAcl(*mut libc::c_void);
-
-#[cfg(all(target_os = "macos", unix))]
-impl Drop for MacAcl {
-	fn drop(&mut self) {
-		// SAFETY: this owns the ACL allocation returned by acl_get_fd.
-		unsafe { acl_free(self.0) };
-	}
-}
-
-#[cfg(all(target_os = "macos", unix))]
-unsafe extern "C" {
-	fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
-	fn acl_init(count: libc::c_int) -> *mut libc::c_void;
-	fn acl_set_fd(fd: libc::c_int, acl: *mut libc::c_void) -> libc::c_int;
-	fn acl_free(object: *mut libc::c_void) -> libc::c_int;
-}
-
-#[cfg(unix)]
-struct UnixAcl {
-	#[cfg(target_os = "linux")]
-	access:  Option<Vec<u8>>,
-	#[cfg(target_os = "linux")]
-	selinux: Option<Vec<u8>>,
-	#[cfg(target_os = "macos")]
-	acl:     Option<MacAcl>,
-}
-
-#[cfg(all(target_os = "linux", unix))]
-const POSIX_ACL_ACCESS_XATTR: &[u8] = b"system.posix_acl_access\0";
-
-#[cfg(all(target_os = "linux", unix))]
-const SELINUX_CONTEXT_XATTR: &[u8] = b"security.selinux\0";
-
-#[cfg(all(target_os = "linux", unix))]
-fn capture_linux_xattr(fd: libc::c_int, name: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
-	// SAFETY: fd is live and name is a static NUL-terminated xattr name; a null
-	// zero-length buffer is a size query.
-	let size = unsafe { libc::fgetxattr(fd, name.as_ptr().cast(), std::ptr::null_mut(), 0) };
-	if size < 0 {
-		let err = std::io::Error::last_os_error();
-		return match err.raw_os_error() {
-			Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(None),
-			_ => Err(err),
-		};
-	}
-	let mut value = vec![
-		0u8;
-		usize::try_from(size).map_err(|_| {
-			std::io::Error::new(std::io::ErrorKind::InvalidData, "xattr value is too large")
-		})?
-	];
-	if value.is_empty() {
-		return Ok(Some(value));
-	}
-	// SAFETY: fd is live, name is NUL-terminated, and value is writable for its
-	// full length.
-	let read =
-		unsafe { libc::fgetxattr(fd, name.as_ptr().cast(), value.as_mut_ptr().cast(), value.len()) };
-	if read < 0 {
-		return Err(std::io::Error::last_os_error());
-	}
-	if read as usize != value.len() {
-		return Err(std::io::Error::other("xattr changed while reading"));
-	}
-	Ok(Some(value))
-}
-
-#[cfg(all(target_os = "linux", unix))]
-fn capture_unix_acl(file: &std::fs::File) -> std::io::Result<UnixAcl> {
-	use std::os::unix::io::AsRawFd;
-	let fd = file.as_raw_fd();
-	let access = match capture_linux_xattr(fd, POSIX_ACL_ACCESS_XATTR)? {
-		Some(acl) if acl.is_empty() => {
-			return Err(std::io::Error::new(
-				std::io::ErrorKind::InvalidData,
-				"POSIX access ACL has an empty value",
-			));
-		},
-		value => value,
-	};
-	let selinux = capture_linux_xattr(fd, SELINUX_CONTEXT_XATTR)?;
-	Ok(UnixAcl { access, selinux })
-}
-
-#[cfg(all(target_os = "macos", unix))]
-fn capture_unix_acl(file: &std::fs::File) -> std::io::Result<UnixAcl> {
-	use std::os::unix::io::AsRawFd;
-	// SAFETY: fd is live; a non-null result is an owned ACL allocation freed by
-	// MacAcl.
-	let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
-	if acl.is_null() {
-		let err = std::io::Error::last_os_error();
-		return match err.raw_os_error() {
-			Some(libc::ENOENT | libc::ENOTSUP) => Ok(UnixAcl { acl: None }),
-			_ => Err(err),
-		};
-	}
-	Ok(UnixAcl { acl: Some(MacAcl(acl)) })
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn capture_unix_acl(_file: &std::fs::File) -> std::io::Result<UnixAcl> {
-	Err(std::io::Error::new(
-		std::io::ErrorKind::Unsupported,
-		"cannot preserve POSIX ACL on this platform",
-	))
-}
-
-#[cfg(unix)]
-impl UnixAcl {
-	#[cfg(target_os = "linux")]
-	fn apply(&self, fd: libc::c_int) -> std::io::Result<()> {
-		for (name, value) in [
-			(POSIX_ACL_ACCESS_XATTR, self.access.as_deref()),
-			(SELINUX_CONTEXT_XATTR, self.selinux.as_deref()),
-		] {
-			let current = capture_linux_xattr(fd, name)?;
-			if current.as_deref() == value {
-				continue;
-			}
-			match value {
-				Some(bytes) => {
-					// SAFETY: fd is live, name is NUL-terminated, and bytes is
-					// readable for its full length.
-					if unsafe {
-						libc::fsetxattr(fd, name.as_ptr().cast(), bytes.as_ptr().cast(), bytes.len(), 0)
-					} != 0
-					{
-						return Err(std::io::Error::last_os_error());
-					}
-				},
-				None => {
-					// SAFETY: fd is live and name is NUL-terminated.
-					if unsafe { libc::fremovexattr(fd, name.as_ptr().cast()) } != 0 {
-						let err = std::io::Error::last_os_error();
-						match err.raw_os_error() {
-							Some(libc::ENODATA | libc::EOPNOTSUPP) => {},
-							_ => return Err(err),
-						}
-					}
-				},
-			}
-		}
-		Ok(())
-	}
-
-	#[cfg(target_os = "macos")]
-	fn apply(&self, fd: libc::c_int) -> std::io::Result<()> {
-		let acl = match &self.acl {
-			Some(acl) => acl.0,
-			None => {
-				// SAFETY: creates an empty owned ACL allocation cleared below.
-				let empty = unsafe { acl_init(0) };
-				if empty.is_null() {
-					return Err(std::io::Error::last_os_error());
-				}
-				empty
-			},
-		};
-		// SAFETY: fd is live and acl is a live ACL allocation.
-		let result = unsafe { acl_set_fd(fd, acl) };
-		let err = (result != 0).then(std::io::Error::last_os_error);
-		if self.acl.is_none() {
-			// SAFETY: this owns the empty ACL allocation created above.
-			unsafe { acl_free(acl) };
-		}
-		match err {
-			Some(err) if matches!(err.raw_os_error(), Some(libc::ENOTSUP)) => Ok(()),
-			Some(err) => Err(err),
-			None => Ok(()),
-		}
-	}
-}
-
 #[cfg(unix)]
 struct ReplacementPolicy {
 	permissions: pi_vfs::Permissions,
 	uid:         u32,
 	gid:         u32,
-	acl:         UnixAcl,
+	acl:         FileAcl,
 }
 
 #[cfg(unix)]
 impl ReplacementPolicy {
 	fn capture(file: pi_vfs::File, permissions: pi_vfs::Permissions) -> std::io::Result<Self> {
-		use std::os::unix::fs::MetadataExt;
+		use std::os::unix::{fs::MetadataExt, io::AsRawFd};
 		let metadata = file.metadata()?;
 		let native_metadata = metadata.native().ok_or_else(|| {
 			std::io::Error::new(std::io::ErrorKind::Unsupported, "cannot read file ownership")
@@ -319,7 +145,7 @@ impl ReplacementPolicy {
 		let native = file.native().ok_or_else(|| {
 			std::io::Error::new(std::io::ErrorKind::Unsupported, "cannot read file ACL")
 		})?;
-		let acl = capture_unix_acl(native)?;
+		let acl = FileAcl::capture(native.as_raw_fd())?;
 		Ok(Self { permissions, uid, gid, acl })
 	}
 }
