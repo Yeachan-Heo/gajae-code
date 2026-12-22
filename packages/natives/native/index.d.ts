@@ -1739,6 +1739,8 @@ export interface GlobOptions {
   maxResults?: number
   /** Respect .gitignore files (default: true). */
   gitignore?: boolean
+  /** Skip multiply-linked files and ignore sources, for confined walks. */
+  rejectHardLinks?: boolean
   /** Enable walker scan caching (default: false). */
   cache?: boolean
   /** Sort results by mtime (most recent first) before applying limit. */

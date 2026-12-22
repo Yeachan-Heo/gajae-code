@@ -1,4 +1,5 @@
 import { gunzipSync } from "node:zlib";
+import { openFileInsideActiveWorkspace } from "./path-utils";
 import { ToolError } from "./tool-errors";
 
 const MAX_ARCHIVE_BYTES = 256 * 1024 * 1024;
@@ -946,13 +947,20 @@ export async function openArchive(filePath: string): Promise<ArchiveReader> {
 
 	// F20: cap the compressed archive read so opening a multi-GB archive cannot buffer it
 	// whole into memory. Inflate stops at one entry, the total, the entry count, and path depth.
-	const file = Bun.file(filePath);
-	if (file.size > MAX_ARCHIVE_BYTES) {
-		throw new ToolError(
-			`Archive too large to open: ${filePath} is ${file.size} bytes (limit ${MAX_ARCHIVE_BYTES}). Extract a subset with a dedicated tool.`,
-		);
+	// Size and bytes come from one descriptor; a confined session opens it through the pinned walk.
+	const handle = await openFileInsideActiveWorkspace(filePath);
+	let bytes: Uint8Array;
+	try {
+		const { size } = await handle.stat();
+		if (size > MAX_ARCHIVE_BYTES) {
+			throw new ToolError(
+				`Archive too large to open: ${filePath} is ${size} bytes (limit ${MAX_ARCHIVE_BYTES}). Extract a subset with a dedicated tool.`,
+			);
+		}
+		bytes = await handle.readFile();
+	} finally {
+		await handle.close();
 	}
-	const bytes = await file.bytes();
 	const entries = format === "zip" ? await readZipEntries(bytes) : await readTarEntries(bytes, format === "tar.gz");
 	return new ArchiveReader(format, entries);
 }
