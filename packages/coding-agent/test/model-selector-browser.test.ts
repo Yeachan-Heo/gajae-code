@@ -112,7 +112,14 @@ function expectAssignHeader(
 	expect(rawLines[index]).toContain(slot);
 }
 
-async function browser(temporaryOnly = true, reasoning = false, extraModels = 0, rows = 26, columns = 110) {
+async function browser(
+	temporaryOnly = true,
+	reasoning = false,
+	extraModels = 0,
+	rows = 26,
+	columns = 110,
+	extraProviders = 0,
+) {
 	const base = reasoning ? getBundledModel("openai", "o3") : getBundledModel("openai", "gpt-4o");
 	const models = ["alpha", "beta"].map(provider => ({
 		...base,
@@ -127,6 +134,15 @@ async function browser(temporaryOnly = true, reasoning = false, extraModels = 0,
 			provider: "alpha",
 			id: `extra-${index}`,
 			name: `Extra model ${index}`,
+			reasoning,
+		});
+	}
+	for (let index = 0; index < extraProviders; index++) {
+		models.push({
+			...base,
+			provider: `p${String(index).padStart(2, "0")}`,
+			id: "shared",
+			name: `Provider model ${index}`,
 			reasoning,
 		});
 	}
@@ -330,6 +346,54 @@ test("Roles rows keep uppercase fixed-width badges, aligned models, dim provider
 	expect(defaultRow.raw).toContain(theme.fg("dim", "alpha/") + theme.fg("text", "shared"));
 	expect(defaultRow.raw).not.toContain(theme.fg("accent", "shared"));
 	expect(roleRow(moved, "EXECUTOR").raw).toContain(invertedBadge("EXECUTOR ", "accent"));
+});
+
+test("Browse rail paging steps by visible selectable rows instead of the content page size", async () => {
+	const b = await browser(false, false, 0, 26, 110, 22);
+	b.press(KEY.left);
+	const before = b.raw(110);
+	const visibleItems = before
+		.map(railCell)
+		.filter((cell): cell is { plain: string; raw: string } => cell !== undefined)
+		.map(cell => cell.plain.trim())
+		.filter(label => label !== "" && label !== "Browse" && label !== "Providers");
+	expect(visibleItems).toHaveLength(18);
+	expect(railCursorLabels(before)).toEqual(["Roles"]);
+	b.press("\x1b[6~");
+	expect(railCursorLabels(b.raw(110))).toEqual(["P11"]);
+});
+
+test("role table keeps selected, unselected, and header columns aligned with empty and two-cell custom cursors", async () => {
+	const palette = theme.getSvgPalette() as ConstructorParameters<typeof Theme>[0] &
+		ConstructorParameters<typeof Theme>[1];
+	for (const cursor of ["", "◆◆"]) {
+		setThemeInstance(new Theme(palette, palette, theme.getColorMode(), "unicode", { "nav.cursor": cursor }));
+		const b = await browser(false);
+		const assertAligned = (rawLines: string[], selectedTag: string): void => {
+			const header = stripAnsiLines(rawLines).find(line => line.includes("Model / thinking"));
+			expect(header).toBeDefined();
+			const roleColumn = header!.indexOf("Role");
+			const modelColumn = header!.indexOf("Model / thinking");
+			expect(roleColumn).toBe(3);
+			expect(modelColumn).toBe(14);
+			for (const tag of ["DEFAULT", "EXECUTOR", "ARCHITECT"]) {
+				const row = roleRow(rawLines, tag);
+				expect(row.plain.indexOf(tag)).toBe(roleColumn);
+			}
+			const selected = roleRow(rawLines, selectedTag);
+			const unselectedTag = selectedTag === "DEFAULT" ? "EXECUTOR" : "DEFAULT";
+			const unselected = roleRow(rawLines, unselectedTag);
+			const binding = (tag: string) => (tag === "DEFAULT" ? "alpha/shared" : "beta/shared");
+			expect(selected.plain.indexOf(binding(selectedTag))).toBe(modelColumn);
+			expect(unselected.plain.indexOf(binding(unselectedTag))).toBe(modelColumn);
+			expect(roleRow(rawLines, "ARCHITECT").plain.slice(modelColumn).startsWith("Auto · inherits default")).toBe(
+				true,
+			);
+		};
+		assertAligned(b.raw(89), "DEFAULT");
+		b.press(KEY.down);
+		assertAligned(b.raw(89), "EXECUTOR");
+	}
 });
 
 test("wide Browse rail moves from Roles to Presets then All models with one cursor", async () => {

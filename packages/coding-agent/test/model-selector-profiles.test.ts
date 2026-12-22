@@ -106,9 +106,10 @@ function createSelector(
 		configuredDefaultChain?: readonly string[];
 		registry?: TestModelRegistry;
 		sessionId?: string;
+		rows?: number;
 	} = {},
 ) {
-	const ui = { terminal: { columns: 110, rows: 26 }, requestRender: vi.fn() } as unknown as TUI;
+	const ui = { terminal: { columns: 110, rows: options.rows ?? 26 }, requestRender: vi.fn() } as unknown as TUI;
 	return new ModelSelectorComponent(
 		ui,
 		options.currentModel,
@@ -2328,5 +2329,105 @@ describe("model selector profiles", () => {
 		};
 		expect(railIndex("PROVIDER NORMAL")).toBeLessThan(railIndex("PROVIDER FAIL"));
 		selector.dispose();
+	});
+
+	test("12-row preset preview keeps proposed role bindings visible with a current model and three assigned roles", async () => {
+		setThemeInstance(testTheme);
+		const settings = Settings.isolated({
+			"task.agentModelOverrides": {
+				executor: "provider-b/default",
+				architect: "provider-b/org/flare-alias",
+				planner: "provider-a/alternate",
+			},
+		});
+		const selector = createSelector(() => {}, {
+			rolesFirst: true,
+			rows: 12,
+			settings,
+			currentModel: defaultModel,
+		});
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		selector.handleInput("\x1bOQ");
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const landing = normalizeRenderedText(selector.render(110).join("\n"));
+		expect(landing).toContain("Current: provider-a/default");
+		expect(landing).toContain("EXECUTOR: provider-b/default");
+		expect(landing).toContain("ARCHITECT: provider-b/org/flare-alias");
+		expect(landing).toContain("PLANNER: provider-a/alternate");
+
+		selector.handleInput("\x1b[B");
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("group:CUSTOM");
+		selector.handleInput("\n");
+		selector.handleInput("\x1b[B");
+		expect(selector.__testSelectedPresetRowIdentity()).toBe("profile:CUSTOM:profile-a");
+		selector.handleInput("\n");
+
+		const frame = selector.render(110);
+		expect(frame.length).toBe(8);
+		const rendered = normalizeRenderedText(frame.join("\n"));
+		expect(rendered).toContain("Preset preview: Profile Alpha");
+		expect(rendered).toContain("DEFAULT: provider-a/default");
+		expect(rendered).toContain("EXECUTOR: provider-a/alternate");
+		selector.dispose();
+	});
+
+	test("removing a preset while tabbed away or in its scope menu restores list input", async () => {
+		for (const openScope of [false, true]) {
+			setThemeInstance(testTheme);
+			const profiles = new Map<string, ModelProfileDefinition>([
+				[profile.name, profile],
+				[profileB.name, profileB],
+			]);
+			let catalogChanged: (() => void) | undefined;
+			const registry = createRegistry() as unknown as TestModelRegistry & {
+				onCatalogChanged: (listener: () => void) => () => void;
+			};
+			registry.getModelProfiles = () => new Map(profiles);
+			registry.getModelProfile = (name: string) => profiles.get(name);
+			registry.getAvailableModelProfileNames = () => [...profiles.keys()];
+			registry.onCatalogChanged = listener => {
+				catalogChanged = listener;
+				return () => {};
+			};
+			const select = vi.fn();
+			const selector = createSelector(select, { rolesFirst: true, registry });
+			await Bun.sleep(10);
+			setThemeInstance(testTheme);
+			selector.handleInput("\x1bOQ");
+			await Bun.sleep(10);
+			setThemeInstance(testTheme);
+			selector.handleInput("\x1b[B");
+			selector.handleInput("\n");
+			selector.handleInput("\x1b[B");
+			expect(selector.__testSelectedPresetRowIdentity()).toBe("profile:CUSTOM:profile-a");
+			selector.handleInput("\n");
+			let rendered = normalizeRenderedText(selector.render(110).join("\n"));
+			expect(rendered).toContain("Preset preview: Profile Alpha");
+			if (openScope) {
+				selector.handleInput("\n");
+				rendered = normalizeRenderedText(selector.render(110).join("\n"));
+				expect(rendered).toContain("Apply for this session");
+			} else {
+				selector.handleInput("\t");
+				expect(selector.__testViewMode()).toBe("models");
+			}
+			profiles.delete(profile.name);
+			catalogChanged?.();
+			await Bun.sleep(0);
+			setThemeInstance(testTheme);
+			if (!openScope) selector.handleInput("\x1b[Z");
+			await Bun.sleep(10);
+			setThemeInstance(testTheme);
+			expect(selector.__testViewMode()).toBe("presets");
+			rendered = normalizeRenderedText(selector.render(110).join("\n"));
+			expect(rendered).not.toContain("Preset preview: Profile Alpha");
+			expect(selector.__testSelectedPresetRowIdentity()).toBe("imageRole");
+			selector.handleInput("\n");
+			expect(selector.__testViewMode()).toBe("models");
+			expect(select).not.toHaveBeenCalled();
+			selector.dispose();
+		}
 	});
 });

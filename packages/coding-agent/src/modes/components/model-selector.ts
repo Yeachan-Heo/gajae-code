@@ -677,6 +677,7 @@ export class ModelSelectorComponent extends Container {
 	#browserMeasured = false;
 	#selectedMenuChild = 0;
 	#browserPageSize = MODEL_PAGE_SIZE;
+	#railPageSize = 1;
 	#selectionByTab = new Map<string, ModelItem | CanonicalModelItem>();
 	#presetCursor: number = 0;
 	#presetCursorMovedByUser = false;
@@ -1726,7 +1727,9 @@ export class ModelSelectorComponent extends Container {
 			start = Math.max(0, Math.min(activeEntry - Math.floor(visibleHeight / 2), entries.length - visibleHeight));
 		}
 		const lines: string[] = [];
-		for (const entry of entries.slice(start, start + visibleHeight)) {
+		const visibleEntries = entries.slice(start, start + visibleHeight);
+		this.#railPageSize = Math.max(1, visibleEntries.filter(entry => entry.kind === "item").length);
+		for (const entry of visibleEntries) {
 			if (entry.kind === "header") {
 				lines.push(theme.fg("muted", truncateToWidth(entry.label, 19)));
 				continue;
@@ -1867,7 +1870,8 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#renderRoleRow({ role, index }: ModelRoleRow, selected: boolean, width: number): string {
-		const cursor = selected ? theme.fg("accent", `${modelCursor()} `) : "  ";
+		const marker = truncateToWidth(modelCursor(), 2, "");
+		const gutter = selected ? theme.fg("accent", marker + " ".repeat(2 - visibleWidth(marker))) : "  ";
 		const target = GJC_MODEL_ASSIGNMENT_TARGET_IDS.find(id => id === role.name);
 		const name = index > 0 ? `  ${role.name === "image" ? "alt" : "retry"} ${index}` : cleanRoleText(role.name);
 		const badge = target && index === 0 ? roleBadge(target, true) : truncateToWidth(name, 11);
@@ -1885,7 +1889,7 @@ export class ModelSelectorComponent extends Container {
 					: /^inherits default(?: \([^)]+\))?$/.test(binding)
 						? `Auto · ${binding}`
 						: binding;
-		return truncateToWidth(`${cursor}${badge}${pad}${label}`, width);
+		return truncateToWidth(`${gutter}${badge}${pad}${label}`, width);
 	}
 
 	#renderRoleHintLines(width: number, image: boolean): string[] {
@@ -3170,10 +3174,7 @@ export class ModelSelectorComponent extends Container {
 		this.#viewMode = "models";
 		this.#browseFocused = false;
 		this.#expandedPresetProviderId = undefined;
-		this.#previewProfileName = undefined;
-		this.#presetScopeMenuOpen = false;
-		this.#presetScopeIndex = 0;
-		this.#presetLoginHint = undefined;
+		this.#resetPresetPreview();
 		this.#activeTabIndex = this.#providers.findIndex(tab => tab.id === ALL_TAB);
 		this.#selectedIndex = 0;
 		this.#imageRoleFilter = options?.imageRoleFilter ?? false;
@@ -3759,16 +3760,18 @@ export class ModelSelectorComponent extends Container {
 		const previewProfile = this.#getProfileByName(this.#previewProfileName);
 		let topLines = [...headerLines, ...errorLines];
 		if (previewProfile) {
-			// An open preview/menu replaces the preset list (no second cursor) and keeps
-			// the selected action visible even in a short pane.
-			if (topLines.length >= paneHeight) topLines = topLines.slice(0, Math.max(0, paneHeight - 1));
-			const available = paneHeight - topLines.length;
 			const sections = this.#renderPresetPreviewSections(previewProfile, paneWidth);
 			const fullLines = [...loginHintLines, ...this.#composePresetPreviewLines({ ...sections, hintLines: [] })];
-			if (fullLines.length + sections.hintLines.length <= available) {
+			if (topLines.length + fullLines.length + sections.hintLines.length <= paneHeight) {
 				return this.#padPaneLines([...topLines, ...fullLines], paneHeight, paneWidth, sections.hintLines);
 			}
-			let remaining = available;
+			// Prefer the proposed bindings over the current session in a compact preview.
+			const loginLines = loginHintLines.filter(line => line.length > 0);
+			const previewRows =
+				1 + sections.roles.length + sections.actions.length + sections.hintLines.length + loginLines.length;
+			const headerBudget = Math.max(0, paneHeight - previewRows - errorLines.length);
+			topLines = [...headerLines.slice(0, headerBudget), ...errorLines].slice(0, paneHeight - 1);
+			let remaining = paneHeight - topLines.length;
 			let visibleActions: string[] = [];
 			if (sections.actions.length > 0) {
 				const actionCount = Math.min(sections.actions.length, remaining);
@@ -3789,7 +3792,6 @@ export class ModelSelectorComponent extends Container {
 				showTitle = true;
 				remaining--;
 			}
-			const loginLines = loginHintLines.filter(line => line.length > 0);
 			const visibleLogin = loginLines.slice(0, Math.min(loginLines.length, remaining));
 			remaining -= visibleLogin.length;
 			const visibleHint = sections.hintLines.slice(0, Math.min(sections.hintLines.length, remaining));
@@ -4274,13 +4276,20 @@ export class ModelSelectorComponent extends Container {
 		return this.#rolesFirst && this.#wideBrowser && !this.#temporaryOnly && !this.#smartRoutingOnly;
 	}
 
+	#resetPresetPreview(): void {
+		this.#previewProfileName = undefined;
+		this.#presetScopeMenuOpen = false;
+		this.#presetScopeIndex = 0;
+		this.#presetLoginHint = undefined;
+	}
+
 	#openPresetsFromBrowser(focusContent: boolean, preserveRoleEdit = false): void {
 		if (!preserveRoleEdit) this.#clearRoleEditState();
 		this.#rememberModelSelection();
 		this.#smartRoutingPanel = undefined;
 		const wasPresets = this.#viewMode === "presets";
 		this.#viewMode = "presets";
-		this.#presetCursor = Math.min(this.#presetCursor, Math.max(0, this.#getPresetRows().length - 1));
+		this.#clampPresetCursor();
 		if (focusContent) this.#browseFocused = false;
 		this.#renderPresetLanding();
 		this.#requestRender();
@@ -4390,7 +4399,7 @@ export class ModelSelectorComponent extends Container {
 			const current = this.#browseIndex(items);
 			const next = Math.min(
 				items.length - 1,
-				Math.max(0, current + (pageUp ? -this.#browserPageSize : this.#browserPageSize)),
+				Math.max(0, current + (pageUp ? -this.#railPageSize : this.#railPageSize)),
 			);
 			if (next !== current) this.#previewBrowseItem(next);
 			return true;
@@ -4400,6 +4409,14 @@ export class ModelSelectorComponent extends Container {
 
 	handleInput(keyData: string): void {
 		if (this.#roleSaving) return;
+		if (
+			this.#viewMode === "presets" &&
+			this.#previewProfileName &&
+			!this.#getProfileByName(this.#previewProfileName)
+		) {
+			this.#resetPresetPreview();
+			this.#clampPresetCursor();
+		}
 		if (this.#viewMode === "smart-routing") {
 			if (this.#smartRoutingPanel) {
 				this.#smartRoutingPanel.handleInput(keyData);
@@ -4914,10 +4931,7 @@ export class ModelSelectorComponent extends Container {
 			this.#presetLoginHint = undefined;
 			if (!this.#relocatePresetCursorForProfile(profileName)) this.#clampPresetCursor();
 		} else {
-			this.#previewProfileName = undefined;
-			this.#presetScopeMenuOpen = false;
-			this.#presetScopeIndex = 0;
-			this.#presetLoginHint = undefined;
+			this.#resetPresetPreview();
 			this.#clampPresetCursor();
 		}
 		void this.#refreshProviderAuth();
