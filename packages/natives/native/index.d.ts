@@ -1074,13 +1074,14 @@ export declare function confinedMkdirAll(root: string, rootId: string, relative:
 export declare function confinedOpenRead(root: string, rootId: string, relative: string): number
 
 /**
- * Detect every process of the current user that runs under a confined-shell
- * profile granting `inside` but not `outside`.
+ * Kill every process of the current user that runs under a confined-shell
+ * profile granting `inside` but not `outside`, and return how many were
+ * killed.
  *
- * On platforms with an identity-bound signal primitive, signal each matching
- * process and return how many were signalled; on macOS this is detection-only
- * and never signals a process, returning an `Unsupported` error when a
- * matching process exists.
+ * On macOS each match is sent `SIGKILL` bound to the incarnation whose profile
+ * was checked (its pid and pid version). Where that primitive is unavailable,
+ * the call fails with an `Unsupported` error when a matching process exists
+ * and signals nothing.
  *
  * The calling process is always excluded from the sweep and must run outside
  * the target profile; a caller that matches the target profile is left alive.

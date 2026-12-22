@@ -10,17 +10,23 @@
 //! profile built for that container. Unsandboxed processes are allowed both,
 //! and processes of other sessions, which have other containers, are denied
 //! both.
+//!
+//! A process is signalled by its incarnation, never by a bare pid: Darwin's
+//! `proc_signal_with_audittoken` resolves the pid and compares its pid version
+//! in the kernel, so a pid freed and reused after the profile check is refused
+//! instead of signalled.
 
 use napi::Result;
 use napi_derive::napi;
 
-/// Detect every process of the current user that runs under a confined-shell
-/// profile granting `inside` but not `outside`.
+/// Kill every process of the current user that runs under a confined-shell
+/// profile granting `inside` but not `outside`, and return how many were
+/// killed.
 ///
-/// On platforms with an identity-bound signal primitive, signal each matching
-/// process and return how many were signalled; on macOS this is detection-only
-/// and never signals a process, returning an `Unsupported` error when a
-/// matching process exists.
+/// On macOS each match is sent `SIGKILL` bound to the incarnation whose profile
+/// was checked (its pid and pid version). Where that primitive is unavailable,
+/// the call fails with an `Unsupported` error when a matching process exists
+/// and signals nothing.
 ///
 /// The calling process is always excluded from the sweep and must run outside
 /// the target profile; a caller that matches the target profile is left alive.
@@ -48,8 +54,9 @@ pub fn confined_sandbox_kill(inside: String, outside: String) -> Result<u32> {
 #[cfg(target_os = "macos")]
 mod macos {
 	use std::{
-		ffi::{CString, c_char, c_int},
+		ffi::{CString, c_char, c_int, c_void},
 		io,
+		sync::OnceLock,
 	};
 
 	unsafe extern "C" {
@@ -82,11 +89,17 @@ mod macos {
 	const SANDBOX_CHECK_NO_REPORT: c_int = 0x4000_0000;
 	const PROC_UID_ONLY: u32 = 4;
 	const PROC_PIDTBSDINFO: c_int = 3;
+	/// `struct kinfo_proc` begins with `struct extern_proc`, whose `p_stat` and
+	/// `p_pid` sit at these byte offsets on 64-bit Darwin.
+	const KINFO_PROC_STAT_OFFSET: usize = 36;
+	const KINFO_PROC_PID_OFFSET: usize = 40;
+	/// `proc_pidinfo` flavor returning `struct proc_uniqidentifierinfo`.
+	const PROC_PIDUNIQIDENTIFIERINFO: c_int = 17;
 	/// A process tree forking faster than it is killed is given this many
 	/// passes.
 	const MAX_PASSES: usize = 64;
 
-	/// Darwin `struct proc_bsdinfo` prefix through the creation timestamp.
+	/// Darwin `struct proc_bsdinfo`.
 	#[repr(C)]
 	struct ProcBsdInfo {
 		pbi_flags:        u32,
@@ -113,15 +126,89 @@ mod macos {
 		pbi_start_tvusec: u64,
 	}
 
-	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-	pub(super) struct ProcessIdentity {
-		pub(super) pid:        libc::pid_t,
-		pub(super) uid:        libc::uid_t,
-		pub(super) start_sec:  u64,
-		pub(super) start_usec: u64,
+	/// Darwin `struct proc_uniqidentifierinfo`.
+	#[repr(C)]
+	#[allow(clippy::struct_field_names, reason = "mirrors the Darwin C field names")]
+	struct ProcUniqIdentifierInfo {
+		p_uuid:             [u8; 16],
+		p_uniqueid:         u64,
+		p_puniqueid:        u64,
+		/// The pid version: assigned when the process is created and never
+		/// shared with another process that has the same pid.
+		p_idversion:        i32,
+		p_orig_ppidversion: i32,
+		p_reserve2:         u64,
+		p_reserve3:         u64,
 	}
 
-	pub(super) fn process_identity(pid: libc::pid_t) -> Option<ProcessIdentity> {
+	/// Darwin `audit_token_t`; `val[5]` is the pid and `val[7]` its version.
+	#[repr(C)]
+	struct AuditToken {
+		val: [u32; 8],
+	}
+
+	type SignalWithAuditToken = unsafe extern "C" fn(*mut AuditToken, c_int) -> c_int;
+
+	/// One incarnation of a process: its pid and the pid version the kernel
+	/// assigned when it was created.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	pub(super) struct ProcessIdentity {
+		pub(super) pid:     libc::pid_t,
+		pub(super) uid:     libc::uid_t,
+		pub(super) version: i32,
+		/// The process has exited and only waits to be reaped; it runs nothing.
+		pub(super) exited:  bool,
+	}
+
+	fn pid_version(pid: libc::pid_t) -> Option<i32> {
+		// SAFETY: zero is a valid initialized representation for this C struct.
+		let mut info: ProcUniqIdentifierInfo = unsafe { std::mem::zeroed() };
+		// SAFETY: info is writable for its full size and proc_pidinfo writes at most
+		// that many bytes.
+		let filled = unsafe {
+			proc_pidinfo(
+				pid,
+				PROC_PIDUNIQIDENTIFIERINFO,
+				0,
+				(&raw mut info).cast(),
+				c_int::try_from(size_of::<ProcUniqIdentifierInfo>()).ok()?,
+			)
+		};
+		// A kernel without a pid version leaves the field zero.
+		(filled as usize == size_of::<ProcUniqIdentifierInfo>() && info.p_idversion != 0)
+			.then_some(info.p_idversion)
+	}
+
+	/// Whether `pid` names a process that has exited and waits to be reaped.
+	/// `proc_pidinfo` refuses such a process, so this reads `kern.proc.pid`.
+	fn exited_awaiting_reap(pid: libc::pid_t) -> bool {
+		let mut info = [0u8; 1024];
+		let mut len = info.len();
+		let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+		// SAFETY: mib names four integers and info is writable for len bytes; sysctl
+		// writes at most len bytes and stores the length it wrote.
+		let read = unsafe {
+			libc::sysctl(
+				mib.as_mut_ptr(),
+				mib.len() as libc::c_uint,
+				info.as_mut_ptr().cast(),
+				&raw mut len,
+				std::ptr::null_mut(),
+				0,
+			)
+		};
+		const PID_END: usize = KINFO_PROC_PID_OFFSET + size_of::<libc::pid_t>();
+		if read != 0 || len < PID_END {
+			return false;
+		}
+		let mut named = [0u8; size_of::<libc::pid_t>()];
+		named.copy_from_slice(&info[KINFO_PROC_PID_OFFSET..PID_END]);
+		libc::pid_t::from_ne_bytes(named) == pid
+			&& u32::from(info[KINFO_PROC_STAT_OFFSET]) == libc::SZOMB
+	}
+
+	/// The owner of `pid` and whether it has exited.
+	fn process_owner(pid: libc::pid_t) -> Option<(libc::uid_t, bool)> {
 		// SAFETY: zero is a valid initialized representation for this C struct.
 		let mut info: ProcBsdInfo = unsafe { std::mem::zeroed() };
 		// SAFETY: info is writable for its full size and proc_pidinfo writes at most
@@ -135,15 +222,76 @@ mod macos {
 				c_int::try_from(size_of::<ProcBsdInfo>()).ok()?,
 			)
 		};
-		if filled as usize != size_of::<ProcBsdInfo>() || info.pbi_pid != pid as u32 {
-			return None;
+		(filled as usize == size_of::<ProcBsdInfo>() && info.pbi_pid == pid as u32)
+			.then_some((info.pbi_uid, info.pbi_status == libc::SZOMB))
+	}
+
+	/// The current incarnation of `pid`, or `None` when it is gone or cannot be
+	/// identified. The version is read on both sides of the owner, so both
+	/// describe the same incarnation.
+	pub(super) fn process_identity(pid: libc::pid_t) -> Option<ProcessIdentity> {
+		let version = pid_version(pid);
+		let Some((uid, exited)) = process_owner(pid) else {
+			// An exited process runs nothing; only its reaping is pending.
+			return exited_awaiting_reap(pid).then_some(ProcessIdentity {
+				pid,
+				uid: 0,
+				version: 0,
+				exited: true,
+			});
+		};
+		if exited {
+			return Some(ProcessIdentity { pid, uid, version: 0, exited: true });
 		}
-		Some(ProcessIdentity {
-			pid,
-			uid: info.pbi_uid,
-			start_sec: info.pbi_start_tvsec,
-			start_usec: info.pbi_start_tvusec,
+		let version = version?;
+		(pid_version(pid)? == version).then_some(ProcessIdentity { pid, uid, version, exited: false })
+	}
+
+	/// libproc's `proc_signal_with_audittoken`, looked up at run time so the
+	/// addon still loads on a system that lacks it.
+	fn signal_with_audit_token() -> Option<SignalWithAuditToken> {
+		static RESOLVED: OnceLock<Option<SignalWithAuditToken>> = OnceLock::new();
+		*RESOLVED.get_or_init(|| {
+			// SAFETY: the name is NUL-terminated; RTLD_DEFAULT searches the loaded
+			// images, which include libSystem.
+			let symbol: *mut c_void =
+				unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"proc_signal_with_audittoken".as_ptr()) };
+			// SAFETY: the libproc symbol has this C signature.
+			(!symbol.is_null())
+				.then(|| unsafe { std::mem::transmute::<*mut c_void, SignalWithAuditToken>(symbol) })
 		})
+	}
+
+	/// Send `signal` to the incarnation `identity` and report whether it was
+	/// delivered. The kernel resolves the pid and compares its version under one
+	/// reference, so a pid that now names another process is refused (`false`).
+	pub(super) fn signal_incarnation(identity: ProcessIdentity, signal: c_int) -> io::Result<bool> {
+		let Some(signal_with_token) = signal_with_audit_token() else {
+			return Err(io::Error::new(
+				io::ErrorKind::Unsupported,
+				"this macOS has no proc_signal_with_audittoken, so a confined process is detected but \
+				 never signalled by a bare pid",
+			));
+		};
+		let mut token = AuditToken { val: [0; 8] };
+		token.val[5] = identity.pid as u32;
+		token.val[7] = identity.version as u32;
+		// SAFETY: token is a live audit_token_t for the duration of the call.
+		let result = unsafe { signal_with_token(&raw mut token, signal) };
+		if result == 0 {
+			return Ok(true);
+		}
+		// The wrapper reports the error code itself; -1 defers to errno.
+		let err = if result == -1 {
+			io::Error::last_os_error()
+		} else {
+			io::Error::from_raw_os_error(result)
+		};
+		if err.raw_os_error() == Some(libc::ESRCH) {
+			Ok(false)
+		} else {
+			Err(err)
+		}
 	}
 
 	struct Probe {
@@ -235,7 +383,7 @@ mod macos {
 					incomplete = true;
 					continue;
 				};
-				if identity.uid != uid {
+				if identity.uid != uid || identity.exited {
 					continue;
 				}
 				let Some(is_confined) = confined(pid) else {
@@ -271,17 +419,14 @@ mod macos {
 			user_pids,
 			process_identity,
 			|pid| probe.confined_status(pid),
-			|_pid, _identity| {
-				// Darwin has no atomic signal primitive bound to a process
-				// incarnation (no pidfd equivalent): a kill by numeric PID after an
-				// identity recheck can still land on a reused PID. Detection-only:
-				// fail closed when a matching confined process exists rather than
-				// signalling a raw PID.
-				Err(io::Error::new(
-					io::ErrorKind::Unsupported,
-					"confined sandbox detection is read-only on Darwin: no identity-bound signal \
-					 primitive is available, so a matching process is detected but never signalled",
-				))
+			|pid, identity| {
+				// The profile was checked against the incarnation read before it only
+				// if the pid still names that incarnation now; otherwise the next pass
+				// classifies whatever the pid names.
+				if process_identity(pid) != Some(identity) {
+					return Ok(false);
+				}
+				signal_incarnation(identity, libc::SIGKILL)
 			},
 			own,
 			uid,
@@ -298,7 +443,9 @@ mod tests {
 		time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 	};
 
-	use super::macos::{ProcessIdentity, kill_sandboxed, kill_sweep, process_identity};
+	use super::macos::{
+		ProcessIdentity, kill_sandboxed, kill_sweep, process_identity, signal_incarnation,
+	};
 
 	struct TempDirGuard(PathBuf);
 
@@ -324,6 +471,17 @@ mod tests {
 	fn alive(pid: i32) -> bool {
 		// SAFETY: signal 0 only checks for existence.
 		unsafe { libc::kill(pid, 0) == 0 }
+	}
+
+	fn wait_until_gone(pid: i32) -> bool {
+		let deadline = Instant::now() + Duration::from_secs(10);
+		while Instant::now() < deadline {
+			if !alive(pid) {
+				return true;
+			}
+			thread::sleep(Duration::from_millis(20));
+		}
+		false
 	}
 
 	fn canonical(path: &Path) -> String {
@@ -385,32 +543,73 @@ mod tests {
 	}
 
 	#[test]
-	fn fails_closed_without_signalling_a_matching_confined_process() {
+	fn an_unreaped_exited_child_is_identified_as_exited() {
+		let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+		let pid = child.id() as libc::pid_t;
+		let deadline = Instant::now() + Duration::from_secs(10);
+		loop {
+			if process_identity(pid).is_some_and(|identity| identity.exited) {
+				break;
+			}
+			assert!(
+				Instant::now() < deadline,
+				"an exited, unreaped child must be classified as exited"
+			);
+			thread::sleep(Duration::from_millis(10));
+		}
+		let _ = child.wait();
+	}
+
+	#[test]
+	fn signal_incarnation_refuses_another_incarnation_of_the_pid() {
+		let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+		let pid = child.id() as libc::pid_t;
+		let identity = process_identity(pid).expect("live process identity");
+		let other = ProcessIdentity { version: identity.version.wrapping_add(1), ..identity };
+		assert!(
+			!signal_incarnation(other, libc::SIGKILL).expect("a stale version is refused"),
+			"a pid version that is not the current one must not be signalled"
+		);
+		assert!(child.try_wait().unwrap().is_none(), "the live process must not be signalled");
+		assert!(signal_incarnation(identity, libc::SIGKILL).expect("signal the incarnation"));
+		let status = child.wait().unwrap();
+		assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(libc::SIGKILL));
+	}
+
+	#[test]
+	fn kills_a_detached_confined_process_and_spares_the_rest() {
 		let base = TempDirGuard::new();
 		let ours = base.0.join("ours");
+		let theirs = base.0.join("theirs");
 		std::fs::create_dir_all(ours.join("home")).unwrap();
-		let mut shell = spawn_detached(&ours, &ours.join("home"), &ours.join("home/pid"));
+		std::fs::create_dir_all(theirs.join("home")).unwrap();
+		let mut our_shell = spawn_detached(&ours, &ours.join("home"), &ours.join("home/pid"));
+		let mut their_shell = spawn_detached(&theirs, &theirs.join("home"), &theirs.join("home/pid"));
+		let mut unsandboxed = Command::new("/bin/sleep").arg("60").spawn().unwrap();
 		let detached = wait_for_pid(&ours.join("home/pid"));
+		let other = wait_for_pid(&theirs.join("home/pid"));
 
-		let err = kill_sandboxed(&canonical(&ours.join("home")), &canonical(&ours))
-			.expect_err("Darwin must fail closed without an identity-bound signal primitive");
-		assert!(
-			err.to_string().contains("detected but never signalled"),
-			"unexpected fail-closed error: {err}"
-		);
-		assert!(alive(detached), "the confined process must not be signalled by raw PID");
-		assert!(shell.try_wait().unwrap().is_none(), "the sandbox shell must remain alive");
+		let killed = kill_sandboxed(&canonical(&ours.join("home")), &canonical(&ours))
+			.expect("the sweep completes");
+		assert!(killed >= 2, "the detached process and its sandboxed shell are killed, got {killed}");
+		assert!(wait_until_gone(detached), "the detached confined process must end");
+		assert!(our_shell.wait().is_ok());
+		assert!(alive(other), "another container's process must survive");
+		assert!(their_shell.try_wait().unwrap().is_none(), "another container's shell must survive");
+		assert!(unsandboxed.try_wait().unwrap().is_none(), "an unsandboxed process must survive");
 
 		// SAFETY: test cleanup signals the detached pid it spawned.
-		unsafe { libc::kill(detached, libc::SIGKILL) };
-		let _ = shell.kill();
-		let _ = shell.wait();
+		unsafe { libc::kill(other, libc::SIGKILL) };
+		let _ = their_shell.kill();
+		let _ = their_shell.wait();
+		let _ = unsandboxed.kill();
+		let _ = unsandboxed.wait();
 	}
 
 	#[test]
 	fn disappeared_snapshot_entry_forces_another_inventory_pass() {
-		let own = unsafe { libc::getpid() };
-		let uid = unsafe { libc::getuid() };
+		// SAFETY: getpid and getuid cannot fail.
+		let (own, uid) = unsafe { (libc::getpid(), libc::getuid()) };
 		let vanished = own + 1;
 		let child = own + 2;
 		let mut snapshots = vec![vec![vanished], vec![child], vec![]].into_iter();
@@ -418,12 +617,7 @@ mod tests {
 		let killed = kill_sweep(
 			|| Ok(snapshots.next().unwrap_or_default()),
 			|pid| {
-				(pid == child).then_some(ProcessIdentity {
-					pid: child,
-					uid,
-					start_sec: 1,
-					start_usec: 2,
-				})
+				(pid == child).then_some(ProcessIdentity { pid: child, uid, version: 7, exited: false })
 			},
 			|pid| (pid == child).then_some(true),
 			|pid, _| {
@@ -441,8 +635,8 @@ mod tests {
 
 	#[test]
 	fn persistent_indeterminate_snapshot_entry_fails_closed() {
-		let own = unsafe { libc::getpid() };
-		let uid = unsafe { libc::getuid() };
+		// SAFETY: getpid and getuid cannot fail.
+		let (own, uid) = unsafe { (libc::getpid(), libc::getuid()) };
 		let vanished = own + 1;
 		let result =
 			kill_sweep(|| Ok(vec![vanished]), |_| None, |_| None, |_, _| Ok(false), own, uid);
