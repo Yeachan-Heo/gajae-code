@@ -319,11 +319,11 @@ const expectedProfiles: Array<{
 		name: "claude-opus",
 		requiredProviders: ["anthropic"],
 		mapping: {
-			default: ["anthropic/claude-opus-5-5:medium", "anthropic/claude-opus-4-6:xhigh"],
-			executor: "anthropic/claude-sonnet-5-5",
-			planner: ["anthropic/claude-opus-5-5:medium", "anthropic/claude-opus-4-6:low"],
-			critic: ["anthropic/claude-opus-5-5:high", "anthropic/claude-opus-4-6:high"],
-			architect: ["anthropic/claude-opus-5-5:high", "anthropic/claude-opus-4-6:xhigh"],
+			default: ["anthropic/claude-opus-5-6:medium", "anthropic/claude-opus-4-6:xhigh"],
+			executor: "anthropic/claude-sonnet-5-6",
+			planner: ["anthropic/claude-opus-5-6:medium", "anthropic/claude-opus-4-6:low"],
+			critic: ["anthropic/claude-opus-5-6:high", "anthropic/claude-opus-4-6:high"],
+			architect: ["anthropic/claude-opus-5-6:high", "anthropic/claude-opus-4-6:xhigh"],
 		},
 	},
 	{
@@ -331,7 +331,7 @@ const expectedProfiles: Array<{
 		requiredProviders: ["anthropic"],
 		mapping: {
 			default: "anthropic/claude-fable-5-2:xhigh",
-			executor: "anthropic/claude-sonnet-5-5",
+			executor: "anthropic/claude-sonnet-5-6",
 			planner: "anthropic/claude-fable-5-2:low",
 			critic: "anthropic/claude-fable-5-2:high",
 			architect: "anthropic/claude-fable-5-2:xhigh",
@@ -671,9 +671,9 @@ const expectedProfiles: Array<{
 		name: "opus-codex",
 		requiredProviders: ["anthropic", "openai-codex"],
 		mapping: {
-			default: "anthropic/claude-opus-5-5:medium",
+			default: "anthropic/claude-opus-5-6:medium",
 			executor: "openai-codex/gpt-6.2-sol:low",
-			planner: "anthropic/claude-sonnet-5-5",
+			planner: "anthropic/claude-sonnet-5-6",
 			critic: "openai-codex/gpt-6.2-sol:xhigh",
 			architect: "openai-codex/gpt-6.2-sol:high",
 		},
@@ -695,8 +695,8 @@ const expectedProfiles: Array<{
 		mapping: {
 			default: "anthropic/claude-fable-5-2:high",
 			executor: "openai-codex/gpt-6.2-sol:medium",
-			planner: "anthropic/claude-opus-5-5:medium",
-			critic: "anthropic/claude-opus-5-5:high",
+			planner: "anthropic/claude-opus-5-6:medium",
+			critic: "anthropic/claude-opus-5-6:high",
 			architect: "openai-codex/gpt-6.2-sol:xhigh",
 		},
 	},
@@ -717,7 +717,7 @@ const expectedProfiles: Array<{
 		mapping: {
 			default: "openai-codex/gpt-6.3-astra:medium",
 			executor: "openai-codex/gpt-6-luna:max",
-			planner: "anthropic/claude-opus-5-5:medium",
+			planner: "anthropic/claude-opus-5-6:medium",
 			critic: "anthropic/claude-fable-5-2:xhigh",
 			architect: "anthropic/claude-fable-5-2:xhigh",
 		},
@@ -786,8 +786,8 @@ function lowerSolToLuna(selector: string): string {
 
 const fixedNonCodexComboMappings: Record<string, Partial<Record<Role, string>>> = {
 	"opus-codex": {
-		default: "anthropic/claude-opus-5-5:medium",
-		planner: "anthropic/claude-sonnet-5-5",
+		default: "anthropic/claude-opus-5-6:medium",
+		planner: "anthropic/claude-sonnet-5-6",
 	},
 	"codex-opencodego": {
 		executor: "opencode-go/deepseek-v4-pro",
@@ -796,15 +796,15 @@ const fixedNonCodexComboMappings: Record<string, Partial<Record<Role, string>>> 
 	},
 	"fable-opus-codex": {
 		default: "anthropic/claude-fable-5-2:high",
-		planner: "anthropic/claude-opus-5-5:medium",
-		critic: "anthropic/claude-opus-5-5:high",
+		planner: "anthropic/claude-opus-5-6:medium",
+		critic: "anthropic/claude-opus-5-6:high",
 	},
 	"astra-fable": {
 		critic: "anthropic/claude-fable-5-2:xhigh",
 		architect: "anthropic/claude-fable-5-2:xhigh",
 	},
 	"astra-fable-opus": {
-		planner: "anthropic/claude-opus-5-5:medium",
+		planner: "anthropic/claude-opus-5-6:medium",
 		critic: "anthropic/claude-fable-5-2:xhigh",
 		architect: "anthropic/claude-fable-5-2:xhigh",
 	},

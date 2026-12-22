@@ -1,7 +1,7 @@
 import { ThinkingLevel } from "@gajae-code/agent-core";
 import {
 	type Api,
-	type Effort,
+	Effort,
 	getSupportedEfforts,
 	type Model,
 	modelSupportsReasoningControl,
@@ -199,7 +199,15 @@ function projectThinking(
 		for (const level of levels) {
 			if (!isEffort(level)) throw invalid(model, "unknown_level");
 			const levelIndex = THINKING_EFFORTS.indexOf(level);
-			if (levelIndex < minimumIndex || levelIndex > maximumIndex) throw invalid(model, "level_out_of_range");
+			// Persistent is an opt-in mode layered on top of the effort ladder, not a depth
+			// between minLevel and maxLevel, so it may sit outside a standard bound range.
+			if (
+				level !== Effort.Persistent ||
+				descriptor.minLevel === Effort.Persistent ||
+				descriptor.maxLevel === Effort.Persistent
+			) {
+				if (levelIndex < minimumIndex || levelIndex > maximumIndex) throw invalid(model, "level_out_of_range");
+			}
 		}
 	}
 	if (descriptor.defaultLevel !== undefined && !isEffort(descriptor.defaultLevel))
@@ -218,8 +226,17 @@ function projectThinking(
 	if (levels !== undefined) {
 		const explicit = new Set<Effort>(levels);
 		const canonicalExplicit = THINKING_EFFORTS.filter(level => explicit.has(level));
-		if (canonicalExplicit[0] !== descriptor.minLevel) throw invalid(model, "lower_bound_mismatch");
-		if (canonicalExplicit.at(-1) !== descriptor.maxLevel) throw invalid(model, "upper_bound_mismatch");
+		const standardExplicit = canonicalExplicit.filter(level => level !== Effort.Persistent);
+		const lowerCandidate =
+			descriptor.minLevel === Effort.Persistent
+				? canonicalExplicit[0]
+				: (standardExplicit[0] ?? canonicalExplicit[0]);
+		const upperCandidate =
+			descriptor.maxLevel === Effort.Persistent
+				? canonicalExplicit.at(-1)
+				: (standardExplicit.at(-1) ?? canonicalExplicit.at(-1));
+		if (lowerCandidate !== descriptor.minLevel) throw invalid(model, "lower_bound_mismatch");
+		if (upperCandidate !== descriptor.maxLevel) throw invalid(model, "upper_bound_mismatch");
 		if (!sameMembership(explicit, supported)) throw invalid(model, "supported_membership_mismatch");
 	}
 

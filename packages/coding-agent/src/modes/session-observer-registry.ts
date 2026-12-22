@@ -12,6 +12,8 @@ export interface ObservableSession {
 	description?: string;
 	status: "active" | "paused" | "completed" | "failed" | "aborted";
 	sessionFile?: string;
+	/** Registration sequence; stable ordering for observer navigation (main is always first). */
+	order: number;
 	lastUpdate: number;
 	/** Latest progress snapshot from the subagent executor */
 	progress?: AgentProgress;
@@ -30,6 +32,7 @@ const STATUS_MAP: Record<string, ObservableSession["status"]> = {
 
 export class SessionObserverRegistry {
 	#sessions = new Map<string, ObservableSession>();
+	#nextOrder = 0;
 	#listeners = new Set<() => void>();
 	#eventBusUnsubscribers: Array<() => void> = [];
 
@@ -51,17 +54,24 @@ export class SessionObserverRegistry {
 			label: "Main Session",
 			status: "active",
 			sessionFile: sessionFile ?? existing?.sessionFile,
+			order: existing?.order ?? this.#nextOrder++,
 			lastUpdate: Date.now(),
 		});
 		this.#notifyListeners();
 	}
 
+	/**
+	 * Sessions in stable registration order with main first, so observer position
+	 * and navigation stay fixed while sessions stream updates. Callers that need
+	 * recency rank (for example auto-selecting the latest active child) must sort
+	 * by `lastUpdate` themselves.
+	 */
 	getSessions(): ObservableSession[] {
 		const sessions = [...this.#sessions.values()];
 		sessions.sort((a, b) => {
 			if (a.kind === "main") return -1;
 			if (b.kind === "main") return 1;
-			return a.lastUpdate - b.lastUpdate;
+			return a.order - b.order;
 		});
 		return sessions;
 	}
@@ -77,6 +87,7 @@ export class SessionObserverRegistry {
 	/** Clear all tracked sessions (e.g. on session switch). Keeps EventBus subscriptions and listeners. */
 	resetSessions(): void {
 		this.#sessions.clear();
+		this.#nextOrder = 0;
 		this.#notifyListeners();
 	}
 
@@ -84,6 +95,7 @@ export class SessionObserverRegistry {
 		for (const unsub of this.#eventBusUnsubscribers) unsub();
 		this.#eventBusUnsubscribers = [];
 		this.#sessions.clear();
+		this.#nextOrder = 0;
 		this.#listeners.clear();
 	}
 
@@ -164,6 +176,7 @@ export class SessionObserverRegistry {
 						description: payload.description,
 						status,
 						sessionFile: payload.sessionFile,
+						order: this.#nextOrder++,
 						lastUpdate: Date.now(),
 					});
 				}
@@ -192,6 +205,7 @@ export class SessionObserverRegistry {
 						description: progress.description,
 						status: "active",
 						sessionFile: payload.sessionFile,
+						order: this.#nextOrder++,
 						lastUpdate: Date.now(),
 						progress,
 					});

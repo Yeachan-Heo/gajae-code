@@ -307,14 +307,16 @@ async function discoverLegacyEntries(
 export interface GjcPluginScopeOptions {
 	/** Skip project-scope plugin registry reads and legacy discovery entirely. */
 	excludeProjectScope?: boolean;
+	/** Include project-scope plugin reads and legacy discovery. Default: true. */
+	includeProject?: boolean;
 }
 
 export interface GjcPluginRegistryReadOptions extends GjcPluginScopeOptions {
 	migrate?: boolean;
 }
 
-function isProjectScopeExcluded(scope: GjcPluginScope, excludeProjectScope: boolean | undefined): boolean {
-	return scope === "project" && excludeProjectScope === true;
+function isProjectScopeExcluded(scope: GjcPluginScope, options: GjcPluginScopeOptions | undefined): boolean {
+	return scope === "project" && (options?.excludeProjectScope === true || options?.includeProject === false);
 }
 
 /**
@@ -334,7 +336,7 @@ export async function readEffectiveRegistryUnpersisted(
 	cwd: string,
 	options: GjcPluginScopeOptions = {},
 ): Promise<GjcPluginRegistry> {
-	if (isProjectScopeExcluded(scope, options.excludeProjectScope)) return emptyRegistry(scope);
+	if (isProjectScopeExcluded(scope, options)) return emptyRegistry(scope);
 	const registry = await readRegistryRaw(scope, cwd);
 	const discovered = await discoverLegacyEntries(scope, cwd, registry.plugins);
 	const migrated = await migrateGjcPluginEntries([...registry.plugins, ...discovered]);
@@ -347,7 +349,7 @@ export async function readRegistry(
 	cwd: string,
 	options: GjcPluginRegistryReadOptions = {},
 ): Promise<GjcPluginRegistry> {
-	if (isProjectScopeExcluded(scope, options.excludeProjectScope)) return emptyRegistry(scope);
+	if (isProjectScopeExcluded(scope, options)) return emptyRegistry(scope);
 	const registry = await readRegistryRaw(scope, cwd);
 	if (options.migrate === false) return registry;
 	const discovered = await discoverLegacyEntries(scope, cwd, registry.plugins);
@@ -633,17 +635,18 @@ export async function updateRegistry(
  * Defaults to the startup semantics (legacy-entry discovery + migration, which
  * may persist the migrated registry). Read-only inspection surfaces (for
  * example `gjc customize doctor`) pass `{ migrate: false }` so reporting never
- * writes to the registry.
+ * writes to the registry. Confined sessions pass `{ includeProject: false }`
+ * so repository-local bundles are never discovered or imported in the host.
  */
 export async function loadEffectiveGjcPluginRegistry(
 	cwd: string,
 	options: GjcPluginRegistryReadOptions = {},
 ): Promise<GjcPluginRegistryEntry[]> {
-	const project = options.excludeProjectScope
-		? Promise.resolve(emptyRegistry("project"))
-		: readRegistry("project", cwd, options);
-	const [user, projectRegistry] = await Promise.all([readRegistry("user", cwd, options), project]);
-	return sortRegistryEntries([...user.plugins, ...projectRegistry.plugins]);
+	const readOptions = options.migrate === undefined ? options : { ...options, migrate: options.migrate };
+	const user = await readRegistry("user", cwd, readOptions);
+	if (isProjectScopeExcluded("project", options)) return sortRegistryEntries(user.plugins);
+	const project = await readRegistry("project", cwd, readOptions);
+	return sortRegistryEntries([...user.plugins, ...project.plugins]);
 }
 
 export function registryEntryFingerprint(entry: GjcPluginRegistryEntry): string {

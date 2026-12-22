@@ -960,10 +960,10 @@ function validatedRegistryCacheKey(cwd: string, excludeProjectScope: boolean): s
 
 async function loadValidatedPluginRegistry(
 	cwd: string,
-	options: { forceRefresh?: boolean; excludeProjectScope?: boolean } = {},
+	options: { forceRefresh?: boolean; excludeProjectScope?: boolean; includeProject?: boolean } = {},
 ): Promise<ValidatedPluginRegistry> {
 	const forceRefresh = options.forceRefresh === true;
-	const excludeProjectScope = options.excludeProjectScope === true;
+	const excludeProjectScope = options.excludeProjectScope === true || options.includeProject === false;
 	const cacheKey = validatedRegistryCacheKey(cwd, excludeProjectScope);
 	const registryFiles = await snapshotRegistryFiles(cwd, excludeProjectScope);
 	const registryKey = snapshotsKey(registryFiles);
@@ -1025,6 +1025,7 @@ export async function loadAlwaysOnPluginTools(
 ): Promise<AlwaysOnPluginTools> {
 	const validated = await loadValidatedPluginRegistry(input.cwd, {
 		excludeProjectScope: input.excludeProjectScope,
+		includeProject: input.includeProject,
 	});
 	const { effective } = validated;
 	if (effective.length === 0) return { tools: [], quarantine: [] };
@@ -1174,6 +1175,7 @@ export async function loadAlwaysOnPluginTools(
 export async function renderAlwaysOnSystemAppendices(input: { cwd: string } & GjcPluginScopeOptions): Promise<string> {
 	const { effective, active } = await loadValidatedPluginRegistry(input.cwd, {
 		excludeProjectScope: input.excludeProjectScope,
+		includeProject: input.includeProject,
 	});
 	if (effective.length === 0) return "";
 	const { renderPluginAppendices } = await import("./prompt-appendix");
@@ -1193,6 +1195,7 @@ export async function renderAgentPromptAdditions(
 ): Promise<{ appendix: string; advertisement: string }> {
 	const { effective, active } = await loadValidatedPluginRegistry(input.cwd, {
 		excludeProjectScope: input.excludeProjectScope,
+		includeProject: input.includeProject,
 	});
 	if (effective.length === 0) return { appendix: "", advertisement: "" };
 	const { renderPluginAppendices } = await import("./prompt-appendix");
@@ -1217,6 +1220,7 @@ export async function renderSkillAdvertisement(
 ): Promise<string> {
 	const { effective, active } = await loadValidatedPluginRegistry(input.cwd, {
 		excludeProjectScope: input.excludeProjectScope,
+		includeProject: input.includeProject,
 	});
 	if (effective.length === 0) return "";
 	const { buildSubskillAdvertisement } = await import("./injection");
@@ -1239,6 +1243,7 @@ export async function buildPluginMcpConfigs(input: { cwd: string } & GjcPluginSc
 	const { effective, active, quarantine } = await loadValidatedPluginRegistry(input.cwd, {
 		forceRefresh: true,
 		excludeProjectScope: input.excludeProjectScope,
+		includeProject: input.includeProject,
 	});
 	if (effective.length === 0) return { configs: {}, quarantine: [], serverProvenance: new Map() };
 

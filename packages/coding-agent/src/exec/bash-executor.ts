@@ -22,6 +22,8 @@ import {
 	type TerminalArtifactPublisher,
 	truncateHeadBytes,
 } from "../session/streaming-output";
+import { type ConfineNetworkMode, sandboxedShellCommand } from "../tools/confine-sandbox";
+import { confineSourceWorkerRefusal } from "../tools/confine-source-worker";
 import { formatArtifactReference, resolveOutputMaxColumns, resolveOutputSinkHeadBytes } from "../tools/output-meta";
 import { getOrCreateSnapshot } from "../utils/shell-snapshot";
 import { IsolatedShell } from "./isolated-shell";
@@ -376,6 +378,16 @@ export interface BashExecutorOptions {
 	ignoreShellPrefix?: boolean;
 	/** Skip sourced shell snapshots. Used by constrained read-only shells. */
 	disableShellSnapshot?: boolean;
+	/**
+	 * Run the command inside a process sandbox rooted at this directory.
+	 * The command text cannot leave the root; only macOS provides this boundary.
+	 */
+	sandboxRoot?: string;
+	/**
+	 * The confined shell's network reach ({@link ConfineNetworkMode}); default `"none"`.
+	 * Ignored without `sandboxRoot`.
+	 */
+	confineNetworkMode?: ConfineNetworkMode;
 }
 
 export interface BashResult {
@@ -522,6 +534,10 @@ export function buildMinimizerOptions(group: ShellMinimizerSettings): MinimizerO
 }
 
 export async function executeBash(command: string, options?: BashExecutorOptions): Promise<BashResult> {
+	if (options?.sandboxRoot) {
+		const refusal = confineSourceWorkerRefusal(options.sandboxRoot);
+		if (refusal) throw new Error(refusal);
+	}
 	const settings = options?.settings ?? (await Settings.init());
 	const { shell, env: configEnv, prefix } = settings.getShellConfig();
 	// The shell config env is shared with other consumers (Python kernels keep
@@ -530,17 +546,27 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const shellEnv = stripProjectSpawnHooks({ ...configEnv });
 	const lifecycleUnsetEnv = scrubInheritedLifecycleRequest(shellEnv, options?.env, options?.unsetEnv);
 	const configuredPrefix = options?.ignoreShellPrefix ? undefined : prefix;
+	// Apply command prefix if configured and allowed for this execution. A confined
+	// command is wrapped (and sandbox availability validated) before any other
+	// shell startup work runs.
+	const prefixedCommand = configuredPrefix ? `${configuredPrefix} ${command}` : command;
+	const commandEnv = options?.env ? { ...NON_INTERACTIVE_ENV, ...options.env } : NON_INTERACTIVE_ENV;
+	// A confined command starts from a cleared environment that carries only gjc's
+	// per-command variables, not the shell config env or the gjc process env.
+	const finalCommand = options?.sandboxRoot
+		? sandboxedShellCommand(prefixedCommand, options.sandboxRoot, commandEnv, options.confineNetworkMode)
+		: prefixedCommand;
+	// Snapshot generation sources the user's rc file in a separate, unsandboxed
+	// shell, and the sandboxed inner shell would not inherit it anyway. A confined
+	// command therefore never creates or loads a snapshot.
 	const snapshotPath =
-		!options?.disableShellSnapshot && shell.includes("bash") ? await getOrCreateSnapshot(shell, shellEnv) : null;
+		!options?.disableShellSnapshot && !options?.sandboxRoot && shell.includes("bash")
+			? await getOrCreateSnapshot(shell, shellEnv)
+			: null;
 
 	const minimizer = buildMinimizerOptions(resolveTrustedShellMinimizer(settings));
 
 	const commandCwd = await resolveShellCwd(options?.cwd);
-	const commandEnv = options?.env ? { ...NON_INTERACTIVE_ENV, ...options.env } : NON_INTERACTIVE_ENV;
-
-	// Apply command prefix if configured and allowed for this execution.
-	const prefixedCommand = configuredPrefix ? `${configuredPrefix} ${command}` : command;
-	const finalCommand = prefixedCommand;
 
 	// Create output sink for truncation and artifact handling
 	const sink = new OutputSink({
@@ -678,7 +704,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		const runOptions: ShellRunOptions = {
 			command: finalCommand,
 			cwd: commandCwd,
-			env: commandEnv,
+			// A sandboxed command carries its environment inside the command line
+			// (`env -i`); the unsandboxed launcher gets none of the caller's variables.
+			env: options?.sandboxRoot ? NON_INTERACTIVE_ENV : commandEnv,
 			// The native shell imports the host process environment before
 			// `sessionEnv`, and where it runs in-process (Windows) that environment
 			// holds the autoloaded project `.env`. Shadow project hook variables per
