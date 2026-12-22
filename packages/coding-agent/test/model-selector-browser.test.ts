@@ -389,6 +389,21 @@ test("Tab and Shift+Tab follow visible Browse order, including presets and provi
 	expect(b.selections).toEqual([]);
 });
 
+test("cycling through Presets preserves the assignment target and cycling through Roles preserves search", async () => {
+	const role = await browser(false);
+	role.press(KEY.down, "\r", "\x1b[Z");
+	expect(role.render()).toContain("Model presets");
+	role.press("\t");
+	expect(role.render()).toContain("Assign executor · primary model");
+	role.press("\r", "\r");
+	expect(role.selections).toEqual([expect.objectContaining({ role: "executor", selector: "beta/shared" })]);
+	const search = await browser(false);
+	search.press(..."Orchid", "\x1b[Z", "\x1b[Z");
+	expect(search.render()).toContain("Cycle:");
+	search.press("\t", "\t");
+	expect(search.render()).toContain("> Orchid");
+});
+
 test("role target stays prominent while tabbing across model categories", async () => {
 	const b = await browser(false);
 	b.press(KEY.down, "\r");

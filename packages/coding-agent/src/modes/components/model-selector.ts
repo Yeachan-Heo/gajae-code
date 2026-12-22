@@ -3082,7 +3082,7 @@ export class ModelSelectorComponent extends Container {
 		// latest model list before rebuilding the models view so selections cannot
 		// point into the previous catalog.
 		if (this.#catalogLoaded) this.#refreshCatalogView();
-		if (options?.imageRoleFilter) this.#clearRoleEditState();
+		if (this.#viewMode === "presets") this.#clearRoleEditState();
 		this.#viewMode = "models";
 		this.#browseFocused = false;
 		this.#expandedPresetProviderId = undefined;
@@ -4337,10 +4337,11 @@ export class ModelSelectorComponent extends Container {
 			!this.#presetScopeMenuOpen &&
 			(matchesKey(keyData, "tab") || matchesKey(keyData, "shift+tab"))
 		) {
-			const openContent = !this.#browseFocused;
-			this.#browseFocused = true;
+			// Cycling through a category is not an explicit exit from a role picker.
 			this.#previewBrowseItem(this.#browseIndex() + (matchesKey(keyData, "tab") ? 1 : -1));
-			if (openContent) this.#focusBrowseContent();
+			if (!this.#browseFocused && this.#viewMode === "models" && this.#getActiveProviderId()) {
+				this.#refreshSelectedProviderInBackground();
+			}
 			return;
 		}
 		if (canBrowse && this.#browseFocused) {
