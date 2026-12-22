@@ -667,6 +667,8 @@ export class ModelSelectorComponent extends Container {
 	#browserPageSize = MODEL_PAGE_SIZE;
 	#selectedIndexByTab = new Map<string, number>();
 	#presetCursor: number = 0;
+	#presetCursorMovedByUser = false;
+	#presetAvailabilitySettled = false;
 	#expandedPresetProviderId?: string;
 	#previewProfileName?: string;
 	#presetScopeMenuOpen: boolean = false;
@@ -1360,6 +1362,7 @@ export class ModelSelectorComponent extends Container {
 		for (const item of models) {
 			providerSet.add(item.provider);
 		}
+		const available = this.#rolesFirst ? this.#availableProviderIds(providerSet) : new Set<string>();
 		for (const provider of this.#modelRegistry.getDiscoverableProviders()) {
 			providerSet.add(provider);
 		}
@@ -1367,19 +1370,21 @@ export class ModelSelectorComponent extends Container {
 		for (const provider of providerSet) {
 			providerAuthStateById.set(provider, this.#resolveProviderAuthState(provider));
 		}
-		const sortedProviderIds = Array.from(providerSet).sort((left, right) =>
-			compareRankedProviders(
-				{
-					id: left,
-					label: formatProviderTabLabel(left),
-					authState: providerAuthStateById.get(left) ?? "none",
-				},
-				{
-					id: right,
-					label: formatProviderTabLabel(right),
-					authState: providerAuthStateById.get(right) ?? "none",
-				},
-			),
+		const sortedProviderIds = Array.from(providerSet).sort(
+			(left, right) =>
+				Number(available.has(right)) - Number(available.has(left)) ||
+				compareRankedProviders(
+					{
+						id: left,
+						label: formatProviderTabLabel(left),
+						authState: providerAuthStateById.get(left) ?? "none",
+					},
+					{
+						id: right,
+						label: formatProviderTabLabel(right),
+						authState: providerAuthStateById.get(right) ?? "none",
+					},
+				),
 		);
 		this.#providers = [...STATIC_PROVIDER_TABS, ...sortedProviderIds.map(createProviderTab)];
 		if (!this.#temporaryOnly) {
@@ -2349,13 +2354,24 @@ export class ModelSelectorComponent extends Container {
 		return this.#allModels.some(item => mruIndex.has(item.selector));
 	}
 
-	#providerDisplayState(providerId: string): ProviderAuthState {
+	#availableProviderIds(providersWithModels: Set<string>): Set<string> {
+		const available = new Set<string>();
+		for (const provider of providersWithModels) {
+			if (this.#providerDisplayState(provider, true) === "valid") available.add(provider);
+		}
+		return available;
+	}
+
+	#providerDisplayState(
+		providerId: string,
+		hasModel = this.#allModels.some(item => item.provider === providerId),
+	): ProviderAuthState {
 		const auth = this.#resolveProviderAuthState(providerId);
 		if (auth !== "valid" && auth !== "configured") return auth;
 		const discovery = this.#modelRegistry.getProviderDiscoveryState?.(providerId);
 		if (discovery?.status === "unavailable" || discovery?.status === "unauthenticated") return "invalid";
 		// Keyless local providers count as configured even without a running service.
-		return this.#allModels.some(item => item.provider === providerId) ? "valid" : "none";
+		return hasModel ? "valid" : "none";
 	}
 
 	#browseItems(): { label: string; tab: number | "presets"; available: boolean }[] {
@@ -2501,6 +2517,12 @@ export class ModelSelectorComponent extends Container {
 			this.#filteredCanonicalModels = baseCanonicalModels;
 		}
 
+		if (this.#rolesFirst && activeTabId === ALL_TAB) {
+			// Stable partition after search ranking; Recent keeps its usage order.
+			const providers = new Set(this.#filteredModels.map(item => item.provider));
+			const available = this.#availableProviderIds(providers);
+			this.#filteredModels.sort((a, b) => Number(available.has(b.provider)) - Number(available.has(a.provider)));
+		}
 		const visible = isCanonicalTab ? this.#filteredCanonicalModels : this.#filteredModels;
 		if (previous) {
 			const index = visible.findIndex(
@@ -2646,7 +2668,17 @@ export class ModelSelectorComponent extends Container {
 
 	#getPresetRows(): PresetLandingRow[] {
 		const rows: PresetLandingRow[] = [];
-		for (const [groupId, profiles] of this.#getPresetGroups()) {
+		const groups = [...this.#getPresetGroups()];
+		if (this.#rolesFirst) {
+			groups.sort((a, b) => Number(this.#isPresetGroupUsable(b[1])) - Number(this.#isPresetGroupUsable(a[1])));
+		}
+		for (const [groupId, groupProfiles] of groups) {
+			const profiles =
+				this.#rolesFirst && this.#expandedPresetProviderId === groupId
+					? [...groupProfiles].sort(
+							(a, b) => Number(this.#isPresetAuthenticated(b)) - Number(this.#isPresetAuthenticated(a)),
+						)
+					: groupProfiles;
 			rows.push({ kind: "group", groupId, profiles });
 			if (this.#expandedPresetProviderId === groupId) {
 				for (const profile of profiles) rows.push({ kind: "profile", groupId, profile });
@@ -2851,10 +2883,12 @@ export class ModelSelectorComponent extends Container {
 
 	async #refreshProviderAuth(): Promise<void> {
 		const refreshGeneration = ++this.#providerAuthRefreshGeneration;
+		const previousSelection = this.#rolesFirst ? this.#capturePresetSelectionIdentity() : undefined;
 		this.#providerAuthById = new Map();
 		this.#credentiallessProviders = new Set();
 		this.#bareProfileAuthByName = new Map();
 		this.#profileAuthByName = new Map();
+		if (this.#rolesFirst) this.#restorePresetCursor(previousSelection);
 		const availableModels = this.#getProfileAvailableModels();
 		const resolutionRegistry = this.#createProfileResolutionRegistry(availableModels);
 		const providers = new Set<string>();
@@ -2966,12 +3000,22 @@ export class ModelSelectorComponent extends Container {
 				refreshGeneration !== this.#providerAuthRefreshGeneration
 			)
 				return;
+			const profileSelection = this.#rolesFirst ? this.#capturePresetSelectionIdentity() : undefined;
+			const settleAvailability = this.#rolesFirst && !this.#presetAvailabilitySettled;
 			this.#bareProfileAuthByName = new Map(profileAuthEntries);
 			this.#profileAuthByName = new Map(
 				[...this.#getPresetGroups().values()]
 					.flat()
 					.map(profile => [profile.name, this.#isPresetAuthenticated(profile, true)]),
 			);
+			if (this.#rolesFirst) {
+				if (settleAvailability && !this.#presetCursorMovedByUser) {
+					this.#selectFirstAvailablePresetGroup();
+				} else {
+					this.#restorePresetCursor(profileSelection);
+				}
+				this.#presetAvailabilitySettled = true;
+			}
 		} finally {
 			if (
 				!this.#disposed &&
@@ -2990,6 +3034,26 @@ export class ModelSelectorComponent extends Container {
 		this.#presetCursor = Math.min(this.#presetCursor, Math.max(0, rows.length - 1));
 	}
 
+	#capturePresetSelectionIdentity(): string | undefined {
+		const row = this.#getSelectedPresetRow();
+		return row ? presetRowIdentity(row) : undefined;
+	}
+
+	#restorePresetCursor(targetIdentity: string | undefined): void {
+		if (targetIdentity !== undefined && this.#relocatePresetCursor(targetIdentity)) return;
+		this.#clampPresetCursor();
+	}
+
+	#selectFirstAvailablePresetGroup(): void {
+		const rows = this.#getPresetRows();
+		const index = rows.findIndex(row => row.kind === "group" && this.#isPresetGroupUsable(row.profiles));
+		if (index >= 0) {
+			this.#presetCursor = index;
+			return;
+		}
+		this.#clampPresetCursor();
+	}
+
 	#relocatePresetCursor(targetIdentity: string): boolean {
 		const relocated = this.#getPresetRows().findIndex(row => presetRowIdentity(row) === targetIdentity);
 		if (relocated < 0) return false;
@@ -3000,6 +3064,7 @@ export class ModelSelectorComponent extends Container {
 		for (const [groupId, profiles] of this.#getPresetGroups()) {
 			if (!profiles.some(profile => profile.name === profileName)) continue;
 			this.#expandedPresetProviderId = groupId;
+			this.#presetCursorMovedByUser = true;
 			return this.#relocatePresetCursor(`profile:${groupId}:${profileName}`);
 		}
 		return false;
@@ -4607,6 +4672,7 @@ export class ModelSelectorComponent extends Container {
 				this.#presetScopeIndex = this.#presetScopeIndex === 0 ? actionCount - 1 : this.#presetScopeIndex - 1;
 			} else {
 				this.#presetCursor = this.#presetCursor === 0 ? rows.length - 1 : this.#presetCursor - 1;
+				this.#presetCursorMovedByUser = true;
 				this.#previewProfileName = undefined;
 				this.#presetLoginHint = undefined;
 				this.#clampPresetCursor();
@@ -4621,6 +4687,7 @@ export class ModelSelectorComponent extends Container {
 				this.#presetScopeIndex = (this.#presetScopeIndex + 1) % this.#getPreviewPresetScopeLabels().length;
 			} else {
 				this.#presetCursor = (this.#presetCursor + 1) % rows.length;
+				this.#presetCursorMovedByUser = true;
 				this.#previewProfileName = undefined;
 				this.#presetLoginHint = undefined;
 				this.#clampPresetCursor();
