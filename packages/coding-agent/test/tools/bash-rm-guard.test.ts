@@ -362,6 +362,9 @@ describe("checkRecursiveDeletion analysis limits", () => {
 	it("refuses relative executables whose shell identity is unknown after the cwd cap", () => {
 		const script = `${cwdTransitionScript(ANALYSIS_CWD_LIMIT)}\n./custom-shell -c 'rm -rf /'`;
 		expect(checkRecursiveDeletion(script, options).reason).toContain("relative executable");
+		const wrapper = `${cwdTransitionScript(ANALYSIS_CWD_LIMIT)}\n./nohup true`;
+		expect(checkRecursiveDeletion(wrapper, options).reason).toContain("relative executable");
+		expect(checkRecursiveDeletion("env -C /tmp ./env true", options).reason).toContain("relative executable");
 	});
 
 	it("allows ordinary scripts visiting many sibling directories", () => {

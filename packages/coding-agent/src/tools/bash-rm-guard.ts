@@ -3060,6 +3060,11 @@ function unwrapWords(words: Word[], state: State, ctx: Context): UnwrappedWords 
 		if (!identity) break;
 		const name: string = identity.base;
 		if (!WRAPPERS.has(name)) break;
+		// Wrapper option parsing must not consume an executable resolved against
+		// the wrong directory. Earlier -C operands are applied after unwrapping.
+		if ((state.cwdUnknown || chdirs.length > 0) && identity.pathQualified && text && !ctx.pathApi.isAbsolute(text)) {
+			return { words: [], chdirs, child, error: "a relative executable cannot be verified before unwrapping" };
+		}
 		// Without a verified wrapper identity, do not trust its option parsing.
 		if (executableSearch === "default" && identity.unresolved && identity.uncertain) break;
 		// sudo -H, login mode or site policy can replace HOME for the child.
