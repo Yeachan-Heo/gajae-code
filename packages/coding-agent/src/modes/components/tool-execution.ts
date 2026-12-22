@@ -12,6 +12,7 @@ import {
 	isTerminalGraphicsFallbackActive,
 	Markdown,
 	registerAnimationCallback,
+	SIXEL_FALLBACK_PLACEHOLDER,
 	Spacer,
 	TERMINAL,
 	Text,
@@ -429,8 +430,6 @@ function ensureInvalidate(component: unknown, sixel = false): Component {
 	paintedWrap.set(inner, inner);
 	return inner;
 }
-
-const SIXEL_FALLBACK_PLACEHOLDER = "[SIXEL image hidden while IRC sidebar is visible]";
 
 function getSixelLineBlocks(lines: string[]): Array<{ start: number; end: number }> {
 	const mask = getSixelLineMask(lines);

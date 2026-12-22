@@ -24,6 +24,7 @@ import {
 	isImageProtocolForced,
 	isUnderTerminalMultiplexer,
 	type KittyPlacementReference,
+	SIXEL_FALLBACK_PLACEHOLDER,
 	setCellDimensions,
 	setTerminalImageProtocol,
 	TERMINAL,
@@ -1023,6 +1024,11 @@ type LaneHistory = { rows: string[]; top: number; width: number; offset: number 
 // Ignore box edges that repeat on every wrapped row and the variable-length
 // horizontal fill of a card header. Keep text inside a card in reading order.
 function laneText(line: string, width: number): string {
+	// The IRC split replaces a Sixel row with text. Compare both forms as
+	// the same admitted content without slicing the graphics payload.
+	if (TERMINAL.imageProtocol === ImageProtocol.Sixel && TERMINAL.isImageLine(line)) {
+		return reflowBoundaryText(SIXEL_FALLBACK_PLACEHOLDER);
+	}
 	return reflowBoundaryText(sliceByColumn(line, 0, width, false))
 		.replace(/^│(.*)│$/u, "$1")
 		.replace(/^([┌├└])─+(.*?)─*([┐┤┘])$/u, "$1$2$3");
