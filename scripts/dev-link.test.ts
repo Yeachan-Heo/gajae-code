@@ -14,7 +14,8 @@ import {
 import { WORKTREE_SETUP_COMMAND } from "./worktree-deps";
 
 const tempRoots: string[] = [];
-const shimFlags = (5478 << 3) | 0b101;
+const shimFlags = (5478 << 3) | 0b100;
+const shimCommand = "-S bun --config=/dev/null ";
 
 async function makeExecutable(file: string, content: string): Promise<void> {
 	await fs.mkdir(path.dirname(file), { recursive: true });
@@ -22,16 +23,20 @@ async function makeExecutable(file: string, content: string): Promise<void> {
 	await fs.chmod(file, 0o755);
 }
 
-function bunMetadata(target = "@gajae-code\\coding-agent\\bin\\gjc.js", command = "bun "): Buffer {
+function bunMetadata(
+	target = "@gajae-code\\coding-agent\\bin\\gjc.js",
+	command = shimCommand,
+	flags = shimFlags,
+): Buffer {
 	const pathBytes = Buffer.from(target, "utf16le");
 	const framing = Buffer.from('"\0', "utf16le");
 	const shebang = Buffer.from(command, "utf16le");
 	const lengths = Buffer.alloc(8);
 	lengths.writeUInt32LE(pathBytes.length, 0);
 	lengths.writeUInt32LE(shebang.length, 4);
-	const flags = Buffer.alloc(2);
-	flags.writeUInt16LE(shimFlags, 0);
-	return Buffer.concat([pathBytes, framing, shebang, lengths, flags]);
+	const flagBytes = Buffer.alloc(2);
+	flagBytes.writeUInt16LE(flags, 0);
+	return Buffer.concat([pathBytes, framing, shebang, lengths, flagBytes]);
 }
 
 function windowsShimExecutable(): Buffer {
@@ -212,7 +217,15 @@ describe.skipIf(process.platform === "win32")("dev:link Windows Bun workspace sh
 		await Bun.write(metadata, wrongFlags);
 		expect(isFixtureShim(shim, root)).toBe(false);
 
+		const staleFlags = Buffer.from(valid);
+		staleFlags.writeUInt16LE((5478 << 3) | 0b101, staleFlags.length - 2);
+		await Bun.write(metadata, staleFlags);
+		expect(isFixtureShim(shim, root)).toBe(false);
+
 		await Bun.write(metadata, bunMetadata(undefined, "node "));
+		expect(isFixtureShim(shim, root)).toBe(false);
+
+		await Bun.write(metadata, bunMetadata(undefined, "bun ", (5478 << 3) | 0b101));
 		expect(isFixtureShim(shim, root)).toBe(false);
 
 		await Bun.write(metadata, Buffer.alloc(64 * 1024));
@@ -263,6 +276,19 @@ describe.skipIf(process.platform === "win32")("dev:link Windows Bun workspace sh
 		).toBe(false);
 		expect(isFixtureSource(shim, null, root, "linux")).toBe(false);
 	});
+});
+
+describe("dev:link Windows workspace shim host", () => {
+	test.skipIf(process.platform !== "win32")(
+		"accepts the real generated workspace shim before downstream repair checks",
+		async () => {
+			const root = path.join(import.meta.dir, "..");
+			const shim = path.join(root, "node_modules", ".bin", "gjc.exe");
+			await fs.access(shim);
+			expect(isLocalWindowsBunShim(shim, root, process.execPath)).toBe(true);
+			expect(isApprovedWorkspaceSource(shim, await fs.realpath(shim), root, "win32", process.execPath)).toBe(true);
+		},
+	);
 });
 
 describe("dev:link", () => {

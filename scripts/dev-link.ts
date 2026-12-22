@@ -173,12 +173,13 @@ function sameWindowsPath(left: string, right: string): boolean {
 interface BunShimMetadata {
 	target: string;
 	command: string;
+	flags: number;
 }
 
 function decodeBunShimMetadata(metadata: Buffer): BunShimMetadata | null {
 	if (metadata.length < 14 || metadata.length > MAX_BUN_SHIM_METADATA_BYTES || metadata.length % 2 !== 0) return null;
 	const flags = metadata.readUInt16LE(metadata.length - 2);
-	if ((flags >> 3) !== BUN_SHIM_VERSION || (flags & 0b111) !== 0b101) return null;
+	if ((flags >> 3) !== BUN_SHIM_VERSION || (flags & 0b100) === 0) return null;
 	const lengthsStart = metadata.length - 10;
 	const binPathByteLength = metadata.readUInt32LE(lengthsStart);
 	const argByteLength = metadata.readUInt32LE(lengthsStart + 4);
@@ -196,10 +197,44 @@ function decodeBunShimMetadata(metadata: Buffer): BunShimMetadata | null {
 	try {
 		const target = metadata.subarray(0, framingStart).toString("utf16le");
 		const command = metadata.subarray(commandStart, lengthsStart).toString("utf16le");
-		return command === "bun " ? { target, command } : null;
+		return { target, command, flags };
 	} catch {
 		return null;
 	}
+}
+
+/**
+ * Bun's Windows shim encoder stores the parsed shebang launcher (with its trailing space)
+ * and flag bits. Mirror `WinShimShebang::parse` so acceptance is tied to the current
+ * workspace wrapper content rather than a hardcoded launcher that silently drifts.
+ */
+function expectedWindowsShimShebang(wrapperContent: string): { command: string; flags: number } | null {
+	if (!wrapperContent.startsWith("#!")) return null;
+	const newline = wrapperContent.indexOf("\n");
+	if (newline === -1) return null;
+	let line = wrapperContent.slice(2, newline);
+	if (line.endsWith("\r")) line = line.slice(0, -1);
+	let index = 0;
+	while (index < line.length && line[index] === " ") index++;
+	const firstStart = index;
+	while (index < line.length && line[index] !== " ") index++;
+	const first = line.slice(firstStart, index);
+	if (first.length === 0) return null;
+	let launcher = line;
+	let isNodeOrBun = false;
+	if (first === "/usr/bin/env" || first === "/bin/env") {
+		while (index < line.length && line[index] === " ") index++;
+		launcher = line.slice(index);
+		const programStart = index;
+		while (index < line.length && line[index] !== " ") index++;
+		const program = line.slice(programStart, index);
+		if (program.length === 0) return null;
+		isNodeOrBun = program === "bun" || program === "node";
+	}
+	const isNode = launcher.startsWith("node") && (launcher.length === 4 || launcher[4] === " ");
+	const flags =
+		(BUN_SHIM_VERSION << 3) | (isNodeOrBun ? 0b001 : 0) | (isNode ? 0b010 : 0) | 0b100;
+	return { command: `${launcher} `, flags };
 }
 
 function readBoundedFile(file: string, maxBytes: number): Buffer | null {
@@ -295,6 +330,7 @@ export function isLocalWindowsBunShim(file: string, root = repoRoot, bunExecutab
 	const wrapper = path.join(packageRoot, "bin", "gjc.js");
 	let resolvedCli: string;
 	let encodedTarget: string;
+	let wrapperContent: string;
 	try {
 		const manifest: unknown = JSON.parse(fs.readFileSync(packageManifest, "utf8"));
 		if (
@@ -310,12 +346,17 @@ export function isLocalWindowsBunShim(file: string, root = repoRoot, bunExecutab
 		}
 		resolvedCli = Bun.resolveSync("@gajae-code/coding-agent/cli", root);
 		encodedTarget = path.join(root, "node_modules", ...decoded.target.split(/[\\/]+/));
+		wrapperContent = fs.readFileSync(wrapper, "utf8");
 	} catch {
 		return false;
 	}
+	const expectedShebang = expectedWindowsShimShebang(wrapperContent);
+	if (!expectedShebang) return false;
 	return (
+		decoded.flags === expectedShebang.flags &&
+		decoded.command === expectedShebang.command &&
 		realpath(encodedTarget) === realpath(wrapper) &&
-		fs.readFileSync(wrapper, "utf8") === EXPECTED_WORKSPACE_WRAPPER &&
+		wrapperContent === EXPECTED_WORKSPACE_WRAPPER &&
 		realpath(resolvedCli) === realpath(path.join(packageRoot, "src", "cli.ts"))
 	);
 }
