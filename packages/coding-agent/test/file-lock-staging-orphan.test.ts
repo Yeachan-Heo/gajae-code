@@ -393,15 +393,15 @@ test.each(["alive", "unknown"] as const)("missing info retains %s owner", async 
 	expect(await fs.exists(staging)).toBe(true);
 });
 
-test("reaps a legacy staging name after its PID is proven dead", async () => {
+test("reaper skips a hostless legacy staging name even after its PID is proven dead", async () => {
 	const { file, staging } = await fixture();
 	const legacyStaging = `${file}.lock.pending.${DEAD_PID}.${uuid}`;
 	await fs.rename(staging, legacyStaging);
 	deadPid();
 
 	const summary = await reapOrphanedLockStagingDirs(`${file}.lock`);
-	expect(summary.removed).toEqual([legacyStaging]);
-	expect(await fs.exists(legacyStaging)).toBe(false);
+	expect(summary).toEqual({ removed: [], retained: [] });
+	expect(await fs.exists(legacyStaging)).toBe(true);
 });
 
 test("reaps bounded staging names for long lock basenames", async () => {
@@ -512,18 +512,25 @@ test("GC discovers session index staging without entering session payload trees"
 
 test("opportunistic reaping processes at most 64 candidates", async () => {
 	const { root, file, staging } = await fixture(DEAD_PID, null);
-	await Bun.write(path.join(staging, "info"), JSON.stringify({ pid: DEAD_PID, timestamp: 1 }));
+	await Bun.write(
+		path.join(staging, "info"),
+		JSON.stringify({ pid: DEAD_PID, timestamp: 1, owner_host_id: LOCAL_HOST_ID }),
+	);
 	await ageStaging(staging);
+	const localHash = crypto.createHash("sha256").update(LOCAL_HOST_ID, "utf8").digest("base64url").slice(0, 16);
 	for (let index = 1; index <= 64; index++) {
-		const candidate = `${file}.lock.pending.${DEAD_PID}.${index.toString(16).padStart(8, "0")}-1234-1234-1234-123456789abc`;
+		const candidate = `${file}.lock.pending.${DEAD_PID}.h${localHash}.${index.toString(16).padStart(8, "0")}-1234-1234-1234-123456789abc`;
 		await fs.mkdir(candidate);
-		await Bun.write(path.join(candidate, "info"), JSON.stringify({ pid: DEAD_PID, timestamp: 1 }));
+		await Bun.write(
+			path.join(candidate, "info"),
+			JSON.stringify({ pid: DEAD_PID, timestamp: 1, owner_host_id: LOCAL_HOST_ID }),
+		);
 	}
 	deadPid();
-	const summary = await reapOrphanedLockStagingDirs(`${file}.lock`);
+	const summary = await reapOrphanedLockStagingDirs(`${file}.lock`, { ownerHostId: LOCAL_HOST_ID });
 	expect(summary.removed).toHaveLength(64);
 	expect((await fs.readdir(root)).filter(entry => entry.includes(".pending."))).toHaveLength(1);
-	await reapOrphanedLockStagingDirs(`${file}.lock`);
+	await reapOrphanedLockStagingDirs(`${file}.lock`, { ownerHostId: LOCAL_HOST_ID });
 	expect((await fs.readdir(root)).filter(entry => entry.includes(".pending."))).toHaveLength(0);
 });
 
@@ -538,19 +545,20 @@ test("retains hostless bounded legacy UUID staging names for long lock basenames
 	await ageStaging(staging);
 	deadPid();
 
-	const summary = await reapOrphanedLockStagingDirs(lockPath, { ownerHostId: LOCAL_HOST_ID });
-	expect(summary.removed).toEqual([]);
-	expect(summary.retained).toMatchObject([{ path: staging, reason: "unverified_staging_directory" }]);
+	const summary = await reapOrphanedLockStagingDirs(`${file}.lock`, { ownerHostId: LOCAL_HOST_ID });
+	expect(summary).toEqual({ removed: [], retained: [] });
 	expect(await fs.exists(staging)).toBe(true);
 });
 
 test("reaper advances beyond a 64-entry window of foreign-host staging owners", async () => {
 	const { root, file, staging } = await fixture(DEAD_PID, null);
 	await fs.rm(staging, { recursive: true });
+	const foreignHash = crypto.createHash("sha256").update("different-host", "utf8").digest("base64url").slice(0, 16);
+	const localHash = crypto.createHash("sha256").update(LOCAL_HOST_ID, "utf8").digest("base64url").slice(0, 16);
 	const foreignStagingDirs: string[] = [];
 	for (let index = 0; index < 64; index++) {
 		const suffix = `${index.toString(16).padStart(8, "0")}-1234-1234-1234-123456789abc`;
-		const foreignStaging = `${file}.lock.pending.${DEAD_PID}.${suffix}`;
+		const foreignStaging = `${file}.lock.pending.${DEAD_PID}.h${foreignHash}.${suffix}`;
 		foreignStagingDirs.push(foreignStaging);
 		await fs.mkdir(foreignStaging);
 		await Bun.write(
@@ -558,7 +566,7 @@ test("reaper advances beyond a 64-entry window of foreign-host staging owners", 
 			JSON.stringify({ pid: DEAD_PID, timestamp: 1, owner_host_id: "different-host" }),
 		);
 	}
-	const localStaging = `${file}.lock.pending.${DEAD_PID}.ffffffff-1234-1234-1234-123456789abc`;
+	const localStaging = `${file}.lock.pending.${DEAD_PID}.h${localHash}.ffffffff-1234-1234-1234-123456789abc`;
 	await fs.mkdir(localStaging);
 	await Bun.write(
 		path.join(localStaging, "info"),
@@ -577,14 +585,13 @@ test("reaper advances beyond a 64-entry window of foreign-host staging owners", 
 test.each([
 	"missing",
 	"empty",
-] as const)("retains old legacy UUID staging with %s info via opportunistic reaper", async kind => {
+] as const)("opportunistic reaper skips old legacy UUID staging with %s info", async kind => {
 	const { file, staging } = await legacyFixture(kind);
 	await ageStaging(staging);
 	deadPid();
 
 	const summary = await reapOrphanedLockStagingDirs(`${file}.lock`, { ownerHostId: LOCAL_HOST_ID });
-	expect(summary.removed).toEqual([]);
-	expect(summary.retained).toMatchObject([{ path: staging, reason: "unverified_staging_directory" }]);
+	expect(summary).toEqual({ removed: [], retained: [] });
 	expect(await fs.exists(staging)).toBe(true);
 });
 
@@ -595,6 +602,32 @@ test.each(["missing", "empty"] as const)("acquisition retains old legacy UUID st
 
 	expect(await withFileLock(file, async () => "acquired", { ownerHostId: LOCAL_HOST_ID })).toBe("acquired");
 	expect(await fs.exists(staging)).toBe(true);
+});
+
+test("acquisition skips an aged hostless legacy staging backlog without probing its pids", async () => {
+	const { file, staging } = await legacyFixture("empty");
+	await fs.rm(staging, { recursive: true });
+	const entries: string[] = [];
+	for (let index = 0; index < 80; index++) {
+		const suffix = `${index.toString(16).padStart(8, "0")}-1234-1234-1234-123456789abc`;
+		const legacy = `${file}.lock.pending.${DEAD_PID}.${suffix}`;
+		entries.push(legacy);
+		await fs.mkdir(legacy);
+		await Bun.write(path.join(legacy, "info"), "");
+		await ageStaging(legacy);
+	}
+	const kill = vi.spyOn(process, "kill").mockImplementation(pid => {
+		if (pid === DEAD_PID) throw Object.assign(new Error("dead"), { code: "ESRCH" });
+		return true;
+	});
+
+	expect(await withFileLock(file, async () => "acquired", { ownerHostId: LOCAL_HOST_ID })).toBe("acquired");
+	expect(kill.mock.calls.filter(([pid]) => pid === DEAD_PID)).toEqual([]);
+	expect(await Promise.all(entries.map(entry => fs.exists(entry)))).toEqual(Array(80).fill(true));
+	expect(await reapOrphanedLockStagingDirs(`${file}.lock`, { ownerHostId: LOCAL_HOST_ID })).toEqual({
+		removed: [],
+		retained: [],
+	});
 });
 
 test.each(["missing", "empty"] as const)("GC retains old legacy UUID staging with %s info", async kind => {
@@ -656,8 +689,7 @@ test.each([
 	expect(await fs.exists(staging)).toBe(true);
 	expect(await fs.exists(`${staging}.owner`)).toBe(false);
 	const summary = await reapOrphanedLockStagingDirs(`${file}.lock`, { ownerHostId: LOCAL_HOST_ID });
-	expect(summary.removed).toEqual([]);
-	expect(summary.retained).toMatchObject([{ path: staging, reason: "unverified_staging_directory" }]);
+	expect(summary).toEqual({ removed: [], retained: [] });
 	expect(await fs.exists(staging)).toBe(true);
 });
 

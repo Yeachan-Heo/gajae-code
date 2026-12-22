@@ -4072,7 +4072,12 @@ export async function withFileLock<T>(
 }
 
 type FileLockStagingIdentity = { kind: "process_incarnation" | "start_time"; value: string };
-type FileLockStagingOwner = { pid: number; identity?: FileLockStagingIdentity; ownerHostIdHash?: string };
+type FileLockStagingOwner = {
+	pid: number;
+	identity?: FileLockStagingIdentity;
+	ownerHostIdHash?: string;
+	legacy: boolean;
+};
 
 const FILE_LOCK_STAGING_UNVERIFIED_GRACE_MS = 60_000;
 const FILE_LOCK_STAGING_REAPER_BATCH_SIZE = 64;
@@ -4097,16 +4102,29 @@ function fileLockStagingOwner(name: string): FileLockStagingOwner | null {
 	const pid = Number(match[1]);
 	if (!Number.isSafeInteger(pid)) return null;
 	const ownerHostIdHash = match[2];
-	if (!current) return { pid, ...(ownerHostIdHash === undefined ? {} : { ownerHostIdHash }) };
+	if (!current) {
+		return { pid, legacy: true, ...(ownerHostIdHash === undefined ? {} : { ownerHostIdHash }) };
+	}
 	const encodedIdentity = current[3] ?? "";
 	return {
 		pid,
+		legacy: false,
 		...(ownerHostIdHash === undefined ? {} : { ownerHostIdHash }),
 		identity: {
 			kind: encodedIdentity.startsWith("i") ? "process_incarnation" : "start_time",
 			value: encodedIdentity.slice(1),
 		},
 	};
+}
+
+/**
+ * A legacy hostless name cannot prove which host owns its PID. The opportunistic
+ * acquisition reaper skips these entries rather than probing a local PID or
+ * re-inspecting an unprovable backlog on every acquisition. Direct inspection
+ * stays fail-closed.
+ */
+function fileLockStagingOwnerIsHostlessLegacy(owner: FileLockStagingOwner): boolean {
+	return owner.legacy && owner.ownerHostIdHash === undefined;
 }
 
 function fileLockStagingIdentityHash(identity: string): string {
@@ -4445,10 +4463,11 @@ export async function reapOrphanedLockStagingDirs(
 	const prefix = `${path.basename(lockPath)}.pending.`;
 	const boundedPrefix = `.gjc-lock-${crypto.createHash("sha256").update(path.basename(lockPath)).digest("hex")}.pending.`;
 	const candidates = (await fs.readdir(parent))
-		.filter(
-			entry =>
-				(entry.startsWith(prefix) || entry.startsWith(boundedPrefix)) && fileLockStagingOwnerPid(entry) !== null,
-		)
+		.filter(entry => {
+			if (!entry.startsWith(prefix) && !entry.startsWith(boundedPrefix)) return false;
+			const owner = fileLockStagingOwner(entry);
+			return owner !== null && !fileLockStagingOwnerIsHostlessLegacy(owner);
+		})
 		.sort();
 	if (candidates.length <= FILE_LOCK_STAGING_REAPER_BATCH_SIZE) fileLockStagingReaperCursors.delete(lockPath);
 	let startIndex = 0;
