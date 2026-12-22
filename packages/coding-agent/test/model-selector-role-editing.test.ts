@@ -155,6 +155,26 @@ test("Roles renders fallback retry rows, cycle/compaction footer, and stays boun
 	expect(narrow).toContain("›  DEFAULT");
 });
 
+test("Roles preserves an unresolved retry label and keeps black badges readable", async () => {
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", [id(o3), "inherits.invalid/missing"]);
+	const s = createSelector(settings);
+	await settle();
+	expect(
+		s
+			.view()
+			.split("\n")
+			.find(line => line.includes("retry 1")),
+	).toMatch(/retry 1\s+inherits\.invalid\/missing \(unavailable\)/);
+	const palette = theme.getSvgPalette();
+	const colors = spyOn(theme, "getSvgPalette").mockReturnValue({ ...palette, muted: "#000000" });
+	try {
+		expect(roleRow(s.selector.render(120), "ARCHITECT").raw).toContain("\x1b[97m ARCHITECT ");
+	} finally {
+		colors.mockRestore();
+	}
+});
+
 test("Roles renders built-in roles as 11-cell badges and keeps role colors through selection", async () => {
 	const settings = Settings.isolated();
 	settings.setGlobalModelRole("default", id(o3));

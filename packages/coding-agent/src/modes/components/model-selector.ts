@@ -95,7 +95,10 @@ function roleBadge(role: GjcModelAssignmentTargetId, padded = false): string {
 function makeInvertedBadge(label: string, color: ThemeColor): string {
 	const fgAnsi = theme.getFgAnsi(color);
 	const bgAnsi = fgAnsi.replace(/\x1b\[38;/g, "\x1b[48;");
-	return `${bgAnsi}\x1b[30m ${label} \x1b[39m\x1b[49m`;
+	if (bgAnsi === fgAnsi) return theme.inverse(` ${label} `);
+	const rgb = Bun.color(theme.getSvgPalette()[color], "{rgb}");
+	const dark = rgb && 0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b < 115;
+	return `${bgAnsi}${dark ? "\x1b[97m" : "\x1b[30m"} ${label} \x1b[39m\x1b[49m`;
 }
 
 function normalizeSearchText(value: string): string {
@@ -1854,7 +1857,14 @@ export class ModelSelectorComponent extends Container {
 			index === 0
 				? this.#formatRoleBindingFor(role, width, color)
 				: this.#formatRoleChainEntry(role, index, width, color);
-		const label = binding === "unset" ? "Unassigned" : binding.startsWith("inherits") ? `Auto · ${binding}` : binding;
+		const label =
+			index > 0
+				? binding
+				: binding === "unset"
+					? "Unassigned"
+					: /^inherits default(?: \([^)]+\))?$/.test(binding)
+						? `Auto · ${binding}`
+						: binding;
 		return truncateToWidth(`${cursor}${badge}${pad}${label}`, width);
 	}
 
@@ -3887,7 +3897,7 @@ export class ModelSelectorComponent extends Container {
 			const isSelected = i === this.#selectedIndex && !this.#browseFocused;
 			const providerDim = getProviderDimState(item.model.provider);
 
-			// Build role badges (inverted: color as background, black text)
+			// Keep role colors stable across selection changes.
 			const roleBadgeTokens: string[] = [];
 			// Whether a non-subagent (modelRoles) badge on the CURRENT model row already
 			// rendered the current-model EFFECTIVE glyph. Only that case should suppress
