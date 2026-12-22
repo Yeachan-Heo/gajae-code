@@ -42,6 +42,28 @@ it("bounds the preflight wait before execution and accepts later checks", async 
 	});
 });
 
+it("bounds outstanding workers and restores capacity after cancellation", async () => {
+	const controller = new AbortController();
+	const batch = Promise.allSettled(Array.from({ length: 33 }, () => runBashPreflight(request, controller.signal)));
+	controller.abort();
+	const outcomes = await batch;
+	expect(outcomes.some(result => result.status === "rejected" && /capacity reached/.test(result.reason.message))).toBe(
+		true,
+	);
+	const deadline = performance.now() + 3000;
+	while (true) {
+		try {
+			const result = await runBashPreflight({ ...request, command: "echo ok" });
+			expect(result.block).toBe(false);
+			break;
+		} catch (error) {
+			if (performance.now() >= deadline || !(error instanceof Error) || !error.message.includes("capacity reached"))
+				throw error;
+			await Bun.sleep(10);
+		}
+	}
+});
+
 it("fails closed when a request cannot be sent to the worker", async () => {
 	const overlay = new Proxy({ TARGET: "build" }, {});
 	await expect(runBashPreflight({ ...request, overlay })).rejects.toThrow(/preflight failed.*not run/i);

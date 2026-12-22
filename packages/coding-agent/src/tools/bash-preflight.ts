@@ -13,6 +13,10 @@ export interface BashPreflightRequest {
 // The executor's timeout starts only after admission. Bound worker startup and
 // synchronous filesystem probes separately, including for unbounded monitors.
 const MAX_PREFLIGHT_MS = 5_000;
+// A native filesystem call can outlive terminate(). Count workers until close,
+// not just until their caller times out, even before job manager admission.
+const MAX_LIVE_PREFLIGHTS = 32;
+const livePreflights = new Set<Worker>();
 
 export async function runBashPreflight(
 	request: BashPreflightRequest,
@@ -20,6 +24,9 @@ export async function runBashPreflight(
 	timeoutMs = MAX_PREFLIGHT_MS,
 ): Promise<RecursiveDeleteGuardResult> {
 	throwIfAborted(signal);
+	if (livePreflights.size >= MAX_LIVE_PREFLIGHTS) {
+		throw new ToolError("Bash preflight capacity reached; the command was not run. Retry after other checks finish.");
+	}
 	let worker: Worker;
 	try {
 		worker = isEmbeddedCompiledModule()
@@ -28,6 +35,8 @@ export async function runBashPreflight(
 	} catch {
 		throw new ToolError("Bash preflight could not start; the command was not run.");
 	}
+	livePreflights.add(worker);
+	worker.addEventListener("close", () => livePreflights.delete(worker), { once: true });
 	const { promise, resolve, reject } = Promise.withResolvers<RecursiveDeleteGuardResult>();
 	const fail = () => reject(new ToolError("Bash preflight failed; the command was not run."));
 	const abort = () => reject(new ToolAbortError("Command aborted"));
@@ -60,6 +69,7 @@ export async function runBashPreflight(
 		worker.removeEventListener("error", fail);
 		worker.removeEventListener("messageerror", fail);
 		worker.removeEventListener("close", fail);
+		worker.unref();
 		worker.terminate();
 	}
 }
