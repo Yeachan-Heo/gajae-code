@@ -1587,7 +1587,11 @@ function usesImpactRelayCatalog(providerConfig: DiscoveryProviderConfig): boolea
 // discovery filters wire rows, but cached Models cannot be re-admitted, so
 // bumping the policy invalidates base-version caches that may contain
 // media- or embedding-only rows.
-const MODELS_LIST_METADATA_PARSER_VERSION = "advertised-metadata-v2";
+// v3 adds withdrawal evidence to the cache reuse contract. A still-running v2
+// process can rewrite the shared row without `withheld_model_ids` under the
+// same provider identity, so v2 provenance must not be mistaken for current
+// withdrawal-aware evidence by fresh or authoritative cache reuse.
+const MODELS_LIST_METADATA_PARSER_VERSION = "advertised-metadata-v3";
 
 function usesModelsListDiscovery(providerConfig: DiscoveryProviderConfig): boolean {
 	const type = providerConfig.discovery.type;

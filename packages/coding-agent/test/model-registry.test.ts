@@ -327,7 +327,7 @@ describe("ModelRegistry", () => {
 		const metadataParserPolicy =
 			options?.metadataParserPolicy === null
 				? undefined
-				: (options?.metadataParserPolicy ?? "advertised-metadata-v2");
+				: (options?.metadataParserPolicy ?? "advertised-metadata-v3");
 		const context = JSON.stringify({
 			authEvidence,
 			endpoint,
@@ -13679,6 +13679,76 @@ describe("ModelRegistry", () => {
 				await reader?.dispose();
 				await writer?.dispose();
 				clock.mockRestore();
+			}
+		});
+
+		test("ignores an old-version rewrite that leaves withdrawal evidence absent", async () => {
+			configureWithdrawalProvider();
+			let phase: "initial" | "withdrawal" | "old-write" | "refetch" = "initial";
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				if (phase === "old-write") {
+					throw new Error(`unexpected network request during old-version rewrite: ${String(input)}`);
+				}
+				requests++;
+				if (phase === "initial") return Response.json(modelList([withdrawnId, keptId], []));
+				return Response.json(modelList([keptId], [withdrawnId]));
+			});
+			const reader = createRegistry();
+			try {
+				await reader.refreshProvider(provider, "online");
+				const keptModel = reader.find(provider, keptId);
+				const withdrawnModel = reader.find(provider, withdrawnId);
+				if (!keptModel || !withdrawnModel) throw new Error("Expected initial discovered models");
+
+				phase = "withdrawal";
+				await reader.refreshProvider(provider, "online");
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.find(provider, keptId)).toBeDefined();
+				const explicit = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(explicit?.withheldModelIds).toEqual([withdrawnId]);
+
+				// A still-running base process rewrites its previously fetched snapshot,
+				// clearing the nullable withdrawal column and racing out the withdrawal.
+				const oldProvenance = configuredDiscoveryProvenance(
+					authStorage.getProviderEvidenceGeneration(provider, apiKey),
+					endpoint,
+					"openai-completions",
+					{ metadataParserPolicy: "advertised-metadata-v2" },
+				);
+				const writeOldSnapshot = () =>
+					writeModelCache(
+						provider,
+						Date.now(),
+						[withdrawnModel, keptModel],
+						true,
+						explicit?.staticFingerprint ?? "",
+						cacheDbPath,
+						[withdrawnId, keptId],
+						oldProvenance,
+					);
+				writeOldSnapshot();
+				const oldRow = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(oldRow?.dynamicModelProvenance).toBe(oldProvenance);
+				expect(oldRow?.withheldModelIds).toBeUndefined();
+
+				const requestsBeforeRefetch = requests;
+				phase = "refetch";
+				await reader.refreshProvider(provider, "online-if-uncached");
+				expect(requests).toBe(requestsBeforeRefetch + 1);
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.find(provider, keptId)).toBeDefined();
+
+				writeOldSnapshot();
+				phase = "old-write";
+				await reader.refreshProvider(provider, "offline");
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === withdrawnId)).toBe(
+					false,
+				);
+			} finally {
+				await reader.dispose();
 			}
 		});
 
