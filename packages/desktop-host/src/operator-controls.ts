@@ -412,6 +412,50 @@ export class DesktopOperatorController {
 		}
 	}
 
+	/** Secret-set changes invalidate every projection made from the previous redactor snapshot. */
+	invalidateRedaction(): void {
+		if (this.#disposed || this.#sdk.disposed) return;
+		for (const operation of this.#operations.values()) {
+			const operationId = operation.dto.operationId;
+			operation.stream = undefined;
+			operation.privacyFailed = false;
+			operation.cursor = 0;
+			operation.dto.output = "";
+			operation.dto.liveOutput = "withheld";
+			operation.published = undefined;
+			if (operation.terminal) {
+				try {
+					const read = this.#sdk.read({ operationId });
+					this.#project(operation, read.operation);
+				} catch {
+					operation.dto.output = "";
+					operation.dto.liveOutput = "withheld";
+					operation.dto.status = "failed";
+					operation.dto.error = { code: "redaction_failed", message: REASONS.redaction_failed };
+				}
+				this.#publish(operation);
+				continue;
+			}
+			// Retract the old projection before reprojecting cumulative deltas with the new secrets.
+			this.#publish(operation);
+			try {
+				operation.stream = this.#external(() => this.#options.createStreamRedactor?.());
+				operation.dto.liveOutput = operation.stream ? "redacted" : "withheld";
+				this.#refresh(operation);
+				this.#publish(operation);
+			} catch {
+				operation.stream = undefined;
+				operation.privacyFailed = true;
+				operation.dto.output = "";
+				operation.dto.liveOutput = "withheld";
+				operation.dto.status = "failed";
+				operation.dto.error = { code: "redaction_failed", message: REASONS.redaction_failed };
+				operation.published = undefined;
+				this.#publish(operation);
+			}
+		}
+	}
+
 	dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;

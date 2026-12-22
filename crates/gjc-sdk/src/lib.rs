@@ -42,7 +42,7 @@ pub use query::{
 pub use reverse::{
 	LeaseRelease, LeaseState, ProviderHeartbeat, RegisterProvider, RegisterProviderResult,
 	ReverseCapability, ReverseClientFrame, ReverseError, ReverseRequest, ReverseResponse,
-	ReverseServerFrame,
+	ReverseServerFrame, ReverseUpdate,
 };
 pub use server::{
 	CapabilityUpdate, DependentIdleDeliveryOutcome, DependentIdleDeliveryStatus,

@@ -970,6 +970,7 @@ function buildAdditionalModelRequestFields(
 		high: 16384,
 		xhigh: 32768,
 		max: 32768,
+		persistent: 32768,
 	};
 	const budget = options.thinkingBudgets?.[level] ?? defaultBudgets[level];
 

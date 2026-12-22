@@ -1174,6 +1174,22 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect(JSON.stringify(response)).not.toContain("excluded reasoning");
 	});
 
+	test("masks explicitly supplied short credentials but leaves keyless placeholder values alone", async () => {
+		const shortKey = "abc123";
+		const h = await launch({
+			assistant: {
+				content: [{ type: "text", text: `key ${shortKey} and placeholder none` }],
+			},
+		});
+		await expect(h.call("auth.setKey", { provider: "unknown-provider", key: shortKey })).rejects.toThrow();
+		const result = await h.call<{ text: string }>("message.copyText", {
+			sessionId: h.source.id,
+			sessionGeneration: h.sdk.sessionLifecycle.generation,
+			entryId: h.assistantId,
+		});
+		expect(result).toEqual({ text: "key [redacted] and placeholder none" });
+	});
+
 	test("answer copy enforces the exact serialized success frame including id and newline", async () => {
 		const id = 'copy-boundary-한글-"';
 		const emptyFrame = { type: "response", id, ok: true, result: { text: "" } };
@@ -1893,11 +1909,21 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		};
 		const row = catalog.sessions[0]!;
 		await h.close();
+		const stat = await fs.stat(h.sourceFile);
+		const transcriptFingerprint = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
 		await Bun.write(
 			catalogPath,
 			JSON.stringify({
 				...catalog,
-				pendingDeletes: [{ id: row.id, file: row.file!, scope: row.scope, sessionId: row.sessionId }],
+				pendingDeletes: [
+					{
+						id: row.id,
+						file: row.file!,
+						scope: row.scope,
+						sessionId: row.sessionId,
+						transcriptFingerprint,
+					},
+				],
 			}),
 		);
 		expect(await Bun.file(h.sourceFile).exists()).toBe(true);
@@ -1908,10 +1934,41 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect(saved.pendingDeletes).toBeUndefined();
 	});
 
+	test("a failed deletion refuses reopening and replay preserves a transcript changed afterwards", async () => {
+		const h = await launch();
+		const remove = vi
+			.spyOn(SessionManager, "deleteManagedCandidate")
+			.mockRejectedValue(new Error("artifact cleanup failed"));
+		spies.push(remove);
+		try {
+			await expect(h.call("session.delete", { sessionId: h.source.id })).rejects.toThrow("artifact cleanup failed");
+		} finally {
+			remove.mockRestore();
+		}
+		const before = await Bun.file(h.sourceFile).text();
+		await expect(h.call("prompt", { sessionId: h.source.id, text: "must not open" })).rejects.toThrow(
+			"pending deletion",
+		);
+		await expect(h.call("session.select", { sessionId: h.source.id })).resolves.toMatchObject({ id: h.source.id });
+		await Bun.write(h.sourceFile, `${before}\nchanged after failed delete`);
+		await h.close();
+		const restarted = await h.restart();
+		expect(restarted.sessions.map(session => session.id)).toContain(h.source.id);
+		expect(await Bun.file(h.sourceFile).text()).toContain("changed after failed delete");
+		const saved = (await Bun.file(path.join(h.dataDir, "catalog.json")).json()) as SavedCatalog;
+		expect(saved.pendingDeletes).toBeUndefined();
+	});
+
 	type SavedCatalog = {
 		sessions: Array<{ id: string; sessionId?: string }>;
 		released?: string[];
-		pendingDeletes?: Array<{ id: string; file: string; scope?: string; sessionId?: string }>;
+		pendingDeletes?: Array<{
+			id: string;
+			file: string;
+			scope?: string;
+			sessionId?: string;
+			transcriptFingerprint?: string;
+		}>;
 	};
 	/** Forks the source at a selected entry: the branch row plus the released full copy it was cut from. */
 	async function launchWithBranch() {

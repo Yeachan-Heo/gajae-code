@@ -329,6 +329,7 @@ async function loadImpl<T>(
 				allWarnings.push(`[${provider.displayName}] Item missing _source metadata, skipping`);
 				continue;
 			}
+			if (options.excludeProjectLevel && itemWithSource._source.level === "project") continue;
 
 			if (options.excludeProjectScope && itemWithSource._source.level === "project") continue;
 			const extensionId = capability.toExtensionId?.(itemWithSource);

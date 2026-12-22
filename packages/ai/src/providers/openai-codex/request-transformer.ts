@@ -1,16 +1,20 @@
-import type { Effort } from "../../model-thinking";
-import { requireSupportedEffort } from "../../model-thinking";
+import { Effort, modelSupportsPersistentReasoning, requireSupportedEffort } from "../../model-thinking";
 import type { Api, Model } from "../../types";
 import { sanitizeJsonStrings } from "../../utils";
 import { formatOrphanToolResultNote } from "../openai-responses-shared";
 
 export interface ReasoningConfig {
-	effort: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 	summary?: "auto" | "concise" | "detailed";
+	experimental?: {
+		persistent: {
+			deadline: "24h";
+		};
+	};
 }
 
 export interface CodexRequestOptions {
-	reasoningEffort?: ReasoningConfig["effort"];
+	reasoningEffort?: ReasoningConfig["effort"] | "persistent";
 	reasoningSummary?: ReasoningConfig["summary"] | null;
 	textVerbosity?: "low" | "medium" | "high";
 	include?: string[];
@@ -56,14 +60,39 @@ export interface RequestBody {
 }
 
 function getReasoningConfig(model: Model<Api>, options: CodexRequestOptions): ReasoningConfig {
+	const summary = options.reasoningSummary !== null ? (options.reasoningSummary ?? "detailed") : undefined;
+	if (options.reasoningEffort === "persistent") {
+		requireSupportedEffort(model, Effort.Persistent);
+		if (!modelSupportsPersistentReasoning(model)) {
+			throw new Error(`Persistent reasoning is not supported by ${model.provider}/${model.id}`);
+		}
+		return {
+			experimental: { persistent: { deadline: "24h" } },
+			...(summary === undefined ? {} : { summary }),
+		};
+	}
 	const config: ReasoningConfig = {
 		effort:
-			options.reasoningEffort === "none" ? "none" : requireSupportedEffort(model, options.reasoningEffort as Effort),
+			options.reasoningEffort === "none"
+				? "none"
+				: (requireSupportedEffort(model, options.reasoningEffort as Effort) as ReasoningConfig["effort"]),
 	};
-	if (options.reasoningSummary !== null) {
-		config.summary = options.reasoningSummary ?? "detailed";
+	if (summary !== undefined) {
+		config.summary = summary;
 	}
 	return config;
+}
+
+function appendPersistentClockTool(body: RequestBody): void {
+	const tools = Array.isArray(body.tools) ? [...body.tools] : [];
+	const hasClock = tools.some(
+		tool =>
+			tool !== null && typeof tool === "object" && "type" in tool && (tool as { type?: unknown }).type === "clock",
+	);
+	if (!hasClock) {
+		tools.push({ type: "clock" });
+	}
+	body.tools = tools;
 }
 
 function describeTextPartValue(value: unknown): string {
@@ -233,10 +262,16 @@ export async function transformRequestBody(
 
 	if (options.reasoningEffort !== undefined) {
 		const reasoningConfig = getReasoningConfig(model, options);
-		body.reasoning = {
-			...body.reasoning,
-			...reasoningConfig,
-		};
+		if (options.reasoningEffort === "persistent") {
+			const { effort: _effort, ...rest } = body.reasoning ?? {};
+			body.reasoning = { ...rest, ...reasoningConfig };
+			appendPersistentClockTool(body);
+		} else {
+			body.reasoning = {
+				...body.reasoning,
+				...reasoningConfig,
+			};
+		}
 	} else {
 		delete body.reasoning;
 	}

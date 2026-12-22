@@ -185,7 +185,16 @@ export interface DesktopQueuedInput {
 	execution?: "joined-current-run" | "promoted-to-run" | "completed" | "removed";
 }
 /** Detached JSON wire values; the host mapper checks them against public SDK capabilities. */
-export type DesktopThinkingLevel = "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type DesktopThinkingLevel =
+	| "inherit"
+	| "off"
+	| "minimal"
+	| "low"
+	| "medium"
+	| "high"
+	| "xhigh"
+	| "max"
+	| "persistent";
 /**
  * Wire vocabulary for thinking control: the SDK's canonical transports plus the
  * native toggle/always-on modes. Declared here rather than imported from the SDK

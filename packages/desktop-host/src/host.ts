@@ -271,8 +271,8 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 /** The longest API key the app accepts (`auth.setKey`, provider adds). */
 const MAX_API_KEY_LENGTH = 16_384;
-/** Shorter values are placeholders (a keyless server's dummy key), never masked as secrets. */
-const MIN_REDACTED_SECRET_LENGTH = 8;
+/** Keyless local servers use these placeholder keys; they are not credentials to mask. */
+const PLACEHOLDER_CREDENTIAL_VALUES = new Set(["none", "empty", "ollama"]);
 
 export function requiredString(params: Record<string, unknown>, key: string, max = 32_000): string {
 	const value = params[key];
@@ -445,6 +445,8 @@ interface PendingSessionDeletion {
 	file: string;
 	scope?: SessionScope;
 	sessionId?: string;
+	/** Path/content identity captured when deletion was requested; replay refuses a changed transcript. */
+	transcriptFingerprint?: string;
 }
 interface Catalog {
 	version: 1;
@@ -616,6 +618,9 @@ const PLACED_NOT_REMOVED =
 	"This conversation can be opened now, so it was not removed. Select it to continue, or delete it from the conversation's actions.";
 /** How often the selected held conversation is checked for its holder letting go (one probe). */
 const HELD_PROBE_MS = 3_000;
+/** A conversation whose deletion failed or was interrupted cannot be reopened for writing until it settles. */
+const PENDING_DELETE_TEXT =
+	"This conversation has a pending deletion. Retry deleting it before opening it for writing.";
 /** A request on a conversation nobody holds that the app has not taken back yet. */
 const RELEASED =
 	"The app is not writing this conversation now. Choose Continue here (or select it again) to continue it in the app.";
@@ -1170,6 +1175,9 @@ export class DesktopHost {
 						file: requiredString(item, "file"),
 						...(scope === undefined ? {} : { scope }),
 						...(item.sessionId === undefined ? {} : { sessionId: identifier(item, "sessionId") }),
+						...(item.transcriptFingerprint === undefined
+							? {}
+							: { transcriptFingerprint: requiredString(item, "transcriptFingerprint", 256) }),
 					};
 					this.#sessionPath(deletion.file, deletion.scope);
 					return deletion;
@@ -1257,23 +1265,25 @@ export class DesktopHost {
 		return this.#rememberSecrets(this.#credentialSecrets());
 	}
 	/**
-	 * Every redaction (errors, transcripts, streams) masks the values registered here. A short value
-	 * is a placeholder, not a secret: the dummy key a keyless local server takes (`none`, `EMPTY`,
-	 * `ollama`) would otherwise turn every occurrence of that word into `[redacted]`, and an empty one
-	 * would mangle all text. A value the stream redactor cannot hold is skipped rather than making
-	 * every later stream fail; keys the app accepts are bounded far below that. Registers one
-	 * credential set before publishing a single redacted generation.
+	 * Every redaction (errors, transcripts, streams) masks the values registered here. Keyless local
+	 * servers use placeholder values (`none`, `EMPTY`, `ollama`); those are not credentials, but any
+	 * explicitly supplied or stored key is masked regardless of length. A value the stream redactor
+	 * cannot hold is skipped rather than making every later stream fail; keys the app accepts are
+	 * bounded far below that. Registers one credential set before publishing a single redacted
+	 * generation, and invalidates active operator streams that projected the old secret set.
 	 */
 	#rememberSecrets(values: readonly (string | undefined)[]): boolean {
 		let added = false;
 		for (const value of values) {
-			if (!value || value.length < MIN_REDACTED_SECRET_LENGTH || value.length > MAX_REDACTED_SECRET_LENGTH) continue;
+			if (!value || !value.trim() || value.length > MAX_REDACTED_SECRET_LENGTH) continue;
+			if (PLACEHOLDER_CREDENTIAL_VALUES.has(value.trim().toLowerCase())) continue;
 			if (this.#secrets.has(value)) continue;
 			this.#secrets.add(value);
 			added = true;
 		}
 		if (!added) return false;
 		this.#invalidateAnswerStores();
+		for (const live of this.#live.values()) live.operator?.invalidateRedaction();
 		// Revoke already displayed text even if credential persistence later fails.
 		if (this.#closed || (!this.#live.size && !this.#readOnly.size)) return false;
 		this.#publishSnapshot();
@@ -1852,12 +1862,27 @@ export class DesktopHost {
 		}
 		return { state };
 	}
+	#pendingDeletion(metadata: SavedSession): PendingSessionDeletion | undefined {
+		return this.#catalog.pendingDeletes?.find(item => item.id === metadata.id);
+	}
+	#hasPendingDeletion(metadata: SavedSession): boolean {
+		return this.#pendingDeletion(metadata) !== undefined;
+	}
+	#clearPendingDeletion(metadata: SavedSession): void {
+		const deletion = this.#pendingDeletion(metadata);
+		if (deletion) this.#removePendingDeletion(deletion);
+	}
 	/** The app may open its own writer for this conversation. */
 	#writable(metadata: SavedSession): boolean {
-		return !this.#releasing.has(metadata.id) && this.#connection(metadata) === "connected";
+		return (
+			!this.#releasing.has(metadata.id) &&
+			!this.#hasPendingDeletion(metadata) &&
+			this.#connection(metadata) === "connected"
+		);
 	}
 	#notWritable(metadata: SavedSession): ConnectionRefusal {
 		if (this.#releasing.has(metadata.id)) return new ConnectionRefusal("releasing", RELEASING);
+		if (this.#hasPendingDeletion(metadata)) return new ConnectionRefusal("unavailable", PENDING_DELETE_TEXT);
 		if (this.#released.has(metadata.id)) return new ConnectionRefusal("released", RELEASED);
 		return new HeldElsewhere(this.#held.get(metadata.id)?.holder);
 	}
@@ -2241,9 +2266,19 @@ export class DesktopHost {
 	#transcriptIdentity(metadata: SavedSession): string | undefined {
 		return metadata.sessionId ?? (metadata.managed ? metadata.id : undefined);
 	}
-	#addPendingDeletion(metadata: SavedSession): { deletion: PendingSessionDeletion; added: boolean } {
+	async #transcriptFingerprint(file: string, scope?: SessionScope): Promise<string | undefined> {
+		try {
+			const stat = await fs.stat(this.#sessionPath(file, scope));
+			return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+			throw error;
+		}
+	}
+	async #addPendingDeletion(metadata: SavedSession): Promise<{ deletion: PendingSessionDeletion; added: boolean }> {
 		const pending = this.#catalog.pendingDeletes ?? [];
 		const identity = this.#transcriptIdentity(metadata);
+		const fingerprint = await this.#transcriptFingerprint(metadata.file!, metadata.scope);
 		const existing = pending.find(item => item.id === metadata.id);
 		if (existing) {
 			existing.file = metadata.file!;
@@ -2251,6 +2286,8 @@ export class DesktopHost {
 			else existing.scope = metadata.scope;
 			if (identity === undefined) delete existing.sessionId;
 			else existing.sessionId = identity;
+			if (fingerprint === undefined) delete existing.transcriptFingerprint;
+			else existing.transcriptFingerprint = fingerprint;
 			return { deletion: existing, added: false };
 		}
 		const deletion: PendingSessionDeletion = {
@@ -2258,6 +2295,7 @@ export class DesktopHost {
 			file: metadata.file!,
 			...(metadata.scope === undefined ? {} : { scope: metadata.scope }),
 			...(identity === undefined ? {} : { sessionId: identity }),
+			...(fingerprint === undefined ? {} : { transcriptFingerprint: fingerprint }),
 		};
 		this.#catalog.pendingDeletes = [...pending, deletion];
 		return { deletion, added: true };
@@ -2291,6 +2329,25 @@ export class DesktopHost {
 					changed = true;
 					continue;
 				}
+			}
+			if (deletion.transcriptFingerprint === undefined) {
+				console.error("Desktop refused to replay a pending deletion without transcript identity evidence");
+				this.#removePendingDeletion(deletion);
+				changed = true;
+				continue;
+			}
+			let currentFingerprint: string | undefined;
+			try {
+				currentFingerprint = await this.#transcriptFingerprint(deletion.file, deletion.scope);
+			} catch (error) {
+				console.error(`Desktop could not inspect a pending conversation deletion: ${this.#diagnostic(error)}`);
+				continue;
+			}
+			if (currentFingerprint !== undefined && currentFingerprint !== deletion.transcriptFingerprint) {
+				console.error("Desktop refused to replay a pending deletion after the transcript changed");
+				this.#removePendingDeletion(deletion);
+				changed = true;
+				continue;
 			}
 			let deletionError: unknown;
 			try {
@@ -2330,7 +2387,7 @@ export class DesktopHost {
 	}
 	async #deleteMetadataTranscript(metadata: SavedSession): Promise<null> {
 		const file = metadata.file!;
-		const { deletion, added } = this.#addPendingDeletion(metadata);
+		const { deletion, added } = await this.#addPendingDeletion(metadata);
 		const rollback: { rollback?: (catalog: Catalog) => void } = {};
 		if (added) this.#pendingCatalogRollbacks.add(rollback);
 		try {
@@ -5138,6 +5195,13 @@ export class DesktopHost {
 			if (params.confirm !== undefined && typeof params.confirm !== "boolean") throw new Error("Invalid confirm");
 			return this.#releaseConversation(metadata, params.confirm === true, arrival);
 		}
+		if (
+			method === "session.delete" &&
+			this.#hasPendingDeletion(metadata) &&
+			!this.#releasing.has(metadata.id) &&
+			this.#connection(metadata) === "connected"
+		)
+			this.#clearPendingDeletion(metadata);
 		if (method === "session.select") this.#select(metadata.id);
 		if (method === "session.continue") return this.#continue(metadata);
 		if (!this.#writable(metadata)) {
@@ -5149,8 +5213,9 @@ export class DesktopHost {
 					: undefined;
 			if (pending) await pending.catch(() => {});
 			// The process that held it may have let go since, and a released row is the app's to take:
-			// selecting asks the SDK again.
-			if (method === "session.select" && !this.#releasing.has(metadata.id)) {
+			// selecting asks the SDK again. A pending deletion, including failure to reopen it
+			// for writing, stays read-only.
+			if (method === "session.select" && !this.#releasing.has(metadata.id) && !this.#hasPendingDeletion(metadata)) {
 				this.#held.delete(metadata.id);
 				this.#handover.delete(metadata.id);
 				this.#released.delete(metadata.id);
