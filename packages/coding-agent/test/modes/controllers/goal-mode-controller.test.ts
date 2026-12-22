@@ -27,7 +27,7 @@ describe("GoalModeController", () => {
 				settings: { get: () => ["interactive"] },
 				getGoalModeState: () => state,
 				getActiveToolNames: () => [],
-				goalRuntime: { buildContinuationPrompt: async () => "Continue" },
+				goalRuntime: { buildContinuationPromptIfAllowed: async () => "Continue" },
 			} as unknown as AgentSession;
 			const controller = new GoalModeController({
 				session,

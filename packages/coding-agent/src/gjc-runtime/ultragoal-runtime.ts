@@ -1537,6 +1537,10 @@ export async function cancelUltragoalRun(
 		// crash after this write cannot leave a stopped run restorable or runnable.
 		if (onCommit) {
 			await writeJsonAtomic(holdPath, humanCancellationMarker(confirmation.goalId), { cwd });
+			// Dispatch owned abort at the shared-fence commit, before any secondary
+			// marker write can fail and prevent termination. The callback starts
+			// settlement; it must not wait for it under this lock.
+			onCommit();
 		}
 		// Persist the goal-scoped fences too. User-provenance goals do not otherwise
 		// consult the run hold, so the shared fence carries their live goal id above;
@@ -1555,11 +1559,6 @@ export async function cancelUltragoalRun(
 				? inlineGoalCancellationPath(cwd, sessionId, confirmation.provenanceGoalId)
 				: undefined;
 		if (provenanceInlineMarker) await writeJsonAtomic(provenanceInlineMarker, { held: true }, { cwd });
-		if (onCommit) {
-			// Dispatch owned abort at publication, before any retryable accounting or reconciliation.
-			// The callback starts settlement; it must not wait for it under this lock.
-			onCommit();
-		}
 		if (!confirmation.audited) {
 			await appendAuditEntry(cwd, sessionId, {
 				ts: cancelledAt,

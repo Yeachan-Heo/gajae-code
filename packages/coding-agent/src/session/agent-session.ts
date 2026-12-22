@@ -727,10 +727,12 @@ import { getEntriesForInternalRead, getSessionContextForInternalRead } from "./s
 import {
 	bindToolLineage,
 	classifyOwnedEnvelope,
+	findOwnedRegistrationsForEndpoint,
 	findOwnedRegistrationsForTurn,
 	isOwnedAttemptRegistrationIncomplete,
 	isOwnedCompletionEnvelope,
 	isOwnedCompletionEnvelopeAllowed,
+	isOwnedRegistrationIncompleteForEndpoint,
 	lookupOwnedRegistration,
 	lookupTerminalScope,
 	mintTurnLineageIdHash,
@@ -4817,6 +4819,8 @@ export class AgentSession {
 	#humanStoppedGoalSessions = new Map<string, HumanGoalStopRecord>();
 	#humanGoalStopRetries = new Map<string, HumanGoalStopRecord>();
 	#independentPostStopTurnLineages = new Set<string>();
+	/** Sessions whose human force-drop left owned work unsettled; a same-session turn must not overlap it. */
+	#unsettledHumanStopOwnedWork = new Set<string>();
 	#committingGoalStops = new Set<string>();
 	#lastInjectedGoalContextSig: string | undefined = undefined;
 	#lastInjectedPlanContextSig: string | undefined = undefined;
@@ -9970,6 +9974,27 @@ export class AgentSession {
 				);
 			return recover();
 		});
+	}
+
+	/**
+	 * Turn admission fence for a human force-drop whose owned work did not
+	 * provably stop. Job cancellation is cooperative, so an unsettled job may
+	 * still act on the workspace; the documented boundary is a new session, and
+	 * this rejects a same-session turn until the owned work settles.
+	 */
+	async #assertOwnedWorkSettledForNewTurn(): Promise<void> {
+		const sessionId = this.sessionManager.getSessionId();
+		if (!this.#unsettledHumanStopOwnedWork.has(sessionId)) return;
+		if ((await this.#settleEndpointOwnedWork()) === "stopped") {
+			this.#unsettledHumanStopOwnedWork.delete(sessionId);
+			return;
+		}
+		throw Object.assign(
+			new Error(
+				"This session still has owned work that could not be stopped after the forced goal drop. Start a new session instead of continuing here.",
+			),
+			{ code: "owned_work_unsettled" },
+		);
 	}
 
 	#queuedExtensionEvents: Promise<void> = Promise.resolve();
@@ -18959,11 +18984,31 @@ export class AgentSession {
 		return this.#goalContinuationHeld();
 	}
 
+	/**
+	 * Settle every owned registration minted by this logical session. The
+	 * exact-turn lookup needs a foreground handle; after the handle ends, the
+	 * endpoint-scoped registrations are the only authoritative evidence of
+	 * owned background work that a human force-drop must still cancel.
+	 */
+	async #settleEndpointOwnedWork(): Promise<"stopped" | "uncertain"> {
+		const endpointId = this.#ownedRegistrationEndpoint();
+		const jobs = findOwnedRegistrationsForEndpoint(endpointId);
+		// Same manager whose endpoint minted the registrations, so settlement can
+		// resolve and cancel the exact captured jobs.
+		const manager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
+		const settled = jobs.length === 0 || (manager && (await settleOwnedWork(manager, jobs, 500)) === "stopped");
+		if (!settled || isOwnedRegistrationIncompleteForEndpoint(endpointId)) return "uncertain";
+		return "stopped";
+	}
+
 	async #abortLocalGoalTurn() {
 		const handle = this.activePromptHandle;
 		if (!handle) {
 			this.cancelPendingPreflightForTerminalAbort();
-			return { turn: "no_active_turn", ownedWork: "uncertain" };
+			// The foreground run may have ended while a goal-owned Bash/task job
+			// stays backgrounded; enumerate and settle the run's owned work
+			// instead of returning uncertainty with the process still running.
+			return { turn: "no_active_turn", ownedWork: await this.#settleEndpointOwnedWork() };
 		}
 		const proof = await this.abortPromptAndWait(handle, {
 			graceMs: 1000,
@@ -19136,6 +19181,14 @@ export class AgentSession {
 		const execution = abortResult
 			? await abortResult
 			: { turn: "uncertain", ownedWork: "uncertain", reason: "already_cancelled" };
+		if (durable) {
+			const ownedWork =
+				typeof execution === "object" && execution !== null && "ownedWork" in execution
+					? execution.ownedWork
+					: "uncertain";
+			if (ownedWork === "stopped") this.#unsettledHumanStopOwnedWork.delete(sessionId);
+			else this.#unsettledHumanStopOwnedWork.add(sessionId);
+		}
 		this.#committingGoalStops.delete(sessionId);
 		if (!durable) {
 			this.#humanStoppedGoalSessions.delete(sessionId);
@@ -20125,7 +20178,7 @@ export class AgentSession {
 	}
 
 	async #buildGoalModeMessage(): Promise<CustomMessage | null> {
-		const content = await this.#goalRuntime.buildActivePrompt();
+		const content = await this.#goalRuntime.buildActivePromptIfAllowed();
 		if (!content) return null;
 		return {
 			role: "custom",
@@ -21443,6 +21496,10 @@ export class AgentSession {
 			await admissionGate;
 			if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
 		}
+		// A human force-drop whose owned work did not provably stop fences this
+		// session: an unsettled job may still act, so a same-session turn must not
+		// overlap it (the documented boundary is a new session).
+		await this.#assertOwnedWorkSettledForNewTurn();
 		// Re-check after the publication await: a handoff can engage during that
 		// window, and #beginInFlight below would otherwise start a turn against the
 		// session being handed off.
@@ -31884,7 +31941,7 @@ export class AgentSession {
 		}
 		this.#lastGoalReminderAssistantTimestamp = assistantMessage.timestamp;
 
-		const continuationPrompt = await this.#goalRuntime.buildContinuationPrompt();
+		const continuationPrompt = await this.#goalRuntime.buildContinuationPromptIfAllowed();
 		if (!continuationPrompt) return false;
 		const reminder = [
 			"<system-reminder>",

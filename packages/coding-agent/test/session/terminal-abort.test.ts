@@ -11,9 +11,11 @@ import {
 	collectEvictedTerminalKeys,
 	createTurnContinuationSeam,
 	type DeliveryOrigin,
+	findOwnedRegistrationsForEndpoint,
 	findOwnedRegistrationsForTurn,
 	isOwnedAttemptRegistrationIncomplete,
 	isOwnedCompletionEnvelopeAllowed,
+	isOwnedRegistrationIncompleteForEndpoint,
 	lookupOwnedRegistration,
 	lookupTerminalScope,
 	mintTurnLineageIdHash,
@@ -103,6 +105,64 @@ test("findOwnedRegistrationsForTurn includes retained-evidence tuples", () => {
 	const oldest = set.find(r => r.jobId === "turn-0")!;
 	unregisterOwnedRegistration(oldest);
 	expect(lookupOwnedRegistration("turn-0", "gen-1", "ep-turn")).toBeUndefined();
+});
+
+test("endpoint-scoped enumeration captures owned work after the foreground handle ends", async () => {
+	// Reproduction of the review-thread P1 scenario: force-drop after the
+	// foreground run ended must cancel the run's owned background work, whose
+	// only evidence is its endpoint-scoped registration set (the exact-turn
+	// lookup needs a live handle that no longer exists).
+	const keyOf = (jobId: string, endpointId: string): TurnRegistrationKey => ({
+		...registration,
+		endpointId,
+		lineageIdHash: `lineage-${endpointId}`,
+		promptAttemptEpoch: 11,
+		jobId,
+		jobGeneration: "gen-1",
+	});
+	const first = keyOf("bg-1", "ep-session");
+	const second = keyOf("bg-2", "ep-session");
+	const foreign = keyOf("bg-foreign", "ep-other");
+	for (const key of [first, second, foreign]) {
+		registerOwnedRegistration(key, { isJobTerminal: () => false });
+	}
+	expect(
+		findOwnedRegistrationsForEndpoint("ep-session")
+			.map(key => key.jobId)
+			.sort(),
+	).toEqual(["bg-1", "bg-2"]);
+
+	const cancelled: string[] = [];
+	const manager = {
+		cancel: (jobId: string) => {
+			cancelled.push(jobId);
+			return true;
+		},
+		getJob: (jobId: string) =>
+			jobId === "bg-foreign"
+				? { generation: "gen-1", status: "running" }
+				: { generation: "gen-1", status: "cancelled" },
+		getJobPromise: async () => {},
+		acknowledgeDeliveries: () => 0,
+	};
+	expect(await settleOwnedWork(manager, findOwnedRegistrationsForEndpoint("ep-session"), 10)).toBe("stopped");
+	// Only the cancelled run's owned work is swept; foreign work is never touched.
+	expect(cancelled.sort()).toEqual(["bg-1", "bg-2"]);
+	expect(lookupOwnedRegistration("bg-foreign", "gen-1", "ep-other")).toBeDefined();
+	expect(findOwnedRegistrationsForEndpoint("ep-session")).toEqual([]);
+
+	// An endpoint whose registration set is KNOWN incomplete can never claim a
+	// provable stop, so a later same-session admission stays fenced.
+	for (let index = 0; index < 8192 + 1; index++) {
+		bindToolLineage(`call-fence-${index}`, {
+			lineageIdHash: `lineage-fence-${index}`,
+			promptAttemptEpoch: 21,
+			endpointGeneration: 0,
+			endpointId: "ep-fenced",
+		});
+	}
+	expect(isOwnedRegistrationIncompleteForEndpoint("ep-fenced")).toBe(true);
+	expect(isOwnedRegistrationIncompleteForEndpoint("ep-session")).toBe(false);
 });
 
 beforeEach(() => {

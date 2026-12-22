@@ -443,17 +443,29 @@ export class GoalRuntime {
 		});
 	}
 
-	async buildActivePrompt(): Promise<string | undefined> {
-		if ((await this.#host.canContinue?.()) === false) return undefined;
+	/** Exported synchronous contract: callers must not need to await a prompt build. */
+	buildActivePrompt(): string | undefined {
 		const state = this.#getStateClone();
 		return state?.enabled && state.goal.status === "active" ? renderGoalPrompt("active", state.goal) : undefined;
 	}
 
-	async buildContinuationPrompt(): Promise<string | undefined> {
-		if ((await this.#host.canContinue?.()) === false) return undefined;
+	/** Exported synchronous contract: callers must not need to await a prompt build. */
+	buildContinuationPrompt(): string | undefined {
 		const state = this.#getStateClone();
 		return state?.enabled && state.goal.status === "active"
 			? renderGoalPrompt("continuation", state.goal)
 			: undefined;
+	}
+
+	/** Hold-aware variant for admission/continuation surfaces that must honor an async veto. */
+	async buildActivePromptIfAllowed(): Promise<string | undefined> {
+		if ((await this.#host.canContinue?.()) === false) return undefined;
+		return this.buildActivePrompt();
+	}
+
+	/** Hold-aware variant for admission/continuation surfaces that must honor an async veto. */
+	async buildContinuationPromptIfAllowed(): Promise<string | undefined> {
+		if ((await this.#host.canContinue?.()) === false) return undefined;
+		return this.buildContinuationPrompt();
 	}
 }

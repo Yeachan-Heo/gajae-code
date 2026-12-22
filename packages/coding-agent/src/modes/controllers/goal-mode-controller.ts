@@ -161,7 +161,7 @@ export class GoalModeController {
 		if (this.ctx.hasPendingSubmission || this.ctx.editorText.trim() || this.ctx.hasPendingImages) return;
 		const state = this.ctx.session.getGoalModeState();
 		if (!state?.enabled || state.goal.status !== "active") return;
-		const prompt = await this.ctx.session.goalRuntime.buildContinuationPrompt();
+		const prompt = await this.ctx.session.goalRuntime.buildContinuationPromptIfAllowed();
 		if (scheduleId !== this.#continuationScheduleId || !prompt) return;
 		this.#continuationTimer = setTimeout(() => {
 			this.#continuationTimer = undefined;
@@ -177,7 +177,7 @@ export class GoalModeController {
 				}
 				const latestState = this.ctx.session.getGoalModeState();
 				if (!latestState?.enabled || latestState.goal.status !== "active") return;
-				if (!(await this.ctx.session.goalRuntime.buildContinuationPrompt())) return;
+				if (!(await this.ctx.session.goalRuntime.buildContinuationPromptIfAllowed())) return;
 				if (scheduleId !== this.#continuationScheduleId) return;
 				this.#continuationTurnInFlight = true;
 				this.ctx.inputCallback?.(

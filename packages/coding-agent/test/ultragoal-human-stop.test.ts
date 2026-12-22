@@ -6,6 +6,7 @@ import { Agent } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { TempDir } from "@gajae-code/utils";
+import { AsyncJobManager } from "../src/async/job-manager";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { consumePendingGoalModeRequest, writePendingGoalModeRequest } from "../src/gjc-runtime/goal-mode-request";
@@ -38,6 +39,11 @@ import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { convertToLlm } from "../src/session/messages";
 import { SessionManager } from "../src/session/session-manager";
+import {
+	registerOwnedRegistration,
+	type TurnRegistrationKey,
+	unregisterOwnedRegistration,
+} from "../src/session/terminal-abort";
 import type { ToolSession } from "../src/tools";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { installExactIdentityNatives } from "./helpers/exact-identity-natives";
@@ -315,7 +321,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		try {
 			await Bun.sleep(50);
 			expect(restarted.getGoalModeState()).toMatchObject({ enabled: false, goal: saved.goal });
-			expect(await restarted.goalRuntime.buildContinuationPrompt()).toBeUndefined();
+			expect(await restarted.goalRuntime.buildContinuationPromptIfAllowed()).toBeUndefined();
 			await expect(restarted.goalRuntime.resumeGoal()).rejects.toThrow("held");
 			await expect(restarted.goalRuntime.createGoal({ objective: "Start fresh" })).rejects.toThrow(
 				"already has a goal",
@@ -419,7 +425,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		try {
 			await restarted.setGoalModeState(saved);
 			expect(restarted.getGoalModeState()?.enabled).toBe(false);
-			expect(await restarted.goalRuntime.buildContinuationPrompt()).toBeUndefined();
+			expect(await restarted.goalRuntime.buildContinuationPromptIfAllowed()).toBeUndefined();
 			await expect(restarted.goalRuntime.resumeGoal()).rejects.toThrow("held");
 			await expect(restarted.goalRuntime.createGoal({ objective: "Start fresh" })).rejects.toThrow(
 				"already has a goal",
@@ -442,7 +448,9 @@ describe("human-authoritative Ultragoal stop", () => {
 			const marker = inlineGoalCancellationPath(cwd, sessionId, saved.goal.id);
 			let fencedAtAbort = false;
 			h.session.registerHumanGoalStopAbort(async () => {
-				fencedAtAbort = fsSync.existsSync(marker);
+				// Abort dispatches at the shared run-fence commit; the goal-scoped
+				// markers are secondary cleanup after terminal abort is on its way.
+				fencedAtAbort = fsSync.existsSync(humanCancellationPath(cwd, sessionId));
 				return { turn: "no_active_turn" };
 			});
 			// Simulate a process stop after hold publication but before dropGoal persists mode:none.
@@ -461,7 +469,7 @@ describe("human-authoritative Ultragoal stop", () => {
 			try {
 				await Bun.sleep(50);
 				expect(restarted.getGoalModeState()).toMatchObject({ enabled: false, goal: saved.goal });
-				expect(await restarted.goalRuntime.buildContinuationPrompt()).toBeUndefined();
+				expect(await restarted.goalRuntime.buildContinuationPromptIfAllowed()).toBeUndefined();
 				await expect(restarted.goalRuntime.resumeGoal()).rejects.toThrow("held");
 				await expect(restarted.goalRuntime.createGoal({ objective: "Start fresh" })).rejects.toThrow(
 					"already has a goal",
@@ -849,7 +857,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		const stop = h.stop();
 		try {
 			await entered.promise;
-			expect(await h.session.goalRuntime.buildContinuationPrompt()).toBeUndefined();
+			expect(await h.session.goalRuntime.buildContinuationPromptIfAllowed()).toBeUndefined();
 			expect(await h.session.isGoalRunCancelled({ confirmedOnly: true })).toBe(false);
 			expect(h.session.getGoalModeState()?.goal.status).toBe("active");
 			expect(clears).toBe(0);
@@ -857,7 +865,7 @@ describe("human-authoritative Ultragoal stop", () => {
 			release.resolve();
 			await expect(stop).rejects.toThrow("hold write failed");
 		}
-		expect(await h.session.goalRuntime.buildContinuationPrompt()).toBeDefined();
+		expect(await h.session.goalRuntime.buildContinuationPromptIfAllowed()).toBeDefined();
 		expect(clears).toBe(0);
 		expect(h.aborts()).toBe(0);
 	});
@@ -967,6 +975,35 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("an uncertain force-drop fences a same-session turn until owned work settles", async () => {
+		const h = await harness();
+		const sessionId = h.manager.getSessionId();
+		vi.spyOn(AsyncJobManager, "endpointIdOf").mockReturnValue(sessionId);
+		const key: TurnRegistrationKey = {
+			endpointGeneration: 1,
+			lineageIdHash: "fence-lineage",
+			promptAttemptEpoch: 1,
+			endpointId: sessionId,
+			jobId: "fence-job",
+			jobGeneration: "gen-1",
+		};
+		// Live owned work the registered abort cannot prove stopped.
+		registerOwnedRegistration(key, { isJobTerminal: () => false });
+		h.session.registerHumanGoalStopAbort(async () => ({ turn: "uncertain", ownedWork: "uncertain" }));
+		try {
+			await h.drop();
+			// The documented boundary is a new session: a turn that would overlap the
+			// unsettled owned work is refused. The fence clears once the work settles
+			// (endpoint settlement is covered by the terminal-abort registry test).
+			await expect(h.session.prompt("Continue in the same session")).rejects.toMatchObject({
+				code: "owned_work_unsettled",
+			});
+			expect(h.session.isStreaming).toBe(false);
+		} finally {
+			unregisterOwnedRegistration(key);
+		}
+	});
+
 	test("without SDK or notification callbacks the TUI commits cancellation before aborting locally", async () => {
 		const h = await harness("steer", true, false);
 		const prompt = h.session.prompt("Execute without a host");
@@ -996,9 +1033,9 @@ describe("human-authoritative Ultragoal stop", () => {
 			const before = await Bun.file(paths.goalsPath).text();
 			const rows = async () =>
 				(await readUltragoalLedger(cwd, sessionId)).filter(row => row.event === "human_cancelled");
-			expect(await h.session.goalRuntime.buildContinuationPrompt()).toBeDefined();
+			expect(await h.session.goalRuntime.buildContinuationPromptIfAllowed()).toBeDefined();
 			await Bun.write(humanCancellationPath(cwd, sessionId), evidence);
-			expect(await h.session.goalRuntime.buildContinuationPrompt()).toBeUndefined();
+			expect(await h.session.goalRuntime.buildContinuationPromptIfAllowed()).toBeUndefined();
 			expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
 			expect(await h.session.isGoalRunCancelled({ confirmedOnly: true })).toBe(false);
 			expect((await isUltragoalPauseBlocked(cwd, { sessionId })).blocked).toBe(true);
@@ -1195,7 +1232,7 @@ describe("human-authoritative Ultragoal stop", () => {
 			objective: "Fresh ordinary goal",
 			provenance: { source: "user" },
 		});
-		expect(await h.session.goalRuntime.buildContinuationPrompt()).toBeDefined();
+		expect(await h.session.goalRuntime.buildContinuationPromptIfAllowed()).toBeDefined();
 		expect(await h.session.isGoalRunCancelled()).toBe(false);
 		expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
 
@@ -1405,7 +1442,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		try {
 			await Bun.sleep(50);
 			expect(restarted.getGoalModeState()).toMatchObject({ enabled: false, goal: saved.goal });
-			expect(await restarted.goalRuntime.buildContinuationPrompt()).toBeUndefined();
+			expect(await restarted.goalRuntime.buildContinuationPromptIfAllowed()).toBeUndefined();
 			await expect(restarted.goalRuntime.resumeGoal()).rejects.toThrow("held");
 			expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
 			const admission = await runNativeUltragoalCommand(["create-goals", "--brief", "late plan"], cwd);
@@ -1455,7 +1492,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		try {
 			await Bun.sleep(50);
 			expect(restarted.getGoalModeState()).toMatchObject({ enabled: false, goal: saved.goal });
-			expect(await restarted.goalRuntime.buildContinuationPrompt()).toBeUndefined();
+			expect(await restarted.goalRuntime.buildContinuationPromptIfAllowed()).toBeUndefined();
 			await expect(restarted.goalRuntime.resumeGoal()).rejects.toThrow("held");
 		} finally {
 			await restarted.dispose();

@@ -245,6 +245,28 @@ describe("goal runtime", () => {
 		expect(harness.persists.at(-1)?.mode).toBe("goal");
 	});
 
+	it("keeps the exported prompt builders synchronous and exposes hold-aware async variants", async () => {
+		let checks = 0;
+		const harness = createHarness({
+			state: { enabled: true, mode: "active", goal: createGoal() },
+			canContinue: async () => {
+				checks++;
+				return false;
+			},
+		});
+
+		// The exported contract stays synchronous: existing callers receive
+		// string | undefined and never await a prompt build.
+		expect(harness.runtime.buildActivePrompt()).toBeTypeOf("string");
+		expect(harness.runtime.buildContinuationPrompt()).toBeTypeOf("string");
+		expect(checks).toBe(0);
+
+		// Hold-aware surfaces opt into the asynchronous veto explicitly.
+		expect(await harness.runtime.buildActivePromptIfAllowed()).toBeUndefined();
+		expect(await harness.runtime.buildContinuationPromptIfAllowed()).toBeUndefined();
+		expect(checks).toBe(2);
+	});
+
 	it("awaits an asynchronous continuation veto during thread restore", async () => {
 		let checks = 0;
 		const harness = createHarness({
