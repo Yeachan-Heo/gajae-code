@@ -2186,11 +2186,58 @@ function pythonSystemCallArguments(script: string): { starts: number[]; unclassi
 	}
 	code = code.replace(/\\\r?\n/g, " ");
 	const callableCode = `${code}\n${interpolatedCode}`.replace(/\\\r?\n/g, " ");
-	for (const imported of code.matchAll(/\bfrom\s+os\s+import\s+(?:\(([^)]*)\)|([^;\n]+))/g)) {
-		const names = imported[1] ?? imported[2] ?? "";
-		for (const name of names.matchAll(/(?:^|,)\s*(?:system(?:\s+as\s+([A-Za-z_]\w*))?|\*)\s*(?=,|$)/g)) {
-			const importedName = name[1] ?? "system";
-			if (new RegExp(`\\b${importedName}\\s*\\(`).test(callableCode)) unclassifiable = true;
+	const subprocessMethods = "run|Popen|call|check_call|check_output|getoutput|getstatusoutput";
+	const osLaunchMethods = "popen|spawn[a-zA-Z_]*|exec[a-zA-Z_]*|posix_spawn[a-zA-Z_]*|forkpty|fork";
+	const subprocessModules = new Set<string>(["subprocess"]);
+	const osModules = new Set<string>(["os"]);
+	for (const statement of code.split(/[;\n]/)) {
+		const imported = statement.trim().match(/^import\s+(.+)$/);
+		if (!imported) continue;
+		for (const part of (imported[1] ?? "").split(",")) {
+			const parsed = part.trim().match(/^([A-Za-z_][\w.]*)(?:\s+as\s+([A-Za-z_]\w*))?$/);
+			if (!parsed) continue;
+			const [, moduleName, alias] = parsed;
+			if (moduleName === "subprocess") subprocessModules.add(alias ?? "subprocess");
+			else if (moduleName === "os") osModules.add(alias ?? "os");
+		}
+	}
+	for (const alias of subprocessModules) {
+		if (new RegExp(`\\b${alias}\\s*\\.\\s*(?:${subprocessMethods})\\s*\\(`).test(callableCode)) unclassifiable = true;
+		if (new RegExp(`\\b[A-Za-z_]\\w*\\s*=\\s*${alias}\\s*\\.\\s*(?:${subprocessMethods})\\b`).test(callableCode))
+			unclassifiable = true;
+	}
+	for (const alias of osModules) {
+		if (new RegExp(`\\b${alias}\\s*\\.\\s*(?:${osLaunchMethods})\\s*\\(`).test(callableCode)) unclassifiable = true;
+		if (new RegExp(`\\b[A-Za-z_]\\w*\\s*=\\s*${alias}\\s*\\.\\s*(?:system|${osLaunchMethods})\\b`).test(callableCode))
+			unclassifiable = true;
+	}
+	for (const imported of code.matchAll(/\bfrom\s+(subprocess|os)\s+import\s+(?:\(([^)]*)\)|([^;\n]+))/g)) {
+		const moduleName = imported[1];
+		const names = imported[2] ?? imported[3] ?? "";
+		for (const item of names.split(",")) {
+			const parsed = item
+				.trim()
+				.replace(/\\\s*\n/g, " ")
+				.match(/^([A-Za-z_]\w*|\*)(?:\s+as\s+([A-Za-z_]\w*))?$/);
+			if (!parsed) continue;
+			const [, importedName, alias] = parsed;
+			if (importedName === "*") {
+				if (moduleName === "subprocess") {
+					if (new RegExp(`\\b(?:${subprocessMethods})\\s*\\(`).test(callableCode)) unclassifiable = true;
+				} else if (new RegExp(`\\b(?:system|${osLaunchMethods})\\s*\\(`).test(callableCode)) unclassifiable = true;
+				continue;
+			}
+			const isProcessLaunch =
+				moduleName === "subprocess"
+					? new RegExp(`^(?:${subprocessMethods})$`).test(importedName)
+					: new RegExp(`^(?:system|${osLaunchMethods})$`).test(importedName);
+			if (!isProcessLaunch) continue;
+			const localName = alias ?? importedName;
+			if (
+				new RegExp(`\\b${localName}\\s*\\(`).test(callableCode) ||
+				new RegExp(`\\b[A-Za-z_]\\w*\\s*=\\s*${localName}\\b`).test(callableCode)
+			)
+				unclassifiable = true;
 		}
 	}
 	return { starts, unclassifiable };

@@ -4055,4 +4055,51 @@ process.stdout.write(JSON.stringify(decision));`,
 			}
 		}
 	});
+
+	it("fails closed on direct and aliased Python process-launch APIs outside planning", async () => {
+		const cwd = await makeTempRoot();
+		const marker = path.join(cwd, ".gjc", "session", "human-cancellation.json");
+		const blockedScripts = [
+			`import subprocess; subprocess.run(["rm", "-f", ${JSON.stringify(marker)}])`,
+			`import subprocess as sp; sp.Popen(["rm", "-f", ${JSON.stringify(marker)}])`,
+			`from subprocess import run as r; r(["rm", "-f", ${JSON.stringify(marker)}])`,
+			`from subprocess import *; check_call(["rm", "-f", ${JSON.stringify(marker)}])`,
+			`import subprocess; p = subprocess.run; p(["rm", "-f", ${JSON.stringify(marker)}])`,
+			`import subprocess as sp; p = sp.Popen; p(["rm", "-f", ${JSON.stringify(marker)}])`,
+			`from subprocess import run; p = run; p(["rm", "-f", ${JSON.stringify(marker)}])`,
+			`import os as o; o.popen("rm -f ${marker}")`,
+			`import os; os.spawnlp(os.P_WAIT, "rm", "rm", "-f", ${JSON.stringify(marker)})`,
+			`from os import popen as p; p("rm -f ${marker}")`,
+			`from os import *; popen("rm -f ${marker}")`,
+		];
+		for (const code of blockedScripts) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("python"),
+				args: { code },
+			});
+			expect({ code, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				code,
+				blocked: true,
+				reason: "unknown-target",
+			});
+		}
+		for (const code of [
+			`import subprocess; print("status")`,
+			`import subprocess as sp; print(sp.__doc__)`,
+			`from subprocess import run; print("status")`,
+			`import os as o; print(o.name)`,
+			`import subprocess; print("subprocess.run(['x'])")`,
+			`import subprocess\n# subprocess.run("rm -f x")\nprint("status")`,
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("python"),
+				args: { code },
+			});
+			expect({ code, blocked: decision.blocked }).toEqual({ code, blocked: false });
+		}
+	});
 });

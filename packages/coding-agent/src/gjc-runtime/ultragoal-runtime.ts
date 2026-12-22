@@ -23,6 +23,7 @@ import {
 	inlineGoalCancellationMarker,
 	inlineGoalCancellationPath,
 	isUltragoalRunHeld,
+	readHumanCancellationGoalId,
 } from "./ultragoal-cancellation";
 
 export { isUltragoalRunHeld } from "./ultragoal-cancellation";
@@ -1532,11 +1533,16 @@ export async function cancelUltragoalRun(
 		// Only the live host can distinguish a first confirmation from cleanup retry.
 		const holdPath = humanCancellationPath(cwd, sessionId);
 		const { eventId, cancelledAt } = confirmation;
+		// An early-startup retry may run before saved-goal restoration captures the
+		// live goal ID. Preserve and re-publish any existing identity-bearing hold
+		// instead of replacing it with an identity-less marker that would let the
+		// saved user goal restore later.
+		const goalId = confirmation.goalId ?? (await readHumanCancellationGoalId(cwd, sessionId));
 		// Publish the shared run-level fence before any goal- or plan-scoped markers.
 		// Session recovery and native plan admission/mutation both consume it, so a
 		// crash after this write cannot leave a stopped run restorable or runnable.
 		if (onCommit) {
-			await writeJsonAtomic(holdPath, humanCancellationMarker(confirmation.goalId), { cwd });
+			await writeJsonAtomic(holdPath, humanCancellationMarker(goalId), { cwd });
 			// Dispatch owned abort at the shared-fence commit, before any secondary
 			// marker write can fail and prevent termination. The callback starts
 			// settlement; it must not wait for it under this lock.
@@ -1546,9 +1552,7 @@ export async function cancelUltragoalRun(
 		// consult the run hold, so the shared fence carries their live goal id above;
 		// the provenance marker remains for native admission when workspace markers
 		// are reset without parsing marker contents.
-		const inlineMarker = confirmation.goalId
-			? inlineGoalCancellationPath(cwd, sessionId, confirmation.goalId)
-			: undefined;
+		const inlineMarker = goalId ? inlineGoalCancellationPath(cwd, sessionId, goalId) : undefined;
 		if (inlineMarker) await writeJsonAtomic(inlineMarker, { held: true }, { cwd });
 		// Ultragoal plan goals use plan-local ids (G001, ...), while the live
 		// goal mode id is a generated id. Persist the provenance goal marker too

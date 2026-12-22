@@ -16,6 +16,7 @@ import * as stateWriter from "../src/gjc-runtime/state-writer";
 import { humanCancellationPath, inlineGoalCancellationPath } from "../src/gjc-runtime/ultragoal-cancellation";
 import { formatUltragoalNudgeMessage, isUltragoalPauseBlocked } from "../src/gjc-runtime/ultragoal-guard";
 import {
+	cancelUltragoalRun,
 	createUltragoalPlan,
 	getUltragoalStatus,
 	readUltragoalLedger,
@@ -44,6 +45,7 @@ import {
 	type TurnRegistrationKey,
 	unregisterOwnedRegistration,
 } from "../src/session/terminal-abort";
+import { getWorkflowMutationDecision } from "../src/skill-state/workflow-mutation-guard";
 import type { ToolSession } from "../src/tools";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { installExactIdentityNatives } from "./helpers/exact-identity-natives";
@@ -1497,6 +1499,77 @@ describe("human-authoritative Ultragoal stop", () => {
 		} finally {
 			await restarted.dispose();
 			h.session.setGoalModeState(undefined);
+		}
+	});
+
+	test("an identity-less startup retry preserves the saved goal's hold identity", async () => {
+		const h = await harness("steer", true, true, { goal: "user" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const saved = h.session.getGoalModeState()!;
+		const hold = humanCancellationPath(cwd, sessionId);
+		const marker = inlineGoalCancellationPath(cwd, sessionId, saved.goal.id);
+		// Simulate a crash after the shared fence committed, before the per-goal marker.
+		await Bun.write(hold, JSON.stringify({ held: true, goalId: saved.goal.id }));
+		expect(fsSync.existsSync(marker)).toBe(false);
+		// A force-drop retry during startup can run before saved-goal restoration captures the goal ID.
+		await cancelUltragoalRun(
+			cwd,
+			sessionId,
+			{ eventId: crypto.randomUUID(), cancelledAt: new Date().toISOString(), audited: true },
+			false,
+			() => {},
+		);
+		expect(await Bun.file(hold).json()).toMatchObject({ held: true, goalId: saved.goal.id });
+		expect(fsSync.existsSync(marker)).toBe(true);
+		const restarted = new AgentSession({
+			agent: new Agent({ initialState: { tools: [], messages: [] } }),
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			await Bun.sleep(50);
+			expect(restarted.getGoalModeState()).toMatchObject({ enabled: false, goal: saved.goal });
+			expect(await restarted.goalRuntime.buildContinuationPromptIfAllowed()).toBeUndefined();
+			await expect(restarted.goalRuntime.resumeGoal()).rejects.toThrow("held");
+		} finally {
+			await restarted.dispose();
+			h.session.setGoalModeState(undefined);
+		}
+	});
+
+	test("direct Python subprocess marker deletion is blocked and native admission stays held", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const saved = h.session.getGoalModeState()!;
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		const hold = humanCancellationPath(cwd, sessionId);
+		const inline = inlineGoalCancellationPath(cwd, sessionId, saved.goal.id);
+		expect(fsSync.existsSync(hold)).toBe(true);
+		expect(fsSync.existsSync(inline)).toBe(true);
+		const decision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId,
+			tool: { name: "python" } as never,
+			args: {
+				code: `import subprocess\nsubprocess.run(["rm", "-f", ${JSON.stringify(hold)}, ${JSON.stringify(inline)}])`,
+			},
+		});
+		expect(decision).toMatchObject({ blocked: true, reason: "unknown-target" });
+		expect(fsSync.existsSync(hold)).toBe(true);
+		expect(fsSync.existsSync(inline)).toBe(true);
+		const previous = process.env.GJC_SESSION_ID;
+		process.env.GJC_SESSION_ID = sessionId;
+		try {
+			const complete = await runNativeUltragoalCommand(["complete-goals", "--json"], cwd);
+			expect(complete.status).toBe(1);
+			expect(complete.stderr).toContain("held");
+		} finally {
+			if (previous === undefined) delete process.env.GJC_SESSION_ID;
+			else process.env.GJC_SESSION_ID = previous;
 		}
 	});
 

@@ -24,6 +24,21 @@ export function humanCancellationMarker(goalId?: string): { held: true; goalId?:
 	return goalId ? { held: true, goalId } : { held: true };
 }
 
+/** Read the identity carried by an existing shared fence without following symlinks. */
+export async function readHumanCancellationGoalId(cwd: string, sessionId: string): Promise<string | undefined> {
+	const file = humanCancellationPath(cwd, sessionId);
+	try {
+		const stat = await fs.lstat(file);
+		if (!stat.isFile()) return undefined;
+		const parsed = (await Bun.file(file).json()) as unknown;
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+		const goalId = (parsed as Record<string, unknown>).goalId;
+		return typeof goalId === "string" && goalId.length > 0 ? goalId : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * User-provenance goals may bypass the Ultragoal run hold so fresh ordinary
  * goals remain admissible after a stop. The shared fence can still identify
