@@ -123,7 +123,7 @@ async function browser(temporaryOnly = true, reasoning = false, extraModels = 0,
 		getModelProfiles: () => new Map(),
 		getCanonicalModelSelections: () => [],
 		getDiscoverableProviders: () => [],
-		hasConfiguredProviderAuth: () => false,
+		hasConfiguredProviderAuth: () => true,
 	} as unknown as ModelRegistry;
 	const selections: ModelSelectorSelection[] = [];
 	let cancelled = 0;
@@ -354,7 +354,7 @@ test("short terminals keep role validation and pinned comparisons visible", asyn
 	expect(roles.render()).toContain("Choose a unique lowercase name");
 	expect(roles.raw().length).toBeLessThanOrEqual(11);
 	const models = await browser(false, false, 30, 16);
-	models.press("\t", "\x10", KEY.down);
+	models.press("\t", "\t", "\x10", KEY.down);
 	expect(models.render()).toContain("Pinned comparison:");
 	expect(models.render()).toContain("Current:");
 	expect(models.raw().length).toBeLessThanOrEqual(16);
@@ -377,20 +377,28 @@ test("navigation hints follow focus and the assignment menu owns the cursor", as
 	expect(b.selections).toEqual([]);
 });
 
-test("Tab keeps the existing category order and never activates Presets", async () => {
+test("Tab and Shift+Tab follow visible Browse order, including presets and providers", async () => {
 	const b = await browser(false);
-	b.press("\t");
-	expect(b.render(110)).not.toContain("Cycle:");
-	expect(b.render(110)).not.toMatch(/·\s*Presets\s*·/);
-	b.press(..."shared");
-	b.press("\t");
-	expect(b.render(110)).toContain("CANONICAL");
-	expect(b.render(110)).not.toMatch(/·\s*Presets\s*·/);
-	b.press("\t");
-	expect(b.render(110)).toContain("ALPHA");
-	expect(b.render(110)).toContain("Orchid");
-	expect(b.render(110)).not.toMatch(/·\s*Presets\s*·/);
-	b.press("\t");
-	expect(b.render(110)).toContain("BETA");
-	expect(b.render(110)).not.toMatch(/·\s*Presets\s*·/);
+	b.press(KEY.left);
+	for (const label of ["Presets", "All models", "Recent", "Canonical", "ALPHA", "BETA", "Roles"]) {
+		b.press("\t");
+		expect(railCursorLabels(b.raw())).toEqual([label]);
+	}
+	b.press("\x1b[Z");
+	expect(railCursorLabels(b.raw())).toEqual(["BETA"]);
+	expect(b.selections).toEqual([]);
+});
+
+test("role target stays prominent while tabbing across model categories", async () => {
+	const b = await browser(false);
+	b.press(KEY.down, "\r");
+	for (const label of ["All models", "Recent", "CANONICAL", "ALPHA"]) {
+		expect(contentLines(b.raw()).map(line => line.trim())).toContain(label);
+		expect(contentLines(b.raw()).map(line => line.trim())).toContain("Assign executor · primary model");
+		b.press("\t");
+	}
+	b.press("\x1b[Z");
+	expectActiveRail(findRailLine(b.raw(), "ALPHA"));
+	expect(b.render()).toContain("Orchid");
+	expect(b.selections).toEqual([]);
 });

@@ -3,6 +3,7 @@ import { ThinkingLevel } from "@gajae-code/agent-core";
 import type { Model } from "@gajae-code/ai";
 import type { ModelProfileDefinition } from "@gajae-code/coding-agent/config/model-profiles";
 import { kNoAuth } from "@gajae-code/coding-agent/config/model-registry";
+import { recordProviderAuthHealth } from "@gajae-code/coding-agent/config/provider-auth-health";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import {
 	ModelSelectorComponent,
@@ -57,6 +58,7 @@ function createRegistry(options: { missingCredentials?: boolean } = {}) {
 		getAll: () => [defaultModel, alternateModel, aliasModel, providerBDefault],
 		hasConfiguredProviderAuth: () => false,
 		getDiscoverableProviders: () => [],
+		getProviderDiscoveryState: () => undefined,
 		getCanonicalModels: () => [],
 		getCanonicalModelSelections: () => [],
 		resolveCanonicalModel: () => undefined,
@@ -1741,6 +1743,157 @@ describe("model selector profiles", () => {
 		await Bun.sleep(0);
 		expect(select).not.toHaveBeenCalledWith(expect.objectContaining({ role: "executor" }));
 		expect(select).not.toHaveBeenCalled();
+		selector.dispose();
+	});
+
+	test("rolesFirst wide Browse dims unavailable providers and models and preserves dim ANSI across cursor moves", async () => {
+		setThemeInstance(testTheme);
+		const dimAnsi = theme.getFgAnsi("dim");
+		const normalModel = { ...model("provider-normal", "normal-model"), name: "Normal Model Display" } as Model;
+		const normalAlternate = {
+			...model("provider-normal", "normal-alternate"),
+			name: "Normal Alternate Display",
+		} as Model;
+		const failedModel = { ...model("provider-fail", "failed-model"), name: "Failed Model Display" } as Model;
+		const failedAlternate = {
+			...model("provider-fail", "failed-alternate"),
+			name: "Failed Alternate Display",
+		} as Model;
+		const authStorage = {
+			getGeneration: () => 1,
+			hasAuth: (provider: string) => provider === "provider-normal" || provider === "provider-fail",
+		} as unknown as Parameters<typeof recordProviderAuthHealth>[0];
+		const models = [normalModel, normalAlternate, failedModel, failedAlternate];
+		const registry = createRegistry() as unknown as TestModelRegistry & {
+			authStorage: Parameters<typeof recordProviderAuthHealth>[0];
+			getAvailable: () => Model[];
+			getAll: () => Model[];
+			hasConfiguredProviderAuth: (provider: string) => boolean;
+			getDiscoverableProviders: () => string[];
+			getProviderDiscoveryState: () => undefined;
+			getApiKeyForProvider: (provider: string) => Promise<string | undefined>;
+		};
+		registry.authStorage = authStorage;
+		registry.getAvailable = () => models;
+		registry.getAll = () => models;
+		registry.hasConfiguredProviderAuth = provider =>
+			provider === "provider-normal" || provider === "provider-fail" || provider === "local-llama";
+		registry.getDiscoverableProviders = () => ["local-llama"];
+		registry.getProviderDiscoveryState = () => undefined;
+		registry.getApiKeyForProvider = async provider => {
+			if (provider === "local-llama") return kNoAuth;
+			if (provider === "provider-normal" || provider === "provider-fail") return "key";
+			return undefined;
+		};
+		recordProviderAuthHealth(authStorage, "provider-normal", "valid");
+		recordProviderAuthHealth(authStorage, "provider-fail", "invalid");
+
+		const selector = createSelector(() => {}, { rolesFirst: true, registry });
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+
+		const renderRaw = (): string[] => {
+			setThemeInstance(testTheme);
+			return selector.render(110);
+		};
+		const splitRail = (rawLine: string): { rail: string; content: string } | undefined => {
+			const separator = rawLine.indexOf("│");
+			if (separator < 0) return undefined;
+			return { rail: rawLine.slice(0, separator), content: rawLine.slice(separator + 1) };
+		};
+		const railFor = (label: string): string => {
+			const line = renderRaw().find(candidate => {
+				const rail = splitRail(candidate)?.rail;
+				return rail !== undefined && Bun.stripANSI(rail).includes(label);
+			});
+			expect(line).toBeDefined();
+			const rail = splitRail(line!)!.rail;
+			return rail.slice(0, rail.indexOf(label) + label.length);
+		};
+		const modelRowFor = (id: string): string => {
+			const line = renderRaw().find(candidate => {
+				const content = splitRail(candidate)?.content;
+				if (content === undefined) return false;
+				const plain = Bun.stripANSI(content);
+				return plain.includes(id) && !plain.includes("Model Name:");
+			});
+			expect(line).toBeDefined();
+			return splitRail(line!)!.content;
+		};
+		const previewProvider = async (label: string): Promise<void> => {
+			for (let step = 0; step < 24; step++) {
+				const rendered = normalizeRenderedText(renderRaw().join("\n"));
+				if (rendered.includes(`Models · ${label} ·`)) return;
+				selector.handleInput("\x1b[B");
+				await Bun.sleep(0);
+			}
+			throw new Error(`Did not preview provider ${label}`);
+		};
+		const selectedModelId = (ids: readonly string[]): string | undefined => {
+			for (const line of renderRaw()) {
+				const content = splitRail(line)?.content;
+				if (content === undefined) continue;
+				const plain = Bun.stripANSI(content);
+				if (!plain.includes(theme.nav.cursor)) continue;
+				const id = ids.find(candidate => plain.includes(candidate));
+				if (id) return id;
+			}
+			return undefined;
+		};
+
+		// Initial Browse render: configured credentialless local provider without model
+		// candidates and an invalid-auth provider with catalog models are both dim.
+		expect(railFor("PROVIDER NORMAL")).not.toContain(dimAnsi);
+		expect(railFor("PROVIDER FAIL")).toContain(dimAnsi);
+		expect(railFor("LOCAL LLAMA")).toContain(dimAnsi);
+
+		selector.handleInput("\x1b[D");
+		await previewProvider("PROVIDER FAIL");
+		expect(railFor("PROVIDER FAIL")).toContain(dimAnsi);
+		expect(railFor("PROVIDER NORMAL")).not.toContain(dimAnsi);
+		expect(railFor("LOCAL LLAMA")).toContain(dimAnsi);
+		expect(modelRowFor("failed-model")).toContain(dimAnsi);
+		expect(modelRowFor("failed-alternate")).toContain(dimAnsi);
+
+		// Moving the content cursor onto and between failed-auth models keeps their dim
+		// styling while the provider rail row stays dim as the cursor moves.
+		selector.handleInput("\x1b[C");
+		await Bun.sleep(10);
+		const firstFailedSelection = selectedModelId(["failed-model", "failed-alternate"]);
+		expect(firstFailedSelection).toBeDefined();
+		expect(modelRowFor(firstFailedSelection!)).toContain(dimAnsi);
+		selector.handleInput("\x1b[B");
+		await Bun.sleep(0);
+		const secondFailedSelection = selectedModelId(["failed-model", "failed-alternate"]);
+		expect(secondFailedSelection).toBeDefined();
+		expect(secondFailedSelection).not.toBe(firstFailedSelection);
+		expect(modelRowFor("failed-model")).toContain(dimAnsi);
+		expect(modelRowFor("failed-alternate")).toContain(dimAnsi);
+		expect(railFor("PROVIDER FAIL")).toContain(dimAnsi);
+
+		selector.handleInput("\x1b[D");
+		await Bun.sleep(0);
+		await previewProvider("LOCAL LLAMA");
+		expect(railFor("LOCAL LLAMA")).toContain(dimAnsi);
+		expect(railFor("PROVIDER FAIL")).toContain(dimAnsi);
+		expect(railFor("PROVIDER NORMAL")).not.toContain(dimAnsi);
+
+		await previewProvider("PROVIDER NORMAL");
+		expect(railFor("PROVIDER NORMAL")).not.toContain(dimAnsi);
+		expect(railFor("PROVIDER FAIL")).toContain(dimAnsi);
+		expect(railFor("LOCAL LLAMA")).toContain(dimAnsi);
+		expect(modelRowFor("normal-model")).not.toContain(dimAnsi);
+		expect(modelRowFor("normal-alternate")).not.toContain(dimAnsi);
+
+		selector.handleInput("\x1b[C");
+		await Bun.sleep(10);
+		const firstNormalSelection = selectedModelId(["normal-model", "normal-alternate"]);
+		expect(firstNormalSelection).toBeDefined();
+		expect(modelRowFor(firstNormalSelection!)).not.toContain(dimAnsi);
+		selector.handleInput("\x1b[B");
+		await Bun.sleep(0);
+		expect(modelRowFor("normal-model")).not.toContain(dimAnsi);
+		expect(modelRowFor("normal-alternate")).not.toContain(dimAnsi);
 		selector.dispose();
 	});
 });

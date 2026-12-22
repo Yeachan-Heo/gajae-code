@@ -6,8 +6,9 @@ Existing design system: keep the composer borders, preset landing, shared Input
 and GJC role badges. `/model` starts focused on the Roles list. At 90 cells
 and above, Left focuses Browse, Up/Down preview categories and providers,
 and Right or Enter returns to the content without applying a selection.
-Show one navigation cursor; distinguish the active category by color alone
-when the list owns focus. Presets and F2 share the grouped preset catalog.
+Show one navigation cursor; emphasize the active category in bold when the
+list owns focus. Tab and Shift+Tab follow the displayed order, including
+Presets. Keep the target role and slot above the model picker. Presets and F2 share the grouped preset catalog.
 Use normal foreground for available entries, dim for unavailable entries,
 and retain status markers on focus. Keep the frame height stable across
 categories, window each pane independently and pad short lists. Recompute

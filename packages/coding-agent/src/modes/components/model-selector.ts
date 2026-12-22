@@ -1385,7 +1385,8 @@ export class ModelSelectorComponent extends Container {
 		if (!this.#temporaryOnly) {
 			this.#providers[0] = { id: ALL_TAB, label: "All models" };
 			this.#providers.unshift({ id: ROLES_TAB, label: "Roles" });
-			this.#providers.push({ id: RECENT_TAB, label: "Recent" });
+			if (this.#rolesFirst) this.#providers.splice(2, 0, { id: RECENT_TAB, label: "Recent" });
+			else this.#providers.push({ id: RECENT_TAB, label: "Recent" });
 		}
 		const activeIndex = this.#providers.findIndex(tab => tab.id === activeTabId);
 		this.#activeTabIndex =
@@ -1472,7 +1473,10 @@ export class ModelSelectorComponent extends Container {
 		this.#headerContainer.addChild({
 			invalidate() {},
 			render: width => {
-				const pickingRole = this.#assigningRole ?? this.#roleEditRequest?.role.name;
+				const pickingRole =
+					this.#getActiveTabId() === ROLES_TAB
+						? undefined
+						: (this.#assigningRole ?? this.#roleEditRequest?.role.name);
 				const displayedPickingRole = pickingRole ? cleanRoleText(pickingRole) : undefined;
 				const title = displayedPickingRole
 					? `Assign ${displayedPickingRole}`
@@ -1481,6 +1485,15 @@ export class ModelSelectorComponent extends Container {
 						: "Models";
 				const presetLabel = this.#getActivePresetLabel();
 				const preset = presetLabel ? ` · Preset: ${presetLabel}` : "";
+				if (displayedPickingRole && this.#rolesFirst) {
+					const index = this.#roleEditRequest?.index ?? 0;
+					const slot =
+						index === 0 ? "primary model" : `${pickingRole === "image" ? "alternative" : "retry"} ${index}`;
+					return [
+						truncateToWidth(`${theme.bold(theme.fg("accent", title))} · ${slot}`, width),
+						truncateToWidth(`${this.#getActiveTab().label}${theme.fg("dim", preset)}`, width),
+					];
+				}
 				return [
 					truncateToWidth(
 						`${theme.fg("accent", title)} · ${this.#getActiveTab().label} · Tab next category${theme.fg("dim", preset)}`,
@@ -1571,7 +1584,7 @@ export class ModelSelectorComponent extends Container {
 			? [theme.fg("warning", truncateToWidth("Showing models from --models scope", bodyWidth))]
 			: [];
 		const browseHintLines = this.#browseFocused
-			? this.#wrapHintText("↑↓ preview · →/Enter open · Tab category · F2 presets · Esc back", bodyWidth)
+			? this.#wrapHintText("↑↓ preview · →/Enter open · Tab/Shift+Tab next/prev · F2 presets · Esc back", bodyWidth)
 			: [];
 		let body: string[];
 
@@ -1581,10 +1594,7 @@ export class ModelSelectorComponent extends Container {
 			const paneLines = this.#renderPresetPane(bodyWidth, paneHeight);
 			body = [...this.#padPaneLines(paneLines, paneHeight, bodyWidth), ...frameFooter];
 		} else {
-			const headerLines = this.#headerContainer
-				.render(bodyWidth)
-				.slice(0, 1)
-				.map(line => truncateToWidth(line, bodyWidth));
+			const headerLines = this.#headerContainer.render(bodyWidth).map(line => truncateToWidth(line, bodyWidth));
 			if (headerLines.length === 0) headerLines.push("");
 
 			if (this.#getActiveTabId() === ROLES_TAB) {
@@ -1645,7 +1655,7 @@ export class ModelSelectorComponent extends Container {
 	#renderModelHintLines(width: number): string[] {
 		const picking = this.#assigningRole || this.#roleEditRequest;
 		const tokens = [
-			...(this.#wideBrowser ? ["← Browse", "Tab next category"] : ["←/→ category"]),
+			...(this.#wideBrowser ? ["← Browse", "Tab/Shift+Tab next/prev"] : ["←/→ category"]),
 			"↑↓ move",
 			"Enter assign",
 			`Esc ${picking ? "back" : "cancel"}`,
@@ -1704,7 +1714,8 @@ export class ModelSelectorComponent extends Container {
 			const active = entry.index === activeIndex;
 			const cursor = active && this.#browseFocused ? theme.fg("accent", "› ") : "  ";
 			const labelColor = !entry.available ? "dim" : active ? "accent" : "text";
-			lines.push(`${cursor}${theme.fg(labelColor, truncateToWidth(entry.label, 17))}`);
+			const label = theme.fg(labelColor, truncateToWidth(entry.label, 17));
+			lines.push(`${cursor}${active ? theme.bold(label) : label}`);
 		}
 		while (lines.length < visibleHeight) lines.push("");
 		return lines;
@@ -1839,7 +1850,7 @@ export class ModelSelectorComponent extends Container {
 
 	#renderRoleHintLines(width: number, image: boolean): string[] {
 		const tokens = [
-			...(this.#wideBrowser ? ["← Browse", "Tab next category"] : ["←/→ category"]),
+			...(this.#wideBrowser ? ["← Browse", "Tab/Shift+Tab next/prev"] : ["←/→ category"]),
 			"↑↓ move",
 			"Enter pick",
 			image ? "f add alternative" : "f add retry",
@@ -2338,11 +2349,13 @@ export class ModelSelectorComponent extends Container {
 		return this.#allModels.some(item => mruIndex.has(item.selector));
 	}
 
-	#isProviderBrowseAvailable(providerId: string): boolean {
-		if (this.#allModels.some(item => item.provider === providerId)) return true;
-		const state = this.#resolveProviderAuthState(providerId);
-		// "checking" is unknown rather than unavailable; do not dim it as unusable.
-		return state === "valid" || state === "checking" || state === "configured";
+	#providerDisplayState(providerId: string): ProviderAuthState {
+		const auth = this.#resolveProviderAuthState(providerId);
+		if (auth !== "valid" && auth !== "configured") return auth;
+		const discovery = this.#modelRegistry.getProviderDiscoveryState?.(providerId);
+		if (discovery?.status === "unavailable" || discovery?.status === "unauthenticated") return "invalid";
+		// Keyless local providers count as configured even without a running service.
+		return this.#allModels.some(item => item.provider === providerId) ? "valid" : "none";
 	}
 
 	#browseItems(): { label: string; tab: number | "presets"; available: boolean }[] {
@@ -2364,10 +2377,11 @@ export class ModelSelectorComponent extends Container {
 		for (let index = 0; index < this.#providers.length; index++) {
 			const provider = this.#providers[index];
 			if (!provider?.providerId) continue;
+			const state = this.#providerDisplayState(provider.providerId);
 			items.push({
-				label: provider.label,
+				label: `${provider.label}${state === "checking" ? "…" : ""}`,
 				tab: index,
-				available: this.#isProviderBrowseAvailable(provider.providerId),
+				available: state === "valid",
 			});
 		}
 		return items;
@@ -3625,7 +3639,7 @@ export class ModelSelectorComponent extends Container {
 		}
 		tokens.push("↑↓ move");
 		if (this.#rolesFirst && this.#wideBrowser && row?.kind !== "group") tokens.push("← Browse");
-		tokens.push("Tab browse", "Type to search", "Esc back");
+		tokens.push(this.#wideBrowser ? "Tab/Shift+Tab next/prev" : "Tab browse", "Type to search", "Esc back");
 		return this.#wrapHintText(tokens.join(" · "), width);
 	}
 
@@ -3789,6 +3803,15 @@ export class ModelSelectorComponent extends Container {
 		const endIndex = Math.min(startIndex + maxVisible, visibleItems.length);
 
 		const showProvider = !this.#getActiveProviderId();
+		const providerDimState = new Map<string, { dimmed: boolean; checking: boolean }>();
+		const getProviderDimState = (providerId: string): { dimmed: boolean; checking: boolean } => {
+			const cached = providerDimState.get(providerId);
+			if (cached) return cached;
+			const auth = this.#providerDisplayState(providerId);
+			const state = { dimmed: auth !== "valid", checking: auth === "checking" };
+			providerDimState.set(providerId, state);
+			return state;
+		};
 
 		// Show visible slice of filtered models
 		for (let i = startIndex; i < endIndex; i++) {
@@ -3798,6 +3821,7 @@ export class ModelSelectorComponent extends Container {
 			const providerItem = isCanonicalTab ? undefined : (item as ModelItem);
 
 			const isSelected = i === this.#selectedIndex && !this.#browseFocused;
+			const providerDim = getProviderDimState(item.model.provider);
 
 			// Build role badges (inverted: color as background, black text)
 			const roleBadgeTokens: string[] = [];
@@ -3859,7 +3883,18 @@ export class ModelSelectorComponent extends Container {
 			const badgeText = roleBadgeTokens.length > 0 ? ` ${roleBadgeTokens.join(" ")}` : "";
 
 			let line = "";
-			if (isSelected) {
+			if (providerDim.dimmed) {
+				const prefix = isSelected ? theme.fg("accent", `${theme.nav.cursor} `) : "  ";
+				let content = isCanonicalTab
+					? `${item.id} [${canonicalItem?.variantCount ?? 0}] -> ${item.model.provider}/${item.model.id}${badgeText}`
+					: showProvider
+						? `${providerItem?.provider ?? ""}/${providerItem?.id ?? item.id}${badgeText}`
+						: `${item.id}${badgeText}`;
+				if (this.#currentModel && modelsAreEqual(this.#currentModel, item.model)) content += " · current";
+				if (this.#pinnedCompare && modelsAreEqual(this.#pinnedCompare, item.model)) content += " · pinned";
+				if (providerDim.checking) content += " …";
+				line = `${prefix}${theme.fg("dim", content)}`;
+			} else if (isSelected) {
 				const prefix = theme.fg("accent", `${theme.nav.cursor} `);
 				if (isCanonicalTab) {
 					const variants = theme.fg("dim", ` [${canonicalItem?.variantCount ?? 0}]`);
@@ -3885,10 +3920,12 @@ export class ModelSelectorComponent extends Container {
 				}
 			}
 
-			if (this.#currentModel && modelsAreEqual(this.#currentModel, item.model))
-				line += theme.fg("success", " · current");
-			if (this.#pinnedCompare && modelsAreEqual(this.#pinnedCompare, item.model)) {
-				line += theme.fg("dim", " · pinned");
+			if (!providerDim.dimmed) {
+				if (this.#currentModel && modelsAreEqual(this.#currentModel, item.model))
+					line += theme.fg("success", " · current");
+				if (this.#pinnedCompare && modelsAreEqual(this.#pinnedCompare, item.model)) {
+					line += theme.fg("dim", " · pinned");
+				}
 			}
 			this.#listContainer.addChild({ invalidate() {}, render: width => [truncateToWidth(line, width)] });
 		}
@@ -4216,7 +4253,6 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#handleBrowseRailInput(keyData: string): boolean {
-		if (matchesKey(keyData, "tab") || matchesKey(keyData, "shift+tab")) return false;
 		const bindings = getKeybindings();
 		if (matchesKey(keyData, "escape")) {
 			this.#browseFocused = false;
@@ -4295,6 +4331,18 @@ export class ModelSelectorComponent extends Container {
 		const canBrowse = this.#canFocusBrowseRail();
 		if (canBrowse && !this.#browseFocused && this.#viewMode === "models" && matchesKey(keyData, "right")) return;
 		if (!canBrowse) this.#browseFocused = false;
+		if (
+			canBrowse &&
+			this.#newRoleName === undefined &&
+			!this.#presetScopeMenuOpen &&
+			(matchesKey(keyData, "tab") || matchesKey(keyData, "shift+tab"))
+		) {
+			const openContent = !this.#browseFocused;
+			this.#browseFocused = true;
+			this.#previewBrowseItem(this.#browseIndex() + (matchesKey(keyData, "tab") ? 1 : -1));
+			if (openContent) this.#focusBrowseContent();
+			return;
+		}
 		if (canBrowse && this.#browseFocused) {
 			if (this.#handleBrowseRailInput(keyData)) return;
 		} else if (
