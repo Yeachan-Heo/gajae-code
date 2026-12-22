@@ -546,6 +546,56 @@ describe("tool completion compacts the pinned TUI", () => {
 	}
 
 	for (const isProcessTerminal of [false, true]) {
+		for (const intermediate of [false, true]) {
+			it(`preserves chat when IRC grows vertically during deferral (process=${isProcessTerminal}, intermediate=${intermediate})`, async () => {
+				const terminal = new VirtualTerminal(100, 24, { isProcessTerminal });
+				const tui = new TUI(terminal);
+				const chat = new Container();
+				const ledger = new IrcObservationLedger();
+				const split = new IrcSplitViewComponent(chat, ledger, sidebarTheme);
+				split.setVisible(true);
+				const history = Array.from({ length: 36 }, (_, i) => `chat-${i}`);
+				const tool = new ToolExecutionComponent("bash", { command: "printf output" }, {}, undefined, tui);
+				chat.addChild(fixed(history));
+				chat.addChild(tool);
+				const footer = fixed(["editor", "footer"]);
+				tui.addChild(split);
+				tui.addChild(footer);
+				tui.setBottomPinnedComponent(footer);
+				const tokens = () => plain(terminal.getScrollBuffer()).flatMap(row => row.match(/chat-\d+/g) ?? []);
+				try {
+					tui.start();
+					await terminal.waitForRender();
+					expect(tokens()).toEqual(history);
+					for (let i = 0; i < 30; i++)
+						ledger.observe(
+							{
+								observationId: `irc-${i}`,
+								kind: "incoming",
+								from: "alice",
+								to: "bob",
+								text: `line ${i}`,
+								timestamp: i + 1,
+							},
+							false,
+						);
+					if (intermediate) {
+						tool.updateResult({ content: [{ type: "text", text: "partial\n".repeat(30) }] }, true);
+						tui.requestRender();
+						await terminal.waitForRender();
+						expect(tokens()).toEqual(history);
+					}
+					chat.addChild(fixed(["chat-36"]));
+					tui.requestRender();
+					await terminal.waitForRender();
+					expect(split.render(100).length).toBeGreaterThan(40);
+					expect(tokens()).toEqual([...history, "chat-36"]);
+				} finally {
+					tool.dispose();
+					tui.stop();
+				}
+			});
+		}
 		for (const transition of ["stay-open", "close", "close-on-completion"]) {
 			it(`preserves wrapped history across live IRC reflow and settlement (${transition}, process=${isProcessTerminal})`, async () => {
 				const width = 100;

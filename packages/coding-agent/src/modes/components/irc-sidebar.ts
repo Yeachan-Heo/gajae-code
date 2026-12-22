@@ -369,10 +369,16 @@ export class IrcSplitViewComponent implements ViewportAnchorProvider {
 				lines,
 				anchors,
 				laneWidth: leftWidth,
-				preview: { start, compact, rewind: Math.min(start, preceding) },
+				lanePadding: leftOffset,
+				preview: {
+					start,
+					compact,
+					rewind: Math.min(start, preceding),
+					paddingDelta: Math.max(0, preceding - leftRender.preview.start) - leftOffset,
+				},
 			};
 		}
-		return { lines, anchors, laneWidth: leftWidth };
+		return { lines, anchors, laneWidth: leftWidth, lanePadding: leftOffset };
 	}
 	invalidate(): void {
 		this.leftPane.invalidate?.();

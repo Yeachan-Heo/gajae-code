@@ -412,7 +412,9 @@ export interface ViewportAnchorRender {
 	anchors: Array<ViewportAnchorRow | null>;
 	/** Live suffix and its compact replacement. A bottom-aligned side pane
 	 * may need to recompose some preceding rows without changing their left lane. */
-	preview?: { start: number; compact: string[]; rewind?: number };
+	preview?: { start: number; compact: string[]; rewind?: number; paddingDelta?: number };
+	/** Rows above a bottom-aligned transcript when the adjacent pane is taller. */
+	lanePadding?: number;
 	/** Available even if the final tool settles in the same frame as a pane toggle. */
 	laneWidth?: number;
 }
@@ -811,6 +813,7 @@ export class Container implements ViewportAnchorProvider {
 					start: preview?.start ?? lines.length + rendered.preview.start,
 					compact: preview ? preview.compact.concat(rendered.preview.compact) : rendered.preview.compact,
 					rewind: preview?.rewind ?? rendered.preview.rewind,
+					paddingDelta: preview?.paddingDelta ?? rendered.preview.paddingDelta,
 				};
 				if (child.deferTranscriptResult) {
 					pending ??= [];
@@ -1329,6 +1332,7 @@ export class TUI extends Container {
 	#livePreviewStart: number | undefined;
 	#liveLaneWidth: number | undefined;
 	#liveLaneOffset = 0;
+	#liveLanePadding = 0;
 	#partialLaneRow: { row: number; prefix: string } | undefined;
 	#foldedHistory: LaneHistory | undefined;
 	#manualViewportTop: number | undefined;
@@ -5576,7 +5580,8 @@ export class TUI extends Container {
 		let unsettledLiveTailStart: number | null = null;
 		let preview: ViewportAnchorRender["preview"];
 		let previewEnd = 0;
-		let laneOffset = this.#liveLaneOffset;
+		let laneOffset = this.#liveLaneOffset - this.#liveLanePadding;
+		let lanePadding = 0;
 		let laneWidth = width;
 		const anchorRenderFailureCountBefore = viewportAnchorRenderFailureCount;
 		for (let childIndex = 0; childIndex < this.children.length; childIndex++) {
@@ -5621,16 +5626,18 @@ export class TUI extends Container {
 			const childStart = renderedLines.length;
 			if (rendered.laneWidth !== undefined) {
 				laneWidth = rendered.laneWidth;
-				laneOffset = childStart + (reusedAnchor?.lines.length ?? 0);
+				lanePadding = rendered.lanePadding ?? 0;
+				laneOffset = childStart + (reusedAnchor?.lines.length ?? 0) + (rendered.lanePadding ?? 0);
 			}
 			if (rendered.preview && (!hasStickySuffix || childIndex < pinnedChildIndex)) {
 				const offset = childStart + (reusedAnchor?.lines.length ?? 0);
-				if (!preview) laneOffset = offset;
+				if (!preview) laneOffset = offset + (rendered.lanePadding ?? 0);
 				previewEnd = offset + safeLines.length;
 				preview = {
 					start: preview?.start ?? offset + rendered.preview.start,
 					compact: preview ? preview.compact.concat(rendered.preview.compact) : rendered.preview.compact,
 					rewind: preview?.rewind ?? rendered.preview.rewind,
+					paddingDelta: preview?.paddingDelta ?? rendered.preview.paddingDelta,
 				};
 			}
 			if (
@@ -5782,7 +5789,7 @@ export class TUI extends Container {
 				// Changing the IRC lane rewraps the same transcript without a
 				// terminal resize. Translate the frontier in both directions;
 				// a longer wrapped prefix is not newly appended output.
-				const laneChanged = this.#liveLaneWidth !== laneWidth;
+				const laneChanged = this.#liveLaneWidth !== laneWidth || this.#liveLanePadding !== lanePadding;
 				if (laneChanged) {
 					// Match only the previously admitted left-lane text. Rows below
 					// that boundary can wrap independently, and the IRC column is not
@@ -5791,7 +5798,12 @@ export class TUI extends Container {
 					const partial = this.#partialLaneRow;
 					this.#partialLaneRow = undefined;
 					const previousOffset = widthChanged ? 0 : this.#liveLaneOffset;
-					if (oldTop > previousOffset || partial) {
+					if (oldTop <= previousOffset && !partial) {
+						if (this.#liveLanePadding !== lanePadding) {
+							this.#liveTailBaselineViewportTop = laneOffset;
+							this.#nativeScrollbackViewportTop = laneOffset;
+						}
+					} else {
 						const previous = this.#latestRaw.length
 							? this.#latestRaw
 							: restartViewportRepaintPending
@@ -5820,7 +5832,7 @@ export class TUI extends Container {
 				if (this.#foldedHistory && removed !== 0 && !laneChanged) {
 					const { rows, top, width: oldWidth } = this.#foldedHistory;
 					let shared = 0;
-					if (oldWidth === laneWidth) {
+					if (oldWidth === laneWidth && this.#foldedHistory.offset === laneOffset) {
 						while (shared < top && shared < prefix && rows[shared] === newLines[shared]) shared++;
 					} else {
 						const mapped = mapLaneHistory(this.#foldedHistory, {
@@ -5842,6 +5854,7 @@ export class TUI extends Container {
 			this.#livePreviewStart = preview?.start;
 			this.#liveLaneWidth = laneWidth;
 			this.#liveLaneOffset = laneOffset;
+			this.#liveLanePadding = lanePadding;
 			// A growing preview must not cover rows that are not yet in terminal
 			// history. Reserve a row per running tool, never a screenful
 			// of temporary output that would strand spacers on contraction.
@@ -5857,6 +5870,20 @@ export class TUI extends Container {
 				const count = previewEnd - start;
 				newLines.splice(start, count, ...preview.compact);
 				sourceTranscriptLineCount -= count - preview.compact.length;
+				// Bottom alignment can add padding when the live card shrinks.
+				// Keep the admitted prefix in the coordinates of the actual frame.
+				const delta = preview.paddingDelta ?? 0;
+				if (delta) {
+					this.#liveLaneOffset += delta;
+					this.#liveLanePadding += delta;
+					preview.start += delta;
+					this.#livePreviewStart = preview.start;
+					if (wasLiveTailActive) {
+						this.#liveTailBaselineViewportTop += delta;
+						this.#nativeScrollbackViewportTop += delta;
+						if (this.#partialLaneRow) this.#partialLaneRow.row += delta;
+					}
+				}
 			}
 			if (hasStickySuffix && height > 0 && this.#manualViewportTop === undefined) {
 				// Rebuilds start at their new transcript frontier. Forced redraws use the
