@@ -644,6 +644,19 @@ mod unix {
 		Ok(Some(ExistingTarget { stat: current, uid: current.st_uid, gid: current.st_gid, acl }))
 	}
 
+	/// A Linux volume without `renameat2` flags answers `EINVAL`, an old kernel
+	/// `ENOSYS`; both mean what macOS reports as `ENOTSUP`.
+	#[cfg(target_os = "linux")]
+	fn rename_flags_error() -> ConfineError {
+		let err = io::Error::last_os_error();
+		match err.raw_os_error() {
+			Some(libc::EINVAL | libc::ENOSYS) => {
+				ConfineError::Io(io::Error::from_raw_os_error(libc::ENOTSUP))
+			},
+			_ => classify(err),
+		}
+	}
+
 	#[cfg(target_os = "linux")]
 	fn rename_noreplace(dir: &Fd, from: &CString, to: &CString) -> Result<(), ConfineError> {
 		// SAFETY: dir is live and both names are NUL-terminated entries of it.
@@ -651,7 +664,7 @@ mod unix {
 			libc::renameat2(dir.0, from.as_ptr(), dir.0, to.as_ptr(), libc::RENAME_NOREPLACE)
 		} != 0
 		{
-			return Err(last_os_error());
+			return Err(rename_flags_error());
 		}
 		Ok(())
 	}
@@ -662,7 +675,7 @@ mod unix {
 		if unsafe { libc::renameat2(dir.0, from.as_ptr(), dir.0, to.as_ptr(), libc::RENAME_EXCHANGE) }
 			!= 0
 		{
-			return Err(last_os_error());
+			return Err(rename_flags_error());
 		}
 		Ok(())
 	}
@@ -763,7 +776,7 @@ mod unix {
 		}
 		if !names_file(dir, tmp, staged_id) {
 			// A later save landed before the swap and was moved to the staging name.
-			// Put the newest file back at the destination; both are kept.
+			// Put it back at the destination; both files are kept.
 			let _ = rename_exchange(dir, tmp, leaf);
 			return Err(indeterminate());
 		}

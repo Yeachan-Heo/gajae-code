@@ -386,20 +386,20 @@ mod macos {
 				if pid == own {
 					continue;
 				}
-				let Some(identity) = identity(pid) else {
+				let Some(checked) = identity(pid) else {
 					// The process vanished or its identity is unavailable. A child it
 					// forked after the snapshot may still be confined, so this pass
 					// cannot prove the session is clean.
 					incomplete = true;
 					continue;
 				};
-				if identity.exited {
+				if checked.exited {
 					// It may have forked a confined child after the snapshot, which only
 					// the next pass lists. One seen exited before has no such child.
 					incomplete |= seen_exited.insert(pid);
 					continue;
 				}
-				if identity.uid != uid {
+				if checked.uid != uid {
 					continue;
 				}
 				let Some(is_confined) = confined(pid) else {
@@ -407,10 +407,14 @@ mod macos {
 					continue;
 				};
 				if !is_confined {
+					// `sandbox_check` also denies both paths for a process that has exited, so
+					// the verdict counts only while the pid still names the process checked. A
+					// confined one that forked and then exited leaves a child for the next pass.
+					incomplete |= identity(pid) != Some(checked);
 					continue;
 				}
 				found = true;
-				if kill(pid, identity)? {
+				if kill(pid, checked)? {
 					killed += 1;
 				}
 			}
@@ -669,6 +673,35 @@ mod tests {
 		)
 		.expect("a lasting zombie does not fail the sweep");
 		assert_eq!(killed, 1);
+	}
+
+	#[test]
+	fn a_process_that_exits_before_its_profile_check_forces_another_pass() {
+		// SAFETY: getpid and getuid cannot fail.
+		let (own, uid) = unsafe { (libc::getpid(), libc::getuid()) };
+		let (parent, child) = (own + 1, own + 2);
+		let mut snapshots = vec![vec![parent], vec![parent, child]].into_iter();
+		let mut parent_reads = 0;
+		let killed = kill_sweep(
+			|| Ok(snapshots.next().unwrap_or_else(|| vec![parent])),
+			|pid| {
+				if pid == parent {
+					parent_reads += 1;
+				}
+				let exited = pid == parent && parent_reads > 1;
+				Some(ProcessIdentity { pid, uid, version: 7, exited })
+			},
+			// An exited process reads as denied both paths, like an unrelated sandbox.
+			|pid| Some(pid == child),
+			|pid, _| {
+				assert_eq!(pid, child);
+				Ok(true)
+			},
+			own,
+			uid,
+		)
+		.expect("the sweep completes");
+		assert_eq!(killed, 1, "the child forked before the exit must be killed");
 	}
 
 	#[test]
