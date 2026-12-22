@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import telegramDaemonGenerationManifest from "./telegram-daemon-generation-manifest.json" with { type: "json" };
-import { describeTasks, expandWithDependents, isDarwinArm64TabWorkerSmokePath, isPackageTestPath, isSchemaContractPath, isTelegramDaemonGenerationGuardFile, isWindowsSessionPathRegressionPath, loadBuildInventory, needsDarwinArm64TabWorkerSmoke, needsTelegramDaemonGenerationGuard, needsWindowsSessionPathRegression, normalizeChangedPaths, omittedPackageTestPaths, packageScriptCommand, planFullTasks, planTargetedTasks, planTasks, requiresCargoWorkspaceEmergency, resolvePackageCwd, runCommand, validateAffectedAggregate, type AffectedAggregateResults, type CargoInventoryUnit, type WorkspacePackage } from "./ci-dev-affected";
+import { batchTaskShards, describeTasks, estimateTaskCost, expandWithDependents, isDarwinArm64TabWorkerSmokePath, isPackageTestPath, isSchemaContractPath, isTelegramDaemonGenerationGuardFile, isWindowsSessionPathRegressionPath, loadBuildInventory, matrixBatchIdentity, needsDarwinArm64TabWorkerSmoke, needsTelegramDaemonGenerationGuard, needsWindowsSessionPathRegression, normalizeChangedPaths, omittedPackageTestPaths, packageScriptCommand, planFullTasks, planTargetedTasks, planTasks, requiresCargoWorkspaceEmergency, resolvePackageCwd, runCommand, runCommandWithTimeout, taskTimeoutMinutes, validateAffectedAggregate, type AffectedAggregateResults, type CargoInventoryUnit, type TaskMatrixEntry, type WorkspacePackage } from "./ci-dev-affected";
 import fc from "fast-check";
 import { enumerateTestFiles } from "./run-bun-test-files";
 import {
@@ -203,11 +203,17 @@ describe("dev-ci canonical-plan workflow contract", () => {
 		expect(workflow).toContain("contains(needs.affected-plan.outputs.changed_paths, 'packages/natives/test/path-identity-windows.test.ts')");
 		expect(workflow).toContain("contains(needs.affected-plan.outputs.changed_paths, 'packages/natives/native/index.js')");
 		expect(workflow).not.toContain("pull_request_target");
-		expect(workflow).not.toContain("github.run_attempt");
+		const evidenceProducerBlock = workflow.slice(workflow.indexOf("  affected-evidence-producer:\n"), workflow.indexOf("\n  affected:\n"));
+		expect(evidenceProducerBlock).not.toContain("github.run_attempt");
+		expect(workflow).toContain("github.run_attempt");
 		expect(workflow).toContain("artifact_digest");
 		expect(workflow).toContain("remains a required producer audit binding");
 		expect(workflow).not.toContain("continue-on-error");
-		const protectedJob = workflow.slice(workflow.indexOf("  affected:\n"), workflow.indexOf("\n  gjc-state-gates-matrix:"));
+		const protectedJobStart = workflow.indexOf("  affected:\n");
+		const protectedJobEnd = workflow.indexOf("\n  gjc-state-gates-relevance:", protectedJobStart);
+		expect(protectedJobStart).toBeGreaterThan(-1);
+		expect(protectedJobEnd).toBeGreaterThan(protectedJobStart);
+		const protectedJob = workflow.slice(protectedJobStart, protectedJobEnd);
 		expect(protectedJob).toContain(
 			"if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.head_sha != '') && !(github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null) }}",
 		);
@@ -242,7 +248,9 @@ describe("dev-ci canonical-plan workflow contract", () => {
 		expect(workflow).toContain("Write immutable Darwin smoke receipt");
 		expect(workflow).toContain("dev-affected-darwin-receipt-${{ github.run_id }}");
 		const darwinReceiptUploadStart = workflow.indexOf("      - name: Upload Darwin smoke receipt");
-		const darwinReceiptUploadEnd = workflow.indexOf("\n\n  # One shard", darwinReceiptUploadStart);
+		const darwinReceiptUploadEnd = workflow.indexOf("\n\n  # Same-class batches", darwinReceiptUploadStart);
+		expect(darwinReceiptUploadStart).toBeGreaterThan(-1);
+		expect(darwinReceiptUploadEnd).toBeGreaterThan(darwinReceiptUploadStart);
 		expect(workflow.slice(darwinReceiptUploadStart, darwinReceiptUploadEnd)).toContain("overwrite: true");
 		expect(workflow).toContain("Download Darwin smoke receipt");
 		expect(workflow).toContain("Validate Darwin smoke receipt");
@@ -349,6 +357,7 @@ describe("dev-ci canonical-plan workflow contract", () => {
 				env: {
 					...process.env,
 					CI_DEV_MATRIX_KEY: undefined,
+					CI_DEV_MATRIX_TASKS: undefined,
 					CI_DEV_MATRIX_RUST: undefined,
 					CI_DEV_MATRIX_NEXTEST: undefined,
 					CI_DEV_MATRIX_NATIVE: undefined,
@@ -636,6 +645,30 @@ describe("runCommand executes package scripts in the target cwd (issue #622)", (
 		expect(exitCode).toBe(3);
 	});
 
+	test("runCommandWithTimeout kills the task process group and reports timeout", async () => {
+		if (process.platform === "win32") return;
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-command-timeout-"));
+		tempDirs.push(tempDir);
+		const childPidFile = path.join(tempDir, "child.pid");
+		const script = `const fs = require("node:fs"); const child = Bun.spawn(["sleep", "60"], { stdio: ["ignore", "ignore", "ignore"] }); fs.writeFileSync(${JSON.stringify(childPidFile)}, String(child.pid)); await Bun.sleep(60000);`;
+		const result = await runCommandWithTimeout([process.execPath, "-e", script], tempDir, 250);
+		expect(result.timedOut).toBe(true);
+		const childPid = Number((await Bun.file(childPidFile).text()).trim());
+		expect(Number.isInteger(childPid)).toBe(true);
+		const deadline = Date.now() + 2_000;
+		let alive = true;
+		while (Date.now() < deadline) {
+			try {
+				process.kill(childPid, 0);
+			} catch {
+				alive = false;
+				break;
+			}
+			await Bun.sleep(20);
+		}
+		expect(alive).toBe(false);
+	});
+
 	test("the legacy `bun --cwd <dir>` form is a false green: exits 0 without running the script", async () => {
 		const { pkgDir, markerPath } = await makePackage();
 		// Spawn the buggy shape directly (captured, so the usage banner does not
@@ -772,6 +805,7 @@ describe("--matrix-json and --task CLI fan-out", () => {
 				CI_DEV_SOURCE_SHA: sourceSha,
 				CI_DEV_MATRIX_IDENTITY: undefined,
 				CI_DEV_MATRIX_KEY: undefined,
+				CI_DEV_MATRIX_TASKS: undefined,
 				CI_DEV_MATRIX_NATIVE: undefined,
 				CI_DEV_MATRIX_NEXTEST: undefined,
 				CI_DEV_MATRIX_RUST: undefined,
@@ -839,10 +873,12 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		expect(line("has_native_build")).toBe("true");
 		expect(line("has_fast_tasks")).toBe("true");
 		expect(line("has_native_tasks")).toBe("true");
-		const fast = JSON.parse(line("matrix_fast") ?? "{}") as { include: Array<{ key: string; slot: number }> };
-		const native = JSON.parse(line("matrix_native_shards") ?? "{}") as { include: Array<{ key: string; slot: number }> };
-		expect(fast.include.some(shard => shard.key === "rust-check")).toBe(true);
-		expect(native.include.every(shard => typeof shard.slot === "number")).toBe(true);
+		type Batch = { key: string; slot: number; tasks: string; keys: string; task_count: number; timeout_minutes: number; native: boolean; rust: boolean; nextest: boolean; identity: string };
+		const fast = JSON.parse(line("matrix_fast") ?? "{}") as { include: Batch[] };
+		const native = JSON.parse(line("matrix_native_shards") ?? "{}") as { include: Batch[] };
+		const batchTasks = (batch: Batch) => JSON.parse(batch.tasks) as Array<{ key: string; identity: string; slot: number }>;
+		expect(fast.include.some(batch => batchTasks(batch).some(task => task.key === "rust-check"))).toBe(true);
+		expect(native.include.every(batch => typeof batch.slot === "number" && batchTasks(batch).every(task => task.key !== "rust-check"))).toBe(true);
 		const build = JSON.parse(line("native_build_matrix") ?? "{}") as { include: Array<{ target: string; addon: string }> };
 		expect(build.include.map(entry => entry.target)).toEqual(["linux-x64-baseline", "linux-x64-modern"]);
 		expect(build.include.map(entry => entry.addon)).toEqual([
@@ -1200,6 +1236,238 @@ describe("--matrix-json and --task CLI fan-out", () => {
 			CI_DEV_SHARD_RECEIPTS: receiptDir,
 		});
 		expect(happy.exitCode).toBe(0);
+	});
+
+	test("--matrix-json emits deterministic cost-balanced batches covering every shard exactly once", async () => {
+		const changed = [
+			"packages/coding-agent/test/core/apply-patch.test.ts",
+			"packages/coding-agent/src/cli.ts",
+			"scripts/ci-dev-affected.ts",
+		].join("\n");
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-affected-batches-"));
+		tempDirs.push(tempDir);
+		const outputFile = path.join(tempDir, "github-output.txt");
+		const secondOutputFile = path.join(tempDir, "github-output-second.txt");
+		const first = await runScript(["--matrix-json"], changed, { GITHUB_OUTPUT: outputFile });
+		expect(first.exitCode).toBe(0);
+		const second = await runScript(["--matrix-json"], changed, { GITHUB_OUTPUT: secondOutputFile });
+		expect(second.exitCode).toBe(0);
+		const firstOutput = await Bun.file(outputFile).text();
+		const secondOutput = await Bun.file(secondOutputFile).text();
+		const outputLine = (source: string, name: string) => source.split("\n").find(line => line.startsWith(`${name}=`))?.slice(name.length + 1) ?? "";
+		expect(outputLine(secondOutput, "matrix_fast")).toBe(outputLine(firstOutput, "matrix_fast"));
+		expect(outputLine(secondOutput, "matrix_native_shards")).toBe(outputLine(firstOutput, "matrix_native_shards"));
+
+		type Batch = {
+			key: string; identity: string; slot: number; description: string; tasks: string; keys: string;
+			task_count: number; native: boolean; rust: boolean; nextest: boolean; timeout_minutes: number;
+		};
+		type BatchTask = { key: string; identity: string; slot: number };
+		const fast = (JSON.parse(outputLine(firstOutput, "matrix_fast")) as { include: Batch[] }).include;
+		const native = (JSON.parse(outputLine(firstOutput, "matrix_native_shards")) as { include: Batch[] }).include;
+		const plan = JSON.parse(await Bun.file(path.join(repoRoot, ".ci-dev-affected-plan.json")).text()) as {
+			tasks: Array<{ key: string; identity: string; capabilities: { rust: boolean; nextest: boolean; nativeConsumer: boolean; nativeProducer: boolean }; phase: string }>;
+		};
+		const expected = plan.tasks.filter(task => !task.capabilities.nativeProducer && task.phase !== "python");
+		const expectedByKey = new Map(expected.map((task, slot) => [task.key, { task, slot }]));
+		expect(fast.length + native.length).toBeGreaterThan(0);
+		const seenKeys = new Set<string>();
+		const seenBatchSlots = new Set<number>();
+		const seenBatchKeys = new Set<string>();
+		for (const [classNative, batches] of [[false, fast], [true, native]] as const) {
+			for (const batch of batches) {
+				expect(batch.native).toBe(classNative);
+				expect(seenBatchSlots.has(batch.slot)).toBe(false); seenBatchSlots.add(batch.slot);
+				expect(seenBatchKeys.has(batch.key)).toBe(false); seenBatchKeys.add(batch.key);
+				const tasks = JSON.parse(batch.tasks) as BatchTask[];
+				expect(tasks.length).toBe(batch.task_count);
+				expect(tasks.length).toBeGreaterThan(0);
+				expect(tasks.length).toBeLessThanOrEqual(4);
+				expect(JSON.parse(batch.keys)).toEqual(tasks.map(task => task.key));
+				expect(matrixBatchIdentity(tasks)).toBe(batch.identity);
+				expect(new Set(tasks.map(task => task.key)).size).toBe(tasks.length);
+				for (const task of tasks) {
+					expect(seenKeys.has(task.key)).toBe(false); seenKeys.add(task.key);
+					const planned = expectedByKey.get(task.key);
+					expect(planned).toBeDefined();
+					expect(task.identity).toBe(planned!.task.identity);
+					expect(task.slot).toBe(planned!.slot);
+					expect(planned!.task.capabilities.nativeConsumer).toBe(classNative);
+				}
+				const plannedTasks = tasks.map(task => expectedByKey.get(task.key)!.task);
+				expect(batch.rust).toBe(plannedTasks.some(task => task.capabilities.rust));
+				expect(batch.nextest).toBe(plannedTasks.some(task => task.capabilities.nextest));
+				expect(batch.timeout_minutes).toBe(Math.min(360, plannedTasks.reduce((sum, task) => sum + taskTimeoutMinutes(task.key), 0)));
+			}
+		}
+		expect(seenKeys.size).toBe(expected.length);
+		expect(seenKeys).toEqual(new Set(expected.map(task => task.key)));
+		expect(native.some(batch => batch.task_count === 4)).toBe(true);
+	});
+
+	test("batchTaskShards balances deterministic per-class batches and preserves root-check timeout", () => {
+		const entry = (key: string, slot: number, native: boolean): TaskMatrixEntry & { slot: number } => ({
+			key, identity: `identity:${key}`, description: key, command: ["true"],
+			native, rust: false, nextest: false, nativeBuild: false, slot,
+		});
+		const entries = [
+			entry("root-check", 0, false),
+			entry("test:@gajae-code/coding-agent:shard-1-of-8", 1, true),
+			entry("test:@gajae-code/coding-agent:shard-2-of-8", 2, true),
+			entry("test:packages/coding-agent/test/a.test.ts", 3, false),
+			entry("test:packages/coding-agent/test/b.test.ts", 4, false),
+			entry("test:packages/coding-agent/test/c.test.ts", 5, false),
+			entry("test:packages/coding-agent/test/d.test.ts", 6, false),
+			entry("test:packages/coding-agent/test/e.test.ts", 7, false),
+			entry("test:packages/coding-agent/test/f.test.ts", 8, false),
+		];
+		const batches = batchTaskShards(entries);
+		const reversed = batchTaskShards([...entries].reverse());
+		expect(batches).toEqual(reversed);
+		const fastTasks = batches.fast.flatMap(batch => JSON.parse(batch.tasks) as Array<{ key: string }>);
+		const nativeTasks = batches.native.flatMap(batch => JSON.parse(batch.tasks) as Array<{ key: string }>);
+		expect(new Set(fastTasks.map(task => task.key))).toEqual(new Set(entries.filter(item => !item.native).map(item => item.key)));
+		expect(new Set(nativeTasks.map(task => task.key))).toEqual(new Set(entries.filter(item => item.native).map(item => item.key)));
+		expect(batches.fast.concat(batches.native).every(batch => {
+			const tasks = JSON.parse(batch.tasks) as Array<{ key: string }>;
+			return tasks.length >= 1 && tasks.length <= 4 && batch.task_count === tasks.length;
+		})).toBe(true);
+		const rootCheckBatch = batches.fast.find(batch => (JSON.parse(batch.keys) as string[]).includes("root-check"));
+		expect(rootCheckBatch?.task_count).toBe(1);
+		expect(rootCheckBatch?.timeout_minutes).toBe(30);
+		expect(taskTimeoutMinutes("root-check")).toBe(30);
+		expect(taskTimeoutMinutes("rust-test")).toBe(90);
+		// Equal-cost tasks fill the minimum number of batches evenly.
+		const equalCost = Array.from({ length: 8 }, (_, index) => entry(`test:packages/equal/t${index}.test.ts`, index, false));
+		const balanced = batchTaskShards(equalCost).fast;
+		expect(balanced.map(batch => batch.task_count)).toEqual([4, 4]);
+		const batchCosts = balanced.map(batch => (JSON.parse(batch.tasks) as Array<{ key: string }>).reduce((sum, task) => sum + estimateTaskCost({ key: task.key, description: task.key }), 0));
+		expect(batchCosts[0]).toBe(batchCosts[1]);
+	});
+
+	test("--validate-plan validates batched matrix descriptors and rejects tampering", async () => {
+		const changedPath = "packages/coding-agent/test/core/apply-patch.test.ts";
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-batch-validate-"));
+		tempDirs.push(tempDir);
+		const outputFile = path.join(tempDir, "github-output.txt");
+		const generated = await runScript(["--matrix-json"], changedPath, { GITHUB_OUTPUT: outputFile });
+		expect(generated.exitCode).toBe(0);
+		const planFile = path.join(tempDir, "plan.json");
+		await Bun.write(planFile, Bun.file(path.join(repoRoot, ".ci-dev-affected-plan.json")));
+		const output = await Bun.file(outputFile).text();
+		const outputLine = (name: string) => output.split("\n").find(line => line.startsWith(`${name}=`))?.slice(name.length + 1) ?? "";
+		const digest = outputLine("plan_digest");
+		type Batch = { key: string; identity: string; tasks: string; rust: boolean; nextest: boolean; native: boolean };
+		const fast = (JSON.parse(outputLine("matrix_fast")) as { include: Batch[] }).include;
+		const native = (JSON.parse(outputLine("matrix_native_shards")) as { include: Batch[] }).include;
+		const baseBatch = fast.find(batch => JSON.parse(batch.tasks).length > 1) ?? fast[0] ?? native[0]!;
+		const baseIsNative = native.includes(baseBatch);
+		const baseEnv = {
+			CI_DEV_AFFECTED_PLAN: planFile, CI_DEV_PLAN_DIGEST: digest, CI_DEV_PLAN_SOURCE_SHA: sourceSha,
+			CI_DEV_PLAN_MODE: "push", CI_DEV_MATRIX_KEY: baseBatch.key, CI_DEV_MATRIX_IDENTITY: baseBatch.identity,
+			CI_DEV_MATRIX_TASKS: baseBatch.tasks, CI_DEV_MATRIX_NATIVE: String(baseIsNative),
+			CI_DEV_MATRIX_RUST: String(baseBatch.rust), CI_DEV_MATRIX_NEXTEST: String(baseBatch.nextest),
+		};
+		expect((await runScript(["--validate-plan"], changedPath, baseEnv)).exitCode).toBe(0);
+		const parsed = JSON.parse(baseBatch.tasks) as Array<{ key: string; identity: string; slot: number }>;
+		const rejected = async (env: Record<string, string>, reason: string) => {
+			const result = await runScript(["--validate-plan"], changedPath, env);
+			expect(result.exitCode).toBe(1);
+			expect(result.stderr).toContain(reason);
+		};
+		await rejected({ ...baseEnv, CI_DEV_MATRIX_TASKS: JSON.stringify([...parsed, parsed[0]]) }, "matrix batch");
+		const plan = JSON.parse(await Bun.file(planFile).text()) as {
+			tasks: Array<{ key: string; identity: string; capabilities: { nativeConsumer: boolean; nativeProducer?: boolean } }>;
+		};
+		const shardingTasks = plan.tasks.filter(task => !task.capabilities.nativeProducer);
+		const five = [0, 1, 2, 3, 4].map(slot => ({ key: shardingTasks[slot]!.key, identity: shardingTasks[slot]!.identity, slot }));
+		await rejected({ ...baseEnv, CI_DEV_MATRIX_TASKS: JSON.stringify(five) }, "matrix batch");
+		await rejected({ ...baseEnv, CI_DEV_MATRIX_TASKS: JSON.stringify([{ ...parsed[0]!, slot: parsed[0]!.slot + 1 }]) }, "matrix batch");
+		await rejected({ ...baseEnv, CI_DEV_MATRIX_TASKS: JSON.stringify([{ ...parsed[0]!, identity: "wrong" }]) }, "matrix batch");
+		await rejected({ ...baseEnv, CI_DEV_MATRIX_IDENTITY: "0".repeat(64) }, "matrix batch");
+		await rejected({ ...baseEnv, CI_DEV_MATRIX_RUST: String(!baseBatch.rust) }, "matrix capabilities mismatch");
+		if (fast.length > 0 && native.length > 0) {
+			const fastTask = JSON.parse(fast[0]!.tasks)[0] as { key: string; identity: string; slot: number };
+			const nativeTask = JSON.parse(native[0]!.tasks)[0] as { key: string; identity: string; slot: number };
+			await rejected({ ...baseEnv, CI_DEV_MATRIX_TASKS: JSON.stringify([fastTask, nativeTask]), CI_DEV_MATRIX_NATIVE: "false" }, "matrix batch");
+		}
+	});
+
+	test("--batch executes every task, reports individual failures, and writes exact key receipts", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-batch-run-"));
+		tempDirs.push(tempDir);
+		const markerA = path.join(tempDir, "a.marker");
+		const markerB = path.join(tempDir, "b.marker");
+		const task = (key: string, description: string, command: string[], native = false) => ({
+			key, identity: `fixture:${key}`, description, command, cwd: ".",
+			capabilities: { rust: false, nextest: false, nativeConsumer: native, nativeProducer: false }, phase: "legacy",
+		});
+		const tasks = [
+			task("batch-pass-a", "Batch pass A", [process.execPath, "-e", `await Bun.write(${JSON.stringify(markerA)}, "a")`]),
+			task("batch-fail", "Batch fail", [process.execPath, "-e", "process.exit(3)"]),
+			task("batch-pass-b", "Batch pass B", [process.execPath, "-e", `await Bun.write(${JSON.stringify(markerB)}, "b")`]),
+		];
+		const planRaw = JSON.stringify({ schemaVersion: 1, sourceSha, mode: "pr", paths: [], tasks });
+		const planDigest = new Bun.CryptoHasher("sha256").update(planRaw).digest("hex");
+		const planFile = path.join(tempDir, "plan.json");
+		await Bun.write(planFile, planRaw);
+		const receiptDir = path.join(tempDir, "receipts");
+		const env = {
+			CI_DEV_AFFECTED_PLAN: planFile, CI_DEV_PLAN_DIGEST: planDigest, CI_DEV_PLAN_SOURCE_SHA: sourceSha,
+			CI_DEV_PLAN_MODE: "pr", CI_DEV_CHANGED_PATHS: "CHANGELOG.md", CI_DEV_SHARD_RECEIPTS: receiptDir,
+		};
+		const runBatch = (keys: string[]) => runScript([`--batch=${JSON.stringify(keys)}`], "CHANGELOG.md", env);
+		const failed = await runBatch(["batch-pass-a", "batch-fail", "batch-pass-b"]);
+		expect(failed.exitCode).toBe(3);
+		expect(failed.stderr).toContain("affected task 'batch-fail' failed with exit code 3");
+		expect(failed.stderr).toContain("Affected task batch failed");
+		expect(await Bun.file(markerA).exists()).toBe(true);
+		expect(await Bun.file(markerB).exists()).toBe(true);
+
+		const duplicate = await runBatch(["batch-pass-a", "batch-pass-a"]);
+		expect(duplicate.exitCode).toBe(1);
+		expect(duplicate.stderr).toContain("duplicate");
+		const unknown = await runBatch(["missing-task"]);
+		expect(unknown.exitCode).toBe(1);
+		expect(unknown.stderr).toContain("not in the current plan");
+		const oversized = await runBatch(["batch-pass-a", "batch-fail", "batch-pass-b", "batch-pass-a", "batch-fail"]);
+		expect(oversized.exitCode).toBe(1);
+		expect(oversized.stderr).toContain("at most");
+
+		const descriptors = tasks.map((entry, slot) => ({ key: entry.key, identity: entry.identity, slot }));
+		const mismatchedEnv = {
+			...env,
+			CI_DEV_MATRIX_TASKS: JSON.stringify([descriptors[1], descriptors[0], descriptors[2]]),
+			CI_DEV_MATRIX_IDENTITY: matrixBatchIdentity([descriptors[1]!, descriptors[0]!, descriptors[2]!]),
+			CI_DEV_MATRIX_NATIVE: "false", CI_DEV_MATRIX_RUST: "false", CI_DEV_MATRIX_NEXTEST: "false",
+		};
+		const mismatched = await runScript([`--batch=${JSON.stringify(["batch-pass-a", "batch-fail", "batch-pass-b"])}`], "CHANGELOG.md", mismatchedEnv);
+		expect(mismatched.exitCode).toBe(1);
+		expect(mismatched.stderr.replace(/\u001b\[[0-9;]*m/g, "")).toContain("do not match CI_DEV_MATRIX_TASKS");
+		const receiptEnv = {
+			...env,
+			CI_DEV_MATRIX_TASKS: JSON.stringify(descriptors),
+			CI_DEV_MATRIX_IDENTITY: matrixBatchIdentity(descriptors),
+			CI_DEV_MATRIX_KEY: "batch-0",
+			CI_DEV_MATRIX_NATIVE: "false",
+			CI_DEV_MATRIX_RUST: "false",
+			CI_DEV_MATRIX_NEXTEST: "false",
+		};
+		const missingIdentity = await runScript(["--write-shard-receipts"], "CHANGELOG.md", { ...receiptEnv, CI_DEV_MATRIX_IDENTITY: undefined });
+		expect(missingIdentity.exitCode).toBe(1);
+		expect(missingIdentity.stderr).toContain("matrix batch identity is required");
+		const wrote = await runScript(["--write-shard-receipts"], "CHANGELOG.md", receiptEnv);
+		expect(wrote.exitCode).toBe(0);
+		for (const [slot, entry] of descriptors.entries()) {
+			expect(await Bun.file(path.join(receiptDir, `${slot}.json`)).text()).toBe(JSON.stringify({ key: entry.key, identity: entry.identity }));
+		}
+		const validated = await runScript(["--validate-shard-receipts"], "CHANGELOG.md", receiptEnv);
+		expect(validated.exitCode).toBe(0);
+		await fs.rm(path.join(receiptDir, "1.json"));
+		expect((await runScript(["--validate-shard-receipts"], "CHANGELOG.md", receiptEnv)).exitCode).toBe(1);
+		await Bun.write(path.join(receiptDir, "1.json"), JSON.stringify({ key: tasks[1]!.key, identity: tasks[1]!.identity }));
+		await Bun.write(path.join(receiptDir, "duplicate.json"), JSON.stringify({ key: tasks[0]!.key, identity: tasks[0]!.identity }));
+		expect((await runScript(["--validate-shard-receipts"], "CHANGELOG.md", receiptEnv)).exitCode).toBe(1);
 	});
 
 	test("a PR plan that drops an existing package test fails validation", async () => {
@@ -2049,6 +2317,11 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 			expect(task).toBeDefined();
 			expect(task?.command).toEqual(["bun", "test", "scripts/check-workflow-permissions.test.ts", "scripts/release-policy.test.ts"]);
 		}
+	});
+
+	test("the PR supersession guard is scheduled and executed as a CI harness change", async () => {
+		const tasks = await targeted(["scripts/ci-pr-supersession-guard.ts"]);
+		expect(tasks.map(task => task.key).sort()).toEqual(["ci-dry-run", "ci-selftest", "workflow-permissions"]);
 	});
 
 	test("a CI planner change includes the virtual integration canary", async () => {

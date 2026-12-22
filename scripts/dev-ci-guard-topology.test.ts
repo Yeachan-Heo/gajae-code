@@ -29,9 +29,11 @@ interface WorkflowJob {
 	needs?: string[];
 	if?: string;
 	"continue-on-error"?: string | boolean;
+	"timeout-minutes"?: string | number;
 	permissions?: Record<string, "read" | "write" | "none">;
 	env?: Record<string, string>;
 	concurrency?: { group: string; "cancel-in-progress"?: string | boolean; queue?: string };
+	strategy?: { matrix?: string; "fail-fast"?: boolean; "max-parallel"?: number };
 	steps: WorkflowStep[];
 }
 
@@ -155,11 +157,25 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 			{ name: "base and both", event: "pull_request", action: "edited", changes: { base, body, title }, skip: false },
 			{ name: "unknown edit", event: "pull_request", action: "edited", changes: {}, skip: false },
 			{ name: "source push", event: "pull_request", action: "synchronize", changes: {}, skip: false },
+			{ name: "source push from a fork", event: "pull_request", action: "synchronize", changes: {}, skip: false, fork: true },
+			{ name: "stacked PR target edit", event: "pull_request", action: "edited", changes: { base }, skip: false },
+			{ name: "validation rerun of a superseded head", event: "pull_request", action: "synchronize", changes: {}, skip: false, runAttempt: 2 },
 			{ name: "branch push", event: "push", action: "", changes: {}, skip: false },
 			{ name: "head-only dispatch", event: "workflow_dispatch", action: "", changes: {}, skip: false, headSha: "b".repeat(40) },
 			{ name: "ordinary dispatch", event: "workflow_dispatch", action: "", changes: {}, skip: false, headSha: "" },
 		]) {
-			const github = { event_name: scenario.event, event: { action: scenario.action, changes: scenario.changes }, workflow: "Dev CI", ref: "refs/pull/5367/merge", run_id: 34300623114 };
+			const github = {
+				event_name: scenario.event,
+				event: {
+					action: scenario.action,
+					changes: scenario.changes,
+					pull_request: { number: 5367, head: { repo: { fork: "fork" in scenario } } },
+				},
+				workflow: "Dev CI",
+				ref: "refs/pull/5367/merge",
+				run_id: 34300623114,
+				run_attempt: "runAttempt" in scenario ? (scenario.runAttempt ?? 1) : 1,
+			};
 			const headOnlyDispatch = "headSha" in scenario && scenario.headSha !== "";
 			const needs: Record<string, { result: string; outputs: Record<string, string> }> = {};
 			// Evaluate the actual checked-in boolean expressions, not a duplicate
@@ -173,8 +189,18 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 					(template: string, ...values: unknown[]) => template.replace(/\{(\d+)\}/g, (_, index: string) => String(values[Number(index)])),
 				);
 			};
+			const runAttempt = "runAttempt" in scenario ? (scenario.runAttempt ?? 1) : 1;
+			const expectedGroup = headOnlyDispatch
+				? "dev-ci-dispatch-34300623114"
+				: scenario.event !== "pull_request"
+					? "Dev CI-refs/pull/5367/merge"
+					: runAttempt > 1
+						? `dev-ci-pr-5367-rerun-34300623114-${runAttempt}`
+						: scenario.skip
+							? "dev-ci-pr-5367-metadata-edit"
+							: "dev-ci-pr-5367";
 			expect({ scenario: scenario.name, group: evaluate(document.concurrency.group) }).toEqual({
-				scenario: scenario.name, group: headOnlyDispatch ? "dev-ci-dispatch-34300623114" : `Dev CI-refs/pull/5367/merge${scenario.skip ? "-metadata-edit" : ""}`,
+				scenario: scenario.name, group: expectedGroup,
 			});
 			// Only a superseding pull_request run may cancel its predecessor: a new
 			// push to the same PR head supersedes the previous validation of that
@@ -186,7 +212,7 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 			// integration run already in flight.
 			expect({ scenario: scenario.name, cancel: Boolean(evaluate(document.concurrency["cancel-in-progress"])) }).toEqual({
 				scenario: scenario.name,
-				cancel: scenario.event === "pull_request" && !scenario.skip,
+				cancel: scenario.event === "pull_request" && !scenario.skip && runAttempt === 1,
 			});
 			// GitHub publishes contexts even for skipped jobs: evaluate their names
 			// independently of scheduling so metadata cannot forge code evidence.
@@ -216,6 +242,52 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 				expect(scheduled).toContain("native-build");
 				expect(scheduled).toContain("gjc-state-gates-matrix");
 			}
+		}
+		// PR concurrency is keyed by PR number (stable for forks and stacked PRs),
+		// reruns never cancel the latest validation, and dispatch/push stay non-cancelling.
+		expect(document.concurrency.group).toContain("github.event.pull_request.number");
+		expect(document.concurrency.group).toContain("github.run_attempt");
+		expect(document.concurrency["cancel-in-progress"]).toContain("github.run_attempt == 1");
+	});
+	test("guards heavy PR jobs against superseded pull request heads", async () => {
+		const d = await workflow();
+		for (const id of [
+			"affected-plan",
+			"affected-evidence-producer",
+			"affected",
+			"affected-shards",
+			"affected-fast-shards",
+			"ci-meta-tests",
+			"native-build",
+			"gjc-state-gates-relevance",
+			"gjc-state-gates-matrix",
+		]) {
+			const guard = namedStep(requiredJob(d, id), "Reject superseded pull request heads");
+			expect(guard.if).toBe("${{ github.event_name == 'pull_request' }}");
+			expect(requiredEnvValue(guard, "PR_NUMBER")).toBe("${{ github.event.pull_request.number }}");
+			expect(requiredEnvValue(guard, "CI_DEV_SOURCE_SHA")).toBe("${{ github.event.pull_request.head.sha || github.sha }}");
+			expect(guard.run).toContain("scripts/ci-pr-supersession-guard.ts");
+		}
+	});
+	test("affected shard jobs run deterministic batches and upload exact key receipts", async () => {
+		const d = await workflow();
+		for (const [id, matrixOutput] of [
+			["affected-shards", "matrix_native_shards"],
+			["affected-fast-shards", "matrix_fast"],
+		] as const) {
+			const job = requiredJob(d, id);
+			expect(job.strategy?.matrix).toContain(`needs.affected-plan.outputs.${matrixOutput}`);
+			expect(job.strategy?.matrix).toContain("fromJSON(");
+			expect(job["timeout-minutes"]).toBe("${{ matrix.timeout_minutes }}");
+			expect(requiredEnvValue(job, "CI_DEV_MATRIX_TASKS")).toBe("${{ matrix.tasks }}");
+			const run = namedStep(job, "Run affected task shard");
+			expect(requiredEnvValue(run, "AFFECTED_TASK_KEYS")).toBe("${{ matrix.keys }}");
+			expect(run.run).toContain('--batch="$AFFECTED_TASK_KEYS"');
+			const receipt = namedStep(job, "Write shard completion receipts");
+			expect(receipt.run).toContain("--write-shard-receipts");
+			const upload = namedStep(job, "Upload shard completion receipt");
+			expect(upload.with?.path).toBe(".ci-dev-shard-receipts");
+			expect(upload.with?.name).toBe("dev-affected-shard-${{ github.run_id }}-${{ matrix.slot }}");
 		}
 	});
 	test("does not resurrect the removed Windows notification atomicity gate", async () => {
@@ -599,6 +671,70 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 
 });
 
+
+describe("dev-ci pull request supersession guard", () => {
+	const scriptPath = path.join(import.meta.dir, "ci-pr-supersession-guard.ts");
+	const repoRoot = path.join(import.meta.dir, "..");
+
+	async function servedPullRequestRepo(): Promise<{ remote: string; current: string; stale: string }> {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "ci-pr-guard-"));
+		tempDirs.push(root);
+		const work = path.join(root, "work");
+		await fs.mkdir(work);
+		const git = (...args: string[]) =>
+			$`git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false ${args}`.cwd(work).quiet();
+		await git("init", "-q", "-b", "main");
+		const commit = async (file: string): Promise<string> => {
+			await Bun.write(path.join(work, file), file);
+			await git("add", file);
+			await git("commit", "-q", "-m", file);
+			return (await git("rev-parse", "HEAD")).text().trim();
+		};
+		const stale = await commit("stale");
+		const current = await commit("current");
+		const served = path.join(root, "repo.git");
+		await $`git clone -q --bare ${work} ${served}`.quiet();
+		await $`git -C ${served} update-ref refs/pull/7/head ${current}`.quiet();
+		return { remote: `file://${served}`, current, stale };
+	}
+
+	async function runGuard(env: Record<string, string>) {
+		const proc = Bun.spawn(["bun", scriptPath], {
+			cwd: repoRoot,
+			env: { ...process.env, GITHUB_EVENT_NAME: "pull_request", GUARD_REMOTE: "origin", ...env },
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		return { stdout, stderr, exitCode };
+	}
+
+	test("accepts only the current PR head and fails closed for superseded or missing refs", async () => {
+		const { remote, current, stale } = await servedPullRequestRepo();
+		const currentRun = await runGuard({ PR_NUMBER: "7", CI_DEV_SOURCE_SHA: current, GUARD_REMOTE: remote });
+		expect(currentRun.exitCode).toBe(0);
+		expect(currentRun.stdout).toContain("validation continues");
+
+		const staleRun = await runGuard({ PR_NUMBER: "7", CI_DEV_SOURCE_SHA: stale, GUARD_REMOTE: remote });
+		expect(staleRun.exitCode).toBe(1);
+		expect(staleRun.stderr).toContain("superseded");
+
+		const missingRun = await runGuard({ PR_NUMBER: "8", CI_DEV_SOURCE_SHA: current, GUARD_REMOTE: remote });
+		expect(missingRun.exitCode).toBe(1);
+		expect(missingRun.stderr).toContain("could not resolve");
+
+		const invalidRun = await runGuard({ PR_NUMBER: "7", CI_DEV_SOURCE_SHA: "not-a-sha", GUARD_REMOTE: remote });
+		expect(invalidRun.exitCode).toBe(1);
+
+		const nonPrRun = await runGuard({ GITHUB_EVENT_NAME: "push", PR_NUMBER: "7", CI_DEV_SOURCE_SHA: stale, GUARD_REMOTE: remote });
+		expect(nonPrRun.exitCode).toBe(0);
+		expect(nonPrRun.stdout).toContain("skipped");
+	});
+});
 
 async function resolverScript(): Promise<string> {
 	const run = namedStep(requiredJob(await workflow(), "resolve-effective-base"), "Resolve effective base").run;
