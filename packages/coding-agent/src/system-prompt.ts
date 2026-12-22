@@ -2,7 +2,9 @@
  * System prompt construction and project context loading
  */
 
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
+import * as path from "node:path";
 import type { AgentTool } from "@gajae-code/agent-core";
 import { toolParametersOwnIntentField } from "@gajae-code/ai/utils/intent-field";
 import { $env, getProjectDir, hasFsCode, isEnoent, logger, prompt } from "@gajae-code/utils";
@@ -18,6 +20,7 @@ import volatileProjectContextTemplate from "./prompts/system/volatile-project-co
 import { escapePromptMetadata, wrapUntrustedContent } from "./session/messages";
 import { DEFAULT_ESSENTIAL_TOOL_NAMES } from "./tools";
 import { shortenPath } from "./tools/render-utils";
+import { WorkspaceConfinement } from "./tools/workspace-confine";
 import { AGENTS_MD_LIMIT, buildWorkspaceTree, type WorkspaceTree } from "./workspace-tree";
 
 interface AlwaysApplyRule {
@@ -191,6 +194,13 @@ export async function resolvePromptInput(input: string | undefined, description:
 		return undefined;
 	} else if (input.includes("\n")) {
 		return input;
+	}
+
+	// A file in a confined root is read without following a link the model placed there. A
+	// refusal is an error: the path must not be taken for the prompt itself.
+	if (await fs.lstat(input).catch(() => undefined)) {
+		const confinement = WorkspaceConfinement.forUserPath(input);
+		if (confinement) return (await confinement.readFile(path.resolve(input))).toString("utf8");
 	}
 
 	try {

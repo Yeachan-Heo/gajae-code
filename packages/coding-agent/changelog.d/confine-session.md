@@ -88,4 +88,4 @@
 - Processes a confined command detached from the shell are killed when gjc exits, found by the sandbox profile they run under; ones left by a killed gjc, or by a sweep that failed, are killed by the next gjc process that runs a confined command, even when the killed gjc's pid has been reused.
 - The SDK broker and its session host (also used by `gjc acp`) refuse a confined resume or fork target before starting a host process in the root or reading its project settings and `.env`.
 - Confined `search`, `ast_grep`, and `ast_edit` skip a file beneath the root that has another hard link, checked on the opened file, so they no longer read or rewrite a file shared with a name outside the root.
-- `/export` in a confined session no longer follows a directory in the root that the model replaced with a link to the outside.
+- Files the user names in a confined root (`@file`, `--system-prompt`, `--append-system-prompt`, dropped images, `/export`, `/todo export`, and `/todo import`) are no longer opened through a link the model placed there.

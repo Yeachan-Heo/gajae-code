@@ -178,6 +178,27 @@ export class WorkspaceConfinement {
 		return undefined;
 	}
 
+	/**
+	 * The boundary through which gjc must open `file`, a path the user rather than the model
+	 * named (a launch argument, an export, a dropped image), or `undefined` when the path has
+	 * nothing to do with a confined root. In a root the model may have replaced any name on the
+	 * path with a link. Throws for an outside path that leads through a root.
+	 */
+	static forUserPath(file: string): WorkspaceConfinement | undefined {
+		const resolved = path.resolve(file);
+		// Not normalized: the kernel follows a link before a later `..`.
+		const asWritten = path.isAbsolute(file) ? file : `${process.cwd()}${path.sep}${file}`;
+		for (const confinement of WorkspaceConfinement.#byRoot.values()) {
+			if (equivalentPaths(confinement.root).some(root => pathIsWithin(root, resolved))) return confinement;
+			if (reachesRoot(confinement.root, asWritten)) {
+				throw new Error(
+					`The path leads through the confined session root (${confinement.root}), where the model could redirect it: ${file}`,
+				);
+			}
+		}
+		return undefined;
+	}
+
 	readonly root: string;
 	readonly #pin: PinnedRoot | Error;
 
@@ -471,7 +492,7 @@ function confinedShellReadableLocation(candidate: string): string | undefined {
 
 /**
  * Variables besides those of {@link selectsSpawnedCode} whose value names credentials,
- * settings or a program for something that runs on the host.
+ * settings, a program, or a directory that a program on the host loads its own files from.
  */
 const HOST_VARIABLES = new Set([
 	"AWS_CONFIG_FILE",
@@ -496,10 +517,14 @@ const SINGLE_PATH_VARIABLES = new Set([
 	"AWS_CONFIG_FILE",
 	"AWS_SHARED_CREDENTIALS_FILE",
 	"BASH_ENV",
+	"BUN_RUNTIME_TRANSPILER_CACHE_PATH",
 	"GH_CONFIG_DIR",
 	"GIT_CONFIG_GLOBAL",
 	"GOOGLE_APPLICATION_CREDENTIALS",
 	"PYTHONUSERBASE",
+	"TEMP",
+	"TMP",
+	"TMPDIR",
 	"ZDOTDIR",
 ]);
 
@@ -528,6 +553,8 @@ function searchDenied(directory: string): boolean {
  * directories whose full path is too long to look up.
  */
 function lookUpName(directory: string, name: string): { target: string } | "other" | "missing" | "unreadable" {
+	// macOS volumes allow 255 UTF-16 units in a name (measured), Linux fewer.
+	if (name.length > 255) return "missing";
 	const file = path.join(directory, name);
 	try {
 		return { target: fsSync.readlinkSync(file) };
@@ -614,34 +641,30 @@ function reachesRoot(root: string, target: string): boolean {
 }
 
 /**
- * Write a file the user, not the model, asked gjc to create, such as an export. A path in the
- * root goes through the pinned walk, because the model may have replaced a directory on it
- * with a link. An outside path must not lead back through the root.
+ * Create a file the user asked for, such as an export, with `write`. In a confined root the
+ * content is drafted outside and published through the pinned walk
+ * (see {@link WorkspaceConfinement.forUserPath}).
  */
-export async function writeUserFileOutsideSandbox(
-	root: string,
-	file: string,
-	write: (file: string) => Promise<void>,
-): Promise<void> {
-	const confinement = WorkspaceConfinement.forRoot(root);
-	const output = path.resolve(file);
-	if (confinement.escapes(output)) {
-		if (reachesRoot(root, output)) {
-			throw new Error(
-				`The path leads through the confined session root (${root}), where the model could redirect it: ${file}`,
-			);
-		}
-		await write(output);
+export async function writeUserRequestedFile(file: string, write: (file: string) => Promise<unknown>): Promise<void> {
+	const confinement = WorkspaceConfinement.forUserPath(file);
+	if (!confinement) {
+		await write(file);
 		return;
 	}
 	const directory = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-confined-write-"));
 	try {
 		const draft = path.join(directory, "draft");
 		await write(draft);
-		await confinement.writeFile(output, await fs.readFile(draft));
+		await confinement.writeFile(path.resolve(file), await fs.readFile(draft));
 	} finally {
 		await fs.rm(directory, { recursive: true, force: true });
 	}
+}
+
+/** Read a file the user named, without following a link the model placed in a confined root. */
+export async function readUserRequestedFile(file: string): Promise<Buffer> {
+	const confinement = WorkspaceConfinement.forUserPath(file);
+	return confinement ? await confinement.readFile(path.resolve(file)) : await fs.readFile(file);
 }
 
 /** Programs gjc itself starts by name on the host. */
@@ -828,12 +851,14 @@ export function confinedHostEnvironmentRefusal(
 		if (name === "BUN_OPTIONS" || name === "BUN_INSPECT_PRELOAD") {
 			return `--confine refused: ${name} (${value}) can make Bun load code, and gjc starts Bun programs in the confined directory ${root} before their sandbox applies. Unset ${name}.`;
 		}
+		// "0" turns Bun's cache off.
+		if (name === "BUN_RUNTIME_TRANSPILER_CACHE_PATH" && value === "0") continue;
 		let paths: string[] | undefined;
 		if (SINGLE_PATH_VARIABLES.has(name)) paths = [value];
 		else if (loaderVariable || name === "NODE_PATH") paths = value.split(path.delimiter).filter(part => part !== "");
 		const relative = paths?.find(file => !path.isAbsolute(file));
 		if (relative !== undefined) {
-			return `--confine refused: ${name} contains the relative path ${relative}, so what it names depends on the current directory. Write its full path.`;
+			return `--confine refused: ${name} contains ${relative}, which is not a full path, so what it names may depend on the current directory. Write a full path, or unset ${name}.`;
 		}
 		if (paths ? paths.some(file => reachesRoot(root, file)) : valueNamesRoot(root, value)) {
 			return `--confine refused: ${name} (${value}) resolves, or may resolve, into the confined directory ${root}, where the model could change what programs outside the sandbox load or which credentials they use. Keep it outside ${root}, or unset ${name}.`;

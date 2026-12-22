@@ -7,6 +7,7 @@ import {
 	phasesToMarkdown,
 	USER_TODO_EDIT_CUSTOM_TYPE,
 } from "../../tools/todo-write";
+import { readUserRequestedFile, writeUserRequestedFile } from "../../tools/workspace-confine";
 import type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime } from "../types";
 import { commandConsumed, parseSubcommand, usage } from "./parse";
 
@@ -130,7 +131,7 @@ async function handleTodoExportCommand(restArgs: string, runtime: SlashCommandRu
 		return commandConsumed();
 	}
 	const target = restArgs ? path.resolve(runtime.cwd, restArgs) : path.resolve(runtime.cwd, "TODO.md");
-	await Bun.write(target, phasesToMarkdown(phases));
+	await writeUserRequestedFile(target, file => Bun.write(file, phasesToMarkdown(phases)));
 	await runtime.output(`Wrote todos to ${target}`);
 	return commandConsumed();
 }
@@ -139,7 +140,7 @@ async function handleTodoImportCommand(restArgs: string, runtime: SlashCommandRu
 	const target = restArgs ? path.resolve(runtime.cwd, restArgs) : path.resolve(runtime.cwd, "TODO.md");
 	let content: string;
 	try {
-		content = await Bun.file(target).text();
+		content = (await readUserRequestedFile(target)).toString("utf8");
 	} catch (err) {
 		return usage(`Failed to read ${target}: ${err instanceof Error ? err.message : String(err)}`, runtime);
 	}

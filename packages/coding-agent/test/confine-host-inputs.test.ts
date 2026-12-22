@@ -8,12 +8,18 @@ import { fetchDevinAcpModels } from "@gajae-code/ai/providers/devin-acp";
 import * as utils from "@gajae-code/utils";
 import { WITHHOLD_PROJECT_DOTENV_ARG } from "@gajae-code/utils/withhold-dotenv-arg";
 import { parseArgs } from "../src/cli/args";
+import { processFileArguments } from "../src/cli/file-processor";
 import { buildMallocReexecArgv } from "../src/cli/malloc-env-guard";
 import { resolveConfigValueIn } from "../src/config/resolve-config-value";
 import { bashShellSupervisorArgv } from "../src/exec/bash-shell-guardian";
 import { BASH_SHELL_WORKER_ARG, isHelperArgv } from "../src/exec/bash-shell-worker-protocol";
 import { isolatedShellWorkerArgv } from "../src/exec/isolated-shell";
+import { exportSessionToHtml } from "../src/export/html";
 import { resolveTaskRepositoryBinding } from "../src/gjc-runtime/repository-binding";
+import { SessionManager } from "../src/session/session-manager";
+import { handleTodoAcp } from "../src/slash-commands/helpers/todo";
+import type { SlashCommandRuntime } from "../src/slash-commands/types";
+import { resolvePromptInput } from "../src/system-prompt";
 import { expandInternalUrls } from "../src/tools/bash-skill-urls";
 import { sandboxExecAvailable } from "../src/tools/confine-sandbox";
 import { confinedGlob, confineWalkWorkerArgv } from "../src/tools/confine-walk";
@@ -23,10 +29,10 @@ import {
 	confinedUserConfigRefusal,
 	hostCommandCwd,
 	WorkspaceConfinement,
-	writeUserFileOutsideSandbox,
 } from "../src/tools/workspace-confine";
 import { openInEditor } from "../src/utils/external-editor";
 import { runGhDefault } from "../src/utils/gh";
+import { loadPastedImageBatch } from "../src/utils/pasted-image-loading";
 import * as toolsManager from "../src/utils/tools-manager";
 import { handleYouTube } from "../src/web/scrapers/youtube";
 
@@ -260,22 +266,63 @@ await resolveAwsCredentials({ profile: "probe" });
 		});
 	});
 
-	it("exports inside the root only, however the model rearranges its directories", async () => {
+	it("opens files the user names without following links the model placed in the root", async () => {
 		await withRoot(async (root, parent) => {
 			const outside = path.join(parent, "outside");
 			await fs.mkdir(outside);
-			await fs.writeFile(path.join(outside, "session.html"), "mine");
+			await fs.writeFile(path.join(outside, "secret.md"), "SECRET");
 			await fs.symlink(outside, path.join(root, "reports"));
+			await fs.symlink(path.join(outside, "secret.md"), path.join(root, "TODO.md"));
 			await fs.symlink(path.join(root, "reports"), path.join(parent, "into-root"));
-			const write = (file: string) => fs.writeFile(file, "export");
-			const exportTo = (file: string) => writeUserFileOutsideSandbox(root, file, write);
-			await expect(exportTo(path.join(root, "reports", "session.html"))).rejects.toThrow("outside the confined");
-			await expect(exportTo(path.join(parent, "into-root", "session.html"))).rejects.toThrow("leads through");
-			expect(await fs.readFile(path.join(outside, "session.html"), "utf8")).toBe("mine");
-			await exportTo(path.join(root, "docs", "session.html"));
-			expect(await fs.readFile(path.join(root, "docs", "session.html"), "utf8")).toBe("export");
-			await exportTo(path.join(outside, "other.html"));
-			expect(await fs.readFile(path.join(outside, "other.html"), "utf8")).toBe("export");
+			await fs.writeFile(path.join(root, "notes.md"), "notes");
+			WorkspaceConfinement.forRoot(root);
+			const session = SessionManager.create(
+				root,
+				SessionManager.explicitDestination(path.join(parent, "sessions")),
+				undefined,
+				undefined,
+				true,
+			);
+			await session.ensureOnDisk();
+			const phases = [{ name: "Work", tasks: [{ content: "a task", status: "pending" as const }] }];
+			const output: string[] = [];
+			const runtime = {
+				cwd: root,
+				session: { getTodoPhases: () => phases },
+				sessionManager: { getBranch: () => [] },
+				output: async (text: string) => void output.push(text),
+			} as unknown as SlashCommandRuntime;
+			const todo = (args: string) => handleTodoAcp({ name: "todo", args, text: `/todo ${args}` }, runtime);
+			try {
+				for (const file of [path.join(root, "reports", "secret.md"), path.join(parent, "into-root", "secret.md")]) {
+					await expect(exportSessionToHtml(session, undefined, file)).rejects.toThrow("confined session root");
+					await expect(resolvePromptInput(file, "system prompt")).rejects.toThrow("confined session root");
+				}
+				await expect(
+					exportSessionToHtml(session, undefined, `${parent}/into-root/../../root/x.html`),
+				).rejects.toThrow("confined session root");
+				await expect(todo("export")).rejects.toThrow("confined session root");
+				await todo("import");
+				expect(output.at(-1)).toContain("confined session root");
+				await expect(
+					loadPastedImageBatch({
+						paths: [path.join(root, "reports", "secret.md")],
+						autoResize: false,
+						signal: new AbortController().signal,
+					}),
+				).rejects.toThrow("Unsafe pasted image path");
+				expect(await fs.readFile(path.join(outside, "secret.md"), "utf8")).toBe("SECRET");
+
+				await exportSessionToHtml(session, undefined, path.join(root, "docs", "session.html"));
+				expect(await fs.readFile(path.join(root, "docs", "session.html"), "utf8")).toContain("<html");
+				await exportSessionToHtml(session, undefined, path.join(outside, "session.html"));
+				expect(await fs.exists(path.join(outside, "session.html"))).toBe(true);
+				expect(await resolvePromptInput(path.join(root, "notes.md"), "system prompt")).toBe("notes");
+				expect((await processFileArguments([path.join(root, "notes.md")])).text).toContain("notes");
+				expect(await resolvePromptInput("Be brief.", "system prompt")).toBe("Be brief.");
+			} finally {
+				await session.close();
+			}
 		});
 	});
 
@@ -348,7 +395,7 @@ await resolveAwsCredentials({ profile: "probe" });
 			}
 			const google = (file: string) => refusal({ PATH: "/usr/bin", GOOGLE_APPLICATION_CREDENTIALS: file });
 			expect(google(`${toSub}/../creds`)).toContain("GOOGLE");
-			expect(google("../elsewhere/creds")).toContain("the relative path");
+			expect(google("../elsewhere/creds")).toContain("not a full path");
 			for (const [name, value] of [
 				["PYTHONPATH", `/opt/lib:${root}`],
 				["NODE_OPTIONS", `--max-old-space-size=4096 --require=${root}/hook.js`],
@@ -361,6 +408,8 @@ await resolveAwsCredentials({ profile: "probe" });
 				["NODE_OPTIONS", `--require ${toSub}`],
 				["GIT_SSH_COMMAND", `ssh -F ${root}/config`],
 				["GIT_ASKPASS", path.join(root, "askpass")],
+				["TMPDIR", path.join(root, "tmp")],
+				["TMPDIR", "tmp"],
 			]) {
 				expect(refusal({ PATH: "/usr/bin", [name]: value }), name).toContain(name);
 			}
@@ -384,6 +433,8 @@ await resolveAwsCredentials({ profile: "probe" });
 				PERL5LIB: Array.from({ length: 40 }, (_, index) => path.join(parent, `site-packages-${index}`)).join(":"),
 				NODE_PATH: Array(40).fill(parent).join(":"),
 				EDITOR: "code --wait",
+				BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+				JAVA_TOOL_OPTIONS: `-Djavax.net.ssl.trustStore=/usr/lib/certs -Dhttp.nonProxyHosts=${"host|".repeat(80)}`,
 				GIT_SSH: "ssh",
 			};
 			expect(refusal(ordinary)).toBeUndefined();

@@ -4,10 +4,11 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ImageContent } from "@gajae-code/ai/core";
-import { getProjectDir, isEnoent, readImageMetadata } from "@gajae-code/utils";
+import { getProjectDir, isEnoent, parseImageMetadata, readImageMetadata } from "@gajae-code/utils";
 import chalk from "chalk";
 import { resolveReadPath } from "../tools/path-utils";
 import { formatBytes } from "../tools/render-utils";
+import { readUserRequestedFile, WorkspaceConfinement } from "../tools/workspace-confine";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 
 // Keep CLI startup responsive and avoid OOM when users pass huge files.
@@ -41,7 +42,17 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 			process.exit(1);
 		}
 
-		const imageMetadata = await readImageMetadata(absolutePath);
+		// Checked before the size, and read once: the model may replace a file in a confined root.
+		let confined: Buffer | undefined;
+		try {
+			if (WorkspaceConfinement.forUserPath(absolutePath) && stat.size <= MAX_CLI_IMAGE_BYTES) {
+				confined = await readUserRequestedFile(absolutePath);
+			}
+		} catch (error) {
+			console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
+			process.exit(1);
+		}
+		const imageMetadata = confined ? parseImageMetadata(confined) : await readImageMetadata(absolutePath);
 		const mimeType = imageMetadata?.mimeType;
 		const maxBytes = mimeType ? MAX_CLI_IMAGE_BYTES : MAX_CLI_TEXT_BYTES;
 		if (stat.size > maxBytes) {
@@ -55,7 +66,7 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 		// Read file, handling not-found gracefully
 		let buffer: Uint8Array;
 		try {
-			buffer = await Bun.file(absolutePath).bytes();
+			buffer = confined ?? (await Bun.file(absolutePath).bytes());
 		} catch (err) {
 			if (isEnoent(err)) {
 				console.error(chalk.red(`Error: File not found: ${absolutePath}`));
