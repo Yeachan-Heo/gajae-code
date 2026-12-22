@@ -1,6 +1,6 @@
 import * as util from "node:util";
 import { ThinkingLevel } from "@gajae-code/agent-core";
-import type { Api, Model } from "@gajae-code/ai/core";
+import { type Api, isImageOnlyModel, type Model } from "@gajae-code/ai/core";
 import { logger } from "@gajae-code/utils";
 import type {
 	AgentSession,
@@ -58,6 +58,7 @@ import {
 	formatModelSelectorValue,
 	formatModelString,
 	parseModelString,
+	resolveAllowedModels,
 	resolveConfiguredModelPatterns,
 	resolveModelChainWithAuth,
 	resolveModelRoleValue,
@@ -79,6 +80,7 @@ type ModelProfileActivationSession = Pick<
 	sessionManager?: {
 		getSessionId?: () => string;
 		getBranch?: () => readonly ConfiguredModelChainEntryLike[];
+		getModelProfileMaterializationKey?: () => string | undefined;
 	};
 	setModelTemporary?: AgentSession["setModelTemporary"];
 	setActiveModelProfile?: (
@@ -881,7 +883,8 @@ async function commitMaterializedProfileAssignments(
 		options.session as { getConfiguredModelChainEntryId?: (role: string) => string | undefined }
 	).getConfiguredModelChainEntryId?.("default");
 	const previousChainEntryId = previousChain
-		? (sessionChainEntryId ??
+		? (options.session.sessionManager?.getModelProfileMaterializationKey?.() ??
+			sessionChainEntryId ??
 			readConfiguredModelChainEntryId(options.session.sessionManager?.getBranch?.() ?? [], "default"))
 		: undefined;
 	const previousCanonicalVariant = options.session.modelRegistry?.getSessionCanonicalVariant?.(
@@ -1768,9 +1771,18 @@ export async function resolveModelProfileDefaultChain(options: {
 			allRoutable && proxyProvider !== undefined ? [proxyProvider] : [...group],
 		);
 	}
-	const availableModels =
+	const baseAvailableModels =
 		options.modelRegistry.getAvailable?.(options.credentialSessionId) ??
 		options.modelRegistry.getAll(options.credentialSessionId);
+	const availableModels = await resolveAllowedModels(
+		{
+			getAvailable: () => baseAvailableModels,
+			getCanonicalVariants: options.modelRegistry.getCanonicalVariants.bind(options.modelRegistry),
+		},
+		options.settings as Settings,
+		undefined,
+		options.credentialSessionId,
+	);
 	let bindings = resolveProfileBindings(profile);
 	if (alternativeGroups.length > 0)
 		bindings = rewriteBindingsProviders(bindings, authenticatedProviders, alternativeGroups);
@@ -1832,13 +1844,19 @@ export async function resolveModelProfileDefaultChain(options: {
 			aliasIntent: "preset-equivalent",
 			canonicalSessionId: null,
 			credentialSessionId: options.credentialSessionId,
+			chatRoleFilter: "chat",
 			isCredentialUnavailable: provider =>
 				isSessionCredentialPinBlocking(options.modelRegistry, provider, options.credentialSessionId),
 			isProviderAuthAvailable: provider =>
 				isStagedProviderAuthAvailable(options.modelRegistry, provider, options.credentialSessionId),
 		},
 	);
-	return { profileName, entries: defaultChain, ...resolution };
+	const selected = resolution.model;
+	const eligible =
+		selected &&
+		!isImageOnlyModel(selected) &&
+		availableModels.some(model => model.provider === selected.provider && model.id === selected.id);
+	return { profileName, entries: defaultChain, ...resolution, model: eligible ? selected : undefined };
 }
 
 export function rewriteSelectorForProxy(

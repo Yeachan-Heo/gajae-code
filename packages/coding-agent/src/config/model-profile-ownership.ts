@@ -23,6 +23,8 @@ export interface ModelProfileOwnershipSettings {
 }
 
 export interface ModelProfileMaterializationEvidenceSettings {
+	getGlobalConfigPath(): string | null;
+	readDurableGlobalConfigSnapshot(): Readonly<Record<string, unknown>> | undefined;
 	getGlobal(path: "modelProfile.roleWrites" | "modelProfile.ownership" | "modelProfile.default"): unknown;
 }
 
@@ -380,11 +382,20 @@ export function isInterruptedModelProfileMaterialization(input: {
 	return expectedDigest === input.receiptDigest.digest;
 }
 
+function readDurableModelProfileDefaultEntriesFromRaw(raw: Readonly<Record<string, unknown>>): string[] {
+	const value = rawValueAtPath(raw, "modelRoles.default");
+	if (typeof value === "string") return normalizeModelSelectorValue(value);
+	if (!Array.isArray(value) || !value.every(entry => typeof entry === "string")) return [];
+	return normalizeModelSelectorValue(value);
+}
+
 /**
  * Re-read the durable materialization evidence and persisted chain from current state.
  * Import and switch paths perform asynchronous work between their initial read and
  * the recovery append; a newer durable default write or chain append during that
  * window invalidates the earlier evidence and must prevent the stale append.
+ * Disk-backed settings validate the actual durable snapshot rather than the cached
+ * in-memory global state; in-memory settings keep their existing cached behavior.
  */
 export function isCurrentInterruptedModelProfileMaterialization(input: {
 	settings: ModelProfileMaterializationEvidenceSettings;
@@ -393,15 +404,44 @@ export function isCurrentInterruptedModelProfileMaterialization(input: {
 	persistedChainEntryId?: string;
 	currentDefaultEntries: readonly string[];
 }): boolean {
-	const receiptDigest = readDurableModelProfileMaterializationReceipt(
-		input.settings.getGlobal("modelProfile.roleWrites"),
-	);
+	const { settings } = input;
+	if (settings.getGlobalConfigPath() !== null) {
+		const durableSnapshot = settings.readDurableGlobalConfigSnapshot();
+		if (!durableSnapshot) return false;
+		const durableDefaultEntries = readDurableModelProfileDefaultEntriesFromRaw(durableSnapshot);
+		const candidateDefaultEntries = normalizeModelSelectorValue(input.currentDefaultEntries);
+		if (
+			durableDefaultEntries.length !== candidateDefaultEntries.length ||
+			!durableDefaultEntries.every((entry, index) => entry === candidateDefaultEntries[index])
+		)
+			return false;
+		const receiptDigest = readDurableModelProfileMaterializationReceipt(
+			rawValueAtPath(durableSnapshot, MODEL_PROFILE_ROLE_WRITES_SETTING_PATH),
+		);
+		if (receiptDigest === undefined) return false;
+		let ownership: DurableModelProfileOwnership;
+		try {
+			ownership = readDurableModelProfileOwnershipFromRaw(durableSnapshot);
+		} catch (error) {
+			if (error instanceof InvalidModelProfileOwnershipError) return false;
+			throw error;
+		}
+		return isInterruptedModelProfileMaterialization({
+			sessionId: input.sessionId,
+			persistedChain: input.persistedChain,
+			persistedChainEntryId: input.persistedChainEntryId,
+			ownership,
+			receiptDigest,
+			currentDefaultEntries: durableDefaultEntries,
+		});
+	}
+	const receiptDigest = readDurableModelProfileMaterializationReceipt(settings.getGlobal("modelProfile.roleWrites"));
 	if (receiptDigest === undefined) return false;
 	return isInterruptedModelProfileMaterialization({
 		sessionId: input.sessionId,
 		persistedChain: input.persistedChain,
 		persistedChainEntryId: input.persistedChainEntryId,
-		ownership: readDurableModelProfileOwnership(input.settings),
+		ownership: readDurableModelProfileOwnership(settings),
 		receiptDigest,
 		currentDefaultEntries: input.currentDefaultEntries,
 	});

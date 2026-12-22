@@ -311,7 +311,6 @@ import {
 	type ModelProfileMaterializationChainSnapshot,
 	ModelProfileOwnershipConflictError,
 	modelProfileRoleWriteRolesForPatches,
-	readConfiguredModelChainEntryId,
 	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
 	readDurableModelProfileOwnershipFromRaw,
@@ -28226,7 +28225,7 @@ export class AgentSession {
 				? this.getConfiguredModelChainState("default")
 				: undefined;
 			const materializationPreviousChainEntryId = materializationPreviousChain
-				? readConfiguredModelChainEntryId(this.sessionManager.getBranch(), "default")
+				? this.sessionManager.getModelProfileMaterializationKey()
 				: undefined;
 			const materializationSessionId = this.sessionManager.getSessionId();
 			const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
@@ -28782,7 +28781,7 @@ export class AgentSession {
 					const durableRoleBaseline = this.#captureDurableModelRoleBaseline();
 					const materializationPreviousChain = this.getConfiguredModelChainState("default");
 					const materializationPreviousChainEntryId = materializationPreviousChain
-						? readConfiguredModelChainEntryId(this.sessionManager.getBranch(), "default")
+						? this.sessionManager.getModelProfileMaterializationKey()
 						: undefined;
 					const materializationSessionId = this.sessionManager.getSessionId();
 					const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
@@ -34436,7 +34435,7 @@ export class AgentSession {
 			isInterruptedModelProfileMaterialization({
 				sessionId: this.sessionManager.getSessionId(),
 				persistedChain: configuredChain,
-				persistedChainEntryId: readConfiguredModelChainEntryId(this.sessionManager.getBranch(), "default"),
+				persistedChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
 				ownership: readDurableModelProfileOwnership(this.settings),
 				receiptDigest: materializationReceiptDigest,
 				currentDefaultEntries: settingsEntries,
@@ -38496,7 +38495,7 @@ export class AgentSession {
 				);
 				const persistedChainEntryId =
 					materializationReceiptDigest !== undefined
-						? readConfiguredModelChainEntryId(this.sessionManager.getBranch(), "default")
+						? this.sessionManager.getModelProfileMaterializationKey()
 						: undefined;
 				let persistedChainIsStale = isInterruptedModelProfileMaterialization({
 					sessionId: this.sessionManager.getSessionId(),
@@ -38766,7 +38765,7 @@ export class AgentSession {
 							settings: this.settings,
 							sessionId: this.sessionManager.getSessionId(),
 							persistedChain: this.getConfiguredModelChainState("default"),
-							persistedChainEntryId: readConfiguredModelChainEntryId(this.sessionManager.getBranch(), "default"),
+							persistedChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
 							currentDefaultEntries,
 						})
 					)

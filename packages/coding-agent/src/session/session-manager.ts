@@ -76,6 +76,7 @@ import {
 	InvalidModelProfileOwnershipError,
 	MODEL_PROFILE_OWNERSHIP_ENTRY,
 	type ModelProfileOwnershipMarker,
+	readConfiguredModelChainEntryId,
 	validateModelProfileOwnershipMarker,
 } from "../config/model-profile-ownership";
 import { EDIT_SNAPSHOT_EXTERNALIZED_NOTICE, editSnapshotReceipt } from "../edit/renderer";
@@ -22881,6 +22882,38 @@ export class SessionManager {
 			yield project(current);
 			current = current.parentId ? this.#resolveEntry(current.parentId) : undefined;
 		}
+	}
+
+	/** A completed default-chain append must invalidate the receipt even after a branch rewind. */
+	getModelProfileMaterializationKey(branch: readonly SessionEntry[] = this.getBranch()): string | undefined {
+		const active = readConfiguredModelChainEntryId(branch, "default");
+		let latest: string | undefined;
+		if (this.#coldSidecarActive() && this.#sessionFile) {
+			// The hot tail alone cannot prove that a sibling has no later chain. Read
+			// metadata in append order without hydrating the full transcript or blobs.
+			const size = this.#snapshotScanIdentity
+				? this.#assertSnapshotSourceRetained(this.#snapshotScanIdentity)
+				: this.#statSync(this.#sessionFile).size;
+			const failure = scanTranscriptLinesBounded(
+				this.#boundedReadStorage(),
+				this.#sessionFile,
+				size,
+				(_offset, bytes) => {
+					const entry = JSON.parse(decodeBoundedJsonLine(bytes)) as FileEntry | SessionPatchRecord;
+					if (entry.type === "configured_model_chain" && entry.role === "default") latest = entry.id;
+				},
+			);
+			if (failure) throw new Error(`Cannot verify default model chain history: ${failure}`);
+		} else {
+			for (let i = this.#fileEntries.length - 1; i >= 0; i--) {
+				const entry = this.#fileEntries[i];
+				if (entry?.type !== "configured_model_chain" || entry.role !== "default") continue;
+				latest = entry.id;
+				break;
+			}
+		}
+		// Preserve the original key for linear history and scalar-only transcripts.
+		return active === latest ? active : JSON.stringify([active, latest]);
 	}
 
 	getModelProfileOwnershipMarker(): ModelProfileOwnershipMarker | undefined {

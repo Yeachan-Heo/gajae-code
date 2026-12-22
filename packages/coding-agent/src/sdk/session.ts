@@ -75,7 +75,6 @@ import {
 	isCurrentInterruptedModelProfileMaterialization,
 	isInterruptedModelProfileMaterialization,
 	type ModelProfileOwnershipMarker,
-	readConfiguredModelChainEntryId,
 	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
 } from "../config/model-profile-ownership";
@@ -2655,7 +2654,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		);
 		const persistedChainEntryId =
 			materializationReceiptDigest !== undefined
-				? readConfiguredModelChainEntryId(existingBranch, "default")
+				? sessionManager.getModelProfileMaterializationKey(existingBranch)
 				: undefined;
 		const interruptedMaterialization = isInterruptedModelProfileMaterialization({
 			sessionId: sessionManager.getSessionId(),
@@ -6845,7 +6844,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						settings,
 						sessionId: sessionManager.getSessionId(),
 						persistedChain: session.getConfiguredModelChainState("default"),
-						persistedChainEntryId: readConfiguredModelChainEntryId(session.sessionManager.getBranch(), "default"),
+						persistedChainEntryId: session.sessionManager.getModelProfileMaterializationKey(),
 						currentDefaultEntries,
 					});
 				if (recoveryStillCurrent) {
