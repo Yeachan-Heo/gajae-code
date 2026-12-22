@@ -963,7 +963,7 @@ export async function runBashShellGuardian(): Promise<void> {
 	const [executable, ...args] = bashShellSupervisorArgv();
 	const supervisor = childProcess.spawn(executable!, args, {
 		detached: process.platform !== "win32",
-		// This process reloaded the project `.env` on startup; keep project hook
+		// The parent may have installed the project `.env`; keep project hook
 		// variables out of the supervisor -> runtime -> native shell chain.
 		env: projectSafeSpawnEnv(),
 		stdio: ["pipe", "inherit", "inherit"],

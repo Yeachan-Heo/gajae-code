@@ -314,7 +314,7 @@ export async function runBashShellSupervisor(): Promise<void> {
 	const worker = childProcess.spawn(command!, args, {
 		cwd: process.cwd(),
 		detached: false,
-		// This process reloaded the project `.env` on startup; the runtime's native
+		// The parent may have installed the project `.env`; the runtime's native
 		// shell imports its environment wholesale, so drop project hook variables.
 		env: { ...projectSafeSpawnEnv(), GJC_ISOLATED_SHELL_RUNTIME: "1" },
 		stdio: ["pipe", "pipe", "pipe"],

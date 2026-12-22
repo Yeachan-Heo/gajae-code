@@ -47,7 +47,7 @@
 - `read` of a YouTube URL in a confined session no longer runs `yt-dlp` on the host, where a `yt-dlp.conf` written in the root could run code outside the sandbox.
 - A confined session refuses models that run their own agent on the host (Devin, and Antigravity in agent mode), and no longer starts their CLIs in the root to list models or usage.
 - In a confined session, configured commands (status line, completion notification, `!command` values, AWS and Google credential helpers) and the Python that voice input runs start in the agent directory, so files in the root cannot change what they run.
-- The shell and walk workers never load the root's `.env`, which could make the prebuilt binary load its native library from the root.
+- The shell and walk workers never load the root's `.env`, which could make the prebuilt binary load its native library from the root. In every session, shell commands now see the project `.env` as it was when gjc started, not a later edit. After updating, restart sessions that are still open: their shell cannot start through the new binary.
 - `--confine=<value>` is rejected; the flag takes no value.
 - `local://` in a confined shell command is refused instead of creating directories outside the root.
 - `task` works in a confined session again: the binding the tool stamps on each task is no longer rejected as a declared one.
