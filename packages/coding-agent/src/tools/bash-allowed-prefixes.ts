@@ -8,6 +8,7 @@ import {
 	type StateArgvClassification,
 } from "../gjc-runtime/state-argv";
 import { CANONICAL_GJC_WORKFLOW_SKILLS } from "../skill-state/canonical-skills";
+import { hostGitRefusal } from "./workspace-confine";
 
 export interface BashAllowedPrefixesCheck {
 	allowed: boolean;
@@ -410,7 +411,9 @@ function inlineStateSessionIds(words: readonly string[]): string[] {
 	return ids;
 }
 
+/** No git runs in a confined root, where the model can rewrite `.git` ({@link hostGitRefusal}). */
 function gitCommonDir(directory: string): string | undefined {
+	if (hostGitRefusal(directory)) return undefined;
 	const result = Bun.spawnSync(["git", "-C", directory, "rev-parse", "--git-common-dir"], {
 		env: projectSafeSpawnEnv(),
 		stdout: "pipe",

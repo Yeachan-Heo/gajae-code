@@ -39,6 +39,7 @@ import type { ForkContextSeed } from "../session/agent-session";
 import { splitSelectorThinkingSuffix } from "../thinking";
 import { formatBytes, formatDuration } from "../tools/render-utils";
 import { renderTaskDescription } from "../tools/session-descriptions";
+import { ToolError } from "../tools/tool-errors";
 import { escapeXmlAttribute } from "../utils/xml-escape";
 import {
 	type AgentDefinition,
@@ -69,6 +70,7 @@ import {
 import { initializeLocalRoot, type LocalProtocolOptions, resolveLocalUrlToPath } from "../internal-urls";
 import { ArtifactManager } from "../session/artifacts";
 import { registerOwnedIfLineaged } from "../session/terminal-abort";
+import { directoryEscapesWorkspace } from "../tools/workspace-confine";
 import { generateCommitMessage } from "../utils/commit-message-generator";
 import * as git from "../utils/git";
 import { loadBundledAgents } from "./agents";
@@ -485,6 +487,15 @@ function callableAgents(agents: readonly AgentDefinition[], session: ToolSession
 		agent => !disabledAgents.has(agent.name) && (allowedSpawns === undefined || allowedSpawns.has(agent.name)),
 	);
 }
+/** Isolation clones and diffs the root with host git, so a confined session refuses it before any git runs. */
+function assertIsolationAllowed(session: ToolSession, params: TaskParams): void {
+	if (session.filesystemRoot !== undefined && "isolated" in params && params.isolated === true) {
+		throw new ToolError(
+			"Isolated tasks are unavailable in a confined session because isolation runs git outside the sandbox.",
+		);
+	}
+}
+
 function createTaskModeError(text: string): AgentToolResult<TaskToolDetails> {
 	return {
 		content: [{ type: "text", text }],
@@ -723,7 +734,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 */
 
 	get parameters(): TaskToolSchemaInstance {
-		const isolationEnabled = this.session.settings.get("task.isolation.mode") !== "none";
+		// Isolation runs host git in the root, which a confined session must never do.
+		const isolationEnabled =
+			this.session.settings.get("task.isolation.mode") !== "none" && this.session.filesystemRoot === undefined;
 		return getTaskSchema({ isolationEnabled, simpleMode: this.#getTaskSimpleMode() });
 	}
 
@@ -1073,6 +1086,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const session = this.session;
 		const params = normalizeTaskAdmissionParams(rawParams as TaskParams);
+		assertIsolationAllowed(session, params);
 		const simpleMode = session.settings.get("task.simple");
 		const validationError = validateTaskModeParams(simpleMode, params);
 		if (validationError) {
@@ -1861,6 +1875,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		},
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const session = this.session;
+		assertIsolationAllowed(session, params);
 		const ownedJobManager = executionOverrides?.asyncJobManager ?? this.#resolveOwnedJobManager();
 		const startTime = Date.now();
 		// Pre-discovery authority: session cwd must still match the capture from create().
@@ -2546,8 +2561,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				}
 				if (!isIsolated) {
 					await assertExecutionRootMatchesRepositoryBinding(session.cwd, taskRepositoryBinding);
+					if (session.filesystemRoot && (await directoryEscapesWorkspace(session.filesystemRoot, session.cwd))) {
+						throw new Error(`Task cwd escapes the confined session root (${session.filesystemRoot}).`);
+					}
 					const result = await this.#runSubprocess({
 						cwd: session.cwd,
+						parentFilesystemRoot: session.filesystemRoot,
+						parentConfineNetworkMode: session.confineNetworkMode,
 						agent: effectiveAgent,
 						task: renderTaskAssignment(task.assignment, simpleMode),
 						assignment: task.assignment.trim(),
@@ -2639,10 +2659,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					const isolationDir = isolationHandle.mergedDir;
 					// Isolated worktrees must preserve the source repository identity (#2901).
 					await assertExecutionRootMatchesRepositoryBinding(isolationDir, taskRepositoryBinding);
+					if (session.filesystemRoot && (await directoryEscapesWorkspace(session.filesystemRoot, isolationDir))) {
+						throw new Error(`Task worktree escapes the confined session root (${session.filesystemRoot}).`);
+					}
 
 					const result = await this.#runSubprocess({
 						cwd: session.cwd,
 						worktree: isolationDir,
+						parentFilesystemRoot: session.filesystemRoot,
+						parentConfineNetworkMode: session.confineNetworkMode,
 						agent: effectiveAgent,
 						task: renderTaskAssignment(task.assignment, simpleMode),
 						assignment: task.assignment.trim(),
