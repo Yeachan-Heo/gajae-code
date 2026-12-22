@@ -13,6 +13,7 @@ import {
 	type RoutingSettingsPreview,
 } from "../../sdk/routing-settings";
 import { theme } from "../theme/theme";
+import { modelCursor } from "./model-cursor";
 
 /** Longest rendered panel line before truncation. */
 export const MAX_PANEL_LINE_WIDTH = 200;
@@ -381,7 +382,7 @@ export class SmartRoutingPanelComponent extends Container {
 		this.addChild(new Text(theme.fg("muted", providersLabel), 0, 0));
 		for (let index = 0; index < this.#draft.providers.length; index++) {
 			const provider = this.#draft.providers[index] ?? "";
-			const prefix = index === this.#providerCursor ? theme.fg("accent", `${theme.nav.cursor} `) : "  ";
+			const prefix = index === this.#providerCursor ? theme.fg("accent", `${modelCursor()} `) : "  ";
 			this.addChild(new Text(`${prefix}${displaySafe(provider)}`, 0, 0));
 		}
 		if (this.#draft.providers.length === 0)
