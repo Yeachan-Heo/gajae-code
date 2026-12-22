@@ -788,6 +788,10 @@ describe("tool completion compacts the pinned TUI", () => {
 						await render();
 						const buffer = plain(terminal.getScrollBuffer());
 						expect(buffer.filter(line => line.includes("preceding-"))).toHaveLength(1);
+						const folded = tokens(plain(toolA.render(computeIrcWorkLaneWidths(width, true).leftWidth)));
+						const expected = [...nativeBefore, ...folded.filter(id => !nativeBefore.includes(id))];
+						expect(tokens(buffer.slice(0, -terminal.rows))).toEqual(expected);
+						expect(tokens(buffer)).toEqual(expected);
 						expect(buffer.filter(line => line.includes("result-b"))).toHaveLength(50);
 						return;
 					}
