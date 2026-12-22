@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -814,9 +815,14 @@ describe("Broker spawn substrate provider", () => {
 		});
 		const failed = await interrupted.launch({ ...launchSpec(cwd), childSessionId: "pending-child" });
 		expect(failed.ok).toBeFalse();
-		expect(await interrupted.recoverLaunch!({ childSessionId: "pending-child", cwd })).toEqual({
-			kind: "uncertain",
-		});
+		expect(await interrupted.recoverLaunch!({ childSessionId: "pending-child", cwd })).toEqual({ kind: "absent" });
+		const pendingRecoveryDirectory = path.join(
+			launchStateRoot,
+			"sdk",
+			"spawn-launches",
+			createHash("sha256").update("pending-child", "utf8").digest("hex"),
+		);
+		await expect(fs.stat(pendingRecoveryDirectory)).rejects.toMatchObject({ code: "ENOENT" });
 	});
 
 	it("returns gone only after the durable headless proof matches an absent process", async () => {

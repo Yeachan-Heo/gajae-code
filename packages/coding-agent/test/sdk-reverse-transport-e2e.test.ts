@@ -30,8 +30,12 @@ test("reverse transport keeps typed lease frames isolated across reconnect and h
 				onFrame = undefined;
 			};
 		},
-		installProviderDefinitions: (capability, definitions) => installedDefinitions.set(capability, definitions),
-		onProviderDefinitionsRemoved: capability => installedDefinitions.delete(capability),
+		installProviderDefinitions: (capability, definitions) => {
+			installedDefinitions.set(capability, definitions);
+		},
+		onProviderDefinitionsRemoved: capability => {
+			installedDefinitions.delete(capability);
+		},
 	});
 	server.onSdkFrame((_error, event) => {
 		if (!event) return;
