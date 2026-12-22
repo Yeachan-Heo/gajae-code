@@ -35330,11 +35330,6 @@ export class AgentSession {
 		for (let index = 0; index < configured.entries.length; index += 1) {
 			if (controller.chain.entries[index] !== configured.entries[index]) return 0;
 		}
-		// Once a preserved candidate fails an actual request, managed fallback policy
-		// owns its suppression and cooldown; only reconsider candidates that were
-		// skipped as unavailable during resolution.
-		const failed = this.#preservedProfileRequestFailedSelectors.get(controller);
-		if (failed && configured.entries.some(selector => failed.has(selector))) return 0;
 		return configured.entries.length;
 	}
 
@@ -35350,11 +35345,29 @@ export class AgentSession {
 				: undefined) ?? controller.currentSelector();
 		const preservedCandidateCount = this.#preservedProfileFallbackCandidateCount(controller);
 		// Reconsider preserved profile candidates on each new turn while the
-		// runtime chain is positioned on the appended Settings default.
-		const resolutionStart =
-			preservedCandidateCount > 0 && controller.activeIndex >= preservedCandidateCount ? 0 : controller.activeIndex;
+		// runtime chain is positioned on the appended Settings default. Exclude
+		// candidates that failed an actual managed request; unavailable candidates
+		// remain eligible. Mapping the filtered indices back keeps the controller on
+		// the full runtime chain.
+		const reconsiderPreserved = preservedCandidateCount > 0 && controller.activeIndex >= preservedCandidateCount;
+		const failedPreserved = this.#preservedProfileRequestFailedSelectors.get(controller);
+		const eligiblePreservedIndices: number[] = [];
+		if (reconsiderPreserved) {
+			for (let index = 0; index < preservedCandidateCount; index += 1) {
+				const selector = controller.chain.entries[index];
+				if (selector !== undefined && !failedPreserved?.has(selector)) eligiblePreservedIndices.push(index);
+			}
+		}
+		const reconsidering = reconsiderPreserved && eligiblePreservedIndices.length > 0;
+		const resolutionStart = reconsidering ? 0 : controller.activeIndex;
+		const resolutionEntries = reconsidering
+			? [
+					...eligiblePreservedIndices.map(index => controller.chain.entries[index]!),
+					...controller.chain.entries.slice(preservedCandidateCount),
+				]
+			: controller.chain.entries.slice(resolutionStart);
 		const resolution = await resolveModelChainWithAuth(
-			controller.chain.entries.slice(resolutionStart),
+			resolutionEntries,
 			this.#modelRegistry,
 			this.settings,
 			this.credentialSessionId,
@@ -35366,13 +35379,17 @@ export class AgentSession {
 				...(this.#persistedModelProfileAliasIntent("default") ?? {}),
 			},
 		);
-		const activeIndex = resolutionStart + resolution.activeIndex;
+		const activeIndex = reconsidering
+			? resolution.activeIndex < eligiblePreservedIndices.length
+				? eligiblePreservedIndices[resolution.activeIndex]!
+				: preservedCandidateCount + (resolution.activeIndex - eligiblePreservedIndices.length)
+			: resolutionStart + resolution.activeIndex;
 		const thinkingLevel = this.#thinkingLevelForResolvedFallback(
 			resolution.explicitThinkingLevel,
 			resolution.thinkingLevel,
 		);
 		const skips =
-			preservedCandidateCount > 0 && resolutionStart === 0
+			reconsidering || (preservedCandidateCount > 0 && resolutionStart === 0)
 				? resolution.skips
 				: [...controller.skips, ...resolution.skips];
 		controller.seedResolution(activeIndex, skips);

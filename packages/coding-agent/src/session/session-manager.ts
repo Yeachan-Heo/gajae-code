@@ -18960,7 +18960,7 @@ export class SessionManager {
 				...(options.configuredDefaultChainIdentity ? { identity: options.configuredDefaultChainIdentity } : {}),
 				explicitHead: true,
 				cleared: options.configuredDefaultChain.length === 0,
-				...(options.appendThinkingLevel ? { selectionThinkingLevel: thinkingLevel ?? null } : {}),
+				selectionThinkingLevel: thinkingLevel ?? null,
 			};
 			entryIds.set(chainEntry.id, chainEntry);
 			entries.push(chainEntry);

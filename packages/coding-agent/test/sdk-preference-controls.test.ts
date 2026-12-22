@@ -3,7 +3,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Agent, type StreamFn } from "@gajae-code/agent-core";
+import { Agent, type StreamFn, ThinkingLevel } from "@gajae-code/agent-core";
 import { type AssistantMessage, bindCredentialToOrigin, Effort, type Model } from "@gajae-code/ai";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { getSidecarCacheRootDir } from "@gajae-code/utils";
@@ -3701,6 +3701,66 @@ describe("SDK preference controls", () => {
 		expect(f.session.model).toBe(third);
 	});
 
+	it("reconsiders unavailable preserved candidates even after a sibling candidate fails a request", async () => {
+		const f = await fixture(true);
+		const third: Model = { ...first, id: "nested/third", name: "Third" };
+		const chainProfile: ModelProfileDefinition = {
+			name: "fixture/two-candidate-profile",
+			source: "user",
+			requiredProviders: ["fixture"],
+			modelMapping: {
+				default: ["fixture/first", "fixture/nested/second"],
+				executor: "fixture/first:low",
+			},
+		};
+		installProfiles(f, chainProfile);
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third]);
+		await f.controls.selectProfile({ name: chainProfile.name, scope: "global" });
+		f.settings.setGlobalModelRole("default", "fixture/nested/third");
+		await f.settings.flush();
+		await f.controls.selectModel({
+			provider: "fixture",
+			modelId: "nested/third",
+			scope: "session",
+			preserveGlobalProfile: true,
+		});
+		f.settings.set("fallback.maxAttempts", 1);
+		f.settings.set("fallback.circuitCooldownMs", 0);
+		f.settings.set("retry.baseDelayMs", 1);
+		await f.settings.flush();
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([third]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([third]);
+		await f.session.newSession();
+		expect(f.session.model).toBe(third);
+		expect(f.session.getDefaultFallbackRuntimeState().chain.entries).toEqual([
+			"fixture/first",
+			"fixture/nested/second",
+			"fixture/nested/third",
+		]);
+		const requests: Model[] = [];
+		f.session.agent.streamFn = model => {
+			requests.push(model);
+			return model.id === "nested/second" ? failingStream(model) : successfulStream(model);
+		};
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([second, third]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([second, third]);
+		await f.session.prompt("select second profile candidate");
+		await f.session.waitForIdle();
+		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual([
+			"fixture/nested/second",
+			"fixture/nested/third",
+		]);
+		expect(f.session.model).toBe(third);
+		requests.length = 0;
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third]);
+		await f.session.prompt("reconsider unavailable first candidate");
+		await f.session.waitForIdle();
+		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/first"]);
+		expect(f.session.model).toBe(first);
+	});
+
 	it("skips a catalog-present Settings default whose credential fails and reports the recovery switch", async () => {
 		const f = await fixture(true);
 		const alt: Model = { ...first, id: "alt", name: "Alt", provider: "fixture-alt" };
@@ -4717,6 +4777,44 @@ describe("SDK preference controls", () => {
 			const { outcome, scope } = await reopenPair(`${[...baseLines, ...stagedLines.slice(0, cut)].join("\n")}\n`);
 			expect(outcome).toBe(cut === 0 ? "old" : "new");
 			expect(scope).toBe(cut === 0 ? "session" : "global config");
+		}
+	});
+
+	it("restores the preserved effort when it matches the live level and the global default later changes", async () => {
+		const f = await fixture(true);
+		await f.controls.writeModelDefaults({
+			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
+		});
+		await f.controls.patchConfig({ scope: "global", patch: { defaultThinkingLevel: Effort.Low } });
+		await f.session.setThinkingLevelForControl(ThinkingLevel.Inherit, false);
+		expect(f.session.thinkingLevel).toBe(Effort.Low);
+		await f.session.setModelTemporary(second, Effort.Low, {
+			persistAsSessionDefault: true,
+			cause: "user-selection",
+			preserveGlobalProfile: true,
+		});
+		expect(f.session.thinkingLevel).toBe(Effort.Low);
+		const sessionFile = f.session.sessionFile;
+		if (!sessionFile) throw new Error("Expected durable session file");
+		await f.session.sessionManager.flush();
+		const preservedChain = (await Bun.file(sessionFile).text())
+			.split("\n")
+			.filter(Boolean)
+			.map(line => JSON.parse(line) as { type?: string; identity?: string; selectionThinkingLevel?: string | null })
+			.filter(
+				entry =>
+					entry.type === "configured_model_chain" && entry.identity === "session-local-preserved-global-profile",
+			);
+		expect(preservedChain.at(-1)?.selectionThinkingLevel).toBe(Effort.Low);
+		await f.controls.patchConfig({ scope: "global", patch: { defaultThinkingLevel: Effort.High } });
+		const { session, manager, settings } = await reopenSession(f, sessionFile);
+		try {
+			expect(session.model).toBe(second);
+			expect(session.thinkingLevel).toBe(Effort.Low);
+		} finally {
+			await session.dispose();
+			await manager.close();
+			await settings.close();
 		}
 	});
 
