@@ -200,7 +200,7 @@ interface CommandOptions {
 }
 
 /** Disable configured Trace2 destinations and drop Git for Windows stdio overrides. */
-function inertSpawnEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
+export function inertSpawnEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
 	const cleared = { ...env };
 	for (const name of Object.keys(env)) {
 		if (name.toUpperCase().startsWith("GIT_TRACE")) cleared[name] = undefined;
@@ -219,7 +219,7 @@ function normalizeStdin(input: CommandOptions["stdin"]): "ignore" | Uint8Array {
 // Never let dotenv, a later PATH mutation, or an empty search component select
 // the executable. In particular, config inspection precedes the version probe.
 let pinnedGit: { binary: string; searchPath: string } | undefined;
-function inertGitExecutable(): { binary: string; searchPath: string } {
+export function inertGitExecutable(): { binary: string; searchPath: string } {
 	if (pinnedGit) return pinnedGit;
 	const snapshot = startupProjectEnvSnapshot();
 	const inherited = "incomplete" in snapshot && snapshot.incomplete ? undefined : $inheritedEnv("PATH");
