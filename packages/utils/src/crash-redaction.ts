@@ -590,6 +590,9 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 				if (text[end] === quote) break;
 			}
 			const value = text.slice(start, end);
+			// Redact every multiline value through its boundary, including an unterminated
+			// quote and a closed value followed by a suffix expression. The closing quote
+			// and any suffix stay untouched because `copied` resumes at `end`.
 			if (value.includes("\n")) {
 				output +=
 					text.slice(copied, start) +
@@ -895,13 +898,13 @@ function linePreservingPlaceholderHook(matchedText: string, placeholder: string)
 	// Multi-line: preserve structure
 	const result: string[] = [];
 
-	// First line: keep verbatim if only brackets/whitespace, or if it ends with an opening bracket
+	// First line: keep verbatim only if it is purely structural; any other content is
+	// credential material and must be masked even when the line ends with an opening
+	// bracket. Retaining arbitrary first-line bytes to preserve bracket shape leaks
+	// values such as `{ note: "opaque-value", nested: {`.
 	const firstLine = lines[0];
 	if (/^[\s[\]{},]*$/.test(firstLine)) {
 		// Only brackets/whitespace/commas: keep as-is
-		result.push(firstLine);
-	} else if (/[[{][ \t]*$/.test(firstLine)) {
-		// Ends with an opening bracket: preserve the line as-is to maintain bracket structure
 		result.push(firstLine);
 	} else {
 		// Has content: use placeholder
