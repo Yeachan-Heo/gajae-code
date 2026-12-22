@@ -1,7 +1,7 @@
 import { type ResolvedThinkingLevel, ThinkingLevel } from "@gajae-code/agent-core/thinking";
 import {
 	clampThinkingLevelForModel,
-	type Effort,
+	Effort,
 	getMiniMaxThinkingMode,
 	getSupportedEfforts,
 	isAnthropicThinkingAlwaysOnModel,
@@ -77,7 +77,9 @@ export function getSelectableThinkingLevels(model: Model): ThinkingLevel[] {
 
 /** Lowest real effort of an always-on model, which is what an Off request resolves to. */
 function alwaysOnFloor(model: Model): Effort | undefined {
-	return clampThinkingLevelForModel(model, getSupportedEfforts(model)[0]);
+	// `persistent` is an opt-in mode, never the floor an Off request falls back to.
+	const depths = getSupportedEfforts(model).filter(effort => effort !== Effort.Persistent);
+	return depths.length > 0 ? clampThinkingLevelForModel(model, depths[0]) : undefined;
 }
 
 /**

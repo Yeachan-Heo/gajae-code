@@ -5270,12 +5270,20 @@ async function buildGrpcRequest(
 			: {}),
 	});
 
-	if (options?.onPayload) {
+	if (options?.onPayload || options?.onPayloadObserved) {
 		const payload = toJson(AgentRunRequestSchema, runRequest);
-		const replacement = await options.onPayload(payload, model, options.attemptScope, options.signal);
-		if (replacement !== undefined) {
-			runRequest = fromJson(AgentRunRequestSchema, replacement as JsonValue);
+		if (options.onPayload) {
+			const replacement = await options.onPayload(payload, model, options.attemptScope, options.signal);
+			if (replacement !== undefined) {
+				runRequest = fromJson(AgentRunRequestSchema, replacement as JsonValue);
+			}
 		}
+		options?.onPayloadObserved?.(
+			toJson(AgentRunRequestSchema, runRequest),
+			model,
+			options?.attemptScope,
+			options?.signal,
+		);
 	}
 
 	// Tools are sent later via requestContext (exec handshake)

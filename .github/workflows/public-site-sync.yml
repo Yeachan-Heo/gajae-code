@@ -3,8 +3,34 @@ name: Public site sync
 on:
   pull_request:
     branches: [dev, main]
+    paths:
+      - "package.json"
+      - "bun.lock"
+      - "packages/*/package.json"
+      - "README.md"
+      - "docs/**"
+      - "packages/*/README.md"
+      - "packages/coding-agent/CHANGELOG.md"
+      - "packages/coding-agent/src/internal-urls/docs-index.generated.ts"
+      - "packages/coding-agent/scripts/generate-docs-index.ts"
+      - "scripts/check-public-version-sync.ts"
+      - "scripts/release-evidence.ts"
+      - ".github/workflows/public-site-sync.yml"
   push:
     branches: [dev, main]
+    paths:
+      - "package.json"
+      - "bun.lock"
+      - "packages/*/package.json"
+      - "README.md"
+      - "docs/**"
+      - "packages/*/README.md"
+      - "packages/coding-agent/CHANGELOG.md"
+      - "packages/coding-agent/src/internal-urls/docs-index.generated.ts"
+      - "packages/coding-agent/scripts/generate-docs-index.ts"
+      - "scripts/check-public-version-sync.ts"
+      - "scripts/release-evidence.ts"
+      - ".github/workflows/public-site-sync.yml"
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
@@ -13,8 +39,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # PRs have their own per-PR group and may cancel their own predecessor. Push,
+  # schedule and manual runs never cancel each other or a PR run.
+  group: ${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-{1}-{2}', github.workflow, github.ref, github.event_name) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   local-public-sync:

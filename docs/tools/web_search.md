@@ -29,6 +29,7 @@
   - `packages/coding-agent/src/web/search/providers/searxng.ts` — self-hosted SearXNG adapter.
   - `packages/coding-agent/src/web/search/providers/specstream.ts` — SpecStream web search API adapter.
   - `packages/coding-agent/src/web/search/providers/sofya.ts` — Sofya search API adapter.
+  - `packages/coding-agent/src/web/search/providers/contextdev.ts` — Context.dev search API adapter.
   - `packages/coding-agent/src/web/search/providers/synthetic.ts` — Synthetic search adapter.
   - `packages/coding-agent/src/web/search/providers/tavily.ts` — Tavily search adapter.
   - `packages/coding-agent/src/web/search/providers/zai.ts` — Z.AI remote search adapter.
@@ -113,6 +114,7 @@ Streaming: none. `WebSearchTool.execute()` does not forward its `_signal` argume
   - **Keenable selection**: set `providers.webSearch` to `keenable` (or list it in `web_search.fallback`). It needs no key; `KEENABLE_API_KEY` (or a stored `keenable` credential) only raises rate limits. Like other standalone providers it is never picked in `auto`.
   - **SpecStream selection**: set `providers.webSearch` to `specstream` (or list it in `web_search.fallback`) and provide `SPECSTREAM_API_KEY` (or a stored `specstream` credential). Like Tavily, it is not scanned in `auto` just because an env key exists, and selecting it without a key falls through to DuckDuckGo.
   - **Sofya selection**: set `providers.webSearch` to `sofya` (or list it in `web_search.fallback`) and provide `SOFYA_API_KEY`. Keys are created at https://sofya.co/dashboard. Like other standalone providers it is never picked in `auto`.
+  - **Context.dev selection**: set `providers.webSearch` to `contextdev` (or list it in `web_search.fallback`) and provide `CONTEXT_DEV_API_KEY`. Keys are created at https://www.context.dev/dashboard/api-keys. Like other standalone providers it is never picked in `auto`, and keyless trial access is not used.
   - **Active-model-gated auto**: in `auto` mode, resolution first maps the active model's provider to its own native search via `MODEL_PROVIDER_TO_SEARCH` (`openai|openai-codex→codex`, `anthropic→anthropic`, `google|gemini→gemini`, `moonshot|kimi-code|kimi→kimi`, `zai`, `perplexity`, `synthetic`) and `inferNativeProviderFromModel()`, used when that provider's canonical creds exist. When no canonical native is selected, `activeContextNativeId()` drives native search through the active model's OWN credential + `baseUrl` (native-over-proxy), dispatched by wire `api`: `anthropic-messages`+`claude-*`→`anthropic` (reuses `ctx` key/baseUrl via `searchAnthropic`), `openai-responses`/`openai-completions`→`openai-compatible`, `google-generative-ai`+`gemini-*`→`gemini` (Generative Language `generateContent`). The native provider fails closed (and the chain falls through to DuckDuckGo) if the endpoint does not actually support web search. `SEARCH_PROVIDER_ORDER` no longer drives auto credential scanning — it is retained for explicit selection, labels, and CLI option lists.
 - **Provider adapters**
   - **Insane** — `packages/coding-agent/src/web/search/providers/insane.ts`
@@ -229,6 +231,11 @@ Streaming: none. `WebSearchTool.execute()` does not forward its `_signal` argume
     - `limit` and `num_search_results` are collapsed together before dispatch, clamped to `1..20`, default `10`.
     - Rows without an absolute `http(s)` URL are dropped; a nonempty `results` array with no usable row, or a body without a `results` array, is a `502` provider error so the fallback chain runs.
     - Output: `sources` only (snippet from `description`, else `content`; control characters and whitespace runs in titles and snippets collapsed to single spaces; `publishedDate`/`ageSeconds` from `published_date` when present); `authMode: "api_key"`.
+  - **Context.dev** — `packages/coding-agent/src/web/search/providers/contextdev.ts`
+    - Availability: `contextdev` credential in `AuthStorage` or env `CONTEXT_DEV_API_KEY` (user-provided key required; keyless trial access is not used).
+    - Querying: POST `https://api.context.dev/v1/search` with `{ query, limit }` and `Authorization: Bearer <key>`, using `redirect: "error"` so a redirect cannot forward the keyed POST. For `recency`, adds `index: { id: "web", date: { from: <ISO timestamp> } }` (1/7/30/365 days back). Ignores `max_tokens` and `temperature`.
+    - `limit` and `num_search_results` are collapsed together before dispatch, clamped to `1..100`, default `10`.
+    - Output: `sources` only (snippet from `description`; control characters and whitespace runs in titles, snippets and dates collapsed to single spaces; `publishedDate`/`ageSeconds` from `published_at` when present); `authMode: "api_key"`. Rows without an absolute credential-free `http(s)` URL are dropped; a nonempty `results` array with no usable row, or a body without a `results` array, is a `502` provider error so the fallback chain runs. API errors flatten `detail[].msg` entries into one message.
 
 ## Side Effects
 - Network
@@ -245,7 +252,7 @@ Streaming: none. `WebSearchTool.execute()` does not forward its `_signal` argume
   - Many provider adapters accept `AbortSignal`, but `WebSearchTool.execute()` does not pass its `_signal` into `executeSearch()`. Internal callers can still use cancellation by calling `runSearchQuery()` / `executeSearch()` with `signal` embedded in params.
 
 ## Limits & Caps
-- Provider registry size: 19 providers (`SEARCH_PROVIDER_ORDER` in `packages/coding-agent/src/web/search/provider.ts`), including the keyless `duckduckgo` default/fallback and selectable `insane` safe-public-route provider. `SEARCH_PROVIDER_ORDER` no longer drives auto selection — see "Active-model-gated auto" above.
+- Provider registry size: 21 providers (`SEARCH_PROVIDER_ORDER` in `packages/coding-agent/src/web/search/provider.ts`), including the keyless `duckduckgo` default/fallback and selectable `insane` safe-public-route provider. `SEARCH_PROVIDER_ORDER` no longer drives auto selection — see "Active-model-gated auto" above.
 - Insane result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/insane.ts`).
 - Insane public-route response bodies are limited to 1 MiB after transfer/content decoding; oversized declared or streamed bodies are cancelled and that route fails closed (`packages/coding-agent/src/web/search/providers/insane.ts`).
 - `formatSearchResponseForLlm()` truncates source snippets and citation text to 240 chars (`packages/coding-agent/src/web/search/index.ts`).
@@ -257,6 +264,7 @@ Streaming: none. `WebSearchTool.execute()` does not forward its `_signal` argume
 - Kagi result count: default `10`, max `40` (`packages/coding-agent/src/web/search/providers/kagi.ts`).
 - SearXNG result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/searxng.ts`).
 - Keenable result count: default `10`, max `50` (`packages/coding-agent/src/web/search/providers/keenable.ts`).
+- Context.dev result count: default `10`, max `100` (`packages/coding-agent/src/web/search/providers/contextdev.ts`).
 - SpecStream result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/specstream.ts`).
 - Sofya result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/sofya.ts`).
 - Perplexity API-key mode defaults: `max_tokens = 8192`, `temperature = 0.2`, `num_search_results = 10` (`packages/coding-agent/src/web/search/providers/perplexity.ts`).

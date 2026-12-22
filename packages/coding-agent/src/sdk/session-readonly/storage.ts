@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { isEnoent, peekFile } from "@gajae-code/utils";
+import { isEnoent } from "@gajae-code/utils";
 
 const utf8Decoder = new TextDecoder("utf-8");
 
@@ -193,6 +193,19 @@ export class FileSessionReader implements SessionStorageReader {
 	}
 
 	async readTextPrefix(path: string, maxBytes: number): Promise<string> {
-		return peekFile(path, maxBytes, header => utf8Decoder.decode(header));
+		if (maxBytes <= 0) return "";
+		const handle = await fs.promises.open(path, "r");
+		try {
+			const buffer = Buffer.alloc(maxBytes);
+			let offset = 0;
+			while (offset < maxBytes) {
+				const { bytesRead } = await handle.read(buffer, offset, maxBytes - offset, offset);
+				if (bytesRead === 0) break;
+				offset += bytesRead;
+			}
+			return utf8Decoder.decode(buffer.subarray(0, offset));
+		} finally {
+			await handle.close();
+		}
 	}
 }

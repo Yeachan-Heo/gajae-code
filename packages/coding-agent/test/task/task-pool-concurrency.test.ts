@@ -76,6 +76,18 @@ describe("SessionTaskPool", () => {
 		pool.release(holder);
 		expect(await settlesSoon(pool.acquire(0))).toBe(true);
 	});
+
+	it("applies live limits even when admission at a new depth is cancelled", async () => {
+		const { pool, settings } = poolWithLimit(1);
+		const holder = await pool.acquire(0);
+		const waiter = pool.acquire(0);
+		settings.set("task.maxConcurrency", 2);
+		const reason = new Error("cancelled");
+		await expect(pool.acquire(1, AbortSignal.abort(reason))).rejects.toBe(reason);
+		expect(await settlesSoon(waiter)).toBe(true);
+		pool.release(await waiter);
+		pool.release(holder);
+	});
 });
 
 const tempDirs: string[] = [];

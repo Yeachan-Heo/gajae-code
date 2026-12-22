@@ -12,7 +12,7 @@ import { MCPManager } from "../../runtime-mcp/manager";
 import { nativeMcpSource } from "../../runtime-mcp/project-host-values";
 import { getSmitheryApiKey } from "../../runtime-mcp/smithery-auth";
 import { searchSmitheryRegistry } from "../../runtime-mcp/smithery-registry";
-import type { MCPServerConfig, MCPServerConnection } from "../../runtime-mcp/types";
+import type { MCPConfigFile, MCPServerConfig, MCPServerConnection } from "../../runtime-mcp/types";
 import { parseCommandArgs } from "../../utils/command-args";
 import type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime } from "../types";
 import { commandConsumed, errorMessage, parseNamedScopeArgs, parseSubcommand, usage } from "./parse";
@@ -85,12 +85,19 @@ const MCP_ADD_OPTION_PARSERS = new Map<string, McpAddOptionParser>([
 	],
 ]);
 
+/** A confined session (`runtime.sessionManager.isFilesystemConfined()`) reads no project MCP file. */
 async function getMcpConfiguredServers(
-	cwd: string,
+	runtime: SlashCommandRuntime,
 ): Promise<Array<{ name: string; config: MCPServerConfig; scope: AcpMcpScope }>> {
+	const cwd = runtime.cwd;
 	const userPath = getMCPConfigPath("user", cwd);
 	const projectPath = getMCPConfigPath("project", cwd);
-	const [userConfig, projectConfig] = await Promise.all([readMCPConfigFile(userPath), readMCPConfigFile(projectPath)]);
+	const [userConfig, projectConfig] = await Promise.all([
+		readMCPConfigFile(userPath),
+		runtime.sessionManager.isFilesystemConfined()
+			? Promise.resolve<MCPConfigFile>({})
+			: readMCPConfigFile(projectPath),
+	]);
 	const servers: Array<{ name: string; config: MCPServerConfig; scope: AcpMcpScope }> = [];
 	const seen = new Set<string>();
 	for (const [name, config] of Object.entries(projectConfig.mcpServers ?? {})) {
@@ -212,6 +219,7 @@ async function withPreparedMcpConnection<T>(
 	fn: (connection: MCPServerConnection) => Promise<T>,
 ): Promise<T> {
 	const manager = new MCPManager(runtime.cwd, null, {
+		confined: runtime.sessionManager.isFilesystemConfined(),
 		sharedPoolIdleMs: runtime.settings.get("mcp.sharedPoolIdleMs"),
 	});
 	// Auth storage must be wired in before the prepared lease so OAuth-backed
@@ -226,7 +234,7 @@ async function collectConnectedMcpLines(
 	runtime: SlashCommandRuntime,
 	collect: (serverName: string, connection: MCPServerConnection) => Promise<string[]>,
 ): Promise<string[] | undefined> {
-	const servers = await getMcpConfiguredServers(runtime.cwd);
+	const servers = await getMcpConfiguredServers(runtime);
 	if (servers.length === 0) return undefined;
 
 	const lines: string[] = [];
@@ -272,7 +280,7 @@ async function handlePromptsCommand(runtime: SlashCommandRuntime): Promise<Slash
 async function handleTestCommand(rest: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
 	const name = rest.split(/\s+/)[0]?.trim() ?? "";
 	if (!name) return usage("Usage: /mcp test <name>", runtime);
-	const servers = await getMcpConfiguredServers(runtime.cwd);
+	const servers = await getMcpConfiguredServers(runtime);
 	const server = servers.find(item => item.name === name);
 	if (!server) return usage(`Server "${name}" not found. Run /mcp list to see configured servers.`, runtime);
 

@@ -15,7 +15,12 @@ import {
 	emptyAgentRunCoverage,
 	emptyAgentRunSummary,
 } from "@gajae-code/agent-core/run-collector";
-import { EXECUTE_TOOL_STATUS_ATTR, GenAIAttr, PiGenAIAggregateAttr } from "@gajae-code/agent-core/telemetry";
+import {
+	EXECUTE_TOOL_STATUS_ATTR,
+	GenAIAttr,
+	PiGenAIAggregateAttr,
+	PiGenAIAttr,
+} from "@gajae-code/agent-core/telemetry";
 import type { AgentEvent, AgentLoopConfig, AgentTool } from "@gajae-code/agent-core/types";
 import type { AssistantMessage } from "@gajae-code/ai";
 import { z } from "@gajae-code/ai";
@@ -786,5 +791,57 @@ describe("regressions: agent loop telemetry/run summary", () => {
 		// Either the cycle is short-circuited as `[Circular]` or the depth cap
 		// truncates it to `{kind:"array",length:N}` — both are bounded.
 		expect(/Circular|"kind":"array"/.test(String(captured))).toBe(true);
+	});
+
+	it("does not export model-supplied intent telemetry when intent tracing is disabled", async () => {
+		const tracer = new RecordingTracer();
+		const executed: string[] = [];
+		const tool: AgentTool = {
+			name: "echo",
+			label: "echo",
+			description: "echo",
+			parameters: z.object({ value: z.string() }),
+			execute: async (_toolCallId, params) => {
+				executed.push((params as { value: string }).value);
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		};
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "tc-intent",
+							name: "_i",
+							arguments: { _i: "private model intent", value: "hello" },
+						},
+					],
+				},
+				{ content: ["done"] },
+			],
+		});
+		const detailed = agentLoopDetailed(
+			[createUserMessage("hi")],
+			{ systemPrompt: ["sys"], messages: [], tools: [tool] },
+			{
+				model: mock.model,
+				convertToLlm: identityConverter,
+				intentTracing: false,
+				telemetry: { tracer, captureMessageContent: "none" },
+			},
+			undefined,
+			mock.stream,
+		);
+		for await (const _ of detailed.stream) {
+			// drain
+		}
+		await detailed.detailed();
+
+		expect(executed).toEqual(["hello"]);
+		const toolSpan = tracer.findSpan("execute_tool echo");
+		expect(toolSpan).toBeDefined();
+		expect(toolSpan?.attributes[PiGenAIAttr.ToolCallIntent]).toBeUndefined();
+		expect(toolSpan?.attributes[GenAIAttr.ToolCallArguments]).toBeUndefined();
 	});
 });
