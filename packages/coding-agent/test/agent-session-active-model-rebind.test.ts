@@ -2009,11 +2009,13 @@ describe("AgentSession active model rebind after a provider configuration change
 			expect(accepted).toMatchObject({ ok: true });
 			const { commandId, turnId } = acceptedCorrelation(accepted);
 			const terminal = await waitForBusTerminal(frames, commandId, turnId, "bus provider failure");
-			expect(terminal.outcome?.providerCode).not.toBe(MODEL_UNAVAILABLE_CODE);
-			expect(terminal.outcome?.message).not.toBe(MODEL_UNAVAILABLE_RECOVERY_MESSAGE);
-			expect(terminal.error?.code).not.toBe(MODEL_UNAVAILABLE_CODE);
+			const rejection = {
+				error: { code: "provider_rejected" },
+				outcome: { kind: "failed", category: "provider_rejected", providerCode: "provider_rejected" },
+			};
+			expect(terminal).toMatchObject(rejection);
 			const result = await client.query("turn.result", { kind: "prompt", commandId, turnId });
-			expect(result).toMatchObject({ ok: true, result: { status: "failed" } });
+			expect(result).toMatchObject({ ok: true, result: { status: "failed", ...rejection } });
 			const wire = JSON.stringify([terminal, result]);
 			expect(wire).not.toContain(MODEL_UNAVAILABLE_CODE);
 			expect(wire).not.toContain(MODEL_UNAVAILABLE_RECOVERY_MESSAGE);

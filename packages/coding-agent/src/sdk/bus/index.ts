@@ -11155,7 +11155,7 @@ export function createNotificationsExtension(
 				| undefined;
 			const pendingOutcome = rt.peekPromptPendingOutcome(correlation);
 			// Only a session-marked assistant may publish the reserved recovery signal.
-			const localRefusal = !pendingOutcome && isLocalModelRefusal(terminalAssistant);
+			let modelFailureCode: string | undefined;
 			let outcome: SdkPromptTerminalOutcome;
 			if (pendingOutcome) outcome = pendingOutcome;
 			else if (finalAssistant?.stopReason === "length")
@@ -11175,7 +11175,25 @@ export function createNotificationsExtension(
 				// The provider/agent's own bounded classifier travels on the terminal
 				// assistant message; the phase is finalized against the durable record
 				// (startedAt) when the outcome is claimed.
-				const providerCode = localRefusal ? MODEL_UNAVAILABLE_CODE : assistantFailureCode(terminalAssistant);
+				const localRefusal = isLocalModelRefusal(terminalAssistant);
+				const classifier = localRefusal ? undefined : assistantFailureCode(terminalAssistant);
+				if (localRefusal) modelFailureCode = MODEL_UNAVAILABLE_CODE;
+				else if (classifier === undefined && terminalAssistant?.stopReason === "error") {
+					try {
+						const failure = terminalAssistant as {
+							errorCode?: unknown;
+							transportFailure?: { providerCode?: unknown };
+						};
+						if (
+							failure.errorCode === MODEL_UNAVAILABLE_CODE ||
+							failure.transportFailure?.providerCode === MODEL_UNAVAILABLE_CODE
+						)
+							modelFailureCode = "provider_rejected";
+					} catch {
+						// Untrusted adapter accessors cannot prevent terminalization.
+					}
+				}
+				const providerCode = modelFailureCode ?? classifier;
 				outcome = failedPromptOutcome({
 					code: "prompt_failed",
 					provenance: "agent_failed",
@@ -11201,9 +11219,7 @@ export function createNotificationsExtension(
 				event.stopReason === "cancelled"
 					? "cancelled"
 					: terminalAssistant?.stopReason === "error"
-						? localRefusal
-							? MODEL_UNAVAILABLE_CODE
-							: "agent_error"
+						? (modelFailureCode ?? "agent_error")
 						: terminalAssistant?.stopReason === "aborted"
 							? "aborted"
 							: undefined;
