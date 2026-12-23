@@ -33,7 +33,7 @@ function activeTabLabels(selector: ModelSelectorComponent): string[] {
 	const readActiveTab = (): string => {
 		const match = renderedLines(selector)
 			.join("\n")
-			.match(/Session model · ([^·]+?) · Tab scope/);
+			.match(/Session model · ([^·\n]+)/);
 		if (!match?.[1]) throw new Error("Expected an active model-selector tab label");
 		return match[1];
 	};
@@ -51,7 +51,7 @@ function activeTabLabels(selector: ModelSelectorComponent): string[] {
 function modelRows(selector: ModelSelectorComponent, models: readonly Model[]): string[] {
 	const keys = models.map(candidate => `${candidate.provider}/${candidate.id}`).sort((a, b) => b.length - a.length);
 	return renderedLines(selector).flatMap(line => {
-		const normalized = line.trimStart().replace(/^❯\s+/, "");
+		const normalized = line.trimStart().replace(/^[›❯]\s+/, "");
 		const key = keys.find(candidate => normalized.startsWith(candidate));
 		return key ? [key] : [];
 	});
@@ -60,7 +60,7 @@ function modelRows(selector: ModelSelectorComponent, models: readonly Model[]): 
 function oauthRows(selector: OAuthSelectorComponent): string[] {
 	const providers = getOAuthProviders().sort((left, right) => right.name.length - left.name.length);
 	return renderedLines(selector).flatMap(line => {
-		const normalized = line.trimStart().replace(/^❯\s+/, "");
+		const normalized = line.trimStart().replace(/^[›❯]\s+/, "");
 		const provider = providers.find(candidate => normalized.startsWith(candidate.name));
 		return provider ? [provider.id] : [];
 	});

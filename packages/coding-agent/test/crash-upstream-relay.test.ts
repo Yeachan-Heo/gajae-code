@@ -806,6 +806,39 @@ describe("relayCrashSignatures", () => {
 		expect(called).toBe(0);
 	});
 
+	test("relays a base-produced fpv:3 multiline equals record", async () => {
+		const fingerprint = "20a425c9f49be2245e39b3aa95ea0ce5";
+		const recordId = "3123456789abcdef";
+		const message = 'password="«redacted»\ncontinuation-secret';
+		const stack = `Error: ${message}\n    at frame (packages/utils/src/x.ts:1:1)`;
+		appendCrashEvent(
+			{
+				kind: "occurrence",
+				fingerprint,
+				fpv: 3,
+				recordId,
+				at: 1_700_000_900_000,
+				errorName: "Error",
+				messageClass: 'password="«redacted» «redacted»',
+			},
+			paths.events,
+		);
+		await fs.writeFile(
+			paths.crashLog,
+			`2026-08-11T11:59:59.000Z pid=4242 [Uncaught Exception] Error: ${message}\n` +
+				`${stack}\n${formatCrashRecordMarker(fingerprint, 3, recordId)}\n\n`,
+		);
+		const bodies: string[] = [];
+		const outcome = await relayCrashSignatures({
+			config: config(),
+			paths,
+			env: {},
+			fetchImpl: accept(bodies),
+		});
+		expect(outcome).toEqual({ status: "ran", sent: 1, refused: 0, failed: 0 });
+		expect(bodies).toHaveLength(1);
+	});
+
 	test("a same-fingerprint record with a mismatched append id is refused", async () => {
 		appendCrashEvent(
 			{
