@@ -1272,6 +1272,7 @@ export class Theme {
 	#fgColors: Record<ThemeColor, string>;
 	#bgColors: Record<ThemeBg, string>;
 	#symbols: SymbolMap;
+	readonly cursorOverride: string | undefined;
 	#svgPalette: Readonly<Record<string, string>>;
 
 	constructor(
@@ -1299,6 +1300,7 @@ export class Theme {
 			this.#bgColors[key] = bgAnsi(value, mode);
 		}
 		// Build symbol map from preset + overrides
+		this.cursorOverride = symbolOverrides["nav.cursor"];
 		const baseSymbols = SYMBOL_PRESETS[symbolPreset];
 		this.#symbols = { ...baseSymbols };
 		for (const [key, value] of Object.entries(symbolOverrides)) {
