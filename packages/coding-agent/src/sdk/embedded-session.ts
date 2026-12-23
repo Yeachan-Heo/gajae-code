@@ -81,6 +81,9 @@ export async function createEmbeddedAgentSession(
 	let preflightManager: SessionManager | undefined;
 	let preflightSettings: Settings | undefined;
 	try {
+		// Adopt a supplied manager before any fallible operation so a settings-load or confinement
+		// failure still closes the transferred writer.
+		if ("manager" in storage) preflightManager = storage.manager;
 		// A confined root or transcript is model-writable, so its settings layer must not configure
 		// the host (task-isolation guidance, plugins, MCP); match createAgentSession's
 		// supplied-manager safeguard. File-backed confinement is persisted in the transcript header,
@@ -100,25 +103,27 @@ export async function createEmbeddedAgentSession(
 		// A manager this factory builds claims its session under the embedding's `owner` surface and
 		// scoped settings mode, as one `createAgentSession` builds does; a held session throws
 		// `SessionHeldError` here, before any write.
-		if ("manager" in storage) preflightManager = storage.manager;
-		else if ("persist" in storage) preflightManager = SessionManager.inMemory(options.cwd);
-		else {
-			const ownership = embeddedOwnership(options.owner, preflightSettings);
-			preflightManager = storage.file
-				? await SessionManager.open(
-						storage.file,
-						destination,
-						undefined,
-						undefined,
-						undefined,
-						ownership,
-						"none",
-						options.cwd,
-						undefined,
-						options.cwd,
-					)
-				: SessionManager.create(options.cwd, destination, undefined, ownership);
+		if (!("manager" in storage)) {
+			if ("persist" in storage) preflightManager = SessionManager.inMemory(options.cwd);
+			else {
+				const ownership = embeddedOwnership(options.owner, preflightSettings);
+				preflightManager = storage.file
+					? await SessionManager.open(
+							storage.file,
+							destination,
+							undefined,
+							undefined,
+							undefined,
+							ownership,
+							"none",
+							options.cwd,
+							undefined,
+							options.cwd,
+						)
+					: SessionManager.create(options.cwd, destination, undefined, ownership);
+			}
 		}
+		if (!preflightManager) throw new Error("Embedding preflight did not establish a session manager");
 		const candidate = preflightManager;
 		// The same directory, not the same spelling: a transcript a terminal wrote through a symlinked
 		// path (macOS `/var` for `/private/var`, a linked project folder) belongs to the project too.

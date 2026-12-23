@@ -788,6 +788,37 @@ test("preflight cleanup failures expose a retryable releaseResources handle for 
 	expect(closeCalls()).toBe(2);
 });
 
+test("settings-load failure closes an already-open supplied manager and keeps close retryable", async () => {
+	const { agentDir, cwd } = await workspace();
+	const closeError = new Error("manager close failed");
+	const { manager, closeCalls } = stubManager({ cwd, closeError, closeFailures: 1 });
+	// A directory at the settings path makes the read fail with a non-ENOENT error that
+	// Settings.loadForScope rethrows instead of treating as missing config.
+	await fs.mkdir(path.join(agentDir, "config.yml"));
+	const error = await failureOf(
+		createEmbeddedAgentSession({
+			cwd,
+			agentDir,
+			storage: { manager },
+			createSession: async () => {
+				throw stopped;
+			},
+		}),
+	);
+	expect(error).toBeInstanceOf(AggregateError);
+	expect((error as AggregateError).message).toBe("Embedding preflight and writer release failed");
+	expect((error as AggregateError).errors).toHaveLength(2);
+	expect((error as AggregateError).errors[0]).not.toBe(closeError);
+	expect((error as AggregateError).errors[1]).toBe(closeError);
+	expect(closeCalls()).toBe(1);
+	const releaseResources = (error as EmbeddedSessionInitializationError).releaseResources;
+	expect(typeof releaseResources).toBe("function");
+	await releaseResources();
+	expect(closeCalls()).toBe(2);
+	await releaseResources();
+	expect(closeCalls()).toBe(2);
+});
+
 test("workspace model selectors refresh only their provider in the session credential scope", async () => {
 	const { root, agentDir, cwd } = await workspace();
 	const target = "google/gemini-3.8-flash-tiered";
