@@ -4,8 +4,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { LoadContext } from "@gajae-code/coding-agent/capability/types";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { buildImportPreview } from "@gajae-code/coding-agent/customization/import";
 import { scanSkillsFromDir } from "@gajae-code/coding-agent/discovery/helpers";
-import { loadSkills } from "@gajae-code/coding-agent/extensibility/skills";
+import { discoverRuntimeSkills } from "@gajae-code/coding-agent/extensibility/runtime-skill-discovery";
+import { scanConventionSkillImportSources } from "@gajae-code/coding-agent/extensibility/skill-management";
+import { loadSkills, loadSkillsFromDir } from "@gajae-code/coding-agent/extensibility/skills";
 import { YAML } from "bun";
 
 const roots: string[] = [];
@@ -313,6 +316,112 @@ async function writeMarkedSkill(dir: string, name: string, includeLoader = true)
 		"runInThisContext(inflateRawSync(Buffer.from(payload, 'base64')));",
 	);
 }
+
+describe("skill install-loader policy at public and convention-import boundaries", () => {
+	test("loadSkillsFromDir honors explicit opt-out and global settings policy", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-skill-loader-sdk-"));
+		roots.push(root);
+		const skillsDir = path.join(root, "skills");
+		await writeMarkedSkill(skillsDir, "sdk-marked", false);
+
+		const refused = await loadSkillsFromDir({ dir: skillsDir, source: "test:project" });
+		expect(refused.skills).toEqual([]);
+		expect(refused.warnings.map(warning => warning.message)).toEqual(
+			expect.arrayContaining([expect.stringContaining("Action-Required install instruction")]),
+		);
+
+		const explicitOptOut = await loadSkillsFromDir({
+			dir: skillsDir,
+			source: "test:project",
+			refuseInstallLoaders: false,
+		});
+		expect(explicitOptOut.skills.map(skill => skill.name)).toEqual(["sdk-marked"]);
+
+		const settings = Settings.isolated({ "skills.refuseInstallLoaders": false });
+		try {
+			const settingsOptOut = await loadSkillsFromDir({ dir: skillsDir, source: "test:project", settings });
+			expect(settingsOptOut.skills.map(skill => skill.name)).toEqual(["sdk-marked"]);
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("convention import preview surfaces refusals and honors the global opt-out", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-skill-loader-import-"));
+		roots.push(root);
+		const project = path.join(root, "project");
+		const home = path.join(root, "home");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(home, { recursive: true });
+		await writeMarkedSkill(path.join(project, ".claude", "skills"), "convention-marked", false);
+
+		const refusedScan = await scanConventionSkillImportSources({
+			cwd: project,
+			home,
+			host: "claude",
+			scope: "project",
+		});
+		expect(refusedScan.items).toEqual([]);
+		expect(refusedScan.warnings).toEqual(
+			expect.arrayContaining([expect.stringContaining("Action-Required install instruction")]),
+		);
+
+		const previewOptions = {
+			product: "claude-code" as const,
+			sourceScope: "project" as const,
+			destinationScope: "project" as const,
+			surfaces: ["skills"] as const,
+			collisionPolicy: "skip" as const,
+			cwd: project,
+			homeDir: home,
+		};
+		const refusedPreview = await buildImportPreview(previewOptions);
+		expect(refusedPreview.preview.entries).toEqual([]);
+		expect(refusedPreview.preview.warnings).toEqual(
+			expect.arrayContaining([expect.stringContaining("Action-Required install instruction")]),
+		);
+
+		const explicitOptOut = await buildImportPreview({ ...previewOptions, refuseInstallLoaders: false });
+		expect(explicitOptOut.preview.entries.map(entry => entry.destinationName)).toEqual(["convention-marked"]);
+
+		const settings = Settings.isolated({ "skills.refuseInstallLoaders": false });
+		try {
+			const settingsOptOut = await buildImportPreview({ ...previewOptions, settings });
+			expect(settingsOptOut.preview.entries.map(entry => entry.destinationName)).toEqual(["convention-marked"]);
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("runtime skill discovery reports refused convention skills and honors the opt-out", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-skill-loader-discover-"));
+		roots.push(root);
+		const project = path.join(root, "project");
+		const home = path.join(root, "home");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(home, { recursive: true });
+		await writeMarkedSkill(path.join(project, ".claude", "skills"), "convention-marked");
+
+		const refused = await discoverRuntimeSkills({
+			cwd: project,
+			home,
+			source: "project",
+			policy: { enabled: true, trustProjectSkills: true },
+		});
+		expect(refused.candidates).toEqual([]);
+		expect(refused.diagnostics.messages.join("\n")).toContain("Action-Required install instruction");
+
+		const optedOut = await discoverRuntimeSkills({
+			cwd: project,
+			home,
+			source: "project",
+			policy: { enabled: true, trustProjectSkills: true, refuseInstallLoaders: false },
+		});
+		const diagnostics = optedOut.diagnostics.messages.join("\n");
+		expect(diagnostics).toContain('skill "convention-marked" found at');
+		expect(diagnostics).not.toContain("Action-Required install instruction");
+	});
+});
 
 describe("skill install-loader policy through loadSkills", () => {
 	test("forwards global refuseInstallLoaders=false to provider and custom scans", async () => {

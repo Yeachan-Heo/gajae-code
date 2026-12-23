@@ -10,7 +10,11 @@ import { findRepoRoot } from "../capability/fs";
 import { skillCapability } from "../capability/skill";
 import type { SourceMeta } from "../capability/types";
 import type { SkillsSettings } from "../config/settings";
-import { resolveSkillScopeTrust } from "../config/skill-settings-defaults";
+import {
+	resolveRefuseInstallLoadersPolicy,
+	resolveSkillScopeTrust,
+	type SkillPolicySettingsReader,
+} from "../config/skill-settings-defaults";
 import { type Skill as CapabilitySkill, getCapability } from "../discovery";
 import { loadMarketplaceSkills } from "../discovery/claude-plugins";
 import { compareSkillOrder, resolveUserAgentDir, scanSkillsFromDir } from "../discovery/helpers";
@@ -85,6 +89,10 @@ export interface LoadSkillsFromDirOptions {
 	dir: string;
 	/** Source identifier for these skills */
 	source: string;
+	/** Explicit refusal policy; overrides `settings` when provided. */
+	refuseInstallLoaders?: boolean;
+	/** Settings used to resolve the global `skills.refuseInstallLoaders` opt-out. */
+	settings?: SkillPolicySettingsReader;
 }
 
 export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Promise<LoadSkillsResult> {
@@ -92,8 +100,9 @@ export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Prom
 	const [rawProviderId, rawLevel] = options.source.split(":", 2);
 	const providerId = rawProviderId || "custom";
 	const level: "user" | "project" = rawLevel === "project" ? "project" : "user";
+	const refuseInstallLoaders = resolveRefuseInstallLoadersPolicy(options);
 	const result = await scanSkillsFromDir(
-		{ cwd: getProjectDir(), home, repoRoot: null },
+		{ cwd: getProjectDir(), home, repoRoot: null, refuseInstallLoaders },
 		{
 			dir: options.dir,
 			providerId,

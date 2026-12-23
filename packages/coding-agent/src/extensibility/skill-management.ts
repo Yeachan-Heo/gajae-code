@@ -24,7 +24,11 @@ import {
 } from "@gajae-code/utils";
 import { findRepoRoot } from "../capability/fs";
 import type { Skill as CapabilitySkill } from "../capability/skill";
-import { resolveSkillScopeTrust } from "../config/skill-settings-defaults";
+import {
+	resolveRefuseInstallLoadersPolicy,
+	resolveSkillScopeTrust,
+	type SkillPolicySettingsReader,
+} from "../config/skill-settings-defaults";
 import { scanClaudeProjectSkills, scanClaudeUserSkills } from "../discovery/claude";
 import { scanCodexProjectSkills, scanCodexUserSkills } from "../discovery/codex";
 import {
@@ -74,6 +78,23 @@ export interface ConventionSkillImportSource {
 	name: string;
 	description: string;
 	path: string;
+}
+
+export interface ConventionSkillImportSourcesOptions {
+	cwd: string;
+	home?: string;
+	host?: ConventionSkillHost | "all";
+	/** Limit the scan to one source scope; defaults to both. */
+	scope?: SkillScope;
+	/** Explicit refusal policy; overrides `settings` when provided. */
+	refuseInstallLoaders?: boolean;
+	/** Settings used to resolve the global `skills.refuseInstallLoaders` opt-out. */
+	settings?: SkillPolicySettingsReader;
+}
+
+export interface ConventionSkillImportScan {
+	items: ConventionSkillImportSource[];
+	warnings: string[];
 }
 
 export interface WriteNativeSkillInput {
@@ -477,26 +498,37 @@ export function setNativeSkillEnabled(name: string, enabled: boolean, disabledEx
  * inspection/import; nothing is loaded into sessions and user-home content is
  * never used without an explicit import action (#4291).
  */
-export async function listConventionSkillImportSources(options: {
-	cwd: string;
-	home?: string;
-	host?: ConventionSkillHost | "all";
-}): Promise<ConventionSkillImportSource[]> {
+export async function listConventionSkillImportSources(
+	options: ConventionSkillImportSourcesOptions,
+): Promise<ConventionSkillImportSource[]> {
+	return (await scanConventionSkillImportSources(options)).items;
+}
+
+/**
+ * Enumerate convention skills together with the scan diagnostics that explain
+ * why a discovered skill was refused (for example by the install-loader gate).
+ */
+export async function scanConventionSkillImportSources(
+	options: ConventionSkillImportSourcesOptions,
+): Promise<ConventionSkillImportScan> {
 	const home = options.home ?? getRuntimeHome();
 	const hosts: ConventionSkillHost[] = options.host === "all" || !options.host ? ["claude", "codex"] : [options.host];
 	const repoRoot = await findRepoRoot(options.cwd);
-	const ctx = { cwd: options.cwd, home, repoRoot };
+	const refuseInstallLoaders = resolveRefuseInstallLoadersPolicy(options);
+	const ctx = { cwd: options.cwd, home, repoRoot, refuseInstallLoaders };
 
-	const sources: ConventionSkillImportSource[] = [];
+	const items: ConventionSkillImportSource[] = [];
+	const warnings: string[] = [];
 	const seen = new Set<string>();
 	for (const host of hosts) {
-		const scan = host === "claude" ? scanClaudeSkills : scanCodexSkills;
-		const results = await scan(ctx);
+		const results =
+			host === "claude" ? await scanClaudeSkills(ctx, options.scope) : await scanCodexSkills(ctx, options.scope);
+		warnings.push(...results.warnings);
 		for (const skill of results.items) {
 			const key = `${host}:${skill.level}:${skill.name}`;
 			if (seen.has(key)) continue;
 			seen.add(key);
-			sources.push({
+			items.push({
 				host,
 				scope: skill.level,
 				name: skill.name,
@@ -505,20 +537,40 @@ export async function listConventionSkillImportSources(options: {
 			});
 		}
 	}
-	sources.sort((a, b) => compareSkillOrder(a.name, a.path, b.name, b.path));
-	return sources;
+	items.sort((a, b) => compareSkillOrder(a.name, a.path, b.name, b.path));
+	return { items, warnings };
 }
 
-async function scanClaudeSkills(ctx: { cwd: string; home: string; repoRoot: string | null }) {
-	const project = await scanClaudeProjectSkills(ctx);
-	const user = await scanClaudeUserSkills(ctx);
-	return { items: [...project.items, ...user.items] };
+async function scanClaudeSkills(
+	ctx: { cwd: string; home: string; repoRoot: string | null; refuseInstallLoaders?: boolean },
+	scope?: SkillScope,
+): Promise<{ items: CapabilitySkill[]; warnings: string[] }> {
+	const results =
+		scope === "project"
+			? [await scanClaudeProjectSkills(ctx)]
+			: scope === "user"
+				? [await scanClaudeUserSkills(ctx)]
+				: await Promise.all([scanClaudeProjectSkills(ctx), scanClaudeUserSkills(ctx)]);
+	return {
+		items: results.flatMap(result => result.items),
+		warnings: results.flatMap(result => result.warnings ?? []),
+	};
 }
 
-async function scanCodexSkills(ctx: { cwd: string; home: string; repoRoot: string | null }) {
-	const project = await scanCodexProjectSkills(ctx);
-	const user = await scanCodexUserSkills(ctx);
-	return { items: [...project.items, ...user.items] };
+async function scanCodexSkills(
+	ctx: { cwd: string; home: string; repoRoot: string | null; refuseInstallLoaders?: boolean },
+	scope?: SkillScope,
+): Promise<{ items: CapabilitySkill[]; warnings: string[] }> {
+	const results =
+		scope === "project"
+			? [await scanCodexProjectSkills(ctx)]
+			: scope === "user"
+				? [await scanCodexUserSkills(ctx)]
+				: await Promise.all([scanCodexProjectSkills(ctx), scanCodexUserSkills(ctx)]);
+	return {
+		items: results.flatMap(result => result.items),
+		warnings: results.flatMap(result => result.warnings ?? []),
+	};
 }
 
 async function safeRealpath(filePath: string): Promise<string> {

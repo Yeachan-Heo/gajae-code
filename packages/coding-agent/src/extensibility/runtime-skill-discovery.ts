@@ -325,6 +325,7 @@ interface ConventionImportScan {
 	dir: string;
 	scope: RuntimeSkillDiscoveryScope;
 	skills: CapabilitySkill[];
+	warnings: string[];
 }
 
 /**
@@ -337,7 +338,7 @@ interface ConventionImportScan {
  * scope is trusted and are still never loaded.
  */
 async function collectConventionImportCandidates(
-	ctx: { cwd: string; home: string; repoRoot: string | null },
+	ctx: { cwd: string; home: string; repoRoot: string | null; refuseInstallLoaders?: boolean },
 	source: RuntimeSkillDiscoveryScope | "all",
 	policy: SkillsSettings | undefined,
 ): Promise<ConventionImportScan[]> {
@@ -346,20 +347,44 @@ async function collectConventionImportCandidates(
 	if ((source === "all" || source === "project") && sourceEnabled("project", policy)) {
 		jobs.push(
 			scanClaudeProjectSkills(ctx).then(result => {
-				scans.push({ host: "Claude Code", dir: ".claude/skills", scope: "project", skills: result.items });
+				scans.push({
+					host: "Claude Code",
+					dir: ".claude/skills",
+					scope: "project",
+					skills: result.items,
+					warnings: result.warnings ?? [],
+				});
 			}),
 			scanCodexProjectSkills(ctx).then(result => {
-				scans.push({ host: "Codex", dir: ".codex/skills", scope: "project", skills: result.items });
+				scans.push({
+					host: "Codex",
+					dir: ".codex/skills",
+					scope: "project",
+					skills: result.items,
+					warnings: result.warnings ?? [],
+				});
 			}),
 		);
 	}
 	if ((source === "all" || source === "user") && sourceEnabled("user", policy)) {
 		jobs.push(
 			scanClaudeUserSkills(ctx).then(result => {
-				scans.push({ host: "Claude Code", dir: "~/.claude/skills", scope: "user", skills: result.items });
+				scans.push({
+					host: "Claude Code",
+					dir: "~/.claude/skills",
+					scope: "user",
+					skills: result.items,
+					warnings: result.warnings ?? [],
+				});
 			}),
 			scanCodexUserSkills(ctx).then(result => {
-				scans.push({ host: "Codex", dir: "~/.codex/skills", scope: "user", skills: result.items });
+				scans.push({
+					host: "Codex",
+					dir: "~/.codex/skills",
+					scope: "user",
+					skills: result.items,
+					warnings: result.warnings ?? [],
+				});
 			}),
 		);
 	}
@@ -380,6 +405,9 @@ function reportConventionImportCandidates(
 	for (const scan of scans.sort(
 		(a, b) => scopeRank(a) - scopeRank(b) || a.host.localeCompare(b.host) || a.dir.localeCompare(b.dir),
 	)) {
+		for (const warning of scan.warnings) {
+			pushDiagnostic(diagnostics, `${scan.host} convention (${scan.dir}): ${warning}`);
+		}
 		for (const skill of scan.skills) {
 			const normalizedName = getSkillFilesystemIdentity(skill.name);
 			if (seenNames.has(normalizedName)) continue;

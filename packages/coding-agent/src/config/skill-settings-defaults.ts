@@ -1,3 +1,7 @@
+import type { Settings } from "./settings";
+
+export type SkillPolicySettingsReader = Pick<Settings, "getGlobal">;
+
 export interface SkillDiscoverySettings {
 	enabled?: boolean;
 	enableSkillCommands?: boolean;
@@ -51,6 +55,22 @@ export function resolveSkillScopeTrust(
 	const legacy = scope === "project" ? settings.enablePiProject : settings.enablePiUser;
 	if (legacy !== undefined) return legacy;
 	return DEFAULT_SKILL_SCOPE_TRUST;
+}
+
+/** Resolve the global-only install-loader refusal opt-out from a settings reader. */
+export function resolveGlobalRefuseInstallLoaders(settings?: SkillPolicySettingsReader): boolean | undefined {
+	if (typeof settings?.getGlobal !== "function") return undefined;
+	const value = settings.getGlobal("skills.refuseInstallLoaders");
+	return typeof value === "boolean" ? value : undefined;
+}
+
+/** Resolve the effective refusal policy; absent or unreadable settings fail closed. */
+export function resolveRefuseInstallLoadersPolicy(options?: {
+	refuseInstallLoaders?: boolean;
+	settings?: SkillPolicySettingsReader;
+}): boolean {
+	if (typeof options?.refuseInstallLoaders === "boolean") return options.refuseInstallLoaders;
+	return resolveGlobalRefuseInstallLoaders(options?.settings) !== false;
 }
 
 /** Resolve permission to read a user's external skill symlinks from user-owned config only. */

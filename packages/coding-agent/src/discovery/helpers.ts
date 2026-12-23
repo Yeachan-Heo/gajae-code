@@ -29,6 +29,7 @@ import {
 import { parseRuleConditionAndScope, type Rule, type RuleFrontmatter } from "../capability/rule";
 import type { Skill, SkillFrontmatter } from "../capability/skill";
 import type { LoadContext, LoadResult, SourceMeta } from "../capability/types";
+import { resolveRefuseInstallLoadersPolicy } from "../config/skill-settings-defaults";
 import type { ForkContextPolicy } from "../task/types";
 import { parseThinkingLevel } from "../thinking";
 
@@ -759,12 +760,7 @@ export async function scanSkillsFromDir(
 	const items: Skill[] = [];
 	const warnings: string[] = [];
 	const { dir, level, providerId, requireDescription = false, containmentRoot, linkContainmentRoot } = options;
-	const refuseInstallLoaders =
-		typeof _ctx.refuseInstallLoaders === "boolean"
-			? _ctx.refuseInstallLoaders
-			: typeof _ctx.settings?.getGlobal === "function"
-				? _ctx.settings.getGlobal("skills.refuseInstallLoaders") !== false
-				: true;
+	const refuseInstallLoaders = resolveRefuseInstallLoadersPolicy(_ctx);
 	const scope = options.scope ?? (level === "user" ? "user" : "project");
 	if (linkContainmentRoot && (level !== "project" || scope !== "project")) {
 		warnings.push(`Refusing link containment root outside project scope: ${linkContainmentRoot}`);
