@@ -7948,6 +7948,8 @@ function mapVerifiedManagedDeleteOutcome(result: ManagedDeleteCandidateResult): 
 	if (result.code === "migration_busy") throw new SessionMigrationBusyError();
 	if (result.code === "source_changed")
 		throw new SessionDeleteVerificationError("identity", "Managed candidate changed before deletion");
+	if (result.code === "session_live")
+		throw new SessionDeleteVerificationError("identity", "A live session manager in this process holds this session");
 	throw new Error(`Could not delete managed session: ${result.message}`);
 }
 
@@ -9431,6 +9433,38 @@ export class SessionManager {
 			}
 		}
 		// Note: call _initSession() or _initSessionFile() after construction
+		if (persist) SessionManager.#registerLiveManager(this);
+	}
+
+	#liveManagerReleased = false;
+
+	static #liveManagers = new Set<WeakRef<SessionManager>>();
+
+	static #registerLiveManager(manager: SessionManager): void {
+		SessionManager.#liveManagers.add(new WeakRef(manager));
+	}
+
+	static #unregisterLiveManager(manager: SessionManager): void {
+		for (const reference of SessionManager.#liveManagers) {
+			if (reference.deref() === undefined || reference.deref() === manager)
+				SessionManager.#liveManagers.delete(reference);
+		}
+	}
+
+	/** Same-process write owners share the claim; a delete must refuse them rather than race their rewrite. */
+	static #hasLiveTranscriptOwner(sessionId: string, transcriptPath: string): boolean {
+		const target = path.resolve(transcriptPath);
+		for (const reference of SessionManager.#liveManagers) {
+			const manager = reference.deref();
+			if (!manager) {
+				SessionManager.#liveManagers.delete(reference);
+				continue;
+			}
+			if (manager.#liveManagerReleased || manager.#readOnlySnapshot || !manager.persist) continue;
+			if (manager.#sessionId === sessionId || manager.#ownershipClaims.has(sessionId)) return true;
+			if (manager.#sessionFile && path.resolve(manager.#sessionFile) === target) return true;
+		}
+		return false;
 	}
 
 	#residentBlobStores(): ResidentBlobStores {
@@ -19727,6 +19761,8 @@ export class SessionManager {
 	#releaseClosedSessionState(): void {
 		// The terminal step of every close (close, a terminal closeStrict, a rejected open), so the
 		// claims go with the state they protect.
+		this.#liveManagerReleased = true;
+		SessionManager.#unregisterLiveManager(this);
 		this.#ownershipClaims.recordTranscript();
 		this.#ownershipClaims.releaseAll();
 		this.#clearManagedTranscriptRelocationResolver();
@@ -27304,6 +27340,10 @@ export class SessionManager {
 			path: transcriptPath,
 			sessionId: expected.sessionId,
 			identity: expected.identity,
+			assertNoLiveOwner: () => {
+				if (SessionManager.#hasLiveTranscriptOwner(expected.sessionId, transcriptPath))
+					throw new Error("session_live");
+			},
 		});
 		return mapVerifiedManagedDeleteOutcome(deleted);
 	}

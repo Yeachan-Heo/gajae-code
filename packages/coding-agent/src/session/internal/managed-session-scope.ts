@@ -450,6 +450,7 @@ export type ManagedOpenFailure =
 	| "invalid_request"
 	| "durability_not_provable"
 	| "migration_retired"
+	| "session_live"
 	| "legacy_migration_disabled"
 	| "managed_storage_unsupported";
 
@@ -473,6 +474,7 @@ export interface VerifiedManagedDeleteExpectation {
 	readonly path: string;
 	readonly sessionId: string;
 	readonly identity: SessionStorageFileIdentity;
+	readonly assertNoLiveOwner?: () => void;
 }
 
 function matchesVerifiedManagedDelete(
@@ -511,6 +513,9 @@ function matchesVerifiedManagedDeleteRecord(recorded: RetiredTarget, prepared: R
 		recorded.identity.size === prepared.identity.size &&
 		recorded.identity.mtimeNs === prepared.identity.mtimeNs &&
 		recorded.identity.sha256 === prepared.identity.sha256 &&
+		recorded.artifactsAbsentAtAuthorization === prepared.artifactsAbsentAtAuthorization &&
+		deepSame(recorded.expectedArtifactsIdentity, prepared.expectedArtifactsIdentity) &&
+		deepSame(recorded.expectedArtifactsTree, prepared.expectedArtifactsTree) &&
 		deepSame(recorded.taskArtifactOwnerDeletionEvidence, prepared.taskArtifactOwnerDeletionEvidence)
 	);
 }
@@ -1483,7 +1488,8 @@ function expectedFailure(error: unknown): ManagedOpenFailure {
 		message === "permission_denied" ||
 		message === "invalid_request" ||
 		message === "durability_not_provable" ||
-		message === "migration_retired"
+		message === "migration_retired" ||
+		message === "session_live"
 		? message
 		: "managed_storage_unsupported";
 }
@@ -1575,6 +1581,9 @@ function preparedReceiptMatches(
 
 type RetiredTarget = ManagedCandidate & {
 	readonly taskArtifactOwnerDeletionEvidence?: TaskArtifactOwnerDeletionEvidence;
+	readonly artifactsAbsentAtAuthorization?: true;
+	readonly expectedArtifactsIdentity?: SessionStorageFileIdentity;
+	readonly expectedArtifactsTree?: NativeDirectoryTreeSnapshot;
 };
 
 const MANAGED_GC_RETIREMENT_PREFIX = "gc-retirement-";
@@ -4241,8 +4250,42 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 				throw new Error("task_artifact_owner_legacy_scope_unsupported", { cause });
 			}
 		}
+		let artifactsAbsentAtAuthorization: true | undefined;
+		if (Object.hasOwn(item, "artifactsAbsentAtAuthorization")) {
+			if (item.artifactsAbsentAtAuthorization !== true) return undefined;
+			artifactsAbsentAtAuthorization = true;
+		}
+		let expectedArtifactsIdentity: SessionStorageFileIdentity | undefined;
+		if (item.expectedArtifactsIdentity !== undefined) {
+			const value = item.expectedArtifactsIdentity;
+			if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+			const artifacts = value as Record<string, unknown>;
+			if (
+				typeof artifacts.dev !== "string" ||
+				typeof artifacts.ino !== "string" ||
+				typeof artifacts.size !== "number" ||
+				typeof artifacts.mtimeNs !== "string" ||
+				typeof artifacts.sha256 !== "string"
+			)
+				return undefined;
+			expectedArtifactsIdentity = {
+				dev: BigInt(artifacts.dev),
+				ino: BigInt(artifacts.ino),
+				size: artifacts.size,
+				mtimeNs: BigInt(artifacts.mtimeNs),
+				sha256: artifacts.sha256,
+			};
+		}
+		const expectedArtifactsTree =
+			item.expectedArtifactsTree === undefined ? undefined : artifactTreeSnapshot(item.expectedArtifactsTree);
+		if (item.expectedArtifactsTree !== undefined && !expectedArtifactsTree) return undefined;
+		if ((expectedArtifactsIdentity !== undefined) !== (expectedArtifactsTree !== undefined)) return undefined;
+		if (artifactsAbsentAtAuthorization && (expectedArtifactsIdentity || expectedArtifactsTree)) return undefined;
 		targets.push({
 			...(taskArtifactOwnerDeletionEvidence ? { taskArtifactOwnerDeletionEvidence } : {}),
+			...(artifactsAbsentAtAuthorization ? { artifactsAbsentAtAuthorization: true as const } : {}),
+			...(expectedArtifactsIdentity ? { expectedArtifactsIdentity } : {}),
+			...(expectedArtifactsTree ? { expectedArtifactsTree } : {}),
 			path: item.path,
 			sessionId: item.sessionId,
 			cwd: item.cwd,
@@ -5173,6 +5216,18 @@ function artifactIdentityForCleanup(target: RetiredTarget): SessionStorageFileId
 	}
 }
 
+/** Capture the artifact policy once, under the verified-delete approval, before the tombstone publishes. */
+function verifiedDeleteArtifactPolicy(
+	target: RetiredTarget,
+): Pick<RetiredTarget, "artifactsAbsentAtAuthorization" | "expectedArtifactsIdentity" | "expectedArtifactsTree"> {
+	const expectedArtifactsIdentity = artifactIdentityForCleanup(target);
+	if (!expectedArtifactsIdentity) return { artifactsAbsentAtAuthorization: true };
+	return {
+		expectedArtifactsIdentity,
+		expectedArtifactsTree: snapshotArtifactTree(target.path.slice(0, -6)),
+	};
+}
+
 function snapshotArtifactTree(pathname: string): NativeDirectoryTreeSnapshot {
 	validateManagedArtifactTree(pathname);
 	const result = nativeScope().snapshotDirectoryTree(pathname);
@@ -5197,14 +5252,19 @@ function nextCleanupReceipt(
 	const attempt = (pending?.attempt ?? 0) + 1;
 	const directory = path.dirname(target.path);
 	const operation = stableOperationName(target);
-	const preservedAbsence = pending?.artifactsAbsentAtAuthorization === true;
+	const tombstoneAbsence = pending === undefined && target.artifactsAbsentAtAuthorization === true;
+	const preservedAbsence = pending?.artifactsAbsentAtAuthorization === true || tombstoneAbsence;
+	const persistedIdentity =
+		pending?.expectedArtifactsIdentity ?? (pending === undefined ? target.expectedArtifactsIdentity : undefined);
+	const persistedTree =
+		pending?.expectedArtifactsTree ?? (pending === undefined ? target.expectedArtifactsTree : undefined);
 	const expectedArtifactsIdentity = preservedAbsence
-		? pending?.expectedArtifactsIdentity
-		: (pending?.expectedArtifactsIdentity ?? artifactIdentityForCleanup(target));
+		? undefined
+		: (persistedIdentity ?? artifactIdentityForCleanup(target));
 	const expectedArtifactsTree = preservedAbsence
-		? pending?.expectedArtifactsTree
-		: (pending?.expectedArtifactsTree ??
-			(expectedArtifactsIdentity ? snapshotArtifactTree(target.path.slice(0, -6)) : undefined));
+		? undefined
+		: (persistedTree ?? (expectedArtifactsIdentity ? snapshotArtifactTree(target.path.slice(0, -6)) : undefined));
+	if (persistedIdentity && !persistedTree) throw new Error("durability_failed");
 	if (pending?.expectedArtifactsIdentity && !expectedArtifactsTree) throw new Error("durability_failed");
 	const artifactsAbsentAtAuthorization = preservedAbsence
 		? (true as const)
@@ -6923,6 +6983,7 @@ async function deleteManagedSessionCandidateInternal(
 			tombstoneDurable,
 		});
 		if (expected) {
+			expected.assertNoLiveOwner?.();
 			if (targets !== undefined) throw new Error("source_changed");
 			const lockedCurrent = validateCandidateForScope(scope, candidate);
 			if (!lockedCurrent || !matchesVerifiedManagedDelete(lockedCurrent, expected))
@@ -6946,6 +7007,15 @@ async function deleteManagedSessionCandidateInternal(
 			lock.assertOwned();
 			if (expected && (preparedTargets.length !== 1 || !matchesVerifiedManagedDelete(preparedTargets[0]!, expected)))
 				throw new Error("source_changed");
+			expected?.assertNoLiveOwner?.();
+			const publishedTargets = expected
+				? [
+						{
+							...preparedTargets[0]!,
+							...verifiedDeleteArtifactPolicy(preparedTargets[0]!),
+						},
+					]
+				: preparedTargets;
 			try {
 				await publishManagedTombstone(
 					tombstone,
@@ -6953,12 +7023,19 @@ async function deleteManagedSessionCandidateInternal(
 						schemaVersion: 2,
 						state: "retired",
 						scope: scopeDigest(scope.platform, scope.canonicalCwd),
-						targets: preparedTargets.map(target => ({
+						targets: publishedTargets.map(target => ({
 							path: target.path,
 							sessionId: target.sessionId,
 							cwd: target.cwd,
 							provenance: target.provenance,
 							identity: target.identity,
+							...(target.artifactsAbsentAtAuthorization
+								? { artifactsAbsentAtAuthorization: true as const }
+								: {}),
+							...(target.expectedArtifactsIdentity
+								? { expectedArtifactsIdentity: target.expectedArtifactsIdentity }
+								: {}),
+							...(target.expectedArtifactsTree ? { expectedArtifactsTree: target.expectedArtifactsTree } : {}),
 							...(target.taskArtifactOwnerDeletionEvidence
 								? { taskArtifactOwnerDeletionEvidence: target.taskArtifactOwnerDeletionEvidence }
 								: {}),
@@ -6976,7 +7053,7 @@ async function deleteManagedSessionCandidateInternal(
 				if (
 					preparedTargets.length !== 1 ||
 					persistedTargets.length !== 1 ||
-					!matchesVerifiedManagedDeleteRecord(persistedTargets[0]!, preparedTargets[0]!)
+					!matchesVerifiedManagedDeleteRecord(persistedTargets[0]!, publishedTargets[0]!)
 				)
 					throw new Error("source_changed");
 				if (receiptPair(scope, current)) throw new Error("source_changed");
@@ -7068,7 +7145,7 @@ async function deleteManagedSessionCandidateInternal(
 			let active =
 				discoveredDetach || (observedPending && requiresFreshCleanupPlan(observedPending))
 					? nextCleanupReceipt(target, observedPending)
-					: (observedPending ?? nextCleanupReceipt(target, undefined, expected !== undefined));
+					: (observedPending ?? nextCleanupReceipt(target, undefined));
 			if (!observedPending || discoveredDetach || requiresFreshCleanupPlan(observedPending))
 				await publishCleanupPending(scope, tombstone, active, lock, expected !== undefined);
 			const initialTarget = validateCandidateForScope(scope, target);
