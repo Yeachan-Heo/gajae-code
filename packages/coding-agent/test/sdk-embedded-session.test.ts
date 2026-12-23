@@ -1,15 +1,28 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { FileLockAcquireStatus, FileLockProbeState, probeFileLock, tryAcquireFileLock } from "@gajae-code/natives";
+import { YAML } from "bun";
+import { ModelRegistry } from "../src/config/model-registry";
+import { resetSettingsForTest, Settings } from "../src/config/settings";
 import {
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
 	createEmbeddedAgentSession,
 	type EmbeddedSessionInitializationError,
+	SessionHeldError,
 } from "../src/sdk";
+import { AuthStorage } from "../src/session/auth-storage";
 import { primaryControlSurfaceFor } from "../src/session/primary-control-surface";
-import type { SessionManager } from "../src/session/session-manager";
+import { SessionManager } from "../src/session/session-manager";
+import {
+	resetSessionOwnershipForTests,
+	type SessionOwnerLockBackend,
+	SessionOwnershipTestHooks,
+	sessionOwnerKey,
+} from "../src/session/session-ownership";
+import { resetSessionOwnershipModeForTests } from "../src/session/session-ownership-mode";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -55,6 +68,7 @@ function stubResult(options: {
 	dispose?: () => Promise<void>;
 	awaitDispose?: () => Promise<void>;
 	canReleaseAfterDisposeFailure?: (error: unknown) => boolean;
+	extensionRunner?: unknown;
 }) {
 	const lifecycle = options.lifecycle ?? { generation: 0, transitioning: false, disposed: false };
 	const calls = {
@@ -66,7 +80,7 @@ function stubResult(options: {
 	};
 	const session = {
 		sessionLifecycle: lifecycle,
-		extensionRunner: undefined,
+		extensionRunner: options.extensionRunner,
 		sessionManager: options.manager,
 		sessionId: "session-id",
 		credentialSessionId: "credential-session-id",
@@ -99,6 +113,64 @@ function stubResult(options: {
 		eventBus: {},
 	};
 	return { result: result as unknown as CreateAgentSessionResult, calls, lifecycle };
+}
+
+async function writeOwnershipMode(agentDir: string, mode: "off" | "observe" | "enforce") {
+	await fs.mkdir(agentDir, { recursive: true });
+	await Bun.write(path.join(agentDir, "config.yml"), YAML.stringify({ session: { ownership: { mode } } }));
+}
+
+function heldElsewhere(...heldIds: string[]): SessionOwnerLockBackend {
+	const held = (sidecar: string) => heldIds.some(id => path.basename(sidecar).startsWith(`${sessionOwnerKey(id)}.`));
+	return {
+		tryAcquire: (sidecar, timeoutMs) =>
+			held(sidecar)
+				? Promise.resolve({ status: FileLockAcquireStatus.Held })
+				: tryAcquireFileLock(sidecar, timeoutMs),
+		probe: (sidecar, timeoutMs) =>
+			held(sidecar) ? Promise.resolve({ state: FileLockProbeState.Held }) : probeFileLock(sidecar, timeoutMs),
+	};
+}
+
+async function seedTranscript(cwd: string) {
+	const directory = path.join(cwd, "transcripts");
+	await fs.mkdir(directory, { recursive: true });
+	const manager = SessionManager.create(cwd, directory, undefined, "exempt");
+	manager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+	await manager.ensureOnDisk();
+	await manager.flush();
+	const file = manager.getSessionFile();
+	const id = manager.getSessionId();
+	await manager.close();
+	if (!file) throw new Error("Missing transcript file");
+	return { directory, file, id };
+}
+
+async function configureOwnershipScopes(options: {
+	root: string;
+	cwd: string;
+	processMode: "off" | "observe" | "enforce";
+}) {
+	const processAgentDir = path.join(options.root, "process-agent");
+	await writeOwnershipMode(processAgentDir, options.processMode);
+	const previousHome = SessionOwnershipTestHooks.homeOverride;
+	const previousOverride = process.env.GJC_SESSION_OWNERSHIP;
+	const home = path.join(options.root, "ownership-home");
+	await fs.mkdir(home, { recursive: true, mode: 0o700 });
+	SessionOwnershipTestHooks.homeOverride = home;
+	delete process.env.GJC_SESSION_OWNERSHIP;
+	resetSessionOwnershipModeForTests();
+	resetSessionOwnershipForTests();
+	await Settings.init({ cwd: options.cwd, agentDir: processAgentDir });
+	cleanups.push(async () => {
+		delete SessionOwnershipTestHooks.lockBackend;
+		SessionOwnershipTestHooks.homeOverride = previousHome;
+		resetSessionOwnershipForTests();
+		resetSessionOwnershipModeForTests();
+		if (previousOverride === undefined) delete process.env.GJC_SESSION_OWNERSHIP;
+		else process.env.GJC_SESSION_OWNERSHIP = previousOverride;
+		resetSettingsForTest();
+	});
 }
 
 function trackSettingsClose(options: CreateAgentSessionOptions): () => number {
@@ -409,4 +481,138 @@ test("refreshCommands and refreshModels use the factory-owned session identity a
 	lifecycle.transitioning = true;
 	await expect(embedded.refreshCommands()).rejects.toThrow("Session changed before refreshing commands");
 	await expect(embedded.refreshModels("online")).rejects.toThrow("Session changed while refreshing models");
+});
+
+test("persistent sessions use scoped enforce ownership when the process mode is off", async () => {
+	const { root, agentDir, cwd } = await workspace();
+	await writeOwnershipMode(agentDir, "enforce");
+	await configureOwnershipScopes({ root, cwd, processMode: "off" });
+	// The process default came from its loaded settings; the live kill switch is no longer off.
+	await fs.rm(path.join(root, "process-agent", "config.yml"));
+	const { directory, file, id } = await seedTranscript(cwd);
+	SessionOwnershipTestHooks.lockBackend = heldElsewhere(id);
+	let constructed = false;
+	const error = await failureOf(
+		createEmbeddedAgentSession({
+			cwd,
+			agentDir,
+			storage: { directory, file },
+			createSession: async () => {
+				constructed = true;
+				throw stopped;
+			},
+		}),
+	);
+	expect(error).toBeInstanceOf(SessionHeldError);
+	expect(constructed).toBe(false);
+});
+
+test("persistent sessions use scoped off ownership when the process mode enforces", async () => {
+	const { root, agentDir, cwd } = await workspace();
+	await writeOwnershipMode(agentDir, "off");
+	await configureOwnershipScopes({ root, cwd, processMode: "enforce" });
+	const { directory, file, id } = await seedTranscript(cwd);
+	SessionOwnershipTestHooks.lockBackend = heldElsewhere(id);
+	let seen: unknown;
+	const error = await failureOf(
+		createEmbeddedAgentSession({
+			cwd,
+			agentDir,
+			storage: { directory, file },
+			createSession: async (options: CreateAgentSessionOptions) => {
+				seen = options.sessionManager?.ownershipDecision;
+				throw stopped;
+			},
+		}),
+	);
+	expect(error).toBe(stopped);
+	expect(seen).toEqual({ surface: "sdk", mode: "off" });
+});
+
+test("workspace model selectors refresh only their provider in the session credential scope", async () => {
+	const { root, agentDir, cwd } = await workspace();
+	const target = "google/gemini-3.8-flash-tiered";
+	await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
+	await Bun.write(path.join(cwd, ".gjc", "settings.json"), JSON.stringify({ modelRoles: { default: target } }));
+	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+	cleanups.push(async () => authStorage.close());
+	const refreshSpy = vi.spyOn(ModelRegistry.prototype, "refresh").mockResolvedValue(undefined);
+	const refreshProviderSpy = vi.spyOn(ModelRegistry.prototype, "refreshProvider").mockResolvedValue(undefined);
+	cleanups.push(async () => {
+		refreshSpy.mockRestore();
+		refreshProviderSpy.mockRestore();
+	});
+	let credentialSessionId: string | undefined;
+	let modelRoles: unknown;
+	const error = await failureOf(
+		createEmbeddedAgentSession({
+			cwd,
+			agentDir,
+			storage: { persist: false },
+			authStorage,
+			createSession: async (options: CreateAgentSessionOptions) => {
+				credentialSessionId = options.sessionManager?.getSessionId();
+				modelRoles = options.settings?.get("modelRoles");
+				throw stopped;
+			},
+		}),
+	);
+	expect(error).toBe(stopped);
+	expect(modelRoles).toEqual({ default: target });
+	expect(credentialSessionId).toBeString();
+	expect(refreshSpy.mock.calls).toEqual([["offline"]]);
+	expect(refreshProviderSpy).toHaveBeenCalledTimes(1);
+	expect(refreshProviderSpy).toHaveBeenCalledWith("google", "online-if-uncached", credentialSessionId);
+});
+
+test("releaseResources joins an in-flight extension initialization before releasing scoped settings", async () => {
+	const { agentDir, cwd } = await workspace();
+	const { manager } = stubManager({ cwd });
+	const order: string[] = [];
+	const entered = Promise.withResolvers<void>();
+	const finish = Promise.withResolvers<void>();
+	const runner = {
+		initialize: () => {},
+		onError: () => {},
+		setUIContext: () => {},
+		emit: async () => {
+			entered.resolve();
+			await finish.promise;
+			order.push("initialization-settled");
+		},
+	};
+	const stub = stubResult({ manager, extensionRunner: runner });
+	const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
+		const settings = options.settings;
+		if (!settings) throw new Error("Missing scoped settings");
+		const close = settings.close.bind(settings);
+		settings.close = async () => {
+			order.push("settings-closed");
+			await close();
+		};
+		return stub.result;
+	};
+	const embedded = await createEmbeddedAgentSession({
+		cwd,
+		agentDir,
+		storage: { manager },
+		slashCommands: [],
+		createSession,
+	});
+	const options = { reportSendError: () => {}, reportRuntimeError: () => {} };
+	const initialization = embedded.initializeUI(options);
+	await entered.promise;
+	const released = embedded.releaseResources();
+	expect(embedded.releaseResources()).toBe(released);
+	let releasedSettled = false;
+	void released.then(() => {
+		releasedSettled = true;
+	});
+	await Promise.resolve();
+	expect(releasedSettled).toBe(false);
+	expect(order).toEqual([]);
+	finish.resolve();
+	await initialization;
+	await released;
+	expect(order).toEqual(["initialization-settled", "settings-closed"]);
 });

@@ -1,7 +1,8 @@
 import * as path from "node:path";
 import { pathIdentityKey } from "@gajae-code/utils";
 import { releaseSettingsScope } from "../capability";
-import { createRegistrySelectorIndex, ModelRegistry, registrySelectorResolvesToModel } from "../config/model-registry";
+import { ModelRegistry } from "../config/model-registry";
+import { refreshMissingQualifiedModelProviders } from "../config/model-resolver";
 import { normalizeModelSelectorValue } from "../config/model-selector-value";
 import { Settings } from "../config/settings";
 import { loadSlashCommands } from "../extensibility/slash-commands";
@@ -11,6 +12,7 @@ import { AgentRegistry } from "../registry/agent-registry";
 import { type PrimaryControlSurface, setPrimaryControlSurface } from "../session/primary-control-surface";
 import { SessionManager } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
+import { type SessionOwnershipMode, sessionOwnershipModeFor } from "../session/session-ownership-mode";
 import { createSdkPreferenceControls } from "./preference-controls";
 import { type CreateAgentSessionOptions, type CreateAgentSessionResult, createAgentSession } from "./session";
 
@@ -52,11 +54,15 @@ export interface EmbeddedSessionInitializationError extends AggregateError {
 	releaseResources(): Promise<void>;
 }
 
-/** The claim decision for a manager an embedding factory builds: its `owner` surface, else the process's. */
-function embeddedOwnership(owner: { readonly surface: SessionOwnerSurface } | undefined): {
-	readonly surface: SessionOwnerSurface;
-} {
-	return { surface: owner?.surface ?? sessionOwnerSurface() };
+/** The claim decision for a manager an embedding factory builds: its `owner` surface, else the process's, under the scoped settings mode. */
+function embeddedOwnership(
+	owner: { readonly surface: SessionOwnerSurface } | undefined,
+	settings: Settings,
+): { readonly surface: SessionOwnerSurface; readonly mode: SessionOwnershipMode } {
+	return {
+		surface: owner?.surface ?? sessionOwnerSurface(),
+		mode: sessionOwnershipModeFor(settings.getGlobal("session.ownership.mode")),
+	};
 }
 
 /** Admit either an explicit local writer or the canonical verified managed/shared-session writer. */
@@ -72,39 +78,64 @@ export async function createEmbeddedAgentSession(
 				: "managed" in storage
 					? SessionManager.managedDestination(options.cwd, options.agentDir)
 					: storage.directory;
-	// A manager this factory builds claims its session under the embedding's `owner` surface, as one
-	// `createAgentSession` builds does; a held session throws `SessionHeldError` here, before any write.
-	const ownership = embeddedOwnership(options.owner);
-	const manager =
-		"manager" in storage
-			? storage.manager
-			: "persist" in storage
-				? SessionManager.inMemory(options.cwd)
-				: storage.file
-					? await SessionManager.open(storage.file, destination, undefined, undefined, undefined, ownership)
-					: SessionManager.create(options.cwd, destination, undefined, ownership);
-	let settings: Settings;
+	let preflightManager: SessionManager | undefined;
+	let preflightSettings: Settings | undefined;
 	try {
+		// Load the scoped settings before opening a persistent manager: its ownership mode decides
+		// whether a held transcript is refused, exactly as createAgentSession derives it.
+		preflightSettings = await Settings.loadForScope({ cwd: options.cwd, agentDir: options.agentDir });
+		// A manager this factory builds claims its session under the embedding's `owner` surface and
+		// scoped settings mode, as one `createAgentSession` builds does; a held session throws
+		// `SessionHeldError` here, before any write.
+		if ("manager" in storage) preflightManager = storage.manager;
+		else if ("persist" in storage) preflightManager = SessionManager.inMemory(options.cwd);
+		else {
+			const ownership = embeddedOwnership(options.owner, preflightSettings);
+			preflightManager = storage.file
+				? await SessionManager.open(storage.file, destination, undefined, undefined, undefined, ownership)
+				: SessionManager.create(options.cwd, destination, undefined, ownership);
+		}
+		const candidate = preflightManager;
 		// The same directory, not the same spelling: a transcript a terminal wrote through a symlinked
 		// path (macOS `/var` for `/private/var`, a linked project folder) belongs to the project too.
-		if (pathIdentityKey(manager.getCwd()) !== pathIdentityKey(options.cwd))
+		if (pathIdentityKey(candidate.getCwd()) !== pathIdentityKey(options.cwd))
 			throw new Error("Session project does not match catalog");
 		// Factory injection does not bypass the managed local:// migration barrier.
 		await initializeLocalRoot({
-			getArtifactsDir: () => manager.getArtifactsDir(),
-			isManagedDestination: () => manager.isManagedDestination(),
-			getManagedLegacyLocalMigrationSource: () => manager.getManagedLegacyLocalMigrationSource(),
-			getSessionId: () => manager.getSessionId(),
+			getArtifactsDir: () => candidate.getArtifactsDir(),
+			isManagedDestination: () => candidate.isManagedDestination(),
+			getManagedLegacyLocalMigrationSource: () => candidate.getManagedLegacyLocalMigrationSource(),
+			getSessionId: () => candidate.getSessionId(),
 		});
-		settings = await Settings.loadForScope({ cwd: options.cwd, agentDir: options.agentDir });
 	} catch (error) {
-		try {
-			await manager.close();
-		} catch (cleanupError) {
-			throw new AggregateError([error, cleanupError], "Embedding preflight and writer release failed");
+		const failures: unknown[] = [error];
+		if (preflightManager) {
+			try {
+				await preflightManager.close();
+			} catch (cleanupError) {
+				failures.push(cleanupError);
+			}
 		}
+		if (preflightSettings) {
+			const scopedSettings = preflightSettings;
+			try {
+				await scopedSettings.close();
+			} catch (cleanupError) {
+				failures.push(cleanupError);
+			}
+			try {
+				releaseSettingsScope(scopedSettings);
+			} catch (cleanupError) {
+				failures.push(cleanupError);
+			}
+		}
+		if (failures.length > 1) throw new AggregateError(failures, "Embedding preflight and writer release failed");
 		throw error;
 	}
+	if (!preflightManager || !preflightSettings)
+		throw new Error("Embedding preflight did not establish session resources");
+	const manager = preflightManager;
+	const settings = preflightSettings;
 	let closingSettings: Promise<void> | undefined;
 	let settingsScopeReleased = false;
 	const closeSettings = (): Promise<void> => {
@@ -153,13 +184,11 @@ export async function createEmbeddedAgentSession(
 				...Object.values(settings.get("modelRoles") ?? {}),
 				...Object.values(settings.get("task.agentModelOverrides") ?? {}),
 			].flatMap(normalizeModelSelectorValue);
-			const index = createRegistrySelectorIndex(registry.getAll());
-			if (selectors.some(selector => selector.includes("/") && !registrySelectorResolvesToModel(selector, index))) {
-				try {
-					await registry.refresh("online");
-				} catch {
-					/* Construction reports unresolved selectors. */
-				}
+			const credentialSessionId = options.credentialSessionId ?? options.providerSessionId ?? manager.getSessionId();
+			try {
+				await refreshMissingQualifiedModelProviders(selectors, registry, credentialSessionId);
+			} catch {
+				/* Construction reports unresolved selectors. */
 			}
 		}
 		const factoryOptions: CreateAgentSessionOptions = {
@@ -207,12 +236,13 @@ export async function createEmbeddedAgentSession(
 		let initializedRunner: CreateAgentSessionResult["session"]["extensionRunner"];
 		let initialization: Promise<void> | undefined;
 		let releasing: Promise<void> | undefined;
+		let teardownStarted = false;
 		// Extend the actual result so lazy factory resource getters retain their exact ownership.
 		return Object.assign(created, {
 			...(modelProfileWarning ? { modelProfileWarning } : {}),
 			initializeUI(uiOptions: InitializeExtensionsOptions): Promise<void> {
 				const lifecycle = created.session.sessionLifecycle;
-				if (lifecycle.disposed || lifecycle.transitioning)
+				if (lifecycle.disposed || lifecycle.transitioning || teardownStarted)
 					throw new Error("Session changed before extension initialization");
 				if (uiOptions.uiContext) created.setToolUIContext(uiOptions.uiContext, true);
 				const runner = created.session.extensionRunner;
@@ -228,6 +258,7 @@ export async function createEmbeddedAgentSession(
 					if (
 						current.disposed ||
 						current.transitioning ||
+						teardownStarted ||
 						current.generation !== generation ||
 						created.session.extensionRunner !== runner
 					) {
@@ -286,7 +317,18 @@ export async function createEmbeddedAgentSession(
 			},
 			releaseResources(): Promise<void> {
 				if (releasing) return releasing;
-				releasing = releaseDependencies(created);
+				teardownStarted = true;
+				const pendingInitialization = initialization;
+				releasing = (async () => {
+					if (pendingInitialization) {
+						try {
+							await pendingInitialization;
+						} catch {
+							/* Initialization failure remains with its caller; teardown still joins it. */
+						}
+					}
+					await releaseDependencies(created);
+				})();
 				void releasing.catch(() => {
 					releasing = undefined;
 				});
