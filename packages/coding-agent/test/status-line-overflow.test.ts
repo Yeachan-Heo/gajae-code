@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,6 +14,8 @@ import { initTheme, theme } from "../src/modes/theme/theme";
 import { getSessionAccentAnsi, getSessionAccentHex } from "../src/utils/session-color";
 
 const originalProjectDir = getProjectDir();
+/** A GitHub-hosted runner style hostname for fixtures that render the hostname segment. */
+const PINNED_HOSTNAME = "runnervm0a1b2c";
 
 beforeAll(async () => {
 	resetSettingsForTest();
@@ -589,6 +591,16 @@ describe("status line overflow cue", () => {
 });
 
 describe("status line overflow cue geometry", () => {
+	// Both fixtures render the hostname segment, whose width follows the machine
+	// name. Pin it so the omitted count does not depend on the host: a short name
+	// like a 5-character laptop hostname fits every segment in two rows at 40 columns.
+	beforeEach(() => {
+		vi.spyOn(os, "hostname").mockReturnValue(PINNED_HOSTNAME);
+	});
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
 	const strip = (s: string): string => Bun.stripANSI(s);
 
 	function buildWide(maxRows: number): StatusLineComponent {
@@ -736,6 +748,16 @@ describe("status line overflow cue geometry", () => {
 });
 
 describe("status line overflow cue never relies on defensive truncation", () => {
+	// Both fixtures render the hostname segment, whose width follows the machine
+	// name. Pin it so the omitted count does not depend on the host: a short name
+	// like a 5-character laptop hostname fits every segment in two rows at 40 columns.
+	beforeEach(() => {
+		vi.spyOn(os, "hostname").mockReturnValue(PINNED_HOSTNAME);
+	});
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
 	const strip = (s: string): string => Bun.stripANSI(s);
 
 	function build(maxRows: number, rightSegments: string[]): StatusLineComponent {

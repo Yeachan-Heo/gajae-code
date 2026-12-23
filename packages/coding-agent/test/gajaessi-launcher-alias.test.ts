@@ -34,11 +34,25 @@ describe("가재씨 launcher alias", () => {
 				expect(bin.가재씨).toBeDefined();
 			});
 
-			it("maps 가재씨 to the gajaessi.js wrapper", () => {
+			it("maps 가재씨 to the gajaessi.js POSIX wrapper", () => {
 				const pkg = readPackageJson(rel);
 				const bin = pkg.bin as Record<string, string>;
 				expect(bin.가재씨).toBe("bin/gajaessi.js");
 				expect(fs.existsSync(path.join(repoRoot, rel, "bin", "gajaessi.js"))).toBe(true);
+			});
+
+			it("keeps Unix bin targets as executable shebang scripts", () => {
+				const pkg = readPackageJson(rel);
+				const bin = pkg.bin as Record<string, string>;
+				for (const [name, expected] of [
+					["gjc", "bin/gjc.js"],
+					["가재씨", "bin/gajaessi.js"],
+				] as const) {
+					expect(bin[name]).toBe(expected);
+					const file = path.join(repoRoot, rel, expected);
+					expect(readBin(path.join(rel, expected))).toStartWith("#!/usr/bin/env -S bun --config=/dev/null\n");
+					expect(fs.statSync(file).mode & 0o111).not.toBe(0);
+				}
 			});
 
 			it("ships a gajaessi.js wrapper byte-identical to the canonical gjc.js", () => {
@@ -46,8 +60,31 @@ describe("가재씨 launcher alias", () => {
 				const aliasContent = readBin(path.join(rel, "bin/gajaessi.js"));
 				expect(aliasContent).toBe(gjcContent);
 			});
+
+			it("ships a gajaessi.cmd launcher byte-identical to the canonical gjc.cmd", () => {
+				const gjcContent = readBin(path.join(rel, "bin/gjc.cmd"));
+				const aliasContent = readBin(path.join(rel, "bin/gajaessi.cmd"));
+				expect(aliasContent).toBe(gjcContent);
+			});
 		});
 	}
+
+	it("resolves Bun from PATH instead of invoking a bare name in the Windows launcher", () => {
+		for (const rel of [
+			"packages/gajae-code/bin/gjc.cmd",
+			"packages/gajae-code/bin/gajaessi.cmd",
+			"packages/coding-agent/bin/gjc.cmd",
+			"packages/coding-agent/bin/gajaessi.cmd",
+		]) {
+			const launcher = readBin(rel);
+			const separator = launcher.indexOf("\r\n");
+			expect(separator).toBeGreaterThan(0);
+			const windows = launcher.slice(separator + 2);
+			expect(windows).toContain('for %%B in (bun.exe) do set "GJC_BUN=%%~$PATH:B"');
+			expect(windows).toContain('"%GJC_BUN%" --config="%~dp0empty-bunfig.toml" "%~dp0gjc.js" %*');
+			expect(windows).not.toMatch(/(?:^|\r?\n)\s*bun(?:\.exe)?\s/);
+		}
+	});
 
 	it("both packages share one canonical wrapper text", () => {
 		const texts = [
@@ -57,5 +94,12 @@ describe("가재씨 launcher alias", () => {
 			readBin("packages/coding-agent/bin/gajaessi.js"),
 		];
 		expect(new Set(texts).size).toBe(1);
+		const launchers = [
+			readBin("packages/gajae-code/bin/gjc.cmd"),
+			readBin("packages/gajae-code/bin/gajaessi.cmd"),
+			readBin("packages/coding-agent/bin/gjc.cmd"),
+			readBin("packages/coding-agent/bin/gajaessi.cmd"),
+		];
+		expect(new Set(launchers).size).toBe(1);
 	});
 });
