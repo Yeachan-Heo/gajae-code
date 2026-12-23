@@ -118,6 +118,7 @@ export function hasUnsupportedLegacyOwnerTarget(scopeDirectory: string, target: 
 export async function prepareManagedGcOwnerTarget<T extends ManagedGcOwnerCleanupTarget>(
 	authority: ManagedGcOwnerCleanupAuthority,
 	target: T,
+	freshApproval = false,
 ): Promise<T & ManagedGcOwnerCleanupTarget> {
 	if (path.dirname(target.path) !== authority.directoryPath) {
 		if (hasUnsupportedLegacyOwnerTarget(authority.directoryPath, target))
@@ -126,6 +127,7 @@ export async function prepareManagedGcOwnerTarget<T extends ManagedGcOwnerCleanu
 	}
 	const receipt = await authority.readReceipt(target.path);
 	if (receipt) {
+		if (freshApproval) throw new Error("source_changed");
 		if (
 			!managedGcTargetMatchesCandidate(receipt, target) ||
 			(target.taskArtifactOwnerDeletionEvidence &&
@@ -165,9 +167,10 @@ export async function prepareManagedGcOwnerTarget<T extends ManagedGcOwnerCleanu
 export async function prepareManagedGcOwnerTargets<T extends ManagedGcOwnerCleanupTarget>(
 	authority: ManagedGcOwnerCleanupAuthority,
 	targets: readonly T[],
+	freshApproval = false,
 ): Promise<(T & ManagedGcOwnerCleanupTarget)[]> {
 	const prepared: (T & ManagedGcOwnerCleanupTarget)[] = [];
-	for (const target of targets) prepared.push(await prepareManagedGcOwnerTarget(authority, target));
+	for (const target of targets) prepared.push(await prepareManagedGcOwnerTarget(authority, target, freshApproval));
 	return prepared;
 }
 
@@ -407,12 +410,14 @@ export async function managedGcOwnerProgressBeforeDelete(
 	target: ManagedGcOwnerCleanupTarget,
 	tombstoneTargets: readonly ManagedGcOwnerCleanupTarget[],
 	artifactsRemoved: boolean,
+	freshApproval = false,
 ): Promise<ManagedGcOwnerProgress> {
 	const evidence = target.taskArtifactOwnerDeletionEvidence;
 	if (!evidence) return { state: "none" };
 	const receipt = await authority.readReceipt(target.path);
 	if (!receipt || !deepSame(receipt.taskArtifactOwnerDeletionEvidence, evidence))
 		throw new Error("task_artifact_owner_continuation_state_missing");
+	if (freshApproval && receipt.state !== "prepared") throw new Error("source_changed");
 	if (receipt.state === "prepared" && !artifactsRemoved) {
 		authority.assertOwned();
 		const shared = await hasSiblingTaskArtifactOwnerTranscript(

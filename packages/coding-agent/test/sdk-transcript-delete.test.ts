@@ -17,6 +17,7 @@ import {
 } from "../src/sdk/session-readonly/scope";
 import * as managedSessionScope from "../src/session/internal/managed-session-scope";
 import * as managedSessionStorage from "../src/session/internal/managed-session-storage";
+import { captureTaskArtifactOwnerDeletionEvidence } from "../src/session/internal/task-artifact-owner-access";
 import { SessionManager } from "../src/session/session-manager";
 import {
 	resetSessionOwnershipForTests,
@@ -29,6 +30,7 @@ import {
 	SessionDeleteVerificationError,
 	type SessionStorageFileIdentity,
 } from "../src/session/session-storage";
+import { ensureManagedTaskArtifactOwner } from "../src/session/task-artifact-owner";
 
 const roots: string[] = [];
 let root: string;
@@ -79,6 +81,24 @@ function identityOf(file: string): SessionStorageFileIdentity {
 	};
 }
 
+function snapshotTree(root: string): string[] {
+	const rootStat = syncFs.lstatSync(root, { bigint: true });
+	const result = [
+		`.:${rootStat.dev}:${rootStat.ino}:${rootStat.mode}:${rootStat.size}:${rootStat.mtimeNs}:${rootStat.ctimeNs}`,
+	];
+	const walk = (directory: string, relative: string): void => {
+		for (const name of syncFs.readdirSync(directory).sort()) {
+			const pathname = path.join(directory, name);
+			const child = relative ? `${relative}/${name}` : name;
+			const stat = syncFs.lstatSync(pathname, { bigint: true });
+			result.push(`${child}:${stat.dev}:${stat.ino}:${stat.mode}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`);
+			if (stat.isDirectory() && !stat.isSymbolicLink()) walk(pathname, child);
+		}
+	};
+	walk(root, "");
+	return result;
+}
+
 function managedOptions(expectedSessionId: string, expectedIdentity: SessionStorageFileIdentity) {
 	return { expectedSessionId, expectedIdentity, managed: true as const, owner: { surface: "sdk" as const } };
 }
@@ -109,6 +129,66 @@ async function createManagedSession(): Promise<{ file: string; id: string; cwd: 
 	if (!file) throw new Error("expected a managed session file");
 	await manager.close();
 	return { file, id, cwd };
+}
+
+async function createOwnerJournalSession(): Promise<{
+	file: string;
+	id: string;
+	cwd: string;
+	scope: ManagedScope;
+	ownerDirectory: string;
+	transcriptBytes: Buffer;
+}> {
+	const cwd = path.join(root, "owner-workspace");
+	const agentDir = path.join(root, "owner-agent");
+	const sessionsRoot = path.join(agentDir, "sessions");
+	await fs.mkdir(cwd, { recursive: true });
+	await fs.mkdir(agentDir, { recursive: true, mode: 0o700 });
+	const resolved = managedSessionScope.resolveManagedScopeForWrite({ cwd, agentDir, sessionsRoot });
+	if (resolved.kind !== "resolved") throw new Error(`Could not resolve managed scope: ${resolved.code}`);
+	const prepared = managedSessionScope.prepareManagedSessionScopeForWriteSync(resolved.scope);
+	if (prepared.kind !== "resolved") throw new Error(`Could not prepare managed scope: ${prepared.code}`);
+	const scope = prepared.scope;
+	const context = managedSessionScope.taskArtifactOwnerStorageContextForScope(scope);
+	const id = "owner-journal-session";
+	const owner = await ensureManagedTaskArtifactOwner(context, id, undefined);
+	try {
+		await owner.manager.save("owner journal payload", "probe");
+	} finally {
+		owner.manager.getManagedStore()?.close();
+	}
+	const file = path.join(scope.directoryPath, `${id}.jsonl`);
+	const header = {
+		type: "session",
+		version: 3,
+		id,
+		timestamp: "2025-01-01T00:00:00Z",
+		cwd,
+		taskArtifactOwner: owner.locator,
+	};
+	await fs.writeFile(file, `${JSON.stringify(header)}\n`, { mode: 0o600 });
+	const target = managedSessionScope.bindManagedGcSessionRetirementTarget(scope, file);
+	const evidence = captureTaskArtifactOwnerDeletionEvidence(context, id, target.taskArtifactOwnerLocator);
+	if (!evidence) throw new Error("Expected task artifact owner deletion evidence");
+	await managedSessionScope.publishManagedGcSessionRetirementReceipt(scope, {
+		...target,
+		state: "prepared",
+		taskArtifactOwnerDeletionEvidence: evidence,
+	});
+	await managedSessionScope.publishManagedGcSessionRetirementReceipt(scope, {
+		...target,
+		state: "artifacts_removed",
+		taskArtifactOwnerDeletionEvidence: evidence,
+		artifactsRemoved: true,
+	});
+	return {
+		file,
+		id,
+		cwd,
+		scope,
+		ownerDirectory: owner.manager.dir,
+		transcriptBytes: await fs.readFile(file),
+	};
 }
 
 async function writeUnapprovedManagedTombstone(
@@ -398,6 +478,11 @@ describe("deleteSessionTranscript managed contract", () => {
 		const beforeFiles = await Promise.all(
 			beforeNames.map(async name => [name, await fs.readFile(path.join(tombstones, name), "utf8")] as const),
 		);
+		const approvedOperation = operationForManagedFile(scope, approved.file);
+		const expectedRemnants = process.platform === "win32" ? [] : [`.gjc-delete-${approvedOperation}-transcript-1`];
+		const directoryNamesBefore = (await fs.readdir(scope.directoryPath)).sort();
+		const pendingLinksBefore = syncFs.lstatSync(pending.file, { bigint: true }).nlink;
+		expect(pendingLinksBefore).toBe(1n);
 
 		SessionOwnershipTestHooks.mode = "enforce";
 		const result = await deleteSessionTranscript(approved.file, managedOptions(approved.id, identity));
@@ -405,6 +490,19 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(await Bun.file(approved.file).exists()).toBe(false);
 		expect(await Bun.file(pending.file).exists()).toBe(true);
 		expect(await Bun.file(pending.file).text()).toBe(pendingBytes);
+		expect(syncFs.lstatSync(pending.file, { bigint: true }).nlink).toBe(pendingLinksBefore);
+		const afterDirectoryNames = (await fs.readdir(scope.directoryPath)).sort();
+		expect(afterDirectoryNames).toEqual(
+			[...directoryNamesBefore.filter(name => name !== path.basename(approved.file)), ...expectedRemnants].sort(),
+		);
+		const remnantNames = afterDirectoryNames.filter(name => name.startsWith(".gjc-delete-"));
+		expect(remnantNames).toEqual(expectedRemnants);
+		for (const name of remnantNames) {
+			const stat = syncFs.lstatSync(path.join(scope.directoryPath, name), { bigint: true });
+			expect(stat.isFile()).toBe(true);
+			expect(stat.size).toBe(0n);
+			expect(stat.nlink).toBe(1n);
+		}
 		const afterNames = await fs.readdir(tombstones);
 		for (const [name, content] of beforeFiles) {
 			expect(afterNames).toContain(name);
@@ -447,6 +545,34 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(await Bun.file(file).exists()).toBe(false);
 	});
 
+	it("rejects a fresh SDK approval without resuming an existing owner journal", async () => {
+		const fixture = await createOwnerJournalSession();
+		const identity = identityOf(fixture.file);
+		const receipts = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "receipts");
+		const tombstones = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
+		const before = await managedSessionScope.readManagedGcSessionRetirementReceipt(fixture.scope, fixture.file);
+		expect(before?.state).toBe("artifacts_removed");
+		const ownerBefore = snapshotTree(fixture.ownerDirectory);
+		const receiptFiles = async () =>
+			Promise.all(
+				(await fs.readdir(receipts))
+					.sort()
+					.map(async name => [name, await fs.readFile(path.join(receipts, name), "utf8")] as const),
+			);
+		const receiptsBefore = await receiptFiles();
+
+		SessionOwnershipTestHooks.mode = "enforce";
+		await expectRejected(fixture.file, managedOptions(fixture.id, identity));
+
+		expect((await fs.readFile(fixture.file)).equals(fixture.transcriptBytes)).toBe(true);
+		expect(snapshotTree(fixture.ownerDirectory)).toEqual(ownerBefore);
+		expect(await receiptFiles()).toEqual(receiptsBefore);
+		expect(await fs.readdir(tombstones)).toEqual([]);
+		const after = await managedSessionScope.readManagedGcSessionRetirementReceipt(fixture.scope, fixture.file);
+		expect(after?.state).toBe("artifacts_removed");
+		expect(after?.taskArtifactOwnerDeletionEvidence).toEqual(before?.taskArtifactOwnerDeletionEvidence);
+	});
+
 	it("rejects an orphan cleanup receipt keyed under another tombstone for the approved target", async () => {
 		const { file, id, cwd } = await createManagedSession();
 		const identity = identityOf(file);
@@ -475,21 +601,24 @@ describe("deleteSessionTranscript managed contract", () => {
 		"artifacts_removed",
 	] as const)("refuses %s during initial cleanup publication", async scenario => {
 		const { file, id } = await createManagedSession();
+		const artifact = path.join(file.slice(0, -6), "payload.txt");
+		await Bun.write(artifact, "owned artifact");
 		const identity = identityOf(file);
+		const transcriptBytes = await Bun.file(file).text();
+		const artifactBytes = await Bun.file(artifact).text();
 		const realPublish = managedSessionStorage.publishManagedTombstone;
 		let injected = false;
+		let injectedReceipt: string | undefined;
 		const publish = vi
 			.spyOn(managedSessionStorage, "publishManagedTombstone")
 			.mockImplementation(async (destination, record, assertOwned) => {
 				if (!injected && record.state === "cleanup_pending") {
 					injected = true;
 					if (scenario === "conflict") await realPublish(destination, record, assertOwned);
-					else
-						await realPublish(
-							destination.replace(".cleanup-pending-", ".cleanup-artifacts_removed-"),
-							{ ...record, state: "cleanup_artifacts_removed" },
-							assertOwned,
-						);
+					else {
+						injectedReceipt = destination.replace(".cleanup-pending-", ".cleanup-artifacts_removed-");
+						await realPublish(injectedReceipt, { ...record, state: "artifacts_removed" }, assertOwned);
+					}
 				}
 				return realPublish(destination, record, assertOwned);
 			});
@@ -499,7 +628,15 @@ describe("deleteSessionTranscript managed contract", () => {
 			publish.mockRestore();
 		}
 		expect(injected).toBe(true);
+		if (injectedReceipt) {
+			expect(JSON.parse(await Bun.file(injectedReceipt).text())).toMatchObject({
+				schemaVersion: 2,
+				state: "artifacts_removed",
+			});
+		}
 		expect(identityOf(file)).toEqual(identity);
+		expect(await Bun.file(file).text()).toBe(transcriptBytes);
+		expect(await Bun.file(artifact).text()).toBe(artifactBytes);
 	});
 
 	it("rejects a tombstone publication conflict without adopting its targets", async () => {

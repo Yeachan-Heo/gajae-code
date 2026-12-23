@@ -1736,8 +1736,9 @@ async function prepareManagedGcOwnerTargets(
 	scope: ManagedScope,
 	targets: readonly RetiredTarget[],
 	lock: ManagedStorageLock,
+	freshApproval = false,
 ): Promise<RetiredTarget[]> {
-	return prepareManagedGcOwnerTargetsInternal(managedGcOwnerCleanupAuthority(scope, lock), targets);
+	return prepareManagedGcOwnerTargetsInternal(managedGcOwnerCleanupAuthority(scope, lock), targets, freshApproval);
 }
 
 async function managedGcOwnerDeleteFields(
@@ -1788,12 +1789,14 @@ async function managedGcOwnerProgressBeforeDelete(
 	tombstoneTargets: readonly RetiredTarget[],
 	artifactsRemoved: boolean,
 	lock: ManagedStorageLock,
+	freshApproval = false,
 ): Promise<ManagedGcOwnerProgress> {
 	return managedGcOwnerProgressBeforeDeleteInternal(
 		managedGcOwnerCleanupAuthority(scope, lock),
 		target,
 		tombstoneTargets,
 		artifactsRemoved,
+		freshApproval,
 	);
 }
 
@@ -6906,6 +6909,7 @@ async function deleteManagedSessionCandidateInternal(
 				scope,
 				[current, ...(paired ? [paired] : [])],
 				lock,
+				expected !== undefined,
 			);
 			lock.assertOwned();
 			if (expected && (preparedTargets.length !== 1 || !matchesVerifiedManagedDelete(preparedTargets[0]!, expected)))
@@ -7058,6 +7062,7 @@ async function deleteManagedSessionCandidateInternal(
 							active.attempt,
 					),
 				lock,
+				expected !== undefined,
 			);
 			if (ownerProgress.state === "pending")
 				return cleanupPending("artifacts", ownerProgress.message ?? "task_artifact_owner_retirement_pending");
