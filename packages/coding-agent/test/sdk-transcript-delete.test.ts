@@ -547,6 +547,48 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(await Bun.file(file).exists()).toBe(false);
 	});
 
+	it.each([
+		"missing",
+		"replacement",
+	] as const)("refuses a transient %s during owner inspection before publishing retirement", async mode => {
+		const { file, id, cwd, scope, ownerDirectory } = await createOwnerJournalSession(false);
+		const identity = identityOf(file);
+		const originalOwner = snapshotTree(ownerDirectory);
+		const alternate = path.join(root, "ownerless.jsonl");
+		await Bun.write(alternate, legacyTranscript(id, cwd));
+		const held = path.join(root, "original.jsonl");
+		const read = FileSessionStorage.prototype.readSnapshotSync;
+		let swapped = false;
+		const probe = vi.spyOn(FileSessionStorage.prototype, "readSnapshotSync").mockImplementation(function (
+			this: FileSessionStorage,
+			pathname,
+			...args
+		) {
+			if (pathname !== file || swapped) return read.call(this, pathname, ...args);
+			swapped = true;
+			syncFs.renameSync(file, held);
+			try {
+				if (mode === "replacement") syncFs.renameSync(alternate, file);
+				return read.call(this, pathname, ...args);
+			} finally {
+				if (mode === "replacement") syncFs.renameSync(file, alternate);
+				syncFs.renameSync(held, file);
+			}
+		});
+		try {
+			await expectRejected(file, managedOptions(id, identity));
+		} finally {
+			probe.mockRestore();
+		}
+		expect(swapped).toBe(true);
+		const tombstones = path.join(scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
+		expect(await fs.readdir(tombstones)).toEqual([]);
+		expect((await managedSessionScope.prepareManagedSessionScopeForWrite(scope)).kind).toBe("resolved");
+		expect(await managedSessionScope.readManagedGcSessionRetirementReceipt(scope, file)).toBeUndefined();
+		expect(identityOf(file)).toEqual(identity);
+		expect(snapshotTree(ownerDirectory)).toEqual(originalOwner);
+	});
+
 	it.each([true, false])("refuses separate task owner retirement with preexisting journal: %s", async withJournal => {
 		const fixture = await createOwnerJournalSession(withJournal);
 		const identity = identityOf(fixture.file);

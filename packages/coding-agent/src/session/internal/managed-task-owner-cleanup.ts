@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as path from "node:path";
 import * as util from "node:util";
 import type { ResumeSessionIdentity, SessionStorageSnapshot } from "../../sdk/session-readonly/storage";
@@ -120,12 +121,13 @@ export async function prepareManagedGcOwnerTarget<T extends ManagedGcOwnerCleanu
 	target: T,
 	freshApproval = false,
 ): Promise<T & ManagedGcOwnerCleanupTarget> {
-	if (path.dirname(target.path) !== authority.directoryPath) {
+	const local = path.dirname(target.path) === authority.directoryPath;
+	if (!local && !freshApproval) {
 		if (hasUnsupportedLegacyOwnerTarget(authority.directoryPath, target))
 			throw new Error("task_artifact_owner_legacy_scope_unsupported");
 		return target;
 	}
-	const receipt = await authority.readReceipt(target.path);
+	const receipt = local ? await authority.readReceipt(target.path) : undefined;
 	if (receipt) {
 		if (freshApproval) throw new Error("source_changed");
 		if (
@@ -141,8 +143,22 @@ export async function prepareManagedGcOwnerTarget<T extends ManagedGcOwnerCleanu
 	try {
 		snapshot = new FileSessionStorage().readSnapshotSync(target.path);
 	} catch (error) {
+		if (freshApproval) throw new Error("source_changed");
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return target;
 		throw error;
+	}
+	// Prove owner absence on the approved bytes, not a temporary replacement.
+	if (freshApproval) {
+		const { stat, bytes } = snapshot;
+		if (
+			stat.nlink !== 1n ||
+			stat.dev !== target.identity.dev ||
+			stat.ino !== target.identity.ino ||
+			stat.size !== target.identity.size ||
+			stat.mtimeNs !== target.identity.mtimeNs ||
+			createHash("sha256").update(bytes).digest("hex") !== target.identity.sha256
+		)
+			throw new Error("source_changed");
 	}
 	const locator = taskArtifactOwnerLocatorFromTranscriptBytes(snapshot.bytes, target.sessionId);
 	if (!locator) return target;
