@@ -390,6 +390,135 @@ describe("Cancelled streamed tool calls settle across follow-up turns", () => {
 	}
 });
 
+describe("Provider-resolved tool calls settle on normal stop", () => {
+	for (const [status, expectedStatus] of [
+		["completed", "Provider reported completion"],
+		["failed", "Provider reported failure"],
+	] as const) {
+		it(`settles a provider-resolved bash call marked ${status}`, async () => {
+			const { terminal, ui, chatContainer, ctx, controller } = createFixture(0);
+			const command = `printf PROVIDER-${status.toUpperCase()}`;
+			const call = {
+				type: "toolCall" as const,
+				id: `call_${status}`,
+				name: "bash",
+				arguments: { command, _acp: { status } },
+				[kProviderResolvedToolCall]: true as const,
+			};
+			const start = makeMessage();
+			const streaming = makeMessage();
+			streaming.content = [call];
+			const completed = makeMessage();
+			completed.content = [call];
+			try {
+				ui.start();
+				await controller.handleEvent({ type: "message_start", message: start });
+				await controller.handleEvent({
+					type: "message_update",
+					message: streaming,
+					assistantMessageEvent: {
+						type: "toolcall_end",
+						contentIndex: 0,
+						toolCall: call,
+						partial: streaming,
+					},
+				});
+				expect(ctx.pendingTools.has(call.id)).toBe(true);
+				await expectVisible(terminal, command);
+				ctx.session.getLastAssistantMessage = () => completed;
+				await controller.handleEvent({ type: "message_end", message: completed });
+				expect(ctx.pendingTools.has(call.id)).toBe(false);
+				expect(ctx.pendingTools.size).toBe(0);
+
+				const followUp = makeMessage();
+				followUp.content = [{ type: "text", text: "FOLLOW-UP-MESSAGE" }];
+				await controller.handleEvent({ type: "message_start", message: followUp });
+				await controller.handleEvent({ type: "message_end", message: followUp });
+				await expectVisible(terminal, "FOLLOW-UP-MESSAGE", command, expectedStatus);
+				expect(ctx.pendingTools.size).toBe(0);
+			} finally {
+				controller.dispose();
+				chatContainer.clear();
+				ui.stop();
+				await terminal.flush();
+			}
+		});
+	}
+
+	it("keeps an ordinary bash call on the local result flow", async () => {
+		const { terminal, ui, chatContainer, ctx, controller } = createFixture(0);
+		const args = { command: "printf ORDINARY-LOCAL" };
+		const call = {
+			type: "toolCall" as const,
+			id: "call_local",
+			name: "bash",
+			arguments: args,
+		};
+		const start = makeMessage();
+		const streaming = makeMessage();
+		streaming.content = [call];
+		const completed = makeMessage();
+		completed.content = [call];
+		try {
+			ui.start();
+			await controller.handleEvent({ type: "message_start", message: start });
+			await controller.handleEvent({
+				type: "message_update",
+				message: streaming,
+				assistantMessageEvent: {
+					type: "toolcall_end",
+					contentIndex: 0,
+					toolCall: call,
+					partial: streaming,
+				},
+			});
+			expect(ctx.pendingTools.has(call.id)).toBe(true);
+			await expectVisible(terminal, "printf ORDINARY-LOCAL");
+			ctx.session.getLastAssistantMessage = () => completed;
+			await controller.handleEvent({ type: "message_end", message: completed });
+			expect(ctx.pendingTools.has(call.id)).toBe(true);
+			await controller.handleEvent({
+				type: "tool_execution_start",
+				toolCallId: call.id,
+				toolName: "bash",
+				args,
+			});
+			await controller.handleEvent({
+				type: "tool_execution_update",
+				toolCallId: call.id,
+				toolName: "bash",
+				args,
+				partialResult: { content: [{ type: "text", text: "LOCAL-PARTIAL-VISIBLE" }], details: {} },
+			});
+			await expectVisible(terminal, "LOCAL-PARTIAL-VISIBLE");
+			await controller.handleEvent({
+				type: "tool_execution_end",
+				toolCallId: call.id,
+				toolName: "bash",
+				result: { content: [{ type: "text", text: "LOCAL-RESULT-VISIBLE" }], details: {} },
+				isError: false,
+			});
+			expect(ctx.pendingTools.has(call.id)).toBe(false);
+			expect(ctx.pendingTools.size).toBe(0);
+
+			const followUp = makeMessage();
+			followUp.content = [{ type: "text", text: "FOLLOW-UP-MESSAGE" }];
+			await controller.handleEvent({ type: "message_start", message: followUp });
+			await controller.handleEvent({ type: "message_end", message: followUp });
+			await expectVisible(terminal, "FOLLOW-UP-MESSAGE", "printf ORDINARY-LOCAL", "LOCAL-RESULT-VISIBLE");
+			const transcript = terminal.getScrollBuffer().join("\n");
+			expect(transcript).not.toContain("Provider reported");
+			expect(transcript).not.toContain("Handled by provider");
+			expect(ctx.pendingTools.size).toBe(0);
+		} finally {
+			controller.dispose();
+			chatContainer.clear();
+			ui.stop();
+			await terminal.flush();
+		}
+	});
+});
+
 async function within<T>(promise: Promise<T>, label: string): Promise<T> {
 	const timeout = Promise.withResolvers<never>();
 	const timer: NodeJS.Timeout = setTimeout(() => timeout.reject(new Error(`Timed out: ${label}`)), 2000);

@@ -965,28 +965,33 @@ export class EventController {
 				this.ctx.streamingComponent.updateContent(this.ctx.streamingMessage, { streaming: false });
 			}
 
-			if (aborted || event.message.stopReason === "error") {
-				// The loop only synthesizes cancellation results for locally dispatched
-				// calls. Close provider-owned previews in the UI without asserting a
-				// remote execution outcome or changing the persisted conversation.
-				for (const block of event.message.content) {
-					if (block.type !== "toolCall" || !isProviderResolvedToolCall(block)) continue;
-					const component = this.ctx.pendingTools.get(block.id);
-					if (!component || this.#backgroundToolCallIds.has(block.id)) continue;
-					component.updateResult(
-						{ content: [{ type: "text", text: "Response interrupted" }], isError: true },
-						false,
-						block.id,
-					);
-					this.#consumeToolVisibleChange(component);
-					this.ctx.pendingTools.delete(block.id);
-					this.#clearReadToolCall(block.id);
-				}
-			} else {
+			const interrupted = aborted || event.message.stopReason === "error";
+			if (!interrupted) {
 				for (const [toolCallId, component] of this.ctx.pendingTools.entries()) {
 					component.setArgsComplete(toolCallId);
 					this.#consumeToolVisibleChange(component);
 				}
+			}
+			// Provider-owned calls never receive a local execution result. Close the
+			// UI preview without adding a synthetic result to the conversation.
+			for (const block of event.message.content) {
+				if (block.type !== "toolCall" || !isProviderResolvedToolCall(block)) continue;
+				const component = this.ctx.pendingTools.get(block.id);
+				if (!component || this.#backgroundToolCallIds.has(block.id)) continue;
+				const acp = block.arguments._acp;
+				const status = acp && typeof acp === "object" && "status" in acp ? acp.status : undefined;
+				let text = "Handled by provider";
+				if (interrupted) text = "Response interrupted";
+				else if (status === "completed") text = "Provider reported completion";
+				else if (status === "failed") text = "Provider reported failure";
+				component.updateResult(
+					{ content: [{ type: "text", text }], isError: interrupted || status === "failed" },
+					false,
+					block.id,
+				);
+				this.#consumeToolVisibleChange(component);
+				this.ctx.pendingTools.delete(block.id);
+				this.#clearReadToolCall(block.id);
 			}
 			this.#lastAssistantComponent = this.ctx.streamingComponent;
 			this.#lastAssistantComponent.setUsageInfo(event.message.usage);
