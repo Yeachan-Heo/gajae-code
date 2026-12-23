@@ -128,10 +128,15 @@ async function authorize(
 	if (expectedSpillPaths) {
 		expect(authorization.spillFiles.map(spill => spill.path).sort()).toEqual([...expectedSpillPaths].sort());
 	}
+	expect(authorization.transcriptPath).toBe(fixture.transcriptPath);
 	const parentStat = fs.lstatSync(fixture.sessionsDir, { bigint: true });
 	expect(authorization.parentIdentity.dev).toBe(parentStat.dev);
 	expect(authorization.parentIdentity.ino).toBe(parentStat.ino);
 	for (const spill of authorization.spillFiles) {
+		expect(path.dirname(spill.plannedQuarantinePath)).toBe(fixture.sessionsDir);
+		expect(path.basename(spill.plannedQuarantinePath).startsWith(".gjc-delete-spill-")).toBe(true);
+		expect(spill.plannedQuarantinePath).not.toBe(spill.path);
+		expect(pathExists(spill.plannedQuarantinePath)).toBe(false);
 		const observed = fileIdentity(spill.path);
 		expect(observed.nlink).toBe(1n);
 		expect(spill.identity.dev).toBe(observed.dev);
@@ -143,6 +148,8 @@ async function authorize(
 	}
 	return authorization;
 }
+
+const canForcePostDetachScrubFailure = process.platform !== "win32" && process.getuid?.() !== 0;
 
 describe("session derived artifact cleanup", () => {
 	it("refuses to authorize a derived spill that is not a single-link regular file", async () => {
@@ -337,5 +344,204 @@ describe("session derived artifact cleanup", () => {
 		expect(await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization)).toEqual({
 			kind: "cleaned",
 		});
+	});
+
+	it("refuses authorization replayed against another transcript path", async () => {
+		const fixture = makeFixture();
+		const spillPath = writeSpill(fixture, "idx", "authorized-index\n");
+		const authorization = await authorize(fixture, [spillPath]);
+		const otherTranscript = path.join(fixture.sessionsDir, "other.jsonl");
+		expect(pathExists(otherTranscript)).toBe(false);
+
+		const error = expectPending(await fixture.storage.deleteSessionDerivedArtifacts(otherTranscript, authorization));
+		expect(error.kind).toBe("containment");
+		expect(fs.readFileSync(fixture.transcriptPath, "utf8")).toContain('"id":"session-id"');
+		expect(fs.readFileSync(spillPath, "utf8")).toBe("authorized-index\n");
+		expect(fs.readdirSync(fixture.sessionsDir).sort()).toEqual(["session.jsonl", "session.jsonl.spill.idx"]);
+	});
+
+	it("propagates spill listing failures instead of authorizing an empty inventory", async () => {
+		const fixture = makeFixture();
+		writeSpill(fixture, "idx", "index\n");
+		const original = fixture.storage.listFilesStrictSync;
+		fixture.storage.listFilesStrictSync = () => {
+			throw new Error("scan_failed");
+		};
+		try {
+			const failure: unknown = await fixture.storage
+				.captureSessionDerivedArtifacts(fixture.transcriptPath)
+				.catch(error => error);
+			expect(failure).toBeInstanceOf(SessionDeleteVerificationError);
+			expect((failure as SessionDeleteVerificationError).kind).toBe("stat");
+			expect((failure as Error).message).toContain("listing failed");
+		} finally {
+			fixture.storage.listFilesStrictSync = original;
+		}
+	});
+
+	it("validates every authorized spill before removing any file", async () => {
+		const fixture = makeFixture();
+		const spillA = writeSpill(fixture, "idx", "index\n");
+		const spillB = writeSpill(fixture, "tail", "tail\n");
+		const authorization = await authorize(fixture, [spillA, spillB]);
+		removeTranscript(fixture);
+		fs.appendFileSync(spillB, "mutated\n");
+		const stateBefore = directorySnapshot(fixture.sessionsDir);
+
+		const error = expectPending(
+			await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization),
+		);
+		expect(error.kind).toBe("identity");
+		expect(error.message).toContain("identity_mismatch");
+		expect(directorySnapshot(fixture.sessionsDir)).toEqual(stateBefore);
+		expect(fs.readFileSync(spillA, "utf8")).toBe("index\n");
+		expect(fs.readFileSync(spillB, "utf8")).toBe("tail\nmutated\n");
+	});
+
+	it.skipIf(!canForcePostDetachScrubFailure)(
+		"preserves native detach evidence and resumes cleanup after a post-detach scrub failure",
+		async () => {
+			const fixture = makeFixture();
+			const spillPath = writeSpill(fixture, "idx", "authorized-index\n");
+			const unrelatedSpill = writeSpill(fixture, "foreign", "foreign\n");
+			const authorization = await authorize(fixture, [spillPath]);
+			const authorized = authorization.spillFiles[0];
+			if (!authorized) throw new Error("Expected exactly one authorized spill file");
+			const plannedQuarantinePath = authorized.plannedQuarantinePath;
+			removeTranscript(fixture);
+			fs.chmodSync(spillPath, 0o444);
+
+			const pending = await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization);
+			if (pending.kind !== "pending") throw new Error("Expected post-detach scrub failure to remain pending");
+			expect(pending.error).toBeInstanceOf(SessionDeleteVerificationError);
+			expect(pending.spillPath).toBe(spillPath);
+			expect(pending.plannedQuarantinePath).toBe(plannedQuarantinePath);
+			expect(pending.detachedPath).toBe(plannedQuarantinePath);
+			expect(fs.lstatSync(spillPath, { bigint: true }).size).toBe(0n);
+			expect(fs.readFileSync(plannedQuarantinePath, "utf8")).toBe("authorized-index\n");
+			expect(fs.readFileSync(unrelatedSpill, "utf8")).toBe("foreign\n");
+
+			fs.chmodSync(plannedQuarantinePath, 0o600);
+			const resumed = await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization);
+			expect(resumed).toEqual({ kind: "cleaned" });
+			expect(pathExists(spillPath)).toBe(false);
+			expect(pathExists(plannedQuarantinePath)).toBe(false);
+			const recovery = fs.lstatSync(`${plannedQuarantinePath}.recovery`, { bigint: true });
+			expect(recovery.isFile()).toBe(true);
+			expect(recovery.nlink).toBe(1n);
+			expect(recovery.size).toBe(0n);
+			expect(fs.readFileSync(unrelatedSpill, "utf8")).toBe("foreign\n");
+		},
+	);
+
+	it.skipIf(!canForcePostDetachScrubFailure)(
+		"keeps completed spill evidence and resumes a later spill after a partial cleanup failure",
+		async () => {
+			const fixture = makeFixture();
+			const spillA = writeSpill(fixture, "idx", "index\n");
+			const spillB = writeSpill(fixture, "tail", "tail\n");
+			const unrelatedSpill = writeSpill(fixture, "foreign", "foreign\n");
+			const authorization = await authorize(fixture, [spillA, spillB]);
+			const first = authorization.spillFiles.find(spill => spill.path === spillA);
+			const second = authorization.spillFiles.find(spill => spill.path === spillB);
+			if (!first || !second) throw new Error("Expected both authorized spill files");
+			removeTranscript(fixture);
+			fs.chmodSync(spillB, 0o444);
+
+			const pending = await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization);
+			if (pending.kind !== "pending") throw new Error("Expected second spill to remain pending");
+			expect(pending.spillPath).toBe(spillB);
+			expect(pending.detachedPath).toBe(second.plannedQuarantinePath);
+			expect(pathExists(spillA)).toBe(false);
+			const firstScrubbed = fs.lstatSync(first.plannedQuarantinePath, { bigint: true });
+			expect(firstScrubbed.isFile()).toBe(true);
+			expect(firstScrubbed.size).toBe(0n);
+			expect(fs.lstatSync(spillB, { bigint: true }).size).toBe(0n);
+			expect(fs.readFileSync(second.plannedQuarantinePath, "utf8")).toBe("tail\n");
+			expect(fs.readFileSync(unrelatedSpill, "utf8")).toBe("foreign\n");
+
+			fs.chmodSync(second.plannedQuarantinePath, 0o600);
+			const resumed = await fixture.storage.deleteSessionDerivedArtifacts(
+				fixture.transcriptPath,
+				authorization,
+				pending,
+			);
+			expect(resumed).toEqual({ kind: "cleaned" });
+			expect(pathExists(spillB)).toBe(false);
+			expect(pathExists(second.plannedQuarantinePath)).toBe(false);
+			const recovered = fs.lstatSync(`${second.plannedQuarantinePath}.recovery`, { bigint: true });
+			expect(recovered.size).toBe(0n);
+			expect(fs.readFileSync(unrelatedSpill, "utf8")).toBe("foreign\n");
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"does not treat original path absence alone as completion evidence",
+		async () => {
+			const fixture = makeFixture();
+			const spillPath = writeSpill(fixture, "idx", "authorized-index\n");
+			const unrelatedSpill = writeSpill(fixture, "foreign", "foreign\n");
+			const authorization = await authorize(fixture, [spillPath]);
+			removeTranscript(fixture);
+			fs.unlinkSync(spillPath);
+
+			const error = expectPending(
+				await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization),
+			);
+			expect(error.kind).toBe("stat");
+			expect(error.message).toContain("completion evidence is missing");
+			expect(fs.readdirSync(fixture.sessionsDir).sort()).toEqual(["session.jsonl.spill.foreign"]);
+			expect(fs.readFileSync(unrelatedSpill, "utf8")).toBe("foreign\n");
+		},
+	);
+
+	it("cleans a detached spill at its planned quarantine path when the original path is absent", async () => {
+		const fixture = makeFixture();
+		const spillPath = writeSpill(fixture, "idx", "authorized-index\n");
+		const unrelatedSpill = writeSpill(fixture, "foreign", "foreign\n");
+		const authorization = await authorize(fixture, [spillPath]);
+		const authorized = authorization.spillFiles[0];
+		if (!authorized) throw new Error("Expected exactly one authorized spill file");
+		removeTranscript(fixture);
+		fs.renameSync(spillPath, authorized.plannedQuarantinePath);
+		expect(pathExists(spillPath)).toBe(false);
+
+		const result = await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization);
+		expect(result).toEqual({ kind: "cleaned" });
+		expect(pathExists(authorized.plannedQuarantinePath)).toBe(false);
+		const recovery = fs.lstatSync(`${authorized.plannedQuarantinePath}.recovery`, { bigint: true });
+		expect(recovery.size).toBe(0n);
+		expect(fs.readFileSync(unrelatedSpill, "utf8")).toBe("foreign\n");
+	});
+
+	it("preserves native retained evidence until a retry can prove it is gone", async () => {
+		const fixture = makeFixture();
+		const spillPath = writeSpill(fixture, "idx", "authorized-index\n");
+		const authorization = await authorize(fixture, [spillPath]);
+		const authorized = authorization.spillFiles[0];
+		if (!authorized) throw new Error("Expected exactly one authorized spill file");
+		removeTranscript(fixture);
+		const retainedPath = path.join(fixture.sessionsDir, ".gjc-exact-unlink-placeholder-test");
+		fs.writeFileSync(retainedPath, "retained\n");
+
+		const pending = await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization, {
+			spillPath,
+			plannedQuarantinePath: authorized.plannedQuarantinePath,
+			retainedUnknownPath: retainedPath,
+		});
+		if (pending.kind !== "pending") throw new Error("Expected retained evidence to remain pending");
+		expect(pending.error.message).toContain("retained cleanup evidence remains");
+		expect(pending.spillPath).toBe(spillPath);
+		expect(pending.retainedUnknownPath).toBe(retainedPath);
+		expect(fs.readFileSync(spillPath, "utf8")).toBe("authorized-index\n");
+
+		fs.unlinkSync(retainedPath);
+		const resumed = await fixture.storage.deleteSessionDerivedArtifacts(
+			fixture.transcriptPath,
+			authorization,
+			pending,
+		);
+		expect(resumed).toEqual({ kind: "cleaned" });
+		expect(pathExists(spillPath)).toBe(false);
 	});
 });
