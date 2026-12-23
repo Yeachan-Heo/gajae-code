@@ -1372,20 +1372,20 @@ describe("online-if-uncached model refresh", () => {
 	// must not launder its old withdrawal column into that new context: the next
 	// reuse would otherwise trust withdrawals that were never confirmed for the
 	// current provenance. The CAS still compares the legacy row's withheld value.
-	test("does not stamp legacy withdrawal evidence onto a new provenance after a failed refresh", async () => {
+	test.each(["legacy", "expired"])("does not refresh %s withdrawal evidence after a failed refresh", async kind => {
 		const providerId = "cache-legacy-withheld-provenance";
 		const staticModels = [model(providerId, "static")];
 		const now = 1_700_000_000_000;
 		const provenance = "credential-a\u0000https://provider-a.example.test";
 		writeModelCache(
 			providerId,
-			now,
+			kind === "expired" ? now - CACHE_TTL_MS - 1 : now,
 			[...staticModels, model(providerId, "dynamic-a")],
 			true,
 			fingerprint(staticModels),
 			cacheDbPath,
-			undefined,
-			undefined,
+			kind === "expired" ? ["dynamic-a"] : undefined,
+			kind === "expired" ? provenance : undefined,
 			undefined,
 			["withdrawn-legacy"],
 		);
@@ -1422,7 +1422,7 @@ describe("online-if-uncached model refresh", () => {
 			"online-if-uncached",
 		);
 		expect(reused.withheldModelIds).toBeUndefined();
-		expect(reused.models.map(entry => entry.id)).toEqual(["static"]);
+		expect(reused.models.map(entry => entry.id)).toEqual(kind === "expired" ? ["static", "dynamic-a"] : ["static"]);
 	});
 
 	test("does not promote a non-authoritative cache row during static transport repair", async () => {

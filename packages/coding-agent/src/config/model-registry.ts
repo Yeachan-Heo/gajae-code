@@ -5959,7 +5959,10 @@ export class ModelRegistry {
 			// Verified withdrawals survive a failed refresh or retry-window reuse, even
 			// when no chat models remain and the provider status is unavailable.
 			const appliesFallbackWithdrawals =
-				!discovery.fetched && state?.stale && (discovery.withheldDiscoveredModelIds?.length ?? 0) > 0;
+				!discovery.fetched &&
+				state?.stale &&
+				(state.status === "cached" || state.status === "unavailable") &&
+				(discovery.withheldDiscoveredModelIds?.length ?? 0) > 0;
 			if (authoritativeState || replacesOfflineCatalog || appliesOfflineWithdrawals || appliesFallbackWithdrawals)
 				authoritativeConfiguredDiscoveryProviders.add(provider.provider);
 			if (
@@ -6037,7 +6040,10 @@ export class ModelRegistry {
 					(effective.discovery.type === "openai-models-list" && state?.status === "empty") ||
 					(authoritativeRefresh && usesModelsListDiscovery(effective) && state?.status === "empty");
 				const targetedFallback =
-					!result.fetched && state?.stale && (result.withheldDiscoveredModelIds?.length ?? 0) > 0;
+					!result.fetched &&
+					state?.stale &&
+					(state.status === "cached" || state.status === "unavailable") &&
+					(result.withheldDiscoveredModelIds?.length ?? 0) > 0;
 				if (authoritativeRefresh && effective.discovery.catalogFormat !== "kunavo") {
 					withheldIds = result.withheldDiscoveredModelIds ?? [];
 				} else if (targetedFallback) {

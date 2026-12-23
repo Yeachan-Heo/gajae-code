@@ -13442,7 +13442,10 @@ describe("ModelRegistry", () => {
 			}
 		});
 
-		test("applies explicit Impact Relay withdrawals from a verified offline snapshot while preserving static and partial models", async () => {
+		test.each([
+			false,
+			true,
+		])("applies explicit Impact Relay withdrawals while preserving static and partial models (demoted: %s)", async demoted => {
 			const relayProvider = "impact-relay";
 			const relayEndpoint = "https://impact-relay.example.com/v1";
 			const staticId = "relay-pinned-static-offline-model";
@@ -13513,14 +13516,15 @@ describe("ModelRegistry", () => {
 					readModelCache<Api>(relayProvider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)?.withheldModelIds,
 				).toEqual([withdrawnId, staticId]);
 
-				phase = "demote";
-				await writer.refreshProvider(relayProvider, "online");
-				expect(readModelCache<Api>(relayProvider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)).toMatchObject({
-					authoritative: false,
-					withheldModelIds: [withdrawnId, staticId],
-				});
-				// The demoted cache row is non-authoritative; offline reuse must apply
-				// only its explicit withdrawals rather than replacing the whole catalog.
+				if (demoted) {
+					phase = "demote";
+					await writer.refreshProvider(relayProvider, "online");
+					expect(readModelCache<Api>(relayProvider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)).toMatchObject({
+						authoritative: false,
+						withheldModelIds: [withdrawnId, staticId],
+					});
+				}
+				// Offline reuse must apply only explicit withdrawals in either state.
 				expect(reader.find(relayProvider, withdrawnId)).toBeDefined();
 				expect(reader.find(relayProvider, partialId)).toBeDefined();
 
@@ -13534,7 +13538,7 @@ describe("ModelRegistry", () => {
 				expect(reader.find(relayProvider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
 				expect(reader.getProviderDiscoveryState(relayProvider)).toMatchObject({
 					status: "cached",
-					stale: true,
+					stale: demoted,
 				});
 				const availableIds = reader
 					.getAvailable()
