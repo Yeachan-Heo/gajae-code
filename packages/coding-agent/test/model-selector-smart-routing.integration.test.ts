@@ -930,6 +930,8 @@ describe("provider-order derived seeding (Steps 3-4)", () => {
 	test("seeds the draft from the derived provider priority, not raw catalog iteration", async () => {
 		const { panel } = await openPanel({ providerOrder: ["openai-codex", "anthropic"] });
 		expect(panel.getProviderOrder()).toEqual(["openai-codex", "anthropic"]);
+		expect(renderText(panel)).toContain("› openai-codex");
+		expect(renderText(panel)).not.toContain("❯");
 	});
 
 	test("a recorded declaration still wins over the derived seed", async () => {
