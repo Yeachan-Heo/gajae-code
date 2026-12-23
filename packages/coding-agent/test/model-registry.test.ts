@@ -13470,14 +13470,15 @@ describe("ModelRegistry", () => {
 					discovery: { type: "openai-models-list", catalogFormat: "impact-relay" },
 				},
 			});
-			let phase: "initial" | "withdrawal" | "offline" = "initial";
+			let phase: "initial" | "withdrawal" | "demote" | "offline" = "initial";
 			let requests = 0;
 			using _hook = hookFetch(input => {
 				expect(String(input)).toBe(`${relayEndpoint}/models`);
+				requests++;
+				if (phase === "demote") throw new Error(`network unavailable: ${String(input)}`);
 				if (phase === "offline") {
 					throw new Error(`unexpected network request during offline refresh: ${String(input)}`);
 				}
-				requests++;
 				const data =
 					phase === "initial"
 						? [
@@ -13512,6 +13513,17 @@ describe("ModelRegistry", () => {
 					readModelCache<Api>(relayProvider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)?.withheldModelIds,
 				).toEqual([withdrawnId, staticId]);
 
+				phase = "demote";
+				await writer.refreshProvider(relayProvider, "online");
+				expect(readModelCache<Api>(relayProvider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)).toMatchObject({
+					authoritative: false,
+					withheldModelIds: [withdrawnId, staticId],
+				});
+				// The demoted cache row is non-authoritative; offline reuse must apply
+				// only its explicit withdrawals rather than replacing the whole catalog.
+				expect(reader.find(relayProvider, withdrawnId)).toBeDefined();
+				expect(reader.find(relayProvider, partialId)).toBeDefined();
+
 				const requestsBeforeOffline = requests;
 				phase = "offline";
 				await reader.refreshProvider(relayProvider, "offline");
@@ -13522,7 +13534,7 @@ describe("ModelRegistry", () => {
 				expect(reader.find(relayProvider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
 				expect(reader.getProviderDiscoveryState(relayProvider)).toMatchObject({
 					status: "cached",
-					stale: false,
+					stale: true,
 				});
 				const availableIds = reader
 					.getAvailable()
@@ -14111,11 +14123,11 @@ describe("ModelRegistry", () => {
 			let requests = 0;
 			using _hook = hookFetch(input => {
 				expect(String(input)).toBe(`${endpoint}/models`);
+				requests++;
 				if (phase === "demote") throw new Error(`network unavailable: ${String(input)}`);
 				if (phase === "reuse") {
 					throw new Error(`unexpected network request during non-authoritative cache reuse: ${String(input)}`);
 				}
-				requests++;
 				if (phase === "initial") return Response.json(modelList([withdrawnId, keptId, partialId], []));
 				return Response.json(modelList([keptId], [withdrawnId]));
 			});
@@ -14170,11 +14182,11 @@ describe("ModelRegistry", () => {
 			let requests = 0;
 			using _hook = hookFetch(input => {
 				expect(String(input)).toBe(`${endpoint}/models`);
+				requests++;
 				if (phase === "demote") throw new Error(`network unavailable: ${String(input)}`);
 				if (phase === "offline") {
 					throw new Error(`unexpected network request during offline refresh: ${String(input)}`);
 				}
-				requests++;
 				if (phase === "initial") return Response.json(modelList([withdrawnId, keptId, partialId], []));
 				return Response.json(modelList([keptId], [withdrawnId, staticId]));
 			});
@@ -14215,6 +14227,77 @@ describe("ModelRegistry", () => {
 				expect(availableIds).toContain(keptId);
 				expect(availableIds).toContain(partialId);
 				expect(availableIds).toContain(staticId);
+				expect(availableIds).not.toContain(withdrawnId);
+			} finally {
+				await writer?.dispose();
+				await reader.dispose();
+			}
+		});
+
+		// P2 regression: an authoritative response whose rows are all excluded by
+		// policy yields an empty verified catalog with explicit withdrawals. Even
+		// after a failed refresh demotes that row and online-if-uncached reports the
+		// provider as unavailable, reusing the withdrawals must retire only the
+		// explicitly withdrawn ID (not models absent from the empty list), unlike an
+		// unverified/auth failure.
+		test("applies retained withdrawals from a verified empty demoted cache row during retry reuse", async () => {
+			configureWithdrawalProvider();
+			const partialId = "partial-empty-demoted-model";
+			let phase: "initial" | "withdrawal" | "demote" | "reuse" = "initial";
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				requests++;
+				if (phase === "demote") throw new Error(`network unavailable: ${String(input)}`);
+				if (phase === "reuse") {
+					throw new Error(`unexpected network request during non-authoritative cache reuse: ${String(input)}`);
+				}
+				if (phase === "initial") return Response.json(modelList([withdrawnId, partialId], []));
+				return Response.json(modelList([], [withdrawnId]));
+			});
+			const reader = createRegistry();
+			let writer: ModelRegistry | undefined;
+			try {
+				await reader.refreshProvider(provider, "online");
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+				expect(reader.find(provider, partialId)).toBeDefined();
+
+				phase = "withdrawal";
+				writer = createRegistry();
+				await writer.refreshProvider(provider, "online");
+				expect(writer.find(provider, withdrawnId)).toBeUndefined();
+				expect(writer.find(provider, partialId)).toBeUndefined();
+				expect(writer.getProviderDiscoveryState(provider)).toMatchObject({
+					status: "empty",
+					stale: false,
+					models: [],
+				});
+				expect(readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)).toMatchObject({
+					authoritative: true,
+					dynamicModelIds: [],
+					withheldModelIds: [withdrawnId],
+				});
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+
+				phase = "demote";
+				await writer.refreshProvider(provider, "online");
+				expect(readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)).toMatchObject({
+					authoritative: false,
+					withheldModelIds: [withdrawnId],
+				});
+
+				const requestsBeforeReuse = requests;
+				phase = "reuse";
+				await reader.refreshProvider(provider, "online-if-uncached");
+				expect(requests).toBe(requestsBeforeReuse);
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.find(provider, partialId)).toBeDefined();
+				expect(reader.getProviderDiscoveryState(provider)).toMatchObject({ status: "unavailable", stale: true });
+				const availableIds = reader
+					.getAvailable()
+					.filter(model => model.provider === provider)
+					.map(model => model.id);
+				expect(availableIds).toContain(partialId);
 				expect(availableIds).not.toContain(withdrawnId);
 			} finally {
 				await writer?.dispose();

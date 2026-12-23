@@ -1367,6 +1367,64 @@ describe("online-if-uncached model refresh", () => {
 		expect(reusedWithoutFetcher.models.map(entry => entry.id)).toEqual(["static", "dynamic-a"]);
 	});
 
+	// A legacy cache row predates provenance-bound dynamic IDs. A failed refresh
+	// rewrites it with the current provenance and an empty dynamic ID list, but
+	// must not launder its old withdrawal column into that new context: the next
+	// reuse would otherwise trust withdrawals that were never confirmed for the
+	// current provenance. The CAS still compares the legacy row's withheld value.
+	test("does not stamp legacy withdrawal evidence onto a new provenance after a failed refresh", async () => {
+		const providerId = "cache-legacy-withheld-provenance";
+		const staticModels = [model(providerId, "static")];
+		const now = 1_700_000_000_000;
+		const provenance = "credential-a\u0000https://provider-a.example.test";
+		writeModelCache(
+			providerId,
+			now,
+			[...staticModels, model(providerId, "dynamic-a")],
+			true,
+			fingerprint(staticModels),
+			cacheDbPath,
+			undefined,
+			undefined,
+			undefined,
+			["withdrawn-legacy"],
+		);
+
+		const failed = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now,
+				cacheDynamicModelProvenance: provenance,
+				fetchDynamicModelsWithWithdrawals: async () => null,
+			},
+			"online",
+		);
+		expect(failed.withheldModelIds).toBeUndefined();
+
+		const refreshed = readModelCache<Api>(providerId, CACHE_TTL_MS, () => now, cacheDbPath);
+		expect(refreshed).toMatchObject({
+			authoritative: false,
+			dynamicModelIds: [],
+			dynamicModelProvenance: provenance,
+		});
+		expect(refreshed?.withheldModelIds).toBeUndefined();
+
+		const reused = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now + 1000,
+				cacheDynamicModelProvenance: provenance,
+			},
+			"online-if-uncached",
+		);
+		expect(reused.withheldModelIds).toBeUndefined();
+		expect(reused.models.map(entry => entry.id)).toEqual(["static"]);
+	});
+
 	test("does not promote a non-authoritative cache row during static transport repair", async () => {
 		const providerId = "cache-repair-non-authoritative";
 		const staticModels: Model<Api>[] = [{ ...model(providerId, "static"), api: "anthropic-messages" }];

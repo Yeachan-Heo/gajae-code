@@ -5956,34 +5956,11 @@ export class ModelRegistry {
 				verifiedOfflineCacheReuse &&
 				!usesStrictCatalogFormat(effectiveProvider) &&
 				(discovery.withheldDiscoveredModelIds?.length ?? 0) > 0;
-			// A failed explicit online refresh can still carry withdrawals from a
-			// verified fresh authoritative same-provenance fallback snapshot. Apply
-			// those targeted removals without treating the stale model list as an
-			// authoritative catalog replacement.
-			const appliesFailedOnlineWithdrawals =
-				!discovery.fetched &&
-				state !== undefined &&
-				state.stale &&
-				state.error !== undefined &&
-				(discovery.withheldDiscoveredModelIds?.length ?? 0) > 0;
-			// A failed refresh can demote a cache row while preserving its
-			// same-provenance list and explicit withdrawals. Reusing that
-			// non-authoritative row must still retire the withdrawn IDs without
-			// treating the cached model list as an authoritative replacement.
-			const appliesNonAuthoritativeCacheWithdrawals =
-				!discovery.fetched &&
-				state !== undefined &&
-				state.status === "cached" &&
-				state.stale &&
-				state.error === undefined &&
-				(discovery.withheldDiscoveredModelIds?.length ?? 0) > 0;
-			if (
-				authoritativeState ||
-				replacesOfflineCatalog ||
-				appliesOfflineWithdrawals ||
-				appliesFailedOnlineWithdrawals ||
-				appliesNonAuthoritativeCacheWithdrawals
-			)
+			// Verified withdrawals survive a failed refresh or retry-window reuse, even
+			// when no chat models remain and the provider status is unavailable.
+			const appliesFallbackWithdrawals =
+				!discovery.fetched && state?.stale && (discovery.withheldDiscoveredModelIds?.length ?? 0) > 0;
+			if (authoritativeState || replacesOfflineCatalog || appliesOfflineWithdrawals || appliesFallbackWithdrawals)
 				authoritativeConfiguredDiscoveryProviders.add(provider.provider);
 			if (
 				evidence !== undefined &&
@@ -6009,7 +5986,7 @@ export class ModelRegistry {
 						modelIds: new Set([...previous.modelIds].filter(id => evidence.modelIds.has(id))),
 					});
 				}
-			} else if ((appliesOfflineWithdrawals || appliesNonAuthoritativeCacheWithdrawals) && evidence) {
+			} else if ((appliesOfflineWithdrawals || appliesFallbackWithdrawals) && evidence) {
 				const previous = this.#configuredDiscoveryEvidence.get(provider.provider);
 				if (previous) {
 					const withheld = new Set(discovery.withheldDiscoveredModelIds ?? []);
@@ -6059,24 +6036,11 @@ export class ModelRegistry {
 				const authoritativeEmptyCatalog =
 					(effective.discovery.type === "openai-models-list" && state?.status === "empty") ||
 					(authoritativeRefresh && usesModelsListDiscovery(effective) && state?.status === "empty");
-				const failedOnlineFallbackWithdrawals =
-					!result.fetched &&
-					state !== undefined &&
-					state.stale &&
-					state.error !== undefined &&
-					(result.withheldDiscoveredModelIds?.length ?? 0) > 0;
-				const nonAuthoritativeCacheWithdrawals =
-					!result.fetched &&
-					state !== undefined &&
-					state.status === "cached" &&
-					state.stale &&
-					state.error === undefined &&
-					(result.withheldDiscoveredModelIds?.length ?? 0) > 0;
+				const targetedFallback =
+					!result.fetched && state?.stale && (result.withheldDiscoveredModelIds?.length ?? 0) > 0;
 				if (authoritativeRefresh && effective.discovery.catalogFormat !== "kunavo") {
 					withheldIds = result.withheldDiscoveredModelIds ?? [];
-				} else if (failedOnlineFallbackWithdrawals) {
-					withheldIds = result.withheldDiscoveredModelIds ?? [];
-				} else if (nonAuthoritativeCacheWithdrawals) {
+				} else if (targetedFallback) {
 					withheldIds = result.withheldDiscoveredModelIds ?? [];
 				} else if (
 					(authoritativeCacheReuse && !usesImpactRelayCatalog(effective) && !usesStrictCatalogFormat(effective)) ||
@@ -6091,11 +6055,10 @@ export class ModelRegistry {
 				// verified fallback snapshot, never a full catalog replacement.
 				const offlineImpactRelayWithdrawal = verifiedOfflineCacheReuse && usesImpactRelayCatalog(effective);
 				retireAllDiscovered =
-					(usesStrictCatalogFormat(effective) && !failedOnlineFallbackWithdrawals) ||
-					(usesImpactRelayCatalog(effective) &&
-						!offlineImpactRelayWithdrawal &&
-						!failedOnlineFallbackWithdrawals) ||
-					authoritativeEmptyCatalog;
+					!targetedFallback &&
+					(usesStrictCatalogFormat(effective) ||
+						(usesImpactRelayCatalog(effective) && !offlineImpactRelayWithdrawal) ||
+						authoritativeEmptyCatalog);
 			} catch {
 				continue;
 			}

@@ -451,7 +451,10 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						options.cacheDynamicModelProvenance,
 						options.discoveryUserAgent,
 						latestCache.withheldModelIds,
-						latestCache.withheldModelIds,
+						// Do not stamp foreign or legacy withdrawals with the new context.
+						latestCacheMatchesCurrentContext && options.cacheDynamicModelProvenance !== undefined
+							? latestCache.withheldModelIds
+							: undefined,
 					);
 					if (!updated) {
 						cacheModels = [];
