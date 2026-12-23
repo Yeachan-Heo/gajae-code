@@ -155,6 +155,57 @@ const LOADABLE_SKILL_PROVIDERS = new Set(["native", "claude-plugins"]);
 /** Maximum number of unique configured custom skill roots scanned per load. */
 export const SKILL_CUSTOM_DIRECTORY_LIMIT = 32;
 
+export interface CustomSkillDirectorySelection {
+	/** Expanded, deduplicated custom roots in deterministic configured order. */
+	directories: string[];
+	/** Unique configured roots dropped by the directory limit. */
+	skippedCount: number;
+}
+
+/**
+ * Resolve and bound `skills.customDirectories` roots for one skill-load or
+ * discovery operation. Both `loadSkills` and runtime skill discovery use this
+ * selection so discovery never advertises a root that loading excludes.
+ */
+export async function selectCustomSkillDirectories(
+	customDirectories: readonly string[] | undefined,
+	home: string,
+): Promise<CustomSkillDirectorySelection> {
+	const candidates: Array<{ expandedDir: string; lexicalKey: string }> = [];
+	const seenCustomDirectoryKeys = new Set<string>();
+	let skippedCount = 0;
+	for (const dir of customDirectories ?? []) {
+		if (typeof dir !== "string" || !dir.trim()) continue;
+		const expandedDir = expandTilde(dir, home);
+		const lexicalKey = normalizePathForComparison(path.resolve(expandedDir));
+		if (seenCustomDirectoryKeys.has(lexicalKey)) continue;
+		if (candidates.length >= SKILL_CUSTOM_DIRECTORY_LIMIT) {
+			skippedCount++;
+			continue;
+		}
+		seenCustomDirectoryKeys.add(lexicalKey);
+		candidates.push({ expandedDir, lexicalKey });
+	}
+	const customDirectoryKeys = await Promise.all(
+		candidates.map(async candidate => {
+			try {
+				return normalizePathForComparison(await fs.realpath(candidate.expandedDir));
+			} catch {
+				return candidate.lexicalKey;
+			}
+		}),
+	);
+	const directories: string[] = [];
+	const seenRealCustomDirectoryKeys = new Set<string>();
+	for (let i = 0; i < candidates.length; i++) {
+		const key = customDirectoryKeys[i];
+		if (seenRealCustomDirectoryKeys.has(key)) continue;
+		seenRealCustomDirectoryKeys.add(key);
+		directories.push(candidates[i].expandedDir);
+	}
+	return { directories, skippedCount };
+}
+
 /**
  * Load skills from all configured locations.
  * Returns skills and any validation warnings.
@@ -331,37 +382,8 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 		}
 	}
 
-	const customDirectoryCandidates: Array<{ expandedDir: string; lexicalKey: string }> = [];
-	const seenCustomDirectoryKeys = new Set<string>();
-	let skippedCustomDirectoryCount = 0;
-	for (const dir of customDirectories) {
-		const expandedDir = expandTilde(dir, home);
-		const lexicalKey = normalizePathForComparison(path.resolve(expandedDir));
-		if (seenCustomDirectoryKeys.has(lexicalKey)) continue;
-		if (customDirectoryCandidates.length >= SKILL_CUSTOM_DIRECTORY_LIMIT) {
-			skippedCustomDirectoryCount++;
-			continue;
-		}
-		seenCustomDirectoryKeys.add(lexicalKey);
-		customDirectoryCandidates.push({ expandedDir, lexicalKey });
-	}
-	const customDirectoryKeys = await Promise.all(
-		customDirectoryCandidates.map(async candidate => {
-			try {
-				return normalizePathForComparison(await fs.realpath(candidate.expandedDir));
-			} catch {
-				return candidate.lexicalKey;
-			}
-		}),
-	);
-	const customDirectoriesToScan: string[] = [];
-	const seenRealCustomDirectoryKeys = new Set<string>();
-	for (let i = 0; i < customDirectoryCandidates.length; i++) {
-		const key = customDirectoryKeys[i];
-		if (seenRealCustomDirectoryKeys.has(key)) continue;
-		seenRealCustomDirectoryKeys.add(key);
-		customDirectoriesToScan.push(customDirectoryCandidates[i].expandedDir);
-	}
+	const { directories: customDirectoriesToScan, skippedCount: skippedCustomDirectoryCount } =
+		await selectCustomSkillDirectories(customDirectories, home);
 	if (skippedCustomDirectoryCount > 0) {
 		collisionWarnings.push({
 			skillPath: "",

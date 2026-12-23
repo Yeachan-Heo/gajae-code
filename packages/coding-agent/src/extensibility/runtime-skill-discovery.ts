@@ -16,8 +16,10 @@ import { loadMarketplaceSkills } from "../discovery/claude-plugins";
 import { scanCodexProjectSkills, scanCodexUserSkills } from "../discovery/codex";
 import {
 	compareSkillOrder,
+	createSkillInstallLoaderScanBudget,
 	getAncestorDirs,
 	getUserSkillScanDirs,
+	type SkillInstallLoaderScanBudget,
 	SOURCE_PATHS,
 	scanSkillsFromDir,
 } from "../discovery/helpers";
@@ -25,8 +27,7 @@ import {
 	getSkillFilesystemIdentity,
 	isCanonicalGjcWorkflowSkillFilesystemAlias,
 } from "../skill-state/canonical-skills";
-import { expandTilde } from "../tools/path-utils";
-import { loadSkills, type Skill } from "./skills";
+import { loadSkills, SKILL_CUSTOM_DIRECTORY_LIMIT, type Skill, selectCustomSkillDirectories } from "./skills";
 
 export type RuntimeSkillDiscoverySource = "project" | "user" | "bundled";
 /** Search requests cover filesystem scopes; bundled is only a candidate source. */
@@ -144,23 +145,6 @@ function getUserSkillDirs(home: string, agentDir = getAgentDir(), profileAuthori
 
 function resolveRuntimeAgentDir(home: string, agentDir: string | undefined, homeWasInjected: boolean): string {
 	return agentDir ?? (homeWasInjected ? path.join(home, SOURCE_PATHS.native.userAgent) : getAgentDir());
-}
-
-/**
- * Directories named by `skills.customDirectories`, which session startup loads
- * through `loadSkills`. Discovery scans them too so a configured skill cannot be
- * invocable and unfindable at the same time.
- *
- * Naming a directory is explicit consent, so these are not gated on scope trust
- * — the same rule `loadSkills` applies. They resolve at user level, so a
- * project-scoped query excludes them.
- */
-function getCustomSkillDirs(policy: SkillsSettings | undefined, home: string): string[] {
-	const configured = policy?.customDirectories;
-	if (!Array.isArray(configured)) return [];
-	return [
-		...new Set(configured.filter(dir => typeof dir === "string" && dir.trim()).map(dir => expandTilde(dir, home))),
-	];
 }
 
 function getUseWhen(skill: CapabilitySkill): string[] | undefined {
@@ -303,6 +287,7 @@ async function scanProjectOrUserDir(
 	providerPriority: number,
 	authorityRoot?: string,
 	allowExternalUserSkillSymlinks?: boolean,
+	loaderScanBudget?: SkillInstallLoaderScanBudget,
 ): Promise<ScanJobResult> {
 	const result = await scanSkillsFromDir(ctx, {
 		dir,
@@ -312,6 +297,7 @@ async function scanProjectOrUserDir(
 		level,
 		requireDescription: true,
 		allowExternalUserSkillSymlinks,
+		loaderScanBudget,
 	});
 	return {
 		items: result.items.map(skill => ({ skill, source, providerPriority })),
@@ -522,8 +508,22 @@ export async function discoverRuntimeSkills(
 			);
 		}
 	}
-	if ((source === "all" || source === "user") && policy?.enabled === true) {
-		for (const dir of getCustomSkillDirs(policy, home)) {
+	// Directories named by `skills.customDirectories`, which session startup loads
+	// through `loadSkills`. Discovery scans them too so a configured skill cannot be
+	// invocable and unfindable at the same time. Naming a directory is explicit
+	// consent, so these are not gated on scope trust — the same rule `loadSkills`
+	// applies. They resolve at user level, so a project-scoped query excludes them.
+	const customSkillDirectorySelection =
+		policy?.enabled === true && Array.isArray(policy.customDirectories) && policy.customDirectories.length > 0
+			? await selectCustomSkillDirectories(policy.customDirectories, home)
+			: { directories: [], skippedCount: 0 };
+	if (
+		(source === "all" || source === "user") &&
+		policy?.enabled === true &&
+		customSkillDirectorySelection.directories.length > 0
+	) {
+		const customLoaderScanBudget = createSkillInstallLoaderScanBudget();
+		for (const dir of customSkillDirectorySelection.directories) {
 			scanJobs.push(
 				scanProjectOrUserDir(
 					{ cwd: options.cwd, home, repoRoot: home, refuseInstallLoaders },
@@ -534,7 +534,14 @@ export async function discoverRuntimeSkills(
 					0,
 					undefined,
 					allowExternalUserSkillSymlinks,
+					customLoaderScanBudget,
 				),
+			);
+		}
+		if (customSkillDirectorySelection.skippedCount > 0) {
+			pushDiagnostic(
+				diagnostics,
+				`Skipping ${customSkillDirectorySelection.skippedCount} additional custom skill director${customSkillDirectorySelection.skippedCount === 1 ? "y" : "ies"} beyond the ${SKILL_CUSTOM_DIRECTORY_LIMIT} directory limit`,
 			);
 		}
 	}
@@ -563,7 +570,7 @@ export async function discoverRuntimeSkills(
 		);
 	}
 	if (policy?.enabled === true && policy.customDirectories && policy.customDirectories.length > 0) {
-		for (const dir of getCustomSkillDirs(policy, home)) {
+		for (const dir of customSkillDirectorySelection.directories) {
 			await diagnoseCustomDir(dir, diagnostics);
 		}
 	}

@@ -545,6 +545,60 @@ describe("skill install-loader custom directory batching", () => {
 			await loadPromise.catch(() => {});
 		}
 	});
+
+	test("bounds runtime discovery custom roots with the same limit as loadSkills", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-skill-custom-discover-bound-"));
+		roots.push(root);
+		const project = path.join(root, "project");
+		const home = path.join(root, "home");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(home, { recursive: true });
+		const customDirs: string[] = [];
+		for (let index = 0; index < SKILL_CUSTOM_DIRECTORY_LIMIT + 2; index++) {
+			const dir = path.join(root, `custom-${index}`);
+			customDirs.push(dir);
+			await writeSkillDir(path.join(dir, `discover-bounded-${index}`), `discover-bounded-${index}`);
+		}
+		const policy = { enabled: true, customDirectories: customDirs };
+
+		const loaded = await loadSkills({ ...policy, cwd: project, home });
+		const discovered = await discoverRuntimeSkills({ cwd: project, home, source: "user", policy, limit: 50 });
+
+		expect(loaded.skills).toHaveLength(SKILL_CUSTOM_DIRECTORY_LIMIT);
+		expect(discovered.candidates.map(candidate => candidate.name).sort()).toEqual(
+			loaded.skills.map(skill => skill.name).sort(),
+		);
+		expect(discovered.candidates.map(candidate => candidate.name)).not.toContain(
+			`discover-bounded-${SKILL_CUSTOM_DIRECTORY_LIMIT + 1}`,
+		);
+		expect(discovered.diagnostics.messages.join("\n")).toContain("beyond the 32 directory limit");
+	});
+
+	test("shares aggregate loader-scan bytes across runtime discovery custom directories", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-skill-custom-discover-bytes-"));
+		roots.push(root);
+		const project = path.join(root, "project");
+		const home = path.join(root, "home");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(home, { recursive: true });
+		const fileBytes = 2 * 1024 * 1024;
+		const customCount = SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES / fileBytes + 1;
+		const payload = "x".repeat(fileBytes);
+		const customDirs: string[] = [];
+		for (let index = 0; index < customCount; index++) {
+			const dir = path.join(root, `custom-${index}`);
+			customDirs.push(dir);
+			const skillDir = path.join(dir, `shared-discover-${index}`);
+			await writeSkillDir(skillDir, `shared-discover-${index}`);
+			await fs.writeFile(path.join(skillDir, "payload.js"), payload);
+		}
+		const policy = { enabled: true, customDirectories: customDirs };
+
+		const discovered = await discoverRuntimeSkills({ cwd: project, home, source: "user", policy, limit: 50 });
+
+		expect(discovered.candidates).toHaveLength(customCount - 1);
+		expect(discovered.diagnostics.messages.join("\n")).toContain("aggregate byte limit");
+	});
 });
 
 async function writeSkillDir(skillDir: string, name: string): Promise<void> {
