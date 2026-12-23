@@ -19,6 +19,7 @@ import {
 	loadSkills,
 	loadSkillsFromDir,
 	SKILL_CUSTOM_DIRECTORY_LIMIT,
+	selectCustomSkillDirectories,
 } from "@gajae-code/coding-agent/extensibility/skills";
 import { YAML } from "bun";
 
@@ -437,6 +438,86 @@ describe("skill install-loader custom directory batching", () => {
 		} finally {
 			delete SkillDiscoveryTestHooks.duringSkillInstallLoaderInspection;
 		}
+	});
+
+	test("prefers a scanable direct custom root over an earlier symlink alias", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-skill-custom-symlink-"));
+		roots.push(root);
+		const project = path.join(root, "project");
+		const home = path.join(root, "home");
+		const agentDir = path.join(root, "agent");
+		const directRoot = path.join(root, "direct");
+		const linkRoot = path.join(root, "link");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(home, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await writeSkillDir(path.join(directRoot, "custom-direct"), "custom-direct");
+		await fs.symlink(directRoot, linkRoot, "dir");
+
+		const selection = await selectCustomSkillDirectories([linkRoot, directRoot], home);
+		expect(selection.directories).toEqual([directRoot]);
+
+		const result = await loadSkills({
+			cwd: project,
+			home,
+			agentDir,
+			customDirectories: [linkRoot, directRoot],
+		});
+
+		expect(result.skills.map(skill => skill.name)).toEqual(["custom-direct"]);
+	});
+
+	test("keeps distinct case-sensitive Windows custom roots when filesystem identity differs", async () => {
+		if (process.platform === "win32") return;
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-skill-custom-windows-case-"));
+		roots.push(root);
+		const upperRoot = path.join(root, "Skills");
+		const lowerRoot = path.join(root, "skills");
+		await fs.mkdir(upperRoot, { recursive: true });
+		await fs.mkdir(lowerRoot, { recursive: true });
+		const [upperEntity, lowerEntity] = await Promise.all([
+			fs.stat(upperRoot, { bigint: true }),
+			fs.stat(lowerRoot, { bigint: true }),
+		]);
+		if (upperEntity.ino === lowerEntity.ino) return;
+
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			const selection = await selectCustomSkillDirectories([upperRoot, lowerRoot], root);
+			expect(selection.directories).toEqual([upperRoot, lowerRoot]);
+		} finally {
+			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+		}
+	});
+
+	test("deduplicates same-object custom root aliases", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-skill-custom-object-"));
+		roots.push(root);
+		const directRoot = path.join(root, "direct");
+		const linkRoot = path.join(root, "link");
+		await fs.mkdir(directRoot, { recursive: true });
+		await fs.symlink(directRoot, linkRoot, "dir");
+
+		expect((await selectCustomSkillDirectories([directRoot, linkRoot], root)).directories).toEqual([directRoot]);
+		expect((await selectCustomSkillDirectories([linkRoot, directRoot], root)).directories).toEqual([directRoot]);
+	});
+
+	test("counts repeated over-limit custom roots once", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-skill-custom-empty-limit-"));
+		roots.push(root);
+		const customDirs = Array.from({ length: SKILL_CUSTOM_DIRECTORY_LIMIT + 1 }, (_, index) =>
+			path.join(root, `custom-${index}`),
+		);
+		const overLimitRoot = customDirs[SKILL_CUSTOM_DIRECTORY_LIMIT];
+
+		const selection = await selectCustomSkillDirectories(
+			[...customDirs, customDirs[0], overLimitRoot, overLimitRoot],
+			root,
+		);
+
+		expect(selection.directories).toEqual(customDirs.slice(0, SKILL_CUSTOM_DIRECTORY_LIMIT));
+		expect(selection.skippedCount).toBe(1);
 	});
 
 	test("bounds the number of custom skill roots scanned per load", async () => {

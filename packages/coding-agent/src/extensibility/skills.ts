@@ -6,6 +6,7 @@ import {
 	getProjectDir,
 	getTrustedHomeDir,
 	normalizePathForComparison,
+	pathIdentityKey,
 } from "@gajae-code/utils";
 import { findRepoRoot } from "../capability/fs";
 import { skillCapability } from "../capability/skill";
@@ -171,39 +172,56 @@ export async function selectCustomSkillDirectories(
 	customDirectories: readonly string[] | undefined,
 	home: string,
 ): Promise<CustomSkillDirectorySelection> {
-	const candidates: Array<{ expandedDir: string; lexicalKey: string }> = [];
-	const seenCustomDirectoryKeys = new Set<string>();
+	const candidates: string[] = [];
+	const seenConfiguredDirectoryKeys = new Set<string>();
 	let skippedCount = 0;
 	for (const dir of customDirectories ?? []) {
 		if (typeof dir !== "string" || !dir.trim()) continue;
 		const expandedDir = expandTilde(dir, home);
-		const lexicalKey = normalizePathForComparison(path.resolve(expandedDir));
-		if (seenCustomDirectoryKeys.has(lexicalKey)) continue;
+		// Keep case-preserving lexical keys so distinct case-sensitive directories
+		// are not aliased before filesystem identity is available.
+		const lexicalKey = path.resolve(expandedDir);
+		if (seenConfiguredDirectoryKeys.has(lexicalKey)) continue;
+		// Record every unique configured root before applying the limit so
+		// repeated over-limit entries count as one skipped root.
+		seenConfiguredDirectoryKeys.add(lexicalKey);
 		if (candidates.length >= SKILL_CUSTOM_DIRECTORY_LIMIT) {
 			skippedCount++;
 			continue;
 		}
-		seenCustomDirectoryKeys.add(lexicalKey);
-		candidates.push({ expandedDir, lexicalKey });
+		candidates.push(expandedDir);
 	}
-	const customDirectoryKeys = await Promise.all(
-		candidates.map(async candidate => {
+	const candidateMetadata = await Promise.all(
+		candidates.map(async expandedDir => {
+			let isSymlink = false;
 			try {
-				return normalizePathForComparison(await fs.realpath(candidate.expandedDir));
-			} catch {
-				return candidate.lexicalKey;
-			}
+				isSymlink = (await fs.lstat(expandedDir)).isSymbolicLink();
+			} catch {}
+			return {
+				expandedDir,
+				isSymlink,
+				// Uses filesystem object identity on Windows and a case-preserving
+				// resolved-path fallback when identity is unavailable.
+				identityKey: pathIdentityKey(expandedDir),
+			};
 		}),
 	);
-	const directories: string[] = [];
-	const seenRealCustomDirectoryKeys = new Set<string>();
-	for (let i = 0; i < candidates.length; i++) {
-		const key = customDirectoryKeys[i];
-		if (seenRealCustomDirectoryKeys.has(key)) continue;
-		seenRealCustomDirectoryKeys.add(key);
-		directories.push(candidates[i].expandedDir);
+	const selected: Array<{ expandedDir: string; isSymlink: boolean }> = [];
+	const selectedIndexByIdentityKey = new Map<string, number>();
+	for (const candidate of candidateMetadata) {
+		const existingIndex = selectedIndexByIdentityKey.get(candidate.identityKey);
+		if (existingIndex === undefined) {
+			selectedIndexByIdentityKey.set(candidate.identityKey, selected.length);
+			selected.push({ expandedDir: candidate.expandedDir, isSymlink: candidate.isSymlink });
+			continue;
+		}
+		// A rejected symlink root spelling must not suppress a later direct
+		// spelling of the same physical root.
+		if (selected[existingIndex].isSymlink && !candidate.isSymlink) {
+			selected[existingIndex] = { expandedDir: candidate.expandedDir, isSymlink: false };
+		}
 	}
-	return { directories, skippedCount };
+	return { directories: selected.map(candidate => candidate.expandedDir), skippedCount };
 }
 
 /**

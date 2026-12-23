@@ -27,7 +27,7 @@ import {
 } from "../src/cli/customize-doctor";
 import { Settings } from "../src/config/settings";
 import { functionHookGrantHash, normalizeFunctionHookGrant } from "../src/extensibility/extensions/function-hooks";
-import { loadSkills } from "../src/extensibility/skills";
+import { loadSkills, SKILL_CUSTOM_DIRECTORY_LIMIT } from "../src/extensibility/skills";
 import { loadAllMCPConfigs } from "../src/runtime-mcp/config";
 
 const tempDirs: string[] = [];
@@ -545,6 +545,35 @@ describe.serial("customize doctor (#4288)", () => {
 		expect(agentItem?.status).not.toBe("shadowed");
 		expect(agentItem?.reason).not.toBe("shadowed-by-precedence");
 		expect(agentItem?.precedence?.shadowedBy).toBeUndefined();
+	});
+
+	it("uses the shared custom-root selector and reports roots skipped by the directory limit", async () => {
+		const cwd = await makeTempProject();
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-customize-doctor-custom-limit-"));
+		tempDirs.push(root);
+		const customDirs: string[] = [];
+		for (let index = 0; index < SKILL_CUSTOM_DIRECTORY_LIMIT + 2; index++) {
+			const dir = path.join(root, `custom-${index}`);
+			customDirs.push(dir);
+			await makeSkill(dir, `doctor-custom-${index}`, "Custom directory skill");
+		}
+		const settings = Settings.isolated({
+			"skills.enabled": true,
+			"skills.customDirectories": customDirs,
+		});
+
+		const report = await runCustomizeDoctor(cwd, settings);
+		const skillSurface = surface(report, "skill");
+
+		expect(skillSurface.warnings).toEqual(
+			expect.arrayContaining([
+				expect.stringContaining(`beyond the ${SKILL_CUSTOM_DIRECTORY_LIMIT} directory limit`),
+			]),
+		);
+		const customItems = skillSurface.items.filter(item => item.name.startsWith("doctor-custom-"));
+		expect(customItems).toHaveLength(SKILL_CUSTOM_DIRECTORY_LIMIT);
+		expect(customItems.every(item => item.status === "loaded")).toBe(true);
+		expect(customItems.map(item => item.name)).not.toContain(`doctor-custom-${SKILL_CUSTOM_DIRECTORY_LIMIT}`);
 	});
 
 	it("custom-directory skill collision reports shadowed-by-precedence, not double-loaded (bug B)", async () => {

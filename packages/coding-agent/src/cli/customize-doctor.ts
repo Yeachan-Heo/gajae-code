@@ -45,7 +45,7 @@ import { summarizeGjcPluginObservability } from "../extensibility/gjc-plugins/ob
 import { loadEffectiveGjcPluginRegistry } from "../extensibility/gjc-plugins/registry";
 import { installedPluginNames } from "../extensibility/plugins/installed-names";
 import { getEnabledPlugins } from "../extensibility/plugins/loader";
-import { loadSkills } from "../extensibility/skills";
+import { loadSkills, SKILL_CUSTOM_DIRECTORY_LIMIT, selectCustomSkillDirectories } from "../extensibility/skills";
 import { loadSlashCommands } from "../extensibility/slash-commands";
 import { loadAllMCPConfigs } from "../runtime-mcp/config";
 import { readDisabledServers } from "../runtime-mcp/config-writer";
@@ -55,7 +55,6 @@ import {
 	getSkillFilesystemIdentity,
 	isCanonicalGjcWorkflowSkillFilesystemAlias,
 } from "../skill-state/canonical-skills";
-import { expandTilde } from "../tools/path-utils";
 import { resolveDiscoveryPrecedence } from "./customize-doctor-precedence";
 
 // =============================================================================
@@ -690,6 +689,7 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 	}
 
 	const skillScopeNotes: string[] = [];
+	const surfaceWarnings: string[] = [];
 	if (!skillsEnabled) {
 		skillScopeNotes.push(
 			"skills.enabled is false: sessions load only the four bundled workflow skills. Enable discovery with `gjc config set skills.enabled true`.",
@@ -797,16 +797,23 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 	// mirror that scan with the same helper and options so the report cannot
 	// drift from startup.
 	const customDirs = activeSettings.get("skills.customDirectories") ?? [];
-	for (const dir of [...customDirs].sort()) {
+	const home = os.homedir();
+	const customDirectorySelection = await selectCustomSkillDirectories(customDirs, home);
+	if (customDirectorySelection.skippedCount > 0) {
+		surfaceWarnings.push(
+			`Skipping ${customDirectorySelection.skippedCount} additional custom skill director${customDirectorySelection.skippedCount === 1 ? "y" : "ies"} beyond the ${SKILL_CUSTOM_DIRECTORY_LIMIT} directory limit`,
+		);
+	}
+	for (const dir of customDirectorySelection.directories) {
 		const scan = await scanSkillsFromDir(
 			{
 				cwd,
-				home: os.homedir(),
+				home,
 				repoRoot: null,
 				refuseInstallLoaders: activeSettings.getGlobal("skills.refuseInstallLoaders") !== false,
 			},
 			{
-				dir: expandTilde(dir),
+				dir,
 				providerId: "custom",
 				level: "user",
 				requireDescription: true,
@@ -950,6 +957,7 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 		precedence,
 		items,
 		skillScopeNotes,
+		warnings: surfaceWarnings.length > 0 ? surfaceWarnings : undefined,
 	};
 }
 
