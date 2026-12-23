@@ -2825,18 +2825,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		if (!lock) throw new SessionDeleteVerificationError("artifacts", "Artifact cleanup lock is unavailable");
 		try {
 			if (fs.existsSync(sessionPath)) return;
-			for (const candidate of this.listFilesSync(
-				path.dirname(sessionPath),
-				`${path.basename(sessionPath)}.spill.*`,
-			)) {
-				if (candidate.startsWith(`${sessionPath}.spill.`) && isDerivedSessionMemoryFile(candidate)) {
-					try {
-						this.unlinkSync(candidate);
-					} catch (error) {
-						if (!isEnoent(error)) throw error;
-					}
-				}
-			}
+			this.#removeDerivedSidecars(sessionPath);
 			if (fs.existsSync(sessionPath)) return;
 			const artifactsDir = sessionPath.slice(0, -6);
 			try {
@@ -2859,6 +2848,20 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			}
 		} finally {
 			lock.releaseSync();
+		}
+	}
+	/** Remove `*.spill.*` derived files owned by one transcript pathname. */
+	#removeDerivedSidecars(sessionPath: string): void {
+		for (const candidate of this.listFilesSync(path.dirname(sessionPath), `${path.basename(sessionPath)}.spill.*`)) {
+			if (!candidate.startsWith(`${sessionPath}.spill.`) || !isDerivedSessionMemoryFile(candidate)) continue;
+			try {
+				this.unlinkSync(candidate);
+			} catch (error) {
+				if (isEnoent(error)) continue;
+				throw new SessionDeleteVerificationError("artifacts", "Derived session sidecar could not be removed", {
+					cause: toError(error),
+				});
+			}
 		}
 	}
 	/**
@@ -3615,6 +3618,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		if (ownerError && ownerEvidence) return ownerCleanupPending(ownerError, true);
 		if (ownerTranscriptDeleted) return { kind: "deleted", ...ownerResultFields() };
 		if (hasDetachedTranscript) {
+			this.#removeDerivedSidecars(transcriptPath);
 			const deletion = nativeExactUnlink(cleanupTranscriptPath, {
 				dev: transcriptIdentity.dev,
 				ino: transcriptIdentity.ino,
@@ -3689,6 +3693,9 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		if (!Number.isSafeInteger(revalidateStat.size) || revalidateStat.size < 0) {
 			throw new SessionDeleteVerificationError("identity", "Transcript size cannot be bound exactly for deletion");
 		}
+		// Remove owned derived sidecars before the transcript disappears, so a successor
+		// published at this pathname can never inherit or lose another session's sidecars.
+		this.#removeDerivedSidecars(transcriptPath);
 		const deletion = nativeExactUnlink(transcriptPath, {
 			dev: initialStat.dev,
 			ino: initialStat.ino,

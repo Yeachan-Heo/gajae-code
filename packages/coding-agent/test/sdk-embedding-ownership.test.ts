@@ -158,6 +158,32 @@ test("managed deletion never unlinks a transcript reopened at the deleted path a
 	expect(await fs.readFile(file, "utf8")).toContain("reopened turn");
 });
 
+test("managed deletion removes derived spill sidecars without touching unrelated siblings", async () => {
+	const { file, sessionId } = await transcript();
+	const sidecar = `${file}.spill.capture-test`;
+	const index = `${file}.spill.idx`;
+	const unrelated = `${file}.unrelated.keep`;
+	await Promise.all([
+		fs.writeFile(sidecar, "derived capture"),
+		fs.writeFile(index, "derived index"),
+		fs.writeFile(unrelated, "keep"),
+	]);
+	await deleteEmbeddedSession(file, {
+		managed: true,
+		owner: { surface: "app" },
+		expectedSessionId: sessionId,
+	});
+	const exists = (target: string) =>
+		fs.stat(target).then(
+			() => true,
+			() => false,
+		);
+	expect(await exists(file)).toBe(false);
+	expect(await exists(sidecar)).toBe(false);
+	expect(await exists(index)).toBe(false);
+	expect(await fs.readFile(unrelated, "utf8")).toBe("keep");
+});
+
 test("absent-path artifact cleanup and managed fresh publication serialize on the canonical path lock", async () => {
 	const { agentDir, cwd, file } = await transcript();
 	const artifactsDir = file.slice(0, -6);
