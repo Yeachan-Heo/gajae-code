@@ -75,6 +75,7 @@ import {
 	isCurrentInterruptedModelProfileMaterialization,
 	isInterruptedModelProfileMaterialization,
 	type ModelProfileOwnershipMarker,
+	modelProfileMaterializationTranscriptIdentity,
 	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
 	withMaterializationEvidence,
@@ -2658,6 +2659,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				: undefined;
 		const interruptedMaterialization = isInterruptedModelProfileMaterialization({
 			sessionId: sessionManager.getSessionId(),
+			transcriptIdentity: modelProfileMaterializationTranscriptIdentity(sessionManager.getSessionFile()),
 			persistedChain: persistedDefaultChain,
 			persistedChainEntryId,
 			ownership: materializationReceiptDigest !== undefined ? readDurableModelProfileOwnership(settings) : undefined,
@@ -6833,6 +6835,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			forkContextSeed: options.forkContextSeed,
 			providerSessionState: options.providerSessionState,
 		});
+		// A constructed session owns resources even if a later startup check fails.
+		hasSession = true;
 		// Empty-config grants can acquire session servers later, without a deferred starter.
 		// Their restores still belong to teardown, and must never disconnect a successor.
 		if (sessionMcpGrant) {
@@ -6848,6 +6852,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const recovered = recoveredMaterializationDefaultChain;
 			if (recovered && recovered.entries.length > 0) {
 				const targetSessionId = sessionManager.getSessionId();
+				let recoveryValidated: boolean | undefined;
 				await withMaterializationEvidence(settings, durableSnapshot => {
 					if (sessionManager.getSessionId() !== targetSessionId) return;
 					// Startup awaits can outlive a newer durable default write or chain append.
@@ -6860,10 +6865,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							durableSnapshot,
 							settings,
 							sessionId: sessionManager.getSessionId(),
+							transcriptIdentity: modelProfileMaterializationTranscriptIdentity(sessionManager.getSessionFile()),
 							persistedChain: session.getConfiguredModelChainState("default"),
 							persistedChainEntryId: session.sessionManager.getModelProfileMaterializationKey(),
 							currentDefaultEntries,
 						});
+					recoveryValidated = recoveryStillCurrent;
 					if (recoveryStillCurrent) {
 						if (sessionManager.isReadOnlySnapshot()) {
 							session.installRecoveredDefaultFallbackChain(
@@ -6880,6 +6887,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						}
 					}
 				});
+				// Do not expose the receipt-derived model installed in Agent.initialState
+				// after a concurrent durable write invalidated its evidence. Skipping the
+				// chain append alone would leave the first turn on a superseded model.
+				if (recoveryValidated === false) {
+					throw new Error(
+						"Recovered session model evidence was invalidated by a newer durable default write before session publication.",
+					);
+				}
 			}
 		}
 		if (retainedRecoveryBindingsAfterLateRestore) session.markStartupRecoveryBindingsRequired();
@@ -6896,7 +6911,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// durable warning for interactive and print consumers; ACP delivery is
 		// carried by the host replay ring through the internal runtime seam above.
 		if (autoroutingInactive) session.configWarnings.push(AUTOROUTING_INACTIVE_WARNING);
-		hasSession = true;
 		if (taskFacade) {
 			const unregisterTaskMoveListener = sessionManager.registerAfterMoveListener(move =>
 				taskFacade.invalidateForSessionMove(move.newCwd),

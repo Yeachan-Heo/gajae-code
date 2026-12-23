@@ -471,6 +471,52 @@ describe("SDK model-profile materialization recovery", () => {
 		});
 	});
 
+	it("does not recover materialization evidence into a copied transcript with the same session id", async () => {
+		const oldHead = model("old-head");
+		const oldFallback = model("old-fallback");
+		const newHead = model("new-head");
+		const newFallback = model("new-fallback");
+		const oldChain = [selector(oldHead), selector(oldFallback)];
+		const newChain = [selector(newHead), selector(newFallback)];
+
+		const coldSettings = recoverySettings();
+		const coldTarget = await createInterruptedTarget({
+			settings: coldSettings,
+			oldModel: oldHead,
+			oldChain,
+			newChain,
+		});
+		const copiedFile = path.join(tempDir.path(), `copied-${path.basename(coldTarget.file)}`);
+		fs.copyFileSync(coldTarget.file, copiedFile);
+		const copiedBefore = await Bun.file(copiedFile).text();
+		const sourceManager = await SessionManager.open(coldTarget.file);
+		const copiedManager = await SessionManager.open(copiedFile);
+		expect(copiedManager.getSessionId()).toBe(sourceManager.getSessionId());
+		await sourceManager.close();
+
+		const copied = await createSdkSessionWithManager(copiedManager, coldSettings);
+		sessions.push(copied);
+		expect(copied.model?.id).toBe(oldHead.id);
+		expect(copied.getConfiguredModelChain("default")).toEqual(oldChain);
+		expect(await Bun.file(copiedFile).text()).toBe(copiedBefore);
+
+		const switchSettings = recoverySettings();
+		const switchTarget = await createInterruptedTarget({
+			settings: switchSettings,
+			oldModel: oldHead,
+			oldChain,
+			newChain,
+		});
+		const switchedCopy = path.join(tempDir.path(), `switched-${path.basename(switchTarget.file)}`);
+		fs.copyFileSync(switchTarget.file, switchedCopy);
+		const switchedBefore = await Bun.file(switchedCopy).text();
+		const switching = await openRecoverySwitchSession(switchSettings, oldHead);
+		expect(await switching.switchSession(switchedCopy)).toBe(true);
+		expect(switching.model?.id).toBe(oldHead.id);
+		expect(switching.getConfiguredModelChain("default")).toEqual(oldChain);
+		expect(await Bun.file(switchedCopy).text()).toBe(switchedBefore);
+	});
+
 	it("caches cold-sidecar default-chain history scans across message appends and invalidates on chain appends", async () => {
 		const writer = SessionManager.create(tempDir.path(), tempDir.path());
 		writer.appendModelChange(selector(model("old-head")), "default");
@@ -1182,8 +1228,9 @@ describe("SDK model-profile materialization recovery", () => {
 				const newChain = [selector(model("new-head"))];
 				const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
 				const cached = structuredClone(settings.getGlobal("modelProfile.roleWrites"));
+				const targetBefore = await Bun.file(target.file).text();
 				let wrote = false;
-				const cold = await createSdkSessionWithManager(await SessionManager.open(target.file), settings, {
+				const creating = createSdkSessionWithManager(await SessionManager.open(target.file), settings, {
 					extensions: [
 						async () => {
 							if (!externalWrite || wrote) return;
@@ -1211,10 +1258,16 @@ describe("SDK model-profile materialization recovery", () => {
 						},
 					],
 				});
-				sessions.push(cold);
+				if (externalWrite) {
+					await expect(creating).rejects.toThrow("invalidated by a newer durable default write");
+					expect(await Bun.file(target.file).text()).toBe(targetBefore);
+				} else {
+					const cold = await creating;
+					sessions.push(cold);
+					expect(cold.getConfiguredModelChain("default")).toEqual(newChain);
+				}
 				expect(wrote).toBe(externalWrite);
 				expect(settings.getGlobal("modelProfile.roleWrites")).toEqual(cached);
-				expect(cold.getConfiguredModelChain("default")).toEqual(externalWrite ? oldChain : newChain);
 			} finally {
 				await settings.close();
 			}
@@ -1435,7 +1488,7 @@ describe("SDK model-profile materialization recovery", () => {
 		});
 	}
 
-	it("does not persist a stale recovery chain when a newer default is written during SDK startup", async () => {
+	it("fails startup instead of using a stale receipt-recovered model when a newer default is written during SDK startup", async () => {
 		const oldHead = model("old-head");
 		const oldFallback = model("old-fallback");
 		const newHead = model("new-head");
@@ -1449,24 +1502,25 @@ describe("SDK model-profile materialization recovery", () => {
 			oldChain,
 			newChain,
 		});
+		const targetBefore = await Bun.file(target.file).text();
 		let raced = false;
 		const manager = await SessionManager.open(target.file);
-		const cold = await createSdkSessionWithManager(manager, settings, {
-			extensions: [
-				async () => {
-					if (raced) return;
-					raced = true;
-					await settings.setGlobalModelRoleAndFlush("default", selector(oldHead));
-				},
-			],
-		});
-		sessions.push(cold);
+		await expect(
+			createSdkSessionWithManager(manager, settings, {
+				extensions: [
+					async () => {
+						if (raced) return;
+						raced = true;
+						await settings.setGlobalModelRoleAndFlush("default", selector(oldHead));
+					},
+				],
+			}),
+		).rejects.toThrow("invalidated by a newer durable default write");
 		expect(raced).toBe(true);
-		expect(cold.model?.id).toBe(newHead.id);
-		expect(cold.getConfiguredModelChain("default")).toEqual(oldChain);
+		expect(await Bun.file(target.file).text()).toBe(targetBefore);
 	});
 
-	it("does not persist a stale recovery chain when a newer default is written during switchSession", async () => {
+	it("rolls back switchSession instead of using a stale receipt-recovered model when a newer default is written", async () => {
 		const oldHead = model("old-head");
 		const oldFallback = model("old-fallback");
 		const newHead = model("new-head");
@@ -1480,6 +1534,7 @@ describe("SDK model-profile materialization recovery", () => {
 			oldChain,
 			newChain,
 		});
+		const targetBefore = await Bun.file(target.file).text();
 		const switching = await openRecoverySwitchSession(settings, oldHead);
 		let raced = false;
 		const originalGetApiKey = modelRegistry.getApiKey.bind(modelRegistry);
@@ -1494,13 +1549,15 @@ describe("SDK model-profile materialization recovery", () => {
 				return key;
 			});
 		try {
-			expect(await switching.switchSession(target.file)).toBe(true);
+			await expect(switching.switchSession(target.file)).rejects.toThrow(
+				"invalidated by a newer durable default write",
+			);
 		} finally {
 			getApiKeySpy.mockRestore();
 		}
 		expect(raced).toBe(true);
-		expect(switching.model?.id).toBe(newHead.id);
-		expect(switching.getConfiguredModelChain("default")).toEqual(oldChain);
+		expect(switching.model?.id).toBe(oldHead.id);
+		expect(await Bun.file(target.file).text()).toBe(targetBefore);
 	});
 
 	it("fails closed when profile recovery candidate is excluded by enabledModels during startup and session switch", async () => {
