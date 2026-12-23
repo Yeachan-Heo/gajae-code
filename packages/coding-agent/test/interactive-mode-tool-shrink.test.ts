@@ -114,4 +114,63 @@ describe("InteractiveMode live tool tail settlement", () => {
 			tool.dispose();
 		}
 	});
+
+	it("pins an unfinished bash start row ahead of growing answers and appends its result after them", async () => {
+		const terminal = new VirtualTerminal(100, 24, { isProcessTerminal: true });
+		const shellRows = Array.from({ length: 6 }, (_, i) => `shell-history-${i}`);
+		terminal.write(`${shellRows.join("\r\n")}\r\n`);
+		await terminal.flush();
+
+		mode = new InteractiveMode(session, "test");
+		mode.ui.terminal = terminal;
+		await mode.init();
+		await terminal.waitForRender();
+
+		const readCombined = () => {
+			const scrollback = plain(terminal.getScrollBuffer()).slice(0, -terminal.rows);
+			const viewport = plain(terminal.getViewport());
+			return { combined: [...scrollback, ...viewport] };
+		};
+
+		const answerLines = Array.from({ length: 60 }, (_, i) => `answer-${i}`);
+		let answerCount = 0;
+		const answer: Component = {
+			render: () => answerLines.slice(0, answerCount),
+			invalidate() {},
+		};
+		const tool = new ToolExecutionComponent("bash", { command: "printf output" }, {}, undefined, mode.ui);
+		try {
+			addChatChild(mode, tool);
+			addChatChild(mode, answer);
+
+			for (let step = 1; step <= 6; step++) {
+				const preview = Array.from({ length: 40 }, (_, i) => `partial-preview-${step}-${i}`).join("\n");
+				tool.updateResult({ content: [{ type: "text", text: preview }] }, true);
+				answerCount = step * 10;
+				mode.ui.requestRender();
+				await terminal.waitForRender();
+
+				const { combined } = readCombined();
+				expect(combined.filter(line => line.startsWith("answer-"))).toEqual(answerLines.slice(0, answerCount));
+				expect(combined.some(line => line.includes("partial-preview-"))).toBe(false);
+				expect(combined.filter(line => line.startsWith("shell-history-"))).toEqual(shellRows);
+			}
+
+			tool.updateResult({ content: [{ type: "text", text: "bash-finished-ok" }] }, false);
+			mode.ui.requestRender();
+			await terminal.waitForRender();
+
+			const { combined } = readCombined();
+			expect(combined.filter(line => line.startsWith("answer-"))).toEqual(answerLines);
+			expect(combined.filter(line => line.startsWith("shell-history-"))).toEqual(shellRows);
+			expect(combined.filter(line => line.includes("bash-finished-ok"))).toHaveLength(1);
+			const resultIndex = combined.findIndex(line => line.includes("bash-finished-ok"));
+			const lastAnswerIndex = combined.indexOf("answer-59");
+			expect(lastAnswerIndex).toBeGreaterThanOrEqual(0);
+			expect(resultIndex).toBeGreaterThan(lastAnswerIndex);
+			expect(combined.some(line => line.includes("partial-preview-"))).toBe(false);
+		} finally {
+			tool.dispose();
+		}
+	});
 });

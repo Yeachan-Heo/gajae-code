@@ -472,6 +472,7 @@ const SEAM_TO_SDK: Readonly<Record<string, string>> = {
 	"agent_session:clearContext": "context.clear",
 	"agent_session:setSessionName": "session.rename",
 	"agent_session:setModel": "model.set",
+	"agent_session:bindStartupModelForControl": "model.startup_bind",
 	"agent_session:setDefaultModelSelection": "model.select",
 	"agent_session:setDefaultModelProfileForControl": "model.profile.select",
 	"agent_session:getAgentModelOverrides": "model.roles.get",

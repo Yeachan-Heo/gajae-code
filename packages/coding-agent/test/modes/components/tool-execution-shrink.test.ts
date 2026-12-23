@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { type Component, Container, TUI } from "@gajae-code/tui";
+import { type Component, Container, Text, TUI } from "@gajae-code/tui";
 import { VirtualTerminal } from "../../../../tui/test/virtual-terminal";
 import { resetSettingsForTest, Settings } from "../../../src/config/settings";
 import { ToolExecutionComponent } from "../../../src/modes/components/tool-execution";
@@ -147,6 +147,62 @@ describe("tool completion compacts the pinned TUI", () => {
 		});
 	}
 
+	for (const isProcessTerminal of [false, true]) {
+		it(`keeps the full conversation and a one-line running status in a nested container, then places the completed tool result in order (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const terminal = new VirtualTerminal(80, 24, { isProcessTerminal });
+			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+			const transcript = new Container();
+			const shortConversation = Array.from({ length: 4 }, (_, i) => `short-${i}`);
+			const followUp = Array.from({ length: 60 }, (_, i) => `reply-${i}`);
+			const footer = fixed(["editor", "footer"]);
+			transcript.addChild(fixed(shortConversation));
+			tui.addChild(transcript);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			const combined = (): string[] => [
+				...plain(terminal.getScrollBuffer()).slice(0, -terminal.rows),
+				...plain(terminal.getViewport()),
+			];
+			const tool = new ToolExecutionComponent("bash", { command: "printf output" }, {}, undefined, tui);
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				expect(plain(terminal.getViewport()).filter(line => line.startsWith("short-"))).toEqual(shortConversation);
+
+				transcript.addChild(fixed(followUp));
+				transcript.addChild(tool);
+				transcript.addChild(new Container());
+				tui.requestRender();
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+
+				const running = combined();
+				expect(running).toEqual([
+					...shortConversation,
+					...followUp,
+					"bash running… · $ printf output",
+					"editor",
+					"footer",
+				]);
+
+				tool.updateResult({ content: [{ type: "text", text: "bash-finished-ok" }] }, false);
+				tui.requestRender();
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+
+				const completed = plain(tool.render(80));
+				const final = combined();
+				expect(final).toEqual([...shortConversation, ...followUp, ...completed, "editor", "footer"]);
+				expect(final.at(-3)).not.toBe("");
+				expect(final.filter(line => line.includes("bash-finished-ok"))).toHaveLength(1);
+				expect(final.some(line => line.includes("bash running…"))).toBe(false);
+			} finally {
+				tool.dispose();
+				tui.stop();
+			}
+		});
+	}
+
 	it("propagates unsettled transcript state through nested containers", () => {
 		const unsettled: Component = {
 			render: () => ["pending"],
@@ -199,6 +255,374 @@ describe("tool completion compacts the pinned TUI", () => {
 				await terminal.waitForRender();
 				const settledScrollback = plain(terminal.getScrollBuffer()).slice(0, -terminal.rows);
 				expect(settledScrollback.some(line => line.includes("stream-"))).toBe(false);
+			} finally {
+				toolA.dispose();
+				toolB.dispose();
+				tui.stop();
+			}
+		});
+	}
+
+	for (const isProcessTerminal of [false, true]) {
+		it(`pins an unfinished tool while later cards and replies settle and appends its result last (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const terminal = new VirtualTerminal(80, 24, { isProcessTerminal });
+			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+			const toolA = new ToolExecutionComponent("bash", { command: "printf a" }, {}, undefined, tui);
+			const toolB = new ToolExecutionComponent("bash", { command: "printf b" }, {}, undefined, tui);
+			const footer = fixed(["editor", "footer"]);
+			const chat = new Container();
+			const transcript = new Container();
+			chat.addChild(transcript);
+			transcript.addChild(toolA);
+			transcript.addChild(toolB);
+			tui.addChild(chat);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			const render = async () => {
+				tui.requestRender();
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+			};
+			const combined = (): string[] => [
+				...plain(terminal.getScrollBuffer()).slice(0, -terminal.rows),
+				...plain(terminal.getViewport()),
+			];
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				const stream = (prefix: string) => Array.from({ length: 6 }, (_, i) => `${prefix}-stream-${i}`).join("\n");
+				toolA.updateResult({ content: [{ type: "text", text: stream("a") }] }, true);
+				toolB.updateResult({ content: [{ type: "text", text: stream("b") }] }, true);
+				await render();
+
+				toolB.updateResult({ content: [{ type: "text", text: "result-b" }] }, false);
+				await render();
+				const reply = Array.from({ length: 60 }, (_, i) => `reply-${i}`);
+				transcript.addChild(fixed(reply));
+				await render();
+
+				const before = combined();
+				expect(
+					before
+						.filter(line => line.includes("result-b") || line.startsWith("reply-"))
+						.map(line => (line.includes("result-b") ? "result-b" : line)),
+				).toEqual(["result-b", ...reply]);
+				expect(before.some(line => line.includes("a-stream-") || line.includes("b-stream-"))).toBe(false);
+
+				toolA.updateResult({ content: [{ type: "text", text: "result-a" }] }, false);
+				await render();
+
+				const after = combined();
+				expect(
+					after
+						.filter(line => line.includes("result-a") || line.includes("result-b") || line.startsWith("reply-"))
+						.map(line =>
+							line.includes("result-a") ? "result-a" : line.includes("result-b") ? "result-b" : line,
+						),
+				).toEqual(["result-b", ...reply, "result-a"]);
+				expect(after.some(line => line.includes("a-stream-") || line.includes("b-stream-"))).toBe(false);
+			} finally {
+				toolA.dispose();
+				toolB.dispose();
+				tui.stop();
+			}
+		});
+	}
+
+	for (const priorCount of [0, 100]) {
+		it(`keeps results and replies in order when folding a card during another tool (${priorCount} prior rows)`, async () => {
+			const terminal = new VirtualTerminal(80, 24, { isProcessTerminal: true });
+			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+			const footer = fixed(["editor", "footer"]);
+			const chat = new Container();
+			const transcript = new Container();
+			chat.addChild(transcript);
+			const toolA = new ToolExecutionComponent("bash", { command: "seq 1 100" }, {}, undefined, tui);
+			const toolB = new ToolExecutionComponent("bash", { command: "printf b" }, {}, undefined, tui);
+			const prior = Array.from({ length: priorCount }, (_, i) => `prior-${i}`);
+			transcript.addChild(fixed(prior));
+			transcript.addChild(toolA);
+			transcript.addChild(toolB);
+			tui.addChild(chat);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			const render = async () => {
+				tui.requestRender();
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+			};
+			const combined = (): string[] => [
+				...plain(terminal.getScrollBuffer()).slice(0, -terminal.rows),
+				...plain(terminal.getViewport()),
+			];
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				toolA.updateResult(
+					{
+						content: [{ type: "text", text: Array.from({ length: 100 }, (_, i) => `${i + 1}`).join("\n") }],
+					},
+					false,
+				);
+				await render();
+
+				toolA.setExpanded(true);
+				await render();
+				const expandedHeight = toolA.render(80).length;
+				expect(expandedHeight).toBeGreaterThan(100);
+
+				toolA.setExpanded(false);
+				await render();
+				expect(toolA.render(80).length).toBeLessThan(expandedHeight);
+				const historyCount = terminal.getScrollBuffer().length;
+				toolA.setExpanded(true);
+				await render();
+				expect(terminal.getScrollBuffer().length).toBe(historyCount);
+				toolA.setExpanded(false);
+				if (priorCount) terminal.resize(80, 25);
+				await render();
+
+				toolB.updateResult({ content: [{ type: "text", text: "result-b" }] }, false);
+				await render();
+				const beforeReply = combined();
+				const beforeReplyViewport = plain(terminal.getViewport());
+				expect(beforeReplyViewport.join("\n")).toContain("result-b");
+				expect(beforeReply.filter(line => line.includes("result-b"))).toHaveLength(1);
+				expect(beforeReplyViewport.slice(-2)).toEqual(["editor", "footer"]);
+				expect(beforeReplyViewport.at(-3)).not.toBe("");
+
+				const reply = Array.from({ length: 60 }, (_, i) => `reply-${i}`);
+				transcript.addChild(fixed(reply));
+				await render();
+				const final = combined();
+				expect(final.filter(line => line.startsWith("prior-"))).toEqual(prior);
+				expect(final.filter(line => line.includes("result-b"))).toHaveLength(1);
+				expect(final.filter(line => line.startsWith("reply-"))).toEqual(reply);
+				expect(final.slice(-62)).toEqual([...reply, "editor", "footer"]);
+			} finally {
+				toolA.dispose();
+				toolB.dispose();
+				tui.stop();
+			}
+		});
+	}
+
+	for (const isProcessTerminal of [false, true]) {
+		it(`keeps both running tool labels visible when compacting adjacent live previews in the direct TUI (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const terminal = new VirtualTerminal(80, 24, { isProcessTerminal });
+			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+			const history = Array.from({ length: 36 }, (_, i) => `history-${i}`);
+			const toolA = new ToolExecutionComponent("bash", { command: "printf a" }, {}, undefined, tui);
+			const toolB = new ToolExecutionComponent("custom-tool", { command: "printf b" }, {}, undefined, tui);
+			const footer = fixed(["editor", "footer"]);
+			tui.addChild(fixed(history));
+			tui.addChild(toolA);
+			tui.addChild(toolB);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			const render = async () => {
+				tui.requestRender();
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+			};
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				const stream = (prefix: string) => Array.from({ length: 40 }, (_, i) => `${prefix}-stream-${i}`).join("\n");
+				toolA.updateResult({ content: [{ type: "text", text: stream("a") }] }, true);
+				toolB.updateResult({ content: [{ type: "text", text: stream("b") }] }, true);
+				await render();
+
+				expect(toolA.render(80).length + toolB.render(80).length).toBeGreaterThan(tui.getLiveTranscriptRowBudget());
+				const viewport = plain(terminal.getViewport());
+				expect(viewport.slice(-4)).toEqual([
+					expect.stringMatching(/^bash running… · \$ printf a · /),
+					"custom-tool running…",
+					"editor",
+					"footer",
+				]);
+				const scrollBuffer = plain(terminal.getScrollBuffer());
+				expect(scrollBuffer.filter(line => line.startsWith("history-"))).toEqual(history);
+				expect(scrollBuffer.some(line => line.includes("stream-"))).toBe(false);
+			} finally {
+				toolA.dispose();
+				toolB.dispose();
+				tui.stop();
+			}
+		});
+	}
+
+	for (const isProcessTerminal of [false, true]) {
+		it(`keeps both running tool labels visible when compacting adjacent live previews through a container (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const width = 100;
+			const terminal = new VirtualTerminal(width, 24, { isProcessTerminal });
+			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+			const chatContainer = new Container();
+			const history = Array.from({ length: 36 }, (_, i) => `history-${i}`);
+			const toolA = new ToolExecutionComponent("bash", { command: "printf a" }, {}, undefined, tui);
+			const toolB = new ToolExecutionComponent("custom-tool", { command: "printf b" }, {}, undefined, tui);
+			const footer = fixed(["editor", "footer"]);
+			chatContainer.addChild(fixed(history));
+			chatContainer.addChild(toolA);
+			chatContainer.addChild(toolB);
+			tui.addChild(chatContainer);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			const render = async () => {
+				tui.requestRender();
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+			};
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				const stream = (prefix: string) => Array.from({ length: 40 }, (_, i) => `${prefix}-stream-${i}`).join("\n");
+				toolA.updateResult({ content: [{ type: "text", text: stream("a") }] }, true);
+				toolB.updateResult({ content: [{ type: "text", text: stream("b") }] }, true);
+				await render();
+
+				expect(toolA.render(width).length + toolB.render(width).length).toBeGreaterThan(
+					tui.getLiveTranscriptRowBudget(),
+				);
+				const viewport = plain(terminal.getViewport());
+				expect(viewport.slice(-4)).toEqual([
+					expect.stringMatching(/^bash running… · \$ printf a · /),
+					"custom-tool running…",
+					"editor",
+					"footer",
+				]);
+				expect(viewport.filter(line => line.startsWith("bash running…"))).toHaveLength(1);
+				expect(viewport.filter(line => line.startsWith("custom-tool running…"))).toHaveLength(1);
+				const scrollBuffer = plain(terminal.getScrollBuffer());
+				expect(scrollBuffer.filter(line => line.startsWith("history-"))).toEqual(history);
+				expect(scrollBuffer.some(line => line.includes("stream-"))).toBe(false);
+			} finally {
+				toolA.dispose();
+				toolB.dispose();
+				tui.stop();
+			}
+		});
+	}
+
+	for (const isProcessTerminal of [false, true]) {
+		it(`preserves chat rows across suspend and width shrink before tool completion (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const terminal = new VirtualTerminal(100, 24, { isProcessTerminal });
+			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+			const history = Array.from({ length: 30 }, (_, i) => `chat-${String(i).padStart(2, "0")}-${"x".repeat(80)}`);
+			const historyText = new Text(history.join("\n"), 0, 0);
+			const toolB = new ToolExecutionComponent("bash", { command: "printf b" }, {}, undefined, tui);
+			const footer = fixed(["editor", "footer"]);
+			tui.addChild(historyText);
+			tui.addChild(toolB);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			const render = async () => {
+				tui.requestRender();
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+			};
+			const tokens = (lines: string[]): string[] => lines.flatMap(line => line.match(/chat-\d{2}/g) ?? []);
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				toolB.updateResult(
+					{
+						content: [{ type: "text", text: Array.from({ length: 40 }, (_, i) => `stream-${i}`).join("\n") }],
+					},
+					true,
+				);
+				await render();
+				const committedBefore = tokens(plain(terminal.getScrollBuffer()).slice(0, -terminal.rows));
+				expect(committedBefore.length).toBeGreaterThan(0);
+
+				tui.suspend();
+				await terminal.flush();
+				terminal.resize(60, 24);
+				tui.start();
+				await terminal.waitForRender();
+
+				toolB.updateResult({ content: [{ type: "text", text: "done-b" }] }, false);
+				await render();
+				expect(tokens(plain(terminal.getScrollBuffer()))).toEqual(tokens(history));
+			} finally {
+				toolB.dispose();
+				tui.stop();
+			}
+		});
+	}
+
+	for (const isProcessTerminal of [false, true]) {
+		it(`keeps a root preview before empty settled siblings (process=${isProcessTerminal})`, async () => {
+			const terminal = new VirtualTerminal(80, 24, { isProcessTerminal });
+			const tui = new TUI(terminal);
+			const tool = new ToolExecutionComponent("bash", { command: "printf live-root" }, {}, undefined, tui);
+			const footer = fixed(["editor", "footer"]);
+			tui.addChild(tool);
+			tui.addChild(new Container());
+			tui.addChild(fixed([]));
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				expect(plain(terminal.getViewport()).join("\n")).toContain("printf live-root");
+			} finally {
+				tool.dispose();
+				tui.stop();
+			}
+		});
+	}
+	for (const isProcessTerminal of [false, true]) {
+		it(`does not duplicate chat rows when expanding an earlier folded tool during a live tail (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const terminal = new VirtualTerminal(80, 24, { isProcessTerminal });
+			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+			const chat = new Container();
+			const transcript = new Container();
+			chat.addChild(transcript);
+			const toolA = new ToolExecutionComponent("bash", { command: "printf a" }, {}, undefined, tui);
+			const toolB = new ToolExecutionComponent("bash", { command: "printf b" }, {}, undefined, tui);
+			const chatRows = Array.from({ length: 40 }, (_, i) => `chat-${String(i).padStart(2, "0")}`);
+			// Both the old and the shifted boundary can land on identical rows.
+			chatRows.push(...Array.from({ length: 150 }, () => "chat-99"));
+			transcript.addChild(toolA);
+			transcript.addChild(fixed(chatRows));
+			transcript.addChild(toolB);
+			const footer = fixed(["editor", "footer"]);
+			tui.addChild(chat);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			toolA.updateResult(
+				{
+					content: [
+						{
+							type: "text",
+							text: Array.from({ length: 100 }, (_, i) => `a-${String(i).padStart(3, "0")}`).join("\n"),
+						},
+					],
+				},
+				false,
+			);
+			toolA.setExpanded(false);
+			const render = async () => {
+				tui.requestRender();
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+			};
+			const tokens = (lines: string[]): string[] => lines.flatMap(line => line.match(/chat-\d+/g) ?? []);
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				toolB.updateResult(
+					{
+						content: [{ type: "text", text: Array.from({ length: 40 }, (_, i) => `b-stream-${i}`).join("\n") }],
+					},
+					true,
+				);
+				await render();
+
+				toolA.setExpanded(true);
+				await render();
+				expect(tokens(plain(terminal.getScrollBuffer()))).toEqual(chatRows);
 			} finally {
 				toolA.dispose();
 				toolB.dispose();
@@ -384,6 +808,204 @@ describe("tool completion compacts the pinned TUI", () => {
 				expect(scrollback()).toEqual(Array.from({ length: 12 }, (_, i) => `row-${i}`));
 			} finally {
 				tui.stop();
+			}
+		});
+	}
+
+	for (const isProcessTerminal of [false, true]) {
+		it(`keeps a short tool result visible after folding a durable 100-row result during another tool (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const terminal = new VirtualTerminal(80, 24, { isProcessTerminal });
+			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+			const footer = fixed(["editor", "footer"]);
+			const chat = new Container();
+			const transcript = new Container();
+			chat.addChild(transcript);
+			const toolA = new ToolExecutionComponent("bash", { command: "printf a" }, {}, undefined, tui);
+			const toolB = new ToolExecutionComponent("bash", { command: "printf b" }, {}, undefined, tui);
+			const toolC = new ToolExecutionComponent("bash", { command: "printf c" }, {}, undefined, tui);
+			const aRows = Array.from({ length: 100 }, (_, i) => `a-${String(i).padStart(3, "0")}`);
+			transcript.addChild(toolA);
+			tui.addChild(chat);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			const render = async () => {
+				tui.requestRender();
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+			};
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				toolA.updateResult({ content: [{ type: "text", text: aRows.join("\n") }] }, false);
+				toolA.setExpanded(true);
+				await render();
+				expect(toolA.render(80).length).toBeGreaterThan(100);
+				expect(
+					plain(terminal.getScrollBuffer())
+						.slice(0, -terminal.rows)
+						.some(line => line.includes("a-000")),
+				).toBe(true);
+
+				transcript.addChild(toolB);
+				toolB.updateResult(
+					{
+						content: [{ type: "text", text: Array.from({ length: 40 }, (_, i) => `b-stream-${i}`).join("\n") }],
+					},
+					true,
+				);
+				await render();
+				toolA.setExpanded(false);
+				await render();
+				toolB.updateResult({ content: [{ type: "text", text: "result-b" }] }, false);
+				await render();
+
+				transcript.addChild(toolC);
+				toolC.updateResult({ content: [{ type: "text", text: "short-c-preview" }] }, true);
+				await render();
+				toolC.updateResult({ content: [{ type: "text", text: "short-c-result" }] }, false);
+				await render();
+
+				const viewport = plain(terminal.getViewport());
+				expect(viewport.slice(-2)).toEqual(["editor", "footer"]);
+				const cRow = viewport.findIndex(line => line.includes("short-c-result"));
+				expect(cRow).toBeGreaterThanOrEqual(0);
+				expect(cRow).toBeLessThan(viewport.length - 2);
+			} finally {
+				toolA.dispose();
+				toolB.dispose();
+				toolC.dispose();
+				tui.stop();
+			}
+		});
+	}
+
+	for (const isProcessTerminal of [false, true]) {
+		for (const repeated of [false, true]) {
+			it(`does not re-admit committed chat when one Ctrl+O expands folded Bash cards across the viewport boundary (${isProcessTerminal ? "process" : "virtual"} terminal, repeated=${repeated})`, async () => {
+				const terminal = new VirtualTerminal(80, 24, { isProcessTerminal });
+				const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+				const chat = new Container();
+				const transcript = new Container();
+				chat.addChild(transcript);
+				const toolA = new ToolExecutionComponent("bash", { command: "printf a" }, {}, undefined, tui);
+				const toolB = new ToolExecutionComponent("bash", { command: "printf b" }, {}, undefined, tui);
+				const toolC = new ToolExecutionComponent("bash", { command: "printf c" }, {}, undefined, tui);
+				const chatRows = Array.from({ length: 60 }, (_, i) => `chat-${String(i).padStart(2, "0")}`);
+				if (repeated) chatRows.push(...Array.from({ length: 150 }, () => "chat-99"));
+				const output = (prefix: string) =>
+					Array.from({ length: 100 }, (_, i) => `${prefix}-${String(i).padStart(3, "0")}`).join("\n");
+				transcript.addChild(toolA);
+				transcript.addChild(fixed(chatRows));
+				transcript.addChild(toolB);
+				transcript.addChild(toolC);
+				tui.addChild(chat);
+				const footer = fixed(["editor", "footer"]);
+				tui.addChild(footer);
+				tui.setBottomPinnedComponent(footer);
+				toolA.updateResult({ content: [{ type: "text", text: output("a") }] }, false);
+				toolB.updateResult({ content: [{ type: "text", text: output("b") }] }, false);
+				toolA.setExpanded(false);
+				toolB.setExpanded(false);
+				const render = async () => {
+					tui.requestRender();
+					await terminal.waitForRender();
+					await terminal.waitForRender();
+				};
+				const tokens = (lines: string[]): string[] => lines.flatMap(line => line.match(/chat-\d{2}/g) ?? []);
+				try {
+					tui.start();
+					await terminal.waitForRender();
+					toolC.updateResult(
+						{
+							content: [
+								{ type: "text", text: Array.from({ length: 40 }, (_, i) => `c-stream-${i}`).join("\n") },
+							],
+						},
+						true,
+					);
+					await render();
+					const admitted = tokens(plain(terminal.getScrollBuffer()).slice(0, -terminal.rows));
+					expect(admitted.length).toBeGreaterThan(0);
+					expect(admitted.length).toBeLessThan(chatRows.length);
+					expect(admitted).toEqual(chatRows.slice(0, admitted.length));
+
+					// One Ctrl+O expands both folded cards in the same frame.
+					toolA.setExpanded(true);
+					toolB.setExpanded(true);
+					await render();
+					expect(tokens(plain(terminal.getScrollBuffer()))).toEqual(chatRows);
+				} finally {
+					toolA.dispose();
+					toolB.dispose();
+					toolC.dispose();
+					tui.stop();
+				}
+			});
+		}
+	}
+
+	for (const isProcessTerminal of [false, true]) {
+		it(`keeps fold evidence when folding and reopening a card during another tool with virtual viewport normalization off (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const previousVirtualViewport = Bun.env.PI_TUI_VIRTUAL_VIEWPORT;
+			Bun.env.PI_TUI_VIRTUAL_VIEWPORT = "0";
+			try {
+				const terminal = new VirtualTerminal(80, 24, { isProcessTerminal });
+				const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+				const footer = fixed(["editor", "footer"]);
+				const chat = new Container();
+				const transcript = new Container();
+				chat.addChild(transcript);
+				const toolA = new ToolExecutionComponent("bash", { command: "printf a" }, {}, undefined, tui);
+				const toolB = new ToolExecutionComponent("bash", { command: "printf b" }, {}, undefined, tui);
+				const aRows = Array.from({ length: 100 }, (_, i) => `a-${String(i).padStart(3, "0")}`);
+				const chatRows = Array.from({ length: 60 }, (_, i) => `chat-${String(i).padStart(2, "0")}`);
+				transcript.addChild(toolA);
+				transcript.addChild(fixed(chatRows));
+				transcript.addChild(toolB);
+				tui.addChild(chat);
+				tui.addChild(footer);
+				tui.setBottomPinnedComponent(footer);
+				toolA.updateResult({ content: [{ type: "text", text: aRows.join("\n") }] }, false);
+				toolA.setExpanded(true);
+				const render = async () => {
+					tui.requestRender();
+					await terminal.waitForRender();
+					await terminal.waitForRender();
+				};
+				const tokens = (lines: string[]): string[] =>
+					lines.flatMap(line => line.match(/a-\d{3}|chat-\d{2}/g) ?? []);
+				try {
+					tui.start();
+					await terminal.waitForRender();
+					toolB.updateResult(
+						{
+							content: [
+								{
+									type: "text",
+									text: Array.from({ length: 40 }, (_, i) => `b-stream-${i}`).join("\n"),
+								},
+							],
+						},
+						true,
+					);
+					await render();
+
+					toolA.setExpanded(false);
+					await render();
+					toolA.setExpanded(true);
+					await render();
+					toolB.updateResult({ content: [{ type: "text", text: "result-b" }] }, false);
+					await render();
+
+					expect(tokens(plain(terminal.getScrollBuffer()))).toEqual([...aRows, ...chatRows]);
+				} finally {
+					toolA.dispose();
+					toolB.dispose();
+					tui.stop();
+				}
+			} finally {
+				if (previousVirtualViewport === undefined) delete Bun.env.PI_TUI_VIRTUAL_VIEWPORT;
+				else Bun.env.PI_TUI_VIRTUAL_VIEWPORT = previousVirtualViewport;
 			}
 		});
 	}

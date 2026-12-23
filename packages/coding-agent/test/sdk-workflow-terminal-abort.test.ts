@@ -158,13 +158,13 @@ for (const notifications of [false, true]) {
 					};
 					return listed.result.sessions.some(row => row.sessionId === session.sessionId && row.live);
 				}, "broker host registration");
-				const abort = (key: string) =>
+				const abort = (key: string, extra: { expectedTurnId?: string; expectedHoldGeneration?: number } = {}) =>
 					operator!.global(
 						"session.control",
 						{
 							sessionId: session.sessionId,
 							operation: "turn.abort",
-							input: { mode: "terminal", scope, operator: true },
+							input: { mode: "terminal", scope, operator: true, ...extra },
 							confirm: true,
 						},
 						{ idempotencyKey: key },
@@ -193,7 +193,12 @@ for (const notifications of [false, true]) {
 						return original(request, signal);
 					});
 				}
-				await client.control("skill.invoke", { name: "deep-interview", args: "Fix SDK terminal abort" });
+				const skillStarted = (await client.control("skill.invoke", {
+					name: "deep-interview",
+					args: "Fix SDK terminal abort",
+				})) as { result?: { turnId?: string } };
+				const activeTurnId = skillStarted.result?.turnId;
+				expect(typeof activeTurnId).toBe("string");
 				await waitFor(() => asked, "pending interview question");
 				expect(mock.calls).toHaveLength(1);
 				if (!notifications) {
@@ -214,10 +219,35 @@ for (const notifications of [false, true]) {
 				if (questionSignal) expect(questionSignal.aborted).toBe(false);
 				if (gateId) expect(emitter?.listPendingGates?.().map(gate => gate.gate_id)).toContain(gateId);
 
+				// A stale conditional abort through session.control must be a definitive
+				// no-effect without stopping the active turn or its pending question.
+				expect(await abort("stale-condition-turn", { expectedTurnId: "successor-turn" })).toMatchObject({
+					ok: true,
+					result: { turn: "no_effect", terminal: "terminal_no_effect" },
+				});
+				if (questionSignal) expect(questionSignal.aborted).toBe(false);
+				if (gateId) expect(emitter?.listPendingGates?.().map(gate => gate.gate_id)).toContain(gateId);
+				expect(
+					await abort("stale-condition-hold", {
+						expectedTurnId: activeTurnId as string,
+						expectedHoldGeneration: 1,
+					}),
+				).toMatchObject({ ok: true, result: { turn: "no_effect", terminal: "terminal_no_effect" } });
+				if (questionSignal) expect(questionSignal.aborted).toBe(false);
+
 				// The broker serializes concurrent controls for this session. Only the first
 				// request stops work; the second must not fabricate a second stopped result.
-				const keys = ["stop-question", "concurrent-stop"];
-				const results = await Promise.all(keys.map(abort));
+				const attempts = [
+					{
+						key: "stop-question",
+						extra: { expectedTurnId: activeTurnId as string, expectedHoldGeneration: 0 },
+					},
+					{
+						key: "concurrent-stop",
+						extra: { expectedTurnId: activeTurnId as string, expectedHoldGeneration: 0 },
+					},
+				];
+				const results = await Promise.all(attempts.map(attempt => abort(attempt.key, attempt.extra)));
 				expect(results).toEqual(
 					expect.arrayContaining([
 						expect.objectContaining({ ok: true, result: expect.objectContaining({ turn: "stopped" }) }),
@@ -230,7 +260,10 @@ for (const notifications of [false, true]) {
 				const stoppedIndex = results.findIndex(
 					result => (result as { result?: { turn?: string } }).result?.turn === "stopped",
 				);
-				expect(await abort(keys[stoppedIndex]!)).toMatchObject({ ok: true, result: { turn: "stopped" } });
+				expect(await abort(attempts[stoppedIndex]!.key, attempts[stoppedIndex]!.extra)).toMatchObject({
+					ok: true,
+					result: { turn: "stopped" },
+				});
 				expect(await abort("repeat-stop")).toMatchObject({
 					ok: true,
 					result: { turn: "no_active_turn", terminal: "terminal_no_effect" },
