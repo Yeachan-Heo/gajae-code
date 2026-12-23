@@ -38,6 +38,7 @@ describe("issue #1150 — release-build script must list all worker --compile en
 	const workerEntrypoints = [
 		"./packages/stats/src/sync-worker.ts",
 		"./packages/coding-agent/src/tools/browser/tab-worker-entry.ts",
+		"./packages/coding-agent/src/tools/bash-rm-guard-worker.ts",
 		"./packages/coding-agent/src/eval/js/worker-entry.ts",
 		"./packages/coding-agent/src/sdk/broker/publication-liveness-watchdog-worker.ts",
 	];
@@ -67,6 +68,7 @@ describe("issue #1150 — release-build script must list all worker --compile en
 		const devWorkerEntrypoints = [
 			"../stats/src/sync-worker.ts",
 			"./src/tools/browser/tab-worker-entry.ts",
+			"./src/tools/bash-rm-guard-worker.ts",
 			"./src/eval/js/worker-entry.ts",
 			"./src/sdk/broker/publication-liveness-watchdog-worker.ts",
 		];
