@@ -425,6 +425,11 @@ describe("Provider-resolved tool calls settle on normal stop", () => {
 				});
 				expect(ctx.pendingTools.has(call.id)).toBe(true);
 				await expectVisible(terminal, command);
+				// A durable sibling in this same response forces the call into its
+				// deferred start marker before the provider ends the message.
+				chatContainer.addChild(new Text("SIBLING-ROW", 0, 0));
+				ui.requestRender();
+				await expectVisible(terminal, "bash started", "SIBLING-ROW");
 				ctx.session.getLastAssistantMessage = () => completed;
 				await controller.handleEvent({ type: "message_end", message: completed });
 				expect(ctx.pendingTools.has(call.id)).toBe(false);
@@ -434,7 +439,10 @@ describe("Provider-resolved tool calls settle on normal stop", () => {
 				followUp.content = [{ type: "text", text: "FOLLOW-UP-MESSAGE" }];
 				await controller.handleEvent({ type: "message_start", message: followUp });
 				await controller.handleEvent({ type: "message_end", message: followUp });
-				await expectVisible(terminal, "FOLLOW-UP-MESSAGE", command, expectedStatus);
+				await expectVisible(terminal, "FOLLOW-UP-MESSAGE", "SIBLING-ROW", command, expectedStatus);
+				const transcript = terminal.getScrollBuffer().join("\n");
+				expect(transcript.indexOf(expectedStatus)).toBeGreaterThan(transcript.indexOf("SIBLING-ROW"));
+				expect(transcript.split(expectedStatus)).toHaveLength(2);
 				expect(ctx.pendingTools.size).toBe(0);
 			} finally {
 				controller.dispose();
