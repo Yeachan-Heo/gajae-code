@@ -242,6 +242,12 @@ function toBot(value: unknown): TelegramBot | undefined {
 /** Shared lease directory name used by releases before the per-uid directory. */
 const LEGACY_TELEGRAM_SETUP_LEASE_DIR = "gjc-telegram-setup";
 /**
+ * Owner-writable and cross-uid searchable: other users can lstat a known token-lock
+ * path but cannot list or write the directory. A 0700 legacy directory would make
+ * the first user's directory a permanent cross-uid denial for later users.
+ */
+const LEGACY_TELEGRAM_SETUP_LEASE_DIR_MODE = 0o711;
+/**
  * Historical direct publishers created the legacy lock directory and then wrote its
  * `info` file; an interruption between those steps leaves an empty ownerless lock.
  * Reclaim only after this age, and use fenced publication so a paused legacy
@@ -288,20 +294,44 @@ async function ensurePrivateLeaseDir(dir: string, uid: number): Promise<string> 
 	return dir;
 }
 
+async function ensureOwnLegacyLeaseDir(dir: string, uid: number): Promise<string> {
+	let stat = await fs.lstat(dir);
+	if (stat.isSymbolicLink() || !stat.isDirectory() || stat.uid !== uid) {
+		throw new Error(`Telegram setup lease directory ${dir} is not a private directory owned by this user.`);
+	}
+	if ((stat.mode & 0o777) !== LEGACY_TELEGRAM_SETUP_LEASE_DIR_MODE) {
+		await fs.chmod(dir, LEGACY_TELEGRAM_SETUP_LEASE_DIR_MODE);
+		stat = await fs.lstat(dir);
+		if (
+			stat.isSymbolicLink() ||
+			!stat.isDirectory() ||
+			stat.uid !== uid ||
+			(stat.mode & 0o777) !== LEGACY_TELEGRAM_SETUP_LEASE_DIR_MODE
+		) {
+			throw new Error(`Telegram setup lease directory ${dir} is not a private directory owned by this user.`);
+		}
+	}
+	return dir;
+}
+
 /**
  * Releases before the per-uid directory lock only `$TMPDIR/gjc-telegram-setup`.
  * During an upgrade an old and a new client for the same bot must still exclude
  * each other, so the new client also takes the legacy lock when that directory is
- * ours (creating it when absent). A symlinked or non-directory legacy path fails
- * closed: writing through it could expose the lock, and an old client following it
- * A foreign-owned legacy directory is not ours to lock
- * through and its creator may not be a pre-upgrade client at all (on a shared
- * sticky temp root any UID can create it), so a foreign directory may only be
- * skipped when we can prove no legacy lock exists for this bot. Any inspection
- * failure other than ENOENT (including EACCES from an unreadable directory) fails
- * closed: we cannot acquire or observe a legacy lock through a directory we do
- * not own and cannot inspect, and skipping it could let a pre-upgrade client poll
- * concurrently.
+ * ours (creating it when absent). The directory is owner-writable but cross-uid
+ * searchable (0711) so pre-upgrade clients can still lock there while other users
+ * can lstat a known token-lock path to determine whether a legacy lock is active.
+ * A 0700 legacy directory would permanently deny later uids after its first user
+ * finishes. A symlinked or non-directory legacy path fails closed: writing through
+ * it could expose the lock, and an old client following it could poll concurrently.
+ *
+ * A foreign-owned legacy directory is not ours to lock through and its creator may
+ * not be a pre-upgrade client at all (on a shared sticky temp root any UID can
+ * create it), so a foreign directory may only be skipped when we can prove no
+ * legacy lock exists for this bot. Any inspection failure other than ENOENT
+ * (including EACCES from an unreadable directory) fails closed: we cannot acquire
+ * or observe a legacy lock through a directory we do not own and cannot inspect,
+ * and skipping it could let a pre-upgrade client poll concurrently.
  */
 async function resolveLegacyTelegramSetupLeaseDir(lockName: string): Promise<string | undefined> {
 	const uid = process.getuid?.();
@@ -309,7 +339,7 @@ async function resolveLegacyTelegramSetupLeaseDir(lockName: string): Promise<str
 	const parent = await assertOwnerProtectedPosixTempParent(os.tmpdir(), "Telegram setup lease");
 	const legacyDir = path.join(parent, LEGACY_TELEGRAM_SETUP_LEASE_DIR);
 	try {
-		await fs.mkdir(legacyDir, { mode: 0o700 });
+		await fs.mkdir(legacyDir, { mode: LEGACY_TELEGRAM_SETUP_LEASE_DIR_MODE });
 	} catch (error) {
 		if (!hasErrnoCode(error, "EEXIST")) throw error;
 	}
@@ -318,7 +348,7 @@ async function resolveLegacyTelegramSetupLeaseDir(lockName: string): Promise<str
 		throw new Error(`Telegram setup lease directory ${legacyDir} is not a private directory owned by this user.`);
 	}
 	if (stat.uid === uid) {
-		return await ensurePrivateLeaseDir(legacyDir, uid);
+		return await ensureOwnLegacyLeaseDir(legacyDir, uid);
 	}
 	const legacyLockPath = `${path.join(legacyDir, lockName)}.lock`;
 	let legacyLockExists = false;

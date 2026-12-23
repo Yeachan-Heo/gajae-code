@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -110,6 +111,108 @@ describe.skipIf(!posix)("Telegram setup lease directory", () => {
 		}
 
 		expect(events).toEqual(["old-start", "old-end", "new-start"]);
+	});
+
+	it("tightens its own legacy lease directory to cross-uid searchable without group/other write", async () => {
+		const legacyDir = path.join(sharedTemp, "gjc-telegram-setup");
+		await fs.mkdir(legacyDir, { mode: 0o700 });
+		await fs.chmod(legacyDir, 0o700);
+
+		expect(await withTelegramSetupLease("123:token", async () => "done")).toBe("done");
+
+		expect((await fs.lstat(legacyDir)).mode & 0o777).toBe(0o711);
+	});
+
+	it("lets a second uid inspect and acquire the lease after the first uid's legacy directory persists", async () => {
+		const token = "123:token";
+		const legacyDir = path.join(sharedTemp, "gjc-telegram-setup");
+		const uidA = uid ?? 0;
+		const uidB = uidA + 1;
+		const uidBDir = path.join(sharedTemp, `gjc-telegram-setup-${uidB}`);
+		await fs.chmod(sharedTemp, 0o1777);
+
+		const enteredA = Promise.withResolvers<void>();
+		const releaseA = Promise.withResolvers<void>();
+		const first = withTelegramSetupLease(token, async () => {
+			enteredA.resolve();
+			await releaseA.promise;
+			return "first";
+		});
+		await enteredA.promise;
+
+		// Simulate a second POSIX uid while enforcing the real directory mode bits:
+		// uid B may only traverse the shared temp root and legacy directory through
+		// their `other` execute bits, matching a shared sticky temp parent.
+		const originalLstat = fs.lstat;
+		const sharedRoot = path.resolve(sharedTemp);
+		const pathOf = (input: Parameters<typeof fs.lstat>[0]): string => path.resolve(String(input));
+		const ownerOf = (target: string): number => {
+			if (target === sharedRoot || !target.startsWith(`${sharedRoot}${path.sep}`)) return 0;
+			if (target === legacyDir || target.startsWith(`${legacyDir}${path.sep}`)) return uidA;
+			if (target === uidBDir || target.startsWith(`${uidBDir}${path.sep}`)) return uidB;
+			return uidA;
+		};
+		const assertCanSearch = async (target: string): Promise<void> => {
+			if (target === sharedRoot || !target.startsWith(`${sharedRoot}${path.sep}`)) return;
+			const relativeParent = path.relative(sharedRoot, path.dirname(target));
+			const components = [sharedRoot];
+			for (const part of relativeParent.split(path.sep).filter(Boolean)) {
+				components.push(path.join(components.at(-1)!, part));
+			}
+			for (const component of components) {
+				const stat = await originalLstat(component);
+				const owner = ownerOf(component);
+				const executeBit = owner === uidB ? 0o100 : 0o001;
+				if ((Number(stat.mode) & executeBit) === 0) {
+					throw Object.assign(new Error(`EACCES: permission denied, lstat '${target}'`), { code: "EACCES" });
+				}
+			}
+		};
+		const simulatedLstat = (async (...args: Parameters<typeof fs.lstat>) => {
+			const target = pathOf(args[0]);
+			await assertCanSearch(target);
+			const stat = await originalLstat(...args);
+			const isBigInt =
+				typeof args[1] === "object" && args[1] !== null && "bigint" in args[1] && args[1].bigint === true;
+			const owner = ownerOf(target);
+			return new Proxy(stat, {
+				get(value, property) {
+					if (property === "uid") return isBigInt ? BigInt(owner) : owner;
+					const member = Reflect.get(value, property, value);
+					return typeof member === "function" ? member.bind(value) : member;
+				},
+			});
+		}) as typeof fs.lstat;
+		const simulateUidB = () => {
+			const getuidSpy = spyOn(process, "getuid").mockReturnValue(uidB);
+			const promisesLstatSpy = spyOn(fs, "lstat").mockImplementation(simulatedLstat);
+			const nodeLstatSpy = spyOn(nodeFs.promises, "lstat").mockImplementation(simulatedLstat);
+			return () => {
+				nodeLstatSpy.mockRestore();
+				promisesLstatSpy.mockRestore();
+				getuidSpy.mockRestore();
+			};
+		};
+
+		const restoreWhileActive = simulateUidB();
+		try {
+			await expect(withTelegramSetupLease(token, async () => "second")).rejects.toThrow("holds a legacy setup lock");
+		} finally {
+			restoreWhileActive();
+			releaseA.resolve();
+			await Promise.allSettled([first]);
+		}
+		await expect(first).resolves.toBe("first");
+		expect((await fs.lstat(legacyDir)).mode & 0o777).toBe(0o711);
+
+		const restoreAfterFinish = simulateUidB();
+		try {
+			expect(await withTelegramSetupLease(token, async () => "second")).toBe("second");
+			expect((await fs.lstat(legacyDir)).mode & 0o777).toBe(0o711);
+			expect(await fs.readdir(legacyDir)).toEqual([]);
+		} finally {
+			restoreAfterFinish();
+		}
 	});
 
 	it("does not let a foreign-owned empty legacy directory block this user's lease", async () => {
