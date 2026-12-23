@@ -151,15 +151,17 @@ async function callSearchApi(url: string, apiKey: string, signal: AbortSignal): 
 /** Return the organic rows of a 200 body; `[]` is a real no-hit answer. */
 function parseOrganicResults(body: Record<string, unknown>, apiKey: string): unknown[] {
 	const rows = body.organic_results;
-	if (Array.isArray(rows) && rows.length > 0) return rows;
-	if (body.error === NO_RESULTS_ERROR) return [];
+	// Provider errors take precedence over whatever rows the body carries so the fallback chain runs.
 	if (typeof body.error === "string") {
-		throw new SearchProviderError("searchapi", `SearchApi error: ${safeErrorMessage(body.error, apiKey)}`, 502);
+		if (body.error !== NO_RESULTS_ERROR) {
+			throw new SearchProviderError("searchapi", `SearchApi error: ${safeErrorMessage(body.error, apiKey)}`, 502);
+		}
+		return Array.isArray(rows) && rows.length > 0 ? rows : [];
 	}
+	if (Array.isArray(rows)) return rows;
 	// A page can come back without the list and without an error although the query has
 	// results, so a missing list is a failure and the fallback chain runs.
-	if (!Array.isArray(rows)) malformedResponse("organic_results must be an array");
-	return rows;
+	malformedResponse("organic_results must be an array");
 }
 
 /** Execute SearchApi web search. */

@@ -315,6 +315,16 @@ describe("SearchApi web search provider", () => {
 			502,
 			"SearchApi error: Search failed for [redacted]",
 		],
+		[
+			"a 200 body error alongside organic results",
+			() =>
+				Response.json({
+					organic_results: [{ title: "Result", link: "https://example.com/" }],
+					error: "Search failed for sapi_live_test",
+				}),
+			502,
+			"SearchApi error: Search failed for [redacted]",
+		],
 	])("surfaces %s", async (_label, respond, status, message) => {
 		using _hook = hookFetch(respond);
 		await expect(searchSearchApi(makeParams("error"))).rejects.toMatchObject({
