@@ -210,6 +210,29 @@ jobs:
           mkdir -p "$merge_worktree"
           cleanup_merge_scratch() { rm -rf "$merge_scratch"; }
           trap cleanup_merge_scratch EXIT
+          # Materialize only the blobs on paths that changed on either side of
+          # the common ancestor before invoking merge-recursive. Git 2.56's
+          # loose-object directory cache can miss a generated conflict-marker
+          # blob written by the merge into a fanout directory that was already
+          # scanned for a missing partial-clone input, then try to fetch that
+          # local-only blob from the promisor remote. Prefetching in a separate
+          # process keeps the inputs in packs and avoids full history blobs.
+          changed_blobs="${merge_scratch}/changed-blobs"
+          {
+            git diff-tree -r --no-renames --raw --no-abbrev "$base_sha" "$dev_sha"
+            git diff-tree -r --no-renames --raw --no-abbrev "$base_sha" "$PR_HEAD_SHA"
+          } | awk 'NF >= 4 {
+            if ($1 ~ /^:(100644|100755|120000)$/ && $3 !~ /^0+$/) print $3;
+            if ($2 ~ /^(100644|100755|120000)$/ && $4 !~ /^0+$/) print $4;
+          }' | sort -u > "$changed_blobs"
+          if [ -s "$changed_blobs" ]; then
+            if ! git -c fetch.negotiationAlgorithm=noop fetch -q --no-tags \
+              --no-write-fetch-head --recurse-submodules=no --filter=blob:none \
+              --stdin origin < "$changed_blobs"; then
+              echo "::error::Could not fetch merge inputs for stacked PR head ${PR_HEAD_SHA} with dev ${dev_sha}."
+              exit 1
+            fi
+          fi
           if ! GIT_INDEX_FILE="$merge_index" GIT_WORK_TREE="$merge_worktree" git read-tree "$dev_sha"; then
             echo "::error::Could not prepare merge check for stacked PR head ${PR_HEAD_SHA} with dev ${dev_sha}."
             exit 1
