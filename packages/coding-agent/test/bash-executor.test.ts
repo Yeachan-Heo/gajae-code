@@ -664,6 +664,23 @@ describe("executeBash", () => {
 		expect(Date.now() - startedAt).toBeLessThan(5_000);
 	});
 
+	it("lets the guardian exit on its own after a graceful close", async () => {
+		if (process.platform === "win32") return;
+		const spawn = vi.spyOn(childProcess, "spawn");
+		const shell = new IsolatedShell();
+		const guardian = spawn.mock.results[0]?.value as childProcess.ChildProcess;
+		const exited = Promise.withResolvers<{ code: number | null; signal: NodeJS.Signals | null }>();
+		guardian.once("exit", (code, signal) => exited.resolve({ code, signal }));
+		try {
+			const result = await shell.run({ command: "true", cwd: tempDir, timeoutMs: 5_000 });
+			expect(result.exitCode).toBe(0);
+		} finally {
+			await shell.close();
+		}
+		// close() SIGKILLs a guardian that outlives its grace period.
+		expect(await exited.promise).toEqual({ code: 0, signal: null });
+	});
+
 	it("force-kills the owned group when the guardian is stopped", async () => {
 		if (process.platform === "win32") return;
 		const shell = new IsolatedShell();

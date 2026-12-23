@@ -43,7 +43,7 @@ function renderedLines(component: { render(width: number): string[] }): string[]
 function modelRows(selector: ModelSelectorComponent, models: readonly Model[]): string[] {
 	const keys = models.map(candidate => `${candidate.provider}/${candidate.id}`).sort((a, b) => b.length - a.length);
 	return renderedLines(selector).flatMap(line => {
-		const normalized = line.trimStart().replace(/^❯\s+/, "");
+		const normalized = line.trimStart().replace(/^[›❯]\s+/, "");
 		const key = keys.find(candidate => normalized.startsWith(candidate));
 		return key ? [key] : [];
 	});
