@@ -135,6 +135,7 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 		expect(run).toContain('refs/heads/dev:refs/remotes/origin/dev');
 		// Pin complete stack diffs to the common ancestor and prove clean dev integration
 		expect(run).toContain('base_sha="$(git merge-base "$dev_sha" "$PR_HEAD_SHA"');
+		expect(run).toContain('merge-tree --write-tree --no-messages "$dev_sha" "$PR_HEAD_SHA"');
 		expect(run).toContain('merge-recursive "$base_sha" -- "$dev_sha" "$PR_HEAD_SHA"');
 		expect(run).toContain('echo "effective_base_sha=$base_sha"');
 		// Validate that target branch commits are included in the head
@@ -804,7 +805,16 @@ async function stackedRepository(): Promise<{
 	const work = path.join(root, "work");
 	await fs.mkdir(work);
 	const git = (...args: string[]) =>
-		$`git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false ${args}`.cwd(work).quiet();
+		$`git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false ${args}`
+			.cwd(work)
+			.env({
+				...process.env,
+				// Fixed dates make the conflict blob hash deterministic so its loose-object
+				// shard collides with an input blob and exercises partial-clone cache reuse.
+				GIT_AUTHOR_DATE: "@1577837036 +0000",
+				GIT_COMMITTER_DATE: "@1577837036 +0000",
+			})
+			.quiet();
 	const commit = async (files: Record<string, string>, message: string): Promise<string> => {
 		for (const [file, content] of Object.entries(files)) await Bun.write(path.join(work, file), content);
 		await git("add", "-A");
@@ -914,7 +924,7 @@ describe("dev-ci resolve-effective-base", () => {
 	});
 
 	test("rejects a stacked head that conflicts with the pinned dev tip", async () => {
-		const { root, shas } = await stackedRepository();
+		const { root, served, shas } = await stackedRepository();
 		const result = await resolve(root, {
 			PR_BASE_REF: "lower",
 			PR_BASE_SHA: shas.lowerTip,
@@ -923,6 +933,14 @@ describe("dev-ci resolve-effective-base", () => {
 		expect(result.exitCode).toBe(1);
 		expect(result.output).toBe("");
 		expect(result.log).toContain(`conflicts with current dev ${shas.devTip} at common ancestor ${shas.base}`);
+		expect(result.log).not.toContain("promisor");
+		expect(result.log).not.toContain("not our ref");
+		const conflictBlob = (
+			await $`printf '<<<<<<< ${shas.devTip}\ndev\n=======\npr\n>>>>>>> ${shas.conflictHead}\n' | git hash-object --stdin`.quiet()
+		).text().trim();
+		expect(conflictBlob.startsWith("1b")).toBe(true);
+		const servedHasConflictBlob = await $`git -C ${served} cat-file -e ${conflictBlob}`.quiet().nothrow();
+		expect(servedHasConflictBlob.exitCode).not.toBe(0);
 	});
 
 	test("rejects unrelated histories without a common ancestor", async () => {
@@ -959,7 +977,7 @@ describe("dev-ci resolve-effective-base", () => {
 		const fakeGit = path.join(bin, "git");
 		await Bun.write(
 			fakeGit,
-			`#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = "merge-recursive" ]; then\n    echo "fatal: simulated merge failure" >&2\n    exit 2\n  fi\ndone\nexec "${realGit}" "$@"\n`,
+			`#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = "merge-recursive" ] || [ "$arg" = "--write-tree" ]; then\n    echo "fatal: simulated merge failure" >&2\n    exit 2\n  fi\ndone\nexec "${realGit}" "$@"\n`,
 		);
 		await fs.chmod(fakeGit, 0o755);
 		const result = await resolve(root, {

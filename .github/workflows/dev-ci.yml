@@ -200,24 +200,31 @@ jobs:
             echo "::error::Resolved common ancestor is malformed for stacked PR head ${PR_HEAD_SHA} and dev ${dev_sha}."
             exit 1
           fi
-          # Verify this exact dev tip merges cleanly with the head. Use portable
-          # plumbing: `merge-tree --write-tree` needs git >= 2.38 while CI still
-          # ships 2.34, so perform the merge against a disposable index/worktree.
+          # Verify this exact dev tip merges cleanly with the head. Prefer
+          # `merge-tree --write-tree` (git >= 2.38): it never checks out the merge
+          # result, so a partial clone cannot promisor-fetch locally generated
+          # conflict-marker blobs while refreshing a disposable worktree/index.
           merge_scratch="$(mktemp -d)"
-          merge_worktree="${merge_scratch}/worktree"
-          merge_index="${merge_scratch}/index"
           merge_log="${merge_scratch}/merge.log"
-          mkdir -p "$merge_worktree"
           cleanup_merge_scratch() { rm -rf "$merge_scratch"; }
           trap cleanup_merge_scratch EXIT
-          if ! GIT_INDEX_FILE="$merge_index" GIT_WORK_TREE="$merge_worktree" git read-tree "$dev_sha"; then
-            echo "::error::Could not prepare merge check for stacked PR head ${PR_HEAD_SHA} with dev ${dev_sha}."
-            exit 1
-          fi
+          merge_tree_help="$(git merge-tree -h 2>&1 || true)"
           merge_status=0
-          GIT_INDEX_FILE="$merge_index" GIT_WORK_TREE="$merge_worktree" git \
-            -c user.name=ci -c user.email=ci@example.invalid \
-            merge-recursive "$base_sha" -- "$dev_sha" "$PR_HEAD_SHA" >"$merge_log" 2>&1 || merge_status=$?
+          if [[ "$merge_tree_help" == *--write-tree* ]]; then
+            git merge-tree --write-tree --no-messages "$dev_sha" "$PR_HEAD_SHA" >"$merge_log" 2>&1 || merge_status=$?
+          else
+            # Git < 2.38 fallback: perform the merge against a disposable index/worktree.
+            merge_worktree="${merge_scratch}/worktree"
+            merge_index="${merge_scratch}/index"
+            mkdir -p "$merge_worktree"
+            if ! GIT_INDEX_FILE="$merge_index" GIT_WORK_TREE="$merge_worktree" git read-tree "$dev_sha"; then
+              echo "::error::Could not prepare merge check for stacked PR head ${PR_HEAD_SHA} with dev ${dev_sha}."
+              exit 1
+            fi
+            GIT_INDEX_FILE="$merge_index" GIT_WORK_TREE="$merge_worktree" git \
+              -c user.name=ci -c user.email=ci@example.invalid \
+              merge-recursive "$base_sha" -- "$dev_sha" "$PR_HEAD_SHA" >"$merge_log" 2>&1 || merge_status=$?
+          fi
           if [ "$merge_status" -eq 1 ]; then
             echo "::error::Stacked PR head ${PR_HEAD_SHA} conflicts with current dev ${dev_sha} at common ancestor ${base_sha}; rebase the stack onto dev."
             cat "$merge_log"
