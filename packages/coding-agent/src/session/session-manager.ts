@@ -119,6 +119,7 @@ import {
 import {
 	captureManagedFileNoFollow,
 	captureManagedFilePrefixNoFollow,
+	inspectManagedFileNoFollow,
 	MANAGED_ARTIFACT_MAX_FILE_BYTES,
 	type ManagedFileIdentity,
 	type ManagedFileSnapshot,
@@ -177,6 +178,7 @@ import {
 	deleteManagedSessionCandidate,
 	isRecoverableOwnerOnlyModeDrift,
 	type ManagedCandidateWriteAuthority,
+	type ManagedDeleteCandidateResult,
 	type ManagedMigrationPolicy,
 	type ManagedOpenCandidateResult,
 	managedDirectoryAuthorityForScope,
@@ -351,6 +353,7 @@ import type {
 	SessionStorageBufferedWriter,
 	SessionStorageExactReplacementExpectation,
 	SessionStorageExclusiveLock,
+	SessionStorageFileIdentity,
 	SessionStorageSecurityContext,
 	SessionStorageWriter,
 	SessionStorageWriterCloseState,
@@ -366,9 +369,11 @@ import {
 	FileSessionStorage,
 	MemorySessionStorage,
 	replaceSessionCommitMarkerCheckedSync,
+	SessionDeleteVerificationError,
 	SessionStorageExactReplacementBusyError,
 	SessionStorageExactReplacementCommittedError,
 } from "./session-storage";
+import { parseFirstJsonlLine } from "./session-transcript-header";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
 
 function isUnderProjectGjc(cwd: string, targetPath: string): boolean {
@@ -7793,6 +7798,157 @@ export function isProjectSessionTranscriptPath(projectGjcDir: string, filePath: 
 	if (segments.includes(SESSION_STAGING_DIRNAME)) return false;
 	const parent = segments.at(-2);
 	return parent === "agent-session" || segments.includes("sessions");
+}
+
+export type DeleteSessionTranscriptCleanupPhase =
+	| "artifacts"
+	| "transcript"
+	| "task_artifact_owner"
+	| "managed"
+	| "derived";
+
+export type DeleteSessionTranscriptResult =
+	| { readonly kind: "deleted"; readonly transcriptCommitted: true }
+	| { readonly kind: "absent"; readonly transcriptCommitted: false }
+	| {
+			readonly kind: "cleanup_pending";
+			readonly transcriptCommitted: boolean;
+			readonly phase: DeleteSessionTranscriptCleanupPhase;
+			readonly error: Error;
+			readonly managedDelete?: ManagedDeleteCandidateResult;
+	  };
+
+function validateTranscriptDeleteIdentity(identity: SessionStorageFileIdentity): void {
+	if (
+		typeof identity.dev !== "bigint" ||
+		typeof identity.ino !== "bigint" ||
+		typeof identity.mtimeNs !== "bigint" ||
+		!Number.isSafeInteger(identity.size) ||
+		identity.size < 0 ||
+		typeof identity.sha256 !== "string" ||
+		!/^[0-9a-f]{64}$/.test(identity.sha256) ||
+		(identity.nlink !== undefined && (typeof identity.nlink !== "bigint" || identity.nlink !== 1n))
+	)
+		throw new SessionDeleteVerificationError("identity", "Expected transcript identity is invalid");
+}
+
+/** Resolve directory aliases but never follow a symlinked transcript leaf. */
+function canonicalTranscriptPathForDelete(sessionPath: string): string {
+	const resolved = path.resolve(sessionPath);
+	return path.join(canonicalizeThroughExistingAncestor(path.dirname(resolved)), path.basename(resolved));
+}
+
+function projectSessionRootForTranscript(sessionPath: string, headerCwd: string): string | undefined {
+	const canonicalSessionPath = canonicalTranscriptPathForDelete(sessionPath);
+	const projectGjcDir = canonicalizeThroughExistingAncestor(
+		path.join(canonicalizeThroughExistingAncestor(path.resolve(headerCwd)), ".gjc"),
+	);
+	return isProjectSessionTranscriptPath(projectGjcDir, canonicalSessionPath) ? projectGjcDir : undefined;
+}
+
+function sameTranscriptIdentity(
+	observed: { dev: bigint; ino: bigint; size: number; mtimeNs: bigint; nlink?: bigint },
+	expected: SessionStorageFileIdentity,
+): boolean {
+	return (
+		observed.dev === expected.dev &&
+		observed.ino === expected.ino &&
+		observed.size === expected.size &&
+		observed.mtimeNs === expected.mtimeNs &&
+		(observed.nlink === undefined || observed.nlink === 1n) &&
+		(expected.nlink === undefined || observed.nlink === expected.nlink)
+	);
+}
+
+type VerifiedTranscriptInspection =
+	| { readonly absent: true }
+	| {
+			readonly absent: false;
+			readonly sessionId: string;
+			readonly headerCwd: string;
+			readonly identity: SessionStorageFileIdentity;
+	  };
+
+function inspectTranscriptForDelete(
+	transcriptPath: string,
+	expected: { readonly sessionId: string; readonly identity: SessionStorageFileIdentity },
+): VerifiedTranscriptInspection {
+	let stat: fs.BigIntStats;
+	try {
+		stat = fs.lstatSync(transcriptPath, { bigint: true });
+	} catch (error) {
+		if (isEnoent(error)) return { absent: true };
+		throw new SessionDeleteVerificationError("stat", "Transcript could not be inspected", { cause: toError(error) });
+	}
+	if (stat.isSymbolicLink() || !stat.isFile())
+		throw new SessionDeleteVerificationError("symlink", "Transcript path is not a regular file");
+	if (stat.nlink !== 1n)
+		throw new SessionDeleteVerificationError(
+			"identity",
+			"Single-link transcript authority is required for exact deletion",
+		);
+	let snapshot: ManagedFileSnapshot;
+	try {
+		snapshot = inspectManagedFileNoFollow(transcriptPath, BOUNDED_FIRST_OPEN_MAX_LINE_BYTES);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		if (code === "ELOOP" || code === "SYMLINK")
+			throw new SessionDeleteVerificationError("symlink", "Transcript path is a symlink", { cause: toError(error) });
+		if (isEnoent(error))
+			throw new SessionDeleteVerificationError("stat", "Transcript disappeared during verification", {
+				cause: toError(error),
+			});
+		throw new SessionDeleteVerificationError(
+			code === undefined ? "identity" : "stat",
+			code === undefined
+				? "Transcript identity changed during verification"
+				: "Transcript could not be opened or read",
+			{ cause: toError(error) },
+		);
+	}
+	const current = snapshot.identity;
+	if (
+		current.nlink !== 1n ||
+		!sameTranscriptIdentity(current, expected.identity) ||
+		current.sha256 !== expected.identity.sha256
+	)
+		throw new SessionDeleteVerificationError("identity", "Transcript identity does not match expected authorization");
+	const header = parseFirstJsonlLine(snapshot.bytes);
+	if (header?.type !== "session" || typeof header.id !== "string")
+		throw new SessionDeleteVerificationError("header", "Transcript header is not a valid session header");
+	if (header.id !== expected.sessionId)
+		throw new SessionDeleteVerificationError(
+			"identity",
+			"Transcript header id does not match expected authorization",
+		);
+	if (typeof header.cwd !== "string" || !path.isAbsolute(header.cwd))
+		throw new SessionDeleteVerificationError("cwd", "Transcript header is missing an absolute cwd");
+	return {
+		absent: false,
+		sessionId: header.id,
+		headerCwd: header.cwd,
+		identity: { ...expected.identity, nlink: current.nlink },
+	};
+}
+
+function mapVerifiedManagedDeleteOutcome(result: ManagedDeleteCandidateResult): DeleteSessionTranscriptResult {
+	if (result.kind === "deleted" || result.kind === "already_deleted")
+		return { kind: "deleted", transcriptCommitted: true };
+	if (result.kind === "cleanup_pending")
+		return {
+			kind: "cleanup_pending",
+			transcriptCommitted: result.tombstoneDurable,
+			phase: result.phase,
+			error: new SessionDeleteVerificationError(
+				result.phase === "artifacts" ? "artifacts" : "identity",
+				`Managed session cleanup pending: ${result.message}`,
+			),
+			managedDelete: result,
+		};
+	if (result.code === "migration_busy") throw new SessionMigrationBusyError();
+	if (result.code === "source_changed")
+		throw new SessionDeleteVerificationError("identity", "Managed candidate changed before deletion");
+	throw new Error(`Could not delete managed session: ${result.message}`);
 }
 
 export function readAuthorizedProjectSessionTranscript(
@@ -27078,6 +27234,78 @@ export class SessionManager {
 		await SessionManager.#deleteUnderHeaderClaim(sessionPath, storage, resolveSessionOwnership(ownership), () =>
 			storage.deleteSessionWithArtifacts(sessionPath),
 		);
+	}
+
+	/** Delete a managed transcript bound to an independently supplied id and exact file identity. */
+	static async deleteTranscriptVerified(
+		sessionPath: string,
+		expected: {
+			readonly sessionId: string;
+			readonly identity: SessionStorageFileIdentity;
+			readonly managed: true;
+		},
+		ownership?: SessionOwnershipDecision,
+	): Promise<DeleteSessionTranscriptResult> {
+		if (expected.managed !== true)
+			throw new SessionDeleteVerificationError("containment", "Identity-bound deletion is managed-only");
+		const approval = { sessionId: expected.sessionId, identity: { ...expected.identity } };
+		if (typeof approval.sessionId !== "string" || approval.sessionId.length === 0)
+			throw new SessionDeleteVerificationError("identity", "Expected session id is required");
+		validateTranscriptDeleteIdentity(approval.identity);
+		const transcriptPath = canonicalTranscriptPathForDelete(sessionPath);
+		if (!transcriptPath.endsWith(".jsonl"))
+			throw new SessionDeleteVerificationError("containment", "Transcript path is not a .jsonl file");
+		return withScopedSessionClaim(resolveSessionOwnership(ownership), approval.sessionId, "delete", () =>
+			SessionManager.#deleteManagedTranscriptVerified(transcriptPath, approval),
+		);
+	}
+
+	static async #deleteManagedTranscriptVerified(
+		transcriptPath: string,
+		expected: { readonly sessionId: string; readonly identity: SessionStorageFileIdentity },
+	): Promise<DeleteSessionTranscriptResult> {
+		const inspected = inspectTranscriptForDelete(transcriptPath, expected);
+		if (inspected.absent) return { kind: "absent", transcriptCommitted: false };
+		if (projectSessionRootForTranscript(transcriptPath, inspected.headerCwd))
+			throw new SessionDeleteVerificationError(
+				"containment",
+				"Project session deletion is not supported by identity-bound transcript delete",
+			);
+		const sessionsRoot = path.resolve(transcriptPath, "../..");
+		const resolved = resolveManagedScope({
+			cwd: inspected.headerCwd,
+			agentDir: path.resolve(sessionsRoot, ".."),
+			sessionsRoot,
+		});
+		if (resolved.kind === "error")
+			throw new SessionDeleteVerificationError(
+				"containment",
+				`Could not resolve managed session scope: ${resolved.message}`,
+			);
+		const listing = listManagedCandidates(resolved.scope);
+		if (listing.kind !== "complete")
+			throw new SessionDeleteVerificationError("identity", "Managed session scan did not grant deletion authority");
+		const candidate = listing.owned.find(item => path.resolve(item.path) === transcriptPath);
+		if (!candidate) throw new SessionDeleteVerificationError("identity", "Managed candidate changed before deletion");
+		if (candidate.sessionId !== expected.sessionId)
+			throw new SessionDeleteVerificationError(
+				"identity",
+				"Managed candidate session id does not match expected authorization",
+			);
+		if (
+			!sameTranscriptIdentity(candidate.identity, expected.identity) ||
+			path.resolve(candidate.identity.canonicalPath) !== transcriptPath
+		)
+			throw new SessionDeleteVerificationError(
+				"identity",
+				"Managed candidate identity does not match expected authorization",
+			);
+		const deleted = await deleteManagedSessionCandidate(resolved.scope, candidate, {
+			path: transcriptPath,
+			sessionId: expected.sessionId,
+			identity: expected.identity,
+		});
+		return mapVerifiedManagedDeleteOutcome(deleted);
 	}
 
 	/**
