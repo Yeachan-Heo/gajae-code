@@ -20,7 +20,11 @@ import {
 	readArgsTargetInternalUrl,
 } from "../../modes/components/read-tool-group";
 import { TodoReminderComponent } from "../../modes/components/todo-reminder";
-import { ToolExecutionComponent, type ToolExecutionHandle } from "../../modes/components/tool-execution";
+import {
+	providerToolDisplayResult,
+	ToolExecutionComponent,
+	type ToolExecutionHandle,
+} from "../../modes/components/tool-execution";
 import { TtsrNotificationComponent } from "../../modes/components/ttsr-notification";
 import { getSymbolTheme, theme } from "../../modes/theme/theme";
 import {
@@ -978,17 +982,7 @@ export class EventController {
 				if (block.type !== "toolCall" || !isProviderResolvedToolCall(block)) continue;
 				const component = this.ctx.pendingTools.get(block.id);
 				if (!component || this.#backgroundToolCallIds.has(block.id)) continue;
-				const acp = block.arguments._acp;
-				const status = acp && typeof acp === "object" && "status" in acp ? acp.status : undefined;
-				let text = "Handled by provider";
-				if (interrupted) text = "Response interrupted";
-				else if (status === "completed") text = "Provider reported completion";
-				else if (status === "failed") text = "Provider reported failure";
-				component.updateResult(
-					{ content: [{ type: "text", text }], isError: interrupted || status === "failed" },
-					false,
-					block.id,
-				);
+				component.updateResult(providerToolDisplayResult(block.arguments._acp, interrupted), false, block.id);
 				this.#consumeToolVisibleChange(component);
 				this.ctx.pendingTools.delete(block.id);
 				this.#clearReadToolCall(block.id);

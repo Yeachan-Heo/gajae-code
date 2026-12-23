@@ -4,16 +4,20 @@ import { isNonDispatchedToolEvent } from "@gajae-code/agent-core/tool-dispatch-i
 import type { AgentTool } from "@gajae-code/agent-core/types";
 import { processResponsesStream } from "@gajae-code/ai/providers/openai-responses-shared";
 import type { AssistantMessage, AssistantMessageEvent, Message, Model } from "@gajae-code/ai/types";
-import { kProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
+import { isProviderResolvedToolCall, kProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { Container, Text, TUI } from "@gajae-code/tui";
 import type { ResponseStreamEvent } from "openai/resources/responses/responses";
 import * as z from "zod/v4";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
+import { ToolExecutionComponent } from "../src/modes/components/tool-execution";
 import { EventController } from "../src/modes/controllers/event-controller";
+import { IrcObservationLedger } from "../src/modes/irc-observation-ledger";
 import { initTheme } from "../src/modes/theme/theme";
 import type { InteractiveModeContext } from "../src/modes/types";
+import { UiHelpers } from "../src/modes/utils/ui-helpers";
+import type { SessionContext } from "../src/session/session-manager";
 
 beforeEach(async () => {
 	resetSettingsForTest();
@@ -524,6 +528,91 @@ describe("Provider-resolved tool calls settle on normal stop", () => {
 			ui.stop();
 			await terminal.flush();
 		}
+	});
+});
+
+describe("Historical rebuild settles provider-resolved tool calls from persisted _acp status", () => {
+	function renderHistoricalAssistant(message: AssistantMessage) {
+		const chatContainer = new Container();
+		let helpers: UiHelpers;
+		const ctx = {
+			chatContainer,
+			pendingTools: new Map(),
+			ircLedger: new IrcObservationLedger(),
+			ui: { requestRender() {} },
+			session: { getToolByName: () => undefined, retryAttempt: 0 },
+			sessionManager: { getCwd: () => process.cwd(), getBranch: () => [] },
+			settings: { get: () => false },
+			toolOutputExpanded: true,
+			hideThinkingBlock: false,
+			addMessageToChat: (message: Parameters<UiHelpers["addMessageToChat"]>[0]) => helpers.addMessageToChat(message),
+		} as unknown as InteractiveModeContext;
+		helpers = new UiHelpers(ctx);
+		helpers.renderSessionContext({ messages: [message] } as unknown as SessionContext);
+		const toolComponent = chatContainer.children.find(
+			(child): child is ToolExecutionComponent => child instanceof ToolExecutionComponent,
+		);
+		return { transcript: Bun.stripANSI(chatContainer.render(120).join("\n")), toolComponent };
+	}
+
+	for (const [status, expectedStatus] of [
+		["completed", "Provider reported completion"],
+		["failed", "Provider reported failure"],
+	] as const) {
+		it(`restores a JSON-round-tripped devin-acp bash call marked ${status}`, () => {
+			const command = `printf RESTORED-${status.toUpperCase()}`;
+			const persisted = {
+				...makeMessage(),
+				api: "devin-acp" as const,
+				provider: "devin",
+				content: [
+					{
+						type: "toolCall" as const,
+						id: `call_restored_${status}`,
+						name: "bash",
+						arguments: {
+							command,
+							_acp: { toolCallId: `call_restored_${status}`, status },
+						},
+						[kProviderResolvedToolCall]: true as const,
+					},
+				],
+			};
+			const restored = JSON.parse(JSON.stringify(persisted)) as AssistantMessage;
+			expect(isProviderResolvedToolCall(restored.content[0]!)).toBe(false);
+
+			const { transcript, toolComponent } = renderHistoricalAssistant(restored);
+
+			expect(toolComponent).toBeDefined();
+			expect(toolComponent?.isTranscriptSettled()).toBe(true);
+			expect(transcript).toContain(command);
+			expect(transcript).toContain(expectedStatus);
+		});
+	}
+
+	it("leaves an ordinary JSON-restored local bash call pending", () => {
+		const command = "printf RESTORED-LOCAL";
+		const restored = JSON.parse(
+			JSON.stringify({
+				...makeMessage(),
+				content: [
+					{
+						type: "toolCall",
+						id: "call_restored_local",
+						name: "bash",
+						arguments: { command, _acp: { toolCallId: "call_restored_local", status: "completed" } },
+					},
+				],
+			}),
+		) as AssistantMessage;
+
+		const { transcript, toolComponent } = renderHistoricalAssistant(restored);
+
+		expect(toolComponent).toBeDefined();
+		expect(toolComponent?.isTranscriptSettled()).toBe(false);
+		expect(transcript).toContain(command);
+		expect(transcript).not.toContain("Provider reported");
+		expect(transcript).not.toContain("Handled by provider");
 	});
 });
 

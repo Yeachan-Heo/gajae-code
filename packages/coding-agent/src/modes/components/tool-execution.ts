@@ -619,6 +619,15 @@ export interface ToolExecutionOptions {
 	onVisibleTranscriptMutation?: () => void;
 }
 
+export function providerToolDisplayResult(acp: unknown, interrupted: boolean) {
+	const status = acp && typeof acp === "object" && "status" in acp ? acp.status : undefined;
+	let text = "Handled by provider";
+	if (interrupted) text = "Response interrupted";
+	else if (status === "completed") text = "Provider reported completion";
+	else if (status === "failed") text = "Provider reported failure";
+	return { content: [{ type: "text", text }], isError: interrupted || status === "failed" };
+}
+
 export interface ToolExecutionHandle {
 	updateArgs(args: any, toolCallId?: string): void;
 	updateResult(
