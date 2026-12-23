@@ -204,8 +204,13 @@ export class RouterSubsessionParentAuthority implements SubsessionParentAuthorit
 			const attachment = this.router.pinnedAttachment(pin);
 			if (!attachment) throw new SubsessionError("unavailable", "The exact child host is not attached.");
 			return new RouterSubsessionChild(this.connection, this.router, attachment, pin, initialTurn);
-		} catch {
-			return lifecycleChild(cwd);
+		} catch (error) {
+			if (signal?.aborted) return lifecycleChild(cwd);
+			if (error instanceof SubsessionError && error.code === "uncertain") throw error;
+			throw new SubsessionError(
+				"uncertain",
+				"The admitted child is not verified as attached; retry the same request to reconcile.",
+			);
 		}
 	}
 }

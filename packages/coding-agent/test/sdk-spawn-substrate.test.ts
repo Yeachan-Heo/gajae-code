@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import { __setBinaryResolverForTests, __setExecutableIdentityResolverForTests } from "../src/gjc-runtime/psmux-detect";
 import type { ManagedTmuxLaunchProof } from "../src/gjc-runtime/tmux-sessions";
 import type { SpawnSubstrateLaunchSpec, SpawnSubstrateProof } from "../src/sdk/broker/spawn-authority";
@@ -10,6 +11,7 @@ import {
 	createSpawnSubstrateProvider,
 	type SpawnLifecycleProcess,
 	type SpawnSubstrateProviderDependencies,
+	signalExactHeadless,
 } from "../src/sdk/broker/spawn-substrate";
 
 const temporaryDirectories: string[] = [];
@@ -842,6 +844,18 @@ describe("Broker spawn substrate provider", () => {
 		live = false;
 		expect(await provider.verify(launched.proof)).toBe("gone");
 		expect(await provider.close(launched.proof)).toEqual({ ok: false, code: "substrate_gone" });
+	});
+
+	it("fails closed for a Darwin headless process with no atomic identity-bound signal", async () => {
+		const child = Bun.spawn(["sleep", "30"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+		try {
+			const reference = nativeProcessBindings().Process.fromPid(child.pid);
+			expect(reference).not.toBeNull();
+			expect(signalExactHeadless(child.pid, reference!.incarnation, "darwin", "SIGTERM")).toBe(false);
+		} finally {
+			child.kill();
+			await child.exited;
+		}
 	});
 
 	it("leaves a SIGTERM-trapping headless incarnation pending until its exit is observed", async () => {

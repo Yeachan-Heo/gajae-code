@@ -454,7 +454,7 @@ function defaultIsProcessGone(pid: number): boolean {
 	}
 }
 
-function signalExactHeadless(
+export function signalExactHeadless(
 	pid: number,
 	expectedIncarnation: string,
 	platform: NodeJS.Platform,
@@ -464,10 +464,9 @@ function signalExactHeadless(
 		const reference = nativeProcessBindings().Process.fromPid(pid);
 		if (!reference || reference.incarnation !== expectedIncarnation) return false;
 		if (platform === "darwin") {
-			const current = nativeProcessBindings().Process.fromPid(pid);
-			if (!current || current.incarnation !== expectedIncarnation) return false;
-			process.kill(pid, signal);
-			return true;
+			// Darwin has no atomic identity-bound signal primitive; fail closed
+			// rather than racing a raw PID signal after the incarnation check.
+			return false;
 		}
 		const rootProcess = reference as typeof reference & { signalRoot(signal: number): boolean };
 		const signalNumber = signal === "SIGTERM" ? os.constants.signals.SIGTERM : os.constants.signals.SIGKILL;

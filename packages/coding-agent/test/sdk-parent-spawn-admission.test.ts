@@ -666,6 +666,31 @@ describe("connection-owned parent spawn admission", () => {
 		}
 	});
 
+	it("does not report an accepted child as open when Router attachment is unavailable", async () => {
+		const f = await fixture("supported", true);
+		const service = new SubsessionService(
+			new RouterSubsessionParentAuthority(f.parentConnection, f.router, f.cwd),
+			f.parentConnection,
+			{ allowPersistedChildren: true },
+		);
+		const pinned = spyOn(f.router, "pinnedAttachment");
+		try {
+			pinned.mockReturnValueOnce(null);
+			await expect(service.spawn({ requestKey: "router-unattached", prompt: "start" })).rejects.toMatchObject({
+				code: "uncertain",
+			});
+			expect(service.focusRoster()).toEqual([]);
+			const receipt = await service.reconcile("router-unattached");
+			expect(receipt.hostState).toBe("open");
+			const page = await service.read(receipt.handle, { limit: 1 });
+			expect(page.entries.map(entry => entry.id)).toEqual(["one"]);
+		} finally {
+			pinned.mockRestore();
+			await service.dispose();
+			await f.dispose();
+		}
+	});
+
 	it("reconciles an uncertain same-key retry through the Router authority and refuses another parent", async () => {
 		const f = await fixture("supported", true);
 		const authority = new RouterSubsessionParentAuthority(f.parentConnection, f.router, f.cwd);

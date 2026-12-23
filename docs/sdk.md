@@ -171,7 +171,7 @@ enrollment remains disabled, so the enrolled top-level parent is the root.
 The parent launch path inherits only an explicit platform environment allowlist,
 not Broker provider keys, auth-broker tokens or arbitrary environment values.
 The child starts with an inherited-context-required barrier: controls other than
-close and local turns are denied until installation. A private, signed, single-use
+close are denied until installation, including local turn admission. A private, signed, single-use
 frame binds the child session, connection lease and parent grant epoch. The child
 also checks its pinned model, agent directory and credential-store fingerprint.
 No API keys or OAuth credentials are sent in this frame, launch request or public
