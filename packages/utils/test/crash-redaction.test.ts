@@ -298,6 +298,9 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 			for (const newline of ["\n", "\r\n"]) {
 				for (const nestedLine of [
 					`token=${backslash}"inner${backslash}"`,
+					`"token"=${backslash}"inner${backslash}"`,
+					`${backslash}"token${backslash}": ${backslash}"inner${backslash}"`,
+					`${backslash}"apiKey${backslash}": ${backslash}"inner${backslash}"`,
 					`stack ${backslash}"literal${backslash}"`,
 				]) {
 					const open = [`password=${backslash}"first`, nestedLine, "opaque-tail"].join(newline);

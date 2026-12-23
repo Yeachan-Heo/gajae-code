@@ -690,6 +690,7 @@ function findMultilineQuotedValueEnd(
 	start: number,
 	quote: string,
 	openingBackslashCount: number,
+	assignmentPrefixes: readonly RegExp[],
 ): MultilineQuotedValueEnd {
 	let index = start;
 	let onOpeningLine = true;
@@ -733,8 +734,15 @@ function findMultilineQuotedValueEnd(
 			// Balanced literals on a nested assignment or stack line belong to that line.
 			const next = text.indexOf("\n", index + 1);
 			const line = text.slice(index + 1, next === -1 ? text.length : next);
-			contextualLine =
-				MULTILINE_STACK_DIAGNOSTIC_PATTERN.test(line) || MULTILINE_DIAGNOSTIC_BOUNDARY_PATTERN.test(line);
+			contextualLine = MULTILINE_DIAGNOSTIC_BOUNDARY_PATTERN.test(line);
+			for (const prefix of assignmentPrefixes) {
+				const assignment = prefix.exec(line);
+				if (!assignment) continue;
+				// Count delimiters in the nested value, never those enclosing its key.
+				index += assignment[0].length;
+				contextualLine = true;
+				break;
+			}
 		}
 		index++;
 	}
@@ -743,6 +751,10 @@ function findMultilineQuotedValueEnd(
 }
 
 function redactMultilineQuotedCredentials(text: string, rules: CredentialRedactionRules): string {
+	const assignmentPrefixes = [
+		new RegExp(`^\\s*${rules.assignmentPrefix}`, "i"),
+		new RegExp(`^\\s*${rules.camelAssignmentPrefix}`),
+	];
 	const credentialAssignmentLinePatterns = [
 		new RegExp(`^\\s*${rules.assignmentPrefix}(["'\x60])`, "i"),
 		new RegExp(`^\\s*${rules.camelAssignmentPrefix}(["'\x60])`),
@@ -891,7 +903,13 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 			const openingBackslashCount = match[2]?.length ?? 0;
 			const quote = match[3]!;
 			if (openingBackslashCount % 2 === 1) {
-				const { end, resume } = findMultilineQuotedValueEnd(text, start, quote, openingBackslashCount);
+				const { end, resume } = findMultilineQuotedValueEnd(
+					text,
+					start,
+					quote,
+					openingBackslashCount,
+					assignmentPrefixes,
+				);
 				const value = text.slice(start, end);
 				if (value.includes("\n") || value.includes(quote)) {
 					output += text.slice(copied, start) + redactMultilineQuotedValueLines(value);
