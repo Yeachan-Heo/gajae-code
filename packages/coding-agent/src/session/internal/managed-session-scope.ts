@@ -6411,7 +6411,7 @@ export async function prepareManagedSessionScopeForWrite(
 	authority?: ManagedCandidateWriteAuthority,
 	expectedCandidate?: ManagedCandidate,
 	expectedIdentity?: ResumeSessionIdentity,
-	options?: { readonly reconcileTombstones?: boolean },
+	options?: { readonly skipScopeRecovery: true },
 ): Promise<ManagedScopeResolution> {
 	if (expectedCandidate && expectedIdentity) revalidatePickerConsent(scope, expectedCandidate, expectedIdentity);
 	if (authority) bindManagedWriteAuthority(scope, authority);
@@ -6424,8 +6424,10 @@ export async function prepareManagedSessionScopeForWrite(
 		ensureManagedDirectory(path.join(internal, MANAGED_LOCKS_DIRECTORY), root, policy);
 		ensureManagedDirectory(path.join(internal, MANAGED_RECEIPTS_DIRECTORY), root, policy);
 		ensureManagedDirectory(path.join(internal, MANAGED_TOMBSTONES_DIRECTORY), root, policy);
-		if (options?.reconcileTombstones !== false) await reconcileManagedTombstones(scope, expectedCandidate);
-		reapScrubbedProtocolRemnantsSync(scope.directoryPath);
+		if (!options?.skipScopeRecovery) {
+			await reconcileManagedTombstones(scope, expectedCandidate);
+			reapScrubbedProtocolRemnantsSync(scope.directoryPath);
+		}
 		return { kind: "resolved", scope };
 	} catch (error) {
 		const publication = error instanceof ManagedPublishError ? error : undefined;
@@ -6837,7 +6839,7 @@ async function deleteManagedSessionCandidateInternal(
 		undefined,
 		undefined,
 		undefined,
-		expected ? { reconcileTombstones: false } : undefined,
+		expected ? { skipScopeRecovery: true } : undefined,
 	);
 	if (prepared.kind === "error")
 		return {
@@ -6894,7 +6896,6 @@ async function deleteManagedSessionCandidateInternal(
 		const initialTargets = targets ?? (current ? [current, ...(paired ? [paired] : [])] : []);
 		if (initialTargets.some(target => hasUnsupportedLegacyOwnerTarget(scope, target)))
 			return cleanupPending("artifacts", "task_artifact_owner_legacy_scope_unsupported");
-		let verifiedSingleTarget: RetiredTarget | undefined;
 		if (!targets) {
 			if (!current) throw new Error("source_changed");
 			const preparedTargets = await prepareManagedGcOwnerTargets(
@@ -6943,29 +6944,23 @@ async function deleteManagedSessionCandidateInternal(
 				if (!diskCurrent || !matchesVerifiedManagedDelete(diskCurrent, expected)) throw new Error("source_changed");
 				assertFreshVerifiedManagedDelete(scope, diskCurrent, tombstone, tombstone);
 				current = diskCurrent;
-				verifiedSingleTarget = preparedTargets[0]!;
 				paired = undefined;
 			}
 			targets = persistedTargets;
 			tombstoneDurable = true;
 		}
-		targets = await prepareManagedGcOwnerTargets(scope, targets, lock);
-		if (expected) {
-			if (
-				!verifiedSingleTarget ||
-				targets.length !== 1 ||
-				!matchesVerifiedManagedDeleteRecord(targets[0]!, verifiedSingleTarget)
-			)
-				throw new Error("source_changed");
-		}
+		// A fresh approval already prepared the owner before publication. Only the
+		// ordinary recovery path can reconstruct owner state from a retired record.
+		if (!expected) targets = await prepareManagedGcOwnerTargets(scope, targets, lock);
 		let deletedAny = false;
 		for (const target of targets) {
 			lock.assertOwned();
-			const pending = pendingCleanupReceipt(scope, tombstone, target);
+			const pending = expected ? undefined : pendingCleanupReceipt(scope, tombstone, target);
 			const observedPending = pending ? probePlannedCleanupDetach(target, pending) : undefined;
 			try {
 				fs.lstatSync(target.path);
 			} catch (error) {
+				if (expected) throw new Error("source_changed");
 				if ((error as NodeJS.ErrnoException).code === "ENOENT") {
 					if (!observedPending && target.taskArtifactOwnerDeletionEvidence) {
 						if (!pending?.taskArtifactOwnerTranscriptDeleted)
@@ -7017,7 +7012,7 @@ async function deleteManagedSessionCandidateInternal(
 						return cleanupPending("artifacts", "task_artifact_owner_transcript_deletion_unverified");
 				} else throw error;
 			}
-			if (await cleanupCompleted(scope, tombstone, target)) continue;
+			if (!expected && (await cleanupCompleted(scope, tombstone, target))) continue;
 			deletedAny = true;
 			const verified = observedPending ? target : validateCandidateForScope(scope, target);
 			if (!verified || !sameCandidate(verified, target)) throw new Error("source_changed");

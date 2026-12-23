@@ -491,7 +491,11 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(await Bun.file(tombstonePath).text()).toBe(conflict);
 	});
 
-	it("rejects a tombstone replaced after publication without adopting extra targets", async () => {
+	it.each([
+		"extra target",
+		"changed digest",
+		"late receipt",
+	] as const)("rejects a post-publication %s before cleanup", async change => {
 		const approved = await createManagedSession();
 		const other = await createManagedSession();
 		const identity = identityOf(approved.file);
@@ -500,10 +504,10 @@ describe("deleteSessionTranscript managed contract", () => {
 		const tombstonePath = expectedTombstonePath(scope, approved.file);
 		const replacement = `${JSON.stringify(
 			retiredTombstoneRecord(scope, [
-				retiredTargetEntry(other.file, other.id, other.cwd, otherIdentity),
+				...(change === "extra target" ? [retiredTargetEntry(other.file, other.id, other.cwd, otherIdentity)] : []),
 				retiredTargetEntry(approved.file, approved.id, approved.cwd, {
 					...identity,
-					sha256: "f".repeat(64),
+					sha256: change === "changed digest" ? "f".repeat(64) : identity.sha256,
 				}),
 			]),
 		)}\n`;
@@ -515,7 +519,10 @@ describe("deleteSessionTranscript managed contract", () => {
 				await realPublish(destination, record, assertOwned);
 				if (!replaced && destination === tombstonePath && record.state === "retired") {
 					replaced = true;
-					await replaceFile(destination, replacement);
+					if (change === "late receipt") {
+						const key = path.basename(tombstonePath, ".json");
+						await Bun.write(path.join(path.dirname(destination), `${key}.${key}.cleanup-completed.json`), "{}");
+					} else await replaceFile(destination, replacement);
 				}
 			});
 		try {
@@ -527,6 +534,9 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(replaced).toBe(true);
 		expect(await Bun.file(approved.file).exists()).toBe(true);
 		expect(await Bun.file(other.file).exists()).toBe(true);
-		expect(await Bun.file(tombstonePath).text()).toBe(replacement);
+		if (change !== "late receipt") expect(await Bun.file(tombstonePath).text()).toBe(replacement);
+		expect((await fs.readdir(path.dirname(tombstonePath))).some(name => name.includes("cleanup-pending"))).toBe(
+			false,
+		);
 	});
 });
