@@ -47,6 +47,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal plan-mode rollback when plan tool activation fails; not a user-facing SDK control seam",
 	"agent_session:publishRestartCleanupWarning":
 		"internal restart-recovery warning delivery shared by live recovery and open-time recovery; not a user-facing SDK control seam",
+	"agent_session:settleOwnedJobsForWorkspaceSnapshot":
+		"internal print-mode recoverable-patch cleanup barrier that settles owned jobs writing into captured workspace scopes; not a user-facing SDK control seam",
 	"slash_command:routing":
 		"visual/local-only autorouting settings toggle and smart-routing panel entry, not a user-facing SDK control seam",
 	"slash_command:mcp":
@@ -121,8 +123,6 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal read-only config hot-reload preflight, not an independent SDK operation",
 	"agent_session:reloadConfiguration":
 		"internal transactional config hot-reload publication, not a user-facing SDK control seam",
-	"agent_session:settleOwnedJobsForWorkspaceSnapshot":
-		"internal print-mode workspace-snapshot quiescence barrier, not a user-facing SDK control seam",
 	"agent_session:getProfileInstalledOverrideState":
 		"internal model-profile activation rollback snapshot, not a user-facing SDK control seam",
 	"agent_session:restoreProfileInstalledOverrideState":

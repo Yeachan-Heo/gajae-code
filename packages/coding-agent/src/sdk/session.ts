@@ -200,6 +200,7 @@ import { markAutoroutingInactive } from "../sdk/host/internal-autorouting-state"
 import { createSdkSessionRuntimeExtension, registerSdkOnlyNotificationCommand } from "../sdk/host/session-runtime";
 import { createSdkWebSocketTransport } from "../sdk/host/websocket-transport";
 import type { SecretObfuscator } from "../secrets";
+import { reconcileFallbackCredentialPins } from "../session/account-inventory";
 import { withAcpWorkspace } from "../session/acp-workspace";
 import {
 	AgentSession,
@@ -208,7 +209,14 @@ import {
 	type SessionMcpControlPort,
 	type SessionMcpDeclaredServer,
 } from "../session/agent-session";
-import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "../session/auth-storage";
+import {
+	AuthBrokerClient,
+	AuthStorage,
+	HybridAuthCredentialStore,
+	inspectBrokerLocalRecoveryState,
+	RemoteAuthCredentialStore,
+	SqliteAuthCredentialStore,
+} from "../session/auth-storage";
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
 import { type CustomMessage, convertToLlm } from "../session/messages";
 import { primaryControlSurfaceFor } from "../session/primary-control-surface";
@@ -217,6 +225,8 @@ import { createReadonlySessionManager, SessionManager, sessionArtifactCapability
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
 import {
+	brokerCredentialStoreIdentity,
+	parseBrokerCredentialStoreIncarnation,
 	parseCredentialStoreIdentity,
 	parsePersistedCredentialSelector,
 	resolveStartupAuthConfig,
@@ -911,17 +921,60 @@ export async function discoverAuthStorage(
 	const credentialPreferences = resolvedStartupAuth.credentialPreferences;
 	if (brokerConfig) {
 		const client = new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
-		const initialResult = await client.fetchSnapshot();
-		if (initialResult.status !== 200) throw new Error("Auth broker returned no initial snapshot");
-		const store = new RemoteAuthCredentialStore({ client, initialSnapshot: initialResult.snapshot });
-		// Refresh + usage hooks live on RemoteAuthCredentialStore; AuthStorage
-		// discovers them automatically when no explicit option overrides them.
-		const storage = new AuthStorage(store, {
-			configValueResolver: resolveApiKeyConfigValue,
-			sourceLabel: `broker ${brokerConfig.url}`,
-			credentialRankingMode,
-			credentialPreferences,
+		const dbPath = getAgentDbPath(agentDir);
+		// Inspect without creating or writing local SQLite: broker-only startup must not
+		// require a writable agent directory when no local fallback/recovery state exists.
+		const localInspection = await inspectBrokerLocalRecoveryState(dbPath);
+		let localStore: SqliteAuthCredentialStore | undefined;
+		if (localInspection.hasRecoveryState) {
+			localStore = await SqliteAuthCredentialStore.open(dbPath);
+		}
+		const snapshotOutcome = await client.fetchSnapshot().then(
+			result =>
+				result.status === 200
+					? { ok: true as const, snapshot: result.snapshot }
+					: { ok: false as const, error: new Error("Auth broker returned no initial snapshot") },
+			error => ({ ok: false as const, error }),
+		);
+		if (!snapshotOutcome.ok && !localInspection.hasRecoveryState) {
+			localStore?.close();
+			throw snapshotOutcome.error;
+		}
+		if (!snapshotOutcome.ok) {
+			logger.warn("Auth broker unavailable at startup; loading persisted local fallback credentials", {
+				error:
+					snapshotOutcome.error instanceof Error ? snapshotOutcome.error.message : String(snapshotOutcome.error),
+			});
+		}
+		const brokerStore = new RemoteAuthCredentialStore({
+			client,
+			...(snapshotOutcome.ok ? { initialSnapshot: snapshotOutcome.snapshot } : {}),
 		});
+		// Wrap broker store with HybridAuthCredentialStore to provide local fallback
+		// when the broker doesn't serve a provider's credentials.
+		let storage: AuthStorage;
+		try {
+			const store = new HybridAuthCredentialStore({
+				broker: brokerStore,
+				...(localStore ? { local: localStore } : { localPath: dbPath }),
+			});
+			// Report unresolved revocations; the broker protocol cannot safely replay ID-only disables.
+			await store.retryPendingRevocations();
+			storage = new AuthStorage(store, {
+				configValueResolver: resolveApiKeyConfigValue,
+				sourceLabel: `broker ${brokerConfig.url}`,
+				credentialRankingMode,
+				credentialPreferences,
+				credentialStoreIdentity: brokerCredentialStoreIdentity(brokerConfig.url, brokerStore.brokerIncarnation),
+			});
+		} catch (error) {
+			try {
+				localStore?.close();
+			} finally {
+				brokerStore.close();
+			}
+			throw error;
+		}
 		return rejectDuplicateCredentialPreferences(await reloadDiscoveredAuthStorage(storage), agentDir);
 	}
 	const dbPath = getAgentDbPath(agentDir);
@@ -932,6 +985,7 @@ export async function discoverAuthStorage(
 			sourceLabel: `local ${dbPath}`,
 			credentialRankingMode,
 			credentialPreferences,
+			credentialStoreIdentity: resolvedStartupAuth.credentialStoreIdentity,
 		});
 	} catch (error) {
 		// A read-only home (or agent dir) fails here first at startup (#8074). With an
@@ -2370,9 +2424,32 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const scopeAlreadyLeased = authStorage.hasCredentialScopeLease(credentialSessionId);
 		authStorage.acquireCredentialScope(credentialSessionId);
 		credentialScopeLeased = true;
-		const configuredPins = startupAuthConfig?.credentialPins ?? {};
-		const persistedPinStoreMatches =
-			startupAuthConfig?.credentialPinStoreIdentity === startupAuthConfig?.credentialStoreIdentity;
+		const activeCredentialStoreIdentity =
+			authStorage.credentialStoreIdentity ?? startupAuthConfig?.credentialStoreIdentity;
+		const activeBrokerIncarnation = parseBrokerCredentialStoreIncarnation(activeCredentialStoreIdentity);
+		const activeCredentialStoreProvesNumericRows =
+			activeCredentialStoreIdentity?.startsWith("broker:") !== true || activeBrokerIncarnation !== undefined;
+		const persistedPinStoreMatches = startupAuthConfig?.credentialPinStoreIdentity === activeCredentialStoreIdentity;
+		const persistedNumericPinIsProven = persistedPinStoreMatches && activeCredentialStoreProvesNumericRows;
+		let configuredPins = startupAuthConfig?.credentialPins ?? {};
+		if (persistedPinStoreMatches && Object.keys(configuredPins).length > 0) {
+			try {
+				configuredPins = await reconcileFallbackCredentialPins(
+					settings,
+					configuredPins,
+					(provider, brokerCredentialId) =>
+						activeBrokerIncarnation
+							? authStorage.resolveFallbackCredentialPin(provider, brokerCredentialId, activeBrokerIncarnation)
+							: undefined,
+					activeCredentialStoreIdentity,
+				);
+			} catch (error) {
+				logger.warn(
+					"Fallback credential pins could not be reconciled; re-pin with `gjc accounts pin <provider> <selector> --persistent` or select AUTO explicitly",
+					{ error: error instanceof Error ? error.message : String(error) },
+				);
+			}
+		}
 		// Keep stale durable pins from being replaced by startup configuration;
 		// AuthStorage retains their unavailable markers for request-time resolution.
 		const staleDurableCredentialPins = new Set<string>();
@@ -2499,14 +2576,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					staleDurableCredentialPins.delete(resolveOAuthStorageProvider(record.provider));
 				} else if (
 					pin &&
-					(pin.kind === "id" || pin.kind === "email" || pin.kind === "account" || pin.kind === "project") &&
+					(pin.kind === "id" ||
+						pin.kind === "email" ||
+						pin.kind === "account" ||
+						pin.kind === "project" ||
+						pin.kind === "org") &&
 					typeof pin.value === "string"
 				) {
 					if (
 						pin.kind === "id" &&
-						(!startupAuthConfig?.credentialStoreIdentity ||
-							parseCredentialStoreIdentity(record.credentialStoreIdentity) !==
-								startupAuthConfig.credentialStoreIdentity)
+						(!activeCredentialStoreIdentity ||
+							!activeCredentialStoreProvesNumericRows ||
+							parseCredentialStoreIdentity(record.credentialStoreIdentity) !== activeCredentialStoreIdentity)
 					) {
 						throw new Error("Durable numeric credential pin authority changed");
 					}
@@ -2524,7 +2605,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			} catch {
 				const unavailableSelector: AuthCredentialSelector | undefined =
 					pin &&
-					(pin.kind === "id" || pin.kind === "email" || pin.kind === "account" || pin.kind === "project") &&
+					(pin.kind === "id" ||
+						pin.kind === "email" ||
+						pin.kind === "account" ||
+						pin.kind === "project" ||
+						pin.kind === "org") &&
 					typeof pin.value === "string"
 						? { kind: pin.kind, value: pin.value }
 						: undefined;
@@ -2537,9 +2622,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 		}
 		if (staleDurableCredentialPins.size > 0) {
-			logger.warn("Stale durable credential pin discarded; re-pin or select AUTO explicitly", {
-				providers: [...staleDurableCredentialPins].map(sanitizeProviderForLog),
-			});
+			logger.warn(
+				"Stale durable credential pin discarded; re-pin with `gjc accounts pin <provider> <selector> --persistent` or select AUTO explicitly",
+				{
+					providers: [...staleDurableCredentialPins].map(sanitizeProviderForLog),
+				},
+			);
 		}
 		if (!scopeAlreadyLeased) {
 			for (const [provider, rawSelector] of Object.entries(configuredPins)) {
@@ -2551,10 +2639,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					continue;
 				const selector = parsePersistedCredentialSelector(rawSelector);
 				if (!selector) continue;
-				if (selector.kind === "id" && !persistedPinStoreMatches) {
-					logger.warn("Numeric persistent credential pin discarded after credential-store authority changed", {
-						provider: sanitizeProviderForLog(provider),
-					});
+				if (selector.kind === "id" && !persistedNumericPinIsProven) {
+					authStorage.clearSessionCredentialSelector(provider, credentialSessionId);
+					authStorage.markSessionCredentialUnavailable(credentialSessionId, provider, selector);
+					logger.warn(
+						"Configured numeric credential pin cannot be verified against the active credential store; re-pin with `gjc accounts pin <provider> <selector> --persistent` or select AUTO explicitly",
+						{
+							provider: sanitizeProviderForLog(provider),
+						},
+					);
 					continue;
 				}
 				// A configured pin outlives the account it names: the row may since have
@@ -2567,9 +2660,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					authStorage.clearSessionCredentialSelector(provider, credentialSessionId);
 					authStorage.markSessionCredentialUnavailable(credentialSessionId, provider, selector);
 					// The selector may carry an email or account id; log the provider only.
-					logger.warn("Configured credential pin is unavailable; re-pin a credential or select AUTO explicitly", {
-						provider: sanitizeProviderForLog(provider),
-					});
+					logger.warn(
+						"Configured credential pin is unavailable; re-pin with `gjc accounts pin <provider> <selector> --persistent` or select AUTO explicitly",
+						{
+							provider: sanitizeProviderForLog(provider),
+						},
+					);
 				}
 			}
 		}
@@ -6740,7 +6836,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			asyncJobProviderSessionId: options.providerSessionId,
 			providerSessionId: options.providerSessionId,
 			credentialSessionId,
-			credentialStoreIdentity: startupAuthConfig?.credentialStoreIdentity,
+			credentialStoreIdentity: activeCredentialStoreIdentity,
 			providerCacheSessionId: providerSessionId,
 			forkContextSeed: options.forkContextSeed,
 			providerSessionState: options.providerSessionState,
