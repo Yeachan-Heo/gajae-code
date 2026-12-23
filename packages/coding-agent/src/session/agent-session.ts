@@ -333,6 +333,7 @@ import {
 	managedCursorFallbackUnavailableReason,
 	parseModelString,
 	type ResolvedModelRoleValue,
+	resolveAllowedModels,
 	resolveConfiguredModelPatterns,
 	resolveModelChainWithAuth,
 	resolveModelRoleValue,
@@ -3792,6 +3793,8 @@ export class AgentSession {
 	#activeProfileManualAgentModelOverrides = new Set<string>();
 	#activeProfileConfiguredAgentModelOverrides = new Set<string>();
 	#preProfileModel: Model | undefined;
+	/** Session whose one-shot automatic startup model bind authorization was consumed. */
+	#startupModelBindConsumedSessionId: string | undefined;
 	#sessionAdmissionQueue: SessionAdmissionEntry[] = [];
 	#activeSessionAdmission: SessionAdmissionEntry | undefined;
 	#startupPromptWaiters = new Set<Promise<void>>();
@@ -17859,10 +17862,6 @@ export class AgentSession {
 		this.#pendingAppliedToolSignature = undefined;
 	}
 
-	async #refreshBaseSystemPromptAfterTransition(): Promise<void> {
-		await this.refreshBaseSystemPrompt();
-	}
-
 	async #buildSystemPromptForAgentStart(promptText: string): Promise<string[]> {
 		const backend = await this.memoryBackend.get("agent-start-prompt");
 		if (!backend.beforeAgentStartPrompt) return this.#baseSystemPrompt;
@@ -28991,6 +28990,10 @@ export class AgentSession {
 	 * Bind a model for automatic startup without recording a user selection.
 	 * Preserves durable/session profile ownership, the configured fallback chain,
 	 * and the session transcript; only live model and thinking state change.
+	 *
+	 * This is a server-side one-shot startup authority: it only applies to an
+	 * unselected session before any prompt, only once per session, and only to the
+	 * configured default role filtered through `enabledModels`.
 	 */
 	async bindStartupModelForControl(
 		model: Model,
@@ -28998,10 +29001,31 @@ export class AgentSession {
 		thinkingLevel?: ThinkingLevel,
 	): Promise<boolean> {
 		if (expectedSessionId !== this.sessionId) return false;
+		if (this.#startupModelBindConsumedSessionId === expectedSessionId) return false;
+		if (!this.#startupModelBindPhaseOpen()) return false;
+		// Consume synchronously so concurrent requests cannot both use the one-shot
+		// startup authorization while async validation is pending.
+		this.#startupModelBindConsumedSessionId = expectedSessionId;
 		try {
 			this.#assertRecoveryPublicationSafe();
+			const allowedModels = await resolveAllowedModels(
+				this.#modelRegistry,
+				this.settings,
+				{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+				this.credentialSessionId,
+			);
+			if (!allowedModels.some(candidate => modelsAreEqual(candidate, model))) {
+				logger.warn("session: startup model binding refused for model outside enabledModels");
+				return false;
+			}
+			const configuredDefault = this.#resolveRoleModelFull("default", allowedModels, undefined);
+			if (!configuredDefault.model || !modelsAreEqual(configuredDefault.model, model)) {
+				logger.warn("session: startup model binding refused for non-default model");
+				return false;
+			}
 			const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
 			if (!apiKey || expectedSessionId !== this.sessionId) return false;
+			if (!this.#startupModelBindPhaseOpen()) return false;
 			const previousEditMode = this.#resolveActiveEditMode();
 			this.#btwPrefixLedger.clear();
 			this.#setModelAuthoritatively(model, "startup-override");
@@ -29016,6 +29040,15 @@ export class AgentSession {
 			logger.warn("session: startup model binding failed");
 			return false;
 		}
+	}
+
+	#startupModelBindPhaseOpen(): boolean {
+		return (
+			this.model === undefined &&
+			this.agent.state.messages.length === 0 &&
+			!this.hasPromptAdmission &&
+			!this.isStreaming
+		);
 	}
 	async setDefaultModelSelection(
 		model: Model,

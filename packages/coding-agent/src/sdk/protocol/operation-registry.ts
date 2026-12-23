@@ -385,6 +385,7 @@ function controlDisposition(id: string): Record<Adapter, AdapterDisposition> {
 			discord: "prohibited",
 			slack: "prohibited",
 			mcp: "prohibited",
+			acp: "prohibited",
 			daemonCli: "prohibited",
 		});
 	if (["C39", "C40"].includes(id))

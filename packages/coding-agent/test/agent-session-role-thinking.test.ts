@@ -10,12 +10,13 @@ import {
 } from "@gajae-code/coding-agent/config/model-profile-ownership";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import type { ModelSelectorValue } from "@gajae-code/coding-agent/config/model-selector-value";
-import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import type { AgentStorage } from "@gajae-code/coding-agent/session/agent-storage";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
+import { YAML } from "bun";
 
 describe("AgentSession role model thinking behavior", () => {
 	let tempDir: TempDir;
@@ -35,6 +36,7 @@ describe("AgentSession role model thinking behavior", () => {
 		for (const authStorage of authStorages.splice(0)) {
 			authStorage.close();
 		}
+		resetSettingsForTest();
 		tempDir.removeSync();
 	});
 
@@ -45,11 +47,11 @@ describe("AgentSession role model thinking behavior", () => {
 	}
 
 	async function createSession(options: {
-		initialModelId: string;
+		initialModelId?: string;
 		initialThinkingLevel: Effort;
 		modelRoles: Record<string, ModelSelectorValue>;
 	}) {
-		const model = getAnthropicModelOrThrow(options.initialModelId);
+		const model = options.initialModelId ? getAnthropicModelOrThrow(options.initialModelId) : undefined;
 		const agent = new Agent({
 			initialState: {
 				model,
@@ -832,11 +834,10 @@ describe("AgentSession role model thinking behavior", () => {
 		const fallback = getAnthropicModelOrThrow("claude-sonnet-4-6");
 		const finalFallback = getAnthropicModelOrThrow("claude-opus-4-5");
 		const defaultChain = [
-			`${primary.provider}/${primary.id}:low`,
+			`${fallback.provider}/${fallback.id}:low`,
 			`${finalFallback.provider}/${finalFallback.id}:high`,
 		];
 		await createSession({
-			initialModelId: primary.id,
 			initialThinkingLevel: Effort.Low,
 			modelRoles: { default: defaultChain },
 		});
@@ -859,5 +860,73 @@ describe("AgentSession role model thinking behavior", () => {
 		expect(session.getConfiguredModelChain("default")).toEqual(chainBefore);
 		expect(session.getActiveModelProfile()).toBe(activeProfileBefore);
 		expect(session.sessionManager.getEntries().length).toBe(entriesBefore);
+		// The startup bind authorization is one-shot for this session.
+		expect(await session.bindStartupModelForControl(primary)).toBe(false);
+	});
+
+	it("refuses startup binding after the session has selected a model", async () => {
+		const primary = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const fallback = getAnthropicModelOrThrow("claude-sonnet-4-6");
+		await createSession({
+			initialModelId: primary.id,
+			initialThinkingLevel: Effort.Low,
+			modelRoles: { default: `${fallback.provider}/${fallback.id}` },
+		});
+		expect(await session.bindStartupModelForControl(fallback)).toBe(false);
+		expect(session.model?.id).toBe(primary.id);
+	});
+
+	it("refuses startup binding for a model outside the configured default role", async () => {
+		const primary = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const fallback = getAnthropicModelOrThrow("claude-sonnet-4-6");
+		await createSession({
+			initialThinkingLevel: Effort.Low,
+			modelRoles: { default: `${primary.provider}/${primary.id}` },
+		});
+		expect(await session.bindStartupModelForControl(fallback)).toBe(false);
+		expect(session.model).toBeUndefined();
+	});
+
+	it("refuses a project-configured default model excluded by enabledModels", async () => {
+		const allowed = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const excluded = getBundledModel("openai", "gpt-4o-mini");
+		if (!excluded) throw new Error("Expected bundled openai gpt-4o-mini");
+		const workspace = path.join(tempDir.path(), "workspace");
+		const agentDir = path.join(tempDir.path(), "agent");
+		await Bun.write(
+			path.join(agentDir, "config.yml"),
+			YAML.stringify({ enabledModels: [`${allowed.provider}/${allowed.id}`] }),
+		);
+		await Bun.write(
+			path.join(workspace, ".gjc", "config.yml"),
+			YAML.stringify({ modelRoles: { default: `${excluded.provider}/${excluded.id}` } }),
+		);
+		resetSettingsForTest();
+		const settings = await Settings.init({ cwd: workspace, agentDir });
+		sessionSettings = settings;
+		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "startup-bind-auth.db"));
+		authStorages.push(authStorage);
+		authStorage.setRuntimeApiKey("anthropic", "test-key");
+		authStorage.setRuntimeApiKey("openai", "test-key");
+		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		const agent = new Agent({
+			initialState: {
+				model: undefined,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+				thinkingLevel: Effort.Low,
+			},
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+		});
+		expect(settings.get("enabledModels")).toEqual([`${allowed.provider}/${allowed.id}`]);
+		expect(settings.getModelRole("default")).toBe(`${excluded.provider}/${excluded.id}`);
+		expect(await session.bindStartupModelForControl(excluded)).toBe(false);
+		expect(session.model).toBeUndefined();
 	});
 });

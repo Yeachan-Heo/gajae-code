@@ -1420,7 +1420,7 @@
 			"adapterTestId": "AD-A-C94",
 			"sdkId": "model.startup_bind",
 			"adapter": "acp",
-			"disposition": "generic_safe",
+			"disposition": "prohibited",
 			"testFile": "packages/coding-agent/test/sdk-adapter-dispositions-acp.test.ts",
 			"testNamePattern": "AD-A-C94",
 			"argv": [
@@ -1430,7 +1430,7 @@
 				"--test-name-pattern",
 				"^AD-A-C94:"
 			],
-			"expected": "forwarded"
+			"expected": "rejected_before_send"
 		},
 		{
 			"adapterTestId": "AD-L-C94",

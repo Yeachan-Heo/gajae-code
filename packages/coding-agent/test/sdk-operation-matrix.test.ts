@@ -154,7 +154,7 @@ const expectedDispositions: Record<string, Record<string, AdapterDisposition>> =
 		discord: "prohibited",
 		slack: "prohibited",
 		mcp: "prohibited",
-		acp: "generic_safe",
+		acp: "prohibited",
 		daemonCli: "prohibited",
 	},
 };

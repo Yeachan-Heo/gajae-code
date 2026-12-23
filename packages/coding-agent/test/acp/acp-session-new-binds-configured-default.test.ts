@@ -368,6 +368,24 @@ describe("ACP configured default model binding", () => {
 		}
 	});
 
+	it("prohibits generic ACP control invocation of the startup-only model binder", async () => {
+		const fixture = await createBindingFixture();
+		try {
+			await fixture.agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+			const response = await fixture.agent.newSession({ cwd: fixture.cwd, mcpServers: [] });
+			const before = fixture.controlOperations.length;
+			const result = await fixture.agent.extMethod("_gjc/sdk/control", {
+				sessionId: response.sessionId,
+				operation: "model.startup_bind",
+				input: { id: "omniroute/resolved-model" },
+			});
+			expect(result).toMatchObject({ ok: false, error: { code: "operation_prohibited" } });
+			expect(fixture.controlOperations).toHaveLength(before);
+		} finally {
+			fixture.dispose();
+		}
+	});
+
 	it("reports an explicit startup model no-op instead of substituting the configured default", async () => {
 		const fixture = await createBindingFixture({
 			startupOptions: { modelId: "explicit/model" },

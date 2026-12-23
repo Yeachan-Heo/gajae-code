@@ -152,8 +152,13 @@ const PROMPT_FRAME_ID_PLACEHOLDER = "00000000-0000-4000-8000-000000000000";
 export const ACP_EXTERNAL_CONNECT_TIMEOUT_MS = 60_000;
 /** Reserve inside {@link ACP_EXTERNAL_CONNECT_TIMEOUT_MS} for final response construction. */
 const ACP_SESSION_NEW_RESPONSE_MARGIN_MS = 5_000;
-/** Reserve inside session/new for the required state query after optional model binding. */
-const ACP_SESSION_NEW_STATE_RESERVE_MS = 5_000;
+/**
+ * Bounded tail inside session/new for the required final state query and response.
+ * The launch/attach/startup-option phases are sized so this tail is protected.
+ */
+const ACP_SESSION_NEW_STATE_RESERVE_MS = 2_000;
+/** Guaranteed window for required explicit startup model/thinking setters after attachment. */
+const ACP_SESSION_NEW_STARTUP_OPTIONS_RESERVE_MS = 2_000;
 /** Minimum useful budget before starting or continuing the nonessential startup bind requests. */
 const ACP_CONFIGURED_DEFAULT_BINDING_MIN_BUDGET_MS = 1_000;
 /**
@@ -181,6 +186,27 @@ const ACP_CONFIGURED_DEFAULT_BINDING_MIN_BUDGET_MS = 1_000;
  * budget near 45s — a ~15s margin under the 60s ceiling.
  */
 export const ACP_SESSION_READINESS_TIMEOUT_MS = 22_000;
+
+export interface AcpSessionNewDeadlines {
+	deadline: number;
+	startupOptionsDeadline: number;
+	attachDeadline: number;
+}
+
+/**
+ * Phase deadlines for one ACP session/new request.
+ *
+ * `deadline` is the overall response ceiling. Attachment RPCs must finish before
+ * `attachDeadline` so required explicit model/thinking setters retain their
+ * `startupOptionsDeadline` window, which in turn leaves the bounded state query
+ * tail before `deadline`.
+ */
+export function acpSessionNewDeadlines(now = Date.now()): AcpSessionNewDeadlines {
+	const deadline = now + ACP_EXTERNAL_CONNECT_TIMEOUT_MS - ACP_SESSION_NEW_RESPONSE_MARGIN_MS;
+	const startupOptionsDeadline = deadline - ACP_SESSION_NEW_STATE_RESERVE_MS;
+	const attachDeadline = startupOptionsDeadline - ACP_SESSION_NEW_STARTUP_OPTIONS_RESERVE_MS;
+	return { deadline, startupOptionsDeadline, attachDeadline };
+}
 
 /**
  * A freshly created session host can accept the first turn before it has finished
@@ -1443,7 +1469,7 @@ export function acpDefaultModelSelectionFromRoles(query: unknown): AcpDefaultMod
 	let configured: string | undefined;
 	for (const raw of roleRows) {
 		const row = object(raw);
-		if (!row || row.role !== "default") continue;
+		if (row?.role !== "default") continue;
 		const effective = object(row.effective);
 		const provider = nonEmpty(effective?.provider);
 		const modelId = nonEmpty(effective?.modelId);
@@ -2002,9 +2028,10 @@ export async function applyAcpPermissionMode(
 	adapter: Pick<AcpSdkAdapter, "control">,
 	capabilities: ClientCapabilities | undefined,
 	env: NodeJS.ProcessEnv = process.env,
+	requestOptions?: { timeoutMs?: number; deadline?: number },
 ): Promise<void> {
 	const mode = resolveAcpPermissionMode(capabilities, env);
-	await adapter.control("permission_mode.set", { mode: mode === "prompt" ? "prompt" : "allow" });
+	await adapter.control("permission_mode.set", { mode: mode === "prompt" ? "prompt" : "allow" }, requestOptions);
 }
 
 /** Applies CLI-provided ACP startup settings through SDK controls before session exposure. */
@@ -2243,8 +2270,7 @@ export class AcpAgent implements AcpAgentHandlers {
 		this.#assertAbsoluteCwd(params.cwd);
 		this.#assertNoAdditionalDirectories(params.additionalDirectories);
 		const startedAt = performance.now();
-		const deadline = Date.now() + ACP_EXTERNAL_CONNECT_TIMEOUT_MS - ACP_SESSION_NEW_RESPONSE_MARGIN_MS;
-		const modelDeadline = deadline - ACP_SESSION_NEW_STATE_RESERVE_MS;
+		const { deadline, startupOptionsDeadline, attachDeadline } = acpSessionNewDeadlines();
 		const phases: Record<string, number> = {};
 		let id: string | undefined;
 		try {
@@ -2272,15 +2298,15 @@ export class AcpAgent implements AcpAgentHandlers {
 			// session as unowned and masks the real error with cleanup uncertainty.
 			this.#ownedSessionIds.add(id);
 			phaseStartedAt = performance.now();
-			await this.#attach(id, params.cwd, undefined, result);
+			await this.#attach(id, params.cwd, undefined, result, attachDeadline);
 			phases.attachMs = performance.now() - phaseStartedAt;
 			phaseStartedAt = performance.now();
-			await applyAcpStartupOptions(this.#adapter(id), this.#startupOptions, { deadline: modelDeadline });
+			await applyAcpStartupOptions(this.#adapter(id), this.#startupOptions, { deadline: startupOptionsDeadline });
 			phases.startupOptionsMs = performance.now() - phaseStartedAt;
 			phaseStartedAt = performance.now();
-			await this.#waitForModelSettle(id, modelDeadline);
+			await this.#waitForModelSettle(id, startupOptionsDeadline);
 			if (!this.#startupOptions?.modelId && !this.#startupOptions?.modelPreset) {
-				await this.#bindConfiguredDefaultModel(id, modelDeadline);
+				await this.#bindConfiguredDefaultModel(id, startupOptionsDeadline);
 			}
 			phases.modelSettleMs = performance.now() - phaseStartedAt;
 			phaseStartedAt = performance.now();
@@ -4180,13 +4206,19 @@ export class AcpAgent implements AcpAgentHandlers {
 		return matches[0];
 	}
 
-	async #attach(id: string, cwd: string, epoch = this.#sessionEpoch(id), lifecycleResult?: unknown): Promise<void> {
+	async #attach(
+		id: string,
+		cwd: string,
+		epoch = this.#sessionEpoch(id),
+		lifecycleResult?: unknown,
+		deadline?: number,
+	): Promise<void> {
 		this.#assertSessionEpoch(id, epoch);
 		const existing = this.#sessions.get(id);
 		if (existing) {
 			if (path.resolve(existing.cwd) !== path.resolve(cwd))
 				throw new AcpSessionScopeConflictError(`ACP session ${id} has conflicting cwd authority.`);
-			if (existing.primaryControlSurface === "sdk") await existing.adapter.ensureProviders();
+			if (existing.primaryControlSurface === "sdk") await existing.adapter.ensureProviders(deadline);
 			return;
 		}
 		const attaching = this.#attaching.get(id);
@@ -4200,7 +4232,7 @@ export class AcpAgent implements AcpAgentHandlers {
 			return;
 		}
 
-		const task = this.#attachEndpoint(id, cwd, epoch, lifecycleResult);
+		const task = this.#attachEndpoint(id, cwd, epoch, lifecycleResult, deadline);
 		const pending = { epoch, task };
 		this.#attaching.set(id, pending);
 		try {
@@ -4211,10 +4243,17 @@ export class AcpAgent implements AcpAgentHandlers {
 		}
 	}
 
-	async #attachEndpoint(id: string, cwd: string, epoch: number, lifecycleResult?: unknown): Promise<void> {
+	async #attachEndpoint(
+		id: string,
+		cwd: string,
+		epoch: number,
+		lifecycleResult?: unknown,
+		deadline?: number,
+	): Promise<void> {
 		let adapter: AcpSdkAdapter | undefined;
 		const bufferedFrames: Record<string, unknown>[] = [];
 		const pendingAdapterFrames: Record<string, unknown>[] = [];
+		const requestOptions = deadline === undefined ? undefined : { deadline };
 		let unsubscribePendingFrames = () => {};
 		this.#pendingRouterFrames.set(id, bufferedFrames);
 		try {
@@ -4223,6 +4262,7 @@ export class AcpAgent implements AcpAgentHandlers {
 			if (lifecycleResult) await this.#router.adoptLifecycleResult(lifecycleResult, { sessionId: id, cwd });
 			let currentAttachment = this.#router.attachment(id);
 			for (let attempt = 0; !currentAttachment && attempt < 40; attempt++) {
+				if (deadline !== undefined && Date.now() >= deadline) break;
 				await Bun.sleep(50);
 				await this.#router.reconcile();
 				currentAttachment = this.#router.attachment(id);
@@ -4246,7 +4286,7 @@ export class AcpAgent implements AcpAgentHandlers {
 			// different operator problems, so the failure is retained instead of discarded.
 			let capabilitiesFailure: unknown;
 			try {
-				const response = object(await adapter.query("runtime.capabilities"));
+				const response = object(await adapter.query("runtime.capabilities", {}, undefined, requestOptions));
 				const result = object(response?.result) ?? response;
 				// Q18 is a paged query surface: the capability object arrives as the single
 				// page item, so fall back to the envelope only for direct-result hosts.
@@ -4261,8 +4301,8 @@ export class AcpAgent implements AcpAgentHandlers {
 			});
 			if (primaryControlSurface === "sdk") {
 				adapter.authorizeProviderActivation();
-				await adapter.ensureProviders();
-				await applyAcpPermissionMode(adapter, this.#clientCapabilities);
+				await adapter.ensureProviders(deadline);
+				await applyAcpPermissionMode(adapter, this.#clientCapabilities, undefined, requestOptions);
 			}
 			this.#assertSessionEpoch(id, epoch);
 			const exactAttachment = this.#router.attachment(id) ?? currentAttachment;
@@ -6684,8 +6724,7 @@ export class AcpAgent implements AcpAgentHandlers {
 		// bound model's own default level, which the host would otherwise apply).
 		const thinkingLevel = this.#startupOptions?.thinkingLevel ?? selection.thinkingLevel;
 		try {
-			await record.adapter.control(
-				"model.startup_bind",
+			await record.adapter.bindStartupModel(
 				{
 					id: selection.id,
 					...(thinkingLevel ? { thinkingLevel } : {}),

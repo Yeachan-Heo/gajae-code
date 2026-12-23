@@ -244,7 +244,7 @@
 			"discord": "prohibited",
 			"slack": "prohibited",
 			"mcp": "prohibited",
-			"acp": "generic_safe",
+			"acp": "prohibited",
 			"daemonCli": "prohibited"
 		},
 		"testIds": [
@@ -6629,7 +6629,7 @@
 			"discord": "prohibited",
 			"slack": "prohibited",
 			"mcp": "prohibited",
-			"acp": "generic_safe",
+			"acp": "prohibited",
 			"daemonCli": "prohibited"
 		},
 		"testIds": [
