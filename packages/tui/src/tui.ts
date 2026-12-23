@@ -1034,6 +1034,12 @@ function laneText(line: string, width: number): string {
 		.replace(/^([┌├└])─+(.*?)─*([┐┤┘])$/u, "$1$2$3");
 }
 
+// Preserve physical blank rows in both exact and interrupted matches.
+// laneText removes whitespace, so this cannot collide with a wrapped fragment.
+function boundaryText(line: string, width: number): string {
+	return laneText(line, width) || "\n";
+}
+
 // A fold can interrupt the prefix but leave the conversation across the
 // admission boundary intact. Use text on both sides, excluding the old preview.
 function matchLaneBoundary(
@@ -1044,9 +1050,6 @@ function matchLaneBoundary(
 	previewStart: number,
 ): { row: number; prefix?: string } {
 	if (previewStart <= previous.top || previous.top <= previous.offset) return { row };
-	// laneText strips all whitespace, so a newline can represent a whole
-	// blank row without colliding with text or soft-wrapped fragments.
-	const boundaryText = (line: string, width: number) => laneText(line, width) || "\n";
 	const visible = previous.rows
 		.slice(previous.top, previewStart)
 		.map(line => boundaryText(line, previous.width))
@@ -1085,12 +1088,12 @@ function mapLaneHistory(
 	const committed =
 		previous.rows
 			.slice(previous.offset, previous.top)
-			.map(line => laneText(line, previous.width))
+			.map(line => boundaryText(line, previous.width))
 			.join("") + fragment;
 	let matched = 0;
 	let row = current.offset;
 	while (row < current.top && matched < committed.length) {
-		const text = laneText(current.rows[row], current.width);
+		const text = boundaryText(current.rows[row], current.width);
 		if (!committed.startsWith(text, matched)) {
 			const rest = committed.slice(matched);
 			if (text.startsWith(rest)) return { row, prefix: rest, complete: true };
@@ -1395,6 +1398,8 @@ export class TUI extends Container {
 	#liveTailActive = false;
 	#liveTailBaselineViewportTop = 0;
 	#livePreviewStart: number | undefined;
+	// Last painted preview frame, independent of the normalization cache.
+	#liveAdmissionRows: string[] = [];
 	#liveLaneWidth: number | undefined;
 	#liveLaneOffset = 0;
 	#liveLanePadding = 0;
@@ -1924,6 +1929,7 @@ export class TUI extends Container {
 		this.#liveTailActive = false;
 		this.#liveTailBaselineViewportTop = 0;
 		this.#livePreviewStart = undefined;
+		this.#liveAdmissionRows = [];
 		this.#partialLaneRow = undefined;
 		this.#foldedHistory = undefined;
 		this.#manualResumeViewportTop = undefined;
@@ -3312,7 +3318,9 @@ export class TUI extends Container {
 			// A live preview can have admitted more rows since the last durable
 			// frame. Resume must match against what was actually on screen.
 			this.#restartDurableRawLines =
-				this.#liveTailActive && this.#latestRaw.length ? this.#latestRaw.slice() : this.#durableRawLines.slice();
+				this.#liveTailActive && this.#liveAdmissionRows.length
+					? this.#liveAdmissionRows.slice()
+					: this.#durableRawLines.slice();
 			this.#restartDurableWidth = this.#previousWidth;
 		} else {
 			this.#handoffHeight = 0;
@@ -3324,6 +3332,7 @@ export class TUI extends Container {
 		this.#latestRenderedLines = [];
 		this.#kittyPlacementSpans = [];
 		this.#latestRaw = [];
+		this.#liveAdmissionRows = [];
 		this.#layoutSpareRaw = null;
 		this.#layoutSpareRendered = null;
 		this.#layoutSpareValid = false;
@@ -5853,6 +5862,17 @@ export class TUI extends Container {
 				this.#manualViewportTop === undefined &&
 				!this.overlayStack.length
 			) {
+				// A terminal shrinking below its cursor scrolls the displaced top
+				// rows into history before our resize repaint. Account for them once,
+				// in the previous frame's coordinates, before mapping any folds.
+				if (!widthChanged && frontierPreviousHeight > height && hardwareCursorRow >= prevViewportTop + height) {
+					const displacedTop = Math.min(this.#livePreviewStart, hardwareCursorRow + 1 - height);
+					if (displacedTop > this.#liveTailBaselineViewportTop) {
+						this.#liveTailBaselineViewportTop = displacedTop;
+						this.#nativeScrollbackViewportTop = displacedTop;
+						this.#partialLaneRow = undefined;
+					}
+				}
 				const prefix = preview?.start ?? sourceTranscriptLineCount;
 				const removed = this.#livePreviewStart - prefix;
 				// Changing the IRC lane rewraps the same transcript without a
@@ -5873,11 +5893,9 @@ export class TUI extends Container {
 							this.#nativeScrollbackViewportTop = laneOffset;
 						}
 					} else {
-						const previous = this.#latestRaw.length
-							? this.#latestRaw
-							: restartViewportRepaintPending
-								? this.#restartDurableRawLines
-								: this.#latestRenderedLines;
+						const previous = restartViewportRepaintPending
+							? this.#restartDurableRawLines
+							: this.#liveAdmissionRows;
 						const admitted = {
 							rows: previous,
 							offset: previousOffset,
@@ -5913,11 +5931,10 @@ export class TUI extends Container {
 						this.#nativeScrollbackViewportTop = row;
 					}
 				} else if (removed < 0 && !this.#foldedHistory && preview) {
-					// First expansion has no saved expanded frame. Shift only if
-					// the previously admitted boundary moved with the unchanged tail;
-					// ordinary growth at the end must still be committed.
+					// Only expansion before the boundary shifts it. A later card can
+					// expand independently, so the total height delta is an upper bound.
 					const oldTop = this.#liveTailBaselineViewportTop;
-					const previous = this.#latestRaw;
+					const previous = this.#liveAdmissionRows;
 					const sameRow = (row: number, shift: number) =>
 						previous[row] === newLines[row + shift] ||
 						laneText(previous[row], laneWidth) === laneText(newLines[row + shift], laneWidth);
@@ -5926,23 +5943,33 @@ export class TUI extends Container {
 						previous.length >= this.#livePreviewStart &&
 						oldTop <= this.#livePreviewStart
 					) {
-						let row = this.#livePreviewStart;
-						while (row >= oldTop && sameRow(row - 1, -removed)) row--;
-						// Repeated text can match at both positions. Require a change in
-						// the admitted prefix so a plain append never moves the frontier.
 						let unchanged = oldTop;
-						if (row < oldTop) {
-							while (unchanged > laneOffset && sameRow(unchanged - 1, 0)) unchanged--;
-						}
-						if (unchanged > laneOffset && row < oldTop) {
-							this.#liveTailBaselineViewportTop -= removed;
+						while (unchanged > laneOffset && sameRow(unchanged - 1, 0)) unchanged--;
+						if (unchanged > laneOffset) {
+							// Match a contiguous neighborhood across the frontier, not the
+							// entire suffix. Extend into history to distinguish repeated rows.
+							let best = 0;
+							let shift = 0;
+							for (let delta = -removed; delta > 0; delta--) {
+								if (!sameRow(oldTop - 1, delta)) continue;
+								let end = oldTop;
+								while (end < this.#livePreviewStart && sameRow(end, delta)) end++;
+								let start = oldTop - 1;
+								while (start > laneOffset && sameRow(start - 1, delta)) start--;
+								if (end - start > best) {
+									best = end - start;
+									shift = delta;
+								}
+								if (end === this.#livePreviewStart && start <= unchanged - 1) break;
+							}
+							this.#liveTailBaselineViewportTop += shift;
 							this.#nativeScrollbackViewportTop = this.#liveTailBaselineViewportTop;
-							if (this.#partialLaneRow) this.#partialLaneRow.row -= removed;
+							if (this.#partialLaneRow) this.#partialLaneRow.row += shift;
 						}
 					}
 				} else if (removed > 0 && !this.#foldedHistory) {
 					this.#foldedHistory = {
-						rows: this.#latestRaw,
+						rows: this.#liveAdmissionRows,
 						top: this.#liveTailBaselineViewportTop,
 						width: laneWidth,
 						offset: laneOffset,
@@ -6380,6 +6407,7 @@ export class TUI extends Container {
 					this.#transcriptIdentityReplaced = false;
 					if (liveTailPresent) {
 						this.#liveTailActive = true;
+						this.#liveAdmissionRows = rawLines;
 						const committedFrontier = Math.max(
 							this.#nativeScrollbackViewportTop,
 							this.#scrollbackResumeViewportTop ?? 0,
@@ -6425,6 +6453,7 @@ export class TUI extends Container {
 					this.#manualFrontierSpacerLineCount = frontierSpacerLineCount;
 					this.#refreshPaintedLiveViewportObservation(height);
 					this.#latestRenderedLines = newLines.slice();
+					this.#liveAdmissionRows = liveTailPresent ? rawLines : [];
 					if (this.#virtualViewport) this.#latestRaw = rawLines.slice();
 				},
 				false,
@@ -6534,7 +6563,7 @@ export class TUI extends Container {
 					this.#scrollbackResumeViewportTop ?? 0,
 				);
 				this.#liveTailBaselineViewportTop = Math.max(
-					Math.max(0, this.#durableLineCount - height),
+					Math.max(0, this.#durableRenderedLines.length - height),
 					committedFrontier,
 				);
 			}

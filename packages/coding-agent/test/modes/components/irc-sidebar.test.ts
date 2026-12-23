@@ -121,6 +121,56 @@ it("keeps the complete sidebar when a live preview must shrink to one row", asyn
 	}
 });
 
+it("preserves complete transcript history across bidirectional IRC toggles around a compact live preview", async () => {
+	const width = 100;
+	const terminal = new VirtualTerminal(width, 24, { isProcessTerminal: true });
+	const tui = new TUI(terminal);
+	const rows = [
+		"initial-line",
+		...Array(24).fill(""),
+		...Array.from({ length: 21 }, (_, index) => `short-line-${String(index).padStart(2, "0")}`),
+	];
+	const chat = new Container();
+	chat.addChild(new TestPane(rows));
+	chat.addChild({
+		render: () => Array(8).fill("unsettled-preview"),
+		renderTranscriptStatus: () => "compact preview",
+		isTranscriptSettled: () => false,
+		invalidate() {},
+	});
+	const split = new IrcSplitViewComponent(chat, new IrcObservationLedger(), sidebarTheme);
+	split.setVisible(false);
+	const footer = new TestPane(["editor", "footer"]);
+	tui.addChild(split);
+	tui.addChild(footer);
+	tui.setBottomPinnedComponent(footer);
+	const expectedHistory = [...rows, "compact preview", "editor", "footer"];
+	const plain = (lines: string[]): string[] => lines.map(line => Bun.stripANSI(line).trimEnd());
+	const expectHistory = (): void => {
+		const buffer = plain(terminal.getScrollBuffer());
+		expect(buffer).toHaveLength(expectedHistory.length);
+		const laneWidth = computeIrcWorkLaneWidths(width, split.visible).leftWidth;
+		expect(buffer.map(line => line.slice(0, laneWidth).trimEnd())).toEqual(expectedHistory);
+	};
+	try {
+		tui.start();
+		await terminal.waitForRender();
+		expectHistory();
+
+		split.setVisible(true);
+		tui.requestRender();
+		await terminal.waitForRender();
+		expectHistory();
+
+		split.setVisible(false);
+		tui.requestRender();
+		await terminal.waitForRender();
+		expectHistory();
+	} finally {
+		tui.stop();
+	}
+});
+
 function image(): Image {
 	return new Image(
 		BASE64_ONE_PIXEL_PNG,
