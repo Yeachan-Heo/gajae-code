@@ -20,6 +20,6 @@ export function validateEmbeddedConfigPatch(patch: Record<string, unknown>): Arr
 }
 
 /** Process-entrypoint cleanup, run by the shared postmortem handler that owns signal exit status. */
-export function registerEmbeddedProcessCleanup(name: string, cleanup: () => Promise<void>): () => void {
+export function registerEmbeddedProcessCleanup(name: string, cleanup: () => void | Promise<void>): () => void {
 	return postmortem.register(name, cleanup);
 }

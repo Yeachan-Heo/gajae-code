@@ -88,7 +88,7 @@ describe("validateEmbeddedConfigPatch", () => {
 });
 
 describe("registerEmbeddedProcessCleanup", () => {
-	it("registers with the shared postmortem handler and returns its canceller", async () => {
+	it("registers with the shared postmortem handler and returns its canceller", () => {
 		const registered = new Map<string, (reason: postmortem.Reason) => void | Promise<void>>();
 		const register = vi.spyOn(postmortem, "register").mockImplementation((id, callback) => {
 			registered.set(id, callback);
@@ -96,7 +96,7 @@ describe("registerEmbeddedProcessCleanup", () => {
 				registered.delete(id);
 			};
 		});
-		const cleanup = async () => {};
+		const cleanup = (): void => {};
 
 		const unregister = registerEmbeddedProcessCleanup("sdk:embedded-test", cleanup);
 
