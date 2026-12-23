@@ -86,7 +86,7 @@ describe("unscoped gajae-code package publication", () => {
 		expect(Number(aliasManifest.version.split(".")[2])).toBeGreaterThanOrEqual(
 			Number(codingAgentManifest.version.split(".")[2]),
 		);
-		expect(aliasManifest.bin).toEqual({ gjc: "bin/gjc.js", "가재씨": "bin/gajaessi.js" });
+		expect(aliasManifest.bin).toEqual({ gjc: "bin/gjc.cmd", "가재씨": "bin/gajaessi.cmd" });
 		expect(aliasManifest.dependencies?.["@gajae-code/coding-agent"]).toBe("catalog:");
 		const wrapper = await Bun.file(path.join(repoRoot, "packages/gajae-code/bin/gjc.js")).text();
 		const aliasWrapper = await Bun.file(path.join(repoRoot, "packages/gajae-code/bin/gajaessi.js")).text();

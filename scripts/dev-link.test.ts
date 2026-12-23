@@ -15,7 +15,7 @@ import { WORKTREE_SETUP_COMMAND } from "./worktree-deps";
 
 const tempRoots: string[] = [];
 const shimFlags = (5478 << 3) | 0b100;
-const shimCommand = "-S bun --config=/dev/null ";
+const shimCommand = "cmd /c ";
 
 async function makeExecutable(file: string, content: string): Promise<void> {
 	await fs.mkdir(path.dirname(file), { recursive: true });
@@ -24,7 +24,7 @@ async function makeExecutable(file: string, content: string): Promise<void> {
 }
 
 function bunMetadata(
-	target = "@gajae-code\\coding-agent\\bin\\gjc.js",
+	target = "@gajae-code\\coding-agent\\bin\\gjc.cmd",
 	command = shimCommand,
 	flags = shimFlags,
 ): Buffer {
@@ -71,11 +71,11 @@ async function workspaceFixture(): Promise<string> {
 	await fs.mkdir(path.join(packageRoot, "src"), { recursive: true });
 	await Bun.write(
 		path.join(packageRoot, "package.json"),
-		JSON.stringify({ bin: { gjc: "bin/gjc.js" }, exports: { "./cli": "./src/cli.ts" } }),
+		JSON.stringify({ bin: { gjc: "bin/gjc.cmd" }, exports: { "./cli": "./src/cli.ts" } }),
 	);
 	await Bun.write(
-		path.join(packageRoot, "bin", "gjc.js"),
-		'#!/usr/bin/env -S bun --config=/dev/null\nimport { runCli } from "@gajae-code/coding-agent/cli";\n\nawait runCli(process.argv.slice(2));\n',
+		path.join(packageRoot, "bin", "gjc.cmd"),
+		':; f="$0"; while [ -L "$f" ]; do d=`dirname "$f"`; l=`readlink "$f"`; if [ "${l#/}" = "$l" ]; then l="$d/$l"; fi; f="$l"; done; exec bun --config=/dev/null "`dirname "$f"`/gjc.js" "$@" #\r\n@echo off\r\nbun --config="%~dp0empty-bunfig.toml" "%~dp0gjc.js" %*\r\nexit /b %ERRORLEVEL%\r\n',
 	);
 	await Bun.write(path.join(packageRoot, "src", "cli.ts"), "export {};\n");
 	await fs.mkdir(path.join(root, "node_modules", "@gajae-code"), { recursive: true });
@@ -118,7 +118,7 @@ describe("dev:link workspace shadow cleanup", () => {
 	test("accepts only launchers resolving to this checkout wrapper", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-dev-link-shadow-provenance-"));
 		tempRoots.push(root);
-		const wrapper = path.join(root, "packages", "coding-agent", "bin", "gjc.js");
+		const wrapper = path.join(root, "packages", "coding-agent", "bin", "gjc.cmd");
 		const repoBinShadow = path.join(root, "node_modules", ".bin", "gjc");
 		const bunGlobalShadow = path.join(root, "bun-bin", "gjc");
 		const foreignShadow = path.join(root, "foreign-bin", "gjc");
@@ -208,7 +208,7 @@ describe.skipIf(process.platform === "win32")("dev:link Windows Bun workspace sh
 		expect(isFixtureShim(shim, root)).toBe(false);
 
 		const wrongVersion = Buffer.from(valid);
-		wrongVersion.writeUInt16LE((5477 << 3) | 0b101, wrongVersion.length - 2);
+		wrongVersion.writeUInt16LE((5477 << 3) | 0b100, wrongVersion.length - 2);
 		await Bun.write(metadata, wrongVersion);
 		expect(isFixtureShim(shim, root)).toBe(false);
 
@@ -220,6 +220,9 @@ describe.skipIf(process.platform === "win32")("dev:link Windows Bun workspace sh
 		const staleFlags = Buffer.from(valid);
 		staleFlags.writeUInt16LE((5478 << 3) | 0b101, staleFlags.length - 2);
 		await Bun.write(metadata, staleFlags);
+		expect(isFixtureShim(shim, root)).toBe(false);
+
+		await Bun.write(metadata, bunMetadata(undefined, "-S bun --config=/dev/null ", shimFlags));
 		expect(isFixtureShim(shim, root)).toBe(false);
 
 		await Bun.write(metadata, bunMetadata(undefined, "node "));
@@ -247,7 +250,7 @@ describe.skipIf(process.platform === "win32")("dev:link Windows Bun workspace sh
 		const exportShim = path.join(exportRoot, "node_modules", ".bin", "gjc.exe");
 		await Bun.write(
 			path.join(exportRoot, "packages", "coding-agent", "package.json"),
-			JSON.stringify({ bin: { gjc: "bin/gjc.js" }, exports: { "./cli": "./src/other.ts" } }),
+			JSON.stringify({ bin: { gjc: "bin/gjc.cmd" }, exports: { "./cli": "./src/other.ts" } }),
 		);
 		await Bun.write(path.join(exportRoot, "packages", "coding-agent", "src", "other.ts"), "export {};\n");
 		expect(isFixtureShim(exportShim, exportRoot)).toBe(false);
@@ -255,7 +258,7 @@ describe.skipIf(process.platform === "win32")("dev:link Windows Bun workspace sh
 		const markerRoot = await workspaceFixture();
 		const markerShim = path.join(markerRoot, "node_modules", ".bin", "gjc.exe");
 		await Bun.write(
-			path.join(markerRoot, "packages", "coding-agent", "bin", "gjc.js"),
+			path.join(markerRoot, "packages", "coding-agent", "bin", "gjc.cmd"),
 			'#!/usr/bin/env bun\n// from "@gajae-code/coding-agent/cli"\nconsole.log("smoke-test: ok");\n',
 		);
 		expect(isFixtureShim(markerShim, markerRoot)).toBe(false);
@@ -287,6 +290,7 @@ describe("dev:link Windows workspace shim host", () => {
 			await fs.access(shim);
 			expect(isLocalWindowsBunShim(shim, root, process.execPath)).toBe(true);
 			expect(isApprovedWorkspaceSource(shim, await fs.realpath(shim), root, "win32", process.execPath)).toBe(true);
+			expect(smokeTest(shim).ok).toBe(true);
 		},
 	);
 });
@@ -358,7 +362,7 @@ describe("dev:link", () => {
 		const shadowDir = path.join(root, "bun-bin");
 		const targetDir = path.join(root, "managed-bin");
 		const shadow = path.join(shadowDir, "gjc");
-		const workspaceWrapper = path.join(import.meta.dir, "..", "packages", "coding-agent", "bin", "gjc.js");
+		const workspaceWrapper = path.join(import.meta.dir, "..", "packages", "coding-agent", "bin", "gjc.cmd");
 		await fs.mkdir(shadowDir, { recursive: true });
 		await fs.symlink(workspaceWrapper, shadow);
 

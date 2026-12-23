@@ -25,8 +25,8 @@
 	"main": "./src/index.ts",
 	"types": "./src/index.ts",
 	"bin": {
-		"gjc": "bin/gjc.js",
-		"가재씨": "bin/gajaessi.js"
+		"gjc": "bin/gjc.cmd",
+		"가재씨": "bin/gajaessi.cmd"
 	},
 	"scripts": {
 		"build": "bun run verify:markit-vendor && bun scripts/build-binary.ts",

@@ -34,16 +34,22 @@ describe("가재씨 launcher alias", () => {
 				expect(bin.가재씨).toBeDefined();
 			});
 
-			it("maps 가재씨 to the gajaessi.js wrapper", () => {
+			it("maps 가재씨 to the gajaessi.cmd launcher", () => {
 				const pkg = readPackageJson(rel);
 				const bin = pkg.bin as Record<string, string>;
-				expect(bin.가재씨).toBe("bin/gajaessi.js");
-				expect(fs.existsSync(path.join(repoRoot, rel, "bin", "gajaessi.js"))).toBe(true);
+				expect(bin.가재씨).toBe("bin/gajaessi.cmd");
+				expect(fs.existsSync(path.join(repoRoot, rel, "bin", "gajaessi.cmd"))).toBe(true);
 			});
 
 			it("ships a gajaessi.js wrapper byte-identical to the canonical gjc.js", () => {
 				const gjcContent = readBin(path.join(rel, "bin/gjc.js"));
 				const aliasContent = readBin(path.join(rel, "bin/gajaessi.js"));
+				expect(aliasContent).toBe(gjcContent);
+			});
+
+			it("ships a gajaessi.cmd launcher byte-identical to the canonical gjc.cmd", () => {
+				const gjcContent = readBin(path.join(rel, "bin/gjc.cmd"));
+				const aliasContent = readBin(path.join(rel, "bin/gajaessi.cmd"));
 				expect(aliasContent).toBe(gjcContent);
 			});
 		});
@@ -57,5 +63,12 @@ describe("가재씨 launcher alias", () => {
 			readBin("packages/coding-agent/bin/gajaessi.js"),
 		];
 		expect(new Set(texts).size).toBe(1);
+		const launchers = [
+			readBin("packages/gajae-code/bin/gjc.cmd"),
+			readBin("packages/gajae-code/bin/gajaessi.cmd"),
+			readBin("packages/coding-agent/bin/gjc.cmd"),
+			readBin("packages/coding-agent/bin/gajaessi.cmd"),
+		];
+		expect(new Set(launchers).size).toBe(1);
 	});
 });

@@ -36,7 +36,7 @@ const targetDir = process.env.GJC_DEV_LINK_DIR ?? path.join(HOME, ".local", "bin
 const BUN_SHIM_VERSION = 5478;
 const MAX_BUN_SHIM_METADATA_BYTES = 64 * 1024;
 const MAX_BUN_SHIM_EXECUTABLE_BYTES = 1024 * 1024;
-const EXPECTED_WORKSPACE_WRAPPER = '#!/usr/bin/env -S bun --config=/dev/null\nimport { runCli } from "@gajae-code/coding-agent/cli";\n\nawait runCli(process.argv.slice(2));\n';
+const EXPECTED_WORKSPACE_WRAPPER = ':; f="$0"; while [ -L "$f" ]; do d=`dirname "$f"`; l=`readlink "$f"`; if [ "${l#/}" = "$l" ]; then l="$d/$l"; fi; f="$l"; done; exec bun --config=/dev/null "`dirname "$f"`/gjc.js" "$@" #\r\n@echo off\r\nbun --config="%~dp0empty-bunfig.toml" "%~dp0gjc.js" %*\r\nexit /b %ERRORLEVEL%\r\n';
 const RECEIPT_VERSION = 1;
 
 function realpath(p: string): string | null {
@@ -205,36 +205,74 @@ function decodeBunShimMetadata(metadata: Buffer): BunShimMetadata | null {
 
 /**
  * Bun's Windows shim encoder stores the parsed shebang launcher (with its trailing space)
- * and flag bits. Mirror `WinShimShebang::parse` so acceptance is tied to the current
- * workspace wrapper content rather than a hardcoded launcher that silently drifts.
+ * and flag bits. Mirror `WinShimShebang::parse` and `parse_from_bin_path` so acceptance
+ * is tied to the current workspace wrapper content rather than a hardcoded launcher that
+ * silently drifts.
  */
-function expectedWindowsShimShebang(wrapperContent: string): { command: string; flags: number } | null {
-	if (!wrapperContent.startsWith("#!")) return null;
-	const newline = wrapperContent.indexOf("\n");
-	if (newline === -1) return null;
-	let line = wrapperContent.slice(2, newline);
-	if (line.endsWith("\r")) line = line.slice(0, -1);
+function expectedWindowsShimForLauncher(
+	launcher: string,
+	isNodeOrBun: boolean,
+): { command: string; flags: number } {
+	const isNode = launcher.startsWith("node") && (launcher.length === 4 || launcher[4] === " ");
+	const flags = (BUN_SHIM_VERSION << 3) | (isNodeOrBun ? 0b001 : 0) | (isNode ? 0b010 : 0) | 0b100;
+	return { command: `${launcher} `, flags };
+}
+
+function expectedWindowsShimFromPath(wrapperPath: string): { command: string; flags: number } | null {
+	const filename = wrapperPath.slice(Math.max(wrapperPath.lastIndexOf("/"), wrapperPath.lastIndexOf("\\")) + 1);
+	const dot = filename.lastIndexOf(".");
+	if (dot <= 0) return null;
+	switch (filename.slice(dot)) {
+		case ".js":
+		case ".mjs":
+		case ".cjs":
+		case ".jsx":
+		case ".ts":
+		case ".cts":
+		case ".mts":
+		case ".tsx":
+		case ".sh":
+			return expectedWindowsShimForLauncher("bun run", true);
+		case ".cmd":
+		case ".bat":
+			return expectedWindowsShimForLauncher("cmd /c", false);
+		case ".ps1":
+			return expectedWindowsShimForLauncher("powershell -ExecutionPolicy Bypass -File", false);
+		default:
+			return null;
+	}
+}
+
+function expectedWindowsShimShebang(
+	wrapperContent: string,
+	wrapperPath: string,
+): { command: string; flags: number } | null {
+	const contents = Buffer.from(wrapperContent, "utf8").subarray(0, 32768);
+	if (contents.length < 3 || contents[0] !== 0x23 || contents[1] !== 0x21) {
+		return expectedWindowsShimFromPath(wrapperPath);
+	}
+	const newline = contents.indexOf(0x0a);
+	if (newline === -1) return expectedWindowsShimFromPath(wrapperPath);
+	const lineEnd = newline > 0 && contents[newline - 1] === 0x0d ? newline - 1 : newline;
+	const line = contents.subarray(2, lineEnd);
 	let index = 0;
-	while (index < line.length && line[index] === " ") index++;
+	while (index < line.length && line[index] === 0x20) index++;
 	const firstStart = index;
-	while (index < line.length && line[index] !== " ") index++;
-	const first = line.slice(firstStart, index);
-	if (first.length === 0) return null;
+	while (index < line.length && line[index] !== 0x20) index++;
+	const first = line.subarray(firstStart, index);
+	if (first.length === 0) return expectedWindowsShimFromPath(wrapperPath);
 	let launcher = line;
 	let isNodeOrBun = false;
-	if (first === "/usr/bin/env" || first === "/bin/env") {
-		while (index < line.length && line[index] === " ") index++;
-		launcher = line.slice(index);
+	if (first.equals(Buffer.from("/usr/bin/env")) || first.equals(Buffer.from("/bin/env"))) {
+		while (index < line.length && line[index] === 0x20) index++;
+		launcher = line.subarray(index);
 		const programStart = index;
-		while (index < line.length && line[index] !== " ") index++;
-		const program = line.slice(programStart, index);
-		if (program.length === 0) return null;
-		isNodeOrBun = program === "bun" || program === "node";
+		while (index < line.length && line[index] !== 0x20) index++;
+		const program = line.subarray(programStart, index);
+		if (program.length === 0) return expectedWindowsShimFromPath(wrapperPath);
+		isNodeOrBun = program.equals(Buffer.from("bun")) || program.equals(Buffer.from("node"));
 	}
-	const isNode = launcher.startsWith("node") && (launcher.length === 4 || launcher[4] === " ");
-	const flags =
-		(BUN_SHIM_VERSION << 3) | (isNodeOrBun ? 0b001 : 0) | (isNode ? 0b010 : 0) | 0b100;
-	return { command: `${launcher} `, flags };
+	return expectedWindowsShimForLauncher(launcher.toString("utf8"), isNodeOrBun);
 }
 
 function readBoundedFile(file: string, maxBytes: number): Buffer | null {
@@ -327,7 +365,7 @@ export function isLocalWindowsBunShim(file: string, root = repoRoot, bunExecutab
 
 	const packageRoot = path.join(root, "packages", "coding-agent");
 	const packageManifest = path.join(packageRoot, "package.json");
-	const wrapper = path.join(packageRoot, "bin", "gjc.js");
+	const wrapper = path.join(packageRoot, "bin", "gjc.cmd");
 	let resolvedCli: string;
 	let encodedTarget: string;
 	let wrapperContent: string;
@@ -340,7 +378,7 @@ export function isLocalWindowsBunShim(file: string, root = repoRoot, bunExecutab
 			typeof manifest.bin !== "object" ||
 			manifest.bin === null ||
 			!("gjc" in manifest.bin) ||
-			manifest.bin.gjc !== "bin/gjc.js"
+			manifest.bin.gjc !== "bin/gjc.cmd"
 		) {
 			return false;
 		}
@@ -350,7 +388,7 @@ export function isLocalWindowsBunShim(file: string, root = repoRoot, bunExecutab
 	} catch {
 		return false;
 	}
-	const expectedShebang = expectedWindowsShimShebang(wrapperContent);
+	const expectedShebang = expectedWindowsShimShebang(wrapperContent, wrapper);
 	if (!expectedShebang) return false;
 	return (
 		decoded.flags === expectedShebang.flags &&
@@ -398,7 +436,7 @@ export function isRemovableWorkspaceShadow(hit: GjcHit, root = repoRoot): boolea
 	if (hit.file === repoBinShadow) return true;
 	if (!hit.real) return false;
 	const repoBinShadowReal = realpath(repoBinShadow);
-	const workspaceWrapperReal = realpath(path.join(root, "packages", "coding-agent", "bin", "gjc.js"));
+	const workspaceWrapperReal = realpath(path.join(root, "packages", "coding-agent", "bin", "gjc.cmd"));
 	return hit.real === repoBinShadowReal || hit.real === workspaceWrapperReal;
 }
 
