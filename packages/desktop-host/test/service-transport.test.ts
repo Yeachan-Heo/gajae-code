@@ -547,7 +547,7 @@ describe("desktop preference receipt transport", () => {
 		expect(f.first.sdk.hasSessionAgentModelOverride("executor")).toBe(true);
 	}, 30_000);
 
-	test("success receipt enums and display strings survive an enum-shaped short credential", async () => {
+	test("success receipt enums survive an enum-shaped short credential while display text is masked", async () => {
 		const f = await fixture("session");
 		const result = await f.call<DesktopPreferenceResult>("preferences.apply", {
 			sessionId: f.first.dto.id,
@@ -559,9 +559,9 @@ describe("desktop preference receipt transport", () => {
 			durability: "session",
 			application: "session",
 		});
-		// A stored key under 8 characters is a placeholder, never masked, so the word stays readable.
+		// Explicitly supplied and stored keys are masked regardless of length.
 		expect(result.preferences?.roles.find(role => role.id === "planner")?.canClear.reason).toBe(
-			"No session-owned role choice is present.",
+			"No [redacted]-owned role choice is present.",
 		);
 	}, 30_000);
 
@@ -1267,7 +1267,7 @@ describe("desktop service public SDK transport", () => {
 		expect(f.first.sdk.sessionLifecycle.generation).toBe(generation);
 	}, 30_000);
 
-	test("a stored '-' credential cannot corrupt opaque transport refs, operation/catalog UUIDs, protocol enums or display text; display secrets stay masked", async () => {
+	test("a stored '-' credential masks display text but cannot corrupt opaque transport refs, operation/catalog UUIDs or protocol enums", async () => {
 		const f = await fixture("-");
 		const sessionId = f.first.dto.id;
 		const snapshot = await f.snapshot();
@@ -1317,9 +1317,9 @@ describe("desktop service public SDK transport", () => {
 			operationId: operation.operationId,
 		});
 		expect(completed).toMatchObject({ status: "completed", exitCode: 0 });
-		// A one-character key is a placeholder, never masked: ordinary output keeps its dashes.
-		expect(completed.output).toContain("visible-secret-value");
-		expect(completed.output).not.toContain("[redacted]");
+		// A stored one-character key is masked in display output even when it collides with punctuation.
+		expect(completed.output).not.toContain("visible-secret-value");
+		expect(completed.output.replaceAll("[redacted]", "-")).toBe("visible-secret-value\n");
 		for (const value of [configSecret, "Authorization", "Bearer", f.loopbackOrigin, "https://example.invalid/"])
 			expect(JSON.stringify(f.frames)).not.toContain(value);
 	}, 30_000);

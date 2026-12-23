@@ -733,7 +733,7 @@ describe("desktop authorization through the public SDK", () => {
 		expect(saved).toMatchObject({ provider: "ollama", catalogRefreshed: false, catalogStatus: "unreachable" });
 	});
 
-	test("a keyless server's short dummy key is stored but never masks ordinary text, also after a restart", async () => {
+	test("an explicitly supplied short key is stored and masks matching text, also after a restart", async () => {
 		const h = await launch();
 		// "Invalid" is a plausible dummy key and also the first word of the Host's input errors.
 		await h.call<DesktopProviderSetupResult>("provider.custom.add", {
@@ -750,15 +750,15 @@ describe("desktop authorization through the public SDK", () => {
 		});
 		const unredacted = (response: DesktopFrame) =>
 			response.type === "response" && !response.ok ? response.error : "expected a refusal";
-		expect(unredacted(await respondTo(h, "auth.accounts.list"))).toBe("Invalid provider");
-		// A restarted Host reads the stored key again at bootstrap and still leaves the word alone.
+		expect(unredacted(await respondTo(h, "auth.accounts.list"))).toBe("[redacted] provider");
+		// A restarted Host reads the stored key again at bootstrap and still masks the word.
 		await h.host.close();
 		hosts.splice(hosts.indexOf(h.host), 1);
 		const restarted = await launch(h.dataDir);
 		expect(restarted.owner.session.modelRegistry.authStorage.get("design-dummy-key")).toMatchObject({
 			key: "Invalid",
 		});
-		expect(unredacted(await respondTo(restarted, "auth.accounts.list"))).toBe("Invalid provider");
+		expect(unredacted(await respondTo(restarted, "auth.accounts.list"))).toBe("[redacted] provider");
 	});
 
 	test("shutdown joins provider setup before it retires the hidden owner", async () => {
