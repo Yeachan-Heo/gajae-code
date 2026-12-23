@@ -4205,6 +4205,7 @@ export const SETTINGS_SCHEMA = {
 			"specstream",
 			"sofya",
 			"contextdev",
+			"tinyfish",
 		] as const,
 		default: "auto",
 		ui: {
@@ -4270,6 +4271,7 @@ export const SETTINGS_SCHEMA = {
 				{ value: "specstream", label: "SpecStream", description: "Requires SPECSTREAM_API_KEY" },
 				{ value: "sofya", label: "Sofya", description: "Requires SOFYA_API_KEY" },
 				{ value: "contextdev", label: "Context.dev", description: "Requires CONTEXT_DEV_API_KEY" },
+				{ value: "tinyfish", label: "TinyFish", description: "Requires TINYFISH_API_KEY" },
 			],
 		},
 	},

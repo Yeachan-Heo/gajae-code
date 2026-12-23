@@ -55,6 +55,8 @@ describe("web search config schema", () => {
 		expect(webSearch.ui?.options).toContainEqual(
 			expect.objectContaining({ value: "contextdev", label: "Context.dev" }),
 		);
+		expect(webSearch.values).toContain("tinyfish");
+		expect(webSearch.ui?.options).toContainEqual(expect.objectContaining({ value: "tinyfish", label: "TinyFish" }));
 		expect(webSearch.default).toBe("auto");
 	});
 

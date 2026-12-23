@@ -4372,7 +4372,7 @@
 		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
 		"sourceKind": "agent_session",
 		"decision": "exclude",
-		"rationale": "internal print-mode workspace snapshot job settlement helper; not a public SDK control seam",
+		"rationale": "internal print-mode recoverable-patch cleanup barrier that settles owned jobs writing into captured workspace scopes; not a user-facing SDK control seam",
 		"exclusionMetadata": {
 			"adapterMappings": "not_applicable",
 			"testIds": "not_applicable"
