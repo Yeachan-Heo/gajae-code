@@ -449,10 +449,10 @@ test("reaper skips a hostless legacy staging name with a local owner record when
 	expect(await fs.exists(staging)).toBe(true);
 });
 
-test("unsubstantiated hostless legacy candidates do not consume reaper budget or probe their pids", async () => {
+test("rotates past a full batch of unverified hostless names without probing their pids", async () => {
 	const { root, file, staging } = await legacyFixture("missing");
 	await fs.rm(staging, { recursive: true });
-	const unsubstantiatedPid = 626262;
+	const unsubstantiatedPid = 424242;
 	for (let index = 0; index < 64; index++) {
 		const kind = index % 4;
 		const suffix = `${index.toString(16).padStart(8, "0")}-1234-1234-1234-123456789abc`;
@@ -478,6 +478,10 @@ test("unsubstantiated hostless legacy candidates do not consume reaper budget or
 		return true;
 	});
 
+	vi.spyOn(crypto, "randomInt").mockImplementation(() => 0);
+	const first = await reapOrphanedLockStagingDirs(`${file}.lock`, { ownerHostId: LOCAL_HOST_ID });
+	expect(first).toEqual({ removed: [], retained: [] });
+	expect(await fs.exists(target)).toBe(true);
 	const summary = await reapOrphanedLockStagingDirs(`${file}.lock`, { ownerHostId: LOCAL_HOST_ID });
 	expect(summary.removed).toEqual([target]);
 	expect(summary.retained).toEqual([]);

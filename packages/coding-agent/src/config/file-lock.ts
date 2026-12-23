@@ -4720,8 +4720,8 @@ function fileLockStagingOwner(name: string): FileLockStagingOwner | null {
  * A legacy hostless name cannot prove which host owns its PID. The opportunistic
  * acquisition reaper classifies these by name and inspects only a bounded batch;
  * a selected entry is eligible only when its persisted info record proves a current
- * or previous local host, otherwise it is skipped rather than probing a local PID or
- * spending inspection budget on an unprovable backlog. Direct inspection stays
+ * or previous local host. Unverified entries count toward the batch but never
+ * trigger a PID probe or removal. Direct inspection stays
  * fail-closed when the hostless name has no verifiable local owner record.
  */
 function fileLockStagingOwnerIsHostlessLegacy(owner: FileLockStagingOwner): boolean {
@@ -4741,7 +4741,8 @@ async function fileLockStagingHostlessLegacyHasLocalOwner(
 	let info: LockInfo | null;
 	try {
 		info = (await readFileLockObservationForGc(stagingPath))?.info ?? null;
-	} catch {
+	} catch (error) {
+		logger.debug("Failed to inspect legacy staging owner", { stagingPath, error: String(error) });
 		return false;
 	}
 	if (!info || info.owner_host_id === undefined) return false;
@@ -5095,12 +5096,7 @@ function fileLockStagingReaperBatchLimits(
 }
 
 /** Select at most `limit` entries, advancing the existing per-queue rotating cursor. */
-function fileLockStagingReaperBatchSlice(
-	cursorKey: string,
-	candidates: readonly string[],
-	limit: number,
-	randomizeStart: boolean,
-): string[] {
+function fileLockStagingReaperBatchSlice(cursorKey: string, candidates: readonly string[], limit: number): string[] {
 	const inspected = Math.min(candidates.length, limit);
 	if (inspected <= 0) {
 		fileLockStagingReaperCursors.delete(cursorKey);
@@ -5115,7 +5111,7 @@ function fileLockStagingReaperBatchSlice(
 	if (cursor !== undefined) {
 		const nextIndex = candidates.findIndex(entry => entry > cursor);
 		if (nextIndex >= 0) startIndex = nextIndex;
-	} else if (randomizeStart) {
+	} else {
 		startIndex = crypto.randomInt(candidates.length);
 	}
 	const selected: string[] = [];
@@ -5156,8 +5152,8 @@ export async function reapOrphanedLockStagingDirs(
 	qualified.sort();
 	hostless.sort();
 	const limits = fileLockStagingReaperBatchLimits(qualified.length, hostless.length);
-	const qualifiedBatch = fileLockStagingReaperBatchSlice(lockPath, qualified, limits.qualified, true);
-	const hostlessBatch = fileLockStagingReaperBatchSlice(`${lockPath}\u0000hostless`, hostless, limits.hostless, false);
+	const qualifiedBatch = fileLockStagingReaperBatchSlice(lockPath, qualified, limits.qualified);
+	const hostlessBatch = fileLockStagingReaperBatchSlice(`${lockPath}\u0000hostless`, hostless, limits.hostless);
 	for (const entry of qualifiedBatch) {
 		const result = await inspectFileLockStagingDir(
 			path.join(parent, entry),
