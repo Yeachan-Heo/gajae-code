@@ -1097,6 +1097,36 @@ describe("Agent", () => {
 		expect(message.errorStatus).toBe(401);
 	});
 
+	it("releases once after result settlement when acquiring the iterator throws", async () => {
+		const result = Promise.withResolvers<AssistantMessage>();
+		const released = Promise.withResolvers<void>();
+		let releases = 0;
+		const agent = new Agent({
+			initialState: { model: createMockModel(), tools: [] },
+			streamFn: () =>
+				({
+					[Symbol.asyncIterator]() {
+						throw new Error("iterator creation failed");
+					},
+					result: () => result.promise,
+				}) as unknown as AssistantMessageEventStream,
+		});
+		try {
+			await agent.prompt("hello", {
+				beforeProviderRequest: () => () => {
+					releases++;
+					released.resolve();
+				},
+			});
+			expect(agent.state.error).toBe("Agent run failed.");
+			expect(releases).toBe(0);
+		} finally {
+			result.resolve(createAssistantMessage([]));
+		}
+		await released.promise;
+		expect(releases).toBe(1);
+	});
+
 	it("returns an abort immediately and releases the provider request only after a late factory response settles", async () => {
 		const mock = createMockModel();
 		const factoryStarted = Promise.withResolvers<void>();
@@ -1125,7 +1155,7 @@ describe("Agent", () => {
 
 		lateResponse.resolve({
 			[Symbol.asyncIterator]: () => ({
-				next: () => new Promise(() => {}),
+				next: async () => ({ done: true, value: undefined }),
 				return: () => {
 					closeStarted.resolve();
 					return Promise.resolve({ done: true as const, value: undefined });
@@ -1164,7 +1194,7 @@ describe("Agent", () => {
 			[Symbol.asyncIterator]: () => ({
 				next: () => {
 					iteratorStarted.resolve();
-					return new Promise<IteratorResult<never>>(() => {});
+					return closeResult.promise;
 				},
 				return: () => {
 					closeStarted.resolve();

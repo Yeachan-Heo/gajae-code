@@ -6335,7 +6335,13 @@ async function streamAssistantResponse(
 			let partialMessage: AssistantMessage | null = null;
 			let addedPartial = false;
 
-			const responseIterator = response[Symbol.asyncIterator]();
+			let responseIterator: AsyncIterator<AssistantMessageEvent>;
+			try {
+				responseIterator = response[Symbol.asyncIterator]();
+			} catch (error) {
+				settleIterator();
+				throw error;
+			}
 			let iteratorClosed = false;
 			const closeIterator = (): void => {
 				if (iteratorClosed) return;
