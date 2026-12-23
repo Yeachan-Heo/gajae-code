@@ -446,7 +446,7 @@ describe("AuthStorage openai-codex email dedupe", () => {
 		const freshDbPath = path.join(tempDir, "fresh-schema-agent.db");
 		const freshStore = await SqliteAuthCredentialStore.open(freshDbPath);
 		try {
-			expect(readAuthSchemaVersion(freshDbPath)).toBe(5);
+			expect(readAuthSchemaVersion(freshDbPath)).toBe(10);
 			expect(readTableSql(freshDbPath, "auth_credentials")).not.toContain("unixepoch(");
 			expect(readTableSql(freshDbPath, "auth_credentials")).toContain("strftime('%s','now')");
 		} finally {
@@ -464,7 +464,7 @@ describe("AuthStorage openai-codex email dedupe", () => {
 				id INTEGER PRIMARY KEY CHECK (id = 1),
 				version INTEGER NOT NULL
 			);
-			INSERT INTO auth_schema_version(id, version) VALUES (1, 6);
+			INSERT INTO auth_schema_version(id, version) VALUES (1, 999);
 			CREATE TABLE auth_credentials (
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
 				provider TEXT NOT NULL,
@@ -481,7 +481,7 @@ describe("AuthStorage openai-codex email dedupe", () => {
 
 		const reopenedStore = await SqliteAuthCredentialStore.open(futureDbPath);
 		try {
-			expect(readAuthSchemaVersion(futureDbPath)).toBe(6);
+			expect(readAuthSchemaVersion(futureDbPath)).toBe(999);
 		} finally {
 			reopenedStore.close();
 		}
@@ -532,12 +532,95 @@ describe("AuthStorage openai-codex email dedupe", () => {
 
 		const migratedStore = await SqliteAuthCredentialStore.open(legacyDbPath);
 		try {
-			expect(readAuthSchemaVersion(legacyDbPath)).toBe(5);
+			expect(readAuthSchemaVersion(legacyDbPath)).toBe(10);
 			expect(readTableSql(legacyDbPath, "auth_credentials")).not.toContain("unixepoch(");
 			expect(readTableSql(legacyDbPath, "auth_credentials")).toContain("strftime('%s','now')");
 			expect(readStoredIdentityRows(legacyDbPath, "openai-codex")).toEqual([
 				{ identity_key: "email:legacy-v3@example.com", disabled_cause: null },
 			]);
+		} finally {
+			migratedStore.close();
+		}
+	});
+
+	it("moves v9 broker-local fallback rows out of auth_credentials", async () => {
+		if (!tempDir) throw new Error("test setup failed");
+
+		const legacyDbPath = path.join(tempDir, "legacy-v9-agent.db");
+		const legacyDb = new Database(legacyDbPath);
+		legacyDb.exec(`
+			CREATE TABLE auth_schema_version (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				version INTEGER NOT NULL
+			);
+			INSERT INTO auth_schema_version(id, version) VALUES (1, 9);
+			CREATE TABLE auth_broker_local_provider_scopes (
+				broker_authority TEXT NOT NULL,
+				provider TEXT NOT NULL,
+				created_at INTEGER NOT NULL,
+				PRIMARY KEY (broker_authority, provider)
+			);
+			CREATE TABLE auth_broker_local_providers (
+				broker_authority TEXT NOT NULL,
+				provider TEXT NOT NULL,
+				created_at INTEGER NOT NULL,
+				PRIMARY KEY (broker_authority, provider)
+			);
+			INSERT INTO auth_broker_local_provider_scopes(broker_authority, provider, created_at)
+			VALUES ('broker-a', 'anthropic', ${LEGACY_TIMESTAMP});
+			CREATE TABLE auth_credentials (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				provider TEXT NOT NULL,
+				credential_type TEXT NOT NULL,
+				data TEXT NOT NULL,
+				disabled_cause TEXT DEFAULT NULL,
+				identity_key TEXT DEFAULT NULL,
+				revision INTEGER NOT NULL DEFAULT 1,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL
+			);
+		`);
+		const insert = legacyDb.prepare(
+			"INSERT INTO auth_credentials (provider, credential_type, data, disabled_cause, identity_key, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		);
+		insert.run(
+			"anthropic",
+			"api_key",
+			JSON.stringify({ type: "api_key", key: "broker-key" }),
+			null,
+			null,
+			1,
+			LEGACY_TIMESTAMP,
+			LEGACY_TIMESTAMP,
+		);
+		insert.run(
+			"broker-a:anthropic",
+			"api_key",
+			JSON.stringify({ type: "api_key", key: "fallback-key" }),
+			null,
+			null,
+			1,
+			LEGACY_TIMESTAMP,
+			LEGACY_TIMESTAMP,
+		);
+		legacyDb.close();
+
+		const migratedStore = await SqliteAuthCredentialStore.open(legacyDbPath);
+		try {
+			expect(readAuthSchemaVersion(legacyDbPath)).toBe(10);
+			const check = new Database(legacyDbPath, { readonly: true });
+			try {
+				expect(
+					check.query<{ provider: string }, []>("SELECT provider FROM auth_credentials ORDER BY id").all(),
+				).toEqual([{ provider: "anthropic" }]);
+				expect(
+					check
+						.query<{ provider: string }, []>("SELECT provider FROM auth_broker_local_credentials ORDER BY id")
+						.all(),
+				).toEqual([{ provider: "broker-a:anthropic" }]);
+			} finally {
+				check.close();
+			}
 		} finally {
 			migratedStore.close();
 		}
