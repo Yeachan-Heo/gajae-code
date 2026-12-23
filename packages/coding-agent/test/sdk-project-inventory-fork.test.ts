@@ -139,6 +139,16 @@ describe("listEmbeddedProjectSessions", () => {
 		await expect(fs.access(absentDirectory)).rejects.toMatchObject({ code: "ENOENT" });
 	});
 
+	it("rejects an empty agentDir before listing managed sessions", async () => {
+		const { root, cwd, agentDir } = await makeSyntheticProject("gjc-sdk-project-inventory-empty-agent-");
+		const explicitDir = path.join(root, "explicit");
+		await fs.mkdir(explicitDir, { recursive: true });
+		await createPersistedSession(cwd, SessionManager.managedDestination(cwd, agentDir), ["managed session"]);
+		await expect(listEmbeddedProjectSessions({ cwd, agentDir: "", directory: explicitDir })).rejects.toThrow(
+			"explicit agent directory",
+		);
+	});
+
 	it("leaves nonexistent inventory paths unchanged when reading", async () => {
 		const root = await tempDirs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-project-inventory-missing-"));
 		const cwd = path.join(root, "project");
@@ -315,6 +325,27 @@ describe("forkEmbeddedSession", () => {
 			expect((await fs.readdir(directory)).filter(file => file.endsWith(".jsonl"))).toHaveLength(1);
 		},
 	);
+
+	it("reports destination setup failure before publication as retryable", async () => {
+		const { root, cwd } = await makeSyntheticProject("gjc-fork-prepublication-");
+		const source = await createBranchedSource(cwd, path.join(root, "source"));
+		const original = await Bun.file(source.file).text();
+		const destination = path.join(root, "missing-parent", "fork-destination");
+		const result = forkEmbeddedSession({ cwd, directory: destination, file: source.file });
+		await expect(result).rejects.not.toBeInstanceOf(EmbeddedForkOutcomeUnknownError);
+		await expect(result).rejects.toThrow("before publication");
+		await expect(result).rejects.toMatchObject({ cause: { code: "ENOENT" } });
+		expect(await Bun.file(source.file).text()).toBe(original);
+		await expect(fs.access(destination)).rejects.toMatchObject({ code: "ENOENT" });
+		await fs.mkdir(path.dirname(destination), { recursive: true });
+		const forked = await forkEmbeddedSession({ cwd, directory: destination, file: source.file });
+		try {
+			expectForkedTranscript(forked, source);
+		} finally {
+			await closeManagerStrict(forked);
+		}
+		expect(await Bun.file(source.file).text()).toBe(original);
+	});
 
 	it("rejects an invalid capture without creating a destination", async () => {
 		const { root, cwd } = await makeSyntheticProject("gjc-sdk-project-fork-invalid-");
