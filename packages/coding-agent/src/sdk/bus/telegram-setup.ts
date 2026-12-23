@@ -332,6 +332,15 @@ async function ensureOwnLegacyLeaseDir(dir: string, uid: number): Promise<string
  * (including EACCES from an unreadable directory) fails closed: we cannot acquire
  * or observe a legacy lock through a directory we do not own and cannot inspect,
  * and skipping it could let a pre-upgrade client poll concurrently.
+ *
+ * Pre-upgrade releases created the legacy directory mode 0700. When that
+ * directory belongs to another uid, this client cannot search it to lstat the
+ * known lock path and gets EACCES. We cannot distinguish an empty 0700 foreign
+ * directory from an active pre-upgrade lock without its owner's cooperation, so
+ * this is an intentional fail-closed availability tradeoff. The compatible
+ * coordination path is for the owning uid to run the current client (which
+ * normalizes its own legacy directory to 0711) or remove the stale directory;
+ * the error below states that remediation.
  */
 async function resolveLegacyTelegramSetupLeaseDir(lockName: string): Promise<string | undefined> {
 	const uid = process.getuid?.();
@@ -358,7 +367,7 @@ async function resolveLegacyTelegramSetupLeaseDir(lockName: string): Promise<str
 	} catch (error) {
 		if (!hasErrnoCode(error, "ENOENT")) {
 			throw new Error(
-				`Telegram setup lease directory ${legacyDir} is owned by another user and cannot be inspected for a legacy setup lock.`,
+				`Telegram setup lease directory ${legacyDir} is owned by another user and cannot be inspected for a legacy setup lock. The owning user must run the current gjc version (which normalizes the legacy lease directory to 0711) or remove the stale legacy directory.`,
 				{ cause: error },
 			);
 		}
