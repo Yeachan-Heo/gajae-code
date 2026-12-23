@@ -373,6 +373,63 @@ test("an ACP parent grant delegates subsession in the signed allowlist for a dep
 	}
 });
 
+test("a resumed hosted child with durable spawn provenance cannot enroll as an ACP root", async () => {
+	using temp = TempDir.createSync("@gjc-acp-resumed-hosted-child-");
+	const cwd = temp.path();
+	const agentDir = path.join(cwd, "agent");
+	await fs.mkdir(agentDir, { recursive: true });
+	const auth = await AuthStorage.create(getAgentDbPath(agentDir));
+	await auth.set("anthropic", { type: "api_key", key: "persisted-acp-resumed-hosted" });
+	auth.close();
+	const settings = Settings.isolated({ "compaction.enabled": false });
+	const manager = SessionManager.inMemory(cwd);
+	const header = manager.getHeader();
+	if (!header) throw new Error("Expected in-memory session header");
+	header.spawnProvenance = {
+		version: 1,
+		relationId: "relation-resumed-hosted-child",
+		parentSessionId: "root-session",
+		rootSessionId: "root-session",
+		childSessionId: manager.getSessionId(),
+		createdAt: Date.now(),
+		workspace: { cwd, worktreeRoot: null },
+	};
+	const grants: ParentCapabilityGrant[] = [];
+	const createGrant = parentCapability.createParentCapabilityGrant;
+	const grantSpy = spyOn(parentCapability, "createParentCapabilityGrant").mockImplementation(async (...args) => {
+		const grant = await createGrant(...args);
+		grants.push(grant);
+		return grant;
+	});
+	let session: AgentSession | undefined;
+	try {
+		const created = await createLifecycleAgentSession({
+			cwd,
+			agentDir,
+			settings,
+			sessionManager: manager,
+			model: bundledModel,
+			parentSurface: "acp",
+			allowPersistedChildren: true,
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableLsp: false,
+			toolNames: ["read", "write", "bash", "subsession"],
+		});
+		if ("failure" in created) throw new Error(`Lifecycle construction failed: ${created.failure.message}`);
+		session = created.session;
+		expect(grants).toHaveLength(0);
+		expect(session.getActiveToolNames()).not.toContain("subsession");
+	} finally {
+		grantSpy.mockRestore();
+		await session?.dispose();
+		await settings.close();
+	}
+});
+
 test("an ACP parent omits client-routed tools from the hosted child allowlist", async () => {
 	using temp = TempDir.createSync("@gjc-acp-parent-client-routes-");
 	const cwd = temp.path();

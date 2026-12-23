@@ -225,8 +225,13 @@ export class RouterSubsessionParentAuthority implements SubsessionParentAuthorit
 			const attachment = this.router.pinnedAttachment(pin);
 			if (!attachment) throw new SubsessionError("unavailable", "The exact child host is not attached.");
 			return new RouterSubsessionChild(this.connection, this.router, attachment, pin, initialTurn, relation);
-		} catch {
-			return lifecycleChild(cwd);
+		} catch (error) {
+			if (signal?.aborted) return lifecycleChild(cwd);
+			if (error instanceof SubsessionError && error.code === "uncertain") throw error;
+			throw new SubsessionError(
+				"uncertain",
+				"The admitted child is not verified as attached; retry the same request to reconcile.",
+			);
 		}
 	}
 }
@@ -545,11 +550,18 @@ class RouterSubsessionChild implements SubsessionChild {
 		const more = offset < pending.entries.length || pending.remote !== undefined;
 		let cursor: string | undefined;
 		if (more) {
-			if (this.#cursors.size >= 256) throw new SubsessionError("capacity", "Child transcript cursor limit reached.");
+			const consumedCursor = input.cursor;
+			const reusesConsumedCursor = consumedCursor !== undefined && this.#cursors.has(consumedCursor);
+			if (!reusesConsumedCursor && this.#cursors.size >= 256)
+				throw new SubsessionError("capacity", "Child transcript cursor limit reached.");
 			cursor = randomUUID();
+			// Reuse the consumed slot at capacity only after the next page was fetched
+			// successfully; a failed fetch above leaves the consumed cursor intact.
+			if (reusesConsumedCursor) this.#cursors.delete(consumedCursor);
 			this.#cursors.set(cursor, { ...pending, entries: pending.entries.slice(offset) });
 		}
-		if (input.cursor !== undefined) this.#cursors.delete(input.cursor);
+		if (input.cursor !== undefined && this.#cursors.has(input.cursor) && input.cursor !== cursor)
+			this.#cursors.delete(input.cursor);
 		return { entries, ...(cursor ? { cursor } : {}), truncated: more || pending.truncated, retentionGap: false };
 	}
 	assertCurrent(): void {

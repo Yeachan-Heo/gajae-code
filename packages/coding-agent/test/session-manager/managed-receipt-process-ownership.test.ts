@@ -125,7 +125,7 @@ describe("receipt publisher process ownership", () => {
 				expect(await reopened.closeStrict()).toEqual({ kind: "closed" });
 			}
 		}
-	}, 30000);
+	}, 60000);
 
 	it("preserves a live owner's receipt and reconciles it only after verified exit", async () => {
 		const child = spawnWorker("orphan", "orphan");

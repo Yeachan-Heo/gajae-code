@@ -496,6 +496,44 @@ describe("attached session model", () => {
 		await second.stop();
 	});
 
+	test("stale turn status response cannot clear a newer active turn", async () => {
+		const transport = new FakeTransport();
+		const delayedA = Promise.withResolvers<Record<string, unknown>>();
+		transport.queryHandler = (query, input) => {
+			if (query === "turn.result" && input.commandId === "cmd-key-a" && input.turnId === "turn-key-a") {
+				return delayedA.promise;
+			}
+			return undefined;
+		};
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			controlMode: true,
+			transport,
+		});
+		await attached.start();
+		attached.receiveAttachment(7, false);
+		await attached.prompt(attached.handle, "first", "key-a");
+		attached.ingestFrame(
+			frame("agent_start", 7, undefined, {}, { commandId: "cmd-key-a", turnId: "turn-key-a" }),
+			7,
+			true,
+		);
+		await waitFor(() =>
+			transport.queries.some(call => call.query === "turn.result" && call.input.turnId === "turn-key-a"),
+		);
+		await attached.prompt(attached.handle, "second", "key-b");
+		delayedA.resolve({ ok: true, result: { status: "terminal_ok" } });
+		await flush();
+		expect(attached.running).toBe(true);
+		expect(await attached.result(attached.handle, attached.target.turn)).toEqual({ status: "in_flight" });
+		await attached.steer(attached.handle, attached.target.turn, "keep steering", "steer-b");
+		const steer = transport.controls.findLast(call => call.operation === "turn.steer");
+		expect(steer?.input.expectedSdkRunToken).toBe("cmd-key-b:turn-key-b");
+		await attached.stop();
+	});
+
 	test("gate answers are exactly-once under duplicate presses and reuse one idempotency key on ambiguous retry", async () => {
 		const gate = {
 			gate_id: "gate-1",

@@ -1,7 +1,7 @@
 import { beforeAll, expect, test } from "bun:test";
 import type { AgentEvent } from "@gajae-code/agent-core";
 import { type MouseEvent, visibleWidth } from "@gajae-code/tui";
-import { formatAttachCommand } from "../src/modes/attach-command";
+import { formatAttachCommand, formatAttachCommandAffordance } from "../src/modes/attach-command";
 import type { JobsOverlayController } from "../src/modes/components/jobs-overlay";
 import { SessionHub } from "../src/modes/components/session-hub";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
@@ -503,9 +503,18 @@ test("attach command quoting preserves an agent directory with spaces and quotes
 	}
 });
 
-test("windows attach commands quote with PowerShell rules", () => {
+test("windows attach commands default to cmd.exe quoting and offer PowerShell quoting", () => {
 	expect(formatAttachCommand("alpha", "C:\\Users\\O'Brien\\gjc agent", "win32")).toBe(
+		'gjc attach alpha --agent-dir "C:\\Users\\O\'Brien\\gjc agent"',
+	);
+	expect(formatAttachCommand("alpha", "C:\\Users\\O'Brien\\gjc agent", "win32", "powershell")).toBe(
 		"gjc attach 'alpha' --agent-dir 'C:\\Users\\O''Brien\\gjc agent'",
+	);
+	expect(formatAttachCommandAffordance('gjc attach alpha --agent-dir "C:\\gjc agent"', "win32")).toBe(
+		'cmd.exe: gjc attach alpha --agent-dir "C:\\gjc agent"',
+	);
+	expect(formatAttachCommand("alpha", "C:\\Users\\%USERNAME%\\gjc%PATH%", "win32")).toBe(
+		'gjc attach alpha --agent-dir "C:\\Users\\%%cd:~,%USERNAME%%cd:~,%\\gjc%%cd:~,%PATH%%cd:~,%"',
 	);
 });
 

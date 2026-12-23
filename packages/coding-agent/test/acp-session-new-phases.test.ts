@@ -133,6 +133,7 @@ async function createFixture(attachFails: boolean): Promise<Fixture> {
 		filtersEmbeddedLaunchEnv: 1,
 		exitReceipts: 1,
 		acpParentEnrollment: 1,
+		subsessions: 1,
 		ownerId: "new-phases-owner",
 		pid: process.pid,
 		host: "127.0.0.1",

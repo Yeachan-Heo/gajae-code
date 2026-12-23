@@ -3474,6 +3474,43 @@ describe("Broker spawn close and orphan reaper", () => {
 		return childId;
 	}
 
+	it("refuses ordinary spawn on Darwin without tmux before writing a durable claim", async () => {
+		const agentDir = await temp();
+		let launches = 0;
+		const broker = new Broker({
+			agentDir,
+			masterCapabilityVerifier: verifier,
+			spawnSubstrateProvider: createSpawnSubstrateProvider({
+				platform: "darwin",
+				selectMultiplexer: () => "none",
+				startHeadless: () => {
+					launches++;
+					return { pid: 996, terminate() {} };
+				},
+			}),
+			spawnPromptLayer: promptLayer,
+		});
+		await broker.start();
+		try {
+			const response = await broker.handleRequest(
+				"session.spawn",
+				{ ...spawnInput(), cwd: agentDir },
+				"darwin-no-tmux-key",
+			);
+			expect(response).toMatchObject({
+				ok: false,
+				error: { code: "substrate_unavailable", message: expect.stringContaining("require tmux") },
+			});
+			expect(launches).toBe(0);
+			const store = new SpawnAuthorityStore(agentDir, await getBrokerIdentityKey(agentDir));
+			await store.open();
+			expect(store.claims()).toEqual([]);
+		} finally {
+			await broker.stop();
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
+
 	it("launches after dropping unsupported broker-inherited environment entries", async () => {
 		const agentDir = await temp();
 		let launchEnvironment: NodeJS.ProcessEnv | undefined;
@@ -3482,7 +3519,7 @@ describe("Broker spawn close and orphan reaper", () => {
 			agentDir,
 			masterCapabilityVerifier: verifier,
 			spawnSubstrateProvider: createSpawnSubstrateProvider({
-				platform: "darwin",
+				platform: "linux",
 				selectMultiplexer: () => "none",
 				startHeadless: (_spec, environment) => {
 					launchEnvironment = environment;
@@ -4164,7 +4201,7 @@ describe("Broker spawn close and orphan reaper", () => {
 	type HeadlessHost = { alive: boolean; signals: string[]; dieAfterReads?: number };
 	function exactHeadlessProvider(host: HeadlessHost) {
 		const exact = createSpawnSubstrateProvider({
-			platform: "darwin",
+			platform: "linux",
 			selectMultiplexer: () => "none",
 			startHeadless: () => ({ pid: 996, terminate() {} }),
 			processIncarnation: pid => {
