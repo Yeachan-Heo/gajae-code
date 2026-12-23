@@ -29,10 +29,29 @@ function renderedLines(component: { render(width: number): string[] }): string[]
 	return component.render(240).map(stripAnsi);
 }
 
+function activeTabLabels(selector: ModelSelectorComponent): string[] {
+	const readActiveTab = (): string => {
+		const match = renderedLines(selector)
+			.join("\n")
+			.match(/Session model · ([^·\n]+)/);
+		if (!match?.[1]) throw new Error("Expected an active model-selector tab label");
+		return match[1];
+	};
+	const initial = readActiveTab();
+	const labels = [initial];
+	for (let index = 0; index < 32; index++) {
+		selector.handleInput("\t");
+		const label = readActiveTab();
+		if (label === initial) return labels;
+		labels.push(label);
+	}
+	throw new Error("Model-selector tabs did not cycle back to the initial tab");
+}
+
 function modelRows(selector: ModelSelectorComponent, models: readonly Model[]): string[] {
 	const keys = models.map(candidate => `${candidate.provider}/${candidate.id}`).sort((a, b) => b.length - a.length);
 	return renderedLines(selector).flatMap(line => {
-		const normalized = line.trimStart().replace(/^❯\s+/, "");
+		const normalized = line.trimStart().replace(/^[›❯]\s+/, "");
 		const key = keys.find(candidate => normalized.startsWith(candidate));
 		return key ? [key] : [];
 	});
@@ -41,7 +60,7 @@ function modelRows(selector: ModelSelectorComponent, models: readonly Model[]): 
 function oauthRows(selector: OAuthSelectorComponent): string[] {
 	const providers = getOAuthProviders().sort((left, right) => right.name.length - left.name.length);
 	return renderedLines(selector).flatMap(line => {
-		const normalized = line.trimStart().replace(/^❯\s+/, "");
+		const normalized = line.trimStart().replace(/^[›❯]\s+/, "");
 		const provider = providers.find(candidate => normalized.startsWith(candidate.name));
 		return provider ? [provider.id] : [];
 	});
@@ -97,6 +116,7 @@ function createModelRegistry(options: {
 		getAll: () => [...options.models],
 		hasConfiguredProviderAuth,
 		getDiscoverableProviders: () => [...(options.discoverableProviders ?? [])],
+		getProviderDiscoveryState: () => undefined,
 		getCanonicalModels: () => [],
 		getCanonicalModelSelections: () => [],
 		resolveCanonicalModel: () => undefined,
@@ -208,13 +228,12 @@ describe("/model provider ranking surface", () => {
 		});
 
 		const rows = modelRows(selector, [defaultModel, mruModel, configuredModel]);
-		const rendered = renderedLines(selector).join("\n");
 		expect(rows).toEqual([
 			`${defaultModel.provider}/${defaultModel.id}`,
 			`${mruModel.provider}/${mruModel.id}`,
 			`${configuredModel.provider}/${configuredModel.id}`,
 		]);
-		expect(rendered.indexOf("ALL")).toBeLessThan(rendered.indexOf("CANONICAL"));
+		expect(activeTabLabels(selector).slice(0, 2)).toEqual(["ALL", "CANONICAL"]);
 		selector.dispose();
 	});
 
@@ -231,13 +250,19 @@ describe("/model provider ranking surface", () => {
 		const selector = await createModelSelector([famousModel, invalidModel, configuredModel], { registry });
 
 		const rows = modelRows(selector, [configuredModel, invalidModel, famousModel]);
-		const rendered = renderedLines(selector).join("\n");
 		expect(rows).toEqual([
 			`${configuredModel.provider}/${configuredModel.id}`,
 			`${invalidModel.provider}/${invalidModel.id}`,
 			`${famousModel.provider}/${famousModel.id}`,
 		]);
-		expect(rendered.indexOf("CONFIGURED-DISCOVERY")).toBeLessThan(rendered.indexOf("ANTHROPIC"));
+		expect(activeTabLabels(selector)).toEqual([
+			"ALL",
+			"CANONICAL",
+			"CONFIGURED DISCOVERY",
+			"CONFIGURED PROVIDER",
+			"INVALID PROVIDER",
+			"ANTHROPIC",
+		]);
 		selector.dispose();
 	});
 

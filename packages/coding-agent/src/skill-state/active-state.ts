@@ -741,13 +741,13 @@ export interface ReadVisibleSkillActiveStateOptions {
 	bypassCache?: boolean;
 }
 
-interface ActiveStateStatSignature {
+export interface ActiveStateStatSignature {
 	path: string;
 	mtimeMs: number;
 	size: number;
 }
 
-interface ActiveStateSignature {
+export interface ActiveStateSignature {
 	sessionPath: ActiveStateStatSignature | null;
 	activeDir: ActiveStateStatSignature | null;
 	activeEntries: ActiveStateStatSignature[];
@@ -774,7 +774,7 @@ async function statSignature(filePath: string): Promise<ActiveStateStatSignature
 	}
 }
 
-function signaturesEqual(a: ActiveStateSignature, b: ActiveStateSignature): boolean {
+export function activeStateSignaturesEqual(a: ActiveStateSignature, b: ActiveStateSignature): boolean {
 	const statEqual = (left: ActiveStateStatSignature | null, right: ActiveStateStatSignature | null): boolean =>
 		left === right ||
 		(Boolean(left) &&
@@ -1026,7 +1026,7 @@ export async function readVisibleSkillActiveState(
 	const signature = await computeActiveStateSignature(resolvedCwd, resolvedSessionId);
 	if (
 		cached &&
-		signaturesEqual(cached.signature, signature) &&
+		activeStateSignaturesEqual(cached.signature, signature) &&
 		(tier === "hud" || now - cached.cachedAtMs < SECURITY_VISIBLE_STATE_TTL_MS)
 	) {
 		return cached.value;

@@ -1,0 +1,4 @@
+### Fixed
+
+- `gjc -p` now captures an unowned baseline-to-snapshot worktree delta before session teardown when the run ends on exhausted HTTP 429 retries, so benchmark callers receive the partial edits instead of an empty patch while the 429 failure status is preserved. The artifact explicitly identifies this attribution and is not proof of per-run edit provenance; external edits made between baseline capture and collection may be included.
+- Collection enforces the per-file and aggregate untracked snapshot budgets before reading, returning an explicit collection failure for oversized new or grown files. Default Windows artifacts get a verified current-user-only DACL and fail closed when privacy cannot be established. Guessed read-only shell-command paths no longer become required recovery scopes.

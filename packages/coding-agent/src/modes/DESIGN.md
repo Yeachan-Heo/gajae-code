@@ -1,14 +1,41 @@
 # Modes TUI design system
 
-## Model role editor — existing design system
+## Model browser
 
-Extend the preset landing with a keyboard-only Roles panel. Accent and `>`
-mark focus, indentation and retry numbers convey order without color. Keep
-effort aligned right and collapse the sidebar into a heading at narrow widths.
-Use cell truncation, a scrolling window and explicit Auto, empty, saving and
-error text. Enter moves focus into the searchable provider catalog; Escape
-returns one level without writing. Comparison stays inline, without motion.
-Exercise these states in the role editor and picker test harnesses.
+Existing design system: keep the composer borders, preset landing, shared Input
+and GJC role badges. `/model` starts focused on the Roles list. At 90 cells
+and above, Left focuses Browse, Up/Down preview categories and providers,
+and Right or Enter returns to the content without applying a selection.
+Show one navigation cursor; emphasize the active category in bold when the
+list owns focus. Tab and Shift+Tab follow the displayed order, including
+Presets. Keep the target role and slot above the model picker. Use the same inverted
+role badges in Roles and All models, reserving 11 cells in the Roles table.
+Keep badge colors stable on selection; accent the cursor and model ID,
+dim the provider and effort, and use warning text for billing labels. Presets and F2 share the grouped preset catalog.
+Use normal foreground for available entries, dim for unavailable entries,
+and retain status markers on focus. Keep the frame height stable across
+categories, window each pane independently and pad short lists. Recompute
+the row budget on terminal resize; prioritize focused rows over extra hints.
+Enter drills into search for that role, Esc restores the cursor, and F2
+opens presets. Role rows support inline editing without a separate full-screen
+editor: `f` appends a fallback shown as indented `retry N`/`alt N` rows, `t`
+cycles that row's thinking effort, `x` clears the row or chain, `[`/`]` reorder
+retries or cycle order, `c` toggles text-role cycle membership, `l` cycles the
+compaction limit, and `n` names a new role. The footer displays `Cycle:` and
+`Compaction:`; image rows explain availability-only alternatives. Each edit
+commits atomically (with a `Saving…` notice and an error notice on failure), and
+Esc cancels the current picker or name entry without changing settings.
+`/modelpreset` uses the compact hook selector for saved
+names only, without the F2 catalog or preview, and is unavailable over ACP. Tab
+opens the browser from F2. At 90 cells the assignment browser pairs a windowed
+provider rail with search, results and selected model details. The picker
+supports Ctrl+V image-input and Ctrl+R reasoning filters, Ctrl+P pinned
+comparison, and catalog cost/context plus session tok/s details. Below that
+width and for session switches, show the current scope above search instead.
+Use accent and a cursor for selection, a separate current marker, muted context
+metadata and explicit no-results copy. Truncate long rows by cell width. No
+animation or new theme tokens. Keep preset confirmation, billing notices and
+thinking menus in their existing flows; browsing never saves an assignment.
 
 ## Live subagent session focus
 

@@ -318,6 +318,7 @@ describe("/provider preset CLI surface", () => {
 			"alibaba-token-plan",
 			"minimax",
 			"minimax-cn",
+			"aigrow",
 			"airub",
 			"atlara",
 			"bf16",
@@ -338,6 +339,7 @@ describe("/provider preset CLI surface", () => {
 			"teamorouter",
 			"uberllm",
 			"worldrouter",
+			"xindu",
 		]);
 	});
 });

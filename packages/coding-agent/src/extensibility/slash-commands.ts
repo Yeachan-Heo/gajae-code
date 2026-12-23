@@ -1,5 +1,6 @@
 import type { AutocompleteItem } from "@gajae-code/tui";
 import { parseFrontmatter, prompt, sanitizeDisplayLine } from "@gajae-code/utils";
+import type { LoadOptions } from "../capability";
 import { slashCommandCapability } from "../capability/slash-command";
 import { appendInlineArgsFallback, templateUsesInlineArgPlaceholders } from "../config/prompt-templates";
 import type { SlashCommand } from "../discovery";
@@ -230,6 +231,12 @@ function parseCommandTemplate(
 export interface LoadSlashCommandsOptions {
 	/** Working directory for project-local commands. Default: getProjectDir() */
 	cwd?: string;
+	/** Agent config directory for user-level commands. Default: getAgentDir() */
+	agentDir?: LoadOptions["agentDir"];
+	/** Session settings whose provider policy applies to this load. */
+	settings?: LoadOptions["settings"];
+	/** Load project-level commands from `cwd` and its ancestors. Default: true */
+	includeProject?: boolean;
 }
 
 /**
@@ -237,7 +244,12 @@ export interface LoadSlashCommandsOptions {
  * Loads from all registered providers (builtin, user, project).
  */
 export async function loadSlashCommands(options: LoadSlashCommandsOptions = {}): Promise<FileSlashCommand[]> {
-	const result = await loadCapability<SlashCommand>(slashCommandCapability.id, { cwd: options.cwd });
+	const result = await loadCapability<SlashCommand>(slashCommandCapability.id, {
+		cwd: options.cwd,
+		agentDir: options.agentDir,
+		settings: options.settings,
+		excludeProjectLevel: options.includeProject === false,
+	});
 
 	const fileCommands: FileSlashCommand[] = [];
 	for (const cmd of result.items) {

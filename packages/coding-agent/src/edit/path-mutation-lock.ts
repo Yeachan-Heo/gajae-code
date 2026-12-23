@@ -14,6 +14,7 @@
  */
 import * as path from "node:path";
 import { type FileLockOptions, withFileLock } from "../config/file-lock";
+import { getActiveWorkspaceConfinement } from "../tools/path-utils";
 
 type AsyncMutex = {
 	acquire(): Promise<() => void>;
@@ -95,7 +96,10 @@ export async function withEditPathMutation<T>(
 	const unique = [...new Set(absolutePaths.map(entry => path.resolve(entry)))].sort();
 	if (unique.length === 0) return fn();
 
-	const crossProcess = options.crossProcess !== false;
+	// The durable lock creates, stamps, and reaps `<path>.lock` entries by pathname from
+	// the host, so a confined edit locks in-process only: a parent swapped for an outside
+	// symlink after the tool's path check would otherwise put lock files outside the root.
+	const crossProcess = options.crossProcess !== false && getActiveWorkspaceConfinement() === undefined;
 	const fileLock = { ...DEFAULT_CROSS_PROCESS_LOCK, ...options.fileLock };
 
 	const runAt = async (index: number): Promise<T> => {
