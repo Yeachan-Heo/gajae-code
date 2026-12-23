@@ -1385,6 +1385,8 @@ interface SessionRuntime {
 	disposeGateEmitterListener: () => void;
 	/** Deregisters this session's job-fold listener (`bash_folded`). */
 	disposeFoldListener: () => void;
+	/** Deregisters this session's synchronous notice observer for awaited-hold generations. */
+	disposeSessionEvent: () => void;
 	/** Aborts and fences side turns while notification delivery is disabled. */
 	disableEphemeralTurns: () => void;
 	waitForGateResolutionQuiescence: () => Promise<void>;
@@ -1433,6 +1435,8 @@ interface SessionRuntime {
 	pendingPromptCorrelationsBySdkRunToken: Map<string, { commandId: string; turnId: string }>;
 	/** Identity bound to the agent lifecycle currently in flight. */
 	activePromptCorrelation?: { commandId: string; turnId: string };
+	/** Monotonic awaited-hold boundary generation for the active turn. */
+	awaitedHoldGeneration: number;
 	/** Bind a start, or transfer its exact continuing lifecycle to a new Agent run. */
 	bindPromptLifecycle: (
 		correlation: { commandId: string; turnId: string },
@@ -2786,6 +2790,10 @@ function sdkControlSurface(
 		// authorized (`TerminalAbortInput.operator`, which a public SDK caller cannot grant):
 		// it addresses the session's active turn, not the requesting connection's own prompt.
 		operatorAuthorized?: boolean,
+		// Optional conditions bound at effect admission. A mismatch returns no_effect
+		// without stopping the current turn or cancelling pending preflights.
+		expectedTurnId?: string,
+		expectedHoldGeneration?: number,
 	) => Promise<
 		| {
 				ok: true;
@@ -3447,6 +3455,10 @@ function sdkControlSurface(
 				// Broker-authorized operator authority is the one case where the abort
 				// addresses a turn another connection submitted (see the parameter note).
 				input.operator === true,
+				// Conditional terminal abort: bind the effect to the active turn and
+				// awaited-hold generation observed when the request was issued.
+				input.expectedTurnId,
+				input.expectedHoldGeneration,
 			);
 			// Preflight cancellation happens ONLY for a NEWLY ADMITTED abort,
 			// after the durable admission/replay decision inside
@@ -5085,6 +5097,9 @@ export function createNotificationsExtension(
 		} catch {}
 		try {
 			rt.disposeFoldListener();
+		} catch {}
+		try {
+			rt.disposeSessionEvent();
 		} catch {}
 		rt.gatePresentations?.dispose();
 		try {
@@ -6921,8 +6936,10 @@ export function createNotificationsExtension(
 			if (
 				runtime?.activePromptCorrelation?.commandId === correlation.commandId &&
 				runtime.activePromptCorrelation.turnId === correlation.turnId
-			)
+			) {
 				runtime.activePromptCorrelation = undefined;
+				runtime.awaitedHoldGeneration = 0;
+			}
 		};
 		const bindPromptExecutionHandle = (
 			correlation: { commandId: string; turnId: string },
@@ -7455,8 +7472,10 @@ export function createNotificationsExtension(
 			if (
 				runtime?.activePromptCorrelation?.commandId === correlation.commandId &&
 				runtime.activePromptCorrelation.turnId === correlation.turnId
-			)
+			) {
 				runtime.activePromptCorrelation = undefined;
+				runtime.awaitedHoldGeneration = 0;
+			}
 			await emitPromptFailure(correlation, error);
 		};
 		const recordQueuedRunStartFailure = (
@@ -7614,6 +7633,8 @@ export function createNotificationsExtension(
 				preflightCancel,
 				noOtherConnectionPreflights,
 				operatorAuthorized = false,
+				expectedTurnId?: string,
+				expectedHoldGeneration?: number,
 			) => {
 				// Capture the steering snapshot at ADMISSION (before the durable
 				// marker transaction): client steering admitted while the abort
@@ -7640,6 +7661,14 @@ export function createNotificationsExtension(
 						resumeOnOwnedCompletion: scope === "turn",
 						reason,
 					});
+				const conditionalIdentityMismatch = (): boolean => {
+					const activeTurnId = runtime?.activePromptCorrelation?.turnId;
+					return (
+						(expectedTurnId !== undefined && activeTurnId !== expectedTurnId) ||
+						(expectedHoldGeneration !== undefined &&
+							(runtime?.awaitedHoldGeneration ?? 0) !== expectedHoldGeneration)
+					);
+				};
 				// Terminal abort stops the root turn through the same durable
 				// terminalization as ordinary client cancel, then verifies the
 				// terminal actually landed before claiming "stopped". The fence
@@ -7672,7 +7701,14 @@ export function createNotificationsExtension(
 					: undefined;
 				const inputHash = crypto
 					.createHash("sha256")
-					.update(JSON.stringify({ mode: "terminal", scope }))
+					.update(
+						JSON.stringify({
+							mode: "terminal",
+							scope,
+							...(expectedTurnId !== undefined ? { expectedTurnId } : {}),
+							...(expectedHoldGeneration !== undefined ? { expectedHoldGeneration } : {}),
+						}),
+					)
 					.digest("hex");
 				if (keyHash) {
 					const existing = durableStore.snapshotTerminalScopes().find(s => s.idempotencyKeyHash === keyHash);
@@ -7978,6 +8014,92 @@ export function createNotificationsExtension(
 						return "failed";
 					}
 				};
+				/** Persist and return the definitive conditional no-effect result (never stops work). */
+				const settleConditionalNoEffect = async () => {
+					const result = {
+						ok: true as const,
+						selection: scope,
+						turn: "no_effect" as const,
+						terminal: "terminal_no_effect" as const,
+					};
+					const responsePayloadHash = hashResult(result);
+					const replayPayloadHash = hashResult({
+						...result,
+						replay: {
+							responseState: "pending",
+							responsePayloadHash,
+							terminalPublished: false,
+						},
+					});
+					if (!keyHash) return { ok: true as const, outcome: "no_effect" as const };
+					let replayRow: DurableTerminalScopeRecord | EvictedTerminalKeyEntry | undefined;
+					try {
+						await durableStore.transactTerminalState(state => {
+							const conflicting = state.scopes.find(s => s.idempotencyKeyHash === keyHash);
+							if (conflicting) {
+								if (conflicting.idempotencyInputHash !== inputHash)
+									throw new TerminalIdempotencyConflictError();
+								if (conflicting.turnDisposition !== "pending") {
+									replayRow = conflicting;
+									return { scopes: state.scopes, keys: state.keys };
+								}
+								return boundTerminalRetentionState(
+									state.keys,
+									state.scopes.map(scopeRecord =>
+										scopeRecord.idempotencyKeyHash === keyHash &&
+										scopeRecord.idempotencyInputHash === inputHash
+											? {
+													...scopeRecord,
+													turnDisposition: "no_effect_marker_failure" as const,
+													ownedWorkDisposition: "not_requested",
+													responsePayloadHash,
+													replayPayloadHash,
+													terminalAt: Date.now(),
+												}
+											: scopeRecord,
+									),
+								);
+							}
+							const tombstone = state.keys.find(s => s.keyHash === keyHash);
+							if (tombstone) {
+								if (tombstone.inputHash !== inputHash) throw new TerminalIdempotencyConflictError();
+								replayRow = tombstone;
+								return { scopes: state.scopes, keys: state.keys };
+							}
+							const preBound: DurableTerminalScopeRecord[] = [
+								...state.scopes,
+								{
+									selection: scope,
+									idempotencyKeyHash: keyHash,
+									idempotencyInputHash: inputHash,
+									turnDisposition: "no_effect_marker_failure",
+									ownedWorkDisposition: "not_requested",
+									automaticDeliveryDisposition: scope === "turn" ? "enabled" : "none",
+									resumeOnOwnedCompletion: scope === "turn",
+									turnContinuationFence: {
+										state: "retained",
+										abortedAttemptEpoch: 0,
+										blockedContinuationIds: [],
+										predecessorTombstones: [],
+										ownedCompletionPolicy: scope === "turn" ? "enabled" : "disabled",
+									},
+									responseState: "pending",
+									responsePayloadHash,
+									replayPayloadHash,
+									acceptedAt: Date.now(),
+								} satisfies DurableTerminalScopeRecord,
+							];
+							return boundTerminalRetentionState(state.keys, preBound);
+						});
+					} catch (error) {
+						if (error instanceof TerminalIdempotencyConflictError)
+							return { ok: false as const, reason: "conflict" as const };
+						logger.warn(`sdk: conditional terminal no-effect persistence failed: ${String(error)}`);
+						return { ok: false as const, reason: "reservation_failed" as const };
+					}
+					if (replayRow) return replayExisting(replayRow);
+					return { ok: true as const, outcome: "no_effect" as const };
+				};
 				const addresses = (submission: TerminalAbortSubmissionScope): boolean =>
 					terminalAbortAddressesSubmission({ connectionId, operatorAuthorized, submission });
 				let active = [...promptSubmissions.entries()].find(([, submission]) => addresses(submission));
@@ -8044,6 +8166,19 @@ export function createNotificationsExtension(
 						}
 					}
 					if (!active) {
+						// A stale conditional abort must not cancel pending preflights.
+						if (conditionalIdentityMismatch()) {
+							const no_active_turnResult = { ok: true as const, outcome: "no_active_turn" as const };
+							await finalizeNoEffectReservation(
+								hashResult({
+									ok: true,
+									selection: scope,
+									turn: "no_active_turn",
+									terminal: "terminal_no_effect",
+								}),
+							);
+							return no_active_turnResult;
+						}
 						// Close the remaining acceptance race: cancel the requester's
 						// preflights HERE, in the same synchronous region as the
 						// rescan (no await boundary between the scan and the cancel,
@@ -8148,6 +8283,19 @@ export function createNotificationsExtension(
 							);
 							return already_terminalResult;
 						}
+						// A stale conditional abort must not cancel pending preflights.
+						if (conditionalIdentityMismatch()) {
+							const no_active_turnResult = { ok: true as const, outcome: "no_active_turn" as const };
+							await finalizeNoEffectReservation(
+								hashResult({
+									ok: true,
+									selection: scope,
+									turn: "no_active_turn",
+									terminal: "terminal_no_effect",
+								}),
+							);
+							return no_active_turnResult;
+						}
 						if (currentSubmission.preflightAbort) {
 							try {
 								await currentSubmission.preflightAbort();
@@ -8208,6 +8356,7 @@ export function createNotificationsExtension(
 						return no_active_turnResult;
 					}
 				}
+				if (conditionalIdentityMismatch()) return await settleConditionalNoEffect();
 				// Plan ordered step 4: write the bounded INITIAL MARKER (key/input
 				// hashes, pending dispositions, publication false, response pending)
 				// BEFORE any fence/stop/event effect, so a crash between the stop
@@ -8341,6 +8490,10 @@ export function createNotificationsExtension(
 					}
 					return { ok: true as const, outcome: "no_effect_replay" as const, stored: storedRow };
 				}
+				// Re-check immediately before the destructive effect: an
+				// awaited-jobs resume or successor turn may have won while the
+				// durable marker was persisted.
+				if (conditionalIdentityMismatch()) return await settleConditionalNoEffect();
 				const captured: {
 					proof?: RunSettlementProof & {
 						terminalScope?: { scopeId: string; abortedAttemptEpoch: number; lineageIdHash: string };
@@ -9260,6 +9413,7 @@ export function createNotificationsExtension(
 			},
 			disposeGateEmitterListener: () => {},
 			disposeFoldListener: () => {},
+			disposeSessionEvent: () => {},
 			trackGateResolution,
 			waitForGateResolutionQuiescence: async () => {
 				await Promise.allSettled(inFlightGateResolutions);
@@ -9290,6 +9444,7 @@ export function createNotificationsExtension(
 			pendingPromptCorrelations,
 			pendingPromptCorrelationsBySdkRunToken,
 			activePromptCorrelation: undefined,
+			awaitedHoldGeneration: 0,
 			bindPromptLifecycle,
 			peekPromptPendingOutcome: correlation => {
 				const kind =
@@ -10400,6 +10555,19 @@ export function createNotificationsExtension(
 						reason: event.reason,
 					});
 				}) ?? (() => {});
+			// Track awaited-hold boundaries in producer order so a conditional
+			// terminal abort can detect an awaited-jobs resume that raced it.
+			activeRuntime.disposeSessionEvent =
+				ctx.onSessionEvent?.(event => {
+					if (!event || typeof event !== "object") return;
+					const notice = event as { type?: unknown; source?: unknown };
+					if (
+						notice.type === "notice" &&
+						(notice.source === "awaited-jobs-wait" || notice.source === "awaited-jobs-resume") &&
+						activeRuntime.activePromptCorrelation?.turnId !== undefined
+					)
+						activeRuntime.awaitedHoldGeneration += 1;
+				}) ?? (() => {});
 			finishStartup({ status: "started", runtime: initializedRuntime });
 			return { status: "started", runtime: initializedRuntime };
 		} catch (e) {
@@ -11083,7 +11251,9 @@ export function createNotificationsExtension(
 				: rt.pendingPromptCorrelations.shift());
 		if (sdkRunToken && correlation) rt.pendingPromptCorrelationsBySdkRunToken.delete(sdkRunToken);
 		const continuation = rt.activePromptCorrelation !== undefined;
+		const previousTurnId = rt.activePromptCorrelation?.turnId;
 		rt.activePromptCorrelation = correlation;
+		if (correlation?.turnId !== previousTurnId) rt.awaitedHoldGeneration = 0;
 		beginAgentWork(rt);
 		if (correlation)
 			rt.bindPromptLifecycle(correlation, ctx.getActivePromptHandle(), event.lifecycleScope, continuation);
@@ -11279,7 +11449,10 @@ export function createNotificationsExtension(
 			.reportActivity("idle")
 			.catch(error => logger.warn(`notifications: idle activity checkpoint failed: ${String(error)}`));
 		finishAgentWork(rt, event.stopReason === "paused");
-		if (rt.activePromptCorrelation === rootCorrelation) rt.activePromptCorrelation = undefined;
+		if (rt.activePromptCorrelation === rootCorrelation) {
+			rt.activePromptCorrelation = undefined;
+			rt.awaitedHoldGeneration = 0;
+		}
 		terminalizeInFlightTools(rt, id, event.stopReason === "cancelled" ? "cancelled" : "failed");
 		try {
 			pushSessionFrame(rt, { type: "activity", sessionId: id, state: "idle" });
