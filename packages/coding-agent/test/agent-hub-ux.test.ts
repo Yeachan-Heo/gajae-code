@@ -513,6 +513,9 @@ test("windows attach commands default to cmd.exe quoting and offer PowerShell qu
 	expect(formatAttachCommandAffordance('gjc attach alpha --agent-dir "C:\\gjc agent"', "win32")).toBe(
 		'cmd.exe: gjc attach alpha --agent-dir "C:\\gjc agent"',
 	);
+	expect(formatAttachCommand("alpha", "C:\\Users\\%USERNAME%\\gjc%PATH%", "win32")).toBe(
+		'gjc attach alpha --agent-dir "C:\\Users\\%%cd:~,%USERNAME%%cd:~,%\\gjc%%cd:~,%PATH%%cd:~,%"',
+	);
 });
 
 test("long CJK labels keep source and state badges inside narrow width", async () => {

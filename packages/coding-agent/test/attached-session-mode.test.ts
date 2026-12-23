@@ -23,6 +23,12 @@ async function waitFor(predicate: () => boolean, message = "Condition not reache
 class FakeTransport implements AttachedSessionTransport {
 	controls: Array<{ operation: string; input: Record<string, unknown>; options?: Record<string, unknown> }> = [];
 	operatorAborts: string[] = [];
+	operatorAbortOptions: Array<{ scope: string; options?: { idempotencyKey?: string; expectedSdkRunToken?: string } }> =
+		[];
+	operatorAbortHandler?: (
+		scope: string,
+		options?: { idempotencyKey?: string; expectedSdkRunToken?: string },
+	) => Promise<Record<string, unknown>> | Record<string, unknown>;
 	closeCalls = 0;
 	queries: string[] = [];
 	info: Record<string, unknown> = {
@@ -125,8 +131,13 @@ class FakeTransport implements AttachedSessionTransport {
 		}
 	}
 
-	async operatorAbort(scope: string): Promise<Record<string, unknown>> {
+	async operatorAbort(
+		scope: string,
+		options?: { idempotencyKey?: string; expectedSdkRunToken?: string },
+	): Promise<Record<string, unknown>> {
 		this.operatorAborts.push(scope);
+		this.operatorAbortOptions.push({ scope, options });
+		if (this.operatorAbortHandler) return await this.operatorAbortHandler(scope, options);
 		return { aborted: true, turn: "stopped" };
 	}
 
@@ -721,6 +732,111 @@ describe("attached session terminal mode", () => {
 		expect(cancelCtx.transport.operatorAborts).toEqual(["turn"]);
 		expect(cancelCtx.transport.closeCalls).toBe(0);
 		await cancelCtx.dispose();
+	});
+
+	test("reuses an unresolved cancellation key and turn binding until the abort resolves", async () => {
+		const ctx = await setup({ controlMode: true });
+		let calls = 0;
+		ctx.transport.operatorAbortHandler = () => {
+			calls += 1;
+			if (calls === 1) throw new AttachedSessionError("ambiguous", "Cancellation response was lost.");
+			return { aborted: true, turn: "stopped" };
+		};
+		try {
+			await ctx.attached.prompt(ctx.attached.handle, "first", "turn-a");
+			await expect(ctx.attached.cancelActiveTurn("turn")).rejects.toThrow("Cancellation response was lost.");
+			await ctx.attached.prompt(ctx.attached.handle, "second", "turn-b");
+			await ctx.attached.cancelActiveTurn("turn");
+			const attempts = ctx.transport.operatorAbortOptions;
+			expect(attempts).toHaveLength(2);
+			expect(attempts[0]?.options?.idempotencyKey).toBe(attempts[1]?.options?.idempotencyKey);
+			expect(attempts[0]?.options?.expectedSdkRunToken).toBe("cmd-turn-a:turn-turn-a");
+			expect(attempts[1]?.options?.expectedSdkRunToken).toBe("cmd-turn-a:turn-turn-a");
+			await ctx.attached.prompt(ctx.attached.handle, "third", "turn-c");
+			await ctx.attached.cancelActiveTurn("turn");
+			expect(attempts).toHaveLength(3);
+			expect(attempts[2]?.options?.idempotencyKey).not.toBe(attempts[1]?.options?.idempotencyKey);
+			expect(attempts[2]?.options?.expectedSdkRunToken).toBe("cmd-turn-c:turn-turn-c");
+		} finally {
+			await ctx.dispose();
+		}
+	});
+
+	test("offers Other and clarification responses for ask gates with listed choices", async () => {
+		const ctx = await setup({ controlMode: true });
+		const schema = {
+			type: "object",
+			properties: {
+				selected: { type: "array", items: { type: "string", enum: ["Option A", "Option B"] } },
+				other: { type: "boolean" },
+				custom: { type: "string" },
+				action: { type: "string", enum: ["answer", "clarify"] },
+				question: { type: "string" },
+			},
+			anyOf: [
+				{ type: "object", properties: { action: { const: "answer" } } },
+				{
+					type: "object",
+					properties: { other: { const: true }, custom: { type: "string" }, action: { const: "answer" } },
+				},
+				{ type: "object", properties: { action: { const: "clarify" }, question: { type: "string" } } },
+			],
+		};
+		const askGate = (gateId: string) => ({
+			gate_id: gateId,
+			tag: "pending",
+			stage: "ask",
+			kind: "question",
+			schema,
+			context: { title: "Pick one", prompt: "Which option?" },
+			options: [
+				{ label: "Option A", value: { selected: ["Option A"] } },
+				{ label: "Option B", value: { selected: ["Option B"] } },
+			],
+		});
+		try {
+			ctx.transport.gates = [askGate("gate-other")];
+			await ctx.attached.refreshPending();
+			ctx.keys("p");
+			expect(ctx.view()).toContain("Other (type your own)");
+			expect(ctx.view()).toContain("Clarify (ask a question)");
+			ctx.keys("\r");
+			ctx.keys("j");
+			ctx.keys("j");
+			ctx.keys("\r");
+			ctx.keys("my custom answer");
+			ctx.keys("\r");
+			await waitFor(() => ctx.transport.controls.some(call => call.operation === "workflow.gate_answer"));
+			expect(ctx.transport.controls.find(call => call.operation === "workflow.gate_answer")?.input).toMatchObject({
+				id: "gate-other",
+				response: { selected: [], other: true, custom: "my custom answer", action: "answer" },
+			});
+			await waitFor(() => ctx.attached.pendingCount === 0);
+			await flush();
+			ctx.transport.gates = [askGate("gate-clarify")];
+			await ctx.attached.refreshPending();
+			await waitFor(() => ctx.attached.pendingCount === 1);
+			ctx.keys("p");
+			expect(ctx.view()).toContain("Pick one");
+			ctx.keys("\r");
+			ctx.keys("j");
+			ctx.keys("j");
+			ctx.keys("j");
+			ctx.keys("\r");
+			ctx.keys("Which option is safest?");
+			ctx.keys("\r");
+			await waitFor(
+				() => ctx.transport.controls.filter(call => call.operation === "workflow.gate_answer").length === 2,
+			);
+			expect(
+				ctx.transport.controls.filter(call => call.operation === "workflow.gate_answer")[1]?.input,
+			).toMatchObject({
+				id: "gate-clarify",
+				response: { action: "clarify", question: "Which option is safest?" },
+			});
+		} finally {
+			await ctx.dispose();
+		}
 	});
 
 	test("keeps the attach terminal alive in a retrying state after a readiness timeout and recovers", async () => {
