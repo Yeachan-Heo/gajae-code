@@ -2049,6 +2049,7 @@ export class Settings implements NotificationSettingsReader {
 	/**
 	 * Apply runtime overrides (not persisted).
 	 * @param revision Internal ownership token, installed before synchronous publication.
+	 * @returns The publication snapshot captured before listeners run.
 	 */
 	override<P extends SettingPath>(
 		path: P,
@@ -2059,7 +2060,11 @@ export class Settings implements NotificationSettingsReader {
 			/** Explicit per-key ownership tokens restored with the value. */
 			entryRevisions?: ReadonlyMap<string, symbol>;
 		},
-	): void {
+	): {
+		revision: symbol;
+		value: SettingValue<P>;
+		entryRevisions: ReadonlyMap<string, symbol>;
+	} {
 		if (isNotificationSettingsPath(path)) throw new NotificationSettingsOverrideError(path);
 		const previous = this.get(path);
 		const clonedValue = structuredClone(value);
@@ -2079,7 +2084,13 @@ export class Settings implements NotificationSettingsReader {
 		this.#overrideRevisions.set(path, { generation: ++this.#runtimeGeneration, token: revision });
 		setByPath(this.#overrides, path.split("."), clonedValue);
 		this.#rebuildMerged();
+		const publication = {
+			revision,
+			value: structuredClone(clonedValue),
+			entryRevisions: new Map(nextEntries),
+		};
 		this.#publishSettingsChanges(new Map([[path, previous]]));
+		return publication;
 	}
 
 	/** Per-key ownership token for an override record, preserving tokens for inherited keys. */
