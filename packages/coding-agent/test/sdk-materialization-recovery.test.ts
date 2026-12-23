@@ -1335,80 +1335,94 @@ describe("SDK model-profile materialization recovery", () => {
 
 	for (const failure of ["corrupt-config", "lock-acquire"] as const) {
 		for (const surface of ["startup", "switch"] as const) {
-			it(`keeps the session usable without recording recovery when evidence acquisition fails (${failure}, ${surface})`, async () => {
-				const oldHead = model("old-head");
-				const oldFallback = model("old-fallback");
-				const newHead = model("new-head");
-				const newFallback = model("new-fallback");
-				const oldChain = [selector(oldHead), selector(oldFallback)];
-				const newChain = [selector(newHead), selector(newFallback)];
-				const { settings, configPath } = await loadDurableRecoverySettings();
-				let originalConfig: string | undefined;
-				try {
-					const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
-					const lockPath = durableConfigLockPath(configPath);
-					originalConfig = await Bun.file(configPath).text();
-					const targetBefore = await Bun.file(target.file).text();
-					let armed = false;
-					const armEvidenceFailure = async (): Promise<void> => {
-						if (failure === "corrupt-config") {
-							await Bun.write(configPath, "modelRoles: [broken\n");
-							return;
-						}
-						FileLockTestHooks.afterParentMkdir = async candidate => {
-							if (candidate === lockPath)
-								throw new Error("simulated materialization evidence lock acquisition failure");
-						};
-					};
-					let opened: AgentSession;
+			for (const chainStyle of ["single", "multi"] as const) {
+				it(`fails closed without publishing a provisional model when evidence acquisition fails (${failure}, ${surface}, ${chainStyle})`, async () => {
+					const oldHead = model("old-head");
+					const oldFallback = model("old-fallback");
+					const newHead = model("new-head");
+					const newFallback = model("new-fallback");
+					const oldChain =
+						chainStyle === "single" ? [selector(oldHead)] : [selector(oldHead), selector(oldFallback)];
+					const newChain =
+						chainStyle === "single" ? [selector(newHead)] : [selector(newHead), selector(newFallback)];
+					const { settings, configPath } = await loadDurableRecoverySettings();
+					let originalConfig: string | undefined;
 					try {
-						if (surface === "startup") {
-							const manager = await SessionManager.open(target.file);
-							opened = await createSdkSessionWithManager(manager, settings, {
-								extensions: [
-									async () => {
-										if (armed) return;
-										armed = true;
-										await armEvidenceFailure();
-									},
-								],
-							});
-							sessions.push(opened);
-						} else {
-							opened = await openRecoverySwitchSession(settings, oldHead);
-							const originalGetApiKey = modelRegistry.getApiKey.bind(modelRegistry);
-							const getApiKeySpy = vi
-								.spyOn(modelRegistry, "getApiKey")
-								.mockImplementation(async (candidate, sessionId, options) => {
-									const key = await originalGetApiKey(candidate, sessionId, options);
-									if (!armed) {
-										armed = true;
-										await armEvidenceFailure();
-									}
-									return key;
-								});
-							try {
-								expect(await opened.switchSession(target.file)).toBe(true);
-							} finally {
-								getApiKeySpy.mockRestore();
+						const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
+						const lockPath = durableConfigLockPath(configPath);
+						originalConfig = await Bun.file(configPath).text();
+						const targetBefore = await Bun.file(target.file).text();
+						let armed = false;
+						const armEvidenceFailure = async (): Promise<void> => {
+							if (failure === "corrupt-config") {
+								await Bun.write(configPath, "modelRoles: [broken\n");
+								return;
 							}
+							FileLockTestHooks.afterParentMkdir = async candidate => {
+								if (candidate === lockPath)
+									throw new Error("simulated materialization evidence lock acquisition failure");
+							};
+						};
+						let opened: AgentSession | undefined;
+						try {
+							if (surface === "startup") {
+								const manager = await SessionManager.open(target.file);
+								await expect(
+									createSdkSessionWithManager(manager, settings, {
+										extensions: [
+											async () => {
+												if (armed) return;
+												armed = true;
+												await armEvidenceFailure();
+											},
+										],
+									}),
+								).rejects.toThrow("could not be validated");
+							} else {
+								const switching = await openRecoverySwitchSession(settings, oldHead);
+								switching.setConfiguredModelChain("default", oldChain, "modelRoles");
+								opened = switching;
+								const originalGetApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+								const getApiKeySpy = vi
+									.spyOn(modelRegistry, "getApiKey")
+									.mockImplementation(async (candidate, sessionId, options) => {
+										const key = await originalGetApiKey(candidate, sessionId, options);
+										if (!armed) {
+											armed = true;
+											await armEvidenceFailure();
+										}
+										return key;
+									});
+								try {
+									await expect(switching.switchSession(target.file)).rejects.toThrow("could not be validated");
+								} finally {
+									getApiKeySpy.mockRestore();
+								}
+							}
+						} finally {
+							FileLockTestHooks.afterParentMkdir = undefined;
+						}
+						expect(armed).toBe(true);
+						expect(await Bun.file(target.file).text()).toBe(targetBefore);
+						if (opened) {
+							expect(opened.model?.id).toBe(oldHead.id);
+							expect(opened.getConfiguredModelChain("default")).toEqual(oldChain);
+							expect(requestedModels).toEqual([]);
+							if (originalConfig !== undefined) await Bun.write(configPath, originalConfig);
+							requestedModels = [];
+							await opened.prompt("usable after failed recovery evidence");
+							await opened.waitForIdle();
+							expect(requestedModels).toEqual([selector(oldHead)]);
+							expect(lastAssistantMessage(opened).stopReason).toBe("stop");
+						} else {
+							expect(requestedModels).toEqual([]);
 						}
 					} finally {
-						FileLockTestHooks.afterParentMkdir = undefined;
+						if (originalConfig !== undefined) await Bun.write(configPath, originalConfig);
+						await settings.close();
 					}
-					expect(armed).toBe(true);
-					expect(opened.model?.id).toBe(newHead.id);
-					expect(opened.getConfiguredModelChain("default")).toEqual(oldChain);
-					expect(await Bun.file(target.file).text()).toBe(targetBefore);
-					requestedModels = [];
-					await opened.prompt("usable after unavailable recovery evidence");
-					await opened.waitForIdle();
-					expect(lastAssistantMessage(opened).stopReason).toBe("stop");
-				} finally {
-					if (originalConfig !== undefined) await Bun.write(configPath, originalConfig);
-					await settings.close();
-				}
-			});
+				});
+			}
 		}
 	}
 
@@ -1805,6 +1819,90 @@ describe("SDK model-profile materialization recovery", () => {
 		expect(extensionRan).toBe(true);
 		expect(cold.model?.id).not.toBe(excludedHead.id);
 	});
+
+	for (const surface of ["startup", "switch"] as const) {
+		for (const externalWrite of [false, true] as const) {
+			it(`fails closed when enabledModels is narrowed during ${surface} recovery (${externalWrite ? "external" : "in-process"} write)`, async () => {
+				const oldHead = model("old-head");
+				const newHead = model("new-head");
+				const oldChain = [selector(oldHead)];
+				const newChain = [selector(newHead)];
+				const { settings, configPath } = await loadDurableRecoverySettings();
+				try {
+					const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
+					settings.set("enabledModels", [selector(oldHead), selector(newHead)]);
+					await settings.flushOrThrow();
+					const targetBefore = await Bun.file(target.file).text();
+					let raced = false;
+					const narrowEnabledModels = async (): Promise<void> => {
+						if (!externalWrite) {
+							settings.set("enabledModels", [selector(oldHead)]);
+							await settings.flushOrThrow();
+							return;
+						}
+						const writer = Bun.spawn(
+							[
+								process.execPath,
+								"--no-env-file",
+								"-e",
+								`
+						import { Settings } from "./src/config/settings.ts";
+						const [cwd, agentDir, selector] = process.argv.slice(1);
+						const profile = await Settings.loadForScope({cwd,agentDir});
+						try { profile.set("enabledModels", [selector]); await profile.flushOrThrow(); }
+						finally { await profile.close(); }
+					`,
+								tempDir.path(),
+								path.join(tempDir.path(), "durable-profile"),
+								selector(oldHead),
+							],
+							{ cwd: path.resolve(import.meta.dir, ".."), stdout: "ignore", stderr: "pipe" },
+						);
+						const [exit, err] = await Promise.all([writer.exited, writer.stderr.text()]);
+						if (exit !== 0) throw new Error(err);
+					};
+					if (surface === "startup") {
+						const manager = await SessionManager.open(target.file);
+						await expect(
+							createSdkSessionWithManager(manager, settings, {
+								extensions: [
+									async () => {
+										if (raced) return;
+										raced = true;
+										await narrowEnabledModels();
+									},
+								],
+							}),
+						).rejects.toThrow("enabledModels policy");
+					} else {
+						const switching = await openRecoverySwitchSession(settings, oldHead);
+						const originalGetApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+						const getApiKeySpy = vi
+							.spyOn(modelRegistry, "getApiKey")
+							.mockImplementation(async (candidate, sessionId, options) => {
+								const key = await originalGetApiKey(candidate, sessionId, options);
+								if (!raced) {
+									raced = true;
+									await narrowEnabledModels();
+								}
+								return key;
+							});
+						try {
+							await expect(switching.switchSession(target.file)).rejects.toThrow("enabledModels policy");
+						} finally {
+							getApiKeySpy.mockRestore();
+						}
+						expect(switching.model?.id).toBe(oldHead.id);
+					}
+					expect(raced).toBe(true);
+					expect(await Bun.file(target.file).text()).toBe(targetBefore);
+					expect(await Bun.file(configPath).text()).toContain(selector(oldHead));
+				} finally {
+					await settings.close();
+				}
+			});
+		}
+	}
 });
 
 function retiredModel(): Model<Api> {

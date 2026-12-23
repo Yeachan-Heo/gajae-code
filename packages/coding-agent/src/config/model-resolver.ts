@@ -1587,23 +1587,56 @@ export async function resolveModelScope(
  * model matches any pattern — callers MUST treat this as "no usable model"
  * rather than falling back to the global default (see issue #1022).
  */
+export function resolveAllowedModelsForEnabledPatternsSync(
+	patterns: readonly string[] | undefined,
+	modelRegistry: Pick<ModelRegistry, "getAvailable" | "getCanonicalVariants">,
+	preferences?: ModelMatchPreferences,
+	credentialSessionId?: string,
+): Model<Api>[] {
+	const available = modelRegistry.getAvailable(credentialSessionId);
+	if (!patterns || patterns.length === 0) {
+		return available;
+	}
+	const scoped = resolveModelScopeSync([...patterns], modelRegistry, preferences, credentialSessionId);
+	if (scoped.length === 0) {
+		return [];
+	}
+	const allowed = new Set(scoped.map(entry => `${entry.model.provider}/${entry.model.id}`));
+	return available.filter(model => allowed.has(`${model.provider}/${model.id}`));
+}
+
+export function isModelAllowedByEnabledPatternsSync(
+	model: Model<Api>,
+	patterns: readonly string[] | undefined,
+	modelRegistry: Pick<ModelRegistry, "getAvailable" | "getCanonicalVariants">,
+	preferences?: ModelMatchPreferences,
+	credentialSessionId?: string,
+): boolean {
+	if (!patterns || patterns.length === 0) return true;
+	const available = modelRegistry.getAvailable(credentialSessionId);
+	const candidates = available.some(candidate => modelsAreEqual(candidate, model)) ? available : [...available, model];
+	const registryView: Pick<ModelRegistry, "getAvailable" | "getCanonicalVariants"> = {
+		getAvailable: () => candidates,
+		getCanonicalVariants: (canonicalId, options) =>
+			modelRegistry.getCanonicalVariants(canonicalId, { ...options, candidates }),
+	};
+	return resolveModelScopeSync([...patterns], registryView, preferences, credentialSessionId).some(entry =>
+		modelsAreEqual(entry.model, model),
+	);
+}
+
 export function resolveAllowedModelsSync(
 	modelRegistry: Pick<ModelRegistry, "getAvailable" | "getCanonicalVariants">,
 	settings: Settings | undefined,
 	preferences?: ModelMatchPreferences,
 	credentialSessionId?: string,
 ): Model<Api>[] {
-	const available = modelRegistry.getAvailable(credentialSessionId);
-	const patterns = settings?.get("enabledModels");
-	if (!patterns || patterns.length === 0) {
-		return available;
-	}
-	const scoped = resolveModelScopeSync(patterns, modelRegistry, preferences, credentialSessionId);
-	if (scoped.length === 0) {
-		return [];
-	}
-	const allowed = new Set(scoped.map(entry => `${entry.model.provider}/${entry.model.id}`));
-	return available.filter(model => allowed.has(`${model.provider}/${model.id}`));
+	return resolveAllowedModelsForEnabledPatternsSync(
+		settings?.get("enabledModels"),
+		modelRegistry,
+		preferences,
+		credentialSessionId,
+	);
 }
 
 export async function resolveAllowedModels(

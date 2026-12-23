@@ -105,6 +105,7 @@ import {
 	type ToolOutputPruneEvictionHandle,
 } from "@gajae-code/agent-core/compaction/pruning";
 import type {
+	Api,
 	AssistantMessage,
 	AssistantMessageEvent,
 	AttemptScopeRef,
@@ -341,6 +342,7 @@ import {
 	extractExplicitThinkingSelector,
 	formatModelSelectorValue,
 	formatModelString,
+	isModelAllowedByEnabledPatternsSync,
 	managedCursorFallbackUnavailableReason,
 	parseModelString,
 	type ResolvedModelRoleValue,
@@ -39118,7 +39120,7 @@ export class AgentSession {
 			let recoveredDefaultChainMessage: string | undefined;
 			let recoveredThinkingLevel: ThinkingLevel | undefined;
 			let durableDefaultRecoveryError: string | undefined;
-			let pendingRecoveredDefaultChain: readonly string[] | undefined;
+			let pendingRecoveredDefaultChain: { entries: readonly string[]; model: Model<Api> } | undefined;
 			let transitionCleanupCommitted = false;
 			let sessionIdentityRekeyed = false;
 			let exactRetirement: PreparedExactMcpRetirement | undefined = conventionalRetirement;
@@ -39361,7 +39363,7 @@ export class AgentSession {
 						!this.#recoveryPublicationBlocked() &&
 						!this.sessionManager.isReadOnlySnapshot()
 					) {
-						pendingRecoveredDefaultChain = [...defaultEntries];
+						pendingRecoveredDefaultChain = { entries: [...defaultEntries], model: resolvedModel };
 					}
 					if (!resolvedModel) {
 						if (resumeModelBehavior === "keepSessionModel") {
@@ -39527,9 +39529,14 @@ export class AgentSession {
 				} else {
 					await conventionalRetirement?.abort();
 				}
-				const persistRecoveredDefaultChain = async (entries: readonly string[]): Promise<void> => {
+				const persistRecoveredDefaultChain = async (recovered: {
+					entries: readonly string[];
+					model: Model<Api>;
+				}): Promise<void> => {
+					const { entries, model: recoveredModel } = recovered;
 					const targetSessionId = this.sessionManager.getSessionId();
-					let recoveryInvalidated = false;
+					let recoveryValidated = false;
+					let recoveryFailure = "unavailable";
 					pendingRecoveredDefaultChain = undefined;
 					await withMaterializationEvidence(this.settings, durableSnapshot => {
 						assertStagedAuditSource();
@@ -39539,15 +39546,16 @@ export class AgentSession {
 							this.sessionManager.isReadOnlySnapshot()
 						)
 							return;
-						// Recovery resolution awaits can outlive a newer durable default write or chain append.
-						// Re-read both the receipt and the persisted target chain before publishing.
+						// Recovery resolution awaits can outlive a newer durable default write,
+						// chain append, or enabledModels narrowing. Re-read the receipt, persisted
+						// target chain, and current durable enabledModels policy before publishing.
 						const currentDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
 						if (currentDefaultEntries.length !== entries.length) {
-							recoveryInvalidated = true;
+							recoveryFailure = "stale";
 							return;
 						}
 						if (!currentDefaultEntries.every((entry, index) => entry === entries[index])) {
-							recoveryInvalidated = true;
+							recoveryFailure = "stale";
 							return;
 						}
 						if (
@@ -39563,14 +39571,41 @@ export class AgentSession {
 								currentDefaultEntries,
 							})
 						) {
-							recoveryInvalidated = true;
+							recoveryFailure = "stale";
+							return;
+						}
+						const enabledPatterns =
+							durableSnapshot !== undefined
+								? this.settings.resolveEnabledModelsFromDurableSnapshot(durableSnapshot)
+								: this.settings.get("enabledModels");
+						if (
+							!isModelAllowedByEnabledPatternsSync(
+								recoveredModel,
+								enabledPatterns,
+								this.#modelRegistry,
+								{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+								this.credentialSessionId,
+							)
+						) {
+							recoveryFailure = "policy";
 							return;
 						}
 						this.setConfiguredModelChain("default", entries, "modelRoles");
+						recoveryValidated = true;
 					});
-					if (recoveryInvalidated) {
+					if (!recoveryValidated) {
+						if (recoveryFailure === "policy") {
+							throw new Error(
+								"Recovered session model is no longer allowed by the durable enabledModels policy before session switch publication.",
+							);
+						}
+						if (recoveryFailure === "stale") {
+							throw new Error(
+								"Recovered session model evidence was invalidated by a newer durable default write before session switch publication.",
+							);
+						}
 						throw new Error(
-							"Recovered session model evidence was invalidated by a newer durable default write before session switch publication.",
+							"Recovered session model evidence could not be validated before session switch publication.",
 						);
 					}
 				};

@@ -85,6 +85,7 @@ import { kNoAuth, ModelRegistry } from "../config/model-registry";
 import {
 	type ChainResolutionRegistry,
 	formatModelString,
+	isModelAllowedByEnabledPatternsSync,
 	type ModelMatchPreferences,
 	parseModelPattern,
 	parseModelString,
@@ -6951,12 +6952,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (interruptedMaterialization && !hasExplicitModel && model && !recoveredSessionDefault) {
 			const recovered = recoveredMaterializationDefaultChain;
 			if (recovered && recovered.entries.length > 0) {
+				const recoveredModel = model;
 				const targetSessionId = sessionManager.getSessionId();
-				let recoveryValidated: boolean | undefined;
+				let recoveryValidated = false;
+				let recoveryFailure = "unavailable";
 				await withMaterializationEvidence(settings, durableSnapshot => {
 					if (sessionManager.getSessionId() !== targetSessionId) return;
-					// Startup awaits can outlive a newer durable default write or chain append.
-					// Re-read both the receipt and the persisted target chain before publishing.
+					// Startup awaits can outlive a newer durable default write, chain append,
+					// or enabledModels narrowing. Re-read the receipt, persisted target chain,
+					// and current durable enabledModels policy before publishing.
 					const currentDefaultEntries = normalizeModelSelectorValue(settings.getModelRole("default"));
 					const recoveryStillCurrent =
 						currentDefaultEntries.length === recovered.entries.length &&
@@ -6970,30 +6974,55 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							persistedChainEntryId: session.sessionManager.getModelProfileMaterializationKey(),
 							currentDefaultEntries,
 						});
-					recoveryValidated = recoveryStillCurrent;
-					if (recoveryStillCurrent) {
-						if (sessionManager.isReadOnlySnapshot()) {
-							session.installRecoveredDefaultFallbackChain(
-								recovered.entries,
-								undefined,
-								recovered.activeIndex,
-								recovered.skips,
-								{
-									emitResolutionEvent: false,
-								},
-							);
-						} else {
-							session.setConfiguredModelChain("default", recovered.entries, "modelRoles");
-						}
+					if (!recoveryStillCurrent) {
+						recoveryFailure = "stale";
+						return;
 					}
+					const enabledPatterns =
+						durableSnapshot !== undefined
+							? settings.resolveEnabledModelsFromDurableSnapshot(durableSnapshot)
+							: settings.get("enabledModels");
+					if (
+						!isModelAllowedByEnabledPatternsSync(
+							recoveredModel,
+							enabledPatterns,
+							modelRegistry,
+							modelMatchPreferences,
+							credentialSessionId,
+						)
+					) {
+						recoveryFailure = "policy";
+						return;
+					}
+					if (sessionManager.isReadOnlySnapshot()) {
+						session.installRecoveredDefaultFallbackChain(
+							recovered.entries,
+							undefined,
+							recovered.activeIndex,
+							recovered.skips,
+							{
+								emitResolutionEvent: false,
+							},
+						);
+					} else {
+						session.setConfiguredModelChain("default", recovered.entries, "modelRoles");
+					}
+					recoveryValidated = true;
 				});
 				// Do not expose the receipt-derived model installed in Agent.initialState
-				// after a concurrent durable write invalidated its evidence. Skipping the
-				// chain append alone would leave the first turn on a superseded model.
-				if (recoveryValidated === false) {
-					throw new Error(
-						"Recovered session model evidence was invalidated by a newer durable default write before session publication.",
-					);
+				// unless final evidence validation succeeded under the durable lock.
+				if (!recoveryValidated) {
+					if (recoveryFailure === "policy") {
+						throw new Error(
+							"Recovered session model is no longer allowed by the durable enabledModels policy before session publication.",
+						);
+					}
+					if (recoveryFailure === "stale") {
+						throw new Error(
+							"Recovered session model evidence was invalidated by a newer durable default write before session publication.",
+						);
+					}
+					throw new Error("Recovered session model evidence could not be validated before session publication.");
 				}
 			}
 		}
