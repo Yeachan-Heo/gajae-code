@@ -3650,7 +3650,11 @@ describe("SDK preference controls", () => {
 		}
 	});
 
-	it("restores only the still-owned executor role when a cancelled recovered profile sees a same-valued sibling planner publication", async () => {
+	it.each([
+		"planner",
+		"empty",
+		"clear",
+	] as const)("preserves a sibling %s publication when recovered profile activation is cancelled", async change => {
 		const f = await fixture(true);
 		await preparePreservedProfileRestoreFixture(f);
 		const sessionFile = f.session.sessionFile;
@@ -3669,6 +3673,9 @@ describe("SDK preference controls", () => {
 			}
 			await originalSyncEagerDelegation();
 		});
+		const siblingRevision = Symbol("sibling");
+		let clearRevision: symbol | undefined;
+		if (change === "clear") settings.override("task.agentModelOverrides", {});
 		let temporaryExecutorRevision: symbol | undefined;
 		let originalPlannerRevision: symbol | undefined;
 		let siblingPlannerRevision: symbol | undefined;
@@ -3683,15 +3690,22 @@ describe("SDK preference controls", () => {
 				expect(temporaryExecutorRevision).toBeDefined();
 				originalPlannerRevision = settings.getOverrideEntryRevision("task.agentModelOverrides", "planner");
 				expect(originalPlannerRevision).toBeDefined();
-				settings.override("task.agentModelOverrides", temporary, Symbol("sibling-same-planner"), {
-					claimedKeys: ["planner"],
-				});
-				siblingPlannerRevision = settings.getOverrideEntryRevision("task.agentModelOverrides", "planner");
-				expect(siblingPlannerRevision).toBeDefined();
-				expect(siblingPlannerRevision).not.toBe(originalPlannerRevision);
-				expect(settings.getOverrideEntryRevision("task.agentModelOverrides", "executor")).toBe(
-					temporaryExecutorRevision,
-				);
+				if (change === "clear") {
+					settings.clearOverride("task.agentModelOverrides");
+					clearRevision = settings.getOverrideRevision("task.agentModelOverrides");
+					expect(clearRevision).toBeDefined();
+				} else if (change === "empty") settings.override("task.agentModelOverrides", {}, siblingRevision);
+				else {
+					settings.override("task.agentModelOverrides", temporary, siblingRevision, {
+						claimedKeys: ["planner"],
+					});
+					siblingPlannerRevision = settings.getOverrideEntryRevision("task.agentModelOverrides", "planner");
+					expect(siblingPlannerRevision).toBeDefined();
+					expect(siblingPlannerRevision).not.toBe(originalPlannerRevision);
+					expect(settings.getOverrideEntryRevision("task.agentModelOverrides", "executor")).toBe(
+						temporaryExecutorRevision,
+					);
+				}
 				settings.setGlobalModelRole("default", "fixture/first");
 				settings.unset("modelProfile.ownership");
 				settings.unset("modelProfile.default");
@@ -3700,6 +3714,14 @@ describe("SDK preference controls", () => {
 				release.resolve();
 			}
 			await expect(transition).resolves.toBe(true);
+			if (change !== "planner") {
+				expect(settings.hasOverride("task.agentModelOverrides")).toBe(change === "empty");
+				expect(settings.getOverrideRevision("task.agentModelOverrides")).toBe(
+					change === "empty" ? siblingRevision : clearRevision,
+				);
+				expect(settings.getOverride("task.agentModelOverrides")).toEqual(change === "empty" ? {} : undefined);
+				return;
+			}
 			expect(settings.getOverride("task.agentModelOverrides")).toEqual({
 				planner: "fixture/nested/second:high",
 			});

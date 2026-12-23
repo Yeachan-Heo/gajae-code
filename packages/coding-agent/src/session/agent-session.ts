@@ -3469,6 +3469,8 @@ export interface AgentSessionProfileInstalledOverrideState {
 
 interface RestoredProfileRuntimeBindingPublication {
 	profileName: string;
+	modelRolesRevision: symbol;
+	agentModelOverridesRevision: symbol;
 	previousModelRolesOverrideRevision: symbol | undefined;
 	previousAgentModelOverridesOverrideRevision: symbol | undefined;
 	previousModelRolesOverride: Record<string, ModelSelectorValue> | undefined;
@@ -26355,7 +26357,13 @@ export class AgentSession {
 		// only the keys this publication still owns with their pre-publication value and
 		// token. A whole-map republish replaces every entry token; then the restored map
 		// equals the sibling map and no write is published.
-		if (publishedModelRoleEntryRevisions !== undefined) {
+		// An explicit empty map and a clear carry no key tokens. Only the path
+		// token can distinguish our empty publication from a sibling's replacement.
+		if (
+			publishedModelRoleEntryRevisions !== undefined &&
+			(this.settings.getOverrideRevision("modelRoles") === publication.modelRolesRevision ||
+				Object.keys(this.settings.getOverride("modelRoles") ?? {}).length > 0)
+		) {
 			const currentModelRoles = this.settings.getOverride("modelRoles");
 			const currentModelRoleEntryRevisions = this.settings.getOverrideEntryRevisions("modelRoles");
 			const restoredModelRoles = restoreConcurrentProfileOverrides(
@@ -26390,7 +26398,11 @@ export class AgentSession {
 					});
 			}
 		}
-		if (publishedAgentModelOverrideEntryRevisions !== undefined) {
+		if (
+			publishedAgentModelOverrideEntryRevisions !== undefined &&
+			(this.settings.getOverrideRevision("task.agentModelOverrides") === publication.agentModelOverridesRevision ||
+				Object.keys(this.settings.getOverride("task.agentModelOverrides") ?? {}).length > 0)
+		) {
 			const currentAgentModelOverrides = this.settings.getOverride("task.agentModelOverrides");
 			const currentAgentModelOverrideEntryRevisions =
 				this.settings.getOverrideEntryRevisions("task.agentModelOverrides");
@@ -26525,6 +26537,8 @@ export class AgentSession {
 		const agentModelOverridesRevision = Symbol("restored-profile-agent-overrides");
 		const publication: RestoredProfileRuntimeBindingPublication = {
 			profileName: prepared.profileName,
+			modelRolesRevision,
+			agentModelOverridesRevision,
 			previousModelRolesOverrideRevision,
 			previousAgentModelOverridesOverrideRevision,
 			previousModelRolesOverride,
