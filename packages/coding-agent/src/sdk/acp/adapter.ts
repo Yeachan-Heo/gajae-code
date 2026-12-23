@@ -547,12 +547,20 @@ export class AcpSdkAdapter {
 	async cancel(scope: AbortScope = "turn"): Promise<unknown> {
 		return await this.control("turn.abort", { mode: "terminal", scope, idempotencyKey: randomUUID() });
 	}
-	async setModel(params: JsonObject | string): Promise<unknown> {
+	async setModel(params: JsonObject | string, options?: { timeoutMs?: number; deadline?: number }): Promise<unknown> {
 		const id = typeof params === "string" ? params : String(params.modelId ?? params.id ?? "");
-		return await this.#requestSession({ type: "control_request", operation: "model.set", input: { id } });
+		return await this.#requestSession(
+			{ type: "control_request", operation: "model.set", input: { id } },
+			false,
+			options,
+		);
 	}
 
-	async control(operation: string, input: JsonObject = {}): Promise<unknown> {
+	async control(
+		operation: string,
+		input: JsonObject = {},
+		options?: { timeoutMs?: number; deadline?: number },
+	): Promise<unknown> {
 		this.#assertGenericDisposition("control", operation);
 		// `confirm` and `idempotencyKey` are envelope concerns, not control input:
 		// extract them so the payload passes the control validator and the bounded
@@ -577,17 +585,26 @@ export class AcpSdkAdapter {
 			// A cancel must not inherit the Router's wide session reply budget: the
 			// caller awaits this acknowledgement before any settlement path can bound
 			// the turn, so a wedged host would stretch cancellation by that budget.
-			operation === "turn.abort" ? { timeoutMs: SESSION_ABORT_TIMEOUT_MS } : undefined,
+			operation === "turn.abort" ? { ...options, timeoutMs: SESSION_ABORT_TIMEOUT_MS } : options,
 		);
 	}
-	async query(query: string, input: JsonObject = {}, cursor?: string): Promise<unknown> {
+	async query(
+		query: string,
+		input: JsonObject = {},
+		cursor?: string,
+		options?: { timeoutMs?: number; deadline?: number },
+	): Promise<unknown> {
 		this.#assertGenericDisposition("query", query);
-		return await this.#requestSession({
-			type: "query_request",
-			query,
-			input,
-			...(cursor === undefined ? {} : { cursor }),
-		});
+		return await this.#requestSession(
+			{
+				type: "query_request",
+				query,
+				input,
+				...(cursor === undefined ? {} : { cursor }),
+			},
+			false,
+			options,
+		);
 	}
 
 	#unwrapSessionResponse(response: unknown): unknown {
@@ -611,7 +628,7 @@ export class AcpSdkAdapter {
 	async #requestSession(
 		frame: JsonObject,
 		raw = false,
-		options?: { timeoutMs: number; deadline?: number },
+		options?: { timeoutMs?: number; deadline?: number },
 	): Promise<unknown> {
 		const router = this.#router;
 		if (!router)

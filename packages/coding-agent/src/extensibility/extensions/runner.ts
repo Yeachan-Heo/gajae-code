@@ -436,6 +436,7 @@ export class ExtensionRunner {
 		this.runtime.setThinkingLevelForControl = actions.setThinkingLevelForControl;
 		this.runtime.setThinkingVisibilityForControl = actions.setThinkingVisibilityForControl;
 		this.runtime.setModelTemporaryForControl = actions.setModelTemporaryForControl;
+		this.runtime.bindStartupModelForControl = actions.bindStartupModelForControl;
 		this.runtime.fetchUsageReportsForControl = actions.fetchUsageReportsForControl;
 		this.runtime.getThinkingScopeForControl = actions.getThinkingScopeForControl;
 		this.runtime.getSessionName = actions.getSessionName;

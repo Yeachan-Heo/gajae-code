@@ -826,4 +826,38 @@ describe("AgentSession role model thinking behavior", () => {
 		expect(cycled).toBeDefined();
 		expect(session.getThinkingScopeForControl()).toBe("session");
 	});
+
+	it("binds a startup model without overwriting durable ownership or the configured default chain", async () => {
+		const primary = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const fallback = getAnthropicModelOrThrow("claude-sonnet-4-6");
+		const finalFallback = getAnthropicModelOrThrow("claude-opus-4-5");
+		const defaultChain = [
+			`${primary.provider}/${primary.id}:low`,
+			`${finalFallback.provider}/${finalFallback.id}:high`,
+		];
+		await createSession({
+			initialModelId: primary.id,
+			initialThinkingLevel: Effort.Low,
+			modelRoles: { default: defaultChain },
+		});
+		session.setConfiguredModelChain("default", defaultChain, "modelRoles");
+		await commitDurableModelProfileOwnership(sessionSettings, { kind: "profile", profile: "owned-profile" });
+		session.setActiveModelProfile("owned-profile", true);
+		const ownershipBefore = await readDurableModelProfileOwnership(sessionSettings);
+		const modelProfileBefore = sessionSettings.get("modelProfile.default");
+		const rolesBefore = sessionSettings.getModelRole("default");
+		const chainBefore = session.getConfiguredModelChain("default");
+		const activeProfileBefore = session.getActiveModelProfile();
+		const entriesBefore = session.sessionManager.getEntries().length;
+
+		expect(await session.bindStartupModelForControl(fallback, undefined, ThinkingLevel.High)).toBe(true);
+		expect(session.model?.id).toBe(fallback.id);
+		expect(session.thinkingLevel).toBe(Effort.High);
+		expect(await readDurableModelProfileOwnership(sessionSettings)).toEqual(ownershipBefore);
+		expect(sessionSettings.get("modelProfile.default")).toBe(modelProfileBefore);
+		expect(sessionSettings.getModelRole("default")).toEqual(rolesBefore);
+		expect(session.getConfiguredModelChain("default")).toEqual(chainBefore);
+		expect(session.getActiveModelProfile()).toBe(activeProfileBefore);
+		expect(session.sessionManager.getEntries().length).toBe(entriesBefore);
+	});
 });

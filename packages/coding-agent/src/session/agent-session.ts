@@ -27913,11 +27913,45 @@ export class AgentSession {
 		return patches;
 	}
 
+	#runtimeRoleMatchesDurable(
+		path: "modelRoles" | "task.agentModelOverrides",
+		role: string,
+		runtimeValue: ModelSelectorValue,
+	): boolean {
+		const durableValue =
+			path === "modelRoles"
+				? this.settings.getGlobal("modelRoles")?.[role]
+				: this.settings.getGlobal("task.agentModelOverrides")?.[role];
+		if (durableValue === undefined) return false;
+		const runtimeSelectors = normalizeModelSelectorValue(runtimeValue);
+		const durableSelectors = normalizeModelSelectorValue(durableValue);
+		if (runtimeSelectors.length === 0 || runtimeSelectors.length !== durableSelectors.length) return false;
+		const availableModels = this.#modelRegistry.getAvailable(this.credentialSessionId);
+		const resolve = (selector: string) =>
+			resolveModelRoleValue([selector], availableModels, {
+				settings: this.settings,
+				modelRegistry: this.#modelRegistry,
+				sessionId: this.sessionId,
+				credentialSessionId: this.credentialSessionId,
+			});
+		return runtimeSelectors.every((runtimeSelector, index) => {
+			const runtime = resolve(runtimeSelector);
+			const durable = resolve(durableSelectors[index]!);
+			return (
+				runtime.model !== undefined &&
+				durable.model !== undefined &&
+				modelsAreEqual(runtime.model, durable.model) &&
+				runtime.thinkingLevel === durable.thinkingLevel
+			);
+		});
+	}
+
 	#publishConcreteDefaultProfileState(materialized: boolean): void {
 		this.settings.clearOverride("modelProfile.default");
 		if (materialized) {
-			// Materialized profile bindings now live in durable global config. Drop only
-			// those runtime keys so unrelated runtime role layers remain intact.
+			// Materialized profile bindings now live in durable global config. Drop installed
+			// runtime keys and equivalent aliases so durable explicit pins win; unrelated
+			// runtime role layers remain intact.
 			const installed = this.getProfileInstalledOverrideState();
 			const consumeRuntimeRoles = (
 				path: "modelRoles" | "task.agentModelOverrides",
@@ -27929,6 +27963,9 @@ export class AgentSession {
 				const remaining: Record<string, ModelSelectorValue> = { ...overrides };
 				for (const role of installedRoles) delete remaining[role];
 				if (clearDefault) delete remaining.default;
+				for (const [role, value] of Object.entries(remaining)) {
+					if (this.#runtimeRoleMatchesDurable(path, role, value)) delete remaining[role];
+				}
 				if (Object.keys(remaining).length > 0) this.settings.override(path, remaining);
 				else this.settings.clearOverride(path);
 			};
@@ -28949,6 +28986,37 @@ export class AgentSession {
 			return false;
 		}
 	}
+
+	/**
+	 * Bind a model for automatic startup without recording a user selection.
+	 * Preserves durable/session profile ownership, the configured fallback chain,
+	 * and the session transcript; only live model and thinking state change.
+	 */
+	async bindStartupModelForControl(
+		model: Model,
+		expectedSessionId: string = this.sessionId,
+		thinkingLevel?: ThinkingLevel,
+	): Promise<boolean> {
+		if (expectedSessionId !== this.sessionId) return false;
+		try {
+			this.#assertRecoveryPublicationSafe();
+			const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
+			if (!apiKey || expectedSessionId !== this.sessionId) return false;
+			const previousEditMode = this.#resolveActiveEditMode();
+			this.#btwPrefixLedger.clear();
+			this.#setModelAuthoritatively(model, "startup-override");
+			const requestedLevel = thinkingLevel === ThinkingLevel.Inherit ? undefined : thinkingLevel;
+			const effectiveLevel = requestedLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel;
+			if (effectiveLevel !== undefined) {
+				this.#applyThinkingLevel(effectiveLevel, false, false, undefined, false);
+			}
+			await this.#syncEditToolModeAfterModelChange(previousEditMode);
+			return expectedSessionId === this.sessionId;
+		} catch {
+			logger.warn("session: startup model binding failed");
+			return false;
+		}
+	}
 	async setDefaultModelSelection(
 		model: Model,
 		thinkingLevel: ThinkingLevel | undefined,
@@ -29463,6 +29531,7 @@ export class AgentSession {
 		persist: boolean,
 		operatorIntent: boolean,
 		onApplied?: (mutationRevision: number) => void,
+		recordTranscript: boolean = true,
 	): void {
 		this.#assertRecoveryPublicationSafe();
 		this.#btwPrefixLedger.clear();
@@ -29485,7 +29554,7 @@ export class AgentSession {
 		}
 
 		if (isChanging) {
-			this.sessionManager.appendThinkingLevelChange(effectiveLevel, operatorIntent);
+			if (recordTranscript) this.sessionManager.appendThinkingLevelChange(effectiveLevel, operatorIntent);
 			this.#emit({ type: "thinking_level_changed", thinkingLevel: effectiveLevel });
 		}
 	}
