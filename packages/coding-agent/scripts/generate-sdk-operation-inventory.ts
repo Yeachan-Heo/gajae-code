@@ -125,8 +125,6 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal read-only config hot-reload preflight, not an independent SDK operation",
 	"agent_session:reloadConfiguration":
 		"internal transactional config hot-reload publication, not a user-facing SDK control seam",
-	"agent_session:settleOwnedJobsForWorkspaceSnapshot":
-		"internal print-mode workspace-snapshot quiescence barrier, not a user-facing SDK control seam",
 	"agent_session:getProfileInstalledOverrideState":
 		"internal model-profile activation rollback snapshot, not a user-facing SDK control seam",
 	"agent_session:restoreProfileInstalledOverrideState":

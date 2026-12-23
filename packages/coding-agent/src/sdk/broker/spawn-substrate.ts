@@ -624,16 +624,29 @@ export function createSpawnSubstrateProvider(
 		}
 		return { ok: true as const, proof };
 	};
+	const clearPendingHeadlessLaunch = async (spec: SpawnSubstrateLaunchSpec): Promise<void> => {
+		if (launchStateRoot === undefined) return;
+		const recoveryDirectory = launchRecoveryDirectory(launchStateRoot, spec.childSessionId);
+		await clearPendingLaunch(path.join(recoveryDirectory, PENDING_LAUNCH_FILE));
+		await fs.rmdir(recoveryDirectory).catch(() => undefined);
+	};
 	const launchHeadlessSubstrate = async (spec: SpawnSubstrateLaunchSpec, launchEnv: NodeJS.ProcessEnv) => {
+		// A Darwin headless child has no atomic identity-bound signal, so an unreachable
+		// or termination-resistant child cannot be force-closed. Refuse the launch
+		// before dispatch instead of retaining an unclosable child and its capacity.
+		if (platform === "darwin") {
+			await clearPendingHeadlessLaunch(spec);
+			return {
+				ok: false as const,
+				code: "substrate_unavailable" as const,
+				message: messageFor("substrate_unavailable"),
+			};
+		}
 		let child: SpawnHeadlessProcess;
 		try {
 			child = launchHeadless(spec, launchEnv);
 		} catch {
-			if (launchStateRoot !== undefined) {
-				const recoveryDirectory = launchRecoveryDirectory(launchStateRoot, spec.childSessionId);
-				await clearPendingLaunch(path.join(recoveryDirectory, PENDING_LAUNCH_FILE));
-				await fs.rmdir(recoveryDirectory).catch(() => undefined);
-			}
+			await clearPendingHeadlessLaunch(spec);
 			return {
 				ok: false as const,
 				code: "substrate_unavailable" as const,

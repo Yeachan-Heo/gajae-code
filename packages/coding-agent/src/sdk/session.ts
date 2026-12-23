@@ -290,7 +290,11 @@ import { EventBus } from "../utils/event-bus";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
 import type { WorkspaceTree } from "../workspace-tree";
 import { createParentCapabilityGrant, type ParentCapabilityGrant } from "./broker/parent-capability";
-import { credentialStoreFingerprint, type InheritedContextGate } from "./inherited-context";
+import {
+	credentialStoreFingerprint,
+	filterInheritedContextTools,
+	type InheritedContextGate,
+} from "./inherited-context";
 import { JobObservation, JobObservationError } from "./job-observation";
 import { createSessionLifecycleService } from "./lifecycle/client";
 import {
@@ -971,9 +975,7 @@ export async function discoverAuthStorage(
 				broker: brokerStore,
 				...(localStore ? { local: localStore } : { localPath: dbPath }),
 			});
-			const store = credentialScope
-				? createRowScopedAuthCredentialStore(hybridStore, credentialScope)
-				: hybridStore;
+			const store = credentialScope ? createRowScopedAuthCredentialStore(hybridStore, credentialScope) : hybridStore;
 			// Report unresolved revocations; the broker protocol cannot safely replay ID-only disables.
 			await hybridStore.retryPendingRevocations();
 			storage = new AuthStorage(store, {
@@ -5101,9 +5103,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					);
 					if (credentialRowId === undefined)
 						throw new Error("Hosted children require a bound persisted credential row.");
-					const activeToolNames = session
-						.getActiveToolNames()
-						.filter(name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps));
+					const activeToolNames = filterInheritedContextTools(
+						session
+							.getActiveToolNames()
+							.filter(name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps)),
+					);
 					const mcpToolEntries: Array<[string, string]> = [];
 					for (const name of activeToolNames) {
 						const tool = session.getToolByName(name);

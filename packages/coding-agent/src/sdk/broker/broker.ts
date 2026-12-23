@@ -5789,6 +5789,7 @@ export class Broker {
 				filtersSessionEnv: 1,
 				...(this.settings.embeddedLaunchEnvVerified ? { filtersEmbeddedLaunchEnv: 1 as const } : {}),
 				exitReceipts: 1,
+				subsessions: 1,
 				host: "127.0.0.1",
 				port,
 				url: `ws://127.0.0.1:${port}`,

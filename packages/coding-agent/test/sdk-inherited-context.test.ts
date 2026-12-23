@@ -16,6 +16,7 @@ import { MCPTool } from "../src/runtime-mcp/tool-bridge";
 import type { MCPServerConnection, MCPToolDefinition } from "../src/runtime-mcp/types";
 import {
 	credentialStoreFingerprint,
+	filterInheritedContextTools,
 	type InheritedContext,
 	type InheritedContextBinding,
 	InheritedContextGate,
@@ -205,6 +206,54 @@ describe("private inherited context", () => {
 				await Promise.allSettled([seed, human]);
 			}
 		});
+	});
+
+	it("filters arbitrary-process tools out of parent-advertised inherited tools", () => {
+		expect(
+			filterInheritedContextTools([
+				"read",
+				"write",
+				"bash",
+				"eval",
+				"python",
+				"ssh",
+				"recipe",
+				"monitor",
+				"bisect",
+				"debug",
+				"lsp",
+				"browser",
+				"computer",
+				"subagent",
+				"subsession",
+				"task",
+				"find",
+				"search",
+			]),
+		).toEqual(["read", "write", "find", "search"]);
+	});
+
+	it("denies arbitrary-process tools even when a signed context lists them", () => {
+		for (const name of [
+			"bash",
+			"eval",
+			"python",
+			"ssh",
+			"recipe",
+			"monitor",
+			"bisect",
+			"debug",
+			"lsp",
+			"browser",
+			"computer",
+			"subagent",
+			"subsession",
+			"task",
+		]) {
+			const child = gate();
+			expect(child.install(inheritedContextFrame(key, binding, { ...context, tools: [name] }))).toBe(true);
+			expect(() => child.assertTool(name)).toThrow("inherited parent restrictions");
+		}
 	});
 
 	it("binds inherited MCP tools to parent server implementation identities", () => {
