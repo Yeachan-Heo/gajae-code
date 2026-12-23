@@ -352,8 +352,8 @@ describe("startup update contract", () => {
 				expect(pipedInputReads, testCase.name).toBe(testCase.expectedRunner === "acp" ? 0 : 1);
 				expect(initialMessage, testCase.name).toBe(testCase.expectedInitialMessage);
 				if (testCase.expectedRunner === "print") {
-					// Ordinary one-shot print runs without a possible parent path stay on the no-host path.
-					expect(sessionOptions?.sdkHostModeSupported, testCase.name).toBe(false);
+					// Print startup still supports a hosted parent path through SDK host mode.
+					expect(sessionOptions?.sdkHostModeSupported, testCase.name).toBe(true);
 				} else {
 					expect(sessionOptions, testCase.name).toBeUndefined();
 				}
