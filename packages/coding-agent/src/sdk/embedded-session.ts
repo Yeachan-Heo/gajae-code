@@ -118,7 +118,7 @@ export async function createEmbeddedAgentSession(
 							destination,
 							undefined,
 							undefined,
-							undefined,
+							preflightSettings.get("sessionMemory.mode"),
 							ownership,
 							confinedTranscript ? "resume" : "none",
 							options.cwd,

@@ -1071,3 +1071,27 @@ test("open rejects an empty recorded project identity when expected project is s
 		),
 	).rejects.toThrow("Session project does not match catalog");
 });
+
+test("the factory forwards the scoped session memory mode when reopening an explicit transcript", async () => {
+	const { agentDir, cwd } = await workspace();
+	await Bun.write(path.join(agentDir, "config.yml"), YAML.stringify({ sessionMemory: { mode: "enabled" } }));
+	const seeded = await seedTranscript(cwd);
+	const modes: Array<string | undefined> = [];
+	const open = SessionManager.open.bind(SessionManager);
+	const spy = vi.spyOn(SessionManager, "open").mockImplementation(async (...args) => {
+		modes.push(args[4]);
+		return open(...args);
+	});
+	cleanups.push(async () => spy.mockRestore());
+	await expect(
+		createEmbeddedAgentSession({
+			cwd,
+			agentDir,
+			storage: { directory: seeded.directory, file: seeded.file },
+			createSession: async () => {
+				throw stopped;
+			},
+		}),
+	).rejects.toBe(stopped);
+	expect(modes).toEqual(["enabled"]);
+});
