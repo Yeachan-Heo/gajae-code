@@ -59,7 +59,7 @@ export async function main(): Promise<void> {
 		// Remote control: held conversations publish SDK endpoints the broker routes to, as a terminal's do.
 		// A broker the Host starts gets the user's environment, not the Host's sanitized one.
 		setBrokerLaunchEnvironment(desktopBrokerEnvironment);
-		const host = new DesktopHost({ emit, remoteControl: true });
+		const host = new DesktopHost({ emit, remoteControl: true, dataDir: instance.dataDir });
 		// Opt-in request trace for diagnosing a desktop connection. Method names only:
 		// parameters can carry user text or credentials.
 		const traced = {

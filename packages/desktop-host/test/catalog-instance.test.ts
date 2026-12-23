@@ -211,6 +211,33 @@ describe("desktop catalog instance guard", () => {
 		await next.shutdown();
 	}, 60_000);
 
+	test.skipIf(process.platform === "win32")(
+		"uses the locked directory even if its alias changes before bootstrap",
+		async () => {
+			const root = await temporaryDirectory();
+			const first = path.join(root, "original");
+			const other = path.join(root, "other");
+			const alias = path.join(root, "alias");
+			await fs.mkdir(first);
+			await fs.mkdir(other);
+			await Bun.write(path.join(other, "catalog.json"), "invalid catalog");
+			await fs.symlink(first, alias);
+			const host = spawnHost(path.join(root, "home"), alias);
+			const lockFile = path.join(first, "catalog-instance.sqlite");
+			const deadline = performance.now() + 15_000;
+			while (!(await fs.exists(lockFile)) && performance.now() < deadline && host.child.exitCode === null)
+				await Bun.sleep(20);
+			expect(await fs.readdir(first)).toContain("catalog-instance.sqlite");
+			await fs.unlink(alias);
+			await fs.symlink(other, alias);
+			expect(await host.request("bootstrap")).toMatchObject({ type: "response", ok: true });
+			await host.shutdown();
+			expect(await fs.exists(path.join(first, "home"))).toBe(true);
+			expect(await fs.exists(path.join(other, "home"))).toBe(false);
+		},
+		45_000,
+	);
+
 	test("recovers after a production host is SIGKILLed", async () => {
 		const root = await temporaryDirectory();
 		const home = path.join(root, "home");
