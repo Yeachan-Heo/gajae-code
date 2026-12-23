@@ -10,6 +10,7 @@ import type { ClientBridge } from "../../src/session/client-bridge";
 import type { ToolSession } from "../../src/tools";
 import { BashTool } from "../../src/tools/bash";
 import { canUseInteractiveBashPty } from "../../src/tools/bash-pty-selection";
+import { ToolAbortError } from "../../src/tools/tool-errors";
 import { createSteerHarness, ptyTurnContext } from "../helpers/steer-fold-harness";
 import { stubBashExecutorSettings } from "../helpers/tool-session-settings";
 
@@ -21,6 +22,26 @@ const home = "/home/agent";
 const session = "/home/agent/work/repo";
 const cwd = "/home/agent/work/repo/packages/app";
 const options = { home, cwd, sessionRoot: session, env: { HOME: home, TMPDIR: "/tmp" }, platform: "linux" as const };
+
+const ANALYSIS_VISIT_LIMIT = 4096;
+const ANALYSIS_CWD_LIMIT = 64;
+
+function nestedEvalScript(totalVisits: number): string {
+	// Outer `eval "eval ':'"` visits the outer eval, the nested eval, and `:`.
+	const topLevelColons = totalVisits - 3;
+	return [...Array.from({ length: topLevelColons }, () => ":"), `eval "eval ':'"`].join("\n");
+}
+
+function scopedEvalScript(totalVisits: number): string {
+	const innerVisits = 2048;
+	const outerColons = totalVisits - 1 - innerVisits;
+	const inner = Array.from({ length: innerVisits }, () => ":").join("\n");
+	return [...Array.from({ length: outerColons }, () => ":"), `X=1 eval '${inner}'`].join("\n");
+}
+
+function cwdTransitionScript(count: number): string {
+	return Array.from({ length: count }, (_, index) => `cd /tmp/gjc-cwd-budget-${index} && true`).join("\n");
+}
 
 describe("checkRecursiveDeletion", () => {
 	it("refuses the command from issue #8338", () => {
@@ -280,6 +301,90 @@ rm -rf /tmp/build-output
 		} finally {
 			safeRmSync(root, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("checkRecursiveDeletion analysis limits", () => {
+	function expectAnalysisLimit(command: string) {
+		const result = checkRecursiveDeletion(command, options);
+		expect(result.block).toBe(true);
+		expect(result.reason).toMatch(/analysis limit/i);
+	}
+
+	it("bounds branching eval and keeps branching relative directories conservative", () => {
+		const choices = `{${Array(9).fill("x").join(",")}}`;
+		expectAnalysisLimit(
+			`a=': #'; b='eval "$a" ${choices} #'; c='eval "$b" ${choices} #'; d='eval "$c" ${choices} #'; eval "$d" ${choices}`,
+		);
+		expect(checkRecursiveDeletion("cd a; cd b; cd c; cd d; cd e; cd f; cd g", options).block).toBe(false);
+		expect(checkRecursiveDeletion("cd a; cd b; cd c; cd d; cd e; cd f; cd g; rm -rf ..", options).block).toBe(true);
+	});
+
+	it("bounds the product of xargs replacements and input length before joining", () => {
+		expectAnalysisLimit(`xargs -J X rm -- '${"X".repeat(4097)}' <<< '${"a".repeat(4096)}'`);
+	});
+
+	it("bounds variable interpolation within env -S before dispatch", () => {
+		const references = `\${VALUE}`.repeat(4097);
+		expectAnalysisLimit(`VALUE=${"a".repeat(4096)}; env -S 'echo ${references}'`);
+	});
+
+	it("bounds expanding assignments even when each word has just one possible value", () => {
+		const grow = 'x+="$x";';
+		expect(checkRecursiveDeletion(`x=a;${grow.repeat(10)}`, options).block).toBe(false);
+		expectAnalysisLimit(`x=a;${grow.repeat(23)}`);
+	});
+
+	it("allows 4096 cumulative visits across nested eval and refuses one more", () => {
+		expect(checkRecursiveDeletion(nestedEvalScript(ANALYSIS_VISIT_LIMIT), options).block).toBe(false);
+		expectAnalysisLimit(nestedEvalScript(ANALYSIS_VISIT_LIMIT + 1));
+	});
+
+	it("shares the cumulative visit budget across scoped eval clones", () => {
+		expect(checkRecursiveDeletion(scopedEvalScript(ANALYSIS_VISIT_LIMIT), options).block).toBe(false);
+		expectAnalysisLimit(scopedEvalScript(ANALYSIS_VISIT_LIMIT + 1));
+	});
+
+	it("allows deletion-free scripts past the unique cwd cap and treats the cwd as unknown", () => {
+		const underCap = `${cwdTransitionScript(ANALYSIS_CWD_LIMIT - 1)}\nrm -rf /tmp/build-output`;
+		expect(checkRecursiveDeletion(underCap, options).block).toBe(false);
+		const overCap = cwdTransitionScript(ANALYSIS_CWD_LIMIT);
+		expect(checkRecursiveDeletion(overCap, options).block).toBe(false);
+		expect(checkRecursiveDeletion(`${overCap}\nrm -rf /tmp/build-output`, options).block).toBe(false);
+		expect(checkRecursiveDeletion(`${overCap}\nrm -rf "$PWD"`, options).block).toBe(true);
+		expect(checkRecursiveDeletion(`${overCap}\nrm -rf ..`, options).block).toBe(true);
+	});
+
+	it("does not reuse a stale PWD in a wrapped shell after the cwd cap", () => {
+		const wrapped = `${cwdTransitionScript(ANALYSIS_CWD_LIMIT - 1)}\nPWD=/tmp/scratch; env -C / bash -c`;
+		expect(checkRecursiveDeletion(`${wrapped} 'rm -rf "$PWD"'`, options).block).toBe(true);
+		expect(checkRecursiveDeletion(`${wrapped} 'echo ok'`, options).block).toBe(false);
+	});
+
+	it("refuses relative executables whose shell identity is unknown after the cwd cap", () => {
+		const script = `${cwdTransitionScript(ANALYSIS_CWD_LIMIT)}\n./custom-shell -c 'rm -rf /'`;
+		expect(checkRecursiveDeletion(script, options).reason).toContain("relative executable");
+		const wrapper = `${cwdTransitionScript(ANALYSIS_CWD_LIMIT)}\n./nohup true`;
+		expect(checkRecursiveDeletion(wrapper, options).reason).toContain("relative executable");
+		expect(checkRecursiveDeletion("env -C /tmp ./env true", options).reason).toContain("relative executable");
+	});
+
+	it("allows ordinary scripts visiting many sibling directories", () => {
+		const siblingBuild = Array.from({ length: 15 }, (_, index) => `cd p${index}\nmake\ncd ..`).join("\n");
+		expect(checkRecursiveDeletion(siblingBuild, options).block).toBe(false);
+		const packageTests = Array.from({ length: 15 }, (_, index) => `cd packages/p${index} && bun test; cd ../..`).join(
+			"\n",
+		);
+		expect(checkRecursiveDeletion(packageTests, options).block).toBe(false);
+		const subshellBuild = Array.from({ length: 15 }, (_, index) => `(cd p${index} && make)`).join("\n");
+		expect(checkRecursiveDeletion(subshellBuild, options).block).toBe(false);
+		const chainedBuild = Array.from({ length: 15 }, (_, index) => `cd p${index} && make && cd ..`).join("\n");
+		expect(checkRecursiveDeletion(chainedBuild, options).block).toBe(false);
+	});
+
+	it("does not charge repeated transitions to the same cwd against the unique cap", () => {
+		const repeated = Array.from({ length: 100 }, () => `cd /tmp/gjc-cwd-budget-same && true`).join("\n");
+		expect(checkRecursiveDeletion(repeated, options).block).toBe(false);
 	});
 });
 
@@ -551,6 +656,47 @@ describe("BashTool recursive deletion guard", () => {
 				),
 			).rejects.toThrow("recursive deletion refused");
 			expect(createCalls).toBe(0);
+		} finally {
+			await harness.manager.dispose();
+			AsyncJobManager.resetForTests();
+			safeRmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("cancels BashTool.execute before launch without running the command", async () => {
+		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gjc-rm-guard-cancel-")));
+		const harness = createSteerHarness(root);
+		const marker = path.join(root, "cancelled-marker");
+		const controller = new AbortController();
+		controller.abort();
+		try {
+			const tool = new BashTool(harness.session);
+			await expect(
+				tool.execute(
+					"cancelled-before-launch",
+					{ command: `touch "${marker}"`, cwd: root, timeout: 30 },
+					controller.signal,
+				),
+			).rejects.toBeInstanceOf(ToolAbortError);
+			expect(fs.existsSync(marker)).toBe(false);
+		} finally {
+			await harness.manager.dispose();
+			AsyncJobManager.resetForTests();
+			safeRmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses an over-budget BashTool.execute command without side effects", async () => {
+		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gjc-rm-guard-budget-")));
+		const harness = createSteerHarness(root);
+		const marker = path.join(root, "over-budget-marker");
+		const colons = Array.from({ length: ANALYSIS_VISIT_LIMIT }, () => ":").join("\n");
+		try {
+			const tool = new BashTool(harness.session);
+			await expect(
+				tool.execute("over-budget", { command: `touch "${marker}"\n${colons}`, cwd: root, timeout: 30 }, undefined),
+			).rejects.toThrow(/analysis limit/i);
+			expect(fs.existsSync(marker)).toBe(false);
 		} finally {
 			await harness.manager.dispose();
 			AsyncJobManager.resetForTests();
