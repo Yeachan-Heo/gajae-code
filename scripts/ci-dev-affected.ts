@@ -165,6 +165,12 @@ function isAiCatalogModelPath(changedPath: string): boolean {
 	return AI_MODEL_CATALOG_FULL_TEST_PATHS.has(changedPath) || changedPath.startsWith(AI_PROVIDER_MODELS_PATH_PREFIX);
 }
 
+// Native install generation and declarations are verified by a dedicated
+// reproducibility regression whose basename matches none of the owners.
+const NATIVE_GENERATED_INSTALL_BEHAVIORAL_OWNER_TESTS = [
+	"packages/natives/test/native-generated-install.test.ts",
+] as const;
+
 const BEHAVIORAL_OWNER_TESTS: Readonly<Record<string, readonly string[]>> = {
 	"packages/coding-agent/src/prompts/agent-fragments/browser-aside.md": [
 		"packages/coding-agent/test/sdk-browser-aside-backend.test.ts",
@@ -214,6 +220,9 @@ const BEHAVIORAL_OWNER_TESTS: Readonly<Record<string, readonly string[]>> = {
 	"crates/pi-natives/src/path_identity.rs": ["packages/natives/test/path-identity-posix.test.ts"],
 	"crates/pi-natives/src/svg.rs": ["packages/natives/test/native.test.ts"],
 	"crates/pi-natives/src/tty_writer.rs": ["packages/tui/test/terminal-writer.test.ts"],
+	"packages/natives/scripts/gen-enums.ts": NATIVE_GENERATED_INSTALL_BEHAVIORAL_OWNER_TESTS,
+	"packages/natives/scripts/build-native.ts": NATIVE_GENERATED_INSTALL_BEHAVIORAL_OWNER_TESTS,
+	"packages/natives/native/index.d.ts": NATIVE_GENERATED_INSTALL_BEHAVIORAL_OWNER_TESTS,
 	"crates/pi-edit/src/fuzzy.rs": ["packages/natives/test/differential/edit-fuzzy.test.ts"],
 	"crates/pi-edit/src/modes/replace.rs": ["packages/natives/test/differential/edit-fuzzy.test.ts"],
 	"crates/pi-natives/src/edit.rs": [
