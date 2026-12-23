@@ -5256,6 +5256,8 @@ export function createNotificationsExtension(
 		const existingRuntime = runtimes.get(id);
 		if (existingRuntime) {
 			activeRuntimeId = id;
+			const { cfg: currentCfg } = resolveSettings(options.settings);
+			existingRuntime.server.configureProviderHumanReplyCredentials(providerHumanReplyCredentials(currentCfg));
 			if (lifecycleRequired) {
 				if (existingRuntime.host.started) lifecycleStartupCapability?.settleStarted();
 				else return failLifecycleStartup("failed", "SDK host is not started.");
@@ -9581,11 +9583,13 @@ export function createNotificationsExtension(
 				};
 				const pending = pendingInteractive.get(reply.id);
 				if (pending) {
-					if (pending.humanBlocked && reply.providerHumanReply !== true) {
+					const providerReplyAfterDisable = (): boolean =>
+						providerHumanReplyCredentials(resolveSettings(options.settings).cfg).length === 0;
+					if (pending.humanBlocked && (reply.providerHumanReply !== true || providerReplyAfterDisable())) {
 						// Generic SDK replies hold only the session token; only a connection
-						// that proved possession of a configured notification-provider
+						// that proved possession of a currently enabled notification-provider
 						// credential may settle a human-blocked ask. Terminalize the claim and
-						// reissue the action so the ask stays answerable by the provider.
+						// reissue the action so the ask stays answerable by a live provider.
 						if (pendingInteractive.get(reply.id) === pending) pendingInteractive.delete(reply.id);
 						try {
 							native.closeClaimInvalid(reply.replyReceiptId, "human_reply_required");
@@ -9624,6 +9628,13 @@ export function createNotificationsExtension(
 						settle(settlement: AskSettlement): Promise<AskSettlementResult> {
 							if (settled) return settled;
 							settled = Promise.resolve().then(async () => {
+								if (!pending.humanBlocked || providerReplyAfterDisable()) {
+									try {
+										native.closeClaimInvalid(reply.replyReceiptId, "human_reply_required");
+									} catch {}
+									pending.fail(reply.id);
+									return { kind: "invalid_closed" };
+								}
 								if (!replyIsCurrent()) {
 									try {
 										native.closeClaimInvalid(reply.replyReceiptId, "policy_changed");
@@ -10485,6 +10496,10 @@ export function createNotificationsExtension(
 			}
 			const runtime = runtimes.get(binding.sessionId);
 			if (runtime) {
+				if (!runtime.stopping) {
+					const { cfg: currentCfg } = resolveSettings(options.settings);
+					runtime.server.configureProviderHumanReplyCredentials(providerHumanReplyCredentials(currentCfg));
+				}
 				if (runtime.notificationOwnerState === "retry") {
 					const { cfg, settings, settingsAvailable } = resolveSettings(options.settings);
 					if (!settingsAvailable || !settings) return "failed";
@@ -10508,6 +10523,11 @@ export function createNotificationsExtension(
 			return result.status === "started" || result.status === "already" ? "started" : result.status;
 		},
 		stop: async binding => await stopSession(binding.sessionId, "notifications"),
+		syncProviderReplyCredentials: (binding, cfg) => {
+			const runtime = runtimes.get(binding.sessionId);
+			if (!runtime || runtime.stopping) return;
+			runtime.server.configureProviderHumanReplyCredentials(providerHumanReplyCredentials(cfg));
+		},
 		isolateTelegram: async binding => {
 			const runtime = runtimes.get(binding.sessionId);
 			if (runtime) {

@@ -84,6 +84,11 @@ export interface NotificationSessionRuntime<Context extends NotificationSessionC
 	isolateTelegram?(binding: BoundNotificationSession<Context>): Promise<NotificationEndpointStartResult>;
 	/** Refresh mutable delivery policy from the same configuration snapshot used for reconciliation. */
 	refreshPolicy?(binding: BoundNotificationSession<Context>, policy: NotificationRuntimePolicy): void;
+	/**
+	 * Update the native server's accepted provider reply credentials from the
+	 * authoritative configuration, revoking provenance for removed credentials.
+	 */
+	syncProviderReplyCredentials?(binding: BoundNotificationSession<Context>, cfg: NotificationConfig): void;
 	/** Enables delivery only after the controller has committed a stable policy. */
 	activate?(binding: BoundNotificationSession<Context>): void;
 }
@@ -284,6 +289,25 @@ export class NotificationSessionController {
 		}
 	}
 
+	/** Update the active session endpoint's accepted provider reply credentials from current config. */
+	async syncProviderReplyCredentials<Context extends NotificationSessionContext>(context: Context): Promise<void> {
+		const binding = this.bind(context);
+		try {
+			await this.#enqueue(binding, async () => {
+				let cfg: NotificationConfig;
+				try {
+					cfg = this.#getConfig();
+				} catch {
+					return;
+				}
+				const runtime = this.#runtime as NotificationSessionRuntime<Context> | undefined;
+				runtime?.syncProviderReplyCredentials?.(binding, cfg);
+			});
+		} finally {
+			binding.unbind();
+		}
+	}
+
 	/** Clear a block only after the caller has verified a safe same-identity reconnect or restore. */
 	async clearBlockedRuntime<Context extends NotificationSessionContext>(context: Context): Promise<void> {
 		const binding = this.bind(context);
@@ -342,6 +366,7 @@ export class NotificationSessionController {
 				if (runtime?.isRunning(binding)) await runtime.stop(binding);
 				return { outcome: "failed", status: this.#failClosedStatus(binding, runtime) };
 			}
+			runtime?.syncProviderReplyCredentials?.(binding, cfg);
 			const nonTelegramEffective =
 				isProviderEffectivelyEnabled(cfg, "discord") || isProviderEffectivelyEnabled(cfg, "slack");
 			if (nonTelegramEffective) this.#blockedRuntimeSessions.delete(binding.sessionId);

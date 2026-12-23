@@ -9,8 +9,14 @@ import {
 	recordUltragoalBlockerClassification,
 	recordUltragoalCriticVerdict,
 } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-runtime";
+import { getNotificationConfig } from "../src/sdk/bus/config";
 import { createNotificationsExtension } from "../src/sdk/bus/index";
-import { providerHumanReplyProof, slackProviderHumanReplyCredential } from "../src/sdk/provider-human-reply";
+import { NotificationSessionController } from "../src/sdk/bus/session-control";
+import {
+	providerHumanReplyCredentials,
+	providerHumanReplyProof,
+	slackProviderHumanReplyCredential,
+} from "../src/sdk/provider-human-reply";
 import { AskTool } from "../src/tools/ask";
 import { getAskAnswerSource } from "../src/tools/ask-answer-registry";
 import { listPendingAsks } from "../src/tools/pending-asks";
@@ -24,6 +30,7 @@ import {
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 const PROVIDER_TOKEN = "telegram-provider-test-token";
+const DISCORD_TOKEN = "discord-provider-test-token";
 async function waitFor(pred: () => boolean, ms = 4000, label = "condition"): Promise<void> {
 	const start = Date.now();
 	while (!pred()) {
@@ -86,8 +93,11 @@ async function connectSocket(
 }
 
 interface SetupOptions {
-	settings?: Record<string, string>;
+	settings?: Record<string, unknown>;
 	ensureProviderDaemon?: (provider: "discord" | "slack", settings: Settings) => Promise<unknown>;
+	ensureTelegramDaemon?: (input: {
+		settings: Settings;
+	}) => Promise<"owner_spawned" | "attached" | "disabled" | "blocked">;
 }
 
 async function setup(options: SetupOptions = {}) {
@@ -101,11 +111,22 @@ async function setup(options: SetupOptions = {}) {
 	const agentDir = path.join(cwd, ".gjc", "agent");
 	const cleanup = await createNotificationFixtureRoot(cwd, agentDir);
 	cleanupRoots.push(cleanup);
+	const settings = isolatedNotificationSettings(
+		agentDir,
+		options.settings ?? {
+			"notifications.enabled": true,
+			"notifications.telegram.botToken": PROVIDER_TOKEN,
+			"notifications.telegram.chatId": "12345",
+		},
+	);
+	const controller = new NotificationSessionController({
+		eligible: true,
+		getConfig: () => getNotificationConfig(settings),
+	});
 	createNotificationsExtension(api, {
-		settings: isolatedNotificationSettings(
-			agentDir,
-			options.settings ?? { "notifications.telegram.botToken": PROVIDER_TOKEN },
-		),
+		settings,
+		controller,
+		ensureTelegramDaemon: options.ensureTelegramDaemon ?? (async () => "attached"),
 		...(options.ensureProviderDaemon ? { ensureProviderDaemon: options.ensureProviderDaemon } : {}),
 	});
 	const sid = `ultragoal-ask-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -131,7 +152,65 @@ async function setup(options: SetupOptions = {}) {
 	const endpointFile = path.join(cwd, ".gjc", "state", "sdk", `${sid}.json`);
 	await waitFor(() => fs.existsSync(endpointFile), 4000, "endpoint file");
 	const { url, token } = JSON.parse(fs.readFileSync(endpointFile, "utf8")) as { url: string; token: string };
-	return { cwd, sid, token, url };
+	return { cwd, sid, token, url, settings, controller, ctx };
+}
+
+async function startHumanBlockedAsk(cwd: string, sid: string) {
+	process.env.GJC_SESSION_ID = sid;
+	await createUltragoalPlan({ cwd, brief: "Implement the story" });
+	const classification = await recordUltragoalBlockerClassification({
+		cwd,
+		classification: "human_blocked",
+		evidence: "User must provide production API credentials",
+	});
+	await recordUltragoalCriticVerdict({
+		cwd,
+		terminus: "pause",
+		verdict: "OKAY",
+		evidence: "critic reviewed the human-only blocker",
+		classificationEventId: classification.eventId,
+	});
+	const tool = new AskTool({
+		cwd,
+		hasUI: true,
+		getSessionId: () => sid,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		settings: Settings.isolated(),
+		getAskAnswerSource: () => getAskAnswerSource(sid),
+	} as never);
+	const context = {
+		hasUI: true,
+		ui: {
+			select: async (_prompt: string, _options: string[], dialogOptions?: { signal?: AbortSignal }) =>
+				await new Promise<string | undefined>(resolve => {
+					dialogOptions?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+				}),
+			editor: async () => undefined,
+		},
+		abort: () => {},
+	} as unknown as AgentToolContext;
+	const execution = tool.execute(
+		"call-human-blocked",
+		{
+			questions: [
+				{ id: "credentials", question: "Which credentials?", options: [{ label: "Vault" }, { label: "Env" }] },
+			],
+		},
+		undefined,
+		undefined,
+		context,
+	);
+	let settled = false;
+	void execution.then(
+		() => {
+			settled = true;
+		},
+		() => {
+			settled = true;
+		},
+	);
+	return { execution, isSettled: () => settled };
 }
 
 test("human-blocked ultragoal ask is delivered to the interactive notification source", async () => {
@@ -292,6 +371,7 @@ test("a revoked Slack actor cannot settle a human-blocked ask through a stale da
 	try {
 		const { cwd, sid, token, url } = await setup({
 			settings: {
+				"notifications.enabled": true,
 				"notifications.slack.botToken": slackConfig.botToken,
 				"notifications.slack.appToken": slackConfig.appToken,
 				"notifications.slack.workspaceId": slackConfig.workspaceId,
@@ -373,6 +453,109 @@ test("a revoked Slack actor cannot settle a human-blocked ask through a stale da
 		expect(settled).toBe(false);
 		expect(provider.frames.findLast(isAsk)!.id).toBe(action.id);
 		provider.ws.send(JSON.stringify({ type: "reply", id: action.id, answer: 0, token }));
+		const result = await execution;
+		expect(result.content).toEqual([{ type: "text", text: "User selected: Vault" }]);
+	} finally {
+		if (prevSession === undefined) delete process.env.GJC_SESSION_ID;
+		else process.env.GJC_SESSION_ID = prevSession;
+		if (prevEnv === undefined) delete process.env.GJC_NOTIFICATIONS;
+		else process.env.GJC_NOTIFICATIONS = prevEnv;
+	}
+}, 20_000);
+
+test("a disabled Discord credential cannot settle a human-blocked ask during the teardown interval", async () => {
+	const prevEnv = process.env.GJC_NOTIFICATIONS;
+	const prevSession = process.env.GJC_SESSION_ID;
+	process.env.GJC_NOTIFICATIONS = "1";
+	try {
+		const { cwd, sid, token, url, settings, controller, ctx } = await setup({
+			settings: {
+				"notifications.enabled": true,
+				"notifications.discord.botToken": DISCORD_TOKEN,
+				"notifications.discord.applicationId": "app",
+				"notifications.discord.guildId": "guild",
+				"notifications.discord.parentChannelId": "parent",
+			},
+			ensureProviderDaemon: async () => "attached",
+		});
+		const discord = await connectSocket(url, token, { providerCredential: DISCORD_TOKEN });
+		const { execution, isSettled } = await startHumanBlockedAsk(cwd, sid);
+		const isAsk = (frame: Record<string, unknown>) => frame.type === "action_needed" && frame.kind === "ask";
+		await waitFor(() => discord.frames.some(isAsk), 4000, "discord human-blocked ask");
+		const action = discord.frames.find(isAsk)!;
+
+		// The durable disable is committed before the daemon teardown is awaited;
+		// the active session server must already have dropped the disabled
+		// provider's credential and revoked existing connection provenance.
+		settings.set("notifications.discord.enabled", false);
+		await controller.syncProviderReplyCredentials(ctx);
+		expect(providerHumanReplyCredentials(getNotificationConfig(settings))).toEqual([]);
+		discord.ws.send(JSON.stringify({ type: "reply", id: action.id, answer: 0, token }));
+		await waitFor(
+			() => discord.frames.some(frame => frame.type === "reply_rejected" && frame.reason === "unauthorized"),
+			4000,
+			"rejected disabled Discord reply",
+		);
+		expect(isSettled()).toBe(false);
+		expect(discord.frames.findLast(isAsk)!.id).toBe(action.id);
+
+		// A replacement connection attested after re-enable can settle the ask.
+		settings.set("notifications.discord.enabled", true);
+		await controller.syncProviderReplyCredentials(ctx);
+		const replacement = await connectSocket(url, token, { providerCredential: DISCORD_TOKEN });
+		await waitFor(
+			() => replacement.frames.some(frame => frame.type === "action_needed" && frame.kind === "ask"),
+			4000,
+			"reissued ask after re-enable",
+		);
+		replacement.ws.send(JSON.stringify({ type: "reply", id: action.id, answer: 0, token }));
+		const result = await execution;
+		expect(result.content).toEqual([{ type: "text", text: "User selected: Vault" }]);
+	} finally {
+		if (prevSession === undefined) delete process.env.GJC_SESSION_ID;
+		else process.env.GJC_SESSION_ID = prevSession;
+		if (prevEnv === undefined) delete process.env.GJC_NOTIFICATIONS;
+		else process.env.GJC_NOTIFICATIONS = prevEnv;
+	}
+}, 20_000);
+
+test("live Discord credential rotation updates the active session server", async () => {
+	const prevEnv = process.env.GJC_NOTIFICATIONS;
+	const prevSession = process.env.GJC_SESSION_ID;
+	process.env.GJC_NOTIFICATIONS = "1";
+	const rotatedToken = `${DISCORD_TOKEN}-rotated`;
+	try {
+		const { cwd, sid, token, url, settings, controller, ctx } = await setup({
+			settings: {
+				"notifications.enabled": true,
+				"notifications.discord.botToken": DISCORD_TOKEN,
+				"notifications.discord.applicationId": "app",
+				"notifications.discord.guildId": "guild",
+				"notifications.discord.parentChannelId": "parent",
+			},
+			ensureProviderDaemon: async () => "attached",
+		});
+		const oldProvider = await connectSocket(url, token, { providerCredential: DISCORD_TOKEN });
+		const { execution, isSettled } = await startHumanBlockedAsk(cwd, sid);
+		const isAsk = (frame: Record<string, unknown>) => frame.type === "action_needed" && frame.kind === "ask";
+		await waitFor(() => oldProvider.frames.some(isAsk), 4000, "discord human-blocked ask");
+		const action = oldProvider.frames.find(isAsk)!;
+
+		// Rotating the token must replace the live server's accepted credential set
+		// before the replacement daemon attaches, revoking the old provenance.
+		settings.set("notifications.discord.botToken", rotatedToken);
+		await controller.syncProviderReplyCredentials(ctx);
+		expect(providerHumanReplyCredentials(getNotificationConfig(settings))).toEqual([rotatedToken]);
+		const replacement = await connectSocket(url, token, { providerCredential: rotatedToken });
+		await waitFor(() => replacement.frames.some(isAsk), 4000, "replacement ask delivery");
+		oldProvider.ws.send(JSON.stringify({ type: "reply", id: action.id, answer: 0, token }));
+		await waitFor(
+			() => oldProvider.frames.some(frame => frame.type === "reply_rejected" && frame.reason === "unauthorized"),
+			4000,
+			"rejected rotated-out Discord credential",
+		);
+		expect(isSettled()).toBe(false);
+		replacement.ws.send(JSON.stringify({ type: "reply", id: action.id, answer: 0, token }));
 		const result = await execution;
 		expect(result.content).toEqual([{ type: "text", text: "User selected: Vault" }]);
 	} finally {

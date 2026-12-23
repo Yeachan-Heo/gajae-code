@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { isProviderEffectivelyEnabled, type NotificationConfig } from "./bus/config";
 
 /** Wire frame a notification adapter uses to attest provider provenance for one connection. */
 export const PROVIDER_HUMAN_REPLY_ATTESTATION_TYPE = "provider_human_reply_attestation";
@@ -46,16 +47,45 @@ export function slackProviderHumanReplyCredentials(slack: {
 		.map(base => `${base}\0gjc-slack-actor\0${slack.authorizedUserId ?? ""}`);
 }
 
-/** Configured provider credentials accepted as proof of notification-provider identity. */
+/** Credentials of providers that are currently effectively enabled and may attest human replies. */
 export function providerHumanReplyCredentials(config: {
+	enabled?: boolean;
 	botToken?: string;
-	discord?: { botToken?: string };
-	slack?: { botToken?: string; appToken?: string; authorizedUserId?: string };
+	chatId?: string;
+	telegram?: { enabled?: boolean };
+	discord?: {
+		enabled?: boolean;
+		botToken?: string;
+		applicationId?: string;
+		guildId?: string;
+		parentChannelId?: string;
+	};
+	slack?: {
+		enabled?: boolean;
+		botToken?: string;
+		appToken?: string;
+		workspaceId?: string;
+		channelId?: string;
+		authorizedUserId?: string;
+	};
+	providerIssues?: NotificationConfig["providerIssues"];
 }): string[] {
-	const credentials = [
-		config.botToken,
-		config.discord?.botToken,
-		...(config.slack ? slackProviderHumanReplyCredentials(config.slack) : []),
-	].filter((credential): credential is string => typeof credential === "string" && credential.length > 0);
-	return [...new Set(credentials)];
+	const normalized = {
+		...config,
+		enabled: config.enabled === true,
+		discord: config.discord ?? {},
+		slack: config.slack ?? {},
+	} as NotificationConfig;
+	const credentials: Array<string | undefined> = [];
+	if (isProviderEffectivelyEnabled(normalized, "telegram")) credentials.push(normalized.botToken);
+	if (isProviderEffectivelyEnabled(normalized, "discord")) credentials.push(normalized.discord.botToken);
+	if (isProviderEffectivelyEnabled(normalized, "slack"))
+		credentials.push(...slackProviderHumanReplyCredentials(normalized.slack));
+	return [
+		...new Set(
+			credentials.filter(
+				(credential): credential is string => typeof credential === "string" && credential.length > 0,
+			),
+		),
+	];
 }
