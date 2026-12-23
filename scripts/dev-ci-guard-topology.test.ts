@@ -135,7 +135,8 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 		expect(run).toContain('refs/heads/dev:refs/remotes/origin/dev');
 		// Pin complete stack diffs to the common ancestor and prove clean dev integration
 		expect(run).toContain('base_sha="$(git merge-base "$dev_sha" "$PR_HEAD_SHA"');
-		expect(run).toContain('merge-recursive "$base_sha" -- "$dev_sha" "$PR_HEAD_SHA"');
+		expect(run).toContain('git merge-base --all "$dev_sha" "$PR_HEAD_SHA"');
+		expect(run).toContain('merge-recursive "${merge_bases[@]}" -- "$dev_sha" "$PR_HEAD_SHA"');
 		expect(run).toContain('echo "effective_base_sha=$base_sha"');
 		// Validate that target branch commits are included in the head
 		expect(run).toContain('git merge-base --is-ancestor "$PR_BASE_SHA" "$PR_HEAD_SHA"');
@@ -845,6 +846,47 @@ async function stackedRepository(): Promise<{
 	};
 }
 
+/**
+ * Builds a real criss-cross history whose two best merge bases are `lowerTip`
+ * and `sideTip`: dev merged both cleanly, while `head` merged them with a
+ * different resolution. A regular Git merge is clean, but a single-base
+ * merge-recursive check conflicts on whichever base is chosen.
+ */
+async function crissCrossRepository(): Promise<{
+	root: string;
+	served: string;
+	shas: Record<string, string>;
+}> {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "dev-ci-criss-cross-"));
+	tempDirs.push(root);
+	const work = path.join(root, "work");
+	await fs.mkdir(work);
+	const git = (...args: string[]) =>
+		$`git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false ${args}`.cwd(work).quiet();
+	const commit = async (files: Record<string, string>, message: string): Promise<string> => {
+		for (const [file, content] of Object.entries(files)) await Bun.write(path.join(work, file), content);
+		await git("add", "-A");
+		await git("commit", "-q", "-m", message);
+		return (await git("rev-parse", "HEAD")).text().trim();
+	};
+	await git("init", "-q", "-b", "dev");
+	const base = await commit({ "f.txt": "base\n", "h.txt": "base\n" }, "base");
+	const lowerTip = await commit({ "f.txt": "b\n" }, "lower-b");
+	await git("checkout", "-q", "-b", "head", base);
+	const sideTip = await commit({ "h.txt": "c\n" }, "head-c");
+	await git("merge", "-q", "--no-commit", "--no-ff", lowerTip);
+	const head = await commit({ "f.txt": "eb\n", "h.txt": "e\n" }, "head-criss-cross-merge");
+	await git("checkout", "-q", "dev");
+	await git("merge", "-q", "--no-edit", sideTip);
+	const devTip = (await git("rev-parse", "HEAD")).text().trim();
+
+	const served = path.join(root, "repo.git");
+	await $`git clone -q --bare ${work} ${served}`.quiet();
+	await $`git -C ${served} config uploadpack.allowAnySHA1InWant true`.quiet();
+	await $`git -C ${served} config uploadpack.allowFilter true`.quiet();
+	return { root, served, shas: { base, lowerTip, sideTip, devTip, head } };
+}
+
 async function resolve(
 	root: string,
 	env: {
@@ -888,6 +930,20 @@ describe("dev-ci resolve-effective-base", () => {
 		const paths = changed.text().trim().split("\n");
 		expect(paths).toContain("parent.txt");
 		expect(paths).toContain("child.txt");
+	});
+
+	test("uses all best merge bases for criss-cross histories", async () => {
+		const { root, shas } = await crissCrossRepository();
+		const bases = await $`git -C ${path.join(root, "work")} merge-base --all ${shas.devTip} ${shas.head}`.quiet();
+		expect(bases.text().trim().split("\n").sort()).toEqual([shas.lowerTip, shas.sideTip].sort());
+		const result = await resolve(root, {
+			PR_BASE_REF: "lower",
+			PR_BASE_SHA: shas.lowerTip,
+			PR_HEAD_SHA: shas.head,
+		});
+		expect(result.exitCode).toBe(0);
+		const effective = result.output.trim().replace(/^effective_base_sha=/, "");
+		expect([shas.lowerTip, shas.sideTip]).toContain(effective);
 	});
 
 	test("uses dev as the comparison base when the stacked head contains dev and its target tip", async () => {
