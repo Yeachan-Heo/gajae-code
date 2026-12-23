@@ -204,10 +204,12 @@ import { reconcileFallbackCredentialPins } from "../session/account-inventory";
 import { withAcpWorkspace } from "../session/acp-workspace";
 import {
 	AgentSession,
+	captureMonitorNotificationDestination,
 	type ForkContextSeed,
 	isSessionDisposalIncompleteError,
 	type SessionMcpControlPort,
 	type SessionMcpDeclaredServer,
+	sendMonitorNotification,
 } from "../session/agent-session";
 import {
 	AuthBrokerClient,
@@ -4004,8 +4006,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				else signal.addEventListener("abort", () => resolve(), { once: true });
 				return promise;
 			},
-			getSessionId: () => sessionManager.getSessionId(),
-			getSessionIdentityGeneration: () => sessionManager.getSessionIdentityGeneration(),
+			getSessionId: () => (session?.sessionManager ?? sessionManager).getSessionId(),
+			getSessionIdentityGeneration: () => (session?.sessionManager ?? sessionManager).getSessionIdentityGeneration(),
 			// Subagents inherit the parent's manager; its registered endpoint is
 			// authoritative for owned-registration keying and endpoint-first
 			// manager lookup (the child's own id is never registered), so tools
@@ -4080,7 +4082,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			},
 			buildToolChoiceResult: name => buildNamedToolChoiceResult(name, session.model),
 			sendCustomMessage: (msg, opts) => session.sendCustomMessage(msg, opts),
-			purgeQueuedCustomMessages: predicate => session.purgeQueuedCustomMessages(predicate),
+			[captureMonitorNotificationDestination]: () => session[captureMonitorNotificationDestination](),
+			[sendMonitorNotification]: (msg, opts) => session[sendMonitorNotification](msg, opts),
+			purgeQueuedCustomMessages: (predicate, onTransfer) => session.purgeQueuedCustomMessages(predicate, onTransfer),
 			peekQueueInvoker: () => session.peekQueueInvoker(),
 			peekStandingResolveHandler: () => session.peekStandingResolveHandler(),
 			setStandingResolveHandler: handler => session.setStandingResolveHandler(handler),
