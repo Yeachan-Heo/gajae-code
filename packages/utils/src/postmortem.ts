@@ -480,18 +480,44 @@ function truncateCrashText(text: string, maxBytes: number): string {
 	return bytes.subarray(0, end).toString("utf8");
 }
 
-function boundedMessagePreservingClass(message: string, targetClass: string, maxBytes: number): string {
+function boundedMessagePreservingClass(
+	message: string,
+	targetClass: string,
+	maxBytes: number,
+	fallback: string,
+): string {
 	if (maxBytes <= 0) return "";
 	const prefix = truncateCrashText(message, maxBytes);
 	if (normalizeCrashMessage(prefix) === targetClass) return prefix;
-	if (Buffer.byteLength(targetClass, "utf8") <= maxBytes && normalizeCrashMessage(targetClass) === targetClass)
-		return targetClass;
-	return prefix;
+	return fallback;
 }
 
-function minimalClassPreservingMessage(message: string, targetClass: string): string {
-	if (normalizeCrashMessage(targetClass) === targetClass) return targetClass;
-	return message;
+/**
+ * Smallest bounded projection of a message that still normalizes to its class.
+ *
+ * Normalized classes are not always idempotent: a class truncated at the byte
+ * cap can end inside an open quoted credential, so re-normalizing the class
+ * itself changes it. Search prefixes of the persisted message that preserve
+ * the exact target class instead; a prefix ending within the truncation limit
+ * does so without changing fingerprint identity.
+ */
+function minimalClassPreservingMessage(message: string, targetClass: string, maxBytes: number): string | undefined {
+	if (maxBytes <= 0) return undefined;
+	const targetBytes = Buffer.byteLength(targetClass, "utf8");
+	if (targetBytes > 0 && targetBytes <= maxBytes && normalizeCrashMessage(targetClass) === targetClass)
+		return targetClass;
+	const bounded = truncateCrashText(message, maxBytes);
+	const limit = Buffer.byteLength(bounded, "utf8");
+	if (limit === 0) return normalizeCrashMessage("") === targetClass ? "" : undefined;
+	for (let size = 1; ; size = Math.min(limit, size * 2)) {
+		const prefix = truncateCrashText(bounded, size);
+		if (normalizeCrashMessage(prefix) === targetClass) return prefix;
+		if (size >= limit) break;
+	}
+	// When no prefix reproduces a non-idempotent class (for example a class
+	// truncated inside an open quoted value), persist the bounded normalized
+	// class itself; the marker is recomputed from this stored projection.
+	return targetBytes <= maxBytes ? targetClass : undefined;
 }
 
 function boundCrashStack(stack: string, maxTextBytes: number): string {
@@ -549,14 +575,17 @@ function boundCrashDiagnostic(
 	const fixedBytes = namePrefixBytes + 1;
 	if (fixedBytes >= budget) return undefined;
 	const available = budget - fixedBytes;
-	const minimalMessageBytes = Math.min(
-		Buffer.byteLength(persisted.message, "utf8"),
-		Buffer.byteLength(minimalClassPreservingMessage(persisted.message, targetMessageClass), "utf8"),
-	);
-	if (minimalMessageBytes > available) return undefined;
+	const minimalMessage = minimalClassPreservingMessage(persisted.message, targetMessageClass, available);
+	if (minimalMessage === undefined) return undefined;
+	const minimalMessageBytes = Buffer.byteLength(minimalMessage, "utf8");
 	const stackText = boundCrashStack(persisted.stack, available - minimalMessageBytes);
 	const usedStack = Buffer.byteLength(stackText, "utf8");
-	const message = boundedMessagePreservingClass(persisted.message, targetMessageClass, available - usedStack);
+	const message = boundedMessagePreservingClass(
+		persisted.message,
+		targetMessageClass,
+		available - usedStack,
+		minimalMessage,
+	);
 	const usedMessage = Buffer.byteLength(message, "utf8");
 	const remaining = available - usedStack - usedMessage;
 	let payloadText = "";
