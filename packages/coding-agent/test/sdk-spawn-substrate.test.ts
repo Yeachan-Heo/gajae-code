@@ -864,6 +864,75 @@ describe("Broker spawn substrate provider", () => {
 		await expect(fs.stat(pendingRecoveryDirectory)).rejects.toMatchObject({ code: "ENOENT" });
 	});
 
+	it("reclaims only proven pre-dispatch launch markers and keeps ambiguous markers uncertain", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-substrate-cwd-"));
+		const launchStateRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-launch-state-"));
+		temporaryDirectories.push(cwd, launchStateRoot);
+		const provider = createSpawnSubstrateProvider({
+			platform: "linux",
+			selectMultiplexer: () => "none",
+			launchStateRoot,
+		});
+		const writeMarker = async (childSessionId: string, name: string, value: unknown) => {
+			const directory = path.join(
+				launchStateRoot,
+				"sdk",
+				"spawn-launches",
+				createHash("sha256").update(childSessionId, "utf8").digest("hex"),
+			);
+			await fs.mkdir(directory, { recursive: true });
+			await fs.writeFile(path.join(directory, name), `${JSON.stringify(value)}\n`);
+		};
+
+		await writeMarker("pre-dispatch-child", "pending.json", {
+			version: 2,
+			phase: "pre_dispatch",
+			childSessionId: "pre-dispatch-child",
+		});
+		expect(await provider.recoverLaunch!({ childSessionId: "pre-dispatch-child", cwd })).toEqual({
+			kind: "absent",
+		});
+
+		await writeMarker("legacy-pending-child", "pending.json", {
+			version: 1,
+			childSessionId: "legacy-pending-child",
+		});
+		expect(await provider.recoverLaunch!({ childSessionId: "legacy-pending-child", cwd })).toEqual({
+			kind: "uncertain",
+		});
+
+		await writeMarker("dispatched-child", "pending.json", {
+			version: 2,
+			phase: "pre_dispatch",
+			childSessionId: "dispatched-child",
+		});
+		await writeMarker("dispatched-child", "dispatched.json", {
+			version: 1,
+			childSessionId: "dispatched-child",
+		});
+		expect(await provider.recoverLaunch!({ childSessionId: "dispatched-child", cwd })).toEqual({
+			kind: "uncertain",
+		});
+	});
+
+	it("requires a viable managed substrate on Darwin and allows headless elsewhere", () => {
+		const unavailable = createSpawnSubstrateProvider({
+			platform: "darwin",
+			selectMultiplexer: () => "none",
+		});
+		expect(unavailable.availability?.()).toMatchObject({ ok: false, code: "substrate_unavailable" });
+		const available = createSpawnSubstrateProvider({
+			platform: "darwin",
+			selectMultiplexer: () => "tmux",
+		});
+		expect(available.availability?.()).toEqual({ ok: true });
+		const linux = createSpawnSubstrateProvider({
+			platform: "linux",
+			selectMultiplexer: () => "none",
+		});
+		expect(linux.availability?.()).toEqual({ ok: true });
+	});
+
 	it("returns gone only after the durable headless proof matches an absent process", async () => {
 		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-substrate-"));
 		temporaryDirectories.push(cwd);

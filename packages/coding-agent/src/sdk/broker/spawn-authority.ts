@@ -3,6 +3,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { canonicalJson } from "./canonical-json";
+import type { SpawnSubstrateAvailability } from "./spawn-substrate";
 
 /** Nested hosted enrollment is disabled; the enrolled top-level parent is the root. */
 export const HOSTED_CHILDREN_PER_ROOT = 4;
@@ -94,6 +95,8 @@ export type SpawnLifecycleOwnerResolution =
 	| { ok: false; code: "owner_deadline" | "owner_unsupported" | "owner_proof_failed" | "owner_ambiguous" };
 
 export interface SpawnSubstrateProvider {
+	/** Whether this host can reach a viable managed substrate for spawned children. */
+	availability?(): SpawnSubstrateAvailability;
 	launch(spec: SpawnSubstrateLaunchSpec): Promise<
 		| { ok: true; proof: SpawnSubstrateProof }
 		| {

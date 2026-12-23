@@ -17,6 +17,7 @@ import {
 	SpawnAuthorityStore,
 	type SpawnLaunchRecovery,
 } from "../src/sdk/broker/spawn-authority";
+import { DARWIN_SPAWN_SUBSTRATE_REQUIREMENT } from "../src/sdk/broker/spawn-substrate";
 import { SdkClient, SdkClientError } from "../src/sdk/client/client";
 import { SessionSdkHost } from "../src/sdk/host/host";
 import type { SessionSdkTransport } from "../src/sdk/host/session-runtime";
@@ -90,6 +91,7 @@ async function fixture(
 	let launchCount = 0;
 	let seedCount = 0;
 	let closeCount = 0;
+	let substrateUnavailable = false;
 	let childAlive = recoveredChildAlive;
 	let recoverLaunchResult: SpawnLaunchRecovery = recovery;
 	let recoverLaunchLocator: { childSessionId: string; cwd: string } | undefined;
@@ -200,6 +202,10 @@ async function fixture(
 	const broker = new Broker({
 		agentDir: root,
 		spawnSubstrateProvider: {
+			availability: () =>
+				substrateUnavailable
+					? { ok: false, code: "substrate_unavailable", message: DARWIN_SPAWN_SUBSTRATE_REQUIREMENT }
+					: { ok: true },
 			async launch(input) {
 				launchCount++;
 				launchEnvironment = { ...input.inheritedEnv, ...input.env };
@@ -435,6 +441,9 @@ async function fixture(
 		},
 		setMode(value: typeof mode) {
 			mode = value;
+		},
+		setSubstrateUnavailable(value = true) {
+			substrateUnavailable = value;
 		},
 		setBeforeInstall(value: () => void) {
 			beforeInstall = value;
@@ -1148,7 +1157,7 @@ describe("connection-owned parent spawn admission", () => {
 		}
 	});
 
-	it("does not transfer an accepted child to a fresh lease on conflicting replay after restart", async () => {
+	it("revokes and closes an accepted child across restart and never transfers it to a fresh lease", async () => {
 		const first = await fixture();
 		try {
 			await first.spawn();
@@ -1158,7 +1167,7 @@ describe("connection-owned parent spawn admission", () => {
 		const resumed = await fixture("supported", false, first.root);
 		try {
 			const authority = (await resumed.store()).listAuthorities()[0]!;
-			expect(authority.closeState).toBe("active");
+			expect(authority.closeState).toBe("closed");
 			await expect(resumed.spawn()).rejects.toMatchObject({ code: "idempotency_conflict" });
 			expect(() =>
 				resumed.broker.parentConnections.childLease(resumed.connection, authority.lifecycleIdentity),
@@ -1542,6 +1551,53 @@ describe("connection-owned parent spawn admission", () => {
 			).toMatchObject({ ok: false, error: { code: "not_owned" } });
 			expect((await f.store()).listAuthorities()).toEqual([]);
 			expect(f.counts).toEqual({ launches: 0, seeds: 0, closes: 0 });
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("refuses spawn admission before durable ownership when no viable managed substrate exists", async () => {
+		const f = await fixture();
+		try {
+			f.setSubstrateUnavailable();
+			await expect(f.spawn("no-substrate")).rejects.toMatchObject({
+				code: "substrate_unavailable",
+				message: expect.stringContaining("require tmux"),
+			});
+			expect(f.counts).toEqual({ launches: 0, seeds: 0, closes: 0 });
+			expect((await f.store()).claims()).toEqual([]);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("revoking the parent lease aborts later turns and closes the accepted child without reaping grace", async () => {
+		const f = await fixture();
+		try {
+			await f.spawn("accepted-child");
+			const prepared = await f.broker.handleRequest(
+				"subsession.turn.prepare",
+				{ sessionId: f.childId },
+				"later-turn-key",
+				f.connection,
+			);
+			expect(prepared).toMatchObject({ ok: true });
+			const clientRef = (prepared as { result: { clientRef: string } }).result.clientRef;
+			f.setRouterResult({
+				status: "in_flight",
+				clientRef,
+				commandId: "later-command",
+				turnId: "later-turn",
+			});
+			f.setActiveSeedToken("later-command:later-turn");
+			f.lease.revoke();
+			for (let i = 0; i < 200; i++) {
+				if (f.counts.closes === 1 && f.seedAborts.includes("later-command:later-turn")) break;
+				await Bun.sleep(10);
+			}
+			expect(f.counts.closes).toBe(1);
+			expect(f.seedAborts).toContain("later-command:later-turn");
+			expect((await f.store()).listAuthorities()[0]?.closeState).toBe("closed");
 		} finally {
 			await f.dispose();
 		}

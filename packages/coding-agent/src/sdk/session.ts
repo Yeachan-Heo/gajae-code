@@ -72,7 +72,7 @@ import {
 import { resolveModelProfileName } from "../config/model-profile-contract";
 import type { ModelProfileOwnershipMarker } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
-import { kNoAuth, ModelRegistry } from "../config/model-registry";
+import { kNoAuth, ModelRegistry, modelCredentialBaseUrl } from "../config/model-registry";
 import {
 	formatModelString,
 	type ModelMatchPreferences,
@@ -292,6 +292,7 @@ import { EventBus } from "../utils/event-bus";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
 import type { WorkspaceTree } from "../workspace-tree";
 import { createParentCapabilityGrant, type ParentCapabilityGrant } from "./broker/parent-capability";
+import { spawnSubstrateAvailability } from "./broker/spawn-substrate";
 import {
 	credentialStoreFingerprint,
 	filterInheritedContextTools,
@@ -5103,7 +5104,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					const credentialRowId = authStorage.getEffectivePersistedCredentialRowId(
 						session.model.provider,
 						session.credentialSessionId,
-						{ owner: modelRegistry.getAuthStorageOwner() },
+						{
+							owner: modelRegistry.getAuthStorageOwner(),
+							baseUrl: modelCredentialBaseUrl(session.model),
+						},
 					);
 					if (credentialRowId === undefined)
 						throw new Error("Hosted children require a bound persisted credential row.");
@@ -5165,7 +5169,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			!masterModeContext &&
 			!lifecycleStartupCapability &&
 			!options.ephemeral &&
-			!options.inheritedContext
+			!options.inheritedContext &&
+			spawnSubstrateAvailability().ok
 		) {
 			parentCapabilityGrant = await createParentGrant(cwd);
 			// Only the SDK WebSocket host currently supports the private handshake.
@@ -5179,6 +5184,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (
 					authStorage.getEffectivePersistedCredentialRowId(model.provider, credentialSessionId, {
 						owner: modelRegistry.getAuthStorageOwner(),
+						baseUrl: modelCredentialBaseUrl(model),
 					}) === undefined
 				)
 					throw new Error("Hosted children require a bound persisted credential row.");
