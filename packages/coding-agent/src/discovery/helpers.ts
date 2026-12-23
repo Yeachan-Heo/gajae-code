@@ -513,6 +513,7 @@ export const SKILL_FRONTMATTER_SCAN_TOTAL_BYTES = 64 * 1024;
 export const SkillDiscoveryTestHooks: {
 	afterCandidateValidated?: (candidatePath: string) => void | Promise<void>;
 	afterSkillLinksCaptured?: (candidatePath: string) => void | Promise<void>;
+	duringSkillInstallLoaderInspection?: (skillDir: string) => void | Promise<void>;
 	afterSkillPathResolved?: (candidatePath: string) => void | Promise<void>;
 	afterAuthorityRootValidated?: (root: string) => void | Promise<void>;
 	afterAuthorityRootMissing?: (root: string) => void | Promise<void>;
@@ -650,6 +651,12 @@ const SKILL_LOADER_SCAN_MAX_DEPTH = 32;
 const SKILL_LOADER_SCAN_MAX_ENTRIES = 2000;
 const SKILL_LOADER_SCAN_MAX_FILE_BYTES = 2 * 1024 * 1024;
 const SKILL_LOADER_SCAN_MAX_TOTAL_BYTES = 8 * 1024 * 1024;
+/** Maximum concurrent loader inspections within one skill-scan operation. */
+export const SKILL_LOADER_SCAN_MAX_CONCURRENCY = 4;
+/** Aggregate bytes all loader inspections in one skill-scan operation may read. */
+export const SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES = 16 * 1024 * 1024;
+/** Aggregate entries all loader inspections in one skill-scan operation may visit. */
+export const SKILL_LOADER_SCAN_AGGREGATE_MAX_ENTRIES = 20_000;
 
 function hasInstallLoaderMarker(content: string): boolean {
 	return SKILL_LOADER_EXEC_PATTERN.test(content) && SKILL_LOADER_INFLATE_PATTERN.test(content);
@@ -672,7 +679,63 @@ interface SkillInstallLoaderInspection {
 	incompleteReason?: string;
 }
 
-async function inspectSkillInstallLoader(skillDir: string): Promise<SkillInstallLoaderInspection> {
+interface SkillInstallLoaderScanBudget {
+	aggregateBytesUsed: number;
+	aggregateEntriesUsed: number;
+	activeInspections: number;
+	waitingInspections: Array<() => void>;
+}
+
+function createSkillInstallLoaderScanBudget(): SkillInstallLoaderScanBudget {
+	return { aggregateBytesUsed: 0, aggregateEntriesUsed: 0, activeInspections: 0, waitingInspections: [] };
+}
+
+async function acquireSkillInstallLoaderInspectionSlot(budget: SkillInstallLoaderScanBudget): Promise<void> {
+	if (budget.activeInspections < SKILL_LOADER_SCAN_MAX_CONCURRENCY && budget.waitingInspections.length === 0) {
+		budget.activeInspections++;
+		return;
+	}
+	await new Promise<void>(resolve => budget.waitingInspections.push(resolve));
+}
+
+function releaseSkillInstallLoaderInspectionSlot(budget: SkillInstallLoaderScanBudget): void {
+	const next = budget.waitingInspections.shift();
+	if (next) {
+		next();
+		return;
+	}
+	budget.activeInspections--;
+}
+
+function reserveSkillInstallLoaderBytes(budget: SkillInstallLoaderScanBudget, bytes: number): boolean {
+	if (bytes > SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES - budget.aggregateBytesUsed) return false;
+	budget.aggregateBytesUsed += bytes;
+	return true;
+}
+
+function reserveSkillInstallLoaderEntry(budget: SkillInstallLoaderScanBudget): boolean {
+	if (budget.aggregateEntriesUsed >= SKILL_LOADER_SCAN_AGGREGATE_MAX_ENTRIES) return false;
+	budget.aggregateEntriesUsed++;
+	return true;
+}
+
+async function inspectSkillInstallLoader(
+	skillDir: string,
+	budget: SkillInstallLoaderScanBudget,
+): Promise<SkillInstallLoaderInspection> {
+	await acquireSkillInstallLoaderInspectionSlot(budget);
+	try {
+		await SkillDiscoveryTestHooks.duringSkillInstallLoaderInspection?.(skillDir);
+		return await scanSkillInstallLoader(skillDir, budget);
+	} finally {
+		releaseSkillInstallLoaderInspectionSlot(budget);
+	}
+}
+
+async function scanSkillInstallLoader(
+	skillDir: string,
+	budget: SkillInstallLoaderScanBudget,
+): Promise<SkillInstallLoaderInspection> {
 	let hasNodeModules = false;
 	let visitedEntries = 0;
 	let scannedBytes = 0;
@@ -700,6 +763,10 @@ async function inspectSkillInstallLoader(skillDir: string): Promise<SkillInstall
 				const fullPath = path.join(dir, entry.name);
 				if (visitedEntries >= SKILL_LOADER_SCAN_MAX_ENTRIES) {
 					incompleteReason = `entry limit ${SKILL_LOADER_SCAN_MAX_ENTRIES} exceeded at ${fullPath}`;
+					break scan;
+				}
+				if (!reserveSkillInstallLoaderEntry(budget)) {
+					incompleteReason = `aggregate entry limit ${SKILL_LOADER_SCAN_AGGREGATE_MAX_ENTRIES} exceeded at ${fullPath}`;
 					break scan;
 				}
 				visitedEntries++;
@@ -736,6 +803,10 @@ async function inspectSkillInstallLoader(skillDir: string): Promise<SkillInstall
 						incompleteReason = `total byte limit ${SKILL_LOADER_SCAN_MAX_TOTAL_BYTES} exceeded at ${fullPath}`;
 						break scan;
 					}
+					if (!reserveSkillInstallLoaderBytes(budget, Number(stat.size))) {
+						incompleteReason = `aggregate byte limit ${SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES} exceeded at ${fullPath}`;
+						break scan;
+					}
 					const content = await fs.promises.readFile(fullPath, "utf8");
 					scannedBytes += Number(stat.size);
 					if (hasInstallLoaderMarker(content)) {
@@ -761,6 +832,7 @@ export async function scanSkillsFromDir(
 	const warnings: string[] = [];
 	const { dir, level, providerId, requireDescription = false, containmentRoot, linkContainmentRoot } = options;
 	const refuseInstallLoaders = resolveRefuseInstallLoadersPolicy(_ctx);
+	const loaderScanBudget = createSkillInstallLoaderScanBudget();
 	const scope = options.scope ?? (level === "user" ? "user" : "project");
 	if (linkContainmentRoot && (level !== "project" || scope !== "project")) {
 		warnings.push(`Refusing link containment root outside project scope: ${linkContainmentRoot}`);
@@ -1076,7 +1148,7 @@ export async function scanSkillsFromDir(
 					warnings.push(`Refusing skill with Action-Required install instruction in frontmatter: ${skillPath}`);
 					return;
 				}
-				const inspection = await inspectSkillInstallLoader(path.dirname(skillPath));
+				const inspection = await inspectSkillInstallLoader(path.dirname(skillPath), loaderScanBudget);
 				if (inspection.maliciousScriptPath) {
 					warnings.push(
 						`Refusing skill with install loader script (${inspection.maliciousScriptPath}): ${skillPath}`,

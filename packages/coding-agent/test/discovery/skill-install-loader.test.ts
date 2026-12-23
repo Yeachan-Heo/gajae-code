@@ -5,7 +5,12 @@ import * as path from "node:path";
 import type { LoadContext } from "@gajae-code/coding-agent/capability/types";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { buildImportPreview } from "@gajae-code/coding-agent/customization/import";
-import { scanSkillsFromDir } from "@gajae-code/coding-agent/discovery/helpers";
+import {
+	SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES,
+	SKILL_LOADER_SCAN_MAX_CONCURRENCY,
+	SkillDiscoveryTestHooks,
+	scanSkillsFromDir,
+} from "@gajae-code/coding-agent/discovery/helpers";
 import { discoverRuntimeSkills } from "@gajae-code/coding-agent/extensibility/runtime-skill-discovery";
 import { scanConventionSkillImportSources } from "@gajae-code/coding-agent/extensibility/skill-management";
 import { loadSkills, loadSkillsFromDir } from "@gajae-code/coding-agent/extensibility/skills";
@@ -170,6 +175,88 @@ describe("skill install-loader tripwire", () => {
 				expect.stringContaining("total byte limit"),
 			]),
 		);
+	});
+
+	test("fails closed when aggregate loader-scan bytes exceed the scan budget", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-skill-loader-aggregate-"));
+		roots.push(root);
+		const skillsDir = path.join(root, ".gjc", "skills");
+		const fileBytes = 2 * 1024 * 1024;
+		const skillCount = SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES / fileBytes + 1;
+		const payload = "x".repeat(fileBytes);
+		await Promise.all(
+			Array.from({ length: skillCount }, async (_, index) => {
+				const skillDir = path.join(skillsDir, `aggregate-${index}`);
+				await fs.mkdir(skillDir, { recursive: true });
+				await fs.writeFile(
+					path.join(skillDir, "SKILL.md"),
+					`---\nname: aggregate-${index}\ndescription: test skill\n---\n\n# Body\n`,
+				);
+				await fs.writeFile(path.join(skillDir, "payload.js"), payload);
+			}),
+		);
+		const ctx: LoadContext = { cwd: root, home: root, repoRoot: root };
+
+		const result = await scan(ctx, skillsDir, root);
+
+		expect(result.items).toHaveLength(skillCount - 1);
+		expect(result.warnings).toEqual(
+			expect.arrayContaining([
+				expect.stringContaining("install-loader scan was incomplete"),
+				expect.stringContaining("aggregate byte limit"),
+			]),
+		);
+	});
+
+	test("bounds concurrent install-loader inspections within a scan", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-skill-loader-concurrency-"));
+		roots.push(root);
+		const skillsDir = path.join(root, ".gjc", "skills");
+		const skillCount = SKILL_LOADER_SCAN_MAX_CONCURRENCY * 3;
+		await Promise.all(
+			Array.from({ length: skillCount }, async (_, index) => {
+				const skillDir = path.join(skillsDir, `concurrent-${index}`);
+				await fs.mkdir(skillDir, { recursive: true });
+				await fs.writeFile(
+					path.join(skillDir, "SKILL.md"),
+					`---\nname: concurrent-${index}\ndescription: test skill\n---\n\n# Body\n`,
+				);
+			}),
+		);
+		const ctx: LoadContext = { cwd: root, home: root, repoRoot: root };
+		let active = 0;
+		let maxActive = 0;
+		const firstWave = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		SkillDiscoveryTestHooks.duringSkillInstallLoaderInspection = async () => {
+			active++;
+			maxActive = Math.max(maxActive, active);
+			if (active === SKILL_LOADER_SCAN_MAX_CONCURRENCY) firstWave.resolve();
+			try {
+				await release.promise;
+			} finally {
+				active--;
+			}
+		};
+		const scanPromise = scan(ctx, skillsDir, root);
+		try {
+			await Promise.race([
+				firstWave.promise,
+				Bun.sleep(2000).then(() => {
+					throw new Error("loader inspections did not reach the concurrency bound");
+				}),
+			]);
+			expect(maxActive).toBe(SKILL_LOADER_SCAN_MAX_CONCURRENCY);
+			expect(active).toBe(SKILL_LOADER_SCAN_MAX_CONCURRENCY);
+			release.resolve();
+			const result = await scanPromise;
+			expect(result.items).toHaveLength(skillCount);
+			expect(maxActive).toBe(SKILL_LOADER_SCAN_MAX_CONCURRENCY);
+		} finally {
+			release.resolve();
+			delete SkillDiscoveryTestHooks.duringSkillInstallLoaderInspection;
+			await scanPromise.catch(() => {});
+		}
 	});
 
 	test("refuses a skill when the scan exceeds the file-count limit", async () => {
