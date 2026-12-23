@@ -35,6 +35,7 @@ const methodByOperation: Record<string, string> = {
 	"todo.replace": "replaceTodo",
 
 	"model.set": "setModel",
+	"model.startup_bind": "bindStartupModel",
 	"model.role.set": "preferenceControl",
 	"model.defaults.write": "preferenceControl",
 	"model.select": "preferenceControl",
