@@ -48,7 +48,7 @@ export interface CacheEntry<TApi extends Api = Api> {
 	 * not record withdrawal evidence; `[]` means discovery explicitly reported no
 	 * withdrawals.
 	 */
-	withheldModelIds: string[] | undefined;
+	withheldModelIds?: string[] | undefined;
 }
 
 let sharedDb: Database | null = null;

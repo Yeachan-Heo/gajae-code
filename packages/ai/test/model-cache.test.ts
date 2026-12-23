@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	type CacheEntry,
 	closeModelCache,
 	insertModelCacheIfAbsent,
 	readModelCache,
@@ -505,6 +506,22 @@ describe("model cache migrations", () => {
 		await fs.rm(tempDir, { recursive: true });
 		tempDir = "";
 		dbPath = "";
+	});
+
+	it("accepts base-shaped cache readers that omit withdrawal evidence", () => {
+		// Base CacheEntry consumers return entries without withheldModelIds; the
+		// public field must remain optional so those readers stay assignable.
+		const legacyReader = (): CacheEntry<"openai-completions"> | null => ({
+			models: [],
+			fresh: true,
+			authoritative: true,
+			updatedAt: 0,
+			staticFingerprint: "",
+			dynamicModelIds: undefined,
+			dynamicModelProvenance: undefined,
+			discoveryUserAgent: undefined,
+		});
+		expect(legacyReader()?.withheldModelIds).toBeUndefined();
 	});
 
 	it("fully releases a database it switches away from", async () => {
