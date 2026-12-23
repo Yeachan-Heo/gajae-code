@@ -308,7 +308,7 @@ describe("managed artifact completion receipt resume", () => {
 	});
 
 	for (const resumeFlow of ["public API retry", "reconcile"] as const) {
-		it(`resumes transcript deletion via ${resumeFlow} when the receipt-bound scrubbed removing root is already absent`, async () => {
+		it(`resumes transcript deletion via ${resumeFlow} after the receipt-bound scrubbed removing root is removed before replay`, async () => {
 			const fixture = await managedDeletionFixture();
 			const { tombstones, retainedRoot } = await interruptAfterScrubbedRemovingArtifacts(fixture);
 			fs.rmSync(retainedRoot, { recursive: true, force: true });

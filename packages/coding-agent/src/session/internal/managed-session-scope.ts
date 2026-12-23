@@ -4419,14 +4419,7 @@ function cleanupArtifactsRemoved(
  * deletion and rejects a late reappearance or any other lookup failure.
  */
 function retainedArtifactsAbsentEvidence(proof: RetainedArtifactsRootReceipt | undefined): true | undefined {
-	if (!proof) return undefined;
-	try {
-		fs.lstatSync(proof.path);
-		return undefined;
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-		return undefined;
-	}
+	return proof && !managedPathPresentNoFollow(proof.path) ? true : undefined;
 }
 
 /**
