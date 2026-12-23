@@ -1406,7 +1406,7 @@ const PROVIDER_BASE_URL_ENV_ALIASES: Record<string, readonly string[]> = {
 	openai: ["OPENAI_BASE_URL"],
 };
 
-function modelCredentialBaseUrl(model: Model<Api>): string {
+export function modelCredentialBaseUrl(model: Model<Api>): string {
 	if (model.provider === "openai" && model.baseUrl === "") return resolveOpenAIProviderBaseUrl("", "api_key");
 	return model.baseUrl;
 }

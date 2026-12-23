@@ -329,8 +329,9 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 244 keeps headless notification asks on durable workflow gates when the interactive source bridges them.
  * Generation 245 recovers abandoned daemon reload reservations without restarting a compatible replacement.
  * Generation 246 carries hosted subsession parent lifecycle and notification authority changes.
+ * Generation 249 merges hosted subsession parent lifecycle changes with current dev daemon generation.
  */
-export const DAEMON_GENERATION = 248;
+export const DAEMON_GENERATION = 249;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7
