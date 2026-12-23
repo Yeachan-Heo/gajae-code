@@ -375,6 +375,17 @@ function invoke(
 			return surface.preferenceControl(operation, input);
 		case "model.set":
 			return surface.setModel(text(input, "id"), input.thinkingLevel);
+		case "model.startup_bind": {
+			if (!surface.bindStartupModel)
+				throw new TypedControlError("unavailable", "Startup model binding is unavailable.");
+			const deadline = input.deadline;
+			if (deadline !== undefined && (typeof deadline !== "number" || !Number.isFinite(deadline) || deadline <= 0))
+				invalidInput("model.startup_bind deadline must be a positive number.");
+			return surface.bindStartupModel(text(input, "id"), input.thinkingLevel, {
+				...(typeof deadline === "number" ? { deadline } : {}),
+				...(signal === undefined ? {} : { signal }),
+			});
+		}
 		case "model.profile.set":
 			return surface.setModelProfile(text(input, "id"));
 		case "model.cycle":
