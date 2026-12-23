@@ -3650,6 +3650,69 @@ describe("SDK preference controls", () => {
 		}
 	});
 
+	it("restores only the still-owned executor role when a cancelled recovered profile sees a same-valued sibling planner publication", async () => {
+		const f = await fixture(true);
+		await preparePreservedProfileRestoreFixture(f);
+		const sessionFile = f.session.sessionFile;
+		if (!sessionFile) throw new Error("Expected durable session file");
+		await f.session.sessionManager.flush();
+		const { session, manager, settings } = await reopenSession(f, sessionFile);
+		const originalSyncEagerDelegation = session.syncEagerDelegation.bind(session);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let blocked = false;
+		vi.spyOn(session, "syncEagerDelegation").mockImplementation(async () => {
+			if (!blocked) {
+				blocked = true;
+				entered.resolve();
+				await release.promise;
+			}
+			await originalSyncEagerDelegation();
+		});
+		let temporaryExecutorRevision: symbol | undefined;
+		let originalPlannerRevision: symbol | undefined;
+		let siblingPlannerRevision: symbol | undefined;
+		try {
+			const transition = session.newSession();
+			try {
+				await entered.promise;
+				const temporary = structuredClone(settings.getOverride("task.agentModelOverrides")) ?? {};
+				expect(temporary.executor).toBe("fixture/first:low");
+				expect(temporary.planner).toBe("fixture/nested/second:high");
+				temporaryExecutorRevision = settings.getOverrideEntryRevision("task.agentModelOverrides", "executor");
+				expect(temporaryExecutorRevision).toBeDefined();
+				originalPlannerRevision = settings.getOverrideEntryRevision("task.agentModelOverrides", "planner");
+				expect(originalPlannerRevision).toBeDefined();
+				settings.override("task.agentModelOverrides", temporary, Symbol("sibling-same-planner"), {
+					claimedKeys: ["planner"],
+				});
+				siblingPlannerRevision = settings.getOverrideEntryRevision("task.agentModelOverrides", "planner");
+				expect(siblingPlannerRevision).toBeDefined();
+				expect(siblingPlannerRevision).not.toBe(originalPlannerRevision);
+				expect(settings.getOverrideEntryRevision("task.agentModelOverrides", "executor")).toBe(
+					temporaryExecutorRevision,
+				);
+				settings.setGlobalModelRole("default", "fixture/first");
+				settings.unset("modelProfile.ownership");
+				settings.unset("modelProfile.default");
+				await settings.flush();
+			} finally {
+				release.resolve();
+			}
+			await expect(transition).resolves.toBe(true);
+			expect(settings.getOverride("task.agentModelOverrides")).toEqual({
+				planner: "fixture/nested/second:high",
+			});
+			expect(settings.getOverrideEntryRevision("task.agentModelOverrides", "planner")).toBe(siblingPlannerRevision);
+			expect(settings.getOverrideEntryRevision("task.agentModelOverrides", "executor")).toBeUndefined();
+		} finally {
+			release.resolve();
+			await session.dispose();
+			await manager.close();
+			await settings.close();
+		}
+	});
+
 	it("restores the prior executor ownership token after a failed same-valued profile rollback", async () => {
 		const f = await fixture(true);
 		const third: Model = { ...first, id: "nested/third", name: "Third" };

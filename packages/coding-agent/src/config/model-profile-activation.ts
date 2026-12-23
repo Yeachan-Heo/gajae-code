@@ -2754,7 +2754,7 @@ function preservedOverrideEntryRevisions(
 	return entryRevisions;
 }
 
-function overrideOwnershipMatches(
+export function overrideOwnershipMatches(
 	desired: Readonly<Record<string, ModelSelectorValue>> | undefined,
 	desiredEntryRevisions: ReadonlyMap<string, symbol> | undefined,
 	current: Readonly<Record<string, ModelSelectorValue>> | undefined,
@@ -2770,7 +2770,7 @@ function overrideOwnershipMatches(
 	return true;
 }
 
-function restoredOverrideMatchesPrevious(
+export function restoredOverrideMatchesPrevious(
 	restored: {
 		override: Readonly<Record<string, ModelSelectorValue>> | undefined;
 		entryRevisions: ReadonlyMap<string, symbol> | undefined;
@@ -2790,7 +2790,7 @@ function restoredOverrideMatchesPrevious(
 	return true;
 }
 
-function restoreConcurrentProfileOverrides(
+export function restoreConcurrentProfileOverrides(
 	previous: Readonly<Record<string, ModelSelectorValue>> | undefined,
 	activated: Readonly<Record<string, ModelSelectorValue>> | undefined,
 	current: Readonly<Record<string, ModelSelectorValue>> | undefined,
