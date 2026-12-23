@@ -210,6 +210,63 @@ async function interruptAfterArtifactsRemovedReceipt(fixture: {
 	return tombstones;
 }
 
+async function interruptAfterScrubbedRemovingArtifacts(fixture: {
+	scope: ManagedScope;
+	candidate: ListedManagedCandidate;
+	transcript: string;
+	cwd: string;
+	agentDir: string;
+	sessionsRoot: string;
+}): Promise<{ tombstones: string; retainedRoot: string }> {
+	let interrupted = false;
+	ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
+		if (event.flow === "direct" && event.stage === "transcript-after-artifacts-removed") {
+			interrupted = true;
+			throw new Error("interrupt_after_scrubbed_removing_receipt");
+		}
+	};
+	try {
+		await expect(deleteManagedSessionCandidate(fixture.scope, fixture.candidate)).resolves.toMatchObject({
+			kind: "error",
+			message: "interrupt_after_scrubbed_removing_receipt",
+		});
+	} finally {
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+	}
+	expect(interrupted).toBe(true);
+	expect(fs.existsSync(fixture.transcript)).toBe(true);
+	expect(fs.existsSync(fixture.transcript.slice(0, -6))).toBe(false);
+	const tombstones = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
+	const names = fs.readdirSync(tombstones);
+	const pendingName = names.find(name => name.includes(".cleanup-pending-1.json"));
+	const receiptName = names.find(name => name.includes(".cleanup-artifacts_removed-"));
+	if (!pendingName || !receiptName) throw new Error("Missing cleanup receipts");
+	const pending = (await Bun.file(path.join(tombstones, pendingName)).json()) as {
+		plannedArtifactsPath: string;
+		plannedTranscriptPath: string;
+	};
+	const receipt = (await Bun.file(path.join(tombstones, receiptName)).json()) as Record<string, unknown> & {
+		attempt: number;
+		retainedArtifactsRoot: { path: string };
+	};
+	const retainedRoot = receipt.retainedArtifactsRoot.path;
+	expect(retainedRoot).toBe(`${pending.plannedArtifactsPath}.removing`);
+	const resumedReceipt = {
+		...receipt,
+		attempt: 1,
+		plannedArtifactsPath: pending.plannedArtifactsPath,
+		plannedTranscriptPath: pending.plannedTranscriptPath,
+		detachedArtifactsPath: retainedRoot,
+	};
+	const resumedReceiptName = receiptName.replace(`-${receipt.attempt}.json`, "-1.json");
+	fs.unlinkSync(path.join(tombstones, receiptName));
+	await Bun.write(path.join(tombstones, resumedReceiptName), JSON.stringify(resumedReceipt));
+	for (const name of names) {
+		if (name.includes(".cleanup-pending-")) fs.unlinkSync(path.join(tombstones, name));
+	}
+	return { tombstones, retainedRoot };
+}
+
 describe("managed artifact completion receipt resume", () => {
 	for (const resumeFlow of ["public API retry", "reconcile"] as const) {
 		it(`resumes transcript deletion via ${resumeFlow} after a durable completion receipt without a retained root`, async () => {
@@ -232,4 +289,22 @@ describe("managed artifact completion receipt resume", () => {
 			expect(fs.readdirSync(tombstones).some(name => name.includes(".cleanup-completed-"))).toBe(true);
 		});
 	}
+
+	it("resumes transcript deletion from a receipt-bound scrubbed removing root without pending receipts", async () => {
+		const fixture = await managedDeletionFixture();
+		const { tombstones } = await interruptAfterScrubbedRemovingArtifacts(fixture);
+		const result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
+		expect(["deleted", "already_deleted"]).toContain(result.kind);
+		expect(fs.existsSync(fixture.transcript)).toBe(false);
+		expect(fs.readdirSync(tombstones).some(name => name.includes(".cleanup-completed-"))).toBe(true);
+	});
+
+	it("rejects a receipt-bound removing root that still carries payload", async () => {
+		const fixture = await managedDeletionFixture();
+		const { retainedRoot } = await interruptAfterScrubbedRemovingArtifacts(fixture);
+		await Bun.write(path.join(retainedRoot, "artifact.txt"), "payload");
+		const result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
+		expect(result.kind).toBe("error");
+		expect(fs.existsSync(fixture.transcript)).toBe(true);
+	});
 });
