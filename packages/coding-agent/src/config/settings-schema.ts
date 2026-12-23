@@ -4581,7 +4581,8 @@ function validRecordValue(valueSchema: RecordValueDef, value: unknown): boolean 
 			typeof value === "string" &&
 			((value.startsWith("id:") && /^[1-9]\d*$/.test(value.slice(3))) ||
 				/^email:[^@\s]+@[^@\s]+$/.test(value) ||
-				/^account:\S+$/.test(value))
+				/^account:\S+$/.test(value) ||
+				/^org:\S+$/.test(value))
 		);
 	}
 	if (valueSchema.type === "credential-preference-list") {
