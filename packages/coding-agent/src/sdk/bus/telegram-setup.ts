@@ -314,7 +314,10 @@ async function ensureOwnLegacyLeaseDir(dir: string, uid: number): Promise<string
 	return dir;
 }
 
-/** Explicit operator acknowledgment for recovering from an uncoordinatable foreign legacy path. */
+/**
+ * Explicit operator acknowledgment for a manual fail-open recovery from a
+ * foreign legacy path that cannot be locked by this uid.
+ */
 export const TELEGRAM_SETUP_LEGACY_RECOVERY_ENV = "GJC_TELEGRAM_SETUP_LEGACY_RECOVERY";
 
 function foreignLegacyRecoveryEnabled(): boolean {
@@ -337,23 +340,22 @@ type ForeignLegacyLockProbe = { kind: "present" } | { kind: "absent" } | { kind:
  *
  * A foreign-owned legacy directory is not ours to lock through and its creator may
  * not be a pre-upgrade client at all (on a shared sticky temp root any UID can
- * create it). We therefore never write into it, and use a two-step compatibility
- * protocol instead of a hard fixed-path gate:
- *   1. Always probe the known token lock. An observed lock (or an active probe
- *      made during recovery) preserves exclusion from a pre-upgrade client.
- *   2. If no lock is visible or the directory is uninspectable (0700), fail closed
- *      by default because the absence probe is not atomic with operation start.
- *      The diagnostic names the real recovery: the owning user or an administrator
- *      removes the stale legacy directory after confirming no setup is active.
- *      Normalizing to 0711 only permits inspection; it does not unblock anyone.
- *   3. A second uid that cannot remove a sticky foreign entry can explicitly
- *      acknowledge that no pre-upgrade setup is active with
- *      `TELEGRAM_SETUP_LEGACY_RECOVERY_ENV=1`. Recovery re-probes the legacy lock
- *      immediately before running the operation under the per-user lease, so a
- *      lock created after the first absence observation is still refused. The
- *      operator acknowledgment is what covers the unavoidable final
- *      probe-to-operation race when the foreign directory cannot be atomically
- *      locked or removed.
+ * create it). We therefore never write into it, and use this explicit contract:
+ *   1. Always probe the known token lock. An observed lock rejects setup and
+ *      preserves exclusion from an already-active pre-upgrade client.
+ *   2. If no lock is visible or the directory is uninspectable (0700), setup fails
+ *      closed by default because the absence probe is not atomic with operation
+ *      start. This is intentional: the diagnostic names the real recovery, where
+ *      the owning user or an administrator removes the stale legacy directory
+ *      after confirming no setup is active. Normalizing to 0711 only permits
+ *      inspection; it does not unblock setup.
+ *   3. A second uid that cannot remove a sticky foreign entry may explicitly
+ *      acknowledge no pre-upgrade setup is active with
+ *      `TELEGRAM_SETUP_LEGACY_RECOVERY_ENV=1`. This is a manual fail-open
+ *      tradeoff, not exclusion: after one best-effort probe, setup runs under the
+ *      per-user lease without a fence against the foreign directory, so a
+ *      pre-upgrade client that creates the legacy lock after the probe and before
+ *      (or during) operation can still poll concurrently.
  */
 async function resolveLegacyTelegramSetupLeaseDir(lockName: string): Promise<string | undefined> {
 	const uid = process.getuid?.();
@@ -390,26 +392,24 @@ async function resolveLegacyTelegramSetupLeaseDir(lockName: string): Promise<str
 	const recoveryHint =
 		`Removal by its owning user or an administrator after confirming no pre-upgrade setup is active is the actual recovery; ` +
 		`normalizing the directory to 0711 only permits inspection and does not by itself unblock setup. ` +
-		`If removal is unavailable, set ${TELEGRAM_SETUP_LEGACY_RECOVERY_ENV}=1 to explicitly proceed under this user's per-user lease after confirming no pre-upgrade setup is active.`;
-	const first = await probe();
-	if (first.kind === "present") throwLegacyLockPresent();
-	if (!foreignLegacyRecoveryEnabled()) {
-		if (first.kind === "uninspectable") {
-			throw new Error(
-				`Telegram setup lease directory ${legacyDir} is owned by another user and cannot be inspected for a legacy setup lock. ${recoveryHint}`,
-				{ cause: first.error },
-			);
-		}
+		`If removal is unavailable, set ${TELEGRAM_SETUP_LEGACY_RECOVERY_ENV}=1 to explicitly accept a manual fail-open recovery under this user's per-user lease: ` +
+		`it checks the foreign legacy lock once and then proceeds without a fence, so a pre-upgrade client that creates the legacy lock after that check can still poll concurrently.`;
+	const observation = await probe();
+	if (observation.kind === "present") throwLegacyLockPresent();
+	if (foreignLegacyRecoveryEnabled()) {
+		// Explicit operator fail-open: this uid cannot lock inside the foreign
+		// directory, so there is no fence between this probe and operation().
+		return undefined;
+	}
+	if (observation.kind === "uninspectable") {
 		throw new Error(
-			`Telegram setup lease directory ${legacyDir} is owned by another user and has no visible legacy setup lock for this bot, but a pre-upgrade client can create its legacy setup lock after the absence check. ${recoveryHint}`,
+			`Telegram setup cannot proceed: lease directory ${legacyDir} is owned by another user and cannot be inspected for a legacy setup lock. ${recoveryHint}`,
+			{ cause: observation.error },
 		);
 	}
-	// Recovery is explicitly acknowledged: re-probe immediately before the
-	// operation starts so an active pre-upgrade lock that appeared after the
-	// first observation still excludes setup.
-	const second = await probe();
-	if (second.kind === "present") throwLegacyLockPresent();
-	return undefined;
+	throw new Error(
+		`Telegram setup cannot proceed: lease directory ${legacyDir} is owned by another user and has no visible legacy setup lock for this bot, but a pre-upgrade client can create its legacy setup lock after this check. ${recoveryHint}`,
+	);
 }
 
 export async function withTelegramSetupLease<T>(token: string, operation: () => Promise<T>): Promise<T> {
