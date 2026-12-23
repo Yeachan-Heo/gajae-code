@@ -296,3 +296,55 @@ test("bounded transcript previews remain readable without losing the subscriptio
 	f.overlay.dispose();
 	await f.service.dispose();
 });
+
+test("roster refresh during pending steer reattaches after send settles and preserves the draft", async () => {
+	const f = await fixture();
+	const response = Promise.withResolvers<"queued">();
+	let body = "old turn";
+	f.children.get("alpha")!.read = async () => ({
+		entries: [{ id: "stream", text: JSON.stringify({ role: "assistant", body }) }],
+		truncated: false,
+		retentionGap: false,
+	});
+	f.children.get("alpha")!.steer = () => response.promise;
+	f.keys("i", "retained", "\r");
+	await flush();
+	body = "new turn";
+	await f.service.prompt(f.a.handle, "next", "replacement");
+	f.overlay.refreshFromRegistry();
+	response.resolve("queued");
+	await flush();
+	await flush();
+	const view = f.view();
+	expect(view).toContain("new turn");
+	expect(view).not.toContain("old turn");
+	f.keys("i");
+	expect(f.view()).toContain("retained");
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
+test("accepted steer stays confirmed when the child ends the run before the UI continuation", async () => {
+	const f = await fixture();
+	const response = Promise.withResolvers<"queued">();
+	let status: "in_flight" | "terminal_ok" = "in_flight";
+	f.children.get("alpha")!.result = async () => ({ status });
+	f.children.get("alpha")!.steer = () => response.promise;
+	f.keys("i", "confirmed", "\r");
+	await flush();
+	status = "terminal_ok";
+	f.listeners.get("alpha")?.({ type: "agent_end", messages: [] });
+	await flush();
+	expect(f.view()).toContain("steer unavailable");
+	response.resolve("queued");
+	await flush();
+	expect(f.view()).toContain("Steer queued for alpha");
+	expect(f.view()).not.toContain("draft retained");
+	status = "in_flight";
+	f.listeners.get("alpha")?.({ type: "agent_start" });
+	await flush();
+	f.keys("i");
+	expect(f.view()).not.toContain("confirmed");
+	f.overlay.dispose();
+	await f.service.dispose();
+});

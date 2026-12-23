@@ -294,7 +294,6 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				this.#assertRecipient(recipient);
 				const { target } = recipient;
 				const status = await recipient.steer(text);
-				this.#assertRecipient(recipient);
 				this.#notice = `Steer ${status} for ${target.sessionId}${status === "queued" ? "; takes effect at its next steering boundary." : "."}`;
 			} else {
 				if (!this.#intervene || task?.status !== "active")
@@ -309,6 +308,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			this.#notice = error instanceof Error ? error.message : String(error);
 		} finally {
 			this.#sending = false;
+			this.#refreshCurrentSource();
 			this.#requestRender();
 		}
 	}
@@ -362,6 +362,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#refreshCurrentSource();
 	}
 	#refreshCurrentSource(): void {
+		if (this.#sending) return;
 		const child = this.#child();
 		if (this.#detail) {
 			if (
