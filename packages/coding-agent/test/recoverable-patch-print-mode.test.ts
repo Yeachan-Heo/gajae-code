@@ -148,6 +148,7 @@ function createTrackingSession(options: {
 					moveListeners.delete(listener);
 				};
 			},
+			isFilesystemConfined: () => false,
 		},
 		extensionRunner: undefined,
 		setSlashCommands: () => {},
