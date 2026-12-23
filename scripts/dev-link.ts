@@ -36,7 +36,7 @@ const targetDir = process.env.GJC_DEV_LINK_DIR ?? path.join(HOME, ".local", "bin
 const BUN_SHIM_VERSION = 5478;
 const MAX_BUN_SHIM_METADATA_BYTES = 64 * 1024;
 const MAX_BUN_SHIM_EXECUTABLE_BYTES = 1024 * 1024;
-const EXPECTED_WORKSPACE_WRAPPER = ':; f="$0"; while [ -L "$f" ]; do d=`dirname "$f"`; l=`readlink "$f"`; if [ "${l#/}" = "$l" ]; then l="$d/$l"; fi; f="$l"; done; exec bun --config=/dev/null "`dirname "$f"`/gjc.js" "$@" #\r\n@echo off\r\nbun --config="%~dp0empty-bunfig.toml" "%~dp0gjc.js" %*\r\nexit /b %ERRORLEVEL%\r\n';
+const EXPECTED_WORKSPACE_WRAPPER = ':; f="$0"; while [ -L "$f" ]; do d=`dirname "$f"`; l=`readlink "$f"`; if [ "${l#/}" = "$l" ]; then l="$d/$l"; fi; f="$l"; done; exec bun --config=/dev/null "`dirname "$f"`/gjc.js" "$@" #\r\n@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\nfor %%B in (bun.exe) do set "GJC_BUN=%%~$PATH:B"\r\nif not defined GJC_BUN goto :gjc_missing_bun\r\n"%GJC_BUN%" --config="%~dp0empty-bunfig.toml" "%~dp0gjc.js" %*\r\nexit /b %ERRORLEVEL%\r\n\r\n:gjc_missing_bun\r\n>&2 echo gjc: bun.exe was not found on PATH.\r\nexit /b 127\r\n';
 const RECEIPT_VERSION = 1;
 
 function realpath(p: string): string | null {

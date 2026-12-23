@@ -55,6 +55,23 @@ describe("가재씨 launcher alias", () => {
 		});
 	}
 
+	it("resolves Bun from PATH instead of invoking a bare name in the Windows launcher", () => {
+		for (const rel of [
+			"packages/gajae-code/bin/gjc.cmd",
+			"packages/gajae-code/bin/gajaessi.cmd",
+			"packages/coding-agent/bin/gjc.cmd",
+			"packages/coding-agent/bin/gajaessi.cmd",
+		]) {
+			const launcher = readBin(rel);
+			const separator = launcher.indexOf("\r\n");
+			expect(separator).toBeGreaterThan(0);
+			const windows = launcher.slice(separator + 2);
+			expect(windows).toContain('for %%B in (bun.exe) do set "GJC_BUN=%%~$PATH:B"');
+			expect(windows).toContain('"%GJC_BUN%" --config="%~dp0empty-bunfig.toml" "%~dp0gjc.js" %*');
+			expect(windows).not.toMatch(/(?:^|\r?\n)\s*bun(?:\.exe)?\s/);
+		}
+	});
+
 	it("both packages share one canonical wrapper text", () => {
 		const texts = [
 			readBin("packages/gajae-code/bin/gjc.js"),

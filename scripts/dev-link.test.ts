@@ -75,7 +75,7 @@ async function workspaceFixture(): Promise<string> {
 	);
 	await Bun.write(
 		path.join(packageRoot, "bin", "gjc.cmd"),
-		':; f="$0"; while [ -L "$f" ]; do d=`dirname "$f"`; l=`readlink "$f"`; if [ "${l#/}" = "$l" ]; then l="$d/$l"; fi; f="$l"; done; exec bun --config=/dev/null "`dirname "$f"`/gjc.js" "$@" #\r\n@echo off\r\nbun --config="%~dp0empty-bunfig.toml" "%~dp0gjc.js" %*\r\nexit /b %ERRORLEVEL%\r\n',
+		':; f="$0"; while [ -L "$f" ]; do d=`dirname "$f"`; l=`readlink "$f"`; if [ "${l#/}" = "$l" ]; then l="$d/$l"; fi; f="$l"; done; exec bun --config=/dev/null "`dirname "$f"`/gjc.js" "$@" #\r\n@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\nfor %%B in (bun.exe) do set "GJC_BUN=%%~$PATH:B"\r\nif not defined GJC_BUN goto :gjc_missing_bun\r\n"%GJC_BUN%" --config="%~dp0empty-bunfig.toml" "%~dp0gjc.js" %*\r\nexit /b %ERRORLEVEL%\r\n\r\n:gjc_missing_bun\r\n>&2 echo gjc: bun.exe was not found on PATH.\r\nexit /b 127\r\n',
 	);
 	await Bun.write(path.join(packageRoot, "src", "cli.ts"), "export {};\n");
 	await fs.mkdir(path.join(root, "node_modules", "@gajae-code"), { recursive: true });
@@ -149,6 +149,16 @@ describe.skipIf(process.platform === "win32")("dev:link Windows Bun workspace sh
 		expect(isFixtureSource("ignored", source, root, "win32")).toBe(true);
 		expect(isFixtureShim(shim, root)).toBe(true);
 		expect(isFixtureSource(shim, null, root, "win32")).toBe(true);
+	});
+
+	test("rejects the legacy launcher that invoked bare bun from the caller cwd", async () => {
+		const root = await workspaceFixture();
+		const shim = path.join(root, "node_modules", ".bin", "gjc.exe");
+		await Bun.write(
+			path.join(root, "packages", "coding-agent", "bin", "gjc.cmd"),
+			':; f="$0"; while [ -L "$f" ]; do d=`dirname "$f"`; l=`readlink "$f"`; if [ "${l#/}" = "$l" ]; then l="$d/$l"; fi; f="$l"; done; exec bun --config=/dev/null "`dirname "$f"`/gjc.js" "$@" #\r\n@echo off\r\nbun --config="%~dp0empty-bunfig.toml" "%~dp0gjc.js" %*\r\nexit /b %ERRORLEVEL%\r\n',
+		);
+		expect(isFixtureShim(shim, root)).toBe(false);
 	});
 
 	test("keeps smoke health independent from accepted provenance", async () => {
