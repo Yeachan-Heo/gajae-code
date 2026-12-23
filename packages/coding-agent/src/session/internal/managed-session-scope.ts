@@ -6095,12 +6095,15 @@ export async function reconcileManagedTombstones(
 						active.detachedArtifactsPath !== initialRetainedProof.path
 					)
 						throw new Error("durability_failed");
+					const initialRetainedRootPresent = initialRetainedProof
+						? managedPathPresentNoFollow(initialRetainedProof.path)
+						: false;
 					if (initialRetainedProof)
 						active = {
 							...active,
 							expectedArtifactsIdentity: initialRetainedProof.identity,
 							expectedArtifactsTree: initialRetainedProof.tree,
-							detachedArtifactsPath: initialRetainedProof.path,
+							detachedArtifactsPath: initialRetainedRootPresent ? initialRetainedProof.path : undefined,
 							artifactsPayloadDurable: true,
 						};
 					if (!observedPending || discoveredDetach || requiresFreshCleanupPlan(observedPending))
@@ -6141,11 +6144,13 @@ export async function reconcileManagedTombstones(
 							},
 							expectedArtifactsIdentity: initialRetainedProof?.identity ?? active.expectedArtifactsIdentity,
 							expectedArtifactsTree: initialRetainedProof?.tree ?? active.expectedArtifactsTree,
-							detachedArtifactsPath:
-								initialRetainedProof?.path ??
-								active.detachedArtifactsPath ??
-								observedPending?.detachedArtifactsPath ??
-								(fs.existsSync(active.plannedArtifactsPath) ? active.plannedArtifactsPath : undefined),
+							detachedArtifactsPath: initialRetainedProof
+								? initialRetainedRootPresent
+									? initialRetainedProof.path
+									: undefined
+								: (active.detachedArtifactsPath ??
+									observedPending?.detachedArtifactsPath ??
+									(fs.existsSync(active.plannedArtifactsPath) ? active.plannedArtifactsPath : undefined)),
 							detachedTranscriptPath:
 								active.detachedTranscriptPath ??
 								observedPending?.detachedTranscriptPath ??
@@ -6992,12 +6997,15 @@ async function deleteManagedSessionCandidateInternal(
 				active.detachedArtifactsPath !== initialRetainedProof.path
 			)
 				throw new Error("durability_failed");
+			const initialRetainedRootPresent = initialRetainedProof
+				? managedPathPresentNoFollow(initialRetainedProof.path)
+				: false;
 			if (initialRetainedProof)
 				active = {
 					...active,
 					expectedArtifactsIdentity: initialRetainedProof.identity,
 					expectedArtifactsTree: initialRetainedProof.tree,
-					detachedArtifactsPath: initialRetainedProof.path,
+					detachedArtifactsPath: initialRetainedRootPresent ? initialRetainedProof.path : undefined,
 					artifactsPayloadDurable: true,
 				};
 			if (!observedPending || discoveredDetach || requiresFreshCleanupPlan(observedPending))
@@ -7039,8 +7047,11 @@ async function deleteManagedSessionCandidateInternal(
 					})(),
 					expectedArtifactsIdentity: initialRetainedProof?.identity ?? active.expectedArtifactsIdentity,
 					expectedArtifactsTree: initialRetainedProof?.tree ?? active.expectedArtifactsTree,
-					detachedArtifactsPath:
-						initialRetainedProof?.path ?? active.detachedArtifactsPath ?? observedPending?.detachedArtifactsPath,
+					detachedArtifactsPath: initialRetainedProof
+						? initialRetainedRootPresent
+							? initialRetainedProof.path
+							: undefined
+						: (active.detachedArtifactsPath ?? observedPending?.detachedArtifactsPath),
 					detachedTranscriptPath:
 						active.detachedTranscriptPath ??
 						observedPending?.detachedTranscriptPath ??
