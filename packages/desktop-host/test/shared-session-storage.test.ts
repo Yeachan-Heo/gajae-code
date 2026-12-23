@@ -20,6 +20,7 @@ import {
 	type SdkSessionView,
 } from "@gajae-code/coding-agent/sdk";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { FileSessionStorage } from "@gajae-code/coding-agent/session/session-storage";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { CronTool, clearOwnerSchedules } from "@gajae-code/coding-agent/tools/cron";
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
@@ -1653,6 +1654,69 @@ test("deleting a stale released row preserves a replacement transcript at its pa
 	await h.call("bootstrap");
 	await h.refreshed();
 	expect(h.snapshot().sessions.some(session => session.id === replacementId)).toBe(true);
+});
+
+test("a same-ID hard-link refusal preserves the catalog row and delivery receipts", async () => {
+	const h = await controlledFixture();
+	const sessionId = h.session.id;
+	await h.call("prompt", { sessionId, text: "app turn" });
+	const receipt = h.snapshot().deliveries.find(item => item.sessionId === sessionId);
+	expect(receipt?.disposition).toBe("completed");
+	const sdkId = h.sdk().sessionId;
+	const managedFile = h.sdk().sessionFile!;
+	const transcript = await Bun.file(managedFile).text();
+	await h.call("session.release", { sessionId });
+	await h.close();
+
+	// Move the row to the private store so deletion takes the exact-delete path.
+	const privateRoot = path.join(h.dataDir, "sessions");
+	const privateDir = path.join(privateRoot, h.project.id);
+	await fs.mkdir(privateDir, { recursive: true });
+	const file = path.join(privateDir, "private-session.jsonl");
+	await Bun.write(file, transcript);
+	await fs.rm(managedFile);
+	const catalogPath = path.join(h.dataDir, "catalog.json");
+	const catalog = (await Bun.file(catalogPath).json()) as {
+		sessions: Array<{ id: string; file?: string; scope?: string; sessionId?: string }>;
+	};
+	const row = catalog.sessions.find(item => item.id === sessionId)!;
+	row.file = path.relative(privateRoot, file);
+	delete row.scope;
+	row.sessionId = sdkId;
+	await Bun.write(catalogPath, JSON.stringify(catalog));
+	await h.restart();
+
+	const extraLink = path.join(h.dataDir, `same-session-link-${crypto.randomUUID()}`);
+	const exact = FileSessionStorage.prototype.deleteSessionWithArtifactsExact;
+	let linked = false;
+	const spy = vi
+		.spyOn(FileSessionStorage.prototype, "deleteSessionWithArtifactsExact")
+		.mockImplementation(async function (this: FileSessionStorage, sessionPath, expectedSessionId) {
+			if (!linked) {
+				linked = true;
+				await fs.link(sessionPath, extraLink);
+			}
+			return exact.call(this, sessionPath, expectedSessionId);
+		});
+	try {
+		await expect(h.call("session.delete", { sessionId })).rejects.toThrow(
+			"Single-link transcript authority is required for exact deletion",
+		);
+	} finally {
+		spy.mockRestore();
+	}
+	expect(linked).toBe(true);
+	expect((await fs.stat(file)).nlink).toBe(2);
+	expect(await Bun.file(file).exists()).toBe(true);
+	expect(await Bun.file(extraLink).exists()).toBe(true);
+	expect(h.snapshot().sessions.some(session => session.id === sessionId)).toBe(true);
+	expect(h.snapshot().deliveries.find(item => item.id === receipt!.id)?.sessionId).toBe(sessionId);
+	const saved = (await Bun.file(catalogPath).json()) as {
+		sessions: Array<{ id: string }>;
+		pendingDeletes?: Array<{ id: string }>;
+	};
+	expect(saved.sessions.some(session => session.id === sessionId)).toBe(true);
+	expect(saved.pendingDeletes?.map(deletion => deletion.id)).toEqual([sessionId]);
 });
 
 test("read-only deletion persists its intent before unlinking and keeps the row on failure", async () => {

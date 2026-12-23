@@ -2365,6 +2365,32 @@ export class DesktopHost {
 			return undefined;
 		}
 	}
+	/**
+	 * Whether an identity refusal proves the saved row stale: the transcript is now absent,
+	 * or its header names a different conversation. A path that still names the expected
+	 * conversation (an unsafe link, for example) proves nothing and keeps its row/receipts.
+	 */
+	async #staleTranscriptProven(
+		file: string,
+		scope: SessionScope | undefined,
+		expectedSessionId: string | undefined,
+	): Promise<boolean> {
+		if (expectedSessionId === undefined) return false;
+		let resolved: string;
+		try {
+			resolved = this.#sessionPath(file, scope);
+		} catch {
+			return false;
+		}
+		try {
+			const stat = await fs.lstat(resolved);
+			if (!stat.isFile()) return false;
+		} catch (error) {
+			return (error as NodeJS.ErrnoException).code === "ENOENT";
+		}
+		const currentId = await this.#transcriptSessionId(file, scope);
+		return currentId !== undefined && currentId !== expectedSessionId;
+	}
 	async #addPendingDeletion(metadata: SavedSession): Promise<{ deletion: PendingSessionDeletion; added: boolean }> {
 		const pending = this.#catalog.pendingDeletes ?? [];
 		const identity = this.#transcriptIdentity(metadata);
@@ -2472,7 +2498,7 @@ export class DesktopHost {
 			}
 			if (deletionError) {
 				const mismatch = identityRefusal(deletionError);
-				if (mismatch) {
+				if (mismatch && (await this.#staleTranscriptProven(deletion.file, deletion.scope, deletion.sessionId))) {
 					this.#discardStaleDeletion(metadata, deletion);
 					if (metadata) await this.#forgetDeliveries(metadata);
 					changed = true;
@@ -2535,9 +2561,10 @@ export class DesktopHost {
 		} finally {
 			if (added) this.#pendingCatalogRollbacks.delete(rollback);
 		}
+		const expectedSessionId = this.#transcriptIdentity(metadata);
 		let deletionError: unknown;
 		try {
-			await this.#deleteTranscript(file, metadata.scope, this.#transcriptIdentity(metadata));
+			await this.#deleteTranscript(file, metadata.scope, expectedSessionId);
 		} catch (error) {
 			deletionError = error;
 		}
@@ -2555,8 +2582,11 @@ export class DesktopHost {
 				this.#publishSnapshot();
 				throw held;
 			}
-			if (identityRefusal(deletionError)) {
-				// The path now holds another conversation: preserve it, drop only the stale row/intent.
+			if (
+				identityRefusal(deletionError) &&
+				(await this.#staleTranscriptProven(file, metadata.scope, expectedSessionId))
+			) {
+				// The path now holds another conversation or is gone: preserve it, drop only the stale row/intent.
 				this.#discardStaleDeletion(metadata, deletion);
 				await this.#forgetDeliveries(metadata);
 				try {
