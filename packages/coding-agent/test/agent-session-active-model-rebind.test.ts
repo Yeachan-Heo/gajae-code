@@ -299,6 +299,150 @@ describe("AgentSession active model rebind after a provider configuration change
 		};
 	}
 
+	it("holds a provider-setup catalog commit until the in-flight provider request settles", async () => {
+		const started = Promise.withResolvers<void>();
+		const releaseStream = Promise.withResolvers<void>();
+		const { session, registry, modelsPath } = await setup([{ id: provider, baseUrl: endpointA }], {
+			stream: (model, request) => {
+				if (request !== 1) return undefined;
+				started.resolve();
+				const stream = new AssistantMessageEventStream();
+				void releaseStream.promise.then(() => {
+					queueMicrotask(() => {
+						const message: AssistantMessage = {
+							role: "assistant",
+							content: [{ type: "text", text: "ok" }],
+							api: model.api,
+							provider: model.provider,
+							model: model.id,
+							usage: {
+								input: 0,
+								output: 0,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 0,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+							stopReason: "stop",
+							timestamp: Date.now(),
+						};
+						stream.push({ type: "start", partial: message });
+						stream.push({ type: "done", reason: "stop", message });
+					});
+				});
+				return stream;
+			},
+		});
+		const prompting = session.prompt("hello");
+		await started.promise;
+
+		await Bun.write(modelsPath, modelsText([{ id: provider, baseUrl: endpointB }]));
+		let committed = false;
+		const committing = registry.refresh("offline", undefined, Promise.resolve()).then(() => {
+			committed = true;
+		});
+		expect(registry.hasPendingSavedModelCommit()).toBe(true);
+		await Bun.sleep(20);
+		expect(committed).toBe(false);
+		// The active request still targets the row it was admitted with; the commit reload waits
+		// for its transport attempt to settle instead of racing past the last dispatch check.
+		expect(registry.find(provider, modelId)?.baseUrl).toBe(endpointA);
+
+		releaseStream.resolve();
+		await prompting;
+		await session.waitForIdle();
+		await committing;
+		expect(committed).toBe(true);
+		expect(registry.find(provider, modelId)?.baseUrl).toBe(endpointB);
+	});
+
+	it("refuses an overflow compaction summary after the active model is removed without a provider request", async () => {
+		let serverHits = 0;
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () => {
+				serverHits++;
+				return providerSse(modelId, "ok", 1);
+			},
+		});
+		try {
+			const overflowStarted = Promise.withResolvers<void>();
+			const releaseOverflow = Promise.withResolvers<void>();
+			const baseUrl = `http://127.0.0.1:${server.port}/v1`;
+			const { session, reconfigure } = await setup([{ id: provider, baseUrl }], {
+				stream: (model, request) => {
+					if (request !== 3) return undefined;
+					overflowStarted.resolve();
+					const stream = new AssistantMessageEventStream();
+					void releaseOverflow.promise.then(() => {
+						queueMicrotask(() => {
+							const message: AssistantMessage = {
+								role: "assistant",
+								content: [],
+								api: model.api,
+								provider: model.provider,
+								model: model.id,
+								usage: {
+									input: 0,
+									output: 0,
+									cacheRead: 0,
+									cacheWrite: 0,
+									totalTokens: 0,
+									cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+								},
+								stopReason: "error",
+								errorMessage: "",
+								errorStatus: 400,
+								timestamp: Date.now(),
+								transportFailure: {
+									kind: "transport",
+									status: 400,
+									openaiErrorCode: "context_length_exceeded",
+								},
+							};
+							stream.push({ type: "start", partial: message });
+							stream.push({ type: "error", reason: "error", error: message });
+						});
+					});
+					return stream;
+				},
+				settings: {
+					"compaction.enabled": true,
+					"compaction.autoContinue": false,
+					"compaction.keepRecentTokens": 1,
+					"contextPromotion.enabled": false,
+					"todo.reminders": false,
+				},
+			});
+			const ended: AgentSessionEvent[] = [];
+			session.subscribe(event => ended.push(event));
+			await session.prompt("first turn with enough history to summarize after overflow");
+			await session.waitForIdle();
+			await session.prompt("second turn also large enough to summarize");
+			await session.waitForIdle();
+			const overflowing = session.prompt("overflowing turn");
+			void overflowing.catch(() => undefined);
+			await withTimeout(overflowStarted.promise, 5_000, "overflow stream start");
+			await reconfigure([{ id: provider, baseUrl, models: ["other-model"] }]);
+			releaseOverflow.resolve();
+			await session.waitForIdle();
+			await overflowing.catch(() => undefined);
+
+			expect(serverHits).toBe(0);
+			expect(
+				ended.some(
+					event =>
+						event.type === "auto_compaction_end" &&
+						"errorMessage" in event &&
+						event.errorMessage?.includes(unavailableMessage),
+				),
+			).toBe(true);
+		} finally {
+			server.stop(true);
+		}
+	});
+
 	it("sends the next request to the changed endpoint without rewriting selection records", async () => {
 		const { session, initial, requests, selectionRecords, reconfigure } = await setup([
 			{ id: provider, baseUrl: endpointA },
@@ -841,6 +985,12 @@ describe("AgentSession active model rebind after a provider configuration change
 
 			expect([a.hits.count, b.hits.count]).toEqual([0, 0]);
 			expect(session.model?.baseUrl).toBe(a.url);
+			expect(session.agent.state.messages.at(-1)).toMatchObject({
+				role: "assistant",
+				stopReason: "error",
+				errorCode: MODEL_UNAVAILABLE_CODE,
+				errorMessage: unavailableMessage,
+			});
 		});
 
 		it("waits for a save queued while the prompt's row verdict is taken, then sends to its endpoint", async () => {

@@ -2952,6 +2952,8 @@ export class ModelRegistry {
 	// The latest commit reload (`refresh("offline", scope, after)`). Restore acquisition waits for it.
 	#savedModelCommit: SavedModelCommit | undefined;
 	#savedModelCommitGeneration = 0;
+	// Active provider requests hold catalog commits until their transport attempt settles.
+	#modelDispatchLeases = new Set<PromiseWithResolvers<void>>();
 	// Settles every pending `#untilDisposed` wait; each removes itself when it settles first.
 	#disposeWaiters = new Set<() => void>();
 	#disposed = false;
@@ -3716,6 +3718,9 @@ export class ModelRegistry {
 		const reservations = [...this.#savedModelRestoreReservations.values()];
 		this.#savedModelRestoreReservations.clear();
 		for (const reservation of reservations) reservation.released.resolve();
+		const dispatchLeases = [...this.#modelDispatchLeases];
+		this.#modelDispatchLeases.clear();
+		for (const lease of dispatchLeases) lease.resolve();
 		this.#disposePromise = awaitRefreshDisposal;
 		return this.#disposePromise;
 	}
@@ -4002,7 +4007,8 @@ export class ModelRegistry {
 		const holders = [...this.#savedModelRestoreReservations.values()].map(
 			reservation => reservation.released.promise,
 		);
-		return this.#untilDisposed(Promise.all([after.catch(() => undefined), ...holders]));
+		const dispatches = [...this.#modelDispatchLeases].map(lease => lease.promise);
+		return this.#untilDisposed(Promise.all([after.catch(() => undefined), ...holders, ...dispatches]));
 	}
 
 	/** Settles once `promise` settles or the registry is disposed, without retaining a dispose registration. */
@@ -4063,6 +4069,24 @@ export class ModelRegistry {
 	/** @internal The latest commit reload failed or left a models.yml error that no later reload cleared. */
 	hasFailedSavedModelCommit(): boolean {
 		return this.#savedModelCommit?.failed === true;
+	}
+
+	/**
+	 * @internal Holds a provider-setup catalog commit reload until the returned release runs. The
+	 * lease is granted synchronously with the admission verdict: pending or failed commits and a
+	 * disposed registry refuse it, and a commit queued afterwards waits for every active lease.
+	 */
+	reserveModelDispatch(): (() => void) | undefined {
+		if (this.#disposed || this.hasPendingSavedModelCommit() || this.hasFailedSavedModelCommit()) return undefined;
+		const lease = Promise.withResolvers<void>();
+		this.#modelDispatchLeases.add(lease);
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			this.#modelDispatchLeases.delete(lease);
+			lease.resolve();
+		};
 	}
 
 	refreshInBackground(strategy: ModelRefreshStrategy = "online-if-uncached", credentialSessionId?: string): void {

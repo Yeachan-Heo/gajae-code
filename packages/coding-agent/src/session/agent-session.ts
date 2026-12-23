@@ -64,6 +64,7 @@ import { ESCAPED_NONASCII_RECOVERY_PROMPT, normalizeMessagesForProvider } from "
 import type { AttemptRunHandle, AttemptScope, AttemptScopeAuthority } from "@gajae-code/agent-core/attempt-scope";
 import {
 	AUTO_HANDOFF_THRESHOLD_FOCUS,
+	type BranchSummaryResult,
 	CompactionCancelledError,
 	type CompactionPreparation,
 	type CompactionResult,
@@ -27807,6 +27808,28 @@ export class AgentSession {
 		}
 	}
 
+	/**
+	 * Synchronous provider-dispatch admission: validates the captured model and holds the catalog
+	 * commit lease until the provider attempt settles so a configuration save cannot race past
+	 * this final check before the transport request is dispatched.
+	 */
+	#beginProviderDispatch(model: Model): (() => void) | undefined {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) {
+			this.#assertCapturedModelCurrent(model);
+			return undefined;
+		}
+		const release = registry.reserveModelDispatch();
+		if (!release) throw new ModelUnavailableError(model);
+		try {
+			this.#assertCapturedModelCurrent(model);
+			return release;
+		} catch (error) {
+			release();
+			throw error;
+		}
+	}
+
 	/** Synchronous active-model admission at the root provider-dispatch boundary. */
 	#assertActiveModelCurrent(): void {
 		const model = this.model;
@@ -27912,7 +27935,9 @@ export class AgentSession {
 	 * awaited; a superseded row with a valid current replacement is rebound and its credentials
 	 * resolved again; otherwise the handoff refuses with {@link ModelUnavailableError}.
 	 */
-	async #resolveHandoffDispatch(signal: AbortSignal): Promise<{ model: Model; apiKey: string }> {
+	async #resolveHandoffDispatch(
+		signal: AbortSignal,
+	): Promise<{ model: Model; apiKey: string; releaseModelDispatch: (() => void) | undefined }> {
 		const registry = this.#modelRegistry;
 		const revalidate = async (): Promise<void> => {
 			await this.#revalidateActiveModelBinding(signal).catch((error: unknown) => {
@@ -27954,7 +27979,8 @@ export class AgentSession {
 				if (!apiKey) {
 					throw new Error(`No API key for ${candidate.provider}`);
 				}
-				return { model: candidate, apiKey };
+				const releaseModelDispatch = this.#beginProviderDispatch(candidate);
+				return { model: candidate, apiKey, releaseModelDispatch };
 			}
 			if (attempt === 3) {
 				throw new ModelUnavailableError(candidate);
@@ -31407,30 +31433,33 @@ export class AgentSession {
 			}
 			// A handoff is a new request on the active model: admitted like a prompt,
 			// and revalidated again after credentials resolve before the provider dispatch.
-			const { model, apiKey } = await this.#resolveHandoffDispatch(handoffSignal);
-			this.#assertCapturedModelCurrent(model);
-
-			const handoffText = await generateHandoff(
-				this.#withoutEphemeralCustomMessages(this.agent.state.messages),
-				model,
-				apiKey,
-				{
-					...this.#maintenanceProviderTransport(),
-					authCredentialType: this.#modelRegistry.getSessionCredentialType(
-						model.provider,
-						this.credentialSessionId,
-					),
-					systemPrompt: this.#baseSystemPrompt,
-					tools: this.agent.state.tools,
-					customInstructions,
-					promptExtension: this.settings.get("compaction.handoffPromptExtension") || undefined,
-					convertToLlm: messages => this.#summaryConvertToLlm(messages),
-					initiatorOverride: "agent",
-					metadata: this.agent.metadataForProvider(model.provider),
-					telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
-				},
-				handoffSignal,
-			);
+			const { model, apiKey, releaseModelDispatch } = await this.#resolveHandoffDispatch(handoffSignal);
+			let handoffText: string;
+			try {
+				handoffText = await generateHandoff(
+					this.#withoutEphemeralCustomMessages(this.agent.state.messages),
+					model,
+					apiKey,
+					{
+						...this.#maintenanceProviderTransport(),
+						authCredentialType: this.#modelRegistry.getSessionCredentialType(
+							model.provider,
+							this.credentialSessionId,
+						),
+						systemPrompt: this.#baseSystemPrompt,
+						tools: this.agent.state.tools,
+						customInstructions,
+						promptExtension: this.settings.get("compaction.handoffPromptExtension") || undefined,
+						convertToLlm: messages => this.#summaryConvertToLlm(messages),
+						initiatorOverride: "agent",
+						metadata: this.agent.metadataForProvider(model.provider),
+						telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
+					},
+					handoffSignal,
+				);
+			} finally {
+				releaseModelDispatch?.();
+			}
 
 			if (handoffSignal.aborted) {
 				throw new Error("Handoff cancelled");
@@ -33744,18 +33773,23 @@ export class AgentSession {
 
 			attemptedCredentials.push(apiKey);
 			try {
-				return await compact(preparation, candidate, apiKey, customInstructions, signal, {
-					...options,
-					...this.#maintenanceProviderTransport(),
-					...this.#nativeCompactionRequestOptions(candidate),
-					metadata: this.agent.metadataForProvider(candidate.provider),
-					convertToLlm: messages => this.#summaryConvertToLlm(messages),
-					telemetry,
-					authCredentialType: this.#modelRegistry.getSessionCredentialType(
-						candidate.provider,
-						this.credentialSessionId,
-					),
-				});
+				const releaseModelDispatch = this.#beginProviderDispatch(candidate);
+				try {
+					return await compact(preparation, candidate, apiKey, customInstructions, signal, {
+						...options,
+						...this.#maintenanceProviderTransport(),
+						...this.#nativeCompactionRequestOptions(candidate),
+						metadata: this.agent.metadataForProvider(candidate.provider),
+						convertToLlm: messages => this.#summaryConvertToLlm(messages),
+						telemetry,
+						authCredentialType: this.#modelRegistry.getSessionCredentialType(
+							candidate.provider,
+							this.credentialSessionId,
+						),
+					});
+				} finally {
+					releaseModelDispatch?.();
+				}
 			} catch (error) {
 				if (error instanceof SummarizationRefusedError) {
 					// A refused summarization call is deterministic for this history, so
@@ -34055,27 +34089,19 @@ export class AgentSession {
 				}
 			}
 
-			// A standalone idle compaction's built-in summary is a new request on the active model:
-			// admit it before candidate selection so a replaced endpoint row is rebound, or refuse
-			// the stale row. A refusal is held back while a `session_before_compact` hook may still
+			// Auto-compaction's built-in summary is a new request on the active model: admit it
+			// before candidate selection so a replaced endpoint row is rebound, or refuse the
+			// stale row. A refusal is held back while a `session_before_compact` hook may still
 			// supply a complete compaction, which sends nothing.
 			let admissionRefusal: ModelUnavailableError | undefined;
-			if (reason === "idle") {
-				try {
-					await this.#revalidateActiveModelBinding(autoCompactionSignal);
-				} catch (error) {
-					if (autoCompactionSignal.aborted) return await emitAborted();
-					if (
-						error instanceof ModelUnavailableError &&
-						this.#extensionRunner?.hasHandlers("session_before_compact")
-					) {
-						admissionRefusal = error;
-					} else {
-						throw error;
-					}
-				}
+			try {
+				await this.#revalidateActiveModelBinding(autoCompactionSignal);
+			} catch (error) {
 				if (autoCompactionSignal.aborted) return await emitAborted();
+				if (error instanceof ModelUnavailableError) admissionRefusal = error;
+				else throw error;
 			}
+			if (autoCompactionSignal.aborted) return await emitAborted();
 
 			if (!this.model) {
 				await compactionStateSnapshotPromise;
@@ -34351,21 +34377,26 @@ export class AgentSession {
 						try {
 							if (autoCompactionSignal.aborted) return await emitAborted();
 
-							compactResult = await compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
-								...this.#maintenanceProviderTransport(),
-								promptOverride: compactionPrep.hookPrompt,
-								extraContext: compactionPrep.hookContext,
-								remoteInstructions: this.#baseSystemPrompt.join("\n\n"),
-								...this.#nativeCompactionRequestOptions(candidate),
-								metadata: this.agent.metadataForProvider(candidate.provider),
-								initiatorOverride: "agent",
-								convertToLlm: messages => this.#summaryConvertToLlm(messages),
-								telemetry,
-								authCredentialType: this.#modelRegistry.getSessionCredentialType(
-									candidate.provider,
-									this.credentialSessionId,
-								),
-							});
+							const releaseModelDispatch = this.#beginProviderDispatch(candidate);
+							try {
+								compactResult = await compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
+									...this.#maintenanceProviderTransport(),
+									promptOverride: compactionPrep.hookPrompt,
+									extraContext: compactionPrep.hookContext,
+									remoteInstructions: this.#baseSystemPrompt.join("\n\n"),
+									...this.#nativeCompactionRequestOptions(candidate),
+									metadata: this.agent.metadataForProvider(candidate.provider),
+									initiatorOverride: "agent",
+									convertToLlm: messages => this.#summaryConvertToLlm(messages),
+									telemetry,
+									authCredentialType: this.#modelRegistry.getSessionCredentialType(
+										candidate.provider,
+										this.credentialSessionId,
+									),
+								});
+							} finally {
+								releaseModelDispatch?.();
+							}
 							break;
 						} catch (error) {
 							if (autoCompactionSignal.aborted) {
@@ -35192,7 +35223,7 @@ export class AgentSession {
 	#managedFallbackPromptOptions(): {
 		fallbackManaged?: boolean;
 		contextOverflowManaged?: boolean;
-		beforeProviderRequest?: (model: Model) => void;
+		beforeProviderRequest?: (model: Model) => (() => void) | undefined;
 		nextFallbackAttempt?: (model: Model) => FallbackAttemptToken;
 		onManagedAttemptAccepted?: () => void;
 		onManagedAttemptOutcome?: (
@@ -35200,7 +35231,7 @@ export class AgentSession {
 		) => ManagedAttemptDecision | Promise<ManagedAttemptDecision>;
 	} {
 		const controller = this.#defaultFallbackChain();
-		const beforeProviderRequest = (model: Model) => this.#assertCapturedModelCurrent(model);
+		const beforeProviderRequest = (model: Model) => this.#beginProviderDispatch(model);
 		if (controller.chain.entries.length < 2) return { contextOverflowManaged: true, beforeProviderRequest };
 		return {
 			fallbackManaged: true,
@@ -40531,22 +40562,28 @@ export class AgentSession {
 				if (!apiKey) {
 					throw new Error(`No API key for ${model.provider}`);
 				}
+				const releaseModelDispatch = this.#beginProviderDispatch(model);
 				const branchSummarySettings = this.settings.getGroup("branchSummary");
-				const result = await generateBranchSummary(entriesToSummarize, {
-					...this.#maintenanceProviderTransport(),
-					authCredentialType: this.#modelRegistry.getSessionCredentialType(
-						model.provider,
-						this.credentialSessionId,
-					),
-					model,
-					apiKey,
-					signal: this.#branchSummaryAbortController.signal,
-					customInstructions: options.customInstructions,
-					reserveTokens: branchSummarySettings.reserveTokens,
-					metadata: this.agent.metadataForProvider(model.provider),
-					convertToLlm: messages => this.#summaryConvertToLlm(messages),
-					telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
-				});
+				let result: BranchSummaryResult;
+				try {
+					result = await generateBranchSummary(entriesToSummarize, {
+						...this.#maintenanceProviderTransport(),
+						authCredentialType: this.#modelRegistry.getSessionCredentialType(
+							model.provider,
+							this.credentialSessionId,
+						),
+						model,
+						apiKey,
+						signal: this.#branchSummaryAbortController.signal,
+						customInstructions: options.customInstructions,
+						reserveTokens: branchSummarySettings.reserveTokens,
+						metadata: this.agent.metadataForProvider(model.provider),
+						convertToLlm: messages => this.#summaryConvertToLlm(messages),
+						telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
+					});
+				} finally {
+					releaseModelDispatch?.();
+				}
 				this.#branchSummaryAbortController = undefined;
 				if (result.aborted) {
 					return { cancelled: true, aborted: true };

@@ -254,9 +254,10 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	model: Model;
 	/**
 	 * Synchronous admission check immediately before each provider stream invocation. Throwing
-	 * rejects the request with zero provider I/O; the error propagates from the run.
+	 * rejects the request with zero provider I/O; the error propagates from the run. A returned
+	 * cleanup function runs once that provider attempt's stream lifecycle settles.
 	 */
-	beforeProviderRequest?: (model: Model) => void;
+	beforeProviderRequest?: (model: Model) => (() => void) | undefined;
 	/**
 	 * Supplies a fresh opaque token at each concrete managed transport invocation.
 	 * The callback runs at the stream boundary so controller accounting matches

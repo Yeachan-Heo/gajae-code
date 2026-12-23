@@ -242,6 +242,8 @@ export interface KindAwareReconciliation {
 		status: "accepted" | "rejected" | "uncertain",
 		error?: unknown,
 	): Promise<SteerReconciliationResult>;
+	/** Record an accepted/queued steer's later execution refusal as its terminal rejection. */
+	refuseSteer(clientRef: string, error: unknown): Promise<SteerReconciliationResult>;
 	lookupSteer(
 		selector: string | { commandId?: string; turnId?: string; clientRef?: string },
 	): SteerReconciliationResult | { clientRef?: string; status: "unknown" };
@@ -381,6 +383,19 @@ export function createKindAwareReconciliation(
 			record.status = status;
 			record.settledAt = now();
 			if (status !== "accepted") record.error = sanitizePromptFailure(error);
+			cleanupRecords(candidate);
+			return { value: steerResult(record), changed: true };
+		});
+
+	const refuseSteer = async (clientRef: string, error: unknown) =>
+		await queueMutation(candidate => {
+			const record = candidate.get(steerKey(clientRef));
+			if (record?.kind !== "steer")
+				throw Object.assign(new Error("Unknown steer clientRef."), { code: "unknown_client_ref" });
+			if (record.status === "rejected") return { value: steerResult(record), changed: false };
+			record.status = "rejected";
+			record.settledAt = now();
+			record.error = sanitizePromptFailure(error);
 			cleanupRecords(candidate);
 			return { value: steerResult(record), changed: true };
 		});
@@ -1105,6 +1120,7 @@ export function createKindAwareReconciliation(
 		hydrateFromStore,
 		reserveSteer,
 		settleSteer,
+		refuseSteer,
 		lookupSteer,
 		drain,
 	};

@@ -8960,6 +8960,83 @@ test.each([
 	}
 });
 
+test("SDK turn.steer accepted while no run is live terminalizes a refused own-run start once", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-steer-refused-run-start-"));
+	const clientRef = "steer-refused-run-start";
+	let harness: InvocationHarness | undefined;
+	try {
+		harness = await invocationHarness("steer-refused-run-start", cwd, {
+			sendUserMessage: async (_content, options) => {
+				options?.onQueuedPromoted?.({ startsOwnRun: true });
+				// The no-run steer is accepted at queue time; its own-run continuation is refused
+				// later, after the acceptance write has already settled.
+				setTimeout(() => {
+					const refusal = Object.assign(new Error(MODEL_UNAVAILABLE_RECOVERY_MESSAGE), {
+						code: MODEL_UNAVAILABLE_CODE,
+					});
+					markLocalModelRefusal(refusal);
+					options?.onQueuedRunStartFailed?.({ disposition: "not-started", error: refusal });
+				}, 0);
+				return "completed";
+			},
+		});
+
+		const response = await harness.control("turn.steer", { text: "refused steer", clientRef });
+		expect(response.ok).toBe(true);
+		expect(response.result).toMatchObject({ status: "accepted" });
+		const correlation = { commandId: response.result?.commandId, turnId: response.result?.turnId };
+
+		let steerStatus: Record<string, unknown> | undefined;
+		for (let attempt = 0; attempt < 200 && steerStatus === undefined; attempt += 1) {
+			const frame = await harness.query("turn.steer_status", { clientRef });
+			const result = frame.result as Record<string, unknown> | undefined;
+			if (result?.status === "rejected") steerStatus = result;
+			else await Bun.sleep(10);
+		}
+		expect(steerStatus).toMatchObject({
+			status: "rejected",
+			error: { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE },
+		});
+
+		const correlated = () =>
+			harness!.broadcasts.filter(frame => {
+				const payload = frame.payload as { commandId?: string; turnId?: string } | undefined;
+				return payload?.commandId === correlation.commandId && payload?.turnId === correlation.turnId;
+			});
+		const failed = correlated().filter(frame => frame.kind === "agent_failed");
+		const ended = correlated().filter(frame => frame.kind === "agent_end");
+		expect(failed).toHaveLength(1);
+		expect(ended).toHaveLength(1);
+		expect(failed[0]).toMatchObject({
+			payload: { error: { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE } },
+		});
+		expect(ended[0]).toMatchObject({
+			payload: {
+				outcome: {
+					kind: "failed",
+					category: "agent_runtime",
+					providerCode: MODEL_UNAVAILABLE_CODE,
+					message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+				},
+			},
+		});
+
+		// The refused own-run correlation is retired: a later tokenless run must not inherit it.
+		const before = harness.broadcasts.length;
+		await harness.emit("agent_start");
+		await harness.emit("agent_end");
+		expect(
+			harness.broadcasts.slice(before).some(frame => {
+				const payload = frame.payload as { commandId?: string; turnId?: string } | undefined;
+				return payload?.commandId === correlation.commandId && payload?.turnId === correlation.turnId;
+			}),
+		).toBe(false);
+	} finally {
+		if (harness) await harness.stop();
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
 test("SDK turn.steer preserves its expected run token and propagates a stale-run rejection", async () => {
 	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-turn-steer-run-token-"));
 	const staleToken = "ended-command:ended-turn";

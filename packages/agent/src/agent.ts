@@ -26,6 +26,11 @@ import {
 	isCurrentComposerBashPolicyBlockedError,
 } from "@gajae-code/ai/providers/composer-discipline";
 import { extractHttpStatusFromError, logger, redactCrashSecrets } from "@gajae-code/utils";
+import {
+	isLocalModelRefusal,
+	MODEL_UNAVAILABLE_CODE,
+	markLocalModelRefusal,
+} from "@gajae-code/utils/local-model-refusal";
 import { agentLoop, agentLoopContinue, managedLocalErrorDiagnostic } from "./agent-loop";
 import type { AppendOnlyContextManager } from "./append-only-context";
 import type { AttemptRunHandle, AttemptScope } from "./attempt-scope";
@@ -73,6 +78,7 @@ const RUNTIME_FAILURE_CODES = new Set([
 	"provider_down",
 	"provider_unavailable",
 	"provider_rejected",
+	"model_unavailable",
 	"provider_http_402",
 	"provider_http_429",
 	"upstream_stream_interrupted",
@@ -2620,8 +2626,14 @@ export class Agent {
 			// Keying on the name alone would also suppress a publication error that happens
 			// to be named "AbortError".
 			const cancelled = aborted && abortReason instanceof DOMException && abortReason.name === "AbortError";
-			const runtimeFailureCode = aborted ? "aborted" : (managedLocalErrorDiagnostic(err)?.errorKind ?? providerCode);
+			const localModelRefusal = !aborted && isLocalModelRefusal(err);
+			const runtimeFailureCode = aborted
+				? "aborted"
+				: localModelRefusal
+					? MODEL_UNAVAILABLE_CODE
+					: (managedLocalErrorDiagnostic(err)?.errorKind ?? providerCode);
 			const sanitized = sanitizeAgentFailure(err, runtimeFailureCode);
+			if (localModelRefusal) markLocalModelRefusal(sanitized);
 			const errorName = safeErrorName(err);
 			if (!aborted) {
 				logger.warn("Agent run failed", {
@@ -2661,7 +2673,7 @@ export class Agent {
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 				},
 				stopReason: aborted ? "aborted" : "error",
-				errorMessage: sanitized.message,
+				errorMessage: localModelRefusal && err instanceof Error ? err.message : sanitized.message,
 				errorCode: sanitized.code,
 				...(errorName ? { errorName } : {}),
 				errorStatus: safeErrorStatus(err),
@@ -2674,16 +2686,17 @@ export class Agent {
 				...(managedLocalErrorDiagnostic(err) ?? {}),
 				timestamp: Date.now(),
 			} as AgentMessage;
+			if (localModelRefusal) markLocalModelRefusal(errorMsg);
 
 			// Store the sanitized message only: the raw provider error may carry request
 			// bodies, credentials, or tokens (exact-head review P1).
-			this.#state.error = sanitizeAgentFailure(err).message;
+			this.#state.error = sanitized.message;
 			if (!aborted) {
 				this.#emit({
 					type: "agent_failed",
 					// Only the identity-checked local staging diagnostic may assert a
 					// local failure kind; a foreign self-declaration stays agent_failed.
-					error: sanitizeAgentFailure(err, runtimeFailureCode),
+					error: sanitized,
 					scope: handle.scope,
 				});
 			}
@@ -2764,11 +2777,14 @@ export class Agent {
 					}
 				} catch (err) {
 					if (ownership.isCurrent()) {
-						this.#state.error = sanitizeAgentFailure(err).message;
+						const localModelRefusal = isLocalModelRefusal(err);
+						const sanitized = sanitizeAgentFailure(err, localModelRefusal ? MODEL_UNAVAILABLE_CODE : undefined);
+						if (localModelRefusal) markLocalModelRefusal(sanitized);
+						this.#state.error = sanitized.message;
 						// The documented contract emits the sanitized diagnostic
 						// before the error terminal on this path too (exact-head
 						// review P2).
-						this.#emit({ type: "agent_failed", error: sanitizeAgentFailure(err) });
+						this.#emit({ type: "agent_failed", error: sanitized });
 						this.requestRunTerminal(managedLogicalRunOwner ?? runId, { stopReason: "error" });
 						if (this.#managedLogicalRunOwner === managedLogicalRunOwner) this.#managedLogicalRunOwner = undefined;
 					}

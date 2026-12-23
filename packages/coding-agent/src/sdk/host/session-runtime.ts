@@ -4914,6 +4914,7 @@ function createControlSurface(
 		// owned and terminalized under the steer's correlation like a promoted prompt.
 		const dispatch = (correlation: InvocationCorrelation) => {
 			const sdkRunToken = `${correlation.commandId}:${correlation.turnId}`;
+			let runStartRefusalHandled = false;
 			return sendSdkUserMessage(text, {
 				deliverAs: "steer",
 				sdkRunCapability: createSdkRunCapability(sdkRunToken),
@@ -4923,6 +4924,36 @@ function createControlSurface(
 					// never reaches a run, so it is never registered.
 					onAccepted("steer", correlation, requesterConnectionId, false, sdkRunToken);
 					void onPromotedTurn?.("steer", correlation, requesterConnectionId, sdkRunToken, promotion);
+				},
+				onQueuedRunStartFailed: failure => {
+					if (failure.disposition !== "not-started" || runStartRefusalHandled) return;
+					runStartRefusalHandled = true;
+					// A queued steer promoted to its own run had a pending correlation registered
+					// before start admission refused it. Retire that owner before publishing the
+					// single failed terminal, or a later tokenless run would inherit it.
+					retirePendingOwner?.("steer", correlation, "always");
+					const failureError = failure.error;
+					const publishedFailure = publishedPromptFailure(failureError);
+					publishLifecycleFrame?.({
+						type: "agent_failed",
+						sessionId: ctx.sessionManager.getSessionId(),
+						...correlation,
+						error: publishedFailure,
+					});
+					publishLifecycleFrame?.({
+						type: "agent_end",
+						sessionId: ctx.sessionManager.getSessionId(),
+						...correlation,
+						outcome: canonicalFailedOutcome(publishedFailure),
+					});
+					if (clientRef === undefined) return;
+					void steerReconciliation.refuseSteer(clientRef, failureError).catch(error => {
+						logger.error("SDK steer run-start refusal persistence failed", {
+							commandId: correlation.commandId,
+							turnId: correlation.turnId,
+							error: sanitizePromptFailure(error),
+						});
+					});
 				},
 				...(expectedSdkRunToken === undefined ? {} : { expectedSdkRunToken }),
 				...(expectedPromptHandle === undefined ? {} : { expectedPromptHandle }),
@@ -4944,7 +4975,8 @@ function createControlSurface(
 			return { accepted: false, ...settled };
 		}
 		try {
-			return { accepted: true, ...(await durable.settleSteer(clientRef, "accepted")) };
+			const settled = await durable.settleSteer(clientRef, "accepted");
+			return { accepted: settled.status === "accepted", ...settled };
 		} catch (error) {
 			// The steer is already queued in the session. A failed acceptance write
 			// must not become a durable rejection that invites a second delivery:

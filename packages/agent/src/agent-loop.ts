@@ -6205,6 +6205,7 @@ async function streamAssistantResponse(
 		});
 	};
 
+	let releaseProviderRequest: (() => void) | undefined;
 	try {
 		return await runInActiveSpan(chatSpan, async () => {
 			const fallbackAttempt = config.fallbackManaged ? config.nextFallbackAttempt?.(config.model) : undefined;
@@ -6227,7 +6228,8 @@ async function streamAssistantResponse(
 			}
 			// Refuse a provider request the host no longer admits before observing or sending it.
 			try {
-				config.beforeProviderRequest?.(config.model);
+				const release = config.beforeProviderRequest?.(config.model);
+				if (typeof release === "function") releaseProviderRequest = release;
 			} catch (error) {
 				providerReservation?.ok && providerReservation.lease.closeDiscovery();
 				throw error;
@@ -6769,6 +6771,8 @@ async function streamAssistantResponse(
 			baseUrl: config.model.baseUrl,
 		});
 		throw err;
+	} finally {
+		releaseProviderRequest?.();
 	}
 }
 
