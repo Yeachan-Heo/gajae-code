@@ -1,0 +1,1 @@
+# Intentionally empty config used by the Windows launcher; it prevents Bun from loading an untrusted cwd bunfig.toml.
