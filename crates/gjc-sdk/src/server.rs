@@ -1067,7 +1067,7 @@ impl ServerHandle {
 				&& connection
 					.provider_credential
 					.as_deref()
-					.map_or(true, |credential| !next.contains(credential))
+					.is_none_or(|credential| !next.contains(credential))
 			{
 				connection.provider_human_reply = false;
 				connection.provider_credential = None;

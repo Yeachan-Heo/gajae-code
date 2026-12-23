@@ -312,7 +312,8 @@ impl NotificationServer {
 		&self,
 		credentials: Vec<String>,
 	) -> Result<()> {
-		if let Some(handle) = self.handle.lock().clone() {
+		let handle = self.handle.lock().clone();
+		if let Some(handle) = handle {
 			handle.set_provider_human_reply_credentials(credentials);
 			return Ok(());
 		}
