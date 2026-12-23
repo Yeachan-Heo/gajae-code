@@ -1,6 +1,6 @@
 import * as util from "node:util";
 import { ThinkingLevel } from "@gajae-code/agent-core";
-import type { Api, Model } from "@gajae-code/ai/core";
+import { type Api, isImageOnlyModel, type Model } from "@gajae-code/ai/core";
 import { logger } from "@gajae-code/utils";
 import type {
 	AgentSession,
@@ -27,12 +27,15 @@ export { resolveModelProfileName } from "./model-profile-contract";
 
 import {
 	buildDurableModelProfileRoleWritePatch,
+	type ConfiguredModelChainEntryLike,
 	commitDurableModelProfileOwnershipWithResult,
+	createModelProfileMaterializationReceiptDigest,
 	type DurableModelProfileOwnership,
 	ModelProfileApplyCommittedError,
 	ModelProfileOwnershipConflictError,
 	type ModelProfileRoleWriteSettingsPath,
 	modelProfileRoleWriteKey,
+	readConfiguredModelChainEntryId,
 	readDurableModelProfileOwnership,
 	readDurableModelProfileOwnershipFromRaw,
 	readDurableModelProfileRoleWrites,
@@ -40,6 +43,7 @@ import {
 	readSettingsConfigFingerprint,
 	readSettingsDurableWriteConfigFingerprint,
 	readSettingsDurableWriteEpoch,
+	withModelProfileMaterializationReceiptDigest,
 } from "./model-profile-ownership";
 import {
 	createRegistrySelectorIndex,
@@ -54,6 +58,7 @@ import {
 	formatModelSelectorValue,
 	formatModelString,
 	parseModelString,
+	resolveAllowedModels,
 	resolveConfiguredModelPatterns,
 	resolveModelChainWithAuth,
 	resolveModelRoleValue,
@@ -72,6 +77,11 @@ type ModelProfileActivationSession = Pick<
 	"model" | "thinkingLevel" | "sessionId" | "getConfiguredModelChain" | "setConfiguredModelChain"
 > & {
 	credentialSessionId?: string;
+	sessionManager?: {
+		getSessionId?: () => string;
+		getBranch?: () => readonly ConfiguredModelChainEntryLike[];
+		getModelProfileMaterializationKey?: () => string | undefined;
+	};
 	setModelTemporary?: AgentSession["setModelTemporary"];
 	setActiveModelProfile?: (
 		name: string | undefined,
@@ -334,6 +344,7 @@ export interface MaterializeModelProfileAssignmentOptions {
 		| "thinkingLevel"
 		| "sessionId"
 		| "credentialSessionId"
+		| "sessionManager"
 		| "getConfiguredModelChain"
 		| "getConfiguredModelChainState"
 		| "setConfiguredModelChain"
@@ -369,6 +380,7 @@ export interface MaterializeModelProfileAssignmentsOptions {
 		| "thinkingLevel"
 		| "sessionId"
 		| "credentialSessionId"
+		| "sessionManager"
 		| "getConfiguredModelChain"
 		| "getConfiguredModelChainState"
 		| "setConfiguredModelChain"
@@ -867,10 +879,19 @@ async function commitMaterializedProfileAssignments(
 	};
 	const profileName = resolveMaterializationProfile(options, true)!;
 	const previousChain = options.session.getConfiguredModelChainState?.("default");
+	const sessionChainEntryId = (
+		options.session as { getConfiguredModelChainEntryId?: (role: string) => string | undefined }
+	).getConfiguredModelChainEntryId?.("default");
+	const previousChainEntryId = previousChain
+		? (options.session.sessionManager?.getModelProfileMaterializationKey?.() ??
+			sessionChainEntryId ??
+			readConfiguredModelChainEntryId(options.session.sessionManager?.getBranch?.() ?? [], "default"))
+		: undefined;
 	const previousCanonicalVariant = options.session.modelRegistry?.getSessionCanonicalVariant?.(
 		options.session.sessionId,
 	);
 	const sessionId = options.session.sessionId;
+	const materializationSessionId = options.session.sessionManager?.getSessionId?.() ?? sessionId;
 	const previousModel = options.session.model;
 	const previousThinking = options.session.thinkingLevel;
 	const previousActiveProfile = options.session.getActiveModelProfile?.();
@@ -936,7 +957,20 @@ async function commitMaterializedProfileAssignments(
 						roleMaps.concretizeModelRoles,
 						roleMaps.concretizeAgentModelOverrides,
 					);
-					if (roleWritePatch) patches.push(roleWritePatch);
+					const receiptDigest =
+						writesChain && previousChain
+							? createModelProfileMaterializationReceiptDigest({
+									sessionId: materializationSessionId,
+									previousChainEntryId,
+									ownershipVersion: observed.version + 1,
+									previousChain,
+									committedDefaultEntries: normalizeModelSelectorValue(nextModelRoles.default),
+								})
+							: undefined;
+					if (roleWritePatch)
+						patches.push(
+							withModelProfileMaterializationReceiptDigest(roleWritePatch, receiptDigest) ?? roleWritePatch,
+						);
 					return patches;
 				},
 				assertCurrent,
@@ -1573,6 +1607,7 @@ export async function resolveMissingSessionModelRecovery(options: {
 	savedDefault: string | undefined;
 	credentialSessionId: string;
 	aliasIntent?: "preset-equivalent";
+	usageOrder?: string[];
 }): Promise<
 	| {
 			profileName: string;
@@ -1622,6 +1657,7 @@ export async function resolveMissingSessionModelRecovery(options: {
 		settings: options.settings,
 		profileName: durableProfile,
 		credentialSessionId: options.credentialSessionId,
+		...(options.usageOrder ? { usageOrder: options.usageOrder } : {}),
 	});
 }
 
@@ -1631,6 +1667,7 @@ export async function resolveModelProfileDefaultChain(options: {
 	settings: Pick<Settings, "get">;
 	profileName: string;
 	credentialSessionId: string;
+	usageOrder?: string[];
 }): Promise<{
 	profileName: string;
 	entries: string[];
@@ -1737,9 +1774,18 @@ export async function resolveModelProfileDefaultChain(options: {
 			allRoutable && proxyProvider !== undefined ? [proxyProvider] : [...group],
 		);
 	}
-	const availableModels =
+	const baseAvailableModels =
 		options.modelRegistry.getAvailable?.(options.credentialSessionId) ??
 		options.modelRegistry.getAll(options.credentialSessionId);
+	const availableModels = await resolveAllowedModels(
+		{
+			getAvailable: () => baseAvailableModels,
+			getCanonicalVariants: options.modelRegistry.getCanonicalVariants.bind(options.modelRegistry),
+		},
+		options.settings as Settings,
+		options.usageOrder ? { usageOrder: options.usageOrder } : undefined,
+		options.credentialSessionId,
+	);
 	let bindings = resolveProfileBindings(profile);
 	if (alternativeGroups.length > 0)
 		bindings = rewriteBindingsProviders(bindings, authenticatedProviders, alternativeGroups);
@@ -1801,13 +1847,19 @@ export async function resolveModelProfileDefaultChain(options: {
 			aliasIntent: "preset-equivalent",
 			canonicalSessionId: null,
 			credentialSessionId: options.credentialSessionId,
+			chatRoleFilter: "chat",
 			isCredentialUnavailable: provider =>
 				isSessionCredentialPinBlocking(options.modelRegistry, provider, options.credentialSessionId),
 			isProviderAuthAvailable: provider =>
 				isStagedProviderAuthAvailable(options.modelRegistry, provider, options.credentialSessionId),
 		},
 	);
-	return { profileName, entries: defaultChain, ...resolution };
+	const selected = resolution.model;
+	const eligible =
+		selected &&
+		!isImageOnlyModel(selected) &&
+		availableModels.some(model => model.provider === selected.provider && model.id === selected.id);
+	return { profileName, entries: defaultChain, ...resolution, model: eligible ? selected : undefined };
 }
 
 export function rewriteSelectorForProxy(

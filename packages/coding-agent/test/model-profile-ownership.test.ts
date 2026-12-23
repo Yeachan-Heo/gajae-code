@@ -4,19 +4,23 @@ import * as path from "node:path";
 import { Effort } from "@gajae-code/ai/model-thinking";
 import { TempDir } from "@gajae-code/utils";
 import {
+	buildDurableModelProfileRoleWritePatch,
 	commitDurableModelProfileOwnership,
 	commitDurableModelProfileOwnershipWithResult,
 	type DurableModelProfileOwnership,
 	type DurableModelProfileOwnershipStore,
 	InvalidModelProfileOwnershipError,
+	isInterruptedModelProfileMaterialization,
 	MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS,
 	type ModelProfileOwnershipMarker,
+	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
 	readDurableModelProfileOwnershipFromRaw,
 	resolveEffectiveModelProfileMarker,
 	resolveOwnedModelProfileName,
 	UnresolvedModelProfileOwnershipError,
 	validateDurableModelProfileOwnership,
+	withModelProfileMaterializationReceiptDigest,
 } from "../src/config/model-profile-ownership";
 import { ModelRegistry } from "../src/config/model-registry";
 import type { ModelProfileConfig } from "../src/config/models-config-schema";
@@ -633,5 +637,74 @@ describe("model-profile ownership contract", () => {
 		} finally {
 			await manager.close();
 		}
+	});
+});
+
+describe("model-profile materialization receipt evidence", () => {
+	const defaultKey = "modelRoles:default";
+	const clearedOwnership: DurableModelProfileOwnership = { schemaVersion: 1, version: 1, marker: cleared };
+	const savedChain = { entries: ["test/old-head"], origin: "modelRoles", explicitHead: true };
+
+	function receiptPatch(generations: Record<string, number>, digest: number): SettingsAtomicPatch {
+		return withModelProfileMaterializationReceiptDigest(
+			{
+				path: "modelProfile.roleWrites",
+				op: "set",
+				value: { schemaVersion: 1, generations },
+			},
+			digest,
+		)!;
+	}
+
+	function ledgerValue(patch: SettingsAtomicPatch | undefined): unknown {
+		if (patch?.op !== "set") throw new Error("Expected a ledger set patch");
+		return patch.value;
+	}
+
+	it("retains the bound default-role generation as durable receipt evidence", () => {
+		const written = ledgerValue(receiptPatch({ [defaultKey]: 3 }, 12345));
+		expect(readDurableModelProfileMaterializationReceipt(written)).toEqual({
+			digest: expect.any(Number),
+			defaultRoleGeneration: 3,
+		});
+
+		// An opaque writer that bumps the default generation while preserving the
+		// receipt keys must no longer validate: the retained generation is evidence.
+		const preserved = structuredClone(written) as { generations: Record<string, number> };
+		preserved.generations[defaultKey] = 4;
+		expect(readDurableModelProfileMaterializationReceipt(preserved)).toBeUndefined();
+	});
+
+	it("keeps receipt evidence across unrelated role writes and drops it on a default write", () => {
+		const current = { modelProfile: { roleWrites: ledgerValue(receiptPatch({ [defaultKey]: 2 }, 99)) } };
+		const unrelated = buildDurableModelProfileRoleWritePatch(current, [["modelRoles", "fast"]]);
+		expect(readDurableModelProfileMaterializationReceipt(ledgerValue(unrelated))).toEqual({
+			digest: expect.any(Number),
+			defaultRoleGeneration: 2,
+		});
+
+		const defaultWrite = buildDurableModelProfileRoleWritePatch(current, [["modelRoles", "default"]]);
+		expect(readDurableModelProfileMaterializationReceipt(ledgerValue(defaultWrite))).toBeUndefined();
+	});
+
+	it("never infers an interrupted materialization from a receiptless ledger", () => {
+		expect(
+			isInterruptedModelProfileMaterialization({
+				sessionId: "session-a",
+				persistedChain: savedChain,
+				ownership: clearedOwnership,
+				receiptDigest: undefined,
+				currentDefaultEntries: ["test/new-head", "test/new-fallback"],
+			}),
+		).toBe(false);
+		expect(
+			isInterruptedModelProfileMaterialization({
+				sessionId: "session-a",
+				persistedChain: savedChain,
+				ownership: clearedOwnership,
+				receiptDigest: undefined,
+				currentDefaultEntries: ["test/new-head"],
+			}),
+		).toBe(false);
 	});
 });
