@@ -5956,7 +5956,22 @@ export class ModelRegistry {
 				verifiedOfflineCacheReuse &&
 				!usesStrictCatalogFormat(effectiveProvider) &&
 				(discovery.withheldDiscoveredModelIds?.length ?? 0) > 0;
-			if (authoritativeState || replacesOfflineCatalog || appliesOfflineWithdrawals)
+			// A failed explicit online refresh can still carry withdrawals from a
+			// verified fresh authoritative same-provenance fallback snapshot. Apply
+			// those targeted removals without treating the stale model list as an
+			// authoritative catalog replacement.
+			const appliesFailedOnlineWithdrawals =
+				!discovery.fetched &&
+				state !== undefined &&
+				state.stale &&
+				state.error !== undefined &&
+				(discovery.withheldDiscoveredModelIds?.length ?? 0) > 0;
+			if (
+				authoritativeState ||
+				replacesOfflineCatalog ||
+				appliesOfflineWithdrawals ||
+				appliesFailedOnlineWithdrawals
+			)
 				authoritativeConfiguredDiscoveryProviders.add(provider.provider);
 			if (
 				evidence !== undefined &&
@@ -6032,7 +6047,15 @@ export class ModelRegistry {
 				const authoritativeEmptyCatalog =
 					(effective.discovery.type === "openai-models-list" && state?.status === "empty") ||
 					(authoritativeRefresh && usesModelsListDiscovery(effective) && state?.status === "empty");
+				const failedOnlineFallbackWithdrawals =
+					!result.fetched &&
+					state !== undefined &&
+					state.stale &&
+					state.error !== undefined &&
+					(result.withheldDiscoveredModelIds?.length ?? 0) > 0;
 				if (authoritativeRefresh && effective.discovery.catalogFormat !== "kunavo") {
+					withheldIds = result.withheldDiscoveredModelIds ?? [];
+				} else if (failedOnlineFallbackWithdrawals) {
 					withheldIds = result.withheldDiscoveredModelIds ?? [];
 				} else if (
 					(authoritativeCacheReuse && !usesImpactRelayCatalog(effective) && !usesStrictCatalogFormat(effective)) ||
@@ -6043,10 +6066,14 @@ export class ModelRegistry {
 				// A fresh verified offline Impact Relay snapshot applies its explicit
 				// withdrawals without retiring unrelated partial rows; online refresh
 				// and strict offline reuse still replace the full discovered catalog.
+				// A failed online refresh only applies targeted withdrawals from its
+				// verified fallback snapshot, never a full catalog replacement.
 				const offlineImpactRelayWithdrawal = verifiedOfflineCacheReuse && usesImpactRelayCatalog(effective);
 				retireAllDiscovered =
-					usesStrictCatalogFormat(effective) ||
-					(usesImpactRelayCatalog(effective) && !offlineImpactRelayWithdrawal) ||
+					(usesStrictCatalogFormat(effective) && !failedOnlineFallbackWithdrawals) ||
+					(usesImpactRelayCatalog(effective) &&
+						!offlineImpactRelayWithdrawal &&
+						!failedOnlineFallbackWithdrawals) ||
 					authoritativeEmptyCatalog;
 			} catch {
 				continue;
@@ -6402,31 +6429,13 @@ export class ModelRegistry {
 			(cacheDynamicModelProvenance === undefined || (requiresCurrentOfflineProvenance && !offlineCacheAdmitted)) &&
 			strategy === "offline"
 		) {
-			// A rejected persisted row does not invalidate still-current in-memory
-			// discovery evidence: another (older) process may have rewritten the shared
-			// cache row. Retain the admitted catalog and its withdrawal evidence for
-			// the same auth, configuration, and endpoint instead of clearing it.
-			const evidenceIsCurrent =
-				rejectedPersistedProvenance &&
-				evidence !== undefined &&
-				evidence.authGeneration === authGenerationBeforeDiscovery &&
-				evidence.configurationGeneration === preflightAuthConfigurationGeneration &&
-				evidence.endpoint === endpoint &&
-				isCurrentAuthConfiguration() &&
-				isCurrentEndpoint();
-			if (evidenceIsCurrent) {
-				return {
-					provider: effectiveProviderConfig.provider,
-					current: true,
-					models: this.#models.filter(model => model.provider === provider && evidence.modelIds.has(model.id)),
-					authGeneration: authGenerationBeforeDiscovery,
-					configurationGeneration: preflightAuthConfigurationGeneration,
-					endpoint,
-					fetched: false,
-				};
-			}
+			// Rejecting a persisted provenance row must fail closed on dynamic rows
+			// instead of trusting older in-memory evidence: an old-version writer can
+			// clear withdrawal evidence in the shared row, so local IDs cannot prove
+			// that another registry's withdrawal is absent. Static IDs survive the
+			// final removal pass.
 			let previouslyPublishedModelIds = [...(evidence?.modelIds ?? [])];
-			if (usesStrictCatalogFormat(effectiveProviderConfig)) {
+			if (rejectedPersistedProvenance || usesStrictCatalogFormat(effectiveProviderConfig)) {
 				this.#discoveryManager.invalidate(provider);
 				// A previous failed fetch may have cleared evidence but left rows visible.
 				// The final removal pass preserves static IDs.

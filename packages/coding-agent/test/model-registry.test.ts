@@ -13860,9 +13860,112 @@ describe("ModelRegistry", () => {
 				expect(reader.getAvailable().some(model => model.provider === provider && model.id === withdrawnId)).toBe(
 					false,
 				);
+				expect(reader.find(provider, keptId)).toBeUndefined();
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === keptId)).toBe(false);
+			} finally {
+				await reader.dispose();
+			}
+		});
+
+		test("applies verified withdrawals after a failed explicit online refresh without replacing the stale catalog", async () => {
+			const staticId = "pinned-static-online-failure";
+			configureWithdrawalProvider({ staticModels: [staticId] });
+			let phase: "initial" | "withdrawal" | "fail" = "initial";
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				if (phase === "fail") throw new Error(`network unavailable: ${String(input)}`);
+				if (phase === "initial") return Response.json(modelList([keptId, withdrawnId], []));
+				return Response.json(modelList([keptId], [withdrawnId, staticId]));
+			});
+			const reader = createRegistry();
+			let writer: ModelRegistry | undefined;
+			try {
+				await reader.refreshProvider(provider, "online");
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+
+				phase = "withdrawal";
+				writer = createRegistry();
+				await writer.refreshProvider(provider, "online");
+				expect(readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)?.withheldModelIds).toEqual(
+					[withdrawnId, staticId],
+				);
+
+				phase = "fail";
+				await reader.refreshProvider(provider, "online");
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.getAll().some(model => model.provider === provider && model.id === withdrawnId)).toBe(false);
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === withdrawnId)).toBe(
+					false,
+				);
 				expect(reader.find(provider, keptId)).toBeDefined();
 				expect(reader.getAvailable().some(model => model.provider === provider && model.id === keptId)).toBe(true);
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === staticId)).toBe(
+					true,
+				);
 			} finally {
+				await writer?.dispose();
+				await reader.dispose();
+			}
+		});
+
+		test("does not revive retained local models after a base-version rewrite clears withdrawals", async () => {
+			const staticId = "pinned-static-withdrawal-rewrite";
+			configureWithdrawalProvider({ staticModels: [staticId] });
+			let phase: "initial" | "withdrawal" | "old-write" = "initial";
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				if (phase === "old-write") {
+					throw new Error(`unexpected network request during old-version rewrite: ${String(input)}`);
+				}
+				if (phase === "initial") return Response.json(modelList([withdrawnId, keptId], []));
+				return Response.json(modelList([keptId], [withdrawnId]));
+			});
+			const reader = createRegistry();
+			let writer: ModelRegistry | undefined;
+			try {
+				await reader.refreshProvider(provider, "online");
+				const withdrawnModel = reader.find(provider, withdrawnId);
+				const keptModel = reader.find(provider, keptId);
+				if (!withdrawnModel || !keptModel) throw new Error("Expected initial discovered models");
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+
+				phase = "withdrawal";
+				writer = createRegistry();
+				await writer.refreshProvider(provider, "online");
+				const explicit = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(explicit?.withheldModelIds).toEqual([withdrawnId]);
+
+				const oldProvenance = configuredDiscoveryProvenance(
+					authStorage.getProviderEvidenceGeneration(provider, apiKey),
+					endpoint,
+					"openai-completions",
+					{ metadataParserPolicy: "advertised-metadata-v2" },
+				);
+				writeModelCache(
+					provider,
+					Date.now(),
+					[withdrawnModel, keptModel],
+					true,
+					explicit?.staticFingerprint ?? "",
+					cacheDbPath,
+					[withdrawnId, keptId],
+					oldProvenance,
+				);
+
+				phase = "old-write";
+				await reader.refreshProvider(provider, "offline");
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === withdrawnId)).toBe(
+					false,
+				);
+				expect(reader.find(provider, keptId)).toBeUndefined();
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === staticId)).toBe(
+					true,
+				);
+			} finally {
+				await writer?.dispose();
 				await reader.dispose();
 			}
 		});

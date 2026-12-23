@@ -342,6 +342,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 	const cacheModelsServeCurrentContext = !cacheProvenanceMismatch || strategy === "offline";
 	let cacheModels =
 		dynamicFetchSucceeded || !cacheModelsServeCurrentContext ? [] : normalizeModelList<TApi>(cache?.models ?? []);
+	let fallbackWithheldModelIds: readonly string[] | undefined;
 	const dynamicModels = fetchedDynamicModels?.models ?? [];
 	const mergedWithCache = mergeDynamicModels(mergeModelSources(staticModels, modelsDevModels), cacheModels);
 	const models = applyFinalCodexGpt56ContextCap(mergeDynamicModels(mergedWithCache, dynamicModels));
@@ -406,11 +407,20 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 					(cache.discoveryUserAgent ?? undefined) !== (latestCache.discoveryUserAgent ?? undefined) ||
 					JSON.stringify(cache.withheldModelIds) !== JSON.stringify(latestCache.withheldModelIds) ||
 					JSON.stringify(cache.models) !== JSON.stringify(latestCache.models));
+			const fallbackCacheIsVerified =
+				options.cacheDynamicModelProvenance !== undefined &&
+				latestCacheMatchesCurrentContext &&
+				latestCache?.fresh &&
+				latestCache.authoritative;
 			const fallbackCacheModels =
 				(latestCacheMatchesCurrentContext || latestCacheServesLegacyRow) && latestCache !== null
 					? normalizeModelList<TApi>(latestCache.models)
 					: [];
 			cacheModels = fallbackCacheModels;
+			// A failed explicit online refresh may still apply withdrawals from a
+			// fresh, authoritative, same-provenance fallback snapshot without
+			// treating its stale model list as a full authoritative replacement.
+			fallbackWithheldModelIds = fallbackCacheIsVerified ? latestCache?.withheldModelIds : undefined;
 			// #7748: If we successfully fetched from models.dev, write the cache even if the
 			// stored provenance doesn't match the current context. A provenance mismatch
 			// should trigger a rewrite, not skip the write.
@@ -442,7 +452,10 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						latestCache.withheldModelIds,
 						latestCache.withheldModelIds,
 					);
-					if (!updated) cacheModels = [];
+					if (!updated) {
+						cacheModels = [];
+						fallbackWithheldModelIds = undefined;
+					}
 				} else if (latestCache == null) {
 					const inserted = insertModelCacheIfAbsent(
 						options.providerId,
@@ -455,7 +468,10 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						options.cacheDynamicModelProvenance,
 						options.discoveryUserAgent,
 					);
-					if (!inserted) cacheModels = [];
+					if (!inserted) {
+						cacheModels = [];
+						fallbackWithheldModelIds = undefined;
+					}
 				} else if (
 					fetchedModelsDevSuccessfully &&
 					latestCache !== null &&
@@ -482,7 +498,10 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						options.discoveryUserAgent,
 						latestCache.withheldModelIds,
 					);
-					if (!updated) cacheModels = [];
+					if (!updated) {
+						cacheModels = [];
+						fallbackWithheldModelIds = undefined;
+					}
 				}
 			}
 		}
@@ -510,7 +529,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			? fetchedWithheldModelIds
 			: shouldUseFreshCacheAsAuthoritative
 				? cacheWithheldModelIds
-				: undefined,
+				: fallbackWithheldModelIds,
 	};
 }
 

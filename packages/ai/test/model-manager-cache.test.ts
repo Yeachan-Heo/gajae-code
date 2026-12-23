@@ -1262,6 +1262,57 @@ describe("online-if-uncached model refresh", () => {
 		expect(result.dynamicModelIds).toBeUndefined();
 	});
 
+	test("propagates withdrawals from a fresh authoritative fallback snapshot after an explicit online failure", async () => {
+		const providerId = "cache-failed-fetch-withdrawal-fallback";
+		const staticModels = [model(providerId, "static")];
+		const kept = model(providerId, "kept");
+		const now = 1_700_000_000_000;
+		const provenance = "credential-a\u0000https://provider-a.example.test";
+		const staticFingerprint = fingerprint(staticModels);
+		writeModelCache(
+			providerId,
+			now,
+			[...staticModels, kept],
+			true,
+			staticFingerprint,
+			cacheDbPath,
+			["kept"],
+			provenance,
+		);
+
+		const result = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				cacheDynamicModelProvenance: provenance,
+				now: () => now,
+				fetchDynamicModelsWithWithdrawals: async () => {
+					// Another same-context registry publishes a fresh authoritative
+					// withdrawal while this explicit refresh is in flight, then the
+					// refresh fails and must reuse that verified snapshot.
+					writeModelCache(
+						providerId,
+						now,
+						[...staticModels, kept],
+						true,
+						staticFingerprint,
+						cacheDbPath,
+						["kept"],
+						provenance,
+						undefined,
+						["withdrawn-a"],
+					);
+					return null;
+				},
+			},
+			"online",
+		);
+
+		expect(result.withheldModelIds).toEqual(["withdrawn-a"]);
+		expect(result.models.map(entry => entry.id)).toEqual(["static", "kept"]);
+	});
+
 	test("does not return preserved withdrawals from a non-authoritative cache row without a fetcher", async () => {
 		const providerId = "cache-non-authoritative-withheld";
 		const staticModels = [model(providerId, "static")];
@@ -1291,7 +1342,7 @@ describe("online-if-uncached model refresh", () => {
 			},
 			"online",
 		);
-		expect(failed.withheldModelIds).toBeUndefined();
+		expect(failed.withheldModelIds).toEqual(["withdrawn-a"]);
 		expect(readModelCache<Api>(providerId, CACHE_TTL_MS, () => now, cacheDbPath)).toMatchObject({
 			authoritative: false,
 			withheldModelIds: ["withdrawn-a"],
