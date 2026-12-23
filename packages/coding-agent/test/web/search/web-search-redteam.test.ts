@@ -219,6 +219,19 @@ describe("red-team provider chain resolution", () => {
 		await expect(chainIds(undefined, { auth: ["contextdev"] })).resolves.toEqual(["duckduckgo"]);
 	});
 
+	it("uses keyed TinyFish only when selected with credentials, never in auto", async () => {
+		await expect(chainIds(undefined, { preferred: "tinyfish", auth: ["tinyfish"] })).resolves.toEqual([
+			"tinyfish",
+			"duckduckgo",
+		]);
+		await expect(chainIds(undefined, { fallback: ["tinyfish"], auth: ["tinyfish"] })).resolves.toEqual([
+			"tinyfish",
+			"duckduckgo",
+		]);
+		await expect(chainIds(undefined, { preferred: "tinyfish" })).resolves.toEqual(["duckduckgo"]);
+		await expect(chainIds(undefined, { auth: ["tinyfish"] })).resolves.toEqual(["duckduckgo"]);
+	});
+
 	it("does not inject openai-compatible in a generic no-credential context", async () => {
 		await expect(
 			chainIds({ ...hostedOpenAI, provider: "no-key" }, { auth: ["openai-codex"] }),
