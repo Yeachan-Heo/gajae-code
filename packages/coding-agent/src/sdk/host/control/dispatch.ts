@@ -13,6 +13,7 @@ import { MODEL_NOT_SELECTED_CODE, MODEL_NOT_SELECTED_PUBLIC_MESSAGE } from "../.
 import { validateRequiredPromptText } from "../../protocol/adapter-validation";
 import { isSecureLocalOperation } from "../../protocol/client-control-contracts";
 import { OPERATIONS, type Operation } from "../../protocol/operation-registry";
+import { EXPECTED_SDK_RUN_TOKEN_PATTERN } from "../../protocol/terminal-abort-contract";
 import { hasVerifiedExecutionApproval } from "../../secure-local-controls";
 import { SdkSideConversationError } from "../../side-conversation";
 import {
@@ -181,7 +182,12 @@ function inputHash(input: unknown): string {
 }
 
 export interface TerminalAbortIdentity {
-	input: { mode: "terminal"; scope: "turn" | "owned"; operator?: true };
+	input: {
+		mode: "terminal";
+		scope: "turn" | "owned";
+		operator?: true;
+		expectedSdkRunToken?: string;
+	};
 	inputHash: string;
 }
 
@@ -195,10 +201,16 @@ export function terminalAbortIdentity(input: unknown, operatorAuthorized: boolea
 	else return undefined;
 	if (input.operator !== undefined && input.operator !== true) return undefined;
 	if (input.operator === true && !operatorAuthorized) return undefined;
+	if (
+		input.expectedSdkRunToken !== undefined &&
+		(typeof input.expectedSdkRunToken !== "string" || !EXPECTED_SDK_RUN_TOKEN_PATTERN.test(input.expectedSdkRunToken))
+	)
+		return undefined;
 	const normalized = {
 		mode: "terminal" as const,
 		scope,
 		...(input.operator === true ? { operator: true as const } : {}),
+		...(typeof input.expectedSdkRunToken === "string" ? { expectedSdkRunToken: input.expectedSdkRunToken } : {}),
 	};
 	return { input: normalized, inputHash: inputHash(normalized) };
 }
@@ -207,13 +219,11 @@ function text(input: ControlInput, key = "text"): string {
 	return input[key] as string;
 }
 
-const TERMINAL_ABORT_FIELDS = new Set(["mode", "scope", "operator"]);
+const TERMINAL_ABORT_FIELDS = new Set(["mode", "scope", "operator", "expectedSdkRunToken"]);
 
 function invalidInput(message: string): never {
 	throw new TypedControlError("invalid_input", message);
 }
-
-const EXPECTED_SDK_RUN_TOKEN_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}:[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 
 function enqueueReplacementBarrier(surface: ControlSurface): () => void {
 	const previous = pendingReplacementBarriers.get(surface) ?? Promise.resolve();
@@ -260,13 +270,23 @@ function invokeAbort(
 	if (input.operator !== undefined && input.operator !== true)
 		invalidInput("turn.abort terminal operator must be true when provided.");
 	if (input.operator === true && confirm !== true) invalidInput("operator terminal abort requires confirm:true.");
+	if (
+		input.expectedSdkRunToken !== undefined &&
+		(typeof input.expectedSdkRunToken !== "string" || !EXPECTED_SDK_RUN_TOKEN_PATTERN.test(input.expectedSdkRunToken))
+	)
+		invalidInput("turn.abort terminal expectedSdkRunToken must be a commandId:turnId pair.");
 	if (typeof idempotencyKey !== "string" || idempotencyKey.length === 0)
 		invalidInput("terminal abort requires a nonempty idempotency key.");
 	if (new TextEncoder().encode(idempotencyKey).length > 128)
 		invalidInput("terminal abort idempotency key must be at most 128 UTF-8 bytes.");
 	if (!surface.abortTerminal) invalidInput("terminal abort is not supported by this surface.");
 	return surface.abortTerminal(
-		{ mode: "terminal", scope, ...(input.operator === true ? { operator: true } : {}) },
+		{
+			mode: "terminal",
+			scope,
+			...(input.operator === true ? { operator: true } : {}),
+			...(typeof input.expectedSdkRunToken === "string" ? { expectedSdkRunToken: input.expectedSdkRunToken } : {}),
+		},
 		idempotencyKey,
 	);
 }

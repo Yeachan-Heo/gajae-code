@@ -36,7 +36,10 @@ export interface AttachedSessionTransport {
 		input: Record<string, unknown>,
 		options?: { confirm?: boolean; idempotencyKey?: string },
 	): Promise<Record<string, unknown>>;
-	operatorAbort?(scope: "turn" | "owned"): Promise<Record<string, unknown>>;
+	operatorAbort?(
+		scope: "turn" | "owned",
+		options?: { idempotencyKey?: string; expectedSdkRunToken?: string },
+	): Promise<Record<string, unknown>>;
 	closeSession(): Promise<Record<string, unknown>>;
 }
 
@@ -124,6 +127,11 @@ interface AnswerAttempt {
 	idempotencyKey: string;
 }
 
+interface AbortAttempt {
+	idempotencyKey: string;
+	expectedSdkRunToken?: string;
+}
+
 const MAX_TRANSCRIPT_PAGES = 64;
 const MAX_PENDING_PAGES = 64;
 const DEFAULT_POLL_INTERVAL_MS = 1000;
@@ -141,6 +149,21 @@ function errorFromRecord(
 	const code = typeof record.code === "string" ? record.code : fallbackCode;
 	const message = typeof record.message === "string" && record.message.length > 0 ? record.message : fallbackMessage;
 	return new AttachedSessionError(code, message);
+}
+
+function isUnresolvedAbortError(error: unknown): boolean {
+	if (error instanceof AttachedSessionError) {
+		return (
+			error.code === "ambiguous" ||
+			error.code === "terminal_uncertain" ||
+			error.code === "timeout" ||
+			error.code === "uncertain_after_send"
+		);
+	}
+	if (error instanceof SdkClientError) {
+		return error.code === "timeout" || error.code === "uncertain_after_send";
+	}
+	return error instanceof SessionRouterError;
 }
 
 function responseFailure(
@@ -564,6 +587,7 @@ export class AttachedSession {
 	#pendingRefreshQueued = false;
 	#answering = new Map<string, Promise<unknown>>();
 	#gateAttempts = new Map<string, AnswerAttempt>();
+	#abortAttempts = new Map<"turn" | "owned", AbortAttempt>();
 
 	#pollTimer: ReturnType<typeof setInterval> | undefined;
 	#focusListeners = new Set<(event?: AgentEvent) => void>();
@@ -1095,16 +1119,38 @@ export class AttachedSession {
 			throw new AttachedSessionError("session_unavailable", "The attached session is unavailable.");
 		}
 		const transport = this.#requireTransport();
-		const result = transport.operatorAbort
-			? await transport.operatorAbort(scope)
-			: await this.#control("turn.abort", { mode: scope === "owned" ? "owned" : "turn" });
-		if (isRecord(result) && result.ok === false) {
-			throw errorFromRecord(result.error, "abort_failed");
+		let attempt: AbortAttempt | undefined;
+		if (transport.operatorAbort) {
+			attempt = this.#abortAttempts.get(scope);
+			if (!attempt) {
+				const active = this.#activeTurn;
+				const expectedSdkRunToken =
+					active?.commandId && active.turnId ? `${active.commandId}:${active.turnId}` : undefined;
+				attempt = {
+					idempotencyKey: `gjc:attach:turn.abort:${scope}:${randomUUID()}`,
+					...(expectedSdkRunToken ? { expectedSdkRunToken } : {}),
+				};
+				this.#abortAttempts.set(scope, attempt);
+			}
 		}
-		this.#running = false;
-		this.#emitChange();
-		void this.#refreshAfterCancel();
-		return result;
+		try {
+			const result = transport.operatorAbort
+				? await transport.operatorAbort(scope, attempt)
+				: await this.#control("turn.abort", { mode: scope === "owned" ? "owned" : "turn" });
+			if (isRecord(result) && result.ok === false) {
+				throw errorFromRecord(result.error, "abort_failed");
+			}
+			if (transport.operatorAbort) this.#abortAttempts.delete(scope);
+			this.#running = false;
+			this.#emitChange();
+			void this.#refreshAfterCancel();
+			return result;
+		} catch (error) {
+			if (transport.operatorAbort && !isUnresolvedAbortError(error)) {
+				this.#abortAttempts.delete(scope);
+			}
+			throw error;
+		}
 	}
 
 	async #refreshAfterCancel(): Promise<void> {
@@ -1270,7 +1316,7 @@ export class AttachedSession {
 				if (record.ok === false) return record;
 				return isRecord(record.result) ? record.result : record;
 			},
-			operatorAbort: async scope => await this.#brokerOperatorAbort(scope),
+			operatorAbort: async (scope, options) => await this.#brokerOperatorAbort(scope, options),
 			closeSession: async () => await this.#closeViaLifecycle(),
 		};
 	}
@@ -1283,7 +1329,10 @@ export class AttachedSession {
 		return attachment;
 	}
 
-	async #brokerOperatorAbort(scope: "turn" | "owned"): Promise<Record<string, unknown>> {
+	async #brokerOperatorAbort(
+		scope: "turn" | "owned",
+		options?: { idempotencyKey?: string; expectedSdkRunToken?: string },
+	): Promise<Record<string, unknown>> {
 		const discovery = await readSdkBrokerDiscovery(this.#agentDir);
 		if (!discovery) throw new AttachedSessionError("session_unavailable", "SDK broker discovery is unavailable.");
 		const client = await SdkClient.connect(discovery.url, discovery.token, {
@@ -1296,11 +1345,16 @@ export class AttachedSession {
 				{
 					sessionId: this.sessionId,
 					operation: "turn.abort",
-					input: { mode: "terminal", scope, operator: true },
+					input: {
+						mode: "terminal",
+						scope,
+						operator: true,
+						...(options?.expectedSdkRunToken ? { expectedSdkRunToken: options.expectedSdkRunToken } : {}),
+					},
 					confirm: true,
 				},
 				{
-					idempotencyKey: `gjc:attach:turn.abort:${scope}:${randomUUID()}`,
+					idempotencyKey: options?.idempotencyKey ?? `gjc:attach:turn.abort:${scope}:${randomUUID()}`,
 					timeoutMs: SESSION_REQUEST_TIMEOUT_MS,
 				},
 			);
