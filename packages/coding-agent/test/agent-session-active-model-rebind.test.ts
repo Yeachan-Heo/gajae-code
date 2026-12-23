@@ -925,6 +925,130 @@ describe("AgentSession active model rebind after a provider configuration change
 			expect([a.hits.count, b.hits.count, c.hits.count]).toEqual([2, 1, 1]);
 		});
 
+		it("rebinds a handoff superseded during credential lookup back to the newly current endpoint", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			for (const text of ["hello", "again"]) {
+				await session.prompt(text);
+				await session.waitForIdle();
+			}
+			const saveToB = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+			saveToB.release();
+			await saveToB.committing;
+
+			const lookupStarted = Promise.withResolvers<void>();
+			const releaseLookup = Promise.withResolvers<void>();
+			const getApiKey = registry.getApiKey.bind(registry);
+			let gated = false;
+			registry.getApiKey = async (model, sessionId, options) => {
+				// Gate the handoff's own post-preflight credential lookup, not the preflight's
+				// authenticated-row check, which supplies an abort signal.
+				if (!gated && model.baseUrl === b.url && options?.signal === undefined) {
+					gated = true;
+					lookupStarted.resolve();
+					await releaseLookup.promise;
+				}
+				return getApiKey(model, sessionId, options);
+			};
+
+			const handingOff = session.handoff();
+			await lookupStarted.promise;
+			const saveBack = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl: a.url }]));
+			releaseLookup.resolve();
+			await Bun.sleep(50);
+			// The handoff waits on the pending save instead of dispatching the superseded row.
+			expect([a.hits.count, b.hits.count]).toEqual([2, 0]);
+			saveBack.release();
+			await saveBack.committing;
+
+			const result = await handingOff;
+			expect(result?.document).toContain("ok");
+			expect([a.hits.count, b.hits.count]).toEqual([3, 0]);
+			expect(session.model?.baseUrl).toBe(a.url);
+		});
+
+		it("refuses handoff with model_unavailable when a save during credential lookup removes the rebound row", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			for (const text of ["hello", "again"]) {
+				await session.prompt(text);
+				await session.waitForIdle();
+			}
+			const saveToB = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+			saveToB.release();
+			await saveToB.committing;
+
+			const lookupStarted = Promise.withResolvers<void>();
+			const releaseLookup = Promise.withResolvers<void>();
+			const getApiKey = registry.getApiKey.bind(registry);
+			let gated = false;
+			registry.getApiKey = async (model, sessionId, options) => {
+				if (!gated && model.baseUrl === b.url && options?.signal === undefined) {
+					gated = true;
+					lookupStarted.resolve();
+					await releaseLookup.promise;
+				}
+				return getApiKey(model, sessionId, options);
+			};
+
+			const handingOff = session.handoff();
+			await lookupStarted.promise;
+			const saveAway = await holdSave(
+				registry,
+				modelsPath,
+				modelsText([{ id: provider, baseUrl: b.url, models: ["other-model"] }]),
+			);
+			saveAway.release();
+			await saveAway.committing;
+			releaseLookup.resolve();
+
+			await expect(handingOff).rejects.toMatchObject({
+				code: MODEL_UNAVAILABLE_CODE,
+				message: unavailableMessage,
+			});
+			expect([a.hits.count, b.hits.count]).toEqual([2, 0]);
+		});
+
+		it("refuses handoff with model_unavailable when a save during credential lookup fails to reload", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url);
+			for (const text of ["hello", "again"]) {
+				await session.prompt(text);
+				await session.waitForIdle();
+			}
+			const saveToB = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+			saveToB.release();
+			await saveToB.committing;
+
+			const lookupStarted = Promise.withResolvers<void>();
+			const releaseLookup = Promise.withResolvers<void>();
+			const getApiKey = registry.getApiKey.bind(registry);
+			let gated = false;
+			registry.getApiKey = async (model, sessionId, options) => {
+				if (!gated && model.baseUrl === b.url && options?.signal === undefined) {
+					gated = true;
+					lookupStarted.resolve();
+					await releaseLookup.promise;
+				}
+				return getApiKey(model, sessionId, options);
+			};
+
+			const handingOff = session.handoff();
+			await lookupStarted.promise;
+			await Bun.write(modelsPath, "providers:\n  broken: [\n");
+			await registry.refresh("offline", undefined, Promise.resolve());
+			releaseLookup.resolve();
+
+			await expect(handingOff).rejects.toMatchObject({
+				code: MODEL_UNAVAILABLE_CODE,
+				message: unavailableMessage,
+			});
+			expect([a.hits.count, b.hits.count]).toEqual([2, 0]);
+		});
+
 		it("lets abort end a prompt that waits on a reloading save, without a request", async () => {
 			const a = endpoint();
 			const b = endpoint();

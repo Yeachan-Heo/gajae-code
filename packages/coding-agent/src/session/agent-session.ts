@@ -27688,6 +27688,62 @@ export class AgentSession {
 		}
 	}
 
+	/**
+	 * Resolve the handoff's active model and credentials, revalidating the captured model at the
+	 * provider-dispatch boundary after credentials resolve. A pending provider-setup commit is
+	 * awaited; a superseded row with a valid current replacement is rebound and its credentials
+	 * resolved again; otherwise the handoff refuses with {@link ModelUnavailableError}.
+	 */
+	async #resolveHandoffDispatch(signal: AbortSignal): Promise<{ model: Model; apiKey: string }> {
+		const registry = this.#modelRegistry;
+		const revalidate = async (): Promise<void> => {
+			await this.#revalidateActiveModelBinding(signal).catch((error: unknown) => {
+				throw signal.aborted ? new Error("Handoff cancelled") : error;
+			});
+		};
+		for (let attempt = 0; ; attempt++) {
+			// A handoff is a new request on the active model: admitted like a prompt.
+			await revalidate();
+			const candidate = this.#getMaintenanceModel();
+			if (!candidate) {
+				throw new Error("No model selected for handoff");
+			}
+			const catalogOwned = registry.isCatalogModel?.(candidate) === true;
+			const savedModelCommitGeneration = registry.savedModelCommitGeneration;
+			const apiKey = await registry.getApiKey(candidate, this.credentialSessionId);
+			if (signal.aborted) {
+				throw new Error("Handoff cancelled");
+			}
+			// A provider-setup commit can replace the captured row or queue another save while
+			// credentials resolve. Decide on what is current now so the superseded endpoint never
+			// receives the handoff request; a valid replacement is rebound and retried with its
+			// own credentials, while a pending or failed commit settles or refuses through the
+			// revalidation above.
+			await revalidate();
+			if (signal.aborted) {
+				throw new Error("Handoff cancelled");
+			}
+			const current = this.#getMaintenanceModel();
+			if (
+				current === candidate &&
+				this.model === candidate &&
+				(!catalogOwned ||
+					(registry.savedModelCommitGeneration === savedModelCommitGeneration &&
+						!registry.hasPendingSavedModelCommit() &&
+						!registry.hasFailedSavedModelCommit() &&
+						this.#catalogBinding(candidate) === "current"))
+			) {
+				if (!apiKey) {
+					throw new Error(`No API key for ${candidate.provider}`);
+				}
+				return { model: candidate, apiKey };
+			}
+			if (attempt === 3) {
+				throw new ModelUnavailableError(candidate);
+			}
+		}
+	}
+
 	#currentModelConfigurationChanged(registry: ModelRegistry): boolean {
 		const current = this.model;
 		const updated = this.#updatedCurrentModel(registry);
@@ -31125,19 +31181,10 @@ export class AgentSession {
 			if (handoffSignal.aborted) {
 				throw new Error("Handoff cancelled");
 			}
-			// A handoff is a new request on the active model: admitted like a prompt.
-			await this.#revalidateActiveModelBinding(handoffSignal).catch((error: unknown) => {
-				throw handoffSignal.aborted ? new Error("Handoff cancelled") : error;
-			});
-
-			const model = this.#getMaintenanceModel();
-			if (!model) {
-				throw new Error("No model selected for handoff");
-			}
-			const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
-			if (!apiKey) {
-				throw new Error(`No API key for ${model.provider}`);
-			}
+			// A handoff is a new request on the active model: admitted like a prompt,
+			// and revalidated again after credentials resolve before the provider dispatch.
+			const { model, apiKey } = await this.#resolveHandoffDispatch(handoffSignal);
+			this.#assertCapturedModelCurrent(model);
 
 			const handoffText = await generateHandoff(
 				this.#withoutEphemeralCustomMessages(this.agent.state.messages),
