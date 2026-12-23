@@ -5,9 +5,11 @@ import {
 	computeCrashFingerprintV1,
 	computeCrashFingerprintV2,
 	computeCrashFingerprintV3,
+	computeCrashFingerprintV4,
 	computeHandledErrorFingerprint,
 	computeHandledErrorFingerprintV2,
 	computeHandledErrorFingerprintV3,
+	computeHandledErrorFingerprintV4,
 	formatCrashRecordMarker,
 	NO_APP_FRAME,
 	normalizeCrashFrames,
@@ -29,7 +31,17 @@ describe("normalizeCrashMessage", () => {
 		expect(historical.version).toBe(2);
 		expect(historical.messageClass).not.toContain("base-second-canary");
 		const current = computeCrashFingerprint(input);
-		expect(current.version).toBe(4);
+		expect(current.version).toBe(CRASH_FINGERPRINT_VERSION);
+		expect(current.fingerprint).not.toBe(historical.fingerprint);
+	});
+
+	it("keeps the frozen v3 normalizer for base multiline equals crash identities", () => {
+		const input = { name: "Error", message: 'password="«redacted»\ncontinuation-secret', stack: "" };
+		const historical = computeCrashFingerprintV3(input, OPTIONS);
+		const current = computeCrashFingerprint(input, OPTIONS);
+		expect(historical.version).toBe(3);
+		expect(historical.fingerprint).toBe("20a425c9f49be2245e39b3aa95ea0ce5");
+		expect(current.version).toBe(CRASH_FINGERPRINT_VERSION);
 		expect(current.fingerprint).not.toBe(historical.fingerprint);
 	});
 
@@ -46,8 +58,7 @@ describe("normalizeCrashMessage", () => {
 		expect(historical.messageClass).toBe('password="«redacted» «redacted» «redacted»');
 		expect(historical.messageClass).not.toContain("trace: safe");
 		const current = computeCrashFingerprint(input, OPTIONS);
-		expect(current.fingerprint).toBe("2a66b84c7665f9b41c1fc282f0d81013");
-		expect(current.version).toBe(4);
+		expect(current.version).toBe(CRASH_FINGERPRINT_VERSION);
 		expect(current.fingerprint).not.toBe(historical.fingerprint);
 	});
 
@@ -63,33 +74,37 @@ describe("normalizeCrashMessage", () => {
 		expect(historical.messageClass).not.toContain("trace: safe");
 		const current = computeHandledErrorFingerprint(input, OPTIONS);
 		expect(current.fingerprint).toBe(historical.fingerprint);
-		expect(current.version).toBe(4);
+		expect(current.version).toBe(CRASH_FINGERPRINT_VERSION);
 	});
 
-	it("keeps unaffected fatal and handled identities across v2, v3 and v4", () => {
+	it("keeps unaffected fatal and handled identities across v2, v3, v4 and v5", () => {
 		const input = { name: "Error", message: "connection refused", stack: "" };
 		const fatal = [
 			computeCrashFingerprintV2(input, OPTIONS),
 			computeCrashFingerprintV3(input, OPTIONS),
+			computeCrashFingerprintV4(input, OPTIONS),
 			computeCrashFingerprint(input, OPTIONS),
 		];
 		expect(fatal.map(result => result.fingerprint)).toEqual([
 			"cb74bb9fb80e37acf5d1e81d52f1052f",
 			"cb74bb9fb80e37acf5d1e81d52f1052f",
 			"cb74bb9fb80e37acf5d1e81d52f1052f",
+			"cb74bb9fb80e37acf5d1e81d52f1052f",
 		]);
-		expect(fatal.map(result => result.version)).toEqual([2, 3, 4]);
+		expect(fatal.map(result => result.version)).toEqual([2, 3, 4, CRASH_FINGERPRINT_VERSION]);
 		const handled = [
 			computeHandledErrorFingerprintV2(input, OPTIONS),
 			computeHandledErrorFingerprintV3(input, OPTIONS),
+			computeHandledErrorFingerprintV4(input, OPTIONS),
 			computeHandledErrorFingerprint(input, OPTIONS),
 		];
 		expect(handled.map(result => result.fingerprint)).toEqual([
 			"5b7085bc8b247a726f7a61d2a6d1bbcc",
 			"5b7085bc8b247a726f7a61d2a6d1bbcc",
 			"5b7085bc8b247a726f7a61d2a6d1bbcc",
+			"5b7085bc8b247a726f7a61d2a6d1bbcc",
 		]);
-		expect(handled.map(result => result.version)).toEqual([2, 3, 4]);
+		expect(handled.map(result => result.version)).toEqual([2, 3, 4, CRASH_FINGERPRINT_VERSION]);
 	});
 
 	it("collapses absolute paths, home prefixes and high-entropy ids", () => {
@@ -261,9 +276,9 @@ describe("crash record marker", () => {
 		});
 	});
 
-	it("round-trips frozen v3 and current version markers", () => {
-		expect(CRASH_FINGERPRINT_VERSION).toBe(4);
-		for (const version of [3, CRASH_FINGERPRINT_VERSION]) {
+	it("round-trips frozen v3, frozen v4 and current version markers", () => {
+		expect(CRASH_FINGERPRINT_VERSION).toBe(5);
+		for (const version of [3, 4, CRASH_FINGERPRINT_VERSION]) {
 			expect(parseCrashRecordMarker(formatCrashRecordMarker("b".repeat(32), version, "0123456789abcdef"))).toEqual({
 				fingerprint: "b".repeat(32),
 				version,

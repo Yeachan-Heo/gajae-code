@@ -96,11 +96,11 @@ describe("session HTML export embed", () => {
 					"items:\n  - password: |\n      opaque-html-sequence-secret\n    note: keep",
 					"password: &credential !!str |\n  opaque-html-anchored-secret\nnote: keep",
 					"password=correct horse battery staple token=second-secret note=keep",
-					'password="secret\nstack "frame"\nafter=keep',
 					"credentials={secret=abc\nstack frame\nafter=keep",
 					"credentials={primary:`alpha}suffix`,secondary:`beta-secret`}",
 					"cookie=session=topsecret; csrf=alsosecret",
 					"set_cookie=refresh=opaque-refresh-cookie; xsrf=opaque-xsrf-token",
+					'password="secret\nstack "frame"\nafter=keep',
 				].join("\n"),
 				timestamp: 1,
 			});
@@ -147,7 +147,7 @@ describe("session HTML export embed", () => {
 			expect(exportedContent).toContain('password="«redacted»" note=keep');
 			expect(exportedContent).toContain("password=«redacted» status: failed");
 			expect(exportedContent).toContain("password=«redacted» token=«redacted» note=keep");
-			expect(exportedContent).toContain('password="«redacted»\n«redacted»"\nafter=keep');
+			expect(exportedContent).toContain('password="«redacted»\n«redacted»\n«redacted»');
 			expect(exportedContent).not.toContain('stack "frame"');
 			expect(exportedContent).toContain("credentials=«redacted»\nstack frame\nafter=keep");
 			expect(embedded).toContain("credentials=«redacted»");
@@ -158,6 +158,27 @@ describe("session HTML export embed", () => {
 			await fs.rm(tempDir, { recursive: true, force: true });
 		}
 	});
+	it("does not resume unterminated credentials at Error-like or EOF status-like lines", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-html-export-forged-boundary-"));
+		let session: SessionManager | undefined;
+		try {
+			session = SessionManager.create(tempDir, path.join(tempDir, "sessions"));
+			for (const input of ['password="first\nTypeError: opaque-secret', 'password="first\nstatus: 12345678']) {
+				session.appendMessage({ role: "user", content: input, timestamp: 1 });
+			}
+			const outputPath = path.join(tempDir, "export.html");
+			await exportSessionToHtml(session, undefined, { outputPath });
+			const embedded = embeddedSessionText(await Bun.file(outputPath).text());
+			expect(embedded).not.toContain("first");
+			expect(embedded).not.toContain("opaque-secret");
+			expect(embedded).not.toContain("12345678");
+			expect(embedded).toContain("«redacted»");
+		} finally {
+			await session?.close();
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	});
+
 	it("redacts standalone multiline quoted credentials without a colon", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-html-export-multiline-no-colon-"));
 		let session: SessionManager | undefined;
@@ -675,7 +696,7 @@ describe("session HTML export embed", () => {
 		try {
 			session = SessionManager.create(tempDir, path.join(tempDir, "sessions"));
 			const note =
-				'safe=keep credentials=["alpha","beta"] secrets={primary:alpha,secondary:{nested:[beta]}} metadata=["public"] credentials={primary:\\`a}x\\`,secondary:\\`second-secret\\`} escaped-note=keep\nCookie: theme=dark; sid=opaque-cookie-session\nafter=keep\nCookie: theme=light\\nserialized-after=keep';
+				'safe=keep credentials=["alpha","beta"] secrets={primary:alpha,secondary:{nested:[beta]}} metadata=["public"] credentials={primary:\\`a}x\\`,secondary:\\`second-secret\\`} escaped-note=keep\nCookie: theme=dark; sid=opaque-cookie-session\nafter=keep\nCookie: theme=light\\nserialized-after=keep\npassword: "opaqueFirstLine\napi_key=\'nested\' QWERTYopaqueTAIL"';
 			session.appendMessage({
 				role: "assistant",
 				content: [
@@ -710,6 +731,9 @@ describe("session HTML export embed", () => {
 			expect(exportedNote).toContain("after=keep");
 			expect(exportedNote).toContain("Cookie: «redacted»\\nserialized-after=keep");
 			expect(exportedNote).toContain("serialized-after=keep");
+			expect(embedded).not.toContain("opaqueFirstLine");
+			expect(embedded).not.toContain("QWERTYopaqueTAIL");
+			expect(exportedNote).toContain('password: "«redacted»\n«redacted»"');
 		} finally {
 			await session?.close();
 			await fs.rm(tempDir, { recursive: true, force: true });

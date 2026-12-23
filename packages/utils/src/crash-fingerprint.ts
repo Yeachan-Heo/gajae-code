@@ -1,5 +1,5 @@
 /**
- * Crash fingerprinting, algorithms v1 through v4.
+ * Crash fingerprinting, algorithms v1 through v5.
  *
  * A fingerprint is a stable, versioned identity for a crash *class*, computed
  * at `recordFatalCrash` time from the already-captured diagnostic text (error
@@ -29,10 +29,11 @@
  * lowercase hex characters (128 bits). Version 2 extends credential redaction
  * while retaining this domain string so unaffected crash classes keep their
  * existing identity; records carry the normalizer version in their marker.
- * Version 3 adds folded and multiline credential handling. Version 4 changes
- * how multiline quoted credentials are masked, including continuation
- * boundaries. Historical verification uses frozen normalizers, independent of
- * evolving persistence-time policy.
+ * Version 3 adds folded and multiline credential handling. Version 4 extends
+ * multiline key/value separator handling. Version 5 merges the v4 separator
+ * handling with escaped-quote, CRLF and line-continuation boundary fixes. V2,
+ * V3 and V4 verification use frozen normalizers, independent of evolving
+ * persistence-time policy.
  */
 import { createHash } from "node:crypto";
 import * as os from "node:os";
@@ -40,10 +41,13 @@ import * as path from "node:path";
 import { redactCrashSecrets, redactCrashSecretsV1 } from "./crash-redaction";
 import { redactCrashSecrets as redactCrashSecretsV2 } from "./crash-redaction-v2";
 import { redactCrashSecrets as redactCrashSecretsV3 } from "./crash-redaction-v3";
+import { redactCrashSecrets as redactCrashSecretsV4 } from "./crash-redaction-v4";
 
 /** Algorithm version recorded beside every emitted fingerprint. */
-export const CRASH_FINGERPRINT_VERSION = 4;
+export const CRASH_FINGERPRINT_VERSION = 5;
 const CRASH_FINGERPRINT_VERSION_V1 = 1;
+const CRASH_FINGERPRINT_VERSION_V3 = 3;
+const CRASH_FINGERPRINT_VERSION_V4 = 4;
 /** Hex length of a published fingerprint (128 bits). */
 export const CRASH_FINGERPRINT_HEX_LENGTH = 32;
 /** Matches exactly a published fingerprint. */
@@ -214,6 +218,34 @@ function relativizeInApp(location: string, installRoot: string): string | undefi
 	return undefined;
 }
 
+function normalizedCrashFrameLine(line: string, installRoot: string): string | undefined {
+	const parsed = parseStackFrame(line);
+	if (!parsed) return undefined;
+	const relative = relativizeInApp(stripLocation(parsed.location), installRoot);
+	if (relative === undefined) return undefined;
+	return truncateUtf8(`${relative}#${normalizeFunctionName(parsed.functionName)}`, FRAME_MAX_BYTES);
+}
+
+export interface SelectedCrashFrameLine {
+	readonly index: number;
+	readonly line: string;
+	readonly normalized: string;
+}
+
+/** Original stack lines that participate in fingerprint identity, newest first, capped at three. */
+export function selectCrashFrameLines(stack: string, options: CrashFingerprintOptions = {}): SelectedCrashFrameLine[] {
+	const installRoot = options.installRoot ?? defaultInstallRoot();
+	const selected: SelectedCrashFrameLine[] = [];
+	const lines = stack.split("\n");
+	for (let index = 0; index < lines.length && selected.length < MAX_FRAMES; index++) {
+		const line = lines[index] ?? "";
+		const normalized = normalizedCrashFrameLine(line, installRoot);
+		if (normalized === undefined) continue;
+		selected.push({ index, line, normalized });
+	}
+	return selected;
+}
+
 /**
  * Normalized in-app frames, newest first, capped at three.
  *
@@ -223,16 +255,7 @@ function relativizeInApp(location: string, installRoot: string): string | undefi
  * accepted and documented v1 property.
  */
 export function normalizeCrashFrames(stack: string, options: CrashFingerprintOptions = {}): string[] {
-	const installRoot = options.installRoot ?? defaultInstallRoot();
-	const frames: string[] = [];
-	for (const line of stack.split("\n")) {
-		if (frames.length >= MAX_FRAMES) break;
-		const parsed = parseStackFrame(line);
-		if (!parsed) continue;
-		const relative = relativizeInApp(stripLocation(parsed.location), installRoot);
-		if (relative === undefined) continue;
-		frames.push(truncateUtf8(`${relative}#${normalizeFunctionName(parsed.functionName)}`, FRAME_MAX_BYTES));
-	}
+	const frames = selectCrashFrameLines(stack, options).map(selected => selected.normalized);
 	return frames.length > 0 ? frames : [NO_APP_FRAME];
 }
 
@@ -260,7 +283,10 @@ function computeFingerprint(
 				: version === 3
 					? (message: string, opts: CrashFingerprintOptions) =>
 							normalizeCrashMessageWithRedactor(message, opts, redactCrashSecretsV3)
-					: normalizeCrashMessage;
+					: version === 4
+						? (message: string, opts: CrashFingerprintOptions) =>
+								normalizeCrashMessageWithRedactor(message, opts, redactCrashSecretsV4)
+						: normalizeCrashMessage;
 	const fingerprintErrorName = truncateUtf8(normalizeMessage(input.name, options) || "Error", 128);
 	const fingerprintMessageClass = normalizeMessage(input.message, options);
 	const errorName =
@@ -345,14 +371,29 @@ export function computeCrashFingerprintV3(
 	input: CrashFingerprintInput,
 	options: CrashFingerprintOptions = {},
 ): CrashFingerprint {
-	return computeFingerprint(input, options, true, 3);
+	return computeFingerprint(input, options, true, CRASH_FINGERPRINT_VERSION_V3);
 }
 
 export function computeHandledErrorFingerprintV3(
 	input: CrashFingerprintInput,
 	options: CrashFingerprintOptions = {},
 ): CrashFingerprint {
-	return computeFingerprint(input, options, false, 3);
+	return computeFingerprint(input, options, false, CRASH_FINGERPRINT_VERSION_V3);
+}
+
+/** Immutable v4 identities; verification only, never emitted by new records. */
+export function computeCrashFingerprintV4(
+	input: CrashFingerprintInput,
+	options: CrashFingerprintOptions = {},
+): CrashFingerprint {
+	return computeFingerprint(input, options, true, CRASH_FINGERPRINT_VERSION_V4);
+}
+
+export function computeHandledErrorFingerprintV4(
+	input: CrashFingerprintInput,
+	options: CrashFingerprintOptions = {},
+): CrashFingerprint {
+	return computeFingerprint(input, options, false, CRASH_FINGERPRINT_VERSION_V4);
 }
 
 /** The machine-readable identity line appended to every new crash record. */

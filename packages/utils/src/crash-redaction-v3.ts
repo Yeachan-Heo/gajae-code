@@ -1,8 +1,4 @@
 /**
- * Frozen v3 fingerprint normalizer from f46923aa3e6dfef5676f01c8a6f0ce88827d6e80.
- * Verification only: never use this historical policy for persistence or display.
- * Keep independent of current redaction so existing identities remain verifiable.
- *
  * Best-effort credential scrubbing for durable crash records.
  *
  * This is a *persistence-time* scrub: it keeps obvious credential shapes out of

@@ -419,6 +419,7 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 	if (
 		rules !== V1_CREDENTIAL_REDACTION_RULES &&
 		hasCredentialKeyWord &&
+		hasKeyValueSeparator &&
 		(redacted.includes("\n") || redacted.includes("\\"))
 	) {
 		redacted = redactMultilineQuotedCredentials(redacted, rules);
@@ -640,6 +641,24 @@ function redactSourceCredentials(content: string): string {
 	return redacted;
 }
 
+/** Scan credential values independently in each projected side before line-bounded rules. */
+const MULTILINE_DIAGNOSTIC_BOUNDARY_PATTERN =
+	/^\s*(?:[A-Za-z_][A-Za-z0-9_.-]*\s*(?::|=(?!=)(?=[ \t]*\S))|(?:at|stack)\s|[A-Za-z_$][\w$]*Error:)/u;
+const MULTILINE_STACK_DIAGNOSTIC_PATTERN = /^\s*(?:at|stack)\s/u;
+interface MultilineScanLine {
+	readonly start: number;
+	readonly end: number;
+	readonly stackDiagnostic: boolean;
+	readonly diagnosticLine: boolean;
+	readonly credentialAssignment: boolean;
+}
+
+interface MultilineQuoteScan {
+	readonly first: number;
+	readonly last: number;
+	readonly count: number;
+}
+
 interface MultilineQuotedValueEnd {
 	readonly end: number;
 	readonly resume: number;
@@ -649,78 +668,6 @@ function hasLineContinuation(text: string, start: number): boolean {
 	let end = start;
 	while (text[end] === "\\") end++;
 	return end > start && (end >= text.length || text[end] === "\n" || text[end] === "\r");
-}
-
-/**
- * Find where a quoted credential value ends. A closed quote followed by a value
- * boundary ends the value; otherwise every continuation line is treated as part
- * of the ambiguous value through the end of the text.
- *
- * Scanning starts immediately after the opening quote and advances linearly;
- * single-line fields never scan ahead to the end of their opening line.
- */
-function findMultilineQuotedValueEnd(
-	text: string,
-	start: number,
-	quote: string,
-	openingBackslashCount: number,
-): MultilineQuotedValueEnd {
-	const escapedDelimiter = openingBackslashCount % 2 === 1;
-	let index = start;
-	let onOpeningLine = true;
-	while (index < text.length) {
-		const character = text[index];
-		if (character === "\\") {
-			if (!escapedDelimiter) {
-				if (text[index + 1] === "\n") onOpeningLine = false;
-				index += 2;
-				continue;
-			}
-			let runEnd = index;
-			while (text[runEnd + 1] === "\\") runEnd++;
-			const backslashCount = runEnd - index + 1;
-			const next = text[runEnd + 1];
-			if (next === quote) {
-				const quoteIndex = runEnd + 1;
-				const escaped = backslashCount % 2 === 1;
-				const matchesOpening = backslashCount === openingBackslashCount;
-				// Only inspect the backslash run immediately after the quote instead of
-				// rescanning to the line end. The main scan may visit that run once more.
-				const lineContinuation = onOpeningLine && hasLineContinuation(text, quoteIndex + 1);
-				// An odd backslash run escapes the quote unless it matches the opening
-				// delimiter's run. On the opening line an inline suffix stays with the
-				// line-bounded redactor, but a trailing backslash continues the line so
-				// closure stays ambiguous; later lines require a value boundary.
-				const closed = onOpeningLine
-					? !lineContinuation
-					: CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.slice(quoteIndex + 1, quoteIndex + 3));
-				if ((!escaped || matchesOpening) && closed) return { end: index, resume: quoteIndex + 1 };
-				index = quoteIndex + 1;
-				continue;
-			}
-			index = runEnd + 1;
-			continue;
-		}
-		if (character === quote) {
-			if (!escapedDelimiter) {
-				// A quote closed on the opening line leaves any adjacent suffix to the
-				// line-bounded scalar redactor instead of consuming subsequent lines,
-				// unless a trailing backslash continues the line.
-				if (onOpeningLine) {
-					if (!hasLineContinuation(text, index + 1)) return { end: index, resume: index + 1 };
-				} else if (CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.slice(index + 1, index + 3))) {
-					// A closed value can itself contain assignment-shaped lines. Only use
-					// the close when the quote belongs to the next field.
-					return { end: index, resume: index + 1 };
-				}
-			}
-			index++;
-			continue;
-		}
-		if (character === "\n") onOpeningLine = false;
-		index++;
-	}
-	return { end: text.length, resume: text.length };
 }
 
 /** Mask each logical line of an ambiguous multiline value, preserving LF/CRLF endings. */
@@ -737,30 +684,248 @@ function redactMultilineQuotedValueLines(value: string): string {
 	return output;
 }
 
-/** Scan credential values independently in each projected side before line-bounded rules. */
+/** Find the close of an escaped-delimiter quoted value with continuation and boundary handling. */
+function findMultilineQuotedValueEnd(
+	text: string,
+	start: number,
+	quote: string,
+	openingBackslashCount: number,
+): MultilineQuotedValueEnd {
+	let index = start;
+	let onOpeningLine = true;
+	while (index < text.length) {
+		const character = text[index];
+		if (character === "\\") {
+			let runEnd = index;
+			while (text[runEnd + 1] === "\\") runEnd++;
+			const backslashCount = runEnd - index + 1;
+			const next = text[runEnd + 1];
+			if (next === quote) {
+				const quoteIndex = runEnd + 1;
+				const escaped = backslashCount % 2 === 1;
+				const matchesOpening = backslashCount === openingBackslashCount;
+				const lineContinuation = onOpeningLine && hasLineContinuation(text, quoteIndex + 1);
+				const closed = onOpeningLine
+					? !lineContinuation
+					: CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.slice(quoteIndex + 1, quoteIndex + 3));
+				if ((!escaped || matchesOpening) && closed) return { end: index, resume: quoteIndex + 1 };
+				index = quoteIndex + 1;
+				continue;
+			}
+			index = runEnd + 1;
+			continue;
+		}
+		if (character === "\n") onOpeningLine = false;
+		index++;
+	}
+	return { end: text.length, resume: text.length };
+}
+
 function redactMultilineQuotedCredentials(text: string, rules: CredentialRedactionRules): string {
+	const credentialAssignmentLinePatterns = [
+		new RegExp(`^\\s*${rules.assignmentPrefix}(["'\x60])`, "i"),
+		new RegExp(`^\\s*${rules.camelAssignmentPrefix}(["'\x60])`),
+	];
 	for (const prefix of [rules.assignmentPrefix, rules.camelAssignmentPrefix]) {
 		// String.raw keeps the delimiter backslash run as a regex quantifier.
 		const pattern = new RegExp(
 			`${prefix}${String.raw`(\\*)(["'\x60])`}`,
 			prefix === rules.assignmentPrefix ? "gi" : "g",
 		);
+		const lineStarts: number[] = [0];
+		for (let newline = text.indexOf("\n"); newline !== -1; newline = text.indexOf("\n", newline + 1)) {
+			lineStarts.push(newline + 1);
+		}
+		const lineInfoCache: (MultilineScanLine | undefined)[] = new Array(lineStarts.length);
+		const getLine = (index: number): MultilineScanLine => {
+			const cached = lineInfoCache[index];
+			if (cached) return cached;
+			const start = lineStarts[index]!;
+			const nextStart = lineStarts[index + 1];
+			const end = nextStart === undefined ? text.length : nextStart - 1;
+			const lineText = text.slice(start, end);
+			const stackDiagnostic = MULTILINE_STACK_DIAGNOSTIC_PATTERN.test(lineText);
+			const credentialAssignment = credentialAssignmentLinePatterns.some(pattern => pattern.test(lineText));
+			const info: MultilineScanLine = {
+				start,
+				end,
+				stackDiagnostic,
+				diagnosticLine: stackDiagnostic || MULTILINE_DIAGNOSTIC_BOUNDARY_PATTERN.test(lineText),
+				credentialAssignment,
+			};
+			lineInfoCache[index] = info;
+			return info;
+		};
+		const quoteScansByChar = new Map<string, (MultilineQuoteScan | undefined)[]>();
+		const getQuoteScan = (lineIndex: number, quote: string): MultilineQuoteScan => {
+			let scans = quoteScansByChar.get(quote);
+			if (!scans) {
+				scans = new Array(lineStarts.length);
+				quoteScansByChar.set(quote, scans);
+			}
+			const cached = scans[lineIndex];
+			if (cached) return cached;
+			const line = getLine(lineIndex);
+			let first = -1;
+			let last = -1;
+			let count = 0;
+			for (let index = line.start; index < line.end; index += 1) {
+				if (text[index] === "\\") {
+					index += 1;
+					continue;
+				}
+				if (text[index] === quote) {
+					if (hasLineContinuation(text, index + 1)) continue;
+					if (first === -1) first = index;
+					last = index;
+					count += 1;
+				}
+			}
+			const scan: MultilineQuoteScan = { first, last, count };
+			scans[lineIndex] = scan;
+			return scan;
+		};
+		const findUnescapedQuote = (source: string, quote: string, from: number): number => {
+			for (let index = from; index < source.length; index += 1) {
+				if (source[index] === "\\") {
+					index += 1;
+					continue;
+				}
+				if (source[index] === quote && !hasLineContinuation(source, index + 1)) return index;
+			}
+			return -1;
+		};
+		const closingPositionOnAssignmentLine = (line: MultilineScanLine, quote: string): number => {
+			const lineText = text.slice(line.start, line.end);
+			let nestedOpen = -1;
+			for (const assignmentPattern of credentialAssignmentLinePatterns) {
+				const match = assignmentPattern.exec(lineText);
+				if (match) {
+					nestedOpen = match[0].length - 1;
+					break;
+				}
+			}
+			if (nestedOpen === -1) return -1;
+			const nestedClose = findUnescapedQuote(lineText, lineText[nestedOpen]!, nestedOpen + 1);
+			if (nestedClose === -1) return -1;
+			// Skip the nested assignment's own quoted value before looking for an
+			// unpaired outer quote in the remainder of the line.
+			const outerClose = findUnescapedQuote(lineText, quote, nestedClose + 1);
+			return outerClose === -1 ? -1 : line.start + outerClose;
+		};
+		const closingCandidateOnLine = (lineIndex: number, quote: string): number => {
+			const line = getLine(lineIndex);
+			if (line.credentialAssignment) return closingPositionOnAssignmentLine(line, quote);
+			const scan = getQuoteScan(lineIndex, quote);
+			if (line.stackDiagnostic) {
+				// A balanced quoted literal on a stack/at line is unrelated diagnostic text;
+				// an unmatched quote closes a credential ending on that line.
+				if (scan.count >= 2 && scan.count % 2 === 0) return -1;
+				return scan.count > 0 ? scan.first : -1;
+			}
+			if (line.diagnosticLine) {
+				// Earlier quotes on a field-like line may be interior quotes in the
+				// credential; the last unescaped quote on the line closes it.
+				return scan.last;
+			}
+			return scan.first;
+		};
+		const closingPositionOnLine = (lineIndex: number, quote: string): number => {
+			const candidate = closingCandidateOnLine(lineIndex, quote);
+			// A delimiter followed by a credential suffix cannot safely end the value.
+			return candidate >= 0 &&
+				CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.slice(candidate + 1, candidate + 3))
+				? candidate
+				: -1;
+		};
+		const nextClosingByQuote = new Map<string, number[]>();
+		const findNextClosingLine = (fromLine: number, quote: string): number => {
+			if (fromLine >= lineStarts.length) return -1;
+			let nextLines = nextClosingByQuote.get(quote);
+			if (!nextLines) {
+				nextLines = new Array<number>(lineStarts.length);
+				let next = -1;
+				for (let index = lineStarts.length - 1; index >= 0; index -= 1) {
+					if (closingPositionOnLine(index, quote) !== -1) next = index;
+					nextLines[index] = next;
+				}
+				nextClosingByQuote.set(quote, nextLines);
+			}
+			return nextLines[fromLine] ?? -1;
+		};
+		const findLineIndex = (position: number): number => {
+			let low = 0;
+			let high = lineStarts.length - 1;
+			while (low < high) {
+				const mid = (low + high + 1) >> 1;
+				if (lineStarts[mid]! <= position) low = mid;
+				else high = mid - 1;
+			}
+			return low;
+		};
 		let output = "";
 		let copied = 0;
 		for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
 			const start = pattern.lastIndex;
 			const openingBackslashCount = match[2]?.length ?? 0;
 			const quote = match[3]!;
-			const { end, resume } = findMultilineQuotedValueEnd(text, start, quote, openingBackslashCount);
-			const value = text.slice(start, end);
-			// Redact every multiline value through its boundary, including an unterminated
-			// quote and a closed value followed by a suffix expression. The closing quote
-			// and any suffix stay untouched because `copied` resumes at `end`.
-			if (value.includes("\n") || value.includes(quote)) {
-				output += text.slice(copied, start) + redactMultilineQuotedValueLines(value);
-				copied = end;
+			if (openingBackslashCount % 2 === 1) {
+				const { end, resume } = findMultilineQuotedValueEnd(text, start, quote, openingBackslashCount);
+				const value = text.slice(start, end);
+				if (value.includes("\n") || value.includes(quote)) {
+					output += text.slice(copied, start) + redactMultilineQuotedValueLines(value);
+					copied = end;
+				}
+				pattern.lastIndex = Math.min(resume, text.length);
+				continue;
 			}
-			pattern.lastIndex = Math.min(resume, text.length);
+			const startLine = findLineIndex(start);
+			const startLineInfo = getLine(startLine);
+			let sameLineClose = -1;
+			for (let index = start; index < startLineInfo.end; index += 1) {
+				if (text[index] === "\\") {
+					index += 1;
+					continue;
+				}
+				if (text[index] === quote) {
+					if (hasLineContinuation(text, index + 1)) continue;
+					sameLineClose = index;
+					break;
+				}
+			}
+			if (sameLineClose !== -1) {
+				const value = text.slice(start, sameLineClose);
+				if (value.includes("\n") || value.includes(quote)) {
+					output += text.slice(copied, start) + redactMultilineQuotedValueLines(value);
+					copied = sameLineClose;
+				}
+				pattern.lastIndex = Math.min(sameLineClose + 1, text.length);
+				continue;
+			}
+			const closingLine = findNextClosingLine(startLine + 1, quote);
+			if (closingLine !== -1) {
+				const end = closingPositionOnLine(closingLine, quote);
+				const value = text.slice(start, end);
+				if (value.includes("\n") || value.includes(quote)) {
+					output += text.slice(copied, start) + redactMultilineQuotedValueLines(value);
+					copied = end;
+				}
+				pattern.lastIndex = Math.min(end + 1, text.length);
+				continue;
+			}
+			// No closing quote on a later line. An unterminated value with no physical
+			// newline stays with the line-bounded rules.
+			if (text.indexOf("\n", start) === -1) {
+				pattern.lastIndex = start;
+				continue;
+			}
+			// There is no closing delimiter in the remaining text. Diagnostic-looking
+			// lines are still attacker-controlled content inside the quoted value, so
+			// keep the ambiguous tail masked through EOF.
+			const end = text.length;
+			output += text.slice(copied, start) + redactMultilineQuotedValueLines(text.slice(start, end));
+			copied = end;
+			pattern.lastIndex = end;
 		}
 		if (copied > 0) text = output + text.slice(copied);
 	}

@@ -6,6 +6,7 @@ import {
 	appendCrashEvent,
 	computeCrashFingerprint,
 	computeCrashFingerprintV3,
+	computeCrashFingerprintV4,
 	formatCrashRecordMarker,
 	sanitizeDisplayLine,
 } from "@gajae-code/utils";
@@ -806,6 +807,46 @@ describe("stored fingerprint compatibility", () => {
 		const rendered = h.output.join("");
 		expect(rendered).toContain(`gjc-crash-fp.v1:${v3.fingerprint}`);
 		expect(rendered).toContain("(algorithm v3)");
+		expect(h.ghCalls).toEqual([]);
+	});
+
+	it("previews a stored v4 record under the current fingerprint version", async () => {
+		const backslash = "\\";
+		const quote = '"';
+		const message = `password=${backslash}${quote}prefix${backslash}${quote}${backslash}\nleak=opaque-secret`;
+		const stack = "    at frame (app.ts:2:1)";
+		const v4 = computeCrashFingerprintV4({ name: "Error", message, stack });
+		const current = computeCrashFingerprint({ name: "Error", message, stack });
+		expect(v4.version).toBe(4);
+		expect(current.version).toBe(5);
+		expect(v4.fingerprint).not.toBe(current.fingerprint);
+
+		const dir = await tempDirs.mkdtemp(path.join(os.tmpdir(), "gjc-crash-flow-"));
+		const paths: CrashStatePaths = {
+			index: path.join(dir, "gjc-crash-index.json"),
+			events: path.join(dir, "gjc-crash-events.jsonl"),
+			crashLog: path.join(dir, "gjc-crash.log"),
+		};
+		await fs.writeFile(
+			paths.crashLog,
+			`2026-08-11T11:59:59.000Z pid=4242 [Uncaught Exception] Error: password=${backslash}${quote}prefix${backslash}${quote}${backslash}\n` +
+				`leak=opaque-secret\n${stack}\n` +
+				`${formatCrashRecordMarker(v4.fingerprint, v4.version, RECORD_ID)}\n\n`,
+		);
+		const h: Harness = { paths, snapshotDir: dir, output: [], ghCalls: [] };
+		const outcome = await runCrashReportFlow({
+			io: scriptedIo(h, { selects: [0, 0], confirms: [false], inputs: ["", "", "", "", ""] }),
+			paths,
+			snapshotDir: dir,
+			runGh: gh(h, {}),
+			interactive: true,
+			environment: ENVIRONMENT,
+			now: () => new Date(NOW),
+		});
+		expect(outcome.status).toBe("cancelled");
+		const rendered = h.output.join("");
+		expect(rendered).toContain(`gjc-crash-fp.v1:${v4.fingerprint}`);
+		expect(rendered).toContain("(algorithm v4)");
 		expect(h.ghCalls).toEqual([]);
 	});
 });
