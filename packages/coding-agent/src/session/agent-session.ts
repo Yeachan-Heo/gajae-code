@@ -7844,7 +7844,13 @@ export class AgentSession {
 		>();
 		this.yieldQueue = new YieldQueue({
 			isHeld: () => this.#awaitedJobs.holding || this.#deferHeldAwaitedResults,
-			retainRejectedIdleBatch: () => this.#awaitedResultPending && !this.#idleYieldAccepted && !this.#isDisposed,
+			retainRejectedIdleBatch: messages =>
+				!this.#idleYieldAccepted &&
+				!this.#isDisposed &&
+				(this.#awaitedResultPending ||
+					messages.some(
+						message => message.role === "custom" && this.#monitorNotificationDestinations.has(message),
+					)),
 			onPermanentIdleFailure: (messages, error) => this.#surfaceUnadmittedAwaitedOutcomes(messages, error),
 			onEntriesRetained: (kind, entries) => {
 				if (kind !== "async-result") return;
@@ -8109,7 +8115,10 @@ export class AgentSession {
 				} finally {
 					endFlight();
 					// Deferred messages and retryable awaited failures remain queue-owned.
-					if (!deferred && (this.#idleYieldAccepted || !awaitedBatch || abandoned()))
+					const monitorBatch = messages.some(
+						message => message.role === "custom" && this.#monitorNotificationDestinations.has(message),
+					);
+					if (!deferred && (this.#idleYieldAccepted || (!awaitedBatch && !monitorBatch) || abandoned()))
 						this.#settleDeliveredOwnedRegistrations(messages);
 				}
 			},

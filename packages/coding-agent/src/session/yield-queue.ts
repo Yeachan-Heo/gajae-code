@@ -27,7 +27,7 @@ export interface YieldQueueOptions {
 	/** A held batch may have been acknowledged by another consumer before dispatch. */
 	onEmptyFlush?(): void;
 	/** Retry only failures before a dependency batch acquired a delivery owner. */
-	retainRejectedIdleBatch?(): boolean;
+	retainRejectedIdleBatch?(messages: readonly AgentMessage[]): boolean;
 	/** A second pre-acceptance refusal hands off the surviving batch for reporting, not retry. */
 	onPermanentIdleFailure?(messages: readonly AgentMessage[], error: unknown): Promise<void>;
 	onEntriesRetained?(kind: string, entries: readonly unknown[]): void;
@@ -291,7 +291,7 @@ export class YieldQueue {
 							this.#restoreIdleMessages(idleMessages, clearGeneration);
 							break;
 						}
-						if (!this.#options.retainRejectedIdleBatch?.()) break;
+						if (!this.#options.retainRejectedIdleBatch?.(idleMessages)) break;
 						// One immediate retry, never a timer loop. An accepted provider failure must not replay.
 						if (attempt === 0) continue;
 						if (this.#options.onPermanentIdleFailure) {

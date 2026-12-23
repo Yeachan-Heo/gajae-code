@@ -519,6 +519,30 @@ describe("SDK production ACP fold path", () => {
 		}, 20_000);
 	}
 
+	test("monitor progress survives a single pre-acceptance reclaim failure", async () => {
+		const command = "echo transient-progress";
+		const { mock, session, transcript } = await createCompactionFixture({ persisted: true });
+		const monitor = mockMonitorProcesses([command]);
+		await startMonitor(session, command, true);
+		const emit = await monitor.stdout(command);
+		const payload = "monitor-payload-transient-progress";
+		const debounce = holdMonitorDebounce(() => emit(`${payload}\n`));
+		const reclaim = vi.spyOn(sessionClaimSetOf(transcript), "reclaimCurrent").mockImplementationOnce(async () => {
+			throw new Error("synthetic refusal");
+		});
+		try {
+			debounce.fire();
+			await session.yieldQueue.flush("idle");
+			await session.waitForIdle();
+			expect(reclaim).toHaveBeenCalled();
+			expect(mock.calls).toHaveLength(1);
+			expectSingleDelivery(session, mock.calls[0]?.context.messages, [payload]);
+		} finally {
+			debounce.clear();
+			monitor.finish(0);
+		}
+	}, 15000);
+
 	test("cancel a progress line debounced across compaction while reclaim is pending", async () => {
 		const command = "echo delayed-progress";
 		const { mock, session, manager, transcript, autoEntered, releaseAuto } = await createCompactionFixture({
