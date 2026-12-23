@@ -332,10 +332,23 @@ describe("managed artifact completion receipt resume", () => {
 		});
 	}
 
-	it("publishes completion after interruption between transcript deletion and completion receipt", async () => {
+	it.each([
+		"removed root",
+		"detached transcript",
+	] as const)("publishes completion after a second interruption with %s", async scenario => {
 		const fixture = await managedDeletionFixture();
-		const { tombstones, retainedRoot } = await interruptAfterScrubbedRemovingArtifacts(fixture);
-		fs.rmSync(retainedRoot, { recursive: true, force: true });
+		let tombstones: string;
+		if (scenario === "detached transcript") {
+			tombstones = await interruptAfterArtifactsRemovedReceipt(fixture);
+			const pending = fs.readdirSync(tombstones).find(name => name.endsWith(".cleanup-pending-1.json"));
+			if (!pending) throw new Error("Missing original pending receipt");
+			const plan = await Bun.file(path.join(tombstones, pending)).json();
+			fs.renameSync(fixture.transcript, plan.plannedTranscriptPath);
+		} else {
+			const interrupted = await interruptAfterScrubbedRemovingArtifacts(fixture);
+			tombstones = interrupted.tombstones;
+			fs.rmSync(interrupted.retainedRoot, { recursive: true, force: true });
+		}
 		const originalRenameAsync = native.renameNoReplacePathAsync;
 		let interrupted = false;
 		const rename = vi.spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (source, target) => {
@@ -345,10 +358,15 @@ describe("managed artifact completion receipt resume", () => {
 			}
 			return originalRenameAsync(source, target);
 		});
-		let result: Awaited<ReturnType<typeof deleteManagedSessionCandidate>> | undefined;
 		try {
-			result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
-			expect(result.kind).toBe("error");
+			if (scenario === "detached transcript") {
+				await expect(reconcileManagedTombstones(fixture.scope)).rejects.toThrow(
+					"interrupt_before_cleanup_completed",
+				);
+			} else {
+				const result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
+				expect(result.kind).toBe("error");
+			}
 		} finally {
 			rename.mockRestore();
 		}

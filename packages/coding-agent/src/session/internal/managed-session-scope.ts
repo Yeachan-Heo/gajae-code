@@ -6099,6 +6099,9 @@ export async function reconcileManagedTombstones(
 					const initialRetainedProof = initialArtifactsRemoved
 						? cleanupArtifactsRemovedReceipt(tombstone, target, initialArtifactsRemovedAttempt)
 						: undefined;
+					// A new pending attempt must still reference the attempt that proved removal.
+					if (initialArtifactsRemoved)
+						active = { ...active, artifactsRemovedAttempt: initialArtifactsRemovedAttempt };
 					const initialRetainedAbsent = retainedArtifactsAbsentEvidence(initialRetainedProof);
 					if (
 						initialRetainedProof &&
@@ -7006,6 +7009,8 @@ async function deleteManagedSessionCandidateInternal(
 			const initialRetainedProof = initialArtifactsRemoved
 				? cleanupArtifactsRemovedReceipt(tombstone, target, initialArtifactsRemovedAttempt)
 				: undefined;
+			// A new pending attempt must still reference the attempt that proved removal.
+			if (initialArtifactsRemoved) active = { ...active, artifactsRemovedAttempt: initialArtifactsRemovedAttempt };
 			const initialRetainedAbsent = retainedArtifactsAbsentEvidence(initialRetainedProof);
 			if (
 				initialRetainedProof &&
