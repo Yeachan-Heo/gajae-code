@@ -1095,3 +1095,103 @@ test("the factory forwards the scoped session memory mode when reopening an expl
 	).rejects.toBe(stopped);
 	expect(modes).toEqual(["enabled"]);
 });
+
+test("managed embedded reopen copy-migrates a legacy transcript and retries through the legacy path", async () => {
+	if (process.platform === "win32") return;
+	const { agentDir, cwd } = await workspace();
+	const seeded = await seedTranscript(cwd);
+	const legacyDirectory = path.join(
+		agentDir,
+		"sessions",
+		`--${path
+			.resolve(cwd)
+			.replace(/^[/\\]/, "")
+			.replace(/[/\\:]/g, "-")}--`,
+	);
+	await fs.mkdir(legacyDirectory, { recursive: true });
+	const legacyFile = path.join(legacyDirectory, path.basename(seeded.file));
+	await Bun.write(legacyFile, await Bun.file(seeded.file).text());
+	const migratedFile = path.join(
+		SessionManager.managedDestination(cwd, agentDir).directory,
+		path.basename(legacyFile),
+	);
+
+	const options = {
+		cwd,
+		agentDir,
+		slashCommands: [],
+		createSession: async () => {
+			throw stopped;
+		},
+	};
+	await expect(createEmbeddedAgentSession({ ...options, storage: { managed: true, file: legacyFile } })).rejects.toBe(
+		stopped,
+	);
+	expect(await Bun.file(migratedFile).exists()).toBe(true);
+	expect(await Bun.file(legacyFile).exists()).toBe(true);
+	await expect(
+		createEmbeddedAgentSession({ ...options, storage: { managed: true, file: migratedFile } }),
+	).rejects.toBe(stopped);
+});
+
+test("a factory-opened manager can later switch to another valid bounded transcript", async () => {
+	if (process.platform === "win32") return;
+	const { agentDir, cwd } = await workspace();
+	await Bun.write(path.join(agentDir, "config.yml"), YAML.stringify({ sessionMemory: { mode: "enabled" } }));
+	const first = await seedTranscript(cwd);
+	const second = await seedTranscript(cwd);
+	let manager: SessionManager | undefined;
+	const embedded = await createEmbeddedAgentSession({
+		cwd,
+		agentDir,
+		storage: { directory: first.directory, file: first.file },
+		slashCommands: [],
+		createSession: async options => {
+			manager = options.sessionManager;
+			return stubResult({ manager: options.sessionManager! }).result;
+		},
+	});
+	if (!manager) throw new Error("Missing opened manager");
+	const previousEager = SessionManagerTestHooks.eagerHydrationMaxBytesOverride;
+	try {
+		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
+		await manager.setSessionFile(second.file);
+		expect(manager.getSessionFile()).toBe(second.file);
+	} finally {
+		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = previousEager;
+		await embedded.releaseResources();
+		await manager.close();
+	}
+});
+
+test("a factory-opened missing transcript can later switch to another valid bounded transcript", async () => {
+	if (process.platform === "win32") return;
+	const { agentDir, cwd } = await workspace();
+	await Bun.write(path.join(agentDir, "config.yml"), YAML.stringify({ sessionMemory: { mode: "enabled" } }));
+	const first = await seedTranscript(cwd);
+	const second = await seedTranscript(cwd);
+	const missingFile = path.join(first.directory, "missing.jsonl");
+	let manager: SessionManager | undefined;
+	const embedded = await createEmbeddedAgentSession({
+		cwd,
+		agentDir,
+		storage: { directory: first.directory, file: missingFile },
+		slashCommands: [],
+		createSession: async options => {
+			manager = options.sessionManager;
+			return stubResult({ manager: options.sessionManager! }).result;
+		},
+	});
+	if (!manager) throw new Error("Missing opened manager");
+	const previousEager = SessionManagerTestHooks.eagerHydrationMaxBytesOverride;
+	try {
+		expect(await Bun.file(missingFile).exists()).toBe(true);
+		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
+		await manager.setSessionFile(second.file);
+		expect(manager.getSessionFile()).toBe(second.file);
+	} finally {
+		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = previousEager;
+		await embedded.releaseResources();
+		await manager.close();
+	}
+});

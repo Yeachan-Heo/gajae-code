@@ -443,10 +443,25 @@ interface TranscriptIdentityEvidence {
 
 const CONFINED_TRANSCRIPT_AS_UNCONFINED_ERROR = "Cannot open a confined transcript as an unconfined session.";
 
-function assertExpectedTranscriptIdentity(
+function assertExpectedTranscriptPhysicalIdentity(
+	expected: TranscriptHeaderIdentity,
+	identity: TranscriptIdentityEvidence,
+): void {
+	if (
+		identity.dev !== expected.dev ||
+		identity.ino !== expected.ino ||
+		(expected.nlink !== undefined && identity.nlink !== undefined && expected.nlink !== identity.nlink) ||
+		identity.size !== expected.size ||
+		(expected.mtimeMs !== undefined && identity.mtimeMs !== undefined && expected.mtimeMs !== identity.mtimeMs) ||
+		identity.mtimeNs !== expected.mtimeNs ||
+		(expected.ctimeNs !== undefined && identity.ctimeNs !== undefined && expected.ctimeNs !== identity.ctimeNs)
+	)
+		throw new Error("Could not open session: unstable");
+}
+
+function assertExpectedTranscriptLogicalIdentity(
 	expected: ExpectedTranscriptOpen,
 	header: { readonly id?: string; readonly cwd?: string; readonly filesystemScope?: unknown },
-	identity?: TranscriptIdentityEvidence,
 ): void {
 	if (expected.fileExists === false) throw new Error("Could not open session: unstable");
 	if (expected.projectCwd !== undefined) {
@@ -460,25 +475,41 @@ function assertExpectedTranscriptIdentity(
 	if (expected.confined !== undefined && isConfinedScope(header) !== expected.confined) {
 		throw new Error(expected.confined ? UNCONFINED_TRANSCRIPT_ERROR : CONFINED_TRANSCRIPT_AS_UNCONFINED_ERROR);
 	}
-	if (expected.identity === undefined) return;
-	if (
-		header.id !== expected.identity.sessionId ||
-		identity === undefined ||
-		identity.dev !== expected.identity.dev ||
-		identity.ino !== expected.identity.ino ||
-		(expected.identity.nlink !== undefined &&
-			identity.nlink !== undefined &&
-			expected.identity.nlink !== identity.nlink) ||
-		identity.size !== expected.identity.size ||
-		(expected.identity.mtimeMs !== undefined &&
-			identity.mtimeMs !== undefined &&
-			expected.identity.mtimeMs !== identity.mtimeMs) ||
-		identity.mtimeNs !== expected.identity.mtimeNs ||
-		(expected.identity.ctimeNs !== undefined &&
-			identity.ctimeNs !== undefined &&
-			expected.identity.ctimeNs !== identity.ctimeNs)
-	)
+	if (expected.identity !== undefined && header.id !== expected.identity.sessionId)
 		throw new Error("Could not open session: unstable");
+}
+
+function assertExpectedTranscriptIdentity(
+	expected: ExpectedTranscriptOpen,
+	header: { readonly id?: string; readonly cwd?: string; readonly filesystemScope?: unknown },
+	identity?: TranscriptIdentityEvidence,
+): void {
+	assertExpectedTranscriptLogicalIdentity(expected, header);
+	if (expected.identity === undefined) return;
+	if (identity === undefined) throw new Error("Could not open session: unstable");
+	assertExpectedTranscriptPhysicalIdentity(expected.identity, identity);
+}
+
+/** Rebind only the physical file identity after a verified copy-retain migration; logical expectations stay intact. */
+function rebindExpectedTranscriptIdentity(
+	expected: ExpectedTranscriptOpen,
+	destination: TranscriptHeaderIdentity,
+): ExpectedTranscriptOpen {
+	if (expected.identity === undefined) return expected;
+	return {
+		...expected,
+		identity: {
+			canonicalPath: destination.canonicalPath,
+			sessionId: expected.identity.sessionId,
+			dev: destination.dev,
+			ino: destination.ino,
+			nlink: destination.nlink,
+			size: destination.size,
+			mtimeMs: destination.mtimeMs,
+			mtimeNs: destination.mtimeNs,
+			ctimeNs: destination.ctimeNs,
+		},
+	};
 }
 
 function assertExpectedTranscriptInspection(
@@ -11613,6 +11644,7 @@ export class SessionManager {
 			if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(this.#sessionId);
 			if (!stagedRollbackCandidate) this.#writeTerminalBreadcrumb(resolvedSessionFile);
 			revalidateStrictResume();
+			this.#expectedOpenTranscript = undefined;
 			return;
 		}
 
@@ -11628,6 +11660,7 @@ export class SessionManager {
 			}
 			if (!stagedRollbackCandidate) this.#writeTerminalBreadcrumb(resolvedSessionFile);
 			revalidateStrictResume();
+			this.#expectedOpenTranscript = undefined;
 			return;
 		}
 		revalidateStrictResume();
@@ -11639,6 +11672,7 @@ export class SessionManager {
 		if (initializeMissing && transcriptMissing) {
 			if (stagedRollbackCandidate) throw new Error("Could not open session: unstable");
 			await this.#initializeFreshTranscriptAt(resolvedSessionFile);
+			this.#expectedOpenTranscript = undefined;
 			return;
 		}
 		if (strictResume?.reuseEntries !== false) {
@@ -11685,6 +11719,7 @@ export class SessionManager {
 		if (entries.length === 0) {
 			if (stagedRollbackCandidate) throw new Error("Could not open session: unstable");
 			await this.#initializeFreshTranscriptAt(resolvedSessionFile);
+			this.#expectedOpenTranscript = undefined;
 			return;
 		}
 		const sessionId = header?.id ?? createSessionId();
@@ -11734,6 +11769,7 @@ export class SessionManager {
 			this.#sessionMemoryMode = "shadow";
 			this.#sessionMemoryAutoDisabledReason = "sidecar_reload_failures";
 		}
+		this.#expectedOpenTranscript = undefined;
 	}
 
 	/**
@@ -11813,6 +11849,7 @@ export class SessionManager {
 			plainTranscriptStatFromIdentity(identity),
 			identity.sha256,
 		);
+		this.#expectedOpenTranscript = undefined;
 	}
 
 	#assertExpectedOpenTranscriptFile(sessionFile: string): void {
@@ -26750,6 +26787,7 @@ export class SessionManager {
 						throw new Error("Could not open session: unstable");
 					manager.#managedPersistExpectedIdentity = returnTranscript.identity;
 					writeTerminalBreadcrumb(manager.cwd, filePath);
+					manager.#expectedOpenTranscript = undefined;
 					return manager;
 				} catch (createError) {
 					if (publishedTranscript) {
@@ -28368,6 +28406,8 @@ export class SessionManager {
 			destinationInput === undefined
 				? explicitDestination(path.dirname(identity.canonicalPath))
 				: destinationFor(getProjectDir(), destinationInput, storage);
+		if (expectedOpen?.identity !== undefined)
+			assertExpectedTranscriptPhysicalIdentity(expectedOpen.identity, identity);
 		let sessionPath = identity.canonicalPath;
 		if (destination.kind === "managed" && storage instanceof FileSessionStorage) {
 			try {
@@ -28395,13 +28435,25 @@ export class SessionManager {
 		}
 		const inspected = inspectResumeSessionFile(sessionPath, storage);
 		if ("kind" in inspected) return inspected;
-		if (sessionPath === identity.canonicalPath && !sameResumeIdentity(identity, inspected.identity)) {
+		const migrated = sessionPath !== identity.canonicalPath;
+		if (!migrated && !sameResumeIdentity(identity, inspected.identity)) {
+			return { kind: "error", reason: "identity-mismatch" };
+		}
+		if (
+			migrated &&
+			(inspected.identity.sessionId !== identity.sessionId || inspected.identity.sha256 !== identity.sha256)
+		) {
 			return { kind: "error", reason: "identity-mismatch" };
 		}
 
 		const entries = inspected.entries;
 		const header = entries[0] as SessionHeader;
-		if (expectedOpen) assertExpectedTranscriptIdentity(expectedOpen, header, inspected.identity);
+		const effectiveExpectedOpen = expectedOpen
+			? migrated
+				? rebindExpectedTranscriptIdentity(expectedOpen, inspected.identity)
+				: expectedOpen
+			: undefined;
+		if (effectiveExpectedOpen) assertExpectedTranscriptIdentity(effectiveExpectedOpen, header, inspected.identity);
 		if (expectedConfinedRoot !== undefined) {
 			const refusal = confinedTranscriptRootRefusal(
 				{ confined: isConfinedScope(header), cwd: header.cwd },
@@ -28421,7 +28473,7 @@ export class SessionManager {
 			undefined,
 			expectedConfinedRoot,
 		);
-		manager.#expectedOpenTranscript = expectedOpen;
+		manager.#expectedOpenTranscript = effectiveExpectedOpen;
 		manager.#ownershipClaims.noteOutcome(identity.sessionId, pending.outcome);
 		if (pending.claim) manager.#ownershipClaims.add(pending.claim);
 		pending.claim = undefined;
