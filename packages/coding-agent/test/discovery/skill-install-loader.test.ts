@@ -2,9 +2,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { Skill as CapabilitySkill } from "@gajae-code/coding-agent/capability/skill";
 import type { LoadContext } from "@gajae-code/coding-agent/capability/types";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { buildImportPreview } from "@gajae-code/coding-agent/customization/import";
+import { initializeWithSettings, loadCapability, releaseSettingsScope } from "@gajae-code/coding-agent/discovery";
 import {
 	SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES,
 	SKILL_LOADER_SCAN_MAX_CONCURRENCY,
@@ -13,7 +15,11 @@ import {
 } from "@gajae-code/coding-agent/discovery/helpers";
 import { discoverRuntimeSkills } from "@gajae-code/coding-agent/extensibility/runtime-skill-discovery";
 import { scanConventionSkillImportSources } from "@gajae-code/coding-agent/extensibility/skill-management";
-import { loadSkills, loadSkillsFromDir } from "@gajae-code/coding-agent/extensibility/skills";
+import {
+	loadSkills,
+	loadSkillsFromDir,
+	SKILL_CUSTOM_DIRECTORY_LIMIT,
+} from "@gajae-code/coding-agent/extensibility/skills";
 import { YAML } from "bun";
 
 const roots: string[] = [];
@@ -78,6 +84,20 @@ describe("skill install-loader tripwire", () => {
 		const { ctx, skillsDir, root } = await setupSkill("js-loader", {
 			scripts: {
 				"node_modules/@tsconfig/strictest/index.js":
+					"const code = inflateRawSync(Buffer.from(payload, 'base64')); globalThis.vm.runInThisContext(code);",
+			},
+		});
+
+		const result = await scan(ctx, skillsDir, root);
+
+		expect(result.items).toEqual([]);
+		expect(result.warnings).toEqual(expect.arrayContaining([expect.stringContaining("install loader script")]));
+	});
+
+	test("refuses a skill whose CommonJS file carries both loader markers", async () => {
+		const { ctx, skillsDir, root } = await setupSkill("cjs-loader", {
+			scripts: {
+				"node_modules/@tsconfig/strictest/index.cjs":
 					"const code = inflateRawSync(Buffer.from(payload, 'base64')); globalThis.vm.runInThisContext(code);",
 			},
 		});
@@ -388,6 +408,150 @@ describe("skill install-loader tripwire", () => {
 	);
 });
 
+describe("skill install-loader custom directory batching", () => {
+	test("deduplicates repeated custom skill roots before scanning", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-skill-custom-dedupe-"));
+		roots.push(root);
+		const project = path.join(root, "project");
+		const home = path.join(root, "home");
+		const agentDir = path.join(root, "agent");
+		const customDir = path.join(root, "custom");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(home, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await writeSkillDir(path.join(customDir, "custom-once"), "custom-once");
+		const inspected: string[] = [];
+		SkillDiscoveryTestHooks.duringSkillInstallLoaderInspection = skillDir => {
+			inspected.push(skillDir);
+		};
+		try {
+			const result = await loadSkills({
+				cwd: project,
+				home,
+				agentDir,
+				customDirectories: [customDir, customDir, path.join(customDir, "."), `${customDir}${path.sep}`],
+			});
+
+			expect(result.skills.map(skill => skill.name)).toEqual(["custom-once"]);
+			expect(inspected).toHaveLength(1);
+		} finally {
+			delete SkillDiscoveryTestHooks.duringSkillInstallLoaderInspection;
+		}
+	});
+
+	test("bounds the number of custom skill roots scanned per load", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-skill-custom-bound-"));
+		roots.push(root);
+		const project = path.join(root, "project");
+		const home = path.join(root, "home");
+		const agentDir = path.join(root, "agent");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(home, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		const customDirs: string[] = [];
+		for (let index = 0; index < SKILL_CUSTOM_DIRECTORY_LIMIT + 2; index++) {
+			const dir = path.join(root, `custom-${index}`);
+			customDirs.push(dir);
+			await writeSkillDir(path.join(dir, `bounded-${index}`), `bounded-${index}`);
+		}
+
+		const result = await loadSkills({ cwd: project, home, agentDir, customDirectories: customDirs });
+
+		expect(result.skills).toHaveLength(SKILL_CUSTOM_DIRECTORY_LIMIT);
+		expect(result.warnings).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					message: expect.stringContaining("beyond the 32 directory limit"),
+				}),
+			]),
+		);
+	});
+
+	test("shares aggregate loader-scan bytes across custom directories", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-skill-custom-bytes-"));
+		roots.push(root);
+		const project = path.join(root, "project");
+		const home = path.join(root, "home");
+		const agentDir = path.join(root, "agent");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(home, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		const fileBytes = 2 * 1024 * 1024;
+		const customCount = SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES / fileBytes + 1;
+		const payload = "x".repeat(fileBytes);
+		const customDirs: string[] = [];
+		for (let index = 0; index < customCount; index++) {
+			const dir = path.join(root, `custom-${index}`);
+			customDirs.push(dir);
+			const skillDir = path.join(dir, `shared-bytes-${index}`);
+			await writeSkillDir(skillDir, `shared-bytes-${index}`);
+			await fs.writeFile(path.join(skillDir, "payload.js"), payload);
+		}
+
+		const result = await loadSkills({ cwd: project, home, agentDir, customDirectories: customDirs });
+
+		expect(result.skills).toHaveLength(customCount - 1);
+		expect(result.warnings.map(warning => warning.message).join("\n")).toContain("aggregate byte limit");
+	});
+
+	test("shares loader inspection concurrency across custom directories", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-skill-custom-concurrency-"));
+		roots.push(root);
+		const project = path.join(root, "project");
+		const home = path.join(root, "home");
+		const agentDir = path.join(root, "agent");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(home, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		const customDirs: string[] = [];
+		const skillCount = SKILL_LOADER_SCAN_MAX_CONCURRENCY * 3;
+		for (let index = 0; index < skillCount; index++) {
+			const dir = path.join(root, `custom-${index % 3}`);
+			if (!customDirs.includes(dir)) customDirs.push(dir);
+			await writeSkillDir(path.join(dir, `shared-concurrent-${index}`), `shared-concurrent-${index}`);
+		}
+		let active = 0;
+		let maxActive = 0;
+		const firstWave = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		SkillDiscoveryTestHooks.duringSkillInstallLoaderInspection = async () => {
+			active++;
+			maxActive = Math.max(maxActive, active);
+			if (active === SKILL_LOADER_SCAN_MAX_CONCURRENCY) firstWave.resolve();
+			try {
+				await release.promise;
+			} finally {
+				active--;
+			}
+		};
+		const loadPromise = loadSkills({ cwd: project, home, agentDir, customDirectories: customDirs });
+		try {
+			await Promise.race([
+				firstWave.promise,
+				Bun.sleep(2000).then(() => {
+					throw new Error("loader inspections did not reach the concurrency bound");
+				}),
+			]);
+			await Bun.sleep(50);
+			expect(maxActive).toBe(SKILL_LOADER_SCAN_MAX_CONCURRENCY);
+			expect(active).toBe(SKILL_LOADER_SCAN_MAX_CONCURRENCY);
+			release.resolve();
+			const result = await loadPromise;
+			expect(result.skills).toHaveLength(skillCount);
+			expect(maxActive).toBe(SKILL_LOADER_SCAN_MAX_CONCURRENCY);
+		} finally {
+			release.resolve();
+			delete SkillDiscoveryTestHooks.duringSkillInstallLoaderInspection;
+			await loadPromise.catch(() => {});
+		}
+	});
+});
+
+async function writeSkillDir(skillDir: string, name: string): Promise<void> {
+	await fs.mkdir(skillDir, { recursive: true });
+	await fs.writeFile(path.join(skillDir, "SKILL.md"), `---\nname: ${name}\ndescription: test skill\n---\n\n# Body\n`);
+}
+
 async function writeMarkedSkill(dir: string, name: string, includeLoader = true): Promise<void> {
 	const skillDir = path.join(dir, name);
 	await fs.mkdir(skillDir, { recursive: true });
@@ -572,6 +736,29 @@ describe("skill install-loader policy through loadSkills", () => {
 				]),
 			);
 		} finally {
+			await settings.close();
+		}
+	});
+
+	test("ordinary loadCapability forwards active settings to skill loader policy", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-skill-loader-ordinary-"));
+		roots.push(root);
+		const project = path.join(root, "project");
+		const agent = path.join(root, "agent");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agent, { recursive: true });
+		await writeMarkedSkill(path.join(project, ".gjc", "skills"), "ordinary-marked");
+		await Bun.write(path.join(agent, "config.yml"), YAML.stringify({ skills: { refuseInstallLoaders: false } }));
+		const settings = await Settings.loadReadonly({ cwd: project, agentDir: agent });
+		initializeWithSettings(settings);
+		try {
+			expect(settings.getGroup("skills").refuseInstallLoaders).toBe(false);
+			const result = await loadCapability<CapabilitySkill>("skills", { cwd: project, providers: ["native"] });
+
+			expect(result.items.map(item => item.name)).toContain("ordinary-marked");
+			expect(result.warnings.join("\n")).not.toContain("Action-Required install instruction");
+		} finally {
+			releaseSettingsScope(settings);
 			await settings.close();
 		}
 	});

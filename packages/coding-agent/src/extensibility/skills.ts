@@ -1,4 +1,5 @@
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import {
 	getAgentDir,
 	getAgentProfileAuthority,
@@ -17,7 +18,12 @@ import {
 } from "../config/skill-settings-defaults";
 import { type Skill as CapabilitySkill, getCapability } from "../discovery";
 import { loadMarketplaceSkills } from "../discovery/claude-plugins";
-import { compareSkillOrder, resolveUserAgentDir, scanSkillsFromDir } from "../discovery/helpers";
+import {
+	compareSkillOrder,
+	createSkillInstallLoaderScanBudget,
+	resolveUserAgentDir,
+	scanSkillsFromDir,
+} from "../discovery/helpers";
 import type { SkillPromptDetails } from "../session/messages";
 import {
 	getSkillFilesystemIdentity,
@@ -146,6 +152,8 @@ export interface LoadSkillsOptions extends SkillsSettings {
  * sources into `.gjc` (see skill-management.ts) and are never loaded directly.
  */
 const LOADABLE_SKILL_PROVIDERS = new Set(["native", "claude-plugins"]);
+/** Maximum number of unique configured custom skill roots scanned per load. */
+export const SKILL_CUSTOM_DIRECTORY_LIMIT = 32;
 
 /**
  * Load skills from all configured locations.
@@ -323,9 +331,46 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 		}
 	}
 
+	const customDirectoryCandidates: Array<{ expandedDir: string; lexicalKey: string }> = [];
+	const seenCustomDirectoryKeys = new Set<string>();
+	let skippedCustomDirectoryCount = 0;
+	for (const dir of customDirectories) {
+		const expandedDir = expandTilde(dir, home);
+		const lexicalKey = normalizePathForComparison(path.resolve(expandedDir));
+		if (seenCustomDirectoryKeys.has(lexicalKey)) continue;
+		if (customDirectoryCandidates.length >= SKILL_CUSTOM_DIRECTORY_LIMIT) {
+			skippedCustomDirectoryCount++;
+			continue;
+		}
+		seenCustomDirectoryKeys.add(lexicalKey);
+		customDirectoryCandidates.push({ expandedDir, lexicalKey });
+	}
+	const customDirectoryKeys = await Promise.all(
+		customDirectoryCandidates.map(async candidate => {
+			try {
+				return normalizePathForComparison(await fs.realpath(candidate.expandedDir));
+			} catch {
+				return candidate.lexicalKey;
+			}
+		}),
+	);
+	const customDirectoriesToScan: string[] = [];
+	const seenRealCustomDirectoryKeys = new Set<string>();
+	for (let i = 0; i < customDirectoryCandidates.length; i++) {
+		const key = customDirectoryKeys[i];
+		if (seenRealCustomDirectoryKeys.has(key)) continue;
+		seenRealCustomDirectoryKeys.add(key);
+		customDirectoriesToScan.push(customDirectoryCandidates[i].expandedDir);
+	}
+	if (skippedCustomDirectoryCount > 0) {
+		collisionWarnings.push({
+			skillPath: "",
+			message: `Skipping ${skippedCustomDirectoryCount} additional custom skill director${skippedCustomDirectoryCount === 1 ? "y" : "ies"} beyond the ${SKILL_CUSTOM_DIRECTORY_LIMIT} directory limit`,
+		});
+	}
+	const customLoaderScanBudget = createSkillInstallLoaderScanBudget();
 	const customDirectoryResults = await Promise.all(
-		customDirectories.map(async dir => {
-			const expandedDir = expandTilde(dir, home);
+		customDirectoriesToScan.map(async expandedDir => {
 			const scanResult = await scanSkillsFromDir(
 				{ cwd, home, repoRoot: null, allowExternalUserSkillSymlinks, refuseInstallLoaders },
 				{
@@ -334,6 +379,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 					level: "user",
 					requireDescription: true,
 					allowExternalUserSkillSymlinks,
+					loaderScanBudget: customLoaderScanBudget,
 				},
 			);
 			return { expandedDir, scanResult };

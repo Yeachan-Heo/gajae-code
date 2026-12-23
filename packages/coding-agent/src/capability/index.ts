@@ -442,7 +442,7 @@ export async function loadCapability<T>(capabilityId: string, options: LoadOptio
 		profileAuthority,
 		repoRoot,
 		isolatedHome: false,
-		settings: ordinaryOptions.settings,
+		settings: activeSettings,
 		allowExternalUserSkillSymlinks: resolveExternalUserSkillSymlinkTrust(activeSettings),
 		bypassCache: ordinaryOptions.bypassCache,
 	};

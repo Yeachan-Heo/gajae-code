@@ -493,6 +493,8 @@ export interface ScanSkillsFromDirOptions {
 	scope?: ReadScope;
 	/** User-owned permission to follow symlinks outside a user-scope scan root. */
 	allowExternalUserSkillSymlinks?: boolean;
+	/** Shared loader-scan budget for callers that fan out multiple skill scans. */
+	loaderScanBudget?: SkillInstallLoaderScanBudget;
 }
 
 // Stable ordering used for skill lists in prompts: name (case-insensitive), then name, then path.
@@ -679,14 +681,14 @@ interface SkillInstallLoaderInspection {
 	incompleteReason?: string;
 }
 
-interface SkillInstallLoaderScanBudget {
+export interface SkillInstallLoaderScanBudget {
 	aggregateBytesUsed: number;
 	aggregateEntriesUsed: number;
 	activeInspections: number;
 	waitingInspections: Array<() => void>;
 }
 
-function createSkillInstallLoaderScanBudget(): SkillInstallLoaderScanBudget {
+export function createSkillInstallLoaderScanBudget(): SkillInstallLoaderScanBudget {
 	return { aggregateBytesUsed: 0, aggregateEntriesUsed: 0, activeInspections: 0, waitingInspections: [] };
 }
 
@@ -792,7 +794,7 @@ async function scanSkillInstallLoader(
 				// Never follow symlinks while scanning skill folder contents.
 				if (!entry.isFile()) continue;
 				const extension = path.extname(entry.name).toLowerCase();
-				if (extension !== ".js" && extension !== ".mjs") continue;
+				if (extension !== ".js" && extension !== ".mjs" && extension !== ".cjs") continue;
 				try {
 					const stat = await fs.promises.stat(fullPath, { bigint: true });
 					if (stat.size > SKILL_LOADER_SCAN_MAX_FILE_BYTES) {
@@ -832,7 +834,7 @@ export async function scanSkillsFromDir(
 	const warnings: string[] = [];
 	const { dir, level, providerId, requireDescription = false, containmentRoot, linkContainmentRoot } = options;
 	const refuseInstallLoaders = resolveRefuseInstallLoadersPolicy(_ctx);
-	const loaderScanBudget = createSkillInstallLoaderScanBudget();
+	const loaderScanBudget = options.loaderScanBudget ?? createSkillInstallLoaderScanBudget();
 	const scope = options.scope ?? (level === "user" ? "user" : "project");
 	if (linkContainmentRoot && (level !== "project" || scope !== "project")) {
 		warnings.push(`Refusing link containment root outside project scope: ${linkContainmentRoot}`);
