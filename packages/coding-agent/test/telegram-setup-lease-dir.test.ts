@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { FileLockTestHooks, withFileLock } from "../src/config/file-lock";
 import { tokenFingerprint } from "../src/sdk/bus/config";
-import { withTelegramSetupLease } from "../src/sdk/bus/telegram-setup";
+import { TELEGRAM_SETUP_LEGACY_RECOVERY_ENV, withTelegramSetupLease } from "../src/sdk/bus/telegram-setup";
 
 const posix = process.platform !== "win32";
 const uid = process.getuid?.();
@@ -15,6 +15,7 @@ describe.skipIf(!posix)("Telegram setup lease directory", () => {
 	let sharedTemp: string;
 	let victimTarget: string;
 	let previousTmpdir: string | undefined;
+	let previousLegacyRecovery: string | undefined;
 
 	beforeEach(async () => {
 		sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-tg-lease-dir-"));
@@ -24,11 +25,15 @@ describe.skipIf(!posix)("Telegram setup lease directory", () => {
 		await fs.mkdir(victimTarget, { mode: 0o700 });
 		previousTmpdir = process.env.TMPDIR;
 		process.env.TMPDIR = sharedTemp;
+		previousLegacyRecovery = process.env[TELEGRAM_SETUP_LEGACY_RECOVERY_ENV];
+		delete process.env[TELEGRAM_SETUP_LEGACY_RECOVERY_ENV];
 	});
 
 	afterEach(async () => {
 		if (previousTmpdir === undefined) delete process.env.TMPDIR;
 		else process.env.TMPDIR = previousTmpdir;
+		if (previousLegacyRecovery === undefined) delete process.env[TELEGRAM_SETUP_LEGACY_RECOVERY_ENV];
+		else process.env[TELEGRAM_SETUP_LEGACY_RECOVERY_ENV] = previousLegacyRecovery;
 		await fs.rm(sandbox, { recursive: true, force: true });
 	});
 
@@ -213,7 +218,9 @@ describe.skipIf(!posix)("Telegram setup lease directory", () => {
 
 		const restoreAfterFinish = simulateUidB();
 		try {
-			await expect(withTelegramSetupLease(token, async () => "second")).rejects.toThrow("cannot be skipped safely");
+			await expect(withTelegramSetupLease(token, async () => "second")).rejects.toThrow(
+				"has no visible legacy setup lock",
+			);
 			const stat = await fs.lstat(legacyDir);
 			expect(stat.mode & 0o777).toBe(0o711);
 			expect(await fs.readdir(legacyDir)).toEqual([]);
@@ -242,12 +249,104 @@ describe.skipIf(!posix)("Telegram setup lease directory", () => {
 					ran = true;
 					return "done";
 				}),
-			).rejects.toThrow("cannot be skipped safely");
+			).rejects.toThrow("has no visible legacy setup lock");
 			await expect(fs.readdir(legacyDir)).resolves.toEqual([]);
 		} finally {
 			restore();
 		}
 		expect(ran).toBe(false);
+	});
+
+	it("recovers an empty foreign 0711 legacy directory only with explicit operator acknowledgment", async () => {
+		const token = "123:token";
+		const legacyDir = path.join(sharedTemp, "gjc-telegram-setup");
+		const uidA = uid ?? 0;
+		const uidB = uidA + 1;
+		const uidBDir = path.join(sharedTemp, `gjc-telegram-setup-${uidB}`);
+		await fs.mkdir(legacyDir, { mode: 0o711 });
+		await fs.chmod(legacyDir, 0o711);
+		await fs.chmod(sharedTemp, 0o1777);
+
+		const restore = simulateUidBoundary({ uid: uidB, legacyDir, legacyOwner: uidA, uidDir: uidBDir })();
+		try {
+			process.env[TELEGRAM_SETUP_LEGACY_RECOVERY_ENV] = "1";
+			await expect(withTelegramSetupLease(token, async () => "done")).resolves.toBe("done");
+			await expect(fs.readdir(legacyDir)).resolves.toEqual([]);
+		} finally {
+			restore();
+		}
+	});
+
+	it("recovers a foreign 0700 legacy directory with explicit operator acknowledgment", async () => {
+		const token = "123:token";
+		const legacyDir = path.join(sharedTemp, "gjc-telegram-setup");
+		const uidA = uid ?? 0;
+		const uidB = uidA + 1;
+		const uidBDir = path.join(sharedTemp, `gjc-telegram-setup-${uidB}`);
+		await fs.mkdir(legacyDir, { mode: 0o700 });
+		await fs.chmod(legacyDir, 0o700);
+		await fs.chmod(sharedTemp, 0o1777);
+
+		const restore = simulateUidBoundary({ uid: uidB, legacyDir, legacyOwner: uidA, uidDir: uidBDir })();
+		try {
+			process.env[TELEGRAM_SETUP_LEGACY_RECOVERY_ENV] = "1";
+			await expect(withTelegramSetupLease(token, async () => "done")).resolves.toBe("done");
+			await expect(fs.readdir(legacyDir)).resolves.toEqual([]);
+		} finally {
+			restore();
+		}
+	});
+
+	it("still rejects a pre-upgrade lock created between probes during recovery", async () => {
+		const token = "123:token";
+		const legacyDir = path.join(sharedTemp, "gjc-telegram-setup");
+		const legacyLockPath = `${path.join(legacyDir, tokenFingerprint(token))}.lock`;
+		const foreignUid = (uid ?? 0) + 1;
+		await fs.mkdir(legacyDir, { mode: 0o711 });
+		await fs.chmod(legacyDir, 0o711);
+
+		const originalLstat = fs.lstat.bind(fs);
+		let interleaved = false;
+		const lstatSpy = spyOn(fs, "lstat").mockImplementation((async (...args: Parameters<typeof fs.lstat>) => {
+			const target = String(args[0]);
+			if (target === legacyDir) {
+				const stat = await originalLstat(...args);
+				return new Proxy(stat, {
+					get(value, property) {
+						if (property === "uid") return foreignUid;
+						const member = Reflect.get(value, property, value);
+						return typeof member === "function" ? member.bind(value) : member;
+					},
+				});
+			}
+			if (target === legacyLockPath && !interleaved) {
+				interleaved = true;
+				let observed: unknown;
+				try {
+					await originalLstat(...args);
+				} catch (error) {
+					observed = error;
+				}
+				await fs.mkdir(legacyLockPath, { mode: 0o700 });
+				throw observed;
+			}
+			return originalLstat(...args);
+		}) as typeof fs.lstat);
+		let ran = false;
+		try {
+			process.env[TELEGRAM_SETUP_LEGACY_RECOVERY_ENV] = "1";
+			await expect(
+				withTelegramSetupLease(token, async () => {
+					ran = true;
+					return "done";
+				}),
+			).rejects.toThrow("owned by another user and holds a legacy setup lock");
+		} finally {
+			lstatSpy.mockRestore();
+		}
+		expect(interleaved).toBe(true);
+		expect(ran).toBe(false);
+		expect(await fs.lstat(legacyLockPath)).toBeDefined();
 	});
 
 	it("fails closed when a pre-upgrade client creates its legacy lock after the foreign absence check", async () => {
@@ -294,7 +393,7 @@ describe.skipIf(!posix)("Telegram setup lease directory", () => {
 					ran = true;
 					return "done";
 				}),
-			).rejects.toThrow("cannot be skipped safely");
+			).rejects.toThrow("has no visible legacy setup lock");
 		} finally {
 			lstatSpy.mockRestore();
 		}
@@ -363,7 +462,9 @@ describe.skipIf(!posix)("Telegram setup lease directory", () => {
 		expect(caught).toBeInstanceOf(Error);
 		const error = caught as Error & { cause?: { code?: string } };
 		expect(error.message).toContain("owned by another user and cannot be inspected for a legacy setup lock");
-		expect(error.message).toContain("normalizes the legacy lease directory to 0711");
+		expect(error.message).toContain("normalizing the directory to 0711 only permits inspection");
+		expect(error.message).toContain("actual recovery");
+		expect(error.message).toContain(TELEGRAM_SETUP_LEGACY_RECOVERY_ENV);
 		expect(error.cause?.code).toBe("EACCES");
 	});
 

@@ -314,6 +314,16 @@ async function ensureOwnLegacyLeaseDir(dir: string, uid: number): Promise<string
 	return dir;
 }
 
+/** Explicit operator acknowledgment for recovering from an uncoordinatable foreign legacy path. */
+export const TELEGRAM_SETUP_LEGACY_RECOVERY_ENV = "GJC_TELEGRAM_SETUP_LEGACY_RECOVERY";
+
+function foreignLegacyRecoveryEnabled(): boolean {
+	const value = process.env[TELEGRAM_SETUP_LEGACY_RECOVERY_ENV]?.trim().toLowerCase();
+	return value === "1" || value === "true";
+}
+
+type ForeignLegacyLockProbe = { kind: "present" } | { kind: "absent" } | { kind: "uninspectable"; error: unknown };
+
 /**
  * Releases before the per-uid directory lock only `$TMPDIR/gjc-telegram-setup`.
  * During an upgrade an old and a new client for the same bot must still exclude
@@ -327,21 +337,23 @@ async function ensureOwnLegacyLeaseDir(dir: string, uid: number): Promise<string
  *
  * A foreign-owned legacy directory is not ours to lock through and its creator may
  * not be a pre-upgrade client at all (on a shared sticky temp root any UID can
- * create it). Observing that no legacy lock exists is not enough to skip it: a
- * pre-upgrade client can create the legacy lock immediately after that observation
- * and before the setup operation starts, allowing both clients to poll Telegram
- * concurrently. Because another uid's directory cannot participate in an atomic
- * ownership-safe lock protocol here, every foreign-owned legacy directory fails
- * closed.
- *
- * Pre-upgrade releases created the legacy directory mode 0700. When that
- * directory belongs to another uid, this client cannot search it to lstat the
- * known lock path and gets EACCES. We cannot distinguish an empty 0700 foreign
- * directory from an active pre-upgrade lock without its owner's cooperation, so
- * this is an intentional fail-closed availability tradeoff. The compatible
- * coordination path is for the owning uid to run the current client (which
- * normalizes its own legacy directory to 0711) or remove the stale directory;
- * the error below states that remediation.
+ * create it). We therefore never write into it, and use a two-step compatibility
+ * protocol instead of a hard fixed-path gate:
+ *   1. Always probe the known token lock. An observed lock (or an active probe
+ *      made during recovery) preserves exclusion from a pre-upgrade client.
+ *   2. If no lock is visible or the directory is uninspectable (0700), fail closed
+ *      by default because the absence probe is not atomic with operation start.
+ *      The diagnostic names the real recovery: the owning user or an administrator
+ *      removes the stale legacy directory after confirming no setup is active.
+ *      Normalizing to 0711 only permits inspection; it does not unblock anyone.
+ *   3. A second uid that cannot remove a sticky foreign entry can explicitly
+ *      acknowledge that no pre-upgrade setup is active with
+ *      `TELEGRAM_SETUP_LEGACY_RECOVERY_ENV=1`. Recovery re-probes the legacy lock
+ *      immediately before running the operation under the per-user lease, so a
+ *      lock created after the first absence observation is still refused. The
+ *      operator acknowledgment is what covers the unavoidable final
+ *      probe-to-operation race when the foreign directory cannot be atomically
+ *      locked or removed.
  */
 async function resolveLegacyTelegramSetupLeaseDir(lockName: string): Promise<string | undefined> {
 	const uid = process.getuid?.();
@@ -361,26 +373,43 @@ async function resolveLegacyTelegramSetupLeaseDir(lockName: string): Promise<str
 		return await ensureOwnLegacyLeaseDir(legacyDir, uid);
 	}
 	const legacyLockPath = `${path.join(legacyDir, lockName)}.lock`;
-	let legacyLockExists = false;
-	try {
-		await fs.lstat(legacyLockPath);
-		legacyLockExists = true;
-	} catch (error) {
-		if (!hasErrnoCode(error, "ENOENT")) {
+	const probe = async (): Promise<ForeignLegacyLockProbe> => {
+		try {
+			await fs.lstat(legacyLockPath);
+			return { kind: "present" };
+		} catch (error) {
+			if (hasErrnoCode(error, "ENOENT")) return { kind: "absent" };
+			return { kind: "uninspectable", error };
+		}
+	};
+	const throwLegacyLockPresent = (): never => {
+		throw new Error(
+			`Telegram setup lease directory ${legacyDir} is owned by another user and holds a legacy setup lock for this bot. Wait for the pre-upgrade setup to finish, or have the owning user or an administrator remove the stale legacy directory after confirming no setup is active.`,
+		);
+	};
+	const recoveryHint =
+		`Removal by its owning user or an administrator after confirming no pre-upgrade setup is active is the actual recovery; ` +
+		`normalizing the directory to 0711 only permits inspection and does not by itself unblock setup. ` +
+		`If removal is unavailable, set ${TELEGRAM_SETUP_LEGACY_RECOVERY_ENV}=1 to explicitly proceed under this user's per-user lease after confirming no pre-upgrade setup is active.`;
+	const first = await probe();
+	if (first.kind === "present") throwLegacyLockPresent();
+	if (!foreignLegacyRecoveryEnabled()) {
+		if (first.kind === "uninspectable") {
 			throw new Error(
-				`Telegram setup lease directory ${legacyDir} is owned by another user and cannot be inspected for a legacy setup lock. The owning user must run the current gjc version (which normalizes the legacy lease directory to 0711) or remove the stale legacy directory.`,
-				{ cause: error },
+				`Telegram setup lease directory ${legacyDir} is owned by another user and cannot be inspected for a legacy setup lock. ${recoveryHint}`,
+				{ cause: first.error },
 			);
 		}
-	}
-	if (legacyLockExists) {
 		throw new Error(
-			`Telegram setup lease directory ${legacyDir} is owned by another user and holds a legacy setup lock for this bot.`,
+			`Telegram setup lease directory ${legacyDir} is owned by another user and has no visible legacy setup lock for this bot, but a pre-upgrade client can create its legacy setup lock after the absence check. ${recoveryHint}`,
 		);
 	}
-	throw new Error(
-		`Telegram setup lease directory ${legacyDir} is owned by another user and cannot be skipped safely: a pre-upgrade client can create its legacy setup lock after the absence check. The owning user must remove the stale legacy directory when no legacy setup is active.`,
-	);
+	// Recovery is explicitly acknowledged: re-probe immediately before the
+	// operation starts so an active pre-upgrade lock that appeared after the
+	// first observation still excludes setup.
+	const second = await probe();
+	if (second.kind === "present") throwLegacyLockPresent();
+	return undefined;
 }
 
 export async function withTelegramSetupLease<T>(token: string, operation: () => Promise<T>): Promise<T> {
