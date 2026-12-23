@@ -126,7 +126,7 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 	async execute(
 		toolCallId: string,
 		params: MonitorParams,
-		_signal?: AbortSignal,
+		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<MonitorToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<MonitorToolDetails>> {
@@ -516,6 +516,7 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 			{
 				ownerId,
 				label,
+				signal,
 				ctx: context,
 				toolCallId,
 				shouldAcceptRawLine: () => !controller.closed,
