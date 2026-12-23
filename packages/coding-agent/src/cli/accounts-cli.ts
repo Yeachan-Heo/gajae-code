@@ -3,7 +3,7 @@
  *
  * This surface deliberately consumes AuthStorage's payload-free inventory APIs.
  * Credential payloads are never rendered or copied into settings; persistent pins
- * are written as canonical `id:<row-id>` selectors only.
+ * use canonical row IDs, or portable identities for broker-local fallback rows.
  */
 import {
 	type AuthCredentialSelector,
@@ -25,12 +25,15 @@ import {
 	buildAccountInventorySnapshot,
 	checkAccountInventory,
 	clearPersistentPinForRemovedRows,
+	safeAccountLabel,
 } from "../session/account-inventory";
 import { CREDENTIAL_STORE_UNREADABLE_MESSAGE } from "../session/credential-store-errors";
 import {
 	type CredentialPreferenceEntryValue,
 	isValidCredentialPreferenceCap,
+	parseBrokerCredentialStoreIncarnation,
 	parseCredentialStoreIdentity,
+	parsePersistedCredentialSelector,
 	parsePreferenceAccount,
 	resolveStartupAuthConfig,
 	type StartupAuthConfigSnapshot,
@@ -110,7 +113,8 @@ function selectorFromInput(raw: string | undefined): AuthCredentialSelector {
 }
 
 function inventoryIdentity(row: CredentialInventoryRecord): string | undefined {
-	return typeof row.identityLabel === "string" ? row.identityLabel : undefined;
+	if (typeof row.identityLabel !== "string") return undefined;
+	return safeAccountLabel(row.identityLabel) ?? undefined;
 }
 
 function formatCandidate(row: CredentialInventoryRecord): string {
@@ -216,14 +220,31 @@ function pinsFromCurrent(current: Readonly<RawSettings>): Record<string, string>
 
 async function writePersistentPin(
 	provider: string,
-	pin?: { storage: AuthStorage; target: OAuthPinTarget; credentialStoreIdentity: string },
+	pin?: { storage: AuthStorage; target: OAuthPinTarget; credentialStoreIdentity: string; canonicalSelector: string },
 ): Promise<void> {
-	const settings = await Settings.init();
 	const credentialStoreIdentity = pin?.credentialStoreIdentity;
+	if (
+		pin?.canonicalSelector.startsWith("id:") &&
+		credentialStoreIdentity?.startsWith("broker:") &&
+		parseBrokerCredentialStoreIncarnation(credentialStoreIdentity) === undefined
+	) {
+		throw new AccountsCommandError(
+			"Numeric persistent pins require a broker with a durable incarnation; no pin was written.",
+		);
+	}
+	const settings = await Settings.init();
 	await settings.commitAtomicBatchWithCurrent(current => {
 		// A removal can win after selector resolution. Recheck the exact row under
 		// the YAML writer lock so a reused email cannot retarget the pin.
-		if (pin) pin.storage.resolveOAuthPinTarget(provider, pin.target.canonicalSelector);
+		if (pin) {
+			const selector = parsePersistedCredentialSelector(pin.canonicalSelector);
+			if (
+				!selector ||
+				pin.storage.resolveOAuthPinTarget(provider, selector).credentialId !== pin.target.credentialId
+			) {
+				throw new AccountsCommandError("The selected account changed; no pin was written.");
+			}
+		}
 		const pins = pinsFromCurrent(current);
 		const existingStoreIdentity = parseCredentialStoreIdentity(asRecord(current.auth)?.credentialPinStoreIdentity);
 		if (
@@ -235,7 +256,7 @@ async function writePersistentPin(
 				if (pinnedSelector.startsWith("id:")) delete pins[pinnedProvider];
 			}
 		}
-		if (pin) pins[provider] = `id:${pin.target.credentialId}`;
+		if (pin) pins[provider] = pin.canonicalSelector;
 		else delete pins[provider];
 		const patches: SettingsAtomicPatch[] = [{ path: "auth.credentialPins", op: "set", value: pins }];
 		const hasNumericPins = Object.values(pins).some(value => value.startsWith("id:"));
@@ -288,15 +309,38 @@ async function runPin(
 		} catch (error) {
 			throw toAccountsCommandError(error) ?? error;
 		}
-		const canonicalSelector = `${target.canonicalSelector.kind}:${target.canonicalSelector.value}`;
+		const credentialStoreIdentity = storage.credentialStoreIdentity ?? startupAuth.credentialStoreIdentity;
+		const brokerLacksDurableIncarnation =
+			credentialStoreIdentity?.startsWith("broker:") === true &&
+			parseBrokerCredentialStoreIncarnation(credentialStoreIdentity) === undefined;
+		let canonicalSelector = `${target.canonicalSelector.kind}:${target.canonicalSelector.value}`;
+		if (target.credentialId < 0 || brokerLacksDurableIncarnation) {
+			const rows = storage.listCredentialInventory(resolveOAuthStorageProvider(provider));
+			const row = rows.find(row => row.id === target.credentialId);
+			const portable = row && portablePreferenceAccount(row, rows);
+			const identity = portable ? parsePreferenceAccount(portable) : undefined;
+			if (!identity || !parsePersistedCredentialSelector(`${identity.kind}:${identity.value}`)) {
+				throw new AccountsCommandError(
+					target.credentialId < 0
+						? "This fallback account has no unique portable identity; no pin was written."
+						: "This broker does not report a durable incarnation, so numeric row IDs cannot be pinned safely. Pin this account with a unique email, account:<id>, or org:<id> identity, or upgrade the broker to report an incarnation; no pin was written.",
+				);
+			}
+			canonicalSelector = `${identity.kind}:${identity.value}`;
+		}
 		await writePersistentPin(provider, {
 			storage,
 			target,
-			credentialStoreIdentity: startupAuth.credentialStoreIdentity,
+			canonicalSelector,
+			credentialStoreIdentity,
 		});
 		if (flags.json) writeJson({ ok: true, provider, selector: canonicalSelector });
-		else writeText([`Pinned ${provider} to ${canonicalSelector}.`]);
+		else writeText([`Pinned ${provider} to ${safeSelectorText(canonicalSelector)}.`]);
 	});
+}
+
+function safeSelectorText(value: string): string {
+	return safeAccountLabel(value) ?? JSON.stringify(value);
 }
 
 /**
@@ -456,8 +500,8 @@ async function runPrefer(
 function accountMatches(row: CredentialInventoryRecord, rawAccount: string): boolean {
 	const value = rawAccount.trim();
 	if (value.length === 0) return false;
-	if (/^[1-9]\d*$/.test(value) && row.id === Number(value)) return true;
-	if (/^id:[1-9]\d*$/i.test(value) && row.id === Number(value.slice(3))) return true;
+	const numeric = /^(?:id:)?(-?[1-9]\d*)$/i.exec(value);
+	if (numeric) return Number.isSafeInteger(row.id) && row.id === Number(numeric[1]);
 	// Labels carry the organization name, so a bare email matches every organization of that account.
 	if (row.email?.toLowerCase() === value.toLowerCase()) return true;
 	const identity = inventoryIdentity(row);
@@ -508,39 +552,77 @@ async function runLogout(providerArg: string | undefined, flags: AccountsCommand
 		throw new AccountsCommandError("Logout requires exactly one of --account <id|email> or --all.");
 	}
 	const startupAuth = await resolveStartupAuthConfig();
-	if (startupAuth.broker) {
-		throw new AccountsCommandError(
-			"`gjc accounts logout` only mutates local credentials. A broker/gateway is configured; run logout on the broker host with `gjc auth-broker` or unset the broker configuration. No credentials were removed.",
-		);
-	}
 	const storage = await discoverAuthStorage(getAgentDir(), startupAuth);
 	try {
 		const inventory = storage.listCredentialInventory(provider);
 		const targets = removalCandidates(inventory, storage.listCredentialRemovalTargets(provider));
+		if (startupAuth.broker && targets.length === 0) {
+			throw new AccountsCommandError(
+				"`gjc accounts logout` only mutates local credentials. A broker/gateway is configured; run logout on the broker host with `gjc auth-broker` or unset the broker configuration. No credentials were removed.",
+			);
+		}
 		const selected = flags.all ? targets : selectLogoutTargets(targets, flags.account ?? "");
 		if (selected.length !== 1 && !flags.all) throwLogoutResolutionError(provider, flags.account, targets);
 		if (selected.length === 0) throwLogoutResolutionError(provider, flags.account, targets);
-		const result = storage.removeAuthCredentialsHard(
-			provider,
-			selected.map(candidate => candidate.target),
-		);
-		if (result.kind !== "removed") {
-			throw new AccountsCommandError(
-				`Account inventory changed before logout; no credentials were removed. Retry and choose from current candidates (ids: ${result.currentIds.join(", ") || "none"}).`,
-			);
-		}
 		const settings = await Settings.init();
-		await clearPersistentPinForRemovedRows(settings, provider, inventory, result.ids, {
-			activeStoreIdentity: startupAuth.credentialStoreIdentity,
-		});
-		if (flags.json) writeJson({ ok: true, provider, removedIds: [...result.ids] });
-		else
-			writeText([
-				`Removed ${result.ids.length} stored credential${result.ids.length === 1 ? "" : "s"} from ${provider}.`,
-			]);
+		const rawPreviousPins = settings.get("auth.credentialPins");
+		const previousPinRecord = asRecord(rawPreviousPins);
+		const previousPin =
+			previousPinRecord && typeof previousPinRecord[provider] === "string" ? previousPinRecord[provider] : undefined;
+		const previousPinStoreIdentity = settings.get("auth.credentialPinStoreIdentity");
+		const pinCleared = await clearPersistentPinForRemovedRows(
+			settings,
+			provider,
+			inventory,
+			selected.map(candidate => candidate.target.id),
+			{
+				activeStoreIdentity: storage.credentialStoreIdentity ?? startupAuth.credentialStoreIdentity,
+			},
+		);
+		try {
+			const result = storage.removeAuthCredentialsHard(
+				provider,
+				selected.map(candidate => candidate.target),
+			);
+			if (result.kind !== "removed") {
+				throw new AccountsCommandError(
+					`Account inventory changed before logout; no credentials were removed. Retry and choose from current candidates (ids: ${result.currentIds.join(", ") || "none"}).`,
+				);
+			}
+			if (flags.json) writeJson({ ok: true, provider, removedIds: [...result.ids] });
+			else
+				writeText([
+					`Removed ${result.ids.length} stored credential${result.ids.length === 1 ? "" : "s"} from ${provider}.`,
+				]);
+		} catch (error) {
+			if (pinCleared) {
+				await restorePersistentPin(settings, provider, previousPin, previousPinStoreIdentity);
+			}
+			throw error;
+		}
 	} finally {
 		storage.close();
 	}
+}
+
+async function restorePersistentPin(
+	settings: Settings,
+	provider: string,
+	previousPin: string | undefined,
+	previousStoreIdentity: string | undefined,
+): Promise<void> {
+	await settings.commitAtomicBatchWithCurrent(current => {
+		const pins = pinsFromCurrent(current);
+		if (previousPin === undefined) delete pins[provider];
+		else pins[provider] = previousPin;
+		const patches: SettingsAtomicPatch[] = [{ path: "auth.credentialPins", op: "set", value: pins }];
+		if (previousStoreIdentity === undefined) {
+			patches.push({ path: "auth.credentialPinStoreIdentity", op: "unset" });
+		} else {
+			patches.push({ path: "auth.credentialPinStoreIdentity", op: "set", value: previousStoreIdentity });
+		}
+		return patches;
+	});
 }
 
 function writeJsonFailure(error: unknown): void {
