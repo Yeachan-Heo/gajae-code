@@ -7,6 +7,7 @@ export type DesktopMcpErrorCode =
 	| "disposed"
 	| "stale_session"
 	| "session_transitioning"
+	| "live_session"
 	| "stale_connection"
 	| "not_found"
 	| "stale_target"

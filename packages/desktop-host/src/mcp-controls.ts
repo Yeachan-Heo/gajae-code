@@ -2,6 +2,7 @@ import {
 	type ActivityControls,
 	type CreateAgentSessionResult,
 	createActivityControls,
+	SessionHeldError,
 } from "@gajae-code/coding-agent/sdk";
 import { redactCrashSecrets } from "@gajae-code/utils/crash-redaction";
 import type {
@@ -22,6 +23,7 @@ const REASONS: Record<DesktopMcpErrorCode, string> = {
 	disposed: "MCP controls or their session have been disposed.",
 	stale_session: "The session has changed; reopen MCP controls.",
 	session_transitioning: "The session is transitioning; retry after it settles.",
+	live_session: "Another process holds this session for writing. Only one process can write a session at a time.",
 	stale_connection: "The connection has changed; reopen MCP controls.",
 	not_found: "This MCP reference is unknown or has expired.",
 	stale_target: "The MCP server binding has changed; refresh its reference.",
@@ -33,8 +35,11 @@ const REASONS: Record<DesktopMcpErrorCode, string> = {
 };
 
 export class DesktopMcpError extends Error {
-	constructor(readonly code: DesktopMcpErrorCode) {
-		super(REASONS[code]);
+	constructor(
+		readonly code: DesktopMcpErrorCode,
+		options?: ErrorOptions,
+	) {
+		super(REASONS[code], options);
 		this.name = "DesktopMcpError";
 	}
 }
@@ -90,6 +95,9 @@ function action(value: unknown): DesktopMcpAction {
 /** Only an explicit allowlist of public SDK codes may cross the host boundary. */
 function failure(error: unknown): DesktopMcpError {
 	if (error instanceof DesktopMcpError) return error;
+	// A session another process holds for writing: keep the SDK refusal as the cause so the host
+	// marks the conversation held, and answer with the public `live_session` code.
+	if (error instanceof SessionHeldError) return new DesktopMcpError("live_session", { cause: error });
 	const descriptor = error && typeof error === "object" ? Object.getOwnPropertyDescriptor(error, "code") : undefined;
 	const code: unknown = descriptor && "value" in descriptor ? descriptor.value : undefined;
 	switch (code) {
@@ -104,6 +112,9 @@ function failure(error: unknown): DesktopMcpError {
 		case "unavailable":
 		case "unknown_effect":
 			return new DesktopMcpError(code);
+		case "live_session":
+		case "session_held":
+			return new DesktopMcpError("live_session");
 		default:
 			return new DesktopMcpError("backend_failure");
 	}
