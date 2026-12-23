@@ -371,7 +371,12 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 	) {
 		redacted = redactYamlBlockScalars(redacted, rules);
 	}
-	if (rules !== V1_CREDENTIAL_REDACTION_RULES && hasCredentialKeyWord && hasColon && redacted.includes("\n")) {
+	if (
+		rules !== V1_CREDENTIAL_REDACTION_RULES &&
+		hasCredentialKeyWord &&
+		hasKeyValueSeparator &&
+		redacted.includes("\n")
+	) {
 		redacted = redactFoldedHeaders(redactMultilineQuotedCredentials(redacted, rules), rules);
 	}
 	if (redacted.length >= 14 && AUTH_SCHEME_CANDIDATE_PATTERN.test(redacted)) {
@@ -573,36 +578,206 @@ function redactSourceCredentials(content: string): string {
 }
 
 /** Scan credential values independently in each projected side before line-bounded rules. */
+const MULTILINE_DIAGNOSTIC_BOUNDARY_PATTERN =
+	/^\s*(?:[A-Za-z_][A-Za-z0-9_.-]*\s*(?::|=(?!=)(?=[ \t]*\S))|(?:at|stack)\s|[A-Za-z_$][\w$]*Error:)/u;
+const MULTILINE_STACK_DIAGNOSTIC_PATTERN = /^\s*(?:at|stack)\s/u;
+interface MultilineScanLine {
+	readonly start: number;
+	readonly end: number;
+	readonly stackDiagnostic: boolean;
+	readonly diagnosticLine: boolean;
+	readonly credentialAssignment: boolean;
+}
+
+interface MultilineQuoteScan {
+	readonly first: number;
+	readonly last: number;
+	readonly count: number;
+}
+
 function redactMultilineQuotedCredentials(text: string, rules: CredentialRedactionRules): string {
+	const credentialAssignmentLinePatterns = [
+		new RegExp(`^\\s*${rules.assignmentPrefix}(["'\x60])`, "i"),
+		new RegExp(`^\\s*${rules.camelAssignmentPrefix}(["'\x60])`),
+	];
 	for (const prefix of [rules.assignmentPrefix, rules.camelAssignmentPrefix]) {
 		const pattern = new RegExp(`${prefix}(["'\x60])`, prefix === rules.assignmentPrefix ? "gi" : "g");
+		const lineStarts: number[] = [0];
+		for (let newline = text.indexOf("\n"); newline !== -1; newline = text.indexOf("\n", newline + 1)) {
+			lineStarts.push(newline + 1);
+		}
+		const lineInfoCache: (MultilineScanLine | undefined)[] = new Array(lineStarts.length);
+		const getLine = (index: number): MultilineScanLine => {
+			const cached = lineInfoCache[index];
+			if (cached) return cached;
+			const start = lineStarts[index]!;
+			const nextStart = lineStarts[index + 1];
+			const end = nextStart === undefined ? text.length : nextStart - 1;
+			const lineText = text.slice(start, end);
+			const stackDiagnostic = MULTILINE_STACK_DIAGNOSTIC_PATTERN.test(lineText);
+			const credentialAssignment = credentialAssignmentLinePatterns.some(pattern => pattern.test(lineText));
+			const info: MultilineScanLine = {
+				start,
+				end,
+				stackDiagnostic,
+				diagnosticLine: stackDiagnostic || MULTILINE_DIAGNOSTIC_BOUNDARY_PATTERN.test(lineText),
+				credentialAssignment,
+			};
+			lineInfoCache[index] = info;
+			return info;
+		};
+		const quoteScansByChar = new Map<string, (MultilineQuoteScan | undefined)[]>();
+		const getQuoteScan = (lineIndex: number, quote: string): MultilineQuoteScan => {
+			let scans = quoteScansByChar.get(quote);
+			if (!scans) {
+				scans = new Array(lineStarts.length);
+				quoteScansByChar.set(quote, scans);
+			}
+			const cached = scans[lineIndex];
+			if (cached) return cached;
+			const line = getLine(lineIndex);
+			let first = -1;
+			let last = -1;
+			let count = 0;
+			for (let index = line.start; index < line.end; index += 1) {
+				if (text[index] === "\\") {
+					index += 1;
+					continue;
+				}
+				if (text[index] === quote) {
+					if (first === -1) first = index;
+					last = index;
+					count += 1;
+				}
+			}
+			const scan: MultilineQuoteScan = { first, last, count };
+			scans[lineIndex] = scan;
+			return scan;
+		};
+		const findUnescapedQuote = (source: string, quote: string, from: number): number => {
+			for (let index = from; index < source.length; index += 1) {
+				if (source[index] === "\\") {
+					index += 1;
+					continue;
+				}
+				if (source[index] === quote) return index;
+			}
+			return -1;
+		};
+		const closingPositionOnAssignmentLine = (line: MultilineScanLine, quote: string): number => {
+			const lineText = text.slice(line.start, line.end);
+			let nestedOpen = -1;
+			for (const assignmentPattern of credentialAssignmentLinePatterns) {
+				const match = assignmentPattern.exec(lineText);
+				if (match) {
+					nestedOpen = match[0].length - 1;
+					break;
+				}
+			}
+			if (nestedOpen === -1) return -1;
+			const nestedClose = findUnescapedQuote(lineText, lineText[nestedOpen]!, nestedOpen + 1);
+			if (nestedClose === -1) return -1;
+			// Skip the nested assignment's own quoted value before looking for an
+			// unpaired outer quote in the remainder of the line.
+			const outerClose = findUnescapedQuote(lineText, quote, nestedClose + 1);
+			return outerClose === -1 ? -1 : line.start + outerClose;
+		};
+		const closingPositionOnLine = (lineIndex: number, quote: string): number => {
+			const line = getLine(lineIndex);
+			if (line.credentialAssignment) return closingPositionOnAssignmentLine(line, quote);
+			const scan = getQuoteScan(lineIndex, quote);
+			if (line.stackDiagnostic) {
+				// A balanced quoted literal on a stack/at line is unrelated diagnostic text;
+				// an unmatched quote closes a credential ending on that line.
+				if (scan.count >= 2 && scan.count % 2 === 0) return -1;
+				return scan.count > 0 ? scan.first : -1;
+			}
+			if (line.diagnosticLine) {
+				// Earlier quotes on a field-like line may be interior quotes in the
+				// credential; the last unescaped quote on the line closes it.
+				return scan.last;
+			}
+			return scan.first;
+		};
+		const nextClosingByQuote = new Map<string, number[]>();
+		const findNextClosingLine = (fromLine: number, quote: string): number => {
+			if (fromLine >= lineStarts.length) return -1;
+			let nextLines = nextClosingByQuote.get(quote);
+			if (!nextLines) {
+				nextLines = new Array<number>(lineStarts.length);
+				let next = -1;
+				for (let index = lineStarts.length - 1; index >= 0; index -= 1) {
+					if (closingPositionOnLine(index, quote) !== -1) next = index;
+					nextLines[index] = next;
+				}
+				nextClosingByQuote.set(quote, nextLines);
+			}
+			return nextLines[fromLine] ?? -1;
+		};
+		const findLineIndex = (position: number): number => {
+			let low = 0;
+			let high = lineStarts.length - 1;
+			while (low < high) {
+				const mid = (low + high + 1) >> 1;
+				if (lineStarts[mid]! <= position) low = mid;
+				else high = mid - 1;
+			}
+			return low;
+		};
 		let output = "";
 		let copied = 0;
 		for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
 			const start = pattern.lastIndex;
 			const quote = match[2];
-			let end = start;
-			for (; end < text.length; end++) {
-				if (text[end] === "\\") {
-					end++;
+			const startLine = findLineIndex(start);
+			const startLineInfo = getLine(startLine);
+			let sameLineClose = -1;
+			for (let index = start; index < startLineInfo.end; index += 1) {
+				if (text[index] === "\\") {
+					index += 1;
 					continue;
 				}
-				if (text[end] === quote) break;
+				if (text[index] === quote) {
+					sameLineClose = index;
+					break;
+				}
 			}
-			const value = text.slice(start, end);
-			// Redact every multiline value through its boundary, including an unterminated
-			// quote and a closed value followed by a suffix expression. The closing quote
-			// and any suffix stay untouched because `copied` resumes at `end`.
-			if (value.includes("\n")) {
-				output +=
-					text.slice(copied, start) +
-					value
-						.split("\n")
-						.map(() => "«redacted»")
-						.join("\n");
+			if (sameLineClose !== -1) {
+				// Single-line values stay with the line-bounded rules.
+				pattern.lastIndex = start;
+				continue;
+			}
+			const closingLine = findNextClosingLine(startLine + 1, quote);
+			if (closingLine !== -1) {
+				const end = closingPositionOnLine(closingLine, quote);
+				const maskedValue = text
+					.slice(start, end)
+					.split("\n")
+					.map(() => "«redacted»")
+					.join("\n");
+				output += text.slice(copied, start) + maskedValue;
 				copied = end;
+				pattern.lastIndex = Math.min(end + 1, text.length);
+				continue;
 			}
-			pattern.lastIndex = Math.min(end + 1, text.length);
+			// No closing quote on a later line. An unterminated value with no physical
+			// newline stays with the line-bounded rules.
+			if (text.indexOf("\n", start) === -1) {
+				pattern.lastIndex = start;
+				continue;
+			}
+			// There is no closing delimiter in the remaining text. Diagnostic-looking
+			// lines are still attacker-controlled content inside the quoted value, so
+			// keep the ambiguous tail masked through EOF.
+			const end = text.length;
+			const maskedValue = text
+				.slice(start, end)
+				.split("\n")
+				.map(() => "«redacted»")
+				.join("\n");
+			output += text.slice(copied, start) + maskedValue;
+			copied = end;
+			pattern.lastIndex = end;
 		}
 		if (copied > 0) text = output + text.slice(copied);
 	}
