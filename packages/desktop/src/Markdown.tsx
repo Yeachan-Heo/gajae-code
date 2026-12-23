@@ -7,6 +7,12 @@ import { t } from "./i18n";
 
 const markdown = new Marked({ gfm: true, breaks: false });
 
+/** Bidi formatting controls can visually disguise code from what copy/paste yields. */
+const BIDI_CONTROLS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+export function sanitizeMarkdownCode(text: string): string {
+	return text.replace(BIDI_CONTROLS, "");
+}
+
 function safeLink(href: string): boolean {
 	// Reject control characters and whitespace rather than letting the browser normalize them into a scheme.
 	if (/[\s\u0000-\u001f\u007f\\]/u.test(href)) return false;
@@ -52,10 +58,11 @@ function MarkdownLink({ href, title, children }: { href: string; title?: string;
 
 function CodeBlock({ token, code }: { token: Tokens.Code; code: string }) {
 	const [status, setStatus] = useState<"idle" | "copied" | "failed">("idle");
-	const language = token.lang?.split(/\s+/u)[0] || t("support.markdownPlainText");
+	const safeCode = sanitizeMarkdownCode(code);
+	const language = sanitizeMarkdownCode(token.lang?.split(/\s+/u)[0] || t("support.markdownPlainText"));
 	async function copy() {
 		try {
-			await navigator.clipboard.writeText(code);
+			await navigator.clipboard.writeText(safeCode);
 			setStatus("copied");
 		} catch {
 			setStatus("failed");
@@ -84,7 +91,7 @@ function CodeBlock({ token, code }: { token: Tokens.Code; code: string }) {
 				</span>
 			</div>
 			<pre className="markdown-code-content">
-				<code>{code}</code>
+				<code>{safeCode}</code>
 			</pre>
 		</div>
 	);
@@ -180,7 +187,7 @@ function renderToken(input: Token): ReactNode {
 		case "del":
 			return <del>{renderTokens(token.tokens)}</del>;
 		case "codespan":
-			return <code>{token.text}</code>;
+			return <code>{sanitizeMarkdownCode(token.text)}</code>;
 		case "br":
 			return <br />;
 		case "link":

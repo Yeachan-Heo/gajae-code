@@ -802,6 +802,34 @@ describe("desktop message projection", () => {
 		expect(redactions).toBe(2);
 	});
 
+	test("withholds known-credential prefixes from streaming assistant text", () => {
+		const secret = "sk-stream-secret-0123456789";
+		const redact = (value: string) => value.replaceAll(secret, "[redacted]");
+		const single = { role: "assistant", content: [{ type: "text", text: `before ${secret.slice(0, 12)}` }] };
+		const projected = projectMessages([single], redact, 500_000, {
+			sessionGeneration: 1,
+			secrets: new Set([secret]),
+			streamingMessage: single,
+		});
+		expect(projected[0]?.text).toBe("before ");
+
+		const multilineSecret = "sk-multiline-secret\nnext-part";
+		const across = {
+			role: "assistant",
+			content: [
+				{ type: "text", text: "before sk-multiline-secret" },
+				{ type: "text", text: "next" },
+			],
+		};
+		const blocks = projectMessages([across], redact, 500_000, {
+			sessionGeneration: 1,
+			secrets: new Set([multilineSecret]),
+			streamingMessage: across,
+		});
+		expect(blocks[0]?.text).toBe("before ");
+		expect(JSON.stringify(blocks)).not.toContain("sk-multiline");
+	});
+
 	test("never caches streaming or incomplete assistant redactions", () => {
 		const text = `secret-token ${"x".repeat(70_000)}`;
 		const secrets = new Set(["secret-token"]);

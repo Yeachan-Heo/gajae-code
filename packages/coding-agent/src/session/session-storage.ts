@@ -2812,6 +2812,86 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		}
 	}
 	/**
+	 * Delete one transcript only when its header still names `expectedSessionId`, binding both the
+	 * header check and the unlink to the exact file identity observed. A replacement transcript and
+	 * its artifacts are preserved.
+	 */
+	async deleteSessionWithArtifactsExact(sessionPath: string, expectedSessionId: string): Promise<void> {
+		let snapshot: SessionStorageSnapshot;
+		try {
+			snapshot = this.readSnapshotSync(sessionPath);
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException)?.code;
+			if (code === "ENOENT") {
+				await fs.promises.rm(sessionPath.slice(0, -6), { recursive: true, force: true });
+				return;
+			}
+			throw new SessionDeleteVerificationError(
+				code === "ELOOP" || code === "SYMLINK" ? "symlink" : "stat",
+				"Transcript could not be opened or read",
+				{ cause: toError(err) },
+			);
+		}
+		const header = parseFirstJsonlLine(snapshot.bytes);
+		if (!header) throw new SessionDeleteVerificationError("header", "Transcript header is missing or unreadable");
+		if (header.type !== "session" || typeof header.id !== "string")
+			throw new SessionDeleteVerificationError("header", "Transcript header is not a valid session header");
+		if (header.id !== expectedSessionId)
+			throw new SessionDeleteVerificationError("identity", "Transcript header id does not match authorization");
+		if (snapshot.stat.nlink === undefined || snapshot.stat.nlink !== 1n)
+			throw new SessionDeleteVerificationError(
+				"identity",
+				"Single-link transcript authority is required for exact deletion",
+			);
+		const digest = createHash("sha256").update(snapshot.bytes).digest("hex");
+		const parentIdentity = this.#directoryIdentity(path.dirname(sessionPath));
+		this.#assertPathMatchesSnapshot(sessionPath, snapshot);
+		const artifactsDir = sessionPath.slice(0, -6);
+		let artifactsTree: NativeDirectoryTreeSnapshot | undefined;
+		try {
+			const ignored = fs.lstatSync(artifactsDir, { bigint: true });
+			if (ignored.isSymbolicLink() || !ignored.isDirectory())
+				throw new SessionDeleteVerificationError("artifacts", "Artifact path exists but is not a directory");
+			artifactsTree = snapshotDirectoryTree(artifactsDir);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+				if (error instanceof SessionDeleteVerificationError) throw error;
+				throw new SessionDeleteVerificationError("artifacts", "Artifact directory could not be inspected", {
+					cause: toError(error),
+				});
+			}
+		}
+		const deletion = nativeExactUnlink(sessionPath, {
+			dev: snapshot.stat.dev,
+			ino: snapshot.stat.ino,
+			nlink: snapshot.stat.nlink,
+			size: BigInt(snapshot.stat.size),
+			mtimeNs: snapshot.stat.mtimeNs,
+			parentDev: parentIdentity.dev,
+			parentIno: parentIdentity.ino,
+			sha256: digest,
+			quarantineName: `.gjc-delete-${randomUUID()}.jsonl`,
+		});
+		if (!deletion.ok && !transcriptDeletionTerminal(deletion)) throw exactUnlinkFailure(deletion);
+		if (artifactsTree) {
+			const removal = removeDirectoryTreeExact(artifactsDir, artifactsTree, {
+				dev: parentIdentity.dev,
+				ino: parentIdentity.ino,
+			});
+			if (!removal.ok)
+				throw new SessionDeleteVerificationError("artifacts", `Exact artifact removal rejected: ${removal.code}`);
+		}
+		for (const candidate of this.listFilesSync(path.dirname(sessionPath), `${path.basename(sessionPath)}.spill.*`)) {
+			if (candidate.startsWith(`${sessionPath}.spill.`) && isDerivedSessionMemoryFile(candidate)) {
+				try {
+					await this.unlink(candidate);
+				} catch (error) {
+					if (!isEnoent(error)) throw error;
+				}
+			}
+		}
+	}
+	/**
 	 * Verified hard delete bound to exact identity evidence. Artifact directory first,
 	 * revalidate, transcript last. Partial deletion returns typed cleanup_pending
 	 * evidence; identity/symlink/containment/header/cwd mismatch throws.

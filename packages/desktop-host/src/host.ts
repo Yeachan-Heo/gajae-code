@@ -54,6 +54,7 @@ import {
 	type SdkPreferenceOutcome,
 	SdkRevisionError,
 	type SdkSessionView,
+	SessionDeleteVerificationError,
 	type SessionHandoverCheck,
 	SessionHeldError,
 	type SessionOwnerClaim,
@@ -61,6 +62,7 @@ import {
 	type SettingCatalogItem,
 	Settings,
 	type SlashCommandRuntime,
+	safeManagedCandidateSessionId,
 	sdkEndpointAttachedClients,
 	sessionOwnerHolderPhrase,
 	setSessionOwnershipNoticeSink,
@@ -630,6 +632,19 @@ function heldRefusal(error: unknown): SessionHeldError | undefined {
 	const cause = error instanceof Error ? error.cause : undefined;
 	return cause instanceof SessionHeldError ? cause : undefined;
 }
+/** The transcript at the delete path no longer names the session the catalog row expects. */
+function identityRefusal(error: unknown): SessionDeleteVerificationError | undefined {
+	if (error instanceof SessionDeleteVerificationError && error.kind === "identity") return error;
+	const cause = error instanceof Error ? error.cause : undefined;
+	return cause instanceof SessionDeleteVerificationError && cause.kind === "identity" ? cause : undefined;
+}
+/** Validate an SDK transcript id using the SDK's own safe managed-session contract. */
+function sdkSessionId(value: Record<string, unknown>, key: string): string {
+	const raw = requiredString(value, key, 128);
+	const checked = safeManagedCandidateSessionId(raw);
+	if (checked === undefined) throw new Error(`Invalid ${key}`);
+	return checked;
+}
 /** The Host whose sink receives the SDK's process-wide ownership notice; a later Host takes it over. */
 let noticeSinkOwner: object | undefined;
 /** A write refused because another gjc process held the transcript's write lock past the wait. */
@@ -944,6 +959,7 @@ export class DesktopHost {
 	#projectLocks = new Map<string, Promise<unknown>>();
 	#questions = new Map<string, PendingQuestion>();
 	#auth?: AuthStorage;
+	#unsubscribeAuth?: () => void;
 	#control?: EmbeddedAgentSessionResult;
 	#authorization?: AuthorizationControls;
 	#providerSetup?: ProviderSetupControls;
@@ -969,6 +985,8 @@ export class DesktopHost {
 	#deliveryObservers = new Set<Promise<void>>();
 	#deliveryFailures: unknown[] = [];
 	#secrets = new Set<string>();
+	#secretEpoch = 0;
+	#credentialsPendingPublish = false;
 
 	constructor(options: HostOptions) {
 		this.#dataDir = path.resolve(options.dataDir ?? desktopDataDir());
@@ -1087,11 +1105,21 @@ export class DesktopHost {
 					...(item.closed === true ? { closed: true } : {}),
 				};
 			});
+			const legacyRowIds = new Map<string, SavedSession>();
 			const sessions = catalog.sessions.map(value => {
 				const item = record(value);
 				if (!item || typeof item.starred !== "boolean") throw new Error("Invalid desktop session");
+				const rawId = requiredString(item, "id", 128);
+				let rowId: string;
+				let legacySessionId: string | undefined;
+				if (ID.test(rawId)) rowId = rawId;
+				else {
+					legacySessionId = safeManagedCandidateSessionId(rawId);
+					if (legacySessionId === undefined) throw new Error("Invalid id");
+					rowId = crypto.randomUUID();
+				}
 				const session: SavedSession = {
-					id: identifier(item, "id"),
+					id: rowId,
 					projectId: identifier(item, "projectId"),
 					title: requiredString(item, "title", 200),
 					starred: item.starred,
@@ -1116,7 +1144,8 @@ export class DesktopHost {
 						throw new Error("Invalid managed session reference");
 					session.managed = true;
 				}
-				if (item.sessionId !== undefined) session.sessionId = identifier(item, "sessionId");
+				if (item.sessionId !== undefined) session.sessionId = sdkSessionId(item, "sessionId");
+				else if (legacySessionId !== undefined) session.sessionId = legacySessionId;
 				if (item.scope !== undefined) {
 					if (item.scope !== "desktop" && item.scope !== "managed") throw new Error("Invalid session scope");
 					session.scope = item.scope;
@@ -1133,7 +1162,7 @@ export class DesktopHost {
 					const view = record(item.view);
 					if (!view || Object.keys(view).length !== 2 || session.managed || !session.file || !session.sessionId)
 						throw new Error("Invalid saved session view");
-					const sessionId = identifier(view, "sessionId");
+					const sessionId = sdkSessionId(view, "sessionId");
 					if (sessionId !== session.sessionId)
 						throw new Error("Saved session view identity does not match transcript");
 					session.view = {
@@ -1148,6 +1177,7 @@ export class DesktopHost {
 				}
 				// An earlier build's `disconnected` flag and `leftoverOwner` note are not read: who holds a
 				// conversation now comes from its claim, and a released one opens again when selected.
+				if (legacySessionId !== undefined) legacyRowIds.set(legacySessionId, session);
 				return session;
 			});
 			if (
@@ -1158,7 +1188,8 @@ export class DesktopHost {
 			const released = catalog.released;
 			if (
 				released !== undefined &&
-				(!Array.isArray(released) || released.some(id => typeof id !== "string" || !ID.test(id)))
+				(!Array.isArray(released) ||
+					released.some(id => typeof id !== "string" || safeManagedCandidateSessionId(id) === undefined))
 			)
 				throw new Error("Invalid desktop catalog");
 			const pendingDeletes = catalog.pendingDeletes;
@@ -1168,13 +1199,21 @@ export class DesktopHost {
 				parsedPendingDeletes = pendingDeletes.map(value => {
 					const item = record(value);
 					if (!item) throw new Error("Invalid desktop catalog");
+					const rawId = requiredString(item, "id", 128);
+					const legacy = legacyRowIds.get(rawId);
+					const id = ID.test(rawId) ? rawId : legacy ? legacy.id : crypto.randomUUID();
+					const fallbackSessionId = legacy ? this.#transcriptIdentity(legacy) : undefined;
 					const scope = item.scope === "desktop" || item.scope === "managed" ? item.scope : undefined;
 					if (item.scope !== undefined && scope === undefined) throw new Error("Invalid desktop catalog");
 					const deletion: PendingSessionDeletion = {
-						id: identifier(item, "id"),
+						id,
 						file: requiredString(item, "file"),
 						...(scope === undefined ? {} : { scope }),
-						...(item.sessionId === undefined ? {} : { sessionId: identifier(item, "sessionId") }),
+						...(item.sessionId === undefined
+							? fallbackSessionId === undefined
+								? {}
+								: { sessionId: fallbackSessionId }
+							: { sessionId: sdkSessionId(item, "sessionId") }),
 						...(item.transcriptFingerprint === undefined
 							? {}
 							: { transcriptFingerprint: requiredString(item, "transcriptFingerprint", 256) }),
@@ -1202,6 +1241,12 @@ export class DesktopHost {
 		this.#settings = this.#control.session.settings;
 		this.#registry = this.#control.session.modelRegistry;
 		this.#auth = this.#registry.authStorage;
+		this.#unsubscribeAuth = this.#auth.onGenerationChanged(() => {
+			// A normal OAuth refresh or config-key update rotates the key without going through a
+			// desktop command. Learn it synchronously before provider output can contain it, but
+			// do not publish from inside AuthStorage's notification.
+			this.#rememberCredentials(false);
+		});
 		this.#authorization = new AuthorizationControls(this.#control.session);
 		this.#providerSetup = new ProviderSetupControls(this.#control.session);
 		this.#rememberCredentials();
@@ -1252,17 +1297,10 @@ export class DesktopHost {
 		return getEmbeddedAvailableModels(session);
 	}
 	#credentialSecrets(): Array<string | undefined> {
-		const values: Array<string | undefined> = [];
-		for (const entries of Object.values(this.#auth!.getAll())) {
-			for (const credential of Array.isArray(entries) ? entries : [entries]) {
-				if (credential.type === "api_key") values.push(credential.key);
-				if (credential.type === "oauth") values.push(credential.access, credential.refresh);
-			}
-		}
-		return values;
+		return this.#auth!.collectSecretValues();
 	}
-	#rememberCredentials(): boolean {
-		return this.#rememberSecrets(this.#credentialSecrets());
+	#rememberCredentials(publish = true): boolean {
+		return this.#rememberSecrets(this.#credentialSecrets(), publish);
 	}
 	/**
 	 * Every redaction (errors, transcripts, streams) masks the values registered here. Keyless local
@@ -1272,7 +1310,7 @@ export class DesktopHost {
 	 * bounded far below that. Registers one credential set before publishing a single redacted
 	 * generation, and invalidates active operator streams that projected the old secret set.
 	 */
-	#rememberSecrets(values: readonly (string | undefined)[]): boolean {
+	#rememberSecrets(values: readonly (string | undefined)[], publish = true): boolean {
 		let added = false;
 		for (const value of values) {
 			if (!value || !value.trim() || value.length > MAX_REDACTED_SECRET_LENGTH) continue;
@@ -1281,9 +1319,24 @@ export class DesktopHost {
 			this.#secrets.add(value);
 			added = true;
 		}
-		if (!added) return false;
-		this.#invalidateAnswerStores();
-		for (const live of this.#live.values()) live.operator?.invalidateRedaction();
+		if (!added && (!publish || !this.#credentialsPendingPublish)) return false;
+		if (added) {
+			this.#secretEpoch += 1;
+			this.#invalidateAnswerStores();
+			for (const live of this.#live.values()) live.operator?.invalidateRedaction();
+		}
+		if (!publish) {
+			this.#credentialsPendingPublish = true;
+			return false;
+		}
+		const shouldPublish = added || this.#credentialsPendingPublish;
+		this.#credentialsPendingPublish = false;
+		if (!shouldPublish) return false;
+		if (!added) {
+			this.#secretEpoch += 1;
+			this.#invalidateAnswerStores();
+			for (const live of this.#live.values()) live.operator?.invalidateRedaction();
+		}
 		// Revoke already displayed text even if credential persistence later fails.
 		if (this.#closed || (!this.#live.size && !this.#readOnly.size)) return false;
 		this.#publishSnapshot();
@@ -1611,8 +1664,8 @@ export class DesktopHost {
 	#answerStore(owner: LiveSession | ReadOnlyView, sessionId: string, history = false): AssistantBodies {
 		const cache = history ? this.#historyAnswers : this.#answers;
 		let store = cache.get(owner);
-		if (!store || store.secretEpoch !== this.#secrets.size) {
-			store = new AssistantBodies(sessionId, this.#secrets.size);
+		if (!store || store.secretEpoch !== this.#secretEpoch) {
+			store = new AssistantBodies(sessionId, this.#secretEpoch);
 			cache.set(owner, store);
 		}
 		return store;
@@ -1804,7 +1857,7 @@ export class DesktopHost {
 			thinking: projectDesktopThinking(live?.sdk),
 			operatorRunning: live?.operator?.isBusy() ?? false,
 			controlGeneration: live?.sdk.sessionLifecycle.generation ?? null,
-			secretEpoch: this.#secrets.size,
+			secretEpoch: this.#secretEpoch,
 			...(live ? { writerId: live.writerId } : {}),
 			...(live ? { promptEditing: true as const } : {}),
 			imageInput: live
@@ -2206,8 +2259,11 @@ export class DesktopHost {
 	 * the SDK's own contract, which verifies identity and refuses a stale path instead of
 	 * unlinking whatever now sits at that name.
 	 */
-	async #deleteTranscript(file: string, scope?: SessionScope): Promise<void> {
-		await deleteEmbeddedSession(this.#sessionPath(file, scope), deleteOptions(scope));
+	async #deleteTranscript(file: string, scope?: SessionScope, expectedSessionId?: string): Promise<void> {
+		await deleteEmbeddedSession(this.#sessionPath(file, scope), {
+			...deleteOptions(scope),
+			...(expectedSessionId === undefined ? {} : { expectedSessionId }),
+		});
 	}
 	/** A catalog row whose transcript was removed by another surface. */
 	async #transcriptMissing(metadata: SavedSession): Promise<boolean> {
@@ -2230,13 +2286,15 @@ export class DesktopHost {
 		if (!project) return "unlisted";
 		let file: string | undefined;
 		let outside = false;
+		let listedId: string | undefined;
 		try {
 			const { managed } = await listEmbeddedProjectSessions({
 				cwd: project.path,
 				agentDir: this.agentDir,
 				directory: path.join(this.dataDir, "sessions", project.id),
 			});
-			const listed = managed.find(session => session.id === metadata.id);
+			const listed = managed.find(session => session.id === this.#transcriptIdentity(metadata));
+			listedId = listed?.id;
 			// As in discovery: the header must name this exact workspace directory, by the same test
 			// the SDK applies when it opens the transcript.
 			const inProject = !!listed?.cwd && pathIdentityKey(listed.cwd) === pathIdentityKey(project.path);
@@ -2253,7 +2311,7 @@ export class DesktopHost {
 			this.#noteUnplaced(metadata, outside ? "outside" : "missing");
 			return outside ? "outside" : "unlisted";
 		}
-		const undo = this.#applyPlacement(metadata, file);
+		const undo = this.#applyPlacement(metadata, file, listedId ?? this.#transcriptIdentity(metadata) ?? metadata.id);
 		try {
 			await this.#save();
 		} catch (error) {
@@ -2273,6 +2331,19 @@ export class DesktopHost {
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 			throw error;
+		}
+	}
+	async #transcriptSessionId(file: string, scope?: SessionScope): Promise<string | undefined> {
+		try {
+			const contents = await Bun.file(this.#sessionPath(file, scope))
+				.slice(0, 64 * 1024)
+				.text();
+			const newline = contents.indexOf("\n");
+			if (newline < 0) return undefined;
+			const header = record(JSON.parse(contents.slice(0, newline)));
+			return header?.type === "session" && typeof header.id === "string" ? header.id : undefined;
+		} catch {
+			return undefined;
 		}
 	}
 	async #addPendingDeletion(metadata: SavedSession): Promise<{ deletion: PendingSessionDeletion; added: boolean }> {
@@ -2306,6 +2377,16 @@ export class DesktopHost {
 		const rest = pending.filter(item => item !== deletion && item.id !== deletion.id);
 		if (rest.length) this.#catalog.pendingDeletes = rest;
 		else delete this.#catalog.pendingDeletes;
+	}
+	/** The delete path was replaced by another conversation: drop only the stale row/intent. */
+	#discardStaleDeletion(metadata: SavedSession | undefined, deletion: PendingSessionDeletion): void {
+		this.#removePendingDeletion(deletion);
+		if (metadata) {
+			this.#catalog.sessions = this.#catalog.sessions.filter(item => item !== metadata);
+			this.#historyRefs.delete(metadata.id);
+		}
+		if (deletion.sessionId) this.#heldTranscripts.delete(deletion.sessionId);
+		this.#heldTranscripts.delete(path.resolve(this.#sessionPath(deletion.file, deletion.scope)));
 	}
 	#rememberDeletedTranscript(deletion: PendingSessionDeletion): void {
 		if (deletion.sessionId) this.#heldTranscripts.add(deletion.sessionId);
@@ -2344,18 +2425,38 @@ export class DesktopHost {
 				continue;
 			}
 			if (currentFingerprint !== undefined && currentFingerprint !== deletion.transcriptFingerprint) {
-				console.error("Desktop refused to replay a pending deletion after the transcript changed");
-				this.#removePendingDeletion(deletion);
+				const currentId = await this.#transcriptSessionId(deletion.file, deletion.scope);
+				if (currentId !== undefined && deletion.sessionId !== undefined && currentId !== deletion.sessionId) {
+					console.error("Desktop refused to replay a pending deletion after the path was replaced");
+					this.#discardStaleDeletion(metadata, deletion);
+					if (metadata) await this.#forgetDeliveries(metadata);
+				} else {
+					console.error("Desktop refused to replay a pending deletion after the transcript changed");
+					this.#removePendingDeletion(deletion);
+				}
 				changed = true;
 				continue;
 			}
 			let deletionError: unknown;
 			try {
-				await this.#deleteTranscript(deletion.file, deletion.scope);
+				await this.#deleteTranscript(deletion.file, deletion.scope, deletion.sessionId);
 			} catch (error) {
 				deletionError = error;
 			}
 			if (deletionError) {
+				const mismatch = identityRefusal(deletionError);
+				if (mismatch) {
+					this.#discardStaleDeletion(metadata, deletion);
+					if (metadata) await this.#forgetDeliveries(metadata);
+					changed = true;
+					try {
+						await this.#save();
+						changed = false;
+					} catch (error) {
+						console.error(`Desktop could not persist stale row cleanup: ${this.#diagnostic(error)}`);
+					}
+					continue;
+				}
 				const held = heldRefusal(deletionError);
 				if (held && metadata) this.#held.set(metadata.id, held);
 				console.error(
@@ -2409,16 +2510,34 @@ export class DesktopHost {
 		}
 		let deletionError: unknown;
 		try {
-			await this.#deleteTranscript(file, metadata.scope);
+			await this.#deleteTranscript(file, metadata.scope, this.#transcriptIdentity(metadata));
 		} catch (error) {
 			deletionError = error;
 		}
 		if (deletionError) {
 			const held = heldRefusal(deletionError);
 			if (held) {
+				// An explicit holder refusal deleted nothing; keep no intent that could later delete it.
+				this.#removePendingDeletion(deletion);
+				try {
+					await this.#save();
+				} catch (error) {
+					console.error(`Desktop could not clear a refused deletion intent: ${this.#diagnostic(error)}`);
+				}
 				this.#held.set(metadata.id, held);
 				this.#publishSnapshot();
 				throw held;
+			}
+			if (identityRefusal(deletionError)) {
+				// The path now holds another conversation: preserve it, drop only the stale row/intent.
+				this.#discardStaleDeletion(metadata, deletion);
+				await this.#forgetDeliveries(metadata);
+				try {
+					await this.#save();
+				} finally {
+					this.#publishSnapshot();
+				}
+				return null;
 			}
 			this.#publishSnapshot();
 			throw deletionError;
@@ -4500,22 +4619,20 @@ export class DesktopHost {
 				if (this.#held.has(metadata.id) || this.#released.has(metadata.id)) return this.#forkHeld(metadata, params);
 				throw this.#notWritable(metadata);
 			case "session.delete": {
-				// The transcript goes first, under the SDK's claim of it for the delete: one another
-				// process holds is refused before anything is removed, and the row stays.
-				if (metadata.file) {
-					try {
-						await this.#deleteTranscript(metadata.file, metadata.scope);
-					} catch (error) {
-						const held = heldRefusal(error);
-						if (!held) throw error;
-						await this.#markHeld(metadata, held);
-						throw new Error(heldDeleteText(held.holder));
-					}
+				// The normal metadata-delete path persists deletion intent first and binds the unlink
+				// to the row's transcript identity, so a crash is replayable and a replacement survives.
+				let result: null;
+				try {
+					result = await this.#forgetMissingSession(metadata);
+				} catch (error) {
+					const held = heldRefusal(error);
+					if (held) throw new Error(heldDeleteText(held.holder));
+					throw error;
 				}
 				const view = this.#readOnly.get(metadata.id);
 				this.#readOnly.delete(metadata.id);
 				if (view) this.#discardOwner(metadata.id, view);
-				return this.#forgetMissingSession(metadata);
+				return result;
 			}
 			default:
 				throw this.#notWritable(metadata);
@@ -4689,12 +4806,12 @@ export class DesktopHost {
 				promptBegun = true;
 			}
 			if (this.#closed && request.method !== "shutdown") throw new Error("Host is closed");
-			const projectionEpoch = this.#secrets.size;
+			const projectionEpoch = this.#secretEpoch;
 			const result = await this.#dispatch(request, arrival);
 			// A concurrent credential change invalidates chunks projected before this await.
 			if (
 				(request.method === "message.body" || request.method === "history.get") &&
-				projectionEpoch !== this.#secrets.size
+				projectionEpoch !== this.#secretEpoch
 			) {
 				throw new Error("Answer body expired");
 			}
@@ -6140,7 +6257,11 @@ export class DesktopHost {
 		const placed = new Map<SavedSession, string>();
 		const outside = new Set<SavedSession>();
 		const updates: Discovery["updates"] = new Map();
-		const ids = new Set(this.#catalog.sessions.map(session => session.id));
+		const ids = new Set<string>();
+		for (const session of this.#catalog.sessions) {
+			ids.add(session.id);
+			if (session.sessionId) ids.add(session.sessionId);
+		}
 		// One synchronous realpath per distinct recorded directory, not per session.
 		const projectKey = pathIdentityKey(project.path);
 		const directoryKeys = new Map<string, string>();
@@ -6168,7 +6289,13 @@ export class DesktopHost {
 			if (session.parentSessionPath && catalogRow(session)) lineage.add(session.parentSessionPath);
 		for (const session of sessions.sort((left, right) => left.created.getTime() - right.created.getTime())) {
 			const createdAt = session.created.getTime();
-			if (!ID.test(session.id) || !session.cwd || !Number.isFinite(createdAt) || createdAt < 0) continue;
+			if (
+				safeManagedCandidateSessionId(session.id) === undefined ||
+				!session.cwd ||
+				!Number.isFinite(createdAt) ||
+				createdAt < 0
+			)
+				continue;
 			// Managed inventories can include legacy and project-local candidates. Header
 			// scope must still name this exact directory, never a parent or sibling project, by the
 			// same test the SDK applies when it opens the transcript.
@@ -6184,7 +6311,11 @@ export class DesktopHost {
 					updates.set(existing, { createdAt, lastActivityAt, starred: session.starred });
 				}
 			}
-			if (existing?.managed && existing.projectId === project.id && existing.id === session.id) {
+			if (
+				existing?.managed &&
+				existing.projectId === project.id &&
+				this.#transcriptIdentity(existing) === session.id
+			) {
 				const file = desktop.includes(session) ? undefined : await this.#sharedStorePath(session.path);
 				if (file) placed.set(existing, file);
 				else outside.add(existing);
@@ -6204,9 +6335,13 @@ export class DesktopHost {
 			// A transcript outside the shared store's root cannot be a row; the terminal resumes it.
 			const file = await this.#sharedStorePath(session.path);
 			if (!file) continue;
+			// Desktop row identities stay UUIDs; non-UUID SDK transcript ids (such as lifecycle
+			// `h-…` ids) live in `sessionId` and are accepted by the SDK's safe-id contract.
+			const rowId = ID.test(session.id) ? session.id : crypto.randomUUID();
+			ids.add(rowId);
 			ids.add(session.id);
 			discovered.push({
-				id: session.id,
+				id: rowId,
 				projectId: project.id,
 				title: (session.title || session.firstMessage.trim() || "Untitled session").slice(0, 200),
 				starred: session.starred,
@@ -6232,16 +6367,18 @@ export class DesktopHost {
 		return true;
 	}
 	/** Gives a row an earlier build saved without a transcript path its place in the shared store. */
-	#applyPlacement(session: SavedSession, file: string): () => void {
+	#applyPlacement(session: SavedSession, file: string, transcriptId = session.sessionId ?? session.id): () => void {
+		const previousSessionId = session.sessionId;
 		delete session.managed;
 		session.file = file;
 		session.scope = "managed";
-		session.sessionId = session.id;
+		session.sessionId = transcriptId;
 		return () => {
 			session.managed = true;
 			delete session.file;
 			delete session.scope;
-			delete session.sessionId;
+			if (previousSessionId === undefined) delete session.sessionId;
+			else session.sessionId = previousSessionId;
 		};
 	}
 
@@ -6729,6 +6866,10 @@ export class DesktopHost {
 		};
 		for (const live of this.#live.values()) live.titleAbort?.abort();
 		if (this.#init) await this.#init.catch(() => {});
+		if (this.#unsubscribeAuth) {
+			this.#unsubscribeAuth();
+			this.#unsubscribeAuth = undefined;
+		}
 		if (this.#authPoll) clearTimeout(this.#authPoll);
 		this.#authPoll = undefined;
 		if (this.#heldProbe) clearTimeout(this.#heldProbe);

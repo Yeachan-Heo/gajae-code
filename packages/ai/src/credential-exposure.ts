@@ -26,10 +26,32 @@ export function exposesCredential(value: string, secrets: readonly string[]): bo
 }
 
 /**
+ * The structured access token carried by a JSON API-key payload, when the payload is one.
+ * Provider requests unwrap this field, so redaction must know both the raw payload and the token.
+ */
+function structuredApiKeyToken(apiKey: string): string | undefined {
+	try {
+		const parsed: unknown = JSON.parse(apiKey);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+		const token = (parsed as { token?: unknown }).token;
+		return typeof token === "string" && token.length > 0 ? token : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
  * The secret strings a credential holds. A stored row is parsed without field
  * validation, so a field that is not a string is skipped rather than trusted.
  */
 export function credentialSecrets(credential: AuthCredential): string[] {
 	const fields: unknown[] = credential.type === "api_key" ? [credential.key] : [credential.access, credential.refresh];
-	return fields.filter((field): field is string => typeof field === "string");
+	const secrets: string[] = [];
+	for (const field of fields) {
+		if (typeof field !== "string") continue;
+		secrets.push(field);
+		const token = structuredApiKeyToken(field);
+		if (token !== undefined && token !== field) secrets.push(token);
+	}
+	return secrets;
 }

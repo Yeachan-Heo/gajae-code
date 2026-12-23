@@ -762,11 +762,17 @@ export function isEmbeddedWriteUncertain(
  */
 export async function deleteEmbeddedSession(
 	file: string,
-	options?: { managed?: true; owner?: { readonly surface: SessionOwnerSurface } },
+	options?: {
+		managed?: true;
+		owner?: { readonly surface: SessionOwnerSurface };
+		/** Refuse to unlink unless the transcript header still names this SDK session id. */
+		expectedSessionId?: string;
+	},
 ): Promise<void> {
 	const ownership = embeddedOwnership(options?.owner);
-	if (!options?.managed) return SessionManager.deleteExplicitCandidate(file, ownership);
-	if (await Bun.file(file).exists()) await SessionManager.deleteManagedCandidate(file, ownership);
+	if (!options?.managed) return SessionManager.deleteExplicitCandidate(file, ownership, options?.expectedSessionId);
+	if (await Bun.file(file).exists())
+		await SessionManager.deleteManagedCandidate(file, ownership, options?.expectedSessionId);
 	// Managed deletion tombstones the verified name before artifact cleanup.
 	await new FileSessionStorage().deleteSessionWithArtifacts(file);
 }

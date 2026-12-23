@@ -1262,6 +1262,49 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect(JSON.stringify(snapshotFrame)).toContain("QkJC");
 	});
 
+	test("redacts config credentials and structured API-key tokens from every credential source", async () => {
+		const configSecret = "sk-config-override-0123456789";
+		const structuredToken = "sk-structured-token-0123456789";
+		const structured = JSON.stringify({ token: structuredToken, kind: "fixture" });
+		const h = await launch({
+			assistant: { content: [{ type: "text", text: `config ${configSecret} structured ${structuredToken}` }] },
+		});
+		const auth = h.sdk.modelRegistry.authStorage;
+		auth.setConfigApiKey("fixture", configSecret);
+		await auth.set("fixture-structured", { type: "api_key", key: structured });
+		const history = await h.call<DesktopHistory>("history.get", { sessionId: h.source.id });
+		for (const shown of [JSON.stringify(h.host.snapshot()), JSON.stringify(history)]) {
+			expect(shown).not.toContain(configSecret);
+			expect(shown).not.toContain(structuredToken);
+			expect(shown).toContain("[redacted]");
+		}
+	});
+
+	test("learns a refreshed OAuth access token before projecting provider output", async () => {
+		const oldAccess = "oauth-old-access-0123456789";
+		const newAccess = "oauth-refreshed-access-0123456789";
+		const h = await launch({ assistant: { content: [{ type: "text", text: `token ${newAccess}` }] } });
+		const auth = h.sdk.modelRegistry.authStorage;
+		await auth.set("minimax-code", {
+			type: "oauth",
+			access: oldAccess,
+			refresh: "oauth-refresh-old-0123456789",
+			expires: Date.now() - 1_000,
+		});
+		// An ordinary refresh replaces the stored access token outside any desktop command.
+		await auth.set("minimax-code", {
+			type: "oauth",
+			access: newAccess,
+			refresh: "oauth-refresh-new-0123456789",
+			expires: Date.now() + 3_600_000,
+		});
+		const history = await h.call<DesktopHistory>("history.get", { sessionId: h.source.id });
+		for (const shown of [JSON.stringify(h.host.snapshot()), JSON.stringify(history)]) {
+			expect(shown).not.toContain(newAccess);
+			expect(shown).toContain("[redacted]");
+		}
+	});
+
 	test("redacts default profile candidate failure notices in direct snapshots", async () => {
 		const secret = "profile-credential-unique";
 		const h = await launch({ profileFailureSecret: secret });

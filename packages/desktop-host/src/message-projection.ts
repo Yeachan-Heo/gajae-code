@@ -8,6 +8,7 @@ import {
 	type ToolCallSource,
 	toolCallBlocks,
 	toolResultStatus,
+	withholdPartialSecrets,
 } from "./tool-projection";
 
 export const HISTORY_LIMIT = 160;
@@ -231,6 +232,38 @@ function redactAssistantTextBoundaries(
 		if (kept[index]) projected.push({ ...block, text: replacement[index]! });
 	}
 	return projected;
+}
+
+/** Withhold a trailing proper prefix of a known secret from a live streaming assistant message. */
+function withholdStreamingAssistantTail(
+	blocks: DesktopMessageBlock[],
+	secrets: ReadonlySet<string>,
+): DesktopMessageBlock[] {
+	const next = blocks.map(block => (block.type === "text" || block.type === "thinking" ? { ...block } : block));
+	const textBlocks = next.filter(
+		(block): block is Extract<DesktopMessageBlock, { type: "text" }> => block.type === "text",
+	);
+	if (textBlocks.length) {
+		const joined = textBlocks.map(block => block.text).join("\n");
+		const safe = withholdPartialSecrets(joined, secrets);
+		let remove = joined.length - safe.length;
+		for (let index = textBlocks.length - 1; index >= 0 && remove > 0; index--) {
+			const block = textBlocks[index]!;
+			if (remove <= block.text.length) {
+				block.text = block.text.slice(0, block.text.length - remove);
+				remove = 0;
+				continue;
+			}
+			remove -= block.text.length;
+			block.text = "";
+			if (index > 0) remove -= 1;
+			if (remove < 0) remove = 0;
+		}
+	}
+	for (const block of next) {
+		if (block.type === "thinking") block.text = withholdPartialSecrets(block.text, secrets);
+	}
+	return next.filter(block => block.type !== "text" || block.text.length > 0);
 }
 
 /** Provider-limited answers are finished too; unknown/error/tool turns are not. */
@@ -494,13 +527,20 @@ function project(
 	}
 	blocks.reverse();
 	if (assistant) blocks = redactAssistantTextBoundaries(blocks, redact);
+	const streamingSecrets =
+		value === copy?.streamingMessage && copy?.secrets && copy.secrets.size ? copy.secrets : undefined;
+	if (assistant && streamingSecrets) blocks = withholdStreamingAssistantTail(blocks, streamingSecrets);
 	let text = blocks
 		.filter(block => block.type === "text")
 		.map(block => block.text)
 		.join("\n");
 	const failed = message.stopReason === "error";
 	if (!text.trim() && failed && typeof message.errorMessage === "string") {
-		const display = projectText(message.errorMessage, limit, redact);
+		const display = projectText(
+			message.errorMessage,
+			limit,
+			streamingSecrets ? text => withholdPartialSecrets(redact(text), streamingSecrets) : redact,
+		);
 		text = display.text;
 		if (display.truncated) truncated = true;
 		if (rich && text) blocks.push({ type: "text", text });

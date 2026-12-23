@@ -1627,6 +1627,72 @@ test("a creation interrupted before its transcript was recorded still loads", as
 	expect(after.sessions.find(item => item.id === created.id)?.scope).toBe("managed");
 });
 
+test("deleting a stale released row preserves a replacement transcript at its path", async () => {
+	const h = await controlledFixture();
+	const sessionId = h.session.id;
+	await h.call("prompt", { sessionId, text: "app turn" });
+	const file = h.sdk().sessionFile!;
+	await h.call("session.release", { sessionId });
+	const other = h.track(
+		SessionManager.create(h.projectDir, SessionManager.managedDestination(h.projectDir, h.agentDir)),
+	);
+	other.appendMessage({
+		role: "user",
+		content: [{ type: "text", text: "replacement turn" }],
+		timestamp: Date.now(),
+	});
+	await other.ensureOnDisk();
+	await other.flush();
+	const replacementId = other.getSessionId();
+	const replacementFile = other.getSessionFile()!;
+	const replacementBytes = await Bun.file(replacementFile).text();
+	await Bun.write(file, replacementBytes);
+	await h.call("session.delete", { sessionId });
+	expect(await Bun.file(file).text()).toBe(replacementBytes);
+	expect(h.snapshot().sessions.map(session => session.id)).not.toContain(sessionId);
+	await h.call("bootstrap");
+	await h.refreshed();
+	expect(h.snapshot().sessions.some(session => session.id === replacementId)).toBe(true);
+});
+
+test("read-only deletion persists its intent before unlinking and keeps the row on failure", async () => {
+	const h = await controlledFixture();
+	const sessionId = h.session.id;
+	await h.call("prompt", { sessionId, text: "app turn" });
+	const sdkId = h.sdk().sessionId;
+	const file = h.sdk().sessionFile!;
+	await h.call("session.release", { sessionId });
+	const spy = vi.spyOn(SessionManager, "deleteManagedCandidate").mockImplementation(async () => {
+		const catalog = (await Bun.file(path.join(h.dataDir, "catalog.json")).json()) as {
+			sessions: Array<{ id: string }>;
+			pendingDeletes?: Array<{ id: string; sessionId?: string }>;
+		};
+		expect(catalog.sessions.some(row => row.id === sessionId)).toBe(true);
+		expect(catalog.pendingDeletes).toEqual([expect.objectContaining({ id: sessionId, sessionId: sdkId })]);
+		throw new Error("simulated interruption");
+	});
+	try {
+		await expect(h.call("session.delete", { sessionId })).rejects.toThrow("simulated interruption");
+	} finally {
+		spy.mockRestore();
+	}
+	expect(await Bun.file(file).exists()).toBe(true);
+	const failed = (await Bun.file(path.join(h.dataDir, "catalog.json")).json()) as {
+		sessions: Array<{ id: string }>;
+		pendingDeletes?: Array<{ id: string; sessionId?: string }>;
+	};
+	expect(failed.sessions.some(row => row.id === sessionId)).toBe(true);
+	expect(failed.pendingDeletes).toEqual([expect.objectContaining({ id: sessionId, sessionId: sdkId })]);
+	await h.call("session.delete", { sessionId });
+	expect(await Bun.file(file).exists()).toBe(false);
+	const after = (await Bun.file(path.join(h.dataDir, "catalog.json")).json()) as {
+		sessions: Array<{ id: string }>;
+		pendingDeletes?: Array<{ id: string }>;
+	};
+	expect(after.sessions.some(row => row.id === sessionId)).toBe(false);
+	expect(after.pendingDeletes ?? []).toEqual([]);
+});
+
 test("a row whose transcript another surface removed can still be deleted", async () => {
 	const h = await fixture();
 	const project = await h.call<DesktopProject>("project.open", { path: h.projectDir });

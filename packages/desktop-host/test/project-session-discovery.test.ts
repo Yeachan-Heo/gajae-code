@@ -178,6 +178,88 @@ async function fixture() {
 	};
 }
 
+test("discovers SDK-supported non-UUID transcript identities with UUID desktop rows", async () => {
+	const h = await fixture();
+	const transcriptId = "h-desktop-lifecycle-01";
+	const previousRequest = process.env.GJC_LIFECYCLE_REQUEST_ID;
+	const previousSession = process.env.GJC_SESSION_ID;
+	process.env.GJC_LIFECYCLE_REQUEST_ID = "desktop-discovery-fixture";
+	process.env.GJC_SESSION_ID = transcriptId;
+	let terminal: Awaited<ReturnType<typeof h.persist>>;
+	try {
+		terminal = await h.persist("Lifecycle transcript");
+	} finally {
+		if (previousRequest === undefined) delete process.env.GJC_LIFECYCLE_REQUEST_ID;
+		else process.env.GJC_LIFECYCLE_REQUEST_ID = previousRequest;
+		if (previousSession === undefined) delete process.env.GJC_SESSION_ID;
+		else process.env.GJC_SESSION_ID = previousSession;
+	}
+	expect(terminal.id).toBe(transcriptId);
+	await h.call("project.open", { path: h.projectDir });
+	const rows = h.snapshot().sessions;
+	expect(rows).toHaveLength(1);
+	const row = rows[0]!;
+	expect(row.id).not.toBe(transcriptId);
+	expect(row.id).toMatch(/^[a-f0-9-]{36}$/);
+	const saved = (await h.savedRows())[0]!;
+	expect(saved.sessionId).toBe(transcriptId);
+	expect(saved.id).toBe(row.id);
+	const selected = await h.call<DesktopSession>("session.select", { sessionId: row.id });
+	expectOfflineConversation(selected, "Message for Lifecycle transcript");
+	const fork = await h.call<{ session: DesktopSession }>("session.fork", { sessionId: row.id });
+	expect(fork.session.id).not.toBe(row.id);
+	await h.call("session.delete", { sessionId: row.id });
+	expect(await Bun.file(terminal.file).exists()).toBe(false);
+	expect(h.snapshot().sessions.map(session => session.id)).toEqual([fork.session.id]);
+});
+
+test("migrates an earlier non-UUID desktop row to a UUID row while preserving its SDK identity", async () => {
+	const h = await fixture();
+	const transcriptId = "h-desktop-legacy-row-01";
+	const previousRequest = process.env.GJC_LIFECYCLE_REQUEST_ID;
+	const previousSession = process.env.GJC_SESSION_ID;
+	process.env.GJC_LIFECYCLE_REQUEST_ID = "desktop-legacy-row-fixture";
+	process.env.GJC_SESSION_ID = transcriptId;
+	let terminal: Awaited<ReturnType<typeof h.persist>>;
+	try {
+		terminal = await h.persist("Legacy lifecycle transcript");
+	} finally {
+		if (previousRequest === undefined) delete process.env.GJC_LIFECYCLE_REQUEST_ID;
+		else process.env.GJC_LIFECYCLE_REQUEST_ID = previousRequest;
+		if (previousSession === undefined) delete process.env.GJC_SESSION_ID;
+		else process.env.GJC_SESSION_ID = previousSession;
+	}
+	const project = await h.call<DesktopProject>("project.open", { path: h.projectDir });
+	const catalog = (await Bun.file(path.join(h.dataDir, "catalog.json")).json()) as {
+		version: number;
+		projects: unknown[];
+		sessions: Array<Record<string, unknown>>;
+	};
+	const row = catalog.sessions[0]!;
+	await h.restartWithCatalog({
+		...catalog,
+		sessions: [
+			{
+				id: transcriptId,
+				projectId: project.id,
+				title: row.title,
+				starred: false,
+				managed: true,
+				...(row.createdAt === undefined ? {} : { createdAt: row.createdAt }),
+			},
+		],
+	});
+	await h.call("project.open", { path: h.projectDir });
+	const migrated = h.snapshot().sessions[0]!;
+	expect(migrated.id).not.toBe(transcriptId);
+	expect(migrated.id).toMatch(/^[a-f0-9-]{36}$/);
+	expect((await h.savedRows())[0]).toMatchObject({ id: migrated.id, sessionId: transcriptId });
+	const selected = await h.call<DesktopSession>("session.select", { sessionId: migrated.id });
+	expectOfflineConversation(selected, "Message for Legacy lifecycle transcript");
+	await h.call("session.delete", { sessionId: migrated.id });
+	expect(await Bun.file(terminal.file).exists()).toBe(false);
+});
+
 test("discovers exact-project SDK sessions in creation order without opening or modifying them", async () => {
 	const h = await fixture();
 	const first = await h.persist("First terminal conversation");

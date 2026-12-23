@@ -49,6 +49,14 @@ describe("desktop Markdown", () => {
 		expect(html).not.toContain("<script>");
 	});
 
+	test("removes bidi formatting controls from rendered and copied code", () => {
+		const source = "```ts\nconst safe = '\u202eabc\u2066def\u2069';\n```";
+		const html = render(source);
+		for (const control of ["\u202e", "\u2066", "\u2069"]) expect(html).not.toContain(control);
+		expect(html).toContain("const safe = &#x27;abcdef&#x27;;");
+		expect(render("`a\u2066b`")).toContain("<code>ab</code>");
+	});
+
 	test("keeps incomplete streamed markdown visible and safe", () => {
 		for (const text of ["unfinished **strong", "[partial](https://", "```ts\nconst x = 1", "<script"]) {
 			const html = render(text);
@@ -131,6 +139,7 @@ suite("desktop Markdown clipboard", () => {
 				{ source: '> ```ts\r\n> const quote = 1;\r\n> ```', expected: 'const quote = 1;' },
 				{ source: '- item\r\n\r\n  ```ts\r\n  const list = 2;\r\n  ```', expected: 'const list = 2;' },
 				{ source: '    const indent = 3;\r\n    next();', expected: 'const indent = 3;\nnext();' },
+				{ source: '```ts\nconst hidden = "\u202eabc\u2066";\n```', expected: 'const hidden = "abc";' },
 			]) {
 				await page.evaluate(text => document.querySelector('#markdown-clipboard-fixture')?.dispatchEvent(new CustomEvent('markdown-update', { detail: text })), source);
 				await page.waitForFunction(text => document.querySelector('#markdown-clipboard-fixture pre code')?.textContent === text, {}, expected);
