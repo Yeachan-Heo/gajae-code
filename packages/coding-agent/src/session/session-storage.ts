@@ -1115,19 +1115,21 @@ function derivedSpillFailure(result: NativeExactUnlinkResult): SessionDeleteVeri
 	return new SessionDeleteVerificationError(kind, `Derived artifact deletion rejected: ${result.code}`);
 }
 
+// A path pair identifies a plan, not its outcome. Only a receipt issued by this
+// process can prove a residue-free completion; serialized copies fail closed.
+const completedSpillOwners = new WeakMap<SessionDerivedCompletedSpill, SessionDerivedArtifactsAuthorization>();
+
 function copyDerivedCompletedSpills(
 	source: readonly SessionDerivedCompletedSpill[] | undefined,
 ): SessionDerivedCompletedSpill[] | undefined {
 	if (!Array.isArray(source)) return undefined;
-	return source
-		.filter(
-			entry =>
-				entry !== null &&
-				typeof entry === "object" &&
-				typeof entry.spillPath === "string" &&
-				typeof entry.plannedQuarantinePath === "string",
-		)
-		.map(entry => ({ spillPath: entry.spillPath, plannedQuarantinePath: entry.plannedQuarantinePath }));
+	return source.filter(
+		entry =>
+			entry !== null &&
+			typeof entry === "object" &&
+			typeof entry.spillPath === "string" &&
+			typeof entry.plannedQuarantinePath === "string",
+	);
 }
 
 function cleanDerivedSpillEvidence(source?: SessionDerivedSpillCleanupEvidence): SessionDerivedSpillCleanupEvidence {
@@ -3245,10 +3247,12 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			return receipts;
 		};
 		const recordCompletedSpill = (spill: SessionDerivedFileAuthorization): void => {
-			completedSpillReceipts.set(spill.path, {
+			const receipt = Object.freeze({
 				spillPath: spill.path,
 				plannedQuarantinePath: spill.plannedQuarantinePath,
 			});
+			completedSpillOwners.set(receipt, authorization);
+			completedSpillReceipts.set(spill.path, receipt);
 		};
 		const buildPending = (
 			error: SessionDeleteVerificationError,
@@ -3409,7 +3413,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 								spill.path === receipt.spillPath &&
 								spill.plannedQuarantinePath === receipt.plannedQuarantinePath,
 						);
-						if (!matched)
+						if (!matched || completedSpillOwners.get(receipt) !== authorization)
 							throw new SessionDeleteVerificationError(
 								"containment",
 								"Derived completion receipt does not match an authorized spill",

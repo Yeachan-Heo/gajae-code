@@ -512,6 +512,8 @@ describe("session derived artifact cleanup", () => {
 			expect(fs.lstatSync(first.plannedQuarantinePath, { bigint: true }).size).toBe(0n);
 			expect(fs.readFileSync(second.plannedQuarantinePath, "utf8")).toBe("tail\n");
 
+			// Model residue-free completion using the actual receipt from the partial run.
+			fs.unlinkSync(first.plannedQuarantinePath);
 			fs.unlinkSync(spillB);
 			const resumed = await fixture.storage.deleteSessionDerivedArtifacts(
 				fixture.transcriptPath,
@@ -523,7 +525,7 @@ describe("session derived artifact cleanup", () => {
 			expect(pathExists(second.plannedQuarantinePath)).toBe(false);
 			const recovered = fs.lstatSync(`${second.plannedQuarantinePath}.recovery`, { bigint: true });
 			expect(recovered.size).toBe(0n);
-			expect(fs.lstatSync(first.plannedQuarantinePath, { bigint: true }).size).toBe(0n);
+			expect(pathExists(first.plannedQuarantinePath)).toBe(false);
 			expect(fs.readFileSync(unrelatedSpill, "utf8")).toBe("foreign\n");
 		},
 	);
@@ -545,7 +547,7 @@ describe("session derived artifact cleanup", () => {
 		expect(fs.readFileSync(unrelatedSpill, "utf8")).toBe("foreign\n");
 	});
 
-	it("continues cleanup from a per-spill completion receipt after Windows-style absence", async () => {
+	it("rejects a fabricated completion receipt even with both authorized paths", async () => {
 		const fixture = makeFixture();
 		const spillA = writeSpill(fixture, "idx", "index\n");
 		const spillB = writeSpill(fixture, "tail", "tail\n");
@@ -560,9 +562,9 @@ describe("session derived artifact cleanup", () => {
 			plannedQuarantinePath: first.plannedQuarantinePath,
 			completedSpills: [{ spillPath: first.path, plannedQuarantinePath: first.plannedQuarantinePath }],
 		});
-		expect(result).toEqual({ kind: "cleaned" });
+		expect(expectPending(result).kind).toBe("containment");
 		expect(pathExists(spillA)).toBe(false);
-		expect(pathExists(spillB)).toBe(false);
+		expect(fs.readFileSync(spillB, "utf8")).toBe("tail\n");
 	});
 
 	it("rejects a completion receipt that does not match an authorized spill", async () => {
