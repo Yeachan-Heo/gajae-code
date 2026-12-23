@@ -7,7 +7,7 @@ This document maps the non-theme runtime path from terminal input to rendered ou
 - **`packages/tui` engine**: terminal lifecycle, stdin normalization, focus routing, render scheduling, differential painting, overlay composition, hardware cursor placement.
 - **`packages/coding-agent` interactive mode**: builds component tree, binds editor callbacks and keymaps, reacts to agent/session events, and translates domain state (streaming, tool execution, retries, plan mode) into UI components.
 
-Boundary rule: the TUI engine is message-agnostic. It only knows `Component.render(width)`, `handleInput(data)`, focus, and overlays. Agent semantics stay in interactive controllers.
+Boundary rule: the TUI engine is message-agnostic. In addition to rendering, input, focus, overlays, and viewport anchors, it consumes optional transcript lifecycle hooks. `isTranscriptSettled()` identifies stable content, `renderTranscriptStatus(width, rendered)` supplies a compact preview, and `deferTranscriptResult(append)` lets a component keep a start marker in place and append its result after intervening content. Coding-agent components and controllers own message and tool semantics, including when a call completes.
 
 ## Implementation files
 
@@ -23,7 +23,7 @@ Boundary rule: the TUI engine is message-agnostic. It only knows `Component.rend
 
 ## Boot and component tree assembly
 
-`InteractiveMode` constructs `TUI(new ProcessTerminal(), settings.get("showHardwareCursor"))`, applies `settings.get("clearOnShrink")`, and creates persistent containers. Running/unsettled components (such as a streaming tool card) stay in the live viewport and are capped to the available transcript rows; only settled content is committed to native scrollback, so a running tool's later contraction does not strand committed rows behind spacer gaps. `isTranscriptSettled()` propagates through transcript containers and wrapper panes (such as the IRC split view), so nested running tool cards keep the live-tail path active. `clearOnShrink` remains the explicit opt-in for settlement compaction of remaining contractions: a contraction replay may erase native terminal scrollback, including pre-TUI/shell history the application cannot reconstruct. When it is off (the default), settled contractions retain the committed frontier.
+`InteractiveMode` constructs `TUI(new ProcessTerminal(), settings.get("showHardwareCursor"))`, applies `settings.get("clearOnShrink")`, and creates persistent containers. A trailing tool preview stays screen-local. Under scroll pressure it contracts to a status row so displaced conversation rows can enter native history immediately. The IRC split view recomposes the right lane alongside the compact preview. When later conversation or a completed sibling follows an unfinished tool, the transcript container freezes its start row and appends its final result at completion instead of rewriting history. `isTranscriptSettled()` propagates through containers and the IRC split view; a frozen start row no longer blocks later replies. `clearOnShrink` remains the explicit opt-in for settlement compaction of remaining contractions: a contraction replay may erase native terminal scrollback, including pre-TUI/shell history the application cannot reconstruct. When it is off (the default), settled contractions retain the committed frontier.
 
 - `chatContainer`
 - `pendingMessagesContainer`
