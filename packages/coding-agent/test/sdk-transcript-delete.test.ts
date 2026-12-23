@@ -1,11 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { createHash } from "node:crypto";
+import * as syncFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as native from "@gajae-code/natives";
 import { captureTranscriptDeleteIdentity, deleteSessionTranscript, probeSessionOwners } from "../src/sdk";
-import { resolveManagedScope, scopeDigest } from "../src/sdk/session-readonly/scope";
+import {
+	bindManagedCandidateDigest,
+	listManagedCandidates,
+	type ManagedScope,
+	ManagedSessionScopeTestHooks,
+	resolveManagedScope,
+	scopeDigest,
+	stableOperationName,
+} from "../src/sdk/session-readonly/scope";
+import * as managedSessionScope from "../src/session/internal/managed-session-scope";
+import * as managedSessionStorage from "../src/session/internal/managed-session-storage";
 import { SessionManager } from "../src/session/session-manager";
 import {
 	resetSessionOwnershipForTests,
@@ -32,6 +43,9 @@ afterEach(async () => {
 	try {
 		delete SessionOwnershipTestHooks.mode;
 		delete SessionOwnershipTestHooks.lockBackend;
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+		ManagedSessionScopeTestHooks.beforeManagedLockRelease = undefined;
+		ManagedSessionScopeTestHooks.afterCandidatePreflight = undefined;
 		vi.restoreAllMocks();
 	} finally {
 		for (const directory of roots.splice(0)) await fs.rm(directory, { recursive: true, force: true });
@@ -138,6 +152,108 @@ async function writeUnapprovedManagedTombstone(
 	return tombstonePath;
 }
 
+function managedScopeFor(file: string, cwd: string): ManagedScope {
+	const sessionsRoot = path.resolve(file, "../..");
+	const agentDir = path.resolve(sessionsRoot, "..");
+	const resolved = resolveManagedScope({ cwd, agentDir, sessionsRoot });
+	if (resolved.kind !== "resolved") throw new Error(`Could not resolve managed scope: ${resolved.message}`);
+	return resolved.scope;
+}
+
+function legacyDirectoryFor(sessionsRoot: string, cwd: string): string {
+	return path.join(
+		sessionsRoot,
+		`--${path
+			.resolve(cwd)
+			.replace(/^[/\\]/, "")
+			.replace(/[/\\:]/g, "-")}--`,
+	);
+}
+
+function legacyTranscript(id: string, cwd: string): string {
+	return `${JSON.stringify({ type: "session", id, timestamp: "2025-01-01T00:00:00Z", cwd })}\n${messageLine("legacy")}`;
+}
+
+function retiredTargetEntry(
+	file: string,
+	id: string,
+	cwd: string,
+	identity: SessionStorageFileIdentity,
+	provenance: "v2" | "legacy" = "v2",
+) {
+	return {
+		path: file,
+		sessionId: id,
+		cwd,
+		provenance,
+		identity: {
+			canonicalPath: file,
+			dev: String(identity.dev),
+			ino: String(identity.ino),
+			size: identity.size,
+			mtimeMs: Number(identity.mtimeNs / 1_000_000n),
+			mtimeNs: String(identity.mtimeNs),
+			sha256: identity.sha256,
+		},
+	};
+}
+
+function retiredTombstoneRecord(scope: ManagedScope, targets: readonly Record<string, unknown>[]) {
+	return {
+		schemaVersion: 2,
+		state: "retired",
+		scope: scopeDigest(scope.platform, scope.canonicalCwd),
+		targets,
+	};
+}
+
+function operationForManagedFile(scope: ManagedScope, file: string): string {
+	const listing = listManagedCandidates(scope);
+	if (listing.kind !== "complete") throw new Error(listing.message);
+	const candidate = listing.owned.find(item => path.resolve(item.path) === path.resolve(file));
+	if (!candidate) throw new Error(`Missing managed candidate for ${file}`);
+	const bound = bindManagedCandidateDigest(candidate);
+	if (!bound) throw new Error(`Could not bind managed candidate digest for ${file}`);
+	return stableOperationName(bound);
+}
+
+function expectedTombstonePath(scope: ManagedScope, file: string): string {
+	return path.join(
+		scope.directoryPath,
+		".gjc-managed-session-internal",
+		"tombstones",
+		`${operationForManagedFile(scope, file)}.json`,
+	);
+}
+
+async function createPairedManagedSession(): Promise<{
+	legacyFile: string;
+	managedFile: string;
+	id: string;
+	cwd: string;
+	scope: ManagedScope;
+}> {
+	const cwd = path.join(root, "paired-workspace");
+	const agentDir = path.join(root, "paired-agent");
+	const sessionsRoot = path.join(agentDir, "sessions");
+	await fs.mkdir(cwd, { recursive: true });
+	await fs.mkdir(agentDir, { recursive: true, mode: 0o700 });
+	const legacyFile = path.join(legacyDirectoryFor(sessionsRoot, cwd), "paired-session.jsonl");
+	await fs.mkdir(path.dirname(legacyFile), { recursive: true });
+	const id = "paired-session";
+	await fs.writeFile(legacyFile, legacyTranscript(id, cwd));
+	const resolved = resolveManagedScope({ cwd, agentDir, sessionsRoot });
+	if (resolved.kind !== "resolved") throw new Error(`Could not resolve managed scope: ${resolved.message}`);
+	const scope = resolved.scope;
+	const listing = listManagedCandidates(scope);
+	if (listing.kind !== "complete") throw new Error(listing.message);
+	const legacy = listing.owned.find(item => path.resolve(item.path) === path.resolve(legacyFile));
+	if (!legacy) throw new Error("Missing legacy managed candidate");
+	const opened = await managedSessionScope.openManagedCandidateForWrite(scope, legacy);
+	if (opened.kind !== "opened") throw new Error(`Could not migrate legacy session: ${opened.message}`);
+	return { legacyFile, managedFile: opened.path, id, cwd, scope };
+}
+
 describe("deleteSessionTranscript managed contract", () => {
 	it("deletes a managed transcript only when the request id, stat, and SHA match", async () => {
 		const { file, id } = await createManagedSession();
@@ -216,5 +332,201 @@ describe("deleteSessionTranscript managed contract", () => {
 		await expectRejected(file, managedOptions(id, identity));
 		expect(await Bun.file(file).exists()).toBe(true);
 		expect(await Bun.file(tombstonePath).exists()).toBe(true);
+	});
+
+	it("rejects a retirement inserted after listing without deleting the transcript", async () => {
+		const { file, id, cwd } = await createManagedSession();
+		const identity = identityOf(file);
+		const scope = managedScopeFor(file, cwd);
+		const tombstones = path.join(scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
+		const tombstonePath = path.join(tombstones, "late-retirement.json");
+		let inserted = false;
+		const realDelete = managedSessionScope.deleteManagedSessionCandidate;
+		const deleteCandidate = vi
+			.spyOn(managedSessionScope, "deleteManagedSessionCandidate")
+			.mockImplementation(async (...args) => {
+				if (!inserted) {
+					inserted = true;
+					syncFs.mkdirSync(tombstones, { recursive: true, mode: 0o700 });
+					syncFs.writeFileSync(
+						tombstonePath,
+						`${JSON.stringify(retiredTombstoneRecord(scope, [retiredTargetEntry(file, id, cwd, identity)]))}\n`,
+						{ mode: 0o600 },
+					);
+				}
+				return realDelete(...args);
+			});
+		try {
+			SessionOwnershipTestHooks.mode = "enforce";
+			await expectRejected(file, managedOptions(id, identity));
+		} finally {
+			deleteCandidate.mockRestore();
+		}
+		expect(inserted).toBe(true);
+		expect(await Bun.file(file).exists()).toBe(true);
+		expect(await Bun.file(tombstonePath).exists()).toBe(true);
+	});
+
+	it("deletes only the approved transcript when another target has pending cleanup in the same scope", async () => {
+		const approved = await createManagedSession();
+		const pending = await createManagedSession();
+		expect(approved.id).not.toBe(pending.id);
+		const identity = identityOf(approved.file);
+		const pendingBytes = await Bun.file(pending.file).text();
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
+			if (event.flow === "direct" && event.stage === "initial") throw new Error("interrupted_pending_delete");
+		};
+		const interrupted = await SessionManager.deleteManagedCandidate(pending.file).catch(error => error);
+		expect(interrupted).toBeInstanceOf(Error);
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+		expect(await Bun.file(pending.file).exists()).toBe(true);
+
+		const scope = managedScopeFor(approved.file, approved.cwd);
+		const tombstones = path.join(scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
+		const beforeNames = await fs.readdir(tombstones);
+		expect(beforeNames.some(name => name.includes(".cleanup-pending-"))).toBe(true);
+		const beforeFiles = await Promise.all(
+			beforeNames.map(async name => [name, await fs.readFile(path.join(tombstones, name), "utf8")] as const),
+		);
+
+		SessionOwnershipTestHooks.mode = "enforce";
+		const result = await deleteSessionTranscript(approved.file, managedOptions(approved.id, identity));
+		expect(result).toEqual({ kind: "deleted", transcriptCommitted: true });
+		expect(await Bun.file(approved.file).exists()).toBe(false);
+		expect(await Bun.file(pending.file).exists()).toBe(true);
+		expect(await Bun.file(pending.file).text()).toBe(pendingBytes);
+		const afterNames = await fs.readdir(tombstones);
+		for (const [name, content] of beforeFiles) {
+			expect(afterNames).toContain(name);
+			expect(await fs.readFile(path.join(tombstones, name), "utf8")).toBe(content);
+		}
+	});
+
+	it("rejects a valid paired migration receipt without deleting either transcript", async () => {
+		const { legacyFile, managedFile, id } = await createPairedManagedSession();
+		const identity = identityOf(managedFile);
+		const legacyBytes = await Bun.file(legacyFile).text();
+		const managedBytes = await Bun.file(managedFile).text();
+
+		SessionOwnershipTestHooks.mode = "enforce";
+		await expectRejected(managedFile, managedOptions(id, identity));
+		expect(await Bun.file(legacyFile).text()).toBe(legacyBytes);
+		expect(await Bun.file(managedFile).text()).toBe(managedBytes);
+	});
+
+	it("keeps existing CLI paired deletion behavior", async () => {
+		const { legacyFile, managedFile } = await createPairedManagedSession();
+
+		await SessionManager.deleteManagedCandidate(managedFile);
+		expect(await Bun.file(legacyFile).exists()).toBe(false);
+		expect(await Bun.file(managedFile).exists()).toBe(false);
+	});
+
+	it("keeps existing CLI automatic tombstone recovery", async () => {
+		const { file, cwd } = await createManagedSession();
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
+			if (event.flow === "direct" && event.stage === "initial") throw new Error("interrupted_cli_delete");
+		};
+		const interrupted = await SessionManager.deleteManagedCandidate(file).catch(error => error);
+		expect(interrupted).toBeInstanceOf(Error);
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+		expect(await Bun.file(file).exists()).toBe(true);
+
+		const scope = managedScopeFor(file, cwd);
+		expect((await managedSessionScope.prepareManagedSessionScopeForWrite(scope)).kind).toBe("resolved");
+		expect(await Bun.file(file).exists()).toBe(false);
+	});
+
+	it("rejects an orphan cleanup receipt keyed under another tombstone for the approved target", async () => {
+		const { file, id, cwd } = await createManagedSession();
+		const identity = identityOf(file);
+		const scope = managedScopeFor(file, cwd);
+		const sessionsRoot = path.resolve(file, "../..");
+		const legacyFile = path.join(legacyDirectoryFor(sessionsRoot, cwd), "legacy-orphan.jsonl");
+		await fs.mkdir(path.dirname(legacyFile), { recursive: true });
+		await fs.writeFile(legacyFile, legacyTranscript("legacy-orphan", cwd));
+		const legacyOperation = operationForManagedFile(scope, legacyFile);
+		const approvedOperation = operationForManagedFile(scope, file);
+		const tombstones = path.join(scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
+		await fs.mkdir(tombstones, { recursive: true, mode: 0o700 });
+		const orphan = path.join(tombstones, `${legacyOperation}.${approvedOperation}.cleanup-pending-1.json`);
+		await fs.writeFile(orphan, `${JSON.stringify({ schemaVersion: 2, state: "cleanup_pending" })}\n`, {
+			mode: 0o600,
+		});
+
+		SessionOwnershipTestHooks.mode = "enforce";
+		await expectRejected(file, managedOptions(id, identity));
+		expect(await Bun.file(file).exists()).toBe(true);
+		expect(await Bun.file(orphan).exists()).toBe(true);
+	});
+
+	it("rejects a tombstone publication conflict without adopting its targets", async () => {
+		const approved = await createManagedSession();
+		const other = await createManagedSession();
+		const identity = identityOf(approved.file);
+		const otherIdentity = identityOf(other.file);
+		const scope = managedScopeFor(approved.file, approved.cwd);
+		const tombstonePath = expectedTombstonePath(scope, approved.file);
+		const conflict = `${JSON.stringify(
+			retiredTombstoneRecord(scope, [retiredTargetEntry(other.file, other.id, other.cwd, otherIdentity)]),
+		)}\n`;
+		const realPublish = managedSessionStorage.publishManagedTombstone;
+		const publish = vi
+			.spyOn(managedSessionStorage, "publishManagedTombstone")
+			.mockImplementation(async (destination, record, assertOwned) => {
+				if (destination === tombstonePath && record.state === "retired") {
+					await fs.mkdir(path.dirname(destination), { recursive: true, mode: 0o700 });
+					await fs.writeFile(destination, conflict, { mode: 0o600 });
+				}
+				return realPublish(destination, record, assertOwned);
+			});
+		try {
+			SessionOwnershipTestHooks.mode = "enforce";
+			await expectRejected(approved.file, managedOptions(approved.id, identity));
+		} finally {
+			publish.mockRestore();
+		}
+		expect(await Bun.file(approved.file).exists()).toBe(true);
+		expect(await Bun.file(other.file).exists()).toBe(true);
+		expect(await Bun.file(tombstonePath).text()).toBe(conflict);
+	});
+
+	it("rejects a tombstone replaced after publication without adopting extra targets", async () => {
+		const approved = await createManagedSession();
+		const other = await createManagedSession();
+		const identity = identityOf(approved.file);
+		const otherIdentity = identityOf(other.file);
+		const scope = managedScopeFor(approved.file, approved.cwd);
+		const tombstonePath = expectedTombstonePath(scope, approved.file);
+		const replacement = `${JSON.stringify(
+			retiredTombstoneRecord(scope, [
+				retiredTargetEntry(other.file, other.id, other.cwd, otherIdentity),
+				retiredTargetEntry(approved.file, approved.id, approved.cwd, {
+					...identity,
+					sha256: "f".repeat(64),
+				}),
+			]),
+		)}\n`;
+		let replaced = false;
+		const realPublish = managedSessionStorage.publishManagedTombstone;
+		const publish = vi
+			.spyOn(managedSessionStorage, "publishManagedTombstone")
+			.mockImplementation(async (destination, record, assertOwned) => {
+				await realPublish(destination, record, assertOwned);
+				if (!replaced && destination === tombstonePath && record.state === "retired") {
+					replaced = true;
+					await replaceFile(destination, replacement);
+				}
+			});
+		try {
+			SessionOwnershipTestHooks.mode = "enforce";
+			await expectRejected(approved.file, managedOptions(approved.id, identity));
+		} finally {
+			publish.mockRestore();
+		}
+		expect(replaced).toBe(true);
+		expect(await Bun.file(approved.file).exists()).toBe(true);
+		expect(await Bun.file(other.file).exists()).toBe(true);
+		expect(await Bun.file(tombstonePath).text()).toBe(replacement);
 	});
 });
