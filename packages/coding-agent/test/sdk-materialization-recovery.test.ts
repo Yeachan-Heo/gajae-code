@@ -7,6 +7,7 @@ import type { Api, AssistantMessage, Model } from "@gajae-code/ai";
 import { unregisterCustomApis } from "@gajae-code/ai/api-registry";
 import type { AuthCredentialSelector } from "@gajae-code/ai/core";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import { acquireFileLock, FileLockTestHooks } from "@gajae-code/coding-agent/config/file-lock";
 import { materializeActiveModelProfileAssignments } from "@gajae-code/coding-agent/config/model-profile-activation";
 import { ModelRegistry, type ProviderConfigInput } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
@@ -269,6 +270,40 @@ function lastAssistantMessage(session: AgentSession): AssistantMessage {
 	return last;
 }
 
+async function loadDurableRecoverySettings(): Promise<{ settings: Settings; configPath: string }> {
+	const cwd = tempDir.path();
+	const agentDir = path.join(cwd, "durable-profile");
+	const settings = await Settings.loadForScope({ cwd, agentDir });
+	const configPath = settings.getGlobalConfigPath();
+	if (!configPath) throw new Error("Expected a durable settings config path");
+	return { settings, configPath };
+}
+
+function durableConfigLockPath(configPath: string): string {
+	let canonicalConfigPath = path.resolve(configPath);
+	try {
+		canonicalConfigPath = fs.realpathSync(canonicalConfigPath);
+	} catch {
+		// An absent config keeps the normalized lock path used by the writer.
+	}
+	return `${canonicalConfigPath}.lock`;
+}
+
+async function expectPersistedDefaultChain(sessionFile: string, expected: readonly string[]): Promise<void> {
+	const manager = await SessionManager.openReadOnlySnapshot(sessionFile);
+	try {
+		const entries = manager.getBranch().filter(entry => entry.type === "configured_model_chain");
+		expect(entries.at(-1)).toMatchObject({ role: "default", entries: expected });
+	} finally {
+		await manager.close();
+	}
+}
+
+async function settleConfigLock(configPath: string): Promise<void> {
+	const release = await acquireFileLock(configPath, { retries: 10, retryDelayMs: 10 });
+	await release();
+}
+
 describe("SDK model-profile materialization recovery", () => {
 	beforeEach(async () => {
 		tempDir = TempDir.createSync("@sdk-materialization-recovery-");
@@ -282,6 +317,8 @@ describe("SDK model-profile materialization recovery", () => {
 	});
 
 	afterEach(async () => {
+		FileLockTestHooks.afterParentMkdir = undefined;
+		FileLockTestHooks.afterLockDirectoryRetired = undefined;
 		while (sessions.length > 0) await sessions.pop()?.dispose();
 		while (targetSessions.length > 0) await targetSessions.pop()?.dispose();
 		unregisterCustomApis(SOURCE_ID);
@@ -1127,6 +1164,161 @@ describe("SDK model-profile materialization recovery", () => {
 			await settings.close();
 		}
 	});
+
+	for (const failure of ["corrupt-config", "lock-acquire"] as const) {
+		for (const surface of ["startup", "switch"] as const) {
+			it(`keeps the session usable without recording recovery when evidence acquisition fails (${failure}, ${surface})`, async () => {
+				const oldHead = model("old-head");
+				const oldFallback = model("old-fallback");
+				const newHead = model("new-head");
+				const newFallback = model("new-fallback");
+				const oldChain = [selector(oldHead), selector(oldFallback)];
+				const newChain = [selector(newHead), selector(newFallback)];
+				const { settings, configPath } = await loadDurableRecoverySettings();
+				let originalConfig: string | undefined;
+				try {
+					const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
+					const lockPath = durableConfigLockPath(configPath);
+					originalConfig = await Bun.file(configPath).text();
+					const targetBefore = await Bun.file(target.file).text();
+					let armed = false;
+					const armEvidenceFailure = async (): Promise<void> => {
+						if (failure === "corrupt-config") {
+							await Bun.write(configPath, "modelRoles: [broken\n");
+							return;
+						}
+						FileLockTestHooks.afterParentMkdir = async candidate => {
+							if (candidate === lockPath)
+								throw new Error("simulated materialization evidence lock acquisition failure");
+						};
+					};
+					let opened: AgentSession;
+					try {
+						if (surface === "startup") {
+							const manager = await SessionManager.open(target.file);
+							opened = await createSdkSessionWithManager(manager, settings, {
+								extensions: [
+									async () => {
+										if (armed) return;
+										armed = true;
+										await armEvidenceFailure();
+									},
+								],
+							});
+							sessions.push(opened);
+						} else {
+							opened = await openRecoverySwitchSession(settings, oldHead);
+							const originalGetApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+							const getApiKeySpy = vi
+								.spyOn(modelRegistry, "getApiKey")
+								.mockImplementation(async (candidate, sessionId, options) => {
+									const key = await originalGetApiKey(candidate, sessionId, options);
+									if (!armed) {
+										armed = true;
+										await armEvidenceFailure();
+									}
+									return key;
+								});
+							try {
+								expect(await opened.switchSession(target.file)).toBe(true);
+							} finally {
+								getApiKeySpy.mockRestore();
+							}
+						}
+					} finally {
+						FileLockTestHooks.afterParentMkdir = undefined;
+					}
+					expect(armed).toBe(true);
+					expect(opened.model?.id).toBe(newHead.id);
+					expect(opened.getConfiguredModelChain("default")).toEqual(oldChain);
+					expect(await Bun.file(target.file).text()).toBe(targetBefore);
+					requestedModels = [];
+					await opened.prompt("usable after unavailable recovery evidence");
+					await opened.waitForIdle();
+					expect(lastAssistantMessage(opened).stopReason).toBe("stop");
+				} finally {
+					if (originalConfig !== undefined) await Bun.write(configPath, originalConfig);
+					await settings.close();
+				}
+			});
+		}
+	}
+
+	for (const surface of ["startup", "switch"] as const) {
+		it(`keeps the recovered chain recorded when evidence lock release fails after append (${surface})`, async () => {
+			const oldHead = model("old-head");
+			const oldFallback = model("old-fallback");
+			const newHead = model("new-head");
+			const newFallback = model("new-fallback");
+			const oldChain = [selector(oldHead), selector(oldFallback)];
+			const newChain = [selector(newHead), selector(newFallback)];
+			const { settings, configPath } = await loadDurableRecoverySettings();
+			try {
+				const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
+				const lockPath = durableConfigLockPath(configPath);
+				const targetBefore = await Bun.file(target.file).text();
+				let armed = false;
+				let releaseFailures = 0;
+				const armReleaseFailure = (): void => {
+					FileLockTestHooks.afterLockDirectoryRetired = async candidate => {
+						if (candidate !== lockPath) return;
+						releaseFailures++;
+						throw new Error("simulated materialization evidence lock release failure");
+					};
+				};
+				let opened: AgentSession;
+				try {
+					if (surface === "startup") {
+						const manager = await SessionManager.open(target.file);
+						opened = await createSdkSessionWithManager(manager, settings, {
+							extensions: [
+								() => {
+									if (armed) return;
+									armed = true;
+									armReleaseFailure();
+								},
+							],
+						});
+						sessions.push(opened);
+					} else {
+						opened = await openRecoverySwitchSession(settings, oldHead);
+						const originalGetApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+						const getApiKeySpy = vi
+							.spyOn(modelRegistry, "getApiKey")
+							.mockImplementation(async (candidate, sessionId, options) => {
+								const key = await originalGetApiKey(candidate, sessionId, options);
+								if (!armed) {
+									armed = true;
+									armReleaseFailure();
+								}
+								return key;
+							});
+						try {
+							expect(await opened.switchSession(target.file)).toBe(true);
+						} finally {
+							getApiKeySpy.mockRestore();
+						}
+					}
+				} finally {
+					FileLockTestHooks.afterLockDirectoryRetired = undefined;
+				}
+				expect(armed).toBe(true);
+				expect(releaseFailures).toBe(1);
+				expect(opened.model?.id).toBe(newHead.id);
+				expect(opened.getConfiguredModelChain("default")).toEqual(newChain);
+				expect(await Bun.file(target.file).text()).not.toBe(targetBefore);
+				await expectPersistedDefaultChain(target.file, newChain);
+				await settleConfigLock(configPath);
+				requestedModels = [];
+				await opened.prompt("usable after evidence lock release failure");
+				await opened.waitForIdle();
+				expect(lastAssistantMessage(opened).stopReason).toBe("stop");
+			} finally {
+				FileLockTestHooks.afterLockDirectoryRetired = undefined;
+				await settings.close();
+			}
+		});
+	}
 
 	it("does not persist a stale recovery chain when a newer default is written during SDK startup", async () => {
 		const oldHead = model("old-head");
