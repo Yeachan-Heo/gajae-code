@@ -5946,21 +5946,29 @@ export class TUI extends Container {
 						let unchanged = oldTop;
 						while (unchanged > laneOffset && sameRow(unchanged - 1, 0)) unchanged--;
 						if (unchanged > laneOffset) {
-							// Match a contiguous neighborhood across the frontier, not the
-							// entire suffix. Extend into history to distinguish repeated rows.
+							// Compare at most one screen on each side. Prefer the smaller
+							// displacement on ties so repeated rows cannot hide unseen text.
+							// When the boundary is inside a repeated run, use the start of
+							// that run to distinguish otherwise identical neighborhoods.
+							let runStart = oldTop - 1;
+							while (runStart > laneOffset && previous[runStart - 1] === previous[oldTop - 1]) runStart--;
+							const first = Math.max(laneOffset, oldTop - height);
+							const last = Math.min(this.#livePreviewStart, oldTop + height);
 							let best = 0;
 							let shift = 0;
-							for (let delta = -removed; delta > 0; delta--) {
-								if (!sameRow(oldTop - 1, delta)) continue;
+							for (let delta = 1; delta <= -removed; delta++) {
+								if (!sameRow(oldTop - 1, delta) || (oldTop < last && !sameRow(oldTop, delta))) continue;
 								let end = oldTop;
-								while (end < this.#livePreviewStart && sameRow(end, delta)) end++;
+								while (end < last && sameRow(end, delta)) end++;
 								let start = oldTop - 1;
-								while (start > laneOffset && sameRow(start - 1, delta)) start--;
-								if (end - start > best) {
-									best = end - start;
+								while (start > first && sameRow(start - 1, delta)) start--;
+								const aligned = runStart > laneOffset && sameRow(runStart - 1, delta);
+								const score = end - start + (aligned ? 1 : 0);
+								if (score > best) {
+									best = score;
 									shift = delta;
 								}
-								if (end === this.#livePreviewStart && start <= unchanged - 1) break;
+								if (end === last && start === first && (aligned || runStart > first)) break;
 							}
 							this.#liveTailBaselineViewportTop += shift;
 							this.#nativeScrollbackViewportTop = this.#liveTailBaselineViewportTop;
