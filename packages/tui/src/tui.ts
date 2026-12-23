@@ -5569,6 +5569,7 @@ export class TUI extends Container {
 		let stitched = false;
 		let frontierSpacerLineCount = 0;
 		let retainedFrontierContraction = false;
+		let strandedContraction = false;
 		if (
 			reusedAnchor !== null &&
 			layoutPrefixEligible &&
@@ -5642,7 +5643,7 @@ export class TUI extends Container {
 				// A stranded contraction would otherwise repaint the whole live viewport as frontier
 				// padding. Drop the frontier padding for it so the transcript tail stays visible;
 				// the viewport-only repaint below still preserves native scrollback.
-				const strandedContraction = retainedFrontierContraction && sourceTranscriptLineCount <= prevViewportTop;
+				strandedContraction = retainedFrontierContraction && sourceTranscriptLineCount <= prevViewportTop;
 				const minimumLineCount =
 					liveTailPresent || settlingLiveTail
 						? liveTailRetainedFrontier
@@ -6440,7 +6441,20 @@ export class TUI extends Container {
 			return;
 		}
 		if (newLines.length < this.#previousLines.length && nextLiveViewportTop !== prevViewportTop) {
-			viewportRepaint(`content contraction changed viewport top (${prevViewportTop} -> ${nextLiveViewportTop})`);
+			const repainted = viewportRepaint(
+				`content contraction changed viewport top (${prevViewportTop} -> ${nextLiveViewportTop})`,
+			);
+			if (repainted && strandedContraction) {
+				// The stranded contraction repaints an already-committed tail into the live
+				// viewport. Keep native admission at the pre-contraction committed prefix so
+				// later appends repaint this tail in place until new output scrolls past it.
+				const admissionTop = Math.min(sourceTranscriptLineCount, this.#nativeScrollbackViewportTop);
+				this.#scrollbackResumeViewportTop = admissionTop;
+				this.#nativeScrollbackViewportTop = admissionTop;
+				this.#durableLineCount = newLines.length;
+				this.#durableRenderedLines = newLines.slice();
+				this.#durableRawLines = rawLines.slice();
+			}
 			return;
 		}
 		if (distinctPostContractionRows) this.#scrollbackResumeViewportTop = undefined;

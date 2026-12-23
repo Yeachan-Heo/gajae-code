@@ -633,7 +633,14 @@ describe("TUI bottom-pinned layout", () => {
 	for (const isProcessTerminal of [false, true]) {
 		it(`compacts a fully stranded contraction without clearing scrollback when clearOnShrink is off (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
 			const term = new VirtualTerminal(40, 6, { isProcessTerminal });
+			const seedRows = await seedShellHistory(term);
 			const tui = new TUI(term);
+			const nativeHistory = (): string[] =>
+				term
+					.getScrollBuffer()
+					.slice(0, -term.rows)
+					.map(line => line.trimEnd());
+			const nativeTranscriptRows = (): string[] => nativeHistory().filter(line => line.startsWith("transcript-"));
 			const transcript = new MutableLinesComponent(["transcript-0", "transcript-1", "transcript-2"]);
 			const working = new MutableLinesComponent(["working-0"]);
 			const status = new LinesComponent(["status"]);
@@ -672,6 +679,8 @@ describe("TUI bottom-pinned layout", () => {
 				const scrollBuffer = term.getScrollBuffer().map(line => line.trimEnd());
 				const rows = Array.from({ length: 14 }, (_value, index) => `transcript-${index}`);
 				expect(scrollBuffer.filter(line => line.startsWith("transcript-"))).toEqual([...rows, ...rows.slice(-5)]);
+				expect(nativeTranscriptRows()).toEqual(rows);
+				expect(scrollBuffer.filter(line => line.startsWith("shell-history-"))).toEqual(seedRows);
 
 				transcript.setLines([...rows, "transcript-14"]);
 				tui.requestRender();
@@ -684,6 +693,38 @@ describe("TUI bottom-pinned layout", () => {
 					"transcript-14",
 					"status",
 				]);
+				expect(nativeTranscriptRows()).toEqual(rows);
+
+				const displacedRows = Array.from({ length: 19 }, (_value, index) => `transcript-${index}`);
+				transcript.setLines(displacedRows);
+				tui.requestRender();
+				await term.waitForRender();
+				expect(term.getViewport().map(line => line.trimEnd())).toEqual([
+					"transcript-14",
+					"transcript-15",
+					"transcript-16",
+					"transcript-17",
+					"transcript-18",
+					"status",
+				]);
+				expect(nativeTranscriptRows()).toEqual(rows);
+				expect(term.getScrollBuffer().filter(line => line.startsWith("shell-history-"))).toEqual(seedRows);
+				expect(term.getWriteLog().join("")).not.toContain("\x1b[3J");
+
+				transcript.setLines([...displacedRows, "transcript-19"]);
+				tui.requestRender();
+				await term.waitForRender();
+				expect(term.getViewport().map(line => line.trimEnd())).toEqual([
+					"transcript-15",
+					"transcript-16",
+					"transcript-17",
+					"transcript-18",
+					"transcript-19",
+					"status",
+				]);
+				expect(nativeTranscriptRows()).toEqual([...rows, "transcript-14"]);
+				expect(term.getScrollBuffer().filter(line => line.startsWith("shell-history-"))).toEqual(seedRows);
+				expect(term.getWriteLog().join("")).not.toContain("\x1b[3J");
 			} finally {
 				tui.stop();
 			}
