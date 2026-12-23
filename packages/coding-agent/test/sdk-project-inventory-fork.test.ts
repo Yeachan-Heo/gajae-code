@@ -284,7 +284,10 @@ describe("forkEmbeddedSession", () => {
 				nodeFs.chmodSync(source.file, 0o600);
 				return prepared;
 			});
-			await expect(forkEmbeddedSession(input)).rejects.toMatchObject({ cause: { reason: "identity-mismatch" } });
+			const result = forkEmbeddedSession(input);
+			await expect(result).rejects.not.toBeInstanceOf(EmbeddedForkOutcomeUnknownError);
+			await expect(result).rejects.toThrow("before publication");
+			await expect(result).rejects.toMatchObject({ cause: { reason: "identity-mismatch" } });
 			expect(repair).toHaveBeenCalledTimes(1);
 			expect((await fs.stat(source.file)).mode & 0o777).toBe(0o600);
 			expect(await Bun.file(source.file).text()).toBe(original);

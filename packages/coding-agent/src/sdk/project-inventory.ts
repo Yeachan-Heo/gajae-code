@@ -54,9 +54,9 @@ export async function forkEmbeddedSession(
 			throw new EmbeddedForkOutcomeUnknownError(error);
 		});
 		if (copied.kind === "forked") return copied.manager;
-		// File-backed forks check schema and size before publication. Identity failures
-		// can also come from the final source check after publication.
-		if (copied.reason === "malformed" || copied.reason === "oversized")
+		// Returned failures before publication (schema, size, or source identity
+		// revalidation) leave no destination transcript and are safe to retry.
+		if (!publicationStarted)
 			throw new Error("Could not create captured session fork: source rejected before publication", {
 				cause: copied,
 			});
