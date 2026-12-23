@@ -82,6 +82,23 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		}
 	});
 
+	it("redacts escaped unterminated nested credentials before egress", () => {
+		const backslash = "\\";
+		for (const input of [
+			`database: sqlite\npassword=${backslash}"outer\napiKey=${backslash}" secret-value\nafter=keep`,
+			`database: sqlite\npassword=${backslash}"outer\n${backslash}"apiKey${backslash}": ${backslash}" secret-value\nafter=keep`,
+		]) {
+			const verdict = sanitizeExternalCrashV1(input);
+			expect(verdict.ok).toBe(true);
+			if (verdict.ok) {
+				for (const secret of ["outer", "secret-value", "after=keep"]) {
+					expect(verdict.value).not.toContain(secret);
+				}
+				expect(verdict.value).toContain("«redacted»");
+			}
+		}
+	});
+
 	it("redacts closed multiline credentials followed by concatenation before egress", () => {
 		for (const input of [
 			"database: sqlite\npassword=`first-secret\nsecret-continuation` + suffix",

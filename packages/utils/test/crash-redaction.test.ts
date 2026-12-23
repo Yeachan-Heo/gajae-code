@@ -325,6 +325,48 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("masks escaped unterminated nested assignments through an unambiguous close or EOF", () => {
+		const redacted = "«redacted»";
+		const backslash = "\\";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				for (const quote of ['"', "'", "`"]) {
+					for (const nestedLine of [
+						`apiKey=${backslash}${quote} secret-value`,
+						`"apiKey"=${backslash}${quote} secret-value`,
+						`${backslash}"apiKey${backslash}": ${backslash}${quote} secret-value`,
+					]) {
+						const open = [`password=${backslash}${quote}outer`, nestedLine, "after=keep"].join(newline);
+						const output = redact(open);
+						for (const secret of ["outer", "secret-value", "after=keep"]) {
+							expect(output).not.toContain(secret);
+						}
+						expect(output).toBe([`password=${backslash}${quote}${redacted}`, redacted, redacted].join(newline));
+
+						const closed = [
+							`password=${backslash}${quote}outer`,
+							nestedLine,
+							`opaque-tail${backslash}${quote}`,
+							"after=diagnostic-keep",
+						].join(newline);
+						const closedOutput = redact(closed);
+						for (const secret of ["outer", "secret-value", "opaque-tail"]) {
+							expect(closedOutput).not.toContain(secret);
+						}
+						expect(closedOutput).toBe(
+							[
+								`password=${backslash}${quote}${redacted}`,
+								redacted,
+								`${redacted}${backslash}${quote}`,
+								"after=diagnostic-keep",
+							].join(newline),
+						);
+					}
+				}
+			}
+		}
+	});
+
 	it("masks even-backslash openers with unmatched interior quotes at EOF without a newline", () => {
 		const redacted = "«redacted»";
 		const backslash = "\\";

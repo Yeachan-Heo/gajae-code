@@ -1429,6 +1429,45 @@ after=keep`;
 		}
 	});
 
+	it("persists masked escaped unterminated nested assignments", async () => {
+		const backslash = "\\";
+		for (const newline of ["\n", "\r\n"]) {
+			for (const nestedLine of [
+				`apiKey=${backslash}" secret-value`,
+				`"apiKey"=${backslash}" secret-value`,
+				`${backslash}"apiKey${backslash}": ${backslash}" secret-value`,
+			]) {
+				const openTarget = tempCrashLog();
+				const openMessage = [`password=${backslash}"outer`, nestedLine, "after=keep"].join(newline);
+				expect(recordFatalCrash("Uncaught Exception", new Error(openMessage), { path: openTarget })).toBe(
+					openTarget,
+				);
+				const openContents = await Bun.file(openTarget).text();
+				expect(openContents).toContain("«redacted»");
+				for (const secret of ["outer", "secret-value", "after=keep"]) {
+					expect(openContents).not.toContain(secret);
+				}
+
+				const closedTarget = tempCrashLog();
+				const closedMessage = [
+					`password=${backslash}"outer`,
+					nestedLine,
+					`opaque-tail${backslash}"`,
+					"after=diagnostic-keep",
+				].join(newline);
+				const closedError = new Error(closedMessage);
+				closedError.stack = [`Error: ${closedMessage}`, "    at realFrame (app.ts:9:1)"].join(newline);
+				expect(recordFatalCrash("Uncaught Exception", closedError, { path: closedTarget })).toBe(closedTarget);
+				const closedContents = await Bun.file(closedTarget).text();
+				expect(closedContents).toContain("after=diagnostic-keep");
+				expect(closedContents).toContain("    at realFrame (app.ts:9:1)");
+				for (const secret of ["outer", "secret-value", "opaque-tail"]) {
+					expect(closedContents).not.toContain(secret);
+				}
+			}
+		}
+	});
+
 	it("persists masked balanced stack literals on continuation lines through external close", async () => {
 		const backslash = "\\";
 		for (const newline of ["\n", "\r\n"]) {

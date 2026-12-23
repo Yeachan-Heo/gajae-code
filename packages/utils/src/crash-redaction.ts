@@ -697,6 +697,9 @@ function findMultilineQuotedValueEnd(
 	let contextualLine = false;
 	let delimiterCount = 0;
 	let candidate: MultilineQuotedValueEnd | undefined;
+	// A nested assignment line's first value delimiter opens that assignment's
+	// quoted value; it cannot close the enclosing credential on its own.
+	let nestedValueStart = -1;
 	while (index < text.length) {
 		const character = text[index];
 		if (character === "\\") {
@@ -714,11 +717,15 @@ function findMultilineQuotedValueEnd(
 					: CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.slice(quoteIndex + 1, quoteIndex + 3));
 				if (!escaped || matchesOpening) {
 					delimiterCount++;
-					candidate =
-						closed && !hasLineContinuation(text, quoteIndex + 1)
-							? { end: index, resume: quoteIndex + 1 }
-							: undefined;
-					if (candidate && !contextualLine) return candidate;
+					if (index === nestedValueStart) {
+						candidate = undefined;
+					} else {
+						candidate =
+							closed && !hasLineContinuation(text, quoteIndex + 1)
+								? { end: index, resume: quoteIndex + 1 }
+								: undefined;
+						if (candidate && !contextualLine) return candidate;
+					}
 				}
 				index = quoteIndex + 1;
 				continue;
@@ -731,6 +738,7 @@ function findMultilineQuotedValueEnd(
 			onOpeningLine = false;
 			candidate = undefined;
 			delimiterCount = 0;
+			nestedValueStart = -1;
 			// Balanced literals on a nested assignment or stack line belong to that line.
 			const next = text.indexOf("\n", index + 1);
 			const line = text.slice(index + 1, next === -1 ? text.length : next);
@@ -739,6 +747,7 @@ function findMultilineQuotedValueEnd(
 				const assignment = prefix.exec(line);
 				if (!assignment) continue;
 				// Count delimiters in the nested value, never those enclosing its key.
+				nestedValueStart = index + 1 + assignment[0].length;
 				index += assignment[0].length;
 				contextualLine = true;
 				break;
