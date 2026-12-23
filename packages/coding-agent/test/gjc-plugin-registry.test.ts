@@ -154,16 +154,20 @@ describe("GJC plugin registry", () => {
 
 			const forced = await loadEffectiveGjcPluginRegistry(cwd, { includeProject: true });
 			expect(forced.map(e => `${e.scope}:${e.name}`)).toEqual(["user:user-only"]);
-			expect(await readRegistry("project", cwd, { migrate: false })).toMatchObject({
-				scope: "project",
-				plugins: [],
-			});
+			await updateRegistry("project", cwd, entries => [...entries, entry("second", "project", "/second")]);
+			const stored = await readRegistry("project", cwd, { migrate: false });
+			expect(stored.plugins.map(plugin => plugin.name)).toEqual(["project-only", "second"]);
+			expect(await loadEffectiveGjcPluginRegistry(cwd)).toEqual(excluded);
 		} finally {
 			if (previous === undefined) delete process.env.GJC_DISABLE_PROJECT_PLUGINS;
 			else process.env.GJC_DISABLE_PROJECT_PLUGINS = previous;
 		}
 		const defaults = await loadEffectiveGjcPluginRegistry(cwd);
-		expect(defaults.map(e => `${e.scope}:${e.name}`)).toEqual(["user:user-only", "project:project-only"]);
+		expect(defaults.map(e => `${e.scope}:${e.name}`)).toEqual([
+			"user:user-only",
+			"project:project-only",
+			"project:second",
+		]);
 	});
 
 	test("loadEffectiveGjcPluginRegistry excludes project entries while preserving user entries", async () => {

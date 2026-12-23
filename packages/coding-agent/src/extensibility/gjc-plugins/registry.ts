@@ -321,15 +321,13 @@ export interface GjcPluginRegistryReadOptions extends GjcPluginScopeOptions {
  * policy takes precedence over an explicit includeProject.
  */
 export function isGjcPluginProjectScopeExcluded(options?: GjcPluginScopeOptions): boolean {
-	return (
-		process.env.GJC_DISABLE_PROJECT_PLUGINS === "1" ||
-		options?.excludeProjectScope === true ||
-		options?.includeProject === false
-	);
+	return process.env.GJC_DISABLE_PROJECT_PLUGINS === "1" || isProjectScopeExcluded("project", options);
 }
 
 function isProjectScopeExcluded(scope: GjcPluginScope, options: GjcPluginScopeOptions | undefined): boolean {
-	return scope === "project" && isGjcPluginProjectScopeExcluded(options);
+	// Management reads feed read-modify-write operations. Runtime policy must not
+	// make an existing registry look empty to an installer or updater.
+	return scope === "project" && (options?.excludeProjectScope === true || options?.includeProject === false);
 }
 
 /**
@@ -657,7 +655,7 @@ export async function loadEffectiveGjcPluginRegistry(
 ): Promise<GjcPluginRegistryEntry[]> {
 	const readOptions = options.migrate === undefined ? options : { ...options, migrate: options.migrate };
 	const user = await readRegistry("user", cwd, readOptions);
-	if (isProjectScopeExcluded("project", options)) return sortRegistryEntries(user.plugins);
+	if (isGjcPluginProjectScopeExcluded(options)) return sortRegistryEntries(user.plugins);
 	const project = await readRegistry("project", cwd, readOptions);
 	return sortRegistryEntries([...user.plugins, ...project.plugins]);
 }
