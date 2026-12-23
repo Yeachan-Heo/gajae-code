@@ -91,7 +91,7 @@ export function computeMCPImplementationIdentity(serverName: string, config: MCP
 			.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
 		return sha256(
 			JSON.stringify({
-				schemaVersion: 1,
+				schemaVersion: 2,
 				serverName,
 				transport: config.type,
 				endpoint: canonicalizeMCPEndpoint(config.url).identity,
@@ -100,6 +100,14 @@ export function computeMCPImplementationIdentity(serverName: string, config: MCP
 				headers,
 				authKind: config.auth?.type ?? "none",
 				authScope: config.auth?.credentialId ?? "",
+				authTokenUrl: config.auth?.tokenUrl ?? "",
+				authClientId: config.auth?.clientId ?? "",
+				authClientSecretDigest: config.auth?.clientSecret ? sha256(config.auth.clientSecret) : "",
+				oauthClientId: config.oauth?.clientId ?? "",
+				oauthClientSecretDigest: config.oauth?.clientSecret ? sha256(config.oauth.clientSecret) : "",
+				oauthRedirectUri: config.oauth?.redirectUri ?? "",
+				oauthCallbackPort: config.oauth?.callbackPort ?? 0,
+				oauthCallbackPath: config.oauth?.callbackPath ?? "",
 			}),
 		);
 	}

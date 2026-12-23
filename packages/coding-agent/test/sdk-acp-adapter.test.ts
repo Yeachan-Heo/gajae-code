@@ -1371,6 +1371,7 @@ test("the production ACP MCP launch path preserves broker admission timeout fail
 			filtersSessionEnv: 1,
 			filtersEmbeddedLaunchEnv: 1,
 			exitReceipts: 1,
+			subsessions: 1,
 			ownerId: "acp-admission-timeout-owner",
 			pid: process.pid,
 			host: "127.0.0.1",

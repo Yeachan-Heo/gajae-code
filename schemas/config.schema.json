@@ -36,7 +36,7 @@
 					"type": "object",
 					"additionalProperties": {
 						"type": "string",
-						"pattern": "^(id:[1-9][0-9]*|email:[^@\\s]+@[^@\\s]+|account:\\S+)$"
+						"pattern": "^(id:[1-9][0-9]*|email:[^@\\s]+@[^@\\s]+|account:\\S+|org:\\S+)$"
 					},
 					"default": {}
 				},
@@ -2761,7 +2761,8 @@
 						"keenable",
 						"specstream",
 						"sofya",
-						"contextdev"
+						"contextdev",
+						"tinyfish"
 					],
 					"default": "auto"
 				},
@@ -2790,7 +2791,8 @@
 							"keenable",
 							"specstream",
 							"sofya",
-							"contextdev"
+							"contextdev",
+							"tinyfish"
 						]
 					},
 					"description": "Ordered fallback web search providers after the active model native provider",
@@ -3250,7 +3252,8 @@
 						"keenable",
 						"specstream",
 						"sofya",
-						"contextdev"
+						"contextdev",
+						"tinyfish"
 					],
 					"description": "Provider for web search tool",
 					"default": "auto"

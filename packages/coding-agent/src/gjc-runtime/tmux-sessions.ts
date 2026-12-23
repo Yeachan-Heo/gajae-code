@@ -7,7 +7,7 @@ import { type Process, verifyOwnerOnlyPathSecurity } from "@gajae-code/natives";
 import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
-import { hasMacOSMallocEnv, macOSMallocEnvUnsetArgs } from "../cli/malloc-env-guard";
+import { hasMacOSMallocEnv } from "../cli/malloc-env-guard";
 import { observeProcessIncarnation, type ProcessIncarnationObservation } from "../sdk/broker/process-incarnation";
 import {
 	managedDirectoryRoot,
@@ -1035,11 +1035,14 @@ export function createGjcTmuxSession(
 				})
 			: (() => {
 					// The pane process must stay the exact supervisor; never let the CLI malloc
-					// guard re-exec it below the pane PID.
-					const unsetArgs = launch && platform === "darwin" ? `${macOSMallocEnvUnsetArgs().join(" ")} ` : "";
-					return `exec env ${unsetArgs}${Object.entries(childEnvironment)
+					// guard re-exec it below the pane PID. Hosted children launch with a clean
+					// environment so unrelated variables retained by a shared tmux server cannot
+					// leak past the broker's inherited-environment allowlist.
+					const scrubMacOSMalloc = launch && platform === "darwin";
+					const envPrefix = launch ? "exec env -i " : "exec env ";
+					return `${envPrefix}${Object.entries(childEnvironment)
 						// An explicit spawn override must not re-add what the scrub removed.
-						.filter(([name]) => !unsetArgs || !hasMacOSMallocEnv({ [name]: "" }))
+						.filter(([name]) => !scrubMacOSMalloc || !hasMacOSMallocEnv({ [name]: "" }))
 						.map(([name, value]) => `${name}=${shellQuote(value)}`)
 						.join(" ")} ${invocation.map(shellQuote).join(" ")}`;
 				})();

@@ -59,6 +59,7 @@ import {
 	observeProcessIncarnation,
 	type ProcessIncarnationObservation,
 } from "../../src/sdk/broker/process-incarnation";
+import type { SpawnSubstrateLaunchSpec } from "../../src/sdk/broker/spawn-authority";
 import { createSpawnSubstrateProvider } from "../../src/sdk/broker/spawn-substrate";
 import { prepareManagedDirectoryRoot } from "../../src/session/internal/managed-session-storage";
 
@@ -1087,6 +1088,117 @@ describe("GJC tmux session management", () => {
 		expect(innerCommand).toContain("GJC_MANAGED_OWNER_REDACT_COMMAND='1'");
 	});
 
+	it.skipIf(process.platform === "win32")(
+		"keeps an inherited-only PATH in managed POSIX tmux so a bare-command stdio MCP server starts",
+		async () => {
+			const root = fsSync.realpathSync(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-managed-path-mcp-")));
+			fixtureDirectories.push(root);
+			const binDir = path.join(root, "bin");
+			const workspace = path.join(root, "workspace");
+			await fs.mkdir(binDir);
+			await fs.mkdir(workspace);
+			const marker = path.join(root, "mcp-started");
+			await fs.writeFile(
+				path.join(binDir, "fixture-mcp-server"),
+				`#!/bin/sh\nprintf ready > "$1"\nexec sleep 30\n`,
+				{ mode: 0o755 },
+			);
+			const resultFile = path.join(root, "fixture-result.json");
+			const fixtureEntry = path.join(root, "managed-fixture.ts");
+			const stdioTransportSource = path.resolve(import.meta.dir, "../../src/runtime-mcp/transports/stdio.ts");
+			await fs.writeFile(
+				fixtureEntry,
+				`import { existsSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { StdioTransport } from ${JSON.stringify(stdioTransportSource)};
+const transport = new StdioTransport({
+	type: "stdio",
+	command: "fixture-mcp-server",
+	args: [${JSON.stringify(marker)}],
+	noInheritEnv: true,
+	cwd: ${JSON.stringify(workspace)},
+});
+await transport.connect();
+const connected = transport.connected;
+let markerReady = false;
+for (let attempt = 0; attempt < 100 && !markerReady; attempt += 1) {
+	markerReady = existsSync(${JSON.stringify(marker)});
+	if (!markerReady) await new Promise(resolve => setTimeout(resolve, 20));
+}
+await transport.close();
+await writeFile(${JSON.stringify(resultFile)}, JSON.stringify({ connected, markerReady, path: process.env.PATH ?? null }));
+`,
+			);
+			let capturedSpec: SpawnSubstrateLaunchSpec | undefined;
+			let capturedLaunchEnv: NodeJS.ProcessEnv | undefined;
+			const provider = createSpawnSubstrateProvider({
+				platform: "darwin",
+				env: { GJC_TMUX_COMMAND: "tmux" },
+				selectMultiplexer: () => "tmux",
+				launchManaged: (spec, launchEnv) => {
+					capturedSpec = spec;
+					capturedLaunchEnv = launchEnv;
+					return {
+						name: "managed-child",
+						nativeSessionId: "$1",
+						serverPid: 1,
+						serverStartTime: "test",
+						ownerGeneration: "generation",
+						sessionId: "broker-child",
+						sessionStateFile: path.join(root, "state.json"),
+						pid: 701,
+						providerIdentity: '["native-tmux","tmux",null,null]',
+					};
+				},
+				verifyManaged: () => "verified",
+				closeManaged: async () => {},
+				processIncarnation: () => "darwin:701",
+			});
+			const launched = await provider.launch({
+				childSessionId: "broker-child",
+				cwd: workspace,
+				argv: ["child-command"],
+				inheritedEnv: { PATH: binDir, HOME: root },
+				env: { CHILD_SETTING: "enabled" },
+			});
+			expect(launched.ok).toBe(true);
+			expect(capturedSpec?.env).toEqual({ PATH: binDir, HOME: root, CHILD_SETTING: "enabled" });
+			let plannedArgv: string[] | undefined;
+			__setCreateOwnerIsolationForTests({
+				probe: { readCallerCgroup: () => null, probeServer: () => ({ state: "absent" }) },
+				execute: plan => {
+					if (!plan.ok) throw new Error("expected owner-isolation plan");
+					plannedArgv = [...plan.execution.argv];
+					return { ok: false, code: "scope_bootstrap_failed", diagnostic: "test-stop" };
+				},
+			});
+			expect(() =>
+				createGjcTmuxSession(capturedLaunchEnv!, {
+					platform: "darwin",
+					launch: capturedSpec,
+					supervisorArgvForTest: [process.execPath, fixtureEntry],
+				}),
+			).toThrow("gjc_tmux_owner_isolation_scope_bootstrap_failed:test-stop");
+			const paneCommand = plannedArgv?.at(-1);
+			expect(paneCommand).toStartWith("exec env -i ");
+			expect(paneCommand).toContain(`PATH='${binDir}'`);
+			// The pane command carries its own environment; the outer environment must not rescue it.
+			const child = Bun.spawn(["/bin/sh", "-c", paneCommand!], {
+				cwd: workspace,
+				env: { GJC_TEST_AMBIENT_SECRET: "not-available-to-the-pane" },
+				stdin: "ignore",
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			expect(await child.exited).toBe(0);
+			expect(JSON.parse(await fs.readFile(resultFile, "utf8"))).toEqual({
+				connected: true,
+				markerReady: true,
+				path: binDir,
+			});
+		},
+	);
+
 	// A Linux service cgroup plans a scoped bootstrap that carries the tmux argv
 	// in its stdin request; a safe cgroup (and macOS) executes the tmux argv directly.
 	it.skipIf(process.platform === "win32").each([
@@ -1319,7 +1431,7 @@ describe("GJC tmux session management", () => {
 			// Stands in for the source CLI entry: it records what the pane supervisor saw.
 			await fs.writeFile(
 				entry,
-				`require("node:fs").writeFileSync(${JSON.stringify(observedFile)}, JSON.stringify({ pid: process.pid, malloc: process.env.MallocStackLogging ?? null, noCompact: process.env.MallocStackLoggingNoCompact ?? null, supervisor: process.argv.includes("--internal-managed-owner-supervisor") }));`,
+				`require("node:fs").writeFileSync(${JSON.stringify(observedFile)}, JSON.stringify({ pid: process.pid, malloc: process.env.MallocStackLogging ?? null, noCompact: process.env.MallocStackLoggingNoCompact ?? null, ambient: process.env.GJC_TEST_AMBIENT_SECRET ?? null, supervisor: process.argv.includes("--internal-managed-owner-supervisor") }));`,
 				{ mode: 0o600 },
 			);
 			await fs.writeFile(path.join(cwd, ".env"), "MallocStackLogging=1\nMallocStackLoggingNoCompact=1\n", {
@@ -1387,6 +1499,7 @@ describe("GJC tmux session management", () => {
 			}
 			const paneCommand = executedArgv.at(-1);
 			if (!paneCommand) throw new Error("managed create did not build a pane command");
+			expect(paneCommand).toStartWith("exec env -i ");
 			expect(paneCommand).toContain(
 				`'${process.execPath}' '--no-env-file' '${entry}' '--internal-managed-owner-supervisor' '--' 'child-command'`,
 			);
@@ -1395,6 +1508,8 @@ describe("GJC tmux session management", () => {
 			delete childEnv.GJC_MALLOC_ENV_REEXEC;
 			delete childEnv.MallocStackLogging;
 			delete childEnv.MallocStackLoggingNoCompact;
+			// Simulate an unrelated variable retained by the shared tmux server environment.
+			childEnv.GJC_TEST_AMBIENT_SECRET = "ambient-secret-must-not-pass";
 			const owner = Bun.spawn(["/bin/sh", "-c", paneCommand], {
 				cwd,
 				stdin: "ignore",
@@ -1408,6 +1523,7 @@ describe("GJC tmux session management", () => {
 					pid: owner.pid,
 					malloc: null,
 					noCompact: null,
+					ambient: null,
 					supervisor: true,
 				});
 			} finally {
@@ -1509,7 +1625,7 @@ describe("GJC tmux session management", () => {
 		// The Broker pane command execs the supervisor with the macOS malloc env scrubbed,
 		// so the CLI malloc guard cannot re-exec it below the pinned pane PID.
 		const paneCommand = executedArgv.at(-1);
-		expect(paneCommand).toStartWith("exec env -u MallocStackLogging -u MallocStackLoggingNoCompact ");
+		expect(paneCommand).toStartWith("exec env -i ");
 		expect(paneCommand).toEndWith("'--internal-managed-owner-supervisor' '--' 'child-command'");
 		expect(paneCommand).not.toContain("MallocStackLogging=");
 		expect(paneCommand).toContain("KEEP='yes'");
