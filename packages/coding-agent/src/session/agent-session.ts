@@ -8047,21 +8047,23 @@ export class AgentSession {
 				// stays the pending awaited result until its run is accepted or the attempt ends.
 				const dropEpoch = this.#yieldDropEpoch;
 				const abandoned = () =>
-					dropEpoch !== this.#yieldDropEpoch ||
+					(!awaitedBatch && dropEpoch !== this.#yieldDropEpoch) ||
 					this.#isDisposed ||
 					this.#sessionAdmissionClosing ||
 					this.#sessionAdmissionClosed !== false ||
 					this.#disposeAbortController.signal.aborted ||
 					this.sessionManager !== manager ||
 					manager.getSessionIdentityGeneration() !== identity;
+				// An abort drops queued results, but an awaited batch already at the ownership gate
+				// is out of its reach: the gate's outcome decides whether its turn still runs.
 				const fenced = () =>
-					deliverySignal.aborted ||
+					(!awaitedBatch && (deliverySignal.aborted || this.#abortUnwind !== undefined)) ||
 					this.#yieldBranchGeneration() !== branch ||
 					this.#sessionTransitionCompletion !== transition ||
 					this.#sessionTransitionKind !== undefined ||
 					this.#handoffTransitionActive ||
-					this.#abortUnwind !== undefined ||
 					this.#cancelAndSubmitInProgress;
+				const gateSignal = awaitedBatch ? this.#disposeAbortController.signal : deliverySignal;
 				let inFlight = awaitedBatch;
 				if (inFlight) this.#awaitedDeliveriesInFlight++;
 				const endFlight = () => {
@@ -8081,8 +8083,8 @@ export class AgentSession {
 						}
 						if (!abandoned() && !fenced()) {
 							// Idle delivery bypasses #promptWithMessage, not its ownership gate.
-							const admissionGate = this.#sessionTurnAdmissionGate(deliverySignal);
-							if (admissionGate) await awaitPromptInvocationPreflight(admissionGate, deliverySignal);
+							const admissionGate = this.#sessionTurnAdmissionGate(gateSignal);
+							if (admissionGate) await awaitPromptInvocationPreflight(admissionGate, gateSignal);
 						}
 					} catch (error) {
 						failure = { error };
@@ -8123,7 +8125,13 @@ export class AgentSession {
 					const monitorBatch = messages.some(
 						message => message.role === "custom" && this.#monitorNotificationDestinations.has(message),
 					);
-					if (!deferred && (this.#idleYieldAccepted || (!awaitedBatch && !monitorBatch) || abandoned()))
+					if (
+						!deferred &&
+						(this.#idleYieldAccepted ||
+							(!awaitedBatch && !monitorBatch) ||
+							abandoned() ||
+							dropEpoch !== this.#yieldDropEpoch)
+					)
 						this.#settleDeliveredOwnedRegistrations(messages);
 				}
 			},
