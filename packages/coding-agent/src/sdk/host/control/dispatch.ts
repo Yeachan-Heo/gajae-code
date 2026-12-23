@@ -182,7 +182,13 @@ function inputHash(input: unknown): string {
 }
 
 export interface TerminalAbortIdentity {
-	input: { mode: "terminal"; scope: "turn" | "owned"; operator?: true };
+	input: {
+		mode: "terminal";
+		scope: "turn" | "owned";
+		operator?: true;
+		expectedTurnId?: string;
+		expectedHoldGeneration?: number;
+	};
 	inputHash: string;
 }
 
@@ -196,10 +202,26 @@ export function terminalAbortIdentity(input: unknown, operatorAuthorized: boolea
 	else return undefined;
 	if (input.operator !== undefined && input.operator !== true) return undefined;
 	if (input.operator === true && !operatorAuthorized) return undefined;
+	if (
+		input.expectedTurnId !== undefined &&
+		(typeof input.expectedTurnId !== "string" ||
+			input.expectedTurnId.length === 0 ||
+			input.expectedTurnId.length > 512)
+	)
+		return undefined;
+	if (
+		input.expectedHoldGeneration !== undefined &&
+		(typeof input.expectedHoldGeneration !== "number" ||
+			!Number.isSafeInteger(input.expectedHoldGeneration) ||
+			input.expectedHoldGeneration < 0)
+	)
+		return undefined;
 	const normalized = {
 		mode: "terminal" as const,
 		scope,
 		...(input.operator === true ? { operator: true as const } : {}),
+		...(input.expectedTurnId !== undefined ? { expectedTurnId: input.expectedTurnId } : {}),
+		...(input.expectedHoldGeneration !== undefined ? { expectedHoldGeneration: input.expectedHoldGeneration } : {}),
 	};
 	return { input: normalized, inputHash: inputHash(normalized) };
 }
@@ -208,7 +230,7 @@ function text(input: ControlInput, key = "text"): string {
 	return input[key] as string;
 }
 
-const TERMINAL_ABORT_FIELDS = new Set(["mode", "scope", "operator"]);
+const TERMINAL_ABORT_FIELDS = new Set(["mode", "scope", "operator", "expectedTurnId", "expectedHoldGeneration"]);
 
 function invalidInput(message: string): never {
 	throw new TypedControlError("invalid_input", message);
@@ -234,7 +256,8 @@ function enqueueReplacementBarrier(surface: ControlSurface): () => void {
  * input is dropped and the ordinary argument-less `surface.abort()` runs.
  *
  * Terminal mode (`mode:"terminal"`) is validated strictly and side-effect-free
- * before any surface call: only `mode`/`scope`/`operator` fields are accepted,
+ * before any surface call: only `mode`/`scope`/`operator` and the optional
+ * `expectedTurnId`/`expectedHoldGeneration` conditions are accepted,
  * `scope` must be `"turn"` or `"owned"` (default `"turn"`), and a nonempty
  * idempotency key of at most 128 UTF-8 bytes is required on the request envelope.
  * A cross-connection local operator must arrive through the Broker route with a
@@ -260,6 +283,20 @@ function invokeAbort(
 	if (scope !== "turn" && scope !== "owned") invalidInput('turn.abort terminal scope must be "turn" or "owned".');
 	if (input.operator !== undefined && input.operator !== true)
 		invalidInput("turn.abort terminal operator must be true when provided.");
+	if (
+		input.expectedTurnId !== undefined &&
+		(typeof input.expectedTurnId !== "string" ||
+			input.expectedTurnId.length === 0 ||
+			input.expectedTurnId.length > 512)
+	)
+		invalidInput("turn.abort terminal expectedTurnId must be a nonempty string of at most 512 characters.");
+	if (
+		input.expectedHoldGeneration !== undefined &&
+		(typeof input.expectedHoldGeneration !== "number" ||
+			!Number.isSafeInteger(input.expectedHoldGeneration) ||
+			input.expectedHoldGeneration < 0)
+	)
+		invalidInput("turn.abort terminal expectedHoldGeneration must be a non-negative safe integer.");
 	if (input.operator === true && confirm !== true) invalidInput("operator terminal abort requires confirm:true.");
 	if (typeof idempotencyKey !== "string" || idempotencyKey.length === 0)
 		invalidInput("terminal abort requires a nonempty idempotency key.");
@@ -267,7 +304,15 @@ function invokeAbort(
 		invalidInput("terminal abort idempotency key must be at most 128 UTF-8 bytes.");
 	if (!surface.abortTerminal) invalidInput("terminal abort is not supported by this surface.");
 	return surface.abortTerminal(
-		{ mode: "terminal", scope, ...(input.operator === true ? { operator: true } : {}) },
+		{
+			mode: "terminal",
+			scope,
+			...(input.operator === true ? { operator: true } : {}),
+			...(input.expectedTurnId !== undefined ? { expectedTurnId: input.expectedTurnId as string } : {}),
+			...(input.expectedHoldGeneration !== undefined
+				? { expectedHoldGeneration: input.expectedHoldGeneration as number }
+				: {}),
+		},
 		idempotencyKey,
 	);
 }
@@ -376,6 +421,17 @@ function invoke(
 			return surface.preferenceControl(operation, input);
 		case "model.set":
 			return surface.setModel(text(input, "id"), input.thinkingLevel);
+		case "model.startup_bind": {
+			if (!surface.bindStartupModel)
+				throw new TypedControlError("unavailable", "Startup model binding is unavailable.");
+			const deadline = input.deadline;
+			if (deadline !== undefined && (typeof deadline !== "number" || !Number.isFinite(deadline) || deadline <= 0))
+				invalidInput("model.startup_bind deadline must be a positive number.");
+			return surface.bindStartupModel(text(input, "id"), input.thinkingLevel, {
+				...(typeof deadline === "number" ? { deadline } : {}),
+				...(signal === undefined ? {} : { signal }),
+			});
+		}
 		case "model.profile.set":
 			return surface.setModelProfile(text(input, "id"));
 		case "model.cycle":

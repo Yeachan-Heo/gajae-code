@@ -90,6 +90,11 @@ const controls = [
 	["C11", "mode.goal.operate", "Operate goal mode. Force drop is unavailable through the SDK."],
 	["C12", "todo.replace", "Replace the session todo list."],
 	["C13", "model.set", "Set the active model, optionally promoting its effective thinking level as the default."],
+	[
+		"C94",
+		"model.startup_bind",
+		"Bind a configured default model for automatic session startup without persisting a user selection.",
+	],
 	["C14", "model.cycle", "Cycle the active model."],
 	["C15", "thinking.set", "Set thinking level."],
 	["C16", "thinking.cycle", "Cycle thinking level."],
@@ -374,6 +379,15 @@ function controlDisposition(id: string): Record<Adapter, AdapterDisposition> {
 			daemonCli: "prohibited",
 		});
 	if (id === "C52") return dispositions({ telegram: "prohibited", discord: "prohibited", slack: "prohibited" });
+	if (id === "C94")
+		return dispositions({
+			telegram: "prohibited",
+			discord: "prohibited",
+			slack: "prohibited",
+			mcp: "prohibited",
+			acp: "prohibited",
+			daemonCli: "prohibited",
+		});
 	if (["C39", "C40"].includes(id))
 		return dispositions({
 			telegram: "prohibited",
@@ -503,6 +517,7 @@ function controlErrors(id: string): string[] {
 		C37: ["invalid_request", "busy", "live_session"],
 		C41: ["invalid_request", "busy", "live_session"],
 		C13: ["invalid_request", "busy", "default_model_selection_recovery"],
+		C94: ["invalid_input", "busy", "unavailable"],
 		// C21 (compaction), C47 (context clear) and C42 (an active-tool change that records an MCP
 		// selection) write to the session: under enforce, a session another process now holds
 		// refuses them with `live_session` and its holder, as a turn is refused; appended too.

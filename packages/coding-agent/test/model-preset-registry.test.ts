@@ -2618,4 +2618,128 @@ describe("signed model preset registry", () => {
 			verifySpy.mockRestore();
 		}
 	});
+
+	/** Starts one background refresh, runs it to completion, and counts the signature checks it made. */
+	async function verificationsInBackgroundRefresh(
+		data: RegistryFixture,
+		fetchImpl: typeof fetch,
+		onAccepted?: () => void,
+	): Promise<number> {
+		const verifySpy = vi.spyOn(crypto, "verify");
+		// Scheduling the next refresh is the last thing a settled refresh does.
+		const refreshIntervalMs = 61_234;
+		const settled = Promise.withResolvers<void>();
+		const realSetTimeout = globalThis.setTimeout;
+		const timerSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			handler: () => void,
+			delayMs?: number,
+		) => {
+			if (delayMs === refreshIntervalMs) settled.resolve();
+			return realSetTimeout(handler, delayMs);
+		}) as typeof setTimeout);
+		let dispose: (() => Promise<void>) | undefined;
+		try {
+			dispose = data.run(() =>
+				refreshModelPresetRegistryInBackground(
+					{
+						agentDir: data.agentDir,
+						manifestUrl,
+						fetch: fetchImpl,
+						now: () => new Date("2027-01-01T00:00:00.000Z"),
+						startupDelayMs: 0,
+						refreshIntervalMs,
+					},
+					onAccepted,
+				),
+			);
+			verifySpy.mockClear();
+			await settled.promise;
+			return verifySpy.mock.calls.length;
+		} finally {
+			await dispose?.();
+			timerSpy.mockRestore();
+			verifySpy.mockRestore();
+		}
+	}
+
+	test("verifies each cached generation once in an unchanged background refresh", async () => {
+		const data = await fixture();
+		const now = () => new Date("2026-08-26T00:00:00.000Z");
+		await accept(data, signedRegistry(data.privateKey, 1), undefined, { now });
+		await accept(data, signedRegistry(data.privateKey, 2), undefined, { now });
+		const onAccepted = vi.fn();
+		const notModified = (async () => {
+			await Bun.sleep(5);
+			return new Response(null, { status: 304 });
+		}) as unknown as typeof fetch;
+
+		expect(await verificationsInBackgroundRefresh(data, notModified, onAccepted)).toBe(2);
+		expect(onAccepted).not.toHaveBeenCalled();
+
+		// Nothing parsed for the refresh is kept once it has settled.
+		const verifySpy = vi.spyOn(crypto, "verify");
+		try {
+			getModelPresetRegistryStatus({ agentDir: data.agentDir });
+			expect(verifySpy).toHaveBeenCalledTimes(2);
+		} finally {
+			verifySpy.mockRestore();
+		}
+	});
+
+	test("publishes a background update without verifying the state it just wrote again", async () => {
+		const data = await fixture();
+		const now = () => new Date("2026-08-26T00:00:00.000Z");
+		await accept(data, signedRegistry(data.privateKey, 1), undefined, { now });
+		const second = signedRegistry(data.privateKey, 2, [registryProfile("second-profile")]);
+		let published: ReturnType<typeof loadAcceptedModelPresetRegistryImpl> | undefined;
+
+		// Revision 1 from the cache, the downloaded manifest, and the new generation as a whole.
+		expect(
+			await verificationsInBackgroundRefresh(data, registryFetch(second), () => {
+				published = loadAcceptedModelPresetRegistry(data.agentDir);
+			}),
+		).toBe(3);
+		expect(published?.revision).toBe(2);
+		expect(published?.profiles.has("second-profile")).toBe(true);
+
+		// What was published from memory is what a fresh read of the file yields. Passing a dependency
+		// bypasses the accepted-registry read cache.
+		expect(loadAcceptedModelPresetRegistry(data.agentDir, { automaticRefresh: false })).toEqual(published!);
+	});
+
+	test("re-verifies state changed on disk while a background refresh is waiting on the network", async () => {
+		const data = await fixture();
+		const now = () => new Date("2026-08-26T00:00:00.000Z");
+		await accept(data, signedRegistry(data.privateKey, 1), undefined, { now });
+		const statePath = path.join(data.agentDir, "model-presets", "state.json");
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const dispose = data.run(() =>
+			refreshModelPresetRegistryInBackground({
+				agentDir: data.agentDir,
+				manifestUrl,
+				fetch: (async () => {
+					entered.resolve();
+					await release.promise;
+					throw new Error("offline");
+				}) as unknown as typeof fetch,
+				now: () => new Date("2027-01-01T00:00:00.000Z"),
+				startupDelayMs: 0,
+				refreshIntervalMs: 60_000,
+			}),
+		);
+		try {
+			await entered.promise;
+			const tampered = await Bun.file(statePath).json();
+			tampered.history[0].profiles.profiles[0].id = "tampered-profile";
+			await Bun.write(statePath, JSON.stringify(tampered));
+			expect(getModelPresetRegistryStatus({ agentDir: data.agentDir })).toMatchObject({
+				cacheHealth: "corrupt",
+				source: "embedded",
+			});
+		} finally {
+			release.resolve();
+			await dispose();
+		}
+	});
 });
