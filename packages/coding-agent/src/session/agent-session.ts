@@ -744,13 +744,19 @@ import { TerminalIdleAdmissionError, YieldQueue } from "./yield-queue";
 export const prepareIdleRelease = Symbol("prepareIdleRelease");
 
 /** Internal built-in monitor ingress; public custom-message sends remain fenced. */
+export const captureMonitorNotificationDestination = Symbol("captureMonitorNotificationDestination");
 export const sendMonitorNotification = Symbol("sendMonitorNotification");
 export const monitorNotificationDestination = Symbol("monitorNotificationDestination");
 
 export interface MonitorNotificationDestination {
 	isCurrent?: () => boolean;
-	capture?: (isCurrent: () => boolean) => void;
+	wakeFromExit?: boolean;
 }
+
+export type MonitorSendOptions = Pick<
+	SendCustomMessageOptions,
+	"triggerTurn" | "deliverAs" | "origin" | typeof monitorNotificationDestination
+>;
 
 const MONITOR_NOTIFICATION_YIELD_KIND = "monitor-notification";
 
@@ -23146,36 +23152,37 @@ export class AgentSession {
 		}
 	}
 
-	async [sendMonitorNotification](
-		message: Pick<CustomMessage, "customType" | "content" | "display" | "details" | "attribution">,
-		options?: SendCustomMessageOptions,
-	): Promise<void> {
-		if (message.customType !== "task-notification") return this.sendCustomMessage(message, options);
-		const destination = options?.[monitorNotificationDestination];
+	[captureMonitorNotificationDestination](): () => boolean {
 		const manager = this.sessionManager;
 		const identity = manager.getSessionIdentityGeneration();
 		const branch = this.#yieldBranchGeneration();
-		const isCurrent =
-			destination?.isCurrent ??
-			(() =>
-				manager === this.sessionManager &&
-				identity === manager.getSessionIdentityGeneration() &&
-				branch === this.#yieldBranchGeneration());
+		return () =>
+			manager === this.sessionManager &&
+			identity === manager.getSessionIdentityGeneration() &&
+			branch === this.#yieldBranchGeneration();
+	}
+
+	async [sendMonitorNotification](
+		message: Pick<CustomMessage, "customType" | "content" | "display" | "details" | "attribution">,
+		options?: MonitorSendOptions,
+	): Promise<void> {
+		if (message.customType !== "task-notification") return this.sendCustomMessage(message, options);
+		const destination = options?.[monitorNotificationDestination];
+		const isCurrent = destination?.isCurrent ?? this[captureMonitorNotificationDestination]();
 		if (!isCurrent()) {
 			this.#settleDeliveredOwnedRegistrations([{ ...message, role: "custom", timestamp: Date.now() }]);
 			return;
 		}
-		destination?.capture?.(isCurrent);
+		const compacting = this.#sessionTransitionKind === "compact" || this.#sessionTransitionKind === "auto-compaction";
 		if (
 			options?.deliverAs !== "followUp" ||
 			options.triggerTurn !== true ||
-			(this.#sessionTransitionKind !== "compact" &&
-				this.#sessionTransitionKind !== "auto-compaction" &&
-				!(this.#sessionTransitionKind === undefined && destination?.isCurrent && this.hasPromptAdmission))
+			(!compacting && !(this.#sessionTransitionKind === undefined && destination?.wakeFromExit))
 		) {
 			return this.sendCustomMessage(message, { ...options, [monitorNotificationDestination]: { isCurrent } });
 		}
-		this.#assertSessionAdmissionOpen();
+		if (compacting) this.#assertSessionAdmissionOpen();
+		else this.#assertExternalSessionIngress();
 		this.#assertRecoveryHydrationPromoted();
 		const appMessage: CustomMessage = { ...message, role: "custom", timestamp: Date.now() };
 		this.#monitorNotificationDestinations.set(appMessage, isCurrent);
@@ -23183,8 +23190,8 @@ export class AgentSession {
 			this.#pendingNextTurnMessages.push({ message: appMessage, origin: "external" });
 			return;
 		}
-		// Compaction rewrites history but does not own background notification delivery.
-		// Accept the message synchronously into the existing, purgeable yield queue.
+		// Exit handoffs must stay purgeable through ownership reclaim, even after
+		// compaction has ended and no prompt admission is active yet.
 		this.yieldQueue.enqueue<DeferredMonitorNotification>(MONITOR_NOTIFICATION_YIELD_KIND, {
 			id: ++this.#yieldIngressSequence,
 			message: appMessage,

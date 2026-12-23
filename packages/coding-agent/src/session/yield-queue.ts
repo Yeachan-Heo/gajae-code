@@ -28,7 +28,7 @@ export interface YieldQueueOptions {
 	onEmptyFlush?(): void;
 	/** Retry only failures before a dependency batch acquired a delivery owner. */
 	retainRejectedIdleBatch?(): boolean;
-	/** A second pre-acceptance refusal surfaces outcomes without another automatic attempt. */
+	/** A second pre-acceptance refusal hands off the surviving batch for reporting, not retry. */
 	onPermanentIdleFailure?(messages: readonly AgentMessage[], error: unknown): Promise<void>;
 	onEntriesRetained?(kind: string, entries: readonly unknown[]): void;
 	/** Only the queue owner may inspect payloads to identify discardable awaited outcomes. */
@@ -150,7 +150,7 @@ export class YieldQueue {
 		return this.#builtEntries.get(message)?.kind === kind;
 	}
 
-	/** After run acceptance, the agent owns the input and a purge cannot take it back. */
+	/** A run or failure handler now owns the batch, so a purge cannot take it back. */
 	acceptIdleBatch(messages: AgentMessage[]): void {
 		this.#pendingIdleBatches.delete(messages);
 	}
@@ -294,9 +294,14 @@ export class YieldQueue {
 						if (!this.#options.retainRejectedIdleBatch?.()) break;
 						// One immediate retry, never a timer loop. An accepted provider failure must not replay.
 						if (attempt === 0) continue;
-						if (this.#options.onPermanentIdleFailure)
+						if (this.#options.onPermanentIdleFailure) {
+							// The reporter can append before awaiting persistence. A purge must not
+							// reclaim that input or change the batch while the reporter iterates it.
+							this.acceptIdleBatch(idleMessages);
 							await this.#options.onPermanentIdleFailure(idleMessages, error);
-						else this.#restoreIdleMessages(idleMessages, clearGeneration);
+						} else {
+							this.#restoreIdleMessages(idleMessages, clearGeneration);
+						}
 					}
 				}
 			} finally {

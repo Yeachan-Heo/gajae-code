@@ -9,7 +9,7 @@ import * as bashExecutor from "../src/exec/bash-executor";
 import { createAcpClientBridge } from "../src/modes/acp/acp-client-bridge";
 import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { type CreateAgentSessionOptions, type CreateAgentSessionResult, createAgentSession } from "../src/sdk";
-import type { AgentSession } from "../src/session/agent-session";
+import { type AgentSession, sendMonitorNotification } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import type { ClientBridgeTerminalHandle } from "../src/session/client-bridge";
 import { FOLD_WAKE_MERGE_WINDOW_MS } from "../src/session/fold-coordinator";
@@ -53,6 +53,37 @@ function holdMergeWindow() {
 		}
 	});
 	return { entered: entered.promise, release: release.resolve };
+}
+
+function observeMonitorSends(session: AgentSession) {
+	const sends: Promise<void>[] = [];
+	const send = session[sendMonitorNotification].bind(session);
+	vi.spyOn(session, sendMonitorNotification).mockImplementation((message, options) => {
+		const delivery = send(message, options);
+		sends.push(delivery);
+		return delivery;
+	});
+	return () => Promise.allSettled(sends);
+}
+
+function holdMonitorDebounce(emit: () => void) {
+	const setTimer = globalThis.setTimeout;
+	const held: { timer?: { fire: () => void; clear: () => void } } = {};
+	const intercept = (callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+		if (delay !== 250 || typeof callback !== "function") return setTimer(callback, delay, ...args);
+		// Only the timer armed by synchronous stdout ingestion is held; the SDK and timeout guards keep real time.
+		const handle = setTimer(() => {}, 60_000).unref();
+		held.timer = { fire: () => callback(...args), clear: () => clearTimeout(handle) };
+		return handle;
+	};
+	const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(Object.assign(intercept, setTimer));
+	try {
+		emit();
+	} finally {
+		timer.mockRestore();
+	}
+	if (!held.timer) throw new Error("Persistent monitor did not arm its debounce timer");
+	return held.timer;
 }
 
 function deliveryEntries(session: AgentSession) {
@@ -481,6 +512,163 @@ describe("SDK production ACP fold path", () => {
 				expect(session.yieldQueue.has()).toBe(false);
 			} finally {
 				monitor.finish();
+				releaseAuto.resolve();
+				merge.release();
+				if (compacting) await withTimeout(compacting, 5_000, "Idle compaction did not settle");
+			}
+		}, 20_000);
+	}
+
+	for (const outcome of ["accept", "Stop", "navigate"] as const) {
+		test(`monitor exits during merge, then waits for persisted admission: ${outcome}`, async () => {
+			const command = "echo exit-before-idle-admission";
+			const payload = "monitor-payload-exit-before-idle-admission";
+			const { mock, session, manager, transcript, autoEntered, releaseAuto } = await createCompactionFixture({
+				persisted: true,
+			});
+			const monitor = mockMonitorProcesses([command]);
+			const merge = holdMergeWindow();
+			const settleMonitorSends = observeMonitorSends(session);
+			let compacting: Promise<void> | undefined;
+			let releaseAdmission: (() => void) | undefined;
+			try {
+				const id = await startMonitor(session, command, true);
+				const emit = await monitor.stdout(command);
+				const queued = observeEnqueues(session, new Set([id]));
+				compacting = session.runIdleCompaction();
+				await reachCompaction(compacting, autoEntered.promise);
+				emit(`${payload}\n`);
+				await withTimeout(queued, 5_000, "Persistent progress did not reach the compaction queue");
+				releaseAuto.resolve();
+				await withTimeout(compacting, 5_000, "Idle compaction did not settle");
+				await withTimeout(merge.entered, 5_000, "Compaction did not schedule the merge window");
+				expect(session.yieldQueue.has()).toBe(true);
+				expect(session.hasPromptAdmission).toBe(false);
+
+				const admission = holdIdleAdmission(transcript);
+				releaseAdmission = admission.release;
+				monitor.finish(0);
+				await withTimeout(manager.waitForAll(), 5_000, "Monitor did not exit inside the held merge window");
+				expect(manager.getJob(id)?.status).toBe("completed");
+				merge.release();
+				await withTimeout(admission.entered, 5_000, "Exit wake did not reach persisted turn admission");
+				expect(transcript.isPersisted()).toBe(true);
+				expect(mock.calls).toHaveLength(0);
+				expect(deliveryEntries(session)).toEqual([]);
+
+				if (outcome === "Stop") {
+					await withTimeout(session.abort({ cause: "user_interrupt" }), 5_000, "Stop waited for the held reclaim");
+				} else if (outcome === "navigate") {
+					const target = transcript.getBranch().find(entry => entry.type === "message")?.id;
+					if (!target) throw new Error("Expected an earlier tree destination");
+					const result = await withTimeout(
+						session.navigateTree(target, { includeTarget: true }),
+						5_000,
+						"Tree navigation waited for the held reclaim",
+					);
+					expect(result.cancelled).toBe(false);
+					expect(transcript.getLeafId()).toBe(target);
+				}
+				admission.release();
+				// A direct monitor prompt waiting on reclaim is not yet tracked by waitForIdle().
+				await withTimeout(settleMonitorSends(), 5_000, "Monitor ingress did not settle after reclaim");
+				await withTimeout(session.waitForIdle(), 5_000, "Exit wake did not settle after reclaim");
+				expect(mock.calls).toHaveLength(outcome === "accept" ? 1 : 0);
+				if (outcome === "accept") {
+					expectSingleMonitorExit(session, mock.calls[0]?.context.messages, id, payload);
+				} else {
+					expect(deliveryEntries(session)).toEqual([]);
+					expect(JSON.stringify(transcript.getEntries())).not.toContain(payload);
+				}
+				expect(session.yieldQueue.has()).toBe(false);
+			} finally {
+				monitor.finish(0);
+				releaseAuto.resolve();
+				merge.release();
+				releaseAdmission?.();
+				if (compacting) await withTimeout(compacting, 5_000, "Idle compaction did not settle");
+			}
+		}, 20_000);
+	}
+
+	for (const [fresh, flushDebounce] of [
+		[false, false],
+		[false, true],
+		[true, false],
+		[true, true],
+	] as const) {
+		test(`persistent monitor ${fresh ? "new-branch" : "old-branch"} output on exit ${flushDebounce ? "after" : "before"} debounce`, async () => {
+			const { mock, session, manager, transcript, autoEntered, releaseAuto } = await createCompactionFixture();
+			const command = "echo monitor-debounce-destination";
+			const oldPayload = "monitor-payload-old-branch";
+			const newPayload = "monitor-payload-new-branch";
+			const monitor = mockMonitorProcesses([command]);
+			const merge = holdMergeWindow();
+			const settleMonitorSends = observeMonitorSends(session);
+			let compacting: Promise<void> | undefined;
+			let clearDebounce: (() => void) | undefined;
+			try {
+				const id = await startMonitor(session, command, true);
+				const emit = await monitor.stdout(command);
+				// In the stale-only scenario the first line stays in the debounce slot across the leaf change.
+				const oldDebounce = fresh ? undefined : holdMonitorDebounce(() => emit(`${oldPayload}\n`));
+				clearDebounce = oldDebounce?.clear;
+				if (fresh) {
+					// Leave a previously sent line in branch A's merge queue before receiving a line in branch B.
+					const queued = observeEnqueues(session, new Set([id]));
+					compacting = session.runIdleCompaction();
+					await reachCompaction(compacting, autoEntered.promise);
+					emit(`${oldPayload}\n`);
+					await withTimeout(queued, 5_000, "Old branch progress did not reach the compaction queue");
+					releaseAuto.resolve();
+					await withTimeout(compacting, 5_000, "Idle compaction did not settle");
+					await withTimeout(merge.entered, 5_000, "Compaction did not schedule the merge window");
+					expect(session.yieldQueue.has()).toBe(true);
+				}
+				const target = transcript.getBranch().find(entry => entry.type === "message")?.id;
+				if (!target || target === transcript.getLeafId()) throw new Error("Expected a different tree destination");
+				const result = await withTimeout(
+					session.navigateTree(target, { includeTarget: true }),
+					5_000,
+					"Tree navigation did not settle",
+				);
+				expect(result.cancelled).toBe(false);
+				expect(transcript.getLeafId()).toBe(target);
+				expect(mock.calls).toHaveLength(0);
+				const debounce = oldDebounce ?? holdMonitorDebounce(() => emit(`${newPayload}\n`));
+				clearDebounce = debounce.clear;
+				if (flushDebounce) {
+					debounce.fire();
+					merge.release();
+					await withTimeout(settleMonitorSends(), 5_000, "Debounced progress did not settle");
+					await withTimeout(session.waitForIdle(), 5_000, "Debounced progress wake did not settle");
+					expect(mock.calls).toHaveLength(fresh ? 1 : 0);
+					if (fresh) expectSingleDelivery(session, mock.calls[0]?.context.messages, [newPayload]);
+				}
+
+				monitor.finish(0);
+				await withTimeout(manager.waitForAll(), 5_000, "Persistent monitor did not exit");
+				expect(manager.getJob(id)?.status).toBe("completed");
+				merge.release();
+				await withTimeout(settleMonitorSends(), 5_000, "Monitor ingress did not settle");
+				await withTimeout(session.waitForIdle(), 5_000, "Monitor wake did not settle");
+				const history = JSON.stringify(transcript.getEntries());
+				expect(history).not.toContain(oldPayload);
+				expect(mock.calls).toHaveLength(fresh ? 1 : 0);
+				if (fresh) {
+					if (!flushDebounce) expectSingleMonitorExit(session, mock.calls[0]?.context.messages, id, newPayload);
+					expect(history.split(newPayload)).toHaveLength(2);
+					expect(JSON.stringify(mock.calls[0]?.context.messages)).not.toContain(oldPayload);
+					const newEntry = deliveryEntries(session).find(entry =>
+						JSON.stringify(entry.content).includes(newPayload),
+					);
+					expect(newEntry?.details).toMatchObject({ taskId: id, coalescedCount: 0 });
+				}
+				expect(deliveryEntries(session).filter(entry => entry.customType === "async-result")).toEqual([]);
+				expect(session.yieldQueue.has()).toBe(false);
+			} finally {
+				monitor.finish(0);
+				clearDebounce?.();
 				releaseAuto.resolve();
 				merge.release();
 				if (compacting) await withTimeout(compacting, 5_000, "Idle compaction did not settle");

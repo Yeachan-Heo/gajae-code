@@ -203,6 +203,7 @@ import type { SecretObfuscator } from "../secrets";
 import { withAcpWorkspace } from "../session/acp-workspace";
 import {
 	AgentSession,
+	captureMonitorNotificationDestination,
 	type ForkContextSeed,
 	isSessionDisposalIncompleteError,
 	type SessionMcpControlPort,
@@ -3541,7 +3542,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Create or inherit the session-global task concurrency pool
 		const taskPool = options.parentTaskPool ?? new SessionTaskPool(settings);
 
-		const toolSession: ToolSession & { [sendMonitorNotification]: NonNullable<ToolSession["sendCustomMessage"]> } = {
+		const toolSession: ToolSession = {
 			get cwd() {
 				return sessionManager.getCwd();
 			},
@@ -3978,6 +3979,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			},
 			buildToolChoiceResult: name => buildNamedToolChoiceResult(name, session.model),
 			sendCustomMessage: (msg, opts) => session.sendCustomMessage(msg, opts),
+			[captureMonitorNotificationDestination]: () => session[captureMonitorNotificationDestination](),
 			[sendMonitorNotification]: (msg, opts) => session[sendMonitorNotification](msg, opts),
 			purgeQueuedCustomMessages: (predicate, onTransfer) => session.purgeQueuedCustomMessages(predicate, onTransfer),
 			peekQueueInvoker: () => session.peekQueueInvoker(),

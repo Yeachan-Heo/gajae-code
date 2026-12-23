@@ -14,9 +14,12 @@ import type { WorkflowGateEmitter } from "../modes/shared/agent-wire/workflow-ga
 import type { PlanModeState } from "../plan-mode/state";
 import type { AgentRegistry } from "../registry/agent-registry";
 import type {
+	captureMonitorNotificationDestination,
 	ForkContextSeed,
 	ForkContextSeedOptions,
+	MonitorSendOptions,
 	PurgeQueuedCustomMessagesResult,
+	sendMonitorNotification,
 } from "../session/agent-session";
 import type { ArtifactManager } from "../session/artifacts";
 import type { ClientBridge } from "../session/client-bridge";
@@ -519,8 +522,14 @@ export interface ToolSession {
 			origin?: "turn" | "external";
 		},
 	): Promise<void>;
+	/** Built-in monitor ingress: bind an output line before any debounce or terminal handoff. */
+	[captureMonitorNotificationDestination]?(): () => boolean;
+	[sendMonitorNotification]?(
+		message: Pick<CustomMessage, "customType" | "content" | "display" | "details" | "attribution">,
+		options?: MonitorSendOptions,
+	): Promise<void>;
 	/** Get the active OpenTelemetry config so subagent dispatch can forward
-	 *  the parent's tracer/hooks with the subagent's own identity stamped. */
+	 *  the parent's tracer/hooks to the subagent's own identity stamped. */
 	getTelemetry?: () => AgentTelemetryConfig | undefined;
 	/** Build a sanitized fork-context seed for task subagents. */
 	buildForkContextSeed?: (options: ForkContextSeedOptions) => Promise<ForkContextSeed>;

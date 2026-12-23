@@ -4,7 +4,8 @@ import * as z from "zod/v4";
 import { AsyncJobManager, isBackgroundJobSupportEnabled } from "../async";
 import monitorDescription from "../prompts/tools/monitor.md" with { type: "text" };
 import {
-	type MonitorNotificationDestination,
+	captureMonitorNotificationDestination,
+	type MonitorSendOptions,
 	monitorNotificationDestination,
 	sendMonitorNotification,
 } from "../session/agent-session";
@@ -24,10 +25,6 @@ import type { ToolSession } from "./index";
 import { assertMonitorMutationAllowed } from "./monitor-mutation";
 import { ToolError } from "./tool-errors";
 import { TOOL_TIMEOUTS } from "./tool-timeouts";
-
-type MonitorSendOptions = NonNullable<Parameters<NonNullable<ToolSession["sendCustomMessage"]>>[1]> & {
-	[monitorNotificationDestination]?: MonitorNotificationDestination;
-};
 
 const monitorKindEnum = z.enum(["log", "poll", "watch", "other"]);
 
@@ -190,32 +187,29 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 		const sessionIdentityUnchanged = () =>
 			(this.session.getSessionId?.() ?? null) === originSessionId &&
 			(this.session.getSessionIdentityGeneration?.() ?? null) === originIdentityGeneration;
-		const getSessionNotificationSender = () =>
-			(this.session as ToolSession & { [sendMonitorNotification]?: ToolSession["sendCustomMessage"] })[
-				sendMonitorNotification
-			];
+		const getSessionNotificationSender = () => this.session[sendMonitorNotification];
 		const getNotificationSender = () => getSessionNotificationSender() ?? this.session.sendCustomMessage;
 		const bash = new BashTool(this.session);
 		let deliveredFirstLine = false;
 		const controller = { closed: false };
 		let currentJobId = "";
 		let sequence = 0;
+		type MonitorLine = { line: string; count: number; isCurrent?: () => boolean };
 		let flushTimer: NodeJS.Timeout | undefined;
-		let latestLine: string | undefined;
-		let coalescedCount = 0;
-		let flushScheduled = false;
+		// Keep the last receipt's destination even after a stale flush drops its output.
+		let latestLine: MonitorLine | undefined;
 		let completionAcknowledged = false;
 		// The newest line already sent, so an exit notification can take over a
 		// line notification that is still queued instead of waking a second time.
-		type SentLine = { line: string; count: number; sequence: number; isCurrent?: () => boolean };
+		type SentLine = MonitorLine & { sequence: number };
 		let lastSent: SentLine | undefined;
 		const sentLines = new WeakMap<object, SentLine | null>();
 		// Line sends whose sendCustomMessage has not settled yet (waiting for queue
 		// admission, or running the idle turn they started).
 		let unsettledSends = 0;
 		// A line notification the session rejected (e.g. during a handoff): the
-		// line never reached the agent, so the job's own completion must stay.
-		let lineDeliveryFailed = false;
+		// line never reached its destination, so the job's own completion must stay.
+		let failedLineIsCurrent: (() => boolean) | undefined;
 		// The exit went out as non-waking next-turn context. A line send that was
 		// still in flight then and is rejected afterwards would leave the agent
 		// with neither the line nor a wake, so the exit is re-reported as a wake.
@@ -240,19 +234,15 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 			(message.details as { taskId?: string } | undefined)?.taskId === currentJobId &&
 			(!getSessionNotificationSender() ||
 				(typeof message.details === "object" && message.details !== null && sentLines.has(message.details)));
+		const takePendingLine = () => {
+			if (!flushTimer) return undefined;
+			clearTimeout(flushTimer);
+			flushTimer = undefined;
+			return latestLine;
+		};
 		const flushLatest = () => {
-			if (!persistent || latestLine === undefined) return false;
-			if (flushTimer) {
-				clearTimeout(flushTimer);
-				flushTimer = undefined;
-			}
-			const line = latestLine;
-			const count = coalescedCount;
-			latestLine = undefined;
-			coalescedCount = 0;
-			flushScheduled = false;
-			sendNotification(line, currentJobId, count);
-			return true;
+			const pending = takePendingLine();
+			if (pending) sendNotification(pending.line, currentJobId, pending.count, undefined, pending.isCurrent);
 		};
 		const closeMonitor = (mode: "purge" | "evict" | "flush") => {
 			// "flush" (natural process exit): deliver the newest pending line so the
@@ -286,15 +276,7 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 		//   the exit alone must not wake it again. It is queued as hidden next-turn
 		//   context instead.
 		const sendExitNotification = () => {
-			if (flushTimer) {
-				clearTimeout(flushTimer);
-				flushTimer = undefined;
-			}
-			let line = latestLine;
-			let count = coalescedCount;
-			latestLine = undefined;
-			coalescedCount = 0;
-			flushScheduled = false;
+			const pending = takePendingLine();
 			// Line notifications still queued for this monitor are taken over by the
 			// exit so the agent wakes once. Stale entries are discarded and cannot
 			// contribute output to the successor. Count each current line once.
@@ -323,24 +305,19 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 				settleExitRegistration();
 				return;
 			}
-			let isCurrent = lastSent?.isCurrent;
-			if (line !== undefined) {
-				count += takenLines;
-			} else {
-				// A send rejected after acknowledgement never reached the agent either.
-				const sent = lineDeliveryFailed && lastSent?.isCurrent?.() !== false ? lastSent : newestTaken;
-				if (sent) {
-					line = sent.line;
-					count = taken.has(sent) ? takenLines - 1 : sent.count + takenLines;
-					isCurrent = sent.isCurrent;
-				}
-			}
+			// A newly received line has its own destination, independent of the last
+			// send. A send rejected after acknowledgement never reached the agent either.
+			const sent = failedLineIsCurrent?.() && lastSent && lastSent.isCurrent?.() !== false ? lastSent : newestTaken;
+			const output = pending && pending.isCurrent?.() !== false ? pending : sent;
+			const isCurrent = output?.isCurrent ?? latestLine?.isCurrent ?? lastSent?.isCurrent;
 			if (isCurrent?.() === false) {
 				settleExitRegistration();
 				return;
 			}
+			const alreadyCounted = sent !== undefined && output === sent && taken.has(sent);
+			const count = alreadyCounted ? takenLines - 1 : (output?.count ?? 0) + takenLines;
 			sequence += 1;
-			sendNotification(line, currentJobId, count, line === undefined ? "silent" : "wake", isCurrent);
+			sendNotification(output?.line, currentJobId, count, output ? "wake" : "silent", isCurrent);
 		};
 		const sendNotification = (
 			line: string | undefined,
@@ -352,8 +329,7 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 		) => {
 			const exited = exit !== undefined;
 			if (controller.closed && !afterClose) return;
-			if (!sessionIdentityUnchanged()) {
-				lineDeliveryFailed = true;
+			if (!sessionIdentityUnchanged() || isCurrent?.() === false) {
 				if (exited) settleExitRegistration();
 				return;
 			}
@@ -458,13 +434,10 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 						? { triggerTurn: false, deliverAs: "nextTurn", origin: "external" }
 						: { triggerTurn: true, deliverAs: "followUp" };
 				if (sessionNotificationSender) {
-					const destination: MonitorNotificationDestination = {
+					options[monitorNotificationDestination] = {
 						isCurrent,
-						capture: current => {
-							destination.isCurrent ??= current;
-						},
+						wakeFromExit: exit === "wake",
 					};
-					options[monitorNotificationDestination] = destination;
 				}
 				deliverExit(message, options);
 				if (exit === "silent") {
@@ -490,13 +463,7 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 					triggerTurn: true,
 					deliverAs: "followUp",
 				};
-				if (sessionNotificationSender && sentLine) {
-					options[monitorNotificationDestination] = {
-						capture: current => {
-							sentLine.isCurrent = current;
-						},
-					};
-				}
+				if (sessionNotificationSender) options[monitorNotificationDestination] = { isCurrent };
 				return send.call(this.session, message, options);
 			})
 				.catch(error => {
@@ -504,7 +471,8 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 					logger.warn("Monitor task-notification delivery failed", {
 						error: error instanceof Error ? error.message : String(error),
 					});
-					lineDeliveryFailed = true;
+					if (isCurrent?.() === false) return;
+					failedLineIsCurrent = isCurrent ?? (() => true);
 					if (silentExitSent && !explicitlyPurged) {
 						// The exit went out without a wake, assuming this line reached
 						// the agent. Replace it with a waking exit that carries the line.
@@ -579,12 +547,11 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 			};
 			attempt(EXIT_DELIVERY_RETRY_INITIAL_DELAY_MS);
 		};
-		const schedulePersistentNotification = (line: string) => {
-			latestLine = line;
+		const schedulePersistentNotification = (line: string, isCurrent: (() => boolean) | undefined) => {
+			const count = flushTimer && latestLine && latestLine.isCurrent?.() !== false ? latestLine.count + 1 : 0;
+			latestLine = { line, count, isCurrent };
 			sequence += 1;
-			coalescedCount += flushScheduled ? 1 : 0;
-			if (flushScheduled) return;
-			flushScheduled = true;
+			if (flushTimer) return;
 			flushTimer = setTimeout(flushLatest, PERSISTENT_MONITOR_DEBOUNCE_MS);
 		};
 		const monitorJob = await bash.startMonitorJob(
@@ -614,7 +581,7 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 					if (params.await) return false;
 					completionAcknowledged =
 						deliveredFirstLine &&
-						!lineDeliveryFailed &&
+						!failedLineIsCurrent?.() &&
 						!controller.closed &&
 						getNotificationSender() !== undefined &&
 						this.session.getClientBridge?.()?.deferAgentInitiatedTurns !== true &&
@@ -648,12 +615,13 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 						}
 						return;
 					}
+					const isCurrent = this.session[captureMonitorNotificationDestination]?.();
 					if (persistent) {
-						schedulePersistentNotification(line);
+						schedulePersistentNotification(line, isCurrent);
 						return;
 					}
 					try {
-						sendNotification(line, jobId, 0);
+						sendNotification(line, jobId, 0, undefined, isCurrent);
 					} finally {
 						if (!controller.closed) manager.cancel(jobId, ownerFilter);
 					}
