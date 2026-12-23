@@ -21,5 +21,15 @@ export function validateEmbeddedConfigPatch(patch: Record<string, unknown>): Arr
 
 /** Process-entrypoint cleanup, run by the shared postmortem handler that owns signal exit status. */
 export function registerEmbeddedProcessCleanup(name: string, cleanup: () => void | Promise<void>): () => void {
-	return postmortem.register(name, cleanup);
+	// The process handler can already have queued a late registration for the
+	// next microtask, in which case its own unregister function is a no-op.
+	let cancelled = false;
+	const unregister = postmortem.register(name, () => {
+		if (!cancelled) return cleanup();
+	});
+	return () => {
+		if (cancelled) return;
+		cancelled = true;
+		unregister();
+	};
 }

@@ -96,15 +96,30 @@ describe("registerEmbeddedProcessCleanup", () => {
 				registered.delete(id);
 			};
 		});
-		const cleanup = (): void => {};
+		const cleanup = vi.fn((): void => {});
 
 		const unregister = registerEmbeddedProcessCleanup("sdk:embedded-test", cleanup);
 
 		expect(register).toHaveBeenCalledTimes(1);
-		expect(register).toHaveBeenCalledWith("sdk:embedded-test", cleanup);
-		expect(registered.get("sdk:embedded-test")).toBe(cleanup);
+		registered.get("sdk:embedded-test")?.(postmortem.Reason.MANUAL);
+		expect(cleanup).toHaveBeenCalledTimes(1);
 
 		unregister();
 		expect(registered.has("sdk:embedded-test")).toBe(false);
+	});
+
+	it("cancels a late registration already queued by the process handler", async () => {
+		const cleanup = vi.fn(async () => {});
+		const unregisterQueued = vi.fn(() => {});
+		vi.spyOn(postmortem, "register").mockImplementation((_id, callback) => {
+			queueMicrotask(() => void callback(postmortem.Reason.MANUAL));
+			return unregisterQueued;
+		});
+		const cancel = registerEmbeddedProcessCleanup("sdk:late", cleanup);
+		cancel();
+		cancel();
+		await Promise.resolve();
+		expect(unregisterQueued).toHaveBeenCalledTimes(1);
+		expect(cleanup).not.toHaveBeenCalled();
 	});
 });
