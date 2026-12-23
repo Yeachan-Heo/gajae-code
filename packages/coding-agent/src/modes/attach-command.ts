@@ -3,9 +3,12 @@ import { windowsPowerShellQuote } from "../slash-commands/helpers/aside";
 export type AttachCommandShell = "posix" | "powershell" | "cmd";
 
 function windowsCmdQuote(value: string): string {
-	if (/^[A-Za-z0-9._/:\\@+=,-]+$/u.test(value) && !value.startsWith("-")) return value;
+	// cmd.exe expands %NAME% even inside double quotes. Replace every percent
+	// with the empty cd substring expansion so the literal percent survives.
+	const escaped = value.replaceAll("%", "%%cd:~,%");
+	if (/^[A-Za-z0-9._/:\\@+=,-]+$/u.test(value) && !value.startsWith("-")) return escaped;
 	// Windows command-line quoting: escape embedded quotes and trailing backslashes.
-	return `"${value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/u, "$1$1")}"`;
+	return `"${escaped.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/u, "$1$1")}"`;
 }
 
 /** Quote one shell argument so copied attach commands remain safe to paste. */
