@@ -15,7 +15,7 @@ import {
 	renderUltragoalStatusMarkdown,
 } from "../../src/gjc-runtime/state-renderer";
 import { runNativeStateCommand } from "../../src/gjc-runtime/state-runtime";
-import { humanCancellationPath } from "../../src/gjc-runtime/ultragoal-cancellation";
+import { createHumanCancellationMarker, humanCancellationPath } from "../../src/gjc-runtime/ultragoal-cancellation";
 import { runNativeUltragoalCommand } from "../../src/gjc-runtime/ultragoal-runtime";
 import type { SkillManifest, WorkflowTransition } from "../../src/gjc-runtime/workflow-manifest";
 
@@ -352,7 +352,7 @@ describe("state terminal text", () => {
 			expect(missing.stdout).toContain("create-goals");
 			const hold = humanCancellationPath(cwd, SESSION);
 			await fs.mkdir(path.dirname(hold), { recursive: true });
-			await fs.writeFile(hold, JSON.stringify({ held: true }));
+			await fs.writeFile(hold, JSON.stringify(await createHumanCancellationMarker(cwd, SESSION)));
 			const held = await runNativeUltragoalCommand(["status"], cwd);
 			expect(held.status).toBe(0);
 			expect(held.stdout).toContain("- status: held");

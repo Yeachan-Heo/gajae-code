@@ -277,3 +277,38 @@ export async function loadInstallationHostId(deps: MachineIdentityDeps = {}): Pr
 export async function loadLegacyInstallationHostId(deps: MachineIdentityDeps = {}): Promise<string> {
 	return legacyMachineIdentity(await loadRawMachineIdentity(deps));
 }
+
+/**
+ * Sign host-owned evidence with the installation secret. This authenticates
+ * runtime state written by the owning host process without persisting the raw
+ * secret in the evidence itself.
+ */
+export async function signHostEvidence(
+	domain: string,
+	payload: string,
+	deps: MachineIdentityDeps = {},
+): Promise<string> {
+	const installationSecret = deps.installationSecret ?? (await loadInstallationSecret(deps));
+	if (!/^[0-9a-f]{64}$/.test(installationSecret)) throw new Error("installation identity secret is malformed");
+	return crypto
+		.createHmac("sha256", Buffer.from(installationSecret, "hex"))
+		.update(`gajae-code:host-evidence:v1:${domain}\0`)
+		.update(payload)
+		.digest("hex");
+}
+
+/** Verify host-owned evidence; unreadable or invalid evidence is never trusted. */
+export async function verifyHostEvidence(
+	domain: string,
+	payload: string,
+	signature: unknown,
+	deps: MachineIdentityDeps = {},
+): Promise<boolean> {
+	if (typeof signature !== "string" || !/^[0-9a-f]{64}$/.test(signature)) return false;
+	try {
+		const expected = await signHostEvidence(domain, payload, deps);
+		return crypto.timingSafeEqual(Buffer.from(signature, "hex"), Buffer.from(expected, "hex"));
+	} catch {
+		return false;
+	}
+}

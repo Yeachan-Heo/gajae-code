@@ -25,7 +25,7 @@ import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
-import { humanCancellationPath } from "../src/gjc-runtime/ultragoal-cancellation";
+import { createHumanCancellationMarker, humanCancellationPath } from "../src/gjc-runtime/ultragoal-cancellation";
 import { PromptPreflightCancelledError } from "../src/session/internal/prompt-ingress-refusal";
 
 const noop = () => {};
@@ -504,7 +504,10 @@ async function runScenario(
 			return { presses, calls, sequence };
 		}
 		if (options.foreignHold) {
-			await Bun.write(humanCancellationPath(temp.path(), manager.getSessionId()), JSON.stringify({ held: true }));
+			await Bun.write(
+				humanCancellationPath(temp.path(), manager.getSessionId()),
+				JSON.stringify(await createHumanCancellationMarker(temp.path(), manager.getSessionId())),
+			);
 		}
 		if (options.allowCompaction || options.hookVeto) compactRelease.resolve();
 		else press();

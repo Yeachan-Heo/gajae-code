@@ -484,11 +484,15 @@ import {
 	UNPROVEN_TOOL_LABEL,
 } from "../gjc-runtime/session-state-sidecar";
 import {
-	cancellationEvidenceExists,
 	humanCancellationHoldsGoal,
-	inlineGoalCancellationPath,
+	inlineGoalCancellationEvidenceExists,
 } from "../gjc-runtime/ultragoal-cancellation";
-import { cancelUltragoalRun, hasUnfinishedUltragoalState, isUltragoalRunHeld } from "../gjc-runtime/ultragoal-runtime";
+import {
+	cancelUltragoalRun,
+	hasUnfinishedUltragoalState,
+	isUltragoalRunHeld,
+	reconcilePendingInlineGoalCancellations,
+} from "../gjc-runtime/ultragoal-runtime";
 import {
 	isWorkflowRecoveryStalled,
 	projectLatestRalplanRun,
@@ -19404,9 +19408,7 @@ export class AgentSession {
 
 	async #inlineGoalHeld(goalId: string): Promise<boolean> {
 		const { sessionManager } = this;
-		return cancellationEvidenceExists(
-			inlineGoalCancellationPath(sessionManager.getCwd(), sessionManager.getSessionId(), goalId),
-		);
+		return inlineGoalCancellationEvidenceExists(sessionManager.getCwd(), sessionManager.getSessionId(), goalId);
 	}
 
 	async #goalCreateHeld(provenance?: Goal["provenance"]): Promise<boolean> {
@@ -25017,6 +25019,23 @@ export class AgentSession {
 	 * up the accounting baseline, and respects explicit empty tool selection.
 	 */
 	async #restoreGoalModeStateFromBranch(): Promise<void> {
+		try {
+			await this.#restoreSavedGoalModeState();
+		} finally {
+			try {
+				await reconcilePendingInlineGoalCancellations(
+					this.sessionManager.getCwd(),
+					this.sessionManager.getSessionId(),
+				);
+			} catch (error) {
+				logger.warn("Failed to reconcile pending inline goal cancellations", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+	}
+
+	async #restoreSavedGoalModeState(): Promise<void> {
 		const sessionContext = this.buildDisplaySessionContext();
 		const mode = sessionContext.mode;
 		const savedGoal =

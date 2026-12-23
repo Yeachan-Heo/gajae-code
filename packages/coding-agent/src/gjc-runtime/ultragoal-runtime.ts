@@ -16,14 +16,19 @@ import { WORKFLOW_STATE_RECEIPT_VERSION } from "../skill-state/workflow-state-ve
 import { renderCliWriteReceipt } from "./cli-write-receipt";
 import { DEFAULT_ULTRAGOAL_OBJECTIVE, pendingGoalModeRequestExists } from "./goal-mode-request";
 import {
+	createHumanCancellationMarker,
+	createInlineGoalCancellationMarker,
+	createInlineGoalCancellationMarkerAtFile,
+	createPublicationGenerationMarker,
 	hasPendingInlineGoalCancellation,
-	humanCancellationMarker,
 	humanCancellationPath,
 	inlineGoalCancellationEvidenceExists,
-	inlineGoalCancellationMarker,
 	inlineGoalCancellationPath,
 	isUltragoalRunHeld,
+	listPendingInlineGoalCancellations,
+	publicationGenerationPath,
 	readHumanCancellationGoalId,
+	readPublicationGeneration,
 } from "./ultragoal-cancellation";
 
 export { isUltragoalRunHeld } from "./ultragoal-cancellation";
@@ -755,14 +760,29 @@ export function recordUltragoalHumanBlockedAskAnswered(input: HumanBlockedAskRec
 // file identity without requiring readers to parse or follow workspace files.
 const publicationFence = new asyncHooks.AsyncLocalStorage<string>();
 
-function publicationPath(cwd: string, sessionId: string): string {
-	return path.join(path.dirname(humanCancellationPath(cwd, sessionId)), "publication-generation.json");
-}
-
 function publicationGeneration(cwd: string, sessionId: string): string {
-	const file = publicationPath(cwd, sessionId);
+	const file = publicationGenerationPath(cwd, sessionId);
 	const stat = fsSync.lstatSync(file, { bigint: true, throwIfNoEntry: false });
 	return `${file}:${stat?.ino}:${stat?.ctimeNs}`;
+}
+
+/**
+ * Reconcile pending inline markers whose publication generation committed but
+ * whose marker cleanup failed before a restart. Markers without a matching
+ * authenticated publication generation stay pending and continue to fence
+ * admission.
+ */
+export async function reconcilePendingInlineGoalCancellations(cwd: string, sessionId: string): Promise<void> {
+	const pending = await listPendingInlineGoalCancellations(cwd, sessionId);
+	if (pending.length === 0) return;
+	const committed = await readPublicationGeneration(cwd, sessionId);
+	if (!committed) return;
+	for (const marker of pending) {
+		if (marker.eventId !== committed) continue;
+		await writeJsonAtomic(marker.file, await createInlineGoalCancellationMarkerAtFile(cwd, sessionId, marker.file), {
+			cwd,
+		});
+	}
 }
 
 async function planHasInlineCancellationEvidence(
@@ -1556,17 +1576,21 @@ export async function cancelUltragoalRun(
 			}
 		};
 		bindIdentity();
+		if (binding?.retryScope !== "inline") await reconcilePendingInlineGoalCancellations(cwd, sessionId);
 		// Retain the original stop scope across cleanup retries. An inline stop's
 		// retry must clear its goal-scoped marker without promoting the stop to a
 		// session-wide durable run hold unless a canonical run fence already exists.
 		if (binding?.retryScope === "inline" && !(await isUltragoalRunHeld(cwd, sessionId))) {
 			binding.onExistingCommit?.();
-			const inlineMarker = confirmation.goalId
-				? inlineGoalCancellationPath(cwd, sessionId, confirmation.goalId)
-				: undefined;
-			if (inlineMarker) {
+			const inlineGoalId = confirmation.goalId;
+			const inlineMarker = inlineGoalId ? inlineGoalCancellationPath(cwd, sessionId, inlineGoalId) : undefined;
+			if (inlineMarker && inlineGoalId) {
 				try {
-					await writeJsonAtomic(inlineMarker, inlineGoalCancellationMarker(false), { cwd });
+					await writeJsonAtomic(
+						inlineMarker,
+						await createInlineGoalCancellationMarker(cwd, sessionId, inlineGoalId),
+						{ cwd },
+					);
 				} catch (error) {
 					logger.warn("Failed to clear pending inline goal cancellation marker", { error: String(error) });
 					cleanupFailures.push(error);
@@ -1588,21 +1612,35 @@ export async function cancelUltragoalRun(
 			// A crash after either write still leaves the saved goal held; writing the
 			// generation first left a window where the persisted goal could restore and
 			// auto-continue before its cancellation marker existed.
-			const inlineMarker = confirmation.goalId
-				? inlineGoalCancellationPath(cwd, sessionId, confirmation.goalId)
-				: undefined;
-			if (inlineMarker) {
-				await writeJsonAtomic(inlineMarker, inlineGoalCancellationMarker(true), { cwd });
+			const inlineGoalId = confirmation.goalId;
+			const inlineMarker = inlineGoalId ? inlineGoalCancellationPath(cwd, sessionId, inlineGoalId) : undefined;
+			if (inlineMarker && inlineGoalId) {
+				await writeJsonAtomic(
+					inlineMarker,
+					await createInlineGoalCancellationMarker(cwd, sessionId, inlineGoalId, {
+						publicationPending: true,
+						eventId: confirmation.eventId,
+					}),
+					{ cwd },
+				);
 			}
-			await writeJsonAtomic(publicationPath(cwd, sessionId), { generation: confirmation.eventId }, { cwd });
+			await writeJsonAtomic(
+				publicationGenerationPath(cwd, sessionId),
+				await createPublicationGenerationMarker(cwd, sessionId, confirmation.eventId),
+				{ cwd },
+			);
 			// Dispatch owned abort at the publication commit, before the secondary marker
 			// write can fail. A failure below then reports a cleanup gap instead of
 			// leaving the foreground turn running behind a committed fence.
 			binding?.onScope?.("inline");
 			onCommit?.();
-			if (inlineMarker) {
+			if (inlineMarker && inlineGoalId) {
 				try {
-					await writeJsonAtomic(inlineMarker, inlineGoalCancellationMarker(false), { cwd });
+					await writeJsonAtomic(
+						inlineMarker,
+						await createInlineGoalCancellationMarker(cwd, sessionId, inlineGoalId),
+						{ cwd },
+					);
 				} catch (error) {
 					logger.warn("Failed to clear pending inline goal cancellation marker", { error: String(error) });
 					cleanupFailures.push(error);
@@ -1625,7 +1663,7 @@ export async function cancelUltragoalRun(
 		// Session recovery and native plan admission/mutation both consume it, so a
 		// crash after this write cannot leave a stopped run restorable or runnable.
 		if (onCommit) {
-			await writeJsonAtomic(holdPath, humanCancellationMarker(goalId), { cwd });
+			await writeJsonAtomic(holdPath, await createHumanCancellationMarker(cwd, sessionId, goalId), { cwd });
 			// Dispatch owned abort at the shared-fence commit, before any secondary
 			// marker write can fail and prevent termination. The callback starts
 			// settlement; it must not wait for it under this lock.
@@ -1644,7 +1682,7 @@ export async function cancelUltragoalRun(
 		// a retryable cleanup failure; it must not skip accounting or conceal abort.
 		const writeSecondaryMarker = async (file: string) => {
 			try {
-				await writeJsonAtomic(file, { held: true }, { cwd });
+				await writeJsonAtomic(file, await createInlineGoalCancellationMarkerAtFile(cwd, sessionId, file), { cwd });
 			} catch (error) {
 				logger.warn("Failed to persist goal-scoped cancellation marker", { error: String(error) });
 				cleanupFailures.push(error);
@@ -6252,6 +6290,7 @@ async function dispatchUltragoalCommand(
 		throw error;
 	}
 	try {
+		await reconcilePendingInlineGoalCancellations(cwd, sessionId);
 		const command = commandName(args);
 		if (command === "create" || command === "create-goals" || command === "review") {
 			return await publicationFence.run(publicationGeneration(cwd, sessionId), () =>
@@ -6643,6 +6682,7 @@ async function reconcileUltragoalState(
 		});
 	};
 	try {
+		await reconcilePendingInlineGoalCancellations(cwd, sessionId);
 		// Hold ownership through publication: a status that read the plan before retirement
 		// must not publish an active projection after the guarded clear.
 		await withExistingUltragoalPlanOwnership(cwd, sessionId, async goalsPath => {
