@@ -39923,6 +39923,13 @@ export class AgentSession {
 				const liveProfileIdentity = previousActiveModelProfile
 					? resolveModelProfileName(previousActiveModelProfile, profileDefinitions)
 					: undefined;
+				const preservedSessionLocalDefaultChain =
+					configuredDefaultChain?.origin === "model_selection" &&
+					configuredDefaultChain.identity === SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY;
+				const configuredDurableProfileLive =
+					configuredProfileIdentity !== undefined &&
+					profileDefinitions.has(configuredProfileIdentity) &&
+					liveProfileIdentity === configuredProfileIdentity;
 				let targetActiveModelProfile =
 					resumeModelBehavior === "useCurrentDefault"
 						? switchingToDifferentSession
@@ -39938,7 +39945,9 @@ export class AgentSession {
 								persistedProfileIdentity &&
 								profileDefinitions.has(persistedProfileIdentity)
 							? persistedProfileIdentity
-							: undefined;
+							: preservedSessionLocalDefaultChain && configuredDurableProfileLive
+								? configuredProfileIdentity
+								: undefined;
 				// Keep a durable profile's existing runtime layer when the successor
 				// resolves to that same profile. A cross-file transition has no separate
 				// profile activation to reinstall its role and delegation bindings. Any
