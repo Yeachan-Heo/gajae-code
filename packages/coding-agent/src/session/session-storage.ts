@@ -658,6 +658,8 @@ export interface VerifiedSessionDeleteTarget {
 	expectedArtifactsTree?: NativeDirectoryTreeSnapshot;
 	/** Identity-bound quarantine path retained when recursive artifact cleanup failed. */
 	detachedArtifactsPath?: string;
+	/** Receipt-bound retained root was observed actually absent before transcript deletion. */
+	detachedArtifactsAbsentAtAuthorization?: true;
 	/** Identity-bound quarantine path retained when transcript unlink deferred cleanup. */
 	detachedTranscriptPath?: string;
 	/** Native-retained publisher successor observed during transcript cleanup. */
@@ -2844,6 +2846,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			artifactsAbsentAtAuthorization,
 			expectedArtifactsTree,
 			detachedArtifactsPath,
+			detachedArtifactsAbsentAtAuthorization,
 			retainedArtifactsSuccessorPath,
 			retainedArtifactsPlaceholderPath,
 			retainedArtifactsUnknownPath,
@@ -2941,8 +2944,16 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				);
 			}
 			const retainedIdentity = this.#optionalDirectoryIdentity(detachedArtifactsPath);
+			if (!retainedIdentity) {
+				// Only a fresh actual ENOENT at this final check can satisfy a path that was
+				// already observed absent. If it reappeared, validate it normally below.
+				if (detachedArtifactsAbsentAtAuthorization === true) return;
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Retained artifact root identity changed before transcript cleanup",
+				);
+			}
 			if (
-				!retainedIdentity ||
 				retainedIdentity.dev !== expectedArtifactsIdentity.dev ||
 				retainedIdentity.ino !== expectedArtifactsIdentity.ino
 			)

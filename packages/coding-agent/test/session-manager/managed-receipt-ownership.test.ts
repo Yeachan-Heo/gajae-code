@@ -210,14 +210,17 @@ async function interruptAfterArtifactsRemovedReceipt(fixture: {
 	return tombstones;
 }
 
-async function interruptAfterScrubbedRemovingArtifacts(fixture: {
-	scope: ManagedScope;
-	candidate: ListedManagedCandidate;
-	transcript: string;
-	cwd: string;
-	agentDir: string;
-	sessionsRoot: string;
-}): Promise<{ tombstones: string; retainedRoot: string }> {
+async function interruptAfterScrubbedRemovingArtifacts(
+	fixture: {
+		scope: ManagedScope;
+		candidate: ListedManagedCandidate;
+		transcript: string;
+		cwd: string;
+		agentDir: string;
+		sessionsRoot: string;
+	},
+	retainedPathForRetry?: (plannedRetainedRoot: string) => string,
+): Promise<{ tombstones: string; retainedRoot: string }> {
 	let interrupted = false;
 	ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
 		if (event.flow === "direct" && event.stage === "transcript-after-artifacts-removed") {
@@ -249,14 +252,17 @@ async function interruptAfterScrubbedRemovingArtifacts(fixture: {
 		attempt: number;
 		retainedArtifactsRoot: { path: string };
 	};
-	const retainedRoot = receipt.retainedArtifactsRoot.path;
-	expect(retainedRoot).toBe(`${pending.plannedArtifactsPath}.removing`);
+	const plannedRetainedRoot = receipt.retainedArtifactsRoot.path;
+	expect(plannedRetainedRoot).toBe(`${pending.plannedArtifactsPath}.removing`);
+	const retainedRoot = retainedPathForRetry?.(plannedRetainedRoot) ?? plannedRetainedRoot;
+	if (retainedRoot !== plannedRetainedRoot) fs.renameSync(plannedRetainedRoot, retainedRoot);
 	const resumedReceipt = {
 		...receipt,
 		attempt: 1,
 		plannedArtifactsPath: pending.plannedArtifactsPath,
 		plannedTranscriptPath: pending.plannedTranscriptPath,
 		detachedArtifactsPath: retainedRoot,
+		retainedArtifactsRoot: { ...receipt.retainedArtifactsRoot, path: retainedRoot },
 	};
 	const resumedReceiptName = receiptName.replace(`-${receipt.attempt}.json`, "-1.json");
 	fs.unlinkSync(path.join(tombstones, receiptName));
@@ -323,6 +329,88 @@ describe("managed artifact completion receipt resume", () => {
 			expect(fs.existsSync(fixture.transcript)).toBe(false);
 			expect(fs.existsSync(fixture.transcript.slice(0, -6))).toBe(false);
 			expect(fs.readdirSync(tombstones).some(name => name.includes(".cleanup-completed-"))).toBe(true);
+		});
+	}
+
+	it("publishes completion after interruption between transcript deletion and completion receipt", async () => {
+		const fixture = await managedDeletionFixture();
+		const { tombstones, retainedRoot } = await interruptAfterScrubbedRemovingArtifacts(fixture);
+		fs.rmSync(retainedRoot, { recursive: true, force: true });
+		const originalRenameAsync = native.renameNoReplacePathAsync;
+		let interrupted = false;
+		const rename = vi.spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (source, target) => {
+			if (path.basename(target).includes(".cleanup-completed-")) {
+				interrupted = true;
+				throw new Error("interrupt_before_cleanup_completed");
+			}
+			return originalRenameAsync(source, target);
+		});
+		let result: Awaited<ReturnType<typeof deleteManagedSessionCandidate>> | undefined;
+		try {
+			result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
+			expect(result.kind).toBe("error");
+		} finally {
+			rename.mockRestore();
+		}
+		expect(interrupted).toBe(true);
+		expect(fs.existsSync(fixture.transcript)).toBe(false);
+		expect(
+			fs.readdirSync(tombstones).some(name => name.endsWith(".json") && name.includes(".cleanup-completed-")),
+		).toBe(false);
+		const restarted = resolveManagedScope({
+			cwd: fixture.cwd,
+			agentDir: fixture.agentDir,
+			sessionsRoot: fixture.sessionsRoot,
+		});
+		if (restarted.kind !== "resolved") throw new Error(restarted.message);
+		await reconcileManagedTombstones(restarted.scope);
+		expect(fs.existsSync(fixture.transcript)).toBe(false);
+		expect(
+			fs.readdirSync(tombstones).some(name => name.endsWith(".json") && name.includes(".cleanup-completed-")),
+		).toBe(true);
+	});
+
+	for (const resumeFlow of ["public API retry", "reconcile"] as const) {
+		it(`rejects a late replacement at a historical retained root via ${resumeFlow} before transcript deletion`, async () => {
+			const fixture = await managedDeletionFixture();
+			const { tombstones, retainedRoot } = await interruptAfterScrubbedRemovingArtifacts(fixture, root =>
+				root.replace(/\.removing$/, "-historical.removing"),
+			);
+			expect(retainedRoot.endsWith("-historical.removing")).toBe(true);
+			fs.rmSync(retainedRoot, { recursive: true, force: true });
+			expect(fs.existsSync(fixture.transcript)).toBe(true);
+			let replaced = false;
+			const previousHook = ManagedSessionScopeTestHooks.beforeVerifiedDelete;
+			ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
+				if (replaced || event.stage !== "initial") return;
+				replaced = true;
+				fs.mkdirSync(retainedRoot, { recursive: true });
+				fs.writeFileSync(path.join(retainedRoot, "late.txt"), "late payload");
+			};
+			try {
+				if (resumeFlow === "public API retry") {
+					const result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
+					expect(result.kind).toBe("error");
+				} else {
+					const restarted = resolveManagedScope({
+						cwd: fixture.cwd,
+						agentDir: fixture.agentDir,
+						sessionsRoot: fixture.sessionsRoot,
+					});
+					if (restarted.kind !== "resolved") throw new Error(restarted.message);
+					await expect(reconcileManagedTombstones(restarted.scope)).rejects.toThrow(
+						"Retained artifact root identity changed before transcript cleanup",
+					);
+				}
+			} finally {
+				ManagedSessionScopeTestHooks.beforeVerifiedDelete = previousHook;
+			}
+			expect(replaced).toBe(true);
+			expect(fs.existsSync(fixture.transcript)).toBe(true);
+			expect(fs.readFileSync(path.join(retainedRoot, "late.txt"), "utf8")).toBe("late payload");
+			expect(
+				fs.readdirSync(tombstones).some(name => name.endsWith(".json") && name.includes(".cleanup-completed-")),
+			).toBe(false);
 		});
 	}
 
