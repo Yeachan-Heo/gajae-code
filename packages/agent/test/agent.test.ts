@@ -6,7 +6,7 @@ import {
 	type AgentTool,
 	ThinkingLevel,
 } from "@gajae-code/agent-core";
-import type { ImageContent, SimpleStreamOptions } from "@gajae-code/ai";
+import type { AssistantMessage, AssistantMessageEventStream, ImageContent, SimpleStreamOptions } from "@gajae-code/ai";
 import { z } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { logger } from "@gajae-code/utils";
@@ -1095,5 +1095,94 @@ describe("Agent", () => {
 		expect(message?.role).toBe("assistant");
 		if (message?.role !== "assistant") throw new Error("Expected synthesized assistant error");
 		expect(message.errorStatus).toBe(401);
+	});
+
+	it("returns an abort immediately and releases the provider request only after a late factory response settles", async () => {
+		const mock = createMockModel();
+		const factoryStarted = Promise.withResolvers<void>();
+		const lateResponse = Promise.withResolvers<AssistantMessageEventStream>();
+		const closeStarted = Promise.withResolvers<void>();
+		const result = Promise.withResolvers<AssistantMessage>();
+		const released = Promise.withResolvers<void>();
+		let releaseCount = 0;
+		const agent = new Agent({
+			initialState: { model: mock, tools: [] },
+			streamFn: () => {
+				factoryStarted.resolve();
+				return lateResponse.promise;
+			},
+		});
+		const run = agent.prompt("hello", {
+			beforeProviderRequest: () => () => {
+				releaseCount += 1;
+				released.resolve();
+			},
+		});
+		await factoryStarted.promise;
+		agent.abort();
+		await run;
+		expect(releaseCount).toBe(0);
+
+		lateResponse.resolve({
+			[Symbol.asyncIterator]: () => ({
+				next: () => new Promise(() => {}),
+				return: () => {
+					closeStarted.resolve();
+					return Promise.resolve({ done: true as const, value: undefined });
+				},
+			}),
+			result: () => result.promise,
+		} as unknown as AssistantMessageEventStream);
+		await closeStarted.promise;
+		expect(releaseCount).toBe(0);
+
+		result.resolve(createAssistantMessage([]));
+		await released.promise;
+		expect(releaseCount).toBe(1);
+	});
+
+	it("holds the provider request across an abort until a pending iterator closes and its result settles", async () => {
+		const mock = createMockModel();
+		const response = Promise.withResolvers<AssistantMessageEventStream>();
+		const iteratorStarted = Promise.withResolvers<void>();
+		const closeStarted = Promise.withResolvers<void>();
+		const closeResult = Promise.withResolvers<IteratorResult<never>>();
+		const result = Promise.withResolvers<AssistantMessage>();
+		const released = Promise.withResolvers<void>();
+		let releaseCount = 0;
+		const agent = new Agent({
+			initialState: { model: mock, tools: [] },
+			streamFn: () => response.promise,
+		});
+		const run = agent.prompt("hello", {
+			beforeProviderRequest: () => () => {
+				releaseCount += 1;
+				released.resolve();
+			},
+		});
+		response.resolve({
+			[Symbol.asyncIterator]: () => ({
+				next: () => {
+					iteratorStarted.resolve();
+					return new Promise<IteratorResult<never>>(() => {});
+				},
+				return: () => {
+					closeStarted.resolve();
+					return closeResult.promise;
+				},
+			}),
+			result: () => result.promise,
+		} as unknown as AssistantMessageEventStream);
+		await iteratorStarted.promise;
+		agent.abort();
+		await run;
+		expect(releaseCount).toBe(0);
+		await closeStarted.promise;
+		expect(releaseCount).toBe(0);
+
+		closeResult.resolve({ done: true, value: undefined });
+		result.resolve(createAssistantMessage([]));
+		await released.promise;
+		expect(releaseCount).toBe(1);
 	});
 });

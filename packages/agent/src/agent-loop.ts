@@ -6206,6 +6206,8 @@ async function streamAssistantResponse(
 	};
 
 	let releaseProviderRequest: (() => void) | undefined;
+	let providerLifecycle: Promise<void> | undefined;
+	let providerLifecycleSettled = false;
 	try {
 		return await runInActiveSpan(chatSpan, async () => {
 			const fallbackAttempt = config.fallbackManaged ? config.nextFallbackAttempt?.(config.model) : undefined;
@@ -6270,11 +6272,15 @@ async function streamAssistantResponse(
 			let responseForResult: { result(): Promise<AssistantMessage> } | undefined;
 			const getResponseResult = (): Promise<AssistantMessage> =>
 				(responseResultPromise ??= Promise.resolve().then(() => responseForResult!.result()));
-			const providerLifecycle = responsePromise.then(async response => {
+			providerLifecycle = responsePromise.then(async response => {
 				responseForResult = response;
 				await iteratorSettled;
 				await Promise.allSettled([getResponseResult()]);
 			});
+			const markSettled = () => {
+				providerLifecycleSettled = true;
+			};
+			void providerLifecycle.then(markSettled, markSettled);
 			const closeLateFactoryResponse = (): void => {
 				void responsePromise.then(
 					response => {
@@ -6772,7 +6778,14 @@ async function streamAssistantResponse(
 		});
 		throw err;
 	} finally {
-		releaseProviderRequest?.();
+		const release = releaseProviderRequest;
+		releaseProviderRequest = undefined;
+		if (release) {
+			// An aborted attempt returns before its late factory/iterator cleanup settles.
+			// Keep the dispatch lease held until the attempt's provider lifecycle completes.
+			if (providerLifecycle && !providerLifecycleSettled) void providerLifecycle.then(release, release);
+			else release();
+		}
 	}
 }
 
