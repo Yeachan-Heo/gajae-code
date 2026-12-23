@@ -176,6 +176,12 @@ describe("red-team provider chain resolution", () => {
 		await expect(chainIds(undefined, { preferred: "tavily" })).resolves.toEqual(["duckduckgo"]);
 	});
 
+	it("uses keyless WebRouter only when selected, never in auto", async () => {
+		await expect(chainIds(undefined, { preferred: "webrouter" })).resolves.toEqual(["webrouter", "duckduckgo"]);
+		await expect(chainIds(undefined, { fallback: ["webrouter"] })).resolves.toEqual(["webrouter", "duckduckgo"]);
+		await expect(chainIds(undefined)).resolves.toEqual(["duckduckgo"]);
+	});
+
 	it("uses keyless Keenable only when selected, never in auto", async () => {
 		await expect(chainIds(undefined, { preferred: "keenable" })).resolves.toEqual(["keenable", "duckduckgo"]);
 		await expect(chainIds(undefined, { fallback: ["keenable"] })).resolves.toEqual(["keenable", "duckduckgo"]);
