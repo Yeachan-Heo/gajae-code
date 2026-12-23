@@ -12,11 +12,13 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 
 import { getConfigRootDir, isEnoent, logger } from "@gajae-code/utils";
 import {
 	type AuthCredential,
 	type AuthCredentialIfAbsentResult,
+	type AuthCredentialSnapshotEntry,
 	type AuthCredentialStore,
 	assertMCPOAuthBindingTransportAdmitted,
 	type CachedCredentialHealth,
@@ -29,6 +31,7 @@ import {
 	type OAuthCredential,
 	REMOTE_REFRESH_SENTINEL,
 	type SafeUsageReport,
+	type SnapshotCredential,
 	type StoredAuthCredential,
 } from "../auth-storage";
 import type { Provider } from "../types";
@@ -47,7 +50,9 @@ import {
 import { cleanReason } from "./redact";
 
 import {
+	type CredentialIfAbsentUploadResponse,
 	type CredentialMetadataRecord,
+	type CredentialReadbackResponse,
 	DEFAULT_REFRESH_SKEW_MS,
 	type RefresherSchedule,
 	type SnapshotEntry,
@@ -68,6 +73,66 @@ export interface CredentialInventoryMetadataState {
 	generation: number;
 	records: readonly CredentialInventoryRecord[];
 	notice?: CachedInventoryNotice;
+}
+
+/**
+ * A broker accepted a credential upload but serves none of the provider's rows
+ * back, as a broker whose version pauses the provider does: the login would be
+ * gone on the next snapshot. {@link HybridAuthCredentialStore} catches it and
+ * keeps the login in the local `agent.db` instead.
+ */
+export class AuthBrokerUnservedProviderError extends Error {
+	readonly provider: string;
+	readonly unservedEntries?: readonly AuthCredentialSnapshotEntry[];
+	constructor(provider: string, unservedEntries?: readonly AuthCredentialSnapshotEntry[]) {
+		super(`The auth broker stored the ${provider} credential but does not serve it back`);
+		this.name = "AuthBrokerUnservedProviderError";
+		this.provider = provider;
+		this.unservedEntries = unservedEntries;
+	}
+}
+
+/**
+ * A mutation receipt or legacy acknowledgment could not be bound to the broker
+ * incarnation and row provenance that handled the mutation. The upload outcome
+ * is unresolved, so callers must retain their durable upload intent instead of
+ * treating the mutation as served or committing a local fallback.
+ */
+export class AuthBrokerReceiptAuthorityError extends AuthBrokerError {
+	readonly provider: string;
+	constructor(provider: string, message: string) {
+		super(message);
+		this.name = "AuthBrokerReceiptAuthorityError";
+		this.provider = provider;
+	}
+}
+
+function snapshotEntryMatchesReceipt(
+	served: AuthCredentialSnapshotEntry,
+	receipt: AuthCredentialSnapshotEntry,
+): boolean {
+	return (
+		served.id === receipt.id &&
+		served.provider === receipt.provider &&
+		served.identityKey === receipt.identityKey &&
+		isDeepStrictEqual(served.credential, receipt.credential)
+	);
+}
+
+function snapshotCredentialMatchesExpected(actual: SnapshotCredential, expected: AuthCredential): boolean {
+	if (expected.type === "api_key") {
+		return actual.type === "api_key" && actual.key === expected.key && actual.origin === expected.origin;
+	}
+	if (actual.type !== "oauth") return false;
+	const {
+		type: _expectedType,
+		refresh: _expectedRefresh,
+		dpopKey: _dpopKey,
+		dpopNonce: _dpopNonce,
+		...expectedRest
+	} = expected;
+	const { type: _actualType, refresh: _actualRefresh, ...actualRest } = actual;
+	return isDeepStrictEqual(JSON.parse(JSON.stringify(expectedRest)), JSON.parse(JSON.stringify(actualRest)));
 }
 
 /**
@@ -116,6 +181,27 @@ function emptySnapshot(): SnapshotResponse {
 		},
 		credentials: [],
 	};
+}
+
+/** Only emitted when the entire store operation has not mutated broker state. */
+export class AuthBrokerMutationRejectedError extends AuthBrokerError {}
+
+async function rejectBeforeMutation<T>(request: Promise<T>, provider: string): Promise<T> {
+	try {
+		return await request;
+	} catch (error) {
+		if (error instanceof AuthBrokerError && error.code === "provider_unserved") {
+			throw new AuthBrokerUnservedProviderError(provider);
+		}
+		if (error instanceof AuthBrokerError && error.rejectedBeforeMutation) {
+			throw new AuthBrokerMutationRejectedError(error.message, {
+				status: error.status,
+				code: error.code,
+				cause: error,
+			});
+		}
+		throw error;
+	}
 }
 
 /**
@@ -196,6 +282,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	#snapshotReceivedAt = Date.now();
 	#generation = 0;
 	#epoch?: string;
+	#incarnation?: string;
 	#retiredEpochs = new Set<string>();
 	#snapshotAuthorityTail: Promise<void> = Promise.resolve();
 	#snapshotListeners = new Set<() => void>();
@@ -259,6 +346,11 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 
 	get client(): AuthBrokerClient {
 		return this.#client;
+	}
+
+	/** Durable identity of the broker database learned from the latest snapshot. */
+	get brokerIncarnation(): string | undefined {
+		return this.#incarnation;
 	}
 
 	/** Wait for redacted presentation hydration and initial inventory metadata. */
@@ -464,6 +556,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		this.#generation = generation;
 		if (!this.#loadingInitialSnapshot) this.#snapshotAuthoritative = true;
 		this.#epoch = snapshot.epoch ?? this.#epoch;
+		this.#incarnation = snapshot.incarnation;
 		this.#snapshotReceivedAt = Date.now();
 		if (generationChanged) {
 			this.#inventoryMetadata.clear();
@@ -1002,17 +1095,32 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		await this.refreshSnapshot();
 	}
 
+	/** Disable specific credential IDs directly by id, used when disabling unserved entries. */
+	async disableCredentialsById(ids: readonly number[], disabledCause: string): Promise<void> {
+		for (const id of ids) {
+			await this.#client.disableCredential(id, disabledCause);
+		}
+		await this.refreshSnapshot();
+	}
+
 	/**
 	 * Upsert a single credential through the broker. The broker server is the
 	 * canonical writer — see `POST /v1/credential`. The redacted snapshot
 	 * entries returned by the server replace the provider's rows in our local
 	 * snapshot, and the global snapshot is then refreshed in the background so
 	 * any concurrent peer (refresh, generation bump) stays in sync.
+	 *
+	 * If the broker accepts the upload, {@link #confirmServed} re-reads the snapshot
+	 * and treats a missing receipt row as unresolved: without authoritative broker
+	 * status, a hidden provider cannot be distinguished from a row disabled before
+	 * readback.
 	 */
 	async upsertAuthCredentialRemote(provider: string, credential: AuthCredential): Promise<StoredAuthCredential[]> {
 		this.#assertNoLoopbackLocalInferenceWrite(provider, [credential]);
-		await this.#client.uploadCredential(provider, credential);
+		const requestEpoch = this.#epoch;
+		const response = await rejectBeforeMutation(this.#client.uploadCredential(provider, credential), provider);
 		await this.refreshSnapshot();
+		await this.#confirmServed(provider, response.entries, [credential], requestEpoch, response.epoch);
 		return this.listAuthCredentials(provider);
 	}
 
@@ -1021,8 +1129,16 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		credential: AuthCredential,
 	): Promise<AuthCredentialIfAbsentResult> {
 		this.#assertNoLoopbackLocalInferenceWrite(provider, [credential]);
-		const { inserted, reason } = await this.#client.uploadCredentialIfAbsent(provider, credential);
+		const requestEpoch = this.#epoch;
+		const {
+			inserted,
+			reason,
+			entries: uploadedEntries,
+			epoch: receiptEpoch,
+		} = await rejectBeforeMutation(this.#client.uploadCredentialIfAbsent(provider, credential), provider);
 		await this.refreshSnapshot();
+		// A skipped row can disappear between upload and readback. It is never our insertion.
+		if (inserted) await this.#confirmServed(provider, uploadedEntries, [credential], requestEpoch, receiptEpoch);
 		return { inserted, reason, provider, entries: this.listAuthCredentials(provider) };
 	}
 
@@ -1031,15 +1147,27 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		credential: AuthCredential,
 	): Promise<AuthCredentialIfAbsentResult> {
 		this.#assertNoLoopbackLocalInferenceWrite(provider, [credential]);
-		let response: { inserted: boolean; reason: AuthCredentialIfAbsentResult["reason"] };
+		const requestEpoch = this.#epoch;
+		let response: CredentialIfAbsentUploadResponse;
 		try {
-			response = await this.#client.uploadCredentialIfProviderEmpty(provider, credential);
+			response = await rejectBeforeMutation(
+				this.#client.uploadCredentialIfProviderEmpty(provider, credential),
+				provider,
+			);
 		} catch (error) {
 			// An older broker has no such route; never fall back to the identity-updating if-absent path.
 			if (error instanceof AuthBrokerError && error.status === 404) throw new CredentialImportUnsupportedError();
 			throw error;
 		}
 		await this.refreshSnapshot();
+		// An occupied provider must remain untouched. Only this operation's insertion can fall back.
+		if (response.inserted && response.entries.length === 0) {
+			throw new Error(
+				`The auth broker accepted the ${provider} import without credential IDs; re-sync with the broker administrator before relogin.`,
+			);
+		}
+		if (response.inserted)
+			await this.#confirmServed(provider, response.entries, [credential], requestEpoch, response.epoch);
 		return {
 			inserted: response.inserted,
 			reason: response.reason,
@@ -1054,25 +1182,43 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		credentials: AuthCredential[],
 	): Promise<StoredAuthCredential[]> {
 		this.#assertNoLoopbackLocalInferenceWrite(provider, credentials);
+		const requestEpoch = this.#epoch;
+		let uploaded: readonly AuthCredentialSnapshotEntry[] | undefined;
+		let receiptEpoch: string | undefined;
 		try {
-			await this.#client.replaceCredentials(provider, credentials);
+			const response = await rejectBeforeMutation(this.#client.replaceCredentials(provider, credentials), provider);
+			// Legacy brokers commit replacement but acknowledge with `{ok:true}` and no receipt.
+			if ("entries" in response) {
+				uploaded = response.entries;
+				receiptEpoch = response.epoch;
+			}
 		} catch (error) {
 			if (error instanceof AuthBrokerError && error.status === 404) {
-				throw new AuthBrokerError("Upgrade the auth broker to support atomic credential replacement.", {
-					status: 404,
-					cause: error,
-				});
+				throw new AuthBrokerMutationRejectedError(
+					"Upgrade the auth broker to support atomic credential replacement.",
+					{
+						status: 404,
+						cause: error,
+					},
+				);
 			}
 			throw error;
 		}
 		await this.refreshSnapshot();
+		if (credentials.length > 0) {
+			if (uploaded !== undefined)
+				await this.#confirmServed(provider, uploaded, credentials, requestEpoch, receiptEpoch);
+			else await this.#confirmLegacyReplacementServed(provider, credentials, requestEpoch);
+		}
 		return this.listAuthCredentials(provider);
 	}
 
 	#assertNoLoopbackLocalInferenceWrite(provider: string, credentials: readonly AuthCredential[]): void {
 		for (const credential of credentials) {
 			const error = brokerLocalInferenceCredentialError(provider, credential);
-			if (error) throw new Error(error);
+			// This guard rejects before any HTTP mutation is dispatched, so an owning
+			// hybrid store may safely release its upload intent.
+			if (error) throw new AuthBrokerMutationRejectedError(error);
 		}
 	}
 
@@ -1081,6 +1227,149 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		if (credentials.length === this.#snapshot.credentials.length) return;
 		this.#applySnapshot({ ...this.#snapshot, credentials }, this.#generation, false);
 	}
+
+	#assertReceiptIncarnation(
+		provider: string,
+		requestEpoch: string | undefined,
+		receiptEpoch: string | undefined,
+	): void {
+		const boundEpoch = receiptEpoch ?? requestEpoch;
+		if (boundEpoch === undefined) {
+			if (this.#epoch !== undefined) {
+				throw new AuthBrokerReceiptAuthorityError(
+					provider,
+					`The auth broker did not identify the broker incarnation for the ${provider} mutation; the outcome is unresolved. Preserve the upload intent and re-sync with the broker administrator.`,
+				);
+			}
+			return;
+		}
+		if (this.#epoch !== boundEpoch) {
+			throw new AuthBrokerReceiptAuthorityError(
+				provider,
+				`The auth broker incarnation changed before the ${provider} mutation could be confirmed; the outcome is unresolved. Preserve the upload intent and re-sync with the broker administrator.`,
+			);
+		}
+	}
+
+	/**
+	 * Verify that the broker served the credential rows this mutation wrote. The
+	 * broker snapshot has already been refreshed when this is called. A receipt
+	 * is only accepted from the broker incarnation that handled the mutation, and
+	 * only when the receipt identifies the intended credentials and each served
+	 * row matches that receipt's provider and credential provenance. Other
+	 * provider rows in the receipt are ignored: an unchanged row must never
+	 * confirm a missing upload target.
+	 *
+	 * If an intended row is absent from the refreshed snapshot after a receipt was
+	 * accepted, the broker may have hidden the provider or disabled the row before
+	 * readback. Those outcomes are indistinguishable without authoritative broker
+	 * status, so disappearance is unresolved and preserves the upload intent
+	 * instead of letting {@link HybridAuthCredentialStore} persist a local
+	 * fallback that could resurrect a later logout.
+	 */
+	async #confirmServed(
+		provider: string,
+		uploaded: readonly AuthCredentialSnapshotEntry[],
+		expectedCredentials: readonly AuthCredential[],
+		requestEpoch: string | undefined,
+		receiptEpoch: string | undefined,
+	): Promise<void> {
+		if (uploaded.length === 0) {
+			throw new Error(
+				`The auth broker accepted the ${provider} upload without credential IDs; re-sync with the broker administrator before relogin.`,
+			);
+		}
+		this.#assertReceiptIncarnation(provider, requestEpoch, receiptEpoch);
+		const targetReceipts = new Map<number, AuthCredentialSnapshotEntry>();
+		for (const expected of expectedCredentials) {
+			const matches = uploaded.filter(
+				receipt => receipt.provider === provider && snapshotCredentialMatchesExpected(receipt.credential, expected),
+			);
+			if (matches.length === 0) {
+				throw new AuthBrokerReceiptAuthorityError(
+					provider,
+					`The auth broker receipt for the ${provider} mutation does not identify the intended credential; the outcome is unresolved. Preserve the upload intent and re-sync with the broker administrator.`,
+				);
+			}
+			for (const receipt of matches) targetReceipts.set(receipt.id, receipt);
+		}
+		const servedById = new Map(this.#snapshot.credentials.map(entry => [entry.id, entry]));
+		const mismatched = [...targetReceipts.values()].some(receipt => {
+			const served = servedById.get(receipt.id);
+			return served !== undefined && !snapshotEntryMatchesReceipt(served, receipt);
+		});
+		if (mismatched) {
+			throw new AuthBrokerReceiptAuthorityError(
+				provider,
+				`The auth broker snapshot row for the ${provider} mutation does not match the receipt's provenance; the outcome is unresolved. Preserve the upload intent and re-sync with the broker administrator.`,
+			);
+		}
+		const missing = [...targetReceipts.values()].filter(receipt => !servedById.has(receipt.id));
+		if (missing.length === 0) return;
+		const boundEpoch = receiptEpoch ?? requestEpoch;
+		if (await this.#confirmAuthoritativelyUnserved(provider, missing, boundEpoch)) {
+			throw new AuthBrokerUnservedProviderError(provider, [...targetReceipts.values()]);
+		}
+		throw new AuthBrokerReceiptAuthorityError(
+			provider,
+			`The auth broker acknowledged the ${provider} upload but the refreshed snapshot omits the receipt row; the outcome is unresolved. Preserve the upload intent and re-sync with the broker administrator.`,
+		);
+	}
+
+	/**
+	 * Ask the broker whether a missing receipt row is explained by an
+	 * intentional provider pause. A legacy broker (404), a transport failure, an
+	 * epoch mismatch, or any other status stays unresolved so a concurrent
+	 * disable can never be mistaken for an unserved provider.
+	 */
+	async #confirmAuthoritativelyUnserved(
+		provider: string,
+		missing: readonly AuthCredentialSnapshotEntry[],
+		boundEpoch: string | undefined,
+	): Promise<boolean> {
+		let response: CredentialReadbackResponse;
+		try {
+			response = await this.#client.readbackCredentialStatus(
+				provider,
+				missing.map(receipt => receipt.id),
+			);
+		} catch (error) {
+			logger.debug("auth-broker readback status unavailable; retaining unresolved upload", {
+				provider,
+				error: String(error),
+			});
+			return false;
+		}
+		if (response.status !== "provider_unserved") return false;
+		if (boundEpoch === undefined || response.epoch !== boundEpoch) {
+			logger.debug("auth-broker readback status epoch mismatch; retaining unresolved upload", { provider });
+			return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Legacy brokers acknowledge replacement without a receipt. Readback must
+	 * prove the intended credentials are served by the same broker incarnation;
+	 * an unverified acknowledgment leaves the upload intent unresolved.
+	 */
+	async #confirmLegacyReplacementServed(
+		provider: string,
+		credentials: readonly AuthCredential[],
+		requestEpoch: string | undefined,
+	): Promise<void> {
+		this.#assertReceiptIncarnation(provider, requestEpoch, undefined);
+		const served = this.#snapshot.credentials.filter(entry => entry.provider === provider);
+		const everyCredentialServed = credentials.every(expected =>
+			served.some(entry => snapshotCredentialMatchesExpected(entry.credential, expected)),
+		);
+		if (everyCredentialServed) return;
+		throw new AuthBrokerReceiptAuthorityError(
+			provider,
+			`The auth broker acknowledged the ${provider} replacement but the refreshed snapshot does not serve the uploaded credentials; the outcome is unresolved. Preserve the upload intent and re-sync with the broker administrator.`,
+		);
+	}
+
 	/**
 	 * Fire-and-forget `refreshSnapshot()` after a write. When the SSE stream is
 	 * active the broker will deliver the new generation push, so the extra GET

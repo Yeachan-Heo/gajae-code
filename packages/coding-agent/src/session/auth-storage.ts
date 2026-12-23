@@ -20,6 +20,8 @@ export type {
 export {
 	AuthBrokerClient,
 	AuthStorage,
+	HybridAuthCredentialStore,
+	inspectBrokerLocalRecoveryState,
 	REMOTE_REFRESH_SENTINEL,
 	RemoteAuthCredentialStore,
 	SqliteAuthCredentialStore,
