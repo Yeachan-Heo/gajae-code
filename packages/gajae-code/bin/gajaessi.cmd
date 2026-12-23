@@ -1,0 +1,11 @@
+:; f="$0"; while [ -L "$f" ]; do d=`dirname "$f"`; l=`readlink "$f"`; if [ "${l#/}" = "$l" ]; then l="$d/$l"; fi; f="$l"; done; exec bun --config=/dev/null "`dirname "$f"`/gjc.js" "$@" #
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+for %%B in (bun.exe) do set "GJC_BUN=%%~$PATH:B"
+if not defined GJC_BUN goto :gjc_missing_bun
+"%GJC_BUN%" --config="%~dp0empty-bunfig.toml" "%~dp0gjc.js" %*
+exit /b %ERRORLEVEL%
+
+:gjc_missing_bun
+>&2 echo gjc: bun.exe was not found on PATH.
+exit /b 127

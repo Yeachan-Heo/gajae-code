@@ -111,7 +111,7 @@ export const snapshotCredentialSchema = z.discriminatedUnion("type", [
 
 export const credentialSnapshotEntrySchema = z
 	.object({
-		id: z.number().int(),
+		id: z.number().int().positive(),
 		provider: z.string().min(1),
 		credential: snapshotCredentialSchema,
 		identityKey: z.string().nullable(),
@@ -137,6 +137,7 @@ export const refresherScheduleSchema = z
 export const snapshotResponseSchema = z
 	.object({
 		epoch: z.string().min(1).optional(),
+		incarnation: z.string().min(1).optional(),
 		generation: z.number().int(),
 		generatedAt: z.number(),
 		serverNowMs: z.number(),
@@ -282,8 +283,6 @@ export const credentialReplaceRequestSchema = z
 	})
 	.strict();
 
-export const credentialReplaceResponseSchema = z.object({ ok: z.literal(true) }).strict();
-
 export const credentialBindOriginRequestSchema = z
 	.object({
 		provider: z.string().min(1),
@@ -332,13 +331,35 @@ export const credentialUploadRequestSchema = z
 export const credentialUploadResponseSchema = z
 	.object({
 		entries: z.array(credentialSnapshotEntrySchema),
+		epoch: z.string().min(1).optional(),
 	})
 	.strict();
+
+/** Legacy brokers returned `{ok:true}`; current brokers return the replacement receipt. */
+export const credentialReplaceResponseSchema = z.union([
+	credentialUploadResponseSchema,
+	z.object({ ok: z.literal(true) }).strict(),
+]);
 
 export const credentialIfAbsentUploadResponseSchema = z
 	.object({
 		inserted: z.boolean(),
 		reason: credentialIfAbsentReasonSchema,
 		entries: z.array(credentialSnapshotEntrySchema),
+		epoch: z.string().min(1).optional(),
+	})
+	.strict();
+
+export const credentialReadbackRequestSchema = z
+	.object({
+		provider: z.string().min(1),
+		credentialIds: z.array(z.number().int().positive().max(Number.MAX_SAFE_INTEGER)).min(1),
+	})
+	.strict();
+
+export const credentialReadbackResponseSchema = z
+	.object({
+		status: z.enum(["provider_unserved", "served", "unresolved"]),
+		epoch: z.string().min(1).optional(),
 	})
 	.strict();

@@ -19,6 +19,18 @@ import type { UsageReport } from "../usage";
 export const AUTH_BROKER_REJECTED_TOKEN_REFRESH_HEADER = "X-GJC-Auth-Broker-Rejected-Token-Refresh";
 export const AUTH_BROKER_REJECTED_TOKEN_REFRESH_VERSION = "1";
 
+/** Requests receipt-bearing replacement acknowledgments; legacy clients receive `{ok:true}`. */
+export const AUTH_BROKER_REPLACE_RECEIPT_HEADER = "X-GJC-Auth-Broker-Replace-Receipt";
+export const AUTH_BROKER_REPLACE_RECEIPT_VERSION = "1";
+
+/** Requests the broker-process epoch on mutation acknowledgments so clients can bind readback. */
+export const AUTH_BROKER_MUTATION_EPOCH_HEADER = "X-GJC-Auth-Broker-Mutation-Epoch";
+export const AUTH_BROKER_MUTATION_EPOCH_VERSION = "1";
+
+/** Requests the durable broker-database incarnation on snapshots; base clients receive the old shape. */
+export const AUTH_BROKER_SNAPSHOT_INCARNATION_HEADER = "X-GJC-Auth-Broker-Snapshot-Incarnation";
+export const AUTH_BROKER_SNAPSHOT_INCARNATION_VERSION = "1";
+
 /**
  * Local-inference credential isolation capability advertised on `/v1/healthz` and
  * snapshot/stream responses. A broker without this capability may still export
@@ -65,6 +77,8 @@ export type SnapshotEntry = AuthCredentialSnapshotEntry & {
 export interface SnapshotResponse extends Omit<AuthCredentialSnapshot, "credentials"> {
 	/** Stable for one broker process; changes when the broker restarts. */
 	epoch?: string;
+	/** Durable broker database identity; stable across restarts, changes when the database is replaced. */
+	incarnation?: string;
 	serverNowMs: number;
 	refresher: RefresherSchedule;
 	credentials: SnapshotEntry[];
@@ -110,12 +124,41 @@ export interface CredentialUploadRequest {
 /** POST /v1/credential response body — redacted snapshot of the provider's rows after upsert. */
 export interface CredentialUploadResponse {
 	entries: AuthCredentialSnapshotEntry[];
+	/** Present only when the client requested mutation-epoch binding. */
+	epoch?: string;
 }
+
+/**
+ * POST /v1/credential/replace response body. Legacy brokers acknowledged the commit
+ * with `{ok:true}` before the receipt route existed.
+ */
+export type CredentialReplaceResponse = CredentialUploadResponse | { ok: true };
 
 export interface CredentialIfAbsentUploadResponse {
 	inserted: boolean;
 	reason: AuthCredentialIfAbsentReason;
 	entries: AuthCredentialSnapshotEntry[];
+	/** Present only when the client requested mutation-epoch binding. */
+	epoch?: string;
+}
+
+export type CredentialReadbackStatus = "provider_unserved" | "served" | "unresolved";
+
+/** POST /v1/credential/readback request body. */
+export interface CredentialReadbackRequest {
+	provider: string;
+	credentialIds: number[];
+}
+
+/**
+ * POST /v1/credential/readback response body. `provider_unserved` is the
+ * authoritative broker statement that the provider is intentionally hidden
+ * from snapshots; `served` and `unresolved` never authorize local fallback.
+ */
+export interface CredentialReadbackResponse {
+	status: CredentialReadbackStatus;
+	/** Present only when the client requested mutation-epoch binding. */
+	epoch?: string;
 }
 
 /** POST /v1/credential/bind-origin request body. */

@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@gajae-code/agent-core";
 import type { AssistantMessage, ImageContent, Message } from "@gajae-code/ai/core";
+import { isProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import { type Component, Loader, Spacer, Text, TruncatedText, type TUI, truncateToWidth } from "@gajae-code/tui";
 import { settings } from "../../config/settings";
 import { resolveSubskillActivationForSkillInvocation } from "../../extensibility/gjc-plugins";
@@ -17,7 +18,7 @@ import {
 	readArgsTargetInternalUrl,
 } from "../../modes/components/read-tool-group";
 import { SkillMessageComponent } from "../../modes/components/skill-message";
-import { ToolExecutionComponent } from "../../modes/components/tool-execution";
+import { providerToolDisplayResult, ToolExecutionComponent } from "../../modes/components/tool-execution";
 import { UserMessageComponent } from "../../modes/components/user-message";
 import { restorePreflightDraft } from "../../modes/controllers/input-controller";
 import { theme } from "../../modes/theme/theme";
@@ -849,7 +850,20 @@ export class UiHelpers {
 						continue;
 					}
 
+					// Symbols are not persisted. Only recognize a recorded ACP annotation
+					// on its originating API and matching call, never on a local tool.
+					const acp = content.arguments?._acp;
+					const interrupted = message.stopReason === "aborted" || message.stopReason === "error";
+					const providerSettled =
+						isProviderResolvedToolCall(content) ||
+						((message.api === "devin-acp" || message.api === "antigravity-acp") &&
+							acp !== null &&
+							typeof acp === "object" &&
+							"toolCallId" in acp &&
+							acp.toolCallId === content.id &&
+							(interrupted || ("status" in acp && (acp.status === "completed" || acp.status === "failed"))));
 					if (
+						!providerSettled &&
 						content.name === "read" &&
 						readArgsHaveTarget(content.arguments) &&
 						!readArgsTargetInternalUrl(content.arguments)
@@ -903,7 +917,9 @@ export class UiHelpers {
 					component.setExpanded(this.ctx.toolOutputExpanded);
 					addChatChild(this.ctx, component);
 
-					if (hasErrorStop && errorMessage) {
+					if (providerSettled) {
+						component.updateResult(providerToolDisplayResult(acp, interrupted), false, content.id);
+					} else if (hasErrorStop && errorMessage) {
 						component.updateResult(
 							{ content: [{ type: "text", text: errorMessage }], isError: true },
 							false,

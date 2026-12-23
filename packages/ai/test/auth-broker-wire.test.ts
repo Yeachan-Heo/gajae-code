@@ -18,6 +18,8 @@ import {
 import {
 	AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_HEADER,
 	AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_VERSION,
+	AUTH_BROKER_SNAPSHOT_INCARNATION_HEADER,
+	AUTH_BROKER_SNAPSHOT_INCARNATION_VERSION,
 } from "../src/auth-broker/types";
 import * as oauthUtils from "../src/utils/oauth";
 
@@ -802,6 +804,68 @@ describe("auth-broker wire surface", () => {
 			waitMs: 10,
 		});
 		expect(restarted.status).toBe(200);
+	});
+
+	test("snapshot incarnation is negotiated independently of the epoch header", async () => {
+		const epochOnly = await fetch(`${handle!.url}/v1/snapshot`, {
+			headers: { Authorization: `Bearer ${token}`, "X-GJC-Auth-Broker-Epoch": "1" },
+		});
+		expect(epochOnly.status).toBe(200);
+		const epochBody = (await epochOnly.json()) as Record<string, unknown>;
+		expect(epochBody.epoch).toBeTruthy();
+		expect(Object.hasOwn(epochBody, "incarnation")).toBe(false);
+		expect(Object.keys(epochBody).sort()).toEqual([
+			"credentials",
+			"epoch",
+			"generatedAt",
+			"generation",
+			"refresher",
+			"serverNowMs",
+		]);
+
+		const negotiated = await fetch(`${handle!.url}/v1/snapshot`, {
+			headers: {
+				Authorization: `Bearer ${token}`,
+				"X-GJC-Auth-Broker-Epoch": "1",
+				[AUTH_BROKER_SNAPSHOT_INCARNATION_HEADER]: AUTH_BROKER_SNAPSHOT_INCARNATION_VERSION,
+			},
+		});
+		expect(negotiated.status).toBe(200);
+		const negotiatedBody = (await negotiated.json()) as { incarnation?: string };
+		expect(negotiatedBody.incarnation).toBe(storage!.getOrCreateBrokerIncarnation());
+
+		const readFirstEvent = async (headers: Record<string, string>): Promise<Record<string, unknown>> => {
+			const response = await fetch(`${handle!.url}/v1/snapshot/stream`, {
+				headers: { Authorization: `Bearer ${token}`, ...headers },
+			});
+			expect(response.status).toBe(200);
+			const reader = response.body?.getReader();
+			if (!reader) throw new Error("missing snapshot stream body");
+			const decoder = new TextDecoder();
+			let text = "";
+			try {
+				while (!text.includes("\n\n")) {
+					const { done, value } = await reader.read();
+					if (done) break;
+					text += decoder.decode(value, { stream: true });
+				}
+			} finally {
+				await reader.cancel();
+			}
+			const dataLine = text.split("\n").find(line => line.startsWith("data: "));
+			if (!dataLine) throw new Error("missing snapshot stream data frame");
+			return JSON.parse(dataLine.slice(6)) as Record<string, unknown>;
+		};
+
+		const epochStream = await readFirstEvent({ "X-GJC-Auth-Broker-Epoch": "1" });
+		expect(epochStream.kind).toBe("snapshot");
+		expect(Object.hasOwn(epochStream, "incarnation")).toBe(false);
+		const negotiatedStream = await readFirstEvent({
+			"X-GJC-Auth-Broker-Epoch": "1",
+			[AUTH_BROKER_SNAPSHOT_INCARNATION_HEADER]: AUTH_BROKER_SNAPSHOT_INCARNATION_VERSION,
+		});
+		expect(negotiatedStream.kind).toBe("snapshot");
+		expect(negotiatedStream.incarnation).toBe(storage!.getOrCreateBrokerIncarnation());
 	});
 
 	test("GET /v1/snapshot long-poll wakes when generation changes", async () => {
