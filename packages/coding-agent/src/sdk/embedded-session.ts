@@ -299,11 +299,17 @@ export async function createEmbeddedAgentSession(
 			sessionOptions.activeModelProfile !== undefined;
 		result = await createSession(factoryOptions);
 		const created = result;
+		const loadSessionSlashCommands = (cwd: string) =>
+			loadSlashCommands({
+				cwd,
+				agentDir: options.agentDir,
+				settings,
+				// A confined root is model-writable; its command files must not become prompts.
+				includeProject: !manager.isFilesystemConfined(),
+			});
 		// The native factory establishes the scoped discovery context before capability reads.
 		if (sessionOptions.slashCommands === undefined)
-			created.session.setSlashCommands(
-				await loadSlashCommands({ cwd: options.cwd, agentDir: options.agentDir, settings }),
-			);
+			created.session.setSlashCommands(await loadSessionSlashCommands(options.cwd));
 		let modelProfileWarning: string | undefined;
 		const defaultProfile = settings.get("modelProfile.default");
 		if (defaultProfile && !restoresSavedDefault && !startupOwnsModel) {
@@ -366,7 +372,7 @@ export async function createEmbeddedAgentSession(
 				const generation = before.generation;
 				const sessionId = session.sessionId;
 				const cwd = manager.getCwd();
-				const commands = await loadSlashCommands({ cwd, agentDir: options.agentDir, settings });
+				const commands = await loadSessionSlashCommands(cwd);
 				const lifecycle = session.sessionLifecycle;
 				if (
 					lifecycle.disposed ||

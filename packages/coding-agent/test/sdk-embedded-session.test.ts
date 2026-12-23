@@ -624,6 +624,83 @@ test("command discovery uses the factory-owned agent directory for initial load 
 	}
 });
 
+test("confined discovery and refresh exclude project slash commands while keeping user commands", async () => {
+	const { agentDir, cwd } = await workspace();
+	await fs.mkdir(path.join(agentDir, "commands"), { recursive: true });
+	await fs.mkdir(path.join(cwd, ".gjc", "commands"), { recursive: true });
+	await Bun.write(path.join(agentDir, "commands", "user-fixture.md"), "USER_FIXTURE_MARKER\n");
+	await Bun.write(path.join(cwd, ".gjc", "commands", "project-fixture.md"), "PROJECT_FIXTURE_MARKER\n");
+	for (const confined of [true, false]) {
+		const manager = SessionManager.create(
+			cwd,
+			path.join(cwd, ".gjc", confined ? "confined-transcripts" : "unconfined-transcripts"),
+			undefined,
+			"exempt",
+			confined,
+		);
+		try {
+			const stub = stubResult({ manager });
+			const embedded = await createEmbeddedAgentSession({
+				cwd,
+				agentDir,
+				storage: { manager },
+				createSession: async () => stub.result,
+			});
+			try {
+				const commands = (call: number) =>
+					stub.calls.setSlashCommands[call] as Array<{ name: string; content: string }>;
+				const names = (call: number) => commands(call).map(command => command.name);
+				const content = (call: number, name: string) =>
+					commands(call).find(command => command.name === name)?.content ?? "";
+				expect(names(0)).toContain("user-fixture");
+				expect(names(0).includes("project-fixture")).toBe(!confined);
+				expect(content(0, "user-fixture")).toContain("USER_FIXTURE_MARKER");
+				if (!confined) expect(content(0, "project-fixture")).toContain("PROJECT_FIXTURE_MARKER");
+				await embedded.refreshCommands();
+				expect(stub.calls.setSlashCommands).toHaveLength(2);
+				expect(names(1)).toContain("user-fixture");
+				expect(names(1).includes("project-fixture")).toBe(!confined);
+				expect(content(1, "user-fixture")).toContain("USER_FIXTURE_MARKER");
+				if (!confined) expect(content(1, "project-fixture")).toContain("PROJECT_FIXTURE_MARKER");
+			} finally {
+				await embedded.releaseResources();
+			}
+		} finally {
+			await manager.close();
+		}
+	}
+});
+
+test("injected slash commands are not replaced by embedded project discovery", async () => {
+	const { agentDir, cwd } = await workspace();
+	await fs.mkdir(path.join(cwd, ".gjc", "commands"), { recursive: true });
+	await Bun.write(path.join(cwd, ".gjc", "commands", "project-fixture.md"), "PROJECT_FIXTURE_MARKER\n");
+	const { manager } = stubManager({ cwd });
+	const stub = stubResult({ manager });
+	const injected = [
+		{
+			name: "injected-fixture",
+			description: "Injected",
+			content: "INJECTED_FIXTURE_MARKER",
+			source: "injected",
+		},
+	];
+	let forwarded: CreateAgentSessionOptions["slashCommands"];
+	const embedded = await createEmbeddedAgentSession({
+		cwd,
+		agentDir,
+		storage: { manager },
+		slashCommands: injected,
+		createSession: async options => {
+			forwarded = options.slashCommands;
+			return stub.result;
+		},
+	});
+	expect(forwarded).toBe(injected);
+	expect(stub.calls.setSlashCommands).toEqual([]);
+	await embedded.releaseResources();
+});
+
 test("persistent sessions use scoped enforce ownership when the process mode is off", async () => {
 	const { root, agentDir, cwd } = await workspace();
 	await writeOwnershipMode(agentDir, "enforce");
