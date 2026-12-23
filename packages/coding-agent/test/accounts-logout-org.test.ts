@@ -7,6 +7,7 @@ import { getAgentDbPath, resetAgentDirFromEnvironment, setAgentDir } from "@gaja
 import { YAML } from "bun";
 import { runAccountsCommand } from "../src/cli/accounts-cli";
 import { resetSettingsForTest } from "../src/config/settings";
+import { persistentPinRemovalPatches } from "../src/session/account-inventory";
 import { resolveStartupAuthConfig } from "../src/session/startup-auth-config";
 
 function organizationCredential(suffix: string, organizationId: string, organizationName: string) {
@@ -209,5 +210,43 @@ describe("gjc accounts with org:<organization> selectors", () => {
 
 		expect(result.ok).toBe(false);
 		expect(result.error?.message).toContain(`ids: ${ids[0]}, ${ids[1]}`);
+	});
+
+	it("keeps an exact-ID org pin when a different row's display name matches the selector", () => {
+		const current = {
+			auth: {
+				credentialPins: { anthropic: "org:org-shared" },
+				credentialPinStoreIdentity: "/tmp/gjc-local/7b2b539e-b01d-4a26-932c-b1b15062f93b/tmp/agent.db",
+			},
+		} as Parameters<typeof persistentPinRemovalPatches>[0];
+		const base = {
+			provider: "anthropic",
+			credentialKind: "oauth" as const,
+			identityLabel: null,
+			disabled: false,
+			disabledCause: null,
+		};
+		const inventory = [
+			{ ...base, id: 1, organizationId: "org-shared", organizationName: "Other" },
+			{ ...base, id: 2, organizationId: "org-target", organizationName: "org-shared" },
+		];
+		expect(
+			persistentPinRemovalPatches(
+				current,
+				"anthropic",
+				inventory,
+				new Set([2]),
+				"/tmp/gjc-local/7b2b539e-b01d-4a26-932c-b1b15062f93b/tmp/agent.db",
+			),
+		).toEqual([]);
+		expect(
+			persistentPinRemovalPatches(
+				current,
+				"anthropic",
+				inventory,
+				new Set([1]),
+				"/tmp/gjc-local/7b2b539e-b01d-4a26-932c-b1b15062f93b/tmp/agent.db",
+			),
+		).not.toEqual([]);
 	});
 });
