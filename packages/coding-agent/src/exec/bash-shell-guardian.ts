@@ -1210,6 +1210,9 @@ export async function runBashShellGuardian(): Promise<void> {
 	if (outcome.signal) {
 		process.removeAllListeners(outcome.signal);
 		process.kill(process.pid, outcome.signal);
+		return;
 	}
-	if (outcome.code && outcome.code !== 0) process.exit(outcome.code);
+	// The host keeps our stdin open, so returning would leave this process alive
+	// until the host's close deadline kills it.
+	process.exit(outcome.code ?? 0);
 }
