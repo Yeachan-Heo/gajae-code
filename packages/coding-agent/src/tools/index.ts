@@ -15,9 +15,12 @@ import type { PlanModeState } from "../plan-mode/state";
 import type { AgentRegistry } from "../registry/agent-registry";
 import type { SubsessionService } from "../sdk/subsession-service";
 import type {
+	captureMonitorNotificationDestination,
 	ForkContextSeed,
 	ForkContextSeedOptions,
+	MonitorSendOptions,
 	PurgeQueuedCustomMessagesResult,
+	sendMonitorNotification,
 } from "../session/agent-session";
 import type { ArtifactManager } from "../session/artifacts";
 import type { ClientBridge } from "../session/client-bridge";
@@ -35,6 +38,7 @@ import type { BashRestrictionProfile } from "./bash-allowed-prefixes";
 import type { CheckpointState } from "./checkpoint";
 import { isComputerLoadablePlatform } from "./computer-policy";
 import type { ConfineNetworkMode } from "./confine-sandbox";
+import type { CredentialBoundary } from "./credential-boundary";
 import {
 	BUILTIN_TOOL_DESCRIPTORS,
 	BUILTIN_TOOLS,
@@ -345,7 +349,10 @@ export interface ToolSession {
 	 */
 	getToolForExecution?: (name: string, options?: { nestedToolScope?: NestedToolScope }) => AgentTool | undefined;
 	/** Purge undelivered queued custom messages matching the predicate. Returns counts. */
-	purgeQueuedCustomMessages?: (predicate: (message: CustomMessage) => boolean) => PurgeQueuedCustomMessagesResult;
+	purgeQueuedCustomMessages?: (
+		predicate: (message: CustomMessage) => boolean,
+		onTransfer?: (message: CustomMessage) => void,
+	) => PurgeQueuedCustomMessagesResult;
 	/** Agent registry for IRC routing across live sessions. */
 	agentRegistry?: AgentRegistry;
 	/** Optional restricted bash command prefixes for read-only role agents and constrained modes. */
@@ -365,6 +372,8 @@ export interface ToolSession {
 	 * file may be a symlink to anything, and the walker opens it before any path check.
 	 */
 	skipIgnoreFiles?: boolean;
+	/** Shared credential database boundary for a hosted child session. */
+	credentialBoundary?: CredentialBoundary;
 	/** Process-local master capability injected into direct Bash children only. */
 	getMasterBashCapability?: () => string | undefined;
 	/** Stable master lineage identity used across session switches and branches. */
@@ -519,8 +528,14 @@ export interface ToolSession {
 			origin?: "turn" | "external";
 		},
 	): Promise<void>;
+	/** Built-in monitor ingress: bind an output line before any debounce or terminal handoff. */
+	[captureMonitorNotificationDestination]?(): () => boolean;
+	[sendMonitorNotification]?(
+		message: Pick<CustomMessage, "customType" | "content" | "display" | "details" | "attribution">,
+		options?: MonitorSendOptions,
+	): Promise<void>;
 	/** Get the active OpenTelemetry config so subagent dispatch can forward
-	 *  the parent's tracer/hooks with the subagent's own identity stamped. */
+	 *  the parent's tracer/hooks to the subagent's own identity stamped. */
 	getTelemetry?: () => AgentTelemetryConfig | undefined;
 	/** Build a sanitized fork-context seed for task subagents. */
 	buildForkContextSeed?: (options: ForkContextSeedOptions) => Promise<ForkContextSeed>;

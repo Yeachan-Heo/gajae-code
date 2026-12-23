@@ -72,7 +72,7 @@ import {
 import { resolveModelProfileName } from "../config/model-profile-contract";
 import type { ModelProfileOwnershipMarker } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
-import { kNoAuth, ModelRegistry } from "../config/model-registry";
+import { kNoAuth, ModelRegistry, modelCredentialBaseUrl } from "../config/model-registry";
 import {
 	formatModelString,
 	type ModelMatchPreferences,
@@ -97,6 +97,7 @@ import type { MasterModeContext } from "../master-mode/context";
 import { describeFoldReceipt } from "../session/fold-coordinator";
 import type { BashRestrictionProfile } from "../tools/bash-allowed-prefixes";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
+import { createHostedChildCredentialBoundary } from "../tools/credential-boundary";
 import { wrapUntrustedContent } from "../tools/fetch";
 import { SearchTool } from "../tools/search";
 import { confinedStoragePlacementRefusal, WorkspaceConfinement } from "../tools/workspace-confine";
@@ -206,23 +207,39 @@ import {
 } from "../sdk/host/session-runtime";
 import { createSdkWebSocketTransport } from "../sdk/host/websocket-transport";
 import type { SecretObfuscator } from "../secrets";
+import { reconcileFallbackCredentialPins } from "../session/account-inventory";
 import { withAcpWorkspace } from "../session/acp-workspace";
 import {
 	AgentSession,
+	captureMonitorNotificationDestination,
 	type ForkContextSeed,
 	isSessionDisposalIncompleteError,
 	type SessionMcpControlPort,
 	type SessionMcpDeclaredServer,
+	sendMonitorNotification,
 } from "../session/agent-session";
-import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "../session/auth-storage";
+import {
+	AuthBrokerClient,
+	AuthStorage,
+	HybridAuthCredentialStore,
+	inspectBrokerLocalRecoveryState,
+	RemoteAuthCredentialStore,
+	SqliteAuthCredentialStore,
+} from "../session/auth-storage";
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
 import { type CustomMessage, convertToLlm } from "../session/messages";
 import { isInteractiveParent, primaryControlSurfaceFor } from "../session/primary-control-surface";
+import {
+	createRowScopedAuthCredentialStore,
+	type HostedChildCredentialScope,
+} from "../session/row-scoped-credential-store";
 import { assertConfinementSupported } from "../session/session-confinement";
 import { createReadonlySessionManager, SessionManager, sessionArtifactCapability } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
 import {
+	brokerCredentialStoreIdentity,
+	parseBrokerCredentialStoreIncarnation,
 	parseCredentialStoreIdentity,
 	parsePersistedCredentialSelector,
 	resolveStartupAuthConfig,
@@ -275,7 +292,12 @@ import { EventBus } from "../utils/event-bus";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
 import type { WorkspaceTree } from "../workspace-tree";
 import { createParentCapabilityGrant, type ParentCapabilityGrant } from "./broker/parent-capability";
-import { credentialStoreFingerprint, type InheritedContextGate } from "./inherited-context";
+import { spawnSubstrateAvailability } from "./broker/spawn-substrate";
+import {
+	credentialStoreFingerprint,
+	filterInheritedContextTools,
+	type InheritedContextGate,
+} from "./inherited-context";
 import { JobObservation, JobObservationError } from "./job-observation";
 import { createSessionLifecycleService } from "./lifecycle/client";
 import {
@@ -914,6 +936,7 @@ function getDefaultAgentDir(): string {
 export async function discoverAuthStorage(
 	agentDir: string = getDefaultAgentDir(),
 	startupAuth?: StartupAuthConfigSnapshot,
+	credentialScope?: HostedChildCredentialScope,
 ): Promise<AuthStorage> {
 	const resolvedStartupAuth = startupAuth ?? (await resolveStartupAuthConfig(agentDir));
 	const brokerConfig = resolvedStartupAuth.broker;
@@ -921,28 +944,85 @@ export async function discoverAuthStorage(
 	const credentialPreferences = resolvedStartupAuth.credentialPreferences;
 	if (brokerConfig) {
 		const client = new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
-		const initialResult = await client.fetchSnapshot();
-		if (initialResult.status !== 200) throw new Error("Auth broker returned no initial snapshot");
-		const store = new RemoteAuthCredentialStore({ client, initialSnapshot: initialResult.snapshot });
-		// Refresh + usage hooks live on RemoteAuthCredentialStore; AuthStorage
-		// discovers them automatically when no explicit option overrides them.
-		const storage = new AuthStorage(store, {
-			configValueResolver: resolveApiKeyConfigValue,
-			sourceLabel: `broker ${brokerConfig.url}`,
-			credentialRankingMode,
-			credentialPreferences,
+		const dbPath = getAgentDbPath(agentDir);
+		// Inspect without creating or writing local SQLite: broker-only startup must not
+		// require a writable agent directory when no local fallback/recovery state exists.
+		const localInspection = await inspectBrokerLocalRecoveryState(dbPath);
+		let localStore: SqliteAuthCredentialStore | undefined;
+		if (localInspection.hasRecoveryState) {
+			localStore = await SqliteAuthCredentialStore.open(dbPath);
+		}
+		const snapshotOutcome = await client.fetchSnapshot().then(
+			result =>
+				result.status === 200
+					? { ok: true as const, snapshot: result.snapshot }
+					: { ok: false as const, error: new Error("Auth broker returned no initial snapshot") },
+			error => ({ ok: false as const, error }),
+		);
+		if (!snapshotOutcome.ok && !localInspection.hasRecoveryState) {
+			localStore?.close();
+			throw snapshotOutcome.error;
+		}
+		if (!snapshotOutcome.ok) {
+			logger.warn("Auth broker unavailable at startup; loading persisted local fallback credentials", {
+				error:
+					snapshotOutcome.error instanceof Error ? snapshotOutcome.error.message : String(snapshotOutcome.error),
+			});
+		}
+		const brokerStore = new RemoteAuthCredentialStore({
+			client,
+			...(snapshotOutcome.ok ? { initialSnapshot: snapshotOutcome.snapshot } : {}),
 		});
+		// Wrap broker store with HybridAuthCredentialStore to provide local fallback
+		// when the broker doesn't serve a provider's credentials.
+		let storage: AuthStorage;
+		try {
+			const hybridStore = new HybridAuthCredentialStore({
+				broker: brokerStore,
+				...(localStore ? { local: localStore } : { localPath: dbPath }),
+			});
+			const store = credentialScope ? createRowScopedAuthCredentialStore(hybridStore, credentialScope) : hybridStore;
+			// Report unresolved revocations; the broker protocol cannot safely replay ID-only disables.
+			await hybridStore.retryPendingRevocations();
+			storage = new AuthStorage(store, {
+				configValueResolver: resolveApiKeyConfigValue,
+				sourceLabel: `broker ${brokerConfig.url}`,
+				credentialRankingMode,
+				credentialPreferences,
+				credentialStoreIdentity: brokerCredentialStoreIdentity(brokerConfig.url, brokerStore.brokerIncarnation),
+			});
+		} catch (error) {
+			try {
+				localStore?.close();
+			} finally {
+				brokerStore.close();
+			}
+			throw error;
+		}
 		return rejectDuplicateCredentialPreferences(await reloadDiscoveredAuthStorage(storage), agentDir);
 	}
 	const dbPath = getAgentDbPath(agentDir);
 	let storage: AuthStorage;
 	try {
-		storage = await AuthStorage.create(dbPath, {
-			configValueResolver: resolveApiKeyConfigValue,
-			sourceLabel: `local ${dbPath}`,
-			credentialRankingMode,
-			credentialPreferences,
-		});
+		if (credentialScope) {
+			const localStore = await SqliteAuthCredentialStore.open(dbPath);
+			const store = createRowScopedAuthCredentialStore(localStore, credentialScope);
+			storage = new AuthStorage(store, {
+				configValueResolver: resolveApiKeyConfigValue,
+				sourceLabel: `local ${dbPath}`,
+				credentialRankingMode,
+				credentialPreferences,
+				credentialStoreIdentity: resolvedStartupAuth.credentialStoreIdentity,
+			});
+		} else {
+			storage = await AuthStorage.create(dbPath, {
+				configValueResolver: resolveApiKeyConfigValue,
+				sourceLabel: `local ${dbPath}`,
+				credentialRankingMode,
+				credentialPreferences,
+				credentialStoreIdentity: resolvedStartupAuth.credentialStoreIdentity,
+			});
+		}
 	} catch (error) {
 		// A read-only home (or agent dir) fails here first at startup (#8074). With an
 		// existing database the denial surfaces as a SQLite code instead of an errno.
@@ -1959,7 +2039,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		: options.authStorage
 			? Promise.resolve(options.authStorage)
 			: startupAuthConfigPromise.then(startupAuthConfig =>
-					logger.time("discoverModels", () => discoverAuthStorage(agentDir, startupAuthConfig)),
+					logger.time("discoverModels", () =>
+						discoverAuthStorage(
+							agentDir,
+							startupAuthConfig,
+							options.inheritedContext && inheritedModel
+								? {
+										provider: inheritedModel.provider,
+										credentialRowId: options.inheritedContext.credentialRowId,
+									}
+								: undefined,
+						),
+					),
 				);
 	const authStorageOutcome = captureStartupValue(authStoragePromise);
 	const discoveredAuthStorage = await authStorageOutcome;
@@ -2400,9 +2491,32 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const scopeAlreadyLeased = authStorage.hasCredentialScopeLease(credentialSessionId);
 		authStorage.acquireCredentialScope(credentialSessionId);
 		credentialScopeLeased = true;
-		const configuredPins = startupAuthConfig?.credentialPins ?? {};
-		const persistedPinStoreMatches =
-			startupAuthConfig?.credentialPinStoreIdentity === startupAuthConfig?.credentialStoreIdentity;
+		const activeCredentialStoreIdentity =
+			authStorage.credentialStoreIdentity ?? startupAuthConfig?.credentialStoreIdentity;
+		const activeBrokerIncarnation = parseBrokerCredentialStoreIncarnation(activeCredentialStoreIdentity);
+		const activeCredentialStoreProvesNumericRows =
+			activeCredentialStoreIdentity?.startsWith("broker:") !== true || activeBrokerIncarnation !== undefined;
+		const persistedPinStoreMatches = startupAuthConfig?.credentialPinStoreIdentity === activeCredentialStoreIdentity;
+		const persistedNumericPinIsProven = persistedPinStoreMatches && activeCredentialStoreProvesNumericRows;
+		let configuredPins = startupAuthConfig?.credentialPins ?? {};
+		if (persistedPinStoreMatches && Object.keys(configuredPins).length > 0) {
+			try {
+				configuredPins = await reconcileFallbackCredentialPins(
+					settings,
+					configuredPins,
+					(provider, brokerCredentialId) =>
+						activeBrokerIncarnation
+							? authStorage.resolveFallbackCredentialPin(provider, brokerCredentialId, activeBrokerIncarnation)
+							: undefined,
+					activeCredentialStoreIdentity,
+				);
+			} catch (error) {
+				logger.warn(
+					"Fallback credential pins could not be reconciled; re-pin with `gjc accounts pin <provider> <selector> --persistent` or select AUTO explicitly",
+					{ error: error instanceof Error ? error.message : String(error) },
+				);
+			}
+		}
 		// Keep stale durable pins from being replaced by startup configuration;
 		// AuthStorage retains their unavailable markers for request-time resolution.
 		const staleDurableCredentialPins = new Set<string>();
@@ -2529,14 +2643,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					staleDurableCredentialPins.delete(resolveOAuthStorageProvider(record.provider));
 				} else if (
 					pin &&
-					(pin.kind === "id" || pin.kind === "email" || pin.kind === "account" || pin.kind === "project") &&
+					(pin.kind === "id" ||
+						pin.kind === "email" ||
+						pin.kind === "account" ||
+						pin.kind === "project" ||
+						pin.kind === "org") &&
 					typeof pin.value === "string"
 				) {
 					if (
 						pin.kind === "id" &&
-						(!startupAuthConfig?.credentialStoreIdentity ||
-							parseCredentialStoreIdentity(record.credentialStoreIdentity) !==
-								startupAuthConfig.credentialStoreIdentity)
+						(!activeCredentialStoreIdentity ||
+							!activeCredentialStoreProvesNumericRows ||
+							parseCredentialStoreIdentity(record.credentialStoreIdentity) !== activeCredentialStoreIdentity)
 					) {
 						throw new Error("Durable numeric credential pin authority changed");
 					}
@@ -2554,7 +2672,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			} catch {
 				const unavailableSelector: AuthCredentialSelector | undefined =
 					pin &&
-					(pin.kind === "id" || pin.kind === "email" || pin.kind === "account" || pin.kind === "project") &&
+					(pin.kind === "id" ||
+						pin.kind === "email" ||
+						pin.kind === "account" ||
+						pin.kind === "project" ||
+						pin.kind === "org") &&
 					typeof pin.value === "string"
 						? { kind: pin.kind, value: pin.value }
 						: undefined;
@@ -2567,9 +2689,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 		}
 		if (staleDurableCredentialPins.size > 0) {
-			logger.warn("Stale durable credential pin discarded; re-pin or select AUTO explicitly", {
-				providers: [...staleDurableCredentialPins].map(sanitizeProviderForLog),
-			});
+			logger.warn(
+				"Stale durable credential pin discarded; re-pin with `gjc accounts pin <provider> <selector> --persistent` or select AUTO explicitly",
+				{
+					providers: [...staleDurableCredentialPins].map(sanitizeProviderForLog),
+				},
+			);
 		}
 		if (!scopeAlreadyLeased) {
 			for (const [provider, rawSelector] of Object.entries(configuredPins)) {
@@ -2581,10 +2706,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					continue;
 				const selector = parsePersistedCredentialSelector(rawSelector);
 				if (!selector) continue;
-				if (selector.kind === "id" && !persistedPinStoreMatches) {
-					logger.warn("Numeric persistent credential pin discarded after credential-store authority changed", {
-						provider: sanitizeProviderForLog(provider),
-					});
+				if (selector.kind === "id" && !persistedNumericPinIsProven) {
+					authStorage.clearSessionCredentialSelector(provider, credentialSessionId);
+					authStorage.markSessionCredentialUnavailable(credentialSessionId, provider, selector);
+					logger.warn(
+						"Configured numeric credential pin cannot be verified against the active credential store; re-pin with `gjc accounts pin <provider> <selector> --persistent` or select AUTO explicitly",
+						{
+							provider: sanitizeProviderForLog(provider),
+						},
+					);
 					continue;
 				}
 				// A configured pin outlives the account it names: the row may since have
@@ -2597,9 +2727,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					authStorage.clearSessionCredentialSelector(provider, credentialSessionId);
 					authStorage.markSessionCredentialUnavailable(credentialSessionId, provider, selector);
 					// The selector may carry an email or account id; log the provider only.
-					logger.warn("Configured credential pin is unavailable; re-pin a credential or select AUTO explicitly", {
-						provider: sanitizeProviderForLog(provider),
-					});
+					logger.warn(
+						"Configured credential pin is unavailable; re-pin with `gjc accounts pin <provider> <selector> --persistent` or select AUTO explicitly",
+						{
+							provider: sanitizeProviderForLog(provider),
+						},
+					);
 				}
 			}
 		}
@@ -3600,6 +3733,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			skipPythonPreflight: options.skipPythonPreflight,
 			enableMcpAutoload: options.enableMcpAutoload,
 			mcpCatalogSourceAvailable,
+			credentialBoundary: options.inheritedContext ? createHostedChildCredentialBoundary(agentDir) : undefined,
 			// Getters, not snapshots: subagents launched after a rescope inherit the
 			// CURRENT cwd's context files, skills, and tree rather than the launch
 			// root's, which would otherwise pair the new cwd with retired instructions.
@@ -3938,8 +4072,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				else signal.addEventListener("abort", () => resolve(), { once: true });
 				return promise;
 			},
-			getSessionId: () => sessionManager.getSessionId(),
-			getSessionIdentityGeneration: () => sessionManager.getSessionIdentityGeneration(),
+			getSessionId: () => (session?.sessionManager ?? sessionManager).getSessionId(),
+			getSessionIdentityGeneration: () => (session?.sessionManager ?? sessionManager).getSessionIdentityGeneration(),
 			// Subagents inherit the parent's manager; its registered endpoint is
 			// authoritative for owned-registration keying and endpoint-first
 			// manager lookup (the child's own id is never registered), so tools
@@ -4014,7 +4148,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			},
 			buildToolChoiceResult: name => buildNamedToolChoiceResult(name, session.model),
 			sendCustomMessage: (msg, opts) => session.sendCustomMessage(msg, opts),
-			purgeQueuedCustomMessages: predicate => session.purgeQueuedCustomMessages(predicate),
+			[captureMonitorNotificationDestination]: () => session[captureMonitorNotificationDestination](),
+			[sendMonitorNotification]: (msg, opts) => session[sendMonitorNotification](msg, opts),
+			purgeQueuedCustomMessages: (predicate, onTransfer) => session.purgeQueuedCustomMessages(predicate, onTransfer),
 			peekQueueInvoker: () => session.peekQueueInvoker(),
 			peekStandingResolveHandler: () => session.peekStandingResolveHandler(),
 			setStandingResolveHandler: handler => session.setStandingResolveHandler(handler),
@@ -4978,13 +5114,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					const credentialRowId = authStorage.getEffectivePersistedCredentialRowId(
 						session.model.provider,
 						session.credentialSessionId,
-						{ owner: modelRegistry.getAuthStorageOwner() },
+						{
+							owner: modelRegistry.getAuthStorageOwner(),
+							baseUrl: modelCredentialBaseUrl(session.model),
+						},
 					);
 					if (credentialRowId === undefined)
 						throw new Error("Hosted children require a bound persisted credential row.");
-					const activeToolNames = session
-						.getActiveToolNames()
-						.filter(name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps));
+					const activeToolNames = filterInheritedContextTools(
+						session
+							.getActiveToolNames()
+							.filter(name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps)),
+					);
 					const mcpToolEntries: Array<[string, string]> = [];
 					for (const name of activeToolNames) {
 						const tool = session.getToolByName(name);
@@ -5038,7 +5179,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			!masterModeContext &&
 			!lifecycleStartupCapability &&
 			!options.ephemeral &&
-			!options.inheritedContext
+			!options.inheritedContext &&
+			spawnSubstrateAvailability().ok
 		) {
 			parentCapabilityGrant = await createParentGrant(cwd);
 			// Only the SDK WebSocket host currently supports the private handshake.
@@ -5052,6 +5194,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (
 					authStorage.getEffectivePersistedCredentialRowId(model.provider, credentialSessionId, {
 						owner: modelRegistry.getAuthStorageOwner(),
+						baseUrl: modelCredentialBaseUrl(model),
 					}) === undefined
 				)
 					throw new Error("Hosted children require a bound persisted credential row.");
@@ -7029,7 +7172,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			asyncJobProviderSessionId: options.providerSessionId,
 			providerSessionId: options.providerSessionId,
 			credentialSessionId,
-			credentialStoreIdentity: startupAuthConfig?.credentialStoreIdentity,
+			credentialStoreIdentity: activeCredentialStoreIdentity,
 			providerCacheSessionId: providerSessionId,
 			forkContextSeed: options.forkContextSeed,
 			providerSessionState: options.providerSessionState,

@@ -25,7 +25,7 @@ function parentRow(): IndexedSession {
 	};
 }
 
-async function fixture(bindChild = true, initialCloseState: SpawnAuthorityV1["closeState"] = "active") {
+async function fixture(bindChild = true, initialCloseState: SpawnAuthorityV1["closeState"] = "active", graceMs = 0) {
 	const agentDir = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-reaper-"));
 	const key = await getBrokerIdentityKey(agentDir);
 	const store = new SpawnAuthorityStore(agentDir, key);
@@ -78,7 +78,7 @@ async function fixture(bindChild = true, initialCloseState: SpawnAuthorityV1["cl
 	const closed: string[] = [];
 	const broker = new Broker({
 		agentDir,
-		masterOrphanGraceMs: 0,
+		masterOrphanGraceMs: graceMs,
 		spawnSubstrateProvider: {
 			launch: async () => {
 				throw new Error("The reaper must not launch a child");
@@ -146,6 +146,17 @@ describe("parent-owned spawn reaping", () => {
 			await f.broker.reapSpawnOrphansOnce();
 			await f.broker.reapSpawnOrphansOnce();
 			expect(f.closed).toEqual(["4321:child-incarnation"]);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("closes a parent-owned child immediately on lease loss without waiting the orphan grace", async () => {
+		const f = await fixture(false, "active", 120_000);
+		try {
+			await f.broker.reapSpawnOrphansOnce();
+			expect(f.closed).toEqual(["4321:child-incarnation"]);
+			expect((await f.current())?.closeState).toBe("closed");
 		} finally {
 			await f.dispose();
 		}

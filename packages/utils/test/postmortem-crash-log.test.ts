@@ -293,7 +293,25 @@ describe("recordFatalCrash", () => {
 		expect(size).toBeLessThanOrEqual(CRASH_RECORD_MAX_BYTES);
 		const contents = fs.readFileSync(target, "utf8");
 		expect(contents).toContain("[crash record truncated]");
-		expect(contents).not.toContain("�");
+		expect(contents).not.toContain("\uFFFD");
+	});
+
+	it("keeps an expanded equals-only multiline record bound to its stack frame", () => {
+		const target = tempCrashLog();
+		const continuation = Array.from({ length: 9000 }, (_, index) => `line-${index}`).join("\n");
+		const message = `password="first\n${continuation}\nlast"`;
+		const frame = `    at crashSite (${path.resolve(import.meta.dir, "../src/site.ts")}:1:1)`;
+		const error = new Error(message);
+		error.stack = `Error: ${message}\n${frame}`;
+
+		recordFatalCrash("Uncaught Exception", error, { path: target });
+
+		const contents = fs.readFileSync(target, "utf8");
+		expect(Buffer.byteLength(contents, "utf8")).toBeLessThanOrEqual(CRASH_RECORD_MAX_BYTES);
+		expect(contents).toContain("[crash record truncated]");
+		expect(contents).toContain("gjc-crash-record.v1");
+		expect(contents).toContain("packages/utils/src/site.ts");
+		expect(contents).not.toContain("line-8999");
 	});
 
 	it("redacts credential material before persisting", () => {
@@ -1105,12 +1123,8 @@ describe("recordFatalCrash", () => {
 		expect(contents).toContain("note=keep-this");
 	});
 
-	it("redacts unterminated quoted credentials without consuming the next line", async () => {
-		for (const credential of [
-			'password="hunter2secret',
-			String.raw`password=\"hunter2secret`,
-			"password=`hunter2secret",
-		]) {
+	it("masks unterminated quoted credentials through EOF", async () => {
+		for (const credential of ['password="hunter2secret', "password=`hunter2secret"]) {
 			const target = tempCrashLog();
 			const message = `${credential}\nsafe-after-newline=keep-this`;
 
@@ -1118,30 +1132,219 @@ describe("recordFatalCrash", () => {
 
 			const contents = await Bun.file(target).text();
 			expect(contents).not.toContain("hunter2secret");
+			expect(contents).not.toContain("safe-after-newline=keep-this");
 			expect(contents).toContain("«redacted»");
-			expect(contents).toContain("safe-after-newline=keep-this");
 		}
 	});
 
-	it("preserves later diagnostics when quoted credentials are unterminated", () => {
-		const rawDouble = `password="secret
-stack "frame"
-after=keep`;
-		const escapedDouble = String.raw`password=\"secret
-stack \"frame\"
-after=keep`;
-		const rawSingle = `password='secret
-stack 'frame'
-after=keep`;
-		const escapedSingle = "password=\\'secret\nstack \\'frame\\'\nafter=keep";
-		const rawBacktick = "password=`secret\nstack `frame`\nafter=keep";
-		const escapedBacktick = "password=\\`secret\nstack \\`frame\\`\nafter=keep";
-
-		for (const input of [rawDouble, escapedDouble, rawSingle, escapedSingle, rawBacktick, escapedBacktick]) {
+	it("masks later diagnostic-like lines when quoted credentials are unterminated", () => {
+		for (const input of [
+			`password="secret\nstack "frame"\nafter=keep`,
+			`password='secret\nstack 'frame'\nafter=keep`,
+			"password=`secret\nstack `frame`\nafter=keep",
+		]) {
 			const redacted = redactCrashSecrets(input);
-			expect(redacted.split("\n")[1]).toBe(input.split("\n")[1]);
-			expect(redacted.split("\n")[2]).toBe("after=keep");
+			expect(redacted).not.toContain("secret");
+			expect(redacted).not.toContain("frame");
+			expect(redacted).not.toContain("after=keep");
+			expect(redacted.split("\n")).toHaveLength(input.split("\n").length);
 			expect(redacted.split("\n")[0]).toContain("«redacted»");
+		}
+	});
+
+	it("masks a quote-heavy diagnostic line after an unterminated credential", () => {
+		const diagnostic = `stack ${'"x" '.repeat(256)}`;
+		const redacted = redactCrashSecrets(`password="secret\n${diagnostic}`);
+		expect(redacted).not.toContain("secret");
+		expect(redacted.split("\n")[1]).toBe("«redacted»");
+	});
+
+	it("masks ambiguous diagnostic tails through EOF inside unterminated credentials", () => {
+		const input = `password="first\nstatus: failed\napi_key: 'second\nthird'`;
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const redacted = redact(input);
+			expect(redacted).not.toContain("status: failed");
+			expect(redacted).not.toContain("first");
+			expect(redacted).not.toContain("second");
+			expect(redacted).not.toContain("third");
+			expect(redacted).toContain("«redacted»");
+		}
+	});
+
+	it("does not resume unterminated credentials at Error-like or EOF status-like continuations", () => {
+		for (const input of ['password="first\nTypeError: opaque-secret', 'password="first\nstatus: 12345678']) {
+			for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+				const redacted = redact(input);
+				expect(redacted).not.toContain("first");
+				expect(redacted).not.toContain("opaque-secret");
+				expect(redacted).not.toContain("12345678");
+				expect(redacted).toContain("«redacted»");
+			}
+		}
+		expect(redactCrashSecrets('password="first\nTypeError: opaque-secret')).toBe('password="«redacted»\n«redacted»');
+	});
+
+	it("keeps masking an unterminated credential tail after a benign status line", async () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const redacted = redact('password="first-line\nstatus: ok\nQWERTYuiopASDFGHJklZXCVBNM');
+			expect(redacted).not.toContain("first-line");
+			expect(redacted).not.toContain("QWERTYuiopASDFGHJklZXCVBNM");
+			expect(redacted).toContain("«redacted»");
+		}
+	});
+
+	it("masks a closed multiline credential containing a nested assignment line", async () => {
+		const input = "password: \"first\napi_key: 'nested'\nthird\"";
+		const expected = 'password: "«redacted»\n«redacted»\n«redacted»"';
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			expect(redact(input)).toBe(expected);
+		}
+		const target = tempCrashLog();
+		recordFatalCrash("Uncaught Exception", new Error(input), { path: target });
+		const contents = await Bun.file(target).text();
+		for (const secret of ["first", "nested", "third"]) expect(contents).not.toContain(secret);
+	});
+
+	it("masks a closing quote on a nested credential assignment line", async () => {
+		const inputs = [
+			"password: \"first\napi_key='nested' QWERTYopaqueTAIL\"",
+			'password: "first\napi_key="nested" QWERTYopaqueTAIL"',
+		];
+		for (const input of inputs) {
+			for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+				const redacted = redact(input);
+				for (const secret of ["first", "nested", "QWERTYopaqueTAIL"]) {
+					expect(redacted).not.toContain(secret);
+				}
+				expect(redacted).toContain("«redacted»");
+			}
+		}
+		const target = tempCrashLog();
+		recordFatalCrash("Uncaught Exception", new Error(inputs[0]!), { path: target });
+		const contents = await Bun.file(target).text();
+		for (const secret of ["first", "nested", "QWERTYopaqueTAIL"]) expect(contents).not.toContain(secret);
+	});
+
+	it("keeps opaque generic field continuations masked in unterminated credentials", async () => {
+		for (const input of [
+			'password="first-line\nDiagnostic: opaque-secret',
+			`password="first-line\nDiagnostic: opaque-secret\nstatus: failed`,
+		]) {
+			for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+				const redacted = redact(input);
+				expect(redacted).not.toContain("first-line");
+				expect(redacted).not.toContain("opaque-secret");
+				expect(redacted).toContain("«redacted»");
+			}
+		}
+		const withLaterDiagnostic = 'password="first-line\nDiagnostic: opaque-secret\nstatus: failed';
+		expect(redactCrashSecrets(withLaterDiagnostic)).toBe('password="«redacted»\n«redacted»\n«redacted»');
+		const target = tempCrashLog();
+		recordFatalCrash("Uncaught Exception", new Error('password="first-line\nDiagnostic: opaque-secret'), {
+			path: target,
+		});
+		const contents = await Bun.file(target).text();
+		expect(contents).not.toContain("first-line");
+		expect(contents).not.toContain("opaque-secret");
+	});
+
+	it("keeps closed credentials masked across diagnostics and repeated tail recovery bounded", () => {
+		const closedAcrossDiagnostic = 'password="first-opaque\nstack "frame"\nthird-opaque"';
+		expect(redactCrashSecrets(closedAcrossDiagnostic)).toBe('password="«redacted»\n«redacted»\n«redacted»"');
+		const repeated = 'stack password="first password="second\n'.repeat(4000);
+		const startedAt = performance.now();
+		const redacted = redactCrashSecrets(repeated);
+		expect(performance.now() - startedAt).toBeLessThan(2_000);
+		expect(redacted).not.toContain("first");
+		expect(redacted).not.toContain("second");
+		const tail = `password="first\nstatus: failed\napi_key: 'second\nthird'\nstack "frame"\npassword="fourth\nDiagnostic: opaque-secret`;
+		const tailRedacted = redactCrashSecrets(tail);
+		expect(tailRedacted).not.toContain("status: failed");
+		expect(tailRedacted).not.toContain('stack "frame"');
+		for (const secret of ["first", "second", "third", "fourth", "opaque-secret"]) {
+			expect(tailRedacted).not.toContain(secret);
+		}
+	});
+
+	it("redacts closed multiline quoted credentials across unindented continuations and suffixes", async () => {
+		const cases = [
+			{
+				input: 'password: "first-opaque\nsecond-opaque\nthird-opaque"',
+				expected: 'password: "«redacted»\n«redacted»\n«redacted»"',
+				secrets: ["first-opaque", "second-opaque", "third-opaque"],
+			},
+			{
+				input: 'status: failed\npassword="suffix-opaque\n  continuation-opaque"tail',
+				expected: 'status: failed\npassword="«redacted»\n«redacted»"tail',
+				secrets: ["suffix-opaque", "continuation-opaque"],
+			},
+			{
+				input: 'password: "first-opaque\nsecond-opaque"tail"suffix"',
+				expected: 'password: "«redacted»\n«redacted»"tail"suffix"',
+				secrets: ["first-opaque", "second-opaque"],
+			},
+			{
+				input: 'password="first-opaque\nsecond-opaque"tail"suffix"',
+				expected: 'password="«redacted»\n«redacted»"tail"suffix"',
+				secrets: ["first-opaque", "second-opaque"],
+			},
+			{
+				input: 'password: "first-opaque\nsecond:opaque"',
+				expected: 'password: "«redacted»\n«redacted»"',
+				secrets: ["first-opaque", "second:opaque"],
+			},
+			{
+				input: 'password: "first-opaque\nsecond: "opaque"',
+				expected: 'password: "«redacted»\n«redacted»"',
+				secrets: ["first-opaque", "opaque"],
+			},
+		];
+		for (const entry of cases) {
+			expect(redactCrashSecrets(entry.input)).toBe(entry.expected);
+			expect(redactCrashSecretsPreservingLines(entry.input)).toBe(entry.expected);
+			const target = tempCrashLog();
+			recordFatalCrash("Uncaught Exception", new Error(entry.input), { path: target });
+			const contents = await Bun.file(target).text();
+			for (const secret of entry.secrets) expect(contents).not.toContain(secret);
+		}
+	});
+
+	it("redacts concatenated and unterminated multiline credential continuations", async () => {
+		const concatenated = "password: `first-opaque\nsecond-opaque`+`suffix`";
+		expect(redactCrashSecrets(concatenated)).toBe("password: `«redacted»\n«redacted»`+`suffix`");
+		expect(redactCrashSecretsPreservingLines(concatenated)).toBe("password: `«redacted»\n«redacted»`+`suffix`");
+		const unterminated = 'Error: safe\npassword="first\ncontinuation-secret';
+		expect(redactCrashSecrets(unterminated)).toBe('Error: safe\npassword="«redacted»\n«redacted»');
+		expect(redactCrashSecretsPreservingLines(unterminated)).toBe('Error: safe\npassword="«redacted»\n«redacted»');
+		const target = tempCrashLog();
+		const error = new Error("safe");
+		error.stack = unterminated;
+		recordFatalCrash("Uncaught Exception", error, { path: target });
+		const contents = await Bun.file(target).text();
+		expect(contents).not.toContain("first");
+		expect(contents).not.toContain("continuation-secret");
+	});
+
+	it("redacts unterminated multiline credentials with padded Base64 continuations", async () => {
+		const cases = [
+			{
+				input: 'password: "first-line\nc2VjcmV0==\nlast-secret',
+				expected: 'password: "«redacted»\n«redacted»\n«redacted»',
+				secrets: ["first-line", "c2VjcmV0==", "last-secret"],
+			},
+			{
+				input: 'password="first-line\nc2VjcmV0=\nlast-secret',
+				expected: 'password="«redacted»\n«redacted»\n«redacted»',
+				secrets: ["first-line", "c2VjcmV0=", "last-secret"],
+			},
+		];
+		for (const entry of cases) {
+			expect(redactCrashSecrets(entry.input)).toBe(entry.expected);
+			expect(redactCrashSecretsPreservingLines(entry.input)).toBe(entry.expected);
+			const target = tempCrashLog();
+			recordFatalCrash("Uncaught Exception", new Error(entry.input), { path: target });
+			const contents = await Bun.file(target).text();
+			for (const secret of entry.secrets) expect(contents).not.toContain(secret);
 		}
 	});
 

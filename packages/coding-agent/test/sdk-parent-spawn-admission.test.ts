@@ -17,6 +17,7 @@ import {
 	SpawnAuthorityStore,
 	type SpawnLaunchRecovery,
 } from "../src/sdk/broker/spawn-authority";
+import { DARWIN_SPAWN_SUBSTRATE_REQUIREMENT } from "../src/sdk/broker/spawn-substrate";
 import { SdkClient, SdkClientError } from "../src/sdk/client/client";
 import { SessionSdkHost } from "../src/sdk/host/host";
 import type { SessionSdkTransport } from "../src/sdk/host/session-runtime";
@@ -42,6 +43,7 @@ async function fixture(
 	recoveredChildAlive = false,
 	gitRepo = false,
 	recovery: SpawnLaunchRecovery = { kind: "uncertain" },
+	initialBeforeClose?: () => Promise<void>,
 ) {
 	const root = existingRoot ?? (await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-admission-")));
 	const cwd = path.join(root, "workspace");
@@ -115,13 +117,14 @@ async function fixture(
 	let launchCount = 0;
 	let seedCount = 0;
 	let closeCount = 0;
+	let substrateUnavailable = false;
 	let childAlive = recoveredChildAlive;
 	let recoverLaunchResult: SpawnLaunchRecovery = recovery;
 	let recoverLaunchLocator: { childSessionId: string; cwd: string } | undefined;
 	let rejectSeed = false;
 	let launchCleanupUnproven = false;
 	let closeReleases = true;
-	let beforeClose: (() => Promise<void>) | undefined;
+	let beforeClose: (() => Promise<void>) | undefined = initialBeforeClose;
 	let beforeVerify: (() => Promise<void>) | undefined;
 	let activeSeedToken: string | undefined;
 	let beforeSeedResult: (() => Promise<void>) | undefined;
@@ -226,6 +229,10 @@ async function fixture(
 	const broker = new Broker({
 		agentDir: root,
 		spawnSubstrateProvider: {
+			availability: () =>
+				substrateUnavailable
+					? { ok: false, code: "substrate_unavailable", message: DARWIN_SPAWN_SUBSTRATE_REQUIREMENT }
+					: { ok: true },
 			async launch(input) {
 				launchCount++;
 				launchEnvironment = { ...input.inheritedEnv, ...input.env };
@@ -418,7 +425,7 @@ async function fixture(
 		setLaunchCleanupUnproven(value: boolean) {
 			launchCleanupUnproven = value;
 		},
-		setBeforeClose(value: () => Promise<void>) {
+		setBeforeClose(value: (() => Promise<void>) | undefined) {
 			beforeClose = value;
 		},
 		setBeforeVerify(value: (() => Promise<void>) | undefined) {
@@ -465,6 +472,9 @@ async function fixture(
 		},
 		setMode(value: typeof mode) {
 			mode = value;
+		},
+		setSubstrateUnavailable(value = true) {
+			substrateUnavailable = value;
 		},
 		setBeforeInstall(value: () => void) {
 			beforeInstall = value;
@@ -692,6 +702,31 @@ describe("connection-owned parent spawn admission", () => {
 			expect((await f.store()).claims()[0]?.state).toBe("closed");
 		} finally {
 			f.setCloseReleases(true);
+			await f.dispose();
+		}
+	});
+
+	it("does not report an accepted child as open when Router attachment is unavailable", async () => {
+		const f = await fixture("supported", true);
+		const service = new SubsessionService(
+			new RouterSubsessionParentAuthority(f.parentConnection, f.router, f.cwd),
+			f.parentConnection,
+			{ allowPersistedChildren: true },
+		);
+		const pinned = spyOn(f.router, "pinnedAttachment");
+		try {
+			pinned.mockReturnValueOnce(null);
+			await expect(service.spawn({ requestKey: "router-unattached", prompt: "start" })).rejects.toMatchObject({
+				code: "uncertain",
+			});
+			expect(service.focusRoster()).toEqual([]);
+			const receipt = await service.reconcile("router-unattached");
+			expect(receipt.hostState).toBe("open");
+			const page = await service.read(receipt.handle, { limit: 1 });
+			expect(page.entries.map(entry => entry.id)).toEqual(["one"]);
+		} finally {
+			pinned.mockRestore();
+			await service.dispose();
 			await f.dispose();
 		}
 	});
@@ -1153,7 +1188,7 @@ describe("connection-owned parent spawn admission", () => {
 		}
 	});
 
-	it("does not transfer an accepted child to a fresh lease on conflicting replay after restart", async () => {
+	it("revokes and closes an accepted child across restart and never transfers it to a fresh lease", async () => {
 		const first = await fixture();
 		try {
 			await first.spawn();
@@ -1163,7 +1198,7 @@ describe("connection-owned parent spawn admission", () => {
 		const resumed = await fixture("supported", false, first.root);
 		try {
 			const authority = (await resumed.store()).listAuthorities()[0]!;
-			expect(authority.closeState).toBe("active");
+			expect(authority.closeState).toBe("closed");
 			await expect(resumed.spawn()).rejects.toMatchObject({ code: "idempotency_conflict" });
 			expect(() =>
 				resumed.broker.parentConnections.childLease(resumed.connection, authority.lifecycleIdentity),
@@ -1226,6 +1261,93 @@ describe("connection-owned parent spawn admission", () => {
 		try {
 			expect((await f.store()).claims()[0]?.state).toBe("closed");
 			expect(f.counts).toEqual({ launches: 0, seeds: 0, closes: 1 });
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("closes a proof-backed uncertain parent launch before admitting new children after restart", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-proof-uncertain-"));
+		const store = new SpawnAuthorityStore(root, await getBrokerIdentityKey(root));
+		await store.open();
+		const mac = "b".repeat(64);
+		await store.claimOrJoin("interrupted", mac, mac, "parent-session");
+		const claimId = store.claim("interrupted")!.claimId;
+		await store.persistTransition("interrupted", {
+			claimId,
+			from: "prepared",
+			to: "substrate_starting",
+			childId: "launched",
+		});
+		await store.persistTransition("interrupted", {
+			claimId,
+			from: "substrate_starting",
+			to: "substrate_starting",
+			childId: "launched",
+			substrateProof: {
+				substrateKind: "headless",
+				providerIdentity: "fixture-parent-child",
+				pid: 4321,
+				processIncarnation: "fixture-incarnation",
+			},
+		});
+		await store.persistTransition("interrupted", {
+			claimId,
+			from: "substrate_starting",
+			to: "uncertain",
+		});
+		const f = await fixture("supported", false, root, true);
+		try {
+			expect((await f.store()).claims()[0]?.state).toBe("closed");
+			expect(f.counts).toEqual({ launches: 0, seeds: 0, closes: 1 });
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("retries proof-backed authorityless uncertain parent claims during reaping while retaining capacity", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-proof-reap-"));
+		const store = new SpawnAuthorityStore(root, await getBrokerIdentityKey(root));
+		await store.open();
+		const mac = "c".repeat(64);
+		for (let i = 0; i < HOSTED_CHILDREN_PER_ROOT; i++) {
+			const identity = `interrupted-${i}`;
+			await store.claimOrJoin(identity, mac, mac, "parent-session");
+			const claimId = store.claim(identity)!.claimId;
+			await store.persistTransition(identity, {
+				claimId,
+				from: "prepared",
+				to: "substrate_starting",
+				childId: `launched-${i}`,
+			});
+			await store.persistTransition(identity, {
+				claimId,
+				from: "substrate_starting",
+				to: "substrate_starting",
+				childId: `launched-${i}`,
+				substrateProof: {
+					substrateKind: "headless",
+					providerIdentity: `fixture-parent-child-${i}`,
+					pid: 4321 + i,
+					processIncarnation: `fixture-incarnation-${i}`,
+				},
+			});
+			await store.persistTransition(identity, {
+				claimId,
+				from: "substrate_starting",
+				to: "uncertain",
+			});
+		}
+		const f = await fixture("supported", false, root, true, false, { kind: "uncertain" }, async () => {
+			throw new Error("close-unproven");
+		});
+		try {
+			expect((await f.store()).claims().every(claim => claim.state === "uncertain")).toBe(true);
+			await expect(f.spawn("excess")).rejects.toMatchObject({ code: "capacity" });
+			f.setBeforeClose(undefined);
+			await f.broker.reapSpawnOrphansOnce();
+			expect((await f.store()).claims().every(claim => claim.state === "closed")).toBe(true);
+			await f.spawn("replacement");
 		} finally {
 			await f.dispose();
 		}
@@ -1466,6 +1588,53 @@ describe("connection-owned parent spawn admission", () => {
 			).toMatchObject({ ok: false, error: { code: "not_owned" } });
 			expect((await f.store()).listAuthorities()).toEqual([]);
 			expect(f.counts).toEqual({ launches: 0, seeds: 0, closes: 0 });
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("refuses spawn admission before durable ownership when no viable managed substrate exists", async () => {
+		const f = await fixture();
+		try {
+			f.setSubstrateUnavailable();
+			await expect(f.spawn("no-substrate")).rejects.toMatchObject({
+				code: "substrate_unavailable",
+				message: expect.stringContaining("require tmux"),
+			});
+			expect(f.counts).toEqual({ launches: 0, seeds: 0, closes: 0 });
+			expect((await f.store()).claims()).toEqual([]);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("revoking the parent lease aborts later turns and closes the accepted child without reaping grace", async () => {
+		const f = await fixture();
+		try {
+			await f.spawn("accepted-child");
+			const prepared = await f.broker.handleRequest(
+				"subsession.turn.prepare",
+				{ sessionId: f.childId },
+				"later-turn-key",
+				f.connection,
+			);
+			expect(prepared).toMatchObject({ ok: true });
+			const clientRef = (prepared as { result: { clientRef: string } }).result.clientRef;
+			f.setRouterResult({
+				status: "in_flight",
+				clientRef,
+				commandId: "later-command",
+				turnId: "later-turn",
+			});
+			f.setActiveSeedToken("later-command:later-turn");
+			f.lease.revoke();
+			for (let i = 0; i < 200; i++) {
+				if (f.counts.closes === 1 && f.seedAborts.includes("later-command:later-turn")) break;
+				await Bun.sleep(10);
+			}
+			expect(f.counts.closes).toBe(1);
+			expect(f.seedAborts).toContain("later-command:later-turn");
+			expect((await f.store()).listAuthorities()[0]?.closeState).toBe("closed");
 		} finally {
 			await f.dispose();
 		}
