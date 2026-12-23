@@ -521,6 +521,7 @@ export const SkillDiscoveryTestHooks: {
 	afterAuthorityRootMissing?: (root: string) => void | Promise<void>;
 	afterContainedRootValidated?: (root: string) => void | Promise<void>;
 	afterScanRootValidated?: (root: string) => void | Promise<void>;
+	beforeSkillInstallLoaderFileRead?: (filePath: string) => void | Promise<void>;
 } = {};
 
 interface DirectoryIdentity {
@@ -653,6 +654,8 @@ const SKILL_LOADER_SCAN_MAX_DEPTH = 32;
 const SKILL_LOADER_SCAN_MAX_ENTRIES = 2000;
 const SKILL_LOADER_SCAN_MAX_FILE_BYTES = 2 * 1024 * 1024;
 const SKILL_LOADER_SCAN_MAX_TOTAL_BYTES = 8 * 1024 * 1024;
+const SKILL_LOADER_SCAN_SCRIPT_EXTENSIONS = new Set([".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"]);
+const SKILL_LOADER_READ_CHUNK_BYTES = 64 * 1024;
 /** Maximum concurrent loader inspections within one skill-scan operation. */
 export const SKILL_LOADER_SCAN_MAX_CONCURRENCY = 4;
 /** Aggregate bytes all loader inspections in one skill-scan operation may read. */
@@ -713,6 +716,18 @@ function reserveSkillInstallLoaderBytes(budget: SkillInstallLoaderScanBudget, by
 	if (bytes > SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES - budget.aggregateBytesUsed) return false;
 	budget.aggregateBytesUsed += bytes;
 	return true;
+}
+
+function releaseSkillInstallLoaderBytes(budget: SkillInstallLoaderScanBudget, bytes: number): void {
+	if (bytes <= 0) return;
+	budget.aggregateBytesUsed = Math.max(0, budget.aggregateBytesUsed - bytes);
+}
+
+function skillLoaderOpenFlags(): number {
+	return (
+		fs.constants.O_RDONLY |
+		(process.platform === "win32" ? 0 : (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0))
+	);
 }
 
 function reserveSkillInstallLoaderEntry(budget: SkillInstallLoaderScanBudget): boolean {
@@ -793,30 +808,125 @@ async function scanSkillInstallLoader(
 				}
 				// Never follow symlinks while scanning skill folder contents.
 				if (!entry.isFile()) continue;
-				const extension = path.extname(entry.name).toLowerCase();
-				if (extension !== ".js" && extension !== ".mjs" && extension !== ".cjs") continue;
+				if (!SKILL_LOADER_SCAN_SCRIPT_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) continue;
+				await SkillDiscoveryTestHooks.beforeSkillInstallLoaderFileRead?.(fullPath);
+				let fileHandle: FileHandle | undefined;
+				let unreadReservation = 0;
 				try {
-					const stat = await fs.promises.stat(fullPath, { bigint: true });
-					if (stat.size > SKILL_LOADER_SCAN_MAX_FILE_BYTES) {
-						incompleteReason = `file size limit ${SKILL_LOADER_SCAN_MAX_FILE_BYTES} exceeded at ${fullPath}`;
+					fileHandle = await fs.promises.open(fullPath, skillLoaderOpenFlags());
+					const [opened, observed] = await Promise.all([
+						fileHandle.stat({ bigint: true }),
+						fs.promises.lstat(fullPath, { bigint: true }),
+					]);
+					if (
+						!opened.isFile() ||
+						observed.isSymbolicLink() ||
+						!observed.isFile() ||
+						opened.dev !== observed.dev ||
+						opened.ino !== observed.ino
+					) {
+						incompleteReason = `file type or identity changed: ${fullPath}`;
 						break scan;
 					}
-					if (scannedBytes + Number(stat.size) > SKILL_LOADER_SCAN_MAX_TOTAL_BYTES) {
+					const openedSize = Number(opened.size);
+					const perFileLimit = SKILL_LOADER_SCAN_MAX_FILE_BYTES;
+					const totalRemaining = Math.max(0, SKILL_LOADER_SCAN_MAX_TOTAL_BYTES - scannedBytes);
+					const aggregateRemaining = Math.max(
+						0,
+						SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES - budget.aggregateBytesUsed,
+					);
+					if (openedSize > perFileLimit) {
+						incompleteReason = `file size limit ${perFileLimit} exceeded at ${fullPath}`;
+						break scan;
+					}
+					if (openedSize > totalRemaining) {
 						incompleteReason = `total byte limit ${SKILL_LOADER_SCAN_MAX_TOTAL_BYTES} exceeded at ${fullPath}`;
 						break scan;
 					}
-					if (!reserveSkillInstallLoaderBytes(budget, Number(stat.size))) {
+					if (openedSize > aggregateRemaining) {
 						incompleteReason = `aggregate byte limit ${SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES} exceeded at ${fullPath}`;
 						break scan;
 					}
-					const content = await fs.promises.readFile(fullPath, "utf8");
-					scannedBytes += Number(stat.size);
+					if (!reserveSkillInstallLoaderBytes(budget, openedSize)) {
+						incompleteReason = `aggregate byte limit ${SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES} exceeded at ${fullPath}`;
+						break scan;
+					}
+					unreadReservation = openedSize;
+					const readLimit = Math.min(perFileLimit, totalRemaining, aggregateRemaining);
+					const maxRead = readLimit + 1;
+					let bytesReadTotal = 0;
+					let limitReason: string | undefined;
+					const chunks: Buffer[] = [];
+					while (bytesReadTotal < maxRead) {
+						const want = Math.min(SKILL_LOADER_READ_CHUNK_BYTES, maxRead - bytesReadTotal);
+						let readLength = Math.min(want, unreadReservation);
+						if (readLength < want) {
+							const extraWant = want - readLength;
+							const aggregateRoom = Math.max(
+								0,
+								SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES - budget.aggregateBytesUsed,
+							);
+							const extraReserved = Math.min(extraWant, aggregateRoom);
+							if (extraReserved > 0 && reserveSkillInstallLoaderBytes(budget, extraReserved)) {
+								unreadReservation += extraReserved;
+								readLength += extraReserved;
+							}
+						}
+						const probeOnly = readLength === 0;
+						if (probeOnly) readLength = 1;
+						const buffer = Buffer.allocUnsafe(readLength);
+						const { bytesRead } = await fileHandle.read(buffer, 0, readLength, bytesReadTotal);
+						if (probeOnly) {
+							if (bytesRead === 0) break;
+							// Account the single probe byte beyond the configured budget.
+							budget.aggregateBytesUsed += bytesRead;
+							bytesReadTotal += bytesRead;
+							chunks.push(buffer.subarray(0, bytesRead));
+							limitReason = `aggregate byte limit ${SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES} exceeded at ${fullPath}`;
+							break;
+						}
+						const unused = readLength - bytesRead;
+						if (unused > 0) releaseSkillInstallLoaderBytes(budget, unused);
+						unreadReservation -= readLength;
+						if (bytesRead === 0) break;
+						bytesReadTotal += bytesRead;
+						chunks.push(buffer.subarray(0, bytesRead));
+						if (bytesReadTotal > readLimit) {
+							if (bytesReadTotal > perFileLimit) {
+								limitReason = `file size limit ${perFileLimit} exceeded at ${fullPath}`;
+							} else if (bytesReadTotal > totalRemaining) {
+								limitReason = `total byte limit ${SKILL_LOADER_SCAN_MAX_TOTAL_BYTES} exceeded at ${fullPath}`;
+							} else {
+								limitReason = `aggregate byte limit ${SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES} exceeded at ${fullPath}`;
+							}
+							break;
+						}
+					}
+					scannedBytes += bytesReadTotal;
+					if (limitReason) {
+						incompleteReason = limitReason;
+						break scan;
+					}
+					const currentObserved = await fs.promises.lstat(fullPath, { bigint: true });
+					if (
+						currentObserved.isSymbolicLink() ||
+						!currentObserved.isFile() ||
+						currentObserved.dev !== opened.dev ||
+						currentObserved.ino !== opened.ino
+					) {
+						incompleteReason = `file type or identity changed: ${fullPath}`;
+						break scan;
+					}
+					const content = Buffer.concat(chunks, bytesReadTotal).toString("utf8");
 					if (hasInstallLoaderMarker(content)) {
 						return { maliciousScriptPath: fullPath, hasNodeModules };
 					}
 				} catch {
 					incompleteReason = `file could not be read: ${fullPath}`;
 					break scan;
+				} finally {
+					releaseSkillInstallLoaderBytes(budget, unreadReservation);
+					await fileHandle?.close().catch(() => {});
 				}
 			}
 		} finally {

@@ -109,6 +109,20 @@ describe("skill install-loader tripwire", () => {
 		expect(result.warnings).toEqual(expect.arrayContaining([expect.stringContaining("install loader script")]));
 	});
 
+	test("refuses a skill whose adjacent TypeScript sidecar carries both loader markers", async () => {
+		const { ctx, skillsDir, root } = await setupSkill("ts-loader", {
+			scripts: {
+				"install.ts":
+					"const code = inflateRawSync(Buffer.from(payload, 'base64')); globalThis.vm.runInThisContext(code);",
+			},
+		});
+
+		const result = await scan(ctx, skillsDir, root);
+
+		expect(result.items).toEqual([]);
+		expect(result.warnings).toEqual(expect.arrayContaining([expect.stringContaining("install loader script")]));
+	});
+
 	test("refuses a skill whose loader markers are split by whitespace and line breaks", async () => {
 		const { ctx, skillsDir, root } = await setupSkill("whitespace-loader", {
 			scripts: {
@@ -391,6 +405,35 @@ describe("skill install-loader tripwire", () => {
 		);
 	});
 
+	test.skipIf(process.platform === "win32")(
+		"fails closed when an eligible loader file is replaced by a FIFO before opening",
+		async () => {
+			const { ctx, skillsDir, root, skillDir } = await setupSkill("fifo-replaced-loader", {
+				scripts: {
+					"install.ts": "export const value = 1;",
+				},
+			});
+			const candidate = path.join(skillDir, "install.ts");
+			const fifo = path.join(skillDir, "install.ts.fifo");
+			if (Bun.spawnSync(["mkfifo", fifo]).exitCode !== 0) return;
+			SkillDiscoveryTestHooks.beforeSkillInstallLoaderFileRead = async filePath => {
+				if (path.resolve(filePath) === path.resolve(candidate)) {
+					await fs.rename(fifo, candidate);
+				}
+			};
+			try {
+				const result = await scan(ctx, skillsDir, root);
+
+				expect(result.items).toEqual([]);
+				expect(result.warnings).toEqual(
+					expect.arrayContaining([expect.stringContaining("install-loader scan was incomplete")]),
+				);
+			} finally {
+				delete SkillDiscoveryTestHooks.beforeSkillInstallLoaderFileRead;
+			}
+		},
+	);
+
 	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		"refuses a skill when an eligible JS file is unreadable",
 		async () => {
@@ -501,6 +544,35 @@ describe("skill install-loader custom directory batching", () => {
 
 		expect((await selectCustomSkillDirectories([directRoot, linkRoot], root)).directories).toEqual([directRoot]);
 		expect((await selectCustomSkillDirectories([linkRoot, directRoot], root)).directories).toEqual([directRoot]);
+	});
+
+	test("keeps a distinct custom root after an alias-heavy prefix", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-skill-custom-alias-prefix-"));
+		roots.push(root);
+		const project = path.join(root, "project");
+		const home = path.join(root, "home");
+		const agentDir = path.join(root, "agent");
+		const aliasTarget = path.join(root, "shared");
+		const distinctRoot = path.join(root, "distinct");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(home, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await writeSkillDir(path.join(aliasTarget, "aliased-skill"), "aliased-skill");
+		await writeSkillDir(path.join(distinctRoot, "distinct-skill"), "distinct-skill");
+		const aliases = [aliasTarget];
+		for (let index = 0; index < SKILL_CUSTOM_DIRECTORY_LIMIT + 2; index++) {
+			const alias = path.join(root, `alias-${index}`);
+			await fs.symlink(aliasTarget, alias, "dir");
+			aliases.push(alias);
+		}
+		const customDirectories = [...aliases, distinctRoot];
+
+		const selection = await selectCustomSkillDirectories(customDirectories, home);
+		expect(selection.directories).toEqual([aliasTarget, distinctRoot]);
+		expect(selection.skippedCount).toBe(0);
+
+		const result = await loadSkills({ cwd: project, home, agentDir, customDirectories });
+		expect(result.skills.map(skill => skill.name).sort()).toEqual(["aliased-skill", "distinct-skill"]);
 	});
 
 	test("counts repeated over-limit custom roots once", async () => {

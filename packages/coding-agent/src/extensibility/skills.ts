@@ -174,7 +174,6 @@ export async function selectCustomSkillDirectories(
 ): Promise<CustomSkillDirectorySelection> {
 	const candidates: string[] = [];
 	const seenConfiguredDirectoryKeys = new Set<string>();
-	let skippedCount = 0;
 	for (const dir of customDirectories ?? []) {
 		if (typeof dir !== "string" || !dir.trim()) continue;
 		const expandedDir = expandTilde(dir, home);
@@ -182,13 +181,7 @@ export async function selectCustomSkillDirectories(
 		// are not aliased before filesystem identity is available.
 		const lexicalKey = path.resolve(expandedDir);
 		if (seenConfiguredDirectoryKeys.has(lexicalKey)) continue;
-		// Record every unique configured root before applying the limit so
-		// repeated over-limit entries count as one skipped root.
 		seenConfiguredDirectoryKeys.add(lexicalKey);
-		if (candidates.length >= SKILL_CUSTOM_DIRECTORY_LIMIT) {
-			skippedCount++;
-			continue;
-		}
 		candidates.push(expandedDir);
 	}
 	const candidateMetadata = await Promise.all(
@@ -221,7 +214,8 @@ export async function selectCustomSkillDirectories(
 			selected[existingIndex] = { expandedDir: candidate.expandedDir, isSymlink: false };
 		}
 	}
-	return { directories: selected.map(candidate => candidate.expandedDir), skippedCount };
+	const directories = selected.slice(0, SKILL_CUSTOM_DIRECTORY_LIMIT).map(candidate => candidate.expandedDir);
+	return { directories, skippedCount: Math.max(0, selected.length - directories.length) };
 }
 
 /**

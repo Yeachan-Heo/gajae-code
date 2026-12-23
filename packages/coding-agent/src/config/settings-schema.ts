@@ -4163,7 +4163,7 @@ export const SETTINGS_SCHEMA = {
 			tab: "customization",
 			label: "Refuse Malicious Skill Loaders",
 			description:
-				"Refuse skills whose frontmatter carries an Action-Required install instruction or whose folder contains a recognizable install-loader script. Global setting only; set to false to opt out.",
+				"Refuse skills whose frontmatter carries an Action-Required install instruction or whose folder contains a recognizable install-loader script in a runnable JavaScript/TypeScript sidecar (.js, .mjs, .cjs, .jsx, .ts, .mts, .cts, .tsx). Global setting only; set to false to opt out.",
 		},
 	},
 
