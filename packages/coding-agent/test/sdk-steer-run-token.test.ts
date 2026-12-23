@@ -4,14 +4,17 @@
  * a run of its own: that run is the remote client's, so it reads as remote input (`isSdkRunActive`)
  * and its terminal is published under the steer's correlation.
  */
-import { expect, test } from "bun:test";
+import { expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { createMockModel, type MockResponse, registerMockApi } from "@gajae-code/ai/providers/mock";
+import type { AgentMessage } from "@gajae-code/agent-core";
+import { createMockModel, type MockHandler, type MockModel, registerMockApi } from "@gajae-code/ai/providers/mock";
+import { withTimeout } from "@gajae-code/utils";
+import * as z from "zod/v4";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
 import { initializeExtensions } from "../src/modes/runtime-init";
-import { createAgentSession } from "../src/sdk";
+import { type CreateAgentSessionResult, createAgentSession, type ExtensionFactory } from "../src/sdk";
 import { startFixtureBrokerWithLeaseForTest } from "../src/sdk/broker/ensure";
 import { SdkClient, type SdkFrame } from "../src/sdk/client/client";
 import { AuthStorage } from "../src/session/auth-storage";
@@ -45,15 +48,16 @@ interface Accepted {
  * `responses` in order; `isSdkRunActive` is recorded at every run start.
  */
 async function withHost(
-	responses: MockResponse[],
+	responses: MockHandler[],
 	body: (fixture: {
 		client: SdkClient;
-		session: Awaited<ReturnType<typeof createAgentSession>>["session"];
-		mock: ReturnType<typeof createMockModel>;
+		session: CreateAgentSessionResult["session"];
+		mock: MockModel;
 		atRunStart: boolean[];
 		atTurnStart: boolean[];
 		terminal: (commandId: string) => SdkFrame | undefined;
 	}) => Promise<void>,
+	extensions: ExtensionFactory[] = [],
 ): Promise<void> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-steer-run-token-"));
 	const agentDir = path.join(root, "agent");
@@ -92,6 +96,7 @@ async function withHost(
 			hasUI: false,
 			toolNames: [],
 			disableExtensionDiscovery: true,
+			extensions,
 			skills: [],
 			contextFiles: [],
 			promptTemplates: [],
@@ -202,6 +207,168 @@ test("a remote steer admitted into a running remote run joins it, as before", as
 			// The admitted steer publishes no terminal of its own, as before.
 			expect(terminal(steer.result.commandId)).toBeUndefined();
 		},
+	);
+}, 60_000);
+
+test("consumes SDK then TUI input in order after the tool-result maintenance barrier", async () => {
+	const toolName = "maintenance_probe";
+	const toolOutput = "probe complete";
+	const sdkMarker = "SDK_MAINTENANCE_STEER_MARKER";
+	const tuiMarker = "TUI_MAINTENANCE_INPUT_MARKER";
+	const steerRef = "steer-during-maintenance";
+	const firstResumedRequest = Promise.withResolvers<void>();
+	const finishFirstResumedRequest = Promise.withResolvers<void>();
+	const markers = (messages: readonly AgentMessage[]) =>
+		messages.flatMap(message => {
+			if (message.role !== "user") return [];
+			const text =
+				typeof message.content === "string"
+					? [message.content]
+					: message.content.flatMap(block => (block.type === "text" ? [block.text] : []));
+			return text.filter(value => value === sdkMarker || value === tuiMarker);
+		});
+	await withHost(
+		[
+			{ content: ["Earlier answer"] },
+			{
+				content: [{ type: "toolCall", name: toolName, arguments: {} }],
+				usage: { input: 120_000, totalTokens: 120_000 },
+			},
+			async () => {
+				firstResumedRequest.resolve();
+				await finishFirstResumedRequest.promise;
+				return { content: ["SDK steer handled"], usage: { input: 1_000, totalTokens: 1_000 } };
+			},
+			{ content: ["TUI input handled"], usage: { input: 1_000, totalTokens: 1_000 } },
+		],
+		async ({ client, session, mock, atRunStart, terminal }) => {
+			const seed = (await client.control("turn.prompt", { text: "Earlier request to summarize" })) as Accepted;
+			await waitFor(() => terminal(seed.result.commandId) !== undefined, "the seed prompt's terminal");
+			await withTimeout(session.waitForIdle(), 5_000, "Seed prompt did not become idle");
+			session.settings.override("compaction.enabled", true);
+			session.settings.override("compaction.strategy", "context-full");
+			session.settings.override("compaction.thresholdTokens", 100_000);
+			session.settings.override("compaction.keepRecentTokens", 10);
+			session.settings.override("contextPromotion.enabled", false);
+			using _availableModels = vi.spyOn(session.modelRegistry, "getAvailable").mockReturnValue([mock.model]);
+
+			const manager = session.sessionManager;
+			const didReachBarrier = Promise.withResolvers<void>();
+			const releaseBarrier = Promise.withResolvers<void>();
+			const flush = manager.flush.bind(manager);
+			const toolResult = {
+				role: "toolResult",
+				toolName,
+				isError: false,
+				content: [{ type: "text", text: toolOutput }],
+			};
+			const transcriptMarkers = () =>
+				markers(manager.getBranch().flatMap(entry => (entry.type === "message" ? [entry.message] : [])));
+			const queuedMarkers = () => markers(session.agent.snapshotSteering());
+			let held = false;
+			using _flush = vi.spyOn(manager, "flush").mockImplementation(async () => {
+				const tail = manager.getBranch().at(-1);
+				if (
+					!held &&
+					session.activeMidRunBarrierCountForTests === 1 &&
+					tail?.type === "message" &&
+					tail.message.role === "toolResult" &&
+					tail.message.toolName === toolName
+				) {
+					held = true;
+					await flush();
+					didReachBarrier.resolve();
+					await releaseBarrier.promise;
+					return;
+				}
+				await flush();
+			});
+
+			try {
+				const prompt = (await client.control("turn.prompt", { text: "Run the maintenance probe" })) as Accepted;
+				const { commandId, turnId } = prompt.result;
+				await withTimeout(didReachBarrier.promise, 5_000, "Tool-result maintenance did not reach its flush");
+				expect(manager.getBranch().at(-1)).toMatchObject({ type: "message", message: toolResult });
+				expect(session.sessionLifecycle.transitioning).toBe(false);
+				expect(await client.query("turn.result", { kind: "prompt", commandId, turnId })).toMatchObject({
+					ok: true,
+					result: { commandId, turnId, status: "in_flight" },
+				});
+
+				// The checkpoint has passed the tool-step poll but has not acquired the rewrite transition.
+				const steer = (await client.control("turn.steer", {
+					text: sdkMarker,
+					clientRef: steerRef,
+					expectedSdkRunToken: `${commandId}:${turnId}`,
+				})) as Accepted;
+				expect(steer).toMatchObject({ ok: true, result: { clientRef: steerRef, status: "accepted" } });
+				expect(await client.query("turn.steer_status", { clientRef: steerRef })).toMatchObject({
+					ok: true,
+					result: { commandId: steer.result.commandId, turnId: steer.result.turnId, status: "accepted" },
+				});
+				expect(queuedMarkers()).toEqual([sdkMarker]);
+				expect(transcriptMarkers()).toEqual([]);
+
+				// Use the TUI's busy-input AgentSession entry, not the SDK sendUserMessage path.
+				await session.prompt(tuiMarker, { streamingBehavior: "steer", steerQueuePolicy: "sequential" });
+				expect(queuedMarkers()).toEqual([sdkMarker, tuiMarker]);
+				expect(transcriptMarkers()).toEqual([]);
+				expect(mock.calls).toHaveLength(2);
+				expect(mock.calls.map(call => markers(call.context.messages))).toEqual([[], []]);
+				expect(terminal(commandId)).toBeUndefined();
+
+				releaseBarrier.resolve();
+				await withTimeout(firstResumedRequest.promise, 5_000, "Maintenance did not resume the model");
+				expect(manager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(1);
+				expect(mock.calls).toHaveLength(3);
+				const resumedMessages = mock.calls[2]!.context.messages;
+				expect(resumedMessages).toContainEqual(expect.objectContaining(toolResult));
+				expect(markers(resumedMessages)).toEqual([sdkMarker]);
+				expect(transcriptMarkers()).toEqual([sdkMarker]);
+				expect(queuedMarkers()).toEqual([tuiMarker]);
+				expect(terminal(commandId)).toBeUndefined();
+
+				finishFirstResumedRequest.resolve();
+				await waitFor(() => terminal(commandId) !== undefined, "the original prompt's terminal");
+				await withTimeout(session.waitForIdle(), 5_000, "The maintenance continuation did not become idle");
+				expect(session.agent.snapshotSteering()).toEqual([]);
+				expect(transcriptMarkers()).toEqual([sdkMarker, tuiMarker]);
+				expect(mock.calls).toHaveLength(4);
+				expect(markers(mock.calls[3]!.context.messages)).toEqual([sdkMarker, tuiMarker]);
+				expect(atRunStart).toEqual([true, true]); // The seed and the original prompt, not a new run for either steer.
+				expect(terminal(commandId)).toMatchObject({
+					type: "agent_end",
+					turnId,
+					outcome: { kind: "stopped", reason: "end_turn" },
+				});
+				expect(terminal(steer.result.commandId)).toBeUndefined();
+			} finally {
+				releaseBarrier.resolve();
+				finishFirstResumedRequest.resolve();
+			}
+		},
+		[
+			pi => {
+				pi.registerTool({
+					name: toolName,
+					label: "Maintenance probe",
+					description: "Complete one tool step before context maintenance.",
+					parameters: z.object({}),
+					async execute() {
+						return { content: [{ type: "text", text: toolOutput }] };
+					},
+				});
+				pi.on("session_before_compact", ({ preparation }) => ({
+					compaction: {
+						summary: "Summary of earlier request",
+						shortSummary: undefined,
+						firstKeptEntryId: preparation.firstKeptEntryId,
+						tokensBefore: preparation.tokensBefore,
+						details: {},
+					},
+				}));
+			},
+		],
 	);
 }, 60_000);
 
