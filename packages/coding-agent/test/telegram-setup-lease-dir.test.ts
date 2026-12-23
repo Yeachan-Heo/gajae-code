@@ -181,7 +181,7 @@ describe.skipIf(!posix)("Telegram setup lease directory", () => {
 		expect((await fs.lstat(legacyDir)).mode & 0o777).toBe(0o711);
 	});
 
-	it("lets a second uid inspect and acquire the lease after the first uid's legacy directory persists", async () => {
+	it("fails closed for a second uid when the first uid's legacy directory persists", async () => {
 		const token = "123:token";
 		const legacyDir = path.join(sharedTemp, "gjc-telegram-setup");
 		const uidA = uid ?? 0;
@@ -213,15 +213,16 @@ describe.skipIf(!posix)("Telegram setup lease directory", () => {
 
 		const restoreAfterFinish = simulateUidB();
 		try {
-			expect(await withTelegramSetupLease(token, async () => "second")).toBe("second");
-			expect((await fs.lstat(legacyDir)).mode & 0o777).toBe(0o711);
+			await expect(withTelegramSetupLease(token, async () => "second")).rejects.toThrow("cannot be skipped safely");
+			const stat = await fs.lstat(legacyDir);
+			expect(stat.mode & 0o777).toBe(0o711);
 			expect(await fs.readdir(legacyDir)).toEqual([]);
 		} finally {
 			restoreAfterFinish();
 		}
 	});
 
-	it("does not let a foreign-owned empty 0711 legacy directory block this user's lease", async () => {
+	it("fails closed for a foreign-owned empty 0711 legacy directory", async () => {
 		const token = "123:token";
 		const legacyDir = path.join(sharedTemp, "gjc-telegram-setup");
 		const uidA = uid ?? 0;
@@ -231,15 +232,75 @@ describe.skipIf(!posix)("Telegram setup lease directory", () => {
 		await fs.chmod(legacyDir, 0o711);
 		await fs.chmod(sharedTemp, 0o1777);
 
-		// Current clients normalize their own legacy directory to 0711, so uid B can
-		// traverse it and prove no legacy lock exists for this bot.
+		// Even a cross-uid inspectable foreign directory cannot be safely skipped:
+		// its owner could create the legacy lock immediately after the check.
 		const restore = simulateUidBoundary({ uid: uidB, legacyDir, legacyOwner: uidA, uidDir: uidBDir })();
+		let ran = false;
 		try {
-			expect(await withTelegramSetupLease(token, async () => "done")).toBe("done");
-			expect(await fs.readdir(legacyDir)).toEqual([]);
+			await expect(
+				withTelegramSetupLease(token, async () => {
+					ran = true;
+					return "done";
+				}),
+			).rejects.toThrow("cannot be skipped safely");
+			await expect(fs.readdir(legacyDir)).resolves.toEqual([]);
 		} finally {
 			restore();
 		}
+		expect(ran).toBe(false);
+	});
+
+	it("fails closed when a pre-upgrade client creates its legacy lock after the foreign absence check", async () => {
+		const token = "123:token";
+		const legacyDir = path.join(sharedTemp, "gjc-telegram-setup");
+		const legacyLockPath = `${path.join(legacyDir, tokenFingerprint(token))}.lock`;
+		const foreignUid = (uid ?? 0) + 1;
+		await fs.mkdir(legacyDir, { mode: 0o711 });
+		await fs.chmod(legacyDir, 0o711);
+
+		const originalLstat = fs.lstat.bind(fs);
+		let interleaved = false;
+		const lstatSpy = spyOn(fs, "lstat").mockImplementation((async (...args: Parameters<typeof fs.lstat>) => {
+			const target = String(args[0]);
+			if (target === legacyDir) {
+				const stat = await originalLstat(...args);
+				return new Proxy(stat, {
+					get(value, property) {
+						if (property === "uid") return foreignUid;
+						const member = Reflect.get(value, property, value);
+						return typeof member === "function" ? member.bind(value) : member;
+					},
+				});
+			}
+			if (target === legacyLockPath && !interleaved) {
+				interleaved = true;
+				let observed: unknown;
+				try {
+					await originalLstat(...args);
+				} catch (error) {
+					observed = error;
+				}
+				// Simulate a pre-upgrade client creating its lock between the new
+				// client's ENOENT observation and the setup operation start.
+				await fs.mkdir(legacyLockPath, { mode: 0o700 });
+				throw observed;
+			}
+			return originalLstat(...args);
+		}) as typeof fs.lstat);
+		let ran = false;
+		try {
+			await expect(
+				withTelegramSetupLease(token, async () => {
+					ran = true;
+					return "done";
+				}),
+			).rejects.toThrow("cannot be skipped safely");
+		} finally {
+			lstatSpy.mockRestore();
+		}
+		expect(interleaved).toBe(true);
+		expect(ran).toBe(false);
+		expect(await fs.lstat(legacyLockPath)).toBeDefined();
 	});
 
 	it("fails closed when a foreign-owned legacy directory holds a legacy lock for this bot", async () => {

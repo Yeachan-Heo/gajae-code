@@ -327,11 +327,12 @@ async function ensureOwnLegacyLeaseDir(dir: string, uid: number): Promise<string
  *
  * A foreign-owned legacy directory is not ours to lock through and its creator may
  * not be a pre-upgrade client at all (on a shared sticky temp root any UID can
- * create it), so a foreign directory may only be skipped when we can prove no
- * legacy lock exists for this bot. Any inspection failure other than ENOENT
- * (including EACCES from an unreadable directory) fails closed: we cannot acquire
- * or observe a legacy lock through a directory we do not own and cannot inspect,
- * and skipping it could let a pre-upgrade client poll concurrently.
+ * create it). Observing that no legacy lock exists is not enough to skip it: a
+ * pre-upgrade client can create the legacy lock immediately after that observation
+ * and before the setup operation starts, allowing both clients to poll Telegram
+ * concurrently. Because another uid's directory cannot participate in an atomic
+ * ownership-safe lock protocol here, every foreign-owned legacy directory fails
+ * closed.
  *
  * Pre-upgrade releases created the legacy directory mode 0700. When that
  * directory belongs to another uid, this client cannot search it to lstat the
@@ -377,7 +378,9 @@ async function resolveLegacyTelegramSetupLeaseDir(lockName: string): Promise<str
 			`Telegram setup lease directory ${legacyDir} is owned by another user and holds a legacy setup lock for this bot.`,
 		);
 	}
-	return undefined;
+	throw new Error(
+		`Telegram setup lease directory ${legacyDir} is owned by another user and cannot be skipped safely: a pre-upgrade client can create its legacy setup lock after the absence check. The owning user must remove the stale legacy directory when no legacy setup is active.`,
+	);
 }
 
 export async function withTelegramSetupLease<T>(token: string, operation: () => Promise<T>): Promise<T> {
