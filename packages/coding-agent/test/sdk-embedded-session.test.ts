@@ -10,13 +10,15 @@ import { resetSettingsForTest, Settings } from "../src/config/settings";
 import {
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
+	createAgentSession,
 	createEmbeddedAgentSession,
 	type EmbeddedSessionInitializationError,
 	SessionHeldError,
 } from "../src/sdk";
+import * as sessionRuntime from "../src/sdk/host/session-runtime";
 import { AuthStorage } from "../src/session/auth-storage";
-import { primaryControlSurfaceFor } from "../src/session/primary-control-surface";
-import { SessionManager } from "../src/session/session-manager";
+import { primaryControlSurfaceFor, setPrimaryControlSurface } from "../src/session/primary-control-surface";
+import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 import {
 	resetSessionOwnershipForTests,
 	type SessionOwnerLockBackend,
@@ -905,4 +907,167 @@ test("releaseResources joins an in-flight extension initialization before releas
 	await initialization;
 	await released;
 	expect(order).toEqual(["initialization-settled", "settings-closed"]);
+});
+
+test("trustedPromptOnly preserves the CLI primary control surface across option cloning", async () => {
+	const { agentDir, cwd } = await workspace();
+	const seen: Array<string | undefined> = [];
+	const spy = vi.spyOn(sessionRuntime, "createSdkSessionRuntimeExtension").mockImplementation((_api, options) => {
+		seen.push(options.primaryControlSurface);
+	});
+	cleanups.push(async () => spy.mockRestore());
+	const options: CreateAgentSessionOptions = {
+		cwd,
+		agentDir,
+		sessionManager: SessionManager.inMemory(cwd),
+		settings: Settings.isolated(),
+		systemPrompt: ["Trusted prompt"],
+		trustedPromptOnly: true,
+		disableExtensionDiscovery: true,
+		enableMCP: false,
+		enableLsp: false,
+	};
+	setPrimaryControlSurface(options, "cli");
+	const result = await createAgentSession(options);
+	try {
+		expect(seen).toEqual(["cli"]);
+	} finally {
+		await result.session.dispose();
+	}
+});
+
+test("a confined transcript replacement during settings preflight is rejected before construction", async () => {
+	const { root, agentDir, cwd } = await workspace();
+	const seeded = await seedTranscript(cwd);
+	const confined = SessionManager.create(
+		cwd,
+		SessionManager.explicitDestination(path.join(root, "confined")),
+		undefined,
+		"exempt",
+		true,
+	);
+	confined.appendMessage({ role: "user", content: "confined", timestamp: Date.now() });
+	await confined.ensureOnDisk();
+	await confined.flush();
+	const confinedFile = confined.getSessionFile();
+	if (!confinedFile) throw new Error("Missing confined transcript file");
+	const confinedContent = await Bun.file(confinedFile).text();
+	await confined.close();
+	const originalLoad = Settings.loadForScope;
+	let replaced = false;
+	const loadSpy = vi.spyOn(Settings, "loadForScope").mockImplementation(async options => {
+		const loaded = await originalLoad.call(Settings, options);
+		if (!replaced) {
+			replaced = true;
+			await Bun.write(seeded.file, confinedContent);
+		}
+		return loaded;
+	});
+	cleanups.push(async () => loadSpy.mockRestore());
+	let constructed = false;
+	await expect(
+		createEmbeddedAgentSession({
+			cwd,
+			agentDir,
+			storage: { directory: seeded.directory, file: seeded.file },
+			createSession: async () => {
+				constructed = true;
+				throw stopped;
+			},
+		}),
+	).rejects.toThrow("Cannot open a confined transcript as an unconfined session.");
+	expect(constructed).toBe(false);
+});
+
+test("a same-cwd transcript replacement during settings preflight is rejected before construction", async () => {
+	const { agentDir, cwd } = await workspace();
+	const seeded = await seedTranscript(cwd);
+	const replacement = await seedTranscript(cwd);
+	const replacementContent = await Bun.file(replacement.file).text();
+	const originalLoad = Settings.loadForScope;
+	let replaced = false;
+	const loadSpy = vi.spyOn(Settings, "loadForScope").mockImplementation(async options => {
+		const loaded = await originalLoad.call(Settings, options);
+		if (!replaced) {
+			replaced = true;
+			await Bun.write(seeded.file, replacementContent);
+		}
+		return loaded;
+	});
+	cleanups.push(async () => loadSpy.mockRestore());
+	let constructed = false;
+	await expect(
+		createEmbeddedAgentSession({
+			cwd,
+			agentDir,
+			storage: { directory: seeded.directory, file: seeded.file },
+			createSession: async () => {
+				constructed = true;
+				throw stopped;
+			},
+		}),
+	).rejects.toThrow("Could not open session: unstable");
+	expect(constructed).toBe(false);
+});
+
+test("a transcript replaced after open's header check is rejected before hydration", async () => {
+	const { root, cwd } = await workspace();
+	const other = path.join(root, "other-project");
+	await fs.mkdir(other, { recursive: true });
+	const seeded = await seedTranscript(cwd);
+	const replacement = await seedTranscript(other);
+	const replacementContent = await Bun.file(replacement.file).text();
+	const previousInspection = SessionManagerTestHooks.beforeExplicitSourceInspection;
+	const previousHydration = SessionManagerTestHooks.beforeExistingSessionHydration;
+	let hydrated = false;
+	try {
+		SessionManagerTestHooks.beforeExplicitSourceInspection = async () => {
+			await Bun.write(seeded.file, replacementContent);
+		};
+		SessionManagerTestHooks.beforeExistingSessionHydration = () => {
+			hydrated = true;
+		};
+		await expect(
+			SessionManager.open(
+				seeded.file,
+				seeded.directory,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				"none",
+				undefined,
+				undefined,
+				cwd,
+			),
+		).rejects.toThrow("Session project does not match catalog");
+		expect(hydrated).toBe(false);
+	} finally {
+		SessionManagerTestHooks.beforeExplicitSourceInspection = previousInspection;
+		SessionManagerTestHooks.beforeExistingSessionHydration = previousHydration;
+	}
+});
+
+test("open rejects an empty recorded project identity when expected project is supplied", async () => {
+	const { cwd } = await workspace();
+	const seeded = await seedTranscript(cwd);
+	const lines = (await Bun.file(seeded.file).text()).split("\n");
+	const header = JSON.parse(lines[0] ?? "{}");
+	header.cwd = "";
+	lines[0] = JSON.stringify(header);
+	await Bun.write(seeded.file, lines.join("\n"));
+	await expect(
+		SessionManager.open(
+			seeded.file,
+			seeded.directory,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			"none",
+			undefined,
+			undefined,
+			cwd,
+		),
+	).rejects.toThrow("Session project does not match catalog");
 });

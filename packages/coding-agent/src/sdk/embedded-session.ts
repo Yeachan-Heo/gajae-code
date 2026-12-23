@@ -90,9 +90,14 @@ export async function createEmbeddedAgentSession(
 		// so read it before loading project settings or running credential-backed selector refresh.
 		const confinedManager = "manager" in storage && storage.manager.isFilesystemConfined();
 		const fileTranscriptPath = "manager" in storage || "persist" in storage ? undefined : storage.file;
-		const confinedTranscript =
-			confinedManager ||
-			(fileTranscriptPath !== undefined && (await SessionManager.isConfinedTranscriptHeader(fileTranscriptPath)));
+		// Sample the explicit transcript before awaiting settings, then bind that exact identity,
+		// cwd, and confinement to the open so a concurrent replacement cannot supply project
+		// settings to a confined session or hydrate after the sample changed.
+		const preflightTranscript =
+			fileTranscriptPath !== undefined
+				? SessionManager.inspectTranscriptOpenPreflight(fileTranscriptPath)
+				: undefined;
+		const confinedTranscript = confinedManager || preflightTranscript?.confined === true;
 		// Load the scoped settings before opening a persistent manager: its ownership mode decides
 		// whether a held transcript is refused, exactly as createAgentSession derives it.
 		preflightSettings = await Settings.loadForScope({
@@ -115,16 +120,31 @@ export async function createEmbeddedAgentSession(
 							undefined,
 							undefined,
 							ownership,
-							"none",
+							confinedTranscript ? "resume" : "none",
 							options.cwd,
-							undefined,
+							confinedTranscript ? options.cwd : undefined,
 							options.cwd,
+							preflightTranscript,
 						)
 					: SessionManager.create(options.cwd, destination, undefined, ownership);
 			}
 		}
 		if (!preflightManager) throw new Error("Embedding preflight did not establish a session manager");
 		const candidate = preflightManager;
+		if (candidate.isFilesystemConfined() && !confinedTranscript) {
+			const staleSettings = preflightSettings;
+			preflightSettings = undefined;
+			try {
+				await staleSettings.close();
+			} finally {
+				releaseSettingsScope(staleSettings);
+			}
+			preflightSettings = await Settings.loadForScope({
+				cwd: options.cwd,
+				agentDir: options.agentDir,
+				projectSettings: false,
+			});
+		}
 		// The same directory, not the same spelling: a transcript a terminal wrote through a symlinked
 		// path (macOS `/var` for `/private/var`, a linked project folder) belongs to the project too.
 		if (pathIdentityKey(candidate.getCwd()) !== pathIdentityKey(options.cwd))
