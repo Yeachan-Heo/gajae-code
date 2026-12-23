@@ -2463,6 +2463,35 @@ describe("model profile activation", () => {
 		expect(entryRevisions.get("executor")).not.toBe(architectToken);
 	});
 
+	test.each(["replace", "clear"] as const)("preserves synchronous sibling %s during agent selection", action => {
+		const settings = Settings.isolated();
+		const key = "task.agentModelOverrides";
+		settings.override(key, { planner: "provider-a/old" });
+		let token: symbol | undefined;
+		let notified = false;
+		const unsubscribe = settings.onChanged(path => {
+			if (path !== key || notified) return;
+			notified = true;
+			if (action === "clear") settings.clearOverride(key);
+			else {
+				settings.override(key, { planner: "provider-c/new" });
+				token = settings.getOverrideEntryRevisions(key).get("planner");
+			}
+		});
+		try {
+			settings.setAgentModelOverride("executor", "provider-c/user");
+		} finally {
+			unsubscribe();
+		}
+		expect(notified).toBe(true);
+		if (action === "clear") expect(settings.getOverride(key)).toBeUndefined();
+		else {
+			expect(settings.getOverride(key)).toEqual({ planner: "provider-c/new", executor: "provider-c/user" });
+			expect(token).toBeDefined();
+			expect(settings.getOverrideEntryRevisions(key).get("planner")).toBe(token);
+		}
+	});
+
 	test("restores recovered runtime bindings when selection changes during delegation sync", async () => {
 		const session = fakeSession();
 		session.setActiveModelProfile("previous-profile");
