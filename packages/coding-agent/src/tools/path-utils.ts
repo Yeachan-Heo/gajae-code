@@ -5,6 +5,7 @@ import * as path from "node:path";
 import * as url from "node:url";
 import { isEnoent } from "@gajae-code/utils/fs-error";
 import { peekFile } from "@gajae-code/utils/peek-file";
+import type { Settings } from "../config/settings";
 import { InternalUrlRouter } from "../internal-urls";
 import type { MCPManager } from "../runtime-mcp/manager";
 import { ToolError } from "./tool-errors";
@@ -394,8 +395,13 @@ export function hasNonLocalFileUrlAuthority(filePath: string): boolean {
 
 /** Whether a path names a UNC/network-share target (including extended and `@`-shorthand forms). */
 export function isNetworkSharePath(filePath: string): boolean {
-	const normalized = filePath.startsWith("@") ? filePath.slice(1) : filePath;
-	return normalized.replace(/[\\/]/g, "\\").startsWith("\\\\");
+	const normalized = (filePath.startsWith("@") ? filePath.slice(1) : filePath).replace(/\//g, "\\");
+	if (!normalized.startsWith("\\\\")) return false;
+	// Extended namespaces: `\\?\UNC\...` is a network share, while `\\?\X:\...`
+	// addresses a local drive and is allowed under a local-only policy.
+	if (/^\\\\\?\\UNC\\/i.test(normalized)) return true;
+	if (/^\\\\\?\\[A-Za-z]:/.test(normalized)) return false;
+	return true;
 }
 
 export function expandTilde(filePath: string, home?: string): string {
@@ -991,6 +997,7 @@ export function resolveReadPath(filePath: string, cwd: string): string {
 export interface ToolScopeOptions {
 	rawPaths: string[];
 	cwd: string;
+	settings?: Settings;
 	mcpManager?: MCPManager;
 	getArtifactsDir?: () => string | null;
 	getAuthorizedArtifactsDirs?: () => readonly string[];
@@ -1046,6 +1053,7 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 		}
 		const resource = await internalRouter.resolve(rawPath, {
 			cwd,
+			settings: opts.settings,
 			getArtifactsDir,
 			getAuthorizedArtifactsDirs,
 			mcpManager: opts.mcpManager,

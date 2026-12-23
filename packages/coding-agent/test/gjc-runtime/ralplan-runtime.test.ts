@@ -4140,6 +4140,16 @@ describe("ralplan HUD lane verdict carriage", () => {
 		expect(architect.status).toBe(0);
 		const criticContent = "## Verdict\n**OKAY**";
 		await fs.writeFile(ralplanPlanPath(root, runId, "stage-02-critic.md"), `${criticContent}\n`, "utf-8");
+		await fs.writeFile(
+			path.join(ralplanRunDir(root, runId), "stage-02-critic.planner.json"),
+			JSON.stringify({
+				stage: "planner",
+				stage_n: 1,
+				path: ralplanPlanPath(root, runId, "stage-01-planner.md"),
+				sha256: createHash("sha256").update(planContent).digest("hex"),
+			}),
+			"utf-8",
+		);
 		const before = await projectLatestRalplanRun({ cwd: root, sessionId: TEST_SESSION_ID });
 		expect(before?.nextAction.actionClass).toBe("run-plan-review");
 		expect(before?.nextAction.detail).toContain("Recover the unindexed Critic receipt");

@@ -412,6 +412,15 @@ describe("AgentSession workflow recovery continuation (#4560)", () => {
 		const architectArtifact = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n";
 		const architectPath = path.join(runDir, "stage-02-architect.md");
 		await Bun.write(architectPath, architectArtifact);
+		const plannerRow = JSON.parse(
+			fs.readFileSync(path.join(runDir, "index.jsonl"), "utf8").trim().split("\n")[0] ?? "{}",
+		) as { stage?: string; stage_n?: number; path?: string; sha256?: string };
+		const binding = {
+			stage: plannerRow.stage,
+			stage_n: plannerRow.stage_n,
+			path: plannerRow.path,
+			sha256: plannerRow.sha256,
+		};
 		fs.appendFileSync(
 			path.join(runDir, "index.jsonl"),
 			[
@@ -420,12 +429,14 @@ describe("AgentSession workflow recovery continuation (#4560)", () => {
 					stage_n: 2,
 					path: criticPath,
 					sha256: crypto.createHash("sha256").update(criticArtifact).digest("hex"),
+					planner_receipt: binding,
 				},
 				{
 					stage: "architect",
 					stage_n: 2,
 					path: architectPath,
 					sha256: crypto.createHash("sha256").update(architectArtifact).digest("hex"),
+					planner_receipt: binding,
 				},
 			]
 				.map(row => `${JSON.stringify(row)}\n`)

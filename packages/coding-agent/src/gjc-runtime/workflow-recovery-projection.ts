@@ -338,6 +338,14 @@ interface RalplanProjectionRow {
 	sha256?: unknown;
 	event?: unknown;
 	planning_stuck?: unknown;
+	planner_receipt?: unknown;
+}
+
+interface ReviewPlannerContext {
+	stage: "planner" | "revision";
+	stageN: number;
+	resolvedPath: string;
+	sha256: string;
 }
 
 const REVIEW_LANE_VERDICT_HEADING = {
@@ -405,15 +413,23 @@ function findSamePassReviewRow(
 	return undefined;
 }
 
-/** Verify an indexed review receipt against its immutable artifact and verdict heading. */
+/** Verify an indexed review receipt against its immutable artifact, verdict heading, and reviewed Planner pass. */
 async function verifiedReviewReceipt(
 	runDir: string,
 	plansRoot: string,
 	row: RalplanProjectionRow,
 	lane: ReviewLane,
+	planner: ReviewPlannerContext | undefined,
 ): Promise<{ verdict: string; recommendation?: string } | undefined> {
 	if (typeof row.path !== "string" || row.path.trim().length === 0) return undefined;
 	if (typeof row.sha256 !== "string" || row.sha256.trim().length === 0) return undefined;
+	const binding = parseReviewPlannerReceipt(row.planner_receipt);
+	if (!binding || !planner) return undefined;
+	if (binding.stage !== planner.stage || binding.stageN !== planner.stageN || binding.sha256 !== planner.sha256) {
+		return undefined;
+	}
+	const bindingPath = await resolveRalplanArtifactPath(runDir, binding.path, plansRoot);
+	if (!bindingPath || bindingPath !== planner.resolvedPath) return undefined;
 	const artifactPath = await resolveRalplanArtifactPath(runDir, row.path, plansRoot);
 	if (!artifactPath) return undefined;
 	const artifact = await readArtifactWithDigest(artifactPath);
@@ -430,13 +446,32 @@ async function verifiedReviewReceipt(
 	return { verdict };
 }
 
+function parseReviewPlannerReceipt(
+	value: unknown,
+): { stage: "planner" | "revision"; stageN: number; path: string; sha256: string } | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const record = value as Record<string, unknown>;
+	if (record.stage !== "planner" && record.stage !== "revision") return undefined;
+	if (!validReviewStageN(record.stage_n)) return undefined;
+	if (typeof record.path !== "string" || record.path.trim().length === 0) return undefined;
+	if (typeof record.sha256 !== "string" || record.sha256.trim().length === 0) return undefined;
+	const rawSha = record.sha256.startsWith("sha256:") ? record.sha256.slice(7) : record.sha256;
+	if (!/^[0-9a-f]{64}$/i.test(rawSha)) return undefined;
+	return {
+		stage: record.stage,
+		stageN: record.stage_n,
+		path: record.path,
+		sha256: `sha256:${rawSha.toLowerCase()}`,
+	};
+}
+
 /** Discover the artifact-before-index crash gap before spending another lane pass. */
 async function orphanCriticRecovery(
 	input: RalplanProjectionInput,
 	runDir: string,
 	plansRoot: string,
 	rows: RalplanProjectionRow[],
-	plannerReceipt: { path: string; sha256: string; stageN: unknown },
+	plannerReceipt: { stage: "planner" | "revision"; path: string; sha256: string; stageN: unknown },
 ): Promise<WorkflowRecoveryProjection["nextAction"] | undefined> {
 	const blocker: WorkflowRecoveryProjection["nextAction"] = {
 		actionClass: "awaiting-approval",
@@ -480,13 +515,21 @@ async function orphanCriticRecovery(
 	if (!verdict) return blocker;
 	const stageN = Number(candidates[0].split("-")[1]);
 	const openerIndex = latestPassOpenerIndex(rows);
+	const plannerContext: ReviewPlannerContext | undefined = validPlannerPass
+		? {
+				stage: plannerReceipt.stage,
+				stageN: plannerReceipt.stageN as number,
+				resolvedPath: plannerReceipt.path,
+				sha256: plannerReceipt.sha256,
+			}
+		: undefined;
 	const verifiedSiblingReceipts = new Map<number, { verdict: string; recommendation?: string } | undefined>();
 	const verifiedSamePassArchitectSibling = async (rowIndex: number) => {
 		if (rowIndex <= openerIndex) return undefined;
 		const row = rows[rowIndex];
 		if (row?.stage !== "architect" || !validReviewStageN(row.stage_n)) return undefined;
 		if (verifiedSiblingReceipts.has(rowIndex)) return verifiedSiblingReceipts.get(rowIndex);
-		const receipt = await verifiedReviewReceipt(runDir, plansRoot, row, "architect");
+		const receipt = await verifiedReviewReceipt(runDir, plansRoot, row, "architect", plannerContext);
 		verifiedSiblingReceipts.set(rowIndex, receipt);
 		return receipt;
 	};
@@ -659,13 +702,19 @@ async function projectRalplanRunInternal(
 	if (!/^sha256:[0-9a-f]{64}$/.test(recorded) || recorded !== sha256) return undefined;
 	const stage = typeof artifactRow.stage === "string" ? artifactRow.stage : "unknown";
 	const latestStage = typeof rows.at(-1)?.stage === "string" ? rows.at(-1)?.stage : undefined;
-	const plannerStageN =
-		artifactRow.stage === "planner" || artifactRow.stage === "revision" ? artifactRow.stage_n : undefined;
+	const plannerStage =
+		artifactRow.stage === "planner" || artifactRow.stage === "revision" ? artifactRow.stage : undefined;
+	const plannerStageN = plannerStage ? artifactRow.stage_n : undefined;
+	const plannerContext: ReviewPlannerContext | undefined =
+		plannerStage && validReviewStageN(plannerStageN)
+			? { stage: plannerStage, stageN: plannerStageN, resolvedPath: artifactPath, sha256 }
+			: undefined;
 	const openerIndex = latestPassOpenerIndex(rows);
 	const planningStuck = rows.some(row => row.event === "planning_stuck" && row.planning_stuck === true);
 	const orphanRecovery =
 		!planningStuck && stage !== "final"
 			? await orphanCriticRecovery(input, runDir, plansRoot, rows, {
+					stage: plannerStage ?? "planner",
 					path: artifactPath,
 					sha256,
 					stageN: artifactRow.stage_n,
@@ -705,8 +754,8 @@ async function projectRalplanRunInternal(
 			persistedArchitectStageN === architectRow.stage_n;
 		if (replayedCriticUnderNewerSibling) {
 			const [criticReceipt, architectReceipt] = await Promise.all([
-				verifiedReviewReceipt(runDir, plansRoot, criticRow, "critic"),
-				verifiedReviewReceipt(runDir, plansRoot, architectRow, "architect"),
+				verifiedReviewReceipt(runDir, plansRoot, criticRow, "critic", plannerContext),
+				verifiedReviewReceipt(runDir, plansRoot, architectRow, "architect", plannerContext),
 			]);
 			if (!criticReceipt || !architectReceipt) {
 				nextAction = {
@@ -729,15 +778,21 @@ async function projectRalplanRunInternal(
 			};
 		} else if (input.lastReviewVerdict === "OKAY") {
 			if (architectRow) {
-				const architectReceipt = await verifiedReviewReceipt(runDir, plansRoot, architectRow, "architect");
-				nextAction = !architectReceipt
-					? {
-							actionClass: "awaiting-approval",
-							detail: prompt.render(reviewJoinBlockerPrompt).trim(),
-						}
-					: architectReceipt.verdict === "CLEAR" && architectReceipt.recommendation === "APPROVE"
-						? { actionClass: "reconcile-intent" }
-						: { actionClass: "revise-plan" };
+				const [criticReceipt, architectReceipt] = await Promise.all([
+					criticRow
+						? verifiedReviewReceipt(runDir, plansRoot, criticRow, "critic", plannerContext)
+						: Promise.resolve(undefined),
+					verifiedReviewReceipt(runDir, plansRoot, architectRow, "architect", plannerContext),
+				]);
+				nextAction =
+					!criticReceipt || !architectReceipt
+						? {
+								actionClass: "awaiting-approval",
+								detail: prompt.render(reviewJoinBlockerPrompt).trim(),
+							}
+						: architectReceipt.verdict === "CLEAR" && architectReceipt.recommendation === "APPROVE"
+							? { actionClass: "reconcile-intent" }
+							: { actionClass: "revise-plan" };
 			} else {
 				const architectRecovery = await orphanArchitectRecovery(
 					input,
@@ -764,8 +819,8 @@ async function projectRalplanRunInternal(
 		const architectRow = findSamePassReviewRow(rows, openerIndex, plannerStageN, "architect");
 		if (criticRow && architectRow) {
 			const [criticReceipt, architectReceipt] = await Promise.all([
-				verifiedReviewReceipt(runDir, plansRoot, criticRow, "critic"),
-				verifiedReviewReceipt(runDir, plansRoot, architectRow, "architect"),
+				verifiedReviewReceipt(runDir, plansRoot, criticRow, "critic", plannerContext),
+				verifiedReviewReceipt(runDir, plansRoot, architectRow, "architect", plannerContext),
 			]);
 			if (!criticReceipt || !architectReceipt) {
 				nextAction = {

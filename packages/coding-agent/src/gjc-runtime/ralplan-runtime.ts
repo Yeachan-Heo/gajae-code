@@ -2297,17 +2297,98 @@ async function appendRalplanIndexIdempotent(
 	);
 }
 
+/** The Planner/revision artifact a review receipt was actually written against. */
+interface RalplanReviewPlannerBinding {
+	stage: "planner" | "revision";
+	stage_n: number;
+	path: string;
+	sha256: string;
+}
+
+function isReviewLaneStage(stage: RalplanStage): stage is "architect" | "critic" {
+	return stage === "architect" || stage === "critic";
+}
+
+function parseReviewPlannerBinding(value: unknown): RalplanReviewPlannerBinding | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const record = value as Record<string, unknown>;
+	if (record.stage !== "planner" && record.stage !== "revision") return undefined;
+	const stageN = record.stage_n;
+	if (typeof stageN !== "number" || !Number.isInteger(stageN) || stageN < 1 || stageN > 999) return undefined;
+	if (typeof record.path !== "string" || record.path.trim().length === 0) return undefined;
+	if (typeof record.sha256 !== "string" || record.sha256.trim().length === 0) return undefined;
+	const rawSha = record.sha256.startsWith("sha256:") ? record.sha256.slice(7) : record.sha256;
+	if (!/^[0-9a-f]{64}$/i.test(rawSha)) return undefined;
+	return { stage: record.stage, stage_n: stageN, path: record.path, sha256: rawSha.toLowerCase() };
+}
+
+/** Latest persisted Planner/revision receipt before a new review write. */
+function latestPlannerBindingFromIndex(indexText: string | undefined): RalplanReviewPlannerBinding | undefined {
+	if (indexText === undefined) return undefined;
+	let latest: RalplanReviewPlannerBinding | undefined;
+	for (const line of indexText.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		let row: unknown;
+		try {
+			row = JSON.parse(trimmed);
+		} catch {
+			continue;
+		}
+		if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+		const record = row as Record<string, unknown>;
+		if (record.stage !== "planner" && record.stage !== "revision") continue;
+		const binding = parseReviewPlannerBinding({
+			stage: record.stage,
+			stage_n: record.stage_n,
+			path: record.path,
+			sha256: record.sha256,
+		});
+		if (binding) latest = binding;
+	}
+	return latest;
+}
+
+function reviewPlannerBindingSidecarPath(runDir: string, stage: RalplanStage, stageN: number): string {
+	return path.join(runDir, `stage-${pad2(stageN)}-${stage}.planner.json`);
+}
+
+async function readReviewPlannerBindingSidecar(filePath: string): Promise<RalplanReviewPlannerBinding | undefined> {
+	try {
+		return parseReviewPlannerBinding(JSON.parse(await fs.readFile(filePath, "utf8")));
+	} catch {
+		return undefined;
+	}
+}
+
 async function persistArtifact(
 	resolved: ResolvedArtifactArgs,
 	cwd: string,
 	content: string,
 	sha256: string,
 	finalAdmission?: RalplanAutoHandoffResolution,
+	plannerBinding?: RalplanReviewPlannerBinding,
 ): Promise<PersistedArtifact> {
 	const runDir = path.join(sessionPlansDir(cwd, resolved.sessionId), "ralplan", resolved.runId);
 
 	const fileName = `stage-${pad2(resolved.stageN)}-${resolved.stage}.md`;
 	const filePath = path.join(runDir, fileName);
+	if (plannerBinding) {
+		await writeArtifact(
+			reviewPlannerBindingSidecarPath(runDir, resolved.stage, resolved.stageN),
+			`${JSON.stringify(plannerBinding)}\n`,
+			{
+				cwd,
+				audit: {
+					category: "artifact",
+					verb: "write",
+					owner: "gjc-runtime",
+					skill: "ralplan",
+					sessionId: resolved.sessionId,
+				},
+			},
+		);
+	}
 	await writeArtifact(filePath, content, {
 		cwd,
 		audit: {
@@ -2326,6 +2407,7 @@ async function persistArtifact(
 		path: filePath,
 		created_at: createdAt,
 		sha256,
+		...(plannerBinding ? { planner_receipt: plannerBinding } : {}),
 		...(finalAdmission ? { auto_handoff: finalAdmission } : {}),
 	};
 	await appendRalplanIndexIdempotent(path.join(runDir, "index.jsonl"), indexEntry, {
@@ -2535,6 +2617,7 @@ async function repairMissingStageArtifactLedger(
 	resolved: Pick<ResolvedArtifactArgs, "sessionId" | "runId" | "stage" | "stageN">,
 	onDisk: OnDiskStageArtifact,
 	finalAdmission?: RalplanAutoHandoffResolution,
+	plannerBinding?: RalplanReviewPlannerBinding,
 ): Promise<ExistingStageArtifact> {
 	const createdAt = new Date().toISOString();
 	const indexEntry = {
@@ -2543,6 +2626,7 @@ async function repairMissingStageArtifactLedger(
 		path: onDisk.path,
 		created_at: createdAt,
 		sha256: onDisk.sha256,
+		...(plannerBinding ? { planner_receipt: plannerBinding } : {}),
 		...(finalAdmission ? { auto_handoff: finalAdmission } : {}),
 	};
 	const result = await appendRalplanIndexIdempotent(
@@ -2974,6 +3058,9 @@ async function writeResolvedArtifact(
 	// disposition provenance consume this same snapshot so no additional ledger
 	// read can slip between gate evaluation and persistence.
 	const indexLoad = await loadRalplanIndexForCap(persistCwd, resolved.sessionId, resolved.runId);
+	const reviewPlannerBinding = isReviewLaneStage(resolved.stage)
+		? latestPlannerBindingFromIndex(indexLoad.rawText)
+		: undefined;
 
 	// Disposition stage: fail-closed parse/normalize with authoritative receipts (#2902).
 	const normalizedArtifact =
@@ -3090,6 +3177,15 @@ async function writeResolvedArtifact(
 			resolved,
 			onDiskArtifact,
 			recoveryFinalAdmission,
+			isReviewLaneStage(resolved.stage)
+				? await readReviewPlannerBindingSidecar(
+						reviewPlannerBindingSidecarPath(
+							path.join(sessionPlansDir(persistCwd, resolved.sessionId), "ralplan", resolved.runId),
+							resolved.stage,
+							resolved.stageN,
+						),
+					)
+				: undefined,
 		);
 		if (resolved.stage === "final") {
 			await repairRalplanFinalReplay(persistCwd, resolved, mode, sha256, recoveryFinalAdmission!);
@@ -3185,7 +3281,7 @@ async function writeResolvedArtifact(
 	}
 	// Keep run-state `current_phase` coherent with the stage being persisted.
 	const generation = finalPublication?.id ?? (await persistActiveRunId(persistCwd, resolved, sha256));
-	const persisted = await persistArtifact(resolved, persistCwd, content, sha256, autoHandoff);
+	const persisted = await persistArtifact(resolved, persistCwd, content, sha256, autoHandoff, reviewPlannerBinding);
 	if (persistedRoleState) {
 		await applyPersistedRoleStateUpdate(persistCwd, resolved.sessionId, persistedRoleState, resolved.runId);
 	}

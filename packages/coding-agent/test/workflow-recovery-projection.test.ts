@@ -24,6 +24,10 @@ function ralplanRunDir(cwd: string, runId: string): string {
 	return path.join(cwd, ".gjc", `_session-${SESSION_ID}`, "plans", "ralplan", runId);
 }
 
+function plannerBinding(stage: "planner" | "revision", stageN: number, plannerPath: string, sha256: string) {
+	return { stage, stage_n: stageN, path: plannerPath, sha256 };
+}
+
 const FINAL_PLAN = `Fix widget parser performance regression.
 
 ## Decision
@@ -187,9 +191,13 @@ describe("workflow recovery projection (#4560)", () => {
 	it("routes Critic recovery only with the verdict bound to the latest stage", async () => {
 		const runId = "critic-stage-binding";
 		const runDir = ralplanRunDir(tempDir.path(), runId);
+		const plannerSha = crypto.createHash("sha256").update(FINAL_PLAN).digest("hex");
+		const binding = plannerBinding("planner", 1, "stage-01-planner.md", plannerSha);
 		const architectArtifact = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n";
+		const criticArtifact = "## Verdict\n**OKAY**\n";
 		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
 		await Bun.write(path.join(runDir, "stage-02-architect.md"), architectArtifact);
+		await Bun.write(path.join(runDir, "stage-03-critic.md"), criticArtifact);
 		await Bun.write(
 			path.join(runDir, "index.jsonl"),
 			[
@@ -197,15 +205,22 @@ describe("workflow recovery projection (#4560)", () => {
 					stage: "planner",
 					stage_n: 1,
 					path: "stage-01-planner.md",
-					sha256: crypto.createHash("sha256").update(FINAL_PLAN).digest("hex"),
+					sha256: plannerSha,
 				},
 				{
 					stage: "architect",
 					stage_n: 2,
 					path: "stage-02-architect.md",
 					sha256: crypto.createHash("sha256").update(architectArtifact).digest("hex"),
+					planner_receipt: binding,
 				},
-				{ stage: "critic", stage_n: 3, path: "stage-03-critic.md" },
+				{
+					stage: "critic",
+					stage_n: 3,
+					path: "stage-03-critic.md",
+					sha256: crypto.createHash("sha256").update(criticArtifact).digest("hex"),
+					planner_receipt: binding,
+				},
 			]
 				.map(row => JSON.stringify(row))
 				.join("\n"),
@@ -243,6 +258,8 @@ describe("workflow recovery projection (#4560)", () => {
 		const runDir = ralplanRunDir(tempDir.path(), runId);
 		const criticArtifact = "## Verdict\n**OKAY**\n";
 		const architectArtifact = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n";
+		const plannerSha = crypto.createHash("sha256").update(FINAL_PLAN).digest("hex");
+		const binding = plannerBinding("planner", 1, "stage-01-planner.md", plannerSha);
 		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
 		await Bun.write(path.join(runDir, "stage-01-critic.md"), criticArtifact);
 		await Bun.write(path.join(runDir, "stage-01-architect.md"), architectArtifact);
@@ -253,19 +270,21 @@ describe("workflow recovery projection (#4560)", () => {
 					stage: "planner",
 					stage_n: 1,
 					path: "stage-01-planner.md",
-					sha256: crypto.createHash("sha256").update(FINAL_PLAN).digest("hex"),
+					sha256: plannerSha,
 				},
 				{
 					stage: "architect",
 					stage_n: 1,
 					path: "stage-01-architect.md",
 					sha256: crypto.createHash("sha256").update(architectArtifact).digest("hex"),
+					planner_receipt: binding,
 				},
 				{
 					stage: "critic",
 					stage_n: 1,
 					path: "stage-01-critic.md",
 					sha256: crypto.createHash("sha256").update(criticArtifact).digest("hex"),
+					planner_receipt: binding,
 				},
 			]
 				.map(row => JSON.stringify(row))
@@ -289,6 +308,8 @@ describe("workflow recovery projection (#4560)", () => {
 		const runDir = ralplanRunDir(tempDir.path(), runId);
 		const criticArtifact = "## Verdict\n**OKAY**\n";
 		const architectArtifact = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n";
+		const plannerSha = crypto.createHash("sha256").update(FINAL_PLAN).digest("hex");
+		const binding = plannerBinding("planner", 1, "stage-01-planner.md", plannerSha);
 		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
 		await Bun.write(path.join(runDir, "stage-01-critic.md"), criticArtifact);
 		await Bun.write(path.join(runDir, "stage-01-architect.md"), architectArtifact);
@@ -299,19 +320,21 @@ describe("workflow recovery projection (#4560)", () => {
 					stage: "planner",
 					stage_n: 1,
 					path: "stage-01-planner.md",
-					sha256: crypto.createHash("sha256").update(FINAL_PLAN).digest("hex"),
+					sha256: plannerSha,
 				},
 				{
 					stage: "critic",
 					stage_n: 1,
 					path: "stage-01-critic.md",
 					sha256: crypto.createHash("sha256").update(criticArtifact).digest("hex"),
+					planner_receipt: binding,
 				},
 				{
 					stage: "architect",
 					stage_n: 1,
 					path: "stage-01-architect.md",
 					sha256: crypto.createHash("sha256").update(architectArtifact).digest("hex"),
+					planner_receipt: binding,
 				},
 			]
 				.map(row => JSON.stringify(row))
@@ -338,6 +361,8 @@ describe("workflow recovery projection (#4560)", () => {
 		const runDir = ralplanRunDir(tempDir.path(), runId);
 		const criticArtifact = "## Verdict\n**OKAY**\n";
 		const architectArtifact = `## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**${recommendation}**\n`;
+		const plannerSha = crypto.createHash("sha256").update(FINAL_PLAN).digest("hex");
+		const binding = plannerBinding("planner", 1, "stage-01-planner.md", plannerSha);
 		await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
 		await Bun.write(path.join(runDir, "stage-01-critic.md"), criticArtifact);
 		await Bun.write(path.join(runDir, "stage-01-architect.md"), architectArtifact);
@@ -348,19 +373,21 @@ describe("workflow recovery projection (#4560)", () => {
 					stage: "planner",
 					stage_n: 1,
 					path: "stage-01-planner.md",
-					sha256: crypto.createHash("sha256").update(FINAL_PLAN).digest("hex"),
+					sha256: plannerSha,
 				},
 				{
 					stage: "critic",
 					stage_n: 1,
 					path: "stage-01-critic.md",
 					sha256: crypto.createHash("sha256").update(criticArtifact).digest("hex"),
+					planner_receipt: binding,
 				},
 				{
 					stage: "architect",
 					stage_n: 1,
 					path: "stage-01-architect.md",
 					sha256: crypto.createHash("sha256").update(architectArtifact).digest("hex"),
+					planner_receipt: binding,
 				},
 			]
 				.map(row => JSON.stringify(row))
@@ -730,6 +757,7 @@ describe("workflow recovery projection (#4560)", () => {
 					stage_n: 3,
 					path: "stage-03-architect.md",
 					sha256: crypto.createHash("sha256").update(architectArtifact).digest("hex"),
+					planner_receipt: plannerBinding("planner", 1, "stage-01-planner.md", plannerSha),
 				},
 			]
 				.map(row => JSON.stringify(row))
@@ -825,6 +853,8 @@ describe("workflow recovery projection (#4560)", () => {
 			const runDir = ralplanRunDir(tempDir.path(), runId);
 			const criticArtifact = `## Verdict\n**${criticVerdict}**\n`;
 			const architectArtifact = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n";
+			const plannerSha = crypto.createHash("sha256").update(FINAL_PLAN).digest("hex");
+			const binding = plannerBinding("planner", 1, "stage-01-planner.md", plannerSha);
 			await Bun.write(path.join(runDir, "stage-01-planner.md"), FINAL_PLAN);
 			await Bun.write(path.join(runDir, "stage-02-critic.md"), criticArtifact);
 			await Bun.write(path.join(runDir, "stage-03-architect.md"), architectArtifact);
@@ -835,19 +865,21 @@ describe("workflow recovery projection (#4560)", () => {
 						stage: "planner",
 						stage_n: 1,
 						path: "stage-01-planner.md",
-						sha256: crypto.createHash("sha256").update(FINAL_PLAN).digest("hex"),
+						sha256: plannerSha,
 					},
 					{
 						stage: "architect",
 						stage_n: 3,
 						path: "stage-03-architect.md",
 						sha256: crypto.createHash("sha256").update(architectArtifact).digest("hex"),
+						planner_receipt: binding,
 					},
 					{
 						stage: "critic",
 						stage_n: 2,
 						path: "stage-02-critic.md",
 						sha256: crypto.createHash("sha256").update(criticArtifact).digest("hex"),
+						planner_receipt: binding,
 					},
 				]
 					.map(row => JSON.stringify(row))
@@ -864,6 +896,63 @@ describe("workflow recovery projection (#4560)", () => {
 			);
 			const projection = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
 			expect(projection?.nextAction.actionClass).toBe(expected);
+		}
+	});
+
+	it("does not join a replayed Critic receipt that was not written against the current Planner/revision pass", async () => {
+		for (const [label, staleBinding] of [
+			["stale-binding", true],
+			["missing-binding", false],
+		] as const) {
+			const runId = `replayed-prior-pass-critic-${label}`;
+			const runDir = ralplanRunDir(tempDir.path(), runId);
+			const oldPlanner = "Old plan v1\n";
+			const revision = "Revised plan v2\n";
+			const oldPlannerSha = crypto.createHash("sha256").update(oldPlanner).digest("hex");
+			const revisionSha = crypto.createHash("sha256").update(revision).digest("hex");
+			const criticArtifact = "## Verdict\n**OKAY**\n";
+			const architectArtifact = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n";
+			const revisionBinding = plannerBinding("revision", 2, "stage-02-revision.md", revisionSha);
+			await Bun.write(path.join(runDir, "stage-01-planner.md"), oldPlanner);
+			await Bun.write(path.join(runDir, "stage-02-revision.md"), revision);
+			await Bun.write(path.join(runDir, "stage-02-critic.md"), criticArtifact);
+			await Bun.write(path.join(runDir, "stage-02-architect.md"), architectArtifact);
+			await Bun.write(
+				path.join(runDir, "index.jsonl"),
+				[
+					{ stage: "planner", stage_n: 1, path: "stage-01-planner.md", sha256: oldPlannerSha },
+					{ stage: "revision", stage_n: 2, path: "stage-02-revision.md", sha256: revisionSha },
+					{
+						stage: "architect",
+						stage_n: 2,
+						path: "stage-02-architect.md",
+						sha256: crypto.createHash("sha256").update(architectArtifact).digest("hex"),
+						planner_receipt: revisionBinding,
+					},
+					{
+						stage: "critic",
+						stage_n: 2,
+						path: "stage-02-critic.md",
+						sha256: crypto.createHash("sha256").update(criticArtifact).digest("hex"),
+						...(staleBinding
+							? { planner_receipt: plannerBinding("planner", 1, "stage-01-planner.md", oldPlannerSha) }
+							: {}),
+					},
+				]
+					.map(row => JSON.stringify(row))
+					.join("\n"),
+			);
+			await Bun.write(
+				path.join(tempDir.path(), ".gjc", `_session-${SESSION_ID}`, "state", "ralplan-state.json"),
+				JSON.stringify({
+					run_id: runId,
+					last_review_verdict: "CLEAR",
+					last_review_verdict_lane: "architect",
+					last_review_verdict_stage_n: 2,
+				}),
+			);
+			const projection = await projectLatestRalplanRun({ cwd: tempDir.path(), sessionId: SESSION_ID });
+			expect(projection?.nextAction.actionClass).toBe("awaiting-approval");
 		}
 	});
 

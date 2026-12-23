@@ -12,8 +12,12 @@ import { getBundledAgent } from "../../src/task/agents";
 import * as executorModule from "../../src/task/executor";
 import type { AgentDefinition } from "../../src/task/types";
 import type { ToolSession } from "../../src/tools";
+import { resetForTests as resetGithubCacheForTests } from "../../src/tools/github-cache";
+import { isNetworkSharePath } from "../../src/tools/path-utils";
 import { ReadTool } from "../../src/tools/read";
+import { SearchTool } from "../../src/tools/search";
 import { EventBus } from "../../src/utils/event-bus";
+import * as git from "../../src/utils/git";
 
 const tempRoots: string[] = [];
 
@@ -159,6 +163,33 @@ describe("task agent URL-read policy", () => {
 				"URL reads are disabled by settings.",
 			);
 		}
+		const previousCacheDb = process.env.GJC_GITHUB_CACHE_DB;
+		process.env.GJC_GITHUB_CACHE_DB = path.join(root, "github-cache.db");
+		resetGithubCacheForTests();
+		try {
+			const ghJson = vi.spyOn(git.github, "json").mockRejectedValue(new Error("GitHub fetch must not run"));
+			const ghText = vi.spyOn(git.github, "text").mockRejectedValue(new Error("GitHub fetch must not run"));
+			const ghRun = vi.spyOn(git.github, "run").mockRejectedValue(new Error("GitHub fetch must not run"));
+			const searchTool = new SearchTool(session);
+			for (const target of [
+				"issue://owner/example",
+				"issue://owner/example/7",
+				"pr://owner/example",
+				"pr://owner/example/7",
+				"pr://owner/example/7/diff",
+			]) {
+				await expect(
+					searchTool.execute(`search-${target}`, { pattern: "policy", paths: [target] }),
+				).rejects.toThrow("URL reads are disabled by settings.");
+			}
+			expect(ghJson).not.toHaveBeenCalled();
+			expect(ghText).not.toHaveBeenCalled();
+			expect(ghRun).not.toHaveBeenCalled();
+		} finally {
+			resetGithubCacheForTests();
+			if (previousCacheDb === undefined) delete process.env.GJC_GITHUB_CACHE_DB;
+			else process.env.GJC_GITHUB_CACHE_DB = previousCacheDb;
+		}
 		const localArtifact = await readTool.execute("read-artifact", { path: "artifact://0" });
 		expect(
 			localArtifact.content.some(block => block.type === "text" && block.text.includes("local artifact evidence")),
@@ -177,5 +208,27 @@ describe("task agent URL-read policy", () => {
 		);
 		expect(childOptions.settings?.get("fetch.enabled")).toBe(true);
 		expect(childOptions.strictToolAllowlist).toBeUndefined();
+	});
+});
+
+describe("local-only path guard", () => {
+	it.each([
+		"\\\\server\\share\\plan.md",
+		"//server/share/plan.md",
+		"@\\\\server\\share\\plan.md",
+		"\\\\?\\UNC\\server\\share\\plan.md",
+		"//?/UNC/server/share/plan.md",
+	])("rejects UNC/network share target %s", target => {
+		expect(isNetworkSharePath(target)).toBe(true);
+	});
+
+	it.each([
+		"\\\\?\\C:\\Users\\me\\plan.md",
+		"//?/C:/Users/me/plan.md",
+		"\\\\?\\d:\\plan.md",
+		"/home/me/plan.md",
+		"C:\\Users\\me\\plan.md",
+	])("allows local path %s", target => {
+		expect(isNetworkSharePath(target)).toBe(false);
 	});
 });
