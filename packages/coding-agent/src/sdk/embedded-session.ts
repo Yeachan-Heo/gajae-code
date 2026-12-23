@@ -234,7 +234,9 @@ export async function createEmbeddedAgentSession(
 		const created = result;
 		// The native factory establishes the scoped discovery context before capability reads.
 		if (sessionOptions.slashCommands === undefined)
-			created.session.setSlashCommands(await loadSlashCommands({ cwd: options.cwd }));
+			created.session.setSlashCommands(
+				await loadSlashCommands({ cwd: options.cwd, agentDir: options.agentDir, settings }),
+			);
 		let modelProfileWarning: string | undefined;
 		const defaultProfile = settings.get("modelProfile.default");
 		if (defaultProfile && !restoresSavedDefault && !startupOwnsModel) {
@@ -297,7 +299,7 @@ export async function createEmbeddedAgentSession(
 				const generation = before.generation;
 				const sessionId = session.sessionId;
 				const cwd = manager.getCwd();
-				const commands = await loadSlashCommands({ cwd });
+				const commands = await loadSlashCommands({ cwd, agentDir: options.agentDir, settings });
 				const lifecycle = session.sessionLifecycle;
 				if (
 					lifecycle.disposed ||

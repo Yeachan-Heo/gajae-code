@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { FileLockAcquireStatus, FileLockProbeState, probeFileLock, tryAcquireFileLock } from "@gajae-code/natives";
+import { resetAgentDirFromEnvironment, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { ModelRegistry } from "../src/config/model-registry";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
@@ -529,6 +530,45 @@ test("refreshCommands and refreshModels use the factory-owned session identity a
 	lifecycle.transitioning = true;
 	await expect(embedded.refreshCommands()).rejects.toThrow("Session changed before refreshing commands");
 	await expect(embedded.refreshModels("online")).rejects.toThrow("Session changed while refreshing models");
+});
+
+test("command discovery uses the factory-owned agent directory for initial load and refresh", async () => {
+	const { root, agentDir, cwd } = await workspace();
+	const ambientAgentDir = path.join(root, "ambient-agent");
+	await fs.mkdir(path.join(agentDir, "commands"), { recursive: true });
+	await fs.mkdir(path.join(ambientAgentDir, "commands"), { recursive: true });
+	await Bun.write(path.join(agentDir, "commands", "factory-only.md"), "# Factory only\n");
+	await Bun.write(path.join(ambientAgentDir, "commands", "ambient-only.md"), "# Ambient only\n");
+	const previousEnv = {
+		gjc: process.env.GJC_CODING_AGENT_DIR,
+		pi: process.env.PI_CODING_AGENT_DIR,
+	};
+	setAgentDir(ambientAgentDir);
+	try {
+		const { manager } = stubManager({ cwd });
+		const stub = stubResult({ manager });
+		const embedded = await createEmbeddedAgentSession({
+			cwd,
+			agentDir,
+			storage: { manager },
+			createSession: async () => stub.result,
+		});
+		const names = (call: number) =>
+			(stub.calls.setSlashCommands[call] as Array<{ name: string }>).map(command => command.name);
+		expect(names(0)).toContain("factory-only");
+		expect(names(0)).not.toContain("ambient-only");
+		await embedded.refreshCommands();
+		expect(stub.calls.setSlashCommands).toHaveLength(2);
+		expect(names(1)).toContain("factory-only");
+		expect(names(1)).not.toContain("ambient-only");
+		await embedded.releaseResources();
+	} finally {
+		if (previousEnv.gjc === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+		else process.env.GJC_CODING_AGENT_DIR = previousEnv.gjc;
+		if (previousEnv.pi === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousEnv.pi;
+		resetAgentDirFromEnvironment();
+	}
 });
 
 test("persistent sessions use scoped enforce ownership when the process mode is off", async () => {
