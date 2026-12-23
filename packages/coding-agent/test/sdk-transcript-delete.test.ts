@@ -367,12 +367,15 @@ describe("deleteSessionTranscript managed contract", () => {
 		const artifactsDir = file.slice(0, -6);
 		const scope = managedScopeFor(file, cwd);
 		const tombstones = path.join(scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
-		let injected = false;
+		const latePayload = path.join(artifactsDir, "late", "payload.txt");
+		let artifactRootBefore: string[] | undefined;
+		let artifactBytesBefore: string | undefined;
 		ManagedSessionScopeTestHooks.beforeVerifiedDelete = async event => {
-			if (injected || event.flow !== "direct" || event.stage !== "initial") return;
-			injected = true;
+			if (artifactRootBefore || event.flow !== "direct" || event.stage !== "initial") return;
 			await fs.mkdir(path.join(artifactsDir, "late"), { recursive: true });
-			await Bun.write(path.join(artifactsDir, "late", "payload.txt"), "late artifact");
+			await Bun.write(latePayload, "late artifact");
+			artifactRootBefore = snapshotTree(artifactsDir);
+			artifactBytesBefore = await Bun.file(latePayload).text();
 		};
 		let sdkError: unknown;
 		try {
@@ -380,7 +383,10 @@ describe("deleteSessionTranscript managed contract", () => {
 		} finally {
 			ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
 		}
-		expect(injected).toBe(true);
+		if (!artifactRootBefore || artifactBytesBefore === undefined) throw new Error("Late artifact was not injected");
+		expect(artifactBytesBefore).toBe("late artifact");
+		expect(snapshotTree(artifactsDir)).toEqual(artifactRootBefore);
+		expect(await Bun.file(latePayload).text()).toBe(artifactBytesBefore);
 		expect(sdkError).toBeInstanceOf(Error);
 		expect((sdkError as Error).message).toContain("Artifact directory appeared after absence authorization");
 		const pendingNames = (await fs.readdir(tombstones)).filter(name => name.includes(".cleanup-pending-"));
@@ -391,8 +397,6 @@ describe("deleteSessionTranscript managed contract", () => {
 			),
 		);
 		for (const record of pendingRecords) expect(record.artifactsAbsentAtAuthorization).toBe(true);
-		const artifactRootBefore = snapshotTree(artifactsDir);
-		const artifactBytesBefore = await Bun.file(path.join(artifactsDir, "late", "payload.txt")).text();
 		expect(identityOf(file)).toEqual(identity);
 		expect(await Bun.file(file).text()).toBe(transcriptBytes);
 		expect((await fs.readdir(tombstones)).some(name => name.includes(".cleanup-completed-"))).toBe(false);
@@ -402,7 +406,7 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(identityOf(file)).toEqual(identity);
 		expect(await Bun.file(file).text()).toBe(transcriptBytes);
 		expect(snapshotTree(artifactsDir)).toEqual(artifactRootBefore);
-		expect(await Bun.file(path.join(artifactsDir, "late", "payload.txt")).text()).toBe(artifactBytesBefore);
+		expect(await Bun.file(latePayload).text()).toBe(artifactBytesBefore);
 		const afterRecoveryNames = (await fs.readdir(tombstones)).filter(name => name.includes(".cleanup-pending-"));
 		expect(afterRecoveryNames).toEqual(pendingNames);
 		const afterRecoveryRecords = await Promise.all(
