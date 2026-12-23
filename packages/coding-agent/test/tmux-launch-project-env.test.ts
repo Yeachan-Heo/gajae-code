@@ -407,7 +407,15 @@ try {
 process.stdout.write(JSON.stringify(captured ?? null));
 `,
 		);
-		const proc = Bun.spawnSync([process.execPath, scriptPath], { cwd: root, env: { HOME: root } });
+		// The pane plan probes the live native tmux server through the real `tmux`
+		// binary. An empty socket directory keeps the operator's server out of that
+		// probe; otherwise it contradicts the stubbed "absent" owner probe.
+		const tmuxSocketDir = path.join(root, "tmux-socket");
+		await fs.mkdir(tmuxSocketDir, { mode: 0o700 });
+		const proc = Bun.spawnSync([process.execPath, scriptPath], {
+			cwd: root,
+			env: { HOME: root, TMUX_TMPDIR: tmuxSocketDir },
+		});
 		if (proc.exitCode !== 0) throw new Error(proc.stderr.toString());
 		const planned = JSON.parse(proc.stdout.toString()) as string[] | null;
 		expect(planned).not.toBeNull();
