@@ -315,8 +315,21 @@ export interface GjcPluginRegistryReadOptions extends GjcPluginScopeOptions {
 	migrate?: boolean;
 }
 
+/**
+ * Project-scope bundles are excluded when the host disables them process-wide
+ * (GJC_DISABLE_PROJECT_PLUGINS=1) or a caller opts out of project scope. Host
+ * policy takes precedence over an explicit includeProject.
+ */
+export function isGjcPluginProjectScopeExcluded(options?: GjcPluginScopeOptions): boolean {
+	return (
+		process.env.GJC_DISABLE_PROJECT_PLUGINS === "1" ||
+		options?.excludeProjectScope === true ||
+		options?.includeProject === false
+	);
+}
+
 function isProjectScopeExcluded(scope: GjcPluginScope, options: GjcPluginScopeOptions | undefined): boolean {
-	return scope === "project" && (options?.excludeProjectScope === true || options?.includeProject === false);
+	return scope === "project" && isGjcPluginProjectScopeExcluded(options);
 }
 
 /**

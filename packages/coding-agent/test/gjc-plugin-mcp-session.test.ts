@@ -568,4 +568,46 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 		expect(userOnlyAgain).toContain("Domain policy");
 		expect(userOnlyAgain).not.toContain("Project policy marker");
 	}, 30_000);
+
+	test("GJC_DISABLE_PROJECT_PLUGINS isolates the validated registry cache warmed with project scope", async () => {
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-mcp-session-cache-env-"));
+		const projectSource = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-mcp-session-project-source-"));
+		tempDirs.push(cwd, projectSource);
+		const userInstall = await installGjcBundle({ cwd }, "user", sixSurfaceBundle);
+		expect(userInstall.ok).toBe(true);
+
+		const projectPrompt = path.join(projectSource, "prompts", "system-appendix.md");
+		fs.mkdirSync(path.dirname(projectPrompt), { recursive: true });
+		fs.writeFileSync(projectPrompt, "Project policy marker: keep project scope opt-in.\n");
+		fs.writeFileSync(
+			path.join(projectSource, "gajae-plugin.json"),
+			JSON.stringify({
+				kind: "gajae-code-plugin",
+				name: "project-system-appendix-bundle",
+				version: "1.0.0",
+				system_appendix: [{ name: "project-policy", path: "prompts/system-appendix.md" }],
+			}),
+		);
+		const projectInstall = await installGjcBundle({ cwd }, "project", projectSource);
+		expect(projectInstall.ok).toBe(true);
+
+		const allowed = await renderAlwaysOnSystemAppendices({ cwd });
+		expect(allowed).toContain("Domain policy");
+		expect(allowed).toContain("Project policy marker");
+
+		const previous = process.env.GJC_DISABLE_PROJECT_PLUGINS;
+		process.env.GJC_DISABLE_PROJECT_PLUGINS = "1";
+		try {
+			const blocked = await renderAlwaysOnSystemAppendices({ cwd });
+			expect(blocked).toContain("Domain policy");
+			expect(blocked).not.toContain("Project policy marker");
+		} finally {
+			if (previous === undefined) delete process.env.GJC_DISABLE_PROJECT_PLUGINS;
+			else process.env.GJC_DISABLE_PROJECT_PLUGINS = previous;
+		}
+
+		const allowedAgain = await renderAlwaysOnSystemAppendices({ cwd });
+		expect(allowedAgain).toContain("Domain policy");
+		expect(allowedAgain).toContain("Project policy marker");
+	}, 30_000);
 });

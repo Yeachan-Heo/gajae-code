@@ -119,6 +119,53 @@ describe("GJC plugin registry", () => {
 		expect(projectNames).toEqual(["p1", "p2"]);
 	});
 
+	test("loadEffectiveGjcPluginRegistry excludes project entries when the host disables project plugins", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-registry-no-project-"));
+		tempDirs.push(cwd);
+		await fs.mkdir(path.join(cwd, ".gjc", "gjc-plugins"), { recursive: true });
+		await writeRegistry(
+			{ version: 1, scope: "project", plugins: [entry("project-only", "project", "/project")] },
+			cwd,
+		);
+		const previous = process.env.GJC_DISABLE_PROJECT_PLUGINS;
+		process.env.GJC_DISABLE_PROJECT_PLUGINS = "1";
+		try {
+			expect(await loadEffectiveGjcPluginRegistry(cwd)).toEqual([]);
+		} finally {
+			if (previous === undefined) delete process.env.GJC_DISABLE_PROJECT_PLUGINS;
+			else process.env.GJC_DISABLE_PROJECT_PLUGINS = previous;
+		}
+	});
+
+	test("GJC_DISABLE_PROJECT_PLUGINS preserves user entries and overrides includeProject", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-registry-env-user-"));
+		tempDirs.push(cwd);
+		await fs.mkdir(path.join(cwd, ".gjc", "gjc-plugins"), { recursive: true });
+		await writeRegistry({ version: 1, scope: "user", plugins: [entry("user-only", "user", "/user")] }, cwd);
+		await writeRegistry(
+			{ version: 1, scope: "project", plugins: [entry("project-only", "project", "/project")] },
+			cwd,
+		);
+		const previous = process.env.GJC_DISABLE_PROJECT_PLUGINS;
+		process.env.GJC_DISABLE_PROJECT_PLUGINS = "1";
+		try {
+			const excluded = await loadEffectiveGjcPluginRegistry(cwd);
+			expect(excluded.map(e => `${e.scope}:${e.name}`)).toEqual(["user:user-only"]);
+
+			const forced = await loadEffectiveGjcPluginRegistry(cwd, { includeProject: true });
+			expect(forced.map(e => `${e.scope}:${e.name}`)).toEqual(["user:user-only"]);
+			expect(await readRegistry("project", cwd, { migrate: false })).toMatchObject({
+				scope: "project",
+				plugins: [],
+			});
+		} finally {
+			if (previous === undefined) delete process.env.GJC_DISABLE_PROJECT_PLUGINS;
+			else process.env.GJC_DISABLE_PROJECT_PLUGINS = previous;
+		}
+		const defaults = await loadEffectiveGjcPluginRegistry(cwd);
+		expect(defaults.map(e => `${e.scope}:${e.name}`)).toEqual(["user:user-only", "project:project-only"]);
+	});
+
 	test("loadEffectiveGjcPluginRegistry excludes project entries while preserving user entries", async () => {
 		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-registry-exclude-"));
 		tempDirs.push(cwd);
