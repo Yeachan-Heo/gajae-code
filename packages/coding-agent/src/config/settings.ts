@@ -2511,10 +2511,15 @@ export class Settings implements NotificationSettingsReader {
 		this.#set("task.agentModelOverrides", { ...current, [agentName]: modelId }, true, [agentName]);
 
 		if (updateRuntimeOverride) {
-			this.override("task.agentModelOverrides", {
-				...shallowModelSelectorRecord(runtimeOverrides),
-				[agentName]: modelId,
-			});
+			this.override(
+				"task.agentModelOverrides",
+				{
+					...shallowModelSelectorRecord(runtimeOverrides),
+					[agentName]: modelId,
+				},
+				Symbol(),
+				{ claimedKeys: [agentName] },
+			);
 		}
 	}
 

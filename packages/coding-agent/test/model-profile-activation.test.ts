@@ -2393,6 +2393,7 @@ describe("model profile activation", () => {
 		const baselineAgentModelOverrides = { architect: "provider-c/manual-architect" };
 		settings.override("modelRoles", baselineModelRoles);
 		settings.override("task.agentModelOverrides", baselineAgentModelOverrides);
+		const baselineModelRoleEntryRevisions = settings.getOverrideEntryRevisions("modelRoles");
 		const noteProfileInstalledOverrides = vi.fn();
 		Object.assign(session, { noteProfileInstalledOverrides });
 
@@ -2403,6 +2404,12 @@ describe("model profile activation", () => {
 			profileName: "profile-a",
 		});
 
+		const expectedOwnership = {
+			modelRolesOverrideRevision: settings.getOverrideRevision("modelRoles"),
+			agentModelOverridesOverrideRevision: settings.getOverrideRevision("task.agentModelOverrides"),
+			modelRoleEntryRevisions: settings.getOverrideEntryRevisions("modelRoles"),
+			agentModelOverrideEntryRevisions: settings.getOverrideEntryRevisions("task.agentModelOverrides"),
+		};
 		expect(noteProfileInstalledOverrides).toHaveBeenCalledWith(
 			[],
 			["executor", "architect"],
@@ -2417,7 +2424,43 @@ describe("model profile activation", () => {
 			},
 			{ modelRoles: [], agentModelOverrides: [] },
 			["provider-a/default:high"],
+			expectedOwnership,
 		);
+		expect(expectedOwnership.modelRoleEntryRevisions.get("planner")).toBe(
+			baselineModelRoleEntryRevisions.get("planner"),
+		);
+	});
+
+	test("setAgentModelOverride preserves sibling runtime override ownership tokens", () => {
+		const settings = Settings.isolated();
+		const plannerToken = Symbol("planner");
+		const architectToken = Symbol("architect");
+		settings.override(
+			"task.agentModelOverrides",
+			{ planner: "provider-c/planner", architect: "provider-a/architect" },
+			Symbol(),
+			{
+				claimedKeys: ["planner", "architect"],
+				entryRevisions: new Map([
+					["planner", plannerToken],
+					["architect", architectToken],
+				]),
+			},
+		);
+
+		settings.setAgentModelOverride("executor", "provider-c/user-executor");
+
+		expect(settings.getOverride("task.agentModelOverrides")).toEqual({
+			planner: "provider-c/planner",
+			architect: "provider-a/architect",
+			executor: "provider-c/user-executor",
+		});
+		const entryRevisions = settings.getOverrideEntryRevisions("task.agentModelOverrides");
+		expect(entryRevisions.get("planner")).toBe(plannerToken);
+		expect(entryRevisions.get("architect")).toBe(architectToken);
+		expect(entryRevisions.get("executor")).toBeDefined();
+		expect(entryRevisions.get("executor")).not.toBe(plannerToken);
+		expect(entryRevisions.get("executor")).not.toBe(architectToken);
 	});
 
 	test("restores recovered runtime bindings when selection changes during delegation sync", async () => {
@@ -2432,6 +2475,7 @@ describe("model profile activation", () => {
 		const previousAgentModelOverridesOverride = { planner: "provider-c/old-planner" };
 		settings.override("modelRoles", previousModelRolesOverride);
 		settings.override("task.agentModelOverrides", previousAgentModelOverridesOverride);
+		const previousAgentModelOverrideEntryRevisions = settings.getOverrideEntryRevisions("task.agentModelOverrides");
 		const syncStarted = Promise.withResolvers<void>();
 		const allowSync = Promise.withResolvers<void>();
 		let syncCalls = 0;
@@ -2453,6 +2497,7 @@ describe("model profile activation", () => {
 		await syncStarted.promise;
 		selectionIsCurrent = false;
 		settings.setAgentModelOverride("executor", "provider-c/user-executor");
+		const userExecutorEntryRevision = settings.getOverrideEntryRevisions("task.agentModelOverrides").get("executor");
 		allowSync.resolve();
 		await activation;
 
@@ -2461,6 +2506,12 @@ describe("model profile activation", () => {
 			...previousAgentModelOverridesOverride,
 			executor: "provider-c/user-executor",
 		});
+		const restoredAgentModelOverrideEntryRevisions = settings.getOverrideEntryRevisions("task.agentModelOverrides");
+		expect(restoredAgentModelOverrideEntryRevisions.get("planner")).toBe(
+			previousAgentModelOverrideEntryRevisions.get("planner"),
+		);
+		expect(restoredAgentModelOverrideEntryRevisions.get("executor")).toBe(userExecutorEntryRevision);
+		expect(restoredAgentModelOverrideEntryRevisions.has("architect")).toBe(false);
 		expect(session.getActiveModelProfile()).toBe("previous-profile");
 		expect(noteProfileInstalledOverrides).not.toHaveBeenCalled();
 		expect(syncEagerDelegation).toHaveBeenCalledTimes(2);
