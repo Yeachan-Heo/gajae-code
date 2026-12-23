@@ -3280,6 +3280,13 @@ function createControlSurface(
 	askEphemeralQuestion?: EphemeralQuestionRunner,
 	/** Connections of accepted own-run submissions whose agent_start has not adopted them yet. */
 	pendingRunOwnerConnectionIds?: () => ReadonlyArray<string | undefined>,
+	/** Retains a supervised retry owner until a refused steer's durable rejection commits. */
+	scheduleSteerRefusalRecovery?: (
+		clientRef: string,
+		error: unknown,
+		correlation: InvocationCorrelation,
+		onPersisted: () => void,
+	) => void,
 ): ControlSurface {
 	const normalizePromptImages = (value: unknown): ImageContent[] => {
 		if (!Array.isArray(value)) return [];
@@ -4915,6 +4922,7 @@ function createControlSurface(
 		const dispatch = (correlation: InvocationCorrelation) => {
 			const sdkRunToken = `${correlation.commandId}:${correlation.turnId}`;
 			let runStartRefusalHandled = false;
+			let runStartRefusalPending = false;
 			return sendSdkUserMessage(text, {
 				deliverAs: "steer",
 				sdkRunCapability: createSdkRunCapability(sdkRunToken),
@@ -4927,33 +4935,51 @@ function createControlSurface(
 				},
 				onQueuedRunStartFailed: failure => {
 					if (failure.disposition !== "not-started" || runStartRefusalHandled) return;
-					runStartRefusalHandled = true;
-					// A queued steer promoted to its own run had a pending correlation registered
-					// before start admission refused it. Retire that owner before publishing the
-					// single failed terminal, or a later tokenless run would inherit it.
-					retirePendingOwner?.("steer", correlation, "always");
+					if (runStartRefusalPending) return;
 					const failureError = failure.error;
-					const publishedFailure = publishedPromptFailure(failureError);
-					publishLifecycleFrame?.({
-						type: "agent_failed",
-						sessionId: ctx.sessionManager.getSessionId(),
-						...correlation,
-						error: publishedFailure,
-					});
-					publishLifecycleFrame?.({
-						type: "agent_end",
-						sessionId: ctx.sessionManager.getSessionId(),
-						...correlation,
-						outcome: canonicalFailedOutcome(publishedFailure),
-					});
-					if (clientRef === undefined) return;
-					void steerReconciliation.refuseSteer(clientRef, failureError).catch(error => {
-						logger.error("SDK steer run-start refusal persistence failed", {
-							commandId: correlation.commandId,
-							turnId: correlation.turnId,
-							error: sanitizePromptFailure(error),
+					const publishRunStartRefusal = () => {
+						const publishedFailure = publishedPromptFailure(failureError);
+						publishLifecycleFrame?.({
+							type: "agent_failed",
+							sessionId: ctx.sessionManager.getSessionId(),
+							...correlation,
+							error: publishedFailure,
 						});
-					});
+						publishLifecycleFrame?.({
+							type: "agent_end",
+							sessionId: ctx.sessionManager.getSessionId(),
+							...correlation,
+							outcome: canonicalFailedOutcome(publishedFailure),
+						});
+						runStartRefusalHandled = true;
+						runStartRefusalPending = false;
+					};
+					// A queued steer promoted to its own run had a pending correlation registered
+					// before start admission refused it. Retire that owner immediately, or a later
+					// tokenless run would inherit it.
+					retirePendingOwner?.("steer", correlation, "always");
+					if (clientRef === undefined) {
+						publishRunStartRefusal();
+						return;
+					}
+					runStartRefusalPending = true;
+					if (scheduleSteerRefusalRecovery) {
+						scheduleSteerRefusalRecovery(clientRef, failureError, correlation, publishRunStartRefusal);
+						return;
+					}
+					// Fallback for surfaces assembled without the supervised owner: only mark the
+					// refusal handled once the durable rejection actually commits.
+					void steerReconciliation.refuseSteer(clientRef, failureError).then(
+						() => publishRunStartRefusal(),
+						error => {
+							runStartRefusalPending = false;
+							logger.error("SDK steer run-start refusal persistence failed", {
+								commandId: correlation.commandId,
+								turnId: correlation.turnId,
+								error: sanitizePromptFailure(error),
+							});
+						},
+					);
 				},
 				...(expectedSdkRunToken === undefined ? {} : { expectedSdkRunToken }),
 				...(expectedPromptHandle === undefined ? {} : { expectedPromptHandle }),
@@ -5877,6 +5903,8 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 	const retiredLifecycleOwnerTimers = new Map<RuntimeState, ReturnType<typeof setTimeout>>();
 	const skillRecoveryControllers = new Map<string, AbortController>();
 	const skillTerminalRecoveryControllers = new Map<string, AbortController>();
+	const steerRefusalRecoveryTasks = new Map<string, Promise<void>>();
+	const steerRefusalRecoveryControllers = new Map<string, AbortController>();
 	const ambiguousLifecycleIdentities = new Set<string>();
 	const lifecycleRunOwners = new Map<
 		string,
@@ -7866,6 +7894,51 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		const inputGate = { quiescing: false };
 		const lifecycleOwnerHolder: { state?: RuntimeState; quiescing: boolean } = { quiescing: false };
 		const skillRecoveryTasks = new Map<string, Promise<void>>();
+		const scheduleSteerRefusalRecovery = (
+			clientRef: string,
+			error: unknown,
+			correlation: InvocationCorrelation,
+			onPersisted: () => void,
+		): void => {
+			const key = lifecycleCorrelationKey(correlation);
+			if (steerRefusalRecoveryTasks.has(key)) return;
+			const controller = new AbortController();
+			steerRefusalRecoveryControllers.set(key, controller);
+			const task = (async (): Promise<void> => {
+				let delayMs = 25;
+				for (;;) {
+					if (controller.signal.aborted) return;
+					try {
+						await steerReconciliation.refuseSteer(clientRef, error);
+						onPersisted();
+						return;
+					} catch (persistError) {
+						if (controller.signal.aborted) return;
+						logger.error("SDK steer run-start refusal persistence failed", {
+							commandId: correlation.commandId,
+							turnId: correlation.turnId,
+							error: sanitizePromptFailure(persistError),
+						});
+						const wait = Promise.withResolvers<void>();
+						const timer = setTimeout(wait.resolve, delayMs);
+						timer.unref();
+						const onAbort = () => {
+							clearTimeout(timer);
+							wait.resolve();
+						};
+						controller.signal.addEventListener("abort", onAbort, { once: true });
+						await wait.promise;
+						controller.signal.removeEventListener("abort", onAbort);
+						delayMs = Math.min(delayMs * 2, 1_000);
+					}
+				}
+			})();
+			steerRefusalRecoveryTasks.set(key, task);
+			void task.finally(() => {
+				steerRefusalRecoveryTasks.delete(key);
+				steerRefusalRecoveryControllers.delete(key);
+			});
+		};
 		const scheduleSkillRecovery = (
 			correlation: InvocationCorrelation,
 			failureIntent?: { code: string; message: string; providerDiagnostic?: ProviderDiagnostic },
@@ -8331,6 +8404,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			// threaded from the owning session (NOT on the public context).
 			options.askEphemeralQuestion,
 			() => pending.map(entry => entry.connectionId),
+			scheduleSteerRefusalRecovery,
 		);
 		// The person at this terminal did not stop the turn, so say who did.
 		const attributeOperatorTerminalAbort = createOperatorTerminalAbortAttribution(message =>
@@ -8491,6 +8565,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 							!owner.lifecycleTasks.size &&
 							!hasQueuedTerminalRecovery(owner) &&
 							!skillRecoveryTasks.size &&
+							!steerRefusalRecoveryTasks.size &&
 							!inFlightGateResolutions.size &&
 							!ambiguousLifecycleIdentities.has(sessionIdentity),
 						fence() {
@@ -9096,6 +9171,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		if (cancelSkillRecovery) {
 			for (const controller of skillRecoveryControllers.values()) controller.abort();
 			for (const controller of skillTerminalRecoveryControllers.values()) controller.abort();
+			for (const controller of steerRefusalRecoveryControllers.values()) controller.abort();
 		}
 		activePromptOwnerHolder.connectionIds = undefined;
 		activePromptOwnerHolder.lifecycleEpoch = undefined;

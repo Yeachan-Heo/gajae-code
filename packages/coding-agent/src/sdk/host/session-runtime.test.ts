@@ -9037,6 +9037,75 @@ test("SDK turn.steer accepted while no run is live terminalizes a refused own-ru
 	}
 });
 
+test("SDK turn.steer retains a supervised retry owner for a failed refused-run persistence write", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-steer-refusal-retry-"));
+	const clientRef = "steer-refusal-retry";
+	let harness: InvocationHarness | undefined;
+	const durableAttempts: Array<{
+		type?: string;
+		commandId?: string;
+		turnId?: string;
+		outcome: "rejected" | "committed";
+	}> = [];
+	let callbackInvocations = 0;
+	try {
+		harness = await invocationHarness("steer-refusal-retry", cwd, {
+			persistInterceptor: () => {},
+			agentFailedWriteFailures: 1,
+			onDurableAttempt: attempt => durableAttempts.push(attempt),
+			sendUserMessage: async (_content, options) => {
+				options?.onQueuedPromoted?.({ startsOwnRun: true });
+				setTimeout(() => {
+					const refusal = Object.assign(new Error(MODEL_UNAVAILABLE_RECOVERY_MESSAGE), {
+						code: MODEL_UNAVAILABLE_CODE,
+					});
+					markLocalModelRefusal(refusal);
+					callbackInvocations += 1;
+					options?.onQueuedRunStartFailed?.({ disposition: "not-started", error: refusal });
+					// A duplicate callback while the refusal write is still pending must not
+					// publish a second terminal or start a competing persistence owner.
+					callbackInvocations += 1;
+					options?.onQueuedRunStartFailed?.({ disposition: "not-started", error: refusal });
+				}, 0);
+				return "completed";
+			},
+		});
+
+		const response = await harness.control("turn.steer", { text: "refused steer", clientRef });
+		expect(response.ok).toBe(true);
+		expect(response.result).toMatchObject({ status: "accepted" });
+		const correlation = { commandId: response.result?.commandId, turnId: response.result?.turnId };
+
+		let steerStatus: Record<string, unknown> | undefined;
+		for (let attempt = 0; attempt < 200 && steerStatus === undefined; attempt += 1) {
+			const frame = await harness.query("turn.steer_status", { clientRef });
+			const result = frame.result as Record<string, unknown> | undefined;
+			if (result?.status === "rejected") steerStatus = result;
+			else await Bun.sleep(10);
+		}
+		expect(callbackInvocations).toBe(2);
+		expect(steerStatus).toMatchObject({
+			status: "rejected",
+			error: { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE },
+		});
+		const refusalAttempts = durableAttempts.filter(
+			attempt => attempt.type === "agent_failed" && attempt.commandId === correlation.commandId,
+		);
+		expect(refusalAttempts.some(attempt => attempt.outcome === "rejected")).toBe(true);
+		expect(refusalAttempts.some(attempt => attempt.outcome === "committed")).toBe(true);
+		const correlated = () =>
+			harness!.broadcasts.filter(frame => {
+				const payload = frame.payload as { commandId?: string; turnId?: string } | undefined;
+				return payload?.commandId === correlation.commandId && payload?.turnId === correlation.turnId;
+			});
+		expect(correlated().filter(frame => frame.kind === "agent_failed")).toHaveLength(1);
+		expect(correlated().filter(frame => frame.kind === "agent_end")).toHaveLength(1);
+	} finally {
+		if (harness) await harness.stop();
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
 test("SDK turn.steer preserves its expected run token and propagates a stale-run rejection", async () => {
 	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-turn-steer-run-token-"));
 	const staleToken = "ended-command:ended-turn";

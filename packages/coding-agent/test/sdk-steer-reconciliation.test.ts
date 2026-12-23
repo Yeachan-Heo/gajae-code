@@ -8,6 +8,12 @@ import {
 	type ReconciliationStore,
 	settleProcessRestart,
 } from "../src/sdk/bus/reconciliation-store";
+import {
+	isLocalModelRefusal,
+	MODEL_UNAVAILABLE_CODE,
+	MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+	markLocalModelRefusal,
+} from "../src/setup/model-onboarding-guidance";
 
 class MemoryStore implements ReconciliationStore {
 	readonly path = null;
@@ -94,6 +100,24 @@ describe("SDK steer reconciliation", () => {
 			error: { code: "process_restart_uncertain" },
 		});
 		expect(reader.lookupSteer("missing")).toEqual({ clientRef: "missing", status: "unknown" });
+	});
+
+	test("restart recovery preserves a persisted refusal as a known rejection", async () => {
+		const store = new MemoryStore();
+		const writer = createKindAwareReconciliation({ store, now: () => 10 });
+		await writer.reserveSteer("refused", "body");
+		await writer.settleSteer("refused", "accepted");
+		const refusal = Object.assign(new Error("provider detail"), { code: MODEL_UNAVAILABLE_CODE });
+		markLocalModelRefusal(refusal);
+		await writer.refuseSteer("refused", refusal);
+		const reader = createKindAwareReconciliation({ store, now: () => 20 });
+		await reader.hydrateFromStore();
+		const result = reader.lookupSteer("refused");
+		expect(result).toMatchObject({
+			status: "rejected",
+			error: { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE },
+		});
+		expect(isLocalModelRefusal((result as { error?: unknown }).error)).toBe(true);
 	});
 
 	test("retains live and settled steers until oldest-terminal-first capacity eviction", async () => {

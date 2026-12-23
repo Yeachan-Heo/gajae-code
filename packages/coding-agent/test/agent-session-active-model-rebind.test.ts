@@ -1649,6 +1649,91 @@ describe("AgentSession active model rebind after a provider configuration change
 			expect(a.hits.count).toBe(0);
 			expect(b.hits.count).toBe(0);
 		});
+
+		it("holds a provider-setup catalog commit until an in-flight /btw provider attempt settles", async () => {
+			const hits = { count: 0 };
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const server = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				async fetch() {
+					hits.count++;
+					started.resolve();
+					await release.promise;
+					return providerSse(modelId, "side ok", 1);
+				},
+			});
+			servers.push(server);
+			const aUrl = `http://127.0.0.1:${server.port}/v1`;
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(aUrl);
+			const scope = session.createBtwConversationScope("Answer the side question.");
+			const asking = session.runEphemeralTurn({ purpose: "btw", turn: { question: "side?", scope } });
+			try {
+				await started.promise;
+				await Bun.write(modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+				let committed = false;
+				const committing = registry.refresh("offline", undefined, Promise.resolve()).then(() => {
+					committed = true;
+				});
+				expect(registry.hasPendingSavedModelCommit()).toBe(true);
+				await Bun.sleep(20);
+				expect(committed).toBe(false);
+				expect(registry.find(provider, modelId)?.baseUrl).toBe(aUrl);
+				release.resolve();
+				await expect(asking).resolves.toMatchObject({ replyText: "side ok" });
+				await committing;
+				expect(committed).toBe(true);
+				expect(hits.count).toBe(1);
+				expect(b.hits.count).toBe(0);
+			} finally {
+				release.resolve();
+				await asking.catch(() => undefined);
+			}
+		});
+
+		it("holds a provider-setup catalog commit until an in-flight background ephemeral attempt settles", async () => {
+			const hits = { count: 0 };
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const server = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				async fetch() {
+					hits.count++;
+					started.resolve();
+					await release.promise;
+					return providerSse(modelId, "ephemeral ok", 1);
+				},
+			});
+			servers.push(server);
+			const aUrl = `http://127.0.0.1:${server.port}/v1`;
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(aUrl);
+			const asking = session.runEphemeralTurn({ promptText: "side?", ircRosterClaim: null });
+			try {
+				await started.promise;
+				await Bun.write(modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+				let committed = false;
+				const committing = registry.refresh("offline", undefined, Promise.resolve()).then(() => {
+					committed = true;
+				});
+				expect(registry.hasPendingSavedModelCommit()).toBe(true);
+				await Bun.sleep(20);
+				expect(committed).toBe(false);
+				expect(registry.find(provider, modelId)?.baseUrl).toBe(aUrl);
+				release.resolve();
+				await expect(asking).resolves.toMatchObject({ replyText: "ephemeral ok" });
+				await committing;
+				expect(committed).toBe(true);
+				expect(hits.count).toBe(1);
+				expect(b.hits.count).toBe(0);
+			} finally {
+				release.resolve();
+				await asking.catch(() => undefined);
+			}
+		});
 	});
 
 	it("rebinds a row the registry issued even when a refresh replaced it before installation", async () => {
@@ -1820,7 +1905,12 @@ describe("AgentSession active model rebind after a provider configuration change
 	});
 
 	/** Dispatches `sdkId` against `surface` and checks it publishes the typed, endpoint-free refusal. */
-	async function expectControlRefusal(sdkId: string, surface: Partial<ControlSurface>, input: Record<string, string>) {
+	async function expectControlRefusal(
+		sdkId: string,
+		surface: Partial<ControlSurface>,
+		input: Record<string, string>,
+		message = unavailableMessage,
+	) {
 		const row = OPERATIONS.find(operation => operation.sdkId === sdkId);
 		if (!row) throw new Error(`Expected a ${sdkId} operation row`);
 
@@ -1830,7 +1920,7 @@ describe("AgentSession active model rebind after a provider configuration change
 			input,
 		});
 
-		expect(response).toMatchObject({ ok: false, error: { code: "model_unavailable", message: unavailableMessage } });
+		expect(response).toMatchObject({ ok: false, error: { code: "model_unavailable", message } });
 		expect(JSON.stringify(response)).not.toContain(endpointA);
 		expect(JSON.stringify(response)).not.toContain(endpointB);
 	}
@@ -1926,6 +2016,7 @@ describe("AgentSession active model rebind after a provider configuration change
 				}),
 			},
 			{ question: "side?" },
+			MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
 		);
 		expect(requests).toEqual([]);
 	});

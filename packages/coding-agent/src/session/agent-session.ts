@@ -38373,6 +38373,7 @@ export class AgentSession {
 		const prependMessagesValid = () => rosterClaimIsCurrent() && args.prependMessagesValid?.() !== false;
 		const rosterMessage = !callerOwnsRosterClaim && rosterClaimIsCurrent() ? rosterClaim?.message : undefined;
 		let sideAttempt: { scope: AttemptScope; dispose: () => void } | undefined;
+		let releaseProviderDispatch: (() => void) | undefined;
 		try {
 			const model = args.maintenanceCall ? this.#getMaintenanceModel() : this.model;
 			if (!model) throw new Error("No active model on session");
@@ -38434,7 +38435,10 @@ export class AgentSession {
 			args.signal?.throwIfAborted();
 			let replyText = "";
 			this.#assertSessionAdmissionOpen();
-			this.#assertCapturedModelCurrent(model);
+			// Hold the provider-dispatch lease from admission across adapter setup and the actual
+			// request attempt, so a provider-setup commit cannot publish a replacement while this
+			// captured model's endpoint is still being initialized or used.
+			releaseProviderDispatch = this.#beginProviderDispatch(model);
 			let assistantMessage: AssistantMessage | undefined;
 			for await (const event of streamSimple(
 				model,
@@ -38463,6 +38467,7 @@ export class AgentSession {
 			}
 			return { replyText: replyText.trim(), assistantMessage, snapshotClearRootId: snapshot.clearRootId };
 		} finally {
+			releaseProviderDispatch?.();
 			if (sideAttempt) {
 				sideAttempt.dispose();
 				this.#attemptRecordStore.retire(sideAttempt.scope);
@@ -38598,7 +38603,11 @@ export class AgentSession {
 		// Side-owned provider state: never the main session's map, closed and cleared when the turn settles.
 		const providerSessionState = new Map<string, ProviderSessionState>();
 		// Every provider attempt (prefix and projected) keeps its real next() owner for the settlement join.
-		const attempts: { iterator: AsyncIterator<AssistantMessageEvent>; consumption: Promise<BtwAttemptEnd> }[] = [];
+		const attempts: {
+			iterator: AsyncIterator<AssistantMessageEvent>;
+			consumption: Promise<BtwAttemptEnd>;
+			releaseProviderDispatch?: () => void;
+		}[] = [];
 		const contexts: Context[] = [];
 		let replyText = "";
 		let completed = false;
@@ -38654,12 +38663,20 @@ export class AgentSession {
 		};
 		const runAttempt = (context: Context, options: SimpleStreamOptions): Promise<BtwAttemptEnd> => {
 			requestSignal.throwIfAborted();
-			this.#assertCapturedModelCurrent(model);
-			const scoped = withAcpWorkspace(scope.model, options, this.sessionManager);
-			const iterator = streamSimple(scope.model, context, scoped)[Symbol.asyncIterator]();
-			const consumption = consume(iterator);
-			attempts.push({ iterator, consumption });
-			return awaitEphemeralAbort(consumption, requestSignal);
+			// Hold the registry dispatch lease from admission through adapter setup and the actual
+			// request attempt. The optional onProviderDispatch callback is not invoked by every
+			// supported adapter, so it cannot be the only boundary guarding a superseded endpoint.
+			const releaseProviderDispatch = this.#beginProviderDispatch(model);
+			try {
+				const scoped = withAcpWorkspace(scope.model, options, this.sessionManager);
+				const iterator = streamSimple(scope.model, context, scoped)[Symbol.asyncIterator]();
+				const consumption = consume(iterator);
+				attempts.push({ iterator, consumption, releaseProviderDispatch });
+				return awaitEphemeralAbort(consumption, requestSignal);
+			} catch (error) {
+				releaseProviderDispatch?.();
+				throw error;
+			}
 		};
 		const runProjected = async (): Promise<void> => {
 			requestSignal.throwIfAborted();
@@ -38792,25 +38809,30 @@ export class AgentSession {
 			if (scope.systemPrompt.length === 0) this.#btwPrefixScopes.delete(scope);
 			// Retain next() and return() separately from their bounded public join. Attempt authority and the
 			// side provider state are retired only when every attempt's real iterator work settles.
-			const consumptions = attempts.map(attempt => attempt.consumption);
-			const returns = attempts.map(attempt => Promise.resolve().then(() => attempt.iterator.return?.()));
-			const cleanup = Promise.all([Promise.allSettled(consumptions), Promise.allSettled(returns)]).then(
-				([, results]) => {
-					try {
-						const failures = results.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
-						if (failures.length > 0) {
-							throw new BtwTurnCleanupError(
-								"The /btw provider iterator could not be closed; effects are unknown.",
-								{ cause: failures.length === 1 ? failures[0] : new AggregateError(failures) },
-							);
-						}
-					} finally {
-						this.#closeProviderSessionMap(providerSessionState, "/btw");
-						sideAttempt.dispose();
-						this.#attemptRecordStore.retire(sideAttempt.scope);
+			const attemptSettlements = attempts.map(attempt => {
+				const returned = Promise.resolve().then(() => attempt.iterator.return?.());
+				return Promise.allSettled([attempt.consumption, returned]).finally(() => {
+					attempt.releaseProviderDispatch?.();
+				});
+			});
+			const cleanup = Promise.all(attemptSettlements).then(settledAttempts => {
+				try {
+					const failures = settledAttempts.flatMap(settled => {
+						const returned = settled[1];
+						return returned.status === "rejected" ? [returned.reason] : [];
+					});
+					if (failures.length > 0) {
+						throw new BtwTurnCleanupError(
+							"The /btw provider iterator could not be closed; effects are unknown.",
+							{ cause: failures.length === 1 ? failures[0] : new AggregateError(failures) },
+						);
 					}
-				},
-			);
+				} finally {
+					this.#closeProviderSessionMap(providerSessionState, "/btw");
+					sideAttempt.dispose();
+					this.#attemptRecordStore.retire(sideAttempt.scope);
+				}
+			});
 			this.#retainBtwTurn(cleanup, true);
 			await awaitBtwSettlement(cleanup);
 		}
