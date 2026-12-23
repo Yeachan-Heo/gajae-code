@@ -10,7 +10,7 @@ import {
 } from "@gajae-code/utils";
 import { findRepoRoot } from "../capability/fs";
 import { skillCapability } from "../capability/skill";
-import type { SourceMeta } from "../capability/types";
+import type { LoadResultRefusal, SourceMeta } from "../capability/types";
 import type { SkillsSettings } from "../config/settings";
 import {
 	resolveRefuseInstallLoadersPolicy,
@@ -69,6 +69,8 @@ export interface SkillWarning {
 export interface LoadSkillsResult {
 	skills: Skill[];
 	warnings: SkillWarning[];
+	/** Structured refusals (for example install-loader tripwire) explaining absent skills. */
+	refusals?: LoadResultRefusal[];
 }
 
 let activeSkills: readonly Skill[] = [];
@@ -130,6 +132,7 @@ export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Prom
 			_source: capSkill._source,
 		})),
 		warnings: (result.warnings ?? []).map(message => ({ skillPath: options.dir, message })),
+		...(result.refusals && result.refusals.length > 0 ? { refusals: result.refusals } : {}),
 	};
 }
 
@@ -421,6 +424,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 	);
 
 	const allCustomSkills: Array<{ skill: Skill; path: string }> = [];
+	const customRefusals: LoadResultRefusal[] = [];
 	for (const { expandedDir, scanResult } of customDirectoryResults) {
 		for (const capSkill of scanResult.items) {
 			if (disabledSkillNames.has(capSkill.name)) continue;
@@ -442,6 +446,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 			});
 		}
 		collisionWarnings.push(...(scanResult.warnings ?? []).map(message => ({ skillPath: expandedDir, message })));
+		customRefusals.push(...(scanResult.refusals ?? []));
 	}
 
 	const customRealPaths = await Promise.all(
@@ -476,6 +481,17 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 	// Deterministic ordering for prompt stability (case-insensitive, then exact name, then path).
 	skills.sort((a, b) => compareSkillOrder(a.name, a.filePath, b.name, b.filePath));
 
+	const refusals = [
+		...providerResults
+			.flatMap(({ result }) => result.refusals ?? [])
+			.filter(refusal => {
+				if (refusal.level === "project") return projectTrusted;
+				if (refusal.level === "user") return userTrusted;
+				return false;
+			}),
+		...customRefusals,
+	];
+
 	return {
 		skills,
 		warnings: [
@@ -484,6 +500,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 			),
 			...collisionWarnings,
 		],
+		...(refusals.length > 0 ? { refusals } : {}),
 	};
 }
 

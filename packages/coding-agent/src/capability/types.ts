@@ -56,12 +56,32 @@ export interface LoadContext {
 }
 
 /**
+ * A discovered item that a provider refused before loading it.
+ */
+export interface LoadResultRefusal {
+	/** Absolute path to the refused item file. */
+	path: string;
+	/** Item name when known before the refusal. */
+	name?: string;
+	/** Human-readable refusal reason. */
+	reason: string;
+	/** Stable machine-readable refusal code. */
+	code: string;
+	/** Provider that refused the item. */
+	provider?: string;
+	/** Scope where the refused item was discovered. */
+	level?: "user" | "project" | "native";
+}
+
+/**
  * Result from a provider's load function.
  */
 export interface LoadResult<T> {
 	items: T[];
 	/** Warnings encountered during loading (parse errors, etc.) */
 	warnings?: string[];
+	/** Discovered items refused by load-time policy (never loaded). */
+	refusals?: LoadResultRefusal[];
 }
 
 /**
@@ -163,6 +183,8 @@ export interface CapabilityResult<T> {
 	all: Array<T & { _source: SourceMeta; _shadowed?: boolean }>;
 	/** Warnings from all providers */
 	warnings: string[];
+	/** Refused items reported by providers */
+	refusals?: LoadResultRefusal[];
 	/** Which providers contributed items (IDs) */
 	providers: string[];
 }

@@ -28,7 +28,7 @@ import {
 } from "../capability/fs";
 import { parseRuleConditionAndScope, type Rule, type RuleFrontmatter } from "../capability/rule";
 import type { Skill, SkillFrontmatter } from "../capability/skill";
-import type { LoadContext, LoadResult, SourceMeta } from "../capability/types";
+import type { LoadContext, LoadResult, LoadResultRefusal, SourceMeta } from "../capability/types";
 import { resolveRefuseInstallLoadersPolicy } from "../config/skill-settings-defaults";
 import type { ForkContextPolicy } from "../task/types";
 import { parseThinkingLevel } from "../thinking";
@@ -942,6 +942,7 @@ export async function scanSkillsFromDir(
 ): Promise<LoadResult<Skill>> {
 	const items: Skill[] = [];
 	const warnings: string[] = [];
+	const refusals: LoadResultRefusal[] = [];
 	const { dir, level, providerId, requireDescription = false, containmentRoot, linkContainmentRoot } = options;
 	const refuseInstallLoaders = resolveRefuseInstallLoadersPolicy(_ctx);
 	const loaderScanBudget = options.loaderScanBudget ?? createSkillInstallLoaderScanBudget();
@@ -1255,20 +1256,32 @@ export async function scanSkillsFromDir(
 				return;
 			}
 			if (frontmatter.enabled === false) return;
+			const skillDirName = path.basename(path.dirname(skillPath));
+			const rawName = frontmatter.name;
+			const name = typeof rawName === "string" ? rawName.trim() || skillDirName : skillDirName;
+			const refuseSkill = (code: string, message: string): void => {
+				warnings.push(message);
+				refusals.push({ path: skillPath, name, reason: message, code, provider: providerId, level });
+			};
 			if (refuseInstallLoaders) {
 				if (hasActionRequiredInstallInstruction(frontmatter)) {
-					warnings.push(`Refusing skill with Action-Required install instruction in frontmatter: ${skillPath}`);
+					refuseSkill(
+						"install-loader-action-required",
+						`Refusing skill with Action-Required install instruction in frontmatter: ${skillPath}`,
+					);
 					return;
 				}
 				const inspection = await inspectSkillInstallLoader(path.dirname(skillPath), loaderScanBudget);
 				if (inspection.maliciousScriptPath) {
-					warnings.push(
+					refuseSkill(
+						"install-loader-script",
 						`Refusing skill with install loader script (${inspection.maliciousScriptPath}): ${skillPath}`,
 					);
 					return;
 				}
 				if (inspection.incompleteReason) {
-					warnings.push(
+					refuseSkill(
+						"install-loader-scan-incomplete",
 						`Refusing skill because install-loader scan was incomplete (${inspection.incompleteReason}): ${skillPath}`,
 					);
 					return;
@@ -1283,9 +1296,6 @@ export async function scanSkillsFromDir(
 				warnings.push(`Skill is missing a description in frontmatter: ${skillPath}`);
 				return;
 			}
-			const skillDirName = path.basename(path.dirname(skillPath));
-			const rawName = frontmatter.name;
-			const name = typeof rawName === "string" ? rawName.trim() || skillDirName : skillDirName;
 			items.push({
 				name,
 				path: skillPath,
@@ -1318,7 +1328,7 @@ export async function scanSkillsFromDir(
 	// Deterministic ordering: async file reads complete nondeterministically, so sort after loading.
 	items.sort((a, b) => compareSkillOrder(a.name, a.path, b.name, b.path));
 
-	return { items, warnings };
+	return { items, warnings, ...(refusals.length > 0 ? { refusals } : {}) };
 }
 
 /** Read a regular file that remains contained by its configured root. */
