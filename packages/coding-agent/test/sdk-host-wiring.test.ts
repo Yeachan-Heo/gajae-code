@@ -3863,9 +3863,17 @@ test("bus btw.ask forwards caller exchanges to the session runner and advertises
 		const endpoint = await Bun.file(endpointFile).json();
 		client = await SdkClient.connect(endpoint.url, endpoint.token);
 		const capabilities = await client.query("runtime.capabilities", {});
-		const advertised = (capabilities as unknown as { page?: { items?: Array<{ btwAskExchangesVersion?: number }> } })
-			.page?.items?.[0];
+		const advertised = (
+			capabilities as unknown as {
+				page?: { items?: Array<{ btwAskExchangesVersion?: number; humanGoalStopVersion?: number }> };
+			}
+		).page?.items?.[0];
 		expect(advertised?.btwAskExchangesVersion).toBe(1);
+		expect(advertised?.humanGoalStopVersion).toBe(1);
+		await expect(client.control("mode.goal.operate", { op: "drop", force: true })).rejects.toMatchObject({
+			code: "invalid_input",
+			message: "Confirm /goal drop --force in the owning terminal instead.",
+		});
 		const result = await client.control("btw.ask", {
 			question: "follow-up",
 			exchanges: [{ question: "earlier", reply: "earlier reply" }],

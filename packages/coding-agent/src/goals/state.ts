@@ -25,6 +25,23 @@ export function isOrdinaryGoalOperation(value: unknown): value is OrdinaryGoalOp
 	return typeof value === "string" && (ORDINARY_GOAL_OPERATIONS as readonly string[]).includes(value);
 }
 
+export interface GoalOperateInputError {
+	code: "invalid_input";
+	message: string;
+}
+
+export function validateOrdinaryGoalOperateInput(input: Record<string, unknown>): GoalOperateInputError | undefined {
+	if (Object.hasOwn(input, "force"))
+		return { code: "invalid_input", message: "Confirm /goal drop --force in the owning terminal instead." };
+	if (Object.keys(input).some(key => key !== "op" && key !== "objective"))
+		return { code: "invalid_input", message: "mode.goal.operate accepts only ordinary op and objective fields." };
+	if (!isOrdinaryGoalOperation(input.op))
+		return { code: "invalid_input", message: "mode.goal.operate requires a supported op." };
+	if (input.objective !== undefined && typeof input.objective !== "string")
+		return { code: "invalid_input", message: "mode.goal.operate objective must be a string." };
+	return undefined;
+}
+
 export interface GoalModeState {
 	enabled: boolean;
 	mode: "active" | "exiting";

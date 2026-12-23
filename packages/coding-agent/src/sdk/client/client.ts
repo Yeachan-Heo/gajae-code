@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { validateOrdinaryGoalOperateInput } from "../../goals/state";
 import { SECURE_LOCAL_PROOF_FIELD, secureLocalFrameOperation } from "../secure-local-controls";
 import { lifecycleFingerprint } from "./lifecycle-fingerprint";
 
@@ -438,6 +439,10 @@ export class SdkClient {
 		input: Record<string, unknown> = {},
 		options: SdkRequestOptions = {},
 	): Promise<unknown> {
+		if (operation === "mode.goal.operate") {
+			const invalid = validateOrdinaryGoalOperateInput(input);
+			if (invalid) throw new SdkClientError(invalid.code, invalid.message);
+		}
 		return await this.#request(
 			{
 				type: "control_request",

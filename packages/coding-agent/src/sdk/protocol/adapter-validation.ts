@@ -1,4 +1,4 @@
-import { isOrdinaryGoalOperation } from "../../goals/state";
+import { validateOrdinaryGoalOperateInput } from "../../goals/state";
 import { MAX_STAGED_PROMPT_IMAGES } from "../../utils/image-limits";
 
 const RELOAD_COMPONENTS = new Set(["config", "models", "skills", "extensions", "tools"]);
@@ -144,14 +144,8 @@ export function validateAdapterControl(
 		}
 	}
 	if (operation === "mode.goal.operate") {
-		if (Object.hasOwn(input, "force"))
-			return { code: "invalid_input", message: "Confirm /goal drop --force in the owning terminal instead." };
-		if (Object.keys(input).some(key => key !== "op" && key !== "objective"))
-			return { code: "invalid_input", message: "mode.goal.operate accepts only ordinary op and objective fields." };
-		if (!isOrdinaryGoalOperation(input.op))
-			return { code: "invalid_input", message: "mode.goal.operate requires a supported op." };
-		if (input.objective !== undefined && typeof input.objective !== "string")
-			return { code: "invalid_input", message: "mode.goal.operate objective must be a string." };
+		const goalError = validateOrdinaryGoalOperateInput(input);
+		if (goalError) return goalError;
 	}
 	if (
 		operation === "service_tier.set" &&
