@@ -590,6 +590,23 @@ describe("Historical rebuild settles provider-resolved tool calls from persisted
 		});
 	}
 
+	for (const status of ["in_progress", undefined]) {
+		it(`does not infer completion from persisted ACP status ${status}`, () => {
+			const message = makeMessage();
+			message.api = "devin-acp";
+			message.content = [
+				{
+					type: "toolCall",
+					id: "remote",
+					name: "bash",
+					arguments: { command: "printf pending", _acp: { toolCallId: "remote", status } },
+				},
+			];
+			const { toolComponent } = renderHistoricalAssistant(message);
+			expect(toolComponent?.isTranscriptSettled()).toBe(false);
+		});
+	}
+
 	it("leaves an ordinary JSON-restored local bash call pending", () => {
 		const command = "printf RESTORED-LOCAL";
 		const restored = JSON.parse(

@@ -853,15 +853,17 @@ export class UiHelpers {
 					// Symbols are not persisted. Only recognize a recorded ACP annotation
 					// on its originating API and matching call, never on a local tool.
 					const acp = content.arguments?._acp;
-					const providerOwned =
+					const interrupted = message.stopReason === "aborted" || message.stopReason === "error";
+					const providerSettled =
 						isProviderResolvedToolCall(content) ||
 						((message.api === "devin-acp" || message.api === "antigravity-acp") &&
 							acp !== null &&
 							typeof acp === "object" &&
 							"toolCallId" in acp &&
-							acp.toolCallId === content.id);
+							acp.toolCallId === content.id &&
+							(interrupted || ("status" in acp && (acp.status === "completed" || acp.status === "failed"))));
 					if (
-						!providerOwned &&
+						!providerSettled &&
 						content.name === "read" &&
 						readArgsHaveTarget(content.arguments) &&
 						!readArgsTargetInternalUrl(content.arguments)
@@ -915,12 +917,8 @@ export class UiHelpers {
 					component.setExpanded(this.ctx.toolOutputExpanded);
 					addChatChild(this.ctx, component);
 
-					if (providerOwned) {
-						component.updateResult(
-							providerToolDisplayResult(acp, message.stopReason === "aborted" || message.stopReason === "error"),
-							false,
-							content.id,
-						);
+					if (providerSettled) {
+						component.updateResult(providerToolDisplayResult(acp, interrupted), false, content.id);
 					} else if (hasErrorStop && errorMessage) {
 						component.updateResult(
 							{ content: [{ type: "text", text: errorMessage }], isError: true },
