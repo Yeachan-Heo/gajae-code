@@ -1370,6 +1370,93 @@ after=keep`;
 		for (const secret of ["first", "nested", "QWERTYopaqueTAIL"]) expect(contents).not.toContain(secret);
 	});
 
+	it("persists masked odd-backslash nested assignments and balanced stack quotes", async () => {
+		const backslash = "\\";
+		for (const newline of ["\n", "\r\n"]) {
+			for (const nestedLine of [
+				`token=${backslash}"inner${backslash}"`,
+				`stack ${backslash}"literal${backslash}"`,
+			]) {
+				const openTarget = tempCrashLog();
+				const openMessage = [`password=${backslash}"first`, nestedLine, "opaque-tail"].join(newline);
+				expect(recordFatalCrash("Uncaught Exception", new Error(openMessage), { path: openTarget })).toBe(
+					openTarget,
+				);
+				const openContents = await Bun.file(openTarget).text();
+				expect(openContents).toContain("«redacted»");
+				for (const secret of ["first", "inner", "literal", "opaque-tail"]) {
+					expect(openContents).not.toContain(secret);
+				}
+
+				const closedTarget = tempCrashLog();
+				const closedMessage = [
+					`password=${backslash}"first`,
+					nestedLine,
+					`opaque-tail${backslash}"`,
+					"after=diagnostic-keep",
+				].join(newline);
+				const closedError = new Error(closedMessage);
+				closedError.stack = [`Error: ${closedMessage}`, "    at realFrame (app.ts:9:1)"].join(newline);
+				expect(recordFatalCrash("Uncaught Exception", closedError, { path: closedTarget })).toBe(closedTarget);
+				const closedContents = await Bun.file(closedTarget).text();
+				expect(closedContents).toContain("after=diagnostic-keep");
+				expect(closedContents).toContain("    at realFrame (app.ts:9:1)");
+				for (const secret of ["first", "inner", "literal", "opaque-tail"]) {
+					expect(closedContents).not.toContain(secret);
+				}
+			}
+		}
+	});
+
+	it("persists single-line masks for even-backslash openers with unmatched interior quotes", async () => {
+		const backslash = "\\";
+		const evenBackslash = backslash.repeat(2);
+		for (const key of ["password", "api_key", "userPassword", "userApiKey"]) {
+			for (const quote of ['"', "'", "`"]) {
+				const target = tempCrashLog();
+				const message = `${key}=${evenBackslash}${quote}first${backslash}${quote} opaque-tail`;
+				const error = new Error(message);
+				error.stack = `Error: ${message}`;
+				expect(recordFatalCrash("Uncaught Exception", error, { path: target })).toBe(target);
+				const contents = await Bun.file(target).text();
+				expect(contents).toContain(`${key}=${evenBackslash}${quote}«redacted»`);
+				expect(contents).not.toContain("first");
+				expect(contents).not.toContain("opaque-tail");
+			}
+		}
+	});
+
+	it("persists masked balanced stack literals on continuation lines through external close", async () => {
+		const backslash = "\\";
+		for (const newline of ["\n", "\r\n"]) {
+			const openTarget = tempCrashLog();
+			const openMessage = ['password="outer', `at " literal"${backslash}`, "opaque-tail"].join(newline);
+			expect(recordFatalCrash("Uncaught Exception", new Error(openMessage), { path: openTarget })).toBe(openTarget);
+			const openContents = await Bun.file(openTarget).text();
+			expect(openContents).toContain("«redacted»");
+			for (const secret of ["outer", "literal", "opaque-tail"]) {
+				expect(openContents).not.toContain(secret);
+			}
+
+			const closedTarget = tempCrashLog();
+			const closedMessage = [
+				'password="outer',
+				`at " literal"${backslash}`,
+				'opaque-tail"',
+				"after=diagnostic-keep",
+			].join(newline);
+			const closedError = new Error(closedMessage);
+			closedError.stack = [`Error: ${closedMessage}`, "    at realFrame (app.ts:9:1)"].join(newline);
+			expect(recordFatalCrash("Uncaught Exception", closedError, { path: closedTarget })).toBe(closedTarget);
+			const closedContents = await Bun.file(closedTarget).text();
+			expect(closedContents).toContain("after=diagnostic-keep");
+			expect(closedContents).toContain("    at realFrame (app.ts:9:1)");
+			for (const secret of ["outer", "literal", "opaque-tail"]) {
+				expect(closedContents).not.toContain(secret);
+			}
+		}
+	});
+
 	it("keeps opaque generic field continuations masked in unterminated credentials", async () => {
 		for (const input of [
 			'password="first-line\nDiagnostic: opaque-secret',

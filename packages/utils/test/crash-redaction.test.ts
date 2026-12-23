@@ -1,6 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import { redactCrashSecrets, redactCrashSecretsPreservingLines, redactCrashSecretsV1 } from "../src/crash-redaction";
-import { redactCrashSecretsV1 as redactCrashSecretsV1Frozen } from "../src/crash-redaction-v3";
+import { redactCrashSecrets as redactCrashSecretsV2Frozen } from "../src/crash-redaction-v2";
+import {
+	redactCrashSecretsV1 as redactCrashSecretsV1Frozen,
+	redactCrashSecrets as redactCrashSecretsV3Frozen,
+} from "../src/crash-redaction-v3";
+import { redactCrashSecrets as redactCrashSecretsV4Frozen } from "../src/crash-redaction-v4";
 
 const REFERENCE_BARE_AWS_SECRET_KEY_PATTERN =
 	/(?<![A-Za-z0-9/+])(?=[A-Za-z0-9/+]{0,39}[/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])/g;
@@ -282,6 +287,81 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 
 				const unclosedEvenOpener = String.raw`password=\\"first${newline}after=opaque-secret`;
 				expect(redact(unclosedEvenOpener).split(/\r?\n/)).toEqual([String.raw`password=\\"${redacted}`, redacted]);
+			}
+		}
+	});
+
+	it("masks odd-backslash nested assignments and balanced stack quotes through external close", () => {
+		const redacted = "«redacted»";
+		const backslash = "\\";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				for (const nestedLine of [
+					`token=${backslash}"inner${backslash}"`,
+					`stack ${backslash}"literal${backslash}"`,
+				]) {
+					const open = [`password=${backslash}"first`, nestedLine, "opaque-tail"].join(newline);
+					expect(redact(open)).toBe([`password=${backslash}"${redacted}`, redacted, redacted].join(newline));
+
+					const closed = [
+						`password=${backslash}"first`,
+						nestedLine,
+						`opaque-tail${backslash}"`,
+						"after=diagnostic-keep",
+					].join(newline);
+					expect(redact(closed)).toBe(
+						[
+							`password=${backslash}"${redacted}`,
+							redacted,
+							`${redacted}${backslash}"`,
+							"after=diagnostic-keep",
+						].join(newline),
+					);
+				}
+			}
+		}
+	});
+
+	it("masks even-backslash openers with unmatched interior quotes at EOF without a newline", () => {
+		const redacted = "«redacted»";
+		const backslash = "\\";
+		const evenBackslash = backslash.repeat(2);
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const key of ["password", "api_key", "userPassword", "userApiKey"]) {
+				for (const quote of ['"', "'", "`"]) {
+					const input = `${key}=${evenBackslash}${quote}first${backslash}${quote} opaque-tail`;
+					const expected = `${key}=${evenBackslash}${quote}${redacted}`;
+					expect(redact(input)).toBe(expected);
+					expect(redact(input)).not.toContain("opaque-tail");
+
+					const legacy = `${key}=${evenBackslash}${quote}${redacted}${backslash}${quote} opaque-tail`;
+					expect(redactCrashSecretsV1(input)).toBe(legacy);
+					expect(redactCrashSecretsV1(input)).toBe(redactCrashSecretsV1Frozen(input));
+					expect(redactCrashSecretsV2Frozen(input)).toBe(legacy);
+					expect(redactCrashSecretsV3Frozen(input)).toBe(legacy);
+					expect(redactCrashSecretsV4Frozen(input)).toBe(legacy);
+				}
+			}
+		}
+	});
+
+	it("keeps balanced stack literals on continuation lines from closing quotes", () => {
+		const redacted = "«redacted»";
+		const backslash = "\\";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const open = ['password="outer', `at " literal"${backslash}`, "opaque-tail"].join(newline);
+				expect(redact(open)).toBe(['password="«redacted»', redacted, redacted].join(newline));
+
+				const closed = [
+					'password="outer',
+					`at " literal"${backslash}`,
+					'opaque-tail"',
+					"after=diagnostic-keep",
+				].join(newline);
+				expect(redact(closed)).toBe(
+					['password="«redacted»', redacted, `${redacted}"`, "after=diagnostic-keep"].join(newline),
+				);
 			}
 		}
 	});

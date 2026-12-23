@@ -693,6 +693,9 @@ function findMultilineQuotedValueEnd(
 ): MultilineQuotedValueEnd {
 	let index = start;
 	let onOpeningLine = true;
+	let contextualLine = false;
+	let delimiterCount = 0;
+	let candidate: MultilineQuotedValueEnd | undefined;
 	while (index < text.length) {
 		const character = text[index];
 		if (character === "\\") {
@@ -708,16 +711,34 @@ function findMultilineQuotedValueEnd(
 				const closed = onOpeningLine
 					? !lineContinuation
 					: CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.slice(quoteIndex + 1, quoteIndex + 3));
-				if ((!escaped || matchesOpening) && closed) return { end: index, resume: quoteIndex + 1 };
+				if (!escaped || matchesOpening) {
+					delimiterCount++;
+					candidate =
+						closed && !hasLineContinuation(text, quoteIndex + 1)
+							? { end: index, resume: quoteIndex + 1 }
+							: undefined;
+					if (candidate && !contextualLine) return candidate;
+				}
 				index = quoteIndex + 1;
 				continue;
 			}
 			index = runEnd + 1;
 			continue;
 		}
-		if (character === "\n") onOpeningLine = false;
+		if (character === "\n") {
+			if (candidate && delimiterCount % 2 === 1) return candidate;
+			onOpeningLine = false;
+			candidate = undefined;
+			delimiterCount = 0;
+			// Balanced literals on a nested assignment or stack line belong to that line.
+			const next = text.indexOf("\n", index + 1);
+			const line = text.slice(index + 1, next === -1 ? text.length : next);
+			contextualLine =
+				MULTILINE_STACK_DIAGNOSTIC_PATTERN.test(line) || MULTILINE_DIAGNOSTIC_BOUNDARY_PATTERN.test(line);
+		}
 		index++;
 	}
+	if (candidate && delimiterCount % 2 === 1) return candidate;
 	return { end: text.length, resume: text.length };
 }
 
@@ -775,7 +796,6 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 					continue;
 				}
 				if (text[index] === quote) {
-					if (hasLineContinuation(text, index + 1)) continue;
 					if (first === -1) first = index;
 					last = index;
 					count += 1;
@@ -834,6 +854,7 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 			const candidate = closingCandidateOnLine(lineIndex, quote);
 			// A delimiter followed by a credential suffix cannot safely end the value.
 			return candidate >= 0 &&
+				!hasLineContinuation(text, candidate + 1) &&
 				CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.slice(candidate + 1, candidate + 3))
 				? candidate
 				: -1;
@@ -915,7 +936,7 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 			}
 			// No closing quote on a later line. An unterminated value with no physical
 			// newline stays with the line-bounded rules.
-			if (text.indexOf("\n", start) === -1) {
+			if (text.indexOf("\n", start) === -1 && !(openingBackslashCount > 0 && text.includes(quote, start))) {
 				pattern.lastIndex = start;
 				continue;
 			}
