@@ -3527,6 +3527,118 @@ describe("SDK preference controls", () => {
 		}
 	});
 
+	it("restores role ownership tokens after a failed profile rollback so session-only roles do not leak", async () => {
+		const f = await fixture(true);
+		const third: Model = { ...first, id: "nested/third", name: "Third" };
+		const firstProfile: ModelProfileDefinition = {
+			name: "fixture/rollback-owner-a",
+			source: "user",
+			requiredProviders: ["fixture"],
+			modelMapping: {
+				default: "fixture/first:high",
+				executor: "fixture/nested/second:low",
+			},
+		};
+		const secondProfile: ModelProfileDefinition = {
+			name: "fixture/rollback-owner-b",
+			source: "user",
+			requiredProviders: ["fixture"],
+			modelMapping: {
+				default: "fixture/nested/third:high",
+				executor: "fixture/first:high",
+			},
+		};
+		installProfiles(f, firstProfile, secondProfile);
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third]);
+		await expect(f.controls.selectProfile({ name: firstProfile.name, scope: "session" })).resolves.toMatchObject({
+			scope: "session",
+			durability: "session",
+			applied: true,
+		});
+		expect(f.settings.getOverride("task.agentModelOverrides")?.executor).toBe("fixture/nested/second:low");
+		const finish = vi
+			.spyOn(f.session, "finishPreparedProfileModelSelection")
+			.mockRejectedValueOnce(new Error("strict refresh failed"));
+		await expect(f.controls.selectProfile({ name: secondProfile.name, scope: "session" })).rejects.toThrow();
+		finish.mockRestore();
+		expect(f.session.getActiveModelProfile()).toBe(firstProfile.name);
+		expect(f.settings.getOverride("task.agentModelOverrides")?.executor).toBe("fixture/nested/second:low");
+		f.session.clearSessionOnlyModelProfileState();
+		expect(f.settings.getOverride("task.agentModelOverrides")?.executor ?? "").not.toBe("fixture/nested/second:low");
+		expect(f.session.getAgentModelOverrides().executor).toEqual(["fixture/first:low"]);
+		expect(f.session.resolveRoleModelWithThinking("executor")).toMatchObject({
+			model: first,
+			thinkingLevel: Effort.Low,
+		});
+	});
+
+	it("does not claim a sibling's same-valued role revision published during recovered profile activation", async () => {
+		const f = await fixture(true);
+		await preparePreservedProfileRestoreFixture(f);
+		const sessionFile = f.session.sessionFile;
+		if (!sessionFile) throw new Error("Expected durable session file");
+		await f.session.sessionManager.flush();
+		const { session, manager, settings } = await reopenSession(f, sessionFile);
+		const originalSyncEagerDelegation = session.syncEagerDelegation.bind(session);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let blocked = false;
+		vi.spyOn(session, "syncEagerDelegation").mockImplementation(async () => {
+			if (!blocked) {
+				blocked = true;
+				entered.resolve();
+				await release.promise;
+			}
+			await originalSyncEagerDelegation();
+		});
+		let sibling: AgentSession | undefined;
+		let siblingControls: SdkPreferenceControls | undefined;
+		try {
+			const transition = session.newSession();
+			try {
+				await entered.promise;
+				const temporary = structuredClone(settings.getOverride("task.agentModelOverrides")) ?? {};
+				expect(temporary.planner).toBe("fixture/nested/second:high");
+				settings.override("task.agentModelOverrides", temporary, Symbol("sibling-same-role"), {
+					claimedKeys: ["planner"],
+				});
+			} finally {
+				release.resolve();
+			}
+			await expect(transition).resolves.toBe(true);
+			expect(session.getActiveModelProfile()).toBe(firstDefaultProfile.name);
+			expect(settings.getOverride("task.agentModelOverrides")?.planner).toBe("fixture/nested/second:high");
+			const successorProfile: ModelProfileDefinition = {
+				name: "fixture/successor-default-only",
+				source: "user",
+				requiredProviders: ["fixture"],
+				modelMapping: { default: "fixture/nested/third:high" },
+			};
+			installProfiles(f, firstDefaultProfile, secondDefaultProfile, successorProfile);
+			sibling = createSession(settings, f.registry, SessionManager.inMemory(f.cwd));
+			f.sessions.push(sibling);
+			siblingControls = createSdkPreferenceControls(sibling);
+			await expect(
+				siblingControls.selectProfile({ name: successorProfile.name, scope: "global" }),
+			).resolves.toMatchObject({ applied: true });
+			expect(settings.getOverride("task.agentModelOverrides")?.planner).toBe("fixture/nested/second:high");
+			session.clearSessionOnlyModelProfileState();
+			expect(settings.getOverride("task.agentModelOverrides")?.planner).toBe("fixture/nested/second:high");
+			expect(sibling.resolveRoleModelWithThinking("planner")).toMatchObject({
+				model: second,
+				thinkingLevel: Effort.High,
+			});
+		} finally {
+			release.resolve();
+			siblingControls?.dispose();
+			await sibling?.dispose();
+			await session.dispose();
+			await manager.close();
+			await settings.close();
+		}
+	});
+
 	it("completes a fresh-audit restart after a preserved pick and restores the global profile, seed and admission", async () => {
 		const f = await fixture(true);
 		await preparePreservedProfileRestoreFixture(f);

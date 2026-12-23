@@ -2054,7 +2054,11 @@ export class Settings implements NotificationSettingsReader {
 		path: P,
 		value: SettingValue<P>,
 		revision = Symbol(),
-		options?: { claimedKeys?: readonly string[] },
+		options?: {
+			claimedKeys?: readonly string[];
+			/** Explicit per-key ownership tokens restored with the value. */
+			entryRevisions?: ReadonlyMap<string, symbol>;
+		},
 	): void {
 		if (isNotificationSettingsPath(path)) throw new NotificationSettingsOverrideError(path);
 		const previous = this.get(path);
@@ -2064,7 +2068,9 @@ export class Settings implements NotificationSettingsReader {
 		const claimed = options?.claimedKeys === undefined ? undefined : new Set(options.claimedKeys);
 		if (clonedValue !== null && typeof clonedValue === "object" && !Array.isArray(clonedValue)) {
 			for (const key of Object.keys(clonedValue as Record<string, unknown>)) {
-				if (claimed === undefined) nextEntries.set(key, Symbol());
+				const explicitRevision = options?.entryRevisions?.get(key);
+				if (explicitRevision !== undefined) nextEntries.set(key, explicitRevision);
+				else if (claimed === undefined) nextEntries.set(key, Symbol());
 				else if (claimed.has(key)) nextEntries.set(key, Symbol());
 				else nextEntries.set(key, previousEntries?.get(key) ?? Symbol());
 			}
@@ -2079,6 +2085,11 @@ export class Settings implements NotificationSettingsReader {
 	/** Per-key ownership token for an override record, preserving tokens for inherited keys. */
 	getOverrideEntryRevision(path: SettingPath, key: string): symbol | undefined {
 		return this.#overrideEntryRevisions.get(path)?.get(key);
+	}
+
+	/** Snapshot of per-key ownership tokens for an override record. */
+	getOverrideEntryRevisions(path: SettingPath): ReadonlyMap<string, symbol> {
+		return new Map(this.#overrideEntryRevisions.get(path) ?? []);
 	}
 
 	/** Runtime ownership token, including newer writes to an ancestor or descendant. */
