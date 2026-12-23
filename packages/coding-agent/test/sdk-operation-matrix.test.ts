@@ -149,6 +149,14 @@ const expectedDispositions: Record<string, Record<string, AdapterDisposition>> =
 		acp: "provider_only",
 		daemonCli: "prohibited",
 	},
+	C94: {
+		telegram: "prohibited",
+		discord: "prohibited",
+		slack: "prohibited",
+		mcp: "prohibited",
+		acp: "prohibited",
+		daemonCli: "prohibited",
+	},
 };
 describe("SDK operation matrix", () => {
 	it("has a complete generated-registry bijection with adapter and test coverage", async () => {
@@ -174,7 +182,7 @@ describe("SDK operation matrix", () => {
 	});
 
 	it("keeps control errors, query continuity, counts, and the stage-05 adapter partition explicit", () => {
-		expect(OPERATIONS.filter(operation => operation.kind === "control")).toHaveLength(90);
+		expect(OPERATIONS.filter(operation => operation.kind === "control")).toHaveLength(91);
 		expect(OPERATIONS.filter(operation => operation.kind === "global")).toHaveLength(13);
 		expect(OPERATIONS.filter(operation => operation.kind === "query")).toHaveLength(51);
 		expect(OPERATIONS.filter(operation => operation.kind === "reverse")).toHaveLength(6);

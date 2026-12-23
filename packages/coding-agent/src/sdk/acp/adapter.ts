@@ -365,12 +365,12 @@ export class AcpSdkAdapter {
 	 * because `#providersActivated` otherwise leaves a dead permission lease in
 	 * place for the life of the session (#4909).
 	 */
-	async ensureProviders(): Promise<void> {
+	async ensureProviders(deadline?: number): Promise<void> {
 		if (!this.#providerActivationAuthorized || this.#closed || this.#providers.length === 0) return;
 		if (this.#ensuring) return await this.#ensuring;
 		const run = (async () => {
 			if (this.#closed) return;
-			await this.#activateProviders(true);
+			await this.#activateProviders(true, deadline);
 		})();
 		this.#ensuring = run;
 		try {
@@ -550,12 +550,39 @@ export class AcpSdkAdapter {
 	async cancel(scope: AbortScope = "turn"): Promise<unknown> {
 		return await this.control("turn.abort", { mode: "terminal", scope, idempotencyKey: randomUUID() });
 	}
-	async setModel(params: JsonObject | string): Promise<unknown> {
+	async setModel(params: JsonObject | string, options?: { timeoutMs?: number; deadline?: number }): Promise<unknown> {
 		const id = typeof params === "string" ? params : String(params.modelId ?? params.id ?? "");
-		return await this.#requestSession({ type: "control_request", operation: "model.set", input: { id } });
+		return await this.#requestSession(
+			{ type: "control_request", operation: "model.set", input: { id } },
+			false,
+			options,
+		);
 	}
 
-	async control(operation: string, input: JsonObject = {}): Promise<unknown> {
+	/**
+	 * Internal startup-only model bind for the ACP session/new flow. C94 is not
+	 * exposed on the generic ACP control surface; the host enforces startup-phase,
+	 * one-shot, configured-default, and enabledModels authorization.
+	 */
+	async bindStartupModel(
+		params: { id: string; thinkingLevel?: string; deadline?: number },
+		options?: { timeoutMs?: number; deadline?: number },
+	): Promise<unknown> {
+		const input: JsonObject = { id: params.id };
+		if (params.thinkingLevel !== undefined) input.thinkingLevel = params.thinkingLevel;
+		if (typeof params.deadline === "number" && Number.isFinite(params.deadline)) input.deadline = params.deadline;
+		return await this.#requestSession(
+			{ type: "control_request", operation: "model.startup_bind", input },
+			false,
+			options,
+		);
+	}
+
+	async control(
+		operation: string,
+		input: JsonObject = {},
+		options?: { timeoutMs?: number; deadline?: number },
+	): Promise<unknown> {
 		this.#assertGenericDisposition("control", operation);
 		// `confirm` and `idempotencyKey` are envelope concerns, not control input:
 		// extract them so the payload passes the control validator and the bounded
@@ -580,17 +607,26 @@ export class AcpSdkAdapter {
 			// A cancel must not inherit the Router's wide session reply budget: the
 			// caller awaits this acknowledgement before any settlement path can bound
 			// the turn, so a wedged host would stretch cancellation by that budget.
-			operation === "turn.abort" ? { timeoutMs: SESSION_ABORT_TIMEOUT_MS } : undefined,
+			operation === "turn.abort" ? { ...options, timeoutMs: SESSION_ABORT_TIMEOUT_MS } : options,
 		);
 	}
-	async query(query: string, input: JsonObject = {}, cursor?: string): Promise<unknown> {
+	async query(
+		query: string,
+		input: JsonObject = {},
+		cursor?: string,
+		options?: { timeoutMs?: number; deadline?: number },
+	): Promise<unknown> {
 		this.#assertGenericDisposition("query", query);
-		return await this.#requestSession({
-			type: "query_request",
-			query,
-			input,
-			...(cursor === undefined ? {} : { cursor }),
-		});
+		return await this.#requestSession(
+			{
+				type: "query_request",
+				query,
+				input,
+				...(cursor === undefined ? {} : { cursor }),
+			},
+			false,
+			options,
+		);
 	}
 
 	#unwrapSessionResponse(response: unknown): unknown {
@@ -614,7 +650,7 @@ export class AcpSdkAdapter {
 	async #requestSession(
 		frame: JsonObject,
 		raw = false,
-		options?: { timeoutMs: number; deadline?: number },
+		options?: { timeoutMs?: number; deadline?: number },
 	): Promise<unknown> {
 		const router = this.#router;
 		if (!router)
@@ -863,7 +899,7 @@ export class AcpSdkAdapter {
 		if (previousLeaseId && previousLeaseId !== result.leaseId) this.#abortReverseForCapability(provider.capability);
 	}
 
-	async #activateProviders(force = false): Promise<void> {
+	async #activateProviders(force = false, deadline?: number): Promise<void> {
 		if (!this.#providerActivationAuthorized || this.#providers.length === 0) return;
 		if (this.#providerActivation) {
 			await this.#providerActivation;
@@ -875,29 +911,27 @@ export class AcpSdkAdapter {
 
 		const activation = (async () => {
 			const startedAt = Date.now();
+			const activationEnd =
+				deadline === undefined
+					? startedAt + PROVIDER_ACTIVATION_BUDGET_MS
+					: Math.min(startedAt + PROVIDER_ACTIVATION_BUDGET_MS, deadline);
 			// Exhaustion is checked here, outside the try below, so the throw cannot be caught
 			// by the same `continue` branch that spent the budget.
 			for (let attempt = 1; ; attempt++) {
-				if (attempt > PROVIDER_ACTIVATION_MAX_ATTEMPTS || Date.now() - startedAt >= PROVIDER_ACTIVATION_BUDGET_MS)
+				if (attempt > PROVIDER_ACTIVATION_MAX_ATTEMPTS || Date.now() >= activationEnd)
 					throw this.#providerActivationExhausted(attempt - 1, startedAt);
 				const attachment = this.#attachment;
 				const connectionId = attachment?.connectionId;
 				try {
 					for (const provider of this.#providers) {
-						const providerRemainingMs = PROVIDER_ACTIVATION_BUDGET_MS - (Date.now() - startedAt);
+						const providerRemainingMs = activationEnd - Date.now();
 						if (providerRemainingMs <= 0) throw this.#providerActivationExhausted(attempt, startedAt);
 						try {
-							await this.registerProvider(
-								provider,
-								Math.max(1, providerRemainingMs),
-								startedAt + PROVIDER_ACTIVATION_BUDGET_MS,
-							);
-							if (Date.now() - startedAt >= PROVIDER_ACTIVATION_BUDGET_MS)
-								throw this.#providerActivationExhausted(attempt, startedAt);
+							await this.registerProvider(provider, Math.max(1, providerRemainingMs), activationEnd);
+							if (Date.now() >= activationEnd) throw this.#providerActivationExhausted(attempt, startedAt);
 						} catch (error) {
 							if (providerErrorCode(error) === "uncertain_after_send") throw error;
-							if (Date.now() - startedAt >= PROVIDER_ACTIVATION_BUDGET_MS)
-								throw this.#providerActivationExhausted(attempt, startedAt);
+							if (Date.now() >= activationEnd) throw this.#providerActivationExhausted(attempt, startedAt);
 							if (providerErrorCode(error) === "provider_lease_conflict") {
 								this.#leases.delete(provider.capability);
 								this.#abortReverseForCapability(provider.capability);
