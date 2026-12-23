@@ -294,13 +294,13 @@ async function ensurePrivateLeaseDir(dir: string, uid: number): Promise<string> 
  * each other, so the new client also takes the legacy lock when that directory is
  * ours (creating it when absent). A symlinked or non-directory legacy path fails
  * closed: writing through it could expose the lock, and an old client following it
- * could poll concurrently. A foreign-owned legacy directory is not ours to lock
+ * A foreign-owned legacy directory is not ours to lock
  * through and its creator may not be a pre-upgrade client at all (on a shared
- * sticky temp root any UID can create it), so an empty foreign directory must not
- * block this user's lease: this user's pre-upgrade clients could not lock there
- * either. If a legacy lock for this bot already exists inside the foreign
- * directory, fail closed because we cannot acquire or observe that lock through a
- * directory we do not own and skipping it could let a pre-upgrade client poll
+ * sticky temp root any UID can create it), so a foreign directory may only be
+ * skipped when we can prove no legacy lock exists for this bot. Any inspection
+ * failure other than ENOENT (including EACCES from an unreadable directory) fails
+ * closed: we cannot acquire or observe a legacy lock through a directory we do
+ * not own and cannot inspect, and skipping it could let a pre-upgrade client poll
  * concurrently.
  */
 async function resolveLegacyTelegramSetupLeaseDir(lockName: string): Promise<string | undefined> {
@@ -326,8 +326,12 @@ async function resolveLegacyTelegramSetupLeaseDir(lockName: string): Promise<str
 		await fs.lstat(legacyLockPath);
 		legacyLockExists = true;
 	} catch (error) {
-		// An unreadable foreign directory cannot be locked by this user's legacy clients either.
-		if (!hasErrnoCode(error, "ENOENT") && !hasErrnoCode(error, "EACCES")) throw error;
+		if (!hasErrnoCode(error, "ENOENT")) {
+			throw new Error(
+				`Telegram setup lease directory ${legacyDir} is owned by another user and cannot be inspected for a legacy setup lock.`,
+				{ cause: error },
+			);
+		}
 	}
 	if (legacyLockExists) {
 		throw new Error(

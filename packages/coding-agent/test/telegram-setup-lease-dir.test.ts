@@ -166,6 +166,39 @@ describe.skipIf(!posix)("Telegram setup lease directory", () => {
 		}
 	});
 
+	it("fails closed when a foreign-owned legacy directory cannot be inspected (EACCES)", async () => {
+		const token = "123:token";
+		const legacyDir = path.join(sharedTemp, "gjc-telegram-setup");
+		await fs.mkdir(legacyDir, { mode: 0o700 });
+		const legacyLockPath = `${path.join(legacyDir, tokenFingerprint(token))}.lock`;
+		const originalLstat = fs.lstat.bind(fs);
+		const foreignUid = (uid ?? 0) + 1;
+		const lstatSpy = spyOn(fs, "lstat").mockImplementation((async (...args: Parameters<typeof fs.lstat>) => {
+			if (String(args[0]) === legacyLockPath) {
+				throw Object.assign(new Error(`EACCES: permission denied, lstat '${legacyLockPath}'`), { code: "EACCES" });
+			}
+			const stat = await originalLstat(...args);
+			if (String(args[0]) !== legacyDir) return stat;
+			return new Proxy(stat, {
+				get(target, property) {
+					if (property === "uid") return foreignUid;
+					return Reflect.get(target, property, target);
+				},
+			});
+		}) as typeof fs.lstat);
+		let ran = false;
+		try {
+			await expect(
+				withTelegramSetupLease(token, async () => {
+					ran = true;
+				}),
+			).rejects.toThrow("cannot be inspected for a legacy setup lock");
+			expect(ran).toBe(false);
+		} finally {
+			lstatSpy.mockRestore();
+		}
+	});
+
 	it("fails closed for a symlinked legacy directory without writing through it", async () => {
 		await fs.symlink(victimTarget, path.join(sharedTemp, "gjc-telegram-setup"));
 		let ran = false;
