@@ -151,6 +151,10 @@ export class ExtensionRuntime implements IExtensionRuntime {
 		throw new ExtensionRuntimeNotInitializedError();
 	}
 
+	bindStartupModelForControl(): Promise<boolean> {
+		throw new ExtensionRuntimeNotInitializedError();
+	}
+
 	fetchUsageReportsForControl(): Promise<UsageReport[] | null> {
 		throw new ExtensionRuntimeNotInitializedError();
 	}
@@ -475,6 +479,18 @@ class ConcreteExtensionAPI implements ExtensionAPI {
 		thinkingLevel?: ThinkingLevel,
 	): Promise<boolean> {
 		return this.runtime.setModelTemporaryForControl(model, expectedSessionId, thinkingLevel);
+	}
+
+	bindStartupModelForControl(
+		model: Model,
+		expectedSessionId?: string,
+		thinkingLevel?: ThinkingLevel,
+		options?: { signal?: AbortSignal; deadline?: number },
+	): Promise<boolean> {
+		return (
+			this.runtime.bindStartupModelForControl?.(model, expectedSessionId, thinkingLevel, options) ??
+			Promise.resolve(false)
+		);
 	}
 
 	fetchUsageReportsForControl(): Promise<UsageReport[] | null> {

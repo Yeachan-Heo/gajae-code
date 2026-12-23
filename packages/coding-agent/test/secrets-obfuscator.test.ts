@@ -6,6 +6,12 @@ import { describe, expect, it, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import {
+	copyProviderResolvedToolCall,
+	isProviderResolvedToolCall,
+	kProviderResolvedToolCall,
+	type ProviderResolvedCarrier,
+} from "@gajae-code/ai/utils/block-symbols";
 import { createSecretObfuscator, loadSecrets } from "../src/secrets";
 import { deobfuscateSessionContext, obfuscateMessages, SecretObfuscator } from "../src/secrets/obfuscator";
 import { compileSecretRegex } from "../src/secrets/regex";
@@ -94,6 +100,45 @@ describe("SecretObfuscator regex behavior", () => {
 			cmd: original.cmd,
 			status: original.status,
 		});
+	});
+
+	it("preserves provider-resolved markers on deobfuscated nested objects without marking local objects", () => {
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: "secret-value" }]);
+		const placeholder = obfuscator.obfuscate("secret-value");
+		expect(placeholder).not.toBe("secret-value");
+
+		const source: ProviderResolvedCarrier = { [kProviderResolvedToolCall]: true };
+		const providerCall = {
+			type: "toolCall",
+			id: "provider-call",
+			arguments: { token: placeholder },
+		};
+		copyProviderResolvedToolCall(providerCall, source);
+		const localCall = {
+			type: "toolCall",
+			id: "local-call",
+			arguments: { token: placeholder },
+		};
+		const payload = {
+			messages: [{ role: "assistant", content: [providerCall, localCall] }],
+		};
+
+		const deobfuscated = obfuscator.deobfuscateObject(payload);
+		const [providerBlock, localBlock] = deobfuscated.messages[0]!.content;
+
+		expect(providerBlock).toMatchObject({
+			type: "toolCall",
+			id: "provider-call",
+			arguments: { token: "secret-value" },
+		});
+		expect(isProviderResolvedToolCall(providerBlock)).toBe(true);
+		expect(localBlock).toEqual({
+			type: "toolCall",
+			id: "local-call",
+			arguments: { token: "secret-value" },
+		});
+		expect(isProviderResolvedToolCall(localBlock)).toBe(false);
+		expect(Object.getOwnPropertySymbols(localBlock)).toEqual([]);
 	});
 });
 

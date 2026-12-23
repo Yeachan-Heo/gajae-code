@@ -2561,6 +2561,8 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 							session.setThinkingVisibilityForControl(visibility, persist),
 						setModelTemporaryForControl: (model, expectedSessionId, thinkingLevel) =>
 							session.setModelTemporaryForControl(model, expectedSessionId, thinkingLevel),
+						bindStartupModelForControl: (model, expectedSessionId, thinkingLevel, options) =>
+							session.bindStartupModelForControl(model, expectedSessionId, thinkingLevel, options),
 						fetchUsageReportsForControl: () => session.fetchUsageReportsForControl(),
 						getThinkingScopeForControl: () => session.getThinkingScopeForControl(),
 						getSessionName: () => session.sessionManager.getSessionName(),

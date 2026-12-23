@@ -9,6 +9,7 @@ import type {
 	ToolCall,
 } from "@gajae-code/ai/core";
 import { carryThinkingPrefixInvalidated } from "@gajae-code/ai/core";
+import { copyProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import {
 	getSessionMessageEntryId,
 	type SessionContext,
@@ -581,7 +582,11 @@ function deepWalkStrings<T>(obj: T, transform: (s: string) => string): T {
 			if (transformed !== value) changed = true;
 			result[key] = transformed;
 		}
-		return (changed ? result : obj) as T;
+		if (changed) {
+			copyProviderResolvedToolCall(result, record);
+			return result as T;
+		}
+		return obj;
 	}
 	return obj;
 }
