@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { checkRecursiveDeletion } from "@gajae-code/coding-agent/tools/bash-rm-guard";
+import { resetShellConfigCache } from "@gajae-code/utils/shell-config";
 import { safeRmSync } from "../../../../scripts/safe-cleanup";
 import { AsyncJobManager } from "../../src/async";
 import type { ClientBridge } from "../../src/session/client-bridge";
@@ -394,6 +395,10 @@ describe("BashTool recursive deletion guard", () => {
 			const fakeHome = path.join(os.tmpdir(), "rm-guard-home");
 			const scratch = path.join(os.tmpdir(), "rm-guard-scratch");
 			process.env.HOME = fakeHome;
+			// The shell config snapshots HOME into its env when first built and is cached
+			// per process; a config built by an earlier test file would still carry the
+			// previous HOME and overwrite the inherited one the guard must protect.
+			resetShellConfigCache();
 			// Never invoke the job callback, even if the guard regresses.
 			const manager = { hasCapacity: () => true, register: () => "stub-job" };
 			const session = {
@@ -437,6 +442,7 @@ describe("BashTool recursive deletion guard", () => {
 		} finally {
 			if (previousHome === undefined) delete process.env.HOME;
 			else process.env.HOME = previousHome;
+			resetShellConfigCache();
 		}
 	});
 
