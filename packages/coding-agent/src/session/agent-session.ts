@@ -321,6 +321,7 @@ import {
 	readDurableModelProfileRoleWritesFromRaw,
 	readSettingsConfigFingerprint,
 	readSettingsDurableWriteEpoch,
+	withMaterializationEvidence,
 	withModelProfileMaterializationReceiptDigest,
 } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
@@ -39119,32 +39120,40 @@ export class AgentSession {
 				} else {
 					await conventionalRetirement?.abort();
 				}
-				const persistRecoveredDefaultChain = (): void => {
-					if (!pendingRecoveredDefaultChain) return;
-					const entries = pendingRecoveredDefaultChain;
+				const persistRecoveredDefaultChain = (entries: readonly string[]): Promise<void> => {
+					const targetSessionId = this.sessionManager.getSessionId();
 					pendingRecoveredDefaultChain = undefined;
-					if (this.#recoveryPublicationBlocked() || this.sessionManager.isReadOnlySnapshot()) return;
-					// Recovery resolution awaits can outlive a newer durable default write or chain append.
-					// Re-read both the receipt and the persisted target chain before publishing.
-					const currentDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
-					if (currentDefaultEntries.length !== entries.length) return;
-					if (!currentDefaultEntries.every((entry, index) => entry === entries[index])) return;
-					if (
-						!isCurrentInterruptedModelProfileMaterialization({
-							settings: this.settings,
-							sessionId: this.sessionManager.getSessionId(),
-							persistedChain: this.getConfiguredModelChainState("default"),
-							persistedChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
-							currentDefaultEntries,
-						})
-					)
-						return;
-					this.setConfiguredModelChain("default", entries, "modelRoles");
+					return withMaterializationEvidence(this.settings, durableSnapshot => {
+						assertStagedAuditSource();
+						if (
+							this.sessionManager.getSessionId() !== targetSessionId ||
+							this.#recoveryPublicationBlocked() ||
+							this.sessionManager.isReadOnlySnapshot()
+						)
+							return;
+						// Recovery resolution awaits can outlive a newer durable default write or chain append.
+						// Re-read both the receipt and the persisted target chain before publishing.
+						const currentDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
+						if (currentDefaultEntries.length !== entries.length) return;
+						if (!currentDefaultEntries.every((entry, index) => entry === entries[index])) return;
+						if (
+							!isCurrentInterruptedModelProfileMaterialization({
+								durableSnapshot,
+								settings: this.settings,
+								sessionId: this.sessionManager.getSessionId(),
+								persistedChain: this.getConfiguredModelChainState("default"),
+								persistedChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
+								currentDefaultEntries,
+							})
+						)
+							return;
+						this.setConfiguredModelChain("default", entries, "modelRoles");
+					});
 				};
 				let cleanupFailure: { error: unknown } | undefined;
 				if (switchingToDifferentSession) {
 					assertStagedAuditTranscript();
-					persistRecoveredDefaultChain();
+					if (pendingRecoveredDefaultChain) await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
 					const predecessorEndpointId = this.#asyncJobEndpointId(
 						previousSessionState.sessionId,
 						previousSessionState.sessionFile,
@@ -39232,7 +39241,7 @@ export class AgentSession {
 						cleanupFailure = { error };
 					}
 				} else {
-					persistRecoveredDefaultChain();
+					if (pendingRecoveredDefaultChain) await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
 				}
 				// Cleanup failure alone does not invalidate a committed, fully rebound runtime.
 				try {

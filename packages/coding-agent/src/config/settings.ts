@@ -1227,32 +1227,6 @@ export class Settings implements NotificationSettingsReader {
 		return this.#configPath;
 	}
 
-	/**
-	 * Read the current durable global config snapshot from disk without mutating
-	 * this instance. In-memory settings have no durable snapshot. Read, parse, or
-	 * root-shape failures return undefined so callers can fail closed.
-	 */
-	readDurableGlobalConfigSnapshot(): RawSettings | undefined {
-		const configPath = this.#configPath;
-		if (!configPath) return undefined;
-		let content: string;
-		try {
-			content = fs.readFileSync(configPath, "utf8");
-		} catch {
-			return undefined;
-		}
-		if (content.trim() === "") return {};
-		let parsed: unknown;
-		try {
-			parsed = YAML.parse(content);
-		} catch {
-			return undefined;
-		}
-		if (parsed === undefined) return {};
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-		return parsed as RawSettings;
-	}
-
 	/** Monotonic count of durable config writes completed by this Settings instance. */
 	getDurableWriteEpoch(): number {
 		return this.#durableWriteEpoch;

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { Agent } from "@gajae-code/agent-core";
@@ -13,7 +14,7 @@ import { AgentRegistry } from "@gajae-code/coding-agent/registry/agent-registry"
 import { createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
-import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { type ConfiguredModelChain, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
 
 const PROVIDER = "materialization-recovery";
@@ -1067,6 +1068,65 @@ describe("SDK model-profile materialization recovery", () => {
 			}
 		});
 	}
+
+	it("holds the durable settings writer lock while appending a recovered default chain", async () => {
+		const cwd = tempDir.path();
+		const agentDir = path.join(cwd, "profile");
+		const settings = await Settings.loadForScope({ cwd, agentDir });
+		try {
+			const oldHead = model("old-head");
+			const oldChain = [selector(oldHead)];
+			const newChain = [selector(model("new-head")), selector(model("new-fallback"))];
+			const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
+			const configPath = settings.getGlobalConfigPath();
+			if (!configPath) throw new Error("Expected a durable settings config path");
+			let canonicalConfigPath = path.resolve(configPath);
+			try {
+				canonicalConfigPath = fs.realpathSync(canonicalConfigPath);
+			} catch {
+				// An absent config keeps the normalized lock path used by the writer.
+			}
+			const lockPath = `${canonicalConfigPath}.lock`;
+			expect(fs.existsSync(lockPath)).toBe(false);
+
+			const validationLockStates: boolean[] = [];
+			const originalMaterializationKey = SessionManager.prototype.getModelProfileMaterializationKey;
+			const validationSpy = vi
+				.spyOn(SessionManager.prototype, "getModelProfileMaterializationKey")
+				.mockImplementation(function (this: SessionManager, branch, visitPriorKey) {
+					validationLockStates.push(fs.existsSync(lockPath));
+					return originalMaterializationKey.call(this, branch, visitPriorKey);
+				});
+			const appendLockStates: boolean[] = [];
+			const originalAppend = SessionManager.prototype.appendConfiguredModelChain;
+			const appendSpy = vi
+				.spyOn(SessionManager.prototype, "appendConfiguredModelChain")
+				.mockImplementation(function (this: SessionManager, chain: ConfiguredModelChain) {
+					if (
+						chain.role === "default" &&
+						chain.entries.length === newChain.length &&
+						chain.entries.every((entry, index) => entry === newChain[index])
+					) {
+						appendLockStates.push(fs.existsSync(lockPath));
+					}
+					return originalAppend.call(this, chain);
+				});
+			try {
+				const cold = await createSdkColdSession(target.file, settings);
+				sessions.push(cold);
+				expect(cold.getConfiguredModelChain("default")).toEqual(newChain);
+			} finally {
+				appendSpy.mockRestore();
+				validationSpy.mockRestore();
+			}
+			expect(validationLockStates.some(Boolean)).toBe(true);
+			expect(appendLockStates.length).toBeGreaterThan(0);
+			expect(appendLockStates.every(Boolean)).toBe(true);
+			expect(fs.existsSync(lockPath)).toBe(false);
+		} finally {
+			await settings.close();
+		}
+	});
 
 	it("does not persist a stale recovery chain when a newer default is written during SDK startup", async () => {
 		const oldHead = model("old-head");

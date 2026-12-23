@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as util from "node:util";
+import { withAtomicYamlConfigTransaction } from "./atomic-yaml-patch";
 import { resolveModelProfileName } from "./model-profile-contract";
 import { normalizeModelSelectorValue } from "./model-selector-value";
 import type { SettingsAtomicPatch } from "./settings";
@@ -24,7 +25,6 @@ export interface ModelProfileOwnershipSettings {
 
 export interface ModelProfileMaterializationEvidenceSettings {
 	getGlobalConfigPath(): string | null;
-	readDurableGlobalConfigSnapshot(): Readonly<Record<string, unknown>> | undefined;
 	getGlobal(path: "modelProfile.roleWrites" | "modelProfile.ownership" | "modelProfile.default"): unknown;
 }
 
@@ -400,6 +400,18 @@ function readDurableModelProfileDefaultEntriesFromRaw(raw: Readonly<Record<strin
 	return normalizeModelSelectorValue(value);
 }
 
+/** Serialize the final check and synchronous transcript append with durable settings writers. */
+export async function withMaterializationEvidence(
+	settings: ModelProfileMaterializationEvidenceSettings,
+	publish: (snapshot: Readonly<Record<string, unknown>> | undefined) => void,
+): Promise<void> {
+	const path = settings.getGlobalConfigPath();
+	if (path === null) return publish(undefined);
+	await withAtomicYamlConfigTransaction(path, async ({ current }) => {
+		publish(current);
+	});
+}
+
 /**
  * Re-read the durable materialization evidence and persisted chain from current state.
  * Import and switch paths perform asynchronous work between their initial read and
@@ -410,6 +422,7 @@ function readDurableModelProfileDefaultEntriesFromRaw(raw: Readonly<Record<strin
  */
 export function isCurrentInterruptedModelProfileMaterialization(input: {
 	settings: ModelProfileMaterializationEvidenceSettings;
+	durableSnapshot: Readonly<Record<string, unknown>> | undefined;
 	sessionId: string | undefined;
 	persistedChain: ModelProfileMaterializationChainSnapshot | undefined;
 	persistedChainEntryId?: string;
@@ -417,7 +430,7 @@ export function isCurrentInterruptedModelProfileMaterialization(input: {
 }): boolean {
 	const { settings } = input;
 	if (settings.getGlobalConfigPath() !== null) {
-		const durableSnapshot = settings.readDurableGlobalConfigSnapshot();
+		const { durableSnapshot } = input;
 		if (!durableSnapshot) return false;
 		const durableDefaultEntries = readDurableModelProfileDefaultEntriesFromRaw(durableSnapshot);
 		const candidateDefaultEntries = normalizeModelSelectorValue(input.currentDefaultEntries);

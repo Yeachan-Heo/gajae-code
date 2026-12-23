@@ -77,6 +77,7 @@ import {
 	type ModelProfileOwnershipMarker,
 	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
+	withMaterializationEvidence,
 } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
 import { kNoAuth, ModelRegistry } from "../config/model-registry";
@@ -6846,34 +6847,39 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (interruptedMaterialization && !hasExplicitModel && model && !recoveredSessionDefault) {
 			const recovered = recoveredMaterializationDefaultChain;
 			if (recovered && recovered.entries.length > 0) {
-				// Startup awaits can outlive a newer durable default write or chain append.
-				// Re-read both the receipt and the persisted target chain before publishing.
-				const currentDefaultEntries = normalizeModelSelectorValue(settings.getModelRole("default"));
-				const recoveryStillCurrent =
-					currentDefaultEntries.length === recovered.entries.length &&
-					currentDefaultEntries.every((entry, index) => entry === recovered.entries[index]) &&
-					isCurrentInterruptedModelProfileMaterialization({
-						settings,
-						sessionId: sessionManager.getSessionId(),
-						persistedChain: session.getConfiguredModelChainState("default"),
-						persistedChainEntryId: session.sessionManager.getModelProfileMaterializationKey(),
-						currentDefaultEntries,
-					});
-				if (recoveryStillCurrent) {
-					if (sessionManager.isReadOnlySnapshot()) {
-						session.installRecoveredDefaultFallbackChain(
-							recovered.entries,
-							undefined,
-							recovered.activeIndex,
-							recovered.skips,
-							{
-								emitResolutionEvent: false,
-							},
-						);
-					} else {
-						session.setConfiguredModelChain("default", recovered.entries, "modelRoles");
+				const targetSessionId = sessionManager.getSessionId();
+				await withMaterializationEvidence(settings, durableSnapshot => {
+					if (sessionManager.getSessionId() !== targetSessionId) return;
+					// Startup awaits can outlive a newer durable default write or chain append.
+					// Re-read both the receipt and the persisted target chain before publishing.
+					const currentDefaultEntries = normalizeModelSelectorValue(settings.getModelRole("default"));
+					const recoveryStillCurrent =
+						currentDefaultEntries.length === recovered.entries.length &&
+						currentDefaultEntries.every((entry, index) => entry === recovered.entries[index]) &&
+						isCurrentInterruptedModelProfileMaterialization({
+							durableSnapshot,
+							settings,
+							sessionId: sessionManager.getSessionId(),
+							persistedChain: session.getConfiguredModelChainState("default"),
+							persistedChainEntryId: session.sessionManager.getModelProfileMaterializationKey(),
+							currentDefaultEntries,
+						});
+					if (recoveryStillCurrent) {
+						if (sessionManager.isReadOnlySnapshot()) {
+							session.installRecoveredDefaultFallbackChain(
+								recovered.entries,
+								undefined,
+								recovered.activeIndex,
+								recovered.skips,
+								{
+									emitResolutionEvent: false,
+								},
+							);
+						} else {
+							session.setConfiguredModelChain("default", recovered.entries, "modelRoles");
+						}
 					}
-				}
+				});
 			}
 		}
 		if (retainedRecoveryBindingsAfterLateRestore) session.markStartupRecoveryBindingsRequired();
