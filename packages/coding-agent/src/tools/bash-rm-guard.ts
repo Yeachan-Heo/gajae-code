@@ -166,6 +166,8 @@ interface Context {
 	windowsPathKind?: (target: string) => WindowsPathKind;
 	/** Shared even across subshells: they can change the same filesystem. */
 	linksMayChange: boolean;
+	/** Cumulative analysis budget shared by nested and replayed scripts. */
+	analysis: { commandVisits: number; seenCwds: Set<string>; remainingChars: number };
 	unmodeledScope?: string;
 	requiresFreshShell: boolean;
 }
@@ -174,6 +176,18 @@ interface Context {
 const UNKNOWN = "\uE000";
 const MAX_DEPTH = 8;
 const MAX_EXPANSIONS = 64;
+const MAX_COMMAND_VISITS = 4096;
+const MAX_UNIQUE_CWDS = 64;
+// Count intermediate strings too: a single assignment can double a variable
+// without increasing either the expansion count or the nesting depth.
+const MAX_EXPANSION_CHARS = 16 * 1024 * 1024;
+class ExpansionLimitError extends Error {}
+
+function chargeExpansion(ctx: Context, length: number): void {
+	ctx.analysis.remainingChars -= length;
+	if (ctx.analysis.remainingChars < 0) throw new ExpansionLimitError();
+}
+
 const SHELLS = new Set(["sh", "bash", "dash", "zsh", "ksh", "ash", "mksh"]);
 const SHELL_BUILTINS = new Set([
 	".",
@@ -379,9 +393,10 @@ class Parser {
 
 	constructor(readonly source: string) {}
 
-	parse(): Command[] {
+	parse(limit: number): Command[] {
 		const src = this.source;
 		while (this.#index < src.length) {
+			if (this.#commands.length > limit) return this.#commands;
 			const char = src[this.#index]!;
 			if (char === UNKNOWN) {
 				this.#push({ kind: "opaque" });
@@ -888,7 +903,7 @@ function unknown(): Expansion {
 }
 
 /** Expands `{a,b}` in unquoted text; returns undefined for forms it does not model (`{1..9}`). */
-function expandBraces(text: string, budget = MAX_EXPANSIONS): string[] | undefined {
+function expandBraces(text: string, ctx: Context, budget = MAX_EXPANSIONS): string[] | undefined {
 	let depth = 0;
 	let open = -1;
 	for (let index = 0; index < text.length; index += 1) {
@@ -917,7 +932,8 @@ function expandBraces(text: string, budget = MAX_EXPANSIONS): string[] | undefin
 			for (const [at, option] of options.entries()) {
 				// Reserve one result per remaining sibling, bounding recursion depth too.
 				const available = budget - results.length - (options.length - at - 1);
-				const expanded = expandBraces(text.slice(0, open) + option + text.slice(index + 1), available);
+				chargeExpansion(ctx, open + option.length + text.length - index - 1);
+				const expanded = expandBraces(text.slice(0, open) + option + text.slice(index + 1), ctx, available);
 				if (expanded === undefined) return undefined;
 				results.push(...expanded);
 			}
@@ -954,7 +970,7 @@ function expandPart(part: Part, whole: boolean, state: State, ctx: Context): Exp
 			if (part.quoted) return [literal(part.text)];
 			// Zsh EXTENDED_GLOB negation is not a literal filename.
 			if (part.text.includes("^")) return [unknown()];
-			const variants = expandBraces(part.text);
+			const variants = expandBraces(part.text, ctx);
 			if (variants === undefined) return [unknown()];
 			return variants.map(text => ({ text, glob: text, globbed: hasGlobPattern(text), script: text }));
 		}
@@ -1004,6 +1020,7 @@ function expandWord(word: Word, state: State, ctx: Context): Expansion[] {
 		const combined: Expansion[] = [];
 		for (const base of results) {
 			for (const option of options) {
+				chargeExpansion(ctx, base.glob.length + option.glob.length);
 				const glob = base.glob + option.glob;
 				combined.push({
 					text: base.text === undefined || option.text === undefined ? undefined : base.text + option.text,
@@ -1227,9 +1244,14 @@ function queryWindowsGitInstallPathFromWhere(): string | undefined {
 	}
 }
 
-let cachedBrushWindowsSetup: { installRoots: string[]; gitPaths: string[] } | undefined;
+export interface BrushWindowsSetup {
+	installRoots: string[];
+	gitPaths: string[];
+}
 
-function discoverBrushWindowsSetup(): { installRoots: string[]; gitPaths: string[] } {
+let cachedBrushWindowsSetup: BrushWindowsSetup | undefined;
+
+export function discoverBrushWindowsSetup(): BrushWindowsSetup {
 	if (process.platform !== "win32") return { installRoots: [], gitPaths: [] };
 	if (cachedBrushWindowsSetup) return cachedBrushWindowsSetup;
 	const installPaths = [queryWindowsGitInstallPathFromRegistry(), queryWindowsGitInstallPathFromWhere()].filter(
@@ -2209,30 +2231,40 @@ function executablePathQualified(program: string, ctx: Context): boolean {
 	return /[\\/]/u.test(program) || (ctx.windows && /^[A-Za-z]:/u.test(program));
 }
 
+interface ExecutableCandidateList {
+	candidates: string[];
+	/** A cwd-dependent PATH entry was skipped because the working directory is unknown. */
+	ambiguous: boolean;
+}
+
 function executableCandidates(
 	program: string,
 	state: State,
 	ctx: Context,
 	search: ExecutableSearch = "path",
-): string[] | undefined {
+): ExecutableCandidateList | undefined {
 	const { pathApi } = ctx;
 	if (executablePathQualified(program, ctx)) {
-		if (pathApi.isAbsolute(program)) return [program];
+		if (pathApi.isAbsolute(program)) return { candidates: [program], ambiguous: false };
 		if (state.cwdUnknown || state.cwds.length === 0) return undefined;
-		return state.cwds.map(cwd => pathApi.resolve(cwd, program));
+		return { candidates: state.cwds.map(cwd => pathApi.resolve(cwd, program)), ambiguous: false };
 	}
 	if (search === "default") {
 		const directories = defaultStandardUtilityDirectories(ctx);
 		if (!directories) return undefined;
-		return directories.map(directory => pathApi.join(directory, program));
+		return { candidates: directories.map(directory => pathApi.join(directory, program)), ambiguous: false };
 	}
 	const pathValue = pathVariableValue(state);
 	if (!pathValue.known || pathValue.text === undefined) return undefined;
 	const directories: string[] = [];
+	let ambiguous = false;
 	for (const rawEntry of pathValue.text.split(ctx.windows ? ";" : ":")) {
 		const entry = ctx.windows ? rawEntry.trim().replace(/^"|"$/gu, "") : rawEntry;
 		if (!entry) {
-			if (state.cwdUnknown || state.cwds.length === 0) return undefined;
+			if (state.cwdUnknown || state.cwds.length === 0) {
+				ambiguous = true;
+				break;
+			}
 			directories.push(...state.cwds);
 			continue;
 		}
@@ -2240,7 +2272,10 @@ function executableCandidates(
 			directories.push(entry);
 			continue;
 		}
-		if (state.cwdUnknown || state.cwds.length === 0) return undefined;
+		if (state.cwdUnknown || state.cwds.length === 0) {
+			ambiguous = true;
+			break;
+		}
 		for (const cwd of state.cwds) directories.push(pathApi.resolve(cwd, entry));
 	}
 	const candidates: string[] = [];
@@ -2252,7 +2287,7 @@ function executableCandidates(
 	} else {
 		for (const directory of directories) candidates.push(pathApi.join(directory, program));
 	}
-	return candidates;
+	return { candidates, ambiguous };
 }
 
 /** Match Brush's `command -p` standard-utility search (confstr(_CS_PATH) or platform defaults). */
@@ -2279,9 +2314,9 @@ function resolveExecutableIdentity(
 		return { base: lexical, pathQualified, unresolved: true, uncertain: true };
 	}
 	if (!ctx.realpath) return { base: lexical, pathQualified, unresolved: false, uncertain: false };
-	const candidates = executableCandidates(program, state, ctx, search);
-	if (!candidates) return { base: lexical, pathQualified, unresolved: true, uncertain: true };
-	for (const candidate of candidates) {
+	const candidateList = executableCandidates(program, state, ctx, search);
+	if (!candidateList) return { base: lexical, pathQualified, unresolved: true, uncertain: true };
+	for (const candidate of candidateList.candidates) {
 		try {
 			const stat = fs.statSync(candidate);
 			if (!stat.isFile()) continue;
@@ -2310,6 +2345,7 @@ function resolveExecutableIdentity(
 			return { base: lexical, pathQualified, unresolved: true, uncertain: true };
 		}
 	}
+	if (candidateList.ambiguous) return { base: lexical, pathQualified, unresolved: true, uncertain: true };
 	return { base: lexical, pathQualified, unresolved: true, uncertain: false };
 }
 
@@ -2457,6 +2493,28 @@ function refusal(problem: string): string {
 	return `Blocked: recursive deletion refused because ${problem}. Write the path out, or delete a specific subdirectory instead.`;
 }
 
+function commandAnalysisLimit(): string {
+	return refusal(`the analysis limit of ${MAX_COMMAND_VISITS} command visits was exceeded`);
+}
+
+function cwdAnalysisLimit(): string {
+	return refusal(`the analysis limit of ${MAX_UNIQUE_CWDS} unique working directories was exceeded`);
+}
+
+function chargeCommandVisit(ctx: Context): string | undefined {
+	if (ctx.analysis.commandVisits >= MAX_COMMAND_VISITS) return commandAnalysisLimit();
+	ctx.analysis.commandVisits += 1;
+	return undefined;
+}
+
+function recordCwd(ctx: Context, cwd: string): string | undefined {
+	const seen = ctx.analysis.seenCwds;
+	if (seen.has(cwd)) return undefined;
+	if (seen.size >= MAX_UNIQUE_CWDS) return cwdAnalysisLimit();
+	seen.add(cwd);
+	return undefined;
+}
+
 function parseXargsOptions(
 	args: Word[],
 	state: State,
@@ -2556,15 +2614,20 @@ function parseXargsOptions(
 	return { index, replacement, inputModeUnchecked };
 }
 
-function substituteXargsArg(expansion: Expansion, replacement: string, value: string): Expansion {
+function substituteXargsArg(expansion: Expansion, replacement: string, value: string, ctx: Context): Expansion {
 	if (expansion.text === undefined) return expansion;
-	const text = expansion.text.split(replacement).join(value);
+	function substitute(source: string, insert: string): string {
+		const parts = source.split(replacement);
+		chargeExpansion(ctx, source.length + (parts.length - 1) * (insert.length - replacement.length));
+		return parts.join(insert);
+	}
+	const text = substitute(expansion.text, value);
 	if (!expansion.globbed) return { ...expansion, text, script: text };
 	const escaped = value.replace(GLOB_CHARS, "\\$&");
 	return {
 		...expansion,
 		text,
-		glob: expansion.glob.split(replacement).join(escaped),
+		glob: substitute(expansion.glob, escaped),
 		script: text,
 	};
 }
@@ -3016,6 +3079,11 @@ function unwrapWords(words: Word[], state: State, ctx: Context): UnwrappedWords 
 		if (!identity) break;
 		const name: string = identity.base;
 		if (!WRAPPERS.has(name)) break;
+		// Wrapper option parsing must not consume an executable resolved against
+		// the wrong directory. Earlier -C operands are applied after unwrapping.
+		if ((state.cwdUnknown || chdirs.length > 0) && identity.pathQualified && text && !ctx.pathApi.isAbsolute(text)) {
+			return { words: [], chdirs, child, error: "a relative executable cannot be verified before unwrapping" };
+		}
 		// Without a verified wrapper identity, do not trust its option parsing.
 		if (executableSearch === "default" && identity.unresolved && identity.uncertain) break;
 		// sudo -H, login mode or site policy can replace HOME for the child.
@@ -3302,7 +3370,7 @@ function splitStringVariable(name: string, state: State): { text: string } | { u
  * itself: only its documented escapes and ${NAME} expansion apply, and the
  * resulting tokens are an argv rather than shell words.
  */
-function splitEnvString(source: string, state: State): string[] | string {
+function splitEnvString(source: string, state: State, ctx: Context): string[] | string {
 	const tokens: string[] = [];
 	let token = "";
 	let started = false;
@@ -3388,6 +3456,7 @@ function splitEnvString(source: string, state: State): string[] | string {
 			if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(name)) return "an env -S variable expansion cannot be interpreted";
 			const value = splitStringVariable(name, state);
 			if ("unknown" in value) return "an env -S variable expansion cannot be checked";
+			chargeExpansion(ctx, value.text.length);
 			append(value.text);
 			index = close + 1;
 			continue;
@@ -3576,7 +3645,12 @@ function scriptsOf(words: Word[], state: State, ctx: Context): string[] {
 	for (const word of words) {
 		const expansions = expandWord(word, state, ctx);
 		if (scripts.length * expansions.length > MAX_EXPANSIONS) return [UNKNOWN];
-		scripts = scripts.flatMap(prefix => expansions.map(expansion => `${prefix} ${expansion.script}`));
+		scripts = scripts.flatMap(prefix =>
+			expansions.map(expansion => {
+				chargeExpansion(ctx, prefix.length + 1 + expansion.script.length);
+				return `${prefix} ${expansion.script}`;
+			}),
+		);
 	}
 	return scripts;
 }
@@ -4175,9 +4249,30 @@ function checkSimple(simple: Simple, state: State, ctx: Context, depth: number):
 				state.cwdUnknown = true;
 				continue;
 			}
-			state.cwds = state.cwds.flatMap(cwd => canonical(ctx.pathApi.resolve(cwd, resolvedDir.host), ctx));
+			const nextCwds = new Set<string>();
+			let limitReached = false;
+			for (const cwd of state.cwds) {
+				for (const resolved of canonical(ctx.pathApi.resolve(cwd, resolvedDir.host), ctx)) {
+					if (recordCwd(ctx, resolved)) {
+						state.cwdUnknown = true;
+						limitReached = true;
+						break;
+					}
+					nextCwds.add(resolved);
+				}
+				if (limitReached) break;
+			}
+			if (limitReached) break;
+			state.cwds = [...nextCwds];
 		}
 		unwrapped.child = { ...unwrapped.child, cwds: state.cwds, cwdUnknown: state.cwdUnknown };
+		if (state.cwdUnknown) {
+			// A nested shell can recompute PWD after the wrapper changes directories.
+			// Leave the parent's variables intact for already-expanded arguments.
+			unwrapped.child.vars = new Map(unwrapped.child.vars);
+			unwrapped.child.vars.set("PWD", [unknown()]);
+			unwrapped.child.vars.set("OLDPWD", [unknown()]);
+		}
 	}
 	if (unwrapped.unmodeledScope && !ctx.unmodeledScope) {
 		const previousScope = ctx.unmodeledScope;
@@ -4201,7 +4296,7 @@ function checkUnwrappedSimple(
 	if (unwrapped.splitString) {
 		const { script, rest } = unwrapped.splitString;
 		if (depth >= MAX_DEPTH) return refusal("the command is nested too deeply to check");
-		const tokens = splitEnvString(script, unwrapped.child);
+		const tokens = splitEnvString(script, unwrapped.child, ctx);
 		if (typeof tokens === "string") return refusal(tokens);
 		const restWords = envSplitRestWords(rest, state, ctx);
 		if (!restWords) return refusal("the env -S arguments cannot be checked");
@@ -4223,6 +4318,12 @@ function checkUnwrappedSimple(
 	}
 	const identity = resolveExecutableIdentity(program, unwrapped.child, ctx, unwrapped.executableSearch ?? "path");
 	const base = identity.base;
+	if (unwrapped.child.cwdUnknown && identity.pathQualified && !ctx.pathApi.isAbsolute(program)) {
+		return refusal("a relative executable cannot be resolved from an unknown working directory");
+	}
+	// An ambiguous PATH lookup can hide whether this command is a shell, a
+	// wrapper or a deletion tool; isolate it from persistent shell state.
+	if (identity.unresolved && identity.uncertain) ctx.requiresFreshShell = true;
 	if (
 		unwrapped.executableSearch === "default" &&
 		identity.unresolved &&
@@ -4488,7 +4589,7 @@ function checkUnwrappedSimple(
 					if (item.text === undefined) {
 						return refusal("its targets come from input that cannot be checked before the command runs");
 					}
-					const substituted = fixed.map(expansion => substituteXargsArg(expansion, replacement, item.text!));
+					const substituted = fixed.map(expansion => substituteXargsArg(expansion, replacement, item.text!, ctx));
 					if (!usesReplacement) substituted.push(item);
 					const problem = checkRm(substituted);
 					if (problem) return problem;
@@ -4516,7 +4617,7 @@ function checkUnwrappedSimple(
 					return refusal("its targets come from input that cannot be checked before the command runs");
 				}
 				const substituted = fixedExpansions.map(expansion =>
-					substituteXargsArg(expansion, replacement, item.text!),
+					substituteXargsArg(expansion, replacement, item.text!, ctx),
 				);
 				if (!usesReplacement) substituted.push(item);
 				const words: Word[] = [];
@@ -4591,10 +4692,10 @@ function assign(assignment: Assignment, state: State, ctx: Context) {
 		const previous = isSet(name, state) ? lookupVariable(name, state) : [literal("")];
 		const [before] = previous;
 		const [after] = value;
-		value =
-			previous.length === 1 && value.length === 1 && before?.text !== undefined && after?.text !== undefined
-				? [literal(before.text + after.text)]
-				: [unknown()];
+		if (previous.length === 1 && value.length === 1 && before?.text !== undefined && after?.text !== undefined) {
+			chargeExpansion(ctx, before.text.length + after.text.length);
+			value = [literal(before.text + after.text)];
+		} else value = [unknown()];
 	}
 	state.vars.set(name, value);
 }
@@ -4706,7 +4807,14 @@ function updatePwdAfterChainedCommand(state: State) {
 	state.pendingPwds = [];
 }
 
-function changeDirectory(simple: Simple, program: string, args: Word[], state: State, child: State, ctx: Context) {
+function changeDirectory(
+	simple: Simple,
+	program: string,
+	args: Word[],
+	state: State,
+	child: State,
+	ctx: Context,
+): string | undefined {
 	let index = 0;
 	let physical: boolean | undefined;
 	const priorCwdUnknown = state.cwdUnknown;
@@ -4780,26 +4888,35 @@ function changeDirectory(simple: Simple, program: string, args: Word[], state: S
 				invalidateDirectoryVariables();
 				return;
 			}
+			if (recordCwd(ctx, resolved)) {
+				// Too many possible directories means the shell's cwd is unknown, not
+				// that a deletion-free script should be refused.
+				state.cwdUnknown = true;
+				invalidateDirectoryVariables();
+				return undefined;
+			}
 			next.add(resolved);
 		}
 	}
+	const chained = simple.command.next === "&&";
 	updateOldPwdAfterDirectoryChange(state, priorPwd, priorCwdUnknown);
 	if (priorCwdUnknown) {
 		state.vars.set("PWD", [unknown()]);
 	} else {
-		updatePwdAfterDirectoryChange(state, priorPwd, next, simple.command.next === "&&");
+		updatePwdAfterDirectoryChange(state, priorPwd, next, chained);
 	}
 	// Inside `cd dir && ...` the shell is in `dir`; after that chain `cd` may have failed.
-	if (simple.command.next === "&&") {
-		state.pendingCwds.push(...state.cwds);
+	if (chained) {
+		state.pendingCwds = [...new Set([...state.pendingCwds, ...state.cwds])];
 		state.cwds = [...next];
 	} else {
 		state.cwds = [...new Set([...state.cwds, ...next])];
 	}
+	return undefined;
 }
 
 /** Applies what a command does to the shell state: assignments, `cd`, `shopt`, `read`, loops. */
-function applyEffects(simple: Simple, state: State, ctx: Context) {
+function applyEffects(simple: Simple, state: State, ctx: Context): string | undefined {
 	const words = simple.command.words;
 	let index = 0;
 	while (index < words.length && KEYWORDS.has(textOf(words[index], state, ctx) ?? "")) index++;
@@ -4814,7 +4931,7 @@ function applyEffects(simple: Simple, state: State, ctx: Context) {
 	// Assignments with no command persist; before a command they apply to that command alone.
 	if (index === words.length) {
 		for (const assignment of prefixAssignments) assign(assignment, state, ctx);
-		return;
+		return undefined;
 	}
 	const unwrapped = unwrapWords(words.slice(start), state, ctx);
 	const [name, ...args] = unwrapped.words;
@@ -4827,7 +4944,7 @@ function applyEffects(simple: Simple, state: State, ctx: Context) {
 	) {
 		for (const assignment of prefixAssignments) assignPrefixPossibilities(assignment, state, ctx);
 	}
-	if (program === undefined) return;
+	if (program === undefined) return undefined;
 	const forget = (variable: string | undefined) => {
 		if (variable && /^[A-Za-z_][A-Za-z0-9_]*$/u.test(variable)) state.vars.set(variable, [unknown()]);
 	};
@@ -4856,17 +4973,18 @@ function applyEffects(simple: Simple, state: State, ctx: Context) {
 		if (at !== -1) forget(textOf(args[at + 1], state, ctx));
 	} else if (program === "for" || program === "select") {
 		const variable = textOf(args[0], state, ctx);
-		if (!variable) return;
+		if (!variable) return undefined;
 		const inAt = args.findIndex(arg => textOf(arg, state, ctx) === "in");
 		state.vars.set(
 			variable,
 			inAt === -1 ? [unknown()] : args.slice(inAt + 1).flatMap(arg => expandWord(arg, state, ctx)),
 		);
 	} else if (program === "cd" || program === "pushd" || program === "popd") {
-		changeDirectory(simple, program, args, state, unwrapped.child, ctx);
+		return changeDirectory(simple, program, args, state, unwrapped.child, ctx);
 	} else if (program === "trap") {
 		applyTrapEffects(args, state, ctx);
 	}
+	return undefined;
 }
 
 function forgetAllKnownVariables(state: State) {
@@ -5035,11 +5153,20 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 	let previous: Simple | undefined;
 	let conditionalDepth = 0;
 	const loops: State[] = [];
-	const commands = new Parser(script).parse();
+	const remaining = MAX_COMMAND_VISITS - ctx.analysis.commandVisits;
+	if (remaining <= 0) return commandAnalysisLimit();
+	const commands = new Parser(script).parse(remaining);
+	if (commands.length > remaining) return commandAnalysisLimit();
+	if (commands.length === 0) {
+		// Empty scripts still consume budget so repeated empty snippets stay bounded.
+		return chargeCommandVisit(ctx);
+	}
 	let loopStart = -1;
 	let replaying = false;
 	let listStartState: State | undefined;
 	for (let index = 0; index < commands.length; index++) {
+		const visitProblem = chargeCommandVisit(ctx);
+		if (visitProblem) return visitProblem;
 		const command = commands[index]!;
 		const previousSeparator = previous?.command.next;
 		// `&` runs the whole AND-OR list in a background subshell. Snapshot the
@@ -5110,7 +5237,10 @@ function checkScript(script: string, state: State, ctx: Context, depth: number):
 		const before = uncertain ? cloneState(state) : undefined;
 		const problem = checkSimple(simple, state, ctx, depth);
 		if (problem) return problem;
-		if (!ctx.unmodeledScope) applyEffects(simple, state, ctx);
+		if (!ctx.unmodeledScope) {
+			const effectProblem = applyEffects(simple, state, ctx);
+			if (effectProblem) return effectProblem;
+		}
 		if (before) {
 			for (const [name, values] of state.vars) {
 				if (values !== before.vars.get(name)) state.vars.set(name, [unknown()]);
@@ -5178,6 +5308,7 @@ export function checkRecursiveDeletion(
 		windowsPathKind: options.windowsPathKind,
 		accountIdentity,
 		linksMayChange: false,
+		analysis: { commandVisits: 0, seenCwds: new Set(), remainingChars: MAX_EXPANSION_CHARS },
 		requiresFreshShell: false,
 	};
 	if (windows) {
@@ -5218,10 +5349,15 @@ export function checkRecursiveDeletion(
 	env.PWD = undefined;
 	const bashopts = new Set((env.BASHOPTS ?? "").split(":").filter(Boolean));
 	const shellopts = new Set((env.SHELLOPTS ?? "").split(":").filter(Boolean));
+	const initialCwds = canonical(cwd, ctx);
+	for (const initialCwd of initialCwds) {
+		const limit = recordCwd(ctx, initialCwd);
+		if (limit) return { block: true, reason: limit };
+	}
 	const state: State = {
 		vars: new Map(),
 		env,
-		cwds: canonical(cwd, ctx),
+		cwds: initialCwds,
 		pendingCwds: [],
 		pendingPwds: [],
 		cwdUnknown: false,
@@ -5244,9 +5380,14 @@ export function checkRecursiveDeletion(
 	// The marker stands only for unknown text the guard itself inserts.
 	// PTY paths may execute the raw command; also check the executor's prefixed form.
 	const scripts = options.prefix ? [command, `${options.prefix} ${command}`] : [command];
-	for (const script of scripts) {
-		const reason = checkScript(script, options.prefix ? cloneState(state) : state, ctx, 0);
-		if (reason) return { block: true, reason };
+	try {
+		for (const script of scripts) {
+			const reason = checkScript(script, options.prefix ? cloneState(state) : state, ctx, 0);
+			if (reason) return { block: true, reason };
+		}
+	} catch (error) {
+		if (!(error instanceof ExpansionLimitError)) throw error;
+		return { block: true, reason: refusal("the analysis limit for expanded text was exceeded") };
 	}
 	return { block: false, requiresFreshShell: ctx.requiresFreshShell };
 }

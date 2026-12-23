@@ -12,7 +12,7 @@ import {
 	resolveOAuthStorageProvider,
 } from "@gajae-code/ai/core";
 import { logger } from "@gajae-code/utils";
-import type { Settings } from "../config/settings";
+import type { Settings, SettingsAtomicPatch } from "../config/settings";
 import { persistentPinRemovalPatches } from "../session/account-inventory";
 import { EXTERNAL_PROVIDER_LABELS, type ImportableCredential } from "../setup/credential-import";
 
@@ -112,9 +112,9 @@ export function listAccounts(
  *
  * A persistent pin naming the row is cleared first. If that settings write fails,
  * nothing has been removed and the call can be retried; if the delete then fails,
- * the account is intact and merely unpinned. The reverse order could leave a pin
- * to a deleted row, which makes the provider unavailable at startup. A numeric pin
- * is cleared only when it was persisted for this same store.
+ * the previous pin is restored so the account stays selected. The reverse order
+ * could leave a pin to a deleted row, which makes the provider unavailable at
+ * startup. A numeric pin is cleared only when it was persisted for this same store.
  */
 export async function removeAccount(
 	auth: AuthStorage,
@@ -123,8 +123,9 @@ export async function removeAccount(
 	accountId: string,
 	activeStoreIdentity: string | undefined,
 ): Promise<void> {
-	if (!/^[0-9]{1,15}$/.test(accountId)) throw new Error("Invalid account id");
+	if (!/^-?[1-9][0-9]*$/.test(accountId)) throw new Error("Invalid account id");
 	const id = Number(accountId);
+	if (!Number.isSafeInteger(id)) throw new Error("Invalid account id");
 	const storageProvider = resolveOAuthStorageProvider(provider);
 	const inventory = auth.listCredentialInventory(storageProvider).filter(row => row.provider === storageProvider);
 	if (!inventory.some(row => row.id === id)) throw new Error("Unknown account");
@@ -133,13 +134,27 @@ export async function removeAccount(
 	if (!target) throw new AuthorizationBrokerManagedError();
 	const ids = new Set([id]);
 	let removed = false;
+	const rawPreviousPins = settings.get("auth.credentialPins");
+	const previousPinsRecord =
+		rawPreviousPins && typeof rawPreviousPins === "object" && !Array.isArray(rawPreviousPins)
+			? (rawPreviousPins as Record<string, unknown>)
+			: undefined;
+	const previousPin =
+		typeof previousPinsRecord?.[storageProvider] === "string"
+			? (previousPinsRecord[storageProvider] as string)
+			: undefined;
+	const previousPinStoreIdentity = settings.get("auth.credentialPinStoreIdentity");
+	let clearedPin = false;
 	try {
 		while (!removed) {
 			await settings.commitAtomicBatchWithCurrent(current => {
 				const patches = persistentPinRemovalPatches(current, storageProvider, inventory, ids, activeStoreIdentity);
 				// A matching pin must be durably cleared first. Re-enter the writer lock
 				// to catch any re-pin and delete only in a batch with no YAML write left.
-				if (patches.length > 0) return patches;
+				if (patches.length > 0) {
+					clearedPin = true;
+					return patches;
+				}
 				const result = auth.removeAuthCredentialsHard(storageProvider, [target]);
 				if (result.kind !== "removed") throw new Error("Account inventory changed");
 				removed = true;
@@ -147,7 +162,31 @@ export async function removeAccount(
 			});
 		}
 	} catch (error) {
-		if (!removed) throw error;
+		if (!removed) {
+			if (clearedPin) {
+				await settings.commitAtomicBatchWithCurrent(current => {
+					const authRecord =
+						current.auth && typeof current.auth === "object" && !Array.isArray(current.auth)
+							? (current.auth as Record<string, unknown>)
+							: undefined;
+					const rawPins = authRecord?.credentialPins;
+					const pins =
+						rawPins && typeof rawPins === "object" && !Array.isArray(rawPins)
+							? { ...(rawPins as Record<string, unknown>) }
+							: {};
+					if (previousPin === undefined) delete pins[storageProvider];
+					else pins[storageProvider] = previousPin;
+					const patches: SettingsAtomicPatch[] = [{ path: "auth.credentialPins", op: "set", value: pins }];
+					if (previousPinStoreIdentity === undefined) {
+						patches.push({ path: "auth.credentialPinStoreIdentity", op: "unset" });
+					} else {
+						patches.push({ path: "auth.credentialPinStoreIdentity", op: "set", value: previousPinStoreIdentity });
+					}
+					return patches;
+				});
+			}
+			throw error;
+		}
 		// A failed lock release cannot undo the deletion. Let the caller refresh its catalog.
 		logger.warn("SDK account removed but settings cleanup failed");
 	}

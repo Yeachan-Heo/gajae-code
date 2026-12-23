@@ -5282,7 +5282,13 @@ describe("SDK broker identity and discovery", () => {
 					{
 						sessionId,
 						operation: "turn.abort",
-						input: { mode: "terminal", scope: "owned", operator: true },
+						input: {
+							mode: "terminal",
+							scope: "owned",
+							operator: true,
+							expectedTurnId: "operator-turn",
+							expectedHoldGeneration: 2,
+						},
 						confirm: true,
 					},
 					"operator-abort-key",
@@ -5296,6 +5302,8 @@ describe("SDK broker identity and discovery", () => {
 					mode: "terminal",
 					scope: "owned",
 					operator: true,
+					expectedTurnId: "operator-turn",
+					expectedHoldGeneration: 2,
 					[BROKER_RUNTIME_ABORT_CAPABILITY_FIELD]: lifecycleRequestId,
 				},
 				confirm: true,
@@ -5328,7 +5336,12 @@ describe("SDK broker identity and discovery", () => {
 					{
 						sessionId,
 						operation: "turn.abort",
-						input: { mode: "terminal", operator: true },
+						input: {
+							mode: "terminal",
+							operator: true,
+							expectedTurnId: "direct-turn",
+							expectedHoldGeneration: 0,
+						},
 						confirm: true,
 					},
 					"direct-abort-key",
@@ -5339,12 +5352,56 @@ describe("SDK broker identity and discovery", () => {
 				input: {
 					mode: "terminal",
 					operator: true,
+					expectedTurnId: "direct-turn",
+					expectedHoldGeneration: 0,
 					[BROKER_RUNTIME_ABORT_CAPABILITY_FIELD]: directRow.abortCapability,
 				},
 				confirm: true,
 				idempotencyKey: "direct-abort-key",
 			});
 			expect(hasBrokerRuntimeAbortCapability(requests[1]?.input)).toBe(true);
+			const invalidConditionalInputs = [
+				{ mode: "terminal", operator: true, expectedTurnId: "" },
+				{ mode: "terminal", operator: true, expectedTurnId: "x".repeat(513) },
+				{ mode: "terminal", operator: true, expectedTurnId: 42 },
+				{ mode: "terminal", operator: true, expectedHoldGeneration: -1 },
+				{ mode: "terminal", operator: true, expectedHoldGeneration: 1.5 },
+				{ mode: "terminal", operator: true, expectedHoldGeneration: "3" },
+			];
+			for (const [index, input] of invalidConditionalInputs.entries()) {
+				expect(
+					await broker.handleRequest(
+						"session.control",
+						{ sessionId, operation: "turn.abort", input, confirm: true },
+						`invalid-conditional-key-${index}`,
+					),
+				).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+			}
+			expect(
+				await broker.handleRequest(
+					"session.control",
+					{
+						sessionId,
+						operation: "turn.abort",
+						input: { mode: "terminal", operator: true },
+						confirm: false,
+					},
+					"missing-confirm-key",
+				),
+			).toEqual({ ok: false, error: { code: "invalid_input", message: "session.control requires confirm:true" } });
+			expect(
+				await broker.handleRequest(
+					"session.control",
+					{
+						sessionId,
+						operation: "turn.abort",
+						input: { mode: "terminal", scope: "owned" },
+						confirm: true,
+					},
+					"missing-operator-key",
+				),
+			).toEqual({ ok: false, error: { code: "invalid_input", message: "session.control requires operator:true" } });
+			expect(requests).toHaveLength(2);
 			const listed = await broker.handleRequest("session.list", {}, "direct-list-key");
 			expect(listed).toMatchObject({ ok: true, result: { sessions: [{ sessionId }] } });
 			expect(JSON.stringify(listed)).not.toContain(directRow.abortCapability!);

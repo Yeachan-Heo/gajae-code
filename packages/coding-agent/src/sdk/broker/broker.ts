@@ -1437,7 +1437,13 @@ function sameEndpointRecord(expected: IndexedSession, current: IndexedSession): 
 }
 
 const BROKER_SESSION_CONTROL_FIELDS = new Set(["sessionId", "operation", "input", "confirm"]);
-const BROKER_SESSION_CONTROL_ABORT_FIELDS = new Set(["mode", "scope", "operator"]);
+const BROKER_SESSION_CONTROL_ABORT_FIELDS = new Set([
+	"mode",
+	"scope",
+	"operator",
+	"expectedTurnId",
+	"expectedHoldGeneration",
+]);
 const BROKER_SESSION_CONTROL_TIMEOUT_MS = 10_000;
 function brokerSessionRevisionRequest(input: Record<string, unknown>): SdkRevisionInput | BrokerResponse {
 	return (
@@ -1448,7 +1454,13 @@ function brokerSessionRevisionRequest(input: Record<string, unknown>): SdkRevisi
 
 type BrokerSessionControlRequest = {
 	sessionId: string;
-	abortInput: { mode: "terminal"; scope: "turn" | "owned"; operator: true };
+	abortInput: {
+		mode: "terminal";
+		scope: "turn" | "owned";
+		operator: true;
+		expectedTurnId?: string;
+		expectedHoldGeneration?: number;
+	};
 };
 
 type BrokerSessionControlAuthority = {
@@ -1485,9 +1497,29 @@ function brokerSessionControlRequest(input: unknown): BrokerSessionControlReques
 	if (scope !== "turn" && scope !== "owned")
 		return error("invalid_input", 'turn.abort scope must be "turn" or "owned"');
 	if (abortInput.operator !== true) return error("invalid_input", "session.control requires operator:true");
+	const expectedTurnId = abortInput.expectedTurnId;
+	if (
+		expectedTurnId !== undefined &&
+		(typeof expectedTurnId !== "string" || expectedTurnId.length === 0 || expectedTurnId.length > 512)
+	)
+		return error("invalid_input", "turn.abort expectedTurnId must be a nonempty string of at most 512 characters");
+	const expectedHoldGeneration = abortInput.expectedHoldGeneration;
+	if (
+		expectedHoldGeneration !== undefined &&
+		(typeof expectedHoldGeneration !== "number" ||
+			!Number.isSafeInteger(expectedHoldGeneration) ||
+			expectedHoldGeneration < 0)
+	)
+		return error("invalid_input", "turn.abort expectedHoldGeneration must be a non-negative safe integer");
 	return {
 		sessionId: frame.sessionId,
-		abortInput: { mode: "terminal", scope, operator: true },
+		abortInput: {
+			mode: "terminal",
+			scope,
+			operator: true,
+			...(expectedTurnId !== undefined ? { expectedTurnId } : {}),
+			...(expectedHoldGeneration !== undefined ? { expectedHoldGeneration } : {}),
+		},
 	};
 }
 

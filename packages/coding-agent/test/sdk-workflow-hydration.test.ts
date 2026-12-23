@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getBundledModel } from "@gajae-code/ai";
+import { runNativeStateCommand } from "@gajae-code/coding-agent/gjc-runtime/state-runtime";
 import { createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { Settings } from "../src/config/settings";
 import { ensureWorkflowSkillActivationState } from "../src/hooks/skill-state";
@@ -107,6 +108,36 @@ test("confirmed empty restoration adds no hydration or terminal reads on ordinar
 	await ordinaryTurn(current);
 	expect(stateRead).not.toHaveBeenCalled();
 	expect(terminalRefresh).not.toHaveBeenCalled();
+}, 30_000);
+
+test("confirmed empty hydration revalidates durable state after a same-session workflow write", async () => {
+	const stateRead = vi.spyOn(activeState, "readVisibleSkillActiveStateWithStatus");
+	const current = await resumeSession();
+	await expect(stateRead.mock.results.at(-1)?.value).resolves.toEqual({ status: "absent", state: null });
+	stateRead.mockClear();
+	await ordinaryTurn(current);
+	expect(stateRead).not.toHaveBeenCalled();
+	const written = await runNativeStateCommand(
+		[
+			"write",
+			"--mode",
+			"deep-interview",
+			"--session-id",
+			current.sessionId,
+			"--input",
+			JSON.stringify({ active: true, current_phase: "interviewing" }),
+			"--json",
+		],
+		current.sessionManager.getCwd(),
+	);
+	expect(written.status, written.stderr).toBe(0);
+	await ordinaryTurn(current);
+	expect(stateRead).toHaveBeenCalled();
+	expect(current.getEffectiveActiveWorkflowSkillState()).toEqual({
+		skill: "deep-interview",
+		sessionId: current.sessionId,
+	});
+	expect(current.getActiveToolNames()).toContain("ask");
 }, 30_000);
 
 test("failed hydration confirmed empty stops retrying and does not resurrect a cleared workflow", async () => {
