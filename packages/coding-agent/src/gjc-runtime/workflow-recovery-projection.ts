@@ -479,15 +479,35 @@ async function orphanCriticRecovery(
 	const verdict = extractReviewLaneVerdict(artifact.text, "critic");
 	if (!verdict) return blocker;
 	const stageN = Number(candidates[0].split("-")[1]);
-	// Older same-pass receipts stay visible, but an indexed newer stage or a newer
-	// persisted verdict means replaying them would rewind routing state; fail closed
-	// with the recovery blocker instead of reporting the artifact absent.
-	const latestIndexedStageN = Math.max(0, ...rows.map(row => (typeof row.stage_n === "number" ? row.stage_n : 0)));
-	if (
-		stageN < latestIndexedStageN ||
-		(typeof input.lastReviewVerdictStageN === "number" && input.lastReviewVerdictStageN > stageN)
-	)
-		return blocker;
+	const openerIndex = latestPassOpenerIndex(rows);
+	const verifiedSiblingReceipts = new Map<number, { verdict: string; recommendation?: string } | undefined>();
+	const verifiedSamePassArchitectSibling = async (rowIndex: number) => {
+		if (rowIndex <= openerIndex) return undefined;
+		const row = rows[rowIndex];
+		if (row?.stage !== "architect" || !validReviewStageN(row.stage_n)) return undefined;
+		if (verifiedSiblingReceipts.has(rowIndex)) return verifiedSiblingReceipts.get(rowIndex);
+		const receipt = await verifiedReviewReceipt(runDir, plansRoot, row, "architect");
+		verifiedSiblingReceipts.set(rowIndex, receipt);
+		return receipt;
+	};
+	// A lower-stage same-pass receipt is safe to replay only while every newer
+	// indexed stage is a verified Architect sibling from the same Planner pass.
+	// A newer same-lane row, newer pass, or unverifiable sibling must fail closed.
+	for (const [rowIndex, row] of rows.entries()) {
+		if (typeof row.stage_n !== "number" || row.stage_n <= stageN) continue;
+		if (!(await verifiedSamePassArchitectSibling(rowIndex))) return blocker;
+	}
+	// A newer persisted verdict may only come from that verified same-pass sibling;
+	// replay must not rewind a newer same-lane or newer-pass routing projection.
+	if (typeof input.lastReviewVerdictStageN === "number" && input.lastReviewVerdictStageN > stageN) {
+		if (input.lastReviewVerdictLane !== "architect") return blocker;
+		const persistedRowIndex = rows.findLastIndex(
+			row => row.stage === "architect" && row.stage_n === input.lastReviewVerdictStageN,
+		);
+		const receipt = persistedRowIndex < 0 ? undefined : await verifiedSamePassArchitectSibling(persistedRowIndex);
+		if (!receipt) return blocker;
+		if (typeof input.lastReviewVerdict === "string" && input.lastReviewVerdict !== receipt.verdict) return blocker;
+	}
 	return {
 		actionClass: "run-plan-review",
 		detail: prompt
@@ -659,13 +679,50 @@ async function projectRalplanRunInternal(
 	} else if (orphanRecovery) {
 		nextAction = orphanRecovery;
 	} else if (latestStage === "critic") {
+		const latestRow = rows.at(-1);
+		const criticStageN = latestRow?.stage_n;
 		const currentVerdict =
 			input.lastReviewVerdictLane === "critic" &&
 			Number.isInteger(input.lastReviewVerdictStageN) &&
-			input.lastReviewVerdictStageN === rows.at(-1)?.stage_n;
-		const criticStageN = rows.at(-1)?.stage_n;
+			input.lastReviewVerdictStageN === criticStageN;
+		const criticRow = findSamePassReviewRow(rows, openerIndex, plannerStageN, "critic");
 		const architectRow = findSamePassReviewRow(rows, openerIndex, plannerStageN, "architect");
-		if (!currentVerdict || !["OKAY", "ITERATE", "REJECT"].includes(input.lastReviewVerdict ?? "")) {
+		const persistedArchitectStageN =
+			input.lastReviewVerdictLane === "architect" && validReviewStageN(input.lastReviewVerdictStageN)
+				? input.lastReviewVerdictStageN
+				: undefined;
+		// A replayed lower/equal-stage Critic row is appended after a newer same-pass
+		// Architect verdict, which the runtime intentionally preserves. Derive the
+		// join from both verified receipts instead of requiring Critic to overwrite it.
+		const replayedCriticUnderNewerSibling =
+			!currentVerdict &&
+			latestRow !== undefined &&
+			criticRow === latestRow &&
+			validReviewStageN(criticRow.stage_n) &&
+			architectRow !== undefined &&
+			validReviewStageN(architectRow.stage_n) &&
+			architectRow.stage_n >= criticRow.stage_n &&
+			persistedArchitectStageN === architectRow.stage_n;
+		if (replayedCriticUnderNewerSibling) {
+			const [criticReceipt, architectReceipt] = await Promise.all([
+				verifiedReviewReceipt(runDir, plansRoot, criticRow, "critic"),
+				verifiedReviewReceipt(runDir, plansRoot, architectRow, "architect"),
+			]);
+			if (!criticReceipt || !architectReceipt) {
+				nextAction = {
+					actionClass: "awaiting-approval",
+					detail: prompt.render(reviewRecoveryBlockerPrompt).trim(),
+				};
+			} else if (
+				criticReceipt.verdict === "OKAY" &&
+				architectReceipt.verdict === "CLEAR" &&
+				architectReceipt.recommendation === "APPROVE"
+			) {
+				nextAction = { actionClass: "reconcile-intent" };
+			} else {
+				nextAction = { actionClass: "revise-plan" };
+			}
+		} else if (!currentVerdict || !["OKAY", "ITERATE", "REJECT"].includes(input.lastReviewVerdict ?? "")) {
 			nextAction = {
 				actionClass: "run-plan-review",
 				detail: prompt.render(indexedReviewRecoveryPrompt).trim(),

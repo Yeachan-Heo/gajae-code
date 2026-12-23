@@ -37,6 +37,7 @@ import {
 	STATE_CLEAR_PRECONDITION_FAILED_STATUS,
 } from "@gajae-code/coding-agent/gjc-runtime/state-runtime";
 import * as stateWriter from "@gajae-code/coding-agent/gjc-runtime/state-writer";
+import { projectLatestRalplanRun } from "@gajae-code/coding-agent/gjc-runtime/workflow-recovery-projection";
 import { ensureWorkflowSkillActivationSeed } from "@gajae-code/coding-agent/hooks/skill-state";
 import { readVisibleSkillActiveState } from "@gajae-code/coding-agent/skill-state/active-state";
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
@@ -4127,6 +4128,35 @@ describe("ralplan HUD lane verdict carriage", () => {
 		expect(stale.status).toBe(0);
 		expect(JSON.parse(stale.stdout ?? "{}").lane_verdict).toBeUndefined();
 		expect(JSON.parse(await fs.readFile(ralplanStatePath(root), "utf-8")).last_review_verdict).toBeUndefined();
+	});
+
+	it("joins a replayed lower-stage orphan Critic with a preserved newer Architect verdict", async () => {
+		const root = await tempDir();
+		const runId = "orphan-critic-preserved-architect";
+		const planContent = "Fix widget parser.\n\n## Accepted Scope\n- parser/lookahead.ts\n";
+		expect((await writeRalplanArtifact(root, runId, "planner", 1, planContent)).status).toBe(0);
+		const architectContent = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**";
+		const architect = await writeRalplanLaneVerdictArtifact(root, runId, "architect", 3, architectContent, "CLEAR");
+		expect(architect.status).toBe(0);
+		const criticContent = "## Verdict\n**OKAY**";
+		await fs.writeFile(ralplanPlanPath(root, runId, "stage-02-critic.md"), `${criticContent}\n`, "utf-8");
+		const before = await projectLatestRalplanRun({ cwd: root, sessionId: TEST_SESSION_ID });
+		expect(before?.nextAction.actionClass).toBe("run-plan-review");
+		expect(before?.nextAction.detail).toContain("Recover the unindexed Critic receipt");
+		expect(before?.nextAction.detail).toContain("--stage_n 2");
+		const replay = await writeRalplanLaneVerdictArtifact(root, runId, "critic", 2, criticContent, "OKAY");
+		expect(replay.status).toBe(0);
+		expect(JSON.parse(replay.stdout ?? "{}")).toMatchObject({
+			deduplicated: true,
+			lane_verdict: { lane: "critic", verdict: "OKAY" },
+		});
+		expect(JSON.parse(await fs.readFile(ralplanStatePath(root), "utf-8"))).toMatchObject({
+			last_review_verdict: "CLEAR",
+			last_review_verdict_lane: "architect",
+			last_review_verdict_stage_n: 3,
+		});
+		const after = await projectLatestRalplanRun({ cwd: root, sessionId: TEST_SESSION_ID });
+		expect(after?.nextAction.actionClass).toBe("reconcile-intent");
 	});
 
 	it("composes current-lane pass counts and the latest lane verdict", async () => {

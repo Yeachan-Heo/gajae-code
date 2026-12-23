@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { kNoAuth, type ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "../../src/sdk";
@@ -127,6 +128,23 @@ describe("task agent URL-read policy", () => {
 		const readTool = new ReadTool(session);
 		const local = await readTool.execute("read-local", { path: localFile });
 		expect(local.content.some(block => block.type === "text" && block.text.includes("local evidence"))).toBe(true);
+		const localUrl = await readTool.execute("read-local-url", { path: pathToFileURL(localFile).href });
+		expect(localUrl.content.some(block => block.type === "text" && block.text.includes("local evidence"))).toBe(true);
+		const localhostUrl = await readTool.execute("read-localhost-url", { path: `file://localhost${localFile}` });
+		expect(localhostUrl.content.some(block => block.type === "text" && block.text.includes("local evidence"))).toBe(
+			true,
+		);
+		for (const target of [
+			"file://attacker.example/share/probe.txt",
+			"file://user@attacker.example/share/probe.txt",
+			"\\\\attacker.example\\share\\probe.txt",
+			"@\\\\attacker.example\\share\\probe.txt",
+			"//attacker.example/share/probe.txt",
+		]) {
+			await expect(readTool.execute(`read-${target}`, { path: target })).rejects.toThrow(
+				"URL reads are disabled by settings. Only local file reads are allowed.",
+			);
+		}
 		await expect(readTool.execute("read-url", { path: "https://attacker.example/leak" })).rejects.toThrow(
 			"URL reads are disabled by settings.",
 		);

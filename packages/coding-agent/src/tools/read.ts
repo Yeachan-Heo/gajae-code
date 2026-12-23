@@ -80,6 +80,8 @@ import {
 	expandPath,
 	formatPathRelativeToCwd,
 	getActiveWorkspaceConfinement,
+	hasNonLocalFileUrlAuthority,
+	isNetworkSharePath,
 	openFileInsideActiveWorkspace,
 	peekFileInsideActiveWorkspace,
 	readFileBytesInsideActiveWorkspace,
@@ -2611,8 +2613,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		_toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		let { path: readPath } = params;
+		const urlReadsDisabled = !this.session.settings.get("fetch.enabled");
+		if (urlReadsDisabled && (hasNonLocalFileUrlAuthority(readPath) || isNetworkSharePath(readPath))) {
+			throw new ToolError("URL reads are disabled by settings. Only local file reads are allowed.");
+		}
 		if (readPath.startsWith("file://")) {
 			readPath = expandPath(readPath);
+			if (urlReadsDisabled && isNetworkSharePath(readPath)) {
+				throw new ToolError("URL reads are disabled by settings. Only local file reads are allowed.");
+			}
 		}
 
 		const conflictUri = parseConflictUri(readPath);

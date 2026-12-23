@@ -378,6 +378,26 @@ function stripFileUrl(filePath: string): string {
 	}
 }
 
+/** Whether a `file:` URL names a non-local authority (anything except empty or localhost). */
+export function hasNonLocalFileUrlAuthority(filePath: string): boolean {
+	if (!/^file:/i.test(filePath)) return false;
+	try {
+		const parsed = new URL(filePath);
+		if (parsed.protocol !== "file:") return false;
+		const host = parsed.hostname.toLowerCase();
+		return host.length > 0 && host !== "localhost";
+	} catch {
+		// An unparseable file URL cannot be proven local; reject it under a local-only policy.
+		return true;
+	}
+}
+
+/** Whether a path names a UNC/network-share target (including extended and `@`-shorthand forms). */
+export function isNetworkSharePath(filePath: string): boolean {
+	const normalized = filePath.startsWith("@") ? filePath.slice(1) : filePath;
+	return normalized.replace(/[\\/]/g, "\\").startsWith("\\\\");
+}
+
 export function expandTilde(filePath: string, home?: string): string {
 	const h = home ?? os.homedir();
 	if (filePath === "~") return h;
