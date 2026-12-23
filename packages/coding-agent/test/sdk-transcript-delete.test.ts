@@ -360,6 +360,60 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(await fs.exists(artifact)).toBe(false);
 	});
 
+	it("refuses a late artifact directory after the SDK initial plan and preserves both trees on recovery", async () => {
+		const { file, id, cwd } = await createManagedSession();
+		const identity = identityOf(file);
+		const transcriptBytes = await Bun.file(file).text();
+		const artifactsDir = file.slice(0, -6);
+		const scope = managedScopeFor(file, cwd);
+		const tombstones = path.join(scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
+		let injected = false;
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = async event => {
+			if (injected || event.flow !== "direct" || event.stage !== "initial") return;
+			injected = true;
+			await fs.mkdir(path.join(artifactsDir, "late"), { recursive: true });
+			await Bun.write(path.join(artifactsDir, "late", "payload.txt"), "late artifact");
+		};
+		let sdkError: unknown;
+		try {
+			sdkError = await deleteSessionTranscript(file, managedOptions(id, identity)).catch(error => error);
+		} finally {
+			ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+		}
+		expect(injected).toBe(true);
+		expect(sdkError).toBeInstanceOf(Error);
+		expect((sdkError as Error).message).toContain("Artifact directory appeared after absence authorization");
+		const pendingNames = (await fs.readdir(tombstones)).filter(name => name.includes(".cleanup-pending-"));
+		expect(pendingNames.length).toBeGreaterThan(0);
+		const pendingRecords = await Promise.all(
+			pendingNames.map(
+				async name => JSON.parse(await fs.readFile(path.join(tombstones, name), "utf8")) as Record<string, unknown>,
+			),
+		);
+		for (const record of pendingRecords) expect(record.artifactsAbsentAtAuthorization).toBe(true);
+		const artifactRootBefore = snapshotTree(artifactsDir);
+		const artifactBytesBefore = await Bun.file(path.join(artifactsDir, "late", "payload.txt")).text();
+		expect(identityOf(file)).toEqual(identity);
+		expect(await Bun.file(file).text()).toBe(transcriptBytes);
+		expect((await fs.readdir(tombstones)).some(name => name.includes(".cleanup-completed-"))).toBe(false);
+
+		const recovered = await managedSessionScope.prepareManagedSessionScopeForWrite(scope);
+		expect(recovered.kind).toBe("error");
+		expect(identityOf(file)).toEqual(identity);
+		expect(await Bun.file(file).text()).toBe(transcriptBytes);
+		expect(snapshotTree(artifactsDir)).toEqual(artifactRootBefore);
+		expect(await Bun.file(path.join(artifactsDir, "late", "payload.txt")).text()).toBe(artifactBytesBefore);
+		const afterRecoveryNames = (await fs.readdir(tombstones)).filter(name => name.includes(".cleanup-pending-"));
+		expect(afterRecoveryNames).toEqual(pendingNames);
+		const afterRecoveryRecords = await Promise.all(
+			afterRecoveryNames.map(
+				async name => JSON.parse(await fs.readFile(path.join(tombstones, name), "utf8")) as Record<string, unknown>,
+			),
+		);
+		for (const record of afterRecoveryRecords) expect(record.artifactsAbsentAtAuthorization).toBe(true);
+		expect((await fs.readdir(tombstones)).some(name => name.includes(".cleanup-completed-"))).toBe(false);
+	});
+
 	it("rejects a same-id content change at the unchanged path", async () => {
 		const { file, id } = await createManagedSession();
 		const identity = captureTranscriptDeleteIdentity(file);

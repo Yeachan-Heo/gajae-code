@@ -4343,6 +4343,7 @@ type CleanupReceipt = {
 	taskArtifactOwnerTranscriptDeleted?: true;
 	expectedArtifactsIdentity?: SessionStorageFileIdentity;
 	expectedArtifactsTree?: NativeDirectoryTreeSnapshot;
+	artifactsAbsentAtAuthorization?: true;
 	artifactsPayloadDurable?: true;
 	artifactsRemovedAttempt?: number;
 	detachedArtifactsPath?: string;
@@ -4387,6 +4388,7 @@ function cleanupReceipt(scope: ManagedScope, tombstone: string, receipt: Cleanup
 		...(receipt.taskArtifactOwnerTranscriptDeleted ? { taskArtifactOwnerTranscriptDeleted: true } : {}),
 		...(receipt.expectedArtifactsIdentity ? { expectedArtifactsIdentity: receipt.expectedArtifactsIdentity } : {}),
 		...(receipt.expectedArtifactsTree ? { expectedArtifactsTree: receipt.expectedArtifactsTree } : {}),
+		...(receipt.artifactsAbsentAtAuthorization === true ? { artifactsAbsentAtAuthorization: true } : {}),
 		...(receipt.artifactsPayloadDurable === true ? { artifactsPayloadDurable: true } : {}),
 		...(receipt.artifactsRemovedAttempt !== undefined
 			? { artifactsRemovedAttempt: receipt.artifactsRemovedAttempt }
@@ -5091,6 +5093,7 @@ function parseCleanupReceiptRecord(
 			!isRetainedNativePath(target, record.retainedTranscriptPlaceholderPath)) ||
 		(record.retainedTranscriptUnknownPath !== undefined &&
 			!isRetainedNativePath(target, record.retainedTranscriptUnknownPath)) ||
+		(record.artifactsAbsentAtAuthorization !== undefined && record.artifactsAbsentAtAuthorization !== true) ||
 		(record.artifactsPayloadDurable !== undefined && record.artifactsPayloadDurable !== true) ||
 		(record.artifactsRemovedAttempt !== undefined &&
 			(typeof record.artifactsRemovedAttempt !== "number" ||
@@ -5122,12 +5125,16 @@ function parseCleanupReceiptRecord(
 	const expectedArtifactsTree =
 		record.expectedArtifactsTree === undefined ? undefined : artifactTreeSnapshot(record.expectedArtifactsTree);
 	if (record.expectedArtifactsTree !== undefined && !expectedArtifactsTree) throw new Error("durability_failed");
+	const artifactsAbsentAtAuthorization = record.artifactsAbsentAtAuthorization === true ? (true as const) : undefined;
+	if (artifactsAbsentAtAuthorization && (expectedArtifactsIdentity || expectedArtifactsTree))
+		throw new Error("durability_failed");
 
 	if (
 		latest &&
 		((record.detachedArtifactsPath !== undefined &&
 			![...plannedPaths].some(planned => isAuthorizedArtifactRoot(target, planned, record.detachedArtifactsPath))) ||
-			(record.detachedTranscriptPath !== undefined && !plannedPaths.has(record.detachedTranscriptPath)))
+			(record.detachedTranscriptPath !== undefined && !plannedPaths.has(record.detachedTranscriptPath)) ||
+			(artifactsAbsentAtAuthorization === true) !== (latest.artifactsAbsentAtAuthorization === true))
 	)
 		throw new Error("durability_failed");
 	plannedPaths.add(record.plannedArtifactsPath as string);
@@ -5138,6 +5145,7 @@ function parseCleanupReceiptRecord(
 		target,
 		expectedArtifactsIdentity,
 		expectedArtifactsTree,
+		artifactsAbsentAtAuthorization,
 		artifactsPayloadDurable: record.artifactsPayloadDurable === true ? true : undefined,
 		artifactsRemovedAttempt: record.artifactsRemovedAttempt as number | undefined,
 		detachedArtifactsPath: record.detachedArtifactsPath as string | undefined,
@@ -5181,21 +5189,37 @@ function retainedArtifactPayloadAbsent(pathname: string): boolean {
 	}
 }
 
-function nextCleanupReceipt(target: RetiredTarget, pending: CleanupReceipt | undefined): CleanupReceipt {
+function nextCleanupReceipt(
+	target: RetiredTarget,
+	pending: CleanupReceipt | undefined,
+	recordArtifactAbsence = false,
+): CleanupReceipt {
 	const attempt = (pending?.attempt ?? 0) + 1;
 	const directory = path.dirname(target.path);
 	const operation = stableOperationName(target);
-	const expectedArtifactsIdentity = pending?.expectedArtifactsIdentity ?? artifactIdentityForCleanup(target);
-	const expectedArtifactsTree =
-		pending?.expectedArtifactsTree ??
-		(expectedArtifactsIdentity ? snapshotArtifactTree(target.path.slice(0, -6)) : undefined);
+	const preservedAbsence = pending?.artifactsAbsentAtAuthorization === true;
+	const expectedArtifactsIdentity = preservedAbsence
+		? pending?.expectedArtifactsIdentity
+		: (pending?.expectedArtifactsIdentity ?? artifactIdentityForCleanup(target));
+	const expectedArtifactsTree = preservedAbsence
+		? pending?.expectedArtifactsTree
+		: (pending?.expectedArtifactsTree ??
+			(expectedArtifactsIdentity ? snapshotArtifactTree(target.path.slice(0, -6)) : undefined));
 	if (pending?.expectedArtifactsIdentity && !expectedArtifactsTree) throw new Error("durability_failed");
+	const artifactsAbsentAtAuthorization = preservedAbsence
+		? (true as const)
+		: pending === undefined && recordArtifactAbsence && !expectedArtifactsIdentity
+			? (true as const)
+			: undefined;
+	if (artifactsAbsentAtAuthorization && (expectedArtifactsIdentity || expectedArtifactsTree))
+		throw new Error("durability_failed");
 	return {
 		attempt,
 		target,
 		taskArtifactOwnerTranscriptDeleted: pending?.taskArtifactOwnerTranscriptDeleted,
 		expectedArtifactsIdentity,
 		expectedArtifactsTree,
+		artifactsAbsentAtAuthorization,
 		artifactsPayloadDurable: pending?.artifactsPayloadDurable,
 		artifactsRemovedAttempt: pending?.artifactsRemovedAttempt,
 		detachedArtifactsPath: pending?.detachedArtifactsPath,
@@ -5288,6 +5312,7 @@ async function continueDetachedArtifactCleanup(
 			})(),
 			expectedArtifactsIdentity: pendingEvidence.expectedArtifactsIdentity,
 			expectedArtifactsTree: pendingEvidence.expectedArtifactsTree,
+			...(pendingEvidence.artifactsAbsentAtAuthorization ? { artifactsAbsentAtAuthorization: true as const } : {}),
 			detachedArtifactsPath: pendingEvidence.detachedArtifactsPath,
 			retainedArtifactsSuccessorPath: pendingEvidence.retainedArtifactsSuccessorPath,
 			retainedArtifactsPlaceholderPath: pendingEvidence.retainedArtifactsPlaceholderPath,
@@ -6192,6 +6217,9 @@ export async function reconcileManagedTombstones(
 							},
 							expectedArtifactsIdentity: active.expectedArtifactsIdentity,
 							expectedArtifactsTree: active.expectedArtifactsTree,
+							...(active.artifactsAbsentAtAuthorization
+								? { artifactsAbsentAtAuthorization: true as const }
+								: {}),
 							detachedArtifactsPath:
 								active.detachedArtifactsPath ??
 								observedPending?.detachedArtifactsPath ??
@@ -6246,6 +6274,9 @@ export async function reconcileManagedTombstones(
 								transcriptIdentity: refreshedTarget.identity,
 								plannedArtifactsPath: active.plannedArtifactsPath,
 								plannedTranscriptPath: active.plannedTranscriptPath,
+								...(active.artifactsAbsentAtAuthorization
+									? { artifactsAbsentAtAuthorization: true as const }
+									: {}),
 								detachedTranscriptPath:
 									active.detachedTranscriptPath ?? observedPending?.detachedTranscriptPath,
 
@@ -6318,6 +6349,9 @@ export async function reconcileManagedTombstones(
 									},
 									plannedArtifactsPath: pendingEvidence.plannedArtifactsPath,
 									plannedTranscriptPath: pendingEvidence.plannedTranscriptPath,
+									...(pendingEvidence.artifactsAbsentAtAuthorization
+										? { artifactsAbsentAtAuthorization: true as const }
+										: {}),
 									detachedTranscriptPath:
 										pendingEvidence.detachedTranscriptPath ?? observedPending?.detachedTranscriptPath,
 									expectedArtifactsIdentity: retainedProof.identity,
@@ -7034,7 +7068,7 @@ async function deleteManagedSessionCandidateInternal(
 			let active =
 				discoveredDetach || (observedPending && requiresFreshCleanupPlan(observedPending))
 					? nextCleanupReceipt(target, observedPending)
-					: (observedPending ?? nextCleanupReceipt(target, undefined));
+					: (observedPending ?? nextCleanupReceipt(target, undefined, expected !== undefined));
 			if (!observedPending || discoveredDetach || requiresFreshCleanupPlan(observedPending))
 				await publishCleanupPending(scope, tombstone, active, lock, expected !== undefined);
 			const initialTarget = validateCandidateForScope(scope, target);
@@ -7079,6 +7113,7 @@ async function deleteManagedSessionCandidateInternal(
 					})(),
 					expectedArtifactsIdentity: active.expectedArtifactsIdentity,
 					expectedArtifactsTree: active.expectedArtifactsTree,
+					...(active.artifactsAbsentAtAuthorization ? { artifactsAbsentAtAuthorization: true as const } : {}),
 					detachedArtifactsPath: active.detachedArtifactsPath ?? observedPending?.detachedArtifactsPath,
 					detachedTranscriptPath:
 						active.detachedTranscriptPath ??
@@ -7130,6 +7165,7 @@ async function deleteManagedSessionCandidateInternal(
 						transcriptIdentity: refreshedTarget.identity,
 						plannedArtifactsPath: active.plannedArtifactsPath,
 						plannedTranscriptPath: active.plannedTranscriptPath,
+						...(active.artifactsAbsentAtAuthorization ? { artifactsAbsentAtAuthorization: true as const } : {}),
 						detachedTranscriptPath: active.detachedTranscriptPath ?? observedPending?.detachedTranscriptPath,
 						retainedArtifactsSuccessorPath: active.retainedArtifactsSuccessorPath,
 						retainedArtifactsPlaceholderPath: active.retainedArtifactsPlaceholderPath,
@@ -7206,6 +7242,9 @@ async function deleteManagedSessionCandidateInternal(
 							},
 							plannedArtifactsPath: pendingEvidence.plannedArtifactsPath,
 							plannedTranscriptPath: pendingEvidence.plannedTranscriptPath,
+							...(pendingEvidence.artifactsAbsentAtAuthorization
+								? { artifactsAbsentAtAuthorization: true as const }
+								: {}),
 							detachedTranscriptPath:
 								pendingEvidence.detachedTranscriptPath ?? observedPending?.detachedTranscriptPath,
 							expectedArtifactsIdentity: retainedProof.identity,
