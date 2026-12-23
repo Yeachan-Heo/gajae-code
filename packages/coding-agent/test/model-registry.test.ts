@@ -14099,6 +14099,128 @@ describe("ModelRegistry", () => {
 				await reader.dispose();
 			}
 		});
+
+		// P2 regression: a failed refresh demotes the cache row while retaining
+		// its withdrawals. A warm registry reusing that row during the retry
+		// interval must still retire the withdrawn model instead of offering it
+		// until the next authoritative refresh.
+		test("reuses retained withdrawals from a demoted cache row in a warm registry during the retry interval", async () => {
+			configureWithdrawalProvider();
+			const partialId = "partial-retry-interval-model";
+			let phase: "initial" | "withdrawal" | "demote" | "reuse" = "initial";
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				if (phase === "demote") throw new Error(`network unavailable: ${String(input)}`);
+				if (phase === "reuse") {
+					throw new Error(`unexpected network request during non-authoritative cache reuse: ${String(input)}`);
+				}
+				requests++;
+				if (phase === "initial") return Response.json(modelList([withdrawnId, keptId, partialId], []));
+				return Response.json(modelList([keptId], [withdrawnId]));
+			});
+			const reader = createRegistry();
+			let writer: ModelRegistry | undefined;
+			try {
+				await reader.refreshProvider(provider, "online");
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+				expect(reader.find(provider, partialId)).toBeDefined();
+
+				phase = "withdrawal";
+				writer = createRegistry();
+				await writer.refreshProvider(provider, "online");
+				expect(writer.find(provider, withdrawnId)).toBeUndefined();
+				// The warm reader has not consumed another registry's withdrawal yet.
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+
+				phase = "demote";
+				await writer.refreshProvider(provider, "online");
+				expect(readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)).toMatchObject({
+					authoritative: false,
+					withheldModelIds: [withdrawnId],
+				});
+
+				const requestsBeforeReuse = requests;
+				phase = "reuse";
+				await reader.refreshProvider(provider, "online-if-uncached");
+				expect(requests).toBe(requestsBeforeReuse);
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.find(provider, keptId)).toBeDefined();
+				expect(reader.find(provider, partialId)).toBeDefined();
+				const availableIds = reader
+					.getAvailable()
+					.filter(model => model.provider === provider)
+					.map(model => model.id);
+				expect(availableIds).toContain(keptId);
+				expect(availableIds).toContain(partialId);
+				expect(availableIds).not.toContain(withdrawnId);
+			} finally {
+				await writer?.dispose();
+				await reader.dispose();
+			}
+		});
+
+		// P2 regression: offline reuse of a demoted cache row must apply its
+		// retained withdrawals while preserving pinned static and partial models.
+		test("applies retained withdrawals from a demoted cache row to a warm offline registry", async () => {
+			const staticId = "pinned-static-demoted-model";
+			const partialId = "partial-demoted-model";
+			configureWithdrawalProvider({ staticModels: [staticId] });
+			let phase: "initial" | "withdrawal" | "demote" | "offline" = "initial";
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				if (phase === "demote") throw new Error(`network unavailable: ${String(input)}`);
+				if (phase === "offline") {
+					throw new Error(`unexpected network request during offline refresh: ${String(input)}`);
+				}
+				requests++;
+				if (phase === "initial") return Response.json(modelList([withdrawnId, keptId, partialId], []));
+				return Response.json(modelList([keptId], [withdrawnId, staticId]));
+			});
+			const reader = createRegistry();
+			let writer: ModelRegistry | undefined;
+			try {
+				await reader.refreshProvider(provider, "online");
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+				expect(reader.find(provider, partialId)).toBeDefined();
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+
+				phase = "withdrawal";
+				writer = createRegistry();
+				await writer.refreshProvider(provider, "online");
+				expect(writer.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+
+				phase = "demote";
+				await writer.refreshProvider(provider, "online");
+				expect(readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)).toMatchObject({
+					authoritative: false,
+					withheldModelIds: [withdrawnId, staticId],
+				});
+
+				const requestsBeforeOffline = requests;
+				phase = "offline";
+				await reader.refreshProvider(provider, "offline");
+				expect(requests).toBe(requestsBeforeOffline);
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.find(provider, keptId)).toBeDefined();
+				expect(reader.find(provider, partialId)).toBeDefined();
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(reader.getProviderDiscoveryState(provider)).toMatchObject({ status: "cached", stale: true });
+				const availableIds = reader
+					.getAvailable()
+					.filter(model => model.provider === provider)
+					.map(model => model.id);
+				expect(availableIds).toContain(keptId);
+				expect(availableIds).toContain(partialId);
+				expect(availableIds).toContain(staticId);
+				expect(availableIds).not.toContain(withdrawnId);
+			} finally {
+				await writer?.dispose();
+				await reader.dispose();
+			}
+		});
 	});
 });
 

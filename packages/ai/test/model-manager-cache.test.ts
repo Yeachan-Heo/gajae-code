@@ -1313,7 +1313,11 @@ describe("online-if-uncached model refresh", () => {
 		expect(result.models.map(entry => entry.id)).toEqual(["static", "kept"]);
 	});
 
-	test("does not return preserved withdrawals from a non-authoritative cache row without a fetcher", async () => {
+	// Contract change (P2): retained withdrawals are same-provenance evidence,
+	// not authority over the admitted model list. A failed refresh demotes the
+	// row while keeping its withdrawals, so a later reuse must still surface
+	// them instead of letting a warm peer keep offering the withdrawn ID.
+	test("returns preserved withdrawals from a non-authoritative cache row without a fetcher", async () => {
 		const providerId = "cache-non-authoritative-withheld";
 		const staticModels = [model(providerId, "static")];
 		const now = 1_700_000_000_000;
@@ -1358,7 +1362,7 @@ describe("online-if-uncached model refresh", () => {
 			},
 			"online-if-uncached",
 		);
-		expect(reusedWithoutFetcher.withheldModelIds).toBeUndefined();
+		expect(reusedWithoutFetcher.withheldModelIds).toEqual(["withdrawn-a"]);
 		expect(reusedWithoutFetcher.cacheAuthoritative).toBe(false);
 		expect(reusedWithoutFetcher.models.map(entry => entry.id)).toEqual(["static", "dynamic-a"]);
 	});
@@ -1394,7 +1398,9 @@ describe("online-if-uncached model refresh", () => {
 		);
 
 		expect(repaired.cacheAuthoritative).toBe(false);
-		expect(repaired.withheldModelIds).toBeUndefined();
+		// Static transport repair still does not promote the row's authority, but
+		// preserves the fresh same-provenance withdrawal evidence it carries.
+		expect(repaired.withheldModelIds).toEqual(["withdrawn-a"]);
 		expect(repaired.models.find(entry => entry.id === "static")?.api).toBe("anthropic-messages");
 		expect(readModelCache<Api>(providerId, CACHE_TTL_MS, () => now, cacheDbPath)).toMatchObject({
 			authoritative: false,

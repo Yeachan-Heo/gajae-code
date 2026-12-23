@@ -5966,11 +5966,23 @@ export class ModelRegistry {
 				state.stale &&
 				state.error !== undefined &&
 				(discovery.withheldDiscoveredModelIds?.length ?? 0) > 0;
+			// A failed refresh can demote a cache row while preserving its
+			// same-provenance list and explicit withdrawals. Reusing that
+			// non-authoritative row must still retire the withdrawn IDs without
+			// treating the cached model list as an authoritative replacement.
+			const appliesNonAuthoritativeCacheWithdrawals =
+				!discovery.fetched &&
+				state !== undefined &&
+				state.status === "cached" &&
+				state.stale &&
+				state.error === undefined &&
+				(discovery.withheldDiscoveredModelIds?.length ?? 0) > 0;
 			if (
 				authoritativeState ||
 				replacesOfflineCatalog ||
 				appliesOfflineWithdrawals ||
-				appliesFailedOnlineWithdrawals
+				appliesFailedOnlineWithdrawals ||
+				appliesNonAuthoritativeCacheWithdrawals
 			)
 				authoritativeConfiguredDiscoveryProviders.add(provider.provider);
 			if (
@@ -5997,7 +6009,7 @@ export class ModelRegistry {
 						modelIds: new Set([...previous.modelIds].filter(id => evidence.modelIds.has(id))),
 					});
 				}
-			} else if (appliesOfflineWithdrawals && evidence) {
+			} else if ((appliesOfflineWithdrawals || appliesNonAuthoritativeCacheWithdrawals) && evidence) {
 				const previous = this.#configuredDiscoveryEvidence.get(provider.provider);
 				if (previous) {
 					const withheld = new Set(discovery.withheldDiscoveredModelIds ?? []);
@@ -6053,9 +6065,18 @@ export class ModelRegistry {
 					state.stale &&
 					state.error !== undefined &&
 					(result.withheldDiscoveredModelIds?.length ?? 0) > 0;
+				const nonAuthoritativeCacheWithdrawals =
+					!result.fetched &&
+					state !== undefined &&
+					state.status === "cached" &&
+					state.stale &&
+					state.error === undefined &&
+					(result.withheldDiscoveredModelIds?.length ?? 0) > 0;
 				if (authoritativeRefresh && effective.discovery.catalogFormat !== "kunavo") {
 					withheldIds = result.withheldDiscoveredModelIds ?? [];
 				} else if (failedOnlineFallbackWithdrawals) {
+					withheldIds = result.withheldDiscoveredModelIds ?? [];
+				} else if (nonAuthoritativeCacheWithdrawals) {
 					withheldIds = result.withheldDiscoveredModelIds ?? [];
 				} else if (
 					(authoritativeCacheReuse && !usesImpactRelayCatalog(effective) && !usesStrictCatalogFormat(effective)) ||

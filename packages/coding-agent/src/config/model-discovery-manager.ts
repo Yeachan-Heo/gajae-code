@@ -264,8 +264,16 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 						cacheFresh: eligibleCache?.fresh ?? false,
 						cacheAuthoritative: eligibleCache?.authoritative ?? false,
 						dynamicModelIds: eligibleCache?.dynamicModelIds,
+						// A fresh same-provenance row retains explicit withdrawals even after
+						// a failed refresh demotes its authority; keep stale and unbound rows
+						// behind the existing authoritative gate.
 						withheldModelIds:
-							eligibleCache?.fresh && eligibleCache.authoritative ? eligibleCache.withheldModelIds : undefined,
+							eligibleCache?.fresh &&
+							(eligibleCache.authoritative ||
+								(callbacks.cacheDynamicModelProvenance !== undefined &&
+									eligibleCache.dynamicModelIds !== undefined))
+								? eligibleCache.withheldModelIds
+								: undefined,
 					}
 				: await manager.refresh(strategy);
 		if (

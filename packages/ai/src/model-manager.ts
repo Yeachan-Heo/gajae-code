@@ -243,10 +243,13 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			(!cacheNeedsInitialDynamicRefresh && requiresBoundDynamicCache
 				? cacheDynamicModelIdsCurrent
 				: cache?.dynamicModelIds === undefined || cacheDynamicModelIdsCurrent));
-	const cacheWithheldModelIds =
-		cache?.fresh && cache.authoritative && hasAuthoritativeCache && cacheDynamicModelIdsCurrent
-			? cache.withheldModelIds
-			: undefined;
+	// Retained withdrawals are explicit evidence from the same-provenance
+	// snapshot, not authority over the admitted model list: a failed refresh may
+	// demote the row while preserving both the last admitted models and their
+	// withdrawals. Trust that evidence for any fresh, provenance-bound row so a
+	// warm peer can still retire withdrawn IDs during the non-authoritative
+	// retry interval; legacy/unbound rows and foreign contexts remain excluded.
+	const cacheWithheldModelIds = cache?.fresh && cacheDynamicModelIdsCurrent ? cache.withheldModelIds : undefined;
 	const cacheAgeMs = cache ? now() - cache.updatedAt : Number.POSITIVE_INFINITY;
 	const shouldFetchFromNetwork =
 		// A bound row whose dynamic IDs are defined but stale belongs to a
@@ -407,20 +410,18 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 					(cache.discoveryUserAgent ?? undefined) !== (latestCache.discoveryUserAgent ?? undefined) ||
 					JSON.stringify(cache.withheldModelIds) !== JSON.stringify(latestCache.withheldModelIds) ||
 					JSON.stringify(cache.models) !== JSON.stringify(latestCache.models));
-			const fallbackCacheIsVerified =
-				options.cacheDynamicModelProvenance !== undefined &&
-				latestCacheMatchesCurrentContext &&
-				latestCache?.fresh &&
-				latestCache.authoritative;
+			const fallbackCacheRetainsWithdrawals =
+				options.cacheDynamicModelProvenance !== undefined && latestCacheMatchesCurrentContext && latestCache?.fresh;
 			const fallbackCacheModels =
 				(latestCacheMatchesCurrentContext || latestCacheServesLegacyRow) && latestCache !== null
 					? normalizeModelList<TApi>(latestCache.models)
 					: [];
 			cacheModels = fallbackCacheModels;
-			// A failed explicit online refresh may still apply withdrawals from a
-			// fresh, authoritative, same-provenance fallback snapshot without
-			// treating its stale model list as a full authoritative replacement.
-			fallbackWithheldModelIds = fallbackCacheIsVerified ? latestCache?.withheldModelIds : undefined;
+			// A failed explicit online refresh may still apply withdrawals retained by
+			// a fresh, same-provenance fallback snapshot — even a row an earlier
+			// failure demoted — without treating its stale model list as a full
+			// authoritative replacement.
+			fallbackWithheldModelIds = fallbackCacheRetainsWithdrawals ? latestCache?.withheldModelIds : undefined;
 			// #7748: If we successfully fetched from models.dev, write the cache even if the
 			// stored provenance doesn't match the current context. A provenance mismatch
 			// should trigger a rewrite, not skip the write.
@@ -527,9 +528,9 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 				: undefined,
 		withheldModelIds: dynamicFetchSucceeded
 			? fetchedWithheldModelIds
-			: shouldUseFreshCacheAsAuthoritative
-				? cacheWithheldModelIds
-				: fallbackWithheldModelIds,
+			: shouldFetchFromNetwork
+				? fallbackWithheldModelIds
+				: cacheWithheldModelIds,
 	};
 }
 
