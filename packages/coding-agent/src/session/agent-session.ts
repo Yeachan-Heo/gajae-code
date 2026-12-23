@@ -23177,7 +23177,8 @@ export class AgentSession {
 		if (
 			options?.deliverAs !== "followUp" ||
 			options.triggerTurn !== true ||
-			(!compacting && !(this.#sessionTransitionKind === undefined && destination?.wakeFromExit))
+			(!compacting &&
+				(this.#sessionTransitionKind !== undefined || (this.isStreaming && !destination?.wakeFromExit)))
 		) {
 			return this.sendCustomMessage(message, { ...options, [monitorNotificationDestination]: { isCurrent } });
 		}
@@ -23190,8 +23191,8 @@ export class AgentSession {
 			this.#pendingNextTurnMessages.push({ message: appMessage, origin: "external" });
 			return;
 		}
-		// Exit handoffs must stay purgeable through ownership reclaim, even after
-		// compaction has ended and no prompt admission is active yet.
+		// Idle progress and exit handoffs must stay purgeable through ownership reclaim,
+		// including lines whose debounce outlasted the compaction fence.
 		this.yieldQueue.enqueue<DeferredMonitorNotification>(MONITOR_NOTIFICATION_YIELD_KIND, {
 			id: ++this.#yieldIngressSequence,
 			message: appMessage,

@@ -519,6 +519,36 @@ describe("SDK production ACP fold path", () => {
 		}, 20_000);
 	}
 
+	test("cancel a progress line debounced across compaction while reclaim is pending", async () => {
+		const command = "echo delayed-progress";
+		const { mock, session, manager, transcript, autoEntered, releaseAuto } = await createCompactionFixture({
+			persisted: true,
+		});
+		const monitor = mockMonitorProcesses([command]);
+		const settle = observeMonitorSends(session);
+		const id = await startMonitor(session, command, true);
+		const emit = await monitor.stdout(command);
+		const compacting = session.runIdleCompaction();
+		await reachCompaction(compacting, autoEntered.promise);
+		const debounce = holdMonitorDebounce(() => emit("delayed-progress-marker\n"));
+		releaseAuto.resolve();
+		await compacting;
+		const admission = holdIdleAdmission(transcript);
+		try {
+			debounce.fire();
+			await withTimeout(admission.entered, 5000, "Progress did not reach admission");
+			expect(manager.cancel(id, { ownerId: session.getAgentId() })).toBe(true);
+		} finally {
+			debounce.clear();
+			admission.release();
+			monitor.finish(0);
+		}
+		await settle();
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(0);
+		expect(deliveryEntries(session)).toEqual([]);
+	}, 15000);
+
 	for (const outcome of ["accept", "Stop", "navigate"] as const) {
 		test(`monitor exits during merge, then waits for persisted admission: ${outcome}`, async () => {
 			const command = "echo exit-before-idle-admission";
