@@ -52,8 +52,8 @@
       "name": "@gajae-code/coding-agent",
       "version": "0.23.0",
       "bin": {
-        "gjc": "bin/gjc.js",
-        "가재씨": "bin/gajaessi.js",
+        "gjc": "bin/gjc.cmd",
+        "가재씨": "bin/gajaessi.cmd",
       },
       "dependencies": {
         "@agentclientprotocol/sdk": "catalog:",
@@ -104,8 +104,8 @@
       "name": "gajae-code",
       "version": "0.23.0",
       "bin": {
-        "gjc": "bin/gjc.js",
-        "가재씨": "bin/gajaessi.js",
+        "gjc": "bin/gjc.cmd",
+        "가재씨": "bin/gajaessi.cmd",
       },
       "dependencies": {
         "@gajae-code/coding-agent": "catalog:",

@@ -314,6 +314,52 @@ describe("sdk session raw control envelope", () => {
 		});
 	});
 
+	test("forwards conditional terminal abort fields through the broker envelope", () => {
+		const input = {
+			mode: "terminal",
+			scope: "owned",
+			operator: true,
+			expectedTurnId: "turn-1",
+			expectedHoldGeneration: 2,
+		};
+		expect(
+			operatorAbortBrokerRequest("session-1", "turn.abort", input, {
+				confirm: true,
+				idempotencyKey: "conditional-key",
+			}),
+		).toEqual({
+			sessionId: "session-1",
+			operation: "turn.abort",
+			input,
+			confirm: true,
+		});
+		expect(input).toEqual({
+			mode: "terminal",
+			scope: "owned",
+			operator: true,
+			expectedTurnId: "turn-1",
+			expectedHoldGeneration: 2,
+		});
+	});
+
+	test("rejects malformed conditional terminal abort fields on the broker envelope", () => {
+		for (const input of [
+			{ mode: "terminal", operator: true, expectedTurnId: "" },
+			{ mode: "terminal", operator: true, expectedTurnId: "x".repeat(513) },
+			{ mode: "terminal", operator: true, expectedTurnId: 42 },
+			{ mode: "terminal", operator: true, expectedHoldGeneration: -1 },
+			{ mode: "terminal", operator: true, expectedHoldGeneration: 1.5 },
+			{ mode: "terminal", operator: true, expectedHoldGeneration: "2" },
+		]) {
+			expect(() =>
+				operatorAbortBrokerRequest("session-1", "turn.abort", input, {
+					confirm: true,
+					idempotencyKey: "invalid-conditional-key",
+				}),
+			).toThrow();
+		}
+	});
+
 	test("omits an absent idempotency key for ordinary controls", () => {
 		expect(controlRequestFrame("thinking.cycle", {}, { confirm: false })).toEqual({
 			type: "control_request",
