@@ -2503,10 +2503,13 @@ export class Settings implements NotificationSettingsReader {
 	 */
 	setAgentModelOverride(agentName: string, modelId: ModelSelectorValue): void {
 		const current = shallowModelSelectorRecord(getByPath(this.#global, ["task", "agentModelOverrides"]));
+		const previousToken = this.getOverrideEntryRevision("task.agentModelOverrides", agentName);
 		this.#assertDurableConfigWritable();
 		this.#set("task.agentModelOverrides", { ...current, [agentName]: modelId }, true, [agentName]);
 
-		// Synchronous settings listeners may replace or clear the runtime map during #set.
+		// A synchronous listener may have made a newer selection or replaced the runtime map.
+		if (this.getOverrideEntryRevision("task.agentModelOverrides", agentName) !== previousToken) return;
+		if (!util.isDeepStrictEqual(getByPath(this.#global, ["task", "agentModelOverrides", agentName]), modelId)) return;
 		const runtimeOverrides = getByPath(this.#overrides, ["task", "agentModelOverrides"]);
 		if (runtimeOverrides && typeof runtimeOverrides === "object" && !Array.isArray(runtimeOverrides)) {
 			this.override(

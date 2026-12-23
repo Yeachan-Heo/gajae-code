@@ -2492,6 +2492,24 @@ describe("model profile activation", () => {
 		}
 	});
 
+	test.each([false, true])("keeps a newer nested selection with prior runtime map: %s", hadMap => {
+		const settings = Settings.isolated();
+		const key = "task.agentModelOverrides";
+		if (hadMap) settings.override(key, { planner: "provider-a/old" });
+		let nestedToken: symbol | undefined;
+		const stop = settings.onChanged(path => {
+			if (path !== key) return;
+			stop();
+			settings.override(key, { planner: "provider-a/current" });
+			settings.setAgentModelOverride("executor", "provider-c/newer");
+			nestedToken = settings.getOverrideEntryRevision(key, "executor");
+		});
+		settings.setAgentModelOverride("executor", "provider-a/older");
+		expect(nestedToken).toBeDefined();
+		expect(settings.getOverrideEntryRevision(key, "executor")).toBe(nestedToken);
+		expect(settings.getOverride(key)).toEqual({ planner: "provider-a/current", executor: "provider-c/newer" });
+	});
+
 	test("restores recovered runtime bindings when selection changes during delegation sync", async () => {
 		const session = fakeSession();
 		session.setActiveModelProfile("previous-profile");
