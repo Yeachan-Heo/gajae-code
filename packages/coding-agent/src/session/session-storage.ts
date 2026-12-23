@@ -2812,6 +2812,43 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		}
 	}
 	/**
+	 * Remove a transcript's derived artifacts and spill sidecars without touching the transcript
+	 * pathname. When the transcript is absent, a concurrent opener may publish a replacement there;
+	 * this leaves that transcript and its holder untouched.
+	 */
+	async deleteSessionArtifacts(sessionPath: string): Promise<void> {
+		if (fs.existsSync(sessionPath)) return;
+		for (const candidate of this.listFilesSync(path.dirname(sessionPath), `${path.basename(sessionPath)}.spill.*`)) {
+			if (candidate.startsWith(`${sessionPath}.spill.`) && isDerivedSessionMemoryFile(candidate)) {
+				try {
+					await this.unlink(candidate);
+				} catch (error) {
+					if (!isEnoent(error)) throw error;
+				}
+			}
+		}
+		if (fs.existsSync(sessionPath)) return;
+		const artifactsDir = sessionPath.slice(0, -6);
+		try {
+			const ignored = fs.lstatSync(artifactsDir, { bigint: true });
+			if (ignored.isSymbolicLink() || !ignored.isDirectory())
+				throw new SessionDeleteVerificationError("artifacts", "Artifact path exists but is not a directory");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+			if (error instanceof SessionDeleteVerificationError) throw error;
+			throw new SessionDeleteVerificationError("artifacts", "Artifact directory could not be inspected", {
+				cause: toError(error),
+			});
+		}
+		try {
+			await fs.promises.rm(artifactsDir, { recursive: true, force: true });
+		} catch (error) {
+			throw new SessionDeleteVerificationError("artifacts", "Artifact directory could not be removed", {
+				cause: toError(error),
+			});
+		}
+	}
+	/**
 	 * Delete one transcript only when its header still names `expectedSessionId`, binding both the
 	 * header check and the unlink to the exact file identity observed. A replacement transcript and
 	 * its artifacts are preserved.

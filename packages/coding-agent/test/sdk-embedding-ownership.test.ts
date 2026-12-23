@@ -1,9 +1,9 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { findSessionOwnershipError, isTranscriptBusy, SessionOwnershipError } from "../src/sdk";
-import { createEmbeddedAgentSession, forkEmbeddedSession } from "../src/sdk/embedding";
+import { createEmbeddedAgentSession, deleteEmbeddedSession, forkEmbeddedSession } from "../src/sdk/embedding";
 import { ManagedCommittedMutationError } from "../src/session/internal/managed-session-storage";
 import { primaryControlSurfaceFor } from "../src/session/primary-control-surface";
 import { SessionManager } from "../src/session/session-manager";
@@ -114,6 +114,47 @@ test("a fork is claimed under the embedding's surface; its source is read in pla
 		holder: expect.objectContaining({ surface: "app" }),
 	});
 	expect(await probe(sessionId)).toEqual({ state: "free" });
+});
+
+test("managed deletion never unlinks a transcript reopened at the deleted path after the claim is released", async () => {
+	const { agentDir, cwd, file, sessionId } = await transcript();
+	const original = SessionManager.deleteManagedCandidate.bind(SessionManager);
+	let replacement: SessionManager | undefined;
+	const spy = vi.spyOn(SessionManager, "deleteManagedCandidate").mockImplementation(async (...args) => {
+		await original(...args);
+		// A concurrent opener reopens the now-missing path and publishes a fresh transcript
+		// before deletion cleanup can run.
+		replacement = await SessionManager.open(
+			file,
+			SessionManager.managedDestination(cwd, agentDir),
+			undefined,
+			"copy-retain",
+			"shadow",
+			{ surface: "app" },
+			"none",
+			cwd,
+		);
+	});
+	try {
+		await deleteEmbeddedSession(file, {
+			managed: true,
+			owner: { surface: "app" },
+			expectedSessionId: sessionId,
+		});
+	} finally {
+		spy.mockRestore();
+	}
+	if (!replacement) throw new Error("Expected a reopened transcript");
+	const reopened = replacement;
+	cleanups.push(() => reopened.close());
+	const replacementId = reopened.getSessionId();
+	expect(replacementId).not.toBe(sessionId);
+	const header = JSON.parse((await fs.readFile(file, "utf8")).split("\n")[0]!) as { id: string };
+	expect(header.id).toBe(replacementId);
+	reopened.appendMessage({ role: "user", content: [{ type: "text", text: "reopened turn" }], timestamp: 2 });
+	await reopened.ensureOnDisk();
+	await reopened.flush();
+	expect(await fs.readFile(file, "utf8")).toContain("reopened turn");
 });
 
 test("isTranscriptBusy finds a busy refusal itself or purely re-raised, never behind a failure of its own", () => {

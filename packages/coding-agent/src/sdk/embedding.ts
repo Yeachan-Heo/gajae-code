@@ -771,10 +771,13 @@ export async function deleteEmbeddedSession(
 ): Promise<void> {
 	const ownership = embeddedOwnership(options?.owner);
 	if (!options?.managed) return SessionManager.deleteExplicitCandidate(file, ownership, options?.expectedSessionId);
-	if (await Bun.file(file).exists())
+	if (await Bun.file(file).exists()) {
+		// The managed delete removes transcript, artifacts, and sidecars inside its verified
+		// transaction; a post-delete pathname cleanup could unlink a newly reopened transcript.
 		await SessionManager.deleteManagedCandidate(file, ownership, options?.expectedSessionId);
-	// Managed deletion tombstones the verified name before artifact cleanup.
-	await new FileSessionStorage().deleteSessionWithArtifacts(file);
+		return;
+	}
+	await new FileSessionStorage().deleteSessionArtifacts(file);
 }
 
 /** Process-entrypoint cleanup, run by the shared postmortem handler that owns signal exit status. */
