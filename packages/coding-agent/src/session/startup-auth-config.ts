@@ -73,7 +73,7 @@ export class StartupAuthConfigError extends Error {
 
 const DEFAULT_CREDENTIAL_RANKING_MODE: CredentialRankingMode = "balanced";
 /** JSON-schema pattern shared with the runtime persisted-selector grammar. */
-export const PERSISTED_CREDENTIAL_SELECTOR_PATTERN = "^(id:[1-9][0-9]*|email:[^@\\s]+@[^@\\s]+|account:\\S+)$";
+export const PERSISTED_CREDENTIAL_SELECTOR_PATTERN = "^(id:[1-9][0-9]*|email:[^@\\s]+@[^@\\s]+|account:\\S+|org:\\S+)$";
 const LEGACY_LITERAL_AUTH_KEYS = new Set([
 	"auth.broker.url",
 	"auth.broker.token",
@@ -106,10 +106,25 @@ export function getAuthBrokerTokenFilePath(): string {
 /** Validate the persisted selector grammar used by `auth.credentialPins`. */
 export function parsePersistedCredentialSelector(value: string): AuthCredentialSelector | undefined {
 	const trimmed = value.trim();
+	if (/[\u0000-\u001f\u007f-\u009f]/u.test(trimmed)) return undefined;
 	if (/^id:[1-9][0-9]*$/.test(trimmed)) return { kind: "id", value: trimmed.slice(3) };
 	if (/^email:[^@\s]+@[^@\s]+$/.test(trimmed)) return { kind: "email", value: trimmed.slice(6) };
 	if (/^account:\S+$/.test(trimmed)) return { kind: "account", value: trimmed.slice(8) };
+	if (/^org:\S+$/.test(trimmed)) return { kind: "org", value: trimmed.slice(4) };
 	return undefined;
+}
+
+/** Broker store identity; an incarnation suffix binds numeric pins to one durable broker database. */
+export function brokerCredentialStoreIdentity(url: string, incarnation?: string): string {
+	return incarnation ? `broker:${url}#${incarnation}` : `broker:${url}`;
+}
+
+/** Extract the durable incarnation suffix from a broker store identity, if present. */
+export function parseBrokerCredentialStoreIncarnation(identity: string | undefined): string | undefined {
+	if (!identity?.startsWith("broker:")) return undefined;
+	const separator = identity.lastIndexOf("#");
+	if (separator <= "broker:".length || separator === identity.length - 1) return undefined;
+	return identity.slice(separator + 1);
 }
 
 export function isValidPersistedCredentialSelector(value: string): boolean {
@@ -127,6 +142,7 @@ export const PREFERENCE_ACCOUNT_PATTERN = "^(email:[^@\\s]+@[^@\\s]+|account:\\S
  */
 export function parsePreferenceAccount(value: string): AuthCredentialSelector | undefined {
 	const trimmed = value.trim();
+	if (/[\u0000-\u001f\u007f-\u009f]/u.test(trimmed)) return undefined;
 	const selector = parsePersistedCredentialSelector(trimmed);
 	if (selector) return selector.kind === "id" ? undefined : selector;
 	if (/^org:\S+$/.test(trimmed)) return { kind: "org", value: trimmed.slice(4) };
@@ -420,7 +436,7 @@ export async function resolveStartupAuthConfig(agentDir: string = getAgentDir())
 	return {
 		broker: resolvedBroker,
 		credentialStoreIdentity: resolvedBroker
-			? `broker:${resolvedBroker.url}`
+			? brokerCredentialStoreIdentity(resolvedBroker.url)
 			: localCredentialStoreIdentity(getAgentDbPath(agentDir)),
 		...(credentialPinStoreIdentity ? { credentialPinStoreIdentity } : {}),
 		credentialRankingMode: rankingMode,

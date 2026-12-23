@@ -158,12 +158,15 @@ const activeScopes = new Map<string, ActiveTerminalScope>();
  * yet consumed/acknowledged, and evicting its registration would remove the
  * authorizeOwnedCompletion authority (the queued result would be denied after
  * a scope:"turn" abort, losing the promised fresh completion). Evicted tuples
- * are retained here (bounded, FIFO) and removed once the delivery settles
- * (unregisterOwnedRegistration) — review thread P2.
+ * are retained here (bounded, FIFO) and removed once the delivery settles.
  */
 const retainedOwnershipTuples = new Map<string, TurnRegistrationKey>();
 const activeScopeByAttempt = new Map<string, string>();
 const ownedRegistrations = new Map<string, TurnRegistrationKey>();
+// A one-shot notification or an acknowledged persistent exit owns final delivery, not the job record.
+// Track the registered object without adding another registry or extending its bounds.
+let monitorNotificationRegistrations = new WeakSet<TurnRegistrationKey>();
+const monitorProgressEnvelopes = new WeakSet<OwnedCompletionEnvelope>();
 /**
  * Compact attempt-policy tombstones for scopes evicted by the cap: when a
  * scope is evicted, its ownedCompletionPolicy is retained so a still-running
@@ -428,7 +431,37 @@ export function lookupOwnedRegistration(
 	return undefined;
 }
 
+/** Transfer an existing exact registration to the monitor's final notification. */
+export function retainOwnedRegistrationForMonitorNotification(key: TurnRegistrationKey): void {
+	if (lookupOwnedRegistration(key.jobId, key.jobGeneration, key.endpointId ?? "") === key) {
+		monitorNotificationRegistrations.add(key);
+	}
+}
+
+/** Progress carries ownership for authorization but never settles the job's final notification. */
+export function markMonitorProgressEnvelope(envelope: OwnedCompletionEnvelope): void {
+	monitorProgressEnvelopes.add(envelope);
+}
+
+export function isMonitorProgressEnvelope(envelope: OwnedCompletionEnvelope): boolean {
+	return monitorProgressEnvelopes.has(envelope);
+}
+
+/** Drop an undeliverable final monitor notification. */
+export function settleMonitorNotificationRegistration(key: TurnRegistrationKey): void {
+	if (monitorNotificationRegistrations.has(key)) settleOwnedCompletionRegistration(key);
+}
+
+/** Settle an exact registration after delivery or a terminal discard, not a job poll or self-cancel. */
+export function settleOwnedCompletionRegistration(key: TurnRegistrationKey): void {
+	removeOwnedRegistration(key, true);
+}
+
 export function unregisterOwnedRegistration(key: TurnRegistrationKey): void {
+	removeOwnedRegistration(key, false);
+}
+
+function removeOwnedRegistration(key: TurnRegistrationKey, settleCompletion: boolean): void {
 	const mapKey = `${key.endpointId ?? ""}\u0000${key.jobId}\u0000${key.jobGeneration}`;
 	// Only remove the EXACT five-tuple: the (jobId, jobGeneration) pair may
 	// have been REBOUND to another lineage/epoch/endpoint (which
@@ -437,6 +470,7 @@ export function unregisterOwnedRegistration(key: TurnRegistrationKey): void {
 	// later scope:"owned" abort could then omit it and report stopped_owned
 	// while it stays active (review thread P1).
 	const matches = (r: TurnRegistrationKey) =>
+		(settleCompletion || !monitorNotificationRegistrations.has(r)) &&
 		r.lineageIdHash === key.lineageIdHash &&
 		r.promptAttemptEpoch === key.promptAttemptEpoch &&
 		r.endpointGeneration === key.endpointGeneration &&
@@ -445,6 +479,8 @@ export function unregisterOwnedRegistration(key: TurnRegistrationKey): void {
 	const existing = ownedRegistrations.get(mapKey);
 	if (existing && matches(existing)) {
 		ownedRegistrations.delete(mapKey);
+		monitorNotificationRegistrations.delete(existing);
+		retentionBacklog.delete(mapKey);
 	}
 	// The registration may already have been EVICTED into the retained
 	// evidence (a TERMINAL job whose envelope is still queued) while its
@@ -454,8 +490,8 @@ export function unregisterOwnedRegistration(key: TurnRegistrationKey): void {
 	const retained = retainedOwnershipTuples.get(mapKey);
 	if (retained && matches(retained)) {
 		retainedOwnershipTuples.delete(mapKey);
+		monitorNotificationRegistrations.delete(retained);
 	}
-	retentionBacklog.delete(mapKey);
 }
 /**
  * Enumerate every exact owned registration belonging to one aborted turn
@@ -472,7 +508,7 @@ export function unregisterOwnedRegistration(key: TurnRegistrationKey): void {
  * all later owned aborts fail closed (review thread P2). */
 export function retireOwnedRegistrationsForEndpoint(endpointId: string): void {
 	for (const reg of [...ownedRegistrations.values(), ...retainedOwnershipTuples.values()]) {
-		if (reg.endpointId === endpointId) unregisterOwnedRegistration(reg);
+		if (reg.endpointId === endpointId) settleOwnedCompletionRegistration(reg);
 	}
 	// Retire the endpoint's saturation authority too: the skipped
 	// (unregistered) job's work is torn down with the endpoint, so the affected
@@ -691,7 +727,7 @@ export async function settleOwnedWork(
 	// registrations are settled, so remove them — otherwise they occupy the
 	// attempt indefinitely and the retained-policy tombstone eviction cannot
 	// distinguish live work from finished work (review thread P2).
-	for (const reg of exactJobs) unregisterOwnedRegistration(reg);
+	for (const reg of exactJobs) settleOwnedCompletionRegistration(reg);
 	return "stopped";
 }
 export interface LineageBinding {
@@ -1106,6 +1142,7 @@ export function resetTerminalAbortRegistriesForTests(): void {
 	activeScopes.clear();
 	activeScopeByAttempt.clear();
 	ownedRegistrations.clear();
+	monitorNotificationRegistrations = new WeakSet();
 	lineageByToolCall.clear();
 	settledToolCallLineages.clear();
 	retainedOwnershipTuples.clear();
