@@ -901,6 +901,37 @@ test("preserves typed registry errors and maps unknown failures to internal", as
 	});
 });
 
+test("preserves a pre-admission refusal marker through the host control protocol", async () => {
+	const prompt = OPERATIONS.find(row => row.sdkId === "turn.prompt")!;
+	const marked = await dispatchControl(
+		{
+			prompt: () => {
+				throw Object.assign(new Error("Cannot start a turn while restart is in progress."), {
+					code: "busy",
+					admitted: false,
+				});
+			},
+		} as unknown as ControlSurface,
+		prompt,
+		request(prompt),
+	);
+	expect(marked).toMatchObject({
+		ok: false,
+		error: { code: "busy", message: "Cannot start a turn while restart is in progress.", admitted: false },
+	});
+	const unmarked = await dispatchControl(
+		{
+			prompt: () => {
+				throw Object.assign(new Error("Session maintenance is running."), { code: "busy" });
+			},
+		} as unknown as ControlSurface,
+		prompt,
+		request(prompt),
+	);
+	expect(unmarked).toMatchObject({ ok: false, error: { code: "busy" } });
+	expect(unmarked.error).not.toHaveProperty("admitted");
+});
+
 test("preserves an uncertain queued steer refusal through the host control protocol", async () => {
 	const steer = OPERATIONS.find(row => row.sdkId === "turn.steer")!;
 	const response = await dispatchControl(

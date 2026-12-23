@@ -948,6 +948,33 @@ describe("Coordinator MCP canonical SDK controls", () => {
 		expect(controls.filter(control => control.operation === "turn.steer")).toHaveLength(0);
 	});
 
+	it("propagates a remote pre-admission refusal marker through the prompt path", async () => {
+		const root = await tempRoot();
+		const controls: SdkControl[] = [];
+		const server = await createSdkControlServer(root, controls, [], undefined, undefined, undefined, undefined, {
+			controlResult: control =>
+				control.operation === "turn.prompt"
+					? {
+							ok: false,
+							error: {
+								code: "busy",
+								message: "Cannot start a turn while a handoff is in progress.",
+								admitted: false,
+							},
+						}
+					: undefined,
+		});
+		await registerSdkSession(server, root);
+		const response = await server.callTool("gjc_coordinator_send_prompt", {
+			session_id: "visible-session",
+			prompt: "refused before admission",
+			idempotency_key: "pre-admission-marker-work",
+			allow_mutation: true,
+		});
+		expect(response).toMatchObject({ ok: false, error: { code: "unavailable", admitted: false } });
+		expect(controls.filter(control => control.operation === "turn.prompt")).toHaveLength(1);
+	}, 20_000);
+
 	it("retries an unobserved steer with the same durable client reference", async () => {
 		const root = await tempRoot();
 		const controls: SdkControl[] = [];

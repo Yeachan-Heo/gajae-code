@@ -1449,12 +1449,17 @@ function boundedPublicValue(value: unknown, budget: { remaining: number }, depth
 				field && typeof field === "object" && !Array.isArray(field)
 					? (field as Record<string, unknown>).message
 					: undefined;
+			const admitted =
+				field && typeof field === "object" && !Array.isArray(field)
+					? (field as Record<string, unknown>).admitted === false
+					: false;
 			output[key] = {
 				code,
 				message:
 					code === "spawn_failed" && typeof rawMessage === "string" && boundedDiagnostic !== undefined
 						? boundedPublicValue(rawMessage, budget, depth + 1)
 						: PUBLIC_ERROR_MESSAGES[code],
+				...(admitted ? { admitted: false } : {}),
 				...(boundedDiagnostic === undefined ? {} : { diagnostic: boundedDiagnostic }),
 			};
 		} else {
@@ -5094,6 +5099,7 @@ export function createCoordinatorMcpServer(options: CoordinatorMcpServerOptions 
 			throw new SdkClientError(
 				typeof error?.code === "string" ? error.code : "unavailable",
 				typeof error?.message === "string" ? error.message : `SDK ${operation} request failed.`,
+				error ?? undefined,
 			);
 		}
 		return response;
@@ -5354,11 +5360,13 @@ export function createCoordinatorMcpServer(options: CoordinatorMcpServerOptions 
 			diagnostic && diagnostic !== PUBLIC_ERROR_MESSAGES[code]
 				? `${PUBLIC_ERROR_MESSAGES[code]} Cause: ${diagnostic}`
 				: PUBLIC_ERROR_MESSAGES[code];
+		const admitted = error instanceof SdkClientError && error.admitted === false ? (false as const) : undefined;
 		return {
 			ok: false,
 			error: {
 				code,
 				message,
+				...(admitted === false ? { admitted: false } : {}),
 				...(diagnostic && diagnostic !== PUBLIC_ERROR_MESSAGES[code] ? { diagnostic } : {}),
 			},
 		};

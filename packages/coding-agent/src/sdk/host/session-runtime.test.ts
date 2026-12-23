@@ -13565,6 +13565,7 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 				createdAt: at,
 				acceptedAt: at,
 				status: "rejected" as const,
+				rejectionProvenance: "pre_send_refusal_v1" as const,
 				settledAt: at,
 				error: { code: "turn_not_active", message: "The expected run is not active." },
 			});
