@@ -1117,7 +1117,15 @@ function derivedSpillFailure(result: NativeExactUnlinkResult): SessionDeleteVeri
 
 // A path pair identifies a plan, not its outcome. Only a receipt issued by this
 // process can prove a residue-free completion; serialized copies fail closed.
-const completedSpillOwners = new WeakMap<SessionDerivedCompletedSpill, SessionDerivedArtifactsAuthorization>();
+const completedSpillOwners = new WeakMap<
+	SessionDerivedCompletedSpill,
+	{
+		owner: SessionDerivedArtifactsAuthorization;
+		parent: SessionDerivedArtifactsAuthorization["parentIdentity"];
+		identity: SessionStorageFileIdentity;
+		transcript: string;
+	}
+>();
 
 function copyDerivedCompletedSpills(
 	source: readonly SessionDerivedCompletedSpill[] | undefined,
@@ -3251,7 +3259,12 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				spillPath: spill.path,
 				plannedQuarantinePath: spill.plannedQuarantinePath,
 			});
-			completedSpillOwners.set(receipt, authorization);
+			completedSpillOwners.set(receipt, {
+				owner: authorization,
+				parent: { ...authorization.parentIdentity },
+				identity: { ...spill.identity },
+				transcript: authorization.transcriptPath,
+			});
 			completedSpillReceipts.set(spill.path, receipt);
 		};
 		const buildPending = (
@@ -3413,7 +3426,15 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 								spill.path === receipt.spillPath &&
 								spill.plannedQuarantinePath === receipt.plannedQuarantinePath,
 						);
-						if (!matched || completedSpillOwners.get(receipt) !== authorization)
+						const proof = completedSpillOwners.get(receipt);
+						if (
+							!matched ||
+							proof?.owner !== authorization ||
+							proof.transcript !== authorization.transcriptPath ||
+							proof.parent.dev !== authorization.parentIdentity.dev ||
+							proof.parent.ino !== authorization.parentIdentity.ino ||
+							!sameDerivedFileIdentity(proof.identity, matched.identity)
+						)
 							throw new SessionDeleteVerificationError(
 								"containment",
 								"Derived completion receipt does not match an authorized spill",

@@ -515,6 +515,16 @@ describe("session derived artifact cleanup", () => {
 			// Model residue-free completion using the actual receipt from the partial run.
 			fs.unlinkSync(first.plannedQuarantinePath);
 			fs.unlinkSync(spillB);
+			const originalInode = first.identity.ino;
+			first.identity.ino += 1n;
+			const changed = await fixture.storage.deleteSessionDerivedArtifacts(
+				fixture.transcriptPath,
+				authorization,
+				blocked,
+			);
+			expect(expectPending(changed).kind).toBe("containment");
+			expect(fs.readFileSync(second.plannedQuarantinePath, "utf8")).toBe("tail\n");
+			first.identity.ino = originalInode;
 			const resumed = await fixture.storage.deleteSessionDerivedArtifacts(
 				fixture.transcriptPath,
 				authorization,
