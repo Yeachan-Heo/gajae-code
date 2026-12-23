@@ -142,6 +142,25 @@ export interface CredentialIfAbsentUploadResponse {
 	epoch?: string;
 }
 
+export type CredentialReadbackStatus = "provider_unserved" | "served" | "unresolved";
+
+/** POST /v1/credential/readback request body. */
+export interface CredentialReadbackRequest {
+	provider: string;
+	credentialIds: number[];
+}
+
+/**
+ * POST /v1/credential/readback response body. `provider_unserved` is the
+ * authoritative broker statement that the provider is intentionally hidden
+ * from snapshots; `served` and `unresolved` never authorize local fallback.
+ */
+export interface CredentialReadbackResponse {
+	status: CredentialReadbackStatus;
+	/** Present only when the client requested mutation-epoch binding. */
+	epoch?: string;
+}
+
 /**
  * SSE event kinds emitted on `GET /v1/snapshot/stream`. The same value is set
  * as the SSE `event:` name (load-bearing for clients) **and** embedded as a

@@ -26,6 +26,7 @@ import type {
 	CredentialDisableResponse,
 	CredentialIfAbsentUploadResponse,
 	CredentialMetadataResponse,
+	CredentialReadbackResponse,
 	CredentialRefreshRequest,
 	CredentialRefreshResponse,
 	CredentialUploadResponse,
@@ -54,6 +55,7 @@ import {
 } from "./types";
 import {
 	credentialDisableRequestSchema,
+	credentialReadbackRequestSchema,
 	credentialRefreshRequestSchema,
 	credentialReplaceRequestSchema,
 	credentialUploadRequestSchema,
@@ -881,6 +883,29 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						logger.warn("auth-broker upload-if-provider-empty failed", { provider, type: credential.type, peer });
 						return json(500, { error: message });
 					}
+				}
+				if (req.method === "POST" && pathname === "/v1/credential/readback") {
+					const parsed = await parseBody(req, credentialReadbackRequestSchema);
+					if (!parsed.ok) return parsed.response;
+					const { provider, credentialIds } = parsed.data;
+					let status: CredentialReadbackResponse["status"];
+					if (opts.storage.isBrokerLocalOnlyProvider(provider)) {
+						status = "provider_unserved";
+					} else {
+						const activeIds = new Set(
+							opts.storage
+								.listCredentialInventory(provider)
+								.filter(row => !row.disabled)
+								.map(row => row.id),
+						);
+						status = credentialIds.every(id => activeIds.has(id)) ? "served" : "unresolved";
+					}
+					logger.info("auth-broker credential readback status", { provider, status, peer });
+					const response: CredentialReadbackResponse = {
+						status,
+						...(includeMutationEpoch ? { epoch } : {}),
+					};
+					return json(200, response);
 				}
 				if (req.method === "POST" && pathname === "/v1/credential/replace") {
 					const parsed = await parseBody(req, credentialReplaceRequestSchema);

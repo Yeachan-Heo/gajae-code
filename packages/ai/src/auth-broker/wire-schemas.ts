@@ -311,3 +311,17 @@ export const credentialIfAbsentUploadResponseSchema = z
 		epoch: z.string().min(1).optional(),
 	})
 	.strict();
+
+export const credentialReadbackRequestSchema = z
+	.object({
+		provider: z.string().min(1),
+		credentialIds: z.array(z.number().int().positive().max(Number.MAX_SAFE_INTEGER)).min(1),
+	})
+	.strict();
+
+export const credentialReadbackResponseSchema = z
+	.object({
+		status: z.enum(["provider_unserved", "served", "unresolved"]),
+		epoch: z.string().min(1).optional(),
+	})
+	.strict();

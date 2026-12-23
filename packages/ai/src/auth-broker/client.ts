@@ -15,6 +15,8 @@ import type {
 	CredentialDisableResponse,
 	CredentialIfAbsentUploadResponse,
 	CredentialMetadataResponse,
+	CredentialReadbackRequest,
+	CredentialReadbackResponse,
 	CredentialRefreshRequest,
 	CredentialRefreshResponse,
 	CredentialReplaceResponse,
@@ -41,6 +43,7 @@ import {
 	credentialDisableResponseSchema,
 	credentialIfAbsentUploadResponseSchema,
 	credentialMetadataResponseSchema,
+	credentialReadbackResponseSchema,
 	credentialRefreshResponseSchema,
 	credentialReplaceResponseSchema,
 	credentialUploadResponseSchema,
@@ -469,6 +472,21 @@ export class AuthBrokerClient {
 			maxRetries: 0,
 			signal,
 		}) as Promise<CredentialIfAbsentUploadResponse>;
+	}
+
+	/** Authoritative broker status after an accepted upload's receipt is missing from the snapshot. */
+	async readbackCredentialStatus(
+		provider: string,
+		credentialIds: readonly number[],
+		signal?: AbortSignal,
+	): Promise<CredentialReadbackResponse> {
+		const body: CredentialReadbackRequest = { provider, credentialIds: [...credentialIds] };
+		return this.#request("POST", "/v1/credential/readback", {
+			body,
+			schema: credentialReadbackResponseSchema,
+			headers: { [AUTH_BROKER_MUTATION_EPOCH_HEADER]: AUTH_BROKER_MUTATION_EPOCH_VERSION },
+			signal,
+		}) as Promise<CredentialReadbackResponse>;
 	}
 
 	async replaceCredentials(

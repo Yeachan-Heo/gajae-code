@@ -52,6 +52,7 @@ import { cleanReason } from "./redact";
 import {
 	type CredentialIfAbsentUploadResponse,
 	type CredentialMetadataRecord,
+	type CredentialReadbackResponse,
 	DEFAULT_REFRESH_SKEW_MS,
 	type RefresherSchedule,
 	type SnapshotEntry,
@@ -1305,10 +1306,46 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		}
 		const missing = [...targetReceipts.values()].filter(receipt => !servedById.has(receipt.id));
 		if (missing.length === 0) return;
+		const boundEpoch = receiptEpoch ?? requestEpoch;
+		if (await this.#confirmAuthoritativelyUnserved(provider, missing, boundEpoch)) {
+			throw new AuthBrokerUnservedProviderError(provider, [...targetReceipts.values()]);
+		}
 		throw new AuthBrokerReceiptAuthorityError(
 			provider,
 			`The auth broker acknowledged the ${provider} upload but the refreshed snapshot omits the receipt row; the outcome is unresolved. Preserve the upload intent and re-sync with the broker administrator.`,
 		);
+	}
+
+	/**
+	 * Ask the broker whether a missing receipt row is explained by an
+	 * intentional provider pause. A legacy broker (404), a transport failure, an
+	 * epoch mismatch, or any other status stays unresolved so a concurrent
+	 * disable can never be mistaken for an unserved provider.
+	 */
+	async #confirmAuthoritativelyUnserved(
+		provider: string,
+		missing: readonly AuthCredentialSnapshotEntry[],
+		boundEpoch: string | undefined,
+	): Promise<boolean> {
+		let response: CredentialReadbackResponse;
+		try {
+			response = await this.#client.readbackCredentialStatus(
+				provider,
+				missing.map(receipt => receipt.id),
+			);
+		} catch (error) {
+			logger.debug("auth-broker readback status unavailable; retaining unresolved upload", {
+				provider,
+				error: String(error),
+			});
+			return false;
+		}
+		if (response.status !== "provider_unserved") return false;
+		if (boundEpoch === undefined || response.epoch !== boundEpoch) {
+			logger.debug("auth-broker readback status epoch mismatch; retaining unresolved upload", { provider });
+			return false;
+		}
+		return true;
 	}
 
 	/**

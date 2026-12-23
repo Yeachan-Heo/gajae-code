@@ -25,6 +25,7 @@ import {
 	buildAccountInventorySnapshot,
 	checkAccountInventory,
 	clearPersistentPinForRemovedRows,
+	safeAccountLabel,
 } from "../session/account-inventory";
 import { CREDENTIAL_STORE_UNREADABLE_MESSAGE } from "../session/credential-store-errors";
 import {
@@ -112,7 +113,8 @@ function selectorFromInput(raw: string | undefined): AuthCredentialSelector {
 }
 
 function inventoryIdentity(row: CredentialInventoryRecord): string | undefined {
-	return typeof row.identityLabel === "string" ? row.identityLabel : undefined;
+	if (typeof row.identityLabel !== "string") return undefined;
+	return safeAccountLabel(row.identityLabel) ?? undefined;
 }
 
 function formatCandidate(row: CredentialInventoryRecord): string {
@@ -338,7 +340,7 @@ async function runPin(
 }
 
 function safeSelectorText(value: string): string {
-	return /[\u0000-\u001f\u007f-\u009f]/u.test(value) ? JSON.stringify(value) : value;
+	return safeAccountLabel(value) ?? JSON.stringify(value);
 }
 
 /**

@@ -1430,4 +1430,119 @@ describe("PR 7930 public routing regressions", () => {
 		expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
 		await hybrid().waitForReady?.();
 	});
+
+	test("R24 authoritative unserved readback commits an accepted upload to local fallback", async () => {
+		const pausedStore = new SqliteAuthCredentialStore(new Database(":memory:"));
+		const pausedStorage = new AuthStorage(pausedStore);
+		const pausedServer = startAuthBroker({
+			storage: pausedStorage,
+			bind: "127.0.0.1:0",
+			bearerTokens: ["token"],
+			disableRefresher: true,
+		});
+		const pausedClient = new AuthBrokerClient({ url: pausedServer.url, token: "token" });
+		const pausedRemote = new RemoteAuthCredentialStore({ client: pausedClient, streamSnapshots: false });
+		const provider = "tenant:paused-provider";
+		let acceptedId: number | undefined;
+		let upload: ReturnType<typeof spyOn> | undefined;
+		try {
+			await pausedRemote.refreshSnapshot();
+			const originalUpload = pausedClient.uploadCredential.bind(pausedClient);
+			upload = spyOn(pausedClient, "uploadCredential").mockImplementation(async (...args) => {
+				const receipt = await originalUpload(...args);
+				acceptedId = receipt.entries.find(
+					entry => entry.credential.type === "api_key" && entry.credential.key === credential.key,
+				)?.id;
+				// The broker accepted the row, then an operator paused the provider before readback.
+				pausedStore.markBrokerLocalProvider("tenant", "paused-provider");
+				return receipt;
+			});
+			const store = new HybridAuthCredentialStore({
+				broker: pausedRemote,
+				local,
+				brokerAuthority: AUTHORITY,
+			});
+			const rows = await store.upsertAuthCredentialRemote(provider, credential);
+			expect(rows.map(row => row.credential)).toEqual([credential]);
+			if (acceptedId === undefined) throw new Error("missing accepted credential id");
+			expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([provider]);
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([]);
+			expect(local.listPendingRevocations(AUTHORITY)).toEqual([{ provider, brokerCredentialId: acceptedId }]);
+			expect(store.listAuthCredentials(provider).map(row => row.credential)).toEqual([credential]);
+		} finally {
+			upload?.mockRestore();
+			pausedRemote.close();
+			await pausedServer.close();
+			pausedStorage.close();
+		}
+	});
+
+	test("R24 unserved readback with a mismatched epoch stays unresolved", async () => {
+		const pausedStore = new SqliteAuthCredentialStore(new Database(":memory:"));
+		const pausedStorage = new AuthStorage(pausedStore);
+		const pausedServer = startAuthBroker({
+			storage: pausedStorage,
+			bind: "127.0.0.1:0",
+			bearerTokens: ["token"],
+			disableRefresher: true,
+		});
+		const pausedClient = new AuthBrokerClient({ url: pausedServer.url, token: "token" });
+		const pausedRemote = new RemoteAuthCredentialStore({ client: pausedClient, streamSnapshots: false });
+		const provider = "tenant:paused-provider";
+		let upload: ReturnType<typeof spyOn> | undefined;
+		let readback: ReturnType<typeof spyOn> | undefined;
+		try {
+			await pausedRemote.refreshSnapshot();
+			const originalUpload = pausedClient.uploadCredential.bind(pausedClient);
+			upload = spyOn(pausedClient, "uploadCredential").mockImplementation(async (...args) => {
+				const receipt = await originalUpload(...args);
+				pausedStore.markBrokerLocalProvider("tenant", "paused-provider");
+				return receipt;
+			});
+			const originalReadback = pausedClient.readbackCredentialStatus.bind(pausedClient);
+			readback = spyOn(pausedClient, "readbackCredentialStatus").mockImplementation(async (...args) => ({
+				...(await originalReadback(...args)),
+				epoch: "mismatched-epoch",
+			}));
+			const store = new HybridAuthCredentialStore({
+				broker: pausedRemote,
+				local,
+				brokerAuthority: AUTHORITY,
+			});
+			await expect(store.upsertAuthCredentialRemote(provider, credential)).rejects.toBeInstanceOf(
+				AuthBrokerReceiptAuthorityError,
+			);
+			expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([{ provider, mode: "upsert" }]);
+			expect(local.listAuthCredentials(`${AUTHORITY}:${provider}`)).toEqual([]);
+		} finally {
+			readback?.mockRestore();
+			upload?.mockRestore();
+			pausedRemote.close();
+			await pausedServer.close();
+			pausedStorage.close();
+		}
+	});
+
+	for (const method of ["upsert", "replace", "ifAbsent", "import"] as const) {
+		test(`R24 deterministic local-inference rejection releases its intent and allows retry (${method})`, async () => {
+			const loopbackKey = { type: "api_key" as const, key: "local-inference", origin: "http://127.0.0.1:8000" };
+			const safeKey = { type: "api_key" as const, key: "safe-inference", origin: "https://inference.example.com" };
+			const attempt = (credential: typeof loopbackKey | typeof safeKey) => {
+				const store = hybrid();
+				if (method === "replace") return store.replaceAuthCredentialsRemote("vllm", [credential]);
+				if (method === "ifAbsent") return store.upsertAuthCredentialRemoteIfAbsent!("vllm", credential);
+				if (method === "import") return store.insertAuthCredentialRemoteIfProviderEmpty("vllm", credential);
+				return store.upsertAuthCredentialRemote("vllm", credential);
+			};
+			await expect(attempt(loopbackKey)).rejects.toThrow("Loopback vllm API keys stay in client-local storage");
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([]);
+			expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
+			expect(local.listPendingRevocations(AUTHORITY)).toEqual([]);
+			await hybrid().waitForReady?.();
+			await attempt(safeKey);
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([]);
+			expect(brokerStorage.listCredentialInventory("vllm")).toHaveLength(1);
+		});
+	}
 });

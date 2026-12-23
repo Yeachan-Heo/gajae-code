@@ -118,6 +118,10 @@ export interface AccountInventoryCheckResult {
 	reason?: string;
 }
 
+export function safeAccountLabel(value: unknown): string | null {
+	return asSafeLabel(value);
+}
+
 function asSafeLabel(value: unknown): string | null {
 	if (typeof value !== "string") return null;
 	const normalized = value
