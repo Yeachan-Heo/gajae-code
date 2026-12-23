@@ -38,10 +38,11 @@ async function workspace() {
 	return { root, agentDir, cwd };
 }
 
-function stubManager(options: { cwd: string; closeError?: unknown }) {
+function stubManager(options: { cwd: string; closeError?: unknown; confined?: boolean }) {
 	let closeCalls = 0;
 	const manager = {
 		getCwd: () => options.cwd,
+		isFilesystemConfined: () => options.confined === true,
 		getArtifactsDir: () => null,
 		isManagedDestination: () => false,
 		getManagedLegacyLocalMigrationSource: () => null,
@@ -248,6 +249,53 @@ test("a transcript recorded for another project is refused before construction a
 	).rejects.toThrow("Session project does not match catalog");
 	expect(constructed).toBe(false);
 	expect(closeCalls()).toBe(1);
+});
+
+test("a missing explicit transcript is created under the requested cwd", async () => {
+	const { root, agentDir, cwd } = await workspace();
+	const directory = path.join(root, "explicit-transcripts");
+	const file = path.join(directory, "missing-session.jsonl");
+	let constructed = 0;
+	const createSession = async (): Promise<CreateAgentSessionResult> => {
+		constructed++;
+		throw stopped;
+	};
+	await expect(
+		createEmbeddedAgentSession({ cwd, agentDir, storage: { directory, file }, createSession }),
+	).rejects.toBe(stopped);
+	const header = JSON.parse((await Bun.file(file).text()).split("\n")[0] ?? "{}");
+	expect(header.type).toBe("session");
+	expect(header.cwd).toBe(cwd);
+	expect(constructed).toBe(1);
+	// The created transcript records the requested project, so reopening it succeeds.
+	await expect(
+		createEmbeddedAgentSession({ cwd, agentDir, storage: { directory, file }, createSession }),
+	).rejects.toBe(stopped);
+	expect(constructed).toBe(2);
+});
+
+test("a confined manager disables project settings while an unconfined manager keeps them", async () => {
+	const { agentDir, cwd } = await workspace();
+	await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
+	await Bun.write(path.join(cwd, ".gjc", "config.yml"), YAML.stringify({ task: { isolation: { mode: "apfs" } } }));
+	const observed: string[] = [];
+	const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
+		observed.push(options.settings?.get("task.isolation.mode") ?? "");
+		throw stopped;
+	};
+	for (const confined of [true, false]) {
+		const manager = SessionManager.create(
+			cwd,
+			path.join(cwd, ...(confined ? [".gjc", "confined-transcripts"] : ["unconfined-transcripts"])),
+			undefined,
+			"exempt",
+			confined,
+		);
+		await expect(createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession })).rejects.toBe(
+			stopped,
+		);
+	}
+	expect(observed).toEqual(["none", "apfs"]);
 });
 
 test("a failed construction closes the manager and releases settings even when the close fails", async () => {

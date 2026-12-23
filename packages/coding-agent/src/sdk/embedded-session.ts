@@ -81,9 +81,16 @@ export async function createEmbeddedAgentSession(
 	let preflightManager: SessionManager | undefined;
 	let preflightSettings: Settings | undefined;
 	try {
+		// A confined root is model-writable, so its settings layer must not configure the host
+		// (task-isolation guidance, plugins, MCP); match createAgentSession's supplied-manager safeguard.
+		const confinedManager = "manager" in storage && storage.manager.isFilesystemConfined();
 		// Load the scoped settings before opening a persistent manager: its ownership mode decides
 		// whether a held transcript is refused, exactly as createAgentSession derives it.
-		preflightSettings = await Settings.loadForScope({ cwd: options.cwd, agentDir: options.agentDir });
+		preflightSettings = await Settings.loadForScope({
+			cwd: options.cwd,
+			agentDir: options.agentDir,
+			...(confinedManager ? { projectSettings: false } : {}),
+		});
 		// A manager this factory builds claims its session under the embedding's `owner` surface and
 		// scoped settings mode, as one `createAgentSession` builds does; a held session throws
 		// `SessionHeldError` here, before any write.
@@ -92,7 +99,16 @@ export async function createEmbeddedAgentSession(
 		else {
 			const ownership = embeddedOwnership(options.owner, preflightSettings);
 			preflightManager = storage.file
-				? await SessionManager.open(storage.file, destination, undefined, undefined, undefined, ownership)
+				? await SessionManager.open(
+						storage.file,
+						destination,
+						undefined,
+						undefined,
+						undefined,
+						ownership,
+						"none",
+						options.cwd,
+					)
 				: SessionManager.create(options.cwd, destination, undefined, ownership);
 		}
 		const candidate = preflightManager;
