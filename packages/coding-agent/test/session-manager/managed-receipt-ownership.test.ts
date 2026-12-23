@@ -272,6 +272,7 @@ describe("managed artifact completion receipt resume", () => {
 		it(`resumes transcript deletion via ${resumeFlow} after a durable completion receipt without a retained root`, async () => {
 			const fixture = await managedDeletionFixture();
 			const tombstones = await interruptAfterArtifactsRemovedReceipt(fixture);
+			expect(fs.existsSync(fixture.transcript)).toBe(true);
 			if (resumeFlow === "public API retry") {
 				const result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
 				expect(["deleted", "already_deleted"]).toContain(result.kind);
@@ -293,16 +294,55 @@ describe("managed artifact completion receipt resume", () => {
 	it("resumes transcript deletion from a receipt-bound scrubbed removing root without pending receipts", async () => {
 		const fixture = await managedDeletionFixture();
 		const { tombstones } = await interruptAfterScrubbedRemovingArtifacts(fixture);
+		expect(fs.existsSync(fixture.transcript)).toBe(true);
 		const result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
 		expect(["deleted", "already_deleted"]).toContain(result.kind);
 		expect(fs.existsSync(fixture.transcript)).toBe(false);
 		expect(fs.readdirSync(tombstones).some(name => name.includes(".cleanup-completed-"))).toBe(true);
 	});
 
+	for (const resumeFlow of ["public API retry", "reconcile"] as const) {
+		it(`resumes transcript deletion via ${resumeFlow} when the receipt-bound scrubbed removing root is already absent`, async () => {
+			const fixture = await managedDeletionFixture();
+			const { tombstones, retainedRoot } = await interruptAfterScrubbedRemovingArtifacts(fixture);
+			fs.rmSync(retainedRoot, { recursive: true, force: true });
+			expect(fs.existsSync(fixture.transcript)).toBe(true);
+			expect(fs.existsSync(retainedRoot)).toBe(false);
+			if (resumeFlow === "public API retry") {
+				const result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
+				expect(["deleted", "already_deleted"]).toContain(result.kind);
+			} else {
+				const restarted = resolveManagedScope({
+					cwd: fixture.cwd,
+					agentDir: fixture.agentDir,
+					sessionsRoot: fixture.sessionsRoot,
+				});
+				if (restarted.kind !== "resolved") throw new Error(restarted.message);
+				await reconcileManagedTombstones(restarted.scope);
+			}
+			expect(fs.existsSync(fixture.transcript)).toBe(false);
+			expect(fs.existsSync(fixture.transcript.slice(0, -6))).toBe(false);
+			expect(fs.readdirSync(tombstones).some(name => name.includes(".cleanup-completed-"))).toBe(true);
+		});
+	}
+
 	it("rejects a receipt-bound removing root that still carries payload", async () => {
 		const fixture = await managedDeletionFixture();
 		const { retainedRoot } = await interruptAfterScrubbedRemovingArtifacts(fixture);
 		await Bun.write(path.join(retainedRoot, "artifact.txt"), "payload");
+		expect(fs.existsSync(fixture.transcript)).toBe(true);
+		const result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
+		expect(result.kind).toBe("error");
+		expect(fs.existsSync(fixture.transcript)).toBe(true);
+	});
+
+	it("rejects a replaced receipt-bound removing root before transcript deletion", async () => {
+		const fixture = await managedDeletionFixture();
+		const { retainedRoot } = await interruptAfterScrubbedRemovingArtifacts(fixture);
+		fs.rmSync(retainedRoot, { recursive: true, force: true });
+		fs.mkdirSync(retainedRoot, { recursive: true });
+		await Bun.write(path.join(retainedRoot, "replacement.txt"), "replacement payload");
+		expect(fs.existsSync(fixture.transcript)).toBe(true);
 		const result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
 		expect(result.kind).toBe("error");
 		expect(fs.existsSync(fixture.transcript)).toBe(true);
