@@ -1,5 +1,5 @@
 /**
- * Crash fingerprinting, algorithms v1 through v3.
+ * Crash fingerprinting, algorithms v1 through v4.
  *
  * A fingerprint is a stable, versioned identity for a crash *class*, computed
  * at `recordFatalCrash` time from the already-captured diagnostic text (error
@@ -29,18 +29,21 @@
  * lowercase hex characters (128 bits). Version 2 extends credential redaction
  * while retaining this domain string so unaffected crash classes keep their
  * existing identity; records carry the normalizer version in their marker.
- * Version 3 adds folded and multiline credential handling. V2 verification
- * uses a frozen normalizer, independent of evolving persistence-time policy.
+ * Version 3 adds folded and multiline credential handling. Version 4 extends
+ * multiline key/value separator handling. V2 and V3 verification use frozen
+ * normalizers, independent of evolving persistence-time policy.
  */
 import { createHash } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
 import { redactCrashSecrets, redactCrashSecretsV1 } from "./crash-redaction";
 import { redactCrashSecrets as redactCrashSecretsV2 } from "./crash-redaction-v2";
+import { redactCrashSecrets as redactCrashSecretsV3 } from "./crash-redaction-v3";
 
 /** Algorithm version recorded beside every emitted fingerprint. */
-export const CRASH_FINGERPRINT_VERSION = 3;
+export const CRASH_FINGERPRINT_VERSION = 4;
 const CRASH_FINGERPRINT_VERSION_V1 = 1;
+const CRASH_FINGERPRINT_VERSION_V3 = 3;
 /** Hex length of a published fingerprint (128 bits). */
 export const CRASH_FINGERPRINT_HEX_LENGTH = 32;
 /** Matches exactly a published fingerprint. */
@@ -211,6 +214,34 @@ function relativizeInApp(location: string, installRoot: string): string | undefi
 	return undefined;
 }
 
+function normalizedCrashFrameLine(line: string, installRoot: string): string | undefined {
+	const parsed = parseStackFrame(line);
+	if (!parsed) return undefined;
+	const relative = relativizeInApp(stripLocation(parsed.location), installRoot);
+	if (relative === undefined) return undefined;
+	return truncateUtf8(`${relative}#${normalizeFunctionName(parsed.functionName)}`, FRAME_MAX_BYTES);
+}
+
+export interface SelectedCrashFrameLine {
+	readonly index: number;
+	readonly line: string;
+	readonly normalized: string;
+}
+
+/** Original stack lines that participate in fingerprint identity, newest first, capped at three. */
+export function selectCrashFrameLines(stack: string, options: CrashFingerprintOptions = {}): SelectedCrashFrameLine[] {
+	const installRoot = options.installRoot ?? defaultInstallRoot();
+	const selected: SelectedCrashFrameLine[] = [];
+	const lines = stack.split("\n");
+	for (let index = 0; index < lines.length && selected.length < MAX_FRAMES; index++) {
+		const line = lines[index] ?? "";
+		const normalized = normalizedCrashFrameLine(line, installRoot);
+		if (normalized === undefined) continue;
+		selected.push({ index, line, normalized });
+	}
+	return selected;
+}
+
 /**
  * Normalized in-app frames, newest first, capped at three.
  *
@@ -220,16 +251,7 @@ function relativizeInApp(location: string, installRoot: string): string | undefi
  * accepted and documented v1 property.
  */
 export function normalizeCrashFrames(stack: string, options: CrashFingerprintOptions = {}): string[] {
-	const installRoot = options.installRoot ?? defaultInstallRoot();
-	const frames: string[] = [];
-	for (const line of stack.split("\n")) {
-		if (frames.length >= MAX_FRAMES) break;
-		const parsed = parseStackFrame(line);
-		if (!parsed) continue;
-		const relative = relativizeInApp(stripLocation(parsed.location), installRoot);
-		if (relative === undefined) continue;
-		frames.push(truncateUtf8(`${relative}#${normalizeFunctionName(parsed.functionName)}`, FRAME_MAX_BYTES));
-	}
+	const frames = selectCrashFrameLines(stack, options).map(selected => selected.normalized);
 	return frames.length > 0 ? frames : [NO_APP_FRAME];
 }
 
@@ -254,7 +276,10 @@ function computeFingerprint(
 			: version === 2
 				? (message: string, opts: CrashFingerprintOptions) =>
 						normalizeCrashMessageWithRedactor(message, opts, redactCrashSecretsV2)
-				: normalizeCrashMessage;
+				: version === 3
+					? (message: string, opts: CrashFingerprintOptions) =>
+							normalizeCrashMessageWithRedactor(message, opts, redactCrashSecretsV3)
+					: normalizeCrashMessage;
 	const fingerprintErrorName = truncateUtf8(normalizeMessage(input.name, options) || "Error", 128);
 	const fingerprintMessageClass = normalizeMessage(input.message, options);
 	const errorName =
@@ -332,6 +357,21 @@ export function computeHandledErrorFingerprintV2(
 	options: CrashFingerprintOptions = {},
 ): CrashFingerprint {
 	return computeFingerprint(input, options, false, 2);
+}
+
+/** Immutable v3 identities; displayed fields still use current redaction. */
+export function computeCrashFingerprintV3(
+	input: CrashFingerprintInput,
+	options: CrashFingerprintOptions = {},
+): CrashFingerprint {
+	return computeFingerprint(input, options, true, CRASH_FINGERPRINT_VERSION_V3);
+}
+
+export function computeHandledErrorFingerprintV3(
+	input: CrashFingerprintInput,
+	options: CrashFingerprintOptions = {},
+): CrashFingerprint {
+	return computeFingerprint(input, options, false, CRASH_FINGERPRINT_VERSION_V3);
 }
 
 /** The machine-readable identity line appended to every new crash record. */
