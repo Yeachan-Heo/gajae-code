@@ -131,7 +131,7 @@ async function createManagedSession(): Promise<{ file: string; id: string; cwd: 
 	return { file, id, cwd };
 }
 
-async function createOwnerJournalSession(): Promise<{
+async function createOwnerJournalSession(withJournal: boolean): Promise<{
 	file: string;
 	id: string;
 	cwd: string;
@@ -167,20 +167,22 @@ async function createOwnerJournalSession(): Promise<{
 		taskArtifactOwner: owner.locator,
 	};
 	await fs.writeFile(file, `${JSON.stringify(header)}\n`, { mode: 0o600 });
-	const target = managedSessionScope.bindManagedGcSessionRetirementTarget(scope, file);
-	const evidence = captureTaskArtifactOwnerDeletionEvidence(context, id, target.taskArtifactOwnerLocator);
-	if (!evidence) throw new Error("Expected task artifact owner deletion evidence");
-	await managedSessionScope.publishManagedGcSessionRetirementReceipt(scope, {
-		...target,
-		state: "prepared",
-		taskArtifactOwnerDeletionEvidence: evidence,
-	});
-	await managedSessionScope.publishManagedGcSessionRetirementReceipt(scope, {
-		...target,
-		state: "artifacts_removed",
-		taskArtifactOwnerDeletionEvidence: evidence,
-		artifactsRemoved: true,
-	});
+	if (withJournal) {
+		const target = managedSessionScope.bindManagedGcSessionRetirementTarget(scope, file);
+		const evidence = captureTaskArtifactOwnerDeletionEvidence(context, id, target.taskArtifactOwnerLocator);
+		if (!evidence) throw new Error("Expected task artifact owner deletion evidence");
+		await managedSessionScope.publishManagedGcSessionRetirementReceipt(scope, {
+			...target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: evidence,
+		});
+		await managedSessionScope.publishManagedGcSessionRetirementReceipt(scope, {
+			...target,
+			state: "artifacts_removed",
+			taskArtifactOwnerDeletionEvidence: evidence,
+			artifactsRemoved: true,
+		});
+	}
 	return {
 		file,
 		id,
@@ -545,13 +547,13 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(await Bun.file(file).exists()).toBe(false);
 	});
 
-	it("rejects a fresh SDK approval without resuming an existing owner journal", async () => {
-		const fixture = await createOwnerJournalSession();
+	it.each([true, false])("refuses separate task owner retirement with preexisting journal: %s", async withJournal => {
+		const fixture = await createOwnerJournalSession(withJournal);
 		const identity = identityOf(fixture.file);
 		const receipts = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "receipts");
 		const tombstones = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
 		const before = await managedSessionScope.readManagedGcSessionRetirementReceipt(fixture.scope, fixture.file);
-		expect(before?.state).toBe("artifacts_removed");
+		expect(before?.state).toBe(withJournal ? "artifacts_removed" : undefined);
 		const ownerBefore = snapshotTree(fixture.ownerDirectory);
 		const receiptFiles = async () =>
 			Promise.all(
@@ -569,7 +571,7 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(await receiptFiles()).toEqual(receiptsBefore);
 		expect(await fs.readdir(tombstones)).toEqual([]);
 		const after = await managedSessionScope.readManagedGcSessionRetirementReceipt(fixture.scope, fixture.file);
-		expect(after?.state).toBe("artifacts_removed");
+		expect(after?.state).toBe(withJournal ? "artifacts_removed" : undefined);
 		expect(after?.taskArtifactOwnerDeletionEvidence).toEqual(before?.taskArtifactOwnerDeletionEvidence);
 	});
 

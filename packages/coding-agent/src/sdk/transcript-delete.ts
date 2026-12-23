@@ -38,7 +38,9 @@ export interface DeleteSessionTranscriptOptions {
 
 /**
  * Delete a managed transcript only while it still matches the caller's expected
- * session id and exact file identity. Absent paths return `absent` without mutation.
+ * session id and exact file identity. This single-transcript approval does not authorize
+ * paired migrations, prior retirements or separate task artifact owners. Those cases
+ * are refused. Absent paths return `absent` without mutation.
  */
 export async function deleteSessionTranscript(
 	file: string,

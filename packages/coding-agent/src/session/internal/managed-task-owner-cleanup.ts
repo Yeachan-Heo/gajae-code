@@ -146,6 +146,9 @@ export async function prepareManagedGcOwnerTarget<T extends ManagedGcOwnerCleanu
 	}
 	const locator = taskArtifactOwnerLocatorFromTranscriptBytes(snapshot.bytes, target.sessionId);
 	if (!locator) return target;
+	// A transcript fingerprint grants no authority over a separately journaled
+	// task owner. The CLI/GC path below has its own owner retirement contract.
+	if (freshApproval) throw new Error("source_changed");
 	const bound = authority.bindTarget(target.path);
 	if (!managedGcTargetMatchesCandidate(bound, target) || !deepSame(locator, bound.taskArtifactOwnerLocator))
 		throw new Error("task_artifact_owner_continuation_transcript_replaced");
@@ -410,14 +413,12 @@ export async function managedGcOwnerProgressBeforeDelete(
 	target: ManagedGcOwnerCleanupTarget,
 	tombstoneTargets: readonly ManagedGcOwnerCleanupTarget[],
 	artifactsRemoved: boolean,
-	freshApproval = false,
 ): Promise<ManagedGcOwnerProgress> {
 	const evidence = target.taskArtifactOwnerDeletionEvidence;
 	if (!evidence) return { state: "none" };
 	const receipt = await authority.readReceipt(target.path);
 	if (!receipt || !deepSame(receipt.taskArtifactOwnerDeletionEvidence, evidence))
 		throw new Error("task_artifact_owner_continuation_state_missing");
-	if (freshApproval && receipt.state !== "prepared") throw new Error("source_changed");
 	if (receipt.state === "prepared" && !artifactsRemoved) {
 		authority.assertOwned();
 		const shared = await hasSiblingTaskArtifactOwnerTranscript(
