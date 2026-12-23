@@ -529,9 +529,12 @@ const userFileEnv = new Map<string, string>();
  * have written, or a helper started with {@link WITHHOLD_PROJECT_DOTENV_ARG}. Their values
  * are never installed: removing them later would not undo what already read them, such as
  * Bun's proxy settings or the natives directory. Read from argv because this module runs
- * before arguments are parsed; a relaunch passes the flag on.
+ * before arguments are parsed; a relaunch passes the flag on. What follows `--` is prompt
+ * text, except in the managed-owner supervisor: there it is the command line of the launch
+ * that inherits this environment, so all of it counts.
  */
-export const projectDotenvWithheld = process.argv.some(
+const optionsEnd = process.argv[2] === "--internal-managed-owner-supervisor" ? -1 : process.argv.indexOf("--");
+export const projectDotenvWithheld = (optionsEnd === -1 ? process.argv : process.argv.slice(0, optionsEnd)).some(
 	arg => arg === "--confine" || arg.startsWith("--confine=") || arg === WITHHOLD_PROJECT_DOTENV_ARG,
 );
 

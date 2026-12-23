@@ -15,6 +15,7 @@ import { bashShellSupervisorArgv } from "../src/exec/bash-shell-guardian";
 import { BASH_SHELL_WORKER_ARG, isHelperArgv } from "../src/exec/bash-shell-worker-protocol";
 import { isolatedShellWorkerArgv } from "../src/exec/isolated-shell";
 import { exportSessionToHtml } from "../src/export/html";
+import { managedOwnerSupervisorInvocation } from "../src/gjc-runtime/managed-owner-supervisor";
 import { resolveTaskRepositoryBinding } from "../src/gjc-runtime/repository-binding";
 import { CommandController } from "../src/modes/controllers/command-controller";
 import type { InteractiveModeContext } from "../src/modes/types";
@@ -148,6 +149,14 @@ describe("--confine host inputs", () => {
 			expect(probe("--confine=true")).toEqual([null, "same"]);
 			expect(() => parseArgs(["--confine=true"])).toThrow("--confine takes no value");
 			expect(probe()).toEqual(["http://127.0.0.1:9", "same"]);
+			// After `--` it is a prompt word, and the launch is an ordinary one. Bun drops a `--`
+			// that directly follows the script, so another word comes first.
+			const promptWord = ["explain", "--", "--confine"];
+			expect(parseArgs(promptWord).messages).toEqual(["explain", "--confine"]);
+			expect(parseArgs(promptWord).confine).toBeUndefined();
+			expect(probe(...promptWord)).toEqual(["http://127.0.0.1:9", "same"]);
+			// The tmux supervisor's `--` precedes the launch that inherits its environment.
+			expect(probe(...managedOwnerSupervisorInvocation([], ["gjc", "--confine"]))).toEqual([null, "same"]);
 		});
 	});
 
