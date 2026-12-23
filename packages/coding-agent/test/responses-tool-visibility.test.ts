@@ -4,15 +4,20 @@ import { isNonDispatchedToolEvent } from "@gajae-code/agent-core/tool-dispatch-i
 import type { AgentTool } from "@gajae-code/agent-core/types";
 import { processResponsesStream } from "@gajae-code/ai/providers/openai-responses-shared";
 import type { AssistantMessage, AssistantMessageEvent, Message, Model } from "@gajae-code/ai/types";
+import { isProviderResolvedToolCall, kProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { Container, Text, TUI } from "@gajae-code/tui";
 import type { ResponseStreamEvent } from "openai/resources/responses/responses";
 import * as z from "zod/v4";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
+import { ToolExecutionComponent } from "../src/modes/components/tool-execution";
 import { EventController } from "../src/modes/controllers/event-controller";
+import { IrcObservationLedger } from "../src/modes/irc-observation-ledger";
 import { initTheme } from "../src/modes/theme/theme";
 import type { InteractiveModeContext } from "../src/modes/types";
+import { UiHelpers } from "../src/modes/utils/ui-helpers";
+import type { SessionContext } from "../src/session/session-manager";
 
 beforeEach(async () => {
 	resetSettingsForTest();
@@ -99,9 +104,17 @@ function createFixture(historyRows: number) {
 			getToolByName: () => undefined,
 			isTtsrAbortPending: false,
 			retryAttempt: 0,
+			getLastAssistantMessage: () => undefined,
 		},
-		sessionManager: { getCwd: () => process.cwd() },
+		sessionManager: {
+			getCwd: () => process.cwd(),
+			getSessionName: () => "responses-visibility",
+			getSessionId: () => "session:responses-visibility",
+		},
+		setWorkingMessage() {},
+		planModeController: { flushPendingModelSwitch: async () => {} },
 		updateEditorTopBorder() {},
+		updateEditorBorderColor() {},
 		recordVisibleTranscriptMutation() {
 			revision += 1n;
 			ui.setViewportOutputSource({ identity, revision });
@@ -300,6 +313,324 @@ describe("Responses tools remain visible during uninterrupted reasoning", () => 
 			}
 		});
 	}
+});
+
+describe("Cancelled streamed tool calls settle across follow-up turns", () => {
+	for (const providerResolved of [true, false] as const) {
+		it(`${providerResolved ? "provider-resolved" : "ordinary"} cancellation leaves no permanent started marker`, async () => {
+			const { terminal, ui, chatContainer, ctx, controller } = createFixture(0);
+			const call = {
+				type: "toolCall" as const,
+				id: "call_cancelled",
+				name: "bash",
+				arguments: { command: "printf CANCELLED" },
+				...(providerResolved ? { [kProviderResolvedToolCall]: true as const } : {}),
+			};
+			const start = makeMessage();
+			const streaming = makeMessage();
+			streaming.content = [call];
+			const aborted = makeMessage();
+			aborted.content = [call];
+			aborted.stopReason = "aborted";
+			try {
+				ui.start();
+				await controller.handleEvent({ type: "message_start", message: start });
+				await controller.handleEvent({
+					type: "message_update",
+					message: streaming,
+					assistantMessageEvent: {
+						type: "toolcall_end",
+						contentIndex: 0,
+						toolCall: call,
+						partial: streaming,
+					},
+				});
+				expect(ctx.pendingTools.has(call.id)).toBe(true);
+				await expectVisible(terminal, "printf CANCELLED");
+				ctx.session.getLastAssistantMessage = () => aborted;
+				await controller.handleEvent({ type: "message_end", message: aborted });
+				expect(ctx.pendingTools.has(call.id)).toBe(!providerResolved);
+				if (!providerResolved) {
+					// Ordinary cancellations get a synthesized result pair from the loop.
+					await controller.handleEvent({
+						type: "tool_execution_start",
+						toolCallId: call.id,
+						toolName: "bash",
+						args: call.arguments,
+					});
+					await controller.handleEvent({
+						type: "tool_execution_end",
+						toolCallId: call.id,
+						toolName: "bash",
+						result: { content: [{ type: "text", text: "Tool execution was aborted." }], details: {} },
+						isError: true,
+					});
+				}
+				await controller.handleEvent({
+					type: "agent_end",
+					messages: [aborted],
+					stopReason: "cancelled",
+				});
+				expect(ctx.pendingTools.size).toBe(0);
+
+				const followUp = makeMessage();
+				followUp.content = [{ type: "text", text: "FOLLOW-UP-MESSAGE" }];
+				await controller.handleEvent({ type: "message_start", message: followUp });
+				await controller.handleEvent({ type: "message_end", message: followUp });
+				await expectVisible(terminal, "FOLLOW-UP-MESSAGE", "printf CANCELLED");
+				await expectVisible(terminal, providerResolved ? "Response interrupted" : "Tool execution was aborted");
+
+				const transcript = terminal.getScrollBuffer().join("\n");
+				expect(transcript).not.toContain("bash started");
+				expect(transcript).not.toContain("bash running");
+				expect(ctx.pendingTools.size).toBe(0);
+			} finally {
+				controller.dispose();
+				chatContainer.clear();
+				ui.stop();
+				await terminal.flush();
+			}
+		});
+	}
+});
+
+describe("Provider-resolved tool calls settle on normal stop", () => {
+	for (const [status, expectedStatus] of [
+		["completed", "Provider reported completion"],
+		["failed", "Provider reported failure"],
+	] as const) {
+		it(`settles a provider-resolved bash call marked ${status}`, async () => {
+			const { terminal, ui, chatContainer, ctx, controller } = createFixture(0);
+			const command = `printf PROVIDER-${status.toUpperCase()}`;
+			const call = {
+				type: "toolCall" as const,
+				id: `call_${status}`,
+				name: "bash",
+				arguments: { command, _acp: { status } },
+				[kProviderResolvedToolCall]: true as const,
+			};
+			const start = makeMessage();
+			const streaming = makeMessage();
+			streaming.content = [call];
+			const completed = makeMessage();
+			completed.content = [call];
+			try {
+				ui.start();
+				await controller.handleEvent({ type: "message_start", message: start });
+				await controller.handleEvent({
+					type: "message_update",
+					message: streaming,
+					assistantMessageEvent: {
+						type: "toolcall_end",
+						contentIndex: 0,
+						toolCall: call,
+						partial: streaming,
+					},
+				});
+				expect(ctx.pendingTools.has(call.id)).toBe(true);
+				await expectVisible(terminal, command);
+				// A durable sibling in this same response forces the call into its
+				// deferred start marker before the provider ends the message.
+				chatContainer.addChild(new Text("SIBLING-ROW", 0, 0));
+				ui.requestRender();
+				await expectVisible(terminal, "bash started", "SIBLING-ROW");
+				ctx.session.getLastAssistantMessage = () => completed;
+				await controller.handleEvent({ type: "message_end", message: completed });
+				expect(ctx.pendingTools.has(call.id)).toBe(false);
+				expect(ctx.pendingTools.size).toBe(0);
+
+				const followUp = makeMessage();
+				followUp.content = [{ type: "text", text: "FOLLOW-UP-MESSAGE" }];
+				await controller.handleEvent({ type: "message_start", message: followUp });
+				await controller.handleEvent({ type: "message_end", message: followUp });
+				await expectVisible(terminal, "FOLLOW-UP-MESSAGE", "SIBLING-ROW", command, expectedStatus);
+				const transcript = terminal.getScrollBuffer().join("\n");
+				expect(transcript.indexOf(expectedStatus)).toBeGreaterThan(transcript.indexOf("SIBLING-ROW"));
+				expect(transcript.split(expectedStatus)).toHaveLength(2);
+				expect(ctx.pendingTools.size).toBe(0);
+			} finally {
+				controller.dispose();
+				chatContainer.clear();
+				ui.stop();
+				await terminal.flush();
+			}
+		});
+	}
+
+	it("keeps an ordinary bash call on the local result flow", async () => {
+		const { terminal, ui, chatContainer, ctx, controller } = createFixture(0);
+		const args = { command: "printf ORDINARY-LOCAL" };
+		const call = {
+			type: "toolCall" as const,
+			id: "call_local",
+			name: "bash",
+			arguments: args,
+		};
+		const start = makeMessage();
+		const streaming = makeMessage();
+		streaming.content = [call];
+		const completed = makeMessage();
+		completed.content = [call];
+		try {
+			ui.start();
+			await controller.handleEvent({ type: "message_start", message: start });
+			await controller.handleEvent({
+				type: "message_update",
+				message: streaming,
+				assistantMessageEvent: {
+					type: "toolcall_end",
+					contentIndex: 0,
+					toolCall: call,
+					partial: streaming,
+				},
+			});
+			expect(ctx.pendingTools.has(call.id)).toBe(true);
+			await expectVisible(terminal, "printf ORDINARY-LOCAL");
+			ctx.session.getLastAssistantMessage = () => completed;
+			await controller.handleEvent({ type: "message_end", message: completed });
+			expect(ctx.pendingTools.has(call.id)).toBe(true);
+			await controller.handleEvent({
+				type: "tool_execution_start",
+				toolCallId: call.id,
+				toolName: "bash",
+				args,
+			});
+			await controller.handleEvent({
+				type: "tool_execution_update",
+				toolCallId: call.id,
+				toolName: "bash",
+				args,
+				partialResult: { content: [{ type: "text", text: "LOCAL-PARTIAL-VISIBLE" }], details: {} },
+			});
+			await expectVisible(terminal, "LOCAL-PARTIAL-VISIBLE");
+			await controller.handleEvent({
+				type: "tool_execution_end",
+				toolCallId: call.id,
+				toolName: "bash",
+				result: { content: [{ type: "text", text: "LOCAL-RESULT-VISIBLE" }], details: {} },
+				isError: false,
+			});
+			expect(ctx.pendingTools.has(call.id)).toBe(false);
+			expect(ctx.pendingTools.size).toBe(0);
+
+			const followUp = makeMessage();
+			followUp.content = [{ type: "text", text: "FOLLOW-UP-MESSAGE" }];
+			await controller.handleEvent({ type: "message_start", message: followUp });
+			await controller.handleEvent({ type: "message_end", message: followUp });
+			await expectVisible(terminal, "FOLLOW-UP-MESSAGE", "printf ORDINARY-LOCAL", "LOCAL-RESULT-VISIBLE");
+			const transcript = terminal.getScrollBuffer().join("\n");
+			expect(transcript).not.toContain("Provider reported");
+			expect(transcript).not.toContain("Handled by provider");
+			expect(ctx.pendingTools.size).toBe(0);
+		} finally {
+			controller.dispose();
+			chatContainer.clear();
+			ui.stop();
+			await terminal.flush();
+		}
+	});
+});
+
+describe("Historical rebuild settles provider-resolved tool calls from persisted _acp status", () => {
+	function renderHistoricalAssistant(message: AssistantMessage) {
+		const chatContainer = new Container();
+		let helpers: UiHelpers;
+		const ctx = {
+			chatContainer,
+			pendingTools: new Map(),
+			ircLedger: new IrcObservationLedger(),
+			ui: { requestRender() {} },
+			session: { getToolByName: () => undefined, retryAttempt: 0 },
+			sessionManager: { getCwd: () => process.cwd(), getBranch: () => [] },
+			settings: { get: () => false },
+			toolOutputExpanded: true,
+			hideThinkingBlock: false,
+			addMessageToChat: (message: Parameters<UiHelpers["addMessageToChat"]>[0]) => helpers.addMessageToChat(message),
+		} as unknown as InteractiveModeContext;
+		helpers = new UiHelpers(ctx);
+		helpers.renderSessionContext({ messages: [message] } as unknown as SessionContext);
+		const toolComponent = chatContainer.children.find(
+			(child): child is ToolExecutionComponent => child instanceof ToolExecutionComponent,
+		);
+		return { transcript: Bun.stripANSI(chatContainer.render(120).join("\n")), toolComponent };
+	}
+
+	for (const [status, expectedStatus] of [
+		["completed", "Provider reported completion"],
+		["failed", "Provider reported failure"],
+	] as const) {
+		it(`restores a JSON-round-tripped devin-acp bash call marked ${status}`, () => {
+			const command = `printf RESTORED-${status.toUpperCase()}`;
+			const persisted = {
+				...makeMessage(),
+				api: "devin-acp" as const,
+				provider: "devin",
+				content: [
+					{
+						type: "toolCall" as const,
+						id: `call_restored_${status}`,
+						name: "bash",
+						arguments: {
+							command,
+							_acp: { toolCallId: `call_restored_${status}`, status },
+						},
+						[kProviderResolvedToolCall]: true as const,
+					},
+				],
+			};
+			const restored = JSON.parse(JSON.stringify(persisted)) as AssistantMessage;
+			expect(isProviderResolvedToolCall(restored.content[0]!)).toBe(false);
+
+			const { transcript, toolComponent } = renderHistoricalAssistant(restored);
+
+			expect(toolComponent).toBeDefined();
+			expect(toolComponent?.isTranscriptSettled()).toBe(true);
+			expect(transcript).toContain(command);
+			expect(transcript).toContain(expectedStatus);
+		});
+	}
+
+	for (const status of ["in_progress", undefined]) {
+		it(`does not infer completion from persisted ACP status ${status}`, () => {
+			const message = makeMessage();
+			message.api = "devin-acp";
+			message.content = [
+				{
+					type: "toolCall",
+					id: "remote",
+					name: "bash",
+					arguments: { command: "printf pending", _acp: { toolCallId: "remote", status } },
+				},
+			];
+			const { toolComponent } = renderHistoricalAssistant(message);
+			expect(toolComponent?.isTranscriptSettled()).toBe(false);
+		});
+	}
+
+	it("leaves an ordinary JSON-restored local bash call pending", () => {
+		const command = "printf RESTORED-LOCAL";
+		const restored = JSON.parse(
+			JSON.stringify({
+				...makeMessage(),
+				content: [
+					{
+						type: "toolCall",
+						id: "call_restored_local",
+						name: "bash",
+						arguments: { command, _acp: { toolCallId: "call_restored_local", status: "completed" } },
+					},
+				],
+			}),
+		) as AssistantMessage;
+
+		const { transcript, toolComponent } = renderHistoricalAssistant(restored);
+
+		expect(toolComponent).toBeDefined();
+		expect(toolComponent?.isTranscriptSettled()).toBe(false);
+		expect(transcript).toContain(command);
+		expect(transcript).not.toContain("Provider reported");
+		expect(transcript).not.toContain("Handled by provider");
+	});
 });
 
 async function within<T>(promise: Promise<T>, label: string): Promise<T> {

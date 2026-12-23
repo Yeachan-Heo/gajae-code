@@ -4,6 +4,7 @@ import {
 	computeCrashFingerprint,
 	computeCrashFingerprintV1,
 	computeCrashFingerprintV2,
+	computeCrashFingerprintV3,
 	formatCrashRecordMarker,
 	NO_APP_FRAME,
 	normalizeCrashFrames,
@@ -25,7 +26,17 @@ describe("normalizeCrashMessage", () => {
 		expect(historical.version).toBe(2);
 		expect(historical.messageClass).not.toContain("base-second-canary");
 		const current = computeCrashFingerprint(input);
-		expect(current.version).toBe(3);
+		expect(current.version).toBe(CRASH_FINGERPRINT_VERSION);
+		expect(current.fingerprint).not.toBe(historical.fingerprint);
+	});
+
+	it("keeps the frozen v3 normalizer for base multiline equals crash identities", () => {
+		const input = { name: "Error", message: 'password="«redacted»\ncontinuation-secret', stack: "" };
+		const historical = computeCrashFingerprintV3(input, OPTIONS);
+		const current = computeCrashFingerprint(input, OPTIONS);
+		expect(historical.version).toBe(3);
+		expect(historical.fingerprint).toBe("20a425c9f49be2245e39b3aa95ea0ce5");
+		expect(current.version).toBe(CRASH_FINGERPRINT_VERSION);
 		expect(current.fingerprint).not.toBe(historical.fingerprint);
 	});
 

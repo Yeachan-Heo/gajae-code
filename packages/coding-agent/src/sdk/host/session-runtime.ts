@@ -3228,7 +3228,12 @@ function createControlSurface(
 	terminalPublicationCapture?: {
 		waiters?: Array<{ epoch: number; correlationKey?: string; resolve: (observed: boolean) => void }>;
 	},
-	activePromptOwnerHolder?: { connectionIds?: ReadonlySet<string>; lifecycleEpoch?: number },
+	activePromptOwnerHolder?: {
+		connectionIds?: ReadonlySet<string>;
+		lifecycleEpoch?: number;
+		turnId?: string;
+		awaitedHoldGeneration?: number;
+	},
 	retirePendingOwner?: (
 		kind: InvocationKind,
 		correlation: InvocationCorrelation,
@@ -3354,7 +3359,12 @@ function createControlSurface(
 	// runtime extension so agent_end clears it: a stale owner must not
 	// authorize its old client against a later turn it did not submit (review
 	// thread P1).
-	const activePromptOwner = activePromptOwnerHolder ?? { connectionIds: new Set<string>(), lifecycleEpoch: 0 };
+	const activePromptOwner = activePromptOwnerHolder ?? {
+		connectionIds: new Set<string>(),
+		lifecycleEpoch: 0,
+		turnId: undefined,
+		awaitedHoldGeneration: 0,
+	};
 	const currentRequesterPreflights = (): Set<() => void> => {
 		const key = sdkControlRequesterContext.getStore() ?? "";
 		let pending = pendingPreflights.get(key);
@@ -3902,7 +3912,13 @@ function createControlSurface(
 		}
 	};
 	const terminalAbort = async (
-		input: { mode: "terminal"; scope?: "turn" | "owned"; operator?: boolean },
+		input: {
+			mode: "terminal";
+			scope?: "turn" | "owned";
+			operator?: boolean;
+			expectedTurnId?: string;
+			expectedHoldGeneration?: number;
+		},
 		idempotencyKey?: string,
 	): Promise<unknown> => {
 		const scope = input.scope === "owned" ? "owned" : "turn";
@@ -3934,7 +3950,15 @@ function createControlSurface(
 					? crypto.createHash("sha256").update(idempotencyKey).digest("hex")
 					: undefined;
 			const abortIdentity = terminalAbortIdentity(
-				{ mode: "terminal", scope, ...(input.operator === true ? { operator: true } : {}) },
+				{
+					mode: "terminal",
+					scope,
+					...(input.operator === true ? { operator: true } : {}),
+					...(input.expectedTurnId !== undefined ? { expectedTurnId: input.expectedTurnId } : {}),
+					...(input.expectedHoldGeneration !== undefined
+						? { expectedHoldGeneration: input.expectedHoldGeneration }
+						: {}),
+				},
 				input.operator === true,
 			);
 			if (!abortIdentity) throw new Error("Terminal abort identity is invalid after dispatch validation.");
@@ -4394,6 +4418,10 @@ function createControlSurface(
 				await finalizeNoEffectReservation(result);
 				return result;
 			};
+			const conditionalIdentityMismatch = (): boolean =>
+				(input.expectedTurnId !== undefined && activePromptOwner.turnId !== input.expectedTurnId) ||
+				(input.expectedHoldGeneration !== undefined &&
+					(activePromptOwner.awaitedHoldGeneration ?? 0) !== input.expectedHoldGeneration);
 			if (!handle || epoch === undefined) {
 				if ((await writeNoEffect()) === "conflict") {
 					throw Object.assign(new Error("Idempotency key was reused with different input."), {
@@ -4408,6 +4436,11 @@ function createControlSurface(
 					const replayed = replay();
 					if (replayed !== undefined) return replayed;
 				}
+				// A stale conditional abort must be a definitive no-effect without
+				// cancelling a separate pending prompt preflight (the active-owner
+				// mismatch path returns before its cancellation too). Finalize the
+				// no-effect reservation and return no_active_turn first.
+				if (conditionalIdentityMismatch()) return await returnNoActiveTurn();
 				cancelRequesterPreflights();
 				// Operator authority overrides connection ownership only for a turn
 				// observed at admission. It must never adopt a successor that starts
@@ -4474,6 +4507,10 @@ function createControlSurface(
 					const replayed = replay();
 					if (replayed !== undefined) return replayed;
 				}
+				// A stale conditional abort on the non-owner path must likewise
+				// finalize and return no_active_turn without cancelling a separate
+				// pending prompt preflight.
+				if (conditionalIdentityMismatch()) return await returnNoActiveTurn();
 				cancelRequesterPreflights();
 				// A prompt for this requester may have become ACTIVE while the
 				// no-effect reservation awaited the filesystem transaction: the
@@ -4623,6 +4660,39 @@ function createControlSurface(
 				// visible) so the STORED result is returned (review thread P2).
 				const replayed = replay();
 				if (replayed !== undefined) return replayed;
+			}
+			// A conditional abort is admitted only while the exact turn and awaited-hold
+			// boundary it names are still current. Check both here, immediately before
+			// the destructive effect can begin, so an awaited-jobs-resume or successor
+			// turn that won while the durable marker was persisted turns this into a
+			// definitive no-effect without stopping the current turn.
+			const conditionMismatch = conditionalIdentityMismatch();
+			if (conditionMismatch) {
+				const result = {
+					ok: true,
+					selection: scope,
+					turn: "no_effect",
+					terminal: "terminal_no_effect",
+				};
+				const conditionPayloadHash = hashResult(result);
+				await transactBoundedTerminalScopes(scopes =>
+					scopes.map(record =>
+						(keyHash
+							? record.idempotencyKeyHash === keyHash
+							: record.turnContinuationFence.abortedAttemptEpoch === epoch) &&
+						record.turnDisposition === "pending"
+							? {
+									...record,
+									turnDisposition: "no_effect_marker_failure",
+									ownedWorkDisposition: "not_requested",
+									responsePayloadHash: conditionPayloadHash,
+									replayPayloadHash: replayShapedHash(record, result, conditionPayloadHash),
+									terminalAt: Date.now(),
+								}
+							: record,
+					),
+				);
+				return result;
 			}
 			// A new prompt won the race while the marker was being persisted. Never
 			// apply this request to that later handle; replay remains a safe uncertainty.
@@ -5152,6 +5222,45 @@ function createControlSurface(
 			return typeof (ctx as Partial<ExtensionContext>).withSdkControlMutation === "function"
 				? ctx.withSdkControlMutation!(run)
 				: run();
+		},
+		bindStartupModel: async (id, thinkingLevel, controlOptions) => {
+			const rawThinkingLevel = typeof thinkingLevel === "string" ? thinkingLevel : undefined;
+			if (thinkingLevel !== undefined && rawThinkingLevel === undefined)
+				throw Object.assign(new Error("model.startup_bind thinkingLevel must be a string."), {
+					code: "invalid_input",
+				});
+			const parsedThinkingLevel = rawThinkingLevel === undefined ? undefined : parseThinkingLevel(rawThinkingLevel);
+			if (rawThinkingLevel !== undefined && !parsedThinkingLevel)
+				throw Object.assign(new Error("model.startup_bind requires a valid thinkingLevel."), {
+					code: "invalid_input",
+				});
+			const deadline = controlOptions?.deadline;
+			if (deadline !== undefined && Date.now() >= deadline)
+				throw Object.assign(new Error("Startup model binding deadline elapsed."), { code: "unavailable" });
+			const deadlineSignal =
+				deadline === undefined ? undefined : AbortSignal.timeout(Math.max(1, deadline - Date.now()));
+			const signal =
+				controlOptions?.signal && deadlineSignal
+					? AbortSignal.any([controlOptions.signal, deadlineSignal])
+					: (controlOptions?.signal ?? deadlineSignal);
+			const run = async () => {
+				const changed = await api.bindStartupModelForControl(resolveModel(id), undefined, parsedThinkingLevel, {
+					...(signal === undefined ? {} : { signal }),
+					...(deadline === undefined ? {} : { deadline }),
+				});
+				if (!changed)
+					throw Object.assign(new Error("Model unavailable for this session."), { code: "unavailable" });
+				return { changed: true };
+			};
+			try {
+				return typeof (ctx as Partial<ExtensionContext>).withSdkControlMutation === "function"
+					? await ctx.withSdkControlMutation!(run, signal === undefined ? undefined : { signal })
+					: await run();
+			} catch (error) {
+				if (signal?.aborted)
+					throw Object.assign(new Error("Startup model binding deadline elapsed."), { code: "unavailable" });
+				throw error;
+			}
 		},
 		setModelProfile: id => (ctx.setModelProfile ? ctx.setModelProfile(id) : unavailable("model.profile.set")()),
 		cycleModel: () => (ctx.cycleModel ? ctx.cycleModel() : unavailable("model.cycle")()),
@@ -5967,6 +6076,11 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			for (const entry of activeBatch?.invocations ?? [])
 				if (entry.connectionId !== undefined) owners.add(entry.connectionId);
 			activePromptOwnerHolder.connectionIds = owners.size > 0 ? owners : undefined;
+			const turnId = owner.activeInvocation?.correlation.turnId;
+			if (activePromptOwnerHolder.turnId !== turnId) {
+				activePromptOwnerHolder.turnId = turnId;
+				activePromptOwnerHolder.awaitedHoldGeneration = 0;
+			}
 		}
 	};
 	// Shared with the control surface's terminal abort: the correlated
@@ -6031,7 +6145,12 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 	// boundary) so a stale owner never authorizes an abort against a later
 	// turn it did not submit, and never set for agent-initiated turns (review
 	// thread P1).
-	const activePromptOwnerHolder: { connectionIds?: Set<string>; lifecycleEpoch?: number } = {};
+	const activePromptOwnerHolder: {
+		connectionIds?: Set<string>;
+		lifecycleEpoch?: number;
+		turnId?: string;
+		awaitedHoldGeneration?: number;
+	} = {};
 	let nextLifecycleEpoch = 0;
 	const skillTerminalRecoveryKeys = new Set<string>();
 	/**
@@ -6281,7 +6400,14 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			const owners = new Set<string>();
 			for (const entry of batch?.invocations ?? [])
 				if (entry.connectionId !== undefined) owners.add(entry.connectionId);
-			if (current === active) activePromptOwnerHolder.connectionIds = owners.size > 0 ? owners : undefined;
+			if (current === active) {
+				activePromptOwnerHolder.connectionIds = owners.size > 0 ? owners : undefined;
+				const turnId = batch?.invocations[0]?.correlation.turnId;
+				if (activePromptOwnerHolder.turnId !== turnId) {
+					activePromptOwnerHolder.turnId = turnId;
+					activePromptOwnerHolder.awaitedHoldGeneration = 0;
+				}
+			}
 		};
 		let transitions: Array<{ kind: InvocationKind; correlation: InvocationCorrelation }> = [];
 		if (type === "agent_failed") {
@@ -7290,6 +7416,8 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		}
 		if (event.type === "notice") {
 			if (event.source === "awaited-jobs-wait" || event.source === "awaited-jobs-resume") {
+				if (current === active && activePromptOwnerHolder.turnId !== undefined)
+					activePromptOwnerHolder.awaitedHoldGeneration = (activePromptOwnerHolder.awaitedHoldGeneration ?? 0) + 1;
 				for (const invocation of invocations) {
 					if (invocation.kind === "prompt")
 						current.deadlineManager.setAwaitedJobsWaiting(
@@ -9019,6 +9147,8 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		}
 		activePromptOwnerHolder.connectionIds = undefined;
 		activePromptOwnerHolder.lifecycleEpoch = undefined;
+		activePromptOwnerHolder.turnId = undefined;
+		activePromptOwnerHolder.awaitedHoldGeneration = 0;
 		current.stopBrokerRecovery();
 		try {
 			await current.waitForGateResolutionQuiescence();
