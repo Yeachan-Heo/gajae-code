@@ -757,6 +757,7 @@ import {
 	retireOwnedRegistrationsForEndpoint,
 	settleOwnedWork,
 	settleToolLineageRegistrationWindow,
+	type TurnRegistrationKey,
 	unregisterOwnedRegistration,
 } from "./terminal-abort";
 import { ToolChoiceQueue } from "./tool-choice-queue";
@@ -19349,9 +19350,18 @@ export class AgentSession {
 	 * owned work. Endpoint membership alone is never proof: unrelated jobs in
 	 * the same session must not be cancelled by an idle force-drop.
 	 */
-	async #settleEndpointOwnedWork(identity: GoalStopIdentity): Promise<"stopped" | "uncertain"> {
+	async #settleGoalStopOwnedWork(
+		identity: GoalStopIdentity,
+		exactTurnJobs: TurnRegistrationKey[] = [],
+	): Promise<"stopped" | "uncertain"> {
 		const endpointId = this.#ownedRegistrationEndpoint();
-		if (identity.goalId === undefined) {
+		const goalJobs = findOwnedRegistrationsForGoal(endpointId, identity);
+		const jobsByKey = new Map<string, TurnRegistrationKey>();
+		for (const key of [...goalJobs, ...exactTurnJobs]) {
+			jobsByKey.set(`${key.endpointId ?? ""}\u0000${key.jobId}\u0000${key.jobGeneration}`, key);
+		}
+		const jobs = [...jobsByKey.values()];
+		if (identity.goalId === undefined && jobs.length === 0) {
 			// Without an authoritative goal/run identity an empty identity-filtered
 			// result is not proof of settlement while endpoint-owned work remains.
 			if (
@@ -19361,13 +19371,16 @@ export class AgentSession {
 				return "uncertain";
 			return "stopped";
 		}
-		const jobs = findOwnedRegistrationsForGoal(endpointId, identity);
 		// Same manager whose endpoint minted the registrations, so settlement can
 		// resolve and cancel the exact captured jobs.
 		const manager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
 		const settled = jobs.length === 0 || (manager && (await settleOwnedWork(manager, jobs, 500)) === "stopped");
 		if (!settled || (jobs.length > 0 && isOwnedRegistrationIncompleteForEndpoint(endpointId))) return "uncertain";
 		return "stopped";
+	}
+
+	async #settleEndpointOwnedWork(identity: GoalStopIdentity): Promise<"stopped" | "uncertain"> {
+		return this.#settleGoalStopOwnedWork(identity);
 	}
 
 	async #abortLocalGoalTurn(identity: GoalStopIdentity) {
@@ -19388,10 +19401,12 @@ export class AgentSession {
 		if (!scope) return { turn, ownedWork: "uncertain" };
 		const { lineageIdHash, abortedAttemptEpoch } = scope;
 		const jobs = findOwnedRegistrationsForTurn(lineageIdHash, abortedAttemptEpoch);
-		const manager = this.#ownedAsyncJobManager;
-		const settled = jobs.length === 0 || (manager && (await settleOwnedWork(manager, jobs, 500)) === "stopped");
+		const settledOwnedWork = await this.#settleGoalStopOwnedWork(identity, jobs);
 		const complete = !isOwnedAttemptRegistrationIncomplete(lineageIdHash, abortedAttemptEpoch);
-		return { turn, ownedWork: turn === "stopped" && settled && complete ? "stopped" : "uncertain" };
+		return {
+			turn,
+			ownedWork: turn === "stopped" && settledOwnedWork === "stopped" && complete ? "stopped" : "uncertain",
+		};
 	}
 
 	#isIndependentPostStopTurnRetry(): boolean {
@@ -19514,6 +19529,8 @@ export class AgentSession {
 		this.#deferredAutoContinueDuringTransition = undefined;
 		const abortOwned = this.#humanGoalStopAbort;
 		const generation = this.#promptGeneration;
+		const sameSession = () =>
+			this.sessionManager.getSessionId() === sessionId && this.sessionManager.getCwd() === cwd;
 		const abortStopped = (result: unknown): boolean =>
 			typeof result === "object" &&
 			result !== null &&
@@ -19524,17 +19541,36 @@ export class AgentSession {
 			result !== null &&
 			"turn" in result &&
 			(result as { turn?: unknown }).turn === "no_active_turn";
+		const ownedWorkOf = (result: unknown): unknown =>
+			typeof result === "object" && result !== null && "ownedWork" in result
+				? (result as { ownedWork?: unknown }).ownedWork
+				: undefined;
+		const withUncertainOwnedWork = (result: unknown): unknown => {
+			if (typeof result === "object" && result !== null && !Array.isArray(result)) {
+				return { ...(result as Record<string, unknown>), ownedWork: "uncertain" };
+			}
+			return { turn: "uncertain", ownedWork: "uncertain", reason: "owned_work_unsettled" };
+		};
 		const abortLocally = async (primary?: unknown): Promise<unknown> => {
 			const local = await this.#abortLocalGoalTurn(identity);
 			if (abortStopped(local)) return local;
-			if (primary !== undefined && !abortNoActiveTurn(primary)) return primary;
+			if (primary !== undefined && !abortNoActiveTurn(primary)) {
+				if (ownedWorkOf(primary) === "stopped" && ownedWorkOf(local) !== "stopped")
+					return withUncertainOwnedWork(primary);
+				return primary;
+			}
 			return local;
 		};
 		const abortOriginalTurn = async () => {
 			// The plan lock may have outlived the original turn or even this session.
 			if (!current() || generation !== this.#promptGeneration)
 				return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
-			if (!abortOwned) return abortLocally();
+			const finishLocally = async (primary?: unknown) => {
+				const result = await abortLocally(primary);
+				if (!sameSession()) return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
+				return result;
+			};
+			if (!abortOwned) return finishLocally();
 			let result: unknown;
 			try {
 				result = await abortOwned(`goal-stop:${confirmation.eventId}`);
@@ -19544,21 +19580,26 @@ export class AgentSession {
 				// still be attempted instead of leaving the live turn running.
 				if (!current() || generation !== this.#promptGeneration)
 					return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
-				return abortLocally();
+				return finishLocally();
 			}
+			if (!sameSession()) return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
 			// An in-memory session can have an SDK reconciliation store with no file
 			// path; terminalAbort then returns no_store before aborting any work.
-			if (!isNoStoreTerminalAbortResult(result)) {
-				if (!abortStopped(result) && this.activePromptHandle) {
-					if (!current() || generation !== this.#promptGeneration)
-						return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
-					return abortLocally(result);
-				}
-				return result;
-			}
-			if (!current() || generation !== this.#promptGeneration)
-				return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
-			return abortLocally();
+			if (isNoStoreTerminalAbortResult(result)) return finishLocally();
+			if (!abortStopped(result)) return finishLocally(result);
+			// Hosted success can settle only the active attempt. Settle every
+			// remaining goal-owned registration (including earlier attempts) and
+			// any surviving active-attempt job before accepting stopped.
+			const lineageIdHash = this.#turnLineageIdHash;
+			const attemptEpoch = this.getTerminalTurnEpoch();
+			const activeTurnJobs =
+				lineageIdHash !== undefined && attemptEpoch !== undefined
+					? findOwnedRegistrationsForTurn(lineageIdHash, attemptEpoch)
+					: [];
+			const settledOwnedWork = await this.#settleGoalStopOwnedWork(identity, activeTurnJobs);
+			if (!sameSession()) return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
+			if (settledOwnedWork !== "stopped") return withUncertainOwnedWork(result);
+			return result;
 		};
 		// Commit the restart fence before abort can terminate this process. A failed
 		// cancellation write must not dispatch terminal abort or report a durable stop.

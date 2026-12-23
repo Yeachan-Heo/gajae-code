@@ -1078,6 +1078,82 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("hosted force-drop settles earlier-attempt goal-owned work before reporting stopped", async () => {
+		const h = await harness();
+		const sessionId = h.manager.getSessionId();
+		const savedGoal = h.session.getGoalModeState()!.goal;
+		const jobManager = new AsyncJobManager({ onJobComplete: async () => {} });
+		const previousManager = AsyncJobManager.instance();
+		AsyncJobManager.setInstance(jobManager);
+		vi.spyOn(AsyncJobManager, "endpointIdOf").mockReturnValue(sessionId);
+		const jobId = jobManager.register(
+			"bash",
+			"earlier attempt goal job",
+			({ signal }) =>
+				new Promise<string>(resolve => {
+					if (signal.aborted) resolve("cancelled");
+					else signal.addEventListener("abort", () => resolve("cancelled"), { once: true });
+				}),
+			{},
+		);
+		const job = jobManager.getJob(jobId)!;
+		const earlier: TurnRegistrationKey = {
+			endpointGeneration: 1,
+			lineageIdHash: "earlier-attempt-lineage",
+			promptAttemptEpoch: 1,
+			endpointId: sessionId,
+			jobId,
+			jobGeneration: job.generation,
+			goalId: savedGoal.id,
+			goalSource: "ultragoal",
+			goalRunId: sessionId,
+		};
+		registerOwnedRegistration(earlier, { isJobTerminal: () => false });
+		const prompt = h.session.prompt("Execute the later attempt");
+		await h.started.promise;
+		try {
+			const result = await h.stop();
+			expect(result).toMatchObject({ cancelled: true, execution: { turn: "stopped", ownedWork: "stopped" } });
+			expect(lookupOwnedRegistration(jobId, job.generation, sessionId)).toBeUndefined();
+			await prompt;
+		} finally {
+			unregisterOwnedRegistration(earlier);
+			await jobManager.dispose({ timeoutMs: 100 });
+			AsyncJobManager.setInstance(previousManager);
+		}
+	});
+
+	test("hosted force-drop keeps the latch when earlier-attempt goal-owned work cannot be proven settled", async () => {
+		const h = await harness();
+		const sessionId = h.manager.getSessionId();
+		const savedGoal = h.session.getGoalModeState()!.goal;
+		vi.spyOn(AsyncJobManager, "endpointIdOf").mockReturnValue(sessionId);
+		const earlier: TurnRegistrationKey = {
+			endpointGeneration: 1,
+			lineageIdHash: "earlier-attempt-unsettled-lineage",
+			promptAttemptEpoch: 1,
+			endpointId: sessionId,
+			jobId: "earlier-attempt-unsettled-job",
+			jobGeneration: "gen-1",
+			goalId: savedGoal.id,
+			goalSource: "ultragoal",
+			goalRunId: sessionId,
+		};
+		registerOwnedRegistration(earlier, { isJobTerminal: () => false });
+		const prompt = h.session.prompt("Execute the later attempt");
+		await h.started.promise;
+		try {
+			const result = await h.stop();
+			expect(result).toMatchObject({ cancelled: true, execution: { turn: "stopped", ownedWork: "uncertain" } });
+			await prompt;
+			await expect(h.session.prompt("Continue beside surviving owned work")).rejects.toMatchObject({
+				code: "owned_work_unsettled",
+			});
+		} finally {
+			unregisterOwnedRegistration(earlier);
+		}
+	});
+
 	test("malformed human-cancellation markers fail closed while a mismatched valid fence names only its goal", async () => {
 		const h = await harness("steer", false, true, { goal: "user" });
 		const cwd = h.root.path();

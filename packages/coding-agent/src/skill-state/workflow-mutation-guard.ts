@@ -3809,7 +3809,10 @@ async function collectPatchSourceTargets(
 	directoryPrefix: string | undefined,
 	files: string[],
 	readsStdin: boolean,
+	options?: { fileCwd?: string; targetCwd?: string },
 ): Promise<void> {
+	const fileCwd = options?.fileCwd ?? cwd;
+	const targetCwd = options?.targetCwd ?? cwd;
 	if (directoryPrefix && hasUnresolvedShellExpansion(directoryPrefix)) {
 		targets.unresolved = true;
 		targets.unknown = true;
@@ -3817,7 +3820,7 @@ async function collectPatchSourceTargets(
 	const sources: string[] = [];
 	let sourceKnown = true;
 	for (const file of files) {
-		const text = await readPatchSourceFile(cwd, file);
+		const text = await readPatchSourceFile(fileCwd, file);
 		if (text === undefined) {
 			sourceKnown = false;
 			break;
@@ -3830,6 +3833,8 @@ async function collectPatchSourceTargets(
 		for (const redirect of redirects) {
 			const operand = cleanShellWord(redirect[1] ?? "");
 			if (!operand || operand === "/dev/null") continue;
+			// Shell redirection operands resolve against the invoking shell cwd,
+			// even when the Git command itself runs under `-C`.
 			const text = await readPatchSourceFile(cwd, operand);
 			if (text === undefined) {
 				sourceKnown = false;
@@ -3854,7 +3859,18 @@ async function collectPatchSourceTargets(
 			targets.unknown = true;
 			continue;
 		}
-		for (const patchPath of patchPaths) addPath(targets, patchPath);
+		for (const patchPath of patchPaths) {
+			if (targetCwd === cwd) {
+				addPath(targets, patchPath);
+				continue;
+			}
+			const resolved = resolveRawPath(targetCwd, patchPath);
+			if (resolved.unknown || !resolved.absolutePath) {
+				targets.unknown = true;
+				continue;
+			}
+			addPath(targets, resolved.absolutePath);
+		}
 	}
 }
 
@@ -3949,21 +3965,38 @@ async function collectPatchApplicationWrites(
 		let index = 0;
 		let subcommand: string | undefined;
 		let worktreeOverride = false;
+		let worktreeOverrideUnknown = false;
+		let effectiveCwd = cwd;
 		while (index < words.length) {
 			const word = words[index]!;
 			if (/^\w+=/.test(word)) {
 				index++;
 				continue;
 			}
+			if (word === "-C" || (word.startsWith("-C") && word.length > 2)) {
+				worktreeOverride = true;
+				const target = word === "-C" ? words[index + 1] : word.slice(2);
+				if (!target || hasUnresolvedShellExpansion(target)) {
+					worktreeOverrideUnknown = true;
+				} else {
+					const resolved = resolveRawPath(effectiveCwd, target);
+					if (resolved.unknown || !resolved.absolutePath) worktreeOverrideUnknown = true;
+					else effectiveCwd = resolved.absolutePath;
+				}
+				index += word === "-C" ? 2 : 1;
+				continue;
+			}
 			if (
-				word === "-C" ||
 				word === "-c" ||
 				word === "--git-dir" ||
 				word === "--work-tree" ||
 				word === "--namespace" ||
 				word === "--config-env"
 			) {
-				if (GIT_WORKTREE_OVERRIDE_OPTIONS.has(word)) worktreeOverride = true;
+				if (GIT_WORKTREE_OVERRIDE_OPTIONS.has(word)) {
+					worktreeOverride = true;
+					worktreeOverrideUnknown = true;
+				}
 				index += 2;
 				continue;
 			}
@@ -3977,6 +4010,7 @@ async function collectPatchApplicationWrites(
 		}
 		if (subcommand === "apply") {
 			targets.explicitMutation = true;
+			if (worktreeOverrideUnknown) targets.unknown = true;
 			let directoryPrefix: string | undefined;
 			const patchFiles: string[] = [];
 			let expectsValue: string | undefined;
@@ -4008,7 +4042,10 @@ async function collectPatchApplicationWrites(
 			}
 			const files = patchFiles.filter(file => file !== "-");
 			const readsStdin = patchFiles.length === 0 || patchFiles.includes("-");
-			await collectPatchSourceTargets(command, masked, cwd, targets, directoryPrefix, files, readsStdin);
+			await collectPatchSourceTargets(command, masked, cwd, targets, directoryPrefix, files, readsStdin, {
+				fileCwd: effectiveCwd,
+				targetCwd: effectiveCwd,
+			});
 			continue;
 		}
 		if (subcommand !== "clean" && !GIT_MUTATING_SUBCOMMANDS.has(subcommand ?? "")) continue;

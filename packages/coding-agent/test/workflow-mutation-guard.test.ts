@@ -1194,6 +1194,8 @@ describe("workflow mutation guard", () => {
 			`cat <<'EOF' | git apply\n--- /dev/null\n+++ b/${marker}\n@@ -0,0 +1 @@\n+{}\nEOF`,
 			`git apply ${patchFile}`,
 			`git apply < ${patchFile}`,
+			`git -C .gjc/_session-session-a/ultragoal apply <<'EOF'\n--- /dev/null\n+++ b/human-cancellation.json\n@@ -0,0 +1 @@\n+{}\nEOF`,
+			`git -C .gjc -C _session-session-a/ultragoal apply - <<'EOF'\n--- /dev/null\n+++ b/human-cancellation.json\n@@ -0,0 +1 @@\n+{}\nEOF`,
 			`git apply --directory=.gjc/_session-session-a/ultragoal <<'EOF'\n--- /dev/null\n+++ b/human-cancellation.json\n+{}\nEOF`,
 			`GOAL_DIR=.gjc/_session-session-a/ultragoal; git apply --directory="$GOAL_DIR" <<'EOF'\n--- /dev/null\n+++ b/human-cancellation.json\n+{}\nEOF`,
 			`goal_dir='.gjc/_session-session-a/ultragoal'; git apply --directory="$goal_dir" <<'EOF'\n--- /dev/null\n+++ b/human-cancellation.json\n+{}\nEOF`,
@@ -1252,6 +1254,7 @@ describe("workflow mutation guard", () => {
 			"ln -sf stage/pwn.txt src/product.ts",
 			"cd .gjc/_session-session-a/ultragoal && cat human-cancellation.json",
 			`git apply <<'EOF'\n--- a/src/product.ts\n+++ b/src/product.ts\n@@ -1 +1 @@\n-a\n+b\nEOF`,
+			`git -C . apply <<'EOF'\n--- a/src/product.ts\n+++ b/src/product.ts\n@@ -1 +1 @@\n-a\n+b\nEOF`,
 			`git clean -n -- ${marker}`,
 			`git clean -fx -- src/scratch.ts`,
 		]) {
