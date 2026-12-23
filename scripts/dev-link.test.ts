@@ -24,7 +24,7 @@ async function makeExecutable(file: string, content: string): Promise<void> {
 }
 
 function bunMetadata(
-	target = "@gajae-code\\coding-agent\\bin\\gjc.cmd",
+	target = "@gajae-code\\coding-agent\\bin\\gjc.js",
 	command = shimCommand,
 	flags = shimFlags,
 ): Buffer {
@@ -71,7 +71,7 @@ async function workspaceFixture(): Promise<string> {
 	await fs.mkdir(path.join(packageRoot, "src"), { recursive: true });
 	await Bun.write(
 		path.join(packageRoot, "package.json"),
-		JSON.stringify({ bin: { gjc: "bin/gjc.cmd" }, exports: { "./cli": "./src/cli.ts" } }),
+		JSON.stringify({ bin: { gjc: "bin/gjc.js" }, exports: { "./cli": "./src/cli.ts" } }),
 	);
 	await Bun.write(
 		path.join(packageRoot, "bin", "gjc.cmd"),
@@ -260,7 +260,7 @@ describe.skipIf(process.platform === "win32")("dev:link Windows Bun workspace sh
 		const exportShim = path.join(exportRoot, "node_modules", ".bin", "gjc.exe");
 		await Bun.write(
 			path.join(exportRoot, "packages", "coding-agent", "package.json"),
-			JSON.stringify({ bin: { gjc: "bin/gjc.cmd" }, exports: { "./cli": "./src/other.ts" } }),
+			JSON.stringify({ bin: { gjc: "bin/gjc.js" }, exports: { "./cli": "./src/other.ts" } }),
 		);
 		await Bun.write(path.join(exportRoot, "packages", "coding-agent", "src", "other.ts"), "export {};\n");
 		expect(isFixtureShim(exportShim, exportRoot)).toBe(false);
@@ -372,7 +372,7 @@ describe("dev:link", () => {
 		const shadowDir = path.join(root, "bun-bin");
 		const targetDir = path.join(root, "managed-bin");
 		const shadow = path.join(shadowDir, "gjc");
-		const workspaceWrapper = path.join(import.meta.dir, "..", "packages", "coding-agent", "bin", "gjc.cmd");
+		const workspaceWrapper = path.join(import.meta.dir, "..", "packages", "coding-agent", "bin", "gjc.js");
 		await fs.mkdir(shadowDir, { recursive: true });
 		await fs.symlink(workspaceWrapper, shadow);
 

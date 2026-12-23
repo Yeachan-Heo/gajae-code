@@ -176,6 +176,12 @@ interface BunShimMetadata {
 	flags: number;
 }
 
+function resolveWindowsShimTarget(target: string): string {
+	if (!target.toLowerCase().endsWith(".js")) return target;
+	const cmd = `${target.slice(0, -3)}.cmd`;
+	return fs.existsSync(cmd) ? cmd : target;
+}
+
 function decodeBunShimMetadata(metadata: Buffer): BunShimMetadata | null {
 	if (metadata.length < 14 || metadata.length > MAX_BUN_SHIM_METADATA_BYTES || metadata.length % 2 !== 0) return null;
 	const flags = metadata.readUInt16LE(metadata.length - 2);
@@ -365,9 +371,9 @@ export function isLocalWindowsBunShim(file: string, root = repoRoot, bunExecutab
 
 	const packageRoot = path.join(root, "packages", "coding-agent");
 	const packageManifest = path.join(packageRoot, "package.json");
-	const wrapper = path.join(packageRoot, "bin", "gjc.cmd");
 	let resolvedCli: string;
 	let encodedTarget: string;
+	let wrapper: string;
 	let wrapperContent: string;
 	try {
 		const manifest: unknown = JSON.parse(fs.readFileSync(packageManifest, "utf8"));
@@ -378,12 +384,13 @@ export function isLocalWindowsBunShim(file: string, root = repoRoot, bunExecutab
 			typeof manifest.bin !== "object" ||
 			manifest.bin === null ||
 			!("gjc" in manifest.bin) ||
-			manifest.bin.gjc !== "bin/gjc.cmd"
+			manifest.bin.gjc !== "bin/gjc.js"
 		) {
 			return false;
 		}
 		resolvedCli = Bun.resolveSync("@gajae-code/coding-agent/cli", root);
-		encodedTarget = path.join(root, "node_modules", ...decoded.target.split(/[\\/]+/));
+		wrapper = resolveWindowsShimTarget(path.join(packageRoot, manifest.bin.gjc));
+		encodedTarget = resolveWindowsShimTarget(path.join(root, "node_modules", ...decoded.target.split(/[\\/]+/)));
 		wrapperContent = fs.readFileSync(wrapper, "utf8");
 	} catch {
 		return false;
@@ -436,8 +443,10 @@ export function isRemovableWorkspaceShadow(hit: GjcHit, root = repoRoot): boolea
 	if (hit.file === repoBinShadow) return true;
 	if (!hit.real) return false;
 	const repoBinShadowReal = realpath(repoBinShadow);
-	const workspaceWrapperReal = realpath(path.join(root, "packages", "coding-agent", "bin", "gjc.cmd"));
-	return hit.real === repoBinShadowReal || hit.real === workspaceWrapperReal;
+	const workspaceWrapperReals = ["gjc.js", "gjc.cmd"]
+		.map(name => realpath(path.join(root, "packages", "coding-agent", "bin", name)))
+		.filter((value): value is string => value !== null);
+	return hit.real === repoBinShadowReal || workspaceWrapperReals.includes(hit.real);
 }
 
 function isApprovedSource(winner: GjcHit): boolean {

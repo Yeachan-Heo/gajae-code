@@ -34,11 +34,25 @@ describe("가재씨 launcher alias", () => {
 				expect(bin.가재씨).toBeDefined();
 			});
 
-			it("maps 가재씨 to the gajaessi.cmd launcher", () => {
+			it("maps 가재씨 to the gajaessi.js POSIX wrapper", () => {
 				const pkg = readPackageJson(rel);
 				const bin = pkg.bin as Record<string, string>;
-				expect(bin.가재씨).toBe("bin/gajaessi.cmd");
-				expect(fs.existsSync(path.join(repoRoot, rel, "bin", "gajaessi.cmd"))).toBe(true);
+				expect(bin.가재씨).toBe("bin/gajaessi.js");
+				expect(fs.existsSync(path.join(repoRoot, rel, "bin", "gajaessi.js"))).toBe(true);
+			});
+
+			it("keeps Unix bin targets as executable shebang scripts", () => {
+				const pkg = readPackageJson(rel);
+				const bin = pkg.bin as Record<string, string>;
+				for (const [name, expected] of [
+					["gjc", "bin/gjc.js"],
+					["가재씨", "bin/gajaessi.js"],
+				] as const) {
+					expect(bin[name]).toBe(expected);
+					const file = path.join(repoRoot, rel, expected);
+					expect(readBin(path.join(rel, expected))).toStartWith("#!/usr/bin/env -S bun --config=/dev/null\n");
+					expect(fs.statSync(file).mode & 0o111).not.toBe(0);
+				}
 			});
 
 			it("ships a gajaessi.js wrapper byte-identical to the canonical gjc.js", () => {
