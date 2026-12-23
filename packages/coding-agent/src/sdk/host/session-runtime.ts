@@ -4418,6 +4418,10 @@ function createControlSurface(
 				await finalizeNoEffectReservation(result);
 				return result;
 			};
+			const conditionalIdentityMismatch = (): boolean =>
+				(input.expectedTurnId !== undefined && activePromptOwner.turnId !== input.expectedTurnId) ||
+				(input.expectedHoldGeneration !== undefined &&
+					(activePromptOwner.awaitedHoldGeneration ?? 0) !== input.expectedHoldGeneration);
 			if (!handle || epoch === undefined) {
 				if ((await writeNoEffect()) === "conflict") {
 					throw Object.assign(new Error("Idempotency key was reused with different input."), {
@@ -4432,6 +4436,11 @@ function createControlSurface(
 					const replayed = replay();
 					if (replayed !== undefined) return replayed;
 				}
+				// A stale conditional abort must be a definitive no-effect without
+				// cancelling a separate pending prompt preflight (the active-owner
+				// mismatch path returns before its cancellation too). Finalize the
+				// no-effect reservation and return no_active_turn first.
+				if (conditionalIdentityMismatch()) return await returnNoActiveTurn();
 				cancelRequesterPreflights();
 				// Operator authority overrides connection ownership only for a turn
 				// observed at admission. It must never adopt a successor that starts
@@ -4498,6 +4507,10 @@ function createControlSurface(
 					const replayed = replay();
 					if (replayed !== undefined) return replayed;
 				}
+				// A stale conditional abort on the non-owner path must likewise
+				// finalize and return no_active_turn without cancelling a separate
+				// pending prompt preflight.
+				if (conditionalIdentityMismatch()) return await returnNoActiveTurn();
 				cancelRequesterPreflights();
 				// A prompt for this requester may have become ACTIVE while the
 				// no-effect reservation awaited the filesystem transaction: the
@@ -4653,10 +4666,7 @@ function createControlSurface(
 			// the destructive effect can begin, so an awaited-jobs-resume or successor
 			// turn that won while the durable marker was persisted turns this into a
 			// definitive no-effect without stopping the current turn.
-			const conditionMismatch =
-				(input.expectedTurnId !== undefined && activePromptOwner.turnId !== input.expectedTurnId) ||
-				(input.expectedHoldGeneration !== undefined &&
-					(activePromptOwner.awaitedHoldGeneration ?? 0) !== input.expectedHoldGeneration);
+			const conditionMismatch = conditionalIdentityMismatch();
 			if (conditionMismatch) {
 				const result = {
 					ok: true,

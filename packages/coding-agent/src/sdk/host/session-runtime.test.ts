@@ -15298,6 +15298,260 @@ test("SDK-only host cancels only the aborting requester's preflight while anothe
 	}
 });
 
+test("SDK-only host keeps pending preflights on a stale conditional abort in the early no-active path", async () => {
+	// Review thread P2: a stale conditional abort must return a definitive
+	// no_active_turn without cancelling a separate pending prompt preflight.
+	// The early no-active path previously cancelled requester preflights before
+	// checking expectedTurnId/expectedHoldGeneration, rejecting the prompt as
+	// busy. Matching conditional and unconditional aborts keep the cancellation.
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-conditional-preflight-idle-"));
+	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+	let promptStarts = 0;
+	let signalA: AbortSignal | undefined;
+	let signalB: AbortSignal | undefined;
+	const api = {
+		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+			handlers.set(event, handler);
+		},
+		sendUserMessage: async (
+			_content: unknown,
+			options: { preflightSignal?: AbortSignal; onPreflightAcceptCommit?: () => Promise<void> },
+		) => {
+			promptStarts += 1;
+			if (promptStarts === 1) {
+				signalA = options?.preflightSignal;
+				// Accept conn-a's prompt so its control request completes while its
+				// submission stays pending (the preflight callback remains live).
+				await options?.onPreflightAcceptCommit?.();
+			} else if (promptStarts === 2) {
+				// Conn-b's prompt stays in the preflight window (not accepted yet).
+				signalB = options?.preflightSignal;
+			}
+			await neverSettlingPromise();
+		},
+	} as unknown as ExtensionAPI;
+	const transport = memoryTransport();
+	const reconciliationStore = createReconciliationStore({
+		sessionFile: path.join(cwd, "session.json"),
+		sessionId: transport.sessionId,
+	});
+	createTestRuntimeExtension(api, {
+		agentDir: cwd,
+		createTransport: async () => transport,
+		terminalAbortSeams: {
+			getReconciliationStore: () => reconciliationStore,
+			getTerminalTurnEpoch: () => undefined,
+			getActivePromptHandle: () => undefined,
+			cancelPendingPreflightForTerminalAbort: () => {},
+			abortPromptAndWaitWithTerminal: async () => ({ status: "settled", terminalScope: {} }),
+		},
+	});
+	const ctx = extensionContext(transport.sessionId, cwd);
+	try {
+		await handlers.get("session_start")?.({}, ctx);
+		const waitResponse = async (id: string) => {
+			const deadline = Date.now() + 15_000;
+			while (!transport.sent.some(frame => frame.id === id && frame.type === "control_response")) {
+				if (Date.now() > deadline) throw new Error(`Timed out waiting for ${id}`);
+				await Bun.sleep(20);
+			}
+			return transport.sent.find(frame => frame.id === id) as {
+				ok?: boolean;
+				result?: Record<string, unknown>;
+				error?: Record<string, unknown>;
+			};
+		};
+		const waitPromptStarts = async () => {
+			const deadline = Date.now() + 15_000;
+			while (promptStarts < 2) {
+				if (Date.now() > deadline)
+					throw new Error(
+						`Timed out waiting for pending prompt preflights: ${promptStarts} ${JSON.stringify(transport.sent)}`,
+					);
+				await Bun.sleep(20);
+			}
+		};
+		transport.feed("conn-a", {
+			type: "control_request",
+			id: "pending-a",
+			operation: "turn.prompt",
+			input: { text: "a" },
+		} as SdkFrame);
+		expect(await waitResponse("pending-a")).toMatchObject({ ok: true });
+		transport.feed("conn-b", {
+			type: "control_request",
+			id: "pending-b",
+			operation: "turn.prompt",
+			input: { text: "b" },
+		} as SdkFrame);
+		await waitPromptStarts();
+		// Stale conditional abort (expectedTurnId mismatch) on the early
+		// no-active path: neither pending preflight may be rejected as busy.
+		transport.feed("conn-b", {
+			type: "control_request",
+			id: "stale-conditional-abort",
+			operation: "turn.abort",
+			input: { mode: "terminal", scope: "owned", expectedTurnId: "stale-turn" },
+			idempotencyKey: "stale-conditional-abort-key",
+		} as SdkFrame);
+		expect(await waitResponse("stale-conditional-abort")).toMatchObject({
+			ok: true,
+			result: { turn: "no_active_turn", terminal: "terminal_no_effect" },
+		});
+		await Bun.sleep(30);
+		expect(transport.sent.some(frame => frame.id === "pending-b" && frame.type === "control_response")).toBe(false);
+		expect(signalB?.aborted).toBe(false);
+		expect(signalA?.aborted).toBe(false);
+		// Matching conditional abort (expectedHoldGeneration 0 matches the
+		// default generation) still cancels the aborting requester's preflight.
+		transport.feed("conn-b", {
+			type: "control_request",
+			id: "matching-conditional-abort",
+			operation: "turn.abort",
+			input: { mode: "terminal", scope: "owned", expectedHoldGeneration: 0 },
+			idempotencyKey: "matching-conditional-abort-key",
+		} as SdkFrame);
+		expect(await waitResponse("matching-conditional-abort")).toMatchObject({
+			ok: true,
+			result: { turn: "no_active_turn", terminal: "terminal_no_effect" },
+		});
+		expect(await waitResponse("pending-b")).toMatchObject({ ok: false, error: { code: "busy" } });
+		await Bun.sleep(30);
+		expect(signalB?.aborted).toBe(true);
+		expect(signalA?.aborted).toBe(false);
+	} finally {
+		await handlers.get("session_shutdown")?.({}, ctx);
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("SDK-only host keeps pending preflights on a stale conditional abort in the non-owner path", async () => {
+	// Review thread P2: the non-owner early path also cancelled requester
+	// preflights before checking the conditional identity. A stale conditional
+	// abort must finalize and return no_active_turn without cancelling pending
+	// prompts; an unconditional abort preserves the existing cancellation.
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-conditional-preflight-owner-"));
+	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+	let promptStarts = 0;
+	let signalA: AbortSignal | undefined;
+	let signalB: AbortSignal | undefined;
+	const api = {
+		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+			handlers.set(event, handler);
+		},
+		sendUserMessage: async (
+			_content: unknown,
+			options: { preflightSignal?: AbortSignal; onPreflightAcceptCommit?: () => Promise<void> },
+		) => {
+			promptStarts += 1;
+			if (promptStarts === 1) {
+				signalA = options?.preflightSignal;
+				// Accept conn-a's prompt so its control request completes while its
+				// submission stays pending (the preflight callback remains live).
+				await options?.onPreflightAcceptCommit?.();
+			} else if (promptStarts === 2) {
+				// Conn-b's prompt stays in the preflight window (not accepted yet).
+				signalB = options?.preflightSignal;
+			}
+			await neverSettlingPromise();
+		},
+	} as unknown as ExtensionAPI;
+	const transport = memoryTransport();
+	const reconciliationStore = createReconciliationStore({
+		sessionFile: path.join(cwd, "session.json"),
+		sessionId: transport.sessionId,
+	});
+	createTestRuntimeExtension(api, {
+		agentDir: cwd,
+		createTransport: async () => transport,
+		terminalAbortSeams: {
+			getReconciliationStore: () => reconciliationStore,
+			getTerminalTurnEpoch: () => 7,
+			getActivePromptHandle: () => "active-handle",
+			getActivePromptOwnerConnectionId: () => "conn-a",
+			cancelPendingPreflightForTerminalAbort: () => {},
+			abortPromptAndWaitWithTerminal: async () => ({ status: "settled", terminalScope: {} }),
+		},
+	});
+	const ctx = extensionContext(transport.sessionId, cwd);
+	try {
+		await handlers.get("session_start")?.({}, ctx);
+		const waitResponse = async (id: string) => {
+			const deadline = Date.now() + 15_000;
+			while (!transport.sent.some(frame => frame.id === id && frame.type === "control_response")) {
+				if (Date.now() > deadline) throw new Error(`Timed out waiting for ${id}`);
+				await Bun.sleep(20);
+			}
+			return transport.sent.find(frame => frame.id === id) as {
+				ok?: boolean;
+				result?: Record<string, unknown>;
+				error?: Record<string, unknown>;
+			};
+		};
+		const waitPromptStarts = async () => {
+			const deadline = Date.now() + 15_000;
+			while (promptStarts < 2) {
+				if (Date.now() > deadline)
+					throw new Error(
+						`Timed out waiting for pending prompt preflights: ${promptStarts} ${JSON.stringify(transport.sent)}`,
+					);
+				await Bun.sleep(20);
+			}
+		};
+		transport.feed("conn-a", {
+			type: "control_request",
+			id: "pending-a",
+			operation: "turn.prompt",
+			input: { text: "a" },
+		} as SdkFrame);
+		expect(await waitResponse("pending-a")).toMatchObject({ ok: true });
+		transport.feed("conn-b", {
+			type: "control_request",
+			id: "pending-b",
+			operation: "turn.prompt",
+			input: { text: "b" },
+		} as SdkFrame);
+		await waitPromptStarts();
+		// Stale conditional abort (expectedHoldGeneration mismatch) on the
+		// non-owner path: neither pending preflight may be rejected as busy.
+		transport.feed("conn-b", {
+			type: "control_request",
+			id: "stale-owner-conditional-abort",
+			operation: "turn.abort",
+			input: { mode: "terminal", scope: "owned", expectedHoldGeneration: 1 },
+			idempotencyKey: "stale-owner-conditional-abort-key",
+		} as SdkFrame);
+		expect(await waitResponse("stale-owner-conditional-abort")).toMatchObject({
+			ok: true,
+			result: { turn: "no_active_turn", terminal: "terminal_no_effect" },
+		});
+		await Bun.sleep(30);
+		expect(transport.sent.some(frame => frame.id === "pending-b" && frame.type === "control_response")).toBe(false);
+		expect(signalB?.aborted).toBe(false);
+		expect(signalA?.aborted).toBe(false);
+		// Unconditional abort preserves current cancellation of the aborting
+		// requester's own preflight while the other connection stays pending.
+		transport.feed("conn-b", {
+			type: "control_request",
+			id: "unconditional-owner-abort",
+			operation: "turn.abort",
+			input: { mode: "terminal", scope: "owned" },
+			idempotencyKey: "unconditional-owner-abort-key",
+		} as SdkFrame);
+		expect(await waitResponse("unconditional-owner-abort")).toMatchObject({
+			ok: true,
+			result: { turn: "no_active_turn", terminal: "terminal_no_effect" },
+		});
+		expect(await waitResponse("pending-b")).toMatchObject({ ok: false, error: { code: "busy" } });
+		await Bun.sleep(30);
+		expect(signalB?.aborted).toBe(true);
+		expect(signalA?.aborted).toBe(false);
+	} finally {
+		await handlers.get("session_shutdown")?.({}, ctx);
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
 test("SDK-only host keeps the idle-submitted prompt's owner when isIdle flips during the accept window", async () => {
 	// Review thread P1: the production AgentSession begins its in-flight
 	// bookkeeping BEFORE the preflight acceptance callback, so re-reading
