@@ -342,7 +342,10 @@ export interface ToolSession {
 	 */
 	getToolForExecution?: (name: string, options?: { nestedToolScope?: NestedToolScope }) => AgentTool | undefined;
 	/** Purge undelivered queued custom messages matching the predicate. Returns counts. */
-	purgeQueuedCustomMessages?: (predicate: (message: CustomMessage) => boolean) => PurgeQueuedCustomMessagesResult;
+	purgeQueuedCustomMessages?: (
+		predicate: (message: CustomMessage) => boolean,
+		onTransfer?: (message: CustomMessage) => void,
+	) => PurgeQueuedCustomMessagesResult;
 	/** Agent registry for IRC routing across live sessions. */
 	agentRegistry?: AgentRegistry;
 	/** Optional restricted bash command prefixes for read-only role agents and constrained modes. */

@@ -3,14 +3,31 @@ import { logger, prompt } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { AsyncJobManager, isBackgroundJobSupportEnabled } from "../async";
 import monitorDescription from "../prompts/tools/monitor.md" with { type: "text" };
+import {
+	type MonitorNotificationDestination,
+	monitorNotificationDestination,
+	sendMonitorNotification,
+} from "../session/agent-session";
 import { truncateTail } from "../session/streaming-output";
-import { lookupOwnedRegistration, unregisterOwnedRegistration } from "../session/terminal-abort";
+import {
+	classifyOwnedEnvelope,
+	lookupOwnedRegistration,
+	markMonitorProgressEnvelope,
+	type OwnedCompletionEnvelope,
+	retainOwnedRegistrationForMonitorNotification,
+	settleMonitorNotificationRegistration,
+	settleOwnedCompletionRegistration,
+} from "../session/terminal-abort";
 import { escapeXmlAttribute } from "../utils/xml-escape";
 import { BashTool } from "./bash";
 import type { ToolSession } from "./index";
 import { assertMonitorMutationAllowed } from "./monitor-mutation";
 import { ToolError } from "./tool-errors";
 import { TOOL_TIMEOUTS } from "./tool-timeouts";
+
+type MonitorSendOptions = NonNullable<Parameters<NonNullable<ToolSession["sendCustomMessage"]>>[1]> & {
+	[monitorNotificationDestination]?: MonitorNotificationDestination;
+};
 
 const monitorKindEnum = z.enum(["log", "poll", "watch", "other"]);
 
@@ -159,6 +176,7 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 
 		const label = buildMonitorLabel(params);
 		const ownerId = this.session.getAgentId?.() ?? undefined;
+		const ownerFilter = ownerId ? { ownerId } : undefined;
 		// Endpoint scope for owned-registration lookups: concurrent sessions reuse
 		// manager-local job ids (review thread P2).
 		const endpointId = this.session.getAsyncEndpointId?.() ?? this.session.getSessionId?.() ?? "local";
@@ -172,6 +190,11 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 		const sessionIdentityUnchanged = () =>
 			(this.session.getSessionId?.() ?? null) === originSessionId &&
 			(this.session.getSessionIdentityGeneration?.() ?? null) === originIdentityGeneration;
+		const getSessionNotificationSender = () =>
+			(this.session as ToolSession & { [sendMonitorNotification]?: ToolSession["sendCustomMessage"] })[
+				sendMonitorNotification
+			];
+		const getNotificationSender = () => getSessionNotificationSender() ?? this.session.sendCustomMessage;
 		const bash = new BashTool(this.session);
 		let deliveredFirstLine = false;
 		const controller = { closed: false };
@@ -184,7 +207,9 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 		let completionAcknowledged = false;
 		// The newest line already sent, so an exit notification can take over a
 		// line notification that is still queued instead of waking a second time.
-		let lastSent: { line: string; count: number; notificationId: string } | undefined;
+		type SentLine = { line: string; count: number; sequence: number; isCurrent?: () => boolean };
+		let lastSent: SentLine | undefined;
+		const sentLines = new WeakMap<object, SentLine | null>();
 		// Line sends whose sendCustomMessage has not settled yet (waiting for queue
 		// admission, or running the idle turn they started).
 		let unsettledSends = 0;
@@ -201,16 +226,20 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 		// Bumped by every exit send, so a busy-retry chain stops once a later exit
 		// report (the waking re-report of a silent exit) replaced it.
 		let exitDeliveryGeneration = 0;
-		// Generation of the exited job, so a late exit report still finds the owned
-		// registration after the job record is evicted.
-		let terminalGeneration: string | undefined;
+		// Capture the exact authority before publishing terminal state or transferring queued output.
+		let exitEnvelope: OwnedCompletionEnvelope | undefined;
+		const settleExitRegistration = () => {
+			if (exitEnvelope) settleOwnedCompletionRegistration(exitEnvelope.registration);
+		};
 		// Count of notification *sends* (not live queue depth): once it exceeds the
 		// cap, each new send first purges older queued notifications for this task,
 		// keeping the queue bounded and latest-biased.
 		let pendingNotifications = 0;
 		const isMonitorMessage = (message: { customType?: string; details?: unknown }) =>
 			message.customType === "task-notification" &&
-			(message.details as { taskId?: string } | undefined)?.taskId === currentJobId;
+			(message.details as { taskId?: string } | undefined)?.taskId === currentJobId &&
+			(!getSessionNotificationSender() ||
+				(typeof message.details === "object" && message.details !== null && sentLines.has(message.details)));
 		const flushLatest = () => {
 			if (!persistent || latestLine === undefined) return false;
 			if (flushTimer) {
@@ -235,6 +264,7 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 			// turn still running past the retention window would lose that exit. An
 			// explicit late cancel ("purge" via onTombstonePurge) still drops it.
 			if (mode === "flush") {
+				if (controller.closed) return;
 				if (completionAcknowledged) sendExitNotification();
 				else flushLatest();
 				controller.closed = true;
@@ -243,7 +273,8 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 			controller.closed = true;
 			if (mode === "purge") explicitlyPurged = true;
 			if (!persistent || (mode === "evict" && completionAcknowledged)) return;
-			return this.session.purgeQueuedCustomMessages?.(isMonitorMessage);
+			this.session.purgeQueuedCustomMessages?.(isMonitorMessage);
+			settleExitRegistration();
 		};
 		// The job's own async-result was acknowledged, so this notification is the
 		// only report that the command exited (#7993). Two cases:
@@ -264,70 +295,71 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 			latestLine = undefined;
 			coalescedCount = 0;
 			flushScheduled = false;
-			terminalGeneration = manager.getJob(currentJobId)?.generation;
 			// Line notifications still queued for this monitor are taken over by the
-			// exit so the agent wakes once. Removals are counted through the predicate
-			// (the returned totals omit the deferred SDK follow-up store); each stands
-			// for its own line plus the lines it already coalesced.
+			// exit so the agent wakes once. Stale entries are discarded and cannot
+			// contribute output to the successor. Count each current line once.
 			let takenLines = 0;
-			let lastSentTaken = false;
-			const takeQueuedLines = () =>
+			const taken = new Set<SentLine>();
+			let newestTaken: SentLine | undefined;
+			const take = (message: { details?: unknown }) => {
+				const details = message.details;
+				if (typeof details !== "object" || details === null) return;
+				const sent = sentLines.get(details);
+				if (!sent || taken.has(sent) || sent.isCurrent?.() === false) return;
+				taken.add(sent);
+				takenLines += 1 + sent.count;
+				if (!newestTaken || sent.sequence > newestTaken.sequence) newestTaken = sent;
+			};
+			if (getSessionNotificationSender()) {
+				this.session.purgeQueuedCustomMessages?.(isMonitorMessage, take);
+			} else {
 				this.session.purgeQueuedCustomMessages?.(message => {
 					if (!isMonitorMessage(message)) return false;
-					const details = message.details as { coalescedCount?: number; notificationId?: string } | undefined;
-					takenLines += 1 + (details?.coalescedCount ?? 0);
-					if (details?.notificationId === lastSent?.notificationId) lastSentTaken = true;
+					take(message);
 					return true;
 				});
-			if (line === undefined && lineDeliveryFailed && lastSent) {
-				// A line rejected after the ack decided (between run() returning and
-				// onTerminal) never reached the agent: the exit carries the newest sent
-				// line as a wake and takes over the older lines still queued, counting
-				// them (the newest line itself when it was among them).
-				takeQueuedLines();
-				line = lastSent.line;
-				count = lastSentTaken ? takenLines - 1 : lastSent.count + takenLines;
-			} else if (line !== undefined) {
-				// The newest line is still pending: older queued lines are counted in it.
-				takeQueuedLines();
+			}
+			if (exitEnvelope && classifyOwnedEnvelope(exitEnvelope) === "drop") {
+				settleExitRegistration();
+				return;
+			}
+			let isCurrent = lastSent?.isCurrent;
+			if (line !== undefined) {
 				count += takenLines;
-			} else if (lastSent) {
-				// The newest sent line is still queued: the exit replaces it and counts
-				// the older lines removed with it.
-				takeQueuedLines();
-				if (takenLines > 0) {
-					line = lastSent.line;
-					count = lastSentTaken ? takenLines - 1 : lastSent.count + takenLines;
+			} else {
+				// A send rejected after acknowledgement never reached the agent either.
+				const sent = lineDeliveryFailed && lastSent?.isCurrent?.() !== false ? lastSent : newestTaken;
+				if (sent) {
+					line = sent.line;
+					count = taken.has(sent) ? takenLines - 1 : sent.count + takenLines;
+					isCurrent = sent.isCurrent;
 				}
 			}
+			if (isCurrent?.() === false) {
+				settleExitRegistration();
+				return;
+			}
 			sequence += 1;
-			sendNotification(line, currentJobId, count, line === undefined ? "silent" : "wake");
-		};
-		// A silent exit carries no owned envelope: it never wakes the agent, and when
-		// the session is idle the next-turn path appends it to history directly,
-		// where no envelope is ever settled. Nothing else settles the registration
-		// then, so it is retired here, as a `job` poll that consumes a terminal job
-		// does. A line send still in flight lands after the exit and is settled by
-		// AgentSession on delivery, so the registration stays for it. (If that send
-		// is rejected instead, the tuple stays until endpoint teardown; retrying here
-		// could retire it under a line that was queued but not yet delivered.)
-		const retireRegistrationAfterSilentExit = (jobId: string) => {
-			if (unsettledSends > 0) return;
-			const generation = manager.getJob(jobId)?.generation;
-			const registration = generation ? lookupOwnedRegistration(jobId, generation, endpointId) : undefined;
-			if (registration) unregisterOwnedRegistration(registration);
+			sendNotification(line, currentJobId, count, line === undefined ? "silent" : "wake", isCurrent);
 		};
 		const sendNotification = (
 			line: string | undefined,
 			jobId: string,
 			count: number,
 			exit?: "wake" | "silent",
+			isCurrent?: () => boolean,
 			afterClose = false,
 		) => {
 			const exited = exit !== undefined;
 			if (controller.closed && !afterClose) return;
+			if (!sessionIdentityUnchanged()) {
+				lineDeliveryFailed = true;
+				if (exited) settleExitRegistration();
+				return;
+			}
 			const notificationId = `${jobId}:${sequence}`;
-			if (line !== undefined) lastSent = { line, count, notificationId };
+			const sentLine = !exited && line !== undefined ? { line, count, sequence, isCurrent } : undefined;
+			if (sentLine) lastSent = sentLine;
 			const suffix = count > 0 ? `\n(+${count} earlier lines)` : "";
 			const notificationLine = line === undefined ? undefined : formatMonitorNotificationLine(line);
 			// The description is model-supplied and may echo attacker-influenced text. It stays out of the reminder
@@ -357,7 +389,7 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 			// ordinary. The standalone generation is NOT persisted — it lives in
 			// the envelope, which INTERNAL_DETAILS_FIELDS strips (review threads
 			// P1/P2).
-			const generation = manager.getJob(jobId)?.generation ?? (exited ? terminalGeneration : undefined);
+			const generation = manager.getJob(jobId)?.generation;
 			// Build the envelope from the RETAINED registration (which carries the
 			// complete lineage tuple), not the tool-call binding: the binding map
 			// is separately bounded and can evict a long-lived monitor's entry,
@@ -368,14 +400,16 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 			// endpoint-less fallback scan could attach a foreign session's
 			// registration (review thread P2).
 			const registration =
-				generation && exit !== "silent" ? lookupOwnedRegistration(jobId, generation, endpointId) : undefined;
-			const ownedCompletion = registration
-				? {
-						lineageIdHash: registration.lineageIdHash,
-						promptAttemptEpoch: registration.promptAttemptEpoch,
-						registration,
-					}
-				: undefined;
+				generation && !exited ? lookupOwnedRegistration(jobId, generation, endpointId) : undefined;
+			let ownedCompletion = exit === "wake" ? exitEnvelope : undefined;
+			if (registration) {
+				ownedCompletion = {
+					lineageIdHash: registration.lineageIdHash,
+					promptAttemptEpoch: registration.promptAttemptEpoch,
+					registration,
+				};
+			}
+			if (persistent && !exited && ownedCompletion) markMonitorProgressEnvelope(ownedCompletion);
 			const details = {
 				taskId: jobId,
 				...(ownedCompletion ? { ownedCompletions: [ownedCompletion] } : {}),
@@ -390,20 +424,23 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 				outputBytes: notificationLine?.outputBytes ?? 0,
 				...(exited ? { exitCode: 0 } : {}),
 			};
+			sentLines.set(details, sentLine ?? null);
 			pendingNotifications += 1;
 			if (pendingNotifications > MAX_PENDING_MONITOR_NOTIFICATIONS) {
 				this.session.purgeQueuedCustomMessages?.(
 					m =>
-						m.customType === "task-notification" &&
-						(m.details as { taskId?: string; notificationId?: string } | undefined)?.taskId === jobId &&
+						isMonitorMessage(m) &&
 						(m.details as { notificationId?: string } | undefined)?.notificationId !== notificationId,
 				);
 				pendingNotifications = MAX_PENDING_MONITOR_NOTIFICATIONS;
 			}
-			if (!this.session.sendCustomMessage) {
+			const sessionNotificationSender = getSessionNotificationSender();
+			const send = sessionNotificationSender ?? this.session.sendCustomMessage;
+			if (!send) {
 				logger.warn("Monitor task-notification dropped: session has no custom-message router", {
 					taskId: jobId,
 				});
+				if (exited) settleExitRegistration();
 				return;
 			}
 			const message = {
@@ -413,22 +450,57 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 				attribution: "agent" as const,
 				details,
 			};
-			if (exit === "silent") {
-				// A background producer's context, not a continuation of the
-				// current turn: a terminal abort keeps it for the next turn.
-				deliverExit(message, { triggerTurn: false, deliverAs: "nextTurn", origin: "external" });
-				silentExitSent = true;
-				retireRegistrationAfterSilentExit(jobId);
-				return;
-			}
 			if (exited) {
-				deliverExit(message, { triggerTurn: true, deliverAs: "followUp" });
+				// A silent exit is independent next-turn context. Both exit modes
+				// keep their original destination across a refused first attempt.
+				const options: MonitorSendOptions =
+					exit === "silent"
+						? { triggerTurn: false, deliverAs: "nextTurn", origin: "external" }
+						: { triggerTurn: true, deliverAs: "followUp" };
+				if (sessionNotificationSender) {
+					const destination: MonitorNotificationDestination = {
+						isCurrent,
+						capture: current => {
+							destination.isCurrent ??= current;
+						},
+					};
+					options[monitorNotificationDestination] = destination;
+				}
+				deliverExit(message, options);
+				if (exit === "silent") {
+					silentExitSent = true;
+					// An in-flight line can still need a waking re-report if it fails.
+					if (unsettledSends === 0) settleExitRegistration();
+				}
 				return;
 			}
+			// Only the built-in ingress can settle a queued registration. Send after
+			// the one-shot self-cancel so even a synchronous discard sees a terminal job.
+			const notificationRegistration = !persistent && sessionNotificationSender ? registration : undefined;
 			unsettledSends += 1;
-			void this.session
-				.sendCustomMessage(message, { triggerTurn: true, deliverAs: "followUp" })
+			void Promise.try(() => {
+				if (notificationRegistration) {
+					retainOwnedRegistrationForMonitorNotification(notificationRegistration);
+					if (!manager.cancel(jobId, ownerFilter) || !sessionIdentityUnchanged()) {
+						settleMonitorNotificationRegistration(notificationRegistration);
+						return;
+					}
+				}
+				const options: MonitorSendOptions = {
+					triggerTurn: true,
+					deliverAs: "followUp",
+				};
+				if (sessionNotificationSender && sentLine) {
+					options[monitorNotificationDestination] = {
+						capture: current => {
+							sentLine.isCurrent = current;
+						},
+					};
+				}
+				return send.call(this.session, message, options);
+			})
 				.catch(error => {
+					if (notificationRegistration) settleMonitorNotificationRegistration(notificationRegistration);
 					logger.warn("Monitor task-notification delivery failed", {
 						error: error instanceof Error ? error.message : String(error),
 					});
@@ -441,11 +513,12 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 							m => isMonitorMessage(m) && (m.details as { exitCode?: number } | undefined)?.exitCode === 0,
 						);
 						sequence += 1;
-						sendNotification(line, jobId, count, "wake", true);
+						sendNotification(line, jobId, count, "wake", sentLine?.isCurrent, true);
 					}
 				})
 				.finally(() => {
 					unsettledSends -= 1;
+					if (silentExitSent && unsettledSends === 0) settleExitRegistration();
 				});
 		};
 		// The job's async-result is already acknowledged, so the exit report must
@@ -456,7 +529,7 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 		// where the async-result would have been dropped as well.
 		const deliverExit = (
 			message: Parameters<NonNullable<ToolSession["sendCustomMessage"]>>[0],
-			options: NonNullable<Parameters<NonNullable<ToolSession["sendCustomMessage"]>>[1]>,
+			options: MonitorSendOptions,
 		) => {
 			const deadline = Date.now() + EXIT_DELIVERY_RETRY_WINDOW_MS;
 			exitDeliveryGeneration += 1;
@@ -470,12 +543,14 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 			const abandoned = () =>
 				explicitlyPurged ||
 				superseded() ||
-				!this.session.sendCustomMessage ||
+				!getNotificationSender() ||
 				this.session.isSessionDisposed?.() === true ||
-				!sessionIdentityUnchanged();
+				!sessionIdentityUnchanged() ||
+				options[monitorNotificationDestination]?.isCurrent?.() === false;
 			const attempt = (delayMs: number) => {
-				const send = this.session.sendCustomMessage;
+				const send = getNotificationSender();
 				if (!send || abandoned()) {
+					if (!superseded() && options.triggerTurn) settleExitRegistration();
 					if (!explicitlyPurged && !superseded()) {
 						logger.warn("Monitor exit notification abandoned: the session ended or changed identity", {
 							taskId: currentJobId,
@@ -499,6 +574,7 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 						taskId: currentJobId,
 						error: error instanceof Error ? error.message : String(error),
 					});
+					if (!superseded() && options.triggerTurn) settleExitRegistration();
 				});
 			};
 			attempt(EXIT_DELIVERY_RETRY_INITIAL_DELAY_MS);
@@ -540,9 +616,23 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 						deliveredFirstLine &&
 						!lineDeliveryFailed &&
 						!controller.closed &&
-						this.session.sendCustomMessage !== undefined &&
+						getNotificationSender() !== undefined &&
 						this.session.getClientBridge?.()?.deferAgentInitiatedTurns !== true &&
 						sessionIdentityUnchanged();
+					if (completionAcknowledged && persistent) {
+						const generation = manager.getJob(currentJobId)?.generation;
+						const registration = generation
+							? lookupOwnedRegistration(currentJobId, generation, endpointId)
+							: undefined;
+						if (registration) {
+							if (getSessionNotificationSender()) retainOwnedRegistrationForMonitorNotification(registration);
+							exitEnvelope = {
+								lineageIdHash: registration.lineageIdHash,
+								promptAttemptEpoch: registration.promptAttemptEpoch,
+								registration,
+							};
+						}
+					}
 					return completionAcknowledged;
 				},
 				onRawLine: (line, jobId) => {
@@ -554,7 +644,7 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 						if (!persistent) {
 							const job = manager.getJob(jobId);
 							if (job) job.resultText = line;
-							manager.cancel(jobId, ownerId ? { ownerId } : undefined);
+							manager.cancel(jobId, ownerFilter);
 						}
 						return;
 					}
@@ -562,8 +652,11 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 						schedulePersistentNotification(line);
 						return;
 					}
-					sendNotification(line, jobId, 0);
-					manager.cancel(jobId, ownerId ? { ownerId } : undefined);
+					try {
+						sendNotification(line, jobId, 0);
+					} finally {
+						if (!controller.closed) manager.cancel(jobId, ownerFilter);
+					}
 				},
 			},
 		);
