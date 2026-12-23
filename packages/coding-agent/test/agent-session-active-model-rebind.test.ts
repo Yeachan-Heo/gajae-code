@@ -194,9 +194,7 @@ describe("AgentSession active model rebind after a provider configuration change
 		registry = modelRegistry;
 		const initialProvider = options.initialProvider ?? provider;
 		const initialId = options.initialId ?? modelId;
-		const initial = modelRegistry
-			.getAll()
-			.find(model => model.provider === initialProvider && model.id === initialId);
+		const initial = modelRegistry.find(initialProvider, initialId);
 		if (!initial) throw new Error("Expected the configured test model in the registry");
 		const requests: Model[] = [];
 		const mock = createMockModel({
@@ -316,6 +314,22 @@ describe("AgentSession active model rebind after a provider configuration change
 		expect(session.model?.baseUrl).toBe(endpointB);
 		expect(selectionRecords()).toEqual(records);
 		expect(session.getConfiguredModelChain("default")).toEqual(chain);
+	});
+
+	it("rebinds an OpenRouter route-suffix alias to the replaced endpoint", async () => {
+		const aliasId = "z-ai/glm-4.7-20251222:nitro";
+		const { session, initial, requests, reconfigure } = await setup(
+			[{ id: "openrouter", baseUrl: endpointA, models: ["z-ai/glm-4.7-20251222"] }],
+			{ initialProvider: "openrouter", initialId: aliasId },
+		);
+		expect(initial).toMatchObject({ provider: "openrouter", id: aliasId, baseUrl: endpointA });
+		await session.setModel(initial, "default");
+
+		await reconfigure([{ id: "openrouter", baseUrl: endpointB, models: ["z-ai/glm-4.7-20251222"] }]);
+		await session.prompt("hello");
+
+		expect(requests.map(model => model.baseUrl)).toEqual([endpointB]);
+		expect(session.model).toMatchObject({ provider: "openrouter", id: aliasId, baseUrl: endpointB });
 	});
 
 	it("fails closed without a request when the model row was removed", async () => {
@@ -553,7 +567,12 @@ describe("AgentSession active model rebind after a provider configuration change
 		 */
 		async function sdkSetup(
 			baseUrl: string,
-			options: { runtimeProvider?: string; extensions?: ExtensionFactory[]; diskBacked?: boolean } = {},
+			options: {
+				runtimeProvider?: string;
+				extensions?: ExtensionFactory[];
+				diskBacked?: boolean;
+				settings?: Record<string, unknown>;
+			} = {},
 		) {
 			const { runtimeProvider } = options;
 			tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-active-model-rebind-sdk-"));
@@ -570,6 +589,7 @@ describe("AgentSession active model rebind after a provider configuration change
 					"compaction.enabled": false,
 					"retry.enabled": true,
 					"retry.baseDelayMs": 1,
+					...options.settings,
 				});
 			}
 			const modelRegistry = new ModelRegistry(auth, modelsPath, sessionSettings, {
@@ -761,6 +781,66 @@ describe("AgentSession active model rebind after a provider configuration change
 				message: unavailableMessage,
 			});
 			expect([a.hits.count, b.hits.count]).toEqual([0, 0]);
+		});
+
+		it("refuses a root prompt whose endpoint is superseded during prompt preparation", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let gated = false;
+			const hook: ExtensionFactory = api => {
+				api.on("before_agent_start", async () => {
+					if (gated) return;
+					gated = true;
+					started.resolve();
+					await release.promise;
+				});
+			};
+			const { session, registry, modelsPath } = await sdkSetup(a.url, { extensions: [hook] });
+
+			const prompting = session.prompt("hello");
+			await started.promise;
+			const save = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+			save.release();
+			await save.committing;
+			release.resolve();
+
+			await expect(prompting).rejects.toMatchObject({
+				code: MODEL_UNAVAILABLE_CODE,
+				message: unavailableMessage,
+			});
+			expect([a.hits.count, b.hits.count]).toEqual([0, 0]);
+		});
+
+		it("refuses a root provider request whose endpoint commits after prompt acceptance", async () => {
+			const a = endpoint();
+			const b = endpoint();
+			const { session, registry, modelsPath } = await sdkSetup(a.url, { settings: { "retry.enabled": false } });
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const resolveApiKey = session.agent.getApiKey!;
+			let gated = false;
+			session.agent.getApiKey = async providerId => {
+				if (!gated) {
+					gated = true;
+					started.resolve();
+					await release.promise;
+				}
+				return resolveApiKey(providerId);
+			};
+
+			const prompting = session.prompt("hello");
+			await started.promise;
+			const save = await holdSave(registry, modelsPath, modelsText([{ id: provider, baseUrl: b.url }]));
+			save.release();
+			await save.committing;
+			release.resolve();
+			await prompting;
+			await session.waitForIdle();
+
+			expect([a.hits.count, b.hits.count]).toEqual([0, 0]);
+			expect(session.model?.baseUrl).toBe(a.url);
 		});
 
 		it("waits for a save queued while the prompt's row verdict is taken, then sends to its endpoint", async () => {

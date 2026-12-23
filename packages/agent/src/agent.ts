@@ -507,6 +507,8 @@ export interface AgentPromptOptions {
 	skipInitialSteeringPoll?: boolean;
 	/** Called synchronously after this invocation claims the agent run, before asynchronous provider work. */
 	onRunAccepted?: (handle: AttemptRunHandle, acceptance: { consumedQueuedMessages: readonly AgentMessage[] }) => void;
+	/** Synchronously called immediately before the provider stream invocation; throwing rejects the request. */
+	beforeProviderRequest?: AgentLoopConfig["beforeProviderRequest"];
 	/** Called once immediately before every managed upstream request. */
 	nextFallbackAttempt?: AgentLoopConfig["nextFallbackAttempt"];
 	/** Called after a managed upstream request is accepted and committed. */
@@ -2291,6 +2293,7 @@ export class Agent {
 			streamMaxRetries: this.#streamMaxRetries,
 			contextOverflowManaged: options?.contextOverflowManaged,
 			streamFirstEventTimeoutMs: this.#streamFirstEventTimeoutMs,
+			beforeProviderRequest: options?.beforeProviderRequest,
 			...(fallbackManaged
 				? {
 						fallbackManaged: true,

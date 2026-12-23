@@ -6225,6 +6225,13 @@ async function streamAssistantResponse(
 				await finishChat(aborted);
 				return aborted;
 			}
+			// Refuse a provider request the host no longer admits before observing or sending it.
+			try {
+				config.beforeProviderRequest?.(config.model);
+			} catch (error) {
+				providerReservation?.ok && providerReservation.lease.closeDiscovery();
+				throw error;
+			}
 			// Fingerprint the exact provider-visible request only once it is really sent.
 			const promptPrefix = config.promptPrefixTracker?.observe(config.model, llmContext, {
 				toolChoice: effectiveToolChoice,

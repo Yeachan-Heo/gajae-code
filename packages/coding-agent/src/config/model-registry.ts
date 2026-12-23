@@ -80,7 +80,12 @@ function normalizeVllmApiKey(provider: string, apiKey: string | undefined): stri
 import { registerOAuthProvider, unregisterOAuthProviders } from "@gajae-code/ai/utils/oauth";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@gajae-code/ai/utils/oauth/types";
 import { $pickCredentialEnv, $rotatingCredentialEnv, getAgentDir, isRecord, logger } from "@gajae-code/utils";
-import { parseModelString, resolveProviderModelReference, splitSelectorThinkingSuffix } from "../config/model-resolver";
+import {
+	getResolverAliasSource,
+	parseModelString,
+	resolveProviderModelReference,
+	splitSelectorThinkingSuffix,
+} from "../config/model-resolver";
 import { isValidThemeColor, type ThemeColor } from "../modes/theme/theme";
 import {
 	type ActiveProviderDescriptor,
@@ -4279,7 +4284,10 @@ export class ModelRegistry {
 	 */
 	async hasCurrentModelEvidence(model: Model<Api>, credentialSessionId: string | undefined): Promise<boolean> {
 		const provider = model.provider;
-		if (this.#providerActivity.get(provider)?.staticModelIds.has(model.id)) return true;
+		// An OpenRouter route/date-suffix alias is resolved from a catalog row: evidence describes
+		// that source row, not the synthesized requested id.
+		const evidenceModel = getResolverAliasSource(model) ?? model;
+		if (this.#providerActivity.get(provider)?.staticModelIds.has(evidenceModel.id)) return true;
 		const configured = this.#discoveryManager.providers.find(entry => entry.provider === provider);
 		const baseUrl = configured
 			? this.#effectiveDiscoveryProviderConfig(configured).baseUrl
@@ -4291,7 +4299,7 @@ export class ModelRegistry {
 			!!evidence &&
 			evidence.authGeneration === this.#getProviderEvidenceGeneration(provider, key) &&
 			evidence.endpoint === this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? "") &&
-			evidence.modelIds.has(model.id)
+			evidence.modelIds.has(evidenceModel.id)
 		);
 	}
 
@@ -8418,7 +8426,29 @@ export class ModelRegistry {
 
 	/** Whether this registry ever published `model` as a catalog row, including rows a later refresh replaced. */
 	isCatalogModel(model: Model<Api>): boolean {
-		return this.#publishedModels.has(model);
+		if (this.#publishedModels.has(model)) return true;
+		const source = getResolverAliasSource(model);
+		return source !== undefined && this.#publishedModels.has(source);
+	}
+
+	/**
+	 * Whether `model` is a resolver-created alias clone (an OpenRouter route/date-suffix id) whose
+	 * published source row this registry owns.
+	 */
+	isResolverAliasModel(model: Model<Api>): boolean {
+		const source = getResolverAliasSource(model);
+		return source !== undefined && this.#publishedModels.has(source) && !this.#publishedModels.has(model);
+	}
+
+	#catalogRowSelectable(provider: string, credentialSessionId: string | undefined): boolean {
+		if (getDisabledProviderIdsFromSettings(this.#settings).has(provider)) return false;
+		// Mirrors `isSessionCredentialPinBlocking`: a runtime or literal config key outranks the pin.
+		const auth = this.authStorage;
+		return (
+			auth.hasRuntimeApiKey(provider) ||
+			auth.hasLiteralConfigApiKey(provider, this.#authStorageConfigOwner) ||
+			!auth.hasSessionCredentialUnavailable(provider, credentialSessionId)
+		);
 	}
 
 	/**
@@ -8433,19 +8463,29 @@ export class ModelRegistry {
 		credentialSessionId: string | undefined,
 		options?: { allowMissingCredential?: boolean },
 	): Model<Api> | undefined {
-		if (getDisabledProviderIdsFromSettings(this.#settings).has(provider)) return undefined;
-		// Mirrors `isSessionCredentialPinBlocking`: a runtime or literal config key outranks the pin.
-		const auth = this.authStorage;
-		if (
-			!auth.hasRuntimeApiKey(provider) &&
-			!auth.hasLiteralConfigApiKey(provider, this.#authStorageConfigOwner) &&
-			auth.hasSessionCredentialUnavailable(provider, credentialSessionId)
-		)
-			return undefined;
+		if (!this.#catalogRowSelectable(provider, credentialSessionId)) return undefined;
 		const exact = (model: Model<Api>) => model.provider === provider && model.id === id;
 		return (
 			this.getAvailable(credentialSessionId).find(exact) ??
 			(options?.allowMissingCredential ? this.getAll(credentialSessionId).find(exact) : undefined)
+		);
+	}
+
+	/**
+	 * Re-resolve a resolver-created alias against the currently published catalog, preserving its
+	 * requested provider/id. Undefined when the alias no longer resolves to a selectable row.
+	 */
+	getCurrentResolverAliasRow(
+		model: Model<Api>,
+		credentialSessionId: string | undefined,
+		options?: { allowMissingCredential?: boolean },
+	): Model<Api> | undefined {
+		if (!this.#catalogRowSelectable(model.provider, credentialSessionId)) return undefined;
+		const resolve = (models: readonly Model<Api>[]) =>
+			resolveProviderModelReference(model.provider, model.id, models);
+		return (
+			resolve(this.getAvailable(credentialSessionId)) ??
+			(options?.allowMissingCredential ? resolve(this.getAll(credentialSessionId)) : undefined)
 		);
 	}
 

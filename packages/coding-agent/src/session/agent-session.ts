@@ -27510,9 +27510,12 @@ export class AgentSession {
 	#catalogBinding(model: Model): Model | "current" | "unavailable" | "incompatible" {
 		const registry = this.#modelRegistry;
 		if (registry.isCatalogModel?.(model) !== true) return "current";
-		const row = registry.getCurrentModelRow(model.provider, model.id, this.credentialSessionId, {
-			allowMissingCredential: true,
-		});
+		const row =
+			registry.isResolverAliasModel?.(model) === true
+				? registry.getCurrentResolverAliasRow(model, this.credentialSessionId, { allowMissingCredential: true })
+				: registry.getCurrentModelRow(model.provider, model.id, this.credentialSessionId, {
+						allowMissingCredential: true,
+					});
 		// A row still listed but refused (a retained credential pin) is inadmissible, not absent.
 		if (!row)
 			return registry
@@ -27584,6 +27587,12 @@ export class AgentSession {
 		) {
 			throw new ModelUnavailableError(model);
 		}
+	}
+
+	/** Synchronous active-model admission at the root provider-dispatch boundary. */
+	#assertActiveModelCurrent(): void {
+		const model = this.model;
+		if (model) this.#assertCapturedModelCurrent(model);
 	}
 
 	/**
@@ -27659,12 +27668,14 @@ export class AgentSession {
 			}
 			throwIfCancelled();
 			// The selection, the catalog or a commit moved during the awaits: decide on what is current now.
+			const currentBinding = this.#catalogBinding(current);
 			if (
 				typeof candidate === "string" ||
 				this.model !== current ||
 				registry.savedModelCommitGeneration !== commitGeneration ||
 				registry.hasPendingSavedModelCommit() ||
-				this.#catalogBinding(current) !== candidate
+				typeof currentBinding === "string" ||
+				(currentBinding !== candidate && !this.#sameModelConfiguration(currentBinding, candidate))
 			) {
 				retry();
 				continue;
@@ -34915,6 +34926,7 @@ export class AgentSession {
 	#managedFallbackPromptOptions(): {
 		fallbackManaged?: boolean;
 		contextOverflowManaged?: boolean;
+		beforeProviderRequest?: (model: Model) => void;
 		nextFallbackAttempt?: (model: Model) => FallbackAttemptToken;
 		onManagedAttemptAccepted?: () => void;
 		onManagedAttemptOutcome?: (
@@ -34922,10 +34934,12 @@ export class AgentSession {
 		) => ManagedAttemptDecision | Promise<ManagedAttemptDecision>;
 	} {
 		const controller = this.#defaultFallbackChain();
-		if (controller.chain.entries.length < 2) return { contextOverflowManaged: true };
+		const beforeProviderRequest = (model: Model) => this.#assertCapturedModelCurrent(model);
+		if (controller.chain.entries.length < 2) return { contextOverflowManaged: true, beforeProviderRequest };
 		return {
 			fallbackManaged: true,
 			contextOverflowManaged: true,
+			beforeProviderRequest,
 			nextFallbackAttempt: model => {
 				controller.onAttemptStarted();
 				this.#managedFallbackProviderAttemptCount++;
@@ -36921,6 +36935,7 @@ export class AgentSession {
 						if (acceptance !== undefined) await acceptance;
 						if (seam?.signal?.aborted) throw promptPreflightCancelledError();
 					}
+					this.#assertActiveModelCurrent();
 					await this.agent.prompt(messages, options);
 					this.#releaseDeferredAgentEndLease(predecessorAgentEnd);
 					return;
