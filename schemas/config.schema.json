@@ -1050,7 +1050,8 @@
 				"medium",
 				"high",
 				"xhigh",
-				"max"
+				"max",
+				"persistent"
 			],
 			"description": "Reasoning depth for thinking-capable models",
 			"default": "high"

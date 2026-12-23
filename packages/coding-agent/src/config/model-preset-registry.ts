@@ -280,7 +280,7 @@ export const ModelPresetRegistryProfilesSchema = z
 		}
 	});
 
-const EffortSchema = z.enum(["minimal", "low", "medium", "high", "xhigh", "max"]);
+const EffortSchema = z.enum(["minimal", "low", "medium", "high", "xhigh", "max", "persistent"]);
 const CostSchema = z
 	.object({
 		input: z.number().nonnegative().finite(),
@@ -302,6 +302,7 @@ const CompatSchema = z
 				high: EffortSchema.optional(),
 				xhigh: EffortSchema.optional(),
 				max: EffortSchema.optional(),
+				persistent: EffortSchema.optional(),
 			})
 			.strict()
 			.refine(value => Object.keys(value).length > 0, "Expected at least one reasoning effort mapping.")
@@ -325,13 +326,13 @@ const ThinkingSchema = z
 		levels: z
 			.array(EffortSchema)
 			.min(1)
-			.max(6)
+			.max(7)
 			.refine(values => new Set(values).size === values.length, "Expected unique thinking levels.")
 			.optional(),
 	})
 	.strict()
 	.superRefine((value, context) => {
-		const effortOrder = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+		const effortOrder = ["minimal", "low", "medium", "high", "xhigh", "max", "persistent"] as const;
 		const rank = (level: (typeof effortOrder)[number]): number => effortOrder.indexOf(level);
 		if (value.minLevel === undefined || value.maxLevel === undefined) {
 			context.addIssue({ code: "custom", message: "Thinking metadata requires minLevel and maxLevel." });
@@ -347,6 +348,9 @@ const ThinkingSchema = z
 		}
 		if (value.levels !== undefined && value.minLevel !== undefined && value.maxLevel !== undefined) {
 			for (const level of value.levels) {
+				if (level === "persistent" && value.minLevel !== "persistent" && value.maxLevel !== "persistent") {
+					continue;
+				}
 				if (rank(level) < rank(value.minLevel) || rank(level) > rank(value.maxLevel)) {
 					context.addIssue({ code: "custom", message: "Thinking levels must stay within minLevel and maxLevel." });
 				}
@@ -451,6 +455,7 @@ const EFFORT_RANK: Record<string, number> = Object.assign(Object.create(null), {
 	high: 3,
 	xhigh: 4,
 	max: 5,
+	persistent: 6,
 });
 
 const THINKING_MODES: ReadonlySet<string> = new Set([
@@ -639,14 +644,17 @@ function isValidThinking(value: unknown): boolean {
 	}
 	const levels = value.levels;
 	if (levels !== undefined) {
-		if (!Array.isArray(levels) || levels.length < 1 || levels.length > 6) return false;
+		if (!Array.isArray(levels) || levels.length < 1 || levels.length > 7) return false;
 		let seenMask = 0;
 		for (let i = 0; i < levels.length; i++) {
 			if (!Object.hasOwn(levels, i)) return false;
 			const level = levels[i];
 			if (typeof level !== "string") return false;
 			const rank = EFFORT_RANK[level];
-			if (rank === undefined || rank < minRank || rank > maxRank) return false;
+			if (rank === undefined) return false;
+			if (level !== "persistent" || minLevel === "persistent" || maxLevel === "persistent") {
+				if (rank < minRank || rank > maxRank) return false;
+			}
 			const bit = 1 << rank;
 			if ((seenMask & bit) !== 0) return false;
 			seenMask |= bit;

@@ -136,6 +136,8 @@ export interface LoadPromptTemplatesOptions {
 	cwd?: string;
 	/** Agent config directory for global templates. Default: from getPromptsDir() */
 	agentDir?: string;
+	/** Scan `cwd/.gjc/prompts/`. Default: true */
+	includeProject?: boolean;
 }
 
 /**
@@ -155,8 +157,10 @@ export async function loadPromptTemplates(options: LoadPromptTemplatesOptions = 
 	templates.push(...(await loadTemplatesFromDir(globalPromptsDir, "user")));
 
 	// 2. Load project templates from cwd/.gjc/prompts/
-	const projectPromptsDir = getProjectPromptsDir(resolvedCwd);
-	templates.push(...(await loadTemplatesFromDir(projectPromptsDir, "project")));
+	if (options.includeProject !== false) {
+		const projectPromptsDir = getProjectPromptsDir(resolvedCwd);
+		templates.push(...(await loadTemplatesFromDir(projectPromptsDir, "project")));
+	}
 
 	return templates;
 }

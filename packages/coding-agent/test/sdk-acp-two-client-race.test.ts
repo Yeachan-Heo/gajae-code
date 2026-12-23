@@ -33,7 +33,9 @@ test("SDK-RPC-provider-conflict: real ACP clients race atomically for one provid
 				onFrame = undefined;
 			};
 		},
-		installProviderDefinitions: (capability, definitions) => installedDefinitions.set(capability, definitions),
+		installProviderDefinitions: (capability, definitions) => {
+			installedDefinitions.set(capability, definitions);
+		},
 	});
 	server.onSdkFrame((_error, event) => {
 		if (event) onFrame?.(event.connectionId, JSON.parse(event.json) as Record<string, unknown>);
