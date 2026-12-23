@@ -84,6 +84,7 @@ import type { ResumeSessionIdentity, SessionStorageSnapshot } from "../../sdk/se
 import {
 	FileSessionStorage,
 	type NativeDirectoryTreeSnapshot,
+	SessionDeleteVerificationError,
 	type SessionStorageFileIdentity,
 	type VerifiedSessionDeleteResult,
 	type VerifiedSessionDeleteTarget,
@@ -472,6 +473,7 @@ async function deleteSessionVerifiedWithFence(
 	retiredTarget: RetiredTarget,
 	verifyAuthority?: () => void,
 	isScrubbedNamespace?: (alias: string) => boolean,
+	verifyTranscriptDeletionAuthority?: () => void,
 ): Promise<VerifiedSessionDeleteResult> {
 	lock.assertOwned();
 	verifyAuthority?.();
@@ -486,7 +488,7 @@ async function deleteSessionVerifiedWithFence(
 	return new FileSessionStorage().deleteSessionVerified(
 		{ ...target, ...ownerFields },
 		managedGcProtocolInspectorForLock(scope, lock),
-		verifyAuthority,
+		verifyTranscriptDeletionAuthority ?? verifyAuthority,
 		isScrubbedNamespace,
 	);
 }
@@ -4448,6 +4450,77 @@ function receiptBoundScrubbedArtifactsVerifier(
 	};
 }
 
+function cleanupArtifactPlanAliases(scope: ManagedScope, tombstone: string, target: RetiredTarget): Set<string> {
+	const directory = path.dirname(tombstone);
+	const prefix = `${path.basename(tombstone, ".json")}.${stableOperationName(target)}.cleanup-`;
+	const aliases = new Set<string>();
+	for (const name of fs.readdirSync(directory)) {
+		if (!name.startsWith(prefix) || !name.endsWith(".json")) continue;
+		if (!name.includes(".cleanup-pending-") && !name.includes(".cleanup-artifacts_removed-")) continue;
+		const value: unknown = JSON.parse(captureManagedFileNoFollow(path.join(directory, name)).bytes.toString("utf8"));
+		if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+		const plannedArtifactsPath = (value as Record<string, unknown>).plannedArtifactsPath;
+		if (!isQuarantinePath(target, plannedArtifactsPath)) continue;
+		aliases.add(plannedArtifactsPath);
+		aliases.add(deterministicRemovalRoot(plannedArtifactsPath));
+	}
+	return aliases;
+}
+
+function provenScrubbedArtifactAliases(scope: ManagedScope, tombstone: string, target: RetiredTarget): Set<string> {
+	const directory = path.dirname(tombstone);
+	const prefix = `${path.basename(tombstone, ".json")}.${stableOperationName(target)}.cleanup-artifacts_removed-`;
+	const proven = new Set<string>();
+	for (const name of fs.readdirSync(directory)) {
+		if (!name.startsWith(prefix) || !name.endsWith(".json")) continue;
+		const suffix = name.slice(prefix.length, -5);
+		if (!/^[1-9][0-9]*$/u.test(suffix)) continue;
+		const attempt = Number(suffix);
+		if (!Number.isSafeInteger(attempt)) continue;
+		const proof = cleanupArtifactsRemovedReceipt(tombstone, target, attempt);
+		if (!proof) continue;
+		if (receiptBoundScrubbedArtifactsVerifier(scope, tombstone, target, attempt)(proof.path)) proven.add(proof.path);
+	}
+	return proven;
+}
+
+function verifyHistoricalArtifactPlansAbsent(scope: ManagedScope, tombstone: string, target: RetiredTarget): void {
+	const proven = provenScrubbedArtifactAliases(scope, tombstone, target);
+	for (const alias of cleanupArtifactPlanAliases(scope, tombstone, target)) {
+		if (!managedPathPresentNoFollow(alias)) continue;
+		if (proven.has(alias)) continue;
+		throw new SessionDeleteVerificationError("artifacts", "Authorized artifact removal root remains after restart");
+	}
+}
+
+function cleanupArtifactsRemovedVerifier(
+	scope: ManagedScope,
+	tombstone: string,
+	target: RetiredTarget,
+	artifactsRemovedAttempt: number,
+): () => void {
+	return () => {
+		if (!cleanupArtifactsRemoved(scope, tombstone, target, artifactsRemovedAttempt))
+			throw new Error("durability_failed");
+	};
+}
+
+function transcriptDeletionAuthorityVerifier(
+	scope: ManagedScope,
+	tombstone: string,
+	target: RetiredTarget,
+	artifactsRemovedAttempt?: number,
+): () => void {
+	return () => {
+		if (
+			artifactsRemovedAttempt !== undefined &&
+			!cleanupArtifactsRemoved(scope, tombstone, target, artifactsRemovedAttempt)
+		)
+			throw new Error("durability_failed");
+		verifyHistoricalArtifactPlansAbsent(scope, tombstone, target);
+	};
+}
+
 async function publishCleanupArtifactsRemoved(
 	scope: ManagedScope,
 	tombstone: string,
@@ -6184,6 +6257,9 @@ export async function reconcileManagedTombstones(
 						initialArtifactsRemoved
 							? receiptBoundScrubbedArtifactsVerifier(scope, tombstone, target, initialArtifactsRemovedAttempt)
 							: undefined,
+						initialArtifactsRemoved
+							? transcriptDeletionAuthorityVerifier(scope, tombstone, target, initialArtifactsRemovedAttempt)
+							: undefined,
 					);
 					if (deletion.kind === "artifacts_removed") {
 						await publishManagedGcArtifactsRemoved(scope, target, lock);
@@ -6234,17 +6310,12 @@ export async function reconcileManagedTombstones(
 							scope,
 							target,
 							retainedProof
-								? () => {
-										if (
-											!cleanupArtifactsRemoved(
-												scope,
-												tombstone,
-												target,
-												active.artifactsRemovedAttempt ?? active.attempt,
-											)
-										)
-											throw new Error("durability_failed");
-									}
+								? cleanupArtifactsRemovedVerifier(
+										scope,
+										tombstone,
+										target,
+										active.artifactsRemovedAttempt ?? active.attempt,
+									)
 								: undefined,
 							retainedProof
 								? receiptBoundScrubbedArtifactsVerifier(
@@ -6254,6 +6325,12 @@ export async function reconcileManagedTombstones(
 										active.artifactsRemovedAttempt ?? active.attempt,
 									)
 								: undefined,
+							transcriptDeletionAuthorityVerifier(
+								scope,
+								tombstone,
+								target,
+								active.artifactsRemovedAttempt ?? active.attempt,
+							),
 						);
 					}
 					if (deletion.kind === "cleanup_pending") {
@@ -6332,18 +6409,19 @@ export async function reconcileManagedTombstones(
 								},
 								scope,
 								target,
-								() => {
-									if (
-										!cleanupArtifactsRemoved(
-											scope,
-											tombstone,
-											target,
-											pendingEvidence.artifactsRemovedAttempt ?? pendingEvidence.attempt,
-										)
-									)
-										throw new Error("durability_failed");
-								},
+								cleanupArtifactsRemovedVerifier(
+									scope,
+									tombstone,
+									target,
+									pendingEvidence.artifactsRemovedAttempt ?? pendingEvidence.attempt,
+								),
 								receiptBoundScrubbedArtifactsVerifier(
+									scope,
+									tombstone,
+									target,
+									pendingEvidence.artifactsRemovedAttempt ?? pendingEvidence.attempt,
+								),
+								transcriptDeletionAuthorityVerifier(
 									scope,
 									tombstone,
 									target,
@@ -7089,6 +7167,9 @@ async function deleteManagedSessionCandidateInternal(
 				initialArtifactsRemoved
 					? receiptBoundScrubbedArtifactsVerifier(scope, tombstone, target, initialArtifactsRemovedAttempt)
 					: undefined,
+				initialArtifactsRemoved
+					? transcriptDeletionAuthorityVerifier(scope, tombstone, target, initialArtifactsRemovedAttempt)
+					: undefined,
 			);
 			if (deletion.kind === "artifacts_removed") {
 				await publishManagedGcArtifactsRemoved(scope, target, lock);
@@ -7144,17 +7225,12 @@ async function deleteManagedSessionCandidateInternal(
 					scope,
 					target,
 					retainedProof
-						? () => {
-								if (
-									!cleanupArtifactsRemoved(
-										scope,
-										tombstone,
-										target,
-										active.artifactsRemovedAttempt ?? active.attempt,
-									)
-								)
-									throw new Error("durability_failed");
-							}
+						? cleanupArtifactsRemovedVerifier(
+								scope,
+								tombstone,
+								target,
+								active.artifactsRemovedAttempt ?? active.attempt,
+							)
 						: undefined,
 					retainedProof
 						? receiptBoundScrubbedArtifactsVerifier(
@@ -7164,6 +7240,12 @@ async function deleteManagedSessionCandidateInternal(
 								active.artifactsRemovedAttempt ?? active.attempt,
 							)
 						: undefined,
+					transcriptDeletionAuthorityVerifier(
+						scope,
+						tombstone,
+						target,
+						active.artifactsRemovedAttempt ?? active.attempt,
+					),
 				);
 			}
 			if (deletion.kind === "cleanup_pending") {
@@ -7258,18 +7340,19 @@ async function deleteManagedSessionCandidateInternal(
 						},
 						scope,
 						target,
-						() => {
-							if (
-								!cleanupArtifactsRemoved(
-									scope,
-									tombstone,
-									target,
-									pendingEvidence.artifactsRemovedAttempt ?? pendingEvidence.attempt,
-								)
-							)
-								throw new Error("durability_failed");
-						},
+						cleanupArtifactsRemovedVerifier(
+							scope,
+							tombstone,
+							target,
+							pendingEvidence.artifactsRemovedAttempt ?? pendingEvidence.attempt,
+						),
 						receiptBoundScrubbedArtifactsVerifier(
+							scope,
+							tombstone,
+							target,
+							pendingEvidence.artifactsRemovedAttempt ?? pendingEvidence.attempt,
+						),
+						transcriptDeletionAuthorityVerifier(
 							scope,
 							tombstone,
 							target,
