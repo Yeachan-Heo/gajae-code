@@ -49,6 +49,47 @@ function createHarness(initialStreaming: boolean) {
 	};
 }
 
+function createPermanentIdleFailureHarness() {
+	let attempts = 0;
+	const retryStarted = Promise.withResolvers<void>();
+	const finishRetry = Promise.withResolvers<void>();
+	const firstAppend = Promise.withResolvers<void>();
+	const finishAppend = Promise.withResolvers<void>();
+	const appended: string[] = [];
+	const queue = new YieldQueue({
+		isStreaming: () => false,
+		injectStreaming: () => {
+			throw new Error("Unexpected streaming delivery");
+		},
+		injectIdle: async () => {
+			if (++attempts === 2) {
+				retryStarted.resolve();
+				await finishRetry.promise;
+			}
+			throw new Error("Idle delivery refused");
+		},
+		retainRejectedIdleBatch: () => true,
+		onPermanentIdleFailure: async messages => {
+			for (const message of messages) {
+				appended.push(messageText(message));
+				if (appended.length === 1) {
+					firstAppend.resolve();
+					await finishAppend.promise;
+				}
+			}
+		},
+		scheduleIdleFlush: () => {},
+	});
+	const build = (entries: Entry[]) => userMessage(entries.map(entry => entry.id).join(","));
+	queue.register<Entry>("monitor-notification", { build });
+	queue.register<Entry>("async-result", { build });
+	queue.enqueue("monitor-notification", { id: "progress" });
+	queue.enqueue("async-result", { id: "awaited" });
+	const purgeProgress = () =>
+		queue.removePendingIdleMessages("monitor-notification", message => messageText(message) === "progress");
+	return { queue, retryStarted, finishRetry, firstAppend, finishAppend, appended, purgeProgress };
+}
+
 describe("YieldQueue", () => {
 	test("enqueue while streaming defers until streaming flush", async () => {
 		const harness = createHarness(true);
@@ -236,6 +277,41 @@ describe("YieldQueue", () => {
 		]);
 		expect(queue.has()).toBe(false);
 		expect(batches).toEqual([]);
+	});
+
+	test("allows progress cancellation while idle admission is still being retried", async () => {
+		const { queue, retryStarted, finishRetry, finishAppend, appended, purgeProgress } =
+			createPermanentIdleFailureHarness();
+		const flush = queue.flush("idle");
+		try {
+			await retryStarted.promise;
+			expect(purgeProgress()).toBe(1);
+		} finally {
+			finishRetry.resolve();
+			finishAppend.resolve();
+			await flush;
+		}
+		await queue.flush("idle");
+		expect(appended).toEqual(["awaited"]);
+	});
+
+	test("does not reclaim appended progress or skip the next outcome during permanent failure reporting", async () => {
+		const { queue, finishRetry, firstAppend, finishAppend, appended, purgeProgress } =
+			createPermanentIdleFailureHarness();
+		finishRetry.resolve();
+		const flush = queue.flush("idle");
+		let removed: number;
+		try {
+			await firstAppend.promise;
+			expect(appended).toEqual(["progress"]);
+			removed = purgeProgress();
+		} finally {
+			finishAppend.resolve();
+			await flush;
+		}
+		await queue.flush("idle");
+		expect(appended).toEqual(["progress", "awaited"]);
+		expect(removed).toBe(0);
 	});
 
 	test("a skipped idle callback releases the debounce latch", () => {

@@ -282,6 +282,43 @@ describe("SDK secure-local account and import controls", () => {
 		}
 	});
 
+	it("keeps an org-ID pin when a removed row only matches its display name", async () => {
+		const settings = Settings.isolated();
+		try {
+			await settings.commitAtomicBatchWithCurrent(() => [
+				{ path: "auth.credentialPins", op: "set", value: { anthropic: "org:acme" } },
+			]);
+			const inventory = [
+				{
+					id: 1,
+					provider: "anthropic",
+					credentialKind: "oauth" as const,
+					identityLabel: "alpha@example.com",
+					organizationId: "acme",
+					organizationName: "Alpha Workspace",
+					disabled: false,
+					disabledCause: null,
+				},
+				{
+					id: 2,
+					provider: "anthropic",
+					credentialKind: "oauth" as const,
+					identityLabel: "other@example.com",
+					organizationId: "other",
+					organizationName: "acme",
+					disabled: false,
+					disabledCause: null,
+				},
+			];
+			expect(await clearPersistentPinForRemovedRows(settings, "anthropic", inventory, [2])).toBe(false);
+			expect(settings.get("auth.credentialPins")).toEqual({ anthropic: "org:acme" });
+			expect(await clearPersistentPinForRemovedRows(settings, "anthropic", inventory, [1])).toBe(true);
+			expect(settings.get("auth.credentialPins")).toEqual({});
+		} finally {
+			await settings.close();
+		}
+	});
+
 	it("clears the pin before removing, so a failed settings write leaves the account intact", async () => {
 		const key = "sk-ant-pinned-key-0001-tail";
 		await auth.set("anthropic", { type: "api_key", key });
@@ -332,7 +369,7 @@ describe("SDK secure-local account and import controls", () => {
 		expect(warning).toHaveBeenCalledWith("SDK account removed but settings cleanup failed");
 	});
 
-	it("reports a deletion conflict after clearing the pin and allows a fresh attempt", async () => {
+	it("reports a deletion conflict, preserves the pin, and allows a fresh attempt", async () => {
 		const email = "concurrent@example.com";
 		await auth.set("anthropic", oauth(email, "initial-access"));
 		const [account] = accounts(await controls.execute("auth.accounts.list", { provider: "anthropic" }));
@@ -349,7 +386,7 @@ describe("SDK secure-local account and import controls", () => {
 			await expect(controls.execute("auth.accounts.remove", input)).rejects.toThrow(
 				"Authorization operation failed",
 			);
-			expect(session.settings.get("auth.credentialPins")).toEqual({});
+			expect(session.settings.get("auth.credentialPins")).toEqual({ anthropic: `email:${email}` });
 			expect(other.listAuthCredentials("anthropic")).toMatchObject([
 				{ id: Number(account.id), credential: { access: "updated-access" } },
 			]);
