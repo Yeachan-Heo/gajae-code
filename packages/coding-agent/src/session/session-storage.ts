@@ -2817,35 +2817,48 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 	 * this leaves that transcript and its holder untouched.
 	 */
 	async deleteSessionArtifacts(sessionPath: string): Promise<void> {
-		if (fs.existsSync(sessionPath)) return;
-		for (const candidate of this.listFilesSync(path.dirname(sessionPath), `${path.basename(sessionPath)}.spill.*`)) {
-			if (candidate.startsWith(`${sessionPath}.spill.`) && isDerivedSessionMemoryFile(candidate)) {
-				try {
-					await this.unlink(candidate);
-				} catch (error) {
-					if (!isEnoent(error)) throw error;
+		// Serialize with managed publication of a fresh transcript at the same canonical path.
+		// The lock is held through every removal and the removals stay synchronous, so no opener
+		// can publish between the absence checks and the cleanup effects.
+		if (!fs.existsSync(path.dirname(sessionPath))) return;
+		const lock = acquireTranscriptAppendLockSync(this, sessionPath);
+		if (!lock) throw new SessionDeleteVerificationError("artifacts", "Artifact cleanup lock is unavailable");
+		try {
+			if (fs.existsSync(sessionPath)) return;
+			for (const candidate of this.listFilesSync(
+				path.dirname(sessionPath),
+				`${path.basename(sessionPath)}.spill.*`,
+			)) {
+				if (candidate.startsWith(`${sessionPath}.spill.`) && isDerivedSessionMemoryFile(candidate)) {
+					try {
+						this.unlinkSync(candidate);
+					} catch (error) {
+						if (!isEnoent(error)) throw error;
+					}
 				}
 			}
-		}
-		if (fs.existsSync(sessionPath)) return;
-		const artifactsDir = sessionPath.slice(0, -6);
-		try {
-			const ignored = fs.lstatSync(artifactsDir, { bigint: true });
-			if (ignored.isSymbolicLink() || !ignored.isDirectory())
-				throw new SessionDeleteVerificationError("artifacts", "Artifact path exists but is not a directory");
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-			if (error instanceof SessionDeleteVerificationError) throw error;
-			throw new SessionDeleteVerificationError("artifacts", "Artifact directory could not be inspected", {
-				cause: toError(error),
-			});
-		}
-		try {
-			await fs.promises.rm(artifactsDir, { recursive: true, force: true });
-		} catch (error) {
-			throw new SessionDeleteVerificationError("artifacts", "Artifact directory could not be removed", {
-				cause: toError(error),
-			});
+			if (fs.existsSync(sessionPath)) return;
+			const artifactsDir = sessionPath.slice(0, -6);
+			try {
+				const ignored = fs.lstatSync(artifactsDir, { bigint: true });
+				if (ignored.isSymbolicLink() || !ignored.isDirectory())
+					throw new SessionDeleteVerificationError("artifacts", "Artifact path exists but is not a directory");
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+				if (error instanceof SessionDeleteVerificationError) throw error;
+				throw new SessionDeleteVerificationError("artifacts", "Artifact directory could not be inspected", {
+					cause: toError(error),
+				});
+			}
+			try {
+				fs.rmSync(artifactsDir, { recursive: true, force: true });
+			} catch (error) {
+				throw new SessionDeleteVerificationError("artifacts", "Artifact directory could not be removed", {
+					cause: toError(error),
+				});
+			}
+		} finally {
+			lock.releaseSync();
 		}
 	}
 	/**

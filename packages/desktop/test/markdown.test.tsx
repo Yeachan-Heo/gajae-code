@@ -57,6 +57,15 @@ describe("desktop Markdown", () => {
 		expect(render("`a\u2066b`")).toContain("<code>ab</code>");
 	});
 
+	test("rejects unicode format controls in link destinations", () => {
+		const html = render(
+			"[bidi](https://example.com/se\u200ecret) [isolate](https://example.com/\u2066x) [bom](https://example.com/\u200b)",
+		);
+		expect(html).not.toContain("href=\"https://example.com");
+		expect(html).not.toContain("\u200e");
+		for (const label of ["bidi", "isolate", "bom"]) expect(html).toContain(label);
+	});
+
 	test("keeps incomplete streamed markdown visible and safe", () => {
 		for (const text of ["unfinished **strong", "[partial](https://", "```ts\nconst x = 1", "<script"]) {
 			const html = render(text);

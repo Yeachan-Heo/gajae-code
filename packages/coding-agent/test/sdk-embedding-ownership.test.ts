@@ -8,6 +8,7 @@ import { ManagedCommittedMutationError } from "../src/session/internal/managed-s
 import { primaryControlSurfaceFor } from "../src/session/primary-control-surface";
 import { SessionManager } from "../src/session/session-manager";
 import { probeSessionOwners, type SessionOwnerProbe } from "../src/session/session-ownership";
+import { FileSessionStorage } from "../src/session/session-storage";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -155,6 +156,59 @@ test("managed deletion never unlinks a transcript reopened at the deleted path a
 	await reopened.ensureOnDisk();
 	await reopened.flush();
 	expect(await fs.readFile(file, "utf8")).toContain("reopened turn");
+});
+
+test("absent-path artifact cleanup and managed fresh publication serialize on the canonical path lock", async () => {
+	const { agentDir, cwd, file } = await transcript();
+	const artifactsDir = file.slice(0, -6);
+	await fs.mkdir(artifactsDir, { recursive: true });
+	await fs.writeFile(path.join(artifactsDir, "stale.txt"), "stale");
+	await fs.rm(file);
+	const cleanupStorage = new FileSessionStorage();
+	const locks: string[] = [];
+	const acquire = cleanupStorage.acquireExclusiveLockSync!.bind(cleanupStorage);
+	const cleanupSpy = vi.spyOn(cleanupStorage, "acquireExclusiveLockSync").mockImplementation((lockPath, options) => {
+		locks.push(lockPath);
+		return acquire(lockPath, options);
+	});
+	try {
+		await cleanupStorage.deleteSessionArtifacts(file);
+	} finally {
+		cleanupSpy.mockRestore();
+	}
+	expect(locks).toHaveLength(1);
+	expect(locks[0]).toMatch(/gjc-[a-f0-9]{64}\.append-lock$/);
+	expect(
+		await fs.stat(artifactsDir).then(
+			() => true,
+			() => false,
+		),
+	).toBe(false);
+	const publicationStorage = new FileSessionStorage();
+	const publicationLocks: string[] = [];
+	const publicationAcquire = publicationStorage.acquireExclusiveLockSync!.bind(publicationStorage);
+	const publicationSpy = vi
+		.spyOn(publicationStorage, "acquireExclusiveLockSync")
+		.mockImplementation((lockPath, options) => {
+			publicationLocks.push(lockPath);
+			return publicationAcquire(lockPath, options);
+		});
+	try {
+		const reopened = await SessionManager.open(
+			file,
+			SessionManager.managedDestination(cwd, agentDir),
+			publicationStorage,
+			"copy-retain",
+			"shadow",
+			{ surface: "app" },
+			"none",
+			cwd,
+		);
+		cleanups.push(() => reopened.close());
+	} finally {
+		publicationSpy.mockRestore();
+	}
+	expect(publicationLocks).toContain(locks[0]);
 });
 
 test("isTranscriptBusy finds a busy refusal itself or purely re-raised, never behind a failure of its own", () => {

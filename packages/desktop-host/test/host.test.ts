@@ -664,7 +664,13 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 				],
 			});
 			await expect(
-				h.call("message.body", { sessionId: ref.sessionId, messageId: row.id, index: 0, hash: "stale", history }),
+				h.call("message.body", {
+					sessionId: ref.sessionId,
+					messageId: row.id,
+					index: 0,
+					hash: "stale",
+					history,
+				}),
 			).rejects.toThrow("answer has changed");
 		};
 		await checkBody(answer, false);
@@ -1277,6 +1283,22 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 			expect(shown).not.toContain(configSecret);
 			expect(shown).not.toContain(structuredToken);
 			expect(shown).toContain("[redacted]");
+		}
+	});
+
+	test("redacts credentials split by unicode format controls and strips the concealment characters", async () => {
+		const secret = "sk-format-obfuscated-0123456789";
+		const obfuscated = `${secret.slice(0, 4)}\u200e${secret.slice(4, 10)}\u200d${secret.slice(10)}`;
+		const h = await launch({
+			assistant: { content: [{ type: "text", text: `value ${obfuscated} end` }] },
+			profileFailureSecret: secret,
+		});
+		const history = await h.call<DesktopHistory>("history.get", { sessionId: h.source.id });
+		for (const shown of [JSON.stringify(h.host.snapshot()), JSON.stringify(history), JSON.stringify(h.frames)]) {
+			expect(shown).not.toContain(secret);
+			expect(shown).not.toContain("\u200e");
+			expect(shown).not.toContain("\u200d");
+			expect(shown).toContain("value [redacted] end");
 		}
 	});
 

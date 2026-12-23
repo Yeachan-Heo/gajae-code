@@ -18658,57 +18658,63 @@ export class SessionManager {
 		this.#ownershipClaims.checkWrite("rewrite");
 		this.#withSessionPersistenceFenceSync(() => {
 			if (this.destination.kind === "managed") {
-				const bytes = Buffer.from(`${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`, "utf8");
-				const store = this.#managedTranscriptStore(sessionFile);
-				const relativePath = path.basename(sessionFile);
+				const pathLock = acquireTranscriptAppendLockSync(this.#storage, sessionFile);
+				if (!pathLock) throw new SessionTranscriptRepairUnavailableError(sessionFile, "append_lock_unavailable");
 				try {
-					if (this.#managedPersistExpectedIdentity) {
-						try {
-							store.replaceExpectedIdentitySync(relativePath, bytes, this.#managedPersistExpectedIdentity);
-						} catch (err) {
-							// A confirmed missing predecessor can be recreated from the complete
-							// resident transcript. Any present-but-different identity still fails
-							// closed so a concurrent successor is never overwritten.
-							if (!isEnoent(err)) throw err;
-							this.#managedPersistExpectedIdentity = undefined;
-							store.replaceSync(relativePath, bytes);
+					const bytes = Buffer.from(`${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`, "utf8");
+					const store = this.#managedTranscriptStore(sessionFile);
+					const relativePath = path.basename(sessionFile);
+					try {
+						if (this.#managedPersistExpectedIdentity) {
+							try {
+								store.replaceExpectedIdentitySync(relativePath, bytes, this.#managedPersistExpectedIdentity);
+							} catch (err) {
+								// A confirmed missing predecessor can be recreated from the complete
+								// resident transcript. Any present-but-different identity still fails
+								// closed so a concurrent successor is never overwritten.
+								if (!isEnoent(err)) throw err;
+								this.#managedPersistExpectedIdentity = undefined;
+								store.replaceSync(relativePath, bytes);
+							}
+						} else store.replaceSync(relativePath, bytes);
+					} catch (err) {
+						// A live transcript that no longer fits the managed per-file cap is
+						// a typed near-limit outcome, not an unclassified abort: surface a
+						// rewrite-scoped error instead of leaking a raw `content_too_large`
+						// rejection to callers with no entry context. Resident entries stay
+						// in memory, so the transcript persists again once the user runs one
+						// of the actions in SESSION_LIMIT_RECOVERY_ACTIONS. Do not name the
+						// commands here — a second copy of the advice is how `gjc export`
+						// came back (#5732).
+						if (err instanceof Error && err.message === "content_too_large") {
+							throw new SessionNearLimitRewriteError({
+								transcriptBytes: bytes.byteLength,
+								capBytes: MANAGED_ARTIFACT_MAX_FILE_BYTES,
+							});
 						}
-					} else store.replaceSync(relativePath, bytes);
-				} catch (err) {
-					// A live transcript that no longer fits the managed per-file cap is
-					// a typed near-limit outcome, not an unclassified abort: surface a
-					// rewrite-scoped error instead of leaking a raw `content_too_large`
-					// rejection to callers with no entry context. Resident entries stay
-					// in memory, so the transcript persists again once the user runs one
-					// of the actions in SESSION_LIMIT_RECOVERY_ACTIONS. Do not name the
-					// commands here — a second copy of the advice is how `gjc export`
-					// came back (#5732).
-					if (err instanceof Error && err.message === "content_too_large") {
-						throw new SessionNearLimitRewriteError({
-							transcriptBytes: bytes.byteLength,
-							capBytes: MANAGED_ARTIFACT_MAX_FILE_BYTES,
-						});
+						// Another writer changed the transcript under this rewrite: stop as every fence
+						// refusal does.
+						if (isPreWriteIdentityRefusal(err)) throw new ManagedAppendIdentityMismatchError(relativePath);
+						throw err;
 					}
-					// Another writer changed the transcript under this rewrite: stop as every fence
-					// refusal does.
-					if (isPreWriteIdentityRefusal(err)) throw new ManagedAppendIdentityMismatchError(relativePath);
-					throw err;
+					const descriptor = store.descriptorExpected(relativePath);
+					if (!descriptor) throw new Error("managed_replace_identity_unavailable");
+					// The replace returns no identity, so it is read back: only the bytes just written may
+					// become this manager's identity. An append that landed in between is another writer's,
+					// and adopting it would let the next rewrite drop it.
+					const written = this.#captureManagedPersistIdentity(sessionFile);
+					if (
+						written.size !== bytes.byteLength ||
+						written.sha256 !== crypto.createHash("sha256").update(bytes).digest("hex")
+					)
+						// The kept, now stale identity fails every later write closed; undefined would not.
+						throw new ManagedAppendIdentityMismatchError(relativePath);
+					this.#managedPersistExpectedIdentity = written;
+					this.#publishCommitMarkerFromCurrentTranscriptSync();
+					return;
+				} finally {
+					pathLock.releaseSync();
 				}
-				const descriptor = store.descriptorExpected(relativePath);
-				if (!descriptor) throw new Error("managed_replace_identity_unavailable");
-				// The replace returns no identity, so it is read back: only the bytes just written may
-				// become this manager's identity. An append that landed in between is another writer's,
-				// and adopting it would let the next rewrite drop it.
-				const written = this.#captureManagedPersistIdentity(sessionFile);
-				if (
-					written.size !== bytes.byteLength ||
-					written.sha256 !== crypto.createHash("sha256").update(bytes).digest("hex")
-				)
-					// The kept, now stale identity fails every later write closed; undefined would not.
-					throw new ManagedAppendIdentityMismatchError(relativePath);
-				this.#managedPersistExpectedIdentity = written;
-				this.#publishCommitMarkerFromCurrentTranscriptSync();
-				return;
 			}
 			const dir = path.resolve(sessionFile, "..");
 			const tempPath = path.join(dir, `.${path.basename(sessionFile)}.${Snowflake.next()}.tmp`);
@@ -26540,16 +26546,22 @@ export class SessionManager {
 					if (manager.#ownershipClaims.claiming) await manager.#ownershipClaims.claim(fresh.sessionId);
 					managedInspectionStore.assertBound();
 					manager.#ownershipClaims.checkWrite("open create");
-					managedInspectionStore.publishNoReplaceSync(path.basename(filePath), Buffer.from(content, "utf8"));
-					publishedTranscript = managedInspectionStore.readExpected(path.basename(filePath));
-					if (publishedTranscript?.bytes?.equals(Buffer.from(content, "utf8")) !== true)
-						throw new Error("Could not open session: unstable");
-					if (manager.#effectiveSessionMemoryMode() !== "off") {
-						manager.#buildDisposableSidecars(manager.#fileEntries);
-						if (manager.#coldSidecarActive()) manager.#retireColdEntries();
+					const pathLock = acquireTranscriptAppendLockSync(storage, filePath);
+					if (!pathLock) throw new SessionTranscriptRepairUnavailableError(filePath, "append_lock_unavailable");
+					try {
+						managedInspectionStore.publishNoReplaceSync(path.basename(filePath), Buffer.from(content, "utf8"));
+						publishedTranscript = managedInspectionStore.readExpected(path.basename(filePath));
+						if (publishedTranscript?.bytes?.equals(Buffer.from(content, "utf8")) !== true)
+							throw new Error("Could not open session: unstable");
+						if (manager.#effectiveSessionMemoryMode() !== "off") {
+							manager.#buildDisposableSidecars(manager.#fileEntries);
+							if (manager.#coldSidecarActive()) manager.#retireColdEntries();
+						}
+						manager.#flushed = true;
+						manager.#ensuredOnDisk = true;
+					} finally {
+						pathLock.releaseSync();
 					}
-					manager.#flushed = true;
-					manager.#ensuredOnDisk = true;
 					await SessionManagerTestHooks.beforeManagedMissingReturn?.(filePath, managedInspectionStorage);
 					const returnTranscript = managedInspectionStore.readExpected(path.basename(filePath));
 					if (!returnTranscript || !managedFileSnapshotEquals(returnTranscript, publishedTranscript))

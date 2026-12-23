@@ -13,9 +13,12 @@ export function sanitizeMarkdownCode(text: string): string {
 	return text.replace(BIDI_CONTROLS, "");
 }
 
+const LINK_FORBIDDEN_CHARACTERS = /[\s\u0000-\u001f\u007f-\u009f\\\p{Cf}]/u;
+
 function safeLink(href: string): boolean {
-	// Reject control characters and whitespace rather than letting the browser normalize them into a scheme.
-	if (/[\s\u0000-\u001f\u007f\\]/u.test(href)) return false;
+	// Reject control/format characters and whitespace rather than letting the browser normalize them
+	// into a scheme, or a bidi/format control obfuscate a destination the opener would accept.
+	if (LINK_FORBIDDEN_CHARACTERS.test(href)) return false;
 	if (href.startsWith("#")) return true;
 	// The desktop opener only opens HTTPS, so any other scheme stays plain text instead of a dead link.
 	return /^https:\/\//iu.test(href);

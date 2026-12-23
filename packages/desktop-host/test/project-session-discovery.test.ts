@@ -832,6 +832,37 @@ test("a conversation whose transcript the terminal deleted can be removed", asyn
 	expect(h.created).toHaveLength(0);
 });
 
+test("a fresh session published at a deleted path is discovered instead of hidden by the old tombstone", async () => {
+	const h = await fixture();
+	const terminal = await h.persist("Deleted then replaced in the terminal");
+	await h.call("project.open", { path: h.projectDir });
+	await h.call("session.delete", { sessionId: terminal.id });
+	expect(await Bun.file(terminal.file).exists()).toBe(false);
+	const replacement = await SessionManager.open(
+		terminal.file,
+		SessionManager.managedDestination(h.projectDir, h.agentDir),
+		undefined,
+		"copy-retain",
+		"shadow",
+		{ surface: "app" },
+		"none",
+		h.projectDir,
+	);
+	cleanups.push(() => replacement.close());
+	const replacementId = replacement.getSessionId();
+	expect(replacementId).not.toBe(terminal.id);
+	replacement.appendMessage({
+		role: "user",
+		content: [{ type: "text", text: "Replacement turn" }],
+		timestamp: Date.now(),
+	});
+	await replacement.ensureOnDisk();
+	await replacement.flush();
+	await h.call("bootstrap");
+	await h.refreshed();
+	expect(h.snapshot().sessions.map(session => session.id)).toContain(replacementId);
+});
+
 test("deleting a terminal-created conversation in the app removes its transcript, and it is never listed again", async () => {
 	const h = await fixture();
 	const terminal = await h.persist("Deleted in the app");

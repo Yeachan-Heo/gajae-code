@@ -275,6 +275,8 @@ function record(value: unknown): Record<string, unknown> | undefined {
 const MAX_API_KEY_LENGTH = 16_384;
 /** Keyless local servers use these placeholder keys; they are not credentials to mask. */
 const PLACEHOLDER_CREDENTIAL_VALUES = new Set(["none", "empty", "ollama"]);
+/** Unicode format/bidi controls can split an exact credential match without changing display. */
+const HOST_FORMAT_CONTROLS = /\p{Cf}/gu;
 
 export function requiredString(params: Record<string, unknown>, key: string, max = 32_000): string {
 	const value = params[key];
@@ -920,6 +922,12 @@ export class DesktopHost {
 	 */
 	#heldTranscripts = new Set<string>();
 	/**
+	 * Transcripts this Host removed, by resolved path and the deleted identities. A listing that
+	 * began before the removal is skipped, while a different session published later at the same
+	 * path is still discovered. In-run only.
+	 */
+	#deletedTranscripts = new Map<string, Set<string>>();
+	/**
 	 * Directory spellings sessions record as their project directory, by the workspace path they
 	 * resolve to. A transcript the terminal wrote through a symlink (macOS `/var` for `/private/var`,
 	 * a linked project folder) records that spelling, not the workspace's real path. Resolved once,
@@ -1039,7 +1047,18 @@ export class DesktopHost {
 			options.brokerSupportsOwnerSessionClose ?? brokerSupportsOwnerSessionClose;
 	}
 	#redact(text: string): string {
-		for (const secret of this.#secrets) text = text.split(secret).join("[redacted]");
+		// Format/bidi controls can split a credential past exact matching. Normalize them away
+		// before redaction so neither an obfuscated credential nor its concealment reaches the
+		// renderer.
+		return this.#redactSecrets(text.replace(HOST_FORMAT_CONTROLS, ""));
+	}
+	#redactSecrets(text: string): string {
+		for (const secret of this.#secrets) {
+			if (!secret) continue;
+			text = text.split(secret).join("[redacted]");
+			const normalized = secret.replace(HOST_FORMAT_CONTROLS, "");
+			if (normalized !== secret && normalized) text = text.split(normalized).join("[redacted]");
+		}
 		return text;
 	}
 	#error(error: unknown): string {
@@ -2386,11 +2405,19 @@ export class DesktopHost {
 			this.#historyRefs.delete(metadata.id);
 		}
 		if (deletion.sessionId) this.#heldTranscripts.delete(deletion.sessionId);
-		this.#heldTranscripts.delete(path.resolve(this.#sessionPath(deletion.file, deletion.scope)));
+		const resolved = path.resolve(this.#sessionPath(deletion.file, deletion.scope));
+		this.#heldTranscripts.delete(resolved);
+		this.#deletedTranscripts.delete(resolved);
 	}
 	#rememberDeletedTranscript(deletion: PendingSessionDeletion): void {
-		if (deletion.sessionId) this.#heldTranscripts.add(deletion.sessionId);
-		this.#heldTranscripts.add(path.resolve(this.#sessionPath(deletion.file, deletion.scope)));
+		const resolved = path.resolve(this.#sessionPath(deletion.file, deletion.scope));
+		// The deleted transcript's active hold must not become a path tombstone that also hides a
+		// different session published later at the same path.
+		if (deletion.sessionId) this.#heldTranscripts.delete(deletion.sessionId);
+		this.#heldTranscripts.delete(resolved);
+		const identities = new Set<string>([deletion.id]);
+		if (deletion.sessionId) identities.add(deletion.sessionId);
+		this.#deletedTranscripts.set(resolved, identities);
 	}
 	/** Replays interrupted deletions before any listing can hide a surviving transcript. */
 	async #replayPendingDeletions(): Promise<void> {
@@ -6320,6 +6347,7 @@ export class DesktopHost {
 				if (file) placed.set(existing, file);
 				else outside.add(existing);
 			}
+			const resolvedPath = path.resolve(session.path);
 			if (
 				existing ||
 				desktop.includes(session) ||
@@ -6327,9 +6355,10 @@ export class DesktopHost {
 				// Includes a conversation still being created, whose catalog row has no SDK id yet.
 				this.#heldTranscripts.has(session.id) ||
 				this.#catalog.released?.includes(session.id) ||
-				this.#heldTranscripts.has(path.resolve(session.path)) ||
+				this.#heldTranscripts.has(resolvedPath) ||
+				this.#deletedTranscripts.get(resolvedPath)?.has(session.id) === true ||
 				lineage.has(session.id) ||
-				lineage.has(path.resolve(session.path))
+				lineage.has(resolvedPath)
 			)
 				continue;
 			// A transcript outside the shared store's root cannot be a row; the terminal resumes it.

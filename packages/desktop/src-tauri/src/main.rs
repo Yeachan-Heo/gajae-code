@@ -692,8 +692,39 @@ async fn engine_request(
 	})?
 }
 
+fn is_unicode_format_control(value: char) -> bool {
+	matches!(
+		value,
+		'\u{00AD}'
+			| '\u{0600}'..='\u{0605}'
+			| '\u{061C}'
+			| '\u{06DD}'
+			| '\u{070F}'
+			| '\u{0890}'..='\u{0891}'
+			| '\u{08E2}'
+			| '\u{180E}'
+			| '\u{200B}'..='\u{200F}'
+			| '\u{202A}'..='\u{202E}'
+			| '\u{2060}'..='\u{2064}'
+			| '\u{2066}'..='\u{206F}'
+			| '\u{FEFF}'
+			| '\u{FFF9}'..='\u{FFFB}'
+			| '\u{110BD}'
+			| '\u{110CD}'
+			| '\u{13430}'..='\u{1343F}'
+			| '\u{1BCA0}'..='\u{1BCA3}'
+			| '\u{1D173}'..='\u{1D17A}'
+			| '\u{E0001}'
+			| '\u{E0020}'..='\u{E007F}'
+	)
+}
+
 fn validate_external_url(value: &str) -> Result<tauri::Url, String> {
-	if value.len() > 8192 || value.chars().any(char::is_control) {
+	if value.len() > 8192
+		|| value
+			.chars()
+			.any(|c| c.is_control() || is_unicode_format_control(c))
+	{
 		return Err("Invalid external URL".into());
 	}
 	let url = tauri::Url::parse(value).map_err(|_| "Invalid external URL".to_string())?;
@@ -1501,6 +1532,9 @@ mod tests {
 			"data:text/html,test",
 			"https://user:secret@example.com/",
 			"https://example.com/\nnext",
+			"https://example.com/\u{200e}token",
+			"https://example.com/\u{202e}token",
+			"https://example.com/\u{200d}token",
 			"not-a-url",
 		] {
 			assert!(validate_external_url(value).is_err(), "accepted {value}");
