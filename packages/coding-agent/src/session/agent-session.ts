@@ -4943,6 +4943,14 @@ export class AgentSession {
 	#retryPromise: Promise<void> | undefined = undefined;
 	#retryResolve: (() => void) | undefined = undefined;
 	#defaultFallbackController: FallbackChainController | undefined;
+	#defaultFallbackMaterializationValidation:
+		| {
+				sessionManager: SessionManager;
+				key: string;
+				interruptedLegacyMaterialization: boolean;
+				completedOnAnotherBranch: boolean;
+		  }
+		| undefined;
 	#activeProfileConfiguredDefaultChain: readonly string[] | undefined;
 	#startupRecoveryBindingsRequired = false;
 	#fallbackTransitionGeneration = 0;
@@ -34786,27 +34794,58 @@ export class AgentSession {
 		let interruptedLegacyMaterialization = false;
 		let completedOnAnotherBranch = false;
 		if (materializationReceiptDigest && configuredChain) {
-			const evidence = {
-				sessionId: this.sessionManager.getSessionId(),
-				persistedChain: configuredChain,
-				ownership: readDurableModelProfileOwnership(this.settings),
-				receiptDigest: materializationReceiptDigest,
-				currentDefaultEntries: settingsEntries,
-			};
-			const matches = (persistedChainEntryId: string | undefined) =>
-				isInterruptedModelProfileMaterialization({ ...evidence, persistedChainEntryId });
 			// A scalar branch may already have had siblings when the receipt was written.
 			// Match it against the history just before each subsequent append, not just the root.
 			const keepSaved = this.settings.get("session.resumeModelBehavior") !== "useCurrentDefault";
-			const current = this.sessionManager.getModelProfileMaterializationKey(
-				undefined,
-				keepSaved
-					? key => {
-							completedOnAnotherBranch ||= matches(key);
-						}
-					: undefined,
-			);
-			interruptedLegacyMaterialization = matches(current);
+			const ownership = readDurableModelProfileOwnership(this.settings);
+			const validationKey = JSON.stringify([
+				this.sessionManager.getSessionId(),
+				this.sessionManager.getBranchGeneration(),
+				this.sessionManager.getModelProfileMaterializationHistoryRevision(),
+				materializationReceiptDigest.digest,
+				materializationReceiptDigest.defaultRoleGeneration,
+				ownership.schemaVersion,
+				ownership.version,
+				ownership.marker,
+				configuredChain.role,
+				configuredChain.entries,
+				configuredChain.origin,
+				configuredChain.identity ?? null,
+				configuredChain.explicitHead,
+				configuredChain.cleared ?? false,
+				settingsEntries,
+				keepSaved,
+			]);
+			const cached = this.#defaultFallbackMaterializationValidation;
+			if (cached?.sessionManager === this.sessionManager && cached.key === validationKey) {
+				interruptedLegacyMaterialization = cached.interruptedLegacyMaterialization;
+				completedOnAnotherBranch = cached.completedOnAnotherBranch;
+			} else {
+				const evidence = {
+					sessionId: this.sessionManager.getSessionId(),
+					persistedChain: configuredChain,
+					ownership,
+					receiptDigest: materializationReceiptDigest,
+					currentDefaultEntries: settingsEntries,
+				};
+				const matches = (persistedChainEntryId: string | undefined) =>
+					isInterruptedModelProfileMaterialization({ ...evidence, persistedChainEntryId });
+				const current = this.sessionManager.getModelProfileMaterializationKey(
+					undefined,
+					keepSaved
+						? key => {
+								completedOnAnotherBranch ||= matches(key);
+							}
+						: undefined,
+				);
+				interruptedLegacyMaterialization = matches(current);
+				this.#defaultFallbackMaterializationValidation = {
+					sessionManager: this.sessionManager,
+					key: validationKey,
+					interruptedLegacyMaterialization,
+					completedOnAnotherBranch,
+				};
+			}
 		}
 		const useSettingsChain = materializeSettingsChain && !completedOnAnotherBranch;
 		if (

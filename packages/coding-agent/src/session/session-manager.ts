@@ -817,6 +817,7 @@ export interface SessionManagerObservabilityStats {
 	materializedEntriesCachePopulateCount: number;
 	materializedCacheDemotedCount: number;
 	pathOnlyContextBuildCount: number;
+	modelProfileHistoryScanCount: number;
 }
 
 export type SessionMemoryMode = "off" | "shadow" | "enabled" | "auto";
@@ -9109,6 +9110,10 @@ export class SessionManager {
 	#leafRevision = 0;
 	/** See {@link getBranchGeneration}. */
 	#branchGeneration = 0;
+	/** Ordered default-chain entry ids from the transcript; invalidated only when that history can change. */
+	#modelProfileDefaultChainEntryIds: string[] | undefined;
+	#modelProfileMaterializationHistoryRevision = 0;
+	#modelProfileHistoryScanCount = 0;
 	#contextClearRootCache: { branchGeneration: number; rootId: string | null } | undefined;
 	/** Export/header cache invalidation contract; consumers may arrive after the revision field. */
 	#headerExportRevision = 0;
@@ -9629,6 +9634,7 @@ export class SessionManager {
 		const predecessor = this.#residentTextBlobStore;
 		const successor = prepared.store;
 		this.#fileEntries = prepared.entries;
+		this.#invalidateModelProfileMaterializationHistory();
 		this.#hasResidentSentinel = undefined;
 		this.#residentTextBlobStore = successor;
 		this.#byId = prepared.index.byId;
@@ -10039,6 +10045,7 @@ export class SessionManager {
 			this.#titleSource = issued.titleSource;
 			this.#sessionFile = issued.coldRestoreFile;
 			this.#fileEntries = candidate.#fileEntries;
+			this.#invalidateModelProfileMaterializationHistory();
 			this.#hasResidentSentinel = undefined;
 			this.#installRollbackCandidateResidentStore(candidate);
 			this.#byId = candidate.#byId;
@@ -17836,6 +17843,7 @@ export class SessionManager {
 		if (accountedDelta < 0) runtime.accountant.release(-accountedDelta);
 		const aggregateUsageStatistics = this.#usageStatistics;
 		this.#fileEntries = nextEntries;
+		this.#invalidateModelProfileMaterializationHistory();
 		this.#byId = new Map(
 			nextEntries.filter((entry): entry is SessionEntry => entry.type !== "session").map(entry => [entry.id, entry]),
 		);
@@ -18004,6 +18012,11 @@ export class SessionManager {
 		} catch {
 			this.#hydrateAuthoritativeTranscriptSync(runtime);
 		}
+	}
+
+	#invalidateModelProfileMaterializationHistory(): void {
+		this.#modelProfileDefaultChainEntryIds = undefined;
+		this.#modelProfileMaterializationHistoryRevision++;
 	}
 
 	/** True when the cold sidecar region is active and usable. */
@@ -19000,6 +19013,7 @@ export class SessionManager {
 			this.#needsFullRewriteOnNextPersist = false;
 			this.#flushed = true;
 			this.#ensuredOnDisk = true;
+			this.#invalidateModelProfileMaterializationHistory();
 			if (this.#effectiveSessionMemoryMode() !== "off") {
 				this.#buildDisposableSidecars(this.#fileEntries);
 				if (this.#effectiveSessionMemoryMode() === "enabled") this.#retireColdEntries();
@@ -19038,6 +19052,7 @@ export class SessionManager {
 			this.#flushed = true;
 			this.#ensuredOnDisk = true;
 		});
+		this.#invalidateModelProfileMaterializationHistory();
 		if (this.#effectiveSessionMemoryMode() !== "off") {
 			this.#buildDisposableSidecars(this.#fileEntries);
 			if (this.#effectiveSessionMemoryMode() === "enabled") this.#retireColdEntries();
@@ -19588,6 +19603,7 @@ export class SessionManager {
 			this.#sidecarRuntime = undefined;
 		}
 		this.#fileEntries = [];
+		this.#invalidateModelProfileMaterializationHistory();
 		this.#hasResidentSentinel = false;
 		this.#byId.clear();
 		this.#labelsById.clear();
@@ -22054,6 +22070,9 @@ export class SessionManager {
 		const previousHasResidentSentinel = this.#hasResidentSentinel;
 		this.#fileEntries.push(residentEntry);
 		this.#byId.set(residentEntry.id, residentEntry);
+		if (residentEntry.type === "configured_model_chain" && residentEntry.role === "default") {
+			this.#invalidateModelProfileMaterializationHistory();
+		}
 		if (this.#hasResidentSentinel === false && containsResidentSentinel(residentEntry)) {
 			this.#hasResidentSentinel = true;
 		}
@@ -22884,6 +22903,48 @@ export class SessionManager {
 		}
 	}
 
+	/**
+	 * Cache the ordered default-chain entry ids from the transcript. Ordinary message
+	 * appends do not change that history; default-chain appends, rewrites, hydration,
+	 * and session replacement invalidate it.
+	 */
+	#getModelProfileDefaultChainEntryIds(scanColdTranscript: boolean): string[] {
+		if (this.#modelProfileDefaultChainEntryIds) return this.#modelProfileDefaultChainEntryIds;
+		const ids: string[] = [];
+		const observe = (entry: FileEntry | SessionPatchRecord) => {
+			if (entry.type === "configured_model_chain" && entry.role === "default") ids.push(entry.id);
+		};
+		if (scanColdTranscript && this.#sessionFile) {
+			// The hot tail alone cannot prove that a sibling has no later chain. Read
+			// metadata in append order without hydrating the full transcript or blobs.
+			const size = this.#snapshotScanIdentity
+				? this.#assertSnapshotSourceRetained(this.#snapshotScanIdentity)
+				: this.#statSync(this.#sessionFile).size;
+			this.#modelProfileHistoryScanCount++;
+			const failure = scanTranscriptLinesBounded(
+				this.#boundedReadStorage(),
+				this.#sessionFile,
+				size,
+				(_offset, bytes) => {
+					observe(JSON.parse(decodeBoundedJsonLine(bytes)) as FileEntry | SessionPatchRecord);
+				},
+			);
+			if (failure) throw new Error(`Cannot verify default model chain history: ${failure}`);
+		} else {
+			for (const entry of this.#fileEntries) observe(entry);
+		}
+		this.#modelProfileDefaultChainEntryIds = ids;
+		return ids;
+	}
+
+	/**
+	 * Changes whenever the persisted or resident default-chain history may have changed, so
+	 * callers can cache receipt validation across ordinary message appends and turn resets.
+	 */
+	getModelProfileMaterializationHistoryRevision(): number {
+		return this.#modelProfileMaterializationHistoryRevision;
+	}
+
 	/** A completed default-chain append must invalidate the receipt even after a branch rewind. */
 	getModelProfileMaterializationKey(
 		branch: readonly SessionEntry[] = this.getBranch(),
@@ -22893,29 +22954,12 @@ export class SessionManager {
 		let latest: string | undefined;
 		// Preserve the original key for linear history and scalar-only transcripts.
 		const key = () => (active === latest ? active : JSON.stringify([active, latest]));
-		const observe = (entry: FileEntry | SessionPatchRecord) => {
-			if (entry.type !== "configured_model_chain" || entry.role !== "default") return;
-			visitPriorKey?.(key());
-			latest = entry.id;
-		};
-		if (this.#coldSidecarActive() && this.#sessionFile) {
-			// The hot tail alone cannot prove that a sibling has no later chain. Read
-			// metadata in append order without hydrating the full transcript or blobs.
-			const size = this.#snapshotScanIdentity
-				? this.#assertSnapshotSourceRetained(this.#snapshotScanIdentity)
-				: this.#statSync(this.#sessionFile).size;
-			const failure = scanTranscriptLinesBounded(
-				this.#boundedReadStorage(),
-				this.#sessionFile,
-				size,
-				(_offset, bytes) => {
-					const entry = JSON.parse(decodeBoundedJsonLine(bytes)) as FileEntry | SessionPatchRecord;
-					observe(entry);
-				},
-			);
-			if (failure) throw new Error(`Cannot verify default model chain history: ${failure}`);
-		} else if (visitPriorKey) {
-			for (const entry of this.#fileEntries) observe(entry);
+		const scanColdTranscript = this.#coldSidecarActive() && Boolean(this.#sessionFile);
+		if (scanColdTranscript || visitPriorKey) {
+			for (const id of this.#getModelProfileDefaultChainEntryIds(scanColdTranscript)) {
+				visitPriorKey?.(key());
+				latest = id;
+			}
 		} else {
 			for (let i = this.#fileEntries.length - 1; i >= 0; i--) {
 				const entry = this.#fileEntries[i];
@@ -23618,6 +23662,7 @@ export class SessionManager {
 			materializedEntriesCachePopulateCount: this.#materializedEntriesCachePopulateCount,
 			materializedCacheDemotedCount: this.#materializedCacheDemotedCount,
 			pathOnlyContextBuildCount: this.#pathOnlyContextBuildCount,
+			modelProfileHistoryScanCount: this.#modelProfileHistoryScanCount,
 		};
 	}
 

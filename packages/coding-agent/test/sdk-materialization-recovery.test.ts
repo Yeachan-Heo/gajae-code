@@ -117,7 +117,11 @@ function registeredModel(provider: string, id: string): Model<Api> {
 }
 
 function recoverySettings(
-	extra: { "session.resumeModelBehavior"?: "useCurrentDefault"; enabledModels?: string[] } = {},
+	extra: {
+		"session.resumeModelBehavior"?: "useCurrentDefault";
+		enabledModels?: string[];
+		"sessionMemory.mode"?: "off" | "shadow" | "enabled" | "auto";
+	} = {},
 ): Settings {
 	return Settings.isolated({
 		"compaction.enabled": false,
@@ -213,9 +217,11 @@ async function createSdkSessionWithManager(
 	options: {
 		preferredCredentialSelector?: { provider?: string; selector: AuthCredentialSelector; raw: string };
 		extensions?: Array<() => void | Promise<void>>;
+		model?: Model<Api>;
 	} = {},
 ): Promise<AgentSession> {
 	const created = await createAgentSession({
+		...(options.model ? { model: options.model } : {}),
 		...(options.preferredCredentialSelector
 			? { preferredCredentialSelector: options.preferredCredentialSelector }
 			: {}),
@@ -463,6 +469,115 @@ describe("SDK model-profile materialization recovery", () => {
 			content: [{ type: "text", text: "recovered" }],
 			stopReason: "stop",
 		});
+	});
+
+	it("caches cold-sidecar default-chain history scans across message appends and invalidates on chain appends", async () => {
+		const writer = SessionManager.create(tempDir.path(), tempDir.path());
+		writer.appendModelChange(selector(model("old-head")), "default");
+		let keptId = "";
+		for (let index = 0; index < 24; index++) {
+			keptId = writer.appendMessage({
+				role: "user",
+				content: `cold history ${index} ${"x".repeat(512)}`,
+				timestamp: Date.now() + index,
+			});
+		}
+		writer.appendMessage({ role: "user", content: "retained cold tail", timestamp: Date.now() + 100 });
+		writer.appendCompaction("cold summary", undefined, keptId, 10_000);
+		await writer.ensureOnDisk();
+		await writer.flush();
+		const file = writer.getSessionFile();
+		if (!file) throw new Error("Expected persisted cold transcript");
+		await writer.close();
+		const manager = await SessionManager.open(
+			file,
+			SessionManager.explicitDestination(path.dirname(file)),
+			undefined,
+			"copy-retain",
+			"enabled",
+		);
+		try {
+			expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+			const scanCount = () => manager.getObservabilityStatsForTests().modelProfileHistoryScanCount;
+			expect(scanCount()).toBe(0);
+			const initialKey = manager.getModelProfileMaterializationKey();
+			expect(scanCount()).toBe(1);
+			manager.appendMessage({ role: "user", content: "ordinary append", timestamp: Date.now() + 200 });
+			expect(manager.getModelProfileMaterializationKey()).toBe(initialKey);
+			expect(scanCount()).toBe(1);
+			const chainId = manager.appendConfiguredModelChain({
+				role: "default",
+				entries: [selector(model("old-head"))],
+				origin: "modelRoles",
+				explicitHead: true,
+			});
+			expect(manager.getModelProfileMaterializationKey()).toBe(chainId);
+			expect(scanCount()).toBe(2);
+			manager.appendMessage({ role: "user", content: "another ordinary append", timestamp: Date.now() + 300 });
+			expect(manager.getModelProfileMaterializationKey()).toBe(chainId);
+			expect(scanCount()).toBe(2);
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("does not rescan the cold transcript for pending receipt validation across ordinary turns", async () => {
+		const oldHead = model("old-head");
+		const oldChain = [selector(oldHead)];
+		const newHead = model("new-head");
+		const newFallback = model("new-fallback");
+		const newChain = [selector(newHead), selector(newFallback)];
+		const settings = recoverySettings({ "sessionMemory.mode": "auto" });
+		const target = await createInterruptedTarget({
+			settings,
+			oldModel: oldHead,
+			oldChain,
+			newChain,
+			legacyScalarTranscript: true,
+		});
+		let keptId = "";
+		for (let index = 0; index < 24; index++) {
+			keptId = target.target.sessionManager.appendMessage({
+				role: "user",
+				content: `pending history ${index} ${"x".repeat(512)}`,
+				timestamp: Date.now() + index,
+			});
+		}
+		target.target.sessionManager.appendMessage({
+			role: "user",
+			content: "pending retained cold tail",
+			timestamp: Date.now() + 100,
+		});
+		target.target.sessionManager.appendCompaction("pending summary", undefined, keptId, 10_000);
+		await target.target.sessionManager.flush();
+
+		const manager = await SessionManager.open(
+			target.file,
+			SessionManager.explicitDestination(path.dirname(target.file)),
+			undefined,
+			"copy-retain",
+			"enabled",
+		);
+		const session = await createSdkSessionWithManager(manager, settings, { model: oldHead });
+		sessions.push(session);
+		expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		expect(session.getConfiguredModelChainState("default")).toMatchObject({
+			entries: oldChain,
+			origin: "legacy_session",
+		});
+
+		await session.prompt("warm pending receipt validation");
+		await session.waitForIdle();
+		const scansAfterWarmTurn = manager.getObservabilityStatsForTests().modelProfileHistoryScanCount;
+		expect(scansAfterWarmTurn).toBe(1);
+
+		await session.prompt("second turn must reuse pending receipt validation");
+		await session.waitForIdle();
+		session.getDefaultFallbackRuntimeState();
+		session.getDefaultFallbackRuntimeState();
+		expect(manager.getObservabilityStatsForTests().modelProfileHistoryScanCount).toBe(scansAfterWarmTurn);
+		expect(session.getConfiguredModelChain("default")).toEqual(oldChain);
+		expect(lastAssistantMessage(session)).toMatchObject({ stopReason: "stop" });
 	});
 
 	it("does not revive a cleared profile identity on SDK cold open or switch", async () => {
