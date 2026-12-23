@@ -377,6 +377,39 @@ describe("Broker spawn substrate provider", () => {
 		expect(drops).toEqual([["FOO-BAR", "ProgramFiles(x86)", "TOO_LARGE"]]);
 	});
 
+	it("passes filtered inherited values, including PATH, into the managed pane launch with child precedence", async () => {
+		const specs: SpawnSubstrateLaunchSpec[] = [];
+		const provider = createSpawnSubstrateProvider(
+			managedDependencies({
+				launchManaged: spec => {
+					specs.push(spec);
+					return managedProof();
+				},
+				onInheritedEnvironmentDrop: () => {},
+			}),
+		);
+		expect(
+			await provider.launch({
+				...launchSpec(),
+				inheritedEnv: { PATH: "/inherited/bin", HOME: "/home/fixture", "BAD-NAME": "dropped" },
+				env: { CHILD_SETTING: "enabled" },
+			}),
+		).toEqual({ ok: true, proof: substrateProof() });
+		expect(specs[0]?.env).toEqual({
+			PATH: "/inherited/bin",
+			HOME: "/home/fixture",
+			CHILD_SETTING: "enabled",
+		});
+		expect(
+			await provider.launch({
+				...launchSpec(),
+				inheritedEnv: { PATH: "/inherited/bin", HOME: "/home/fixture" },
+				env: { PATH: "/child/bin" },
+			}),
+		).toMatchObject({ ok: true });
+		expect(specs[1]?.env).toEqual({ PATH: "/child/bin", HOME: "/home/fixture" });
+	});
+
 	it("allows ProgramFiles(x86) only as a bounded inherited Windows entry", async () => {
 		const key = "ProgramFiles(x86)";
 		const directory = "C:\\Program Files (x86)";

@@ -190,10 +190,10 @@ function filterInheritedEnvironment(
 	environment: NodeJS.ProcessEnv | Readonly<Record<string, string>>,
 	platform: NodeJS.Platform,
 ): {
-	environment: NodeJS.ProcessEnv;
+	environment: Record<string, string>;
 	dropped: string[];
 } {
-	const filtered: NodeJS.ProcessEnv = {};
+	const filtered: Record<string, string> = {};
 	const dropped: string[] = [];
 	for (const [name, value] of Object.entries(environment).sort(([left], [right]) =>
 		left < right ? -1 : left > right ? 1 : 0,
@@ -705,7 +705,7 @@ export function createSpawnSubstrateProvider(
 						names: inherited.dropped,
 					});
 			}
-			const launchEnv: NodeJS.ProcessEnv = { ...inherited.environment, ...(spec.env ?? {}) };
+			const launchEnv: Record<string, string> = { ...inherited.environment, ...(spec.env ?? {}) };
 			const selected = managedLifecycleOwnerPlatform(platform) ? selectMultiplexer() : "none";
 			if (selected === "proof_failed")
 				return { ok: false, code: "substrate_proof_failed", message: messageFor("substrate_proof_failed") };
@@ -730,7 +730,9 @@ export function createSpawnSubstrateProvider(
 							if (isBoundedString(value) && !value.includes("\0")) multiplexerEnv[name] ??= value;
 						}
 					}
-					managed = launchManaged(spec, multiplexerEnv, platform);
+					// The managed tmux pane starts with `env -i`; its child needs the same
+					// filtered inherited values as a headless launch, with child-specific values winning.
+					managed = launchManaged({ ...spec, env: launchEnv }, multiplexerEnv, platform);
 				} catch (error) {
 					const failure = launchFailureMessage(selected, error);
 					if (!cleanupWasVerifiedAfterManagedLaunchFailure(error))
