@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { FileLockAcquireStatus, FileLockProbeState, probeFileLock, tryAcquireFileLock } from "@gajae-code/natives";
-import { resetAgentDirFromEnvironment, setAgentDir } from "@gajae-code/utils";
+import { getTerminalSessionsDir, resetAgentDirFromEnvironment, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { ModelRegistry } from "../src/config/model-registry";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
@@ -39,8 +39,9 @@ async function workspace() {
 	return { root, agentDir, cwd };
 }
 
-function stubManager(options: { cwd: string; closeError?: unknown; confined?: boolean }) {
+function stubManager(options: { cwd: string; closeError?: unknown; closeFailures?: number; confined?: boolean }) {
 	let closeCalls = 0;
+	let remainingCloseFailures = options.closeFailures ?? (options.closeError === undefined ? 0 : Infinity);
 	const manager = {
 		getCwd: () => options.cwd,
 		isFilesystemConfined: () => options.confined === true,
@@ -51,7 +52,10 @@ function stubManager(options: { cwd: string; closeError?: unknown; confined?: bo
 		buildSessionContext: () => ({}),
 		close: async () => {
 			closeCalls++;
-			if (options.closeError !== undefined) throw options.closeError;
+			if (remainingCloseFailures > 0) {
+				remainingCloseFailures--;
+				throw options.closeError;
+			}
 		},
 	};
 	return { manager: manager as unknown as SessionManager, closeCalls: () => closeCalls };
@@ -334,7 +338,7 @@ test("an initialization failure disposes the constructed session and releases sc
 	expect(settingsCloseCalls()).toBe(1);
 });
 
-test("independent dispose failures are preserved and the same failure is aggregated once", async () => {
+test("bounded dispose failures return an aggregate immediately and defer safe release to releaseResources", async () => {
 	const { agentDir, cwd } = await workspace();
 	for (const same of [false, true]) {
 		const initError = new Error("slash command initialization failed");
@@ -355,12 +359,59 @@ test("independent dispose failures are preserved and the same failure is aggrega
 			return stub.result;
 		};
 		const error = await failureOf(createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession }));
-		expect((error as AggregateError).errors).toEqual(
-			same ? [initError, disposeError] : [initError, disposeError, requestError],
-		);
+		expect(error).toBeInstanceOf(AggregateError);
+		expect((error as AggregateError).errors).toEqual(same ? [initError, disposeError] : [initError, requestError]);
 		expect(stub?.calls.dispose).toBe(1);
+		expect(stub?.calls.awaitDispose).toBe(0);
+		expect(settingsCloseCalls()).toBe(0);
+		const releaseResources = (error as EmbeddedSessionInitializationError).releaseResources;
+		expect(typeof releaseResources).toBe("function");
+		await releaseResources();
+		expect(stub?.calls.awaitDispose).toBe(1);
 		expect(settingsCloseCalls()).toBe(1);
 	}
+});
+
+test("bounded dispose failure returns before retained teardown and joins safe release in releaseResources", async () => {
+	const { agentDir, cwd } = await workspace();
+	const initError = new Error("slash command initialization failed");
+	const disposeError = new Error("dispose deadline expired");
+	const teardownError = new Error("teardown failed after deadline");
+	const teardown = Promise.withResolvers<void>();
+	const { manager } = stubManager({ cwd });
+	let settingsCloseCalls = () => 0;
+	let releaseAllowed = false;
+	const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
+		settingsCloseCalls = trackSettingsClose(options);
+		return stubResult({
+			manager,
+			setSlashCommandsError: initError,
+			dispose: () => Promise.reject(disposeError),
+			awaitDispose: () => teardown.promise,
+			canReleaseAfterDisposeFailure: () => releaseAllowed,
+		}).result;
+	};
+	const error = await failureOf(createEmbeddedAgentSession({ cwd, agentDir, storage: { manager }, createSession }));
+	expect(error).toBeInstanceOf(AggregateError);
+	expect((error as AggregateError).errors).toEqual([initError, disposeError]);
+	expect(settingsCloseCalls()).toBe(0);
+	const releaseResources = (error as EmbeddedSessionInitializationError).releaseResources;
+	const firstRelease = failureOf(releaseResources());
+	let firstSettled = false;
+	void firstRelease.then(() => {
+		firstSettled = true;
+	});
+	await Promise.resolve();
+	expect(firstSettled).toBe(false);
+	expect(settingsCloseCalls()).toBe(0);
+	teardown.reject(teardownError);
+	expect(await firstRelease).toBe(teardownError);
+	expect(settingsCloseCalls()).toBe(0);
+	releaseAllowed = true;
+	await releaseResources();
+	expect(settingsCloseCalls()).toBe(1);
+	await releaseResources();
+	expect(settingsCloseCalls()).toBe(1);
 });
 
 test("deferred cleanup exposes releaseResources for distinct, repeated, and undefined completion failures", async () => {
@@ -615,6 +666,126 @@ test("persistent sessions use scoped off ownership when the process mode enforce
 	);
 	expect(error).toBe(stopped);
 	expect(seen).toEqual({ surface: "sdk", mode: "off" });
+});
+
+test("confined file-backed sessions disable project selectors and provider discovery before preflight", async () => {
+	const { root, agentDir, cwd } = await workspace();
+	const target = "google/gemini-3.8-flash-tiered";
+	await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
+	await Bun.write(path.join(cwd, ".gjc", "settings.json"), JSON.stringify({ modelRoles: { default: target } }));
+	const sessions = path.join(cwd, ".gjc", "sessions");
+	const confined = SessionManager.create(cwd, SessionManager.explicitDestination(sessions), undefined, "exempt", true);
+	confined.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+	await confined.ensureOnDisk();
+	await confined.flush();
+	const file = confined.getSessionFile();
+	if (!file || !confined.isFilesystemConfined()) throw new Error("Missing confined transcript file");
+	await confined.close();
+	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+	cleanups.push(async () => authStorage.close());
+	const refreshSpy = vi.spyOn(ModelRegistry.prototype, "refresh").mockResolvedValue(undefined);
+	const refreshProviderSpy = vi.spyOn(ModelRegistry.prototype, "refreshProvider").mockResolvedValue(undefined);
+	cleanups.push(async () => {
+		refreshSpy.mockRestore();
+		refreshProviderSpy.mockRestore();
+	});
+	let modelRoles: unknown;
+	let sessionConfined: boolean | undefined;
+	const error = await failureOf(
+		createEmbeddedAgentSession({
+			cwd,
+			agentDir,
+			storage: { directory: sessions, file },
+			authStorage,
+			createSession: async (options: CreateAgentSessionOptions) => {
+				modelRoles = options.settings?.get("modelRoles");
+				sessionConfined = options.sessionManager?.isFilesystemConfined();
+				throw stopped;
+			},
+		}),
+	);
+	expect(error).toBe(stopped);
+	expect(sessionConfined).toBe(true);
+	expect(modelRoles ?? {}).toEqual({});
+	expect(refreshSpy.mock.calls).toEqual([["offline"]]);
+	expect(refreshProviderSpy).not.toHaveBeenCalled();
+});
+
+test("a project mismatch is rejected before opening writes the terminal breadcrumb", async () => {
+	const { root, agentDir, cwd } = await workspace();
+	const other = path.join(root, "other-project");
+	await fs.mkdir(other, { recursive: true });
+	const { directory, file } = await seedTranscript(other);
+	const terminalAgentDir = path.join(root, "terminal-agent");
+	const previousEnv = {
+		gjc: process.env.GJC_CODING_AGENT_DIR,
+		pi: process.env.PI_CODING_AGENT_DIR,
+		tmux: process.env.TMUX,
+		tmuxPane: process.env.TMUX_PANE,
+	};
+	const pane = `embedded-session-${crypto.randomUUID()}`;
+	setAgentDir(terminalAgentDir);
+	process.env.TMUX = "1";
+	process.env.TMUX_PANE = pane;
+	const breadcrumb = path.join(getTerminalSessionsDir(), `tmux-${pane}`);
+	let constructed = false;
+	try {
+		await expect(
+			createEmbeddedAgentSession({
+				cwd,
+				agentDir,
+				storage: { directory, file },
+				createSession: async () => {
+					constructed = true;
+					throw stopped;
+				},
+			}),
+		).rejects.toThrow("Session project does not match catalog");
+		await Bun.sleep(10);
+		expect(constructed).toBe(false);
+		expect(await Bun.file(breadcrumb).exists()).toBe(false);
+	} finally {
+		if (previousEnv.gjc === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+		else process.env.GJC_CODING_AGENT_DIR = previousEnv.gjc;
+		if (previousEnv.pi === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousEnv.pi;
+		if (previousEnv.tmux === undefined) delete process.env.TMUX;
+		else process.env.TMUX = previousEnv.tmux;
+		if (previousEnv.tmuxPane === undefined) delete process.env.TMUX_PANE;
+		else process.env.TMUX_PANE = previousEnv.tmuxPane;
+		resetAgentDirFromEnvironment();
+	}
+});
+
+test("preflight cleanup failures expose a retryable releaseResources handle for an unclosed manager", async () => {
+	const { root, agentDir, cwd } = await workspace();
+	const other = path.join(root, "other-project");
+	await fs.mkdir(other, { recursive: true });
+	const closeError = new Error("manager close failed");
+	const { manager, closeCalls } = stubManager({ cwd: other, closeError, closeFailures: 1 });
+	const error = await failureOf(
+		createEmbeddedAgentSession({
+			cwd,
+			agentDir,
+			storage: { manager },
+			createSession: async () => {
+				throw stopped;
+			},
+		}),
+	);
+	expect(error).toBeInstanceOf(AggregateError);
+	expect((error as AggregateError).message).toBe("Embedding preflight and writer release failed");
+	expect((error as AggregateError).errors).toEqual([
+		expect.objectContaining({ message: "Session project does not match catalog" }),
+		closeError,
+	]);
+	expect(closeCalls()).toBe(1);
+	const releaseResources = (error as EmbeddedSessionInitializationError).releaseResources;
+	expect(typeof releaseResources).toBe("function");
+	await releaseResources();
+	expect(closeCalls()).toBe(2);
+	await releaseResources();
+	expect(closeCalls()).toBe(2);
 });
 
 test("workspace model selectors refresh only their provider in the session credential scope", async () => {

@@ -66,6 +66,7 @@ import {
 	logger,
 	normalizePathForComparison,
 	parseJsonlLenient,
+	pathIdentityKey,
 	pathIsWithin,
 	postmortem,
 	resolveEquivalentPath,
@@ -26045,29 +26046,40 @@ export class SessionManager {
 		confinement: SessionOpenConfinement = "none",
 		missingCwd?: string,
 		expectedConfinedRoot?: string,
+		expectedProjectCwd?: string,
 	): Promise<SessionManager> {
 		const owner = resolveSessionOwnership(ownership);
-		// A confined open of an existing unconfined transcript is refused from its header
-		// line alone, before admission, migration, hydration, or a breadcrumb write can
-		// touch it.
-		if (confinement !== "none") {
-			assertConfinementSupported();
+		// A confined open of an existing unconfined transcript, or a caller expecting a
+		// project opening a transcript recorded for another one, is refused from its
+		// header line alone, before admission, migration, hydration, or a breadcrumb
+		// write can touch it.
+		if (confinement !== "none" || expectedProjectCwd !== undefined) {
+			if (confinement !== "none") assertConfinementSupported();
 			const header = inspectTranscriptHeaderBounded(filePath, storage, BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES, {
 				growing: true,
 			});
-			if (header.ok && !header.inspection.confined) throw new Error(UNCONFINED_TRANSCRIPT_ERROR);
-			if (header.ok && expectedConfinedRoot !== undefined) {
-				const refusal = confinedTranscriptRootRefusal(
-					{ confined: header.inspection.confined, cwd: header.inspection.cwd },
-					expectedConfinedRoot,
-				);
-				if (refusal) throw new Error(refusal);
+			if (confinement !== "none") {
+				if (header.ok && !header.inspection.confined) throw new Error(UNCONFINED_TRANSCRIPT_ERROR);
+				if (header.ok && expectedConfinedRoot !== undefined) {
+					const refusal = confinedTranscriptRootRefusal(
+						{ confined: header.inspection.confined, cwd: header.inspection.cwd },
+						expectedConfinedRoot,
+					);
+					if (refusal) throw new Error(refusal);
+				}
+				if (!header.ok) {
+					if (header.error.reason !== "missing")
+						throw new Error(`Cannot determine transcript confinement: ${header.error.reason}.`);
+					if (confinement === "resume") throw new Error(CONFINED_MISSING_TRANSCRIPT_ERROR);
+				}
 			}
-			if (!header.ok) {
-				if (header.error.reason !== "missing")
-					throw new Error(`Cannot determine transcript confinement: ${header.error.reason}.`);
-				if (confinement === "resume") throw new Error(CONFINED_MISSING_TRANSCRIPT_ERROR);
-			}
+			if (
+				expectedProjectCwd !== undefined &&
+				header.ok &&
+				(header.inspection.cwd === undefined ||
+					pathIdentityKey(header.inspection.cwd) !== pathIdentityKey(expectedProjectCwd))
+			)
+				throw new Error("Session project does not match catalog");
 		}
 		const admission = await SessionManager.#admitExistingTranscript(owner, filePath, storage);
 		let manager: SessionManager;
