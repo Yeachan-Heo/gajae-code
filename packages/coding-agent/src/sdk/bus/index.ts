@@ -65,6 +65,7 @@ import {
 } from "../../config/settings";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../extensibility/extensions";
 import { INTERACTIVE_SELECTOR_RESUME_ORIGIN } from "../../extensibility/shared-events";
+import { isOrdinaryGoalOperation } from "../../goals/state";
 import { toAgentWireEventPayload, toCompactTurnStreamEventPayload } from "../../modes/shared/agent-wire/event-envelope";
 import {
 	NotificationGatePolicyChangedError,
@@ -86,7 +87,6 @@ import {
 	isOwnedAttemptRegistrationIncomplete,
 	settleOwnedWork,
 } from "../../session/terminal-abort";
-import { isOrdinaryGoalOperation } from "../../goals/state";
 import { parseThinkingLevel } from "../../thinking";
 import type {
 	AskAnswerRequest,

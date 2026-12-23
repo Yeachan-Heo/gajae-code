@@ -19,9 +19,7 @@ export function inlineGoalCancellationMarker(publicationPending: boolean): { hel
 	return publicationPending ? { held: true, publicationPending: true } : { held: true };
 }
 
-export type HumanCancellationMarker =
-	| { held: true; goalId: string }
-	| { held: true; scope: "run" };
+export type HumanCancellationMarker = { held: true; goalId: string } | { held: true; scope: "run" };
 
 /**
  * The shared run-level fence records the inline goal active at confirmation time.
