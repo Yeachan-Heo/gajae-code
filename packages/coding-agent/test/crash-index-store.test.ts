@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	appendCrashEvent,
+	CRASH_FINGERPRINT_VERSION,
 	type CrashOccurrenceEvent,
 	computeCrashFingerprint,
 	computeCrashFingerprintV1,
@@ -89,13 +90,13 @@ describe("compactCrashIndex", () => {
 			`2026-08-11T12:00:00.000Z pid=1 [Uncaught Exception] Error: «redacted-auth»\n` +
 				`${formatCrashRecordMarker(fingerprint, 3, "0000000000000787")}\n\n` +
 				`2026-08-11T12:01:00.000Z pid=1 [Uncaught Exception] Error: Basic «redacted-auth»\n` +
-				`${formatCrashRecordMarker(fingerprint, 3, "0000000000000788")}\n\n`,
+				`${formatCrashRecordMarker(fingerprint, CRASH_FINGERPRINT_VERSION, "0000000000000788")}\n\n`,
 		);
 
 		const recovered = await compactCrashIndex({ paths, now: NOW });
 		expect(Object.keys(recovered.signatures)).toEqual([fingerprint]);
 		expect(recovered.signatures[fingerprint]?.lifetimeCount).toBe(2);
-		expect(recovered.signatures[fingerprint]?.fpv).toBe(3);
+		expect(recovered.signatures[fingerprint]?.fpv).toBe(CRASH_FINGERPRINT_VERSION);
 		expect(recovered.signatures[fingerprint]?.messageClass).toBe("«redacted-auth»");
 	});
 
@@ -126,6 +127,27 @@ describe("compactCrashIndex", () => {
 		expect(recovered.signatures[fingerprint]?.lifetimeCount).toBe(1);
 		expect(recovered.signatures[fingerprint]?.fpv).toBe(2);
 		expect(recovered.signatures[fingerprint]?.messageClass).not.toContain("base-second-canary");
+		expect((await compactCrashIndex({ paths, now: NOW })).signatures[fingerprint]?.lifetimeCount).toBe(1);
+	});
+
+	it("recovers a base-produced v3 multiline equals record without a journal event", async () => {
+		const paths = await tempPaths();
+		const fingerprint = "20a425c9f49be2245e39b3aa95ea0ce5";
+		const id = recordId(788);
+		await Bun.write(
+			paths.crashLog,
+			`2026-08-11T12:00:00.000Z pid=1 [Uncaught Exception] Error: password="«redacted»\ncontinuation-secret\n` +
+				`gjc-crash-record.v1 fp:${fingerprint} fpv:3 id:${id}\n\n`,
+		);
+		const recovered = await compactCrashIndex({ paths, now: NOW });
+		expect(recovered.signatures[fingerprint]).toMatchObject({
+			fpv: 3,
+			lifetimeCount: 1,
+			retainedCount: 1,
+			lastRecordId: id,
+			lastAppendRecordId: id,
+		});
+		expect(recovered.signatures[fingerprint]?.messageClass).not.toContain("continuation-secret");
 		expect((await compactCrashIndex({ paths, now: NOW })).signatures[fingerprint]?.lifetimeCount).toBe(1);
 	});
 

@@ -19,9 +19,11 @@ import {
 	computeCrashFingerprint,
 	computeCrashFingerprintV1,
 	computeCrashFingerprintV2,
+	computeCrashFingerprintV3,
 	computeHandledErrorFingerprint,
 	computeHandledErrorFingerprintV1,
 	computeHandledErrorFingerprintV2,
+	computeHandledErrorFingerprintV3,
 	parseCrashRecordMarker,
 } from "@gajae-code/utils";
 
@@ -90,12 +92,15 @@ function crashFingerprintsForVersion(
 	if (version === 2) {
 		return [handled ? computeHandledErrorFingerprintV2(input) : computeCrashFingerprintV2(input)];
 	}
+	if (version === 3) {
+		return [handled ? computeHandledErrorFingerprintV3(input) : computeCrashFingerprintV3(input)];
+	}
 	if (version !== CRASH_FINGERPRINT_VERSION) return [];
 	// Record text is persisted already masked, so the current-version identity consumes it as-is.
 	const current = handled
 		? computeHandledErrorFingerprint(input, { alreadyMasked: true })
 		: computeCrashFingerprint(input, { alreadyMasked: true });
-	// Base-produced v3 records may persist a literal `cue «redacted-auth»` diagnostic; recover
+	// Base-produced records may persist a literal `cue «redacted-auth»` diagnostic; recover
 	// that historical identity as a fallback without disturbing the current folded identity.
 	const literal = handled
 		? computeHandledErrorFingerprint(input, { alreadyMasked: true, preserveV3LiteralAuthMarkers: true })
