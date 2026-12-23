@@ -16,6 +16,7 @@ import {
 	isHelperArgv,
 } from "./exec/bash-shell-worker-protocol";
 import { requireDaemonInternalOwnerId } from "./sdk/bus/daemon-internal-cli-args";
+import { runBashPreflight } from "./tools/bash-preflight";
 import { CONFINE_WALK_WORKER_ARG } from "./tools/confine-walk-protocol";
 
 if (Bun.semver.order(Bun.version, MIN_BUN_VERSION) < 0) {
@@ -342,14 +343,16 @@ function isSubcommand(first: string | undefined): boolean {
 }
 
 /**
- * Smoke-test entry. Spawns the stats sync worker, the browser tab worker, and
- * the publication-liveness watchdog worker, then verifies their protocol.
+ * Smoke-test entry. Spawns the stats sync worker, the browser tab worker, the
+ * bash preflight worker, and the publication-liveness watchdog worker, then
+ * verifies their protocol.
  *
  * Purpose: catch silent compiled-worker load regressions (issues #1011,
  * #1027, and #2598). Neither `--version` nor `stats --summary` spawns these
  * worker entries on a fresh install. This probe proves each bundled worker
  * module resolves and evaluates; the tab-worker probe also completes its
- * bootstrap/closed protocol without launching a browser. The publication
+ * bootstrap/closed protocol without launching a browser. The bash preflight
+ * probe exercises guard decisions without executing a command. The publication
  * watchdog probe waits for its ready message and does not arm a deadline.
  * Wired into `scripts/install-tests/run-ci.sh` so binary / source-link /
  * tarball installs exercise it on every CI run.
@@ -364,6 +367,20 @@ async function runSmokeTest(): Promise<void> {
 	const { smokeTestPublicationLivenessWatchdog } = await import("./sdk/broker/publication-liveness-watchdog-smoke");
 	await smokeTestTabWorker();
 	await smokeTestIsolatedShell();
+	// Exercises the worker protocol only; neither command is executed.
+	const preflightOptions = { cwd: process.cwd(), env: {}, brushBash: true };
+	const blockedPreflight = await runBashPreflight({ command: "rm -rf /", options: preflightOptions, overlay: {} });
+	if (blockedPreflight.block !== true || !blockedPreflight.reason) {
+		throw new Error("smoke-test: bash preflight did not block recursive root deletion");
+	}
+	const allowedPreflight = await runBashPreflight({
+		command: "printf bash-preflight-smoke",
+		options: preflightOptions,
+		overlay: {},
+	});
+	if (allowedPreflight.block !== false || allowedPreflight.requiresFreshShell !== false) {
+		throw new Error("smoke-test: bash preflight rejected a safe command");
+	}
 	await smokeTestPublicationLivenessWatchdog();
 	process.stdout.write("smoke-test: ok\n");
 }
