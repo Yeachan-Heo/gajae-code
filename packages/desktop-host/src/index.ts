@@ -2,9 +2,15 @@
 import "./environment";
 import { setBrokerLaunchEnvironment } from "@gajae-code/coding-agent/sdk";
 import { postmortem } from "@gajae-code/utils";
+import {
+	acquireCatalogInstance,
+	CATALOG_INSTANCE_BUSY_MESSAGE,
+	CatalogInstanceBusyError,
+	type CatalogInstanceLock,
+} from "./catalog-instance";
 import { desktopBrokerEnvironment } from "./environment";
 import { createFrameWriter, createWritableFrameSink } from "./frame-writer";
-import { DesktopHost, UnsavedSessionShutdownError } from "./host";
+import { DesktopHost, desktopDataDir, UnsavedSessionShutdownError } from "./host";
 import { registerDesktopProcessShutdown } from "./process-lifecycle";
 import type { DesktopFrame, DesktopRequest } from "./protocol";
 import { serveProtocol } from "./transport";
@@ -25,48 +31,72 @@ export async function main(): Promise<void> {
 		},
 	});
 	const emit = (frame: DesktopFrame) => frames.write(frame);
-	// Remote control: held conversations publish SDK endpoints the broker routes to, as a terminal's do.
-	// A broker the Host starts gets the user's environment, not the Host's sanitized one.
-	setBrokerLaunchEnvironment(desktopBrokerEnvironment);
-	const host = new DesktopHost({ emit, remoteControl: true });
-	// Opt-in request trace for diagnosing a desktop connection. Method names only:
-	// parameters can carry user text or credentials.
-	const traced = {
-		async handle(request: DesktopRequest) {
-			// A synchronous backlog failure can occur while dispatching one chunk.
-			// Do not admit any remaining requests buffered in that same chunk.
-			if (frames.failed) return;
-			if (process.env.GJC_DESKTOP_TRACE === "1") {
-				process.stderr.write(`desktop host request: ${request.method}\n`);
-			}
-			await host.handle(request);
-		},
-		close: () => host.close(),
-	};
+	// Hold the desktop-only catalog/delivery instance lock before the Host can initialize them.
+	// This must not block CLI or SDK sessions: the database lives only in the desktop data directory.
+	let instance: CatalogInstanceLock;
+	try {
+		instance = await acquireCatalogInstance(desktopDataDir());
+	} catch (error) {
+		emit({
+			type: "fatal",
+			error:
+				error instanceof CatalogInstanceBusyError
+					? CATALOG_INSTANCE_BUSY_MESSAGE
+					: "Desktop host storage is unavailable",
+		});
+		process.exitCode = 1;
+		try {
+			await frames.flush();
+		} catch {
+			// The frame writer's onError already reported a broken channel and set the exit code.
+		}
+		return;
+	}
 	const drained = Promise.withResolvers<void>();
 	let stopping = false;
-	const unregisterShutdown = registerDesktopProcessShutdown({
-		close: () => {
-			stopping = true;
-			return host.close();
-		},
-		flush: () => drained.promise,
-		onError: error => {
-			process.stderr.write(
-				error instanceof UnsavedSessionShutdownError ? `${error.message}\n` : "desktop host shutdown failed\n",
-			);
-			process.exitCode = 1;
-		},
-	});
+	let unregisterShutdown: (() => void) | undefined;
 	try {
-		await serveProtocol(process.stdin, traced, emit);
-	} catch (error) {
-		if (!stopping) {
-			emit({
-				type: "fatal",
-				error: error instanceof UnsavedSessionShutdownError ? error.message : "Desktop host transport failed",
-			});
-			process.exitCode = 1;
+		// Remote control: held conversations publish SDK endpoints the broker routes to, as a terminal's do.
+		// A broker the Host starts gets the user's environment, not the Host's sanitized one.
+		setBrokerLaunchEnvironment(desktopBrokerEnvironment);
+		const host = new DesktopHost({ emit, remoteControl: true });
+		// Opt-in request trace for diagnosing a desktop connection. Method names only:
+		// parameters can carry user text or credentials.
+		const traced = {
+			async handle(request: DesktopRequest) {
+				// A synchronous backlog failure can occur while dispatching one chunk.
+				// Do not admit any remaining requests buffered in that same chunk.
+				if (frames.failed) return;
+				if (process.env.GJC_DESKTOP_TRACE === "1") {
+					process.stderr.write(`desktop host request: ${request.method}\n`);
+				}
+				await host.handle(request);
+			},
+			close: () => host.close(),
+		};
+		unregisterShutdown = registerDesktopProcessShutdown({
+			close: () => {
+				stopping = true;
+				return host.close();
+			},
+			flush: () => drained.promise,
+			onError: error => {
+				process.stderr.write(
+					error instanceof UnsavedSessionShutdownError ? `${error.message}\n` : "desktop host shutdown failed\n",
+				);
+				process.exitCode = 1;
+			},
+		});
+		try {
+			await serveProtocol(process.stdin, traced, emit);
+		} catch (error) {
+			if (!stopping) {
+				emit({
+					type: "fatal",
+					error: error instanceof UnsavedSessionShutdownError ? error.message : "Desktop host transport failed",
+				});
+				process.exitCode = 1;
+			}
 		}
 	} finally {
 		try {
@@ -74,7 +104,8 @@ export async function main(): Promise<void> {
 			await frames.flush();
 		} finally {
 			drained.resolve();
-			unregisterShutdown();
+			unregisterShutdown?.();
+			instance.close();
 		}
 	}
 }
