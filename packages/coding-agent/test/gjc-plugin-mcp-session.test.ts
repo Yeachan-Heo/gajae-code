@@ -348,6 +348,9 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 		};
 		const connected = await callerManager.connectServers(configs, sources as never);
 		expect(connected.errors.size).toBe(0);
+		// Ordinary startup may return while a caller-owned server is still loading tools.
+		const deadline = performance.now() + 10_000;
+		while (callerManager.getTools().length === 0 && performance.now() < deadline) await Bun.sleep(25);
 		expect(callerManager.getTools().map(tool => tool.name)).toContain("mcp__domain_docs_lookup");
 		const lateToolName = "mcp__domain_docs_late_lookup";
 		const replaceNamedCustomTools = AgentSession.prototype.replaceNamedCustomTools;
