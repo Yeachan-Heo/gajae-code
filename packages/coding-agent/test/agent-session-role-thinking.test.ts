@@ -17,6 +17,7 @@ import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
 import { YAML } from "bun";
+import { createSdkPreferenceControls } from "../src/sdk/preference-controls";
 
 describe("AgentSession role model thinking behavior", () => {
 	let tempDir: TempDir;
@@ -928,5 +929,83 @@ describe("AgentSession role model thinking behavior", () => {
 		expect(settings.getModelRole("default")).toBe(`${excluded.provider}/${excluded.id}`);
 		expect(await session.bindStartupModelForControl(excluded)).toBe(false);
 		expect(session.model).toBeUndefined();
+	});
+
+	it("resolves the default-role effective model through enabledModels fallbacks", async () => {
+		const allowed = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const excluded = getBundledModel("openai", "gpt-4o-mini");
+		if (!excluded) throw new Error("Expected bundled openai gpt-4o-mini");
+		const workspace = path.join(tempDir.path(), "workspace");
+		const agentDir = path.join(tempDir.path(), "agent");
+		await Bun.write(
+			path.join(agentDir, "config.yml"),
+			YAML.stringify({ enabledModels: [`${allowed.provider}/${allowed.id}`] }),
+		);
+		await Bun.write(
+			path.join(workspace, ".gjc", "config.yml"),
+			YAML.stringify({
+				modelRoles: { default: [`${excluded.provider}/${excluded.id}`, `${allowed.provider}/${allowed.id}`] },
+			}),
+		);
+		resetSettingsForTest();
+		const settings = await Settings.init({ cwd: workspace, agentDir });
+		sessionSettings = settings;
+		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "allowed-fallback-auth.db"));
+		authStorages.push(authStorage);
+		authStorage.setRuntimeApiKey("anthropic", "test-key");
+		authStorage.setRuntimeApiKey("openai", "test-key");
+		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		const agent = new Agent({
+			initialState: {
+				model: undefined,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+				thinkingLevel: Effort.Low,
+			},
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+		});
+		const controls = createSdkPreferenceControls(session);
+		const defaultRole = controls
+			.readRoles()
+			.defaults.roles.find(role => role.role === "default" && role.target === "modelRoles");
+		expect(defaultRole?.effective).toMatchObject({ provider: allowed.provider, modelId: allowed.id });
+		expect(await session.bindStartupModelForControl(allowed)).toBe(true);
+		expect(session.model?.id).toBe(allowed.id);
+		controls.dispose();
+	});
+
+	it("releases startup binding admission and restores retryability when validation misses its deadline", async () => {
+		const primary = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		await createSession({
+			initialThinkingLevel: Effort.Low,
+			modelRoles: { default: `${primary.provider}/${primary.id}` },
+		});
+		const originalGetApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+		const firstValidation = Promise.withResolvers<string | undefined>();
+		let calls = 0;
+		vi.spyOn(modelRegistry, "getApiKey").mockImplementation((model, sessionId, options) => {
+			calls += 1;
+			if (calls === 1) return firstValidation.promise;
+			return originalGetApiKey(model, sessionId, options);
+		});
+		const startedAt = Date.now();
+		const result = await session.withSdkControlMutation(
+			() => session.bindStartupModelForControl(primary, undefined, undefined, { deadline: Date.now() + 50 }),
+			{ signal: AbortSignal.timeout(1_000) },
+		);
+		expect(result).toBe(false);
+		expect(Date.now() - startedAt).toBeLessThan(1_000);
+		firstValidation.resolve("late-key");
+		await Bun.sleep(0);
+		expect(session.model).toBeUndefined();
+		expect(await session.withSdkControlMutation(async () => "admitted")).toBe("admitted");
+		expect(await session.bindStartupModelForControl(primary)).toBe(true);
+		expect(session.model?.id).toBe(primary.id);
 	});
 });

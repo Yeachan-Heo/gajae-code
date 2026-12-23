@@ -562,11 +562,12 @@ export class AcpSdkAdapter {
 	 * one-shot, configured-default, and enabledModels authorization.
 	 */
 	async bindStartupModel(
-		params: { id: string; thinkingLevel?: string },
+		params: { id: string; thinkingLevel?: string; deadline?: number },
 		options?: { timeoutMs?: number; deadline?: number },
 	): Promise<unknown> {
 		const input: JsonObject = { id: params.id };
 		if (params.thinkingLevel !== undefined) input.thinkingLevel = params.thinkingLevel;
+		if (typeof params.deadline === "number" && Number.isFinite(params.deadline)) input.deadline = params.deadline;
 		return await this.#requestSession(
 			{ type: "control_request", operation: "model.startup_bind", input },
 			false,

@@ -161,6 +161,8 @@ const ACP_SESSION_NEW_STATE_RESERVE_MS = 2_000;
 const ACP_SESSION_NEW_STARTUP_OPTIONS_RESERVE_MS = 2_000;
 /** Minimum useful budget before starting or continuing the nonessential startup bind requests. */
 const ACP_CONFIGURED_DEFAULT_BINDING_MIN_BUDGET_MS = 1_000;
+/** Reserve so the host can abort/release startup binding before the client timeout. */
+const ACP_CONFIGURED_DEFAULT_BINDING_HOST_MARGIN_MS = 250;
 /**
  * Readiness budget every ACP session launch requests, independent of MCP.
  *
@@ -6723,15 +6725,24 @@ export class AcpAgent implements AcpAgentHandlers {
 		// applyAcpStartupOptions, so it outranks the default role's suffix (and the
 		// bound model's own default level, which the host would otherwise apply).
 		const thinkingLevel = this.#startupOptions?.thinkingLevel ?? selection.thinkingLevel;
+		const hostDeadline = Math.max(Date.now(), deadline - ACP_CONFIGURED_DEFAULT_BINDING_HOST_MARGIN_MS);
 		try {
 			await record.adapter.bindStartupModel(
 				{
 					id: selection.id,
 					...(thinkingLevel ? { thinkingLevel } : {}),
+					deadline: hostDeadline,
 				},
 				{ deadline },
 			);
-		} catch {
+		} catch (error) {
+			// An uncertain after-send timeout leaves the host operation unsettled; do not
+			// expose a session that could still receive a late bind.
+			if (
+				(error instanceof SdkClientError || error instanceof AcpSdkAdapterError) &&
+				error.code === "uncertain_after_send"
+			)
+				throw error;
 			// The default may reference a model this session's catalog cannot resolve; keep
 			// the unselected session rather than discarding a successfully launched one.
 		}

@@ -257,6 +257,7 @@ import {
 	resolveEquivalentPath,
 	Snowflake,
 	safeErrorDescription,
+	untilAborted,
 } from "@gajae-code/utils";
 import { createAppendOnlyContextManager, resolveAppendOnlyMode } from "../append-only-mode";
 import {
@@ -333,7 +334,7 @@ import {
 	managedCursorFallbackUnavailableReason,
 	parseModelString,
 	type ResolvedModelRoleValue,
-	resolveAllowedModels,
+	resolveAllowedModelsSync,
 	resolveConfiguredModelPatterns,
 	resolveModelChainWithAuth,
 	resolveModelRoleValue,
@@ -3795,6 +3796,7 @@ export class AgentSession {
 	#preProfileModel: Model | undefined;
 	/** Session whose one-shot automatic startup model bind authorization was consumed. */
 	#startupModelBindConsumedSessionId: string | undefined;
+	#startupModelBindAttempt = 0;
 	#sessionAdmissionQueue: SessionAdmissionEntry[] = [];
 	#activeSessionAdmission: SessionAdmissionEntry | undefined;
 	#startupPromptWaiters = new Set<Promise<void>>();
@@ -19951,8 +19953,12 @@ export class AgentSession {
 	 * Unlike resolveRoleModel(), this preserves the thinking level suffix
 	 * from role configuration (e.g., "anthropic/Anthropic model-sonnet-4-5:xhigh").
 	 */
-	resolveRoleModelWithThinking(role: string): ResolvedModelRoleValue {
-		return this.#resolveRoleModelFull(role, this.#modelRegistry.getAvailable(this.credentialSessionId), this.model);
+	resolveRoleModelWithThinking(role: string, availableModels?: Model[]): ResolvedModelRoleValue {
+		return this.#resolveRoleModelFull(
+			role,
+			availableModels ?? this.#modelRegistry.getAvailable(this.credentialSessionId),
+			this.model,
+		);
 	}
 
 	get promptTemplates(): ReadonlyArray<PromptTemplate> {
@@ -21960,7 +21966,7 @@ export class AgentSession {
 			setModelProfile: name => this.activateModelProfileForControl(name),
 			setDefaultModelProfile: (name, options) => this.setDefaultModelProfileForControl(name, options),
 			getActiveModelProfile: () => this.getActiveModelProfile(),
-			withSdkControlMutation: body => this.withSdkControlMutation(body),
+			withSdkControlMutation: (body, options) => this.withSdkControlMutation(body, options),
 			cycleThinkingLevel: () => this.cycleThinkingLevel(),
 			setQueueMode: (kind, mode) => {
 				if (kind === "steering" && (mode === "all" || mode === "one-at-a-time")) {
@@ -28210,13 +28216,18 @@ export class AgentSession {
 	 * SDK `config.patch` and other host mutations serialize against synthetic
 	 * profile activation and default-model selection.
 	 */
-	async withSdkControlMutation<T>(body: () => Promise<T>): Promise<T> {
+	async withSdkControlMutation<T>(body: () => Promise<T>, options?: { signal?: AbortSignal }): Promise<T> {
+		const signal = options?.signal;
 		// Waiting while selection owns admission deadlocks with a scheduled
 		// continuation queued behind it. Wait before acquiring the mutation lease.
-		await this.waitForIdle();
-		return this.#withSessionAdmission("selection", async () => {
-			return await body();
-		});
+		await awaitPromptInvocationPreflight(this.waitForIdle(), signal);
+		return this.#withSessionAdmission(
+			"selection",
+			async () => {
+				return await body();
+			},
+			signal,
+		);
 	}
 
 	/** Return the persisted configured fallback selectors for a model role. */
@@ -28999,21 +29010,33 @@ export class AgentSession {
 		model: Model,
 		expectedSessionId: string = this.sessionId,
 		thinkingLevel?: ThinkingLevel,
+		options?: { signal?: AbortSignal; deadline?: number },
 	): Promise<boolean> {
 		if (expectedSessionId !== this.sessionId) return false;
 		if (this.#startupModelBindConsumedSessionId === expectedSessionId) return false;
 		if (!this.#startupModelBindPhaseOpen()) return false;
+		const deadline = options?.deadline;
+		if (options?.signal?.aborted || (deadline !== undefined && Date.now() >= deadline)) return false;
+		const timeoutSignal =
+			deadline === undefined ? undefined : AbortSignal.timeout(Math.max(1, deadline - Date.now()));
+		const signal =
+			options?.signal && timeoutSignal
+				? AbortSignal.any([options.signal, timeoutSignal])
+				: (options?.signal ?? timeoutSignal);
+		const attempt = ++this.#startupModelBindAttempt;
 		// Consume synchronously so concurrent requests cannot both use the one-shot
 		// startup authorization while async validation is pending.
 		this.#startupModelBindConsumedSessionId = expectedSessionId;
+		let committed = false;
 		try {
 			this.#assertRecoveryPublicationSafe();
-			const allowedModels = await resolveAllowedModels(
+			const allowedModels = resolveAllowedModelsSync(
 				this.#modelRegistry,
 				this.settings,
 				{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
 				this.credentialSessionId,
 			);
+			if (signal?.aborted || (deadline !== undefined && Date.now() >= deadline)) return false;
 			if (!allowedModels.some(candidate => modelsAreEqual(candidate, model))) {
 				logger.warn("session: startup model binding refused for model outside enabledModels");
 				return false;
@@ -29023,12 +29046,17 @@ export class AgentSession {
 				logger.warn("session: startup model binding refused for non-default model");
 				return false;
 			}
-			const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
+			const apiKey = await untilAborted(
+				signal,
+				this.#modelRegistry.getApiKey(model, this.credentialSessionId, signal ? { signal } : undefined),
+			);
 			if (!apiKey || expectedSessionId !== this.sessionId) return false;
+			if (signal?.aborted || (deadline !== undefined && Date.now() >= deadline)) return false;
 			if (!this.#startupModelBindPhaseOpen()) return false;
 			const previousEditMode = this.#resolveActiveEditMode();
 			this.#btwPrefixLedger.clear();
 			this.#setModelAuthoritatively(model, "startup-override");
+			committed = true;
 			const requestedLevel = thinkingLevel === ThinkingLevel.Inherit ? undefined : thinkingLevel;
 			const effectiveLevel = requestedLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel;
 			if (effectiveLevel !== undefined) {
@@ -29039,6 +29067,13 @@ export class AgentSession {
 		} catch {
 			logger.warn("session: startup model binding failed");
 			return false;
+		} finally {
+			if (
+				!committed &&
+				this.#startupModelBindConsumedSessionId === expectedSessionId &&
+				this.#startupModelBindAttempt === attempt
+			)
+				this.#startupModelBindConsumedSessionId = undefined;
 		}
 	}
 
@@ -29524,7 +29559,7 @@ export class AgentSession {
 	}
 
 	/**
-	 * Get all available models with valid API keys.
+	 * Get available models with valid API keys.
 	 */
 	getAvailableModels(): Model[] {
 		return this.#modelRegistry.getAvailable(this.credentialSessionId);

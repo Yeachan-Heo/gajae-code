@@ -485,9 +485,11 @@ class ConcreteExtensionAPI implements ExtensionAPI {
 		model: Model,
 		expectedSessionId?: string,
 		thinkingLevel?: ThinkingLevel,
+		options?: { signal?: AbortSignal; deadline?: number },
 	): Promise<boolean> {
 		return (
-			this.runtime.bindStartupModelForControl?.(model, expectedSessionId, thinkingLevel) ?? Promise.resolve(false)
+			this.runtime.bindStartupModelForControl?.(model, expectedSessionId, thinkingLevel, options) ??
+			Promise.resolve(false)
 		);
 	}
 

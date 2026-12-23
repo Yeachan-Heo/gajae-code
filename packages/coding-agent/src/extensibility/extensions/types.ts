@@ -528,7 +528,7 @@ export interface ExtensionContext {
 	/** The in-session active-profile marker; sole source of logical current state. */
 	getActiveModelProfile?(): string | undefined;
 	/** Run a control-surface mutation inside the session admission boundary. */
-	withSdkControlMutation?<T>(body: () => Promise<T>): Promise<T>;
+	withSdkControlMutation?<T>(body: () => Promise<T>, options?: { signal?: AbortSignal }): Promise<T>;
 	cycleThinkingLevel(): Promise<ThinkingLevel | undefined>;
 	setQueueMode(kind: "steering" | "follow_up" | "tool_interrupt", mode: unknown): boolean;
 	getSkillState(): unknown;
@@ -1434,6 +1434,7 @@ export interface ExtensionAPI {
 		model: Model,
 		expectedSessionId?: string,
 		thinkingLevel?: ThinkingLevel,
+		options?: { signal?: AbortSignal; deadline?: number },
 	): Promise<boolean>;
 
 	/** Fetch provider usage through the session's canonical provider resolution. */
@@ -1660,6 +1661,7 @@ export type BindStartupModelForControlHandler = (
 	model: Model,
 	expectedSessionId?: string,
 	thinkingLevel?: ThinkingLevel,
+	options?: { signal?: AbortSignal; deadline?: number },
 ) => Promise<boolean>;
 
 /** Result of activating a model profile as the global default from a control surface. */
@@ -1759,7 +1761,7 @@ export interface ExtensionContextActions {
 		},
 	) => Promise<DefaultModelProfileActivationResult>;
 	getActiveModelProfile?: () => string | undefined;
-	withSdkControlMutation?: <T>(body: () => Promise<T>) => Promise<T>;
+	withSdkControlMutation?: <T>(body: () => Promise<T>, options?: { signal?: AbortSignal }) => Promise<T>;
 	cycleThinkingLevel?: () => Promise<ThinkingLevel | undefined>;
 	setQueueMode?: (kind: "steering" | "follow_up" | "tool_interrupt", mode: unknown) => boolean;
 	getSkillState?: () => unknown;

@@ -127,8 +127,8 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 				session.setThinkingVisibilityForControl(visibility, persist),
 			setModelTemporaryForControl: (model, expectedSessionId, thinkingLevel) =>
 				session.setModelTemporaryForControl(model, expectedSessionId, thinkingLevel),
-			bindStartupModelForControl: (model, expectedSessionId, thinkingLevel) =>
-				session.bindStartupModelForControl(model, expectedSessionId, thinkingLevel),
+			bindStartupModelForControl: (model, expectedSessionId, thinkingLevel, options) =>
+				session.bindStartupModelForControl(model, expectedSessionId, thinkingLevel, options),
 			fetchUsageReportsForControl: () => session.fetchUsageReportsForControl(),
 			getThinkingScopeForControl: () => session.getThinkingScopeForControl(),
 			getSessionName: () => session.sessionManager.getSessionName(),
@@ -168,7 +168,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			setModelProfile: name => session.activateModelProfileForControl(name),
 			setDefaultModelProfile: (name, options) => session.setDefaultModelProfileForControl(name, options),
 			getActiveModelProfile: () => session.getActiveModelProfile(),
-			withSdkControlMutation: body => session.withSdkControlMutation(body),
+			withSdkControlMutation: (body, options) => session.withSdkControlMutation(body, options),
 			cycleThinkingLevel: () => session.cycleThinkingLevel(),
 			setQueueMode: (kind, mode) => {
 				if (kind === "steering" && (mode === "all" || mode === "one-at-a-time")) {

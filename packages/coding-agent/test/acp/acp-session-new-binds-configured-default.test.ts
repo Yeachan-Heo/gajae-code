@@ -21,7 +21,9 @@ let fixtureCounter = 0;
 interface BindingFixtureOptions {
 	startupOptions?: AcpStartupOptions;
 	effective?: { provider: string; modelId: string; thinkingLevel?: string | null } | null;
+	configuredDefault?: string | string[];
 	explicitModelSetChanged?: boolean;
+	startupBindError?: string;
 }
 
 async function createBindingFixture(options: BindingFixtureOptions = {}) {
@@ -118,7 +120,7 @@ async function createBindingFixture(options: BindingFixtureOptions = {}) {
 									{
 										role: "default",
 										target: "modelRoles",
-										configured: "omniroute/free-stack",
+										configured: options.configuredDefault ?? "omniroute/free-stack",
 										effective: options.effective ?? null,
 									},
 								],
@@ -156,6 +158,17 @@ async function createBindingFixture(options: BindingFixtureOptions = {}) {
 							selectedModel = String((input as { id?: unknown } | undefined)?.id ?? "");
 						}
 					} else if (operation === "model.startup_bind") {
+						if (options.startupBindError !== undefined) {
+							socket.send(
+								JSON.stringify({
+									type: "control_response",
+									id: frame.id,
+									ok: false,
+									error: { code: options.startupBindError, message: "startup bind failed" },
+								}),
+							);
+							return;
+						}
 						const bind = input as { id?: unknown; thinkingLevel?: unknown } | undefined;
 						selectedModel = String(bind?.id ?? "");
 						if (typeof bind?.thinkingLevel === "string") selectedThinking = bind.thinkingLevel;
@@ -276,7 +289,7 @@ describe("ACP configured default model binding", () => {
 			const response = await fixture.agent.newSession({ cwd: fixture.cwd, mcpServers: [] });
 			expect(fixture.controlOperations).toContainEqual({
 				operation: "model.startup_bind",
-				input: { id: "omniroute/free-stack" },
+				input: expect.objectContaining({ id: "omniroute/free-stack", deadline: expect.any(Number) }),
 			});
 			expect(fixture.controlOperations.some(entry => entry.operation === "model.set")).toBe(false);
 			const modelOption = response.configOptions?.find(option => option.id === "model");
@@ -300,10 +313,42 @@ describe("ACP configured default model binding", () => {
 			const response = await fixture.agent.newSession({ cwd: fixture.cwd, mcpServers: [] });
 			expect(fixture.controlOperations).toContainEqual({
 				operation: "model.startup_bind",
-				input: { id: "omniroute/resolved-model", thinkingLevel: "high" },
+				input: expect.objectContaining({ id: "omniroute/resolved-model", thinkingLevel: "high" }),
 			});
 			const thinkingOption = response.configOptions?.find(option => option.id === "thinking");
 			expect(thinkingOption?.currentValue).toBe("high");
+		} finally {
+			fixture.dispose();
+		}
+	});
+
+	it("binds the enabledModels-filtered fallback instead of the disabled chain head", async () => {
+		const fixture = await createBindingFixture({
+			configuredDefault: ["omniroute/disabled-head", "omniroute/allowed-fallback"],
+			effective: { provider: "omniroute", modelId: "allowed-fallback" },
+		});
+		try {
+			await fixture.agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+			const response = await fixture.agent.newSession({ cwd: fixture.cwd, mcpServers: [] });
+			expect(fixture.controlOperations).toContainEqual({
+				operation: "model.startup_bind",
+				input: expect.objectContaining({ id: "omniroute/allowed-fallback" }),
+			});
+			expect(fixture.controlOperations.some(entry => entry.operation === "model.set")).toBe(false);
+			const modelOption = response.configOptions?.find(option => option.id === "model");
+			expect(modelOption?.currentValue).toBe("omniroute/allowed-fallback");
+		} finally {
+			fixture.dispose();
+		}
+	});
+
+	it("fails session/new instead of exposing a session after an uncertain startup bind", async () => {
+		const fixture = await createBindingFixture({ startupBindError: "uncertain_after_send" });
+		try {
+			await fixture.agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+			await expect(fixture.agent.newSession({ cwd: fixture.cwd, mcpServers: [] })).rejects.toMatchObject({
+				code: "uncertain_after_send",
+			});
 		} finally {
 			fixture.dispose();
 		}
@@ -324,7 +369,7 @@ describe("ACP configured default model binding", () => {
 			]);
 			expect(fixture.controlOperations).toContainEqual({
 				operation: "model.startup_bind",
-				input: { id: "omniroute/resolved-model", thinkingLevel: "low" },
+				input: expect.objectContaining({ id: "omniroute/resolved-model", thinkingLevel: "low" }),
 			});
 			const thinkingOption = response.configOptions?.find(option => option.id === "thinking");
 			expect(thinkingOption?.currentValue).toBe("low");
@@ -340,7 +385,7 @@ describe("ACP configured default model binding", () => {
 			const response = await fixture.agent.newSession({ cwd: fixture.cwd, mcpServers: [] });
 			expect(fixture.controlOperations).toContainEqual({
 				operation: "model.startup_bind",
-				input: { id: "omniroute/free-stack", thinkingLevel: "low" },
+				input: expect.objectContaining({ id: "omniroute/free-stack", thinkingLevel: "low" }),
 			});
 			const thinkingOption = response.configOptions?.find(option => option.id === "thinking");
 			expect(thinkingOption?.currentValue).toBe("low");

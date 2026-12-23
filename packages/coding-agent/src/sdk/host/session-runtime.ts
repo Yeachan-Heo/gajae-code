@@ -5153,7 +5153,7 @@ function createControlSurface(
 				? ctx.withSdkControlMutation!(run)
 				: run();
 		},
-		bindStartupModel: async (id, thinkingLevel) => {
+		bindStartupModel: async (id, thinkingLevel, controlOptions) => {
 			const rawThinkingLevel = typeof thinkingLevel === "string" ? thinkingLevel : undefined;
 			if (thinkingLevel !== undefined && rawThinkingLevel === undefined)
 				throw Object.assign(new Error("model.startup_bind thinkingLevel must be a string."), {
@@ -5164,15 +5164,33 @@ function createControlSurface(
 				throw Object.assign(new Error("model.startup_bind requires a valid thinkingLevel."), {
 					code: "invalid_input",
 				});
+			const deadline = controlOptions?.deadline;
+			if (deadline !== undefined && Date.now() >= deadline)
+				throw Object.assign(new Error("Startup model binding deadline elapsed."), { code: "unavailable" });
+			const deadlineSignal =
+				deadline === undefined ? undefined : AbortSignal.timeout(Math.max(1, deadline - Date.now()));
+			const signal =
+				controlOptions?.signal && deadlineSignal
+					? AbortSignal.any([controlOptions.signal, deadlineSignal])
+					: (controlOptions?.signal ?? deadlineSignal);
 			const run = async () => {
-				const changed = await api.bindStartupModelForControl(resolveModel(id), undefined, parsedThinkingLevel);
+				const changed = await api.bindStartupModelForControl(resolveModel(id), undefined, parsedThinkingLevel, {
+					...(signal === undefined ? {} : { signal }),
+					...(deadline === undefined ? {} : { deadline }),
+				});
 				if (!changed)
 					throw Object.assign(new Error("Model unavailable for this session."), { code: "unavailable" });
 				return { changed: true };
 			};
-			return typeof (ctx as Partial<ExtensionContext>).withSdkControlMutation === "function"
-				? ctx.withSdkControlMutation!(run)
-				: run();
+			try {
+				return typeof (ctx as Partial<ExtensionContext>).withSdkControlMutation === "function"
+					? await ctx.withSdkControlMutation!(run, signal === undefined ? undefined : { signal })
+					: await run();
+			} catch (error) {
+				if (signal?.aborted)
+					throw Object.assign(new Error("Startup model binding deadline elapsed."), { code: "unavailable" });
+				throw error;
+			}
 		},
 		setModelProfile: id => (ctx.setModelProfile ? ctx.setModelProfile(id) : unavailable("model.profile.set")()),
 		cycleModel: () => (ctx.cycleModel ? ctx.cycleModel() : unavailable("model.cycle")()),
