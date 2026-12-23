@@ -301,6 +301,7 @@ describe("ACP startup-control provenance wire oracle", () => {
 				filtersEmbeddedLaunchEnv: 1,
 				exitReceipts: 1,
 				acpParentEnrollment: 1,
+				subsessions: 1,
 				ownerId: "startup-provenance-stub",
 				pid: process.pid,
 				incarnation,

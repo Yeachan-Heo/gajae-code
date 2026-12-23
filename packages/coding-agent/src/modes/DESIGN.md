@@ -137,8 +137,8 @@ The Hub and `/tree` expose the command hint `gjc attach <sessionId>` for hosted
 children and copy it with `a`; `gjc attach` is deliberately distinct from
 `gjc --resume` and Continue here, which are writer-claim handovers rather than
 observer attachments. Copied attach commands are shell-quoted; native Windows
-uses PowerShell quoting, not cmd.exe quoting, matching the other copyable
-commands this client prints.
+commands use cmd.exe quoting and label the destination shell in the affordance,
+with an explicit PowerShell variant available to callers.
 
 Print and ACP parents run the same hosted-child service without becoming fake
 conversation clients or transferable writers. Print runs the normal session

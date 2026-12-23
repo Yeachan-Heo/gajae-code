@@ -14,6 +14,34 @@ export interface SealedRuntimeAuth {
 	ciphertext: string;
 }
 
+/**
+ * Tools that can execute arbitrary processes/code or otherwise bypass the
+ * hosted child's row-scoped credential store and filesystem credential
+ * boundary. An ordinary hosted child has no verified sandbox, so these tools
+ * are never inherited.
+ */
+export const INHERITED_CONTEXT_DENIED_TOOLS: ReadonlySet<string> = new Set([
+	"bash",
+	"bisect",
+	"browser",
+	"computer",
+	"debug",
+	"eval",
+	"lsp",
+	"monitor",
+	"python",
+	"recipe",
+	"ssh",
+	"subagent",
+	"subsession",
+	"task",
+]);
+
+/** Remove tools a hosted child must never be authorized to execute. */
+export function filterInheritedContextTools(activeToolNames: readonly string[]): string[] {
+	return activeToolNames.filter(name => !INHERITED_CONTEXT_DENIED_TOOLS.has(name));
+}
+
 /** Credential-free, process-private snapshot; never part of a public spawn receipt. */
 export interface InheritedContext {
 	version: 1;
@@ -479,6 +507,11 @@ export class InheritedContextGate {
 		this.assertTurn();
 		const context = this.#context!;
 		const clientCapability = CLIENT_ROUTED_TOOL_CAPABILITIES[name];
+		const subsessionDepthAllowsDelegation =
+			name === "subsession" && context.depth !== undefined && context.depth < HOSTED_CHILDREN_MAX_DEPTH;
+		if (INHERITED_CONTEXT_DENIED_TOOLS.has(name) && !subsessionDepthAllowsDelegation) {
+			throw new Error("Tool execution is prohibited by inherited parent restrictions.");
+		}
 		if (
 			!context.tools.includes(name) ||
 			(clientCapability !== undefined && context.clientOnlyCapabilities?.includes(clientCapability) === true) ||

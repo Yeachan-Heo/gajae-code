@@ -19,7 +19,7 @@ import type { SubsessionGraphChild } from "../../sdk/subsession-service";
 import { isSilentAbort } from "../../session/messages";
 import type { SessionTreeNode } from "../../session/session-manager";
 import { shortenPath } from "../../tools/render-utils";
-import { formatAttachCommand } from "../attach-command";
+import { formatAttachCommand, formatAttachCommandAffordance } from "../attach-command";
 import { DynamicBorder } from "./dynamic-border";
 
 /** Gutter info: position (displayIndent where connector was) and whether to show │ */
@@ -884,7 +884,7 @@ class SessionGraphList implements Component {
 				truncateToWidth(
 					theme.fg(
 						"dim",
-						`  Attach from another terminal: ${sanitizeGraphText(this.#attachCommand(selected.sessionId))}  a:copy command`,
+						`  Attach from another terminal: ${sanitizeGraphText(formatAttachCommandAffordance(this.#attachCommand(selected.sessionId)))}  a:copy command`,
 					),
 					width,
 				),
@@ -906,7 +906,7 @@ class SessionGraphList implements Component {
 			const selected = this.graph.children[this.#selectedIndex];
 			if (selected && isCanonicalSessionId(selected.sessionId)) {
 				this.graph.onAttach?.(selected.sessionId);
-				this.#notice = `Copied attach command: ${this.#attachCommand(selected.sessionId)}`;
+				this.#notice = `Copied attach command: ${formatAttachCommandAffordance(this.#attachCommand(selected.sessionId))}`;
 			} else if (selected) {
 				this.#notice = "Attach command unavailable for this session id.";
 			}

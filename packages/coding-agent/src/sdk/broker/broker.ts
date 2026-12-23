@@ -41,6 +41,7 @@ import {
 	scopedSeedAbortInput,
 } from "../inherited-context";
 import { normalizeSdkRevisionInput, type SdkRevisionInput } from "../protocol/revision-contracts";
+import { EXPECTED_SDK_RUN_TOKEN_PATTERN } from "../protocol/terminal-abort-contract";
 import { getSecureLocalAuthority } from "../secure-local-authority";
 import { canonicalServiceRootDigest } from "../service-artifact-paths";
 import {
@@ -1534,7 +1535,14 @@ function sameEndpointRecord(expected: IndexedSession, current: IndexedSession): 
 }
 
 const BROKER_SESSION_CONTROL_FIELDS = new Set(["sessionId", "operation", "input", "confirm"]);
-const BROKER_SESSION_CONTROL_ABORT_FIELDS = new Set(["mode", "scope", "operator"]);
+const BROKER_SESSION_CONTROL_ABORT_FIELDS = new Set([
+	"mode",
+	"scope",
+	"operator",
+	"expectedSdkRunToken",
+	"expectedTurnId",
+	"expectedHoldGeneration",
+]);
 const BROKER_SESSION_CONTROL_TIMEOUT_MS = 10_000;
 function brokerSessionRevisionRequest(input: Record<string, unknown>): SdkRevisionInput | BrokerResponse {
 	return (
@@ -1545,7 +1553,14 @@ function brokerSessionRevisionRequest(input: Record<string, unknown>): SdkRevisi
 
 type BrokerSessionControlRequest = {
 	sessionId: string;
-	abortInput: { mode: "terminal"; scope: "turn" | "owned"; operator: true };
+	abortInput: {
+		mode: "terminal";
+		scope: "turn" | "owned";
+		operator: true;
+		expectedSdkRunToken?: string;
+		expectedTurnId?: string;
+		expectedHoldGeneration?: number;
+	};
 };
 
 type BrokerSessionControlAuthority = {
@@ -1582,9 +1597,38 @@ function brokerSessionControlRequest(input: unknown): BrokerSessionControlReques
 	if (scope !== "turn" && scope !== "owned")
 		return error("invalid_input", 'turn.abort scope must be "turn" or "owned"');
 	if (abortInput.operator !== true) return error("invalid_input", "session.control requires operator:true");
+	if (
+		abortInput.expectedSdkRunToken !== undefined &&
+		(typeof abortInput.expectedSdkRunToken !== "string" ||
+			!EXPECTED_SDK_RUN_TOKEN_PATTERN.test(abortInput.expectedSdkRunToken))
+	)
+		return error("invalid_input", "expectedSdkRunToken must be a commandId:turnId pair");
+	const expectedTurnId = abortInput.expectedTurnId;
+	if (
+		expectedTurnId !== undefined &&
+		(typeof expectedTurnId !== "string" || expectedTurnId.length === 0 || expectedTurnId.length > 512)
+	)
+		return error("invalid_input", "turn.abort expectedTurnId must be a nonempty string of at most 512 characters");
+	const expectedHoldGeneration = abortInput.expectedHoldGeneration;
+	if (
+		expectedHoldGeneration !== undefined &&
+		(typeof expectedHoldGeneration !== "number" ||
+			!Number.isSafeInteger(expectedHoldGeneration) ||
+			expectedHoldGeneration < 0)
+	)
+		return error("invalid_input", "turn.abort expectedHoldGeneration must be a non-negative safe integer");
 	return {
 		sessionId: frame.sessionId,
-		abortInput: { mode: "terminal", scope, operator: true },
+		abortInput: {
+			mode: "terminal",
+			scope,
+			operator: true,
+			...(typeof abortInput.expectedSdkRunToken === "string"
+				? { expectedSdkRunToken: abortInput.expectedSdkRunToken }
+				: {}),
+			...(expectedTurnId !== undefined ? { expectedTurnId } : {}),
+			...(expectedHoldGeneration !== undefined ? { expectedHoldGeneration } : {}),
+		},
 	};
 }
 
@@ -2242,7 +2286,9 @@ export class Broker {
 	readonly index: SessionIndex;
 	readonly ledger: LifecycleLedger;
 	/** Internal transport/admission boundary; never exposed through Router attachments. */
-	readonly parentConnections = new ParentConnections();
+	readonly parentConnections = new ParentConnections({
+		onChildLeaseRevoked: (lifecycleIdentity, lease) => this.#handleParentChildLeaseRevoked(lifecycleIdentity, lease),
+	});
 	readonly #parentSeedAbortListeners = new Map<string, () => void>();
 	readonly #parentCloses = new Map<string, Promise<"closed" | "uncertain" | "retained">>();
 	/**
@@ -2741,6 +2787,82 @@ export class Broker {
 		}
 	}
 
+	#closeSpawnChildOnce(
+		lifecycleIdentity: string,
+		idleHostExited?: IndexedSession,
+	): Promise<"closed" | "uncertain" | "retained"> {
+		const existing = this.#parentCloses.get(lifecycleIdentity);
+		if (existing) return existing;
+		const closing = this.#closeSpawnAuthority(lifecycleIdentity, idleHostExited);
+		this.#parentCloses.set(lifecycleIdentity, closing);
+		const clear = () => {
+			if (this.#parentCloses.get(lifecycleIdentity) === closing) this.#parentCloses.delete(lifecycleIdentity);
+		};
+		void closing.then(clear, clear);
+		return closing;
+	}
+
+	#handleParentChildLeaseRevoked(lifecycleIdentity: string, lease: ParentConnectionLease): void {
+		this.#closingSpawnAuthorities.add(lifecycleIdentity);
+		const claim = this.#spawnAuthority?.claim(lifecycleIdentity);
+		const authority = this.#spawnAuthority?.authority(lifecycleIdentity);
+		if (claim) {
+			void this.#abortRevokedParentTurns(claim, authority, lease).catch(() => undefined);
+		}
+		const startClose = () => {
+			void this.#closeSpawnChildOnce(lifecycleIdentity).catch(() => undefined);
+		};
+		const inFlight = this.#spawnInFlight.get(lifecycleIdentity);
+		if (inFlight) void inFlight.completion.then(startClose, startClose);
+		else startClose();
+	}
+
+	async #abortRevokedParentTurns(
+		claim: SpawnClaimV2,
+		authority: SpawnAuthorityV1 | undefined,
+		lease: ParentConnectionLease,
+	): Promise<void> {
+		if (!authority) return;
+		const pin = spawnPinFromAuthority(authority);
+		if (!pin) return;
+		const aborts = new Map<string, { commandId: string; turnId: string }>();
+		if (claim.seed?.commandId && claim.seed.turnId) {
+			aborts.set(claim.seed.clientRef, { commandId: claim.seed.commandId, turnId: claim.seed.turnId });
+		}
+		const tasks: Array<Promise<unknown>> = [...aborts.values()].map(({ commandId, turnId }) =>
+			this.#abortParentSeed(lease, pin, commandId, turnId),
+		);
+		const reservations = this.#parentTurns.get(claim.lifecycleIdentity);
+		if (reservations) {
+			for (const clientRef of reservations.values()) {
+				if (aborts.has(clientRef)) continue;
+				tasks.push(
+					(async () => {
+						try {
+							const run = await this.#spawnPromptLayer.reconcile({
+								sessionId: pin.sessionId,
+								clientRef,
+								pinned: pin,
+							});
+							if (
+								run.clientRef === clientRef &&
+								run.commandId &&
+								run.turnId &&
+								run.status !== "terminal_ok" &&
+								run.status !== "failed" &&
+								run.status !== "unknown"
+							)
+								await this.#abortParentSeed(lease, pin, run.commandId, run.turnId);
+						} catch {
+							// Exact closure remains authoritative if reconciliation is unavailable.
+						}
+					})(),
+				);
+			}
+		}
+		await Promise.allSettled(tasks);
+	}
+
 	async #handleParentClose(
 		input: Record<string, unknown>,
 		connection?: BrokerConnectionIdentity,
@@ -2761,18 +2883,9 @@ export class Broker {
 		const authority = this.#spawnAuthority?.authority(claim.lifecycleIdentity);
 		if (!authority || !this.parentConnections.owns(authority))
 			return error("not_owned", "Child authority is unavailable.");
-		let closing = this.#parentCloses.get(claim.lifecycleIdentity);
-		if (!closing) {
-			closing = this.#closeSpawnAuthority(claim.lifecycleIdentity);
-			this.#parentCloses.set(claim.lifecycleIdentity, closing);
-		}
-		try {
-			const outcome = await closing;
-			return { ok: true, result: { status: outcome === "closed" ? "closed" : "uncertain" } };
-		} finally {
-			if (this.#parentCloses.get(claim.lifecycleIdentity) === closing)
-				this.#parentCloses.delete(claim.lifecycleIdentity);
-		}
+		const closing = this.#closeSpawnChildOnce(claim.lifecycleIdentity);
+		const outcome = await closing;
+		return { ok: true, result: { status: outcome === "closed" ? "closed" : "uncertain" } };
 	}
 
 	async #handleParentSeedAbort(
@@ -2941,6 +3054,8 @@ export class Broker {
 		const parentDepth = admission.parent ? (admission.parent.context.depth ?? 0) : 0;
 		const authority = this.#spawnAuthority;
 		if (!authority) return error("unavailable", "spawn authority is unavailable");
+		const availability = this.#spawnSubstrateProvider().availability?.();
+		if (availability && !availability.ok) return error("substrate_unavailable", availability.message);
 		const requestBindingMac = spawnBindingMac(
 			key,
 			admission,
@@ -4843,9 +4958,12 @@ export class Broker {
 				if (
 					claim.state === "uncertain" &&
 					claim.parentRootSessionId !== undefined &&
-					claim.authorityRef === undefined &&
-					claim.substrateProof === undefined
+					claim.authorityRef === undefined
 				) {
+					if (claim.substrateProof !== undefined) {
+						await this.#closeSpawnAuthority(claim.lifecycleIdentity);
+						continue;
+					}
 					await this.#recoverNoProofParentLaunch(claim);
 					continue;
 				}
@@ -5539,14 +5657,23 @@ export class Broker {
 			const grace = this.settings.masterOrphanGraceMs;
 			let rows: readonly IndexedSession[] | undefined;
 			for (const claim of store.claims()) {
+				// A live admission owns its claim; the driver alone advances or closes it.
+				if (this.#spawnInFlight.has(claim.lifecycleIdentity)) continue;
 				const authority = store.authority(claim.lifecycleIdentity);
 				if (
 					!authority &&
 					claim.parentRootSessionId !== undefined &&
 					claim.authorityRef === undefined &&
-					claim.substrateProof === undefined &&
 					(claim.state === "substrate_starting" || claim.state === "uncertain")
 				) {
+					if (claim.substrateProof !== undefined) {
+						try {
+							await this.#closeSpawnAuthority(claim.lifecycleIdentity);
+						} catch {
+							// One authority's reap failure never blocks the remaining scan.
+						}
+						continue;
+					}
 					await this.#recoverNoProofParentLaunch(claim);
 					continue;
 				}
@@ -5565,7 +5692,7 @@ export class Broker {
 					continue;
 				if (authority.closeState === "close_requested" || authority.closeState === "uncertain") {
 					try {
-						await this.#closeSpawnAuthority(claim.lifecycleIdentity);
+						await this.#closeSpawnChildOnce(claim.lifecycleIdentity);
 					} catch {
 						// One authority's reap failure never blocks the remaining scan.
 					}
@@ -5626,10 +5753,16 @@ export class Broker {
 						const at = Math.max(now, authority.updatedAt + 1);
 						const { orphanRecoveredAt: _cleared, ...rest } = authority;
 						await store.persistAuthority(claim.lifecycleIdentity, { ...rest, orphanedAt: at, updatedAt: at });
+						// A parent-owned child loses its authorization with the lease. Close it
+						// immediately; the orphan grace must never delay fencing accepted work.
+						if (authority.ownerKind === "parent") await this.#closeSpawnChildOnce(claim.lifecycleIdentity);
 						continue;
 					}
-					if (authority.orphanedAt !== undefined && now - authority.orphanedAt >= grace)
-						await this.#closeSpawnAuthority(claim.lifecycleIdentity);
+					if (
+						authority.ownerKind === "parent" ||
+						(authority.orphanedAt !== undefined && now - authority.orphanedAt >= grace)
+					)
+						await this.#closeSpawnChildOnce(claim.lifecycleIdentity);
 				} catch {
 					// One authority's reap failure never blocks the remaining scan.
 				}
@@ -6070,6 +6203,7 @@ export class Broker {
 				...(this.settings.embeddedLaunchEnvVerified ? { filtersEmbeddedLaunchEnv: 1 as const } : {}),
 				exitReceipts: 1,
 				acpParentEnrollment: 1,
+				subsessions: 1,
 				host: "127.0.0.1",
 				port,
 				url: `ws://127.0.0.1:${port}`,

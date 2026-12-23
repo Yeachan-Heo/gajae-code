@@ -443,6 +443,7 @@ export interface BrokerDiscovery {
 	 */
 	exitReceipts?: 1;
 	/**
+	/**
 	 * The broker maintains the private ACP parent-enrollment bootstrap and issues
 	 * ACP parent capabilities for qualifying connections. Absent on a broker built
 	 * before ACP hosted-parent enrollment: `ensureBroker` replaces it, also when
@@ -450,6 +451,14 @@ export interface BrokerDiscovery {
 	 * without enrollment options.
 	 */
 	acpParentEnrollment?: 1;
+	/**
+	 * The broker serves the hosted-subsession operations (enrollment, spawn, turn
+	 * control). Absent on a broker built before them: `ensureBroker` replaces it,
+	 * also when its package version is the same, so hosted subsessions are not
+	 * routed to a transport that rejects `subsession.enroll` as
+	 * `unknown_operation` after the grant is already revoked.
+	 */
+	subsessions?: 1;
 	host: "127.0.0.1";
 	port: number;
 	url: string;

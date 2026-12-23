@@ -243,6 +243,30 @@ describe("sdk broker stale-generation fence (#5227)", () => {
 	);
 
 	test(
+		"ensureBroker replaces a same-version broker that lacks hosted subsession operations",
+		async () => {
+			const agentDir = await fs.mkdtemp(path.join(import.meta.dir, "../.tmp-oldsubsessions-"));
+			const oldBroker = new Broker({ agentDir });
+			try {
+				const old = await oldBroker.start();
+				const { subsessions: _subsessions, ...record } = old;
+				await fs.writeFile(brokerDiscoveryPath(agentDir), JSON.stringify(record));
+				expect((await readBrokerDiscovery(agentDir))?.subsessions).toBeUndefined();
+
+				const fresh = await ensureBroker({ agentDir });
+				expect(fresh.packageGeneration).toBe(old.packageGeneration);
+				expect(fresh.ownerId).not.toBe(old.ownerId);
+				expect(fresh.subsessions).toBe(1);
+			} finally {
+				await oldBroker.stop().catch(() => {});
+				await shutdownPublishedBroker(agentDir);
+				await fs.rm(agentDir, { recursive: true, force: true });
+			}
+		},
+		BROKER_TEST_TIMEOUT_MS,
+	);
+
+	test(
 		"ensureBroker reuses compatible generation without replacement",
 		async () => {
 			const agentDir = await fs.mkdtemp(path.join(import.meta.dir, "../.tmp-compat-"));

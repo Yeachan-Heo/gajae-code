@@ -371,11 +371,18 @@ export interface SessionListHeader {
 function parseSessionListHeader(
 	content: string,
 	entries: Array<Record<string, unknown>>,
+	boundedHeaderPrefix?: string,
 ): SessionListHeader | undefined {
 	const firstLineEnd = content.indexOf("\n");
 	const firstLine = firstLineEnd === -1 ? content : content.slice(0, firstLineEnd);
-	const inlineStarred = extractTopLevelBooleanProperty(firstLine, "starred");
-	const starredPatchVersion = extractTopLevelIntegerProperty(firstLine, "starredPatchVersion") === 1 ? 1 : undefined;
+	// An oversized header is re-read in full for cwd/title/scope, but capabilities
+	// stay fail-closed: only the bounded prefix can prove them, so a capability
+	// buried past it must not authorize trailing star patches.
+	const capabilitySource = boundedHeaderPrefix ?? firstLine;
+	const fromBoundedPrefix = boundedHeaderPrefix !== undefined;
+	const inlineStarred = extractTopLevelBooleanProperty(capabilitySource, "starred");
+	const starredPatchVersion =
+		extractTopLevelIntegerProperty(capabilitySource, "starredPatchVersion") === 1 ? 1 : undefined;
 	const parsedHeader = entries[0];
 	if (parsedHeader?.type === "session" && typeof parsedHeader.id === "string") {
 		return {
@@ -384,8 +391,9 @@ function parseSessionListHeader(
 			version: typeof parsedHeader.version === "number" ? parsedHeader.version : undefined,
 			cwd: typeof parsedHeader.cwd === "string" ? parsedHeader.cwd : undefined,
 			title: typeof parsedHeader.title === "string" ? parsedHeader.title : undefined,
-			starredPatchVersion: parsedHeader.starredPatchVersion === 1 ? 1 : starredPatchVersion,
-			starred: typeof parsedHeader.starred === "boolean" ? parsedHeader.starred : inlineStarred,
+			starredPatchVersion: !fromBoundedPrefix && parsedHeader.starredPatchVersion === 1 ? 1 : starredPatchVersion,
+			starred:
+				!fromBoundedPrefix && typeof parsedHeader.starred === "boolean" ? parsedHeader.starred : inlineStarred,
 			parentSession: typeof parsedHeader.parentSession === "string" ? parsedHeader.parentSession : undefined,
 			...(isSpawnRelationV1(parsedHeader.spawnProvenance) ? { spawnProvenance: parsedHeader.spawnProvenance } : {}),
 			timestamp: typeof parsedHeader.timestamp === "string" ? parsedHeader.timestamp : undefined,
@@ -448,7 +456,7 @@ async function collectSessionFromFile(
 		const completeHeader =
 			content.indexOf("\n") === -1 && content.length > 0 ? await readCompleteHeaderLine(file, storage) : undefined;
 		const header = completeHeader
-			? parseSessionListHeader(completeHeader.line, [completeHeader.header])
+			? parseSessionListHeader(completeHeader.line, [completeHeader.header], content)
 			: parseSessionListHeader(content, entries);
 		if (!header) return undefined;
 		if (header.starredPatchVersion !== 1) header.starred = undefined;

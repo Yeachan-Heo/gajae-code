@@ -173,7 +173,7 @@ shares the root budget and is refused beyond depth 2 with a typed capacity error
 The parent launch path inherits only an explicit platform environment allowlist,
 not Broker provider keys, auth-broker tokens or arbitrary environment values.
 The child starts with an inherited-context-required barrier: controls other than
-close and local turns are denied until installation. A private, signed, single-use
+close are denied until installation, including local turn admission. A private, signed, single-use
 frame binds the child session, connection lease and parent grant epoch. The child
 also checks its pinned model, agent directory and credential-store fingerprint.
 No plaintext API keys or OAuth credentials are sent in this frame, launch
@@ -292,7 +292,11 @@ remains in their inherited allowlist and their children stay within the root
 depth budget; each descendant grant is intersected with the child's installed
 inherited `tools`, so a nested child cannot widen tools its parent denied. No
 service is offered through the notification adapter or outside the parent's
-tool selection. The grant rechecks live credentials and policy at spawn. Before discovery, the
+tool selection. Spawned children require a viable managed substrate: on macOS this
+requires a discoverable tmux (or an explicitly configured `GJC_TMUX_COMMAND`).
+Without it, Broker `session.spawn` and hosted `subsession.spawn` are refused
+before any launch claim is written, and the `subsession` tool is not exposed.
+The grant rechecks live credentials and policy at spawn. Before discovery, the
 Broker copies `enableMcpAutoload` into the private launch binding. The native
 verifier requires a boolean, and the signed context must match the launch
 binding. A parent started with `--no-mcp` therefore keeps automatic MCP discovery

@@ -52,8 +52,13 @@ export class ParentConnectionLease {
 	}
 }
 
+export interface ParentConnectionsOptions {
+	onChildLeaseRevoked?: (lifecycleIdentity: string, lease: ParentConnectionLease) => void;
+}
+
 /** Ownership is intentionally lost across Broker restart, even if the same host reconnects. */
 export class ParentConnections {
+	readonly #onChildLeaseRevoked: ((lifecycleIdentity: string, lease: ParentConnectionLease) => void) | undefined;
 	readonly #connections = new Map<BrokerConnectionIdentity, Set<ParentConnectionLease>>();
 	readonly #disconnect = new Map<BrokerConnectionIdentity, () => void>();
 	readonly #parents = new Map<string, ParentConnectionLease>();
@@ -62,6 +67,10 @@ export class ParentConnections {
 	readonly #acceptedOrder = new Map<string, number>();
 	readonly #verify = new WeakMap<ParentConnectionLease, (cwd: string) => Promise<VerifiedParentHost | undefined>>();
 	#verificationOrder = 0;
+
+	constructor(options: ParentConnectionsOptions = {}) {
+		this.#onChildLeaseRevoked = options.onChildLeaseRevoked;
+	}
 
 	open(disconnect: () => void): BrokerConnectionIdentity {
 		const connection = Object.freeze({});
@@ -166,6 +175,12 @@ export class ParentConnections {
 		const prior = this.#children.get(lifecycleIdentity);
 		if (prior && prior !== lease) throw new Error("Child already belongs to another parent connection.");
 		this.#children.set(lifecycleIdentity, lease);
+		if (prior === lease) return;
+		const revoked = () => {
+			if (this.#children.get(lifecycleIdentity) === lease) this.#onChildLeaseRevoked?.(lifecycleIdentity, lease);
+		};
+		lease.signal.addEventListener("abort", revoked, { once: true });
+		if (lease.signal.aborted) revoked();
 	}
 
 	owns(authority: SpawnAuthorityV1): boolean {

@@ -2,6 +2,7 @@ import type { AgentTool } from "@gajae-code/agent-core";
 import type { RawArgumentValidationResult, TSchema } from "@gajae-code/ai/types";
 import { $which } from "@gajae-code/utils";
 import { resolveBrowserBackend } from "../browser-backend";
+import { spawnSubstrateAvailability } from "../sdk/broker/spawn-substrate";
 import type { ToolFactory, ToolSession } from ".";
 import { selectAskParameters } from "./ask-contract";
 import { isComputerCallable, isComputerLoadablePlatform } from "./computer-policy";
@@ -379,7 +380,7 @@ export const CONFINED_SESSION_TOOL_NAMES: ReadonlySet<string> = new Set([
 
 function availableFor(name: string, session: ToolSession, context = defaultAvailabilityContext(session)): boolean {
 	if (session.filesystemRoot !== undefined && !CONFINED_SESSION_TOOL_NAMES.has(name)) return false;
-	if (name === "subsession") return session.getSubsessions?.() !== undefined;
+	if (name === "subsession") return session.getSubsessions?.() !== undefined && spawnSubstrateAvailability().ok;
 	if (session.filesystemRoot !== undefined && !CONFINED_SESSION_TOOL_NAMES.has(name)) return false;
 	if (name === "goal") return context.goalEnabled === true;
 	if (name === "move_session") return typeof session.rescopeSessionCwd === "function";
