@@ -580,9 +580,16 @@ import { assertEditableFile } from "../tools/auto-generated-guard";
 import { expireBrowserReleaseForOwner, releaseTabsForOwner } from "../tools/browser/tab-supervisor";
 import type { CheckpointState } from "../tools/checkpoint";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
+import { type CredentialBoundary, createHostedChildCredentialBoundary } from "../tools/credential-boundary";
 import { githubPermissionIntent } from "../tools/github-side-effect";
 import { outputMeta, wrapToolWithMetaNotice } from "../tools/output-meta";
-import { normalizeLocalScheme, resolveReadPath, resolveToCwd, runWithWorkspaceConfine } from "../tools/path-utils";
+import {
+	normalizeLocalScheme,
+	resolveReadPath,
+	resolveToCwd,
+	runWithCredentialBoundary,
+	runWithWorkspaceConfine,
+} from "../tools/path-utils";
 import { closePendingAsks } from "../tools/pending-asks";
 import { registerResourceGcSession } from "../tools/resource-gc";
 import { getLatestTodoPhasesFromEntries, type TodoItem, type TodoPhase } from "../tools/todo-write";
@@ -3719,6 +3726,7 @@ function reportQueuedResultListenerFailure(): void {
 
 export class AgentSession {
 	readonly #inheritedContext: InheritedContextGate | undefined;
+	#inheritedCredentialBoundary: CredentialBoundary | undefined;
 	#provisionalStreamingToolCallIds = new Set<string>();
 	readonly agent: Agent;
 	sessionManager: SessionManager;
@@ -17472,6 +17480,11 @@ export class AgentSession {
 		return identity ?? null;
 	}
 
+	#inheritedCredentialBoundaryForToolExecution(): CredentialBoundary {
+		this.#inheritedCredentialBoundary ??= createHostedChildCredentialBoundary(this.getSessionAgentDir());
+		return this.#inheritedCredentialBoundary;
+	}
+
 	#prepareToolForExecution<T extends AgentTool>(tool: T): T {
 		const cacheKey = this.#guardedToolWrapperCacheKey();
 		let wrappersByVersion = this.#guardedToolWrapperCache.get(tool);
@@ -17503,7 +17516,9 @@ export class AgentSession {
 						if (prop !== "execute") return Reflect.get(target, prop, target);
 						return (...args: Parameters<AgentTool["execute"]>) => {
 							this.#assertInheritedTool(target.name, this.#inheritedMcpIdentity(innerTool));
-							return target.execute(...args);
+							return runWithCredentialBoundary(this.#inheritedCredentialBoundaryForToolExecution(), () =>
+								target.execute(...args),
+							);
 						};
 					},
 				})

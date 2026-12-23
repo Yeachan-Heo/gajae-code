@@ -35,6 +35,7 @@ import type { BashRestrictionProfile } from "./bash-allowed-prefixes";
 import type { CheckpointState } from "./checkpoint";
 import { isComputerLoadablePlatform } from "./computer-policy";
 import type { ConfineNetworkMode } from "./confine-sandbox";
+import type { CredentialBoundary } from "./credential-boundary";
 import {
 	BUILTIN_TOOL_DESCRIPTORS,
 	BUILTIN_TOOLS,
@@ -365,6 +366,8 @@ export interface ToolSession {
 	 * file may be a symlink to anything, and the walker opens it before any path check.
 	 */
 	skipIgnoreFiles?: boolean;
+	/** Shared credential database boundary for a hosted child session. */
+	credentialBoundary?: CredentialBoundary;
 	/** Process-local master capability injected into direct Bash children only. */
 	getMasterBashCapability?: () => string | undefined;
 	/** Stable master lineage identity used across session switches and branches. */

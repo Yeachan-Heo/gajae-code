@@ -1,10 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent, type AgentTool } from "@gajae-code/agent-core";
 import { AuthStorage, getBundledModel } from "@gajae-code/ai/core";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import { getAgentDbPath } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
@@ -22,10 +24,16 @@ import {
 	isInheritedLaunchBinding,
 	scopedSeedAbortInput,
 } from "../src/sdk/inherited-context";
+import { discoverAuthStorage } from "../src/sdk/session";
 import { AgentSession } from "../src/session/agent-session";
 import { convertToLlm } from "../src/session/messages";
 import { createSdkRunCapability } from "../src/session/sdk-run-capability-internal";
 import { SessionManager } from "../src/session/session-manager";
+import type { ToolSession } from "../src/tools";
+import { createHostedChildCredentialBoundary } from "../src/tools/credential-boundary";
+import { FindTool } from "../src/tools/find";
+import { ReadTool } from "../src/tools/read";
+import { SearchTool } from "../src/tools/search";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
 const temporary = trackTempDirs();
@@ -227,6 +235,48 @@ describe("private inherited context", () => {
 		expect(() => child.assertTool("mcp__remote_read", null)).toThrow("inherited parent restrictions");
 		expect(() => child.assertTool("mcp__remote_read")).toThrow("inherited parent restrictions");
 		expect(() => child.assertTool("mcp__remote_read", identity)).not.toThrow();
+	});
+
+	it("binds inherited MCP OAuth client credentials into implementation identity", () => {
+		const base = {
+			type: "http" as const,
+			url: "https://h.example/mcp",
+			auth: {
+				type: "oauth" as const,
+				credentialId: "credential-a",
+				tokenUrl: "https://h.example/token",
+				clientId: "client-a",
+				clientSecret: "secret-a",
+			},
+		};
+		const baseline = computeMCPImplementationIdentity("remote", base);
+		expect(baseline).toMatch(/^[a-f0-9]{64}$/);
+		expect(baseline).not.toContain("secret-a");
+		expect(computeMCPImplementationIdentity("remote", base)).toBe(baseline);
+		expect(
+			computeMCPImplementationIdentity("remote", {
+				...base,
+				auth: { ...base.auth, clientId: "client-b" },
+			}),
+		).not.toBe(baseline);
+		expect(
+			computeMCPImplementationIdentity("remote", {
+				...base,
+				auth: { ...base.auth, clientSecret: "secret-b" },
+			}),
+		).not.toBe(baseline);
+		expect(
+			computeMCPImplementationIdentity("remote", {
+				...base,
+				oauth: { clientId: "oauth-client" },
+			}),
+		).not.toBe(baseline);
+		expect(
+			computeMCPImplementationIdentity("remote", {
+				...base,
+				oauth: { clientSecret: "oauth-secret" },
+			}),
+		).not.toBe(baseline);
 	});
 
 	it("partitions inherited stdio MCP identity by the effective spawn environment", () => {
@@ -546,6 +596,147 @@ describe("private inherited context", () => {
 			}
 		});
 	}
+
+	it("isolates a hosted child's discovered credential store to its granted row", async () => {
+		const agentDir = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-scoped-store-"));
+		const dbPath = getAgentDbPath(agentDir);
+		const parent = await AuthStorage.create(dbPath);
+		let child: AuthStorage | undefined;
+		try {
+			await parent.set("anthropic", [
+				{ type: "api_key", key: "granted-secret" },
+				{ type: "api_key", key: "other-provider-secret" },
+			]);
+			await parent.set("openai", { type: "api_key", key: "other-openai-secret" });
+			const parentSelection = await parent.getApiKeyWithCredentialRowId("anthropic", "parent-session");
+			expect(parentSelection.credentialRowId).toBeDefined();
+			const grantedKey = parentSelection.apiKey;
+			expect(grantedKey).toBeDefined();
+			child = await discoverAuthStorage(agentDir, undefined, {
+				provider: "anthropic",
+				credentialRowId: parentSelection.credentialRowId!,
+			});
+			const bound = child;
+			bound.requirePersistedCredentials("anthropic", parentSelection.credentialRowId!);
+			expect(bound.listCredentialInventory()).toEqual([
+				expect.objectContaining({ id: parentSelection.credentialRowId, provider: "anthropic" }),
+			]);
+			expect(await bound.getApiKey("anthropic", "child-session")).toBe(grantedKey!);
+			await expect(bound.getApiKey("openai", "child-session")).rejects.toThrow("persisted auth login");
+		} finally {
+			parent.close();
+			child?.close();
+		}
+	});
+
+	it("prevents hosted child filesystem tools from reading the shared credential database", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-hosted-credential-boundary-"));
+		const agentDir = path.join(root, "agent");
+		await fs.mkdir(agentDir, { recursive: true });
+		const dbPath = getAgentDbPath(agentDir);
+		const auth = await AuthStorage.create(dbPath);
+		try {
+			await auth.set("anthropic", { type: "api_key", key: "granted-secret" });
+			await auth.set("openai", { type: "api_key", key: "other-secret-do-not-expose" });
+		} finally {
+			auth.close();
+		}
+		await Bun.write(path.join(root, "visible.txt"), "visible-content\n");
+		const credentialLink = path.join(root, "credential-link.db");
+		if (process.platform !== "win32") await fs.symlink(dbPath, credentialLink);
+		const session = {
+			cwd: root,
+			hasUI: false,
+			enableLsp: false,
+			getSessionFile: () => null,
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			credentialBoundary: createHostedChildCredentialBoundary(agentDir),
+		} as unknown as ToolSession;
+		const read = new ReadTool(session);
+		await expect(read.execute("read", { path: `${dbPath}:auth_credentials:2` })).rejects.toThrow(
+			"shared credential database",
+		);
+		await expect(read.execute("read", { path: dbPath })).rejects.toThrow("shared credential database");
+		if (process.platform !== "win32") {
+			await expect(read.execute("read", { path: credentialLink })).rejects.toThrow("shared credential database");
+		}
+		await expect(new FindTool(session).execute("find", { paths: [dbPath] })).rejects.toThrow(
+			"shared credential database",
+		);
+		await expect(
+			new SearchTool(session).execute("search", {
+				pattern: "other-secret-do-not-expose",
+				paths: [dbPath],
+			}),
+		).rejects.toThrow("shared credential database");
+		const hiddenSearch = await new SearchTool(session).execute("search", {
+			pattern: "other-secret-do-not-expose",
+			paths: [root],
+		});
+		const hiddenText = hiddenSearch.content
+			.filter((block): block is { type: "text"; text: string } => block.type === "text" && "text" in block)
+			.map(block => block.text)
+			.join("\n");
+		expect(hiddenText).not.toContain("other-secret-do-not-expose");
+		const visibleSearch = await new SearchTool(session).execute("search", {
+			pattern: "visible-content",
+			paths: [root],
+		});
+		const visibleText = visibleSearch.content
+			.filter((block): block is { type: "text"; text: string } => block.type === "text" && "text" in block)
+			.map(block => block.text)
+			.join("\n");
+		expect(visibleText).toContain("visible-content");
+	});
+
+	it("enforces the credential database boundary on inherited AgentSession tool dispatch", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-hosted-credential-dispatch-"));
+		const agentDir = path.join(root, "agent");
+		await fs.mkdir(agentDir, { recursive: true });
+		const dbPath = getAgentDbPath(agentDir);
+		const auth = await AuthStorage.create(dbPath);
+		try {
+			await auth.set("anthropic", { type: "api_key", key: "granted-secret" });
+			await auth.set("openai", { type: "api_key", key: "other-secret-do-not-expose" });
+		} finally {
+			auth.close();
+		}
+		const toolSession = {
+			cwd: root,
+			hasUI: false,
+			enableLsp: false,
+			getSessionFile: () => null,
+			settings: Settings.isolated({ "compaction.enabled": false }),
+		} as unknown as ToolSession;
+		const read = new ReadTool(toolSession);
+		const child = gate();
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const agent = new Agent({
+			initialState: { model, systemPrompt: ["Test"], tools: [read], messages: [] },
+			getApiKey: () => "test-key",
+			convertToLlm,
+			streamFn: () => new AssistantMessageEventStream(),
+		});
+		const session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(root),
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			inheritedContext: child,
+			agentDir,
+			modelRegistry: {
+				withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
+			} as never,
+			toolRegistry: new Map([["read", read as unknown as AgentTool]]),
+		});
+		try {
+			expect(child.install(inheritedContextFrame(key, binding, { ...context, tools: ["read"] }))).toBe(true);
+			await expect(
+				session.getToolForExecution("read")!.execute("read", { path: `${dbPath}:auth_credentials:2` }),
+			).rejects.toThrow("shared credential database");
+		} finally {
+			await session.dispose();
+		}
+	});
 
 	it("persisted-only auth refuses runtime keys and selectors without exposing or falling back to ambient credentials", async () => {
 		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-auth-"));

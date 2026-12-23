@@ -97,6 +97,7 @@ import type { MasterModeContext } from "../master-mode/context";
 import { describeFoldReceipt } from "../session/fold-coordinator";
 import type { BashRestrictionProfile } from "../tools/bash-allowed-prefixes";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
+import { createHostedChildCredentialBoundary } from "../tools/credential-boundary";
 import { wrapUntrustedContent } from "../tools/fetch";
 import { SearchTool } from "../tools/search";
 import { confinedStoragePlacementRefusal, WorkspaceConfinement } from "../tools/workspace-confine";
@@ -214,10 +215,19 @@ import {
 	type SessionMcpControlPort,
 	type SessionMcpDeclaredServer,
 } from "../session/agent-session";
-import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "../session/auth-storage";
+import {
+	AuthBrokerClient,
+	AuthStorage,
+	RemoteAuthCredentialStore,
+	SqliteAuthCredentialStore,
+} from "../session/auth-storage";
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
 import { type CustomMessage, convertToLlm } from "../session/messages";
 import { isInteractiveParent, primaryControlSurfaceFor } from "../session/primary-control-surface";
+import {
+	createRowScopedAuthCredentialStore,
+	type HostedChildCredentialScope,
+} from "../session/row-scoped-credential-store";
 import { assertConfinementSupported } from "../session/session-confinement";
 import { createReadonlySessionManager, SessionManager, sessionArtifactCapability } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
@@ -911,6 +921,7 @@ function getDefaultAgentDir(): string {
 export async function discoverAuthStorage(
 	agentDir: string = getDefaultAgentDir(),
 	startupAuth?: StartupAuthConfigSnapshot,
+	credentialScope?: HostedChildCredentialScope,
 ): Promise<AuthStorage> {
 	const resolvedStartupAuth = startupAuth ?? (await resolveStartupAuthConfig(agentDir));
 	const brokerConfig = resolvedStartupAuth.broker;
@@ -920,7 +931,8 @@ export async function discoverAuthStorage(
 		const client = new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
 		const initialResult = await client.fetchSnapshot();
 		if (initialResult.status !== 200) throw new Error("Auth broker returned no initial snapshot");
-		const store = new RemoteAuthCredentialStore({ client, initialSnapshot: initialResult.snapshot });
+		const remoteStore = new RemoteAuthCredentialStore({ client, initialSnapshot: initialResult.snapshot });
+		const store = credentialScope ? createRowScopedAuthCredentialStore(remoteStore, credentialScope) : remoteStore;
 		// Refresh + usage hooks live on RemoteAuthCredentialStore; AuthStorage
 		// discovers them automatically when no explicit option overrides them.
 		const storage = new AuthStorage(store, {
@@ -934,12 +946,23 @@ export async function discoverAuthStorage(
 	const dbPath = getAgentDbPath(agentDir);
 	let storage: AuthStorage;
 	try {
-		storage = await AuthStorage.create(dbPath, {
-			configValueResolver: resolveApiKeyConfigValue,
-			sourceLabel: `local ${dbPath}`,
-			credentialRankingMode,
-			credentialPreferences,
-		});
+		if (credentialScope) {
+			const localStore = await SqliteAuthCredentialStore.open(dbPath);
+			const store = createRowScopedAuthCredentialStore(localStore, credentialScope);
+			storage = new AuthStorage(store, {
+				configValueResolver: resolveApiKeyConfigValue,
+				sourceLabel: `local ${dbPath}`,
+				credentialRankingMode,
+				credentialPreferences,
+			});
+		} else {
+			storage = await AuthStorage.create(dbPath, {
+				configValueResolver: resolveApiKeyConfigValue,
+				sourceLabel: `local ${dbPath}`,
+				credentialRankingMode,
+				credentialPreferences,
+			});
+		}
 	} catch (error) {
 		// A read-only home (or agent dir) fails here first at startup (#8074). With an
 		// existing database the denial surfaces as a SQLite code instead of an errno.
@@ -1956,7 +1979,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		: options.authStorage
 			? Promise.resolve(options.authStorage)
 			: startupAuthConfigPromise.then(startupAuthConfig =>
-					logger.time("discoverModels", () => discoverAuthStorage(agentDir, startupAuthConfig)),
+					logger.time("discoverModels", () =>
+						discoverAuthStorage(
+							agentDir,
+							startupAuthConfig,
+							options.inheritedContext && inheritedModel
+								? {
+										provider: inheritedModel.provider,
+										credentialRowId: options.inheritedContext.credentialRowId,
+									}
+								: undefined,
+						),
+					),
 				);
 	const authStorageOutcome = captureStartupValue(authStoragePromise);
 	const discoveredAuthStorage = await authStorageOutcome;
@@ -3590,6 +3624,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			skipPythonPreflight: options.skipPythonPreflight,
 			enableMcpAutoload: options.enableMcpAutoload,
 			mcpCatalogSourceAvailable,
+			credentialBoundary: options.inheritedContext ? createHostedChildCredentialBoundary(agentDir) : undefined,
 			// Getters, not snapshots: subagents launched after a rescope inherit the
 			// CURRENT cwd's context files, skills, and tree rather than the launch
 			// root's, which would otherwise pair the new cwd with retired instructions.
