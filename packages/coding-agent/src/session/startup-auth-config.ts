@@ -106,6 +106,7 @@ export function getAuthBrokerTokenFilePath(): string {
 /** Validate the persisted selector grammar used by `auth.credentialPins`. */
 export function parsePersistedCredentialSelector(value: string): AuthCredentialSelector | undefined {
 	const trimmed = value.trim();
+	if (/[\u0000-\u001f\u007f-\u009f]/u.test(trimmed)) return undefined;
 	if (/^id:[1-9][0-9]*$/.test(trimmed)) return { kind: "id", value: trimmed.slice(3) };
 	if (/^email:[^@\s]+@[^@\s]+$/.test(trimmed)) return { kind: "email", value: trimmed.slice(6) };
 	if (/^account:\S+$/.test(trimmed)) return { kind: "account", value: trimmed.slice(8) };
@@ -141,6 +142,7 @@ export const PREFERENCE_ACCOUNT_PATTERN = "^(email:[^@\\s]+@[^@\\s]+|account:\\S
  */
 export function parsePreferenceAccount(value: string): AuthCredentialSelector | undefined {
 	const trimmed = value.trim();
+	if (/[\u0000-\u001f\u007f-\u009f]/u.test(trimmed)) return undefined;
 	const selector = parsePersistedCredentialSelector(trimmed);
 	if (selector) return selector.kind === "id" ? undefined : selector;
 	if (/^org:\S+$/.test(trimmed)) return { kind: "org", value: trimmed.slice(4) };

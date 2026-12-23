@@ -68,15 +68,17 @@ export interface AuthBrokerClientOptions {
 export class AuthBrokerError extends Error {
 	readonly status: number | undefined;
 	readonly body: string | undefined;
+	readonly code: string | undefined;
 	readonly rejectedBeforeMutation: boolean;
 	constructor(
 		message: string,
-		opts: { status?: number; body?: string; cause?: unknown; rejectedBeforeMutation?: boolean } = {},
+		opts: { status?: number; body?: string; code?: string; cause?: unknown; rejectedBeforeMutation?: boolean } = {},
 	) {
 		super(message, { cause: opts.cause });
 		this.name = "AuthBrokerError";
 		this.status = opts.status;
 		this.body = opts.body;
+		this.code = opts.code;
 		this.rejectedBeforeMutation = opts.rejectedBeforeMutation ?? false;
 	}
 }
@@ -120,6 +122,18 @@ function parseBrokerErrorDetail(text: string): string | undefined {
 		}
 	} catch {
 		// Non-JSON error bodies keep only the status line.
+	}
+	return undefined;
+}
+
+function parseBrokerErrorCode(text: string): string | undefined {
+	try {
+		const parsed: unknown = JSON.parse(text);
+		if (typeof parsed === "object" && parsed !== null && "code" in parsed && typeof parsed.code === "string") {
+			return parsed.code;
+		}
+	} catch {
+		// Non-JSON error bodies carry no machine-readable code.
 	}
 	return undefined;
 }
@@ -561,8 +575,9 @@ export class AuthBrokerClient {
 						{
 							status: response.status,
 							body: text,
+							code: parseBrokerErrorCode(text),
 							// A previous lost response may already have mutated broker state.
-							rejectedBeforeMutation: attempt === 0 && response.status === 401,
+							rejectedBeforeMutation: attempt === 0 && response.status >= 400 && response.status < 500,
 						},
 					);
 				}

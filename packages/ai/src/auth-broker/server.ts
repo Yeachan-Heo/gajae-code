@@ -354,7 +354,10 @@ function buildSnapshot(
 /** Reject writes addressed to a broker-local fallback scope in a shared database. */
 function rejectBrokerLocalProviderWrite(storage: AuthStorage, provider: string): Response | undefined {
 	if (!storage.isBrokerLocalOnlyProvider(provider)) return undefined;
-	return json(400, { error: "Provider is stored locally by a hybrid client and cannot be served by the auth-broker" });
+	return json(400, {
+		error: "Provider is stored locally by a hybrid client and cannot be served by the auth-broker",
+		code: "provider_unserved",
+	});
 }
 
 /** Build the payload-free credential inventory projection for the metadata route. */
@@ -364,7 +367,7 @@ function rejectLocalInferenceBrokerWrite(
 ): Response | undefined {
 	for (const credential of credentials) {
 		const error = brokerLocalInferenceCredentialError(provider, credential);
-		if (error) return json(400, { error });
+		if (error) return json(400, { error, code: "local_inference_restricted" });
 	}
 	return undefined;
 }

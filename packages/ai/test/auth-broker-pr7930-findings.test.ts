@@ -1388,4 +1388,46 @@ describe("PR 7930 public routing regressions", () => {
 			nonPersistent.close();
 		}
 	});
+
+	test("R23 proven-unserved broker response stores the login locally without an unresolved intent", async () => {
+		const pausedStore = new SqliteAuthCredentialStore(new Database(":memory:"));
+		const pausedStorage = new AuthStorage(pausedStore);
+		const pausedServer = startAuthBroker({
+			storage: pausedStorage,
+			bind: "127.0.0.1:0",
+			bearerTokens: ["token"],
+			disableRefresher: true,
+		});
+		const pausedClient = new AuthBrokerClient({ url: pausedServer.url, token: "token" });
+		const pausedRemote = new RemoteAuthCredentialStore({ client: pausedClient, streamSnapshots: false });
+		try {
+			await pausedRemote.refreshSnapshot();
+			pausedStore.markBrokerLocalProvider("tenant", "paused-provider");
+			const provider = "tenant:paused-provider";
+			const store = new HybridAuthCredentialStore({
+				broker: pausedRemote,
+				local,
+				brokerAuthority: AUTHORITY,
+			});
+			const rows = await store.upsertAuthCredentialRemote(provider, credential);
+			expect(rows.map(row => row.credential)).toEqual([credential]);
+			expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([provider]);
+			expect(local.listFallbackIntents(AUTHORITY)).toEqual([]);
+			expect(store.listAuthCredentials(provider).map(row => row.credential)).toEqual([credential]);
+		} finally {
+			pausedRemote.close();
+			await pausedServer.close();
+			pausedStorage.close();
+		}
+	});
+
+	test("R23 deterministic local-inference denial releases its upload intent", async () => {
+		const loopbackKey = { type: "api_key" as const, key: "local-inference", origin: "http://127.0.0.1:8000" };
+		await expect(hybrid().upsertAuthCredentialRemote("vllm", loopbackKey)).rejects.toThrow(
+			"Loopback vllm API keys stay in client-local storage",
+		);
+		expect(local.listFallbackIntents(AUTHORITY)).toEqual([]);
+		expect(local.listBrokerLocalProviders(AUTHORITY)).toEqual([]);
+		await hybrid().waitForReady?.();
+	});
 });

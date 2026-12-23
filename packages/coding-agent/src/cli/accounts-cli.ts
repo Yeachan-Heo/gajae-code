@@ -333,8 +333,12 @@ async function runPin(
 			credentialStoreIdentity,
 		});
 		if (flags.json) writeJson({ ok: true, provider, selector: canonicalSelector });
-		else writeText([`Pinned ${provider} to ${canonicalSelector}.`]);
+		else writeText([`Pinned ${provider} to ${safeSelectorText(canonicalSelector)}.`]);
 	});
+}
+
+function safeSelectorText(value: string): string {
+	return /[\u0000-\u001f\u007f-\u009f]/u.test(value) ? JSON.stringify(value) : value;
 }
 
 /**
@@ -559,7 +563,12 @@ async function runLogout(providerArg: string | undefined, flags: AccountsCommand
 		if (selected.length !== 1 && !flags.all) throwLogoutResolutionError(provider, flags.account, targets);
 		if (selected.length === 0) throwLogoutResolutionError(provider, flags.account, targets);
 		const settings = await Settings.init();
-		await clearPersistentPinForRemovedRows(
+		const rawPreviousPins = settings.get("auth.credentialPins");
+		const previousPinRecord = asRecord(rawPreviousPins);
+		const previousPin =
+			previousPinRecord && typeof previousPinRecord[provider] === "string" ? previousPinRecord[provider] : undefined;
+		const previousPinStoreIdentity = settings.get("auth.credentialPinStoreIdentity");
+		const pinCleared = await clearPersistentPinForRemovedRows(
 			settings,
 			provider,
 			inventory,
@@ -568,23 +577,50 @@ async function runLogout(providerArg: string | undefined, flags: AccountsCommand
 				activeStoreIdentity: storage.credentialStoreIdentity ?? startupAuth.credentialStoreIdentity,
 			},
 		);
-		const result = storage.removeAuthCredentialsHard(
-			provider,
-			selected.map(candidate => candidate.target),
-		);
-		if (result.kind !== "removed") {
-			throw new AccountsCommandError(
-				`Account inventory changed before logout; no credentials were removed. Retry and choose from current candidates (ids: ${result.currentIds.join(", ") || "none"}).`,
+		try {
+			const result = storage.removeAuthCredentialsHard(
+				provider,
+				selected.map(candidate => candidate.target),
 			);
+			if (result.kind !== "removed") {
+				throw new AccountsCommandError(
+					`Account inventory changed before logout; no credentials were removed. Retry and choose from current candidates (ids: ${result.currentIds.join(", ") || "none"}).`,
+				);
+			}
+			if (flags.json) writeJson({ ok: true, provider, removedIds: [...result.ids] });
+			else
+				writeText([
+					`Removed ${result.ids.length} stored credential${result.ids.length === 1 ? "" : "s"} from ${provider}.`,
+				]);
+		} catch (error) {
+			if (pinCleared) {
+				await restorePersistentPin(settings, provider, previousPin, previousPinStoreIdentity);
+			}
+			throw error;
 		}
-		if (flags.json) writeJson({ ok: true, provider, removedIds: [...result.ids] });
-		else
-			writeText([
-				`Removed ${result.ids.length} stored credential${result.ids.length === 1 ? "" : "s"} from ${provider}.`,
-			]);
 	} finally {
 		storage.close();
 	}
+}
+
+async function restorePersistentPin(
+	settings: Settings,
+	provider: string,
+	previousPin: string | undefined,
+	previousStoreIdentity: string | undefined,
+): Promise<void> {
+	await settings.commitAtomicBatchWithCurrent(current => {
+		const pins = pinsFromCurrent(current);
+		if (previousPin === undefined) delete pins[provider];
+		else pins[provider] = previousPin;
+		const patches: SettingsAtomicPatch[] = [{ path: "auth.credentialPins", op: "set", value: pins }];
+		if (previousStoreIdentity === undefined) {
+			patches.push({ path: "auth.credentialPinStoreIdentity", op: "unset" });
+		} else {
+			patches.push({ path: "auth.credentialPinStoreIdentity", op: "set", value: previousStoreIdentity });
+		}
+		return patches;
+	});
 }
 
 function writeJsonFailure(error: unknown): void {

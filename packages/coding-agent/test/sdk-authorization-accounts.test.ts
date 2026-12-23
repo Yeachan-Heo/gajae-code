@@ -369,7 +369,7 @@ describe("SDK secure-local account and import controls", () => {
 		expect(warning).toHaveBeenCalledWith("SDK account removed but settings cleanup failed");
 	});
 
-	it("reports a deletion conflict after clearing the pin and allows a fresh attempt", async () => {
+	it("reports a deletion conflict, preserves the pin, and allows a fresh attempt", async () => {
 		const email = "concurrent@example.com";
 		await auth.set("anthropic", oauth(email, "initial-access"));
 		const [account] = accounts(await controls.execute("auth.accounts.list", { provider: "anthropic" }));
@@ -386,7 +386,7 @@ describe("SDK secure-local account and import controls", () => {
 			await expect(controls.execute("auth.accounts.remove", input)).rejects.toThrow(
 				"Authorization operation failed",
 			);
-			expect(session.settings.get("auth.credentialPins")).toEqual({});
+			expect(session.settings.get("auth.credentialPins")).toEqual({ anthropic: `email:${email}` });
 			expect(other.listAuthCredentials("anthropic")).toMatchObject([
 				{ id: Number(account.id), credential: { access: "updated-access" } },
 			]);

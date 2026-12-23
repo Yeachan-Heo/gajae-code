@@ -157,12 +157,37 @@ describe("R11 persistent pins and SDK hybrid account IDs", () => {
 	});
 
 	test("R12 F4 CLI logout retains fallback rows while revocation is pending", async () => {
+		expect(await pin("fallback@example.com")).toMatchObject({ ok: true });
 		vi.spyOn(RemoteAuthCredentialStore.prototype, "disableCredentialsById").mockRejectedValue(
 			new Error("broker unavailable"),
 		);
 		local.writePendingRevocation(authority, "anthropic", 12345);
 		expect(await pin("fallback@example.com", true)).toMatchObject({ ok: false });
 		expect(local.listAuthCredentials(`${authority}:anthropic`)).toHaveLength(1);
+		const settings = await Settings.init();
+		try {
+			expect(settings.get("auth.credentialPins")).toMatchObject({ anthropic: "email:fallback@example.com" });
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("R23 pin refuses a fallback organization identity with terminal controls", async () => {
+		const {
+			email: _email,
+			accountId: _accountId,
+			...controlledOauth
+		} = oauth("fallback@example.com", "org-\u001b[31mred");
+		local.replaceAuthCredentialsForProvider(`${authority}:anthropic`, [controlledOauth]);
+		const result = await pin("org:org-\u001b[31mred");
+		expect(result).toMatchObject({ ok: false });
+		expect(result.error?.message).toContain("no unique portable identity");
+		const settings = await Settings.init();
+		try {
+			expect(settings.get("auth.credentialPins")).toEqual({});
+		} finally {
+			await settings.close();
+		}
 	});
 
 	test("R12 F4 CLI logout retains fallback rows with an unresolved intent", async () => {

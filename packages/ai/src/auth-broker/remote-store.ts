@@ -185,12 +185,19 @@ function emptySnapshot(): SnapshotResponse {
 /** Only emitted when the entire store operation has not mutated broker state. */
 export class AuthBrokerMutationRejectedError extends AuthBrokerError {}
 
-async function rejectBeforeMutation<T>(request: Promise<T>): Promise<T> {
+async function rejectBeforeMutation<T>(request: Promise<T>, provider: string): Promise<T> {
 	try {
 		return await request;
 	} catch (error) {
+		if (error instanceof AuthBrokerError && error.code === "provider_unserved") {
+			throw new AuthBrokerUnservedProviderError(provider);
+		}
 		if (error instanceof AuthBrokerError && error.rejectedBeforeMutation) {
-			throw new AuthBrokerMutationRejectedError(error.message, { status: error.status, cause: error });
+			throw new AuthBrokerMutationRejectedError(error.message, {
+				status: error.status,
+				code: error.code,
+				cause: error,
+			});
 		}
 		throw error;
 	}
@@ -1110,7 +1117,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	async upsertAuthCredentialRemote(provider: string, credential: AuthCredential): Promise<StoredAuthCredential[]> {
 		this.#assertNoLoopbackLocalInferenceWrite(provider, [credential]);
 		const requestEpoch = this.#epoch;
-		const response = await rejectBeforeMutation(this.#client.uploadCredential(provider, credential));
+		const response = await rejectBeforeMutation(this.#client.uploadCredential(provider, credential), provider);
 		await this.refreshSnapshot();
 		await this.#confirmServed(provider, response.entries, [credential], requestEpoch, response.epoch);
 		return this.listAuthCredentials(provider);
@@ -1127,7 +1134,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			reason,
 			entries: uploadedEntries,
 			epoch: receiptEpoch,
-		} = await rejectBeforeMutation(this.#client.uploadCredentialIfAbsent(provider, credential));
+		} = await rejectBeforeMutation(this.#client.uploadCredentialIfAbsent(provider, credential), provider);
 		await this.refreshSnapshot();
 		// A skipped row can disappear between upload and readback. It is never our insertion.
 		if (inserted) await this.#confirmServed(provider, uploadedEntries, [credential], requestEpoch, receiptEpoch);
@@ -1142,7 +1149,10 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		const requestEpoch = this.#epoch;
 		let response: CredentialIfAbsentUploadResponse;
 		try {
-			response = await rejectBeforeMutation(this.#client.uploadCredentialIfProviderEmpty(provider, credential));
+			response = await rejectBeforeMutation(
+				this.#client.uploadCredentialIfProviderEmpty(provider, credential),
+				provider,
+			);
 		} catch (error) {
 			// An older broker has no such route; never fall back to the identity-updating if-absent path.
 			if (error instanceof AuthBrokerError && error.status === 404) throw new CredentialImportUnsupportedError();
@@ -1175,7 +1185,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		let uploaded: readonly AuthCredentialSnapshotEntry[] | undefined;
 		let receiptEpoch: string | undefined;
 		try {
-			const response = await rejectBeforeMutation(this.#client.replaceCredentials(provider, credentials));
+			const response = await rejectBeforeMutation(this.#client.replaceCredentials(provider, credentials), provider);
 			// Legacy brokers commit replacement but acknowledge with `{ok:true}` and no receipt.
 			if ("entries" in response) {
 				uploaded = response.entries;
@@ -1205,7 +1215,9 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	#assertNoLoopbackLocalInferenceWrite(provider: string, credentials: readonly AuthCredential[]): void {
 		for (const credential of credentials) {
 			const error = brokerLocalInferenceCredentialError(provider, credential);
-			if (error) throw new Error(error);
+			// This guard rejects before any HTTP mutation is dispatched, so an owning
+			// hybrid store may safely release its upload intent.
+			if (error) throw new AuthBrokerMutationRejectedError(error);
 		}
 	}
 

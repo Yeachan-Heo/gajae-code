@@ -10140,7 +10140,6 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	#readInventory(provider: string | undefined, includeLoginState: boolean): CredentialInventoryRecord[] {
-
 		const rows =
 			provider === undefined
 				? (this.#listAllStmt.all() as AuthRow[])
