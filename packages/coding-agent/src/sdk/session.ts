@@ -2746,6 +2746,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const settingsProfileAliasIntent: { aliasIntent: "preset-equivalent" } | undefined = inheritedProfileOwnsDefault
 			? { aliasIntent: "preset-equivalent" }
 			: undefined;
+		// Commit generation the pre-extension model resolution started under. Capture it before the
+		// catalog snapshot below: a provider commit queued while the catalog is read or extensions load
+		// moves the configuration beneath the selection, so a fallback picked afterwards was never
+		// selected against the configuration this startup began with.
+		const preExtensionCommitGeneration = modelRegistry.savedModelCommitGeneration;
 		const allowedModels = await logger.time("resolveAllowedModels", () =>
 			resolveAllowedModels(modelRegistry, settings, modelMatchPreferences, credentialSessionId),
 		);
@@ -2822,10 +2827,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// instead of failing closed.
 		let provisionalRecoveryModel: { provider: string; id: string } | undefined;
 		let provisionalRecoveryCommitGeneration: number | undefined;
-		// Commit generation the pre-extension model resolution started under. A commit that lands while
-		// extensions load moves the catalog beneath it, so a fallback a late recovery picks afterwards
-		// was never selected against the configuration this startup began with.
-		const preExtensionCommitGeneration = modelRegistry.savedModelCommitGeneration;
 		// Late recovery accepted a fallback other than the provisional one after a commit landed. It was
 		// not selected before the configuration moved, so the final guard fails closed instead of
 		// admitting a model the saved transcript never named.

@@ -3412,6 +3412,35 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(error.message).toContain("Model fixture-commit/missing-model is no longer available");
 		});
 
+		test("a commit pending after the unreserved catalog read rejects a stale settings fallback", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using hosts = recordHosts(() => [commitModel]);
+			await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+			const written = Promise.withResolvers<void>();
+			let commit: Promise<void> | undefined;
+			const settings = Settings.isolated({ modelRoles: { default: `fixture-commit/${commitModel}` } });
+			const getModelRole = settings.getModelRole.bind(settings);
+			// The unreserved path snapshots the available catalog before it reads the default role.
+			// Queue a provider-setup commit there and hold its reload on the config write.
+			using _role = vi.spyOn(settings, "getModelRole").mockImplementation(role => {
+				const value = getModelRole(role);
+				if (!commit) {
+					commit = modelRegistry.refresh("offline", commitScope, written.promise);
+					hosts.held = true;
+				}
+				return value;
+			});
+			const error = await startupError(
+				sharedRegistrySessionOptions(commitSession("fixture-commit/missing-model"), settings),
+			);
+			expect(error.message).toContain("Model fixture-commit/missing-model is no longer available");
+			expect(commit).toBeDefined();
+			writeProviders({ "fixture-commit": NEW });
+			written.resolve();
+			await commit;
+			expect(hosts.afterHold).toEqual([]);
+		});
+
 		test("a commit before selection rejects a fallback outside the saved chain", async () => {
 			await seedProviders({ "fixture-commit": OLD });
 			using hosts = recordHosts(() => ["other-model"]);
