@@ -71,8 +71,27 @@ if (mode === "orphan") {
 	}
 	const appendedIds: string[] = [];
 	let failure: { name: string; message: string } | null = null;
+	const otherLane = lane === "0" ? "1" : "0";
+	const peerFailure = () => {
+		const peerAborted = path.join(root, `aborted-${otherLane}`);
+		return fs.existsSync(peerAborted) ? fs.readFileSync(peerAborted, "utf8") : undefined;
+	};
+	const waitForPeer = async (name: string): Promise<void> => {
+		const file = path.join(root, name);
+		const deadline = Date.now() + 20000;
+		while (!fs.existsSync(file)) {
+			const peer = peerFailure();
+			if (peer !== undefined) throw new Error(`Peer writer failed: ${peer}`);
+			if (Date.now() > deadline) throw new Error(`Fixture round barrier timeout: ${name}`);
+			await Bun.sleep(1);
+		}
+	};
 	try {
 		for (let i = 0; i < 20; i++) {
+			// Both same-scope writers reach each round together so their receipts
+			// overlap deterministically instead of depending on sleep timing.
+			await Bun.write(path.join(root, `round-${lane}-${i}-ready`), "");
+			await waitForPeer(`round-${otherLane}-${i}-ready`);
 			const modeId = manager.appendModeChange("goal", {
 				goal: {
 					id: `goal-${lane}`,
@@ -88,7 +107,8 @@ if (mode === "orphan") {
 			const reply = makeAssistantMessage();
 			reply.content[0].text = `reply-${lane}-${i}`;
 			appendedIds.push(manager.appendMessage(reply));
-			await Bun.sleep(1);
+			await Bun.write(path.join(root, `round-${lane}-${i}-done`), "");
+			await waitForPeer(`round-${otherLane}-${i}-done`);
 		}
 		await manager.flush();
 	} catch (error) {
@@ -96,6 +116,7 @@ if (mode === "orphan") {
 			error instanceof Error
 				? { name: error.name, message: error.message }
 				: { name: "unknown", message: String(error) };
+		await Bun.write(path.join(root, `aborted-${lane}`), failure ? `${failure.name}: ${failure.message}` : "unknown");
 	}
 	const file = manager.getSessionFile()!;
 	const expected = manager.captureState().managedPersistExpectedIdentity;
