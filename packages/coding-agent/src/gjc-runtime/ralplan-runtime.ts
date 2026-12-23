@@ -2361,6 +2361,165 @@ async function readReviewPlannerBindingSidecar(filePath: string): Promise<Ralpla
 	}
 }
 
+function sameReviewPlannerBinding(left: RalplanReviewPlannerBinding, right: RalplanReviewPlannerBinding): boolean {
+	return (
+		left.stage === right.stage &&
+		left.stage_n === right.stage_n &&
+		left.path === right.path &&
+		left.sha256 === right.sha256
+	);
+}
+
+function indexHasReviewPlannerBinding(indexText: string | undefined, binding: RalplanReviewPlannerBinding): boolean {
+	if (indexText === undefined) return false;
+	for (const line of indexText.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		let row: unknown;
+		try {
+			row = JSON.parse(trimmed);
+		} catch {
+			continue;
+		}
+		if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+		const record = row as Record<string, unknown>;
+		if (record.stage !== binding.stage || record.stage_n !== binding.stage_n) continue;
+		const rowBinding = parseReviewPlannerBinding({
+			stage: record.stage,
+			stage_n: record.stage_n,
+			path: record.path,
+			sha256: record.sha256,
+		});
+		if (rowBinding && sameReviewPlannerBinding(rowBinding, binding)) return true;
+	}
+	return false;
+}
+
+async function plannerArtifactMatchesBinding(runDir: string, binding: RalplanReviewPlannerBinding): Promise<boolean> {
+	const candidate = path.isAbsolute(binding.path) ? binding.path : path.resolve(runDir, binding.path);
+	try {
+		const [runReal, artifactReal] = await Promise.all([fs.realpath(runDir), fs.realpath(candidate)]);
+		const relative = path.relative(runReal, artifactReal);
+		if (relative.startsWith("..") || path.isAbsolute(relative)) return false;
+		const stat = await fs.stat(artifactReal);
+		if (!stat.isFile()) return false;
+		const digest = createHash("sha256")
+			.update(await fs.readFile(artifactReal))
+			.digest("hex");
+		return digest === binding.sha256;
+	} catch {
+		return false;
+	}
+}
+
+/** Derive the latest Planner binding only when the indexed artifact still matches it. */
+async function validatedReviewPlannerBinding(
+	cwd: string,
+	sessionId: string,
+	runId: string,
+	indexText: string | undefined,
+): Promise<RalplanReviewPlannerBinding | undefined> {
+	const binding = latestPlannerBindingFromIndex(indexText);
+	if (!binding || !indexHasReviewPlannerBinding(indexText, binding)) return undefined;
+	const runDir = path.join(sessionPlansDir(cwd, sessionId), "ralplan", runId);
+	if (!(await plannerArtifactMatchesBinding(runDir, binding))) return undefined;
+	return binding;
+}
+
+/** Prefer a verified sidecar binding, falling back to the validated indexed Planner artifact. */
+async function resolveRepairReviewPlannerBinding(
+	cwd: string,
+	sessionId: string,
+	runId: string,
+	stage: RalplanStage,
+	stageN: number,
+	indexText: string | undefined,
+	fallback: RalplanReviewPlannerBinding | undefined,
+): Promise<RalplanReviewPlannerBinding | undefined> {
+	const runDir = path.join(sessionPlansDir(cwd, sessionId), "ralplan", runId);
+	const sidecar = await readReviewPlannerBindingSidecar(reviewPlannerBindingSidecarPath(runDir, stage, stageN));
+	if (
+		sidecar &&
+		indexHasReviewPlannerBinding(indexText, sidecar) &&
+		(await plannerArtifactMatchesBinding(runDir, sidecar))
+	) {
+		return sidecar;
+	}
+	return fallback;
+}
+
+/** Fill an indexed legacy review row's Planner binding without rewriting its existing receipt. */
+async function persistIndexedReviewPlannerBinding(
+	cwd: string,
+	resolved: Pick<ResolvedArtifactArgs, "sessionId" | "runId" | "stage" | "stageN">,
+	existing: ExistingStageArtifact,
+	binding: RalplanReviewPlannerBinding,
+): Promise<void> {
+	const runDir = path.join(sessionPlansDir(cwd, resolved.sessionId), "ralplan", resolved.runId);
+	await writeArtifact(
+		reviewPlannerBindingSidecarPath(runDir, resolved.stage, resolved.stageN),
+		`${JSON.stringify(binding)}\n`,
+		{
+			cwd,
+			audit: {
+				category: "artifact",
+				verb: "write",
+				owner: "gjc-runtime",
+				skill: "ralplan",
+				sessionId: resolved.sessionId,
+			},
+		},
+	);
+	await appendRalplanIndexIdempotent(
+		path.join(runDir, "index.jsonl"),
+		{
+			stage: resolved.stage,
+			stage_n: resolved.stageN,
+			path: existing.path,
+			created_at: existing.createdAt,
+			sha256: existing.sha256,
+			planner_receipt: binding,
+		},
+		{
+			cwd,
+			audit: {
+				category: "ledger",
+				verb: "append",
+				owner: "gjc-runtime",
+				skill: "ralplan",
+				sessionId: resolved.sessionId,
+			},
+			equals: (candidate, existingRow) => {
+				if (
+					!candidate ||
+					typeof candidate !== "object" ||
+					Array.isArray(candidate) ||
+					!existingRow ||
+					typeof existingRow !== "object" ||
+					Array.isArray(existingRow)
+				)
+					return false;
+				const candidateRecord = candidate as Record<string, unknown>;
+				const existingRecord = existingRow as Record<string, unknown>;
+				if (
+					candidateRecord.stage !== existingRecord.stage ||
+					candidateRecord.stage_n !== existingRecord.stage_n ||
+					candidateRecord.path !== existingRecord.path ||
+					candidateRecord.sha256 !== existingRecord.sha256
+				)
+					return false;
+				const candidateBinding = parseReviewPlannerBinding(candidateRecord.planner_receipt);
+				const existingBinding = parseReviewPlannerBinding(existingRecord.planner_receipt);
+				return (
+					candidateBinding !== undefined &&
+					existingBinding !== undefined &&
+					sameReviewPlannerBinding(candidateBinding, existingBinding)
+				);
+			},
+		},
+	);
+}
+
 async function persistArtifact(
 	resolved: ResolvedArtifactArgs,
 	cwd: string,
@@ -2454,6 +2613,7 @@ interface ExistingStageArtifact {
 	sha256: string;
 	createdAt: string;
 	autoHandoff?: RalplanAutoHandoffResolution;
+	plannerReceipt?: RalplanReviewPlannerBinding;
 }
 
 function parseRalplanFinalAdmission(value: unknown): RalplanAutoHandoffResolution | undefined {
@@ -2522,6 +2682,7 @@ function findExistingStageArtifact(
 			sha256: record.sha256,
 			createdAt: typeof record.created_at === "string" ? record.created_at : "",
 			...(stage === "final" ? { autoHandoff: parseRalplanFinalAdmission(record.auto_handoff) } : {}),
+			...(isReviewLaneStage(stage) ? { plannerReceipt: parseReviewPlannerBinding(record.planner_receipt) } : {}),
 		};
 	}
 	return match;
@@ -3059,7 +3220,7 @@ async function writeResolvedArtifact(
 	// read can slip between gate evaluation and persistence.
 	const indexLoad = await loadRalplanIndexForCap(persistCwd, resolved.sessionId, resolved.runId);
 	const reviewPlannerBinding = isReviewLaneStage(resolved.stage)
-		? latestPlannerBindingFromIndex(indexLoad.rawText)
+		? await validatedReviewPlannerBinding(persistCwd, resolved.sessionId, resolved.runId, indexLoad.rawText)
 		: undefined;
 
 	// Disposition stage: fail-closed parse/normalize with authoritative receipts (#2902).
@@ -3075,7 +3236,7 @@ async function writeResolvedArtifact(
 	// Duplicate-write guard: a second `--write` for the same (stage, stage_n) must not
 	// silently clobber the artifact or append a duplicate ledger row. Classify before any
 	// state mutation so a conflict never regresses run-state phase.
-	const existingArtifact = findExistingStageArtifact(indexLoad.rawText, resolved.stage, resolved.stageN);
+	let existingArtifact = findExistingStageArtifact(indexLoad.rawText, resolved.stage, resolved.stageN);
 	if (existingArtifact) {
 		if (existingArtifact.sha256 !== sha256) {
 			throw new RalplanCommandError(
@@ -3125,6 +3286,15 @@ async function writeResolvedArtifact(
 				);
 			}
 		} else if (canRepairArtifactRetry(mode, resolved)) {
+			if (
+				isReviewLaneStage(resolved.stage) &&
+				reviewPlannerBinding &&
+				resolved.stageN >= reviewPlannerBinding.stage_n &&
+				!existingArtifact.plannerReceipt
+			) {
+				await persistIndexedReviewPlannerBinding(persistCwd, resolved, existingArtifact, reviewPlannerBinding);
+				existingArtifact = { ...existingArtifact, plannerReceipt: reviewPlannerBinding };
+			}
 			await repairStageProjection(persistCwd, resolved, mode, sha256);
 		}
 		const appliedLaneVerdict =
@@ -3178,12 +3348,16 @@ async function writeResolvedArtifact(
 			onDiskArtifact,
 			recoveryFinalAdmission,
 			isReviewLaneStage(resolved.stage)
-				? await readReviewPlannerBindingSidecar(
-						reviewPlannerBindingSidecarPath(
-							path.join(sessionPlansDir(persistCwd, resolved.sessionId), "ralplan", resolved.runId),
-							resolved.stage,
-							resolved.stageN,
-						),
+				? await resolveRepairReviewPlannerBinding(
+						persistCwd,
+						resolved.sessionId,
+						resolved.runId,
+						resolved.stage,
+						resolved.stageN,
+						indexLoad.rawText,
+						reviewPlannerBinding && resolved.stageN >= reviewPlannerBinding.stage_n
+							? reviewPlannerBinding
+							: undefined,
 					)
 				: undefined,
 		);

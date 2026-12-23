@@ -24,6 +24,7 @@ import { confinedGlob } from "./confine-walk";
 import { applyListLimit } from "./list-limit";
 import { formatFullOutputReference, type OutputMeta } from "./output-meta";
 import {
+	assertLocalOnlyReadPaths,
 	assertRealpathInsideActiveWorkspace,
 	formatPathRelativeToCwd,
 	getActiveWorkspaceConfinement,
@@ -173,8 +174,11 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 
 		return untilAborted(signal, async () => {
 			const formatScopePath = (targetPath: string): string => formatPathRelativeToCwd(targetPath, this.session.cwd);
+			const fetchEnabled = this.session.settings.get("fetch.enabled");
+			assertLocalOnlyReadPaths(paths, fetchEnabled);
 			validateFindPathInputs(paths);
 			const rawPatterns = paths.map(normalizeFindPathInput);
+			assertLocalOnlyReadPaths(rawPatterns, fetchEnabled);
 			const internalRouter = InternalUrlRouter.instance();
 			const normalizedPatterns: string[] = [];
 			for (const rawPattern of rawPatterns) {
@@ -197,6 +201,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				}
 				normalizedPatterns.push(resource.sourcePath);
 			}
+			assertLocalOnlyReadPaths(normalizedPatterns, fetchEnabled);
 			if (normalizedPatterns.some(pattern => pattern.length === 0)) {
 				throw new ToolError("`paths` must contain non-empty globs or paths");
 			}

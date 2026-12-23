@@ -25,6 +25,7 @@ import { renderGroupedFileTree } from "./grouped-file-tree";
 import { formatMatchLine } from "./match-line-format";
 import { formatFullOutputReference, type OutputMeta } from "./output-meta";
 import {
+	assertLocalOnlyReadPaths,
 	assertRealpathInsideActiveWorkspace,
 	getActiveWorkspaceConfinement,
 	resolveReadPath,
@@ -285,6 +286,7 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 		// Recurring real-world failure mode: models omit `paths` for repo-wide
 		// searches. Default to the working directory instead of failing the call.
 		const paths = params.paths ?? ["."];
+		assertLocalOnlyReadPaths(paths, this.session.settings.get("fetch.enabled"));
 		const requestedTimeoutMs = timeout != null ? Math.round(timeout * 1000) : DEFAULT_SEARCH_TIMEOUT_MS;
 		const timeoutMs = Math.min(MAX_SEARCH_TIMEOUT_MS, Math.max(MIN_SEARCH_TIMEOUT_MS, requestedTimeoutMs));
 		const deadlineAt = Date.now() + timeoutMs;

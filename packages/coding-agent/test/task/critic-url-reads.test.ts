@@ -12,6 +12,8 @@ import { getBundledAgent } from "../../src/task/agents";
 import * as executorModule from "../../src/task/executor";
 import type { AgentDefinition } from "../../src/task/types";
 import type { ToolSession } from "../../src/tools";
+import { AstGrepTool } from "../../src/tools/ast-grep";
+import { FindTool } from "../../src/tools/find";
 import { resetForTests as resetGithubCacheForTests } from "../../src/tools/github-cache";
 import { isNetworkSharePath } from "../../src/tools/path-utils";
 import { ReadTool } from "../../src/tools/read";
@@ -138,14 +140,33 @@ describe("task agent URL-read policy", () => {
 		expect(localhostUrl.content.some(block => block.type === "text" && block.text.includes("local evidence"))).toBe(
 			true,
 		);
-		for (const target of [
+		const blockedReadTargets = [
 			"file://attacker.example/share/probe.txt",
 			"file://user@attacker.example/share/probe.txt",
 			"\\\\attacker.example\\share\\probe.txt",
 			"@\\\\attacker.example\\share\\probe.txt",
-			"//attacker.example/share/probe.txt",
-		]) {
+			...(process.platform === "win32" ? ["//attacker.example/share/probe.txt"] : []),
+		];
+		for (const target of blockedReadTargets) {
 			await expect(readTool.execute(`read-${target}`, { path: target })).rejects.toThrow(
+				"URL reads are disabled by settings. Only local file reads are allowed.",
+			);
+		}
+		const findTool = new FindTool(session);
+		const astGrepTool = new AstGrepTool(session);
+		const blockedToolPaths = [
+			"\\\\attacker.example\\share\\**\\*.ts",
+			"\\\\?\\UNC\\attacker.example\\share\\**\\*.ts",
+			"//?/UNC/attacker.example/share/**/*.ts",
+		];
+		for (const target of blockedToolPaths) {
+			await expect(findTool.execute(`find-${target}`, { paths: [target] })).rejects.toThrow(
+				"URL reads are disabled by settings. Only local file reads are allowed.",
+			);
+			await expect(
+				new SearchTool(session).execute(`search-${target}`, { pattern: "policy", paths: [target] }),
+			).rejects.toThrow("URL reads are disabled by settings. Only local file reads are allowed.");
+			await expect(astGrepTool.execute(`ast-grep-${target}`, { pat: "x", paths: [target] })).rejects.toThrow(
 				"URL reads are disabled by settings. Only local file reads are allowed.",
 			);
 		}
@@ -214,12 +235,16 @@ describe("task agent URL-read policy", () => {
 describe("local-only path guard", () => {
 	it.each([
 		"\\\\server\\share\\plan.md",
-		"//server/share/plan.md",
 		"@\\\\server\\share\\plan.md",
 		"\\\\?\\UNC\\server\\share\\plan.md",
 		"//?/UNC/server/share/plan.md",
 	])("rejects UNC/network share target %s", target => {
 		expect(isNetworkSharePath(target)).toBe(true);
+	});
+
+	it("classifies plain leading // according to platform", () => {
+		expect(isNetworkSharePath("//server/share/plan.md")).toBe(process.platform === "win32");
+		expect(isNetworkSharePath("//tmp/file")).toBe(process.platform === "win32");
 	});
 
 	it.each([

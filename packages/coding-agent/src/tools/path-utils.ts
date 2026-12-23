@@ -395,13 +395,39 @@ export function hasNonLocalFileUrlAuthority(filePath: string): boolean {
 
 /** Whether a path names a UNC/network-share target (including extended and `@`-shorthand forms). */
 export function isNetworkSharePath(filePath: string): boolean {
-	const normalized = (filePath.startsWith("@") ? filePath.slice(1) : filePath).replace(/\//g, "\\");
-	if (!normalized.startsWith("\\\\")) return false;
-	// Extended namespaces: `\\?\UNC\...` is a network share, while `\\?\X:\...`
-	// addresses a local drive and is allowed under a local-only policy.
-	if (/^\\\\\?\\UNC\\/i.test(normalized)) return true;
-	if (/^\\\\\?\\[A-Za-z]:/.test(normalized)) return false;
-	return true;
+	const stripped = filePath.startsWith("@") ? filePath.slice(1) : filePath;
+	// Extended namespaces are recognized with either separator style on every
+	// platform: `\\?\\UNC\...` and `//?/UNC/...` are network shares, while
+	// `\\?\\X:\...` / `//?/X:/...` address a local drive.
+	const extended = stripped.replace(/\//g, "\\");
+	if (/^\\\\\?\\UNC\\/i.test(extended)) return true;
+	if (/^\\\\\?\\[A-Za-z]:/.test(extended)) return false;
+	// Backslash-prefixed UNC syntax is never a local POSIX path, so keep rejecting
+	// it across platforms (Windows terminals can still receive it verbatim).
+	if (stripped.startsWith("\\\\")) return true;
+	// POSIX treats a leading `//` as an ordinary local path; only Windows maps it
+	// to a UNC network share.
+	return process.platform === "win32" && stripped.startsWith("//");
+}
+
+/** Whether a raw tool-input path must be refused under a local-only (fetch-disabled) policy. */
+export function isLocalOnlyReadBlockedPath(rawPath: string): boolean {
+	const normalized = normalizePathLikeInput(rawPath);
+	if (normalized.length === 0) return false;
+	if (hasNonLocalFileUrlAuthority(normalized) || isNetworkSharePath(normalized)) return true;
+	// Tools such as find normalize Windows separators to `/`; check that admitted
+	// form too so `\\server\share` cannot slip through as `//server/share` on Windows.
+	return isNetworkSharePath(normalized.replace(/\\/g, "/"));
+}
+
+/** Reject network-share/remote file inputs when URL reads are disabled (local-only policy). */
+export function assertLocalOnlyReadPaths(rawPaths: readonly string[], fetchEnabled: boolean): void {
+	if (fetchEnabled) return;
+	for (const rawPath of rawPaths) {
+		if (isLocalOnlyReadBlockedPath(rawPath)) {
+			throw new ToolError("URL reads are disabled by settings. Only local file reads are allowed.");
+		}
+	}
 }
 
 export function expandTilde(filePath: string, home?: string): string {
@@ -1035,6 +1061,8 @@ export interface ToolScopeResolution {
 export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<ToolScopeResolution> {
 	const { rawPaths: inputs, cwd, internalUrlAction, getArtifactsDir, getAuthorizedArtifactsDirs } = opts;
 	opts.signal?.throwIfAborted();
+	const fetchEnabled = opts.settings?.get("fetch.enabled") ?? true;
+	assertLocalOnlyReadPaths(inputs, fetchEnabled);
 	const rawPaths = inputs.map(normalizePathLikeInput);
 	if (rawPaths.some(rawPath => rawPath.length === 0)) {
 		throw new ToolError("`paths` must contain non-empty paths or globs");
@@ -1068,6 +1096,7 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 		}
 		resolvedPathInputs.push(resource.sourcePath);
 	}
+	assertLocalOnlyReadPaths(resolvedPathInputs, fetchEnabled);
 
 	let missingPaths: string[] = [];
 	let effectivePaths = resolvedPathInputs;

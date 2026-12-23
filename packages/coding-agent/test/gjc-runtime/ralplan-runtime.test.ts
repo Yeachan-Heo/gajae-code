@@ -4169,6 +4169,96 @@ describe("ralplan HUD lane verdict carriage", () => {
 		expect(after?.nextAction.actionClass).toBe("reconcile-intent");
 	});
 
+	it("restores the Planner binding for a replayed legacy indexed review row before a clean join", async () => {
+		const root = await tempDir();
+		const runId = "legacy-indexed-review-join";
+		const planContent = "Fix widget parser.\n\n## Accepted Scope\n- parser/lookahead.ts\n";
+		expect((await writeRalplanArtifact(root, runId, "planner", 1, planContent)).status).toBe(0);
+		const runDir = ralplanRunDir(root, runId);
+		const architectContent = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**";
+		const criticContent = "## Verdict\n**OKAY**";
+		const architectBody = `${architectContent}\n`;
+		const criticBody = `${criticContent}\n`;
+		await fs.writeFile(path.join(runDir, "stage-02-architect.md"), architectBody, "utf-8");
+		await fs.writeFile(path.join(runDir, "stage-03-critic.md"), criticBody, "utf-8");
+		// Base-era review rows recorded stage/path/digest without a Planner binding
+		// or sidecar. Replaying them must persist the verifiable binding the current
+		// review join gate requires.
+		const indexPath = path.join(runDir, "index.jsonl");
+		const baseRows = (await fs.readFile(indexPath, "utf-8"))
+			.trim()
+			.split("\n")
+			.filter(line => line.trim().length > 0);
+		baseRows.push(
+			JSON.stringify({
+				stage: "architect",
+				stage_n: 2,
+				path: ralplanPlanPath(root, runId, "stage-02-architect.md"),
+				created_at: new Date().toISOString(),
+				sha256: createHash("sha256").update(architectBody).digest("hex"),
+			}),
+			JSON.stringify({
+				stage: "critic",
+				stage_n: 3,
+				path: ralplanPlanPath(root, runId, "stage-03-critic.md"),
+				created_at: new Date().toISOString(),
+				sha256: createHash("sha256").update(criticBody).digest("hex"),
+			}),
+		);
+		await fs.writeFile(indexPath, `${baseRows.join("\n")}\n`, "utf-8");
+
+		const architectReplay = await writeRalplanLaneVerdictArtifact(
+			root,
+			runId,
+			"architect",
+			2,
+			architectContent,
+			"CLEAR",
+		);
+		expect(architectReplay.status, architectReplay.stderr).toBe(0);
+		expect(JSON.parse(architectReplay.stdout ?? "{}").deduplicated).toBe(true);
+		const criticReplay = await writeRalplanLaneVerdictArtifact(root, runId, "critic", 3, criticContent, "OKAY");
+		expect(criticReplay.status, criticReplay.stderr).toBe(0);
+		expect(JSON.parse(criticReplay.stdout ?? "{}").deduplicated).toBe(true);
+
+		const projected = await projectLatestRalplanRun({ cwd: root, sessionId: TEST_SESSION_ID });
+		expect(projected?.nextAction.actionClass).toBe("reconcile-intent");
+	});
+
+	it("repairs an unindexed base-era review artifact with an indexed Planner binding and joins cleanly", async () => {
+		const root = await tempDir();
+		const runId = "legacy-orphan-review-join";
+		const planContent = "Fix widget parser.\n\n## Accepted Scope\n- parser/lookahead.ts\n";
+		expect((await writeRalplanArtifact(root, runId, "planner", 1, planContent)).status).toBe(0);
+		const runDir = ralplanRunDir(root, runId);
+		const architectContent = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**";
+		const criticContent = "## Verdict\n**OKAY**";
+		await fs.writeFile(path.join(runDir, "stage-02-architect.md"), `${architectContent}\n`, "utf-8");
+		await fs.writeFile(path.join(runDir, "stage-03-critic.md"), `${criticContent}\n`, "utf-8");
+
+		const architectReplay = await writeRalplanLaneVerdictArtifact(
+			root,
+			runId,
+			"architect",
+			2,
+			architectContent,
+			"CLEAR",
+		);
+		expect(architectReplay.status, architectReplay.stderr).toBe(0);
+		const criticReplay = await writeRalplanLaneVerdictArtifact(root, runId, "critic", 3, criticContent, "OKAY");
+		expect(criticReplay.status, criticReplay.stderr).toBe(0);
+
+		const rows = (await fs.readFile(path.join(runDir, "index.jsonl"), "utf-8"))
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line) as Record<string, unknown>);
+		for (const stage of ["architect", "critic"]) {
+			expect(rows.some(row => row.stage === stage && row.planner_receipt !== undefined)).toBe(true);
+		}
+		const projected = await projectLatestRalplanRun({ cwd: root, sessionId: TEST_SESSION_ID });
+		expect(projected?.nextAction.actionClass).toBe("reconcile-intent");
+	});
+
 	it("composes current-lane pass counts and the latest lane verdict", async () => {
 		const root = await tempDir();
 		const runId = "hud-composition";
