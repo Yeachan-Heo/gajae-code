@@ -6522,6 +6522,15 @@ export class ModelRegistry {
 				fetched: false,
 			};
 		}
+		// A failed non-offline refresh cannot establish current provenance when
+		// the persisted row was rejected: an old-version writer may have restored a
+		// stale snapshot and cleared withdrawal evidence. Fail closed on dynamic
+		// rows instead of retaining previously published IDs in memory. Static and
+		// configured overrides survive the final removal pass.
+		const clearRejectedProvenanceModels =
+			strategy !== "offline" && rejectedPersistedProvenance && !mergeInput.fetched
+				? this.#models.filter(model => model.provider === provider).map(model => model.id)
+				: undefined;
 		if (mergeInput.warning) {
 			const baseUrl = effectiveProviderConfig.baseUrl ?? "";
 			const fields = {
@@ -6553,6 +6562,9 @@ export class ModelRegistry {
 			endpoint,
 			fetched: mergeInput.fetched ?? false,
 			withheldDiscoveredModelIds: mergeInput.withheldModelIds?.filter(id => !admittedIds.has(id)),
+			...(clearRejectedProvenanceModels !== undefined
+				? { clearPublishedModelIds: clearRejectedProvenanceModels }
+				: {}),
 			models: discoveredModels,
 		};
 	}

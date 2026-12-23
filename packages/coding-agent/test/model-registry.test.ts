@@ -13970,6 +13970,72 @@ describe("ModelRegistry", () => {
 			}
 		});
 
+		test("clears stale dynamic models when a failed online refresh follows an old-version cache rewrite", async () => {
+			const staticId = "pinned-static-failed-online-rewrite";
+			configureWithdrawalProvider({ staticModels: [staticId] });
+			let phase: "initial" | "withdrawal" | "fail" = "initial";
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				if (phase === "fail") throw new Error(`network unavailable: ${String(input)}`);
+				if (phase === "initial") return Response.json(modelList([withdrawnId, keptId], []));
+				return Response.json(modelList([keptId], [withdrawnId]));
+			});
+			const reader = createRegistry();
+			let writer: ModelRegistry | undefined;
+			try {
+				await reader.refreshProvider(provider, "online");
+				const withdrawnModel = reader.find(provider, withdrawnId);
+				const keptModel = reader.find(provider, keptId);
+				if (!withdrawnModel || !keptModel) throw new Error("Expected initial discovered models");
+
+				phase = "withdrawal";
+				writer = createRegistry();
+				await writer.refreshProvider(provider, "online");
+				const explicit = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(explicit?.withheldModelIds).toEqual([withdrawnId]);
+				// The reader has not consumed another registry's withdrawal yet.
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+
+				// A still-running base process rewrites its older snapshot without the
+				// nullable withdrawal column under the v2 parser policy.
+				const oldProvenance = configuredDiscoveryProvenance(
+					authStorage.getProviderEvidenceGeneration(provider, apiKey),
+					endpoint,
+					"openai-completions",
+					{ metadataParserPolicy: "advertised-metadata-v2" },
+				);
+				writeModelCache(
+					provider,
+					Date.now(),
+					[withdrawnModel, keptModel],
+					true,
+					explicit?.staticFingerprint ?? "",
+					cacheDbPath,
+					[withdrawnId, keptId],
+					oldProvenance,
+				);
+				const oldRow = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(oldRow?.dynamicModelProvenance).toBe(oldProvenance);
+				expect(oldRow?.withheldModelIds).toBeUndefined();
+
+				phase = "fail";
+				await reader.refreshProvider(provider, "online");
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.find(provider, keptId)).toBeUndefined();
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === withdrawnId)).toBe(
+					false,
+				);
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === keptId)).toBe(false);
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === staticId)).toBe(
+					true,
+				);
+			} finally {
+				await writer?.dispose();
+				await reader.dispose();
+			}
+		});
+
 		test("keeps legacy cache rows without withdrawal evidence distinct from explicit empty lists", async () => {
 			configureWithdrawalProvider();
 			let phase: "initial" | "reuse" = "initial";
