@@ -3,6 +3,7 @@ import { INTENT_FIELD } from "@gajae-code/agent-core";
 import { calculatePromptTokens } from "@gajae-code/agent-core/compaction/compaction";
 import type { AssistantMessage, ImageContent } from "@gajae-code/ai/core";
 import { parseRateLimitReason } from "@gajae-code/ai/core";
+import { isProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import { toolParametersOwnIntentField } from "@gajae-code/ai/utils/intent-field";
 import { type Component, Loader, TERMINAL, Text } from "@gajae-code/tui";
 import { logger } from "@gajae-code/utils";
@@ -19,7 +20,11 @@ import {
 	readArgsTargetInternalUrl,
 } from "../../modes/components/read-tool-group";
 import { TodoReminderComponent } from "../../modes/components/todo-reminder";
-import { ToolExecutionComponent, type ToolExecutionHandle } from "../../modes/components/tool-execution";
+import {
+	providerToolDisplayResult,
+	ToolExecutionComponent,
+	type ToolExecutionHandle,
+} from "../../modes/components/tool-execution";
 import { TtsrNotificationComponent } from "../../modes/components/ttsr-notification";
 import { getSymbolTheme, theme } from "../../modes/theme/theme";
 import {
@@ -964,11 +969,23 @@ export class EventController {
 				this.ctx.streamingComponent.updateContent(this.ctx.streamingMessage, { streaming: false });
 			}
 
-			if (this.ctx.streamingMessage.stopReason !== "aborted" && this.ctx.streamingMessage.stopReason !== "error") {
+			const interrupted = aborted || event.message.stopReason === "error";
+			if (!interrupted) {
 				for (const [toolCallId, component] of this.ctx.pendingTools.entries()) {
 					component.setArgsComplete(toolCallId);
 					this.#consumeToolVisibleChange(component);
 				}
+			}
+			// Provider-owned calls never receive a local execution result. Close the
+			// UI preview without adding a synthetic result to the conversation.
+			for (const block of event.message.content) {
+				if (block.type !== "toolCall" || !isProviderResolvedToolCall(block)) continue;
+				const component = this.ctx.pendingTools.get(block.id);
+				if (!component || this.#backgroundToolCallIds.has(block.id)) continue;
+				component.updateResult(providerToolDisplayResult(block.arguments._acp, interrupted), false, block.id);
+				this.#consumeToolVisibleChange(component);
+				this.ctx.pendingTools.delete(block.id);
+				this.#clearReadToolCall(block.id);
 			}
 			this.#lastAssistantComponent = this.ctx.streamingComponent;
 			this.#lastAssistantComponent.setUsageInfo(event.message.usage);

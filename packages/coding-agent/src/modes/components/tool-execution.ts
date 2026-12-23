@@ -12,6 +12,7 @@ import {
 	isTerminalGraphicsFallbackActive,
 	Markdown,
 	registerAnimationCallback,
+	SIXEL_FALLBACK_PLACEHOLDER,
 	Spacer,
 	TERMINAL,
 	Text,
@@ -41,7 +42,7 @@ import { runWithWorkspaceConfine } from "../../tools/path-utils";
 import { formatExpandHint, replaceTabs, resolveImageOptions, truncateToWidth } from "../../tools/render-utils";
 import { toolRenderers } from "../../tools/renderers";
 import { WorkspaceConfinement } from "../../tools/workspace-confine";
-import { renderStatusLine } from "../../tui";
+import { renderStatusLine, sanitizeStatusLineText } from "../../tui";
 import {
 	containsSixelSequence,
 	getSixelLineMask,
@@ -430,8 +431,6 @@ function ensureInvalidate(component: unknown, sixel = false): Component {
 	return inner;
 }
 
-const SIXEL_FALLBACK_PLACEHOLDER = "[SIXEL image hidden while IRC sidebar is visible]";
-
 function getSixelLineBlocks(lines: string[]): Array<{ start: number; end: number }> {
 	const mask = getSixelLineMask(lines);
 	const blocks: Array<{ start: number; end: number }> = [];
@@ -620,6 +619,15 @@ export interface ToolExecutionOptions {
 	onVisibleTranscriptMutation?: () => void;
 }
 
+export function providerToolDisplayResult(acp: unknown, interrupted: boolean) {
+	const status = acp && typeof acp === "object" && "status" in acp ? acp.status : undefined;
+	let text = "Handled by provider";
+	if (interrupted) text = "Response interrupted";
+	else if (status === "completed") text = "Provider reported completion";
+	else if (status === "failed") text = "Provider reported failure";
+	return { content: [{ type: "text", text }], isError: interrupted || status === "failed" };
+}
+
 export interface ToolExecutionHandle {
 	updateArgs(args: any, toolCallId?: string): void;
 	updateResult(
@@ -668,6 +676,7 @@ export class ToolExecutionComponent extends Container {
 	#editFuzzyThreshold: number | undefined;
 	#editAllowFuzzy: boolean | undefined;
 	#isPartial = true;
+	#deferredResult?: { start: Component; append: (start: Component) => void };
 	#tool?: AgentTool;
 	#intentArgVisibility?: IntentArgumentVisibility;
 	#ui: TUI;
@@ -875,6 +884,11 @@ export class ToolExecutionComponent extends Container {
 		this.#result = result;
 		this.#invalidateStaleKittyConversions();
 		this.#isPartial = isPartial;
+		if (!isPartial && this.#deferredResult) {
+			const { start, append } = this.#deferredResult;
+			this.#deferredResult = undefined;
+			append(start);
+		}
 		// When tool is complete, ensure args are marked complete so spinner stops
 		if (!isPartial) {
 			this.#argsComplete = true;
@@ -1016,7 +1030,7 @@ export class ToolExecutionComponent extends Container {
 			this.#toolName === "task" &&
 			(this.#result?.details as { async?: { state?: string } } | undefined)?.async?.state === "running";
 		const isPartialTask = this.#isPartial && this.#toolName === "task" && !isBackgroundAsyncTask;
-		const needsSpinner = isStreamingArgs || isPartialTask;
+		const needsSpinner = !this.#deferredResult && (isStreamingArgs || isPartialTask);
 		if (needsSpinner && !this.#spinnerAnimation) {
 			this.#spinnerAnimation = registerAnimationCallback(() => {
 				if (this.#disposed) return;
@@ -1048,6 +1062,7 @@ export class ToolExecutionComponent extends Container {
 	override dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;
+		this.#deferredResult = undefined;
 		this.#imageConversionGenerations.clear();
 		this.#imageConversionsInFlight.clear();
 		this.#convertedImages.clear();
@@ -1084,6 +1099,7 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	override render(width: number): string[] {
+		if (this.#deferredResult) return this.#deferredResult.start.render(width);
 		if (this.#displayBuiltWithGraphicsFallback !== isTerminalGraphicsFallbackActive()) {
 			this.#updateDisplay();
 		}
@@ -1103,9 +1119,41 @@ export class ToolExecutionComponent extends Container {
 		return typeof getBudget === "function" ? Math.max(1, getBudget.call(this.#ui)) : undefined;
 	}
 
-	/** Running tool cards are unsettled until a final result arrives. */
+	#transcriptLabel(): string {
+		return sanitizeStatusLineText(this.#toolLabel);
+	}
+
+	renderTranscriptStatus(width: number, rendered: readonly string[] = []): string {
+		// Summarize the existing visible card, not raw arguments or hidden output.
+		// Keep both the call and progress observable before the provider finishes.
+		const status = `${this.#transcriptLabel()} running…`;
+		const details: string[] = [];
+		for (const line of rendered) {
+			if (TERMINAL.isImageLine(line)) continue;
+			const text = Bun.stripANSI(line).trim();
+			if (!text.startsWith("│") || !text.endsWith("│")) continue;
+			const detail = sanitizeStatusLineText(text.slice(1, -1).trim());
+			if (detail) details.push(detail);
+			if (details.length === 2) break;
+		}
+		const available = width - Bun.stringWidth(status) - 3 * details.length;
+		if (!details.length || available < details.length) return theme.fg("dim", truncateToWidth(status, width));
+		const budget = Math.floor(available / details.length);
+		return theme.fg("dim", [status, ...details.map(text => truncateToWidth(text, budget))].join(" · "));
+	}
+
+	deferTranscriptResult(append: (start: Component) => void): void {
+		const label = this.#transcriptLabel();
+		const start: Component = {
+			render: width => [theme.fg("dim", truncateToWidth(`${label} started`, width))],
+			invalidate() {},
+		};
+		this.#deferredResult = { start, append };
+		this.stopAnimation();
+	}
+
 	isTranscriptSettled(): boolean {
-		return !this.#isPartial && this.#result !== undefined;
+		return this.#deferredResult !== undefined || (!this.#isPartial && this.#result !== undefined);
 	}
 
 	#updateDisplay(): void {
