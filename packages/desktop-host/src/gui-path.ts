@@ -1,6 +1,7 @@
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { getTrustedHomeDir } from "@gajae-code/utils/dirs";
-import { parseShellEnvFile } from "@gajae-code/utils/env-file";
+import { parseShellEnvFile, projectEnvDirs } from "@gajae-code/utils/env-file";
 
 /**
  * Login-shell startup files the shared environment loader reads, in the same order. Only static
@@ -52,9 +53,21 @@ function usableAbsolutePath(value: string | undefined): value is string {
 }
 
 function usableHome(home: string | undefined): string | undefined {
-	if (!usableAbsolutePath(home)) return undefined;
+	if (!usableAbsolutePath(home) || home.includes(":")) return undefined;
 	const normalized = path.posix.normalize(home);
-	return normalized === path.posix.parse(normalized).root ? undefined : normalized;
+	if (normalized === "/") return undefined;
+	// Never derive command locations from the checkout, even through a home alias.
+	try {
+		const account = fs.statSync(normalized, { bigint: true });
+		if (!account.isDirectory() || account.ino === 0n) return undefined;
+		for (const dir of projectEnvDirs(process.cwd())) {
+			const project = fs.statSync(dir, { bigint: true });
+			if (project.ino === 0n || (account.dev === project.dev && account.ino === project.ino)) return undefined;
+		}
+	} catch {
+		return undefined;
+	}
+	return normalized;
 }
 
 function trustedGuiHome(): string | undefined {

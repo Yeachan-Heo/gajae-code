@@ -81,6 +81,20 @@ test("never inserts relative or empty PATH entries and ignores an unusable home"
 	});
 });
 
+test("rejects delimiter-bearing homes and aliases of the project", async () => {
+	await withHomeAsync(async root => {
+		const colon = path.join(root, "a:b");
+		await fs.mkdir(colon);
+		const alias = path.join(root, "checkout");
+		await fs.symlink(process.cwd(), alias, "junction");
+		for (const home of [colon, alias]) {
+			const entries = pathEntries(resolveGuiPath({ inheritedPath: "/usr/bin", home, platform: "darwin" }));
+			expect(entries.every(entry => path.posix.isAbsolute(entry))).toBe(true);
+			expect(entries.some(entry => entry.startsWith(root))).toBe(false);
+		}
+	});
+});
+
 test("preserves existing explicit PATH precedence without duplicating entries", async () => {
 	await withHomeAsync(async home => {
 		const inherited = "/bundle:/opt/homebrew/bin:/custom/bin:/usr/bin";
@@ -100,6 +114,7 @@ test("applies the resolved PATH to both the Host and the broker it launches", as
 			HOME: home,
 			PATH: basePath,
 			GJC_DESKTOP_DATA_DIR: path.join(home, "data"),
+			GJC_DESKTOP_AGENT_DIR: path.join(home, "explicit"),
 		});
 		if (process.platform !== "darwin") {
 			expect(result).toEqual({ code: 0, stderr: "", hostPath: basePath, brokerPath: basePath });
@@ -148,10 +163,12 @@ async function probeEnvironment(env: Record<string, string>): Promise<{
 	brokerPath: string | null;
 }> {
 	const script = `import * as loaded from ${JSON.stringify(environmentEntry)};
+import { getAgentDir } from "@gajae-code/utils/dirs";
+if (getAgentDir() !== process.env.GJC_CODING_AGENT_DIR) throw new Error("stale SDK agent root");
 console.log(JSON.stringify({ hostPath: process.env.PATH ?? null, brokerPath: loaded.desktopBrokerEnvironment.PATH ?? null }));`;
 	const child = Bun.spawn([process.execPath, "--no-env-file", "-e", script], {
 		cwd: root,
-		env,
+		env: { ...env, GJC_CODING_AGENT_DIR: path.join(env.HOME!, "unexpected") },
 		stdout: "pipe",
 		stderr: "pipe",
 	});
