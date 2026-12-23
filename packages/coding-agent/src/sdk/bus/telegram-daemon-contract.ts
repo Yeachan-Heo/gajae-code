@@ -329,12 +329,14 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 244 keeps headless notification asks on durable workflow gates when
  * the interactive source bridges them.
  * Generation 245 recovers abandoned daemon reload reservations without restarting a compatible replacement.
- * Generation 246 fences notification-adapter controls while local opt-out consent
+ * Generation 246 reclaims scrubbed append lock files after release on Unix.
+ * Generation 247 retires daemons for host tool capability changes.
+ * Generation 248 forwards conditional turn.abort through the broker.
+ * Generation 249 fences notification-adapter controls while local opt-out consent
  * is revoked and retires opt-out-blind daemons before replacement.
- * Generation 247 keeps router delivery fenced across same-ID transcript switches.
- * Generation 248 reclaims scrubbed append lock files after release on Unix.
+ * Generation 250 keeps router delivery fenced across same-ID transcript switches.
  */
-export const DAEMON_GENERATION = 248;
+export const DAEMON_GENERATION = 250;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

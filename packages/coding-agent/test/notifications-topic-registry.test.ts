@@ -846,10 +846,12 @@ test("publishes exact durable authority generation 248 at serving epoch 88", () 
 	// Generation 230 composes that native ownership policy with retained replay and SDK notification-authority bindings.
 	// Generation 244 keeps headless notification asks on durable workflow gates when the interactive source bridges them.
 	// Generation 245 recovers abandoned Telegram daemon reload reservations after failed completion writes.
-	// Generation 246 fences notification-adapter controls while local opt-out consent is revoked and retires opt-out-blind daemons before replacement.
-	// Generation 247 keeps router delivery fenced across same-ID transcript switches.
-	// Generation 248 reclaims scrubbed append lock files after release on Unix.
-	expect(DAEMON_GENERATION).toBe(248);
+	// Generation 246 reclaims scrubbed append lock files after release on Unix.
+	// Generation 247 retires daemons for host tool capability changes.
+	// Generation 248 forwards conditional turn.abort through the broker.
+	// Generation 249 fences notification-adapter controls while local opt-out consent is revoked and retires opt-out-blind daemons before replacement.
+	// Generation 250 keeps router delivery fenced across same-ID transcript switches.
+	expect(DAEMON_GENERATION).toBe(250);
 	expect(SERVING_EPOCH).toBe(88);
 });
 test("archives pending topics into retained inactive records", async () => {
