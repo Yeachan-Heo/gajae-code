@@ -525,9 +525,9 @@ function assertFreshVerifiedManagedDelete(
 	scope: ManagedScope,
 	candidate: ManagedCandidate,
 	tombstone: string,
-	allowedTombstone?: string,
+	published?: { pending?: string },
 ): void {
-	const allowed = allowedTombstone ? path.resolve(allowedTombstone) : undefined;
+	const allowed = published ? path.resolve(tombstone) : undefined;
 	if (!allowed && fs.existsSync(tombstone)) throw new Error("source_changed");
 	const directory = path.dirname(tombstone);
 	const operation = stableOperationName(candidate);
@@ -540,7 +540,7 @@ function assertFreshVerifiedManagedDelete(
 	}
 	for (const name of names) {
 		const pathname = path.join(directory, name);
-		if (allowed && path.resolve(pathname) === allowed) continue;
+		if (allowed && (path.resolve(pathname) === allowed || pathname === published?.pending)) continue;
 		if (name.includes(".cleanup-")) {
 			const keys = cleanupReceiptOperationKeys(name);
 			if (keys ? keys[0] === operation || keys[1] === operation : name.includes(operation))
@@ -5332,6 +5332,7 @@ async function publishCleanupPending(
 	tombstone: string,
 	receipt: CleanupReceipt,
 	lock: ManagedStorageLock,
+	fresh = false,
 ): Promise<void> {
 	try {
 		await publishManagedTombstone(
@@ -5341,9 +5342,12 @@ async function publishCleanupPending(
 		);
 	} catch (error) {
 		if ((error as Error).message !== "destination_conflict") throw error;
+		if (fresh) throw new Error("source_changed");
 	}
 	const persisted = pendingCleanupReceipt(scope, tombstone, receipt.target);
 	if (!persisted || persisted.attempt !== receipt.attempt) throw new Error("durability_failed");
+	if (fresh && !deepSame(cleanupReceipt(scope, tombstone, persisted), cleanupReceipt(scope, tombstone, receipt)))
+		throw new Error("source_changed");
 }
 
 async function persistManagedOwnerTranscriptDeletion(
@@ -6942,7 +6946,7 @@ async function deleteManagedSessionCandidateInternal(
 				if (receiptPair(scope, current)) throw new Error("source_changed");
 				const diskCurrent = validateCandidateForScope(scope, current);
 				if (!diskCurrent || !matchesVerifiedManagedDelete(diskCurrent, expected)) throw new Error("source_changed");
-				assertFreshVerifiedManagedDelete(scope, diskCurrent, tombstone, tombstone);
+				assertFreshVerifiedManagedDelete(scope, diskCurrent, tombstone, {});
 				current = diskCurrent;
 				paired = undefined;
 			}
@@ -7030,20 +7034,29 @@ async function deleteManagedSessionCandidateInternal(
 					? nextCleanupReceipt(target, observedPending)
 					: (observedPending ?? nextCleanupReceipt(target, undefined));
 			if (!observedPending || discoveredDetach || requiresFreshCleanupPlan(observedPending))
-				await publishCleanupPending(scope, tombstone, active, lock);
+				await publishCleanupPending(scope, tombstone, active, lock, expected !== undefined);
 			const initialTarget = validateCandidateForScope(scope, target);
 			if (!initialTarget) throw new Error("source_changed");
-			if (expected && !matchesVerifiedManagedDelete(initialTarget, expected)) throw new Error("source_changed");
+			if (expected) {
+				if (!matchesVerifiedManagedDelete(initialTarget, expected)) throw new Error("source_changed");
+				assertFreshVerifiedManagedDelete(scope, initialTarget, tombstone, {
+					pending: cleanupReceiptPath(tombstone, target, "pending", active.attempt),
+				});
+			}
 			let ownerProgress = await managedGcOwnerProgressBeforeDelete(
 				scope,
 				target,
 				targets,
-				cleanupArtifactsRemoved(
-					scope,
-					tombstone,
-					target,
-					pending?.artifactsRemovedAttempt ?? active.artifactsRemovedAttempt ?? pending?.attempt ?? active.attempt,
-				),
+				!expected &&
+					cleanupArtifactsRemoved(
+						scope,
+						tombstone,
+						target,
+						pending?.artifactsRemovedAttempt ??
+							active.artifactsRemovedAttempt ??
+							pending?.attempt ??
+							active.attempt,
+					),
 				lock,
 			);
 			if (ownerProgress.state === "pending")
@@ -7077,7 +7090,8 @@ async function deleteManagedSessionCandidateInternal(
 					retainedTranscriptUnknownPath: active.retainedTranscriptUnknownPath,
 					plannedArtifactsPath: active.plannedArtifactsPath,
 					plannedTranscriptPath: active.plannedTranscriptPath,
-					...(cleanupArtifactsRemoved(
+					...(!expected &&
+					cleanupArtifactsRemoved(
 						scope,
 						tombstone,
 						target,

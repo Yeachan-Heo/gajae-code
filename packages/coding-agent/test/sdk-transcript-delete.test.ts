@@ -268,6 +268,16 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect((await probeSessionOwners([id])).get(id)).toEqual({ state: "free" });
 	});
 
+	it("persists the initial cleanup plan for a transcript with artifacts", async () => {
+		const { file, id } = await createManagedSession();
+		const artifact = path.join(file.slice(0, -6), "payload.txt");
+		await Bun.write(artifact, "owned artifact");
+		const result = await deleteSessionTranscript(file, managedOptions(id, captureTranscriptDeleteIdentity(file)));
+		expect(result).toEqual({ kind: "deleted", transcriptCommitted: true });
+		expect(await fs.exists(file)).toBe(false);
+		expect(await fs.exists(artifact)).toBe(false);
+	});
+
 	it("rejects a same-id content change at the unchanged path", async () => {
 		const { file, id } = await createManagedSession();
 		const identity = captureTranscriptDeleteIdentity(file);
@@ -458,6 +468,38 @@ describe("deleteSessionTranscript managed contract", () => {
 		await expectRejected(file, managedOptions(id, identity));
 		expect(await Bun.file(file).exists()).toBe(true);
 		expect(await Bun.file(orphan).exists()).toBe(true);
+	});
+
+	it.each([
+		"conflict",
+		"artifacts_removed",
+	] as const)("refuses %s during initial cleanup publication", async scenario => {
+		const { file, id } = await createManagedSession();
+		const identity = identityOf(file);
+		const realPublish = managedSessionStorage.publishManagedTombstone;
+		let injected = false;
+		const publish = vi
+			.spyOn(managedSessionStorage, "publishManagedTombstone")
+			.mockImplementation(async (destination, record, assertOwned) => {
+				if (!injected && record.state === "cleanup_pending") {
+					injected = true;
+					if (scenario === "conflict") await realPublish(destination, record, assertOwned);
+					else
+						await realPublish(
+							destination.replace(".cleanup-pending-", ".cleanup-artifacts_removed-"),
+							{ ...record, state: "cleanup_artifacts_removed" },
+							assertOwned,
+						);
+				}
+				return realPublish(destination, record, assertOwned);
+			});
+		try {
+			await expectRejected(file, managedOptions(id, identity));
+		} finally {
+			publish.mockRestore();
+		}
+		expect(injected).toBe(true);
+		expect(identityOf(file)).toEqual(identity);
 	});
 
 	it("rejects a tombstone publication conflict without adopting its targets", async () => {
