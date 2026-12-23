@@ -741,7 +741,7 @@ export interface ReadVisibleSkillActiveStateOptions {
 	bypassCache?: boolean;
 }
 
-interface ActiveStateStatSignature {
+export interface ActiveStateStatSignature {
 	path: string;
 	mtimeMs: number;
 	size: number;

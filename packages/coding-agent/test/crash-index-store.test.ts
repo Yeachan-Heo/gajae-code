@@ -94,6 +94,27 @@ describe("compactCrashIndex", () => {
 		expect((await compactCrashIndex({ paths, now: NOW })).signatures[fingerprint]?.lifetimeCount).toBe(1);
 	});
 
+	it("recovers a base-produced v3 multiline equals record without a journal event", async () => {
+		const paths = await tempPaths();
+		const fingerprint = "20a425c9f49be2245e39b3aa95ea0ce5";
+		const id = recordId(788);
+		await Bun.write(
+			paths.crashLog,
+			`2026-08-11T12:00:00.000Z pid=1 [Uncaught Exception] Error: password="«redacted»\ncontinuation-secret\n` +
+				`gjc-crash-record.v1 fp:${fingerprint} fpv:3 id:${id}\n\n`,
+		);
+		const recovered = await compactCrashIndex({ paths, now: NOW });
+		expect(recovered.signatures[fingerprint]).toMatchObject({
+			fpv: 3,
+			lifetimeCount: 1,
+			retainedCount: 1,
+			lastRecordId: id,
+			lastAppendRecordId: id,
+		});
+		expect(recovered.signatures[fingerprint]?.messageClass).not.toContain("continuation-secret");
+		expect((await compactCrashIndex({ paths, now: NOW })).signatures[fingerprint]?.lifetimeCount).toBe(1);
+	});
+
 	it("counts every journaled occurrence exactly once, including across repeated compactions", async () => {
 		const paths = await tempPaths();
 		for (let index = 0; index < 5; index++)
