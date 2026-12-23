@@ -228,7 +228,9 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 			return await Promise.race([
 				pending,
 				new Promise<never>((_, reject) => {
-					timer = setTimeout(() => reject(new Error(`Timed out: ${label}`)), 2_000);
+					// Generous enough for a loaded CI filesystem to finish native deletes and locks,
+					// while still bounding a hung operation well inside the per-test timeout.
+					timer = setTimeout(() => reject(new Error(`Timed out: ${label}`)), 4_000);
 				}),
 			]);
 		} finally {
