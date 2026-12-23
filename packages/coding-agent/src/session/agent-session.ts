@@ -6170,7 +6170,7 @@ export class AgentSession {
 	#sessionTransitionCompletion: Promise<void> = Promise.resolve();
 	#resolveSessionTransitionCompletion: (() => void) | undefined;
 	#queuedDeliveryPendingWhileTransition = false;
-	#deferredAutoContinueDuringTransition: (() => void) | undefined;
+	#deferredAutoContinueDuringTransition: (() => Promise<void>) | undefined;
 	#coordinatorPersistGeneration: CoordinatorPersistGeneration = { invalidatedByAutoCompaction: false };
 	#coordinatorRescopeBarrier: Promise<void> | undefined;
 	#releaseCoordinatorRescopeBarrier: (() => void) | undefined;
@@ -6444,7 +6444,7 @@ export class AgentSession {
 		for (const waiter of waiters) waiter();
 	}
 
-	#endSessionTransition(): void {
+	#endSessionTransition(): Promise<void> | undefined {
 		const claimTransition = this.#sessionClaimTransition;
 		this.#sessionClaimTransition = undefined;
 		try {
@@ -6468,7 +6468,12 @@ export class AgentSession {
 		resolveCompletion?.();
 		const deferredAutoContinue = this.#deferredAutoContinueDuringTransition;
 		this.#deferredAutoContinueDuringTransition = undefined;
-		if (!this.#isDisposed && !this.#sessionAdmissionClosing) deferredAutoContinue?.();
+		let deferredAutoContinueTask: Promise<void> | undefined;
+		if (!this.#isDisposed && !this.#sessionAdmissionClosing) {
+			deferredAutoContinueTask = deferredAutoContinue?.().catch(error => {
+				this.#logCompactionContinuationError("auto_continue_prompt", error);
+			});
+		}
 		if (this.#queuedDeliveryPendingWhileTransition) {
 			this.#queuedDeliveryPendingWhileTransition = false;
 			if (!this.#isDisposed && !this.#sessionAdmissionClosing && !this.#cancelAndSubmitInProgress) {
@@ -6477,6 +6482,7 @@ export class AgentSession {
 		}
 		// Restore delivery only after releasing the fence and scheduling its continuations.
 		if (!this.#isDisposed && !this.#sessionAdmissionClosing) this.yieldQueue.rearmIdle();
+		return deferredAutoContinueTask;
 	}
 
 	#runCommittedSuccessorHook<T>(body: () => Promise<T>): Promise<T> {
@@ -12689,8 +12695,8 @@ export class AgentSession {
 		// turn is not over and publishes no recap before the continuation's own terminal does.
 		this.#agentContinueScheduleCount++;
 		if (this.#sessionTransitionKind !== undefined || this.#handoffTransitionActive) {
-			this.#deferredAutoContinueDuringTransition = () => {
-				void this.#scheduleAutoContinuePrompt(
+			this.#deferredAutoContinueDuringTransition = () =>
+				this.#scheduleAutoContinuePrompt(
 					generation,
 					requireUnfinishedWork,
 					resourceRunId,
@@ -12700,7 +12706,6 @@ export class AgentSession {
 					remoteInput,
 					humanStopGeneration,
 				);
-			};
 			return;
 		}
 		const scheduledGeneration = generation;
@@ -35058,7 +35063,7 @@ export class AgentSession {
 			if (this.#autoCompactionAbortController === autoCompactionAbortController) {
 				this.#autoCompactionAbortController = undefined;
 			}
-			if (ownsAutoCompactionTransition) this.#endSessionTransition();
+			if (ownsAutoCompactionTransition) await this.#endSessionTransition();
 		}
 	}
 
