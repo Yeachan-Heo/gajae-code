@@ -41,6 +41,49 @@ function interactionTitle(interaction: AttachedInteraction): string {
 }
 
 const PERMISSION_PREVIEW_LINES = 5;
+const GATE_OTHER_LABEL = "Other (type your own)";
+const GATE_CLARIFY_LABEL = "Clarify (ask a question)";
+
+type GateAlternativeKind = "other" | "clarify";
+
+interface GateAlternative {
+	readonly kind: GateAlternativeKind;
+	readonly label: string;
+}
+
+function gateSchemaProperties(gate: AttachedGateInteraction): Record<string, unknown>[] {
+	const schema = gate.schema;
+	const nodes: Record<string, unknown>[] = [schema];
+	for (const branch of Array.isArray(schema.anyOf) ? schema.anyOf : []) {
+		if (isRecordValue(branch)) nodes.push(branch);
+	}
+	return nodes
+		.map(node => (isRecordValue(node.properties) ? node.properties : undefined))
+		.filter((properties): properties is Record<string, unknown> => properties !== undefined);
+}
+
+function gateAllowsOther(gate: AttachedGateInteraction): boolean {
+	return gateSchemaProperties(gate).some(
+		properties => isRecordValue(properties.custom) && Object.hasOwn(properties, "other"),
+	);
+}
+
+function gateAllowsClarification(gate: AttachedGateInteraction): boolean {
+	return gateSchemaProperties(gate).some(properties => {
+		const action = properties.action;
+		const allowsClarify =
+			isRecordValue(action) &&
+			(action.const === "clarify" || (Array.isArray(action.enum) && action.enum.includes("clarify")));
+		return allowsClarify && isRecordValue(properties.question);
+	});
+}
+
+function gateAlternatives(gate: AttachedGateInteraction): GateAlternative[] {
+	const alternatives: GateAlternative[] = [];
+	if (gateAllowsOther(gate)) alternatives.push({ kind: "other", label: GATE_OTHER_LABEL });
+	if (gateAllowsClarification(gate)) alternatives.push({ kind: "clarify", label: GATE_CLARIFY_LABEL });
+	return alternatives;
+}
 
 export class AttachPendingComponent {
 	#session: AttachedSession;
@@ -55,6 +98,7 @@ export class AttachPendingComponent {
 	#notice = "";
 	#multiSelections = new Map<string, Set<string>>();
 	#commentGate?: { key: string; value: unknown; label: string };
+	#gateText?: { key: string; kind: GateAlternativeKind };
 	#detailsOpen = false;
 	#detailScroll = 0;
 	#detailMaxScroll = 0;
@@ -96,6 +140,7 @@ export class AttachPendingComponent {
 			this.#inputActive = false;
 			this.#notice = "";
 			this.#commentGate = undefined;
+			this.#gateText = undefined;
 			this.#multiSelections.clear();
 			this.#detailsOpen = false;
 			this.#detailScroll = 0;
@@ -107,12 +152,14 @@ export class AttachPendingComponent {
 			if (!pendingKeys.has(key)) this.#multiSelections.delete(key);
 		}
 		if (this.#commentGate && !pendingKeys.has(this.#commentGate.key)) this.#commentGate = undefined;
+		if (this.#gateText && !pendingKeys.has(this.#gateText.key)) this.#gateText = undefined;
 		if (!this.#selectedKey || !pending.some(interaction => interaction.key === this.#selectedKey)) {
 			this.#selectedKey = pending[0]!.key;
 			this.#answering = false;
 			this.#inputActive = false;
 			this.#choiceIndex = 0;
 			this.#commentGate = undefined;
+			this.#gateText = undefined;
 			this.#detailsOpen = false;
 			this.#detailScroll = 0;
 		}
@@ -135,7 +182,12 @@ export class AttachPendingComponent {
 	#choices(interaction: AttachedInteraction): readonly string[] {
 		if (interaction.kind === "ask") return interaction.interaction === "selector" ? interaction.options : [];
 		if (interaction.kind === "permission") return interaction.options.map(option => option.name);
-		if (interaction.kind === "gate") return interaction.choices.map(choice => choice.label);
+		if (interaction.kind === "gate") {
+			return [
+				...interaction.choices.map(choice => choice.label),
+				...gateAlternatives(interaction).map(alternative => alternative.label),
+			];
+		}
 		return [];
 	}
 
@@ -153,6 +205,7 @@ export class AttachPendingComponent {
 		this.#answering = true;
 		this.#choiceIndex = Math.max(0, interaction.kind === "ask" ? (interaction.recommendedIndex ?? 0) : 0);
 		this.#commentGate = undefined;
+		this.#gateText = undefined;
 		this.#notice = "";
 		if (interaction.kind === "ask" && interaction.interaction !== "selector") {
 			this.#input.setValue(interaction.editor?.prefill ?? "");
@@ -210,6 +263,7 @@ export class AttachPendingComponent {
 					this.#answering = false;
 					this.#inputActive = false;
 					this.#commentGate = undefined;
+					this.#gateText = undefined;
 					this.#notice = "";
 					this.#requestRender();
 					return;
@@ -223,6 +277,7 @@ export class AttachPendingComponent {
 			if (matchesKey(data, "escape")) {
 				this.#answering = false;
 				this.#commentGate = undefined;
+				this.#gateText = undefined;
 				this.#notice = "";
 				this.#requestRender();
 			} else if (data === "j" || matchesKey(data, "down")) {
@@ -233,9 +288,10 @@ export class AttachPendingComponent {
 					this.#choiceIndex = (Math.max(this.#choiceIndex, 0) + choices.length - 1) % choices.length;
 				this.#requestRender();
 			} else if (multiGate && data === " ") {
+				const gate = interaction as AttachedGateInteraction;
 				const label = choices[this.#choiceIndex];
-				if (label !== undefined) {
-					const selection = this.#multiSelection(interaction as AttachedGateInteraction);
+				if (label !== undefined && this.#choiceIndex < gate.choices.length) {
+					const selection = this.#multiSelection(gate);
 					if (selection.has(label)) selection.delete(label);
 					else selection.add(label);
 					this.#notice = "";
@@ -355,6 +411,16 @@ export class AttachPendingComponent {
 			return;
 		}
 		const gate = interaction as AttachedGateInteraction;
+		if (this.#choiceIndex >= gate.choices.length) {
+			const alternative = gateAlternatives(gate)[this.#choiceIndex - gate.choices.length];
+			if (!alternative) return;
+			this.#gateText = { key: gate.key, kind: alternative.kind };
+			this.#input.setValue("");
+			this.#inputActive = true;
+			this.#notice = alternative.kind === "other" ? "Enter a custom answer." : "Enter a clarification question.";
+			this.#requestRender();
+			return;
+		}
 		if (gate.multi) {
 			const selection = this.#multiSelection(gate);
 			if (selection.size === 0 && !gate.allowEmpty) {
@@ -407,6 +473,29 @@ export class AttachPendingComponent {
 			});
 			return;
 		}
+		if (this.#gateText) {
+			if (interaction.kind !== "gate" || interaction.key !== this.#gateText.key) {
+				this.#gateText = undefined;
+				return;
+			}
+			if (!text.trim()) {
+				this.#notice =
+					this.#gateText.kind === "other" ? "Enter a custom answer." : "Enter a clarification question.";
+				this.#requestRender();
+				return;
+			}
+			const gateKey = this.#gateText.key;
+			const kind = this.#gateText.kind;
+			const value =
+				kind === "other"
+					? attachedGateValueForFreeText((interaction as AttachedGateInteraction).schema, text)
+					: { action: "clarify", question: text };
+			await this.#runSubmit(async () => {
+				await this.#session.answerGate(gateKey, value);
+				return "Workflow gate answer submitted.";
+			});
+			return;
+		}
 		if (interaction.kind === "ask") {
 			if (!text.trim()) {
 				this.#notice = "Enter a non-empty answer.";
@@ -446,6 +535,7 @@ export class AttachPendingComponent {
 			this.#answering = false;
 			this.#inputActive = false;
 			this.#commentGate = undefined;
+			this.#gateText = undefined;
 			if (this.#session.pendingCount === 0) {
 				this.#sending = false;
 				this.#onClose();
@@ -458,6 +548,7 @@ export class AttachPendingComponent {
 				this.#answering = false;
 				this.#inputActive = false;
 				this.#commentGate = undefined;
+				this.#gateText = undefined;
 				this.#notice = "That request changed; list refreshed.";
 				void this.#session.refreshPending().catch(() => {});
 			} else {
@@ -631,25 +722,33 @@ export class AttachPendingComponent {
 					pushWrapped(`Comments for ${this.#commentGate.label}:`, value => theme.fg("muted", value));
 				}
 				lines.push(...this.#input.render(Math.max(1, width - indent.length)).map(entry => `${indent}${entry}`));
-			} else if (gate.choices.length > 0) {
-				const selection = gate.multi ? this.#multiSelection(gate) : undefined;
-				for (let index = 0; index < gate.choices.length; index += 1) {
-					const choice = gate.choices[index]!;
-					const cursor = this.#answering && index === this.#choiceIndex ? ">" : " ";
-					const marker = selection ? (selection.has(choice.label) ? "[x] " : "[ ] ") : "";
-					const commentHint = choice.requiresComments ? " (comments required)" : "";
-					lines.push(
-						truncateToWidth(
-							theme.fg(
-								this.#answering && index === this.#choiceIndex ? "accent" : "text",
-								`${indent}${cursor} ${marker}${clean(choice.label)}${choice.description ? ` — ${clean(choice.description)}` : ""}${commentHint}`,
-							),
-							width,
-						),
-					);
-				}
 			} else {
-				pushWrapped("Enter an answer.", value => theme.fg("dim", value));
+				const alternatives = gateAlternatives(gate);
+				const total = gate.choices.length + alternatives.length;
+				if (total > 0) {
+					const selection = gate.multi ? this.#multiSelection(gate) : undefined;
+					for (let index = 0; index < total; index += 1) {
+						const alternative =
+							index >= gate.choices.length ? alternatives[index - gate.choices.length] : undefined;
+						const label = alternative ? alternative.label : gate.choices[index]!.label;
+						const description = alternative ? undefined : gate.choices[index]!.description;
+						const cursor = this.#answering && index === this.#choiceIndex ? ">" : " ";
+						const marker = selection && !alternative ? (selection.has(label) ? "[x] " : "[ ] ") : "";
+						const commentHint =
+							!alternative && gate.choices[index]!.requiresComments ? " (comments required)" : "";
+						lines.push(
+							truncateToWidth(
+								theme.fg(
+									this.#answering && index === this.#choiceIndex ? "accent" : "text",
+									`${indent}${cursor} ${marker}${clean(label)}${description ? ` — ${clean(description)}` : ""}${commentHint}`,
+								),
+								width,
+							),
+						);
+					}
+				} else {
+					pushWrapped("Enter an answer.", value => theme.fg("dim", value));
+				}
 			}
 		}
 		return lines;
