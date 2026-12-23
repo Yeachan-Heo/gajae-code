@@ -1961,6 +1961,7 @@ describe("AgentSession active model rebind after a provider configuration change
 				},
 			},
 			{},
+			MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
 		);
 		expect(requests).toHaveLength(2);
 	});

@@ -608,10 +608,13 @@ function errorResponse(id: string, row: Operation, error: unknown): ControlRespo
 	// `model_unavailable` is reserved for the session's own admission refusal. A
 	// provider or extension stream can collide with the same code and control its
 	// message, so only identity-marked local refusal evidence may publish the token,
-	// and its public wording is the fixed recovery text. Any other collision is a
-	// sanitized provider/internal failure.
-	if (row.sdkId === "btw.ask" && code === MODEL_UNAVAILABLE_CODE) {
-		if (isLocalModelRefusal(error)) return failure(id, code, MODEL_UNAVAILABLE_RECOVERY_MESSAGE, undefined, details);
+	// with fixed recovery text for compaction and side questions. Preserve the
+	// existing local model diagnostics for other operations.
+	if (code === MODEL_UNAVAILABLE_CODE) {
+		if (row.errorCodes.includes(code) && isLocalModelRefusal(error)) {
+			const fixed = row.sdkId === "btw.ask" || row.sdkId === "compaction.run";
+			return failure(id, code, fixed ? MODEL_UNAVAILABLE_RECOVERY_MESSAGE : message, undefined, details);
+		}
 		const sanitized = sanitizePromptFailure(error);
 		return failure(id, "internal", sanitized.message, undefined, details);
 	}

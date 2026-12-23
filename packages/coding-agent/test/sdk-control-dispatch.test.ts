@@ -14,6 +14,11 @@ import {
 	MAX_RETAINED_TERMINAL_KEY_TOMBSTONES,
 } from "../src/sdk/protocol/terminal-abort-contract";
 import { SdkSideConversationError } from "../src/sdk/side-conversation";
+import {
+	MODEL_UNAVAILABLE_CODE,
+	MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+	markLocalModelRefusal,
+} from "../src/setup/model-onboarding-guidance";
 
 const methodByOperation: Record<string, string> = {
 	"turn.prompt": "prompt",
@@ -444,6 +449,46 @@ test("dispatches session.close only for the exact Broker runtime capability", ()
 		{ id: "wrong", ok: false, error: { code: "operation_prohibited" } },
 		{ id: "exact", ok: true, result: { receivedCapability: capability } },
 	]);
+});
+
+test("compaction.run keeps an unmarked provider model_unavailable as a sanitized internal failure", async () => {
+	const row = OPERATIONS.find(operation => operation.sdkId === "compaction.run")!;
+	const providerError = Object.assign(new Error("provider secret endpoint detail"), {
+		code: MODEL_UNAVAILABLE_CODE,
+	});
+	const surface = {
+		runCompaction: () => {
+			throw providerError;
+		},
+	} as unknown as ControlSurface;
+
+	const response = await dispatchControl(surface, row, { ...request(row), input: {} });
+
+	expect(response.ok).toBe(false);
+	expect(response.error?.code).toBe("internal");
+	expect(JSON.stringify(response)).not.toContain("provider secret endpoint detail");
+	expect(JSON.stringify(response)).not.toContain(MODEL_UNAVAILABLE_RECOVERY_MESSAGE);
+});
+
+test("compaction.run publishes a locally marked model_unavailable refusal with fixed recovery text", async () => {
+	const row = OPERATIONS.find(operation => operation.sdkId === "compaction.run")!;
+	const refusal = Object.assign(new Error("model provider/id private wording"), {
+		code: MODEL_UNAVAILABLE_CODE,
+	});
+	markLocalModelRefusal(refusal);
+	const surface = {
+		runCompaction: () => {
+			throw refusal;
+		},
+	} as unknown as ControlSurface;
+
+	const response = await dispatchControl(surface, row, { ...request(row), input: {} });
+
+	expect(response).toMatchObject({
+		ok: false,
+		error: { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE },
+	});
+	expect(JSON.stringify(response)).not.toContain("model provider/id private wording");
 });
 
 test("non-handoff control failures do not attach handoff details", async () => {
