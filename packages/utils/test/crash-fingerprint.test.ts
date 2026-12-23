@@ -216,7 +216,7 @@ describe("computeCrashFingerprint", () => {
 	it("keeps the v1 fingerprint stable when a malformed preamble precedes a closed container", () => {
 		// 40 collapsed `<path>` prefixes stay under the 512-byte message cap, so the closed
 		// container below them is still fingerprinted. The hash is base 9bfbc54f90's value.
-		const message = "/secret={unclosed\n".repeat(40) + "secret={\nbody: HISTORICAL_BODY\n}\n";
+		const message = `${"/secret={unclosed\n".repeat(40)}secret={\nbody: HISTORICAL_BODY\n}\n`;
 		const historical = computeCrashFingerprintV1({ name: "Error", message, stack: "" }, OPTIONS);
 
 		expect(historical.version).toBe(1);
