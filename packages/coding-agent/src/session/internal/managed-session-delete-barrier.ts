@@ -36,7 +36,9 @@ const states = new Map<string, BarrierState>();
 const openContext = new AsyncLocalStorage<Map<string, OpenContextEntry>>();
 
 function normalizeBarrierKey(key: string): string {
-	return key.normalize("NFC").toLowerCase();
+	// Lowercase alone distinguishes final sigma from sigma; uppercase alone misses
+	// capital sharp S. Overlap only the synchronization keys, never file authority.
+	return key.normalize("NFC").toLowerCase().toUpperCase().normalize("NFC");
 }
 
 function registerOpen(key: string, nested: boolean): () => void {

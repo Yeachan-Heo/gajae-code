@@ -15,7 +15,11 @@ import {
 	scopeDigest,
 	stableOperationName,
 } from "../src/sdk/session-readonly/scope";
-import { acquireManagedSessionDeleteBarrier } from "../src/session/internal/managed-session-delete-barrier";
+import {
+	acquireManagedSessionDeleteBarrier,
+	enterManagedSessionOpenBarrier,
+	ManagedSessionDeletionInProgressError,
+} from "../src/session/internal/managed-session-delete-barrier";
 import * as managedSessionScope from "../src/session/internal/managed-session-scope";
 import * as managedSessionStorage from "../src/session/internal/managed-session-storage";
 import { captureTaskArtifactOwnerDeletionEvidence } from "../src/session/internal/task-artifact-owner-access";
@@ -539,7 +543,7 @@ describe("deleteSessionTranscript managed contract", () => {
 			expect(await Bun.file(live.file).text()).toContain("after refused switch");
 		} finally {
 			ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
-			await live.manager.close().catch(() => {});
+			await live.manager.close();
 		}
 	});
 
@@ -581,7 +585,7 @@ describe("deleteSessionTranscript managed contract", () => {
 			release.resolve();
 			await switching.catch(() => {});
 			SessionManagerTestHooks.beforeManagedSwitchIdentity = undefined;
-			await live.manager.close().catch(() => {});
+			await live.manager.close();
 		}
 	});
 
@@ -628,7 +632,7 @@ describe("deleteSessionTranscript managed contract", () => {
 			result = await deleteSessionTranscript(variant, managedOptions(id, identity));
 		} finally {
 			ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
-			for (const manager of opened) await manager.close().catch(() => {});
+			for (const manager of opened) await manager.close();
 		}
 		expect(attempted).toBe(true);
 		expect(opened).toEqual([]);
@@ -639,6 +643,21 @@ describe("deleteSessionTranscript managed contract", () => {
 		}
 		expect(result).toEqual({ kind: "deleted", transcriptCommitted: true });
 		expect(await fs.exists(file)).toBe(false);
+	});
+
+	it.each([
+		["σ.jsonl", "ς.jsonl"],
+		["ß.jsonl", "ẞ.jsonl"],
+		["É.jsonl", "é.jsonl"],
+	])("keeps the barrier stable without an existing leaf: %s and %s", async (leaf, alias) => {
+		const release = await acquireManagedSessionDeleteBarrier(leaf);
+		try {
+			expect(() => enterManagedSessionOpenBarrier(alias)()).toThrow(ManagedSessionDeletionInProgressError);
+			enterManagedSessionOpenBarrier("other.jsonl")();
+		} finally {
+			release();
+		}
+		enterManagedSessionOpenBarrier(alias)();
 	});
 
 	it("keeps refusing case-alias opens after the verified transcript is unlinked", async () => {
@@ -677,7 +696,7 @@ describe("deleteSessionTranscript managed contract", () => {
 			result = await deleteSessionTranscript(file, managedOptions(id, identity));
 		} finally {
 			ManagedSessionScopeTestHooks.beforeManagedLockRelease = undefined;
-			if (opened) await opened.close().catch(() => {});
+			if (opened) await opened.close();
 		}
 		expect(attempted).toBe(true);
 		expect(opened).toBeUndefined();
@@ -715,7 +734,7 @@ describe("deleteSessionTranscript managed contract", () => {
 			expect(await Bun.file(live.file).text()).toContain("after refused case switch");
 		} finally {
 			ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
-			await live.manager.close().catch(() => {});
+			await live.manager.close();
 		}
 	});
 
@@ -742,7 +761,7 @@ describe("deleteSessionTranscript managed contract", () => {
 			await live.manager.flush();
 			expect(await Bun.file(target.file).text()).toContain("after refused case switch delete");
 		} finally {
-			await live.manager.close().catch(() => {});
+			await live.manager.close();
 		}
 	});
 
@@ -764,7 +783,7 @@ describe("deleteSessionTranscript managed contract", () => {
 				release();
 			}
 		} finally {
-			await manager.close().catch(() => {});
+			await expect(manager.close()).rejects.toBeInstanceOf(ManagedSessionDeletionInProgressError);
 		}
 	});
 
