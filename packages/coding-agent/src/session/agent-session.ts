@@ -623,7 +623,7 @@ import {
 	type FallbackChainRuntimeState,
 	sanitizeCompactionCandidateFailureMessage,
 } from "./fallback-chain-controller";
-import { PromptPreflightCancelledError } from "./internal/prompt-ingress-refusal";
+import { PromptPreflightCancelledError, QueuedSubmissionUncertainError } from "./internal/prompt-ingress-refusal";
 
 export { ContextClearDeliveryError } from "./context-clear";
 export { DefaultModelSelectionRecoveryError } from "./default-model-selection";
@@ -3682,6 +3682,8 @@ interface SendCustomMessageOptions {
 	expectedPromptHandle?: string;
 	triggerTurn?: boolean;
 	onQueuedOwner?: (owner: QueuedFollowUpOwner) => void;
+	/** Called when preflight abort withdraws the queued owner. */
+	onPreflightWithdrawn?: () => void;
 	/** Cancels queued delivery before the message is consumed. */
 	preflightSignal?: AbortSignal;
 	deliverAs?: "steer" | "followUp" | "nextTurn";
@@ -4076,9 +4078,10 @@ export class AgentSession {
 			queuePolicy: state.queuePolicy,
 		});
 	}
-	#settleTrackedAdmissionCallbackFailure(state: TrackedQueuedInput, owner: QueuedFollowUpOwner): void {
-		if (owner.cancel()) return;
+	#settleTrackedAdmissionCallbackFailure(state: TrackedQueuedInput, owner: QueuedFollowUpOwner): boolean {
+		if (owner.cancel()) return true;
 		this.#settleTrackedQueuedInputRemoved(state, "removed");
+		return false;
 	}
 
 	#settleTrackedExecution(
@@ -5363,6 +5366,9 @@ export class AgentSession {
 	#skillsSettings: SkillsSettings | undefined;
 	#activeSkillState: { skill: string; sessionId?: string } | undefined;
 	#durableWorkflowSkillState: { skill: string; sessionId: string } | undefined;
+	#durableWorkflowSignature:
+		| { sessionId: string; identityGeneration: number; durableSignature: ActiveStateSignature }
+		| undefined;
 	#workflowHydrationRetrySessionId: string | undefined;
 	#workflowHydrationConfirmedEmpty:
 		| { sessionId: string; identityGeneration: number; durableSignature: ActiveStateSignature }
@@ -6020,9 +6026,10 @@ export class AgentSession {
 			submissionGeneration && submissionGeneration !== this.#coordinatorPersistGeneration
 				? submissionGeneration.invalidatedByAutoCompaction
 				: this.isAutoCompactionBlockingInput;
-		return automatic
+		const error = automatic
 			? new AutoCompactionBusyError(message)
 			: Object.assign(new AgentBusyError(message), { code: "busy" });
+		return Object.assign(error, { admitted: false });
 	}
 
 	#assertPromptTransitionOpen(): void {
@@ -7999,7 +8006,11 @@ export class AgentSession {
 			onIdleEntriesDropped: (kind, entries) => this.#releaseDroppedYieldEntries(kind, entries),
 			injectIdle: async (messages, signal) => {
 				this.#idleYieldAccepted = false;
-				const awaitedBatch = this.#awaitedResultPending;
+				// Snapshot trusted origins before the gate can outlive a queue clear.
+				const awaitedMessages = new Set(
+					messages.filter(message => this.yieldQueue.isBuiltFromAwaitedResult(message)),
+				);
+				const awaitedBatch = awaitedMessages.size > 0;
 				const awaitedGeneration = this.#awaitedResultGeneration;
 				// The token and its remote input are taken together, so the delivery's run restores both.
 				const sdkRunToken = this.#activeSdkRunToken;
@@ -8025,13 +8036,17 @@ export class AgentSession {
 				// delivery starts a fresh turn attempt/lineage and is not a
 				// continuation of the aborted turn. Denied owned-completion entries
 				// are dropped (mixed batches split before injection).
-				const classify = (): boolean => {
+				const classify = (awaitedOnly = false): boolean => {
 					const dropped: AgentMessage[] = [];
 					let kept = 0;
 					let fresh = false;
 					for (const message of messages) {
 						const action = ownedCompletionResumeAction(message);
-						if (action === "drop" || this.#isStaleMonitorNotification(message)) {
+						if (
+							(awaitedOnly && !awaitedMessages.has(message)) ||
+							action === "drop" ||
+							this.#isStaleMonitorNotification(message)
+						) {
 							dropped.push(message);
 							continue;
 						}
@@ -8061,14 +8076,17 @@ export class AgentSession {
 					this.#disposeAbortController.signal.aborted ||
 					this.sessionManager !== manager ||
 					manager.getSessionIdentityGeneration() !== identity;
+				// An abort drops queued results, but an awaited batch already at the ownership gate
+				// is out of its reach: the gate's outcome decides whether its turn still runs.
+				const interrupted = () => deliverySignal.aborted || this.#abortUnwind !== undefined;
 				const fenced = () =>
-					deliverySignal.aborted ||
+					(!awaitedBatch && interrupted()) ||
 					this.#yieldBranchGeneration() !== branch ||
 					this.#sessionTransitionCompletion !== transition ||
 					this.#sessionTransitionKind !== undefined ||
 					this.#handoffTransitionActive ||
-					(!awaitedBatch && this.#abortUnwind !== undefined) ||
 					this.#cancelAndSubmitInProgress;
+				const gateSignal = awaitedBatch ? this.#disposeAbortController.signal : deliverySignal;
 				let inFlight = awaitedBatch;
 				if (inFlight) this.#awaitedDeliveriesInFlight++;
 				const endFlight = () => {
@@ -8088,20 +8106,23 @@ export class AgentSession {
 						}
 						if (!abandoned() && !fenced()) {
 							// Idle delivery bypasses #promptWithMessage, not its ownership gate.
-							const admissionGate = this.#sessionTurnAdmissionGate(deliverySignal);
-							if (admissionGate) await awaitPromptInvocationPreflight(admissionGate, deliverySignal);
+							const admissionGate = this.#sessionTurnAdmissionGate(gateSignal);
+							if (admissionGate) await awaitPromptInvocationPreflight(admissionGate, gateSignal);
 						}
 					} catch (error) {
 						failure = { error };
 					}
 					if (abandoned()) return;
+					// Prune the queue's actual retry/defer input, not just the prompt payload.
+					const awaitedOnly = awaitedBatch && (dropEpoch !== this.#yieldDropEpoch || interrupted());
 					if (fenced()) {
+						if (awaitedOnly) classify(true);
 						deferred = true;
 						return "defer";
 					}
 					// The gate can await persistent ownership and recovery; both cancellation
 					// and each origin's permission must be checked again before the new run.
-					const fresh = classify();
+					const fresh = classify(awaitedOnly);
 					const first = messages[0];
 					if (!first) return;
 					if (failure) {
@@ -8130,7 +8151,13 @@ export class AgentSession {
 					const monitorBatch = messages.some(
 						message => message.role === "custom" && this.#monitorNotificationDestinations.has(message),
 					);
-					if (!deferred && (this.#idleYieldAccepted || (!awaitedBatch && !monitorBatch) || abandoned()))
+					if (
+						!deferred &&
+						(this.#idleYieldAccepted ||
+							(!awaitedBatch && !monitorBatch) ||
+							abandoned() ||
+							dropEpoch !== this.#yieldDropEpoch)
+					)
 						this.#settleDeliveredOwnedRegistrations(messages);
 				}
 			},
@@ -10026,10 +10053,13 @@ export class AgentSession {
 			!signal?.aborted && this.sessionManager === manager && manager.getSessionIdentityGeneration() === generation;
 		const recover = () => {
 			if (!current()) return;
-			return this.#checkRestartCleanup("turn")?.then(async () => {
+			return this.#checkRestartCleanup("turn")?.then(async changed => {
 				if (!current()) return;
 				this.#assertTranscriptAcceptsTurn();
-				await this.#attachAskToolIfWorkflowActive(undefined, true);
+				if (await this.#needsTurnWorkflowGateRehydration(changed)) {
+					if (!current()) return;
+					await this.#attachAskToolIfWorkflowActive(undefined, true);
+				}
 			});
 		};
 		const reclaim = reclaimCurrentSession(manager);
@@ -10046,6 +10076,51 @@ export class AgentSession {
 				);
 			return recover();
 		});
+	}
+
+	/**
+	 * Turn admission only rehydrates workflow gate tools when restart cleanup changed
+	 * state or when turn-path hydration still needs its cheap checks: a failed
+	 * hydration retry, a confirmed-empty signature revalidation that detects
+	 * externally activated workflows, or a session whose workflow state was never
+	 * hydrated. A known in-memory workflow is already reflected in the gate. A known
+	 * durable workflow is re-read only after its cached signature changes, so
+	 * external deactivation or replacement invalidates it without a full hydration
+	 * on unchanged turns.
+	 */
+	async #needsTurnWorkflowGateRehydration(changed: boolean): Promise<boolean> {
+		if (changed) return true;
+		const sessionId = this.sessionManager.getSessionId();
+		const identityGeneration = this.sessionManager.getSessionIdentityGeneration();
+		if (this.#workflowHydrationRetrySessionId === sessionId) return true;
+		const confirmedEmpty = this.#workflowHydrationConfirmedEmpty;
+		if (confirmedEmpty?.sessionId === sessionId && confirmedEmpty.identityGeneration === identityGeneration)
+			return true;
+		const durable = this.#durableWorkflowSkillState;
+		if (durable?.sessionId === sessionId && isCanonicalGjcWorkflowSkill(durable.skill)) {
+			const cached = this.#durableWorkflowSignature;
+			if (cached?.sessionId !== sessionId || cached.identityGeneration !== identityGeneration) return true;
+			let currentSignature: ActiveStateSignature | undefined;
+			try {
+				currentSignature = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+			} catch {
+				currentSignature = undefined;
+			}
+			if (
+				this.#isDisposed ||
+				this.#sessionAdmissionClosing ||
+				this.sessionManager.getSessionId() !== sessionId ||
+				this.sessionManager.getSessionIdentityGeneration() !== identityGeneration
+			)
+				return true;
+			return !currentSignature || !activeStateSignaturesEqual(cached.durableSignature, currentSignature);
+		}
+		const activeSkillState = this.#activeSkillState;
+		const inMemoryActive =
+			activeSkillState &&
+			(!activeSkillState.sessionId || activeSkillState.sessionId === sessionId) &&
+			isCanonicalGjcWorkflowSkill(activeSkillState.skill);
+		return !inMemoryActive;
 	}
 
 	#queuedExtensionEvents: Promise<void> = Promise.resolve();
@@ -19643,6 +19718,7 @@ export class AgentSession {
 	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence, skipConfirmedEmpty = false): Promise<void> {
 		if (this.#isDisposed || this.#sessionAdmissionClosing || (fence && !fence.isCurrent())) return;
 		const sessionId = this.sessionManager.getSessionId();
+		const identityGeneration = this.sessionManager.getSessionIdentityGeneration();
 		const promptGeneration = this.#promptGeneration;
 		const activeSkillState = this.#activeSkillState;
 		const inMemoryActiveSkill =
@@ -19654,7 +19730,6 @@ export class AgentSession {
 		let activeSkill = inMemoryActiveSkill;
 		let signatureBeforeRead: ActiveStateSignature | undefined;
 		if (!activeSkill) {
-			const identityGeneration = this.sessionManager.getSessionIdentityGeneration();
 			const confirmedEmpty = this.#workflowHydrationConfirmedEmpty;
 			if (
 				skipConfirmedEmpty &&
@@ -19733,7 +19808,37 @@ export class AgentSession {
 		this.#workflowHydrationRetrySessionId = undefined;
 		if (activeSkill && isCanonicalGjcWorkflowSkill(activeSkill.trim())) {
 			this.#workflowHydrationConfirmedEmpty = undefined;
-			if (!inMemoryActiveSkill) this.#durableWorkflowSkillState = { skill: activeSkill.trim(), sessionId };
+			if (!inMemoryActiveSkill) {
+				const resolvedSkill = activeSkill.trim();
+				this.#durableWorkflowSkillState = { skill: resolvedSkill, sessionId };
+				this.#durableWorkflowSignature = undefined;
+				if (signatureBeforeRead) {
+					let signatureAfterRead: ActiveStateSignature | undefined;
+					try {
+						signatureAfterRead = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+					} catch {
+						signatureAfterRead = undefined;
+					}
+					if (
+						signatureAfterRead &&
+						activeStateSignaturesEqual(signatureBeforeRead, signatureAfterRead) &&
+						!this.#isDisposed &&
+						!this.#sessionAdmissionClosing &&
+						this.sessionManager.getSessionId() === sessionId &&
+						this.sessionManager.getSessionIdentityGeneration() === identityGeneration &&
+						this.#promptGeneration === promptGeneration &&
+						this.#activeSkillState === activeSkillState &&
+						this.#durableWorkflowSkillState?.skill === resolvedSkill &&
+						this.#durableWorkflowSkillState?.sessionId === sessionId
+					) {
+						this.#durableWorkflowSignature = {
+							sessionId,
+							identityGeneration,
+							durableSignature: signatureBeforeRead,
+						};
+					}
+				}
+			}
 			if (fence) {
 				// Exact view restoration must join prompt rebuilding and fence its publication.
 				if (
@@ -19753,6 +19858,7 @@ export class AgentSession {
 			}
 		} else {
 			if (this.#durableWorkflowSkillState?.sessionId === sessionId) this.#durableWorkflowSkillState = undefined;
+			if (this.#durableWorkflowSignature?.sessionId === sessionId) this.#durableWorkflowSignature = undefined;
 			if (!inMemoryActiveSkill) {
 				let signatureAfterRead: ActiveStateSignature | undefined;
 				try {
@@ -21222,8 +21328,10 @@ export class AgentSession {
 		// refresh below replaces or clears it.
 		if (confirmedInterview) {
 			this.#durableWorkflowSkillState = { skill, sessionId };
+			this.#durableWorkflowSignature = undefined;
 		} else if (active && (canonicalWorkflowSkill || this.#durableWorkflowSkillState?.sessionId !== sessionId)) {
 			this.#durableWorkflowSkillState = undefined;
+			this.#durableWorkflowSignature = undefined;
 		}
 		this.#activeSkillState = active ? { skill, sessionId } : undefined;
 		this.#workflowHydrationConfirmedEmpty = undefined;
@@ -21348,6 +21456,7 @@ export class AgentSession {
 			if (preclaimedUserIntentEpoch !== undefined)
 				this.#deepInterviewPreclaimedCustomInputEpochs.set(message, preclaimedUserIntentEpoch);
 			let queuedOwner: QueuedFollowUpOwner | undefined;
+			let queuedOwnerWithdrawn = false;
 			try {
 				await this.sendCustomMessage(message, {
 					skillWait: options.skillWait,
@@ -21360,6 +21469,9 @@ export class AgentSession {
 					preflightSignal: options.preflightSignal,
 					onQueuedOwner: owner => {
 						queuedOwner = owner;
+					},
+					onPreflightWithdrawn: () => {
+						queuedOwnerWithdrawn = true;
 					},
 				});
 				options.promptPreflightGuard?.();
@@ -21376,7 +21488,7 @@ export class AgentSession {
 						options.promptPrelude.workflowIntentDiff,
 					);
 			} catch (error) {
-				queuedOwner?.cancel();
+				if (queuedOwner) this.#throwQueuedSubmissionRefusal(error, queuedOwnerWithdrawn || queuedOwner.cancel());
 				throw error;
 			}
 			return;
@@ -22312,6 +22424,11 @@ export class AgentSession {
 	/**
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
+	#throwQueuedSubmissionRefusal(error: unknown, withdrawn: boolean): never {
+		if (withdrawn) throw error;
+		throw new QueuedSubmissionUncertainError(error);
+	}
+
 	/**
 	 * Accepts a prompt queued against a live turn. A transition admitted while the enqueue awaited
 	 * (compaction, MCP control or a history transition) is refused here, after the message is already
@@ -22331,11 +22448,7 @@ export class AgentSession {
 			else options?.onPreflightAccepted?.();
 			this.#assertExternalSessionIngress();
 		} catch (error) {
-			if (queued.cancel()) throw error;
-			throw new Error(
-				"The session changed after this message was queued. Check the conversation before sending it again.",
-				{ cause: error },
-			);
+			this.#throwQueuedSubmissionRefusal(error, queued.cancel());
 		}
 		if (!workflowIntentDiff) return;
 		try {
@@ -22465,11 +22578,12 @@ export class AgentSession {
 		signal: AbortSignal | undefined,
 		owner: QueuedFollowUpOwner,
 		state?: TrackedQueuedInput,
+		onWithdrawn?: () => void,
 	): void {
 		if (!signal) return;
 		const cancelQueued = () => {
-			if (state) state.submission.cancel();
-			else owner.cancel();
+			const withdrawn = state ? state.submission.cancel() : owner.cancel();
+			if (withdrawn) onWithdrawn?.();
 		};
 		const removeListener = () => signal.removeEventListener("abort", cancelQueued);
 		if (state) state.removePreflightAbortListener = removeListener;
@@ -23321,7 +23435,12 @@ export class AgentSession {
 					this.#releaseDeferredSdkFollowUps();
 					return true;
 				};
-				this.#bindPreflightAbortCancellation(options?.preflightSignal, { cancel: cancelAdmittedSteer });
+				this.#bindPreflightAbortCancellation(
+					options?.preflightSignal,
+					{ cancel: cancelAdmittedSteer },
+					undefined,
+					options.onPreflightWithdrawn,
+				);
 				options.onQueuedOwner?.({ cancel: cancelAdmittedSteer });
 			} else {
 				if (target !== undefined) throw new AgentBusyError();
@@ -23357,7 +23476,12 @@ export class AgentSession {
 				);
 				// Bind cancellation signal to queued follow-up so an aborted preflight prevents execution
 				// (review P2 issue #7321)
-				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp);
+				this.#bindPreflightAbortCancellation(
+					options?.preflightSignal,
+					queuedFollowUp,
+					undefined,
+					options.onPreflightWithdrawn,
+				);
 				options.onQueuedOwner?.(queuedFollowUp);
 				if (options.preflightSignal?.aborted) throw promptPreflightCancelledError();
 				if (this.#abortUnwind && !sequential) this.#abortUnwindSteerFallbacks.push(appMessage);
@@ -23401,7 +23525,12 @@ export class AgentSession {
 				},
 			);
 			// Bind abort signal to the queued custom-message follow-up (review P2 #7321).
-			this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp);
+			this.#bindPreflightAbortCancellation(
+				options?.preflightSignal,
+				queuedFollowUp,
+				undefined,
+				options?.onPreflightWithdrawn,
+			);
 			options?.onQueuedOwner?.(queuedFollowUp);
 			if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
 			this.#bindCustomDisplayEntry(appMessage, "followUp");
@@ -23802,15 +23931,21 @@ export class AgentSession {
 					allowDuringSessionTransition: this.#hasCommittedSuccessorTrackedAdmission(options),
 					expectedPromptHandle: options?.expectedPromptHandle,
 				});
-				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp, trackedQueuedInput);
+				let queuedFollowUpWithdrawn = false;
+				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp, trackedQueuedInput, () => {
+					queuedFollowUpWithdrawn = true;
+				});
 				try {
 					assertPreflightStillOpen();
 					options?.onPreflightAccepted?.();
 					assertPreflightStillOpen();
 				} catch (error) {
-					if (trackedQueuedInput) this.#settleTrackedAdmissionCallbackFailure(trackedQueuedInput, queuedFollowUp);
-					else queuedFollowUp.cancel();
-					throw error;
+					const withdrawn =
+						queuedFollowUpWithdrawn ||
+						(trackedQueuedInput
+							? this.#settleTrackedAdmissionCallbackFailure(trackedQueuedInput, queuedFollowUp)
+							: queuedFollowUp.cancel());
+					this.#throwQueuedSubmissionRefusal(error, withdrawn);
 				}
 				return trackedQueuedInput?.submission;
 			}
@@ -23840,15 +23975,21 @@ export class AgentSession {
 				// aborted invocation must cancel the exact submission it admitted:
 				// otherwise the steer stays executable after its caller gave up
 				// (exact-head review P1).
-				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedSteer, trackedQueuedInput);
+				let queuedSteerWithdrawn = false;
+				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedSteer, trackedQueuedInput, () => {
+					queuedSteerWithdrawn = true;
+				});
 				try {
 					assertPreflightStillOpen();
 					options?.onPreflightAccepted?.();
 					assertPreflightStillOpen();
 				} catch (error) {
-					if (trackedQueuedInput) this.#settleTrackedAdmissionCallbackFailure(trackedQueuedInput, queuedSteer);
-					else queuedSteer.cancel();
-					throw error;
+					const withdrawn =
+						queuedSteerWithdrawn ||
+						(trackedQueuedInput
+							? this.#settleTrackedAdmissionCallbackFailure(trackedQueuedInput, queuedSteer)
+							: queuedSteer.cancel());
+					this.#throwQueuedSubmissionRefusal(error, withdrawn);
 				}
 				return trackedQueuedInput?.submission;
 			}
@@ -23870,7 +24011,10 @@ export class AgentSession {
 					external: true,
 					sdkRunToken: internalOptions?.sdkRunToken,
 				});
-				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedSteer);
+				let queuedSteerWithdrawn = false;
+				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedSteer, undefined, () => {
+					queuedSteerWithdrawn = true;
+				});
 				// Dispatch-race disposition (#4668 review P1): the SDK snapshot-decided
 				// this submission starts its own turn (idle at dispatch), but the
 				// session began streaming before sendUserMessage ran, so the message
@@ -23886,8 +24030,7 @@ export class AgentSession {
 					options?.onPreflightAccepted?.();
 					assertPreflightStillOpen();
 				} catch (error) {
-					queuedSteer.cancel();
-					throw error;
+					this.#throwQueuedSubmissionRefusal(error, queuedSteerWithdrawn || queuedSteer.cancel());
 				}
 				return;
 			}
