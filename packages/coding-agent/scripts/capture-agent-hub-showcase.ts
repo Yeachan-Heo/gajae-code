@@ -36,7 +36,6 @@ async function main(): Promise<void> {
 	const args = process.argv.slice(2);
 	if (args.length !== 2 || args[0] !== "--out" || !args[1]) throw new Error(`Usage: ${CANONICAL_COMMAND}`);
 	const root = path.resolve(args[1]);
-	await fs.rm(root, { recursive: true, force: true });
 	await fs.mkdir(root, { recursive: true });
 	const fixtureSource = await fs.readFile(path.resolve(FIXTURE_PATH), "utf8");
 	const sourceHashes: Record<string, string> = {

@@ -287,7 +287,7 @@ class RouterSubsessionChild implements SubsessionChild {
 	readonly cwd: string;
 	readonly transcriptRef: string;
 	readonly #connectionId: string;
-	readonly #turns = new Map<string, { wireRef: string; turn?: SubsessionTurn; text?: string }>();
+	readonly #turns = new Map<string, { wireRef: string; turn?: SubsessionTurn; text?: string; dispatched?: boolean }>();
 	#closing = false;
 	readonly #steers = new Map<string, { binding: string; wireRef: string }>();
 	readonly #cursors = new Map<string, ReadCursor>();
@@ -327,7 +327,10 @@ class RouterSubsessionChild implements SubsessionChild {
 		this.#assertPin(result(await this.parent.childAuthority(this.sessionId)).pin);
 		this.#assertAttachment();
 	}
-	async #request(frame: Record<string, unknown>, options?: { turn?: boolean }): Promise<Record<string, unknown>> {
+	async #request(
+		frame: Record<string, unknown>,
+		options?: { turn?: boolean; onDispatch?: () => void },
+	): Promise<Record<string, unknown>> {
 		const turn = options?.turn === true;
 		if (turn) this.#assertNotClosing();
 		await this.#authorize();
@@ -337,6 +340,7 @@ class RouterSubsessionChild implements SubsessionChild {
 				this.#assertAttachment();
 				if (turn) this.#assertNotClosing();
 			},
+			...(options?.onDispatch ? { onDispatch: () => options.onDispatch?.() } : {}),
 			...(turn
 				? {
 						dispatchFence: async (dispatch: () => Promise<Record<string, unknown>>) => {
@@ -360,7 +364,7 @@ class RouterSubsessionChild implements SubsessionChild {
 	}
 	async #reconcilePrompt(
 		clientRef: string,
-		reserved: { wireRef: string; turn?: SubsessionTurn; text?: string },
+		reserved: { wireRef: string; turn?: SubsessionTurn; text?: string; dispatched?: boolean },
 	): Promise<SubsessionTurn | undefined> {
 		const response = result(
 			await this.#request({
@@ -409,6 +413,11 @@ class RouterSubsessionChild implements SubsessionChild {
 		if (existing) {
 			const reconciled = await this.#reconcilePrompt(clientRef, existing);
 			if (reconciled) return reconciled;
+			if (existing.dispatched)
+				throw new SdkClientError(
+					"uncertain_after_send",
+					"Prompt delivery is unconfirmed; the host no longer retains a result for this reference.",
+				);
 		}
 		let reserved = existing;
 		if (!reserved) {
@@ -426,7 +435,12 @@ class RouterSubsessionChild implements SubsessionChild {
 						operation: "turn.prompt",
 						input: { text, clientRef: reserved.wireRef },
 					},
-					{ turn: true },
+					{
+						turn: true,
+						onDispatch: () => {
+							reserved.dispatched = true;
+						},
+					},
 				),
 			);
 		} catch (error) {

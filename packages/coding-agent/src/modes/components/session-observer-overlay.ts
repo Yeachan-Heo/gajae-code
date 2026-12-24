@@ -811,8 +811,11 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				}
 				this.#requestRender();
 			});
-			const pending = this.#detail.pendingSteerDraft();
+			const pendingPrompt = this.#detail.pendingPrompt();
+			const pending = pendingPrompt?.text ?? this.#detail.pendingSteerDraft();
 			if (pending !== undefined && this.#composer.getValue() === "") this.#composer.setValue(pending);
+			if (pendingPrompt && this.#composer.getValue() === pendingPrompt.text)
+				this.#notice = "Delivery unconfirmed; retry the same draft.";
 			this.#detail.start();
 			return;
 		}
@@ -884,7 +887,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				return;
 			}
 			this.#composing = true;
-			this.#notice = "";
+			this.#notice = this.#recipient?.pendingPrompt() ? "Delivery unconfirmed; retry the same draft." : "";
 			return;
 		}
 		if (this.#observeKeys.some(key => matchesKey(keyData, key))) {

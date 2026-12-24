@@ -266,6 +266,39 @@ test("IRC counts only unseen retained observations and scrolls back without losi
 	expect(ledger.unreadCount).toBe(0);
 });
 
+test("hub hints list every configured observe shortcut with one Esc presentation", () => {
+	const registry = new SessionObserverRegistry();
+	registry.setMainSession();
+	const sessions = new SessionObserverOverlayComponent(registry, () => {}, [], { startOnRoster: true });
+	const hub = new SessionHub(
+		sessions,
+		new IrcObservationLedger(),
+		undefined,
+		["ctrl+s", "ctrl+o"],
+		{ close() {}, requestRender() {} },
+		"Jobs",
+		undefined,
+		{ formatKey: key => (key === "ctrl+s" ? "Ctrl+S" : key === "ctrl+o" ? "Ctrl+O" : key) },
+	);
+	const view = Bun.stripANSI(hub.render(120).join("\n"));
+	expect(view).toContain("Esc/Ctrl+S/Ctrl+O:main");
+	hub.dispose();
+	const escapedRegistry = new SessionObserverRegistry();
+	escapedRegistry.setMainSession();
+	const escapedSessions = new SessionObserverOverlayComponent(escapedRegistry, () => {}, [], { startOnRoster: true });
+	const escapedHub = new SessionHub(
+		escapedSessions,
+		new IrcObservationLedger(),
+		undefined,
+		["escape", "ctrl+s"],
+		{ close() {}, requestRender() {} },
+		"Jobs",
+		undefined,
+		{ formatKey: key => (key === "ctrl+s" ? "Ctrl+S" : key) },
+	);
+	expect(Bun.stripANSI(escapedHub.render(120).join("\n"))).toContain("Esc/Ctrl+S:main");
+	escapedHub.dispose();
+});
 test("failed subsession cards show local admission reasons without backend output or a Hub target", async () => {
 	for (const [code, message] of [
 		["capacity", "Subsession capacity has been reached."],

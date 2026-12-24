@@ -9,6 +9,12 @@ import {
 } from "../test/fixtures/tui/agent-hub-showcase";
 
 const FIXTURE_PATH = "packages/coding-agent/test/fixtures/tui/agent-hub-showcase.ts";
+const SOURCE_FILES = [
+	"packages/coding-agent/src/modes/components/session-hub.ts",
+	"packages/coding-agent/src/modes/components/session-observer-overlay.ts",
+	"packages/coding-agent/src/modes/components/jobs-overlay.ts",
+	"packages/coding-agent/src/modes/hosted-focus.ts",
+];
 
 function sha256(value: string): string {
 	return new Bun.CryptoHasher("sha256").update(value).digest("hex");
@@ -57,10 +63,20 @@ const REQUIRED_SNIPPETS: Partial<Record<AgentHubShowcaseStateId, string[]>> = {
 	"return-main-draft": ["main draft preserved"],
 };
 
+function verifySourceHashes(key: string, recorded: unknown, expected: Record<string, string>): void {
+	expect(recorded && typeof recorded === "object" && !Array.isArray(recorded), `${key} source hashes missing`);
+	const source = recorded as Record<string, unknown>;
+	const actualKeys = Object.keys(source).sort();
+	const expectedKeys = Object.keys(expected).sort();
+	expect(actualKeys.join("\u0000") === expectedKeys.join("\u0000"), `${key} source hash entries mismatch`);
+	for (const name of expectedKeys) expect(source[name] === expected[name], `${key} stale source hash ${name}`);
+}
+
 async function verifyEntry(
 	entry: AgentHubShowcaseEntry,
 	index: Map<string, Record<string, unknown>>,
 	root: string,
+	sources: Record<string, string>,
 ): Promise<void> {
 	const key = entryKey(entry);
 	const manifestEntry = index.get(key);
@@ -81,6 +97,7 @@ async function verifyEntry(
 		metadata.provenance?.live_pty === false && metadata.provenance?.network === false,
 		`${key} network/pty claim`,
 	);
+	verifySourceHashes(key, metadata.hashes?.source, sources);
 	const terminalTxt = await fs.readFile(path.join(root, key, "terminal.txt"), "utf8");
 	const terminalAnsi = await fs.readFile(path.join(root, key, "terminal-ansi.txt"), "utf8");
 	const terminalHtml = await fs.readFile(path.join(root, key, "terminal.html"), "utf8");
@@ -142,6 +159,8 @@ export async function verifyAgentHubShowcase(rootInput: string): Promise<{ entri
 	expect(manifest.version === "agent-hub-showcase-v1", "manifest version");
 	expect(manifest.fixture === FIXTURE_PATH, "manifest fixture path");
 	const fixtureHash = sha256(await readText(path.resolve(FIXTURE_PATH)));
+	const sources: Record<string, string> = { fixture: fixtureHash };
+	for (const file of SOURCE_FILES) sources[file] = sha256(await readText(path.resolve(file)));
 	expect(manifest.provenance?.fixture === true, "manifest fixture provenance");
 	expect(manifest.provenance?.live_pty === false, "manifest live-PTY provenance");
 	expect(manifest.provenance?.network === false, "manifest network provenance");
@@ -157,10 +176,8 @@ export async function verifyAgentHubShowcase(rootInput: string): Promise<{ entri
 			`manifest missing required state ${stateId}`,
 		);
 	}
-	for (const entry of AGENT_HUB_SHOWCASE_ENTRIES) await verifyEntry(entry, index, root);
-	// Verify source hash binding on one metadata file and ensure scrolling states differ.
-	const firstMeta = JSON.parse(await readText(path.join(root, String(entries[0]!.metadata_path))));
-	expect(firstMeta.hashes?.source?.fixture === fixtureHash, "metadata fixture hash binding");
+	for (const entry of AGENT_HUB_SHOWCASE_ENTRIES) await verifyEntry(entry, index, root, sources);
+	// Ensure scrolling states differ.
 	for (const stateId of ["sessions-gjc-detail-scroll", "irc-scroll"] as const) {
 		for (const viewport of [
 			{ columns: 80, rows: 24 },
