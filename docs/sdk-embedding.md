@@ -839,6 +839,14 @@ turn lands while the commit callback is pending, the revision refuses the edit
 without rolling back that turn. Selecting an existing answer starts no run and
 invokes neither callback.
 
+`getEmbeddedPromptRevision(session, entryId)` reads the prompt's zero-based
+`index`, sibling `count`, and optional `previous` and `next` entry IDs without
+moving the session. Only answered branches are navigation targets. An unanswered
+prompt at the current leaf can show navigation to earlier answers, but it is not
+a target from another prompt. The helper returns `undefined` for a single choice,
+a missing prompt, or a transitioning or disposed session. Re-read it after a
+branch change; the result is display metadata, not permission to select a branch.
+
 Retain the original text and attachment payload independently of redacted
 presentation DTOs until a correlated outcome is known. `removed` and its
 `reason` are meaningful terminal outcomes, not successful delivery. In particular,

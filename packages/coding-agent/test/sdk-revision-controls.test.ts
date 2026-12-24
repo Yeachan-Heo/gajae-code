@@ -8,16 +8,17 @@ import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@gajae-code/coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
-import {
-	reviseSession,
-	SDK_REVISION_MAX_BODY_CHARS,
-	SdkRevisionError,
-} from "@gajae-code/coding-agent/sdk/revision-controls";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager, type SessionMessageEntry } from "@gajae-code/coding-agent/session/session-manager";
 import { EventBus } from "@gajae-code/coding-agent/utils/event-bus";
 import { TempDir } from "@gajae-code/utils";
+import {
+	getEmbeddedPromptRevision,
+	reviseSession,
+	SDK_REVISION_MAX_BODY_CHARS,
+	SdkRevisionError,
+} from "../src/sdk/revision-controls";
 import { MAX_IMAGE_INPUT_BYTES, MAX_STAGED_PROMPT_IMAGES } from "../src/utils/image-limits";
 import { awaitedJobSession } from "./helpers/awaited-job-session";
 
@@ -923,6 +924,59 @@ describe("SDK same-session native prompt revision", () => {
 		expect(session.sessionManager.getLeafId()).toBe(previousLeaf);
 		expect(navigation).toHaveBeenCalledTimes(1);
 		expect(model.calls).toHaveLength(1);
+	});
+
+	it("getEmbeddedPromptRevision projects answered sibling prompts and refreshes its cache", async () => {
+		const manager = SessionManager.inMemory(dir.path());
+		try {
+			const assistantMessage = (text: string, timestamp: number) =>
+				manager.appendMessage({
+					role: "assistant",
+					content: [{ type: "text", text }],
+					api: "anthropic-messages",
+					provider: "anthropic",
+					model: "test",
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp,
+				});
+			const first = manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+			assistantMessage("first answer", 2);
+			manager.resetLeaf();
+			const second = manager.appendMessage({ role: "user", content: "second", timestamp: 3 });
+			assistantMessage("second answer", 4);
+			manager.resetLeaf();
+			const pending = manager.appendMessage({ role: "user", content: "pending", timestamp: 5 });
+			const lifecycle = { generation: 0, transitioning: false, disposed: false };
+			const view = { sessionLifecycle: lifecycle, sessionManager: manager } as unknown as AgentSession;
+			expect(getEmbeddedPromptRevision(view, first)).toEqual({ index: 0, count: 2, next: second });
+			expect(getEmbeddedPromptRevision(view, second)).toEqual({ index: 1, count: 2, previous: first });
+			expect(getEmbeddedPromptRevision(view, pending)).toEqual({ index: 2, count: 3, previous: second });
+
+			manager.branch(first);
+			expect(getEmbeddedPromptRevision(view, pending)).toBeUndefined();
+
+			manager.branch(pending);
+			expect(getEmbeddedPromptRevision(view, first)).toEqual({ index: 0, count: 2, next: second });
+			assistantMessage("pending answer", 6);
+			expect(getEmbeddedPromptRevision(view, first)).toEqual({ index: 0, count: 3, next: second });
+			expect(getEmbeddedPromptRevision(view, pending)).toEqual({ index: 2, count: 3, previous: second });
+
+			lifecycle.transitioning = true;
+			expect(getEmbeddedPromptRevision(view, pending)).toBeUndefined();
+			lifecycle.transitioning = false;
+			lifecycle.disposed = true;
+			expect(getEmbeddedPromptRevision(view, pending)).toBeUndefined();
+		} finally {
+			await manager.close();
+		}
 	});
 });
 

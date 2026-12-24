@@ -1,9 +1,14 @@
 import { type AttemptScope, attemptScopesEqual } from "@gajae-code/agent-core/attempt-scope";
 import type { ImageContent } from "@gajae-code/ai/core";
 import type { AgentSession, PromptOptions } from "../session/agent-session";
-import { getSessionMessageEntryId, type SessionManager } from "../session/session-manager";
+import { getSessionMessageEntryId, type SessionEntry, type SessionManager } from "../session/session-manager";
 import { PromptImageUploadStore, retirePromptImageReservation } from "./host/prompt-image-upload";
-import { normalizeSdkRevisionInput, type SdkRevisionResult, validRevisionEntryId } from "./protocol/revision-contracts";
+import {
+	normalizeSdkRevisionInput,
+	type SdkRevisionInput,
+	type SdkRevisionResult,
+	validRevisionEntryId,
+} from "./protocol/revision-contracts";
 
 export { SDK_REVISION_MAX_BODY_CHARS, type SdkRevisionResult } from "./protocol/revision-contracts";
 
@@ -42,6 +47,19 @@ export interface SdkRevisionRuntimeOptions {
 	sdkRunCapability?: unknown;
 	onRunAccepted?: PromptOptions["onRunAccepted"];
 	onPreflightAcceptCommit?: PromptOptions["onPreflightAcceptCommit"];
+}
+
+export type EmbeddedRevisionInput =
+	| Omit<Extract<SdkRevisionInput, { action?: "edit" }>, "sessionId">
+	| Omit<Extract<SdkRevisionInput, { action: "select" }>, "sessionId">;
+export type EmbeddedRevisionOptions = Pick<SdkRevisionRuntimeOptions, "onRunAccepted" | "onPreflightAcceptCommit">;
+
+/** Answered sibling prompt revisions; identifiers are exact transcript entry IDs. */
+export interface EmbeddedPromptRevision {
+	index: number;
+	count: number;
+	previous?: string;
+	next?: string;
 }
 
 // Retain admission across navigation, normal prompt execution, and persistence.
@@ -138,29 +156,49 @@ export async function restoreSessionView(session: AgentSession, view: SdkSession
 }
 
 // Manager ownership prevents a successor session from inheriting remembered branches.
-const rememberedLeaves = new WeakMap<SessionManager, { identity: number; leaves: Map<string, string> }>();
+const rememberedLeaves = new WeakMap<
+	SessionManager,
+	{ identity: number; leaves: Map<string, string>; version: number }
+>();
 const MAX_REMEMBERED_PROMPTS = 4096;
 
-function branchLeaves(manager: SessionManager): Map<string, string> {
+function rememberedState(manager: SessionManager): {
+	identity: number;
+	leaves: Map<string, string>;
+	version: number;
+} {
 	let state = rememberedLeaves.get(manager);
 	const identity = manager.getSessionIdentityGeneration();
 	if (!state || state.identity !== identity) {
-		state = { identity, leaves: new Map() };
+		state = { identity, leaves: new Map(), version: 0 };
 		rememberedLeaves.set(manager, state);
 	}
-	return state.leaves;
+	return state;
+}
+
+function branchLeaves(manager: SessionManager): Map<string, string> {
+	return rememberedState(manager).leaves;
+}
+
+/** Read-only version of the remembered-leaf state for caches that project selection availability. */
+function revisionMemoryVersion(manager: SessionManager): number {
+	return rememberedState(manager).version;
 }
 
 function rememberBranch(manager: SessionManager): void {
 	const leaf = manager.getLeafId();
 	if (!leaf) return;
-	const leaves = branchLeaves(manager);
+	const state = rememberedState(manager);
+	const leaves = state.leaves;
+	let changed = false;
 	for (const entry of manager.getBranch()) {
 		if (entry.type !== "message" || entry.message.role !== "user") continue;
 		leaves.delete(entry.id);
 		leaves.set(entry.id, leaf);
 		if (leaves.size > MAX_REMEMBERED_PROMPTS) leaves.delete(leaves.keys().next().value!);
+		changed = true;
 	}
+	if (changed) state.version++;
 }
 
 function selectionLeaf(manager: SessionManager, entryId: string): string {
@@ -171,16 +209,7 @@ function selectionLeaf(manager: SessionManager, entryId: string): string {
 	let current = entryId;
 	while (!visited.has(current)) {
 		visited.add(current);
-		// Archived PromptRevisions semantics: newest direct child by timestamp,
-		// retaining manager order for ties and unreadable timestamps.
-		const next = manager
-			.getChildren(current)
-			.map((entry, order) => ({ entry, order, time: Date.parse(entry.timestamp) }))
-			.sort((left, right) => {
-				const elapsed = left.time - right.time;
-				return (Number.isNaN(elapsed) ? 0 : elapsed) || left.order - right.order;
-			})
-			.at(-1)?.entry;
+		const next = orderedRevisionEntries(manager.getChildren(current)).at(-1);
 		if (!next) break;
 		current = next.id;
 	}
@@ -194,6 +223,120 @@ function answeredBranch(manager: SessionManager, entryId: string, leaf: string):
 		index >= 0 &&
 		branch.slice(index + 1).some(entry => entry.type === "message" && entry.message.role === "assistant")
 	);
+}
+
+/** Read-only equivalent of the leaf a select of `entryId` would navigate to. */
+function revisionSelectionLeaf(manager: SessionManager, entryId: string): string {
+	const leaf = manager.getLeafId();
+	if (leaf && manager.getBranch(leaf).some(entry => entry.id === entryId)) return leaf;
+	return selectionLeaf(manager, entryId);
+}
+
+/** Whether selecting `entryId` would land on a branch with an assistant answer after it. */
+function isRevisionSelectable(manager: SessionManager, entryId: string): boolean {
+	return answeredBranch(manager, entryId, revisionSelectionLeaf(manager, entryId));
+}
+
+const isUserPrompt = (entry: SessionEntry | undefined): boolean =>
+	entry?.type === "message" && entry.message.role === "user";
+const isConversation = (entry: SessionEntry): boolean =>
+	entry.type === "message" ||
+	entry.type === "custom_message" ||
+	entry.type === "compaction" ||
+	entry.type === "branch_summary";
+
+/** Oldest first, retaining manager order for ties and unreadable timestamps. */
+function orderedRevisionEntries(entries: SessionEntry[]): SessionEntry[] {
+	return entries
+		.map((entry, order) => ({ entry, order, time: Date.parse(entry.timestamp) }))
+		.sort((left, right) => {
+			const elapsed = left.time - right.time;
+			return (Number.isNaN(elapsed) ? 0 : elapsed) || left.order - right.order;
+		})
+		.map(item => item.entry);
+}
+
+const promptRevisionCache = new WeakMap<
+	SessionManager,
+	{
+		identity: number;
+		leaf: string | null;
+		memoryVersion: number;
+		entryRevision: number;
+		leafRevision: number;
+		revisions: Map<string, EmbeddedPromptRevision | null>;
+	}
+>();
+
+/** Project sibling prompt navigation without changing the session view or admitting a revision. */
+export function getEmbeddedPromptRevision(session: AgentSession, entryId: string): EmbeddedPromptRevision | undefined {
+	if (session.sessionLifecycle.disposed || session.sessionLifecycle.transitioning) return undefined;
+	const manager = session.sessionManager;
+	const identity = manager.getSessionIdentityGeneration();
+	const leaf = manager.getLeafId();
+	const memoryVersion = revisionMemoryVersion(manager);
+	const snapshot = manager.revisionSnapshot();
+	let cache = promptRevisionCache.get(manager);
+	if (
+		!cache ||
+		cache.identity !== identity ||
+		cache.leaf !== leaf ||
+		cache.memoryVersion !== memoryVersion ||
+		cache.entryRevision !== snapshot.entry ||
+		cache.leafRevision !== snapshot.leaf
+	) {
+		cache = {
+			identity,
+			leaf,
+			memoryVersion,
+			entryRevision: snapshot.entry,
+			leafRevision: snapshot.leaf,
+			revisions: new Map(),
+		};
+		promptRevisionCache.set(manager, cache);
+	}
+	const cached = cache.revisions.get(entryId);
+	if (cached !== undefined) return cached ? { ...cached } : undefined;
+	const entry = manager.getEntry(entryId);
+	if (!entry || !isUserPrompt(entry)) return undefined;
+	let anchor = entry.parentId;
+	const ancestors = new Set<string>();
+	while (anchor) {
+		if (ancestors.has(anchor)) return undefined;
+		ancestors.add(anchor);
+		const parent = manager.getEntry(anchor);
+		if (!parent || isConversation(parent)) break;
+		anchor = parent.parentId;
+	}
+	const children = (id: string | null) =>
+		orderedRevisionEntries(id === null ? manager.getTree().map(node => node.entry) : manager.getChildren(id));
+	const prompts: SessionEntry[] = [];
+	const pending = children(anchor);
+	const visited = new Set<string>();
+	for (let index = 0; index < pending.length; index++) {
+		const candidate = pending[index]!;
+		if (visited.has(candidate.id)) continue;
+		visited.add(candidate.id);
+		if (isUserPrompt(candidate)) prompts.push(candidate);
+		else if (!isConversation(candidate)) {
+			for (const child of children(candidate.id)) pending.push(child);
+		}
+	}
+	const revisions = orderedRevisionEntries(prompts).filter(
+		prompt => (prompt.id === entryId && leaf === entryId) || isRevisionSelectable(manager, prompt.id),
+	);
+	const index = revisions.findIndex(prompt => prompt.id === entryId);
+	const result =
+		index < 0 || revisions.length < 2
+			? undefined
+			: {
+					index,
+					count: revisions.length,
+					...(index > 0 ? { previous: revisions[index - 1]!.id } : {}),
+					...(index < revisions.length - 1 ? { next: revisions[index + 1]!.id } : {}),
+				};
+	cache.revisions.set(entryId, result ?? null);
+	return result ? { ...result } : undefined;
 }
 
 function idle(session: AgentSession): void {
@@ -271,9 +414,11 @@ export async function reviseSession(
 		return entries.length === before.size && entries.every(entry => before.has(entry.id));
 	};
 
-	rememberBranch(manager);
-	const leafToSelect = request.action === "select" ? selectionLeaf(manager, entryId) : undefined;
+	// Resolve the selection leaf before rememberBranch can evict the remembered
+	// continuation, so read-only projections and select observe the same target.
+	const leafToSelect = request.action === "select" ? revisionSelectionLeaf(manager, entryId) : undefined;
 	if (leafToSelect && !answeredBranch(manager, entryId, leafToSelect)) throw new SdkRevisionError("invalid_input");
+	rememberBranch(manager);
 	let imageReservation: { images: ImageContent[]; release: () => void } | undefined;
 	let imageRunId: string | undefined;
 	let navigationStarted = false;
