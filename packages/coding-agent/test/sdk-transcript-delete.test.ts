@@ -731,6 +731,11 @@ describe("deleteSessionTranscript managed contract", () => {
 			if (shortPath === undefined) return;
 			expect(shortPath).not.toBe(longPath);
 			expect(await fs.exists(shortPath)).toBe(true);
+			// Insert an unrelated open first. A missing short leaf must still select
+			// the captured deletion, not the first possible alias in insertion order.
+			const sibling = path.join(directory, "B.jsonl");
+			await Bun.write(sibling, messageLine("other transcript"));
+			const closeSibling = enterManagedSessionOpenBarrier(sibling);
 			const release = await acquireManagedSessionDeleteBarrier(longPath);
 			try {
 				expect(() => enterManagedSessionOpenBarrier(shortPath)()).toThrow(ManagedSessionDeletionInProgressError);
@@ -743,8 +748,10 @@ describe("deleteSessionTranscript managed contract", () => {
 				expect(() => assertNoManagedSessionDeletionInProgress(shortPath)).toThrow(
 					ManagedSessionDeletionInProgressError,
 				);
+				assertNoManagedSessionDeletionInProgress(sibling);
 			} finally {
 				release();
+				closeSibling();
 			}
 			assertNoManagedSessionDeletionInProgress(shortPath);
 			enterManagedSessionOpenBarrier(shortPath)();

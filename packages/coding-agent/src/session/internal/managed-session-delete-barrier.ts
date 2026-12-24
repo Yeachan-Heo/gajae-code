@@ -71,16 +71,28 @@ function distinctEntries(left: string, right: string): boolean {
 }
 
 function normalizeBarrierKey(key: string, shortName?: string): string {
-	if (states.size === 0 || states.has(key)) return key;
+	if (states.size === 0) return key;
 	const folded = foldSpelling(key);
+	// Check every captured short name before any lexical or missing-file
+	// heuristic. An unrelated earlier open must never mask an active deletion.
+	if (process.platform === "win32") {
+		for (const [active, state] of states) {
+			if (state.shortName === folded || state.deletingPath === key) return active;
+		}
+	}
+	if (states.has(key)) return key;
+	let openMatch: string | undefined;
 	for (const [active, state] of states) {
-		if (state.shortName === folded || state.folded === shortName) return active;
+		if (state.folded === shortName) return active;
 		const target = state.deletingPath ?? active;
 		if (
 			(state.folded === folded || (target !== active && foldSpelling(target) === folded)) &&
 			!distinctEntries(target, key)
-		)
-			return active;
+		) {
+			if (state.deletingPath !== undefined) return active;
+			openMatch = active;
+			continue;
+		}
 		// An unavailable Win32 short-name lookup must not allow an already removed
 		// alias to be recreated. A managed .jsonl name is never itself an 8.3 leaf.
 		if (
@@ -91,11 +103,14 @@ function normalizeBarrierKey(key: string, shortName?: string): string {
 		) {
 			const short = /^[^.]{1,8}(?:\.[^.]{1,3})?$/u;
 			if (short.test(path.basename(key)) || short.test(path.basename(active))) {
-				if (!distinctEntries(active, key) || !fs.existsSync(key) || !fs.existsSync(active)) return active;
+				if (!distinctEntries(active, key) || !fs.existsSync(key) || !fs.existsSync(active)) {
+					if (state.deletingPath !== undefined) return active;
+					openMatch ??= active;
+				}
 			}
 		}
 	}
-	return key;
+	return openMatch ?? key;
 }
 
 function registerOpen(key: string, nested: boolean): () => void {
