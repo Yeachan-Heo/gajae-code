@@ -90,7 +90,9 @@ describe("compaction provider dispatch forwarding", () => {
 			return localRefusalResponse();
 		});
 
-		const error = await generateHandoff([message], MODEL, "k", { onProviderDispatch: hook }).catch(caught => caught);
+		const error = await generateHandoff([message], MODEL, "k", { systemPrompt: [], onProviderDispatch: hook }).catch(
+			caught => caught,
+		);
 
 		expect(seen).toBe(hook);
 		expect(isLocalDispatchRefusalError(error)).toBe(true);
