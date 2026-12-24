@@ -392,6 +392,50 @@ describe("interactive background activity indicator", () => {
 		}
 	});
 
+	it("buffers direct terminal input after the threshold checkpoint has already started", async () => {
+		const release = Promise.withResolvers<void>();
+		const { events, requests, run, firstTool, continuedTool, terminal } = await startContinuingRun(
+			"compaction",
+			release.promise,
+		);
+		const marker = "direct-terminal-after-threshold";
+		try {
+			firstTool.resolve("completed before terminal input");
+			await waitFor(() => mode.autoCompactionLoader !== undefined);
+			expect(events.filter(event => event.type === "auto_compaction_start")).toMatchObject([
+				{ reason: "threshold" },
+			]);
+			expect(events.some(event => event.type === "auto_compaction_end")).toBe(false);
+			mode.editor.setText(marker);
+			terminal.sendInput("\r");
+			await waitFor(() => mode.compactionQueuedMessages.length === 1);
+			expect(requests).toHaveLength(1);
+			expect(JSON.stringify(session.sessionManager.getBranch())).not.toContain(marker);
+			release.resolve();
+			// The TUI drains its own batch after the compaction end event releases the fence.
+			await waitFor(() => mode.compactionQueuedMessages.length === 0);
+			continuedTool.resolve("continued after terminal input");
+			await run;
+			await session.waitForIdle();
+			expect(events.filter(event => event.type === "auto_compaction_end")).toHaveLength(1);
+			expect(mode.compactionQueuedMessages).toHaveLength(0);
+			expect(requests.some(request => request.includes(marker))).toBe(true);
+			const deliveries = session.sessionManager
+				.getBranch()
+				.filter(
+					entry =>
+						entry.type === "message" &&
+						entry.message.role === "user" &&
+						JSON.stringify(entry.message.content).includes(marker),
+				);
+			expect(deliveries).toHaveLength(1);
+		} finally {
+			release.resolve();
+			continuedTool.resolve("cleanup");
+			await run;
+		}
+	});
+
 	it("retains foreground intent and background ownership across compaction and terminal cleanup", async () => {
 		const { run, firstTool, continuedTool } = await startContinuingRun("compaction");
 		const ownerId = session.getAgentId();
