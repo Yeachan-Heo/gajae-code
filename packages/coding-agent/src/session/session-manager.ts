@@ -176,6 +176,11 @@ import {
 } from "./blob-store";
 import {
 	assertNoManagedSessionDeletionInProgress,
+	hasLiveManagedTranscriptOwner,
+	type ManagedSessionLiveOwner,
+	managedSessionDeleteBarrierKey,
+	registerManagedSessionLiveOwner,
+	unregisterManagedSessionLiveOwner,
 	withManagedSessionDeleteBarrier,
 	withManagedSessionOpenBarrier,
 } from "./internal/managed-session-delete-barrier";
@@ -7844,15 +7849,6 @@ function canonicalTranscriptPathForDelete(sessionPath: string): string {
 	return path.join(canonicalizeThroughExistingAncestor(path.dirname(resolved)), path.basename(resolved));
 }
 
-/**
- * Preserve the leaf spelling for the barrier: it distinguishes live siblings on
- * case-sensitive volumes and retains aliases across unlink. Neither spelling nor
- * synchronization grants deletion authority; that requires the verified identity.
- */
-function managedSessionDeleteBarrierKey(sessionPath: string): string {
-	return canonicalTranscriptPathForDelete(sessionPath);
-}
-
 /** Compare resolved transcript spellings, folding only where Windows aliases case. */
 function sameResolvedTranscriptPath(left: string, right: string): boolean {
 	const resolvedLeft = path.resolve(left);
@@ -9529,33 +9525,29 @@ export class SessionManager {
 	}
 
 	#liveManagerReleased = false;
-
-	static #liveManagers = new Set<WeakRef<SessionManager>>();
+	#liveOwner: ManagedSessionLiveOwner | undefined;
 
 	static #registerLiveManager(manager: SessionManager): void {
-		SessionManager.#liveManagers.add(new WeakRef(manager));
+		const owner: ManagedSessionLiveOwner = {
+			isActive: () => !manager.#liveManagerReleased && !manager.#readOnlySnapshot && manager.persist,
+			owns: (sessionId, transcriptPath) =>
+				manager.#sessionId === sessionId ||
+				manager.#ownershipClaims.has(sessionId) ||
+				(manager.#sessionFile !== undefined && sameResolvedTranscriptPath(manager.#sessionFile, transcriptPath)),
+		};
+		manager.#liveOwner = owner;
+		registerManagedSessionLiveOwner(owner);
 	}
 
 	static #unregisterLiveManager(manager: SessionManager): void {
-		for (const reference of SessionManager.#liveManagers) {
-			if (reference.deref() === undefined || reference.deref() === manager)
-				SessionManager.#liveManagers.delete(reference);
-		}
+		if (!manager.#liveOwner) return;
+		unregisterManagedSessionLiveOwner(manager.#liveOwner);
+		manager.#liveOwner = undefined;
 	}
 
 	/** Same-process write owners share the claim; a delete must refuse them rather than race their rewrite. */
 	static #hasLiveTranscriptOwner(sessionId: string, transcriptPath: string): boolean {
-		for (const reference of SessionManager.#liveManagers) {
-			const manager = reference.deref();
-			if (!manager) {
-				SessionManager.#liveManagers.delete(reference);
-				continue;
-			}
-			if (manager.#liveManagerReleased || manager.#readOnlySnapshot || !manager.persist) continue;
-			if (manager.#sessionId === sessionId || manager.#ownershipClaims.has(sessionId)) return true;
-			if (manager.#sessionFile && sameResolvedTranscriptPath(manager.#sessionFile, transcriptPath)) return true;
-		}
-		return false;
+		return hasLiveManagedTranscriptOwner(sessionId, transcriptPath);
 	}
 
 	#residentBlobStores(): ResidentBlobStores {

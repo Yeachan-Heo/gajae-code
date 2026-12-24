@@ -152,6 +152,70 @@ async function waitForBarrierChange(state: BarrierState): Promise<void> {
 }
 
 /**
+ * Resolve `target` through the real path of its nearest existing ancestor,
+ * re-appending any not-yet-created trailing segments.
+ */
+function canonicalizeThroughExistingAncestor(target: string): string {
+	const resolved = path.resolve(target);
+	const tail: string[] = [];
+	let current = resolved;
+	while (true) {
+		try {
+			const real = fs.realpathSync(current);
+			return tail.length === 0 ? real : path.join(real, ...tail.reverse());
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			const parent = path.dirname(current);
+			if (parent === current) return resolved;
+			tail.push(path.basename(current));
+			current = parent;
+		}
+	}
+}
+
+/**
+ * Preserve the leaf spelling for the barrier: it distinguishes live siblings on
+ * case-sensitive volumes and retains aliases across unlink. Neither spelling nor
+ * synchronization grants deletion authority; that requires the verified identity.
+ * Resolve directory aliases but never follow a symlinked transcript leaf.
+ */
+export function managedSessionDeleteBarrierKey(sessionPath: string): string {
+	const resolved = path.resolve(sessionPath);
+	return path.join(canonicalizeThroughExistingAncestor(path.dirname(resolved)), path.basename(resolved));
+}
+
+export interface ManagedSessionLiveOwner {
+	readonly isActive: () => boolean;
+	readonly owns: (sessionId: string, transcriptPath: string) => boolean;
+}
+
+const liveOwners = new Set<WeakRef<ManagedSessionLiveOwner>>();
+
+export function registerManagedSessionLiveOwner(owner: ManagedSessionLiveOwner): void {
+	liveOwners.add(new WeakRef(owner));
+}
+
+export function unregisterManagedSessionLiveOwner(owner: ManagedSessionLiveOwner): void {
+	for (const reference of liveOwners) {
+		const current = reference.deref();
+		if (current === undefined || current === owner) liveOwners.delete(reference);
+	}
+}
+
+export function hasLiveManagedTranscriptOwner(sessionId: string, transcriptPath: string): boolean {
+	for (const reference of liveOwners) {
+		const owner = reference.deref();
+		if (!owner) {
+			liveOwners.delete(reference);
+			continue;
+		}
+		if (!owner.isActive()) continue;
+		if (owner.owns(sessionId, transcriptPath)) return true;
+	}
+	return false;
+}
+
+/**
  * Refuse a persistence write once a verified deletion has drained in-flight opens and owns
  * the transcript through exact unlink. Opens still in progress may finish their own writes;
  * the deletion then observes their live owner before mutating anything.
@@ -159,6 +223,12 @@ async function waitForBarrierChange(state: BarrierState): Promise<void> {
 export function assertNoManagedSessionDeletionInProgress(key: string): void {
 	const state = states.get(normalizeBarrierKey(key));
 	if (state?.deletingPath !== undefined && state.activeOpens === 0) throw new ManagedSessionDeletionInProgressError();
+}
+
+/** Whether the current async context already holds an open barrier for this transcript. */
+export function isManagedSessionOpenBarrierActive(key: string): boolean {
+	const normalized = normalizeBarrierKey(key);
+	return openContext.getStore()?.get(normalized)?.active === true;
 }
 
 /** Register an open from before the transcript is read through manager construction or failure. */

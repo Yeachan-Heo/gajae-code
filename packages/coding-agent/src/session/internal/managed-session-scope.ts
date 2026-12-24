@@ -107,6 +107,12 @@ import {
 	sameIdentity,
 } from "./managed-gc-retirement-codec";
 import {
+	acquireManagedSessionDeleteBarrier,
+	hasLiveManagedTranscriptOwner,
+	isManagedSessionOpenBarrierActive,
+	managedSessionDeleteBarrierKey,
+} from "./managed-session-delete-barrier";
+import {
 	acquireManagedLock,
 	assertManagedDirectoryRoot,
 	copyManagedFileNoReplace,
@@ -6256,14 +6262,29 @@ export async function reconcileManagedTombstones(
 		const discoveredTargets = retiredTargets(scope, tombstone);
 		if (!discoveredTargets || discoveredTargets.some(target => hasUnsupportedLegacyOwnerTarget(scope, target)))
 			continue;
-		if (
-			await Promise.all(discoveredTargets.map(target => cleanupCompleted(scope, tombstone, target))).then(values =>
-				values.every(Boolean),
-			)
-		)
-			continue;
+		const nonCompletedTargets: RetiredTarget[] = [];
+		for (const target of discoveredTargets) {
+			if (!(await cleanupCompleted(scope, tombstone, target))) nonCompletedTargets.push(target);
+		}
+		if (nonCompletedTargets.length === 0) continue;
+		const barrierKeyList: string[] = [];
+		let deferred = false;
+		for (const target of nonCompletedTargets) {
+			const key = managedSessionDeleteBarrierKey(target.path);
+			// Defer a tombstone whose target is the transcript this call is opening: the open
+			// barrier held by the current context would otherwise wait on itself for the delete barrier.
+			if (isManagedSessionOpenBarrierActive(key) || hasLiveManagedTranscriptOwner(target.sessionId, target.path)) {
+				deferred = true;
+				break;
+			}
+			barrierKeyList.push(key);
+		}
+		if (deferred) continue;
+		const activeBarrierKeys = [...new Set(barrierKeyList)].sort();
 		let lock: ManagedStorageLock | undefined;
+		const barrierReleases: Array<() => void> = [];
 		try {
+			for (const key of activeBarrierKeys) barrierReleases.push(await acquireManagedSessionDeleteBarrier(key));
 			lock = await acquireManagedLock(
 				path.join(managedInternalDirectory(scope), MANAGED_LOCKS_DIRECTORY),
 				path.basename(tombstone, ".json"),
@@ -6275,6 +6296,8 @@ export async function reconcileManagedTombstones(
 				discoveredLockedTargets.some(target => hasUnsupportedLegacyOwnerTarget(scope, target))
 			)
 				continue;
+			if (discoveredLockedTargets.some(target => hasLiveManagedTranscriptOwner(target.sessionId, target.path)))
+				continue;
 			const lockedTargets = await prepareManagedGcOwnerTargets(scope, discoveredLockedTargets, lock);
 			if (
 				await Promise.all(lockedTargets.map(target => cleanupCompleted(scope, tombstone, target))).then(values =>
@@ -6285,6 +6308,8 @@ export async function reconcileManagedTombstones(
 			for (const target of lockedTargets) {
 				lock.assertOwned();
 				if (await cleanupCompleted(scope, tombstone, target)) continue;
+				if (!activeBarrierKeys.includes(managedSessionDeleteBarrierKey(target.path))) continue;
+				if (hasLiveManagedTranscriptOwner(target.sessionId, target.path)) continue;
 				try {
 					const pending = pendingCleanupReceipt(scope, tombstone, target);
 					const observedPending = pending ? probePlannedCleanupDetach(target, pending) : undefined;
@@ -6604,6 +6629,7 @@ export async function reconcileManagedTombstones(
 			}
 		} finally {
 			if (lock) await lock.release();
+			for (const release of barrierReleases.reverse()) release();
 		}
 	}
 }

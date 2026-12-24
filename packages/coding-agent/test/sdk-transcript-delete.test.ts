@@ -1315,6 +1315,41 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(await Bun.file(file).exists()).toBe(false);
 	});
 
+	it("defers tombstone replay when an unchanged transcript is reopened through the explicit-path API", async () => {
+		const { file, id, cwd } = await createManagedSession();
+		const identity = captureTranscriptDeleteIdentity(file);
+		const originalBytes = await Bun.file(file).text();
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
+			if (event.flow === "direct" && event.stage === "initial") throw new Error("interrupted_explicit_reopen");
+		};
+		const interrupted = await deleteSessionTranscript(file, managedOptions(id, identity)).catch(error => error);
+		expect(interrupted).toBeInstanceOf(Error);
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+		expect(await Bun.file(file).exists()).toBe(true);
+		expect(await Bun.file(file).text()).toBe(originalBytes);
+
+		const reopened = await SessionManager.open(file, undefined, new FileSessionStorage(), "copy-retain", "shadow", {
+			surface: "sdk",
+			mode: "off",
+		});
+		try {
+			const scope = managedScopeFor(file, cwd);
+			expect(await managedSessionScope.prepareManagedSessionScopeForWrite(scope)).toMatchObject({
+				kind: "resolved",
+			});
+			expect(await Bun.file(file).exists()).toBe(true);
+			expect(await Bun.file(file).text()).toBe(originalBytes);
+
+			reopened.appendMessage({ role: "user", content: "after interrupted tombstone", timestamp: Date.now() });
+			await reopened.flush();
+			const persisted = await Bun.file(file).text();
+			expect(persisted).toContain("question");
+			expect(persisted).toContain("after interrupted tombstone");
+		} finally {
+			await reopened.close();
+		}
+	});
+
 	it.each([
 		"missing",
 		"replacement",
