@@ -1600,6 +1600,24 @@ function parsePersistedRoleStateArgs(
 	return update;
 }
 
+/** Extract the explicit lane verdict heading bound by a review artifact. */
+function extractArtifactLaneVerdict(content: string, lane: RalplanReviewLane): string | undefined {
+	const heading = lane === "critic" ? "Verdict" : "Architectural Status";
+	const sections = [...content.matchAll(/^## ([^\r\n]+)\r?\n\s*([^\r\n]+)/gm)].filter(
+		match => match[1].trim() === heading,
+	);
+	if (sections.length !== 1) return undefined;
+	const token = sections[0]?.[2].trim().match(/^(?:\*\*([A-Z]+)\*\*|`([A-Z]+)`|([A-Z]+))\.?$/);
+	const value = token?.[1] ?? token?.[2] ?? token?.[3];
+	return value && LANE_VERDICTS[lane].has(value) ? value : undefined;
+}
+
+function assertArtifactMatchesLaneVerdict(update: LaneVerdictUpdate, content: string): void {
+	if (extractArtifactLaneVerdict(content, update.lane) !== update.verdict) {
+		throw new RalplanCommandError(2, "cannot persist ralplan review without a matching artifact-bound lane verdict");
+	}
+}
+
 /** Parse the self-reported review verdict carried by a lane artifact write. */
 function parseLaneVerdictArgs(
 	args: readonly string[],
@@ -1708,6 +1726,14 @@ async function applyLaneVerdictUpdate(
 	let existing: Record<string, unknown> = existingRead.kind === "valid" ? existingRead.value : {};
 	if (ralplanClearSourceDigest(existing) !== undefined) return false;
 	if (expectedActiveRunId !== undefined && existing.run_id !== expectedActiveRunId) return false;
+	if (
+		existing.last_review_verdict_lane === update.lane &&
+		existing.last_review_verdict_stage_n === update.stageN &&
+		typeof existing.last_review_verdict === "string" &&
+		existing.last_review_verdict !== update.verdict
+	) {
+		throw new RalplanCommandError(2, "refusing conflicting lane verdict for an existing ralplan artifact");
+	}
 	if (replayContent !== undefined) {
 		// Same-pass sibling receipts remain replayable without replacing their
 		// routing projection. Re-read under the state lock rather
@@ -1753,12 +1779,8 @@ async function applyLaneVerdictUpdate(
 		}
 		// A flag alone is not evidence of the original verdict after a crash.
 		// Require one explicit verdict section in the hash-matched artifact.
-		const heading = update.lane === "critic" ? "Verdict" : "Architectural Status";
-		const sections = [...replayContent.matchAll(/^## ([^\r\n]+)\r?\n\s*([^\r\n]+)/gm)].filter(
-			match => match[1].trim() === heading,
-		);
-		const token = sections[0]?.[2].trim().match(/^(?:\*\*([A-Z]+)\*\*|`([A-Z]+)`|([A-Z]+))\.?$/);
-		if (sections.length !== 1 || (token?.[1] ?? token?.[2] ?? token?.[3]) !== update.verdict) {
+		const artifactVerdict = extractArtifactLaneVerdict(replayContent, update.lane);
+		if (artifactVerdict !== update.verdict) {
 			throw new RalplanCommandError(
 				2,
 				"cannot repair ralplan review without a matching artifact-bound lane verdict",
@@ -3342,6 +3364,7 @@ async function writeResolvedArtifact(
 				await readRalplanExecutionBoundary(persistCwd, resolved.sessionId, resolved.runId),
 			);
 		}
+		if (laneVerdict) assertArtifactMatchesLaneVerdict(laneVerdict, content);
 		const repairedArtifact = await repairMissingStageArtifactLedger(
 			persistCwd,
 			resolved,
@@ -3394,6 +3417,7 @@ async function writeResolvedArtifact(
 	// Consensus iteration budget (#3165): refuse new planner/revision openers past the cap.
 	// Dedupe returns above so identical re-writes never stuck-signal. Non-openers (architect,
 	// critic, final, …) remain allowed so operators can escalate without auto-implementation.
+	if (laneVerdict) assertArtifactMatchesLaneVerdict(laneVerdict, content);
 	// On-disk opener artifacts floor the count so a wiped/truncated/malformed index.jsonl cannot
 	// under-count and fail open after prior planner/revision writes.
 	//

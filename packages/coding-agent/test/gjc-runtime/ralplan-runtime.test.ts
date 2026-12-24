@@ -4056,14 +4056,15 @@ describe("ralplan HUD lane verdict carriage", () => {
 		for (const verdict of ["REJECT", "ITERATE"]) {
 			const root = await tempDir();
 			const runId = "conflicting-indexed-verdict";
+			const content = `## Verdict\n**${verdict}**`;
 			expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
-			expect((await writeRalplanLaneVerdictArtifact(root, runId, "critic", 2, "# review", verdict)).status).toBe(0);
+			expect((await writeRalplanLaneVerdictArtifact(root, runId, "critic", 2, content, verdict)).status).toBe(0);
 			const stateBefore = await fs.readFile(ralplanStatePath(root), "utf-8");
-			const conflict = await writeRalplanLaneVerdictArtifact(root, runId, "critic", 2, "# review", "OKAY");
+			const conflict = await writeRalplanLaneVerdictArtifact(root, runId, "critic", 2, content, "OKAY");
 			expect(conflict.status).toBe(2);
 			expect(conflict.stderr).toContain("conflicting lane verdict");
 			expect(await fs.readFile(ralplanStatePath(root), "utf-8")).toBe(stateBefore);
-			const replay = await writeRalplanLaneVerdictArtifact(root, runId, "critic", 2, "# review", verdict);
+			const replay = await writeRalplanLaneVerdictArtifact(root, runId, "critic", 2, content, verdict);
 			expect(replay.status).toBe(0);
 			expect(JSON.parse(replay.stdout ?? "{}").lane_verdict).toEqual({ lane: "critic", verdict });
 		}
@@ -4264,11 +4265,25 @@ describe("ralplan HUD lane verdict carriage", () => {
 		const runId = "hud-composition";
 		expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
 
-		const architect = await writeRalplanLaneVerdictArtifact(root, runId, "architect", 2, "# architecture", "BLOCK");
+		const architect = await writeRalplanLaneVerdictArtifact(
+			root,
+			runId,
+			"architect",
+			2,
+			"## Architectural Status\n**BLOCK**",
+			"BLOCK",
+		);
 		expect(architect.status).toBe(0);
 		expect(JSON.parse(architect.stdout ?? "{}").lane_verdict).toEqual({ lane: "architect", verdict: "BLOCK" });
 
-		const critic = await writeRalplanLaneVerdictArtifact(root, runId, "critic", 3, "# critique", "iterate");
+		const critic = await writeRalplanLaneVerdictArtifact(
+			root,
+			runId,
+			"critic",
+			3,
+			"## Verdict\n**ITERATE**",
+			"iterate",
+		);
 		expect(critic.status).toBe(0);
 		expect(JSON.parse(critic.stdout ?? "{}").lane_verdict).toEqual({ lane: "critic", verdict: "ITERATE" });
 		expect(JSON.parse(await fs.readFile(ralplanStatePath(root), "utf-8"))).toMatchObject({
@@ -4317,7 +4332,11 @@ describe("ralplan HUD lane verdict carriage", () => {
 		const activeRunId = "hud-active-run";
 		const staleRunDir = ralplanRunDir(root, staleRunId);
 		expect((await writeRalplanArtifact(root, staleRunId, "planner", 1, "# stale plan")).status).toBe(0);
-		await fs.writeFile(path.join(staleRunDir, "stage-02-architect.md"), "# stale architecture\n", "utf-8");
+		await fs.writeFile(
+			path.join(staleRunDir, "stage-02-architect.md"),
+			"## Architectural Status\n**BLOCK**\n",
+			"utf-8",
+		);
 		expect((await writeRalplanArtifact(root, activeRunId, "planner", 1, "# active plan")).status).toBe(0);
 
 		const repaired = await writeRalplanLaneVerdictArtifact(
@@ -4325,7 +4344,7 @@ describe("ralplan HUD lane verdict carriage", () => {
 			staleRunId,
 			"architect",
 			2,
-			"# stale architecture",
+			"## Architectural Status\n**BLOCK**",
 			"BLOCK",
 		);
 		expect(repaired.status).toBe(0);
@@ -4354,7 +4373,16 @@ describe("ralplan HUD lane verdict carriage", () => {
 		const runId = "hud-state-then-artifact";
 		expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
 		expect(
-			(await writeRalplanLaneVerdictArtifact(root, runId, "architect", 2, "# architecture", "BLOCK")).status,
+			(
+				await writeRalplanLaneVerdictArtifact(
+					root,
+					runId,
+					"architect",
+					2,
+					"## Architectural Status\n**BLOCK**",
+					"BLOCK",
+				)
+			).status,
 		).toBe(0);
 		expect(
 			(
@@ -4374,7 +4402,9 @@ describe("ralplan HUD lane verdict carriage", () => {
 		const root = await tempDir();
 		const runId = "state-after-artifact";
 		expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
-		expect((await writeRalplanLaneVerdictArtifact(root, runId, "critic", 2, "# critique", "ITERATE")).status).toBe(0);
+		expect(
+			(await writeRalplanLaneVerdictArtifact(root, runId, "critic", 2, "## Verdict\n**ITERATE**", "ITERATE")).status,
+		).toBe(0);
 		expect(
 			(
 				await runNativeStateCommand(
@@ -4398,7 +4428,9 @@ describe("ralplan HUD lane verdict carriage", () => {
 				)
 			).status,
 		).toBe(0);
-		expect((await writeRalplanLaneVerdictArtifact(root, runId, "critic", 2, "# critique", "OKAY")).status).toBe(0);
+		expect(
+			(await writeRalplanLaneVerdictArtifact(root, runId, "critic", 2, "## Verdict\n**OKAY**", "OKAY")).status,
+		).toBe(0);
 		expect(
 			(
 				await runNativeStateCommand(
@@ -4426,7 +4458,16 @@ describe("ralplan HUD lane verdict carriage", () => {
 		);
 		expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
 		expect(
-			(await writeRalplanLaneVerdictArtifact(root, runId, "architect", 2, "# architecture", "CLEAR")).status,
+			(
+				await writeRalplanLaneVerdictArtifact(
+					root,
+					runId,
+					"architect",
+					2,
+					"## Architectural Status\n**CLEAR**",
+					"CLEAR",
+				)
+			).status,
 		).toBe(0);
 		expect((await readRalplanHudChips(root)).find(chip => chip.label === "arch")?.value).toBe("1/3");
 	});
@@ -4436,9 +4477,20 @@ describe("ralplan HUD lane verdict carriage", () => {
 		const runId = "hud-chip-cap";
 		expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
 		expect(
-			(await writeRalplanLaneVerdictArtifact(root, runId, "architect", 2, "# architecture", "CLEAR")).status,
+			(
+				await writeRalplanLaneVerdictArtifact(
+					root,
+					runId,
+					"architect",
+					2,
+					"## Architectural Status\n**CLEAR**",
+					"CLEAR",
+				)
+			).status,
 		).toBe(0);
-		expect((await writeRalplanLaneVerdictArtifact(root, runId, "critic", 3, "# critique", "OKAY")).status).toBe(0);
+		expect(
+			(await writeRalplanLaneVerdictArtifact(root, runId, "critic", 3, "## Verdict\n**OKAY**", "OKAY")).status,
+		).toBe(0);
 		const reviewChips = await readRalplanHudChips(root);
 		expect(reviewChips).toHaveLength(6);
 		expect(reviewChips.map(chip => chip.label)).toEqual(["stage", "iter", "stages", "arch", "crit", "verdict"]);
@@ -4454,6 +4506,28 @@ describe("ralplan HUD lane verdict carriage", () => {
 		expect(finalChips.length).toBeLessThanOrEqual(6);
 		expect(finalChips.map(chip => chip.label)).toEqual(["pending", "stage", "iter", "stages", "verdict", "handoff"]);
 		expect(finalChips.find(chip => chip.label === "handoff")?.value).toBe("off→off");
+	});
+
+	it("rejects a fresh artifact-bound lane verdict that disagrees with the artifact before persisting", async () => {
+		const root = await tempDir();
+		const runId = "fresh-lane-verdict-mismatch";
+		expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
+		const stateBefore = await fs.readFile(ralplanStatePath(root), "utf-8");
+		for (const [label, content, verdict] of [
+			["missing-section", "# review", "OKAY"],
+			["critic-reject", "## Verdict\n**REJECT**\n", "OKAY"],
+			["critic-iterate", "## Verdict\n**ITERATE**\n", "OKAY"],
+			["architect-block", "## Architectural Status\n**BLOCK**\n", "CLEAR"],
+		] as const) {
+			const stage = label.startsWith("architect") ? "architect" : "critic";
+			const result = await writeRalplanLaneVerdictArtifact(root, runId, stage, 2, content, verdict);
+			expect(result.status).toBe(2);
+			expect(result.stderr).toContain("artifact-bound lane verdict");
+			expect(await fs.readFile(ralplanStatePath(root), "utf-8")).toBe(stateBefore);
+			expect(
+				await fs.stat(ralplanPlanPath(root, runId, `stage-02-${stage}.md`)).catch(() => undefined),
+			).toBeUndefined();
+		}
 	});
 
 	it("rejects invalid, wrong-lane, and non-lane --lane-verdict values", async () => {
@@ -4493,7 +4567,8 @@ describe("ralplan HUD lane verdict carriage", () => {
 		const runTwo = "hud-reset-two";
 		expect((await writeRalplanArtifact(root, runOne, "planner", 1, "# plan one")).status).toBe(0);
 		expect(
-			(await writeRalplanLaneVerdictArtifact(root, runOne, "critic", 2, "# critique one", "ITERATE")).status,
+			(await writeRalplanLaneVerdictArtifact(root, runOne, "critic", 2, "## Verdict\n**ITERATE**", "ITERATE"))
+				.status,
 		).toBe(0);
 		expect(
 			(

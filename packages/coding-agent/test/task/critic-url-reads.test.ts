@@ -251,6 +251,8 @@ describe("local-only path guard", () => {
 		"\\\\?\\C:\\Users\\me\\plan.md",
 		"//?/C:/Users/me/plan.md",
 		"\\\\?\\d:\\plan.md",
+		"\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\repo\\file.ts",
+		"//?/Volume{12345678-1234-1234-1234-123456789abc}/repo/file.ts",
 		"/home/me/plan.md",
 		"C:\\Users\\me\\plan.md",
 	])("allows local path %s", target => {

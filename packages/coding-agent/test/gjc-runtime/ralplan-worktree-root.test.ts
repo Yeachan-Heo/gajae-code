@@ -335,7 +335,7 @@ describe("ralplan --worktree-root explicit target binding (#4693)", () => {
 				"--run-id",
 				session,
 				"--artifact",
-				"critic v1",
+				"## Verdict\n**OKAY**",
 				"--lane-verdict",
 				"OKAY",
 			],
@@ -471,14 +471,19 @@ describe("ralplan --worktree-root explicit target binding (#4693)", () => {
 			).status,
 		).toBe(0);
 		expect((await writeStage("planner", 1, "plan v1")).status).toBe(0);
-		expect((await writeStage("architect", 1, "architect pass 1", ["--lane-verdict", "CLEAR"])).status).toBe(0);
+		expect(
+			(await writeStage("architect", 1, "## Architectural Status\n**CLEAR**", ["--lane-verdict", "CLEAR"])).status,
+		).toBe(0);
 		// Revision in the target ledger opens consensus iteration 2 (fresh lane budget).
 		expect((await writeStage("revision", 2, "revision opener")).status).toBe(0);
 		// Exactly the false PLANNING-STUCK from the issue: this re-review must now pass.
-		const reReview = await writeStage("architect", 2, "architect pass 1 of iteration 2", ["--lane-verdict", "CLEAR"]);
+		const reReview = await writeStage("architect", 2, "## Architectural Status\n**CLEAR**", [
+			"--lane-verdict",
+			"CLEAR",
+		]);
 		expect(reReview.status).toBe(0);
 		expect(reReview.stderr ?? "").not.toMatch(/PLANNING-STUCK/);
-		const critic = await writeStage("critic", 2, "critic pass 1 of iteration 2", ["--lane-verdict", "OKAY"]);
+		const critic = await writeStage("critic", 2, "## Verdict\n**OKAY**", ["--lane-verdict", "OKAY"]);
 		expect(critic.status).toBe(0);
 
 		const dir = runDir(target, session, session);
@@ -738,7 +743,7 @@ describe("ralplan --worktree-root explicit target binding (#4693)", () => {
 						stage: "architect",
 						stageN: 1,
 						session,
-						artifact: "architect pass 1",
+						artifact: "## Architectural Status\n**CLEAR**",
 						extra: ["--lane-verdict", "CLEAR"],
 					}),
 					dispatcher,
@@ -751,7 +756,7 @@ describe("ralplan --worktree-root explicit target binding (#4693)", () => {
 				stage: "architect",
 				stageN: 2,
 				session,
-				artifact: "architect pass 2 same iteration",
+				artifact: "## Architectural Status\n**CLEAR**",
 				extra: ["--lane-verdict", "CLEAR"],
 			}),
 			dispatcher,

@@ -402,6 +402,8 @@ export function isNetworkSharePath(filePath: string): boolean {
 	const extended = stripped.replace(/\//g, "\\");
 	if (/^\\\\\?\\UNC\\/i.test(extended)) return true;
 	if (/^\\\\\?\\[A-Za-z]:/.test(extended)) return false;
+	// `\\?\Volume{GUID}\...` addresses a local volume, not a UNC share.
+	if (/^\\\\\?\\Volume\{[^}\\]+\}(?:\\|$)/i.test(extended)) return false;
 	// Backslash-prefixed UNC syntax is never a local POSIX path, so keep rejecting
 	// it across platforms (Windows terminals can still receive it verbatim).
 	if (stripped.startsWith("\\\\")) return true;

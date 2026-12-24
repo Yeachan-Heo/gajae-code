@@ -20,6 +20,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { prompt } from "@gajae-code/utils";
 import indexedReviewRecoveryPrompt from "../prompts/system/ralplan-indexed-review-recovery.md" with { type: "text" };
+import legacyReviewRebindingPrompt from "../prompts/system/ralplan-legacy-review-rebinding.md" with { type: "text" };
 import orphanArchitectReviewRecoveryPrompt from "../prompts/system/ralplan-orphan-architect-recovery.md" with {
 	type: "text",
 };
@@ -280,6 +281,109 @@ async function isSymlinkFreeDescent(root: string, child: string): Promise<boolea
 	return true;
 }
 
+/** Verify an identifiable base-era indexed review row whose Planner binding predates `planner_receipt`. */
+async function legacyReviewRebindForRow(
+	input: RalplanProjectionInput,
+	runDir: string,
+	plansRoot: string,
+	row: RalplanProjectionRow,
+	lane: ReviewLane,
+	planner: ReviewPlannerContext | undefined,
+): Promise<LegacyReviewRebind | undefined> {
+	if (row.planner_receipt !== undefined) return undefined;
+	if (row.stage !== lane || !validReviewStageN(row.stage_n) || !planner) return undefined;
+	if (typeof row.path !== "string" || row.path.trim().length === 0) return undefined;
+	if (typeof row.sha256 !== "string" || row.sha256.trim().length === 0) return undefined;
+	const stageN = row.stage_n;
+	const artifactPath = await resolveRalplanArtifactPath(runDir, row.path, plansRoot);
+	if (!artifactPath) return undefined;
+	const canonicalPath = await resolveRalplanArtifactPath(
+		runDir,
+		`stage-${String(stageN).padStart(2, "0")}-${lane}.md`,
+		plansRoot,
+	);
+	if (!canonicalPath || canonicalPath !== artifactPath) return undefined;
+	const artifact = await readArtifactWithDigest(artifactPath);
+	if (!artifact) return undefined;
+	const recorded = row.sha256.startsWith("sha256:") ? row.sha256 : `sha256:${row.sha256}`;
+	if (!/^sha256:[0-9a-f]{64}$/.test(recorded) || recorded !== artifact.sha256) return undefined;
+	const verdict = extractReviewLaneVerdict(artifact.text, lane);
+	if (!verdict) return undefined;
+	if (lane === "architect" && !extractArchitectRecommendation(artifact.text)) return undefined;
+	if (stateVerdictDisagrees(input, lane, stageN, verdict)) return undefined;
+	return {
+		lane,
+		stageN,
+		artifactPath,
+		sha256: artifact.sha256,
+		verdict,
+		heading: REVIEW_LANE_VERDICT_HEADING[lane],
+	};
+}
+
+async function resolveReviewReceipt(
+	input: RalplanProjectionInput,
+	runDir: string,
+	plansRoot: string,
+	row: RalplanProjectionRow,
+	lane: ReviewLane,
+	planner: ReviewPlannerContext | undefined,
+): Promise<ReviewReceiptCheck> {
+	const verified = await verifiedReviewReceipt(runDir, plansRoot, row, lane, planner);
+	if (verified) return { status: "verified", receipt: verified };
+	const legacy = await legacyReviewRebindForRow(input, runDir, plansRoot, row, lane, planner);
+	if (legacy) return { status: "legacy", rebind: legacy };
+	return { status: "invalid" };
+}
+
+function legacyReviewRebindingAction(
+	input: RalplanProjectionInput,
+	rows: readonly RalplanProjectionRow[],
+	checks: readonly ReviewReceiptCheck[],
+): WorkflowRecoveryProjection["nextAction"] | undefined {
+	if (checks.some(check => check.status === "invalid")) return undefined;
+	const receipts = checks.flatMap(check => (check.status === "legacy" ? [check.rebind] : []));
+	if (receipts.length === 0) return undefined;
+	const hasReviewState =
+		input.lastReviewVerdict !== undefined ||
+		input.lastReviewVerdictLane !== undefined ||
+		input.lastReviewVerdictStageN !== undefined;
+	const latestReview = [...rows].reverse().find(row => row.stage === "architect" || row.stage === "critic");
+	if (
+		hasReviewState &&
+		latestReview &&
+		(input.lastReviewVerdictLane !== latestReview.stage || input.lastReviewVerdictStageN !== latestReview.stage_n)
+	) {
+		return undefined;
+	}
+	return {
+		actionClass: "run-plan-review",
+		detail: prompt
+			.render(legacyReviewRebindingPrompt, {
+				sessionId: input.sessionId,
+				runId: input.runId,
+				receipts,
+			})
+			.trim(),
+	};
+}
+
+function stateVerdictDisagreementBlocker(
+	input: RalplanProjectionInput,
+	receipts: readonly { row: RalplanProjectionRow; lane: ReviewLane; receipt: VerifiedReviewReceipt }[],
+): WorkflowRecoveryProjection["nextAction"] | undefined {
+	for (const { row, lane, receipt } of receipts) {
+		if (!validReviewStageN(row.stage_n)) continue;
+		if (stateVerdictDisagrees(input, lane, row.stage_n, receipt.verdict)) {
+			return {
+				actionClass: "awaiting-approval",
+				detail: prompt.render(reviewRecoveryBlockerPrompt).trim(),
+			};
+		}
+	}
+	return undefined;
+}
+
 async function resolveRalplanArtifactPath(
 	runDir: string,
 	recordedPath: string,
@@ -413,6 +517,36 @@ function findSamePassReviewRow(
 	return undefined;
 }
 
+interface VerifiedReviewReceipt {
+	verdict: string;
+	recommendation?: string;
+}
+
+interface LegacyReviewRebind {
+	lane: ReviewLane;
+	stageN: number;
+	artifactPath: string;
+	sha256: string;
+	verdict: string;
+	heading: string;
+}
+
+type ReviewReceiptCheck =
+	| { status: "verified"; receipt: VerifiedReviewReceipt }
+	| { status: "legacy"; rebind: LegacyReviewRebind }
+	| { status: "invalid" };
+
+function stateVerdictDisagrees(
+	input: RalplanProjectionInput,
+	lane: ReviewLane,
+	stageN: number,
+	verdict: string,
+): boolean {
+	if (input.lastReviewVerdictLane !== lane) return false;
+	if (input.lastReviewVerdictStageN !== stageN) return false;
+	return typeof input.lastReviewVerdict === "string" && input.lastReviewVerdict !== verdict;
+}
+
 /** Verify an indexed review receipt against its immutable artifact, verdict heading, and reviewed Planner pass. */
 async function verifiedReviewReceipt(
 	runDir: string,
@@ -420,7 +554,7 @@ async function verifiedReviewReceipt(
 	row: RalplanProjectionRow,
 	lane: ReviewLane,
 	planner: ReviewPlannerContext | undefined,
-): Promise<{ verdict: string; recommendation?: string } | undefined> {
+): Promise<VerifiedReviewReceipt | undefined> {
 	if (typeof row.path !== "string" || row.path.trim().length === 0) return undefined;
 	if (typeof row.sha256 !== "string" || row.sha256.trim().length === 0) return undefined;
 	const binding = parseReviewPlannerReceipt(row.planner_receipt);
@@ -753,23 +887,27 @@ async function projectRalplanRunInternal(
 			architectRow.stage_n >= criticRow.stage_n &&
 			persistedArchitectStageN === architectRow.stage_n;
 		if (replayedCriticUnderNewerSibling) {
-			const [criticReceipt, architectReceipt] = await Promise.all([
-				verifiedReviewReceipt(runDir, plansRoot, criticRow, "critic", plannerContext),
-				verifiedReviewReceipt(runDir, plansRoot, architectRow, "architect", plannerContext),
+			const [criticCheck, architectCheck] = await Promise.all([
+				resolveReviewReceipt(input, runDir, plansRoot, criticRow, "critic", plannerContext),
+				resolveReviewReceipt(input, runDir, plansRoot, architectRow, "architect", plannerContext),
 			]);
-			if (!criticReceipt || !architectReceipt) {
-				nextAction = {
+			if (criticCheck.status !== "verified" || architectCheck.status !== "verified") {
+				nextAction = legacyReviewRebindingAction(input, rows, [criticCheck, architectCheck]) ?? {
 					actionClass: "awaiting-approval",
 					detail: prompt.render(reviewRecoveryBlockerPrompt).trim(),
 				};
-			} else if (
-				criticReceipt.verdict === "OKAY" &&
-				architectReceipt.verdict === "CLEAR" &&
-				architectReceipt.recommendation === "APPROVE"
-			) {
-				nextAction = { actionClass: "reconcile-intent" };
-			} else {
+			} else if (criticCheck.receipt.verdict !== "OKAY") {
 				nextAction = { actionClass: "revise-plan" };
+			} else {
+				const disagreement = stateVerdictDisagreementBlocker(input, [
+					{ row: criticRow, lane: "critic", receipt: criticCheck.receipt },
+					{ row: architectRow, lane: "architect", receipt: architectCheck.receipt },
+				]);
+				nextAction =
+					disagreement ??
+					(architectCheck.receipt.verdict === "CLEAR" && architectCheck.receipt.recommendation === "APPROVE"
+						? { actionClass: "reconcile-intent" }
+						: { actionClass: "revise-plan" });
 			}
 		} else if (!currentVerdict || !["OKAY", "ITERATE", "REJECT"].includes(input.lastReviewVerdict ?? "")) {
 			nextAction = {
@@ -778,21 +916,32 @@ async function projectRalplanRunInternal(
 			};
 		} else if (input.lastReviewVerdict === "OKAY") {
 			if (architectRow) {
-				const [criticReceipt, architectReceipt] = await Promise.all([
+				const [criticCheck, architectCheck] = await Promise.all([
 					criticRow
-						? verifiedReviewReceipt(runDir, plansRoot, criticRow, "critic", plannerContext)
-						: Promise.resolve(undefined),
-					verifiedReviewReceipt(runDir, plansRoot, architectRow, "architect", plannerContext),
+						? resolveReviewReceipt(input, runDir, plansRoot, criticRow, "critic", plannerContext)
+						: Promise.resolve<ReviewReceiptCheck>({ status: "invalid" }),
+					resolveReviewReceipt(input, runDir, plansRoot, architectRow, "architect", plannerContext),
 				]);
-				nextAction =
-					!criticReceipt || !architectReceipt
-						? {
-								actionClass: "awaiting-approval",
-								detail: prompt.render(reviewJoinBlockerPrompt).trim(),
-							}
-						: architectReceipt.verdict === "CLEAR" && architectReceipt.recommendation === "APPROVE"
+				if (criticCheck.status !== "verified" || architectCheck.status !== "verified") {
+					nextAction = legacyReviewRebindingAction(input, rows, [criticCheck, architectCheck]) ?? {
+						actionClass: "awaiting-approval",
+						detail: prompt.render(reviewJoinBlockerPrompt).trim(),
+					};
+				} else if (criticCheck.receipt.verdict !== "OKAY") {
+					nextAction = { actionClass: "revise-plan" };
+				} else {
+					const disagreement = criticRow
+						? stateVerdictDisagreementBlocker(input, [
+								{ row: criticRow, lane: "critic", receipt: criticCheck.receipt },
+								{ row: architectRow, lane: "architect", receipt: architectCheck.receipt },
+							])
+						: undefined;
+					nextAction =
+						disagreement ??
+						(architectCheck.receipt.verdict === "CLEAR" && architectCheck.receipt.recommendation === "APPROVE"
 							? { actionClass: "reconcile-intent" }
-							: { actionClass: "revise-plan" };
+							: { actionClass: "revise-plan" });
+				}
 			} else {
 				const architectRecovery = await orphanArchitectRecovery(
 					input,
@@ -812,29 +961,67 @@ async function projectRalplanRunInternal(
 				};
 			}
 		} else {
-			nextAction = { actionClass: "revise-plan" };
+			const criticCheck = criticRow
+				? await resolveReviewReceipt(input, runDir, plansRoot, criticRow, "critic", plannerContext)
+				: ({ status: "invalid" } as const);
+			if (criticCheck.status === "verified") {
+				const disagreement =
+					criticRow && validReviewStageN(criticRow.stage_n)
+						? stateVerdictDisagrees(input, "critic", criticRow.stage_n, criticCheck.receipt.verdict)
+						: false;
+				nextAction =
+					criticCheck.receipt.verdict === "OKAY" || disagreement
+						? {
+								actionClass: "awaiting-approval",
+								detail: prompt.render(reviewRecoveryBlockerPrompt).trim(),
+							}
+						: { actionClass: "revise-plan" };
+			} else if (criticCheck.status === "legacy") {
+				const architectCheck = architectRow
+					? await resolveReviewReceipt(input, runDir, plansRoot, architectRow, "architect", plannerContext)
+					: undefined;
+				nextAction = legacyReviewRebindingAction(
+					input,
+					rows,
+					architectCheck ? [criticCheck, architectCheck] : [criticCheck],
+				) ?? {
+					actionClass: "awaiting-approval",
+					detail: prompt.render(reviewRecoveryBlockerPrompt).trim(),
+				};
+			} else {
+				nextAction = criticRow
+					? {
+							actionClass: "awaiting-approval",
+							detail: prompt.render(reviewRecoveryBlockerPrompt).trim(),
+						}
+					: { actionClass: "revise-plan" };
+			}
 		}
 	} else if (latestStage === "architect") {
 		const criticRow = findSamePassReviewRow(rows, openerIndex, plannerStageN, "critic");
 		const architectRow = findSamePassReviewRow(rows, openerIndex, plannerStageN, "architect");
 		if (criticRow && architectRow) {
-			const [criticReceipt, architectReceipt] = await Promise.all([
-				verifiedReviewReceipt(runDir, plansRoot, criticRow, "critic", plannerContext),
-				verifiedReviewReceipt(runDir, plansRoot, architectRow, "architect", plannerContext),
+			const [criticCheck, architectCheck] = await Promise.all([
+				resolveReviewReceipt(input, runDir, plansRoot, criticRow, "critic", plannerContext),
+				resolveReviewReceipt(input, runDir, plansRoot, architectRow, "architect", plannerContext),
 			]);
-			if (!criticReceipt || !architectReceipt) {
-				nextAction = {
+			if (criticCheck.status !== "verified" || architectCheck.status !== "verified") {
+				nextAction = legacyReviewRebindingAction(input, rows, [criticCheck, architectCheck]) ?? {
 					actionClass: "awaiting-approval",
 					detail: prompt.render(reviewRecoveryBlockerPrompt).trim(),
 				};
-			} else if (
-				criticReceipt.verdict === "OKAY" &&
-				architectReceipt.verdict === "CLEAR" &&
-				architectReceipt.recommendation === "APPROVE"
-			) {
-				nextAction = { actionClass: "reconcile-intent" };
-			} else {
+			} else if (criticCheck.receipt.verdict !== "OKAY") {
 				nextAction = { actionClass: "revise-plan" };
+			} else {
+				const disagreement = stateVerdictDisagreementBlocker(input, [
+					{ row: criticRow, lane: "critic", receipt: criticCheck.receipt },
+					{ row: architectRow, lane: "architect", receipt: architectCheck.receipt },
+				]);
+				nextAction =
+					disagreement ??
+					(architectCheck.receipt.verdict === "CLEAR" && architectCheck.receipt.recommendation === "APPROVE"
+						? { actionClass: "reconcile-intent" }
+						: { actionClass: "revise-plan" });
 			}
 		} else {
 			nextAction = { actionClass: "run-plan-review" };
