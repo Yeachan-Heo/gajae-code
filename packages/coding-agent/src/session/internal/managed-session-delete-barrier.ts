@@ -1,4 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { windowsTranscriptShortName } from "./managed-session-short-name";
 
 /**
  * In-process per-transcript barrier between identity-bound managed deletion and managed
@@ -23,7 +26,9 @@ export class ManagedSessionDeletionInProgressError extends Error {
 }
 
 interface BarrierState {
-	deleting: boolean;
+	readonly folded: string;
+	shortName?: string;
+	deletingPath?: string;
 	activeOpens: number;
 	waiters: Array<() => void>;
 }
@@ -35,7 +40,7 @@ interface OpenContextEntry {
 const states = new Map<string, BarrierState>();
 const openContext = new AsyncLocalStorage<Map<string, OpenContextEntry>>();
 
-function normalizeBarrierKey(key: string): string {
+function foldSpelling(key: string): string {
 	// Lowercase alone distinguishes final sigma from sigma; uppercase alone misses
 	// capital sharp S. Overlap only the synchronization keys, never file authority.
 	// Some volumes ignore format characters even after a directory entry disappears.
@@ -47,8 +52,54 @@ function normalizeBarrierKey(key: string): string {
 		.normalize("NFC");
 }
 
+/** Folding is only a candidate lookup. Distinct live entries must remain independent. */
+function distinctEntries(left: string, right: string): boolean {
+	try {
+		const a = fs.lstatSync(left, { bigint: true, throwIfNoEntry: false });
+		const b = fs.lstatSync(right, { bigint: true, throwIfNoEntry: false });
+		if (a && b && (!a.isFile() || !b.isFile() || (a.dev === b.dev && a.ino === b.ino))) return false;
+		// After unlink, a surviving case-sensitive sibling still resolves while the
+		// deleted spelling does not. Recheck the first lookup to avoid treating a
+		// replacement or unlink between probes as proof of distinct spellings.
+		if (!(a ?? b)?.isFile()) return false;
+		const again = fs.lstatSync(left, { bigint: true, throwIfNoEntry: false });
+		return a ? a.dev === again?.dev && a.ino === again?.ino : again === undefined;
+	} catch {
+		// A failed probe cannot prove that two folded spellings are independent.
+		return false;
+	}
+}
+
+function normalizeBarrierKey(key: string, shortName?: string): string {
+	if (states.size === 0 || states.has(key)) return key;
+	const folded = foldSpelling(key);
+	for (const [active, state] of states) {
+		if (state.shortName === folded || state.folded === shortName) return active;
+		const target = state.deletingPath ?? active;
+		if (
+			(state.folded === folded || (target !== active && foldSpelling(target) === folded)) &&
+			!distinctEntries(target, key)
+		)
+			return active;
+		// An unavailable Win32 short-name lookup must not allow an already removed
+		// alias to be recreated. A managed .jsonl name is never itself an 8.3 leaf.
+		if (
+			process.platform === "win32" &&
+			!state.shortName &&
+			!shortName &&
+			foldSpelling(path.dirname(active)) === foldSpelling(path.dirname(key))
+		) {
+			const short = /^[^.]{1,8}(?:\.[^.]{1,3})?$/u;
+			if (short.test(path.basename(key)) || short.test(path.basename(active))) {
+				if (!distinctEntries(active, key) || !fs.existsSync(key) || !fs.existsSync(active)) return active;
+			}
+		}
+	}
+	return key;
+}
+
 function registerOpen(key: string, nested: boolean): () => void {
-	if (!nested && states.get(key)?.deleting) throw new ManagedSessionDeletionInProgressError();
+	if (!nested && states.get(key)?.deletingPath !== undefined) throw new ManagedSessionDeletionInProgressError();
 	const state = stateFor(key);
 	state.activeOpens += 1;
 	let released = false;
@@ -64,7 +115,7 @@ function registerOpen(key: string, nested: boolean): () => void {
 function stateFor(key: string): BarrierState {
 	let state = states.get(key);
 	if (!state) {
-		state = { deleting: false, activeOpens: 0, waiters: [] };
+		state = { folded: foldSpelling(key), activeOpens: 0, waiters: [] };
 		states.set(key, state);
 	}
 	return state;
@@ -76,7 +127,7 @@ function wakeWaiters(state: BarrierState): void {
 }
 
 function cleanupState(key: string, state: BarrierState): void {
-	if (!state.deleting && state.activeOpens === 0 && state.waiters.length === 0) states.delete(key);
+	if (state.deletingPath === undefined && state.activeOpens === 0 && state.waiters.length === 0) states.delete(key);
 }
 
 async function waitForBarrierChange(state: BarrierState): Promise<void> {
@@ -92,7 +143,7 @@ async function waitForBarrierChange(state: BarrierState): Promise<void> {
  */
 export function assertNoManagedSessionDeletionInProgress(key: string): void {
 	const state = states.get(normalizeBarrierKey(key));
-	if (state?.deleting && state.activeOpens === 0) throw new ManagedSessionDeletionInProgressError();
+	if (state?.deletingPath !== undefined && state.activeOpens === 0) throw new ManagedSessionDeletionInProgressError();
 }
 
 /** Register an open from before the transcript is read through manager construction or failure. */
@@ -123,20 +174,26 @@ export async function withManagedSessionOpenBarrier<T>(key: string, run: () => T
 
 /** Acquire the exclusive deletion barrier, waiting for earlier opens to finish before returning. */
 export async function acquireManagedSessionDeleteBarrier(key: string): Promise<() => void> {
-	const normalized = normalizeBarrierKey(key);
 	for (;;) {
+		const alternate = process.platform === "win32" ? windowsTranscriptShortName(key) : undefined;
+		const shortName = alternate === undefined ? undefined : foldSpelling(alternate);
+		const normalized = normalizeBarrierKey(key, shortName);
 		const state = stateFor(normalized);
-		if (state.deleting) {
+		if (state.deletingPath !== undefined) {
 			await waitForBarrierChange(state);
 			continue;
 		}
-		state.deleting = true;
+		state.deletingPath = key;
+		// Capture both spellings while the directory entry still exists. The
+		// short name cannot be rediscovered after the verified unlink.
+		state.shortName = shortName;
 		while (state.activeOpens > 0) await waitForBarrierChange(state);
 		let released = false;
 		return () => {
 			if (released) return;
 			released = true;
-			state.deleting = false;
+			state.deletingPath = undefined;
+			state.shortName = undefined;
 			wakeWaiters(state);
 			cleanupState(normalized, state);
 		};

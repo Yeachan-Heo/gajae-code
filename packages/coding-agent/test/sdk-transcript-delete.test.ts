@@ -17,10 +17,12 @@ import {
 } from "../src/sdk/session-readonly/scope";
 import {
 	acquireManagedSessionDeleteBarrier,
+	assertNoManagedSessionDeletionInProgress,
 	enterManagedSessionOpenBarrier,
 	ManagedSessionDeletionInProgressError,
 } from "../src/session/internal/managed-session-delete-barrier";
 import * as managedSessionScope from "../src/session/internal/managed-session-scope";
+import { windowsTranscriptShortName } from "../src/session/internal/managed-session-short-name";
 import * as managedSessionStorage from "../src/session/internal/managed-session-storage";
 import { captureTaskArtifactOwnerDeletionEvidence } from "../src/session/internal/task-artifact-owner-access";
 import {
@@ -684,6 +686,70 @@ describe("deleteSessionTranscript managed contract", () => {
 		}
 		enterManagedSessionOpenBarrier(alias)();
 	});
+
+	it("keeps an actual case-sensitive sibling transcript usable during deletion before and after the first unlink", async () => {
+		const directory = path.join(root, "case-sensitive-sibling");
+		await fs.mkdir(directory, { recursive: true });
+		const deleted = path.join(directory, "A.jsonl");
+		const survivor = path.join(directory, "a.jsonl");
+		await Bun.write(deleted, messageLine("deleted transcript"));
+		await Bun.write(survivor, messageLine("survivor transcript"));
+		const entries = await fs.readdir(directory);
+		if (!entries.includes("A.jsonl") || !entries.includes("a.jsonl")) return;
+		const deletedStat = syncFs.lstatSync(deleted, { bigint: true });
+		const survivorStat = syncFs.lstatSync(survivor, { bigint: true });
+		expect([deletedStat.dev, deletedStat.ino]).not.toEqual([survivorStat.dev, survivorStat.ino]);
+		const survivorBytes = await Bun.file(survivor).text();
+		const assertSurvivorUsable = () => {
+			assertNoManagedSessionDeletionInProgress(survivor);
+			enterManagedSessionOpenBarrier(survivor)();
+		};
+		const release = await acquireManagedSessionDeleteBarrier(deleted);
+		try {
+			expect(() => assertNoManagedSessionDeletionInProgress(deleted)).toThrow(ManagedSessionDeletionInProgressError);
+			assertSurvivorUsable();
+			await fs.unlink(deleted);
+			expect(() => assertNoManagedSessionDeletionInProgress(deleted)).toThrow(ManagedSessionDeletionInProgressError);
+			assertSurvivorUsable();
+		} finally {
+			release();
+		}
+		expect(await fs.exists(survivor)).toBe(true);
+		expect(await Bun.file(survivor).text()).toBe(survivorBytes);
+		assertNoManagedSessionDeletionInProgress(survivor);
+	});
+
+	it.skipIf(process.platform !== "win32")(
+		"blocks the real Windows 8.3 short alias before and after unlink until the delete barrier releases",
+		async () => {
+			const directory = path.join(root, "windows-short-name");
+			await fs.mkdir(directory, { recursive: true });
+			const longPath = path.join(directory, "managed-transcript-long-name.jsonl");
+			await Bun.write(longPath, messageLine("short alias transcript"));
+			const shortPath = windowsTranscriptShortName(longPath);
+			// A volume without 8.3 aliases has no distinct short name to exercise.
+			if (shortPath === undefined) return;
+			expect(shortPath).not.toBe(longPath);
+			expect(await fs.exists(shortPath)).toBe(true);
+			const release = await acquireManagedSessionDeleteBarrier(longPath);
+			try {
+				expect(() => enterManagedSessionOpenBarrier(shortPath)()).toThrow(ManagedSessionDeletionInProgressError);
+				expect(() => assertNoManagedSessionDeletionInProgress(shortPath)).toThrow(
+					ManagedSessionDeletionInProgressError,
+				);
+				await fs.unlink(longPath);
+				expect(await fs.exists(shortPath)).toBe(false);
+				expect(() => enterManagedSessionOpenBarrier(shortPath)()).toThrow(ManagedSessionDeletionInProgressError);
+				expect(() => assertNoManagedSessionDeletionInProgress(shortPath)).toThrow(
+					ManagedSessionDeletionInProgressError,
+				);
+			} finally {
+				release();
+			}
+			assertNoManagedSessionDeletionInProgress(shortPath);
+			enterManagedSessionOpenBarrier(shortPath)();
+		},
+	);
 
 	it("rejects a verified Unicode filesystem alias before and after unlink", async () => {
 		const { file: original, id, cwd } = await createManagedSession();

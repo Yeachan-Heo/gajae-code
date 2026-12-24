@@ -7845,10 +7845,9 @@ function canonicalTranscriptPathForDelete(sessionPath: string): string {
 }
 
 /**
- * Conservative key for the per-transcript deletion barrier. Normalization keeps a case or
- * Unicode alias of one path on a shared barrier across platforms; distinct spellings on a
- * case-sensitive volume are only over-serialized, while deletion authority stays bound to
- * the verified exact path and identity.
+ * Preserve the leaf spelling for the barrier: it distinguishes live siblings on
+ * case-sensitive volumes and retains aliases across unlink. Neither spelling nor
+ * synchronization grants deletion authority; that requires the verified identity.
  */
 function managedSessionDeleteBarrierKey(sessionPath: string): string {
 	return canonicalTranscriptPathForDelete(sessionPath);
