@@ -10049,8 +10049,10 @@ export class AgentSession {
 			return this.#checkRestartCleanup("turn")?.then(async changed => {
 				if (!current()) return;
 				this.#assertTranscriptAcceptsTurn();
-				if (await this.#needsTurnWorkflowGateRehydration(changed))
+				if (await this.#needsTurnWorkflowGateRehydration(changed)) {
+					if (!current()) return;
 					await this.#attachAskToolIfWorkflowActive(undefined, true);
+				}
 			});
 		};
 		const reclaim = reclaimCurrentSession(manager);
