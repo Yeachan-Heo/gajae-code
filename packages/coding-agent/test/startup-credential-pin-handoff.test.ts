@@ -395,41 +395,48 @@ describe("startup credential pin handoff", () => {
 		}
 	});
 
-	test("CLI-owned sessions fail closed when a broker incarnation pin meets a URL-only broker identity", async () => {
-		using tempDir = TempDir.createSync("@gjc-startup-pin-broker-incarnation-");
-		const fixture = await createCredentialFixture(tempDir.path());
-		let session: AgentSession | undefined;
-		const brokerUrl = "https://broker.startup-pin.example.test";
-		using _blockedFetch = hookFetch(() => {
-			throw new Error("Unexpected network access in broker incarnation pin test");
-		});
-		try {
-			const result = await createAgentSession({
-				...sessionOptions(fixture),
-				startupAuthConfig: snapshot(
-					fixture.provider,
-					`id:${fixture.paidRowId}`,
-					`broker:${brokerUrl}`,
-					`broker:${brokerUrl}#fixture-incarnation`,
-				),
-				modelRegistryStartupMutation: { owner: "cli-root", onAttempt: () => {} },
+	for (const [label, incarnation] of [
+		["ordinary", "fixture-incarnation"],
+		["'#'-containing", "fixture#incarnation"],
+	] as const) {
+		test(`CLI-owned sessions fail closed when a ${label} broker incarnation pin meets a URL-only broker identity`, async () => {
+			using tempDir = TempDir.createSync("@gjc-startup-pin-broker-incarnation-");
+			const fixture = await createCredentialFixture(tempDir.path());
+			let session: AgentSession | undefined;
+			const brokerUrl = "https://broker.startup-pin.example.test";
+			using _blockedFetch = hookFetch(() => {
+				throw new Error("Unexpected network access in broker incarnation pin test");
 			});
-			session = result.session;
+			try {
+				const result = await createAgentSession({
+					...sessionOptions(fixture),
+					startupAuthConfig: snapshot(
+						fixture.provider,
+						`id:${fixture.paidRowId}`,
+						`broker:${brokerUrl}`,
+						`broker:${brokerUrl}#${incarnation}`,
+					),
+					modelRegistryStartupMutation: { owner: "cli-root", onAttempt: () => {} },
+				});
+				session = result.session;
 
-			expect(fixture.authStorage.hasSessionCredentialUnavailable(fixture.provider, "credential-scope")).toBe(true);
-			expect(
-				await fixture.authStorage.peekApiKey(fixture.provider, {
-					sessionId: session.credentialSessionId,
-					owner: fixture.modelRegistry.getAuthStorageOwner(),
-				}),
-			).toBeUndefined();
-			await expect(
-				fixture.modelRegistry.getApiKeyForProvider(fixture.provider, session.credentialSessionId),
-			).rejects.toThrow("is unavailable");
-		} finally {
-			await disposeFixture(fixture, session);
-		}
-	});
+				expect(fixture.authStorage.hasSessionCredentialUnavailable(fixture.provider, "credential-scope")).toBe(
+					true,
+				);
+				expect(
+					await fixture.authStorage.peekApiKey(fixture.provider, {
+						sessionId: session.credentialSessionId,
+						owner: fixture.modelRegistry.getAuthStorageOwner(),
+					}),
+				).toBeUndefined();
+				await expect(
+					fixture.modelRegistry.getApiKeyForProvider(fixture.provider, session.credentialSessionId),
+				).rejects.toThrow("is unavailable");
+			} finally {
+				await disposeFixture(fixture, session);
+			}
+		});
+	}
 
 	for (const [label, activeIdentity, pinIdentity] of [
 		[
@@ -441,6 +448,11 @@ describe("startup credential pin handoff", () => {
 			"known different broker incarnation",
 			"broker:https://broker.startup-pin.example.test#current-incarnation",
 			"broker:https://broker.startup-pin.example.test#previous-incarnation",
+		],
+		[
+			"delimiter-containing broker incarnation",
+			"broker:https://broker.startup-pin.example.test#old#tag",
+			"broker:https://broker.startup-pin.example.test#old",
 		],
 	] as const) {
 		test(`CLI-owned sessions still skip numeric pins for a ${label}`, async () => {
