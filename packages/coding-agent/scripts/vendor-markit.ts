@@ -134,13 +134,16 @@ const xlsxColumnChanges = [
 		`            const columns = [...new Set(sheetRows.flatMap((r) => [...r.keys()]))].sort((a, b) => a - b);
             if (columns.length === 0)
                 continue;
+            if (sheetRows.length * columns.length > MAX_XLSX_TABLE_CELLS)
+                throw new Error('XLSX sheet "' + sheetName + '" is too large to convert');
             const tableRows = sheetRows.map((r) => columns.map((c) => r.get(c) ?? ""));
 `,
 		"XLSX column normalization",
 	],
 	[
 		"function textValue(t) {\n",
-		`function columnNumber(reference) {
+		`const MAX_XLSX_TABLE_CELLS = 1_000_000;
+function columnNumber(reference) {
     const letters = /^[A-Z]+/.exec(reference ?? "")?.[0];
     if (!letters)
         return undefined;
@@ -150,11 +153,30 @@ const xlsxColumnChanges = [
     return column;
 }
 function tableCell(value) {
-    return value.replaceAll("|", "\\\\|").replace(/\\r\\n|\\r|\\n/g, "<br>");
+    return String(value).replace(/(\\\\*)\\|/g, (match, slashes) => slashes + slashes + "\\\\|").replace(/\\r\\n|\\r|\\n/g, "<br>");
 }
 function textValue(t) {
 `,
 		"XLSX table helpers",
+	],
+	[
+		`function textValue(t) {
+    if (t == null)
+        return "";
+    if (typeof t === "object")
+        return t["#text"] || "";
+    return String(t);
+}
+`,
+		`function textValue(t) {
+    if (t == null)
+        return "";
+    if (typeof t === "object")
+        t = t["#text"];
+    return t == null ? "" : String(t);
+}
+`,
+		"XLSX text normalization",
 	],
 ] as const;
 

@@ -9,7 +9,7 @@
 	},
 	"patch": {
 		"path": "../markit-ai.patch",
-		"sha256": "8afee46fc7d7ab93c5a648628d35c7021138c1d02608b25af5d55f1b980d3f5b"
+		"sha256": "08e8fcd4d682700662cb35be533c24bcbbcca447ec6410657dd458aa1f4b3a41"
 	},
 	"files": [
 		{
@@ -190,7 +190,7 @@
 		},
 		{
 			"path": "dist/converters/xlsx.js",
-			"sha256": "8183e585f1cdeef9ae7847994db7c248e3d5e57a37d1206298da5c48ee05aeb6"
+			"sha256": "c2b680a2637a31940c4c3483fde96844e362fab02ea8d55695d5f49ea047bb77"
 		},
 		{
 			"path": "dist/converters/xml.d.ts",

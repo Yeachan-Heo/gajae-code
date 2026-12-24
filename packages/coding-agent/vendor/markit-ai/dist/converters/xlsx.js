@@ -77,6 +77,8 @@ export class XlsxConverter {
             const columns = [...new Set(sheetRows.flatMap((r) => [...r.keys()]))].sort((a, b) => a - b);
             if (columns.length === 0)
                 continue;
+            if (sheetRows.length * columns.length > MAX_XLSX_TABLE_CELLS)
+                throw new Error('XLSX sheet "' + sheetName + '" is too large to convert');
             const tableRows = sheetRows.map((r) => columns.map((c) => r.get(c) ?? ""));
             sections.push(`## ${sheetName}`);
             const [header, ...body] = tableRows;
@@ -133,6 +135,7 @@ export class XlsxConverter {
         return "";
     }
 }
+const MAX_XLSX_TABLE_CELLS = 1_000_000;
 function columnNumber(reference) {
     const letters = /^[A-Z]+/.exec(reference ?? "")?.[0];
     if (!letters)
@@ -143,14 +146,14 @@ function columnNumber(reference) {
     return column;
 }
 function tableCell(value) {
-    return value.replaceAll("|", "\\|").replace(/\r\n|\r|\n/g, "<br>");
+    return String(value).replace(/(\\*)\|/g, (match, slashes) => slashes + slashes + "\\|").replace(/\r\n|\r|\n/g, "<br>");
 }
 function textValue(t) {
     if (t == null)
         return "";
     if (typeof t === "object")
-        return t["#text"] || "";
-    return String(t);
+        t = t["#text"];
+    return t == null ? "" : String(t);
 }
 function toArray(val) {
     if (!val)

@@ -2463,10 +2463,10 @@ index cb0ff5c3b541f646105198ee23ac0fc3d805023e..00000000000000000000000000000000
 @@ -1,1 +0,0 @@
 -export {};
 diff --git a/dist/converters/xlsx.js b/dist/converters/xlsx.js
-index 2acb78bd7538b65936baf45eacb7f903e95afcc0..c37256e04ffa03d54898b02e3297c362e5d097ee 100644
+index 2acb78bd7538b65936baf45eacb7f903e95afcc0..62da40c1c9138d3fc07ebefe3399fc8fc849b7ea 100644
 --- a/dist/converters/xlsx.js
 +++ b/dist/converters/xlsx.js
-@@ -60,25 +60,25 @@
+@@ -60,25 +60,27 @@
              const rows = toArray(parsed.worksheet?.sheetData?.row);
              if (rows.length === 0)
                  continue;
@@ -2498,16 +2498,19 @@ index 2acb78bd7538b65936baf45eacb7f903e95afcc0..c37256e04ffa03d54898b02e3297c362
 -                while (row.length < maxCols)
 -                    row.push("");
 -            }
++            if (sheetRows.length * columns.length > MAX_XLSX_TABLE_CELLS)
++                throw new Error('XLSX sheet "' + sheetName + '" is too large to convert');
 +            const tableRows = sheetRows.map((r) => columns.map((c) => r.get(c) ?? ""));
              sections.push(`## ${sheetName}`);
              const [header, ...body] = tableRows;
              const lines = [];
              lines.push(`| ${header.join(" | ")} |`);
-@@ -132,8 +132,20 @@
+@@ -132,14 +134,27 @@
          }
          return "";
      }
  }
++const MAX_XLSX_TABLE_CELLS = 1_000_000;
 +function columnNumber(reference) {
 +    const letters = /^[A-Z]+/.exec(reference ?? "")?.[0];
 +    if (!letters)
@@ -2518,12 +2521,20 @@ index 2acb78bd7538b65936baf45eacb7f903e95afcc0..c37256e04ffa03d54898b02e3297c362
 +    return column;
 +}
 +function tableCell(value) {
-+    return value.replaceAll("|", "\\|").replace(/\r\n|\r|\n/g, "<br>");
++    return String(value).replace(/(\\*)\|/g, (match, slashes) => slashes + slashes + "\\|").replace(/\r\n|\r|\n/g, "<br>");
 +}
  function textValue(t) {
      if (t == null)
          return "";
      if (typeof t === "object")
+-        return t["#text"] || "";
+-    return String(t);
++        t = t["#text"];
++    return t == null ? "" : String(t);
+ }
+ function toArray(val) {
+     if (!val)
+         return [];
 diff --git a/dist/index.d.ts b/dist/index.d.ts
 index 925b86bf561ffd9108cdc4bb916f7f7ff205b2ca..a7424e981273a7be5019ae0353b4d4dd2ee79b6e 100644
 --- a/dist/index.d.ts
