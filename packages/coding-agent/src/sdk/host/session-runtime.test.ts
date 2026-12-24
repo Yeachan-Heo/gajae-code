@@ -8575,7 +8575,13 @@ function createInterceptorReconciliationStore(
 				// many consecutive writes fail before the recovery replay succeeds.
 				const identity = String(record?.commandId ?? "unknown");
 				const failureCount = failureCounts.get(identity) ?? 0;
-				if (record.kind !== "steer") {
+				// A promoted steer persists its failure in a single accepted → rejected write.
+				// Do not inject failures into ordinary pre-send settlement or unchanged rows.
+				const runStartRefusal =
+					record.kind === "steer" &&
+					record.status === "rejected" &&
+					(previous as { status?: string } | undefined)?.status === "accepted";
+				if (record.kind !== "steer" || runStartRefusal) {
 					if (record?.terminalAt === undefined && (record as { error?: unknown }).error !== undefined)
 						transitionType ??= "agent_failed";
 					if (
@@ -9251,8 +9257,10 @@ test("SDK turn.steer retains a supervised retry owner for a failed refused-run p
 		const refusalAttempts = durableAttempts.filter(
 			attempt => attempt.type === "agent_failed" && attempt.commandId === correlation.commandId,
 		);
-		expect(refusalAttempts.some(attempt => attempt.outcome === "rejected")).toBe(true);
-		expect(refusalAttempts.some(attempt => attempt.outcome === "committed")).toBe(true);
+		expect(refusalAttempts).toEqual([
+			expect.objectContaining({ ...correlation, outcome: "rejected" }),
+			expect.objectContaining({ ...correlation, outcome: "committed" }),
+		]);
 		const correlated = () =>
 			harness!.broadcasts.filter(frame => {
 				const payload = frame.payload as { commandId?: string; turnId?: string } | undefined;
