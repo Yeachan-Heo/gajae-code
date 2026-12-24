@@ -5,6 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
  * Preserves Q26 admit/first-terminal/capacity semantics; indexes and caps are per-kind.
  */
 
+import { isLocalModelRefusal, markLocalModelRefusal } from "../../setup/model-onboarding-guidance";
 import { PreflightAdmissionLedger } from "../preflight-admissions";
 import {
 	failedPromptOutcome,
@@ -29,7 +30,6 @@ import type {
 	TurnPromptReconciliation,
 } from "../prompt-status";
 import { type ReceiptState, reduceReceiptState } from "../receipt-state";
-import { isLocalModelRefusal, markLocalModelRefusal } from "../../setup/model-onboarding-guidance";
 import {
 	reduceTurnResultContent,
 	reportableTurnResultContent,
@@ -1053,8 +1053,7 @@ export function createKindAwareReconciliation(
 					let hydrated: DurableReconciliationRecord;
 					if (record.kind === "steer") {
 						const sanitized = record.error === undefined ? undefined : sanitizeDurablePromptFailure(record.error);
-						const safeError =
-							sanitized === undefined ? undefined : steerErrorProjection(sanitized, record.error);
+						const safeError = sanitized === undefined ? undefined : steerErrorProjection(sanitized, record.error);
 						if (
 							record.error !== undefined &&
 							(safeError?.code !== record.error.code ||

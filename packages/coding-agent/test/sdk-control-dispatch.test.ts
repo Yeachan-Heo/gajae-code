@@ -14,12 +14,12 @@ import {
 	MAX_RETAINED_TERMINAL_KEY_TOMBSTONES,
 } from "../src/sdk/protocol/terminal-abort-contract";
 import { SdkSideConversationError } from "../src/sdk/side-conversation";
+import { QueuedSubmissionUncertainError } from "../src/session/internal/prompt-ingress-refusal";
 import {
 	MODEL_UNAVAILABLE_CODE,
 	MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
 	markLocalModelRefusal,
 } from "../src/setup/model-onboarding-guidance";
-import { QueuedSubmissionUncertainError } from "../src/session/internal/prompt-ingress-refusal";
 
 const methodByOperation: Record<string, string> = {
 	"turn.prompt": "prompt",
