@@ -1253,6 +1253,9 @@ const DEFAULT_RANKING_STRATEGIES = new Map<Provider, CredentialRankingStrategy>(
 ]);
 
 const USAGE_CACHE_PREFIX = "usage_cache:";
+/** Durable marker for providers whose originless legacy rows remain quarantined after an endpoint removal. */
+export const ORIGIN_QUARANTINE_CACHE_PREFIX = "credential-origin-quarantine:";
+const ORIGIN_QUARANTINE_TTL_SECONDS = 315_360_000;
 
 /**
  * Report-shape version per provider. Bump when a provider's limits change
@@ -3478,16 +3481,21 @@ export class AuthStorage {
 			removedProviders.delete(provider);
 			// A configured endpoint-owned provider that gains an originless row outside startup
 			// reconciliation (for example a broker CLI import) is as ambiguous as a legacy row: fail
-			// closed for it too. Other configured providers keep their provider-scoped legacy behavior.
+			// closed for it too. A provider that was endpoint-owned before its configured endpoint
+			// was removed keeps its durable quarantine until the row is explicitly rebound/replaced.
+			const originless = entries.some(
+				entry =>
+					entry.credential.origin === undefined &&
+					!isBrokerRestrictedLocalInferenceCredential(provider, entry.credential),
+			);
 			if (
-				this.#endpointOwnedProviders.has(provider) &&
-				entries.some(
-					entry =>
-						entry.credential.origin === undefined &&
-						!isBrokerRestrictedLocalInferenceCredential(provider, entry.credential),
-				)
+				originless &&
+				(this.#endpointOwnedProviders.has(provider) ||
+					this.#originBoundProviders.has(provider) ||
+					this.#hasOriginQuarantineMarker(provider))
 			) {
 				this.#originBoundProviders.add(provider);
+				this.#persistOriginQuarantineMarker(provider);
 			}
 		}
 		for (const provider of removedProviders) {
@@ -3514,6 +3522,14 @@ export class AuthStorage {
 	#setStoredCredentials(provider: string, credentials: StoredCredential[]): void {
 		const loaded = this.#data.has(provider);
 		const current = this.#data.get(provider) ?? [];
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		if (
+			!credentials.some(entry => entry.credential.origin === undefined) &&
+			(this.#originBoundProviders.has(storageProvider) || this.#hasOriginQuarantineMarker(storageProvider))
+		) {
+			this.#originBoundProviders.delete(storageProvider);
+			this.#clearOriginQuarantineMarker(storageProvider);
+		}
 		if (storedCredentialArraysEqual(current, credentials)) return;
 		const identityOrderChanged =
 			current.length !== credentials.length ||
@@ -3523,7 +3539,6 @@ export class AuthStorage {
 			);
 		// Refreshing tokens for the same OAuth account is not a configuration change: keep the provider's
 		// evidence and configuration generations so catalogs discovered for that account stay current.
-		const storageProvider = resolveOAuthStorageProvider(provider);
 		const tokenRotationOnly =
 			!identityOrderChanged && isOAuthTokenRotationOnly(storageProvider, current, credentials);
 		if (tokenRotationOnly) {
@@ -4586,24 +4601,42 @@ export class AuthStorage {
 		// concurrent bind in another process cannot leave a stale originless row usable at a moved endpoint.
 		this.#reloadCredentialRowsFromStore();
 		const endpointOwned = new Set([...endpointOwnedProviders].map(resolveOAuthStorageProvider));
+		const decisions: Array<{ provider: string; endpointOwned: boolean; quarantine: boolean; clear: boolean }> = [];
 		for (const provider of configuredProviders) {
 			const storageProvider = resolveOAuthStorageProvider(provider);
-			if (!endpointOwned.has(storageProvider)) {
-				// Api-key indirections and locally written credentials keep their provider-scoped
-				// legacy resolution instead, including across later reloads and imports.
-				this.#endpointOwnedProviders.delete(storageProvider);
-				this.#originBoundProviders.delete(storageProvider);
-				continue;
-			}
-			this.#endpointOwnedProviders.add(storageProvider);
 			const persistedOriginless = this.#store
 				.listAuthCredentials(storageProvider)
 				.some(row => row.credential.origin === undefined);
 			const cachedOriginless = this.#getStoredCredentials(storageProvider).some(
 				entry => entry.credential.origin === undefined,
 			);
-			if (persistedOriginless || cachedOriginless) {
-				this.#originBoundProviders.add(storageProvider);
+			const originless = persistedOriginless || cachedOriginless;
+			const isEndpointOwned = endpointOwned.has(storageProvider);
+			const previouslyQuarantined =
+				this.#originBoundProviders.has(storageProvider) || this.#hasOriginQuarantineMarker(storageProvider);
+			// Fresh providers without a configured endpoint keep their provider-scoped legacy
+			// resolution. A provider that was quarantined while endpoint-owned must not regain that
+			// resolution just because a later config omitted baseUrl; fail closed until the row is
+			// explicitly rebound or replaced, including across restarts.
+			const quarantine = originless && (isEndpointOwned || previouslyQuarantined);
+			decisions.push({
+				provider: storageProvider,
+				endpointOwned: isEndpointOwned,
+				quarantine,
+				clear: previouslyQuarantined && !quarantine,
+			});
+		}
+		// Persist only after every read succeeded so a failed reconciliation cannot leave a durable
+		// marker behind for a state the live registry never published.
+		for (const decision of decisions) {
+			if (decision.endpointOwned) this.#endpointOwnedProviders.add(decision.provider);
+			else this.#endpointOwnedProviders.delete(decision.provider);
+			if (decision.quarantine) {
+				this.#originBoundProviders.add(decision.provider);
+				this.#persistOriginQuarantineMarker(decision.provider);
+			} else if (decision.clear) {
+				this.#originBoundProviders.delete(decision.provider);
+				this.#clearOriginQuarantineMarker(decision.provider);
 			}
 		}
 	}
@@ -4613,9 +4646,15 @@ export class AuthStorage {
 		return new Set(this.#originBoundProviders);
 	}
 
-	/** Restore a previously captured quarantine set. */
+	/** Restore a previously captured quarantine set and durable markers. */
 	restoreOriginBoundProviders(providers: Iterable<string>): void {
-		this.#originBoundProviders = new Set(providers);
+		const restored = new Set(providers);
+		const affected = new Set([...this.#originBoundProviders, ...restored]);
+		this.#originBoundProviders = restored;
+		for (const provider of affected) {
+			if (restored.has(provider)) this.#persistOriginQuarantineMarker(provider);
+			else this.#clearOriginQuarantineMarker(provider);
+		}
 	}
 
 	/** Snapshot the endpoint-owned provider set so staged reloads can roll it back. */
@@ -4648,10 +4687,33 @@ export class AuthStorage {
 		);
 	}
 
-	/** Quarantine originless imports that arrive after startup reconciliation for configured providers. */
+	/** Whether `storageProvider` carries a durable endpoint-owned quarantine marker. */
+	#hasOriginQuarantineMarker(storageProvider: string): boolean {
+		return this.#store.getCache(`${ORIGIN_QUARANTINE_CACHE_PREFIX}${storageProvider}`) === "1";
+	}
+
+	#persistOriginQuarantineMarker(storageProvider: string): void {
+		this.#store.setCache(
+			`${ORIGIN_QUARANTINE_CACHE_PREFIX}${storageProvider}`,
+			"1",
+			Math.floor(Date.now() / 1000) + ORIGIN_QUARANTINE_TTL_SECONDS,
+		);
+	}
+
+	#clearOriginQuarantineMarker(storageProvider: string): void {
+		this.#store.setCache(`${ORIGIN_QUARANTINE_CACHE_PREFIX}${storageProvider}`, "", 0);
+	}
+
+	/** Quarantine originless imports that arrive after startup reconciliation for quarantined providers. */
 	#quarantineUnboundImport(storageProvider: string, credential: AuthCredential): void {
-		if (credential.origin === undefined && this.#endpointOwnedProviders.has(storageProvider)) {
+		if (
+			credential.origin === undefined &&
+			(this.#endpointOwnedProviders.has(storageProvider) ||
+				this.#originBoundProviders.has(storageProvider) ||
+				this.#hasOriginQuarantineMarker(storageProvider))
+		) {
 			this.#originBoundProviders.add(storageProvider);
+			this.#persistOriginQuarantineMarker(storageProvider);
 		}
 	}
 

@@ -911,7 +911,7 @@ export class AuthorizationControls {
 			const registry = this.#session.modelRegistry;
 			const authStorage = registry.authStorage;
 			if (authStorage.snapshotBacked) {
-				const baseUrl = registry.getCredentialBaseUrl(provider);
+				const baseUrl = registry.getCredentialBaseUrl(provider, { credentialType: "api_key" });
 				if (!baseUrl) throw new CredentialOriginRequiredError();
 				const credential = bindCredentialToOrigin({ type: "api_key", key }, baseUrl);
 				await this.#validateStoredKey(provider, key);
@@ -929,7 +929,7 @@ export class AuthorizationControls {
 			await registry.refreshStatic({ force: true, preserveLiveDiscovery: true });
 			this.#assertCurrent();
 			let stamp = registry.getLoadedModelsConfigMtime();
-			let baseUrl = registry.getCredentialBaseUrl(provider);
+			let baseUrl = registry.getCredentialBaseUrl(provider, { credentialType: "api_key" });
 			if (!baseUrl) throw new CredentialOriginRequiredError();
 			await this.#validateStoredKey(provider, key);
 			this.#assertCurrent();
@@ -940,7 +940,7 @@ export class AuthorizationControls {
 				const outcome = authStorage.underCredentialWriteLock(() => {
 					this.#assertCurrent();
 					if (!registry.isModelsConfigUnchanged(stamp)) return { kind: "replaced" as const };
-					const lockedBaseUrl = registry.getCredentialBaseUrl(provider);
+					const lockedBaseUrl = registry.getCredentialBaseUrl(provider, { credentialType: "api_key" });
 					if (!lockedBaseUrl) throw new CredentialOriginRequiredError();
 					if (lockedBaseUrl !== baseUrl) return { kind: "changed" as const };
 					this.#assertCurrent();
@@ -963,7 +963,7 @@ export class AuthorizationControls {
 				retried = true;
 				await registry.refreshStatic({ force: true, preserveLiveDiscovery: true });
 				this.#assertCurrent();
-				const reloadedBaseUrl = registry.getCredentialBaseUrl(provider);
+				const reloadedBaseUrl = registry.getCredentialBaseUrl(provider, { credentialType: "api_key" });
 				if (reloadedBaseUrl !== baseUrl) throw new AuthorizationBusyError();
 				stamp = registry.getLoadedModelsConfigMtime();
 				baseUrl = reloadedBaseUrl;

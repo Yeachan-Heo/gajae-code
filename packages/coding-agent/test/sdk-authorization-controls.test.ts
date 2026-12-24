@@ -1297,6 +1297,45 @@ describe("SDK secure-local authorization controls", () => {
 		});
 	});
 
+	it("stores a Kiro API key bound to the API host when OAuth was effective", async () => {
+		const savedEnv = {
+			KIRO_BASE_URL: process.env.KIRO_BASE_URL,
+			KIRO_REGION: process.env.KIRO_REGION,
+			KIRO_API_REGION: process.env.KIRO_API_REGION,
+			KIRO_API_KEY: process.env.KIRO_API_KEY,
+		};
+		delete process.env.KIRO_BASE_URL;
+		delete process.env.KIRO_API_KEY;
+		process.env.KIRO_REGION = "us-east-1";
+		process.env.KIRO_API_REGION = "us-east-1";
+		try {
+			await auth.set("kiro", [
+				{
+					type: "oauth",
+					access: "social-access",
+					refresh: "social-refresh",
+					expires: Date.now() + 3_600_000,
+					origin: "https://codewhisperer.us-east-1.amazonaws.com",
+				},
+			]);
+			expect(auth.getEffectiveCredentialType("kiro")).toBe("oauth");
+			const model = session.modelRegistry.find("kiro", "auto");
+			if (!model) throw new Error("Expected a bundled Kiro model");
+			await controls.execute("auth.apiKey.store", { provider: "kiro", key: "ksk_sdk_api_key" });
+			expect(auth.get("kiro")).toEqual({
+				type: "api_key",
+				key: "ksk_sdk_api_key",
+				origin: "https://q.us-east-1.amazonaws.com",
+			});
+			await expect(session.modelRegistry.getApiKey(model)).resolves.toBe("ksk_sdk_api_key");
+		} finally {
+			for (const [name, value] of Object.entries(savedEnv)) {
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			}
+		}
+	});
+
 	it("refuses a key no request header can carry as invalid_key, but not a check cut short by retirement", async () => {
 		await auth.set("deepseek", { type: "api_key", key: "sk-deepseek-previous" });
 		let fetches = 0;

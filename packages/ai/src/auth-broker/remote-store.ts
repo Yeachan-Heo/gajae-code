@@ -30,6 +30,7 @@ import {
 	formatOAuthIdentityLabel,
 	type MCPOAuthRefreshClient,
 	type OAuthCredential,
+	ORIGIN_QUARANTINE_CACHE_PREFIX,
 	REMOTE_REFRESH_SENTINEL,
 	type SafeUsageReport,
 	type SnapshotCredential,
@@ -247,6 +248,7 @@ interface PresentationSidecarFile {
 	authorities: Record<string, Record<string, PersistedPresentation>>;
 	sourceHealth?: Record<string, Record<string, CacheEntry>>;
 	sourceUsage?: Record<string, Record<string, CacheEntry>>;
+	originQuarantine?: Record<string, Record<string, CacheEntry>>;
 }
 
 const SOURCE_HEALTH_CACHE_PREFIX = "account_health:v1:source:";
@@ -313,6 +315,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	#sidecarAuthorities: Record<string, Record<string, PersistedPresentation>> = {};
 	#persistedSourceHealth: Record<string, Record<string, CacheEntry>> = {};
 	#persistedSourceUsage: Record<string, Record<string, CacheEntry>> = {};
+	#persistedOriginQuarantine: Record<string, Record<string, CacheEntry>> = {};
 	#presentationReady: Promise<void>;
 	#presentationWriteChain: Promise<void> = Promise.resolve();
 	#closed = false;
@@ -384,7 +387,12 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			this.#sidecarAuthorities = parsed.authorities;
 			this.#persistedSourceHealth = parsed.sourceHealth ?? {};
 			this.#persistedSourceUsage = parsed.sourceUsage ?? {};
-			for (const persisted of [this.#persistedSourceHealth, this.#persistedSourceUsage]) {
+			this.#persistedOriginQuarantine = parsed.originQuarantine ?? {};
+			for (const persisted of [
+				this.#persistedSourceHealth,
+				this.#persistedSourceUsage,
+				this.#persistedOriginQuarantine,
+			]) {
 				for (const [key, entry] of Object.entries(persisted[this.#presentationAuthority] ?? {})) {
 					if (entry.expiresAtSec * 1000 > Date.now()) this.#cache.set(key, entry);
 				}
@@ -469,6 +477,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 					},
 					sourceHealth: this.#persistedSourceHealth,
 					sourceUsage: this.#persistedSourceUsage,
+					originQuarantine: this.#persistedOriginQuarantine,
 				};
 				this.#sidecarAuthorities = parsed.authorities;
 				const directory = path.dirname(this.#presentationPath);
@@ -1462,7 +1471,9 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			? this.#persistedSourceHealth
 			: key.startsWith(SOURCE_USAGE_CACHE_PREFIX)
 				? this.#persistedSourceUsage
-				: undefined;
+				: key.startsWith(ORIGIN_QUARANTINE_CACHE_PREFIX)
+					? this.#persistedOriginQuarantine
+					: undefined;
 		if (persisted) {
 			persisted[this.#presentationAuthority] = {
 				...(persisted[this.#presentationAuthority] ?? {}),

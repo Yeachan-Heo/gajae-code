@@ -345,6 +345,33 @@ describe("stored credentials respect the saved destination", () => {
 		});
 	});
 
+	test("removing a configured endpoint retains quarantine across reloads and restarts", async () => {
+		const auth = new AuthStorage(store);
+		await auth.set(provider, key);
+		auth.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+		expect(auth.getOriginBoundProviders().has(provider)).toBe(true);
+		expect(await auth.peekApiKey(provider, { baseUrl })).toBeUndefined();
+
+		// The provider stays configured but its baseUrl is removed: the prior quarantine must persist.
+		auth.reconcileAmbiguousLegacyCredentialOrigins([provider], []);
+		expect(auth.getOriginBoundProviders().has(provider)).toBe(true);
+		expect(await auth.peekApiKey(provider, { baseUrl: other })).toBeUndefined();
+		await auth.reloadFresh();
+		expect(auth.getOriginBoundProviders().has(provider)).toBe(true);
+		expect(await auth.peekApiKey(provider, { baseUrl })).toBeUndefined();
+
+		// A restarted process sees the durable marker and keeps failing closed without a configured endpoint.
+		const restarted = new AuthStorage(store);
+		restarted.reconcileAmbiguousLegacyCredentialOrigins([provider], []);
+		expect(restarted.getOriginBoundProviders().has(provider)).toBe(true);
+		expect(await restarted.peekApiKey(provider, { baseUrl: baseUrl })).toBeUndefined();
+
+		// An explicit rebind clears the durable quarantine and restores resolution.
+		await restarted.set(provider, bindCredentialToOrigin(key, baseUrl));
+		expect(restarted.getOriginBoundProviders().has(provider)).toBe(false);
+		expect(await restarted.getApiKey(provider, undefined, { baseUrl })).toBe(key.key);
+	});
+
 	test("non-endpoint-owned configured provider keeps stored apiKeyEnv precedence across broker snapshot reloads", async () => {
 		const listeners = new Set<() => void>();
 		const snapshotStore = new Proxy(store, {

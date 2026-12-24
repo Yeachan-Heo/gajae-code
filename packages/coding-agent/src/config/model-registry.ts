@@ -8011,11 +8011,14 @@ export class ModelRegistry {
 	#kiroEffectiveCredentialBaseUrl(
 		sessionId?: string,
 		credentialSelector?: AuthCredentialSelector,
+		credentialTypeOverride?: "api_key" | "oauth",
 	): string | undefined {
-		const credentialType = this.authStorage.getEffectiveCredentialType("kiro", sessionId, {
-			owner: this.#authStorageConfigOwner,
-			credentialSelector,
-		});
+		const credentialType =
+			credentialTypeOverride ??
+			this.authStorage.getEffectiveCredentialType("kiro", sessionId, {
+				owner: this.#authStorageConfigOwner,
+				credentialSelector,
+			});
 		if (credentialType === "oauth") return kiroOAuthBaseUrl(kiroOAuthRegion());
 		if (credentialType === "api_key") return kiroApiBaseUrl(kiroApiRegion());
 		return undefined;
@@ -8045,6 +8048,7 @@ export class ModelRegistry {
 		provider: string,
 		sessionId?: string,
 		credentialSelector?: AuthCredentialSelector,
+		credentialType?: "api_key" | "oauth",
 	): string | undefined {
 		const explicitBaseUrl =
 			this.#runtimeProviderOverrides.get(provider)?.baseUrl ??
@@ -8052,7 +8056,7 @@ export class ModelRegistry {
 			resolveProviderBaseUrlFromEnv(provider);
 		if (explicitBaseUrl !== undefined) return explicitBaseUrl;
 		if (provider === "kiro") {
-			const kiroBaseUrl = this.#kiroEffectiveCredentialBaseUrl(sessionId, credentialSelector);
+			const kiroBaseUrl = this.#kiroEffectiveCredentialBaseUrl(sessionId, credentialSelector, credentialType);
 			if (kiroBaseUrl !== undefined) return kiroBaseUrl;
 		}
 		return (
@@ -9381,7 +9385,12 @@ export class ModelRegistry {
 	/** A provider-wide key cannot safely inherit an arbitrary model's destination. */
 	getCredentialBaseUrl(
 		provider: string,
-		options?: { sessionId?: string; credentialSelector?: AuthCredentialSelector },
+		options?: {
+			sessionId?: string;
+			credentialSelector?: AuthCredentialSelector;
+			/** Destination for the credential kind being stored; Kiro API keys use the q.* API host. */
+			credentialType?: "api_key" | "oauth";
+		},
 	): string | undefined {
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		// Search transports use fixed destinations independent of model configuration.
@@ -9390,8 +9399,12 @@ export class ModelRegistry {
 		if (storageProvider === "perplexity") return "https://www.perplexity.ai";
 		if (storageProvider === "tavily") return "https://api.tavily.com";
 		let baseUrl =
-			this.#getProviderBaseUrlForDiscovery(storageProvider, options?.sessionId, options?.credentialSelector) ??
-			localInferenceDefaultBaseUrl(storageProvider);
+			this.#getProviderBaseUrlForDiscovery(
+				storageProvider,
+				options?.sessionId,
+				options?.credentialSelector,
+				options?.credentialType,
+			) ?? localInferenceDefaultBaseUrl(storageProvider);
 		if (baseUrl === undefined && storageProvider === "openai") {
 			const model = this.#models.find(model => model.provider === storageProvider);
 			if (model) baseUrl = modelCredentialBaseUrl(model);

@@ -13718,6 +13718,59 @@ describe("ModelRegistry config reload", () => {
 		}
 	});
 
+	test("keeps legacy quarantine after a configured baseUrl is removed and across restart", async () => {
+		const providerId = "anthropic";
+		const removalModelsPath = path.join(tempDir, "models-endpoint-removal.json");
+		const config = {
+			providers: {
+				[providerId]: {
+					baseUrl: "https://api.anthropic.com",
+					api: "anthropic-messages",
+					modelOverrides: { "claude-sonnet-4-5": { name: "Legacy endpoint move" } },
+				},
+			} as Record<string, Record<string, unknown>>,
+		};
+		await Bun.write(removalModelsPath, JSON.stringify(config));
+		await authStorage.set(providerId, { type: "api_key", key: "sk-originless-removed-endpoint" });
+		const removalRegistry = new ModelRegistry(authStorage, removalModelsPath, undefined, {
+			automaticRefresh: false,
+		});
+		try {
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(true);
+			expect(await removalRegistry.getApiKeyForProvider(providerId)).toBeUndefined();
+
+			// Remove only baseUrl while retaining the provider entry: it falls back to the built-in endpoint.
+			delete config.providers[providerId]!.baseUrl;
+			await Bun.write(removalModelsPath, JSON.stringify(config));
+			await removalRegistry.refreshStatic({ force: true });
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(true);
+			expect(await removalRegistry.getApiKeyForProvider(providerId)).toBeUndefined();
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: "https://api.anthropic.com" })).toBeUndefined();
+
+			// A fresh auth instance simulates restart with the endpoint already removed.
+			const restartedAuth = await AuthStorage.create(path.join(tempDir, "auth.db"));
+			const restartedRegistry = new ModelRegistry(restartedAuth, removalModelsPath, undefined, {
+				automaticRefresh: false,
+			});
+			try {
+				expect(restartedAuth.getOriginBoundProviders().has(providerId)).toBe(true);
+				expect(await restartedRegistry.getApiKeyForProvider(providerId)).toBeUndefined();
+				await restartedAuth.set(providerId, {
+					type: "api_key",
+					key: "sk-rebound-after-removal",
+					origin: "https://api.anthropic.com",
+				});
+				expect(restartedAuth.getOriginBoundProviders().has(providerId)).toBe(false);
+				await expect(restartedRegistry.getApiKeyForProvider(providerId)).resolves.toBe("sk-rebound-after-removal");
+			} finally {
+				await restartedRegistry.dispose();
+				restartedAuth.close();
+			}
+		} finally {
+			await removalRegistry.dispose();
+		}
+	});
+
 	test("quarantines an originless legacy row when a pre-pinned startup suppresses a literal key at a moved endpoint", async () => {
 		const providerId = "pinned-literal-move";
 		const movedUrl = "https://moved-pinned.example/v1";
