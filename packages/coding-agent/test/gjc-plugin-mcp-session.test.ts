@@ -348,6 +348,9 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 		};
 		const connected = await callerManager.connectServers(configs, sources as never);
 		expect(connected.errors.size).toBe(0);
+		// Ordinary startup may return while a caller-owned server is still loading tools.
+		const deadline = performance.now() + 10_000;
+		while (callerManager.getTools().length === 0 && performance.now() < deadline) await Bun.sleep(25);
 		expect(callerManager.getTools().map(tool => tool.name)).toContain("mcp__domain_docs_lookup");
 		const lateToolName = "mcp__domain_docs_late_lookup";
 		const replaceNamedCustomTools = AgentSession.prototype.replaceNamedCustomTools;
@@ -420,6 +423,73 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 		expect(callerManager.getConnectedServers()).toContain("domain_docs");
 		await callerManager.disconnectAll();
 		expect(callerManager.getConnectedServers()).toEqual([]);
+	}, 30_000);
+
+	test.each([
+		"unset",
+		"allow",
+	] as const)("requireProjectMcpOptIn gates project-scope plugin MCP when global opt-in is %s", async projectMcp => {
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-mcp-session-project-consent-"));
+		tempDirs.push(cwd);
+		const installed = await installGjcBundle({ cwd }, "project", mcpBundle);
+		expect(installed.ok).toBe(true);
+		const settings = Settings.isolated(projectMcp === "allow" ? { "mcp.enableProjectConfig": true } : {});
+		const { session, mcpManager } = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			sessionManager: SessionManager.inMemory(cwd),
+			settings,
+			model: getBundledModel("openai", "gpt-4o-mini"),
+			disableExtensionDiscovery: true,
+			extensions: [],
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			requireProjectMcpOptIn: true,
+		});
+		try {
+			if (projectMcp === "allow") {
+				expect(mcpManager?.getConnectedServers()).toContain("domain_docs");
+				expect(session.getActiveToolNames()).toContain("mcp__domain_docs_lookup");
+			} else {
+				expect(mcpManager).toBeUndefined();
+				expect(session.getActiveToolNames()).not.toContain("mcp__domain_docs_lookup");
+			}
+		} finally {
+			await session.dispose();
+		}
+	}, 30_000);
+
+	test("requireProjectMcpOptIn preserves user-scope plugin MCP", async () => {
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-mcp-session-user-consent-"));
+		tempDirs.push(cwd);
+		const installed = await installGjcBundle({ cwd }, "user", mcpBundle);
+		expect(installed.ok).toBe(true);
+		const { session, mcpManager } = await createAgentSession({
+			cwd,
+			agentDir,
+			sessionManager: SessionManager.inMemory(cwd),
+			settings: Settings.isolated(),
+			model: getBundledModel("openai", "gpt-4o-mini"),
+			disableExtensionDiscovery: true,
+			extensions: [],
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			requireProjectMcpOptIn: true,
+		});
+		try {
+			expect(mcpManager?.getConnectedServers()).toContain("domain_docs");
+			expect(session.getActiveToolNames()).toContain("mcp__domain_docs_lookup");
+		} finally {
+			await session.dispose();
+		}
 	}, 30_000);
 
 	test("buildPluginMcpConfigs excludes project-scope MCP while preserving user-scope MCP at the same cwd", async () => {
@@ -500,5 +570,47 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 		const userOnlyAgain = await renderAlwaysOnSystemAppendices({ cwd, excludeProjectScope: true });
 		expect(userOnlyAgain).toContain("Domain policy");
 		expect(userOnlyAgain).not.toContain("Project policy marker");
+	}, 30_000);
+
+	test("GJC_DISABLE_PROJECT_PLUGINS isolates the validated registry cache warmed with project scope", async () => {
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-mcp-session-cache-env-"));
+		const projectSource = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-mcp-session-project-source-"));
+		tempDirs.push(cwd, projectSource);
+		const userInstall = await installGjcBundle({ cwd }, "user", sixSurfaceBundle);
+		expect(userInstall.ok).toBe(true);
+
+		const projectPrompt = path.join(projectSource, "prompts", "system-appendix.md");
+		fs.mkdirSync(path.dirname(projectPrompt), { recursive: true });
+		fs.writeFileSync(projectPrompt, "Project policy marker: keep project scope opt-in.\n");
+		fs.writeFileSync(
+			path.join(projectSource, "gajae-plugin.json"),
+			JSON.stringify({
+				kind: "gajae-code-plugin",
+				name: "project-system-appendix-bundle",
+				version: "1.0.0",
+				system_appendix: [{ name: "project-policy", path: "prompts/system-appendix.md" }],
+			}),
+		);
+		const projectInstall = await installGjcBundle({ cwd }, "project", projectSource);
+		expect(projectInstall.ok).toBe(true);
+
+		const allowed = await renderAlwaysOnSystemAppendices({ cwd });
+		expect(allowed).toContain("Domain policy");
+		expect(allowed).toContain("Project policy marker");
+
+		const previous = process.env.GJC_DISABLE_PROJECT_PLUGINS;
+		process.env.GJC_DISABLE_PROJECT_PLUGINS = "1";
+		try {
+			const blocked = await renderAlwaysOnSystemAppendices({ cwd });
+			expect(blocked).toContain("Domain policy");
+			expect(blocked).not.toContain("Project policy marker");
+		} finally {
+			if (previous === undefined) delete process.env.GJC_DISABLE_PROJECT_PLUGINS;
+			else process.env.GJC_DISABLE_PROJECT_PLUGINS = previous;
+		}
+
+		const allowedAgain = await renderAlwaysOnSystemAppendices({ cwd });
+		expect(allowedAgain).toContain("Domain policy");
+		expect(allowedAgain).toContain("Project policy marker");
 	}, 30_000);
 });
