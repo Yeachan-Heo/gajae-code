@@ -175,6 +175,11 @@ import {
 	sweepResidentCacheRoot,
 } from "./blob-store";
 import {
+	assertNoManagedSessionDeletionInProgress,
+	withManagedSessionDeleteBarrier,
+	withManagedSessionOpenBarrier,
+} from "./internal/managed-session-delete-barrier";
+import {
 	deleteManagedSessionCandidate,
 	isRecoverableOwnerOnlyModeDrift,
 	type ManagedCandidateWriteAuthority,
@@ -7838,12 +7843,30 @@ function canonicalTranscriptPathForDelete(sessionPath: string): string {
 	return path.join(canonicalizeThroughExistingAncestor(path.dirname(resolved)), path.basename(resolved));
 }
 
+/**
+ * The default global sessions root is `HOME/.gjc/agent/sessions`; when cwd is HOME the project
+ * classifier sees its `sessions` segment. Exemption only skips the path-only rejection: scope
+ * resolution, listing, id, and identity checks still have to validate the candidate.
+ */
+function isConfiguredOrDefaultManagedSessionsRoot(
+	canonicalSessionPath: string,
+	canonicalProjectGjcDir: string,
+): boolean {
+	const roots = [
+		path.join(canonicalProjectGjcDir, "agent", "sessions"),
+		canonicalizeThroughExistingAncestor(path.resolve(getSessionsDir())),
+	];
+	return roots.some(root => pathIsWithin(root, canonicalSessionPath));
+}
+
 function projectSessionRootForTranscript(sessionPath: string, headerCwd: string): string | undefined {
 	const canonicalSessionPath = canonicalTranscriptPathForDelete(sessionPath);
 	const projectGjcDir = canonicalizeThroughExistingAncestor(
 		path.join(canonicalizeThroughExistingAncestor(path.resolve(headerCwd)), ".gjc"),
 	);
-	return isProjectSessionTranscriptPath(projectGjcDir, canonicalSessionPath) ? projectGjcDir : undefined;
+	if (!isProjectSessionTranscriptPath(projectGjcDir, canonicalSessionPath)) return undefined;
+	if (isConfiguredOrDefaultManagedSessionsRoot(canonicalSessionPath, projectGjcDir)) return undefined;
+	return projectGjcDir;
 }
 
 function sameTranscriptIdentity(
@@ -18844,6 +18867,8 @@ export class SessionManager {
 		this.#ensureFullHotView();
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile) return;
+		if (this.destination.kind === "managed")
+			assertNoManagedSessionDeletionInProgress(canonicalTranscriptPathForDelete(sessionFile));
 		this.#ownershipClaims.checkWrite("rewrite");
 		this.#withSessionPersistenceFenceSync(() => {
 			if (this.destination.kind === "managed") {
@@ -21826,6 +21851,7 @@ export class SessionManager {
 	#appendManagedRecordsSync(records: readonly (FileEntry | SessionPatchRecord)[]): void {
 		this.#refreshManagedTranscriptRelocation();
 		if (!this.#sessionFile) throw new Error("Managed transcript path is unavailable");
+		assertNoManagedSessionDeletionInProgress(canonicalTranscriptPathForDelete(this.#sessionFile));
 		this.#ownershipClaims.checkWrite("managed append");
 		this.#withSessionPersistenceFenceSync(() => {
 			const sessionFile = this.#sessionFile!;
@@ -25097,6 +25123,24 @@ export class SessionManager {
 		expectedIdentity?: ResumeSessionIdentity,
 		options?: { readonly ownership?: SessionOwnershipDecision; readonly readInPlaceWhenHeld?: boolean },
 	): Promise<string> {
+		return withManagedSessionOpenBarrier(canonicalTranscriptPathForDelete(filePath), () =>
+			SessionManager.#prepareManagedCandidateForWriteUnbarriered(
+				filePath,
+				migrationPolicy,
+				destination,
+				expectedIdentity,
+				options,
+			),
+		);
+	}
+
+	static async #prepareManagedCandidateForWriteUnbarriered(
+		filePath: string,
+		migrationPolicy: SessionDirectoryMigrationPolicy,
+		destination: SessionDestination,
+		expectedIdentity?: ResumeSessionIdentity,
+		options?: { readonly ownership?: SessionOwnershipDecision; readonly readInPlaceWhenHeld?: boolean },
+	): Promise<string> {
 		if (!trustedSessionDestinations.has(destination) || destination.kind !== "managed")
 			throw new Error("Managed candidate preparation requires a trusted managed destination authority");
 		const storage = new FileSessionStorage();
@@ -26393,6 +26437,32 @@ export class SessionManager {
 		missingCwd?: string,
 		expectedConfinedRoot?: string,
 	): Promise<SessionManager> {
+		return withManagedSessionOpenBarrier(canonicalTranscriptPathForDelete(filePath), () =>
+			SessionManager.#openAdmittedUnbarriered(
+				filePath,
+				destinationInput,
+				storage,
+				migrationPolicy,
+				sessionMemoryMode,
+				owner,
+				confinement,
+				missingCwd,
+				expectedConfinedRoot,
+			),
+		);
+	}
+
+	static async #openAdmittedUnbarriered(
+		filePath: string,
+		destinationInput: SessionDestinationInput | undefined,
+		storage: SessionStorage,
+		migrationPolicy: SessionDirectoryMigrationPolicy,
+		sessionMemoryMode: SessionMemoryMode,
+		owner: ResolvedSessionOwnership,
+		confinement: SessionOpenConfinement,
+		missingCwd?: string,
+		expectedConfinedRoot?: string,
+	): Promise<SessionManager> {
 		const destination =
 			destinationInput === undefined
 				? explicitDestination(path.dirname(filePath))
@@ -26999,6 +27069,28 @@ export class SessionManager {
 		sessionMemoryMode: SessionMemoryMode = "shadow",
 		filesystemScope?: FilesystemScope,
 	): Promise<SessionManager> {
+		return withManagedSessionOpenBarrier(canonicalTranscriptPathForDelete(filePath), () =>
+			SessionManager.#openNestedManagedUnbarriered(
+				filePath,
+				destination,
+				store,
+				storage,
+				cwdOverride,
+				sessionMemoryMode,
+				filesystemScope,
+			),
+		);
+	}
+
+	static async #openNestedManagedUnbarriered(
+		filePath: string,
+		destination: SessionDestination,
+		store: ManagedSessionDescendantStore,
+		storage: SessionStorage = new FileSessionStorage(),
+		cwdOverride?: string,
+		sessionMemoryMode: SessionMemoryMode = "shadow",
+		filesystemScope?: FilesystemScope,
+	): Promise<SessionManager> {
 		// A subagent child claims nothing yet (single-owner design §13 L2: per-child claims deferred).
 		const owner: ResolvedSessionOwnership = "exempt";
 		if (destination.kind !== "managed" || !trustedSessionDestinations.has(destination))
@@ -27297,6 +27389,15 @@ export class SessionManager {
 	}
 
 	static async #deleteManagedTranscriptVerified(
+		transcriptPath: string,
+		expected: { readonly sessionId: string; readonly identity: SessionStorageFileIdentity },
+	): Promise<DeleteSessionTranscriptResult> {
+		return withManagedSessionDeleteBarrier(canonicalTranscriptPathForDelete(transcriptPath), () =>
+			SessionManager.#deleteManagedTranscriptVerifiedUnbarriered(transcriptPath, expected),
+		);
+	}
+
+	static async #deleteManagedTranscriptVerifiedUnbarriered(
 		transcriptPath: string,
 		expected: { readonly sessionId: string; readonly identity: SessionStorageFileIdentity },
 	): Promise<DeleteSessionTranscriptResult> {
@@ -28203,6 +28304,22 @@ export class SessionManager {
 		storage: SessionStorage = new FileSessionStorage(),
 		ownership?: SessionOwnershipDecision,
 	): Promise<RecoveryHydrationOpenResult> {
+		return withManagedSessionOpenBarrier(canonicalTranscriptPathForDelete(identity.canonicalPath), () =>
+			SessionManager.#openExistingForRecoveryHydrationStrictUnbarriered(
+				identity,
+				destinationInput,
+				storage,
+				ownership,
+			),
+		);
+	}
+
+	static async #openExistingForRecoveryHydrationStrictUnbarriered(
+		identity: ResumeSessionIdentity,
+		destinationInput?: SessionDestinationInput,
+		storage: SessionStorage = new FileSessionStorage(),
+		ownership?: SessionOwnershipDecision,
+	): Promise<RecoveryHydrationOpenResult> {
 		const owner = resolveSessionOwnership(ownership);
 		const destination =
 			destinationInput === undefined
@@ -28391,6 +28508,30 @@ export class SessionManager {
 	}
 
 	static async #openExistingStrictClaimed(
+		identity: ResumeSessionIdentity,
+		destinationInput: SessionDestinationInput | undefined,
+		storage: SessionStorage,
+		migrationPolicy: SessionDirectoryMigrationPolicy,
+		sessionMemoryMode: SessionMemoryMode,
+		owner: ResolvedSessionOwnership,
+		pending: { claim: SessionOwnerClaim | undefined; readonly outcome: SessionClaimOutcome },
+		expectedConfinedRoot?: string,
+	): Promise<StrictSessionOpenResult> {
+		return withManagedSessionOpenBarrier(canonicalTranscriptPathForDelete(identity.canonicalPath), () =>
+			SessionManager.#openExistingStrictClaimedUnbarriered(
+				identity,
+				destinationInput,
+				storage,
+				migrationPolicy,
+				sessionMemoryMode,
+				owner,
+				pending,
+				expectedConfinedRoot,
+			),
+		);
+	}
+
+	static async #openExistingStrictClaimedUnbarriered(
 		identity: ResumeSessionIdentity,
 		destinationInput: SessionDestinationInput | undefined,
 		storage: SessionStorage,

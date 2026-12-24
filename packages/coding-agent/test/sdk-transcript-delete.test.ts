@@ -15,10 +15,11 @@ import {
 	scopeDigest,
 	stableOperationName,
 } from "../src/sdk/session-readonly/scope";
+import { acquireManagedSessionDeleteBarrier } from "../src/session/internal/managed-session-delete-barrier";
 import * as managedSessionScope from "../src/session/internal/managed-session-scope";
 import * as managedSessionStorage from "../src/session/internal/managed-session-storage";
 import { captureTaskArtifactOwnerDeletionEvidence } from "../src/session/internal/task-artifact-owner-access";
-import { SessionManager } from "../src/session/session-manager";
+import { type DeleteSessionTranscriptResult, SessionManager } from "../src/session/session-manager";
 import {
 	resetSessionOwnershipForTests,
 	SessionHeldError,
@@ -444,6 +445,105 @@ describe("deleteSessionTranscript managed contract", () => {
 		} finally {
 			await manager.close();
 		}
+	});
+
+	it("refuses a same-process managed open while verified deletion is in progress", async () => {
+		const { file, id, cwd } = await createManagedSession();
+		const identity = captureTranscriptDeleteIdentity(file);
+		const sessionsRoot = path.resolve(file, "../..");
+		const agentDir = path.resolve(sessionsRoot, "..");
+		const destination = SessionManager.managedDestination(cwd, agentDir);
+		if (destination.kind !== "managed") throw new Error("expected a managed destination");
+		let attempted = false;
+		let opened: SessionManager | undefined;
+		let openError: unknown;
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = async event => {
+			if (attempted || event.flow !== "direct" || event.stage !== "initial") return;
+			attempted = true;
+			try {
+				opened = await SessionManager.open(file, destination, new FileSessionStorage(), "copy-retain", "shadow", {
+					surface: "sdk",
+					mode: "off",
+				});
+			} catch (error) {
+				openError = error;
+			}
+		};
+		let result: DeleteSessionTranscriptResult;
+		try {
+			result = await deleteSessionTranscript(file, managedOptions(id, identity));
+		} finally {
+			ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+			if (opened) await opened.close();
+		}
+		expect(attempted).toBe(true);
+		expect(opened).toBeUndefined();
+		expect(openError).toBeInstanceOf(Error);
+		expect((openError as Error).message).toContain("deletion is in progress");
+		expect(result).toEqual({ kind: "deleted", transcriptCommitted: true });
+		expect(await fs.exists(file)).toBe(false);
+	});
+
+	it("refuses managed persistence while verified deletion holds the transcript barrier", async () => {
+		const { file, manager } = await createLiveManagedSession();
+		try {
+			const release = await acquireManagedSessionDeleteBarrier(file);
+			try {
+				let error: unknown;
+				try {
+					manager.appendMessage({ role: "user", content: "blocked write", timestamp: Date.now() });
+					error = await manager.flush().catch(value => value);
+				} catch (thrown) {
+					error = thrown;
+				}
+				expect(error).toBeInstanceOf(Error);
+				expect((error as Error).message).toContain("deletion is in progress");
+			} finally {
+				release();
+			}
+		} finally {
+			await manager.close().catch(() => {});
+		}
+	});
+
+	it("deletes a default global managed transcript whose header cwd is HOME", async () => {
+		const home = path.join(root, "home");
+		const agentDir = path.join(home, ".gjc", "agent");
+		await fs.mkdir(home, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true, mode: 0o700 });
+		const destination = SessionManager.managedDestination(home, agentDir);
+		if (destination.kind !== "managed") throw new Error("expected a managed destination");
+		const manager = SessionManager.create(home, destination);
+		manager.appendMessage({ role: "user", content: "question", timestamp: Date.now() });
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const file = manager.getSessionFile();
+		const id = manager.getSessionId();
+		if (!file) throw new Error("expected a managed session file");
+		await manager.close();
+		const identity = captureTranscriptDeleteIdentity(file);
+		expect(path.resolve(file).startsWith(path.join(home, ".gjc", "agent", "sessions"))).toBe(true);
+
+		SessionOwnershipTestHooks.mode = "enforce";
+		const result = await deleteSessionTranscript(file, managedOptions(id, identity));
+		expect(result).toEqual({ kind: "deleted", transcriptCommitted: true });
+		expect(await fs.exists(file)).toBe(false);
+	});
+
+	it("refuses identity-bound deletion of a genuinely project-local transcript", async () => {
+		const workspace = path.join(root, "project-local");
+		const sessionsDir = path.join(workspace, ".gjc", "sessions");
+		await fs.mkdir(sessionsDir, { recursive: true });
+		const id = "project-local-session";
+		const file = path.join(sessionsDir, `${id}.jsonl`);
+		await Bun.write(
+			file,
+			`${JSON.stringify({ type: "session", version: 3, id, timestamp: "2025-01-01T00:00:00Z", cwd: workspace })}\n${messageLine("project")}`,
+		);
+		const identity = captureTranscriptDeleteIdentity(file);
+
+		await expectRejected(file, managedOptions(id, identity), "containment");
+		expect(await Bun.file(file).exists()).toBe(true);
 	});
 
 	it("persists artifact absence in the retirement tombstone before the first cleanup receipt", async () => {
