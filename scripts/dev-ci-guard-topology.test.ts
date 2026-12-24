@@ -844,7 +844,9 @@ async function stackedRepository(): Promise<{
 	const served = path.join(root, "repo.git");
 	await $`git clone -q --bare ${work} ${served}`.quiet();
 	await $`git -C ${served} config uploadpack.allowAnySHA1InWant true`.quiet();
-	await $`git -C ${served} config uploadpack.allowFilter true`.quiet();
+	// Keep blobs in the initial fetch so the conflict merge verifies local trees
+	// without falling back to a promisor lazy-fetch against a partial clone.
+	await $`git -C ${served} config uploadpack.allowFilter false`.quiet();
 	return {
 		root,
 		served,
