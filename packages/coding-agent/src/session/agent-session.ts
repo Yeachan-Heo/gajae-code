@@ -8133,14 +8133,20 @@ export class AgentSession {
 						);
 						throw failure.error;
 					}
-					await this.#revalidateActiveModelBinding(signal ?? this.#disposeAbortController.signal);
+					// An awaited batch already at the ownership gate is out of an abort's reach: the gate's
+					// outcome decides whether its turn still runs, so only disposal cancels it there.
+					const revalidationSignal = awaitedBatch
+						? gateSignal
+						: (signal ?? this.#disposeAbortController.signal);
+					await this.#revalidateActiveModelBinding(revalidationSignal);
 					if (abandoned()) return;
 					if (fenced()) {
 						deferred = true;
 						return "defer";
 					}
 					// An abort while the model was revalidated cancels this delivery, not only a later await.
-					if (signal?.aborted || this.#yieldDropEpoch !== dropEpoch) throw promptPreflightCancelledError();
+					if (!awaitedBatch && (signal?.aborted || this.#yieldDropEpoch !== dropEpoch))
+						throw promptPreflightCancelledError();
 					// Revalidation can await a pending provider-setup commit; classify any
 					// notifications that went stale during that wait before starting the run.
 					const readyFresh = classify();
