@@ -808,6 +808,96 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(prompt).not.toHaveBeenCalled();
 	});
 
+	async function runOverflowRetryFinalPredicate(stopDuringPredicate: boolean): Promise<void> {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const goalId = h.session.getGoalModeState()!.goal.id;
+		const inlineMarker = inlineGoalCancellationPath(cwd, sessionId, goalId);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let armFinalPredicate = false;
+		let inlineReadsAfterCompactionCheck = 0;
+		let barrierHit = false;
+		const realLstat = fs.lstat;
+		const lstatSpy = vi.spyOn(fs, "lstat").mockImplementation((async (...args: Parameters<typeof realLstat>) => {
+			if (String(args[0]) === inlineMarker && armFinalPredicate && !barrierHit) {
+				inlineReadsAfterCompactionCheck++;
+				// The first read belongs to canContinue after the compaction check;
+				// the second is the final shouldContinue predicate before continuation.
+				if (inlineReadsAfterCompactionCheck === 2) {
+					barrierHit = true;
+					entered.resolve();
+					await release.promise;
+					// The predicate observed no marker before the stop committed.
+					throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+				}
+			}
+			return realLstat(...args);
+		}) as typeof fs.lstat);
+		h.session.setResourceSampler(() => {
+			armFinalPredicate = true;
+			return { heapUsedBytes: 0, providerBytes: 0, messageCount: 0, imageBytes: 0 };
+		});
+		const continueSpy = vi.spyOn(h.session.agent, "continue").mockResolvedValue();
+		const continueQueuedSpy = vi.spyOn(h.session.agent, "continueQueuedMessages").mockResolvedValue();
+		const promptSpy = vi.spyOn(h.session.agent, "prompt").mockResolvedValue();
+		try {
+			try {
+				const user = { role: "user" as const, content: "Resume after overflow", timestamp: Date.now() };
+				h.manager.appendMessage(user);
+				h.session.agent.appendMessage(user);
+				const overflow = {
+					...createAssistantMessage(""),
+					provider: h.session.model!.provider,
+					model: h.session.model!.id,
+					stopReason: "error" as const,
+					errorMessage: "prompt is too long: 1000001 tokens > 1000000 maximum",
+				};
+				h.manager.appendMessage(overflow);
+				h.session.agent.appendMessage(overflow);
+				h.session.agent.emitExternalEvent({ type: "message_end", message: overflow });
+				h.session.agent.emitExternalEvent({ type: "agent_end", messages: [overflow] });
+				await entered.promise;
+				expect(barrierHit).toBe(true);
+				if (stopDuringPredicate) {
+					expect(h.session.activePromptHandle).toBeUndefined();
+					const stopped = await h.stop();
+					expect(stopped).toMatchObject({ cancelled: true, execution: { turn: "no_active_turn" } });
+					expect(fsSync.existsSync(inlineMarker)).toBe(true);
+					expect(fsSync.existsSync(humanCancellationPath(cwd, sessionId))).toBe(false);
+				}
+			} finally {
+				release.resolve();
+				await h.session.waitForIdle();
+			}
+			if (stopDuringPredicate) {
+				expect(continueSpy).not.toHaveBeenCalled();
+				expect(continueQueuedSpy).not.toHaveBeenCalled();
+				expect(promptSpy).not.toHaveBeenCalled();
+				expect(h.requests()).toBe(0);
+			} else {
+				expect(continueSpy).toHaveBeenCalledTimes(1);
+				expect(continueQueuedSpy).not.toHaveBeenCalled();
+				expect(promptSpy).not.toHaveBeenCalled();
+				expect(h.requests()).toBe(0);
+			}
+		} finally {
+			lstatSpy.mockRestore();
+			continueSpy.mockRestore();
+			continueQueuedSpy.mockRestore();
+			promptSpy.mockRestore();
+		}
+	}
+
+	test("force drop during the final awaited overflow-retry predicate prevents continuation", async () => {
+		await runOverflowRetryFinalPredicate(true);
+	});
+
+	test("overflow-retry continuation runs when the final awaited predicate completes without a stop", async () => {
+		await runOverflowRetryFinalPredicate(false);
+	});
+
 	test("force drop before the first plan publication fences a late create", async () => {
 		const h = await harness("steer", false);
 		await h.drop();

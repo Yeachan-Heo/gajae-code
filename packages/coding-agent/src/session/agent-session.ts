@@ -12326,6 +12326,10 @@ export class AgentSession {
 										skip("queue_drained");
 										return false;
 									}
+									if (humanStopGeneration !== this.#humanGoalStopGeneration) {
+										skip("generation_changed");
+										return false;
+									}
 									return true;
 								};
 								if (!(await canContinue())) {
@@ -12352,6 +12356,12 @@ export class AgentSession {
 									}
 									if (options?.shouldContinue && !(await options.shouldContinue())) {
 										skip("queue_drained");
+										return;
+									}
+									// Revalidate the caller-captured stop generation after the awaited
+									// predicate and before fresh-root identity promotion or continuation.
+									if (humanStopGeneration !== this.#humanGoalStopGeneration) {
+										skip("generation_changed");
 										return;
 									}
 									// Final synchronous boundary before agent.continue* entry; no await
@@ -12628,7 +12638,9 @@ export class AgentSession {
 	): Promise<boolean> {
 		const revoked = async () => {
 			if (humanStopGeneration !== this.#humanGoalStopGeneration) return true;
-			if (!(await this.#goalContinuationRecoveryHeld())) return false;
+			const held = await this.#goalContinuationRecoveryHeld();
+			if (humanStopGeneration !== this.#humanGoalStopGeneration) return true;
+			if (!held) return false;
 			if (this.agent.hasQueuedMessages()) this.#scheduleQueuedDelivery();
 			return true;
 		};
@@ -12688,8 +12700,11 @@ export class AgentSession {
 		remoteInput?: boolean,
 		humanStopGeneration = this.#humanGoalStopGeneration,
 	): Promise<void> {
-		const revoked = async () =>
-			humanStopGeneration !== this.#humanGoalStopGeneration || (await this.#goalContinuationRecoveryHeld());
+		const revoked = async () => {
+			if (humanStopGeneration !== this.#humanGoalStopGeneration) return true;
+			const held = await this.#goalContinuationRecoveryHeld();
+			return held || humanStopGeneration !== this.#humanGoalStopGeneration;
+		};
 		if (await revoked()) return;
 		// Counted like every other continuation scheduler, so the terminal that scheduled this one knows the
 		// turn is not over and publishes no recap before the continuation's own terminal does.
