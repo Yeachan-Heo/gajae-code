@@ -39,7 +39,7 @@ export interface YieldQueueOptions {
 	onStreamingGroups?(messages: readonly AgentMessage[]): void;
 	injectStreaming(msg: AgentMessage): void | Promise<void>;
 	/** A temporary fence returns the undelivered messages to their original dispatchers. */
-	injectIdle(messages: AgentMessage[], signal?: AbortSignal): Promise<void | "defer">;
+	injectIdle(messages: AgentMessage[], signal?: AbortSignal): Promise<undefined | "defer">;
 	/** Hold delivery admission across draining, message construction and injection. */
 	withIdleAdmission?(body: () => Promise<void>, signal?: AbortSignal): Promise<void>;
 	scheduleIdleFlush(run: (signal?: AbortSignal) => Promise<void>, onSkip: () => void): void;

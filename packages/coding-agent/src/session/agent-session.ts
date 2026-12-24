@@ -8135,9 +8135,7 @@ export class AgentSession {
 					}
 					// An awaited batch already at the ownership gate is out of an abort's reach: the gate's
 					// outcome decides whether its turn still runs, so only disposal cancels it there.
-					const revalidationSignal = awaitedBatch
-						? gateSignal
-						: (signal ?? this.#disposeAbortController.signal);
+					const revalidationSignal = awaitedBatch ? gateSignal : (signal ?? this.#disposeAbortController.signal);
 					await this.#revalidateActiveModelBinding(revalidationSignal);
 					if (abandoned()) return;
 					if (fenced()) {
