@@ -395,6 +395,81 @@ describe("startup credential pin handoff", () => {
 		}
 	});
 
+	test("CLI-owned sessions fail closed when a broker incarnation pin meets a URL-only broker identity", async () => {
+		using tempDir = TempDir.createSync("@gjc-startup-pin-broker-incarnation-");
+		const fixture = await createCredentialFixture(tempDir.path());
+		let session: AgentSession | undefined;
+		const brokerUrl = "https://broker.startup-pin.example.test";
+		using _blockedFetch = hookFetch(() => {
+			throw new Error("Unexpected network access in broker incarnation pin test");
+		});
+		try {
+			const result = await createAgentSession({
+				...sessionOptions(fixture),
+				startupAuthConfig: snapshot(
+					fixture.provider,
+					`id:${fixture.paidRowId}`,
+					`broker:${brokerUrl}`,
+					`broker:${brokerUrl}#fixture-incarnation`,
+				),
+				modelRegistryStartupMutation: { owner: "cli-root", onAttempt: () => {} },
+			});
+			session = result.session;
+
+			expect(fixture.authStorage.hasSessionCredentialUnavailable(fixture.provider, "credential-scope")).toBe(true);
+			expect(
+				await fixture.authStorage.peekApiKey(fixture.provider, {
+					sessionId: session.credentialSessionId,
+					owner: fixture.modelRegistry.getAuthStorageOwner(),
+				}),
+			).toBeUndefined();
+			await expect(
+				fixture.modelRegistry.getApiKeyForProvider(fixture.provider, session.credentialSessionId),
+			).rejects.toThrow("is unavailable");
+		} finally {
+			await disposeFixture(fixture, session);
+		}
+	});
+
+	for (const [label, activeIdentity, pinIdentity] of [
+		[
+			"different broker authority",
+			"broker:https://other-broker.startup-pin.example.test",
+			"broker:https://broker.startup-pin.example.test#fixture-incarnation",
+		],
+		[
+			"known different broker incarnation",
+			"broker:https://broker.startup-pin.example.test#current-incarnation",
+			"broker:https://broker.startup-pin.example.test#previous-incarnation",
+		],
+	] as const) {
+		test(`CLI-owned sessions still skip numeric pins for a ${label}`, async () => {
+			using tempDir = TempDir.createSync("@gjc-startup-pin-broker-store-mismatch-");
+			const fixture = await createCredentialFixture(tempDir.path());
+			let session: AgentSession | undefined;
+			using _blockedFetch = hookFetch(() => {
+				throw new Error("Unexpected network access in broker store mismatch test");
+			});
+			try {
+				const result = await createAgentSession({
+					...sessionOptions(fixture),
+					startupAuthConfig: snapshot(fixture.provider, `id:${fixture.paidRowId}`, activeIdentity, pinIdentity),
+					modelRegistryStartupMutation: { owner: "cli-root", onAttempt: () => {} },
+				});
+				session = result.session;
+
+				expect(
+					await fixture.authStorage.peekApiKey(fixture.provider, {
+						sessionId: session.credentialSessionId,
+						owner: fixture.modelRegistry.getAuthStorageOwner(),
+					}),
+				).toBe(fixture.wrongKey);
+			} finally {
+				await disposeFixture(fixture, session);
+			}
+		});
+	}
+
 	test("durable choices override the global pin but a retargeted alias stays unavailable", async () => {
 		for (const resumedChoice of ["auto", "pin", "retargeted"] as const) {
 			using tempDir = TempDir.createSync(`@gjc-startup-pin-resume-${resumedChoice}-`);

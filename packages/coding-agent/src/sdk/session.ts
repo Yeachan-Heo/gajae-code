@@ -2426,12 +2426,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			activeCredentialStoreIdentity?.startsWith("broker:") !== true || activeBrokerIncarnation !== undefined;
 		const persistedPinStoreIdentity = startupAuthConfig?.credentialPinStoreIdentity;
 		const persistedPinStoreMatches = persistedPinStoreIdentity === activeCredentialStoreIdentity;
-		const legacyBrokerPinSameAuthority =
+		// A legacy URL-only broker pin meeting an incarnated store, or an incarnated
+		// persisted pin meeting a URL-only active store, still names the same broker
+		// authority: fail closed rather than silently falling back to AUTO. A different
+		// URL or a different known incarnation remains a different credential store.
+		const persistedBrokerPinSameAuthority =
 			persistedPinStoreIdentity?.startsWith("broker:") === true &&
-			!persistedPinStoreIdentity.includes("#") &&
 			activeCredentialStoreIdentity !== undefined &&
 			(activeCredentialStoreIdentity === persistedPinStoreIdentity ||
-				activeCredentialStoreIdentity.startsWith(`${persistedPinStoreIdentity}#`));
+				activeCredentialStoreIdentity.startsWith(`${persistedPinStoreIdentity}#`) ||
+				(parseBrokerCredentialStoreIncarnation(persistedPinStoreIdentity) !== undefined &&
+					activeCredentialStoreIdentity ===
+						persistedPinStoreIdentity.slice(0, persistedPinStoreIdentity.lastIndexOf("#"))));
 		const persistedNumericPinIsProven = persistedPinStoreMatches && activeCredentialStoreProvesNumericRows;
 		let configuredPins = startupAuthConfig?.credentialPins ?? {};
 		if (persistedPinStoreMatches && Object.keys(configuredPins).length > 0) {
@@ -2642,7 +2648,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const selector = parsePersistedCredentialSelector(rawSelector);
 				if (!selector) continue;
 				if (selector.kind === "id") {
-					if (!persistedPinStoreMatches && !legacyBrokerPinSameAuthority) {
+					if (!persistedPinStoreMatches && !persistedBrokerPinSameAuthority) {
 						logger.warn("Numeric persistent credential pin discarded after credential-store authority changed", {
 							provider: sanitizeProviderForLog(provider),
 						});
