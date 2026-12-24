@@ -4547,9 +4547,8 @@ function verifyHistoricalArtifactPlansAbsent(
 		aliases.add(artifactRemovalAlias(pathname));
 	};
 	let latestPending: CleanupReceipt | undefined;
-	let listing: CleanupReceiptReplayListing;
 	try {
-		listing = listCleanupReceiptReplayEntries(tombstone, target, ["pending", "artifacts_removed"]);
+		const listing = listCleanupReceiptReplayEntries(tombstone, target, ["pending", "artifacts_removed"]);
 		for (const { entry, digest, state, attempt, record } of replayCleanupReceiptEntries(listing)) {
 			if (state === "pending") {
 				latestPending = parseCleanupReceiptRecord(
@@ -4574,27 +4573,27 @@ function verifyHistoricalArtifactPlansAbsent(
 			}
 			removedAttempts.add(attempt);
 		}
+		if (artifactsRemovedAttempt !== undefined && !removedAttempts.has(artifactsRemovedAttempt))
+			throw new Error("durability_failed");
+		for (const alias of aliases) {
+			if (!managedPathPresentNoFollow(alias)) continue;
+			const locator = proofs.get(alias);
+			// Re-read only occupied aliases under the same cumulative replay budget.
+			const current = locator && replayCleanupReceiptEntries({ ...listing, entries: [locator.entry] }).next();
+			const proof =
+				locator && current && !current.done && current.value.digest === locator.digest
+					? retainedArtifactsRootProof(current.value.record)
+					: undefined;
+			if (!proof || !scrubbedArtifactsProofMatches(alias, proof))
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Authorized artifact removal root remains after restart",
+				);
+		}
 	} catch (error) {
 		if (isManagedGcJournalCapacityError(error))
 			throw new SessionDeleteVerificationError("artifacts", (error as Error).message, { cause: error });
 		throw error;
-	}
-	if (artifactsRemovedAttempt !== undefined && !removedAttempts.has(artifactsRemovedAttempt))
-		throw new Error("durability_failed");
-	for (const alias of aliases) {
-		if (!managedPathPresentNoFollow(alias)) continue;
-		const locator = proofs.get(alias);
-		// Re-read only occupied aliases under the same cumulative replay budget.
-		const current = locator && replayCleanupReceiptEntries({ ...listing, entries: [locator.entry] }).next();
-		const proof =
-			locator && current && !current.done && current.value.digest === locator.digest
-				? retainedArtifactsRootProof(current.value.record)
-				: undefined;
-		if (!proof || !scrubbedArtifactsProofMatches(alias, proof))
-			throw new SessionDeleteVerificationError(
-				"artifacts",
-				"Authorized artifact removal root remains after restart",
-			);
 	}
 }
 

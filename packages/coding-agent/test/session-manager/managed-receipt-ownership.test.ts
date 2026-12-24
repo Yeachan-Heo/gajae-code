@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as native from "@gajae-code/natives";
+import * as replay from "../../src/sdk/session-readonly/scope";
 import {
 	CLEANUP_RECEIPT_REPLAY_MAX_BYTES,
 	type ListedManagedCandidate,
@@ -731,6 +732,43 @@ describe("managed artifact completion receipt resume", () => {
 	}
 
 	for (const resumeFlow of ["public API retry", "reconcile"] as const) {
+		it(`preserves capacity errors on the occupied alias reread via ${resumeFlow}`, async () => {
+			const fixture = await managedDeletionFixture();
+			const state = await interruptDuringScrubbedRemovingArtifacts(fixture);
+			const admit = replay.admitCleanupReceiptReplayRead;
+			const receiptSize = fs.statSync(path.join(state.tombstones, state.receiptName)).size;
+			const seen = new WeakSet<replay.CleanupReceiptReplayBudget>();
+			let reread = false;
+			const spy = vi.spyOn(replay, "admitCleanupReceiptReplayRead").mockImplementation((budget, size) => {
+				if (size === receiptSize) {
+					if (seen.has(budget)) {
+						reread = true;
+						// Exhaust the cumulative allowance without allocating hundreds of MiB.
+						budget.readBytes = Number.MAX_SAFE_INTEGER;
+					}
+					seen.add(budget);
+				}
+				admit(budget, size);
+			});
+			try {
+				if (resumeFlow === "public API retry") {
+					const result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
+					expect(result).toMatchObject({ kind: "error", code: "managed_gc_journal_capacity_exceeded" });
+				} else {
+					await expect(reconcileManagedTombstones(fixture.scope)).rejects.toThrow(
+						"managed_gc_journal_capacity_exceeded",
+					);
+				}
+			} finally {
+				spy.mockRestore();
+			}
+			expect(reread).toBe(true);
+			expect(fs.existsSync(fixture.transcript)).toBe(true);
+			const names = fs.readdirSync(state.tombstones);
+			for (const pending of state.pendingNames) expect(names).toContain(pending);
+			expect(names.some(name => name.includes(".cleanup-completed-"))).toBe(false);
+		});
+
 		it(`preserves transcript and cleanup pending receipts when receipt replay exceeds capacity via ${resumeFlow}`, async () => {
 			const fixture = await managedDeletionFixture();
 			const state = await interruptDuringScrubbedRemovingArtifacts(fixture);
