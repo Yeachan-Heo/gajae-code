@@ -330,6 +330,7 @@ describe("/provider preset CLI surface", () => {
 			"kunavo",
 			"litellm",
 			"llmtr",
+			"uberllm",
 			"morse",
 			"openai-compatible-proxy",
 			"requesty",
@@ -337,7 +338,6 @@ describe("/provider preset CLI surface", () => {
 			"standardcompute",
 			"straitly",
 			"teamorouter",
-			"uberllm",
 			"worldrouter",
 			"xindu",
 		]);
