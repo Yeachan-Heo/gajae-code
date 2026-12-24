@@ -26,6 +26,8 @@ const MAX_NUM_RESULTS = 20;
 const MAX_QUERY_CHARS = 2000;
 /** Some backends return whole pages as the description. */
 const MAX_SNIPPET_CHARS = 1000;
+/** Exported for testing. Byte ceiling on the CLI's stdout, enforced while draining it. */
+export const MAX_WEBROUTER_OUTPUT_BYTES = 1024 * 1024;
 /** Whitespace, control, and format characters that remote text must not carry through. */
 const UNSAFE_TEXT_RUN = /[\s\p{Cc}\p{Cf}]+/gu;
 const UNSAFE_URL_CHAR = /[\s\p{Cc}\p{Cf}]/u;
@@ -91,13 +93,26 @@ export function buildArgs(params: Pick<SearchParams, "query" | "recency">, numRe
 	if (params.recency) args.push("--recency", params.recency);
 	// Cut on code points so a surrogate pair is never split.
 	// A NUL cannot be passed as an argument.
-	args.push("--", Array.from(params.query.replaceAll("\0", " ")).slice(0, MAX_QUERY_CHARS).join(""));
+	args.push("--", sliceCodePoints(params.query.replaceAll("\0", " "), MAX_QUERY_CHARS));
 	return args;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
 	return value as Record<string, unknown>;
+}
+
+/** Cut a string at `max` code points without expanding all of it into an array. */
+function sliceCodePoints(value: string, max: number): string {
+	let index = 0;
+	let count = 0;
+	while (index < value.length && count < max) {
+		const code = value.charCodeAt(index);
+		const next = index + 1 < value.length ? value.charCodeAt(index + 1) : 0;
+		index += code >= 0xd800 && code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff ? 2 : 1;
+		count++;
+	}
+	return value.slice(0, index);
 }
 
 function malformedOutput(detail: string): never {
@@ -123,13 +138,13 @@ function toSource(row: unknown): SearchSource | null {
 	const result = asRecord(row);
 	const url = usableUrl(result?.url);
 	if (!result || !url) return null;
-	const snippet = Array.from(cleanText(result.description) || cleanText(result.content));
+	const content = cleanText(result.description) || cleanText(result.content);
 	const publishedDate = cleanText(result.published_date);
 	const ageSeconds = dateToAgeSeconds(publishedDate);
 	return {
 		title: cleanText(result.title) || url,
 		url,
-		snippet: snippet.slice(0, MAX_SNIPPET_CHARS).join("") || undefined,
+		snippet: sliceCodePoints(content, MAX_SNIPPET_CHARS) || undefined,
 		publishedDate: ageSeconds === undefined ? undefined : publishedDate,
 		ageSeconds,
 	};
@@ -160,6 +175,43 @@ function launcherEnv(): Record<string, string | undefined> {
 	return { ...Object.fromEntries(entries), PATH: $credentialEnv("PATH") };
 }
 
+class OutputTooLargeError extends Error {}
+
+/** Drain a child's stdout as text, stopping as soon as the byte ceiling is crossed. */
+async function readBoundedText(stream: ReadableStream<Uint8Array>, maxBytes: number): Promise<string> {
+	const reader = stream.getReader();
+	const decoder = new TextDecoder();
+	let totalBytes = 0;
+	let text = "";
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value || value.byteLength === 0) continue;
+			totalBytes += value.byteLength;
+			if (totalBytes > maxBytes) throw new OutputTooLargeError();
+			text += decoder.decode(value, { stream: true });
+		}
+		text += decoder.decode();
+		return text;
+	} finally {
+		reader.releaseLock();
+	}
+}
+
+function spawnWebRouter(uvx: string, args: string[], env: Record<string, string>, signal: AbortSignal) {
+	try {
+		return ptree.spawn([uvx, ...args], {
+			// Outside the project, and not a directory that its `.env` can choose (as TMPDIR would be).
+			cwd: path.dirname(uvx),
+			env,
+			signal,
+		});
+	} catch {
+		throw new SearchProviderError("webrouter", "WebRouter could not be started", 502);
+	}
+}
+
 /** Run the CLI and return its stdout. Errors are fixed text: stderr and spawn errors can echo the query. */
 async function runWebRouter(args: string[], env: Record<string, string>, signal?: AbortSignal): Promise<string> {
 	signal?.throwIfAborted();
@@ -173,30 +225,38 @@ async function runWebRouter(args: string[], env: Record<string, string>, signal?
 	}
 
 	const deadline = withHardTimeout(signal, "cli");
-	let result: ptree.ExecResult | undefined;
+	using child = spawnWebRouter(uvx, args, env, deadline);
+	const exited = child.exited.then(
+		() => undefined,
+		() => undefined,
+	);
+
+	let stdout = "";
+	let outputTooLarge = false;
 	try {
-		result = await ptree.exec([uvx, ...args], {
-			// Outside the project, and not a directory that its `.env` can choose (as TMPDIR would be).
-			cwd: path.dirname(uvx),
-			env,
-			signal: deadline,
-			allowNonZero: true,
-			allowAbort: true,
-		});
-	} catch {
-		// Reported below without the original message.
+		stdout = await readBoundedText(child.stdout, MAX_WEBROUTER_OUTPUT_BYTES);
+	} catch (err) {
+		if (err instanceof OutputTooLargeError) outputTooLarge = true;
+		// Any other read error came from a killed child; reported from the exit state below.
+	}
+	if (outputTooLarge) {
+		child.kill();
+		await exited;
 	}
 	signal?.throwIfAborted();
 	if (deadline.aborted) throw new SearchProviderError("webrouter", "WebRouter search timed out", 504);
-	if (!result) throw new SearchProviderError("webrouter", "WebRouter could not be started", 502);
-	if (!result.ok) {
+	if (outputTooLarge) {
+		throw new SearchProviderError("webrouter", `WebRouter output exceeded ${MAX_WEBROUTER_OUTPUT_BYTES} bytes`, 502);
+	}
+	await exited;
+	if (child.exitCode !== 0) {
 		throw new SearchProviderError(
 			"webrouter",
-			`WebRouter search failed (exit code ${result.exitCode ?? "unknown"}): no search backend answered, or uv could not download ${WEBROUTER_PACKAGE}`,
+			`WebRouter search failed (exit code ${child.exitCode ?? "unknown"}): no search backend answered, or uv could not download ${WEBROUTER_PACKAGE}`,
 			502,
 		);
 	}
-	return result.stdout;
+	return stdout;
 }
 
 /** Execute a WebRouter web search. */

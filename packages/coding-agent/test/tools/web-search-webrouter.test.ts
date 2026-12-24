@@ -3,7 +3,12 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { runWithSearchTimeout } from "../../src/web/search/providers/utils";
-import { buildArgs, buildChildEnv, searchWebRouter } from "../../src/web/search/providers/webrouter";
+import {
+	buildArgs,
+	buildChildEnv,
+	MAX_WEBROUTER_OUTPUT_BYTES,
+	searchWebRouter,
+} from "../../src/web/search/providers/webrouter";
 import { SearchProviderError } from "../../src/web/search/types";
 
 const QUERY = "private-query-1234";
@@ -150,6 +155,23 @@ describe.skipIf(process.platform === "win32")("WebRouter search", () => {
 		await fakeOutput(JSON.stringify({ results: [1, 2, 3].map(n => ({ url: `https://a.example/${n}` })) }));
 		expect((await searchWebRouter({ query: QUERY, limit: 2 }, env)).sources).toHaveLength(2);
 	});
+
+	it("caps a snippet on code points without splitting a surrogate pair", async () => {
+		await fakeOutput(
+			JSON.stringify({
+				results: [{ url: "https://a.example/emoji", content: "😀".repeat(1050) }],
+			}),
+		);
+		const { sources } = await searchWebRouter({ query: QUERY }, env);
+		expect(sources[0]?.snippet).toBe("😀".repeat(1000));
+	});
+
+	it("fails when stdout exceeds the byte ceiling", async () => {
+		await fakeUvx(`yes x | head -c ${MAX_WEBROUTER_OUTPUT_BYTES + 1}`);
+		const error = await failure(searchWebRouter({ query: QUERY }, env));
+		expect(error.status).toBe(502);
+		expect(error.message).toBe(`WebRouter output exceeded ${MAX_WEBROUTER_OUTPUT_BYTES} bytes`);
+	}, 15_000);
 
 	it.each([
 		["not json", "invalid JSON"],
