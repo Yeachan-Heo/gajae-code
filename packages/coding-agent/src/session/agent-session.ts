@@ -19512,7 +19512,7 @@ export class AgentSession {
 		// resolve and cancel the exact captured jobs.
 		const manager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
 		const settled = jobs.length === 0 || (manager && (await settleOwnedWork(manager, jobs, 500)) === "stopped");
-		if (!settled || (jobs.length > 0 && isOwnedRegistrationIncompleteForEndpoint(endpointId))) return "uncertain";
+		if (!settled || isOwnedRegistrationIncompleteForEndpoint(endpointId)) return "uncertain";
 		return "stopped";
 	}
 

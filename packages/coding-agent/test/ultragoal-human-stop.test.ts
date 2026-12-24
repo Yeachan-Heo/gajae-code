@@ -50,6 +50,7 @@ import { SessionManager } from "../src/session/session-manager";
 import {
 	lookupOwnedRegistration,
 	registerOwnedRegistration,
+	resetTerminalAbortRegistriesForTests,
 	type TurnRegistrationKey,
 	unregisterOwnedRegistration,
 } from "../src/session/terminal-abort";
@@ -1171,6 +1172,53 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("idle force-drop honors endpoint saturation even when goal-filtered jobs are empty", async () => {
+		const h = await harness("steer", false, false, { goal: "user" });
+		const sessionId = h.manager.getSessionId();
+		const savedGoal = h.session.getGoalModeState()!.goal;
+		vi.spyOn(AsyncJobManager, "endpointIdOf").mockReturnValue(sessionId);
+		resetTerminalAbortRegistriesForTests();
+		try {
+			for (let index = 0; index < 8192; index++) {
+				registerOwnedRegistration(
+					{
+						endpointGeneration: 1,
+						lineageIdHash: `saturated-fill-lineage-${index}`,
+						promptAttemptEpoch: 1,
+						endpointId: "foreign-saturated-endpoint",
+						jobId: `foreign-live-${index}`,
+						jobGeneration: "gen-live",
+					},
+					{ isJobTerminal: () => false },
+				);
+			}
+			// This registration is skipped because the owned registry is saturated;
+			// the skipped job may still be live even though goal-filtered enumeration
+			// returns no registrations.
+			registerOwnedRegistration(
+				{
+					endpointGeneration: 1,
+					lineageIdHash: "saturated-goal-lineage",
+					promptAttemptEpoch: 7,
+					endpointId: sessionId,
+					jobId: "saturated-goal-job",
+					jobGeneration: "gen-1",
+					goalId: savedGoal.id,
+					goalSource: "user",
+					goalRunId: sessionId,
+				},
+				{ isJobTerminal: () => false },
+			);
+			const result = await h.stop();
+			expect(result).toMatchObject({ cancelled: true, execution: { ownedWork: "uncertain" } });
+			await expect(h.session.prompt("Continue beside skipped owned work")).rejects.toMatchObject({
+				code: "owned_work_unsettled",
+			});
+		} finally {
+			resetTerminalAbortRegistriesForTests();
+		}
+	});
+
 	test("hosted force-drop settles earlier-attempt goal-owned work before reporting stopped", async () => {
 		const h = await harness();
 		const sessionId = h.manager.getSessionId();
@@ -2289,6 +2337,45 @@ describe("human-authoritative Ultragoal stop", () => {
 			},
 		});
 		expect(decision).toMatchObject({ blocked: true, reason: "unknown-target" });
+		expect(fsSync.existsSync(hold)).toBe(true);
+		expect(fsSync.existsSync(inline)).toBe(true);
+		const previous = process.env.GJC_SESSION_ID;
+		process.env.GJC_SESSION_ID = sessionId;
+		try {
+			const complete = await runNativeUltragoalCommand(["complete-goals", "--json"], cwd);
+			expect(complete.status).toBe(1);
+			expect(complete.stderr).toContain("held");
+		} finally {
+			if (previous === undefined) delete process.env.GJC_SESSION_ID;
+			else process.env.GJC_SESSION_ID = previous;
+		}
+	});
+
+	test("rsync marker deletion is blocked and native admission stays held", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const saved = h.session.getGoalModeState()!;
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		const hold = humanCancellationPath(cwd, sessionId);
+		const inline = inlineGoalCancellationPath(cwd, sessionId, saved.goal.id);
+		const ultragoalDir = path.relative(cwd, path.dirname(hold));
+		expect(fsSync.existsSync(hold)).toBe(true);
+		expect(fsSync.existsSync(inline)).toBe(true);
+		for (const command of [
+			`rsync -a --delete mirror/ ${ultragoalDir}`,
+			`rsync -a --delete mirror/ ${ultragoalDir}/`,
+			"rsync -a --delete mirror/ .",
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId,
+				tool: { name: "bash" } as never,
+				args: { command },
+			});
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
 		expect(fsSync.existsSync(hold)).toBe(true);
 		expect(fsSync.existsSync(inline)).toBe(true);
 		const previous = process.env.GJC_SESSION_ID;

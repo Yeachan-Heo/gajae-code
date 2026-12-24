@@ -1231,6 +1231,19 @@ describe("workflow mutation guard", () => {
 			'git clean -fx -- "$GJC_ROOT/.gjc/_session-session-a/ultragoal/human-cancellation.json"',
 			"git clean -fx -- .gjc/*/ultragoal/human-cancellation.json",
 			"git -C .gjc clean -fx -- _session-session-a/ultragoal/human-cancellation.json",
+			`rsync -a --delete mirror/ ${marker.replace("/human-cancellation.json", "")}`,
+			`rsync -a --delete mirror/ ${marker.replace("/human-cancellation.json", "/")}`,
+			"rsync -a --delete-after mirror/ .",
+			`rsync -a --delete mirror/ ${marker}`,
+			`env rsync -a --delete mirror/ ${marker.replace("/human-cancellation.json", "")}`,
+			`rsync -ave ssh -a --delete mirror/ ${marker.replace("/human-cancellation.json", "")}`,
+			`rsync -a mirror/ --delete ${marker.replace("/human-cancellation.json", "")}`,
+			`rsync -a --remove-source-files ${marker} /tmp/gjc-mirror`,
+			"rsync -a --remove-source-files .gjc/_session-session-a/ultragoal /tmp/gjc-mirror",
+			"rsync -a --temp-dir=.gjc/_session-session-a/ultragoal mirror/ /tmp/gjc-mirror",
+			"rsync -a --backup-dir .gjc/_session-session-a/ultragoal mirror/ /tmp/gjc-mirror",
+			"rsync -a --future-argument-option mirror/ /tmp/gjc-mirror",
+			'rsync -a mirror/ "$GJC_ROOT"',
 			"rm -rf .",
 		]) {
 			const decision = await getWorkflowMutationDecision({
@@ -1257,6 +1270,12 @@ describe("workflow mutation guard", () => {
 			`git -C . apply <<'EOF'\n--- a/src/product.ts\n+++ b/src/product.ts\n@@ -1 +1 @@\n-a\n+b\nEOF`,
 			`git clean -n -- ${marker}`,
 			`git clean -fx -- src/scratch.ts`,
+			"rsync -a src/product.ts /tmp/gjc-mirror",
+			`rsync -a ${marker} /tmp/gjc-mirror`,
+			`rsync -an --delete mirror/ ${marker.replace("/human-cancellation.json", "")}`,
+			`rsync -a --dry-run --delete mirror/ ${marker.replace("/human-cancellation.json", "")}`,
+			"rsync -a --exclude .gjc mirror/ /tmp/gjc-mirror",
+			"rsync --version",
 		]) {
 			const decision = await getWorkflowMutationDecision({
 				cwd,

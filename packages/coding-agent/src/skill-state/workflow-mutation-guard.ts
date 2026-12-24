@@ -90,14 +90,36 @@ const BASH_COMMAND_WRAPPER_SOURCE =
  */
 const BASH_COMMAND_POSITION_KEYWORD_RE = /(?:^|[;&|(\n{}])\s*(?:then|else|elif|do|in|\{|!)(?=\s)/gi;
 const BASH_MUTATION_COMMAND_RE = new RegExp(
-	`(?:^|[;&|(\\n])\\s*(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?(?:tee|touch|rm|mkdir|cp|mv|install|truncate|chmod|ln)\\b([^;&|()\\n]*)|(?:^|[^<>])(?:>>?|\\d>>?)\\s*([^\\s;&|]+)`,
+	`(?:^|[;&|(\\n])\\s*(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?(?:tee|touch|rm|mkdir|cp|mv|install|truncate|chmod|ln|rsync)\\b([^;&|()\\n]*)|(?:^|[^<>])(?:>>?|\\d>>?)\\s*([^\\s;&|]+)`,
 	"gi",
 );
 /** Command-word extractor; must accept the same prefixes as `BASH_MUTATION_COMMAND_RE`. */
 const BASH_MUTATION_COMMAND_NAME_RE = new RegExp(
-	`(?:^|[;&|(\\n])\\s*(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?(tee|touch|rm|mkdir|cp|mv|install|truncate|chmod|ln)\\b`,
+	`(?:^|[;&|(\\n])\\s*(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?(tee|touch|rm|mkdir|cp|mv|install|truncate|chmod|ln|rsync)\\b`,
 	"i",
 );
+/** rsync long options that take a separate argument when not written as `--name=value`. */
+const RSYNC_ARG_OPTIONS = new Set(
+	"address backup-dir block-size bwlimit cc checksum-choice checksum-seed chmod chown compare-dest compress-choice compress-level confine-root contimeout copy-as copy-dest debug early-input exclude exclude-from files-from filter groupmap iconv include include-from info link-dest log-file log-file-format max-alloc max-delete max-size min-size modify-window only-write-batch out-format outbuf partial-dir password-file port protocol read-batch remote-option rsh rsync-path skip-compress sockopts stderr stop-after stop-at suffix temp-dir timeout usermap write-batch zc zl".split(
+		" ",
+	),
+);
+/** Every rsync long option this guard understands without an argument (including boolean delete/source flags). */
+const RSYNC_NO_ARG_OPTIONS = new Set(
+	"8-bit-output acls append append-verify archive atimes backup blocking-io checksum compress copy-devices copy-dirlinks copy-links copy-unsafe-links crtimes cvs-exclude daemon del delay-updates delete delete-after delete-before delete-delay delete-during delete-excluded delete-missing-args devices dirs dry-run executability existing fake-super force from0 fsync fuzzy group hard-links help human-readable ignore-errors ignore-existing ignore-missing-args ignore-times inplace insecure-links ipv4 ipv6 itemize-changes keep-dirlinks links list-only mkpath munge-links no-implied-dirs no-motd numeric-ids old-args old-d old-dirs omit-dir-times omit-link-times one-file-system open-noatime owner partial perms preallocate progress prune-empty-dirs quiet recursive relative remove-sent-files remove-source-files safe-links secluded-args size-only sparse specials stats super times trust-sender update verbose version whole-file write-devices xattrs".split(
+		" ",
+	),
+);
+const RSYNC_SHORT_ARG_OPTIONS = new Set(["@", "B", "M", "T", "e", "f"]);
+/** rsync options whose value names a path the command may create or update. */
+const RSYNC_WRITE_PATH_OPTIONS = new Set([
+	"backup-dir",
+	"log-file",
+	"only-write-batch",
+	"partial-dir",
+	"temp-dir",
+	"write-batch",
+]);
 const BASH_CHMOD_MODE_RE = /^(?:[0-7]{1,4}|(?:[ugoa]*[+=-][rwxXstugo]*)(?:,[ugoa]*[+=-][rwxXstugo]*)*)$/;
 const BASH_IN_PLACE_MUTATION_COMMAND_RE = new RegExp(
 	`(?:^|[;&|(\\n])\\s*(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?(?:sed|perl)\\b([^;&|()\\n]*)`,
@@ -4115,6 +4137,86 @@ async function collectPatchApplicationWrites(
 	}
 }
 
+interface RsyncCommandPlan {
+	operands: string[];
+	writePaths: string[];
+	dryRun: boolean;
+	removeSourceFiles: boolean;
+	malformed: boolean;
+}
+
+/**
+ * Parse an rsync argv into sources/destination and filesystem side effects.
+ * Options can be interleaved with operands; unknown or truncated options fail
+ * closed so a future rsync spelling cannot silently hide a write or deletion.
+ */
+function parseRsyncCommand(parts: string[]): RsyncCommandPlan {
+	const operands: string[] = [];
+	const writePaths: string[] = [];
+	let dryRun = false;
+	let removeSourceFiles = false;
+	let malformed = false;
+	let optionsDone = false;
+	const isKnownLongOption = (name: string): boolean => {
+		if (RSYNC_ARG_OPTIONS.has(name) || RSYNC_NO_ARG_OPTIONS.has(name)) return true;
+		if (!name.startsWith("no-")) return false;
+		const base = name.slice(3);
+		return RSYNC_ARG_OPTIONS.has(base) || RSYNC_NO_ARG_OPTIONS.has(base);
+	};
+	for (let index = 0; index < parts.length; index++) {
+		const raw = parts[index] ?? "";
+		const token = cleanShellWord(raw);
+		if (!token) continue;
+		if (!optionsDone && token === "--") {
+			optionsDone = true;
+			continue;
+		}
+		if (!optionsDone && token.startsWith("--")) {
+			const equals = token.indexOf("=");
+			const name = equals === -1 ? token.slice(2) : token.slice(2, equals);
+			if (!isKnownLongOption(name) || (name.startsWith("no-") && RSYNC_ARG_OPTIONS.has(name.slice(3)))) {
+				malformed = true;
+				continue;
+			}
+			let value = equals === -1 ? undefined : token.slice(equals + 1);
+			if (name === "dry-run") dryRun = true;
+			else if (name === "no-dry-run") dryRun = false;
+			else if (name === "remove-source-files" || name === "remove-sent-files") removeSourceFiles = true;
+			else if (name === "no-remove-source-files" || name === "no-remove-sent-files") removeSourceFiles = false;
+			if (RSYNC_ARG_OPTIONS.has(name)) {
+				if (value === undefined) {
+					if (index + 1 >= parts.length) {
+						malformed = true;
+						continue;
+					}
+					index++;
+					value = parts[index];
+				}
+				if (RSYNC_WRITE_PATH_OPTIONS.has(name) && value !== undefined) writePaths.push(value);
+			}
+			continue;
+		}
+		if (!optionsDone && token.startsWith("-") && token.length > 1) {
+			for (let offset = 1; offset < token.length; offset++) {
+				const option = token[offset] as string;
+				if (option === "n") dryRun = true;
+				if (!RSYNC_SHORT_ARG_OPTIONS.has(option)) continue;
+				let value: string | undefined;
+				if (offset + 1 < token.length) value = token.slice(offset + 1);
+				else if (index + 1 < parts.length) {
+					index++;
+					value = parts[index];
+				} else malformed = true;
+				if (option === "T" && value !== undefined) writePaths.push(value);
+				break;
+			}
+			continue;
+		}
+		operands.push(raw);
+	}
+	return { operands, writePaths, dryRun, removeSourceFiles, malformed };
+}
+
 function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = false): ExtractedTargets {
 	const record = getRecord(args);
 	const command = safeString(record?.command);
@@ -4239,9 +4341,47 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 		// The dequoted view exists so quote-split command words (`r"m"`) and
 		// quoted operands (`rm "src/product.ts"`) still reach this command branch.
 		if (match[2]) continue;
-		targets.explicitMutation = true;
 		const parts = shellWords(match[1] ?? "");
 		const commandName = match[0]?.match(BASH_MUTATION_COMMAND_NAME_RE)?.[1]?.toLowerCase();
+		if (commandName === "rsync") {
+			const plan = parseRsyncCommand(parts);
+			if (!plan.malformed && plan.dryRun && plan.writePaths.length === 0) continue;
+			if (!plan.malformed && plan.operands.length < 2 && plan.writePaths.length === 0) continue;
+			targets.explicitMutation = true;
+			if (plan.malformed) targets.unknown = true;
+			for (const writePath of plan.writePaths) {
+				if (hasUnresolvedShellExpansion(writePath)) targets.unresolved = true;
+				const cleaned = cleanShellWord(writePath);
+				if (!cleaned) targets.unknown = true;
+				else {
+					addPath(targets, cleaned);
+					addRecursivePath(targets, cleaned);
+				}
+			}
+			if (!plan.dryRun && plan.operands.length >= 2) {
+				const destination = plan.operands.at(-1) ?? "";
+				if (hasUnresolvedShellExpansion(destination)) targets.unresolved = true;
+				const cleanedDestination = cleanShellWord(destination);
+				if (!cleanedDestination) targets.unknown = true;
+				else {
+					addPath(targets, cleanedDestination);
+					addRecursivePath(targets, cleanedDestination);
+				}
+				if (plan.removeSourceFiles) {
+					for (const source of plan.operands.slice(0, -1)) {
+						if (hasUnresolvedShellExpansion(source)) targets.unresolved = true;
+						const cleanedSource = cleanShellWord(source);
+						if (!cleanedSource) targets.unknown = true;
+						else {
+							addPath(targets, cleanedSource);
+							addRecursivePath(targets, cleanedSource);
+						}
+					}
+				}
+			}
+			continue;
+		}
+		targets.explicitMutation = true;
 		const chmodModeIndex =
 			commandName === "chmod" ? parts.findIndex(part => BASH_CHMOD_MODE_RE.test(cleanShellWord(part))) : -1;
 		let targetParts = parts;
