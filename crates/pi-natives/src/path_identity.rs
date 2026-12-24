@@ -12188,18 +12188,33 @@ int main(int argc, char **argv) {
 }
 
 #[cfg(windows)]
+pub(crate) use platform::{WindowsReplaceTarget, WindowsSecurityPrivilege};
+
+#[cfg(windows)]
 pub(crate) fn copy_file_security(
 	source: std::os::windows::io::RawHandle,
 	dest: std::os::windows::io::RawHandle,
+	copy_full_sacl: bool,
 ) -> bool {
-	platform::copy_handle_security(source.cast(), dest.cast())
+	platform::copy_handle_security(source.cast(), dest.cast(), copy_full_sacl)
 }
 
 #[cfg(windows)]
 pub(crate) fn create_owner_only_file_exclusive(
 	path: &std::path::Path,
+	copy_full_sacl: bool,
 ) -> std::io::Result<std::fs::File> {
-	platform::create_owner_only_file_exclusive(path)
+	platform::create_owner_only_file_exclusive(path, copy_full_sacl)
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn security_label_bytes_for_test(path: &std::path::Path) -> Option<Vec<u8>> {
+	platform::security_label_bytes_for_test(path)
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn set_security_label_for_test(path: &std::path::Path, sddl: &str) -> bool {
+	platform::set_security_label_for_test(path, sddl)
 }
 
 #[cfg(all(windows, test))]
@@ -12229,16 +12244,20 @@ mod platform {
 		},
 		Security::{
 			ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
-			AclSizeInformation, AddAccessAllowedAceEx,
+			ATTRIBUTE_SECURITY_INFORMATION, AclSizeInformation, AddAccessAllowedAceEx,
+			AdjustTokenPrivileges,
 			Authorization::{
 				ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo,
 			},
 			DACL_SECURITY_INFORMATION, EqualSid, GROUP_SECURITY_INFORMATION, GetAce,
 			GetAclInformation, GetLengthSid, GetTokenInformation, INHERITED_ACE, InitializeAcl,
-			InitializeSecurityDescriptor, IsValidSid, LookupAccountSidW, OWNER_SECURITY_INFORMATION,
-			PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
-			SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
-			TOKEN_QUERY, TOKEN_USER,
+			InitializeSecurityDescriptor, IsValidSid, LABEL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
+			LookupAccountSidW, LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION,
+			PROTECTED_DACL_SECURITY_INFORMATION, PROTECTED_SACL_SECURITY_INFORMATION,
+			SACL_SECURITY_INFORMATION, SCOPE_SECURITY_INFORMATION, SE_PRIVILEGE_ENABLED,
+			SE_SECURITY_NAME, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
+			SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_ADJUST_PRIVILEGES,
+			TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 		},
 		Storage::FileSystem::{
 			BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ALL_ACCESS,
@@ -12255,13 +12274,13 @@ mod platform {
 	};
 
 	use super::{
-		EXACT_REPLACE_RETRY_DELAY_MS, EXACT_REPLACE_RETRY_LIMIT, ExactFileIdentity,
-		NativeCanonicalDirectoryIdentity, NativeDirectoryTreeEntry, NativeDirectoryTreeResult,
-		NativeDirectoryTreeSnapshot, NativeExactUnlinkResult, NativeOwnerOnlySecurityResult,
-		NativePermissionRepairResult, STATUS_INVALID_PARAMETER, STATUS_SHARING_VIOLATION,
-		directory_tree_transition_name, native_windows_error_code, ntstatus_code,
-		open_with_transient_retry, owner_only_open_status_code, rename_with_transient_retry, sha256,
-		snapshot_child_open_failure, volume_case_sensitivity_from_flags,
+		ExactFileIdentity, NativeCanonicalDirectoryIdentity, NativeDirectoryTreeEntry,
+		NativeDirectoryTreeResult, NativeDirectoryTreeSnapshot, NativeExactUnlinkResult,
+		NativeOwnerOnlySecurityResult, NativePermissionRepairResult, STATUS_INVALID_PARAMETER,
+		STATUS_SHARING_VIOLATION, directory_tree_transition_name, native_windows_error_code,
+		ntstatus_code, open_with_transient_retry, owner_only_open_status_code,
+		rename_with_transient_retry, sha256, snapshot_child_open_failure,
+		volume_case_sensitivity_from_flags,
 	};
 
 	type UvGetOsfhandle = unsafe extern "C" fn(fd: i32) -> isize;
@@ -12658,6 +12677,221 @@ mod platform {
 		unsafe {
 			for handle in handles.drain(..).rev() {
 				CloseHandle(handle);
+			}
+		}
+	}
+
+	const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
+
+	/// Enables the process token's SeSecurityPrivilege for the lifetime of the
+	/// guard so a call can open handles and copy a full SACL, including audit
+	/// entries. The previous token privilege state is restored on drop; when the
+	/// privilege is not assigned to the caller this returns None and callers
+	/// fall back to preserving the non-audit SACL security labels.
+	pub(crate) struct WindowsSecurityPrivilege {
+		token:    HANDLE,
+		previous: TOKEN_PRIVILEGES,
+		enabled:  bool,
+	}
+
+	impl WindowsSecurityPrivilege {
+		pub(crate) fn enable() -> Option<Self> {
+			let mut token: HANDLE = null_mut();
+			// SAFETY: token is a writable output pointer and the access mask only
+			// requests the rights needed to inspect and adjust one privilege.
+			if unsafe {
+				OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token)
+			} == 0
+			{
+				return None;
+			}
+			let mut luid = unsafe { std::mem::zeroed() };
+			// SAFETY: SE_SECURITY_NAME is a static NUL-terminated wide string and luid
+			// is writable output storage.
+			if unsafe { LookupPrivilegeValueW(null(), SE_SECURITY_NAME, &mut luid) } == 0 {
+				unsafe { CloseHandle(token) };
+				return None;
+			}
+			let requested = TOKEN_PRIVILEGES {
+				PrivilegeCount: 1,
+				Privileges:     [LUID_AND_ATTRIBUTES {
+					Luid:       luid,
+					Attributes: SE_PRIVILEGE_ENABLED,
+				}],
+			};
+			let mut previous: TOKEN_PRIVILEGES = unsafe { std::mem::zeroed() };
+			let mut previous_len = 0u32;
+			// SAFETY: token is a valid process token handle; requested, previous, and
+			// previous_len are live for this call and their sizes match the ABI.
+			let adjusted = unsafe {
+				AdjustTokenPrivileges(
+					token,
+					0,
+					&requested,
+					size_of::<TOKEN_PRIVILEGES>() as u32,
+					&mut previous,
+					&mut previous_len,
+				)
+			};
+			let error = unsafe { GetLastError() };
+			if adjusted == 0 || error != 0 {
+				unsafe { CloseHandle(token) };
+				return None;
+			}
+			let _ = previous_len;
+			Some(Self { token, previous, enabled: true })
+		}
+	}
+
+	impl Drop for WindowsSecurityPrivilege {
+		fn drop(&mut self) {
+			if self.enabled {
+				// SAFETY: token and previous are the process token and prior privilege
+				// state captured by enable; restoring restores the pre-call state.
+				unsafe {
+					AdjustTokenPrivileges(
+						self.token,
+						0,
+						&self.previous,
+						size_of::<TOKEN_PRIVILEGES>() as u32,
+						null_mut(),
+						null_mut(),
+					);
+				}
+			}
+			// SAFETY: token was opened by OpenProcessToken and is owned by this guard.
+			unsafe { CloseHandle(self.token) };
+		}
+	}
+
+	fn io_error_from_code(code: &str) -> std::io::Error {
+		let kind = match code {
+			"not_found" => std::io::ErrorKind::NotFound,
+			"access_denied" | "owner_mismatch" | "permission_denied" => {
+				std::io::ErrorKind::PermissionDenied
+			},
+			"reparse_point" => std::io::ErrorKind::InvalidInput,
+			_ => std::io::ErrorKind::Other,
+		};
+		std::io::Error::new(kind, code.to_owned())
+	}
+
+	/// Retained destination handle for a Windows astEdit replacement.
+	pub(crate) struct WindowsReplaceTarget {
+		held: HeldExact,
+		name: OsString,
+	}
+
+	impl WindowsReplaceTarget {
+		pub(crate) fn open(path: &Path, copy_full_sacl: bool) -> std::io::Result<Self> {
+			let name = path
+				.file_name()
+				.ok_or_else(|| {
+					std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no file name")
+				})?
+				.to_os_string();
+			let desired = GENERIC_READ
+				| GENERIC_WRITE
+				| READ_CONTROL
+				| FILE_READ_ATTRIBUTES
+				| 0x0001_0000
+				| if copy_full_sacl {
+					ACCESS_SYSTEM_SECURITY
+				} else {
+					0
+				};
+			let held = open_exact_with_share(
+				path,
+				"file",
+				desired,
+				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			)
+			.map_err(|result| io_error_from_code(result.code.as_deref().unwrap_or("io_error")))?;
+			let attributes = handle_attributes(held.target).map_err(std::io::Error::other)?;
+			if attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+				return Err(std::io::Error::other("target is not a regular file"));
+			}
+			Ok(Self { held, name })
+		}
+
+		pub(crate) fn raw_handle(&self) -> HANDLE {
+			self.held.target
+		}
+
+		pub(crate) fn is_multiply_linked(&self) -> std::io::Result<bool> {
+			let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+			// SAFETY: the retained target handle is live and information is writable.
+			if unsafe { GetFileInformationByHandle(self.held.target, &mut information) } == 0 {
+				return Err(std::io::Error::last_os_error());
+			}
+			Ok(information.nNumberOfLinks > 1)
+		}
+
+		pub(crate) fn readonly(&self) -> std::io::Result<bool> {
+			let attributes = handle_attributes(self.held.target).map_err(std::io::Error::other)?;
+			Ok(attributes & FILE_ATTRIBUTE_READONLY != 0)
+		}
+
+		pub(crate) fn publish_staged(&self, staged: &std::fs::File) -> std::io::Result<()> {
+			use std::os::windows::io::AsRawHandle;
+			let parent = self
+				.held
+				.parent()
+				.ok_or_else(|| std::io::Error::other("missing retained parent directory handle"))?;
+			// Re-prove the destination name still names the retained object before any
+			// namespace mutation. The move-and-no-replace sequence below also refuses a
+			// swap that happens after this check.
+			let current = open_relative_with_share_status(
+				parent,
+				&self.name,
+				FILE_READ_ATTRIBUTES,
+				false,
+				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			)
+			.map_err(|status| io_error_from_code(ntstatus_code(status)))?;
+			let same = match handles_same_object_checked(self.held.target, current) {
+				Ok(same) => same,
+				Err(code) => {
+					// SAFETY: current was returned by open_relative_with_share_status.
+					unsafe { CloseHandle(current) };
+					return Err(std::io::Error::other(code));
+				},
+			};
+			// SAFETY: current is a freshly opened owned handle.
+			unsafe { CloseHandle(current) };
+			if !same {
+				return Err(std::io::Error::other(
+					"destination was replaced while staging; refusing to overwrite a different file",
+				));
+			}
+			static PREDECESSOR_COUNTER: std::sync::atomic::AtomicU64 =
+				std::sync::atomic::AtomicU64::new(0);
+			let seq = PREDECESSOR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			let predecessor_name = format!(".gjc-ast-edit-old-{}-{seq}.tmp", std::process::id());
+			let predecessor_wide: Vec<u16> = predecessor_name.encode_utf16().collect();
+			let target_wide: Vec<u16> = self.name.encode_wide().collect();
+			rename_handle(self.held.target, parent, &predecessor_wide, false)
+				.map_err(std::io::Error::other)?;
+			let staged_handle = staged.as_raw_handle();
+			match rename_handle(staged_handle, parent, &target_wide, false) {
+				Ok(()) => {
+					if let Err(code) = delete_handle(self.held.target) {
+						return Err(std::io::Error::other(format!(
+							"replacement published but displaced original could not be removed: {code}"
+						)));
+					}
+					Ok(())
+				},
+				Err(code) => {
+					let restored = rename_handle(self.held.target, parent, &target_wide, false).is_ok();
+					if restored {
+						Err(std::io::Error::other(format!("could not publish replacement: {code}")))
+					} else {
+						Err(std::io::Error::other(format!(
+							"destination changed while publishing; displaced original retained: {code}"
+						)))
+					}
+				},
 			}
 		}
 	}
@@ -14810,7 +15044,10 @@ mod platform {
 		}
 	}
 
-	pub(super) fn create_owner_only_file_exclusive(path: &Path) -> std::io::Result<std::fs::File> {
+	pub(super) fn create_owner_only_file_exclusive(
+		path: &Path,
+		copy_full_sacl: bool,
+	) -> std::io::Result<std::fs::File> {
 		use std::os::windows::io::FromRawHandle;
 		let sid = current_user_sid().map_err(|()| {
 			std::io::Error::new(std::io::ErrorKind::PermissionDenied, "cannot read current user SID")
@@ -14850,7 +15087,16 @@ mod platform {
 		let handle = unsafe {
 			CreateFileW(
 				wide_path.as_ptr(),
-				0x0012_0116 | 0x0002_0000 | 0x0004_0000 | 0x0008_0000,
+				0x0012_0116
+					| 0x0002_0000
+					| 0x0004_0000
+					| 0x0008_0000
+					| 0x0001_0000
+					| if copy_full_sacl {
+						ACCESS_SYSTEM_SECURITY
+					} else {
+						0
+					},
 				0,
 				&sa,
 				CREATE_NEW,
@@ -14870,7 +15116,253 @@ mod platform {
 		verify_owner_only_handle(handle, kind).ok
 	}
 
-	pub(super) fn copy_handle_security(source: HANDLE, dest: HANDLE) -> bool {
+	#[cfg(test)]
+	pub(super) fn security_label_bytes_for_test(path: &Path) -> Option<Vec<u8>> {
+		let held = open_exact_with_share(
+			path,
+			"file",
+			READ_CONTROL | FILE_READ_ATTRIBUTES,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		)
+		.ok()?;
+		read_handle_security_snapshot(held.target, LABEL_SECURITY_INFORMATION, true)
+			.ok()?
+			.bytes
+	}
+
+	#[cfg(test)]
+	pub(super) fn set_security_label_for_test(path: &Path, sddl: &str) -> bool {
+		let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+		let mut descriptor = null_mut();
+		// SAFETY: wide_sddl is NUL-terminated and descriptor is writable output
+		// storage owned until LocalFree below on success.
+		if unsafe {
+			windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+				wide_sddl.as_ptr(),
+				windows_sys::Win32::Security::Authorization::SDDL_REVISION_1,
+				&mut descriptor,
+				null_mut(),
+			)
+		} == 0
+		{
+			return false;
+		}
+		let mut present = 0i32;
+		let mut sacl = null_mut();
+		let mut defaulted = 0i32;
+		// SAFETY: descriptor is a live SDDL descriptor and all outputs are writable.
+		let has_sacl = unsafe {
+			windows_sys::Win32::Security::GetSecurityDescriptorSacl(
+				descriptor,
+				&mut present,
+				&mut sacl,
+				&mut defaulted,
+			)
+		} != 0;
+		let mut applied = false;
+		if has_sacl && present != 0 && !sacl.is_null() {
+			if let Ok(held) = open_exact_with_share(
+				path,
+				"file",
+				WRITE_OWNER | READ_CONTROL,
+				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			) {
+				// SAFETY: held.target is live and sacl points into the live SDDL
+				// descriptor, which remains allocated until after this call.
+				applied = unsafe {
+					SetSecurityInfo(
+						held.target,
+						SE_FILE_OBJECT,
+						LABEL_SECURITY_INFORMATION,
+						null_mut(),
+						null_mut(),
+						null(),
+						sacl,
+					)
+				} == 0;
+			}
+		}
+		// SAFETY: descriptor was allocated by ConvertString... with LocalAlloc.
+		unsafe { LocalFree(descriptor) };
+		applied
+	}
+
+	#[derive(PartialEq, Eq)]
+	struct AclSnapshot {
+		bytes: Option<Vec<u8>>,
+	}
+
+	fn snapshot_acl(
+		sacl: *mut ACL,
+		treat_empty_as_absent: bool,
+	) -> Result<AclSnapshot, &'static str> {
+		if sacl.is_null() {
+			return Ok(AclSnapshot { bytes: None });
+		}
+		let mut information: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+		let info_size =
+			u32::try_from(size_of::<ACL_SIZE_INFORMATION>()).map_err(|_| "acl_malformed")?;
+		// SAFETY: sacl is live in the descriptor returned by GetSecurityInfo and
+		// information is aligned writable output storage.
+		if unsafe {
+			GetAclInformation(
+				sacl.cast(),
+				(&raw mut information).cast(),
+				info_size,
+				AclSizeInformation,
+			)
+		} == 0
+		{
+			return Err("acl_unavailable");
+		}
+		if treat_empty_as_absent && information.AceCount == 0 {
+			return Ok(AclSnapshot { bytes: None });
+		}
+		let length = usize::try_from(information.AclBytesInUse).map_err(|_| "acl_malformed")?;
+		if length < size_of::<ACL>() {
+			return Err("acl_malformed");
+		}
+		let mut bytes = vec![0u8; length];
+		// SAFETY: GetAclInformation reported this live ACL extent in AclBytesInUse.
+		unsafe { std::ptr::copy_nonoverlapping(sacl.cast::<u8>(), bytes.as_mut_ptr(), length) };
+		Ok(AclSnapshot { bytes: Some(bytes) })
+	}
+
+	fn read_handle_security_snapshot(
+		handle: HANDLE,
+		security_info: u32,
+		treat_empty_as_absent: bool,
+	) -> Result<AclSnapshot, &'static str> {
+		let mut sacl = null_mut();
+		let mut descriptor = null_mut();
+		// SAFETY: handle is live and the output pointers are writable until the
+		// returned LocalAlloc descriptor is released below.
+		let status = unsafe {
+			GetSecurityInfo(
+				handle,
+				SE_FILE_OBJECT,
+				security_info,
+				null_mut(),
+				null_mut(),
+				null_mut(),
+				&mut sacl,
+				&mut descriptor,
+			)
+		};
+		if status != 0 || descriptor.is_null() {
+			if !descriptor.is_null() {
+				// SAFETY: GetSecurityInfo allocated descriptor with LocalAlloc.
+				unsafe { LocalFree(descriptor) };
+			}
+			return Err("acl_unavailable");
+		}
+		let result = snapshot_acl(sacl, treat_empty_as_absent);
+		// SAFETY: GetSecurityInfo allocated descriptor with LocalAlloc and the
+		// snapshot copied the ACL bytes before this release.
+		unsafe { LocalFree(descriptor) };
+		result
+	}
+
+	fn apply_security_sacl(
+		handle: HANDLE,
+		security_info: u32,
+		snapshot: &AclSnapshot,
+		empty_when_absent: bool,
+	) -> Result<(), &'static str> {
+		let Some(bytes) = snapshot.bytes.as_ref() else {
+			if !empty_when_absent {
+				return Ok(());
+			}
+			let size = u32::try_from(size_of::<ACL>()).map_err(|_| "acl_apply_failed")?;
+			let words = (size as usize + size_of::<usize>() - 1) / size_of::<usize>();
+			let mut buffer = vec![0usize; words];
+			// SAFETY: buffer is aligned and large enough for an empty ACL.
+			if unsafe { InitializeAcl(buffer.as_mut_ptr().cast::<ACL>(), size, ACL_REVISION) } == 0 {
+				return Err("acl_apply_failed");
+			}
+			// SAFETY: handle is live and buffer is a valid initialized empty ACL.
+			let status = unsafe {
+				SetSecurityInfo(
+					handle,
+					SE_FILE_OBJECT,
+					security_info,
+					null_mut(),
+					null_mut(),
+					null(),
+					buffer.as_ptr().cast::<ACL>(),
+				)
+			};
+			return if status == 0 {
+				Ok(())
+			} else {
+				Err("acl_apply_failed")
+			};
+		};
+		if bytes.len() < size_of::<ACL>() {
+			return Err("acl_malformed");
+		}
+		let words = (bytes.len() + size_of::<usize>() - 1) / size_of::<usize>();
+		let mut buffer = vec![0usize; words];
+		// SAFETY: buffer is aligned and large enough for the complete ACL bytes.
+		unsafe {
+			std::ptr::copy_nonoverlapping(
+				bytes.as_ptr(),
+				buffer.as_mut_ptr().cast::<u8>(),
+				bytes.len(),
+			)
+		};
+		// SAFETY: handle is live and buffer holds the complete self-relative ACL.
+		let status = unsafe {
+			SetSecurityInfo(
+				handle,
+				SE_FILE_OBJECT,
+				security_info,
+				null_mut(),
+				null_mut(),
+				null(),
+				buffer.as_ptr().cast::<ACL>(),
+			)
+		};
+		if status == 0 {
+			Ok(())
+		} else {
+			Err("acl_apply_failed")
+		}
+	}
+
+	fn copy_non_audit_sacl_policy(source: HANDLE, dest: HANDLE) -> Result<(), &'static str> {
+		for (index, info) in
+			[LABEL_SECURITY_INFORMATION, ATTRIBUTE_SECURITY_INFORMATION, SCOPE_SECURITY_INFORMATION]
+				.into_iter()
+				.enumerate()
+		{
+			let source_value = read_handle_security_snapshot(source, info, true)?;
+			if index == 2 {
+				if source_value.bytes.is_some() {
+					// Preserving a central access policy scope requires
+					// ACCESS_SYSTEM_SECURITY; fail closed when it cannot be copied.
+					return Err("sacl_scope_unavailable");
+				}
+			} else if source_value.bytes.is_some() {
+				apply_security_sacl(dest, info, &source_value, false)?;
+			}
+			let dest_value = read_handle_security_snapshot(dest, info, true)?;
+			if dest_value != source_value {
+				return Err("sacl_verify_failed");
+			}
+		}
+		Ok(())
+	}
+
+	pub(super) fn copy_handle_security(source: HANDLE, dest: HANDLE, copy_full_sacl: bool) -> bool {
+		copy_handle_security_result(source, dest, copy_full_sacl).is_ok()
+	}
+
+	fn copy_handle_security_result(
+		source: HANDLE,
+		dest: HANDLE,
+		copy_full_sacl: bool,
+	) -> Result<(), &'static str> {
 		let mut owner = null_mut();
 		let mut group = null_mut();
 		let mut dacl = null_mut();
@@ -14896,8 +15388,16 @@ mod platform {
 				// SAFETY: GetSecurityInfo owns this LocalAlloc descriptor on the error path.
 				unsafe { LocalFree(descriptor) };
 			}
-			return false;
+			return Err("acl_unavailable");
 		}
+		let source_dacl = match snapshot_acl(dacl, false) {
+			Ok(snapshot) => snapshot,
+			Err(code) => {
+				// SAFETY: descriptor was allocated by GetSecurityInfo with LocalAlloc.
+				unsafe { LocalFree(descriptor) };
+				return Err(code);
+			},
+		};
 		// SAFETY: descriptor is live and its owner/group/DACL pointers remain valid
 		// for this call. PROTECTED_DACL replaces inheritance with the exact source
 		// DACL instead of inheriting the staging parent's default ACL.
@@ -14912,10 +15412,69 @@ mod platform {
 				null_mut(),
 			)
 		};
+		let mut dest_owner = null_mut();
+		let mut dest_group = null_mut();
+		let mut dest_dacl = null_mut();
+		let mut dest_descriptor = null_mut();
+		let mut verified = set == 0;
+		if verified {
+			let dest_status = unsafe {
+				GetSecurityInfo(
+					dest,
+					SE_FILE_OBJECT,
+					info,
+					&mut dest_owner,
+					&mut dest_group,
+					&mut dest_dacl,
+					null_mut(),
+					&mut dest_descriptor,
+				)
+			};
+			if dest_status != 0 || dest_descriptor.is_null() {
+				if !dest_descriptor.is_null() {
+					// SAFETY: GetSecurityInfo allocated dest_descriptor with LocalAlloc.
+					unsafe { LocalFree(dest_descriptor) };
+				}
+				verified = false;
+			} else {
+				let owner_matches = match (owner.is_null(), dest_owner.is_null()) {
+					(true, true) => true,
+					(false, false) => unsafe { EqualSid(owner, dest_owner) != 0 },
+					_ => false,
+				};
+				let group_matches = match (group.is_null(), dest_group.is_null()) {
+					(true, true) => true,
+					(false, false) => unsafe { EqualSid(group, dest_group) != 0 },
+					_ => false,
+				};
+				let dacl_matches = snapshot_acl(dest_dacl, false).ok().as_ref() == Some(&source_dacl);
+				verified = owner_matches && group_matches && dacl_matches;
+				// SAFETY: dest_descriptor was allocated by GetSecurityInfo with LocalAlloc.
+				unsafe { LocalFree(dest_descriptor) };
+			}
+		}
 		// SAFETY: GetSecurityInfo allocated descriptor with LocalAlloc and it is
-		// released exactly once after SetSecurityInfo returns.
+		// released exactly once after SetSecurityInfo and ownership verification.
 		unsafe { LocalFree(descriptor) };
-		set == 0
+		if !verified {
+			return Err("acl_verify_failed");
+		}
+		if copy_full_sacl {
+			let source_sacl = read_handle_security_snapshot(source, SACL_SECURITY_INFORMATION, true)?;
+			apply_security_sacl(
+				dest,
+				SACL_SECURITY_INFORMATION | PROTECTED_SACL_SECURITY_INFORMATION,
+				&source_sacl,
+				true,
+			)?;
+			let dest_sacl = read_handle_security_snapshot(dest, SACL_SECURITY_INFORMATION, true)?;
+			if dest_sacl != source_sacl {
+				return Err("sacl_verify_failed");
+			}
+			Ok(())
+		} else {
+			copy_non_audit_sacl_policy(source, dest)
+		}
 	}
 	pub(super) fn apply_owner_only_path_security(
 		path: &Path,

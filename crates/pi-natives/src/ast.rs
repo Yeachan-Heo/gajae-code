@@ -110,27 +110,40 @@ fn after_write_link_check() {
 	});
 }
 
+#[cfg(all(test, windows))]
+thread_local! {
+	static AFTER_STAGING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+		const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, windows))]
+fn after_staging() {
+	AFTER_STAGING.with(|slot| {
+		if let Some(hook) = slot.borrow_mut().take() {
+			hook();
+		}
+	});
+}
+
 #[cfg(windows)]
 struct ReplacementPolicy {
-	permissions: pi_vfs::Permissions,
-	source:      std::fs::File,
+	readonly: bool,
+	target:   crate::path_identity::WindowsReplaceTarget,
 }
 
 #[cfg(windows)]
 impl ReplacementPolicy {
-	fn capture(file: pi_vfs::File, permissions: pi_vfs::Permissions) -> std::io::Result<Self> {
-		let source = file.into_native().map_err(|_| {
-			std::io::Error::new(
-				std::io::ErrorKind::Unsupported,
-				"cannot read file security descriptor",
-			)
-		})?;
-		Ok(Self { permissions, source })
+	fn capture(target: crate::path_identity::WindowsReplaceTarget) -> std::io::Result<Self> {
+		let readonly = target.readonly()?;
+		Ok(Self { readonly, target })
 	}
 }
 
 #[cfg(windows)]
-fn create_replacement_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+fn create_replacement_file(
+	path: &Path,
+	copy_full_sacl: bool,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
 	static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 	let parent = path.parent().unwrap_or_else(|| Path::new("."));
 	for _ in 0..64 {
@@ -142,7 +155,7 @@ fn create_replacement_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::Fi
 		// descriptor and deny concurrent opens, so an inheritable parent read ACE
 		// cannot grant another principal a handle before the restrictive DACL is
 		// installed.
-		match crate::path_identity::create_owner_only_file_exclusive(&candidate) {
+		match crate::path_identity::create_owner_only_file_exclusive(&candidate, copy_full_sacl) {
 			Ok(file) => return Ok((candidate, file)),
 			Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {},
 			Err(err) => return Err(err),
@@ -158,11 +171,13 @@ fn create_replacement_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::Fi
 fn apply_replacement_policy(
 	temp_file: &std::fs::File,
 	policy: &ReplacementPolicy,
+	copy_full_sacl: bool,
 ) -> std::io::Result<()> {
 	use std::os::windows::io::AsRawHandle;
 	if !crate::path_identity::copy_file_security(
-		policy.source.as_raw_handle(),
+		policy.target.raw_handle(),
 		temp_file.as_raw_handle(),
+		copy_full_sacl,
 	) {
 		return Err(std::io::Error::new(
 			std::io::ErrorKind::PermissionDenied,
@@ -178,7 +193,7 @@ fn finalize_replacement_policy(
 	policy: &ReplacementPolicy,
 ) -> std::io::Result<()> {
 	let mut native = temp_file.metadata()?.permissions();
-	native.set_readonly(policy.permissions.readonly());
+	native.set_readonly(policy.readonly);
 	temp_file.set_permissions(native)
 }
 
@@ -209,30 +224,35 @@ fn replace_source_file(target: &Path, content: &str) -> std::io::Result<()> {
 /// crash before rename leaves no world-readable partial content.
 #[cfg(windows)]
 fn replace_source_file(target: &Path, content: &str) -> std::io::Result<()> {
-	let file = pi_vfs::File::from(std::fs::File::open(target)?);
-	if is_multiply_linked(&file)? {
+	let _privilege = crate::path_identity::WindowsSecurityPrivilege::enable();
+	let copy_full_sacl = _privilege.is_some();
+	// Opening with write access preserves the base path's write-access probe; the
+	// retained handle also supplies publication authority and link/ACL metadata.
+	let target_handle = crate::path_identity::WindowsReplaceTarget::open(target, copy_full_sacl)?;
+	if target_handle.is_multiply_linked()? {
 		return Err(multiply_linked_error());
 	}
-	// Base astEdit writes through the path, so the caller must be able to open the
-	// target for data writing. Renaming a staged replacement only needs parent
-	// directory write access, so probe the target's write access here instead of
-	// granting a rewrite that the base path would refuse.
-	std::fs::OpenOptions::new().write(true).open(target)?;
-	let permissions = file.metadata()?.permissions();
-	let policy = ReplacementPolicy::capture(file, permissions)?;
+	let policy = ReplacementPolicy::capture(target_handle)?;
 	#[cfg(test)]
 	after_write_link_check();
-	let (temp_path, mut temp_file) = create_replacement_file(target)?;
+	let (temp_path, mut temp_file) = create_replacement_file(target, copy_full_sacl)?;
 	let write_result = (|| -> std::io::Result<()> {
-		apply_replacement_policy(&temp_file, &policy)?;
+		apply_replacement_policy(&temp_file, &policy, copy_full_sacl)?;
 		std::io::Write::write_all(&mut temp_file, content.as_bytes())?;
 		temp_file.sync_all()?;
 		finalize_replacement_policy(&temp_file, &policy)?;
 		Ok(())
 	})();
-	drop(policy);
+	if let Err(err) = write_result {
+		drop(temp_file);
+		let _ = std::fs::remove_file(&temp_path);
+		return Err(err);
+	}
+	#[cfg(test)]
+	after_staging();
+	let result = policy.target.publish_staged(&temp_file);
 	drop(temp_file);
-	let result = write_result.and_then(|()| std::fs::rename(&temp_path, target));
+	drop(policy);
 	if result.is_err() {
 		let _ = std::fs::remove_file(&temp_path);
 	}
@@ -1851,6 +1871,56 @@ mod tests {
 
 	#[cfg(windows)]
 	#[test]
+	fn windows_replacement_refuses_a_destination_replaced_while_staging() {
+		let tree = make_temp_tree();
+		let source = tree.root.join("a.ts");
+		let foreign = tree.root.join("foreign.ts");
+		fs::write(&source, "const a = 1;\n").expect("write source");
+		fs::write(&foreign, "foreign").expect("write foreign file");
+		let source_for_hook = source.clone();
+		let foreign_for_hook = foreign.clone();
+		AFTER_STAGING.with(|slot| {
+			*slot.borrow_mut() = Some(Box::new(move || {
+				fs::rename(&foreign_for_hook, &source_for_hook)
+					.expect("concurrent save replaces destination");
+			}));
+		});
+
+		write_source_file(&source, "const b = 2;\n", true)
+			.expect_err("a destination replaced while staging must not be overwritten");
+		assert_eq!(fs::read_to_string(&source).unwrap(), "foreign");
+		let leftovers: Vec<String> = fs::read_dir(&tree.root)
+			.expect("read temp root")
+			.filter_map(|entry| entry.ok())
+			.map(|entry| entry.file_name().to_string_lossy().into_owned())
+			.filter(|name| name.starts_with(".gjc-ast-edit-"))
+			.collect();
+		assert!(leftovers.is_empty(), "staging entry must be removed: {leftovers:?}");
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn windows_replacement_preserves_integrity_label() {
+		let tree = make_temp_tree();
+		let source = tree.root.join("a.ts");
+		fs::write(&source, "const a = 1;\n").expect("write source");
+		if !crate::path_identity::set_security_label_for_test(&source, "S:(ML;;NW;;;LW)") {
+			return;
+		}
+		let before = crate::path_identity::security_label_bytes_for_test(&source)
+			.expect("integrity label should be readable");
+		assert!(!before.is_empty());
+
+		write_source_file(&source, "const b = 2;\n", true)
+			.expect("replacement must preserve the integrity label");
+		let after = crate::path_identity::security_label_bytes_for_test(&source)
+			.expect("integrity label should remain readable");
+		assert_eq!(after, before, "replacement must preserve the source integrity label");
+		assert_eq!(fs::read_to_string(&source).unwrap(), "const b = 2;\n");
+	}
+
+	#[cfg(windows)]
+	#[test]
 	fn windows_staging_is_owner_only_despite_inheritable_parent_read_ace() {
 		use std::{os::windows::io::AsRawHandle, process::Command};
 
@@ -1880,7 +1950,8 @@ mod tests {
 			grant.as_os_str(),
 		]);
 
-		let (temp_path, staging) = create_replacement_file(&source).expect("create staging file");
+		let (temp_path, staging) =
+			create_replacement_file(&source, false).expect("create staging file");
 		assert!(
 			crate::path_identity::verify_owner_only_file_handle(staging.as_raw_handle(), "file"),
 			"staging file must be owner-only before any rewritten bytes are written"
