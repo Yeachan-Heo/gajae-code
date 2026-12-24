@@ -33933,7 +33933,9 @@ export class AgentSession {
 			}
 
 			const availableModels = this.#modelRegistry.getAvailable(this.credentialSessionId);
-			if (availableModels.length === 0) {
+			// A session_before_compact hook can supply the compaction without a model
+			// call, so missing model credentials are only fatal without one.
+			if (availableModels.length === 0 && !hookServesMaintenance) {
 				await compactionStateSnapshotPromise;
 				throw this.#buildCompactionAuthError(this.model);
 			}
@@ -34098,6 +34100,9 @@ export class AgentSession {
 				details = compactionPrep.details;
 				preserveData = compactionPrep.preserveData;
 			} else {
+				// The hook was registered but did not supply a compaction, so the model
+				// path is now required and cannot proceed without usable credentials.
+				if (availableModels.length === 0) throw this.#buildCompactionAuthError(this.model);
 				// Agent-level providers refuse maintenance calls by contract, so they
 				// can only add a guaranteed refusal to the failure list — never spend a
 				// call on one while a text-model candidate exists. The pre-flight
