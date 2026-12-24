@@ -203,7 +203,6 @@ import {
 } from "../components/session-held-warning";
 import { SessionObserverOverlayComponent, steerFocusedSubagent } from "../components/session-observer-overlay";
 import { SessionSelectorComponent } from "../components/session-selector";
-import { dashboardSessions, SessionsDashboardComponent } from "../components/sessions-dashboard";
 import { SettingsSelectorComponent } from "../components/settings-selector";
 import { TasksPaneComponent } from "../components/tasks-pane";
 import { ThemeSelectorComponent } from "../components/theme-selector";
@@ -291,8 +290,6 @@ export class SelectorController {
 	#statusLinePreviewActive = false;
 	#transcriptViewerOpen = false;
 	#transcriptViewer?: TranscriptViewerOverlay;
-	#sessionsDashboardOpen = false;
-	#sessionsDashboard?: SessionsDashboardComponent;
 	#tasksPane?: TasksPaneComponent;
 	#closeTasksPane?: () => void;
 
@@ -3627,41 +3624,6 @@ export class SelectorController {
 		});
 		this.ctx.ui.setFocus(selector);
 		this.ctx.ui.requestRender();
-	}
-
-	async showSessionsDashboard(): Promise<void> {
-		if (this.#sessionsDashboardOpen) {
-			if (this.#sessionsDashboard) this.ctx.ui.setFocus(this.#sessionsDashboard);
-			return;
-		}
-		this.#sessionsDashboardOpen = true;
-		try {
-			const sessions = dashboardSessions(await SessionManager.listAll());
-			let overlayHandle: OverlayHandle | undefined;
-			const dashboard = new SessionsDashboardComponent(
-				sessions,
-				() => {
-					this.#sessionsDashboardOpen = false;
-					this.#sessionsDashboard = undefined;
-					overlayHandle?.hide();
-					this.ctx.ui.setFocus(this.ctx.editor);
-					this.ctx.ui.requestRender();
-				},
-				() => this.ctx.ui.requestRender(),
-			);
-			this.#sessionsDashboard = dashboard;
-			overlayHandle = this.ctx.ui.showOverlay(dashboard, {
-				anchor: "bottom-center",
-				width: "100%",
-				maxHeight: "100%",
-				margin: 0,
-			});
-			this.ctx.ui.setFocus(dashboard);
-			this.ctx.ui.requestRender();
-		} catch (error) {
-			this.#sessionsDashboardOpen = false;
-			throw error;
-		}
 	}
 
 	showTranscriptViewer(registry: TranscriptItemRegistry): void {
