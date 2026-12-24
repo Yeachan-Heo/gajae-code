@@ -100,7 +100,7 @@ export class ProviderOrderContext {
 
 		const entries: ProviderOrderEntry[] = union.map(id => ({
 			id,
-			label: formatProviderOrderLabel(id),
+			label: this.#registry.getProviderDisplayName?.(id) ?? formatProviderOrderLabel(id),
 			available: catalog.has(id),
 			authenticated: this.#isAuthenticated(catalog.get(id) ?? id),
 			inOrder: order.includes(id),

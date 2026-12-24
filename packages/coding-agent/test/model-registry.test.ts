@@ -1296,7 +1296,7 @@ describe("ModelRegistry", () => {
 			expect(registry.getAvailable()).not.toBe(initial);
 		});
 
-		test("adds successful LiteLLM discovery to the available models without dropping bundled ids", async () => {
+		test("replaces the bundled LiteLLM catalog with the gateway's reported models after discovery", async () => {
 			const liveIds = ["openai/gpt-5.4", "proxy-only-model"];
 			const bundledIds = getBundledModels("litellm").map(model => model.id);
 			expect(bundledIds).toContain("openai/gpt-5.4");
@@ -1319,9 +1319,41 @@ describe("ModelRegistry", () => {
 					.filter(model => model.provider === "litellm")
 					.map(model => model.id)
 					.sort();
-				expect(availableIds).toEqual([...new Set([...bundledIds, ...liveIds])].sort());
+				expect(availableIds).toEqual([...new Set(liveIds)].sort());
 			} finally {
 				await registry.dispose();
+			}
+		});
+
+		test("keeps only the gateway-reported LiteLLM catalog after reloading its authoritative cache", async () => {
+			const liveIds = ["gateway-a", "gateway-b"];
+			writeRawModelsJson({
+				litellm: {
+					baseUrl: "http://localhost:4000/v1",
+					apiKey: "TEST_KEY",
+					api: "openai-completions",
+				},
+			});
+			using _hook = mockOpenAiCompatibleModels("http://localhost:4000/v1/models", liveIds);
+			const first = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated());
+			try {
+				await first.refreshProvider("litellm", "online");
+			} finally {
+				await first.dispose();
+			}
+
+			const reloaded = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				const availableIds = reloaded
+					.getAvailable()
+					.filter(model => model.provider === "litellm")
+					.map(model => model.id)
+					.sort();
+				expect(availableIds).toEqual(liveIds);
+			} finally {
+				await reloaded.dispose();
 			}
 		});
 

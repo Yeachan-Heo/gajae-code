@@ -900,7 +900,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		// Get current model info for welcome screen
 		const modelName = this.session.model?.name ?? "Unknown";
-		const providerName = this.session.model?.provider ?? "Unknown";
+		const providerName = this.session.model
+			? (this.session.modelRegistry.getProviderDisplayName?.(this.session.model.provider) ??
+				this.session.model.provider)
+			: "Unknown";
 
 		// Session history is display-only. Never hold the editor and keyboard behind
 		// transcript I/O; populate the welcome trail after the interactive surface exists.

@@ -421,6 +421,7 @@ export class ProviderSetupControls {
 				case "provider.custom.add":
 					requireFields(input, [
 						"id",
+						"displayName",
 						"compatibility",
 						"api",
 						"baseUrl",
@@ -890,6 +891,10 @@ export class ProviderSetupControls {
 		const id = text(input.id, 64, "The provider id is malformed.");
 		if (!CUSTOM_ID.test(id))
 			invalid("The provider id may use lowercase letters, digits, dots, dashes and underscores.");
+		const displayName =
+			input.displayName === undefined
+				? undefined
+				: text(input.displayName, 120, "The provider display name is malformed.");
 		this.#refuseExtensionProvider(id);
 		const configured = await readModelsConfigProviders(this.#modelsPath());
 		if (
@@ -926,7 +931,7 @@ export class ProviderSetupControls {
 			id,
 			optionalBoolean(input.replace),
 			baseUrl,
-			{ compatibility, api, providerId: id, baseUrl, apiKey, models: models as string[], discover },
+			{ compatibility, api, providerId: id, displayName, baseUrl, apiKey, models: models as string[], discover },
 			optionalBoolean(input.keepStoredKey),
 		);
 	}

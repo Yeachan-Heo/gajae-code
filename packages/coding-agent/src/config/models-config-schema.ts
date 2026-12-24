@@ -247,6 +247,7 @@ export type ProviderStoreCredential = typeof PROVIDER_CREDENTIAL_STORE;
 
 const ProviderConfigSchema = z
 	.object({
+		displayName: z.string().min(1).optional(),
 		baseUrl: z.string().min(1).optional(),
 		apiKey: z.string().min(1).optional(),
 		apiKeyEnv: z.string().min(1).optional(),

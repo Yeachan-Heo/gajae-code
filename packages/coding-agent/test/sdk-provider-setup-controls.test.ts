@@ -1378,6 +1378,67 @@ describe("SDK secure-local provider setup controls", () => {
 		});
 	});
 
+	it("keeps a custom provider's display name in models.yml and reports it after reload", async () => {
+		await controls.execute("provider.custom.add", {
+			id: "qa-chat-local",
+			displayName: "QA Chat Local",
+			compatibility: "openai",
+			baseUrl: "https://qa.example.test/v1",
+			apiKey: "sk-qa",
+			models: ["m"],
+		});
+		expect((await models())["qa-chat-local"]).toMatchObject({ displayName: "QA Chat Local" });
+		await controls.execute("provider.custom.add", {
+			id: "qa-no-name",
+			compatibility: "openai",
+			baseUrl: "https://qa-no-name.example.test/v1",
+			apiKey: "sk-qa-no-name",
+			models: ["m"],
+		});
+		expect((await models())["qa-no-name"]).not.toHaveProperty("displayName");
+
+		const reloaded = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		const refreshProvider = spyOn(reloaded, "refreshProvider").mockResolvedValue(undefined);
+		const reloadedSession = new AgentSession({
+			agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated(),
+			modelRegistry: reloaded,
+		});
+		const authorization = new AuthorizationControls(reloadedSession);
+		try {
+			expect(reloaded.getProviderDisplayName("qa-chat-local")).toBe("QA Chat Local");
+			expect(reloaded.getProviderDisplayName("qa-no-name")).toBeUndefined();
+			const status = (await authorization.execute("auth.providers.status", {})) as Array<{
+				provider: string;
+				displayName: string;
+			}>;
+			expect(status.find(row => row.provider === "qa-chat-local")?.displayName).toBe("QA Chat Local");
+			expect(status.find(row => row.provider === "qa-no-name")?.displayName).toBe("qa-no-name");
+		} finally {
+			refreshProvider.mockRestore();
+			await authorization.close();
+			await reloadedSession.dispose();
+			await reloaded.dispose();
+		}
+	});
+
+	it("rejects malformed custom provider display names", async () => {
+		for (const displayName of ["", " padded", "line\nbreak", "x".repeat(121)]) {
+			await expect(
+				controls.execute("provider.custom.add", {
+					id: "bad-display-name",
+					displayName,
+					compatibility: "openai",
+					baseUrl: "https://bad-name.example.test/v1",
+					apiKey: "sk-bad",
+					models: ["m"],
+				}),
+			).rejects.toMatchObject({ code: "invalid_input" });
+		}
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+	});
+
 	it("keeps a chat-completions custom provider on that API through discovery", async () => {
 		useRealRefresh();
 		const server = modelsServer(["chat-only"]);
