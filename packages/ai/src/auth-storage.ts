@@ -49,6 +49,7 @@ import type {
 } from "./utils/oauth/types";
 import { isLoopbackHostname } from "./utils/parse-bind";
 import { isSqliteError } from "./utils/sqlite-errors";
+import { parseStructuredApiKeyToken } from "./utils/structured-api-key";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Credential Types
@@ -66,12 +67,7 @@ export type ApiKeyCredential = {
  */
 export function extractStructuredApiKeyToken(apiKey: string): string | undefined {
 	if (!apiKey.startsWith("{")) return undefined;
-	try {
-		const parsed = JSON.parse(apiKey) as { token?: unknown };
-		return typeof parsed.token === "string" ? parsed.token : undefined;
-	} catch {
-		return undefined;
-	}
+	return parseStructuredApiKeyToken(apiKey);
 }
 
 export interface MCPOAuthBinding {
@@ -4925,6 +4921,38 @@ export class AuthStorage {
 			}
 		}
 		return result;
+	}
+
+	/**
+	 * Every secret value this storage can hand to a provider: stored credentials (including
+	 * unwrapped structured API-key tokens), runtime overrides, and config/model keys.
+	 * Keep the raw payload too because callers can echo it unchanged.
+	 */
+	collectSecretValues(): string[] {
+		const secrets = new Set<string>();
+		const addApiKeyValue = (value: string | undefined): void => {
+			if (!value) return;
+			secrets.add(value);
+			const token = extractStructuredApiKeyToken(value);
+			if (token && token !== REMOTE_REFRESH_SENTINEL) secrets.add(token);
+		};
+		for (const entries of this.#data.values()) {
+			for (const { credential } of entries) {
+				for (const secret of credentialSecrets(credential)) {
+					if (secret && secret !== REMOTE_REFRESH_SENTINEL) secrets.add(secret);
+				}
+			}
+		}
+		for (const value of this.#runtimeOverrides.values()) addApiKeyValue(value);
+		for (const value of this.#configOverrides.values()) addApiKeyValue(value);
+		for (const registration of this.#unownedConfigOverrides.values()) addApiKeyValue(registration.apiKey);
+		for (const registrations of this.#configOverrideRegistrations.values()) {
+			for (const registration of registrations.values()) addApiKeyValue(registration.apiKey);
+		}
+		for (const fork of this.#configOwnerForks.values()) {
+			for (const registration of fork.registrations.values()) addApiKeyValue(registration.apiKey);
+		}
+		return [...secrets];
 	}
 
 	/**
