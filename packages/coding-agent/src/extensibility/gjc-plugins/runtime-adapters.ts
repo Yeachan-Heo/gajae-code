@@ -20,9 +20,8 @@ import { canonicalJson, verifyImplementationHash } from "./metadata";
 import { isV2Tool } from "./migration";
 import { gjcPluginInstallRoot, resolveWithinRoot } from "./paths";
 import {
-	type GjcPluginRegistryReadOptions,
+	captureEffectiveRegistryRead,
 	type GjcPluginScopeOptions,
-	isGjcPluginProjectScopeExcluded,
 	loadEffectiveGjcPluginRegistry,
 	registryPathForScope,
 	registryRootForScope,
@@ -964,7 +963,11 @@ async function loadValidatedPluginRegistry(
 	options: { forceRefresh?: boolean } & GjcPluginScopeOptions = {},
 ): Promise<ValidatedPluginRegistry> {
 	const forceRefresh = options.forceRefresh === true;
-	const excludeProjectScope = isGjcPluginProjectScopeExcluded(options);
+	const { excludeProjectScope, load } = captureEffectiveRegistryRead(cwd, {
+		includeProject: options.includeProject,
+		excludeProjectScope: options.excludeProjectScope,
+		migrate: forceRefresh ? false : undefined,
+	});
 	const cacheKey = validatedRegistryCacheKey(cwd, excludeProjectScope);
 	const registryFiles = await snapshotRegistryFiles(cwd, excludeProjectScope);
 	const registryKey = snapshotsKey(registryFiles);
@@ -975,10 +978,7 @@ async function loadValidatedPluginRegistry(
 		if (cached.pluginKey === pluginKey) return cached;
 	}
 
-	const readOptions: GjcPluginRegistryReadOptions = {};
-	if (forceRefresh) readOptions.migrate = false;
-	if (excludeProjectScope) readOptions.excludeProjectScope = true;
-	const effective = await loadEffectiveGjcPluginRegistry(cwd, readOptions);
+	const effective = await load();
 	const currentRegistryFiles = await snapshotRegistryFiles(cwd, excludeProjectScope);
 	const preQuarantine: SessionQuarantine[] = [];
 	for (const entry of effective) {

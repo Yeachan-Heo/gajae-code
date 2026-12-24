@@ -9,6 +9,7 @@ import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
 import { installGjcBundle } from "../src/extensibility/gjc-plugins";
+import * as adapters from "../src/extensibility/gjc-plugins/runtime-adapters";
 import {
 	buildPluginMcpConfigs,
 	renderAlwaysOnSystemAppendices,
@@ -433,6 +434,7 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 		tempDirs.push(cwd);
 		const installed = await installGjcBundle({ cwd }, "project", mcpBundle);
 		expect(installed.ok).toBe(true);
+		const discovery = vi.spyOn(adapters, "buildPluginMcpConfigs");
 		const settings = Settings.isolated(projectMcp === "allow" ? { "mcp.enableProjectConfig": true } : {});
 		const { session, mcpManager } = await createAgentSession({
 			cwd,
@@ -451,7 +453,10 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 			requireProjectMcpOptIn: true,
 		});
 		try {
-			if (projectMcp === "allow") {
+			expect(discovery).toHaveBeenCalledWith(
+				expect.objectContaining({ cwd, excludeProjectScope: projectMcp !== "allow" }),
+			);
+			if (projectMcp === "allow" && process.platform === "linux") {
 				expect(mcpManager?.getConnectedServers()).toContain("domain_docs");
 				expect(session.getActiveToolNames()).toContain("mcp__domain_docs_lookup");
 			} else {
@@ -468,6 +473,7 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 		tempDirs.push(cwd);
 		const installed = await installGjcBundle({ cwd }, "user", mcpBundle);
 		expect(installed.ok).toBe(true);
+		const discovery = vi.spyOn(adapters, "buildPluginMcpConfigs");
 		const { session, mcpManager } = await createAgentSession({
 			cwd,
 			agentDir,
@@ -485,6 +491,16 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 			requireProjectMcpOptIn: true,
 		});
 		try {
+			expect(discovery).toHaveBeenCalledWith(expect.objectContaining({ cwd, excludeProjectScope: true }));
+			if (process.platform !== "linux") {
+				// Discovery must still reach the user bundle even when stdio cannot launch.
+				const result = await discovery.mock.results[0]?.value;
+				expect(result).toMatchObject({
+					quarantine: [{ plugin: "valid-mcp-bundle", code: "security_policy" }],
+				});
+				expect(mcpManager).toBeUndefined();
+				return;
+			}
 			expect(mcpManager?.getConnectedServers()).toContain("domain_docs");
 			expect(session.getActiveToolNames()).toContain("mcp__domain_docs_lookup");
 		} finally {
@@ -594,13 +610,14 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 		const projectInstall = await installGjcBundle({ cwd }, "project", projectSource);
 		expect(projectInstall.ok).toBe(true);
 
-		const allowed = await renderAlwaysOnSystemAppendices({ cwd });
-		expect(allowed).toContain("Domain policy");
-		expect(allowed).toContain("Project policy marker");
-
+		// Flip policy while the first registry snapshot is awaiting filesystem I/O.
+		const pending = renderAlwaysOnSystemAppendices({ cwd });
 		const previous = process.env.GJC_DISABLE_PROJECT_PLUGINS;
 		process.env.GJC_DISABLE_PROJECT_PLUGINS = "1";
 		try {
+			const allowed = await pending;
+			expect(allowed).toContain("Domain policy");
+			expect(allowed).toContain("Project policy marker");
 			const blocked = await renderAlwaysOnSystemAppendices({ cwd });
 			expect(blocked).toContain("Domain policy");
 			expect(blocked).not.toContain("Project policy marker");
