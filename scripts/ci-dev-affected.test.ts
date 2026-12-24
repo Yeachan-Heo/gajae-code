@@ -2210,6 +2210,17 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		expect(keys).toContain("test:packages/coding-agent/test/core/edit-hotspots-golden.test.ts");
 		expect(keys).toContain("test:packages/coding-agent/test/tools.test.ts");
 	});
+	test("native generation and declaration changes select the generated-install regression", async () => {
+		const testKey = "test:packages/natives/test/native-generated-install.test.ts";
+		for (const changedPath of [
+			"packages/natives/scripts/gen-enums.ts",
+			"packages/natives/scripts/build-native.ts",
+			"packages/natives/native/index.d.ts",
+		]) {
+			const keys = (await targeted([changedPath])).map(task => task.key);
+			expect(keys.filter(key => key === testKey)).toHaveLength(1);
+		}
+	});
 	test("fd, iofs, and workspace walker changes select their behavioral suites", async () => {
 		const fd = ((await targeted(["crates/pi-natives/src/fd.rs"]))).map(task => task.key);
 		expect(fd).toContain("test:packages/natives/test/fd-workspace-golden.test.ts");

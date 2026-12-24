@@ -22,6 +22,8 @@ import {
 	computeCrashFingerprint,
 	computeHandledErrorFingerprint,
 	formatCrashRecordMarker,
+	normalizeCrashMessage,
+	selectCrashFrameLines,
 } from "./crash-fingerprint";
 import type { CrashProvenance } from "./crash-journal";
 import { appendCrashEvent, appendFatalCrashEvent, detectCrashProvenance } from "./crash-journal";
@@ -469,6 +471,106 @@ function boundCrashRecord(report: string, maxBytes: number = CRASH_RECORD_MAX_BY
 	return bytes.subarray(0, end).toString("utf8") + CRASH_RECORD_TRUNCATION_MARKER;
 }
 
+function truncateCrashText(text: string, maxBytes: number): string {
+	if (maxBytes <= 0) return "";
+	if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+	const bytes = Buffer.from(text, "utf8");
+	let end = Math.min(maxBytes, bytes.length);
+	while (end > 0 && end < bytes.length && (bytes[end] & 0xc0) === 0x80) end--;
+	return bytes.subarray(0, end).toString("utf8");
+}
+
+function boundedMessagePreservingClass(message: string, targetClass: string, maxBytes: number): string {
+	if (maxBytes <= 0) return "";
+	const prefix = truncateCrashText(message, maxBytes);
+	if (normalizeCrashMessage(prefix) === targetClass) return prefix;
+	if (Buffer.byteLength(targetClass, "utf8") <= maxBytes && normalizeCrashMessage(targetClass) === targetClass)
+		return targetClass;
+	return prefix;
+}
+
+function minimalClassPreservingMessage(message: string, targetClass: string): string {
+	if (normalizeCrashMessage(targetClass) === targetClass) return targetClass;
+	return message;
+}
+
+function boundCrashStack(stack: string, maxTextBytes: number): string {
+	if (!stack) return "";
+	const full = `${stack}\n`;
+	if (Buffer.byteLength(full, "utf8") <= maxTextBytes) return full;
+	if (maxTextBytes <= 1) return "";
+	const selected = selectCrashFrameLines(stack);
+	if (selected.length === 0) {
+		const lines = stack.split("\n");
+		let prefix = "";
+		let used = 0;
+		for (const line of lines) {
+			const lineBytes = Buffer.byteLength(line, "utf8") + 1;
+			if (used + lineBytes > maxTextBytes) break;
+			prefix += `${line}\n`;
+			used += lineBytes;
+		}
+		return prefix;
+	}
+	const selectedText = `${selected.map(item => item.line).join("\n")}\n`;
+	const selectedBytes = Buffer.byteLength(selectedText, "utf8");
+	if (selectedBytes > maxTextBytes) return "";
+	const lastSelectedIndex = selected[selected.length - 1]?.index ?? -1;
+	const selectedIndexes = new Set(selected.map(item => item.index));
+	const lines = stack.split("\n");
+	const prefixBudget = maxTextBytes - selectedBytes;
+	const prefixLines: string[] = [];
+	let used = 0;
+	for (let index = 0; index < lastSelectedIndex; index++) {
+		if (selectedIndexes.has(index)) continue;
+		const line = lines[index] ?? "";
+		const lineBytes = Buffer.byteLength(line, "utf8") + 1;
+		if (used + lineBytes > prefixBudget) break;
+		prefixLines.push(line);
+		used += lineBytes;
+	}
+	const prefix = prefixLines.length > 0 ? `${prefixLines.join("\n")}\n` : "";
+	return `${prefix}${selectedText}`;
+}
+
+interface BoundedCrashDiagnostic {
+	readonly message: string;
+	readonly stackText: string;
+	readonly payloadText: string;
+}
+
+function boundCrashDiagnostic(
+	persisted: CrashFingerprintInput,
+	payload: string,
+	targetMessageClass: string,
+	budget: number,
+): BoundedCrashDiagnostic | undefined {
+	const namePrefixBytes = Buffer.byteLength(`${persisted.name}: `, "utf8");
+	const fixedBytes = namePrefixBytes + 1;
+	if (fixedBytes >= budget) return undefined;
+	const available = budget - fixedBytes;
+	const minimalMessageBytes = Math.min(
+		Buffer.byteLength(persisted.message, "utf8"),
+		Buffer.byteLength(minimalClassPreservingMessage(persisted.message, targetMessageClass), "utf8"),
+	);
+	if (minimalMessageBytes > available) return undefined;
+	const stackText = boundCrashStack(persisted.stack, available - minimalMessageBytes);
+	const usedStack = Buffer.byteLength(stackText, "utf8");
+	const message = boundedMessagePreservingClass(persisted.message, targetMessageClass, available - usedStack);
+	const usedMessage = Buffer.byteLength(message, "utf8");
+	const remaining = available - usedStack - usedMessage;
+	let payloadText = "";
+	if (payload && remaining > 1) {
+		const payloadSlice = truncateCrashText(payload, remaining - 1);
+		if (payloadSlice.length > 0) payloadText = `${payloadSlice}\n`;
+	}
+	return {
+		message,
+		stackText,
+		payloadText,
+	};
+}
+
 /**
  * Append a fatal-crash record to the dedicated, rotation-immune crash log
  * (`~/.gjc/agent/gjc-crash.log`).
@@ -558,7 +660,7 @@ export function recordHandledError(
 		const written = writeCrashRecord(label, fatal, {
 			path: options.path ?? getHandledErrorLogPath(),
 			now: options.now,
-			fingerprint: computeHandledErrorFingerprint(persistedCrashInput(fatal)),
+			handled: true,
 		});
 		if (!written) {
 			handledErrorFingerprints.delete(fingerprint);
@@ -591,7 +693,7 @@ interface CrashRecordOptions {
 	path?: string;
 	now?: Date;
 	provenance?: CrashProvenance;
-	fingerprint?: CrashFingerprint;
+	handled?: boolean;
 }
 
 interface WrittenCrashRecord {
@@ -680,20 +782,46 @@ function writeCrashRecord(
 		const target = options.path ?? getCrashLogPath();
 		const now = options.now ?? new Date();
 		const persisted = persistedCrashInput(fatal);
-		const stack = persisted.stack ? `${persisted.stack}\n` : "";
-		const payload = fatal.payload ? `${redactCrashSecrets(fatal.payload)}\n` : "";
-		// The marker must match the diagnostic a reader rebuilds from this text.
-		const fingerprint = options.fingerprint ?? computeCrashFingerprint(persisted);
+		const payload = fatal.payload ? redactCrashSecrets(fatal.payload) : "";
+		const preFingerprint = options.handled
+			? computeHandledErrorFingerprint(persisted)
+			: computeCrashFingerprint(persisted);
 		const recordId = randomBytes(8).toString("hex");
+		const markerProbe = formatCrashRecordMarker("0".repeat(32), preFingerprint.version, "0".repeat(recordId.length));
+		const markerLineBudget = Buffer.byteLength(`${markerProbe}\n`, "utf8");
+		const maxBodyBytes = CRASH_RECORD_MAX_BYTES - markerLineBudget - 1;
+		const prefix =
+			`${now.toISOString()} pid=${process.pid} ` +
+			`[${label}${options.provenance && options.provenance !== "product" ? `;provenance=${options.provenance}` : ""}] `;
+		const fullStackText = persisted.stack ? `${persisted.stack}\n` : "";
+		const fullPayloadText = payload ? `${payload}\n` : "";
+		const fullDiagnostic = `${persisted.name}: ${persisted.message}\n${fullStackText}${fullPayloadText}`;
+		let boundedInput: CrashFingerprintInput = persisted;
+		let body: string;
+		if (Buffer.byteLength(prefix + fullDiagnostic, "utf8") <= maxBodyBytes) {
+			body = prefix + fullDiagnostic;
+		} else {
+			const diagnosticBudget =
+				maxBodyBytes -
+				Buffer.byteLength(prefix, "utf8") -
+				Buffer.byteLength(CRASH_RECORD_TRUNCATION_MARKER, "utf8");
+			const bounded = boundCrashDiagnostic(persisted, payload, preFingerprint.messageClass, diagnosticBudget);
+			if (bounded) {
+				boundedInput = {
+					name: persisted.name,
+					message: bounded.message,
+					stack: bounded.stackText.endsWith("\n") ? bounded.stackText.slice(0, -1) : bounded.stackText,
+				};
+				body = `${prefix}${persisted.name}: ${bounded.message}\n${bounded.stackText}${bounded.payloadText}${CRASH_RECORD_TRUNCATION_MARKER}`;
+			} else {
+				body = boundCrashRecord(prefix + fullDiagnostic, maxBodyBytes);
+			}
+		}
+		// The marker must match the diagnostic a reader rebuilds from this text.
+		const fingerprint = options.handled
+			? computeHandledErrorFingerprint(boundedInput)
+			: computeCrashFingerprint(boundedInput);
 		const markerLine = `${formatCrashRecordMarker(fingerprint.fingerprint, fingerprint.version, recordId)}\n`;
-		// The marker is the record's identity, so it is budgeted first and appended
-		// after truncation: an oversized body can never evict it.
-		const body = boundCrashRecord(
-			`${now.toISOString()} pid=${process.pid} [${label}${options.provenance && options.provenance !== "product" ? `;provenance=${options.provenance}` : ""}] ` +
-				`${persisted.name}: ${persisted.message}\n` +
-				`${stack}${payload}`,
-			CRASH_RECORD_MAX_BYTES - Buffer.byteLength(markerLine, "utf8") - 1,
-		);
 		const report = `${body}${markerLine}\n`;
 		fs.mkdirSync(path.dirname(target), { recursive: true });
 		let existingSize = 0;
