@@ -2193,6 +2193,19 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 			{ seed: 7277, numRuns: 64 },
 		);
 	});
+	test("complete coding-agent shards cover pruned package tests but not standalone exclusions", () => {
+		const changed = "packages/coding-agent/test/example.test.ts";
+		const excluded = "packages/coding-agent/test/tools/bash-master-owner-session-id.test.ts";
+		const otherPackage = "packages/ai/test/example.test.ts";
+		const shards = Array.from(
+			{ length: 8 },
+			(_, index) => `test:@gajae-code/coding-agent:shard-${index + 1}-of-8`,
+		);
+		const exists = () => true;
+		expect(omittedPackageTestPaths([changed, otherPackage], shards, exists)).toEqual([otherPackage]);
+		expect(omittedPackageTestPaths([changed], shards.slice(1), exists)).toEqual([changed]);
+		expect(omittedPackageTestPaths([excluded], shards, exists)).toEqual([excluded]);
+	});
 	test("native path identity changes select the POSIX regression suite", async () => {
 		const tasks = await targeted(["crates/pi-natives/src/path_identity.rs"]);
 		expect(tasks.map(task => task.key)).toContain("test:packages/natives/test/path-identity-posix.test.ts");

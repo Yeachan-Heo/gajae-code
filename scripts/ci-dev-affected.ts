@@ -2243,6 +2243,32 @@ function packageTestExists(changedPath: string): boolean {
 	return fsSync.existsSync(path.join(repoRoot, changedPath));
 }
 
+function hasCompleteCodingAgentShardKeys(taskKeys: readonly string[]): boolean {
+	const keys = new Set(taskKeys);
+	const pattern = /^test:@gajae-code\/coding-agent:shard-(\d+)-of-(\d+)$/;
+	let total: number | undefined;
+	for (const key of keys) {
+		const match = pattern.exec(key);
+		if (!match) continue;
+		const keyTotal = Number(match[2]);
+		if (total === undefined) total = keyTotal;
+		else if (total !== keyTotal) return false;
+	}
+	if (total === undefined || total < 1) return false;
+	for (let shard = 1; shard <= total; shard += 1) {
+		if (!keys.has(`test:@gajae-code/coding-agent:shard-${shard}-of-${total}`)) return false;
+	}
+	return true;
+}
+
+function isCodingAgentShardPrunedTestPath(changedPath: string): boolean {
+	return (
+		changedPath.startsWith("packages/coding-agent/") &&
+		isTestFilePath(changedPath) &&
+		!CODING_AGENT_SHARD_EXCLUDED_TEST_PATHS.has(changedPath)
+	);
+}
+
 /** Existing package tests with no `test:<path>` task. A path that is not on disk is not an omission. */
 export function omittedPackageTestPaths(
 	paths: readonly string[],
@@ -2250,7 +2276,14 @@ export function omittedPackageTestPaths(
 	fileExists: (changedPath: string) => boolean = packageTestExists,
 ): string[] {
 	const keys = new Set(taskKeys);
-	return paths.filter(changedPath => isPackageTestPath(changedPath) && fileExists(changedPath) && !keys.has(`test:${changedPath}`));
+	const completeShards = hasCompleteCodingAgentShardKeys(taskKeys);
+	return paths.filter(
+		changedPath =>
+			isPackageTestPath(changedPath) &&
+			fileExists(changedPath) &&
+			!keys.has(`test:${changedPath}`) &&
+			!(completeShards && isCodingAgentShardPrunedTestPath(changedPath)),
+	);
 }
 
 function isCiHarnessScriptPath(changedPath: string): boolean {
