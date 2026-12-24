@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Shipped source entrypoints (`bin/gjc.js`, `bin/gajaessi.js`, `src/cli.ts`, `src/cli-main.ts`, and the `gajae-code` package's two) scrub `BUN_OPTIONS` and `BUN_INSPECT_PRELOAD` before starting Bun, so a preload from the inherited environment cannot run before a `--confine` launch is admitted.
+- In a confined session the external editor and configured status-line command are disabled, because both launch programs by name on the host and PATH can resolve a configured name through a link into the confined root.
 - Confined sessions now keep that boundary on Cursor file callbacks, edits through in-root symlinks, lifecycle forks, and persistent task children.
 - Confined file reads, writes, and patch deletes now go through a descriptor-pinned walk beneath the session root, so a parent directory swapped for a symlink after the path check cannot redirect them outside it.
 - Confined task children no longer fail to start when their managed transcript was already persisted, and an explicit child transcript path is created confined instead of being rejected.

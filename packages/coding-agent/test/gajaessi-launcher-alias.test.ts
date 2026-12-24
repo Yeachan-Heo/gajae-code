@@ -51,7 +51,7 @@ describe("가재씨 launcher alias", () => {
 					expect(bin[name]).toBe(expected);
 					const file = path.join(repoRoot, rel, expected);
 					expect(readBin(path.join(rel, expected))).toStartWith(
-						"#!/usr/bin/env -S bun --config=/dev/null --no-env-file\n",
+						"#!/usr/bin/env -S -u BUN_OPTIONS -u BUN_INSPECT_PRELOAD bun --config=/dev/null --no-env-file\n",
 					);
 					expect(fs.statSync(file).mode & 0o111).not.toBe(0);
 				}
@@ -81,7 +81,11 @@ describe("가재씨 launcher alias", () => {
 			const launcher = readBin(rel);
 			const separator = launcher.indexOf("\r\n");
 			expect(separator).toBeGreaterThan(0);
+			const posix = launcher.slice(0, separator);
 			const windows = launcher.slice(separator + 2);
+			expect(posix).toContain("unset BUN_OPTIONS BUN_INSPECT_PRELOAD; exec bun");
+			expect(windows).toContain('set "BUN_OPTIONS="');
+			expect(windows).toContain('set "BUN_INSPECT_PRELOAD="');
 			expect(windows).toContain('for %%B in (bun.exe) do set "GJC_BUN=%%~$PATH:B"');
 			expect(windows).toContain('"%GJC_BUN%" --config="%~dp0empty-bunfig.toml" --no-env-file "%~dp0gjc.js" %*');
 			expect(windows).not.toMatch(/(?:^|\r?\n)\s*bun(?:\.exe)?\s/);

@@ -75,7 +75,7 @@ async function workspaceFixture(): Promise<string> {
 	);
 	await Bun.write(
 		path.join(packageRoot, "bin", "gjc.cmd"),
-		':; f="$0"; while [ -L "$f" ]; do d=`dirname "$f"`; l=`readlink "$f"`; if [ "${l#/}" = "$l" ]; then l="$d/$l"; fi; f="$l"; done; exec bun --config=/dev/null --no-env-file "`dirname "$f"`/gjc.js" "$@" #\r\n@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\nfor %%B in (bun.exe) do set "GJC_BUN=%%~$PATH:B"\r\nif not defined GJC_BUN goto :gjc_missing_bun\r\n"%GJC_BUN%" --config="%~dp0empty-bunfig.toml" --no-env-file "%~dp0gjc.js" %*\r\nexit /b %ERRORLEVEL%\r\n\r\n:gjc_missing_bun\r\n>&2 echo gjc: bun.exe was not found on PATH.\r\nexit /b 127\r\n',
+		':; f="$0"; while [ -L "$f" ]; do d=`dirname "$f"`; l=`readlink "$f"`; if [ "${l#/}" = "$l" ]; then l="$d/$l"; fi; f="$l"; done; unset BUN_OPTIONS BUN_INSPECT_PRELOAD; exec bun --config=/dev/null --no-env-file "`dirname "$f"`/gjc.js" "$@" #\r\n@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\nset "BUN_OPTIONS="\r\nset "BUN_INSPECT_PRELOAD="\r\nfor %%B in (bun.exe) do set "GJC_BUN=%%~$PATH:B"\r\nif not defined GJC_BUN goto :gjc_missing_bun\r\n"%GJC_BUN%" --config="%~dp0empty-bunfig.toml" --no-env-file "%~dp0gjc.js" %*\r\nexit /b %ERRORLEVEL%\r\n\r\n:gjc_missing_bun\r\n>&2 echo gjc: bun.exe was not found on PATH.\r\nexit /b 127\r\n',
 	);
 	await Bun.write(path.join(packageRoot, "src", "cli.ts"), "export {};\n");
 	await fs.mkdir(path.join(root, "node_modules", "@gajae-code"), { recursive: true });

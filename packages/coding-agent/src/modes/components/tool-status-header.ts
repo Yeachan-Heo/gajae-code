@@ -1264,7 +1264,9 @@ export class StatusLineComponent implements Component {
 		let commandKey: string | undefined = this.#commandConfigKey;
 		if (!previewOnly) {
 			if (effectiveSettings.hasCommand) {
-				const commandOptions = this.#trustedCommandOptions();
+				// A configured command runs arbitrary programs through the host shell by name, and
+				// PATH may resolve one to a file the model controls in the confined root.
+				const commandOptions = confined ? undefined : this.#trustedCommandOptions();
 				if (commandOptions) {
 					commandKey = this.#refreshCommandInBackground(commandOptions);
 				} else {

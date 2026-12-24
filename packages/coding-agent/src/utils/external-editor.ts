@@ -7,7 +7,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { $pickCredentialEnv } from "@gajae-code/utils";
-import { hostCommandCwd } from "../tools/workspace-confine";
+import { hostCommandCwd, WorkspaceConfinement } from "../tools/workspace-confine";
 
 /** Returns the user's preferred editor command, or undefined if not configured. */
 export function getEditorCommand(): string | undefined {
@@ -119,6 +119,12 @@ export async function openInEditor(
 	content: string,
 	options?: OpenInEditorOptions,
 ): Promise<string | null> {
+	const confinedRoot = WorkspaceConfinement.rootContaining(process.cwd());
+	if (confinedRoot !== undefined) {
+		throw new Error(
+			`--confine refused: the external editor runs a program by name on the host, and PATH may resolve it to a file the model controls in the confined directory ${confinedRoot}. Edit without the external editor in a confined session.`,
+		);
+	}
 	const ext = options?.extension ?? ".md";
 	// Random directory plus an exclusive create: a preexisting symlink under the
 	// temp directory is not opened, and the draft is not left world-readable.

@@ -1,4 +1,4 @@
-#!/usr/bin/env -S bun --config=/dev/null --no-env-file
+#!/usr/bin/env -S -u BUN_OPTIONS -u BUN_INSPECT_PRELOAD bun --config=/dev/null --no-env-file
 
 /** Inert CLI entry.
  *

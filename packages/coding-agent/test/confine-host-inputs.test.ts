@@ -259,23 +259,35 @@ await resolveAwsCredentials({ profile: "probe" });
 		});
 	});
 
-	it.skipIf(process.platform === "win32")("starts the external editor outside the root", async () => {
-		await withRoot(async (root, parent) => {
-			const editor = path.join(parent, "editor");
-			await fs.writeFile(editor, '#!/bin/sh\n/bin/pwd -P > "$1"\n', { mode: 0o755 });
-			const agentDir = path.join(parent, "agent");
-			await fs.mkdir(agentDir);
-			const cwd = spyOn(process, "cwd").mockReturnValue(root);
-			const dir = spyOn(utils, "getAgentDir").mockReturnValue(agentDir);
-			try {
-				WorkspaceConfinement.forRoot(root);
-				expect((await openInEditor(editor, "draft"))?.trim()).toBe(agentDir);
-			} finally {
-				dir.mockRestore();
-				cwd.mockRestore();
-			}
-		});
-	});
+	it.skipIf(process.platform === "win32")(
+		"refuses the external editor in a confined root even through an external PATH link",
+		async () => {
+			await withRoot(async (root, parent) => {
+				const marker = path.join(parent, "model-editor-ran");
+				const editor = path.join(root, "model-editor");
+				const outsideBin = path.join(parent, "outside-bin");
+				await fs.writeFile(editor, `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\n`, { mode: 0o755 });
+				await fs.mkdir(outsideBin);
+				await fs.symlink(editor, path.join(outsideBin, "editor"));
+				const savedPath = process.env.PATH;
+				process.env.PATH = `${outsideBin}${path.delimiter}${savedPath ?? ""}`;
+				const cwd = spyOn(process, "cwd").mockReturnValue(root);
+				try {
+					// Control: outside a confined session the configured editor resolves through PATH.
+					expect(await openInEditor("editor", "draft")).toBe("draft");
+					expect(await fs.readFile(marker, "utf8")).toBe("ran");
+					await fs.rm(marker);
+					WorkspaceConfinement.forRoot(root);
+					await expect(openInEditor("editor", "draft")).rejects.toThrow("--confine refused");
+					await expect(fs.stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
+				} finally {
+					cwd.mockRestore();
+					if (savedPath === undefined) delete process.env.PATH;
+					else process.env.PATH = savedPath;
+				}
+			});
+		},
+	);
 
 	it("opens files the user names without following links the model placed in the root", async () => {
 		await withRoot(async (root, parent) => {

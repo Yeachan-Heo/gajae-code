@@ -285,6 +285,50 @@ describe("--confine CLI launch", () => {
 		60_000,
 	);
 
+	it.skipIf(process.platform === "win32")(
+		"does not execute a BUN_OPTIONS preload when a shipped source entrypoint starts",
+		async () => {
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "confine-source-bun-options-"));
+			const marker = path.join(root, "bun-options-ran");
+			try {
+				const { cwd, env } = await entrypointLaunchEnv(root);
+				await fs.writeFile(
+					path.join(cwd, "preload.ts"),
+					`import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "ran");\n`,
+				);
+				const preloadEnv = { ...env, BUN_OPTIONS: "--preload=./preload.ts" };
+				// Control: plain Bun in this root runs the preload named by BUN_OPTIONS.
+				const control = Bun.spawn([path.join(root, "bin", "bun"), "-e", "0"], {
+					cwd,
+					stdout: "pipe",
+					stderr: "pipe",
+					env: preloadEnv,
+				});
+				expect(await control.exited).toBe(0);
+				expect(await fs.readFile(marker, "utf8")).toBe("ran");
+				await fs.rm(marker, { force: true });
+
+				for (const entry of SHIPPED_SOURCE_ENTRYPOINTS) {
+					const { stdout, stderr, exitCode } = await runEntrypoint(
+						entry,
+						["--confine", "--session-dir", "sessions", "-p", "hello"],
+						cwd,
+						preloadEnv,
+					);
+					expect(exitCode, `${entry}\n${stdout}\n${stderr}`).toBe(1);
+					expect(stderr, entry).not.toBe("");
+					if (confineLaunchAvailable) {
+						expect(stderr, entry).toContain("--confine refused: the session directory");
+					}
+					await expect(fs.stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
+				}
+			} finally {
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		},
+		90_000,
+	);
+
 	it.skipIf(!confineLaunchAvailable)(
 		"keeps Bun from loading the root's .env through every shipped source entrypoint",
 		async () => {
