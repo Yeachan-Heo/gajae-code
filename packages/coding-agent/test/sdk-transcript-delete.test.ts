@@ -647,6 +647,7 @@ describe("deleteSessionTranscript managed contract", () => {
 
 	it.each([
 		["σ.jsonl", "ς.jsonl"],
+		["ab.jsonl", `a${String.fromCodePoint(0x200d)}b.jsonl`],
 		["ß.jsonl", "ẞ.jsonl"],
 		["É.jsonl", "é.jsonl"],
 	])("keeps the barrier stable without an existing leaf: %s and %s", async (leaf, alias) => {
@@ -658,6 +659,45 @@ describe("deleteSessionTranscript managed contract", () => {
 			release();
 		}
 		enterManagedSessionOpenBarrier(alias)();
+	});
+
+	it("rejects a verified Unicode filesystem alias before and after unlink", async () => {
+		const { file: original, id, cwd } = await createManagedSession();
+		const directory = path.dirname(original);
+		const file = path.join(directory, `É-${path.basename(original)}`);
+		const alias = path.join(directory, `É-${path.basename(original)}`);
+		await fs.rename(original, file);
+		const actual = await fs.stat(file, { bigint: true });
+		if (!(await fs.exists(alias))) return;
+		const alternate = await fs.stat(alias, { bigint: true });
+		expect([actual.dev, actual.ino]).toEqual([alternate.dev, alternate.ino]);
+		const destination = SessionManager.managedDestination(cwd, path.resolve(directory, "../.."));
+		const attempts: boolean[] = [];
+		const verify = async () => {
+			attempts.push(await fs.exists(file));
+			await expect(
+				SessionManager.open(alias, destination, new FileSessionStorage(), "copy-retain", "shadow", {
+					surface: "sdk",
+					mode: "off",
+				}),
+			).rejects.toBeInstanceOf(ManagedSessionDeletionInProgressError);
+		};
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = async event => {
+			if (event.flow === "direct" && event.stage === "initial" && !attempts.length) await verify();
+		};
+		ManagedSessionScopeTestHooks.beforeManagedLockRelease = async () => {
+			if (attempts.length === 1 && !(await fs.exists(file))) await verify();
+		};
+		try {
+			expect(
+				await deleteSessionTranscript(file, managedOptions(id, captureTranscriptDeleteIdentity(file))),
+			).toMatchObject({ kind: "deleted" });
+		} finally {
+			ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+			ManagedSessionScopeTestHooks.beforeManagedLockRelease = undefined;
+		}
+		expect(attempts).toEqual([true, false]);
+		expect(await fs.exists(alias)).toBe(false);
 	});
 
 	it("keeps refusing case-alias opens after the verified transcript is unlinked", async () => {
