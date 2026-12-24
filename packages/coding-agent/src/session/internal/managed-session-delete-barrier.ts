@@ -35,6 +35,10 @@ interface OpenContextEntry {
 const states = new Map<string, BarrierState>();
 const openContext = new AsyncLocalStorage<Map<string, OpenContextEntry>>();
 
+function normalizeBarrierKey(key: string): string {
+	return key.normalize("NFC").toLowerCase();
+}
+
 function registerOpen(key: string, nested: boolean): () => void {
 	if (!nested && states.get(key)?.deleting) throw new ManagedSessionDeletionInProgressError();
 	const state = stateFor(key);
@@ -79,25 +83,27 @@ async function waitForBarrierChange(state: BarrierState): Promise<void> {
  * the deletion then observes their live owner before mutating anything.
  */
 export function assertNoManagedSessionDeletionInProgress(key: string): void {
-	const state = states.get(key);
+	const state = states.get(normalizeBarrierKey(key));
 	if (state?.deleting && state.activeOpens === 0) throw new ManagedSessionDeletionInProgressError();
 }
 
 /** Register an open from before the transcript is read through manager construction or failure. */
 export function enterManagedSessionOpenBarrier(key: string): () => void {
-	const nested = openContext.getStore()?.get(key)?.active === true;
-	return registerOpen(key, nested);
+	const normalized = normalizeBarrierKey(key);
+	const nested = openContext.getStore()?.get(normalized)?.active === true;
+	return registerOpen(normalized, nested);
 }
 
 export async function withManagedSessionOpenBarrier<T>(key: string, run: () => T | Promise<T>): Promise<T> {
+	const normalized = normalizeBarrierKey(key);
 	const parentStore = openContext.getStore();
-	const nested = parentStore?.get(key)?.active === true;
-	const release = registerOpen(key, nested);
+	const nested = parentStore?.get(normalized)?.active === true;
+	const release = registerOpen(normalized, nested);
 	const store = new Map(parentStore ?? []);
 	let ownedEntry: OpenContextEntry | undefined;
 	if (!nested) {
 		ownedEntry = { active: true };
-		store.set(key, ownedEntry);
+		store.set(normalized, ownedEntry);
 	}
 	try {
 		return await openContext.run(store, run);
@@ -109,8 +115,9 @@ export async function withManagedSessionOpenBarrier<T>(key: string, run: () => T
 
 /** Acquire the exclusive deletion barrier, waiting for earlier opens to finish before returning. */
 export async function acquireManagedSessionDeleteBarrier(key: string): Promise<() => void> {
+	const normalized = normalizeBarrierKey(key);
 	for (;;) {
-		const state = stateFor(key);
+		const state = stateFor(normalized);
 		if (state.deleting) {
 			await waitForBarrierChange(state);
 			continue;
@@ -123,7 +130,7 @@ export async function acquireManagedSessionDeleteBarrier(key: string): Promise<(
 			released = true;
 			state.deleting = false;
 			wakeWaiters(state);
-			cleanupState(key, state);
+			cleanupState(normalized, state);
 		};
 	}
 }

@@ -595,6 +595,157 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(await fs.exists(file)).toBe(false);
 	});
 
+	it("refuses concurrent case-alias opens while verified deletion is in progress", async () => {
+		const { file, id, cwd } = await createManagedSession();
+		const variant = caseVariantTranscriptPath(file);
+		if (!variant || !isCaseInsensitive(path.dirname(file))) return;
+		const identity = captureTranscriptDeleteIdentity(file);
+		const sessionsRoot = path.resolve(file, "../..");
+		const agentDir = path.resolve(sessionsRoot, "..");
+		const destination = SessionManager.managedDestination(cwd, agentDir);
+		if (destination.kind !== "managed") throw new Error("expected a managed destination");
+		let attempted = false;
+		const opened: SessionManager[] = [];
+		const openErrors: unknown[] = [];
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = async event => {
+			if (attempted || event.flow !== "direct" || event.stage !== "initial") return;
+			attempted = true;
+			for (const alias of [file, variant]) {
+				try {
+					opened.push(
+						await SessionManager.open(alias, destination, new FileSessionStorage(), "copy-retain", "shadow", {
+							surface: "sdk",
+							mode: "off",
+						}),
+					);
+				} catch (error) {
+					openErrors.push(error);
+				}
+			}
+		};
+		let result: DeleteSessionTranscriptResult;
+		try {
+			result = await deleteSessionTranscript(variant, managedOptions(id, identity));
+		} finally {
+			ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+			for (const manager of opened) await manager.close().catch(() => {});
+		}
+		expect(attempted).toBe(true);
+		expect(opened).toEqual([]);
+		expect(openErrors).toHaveLength(2);
+		for (const error of openErrors) {
+			expect(error).toBeInstanceOf(Error);
+			expect((error as Error).message).toContain("deletion is in progress");
+		}
+		expect(result).toEqual({ kind: "deleted", transcriptCommitted: true });
+		expect(await fs.exists(file)).toBe(false);
+	});
+
+	it("keeps refusing case-alias opens after the verified transcript is unlinked", async () => {
+		const { file, id, cwd } = await createManagedSession();
+		const variant = caseVariantTranscriptPath(file);
+		if (!variant || !isCaseInsensitive(path.dirname(file))) return;
+		const identity = captureTranscriptDeleteIdentity(file);
+		const sessionsRoot = path.resolve(file, "../..");
+		const agentDir = path.resolve(sessionsRoot, "..");
+		const destination = SessionManager.managedDestination(cwd, agentDir);
+		if (destination.kind !== "managed") throw new Error("expected a managed destination");
+		let attempted = false;
+		let opened: SessionManager | undefined;
+		let openError: unknown;
+		ManagedSessionScopeTestHooks.beforeManagedLockRelease = async () => {
+			if (attempted || (await fs.exists(file))) return;
+			attempted = true;
+			try {
+				opened = await SessionManager.open(
+					variant,
+					destination,
+					new FileSessionStorage(),
+					"copy-retain",
+					"shadow",
+					{
+						surface: "sdk",
+						mode: "off",
+					},
+				);
+			} catch (error) {
+				openError = error;
+			}
+		};
+		let result: DeleteSessionTranscriptResult;
+		try {
+			result = await deleteSessionTranscript(file, managedOptions(id, identity));
+		} finally {
+			ManagedSessionScopeTestHooks.beforeManagedLockRelease = undefined;
+			if (opened) await opened.close().catch(() => {});
+		}
+		expect(attempted).toBe(true);
+		expect(opened).toBeUndefined();
+		expect(openError).toBeInstanceOf(Error);
+		expect((openError as Error).message).toContain("deletion is in progress");
+		expect(result).toEqual({ kind: "deleted", transcriptCommitted: true });
+		expect(await fs.exists(file)).toBe(false);
+	});
+
+	it("refuses a case-variant switch while verified deletion holds the transcript barrier", async () => {
+		const target = await createManagedSession();
+		const variant = caseVariantTranscriptPath(target.file);
+		if (!variant || !isCaseInsensitive(path.dirname(target.file))) return;
+		const live = await createLiveManagedSession();
+		const identity = captureTranscriptDeleteIdentity(target.file);
+		let switchError: unknown;
+		let attempted = false;
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = async event => {
+			if (attempted || event.flow !== "direct" || event.stage !== "initial") return;
+			attempted = true;
+			switchError = await live.manager.setSessionFile(variant).catch(error => error);
+		};
+		try {
+			const result = await deleteSessionTranscript(target.file, managedOptions(target.id, identity));
+			expect(attempted).toBe(true);
+			expect(switchError).toBeInstanceOf(Error);
+			expect((switchError as Error).message).toContain("deletion is in progress");
+			expect(result).toEqual({ kind: "deleted", transcriptCommitted: true });
+			expect(await fs.exists(target.file)).toBe(false);
+			expect(live.manager.getSessionId()).toBe(live.id);
+			expect(live.manager.getSessionFile()).toBe(live.file);
+			live.manager.appendMessage({ role: "user", content: "after refused case switch", timestamp: Date.now() });
+			await live.manager.flush();
+			expect(await fs.exists(target.file)).toBe(false);
+			expect(await Bun.file(live.file).text()).toContain("after refused case switch");
+		} finally {
+			ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+			await live.manager.close().catch(() => {});
+		}
+	});
+
+	it("refuses deletion for a live manager switched through a case-variant leaf spelling", async () => {
+		const target = await createManagedSession();
+		const variant = caseVariantTranscriptPath(target.file);
+		if (!variant || !isCaseInsensitive(path.dirname(target.file))) return;
+		const live = await createLiveManagedSession();
+		try {
+			await live.manager.setSessionFile(variant);
+			expect(live.manager.getSessionId()).toBe(target.id);
+			const identity = captureTranscriptDeleteIdentity(target.file);
+			const error = await deleteSessionTranscript(target.file, managedOptions(target.id, identity)).catch(
+				value => value,
+			);
+			expect(error).toBeInstanceOf(SessionDeleteVerificationError);
+			expect((error as Error).message).toContain("live session manager");
+			expect(await fs.exists(target.file)).toBe(true);
+			live.manager.appendMessage({
+				role: "user",
+				content: "after refused case switch delete",
+				timestamp: Date.now(),
+			});
+			await live.manager.flush();
+			expect(await Bun.file(target.file).text()).toContain("after refused case switch delete");
+		} finally {
+			await live.manager.close().catch(() => {});
+		}
+	});
+
 	it("refuses managed persistence while verified deletion holds the transcript barrier", async () => {
 		const { file, manager } = await createLiveManagedSession();
 		try {

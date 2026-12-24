@@ -7844,13 +7844,13 @@ function canonicalTranscriptPathForDelete(sessionPath: string): string {
 }
 
 /**
- * Canonical key for the per-transcript deletion barrier. Windows path spellings are not
- * identity: a case-variant leaf names the same directory entry on a case-insensitive
- * volume, so fold the key the same way the append lock folds transcript names.
+ * Conservative key for the per-transcript deletion barrier. Normalization keeps a case or
+ * Unicode alias of one path on a shared barrier across platforms; distinct spellings on a
+ * case-sensitive volume are only over-serialized, while deletion authority stays bound to
+ * the verified exact path and identity.
  */
 function managedSessionDeleteBarrierKey(sessionPath: string): string {
-	const canonical = canonicalTranscriptPathForDelete(sessionPath);
-	return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+	return canonicalTranscriptPathForDelete(sessionPath);
 }
 
 /** Compare resolved transcript spellings, folding only where Windows aliases case. */
