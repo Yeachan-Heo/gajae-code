@@ -203,8 +203,9 @@ jobs:
           # Criss-cross histories have multiple best merge bases. A regular Git
           # merge feeds all of them to the recursive strategy (which builds a
           # virtual merge base); passing only one can report a false conflict.
-          # Keep the single base above for effective diff coverage, but use the
-          # complete base set for integration verification.
+          # Keep the single base above for stack comparison coverage, but use the
+          # complete base set for integration verification. The planner also
+          # unions the immutable target-to-head diff into its changed-path plan.
           all_bases_status=0
           all_bases="$(git merge-base --all "$dev_sha" "$PR_HEAD_SHA" 2>/dev/null)" || all_bases_status=$?
           if [ "$all_bases_status" -ne 0 ]; then
@@ -222,6 +223,12 @@ jobs:
           done <<< "$all_bases"
           if [ "${#merge_bases[@]}" -eq 0 ]; then
             echo "::error::Resolved common ancestor set is empty for stacked PR head ${PR_HEAD_SHA} and dev ${dev_sha}."
+            exit 1
+          fi
+          # The merge-recursive wrapper silently ignores bases after the first 20.
+          # Fail closed instead of trusting a truncated virtual-base merge.
+          if [ "${#merge_bases[@]}" -gt 20 ]; then
+            echo "::error::Resolved ${#merge_bases[@]} best common ancestors for stacked PR head ${PR_HEAD_SHA} and dev ${dev_sha}, exceeding merge-recursive's 20-base limit; rebase the stack onto dev."
             exit 1
           fi
           # Verify this exact dev tip merges cleanly with the head. Use portable
@@ -295,6 +302,7 @@ jobs:
     env:
       GITHUB_EVENT_BEFORE: ${{ github.event.before }}
       GITHUB_BASE_SHA: ${{ (github.event_name == 'pull_request' && needs.resolve-effective-base.outputs.effective_base_sha) || (github.event_name == 'workflow_dispatch' && inputs.base_sha) || github.event.before }}
+      CI_DEV_TARGET_BASE_SHA: ${{ github.event.pull_request.base.sha }}
       CI_DEV_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4

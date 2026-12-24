@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { $ } from "bun";
 import { parse } from "yaml";
-import { planTargetedTasks } from "./ci-dev-affected";
+import { collectChangedPaths, planTargetedTasks } from "./ci-dev-affected";
 
 // The dev-ci workflow wires the Telegram daemon generation guard into the sharded
 // aggregate. These assertions pin the exact-revision + fail-closed topology so a
@@ -136,6 +136,7 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 		// Pin complete stack diffs to the common ancestor and prove clean dev integration
 		expect(run).toContain('base_sha="$(git merge-base "$dev_sha" "$PR_HEAD_SHA"');
 		expect(run).toContain('git merge-base --all "$dev_sha" "$PR_HEAD_SHA"');
+		expect(run).toContain('if [ "${#merge_bases[@]}" -gt 20 ]; then');
 		expect(run).toContain('merge-recursive "${merge_bases[@]}" -- "$dev_sha" "$PR_HEAD_SHA"');
 		expect(run).toContain('echo "effective_base_sha=$base_sha"');
 		// Validate that target branch commits are included in the head
@@ -431,6 +432,7 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 		// daemon guard validates another.
 		expect(requiredEnvValue(guard, "GITHUB_BASE_SHA")).toBe(baseExpression);
 		expect(requiredEnvValue(plan, "GITHUB_BASE_SHA")).toBe(baseExpression);
+		expect(requiredEnvValue(plan, "CI_DEV_TARGET_BASE_SHA")).toBe("${{ github.event.pull_request.base.sha }}");
 		const shard = requiredJob(d, "affected-shards");
 		const shardRun = namedStep(shard, "Run affected task shard");
 		expect(requiredEnvValue(shardRun, "GITHUB_BASE_SHA")).toBe(baseExpression);
@@ -870,12 +872,14 @@ async function crissCrossRepository(): Promise<{
 		return (await git("rev-parse", "HEAD")).text().trim();
 	};
 	await git("init", "-q", "-b", "dev");
-	const base = await commit({ "f.txt": "base\n", "h.txt": "base\n" }, "base");
-	const lowerTip = await commit({ "f.txt": "b\n" }, "lower-b");
+	const base = await commit({ "f.txt": "base\n", "h.txt": "base\n", "target-only.txt": "base\n" }, "base");
+	const lowerTip = await commit({ "f.txt": "b\n", "target-only.txt": "lower\n" }, "lower-b");
 	await git("checkout", "-q", "-b", "head", base);
 	const sideTip = await commit({ "h.txt": "c\n" }, "head-c");
 	await git("merge", "-q", "--no-commit", "--no-ff", lowerTip);
-	const head = await commit({ "f.txt": "eb\n", "h.txt": "e\n" }, "head-criss-cross-merge");
+	// Resolve the target-only path back to the alternate best base's value so a
+	// single-base diff from sideTip omits it while target-to-head still sees it.
+	const head = await commit({ "f.txt": "eb\n", "h.txt": "e\n", "target-only.txt": "base\n" }, "head-criss-cross-merge");
 	await git("checkout", "-q", "dev");
 	await git("merge", "-q", "--no-edit", sideTip);
 	const devTip = (await git("rev-parse", "HEAD")).text().trim();
@@ -885,6 +889,44 @@ async function crissCrossRepository(): Promise<{
 	await $`git -C ${served} config uploadpack.allowAnySHA1InWant true`.quiet();
 	await $`git -C ${served} config uploadpack.allowFilter true`.quiet();
 	return { root, served, shas: { base, lowerTip, sideTip, devTip, head } };
+}
+
+async function manyMergeBasesRepository(count: number): Promise<{
+	root: string;
+	served: string;
+	shas: Record<string, string>;
+}> {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "dev-ci-many-bases-"));
+	tempDirs.push(root);
+	const work = path.join(root, "work");
+	await fs.mkdir(work);
+	const git = (...args: string[]) =>
+		$`git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false ${args}`.cwd(work).quiet();
+	const commit = async (files: Record<string, string>, message: string): Promise<string> => {
+		for (const [file, content] of Object.entries(files)) await Bun.write(path.join(work, file), content);
+		await git("add", "-A");
+		await git("commit", "-q", "-m", message);
+		return (await git("rev-parse", "HEAD")).text().trim();
+	};
+	await git("init", "-q", "-b", "dev");
+	const base = await commit({ "base.txt": "base\n" }, "base");
+	const parents: string[] = [];
+	for (let index = 0; index < count; index += 1) {
+		await git("checkout", "-q", "-B", `side-${index}`, base);
+		parents.push(await commit({ [`side-${index}.txt`]: `${index}\n` }, `side-${index}`));
+	}
+	const tree = (await git("rev-parse", `${base}^{tree}`)).text().trim();
+	const parentArgs = parents.flatMap(parent => ["-p", parent]);
+	const devTip = (await git("commit-tree", tree, ...parentArgs, "-m", "dev-octopus")).text().trim();
+	const head = (await git("commit-tree", tree, ...parentArgs, "-m", "head-octopus")).text().trim();
+	await git("update-ref", "refs/heads/dev", devTip);
+	await git("update-ref", "refs/heads/head", head);
+
+	const served = path.join(root, "repo.git");
+	await $`git clone -q --bare ${work} ${served}`.quiet();
+	await $`git -C ${served} config uploadpack.allowAnySHA1InWant true`.quiet();
+	await $`git -C ${served} config uploadpack.allowFilter true`.quiet();
+	return { root, served, shas: { base, target: parents[0]!, devTip, head } };
 }
 
 async function resolve(
@@ -932,9 +974,10 @@ describe("dev-ci resolve-effective-base", () => {
 		expect(paths).toContain("child.txt");
 	});
 
-	test("uses all best merge bases for criss-cross histories", async () => {
+	test("uses all best merge bases for criss-cross histories and keeps target-only paths covered", async () => {
 		const { root, shas } = await crissCrossRepository();
-		const bases = await $`git -C ${path.join(root, "work")} merge-base --all ${shas.devTip} ${shas.head}`.quiet();
+		const work = path.join(root, "work");
+		const bases = await $`git -C ${work} merge-base --all ${shas.devTip} ${shas.head}`.quiet();
 		expect(bases.text().trim().split("\n").sort()).toEqual([shas.lowerTip, shas.sideTip].sort());
 		const result = await resolve(root, {
 			PR_BASE_REF: "lower",
@@ -944,6 +987,12 @@ describe("dev-ci resolve-effective-base", () => {
 		expect(result.exitCode).toBe(0);
 		const effective = result.output.trim().replace(/^effective_base_sha=/, "");
 		expect([shas.lowerTip, shas.sideTip]).toContain(effective);
+		// The alternate base cannot see the target-only path because head restored
+		// it to that base's value, but the planner's base union must retain it.
+		expect(await collectChangedPaths(work, [shas.sideTip], shas.head)).not.toContain("target-only.txt");
+		expect(await collectChangedPaths(work, [shas.lowerTip], shas.head)).toContain("target-only.txt");
+		expect(await collectChangedPaths(work, [shas.sideTip, shas.lowerTip], shas.head)).toContain("target-only.txt");
+		expect(await collectChangedPaths(work, [effective, shas.lowerTip], shas.head)).toContain("target-only.txt");
 	});
 
 	test("uses dev as the comparison base when the stacked head contains dev and its target tip", async () => {
@@ -955,6 +1004,19 @@ describe("dev-ci resolve-effective-base", () => {
 		});
 		expect(result.exitCode).toBe(0);
 		expect(result.output).toBe(`effective_base_sha=${shas.devTip}\n`);
+	});
+
+	test("rejects criss-cross histories with more than 20 best merge bases", async () => {
+		const { root, shas } = await manyMergeBasesRepository(21);
+		const result = await resolve(root, {
+			PR_BASE_REF: "lower",
+			PR_BASE_SHA: shas.target,
+			PR_HEAD_SHA: shas.head,
+		});
+		expect(result.exitCode).toBe(1);
+		expect(result.output).toBe("");
+		expect(result.log).toContain("best common ancestors");
+		expect(result.log).toContain("exceeding merge-recursive's 20-base limit");
 	});
 
 	test("rejects a stacked head that contains dev but not its advanced target", async () => {
