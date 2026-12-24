@@ -6086,6 +6086,50 @@ async function removeStagedReceipts(scope: ManagedScope, candidate: ManagedCandi
 	}
 }
 
+async function releaseManagedFences(
+	destinationFence: ManagedStorageLock | undefined,
+	lock: ManagedStorageLock | undefined,
+): Promise<void> {
+	let releaseError: unknown;
+	if (destinationFence) {
+		try {
+			await ManagedSessionScopeTestHooks.beforeManagedLockRelease?.({
+				path: destinationFence.path,
+				attemptId: destinationFence.attemptId,
+			});
+		} catch (error) {
+			releaseError = error;
+		}
+		try {
+			await destinationFence.release();
+		} catch (error) {
+			releaseError ??= error;
+		}
+	}
+	if (lock) {
+		try {
+			await ManagedSessionScopeTestHooks.beforeManagedLockRelease?.({ path: lock.path, attemptId: lock.attemptId });
+		} catch (error) {
+			releaseError ??= error;
+		}
+		try {
+			await lock.release();
+		} catch (error) {
+			releaseError ??= error;
+		}
+	}
+	if (releaseError !== undefined) throw releaseError;
+}
+
+/** Serialize migration publication/commit against verified deletion of the same destination path. */
+function migrationDestinationFenceName(scope: ManagedScope, destinationPath: string): string {
+	const resolved = path.resolve(destinationPath);
+	return createHash("sha256")
+		.update("migration-destination\0")
+		.update(scope.platform === "win32" ? resolved.toLowerCase() : resolved)
+		.digest("hex");
+}
+
 /** A prepared or published migration owns the destination until its committed receipt is durable. */
 function pendingMigrationForDestination(scope: ManagedScope, candidate: ManagedCandidate): boolean {
 	const directory = path.join(managedInternalDirectory(scope), MANAGED_RECEIPTS_DIRECTORY);
@@ -6654,6 +6698,7 @@ async function openManagedCandidateForWriteInternal(
 	const operation = stableOperationName(current);
 	const internal = managedInternalDirectory(scope);
 	let lock: ManagedStorageLock | undefined;
+	let destinationFence: ManagedStorageLock | undefined;
 	let detachedArtifacts: DetachedArtifactRoot | undefined;
 	let sourceArtifactCleanup: SourceArtifactCleanup | undefined;
 
@@ -6663,10 +6708,17 @@ async function openManagedCandidateForWriteInternal(
 		const heldLock = lock;
 
 		const afterLock = revalidatePickerConsent(scope, current, expectedIdentity);
+		const destination = path.join(scope.directoryPath, path.basename(afterLock.path));
+		const heldFence = await acquireManagedLock(
+			path.join(internal, MANAGED_LOCKS_DIRECTORY),
+			migrationDestinationFenceName(scope, destination),
+			scopeRoot(scope),
+		);
+		destinationFence = heldFence;
+		revalidatePickerConsent(scope, afterLock, expectedIdentity);
 
 		const listing = listManagedCandidates(scope);
 		if (listing.kind === "error") return { kind: "error", code: "binding_invalid", message: listing.message };
-		const destination = path.join(scope.directoryPath, path.basename(afterLock.path));
 		const sameId = listing.owned.filter(item => item.provenance === "v2" && item.sessionId === afterLock.sessionId);
 		const existing = sameId.find(item => path.resolve(item.path) === path.resolve(destination));
 		if (sameId.some(item => item !== existing))
@@ -6696,6 +6748,7 @@ async function openManagedCandidateForWriteInternal(
 		const intendedDestination = { path: destination, sessionId: afterLock.sessionId, cwd: afterLock.cwd };
 		const assertPublicationConsent = (): void => {
 			heldLock.assertOwned();
+			heldFence.assertOwned();
 			revalidatePickerConsent(scope, afterLock, expectedIdentity);
 		};
 		if (existing && bindManagedCandidateDigest(existing)?.identity.sha256 !== afterLock.identity.sha256) {
@@ -6717,6 +6770,7 @@ async function openManagedCandidateForWriteInternal(
 		try {
 			revalidatePickerConsent(scope, afterLock, expectedIdentity);
 			lock.assertOwned();
+			heldFence.assertOwned();
 			await publishManagedFileNoReplace(
 				preparedReceipt,
 				migrationReceipt(
@@ -6748,6 +6802,7 @@ async function openManagedCandidateForWriteInternal(
 
 		revalidatePickerConsent(scope, afterLock, expectedIdentity);
 		lock.assertOwned();
+		heldFence.assertOwned();
 		if (!preparedReceiptMatches(preparedReceipt, scope, afterLock, intendedDestination, artifactPlan))
 			throw new Error("durability_failed");
 		if (artifactPlan && fs.existsSync(artifactPlan.detachedPath)) throw new Error("destination_conflict");
@@ -6757,6 +6812,7 @@ async function openManagedCandidateForWriteInternal(
 		scopeRoot(scope);
 
 		if (artifactPlan) {
+			heldFence.assertOwned();
 			const detached = detachArtifactRootForMigration(artifactPlan);
 			detachedArtifacts = detached.detached;
 			sourceArtifactCleanup = detached.detachOutcome === "cleanup_pending" ? detached.cleanup : undefined;
@@ -6791,7 +6847,7 @@ async function openManagedCandidateForWriteInternal(
 			if (!detachedReceiptMatches(detachedReceipt, detachedRecord)) throw new Error("durability_failed");
 		}
 		manifest = detachedArtifacts ? artifactManifestFromSnapshot(detachedArtifacts.tree) : [];
-
+		heldFence.assertOwned();
 		await copyArtifacts(
 			scope,
 			afterLock.path,
@@ -6806,6 +6862,7 @@ async function openManagedCandidateForWriteInternal(
 		if (!existing) {
 			revalidatePickerConsent(scope, afterLock, expectedIdentity);
 			lock.assertOwned();
+			heldFence.assertOwned();
 			sourceSnapshot = captureManagedFileNoFollow(afterLock.path);
 			if (
 				sourceSnapshot.identity.dev !== afterLock.identity.dev ||
@@ -6822,7 +6879,9 @@ async function openManagedCandidateForWriteInternal(
 			try {
 				revalidatePickerConsent(scope, afterLock, expectedIdentity);
 				lock.assertOwned();
+				heldFence.assertOwned();
 				await copyManagedFileNoReplace(afterLock.path, destination, sourceSnapshot, scopeRoot(scope));
+				heldFence.assertOwned();
 			} catch (error) {
 				if ((error as Error).message !== "destination_conflict") throw error;
 			}
@@ -6832,6 +6891,7 @@ async function openManagedCandidateForWriteInternal(
 		scopeRoot(scope);
 		if (manifest.length > 0) fsyncManagedArtifactTree(destination.slice(0, -6));
 		lock.assertOwned();
+		heldFence.assertOwned();
 		const migrated = inspectCandidate(destination, "v2");
 		if (
 			"code" in migrated ||
@@ -6850,11 +6910,13 @@ async function openManagedCandidateForWriteInternal(
 		}
 
 		lock.assertOwned();
+		heldFence.assertOwned();
 		await ManagedSessionScopeTestHooks.afterMigrationDestinationPublished?.({
 			sourcePath: afterLock.path,
 			destinationPath: migrated.path,
 		});
 		lock.assertOwned();
+		heldFence.assertOwned();
 		const latest = validateCandidateForScope(scope, afterLock);
 		if (!latest || !sameCandidate(latest, afterLock) || !manifestMatches(afterLock.path, manifest))
 			return {
@@ -6868,6 +6930,7 @@ async function openManagedCandidateForWriteInternal(
 			try {
 				revalidatePickerConsent(scope, afterLock, expectedIdentity);
 				lock.assertOwned();
+				heldFence.assertOwned();
 				await publishManagedFileNoReplace(
 					receipt,
 					migrationReceipt(
@@ -6898,6 +6961,7 @@ async function openManagedCandidateForWriteInternal(
 
 		const receipt = receiptPathFor(scope, afterLock);
 		lock.assertOwned();
+		heldFence.assertOwned();
 		if (!receiptMatches(receipt, afterLock, migrated, scope))
 			return {
 				kind: "error",
@@ -6906,6 +6970,12 @@ async function openManagedCandidateForWriteInternal(
 			};
 
 		revalidatePickerConsent(scope, afterLock, expectedIdentity);
+		await ManagedSessionScopeTestHooks.afterMigrationCommitted?.({
+			sourcePath: afterLock.path,
+			destinationPath: migrated.path,
+		});
+		heldFence.assertOwned();
+		lock.assertOwned();
 		scopeRoot(scope);
 		await removeStagedReceipts(scope, afterLock);
 		return {
@@ -6936,10 +7006,7 @@ async function openManagedCandidateForWriteInternal(
 						: "Managed migration failed.",
 		};
 	} finally {
-		if (lock) {
-			await ManagedSessionScopeTestHooks.beforeManagedLockRelease?.({ path: lock.path, attemptId: lock.attemptId });
-			await lock.release();
-		}
+		await releaseManagedFences(destinationFence, lock);
 	}
 }
 
@@ -7034,11 +7101,19 @@ async function deleteManagedSessionCandidateInternal(
 		return { kind: "error", code: "source_changed", message: "The managed candidate changed before deletion." };
 	const operation = path.basename(tombstone, ".json");
 	let lock: ManagedStorageLock | undefined;
+	let destinationFence: ManagedStorageLock | undefined;
 	try {
 		lock = await acquireManagedLock(
 			path.join(managedInternalDirectory(scope), MANAGED_LOCKS_DIRECTORY),
 			operation,
 			scopeRoot(scope),
+		);
+		destinationFence = await acquireManagedLock(
+			path.join(managedInternalDirectory(scope), MANAGED_LOCKS_DIRECTORY),
+			migrationDestinationFenceName(scope, candidate.path),
+			scopeRoot(scope),
+			"default",
+			{ waitMs: 0 },
 		);
 		let targets = retiredTargets(scope, tombstone);
 		let transcriptUnlinked = false;
@@ -7055,10 +7130,11 @@ async function deleteManagedSessionCandidateInternal(
 			const lockedCurrent = validateCandidateForScope(scope, candidate);
 			if (!lockedCurrent || !matchesVerifiedManagedDelete(lockedCurrent, expected))
 				throw new Error("source_changed");
-			if (receiptPair(scope, lockedCurrent)) throw new Error("source_changed");
-			assertFreshVerifiedManagedDelete(scope, lockedCurrent, tombstone);
 			current = lockedCurrent;
 			paired = undefined;
+			if (pendingMigrationForDestination(scope, current)) throw new Error("migration_busy");
+			if (receiptPair(scope, current)) throw new Error("source_changed");
+			assertFreshVerifiedManagedDelete(scope, current, tombstone);
 		}
 		if (current && pendingMigrationForDestination(scope, current)) throw new Error("migration_busy");
 		const initialTargets = targets ?? (current ? [current, ...(paired ? [paired] : [])] : []);
@@ -7480,10 +7556,7 @@ async function deleteManagedSessionCandidateInternal(
 		const code = expectedFailure(error);
 		return { kind: "error", code, message: error instanceof Error ? error.message : "Managed deletion failed." };
 	} finally {
-		if (lock) {
-			await ManagedSessionScopeTestHooks.beforeManagedLockRelease?.({ path: lock.path, attemptId: lock.attemptId });
-			await lock.release();
-		}
+		await releaseManagedFences(destinationFence, lock);
 	}
 }
 

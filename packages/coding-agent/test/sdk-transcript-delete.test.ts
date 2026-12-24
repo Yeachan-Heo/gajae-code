@@ -61,6 +61,7 @@ afterEach(async () => {
 		ManagedSessionScopeTestHooks.beforeManagedLockRelease = undefined;
 		ManagedSessionScopeTestHooks.afterCandidatePreflight = undefined;
 		ManagedSessionScopeTestHooks.afterMigrationDestinationPublished = undefined;
+		ManagedSessionScopeTestHooks.afterMigrationCommitted = undefined;
 		SessionManagerTestHooks.beforeManagedSwitchIdentity = undefined;
 		vi.restoreAllMocks();
 	} finally {
@@ -639,7 +640,7 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(await fs.exists(file)).toBe(false);
 	});
 
-	it("refuses verified deletion of a destination published by an in-progress legacy migration", async () => {
+	it("refuses verified deletion across legacy migration publication and commit", async () => {
 		const cwd = path.join(root, "migration-race-workspace");
 		const agentDir = path.join(root, "migration-race-agent");
 		const sessionsRoot = path.join(agentDir, "sessions");
@@ -658,21 +659,24 @@ describe("deleteSessionTranscript managed contract", () => {
 		const legacy = listing.owned.find(item => path.resolve(item.path) === path.resolve(legacyFile));
 		if (!legacy) throw new Error("Missing legacy managed candidate");
 		let destination: string | undefined;
-		let deletion: unknown;
-		let raced = false;
-		ManagedSessionScopeTestHooks.afterMigrationDestinationPublished = async event => {
-			if (raced) return;
-			raced = true;
-			destination = event.destinationPath;
+		const deletions: unknown[] = [];
+		const attemptDeletion = async (destinationPath: string) => {
+			destination = destinationPath;
 			try {
-				await deleteSessionTranscript(event.destinationPath, managedOptions(id, identityOf(event.destinationPath)));
+				await deleteSessionTranscript(destinationPath, managedOptions(id, identityOf(destinationPath)));
 			} catch (error) {
-				deletion = error;
+				deletions.push(error);
 			}
 		};
+		ManagedSessionScopeTestHooks.afterMigrationDestinationPublished = async event => {
+			await attemptDeletion(event.destinationPath);
+		};
+		ManagedSessionScopeTestHooks.afterMigrationCommitted = async event => {
+			await attemptDeletion(event.destinationPath);
+		};
 		const opened = await managedSessionScope.openManagedCandidateForWrite(scope, legacy);
-		expect(raced).toBe(true);
-		expect(deletion).toBeInstanceOf(SessionMigrationBusyError);
+		expect(deletions).toHaveLength(2);
+		for (const deletion of deletions) expect(deletion).toBeInstanceOf(SessionMigrationBusyError);
 		expect(opened.kind).toBe("opened");
 		if (opened.kind !== "opened" || !destination) throw new Error("Migration did not complete");
 		expect(opened.path).toBe(destination);

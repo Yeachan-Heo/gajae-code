@@ -135,6 +135,10 @@ export const ManagedSessionScopeTestHooks: {
 		readonly sourcePath: string;
 		readonly destinationPath: string;
 	}) => void | Promise<void>;
+	afterMigrationCommitted?: (event: {
+		readonly sourcePath: string;
+		readonly destinationPath: string;
+	}) => void | Promise<void>;
 } = {};
 
 type NativeIdentity =
