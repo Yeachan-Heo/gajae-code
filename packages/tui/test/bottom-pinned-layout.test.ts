@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { type Component, Container, TUI } from "@gajae-code/tui";
+import { type Component, Container, CURSOR_MARKER, TUI } from "@gajae-code/tui";
 import { VirtualTerminal } from "./virtual-terminal";
 
 class LinesComponent implements Component {
@@ -1100,6 +1100,57 @@ describe("TUI bottom-pinned layout", () => {
 			});
 		});
 	}
+
+	it("keeps a bottom-cursor 24->18 height shrink from duplicating rows across partial and settled updates", async () => {
+		const term = new VirtualTerminal(40, 24, { isProcessTerminal: true });
+		const tui = new TUI(term);
+		const conversation = Array.from({ length: 100 }, (_, index) => `conversation-${index}`);
+		const settledRows = ["result-0", "result-1", "result-2", "result-3"];
+		let phase: "idle" | "running" | "settled" = "idle";
+		let partialVersion = 0;
+		const running: Component = {
+			render: () =>
+				phase === "settled"
+					? settledRows
+					: phase === "running"
+						? Array.from({ length: 6 }, (_, index) => `partial-${partialVersion}-${index}`)
+						: [],
+			renderTranscriptStatus: () => `running-${partialVersion}`,
+			isTranscriptSettled: () => phase !== "running",
+			invalidate() {},
+		};
+		const status = new LinesComponent([`${CURSOR_MARKER}status`]);
+		tui.addChild(new LinesComponent(conversation));
+		tui.addChild(running);
+		tui.addChild(status);
+		tui.setBottomPinnedComponent(status);
+		const nativeAndScreenRows = () =>
+			[...term.getScrollBuffer().slice(0, -term.rows), ...term.getViewport()].map(line => line.trimEnd());
+
+		try {
+			tui.start();
+			await term.waitForRender();
+
+			phase = "running";
+			tui.requestRender();
+			await term.waitForRender();
+
+			term.resize(40, 18);
+			await term.waitForRender();
+
+			partialVersion = 1;
+			tui.requestRender();
+			await term.waitForRender();
+			expect(nativeAndScreenRows()).toEqual([...conversation, "running-1", "status"]);
+
+			phase = "settled";
+			tui.requestRender();
+			await term.waitForRender();
+			expect(nativeAndScreenRows()).toEqual([...conversation, ...settledRows, "status"]);
+		} finally {
+			tui.stop();
+		}
+	});
 
 	it("leaves a blank handoff row after manual history on permanent stop", async () => {
 		const term = new VirtualTerminal(40, 6, { isProcessTerminal: true });

@@ -257,6 +257,7 @@ import {
 	resolveEquivalentPath,
 	Snowflake,
 	safeErrorDescription,
+	untilAborted,
 } from "@gajae-code/utils";
 import { createAppendOnlyContextManager, resolveAppendOnlyMode } from "../append-only-mode";
 import {
@@ -333,6 +334,7 @@ import {
 	managedCursorFallbackUnavailableReason,
 	parseModelString,
 	type ResolvedModelRoleValue,
+	resolveAllowedModelsSync,
 	resolveConfiguredModelPatterns,
 	resolveModelChainWithAuth,
 	resolveModelRoleValue,
@@ -621,7 +623,7 @@ import {
 	type FallbackChainRuntimeState,
 	sanitizeCompactionCandidateFailureMessage,
 } from "./fallback-chain-controller";
-import { PromptPreflightCancelledError } from "./internal/prompt-ingress-refusal";
+import { PromptPreflightCancelledError, QueuedSubmissionUncertainError } from "./internal/prompt-ingress-refusal";
 
 export { ContextClearDeliveryError } from "./context-clear";
 export { DefaultModelSelectionRecoveryError } from "./default-model-selection";
@@ -3680,6 +3682,8 @@ interface SendCustomMessageOptions {
 	expectedPromptHandle?: string;
 	triggerTurn?: boolean;
 	onQueuedOwner?: (owner: QueuedFollowUpOwner) => void;
+	/** Called when preflight abort withdraws the queued owner. */
+	onPreflightWithdrawn?: () => void;
 	/** Cancels queued delivery before the message is consumed. */
 	preflightSignal?: AbortSignal;
 	deliverAs?: "steer" | "followUp" | "nextTurn";
@@ -3816,6 +3820,9 @@ export class AgentSession {
 	#activeProfileManualAgentModelOverrides = new Set<string>();
 	#activeProfileConfiguredAgentModelOverrides = new Set<string>();
 	#preProfileModel: Model | undefined;
+	/** Session whose one-shot automatic startup model bind authorization was consumed. */
+	#startupModelBindConsumedSessionId: string | undefined;
+	#startupModelBindAttempt = 0;
 	#sessionAdmissionQueue: SessionAdmissionEntry[] = [];
 	#activeSessionAdmission: SessionAdmissionEntry | undefined;
 	#startupPromptWaiters = new Set<Promise<void>>();
@@ -4071,9 +4078,10 @@ export class AgentSession {
 			queuePolicy: state.queuePolicy,
 		});
 	}
-	#settleTrackedAdmissionCallbackFailure(state: TrackedQueuedInput, owner: QueuedFollowUpOwner): void {
-		if (owner.cancel()) return;
+	#settleTrackedAdmissionCallbackFailure(state: TrackedQueuedInput, owner: QueuedFollowUpOwner): boolean {
+		if (owner.cancel()) return true;
 		this.#settleTrackedQueuedInputRemoved(state, "removed");
+		return false;
 	}
 
 	#settleTrackedExecution(
@@ -6015,9 +6023,10 @@ export class AgentSession {
 			submissionGeneration && submissionGeneration !== this.#coordinatorPersistGeneration
 				? submissionGeneration.invalidatedByAutoCompaction
 				: this.isAutoCompactionBlockingInput;
-		return automatic
+		const error = automatic
 			? new AutoCompactionBusyError(message)
 			: Object.assign(new AgentBusyError(message), { code: "busy" });
+		return Object.assign(error, { admitted: false });
 	}
 
 	#assertPromptTransitionOpen(): void {
@@ -7994,7 +8003,11 @@ export class AgentSession {
 			onIdleEntriesDropped: (kind, entries) => this.#releaseDroppedYieldEntries(kind, entries),
 			injectIdle: async (messages, signal) => {
 				this.#idleYieldAccepted = false;
-				const awaitedBatch = this.#awaitedResultPending;
+				// Snapshot trusted origins before the gate can outlive a queue clear.
+				const awaitedMessages = new Set(
+					messages.filter(message => this.yieldQueue.isBuiltFromAwaitedResult(message)),
+				);
+				const awaitedBatch = awaitedMessages.size > 0;
 				const awaitedGeneration = this.#awaitedResultGeneration;
 				// The token and its remote input are taken together, so the delivery's run restores both.
 				const sdkRunToken = this.#activeSdkRunToken;
@@ -8013,13 +8026,17 @@ export class AgentSession {
 				// delivery starts a fresh turn attempt/lineage and is not a
 				// continuation of the aborted turn. Denied owned-completion entries
 				// are dropped (mixed batches split before injection).
-				const classify = (): boolean => {
+				const classify = (awaitedOnly = false): boolean => {
 					const dropped: AgentMessage[] = [];
 					let kept = 0;
 					let fresh = false;
 					for (const message of messages) {
 						const action = ownedCompletionResumeAction(message);
-						if (action === "drop" || this.#isStaleMonitorNotification(message)) {
+						if (
+							(awaitedOnly && !awaitedMessages.has(message)) ||
+							action === "drop" ||
+							this.#isStaleMonitorNotification(message)
+						) {
 							dropped.push(message);
 							continue;
 						}
@@ -8042,21 +8059,24 @@ export class AgentSession {
 				// stays the pending awaited result until its run is accepted or the attempt ends.
 				const dropEpoch = this.#yieldDropEpoch;
 				const abandoned = () =>
-					dropEpoch !== this.#yieldDropEpoch ||
+					(!awaitedBatch && dropEpoch !== this.#yieldDropEpoch) ||
 					this.#isDisposed ||
 					this.#sessionAdmissionClosing ||
 					this.#sessionAdmissionClosed !== false ||
 					this.#disposeAbortController.signal.aborted ||
 					this.sessionManager !== manager ||
 					manager.getSessionIdentityGeneration() !== identity;
+				// An abort drops queued results, but an awaited batch already at the ownership gate
+				// is out of its reach: the gate's outcome decides whether its turn still runs.
+				const interrupted = () => deliverySignal.aborted || this.#abortUnwind !== undefined;
 				const fenced = () =>
-					deliverySignal.aborted ||
+					(!awaitedBatch && interrupted()) ||
 					this.#yieldBranchGeneration() !== branch ||
 					this.#sessionTransitionCompletion !== transition ||
 					this.#sessionTransitionKind !== undefined ||
 					this.#handoffTransitionActive ||
-					this.#abortUnwind !== undefined ||
 					this.#cancelAndSubmitInProgress;
+				const gateSignal = awaitedBatch ? this.#disposeAbortController.signal : deliverySignal;
 				let inFlight = awaitedBatch;
 				if (inFlight) this.#awaitedDeliveriesInFlight++;
 				const endFlight = () => {
@@ -8076,20 +8096,23 @@ export class AgentSession {
 						}
 						if (!abandoned() && !fenced()) {
 							// Idle delivery bypasses #promptWithMessage, not its ownership gate.
-							const admissionGate = this.#sessionTurnAdmissionGate(deliverySignal);
-							if (admissionGate) await awaitPromptInvocationPreflight(admissionGate, deliverySignal);
+							const admissionGate = this.#sessionTurnAdmissionGate(gateSignal);
+							if (admissionGate) await awaitPromptInvocationPreflight(admissionGate, gateSignal);
 						}
 					} catch (error) {
 						failure = { error };
 					}
 					if (abandoned()) return;
+					// Prune the queue's actual retry/defer input, not just the prompt payload.
+					const awaitedOnly = awaitedBatch && (dropEpoch !== this.#yieldDropEpoch || interrupted());
 					if (fenced()) {
+						if (awaitedOnly) classify(true);
 						deferred = true;
 						return "defer";
 					}
 					// The gate can await persistent ownership and recovery; both cancellation
 					// and each origin's permission must be checked again before the new run.
-					const fresh = classify();
+					const fresh = classify(awaitedOnly);
 					const first = messages[0];
 					if (!first) return;
 					if (failure) {
@@ -8118,7 +8141,13 @@ export class AgentSession {
 					const monitorBatch = messages.some(
 						message => message.role === "custom" && this.#monitorNotificationDestinations.has(message),
 					);
-					if (!deferred && (this.#idleYieldAccepted || (!awaitedBatch && !monitorBatch) || abandoned()))
+					if (
+						!deferred &&
+						(this.#idleYieldAccepted ||
+							(!awaitedBatch && !monitorBatch) ||
+							abandoned() ||
+							dropEpoch !== this.#yieldDropEpoch)
+					)
 						this.#settleDeliveredOwnedRegistrations(messages);
 				}
 			},
@@ -17973,10 +18002,6 @@ export class AgentSession {
 		this.#pendingAppliedToolSignature = undefined;
 	}
 
-	async #refreshBaseSystemPromptAfterTransition(): Promise<void> {
-		await this.refreshBaseSystemPrompt();
-	}
-
 	async #buildSystemPromptForAgentStart(promptText: string): Promise<string[]> {
 		const backend = await this.memoryBackend.get("agent-start-prompt");
 		if (!backend.beforeAgentStartPrompt) return this.#baseSystemPrompt;
@@ -20071,8 +20096,12 @@ export class AgentSession {
 	 * Unlike resolveRoleModel(), this preserves the thinking level suffix
 	 * from role configuration (e.g., "anthropic/Anthropic model-sonnet-4-5:xhigh").
 	 */
-	resolveRoleModelWithThinking(role: string): ResolvedModelRoleValue {
-		return this.#resolveRoleModelFull(role, this.#modelRegistry.getAvailable(this.credentialSessionId), this.model);
+	resolveRoleModelWithThinking(role: string, availableModels?: Model[]): ResolvedModelRoleValue {
+		return this.#resolveRoleModelFull(
+			role,
+			availableModels ?? this.#modelRegistry.getAvailable(this.credentialSessionId),
+			this.model,
+		);
 	}
 
 	get promptTemplates(): ReadonlyArray<PromptTemplate> {
@@ -21336,6 +21365,7 @@ export class AgentSession {
 			if (preclaimedUserIntentEpoch !== undefined)
 				this.#deepInterviewPreclaimedCustomInputEpochs.set(message, preclaimedUserIntentEpoch);
 			let queuedOwner: QueuedFollowUpOwner | undefined;
+			let queuedOwnerWithdrawn = false;
 			try {
 				await this.sendCustomMessage(message, {
 					skillWait: options.skillWait,
@@ -21348,6 +21378,9 @@ export class AgentSession {
 					preflightSignal: options.preflightSignal,
 					onQueuedOwner: owner => {
 						queuedOwner = owner;
+					},
+					onPreflightWithdrawn: () => {
+						queuedOwnerWithdrawn = true;
 					},
 				});
 				options.promptPreflightGuard?.();
@@ -21364,7 +21397,7 @@ export class AgentSession {
 						options.promptPrelude.workflowIntentDiff,
 					);
 			} catch (error) {
-				queuedOwner?.cancel();
+				if (queuedOwner) this.#throwQueuedSubmissionRefusal(error, queuedOwnerWithdrawn || queuedOwner.cancel());
 				throw error;
 			}
 			return;
@@ -22080,7 +22113,7 @@ export class AgentSession {
 			setModelProfile: name => this.activateModelProfileForControl(name),
 			setDefaultModelProfile: (name, options) => this.setDefaultModelProfileForControl(name, options),
 			getActiveModelProfile: () => this.getActiveModelProfile(),
-			withSdkControlMutation: body => this.withSdkControlMutation(body),
+			withSdkControlMutation: (body, options) => this.withSdkControlMutation(body, options),
 			cycleThinkingLevel: () => this.cycleThinkingLevel(),
 			setQueueMode: (kind, mode) => {
 				if (kind === "steering" && (mode === "all" || mode === "one-at-a-time")) {
@@ -22300,6 +22333,11 @@ export class AgentSession {
 	/**
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
+	#throwQueuedSubmissionRefusal(error: unknown, withdrawn: boolean): never {
+		if (withdrawn) throw error;
+		throw new QueuedSubmissionUncertainError(error);
+	}
+
 	/**
 	 * Accepts a prompt queued against a live turn. A transition admitted while the enqueue awaited
 	 * (compaction, MCP control or a history transition) is refused here, after the message is already
@@ -22319,11 +22357,7 @@ export class AgentSession {
 			else options?.onPreflightAccepted?.();
 			this.#assertExternalSessionIngress();
 		} catch (error) {
-			if (queued.cancel()) throw error;
-			throw new Error(
-				"The session changed after this message was queued. Check the conversation before sending it again.",
-				{ cause: error },
-			);
+			this.#throwQueuedSubmissionRefusal(error, queued.cancel());
 		}
 		if (!workflowIntentDiff) return;
 		try {
@@ -22453,11 +22487,12 @@ export class AgentSession {
 		signal: AbortSignal | undefined,
 		owner: QueuedFollowUpOwner,
 		state?: TrackedQueuedInput,
+		onWithdrawn?: () => void,
 	): void {
 		if (!signal) return;
 		const cancelQueued = () => {
-			if (state) state.submission.cancel();
-			else owner.cancel();
+			const withdrawn = state ? state.submission.cancel() : owner.cancel();
+			if (withdrawn) onWithdrawn?.();
 		};
 		const removeListener = () => signal.removeEventListener("abort", cancelQueued);
 		if (state) state.removePreflightAbortListener = removeListener;
@@ -23309,7 +23344,12 @@ export class AgentSession {
 					this.#releaseDeferredSdkFollowUps();
 					return true;
 				};
-				this.#bindPreflightAbortCancellation(options?.preflightSignal, { cancel: cancelAdmittedSteer });
+				this.#bindPreflightAbortCancellation(
+					options?.preflightSignal,
+					{ cancel: cancelAdmittedSteer },
+					undefined,
+					options.onPreflightWithdrawn,
+				);
 				options.onQueuedOwner?.({ cancel: cancelAdmittedSteer });
 			} else {
 				if (target !== undefined) throw new AgentBusyError();
@@ -23345,7 +23385,12 @@ export class AgentSession {
 				);
 				// Bind cancellation signal to queued follow-up so an aborted preflight prevents execution
 				// (review P2 issue #7321)
-				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp);
+				this.#bindPreflightAbortCancellation(
+					options?.preflightSignal,
+					queuedFollowUp,
+					undefined,
+					options.onPreflightWithdrawn,
+				);
 				options.onQueuedOwner?.(queuedFollowUp);
 				if (options.preflightSignal?.aborted) throw promptPreflightCancelledError();
 				if (this.#abortUnwind && !sequential) this.#abortUnwindSteerFallbacks.push(appMessage);
@@ -23389,7 +23434,12 @@ export class AgentSession {
 				},
 			);
 			// Bind abort signal to the queued custom-message follow-up (review P2 #7321).
-			this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp);
+			this.#bindPreflightAbortCancellation(
+				options?.preflightSignal,
+				queuedFollowUp,
+				undefined,
+				options?.onPreflightWithdrawn,
+			);
 			options?.onQueuedOwner?.(queuedFollowUp);
 			if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
 			this.#bindCustomDisplayEntry(appMessage, "followUp");
@@ -23790,15 +23840,21 @@ export class AgentSession {
 					allowDuringSessionTransition: this.#hasCommittedSuccessorTrackedAdmission(options),
 					expectedPromptHandle: options?.expectedPromptHandle,
 				});
-				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp, trackedQueuedInput);
+				let queuedFollowUpWithdrawn = false;
+				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedFollowUp, trackedQueuedInput, () => {
+					queuedFollowUpWithdrawn = true;
+				});
 				try {
 					assertPreflightStillOpen();
 					options?.onPreflightAccepted?.();
 					assertPreflightStillOpen();
 				} catch (error) {
-					if (trackedQueuedInput) this.#settleTrackedAdmissionCallbackFailure(trackedQueuedInput, queuedFollowUp);
-					else queuedFollowUp.cancel();
-					throw error;
+					const withdrawn =
+						queuedFollowUpWithdrawn ||
+						(trackedQueuedInput
+							? this.#settleTrackedAdmissionCallbackFailure(trackedQueuedInput, queuedFollowUp)
+							: queuedFollowUp.cancel());
+					this.#throwQueuedSubmissionRefusal(error, withdrawn);
 				}
 				return trackedQueuedInput?.submission;
 			}
@@ -23828,15 +23884,21 @@ export class AgentSession {
 				// aborted invocation must cancel the exact submission it admitted:
 				// otherwise the steer stays executable after its caller gave up
 				// (exact-head review P1).
-				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedSteer, trackedQueuedInput);
+				let queuedSteerWithdrawn = false;
+				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedSteer, trackedQueuedInput, () => {
+					queuedSteerWithdrawn = true;
+				});
 				try {
 					assertPreflightStillOpen();
 					options?.onPreflightAccepted?.();
 					assertPreflightStillOpen();
 				} catch (error) {
-					if (trackedQueuedInput) this.#settleTrackedAdmissionCallbackFailure(trackedQueuedInput, queuedSteer);
-					else queuedSteer.cancel();
-					throw error;
+					const withdrawn =
+						queuedSteerWithdrawn ||
+						(trackedQueuedInput
+							? this.#settleTrackedAdmissionCallbackFailure(trackedQueuedInput, queuedSteer)
+							: queuedSteer.cancel());
+					this.#throwQueuedSubmissionRefusal(error, withdrawn);
 				}
 				return trackedQueuedInput?.submission;
 			}
@@ -23858,7 +23920,10 @@ export class AgentSession {
 					external: true,
 					sdkRunToken: internalOptions?.sdkRunToken,
 				});
-				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedSteer);
+				let queuedSteerWithdrawn = false;
+				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedSteer, undefined, () => {
+					queuedSteerWithdrawn = true;
+				});
 				// Dispatch-race disposition (#4668 review P1): the SDK snapshot-decided
 				// this submission starts its own turn (idle at dispatch), but the
 				// session began streaming before sendUserMessage ran, so the message
@@ -23874,8 +23939,7 @@ export class AgentSession {
 					options?.onPreflightAccepted?.();
 					assertPreflightStillOpen();
 				} catch (error) {
-					queuedSteer.cancel();
-					throw error;
+					this.#throwQueuedSubmissionRefusal(error, queuedSteerWithdrawn || queuedSteer.cancel());
 				}
 				return;
 			}
@@ -28129,11 +28193,45 @@ export class AgentSession {
 		return patches;
 	}
 
+	#runtimeRoleMatchesDurable(
+		path: "modelRoles" | "task.agentModelOverrides",
+		role: string,
+		runtimeValue: ModelSelectorValue,
+	): boolean {
+		const durableValue =
+			path === "modelRoles"
+				? this.settings.getGlobal("modelRoles")?.[role]
+				: this.settings.getGlobal("task.agentModelOverrides")?.[role];
+		if (durableValue === undefined) return false;
+		const runtimeSelectors = normalizeModelSelectorValue(runtimeValue);
+		const durableSelectors = normalizeModelSelectorValue(durableValue);
+		if (runtimeSelectors.length === 0 || runtimeSelectors.length !== durableSelectors.length) return false;
+		const availableModels = this.#modelRegistry.getAvailable(this.credentialSessionId);
+		const resolve = (selector: string) =>
+			resolveModelRoleValue([selector], availableModels, {
+				settings: this.settings,
+				modelRegistry: this.#modelRegistry,
+				sessionId: this.sessionId,
+				credentialSessionId: this.credentialSessionId,
+			});
+		return runtimeSelectors.every((runtimeSelector, index) => {
+			const runtime = resolve(runtimeSelector);
+			const durable = resolve(durableSelectors[index]!);
+			return (
+				runtime.model !== undefined &&
+				durable.model !== undefined &&
+				modelsAreEqual(runtime.model, durable.model) &&
+				runtime.thinkingLevel === durable.thinkingLevel
+			);
+		});
+	}
+
 	#publishConcreteDefaultProfileState(materialized: boolean): void {
 		this.settings.clearOverride("modelProfile.default");
 		if (materialized) {
-			// Materialized profile bindings now live in durable global config. Drop only
-			// those runtime keys so unrelated runtime role layers remain intact.
+			// Materialized profile bindings now live in durable global config. Drop installed
+			// runtime keys and equivalent aliases so durable explicit pins win; unrelated
+			// runtime role layers remain intact.
 			const installed = this.getProfileInstalledOverrideState();
 			const consumeRuntimeRoles = (
 				path: "modelRoles" | "task.agentModelOverrides",
@@ -28145,6 +28243,9 @@ export class AgentSession {
 				const remaining: Record<string, ModelSelectorValue> = { ...overrides };
 				for (const role of installedRoles) delete remaining[role];
 				if (clearDefault) delete remaining.default;
+				for (const [role, value] of Object.entries(remaining)) {
+					if (this.#runtimeRoleMatchesDurable(path, role, value)) delete remaining[role];
+				}
 				if (Object.keys(remaining).length > 0) this.settings.override(path, remaining);
 				else this.settings.clearOverride(path);
 			};
@@ -28390,13 +28491,18 @@ export class AgentSession {
 	 * SDK `config.patch` and other host mutations serialize against synthetic
 	 * profile activation and default-model selection.
 	 */
-	async withSdkControlMutation<T>(body: () => Promise<T>): Promise<T> {
+	async withSdkControlMutation<T>(body: () => Promise<T>, options?: { signal?: AbortSignal }): Promise<T> {
+		const signal = options?.signal;
 		// Waiting while selection owns admission deadlocks with a scheduled
 		// continuation queued behind it. Wait before acquiring the mutation lease.
-		await this.waitForIdle();
-		return this.#withSessionAdmission("selection", async () => {
-			return await body();
-		});
+		await awaitPromptInvocationPreflight(this.waitForIdle(), signal);
+		return this.#withSessionAdmission(
+			"selection",
+			async () => {
+				return await body();
+			},
+			signal,
+		);
 	}
 
 	/** Return the persisted configured fallback selectors for a model role. */
@@ -29165,6 +29271,95 @@ export class AgentSession {
 			return false;
 		}
 	}
+
+	/**
+	 * Bind a model for automatic startup without recording a user selection.
+	 * Preserves durable/session profile ownership, the configured fallback chain,
+	 * and the session transcript; only live model and thinking state change.
+	 *
+	 * This is a server-side one-shot startup authority: it only applies to an
+	 * unselected session before any prompt, only once per session, and only to the
+	 * configured default role filtered through `enabledModels`.
+	 */
+	async bindStartupModelForControl(
+		model: Model,
+		expectedSessionId: string = this.sessionId,
+		thinkingLevel?: ThinkingLevel,
+		options?: { signal?: AbortSignal; deadline?: number },
+	): Promise<boolean> {
+		if (expectedSessionId !== this.sessionId) return false;
+		if (this.#startupModelBindConsumedSessionId === expectedSessionId) return false;
+		if (!this.#startupModelBindPhaseOpen()) return false;
+		const deadline = options?.deadline;
+		if (options?.signal?.aborted || (deadline !== undefined && Date.now() >= deadline)) return false;
+		const timeoutSignal =
+			deadline === undefined ? undefined : AbortSignal.timeout(Math.max(1, deadline - Date.now()));
+		const signal =
+			options?.signal && timeoutSignal
+				? AbortSignal.any([options.signal, timeoutSignal])
+				: (options?.signal ?? timeoutSignal);
+		const attempt = ++this.#startupModelBindAttempt;
+		// Consume synchronously so concurrent requests cannot both use the one-shot
+		// startup authorization while async validation is pending.
+		this.#startupModelBindConsumedSessionId = expectedSessionId;
+		let committed = false;
+		try {
+			this.#assertRecoveryPublicationSafe();
+			const allowedModels = resolveAllowedModelsSync(
+				this.#modelRegistry,
+				this.settings,
+				{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+				this.credentialSessionId,
+			);
+			if (signal?.aborted || (deadline !== undefined && Date.now() >= deadline)) return false;
+			if (!allowedModels.some(candidate => modelsAreEqual(candidate, model))) {
+				logger.warn("session: startup model binding refused for model outside enabledModels");
+				return false;
+			}
+			const configuredDefault = this.#resolveRoleModelFull("default", allowedModels, undefined);
+			if (!configuredDefault.model || !modelsAreEqual(configuredDefault.model, model)) {
+				logger.warn("session: startup model binding refused for non-default model");
+				return false;
+			}
+			const apiKey = await untilAborted(
+				signal,
+				this.#modelRegistry.getApiKey(model, this.credentialSessionId, signal ? { signal } : undefined),
+			);
+			if (!apiKey || expectedSessionId !== this.sessionId) return false;
+			if (signal?.aborted || (deadline !== undefined && Date.now() >= deadline)) return false;
+			if (!this.#startupModelBindPhaseOpen()) return false;
+			const previousEditMode = this.#resolveActiveEditMode();
+			this.#btwPrefixLedger.clear();
+			this.#setModelAuthoritatively(model, "startup-override");
+			committed = true;
+			const requestedLevel = thinkingLevel === ThinkingLevel.Inherit ? undefined : thinkingLevel;
+			const effectiveLevel = requestedLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel;
+			if (effectiveLevel !== undefined) {
+				this.#applyThinkingLevel(effectiveLevel, false, false, undefined, false);
+			}
+			await this.#syncEditToolModeAfterModelChange(previousEditMode);
+			return expectedSessionId === this.sessionId;
+		} catch {
+			logger.warn("session: startup model binding failed");
+			return false;
+		} finally {
+			if (
+				!committed &&
+				this.#startupModelBindConsumedSessionId === expectedSessionId &&
+				this.#startupModelBindAttempt === attempt
+			)
+				this.#startupModelBindConsumedSessionId = undefined;
+		}
+	}
+
+	#startupModelBindPhaseOpen(): boolean {
+		return (
+			this.model === undefined &&
+			this.agent.state.messages.length === 0 &&
+			!this.hasPromptAdmission &&
+			!this.isStreaming
+		);
+	}
 	async setDefaultModelSelection(
 		model: Model,
 		thinkingLevel: ThinkingLevel | undefined,
@@ -29639,7 +29834,7 @@ export class AgentSession {
 	}
 
 	/**
-	 * Get all available models with valid API keys.
+	 * Get available models with valid API keys.
 	 */
 	getAvailableModels(): Model[] {
 		return this.#modelRegistry.getAvailable(this.credentialSessionId);
@@ -29679,6 +29874,7 @@ export class AgentSession {
 		persist: boolean,
 		operatorIntent: boolean,
 		onApplied?: (mutationRevision: number) => void,
+		recordTranscript: boolean = true,
 	): void {
 		this.#assertRecoveryPublicationSafe();
 		this.#btwPrefixLedger.clear();
@@ -29701,7 +29897,7 @@ export class AgentSession {
 		}
 
 		if (isChanging) {
-			this.sessionManager.appendThinkingLevelChange(effectiveLevel, operatorIntent);
+			if (recordTranscript) this.sessionManager.appendThinkingLevelChange(effectiveLevel, operatorIntent);
 			this.#emit({ type: "thinking_level_changed", thinkingLevel: effectiveLevel });
 		}
 	}
