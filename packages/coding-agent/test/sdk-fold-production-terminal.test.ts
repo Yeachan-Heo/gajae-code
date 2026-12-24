@@ -309,7 +309,12 @@ describe("SDK production ACP fold path", () => {
 		return { entered: entered.promise, release: () => admission.resolve({ status: "none" }) };
 	}
 
-	function expectSingleDelivery(session: AgentSession, context: unknown, payloads: readonly string[], jobRuns?: string[][]) {
+	function expectSingleDelivery(
+		session: AgentSession,
+		context: unknown,
+		payloads: readonly string[],
+		jobRuns?: string[][],
+	) {
 		const entries = deliveryEntries(session);
 		const transcript = JSON.stringify(entries.map(entry => entry.content));
 		const messages = JSON.stringify(context);
