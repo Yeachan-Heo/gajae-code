@@ -510,14 +510,26 @@ export async function openLifecycleSessionManager(
 ): Promise<{ parsed: ParsedArgs; sessionManager: SessionManager | undefined }> {
 	if ("body" in request && request.body !== undefined)
 		throw new Error("Lifecycle launch body is unsupported; use session.revise for prompt edits.");
+	const loadHostStorage = async () => {
+		const loading = loadHostSessionStorage(undefined, {
+			...(request.hostSessionStorageModule ? { brokerVerifiedModule: request.hostSessionStorageModule } : {}),
+			failOnRejected: true,
+		});
+		return loading ? await loading : undefined;
+	};
 	// Refused here, before lifecycleArgs or Settings.loadForScope read anything the confined
 	// root's project files (`.env`, project settings) could shape: a bounded, read-only peek
 	// at the transcript header is the only cost of catching a confined resume/fork target
-	// this early. The post-open backstop below stays as the authoritative check.
+	// this early. A host-store resume checks that store's authoritative transcript rather
+	// than a stale filesystem file that may share the path. The post-open backstop below
+	// stays as the authoritative check.
 	if (request.operation === "session.resume" || request.operation === "session.fork") {
 		const transcriptPath = request.operation === "session.resume" ? request.sessionPath : request.sourceSessionPath;
-		if (transcriptPath && (await SessionManager.isConfinedTranscriptHeader(transcriptPath)))
-			throw new Error(CONFINE_LIFECYCLE_HOST_ERROR);
+		if (transcriptPath) {
+			const hostStorage = request.operation === "session.resume" ? await loadHostStorage() : undefined;
+			if (await SessionManager.isConfinedTranscriptHeader(transcriptPath, hostStorage))
+				throw new Error(CONFINE_LIFECYCLE_HOST_ERROR);
+		}
 	}
 	const parsed = await lifecycleArgs(request, cwd, agentDir);
 	const lifecycleSettings = await Settings.loadForScope({ cwd, agentDir });
@@ -539,13 +551,6 @@ export async function openLifecycleSessionManager(
 		) {
 			throw new Error(`Ephemeral sessions cannot be created via ${request.operation} operations.`);
 		}
-		const loadHostStorage = async () => {
-			const loading = loadHostSessionStorage(undefined, {
-				...(request.hostSessionStorageModule ? { brokerVerifiedModule: request.hostSessionStorageModule } : {}),
-				failOnRejected: true,
-			});
-			return loading ? await loading : undefined;
-		};
 		if (request.operation === "session.create") {
 			if (request.ephemeral === true) {
 				// Ephemeral sessions keep transcripts in memory only

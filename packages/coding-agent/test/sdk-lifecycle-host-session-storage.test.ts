@@ -9,7 +9,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { HOST_SESSION_STORAGE_MODULE_REJECTED_ENV } from "@gajae-code/utils/env";
-import { openLifecycleSessionManager } from "../src/commands/sdk";
+import { CONFINE_LIFECYCLE_HOST_ERROR, openLifecycleSessionManager } from "../src/commands/sdk";
 import {
 	deriveLifecycleDeadlines,
 	type SessionLifecycleLaunchRequest,
@@ -138,6 +138,81 @@ describe("lifecycle host with a host-supplied session store", () => {
 		} finally {
 			await resumed.sessionManager.close();
 		}
+	});
+
+	it("resumes through the host store when a stale confined file shares the transcript path", async () => {
+		const agentDir = path.join(root, "agent");
+		const created = await openLifecycleSessionManager(request("session.create"), root, agentDir);
+		const manager = created.sessionManager;
+		if (!manager) throw new Error("Expected the host store to produce a session manager");
+		manager.appendMessage({ role: "user", content: "host transcript wins", timestamp: Date.now() });
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const sessionFile = manager.getSessionFile();
+		const sessionId = manager.getSessionId();
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+		await manager.close();
+		expect(store().existsSync(sessionFile)).toBe(true);
+
+		await fs.mkdir(path.dirname(sessionFile), { recursive: true });
+		await fs.writeFile(
+			sessionFile,
+			`${JSON.stringify({
+				type: "session",
+				version: 6,
+				id: "stale-confined",
+				timestamp: new Date().toISOString(),
+				cwd: root,
+				filesystemScope: "cwd",
+			})}\n`,
+		);
+		expect(await SessionManager.isConfinedTranscriptHeader(sessionFile)).toBe(true);
+
+		const sessionIdentity = await admittedIdentity(sessionFile);
+		store().readPaths.clear();
+		const resumed = await openLifecycleSessionManager(
+			request("session.resume", { sessionId, sessionPath: sessionFile, sessionIdentity }),
+			root,
+			agentDir,
+		);
+		if (!resumed.sessionManager) throw new Error("Expected resume to open through the host store");
+		try {
+			expect(store().readPaths.has(sessionFile)).toBe(true);
+			expect(JSON.stringify(resumed.sessionManager.getEntries())).toContain("host transcript wins");
+		} finally {
+			await resumed.sessionManager.close();
+		}
+	});
+
+	it("refuses a confined transcript stored in the host store", async () => {
+		const agentDir = path.join(root, "agent");
+		const created = await openLifecycleSessionManager(request("session.create"), root, agentDir);
+		const manager = created.sessionManager;
+		if (!manager) throw new Error("Expected the host store to produce a session manager");
+		await manager.ensureOnDisk();
+		const sessionFile = manager.getSessionFile();
+		const sessionId = manager.getSessionId();
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+		await manager.close();
+
+		store().writeTextSync(
+			sessionFile,
+			`${JSON.stringify({
+				type: "session",
+				version: 6,
+				id: sessionId,
+				timestamp: new Date().toISOString(),
+				cwd: root,
+				filesystemScope: "cwd",
+			})}\n`,
+		);
+		await expect(
+			openLifecycleSessionManager(
+				request("session.resume", { sessionId, sessionPath: sessionFile }),
+				root,
+				agentDir,
+			),
+		).rejects.toThrow(CONFINE_LIFECYCLE_HOST_ERROR);
 	});
 
 	it("refuses non-ephemeral creation when a configured module was scrubbed, without selecting file storage", async () => {

@@ -6855,8 +6855,11 @@ async function launchInput(
 		if ("ok" in saved) return saved;
 		// Read-only, bounded header peek: refuses a confined target before a host is spawned
 		// with its cwd in the confined root, so the root's project settings and `.env` are
-		// never read by an unsandboxed process for it.
-		if (await SessionManager.isConfinedTranscriptHeader(saved.path))
+		// never read by an unsandboxed process for it. With a host-supplied store, that store
+		// is the authority: a stale filesystem file at the same path must not veto resume.
+		const hostStorageLoading = loadHostSessionStorage(undefined, { failOnRejected: true });
+		const transcriptStorage = hostStorageLoading ? await hostStorageLoading : undefined;
+		if (await SessionManager.isConfinedTranscriptHeader(saved.path, transcriptStorage))
 			return fail("confined_host_refused", CONFINE_LIFECYCLE_HOST_ERROR);
 		return {
 			id: requested,

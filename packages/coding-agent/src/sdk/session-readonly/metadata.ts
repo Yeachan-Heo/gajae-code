@@ -70,6 +70,19 @@ const SESSION_LIST_HEADER_MAX_BYTES = 64 * 1024;
 const SESSION_LIST_TRAILING_PATCH_BYTES = 64 * 1024;
 const SESSION_LIST_PARALLEL_THRESHOLD = 64;
 const SESSION_LIST_MAX_WORKERS = 16;
+/**
+ * Whether storage reads the same paths through the filesystem class directly. A host store can
+ * extend FileSessionReader for the filesystem backend while overloading its methods for another
+ * namespace; method identity keeps those overloads authoritative instead of bypassing them.
+ */
+function usesFilesystemDirectReads(storage: SessionStorageReader): boolean {
+	return (
+		storage instanceof FileSessionReader &&
+		storage.readTextPrefix === FileSessionReader.prototype.readTextPrefix &&
+		storage.statSync === FileSessionReader.prototype.statSync
+	);
+}
+
 const sessionListPrefixDecoder = new TextDecoder("utf-8", { fatal: false });
 
 export async function readSessionListPrefix(
@@ -77,7 +90,7 @@ export async function readSessionListPrefix(
 	storage: SessionStorageReader,
 	buffer: Buffer,
 ): Promise<string> {
-	if (!(storage instanceof FileSessionReader)) {
+	if (!usesFilesystemDirectReads(storage)) {
 		return storage.readTextPrefix(file, buffer.byteLength);
 	}
 
@@ -161,7 +174,7 @@ export async function readSessionListTrailingPatches(
 	storage: SessionStorageReader,
 	includeStarred: boolean,
 ): Promise<HeaderPatchRecord["patch"][]> {
-	if (!(storage instanceof FileSessionReader)) {
+	if (!usesFilesystemDirectReads(storage)) {
 		const size = storage.statSync(file).size;
 		if (size <= SESSION_LIST_PREFIX_BYTES) return [];
 		const readRangeSync = storage.readRangeSync?.bind(storage);

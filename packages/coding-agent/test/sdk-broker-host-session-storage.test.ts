@@ -4,7 +4,7 @@
  * cannot see it), launch a real session host that resumes from it, and refuse when the
  * configured store cannot load. No transcript exists under the managed sessions directory.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -139,6 +139,36 @@ describe("broker session.resume with a host-supplied session store", () => {
 		// Stop the resumed host so Windows releases its handles on the workspace before cleanup.
 		expect((await broker.handleRequest("session.close", { sessionId }, "vault-resume-close")).ok).toBe(true);
 	}, 90_000);
+
+	it("admits a host-store resume when a stale confined file shares the transcript path", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { sessionId, sessionPath } = await saveThroughStore(root, agentDir, "host transcript wins");
+		await fs.mkdir(path.dirname(sessionPath), { recursive: true });
+		await fs.writeFile(
+			sessionPath,
+			`${JSON.stringify({
+				type: "session",
+				version: 6,
+				id: "stale-confined",
+				timestamp: new Date().toISOString(),
+				cwd: root,
+				filesystemScope: "cwd",
+			})}\n`,
+		);
+		expect(await SessionManager.isConfinedTranscriptHeader(sessionPath)).toBe(true);
+		expect(await SessionManager.isConfinedTranscriptHeader(sessionPath, createSessionStorage())).toBe(false);
+		const resolver = vi.fn(() => {
+			throw new Error("synthetic spawn stop");
+		});
+		setLifecycleCommandResolverForTest(broker, resolver);
+		const response = await broker.handleRequest(
+			"session.resume",
+			{ cwd: root, sessionId, sessionPath },
+			"stale-confined-file-resume",
+		);
+		expect(response).toMatchObject({ ok: false, error: { code: "spawn_failed" } });
+		expect(resolver).toHaveBeenCalled();
+	}, 15_000);
 
 	it("keeps a broker-verified store when the target project's dotenv declares the same or dynamic module", async () => {
 		const { root, agentDir, broker } = await fixture(vaultModule);

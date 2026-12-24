@@ -141,9 +141,11 @@ import {
 	resolveManagedScope,
 } from "../sdk/session-readonly/scope";
 import {
+	FileSessionReader,
 	type ResumeSessionIdentity,
 	SESSION_RANGE_READ_MAX_BYTES,
 	type SessionStorageRangeSnapshot,
+	type SessionStorageReader,
 	type SessionStorageSnapshot,
 	type SessionStorageStat,
 } from "../sdk/session-readonly/storage";
@@ -27161,8 +27163,11 @@ export class SessionManager {
 	 * the session listing reads: no capture, claim, or full read. A fast refusal ahead of work
 	 * a confined target must not reach; the manager opened afterwards stays authoritative.
 	 */
-	static async isConfinedTranscriptHeader(filePath: string): Promise<boolean> {
-		const [listed] = await readSessionMetadata([filePath]).catch(() => []);
+	static async isConfinedTranscriptHeader(
+		filePath: string,
+		storage: SessionStorageReader = new FileSessionReader(),
+	): Promise<boolean> {
+		const [listed] = await readSessionMetadata([filePath], storage).catch(() => []);
 		return listed !== undefined && sessionMatchesConfinement(listed, true);
 	}
 
