@@ -11406,12 +11406,18 @@ export class AgentSession {
 
 		// Check auto-retry and auto-compaction after agent completes
 		if (event.type === "agent_end") {
-			if (this.#activeHeldAwaitedTurn && this.isAwaitingJobs) this.#deferHeldAwaitedResults = true;
-			this.#activeHeldAwaitedTurn = false;
-			if (this.#awaitedJobs.ready) {
-				this.#schedulePostPromptTask(() => this.#deliverAwaitedJobs(), {
-					excludeFromPostPromptRecovery: true,
-				});
+			// A maintenance checkpoint is not the end of the turn: the resumed run keeps its hold, and
+			// its real end releases it and delivers the results.
+			const resumesAfterMaintenance =
+				event.stopReason === "maintenance" && isContinuingMidRunMaintenanceOutcome(event.maintenanceOutcome);
+			if (!resumesAfterMaintenance) {
+				if (this.#activeHeldAwaitedTurn && this.isAwaitingJobs) this.#deferHeldAwaitedResults = true;
+				this.#activeHeldAwaitedTurn = false;
+				if (this.#awaitedJobs.ready) {
+					this.#schedulePostPromptTask(() => this.#deliverAwaitedJobs(), {
+						excludeFromPostPromptRecovery: true,
+					});
+				}
 			}
 			// Cooperative mid-run maintenance interruption (issue #2035). The loop
 			// ended the run losslessly after #runMidRunMaintenance did prune/
@@ -11423,8 +11429,11 @@ export class AgentSession {
 			// generation guard drops a successful continuation if a newer prompt/abort
 			// has moved the run on.
 			if (event.stopReason === "maintenance") {
-				if (isContinuingMidRunMaintenanceOutcome(event.maintenanceOutcome)) {
+				if (resumesAfterMaintenance) {
 					this.#lastAssistantMessage = undefined;
+					// The checkpoint left the logical run open for this continuation alone. If it does not
+					// start, nothing else ends the run, so end it here.
+					const logicalRunId = this.agent.currentManagedLogicalRunId;
 					if (
 						!maintenanceWasDisposed &&
 						!this.#isDisposed &&
@@ -11437,7 +11446,11 @@ export class AgentSession {
 							resourceRunId: activePromptHandle,
 							maintenanceContinuation: true,
 							sdkOwnership: terminalSdkOwnership,
+							onSkip: () => this.#endUnresumedMaintenanceRun(logicalRunId),
+							onError: error => this.#endUnresumedMaintenanceRun(logicalRunId, error),
 						});
+					} else {
+						this.#endUnresumedMaintenanceRun(logicalRunId);
 					}
 					return;
 				}
@@ -12069,6 +12082,12 @@ export class AgentSession {
 		remoteInput?: boolean;
 		/** Disable managed fallback retries for this continuation (used for terminal server-initiated turns). */
 		disableManagedFallback?: boolean;
+		/**
+		 * Drop this continuation while the session waits for an awaited job. Only for reminders the
+		 * session adds after a finished turn: the job's result starts the next turn. A continuation
+		 * that resumes unfinished work must never set this, because the job may be unrelated.
+		 */
+		parkWhileAwaitingJobs?: boolean;
 	}): Promise<void> {
 		this.#agentContinueScheduleCount++;
 		const continuationAdmission = this.#captureScheduledContinuationAdmission();
@@ -12143,7 +12162,7 @@ export class AgentSession {
 							"prompt",
 							async () => {
 								const canContinue = (): boolean => {
-									if (this.isAwaitingJobs && !options?.continueQueuedOnly) {
+									if (options?.parkWhileAwaitingJobs && this.isAwaitingJobs) {
 										skip("queue_drained");
 										return false;
 									}
@@ -12394,6 +12413,8 @@ export class AgentSession {
 							},
 						);
 					} catch (error) {
+						// Admission or the turn barrier refused before the attempt could settle its own lease.
+						settleLease();
 						if (scheduledSignal.aborted) skip("aborted_signal");
 						else fail(error);
 					}
@@ -12412,6 +12433,45 @@ export class AgentSession {
 		};
 		return scheduleAttempt();
 	}
+	/**
+	 * End a logical run whose maintenance continuation did not start. A no-op once a continuation, a
+	 * newer prompt or an abort has taken or ended that run.
+	 */
+	#endUnresumedMaintenanceRun(logicalRunId: AttemptRunHandle["logicalRunId"] | undefined, error?: unknown): void {
+		if (logicalRunId === undefined || this.agent.currentManagedLogicalRunId !== logicalRunId) return;
+		if (this.agent.state.isStreaming) return;
+		if (error === undefined) {
+			this.agent.requestRunTerminal(logicalRunId, { stopReason: "cancelled" });
+			return;
+		}
+		const lastAssistant = this.agent.state.messages.findLast(
+			(message): message is AssistantMessage => message.role === "assistant",
+		);
+		const reason = error instanceof Error ? error.message : String(error);
+		this.agent.requestRunTerminal(logicalRunId, {
+			stopReason: "error",
+			messages: lastAssistant
+				? [
+						{
+							...this.#managedFallbackExhaustionMessage(
+								lastAssistant,
+								`The turn could not resume after context maintenance: ${reason}`,
+							),
+							// No request was made, so the copied response's usage must not be counted again.
+							usage: {
+								input: 0,
+								output: 0,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 0,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+						},
+					]
+				: [],
+		});
+	}
+
 	#logCompactionContinuationSkipped(
 		source: "auto_continue_prompt" | "queued_continue" | "overflow_retry",
 		reason: string,
@@ -22741,8 +22801,20 @@ export class AgentSession {
 		if (this.isBashRunning) return false;
 		if (this.isEvalRunning) return false;
 		if (this.isRetrying) return false;
+		return this.#hasFinishedTurnTail();
+	}
+	/**
+	 * The transcript ends where a turn stopped by itself. A turn that paused for an awaited job ends
+	 * on the launching tool result; input queued then has no later turn to wait for but the job's.
+	 */
+	#hasFinishedTurnTail(): boolean {
 		const last = getPersistedContinuationTail(this.agent.state.messages, this.#isCleanupWarning);
-		return last?.role === "assistant" || last?.role === "bashExecution" || last?.role === "pythonExecution";
+		return (
+			last?.role === "assistant" ||
+			last?.role === "bashExecution" ||
+			last?.role === "pythonExecution" ||
+			(last?.role === "toolResult" && this.isAwaitingJobs)
+		);
 	}
 	#scheduleQueuedFollowUpContinuation(ownsQueuedMessage: (() => boolean) | undefined = undefined): void {
 		if (
@@ -22791,8 +22863,7 @@ export class AgentSession {
 		if (this.#sessionTransitionKind !== undefined || this.#handoffTransitionActive) return false;
 		if (this.agent.state.isStreaming) return false;
 		if (this.isRetrying) return false;
-		const last = getPersistedContinuationTail(this.agent.state.messages, this.#isCleanupWarning);
-		return last?.role === "assistant" || last?.role === "bashExecution" || last?.role === "pythonExecution";
+		return this.#hasFinishedTurnTail();
 	}
 
 	#finalizeAbortUnwindSteerBatch(): void {
@@ -32107,7 +32178,7 @@ export class AgentSession {
 			attribution: "agent",
 			timestamp: Date.now(),
 		});
-		this.#scheduleAgentContinue({ generation: this.#promptGeneration });
+		this.#scheduleAgentContinue({ generation: this.#promptGeneration, parkWhileAwaitingJobs: true });
 		return true;
 	}
 
@@ -32281,7 +32352,7 @@ export class AgentSession {
 			attribution: "agent",
 			timestamp: Date.now(),
 		});
-		this.#scheduleAgentContinue({ generation: this.#promptGeneration });
+		this.#scheduleAgentContinue({ generation: this.#promptGeneration, parkWhileAwaitingJobs: true });
 		return true;
 	}
 	#claimDeepInterviewUserIntent(): number {
@@ -32375,6 +32446,7 @@ export class AgentSession {
 			this.#scheduleAgentContinue({
 				generation: agentEndGeneration,
 				skipCompactionCheck: true,
+				parkWhileAwaitingJobs: true,
 				shouldContinue: () => ownerEpoch === this.#deepInterviewUserIntentEpoch && canAsk(),
 			});
 			return "continued";
@@ -32490,6 +32562,7 @@ export class AgentSession {
 			skipCompactionCheck: true,
 			suppressPredecessorAgentEnd: true,
 			disableManagedFallback: true,
+			parkWhileAwaitingJobs: true,
 		});
 	}
 
