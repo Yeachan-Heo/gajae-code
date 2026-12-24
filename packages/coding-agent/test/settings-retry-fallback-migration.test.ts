@@ -131,6 +131,63 @@ describe("retry.fallbackChains migration", () => {
 		expect(settings.get("retry.fallbackRevertPolicy")).toBe("never");
 	});
 
+	test("preserves an explicit project retry.fallbackRevertPolicy across a runtime global-tail removal", async () => {
+		await writeGlobal({
+			modelRoles: { default: "global/head" },
+			retry: { fallbackChains: { default: ["global/tail"] } },
+		});
+		await fs.mkdir(path.join(root, ".cursor"), { recursive: true });
+		await Bun.write(
+			path.join(root, ".cursor", "settings.json"),
+			JSON.stringify({
+				modelRoles: { default: "project/head" },
+				retry: { fallbackRevertPolicy: "never" },
+			}),
+		);
+
+		const settings = await Settings.init({ agentDir: root, cwd: root });
+		expect(settings.getModelRole("default")).toEqual(["project/head", "global/tail"]);
+		expect(settings.get("retry.fallbackRevertPolicy")).toBe("never");
+
+		await settings.commitAtomicBatchWithCurrent(async () => [
+			{ path: "modelRoles", op: "set", value: { default: "global/new" } },
+		]);
+		const durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({ default: "global/new" });
+		expect(durable.retry).toBeUndefined();
+		expect(settings.getModelRole("default")).toEqual(["project/head", "global/tail"]);
+		expect(settings.get("retry.fallbackRevertPolicy")).toBe("never");
+	});
+
+	test("preserves an explicit override retry.fallbackRevertPolicy while the migrated chain stays active", async () => {
+		await writeGlobal({
+			modelRoles: { default: "global/head" },
+			retry: { fallbackChains: { default: ["global/tail"] } },
+		});
+		await fs.mkdir(path.join(root, ".cursor"), { recursive: true });
+		await Bun.write(
+			path.join(root, ".cursor", "settings.json"),
+			JSON.stringify({ modelRoles: { default: "project/head" } }),
+		);
+
+		const settings = await Settings.init({
+			agentDir: root,
+			cwd: root,
+			overrides: { "retry.fallbackRevertPolicy": "never" },
+		});
+		expect(settings.getModelRole("default")).toEqual(["project/head", "global/tail"]);
+		expect(settings.get("retry.fallbackRevertPolicy")).toBe("never");
+
+		await settings.commitAtomicBatchWithCurrent(async () => [
+			{ path: "modelRoles", op: "set", value: { default: "global/new" } },
+		]);
+		const durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({ default: "global/new" });
+		expect(durable.retry).toBeUndefined();
+		expect(settings.getModelRole("default")).toEqual(["project/head", "global/tail"]);
+		expect(settings.get("retry.fallbackRevertPolicy")).toBe("never");
+	});
+
 	test("clears retry.fallbackRevertPolicy when no active migrated chain depends on it", async () => {
 		await writeGlobal({
 			modelRoles: { default: "global/head" },

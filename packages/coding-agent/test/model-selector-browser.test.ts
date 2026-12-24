@@ -206,6 +206,13 @@ test("compact Roles layout keeps the primary footer keymap visible", async () =>
 	expect(rendered).toContain("Enter pick · F2 presets · Esc cancel · ↑↓ move · Type to search all");
 });
 
+test("narrow compact Roles layout keeps the complete wrapped primary keymap visible", async () => {
+	const b = await browser(false, false, 0, 14, 60);
+	const rendered = b.render(60);
+	expect(rendered).toContain("Enter pick · F2 presets · Esc cancel · ↑↓ move");
+	expect(rendered).toContain("Type to search all");
+});
+
 test("Roles opens the exact executor assignment and applies once without a second target menu", async () => {
 	const b = await browser(false);
 	expect(b.render()).toMatch(/Roles[\s\S]*All models/);

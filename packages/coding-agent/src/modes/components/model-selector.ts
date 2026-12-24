@@ -1845,8 +1845,13 @@ export class ModelSelectorComponent extends Container {
 				theme.fg("dim", truncateToWidth("Image: skip unavailable models only; no retry on request failure", width)),
 			);
 		}
-		const hintLines = this.#browseFocused ? [] : this.#renderRoleHintLines(width, image);
-		const hintReserve = Math.min(hintLines.length, Math.max(0, paneHeight - 1 - tail.length - 3));
+		const hintSections = this.#browseFocused
+			? { advanced: [], primary: [] }
+			: this.#renderRoleHintLines(width, image);
+		const hintCount = hintSections.advanced.length + hintSections.primary.length;
+		const maxHintLines = Math.max(0, paneHeight - 1 - tail.length - 1);
+		const preferredHintReserve = Math.min(hintCount, Math.max(0, paneHeight - 1 - tail.length - 3));
+		const hintReserve = Math.max(preferredHintReserve, Math.min(hintSections.primary.length, maxHintLines));
 		const rowsBudget = Math.max(1, paneHeight - 1 - tail.length - hintReserve);
 		let visibleRows = Math.min(rows.length, rowsBudget);
 		let indicator = "";
@@ -1866,9 +1871,19 @@ export class ModelSelectorComponent extends Container {
 		}
 		if (indicator) lines.push(indicator);
 		lines.push(...tail);
-		// Keep the primary keymap (last lines) when the pane is too short for all hints.
+		// Keep the entire primary keymap visible before any advanced hints; only
+		// clip it when the pane cannot even hold the primary keymap with one row.
 		const availableHintLines = Math.max(0, paneHeight - lines.length);
-		const visibleHintLines = hintLines.slice(Math.max(0, hintLines.length - availableHintLines));
+		let visibleHintLines: string[];
+		if (availableHintLines >= hintSections.primary.length) {
+			const advancedBudget = availableHintLines - hintSections.primary.length;
+			visibleHintLines = [
+				...hintSections.advanced.slice(Math.max(0, hintSections.advanced.length - advancedBudget)),
+				...hintSections.primary,
+			];
+		} else {
+			visibleHintLines = hintSections.primary.slice(0, availableHintLines);
+		}
 		return this.#padPaneLines(lines, paneHeight, width, visibleHintLines);
 	}
 
@@ -1894,7 +1909,7 @@ export class ModelSelectorComponent extends Container {
 		return truncateToWidth(`${gutter}${badge}${pad}${label}`, width);
 	}
 
-	#renderRoleHintLines(width: number, image: boolean): string[] {
+	#renderRoleHintLines(width: number, image: boolean): { advanced: string[]; primary: string[] } {
 		const advanced = [
 			...(this.#wideBrowser ? ["← Browse", "Tab/Shift+Tab next/prev"] : ["←/→ category", "Tab next category"]),
 			image ? "f add alternative" : "f add retry",
@@ -1906,7 +1921,10 @@ export class ModelSelectorComponent extends Container {
 			"n new role",
 		];
 		const primary = ["Enter pick", "F2 presets", "Esc cancel", "↑↓ move", "Type to search all"];
-		return [...this.#wrapHintText(advanced.join(" · "), width), ...this.#wrapHintText(primary.join(" · "), width)];
+		return {
+			advanced: this.#wrapHintText(advanced.join(" · "), width),
+			primary: this.#wrapHintText(primary.join(" · "), width),
+		};
 	}
 
 	#wrapHintText(text: string, width: number): string[] {
