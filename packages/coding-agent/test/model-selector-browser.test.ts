@@ -200,6 +200,12 @@ test("Roles keeps the Scopes sidebar, Auto wording, and mock footer keymap", asy
 	expect(b.lines(110).at(-2)).toContain("Enter pick · F2 presets · Esc cancel · ↑↓ move · Type to search all");
 });
 
+test("compact Roles layout keeps the primary footer keymap visible", async () => {
+	const b = await browser(false, false, 0, 15, 110);
+	const rendered = b.render(110);
+	expect(rendered).toContain("Enter pick · F2 presets · Esc cancel · ↑↓ move · Type to search all");
+});
+
 test("Roles opens the exact executor assignment and applies once without a second target menu", async () => {
 	const b = await browser(false);
 	expect(b.render()).toMatch(/Roles[\s\S]*All models/);

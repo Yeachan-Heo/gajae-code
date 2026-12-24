@@ -1866,7 +1866,10 @@ export class ModelSelectorComponent extends Container {
 		}
 		if (indicator) lines.push(indicator);
 		lines.push(...tail);
-		return this.#padPaneLines(lines, paneHeight, width, hintLines);
+		// Keep the primary keymap (last lines) when the pane is too short for all hints.
+		const availableHintLines = Math.max(0, paneHeight - lines.length);
+		const visibleHintLines = hintLines.slice(Math.max(0, hintLines.length - availableHintLines));
+		return this.#padPaneLines(lines, paneHeight, width, visibleHintLines);
 	}
 
 	#renderRoleRow({ role, index }: ModelRoleRow, selected: boolean, width: number): string {

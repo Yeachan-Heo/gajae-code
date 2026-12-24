@@ -693,9 +693,25 @@ function legacyFallbackChains(value: unknown): Record<string, unknown> {
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
+function activeRoleDependsOnLegacyTail(
+	activeModelRoles: Readonly<Record<string, ModelSelectorValue>>,
+	removedTails: ReadonlyMap<string, string[]>,
+): boolean {
+	for (const [role, tails] of removedTails) {
+		if (tails.length === 0) continue;
+		const active = selectorChain(activeModelRoles[role]);
+		if (tails.some(tail => active.includes(tail))) return true;
+	}
+	return false;
+}
+
 // A project override can leave a global tail pending migration. A replacement
 // chain owns its entire value, even after that override disappears.
-function reconcileLegacyRoleTails(current: RawSettings, patches: AtomicYamlPatch[]): void {
+function reconcileLegacyRoleTails(
+	current: RawSettings,
+	patches: AtomicYamlPatch[],
+	activeModelRoles: Readonly<Record<string, ModelSelectorValue>>,
+): void {
 	const roles = patches.find(patch => patch.path === "modelRoles");
 	if (roles?.op !== "set") return;
 	const tails = legacyFallbackChains(getByPath(current, ["retry", "fallbackChains"]));
@@ -705,22 +721,33 @@ function reconcileLegacyRoleTails(current: RawSettings, patches: AtomicYamlPatch
 	const changed = Object.keys(tails).filter(name => !util.isDeepStrictEqual(before?.[name], after[name]));
 	if (!changed.length) return;
 	const remaining = { ...tails };
-	for (const name of changed) delete remaining[name];
+	const removedTails = new Map<string, string[]>();
+	for (const name of changed) {
+		removedTails.set(name, selectorChain(tails[name]));
+		delete remaining[name];
+	}
 	if (Object.keys(remaining).length > 0) {
 		patches.push({ path: "retry.fallbackChains", op: "set", value: remaining });
 		return;
 	}
 	// The last legacy tail is gone, so retry.fallbackChains has no remaining
-	// owner. Match startup normalization by dropping retry.fallbackRevertPolicy
-	// too; leaving it behind makes the live process diverge from a reload.
+	// owner. Drop retry.fallbackRevertPolicy too unless the live effective role
+	// chain still depends on that tail; startup normalization would clear it on
+	// reload, but the active in-memory chain needs the explicit policy until then.
 	const retry = rawSettingsRecord(getByPath(current, ["retry"])) ?? {};
 	const retryKeys = Object.keys(retry);
-	if (retryKeys.length > 0 && retryKeys.every(key => key === "fallbackChains" || key === "fallbackRevertPolicy")) {
+	const hasPolicy = getByPath(current, ["retry", "fallbackRevertPolicy"]) !== undefined;
+	const preservePolicy = hasPolicy && activeRoleDependsOnLegacyTail(activeModelRoles, removedTails);
+	if (
+		!preservePolicy &&
+		retryKeys.length > 0 &&
+		retryKeys.every(key => key === "fallbackChains" || key === "fallbackRevertPolicy")
+	) {
 		patches.push({ path: "retry", op: "unset" });
 		return;
 	}
 	patches.push({ path: "retry.fallbackChains", op: "unset" });
-	if (getByPath(current, ["retry", "fallbackRevertPolicy"]) !== undefined) {
+	if (hasPolicy && !preservePolicy) {
 		patches.push({ path: "retry.fallbackRevertPolicy", op: "unset" });
 	}
 }
@@ -2021,7 +2048,11 @@ export class Settings implements NotificationSettingsReader {
 				)
 					throw changedWhilePreparing();
 				const durablePatches: AtomicYamlPatch[] = this.#appendRoleWriteGenerationPatches(current, patches);
-				reconcileLegacyRoleTails(current, durablePatches);
+				reconcileLegacyRoleTails(
+					current,
+					durablePatches,
+					shallowModelSelectorRecord(getByPath(this.#merged, ["modelRoles"])),
+				);
 				assertNonOverlappingAtomicYamlPatches(durablePatches);
 				revisions = this.#reserveDurableBatch(durablePatches);
 				return durablePatches;
