@@ -466,7 +466,8 @@ export type ManagedDeleteCandidateResult =
 			tombstonePath: string;
 			phase: "artifacts" | "transcript";
 			message: string;
-			tombstoneDurable: boolean;
+			/** True only after a verified transcript unlink, never from tombstone publication. */
+			transcriptUnlinked: boolean;
 	  }
 	| { kind: "error"; code: ManagedOpenFailure; message: string };
 
@@ -6925,7 +6926,7 @@ async function deleteManagedSessionCandidateInternal(
 				tombstonePath,
 				phase: "artifacts",
 				message: "task_artifact_owner_legacy_scope_unsupported",
-				tombstoneDurable: false,
+				transcriptUnlinked: false,
 			};
 		}
 	} catch (error) {
@@ -6974,13 +6975,13 @@ async function deleteManagedSessionCandidateInternal(
 			scopeRoot(scope),
 		);
 		let targets = retiredTargets(scope, tombstone);
-		let tombstoneDurable = targets !== undefined;
+		let transcriptUnlinked = false;
 		const cleanupPending = (phase: "artifacts" | "transcript", message: string): ManagedDeleteCandidateResult => ({
 			kind: "cleanup_pending",
 			tombstonePath: tombstone,
 			phase,
 			message,
-			tombstoneDurable,
+			transcriptUnlinked,
 		});
 		if (expected) {
 			expected.assertNoLiveOwner?.();
@@ -7064,7 +7065,6 @@ async function deleteManagedSessionCandidateInternal(
 				paired = undefined;
 			}
 			targets = persistedTargets;
-			tombstoneDurable = true;
 		}
 		// A fresh approval already prepared the owner before publication. Only the
 		// ordinary recovery path can reconstruct owner state from a retired record.
@@ -7220,6 +7220,7 @@ async function deleteManagedSessionCandidateInternal(
 				scope,
 				target,
 			);
+			if (deletion.kind === "deleted") transcriptUnlinked = true;
 			if (deletion.kind === "artifacts_removed") {
 				await publishManagedGcArtifactsRemoved(scope, target, lock);
 				await publishCleanupArtifactsRemoved(scope, tombstone, active, lock);
@@ -7255,6 +7256,7 @@ async function deleteManagedSessionCandidateInternal(
 					scope,
 					target,
 				);
+				if (deletion.kind === "deleted") transcriptUnlinked = true;
 			}
 			if (deletion.kind === "cleanup_pending") {
 				if (deletion.phase === "task_artifact_owner") {
@@ -7281,6 +7283,7 @@ async function deleteManagedSessionCandidateInternal(
 							lock,
 							"direct",
 						));
+						if (deletion.kind === "deleted") transcriptUnlinked = true;
 					}
 					if (
 						deletion.kind === "cleanup_pending" &&
@@ -7349,6 +7352,7 @@ async function deleteManagedSessionCandidateInternal(
 								throw new Error("durability_failed");
 						},
 					);
+					if (deletion.kind === "deleted") transcriptUnlinked = true;
 					if (deletion.kind === "cleanup_pending" && deletion.phase === "task_artifact_owner") {
 						ownerProgress = await persistManagedGcStorageOwnerDisposition(scope, target, deletion, lock);
 						return cleanupPending("artifacts", ownerProgress.message ?? deletion.error.message);

@@ -403,6 +403,30 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(await fs.exists(artifact)).toBe(false);
 	});
 
+	it("does not report the transcript committed while artifact cleanup is pending before unlink", async () => {
+		const { file, id } = await createManagedSession();
+		const artifact = path.join(file.slice(0, -6), "payload.txt");
+		await Bun.write(artifact, "owned artifact");
+		const identity = captureTranscriptDeleteIdentity(file);
+		const transcriptBytes = await Bun.file(file).text();
+		const removeTree = vi.spyOn(native, "exactRemoveDirectoryTree").mockReturnValue({
+			ok: false,
+			code: "access_denied",
+		});
+		let result: DeleteSessionTranscriptResult;
+		try {
+			result = await deleteSessionTranscript(file, managedOptions(id, identity));
+		} finally {
+			removeTree.mockRestore();
+		}
+		expect(result.kind).toBe("cleanup_pending");
+		if (result.kind !== "cleanup_pending") throw new Error("expected cleanup_pending");
+		expect(result.phase).toBe("artifacts");
+		expect(result.transcriptCommitted).toBe(false);
+		expect(result.managedDelete).toMatchObject({ kind: "cleanup_pending", transcriptUnlinked: false });
+		expect(await Bun.file(file).text()).toBe(transcriptBytes);
+	});
+
 	it("refuses a late artifact directory after the SDK initial plan and preserves both trees on recovery", async () => {
 		const { file, id, cwd } = await createManagedSession();
 		const identity = identityOf(file);
@@ -851,6 +875,30 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(await fs.exists(file)).toBe(false);
 	});
 
+	it("deletes a managed transcript under a verified custom agentDir nested in the workspace .gjc", async () => {
+		const workspace = path.join(root, "custom-agent-workspace");
+		const agentDir = path.join(workspace, ".gjc", "custom-agent");
+		await fs.mkdir(workspace, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true, mode: 0o700 });
+		const destination = SessionManager.managedDestination(workspace, agentDir);
+		if (destination.kind !== "managed") throw new Error("expected a managed destination");
+		const manager = SessionManager.create(workspace, destination);
+		manager.appendMessage({ role: "user", content: "question", timestamp: Date.now() });
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const file = manager.getSessionFile();
+		const id = manager.getSessionId();
+		if (!file) throw new Error("expected a managed session file");
+		await manager.close();
+		const identity = captureTranscriptDeleteIdentity(file);
+		expect(path.resolve(file).startsWith(path.join(workspace, ".gjc", "custom-agent", "sessions"))).toBe(true);
+
+		SessionOwnershipTestHooks.mode = "enforce";
+		const result = await deleteSessionTranscript(file, managedOptions(id, identity));
+		expect(result).toEqual({ kind: "deleted", transcriptCommitted: true });
+		expect(await fs.exists(file)).toBe(false);
+	});
+
 	it("refuses identity-bound deletion of a genuinely project-local transcript", async () => {
 		const workspace = path.join(root, "project-local");
 		const sessionsDir = path.join(workspace, ".gjc", "sessions");
@@ -860,6 +908,28 @@ describe("deleteSessionTranscript managed contract", () => {
 		await Bun.write(
 			file,
 			`${JSON.stringify({ type: "session", version: 3, id, timestamp: "2025-01-01T00:00:00Z", cwd: workspace })}\n${messageLine("project")}`,
+		);
+		const identity = captureTranscriptDeleteIdentity(file);
+
+		await expectRejected(file, managedOptions(id, identity), "containment");
+		expect(await Bun.file(file).exists()).toBe(true);
+	});
+
+	it("refuses an unowned transcript in a custom agentDir-shaped project path without a prepared scope", async () => {
+		const workspace = path.join(root, "unowned-custom-workspace");
+		const agentDir = path.join(workspace, ".gjc", "custom-agent");
+		const sessionsRoot = path.join(agentDir, "sessions");
+		await fs.mkdir(agentDir, { recursive: true, mode: 0o700 });
+		await fs.mkdir(sessionsRoot, { recursive: true, mode: 0o700 });
+		const resolved = resolveManagedScope({ cwd: workspace, agentDir, sessionsRoot });
+		if (resolved.kind !== "resolved") throw new Error(`Could not resolve managed scope: ${resolved.message}`);
+		const id = "unowned-custom-session";
+		const file = path.join(resolved.scope.directoryPath, `${id}.jsonl`);
+		await fs.mkdir(resolved.scope.directoryPath, { recursive: true, mode: 0o700 });
+		await fs.writeFile(
+			file,
+			`${JSON.stringify({ type: "session", version: 3, id, timestamp: "2025-01-01T00:00:00Z", cwd: workspace })}\n${messageLine("unowned")}`,
+			{ mode: 0o600 },
 		);
 		const identity = captureTranscriptDeleteIdentity(file);
 

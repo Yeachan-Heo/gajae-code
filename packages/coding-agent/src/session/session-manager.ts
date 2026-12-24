@@ -192,6 +192,7 @@ import {
 	openManagedCandidateForWrite,
 	prepareManagedSessionScopeForWriteSync,
 	resecureOwnerOnlyManagedTree,
+	resolveManagedGcScopeForRead,
 	resolveManagedScopeForWrite,
 } from "./internal/managed-session-scope";
 import {
@@ -8029,7 +8030,7 @@ function mapVerifiedManagedDeleteOutcome(result: ManagedDeleteCandidateResult): 
 	if (result.kind === "cleanup_pending")
 		return {
 			kind: "cleanup_pending",
-			transcriptCommitted: result.tombstoneDurable,
+			transcriptCommitted: result.transcriptUnlinked,
 			phase: result.phase,
 			error: new SessionDeleteVerificationError(
 				result.phase === "artifacts" ? "artifacts" : "identity",
@@ -27505,33 +27506,60 @@ export class SessionManager {
 		// The filesystem resolved a case alias to this file; match the managed listing by the
 		// actual directory-entry spelling so every downstream path comparison sees one spelling.
 		const verifiedTranscriptPath = resolveVerifiedTranscriptLeafSpelling(transcriptPath);
-		if (projectSessionRootForTranscript(verifiedTranscriptPath, inspected.headerCwd))
+		const projectSessionRoot = projectSessionRootForTranscript(verifiedTranscriptPath, inspected.headerCwd);
+		const refuseUnverifiedProjectPath = (): never => {
 			throw new SessionDeleteVerificationError(
 				"containment",
 				"Project session deletion is not supported by identity-bound transcript delete",
 			);
+		};
 		const sessionsRoot = path.resolve(verifiedTranscriptPath, "../..");
-		const resolved = resolveManagedScope({
+		const scopeInput = {
 			cwd: inspected.headerCwd,
 			agentDir: path.resolve(sessionsRoot, ".."),
 			sessionsRoot,
-		});
-		if (resolved.kind === "error")
+		};
+		// A project-local path may proceed only through an already prepared managed scope,
+		// never through scope preparation on an unowned project directory.
+		const resolved = projectSessionRoot ? resolveManagedGcScopeForRead(scopeInput) : resolveManagedScope(scopeInput);
+		if (resolved.kind === "error") {
+			if (projectSessionRoot) return refuseUnverifiedProjectPath();
 			throw new SessionDeleteVerificationError(
 				"containment",
 				`Could not resolve managed session scope: ${resolved.message}`,
 			);
+		}
 		const listing = listManagedCandidates(resolved.scope);
-		if (listing.kind !== "complete")
+		if (listing.kind !== "complete") {
+			if (projectSessionRoot) return refuseUnverifiedProjectPath();
 			throw new SessionDeleteVerificationError("identity", "Managed session scan did not grant deletion authority");
-		const candidate =
-			listing.owned.find(item => path.resolve(item.path) === path.resolve(verifiedTranscriptPath)) ??
-			listing.owned.find(
-				item =>
-					sameResolvedTranscriptPath(item.path, verifiedTranscriptPath) &&
-					item.sessionId === expected.sessionId &&
-					sameTranscriptIdentity(item.identity, expected.identity),
-			);
+		}
+		const exactCandidate = listing.owned.find(
+			item => path.resolve(item.path) === path.resolve(verifiedTranscriptPath),
+		);
+		let candidate =
+			exactCandidate ??
+			(projectSessionRoot
+				? undefined
+				: listing.owned.find(
+						item =>
+							sameResolvedTranscriptPath(item.path, verifiedTranscriptPath) &&
+							item.sessionId === expected.sessionId &&
+							sameTranscriptIdentity(item.identity, expected.identity),
+					));
+		if (projectSessionRoot) {
+			if (!candidate) return refuseUnverifiedProjectPath();
+			const bound = bindManagedCandidateDigest(candidate, resolved.scope);
+			if (
+				!bound ||
+				bound.sessionId !== expected.sessionId ||
+				bound.identity.sha256 !== expected.identity.sha256 ||
+				!sameTranscriptIdentity(bound.identity, expected.identity) ||
+				path.resolve(bound.identity.canonicalPath) !== path.resolve(verifiedTranscriptPath)
+			)
+				return refuseUnverifiedProjectPath();
+			candidate = bound;
+		}
 		if (!candidate) throw new SessionDeleteVerificationError("identity", "Managed candidate changed before deletion");
 		if (candidate.sessionId !== expected.sessionId)
 			throw new SessionDeleteVerificationError(
