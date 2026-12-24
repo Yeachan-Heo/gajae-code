@@ -356,6 +356,22 @@ describe("SDK model-profile materialization recovery", () => {
 		expect(opened.model?.id).toBe(oldHead.id);
 	});
 
+	it("does not repair a copied session file with the same id and pre-chain contents", async () => {
+		const oldHead = model("old-head");
+		const oldChain = [selector(oldHead)];
+		const newChain = [selector(model("new-head")), selector(model("new-fallback"))];
+		const settings = recoverySettings();
+		const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
+		const copyFile = path.join(tempDir.path(), "copied-session.jsonl");
+		fs.copyFileSync(target.file, copyFile);
+
+		const opened = await createSdkColdSession(copyFile, settings);
+		sessions.push(opened);
+
+		expect(opened.getConfiguredModelChain("default")).toEqual(oldChain);
+		expect(opened.model?.id).toBe(oldHead.id);
+	});
+
 	it("does not revive a completed recovery when a branch returns to its exact predecessor", async () => {
 		const oldHead = model("old-head");
 		const oldChain = [selector(oldHead)];

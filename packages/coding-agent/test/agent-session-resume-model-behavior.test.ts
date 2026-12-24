@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { Effort, getBundledModel, type Model } from "@gajae-code/ai";
@@ -770,6 +771,38 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		expect(await session.switchSession(targetFile)).toBe(true);
 		expect(session.model?.id).toBe(opus.id);
 		expect(session.getConfiguredModelChain?.("default")).toEqual([`${opus.provider}/${opus.id}`]);
+	});
+
+	it("does not recover materialization evidence from a copied session file", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const settings = Settings.isolated({ "compaction.enabled": false });
+
+		const targetFile = await createPersistedTarget(sonnet, settings);
+		targetSession!.setConfiguredModelChain("default", [`${sonnet.provider}/${sonnet.id}`], "modelRoles");
+		await targetSession!.sessionManager.ensureOnDisk();
+		await targetSession!.sessionManager.flush();
+		await commitInterruptedMaterialization({
+			sessionId: targetSession!.sessionManager.getSessionId(),
+			previousChain: targetSession!.getConfiguredModelChainState("default")!,
+			settings,
+			model: sonnet,
+			thinkingLevel: targetSession!.thinkingLevel,
+			nextDefault: opus,
+		});
+		const copyFile = path.join(tempDir.path(), "copied-session.jsonl");
+		fs.copyFileSync(targetFile, copyFile);
+
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings,
+			modelRegistry,
+		});
+
+		expect(await session.switchSession(copyFile)).toBe(true);
+		expect(session.model?.id).toBe(sonnet.id);
+		expect(session.getConfiguredModelChain?.("default")).toEqual([`${sonnet.provider}/${sonnet.id}`]);
 	});
 
 	it("does not recover when the same previous chain value is reselected by a newer chain entry", async () => {

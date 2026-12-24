@@ -28136,6 +28136,7 @@ export class AgentSession {
 		if (!roles || typeof roles !== "object" || Array.isArray(roles)) return [...patches];
 		const receiptDigest = createModelProfileMaterializationReceiptDigest({
 			sessionId: input.sessionId,
+			transcriptIdentity: this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
 			previousChainEntryId: input.previousChainEntryId,
 			ownershipVersion: input.ownershipVersion,
 			previousChain: input.previousChain,
@@ -35147,8 +35148,10 @@ export class AgentSession {
 			// Match it against the history just before each subsequent append, not just the root.
 			const keepSaved = this.settings.get("session.resumeModelBehavior") !== "useCurrentDefault";
 			const ownership = readDurableModelProfileOwnership(this.settings);
+			const transcriptIdentity = this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
 			const validationKey = JSON.stringify([
 				this.sessionManager.getSessionId(),
+				transcriptIdentity ?? null,
 				this.sessionManager.getBranchGeneration(),
 				this.sessionManager.getModelProfileMaterializationHistoryRevision(),
 				materializationReceiptDigest.digest,
@@ -35172,6 +35175,7 @@ export class AgentSession {
 			} else {
 				const evidence = {
 					sessionId: this.sessionManager.getSessionId(),
+					transcriptIdentity,
 					persistedChain: configuredChain,
 					ownership,
 					receiptDigest: materializationReceiptDigest,
@@ -39249,12 +39253,14 @@ export class AgentSession {
 				// sessions preserve keepSessionModel.
 				const roleWrites = this.settings.getGlobal("modelProfile.roleWrites");
 				const materializationReceiptDigest = readDurableModelProfileMaterializationReceipt(roleWrites);
+				const transcriptIdentity = this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
 				const persistedChainEntryId =
 					materializationReceiptDigest !== undefined
 						? this.sessionManager.getModelProfileMaterializationKey()
 						: undefined;
 				let persistedChainIsStale = isInterruptedModelProfileMaterialization({
 					sessionId: this.sessionManager.getSessionId(),
+					transcriptIdentity,
 					persistedChain: configuredDefaultChain,
 					persistedChainEntryId,
 					ownership:
@@ -39269,6 +39275,7 @@ export class AgentSession {
 					settingsDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
 					persistedChainIsStale = isInterruptedModelProfileMaterialization({
 						sessionId: this.sessionManager.getSessionId(),
+						transcriptIdentity,
 						persistedChain: configuredDefaultChain,
 						persistedChainEntryId,
 						ownership:
@@ -39529,6 +39536,7 @@ export class AgentSession {
 								durableSnapshot,
 								settings: this.settings,
 								sessionId: this.sessionManager.getSessionId(),
+								transcriptIdentity: this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
 								persistedChain: this.getConfiguredModelChainState("default"),
 								persistedChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
 								currentDefaultEntries,

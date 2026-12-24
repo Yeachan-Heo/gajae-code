@@ -287,8 +287,13 @@ function normalizeMaterializationChainEntryId(value: string | undefined): string
 	return typeof value === "string" && value.trim() !== "" ? value : undefined;
 }
 
+function normalizeMaterializationTranscriptIdentity(value: string | undefined): string | undefined {
+	return typeof value === "string" && value.trim() !== "" ? value : undefined;
+}
+
 function modelProfileMaterializationReceiptDigest(input: {
 	sessionId: string;
+	transcriptIdentity: string;
 	previousChainEntryId: string | undefined;
 	previousChain: ModelProfileMaterializationChainSnapshot;
 	committedDefaultEntries: readonly string[];
@@ -298,6 +303,7 @@ function modelProfileMaterializationReceiptDigest(input: {
 	const payload = JSON.stringify([
 		"gjc.model-profile.materialization-receipt.v1",
 		input.sessionId,
+		input.transcriptIdentity,
 		input.previousChainEntryId ?? null,
 		chain.role,
 		chain.entries,
@@ -314,18 +320,22 @@ function modelProfileMaterializationReceiptDigest(input: {
 
 export function createModelProfileMaterializationReceiptDigest(input: {
 	sessionId: string | undefined;
+	transcriptIdentity: string | undefined;
 	previousChainEntryId?: string;
 	ownershipVersion: number;
 	previousChain: ModelProfileMaterializationChainSnapshot | undefined;
 	committedDefaultEntries: readonly string[];
 }): number | undefined {
 	if (!input.sessionId || input.sessionId.trim() === "") return undefined;
+	const transcriptIdentity = normalizeMaterializationTranscriptIdentity(input.transcriptIdentity);
+	if (!transcriptIdentity) return undefined;
 	if (!Number.isSafeInteger(input.ownershipVersion) || input.ownershipVersion < 0) return undefined;
 	if (!input.previousChain) return undefined;
 	const committedDefaultEntries = normalizeModelSelectorValue(input.committedDefaultEntries);
 	if (committedDefaultEntries.length === 0) return undefined;
 	return modelProfileMaterializationReceiptDigest({
 		sessionId: input.sessionId,
+		transcriptIdentity,
 		previousChainEntryId: normalizeMaterializationChainEntryId(input.previousChainEntryId),
 		previousChain: input.previousChain,
 		committedDefaultEntries,
@@ -367,6 +377,7 @@ export function withModelProfileMaterializationReceiptDigest(
 
 export function isInterruptedModelProfileMaterialization(input: {
 	sessionId: string | undefined;
+	transcriptIdentity: string | undefined;
 	persistedChain: ModelProfileMaterializationChainSnapshot | undefined;
 	persistedChainEntryId?: string;
 	ownership: DurableModelProfileOwnership | undefined;
@@ -374,6 +385,8 @@ export function isInterruptedModelProfileMaterialization(input: {
 	currentDefaultEntries: readonly string[];
 }): boolean {
 	if (!input.sessionId || input.sessionId.trim() === "") return false;
+	const transcriptIdentity = normalizeMaterializationTranscriptIdentity(input.transcriptIdentity);
+	if (!transcriptIdentity) return false;
 	if (!input.persistedChain) return false;
 	const ownership = input.ownership;
 	if (ownership?.marker.kind !== "cleared") return false;
@@ -384,6 +397,7 @@ export function isInterruptedModelProfileMaterialization(input: {
 	const expectedDigest = bindModelProfileMaterializationReceiptDigest(
 		modelProfileMaterializationReceiptDigest({
 			sessionId: input.sessionId,
+			transcriptIdentity,
 			previousChainEntryId: normalizeMaterializationChainEntryId(input.persistedChainEntryId),
 			previousChain: persisted,
 			committedDefaultEntries: currentDefaultEntries,
@@ -442,6 +456,7 @@ export function isCurrentInterruptedModelProfileMaterialization(input: {
 	settings: ModelProfileMaterializationEvidenceSettings;
 	durableSnapshot: Readonly<Record<string, unknown>> | undefined;
 	sessionId: string | undefined;
+	transcriptIdentity: string | undefined;
 	persistedChain: ModelProfileMaterializationChainSnapshot | undefined;
 	persistedChainEntryId?: string;
 	currentDefaultEntries: readonly string[];
@@ -470,6 +485,7 @@ export function isCurrentInterruptedModelProfileMaterialization(input: {
 		}
 		return isInterruptedModelProfileMaterialization({
 			sessionId: input.sessionId,
+			transcriptIdentity: input.transcriptIdentity,
 			persistedChain: input.persistedChain,
 			persistedChainEntryId: input.persistedChainEntryId,
 			ownership,
@@ -482,6 +498,7 @@ export function isCurrentInterruptedModelProfileMaterialization(input: {
 	if (receiptDigest === undefined) return false;
 	return isInterruptedModelProfileMaterialization({
 		sessionId: input.sessionId,
+		transcriptIdentity: input.transcriptIdentity,
 		persistedChain: input.persistedChain,
 		persistedChainEntryId: input.persistedChainEntryId,
 		ownership: readDurableModelProfileOwnership(settings),

@@ -2756,6 +2756,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				: undefined;
 		const interruptedMaterialization = isInterruptedModelProfileMaterialization({
 			sessionId: sessionManager.getSessionId(),
+			transcriptIdentity: sessionManager.getModelProfileMaterializationTranscriptIdentity(),
 			persistedChain: persistedDefaultChain,
 			persistedChainEntryId,
 			ownership: materializationReceiptDigest !== undefined ? readDurableModelProfileOwnership(settings) : undefined,
@@ -6960,6 +6961,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							durableSnapshot,
 							settings,
 							sessionId: sessionManager.getSessionId(),
+							transcriptIdentity: sessionManager.getModelProfileMaterializationTranscriptIdentity(),
 							persistedChain: session.getConfiguredModelChainState("default"),
 							persistedChainEntryId: session.sessionManager.getModelProfileMaterializationKey(),
 							currentDefaultEntries,

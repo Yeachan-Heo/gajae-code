@@ -81,6 +81,7 @@ type ModelProfileActivationSession = Pick<
 		getSessionId?: () => string;
 		getBranch?: () => readonly ConfiguredModelChainEntryLike[];
 		getModelProfileMaterializationKey?: () => string | undefined;
+		getModelProfileMaterializationTranscriptIdentity?: () => string | undefined;
 	};
 	setModelTemporary?: AgentSession["setModelTemporary"];
 	setActiveModelProfile?: (
@@ -961,6 +962,8 @@ async function commitMaterializedProfileAssignments(
 						writesChain && previousChain
 							? createModelProfileMaterializationReceiptDigest({
 									sessionId: materializationSessionId,
+									transcriptIdentity:
+										options.session.sessionManager?.getModelProfileMaterializationTranscriptIdentity?.(),
 									previousChainEntryId,
 									ownershipVersion: observed.version + 1,
 									previousChain,
