@@ -110,6 +110,31 @@ test("confirmed empty restoration adds no hydration or terminal reads on ordinar
 	expect(terminalRefresh).not.toHaveBeenCalled();
 }, 30_000);
 
+test("ordinary turn does not rehydrate a known durable workflow when restart cleanup is unchanged", async () => {
+	const stateRead = vi.spyOn(activeState, "readVisibleSkillActiveStateWithStatus");
+	const current = await resumeSession("deep-interview");
+	expect(current.getEffectiveActiveWorkflowSkillState()).toEqual({
+		skill: "deep-interview",
+		sessionId: current.sessionId,
+	});
+	stateRead.mockClear();
+	let readsBeforeRun = -1;
+	const prompt = vi.spyOn(current.agent, "prompt").mockImplementation(async () => {
+		readsBeforeRun = stateRead.mock.calls.length;
+		const message = createAssistantMessage("Recorded.");
+		current.agent.emitExternalEvent({ type: "turn_start" });
+		current.agent.emitExternalEvent({ type: "message_end", message });
+		current.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
+	});
+	try {
+		await current.prompt("Continue the current work.");
+		await current.waitForIdle();
+	} finally {
+		prompt.mockRestore();
+	}
+	expect(readsBeforeRun).toBe(0);
+}, 30_000);
+
 test("confirmed empty hydration revalidates durable state after a same-session workflow write", async () => {
 	const stateRead = vi.spyOn(activeState, "readVisibleSkillActiveStateWithStatus");
 	const current = await resumeSession();

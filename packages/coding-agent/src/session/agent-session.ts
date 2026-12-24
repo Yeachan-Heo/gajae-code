@@ -10036,6 +10036,32 @@ export class AgentSession {
 	 * out again lets this one turn run unclaimed, with a notice. A writable session can acquire
 	 * new cleanup work or a verified receipt after opening, so check again before admission.
 	 */
+	/**
+	 * Turn admission only rehydrates workflow gate tools when restart cleanup changed
+	 * state or when turn-path hydration still needs its cheap checks: a failed
+	 * hydration retry, a confirmed-empty signature revalidation that detects
+	 * externally activated workflows, or a session whose workflow state was never
+	 * hydrated. A known durable or in-memory workflow is already reflected in the
+	 * gate and must not be re-read on a no-op turn.
+	 */
+	#needsTurnWorkflowGateRehydration(changed: boolean): boolean {
+		if (changed) return true;
+		const sessionId = this.sessionManager.getSessionId();
+		if (this.#workflowHydrationRetrySessionId === sessionId) return true;
+		const confirmedEmpty = this.#workflowHydrationConfirmedEmpty;
+		if (
+			confirmedEmpty?.sessionId === sessionId &&
+			confirmedEmpty.identityGeneration === this.sessionManager.getSessionIdentityGeneration()
+		)
+			return true;
+		const activeSkillState = this.#activeSkillState;
+		const inMemoryActive =
+			activeSkillState &&
+			(!activeSkillState.sessionId || activeSkillState.sessionId === sessionId) &&
+			isCanonicalGjcWorkflowSkill(activeSkillState.skill);
+		return !inMemoryActive && this.#durableWorkflowSkillState?.sessionId !== sessionId;
+	}
+
 	#sessionTurnAdmissionGate(signal?: AbortSignal): Promise<void> | undefined {
 		const manager = this.sessionManager;
 		const generation = manager.getSessionIdentityGeneration();
@@ -10043,10 +10069,11 @@ export class AgentSession {
 			!signal?.aborted && this.sessionManager === manager && manager.getSessionIdentityGeneration() === generation;
 		const recover = () => {
 			if (!current()) return;
-			return this.#checkRestartCleanup("turn")?.then(async () => {
+			return this.#checkRestartCleanup("turn")?.then(async changed => {
 				if (!current()) return;
 				this.#assertTranscriptAcceptsTurn();
-				await this.#attachAskToolIfWorkflowActive(undefined, true);
+				if (this.#needsTurnWorkflowGateRehydration(changed))
+					await this.#attachAskToolIfWorkflowActive(undefined, true);
 			});
 		};
 		const reclaim = reclaimCurrentSession(manager);
