@@ -11563,7 +11563,10 @@ export class AgentSession {
 				return;
 			}
 			this.#lastSuccessfulYieldToolCallId = undefined;
-			if (event.stopReason === "maintenance" && event.maintenanceOutcome === "failed") {
+			if (
+				(event.stopReason === "maintenance" && event.maintenanceOutcome === "failed") ||
+				this.#unresumedMaintenanceFailures.has(msg)
+			) {
 				// The maintenance error already terminalized the run. Retrying this
 				// synthetic assistant failure would resubmit the unchanged context that
 				// maintenance failed to rewrite.
@@ -12345,6 +12348,7 @@ export class AgentSession {
 										const acceptedRun = continuationRunAccepted;
 										releasePredecessor();
 										if (!acceptedRun) {
+											if (options?.maintenanceContinuation) options.onSkip?.("queue_drained");
 											// The consumption hook filtered the whole queued batch, so no
 											// run started and no agent_end will fire. Hand off queued work
 											// (release a deferred SDK follow-up first so it becomes the
@@ -12433,6 +12437,9 @@ export class AgentSession {
 		};
 		return scheduleAttempt();
 	}
+	/** Synthetic errors of `#endUnresumedMaintenanceRun`: no provider failed, so none is retried. */
+	#unresumedMaintenanceFailures = new WeakSet<AgentMessage>();
+
 	/**
 	 * End a logical run whose maintenance continuation did not start. A no-op once a continuation, a
 	 * newer prompt or an abort has taken or ended that run.
@@ -12440,7 +12447,13 @@ export class AgentSession {
 	#endUnresumedMaintenanceRun(logicalRunId: AttemptRunHandle["logicalRunId"] | undefined, error?: unknown): void {
 		if (logicalRunId === undefined || this.agent.currentManagedLogicalRunId !== logicalRunId) return;
 		if (this.agent.state.isStreaming) return;
-		if (error === undefined) {
+		// A session transition refuses the continuation by throwing; that is a cancellation too.
+		if (
+			error === undefined ||
+			this.#isDisposed ||
+			this.#sessionTransitionKind !== undefined ||
+			this.#handoffTransitionActive
+		) {
 			this.agent.requestRunTerminal(logicalRunId, { stopReason: "cancelled" });
 			return;
 		}
@@ -12448,28 +12461,27 @@ export class AgentSession {
 			(message): message is AssistantMessage => message.role === "assistant",
 		);
 		const reason = error instanceof Error ? error.message : String(error);
-		this.agent.requestRunTerminal(logicalRunId, {
-			stopReason: "error",
-			messages: lastAssistant
-				? [
-						{
-							...this.#managedFallbackExhaustionMessage(
-								lastAssistant,
-								`The turn could not resume after context maintenance: ${reason}`,
-							),
-							// No request was made, so the copied response's usage must not be counted again.
-							usage: {
-								input: 0,
-								output: 0,
-								cacheRead: 0,
-								cacheWrite: 0,
-								totalTokens: 0,
-								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-							},
+		const messages: AssistantMessage[] = lastAssistant
+			? [
+					{
+						...this.#managedFallbackExhaustionMessage(
+							lastAssistant,
+							`The turn could not resume after context maintenance: ${reason}`,
+						),
+						// No request was made, so the copied response's usage must not be counted again.
+						usage: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 0,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 						},
-					]
-				: [],
-		});
+					},
+				]
+			: [];
+		for (const message of messages) this.#unresumedMaintenanceFailures.add(message);
+		this.agent.requestRunTerminal(logicalRunId, { stopReason: "error", messages });
 	}
 
 	#logCompactionContinuationSkipped(
@@ -14009,6 +14021,8 @@ export class AgentSession {
 				this.#scheduleAgentContinue({
 					delayMs: 1,
 					generation: this.#promptGeneration,
+					// The reminder stays queued for the turn that the job's result starts.
+					parkWhileAwaitingJobs: true,
 					onSkip: () => {
 						this.#resolveTtsrResume();
 					},

@@ -291,44 +291,54 @@ describe("SDK prompt across a mid-run maintenance hand-over", () => {
 		}, 60_000);
 	}
 
-	test("runs a steer accepted while the session only waits for a job", async () => {
-		const h = await start();
-		await h.session.prompt("launch the dependency");
-		const client = await connect(h.session.sessionManager.getSessionId());
-		const accepted = await client.control("turn.steer", { text: "steer while parked" });
-		expect(accepted.ok).toBe(true);
-		await waitFor(() => h.probeCalls() === 1, "steered turn");
-		await waitFor(() => h.mock.calls.length === 3, "steered turn after maintenance");
-		await h.session.awaitSessionSettlement();
-		expect(h.session.agent.hasQueuedMessages()).toBe(false);
-		expect(userTexts(h.session.messages).filter(text => text.includes("steer while parked"))).toHaveLength(1);
-		expect(h.mock.calls).toHaveLength(3);
-	}, 60_000);
+	for (const operation of ["turn.steer", "turn.follow_up"] as const) {
+		test(`runs a ${operation} accepted while the session only waits for a job`, async () => {
+			const h = await start();
+			await h.session.prompt("launch the dependency");
+			const client = await connect(h.session.sessionManager.getSessionId());
+			const accepted = await client.control(operation, { text: "steer while parked" });
+			expect(accepted.ok).toBe(true);
+			await waitFor(() => h.probeCalls() === 1, "steered turn");
+			await waitFor(() => h.mock.calls.length === 3, "steered turn after maintenance");
+			await h.session.awaitSessionSettlement();
+			expect(h.session.agent.hasQueuedMessages()).toBe(false);
+			expect(userTexts(h.session.messages).filter(text => text.includes("steer while parked"))).toHaveLength(1);
+			expect(h.mock.calls).toHaveLength(3);
+		}, 60_000);
+	}
 
-	test("publishes a terminal when the maintenance continuation cannot start", async () => {
-		const h = await start();
-		await h.session.prompt("launch the dependency");
-		const client = await connect(h.session.sessionManager.getSessionId());
-		const run = h.session.agent.continue.bind(h.session.agent);
-		vi.spyOn(h.session.agent, "continue").mockImplementation(async (options, ignore) => {
-			if (options?.maintenanceContinuation) throw new Error("continuation refused");
-			await run(options, ignore);
-		});
-		const accepted = await client.control("turn.prompt", { text: "independent work" });
-		const correlation = correlationOf(accepted);
-		await waitFor(() => h.checkpoints.length > 0, "maintenance checkpoint");
-		await waitFor(
-			() =>
-				client.frames.some(
-					frame =>
-						(frame.type === "agent_failed" || frame.type === "agent_end") && frame.turnId === correlation.turnId,
-				),
-			"failed terminal",
-		);
-		expect((await client.query("turn.prompt_status", correlation)).result).toMatchObject({ status: "failed" });
-		expect(h.mock.calls).toHaveLength(2);
-		expect(h.session.messages.at(-1)).toMatchObject({ stopReason: "error", usage: { totalTokens: 0 } });
-	}, 60_000);
+	for (const retry of ["default", "configured"] as const) {
+		test(`publishes one terminal when the maintenance continuation cannot start (${retry} retry)`, async () => {
+			const h = await start();
+			if (retry === "configured") {
+				h.session.settings.override("retry.maxRetries", 2);
+				h.session.settings.override("retry.baseDelayMs", 1);
+			}
+			await h.session.prompt("launch the dependency");
+			const client = await connect(h.session.sessionManager.getSessionId());
+			const run = h.session.agent.continue.bind(h.session.agent);
+			vi.spyOn(h.session.agent, "continue").mockImplementation(async (options, ignore) => {
+				if (options?.maintenanceContinuation) throw new Error("continuation refused");
+				await run(options, ignore);
+			});
+			const accepted = await client.control("turn.prompt", { text: "independent work" });
+			const correlation = correlationOf(accepted);
+			await waitFor(() => h.checkpoints.length > 0, "maintenance checkpoint");
+			await waitFor(
+				() =>
+					client.frames.some(
+						frame =>
+							(frame.type === "agent_failed" || frame.type === "agent_end") &&
+							frame.turnId === correlation.turnId,
+					),
+				"failed terminal",
+			);
+			expect((await client.query("turn.prompt_status", correlation)).result).toMatchObject({ status: "failed" });
+			expect(h.mock.calls).toHaveLength(2);
+			expect(h.session.messages.at(-1)).toMatchObject({ stopReason: "error", usage: { totalTokens: 0 } });
+			expect(h.events.filter(event => event.type === "auto_retry_start")).toEqual([]);
+		}, 60_000);
+	}
 
 	/** Hold the maintenance continuation on the session's own turn barrier, before it takes the run. */
 	function holdContinuation(session: AgentSession) {
