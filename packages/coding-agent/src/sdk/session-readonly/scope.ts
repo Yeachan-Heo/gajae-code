@@ -131,6 +131,10 @@ export const ManagedSessionScopeTestHooks: {
 	beforeVerifiedDelete?: (event: ManagedVerifiedDeleteTestEvent) => void | Promise<void>;
 	beforeManagedLockRelease?: (event: ManagedLockReleaseTestEvent) => void | Promise<void>;
 	afterCandidatePreflight?: (event: { readonly sessionId?: string }) => void;
+	afterMigrationDestinationPublished?: (event: {
+		readonly sourcePath: string;
+		readonly destinationPath: string;
+	}) => void | Promise<void>;
 } = {};
 
 type NativeIdentity =

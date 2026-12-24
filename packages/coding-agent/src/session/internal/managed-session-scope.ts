@@ -6086,6 +6086,66 @@ async function removeStagedReceipts(scope: ManagedScope, candidate: ManagedCandi
 	}
 }
 
+/** A prepared or published migration owns the destination until its committed receipt is durable. */
+function pendingMigrationForDestination(scope: ManagedScope, candidate: ManagedCandidate): boolean {
+	const directory = path.join(managedInternalDirectory(scope), MANAGED_RECEIPTS_DIRECTORY);
+	let names: string[];
+	try {
+		names = fs.readdirSync(directory);
+	} catch (error) {
+		if (hasFsCode(error, "ENOENT")) return false;
+		throw error;
+	}
+	const samePath = (left: string, right: string): boolean => {
+		const resolvedLeft = path.resolve(left);
+		const resolvedRight = path.resolve(right);
+		return (
+			resolvedLeft === resolvedRight ||
+			(scope.platform === "win32" && resolvedLeft.toLowerCase() === resolvedRight.toLowerCase())
+		);
+	};
+	const expectedScope = scopeDigest(scope.platform, scope.canonicalCwd);
+	for (const name of names) {
+		if (!name.endsWith(".json")) continue;
+		let value: unknown;
+		try {
+			value = JSON.parse(captureManagedFileNoFollow(path.join(directory, name)).bytes.toString("utf8"));
+		} catch {
+			continue;
+		}
+		if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+		const record = value as {
+			schemaVersion?: unknown;
+			state?: unknown;
+			policy?: unknown;
+			scope?: unknown;
+			source?: { path?: unknown; sessionId?: unknown; header?: { id?: unknown; cwd?: unknown } };
+			destination?: { path?: unknown; sessionId?: unknown; header?: { id?: unknown; cwd?: unknown } };
+		};
+		if (
+			record.schemaVersion !== 2 ||
+			record.policy !== "copy-retain" ||
+			record.scope !== expectedScope ||
+			(record.state !== "prepared" && record.state !== "artifact_detached" && record.state !== "published") ||
+			typeof record.source?.path !== "string" ||
+			typeof record.destination?.path !== "string"
+		)
+			continue;
+		if (!samePath(record.destination.path, candidate.path) || samePath(record.source.path, candidate.path)) continue;
+		if (
+			record.source.sessionId !== candidate.sessionId ||
+			record.destination.sessionId !== candidate.sessionId ||
+			record.source.header?.id !== candidate.sessionId ||
+			record.destination.header?.id !== candidate.sessionId ||
+			record.source.header?.cwd !== candidate.cwd ||
+			record.destination.header?.cwd !== candidate.cwd
+		)
+			continue;
+		return true;
+	}
+	return false;
+}
+
 function receiptPair(scope: ManagedScope, candidate: ManagedCandidate): ManagedCandidate | undefined {
 	const directory = path.join(managedInternalDirectory(scope), MANAGED_RECEIPTS_DIRECTORY);
 	try {
@@ -6789,6 +6849,12 @@ async function openManagedCandidateForWriteInternal(
 			detachedArtifacts = undefined;
 		}
 
+		lock.assertOwned();
+		await ManagedSessionScopeTestHooks.afterMigrationDestinationPublished?.({
+			sourcePath: afterLock.path,
+			destinationPath: migrated.path,
+		});
+		lock.assertOwned();
 		const latest = validateCandidateForScope(scope, afterLock);
 		if (!latest || !sameCandidate(latest, afterLock) || !manifestMatches(afterLock.path, manifest))
 			return {
@@ -6994,6 +7060,7 @@ async function deleteManagedSessionCandidateInternal(
 			current = lockedCurrent;
 			paired = undefined;
 		}
+		if (current && pendingMigrationForDestination(scope, current)) throw new Error("migration_busy");
 		const initialTargets = targets ?? (current ? [current, ...(paired ? [paired] : [])] : []);
 		if (initialTargets.some(target => hasUnsupportedLegacyOwnerTarget(scope, target)))
 			return cleanupPending("artifacts", "task_artifact_owner_legacy_scope_unsupported");

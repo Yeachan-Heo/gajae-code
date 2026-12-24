@@ -24,6 +24,7 @@ import {
 import * as managedSessionScope from "../src/session/internal/managed-session-scope";
 import { windowsTranscriptShortName } from "../src/session/internal/managed-session-short-name";
 import * as managedSessionStorage from "../src/session/internal/managed-session-storage";
+import { SessionMigrationBusyError } from "../src/session/internal/session-open-errors";
 import { captureTaskArtifactOwnerDeletionEvidence } from "../src/session/internal/task-artifact-owner-access";
 import {
 	type DeleteSessionTranscriptResult,
@@ -59,6 +60,7 @@ afterEach(async () => {
 		ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
 		ManagedSessionScopeTestHooks.beforeManagedLockRelease = undefined;
 		ManagedSessionScopeTestHooks.afterCandidatePreflight = undefined;
+		ManagedSessionScopeTestHooks.afterMigrationDestinationPublished = undefined;
 		SessionManagerTestHooks.beforeManagedSwitchIdentity = undefined;
 		vi.restoreAllMocks();
 	} finally {
@@ -623,6 +625,63 @@ describe("deleteSessionTranscript managed contract", () => {
 		const result = await deleteSessionTranscript(variant, managedOptions(id, identity));
 		expect(result).toEqual({ kind: "deleted", transcriptCommitted: true });
 		expect(await fs.exists(file)).toBe(false);
+	});
+
+	it("deletes a managed transcript requested through an uppercase .JSONL spelling", async () => {
+		const { file, id } = await createManagedSession();
+		const directory = path.dirname(file);
+		if (!isCaseInsensitive(directory)) return;
+		const alias = path.join(directory, `${path.basename(file, ".jsonl")}.JSONL`);
+		expect(await Bun.file(alias).exists()).toBe(true);
+		const identity = captureTranscriptDeleteIdentity(file);
+		const result = await deleteSessionTranscript(alias, managedOptions(id, identity));
+		expect(result).toEqual({ kind: "deleted", transcriptCommitted: true });
+		expect(await fs.exists(file)).toBe(false);
+	});
+
+	it("refuses verified deletion of a destination published by an in-progress legacy migration", async () => {
+		const cwd = path.join(root, "migration-race-workspace");
+		const agentDir = path.join(root, "migration-race-agent");
+		const sessionsRoot = path.join(agentDir, "sessions");
+		await fs.mkdir(cwd, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true, mode: 0o700 });
+		const legacyFile = path.join(legacyDirectoryFor(sessionsRoot, cwd), "race-session.jsonl");
+		await fs.mkdir(path.dirname(legacyFile), { recursive: true });
+		const id = "migration-race-session";
+		const legacyBytes = legacyTranscript(id, cwd);
+		await fs.writeFile(legacyFile, legacyBytes);
+		const resolved = resolveManagedScope({ cwd, agentDir, sessionsRoot });
+		if (resolved.kind !== "resolved") throw new Error(`Could not resolve managed scope: ${resolved.message}`);
+		const scope = resolved.scope;
+		const listing = listManagedCandidates(scope);
+		if (listing.kind !== "complete") throw new Error(listing.message);
+		const legacy = listing.owned.find(item => path.resolve(item.path) === path.resolve(legacyFile));
+		if (!legacy) throw new Error("Missing legacy managed candidate");
+		let destination: string | undefined;
+		let deletion: unknown;
+		let raced = false;
+		ManagedSessionScopeTestHooks.afterMigrationDestinationPublished = async event => {
+			if (raced) return;
+			raced = true;
+			destination = event.destinationPath;
+			try {
+				await deleteSessionTranscript(event.destinationPath, managedOptions(id, identityOf(event.destinationPath)));
+			} catch (error) {
+				deletion = error;
+			}
+		};
+		const opened = await managedSessionScope.openManagedCandidateForWrite(scope, legacy);
+		expect(raced).toBe(true);
+		expect(deletion).toBeInstanceOf(SessionMigrationBusyError);
+		expect(opened.kind).toBe("opened");
+		if (opened.kind !== "opened" || !destination) throw new Error("Migration did not complete");
+		expect(opened.path).toBe(destination);
+		expect(await Bun.file(destination).text()).toBe(legacyBytes);
+		expect(await Bun.file(legacyFile).text()).toBe(legacyBytes);
+		const tombstones = await fs
+			.readdir(path.join(scope.directoryPath, ".gjc-managed-session-internal", "tombstones"))
+			.catch(() => []);
+		expect(tombstones).toEqual([]);
 	});
 
 	it("refuses concurrent case-alias opens while verified deletion is in progress", async () => {

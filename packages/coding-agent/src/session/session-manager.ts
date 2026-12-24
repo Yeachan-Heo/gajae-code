@@ -27480,8 +27480,6 @@ export class SessionManager {
 			throw new SessionDeleteVerificationError("identity", "Expected session id is required");
 		validateTranscriptDeleteIdentity(approval.identity);
 		const transcriptPath = canonicalTranscriptPathForDelete(sessionPath);
-		if (!transcriptPath.endsWith(".jsonl"))
-			throw new SessionDeleteVerificationError("containment", "Transcript path is not a .jsonl file");
 		return withScopedSessionClaim(resolveSessionOwnership(ownership), approval.sessionId, "delete", () =>
 			SessionManager.#deleteManagedTranscriptVerified(transcriptPath, approval),
 		);
@@ -27491,8 +27489,13 @@ export class SessionManager {
 		transcriptPath: string,
 		expected: { readonly sessionId: string; readonly identity: SessionStorageFileIdentity },
 	): Promise<DeleteSessionTranscriptResult> {
-		return withManagedSessionDeleteBarrier(managedSessionDeleteBarrierKey(transcriptPath), () =>
-			SessionManager.#deleteManagedTranscriptVerifiedUnbarriered(transcriptPath, expected),
+		// A case-insensitive alias such as .JSONL resolves to the listed .jsonl entry.
+		// Verify the actual leaf spelling before deciding that this path is out of scope.
+		const verifiedTranscriptPath = resolveVerifiedTranscriptLeafSpelling(transcriptPath);
+		if (!verifiedTranscriptPath.endsWith(".jsonl"))
+			throw new SessionDeleteVerificationError("containment", "Transcript path is not a .jsonl file");
+		return withManagedSessionDeleteBarrier(managedSessionDeleteBarrierKey(verifiedTranscriptPath), () =>
+			SessionManager.#deleteManagedTranscriptVerifiedUnbarriered(verifiedTranscriptPath, expected),
 		);
 	}
 
