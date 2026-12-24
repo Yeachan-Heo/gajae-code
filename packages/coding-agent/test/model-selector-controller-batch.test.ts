@@ -1169,6 +1169,148 @@ describe("SelectorController model batch assignments", () => {
 		);
 	});
 
+	test("editing DEFAULT fallback with a legacy bare session head keeps the configured thinking suffix", async () => {
+		const { ctx, settings, session } = createControllerContext();
+		settings.set("modelRoles", { default: "provider-a/alternate:low" });
+		session.model = model("provider-a", "original-default") as Model;
+		session.thinkingLevel = ThinkingLevel.High;
+		session.getConfiguredModelChain = () => ["provider-a/original-default"];
+		session.getConfiguredModelChainState = () => ({
+			entries: ["provider-a/original-default"],
+			origin: "legacy_session",
+			explicitHead: true,
+		});
+		const selector = await openReadySelector(ctx);
+		selector.handleInput("f");
+		await settleSelectorInput();
+		selector.handleInput("\n");
+		await settleSelectorInput();
+		await settleSelectorInput();
+		expect(session.setConfiguredModelChain).toHaveBeenCalledWith(
+			"default",
+			["provider-a/original-default:high", "provider-a/selected"],
+			"modelRoles",
+		);
+	});
+
+	test("editing DEFAULT keeps colon-suffixed model ids out of thinking suffix normalization", async () => {
+		const { ctx, session } = createControllerContext();
+		session.getConfiguredModelChain = () => ["provider-a/original-default:extended"];
+		session.getConfiguredModelChainState = () => ({
+			entries: ["provider-a/original-default:extended"],
+			origin: "legacy_session",
+			explicitHead: true,
+		});
+		const selector = await openReadySelector(ctx);
+		selector.handleInput("f");
+		await settleSelectorInput();
+		selector.handleInput("\n");
+		await settleSelectorInput();
+		await settleSelectorInput();
+		expect(session.setConfiguredModelChain).toHaveBeenCalledWith(
+			"default",
+			["provider-a/original-default:extended", "provider-a/selected"],
+			"modelRoles",
+		);
+	});
+
+	test("clearing the displayed DEFAULT primary clears the saved session default", async () => {
+		const { ctx, session } = createControllerContext();
+		session.getConfiguredModelChain = () => ["provider-a/original-default:medium"];
+		session.getConfiguredModelChainState = () => ({
+			entries: ["provider-a/original-default:medium"],
+			origin: "legacy_session",
+			explicitHead: true,
+		});
+		const selector = await openReadySelector(ctx);
+		selector.handleInput("x");
+		await settleSelectorInput();
+		await settleSelectorInput();
+		expect(session.recordResumeDefaultModel).toHaveBeenCalledWith(undefined);
+		expect(session.setConfiguredModelChain).toHaveBeenCalledWith("default", [], "modelRoles");
+	});
+
+	test("editing DEFAULT fallback refreshes the session chain with a project profile default configured", async () => {
+		const dir = TempDir.createSync("@model-default-project-profile-");
+		try {
+			await Bun.write(
+				`${dir.path()}/.cursor/settings.json`,
+				JSON.stringify({ modelProfile: { default: "profile-a" } }),
+			);
+			await Bun.write(
+				`${dir.path()}/config.yml`,
+				Bun.YAML.stringify({
+					modelRoles: { default: "provider-a/original-default:medium" },
+					task: { agentModelOverrides: { executor: "provider-a/original-executor:low" } },
+				}),
+			);
+			const settings = await Settings.loadForScope({ agentDir: dir.path(), cwd: dir.path() });
+			expect(settings.get("modelProfile.default")).toBe("profile-a");
+			const { ctx, session } = createControllerContext({ settings });
+			session.getConfiguredModelChain = () => ["provider-a/original-default:medium"];
+			session.getConfiguredModelChainState = () => ({
+				entries: ["provider-a/original-default:medium"],
+				origin: "legacy_session",
+				explicitHead: true,
+			});
+			const selector = await openReadySelector(ctx);
+			selector.handleInput("f");
+			await settleSelectorInput();
+			selector.handleInput("\n");
+			for (let i = 0; i < 50 && session.setConfiguredModelChain.mock.calls.length === 0; i++) {
+				await Bun.sleep(10);
+			}
+			expect(session.setConfiguredModelChain).toHaveBeenCalledWith(
+				"default",
+				["provider-a/original-default:medium", "provider-a/selected"],
+				"modelRoles",
+			);
+		} finally {
+			dir.removeSync();
+		}
+	});
+
+	test("clearing DEFAULT clears the saved session default even when profile materialization handles it", async () => {
+		const { ctx, settings, session } = createControllerContext();
+		settings.set("modelProfile.default", "old-profile");
+		session.getConfiguredModelChain = () => ["provider-a/original-default:medium"];
+		session.getConfiguredModelChainState = () => ({
+			entries: ["provider-a/original-default:medium"],
+			origin: "legacy_session",
+			explicitHead: true,
+		});
+		const selector = await openReadySelector(ctx);
+		selector.handleInput("x");
+		for (let i = 0; i < 50 && session.recordResumeDefaultModel.mock.calls.length === 0; i++) {
+			await Bun.sleep(10);
+		}
+		expect(session.recordResumeDefaultModel).toHaveBeenCalledWith(undefined);
+	});
+
+	test("editing DEFAULT fallback from a startup-override session updates the displayed session chain", async () => {
+		const { ctx, settings, session } = createControllerContext();
+		settings.set("modelRoles", { default: "provider-a/alternate:low" });
+		session.model = model("provider-a", "original-default") as Model;
+		session.thinkingLevel = ThinkingLevel.High;
+		session.getConfiguredModelChain = () => ["provider-a/original-default"];
+		session.getConfiguredModelChainState = () => ({
+			entries: ["provider-a/original-default"],
+			origin: "startup-override",
+			explicitHead: true,
+		});
+		const selector = await openReadySelector(ctx);
+		selector.handleInput("f");
+		await settleSelectorInput();
+		selector.handleInput("\n");
+		await settleSelectorInput();
+		await settleSelectorInput();
+		expect(session.setConfiguredModelChain).toHaveBeenCalledWith(
+			"default",
+			["provider-a/original-default:high", "provider-a/selected"],
+			"modelRoles",
+		);
+	});
+
 	test("editing global default preserves an active profile session chain", async () => {
 		const { ctx, session } = createControllerContext();
 		session.setActiveModelProfile("profile-a");
@@ -1259,12 +1401,17 @@ describe("SelectorController model batch assignments", () => {
 			const settings = await Settings.loadForScope({ agentDir: dir.path(), cwd: dir.path() });
 			expect(settings.getModelRole("default")).toBe("provider-a/project-default:high");
 			const { ctx, session } = createControllerContext({ settings });
+			session.getConfiguredModelChain = () => ["provider-a/project-default:high"];
+			session.getConfiguredModelChainState = () => ({
+				entries: ["provider-a/project-default:high"],
+				origin: "legacy_session",
+				explicitHead: true,
+			});
 			const selector = await openReadySelector(ctx);
 			selector.handleInput("f");
 			await settleSelectorInput();
 			selector.handleInput("\n");
-			await settleSelectorInput();
-			await settleSelectorInput();
+			await Bun.sleep(50);
 			expect(session.setConfiguredModelChain).not.toHaveBeenCalled();
 		} finally {
 			dir.removeSync();

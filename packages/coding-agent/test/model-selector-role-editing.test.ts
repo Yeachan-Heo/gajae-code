@@ -81,6 +81,7 @@ function createSelector(
 		profiles?: ReadonlyMap<string, ModelProfileDefinition>;
 		roleRate?: (model: Model) => number | null;
 		configuredDefaultChain?: readonly string[];
+		sessionDefaultChain?: readonly string[];
 		/** When set, the catalog stays empty until this promise resolves. */
 		catalogGate?: Promise<void>;
 		onRoleDefaultsChanged?: (change: ModelRoleDefaultsChange) => void;
@@ -130,6 +131,7 @@ function createSelector(
 			activeModelProfile: options.activeModelProfile,
 			roleRate: options.roleRate,
 			configuredDefaultChain: options.configuredDefaultChain,
+			sessionDefaultChain: options.sessionDefaultChain,
 			onRoleDefaultsChanged: change => {
 				changes.push(change);
 				options.onRoleDefaultsChanged?.(change);
@@ -146,6 +148,24 @@ function createSelector(
 	};
 	return { selector, settings, selections, changes, press, view, cancelled: () => cancelled };
 }
+
+test("role row actions edit the displayed session default chain instead of hidden settings", async () => {
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", id(claude));
+	const s = createSelector(settings, DEFAULT_MODELS, {
+		currentThinkingLevel: ThinkingLevel.High,
+		sessionDefaultChain: [`${id(o3)}:high`, `${id(gpt4o)}:low`],
+	});
+	await settle();
+
+	const rendered = s.view(140);
+	expect(rendered).toContain(`${id(o3)} (high)`);
+	expect(rendered).toContain("retry 1");
+	expect(rendered).toContain(`${id(gpt4o)} (low)`);
+	s.press(down, "x");
+	await settle();
+	expect(settings.getModelRole("default")).toBe(`${id(o3)}:high`);
+});
 
 test("Roles renders fallback retry rows, cycle/compaction footer, and stays bounded at narrow widths", async () => {
 	const settings = Settings.isolated();

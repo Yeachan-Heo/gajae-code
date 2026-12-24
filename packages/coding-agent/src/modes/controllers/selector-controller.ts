@@ -33,7 +33,7 @@ import {
 } from "../../config/model-profile-ownership";
 import { formatModelProfileDisplayLabel, recommendModelProfileForProvider } from "../../config/model-profiles";
 import { GJC_MODEL_ASSIGNMENT_TARGETS, type GjcModelAssignmentTargetId } from "../../config/model-registry";
-import { formatModelSelectorValue } from "../../config/model-resolver";
+import { formatModelSelectorValue, splitSelectorThinkingSuffix } from "../../config/model-resolver";
 import { type ModelSelectorValue, normalizeModelSelectorValue, selectorHead } from "../../config/model-selector-value";
 import type { ModelProfileConfig } from "../../config/models-config-schema";
 import { type Settings, settings } from "../../config/settings";
@@ -277,6 +277,15 @@ interface DefaultAssignmentRollbackSnapshot {
 	canonicalVariant: string | undefined;
 	resumeDefaultSelector: string | undefined;
 	fallbackRuntimeState: DefaultFallbackRuntimeState;
+}
+
+function hasThinkingSuffix(selector: string): boolean {
+	return splitSelectorThinkingSuffix(selector).thinkingLevel !== undefined;
+}
+
+function safeSelectorBase(selector: string): string {
+	const split = splitSelectorThinkingSuffix(selector);
+	return split.thinkingLevel !== undefined ? split.selector : selector;
 }
 
 export class SelectorController {
@@ -526,6 +535,7 @@ export class SelectorController {
 			currentThinkingLevel: this.ctx.session.thinkingLevel,
 			activeModelProfile,
 			configuredDefaultChain: activeModelProfile ? this.ctx.session.getConfiguredModelChain?.("default") : undefined,
+			sessionDefaultChain: this.#sessionSavedDefaultChain(),
 		});
 		this.#modelSelector?.refreshPresetProfiles();
 		this.#settingsSelector?.refreshFromConfiguration([...this.ctx.session.modelRegistry.getModelProfiles().keys()]);
@@ -881,6 +891,7 @@ export class SelectorController {
 				currentThinkingLevel: this.ctx.session.thinkingLevel,
 				activeModelProfile: activeProfile,
 				configuredDefaultChain: activeProfile ? this.ctx.session.getConfiguredModelChain?.("default") : undefined,
+				sessionDefaultChain: this.#sessionSavedDefaultChain(),
 			});
 			modelSelector.refreshPresetProfiles(refreshedProfileName);
 		};
@@ -1694,19 +1705,72 @@ export class SelectorController {
 		await this.#runSmartRoutingIntent("Toggle", () => this.#smartRouting.setAutoroutingEnabled(enabled));
 	}
 
-	#shouldRefreshDefaultModelChain(chain: readonly string[]): boolean {
-		const activeProfile = this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default");
-		if (activeProfile !== undefined) return false;
+	/**
+	 * The default model saved in the session log, used as the /model default
+	 * display and edit baseline when the session has no active profile. Bare
+	 * legacy/startup-override heads are normalized with known thinking and
+	 * fallback-tail metadata so the displayed saved model matches the session.
+	 */
+	#sessionSavedDefaultChain(): readonly string[] | undefined {
+		const configured = this.ctx.session.getConfiguredModelChain?.("default");
+		const savedSelector = this.ctx.session.getSessionDefaultModelSelector?.();
+		const baseChain =
+			configured && configured.length > 0 ? [...configured] : savedSelector ? [savedSelector] : undefined;
+		if (!baseChain) return undefined;
 		const chainState = this.ctx.session.getConfiguredModelChainState?.("default");
+		const settingsDefault = normalizeModelSelectorValue(this.ctx.settings.getGlobal("modelRoles")?.default);
+		const baseHead = baseChain[0];
+		const settingsHead = settingsDefault[0];
+		const sameHeadBase =
+			baseHead !== undefined &&
+			settingsHead !== undefined &&
+			safeSelectorBase(baseHead) === safeSelectorBase(settingsHead);
+		// Session logs persist model_change heads without a thinking suffix. Recover
+		// the live thinking level first when the live model is still that head, so a
+		// temporary model's level cannot leak into the saved default display.
+		const recoverLiveThinking =
+			chainState === undefined || chainState.origin === "legacy_session" || chainState.origin === "startup-override";
+		const liveModel = this.ctx.session.model;
 		if (
-			chainState &&
-			(chainState.identity !== undefined ||
-				chainState.origin === "profile-activation" ||
-				chainState.origin === "startup-override" ||
-				chainState.origin === "runtime")
+			recoverLiveThinking &&
+			baseHead !== undefined &&
+			!hasThinkingSuffix(baseHead) &&
+			liveModel !== undefined &&
+			baseHead === `${liveModel.provider}/${liveModel.id}` &&
+			this.ctx.session.thinkingLevel !== undefined
 		) {
-			return false;
+			baseChain[0] = formatModelSelectorValue(baseHead, this.ctx.session.thinkingLevel);
 		}
+		// Legacy session chains record only the resolved head. Preserve the durable
+		// global thinking suffix and fallback tail when the saved model still
+		// matches that global default. Project/runtime layers are intentionally
+		// excluded because the selector edits global role bindings.
+		if (sameHeadBase && (chainState?.origin === "legacy_session" || chainState === undefined)) {
+			if (!hasThinkingSuffix(baseChain[0]!) && settingsHead) {
+				baseChain[0] = settingsHead;
+			}
+			if (settingsDefault.length > baseChain.length) {
+				baseChain.push(...settingsDefault.slice(baseChain.length));
+			}
+		}
+		// Startup overrides also persist a bare head; fall back to the global
+		// suffix only when the live model no longer matches the saved head.
+		if (
+			chainState?.origin === "startup-override" &&
+			baseHead !== undefined &&
+			sameHeadBase &&
+			!hasThinkingSuffix(baseChain[0]!) &&
+			settingsHead !== undefined &&
+			hasThinkingSuffix(settingsHead)
+		) {
+			baseChain[0] = settingsHead;
+		}
+		return baseChain;
+	}
+
+	#shouldRefreshDefaultModelChain(chain: readonly string[]): boolean {
+		const activeProfile = this.ctx.session.getActiveModelProfile?.();
+		if (activeProfile !== undefined) return false;
 		const effectiveDefault = normalizeModelSelectorValue(this.ctx.settings.getModelRole("default"));
 		return util.isDeepStrictEqual(effectiveDefault, [...chain]);
 	}
@@ -1723,6 +1787,7 @@ export class SelectorController {
 					configuredDefaultChain: activeProfile
 						? this.ctx.session.getConfiguredModelChain?.("default")
 						: undefined,
+					sessionDefaultChain: this.#sessionSavedDefaultChain(),
 				});
 			};
 			modelSelector = new ModelSelectorComponent(
@@ -1933,6 +1998,7 @@ export class SelectorController {
 								configuredDefaultChain: activeProfile
 									? this.ctx.session.getConfiguredModelChain?.("default")
 									: undefined,
+								sessionDefaultChain: this.#sessionSavedDefaultChain(),
 							});
 							// A DEFAULT pick awaited setModel: a newer recorded choice keeps the MRU head.
 							if (defaultUsageSequence !== undefined)
@@ -2071,6 +2137,7 @@ export class SelectorController {
 					configuredDefaultChain: this.ctx.session.getActiveModelProfile?.()
 						? this.ctx.session.getConfiguredModelChain?.("default")
 						: undefined,
+					sessionDefaultChain: this.#sessionSavedDefaultChain(),
 					roleRate: model => {
 						const last = this.ctx.session.messages.findLast(
 							message =>
@@ -2101,6 +2168,12 @@ export class SelectorController {
 								});
 							}
 						}
+						const clearingDefault =
+							change.role === "default" &&
+							change.target === "modelRoles" &&
+							change.chain !== undefined &&
+							change.chain.length === 0;
+						if (clearingDefault) this.ctx.session.recordResumeDefaultModel?.(undefined);
 						if (
 							!materialized &&
 							change.role === "default" &&

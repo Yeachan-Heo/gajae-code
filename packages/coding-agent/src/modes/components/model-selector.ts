@@ -645,6 +645,8 @@ export class ModelSelectorComponent extends Container {
 	#currentThinkingLevel?: ThinkingLevel;
 	#activeModelProfile?: string;
 	#configuredDefaultChain?: readonly string[];
+	/** Saved session default chain shown and edited as the non-profile /model default. */
+	#sessionDefaultChain?: readonly string[];
 	#isFastForProvider: (provider?: string, supportsServiceTier?: boolean) => boolean = () => false;
 	#isFastForSubagentProvider: (provider?: string, supportsServiceTier?: boolean) => boolean = () => false;
 	#isCurrentModelFastModeActive: () => boolean = () => false;
@@ -749,6 +751,8 @@ export class ModelSelectorComponent extends Container {
 			currentThinkingLevel?: ThinkingLevel;
 			activeModelProfile?: string;
 			configuredDefaultChain?: readonly string[];
+			/** Saved session default model chain shown by /model. */
+			sessionDefaultChain?: readonly string[];
 			smartRoutingPreview?: (draft: AutoroutingSetup) => RoutingSettingsPreview;
 			smartRoutingDiscardPreview?: (preview: RoutingSettingsPreview) => void;
 			smartRoutingStateUnknown?: () => boolean;
@@ -796,6 +800,7 @@ export class ModelSelectorComponent extends Container {
 		this.#currentThinkingLevel = options?.currentThinkingLevel;
 		this.#activeModelProfile = options?.activeModelProfile;
 		this.#configuredDefaultChain = options?.configuredDefaultChain;
+		this.#sessionDefaultChain = options?.sessionDefaultChain;
 		this.#isFastForProvider = options?.isFastForProvider ?? (() => false);
 		this.#isFastForSubagentProvider = options?.isFastForSubagentProvider ?? (() => false);
 		this.#isUltrafastForProvider = options?.isUltrafastForProvider ?? (() => false);
@@ -958,7 +963,14 @@ export class ModelSelectorComponent extends Container {
 	#isActiveDefaultFallback(): boolean {
 		if (!this.#currentModel) return false;
 		const configuredChain =
-			this.#configuredDefaultChain ?? normalizeModelSelectorValue(this.#settings.getModelRole("default"));
+			this.#configuredDefaultChain ??
+			normalizeModelSelectorValue(
+				!this.#activeModelProfile && this.#sessionDefaultChain?.length
+					? this.#sessionDefaultChain
+					: !this.#activeModelProfile
+						? this.#settings.getGlobal("modelRoles")?.default
+						: this.#settings.getModelRole("default"),
+			);
 		if (configuredChain.length < 2) return false;
 
 		const allModels = this.#modelRegistry.getAll(this.#authSessionId);
@@ -1007,14 +1019,13 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#effectiveRoleChain(role: ModelRoleTarget): string[] {
-		if (
-			this.#activeModelProfile &&
-			role.path === "modelRoles" &&
-			role.name === "default" &&
-			this.#configuredDefaultChain &&
-			this.#configuredDefaultChain.length > 0
-		) {
-			return [...this.#configuredDefaultChain];
+		if (role.path === "modelRoles" && role.name === "default") {
+			if (this.#activeModelProfile && this.#configuredDefaultChain && this.#configuredDefaultChain.length > 0) {
+				return [...this.#configuredDefaultChain];
+			}
+			if (!this.#activeModelProfile && this.#sessionDefaultChain && this.#sessionDefaultChain.length > 0) {
+				return [...this.#sessionDefaultChain];
+			}
 		}
 		return normalizeModelSelectorValue(this.#effectiveRoleValue(role));
 	}
@@ -1083,8 +1094,19 @@ export class ModelSelectorComponent extends Container {
 		const activeProfileBindings = activeProfile ? resolveProfileBindings(activeProfile) : undefined;
 		for (const roleTarget of this.#roleDescriptors()) {
 			const role = roleTarget.name;
-			const roleValue =
-				roleTarget.path === "modelRoles" ? this.#settings.getModelRole(role) : agentModelOverrides[role];
+			const usesSessionDefaultChain =
+				!this.#activeModelProfile &&
+				roleTarget.path === "modelRoles" &&
+				role === "default" &&
+				this.#sessionDefaultChain !== undefined &&
+				this.#sessionDefaultChain.length > 0;
+			const roleValue = usesSessionDefaultChain
+				? this.#sessionDefaultChain
+				: roleTarget.path === "modelRoles" && role === "default" && !this.#activeModelProfile
+					? this.#settings.getGlobal("modelRoles")?.default
+					: roleTarget.path === "modelRoles"
+						? this.#settings.getModelRole(role)
+						: agentModelOverrides[role];
 			if (!roleValue) continue;
 			const profileOwnsRole =
 				role === "default"
@@ -1140,12 +1162,14 @@ export class ModelSelectorComponent extends Container {
 			currentThinkingLevel?: ThinkingLevel;
 			activeModelProfile?: string;
 			configuredDefaultChain?: readonly string[];
+			sessionDefaultChain?: readonly string[];
 		} = {},
 	): void {
 		if ("currentModel" in options) this.#currentModel = options.currentModel;
 		if ("currentThinkingLevel" in options) this.#currentThinkingLevel = options.currentThinkingLevel;
 		if ("activeModelProfile" in options) this.#activeModelProfile = options.activeModelProfile;
 		if ("configuredDefaultChain" in options) this.#configuredDefaultChain = options.configuredDefaultChain;
+		if ("sessionDefaultChain" in options) this.#sessionDefaultChain = options.sessionDefaultChain;
 		this.#refreshCatalogView();
 	}
 
@@ -2630,18 +2654,25 @@ export class ModelSelectorComponent extends Container {
 	#buildCustomModelProfileSnapshot(): ModelProfileConfig {
 		const modelMapping: ModelProfileConfig["model_mapping"] = {};
 		const scopedCatalog = this.#scopedCatalogReader();
-		// Prefer the session's configured default chain so fallback tails are
-		// never dropped from the snapshot; the live model only replaces the head.
-		if (this.#configuredDefaultChain && this.#configuredDefaultChain.length > 0) {
-			const head = this.#formatCurrentModelSelector() ?? this.#configuredDefaultChain[0]!;
-			const tail = this.#configuredDefaultChain.slice(1);
+		const savedDefaultChain = this.#sessionDefaultChain;
+		const configuredDefaultChain = this.#configuredDefaultChain;
+		// Prefer the saved session default chain so fallback tails are preserved
+		// and a temporary live model cannot become the snapshot default.
+		if (savedDefaultChain && savedDefaultChain.length > 0) {
+			const resolvedDefault = this.#resolveProfileModelSelector(savedDefaultChain, scopedCatalog);
+			if (resolvedDefault) modelMapping.default = resolvedDefault;
+		} else if (configuredDefaultChain && configuredDefaultChain.length > 0) {
+			const head = this.#formatCurrentModelSelector() ?? configuredDefaultChain[0]!;
+			const tail = configuredDefaultChain.slice(1);
 			modelMapping.default = tail.length > 0 ? [head, ...tail] : head;
 		} else {
 			const currentModelSelector = this.#formatCurrentModelSelector();
 			if (currentModelSelector) {
 				modelMapping.default = currentModelSelector;
 			} else {
-				const defaultRole = this.#settings.getModelRole("default");
+				const defaultRole = this.#activeModelProfile
+					? this.#settings.getModelRole("default")
+					: this.#settings.getGlobal("modelRoles")?.default;
 				const defaultSelector = this.#resolveProfileModelSelector(defaultRole, scopedCatalog);
 				if (defaultSelector) modelMapping.default = defaultSelector;
 			}
@@ -4165,10 +4196,20 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#formatRoleBindingFor(role: ModelRoleTarget, maxWidth = ROLE_BINDING_MAX_WIDTH, color?: ThemeColor): string {
+		const savedSessionDefault =
+			!this.#activeModelProfile &&
+			role.path === "modelRoles" &&
+			role.name === "default" &&
+			this.#sessionDefaultChain?.length
+				? this.#sessionDefaultChain
+				: undefined;
 		const configured =
-			role.path === "modelRoles"
-				? this.#settings.getModelRole(role.name)
-				: this.#settings.get("task.agentModelOverrides")[role.name];
+			savedSessionDefault ??
+			(role.path === "modelRoles" && role.name === "default" && !this.#activeModelProfile
+				? this.#settings.getGlobal("modelRoles")?.default
+				: role.path === "modelRoles"
+					? this.#settings.getModelRole(role.name)
+					: this.#settings.get("task.agentModelOverrides")[role.name]);
 		const selectors = normalizeModelSelectorValue(configured);
 		const head = selectors[0];
 		const assigned = this.#roles[role.name];
