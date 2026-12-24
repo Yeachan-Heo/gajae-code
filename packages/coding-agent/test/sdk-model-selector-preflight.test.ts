@@ -13,6 +13,7 @@ import {
 	type ModelSelectorPreflightInput,
 	resolveModelSelectorPreflight,
 } from "../src/sdk";
+import { AgentStorage } from "../src/session/agent-storage";
 
 async function snapshot(root: string): Promise<Record<string, string>> {
 	const result: Record<string, string> = {};
@@ -256,7 +257,7 @@ test("aborting during an in-flight settings read returns cancelled", async () =>
 	});
 });
 
-test("legacy agent database disabled providers are ignored without reading credentials", async () => {
+test("legacy agent database disabled providers are ignored without opening agent.db", async () => {
 	await fixture(true, async home => {
 		await Bun.write(
 			path.join(home, "agent/models.yml"),
@@ -264,9 +265,15 @@ test("legacy agent database disabled providers are ignored without reading crede
 		);
 		seedLegacySettings(home, ["openai"]);
 		const before = await snapshot(home);
-		const result = await resolveModelSelectorPreflight(input(home, { profile: "direct" }));
-		expect(result.status).toBe("resolved");
-		if (result.status === "resolved") expect(result.availability).toBe("auth_unknown");
+		const openSpy = vi.spyOn(AgentStorage, "open");
+		try {
+			const result = await resolveModelSelectorPreflight(input(home, { profile: "direct" }));
+			expect(result.status).toBe("resolved");
+			if (result.status === "resolved") expect(result.availability).toBe("auth_unknown");
+			expect(openSpy).not.toHaveBeenCalled();
+		} finally {
+			openSpy.mockRestore();
+		}
 		expect(await snapshot(home)).toEqual(before);
 	});
 });

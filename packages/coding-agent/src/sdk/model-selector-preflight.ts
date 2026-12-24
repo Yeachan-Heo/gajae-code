@@ -231,8 +231,9 @@ async function resolveModelSelectorPreflightInternal(
 		cacheStatus = snapshot.status;
 		cancellation.signal.throwIfAborted();
 		auth = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
-		// The shared agent database also stores credentials; preflight never reads
-		// its legacy disabledProviders row and relies only on config.yml policy.
+		// The shared agent database also stores credentials and is never opened or
+		// snapshotted here: loadReadonly stays on config.yml and project settings,
+		// relying only on config.yml policy (never the legacy disabledProviders row).
 		const settings = await awaitAbortable(Settings.loadReadonly({ agentDir, cwd }), cancellation.signal);
 		cancellation.signal.throwIfAborted();
 		registry = new ModelRegistry(auth, path.join(agentDir, "models.yml"), settings, {
