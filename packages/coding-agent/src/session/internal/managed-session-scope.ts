@@ -4368,6 +4368,33 @@ function cleanupArtifactsRemovedRecordMatches(
 	return true;
 }
 
+function readCleanupArtifactsRemovedRecord(
+	tombstone: string,
+	target: RetiredTarget,
+	attempt: number,
+	budget: CleanupReceiptReplayBudget = {
+		workUnits: 0,
+		directoryEntries: 0,
+		receiptReads: 0,
+		readBytes: 0,
+	},
+): Record<string, unknown> | undefined {
+	const receiptPath = cleanupReceiptPath(tombstone, target, "artifacts_removed", attempt);
+	if (!fs.existsSync(receiptPath)) return undefined;
+	admitCleanupReceiptReplayEntry(budget);
+	let snapshot: ManagedFileSnapshot;
+	try {
+		snapshot = captureManagedFileNoFollowBounded(receiptPath, CLEANUP_RECEIPT_REPLAY_MAX_BYTES, size =>
+			admitCleanupReceiptReplayRead(budget, size),
+		);
+	} catch (error) {
+		if (error instanceof Error && error.message === "artifact_capacity_exceeded") cleanupReceiptReplayCapacity();
+		throw error;
+	}
+	const value: unknown = JSON.parse(snapshot.bytes.toString("utf8"));
+	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
 function cleanupArtifactsRemovedEvidence(
 	scope: ManagedScope,
 	tombstone: string,
@@ -4375,19 +4402,15 @@ function cleanupArtifactsRemovedEvidence(
 	attempt: number,
 ): CleanupArtifactsRemovedEvidence | undefined {
 	try {
-		const value: unknown = JSON.parse(
-			captureManagedFileNoFollow(cleanupReceiptPath(tombstone, target, "artifacts_removed", attempt)).bytes.toString(
-				"utf8",
-			),
-		);
-		if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-		const record = value as Record<string, unknown>;
-		if (!cleanupArtifactsRemovedRecordMatches(scope, tombstone, target, record, attempt)) return undefined;
+		const record = readCleanupArtifactsRemovedRecord(tombstone, target, attempt);
+		if (!record || !cleanupArtifactsRemovedRecordMatches(scope, tombstone, target, record, attempt)) return undefined;
 		if (!retainedArtifactsRootMatches(record)) return undefined;
 		const retained = record.retainedArtifactsRoot as Record<string, unknown> | undefined;
 		return { retainedArtifactsRootPath: typeof retained?.path === "string" ? retained.path : undefined };
 	} catch (error) {
 		if ((error as Error).message === "durability_failed") throw error;
+		if (isManagedGcJournalCapacityError(error))
+			throw new SessionDeleteVerificationError("artifacts", (error as Error).message, { cause: error });
 		return undefined;
 	}
 }
@@ -4397,10 +4420,8 @@ function cleanupArtifactsRemovedReceipt(
 	target: RetiredTarget,
 	attempt: number,
 ): RetainedArtifactsRootReceipt | undefined {
-	const receiptPath = cleanupReceiptPath(tombstone, target, "artifacts_removed", attempt);
-	if (!fs.existsSync(receiptPath)) return undefined;
-	const record = JSON.parse(captureManagedFileNoFollow(receiptPath).bytes.toString("utf8")) as Record<string, unknown>;
-	if (!retainedArtifactsRootMatches(record)) return undefined;
+	const record = readCleanupArtifactsRemovedRecord(tombstone, target, attempt);
+	if (!record || !retainedArtifactsRootMatches(record)) return undefined;
 	const retained = record.retainedArtifactsRoot as Record<string, unknown> | undefined;
 	const identity = retained?.identity;
 	const tree = artifactTreeSnapshot(retained?.tree);
@@ -4464,7 +4485,8 @@ function receiptBoundScrubbedArtifactsVerifier(
 	target: RetiredTarget,
 	attempt: number,
 ): (alias: string) => boolean {
-	return alias => scrubbedArtifactRootMatchesReceipt(scope, tombstone, target, alias, [attempt]);
+	const budget: CleanupReceiptReplayBudget = { workUnits: 0, directoryEntries: 0, receiptReads: 0, readBytes: 0 };
+	return alias => scrubbedArtifactRootMatchesReceipt(scope, tombstone, target, alias, [attempt], budget);
 }
 
 function scrubbedArtifactRootMatchesReceipt(
@@ -4473,18 +4495,18 @@ function scrubbedArtifactRootMatchesReceipt(
 	target: RetiredTarget,
 	alias: string,
 	attempts: readonly number[],
+	budget: CleanupReceiptReplayBudget,
 ): boolean {
 	for (const attempt of attempts) {
 		try {
-			const evidence = cleanupArtifactsRemovedEvidence(scope, tombstone, target, attempt);
-			if (!evidence?.retainedArtifactsRootPath || evidence.retainedArtifactsRootPath !== alias) continue;
-			const proof = cleanupArtifactsRemovedReceipt(tombstone, target, attempt);
+			const record = readCleanupArtifactsRemovedRecord(tombstone, target, attempt, budget);
+			if (!record || !cleanupArtifactsRemovedRecordMatches(scope, tombstone, target, record, attempt)) continue;
+			const proof = retainedArtifactsRootProof(record);
 			if (!proof || proof.path !== alias) continue;
-			const observed = artifactIdentityAt(alias);
-			if (!observed || observed.dev !== proof.identity.dev || observed.ino !== proof.identity.ino) continue;
-			const tree = snapshotArtifactTree(alias);
-			if (artifactTreePayloadAbsent(tree) && artifactTreeReplayCompatible(tree, proof.tree)) return true;
-		} catch {
+			if (scrubbedArtifactsProofMatches(alias, proof)) return true;
+		} catch (error) {
+			if (isManagedGcJournalCapacityError(error))
+				throw new SessionDeleteVerificationError("artifacts", (error as Error).message, { cause: error });
 			// A malformed or unreadable receipt never proves scrubbed-root safety.
 		}
 	}

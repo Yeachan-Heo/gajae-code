@@ -769,6 +769,62 @@ describe("managed artifact completion receipt resume", () => {
 			expect(names.some(name => name.includes(".cleanup-completed-"))).toBe(false);
 		});
 
+		it(`bounds the occupied alias verifier receipt read via ${resumeFlow}`, async () => {
+			const fixture = await managedDeletionFixture();
+			const state = await interruptAfterScrubbedRemovingArtifacts(fixture);
+			const receiptName = fs
+				.readdirSync(state.tombstones)
+				.find(name => name.includes(".cleanup-artifacts_removed-"));
+			if (!receiptName) throw new Error("Missing artifacts_removed receipt");
+			const receiptPath = path.join(state.tombstones, receiptName);
+			const allocations = vi.spyOn(Buffer, "alloc");
+			let oversized = false;
+			const previousHook = ManagedSessionScopeTestHooks.beforeVerifiedDelete;
+			ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
+				if (oversized || event.stage !== "initial") return;
+				oversized = true;
+				const descriptor = fs.openSync(receiptPath, "r+");
+				try {
+					fs.ftruncateSync(descriptor, CLEANUP_RECEIPT_REPLAY_MAX_BYTES + 1);
+				} finally {
+					fs.closeSync(descriptor);
+				}
+			};
+			try {
+				if (resumeFlow === "public API retry") {
+					const result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
+					expect(result).toMatchObject({ kind: "error", code: "managed_gc_journal_capacity_exceeded" });
+				} else {
+					const restarted = resolveManagedScope({
+						cwd: fixture.cwd,
+						agentDir: fixture.agentDir,
+						sessionsRoot: fixture.sessionsRoot,
+					});
+					if (restarted.kind !== "resolved") throw new Error(restarted.message);
+					await expect(reconcileManagedTombstones(restarted.scope)).rejects.toThrow(
+						"managed_gc_journal_capacity_exceeded",
+					);
+				}
+				expect(
+					allocations.mock.calls.some(
+						([size]) => typeof size === "number" && size >= CLEANUP_RECEIPT_REPLAY_MAX_BYTES,
+					),
+				).toBe(false);
+			} finally {
+				ManagedSessionScopeTestHooks.beforeVerifiedDelete = previousHook;
+				allocations.mockRestore();
+			}
+			expect(oversized).toBe(true);
+			expect(fs.existsSync(fixture.transcript)).toBe(true);
+			expect(fs.existsSync(state.retainedRoot)).toBe(true);
+			expect(fs.statSync(receiptPath).size).toBe(CLEANUP_RECEIPT_REPLAY_MAX_BYTES + 1);
+			expect(
+				fs
+					.readdirSync(state.tombstones)
+					.some(name => name.endsWith(".json") && name.includes(".cleanup-completed-")),
+			).toBe(false);
+		});
+
 		it(`preserves transcript and cleanup pending receipts when receipt replay exceeds capacity via ${resumeFlow}`, async () => {
 			const fixture = await managedDeletionFixture();
 			const state = await interruptDuringScrubbedRemovingArtifacts(fixture);
@@ -827,4 +883,47 @@ describe("managed artifact completion receipt resume", () => {
 			).toBe(false);
 		});
 	}
+
+	it("bounds current artifacts_removed receipt lookup and preserves capacity errors", async () => {
+		const fixture = await managedDeletionFixture();
+		const remove = mockRetainedDirectoryRemoval();
+		const allocations = vi.spyOn(Buffer, "alloc");
+		let grownPath: string | undefined;
+		const previousHook = ManagedSessionScopeTestHooks.beforeVerifiedDelete;
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
+			if (grownPath || event.flow !== "direct" || event.stage !== "transcript-after-artifacts-removed") return;
+			const tombstones = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
+			const receiptName = fs.readdirSync(tombstones).find(name => name.includes(".cleanup-artifacts_removed-"));
+			if (!receiptName) throw new Error("Missing artifacts_removed receipt");
+			grownPath = path.join(tombstones, receiptName);
+			const descriptor = fs.openSync(grownPath, "r+");
+			try {
+				fs.ftruncateSync(descriptor, CLEANUP_RECEIPT_REPLAY_MAX_BYTES + 1);
+			} finally {
+				fs.closeSync(descriptor);
+			}
+		};
+		try {
+			const result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
+			expect(result).toMatchObject({ kind: "error", code: "managed_gc_journal_capacity_exceeded" });
+			expect(
+				allocations.mock.calls.some(
+					([size]) => typeof size === "number" && size >= CLEANUP_RECEIPT_REPLAY_MAX_BYTES,
+				),
+			).toBe(false);
+		} finally {
+			ManagedSessionScopeTestHooks.beforeVerifiedDelete = previousHook;
+			allocations.mockRestore();
+			remove.mockRestore();
+		}
+		expect(grownPath).toBeDefined();
+		if (!grownPath) throw new Error("Missing grown receipt path");
+		expect(fs.existsSync(fixture.transcript)).toBe(true);
+		expect(fs.statSync(grownPath).size).toBe(CLEANUP_RECEIPT_REPLAY_MAX_BYTES + 1);
+		expect(
+			fs
+				.readdirSync(path.dirname(grownPath))
+				.some(name => name.endsWith(".json") && name.includes(".cleanup-completed-")),
+		).toBe(false);
+	});
 });
