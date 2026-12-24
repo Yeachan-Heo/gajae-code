@@ -12,7 +12,7 @@ import { type MCPServer, mcpCapability } from "../capability/mcp";
 import { type Skill, skillCapability } from "../capability/skill";
 import { type SlashCommand, slashCommandCapability } from "../capability/slash-command";
 import { type CustomTool, toolCapability } from "../capability/tool";
-import type { LoadContext, LoadResult } from "../capability/types";
+import type { LoadContext, LoadResult, LoadResultRefusal } from "../capability/types";
 import { rootContainsGjcManifest } from "../extensibility/gjc-plugins";
 import {
 	type ClaudePluginRoot,
@@ -151,6 +151,7 @@ export async function loadMarketplaceSkills(
 ): Promise<LoadResult<Skill>> {
 	const items: Skill[] = [];
 	const warnings: string[] = [];
+	const refusals: LoadResultRefusal[] = [];
 
 	const { roots, warnings: rootWarnings } = await listNonGjcPluginRoots(
 		ctx.home,
@@ -183,9 +184,12 @@ export async function loadMarketplaceSkills(
 			items.push(skill);
 		}
 		if (result.warnings) warnings.push(...result.warnings);
+		for (const refusal of result.refusals ?? []) {
+			refusals.push(root.plugin && refusal.name ? { ...refusal, name: `${root.plugin}:${refusal.name}` } : refusal);
+		}
 	}
 
-	return { items, warnings };
+	return { items, warnings, ...(refusals.length > 0 ? { refusals } : {}) };
 }
 
 // =============================================================================

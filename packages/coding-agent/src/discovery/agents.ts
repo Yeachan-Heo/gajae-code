@@ -98,6 +98,7 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 	return {
 		items: results.flatMap(r => r.items),
 		warnings: results.flatMap(r => r.warnings ?? []),
+		refusals: results.flatMap(r => r.refusals ?? []),
 	};
 }
 
