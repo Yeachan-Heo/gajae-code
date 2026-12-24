@@ -8,6 +8,7 @@ import type {
 	AssistantMessage,
 	AssistantMessageEvent,
 	Context,
+	SimpleStreamOptions,
 	ToolChoice,
 	ToolResultMessage,
 	TSchema,
@@ -6227,17 +6228,11 @@ async function streamAssistantResponse(
 				await finishChat(aborted);
 				return aborted;
 			}
-			// Refuse a provider request the host no longer admits before observing or sending it.
+			// Refused requests must not consume the managed fallback budget.
+			let fallbackAttempt: SimpleStreamOptions["fallbackAttempt"];
 			try {
 				const release = config.beforeProviderRequest?.(config.model);
 				if (typeof release === "function") releaseProviderRequest = release;
-			} catch (error) {
-				providerReservation?.ok && providerReservation.lease.closeDiscovery();
-				throw error;
-			}
-			// Charge managed fallback budgets only after provider admission accepted this request.
-			let fallbackAttempt: ReturnType<NonNullable<AgentLoopConfig["nextFallbackAttempt"]>>;
-			try {
 				fallbackAttempt = config.fallbackManaged ? config.nextFallbackAttempt?.(config.model) : undefined;
 			} catch (error) {
 				providerReservation?.ok && providerReservation.lease.closeDiscovery();
