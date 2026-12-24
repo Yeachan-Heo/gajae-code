@@ -4649,11 +4649,18 @@ describe("sidecar I/O fallback", () => {
 			expect(manager.getLeafId()).toBe(leaf);
 			expect(manager.revisionSnapshot()).toEqual(revisions);
 			expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+			const originalTranscript = storage.readTextSync(sessionFile);
+			// Even when eager hydration would fit under the default limit, do not
+			// offer or select a branch that cannot use bounded cold activation.
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = undefined;
+			expect(getEmbeddedPromptRevision(session, "prompt-a")).toBeUndefined();
 			await expect(
 				reviseSession(session, { sessionId: session.sessionId, action: "select", entryId: "prompt-a" }),
 			).rejects.toMatchObject({ code: "invalid_input" });
 			expect(manager.getLeafId()).toBe(leaf);
-			const originalTranscript = storage.readTextSync(sessionFile);
+			expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+			expect(storage.readTextSync(sessionFile)).toBe(originalTranscript);
+			expect(materializers.map(spy => spy.mock.calls.length)).toEqual([0, 0, 0]);
 			const entryId = getEmbeddedPromptRevision(session, "nested-prompt")?.previous;
 			const selected = await reviseSession(session, { sessionId: session.sessionId, action: "select", entryId });
 			expect(selected).toMatchObject({ selected: true, leafEntryId: "compact-b" });

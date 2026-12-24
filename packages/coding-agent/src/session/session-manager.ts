@@ -17754,10 +17754,9 @@ export class SessionManager {
 		return this.#entryRevision - this.#coldBranchRebindings;
 	}
 
-	/** @internal Do not offer a branch that would require forbidden eager hydration. */
+	/** @internal Cold navigation must use the same bounded activation as native branch selection. */
 	canSelectRevisionLeaf(leafId: string): boolean {
 		if (leafId === this.#leafId || !this.#coldSidecarActive()) return true;
-		if (this.#sessionFile && this.#storage.statSync(this.#sessionFile).size <= eagerHydrationMaxBytes()) return true;
 		return this.#activateColdBranch(leafId, true);
 	}
 

@@ -845,9 +845,10 @@ invokes neither callback.
 moving the session. Only answered branches are navigation targets. An unanswered
 prompt at the current leaf can show navigation to earlier answers, but it is not
 a target from another prompt. The helper returns `undefined` for a single choice,
-a missing prompt, or a transitioning or disposed session. On a bounded cold
-transcript, branches that cannot be activated within the memory budget are
-omitted; selecting such a branch directly returns `invalid_input`. Re-read it after a
+a missing prompt, or a transitioning or disposed session. On an active cold
+transcript, branches that cannot use bounded cold activation are omitted,
+including branches that would require eager hydration; selecting one directly
+returns `invalid_input` without changing the leaf. Re-read it after a
 branch change; the result is display metadata, not permission to select a branch.
 
 Retain the original text and attachment payload independently of redacted
