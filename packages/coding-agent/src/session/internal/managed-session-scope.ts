@@ -4464,20 +4464,35 @@ function receiptBoundScrubbedArtifactsVerifier(
 	target: RetiredTarget,
 	attempt: number,
 ): (alias: string) => boolean {
-	return alias => {
+	return alias => scrubbedArtifactRootMatchesReceipt(scope, tombstone, target, alias, [attempt]);
+}
+
+function scrubbedArtifactRootMatchesReceipt(
+	scope: ManagedScope,
+	tombstone: string,
+	target: RetiredTarget,
+	alias: string,
+	attempts: readonly number[],
+): boolean {
+	for (const attempt of attempts) {
 		try {
 			const evidence = cleanupArtifactsRemovedEvidence(scope, tombstone, target, attempt);
-			if (!evidence?.retainedArtifactsRootPath || evidence.retainedArtifactsRootPath !== alias) return false;
+			if (!evidence?.retainedArtifactsRootPath || evidence.retainedArtifactsRootPath !== alias) continue;
 			const proof = cleanupArtifactsRemovedReceipt(tombstone, target, attempt);
-			if (!proof || proof.path !== alias) return false;
+			if (!proof || proof.path !== alias) continue;
 			const observed = artifactIdentityAt(alias);
-			if (!observed || observed.dev !== proof.identity.dev || observed.ino !== proof.identity.ino) return false;
+			if (!observed || observed.dev !== proof.identity.dev || observed.ino !== proof.identity.ino) continue;
 			const tree = snapshotArtifactTree(alias);
-			return artifactTreePayloadAbsent(tree) && artifactTreeReplayCompatible(tree, proof.tree);
+			if (artifactTreePayloadAbsent(tree) && artifactTreeReplayCompatible(tree, proof.tree)) return true;
 		} catch {
-			return false;
+			// A malformed or unreadable receipt never proves scrubbed-root safety.
 		}
-	};
+	}
+	return false;
+}
+
+function artifactRemovalAlias(pathname: string): string {
+	return pathname.endsWith(".removing") ? pathname : deterministicRemovalRoot(pathname);
 }
 
 function verifiedCleanupArtifactsRemovedPlan(
@@ -4508,6 +4523,13 @@ function scrubbedArtifactsProofMatches(alias: string, proof: RetainedArtifactsRo
 	}
 }
 
+/**
+ * Re-read every historical cleanup receipt for this target immediately before
+ * transcript unlink. A rebuilt retry plan can rotate `plannedArtifactsPath`;
+ * an older planned root or its deterministic `.removing` alias is still a
+ * payload-removal fence. An occupied alias is accepted only when an
+ * artifacts-removed receipt independently proves that exact scrubbed root.
+ */
 function verifyHistoricalArtifactPlansAbsent(
 	scope: ManagedScope,
 	tombstone: string,
@@ -4518,6 +4540,11 @@ function verifyHistoricalArtifactPlansAbsent(
 	const proofs = new Map<string, RetainedArtifactsRootReceipt>();
 	const removedAttempts = new Set<number>();
 	const plannedPaths = new Set<string>();
+	const addAliases = (pathname: string | undefined): void => {
+		if (pathname === undefined) return;
+		aliases.add(pathname);
+		aliases.add(artifactRemovalAlias(pathname));
+	};
 	let latestPending: CleanupReceipt | undefined;
 	try {
 		const listing = listCleanupReceiptReplayEntries(tombstone, target, ["pending", "artifacts_removed"]);
@@ -4532,15 +4559,15 @@ function verifyHistoricalArtifactPlansAbsent(
 					latestPending,
 					plannedPaths,
 				);
-				aliases.add(latestPending.plannedArtifactsPath);
-				aliases.add(deterministicRemovalRoot(latestPending.plannedArtifactsPath));
+				addAliases(latestPending.plannedArtifactsPath);
+				addAliases(latestPending.detachedArtifactsPath);
 				continue;
 			}
 			const plan = verifiedCleanupArtifactsRemovedPlan(scope, tombstone, target, record, attempt);
-			aliases.add(plan.plannedArtifactsPath);
-			aliases.add(deterministicRemovalRoot(plan.plannedArtifactsPath));
+			addAliases(plan.plannedArtifactsPath);
+			if (isQuarantinePath(target, record.detachedArtifactsPath)) addAliases(record.detachedArtifactsPath);
 			if (plan.proof) {
-				aliases.add(plan.proof.path);
+				addAliases(plan.proof.path);
 				proofs.set(plan.proof.path, plan.proof);
 			}
 			removedAttempts.add(attempt);

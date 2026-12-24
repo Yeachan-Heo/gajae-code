@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -328,6 +329,17 @@ async function interruptAfterScrubbedRemovingArtifacts(
 	if (!pending) throw new Error("Missing original pending receipt");
 	const plannedRetainedRoot = state.retainedRoot;
 	expect(plannedRetainedRoot).toBe(`${pending.plannedArtifactsPath}.removing`);
+	expect(fs.existsSync(plannedRetainedRoot)).toBe(true);
+	const retainedSnapshot = native.snapshotDirectoryTree(plannedRetainedRoot);
+	if (!retainedSnapshot.ok || !retainedSnapshot.snapshot)
+		throw new Error("Expected retained scrubbed root tree snapshot");
+	const emptySha256 = createHash("sha256").update("").digest("hex");
+	expect(
+		retainedSnapshot.snapshot.entries.every(
+			entry =>
+				entry.kind === "directory" || (entry.kind === "file" && entry.size === "0" && entry.sha256 === emptySha256),
+		),
+	).toBe(true);
 	const retainedRoot = retainedPathForRetry?.(plannedRetainedRoot) ?? plannedRetainedRoot;
 	if (retainedRoot !== plannedRetainedRoot) fs.renameSync(plannedRetainedRoot, retainedRoot);
 	const resumedReceipt = {
@@ -343,6 +355,24 @@ async function interruptAfterScrubbedRemovingArtifacts(
 	await Bun.write(path.join(state.tombstones, resumedReceiptName), JSON.stringify(resumedReceipt));
 	for (const name of state.pendingNames) fs.unlinkSync(path.join(state.tombstones, name));
 	return { tombstones: state.tombstones, retainedRoot };
+}
+
+function scrubRetainedArtifactFiles(directory: string): void {
+	for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+		const child = path.join(directory, entry.name);
+		if (entry.isDirectory()) scrubRetainedArtifactFiles(child);
+		else if (entry.isFile()) fs.truncateSync(child, 0);
+		else throw new Error(`Unexpected retained artifact entry: ${child}`);
+	}
+}
+
+function mockRetainedDirectoryRemoval() {
+	return vi.spyOn(native, "exactRemoveDirectoryTree").mockImplementation(pathname => {
+		const retainedRoot = pathname.endsWith(".removing") ? pathname : `${pathname}.removing`;
+		if (retainedRoot !== pathname) fs.renameSync(pathname, retainedRoot);
+		scrubRetainedArtifactFiles(retainedRoot);
+		return { ok: false, code: "cleanup_pending", payloadDurable: true, detachedPath: retainedRoot };
+	});
 }
 
 describe("managed artifact completion receipt resume", () => {
@@ -504,6 +534,51 @@ describe("managed artifact completion receipt resume", () => {
 		});
 	}
 
+	it("rejects a reoccupied historical artifact plan alias after retry rotation", async () => {
+		const fixture = await managedDeletionFixture();
+		const remove = mockRetainedDirectoryRemoval();
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
+			if (event.flow === "direct" && event.stage === "transcript-after-artifacts-removed")
+				throw new Error("interrupt_after_rotated_artifact_plan");
+		};
+		try {
+			await expect(deleteManagedSessionCandidate(fixture.scope, fixture.candidate)).resolves.toMatchObject({
+				kind: "error",
+				message: "interrupt_after_rotated_artifact_plan",
+			});
+		} finally {
+			ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+			remove.mockRestore();
+		}
+		const tombstones = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
+		const names = fs.readdirSync(tombstones);
+		const pendingName = names.find(name => name.includes(".cleanup-pending-1.json"));
+		if (!pendingName) throw new Error("Missing first cleanup plan");
+		const pending = (await Bun.file(path.join(tombstones, pendingName)).json()) as { plannedArtifactsPath: string };
+		expect(names.some(name => name.includes(".cleanup-pending-") && !name.includes("-1.json"))).toBe(true);
+		const historicalArtifactsPath = pending.plannedArtifactsPath;
+		fs.rmSync(`${historicalArtifactsPath}.removing`, { recursive: true, force: true });
+		let reoccupied = false;
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
+			if (event.stage !== "initial" || reoccupied) return;
+			reoccupied = true;
+			fs.mkdirSync(historicalArtifactsPath, { recursive: true });
+			fs.writeFileSync(path.join(historicalArtifactsPath, "late.txt"), "late payload");
+		};
+		try {
+			const result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
+			expect(result.kind).toBe("error");
+		} finally {
+			ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+		}
+		expect(reoccupied).toBe(true);
+		expect(fs.existsSync(fixture.transcript)).toBe(true);
+		expect(fs.readFileSync(path.join(historicalArtifactsPath, "late.txt"), "utf8")).toBe("late payload");
+		expect(
+			fs.readdirSync(tombstones).some(name => name.endsWith(".json") && name.includes(".cleanup-completed-")),
+		).toBe(false);
+	});
+
 	it("rejects a receipt-bound removing root that still carries payload", async () => {
 		const fixture = await managedDeletionFixture();
 		const { retainedRoot } = await interruptAfterScrubbedRemovingArtifacts(fixture);
@@ -606,12 +681,24 @@ describe("managed artifact completion receipt resume", () => {
 			if (!pendingName || !nextName) throw new Error("Missing replay receipts");
 			const pendingPath = path.join(state.tombstones, pendingName);
 			const nextPath = path.join(state.tombstones, nextName);
-			await Bun.write(pendingPath, "{}");
-			await Bun.write(nextPath, JSON.stringify({ schemaVersion: 2, padding: "x".repeat(4 * 1024 * 1024) }));
-			const nextSize = fs.statSync(nextPath).size;
+			const nextSize = 4 * 1024 * 1024 + 64;
 			expect(nextSize).toBeGreaterThan(1024 * 1024);
 			expect(nextSize).toBeLessThanOrEqual(CLEANUP_RECEIPT_REPLAY_MAX_BYTES);
 			const allocations = vi.spyOn(Buffer, "alloc");
+			let largeAllocation = false;
+			let mutated = false;
+			const previousHook = ManagedSessionScopeTestHooks.beforeVerifiedDelete;
+			ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
+				if (mutated || event.stage !== "initial") return;
+				mutated = true;
+				fs.writeFileSync(pendingPath, "{}");
+				const descriptor = fs.openSync(nextPath, "r+");
+				try {
+					fs.ftruncateSync(descriptor, nextSize);
+				} finally {
+					fs.closeSync(descriptor);
+				}
+			};
 			try {
 				if (resumeFlow === "public API retry") {
 					const result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
@@ -625,10 +712,13 @@ describe("managed artifact completion receipt resume", () => {
 					if (restarted.kind !== "resolved") throw new Error(restarted.message);
 					await expect(reconcileManagedTombstones(restarted.scope)).rejects.toThrow("durability_failed");
 				}
+				largeAllocation = allocations.mock.calls.some(([size]) => typeof size === "number" && size >= nextSize);
 			} finally {
+				ManagedSessionScopeTestHooks.beforeVerifiedDelete = previousHook;
 				allocations.mockRestore();
 			}
-			expect(allocations.mock.calls.some(([size]) => typeof size === "number" && size >= nextSize)).toBe(false);
+			expect(mutated).toBe(true);
+			expect(largeAllocation).toBe(false);
 			expect(fs.existsSync(fixture.transcript)).toBe(true);
 			expect(fs.existsSync(pendingPath)).toBe(true);
 			expect(fs.existsSync(nextPath)).toBe(true);
