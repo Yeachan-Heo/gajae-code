@@ -41,6 +41,11 @@ export function needsTelegramDaemonGenerationGuard(paths: readonly string[]): bo
 // suites across the matrix. Dev keeps the default; Main CI full mode overrides
 // via CI_CODING_AGENT_TEST_SHARDS to bound the long tail.
 const DEFAULT_CODING_AGENT_TEST_SHARDS = 8;
+// Mirrors the coding-agent tests excluded from package shards in
+// scripts/run-bun-test-files.ts; they must stay standalone when shards run.
+const CODING_AGENT_SHARD_EXCLUDED_TEST_PATHS = new Set([
+	"packages/coding-agent/test/tools/bash-master-owner-session-id.test.ts",
+]);
 
 function codingAgentTestShards(): number {
 	return positiveIntFromEnv("CI_CODING_AGENT_TEST_SHARDS", DEFAULT_CODING_AGENT_TEST_SHARDS);
@@ -283,6 +288,8 @@ const BEHAVIORAL_OWNER_TESTS: Readonly<Record<string, readonly string[]>> = {
 		"packages/coding-agent/test/agent-session-before-agent-start-attribution.test.ts",
 		"packages/coding-agent/test/agent-session-promotion-identity.test.ts",
 		"packages/coding-agent/test/agent-session-terminal-abort-chain.test.ts",
+		// Awaited-job hold/delivery ownership spans AgentSession and is not basename-matched.
+		"packages/coding-agent/test/awaited-jobs-held-host.test.ts",
 		SESSION_OWNER_ATTACH_TEST,
 	],
 	// Session-manager owns the in-memory session lifecycle, whose integration
@@ -343,6 +350,8 @@ const BEHAVIORAL_OWNER_TESTS: Readonly<Record<string, readonly string[]>> = {
 	"packages/coding-agent/src/sdk/session.ts": [
 		...EXTENSIBILITY_BEHAVIORAL_OWNER_TESTS,
 		"packages/coding-agent/test/sdk-mcp-discovery.test.ts",
+		// Startup credential-pin handoff spans createAgentSession and is not basename-matched.
+		"packages/coding-agent/test/startup-credential-pin-handoff.test.ts",
 		SESSION_OWNER_ATTACH_TEST,
 	],
 };
@@ -2006,9 +2015,31 @@ export async function planTargetedTasks(
 		addTestFileTask(tasks, canary);
 	}
 
+	pruneRedundantCodingAgentStandaloneTests(tasks);
 	await ensureNativeBuild(tasks);
 
 	return Array.from(tasks.values());
+}
+
+function hasCompleteCodingAgentShardCoverage(tasks: ReadonlyMap<string, Task>): boolean {
+	const total = codingAgentTestShards();
+	for (let shard = 1; shard <= total; shard++) {
+		if (!tasks.has(`test:@gajae-code/coding-agent:shard-${shard}-of-${total}`)) return false;
+	}
+	return true;
+}
+
+// A complete coding-agent shard set already runs every non-excluded test file in
+// the package. Drop standalone tasks for those files so changed paths and
+// canaries cannot run the same regression twice in one plan.
+function pruneRedundantCodingAgentStandaloneTests(tasks: Map<string, Task>): void {
+	if (!hasCompleteCodingAgentShardCoverage(tasks)) return;
+	for (const key of Array.from(tasks.keys())) {
+		if (!key.startsWith("test:packages/coding-agent/")) continue;
+		const testFile = key.slice("test:".length);
+		if (!isTestFilePath(testFile) || CODING_AGENT_SHARD_EXCLUDED_TEST_PATHS.has(testFile)) continue;
+		tasks.delete(key);
+	}
 }
 
 // Add a task that runs exactly one test file. Keyed as `test:<repo-relative-path>`
@@ -2082,7 +2113,7 @@ function addPackageTestTasks(tasks: Map<string, Task>, workspacePackage: Workspa
 	}
 
 	const total = codingAgentTestShards();
-	addTestFileTask(tasks, "packages/coding-agent/test/tools/bash-master-owner-session-id.test.ts");
+	for (const testFile of CODING_AGENT_SHARD_EXCLUDED_TEST_PATHS) addTestFileTask(tasks, testFile);
 	for (let shard = 1; shard <= total; shard++) {
 		addCodingAgentTestShard(tasks, shard, total);
 	}

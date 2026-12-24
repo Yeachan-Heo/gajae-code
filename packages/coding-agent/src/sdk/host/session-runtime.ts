@@ -40,6 +40,7 @@ import { normalizeGoal } from "../../goals/state";
 import { toAgentWireEventPayload, toCompactTurnStreamEventPayload } from "../../modes/shared/agent-wire/event-envelope";
 import type { AgentSessionEvent, QueuedRunStartFailure } from "../../session/agent-session";
 import { clearContextForCommand } from "../../session/context-clear";
+import { isQueuedSubmissionUncertainError } from "../../session/internal/prompt-ingress-refusal";
 import { RESPONSE_LANGUAGE_REMINDER_TYPE } from "../../session/response-language";
 import type { SdkRunCapability } from "../../session/sdk-run-capability";
 import {
@@ -5013,8 +5014,14 @@ function createControlSurface(
 		try {
 			await dispatch({ commandId: reservation.result.commandId, turnId: reservation.result.turnId });
 		} catch (error) {
-			const settled = await durable.settleSteer(clientRef, "rejected", error);
-			if (expectedSdkRunToken !== undefined) throw error;
+			const uncertain = isQueuedSubmissionUncertainError(error);
+			// A failed settlement write must not replace the uncertainty of a steer
+			// that may already have run: keep the dispatching reservation, which
+			// replays as uncertain, just like the acceptance-write failure branch.
+			const settled = await durable
+				.settleSteer(clientRef, uncertain ? "uncertain" : "rejected", error)
+				.catch(() => durable.lookupSteer(clientRef));
+			if (expectedSdkRunToken !== undefined && !uncertain) throw error;
 			return { accepted: false, ...settled };
 		}
 		try {
