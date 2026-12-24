@@ -3,6 +3,7 @@ import * as crypto from "node:crypto";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { getEmbeddedPromptRevision } from "@gajae-code/coding-agent/sdk";
 import { getBlobsDir, getResidentCacheRootDir, getSidecarCacheRootDir, logger, TempDir } from "@gajae-code/utils";
 import { sweepResidentCacheRoot } from "../../src/session/blob-store";
 import {
@@ -4518,6 +4519,113 @@ describe("sidecar I/O fallback", () => {
 			expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(false);
 		} finally {
 			await manager.close();
+		}
+	});
+	it("projects cold prompt revisions without public materializer calls", async () => {
+		const storage = new MemorySessionStorage();
+		const sessionFile = "/sessions/cold-revision-projection.jsonl";
+		const at = (second: number) => `2026-01-01T00:00:0${second}.000Z`;
+		const user = (id: string, parentId: string, timestamp: string) => ({
+			type: "message",
+			id,
+			parentId,
+			timestamp,
+			message: { role: "user", content: id, timestamp: 0 },
+		});
+		const usage = {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const assistant = (id: string, parentId: string, timestamp: string) => ({
+			type: "message",
+			id,
+			parentId,
+			timestamp,
+			message: {
+				role: "assistant",
+				content: [{ type: "text", text: id }],
+				api: "x",
+				provider: "x",
+				model: "x",
+				usage,
+				stopReason: "stop",
+				timestamp: 0,
+			},
+		});
+		const node = (id: string, parentId: string | null) => ({
+			type: "custom",
+			id,
+			parentId,
+			timestamp: "0",
+			customType: "node",
+			data: {},
+		});
+		const records = [
+			{ type: "session", version: 5, id: "cold-revision", timestamp: "0", cwd: "/cwd" },
+			node("root", null),
+			user("prompt-a", "root", at(1)),
+			assistant("answer-a", "prompt-a", at(2)),
+			user("prompt-b", "root", at(3)),
+			assistant("answer-b", "prompt-b", at(4)),
+			node("nested", "root"),
+			user("nested-prompt", "nested", at(5)),
+			assistant("nested-answer", "nested-prompt", at(6)),
+			{
+				type: "compaction",
+				id: "compact",
+				parentId: "nested-answer",
+				timestamp: at(7),
+				summary: "summary",
+				firstKeptEntryId: "nested-answer",
+				tokensBefore: 1,
+			},
+		];
+		storage.writeTextSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
+		let manager: SessionManager | undefined;
+		try {
+			manager = await SessionManager.open(
+				sessionFile,
+				SessionManager.explicitDestination("/sessions"),
+				storage,
+				"copy-retain",
+				"enabled",
+			);
+			const lifecycle = { generation: 0, transitioning: false, disposed: false };
+			const session = { sessionLifecycle: lifecycle, sessionManager: manager } as unknown as Parameters<
+				typeof getEmbeddedPromptRevision
+			>[0];
+			expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+			const leaf = manager.getLeafId();
+			const revisions = manager.revisionSnapshot();
+			const materializers = [
+				vi.spyOn(manager, "getTree"),
+				vi.spyOn(manager, "getEntries"),
+				vi.spyOn(manager, "getBranch"),
+			];
+			expect(getEmbeddedPromptRevision(session, "prompt-a")).toEqual({ index: 0, count: 3, next: "prompt-b" });
+			expect(getEmbeddedPromptRevision(session, "prompt-b")).toEqual({
+				index: 1,
+				count: 3,
+				previous: "prompt-a",
+				next: "nested-prompt",
+			});
+			expect(getEmbeddedPromptRevision(session, "nested-prompt")).toEqual({
+				index: 2,
+				count: 3,
+				previous: "prompt-b",
+			});
+			expect(materializers.map(spy => spy.mock.calls.length)).toEqual([0, 0, 0]);
+			expect(manager.getLeafId()).toBe(leaf);
+			expect(manager.revisionSnapshot()).toEqual(revisions);
+			expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		} finally {
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = undefined;
+			await manager?.close();
 		}
 	});
 	it("hydrates the authoritative transcript when an authenticated flat index omits a prefix", async () => {

@@ -820,8 +820,9 @@ input; it does not execute a local command handler.
 
 Both methods accept `onPreflightAcceptCommit?: () => void | Promise<void>`.
 The SDK awaits this callback before admitting the input. A rejected callback
-prevents admission, skips `onRunAccepted` and provider work, and releases only
-that invocation's image reservation. Cancellation and controller ownership are
+prevents admission, skips `onRunAccepted` and the requested response run, and
+releases only that invocation's image reservation. Pre-prompt maintenance can
+already have run, including a provider call and transcript entry for compaction. Cancellation and controller ownership are
 rechecked after an awaited callback. Use this fence to persist an
 embedder-owned delivery record before execution can begin, not as proof that
 execution or transcript persistence has happened: subsequent cancellation or
@@ -829,7 +830,7 @@ ingress checks can still prevent a run.
 
 Direct `prompt` also accepts `onRunAccepted?: (handle: AttemptRunHandle) => void | Promise<void>`.
 It fires only after a run is accepted — after `onPreflightAcceptCommit` resolves
-and before `agent_start` and provider work — and may fire again for replacement
+and before `agent_start` and the response provider request — and may fire again for replacement
 handles of that same logical run. Errors from `onRunAccepted` are contained by
 `AgentSession` and do not fail the prompt.
 

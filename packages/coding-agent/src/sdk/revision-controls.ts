@@ -1,7 +1,7 @@
 import { type AttemptScope, attemptScopesEqual } from "@gajae-code/agent-core/attempt-scope";
 import type { ImageContent } from "@gajae-code/ai/core";
 import type { AgentSession, PromptOptions } from "../session/agent-session";
-import { getSessionMessageEntryId, type SessionEntry, type SessionManager } from "../session/session-manager";
+import { getSessionMessageEntryId, type SessionManager, type SessionRevisionNode } from "../session/session-manager";
 import { PromptImageUploadStore, retirePromptImageReservation } from "./host/prompt-image-upload";
 import {
 	normalizeSdkRevisionInput,
@@ -201,52 +201,60 @@ function rememberBranch(manager: SessionManager): void {
 	if (changed) state.version++;
 }
 
-function selectionLeaf(manager: SessionManager, entryId: string): string {
+function selectionLeaf(manager: SessionManager, entryId: string): string | undefined {
 	const remembered = branchLeaves(manager).get(entryId);
-	if (remembered && manager.getEntry(remembered) && manager.getBranch(remembered).some(entry => entry.id === entryId))
-		return remembered;
+	if (remembered && branchAnswer(manager, entryId, remembered) !== undefined) return remembered;
 	const visited = new Set<string>();
 	let current = entryId;
 	while (!visited.has(current)) {
 		visited.add(current);
-		const next = orderedRevisionEntries(manager.getChildren(current)).at(-1);
+		const children = manager.getRevisionChildren(current);
+		if (!children) return undefined;
+		const next = orderedRevisionEntries(children).at(-1);
 		if (!next) break;
 		current = next.id;
 	}
 	return current;
 }
 
-function answeredBranch(manager: SessionManager, entryId: string, leaf: string): boolean {
-	const branch = manager.getBranch(leaf);
-	const index = branch.findIndex(entry => entry.id === entryId);
-	return (
-		index >= 0 &&
-		branch.slice(index + 1).some(entry => entry.type === "message" && entry.message.role === "assistant")
-	);
+/** Undefined means the branch does not contain this prompt. */
+function branchAnswer(manager: SessionManager, entryId: string, leaf: string): boolean | undefined {
+	const visited = new Set<string>();
+	let answered = false;
+	let id: string | null = leaf;
+	while (id && !visited.has(id)) {
+		if (id === entryId) return answered;
+		visited.add(id);
+		const node = manager.getRevisionNode(id);
+		if (!node) return undefined;
+		if (node.role === "assistant") answered = true;
+		id = node.parentId;
+	}
+	return undefined;
 }
 
 /** Read-only equivalent of the leaf a select of `entryId` would navigate to. */
-function revisionSelectionLeaf(manager: SessionManager, entryId: string): string {
+function revisionSelectionLeaf(manager: SessionManager, entryId: string): string | undefined {
 	const leaf = manager.getLeafId();
-	if (leaf && manager.getBranch(leaf).some(entry => entry.id === entryId)) return leaf;
+	if (leaf && branchAnswer(manager, entryId, leaf) !== undefined) return leaf;
 	return selectionLeaf(manager, entryId);
 }
 
 /** Whether selecting `entryId` would land on a branch with an assistant answer after it. */
 function isRevisionSelectable(manager: SessionManager, entryId: string): boolean {
-	return answeredBranch(manager, entryId, revisionSelectionLeaf(manager, entryId));
+	const leaf = revisionSelectionLeaf(manager, entryId);
+	return leaf !== undefined && branchAnswer(manager, entryId, leaf) === true;
 }
 
-const isUserPrompt = (entry: SessionEntry | undefined): boolean =>
-	entry?.type === "message" && entry.message.role === "user";
-const isConversation = (entry: SessionEntry): boolean =>
+const isUserPrompt = (entry: SessionRevisionNode): boolean => entry.role === "user";
+const isConversation = (entry: SessionRevisionNode): boolean =>
 	entry.type === "message" ||
 	entry.type === "custom_message" ||
 	entry.type === "compaction" ||
 	entry.type === "branch_summary";
 
 /** Oldest first, retaining manager order for ties and unreadable timestamps. */
-function orderedRevisionEntries(entries: SessionEntry[]): SessionEntry[] {
+function orderedRevisionEntries(entries: SessionRevisionNode[]): SessionRevisionNode[] {
 	return entries
 		.map((entry, order) => ({ entry, order, time: Date.parse(entry.timestamp) }))
 		.sort((left, right) => {
@@ -297,21 +305,21 @@ export function getEmbeddedPromptRevision(session: AgentSession, entryId: string
 	}
 	const cached = cache.revisions.get(entryId);
 	if (cached !== undefined) return cached ? { ...cached } : undefined;
-	const entry = manager.getEntry(entryId);
+	const entry = manager.getRevisionNode(entryId);
 	if (!entry || !isUserPrompt(entry)) return undefined;
 	let anchor = entry.parentId;
 	const ancestors = new Set<string>();
 	while (anchor) {
 		if (ancestors.has(anchor)) return undefined;
 		ancestors.add(anchor);
-		const parent = manager.getEntry(anchor);
-		if (!parent || isConversation(parent)) break;
+		const parent = manager.getRevisionNode(anchor);
+		if (!parent) return undefined;
+		if (isConversation(parent)) break;
 		anchor = parent.parentId;
 	}
-	const children = (id: string | null) =>
-		orderedRevisionEntries(id === null ? manager.getTree().map(node => node.entry) : manager.getChildren(id));
-	const prompts: SessionEntry[] = [];
-	const pending = children(anchor);
+	const prompts: SessionRevisionNode[] = [];
+	const pending = manager.getRevisionChildren(anchor);
+	if (!pending) return undefined;
 	const visited = new Set<string>();
 	for (let index = 0; index < pending.length; index++) {
 		const candidate = pending[index]!;
@@ -319,8 +327,14 @@ export function getEmbeddedPromptRevision(session: AgentSession, entryId: string
 		visited.add(candidate.id);
 		if (isUserPrompt(candidate)) prompts.push(candidate);
 		else if (!isConversation(candidate)) {
-			for (const child of children(candidate.id)) pending.push(child);
+			const children = manager.getRevisionChildren(candidate.id);
+			if (!children) return undefined;
+			for (const child of children) pending.push(child);
 		}
+	}
+	if (prompts.length < 2) {
+		cache.revisions.set(entryId, null);
+		return undefined;
 	}
 	const revisions = orderedRevisionEntries(prompts).filter(
 		prompt => (prompt.id === entryId && leaf === entryId) || isRevisionSelectable(manager, prompt.id),
@@ -417,7 +431,8 @@ export async function reviseSession(
 	// Resolve the selection leaf before rememberBranch can evict the remembered
 	// continuation, so read-only projections and select observe the same target.
 	const leafToSelect = request.action === "select" ? revisionSelectionLeaf(manager, entryId) : undefined;
-	if (leafToSelect && !answeredBranch(manager, entryId, leafToSelect)) throw new SdkRevisionError("invalid_input");
+	if (request.action === "select" && (!leafToSelect || !branchAnswer(manager, entryId, leafToSelect)))
+		throw new SdkRevisionError("invalid_input");
 	rememberBranch(manager);
 	let imageReservation: { images: ImageContent[]; release: () => void } | undefined;
 	let imageRunId: string | undefined;
@@ -490,7 +505,7 @@ export async function reviseSession(
 					session.sessionLifecycle.transitioning ||
 					manager.getLeafId() !== leafToSelect ||
 					!unchanged() ||
-					!answeredBranch(manager, entryId, leafToSelect)
+					!branchAnswer(manager, entryId, leafToSelect)
 				)
 					throw new SdkRevisionError("resource_gone");
 				idle(session);
@@ -505,21 +520,18 @@ export async function reviseSession(
 
 			const assertPreflightCurrent = () => {
 				current();
-				// Native prompt admission may have waited behind another prompt. Refuse
-				// rather than append this edit to that competing turn, even when the
-				// competing core run is streaming before its branch entry is recorded.
 				if (session.agent.state.isStreaming) throw new SdkRevisionError("busy");
-				if (
-					manager
-						.getBranch()
-						.some(
-							entry =>
-								!before.has(entry.id) &&
-								entry.type === "message" &&
-								(entry.message.role === "user" || entry.message.role === "assistant"),
-						)
-				)
-					throw new SdkRevisionError("busy");
+				// Native admission can append metadata. Follow only that new suffix:
+				// the first pre-existing node must still be the requested edit parent.
+				let cursor = manager.getLeafId();
+				const seen = new Set<string>();
+				while (cursor !== target.parentId) {
+					if (!cursor || before.has(cursor) || seen.has(cursor)) throw new SdkRevisionError("busy");
+					seen.add(cursor);
+					const node = manager.getRevisionNode(cursor);
+					if (!node || node.role === "user" || node.role === "assistant") throw new SdkRevisionError("busy");
+					cursor = node.parentId;
+				}
 			};
 			const onPreflightAcceptCommit = runtime.onPreflightAcceptCommit;
 			await session.prompt(request.body ?? "", {
@@ -531,6 +543,7 @@ export async function reviseSession(
 					? {
 							onPreflightAcceptCommit: async () => {
 								assertPreflightCurrent();
+								const commitLeaf = manager.getLeafId();
 								try {
 									await onPreflightAcceptCommit();
 								} catch (error) {
@@ -539,6 +552,7 @@ export async function reviseSession(
 									throw failure(error);
 								}
 								assertPreflightCurrent();
+								if (manager.getLeafId() !== commitLeaf) throw new SdkRevisionError("busy");
 							},
 						}
 					: {}),

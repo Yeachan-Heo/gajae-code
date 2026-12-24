@@ -232,18 +232,36 @@ describe("SDK same-session native prompt revision", () => {
 		await prompt("replacement continuation");
 		const replacementLeaf = manager.getLeafId();
 		if (!originalLeaf || !replacementLeaf) throw new Error("Expected answered branch leaves");
+		// A newer continuation must not replace the remembered original continuation.
+		await session.navigateTree(originalLeaf, { includeTarget: true, summarize: false });
+		await prompt("newer original continuation");
+		const newerLeaf = manager.getLeafId();
+		await session.navigateTree(replacementLeaf, { includeTarget: true, summarize: false });
 		const entries = manager.getEntries();
 		const callCount = model.calls.length;
 		const navigation = spyOn(session, "navigateTree");
 		restores.push(() => navigation.mockRestore());
-		for (const [entryId, leafEntryId] of [
-			[original.id, originalLeaf],
-			[revised.replacementEntryId, replacementLeaf],
-			[original.id, originalLeaf],
-			[original.id, originalLeaf],
-			[revised.replacementEntryId, replacementLeaf],
-		]) {
-			const result = await reviseSession(session, { sessionId: session.sessionId, entryId, action: "select" });
+		let admissionCalls = 0;
+		const runtime = {
+			onPreflightAcceptCommit: async () => {
+				admissionCalls += 1;
+			},
+			onRunAccepted: () => {
+				admissionCalls += 1;
+			},
+		};
+		let currentEntryId = revised.replacementEntryId;
+		for (let step = 0; step < 4; step++) {
+			const projection = getEmbeddedPromptRevision(session, currentEntryId);
+			const neighbor = currentEntryId === original.id ? projection?.next : projection?.previous;
+			if (!neighbor) throw new Error("Expected projected revision neighbor");
+			const entryId = neighbor;
+			const leafEntryId = entryId === original.id ? originalLeaf : replacementLeaf;
+			const result = await reviseSession(
+				session,
+				{ sessionId: session.sessionId, entryId, action: "select" },
+				runtime,
+			);
 			expect(result).toEqual({
 				sessionId: session.sessionId,
 				entryId,
@@ -256,7 +274,11 @@ describe("SDK same-session native prompt revision", () => {
 			expect(session.sessionManager).toBe(manager);
 			expect(manager.getEntries()).toEqual(entries);
 			expect(model.calls).toHaveLength(callCount);
+			currentEntryId = entryId;
 		}
+		expect(newerLeaf).not.toBe(originalLeaf);
+		expect(manager.getLeafId()).not.toBe(newerLeaf);
+		expect(admissionCalls).toBe(0);
 	});
 
 	it("uses the newest continuation for an answered revision not previously remembered", async () => {
@@ -772,6 +794,31 @@ describe("SDK same-session native prompt revision", () => {
 		expect(userTexts(model, 1)).toEqual(["competing turn"]);
 		expect(manager.getLeafId()).toBe(competingLeaf);
 		expect(manager.getBranch().map(entry => entry.id)).toEqual(competingBranch);
+	});
+
+	it("rejects a preflight-commit switch to an existing branch without appending or provider work", async () => {
+		const original = await prompt("original");
+		const manager = session.sessionManager;
+		const competingLeaf = manager.getLeafId()!;
+		await session.navigateTree(original.id, { summarize: false });
+		const target = await prompt("competing branch");
+		const entries = manager.getEntries();
+		let runAcceptedCalls = 0;
+		await expect(
+			reviseSession(session, input(target.id), {
+				onPreflightAcceptCommit: async () => {
+					session.sessionManager.branch(competingLeaf);
+				},
+				onRunAccepted: () => {
+					runAcceptedCalls += 1;
+				},
+			}),
+		).rejects.toMatchObject({ code: "busy" });
+		expect(runAcceptedCalls).toBe(0);
+		expect(manager.getLeafId()).toBe(competingLeaf);
+		expect(manager.getEntries()).toEqual(entries);
+		expect(model.calls).toHaveLength(2);
+		expect(userTexts(model, 1)).toEqual(["competing branch"]);
 	});
 
 	it("rejects a competing streaming turn released from its run-accepted boundary without revision provider work", async () => {
