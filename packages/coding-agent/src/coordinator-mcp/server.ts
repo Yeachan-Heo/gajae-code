@@ -1286,6 +1286,7 @@ const PUBLIC_ERROR_MESSAGES: Record<string, string> = {
 	endpoint_stale: "Coordinator session endpoint is stale.",
 	retirement_proof_stale: "Coordinator retirement proof is stale before effect start.",
 	ambiguous: "Coordinator request outcome is ambiguous.",
+	delivery_uncertain: "Queued delivery outcome is uncertain.",
 	terminal_uncertain: "Coordinator state is uncertain.",
 	retired: "The coordinator intent was retired after exact identity proof.",
 	retire_not_allowed: "The coordinator intent is not eligible for retirement.",
@@ -1448,12 +1449,17 @@ function boundedPublicValue(value: unknown, budget: { remaining: number }, depth
 				field && typeof field === "object" && !Array.isArray(field)
 					? (field as Record<string, unknown>).message
 					: undefined;
+			const admitted =
+				field && typeof field === "object" && !Array.isArray(field)
+					? (field as Record<string, unknown>).admitted === false
+					: false;
 			output[key] = {
 				code,
 				message:
 					code === "spawn_failed" && typeof rawMessage === "string" && boundedDiagnostic !== undefined
 						? boundedPublicValue(rawMessage, budget, depth + 1)
 						: PUBLIC_ERROR_MESSAGES[code],
+				...(admitted ? { admitted: false } : {}),
 				...(boundedDiagnostic === undefined ? {} : { diagnostic: boundedDiagnostic }),
 			};
 		} else {
@@ -5093,6 +5099,7 @@ export function createCoordinatorMcpServer(options: CoordinatorMcpServerOptions 
 			throw new SdkClientError(
 				typeof error?.code === "string" ? error.code : "unavailable",
 				typeof error?.message === "string" ? error.message : `SDK ${operation} request failed.`,
+				error ?? undefined,
 			);
 		}
 		return response;
@@ -5353,11 +5360,13 @@ export function createCoordinatorMcpServer(options: CoordinatorMcpServerOptions 
 			diagnostic && diagnostic !== PUBLIC_ERROR_MESSAGES[code]
 				? `${PUBLIC_ERROR_MESSAGES[code]} Cause: ${diagnostic}`
 				: PUBLIC_ERROR_MESSAGES[code];
+		const admitted = error instanceof SdkClientError && error.admitted === false ? (false as const) : undefined;
 		return {
 			ok: false,
 			error: {
 				code,
 				message,
+				...(admitted === false ? { admitted: false } : {}),
 				...(diagnostic && diagnostic !== PUBLIC_ERROR_MESSAGES[code] ? { diagnostic } : {}),
 			},
 		};
@@ -10630,20 +10639,30 @@ export function createCoordinatorMcpServer(options: CoordinatorMcpServerOptions 
 							error: { code: "invalid_input", message: "steer cannot be combined with queue or force." },
 						};
 					const turnId = safeTurnId(args.turn_id);
+					const deliveryUncertain = (): Record<string, unknown> => ({
+						ok: false,
+						session_id: sessionId,
+						turn_id: turnId,
+						delivery: "steer",
+						queued: false,
+						consumption_verified: false,
+						error: { code: "delivery_uncertain", message: "Queued delivery outcome is uncertain." },
+					});
 					return await withToolIdempotency(
 						name,
 						idempotencyKey,
 						{ session_id: sessionId, turn_id: turnId, prompt, steer: true, allow_mutation: true },
-						async () =>
+						async recovering =>
 							await withSessionTransition(sessionId, async () => {
 								const transaction = await readSessionTransaction(questionPaths, sessionId);
 								const turn = transaction?.canonical.turns[turnId];
-								if (
-									!transaction ||
-									!turn ||
-									transaction.canonical.queue.active_turn_id !== turnId ||
-									(turn.status !== "active" && turn.status !== "waiting_for_answer")
-								)
+								const activeTurn = Boolean(
+									transaction &&
+										turn &&
+										transaction.canonical.queue.active_turn_id === turnId &&
+										(turn.status === "active" || turn.status === "waiting_for_answer"),
+								);
+								if (!recovering && !activeTurn)
 									return {
 										ok: false,
 										error: {
@@ -10651,6 +10670,10 @@ export function createCoordinatorMcpServer(options: CoordinatorMcpServerOptions 
 											message: "Feedback requires the selected active turn; no new turn was created.",
 										},
 									};
+								// A retry of an in-progress receipt must still reconcile against the same
+								// host clientRef after the turn ends: a durable host uncertainty must not
+								// be replaced by a fresh terminal refusal.
+								if (!transaction || !turn) return deliveryUncertain();
 								const runtimeCommandId = turn.delivery.runtime_command_id;
 								const runtimeTurnId = turn.delivery.runtime_turn_id;
 								if (
@@ -10658,7 +10681,8 @@ export function createCoordinatorMcpServer(options: CoordinatorMcpServerOptions 
 									runtimeCommandId.length === 0 ||
 									typeof runtimeTurnId !== "string" ||
 									runtimeTurnId.length === 0
-								)
+								) {
+									if (recovering) return deliveryUncertain();
 									return {
 										ok: false,
 										error: {
@@ -10667,8 +10691,12 @@ export function createCoordinatorMcpServer(options: CoordinatorMcpServerOptions 
 												"Feedback requires the selected active turn's runtime identity; no new turn was created.",
 										},
 									};
+								}
 								const session = asRecord(await readJsonFile(sessionFile(sessionId)));
-								if (!session) throw new Error("resource_gone");
+								if (!session) {
+									if (recovering) return deliveryUncertain();
+									throw new Error("resource_gone");
+								}
 								await assertPersistedSessionAuthority(transaction.canonical.session);
 								const clientRef = `coordinator-feedback:${createHash("sha256")
 									.update(JSON.stringify([sessionId, turnId, idempotencyKey]))
@@ -10696,15 +10724,16 @@ export function createCoordinatorMcpServer(options: CoordinatorMcpServerOptions 
 							}),
 						true,
 						response => {
+							// Transport ambiguity can be reconciled by retrying the same durable
+							// clientRef, so its receipt stays retryable. A settled host uncertainty
+							// is durable (terminalAt is present) and must be sealed into the
+							// coordinator receipt so a later retry, even after the turn ends,
+							// replays that uncertainty instead of a misleading terminal refusal.
+							const errorCode = String(asRecord(response.error)?.code);
+							if (["ambiguous", "uncertain_after_send", "connection_closed", "timeout"].includes(errorCode))
+								return true;
 							const result = asRecord(response.result);
-							const resultError = asRecord(result?.error);
-							return (
-								["ambiguous", "uncertain_after_send", "connection_closed", "timeout"].includes(
-									String(asRecord(response.error)?.code),
-								) ||
-								result?.status === "uncertain" ||
-								resultError?.code === "delivery_uncertain"
-							);
+							return result?.status === "uncertain" && typeof result.terminalAt !== "number";
 						},
 					);
 				}

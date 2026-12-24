@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createKindAwareReconciliation } from "../src/sdk/bus/kind-aware-reconciliation";
-import { createReconciliationStore } from "../src/sdk/bus/reconciliation-store";
+import { createReconciliationStore, STEER_PRE_SEND_REJECTION_PROVENANCE } from "../src/sdk/bus/reconciliation-store";
 
 describe("kind-aware reconciliation", () => {
 	test("prompt and skill clientRefs do not collide", () => {
@@ -56,6 +56,27 @@ describe("kind-aware reconciliation", () => {
 		// Acceptance hands the submission to its durable record.
 		await rec.noteAccepted("prompt", { commandId: "retry-command", turnId: "retry-turn" }, "compacting-ref");
 		expect(rec.lookupResult("prompt", { clientRef: "compacting-ref" })).toMatchObject({ status: "accepted" });
+	});
+
+	test("a failed clientRef result preserves the pre-admission refusal marker", () => {
+		const rec = createKindAwareReconciliation({ now: () => 5_000 });
+		const correlation = { commandId: "refusal-command", turnId: "refusal-turn" };
+		rec.admit("prompt", "unadmitted-ref");
+		rec.bindAdmission("prompt", "unadmitted-ref", correlation);
+		rec.releaseAdmission("prompt", "unadmitted-ref", {
+			cause: Object.assign(new Error("Cannot start a turn while a handoff is in progress."), {
+				code: "busy",
+				admitted: false,
+			}),
+		});
+		expect(rec.lookupResult("prompt", { clientRef: "unadmitted-ref" })).toMatchObject({
+			status: "failed",
+			kind: "prompt",
+			clientRef: "unadmitted-ref",
+			...correlation,
+			receiptState: "missing",
+			error: { code: "busy", admitted: false, message: expect.stringContaining("never ran") },
+		});
 	});
 
 	test("an admission released without a rejection is no longer reported", () => {
@@ -152,6 +173,7 @@ describe("kind-aware reconciliation", () => {
 					acceptedAt: 1,
 					settledAt: 2,
 					status: "rejected",
+					rejectionProvenance: STEER_PRE_SEND_REJECTION_PROVENANCE,
 					error: { code: "provider_unavailable", message: "raw steer provider secret" },
 				},
 			]);
