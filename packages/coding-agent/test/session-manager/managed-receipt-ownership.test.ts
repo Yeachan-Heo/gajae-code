@@ -598,6 +598,49 @@ describe("managed artifact completion receipt resume", () => {
 	}
 
 	for (const resumeFlow of ["public API retry", "reconcile"] as const) {
+		it(`rejects a malformed receipt before reading the next body via ${resumeFlow}`, async () => {
+			const fixture = await managedDeletionFixture();
+			const state = await interruptDuringScrubbedRemovingArtifacts(fixture);
+			const pendingName = state.pendingNames.find(name => name.endsWith(".cleanup-pending-1.json"));
+			const nextName = state.pendingNames.find(name => name.endsWith(".cleanup-pending-2.json"));
+			if (!pendingName || !nextName) throw new Error("Missing replay receipts");
+			const pendingPath = path.join(state.tombstones, pendingName);
+			const nextPath = path.join(state.tombstones, nextName);
+			await Bun.write(pendingPath, "{}");
+			await Bun.write(nextPath, JSON.stringify({ schemaVersion: 2, padding: "x".repeat(4 * 1024 * 1024) }));
+			const nextSize = fs.statSync(nextPath).size;
+			expect(nextSize).toBeGreaterThan(1024 * 1024);
+			expect(nextSize).toBeLessThanOrEqual(CLEANUP_RECEIPT_REPLAY_MAX_BYTES);
+			const allocations = vi.spyOn(Buffer, "alloc");
+			try {
+				if (resumeFlow === "public API retry") {
+					const result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
+					expect(result).toMatchObject({ kind: "error", code: "durability_failed" });
+				} else {
+					const restarted = resolveManagedScope({
+						cwd: fixture.cwd,
+						agentDir: fixture.agentDir,
+						sessionsRoot: fixture.sessionsRoot,
+					});
+					if (restarted.kind !== "resolved") throw new Error(restarted.message);
+					await expect(reconcileManagedTombstones(restarted.scope)).rejects.toThrow("durability_failed");
+				}
+			} finally {
+				allocations.mockRestore();
+			}
+			expect(allocations.mock.calls.some(([size]) => typeof size === "number" && size >= nextSize)).toBe(false);
+			expect(fs.existsSync(fixture.transcript)).toBe(true);
+			expect(fs.existsSync(pendingPath)).toBe(true);
+			expect(fs.existsSync(nextPath)).toBe(true);
+			expect(
+				fs
+					.readdirSync(state.tombstones)
+					.some(name => name.endsWith(".json") && name.includes(".cleanup-completed-")),
+			).toBe(false);
+		});
+	}
+
+	for (const resumeFlow of ["public API retry", "reconcile"] as const) {
 		it(`preserves transcript and cleanup pending receipts when receipt replay exceeds capacity via ${resumeFlow}`, async () => {
 			const fixture = await managedDeletionFixture();
 			const state = await interruptDuringScrubbedRemovingArtifacts(fixture);

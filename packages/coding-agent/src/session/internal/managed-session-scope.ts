@@ -4514,42 +4514,41 @@ function verifyHistoricalArtifactPlansAbsent(
 	target: RetiredTarget,
 	artifactsRemovedAttempt?: number,
 ): void {
-	let records: CleanupReceiptReplayRecord[];
-	try {
-		records = replayCleanupReceiptEntries(tombstone, target, ["pending", "artifacts_removed"]);
-	} catch (error) {
-		if (isManagedGcJournalCapacityError(error))
-			throw new SessionDeleteVerificationError("artifacts", (error as Error).message, { cause: error });
-		throw error;
-	}
 	const aliases = new Set<string>();
 	const proofs = new Map<string, RetainedArtifactsRootReceipt>();
 	const removedAttempts = new Set<number>();
 	const plannedPaths = new Set<string>();
 	let latestPending: CleanupReceipt | undefined;
-	for (const { state, attempt, record } of records) {
-		if (state === "pending") {
-			latestPending = parseCleanupReceiptRecord(
-				scope,
-				tombstone,
-				target,
-				record,
-				attempt,
-				latestPending,
-				plannedPaths,
-			);
-			aliases.add(latestPending.plannedArtifactsPath);
-			aliases.add(deterministicRemovalRoot(latestPending.plannedArtifactsPath));
-			continue;
+	try {
+		const listing = listCleanupReceiptReplayEntries(tombstone, target, ["pending", "artifacts_removed"]);
+		for (const { state, attempt, record } of replayCleanupReceiptEntries(listing)) {
+			if (state === "pending") {
+				latestPending = parseCleanupReceiptRecord(
+					scope,
+					tombstone,
+					target,
+					record,
+					attempt,
+					latestPending,
+					plannedPaths,
+				);
+				aliases.add(latestPending.plannedArtifactsPath);
+				aliases.add(deterministicRemovalRoot(latestPending.plannedArtifactsPath));
+				continue;
+			}
+			const plan = verifiedCleanupArtifactsRemovedPlan(scope, tombstone, target, record, attempt);
+			aliases.add(plan.plannedArtifactsPath);
+			aliases.add(deterministicRemovalRoot(plan.plannedArtifactsPath));
+			if (plan.proof) {
+				aliases.add(plan.proof.path);
+				proofs.set(plan.proof.path, plan.proof);
+			}
+			removedAttempts.add(attempt);
 		}
-		const plan = verifiedCleanupArtifactsRemovedPlan(scope, tombstone, target, record, attempt);
-		aliases.add(plan.plannedArtifactsPath);
-		aliases.add(deterministicRemovalRoot(plan.plannedArtifactsPath));
-		if (plan.proof) {
-			aliases.add(plan.proof.path);
-			proofs.set(plan.proof.path, plan.proof);
-		}
-		removedAttempts.add(attempt);
+	} catch (error) {
+		if (isManagedGcJournalCapacityError(error))
+			throw new SessionDeleteVerificationError("artifacts", (error as Error).message, { cause: error });
+		throw error;
 	}
 	if (artifactsRemovedAttempt !== undefined && !removedAttempts.has(artifactsRemovedAttempt))
 		throw new Error("durability_failed");
@@ -5047,26 +5046,34 @@ function admitCleanupReceiptReplayEntry(budget: CleanupReceiptReplayBudget): voi
 
 type CleanupReceiptReplayState = "pending" | "artifacts_removed";
 
+type CleanupReceiptReplayEntry = {
+	readonly name: string;
+	readonly state: CleanupReceiptReplayState;
+	readonly attempt: number;
+};
+
 interface CleanupReceiptReplayRecord {
 	readonly state: CleanupReceiptReplayState;
 	readonly attempt: number;
 	readonly record: Record<string, unknown>;
 }
 
-function replayCleanupReceiptEntries(
+interface CleanupReceiptReplayListing {
+	readonly directoryPath: string;
+	readonly entries: readonly CleanupReceiptReplayEntry[];
+	readonly budget: CleanupReceiptReplayBudget;
+}
+
+function listCleanupReceiptReplayEntries(
 	tombstone: string,
 	target: RetiredTarget,
 	states: readonly CleanupReceiptReplayState[],
-): CleanupReceiptReplayRecord[] {
+): CleanupReceiptReplayListing {
 	const budget: CleanupReceiptReplayBudget = { workUnits: 0, directoryEntries: 0, receiptReads: 0, readBytes: 0 };
 	const directoryPath = path.dirname(tombstone);
 	const basePrefix = `${path.basename(tombstone, ".json")}.${stableOperationName(target)}.cleanup-`;
 	const prefixes = states.map(state => ({ state, prefix: `${basePrefix}${state}-` }));
-	const entries: Array<{
-		readonly name: string;
-		readonly state: CleanupReceiptReplayState;
-		readonly attempt: number;
-	}> = [];
+	const entries: CleanupReceiptReplayEntry[] = [];
 	const directory = fs.opendirSync(directoryPath);
 	try {
 		for (;;) {
@@ -5089,14 +5096,17 @@ function replayCleanupReceiptEntries(
 	entries.sort((left, right) =>
 		left.state === right.state ? left.attempt - right.attempt : left.state === "pending" ? -1 : 1,
 	);
-	const records: CleanupReceiptReplayRecord[] = [];
-	for (const { name, state, attempt } of entries) {
+	return { directoryPath, entries, budget };
+}
+
+function* replayCleanupReceiptEntries(listing: CleanupReceiptReplayListing): Generator<CleanupReceiptReplayRecord> {
+	for (const { name, state, attempt } of listing.entries) {
 		let snapshot: ManagedFileSnapshot;
 		try {
 			snapshot = captureManagedFileNoFollowBounded(
-				path.join(directoryPath, name),
+				path.join(listing.directoryPath, name),
 				CLEANUP_RECEIPT_REPLAY_MAX_BYTES,
-				size => admitCleanupReceiptReplayRead(budget, size),
+				size => admitCleanupReceiptReplayRead(listing.budget, size),
 			);
 		} catch (error) {
 			if (error instanceof Error && error.message === "artifact_capacity_exceeded") cleanupReceiptReplayCapacity();
@@ -5104,9 +5114,8 @@ function replayCleanupReceiptEntries(
 		}
 		const value: unknown = JSON.parse(snapshot.bytes.toString("utf8"));
 		if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("durability_failed");
-		records.push({ state, attempt, record: value as Record<string, unknown> });
+		yield { state, attempt, record: value as Record<string, unknown> };
 	}
-	return records;
 }
 
 function pendingCleanupReceipt(
@@ -5117,7 +5126,8 @@ function pendingCleanupReceipt(
 	try {
 		let latest: CleanupReceipt | undefined;
 		const plannedPaths = new Set<string>();
-		for (const { attempt, record } of replayCleanupReceiptEntries(tombstone, target, ["pending"])) {
+		const listing = listCleanupReceiptReplayEntries(tombstone, target, ["pending"]);
+		for (const { attempt, record } of replayCleanupReceiptEntries(listing)) {
 			latest = parseCleanupReceiptRecord(scope, tombstone, target, record, attempt, latest, plannedPaths);
 		}
 		return latest;
