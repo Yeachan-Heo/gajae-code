@@ -243,7 +243,7 @@ function revisionSelectionLeaf(manager: SessionManager, entryId: string): string
 /** Whether selecting `entryId` would land on a branch with an assistant answer after it. */
 function isRevisionSelectable(manager: SessionManager, entryId: string): boolean {
 	const leaf = revisionSelectionLeaf(manager, entryId);
-	return leaf !== undefined && branchAnswer(manager, entryId, leaf) === true;
+	return leaf !== undefined && branchAnswer(manager, entryId, leaf) === true && manager.canSelectRevisionLeaf(leaf);
 }
 
 const isUserPrompt = (entry: SessionRevisionNode): boolean => entry.role === "user";
@@ -409,7 +409,9 @@ export async function reviseSession(
 	if (request.action !== "select" && !manager.getBranch().some(entry => entry.id === entryId))
 		throw new SdkRevisionError("resource_gone");
 	const previousLeaf = manager.getLeafId();
-	const before = new Set(manager.getEntries().map(entry => entry.id));
+	// Selection changes only the leaf. Its entry fence must not hydrate a bounded transcript.
+	const entryRevision = manager.getRevisionTopologyVersion();
+	const before = new Set(request.action === "select" ? [] : manager.getEntries().map(entry => entry.id));
 	const sameIdentity = () =>
 		!session.sessionLifecycle.disposed &&
 		session.sessionManager === manager &&
@@ -424,6 +426,7 @@ export async function reviseSession(
 		if (session.sessionLifecycle.transitioning) throw new SdkRevisionError("busy");
 	};
 	const unchanged = () => {
+		if (request.action === "select") return manager.getRevisionTopologyVersion() === entryRevision;
 		const entries = manager.getEntries();
 		return entries.length === before.size && entries.every(entry => before.has(entry.id));
 	};
@@ -431,7 +434,10 @@ export async function reviseSession(
 	// Resolve the selection leaf before rememberBranch can evict the remembered
 	// continuation, so read-only projections and select observe the same target.
 	const leafToSelect = request.action === "select" ? revisionSelectionLeaf(manager, entryId) : undefined;
-	if (request.action === "select" && (!leafToSelect || !branchAnswer(manager, entryId, leafToSelect)))
+	if (
+		request.action === "select" &&
+		(!leafToSelect || !branchAnswer(manager, entryId, leafToSelect) || !manager.canSelectRevisionLeaf(leafToSelect))
+	)
 		throw new SdkRevisionError("invalid_input");
 	rememberBranch(manager);
 	let imageReservation: { images: ImageContent[]; release: () => void } | undefined;

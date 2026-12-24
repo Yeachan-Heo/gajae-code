@@ -3,7 +3,14 @@ import * as crypto from "node:crypto";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getEmbeddedPromptRevision } from "@gajae-code/coding-agent/sdk";
+import { Agent } from "@gajae-code/agent-core";
+import { getBundledModel } from "@gajae-code/ai";
+import { createMockModel } from "@gajae-code/ai/providers/mock";
+import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { getEmbeddedPromptRevision, reviseSession } from "@gajae-code/coding-agent/sdk";
+import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
+import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { getBlobsDir, getResidentCacheRootDir, getSidecarCacheRootDir, logger, TempDir } from "@gajae-code/utils";
 import { sweepResidentCacheRoot } from "../../src/session/blob-store";
 import {
@@ -4571,6 +4578,15 @@ describe("sidecar I/O fallback", () => {
 			assistant("answer-a", "prompt-a", at(2)),
 			user("prompt-b", "root", at(3)),
 			assistant("answer-b", "prompt-b", at(4)),
+			{
+				type: "compaction",
+				id: "compact-b",
+				parentId: "answer-b",
+				timestamp: at(4),
+				summary: "summary",
+				firstKeptEntryId: "answer-b",
+				tokensBefore: 1,
+			},
 			node("nested", "root"),
 			user("nested-prompt", "nested", at(5)),
 			assistant("nested-answer", "nested-prompt", at(6)),
@@ -4585,8 +4601,11 @@ describe("sidecar I/O fallback", () => {
 			},
 		];
 		storage.writeTextSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+		const dir = TempDir.createSync("cold-revision-");
+		const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
 		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
 		let manager: SessionManager | undefined;
+		let session: AgentSession | undefined;
 		try {
 			manager = await SessionManager.open(
 				sessionFile,
@@ -4595,10 +4614,17 @@ describe("sidecar I/O fallback", () => {
 				"copy-retain",
 				"enabled",
 			);
-			const lifecycle = { generation: 0, transitioning: false, disposed: false };
-			const session = { sessionLifecycle: lifecycle, sessionManager: manager } as unknown as Parameters<
-				typeof getEmbeddedPromptRevision
-			>[0];
+			const model = createMockModel({ handler: { content: ["unexpected provider request"] } });
+			session = new AgentSession({
+				agent: new Agent({
+					initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5"), tools: [], messages: [] },
+					streamFn: model.stream,
+				}),
+				sessionManager: manager,
+				settings: Settings.isolated(),
+				modelRegistry: new ModelRegistry(auth),
+			});
+			await session.awaitSessionSettlement();
 			expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
 			const leaf = manager.getLeafId();
 			const revisions = manager.revisionSnapshot();
@@ -4607,25 +4633,40 @@ describe("sidecar I/O fallback", () => {
 				vi.spyOn(manager, "getEntries"),
 				vi.spyOn(manager, "getBranch"),
 			];
-			expect(getEmbeddedPromptRevision(session, "prompt-a")).toEqual({ index: 0, count: 3, next: "prompt-b" });
+			// The unbounded first branch has no usable compaction boundary.
+			expect(getEmbeddedPromptRevision(session, "prompt-a")).toBeUndefined();
 			expect(getEmbeddedPromptRevision(session, "prompt-b")).toEqual({
-				index: 1,
-				count: 3,
-				previous: "prompt-a",
+				index: 0,
+				count: 2,
 				next: "nested-prompt",
 			});
 			expect(getEmbeddedPromptRevision(session, "nested-prompt")).toEqual({
-				index: 2,
-				count: 3,
+				index: 1,
+				count: 2,
 				previous: "prompt-b",
 			});
 			expect(materializers.map(spy => spy.mock.calls.length)).toEqual([0, 0, 0]);
 			expect(manager.getLeafId()).toBe(leaf);
 			expect(manager.revisionSnapshot()).toEqual(revisions);
 			expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+			await expect(
+				reviseSession(session, { sessionId: session.sessionId, action: "select", entryId: "prompt-a" }),
+			).rejects.toMatchObject({ code: "invalid_input" });
+			expect(manager.getLeafId()).toBe(leaf);
+			const originalTranscript = storage.readTextSync(sessionFile);
+			const entryId = getEmbeddedPromptRevision(session, "nested-prompt")?.previous;
+			const selected = await reviseSession(session, { sessionId: session.sessionId, action: "select", entryId });
+			expect(selected).toMatchObject({ selected: true, leafEntryId: "compact-b" });
+			expect(manager.getLeafId()).toBe("compact-b");
+			expect(storage.readTextSync(sessionFile)).toBe(originalTranscript);
+			expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+			expect(model.calls).toHaveLength(0);
 		} finally {
 			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = undefined;
+			await session?.dispose();
 			await manager?.close();
+			auth.close();
+			dir.removeSync();
 		}
 	});
 	it("hydrates the authoritative transcript when an authenticated flat index omits a prefix", async () => {

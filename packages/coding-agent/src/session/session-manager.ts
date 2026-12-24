@@ -9115,6 +9115,7 @@ export class SessionManager {
 	#restartSeedAgentDir: string | undefined;
 	#restartSeedMask: SecretObfuscator | undefined;
 	#entryRevision = 0;
+	#coldBranchRebindings = 0;
 	#leafRevision = 0;
 	/** See {@link getBranchGeneration}. */
 	#branchGeneration = 0;
@@ -17748,7 +17749,19 @@ export class SessionManager {
 		return undefined;
 	}
 
-	#activateColdBranch(leafId: string): boolean {
+	/** @internal Entry fence excluding only the cache invalidation for a cold branch swap. */
+	getRevisionTopologyVersion(): number {
+		return this.#entryRevision - this.#coldBranchRebindings;
+	}
+
+	/** @internal Do not offer a branch that would require forbidden eager hydration. */
+	canSelectRevisionLeaf(leafId: string): boolean {
+		if (leafId === this.#leafId || !this.#coldSidecarActive()) return true;
+		if (this.#sessionFile && this.#storage.statSync(this.#sessionFile).size <= eagerHydrationMaxBytes()) return true;
+		return this.#activateColdBranch(leafId, true);
+	}
+
+	#activateColdBranch(leafId: string, validateOnly = false): boolean {
 		const runtime = this.#sidecarRuntime;
 		if (
 			!this.#coldSidecarActive() ||
@@ -17819,6 +17832,7 @@ export class SessionManager {
 			1024 * 1024;
 		const targetAccountedBytes = fixedReservedBytes + retainedAccountedBytes;
 		if (targetAccountedBytes > runtime.accountant.snapshot().budgetBytes) return false;
+		if (validateOnly) return true;
 		const nextEntries: FileEntry[] = [header, ...retainedLeafToBoundary.reverse()];
 		let transition: PreparedResidentStoreTransition;
 		try {
@@ -17851,6 +17865,8 @@ export class SessionManager {
 			nextEntries.filter((entry): entry is SessionEntry => entry.type !== "session").map(entry => [entry.id, entry]),
 		);
 		this.#commitResidentTextStoreTransition(transition, false);
+		// The store swap invalidates resident caches, but does not edit transcript entries.
+		this.#coldBranchRebindings++;
 		this.#usageStatistics = aggregateUsageStatistics;
 		this.#moveLeaf(leafId);
 		runtime.reducer = reducer;
