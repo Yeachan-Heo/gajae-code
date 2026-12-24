@@ -110,6 +110,17 @@ describe("AuthStorage.collectSecretValues", () => {
 		expect(exposesCredential(`token=${forked.token}`, secrets)).toBe(true);
 	});
 
+	test("redacts structured override tokens after leading JSON whitespace", () => {
+		const storage = openStorage();
+		const runtime = syntheticStructuredKey("runtime-whitespace");
+		const config = syntheticStructuredKey("config-whitespace");
+		storage.setRuntimeApiKey("synthetic-runtime", ` \t${runtime.raw}`);
+		storage.setConfigApiKey("synthetic-config", `\r\n${config.raw}`);
+		expect(new Set(storage.collectSecretValues())).toEqual(
+			new Set([` \t${runtime.raw}`, runtime.token, `\r\n${config.raw}`, config.token]),
+		);
+	});
+
 	test("omits the remote refresh sentinel from stored and structured values", async () => {
 		const storage = openStorage();
 		const access = "synthetic-oauth-access-0123456789";
@@ -126,6 +137,8 @@ describe("AuthStorage.collectSecretValues", () => {
 		await storage.set("synthetic-sentinel-provider", { type: "api_key", key: storedRaw });
 		storage.setRuntimeApiKey("synthetic-sentinel-runtime", runtimeRaw);
 		storage.setConfigApiKey("synthetic-sentinel-config", configRaw);
+		storage.setRuntimeApiKey("direct-sentinel-runtime", REMOTE_REFRESH_SENTINEL);
+		storage.setConfigApiKey("direct-sentinel-config", REMOTE_REFRESH_SENTINEL);
 
 		const secrets = storage.collectSecretValues();
 		expect(secrets).toContain(access);

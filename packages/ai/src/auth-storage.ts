@@ -4924,16 +4924,16 @@ export class AuthStorage {
 	}
 
 	/**
-	 * Every secret value this storage can hand to a provider: stored credentials (including
+	 * In-memory redaction inputs from stored credentials (including
 	 * unwrapped structured API-key tokens), runtime overrides, and config/model keys.
 	 * Keep the raw payload too because callers can echo it unchanged.
 	 */
 	collectSecretValues(): string[] {
 		const secrets = new Set<string>();
 		const addApiKeyValue = (value: string | undefined): void => {
-			if (!value) return;
+			if (!value || value === REMOTE_REFRESH_SENTINEL) return;
 			secrets.add(value);
-			const token = extractStructuredApiKeyToken(value);
+			const token = parseStructuredApiKeyToken(value);
 			if (token && token !== REMOTE_REFRESH_SENTINEL) secrets.add(token);
 		};
 		for (const entries of this.#data.values()) {
