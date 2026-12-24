@@ -1,4 +1,7 @@
 import { formatProviderCredentialHint } from "@gajae-code/ai/stream";
+import { MODEL_UNAVAILABLE_CODE, markLocalModelRefusal } from "@gajae-code/utils";
+
+export { isLocalModelRefusal, MODEL_UNAVAILABLE_CODE, markLocalModelRefusal } from "@gajae-code/utils";
 
 export const MODEL_ONBOARDING_API_PROVIDER_COMMAND =
 	"/provider add --compat <openai|anthropic> --provider <id> --base-url <url> --api-key-env <ENV> (--model <model> | --discover)";
@@ -71,4 +74,26 @@ export function formatNoCredentialOnboardingError(providerId: string): string {
 
 export function formatNoModelsAvailableFallback(): string {
 	return `No models available. ${formatModelOnboardingGuidance()}`;
+}
+
+/** Fixed recovery text for a locally evidenced model-unavailable refusal. */
+export const MODEL_UNAVAILABLE_RECOVERY_MESSAGE =
+	"Provider configuration changed. The model is no longer available with the current configuration. Choose the model again.";
+
+/**
+ * Local refusal raised at the provider send boundary when a catalog-owned
+ * model row was removed, disabled, or superseded before its request could be
+ * sent. The identity is locally marked so provider text cannot spoof it.
+ */
+export class ModelUnavailableError extends Error {
+	readonly code = MODEL_UNAVAILABLE_CODE;
+	readonly errorKind = "local_dispatch_refusal" as const;
+
+	constructor(model: { provider: string; id: string }) {
+		super(
+			`Provider configuration changed. Model ${model.provider}/${model.id} is no longer available with the current configuration. Choose the model again.`,
+		);
+		this.name = "ModelUnavailableError";
+		markLocalModelRefusal(this);
+	}
 }

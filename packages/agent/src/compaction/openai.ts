@@ -24,7 +24,7 @@ import {
 import { moveCodexInstructionsToInput } from "@gajae-code/ai/providers/openai-codex/request-transformer";
 import { parseTextSignature } from "@gajae-code/ai/providers/openai-responses-shared";
 import { transformMessages } from "@gajae-code/ai/providers/transform-messages";
-import type { AssistantMessage, Message, Model } from "@gajae-code/ai/types";
+import type { Api, AssistantMessage, Message, Model, ProviderDispatch, StreamOptions } from "@gajae-code/ai/types";
 import {
 	getOpenAIResponsesHistoryItems,
 	getOpenAIResponsesHistoryPayload,
@@ -37,6 +37,7 @@ import {
 	getStreamFirstEventTimeoutMs,
 	iterateWithIdleTimeout,
 } from "@gajae-code/ai/utils/idle-iterator";
+import { invokeProviderDispatch } from "@gajae-code/ai/utils/provider-dispatch";
 import {
 	assertEndpointConfiguration,
 	type EndpointConfiguration,
@@ -513,6 +514,28 @@ export function buildOpenAiNativeHistory(
 // Endpoint requests
 // ============================================================================
 
+type RemoteDispatchOptions = {
+	api: Api;
+	onProviderDispatch?: StreamOptions["onProviderDispatch"];
+};
+
+async function dispatchRemoteRequest(
+	options: RemoteDispatchOptions | undefined,
+	url: string,
+	headers: Headers,
+	body: string,
+): Promise<void> {
+	if (!options?.onProviderDispatch) return;
+	const dispatch: ProviderDispatch = {
+		api: options.api,
+		url,
+		method: "POST",
+		headers,
+		body,
+	};
+	await invokeProviderDispatch(options.onProviderDispatch, dispatch);
+}
+
 export async function requestOpenAiRemoteCompaction(
 	model: Model,
 	apiKey: string,
@@ -522,6 +545,7 @@ export async function requestOpenAiRemoteCompaction(
 	options?: {
 		authCredentialType?: "api_key" | "oauth";
 		endpointConfiguration?: EndpointConfiguration;
+		onProviderDispatch?: StreamOptions["onProviderDispatch"];
 	},
 ): Promise<OpenAiRemoteCompactionResponse> {
 	assertEndpointConfiguration(options?.endpointConfiguration);
@@ -560,14 +584,24 @@ export async function requestOpenAiRemoteCompaction(
 		headers[OPENAI_HEADERS.ORIGINATOR] = OPENAI_HEADER_VALUES.ORIGINATOR_CODEX;
 	}
 
+	const requestBody = JSON.stringify(request);
 	if (model.provider === "openai-codex") {
-		return requestCodexInlineCompaction(model, endpoint, headers, request, signal);
+		return requestCodexInlineCompaction(model, endpoint, headers, request, signal, {
+			api: model.api,
+			onProviderDispatch: options?.onProviderDispatch,
+		});
 	}
 
+	await dispatchRemoteRequest(
+		{ api: model.api, onProviderDispatch: options?.onProviderDispatch },
+		endpoint,
+		new Headers(headers),
+		requestBody,
+	);
 	const response = await fetch(endpoint, {
 		method: "POST",
 		headers,
-		body: JSON.stringify(request),
+		body: requestBody,
 		signal,
 	});
 
@@ -640,6 +674,7 @@ async function requestCodexInlineCompaction(
 	headers: Record<string, string>,
 	request: OpenAiRemoteCompactionRequest,
 	signal: AbortSignal | undefined,
+	dispatchOptions?: RemoteDispatchOptions,
 ): Promise<OpenAiRemoteCompactionResponse> {
 	const body = {
 		...request,
@@ -654,10 +689,13 @@ async function requestCodexInlineCompaction(
 		? AbortSignal.any([signal, requestAbortController.signal])
 		: requestAbortController.signal;
 	const idleTimeoutMs = getOpenAIStreamIdleTimeoutMs(model.provider, model.id);
+	const inlineHeaders = { ...headers, accept: "text/event-stream" };
+	const inlineBody = JSON.stringify(body);
+	await dispatchRemoteRequest(dispatchOptions, endpoint, new Headers(inlineHeaders), inlineBody);
 	const response = await fetch(endpoint, {
 		method: "POST",
-		headers: { ...headers, accept: "text/event-stream" },
-		body: JSON.stringify(body),
+		headers: inlineHeaders,
+		body: inlineBody,
 		signal: requestSignal,
 	});
 	if (!response.ok) {
@@ -718,6 +756,7 @@ export async function requestRemoteCompaction(
 	endpoint: string,
 	request: RemoteCompactionRequest,
 	signal?: AbortSignal,
+	dispatchOptions?: RemoteDispatchOptions,
 ): Promise<RemoteCompactionResponse> {
 	// The prompt embeds the serialized transcript, which can carry leaked Harmony
 	// control-token markers (e.g. `<|channel|>analysis`) from model output; a
@@ -727,10 +766,13 @@ export async function requestRemoteCompaction(
 		prompt: neutralizeReservedControlTokens(request.prompt),
 		...(request.maxTokens !== undefined ? { maxTokens: request.maxTokens } : {}),
 	};
+	const genericHeaders = { "content-type": "application/json" };
+	const genericBody = JSON.stringify(sanitizedRequest);
+	await dispatchRemoteRequest(dispatchOptions, endpoint, new Headers(genericHeaders), genericBody);
 	const response = await fetch(endpoint, {
 		method: "POST",
-		headers: { "content-type": "application/json" },
-		body: JSON.stringify(sanitizedRequest),
+		headers: genericHeaders,
+		body: genericBody,
 		signal,
 	});
 

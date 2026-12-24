@@ -582,27 +582,28 @@ export interface StreamOptions {
 	 */
 	onStreamCreated?: () => void;
 	/**
-	 * Synchronous observe/reject hook invoked immediately before each actual HTTP
-	 * send of a provider request, after every request transform (payload hooks,
-	 * compression). Every network attempt, including SDK and provider retries, is
-	 * observed.
+	 * Observe/reject hook invoked immediately before each actual HTTP send of a
+	 * provider request, after every request transform (payload hooks, compression)
+	 * and after provider-local waits such as mutation locks. Every network attempt,
+	 * including SDK and provider retries and adapter-internal corrective resends, is
+	 * observed and awaited.
 	 *
 	 * The hook has no authority to replace the request or the response: the
 	 * dispatch it receives is a detached copy, and mutating it does not change the
-	 * wire request. Throwing rejects that dispatch with zero network I/O; the
-	 * rejection is not retried and the thrown error is the stream failure.
+	 * wire request. Throwing or rejecting rejects that dispatch with zero network
+	 * I/O; the refusal is terminal, not retried, and the thrown error is the
+	 * stream failure.
 	 *
 	 * SENSITIVE: the URL (including query), headers (credentials) and body
 	 * (conversation content) must never be logged or persisted.
 	 *
-	 * Currently honoured only by the built-in Anthropic Messages transport. A
-	 * caller-supplied `client` owns its own HTTP stack, so observation there
+	 * A caller-supplied `client` owns its own HTTP stack, so observation there
 	 * cannot be guaranteed and the hook is not invoked. With a caller-supplied
 	 * `fetch`, the hook observes the handoff to that function, not any additional
 	 * transformations or network requests it performs. Cache-prefix validation
 	 * must exclude those custom transports.
 	 */
-	onProviderDispatch?: (dispatch: ProviderDispatch) => void;
+	onProviderDispatch?: (dispatch: ProviderDispatch) => unknown;
 	/** Internal authority policy: disable provider-owned retries and corrective replays. */
 	disableProviderRetries?: boolean;
 	/**
@@ -882,7 +883,8 @@ export type AssistantErrorKind =
 	| "provider_safety_stop"
 	| "local_empty_response"
 	| "local_snapshot_failure"
-	| "local_buffer_overflow";
+	| "local_buffer_overflow"
+	| "local_dispatch_refusal";
 /**
  * Structured, shape-only staging-buffer overflow diagnostic carried on the
  * terminal `AssistantMessage`. Attached only by the agent runtime from its own

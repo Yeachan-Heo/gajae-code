@@ -93,9 +93,11 @@ export function isSdkPromptFailurePhase(value: unknown): value is SdkPromptFailu
 export function promptFailureCategory(
 	code: string | undefined,
 	provenance: "agent_failed" | "deadline",
+	localRefusal = false,
 ): SdkPromptFailureCategory {
 	if (provenance === "deadline" || code === "prompt_deadline_exceeded") return "deadline";
 	if (code === undefined) return "unknown";
+	if (localRefusal && code === "model_unavailable") return "agent_runtime";
 	if (PROVIDER_TRANSPORT_CODES.has(code) || /^provider_http_5\d\d$/.test(code)) return "provider_transport";
 	if (PROVIDER_REJECTED_CODES.has(code) || /^provider_http_4\d\d$/.test(code)) return "provider_rejected";
 	if (AGENT_RUNTIME_CODES.has(code)) return "agent_runtime";
@@ -162,7 +164,12 @@ export function rephaseFailedOutcome(
 	evidence: PromptFailureEvidence,
 ): SdkPromptTerminalOutcome {
 	if (outcome.kind !== "failed") return outcome;
-	const category = promptFailureCategory(outcome.providerCode ?? outcome.code, outcome.provenance);
+	const failureCode = outcome.providerCode ?? outcome.code;
+	const category = promptFailureCategory(
+		failureCode,
+		outcome.provenance,
+		outcome.category === "agent_runtime" && failureCode === "model_unavailable",
+	);
 	const phase = promptFailurePhase(evidence);
 	const message = promptFailureMessage(phase, category);
 	// A decoded durable outcome may carry a malformed diagnostic, or a valid core
@@ -188,8 +195,9 @@ export function failedPromptOutcome(input: {
 	evidence: PromptFailureEvidence;
 	/** Revalidated here; a malformed value is dropped, never partially kept. */
 	providerDiagnostic?: ProviderDiagnostic;
+	localRefusal?: boolean;
 }): Extract<SdkPromptTerminalOutcome, { kind: "failed" }> {
-	const category = promptFailureCategory(input.providerCode ?? input.code, input.provenance);
+	const category = promptFailureCategory(input.providerCode ?? input.code, input.provenance, input.localRefusal);
 	const phase = input.phase ?? promptFailurePhase(input.evidence);
 	return {
 		kind: "failed",

@@ -103,6 +103,7 @@ import {
 import { resolveProviderFetch } from "../utils/loopback-transport";
 import { parseGitHubCopilotApiKey } from "../utils/oauth/github-copilot";
 import { getKimiCommonHeaders } from "../utils/oauth/kimi";
+import { markLocalDispatchRefusal, wrapFetchForProviderDispatch } from "../utils/provider-dispatch";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { callWithCopilotModelRetry } from "../utils/retry";
 import { resolveRetryBudget } from "../utils/retry-budget";
@@ -692,6 +693,8 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 					dispatchedAuthorization = authorization;
 					observedDispatch = true;
 				},
+				options?.onProviderDispatch,
+				error => abortTracker.abortLocally(error),
 			);
 			expectedCredentialAuthorization = expectedAuthorization;
 			const premiumRequestsTotal = copilotPremiumRequests;
@@ -2117,6 +2120,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				return;
 			}
 			const localAbortReason = abortTracker.getLocalAbortReason();
+			markLocalDispatchRefusal(output, localAbortReason);
 			const normalizedError =
 				!streamConnected && error instanceof APIConnectionTimeoutError
 					? new FirstEventTimeoutError(OPENAI_COMPLETIONS_FIRST_EVENT_TIMEOUT_MESSAGE)
@@ -2204,6 +2208,8 @@ async function createClient(
 	effectiveIdleTimeoutOverride?: number,
 	endpointConfiguration?: EndpointConfiguration,
 	onAuthorization?: (authorization: string | undefined) => void,
+	onProviderDispatch?: StreamOptions["onProviderDispatch"],
+	onDispatchReject?: (error: Error) => void,
 ): Promise<{
 	client: OpenAI;
 	copilotPremiumRequests: number | undefined;
@@ -2310,9 +2316,12 @@ async function createClient(
 	let capturedErrorResponse: CapturedHttpErrorResponse | undefined;
 	const expectedAuthorization = `Bearer ${apiKey}`;
 	const resolvedBaseFetch = resolveProviderFetch(model.provider, fetchOverride);
-	const baseFetch = onAuthorization
-		? wrapFetchForAuthorizationObservation(resolvedBaseFetch, onAuthorization)
+	const dispatchFetch = onProviderDispatch
+		? wrapFetchForProviderDispatch(resolvedBaseFetch, model.api, onProviderDispatch, onDispatchReject)
 		: resolvedBaseFetch;
+	const baseFetch = onAuthorization
+		? wrapFetchForAuthorizationObservation(dispatchFetch, onAuthorization)
+		: dispatchFetch;
 	const wrappedFetch = Object.assign(
 		async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
 			const response = await baseFetch(

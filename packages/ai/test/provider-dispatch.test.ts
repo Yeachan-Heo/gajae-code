@@ -1,0 +1,265 @@
+import { describe, expect, it, vi } from "bun:test";
+import { streamAzureOpenAIResponses } from "../src/providers/azure-openai-responses";
+import { streamOpenAIResponses } from "../src/providers/openai-responses";
+import { streamPiNative } from "../src/providers/pi-native-client";
+import type { AssistantMessageEvent, Context, FetchImpl, Model } from "../src/types";
+import { invokeProviderDispatch, isLocalDispatchRefusalError } from "../src/utils/provider-dispatch";
+
+function createSseResponse(): Response {
+	const events = [
+		{
+			type: "response.output_item.added",
+			item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] },
+		},
+		{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
+		{ type: "response.output_text.delta", delta: "Hi" },
+		{
+			type: "response.output_item.done",
+			item: {
+				type: "message",
+				id: "msg_1",
+				role: "assistant",
+				status: "completed",
+				content: [{ type: "output_text", text: "Hi" }],
+			},
+		},
+		{
+			type: "response.completed",
+			response: {
+				status: "completed",
+				usage: { input_tokens: 3, output_tokens: 1, total_tokens: 4, input_tokens_details: { cached_tokens: 0 } },
+			},
+		},
+	];
+	const payload = `${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`;
+	return new Response(payload, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+const context: Context = {
+	messages: [{ role: "user", content: "Say hi", timestamp: Date.now() }],
+};
+
+const responsesModel: Model<"openai-responses"> = {
+	id: "gpt-4o-mini",
+	name: "GPT-4o mini",
+	api: "openai-responses",
+	provider: "openai",
+	baseUrl: "https://api.openai.com/v1",
+	reasoning: false,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 128_000,
+	maxTokens: 4_096,
+};
+
+const azureModel: Model<"azure-openai-responses"> = {
+	id: "gpt-5-mini",
+	name: "GPT-5 mini",
+	api: "azure-openai-responses",
+	provider: "azure",
+	baseUrl: "https://example.openai.azure.com/openai/v1",
+	reasoning: false,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 400_000,
+	maxTokens: 128_000,
+};
+
+const piNativeModel: Model<"anthropic-messages"> = {
+	id: "claude-sonnet-4-5",
+	name: "Claude Sonnet 4.5",
+	api: "anthropic-messages",
+	provider: "anthropic",
+	baseUrl: "http://llm-gateway.internal:4000",
+	reasoning: true,
+	input: ["text"],
+	cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+	contextWindow: 200_000,
+	maxTokens: 64_000,
+	transport: "pi-native",
+};
+
+function refusalError(): Error {
+	return Object.assign(new Error("Provider configuration changed. The model is no longer available."), {
+		code: "model_unavailable",
+	});
+}
+
+function piNativeDone(): Response {
+	const events: AssistantMessageEvent[] = [
+		{
+			type: "done",
+			reason: "stop",
+			message: {
+				role: "assistant",
+				content: [{ type: "text", text: "hi" }],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: 0,
+			},
+		},
+	];
+	const body = `${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\ndata: [DONE]\n\n`;
+	return new Response(
+		new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode(body));
+				controller.close();
+			},
+		}),
+		{ status: 200, headers: { "content-type": "text/event-stream" } },
+	);
+}
+
+describe("provider send dispatch fence", () => {
+	it("awaits an async dispatch hook before OpenAI Responses reaches fetch", async () => {
+		const order: string[] = [];
+		const fetchImpl = (async () => {
+			order.push("fetch");
+			return createSseResponse();
+		}) as FetchImpl;
+
+		const message = await streamOpenAIResponses(responsesModel, context, {
+			apiKey: "test-key",
+			fetch: fetchImpl,
+			onProviderDispatch: async dispatch => {
+				order.push("dispatch:start");
+				expect(dispatch.url).toContain("/responses");
+				expect(dispatch.method).toBe("POST");
+				expect(dispatch.headers.get("authorization")).toBe("Bearer test-key");
+				expect(typeof dispatch.body).toBe("string");
+				await new Promise(resolve => setTimeout(resolve, 5));
+				order.push("dispatch:end");
+			},
+		}).result();
+
+		expect(message.stopReason).toBe("stop");
+		expect(order).toEqual(["dispatch:start", "dispatch:end", "fetch"]);
+	});
+
+	it("fences every OpenAI SDK retry and stops before the retried network send", async () => {
+		const retryableErrorResponse = () =>
+			new Response(JSON.stringify({ error: { type: "api_error", message: "boom" } }), {
+				status: 500,
+				headers: { "content-type": "application/json", "x-should-retry": "true", "retry-after-ms": "1" },
+			});
+		let fetchCalls = 0;
+		const fetchImpl = (async () => {
+			fetchCalls++;
+			return retryableErrorResponse();
+		}) as FetchImpl;
+		let dispatchCalls = 0;
+		const message = await streamOpenAIResponses(responsesModel, context, {
+			apiKey: "test-key",
+			fetch: fetchImpl,
+			requestMaxRetries: 1,
+			onProviderDispatch: async () => {
+				dispatchCalls++;
+				if (dispatchCalls === 2) throw refusalError();
+			},
+		}).result();
+
+		expect(dispatchCalls).toBe(2);
+		expect(fetchCalls).toBe(1);
+		expect(message.stopReason).toBe("error");
+		expect(message.errorKind).toBe("local_dispatch_refusal");
+		expect(message.errorCode).toBe("model_unavailable");
+	});
+
+	for (const providerName of ["OpenAI Responses", "Azure OpenAI Responses"]) {
+		it(`${providerName} refuses before fetch, does not retry, and marks the local refusal`, async () => {
+			const fetchImpl = vi.fn(async () => createSseResponse());
+			const dispatch = vi.fn(async () => {
+				throw refusalError();
+			});
+			const message =
+				providerName === "OpenAI Responses"
+					? await streamOpenAIResponses(responsesModel, context, {
+							apiKey: "test-key",
+							fetch: fetchImpl as FetchImpl,
+							requestMaxRetries: 2,
+							onProviderDispatch: dispatch,
+						}).result()
+					: await streamAzureOpenAIResponses(azureModel, context, {
+							apiKey: "test-key",
+							azureBaseUrl: azureModel.baseUrl,
+							azureApiVersion: "v1",
+							fetch: fetchImpl as FetchImpl,
+							requestMaxRetries: 2,
+							onProviderDispatch: dispatch,
+						}).result();
+
+			expect(fetchImpl).not.toHaveBeenCalled();
+			expect(dispatch).toHaveBeenCalledTimes(1);
+			expect(message.stopReason).toBe("error");
+			expect(message.errorKind).toBe("local_dispatch_refusal");
+			expect(message.errorCode).toBe("model_unavailable");
+			expect(message.errorMessage).toContain("Provider configuration changed");
+		});
+	}
+
+	it("blocks pi-native before its gateway fetch and emits a marked error event", async () => {
+		const fetchImpl = vi.fn(async () => piNativeDone());
+		const dispatch = vi.fn(async () => {
+			throw refusalError();
+		});
+
+		const message = await streamPiNative(piNativeModel, context, {
+			apiKey: "gw-bearer",
+			fetch: fetchImpl as unknown as FetchImpl,
+			onProviderDispatch: dispatch,
+		}).result();
+
+		expect(fetchImpl).not.toHaveBeenCalled();
+		expect(dispatch).toHaveBeenCalledTimes(1);
+		expect(message.stopReason).toBe("error");
+		expect(message.errorKind).toBe("local_dispatch_refusal");
+		expect(message.errorCode).toBe("model_unavailable");
+		expect(message.errorMessage).toContain("Provider configuration changed");
+	});
+
+	it("keeps dispatch callback and non-wire hooks out of the pi-native wire body", async () => {
+		let body: { options?: Record<string, unknown> } | undefined;
+		const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+			body = JSON.parse(init?.body as string) as { options?: Record<string, unknown> };
+			return piNativeDone();
+		}) as FetchImpl;
+
+		await streamPiNative(piNativeModel, context, {
+			apiKey: "gw-bearer",
+			fetch: fetchImpl,
+			onProviderDispatch: () => {},
+		}).result();
+
+		expect(body?.options && "onProviderDispatch" in body.options).toBe(false);
+	});
+
+	it("marks dispatch rejection errors as local refusals", async () => {
+		const error = refusalError();
+		await expect(
+			invokeProviderDispatch(
+				async () => {
+					throw error;
+				},
+				{
+					api: "openai-responses",
+					url: "https://example.test",
+					method: "POST",
+					headers: new Headers(),
+					body: "{}",
+				},
+			),
+		).rejects.toBe(error);
+		expect(isLocalDispatchRefusalError(error)).toBe(true);
+	});
+});

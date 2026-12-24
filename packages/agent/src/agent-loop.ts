@@ -61,8 +61,9 @@ import {
 	unicodeEscapeScalarTag,
 	verifyUnicodeEscapeEvidence,
 } from "@gajae-code/ai/utils/json-parse";
+import { isLocalDispatchRefusalError, safeLocalErrorCode } from "@gajae-code/ai/utils/provider-dispatch";
 import { requestedToolChoiceLevel } from "@gajae-code/ai/utils/tool-choice-capability";
-import { $credentialEnv, sanitizeText } from "@gajae-code/utils";
+import { $credentialEnv, MODEL_UNAVAILABLE_CODE, markLocalModelRefusal, sanitizeText } from "@gajae-code/utils";
 import { markDesignedError } from "@gajae-code/utils/error-classification";
 import * as logger from "@gajae-code/utils/logger";
 import { revokeProviderSafetyStop } from "../../ai/src/adapter-internals/provider-safety-stop";
@@ -856,6 +857,9 @@ function isManagedProviderSafetyStopAuthenticated(value: unknown): boolean {
 }
 
 function managedRetryableFailure(failure: unknown, transaction?: ManagedAttemptTransaction): boolean {
+	// A locally refused dispatch is terminal: retrying would resend against the
+	// configuration the boundary just rejected.
+	if (managedProperty(failure, "errorKind") === "local_dispatch_refusal") return false;
 	// The provider already executed tool calls in this attempt; a replay would
 	// repeat their side effects, and the attempt was published live.
 	if (transaction?.providerExecuted || managedMessageHasProviderResolvedToolCall(failure)) return false;
@@ -1084,6 +1088,13 @@ function managedFailureMessage(error: unknown, config: AgentLoopConfig): Assista
 	// One identity-checked source for BOTH local-diagnostic fields: a foreign
 	// error that self-labels `errorKind` gets neither (#4618).
 	const localDiagnostic = managedLocalErrorDiagnostic(error);
+	const localDispatchCode = isLocalDispatchRefusalError(error) ? safeLocalErrorCode(error) : undefined;
+	const localDispatchRefusal = isLocalDispatchRefusalError(error)
+		? {
+				errorKind: "local_dispatch_refusal" as const,
+				...(localDispatchCode !== undefined ? { errorCode: localDispatchCode } : {}),
+			}
+		: undefined;
 	let fallbackMessage = "Managed fallback attempt failed";
 	if (typeof errorMessage === "string") fallbackMessage = errorMessage;
 	else {
@@ -1096,7 +1107,7 @@ function managedFailureMessage(error: unknown, config: AgentLoopConfig): Assista
 	// The overflow error's own message already carries the stable prefix plus
 	// the shape-only stage/counters/limits diagnostic, so nothing needs to be
 	// appended here; the prefix keeps the legacy prefix-classification stable.
-	return {
+	const failure: AssistantMessage = {
 		role: "assistant",
 		content: [],
 		api: config.model.api,
@@ -1113,9 +1124,11 @@ function managedFailureMessage(error: unknown, config: AgentLoopConfig): Assista
 		stopReason: "error",
 		errorMessage: fallbackMessage,
 		...(transportFailure ? { transportFailure } : {}),
-		...(localDiagnostic ?? {}),
+		...(localDispatchRefusal ?? localDiagnostic ?? {}),
 		timestamp: Date.now(),
 	};
+	if (localDispatchRefusal && localDispatchCode === MODEL_UNAVAILABLE_CODE) markLocalModelRefusal(failure);
+	return failure;
 }
 
 class HarmonyLeakInterruption extends Error {

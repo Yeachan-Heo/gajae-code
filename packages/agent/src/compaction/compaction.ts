@@ -11,6 +11,7 @@ import {
 	type AssistantMessage,
 	clampThinkingLevelForModel,
 	Effort,
+	isLocalDispatchRefusalError,
 	type Message,
 	type MessageAttribution,
 	type Model,
@@ -1005,6 +1006,8 @@ export interface SummaryOptions {
 	 * ordinary turn's before dispatch.
 	 */
 	onPayload?: SimpleStreamOptions["onPayload"];
+	/** Neutral per-send dispatch hook for every provider request issued by compaction. */
+	onProviderDispatch?: SimpleStreamOptions["onProviderDispatch"];
 	/** Reports whether the native compaction history omitted request-scoped prefix context. */
 	anthropicNativeCompactionPrefixComplete?: () => boolean;
 	/** Obfuscates derived instruction text before it leaves the process. */
@@ -1604,7 +1607,10 @@ export async function generateSummary(
 			prompt: promptText,
 			...(options.remoteEndpointMaxTokens ? { maxTokens } : {}),
 		};
-		const remote = await requestRemoteCompaction(options.remoteEndpoint, remoteRequest, signal);
+		const remote = await requestRemoteCompaction(options.remoteEndpoint, remoteRequest, signal, {
+			api: model.api,
+			onProviderDispatch: options.onProviderDispatch,
+		});
 		return boundSummaryToOutputBudgetToTokens(
 			preserveRecordedUserLanguage(remote.summary, previousSummary),
 			maxTokens,
@@ -1629,6 +1635,7 @@ export async function generateSummary(
 			preferWebsockets: options?.preferWebsockets,
 			endpointConfiguration: options?.endpointConfiguration,
 			authCredentialType: options?.authCredentialType,
+			onProviderDispatch: options?.onProviderDispatch,
 		},
 		{ telemetry: options?.telemetry, oneshotKind: "compaction_summary" },
 	);
@@ -1694,6 +1701,8 @@ export interface HandoffOptions {
 	providerSessionState?: Map<string, ProviderSessionState>;
 	/** Hint that websocket transport should be preferred when supported by the provider implementation. */
 	preferWebsockets?: boolean;
+	/** Neutral per-send dispatch hook for the handoff request. */
+	onProviderDispatch?: SimpleStreamOptions["onProviderDispatch"];
 }
 
 /** Characters of handoff focus or prompt extension kept before framing. */
@@ -1771,6 +1780,7 @@ export async function generateHandoff(
 			preferWebsockets: options.preferWebsockets,
 			endpointConfiguration: options.endpointConfiguration,
 			authCredentialType: options.authCredentialType,
+			onProviderDispatch: options.onProviderDispatch,
 		},
 		{ telemetry: options.telemetry, oneshotKind: "handoff" },
 	);
@@ -2164,6 +2174,7 @@ export async function compact(
 		requestConvertToLlm: options?.requestConvertToLlm,
 		turnReasoning: options?.turnReasoning,
 		onPayload: options?.onPayload,
+		onProviderDispatch: options?.onProviderDispatch,
 		anthropicNativeCompactionPrefixComplete: options?.anthropicNativeCompactionPrefixComplete,
 		obfuscateText: options?.obfuscateText,
 	};
@@ -2195,6 +2206,7 @@ export async function compact(
 					{
 						authCredentialType: options?.authCredentialType,
 						endpointConfiguration: summaryOptions.endpointConfiguration,
+						onProviderDispatch: summaryOptions.onProviderDispatch,
 					},
 				);
 				preserveData = withOpenAiRemoteCompactionPreserveData(preserveData, remote);
@@ -2204,7 +2216,7 @@ export async function compact(
 					provider: model.provider,
 				});
 			} catch (err) {
-				if (signal?.aborted || isAbortError(err)) throw err;
+				if (signal?.aborted || isAbortError(err) || isLocalDispatchRefusalError(err)) throw err;
 				const error = err instanceof Error ? err.message : String(err);
 				if (summaryOptions.remoteCompactionFallbackHealth) {
 					summaryOptions.remoteCompactionFallbackHealth.recordRemoteCompactionFallback({
@@ -2458,6 +2470,7 @@ async function tryAnthropicNativeSummary(
 				endpointConfiguration: options.endpointConfiguration,
 				authCredentialType: options.authCredentialType,
 				onPayload: options.onPayload,
+				onProviderDispatch: options.onProviderDispatch,
 			},
 			options.telemetry,
 		);
@@ -2479,7 +2492,7 @@ async function tryAnthropicNativeSummary(
 				}
 			: { summary: boundedSummary };
 	} catch (err) {
-		if (signal?.aborted || isAbortError(err)) throw err;
+		if (signal?.aborted || isAbortError(err) || isLocalDispatchRefusalError(err)) throw err;
 		const error = err instanceof Error ? err.message : String(err);
 		if (options.remoteCompactionFallbackHealth) {
 			options.remoteCompactionFallbackHealth.recordRemoteCompactionFallback({
@@ -2595,6 +2608,7 @@ async function generateTurnPrefixSummary(
 			preferWebsockets: options?.preferWebsockets,
 			endpointConfiguration: options?.endpointConfiguration,
 			authCredentialType: options?.authCredentialType,
+			onProviderDispatch: options?.onProviderDispatch,
 		},
 		{ telemetry: options?.telemetry, oneshotKind: "compaction_turn_prefix" },
 	);
