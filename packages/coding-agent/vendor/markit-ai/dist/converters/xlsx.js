@@ -61,23 +61,23 @@ export class XlsxConverter {
             if (rows.length === 0)
                 continue;
             // Extract all rows as string arrays
-            const tableRows = [];
+            const sheetRows = [];
             for (const row of rows) {
                 const cells = toArray(row.c);
-                const values = [];
+                const values = new Map();
+                let column = 0;
                 for (const cell of cells) {
-                    values.push(this.getCellValue(cell, shared));
+                    column = columnNumber(cell["@_r"]) ?? column + 1;
+                    const value = this.getCellValue(cell, shared);
+                    if (value !== "")
+                        values.set(column, tableCell(value));
                 }
-                tableRows.push(values);
+                sheetRows.push(values);
             }
-            if (tableRows.length === 0)
+            const columns = [...new Set(sheetRows.flatMap((r) => [...r.keys()]))].sort((a, b) => a - b);
+            if (columns.length === 0)
                 continue;
-            // Normalize column count
-            const maxCols = Math.max(...tableRows.map((r) => r.length));
-            for (const row of tableRows) {
-                while (row.length < maxCols)
-                    row.push("");
-            }
+            const tableRows = sheetRows.map((r) => columns.map((c) => r.get(c) ?? ""));
             sections.push(`## ${sheetName}`);
             const [header, ...body] = tableRows;
             const lines = [];
@@ -132,6 +132,18 @@ export class XlsxConverter {
         }
         return "";
     }
+}
+function columnNumber(reference) {
+    const letters = /^[A-Z]+/.exec(reference ?? "")?.[0];
+    if (!letters)
+        return undefined;
+    let column = 0;
+    for (const letter of letters)
+        column = column * 26 + letter.charCodeAt(0) - 64;
+    return column;
+}
+function tableCell(value) {
+    return value.replaceAll("|", "\\|").replace(/\r\n|\r|\n/g, "<br>");
 }
 function textValue(t) {
     if (t == null)

@@ -98,6 +98,66 @@ function replaceExactlyOnce(source: string, before: string, after: string, label
 	return `${source.slice(0, index)}${after}${source.slice(index + before.length)}`;
 }
 
+// Sheets omit empty cells, so a cell's column comes from its reference, not its position in the row.
+// Columns empty in every row are dropped: a stray far cell would otherwise pad each row to 16,384 columns.
+const xlsxColumnChanges = [
+	[
+		`                const values = [];
+                for (const cell of cells) {
+                    values.push(this.getCellValue(cell, shared));
+                }
+                tableRows.push(values);
+`,
+		`                const values = new Map();
+                let column = 0;
+                for (const cell of cells) {
+                    column = columnNumber(cell["@_r"]) ?? column + 1;
+                    const value = this.getCellValue(cell, shared);
+                    if (value !== "")
+                        values.set(column, tableCell(value));
+                }
+                sheetRows.push(values);
+`,
+		"XLSX cell placement",
+	],
+	["            const tableRows = [];\n", "            const sheetRows = [];\n", "XLSX row collection"],
+	[
+		`            if (tableRows.length === 0)
+                continue;
+            // Normalize column count
+            const maxCols = Math.max(...tableRows.map((r) => r.length));
+            for (const row of tableRows) {
+                while (row.length < maxCols)
+                    row.push("");
+            }
+`,
+		`            const columns = [...new Set(sheetRows.flatMap((r) => [...r.keys()]))].sort((a, b) => a - b);
+            if (columns.length === 0)
+                continue;
+            const tableRows = sheetRows.map((r) => columns.map((c) => r.get(c) ?? ""));
+`,
+		"XLSX column normalization",
+	],
+	[
+		"function textValue(t) {\n",
+		`function columnNumber(reference) {
+    const letters = /^[A-Z]+/.exec(reference ?? "")?.[0];
+    if (!letters)
+        return undefined;
+    let column = 0;
+    for (const letter of letters)
+        column = column * 26 + letter.charCodeAt(0) - 64;
+    return column;
+}
+function tableCell(value) {
+    return value.replaceAll("|", "\\\\|").replace(/\\r\\n|\\r|\\n/g, "<br>");
+}
+function textValue(t) {
+`,
+		"XLSX table helpers",
+	],
+] as const;
+
 async function applyLocalChanges(directory: string, tokens: readonly string[]): Promise<void> {
 	const markitPath = path.join(directory, "dist/markit.js");
 	let markit = await Bun.file(markitPath).text();
@@ -127,6 +187,11 @@ async function applyLocalChanges(directory: string, tokens: readonly string[]): 
 			),
 		);
 	}
+
+	const xlsxPath = path.join(directory, "dist/converters/xlsx.js");
+	let xlsx = await Bun.file(xlsxPath).text();
+	for (const [before, after, label] of xlsxColumnChanges) xlsx = replaceExactlyOnce(xlsx, before, after, label);
+	await Bun.write(xlsxPath, xlsx);
 
 	const manifestPath = path.join(directory, "package.json");
 	const manifest = (await Bun.file(manifestPath).json()) as { dependencies?: Record<string, string> };
