@@ -4193,8 +4193,8 @@ function retainedArtifactsRootReceipt(receipt: CleanupReceipt): RetainedArtifact
 	return { path: pathname, identity, tree };
 }
 
-function retainedArtifactsRootMatches(record: Record<string, unknown>): boolean {
-	if (record.retainedArtifactsRoot === undefined) return true;
+function retainedArtifactsRootProof(record: Record<string, unknown>): RetainedArtifactsRootReceipt | undefined {
+	if (record.retainedArtifactsRoot === undefined) return undefined;
 	if (!record.retainedArtifactsRoot || typeof record.retainedArtifactsRoot !== "object")
 		throw new Error("durability_failed");
 	const retained = record.retainedArtifactsRoot as Record<string, unknown>;
@@ -4226,13 +4226,31 @@ function retainedArtifactsRootMatches(record: Record<string, unknown>): boolean 
 		typeof artifactIdentity.sha256 !== "string"
 	)
 		throw new Error("durability_failed");
-	if (!fs.existsSync(retained.path)) return true;
-	const observed = artifactIdentityAt(retained.path);
+	let parsedIdentity: SessionStorageFileIdentity;
+	try {
+		parsedIdentity = {
+			dev: BigInt(artifactIdentity.dev),
+			ino: BigInt(artifactIdentity.ino),
+			size: artifactIdentity.size,
+			mtimeNs: BigInt(artifactIdentity.mtimeNs),
+			sha256: artifactIdentity.sha256,
+		};
+	} catch {
+		throw new Error("durability_failed");
+	}
+	return { path: retained.path as string, identity: parsedIdentity, tree };
+}
+
+function retainedArtifactsRootMatches(record: Record<string, unknown>): boolean {
+	const proof = retainedArtifactsRootProof(record);
+	if (!proof) return true;
+	if (!fs.existsSync(proof.path)) return true;
+	const observed = artifactIdentityAt(proof.path);
 	if (
 		!observed ||
-		observed.dev !== BigInt(artifactIdentity.dev) ||
-		observed.ino !== BigInt(artifactIdentity.ino) ||
-		!artifactTreePayloadAbsent(snapshotArtifactTree(retained.path))
+		observed.dev !== proof.identity.dev ||
+		observed.ino !== proof.identity.ino ||
+		!artifactTreePayloadAbsent(snapshotArtifactTree(proof.path))
 	)
 		throw new Error("durability_failed");
 	return true;
@@ -4320,6 +4338,36 @@ function cleanupReceipt(scope: ManagedScope, tombstone: string, receipt: Cleanup
 
 type CleanupArtifactsRemovedEvidence = { retainedArtifactsRootPath?: string };
 
+function cleanupArtifactsRemovedRecordMatches(
+	scope: ManagedScope,
+	tombstone: string,
+	target: RetiredTarget,
+	record: Record<string, unknown>,
+	attempt: number,
+): boolean {
+	const recorded = record.target as Record<string, unknown> | undefined;
+	const identity = recorded?.identity as Record<string, unknown> | undefined;
+	if (
+		record.schemaVersion !== 2 ||
+		record.state !== "artifacts_removed" ||
+		record.scope !== scopeDigest(scope.platform, scope.canonicalCwd) ||
+		record.tombstone !== tombstone ||
+		record.attempt !== attempt ||
+		recorded?.path !== target.path ||
+		recorded.sessionId !== target.sessionId ||
+		recorded.cwd !== target.cwd ||
+		identity?.canonicalPath !== target.identity.canonicalPath ||
+		identity.dev !== String(target.identity.dev) ||
+		identity.ino !== String(target.identity.ino) ||
+		identity.size !== target.identity.size ||
+		identity.mtimeNs !== String(target.identity.mtimeNs) ||
+		identity.sha256 !== target.identity.sha256 ||
+		!isQuarantinePath(target, record.plannedArtifactsPath)
+	)
+		return false;
+	return true;
+}
+
 function cleanupArtifactsRemovedEvidence(
 	scope: ManagedScope,
 	tombstone: string,
@@ -4334,26 +4382,8 @@ function cleanupArtifactsRemovedEvidence(
 		);
 		if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 		const record = value as Record<string, unknown>;
-		const recorded = record.target as Record<string, unknown> | undefined;
-		const identity = recorded?.identity as Record<string, unknown> | undefined;
-		if (
-			record.schemaVersion !== 2 ||
-			record.state !== "artifacts_removed" ||
-			record.scope !== scopeDigest(scope.platform, scope.canonicalCwd) ||
-			record.tombstone !== tombstone ||
-			record.attempt !== attempt ||
-			recorded?.path !== target.path ||
-			recorded.sessionId !== target.sessionId ||
-			recorded.cwd !== target.cwd ||
-			identity?.canonicalPath !== target.identity.canonicalPath ||
-			identity.dev !== String(target.identity.dev) ||
-			identity.ino !== String(target.identity.ino) ||
-			identity.size !== target.identity.size ||
-			identity.mtimeNs !== String(target.identity.mtimeNs) ||
-			identity.sha256 !== target.identity.sha256 ||
-			!retainedArtifactsRootMatches(record)
-		)
-			return undefined;
+		if (!cleanupArtifactsRemovedRecordMatches(scope, tombstone, target, record, attempt)) return undefined;
+		if (!retainedArtifactsRootMatches(record)) return undefined;
 		const retained = record.retainedArtifactsRoot as Record<string, unknown> | undefined;
 		return { retainedArtifactsRootPath: typeof retained?.path === "string" ? retained.path : undefined };
 	} catch (error) {
@@ -4450,46 +4480,87 @@ function receiptBoundScrubbedArtifactsVerifier(
 	};
 }
 
-function cleanupArtifactPlanAliases(scope: ManagedScope, tombstone: string, target: RetiredTarget): Set<string> {
-	const directory = path.dirname(tombstone);
-	const prefix = `${path.basename(tombstone, ".json")}.${stableOperationName(target)}.cleanup-`;
+function verifiedCleanupArtifactsRemovedPlan(
+	scope: ManagedScope,
+	tombstone: string,
+	target: RetiredTarget,
+	record: Record<string, unknown>,
+	attempt: number,
+): { plannedArtifactsPath: string; proof?: RetainedArtifactsRootReceipt } {
+	if (!cleanupArtifactsRemovedRecordMatches(scope, tombstone, target, record, attempt))
+		throw new Error("durability_failed");
+	const proof = retainedArtifactsRootProof(record);
+	return {
+		plannedArtifactsPath: record.plannedArtifactsPath as string,
+		...(proof ? { proof } : {}),
+	};
+}
+
+function scrubbedArtifactsProofMatches(alias: string, proof: RetainedArtifactsRootReceipt): boolean {
+	if (proof.path !== alias) return false;
+	try {
+		const observed = artifactIdentityAt(alias);
+		if (!observed || observed.dev !== proof.identity.dev || observed.ino !== proof.identity.ino) return false;
+		const tree = snapshotArtifactTree(alias);
+		return artifactTreePayloadAbsent(tree) && artifactTreeReplayCompatible(tree, proof.tree);
+	} catch {
+		return false;
+	}
+}
+
+function verifyHistoricalArtifactPlansAbsent(
+	scope: ManagedScope,
+	tombstone: string,
+	target: RetiredTarget,
+	artifactsRemovedAttempt?: number,
+): void {
+	let records: CleanupReceiptReplayRecord[];
+	try {
+		records = replayCleanupReceiptEntries(tombstone, target, ["pending", "artifacts_removed"]);
+	} catch (error) {
+		if (isManagedGcJournalCapacityError(error))
+			throw new SessionDeleteVerificationError("artifacts", (error as Error).message, { cause: error });
+		throw error;
+	}
 	const aliases = new Set<string>();
-	for (const name of fs.readdirSync(directory)) {
-		if (!name.startsWith(prefix) || !name.endsWith(".json")) continue;
-		if (!name.includes(".cleanup-pending-") && !name.includes(".cleanup-artifacts_removed-")) continue;
-		const value: unknown = JSON.parse(captureManagedFileNoFollow(path.join(directory, name)).bytes.toString("utf8"));
-		if (!value || typeof value !== "object" || Array.isArray(value)) continue;
-		const plannedArtifactsPath = (value as Record<string, unknown>).plannedArtifactsPath;
-		if (!isQuarantinePath(target, plannedArtifactsPath)) continue;
-		aliases.add(plannedArtifactsPath);
-		aliases.add(deterministicRemovalRoot(plannedArtifactsPath));
+	const proofs = new Map<string, RetainedArtifactsRootReceipt>();
+	const removedAttempts = new Set<number>();
+	const plannedPaths = new Set<string>();
+	let latestPending: CleanupReceipt | undefined;
+	for (const { state, attempt, record } of records) {
+		if (state === "pending") {
+			latestPending = parseCleanupReceiptRecord(
+				scope,
+				tombstone,
+				target,
+				record,
+				attempt,
+				latestPending,
+				plannedPaths,
+			);
+			aliases.add(latestPending.plannedArtifactsPath);
+			aliases.add(deterministicRemovalRoot(latestPending.plannedArtifactsPath));
+			continue;
+		}
+		const plan = verifiedCleanupArtifactsRemovedPlan(scope, tombstone, target, record, attempt);
+		aliases.add(plan.plannedArtifactsPath);
+		aliases.add(deterministicRemovalRoot(plan.plannedArtifactsPath));
+		if (plan.proof) {
+			aliases.add(plan.proof.path);
+			proofs.set(plan.proof.path, plan.proof);
+		}
+		removedAttempts.add(attempt);
 	}
-	return aliases;
-}
-
-function provenScrubbedArtifactAliases(scope: ManagedScope, tombstone: string, target: RetiredTarget): Set<string> {
-	const directory = path.dirname(tombstone);
-	const prefix = `${path.basename(tombstone, ".json")}.${stableOperationName(target)}.cleanup-artifacts_removed-`;
-	const proven = new Set<string>();
-	for (const name of fs.readdirSync(directory)) {
-		if (!name.startsWith(prefix) || !name.endsWith(".json")) continue;
-		const suffix = name.slice(prefix.length, -5);
-		if (!/^[1-9][0-9]*$/u.test(suffix)) continue;
-		const attempt = Number(suffix);
-		if (!Number.isSafeInteger(attempt)) continue;
-		const proof = cleanupArtifactsRemovedReceipt(tombstone, target, attempt);
-		if (!proof) continue;
-		if (receiptBoundScrubbedArtifactsVerifier(scope, tombstone, target, attempt)(proof.path)) proven.add(proof.path);
-	}
-	return proven;
-}
-
-function verifyHistoricalArtifactPlansAbsent(scope: ManagedScope, tombstone: string, target: RetiredTarget): void {
-	const proven = provenScrubbedArtifactAliases(scope, tombstone, target);
-	for (const alias of cleanupArtifactPlanAliases(scope, tombstone, target)) {
+	if (artifactsRemovedAttempt !== undefined && !removedAttempts.has(artifactsRemovedAttempt))
+		throw new Error("durability_failed");
+	for (const alias of aliases) {
 		if (!managedPathPresentNoFollow(alias)) continue;
-		if (proven.has(alias)) continue;
-		throw new SessionDeleteVerificationError("artifacts", "Authorized artifact removal root remains after restart");
+		const proof = proofs.get(alias);
+		if (!proof || !scrubbedArtifactsProofMatches(alias, proof))
+			throw new SessionDeleteVerificationError(
+				"artifacts",
+				"Authorized artifact removal root remains after restart",
+			);
 	}
 }
 
@@ -4512,12 +4583,7 @@ function transcriptDeletionAuthorityVerifier(
 	artifactsRemovedAttempt?: number,
 ): () => void {
 	return () => {
-		if (
-			artifactsRemovedAttempt !== undefined &&
-			!cleanupArtifactsRemoved(scope, tombstone, target, artifactsRemovedAttempt)
-		)
-			throw new Error("durability_failed");
-		verifyHistoricalArtifactPlansAbsent(scope, tombstone, target);
+		verifyHistoricalArtifactPlansAbsent(scope, tombstone, target, artifactsRemovedAttempt);
 	};
 }
 
@@ -4979,59 +5045,80 @@ function admitCleanupReceiptReplayEntry(budget: CleanupReceiptReplayBudget): voi
 	budget.directoryEntries++;
 }
 
+type CleanupReceiptReplayState = "pending" | "artifacts_removed";
+
+interface CleanupReceiptReplayRecord {
+	readonly state: CleanupReceiptReplayState;
+	readonly attempt: number;
+	readonly record: Record<string, unknown>;
+}
+
+function replayCleanupReceiptEntries(
+	tombstone: string,
+	target: RetiredTarget,
+	states: readonly CleanupReceiptReplayState[],
+): CleanupReceiptReplayRecord[] {
+	const budget: CleanupReceiptReplayBudget = { workUnits: 0, directoryEntries: 0, receiptReads: 0, readBytes: 0 };
+	const directoryPath = path.dirname(tombstone);
+	const basePrefix = `${path.basename(tombstone, ".json")}.${stableOperationName(target)}.cleanup-`;
+	const prefixes = states.map(state => ({ state, prefix: `${basePrefix}${state}-` }));
+	const entries: Array<{
+		readonly name: string;
+		readonly state: CleanupReceiptReplayState;
+		readonly attempt: number;
+	}> = [];
+	const directory = fs.opendirSync(directoryPath);
+	try {
+		for (;;) {
+			const entry = directory.readSync();
+			if (!entry) break;
+			admitCleanupReceiptReplayEntry(budget);
+			if (!entry.name.startsWith(basePrefix) || !entry.name.endsWith(".json")) continue;
+			const matched = prefixes.find(candidate => entry.name.startsWith(candidate.prefix));
+			if (!matched) continue;
+			const suffix = entry.name.slice(matched.prefix.length, -".json".length);
+			if (!/^[1-9][0-9]*$/u.test(suffix)) throw new Error("durability_failed");
+			const attempt = Number(suffix);
+			if (!Number.isSafeInteger(attempt) || String(attempt) !== suffix) throw new Error("durability_failed");
+			if (entries.length >= MANAGED_ARTIFACT_MAX_FILES) cleanupReceiptReplayCapacity();
+			entries.push({ name: entry.name, state: matched.state, attempt });
+		}
+	} finally {
+		directory.closeSync();
+	}
+	entries.sort((left, right) =>
+		left.state === right.state ? left.attempt - right.attempt : left.state === "pending" ? -1 : 1,
+	);
+	const records: CleanupReceiptReplayRecord[] = [];
+	for (const { name, state, attempt } of entries) {
+		let snapshot: ManagedFileSnapshot;
+		try {
+			snapshot = captureManagedFileNoFollowBounded(
+				path.join(directoryPath, name),
+				CLEANUP_RECEIPT_REPLAY_MAX_BYTES,
+				size => admitCleanupReceiptReplayRead(budget, size),
+			);
+		} catch (error) {
+			if (error instanceof Error && error.message === "artifact_capacity_exceeded") cleanupReceiptReplayCapacity();
+			throw error;
+		}
+		const value: unknown = JSON.parse(snapshot.bytes.toString("utf8"));
+		if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("durability_failed");
+		records.push({ state, attempt, record: value as Record<string, unknown> });
+	}
+	return records;
+}
+
 function pendingCleanupReceipt(
 	scope: ManagedScope,
 	tombstone: string,
 	target: RetiredTarget,
 ): CleanupReceipt | undefined {
-	const budget: CleanupReceiptReplayBudget = { workUnits: 0, directoryEntries: 0, receiptReads: 0, readBytes: 0 };
 	try {
-		const prefix = `${path.basename(tombstone, ".json")}.${stableOperationName(target)}.cleanup-pending-`;
-		const directory = fs.opendirSync(path.dirname(tombstone));
-		const records: Array<{ readonly name: string; readonly attempt: number }> = [];
-		try {
-			for (;;) {
-				const entry = directory.readSync();
-				if (!entry) break;
-				admitCleanupReceiptReplayEntry(budget);
-				if (!entry.name.startsWith(prefix) || !entry.name.endsWith(".json")) continue;
-				const suffix = entry.name.slice(prefix.length, -".json".length);
-				if (!/^[1-9][0-9]*$/u.test(suffix)) throw new Error("durability_failed");
-				const attempt = Number(suffix);
-				if (!Number.isSafeInteger(attempt) || String(attempt) !== suffix) throw new Error("durability_failed");
-				if (records.length >= MANAGED_ARTIFACT_MAX_FILES) cleanupReceiptReplayCapacity();
-				records.push({ name: entry.name, attempt });
-			}
-		} finally {
-			directory.closeSync();
-		}
-		records.sort((left, right) => left.attempt - right.attempt);
 		let latest: CleanupReceipt | undefined;
 		const plannedPaths = new Set<string>();
-		for (const { name, attempt } of records) {
-			let snapshot: ManagedFileSnapshot;
-			try {
-				snapshot = captureManagedFileNoFollowBounded(
-					path.join(path.dirname(tombstone), name),
-					CLEANUP_RECEIPT_REPLAY_MAX_BYTES,
-					size => admitCleanupReceiptReplayRead(budget, size),
-				);
-			} catch (error) {
-				if (error instanceof Error && error.message === "artifact_capacity_exceeded")
-					cleanupReceiptReplayCapacity();
-				throw error;
-			}
-			const value: unknown = JSON.parse(snapshot.bytes.toString("utf8"));
-			if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("durability_failed");
-			latest = parseCleanupReceiptRecord(
-				scope,
-				tombstone,
-				target,
-				value as Record<string, unknown>,
-				attempt,
-				latest,
-				plannedPaths,
-			);
+		for (const { attempt, record } of replayCleanupReceiptEntries(tombstone, target, ["pending"])) {
+			latest = parseCleanupReceiptRecord(scope, tombstone, target, record, attempt, latest, plannedPaths);
 		}
 		return latest;
 	} catch (error) {

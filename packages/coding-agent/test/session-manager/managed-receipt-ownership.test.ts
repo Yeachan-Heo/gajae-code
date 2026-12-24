@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as native from "@gajae-code/natives";
 import {
+	CLEANUP_RECEIPT_REPLAY_MAX_BYTES,
 	type ListedManagedCandidate,
 	listManagedCandidates,
 	type ManagedScope,
@@ -588,6 +589,66 @@ describe("managed artifact completion receipt resume", () => {
 			expect(occupied).toBe(true);
 			expect(fs.existsSync(fixture.transcript)).toBe(true);
 			expect(fs.readFileSync(path.join(historicalArtifactsPath, "late.txt"), "utf8")).toBe("late payload");
+			expect(
+				fs
+					.readdirSync(state.tombstones)
+					.some(name => name.endsWith(".json") && name.includes(".cleanup-completed-")),
+			).toBe(false);
+		});
+	}
+
+	for (const resumeFlow of ["public API retry", "reconcile"] as const) {
+		it(`preserves transcript and cleanup pending receipts when receipt replay exceeds capacity via ${resumeFlow}`, async () => {
+			const fixture = await managedDeletionFixture();
+			const state = await interruptDuringScrubbedRemovingArtifacts(fixture);
+			const receiptMatch = /^(.*\.cleanup-artifacts_removed-)([1-9][0-9]*)(\.json)$/u.exec(state.receiptName);
+			if (!receiptMatch) throw new Error("Missing artifacts_removed receipt name");
+			const oversizedAttempt = Number(receiptMatch[2]) + 1;
+			const oversizedPath = path.join(state.tombstones, `${receiptMatch[1]}${oversizedAttempt}${receiptMatch[3]}`);
+			const allocations = vi.spyOn(Buffer, "alloc");
+			let oversizedCreated = false;
+			let oversizedAllocation = false;
+			const previousHook = ManagedSessionScopeTestHooks.beforeVerifiedDelete;
+			ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
+				if (oversizedCreated || event.stage !== "initial") return;
+				oversizedCreated = true;
+				const descriptor = fs.openSync(oversizedPath, "wx", 0o600);
+				try {
+					fs.ftruncateSync(descriptor, CLEANUP_RECEIPT_REPLAY_MAX_BYTES + 1);
+				} finally {
+					fs.closeSync(descriptor);
+				}
+			};
+			try {
+				if (resumeFlow === "public API retry") {
+					const result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
+					expect(result).toMatchObject({
+						kind: "error",
+						code: "managed_gc_journal_capacity_exceeded",
+					});
+				} else {
+					const restarted = resolveManagedScope({
+						cwd: fixture.cwd,
+						agentDir: fixture.agentDir,
+						sessionsRoot: fixture.sessionsRoot,
+					});
+					if (restarted.kind !== "resolved") throw new Error(restarted.message);
+					await expect(reconcileManagedTombstones(restarted.scope)).rejects.toThrow(
+						"managed_gc_journal_capacity_exceeded",
+					);
+				}
+				oversizedAllocation = allocations.mock.calls.some(
+					([size]) => typeof size === "number" && size >= CLEANUP_RECEIPT_REPLAY_MAX_BYTES,
+				);
+			} finally {
+				ManagedSessionScopeTestHooks.beforeVerifiedDelete = previousHook;
+				allocations.mockRestore();
+			}
+			expect(oversizedCreated).toBe(true);
+			expect(oversizedAllocation).toBe(false);
+			expect(fs.existsSync(fixture.transcript)).toBe(true);
+			for (const pendingName of state.pendingNames)
+				expect(fs.existsSync(path.join(state.tombstones, pendingName))).toBe(true);
 			expect(
 				fs
 					.readdirSync(state.tombstones)
