@@ -16,6 +16,8 @@ export type SdkErrorCode =
 export class SdkClientError extends Error {
 	readonly code: SdkErrorCode;
 	readonly details: unknown;
+	/** Present as false when the failure explicitly reports a pre-admission refusal. */
+	readonly admitted?: false;
 	/** True only when the SDK client itself reported a transport failure, never for a server error frame. */
 	readonly transport: boolean;
 	/**
@@ -37,6 +39,8 @@ export class SdkClientError extends Error {
 		this.name = "SdkClientError";
 		this.code = code;
 		this.details = details;
+		if (details !== null && typeof details === "object" && (details as { admitted?: unknown }).admitted === false)
+			this.admitted = false;
 		this.transport = options.transport === true;
 		if (reconnect) this.reconnect = reconnect;
 	}
