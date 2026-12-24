@@ -135,6 +135,44 @@ test("ordinary turn does not rehydrate a known durable workflow when restart cle
 	expect(readsBeforeRun).toBe(0);
 }, 30_000);
 
+for (const scenario of ["deactivated", "replaced"] as const) {
+	test(`ordinary turn refreshes an externally ${scenario} durable workflow before agent.prompt`, async () => {
+		const stateRead = vi.spyOn(activeState, "readVisibleSkillActiveStateWithStatus");
+		const current = await resumeSession("deep-interview");
+		const cwd = current.sessionManager.getCwd();
+		const sessionId = current.sessionId;
+		expect(current.getEffectiveActiveWorkflowSkillState()).toEqual({ skill: "deep-interview", sessionId });
+		stateRead.mockClear();
+		await activeState.syncSkillActiveState({
+			cwd,
+			skill: "deep-interview",
+			sessionId,
+			active: false,
+		});
+		if (scenario === "replaced") {
+			await ensureWorkflowSkillActivationState({ cwd, skill: "ralplan", sessionId });
+		}
+		let observed: { skill: string; sessionId: string } | undefined;
+		let readsAtPrompt = -1;
+		const prompt = vi.spyOn(current.agent, "prompt").mockImplementation(async () => {
+			observed = current.getEffectiveActiveWorkflowSkillState();
+			readsAtPrompt = stateRead.mock.calls.length;
+			const message = createAssistantMessage("Recorded.");
+			current.agent.emitExternalEvent({ type: "turn_start" });
+			current.agent.emitExternalEvent({ type: "message_end", message });
+			current.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
+		});
+		try {
+			await current.prompt("Continue the current work.");
+			await current.waitForIdle();
+		} finally {
+			prompt.mockRestore();
+		}
+		expect(readsAtPrompt).toBeGreaterThan(0);
+		expect(observed).toEqual(scenario === "deactivated" ? undefined : { skill: "ralplan", sessionId });
+	}, 30_000);
+}
+
 test("confirmed empty hydration revalidates durable state after a same-session workflow write", async () => {
 	const stateRead = vi.spyOn(activeState, "readVisibleSkillActiveStateWithStatus");
 	const current = await resumeSession();
