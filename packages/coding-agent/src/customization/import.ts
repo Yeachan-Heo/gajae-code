@@ -32,8 +32,9 @@ import * as path from "node:path";
 import { isRecord, parseFrontmatter, tryParseJson } from "@gajae-code/utils";
 import { YAML } from "bun";
 import type { MCPServer } from "../capability/mcp";
+import { resolveRefuseInstallLoadersPolicy, type SkillPolicySettingsReader } from "../config/skill-settings-defaults";
 import { normalizeClaudeMcpJson, normalizeCodexMcpToml, validateMCPCompatServer } from "../discovery/mcp-compat";
-import { listConventionSkillImportSources } from "../extensibility/skill-management";
+import { scanConventionSkillImportSources } from "../extensibility/skill-management";
 import { HookSourceConvention } from "../hooks/events";
 import { normalizeDirectoryHook } from "../hooks/normalize";
 import { readMCPConfigFile, writeMCPConfigFile } from "../runtime-mcp/config-writer";
@@ -60,6 +61,10 @@ export interface BuildImportPreviewOptions {
 	collisionPolicy: ImportCollisionPolicy;
 	cwd: string;
 	homeDir: string;
+	/** Explicit refusal policy; overrides `settings` when provided. */
+	refuseInstallLoaders?: boolean;
+	/** Settings used to resolve the global `skills.refuseInstallLoaders` opt-out. */
+	settings?: SkillPolicySettingsReader;
 }
 
 const PROTECTED_SKILL_NAMES = new Set<string>(CANONICAL_GJC_WORKFLOW_SKILLS);
@@ -368,10 +373,14 @@ export async function buildImportPreview(options: BuildImportPreviewOptions): Pr
 	// --- Skills -------------------------------------------------------------
 	if (surfaces.includes("skills")) {
 		const host = options.product === "claude-code" ? "claude" : "codex";
-		const sources = await listConventionSkillImportSources({ cwd: options.cwd, home: options.homeDir, host });
-		const scoped = sources.filter(source =>
-			options.sourceScope === "project" ? source.scope === "project" : source.scope === "user",
-		);
+		const { items: scoped, warnings: skillWarnings } = await scanConventionSkillImportSources({
+			cwd: options.cwd,
+			home: options.homeDir,
+			host,
+			scope: options.sourceScope,
+			refuseInstallLoaders: resolveRefuseInstallLoadersPolicy(options),
+		});
+		for (const warning of skillWarnings) warnings.push(`${sourceLabel} skills: ${warning}`);
 		const takenSkillNames = new Set(await listDirNames(destination.skillsDir, "directory"));
 		for (const source of scoped) {
 			const slug = source.name;

@@ -107,8 +107,9 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 	const results = await Promise.all(promises);
 	const items = results.flatMap(r => r.items);
 	const warnings = results.flatMap(r => r.warnings || []);
+	const refusals = results.flatMap(r => r.refusals ?? []);
 
-	return { items, warnings };
+	return { items, warnings, ...(refusals.length > 0 ? { refusals } : {}) };
 }
 
 // =============================================================================
