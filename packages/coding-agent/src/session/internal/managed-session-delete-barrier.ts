@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
 /**
  * In-process per-transcript barrier between identity-bound managed deletion and managed
  * opens/persistence.
@@ -7,8 +9,9 @@
  * open with a verified delete. A deletion marks the transcript before its final live-owner
  * check and keeps that mark through exact unlink; opens starting while the mark is held are
  * refused, and a deletion waits for opens already in progress before checking live owners.
- * Managed persistence refuses while the mark is held so a hydrated manager cannot rewrite a
- * deleted transcript.
+ * While it waits, an in-flight open may finish its own adoption persistence. Once those opens
+ * drain, managed persistence refuses while the deletion owns the transcript so a hydrated
+ * manager cannot rewrite a deleted transcript.
  */
 export class ManagedSessionDeletionInProgressError extends Error {
 	readonly code = "session_deleting";
@@ -25,7 +28,26 @@ interface BarrierState {
 	waiters: Array<() => void>;
 }
 
+interface OpenContextEntry {
+	active: boolean;
+}
+
 const states = new Map<string, BarrierState>();
+const openContext = new AsyncLocalStorage<Map<string, OpenContextEntry>>();
+
+function registerOpen(key: string, nested: boolean): () => void {
+	if (!nested && states.get(key)?.deleting) throw new ManagedSessionDeletionInProgressError();
+	const state = stateFor(key);
+	state.activeOpens += 1;
+	let released = false;
+	return () => {
+		if (released) return;
+		released = true;
+		state.activeOpens -= 1;
+		if (state.activeOpens === 0) wakeWaiters(state);
+		cleanupState(key, state);
+	};
+}
 
 function stateFor(key: string): BarrierState {
 	let state = states.get(key);
@@ -51,31 +73,36 @@ async function waitForBarrierChange(state: BarrierState): Promise<void> {
 	await promise;
 }
 
-/** Refuse a managed open or persistence write while a verified deletion owns the barrier. */
+/**
+ * Refuse a persistence write once a verified deletion has drained in-flight opens and owns
+ * the transcript through exact unlink. Opens still in progress may finish their own writes;
+ * the deletion then observes their live owner before mutating anything.
+ */
 export function assertNoManagedSessionDeletionInProgress(key: string): void {
-	if (states.get(key)?.deleting) throw new ManagedSessionDeletionInProgressError();
+	const state = states.get(key);
+	if (state?.deleting && state.activeOpens === 0) throw new ManagedSessionDeletionInProgressError();
 }
 
 /** Register an open from before the transcript is read through manager construction or failure. */
 export function enterManagedSessionOpenBarrier(key: string): () => void {
-	assertNoManagedSessionDeletionInProgress(key);
-	const state = stateFor(key);
-	state.activeOpens += 1;
-	let released = false;
-	return () => {
-		if (released) return;
-		released = true;
-		state.activeOpens -= 1;
-		if (state.activeOpens === 0) wakeWaiters(state);
-		cleanupState(key, state);
-	};
+	const nested = openContext.getStore()?.get(key)?.active === true;
+	return registerOpen(key, nested);
 }
 
 export async function withManagedSessionOpenBarrier<T>(key: string, run: () => T | Promise<T>): Promise<T> {
-	const release = enterManagedSessionOpenBarrier(key);
+	const parentStore = openContext.getStore();
+	const nested = parentStore?.get(key)?.active === true;
+	const release = registerOpen(key, nested);
+	const store = new Map(parentStore ?? []);
+	let ownedEntry: OpenContextEntry | undefined;
+	if (!nested) {
+		ownedEntry = { active: true };
+		store.set(key, ownedEntry);
+	}
 	try {
-		return await run();
+		return await openContext.run(store, run);
 	} finally {
+		if (ownedEntry) ownedEntry.active = false;
 		release();
 	}
 }
