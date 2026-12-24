@@ -50,8 +50,33 @@ export interface LoadContext {
 	excludeProjectScope?: boolean;
 	/** Owning session settings for provider policy decisions. */
 	settings?: Settings;
+	/**
+	 * Resolved global skills.refuseInstallLoaders policy for callers without a
+	 * Settings instance (loadSkills). When unset, skill scans read
+	 * settings.getGlobal("skills.refuseInstallLoaders") and fail closed without
+	 * settings.
+	 */
+	refuseInstallLoaders?: boolean;
 	/** User-owned permission to follow skill links outside a user scan root. */
 	allowExternalUserSkillSymlinks?: boolean;
+}
+
+/**
+ * A discovered item that a provider refused before loading it.
+ */
+export interface LoadResultRefusal {
+	/** Absolute path to the refused item file. */
+	path: string;
+	/** Item name when known before the refusal. */
+	name?: string;
+	/** Human-readable refusal reason. */
+	reason: string;
+	/** Stable machine-readable refusal code. */
+	code: string;
+	/** Provider that refused the item. */
+	provider?: string;
+	/** Scope where the refused item was discovered. */
+	level?: "user" | "project" | "native";
 }
 
 /**
@@ -61,6 +86,8 @@ export interface LoadResult<T> {
 	items: T[];
 	/** Warnings encountered during loading (parse errors, etc.) */
 	warnings?: string[];
+	/** Discovered items refused by load-time policy (never loaded). */
+	refusals?: LoadResultRefusal[];
 }
 
 /**
@@ -169,6 +196,8 @@ export interface CapabilityResult<T> {
 	all: Array<T & { _source: SourceMeta; _shadowed?: boolean }>;
 	/** Warnings from all providers */
 	warnings: string[];
+	/** Refused items reported by providers */
+	refusals?: LoadResultRefusal[];
 	/** Which providers contributed items (IDs) */
 	providers: string[];
 }
