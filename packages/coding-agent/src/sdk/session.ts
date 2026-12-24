@@ -2451,7 +2451,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const activeBrokerIncarnation = parseBrokerCredentialStoreIncarnation(activeCredentialStoreIdentity);
 		const activeCredentialStoreProvesNumericRows =
 			activeCredentialStoreIdentity?.startsWith("broker:") !== true || activeBrokerIncarnation !== undefined;
-		const persistedPinStoreMatches = startupAuthConfig?.credentialPinStoreIdentity === activeCredentialStoreIdentity;
+		const persistedPinStoreIdentity = startupAuthConfig?.credentialPinStoreIdentity;
+		const persistedPinStoreMatches = persistedPinStoreIdentity === activeCredentialStoreIdentity;
+		const legacyBrokerPinSameAuthority =
+			persistedPinStoreIdentity?.startsWith("broker:") === true &&
+			!persistedPinStoreIdentity.includes("#") &&
+			activeCredentialStoreIdentity !== undefined &&
+			(activeCredentialStoreIdentity === persistedPinStoreIdentity ||
+				activeCredentialStoreIdentity.startsWith(`${persistedPinStoreIdentity}#`));
 		const persistedNumericPinIsProven = persistedPinStoreMatches && activeCredentialStoreProvesNumericRows;
 		let configuredPins = startupAuthConfig?.credentialPins ?? {};
 		if (persistedPinStoreMatches && Object.keys(configuredPins).length > 0) {
@@ -2662,6 +2669,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const selector = parsePersistedCredentialSelector(rawSelector);
 				if (!selector) continue;
 				if (selector.kind === "id" && !persistedNumericPinIsProven) {
+					if (!persistedPinStoreMatches && !legacyBrokerPinSameAuthority) {
+						logger.warn("Numeric persistent credential pin discarded after credential-store authority changed", {
+							provider: sanitizeProviderForLog(provider),
+						});
+						continue;
+					}
 					authStorage.clearSessionCredentialSelector(provider, credentialSessionId);
 					authStorage.markSessionCredentialUnavailable(credentialSessionId, provider, selector);
 					logger.warn(
