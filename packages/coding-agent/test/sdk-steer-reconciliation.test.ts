@@ -106,11 +106,14 @@ describe("SDK steer reconciliation", () => {
 	test("restart recovery preserves a persisted refusal as a known rejection", async () => {
 		const store = new MemoryStore();
 		const writer = createKindAwareReconciliation({ store, now: () => 10 });
-		await writer.reserveSteer("refused", "body");
+		const reserved = await writer.reserveSteer("refused", "body");
 		await writer.settleSteer("refused", "accepted");
 		const refusal = Object.assign(new Error("provider detail"), { code: MODEL_UNAVAILABLE_CODE });
 		markLocalModelRefusal(refusal);
-		await writer.refuseSteer("refused", refusal);
+		await writer.refuseSteer("refused", refusal, {
+			commandId: reserved.result.commandId,
+			turnId: reserved.result.turnId,
+		});
 		const reader = createKindAwareReconciliation({ store, now: () => 20 });
 		await reader.hydrateFromStore();
 		const result = reader.lookupSteer("refused");
@@ -189,6 +192,51 @@ describe("SDK steer reconciliation", () => {
 		expect(await reader.reserveSteer("pre-send-ref", body)).toMatchObject({
 			replay: true,
 			result: { status: "rejected", error: { code: "busy", admitted: false } },
+		});
+	});
+
+	test("a delayed refusal cannot overwrite an evicted clientRef reused by another execution", async () => {
+		let now = 0;
+		const store = new MemoryStore();
+		const writer = createKindAwareReconciliation({ store, now: () => now });
+		const original = await writer.reserveSteer("reused", "first body");
+		const originalCorrelation = { commandId: original.result.commandId, turnId: original.result.turnId };
+		await writer.settleSteer("reused", "accepted");
+		for (let index = 0; index <= PROMPT_RECONCILIATION_TERMINAL_CAPACITY; index++) {
+			now++;
+			await writer.reserveSteer(`filler-${index}`, `filler-${index}`);
+			await writer.settleSteer(`filler-${index}`, "accepted");
+		}
+		expect(writer.lookupSteer("reused")).toMatchObject({ status: "unknown" });
+
+		const refusal = Object.assign(new Error("provider detail"), { code: MODEL_UNAVAILABLE_CODE });
+		markLocalModelRefusal(refusal);
+		// The evicted reservation is gone: the delayed refusal is a no-op, not an
+		// unknown_client_ref failure that would retry forever.
+		expect(await writer.refuseSteer("reused", refusal, originalCorrelation)).toBeUndefined();
+
+		now++;
+		const reused = await writer.reserveSteer("reused", "second body");
+		const reusedCorrelation = { commandId: reused.result.commandId, turnId: reused.result.turnId };
+		expect(reused.replay).toBe(false);
+
+		// The same delayed refusal arriving after the clientRef was reused must not
+		// settle the new execution as a definite pre-send rejection.
+		expect(await writer.refuseSteer("reused", refusal, originalCorrelation)).toBeUndefined();
+		expect(writer.lookupSteer("reused")).toMatchObject({ ...reusedCorrelation, status: "uncertain" });
+		expect(store.snapshot().find(record => record.kind === "steer" && record.clientRef === "reused")).toMatchObject({
+			...reusedCorrelation,
+			status: "dispatching",
+		});
+
+		// A restart settles the new execution as uncertain, never as the stale rejection.
+		await store.transact(records => settleProcessRestart(records, 1_000));
+		const reader = createKindAwareReconciliation({ store, now: () => 1_000 });
+		await reader.hydrateFromStore();
+		expect(reader.lookupSteer("reused")).toMatchObject({
+			...reusedCorrelation,
+			status: "uncertain",
+			error: { code: "process_restart_uncertain" },
 		});
 	});
 

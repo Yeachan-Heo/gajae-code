@@ -5040,7 +5040,7 @@ function createControlSurface(
 					}
 					// Fallback for surfaces assembled without the supervised owner: only mark the
 					// refusal handled once the durable rejection actually commits.
-					void steerReconciliation.refuseSteer(clientRef, failureError).then(
+					void steerReconciliation.refuseSteer(clientRef, failureError, correlation).then(
 						() => publishRunStartRefusal(),
 						error => {
 							runStartRefusalPending = false;
@@ -8044,7 +8044,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 				for (;;) {
 					if (controller.signal.aborted) return;
 					try {
-						await steerReconciliation.refuseSteer(clientRef, error);
+						await steerReconciliation.refuseSteer(clientRef, error, correlation);
 						onPersisted();
 						return;
 					} catch (persistError) {
