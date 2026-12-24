@@ -4537,7 +4537,8 @@ function verifyHistoricalArtifactPlansAbsent(
 	artifactsRemovedAttempt?: number,
 ): void {
 	const aliases = new Set<string>();
-	const proofs = new Map<string, RetainedArtifactsRootReceipt>();
+	// Retain only receipt locators, not historical trees or unrecognized JSON fields.
+	const proofs = new Map<string, { entry: CleanupReceiptReplayEntry; digest: string }>();
 	const removedAttempts = new Set<number>();
 	const plannedPaths = new Set<string>();
 	const addAliases = (pathname: string | undefined): void => {
@@ -4546,9 +4547,10 @@ function verifyHistoricalArtifactPlansAbsent(
 		aliases.add(artifactRemovalAlias(pathname));
 	};
 	let latestPending: CleanupReceipt | undefined;
+	let listing: CleanupReceiptReplayListing;
 	try {
-		const listing = listCleanupReceiptReplayEntries(tombstone, target, ["pending", "artifacts_removed"]);
-		for (const { state, attempt, record } of replayCleanupReceiptEntries(listing)) {
+		listing = listCleanupReceiptReplayEntries(tombstone, target, ["pending", "artifacts_removed"]);
+		for (const { entry, digest, state, attempt, record } of replayCleanupReceiptEntries(listing)) {
 			if (state === "pending") {
 				latestPending = parseCleanupReceiptRecord(
 					scope,
@@ -4568,7 +4570,7 @@ function verifyHistoricalArtifactPlansAbsent(
 			if (isQuarantinePath(target, record.detachedArtifactsPath)) addAliases(record.detachedArtifactsPath);
 			if (plan.proof) {
 				addAliases(plan.proof.path);
-				proofs.set(plan.proof.path, plan.proof);
+				proofs.set(plan.proof.path, { entry, digest });
 			}
 			removedAttempts.add(attempt);
 		}
@@ -4581,7 +4583,13 @@ function verifyHistoricalArtifactPlansAbsent(
 		throw new Error("durability_failed");
 	for (const alias of aliases) {
 		if (!managedPathPresentNoFollow(alias)) continue;
-		const proof = proofs.get(alias);
+		const locator = proofs.get(alias);
+		// Re-read only occupied aliases under the same cumulative replay budget.
+		const current = locator && replayCleanupReceiptEntries({ ...listing, entries: [locator.entry] }).next();
+		const proof =
+			locator && current && !current.done && current.value.digest === locator.digest
+				? retainedArtifactsRootProof(current.value.record)
+				: undefined;
 		if (!proof || !scrubbedArtifactsProofMatches(alias, proof))
 			throw new SessionDeleteVerificationError(
 				"artifacts",
@@ -5080,6 +5088,8 @@ type CleanupReceiptReplayEntry = {
 };
 
 interface CleanupReceiptReplayRecord {
+	readonly entry: CleanupReceiptReplayEntry;
+	readonly digest: string;
 	readonly state: CleanupReceiptReplayState;
 	readonly attempt: number;
 	readonly record: Record<string, unknown>;
@@ -5127,7 +5137,8 @@ function listCleanupReceiptReplayEntries(
 }
 
 function* replayCleanupReceiptEntries(listing: CleanupReceiptReplayListing): Generator<CleanupReceiptReplayRecord> {
-	for (const { name, state, attempt } of listing.entries) {
+	for (const entry of listing.entries) {
+		const { name, state, attempt } = entry;
 		let snapshot: ManagedFileSnapshot;
 		try {
 			snapshot = captureManagedFileNoFollowBounded(
@@ -5141,7 +5152,7 @@ function* replayCleanupReceiptEntries(listing: CleanupReceiptReplayListing): Gen
 		}
 		const value: unknown = JSON.parse(snapshot.bytes.toString("utf8"));
 		if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("durability_failed");
-		yield { state, attempt, record: value as Record<string, unknown> };
+		yield { entry, digest: snapshot.identity.sha256, state, attempt, record: value as Record<string, unknown> };
 	}
 }
 
