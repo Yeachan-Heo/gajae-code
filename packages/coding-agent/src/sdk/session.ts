@@ -2668,22 +2668,24 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					continue;
 				const selector = parsePersistedCredentialSelector(rawSelector);
 				if (!selector) continue;
-				if (selector.kind === "id" && !persistedNumericPinIsProven) {
+				if (selector.kind === "id") {
 					if (!persistedPinStoreMatches && !legacyBrokerPinSameAuthority) {
 						logger.warn("Numeric persistent credential pin discarded after credential-store authority changed", {
 							provider: sanitizeProviderForLog(provider),
 						});
 						continue;
 					}
-					authStorage.clearSessionCredentialSelector(provider, credentialSessionId);
-					authStorage.markSessionCredentialUnavailable(credentialSessionId, provider, selector);
-					logger.warn(
-						"Configured numeric credential pin cannot be verified against the active credential store; re-pin with `gjc accounts pin <provider> <selector> --persistent` or select AUTO explicitly",
-						{
-							provider: sanitizeProviderForLog(provider),
-						},
-					);
-					continue;
+					if (!persistedNumericPinIsProven) {
+						authStorage.clearSessionCredentialSelector(provider, credentialSessionId);
+						authStorage.markSessionCredentialUnavailable(credentialSessionId, provider, selector);
+						logger.warn(
+							"Configured numeric credential pin cannot be verified against the active credential store; re-pin with `gjc accounts pin <provider> <selector> --persistent` or select AUTO explicitly",
+							{
+								provider: sanitizeProviderForLog(provider),
+							},
+						);
+						continue;
+					}
 				}
 				// A configured pin outlives the account it names: the row may since have
 				// been removed or disabled (for example after a failed OAuth refresh).
