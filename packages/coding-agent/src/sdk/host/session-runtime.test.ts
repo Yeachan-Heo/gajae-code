@@ -8552,36 +8552,49 @@ function createInterceptorReconciliationStore(
 			const records = mutator(backing.records.map(record => ({ ...record })));
 			let transitionType: string | undefined;
 			for (const record of records as Array<{
+				kind?: string;
 				status?: string;
 				startedAt?: number;
 				terminalAt?: number;
 				commandId?: string;
 				pendingOutcome?: unknown;
 			}>) {
+				const previous = backing.records.find(candidate => candidate.commandId === record.commandId);
+				// A steer settlement write transition is observable so a test can fail it.
+				if (
+					record.kind === "steer" &&
+					record.status !== "dispatching" &&
+					(previous as { kind?: string; status?: string } | undefined)?.kind === "steer" &&
+					(previous as { kind?: string; status?: string } | undefined)?.status === "dispatching"
+				) {
+					transitionType = "steer_settle";
+					interceptor({ type: "steer_settle" });
+				}
 				// The intermediate durable state an agent_failed write produces:
 				// the reason is set but the row is not terminal yet. Tests choose how
 				// many consecutive writes fail before the recovery replay succeeds.
 				const identity = String(record?.commandId ?? "unknown");
 				const failureCount = failureCounts.get(identity) ?? 0;
-				if (record?.terminalAt === undefined && (record as { error?: unknown }).error !== undefined)
-					transitionType ??= "agent_failed";
-				if (
-					record?.terminalAt === undefined &&
-					(record as { error?: unknown }).error !== undefined &&
-					failureCount < agentFailedWriteFailures
-				) {
-					transitionType = "agent_failed";
-					failureCounts.set(identity, failureCount + 1);
-					interceptor({ type: "agent_failed" });
-					onDurableAttempt?.({
-						type: "agent_failed",
-						commandId: record?.commandId,
-						turnId: (record as { turnId?: string }).turnId,
-						outcome: "rejected",
-					});
-					throw Object.assign(new Error("injected persistence failure"), { code: "io_error" });
+				if (record.kind !== "steer") {
+					if (record?.terminalAt === undefined && (record as { error?: unknown }).error !== undefined)
+						transitionType ??= "agent_failed";
+					if (
+						record?.terminalAt === undefined &&
+						(record as { error?: unknown }).error !== undefined &&
+						failureCount < agentFailedWriteFailures
+					) {
+						transitionType = "agent_failed";
+						failureCounts.set(identity, failureCount + 1);
+						interceptor({ type: "agent_failed" });
+						onDurableAttempt?.({
+							type: "agent_failed",
+							commandId: record?.commandId,
+							turnId: (record as { turnId?: string }).turnId,
+							outcome: "rejected",
+						});
+						throw Object.assign(new Error("injected persistence failure"), { code: "io_error" });
+					}
 				}
-				const previous = backing.records.find(candidate => candidate.commandId === record.commandId);
 				if (record.startedAt !== undefined && previous?.startedAt === undefined) transitionType ??= "agent_start";
 				const previousPendingOutcome = (
 					previous as
@@ -9283,6 +9296,117 @@ test("SDK turn.steer preserves its expected run token and propagates a stale-run
 		expect(await harness.query("turn.steer_status", { clientRef })).toMatchObject({
 			ok: true,
 			result: { status: "rejected" },
+		});
+	} finally {
+		if (harness) await harness.stop();
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("SDK turn.steer settles an unwithdrawn refusal as uncertain and keeps a confirmed withdrawal rejected", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-turn-steer-uncertain-"));
+	const uncertainRef = "uncertain-steer-ref";
+	const withdrawnRef = "withdrawn-steer-ref";
+	const calls: Array<{ content: unknown; deliverAs?: string; expectedSdkRunToken?: string }> = [];
+	let harness: InvocationHarness | undefined;
+	try {
+		harness = await invocationHarness("steer-uncertain-settlement", cwd, {
+			sendUserMessage: async (content, options) => {
+				calls.push({
+					content,
+					deliverAs: options?.deliverAs,
+					expectedSdkRunToken: options?.expectedSdkRunToken,
+				});
+				if (content === "uncertain steer")
+					throw Object.assign(
+						new Error(
+							"The session changed after this message was queued. Check the conversation before sending it again.",
+						),
+						{ code: "delivery_uncertain" },
+					);
+				throw Object.assign(new Error("Prompt preflight was cancelled before execution."), { code: "busy" });
+			},
+		});
+
+		const uncertain = await harness.control("turn.steer", {
+			text: "uncertain steer",
+			expectedSdkRunToken: "active-command:active-turn",
+			clientRef: uncertainRef,
+		});
+		expect(uncertain).toMatchObject({
+			ok: true,
+			result: {
+				accepted: false,
+				status: "uncertain",
+				clientRef: uncertainRef,
+				error: { code: "delivery_uncertain" },
+			},
+		});
+		expect(await harness.query("turn.steer_status", { clientRef: uncertainRef })).toMatchObject({
+			ok: true,
+			result: { status: "uncertain", error: { code: "delivery_uncertain" } },
+		});
+		const replay = await harness.control("turn.steer", {
+			text: "uncertain steer",
+			expectedSdkRunToken: "active-command:active-turn",
+			clientRef: uncertainRef,
+		});
+		expect(replay).toMatchObject({
+			ok: true,
+			result: { accepted: false, status: "uncertain", clientRef: uncertainRef },
+		});
+		expect(calls).toHaveLength(1);
+
+		const withdrawn = await harness.control("turn.steer", {
+			text: "withdrawn steer",
+			expectedSdkRunToken: "active-command:active-turn",
+			clientRef: withdrawnRef,
+		});
+		expect(withdrawn).toMatchObject({ ok: false, error: { code: "busy" } });
+		expect(await harness.query("turn.steer_status", { clientRef: withdrawnRef })).toMatchObject({
+			ok: true,
+			result: { status: "rejected" },
+		});
+	} finally {
+		if (harness) await harness.stop();
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("SDK turn.steer preserves uncertainty when its settlement write fails after reservation", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-turn-steer-settle-failure-"));
+	let settleFailures = 0;
+	let harness: InvocationHarness | undefined;
+	try {
+		harness = await invocationHarness("steer-uncertain-settle-failure", cwd, {
+			sendUserMessage: async () => {
+				throw Object.assign(
+					new Error(
+						"The session changed after this message was queued. Check the conversation before sending it again.",
+					),
+					{ code: "delivery_uncertain" },
+				);
+			},
+			persistInterceptor: transition => {
+				if (transition.type !== "steer_settle") return;
+				settleFailures += 1;
+				if (settleFailures === 1)
+					throw Object.assign(new Error("injected persistence failure"), { code: "io_error" });
+			},
+		});
+
+		const result = await harness.control("turn.steer", {
+			text: "uncertain steer",
+			clientRef: "uncertain-settle-ref",
+		});
+		expect(result).toMatchObject({
+			ok: true,
+			result: { accepted: false, status: "uncertain", clientRef: "uncertain-settle-ref" },
+		});
+		expect(settleFailures).toBe(1);
+		expect(await harness.query("turn.steer_status", { clientRef: "uncertain-settle-ref" })).toMatchObject({
+			ok: true,
+			result: { status: "uncertain", error: { code: "delivery_uncertain" } },
 		});
 	} finally {
 		if (harness) await harness.stop();
@@ -13785,6 +13909,7 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 				createdAt: at,
 				acceptedAt: at,
 				status: "rejected" as const,
+				rejectionProvenance: "pre_send_refusal_v1" as const,
 				settledAt: at,
 				error: { code: "turn_not_active", message: "The expected run is not active." },
 			});

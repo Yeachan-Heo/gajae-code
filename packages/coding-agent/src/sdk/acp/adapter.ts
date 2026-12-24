@@ -71,6 +71,7 @@ function preservePromptFailureMetadata(target: Error, source: JsonObject | undef
 	const providerCode = source.providerCode ?? (isProviderFailureCode(transport) ? transport : undefined);
 	if (providerCode !== undefined) Object.assign(target, { providerCode });
 	if (source.phase !== undefined) Object.assign(target, { phase: source.phase });
+	if (source.admitted === false) Object.assign(target, { admitted: false });
 }
 
 function providerErrorCode(error: unknown): string | undefined {
@@ -106,10 +107,12 @@ export interface AcpSdkAdapterOptions {
 
 export class AcpSdkAdapterError extends Error {
 	readonly code: string;
-	constructor(code: string, message = code) {
+	readonly admitted?: false;
+	constructor(code: string, message = code, admitted?: false) {
 		super(message);
 		this.name = "AcpSdkAdapterError";
 		this.code = code;
+		if (admitted === false) this.admitted = false;
 	}
 }
 
@@ -636,6 +639,7 @@ export class AcpSdkAdapter {
 			const adapterError = new AcpSdkAdapterError(
 				typeof error?.code === "string" ? error.code : "request_failed",
 				typeof error?.message === "string" ? error.message : "SDK session request failed.",
+				error?.admitted === false ? false : undefined,
 			);
 			// Prompt failures may carry the bounded classifier computed by the host. Keep
 			// those fields on the adapter error so the ACP boundary can project them instead
