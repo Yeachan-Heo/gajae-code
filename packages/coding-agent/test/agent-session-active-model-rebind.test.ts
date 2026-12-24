@@ -161,6 +161,36 @@ function contextOverflowStream(model: Model): AssistantMessageEventStream {
 	return stream;
 }
 
+/** A retryable provider outage with a two-attempt provider retry ceiling. */
+function providerServiceUnavailableStream(model: Model): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	queueMicrotask(() => {
+		const message: AssistantMessage = {
+			role: "assistant",
+			content: [],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			errorMessage: "Provider returned error: service unavailable",
+			errorStatus: 503,
+			transportFailure: { kind: "transport", status: 503, retryMaxAttempts: 2 },
+			timestamp: Date.now(),
+		};
+		stream.push({ type: "start", partial: message });
+		stream.push({ type: "error", reason: "error", error: message });
+	});
+	return stream;
+}
+
 describe("AgentSession active model rebind after a provider configuration change (#8597)", () => {
 	let tempDir: string | undefined;
 	let session: AgentSession | undefined;
@@ -2718,6 +2748,93 @@ describe("AgentSession active model rebind after a provider configuration change
 		]);
 		expect(retries).toEqual([expect.objectContaining({ maxAttempts: 1, unbounded: false })]);
 		expect(session.model).toMatchObject({ provider: "backup", id: modelId });
+		expect(session.agent.state.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "stop",
+			content: [{ type: "text", text: "ok" }],
+		});
+	});
+
+	it("keeps provider admission refusal off the managed fallback budget before an idle continuation", async () => {
+		const primary = `${provider}/${modelId}`;
+		const backup = `backup/${modelId}`;
+		const backupEndpoint = "http://127.0.0.1:18003/v1";
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { session, registry, modelsPath, requests } = await setup(
+			[
+				{ id: provider, baseUrl: endpointA },
+				{ id: "backup", baseUrl: backupEndpoint },
+			],
+			{
+				settings: {
+					modelRoles: { default: [primary, backup] },
+					"fallback.maxAttempts": 2,
+					"retry.baseDelayMs": 1,
+					"retry.maxDelayMs": 1,
+				},
+				stream: model => {
+					if (model.provider !== provider) return undefined;
+					return providerServiceUnavailableStream(model);
+				},
+			},
+		);
+		let gated = false;
+		session.agent.getApiKey = async () => {
+			if (!gated) {
+				gated = true;
+				started.resolve();
+				await release.promise;
+			}
+			return undefined;
+		};
+		const first = session.prompt("first turn");
+		await withTimeout(started.promise, 5_000, "first credential lookup");
+		await Bun.write(
+			modelsPath,
+			modelsText([
+				{ id: provider, baseUrl: endpointB },
+				{ id: "backup", baseUrl: backupEndpoint },
+			]),
+		);
+		await registry.refresh("offline");
+		release.resolve();
+		await first;
+		await session.waitForIdle();
+
+		expect(requests).toEqual([]);
+		expect(session.model?.baseUrl).toBe(endpointA);
+		expect(session.agent.state.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "error",
+			errorCode: MODEL_UNAVAILABLE_CODE,
+		});
+
+		const switches: Extract<AgentSessionEvent, { type: "model_fallback_switched" }>[] = [];
+		session.subscribe(event => {
+			if (event.type === "model_fallback_switched") switches.push(event);
+		});
+		// Idle yield delivery revalidates the active model and continues with managed fallback
+		// without a new-user-turn budget reset.
+		session.yieldQueue.register<string>("idle-probe", {
+			build: entries => ({ role: "user", content: entries.join("\n"), timestamp: Date.now() }),
+		});
+		session.yieldQueue.enqueue("idle-probe", "idle continuation");
+		await session.waitForIdle();
+
+		expect(requests.map(model => `${model.provider}/${model.id}@${model.baseUrl}`)).toEqual([
+			`${primary}@${endpointB}`,
+			`${primary}@${endpointB}`,
+			`${backup}@${backupEndpoint}`,
+		]);
+		expect(switches).toEqual([
+			expect.objectContaining({
+				from: primary,
+				to: backup,
+				reason: "server",
+				attemptsUsed: 2,
+			}),
+		]);
 		expect(session.agent.state.messages.at(-1)).toMatchObject({
 			role: "assistant",
 			stopReason: "stop",

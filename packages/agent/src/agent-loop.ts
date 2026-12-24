@@ -6210,7 +6210,6 @@ async function streamAssistantResponse(
 	let providerLifecycleSettled = false;
 	try {
 		return await runInActiveSpan(chatSpan, async () => {
-			const fallbackAttempt = config.fallbackManaged ? config.nextFallbackAttempt?.(config.model) : undefined;
 			const providerReservation =
 				config.resourceLedger && config.resourceRunId
 					? config.resourceLedger.reserveProducer(
@@ -6232,6 +6231,14 @@ async function streamAssistantResponse(
 			try {
 				const release = config.beforeProviderRequest?.(config.model);
 				if (typeof release === "function") releaseProviderRequest = release;
+			} catch (error) {
+				providerReservation?.ok && providerReservation.lease.closeDiscovery();
+				throw error;
+			}
+			// Charge managed fallback budgets only after provider admission accepted this request.
+			let fallbackAttempt: ReturnType<NonNullable<AgentLoopConfig["nextFallbackAttempt"]>>;
+			try {
+				fallbackAttempt = config.fallbackManaged ? config.nextFallbackAttempt?.(config.model) : undefined;
 			} catch (error) {
 				providerReservation?.ok && providerReservation.lease.closeDiscovery();
 				throw error;
