@@ -2065,7 +2065,7 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 		}
 		if (lineLength === existing.length) {
 			try {
-				this.#patchInPlace(existing.offset, Buffer.from(bytes));
+				this.#patchInPlace(ordinal, Buffer.from(bytes));
 			} catch (err) {
 				throw this.#recordError(err);
 			}
@@ -2083,9 +2083,13 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 	}
 
 	/** Derive the patched digest only from verified input and the requested edit. */
-	#patchInPlace(offset: number, patch: Buffer): void {
+	#patchInPlace(ordinal: number, patch: Buffer): void {
 		const original = createHash("sha256");
 		const patched = createHash("sha256");
+		// The earlier length probe is not authority for the byte range. Locate the
+		// requested line in the very same chunks checked against the writer digest.
+		let line = 0;
+		let offset = 0;
 		const chunk = Buffer.alloc(STAGED_WRITER_COPY_CHUNK_BYTES);
 		let position = 0;
 		while (position < this.#outputBytes) {
@@ -2093,13 +2097,28 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 			if (!count) throw new Error("staged_source_content_changed");
 			const part = chunk.subarray(0, count);
 			original.update(part);
-			const start = Math.max(offset, position);
-			const end = Math.min(offset + patch.length, position + count);
-			if (end > start) patch.copy(part, start - position, start - offset, end - offset);
+			let cursor = 0;
+			while (line <= ordinal) {
+				const newline = part.indexOf(0x0a, cursor);
+				if (newline === -1) break;
+				if (line === ordinal) {
+					if (position + newline - offset !== patch.length) throw new Error("staged_source_content_changed");
+				} else {
+					offset = position + newline + 1;
+				}
+				line++;
+				cursor = newline + 1;
+			}
+			if (line >= ordinal) {
+				const start = Math.max(offset, position);
+				const end = Math.min(offset + patch.length, position + count);
+				if (end > start) patch.copy(part, start - position, start - offset, end - offset);
+			}
 			patched.update(part);
 			position += count;
 		}
-		if (original.digest("hex") !== this.#outputHash.digest("hex")) throw new Error("staged_source_content_changed");
+		if (line <= ordinal || original.digest("hex") !== this.#outputHash.digest("hex"))
+			throw new Error("staged_source_content_changed");
 		if (fs.writeSync(this.#fd, patch, 0, patch.length, offset) !== patch.length) throw new Error("Short write");
 		this.#outputHash = patched;
 	}

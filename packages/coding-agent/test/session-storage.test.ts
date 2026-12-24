@@ -6152,6 +6152,33 @@ describe("FileSessionStorage staged publication evidence", () => {
 		expect(writer.getPublicationIdentity?.()).toBeUndefined();
 	});
 
+	it("locates an in-place patch in the verified bytes even if the earlier length probe saw a different layout", () => {
+		const root = makeTempRoot();
+		const destination = path.join(root, "fork.jsonl");
+		const storage = new FileSessionStorage();
+		const writer = storage.openStagedWriter(destination);
+		for (const text of ["alpha", "beta", "gamma"]) writer.writeLine(Buffer.from(text));
+		const read = fs.readSync;
+		vi.spyOn(fs, "readSync").mockImplementationOnce(((
+			fd: number,
+			buffer: Buffer,
+			offset: number,
+			length: number,
+			position: number,
+		) => {
+			const count = read(fd, buffer, offset, length, position);
+			// Only the probe sees a shifted, still four-byte second line.
+			buffer.write("a\nbeta\nlphagamma\n");
+			return count;
+		}) as typeof fs.readSync);
+		writer.patchLine(1, Buffer.from("BETA"));
+		writer.closeSync();
+		writer.publishNoReplace();
+		const expected = Buffer.from("alpha\nBETA\ngamma\n");
+		expect(storage.readTextSync(destination)).toBe(expected.toString());
+		expect(writer.getPublicationIdentity?.()).toEqual(expectedIdentity(destination, expected));
+	});
+
 	it("rejects same-size tampering of the materialized patched copy", () => {
 		const root = makeTempRoot();
 		const destination = path.join(root, "fork.jsonl");
