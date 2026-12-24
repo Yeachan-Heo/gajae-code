@@ -5865,6 +5865,10 @@ export class Broker {
 			if (this.#managedEnrollmentFailed || this.#managedFailedRoots.size > 0)
 				throw new Error("Broker cannot establish complete managed enrollment membership.");
 			await this.#recoverSpawnClaims();
+			// A hard restart loses every process-local parent lease. Fence and begin
+			// exact closure of persisted parent-owned accepted authorities before
+			// publishing this successor as healthy; the periodic reaper is too late.
+			await this.#reapSpawnOrphans();
 			await this.#reconcileManagedNativeLifetimes();
 			const reconciledRoots = new Set<string>();
 			for (const ref of this.#managedAttempts.values()) {

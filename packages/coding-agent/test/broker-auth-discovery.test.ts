@@ -1,12 +1,23 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type AuthBrokerServerHandle, AuthStorage, SqliteAuthCredentialStore, startAuthBroker } from "@gajae-code/ai";
+import {
+	type AuthBrokerServerHandle,
+	AuthStorage,
+	getBundledModel,
+	SqliteAuthCredentialStore,
+	startAuthBroker,
+} from "@gajae-code/ai";
 import { getAgentDbPath, resetAgentDirFromEnvironment, setAgentDir } from "@gajae-code/utils";
-import { resetSettingsForTest } from "../src/config/settings";
+import { ModelRegistry } from "../src/config/model-registry";
+import { resetSettingsForTest, Settings } from "../src/config/settings";
+import { credentialStoreFingerprint, InheritedContextGate, inheritedContextFrame } from "../src/sdk/inherited-context";
+import { createLifecycleAgentSession } from "../src/sdk/lifecycle-session";
 import { discoverAuthStorage } from "../src/sdk/session";
+import { SessionManager } from "../src/session/session-manager";
+import { brokerCredentialStoreIdentity } from "../src/session/startup-auth-config";
 
 describe("Broker-mode discovery local state safety", () => {
 	let dir: string;
@@ -154,6 +165,82 @@ describe("Broker-mode discovery local state safety", () => {
 			}
 		} finally {
 			auth.close();
+		}
+	});
+
+	test("hosted child gate binds the incarnation-aware broker credential-store identity", async () => {
+		await brokerStorage!.set("anthropic", { type: "api_key", key: "fixture-key" });
+		const rowId = brokerStorage!.listCredentialInventory("anthropic")[0]?.id;
+		if (rowId === undefined) throw new Error("Expected broker credential row");
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled test model");
+		const modelId = `${model.provider}/${model.id}`;
+		const key = "11".repeat(32);
+		const binding = {
+			childId: "child-broker-identity",
+			leaseId: "lease-broker-identity",
+			grantEpoch: "epoch-broker-identity",
+		};
+		const gate = new InheritedContextGate(
+			key,
+			{ ...binding, credentialRowId: rowId, enableMcpAutoload: false },
+			dir,
+			modelId,
+		);
+		const sessionManager = SessionManager.inMemory(dir);
+		const originalRegister = ModelRegistry.prototype.registerProvider;
+		const registerProvider = spyOn(ModelRegistry.prototype, "registerProvider").mockImplementation(function (
+			this: ModelRegistry,
+			name: string,
+			...args: Parameters<ModelRegistry["registerProvider"]> extends [string, ...infer Rest] ? Rest : never
+		) {
+			if (name === "grok-build") return;
+			return originalRegister.call(this, name, ...args);
+		});
+		let created: Awaited<ReturnType<typeof createLifecycleAgentSession>> | undefined;
+		try {
+			created = await createLifecycleAgentSession({
+				cwd: dir,
+				agentDir: dir,
+				sessionManager,
+				settings: Settings.isolated({}),
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableLsp: false,
+				enableMcpAutoload: false,
+				toolNames: ["read"],
+				modelId,
+				inheritedContext: gate,
+			});
+			if (!("session" in created))
+				throw new Error(`Session construction failed: ${JSON.stringify(created.failure)}`);
+			const incarnation = brokerStorage!.getOrCreateBrokerIncarnation();
+			const activeIdentity = brokerCredentialStoreIdentity(server!.url, incarnation);
+			expect(activeIdentity).toBe(`broker:${server!.url}#${incarnation}`);
+			expect(
+				gate.install(
+					inheritedContextFrame(key, binding, {
+						version: 1,
+						agentDir: dir,
+						auth: "persisted",
+						authStore: credentialStoreFingerprint(activeIdentity),
+						credentialRowId: rowId,
+						enableMcpAutoload: false,
+						modelId,
+						tools: ["read"],
+						mcpTools: {},
+						readOnly: false,
+						plan: false,
+					}),
+				),
+			).toBe(true);
+		} finally {
+			if (created && "session" in created) await created.session.dispose();
+			await sessionManager.close();
+			registerProvider.mockRestore();
 		}
 	});
 
