@@ -1,5 +1,9 @@
 import { describe, expect, it } from "bun:test";
-import { ACP_EXTERNAL_CONNECT_TIMEOUT_MS, ACP_SESSION_READINESS_TIMEOUT_MS } from "../src/modes/acp/acp-agent";
+import {
+	ACP_EXTERNAL_CONNECT_TIMEOUT_MS,
+	ACP_SESSION_READINESS_TIMEOUT_MS,
+	acpSessionNewDeadlines,
+} from "../src/modes/acp/acp-agent";
 import {
 	DEFAULT_READINESS_TIMEOUT_MS,
 	isValidReadinessTimeoutMs,
@@ -47,5 +51,21 @@ describe("ACP session readiness budget (#5565)", () => {
 		// Below the broker's 10s default a second host cold-starting beside the
 		// first crosses the deadline and the launch is reported terminal_uncertain.
 		expect(ACP_SESSION_READINESS_TIMEOUT_MS).toBeGreaterThan(DEFAULT_READINESS_TIMEOUT_MS);
+	});
+
+	it("keeps required explicit startup options inside the session/new deadline after slow attachment", () => {
+		const now = 1_000_000;
+		const deadlines = acpSessionNewDeadlines(now);
+		const launchMs = lifecycleRequestTimeoutMs("session.create", launchInput) ?? ACP_EXTERNAL_CONNECT_TIMEOUT_MS;
+		// A creation response near the 45s client wait followed by attachment taking
+		// just over five seconds must still leave the required explicit setters a
+		// window before the final bounded state tail.
+		const requiredSetterStart = now + launchMs + 5_100;
+		expect(requiredSetterStart).toBeLessThanOrEqual(deadlines.attachDeadline);
+		expect(deadlines.attachDeadline).toBeLessThan(deadlines.startupOptionsDeadline);
+		expect(deadlines.startupOptionsDeadline).toBeLessThan(deadlines.deadline);
+		expect(deadlines.deadline - deadlines.startupOptionsDeadline).toBeLessThanOrEqual(5_000);
+		expect(deadlines.deadline - deadlines.startupOptionsDeadline).toBeGreaterThan(0);
+		expect(deadlines.deadline).toBeLessThanOrEqual(now + ACP_EXTERNAL_CONNECT_TIMEOUT_MS);
 	});
 });

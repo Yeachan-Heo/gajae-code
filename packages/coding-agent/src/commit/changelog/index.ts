@@ -198,11 +198,11 @@ export function redactChangelogEntry(text: string): string {
 		"$1$2[REDACTED_SECRET]",
 	);
 	redacted = redacted.replace(
-		/(^|[^A-Za-z0-9_-])(["']?(?:ANTHROPIC|OPENAI|GITHUB|GOOGLE|GEMINI|KAGI|TAVILY|EXA|PERPLEXITY|ZAI|KIMI|BRAVE|SEARXNG|SPECSTREAM|CONTEXT_DEV|AWS)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET|COOKIE|PASSWORD)["']?\s*[=:]\s*)(\$?)(["'`])([^"'`\r\n]+)\4/gi,
+		/(^|[^A-Za-z0-9_-])(["']?(?:ANTHROPIC|OPENAI|GITHUB|GOOGLE|GEMINI|KAGI|TAVILY|EXA|PERPLEXITY|ZAI|KIMI|BRAVE|SEARXNG|SPECSTREAM|CONTEXT_DEV|TINYFISH|AWS)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET|COOKIE|PASSWORD)["']?\s*[=:]\s*)(\$?)(["'`])([^"'`\r\n]+)\4/gi,
 		"$1$2$3$4[REDACTED_SECRET]$4",
 	);
 	redacted = redacted.replace(
-		/(^|[^A-Za-z0-9_-])(["']?(?:ANTHROPIC|OPENAI|GITHUB|GOOGLE|GEMINI|KAGI|TAVILY|EXA|PERPLEXITY|ZAI|KIMI|BRAVE|SEARXNG|SPECSTREAM|CONTEXT_DEV|AWS)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET|COOKIE|PASSWORD)["']?\s*[=:]\s*)[^\s"'`,;{}[\]()&<>#]+/gi,
+		/(^|[^A-Za-z0-9_-])(["']?(?:ANTHROPIC|OPENAI|GITHUB|GOOGLE|GEMINI|KAGI|TAVILY|EXA|PERPLEXITY|ZAI|KIMI|BRAVE|SEARXNG|SPECSTREAM|CONTEXT_DEV|TINYFISH|AWS)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET|COOKIE|PASSWORD)["']?\s*[=:]\s*)[^\s"'`,;{}[\]()&<>#]+/gi,
 		"$1$2[REDACTED_SECRET]",
 	);
 	redacted = redacted.replace(/\b(?:sk|pk|rk|xox[baprs])-[-_A-Za-z0-9]{12,}\b/g, "[REDACTED_TOKEN]");
