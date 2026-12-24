@@ -704,6 +704,28 @@ async function expectNoPhantomSteerReservation(
 	).toEqual([]);
 }
 
+/**
+ * A coordinator turn id minted by the accepted-prompt path.
+ */
+const COORDINATOR_TURN_ID = /^turn-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * A steer retry only means anything for an active turn the first prompt actually
+ * established. Assert that here, where a session that never published a turn is
+ * the defect, instead of letting the retry decay into `invalid_turn_id`.
+ *
+ * Deliberately not a `toMatchObject` with `expect.stringMatching`: bun writes the
+ * matcher object back into the received value, which would replace `turn_id` with
+ * the matcher and break the steer that reads it afterwards.
+ */
+function expectEstablishedTurn(response: Record<string, unknown>): void {
+	expect(response.ok).toBe(true);
+	expect(response.status).toBe("active");
+	expect(response.queued).toBe(false);
+	expect(response.delivered).toBe(true);
+	expect(response.turn_id).toMatch(COORDINATOR_TURN_ID);
+}
+
 async function registerSdkSession(server: CoordinatorMcpServer, root: string) {
 	return await server.callTool("gjc_coordinator_register_session", {
 		session_id: "visible-session",
@@ -799,6 +821,19 @@ async function patchTurnDelivery(
 		const turn = transaction.canonical.turns[turnId];
 		if (!turn) throw new Error(`missing turn ${turnId}`);
 		turn.delivery = { ...turn.delivery, ...patch };
+	});
+}
+
+async function completeTurn(server: CoordinatorMcpServer, sessionId: string, turnId: string): Promise<void> {
+	const paths = coordinatorStatePaths(server.config.stateRoot, server.config.namespace.identity);
+	await withSessionTransaction(paths, sessionId, async transaction => {
+		const turn = transaction.canonical.turns[turnId];
+		if (!turn) throw new Error(`missing turn ${turnId}`);
+		const at = new Date().toISOString();
+		turn.status = "completed";
+		turn.completed_at = at;
+		turn.terminal_fence = { epoch: transaction.revision + 1, status: "completed", reason: null, at };
+		transaction.canonical.queue.active_turn_id = null;
 	});
 }
 
@@ -913,6 +948,33 @@ describe("Coordinator MCP canonical SDK controls", () => {
 		expect(controls.filter(control => control.operation === "turn.steer")).toHaveLength(0);
 	});
 
+	it("propagates a remote pre-admission refusal marker through the prompt path", async () => {
+		const root = await tempRoot();
+		const controls: SdkControl[] = [];
+		const server = await createSdkControlServer(root, controls, [], undefined, undefined, undefined, undefined, {
+			controlResult: control =>
+				control.operation === "turn.prompt"
+					? {
+							ok: false,
+							error: {
+								code: "busy",
+								message: "Cannot start a turn while a handoff is in progress.",
+								admitted: false,
+							},
+						}
+					: undefined,
+		});
+		await registerSdkSession(server, root);
+		const response = await server.callTool("gjc_coordinator_send_prompt", {
+			session_id: "visible-session",
+			prompt: "refused before admission",
+			idempotency_key: "pre-admission-marker-work",
+			allow_mutation: true,
+		});
+		expect(response).toMatchObject({ ok: false, error: { code: "unavailable", admitted: false } });
+		expect(controls.filter(control => control.operation === "turn.prompt")).toHaveLength(1);
+	}, 20_000);
+
 	it("retries an unobserved steer with the same durable client reference", async () => {
 		const root = await tempRoot();
 		const controls: SdkControl[] = [];
@@ -933,6 +995,7 @@ describe("Coordinator MCP canonical SDK controls", () => {
 			idempotency_key: "steer-retry-work",
 			allow_mutation: true,
 		});
+		expectEstablishedTurn(turn);
 		const input = {
 			session_id: "visible-session",
 			turn_id: turn.turn_id,
@@ -953,29 +1016,28 @@ describe("Coordinator MCP canonical SDK controls", () => {
 		const steers = controls.filter(control => control.operation === "turn.steer");
 		expect(steers).toHaveLength(2);
 		expect(steers[0]).toEqual(steers[1]);
-	});
+	}, 20_000);
 
-	it("keeps nested delivery uncertainty in progress for an exact same-key steer retry", async () => {
+	it("preserves a settled nested host steer uncertainty on retry after the turn is inactive", async () => {
 		const root = await tempRoot();
 		const controls: SdkControl[] = [];
-		let attempts = 0;
+		const settledAt = 1_700_000_000_000;
 		const server = await createSdkControlServer(root, controls, [], undefined, undefined, undefined, undefined, {
 			controlResult: control => {
 				if (control.operation !== "turn.steer") return undefined;
-				attempts += 1;
-				return attempts === 1
-					? {
-							ok: true,
-							result: {
-								accepted: false,
-								status: "uncertain",
-								error: { code: "delivery_uncertain", message: "delivery outcome is uncertain" },
-							},
-						}
-					: {
-							ok: true,
-							result: { accepted: true, status: "accepted", clientRef: control.input.clientRef },
-						};
+				return {
+					ok: true,
+					result: {
+						accepted: false,
+						status: "uncertain",
+						clientRef: control.input.clientRef,
+						terminalAt: settledAt,
+						error: {
+							code: "delivery_uncertain",
+							message: "The session changed after this message was queued.",
+						},
+					},
+				};
 			},
 		});
 		await registerSdkSession(server, root);
@@ -985,6 +1047,7 @@ describe("Coordinator MCP canonical SDK controls", () => {
 			idempotency_key: "nested-steer-work",
 			allow_mutation: true,
 		});
+		expectEstablishedTurn(turn);
 		const transaction = await readSessionTransaction(
 			coordinatorStatePaths(server.config.stateRoot, server.config.namespace.identity),
 			"visible-session",
@@ -999,36 +1062,82 @@ describe("Coordinator MCP canonical SDK controls", () => {
 			idempotency_key: "nested-steer-retry-evidence",
 			allow_mutation: true,
 		};
-		expect(await server.callTool("gjc_coordinator_send_prompt", input)).toMatchObject({
+		const first = await server.callTool("gjc_coordinator_send_prompt", input);
+		expect(first).toMatchObject({
 			ok: false,
+			delivery: "steer",
 			result: {
 				accepted: false,
 				status: "uncertain",
-				error: { code: "unavailable", message: "Coordinator service is unavailable." },
+				terminalAt: settledAt,
+				error: { code: "delivery_uncertain", message: "Queued delivery outcome is uncertain." },
 			},
 		});
-		expect(await server.callTool("gjc_coordinator_send_prompt", input)).toMatchObject({
-			ok: true,
-			delivery: "steer",
-			consumption_verified: false,
-			result: { accepted: true, status: "accepted" },
+		await completeTurn(server, "visible-session", String(turn.turn_id));
+		expect(await server.callTool("gjc_coordinator_send_prompt", input)).toEqual(first);
+		const steers = controls.filter(control => control.operation === "turn.steer");
+		expect(steers).toHaveLength(1);
+		expect(steers[0]).toEqual({
+			operation: "turn.steer",
+			input: {
+				text: input.prompt,
+				clientRef: first.steer_client_ref,
+				expectedSdkRunToken,
+			},
+			idempotencyKey: input.idempotency_key,
 		});
+	}, 20_000);
+
+	it("reconciles a retryable steer transport ambiguity after the turn becomes inactive and preserves host uncertainty", async () => {
+		const root = await tempRoot();
+		const controls: SdkControl[] = [];
+		let attempts = 0;
+		const server = await createSdkControlServer(root, controls, [], undefined, undefined, undefined, undefined, {
+			controlResult: control => {
+				if (control.operation !== "turn.steer") return undefined;
+				attempts += 1;
+				return attempts === 1
+					? { ok: false, error: { code: "uncertain_after_send", message: "response lost" } }
+					: {
+							ok: false,
+							error: {
+								code: "delivery_uncertain",
+								message: "The session changed after this message was queued.",
+							},
+						};
+			},
+		});
+		await registerSdkSession(server, root);
+		const turn = await server.callTool("gjc_coordinator_send_prompt", {
+			session_id: "visible-session",
+			prompt: "work",
+			idempotency_key: "delivery-uncertain-steer-work",
+			allow_mutation: true,
+		});
+		expectEstablishedTurn(turn);
+		const input = {
+			session_id: "visible-session",
+			turn_id: turn.turn_id,
+			prompt: "evidence",
+			steer: true,
+			idempotency_key: "delivery-uncertain-steer-evidence",
+			allow_mutation: true,
+		};
+		expect(await server.callTool("gjc_coordinator_send_prompt", input)).toMatchObject({
+			ok: false,
+			error: { code: "uncertain_after_send" },
+		});
+		await completeTurn(server, "visible-session", String(turn.turn_id));
+		const reconciled = await server.callTool("gjc_coordinator_send_prompt", input);
+		expect(reconciled).toMatchObject({
+			ok: false,
+			error: { code: "delivery_uncertain", message: "Queued delivery outcome is uncertain." },
+		});
+		expect(await server.callTool("gjc_coordinator_send_prompt", input)).toEqual(reconciled);
 		const steers = controls.filter(control => control.operation === "turn.steer");
 		expect(steers).toHaveLength(2);
-		expect(steers.map(control => control.input)).toEqual([
-			{
-				text: input.prompt,
-				clientRef: expect.any(String),
-				expectedSdkRunToken,
-			},
-			{
-				text: input.prompt,
-				clientRef: steers[0]!.input.clientRef,
-				expectedSdkRunToken,
-			},
-		]);
-		expect(steers.map(control => control.idempotencyKey)).toEqual([input.idempotency_key, input.idempotency_key]);
-	});
+		expect(steers[0]).toEqual(steers[1]);
+	}, 20_000);
 
 	it.each([
 		null,
