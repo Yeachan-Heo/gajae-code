@@ -45,6 +45,7 @@ import {
 	type SessionStorage,
 	type SessionStorageWriterOpenOptions,
 	SessionStorageWriterRetryableCloseError,
+	stagedPublicationOutcomeOf,
 	type VerifiedSessionDeleteResult,
 	type VerifiedSessionDeleteTarget,
 } from "../src/session/session-storage";
@@ -5930,5 +5931,192 @@ describe.skipIf(process.platform !== "win32")("managed session security: owner_m
 		expect(() => ensureManagedDirectory(tempDir, root, "default")).not.toThrow();
 
 		expect(repairMock).not.toHaveBeenCalled();
+	});
+});
+
+describe("FileSessionStorage staged publication evidence", () => {
+	const tempRoots: string[] = [];
+
+	const makeTempRoot = (): string => {
+		const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gjc-staged-evidence-")));
+		tempRoots.push(root);
+		return root;
+	};
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		for (const root of tempRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+	});
+
+	const expectedIdentity = (destination: string, bytes: Buffer) => {
+		const stat = fs.lstatSync(destination, { bigint: true });
+		return {
+			dev: stat.dev,
+			ino: stat.ino,
+			nlink: 1n,
+			size: bytes.byteLength,
+			mtimeNs: stat.mtimeNs,
+			sha256: createHash("sha256").update(bytes).digest("hex"),
+		};
+	};
+
+	it("pins exact bigint metadata, number size, and sha256 for ordinary output", () => {
+		const root = makeTempRoot();
+		const destination = path.join(root, "fork.jsonl");
+		const storage = new FileSessionStorage();
+		const writer = storage.openStagedWriter!(destination);
+
+		expect(writer.getPublicationIdentity?.()).toBeUndefined();
+		writer.writeLine(Buffer.from("alpha", "utf8"));
+		writer.writeLine(Buffer.from("beta", "utf8"));
+		writer.flush();
+		writer.fsync();
+		writer.closeSync();
+		expect(writer.getPublicationIdentity?.()).toBeUndefined();
+
+		writer.publishNoReplace();
+		const bytes = Buffer.from("alpha\nbeta\n", "utf8");
+		const identity = writer.getPublicationIdentity?.();
+
+		expect(identity).toEqual(expectedIdentity(destination, bytes));
+		expect(storage.readTextSync(destination)).toBe(bytes.toString());
+		expect(writer.getPublicationIdentity?.()).not.toBe(identity);
+	});
+
+	it("refuses a same-size overwrite before close instead of attesting to different bytes", () => {
+		const root = makeTempRoot();
+		const destination = path.join(root, "fork.jsonl");
+		const storage = new FileSessionStorage();
+		const writer = storage.openStagedWriter(destination);
+		writer.writeLine(Buffer.from("alpha"));
+		const staged = fs.readdirSync(root).find(name => name.endsWith(".staged"));
+		if (!staged) throw new Error("Missing staged transcript");
+		storage.writeTextSync(path.join(root, staged), "omega\n");
+		writer.closeSync();
+		expect(() => writer.publishNoReplace()).toThrow("staged_source_content_changed");
+		expect(writer.getPublicationIdentity?.()).toBeUndefined();
+		expect(storage.existsSync(destination)).toBe(false);
+	});
+
+	it("pins exact identity for same-length patched output", () => {
+		const root = makeTempRoot();
+		const destination = path.join(root, "fork.jsonl");
+		const storage = new FileSessionStorage();
+		const writer = storage.openStagedWriter!(destination);
+
+		writer.writeLine(Buffer.from("alpha", "utf8"));
+		writer.writeLine(Buffer.from("beta", "utf8"));
+		writer.patchLine(0, Buffer.from("ALPHA", "utf8"));
+		writer.closeSync();
+		writer.publishNoReplace();
+
+		const bytes = Buffer.from("ALPHA\nbeta\n", "utf8");
+		expect(writer.getPublicationIdentity?.()).toEqual(expectedIdentity(destination, bytes));
+	});
+
+	it("pins exact identity for different-length patched output", () => {
+		const root = makeTempRoot();
+		const destination = path.join(root, "fork.jsonl");
+		const storage = new FileSessionStorage();
+		const writer = storage.openStagedWriter!(destination);
+
+		writer.writeLine(Buffer.from("alpha", "utf8"));
+		writer.writeLine(Buffer.from("beta", "utf8"));
+		writer.patchLine(0, Buffer.from("ALPHA", "utf8"));
+		writer.patchLine(1, Buffer.from("much longer beta", "utf8"));
+		writer.closeSync();
+		writer.publishNoReplace();
+
+		const bytes = Buffer.from("ALPHA\nmuch longer beta\n", "utf8");
+		expect(writer.getPublicationIdentity?.()).toEqual(expectedIdentity(destination, bytes));
+	});
+
+	it("reports no evidence before publish and retains none on conflict", () => {
+		const root = makeTempRoot();
+		const destination = path.join(root, "fork.jsonl");
+		const storage = new FileSessionStorage();
+		storage.writeTextSync(destination, "existing\n");
+		const writer = storage.openStagedWriter!(destination);
+
+		writer.writeLine(Buffer.from("new", "utf8"));
+		writer.closeSync();
+		expect(writer.getPublicationIdentity?.()).toBeUndefined();
+
+		let failure: unknown;
+		try {
+			writer.publishNoReplace();
+		} catch (error) {
+			failure = error;
+		}
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message).toContain("staged_publish_rejected");
+		expect(stagedPublicationOutcomeOf(failure)).toBe("not_published");
+		expect(writer.getPublicationIdentity?.()).toBeUndefined();
+		expect(storage.readTextSync(destination)).toBe("existing\n");
+	});
+
+	it("classifies an uncertain native publication failure as unknown", () => {
+		const root = makeTempRoot();
+		const destination = path.join(root, "fork.jsonl");
+		const storage = new FileSessionStorage();
+		const writer = storage.openStagedWriter!(destination);
+
+		writer.writeLine(Buffer.from("alpha", "utf8"));
+		writer.closeSync();
+		vi.spyOn(native, "renameNoReplacePath").mockReturnValue({
+			ok: false,
+			mutationState: "unknown",
+			durabilityState: "not_provable",
+			reason: "unknown",
+			primitive: "unknown",
+			phase: "rename",
+			diagnostic: { schemaVersion: 1, collectionState: "unavailable" },
+		} as never);
+
+		let failure: unknown;
+		try {
+			writer.publishNoReplace();
+		} catch (error) {
+			failure = error;
+		}
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message).toContain("staged_publish_rejected:unknown");
+		expect(stagedPublicationOutcomeOf(failure)).toBe("unknown");
+		expect(writer.getPublicationIdentity?.()).toBeUndefined();
+		expect(fs.existsSync(destination)).toBe(false);
+	});
+
+	it("fails closed when the staging name is replaced between close and publish without deleting the replacement", () => {
+		const root = makeTempRoot();
+		const destination = path.join(root, "fork.jsonl");
+		const storage = new FileSessionStorage();
+		const writer = storage.openStagedWriter!(destination);
+
+		writer.writeLine(Buffer.from("original", "utf8"));
+		writer.closeSync();
+		const stagedEntry = fs.readdirSync(root).find(entry => entry.endsWith(".staged"));
+		expect(stagedEntry).toBeDefined();
+		const stagingPath = path.join(root, stagedEntry!);
+		const replacementPath = path.join(root, "replacement.tmp");
+		storage.writeTextSync(replacementPath, "replacement\n");
+		const replacement = fs.lstatSync(replacementPath, { bigint: true });
+		fs.unlinkSync(stagingPath);
+		fs.renameSync(replacementPath, stagingPath);
+
+		let failure: unknown;
+		try {
+			writer.publishNoReplace();
+		} catch (error) {
+			failure = error;
+		}
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message).toContain("staged_source_identity_changed");
+		expect(stagedPublicationOutcomeOf(failure)).toBe("not_published");
+		expect(fs.existsSync(destination)).toBe(false);
+		const retained = fs.lstatSync(stagingPath, { bigint: true });
+		expect(retained.dev).toBe(replacement.dev);
+		expect(retained.ino).toBe(replacement.ino);
+		expect(storage.readTextSync(stagingPath)).toBe("replacement\n");
+		expect(writer.getPublicationIdentity?.()).toBeUndefined();
 	});
 });

@@ -527,6 +527,27 @@ export interface StagedStreamingWriter {
 	closeSync(): void;
 	/** Atomically publish the staged file at the destination only while it is absent. */
 	publishNoReplace(): void;
+	/**
+	 * Exact publication evidence pinned by the last successful file-backed
+	 * no-replace publish (`dev`, `ino`, `nlink`, `size`, `mtimeNs`, `sha256`).
+	 * Absent or `undefined` for in-memory/non-file backends.
+	 */
+	getPublicationIdentity?(): SessionStorageFileIdentity | undefined;
+}
+
+export type StagedPublicationOutcome = "not_published" | "unknown";
+const stagedPublicationOutcomes = new WeakMap<Error, StagedPublicationOutcome>();
+
+/** @internal Record whether a failed staged publication could have mutated the destination. */
+export function markStagedPublicationFailure(error: unknown, outcome: StagedPublicationOutcome): Error {
+	const normalized = toError(error);
+	stagedPublicationOutcomes.set(normalized, outcome);
+	return normalized;
+}
+
+/** @internal Fail-closed classification of a staged publication failure. */
+export function stagedPublicationOutcomeOf(error: unknown): StagedPublicationOutcome {
+	return error instanceof Error ? (stagedPublicationOutcomes.get(error) ?? "unknown") : "unknown";
 }
 
 export interface SessionStorageExclusiveLock {
@@ -1914,6 +1935,33 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 		};
 	}
 }
+type PinnedStagedDescriptor = {
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly nlink: bigint;
+	readonly size: number;
+	readonly mtimeNs: bigint;
+};
+
+function assertStagedSource(stat: fs.BigIntStats, expected: PinnedStagedDescriptor): void {
+	if (
+		!stat.isFile() ||
+		stat.dev !== expected.dev ||
+		stat.ino !== expected.ino ||
+		stat.nlink !== 1n ||
+		expected.nlink !== 1n ||
+		Number(stat.size) !== expected.size ||
+		stat.mtimeNs !== expected.mtimeNs
+	)
+		throw new Error("staged_source_identity_changed");
+}
+
+type MaterializedStagedCopy = {
+	readonly path: string;
+	readonly descriptor: PinnedStagedDescriptor;
+	readonly sha256: string;
+};
+
 /**
  * File-backend staged streaming writer: streams lines to a sibling staging file and
  * publishes no-replace to the immutable destination. Different-length patchLine
@@ -1931,6 +1979,12 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 	#closed = false;
 	#published = false;
 	#error: Error | undefined;
+	#outputHash = createHash("sha256");
+	#outputBytes = 0;
+	#overlayUsed = false;
+	#pinnedDescriptor: PinnedStagedDescriptor | undefined;
+	#pinnedSha256: string | undefined;
+	#publishedIdentity: SessionStorageFileIdentity | undefined;
 
 	constructor(destinationPath: string, options?: SessionStorageWriterOpenOptions) {
 		this.#securityContext = options?.securityContext;
@@ -1978,6 +2032,8 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 					if (count === 0) throw new Error("Short write");
 					written += count;
 				}
+				this.#outputHash.update(chunk);
+				this.#outputBytes += chunk.byteLength;
 			}
 			this.#lineCount++;
 		} catch (err) {
@@ -1992,6 +2048,7 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 
 	patchLine(ordinal: number, bytes: Uint8Array): void {
 		this.#assertOpen();
+		this.#overlayUsed = true;
 		const existing = this.#findLine(ordinal);
 		const lineLength = bytes.byteLength + 1;
 		const prior = this.#pendingPatches.get(ordinal);
@@ -2075,6 +2132,17 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 		if (this.#error) throw this.#error;
 		try {
 			secureOwnerOnlyFileDescriptor(this.#stagingPath, this.#fd, "verify", this.#securityContext);
+			const stat = fs.fstatSync(this.#fd, { bigint: true });
+			if (!stat.isFile()) throw new Error("staged_descriptor_not_regular");
+			if (Number(stat.size) !== this.#outputBytes) throw new Error("staged_size_changed");
+			this.#pinnedDescriptor = {
+				dev: stat.dev,
+				ino: stat.ino,
+				nlink: stat.nlink,
+				size: Number(stat.size),
+				mtimeNs: stat.mtimeNs,
+			};
+			this.#pinnedSha256 = this.#overlayUsed ? undefined : this.#outputHash.digest("hex");
 			fs.closeSync(this.#fd);
 		} catch (err) {
 			throw this.#recordError(err);
@@ -2083,69 +2151,142 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 		writerRegistry.unregister(this);
 	}
 
+	getPublicationIdentity(): SessionStorageFileIdentity | undefined {
+		const identity = this.#publishedIdentity;
+		return identity && { ...identity };
+	}
+
 	publishNoReplace(): void {
 		if (this.#published) throw new Error("Staged writer already published");
 		if (!this.#closed) throw new Error("Staged writer must be closed before publication");
 		if (this.#error) throw this.#error;
 		const dir = path.dirname(this.#destinationPath);
-		const originalStaging = fs.lstatSync(this.#stagingPath, { bigint: true });
-		const originalStagingIdentity = { dev: originalStaging.dev, ino: originalStaging.ino };
-		let publishSource = this.#stagingPath;
-		let materialized: string | undefined;
-		let stagedIdentity: { dev: bigint; ino: bigint } | undefined;
+		const pinnedForCleanup = this.#pinnedDescriptor;
+		let publicationOutcome: StagedPublicationOutcome = "not_published";
+		let materialized: MaterializedStagedCopy | undefined;
+		let stagedDescriptor: PinnedStagedDescriptor | undefined;
 		let outcome: NativePublishOutcome | undefined;
 		let linkPublished = false;
 		let failure: unknown;
+		let evidence: SessionStorageFileIdentity | undefined;
 		try {
+			if (!this.#pinnedDescriptor) throw new Error("staged_publish_identity_unavailable");
+			let sourceInfo: MaterializedStagedCopy;
 			if (this.#pendingPatches.size > 0) {
 				materialized = this.#materializePatchedCopy();
-				publishSource = materialized;
+				sourceInfo = materialized;
+			} else {
+				sourceInfo = this.#pinnedSource();
 			}
-			const staged = fs.lstatSync(publishSource, { bigint: true });
-			stagedIdentity = { dev: staged.dev, ino: staged.ino };
+			const staged = fs.lstatSync(sourceInfo.path, { bigint: true });
+			assertStagedSource(staged, sourceInfo.descriptor);
+			stagedDescriptor = sourceInfo.descriptor;
+			publicationOutcome = "unknown";
 			outcome = classifyNativePublishOutcome(
-				nativeSessionStorage().renameNoReplacePath(publishSource, this.#destinationPath),
+				nativeSessionStorage().renameNoReplacePath(sourceInfo.path, this.#destinationPath),
 			);
 			if (renameFlagsUnsupported(outcome)) {
 				outcome = classifyNativePublishOutcome(
-					nativeSessionStorage().linkNoReplacePath(publishSource, this.#destinationPath),
+					nativeSessionStorage().linkNoReplacePath(sourceInfo.path, this.#destinationPath),
 				);
 				linkPublished = outcome.ok;
 			}
-			if (!outcome.ok) throw new Error(`staged_publish_rejected:${outcome.reason}`);
+			if (!outcome.ok) {
+				if (mayCleanCurrentStaging(outcome)) publicationOutcome = "not_published";
+				throw new Error(`staged_publish_rejected:${outcome.reason}`);
+			}
 			const named = fs.lstatSync(this.#destinationPath, { bigint: true });
 			if (
 				!named.isFile() ||
 				named.isSymbolicLink() ||
-				named.dev !== stagedIdentity.dev ||
-				named.ino !== stagedIdentity.ino
+				named.dev !== sourceInfo.descriptor.dev ||
+				named.ino !== sourceInfo.descriptor.ino
 			)
 				throw new Error("destination_identity_changed");
+			if (linkPublished) unlinkOwnedStagedSync(sourceInfo.path, sourceInfo.descriptor);
 			fsyncDirectorySync(dir);
+			const finalNamed = fs.lstatSync(this.#destinationPath, { bigint: true });
+			if (
+				!finalNamed.isFile() ||
+				finalNamed.isSymbolicLink() ||
+				finalNamed.dev !== sourceInfo.descriptor.dev ||
+				finalNamed.ino !== sourceInfo.descriptor.ino ||
+				finalNamed.nlink !== 1n ||
+				Number(finalNamed.size) !== sourceInfo.descriptor.size ||
+				finalNamed.mtimeNs !== sourceInfo.descriptor.mtimeNs
+			)
+				throw new Error("destination_identity_changed");
+			evidence = {
+				dev: sourceInfo.descriptor.dev,
+				ino: sourceInfo.descriptor.ino,
+				nlink: 1n,
+				size: sourceInfo.descriptor.size,
+				mtimeNs: sourceInfo.descriptor.mtimeNs,
+				sha256: sourceInfo.sha256,
+			};
 			this.#published = true;
+			this.#publishedIdentity = evidence;
 		} catch (error) {
-			failure = error;
+			failure = markStagedPublicationFailure(error, publicationOutcome);
 		} finally {
 			// Only a validated pre-mutation outcome authorizes removing our own staged
 			// name: a committed outcome may have made publishSource the destination.
 			if (materialized) {
-				if (stagedIdentity && (linkPublished || (outcome && mayCleanCurrentStaging(outcome))))
-					unlinkOwnedStagedSync(materialized, stagedIdentity);
-				unlinkOwnedStagedSync(this.#stagingPath, originalStagingIdentity);
-			} else if (stagedIdentity && (linkPublished || (outcome && mayCleanCurrentStaging(outcome)))) {
-				unlinkOwnedStagedSync(this.#stagingPath, stagedIdentity);
+				if (stagedDescriptor && (linkPublished || (outcome && mayCleanCurrentStaging(outcome))))
+					unlinkOwnedStagedSync(materialized.path, stagedDescriptor);
+				if (pinnedForCleanup) unlinkOwnedStagedSync(this.#stagingPath, pinnedForCleanup);
+			} else if (stagedDescriptor && (linkPublished || (outcome && mayCleanCurrentStaging(outcome)))) {
+				unlinkOwnedStagedSync(this.#stagingPath, stagedDescriptor);
 			}
 		}
 		if (failure !== undefined) throw failure;
 	}
 
+	#pinnedSource(): MaterializedStagedCopy {
+		const descriptor = this.#pinnedDescriptor;
+		if (!descriptor) throw new Error("staged_publish_identity_unavailable");
+		assertStagedSource(fs.lstatSync(this.#stagingPath, { bigint: true }), descriptor);
+		const sha256 = this.#hashVerifiedStagedFile(this.#stagingPath, descriptor);
+		if (this.#pinnedSha256 !== undefined && this.#pinnedSha256 !== sha256)
+			throw new Error("staged_source_content_changed");
+		return { path: this.#stagingPath, descriptor, sha256 };
+	}
+
+	#hashVerifiedStagedFile(pathname: string, expected: PinnedStagedDescriptor): string {
+		let fd: number | undefined;
+		try {
+			fd = fs.openSync(pathname, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+			const before = fs.fstatSync(fd, { bigint: true });
+			assertStagedSource(before, expected);
+			const hash = createHash("sha256");
+			const chunk = Buffer.alloc(STAGED_WRITER_COPY_CHUNK_BYTES);
+			let total = 0;
+			for (;;) {
+				const count = fs.readSync(fd, chunk, 0, chunk.byteLength, null);
+				if (count === 0) break;
+				total += count;
+				hash.update(chunk.subarray(0, count));
+			}
+			const after = fs.fstatSync(fd, { bigint: true });
+			const named = fs.lstatSync(pathname, { bigint: true });
+			if (total !== expected.size) throw new Error("staged_source_identity_changed");
+			assertStagedSource(after, expected);
+			assertStagedSource(named, expected);
+			return hash.digest("hex");
+		} finally {
+			if (fd !== undefined) fs.closeSync(fd);
+		}
+	}
+
 	/** Second bounded streaming pass: materialize staged lines with pending patches applied. */
-	#materializePatchedCopy(): string {
+	#materializePatchedCopy(): MaterializedStagedCopy {
 		const dir = path.dirname(this.#stagingPath);
 		const copyPath = path.join(dir, `.${path.basename(this.#destinationPath)}.${randomUUID()}.staged-final`);
 		let copyFd: number | undefined;
 		let sourceFd: number | undefined;
 		let copyIdentity: { dev: bigint; ino: bigint } | undefined;
+		const copyHash = createHash("sha256");
+		let copyBytes = 0;
 		try {
 			copyFd = fs.openSync(
 				copyPath,
@@ -2156,6 +2297,10 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 			const created = fs.fstatSync(copyFd, { bigint: true });
 			copyIdentity = { dev: created.dev, ino: created.ino };
 			sourceFd = fs.openSync(this.#stagingPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+			const sourceStat = fs.fstatSync(sourceFd, { bigint: true });
+			const expected = this.#pinnedDescriptor;
+			if (!expected) throw new Error("staged_publish_identity_unavailable");
+			assertStagedSource(sourceStat, expected);
 			let ordinal = 0;
 			let carry = Buffer.alloc(0);
 			const chunk = Buffer.alloc(STAGED_WRITER_COPY_CHUNK_BYTES);
@@ -2170,14 +2315,31 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 					if (newline === -1) break;
 					const line = this.#pendingPatches.get(ordinal) ?? combined.subarray(lineStart, newline);
 					this.#writeCopyLine(copyFd, line);
+					copyHash.update(line);
+					copyHash.update(newlineBuffer);
+					copyBytes += line.byteLength + newlineBuffer.byteLength;
 					ordinal++;
 					lineStart = newline + 1;
 				}
 				carry = Buffer.from(combined.subarray(lineStart));
 			}
 			if (carry.byteLength > 0) throw new Error("staged_file_malformed_tail");
+			assertStagedSource(fs.fstatSync(sourceFd, { bigint: true }), expected);
+			assertStagedSource(fs.lstatSync(this.#stagingPath, { bigint: true }), expected);
 			fs.fsyncSync(copyFd);
-			return copyPath;
+			const copied = fs.fstatSync(copyFd, { bigint: true });
+			if (!copied.isFile() || Number(copied.size) !== copyBytes) throw new Error("staged_copy_size_changed");
+			return {
+				path: copyPath,
+				descriptor: {
+					dev: copied.dev,
+					ino: copied.ino,
+					nlink: copied.nlink,
+					size: Number(copied.size),
+					mtimeNs: copied.mtimeNs,
+				},
+				sha256: copyHash.digest("hex"),
+			};
 		} catch (error) {
 			if (copyIdentity) unlinkOwnedStagedSync(copyPath, copyIdentity);
 			throw this.#recordError(error);
@@ -3821,11 +3983,12 @@ class MemoryStagedStreamingWriter implements StagedStreamingWriter {
 		if (this.#published) throw new Error("Staged writer already published");
 		if (!this.#closed) throw new Error("Staged writer must be closed before publication");
 		if (this.#error) throw this.#error;
-		if (this.#storage.existsSync(this.#path)) throw new Error("destination_conflict");
+		if (this.#storage.existsSync(this.#path))
+			throw markStagedPublicationFailure(new Error("destination_conflict"), "not_published");
 		const selectedLines = this.#lines.map((line, index) => this.#pendingPatches.get(index) ?? line);
 		const totalBytes = selectedLines.reduce((total, line) => total + line.byteLength + 1, 0);
 		if (totalBytes > STAGED_MEMORY_WRITER_MAX_BYTES + STAGED_WRITER_PATCH_LIMIT_BYTES)
-			throw new Error("staged_memory_capacity_exceeded");
+			throw markStagedPublicationFailure(new Error("staged_memory_capacity_exceeded"), "not_published");
 		const content = Buffer.allocUnsafe(totalBytes);
 		let offset = 0;
 		for (const line of selectedLines) {
@@ -3835,7 +3998,11 @@ class MemoryStagedStreamingWriter implements StagedStreamingWriter {
 		}
 		this.#lines.length = 0;
 		this.#pendingPatches.clear();
-		this.#storage.writeBytesOwnedSync(this.#path, content);
+		try {
+			this.#storage.writeBytesOwnedSync(this.#path, content);
+		} catch (error) {
+			throw markStagedPublicationFailure(error, "unknown");
+		}
 		this.#published = true;
 	}
 }
