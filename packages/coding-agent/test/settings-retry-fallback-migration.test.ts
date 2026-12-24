@@ -102,6 +102,33 @@ describe("retry.fallbackChains migration", () => {
 		expect(await readGlobalFallbackChains()).toEqual({ default: ["global/tail"] });
 	});
 
+	test("clears retry.fallbackRevertPolicy when the last legacy tail is removed at runtime", async () => {
+		await writeGlobal({
+			modelRoles: { default: "global/head" },
+			retry: {
+				fallbackRevertPolicy: "never",
+				fallbackChains: { default: ["global/tail"] },
+			},
+		});
+		await fs.mkdir(path.join(root, ".cursor"), { recursive: true });
+		await Bun.write(
+			path.join(root, ".cursor", "settings.json"),
+			JSON.stringify({ modelRoles: { default: "project/head" } }),
+		);
+
+		const settings = await Settings.init({ agentDir: root, cwd: root });
+		expect(settings.getModelRole("default")).toEqual(["project/head", "global/tail"]);
+		expect(await readGlobalFallbackChains()).toEqual({ default: ["global/tail"] });
+		expect((await readGlobal()).retry).toMatchObject({ fallbackRevertPolicy: "never" });
+
+		await settings.commitAtomicBatchWithCurrent(async () => [
+			{ path: "modelRoles", op: "set", value: { default: "global/new" } },
+		]);
+		const durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({ default: "global/new" });
+		expect(durable.retry).toBeUndefined();
+	});
+
 	test("normalizes the cloned cwd after loading its project settings", async () => {
 		const clonedCwd = path.join(root, "cloned");
 		await writeGlobal({

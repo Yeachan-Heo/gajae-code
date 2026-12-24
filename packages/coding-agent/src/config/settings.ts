@@ -706,11 +706,23 @@ function reconcileLegacyRoleTails(current: RawSettings, patches: AtomicYamlPatch
 	if (!changed.length) return;
 	const remaining = { ...tails };
 	for (const name of changed) delete remaining[name];
-	patches.push(
-		Object.keys(remaining).length
-			? { path: "retry.fallbackChains", op: "set", value: remaining }
-			: { path: "retry.fallbackChains", op: "unset" },
-	);
+	if (Object.keys(remaining).length > 0) {
+		patches.push({ path: "retry.fallbackChains", op: "set", value: remaining });
+		return;
+	}
+	// The last legacy tail is gone, so retry.fallbackChains has no remaining
+	// owner. Match startup normalization by dropping retry.fallbackRevertPolicy
+	// too; leaving it behind makes the live process diverge from a reload.
+	const retry = rawSettingsRecord(getByPath(current, ["retry"])) ?? {};
+	const retryKeys = Object.keys(retry);
+	if (retryKeys.length > 0 && retryKeys.every(key => key === "fallbackChains" || key === "fallbackRevertPolicy")) {
+		patches.push({ path: "retry", op: "unset" });
+		return;
+	}
+	patches.push({ path: "retry.fallbackChains", op: "unset" });
+	if (getByPath(current, ["retry", "fallbackRevertPolicy"]) !== undefined) {
+		patches.push({ path: "retry.fallbackRevertPolicy", op: "unset" });
+	}
 }
 
 function hasOwnModelRole(source: RawSettings, role: string): boolean {

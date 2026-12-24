@@ -8,6 +8,7 @@ import {
 	AtomicYamlReplaceError,
 	applyAtomicYamlPatchesWithCurrent,
 } from "../config/atomic-yaml-patch";
+import { isImageRoleCapableModel } from "../config/image-model-capability";
 import {
 	collectModelProfileAuthentication,
 	createPassiveModelProfileCredentials,
@@ -886,9 +887,7 @@ export class SdkPreferenceControls {
 			for (const write of roleWrites) {
 				if (write.chain === null) continue;
 				const models = available.filter(model =>
-					write.role === "image"
-						? model.output?.includes("image")
-						: !model.output || model.output.includes("text"),
+					write.role === "image" ? isImageRoleCapableModel(model) : !model.output || model.output.includes("text"),
 				);
 				const seen = new Set<string>();
 				for (const selector of write.chain) {

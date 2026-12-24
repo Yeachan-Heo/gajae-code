@@ -664,6 +664,25 @@ describe("SDK preference controls", () => {
 		});
 	});
 
+	it("accepts first-party OpenAI Responses image models for the image role", async () => {
+		const f = await fixture(true);
+		const hosted: Model = {
+			...first,
+			id: "gpt-5.5",
+			name: "GPT-5.5",
+			provider: "openai",
+			api: "openai-responses",
+			output: ["text"],
+		};
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, hosted]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, hosted]);
+		const result = await f.controls.writeModelDefaults({
+			roles: [{ target: "modelRoles", role: "image", chain: ["openai/gpt-5.5"] }],
+		});
+		expect(result.applied).toBe(true);
+		expect(f.settings.getGlobal("modelRoles")?.image).toBe("openai/gpt-5.5");
+	});
+
 	it("requires durable persistence for model defaults writes", async () => {
 		const f = await fixture();
 		const mutate = vi.spyOn(f.session, "withSdkControlMutation");

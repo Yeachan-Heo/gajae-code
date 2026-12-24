@@ -33,6 +33,7 @@ import {
 	validateAutoroutingSetup,
 } from "../../config/autorouting-contract";
 import type { BillingPath } from "../../config/billing-path";
+import { isImageRoleCapableModel } from "../../config/image-model-capability";
 import {
 	getProxyRoutableProviders,
 	inspectProxyProviderId,
@@ -1059,9 +1060,7 @@ export class ModelSelectorComponent extends Container {
 				? this.#scopedModels.map(scoped => scoped.model)
 				: this.#modelRegistry.getAvailable(this.#authSessionId);
 		return models.filter(model =>
-			role.name === "image"
-				? (model.output?.includes("image") ?? false)
-				: !model.output || model.output.includes("text"),
+			role.name === "image" ? isImageRoleCapableModel(model) : !model.output || model.output.includes("text"),
 		);
 	}
 
@@ -1703,7 +1702,7 @@ export class ModelSelectorComponent extends Container {
 		const entries: Array<
 			{ kind: "header"; label: string } | { kind: "item"; index: number; label: string; available: boolean }
 		> = [
-			{ kind: "header", label: "Browse" },
+			{ kind: "header", label: "Scopes" },
 			...categories.map(({ item, index }) => ({
 				kind: "item" as const,
 				index,
@@ -1893,10 +1892,8 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#renderRoleHintLines(width: number, image: boolean): string[] {
-		const tokens = [
+		const advanced = [
 			...(this.#wideBrowser ? ["← Browse", "Tab/Shift+Tab next/prev"] : ["←/→ category", "Tab next category"]),
-			"↑↓ move",
-			"Enter pick",
 			image ? "f add alternative" : "f add retry",
 			"t thinking",
 			"x clear",
@@ -1904,11 +1901,9 @@ export class ModelSelectorComponent extends Container {
 			"c cycle membership",
 			"l compaction limit",
 			"n new role",
-			"F2 presets",
-			"Esc cancel",
-			"Type to search all",
 		];
-		return this.#wrapHintText(tokens.join(" · "), width);
+		const primary = ["Enter pick", "F2 presets", "Esc cancel", "↑↓ move", "Type to search all"];
+		return [...this.#wrapHintText(advanced.join(" · "), width), ...this.#wrapHintText(primary.join(" · "), width)];
 	}
 
 	#wrapHintText(text: string, width: number): string[] {
@@ -2459,8 +2454,8 @@ export class ModelSelectorComponent extends Container {
 		let baseModels = this.#allModels;
 		let baseCanonicalModels = this.#canonicalModels;
 		if (this.#imageRoleFilter) {
-			baseModels = baseModels.filter(m => m.model.output?.includes("image") ?? false);
-			baseCanonicalModels = baseCanonicalModels.filter(m => m.model.output?.includes("image") ?? false);
+			baseModels = baseModels.filter(m => isImageRoleCapableModel(m.model));
+			baseCanonicalModels = baseCanonicalModels.filter(m => isImageRoleCapableModel(m.model));
 		} else {
 			// When not filtering for image role, exclude image-only models from chat selection.
 			// Image-only models have output: ["image"] and should not appear in ordinary chat.

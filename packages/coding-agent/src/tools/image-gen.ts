@@ -22,10 +22,14 @@ import {
 } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import packageJson from "../../package.json" with { type: "json" };
+import { isOpenAIHostedImageModel } from "../config/image-model-capability";
 import { isAuthenticated, type ModelRegistry } from "../config/model-registry";
 import { type ModelRoleSettings, resolveModelRoleValue } from "../config/model-resolver";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import imageGenDescription from "../prompts/tools/image-gen.md" with { type: "text" };
+
+export { isOpenAIHostedImageModel } from "../config/image-model-capability";
+
 import { escapeUntrustedContent, wrapUntrustedContent } from "../session/messages";
 import { openPinnedResponse, readResponseBody, validateResponseFraming, withAbortSignal } from "../web/hardened-http";
 import { validatePublicHttpUrl } from "../web/insane/url-guard";
@@ -1096,23 +1100,6 @@ function collectInlineImages(parts: GeminiPart[]): InlineImageData[] {
 		images.push({ data, mimeType });
 	}
 	return images;
-}
-
-export function isOpenAIHostedImageModel(model: Model | undefined): boolean {
-	if (!model) return false;
-	// The hosted image_generation tool is only available over the Responses API.
-	if (model.api !== "openai-responses" && model.api !== "openai-codex-responses") return false;
-	// Declarative capability: any provider (e.g. an OpenAI-compatible proxy
-	// fronting gpt-image) whose model advertises image output can drive
-	// generate_image, routed to the model's own baseUrl with registry auth.
-	if (model.output?.includes("image")) return true;
-	// First-party heuristic: OpenAI/OpenAI code GPT and o3 models generate
-	// images inline through the hosted tool without a declared output modality.
-	if (model.provider === "openai" || model.provider === "openai-codex") {
-		const modelId = model.id.toLowerCase();
-		return modelId.startsWith("gpt-") || modelId === "o3" || modelId.startsWith("o3-");
-	}
-	return false;
 }
 
 function getOpenAIHostedImageProvider(model: Model): ImageProvider {
