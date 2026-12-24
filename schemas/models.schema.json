@@ -13,6 +13,12 @@
 			"additionalProperties": {
 				"type": "object",
 				"properties": {
+					"displayName": {
+						"type": "string",
+						"minLength": 1,
+						"maxLength": 120,
+						"pattern": "^(?![\\s\\S]*[\\u0000-\\u001f\\u007f])[^\\s](?:[\\s\\S]*[^\\s])?$"
+					},
 					"baseUrl": {
 						"type": "string",
 						"minLength": 1

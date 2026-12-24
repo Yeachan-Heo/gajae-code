@@ -13527,6 +13527,51 @@ describe("ModelRegistry config reload", () => {
 		}
 	});
 
+	test("keeps live-discovered rows across a display-name-only staged reload", async () => {
+		let candidate: ModelsConfigReloadCandidate | undefined;
+		try {
+			const providerId = "display-name-live";
+			const discoveredId = "live-only-model";
+			const initialConfig = JSON.parse(await Bun.file(modelsPath).text()) as {
+				providers: Record<string, unknown>;
+			};
+			initialConfig.providers[providerId] = {
+				displayName: "Before",
+				baseUrl: "https://display-name-live.example/v1",
+				api: "openai-responses",
+				discovery: { type: "openai-models-list" },
+				headers: { "X-API-KEY": "sensitive-discovery-header" },
+			};
+			await Bun.write(modelsPath, JSON.stringify(initialConfig));
+			authStorage.setRuntimeApiKey(providerId, "live-discovery-key");
+			await registry.refreshStatic();
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe("https://display-name-live.example/v1/models");
+				return new Response(JSON.stringify({ data: [{ id: discoveredId }] }), {
+					headers: { "Content-Type": "application/json" },
+				});
+			});
+			await registry.refreshProvider(providerId, "online");
+			expect(registry.find(providerId, discoveredId)).toBeDefined();
+
+			const nextConfig = structuredClone(initialConfig);
+			(nextConfig.providers[providerId] as { displayName: string }).displayName = "After";
+			candidate = await registry.stageModelsConfigReload({
+				path: modelsPath,
+				text: JSON.stringify(nextConfig),
+				identity: "display-name-only-edit",
+			});
+			expect(candidate.valid).toBe(true);
+			expect(candidate.registry.find(providerId, discoveredId)).toBeDefined();
+			candidate.commit();
+			candidate.finalize();
+			expect(registry.find(providerId, discoveredId)).toBeDefined();
+			expect(registry.getProviderDisplayName(providerId)).toBe("After");
+		} finally {
+			candidate?.rollback();
+		}
+	});
+
 	test("rejects a candidate literal key while a stored OAuth credential is pinned", async () => {
 		const pinnedModelsPath = path.join(tempDir, "pinned-models.json");
 		const apiKeyEnv = "GJC_TEST_PINNED_RELOAD_API_KEY";

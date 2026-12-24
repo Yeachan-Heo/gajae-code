@@ -23,6 +23,7 @@ import { absoluteConfigPath, type LoadResult } from "../config/config-file";
 import { withFileLock } from "../config/file-lock";
 import { admitsDiscoveredEndpointTypes, fetchOpenAIModelsDiscovery } from "../config/internal/openai-models-discovery";
 import {
+	isValidProviderDisplayName,
 	type ModelsConfig,
 	ModelsConfigSchema,
 	PROVIDER_CREDENTIAL_STORE,
@@ -756,10 +757,7 @@ function validateSetupInput(input: ProviderSetupInput): {
 		throw new Error("Provider id must use lowercase letters, numbers, dots, underscores, or hyphens.");
 	}
 	const displayName = input.displayName?.trim();
-	if (
-		input.displayName !== undefined &&
-		(!displayName || displayName.length > 120 || /[\u0000-\u001f\u007f]/.test(displayName))
-	) {
+	if (input.displayName !== undefined && (!displayName || !isValidProviderDisplayName(displayName))) {
 		throw new Error("Provider display name must be 1 to 120 visible characters.");
 	}
 

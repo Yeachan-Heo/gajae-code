@@ -163,6 +163,19 @@ export { isAuthenticated, kNoAuth };
 
 const MAX_SESSION_CANONICAL_VARIANTS = 64;
 const GENERATED_AUTH_HEADER = Symbol("generated-auth-header");
+type ConfiguredProviderConfig = NonNullable<ModelsConfig["providers"]>[string];
+
+/**
+ * Provider config without the presentation-only `displayName`: a name-only edit
+ * must not classify the provider as changed and drop its live discovery rows.
+ */
+function providerContinuityConfig(
+	provider: ConfiguredProviderConfig | undefined,
+): ConfiguredProviderConfig | undefined {
+	if (!provider) return provider;
+	const { displayName: _displayName, ...rest } = provider;
+	return rest;
+}
 function firstPositiveDiscoveryNumber(...values: readonly unknown[]): number | undefined {
 	for (const value of values) {
 		const number =
@@ -3394,7 +3407,10 @@ export class ModelRegistry {
 		const unchangedProviders = new Set(
 			[...this.#providerActivity.keys()].filter(
 				provider =>
-					isDeepStrictEqual(previousConfigValue?.providers?.[provider], nextConfigValue?.providers?.[provider]) &&
+					isDeepStrictEqual(
+						providerContinuityConfig(previousConfigValue?.providers?.[provider]),
+						providerContinuityConfig(nextConfigValue?.providers?.[provider]),
+					) &&
 					isDeepStrictEqual(this.#providerOverrides.get(provider), registry.#providerOverrides.get(provider)) &&
 					isDeepStrictEqual(this.#modelOverrides.get(provider), registry.#modelOverrides.get(provider)) &&
 					this.#customProviderApiKeys.get(provider) === registry.#customProviderApiKeys.get(provider) &&
