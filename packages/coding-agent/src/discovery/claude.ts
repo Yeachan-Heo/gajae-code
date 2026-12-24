@@ -20,7 +20,7 @@ import type { MCPServer } from "../capability/mcp";
 import type { Skill } from "../capability/skill";
 import type { SlashCommand } from "../capability/slash-command";
 import type { CustomTool } from "../capability/tool";
-import type { LoadContext, LoadResult } from "../capability/types";
+import type { LoadContext, LoadResult, LoadResultRefusal } from "../capability/types";
 import {
 	createSourceMeta,
 	discoverExtensionModulePaths,
@@ -64,15 +64,17 @@ export async function scanClaudeProjectSkills(ctx: LoadContext): Promise<LoadRes
 	const results = await Promise.allSettled(projectScans);
 	const items: Skill[] = [];
 	const warnings: string[] = [];
+	const refusals: LoadResultRefusal[] = [];
 	for (const result of results) {
 		if (result.status === "fulfilled") {
 			items.push(...result.value.items);
 			warnings.push(...(result.value.warnings ?? []));
+			refusals.push(...(result.value.refusals ?? []));
 		} else if (!isMissingDirectoryError(result.reason)) {
 			warnings.push(`Failed to scan Claude project skills: ${String(result.reason)}`);
 		}
 	}
-	return { items, warnings };
+	return { items, warnings, ...(refusals.length > 0 ? { refusals } : {}) };
 }
 
 /**
