@@ -269,7 +269,11 @@ describe("SDK same-session native prompt revision", () => {
 				selected: true,
 				status: "selected",
 			});
-			expect(navigation).toHaveBeenLastCalledWith(leafEntryId, { includeTarget: true, summarize: false });
+			expect(navigation).toHaveBeenLastCalledWith(leafEntryId, {
+				includeTarget: true,
+				summarize: false,
+				boundedOnly: true,
+			});
 			expect(manager.getLeafId()).toBe(leafEntryId);
 			expect(session.sessionManager).toBe(manager);
 			expect(manager.getEntries()).toEqual(entries);
@@ -310,6 +314,43 @@ describe("SDK same-session native prompt revision", () => {
 		expect(userTexts(model, calls - 1)).toEqual(["separate root"]);
 		expect(session.sessionManager.getBranch().some(entry => entry.id === original.id)).toBe(true);
 		expect(model.calls).toHaveLength(calls);
+	});
+
+	it("selects an answered continuation when the cursor is already at the prompt leaf", async () => {
+		const original = await prompt("original");
+		const answeredLeaf = session.sessionManager.getLeafId();
+		if (!answeredLeaf) throw new Error("Expected an answered leaf");
+		await session.navigateTree(original.id, { includeTarget: true, summarize: false });
+		expect(session.sessionManager.getLeafId()).toBe(original.id);
+		const result = await reviseSession(session, {
+			sessionId: session.sessionId,
+			entryId: original.id,
+			action: "select",
+		});
+		expect(result).toEqual({
+			sessionId: session.sessionId,
+			entryId: original.id,
+			leafEntryId: answeredLeaf,
+			selected: true,
+			status: "selected",
+		});
+		expect(session.sessionManager.getLeafId()).toBe(answeredLeaf);
+		// The prompt-leaf cursor must not poison later selections from another branch.
+		await session.navigateTree(original.id, { summarize: false });
+		await prompt("sibling");
+		const again = await reviseSession(session, {
+			sessionId: session.sessionId,
+			entryId: original.id,
+			action: "select",
+		});
+		expect(again).toEqual({
+			sessionId: session.sessionId,
+			entryId: original.id,
+			leafEntryId: answeredLeaf,
+			selected: true,
+			status: "selected",
+		});
+		expect(session.sessionManager.getLeafId()).toBe(answeredLeaf);
 	});
 
 	it("rejects unanswered, foreign and malformed selections without branch mutation", async () => {

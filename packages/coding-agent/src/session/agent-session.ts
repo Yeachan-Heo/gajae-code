@@ -40140,7 +40140,13 @@ export class AgentSession {
 	 */
 	async navigateTree(
 		targetId: string,
-		options: { summarize?: boolean; customInstructions?: string; includeTarget?: boolean } = {},
+		options: {
+			summarize?: boolean;
+			customInstructions?: string;
+			includeTarget?: boolean;
+			/** Refuse instead of eager hydration when bounded cold activation fails. */
+			boundedOnly?: boolean;
+		} = {},
 	): Promise<{
 		editorText?: string;
 		cancelled: boolean;
@@ -40330,7 +40336,7 @@ export class AgentSession {
 				this.sessionManager.resetLeaf();
 			} else {
 				// No summary, navigating to non-root
-				this.sessionManager.branch(newLeafId);
+				this.sessionManager.branch(newLeafId, options.boundedOnly ? { boundedOnly: true } : undefined);
 			}
 			this.#commitSessionTransition();
 

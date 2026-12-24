@@ -24611,12 +24611,14 @@ export class SessionManager {
 	 * will create a child of that entry, forming a new branch. Existing entries
 	 * are not modified or deleted.
 	 */
-	branch(branchFromId: string): void {
+	branch(branchFromId: string, options?: { boundedOnly?: boolean }): void {
 		this.#assertRecoveryHydrationWritable();
 		if (this.#activateColdBranch(branchFromId)) {
 			this.#leafRevision++;
 			return;
 		}
+		if (options?.boundedOnly && this.#coldSidecarActive())
+			throw Object.assign(new Error("Bounded cold branch activation is unavailable."), { code: "invalid_input" });
 		this.#deactivateColdForBranchMutation();
 		if (!this.#resolveEntry(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
 		this.#moveLeaf(branchFromId);

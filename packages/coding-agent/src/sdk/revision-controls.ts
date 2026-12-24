@@ -203,7 +203,7 @@ function rememberBranch(manager: SessionManager): void {
 
 function selectionLeaf(manager: SessionManager, entryId: string): string | undefined {
 	const remembered = branchLeaves(manager).get(entryId);
-	if (remembered && branchAnswer(manager, entryId, remembered) !== undefined) return remembered;
+	if (remembered && branchAnswer(manager, entryId, remembered) === true) return remembered;
 	const visited = new Set<string>();
 	let current = entryId;
 	while (!visited.has(current)) {
@@ -236,7 +236,7 @@ function branchAnswer(manager: SessionManager, entryId: string, leaf: string): b
 /** Read-only equivalent of the leaf a select of `entryId` would navigate to. */
 function revisionSelectionLeaf(manager: SessionManager, entryId: string): string | undefined {
 	const leaf = manager.getLeafId();
-	if (leaf && branchAnswer(manager, entryId, leaf) !== undefined) return leaf;
+	if (leaf && branchAnswer(manager, entryId, leaf) === true) return leaf;
 	return selectionLeaf(manager, entryId);
 }
 
@@ -501,7 +501,11 @@ export async function reviseSession(
 			}
 			navigationStarted = true;
 			if (leafToSelect) {
-				const navigation = await session.navigateTree(leafToSelect, { includeTarget: true, summarize: false });
+				const navigation = await session.navigateTree(leafToSelect, {
+					includeTarget: true,
+					summarize: false,
+					boundedOnly: true,
+				});
 				if (!sameIdentity()) throw new SdkRevisionError("resource_gone");
 				if (navigation.cancelled) throw new SdkRevisionError("revision_cancelled");
 				// Selecting the already active leaf is a native no-op (no generation commit).
