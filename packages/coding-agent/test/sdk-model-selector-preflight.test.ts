@@ -1,11 +1,13 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { ThinkingLevel } from "@gajae-code/agent-core";
 import { closeModelCache, getBundledModel, readModelCache, writeModelCache } from "@gajae-code/ai/core";
+import { logger } from "@gajae-code/utils";
 import { checkpointModelCacheFixture } from "../../ai/test/model-cache-fixture";
+import { Settings } from "../src/config/settings";
 import {
 	MODEL_SELECTOR_PREFLIGHT_API_VERSION,
 	type ModelSelectorPreflightInput,
@@ -191,12 +193,24 @@ test("unavailable credentials and disabled providers stay explicit without crede
 
 test("invalid registries and credential-dependent profiles are unverified rather than silent fallbacks", async () => {
 	await fixture(true, async home => {
-		await Bun.write(path.join(home, "agent/models.yml"), "profiles: [invalid]\n");
-		const before = await snapshot(home);
-		const broken = await resolveModelSelectorPreflight(input(home, { selector: "openai/gpt-4o" }));
-		expect(broken.status).toBe("unverified");
-		if (broken.status === "unverified") expect(broken.reason).toBe("registry_error");
-		expect(await snapshot(home)).toEqual(before);
+		const originalLogDir = process.env.GJC_LOG_DIR;
+		const logDir = path.join(home, "logs");
+		process.env.GJC_LOG_DIR = logDir;
+		await logger.close();
+		try {
+			await Bun.write(path.join(home, "agent/models.yml"), "profiles: [invalid]\n");
+			const before = await snapshot(home);
+			const broken = await resolveModelSelectorPreflight(input(home, { selector: "openai/gpt-4o" }));
+			await logger.close();
+			expect(broken.status).toBe("unverified");
+			if (broken.status === "unverified") expect(broken.reason).toBe("registry_error");
+			expect(await snapshot(home)).toEqual(before);
+			await expect(fs.stat(logDir)).rejects.toMatchObject({ code: "ENOENT" });
+		} finally {
+			await logger.close();
+			if (originalLogDir === undefined) delete process.env.GJC_LOG_DIR;
+			else process.env.GJC_LOG_DIR = originalLogDir;
+		}
 	});
 	await fixture(true, async home => {
 		const before = await snapshot(home);
@@ -212,6 +226,47 @@ test("invalid registries and credential-dependent profiles are unverified rather
 		);
 		expect(pin.status).toBe("resolved");
 		if (pin.status === "resolved") expect(pin.provider).toBe("xiaomi");
+		expect(await snapshot(home)).toEqual(before);
+	});
+});
+
+test("aborting during an in-flight settings read returns cancelled", async () => {
+	await fixture(true, async home => {
+		const pending = Promise.withResolvers<Settings>();
+		const started = Promise.withResolvers<void>();
+		const spy = vi.spyOn(Settings, "loadReadonly").mockImplementation(() => {
+			started.resolve();
+			return pending.promise;
+		});
+		try {
+			const controller = new AbortController();
+			const resolution = resolveModelSelectorPreflight(
+				input(home, { selector: "openai/gpt-4o", signal: controller.signal }),
+			);
+			await started.promise;
+			controller.abort();
+			const result = await Promise.race([resolution, Bun.sleep(2_000).then(() => "timeout" as const)]);
+			expect(result).not.toBe("timeout");
+			if (result !== "timeout" && result.status === "unverified") expect(result.reason).toBe("cancelled");
+			if (result !== "timeout") expect(result.status).toBe("unverified");
+		} finally {
+			pending.resolve(Settings.isolated());
+			spy.mockRestore();
+		}
+	});
+});
+
+test("legacy agent database disabled providers are ignored without reading credentials", async () => {
+	await fixture(true, async home => {
+		await Bun.write(
+			path.join(home, "agent/models.yml"),
+			"profiles:\n  direct:\n    required_providers: []\n    model_mapping:\n      default: openai/gpt-4o\n",
+		);
+		seedLegacySettings(home, ["openai"]);
+		const before = await snapshot(home);
+		const result = await resolveModelSelectorPreflight(input(home, { profile: "direct" }));
+		expect(result.status).toBe("resolved");
+		if (result.status === "resolved") expect(result.availability).toBe("auth_unknown");
 		expect(await snapshot(home)).toEqual(before);
 	});
 });

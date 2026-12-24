@@ -7,10 +7,9 @@ import {
 	IMAGE_ONLY_CHAT_MESSAGE,
 	type ModelCacheSnapshot,
 	openModelCacheSnapshot,
-	readDisabledProvidersSnapshot,
 	SqliteAuthCredentialStore,
 } from "@gajae-code/ai/core";
-import { getAgentDbPath, getAgentDir } from "@gajae-code/utils";
+import { getAgentDbPath, getAgentDir, logger } from "@gajae-code/utils";
 import { resolveModelProfileName } from "../config/model-profile-contract";
 import { unknownProfileProviders } from "../config/model-profile-prerequisites";
 import { resolveProfileBindings } from "../config/model-profiles";
@@ -132,6 +131,25 @@ async function hasAgentDatabase(agentDir: string): Promise<boolean> {
 	}
 }
 
+/** Await a read-only operation while letting cancellation settle the caller immediately. */
+async function awaitAbortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+	signal.throwIfAborted();
+	const { promise: result, resolve, reject } = Promise.withResolvers<T>();
+	const onAbort = () => reject(signal.reason);
+	signal.addEventListener("abort", onAbort, { once: true });
+	promise.then(
+		value => {
+			signal.removeEventListener("abort", onAbort);
+			resolve(value);
+		},
+		error => {
+			signal.removeEventListener("abort", onAbort);
+			reject(error);
+		},
+	);
+	return result;
+}
+
 /**
  * Resolve a session startup model selector without creating a session, opening
  * credentials, refreshing tokens, contacting a broker or provider, or writing
@@ -139,6 +157,18 @@ async function hasAgentDatabase(agentDir: string): Promise<boolean> {
  * only static provider policy and never establishes credential readiness.
  */
 export async function resolveModelSelectorPreflight(
+	input: ModelSelectorPreflightInput,
+): Promise<ModelSelectorPreflightResult> {
+	// Config and settings loaders report rejected input through the logger. Route
+	// this call's diagnostics to an in-memory sink so direct SDK callers never
+	// persist GJC log state; the CLI wrapper disables transports only in its process.
+	return logger.withLogSink(
+		() => {},
+		() => resolveModelSelectorPreflightInternal(input),
+	);
+}
+
+async function resolveModelSelectorPreflightInternal(
 	input: ModelSelectorPreflightInput,
 ): Promise<ModelSelectorPreflightResult> {
 	const signal = input.signal;
@@ -201,12 +231,9 @@ export async function resolveModelSelectorPreflight(
 		cacheStatus = snapshot.status;
 		cancellation.signal.throwIfAborted();
 		auth = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
-		const settings = await Settings.loadReadonly({
-			agentDir,
-			cwd,
-			readLegacyDisabledProviders: () =>
-				readDisabledProvidersSnapshot(getAgentDbPath(agentDir), cancellation.signal),
-		});
+		// The shared agent database also stores credentials; preflight never reads
+		// its legacy disabledProviders row and relies only on config.yml policy.
+		const settings = await awaitAbortable(Settings.loadReadonly({ agentDir, cwd }), cancellation.signal);
 		cancellation.signal.throwIfAborted();
 		registry = new ModelRegistry(auth, path.join(agentDir, "models.yml"), settings, {
 			agentDir,
