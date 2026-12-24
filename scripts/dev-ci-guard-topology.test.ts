@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { $ } from "bun";
 import { parse } from "yaml";
 import { collectChangedPaths, planTargetedTasks } from "./ci-dev-affected";
+import { changedFiles as stateGateChangedFiles } from "./ci-gjc-state-gates";
 
 // The dev-ci workflow wires the Telegram daemon generation guard into the sharded
 // aggregate. These assertions pin the exact-revision + fail-closed topology so a
@@ -433,6 +434,9 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 		expect(requiredEnvValue(guard, "GITHUB_BASE_SHA")).toBe(baseExpression);
 		expect(requiredEnvValue(plan, "GITHUB_BASE_SHA")).toBe(baseExpression);
 		expect(requiredEnvValue(plan, "CI_DEV_TARGET_BASE_SHA")).toBe("${{ github.event.pull_request.base.sha }}");
+		for (const name of ["gjc-state-gates-relevance", "gjc-state-gates-matrix"]) {
+			expect(requiredEnvValue(requiredJob(d, name), "CI_DEV_TARGET_BASE_SHA")).toBe("${{ github.event.pull_request.base.sha }}");
+		}
 		const shard = requiredJob(d, "affected-shards");
 		const shardRun = namedStep(shard, "Run affected task shard");
 		expect(requiredEnvValue(shardRun, "GITHUB_BASE_SHA")).toBe(baseExpression);
@@ -993,6 +997,14 @@ describe("dev-ci resolve-effective-base", () => {
 		expect(await collectChangedPaths(work, [shas.lowerTip], shas.head)).toContain("target-only.txt");
 		expect(await collectChangedPaths(work, [shas.sideTip, shas.lowerTip], shas.head)).toContain("target-only.txt");
 		expect(await collectChangedPaths(work, [effective, shas.lowerTip], shas.head)).toContain("target-only.txt");
+		await $`git -C ${work} checkout -q ${shas.head}`.quiet();
+		expect(await stateGateChangedFiles(work, { GITHUB_EVENT_NAME: "pull_request", GITHUB_BASE_SHA: shas.sideTip })).not.toContain("target-only.txt");
+		const stateGateFiles = await stateGateChangedFiles(work, {
+			GITHUB_EVENT_NAME: "pull_request",
+			GITHUB_BASE_SHA: shas.sideTip,
+			CI_DEV_TARGET_BASE_SHA: shas.lowerTip,
+		});
+		expect(stateGateFiles).toContain("target-only.txt");
 	});
 
 	test("uses dev as the comparison base when the stacked head contains dev and its target tip", async () => {
