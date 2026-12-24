@@ -7999,7 +7999,11 @@ export class AgentSession {
 			onIdleEntriesDropped: (kind, entries) => this.#releaseDroppedYieldEntries(kind, entries),
 			injectIdle: async (messages, signal) => {
 				this.#idleYieldAccepted = false;
-				const awaitedBatch = this.#awaitedResultPending;
+				// Snapshot trusted origins before the gate can outlive a queue clear.
+				const awaitedMessages = new Set(
+					messages.filter(message => this.yieldQueue.isBuiltFromAwaitedResult(message)),
+				);
+				const awaitedBatch = awaitedMessages.size > 0;
 				const awaitedGeneration = this.#awaitedResultGeneration;
 				// The token and its remote input are taken together, so the delivery's run restores both.
 				const sdkRunToken = this.#activeSdkRunToken;
@@ -8018,13 +8022,17 @@ export class AgentSession {
 				// delivery starts a fresh turn attempt/lineage and is not a
 				// continuation of the aborted turn. Denied owned-completion entries
 				// are dropped (mixed batches split before injection).
-				const classify = (): boolean => {
+				const classify = (awaitedOnly = false): boolean => {
 					const dropped: AgentMessage[] = [];
 					let kept = 0;
 					let fresh = false;
 					for (const message of messages) {
 						const action = ownedCompletionResumeAction(message);
-						if (action === "drop" || this.#isStaleMonitorNotification(message)) {
+						if (
+							(awaitedOnly && !awaitedMessages.has(message)) ||
+							action === "drop" ||
+							this.#isStaleMonitorNotification(message)
+						) {
 							dropped.push(message);
 							continue;
 						}
@@ -8056,8 +8064,9 @@ export class AgentSession {
 					manager.getSessionIdentityGeneration() !== identity;
 				// An abort drops queued results, but an awaited batch already at the ownership gate
 				// is out of its reach: the gate's outcome decides whether its turn still runs.
+				const interrupted = () => deliverySignal.aborted || this.#abortUnwind !== undefined;
 				const fenced = () =>
-					(!awaitedBatch && (deliverySignal.aborted || this.#abortUnwind !== undefined)) ||
+					(!awaitedBatch && interrupted()) ||
 					this.#yieldBranchGeneration() !== branch ||
 					this.#sessionTransitionCompletion !== transition ||
 					this.#sessionTransitionKind !== undefined ||
@@ -8090,13 +8099,16 @@ export class AgentSession {
 						failure = { error };
 					}
 					if (abandoned()) return;
+					// Prune the queue's actual retry/defer input, not just the prompt payload.
+					const awaitedOnly = awaitedBatch && (dropEpoch !== this.#yieldDropEpoch || interrupted());
 					if (fenced()) {
+						if (awaitedOnly) classify(true);
 						deferred = true;
 						return "defer";
 					}
 					// The gate can await persistent ownership and recovery; both cancellation
 					// and each origin's permission must be checked again before the new run.
-					const fresh = classify();
+					const fresh = classify(awaitedOnly);
 					const first = messages[0];
 					if (!first) return;
 					if (failure) {
