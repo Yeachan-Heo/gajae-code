@@ -512,6 +512,9 @@ import {
 import { getCurrentThemeName, theme } from "../modes/theme/theme";
 import { type PlanModeState, restoredPlanFilePath } from "../plan-mode/state";
 import autoContinuePrompt from "../prompts/system/auto-continue.md" with { type: "text" };
+import readOnlyCompactionReminderTemplate from "../prompts/system/compaction-readonly-reminder.md" with {
+	type: "text",
+};
 import eagerTodoPrompt from "../prompts/system/eager-todo.md" with { type: "text" };
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
 import ircPeerRosterTemplate from "../prompts/system/irc-peer-roster.md" with { type: "text" };
@@ -794,7 +797,12 @@ interface CompactionStateSnapshot {
 }
 
 const FILE_MUTATION_TOOLS = new Set(["write", "edit", "apply_patch", "ast_edit"]);
+const READ_ONLY_COMPACTION_REMINDER_TYPE = "read-only-compaction-reminder";
 const MAX_RECENT_FILE_MUTATIONS = 12;
+
+function isReadOnlyToolSet(toolNames: readonly string[]): boolean {
+	return !toolNames.some(name => FILE_MUTATION_TOOLS.has(name));
+}
 
 function collectFileMutationPaths(toolName: string, args: unknown): string[] {
 	if (!FILE_MUTATION_TOOLS.has(toolName) || !args || typeof args !== "object" || Array.isArray(args)) return [];
@@ -24641,8 +24649,18 @@ export class AgentSession {
 		fromExtension?: boolean,
 	): Promise<CompactionEntry | undefined> {
 		this.#assertRecoveryPublicationSafe();
+		const compactionCount = this.sessionManager
+			.getActivePathEntriesCanonical()
+			.filter(entry => entry.type === "compaction").length;
 		const eviction = this.sessionManager.evictCompactedContent(firstKeptEntryId, compactionEntryId);
 		if (eviction.evictedEntries > 0) await this.sessionManager.rewriteEntries();
+		if (compactionCount >= 2 && isReadOnlyToolSet(this.getActiveToolNames())) {
+			await this.#appendCustomMessageEntry(
+				READ_ONLY_COMPACTION_REMINDER_TYPE,
+				prompt.render(readOnlyCompactionReminderTemplate, { compactionCount }),
+				false,
+			);
+		}
 		this.agent.replaceMessages(this.#buildMaintenanceMessages(), {
 			historyRewrite: { reason: "compaction", preserveSeededPrefix: true },
 		});

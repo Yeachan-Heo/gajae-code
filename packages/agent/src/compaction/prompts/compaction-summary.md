@@ -25,6 +25,11 @@ You MUST use this format (sections can be omitted if not applicable):
 ## Key Decisions
 - **[Decision]**: [Brief rationale]
 
+## Verified findings
+- path:lines -> [What the checked lines show; write "checked, no problem" when the check found no issue]
+
+Do NOT re-read lines listed under Verified findings unless you must quote them.
+
 ## Next Steps
 1. [Ordered list of next actions]
 
