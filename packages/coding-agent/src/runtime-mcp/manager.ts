@@ -394,6 +394,8 @@ export function omitUnapprovedProjectStdio(
 export interface MCPDiscoverOptions {
 	/** Whether to load project-level config (default: true) */
 	enableProjectConfig?: boolean;
+	/** Exclude project-scope config entirely; a manager policy also applies. */
+	excludeProjectScope?: boolean;
 	/** Whether to filter out Exa MCP servers (default: true) */
 	filterExa?: boolean;
 	/** Whether to filter out browser MCP servers when builtin browser tool is enabled (default: false) */
@@ -419,6 +421,10 @@ export interface MCPDiscoverOptions {
 export interface MCPManagerOptions {
 	/** Restrict this instance to tools from an explicit MCP config. */
 	toolsOnly?: boolean;
+	/** Exclude project-scope MCP discovery for every discovery call on this instance. */
+	excludeProjectScope?: boolean;
+	/** Whether discovery may load project-level config (default: true). */
+	enableProjectConfig?: boolean;
 	/**
 	 * Spawn stdio servers loaded from a project MCP file. Default false.
 	 * User-scope servers and an explicit `--mcp-config` file are unaffected.
@@ -620,6 +626,8 @@ export class MCPManager {
 	readonly #toolsOnly: boolean;
 	readonly #allowUntrustedProjectStdio: boolean;
 	readonly #confined: boolean;
+	readonly #excludeProjectScope: boolean;
+	readonly #enableProjectConfig: boolean;
 	#toolCacheServerNames: Set<string> | undefined;
 	#toolsOnlyConfigLoaded = false;
 	#connectionSetMutationBlocked = false;
@@ -1188,6 +1196,8 @@ export class MCPManager {
 		this.#toolsOnly = options.toolsOnly === true;
 		this.#allowUntrustedProjectStdio = options.allowUntrustedProjectStdio === true;
 		this.#confined = options.confined === true;
+		this.#excludeProjectScope = options.excludeProjectScope === true;
+		this.#enableProjectConfig = options.enableProjectConfig ?? true;
 		this.#toolCacheServerNames = options.toolCacheServerNames ? new Set(options.toolCacheServerNames) : undefined;
 		this.#maxStartupTimeoutMs = options.maxStartupTimeoutMs;
 		this.#sleep = options.sleep ?? delay;
@@ -1371,7 +1381,8 @@ export class MCPManager {
 		}
 		if (this.#toolsOnly) this.#toolsOnlyConfigLoaded = true;
 		const { configs, exaApiKeys, sources, configurationWarning } = await loadAllMCPConfigs(this.cwd, {
-			enableProjectConfig: options?.enableProjectConfig,
+			enableProjectConfig: options?.enableProjectConfig ?? this.#enableProjectConfig,
+			excludeProjectScope: this.#excludeProjectScope || options?.excludeProjectScope === true,
 			filterExa: options?.filterExa,
 			filterBrowser: options?.filterBrowser,
 			autoloadOnly: options?.autoloadOnly,

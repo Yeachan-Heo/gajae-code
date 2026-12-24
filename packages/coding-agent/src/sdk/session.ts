@@ -3501,6 +3501,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
 								toolCacheServerNames: conventionalCacheServerNames,
 								allowUntrustedProjectStdio: projectMcp.allowProjectStdio,
+								enableProjectConfig: projectMcp.enableProjectConfig,
+								excludeProjectScope: projectMcp.excludeProjectScope,
 								confined: confinedMcp,
 							},
 						);
@@ -4683,6 +4685,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
 							toolCacheServerNames: conventionalCacheServerNames,
 							allowUntrustedProjectStdio: projectMcp.allowProjectStdio,
+							enableProjectConfig: projectMcp.enableProjectConfig,
+							excludeProjectScope: projectMcp.excludeProjectScope,
 							confined: confinedMcp,
 							...(maxPluginMcpStartupWaitMs === undefined
 								? {}
