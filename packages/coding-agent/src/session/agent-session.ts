@@ -800,8 +800,27 @@ const FILE_MUTATION_TOOLS = new Set(["write", "edit", "apply_patch", "ast_edit"]
 const READ_ONLY_COMPACTION_REMINDER_TYPE = "read-only-compaction-reminder";
 const MAX_RECENT_FILE_MUTATIONS = 12;
 
+/**
+ * Tools that cannot mutate workspace files, session state, or external state. Any active tool
+ * outside this allowlist -- including custom, MCP, and newly added tools -- is treated as
+ * mutation-capable so the read-only reminder never terminates a session that can still act.
+ */
+const READ_ONLY_TOOLS = new Set([
+	"read",
+	"search",
+	"find",
+	"ast_grep",
+	"web_search",
+	"calc",
+	"skill_discovery",
+	"search_tool_bm25",
+	"yield",
+	"report_finding",
+	"report_metric",
+]);
+
 function isReadOnlyToolSet(toolNames: readonly string[]): boolean {
-	return !toolNames.some(name => FILE_MUTATION_TOOLS.has(name));
+	return toolNames.every(name => READ_ONLY_TOOLS.has(name));
 }
 
 function collectFileMutationPaths(toolName: string, args: unknown): string[] {

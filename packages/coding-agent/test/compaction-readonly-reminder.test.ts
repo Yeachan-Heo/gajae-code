@@ -16,11 +16,11 @@ afterEach(async () => {
 	for (const task of cleanup.splice(0).reverse()) await task();
 });
 
-function writeStub(): AgentTool {
+function toolStub(name: string): AgentTool {
 	return {
-		name: "write",
-		label: "Write",
-		description: "Write a file",
+		name,
+		label: name,
+		description: `Stub ${name} tool`,
 		parameters: z.object({}),
 		execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
 	};
@@ -116,12 +116,39 @@ describe("read-only compaction reminder", () => {
 		expect(JSON.stringify(afterThird)).toContain("compacted 3 times");
 	});
 
-	it("does not add the reminder when a mutation tool is active", async () => {
-		const { session, compact } = await createSession([writeStub()]);
+	it("does not add the reminder when a file mutation tool is active", async () => {
+		const { session, compact } = await createSession([toolStub("write")]);
 
 		await compact(1);
 		await compact(2);
 
 		expect(reminderMessages(session)).toHaveLength(0);
+	});
+
+	it("does not add the reminder when a non-file mutation tool such as bash is active", async () => {
+		const { session, compact } = await createSession([toolStub("bash")]);
+
+		await compact(1);
+		await compact(2);
+
+		expect(reminderMessages(session)).toHaveLength(0);
+	});
+
+	it("treats an unrecognized custom tool as mutation-capable", async () => {
+		const { session, compact } = await createSession([toolStub("mcp__filesystem__delete")]);
+
+		await compact(1);
+		await compact(2);
+
+		expect(reminderMessages(session)).toHaveLength(0);
+	});
+
+	it("adds the reminder when only read-only observation tools are active", async () => {
+		const { session, compact } = await createSession([toolStub("read"), toolStub("search"), toolStub("find")]);
+
+		await compact(1);
+		await compact(2);
+
+		expect(reminderMessages(session)).toHaveLength(1);
 	});
 });
