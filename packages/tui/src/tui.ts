@@ -815,13 +815,13 @@ export class Container implements ViewportAnchorProvider {
 					: safeRenderComponentWithViewportAnchorSource(child, width, source, "container-anchor-child");
 			if (rendered.preview) {
 				const previousPreview = preview;
+				const childPreviewRows =
+					rendered.preview.compact.length > 0
+						? rendered.preview.compact
+						: rendered.lines.slice(rendered.preview.start);
 				preview = {
 					start: previousPreview?.start ?? lines.length + rendered.preview.start,
-					compact: previousPreview
-						? previousPreview.compact.length === 0 || rendered.preview.compact.length === 0
-							? []
-							: previousPreview.compact.concat(rendered.preview.compact)
-						: rendered.preview.compact,
+					compact: previousPreview ? previousPreview.compact.concat(childPreviewRows) : childPreviewRows,
 					rewind: previousPreview?.rewind ?? rendered.preview.rewind,
 					paddingDelta: previousPreview?.paddingDelta ?? rendered.preview.paddingDelta,
 				};
@@ -5721,16 +5721,16 @@ export class TUI extends Container {
 				if (!preview) laneOffset = offset + (rendered.lanePadding ?? 0);
 				previewEnd = offset + safeLines.length;
 				const previousPreview = preview;
+				const childPreviewRows =
+					rendered.preview.compact.length > 0 ? rendered.preview.compact : safeLines.slice(rendered.preview.start);
 				preview = {
 					start: previousPreview?.start ?? offset + rendered.preview.start,
-					compact: previousPreview
-						? previousPreview.compact.length === 0 || rendered.preview.compact.length === 0
-							? []
-							: previousPreview.compact.concat(rendered.preview.compact)
-						: rendered.preview.compact,
+					compact: previousPreview ? previousPreview.compact.concat(childPreviewRows) : childPreviewRows,
 					rewind: previousPreview?.rewind ?? rendered.preview.rewind,
 					paddingDelta: previousPreview?.paddingDelta ?? rendered.preview.paddingDelta,
 				};
+			} else if (preview && safeLines.length > 0 && (!hasStickySuffix || childIndex < pinnedChildIndex)) {
+				preview = undefined;
 			}
 			if (
 				unsettledLiveTailStart === null &&
@@ -6037,11 +6037,20 @@ export class TUI extends Container {
 			) {
 				const start = preview.start - (preview.rewind ?? 0);
 				const count = previewEnd - start;
+				const rewindRows = Math.min(preview.compact.length, Math.max(0, preview.rewind ?? 0));
+				const rewoundRows = preview.compact.slice(0, rewindRows);
+				const livePreviewRows = preview.compact.slice(rewindRows);
+				const maxPreviewRows = Math.max(1, height - suffixRowCount);
+				const compactRows = rewoundRows.concat(
+					livePreviewRows.length > maxPreviewRows
+						? livePreviewRows.slice(livePreviewRows.length - maxPreviewRows)
+						: livePreviewRows,
+				);
 				// Compact rows are separate from the sanitized child lines and may
 				// include recomposed historical output from the adjacent pane.
-				TUI.#renderCounters.eraseControlScanRows += preview.compact.length;
-				newLines.splice(start, count, ...preview.compact.map(stripTerminalEraseControls));
-				sourceTranscriptLineCount -= count - preview.compact.length;
+				TUI.#renderCounters.eraseControlScanRows += compactRows.length;
+				newLines.splice(start, count, ...compactRows.map(stripTerminalEraseControls));
+				sourceTranscriptLineCount -= count - compactRows.length;
 				// Bottom alignment can add padding when the live card shrinks.
 				// Keep the admitted prefix in the coordinates of the actual frame.
 				const delta = preview.paddingDelta ?? 0;
@@ -6106,9 +6115,7 @@ export class TUI extends Container {
 				const strandedContraction = retainedFrontierContraction && sourceTranscriptLineCount <= prevViewportTop;
 				const minimumLineCount =
 					liveTailPresent || settlingLiveTail
-						? liveTailRetainedFrontier
-							? this.#liveTailBaselineViewportTop + height
-							: height
+						? height
 						: preserveLiveFrontier && !strandedContraction
 							? prevViewportTop + height
 							: height;
@@ -6358,6 +6365,7 @@ export class TUI extends Container {
 			reason: string,
 			targetViewportTopOrAllowPastLiveBottom?: number | boolean,
 			allowPastLiveBottom?: boolean,
+			paintLines?: string[],
 		) => boolean;
 		const fullRender = (
 			clear: boolean,
@@ -6454,6 +6462,7 @@ export class TUI extends Container {
 			reason: string,
 			targetViewportTopOrAllowPastLiveBottom: number | boolean = Math.max(0, newLines.length - height),
 			allowPastLiveBottom = false,
+			paintLines?: string[],
 		): boolean => {
 			const targetViewportTop =
 				typeof targetViewportTopOrAllowPastLiveBottom === "number"
@@ -6464,7 +6473,7 @@ export class TUI extends Container {
 					? targetViewportTopOrAllowPastLiveBottom
 					: allowPastLiveBottom;
 			return this.#repaintViewportFromLines(
-				newLines,
+				paintLines ?? newLines,
 				width,
 				height,
 				targetViewportTop,
@@ -6610,7 +6619,13 @@ export class TUI extends Container {
 					return;
 			}
 			this.#nativeScrollbackAdmissionPending = false;
-			viewportRepaint("live transcript tail", top);
+			let paintLines = newLines;
+			if (top < this.#liveTailBaselineViewportTop) {
+				paintLines = newLines.slice();
+				const committedEnd = Math.min(this.#liveTailBaselineViewportTop, paintLines.length);
+				for (let index = top; index < committedEnd; index++) paintLines[index] = "";
+			}
+			viewportRepaint("live transcript tail", top, false, paintLines);
 			return;
 		}
 		// The live tail reached its final height. Commit only the settled rows between
@@ -6622,11 +6637,17 @@ export class TUI extends Container {
 		if (settlingLiveTail && !(this.#clearOnShrinkReplays() && newLines.length < this.#previousLines.length)) {
 			const baselineTop = this.#liveTailBaselineViewportTop;
 			const finalTop = Math.max(0, newLines.length - height);
-			const paintTop = liveTailRetainedFrontier ? baselineTop : finalTop;
-			if (!liveTailRetainedFrontier && finalTop > baselineTop) {
+			const paintTop = finalTop;
+			if (finalTop > baselineTop) {
 				if (!this.#commitSettledRowsToScrollback(newLines, width, height, baselineTop, finalTop)) return;
 			}
-			if (viewportRepaint("live transcript tail settled", paintTop)) {
+			let paintLines = newLines;
+			if (finalTop < baselineTop) {
+				paintLines = newLines.slice();
+				const committedEnd = Math.min(baselineTop, paintLines.length);
+				for (let index = finalTop; index < committedEnd; index++) paintLines[index] = "";
+			}
+			if (viewportRepaint("live transcript tail settled", paintTop, false, paintLines)) {
 				this.#liveTailActive = false;
 				this.#scrollbackResumeViewportTop = this.#foldedHistory && baselineTop > paintTop ? baselineTop : undefined;
 				this.#foldedHistory = undefined;

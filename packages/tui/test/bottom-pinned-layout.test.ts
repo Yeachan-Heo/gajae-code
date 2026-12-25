@@ -1244,6 +1244,75 @@ describe("TUI bottom-pinned layout", () => {
 			}
 		});
 
+		it("caps combined live previews to the unpinned viewport before first render", async () => {
+			const term = new VirtualTerminal(80, 8, { isProcessTerminal: false });
+			const tui = new TUI(term);
+			const live = (label: string): Component => {
+				const rows = Array.from({ length: 5 }, (_, index) => `full-${label}-${index + 1}`);
+				const compact = Array.from({ length: 5 }, (_, index) => `preview-${label}-${index + 1}`);
+				return {
+					render: () => rows,
+					renderTranscriptStatus: () => compact,
+					isTranscriptSettled: () => false,
+					invalidate() {},
+				};
+			};
+			const footer = new LinesComponent(["editor", "footer"]);
+			tui.addChild(live("a"));
+			tui.addChild(live("b"));
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+
+			try {
+				tui.start();
+				await term.waitForRender();
+				const committed = term.getScrollBuffer().slice(0, -8);
+				expect(committed).toEqual([]);
+				const viewport = term.getViewport().map(line => line.trimEnd());
+				expect(viewport).toHaveLength(8);
+				expect(viewport.slice(-2)).toEqual(["editor", "footer"]);
+				expect(viewport.join("\n")).toContain("preview-b-5");
+			} finally {
+				tui.stop();
+			}
+		});
+
+		it("compacts a neighboring preview when an unsettled component has no status hook", async () => {
+			const term = new VirtualTerminal(60, 8, { isProcessTerminal: false });
+			const tui = new TUI(term);
+			const history = Array.from({ length: 10 }, (_, index) => `history-${index}`);
+			const live: Component = {
+				render: () => ["live-unbacked"],
+				isTranscriptSettled: () => false,
+				invalidate() {},
+			};
+			const compacted: Component = {
+				render: () => Array.from({ length: 8 }, (_, index) => `full-preview-${index}`),
+				renderTranscriptStatus: () => ["compact-preview"],
+				isTranscriptSettled: () => false,
+				invalidate() {},
+			};
+			const footer = new LinesComponent(["editor", "footer"]);
+			tui.addChild(new LinesComponent(history));
+			tui.addChild(live);
+			tui.addChild(compacted);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+
+			try {
+				tui.start();
+				await term.waitForRender();
+				const scrollBuffer = term.getScrollBuffer().map(line => line.trimEnd());
+				expect(scrollBuffer.slice(0, -8)).toEqual(history.slice(0, 6));
+				const viewportText = term.getViewport().join("\n");
+				expect(viewportText).toContain("live-unbacked");
+				expect(viewportText).toContain("compact-preview");
+				expect(viewportText).not.toContain("full-preview");
+			} finally {
+				tui.stop();
+			}
+		});
+
 		it("keeps the pinned group on the last row after a viewport resize", async () => {
 			const term = new VirtualTerminal(40, 6, { isProcessTerminal: true });
 			const tui = new TUI(term);

@@ -589,6 +589,43 @@ describe("tool completion compacts the pinned TUI", () => {
 		});
 	}
 
+	it("keeps history unique when the middle of three running bash calls settles", async () => {
+		const terminal = new VirtualTerminal(80, 24, { isProcessTerminal: false });
+		const tui = new TUI(terminal);
+		const history = Array.from({ length: 36 }, (_, index) => `history-${index}`);
+		const toolA = new ToolExecutionComponent("bash", { command: "printf a" }, {}, undefined, tui);
+		const toolB = new ToolExecutionComponent("bash", { command: "printf b" }, {}, undefined, tui);
+		const toolC = new ToolExecutionComponent("bash", { command: "printf c" }, {}, undefined, tui);
+		const footer = fixed(["editor", "footer"]);
+		tui.addChild(fixed(history));
+		tui.addChild(toolA);
+		tui.addChild(toolB);
+		tui.addChild(toolC);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			expect(plain(terminal.getScrollBuffer()).filter(line => line.startsWith("history-"))).toEqual(history);
+			toolA.updateResult({ content: [{ type: "text", text: "done-a" }] }, true);
+			toolB.updateResult({ content: [{ type: "text", text: "done-b" }] }, false);
+			toolC.updateResult({ content: [{ type: "text", text: "done-c" }] }, true);
+			tui.requestRender();
+			await terminal.waitForRender();
+			const scrollBuffer = plain(terminal.getScrollBuffer());
+			expect(scrollBuffer.filter(line => line.startsWith("history-"))).toEqual(history);
+			const viewport = plain(terminal.getViewport());
+			expect(viewport.slice(-2)).toEqual(["editor", "footer"]);
+			expect(viewport).not.toContain("history-27");
+			expect(viewport).not.toContain("history-28");
+		} finally {
+			toolA.dispose();
+			toolB.dispose();
+			toolC.dispose();
+			tui.stop();
+		}
+	});
+
 	for (const sidebarVisible of [false, true]) {
 		for (const isProcessTerminal of [false, true]) {
 			it(`keeps both running tool labels visible when compacting adjacent live previews through a container and IRC split (sidebar=${sidebarVisible}, ${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
@@ -1027,9 +1064,11 @@ describe("tool completion compacts the pinned TUI", () => {
 				tui.start();
 				await terminal.waitForRender();
 				const fullTokens = ["PREFIX", "SUFFIX", ...followingRows];
-				const initialTokens = tokens(plain(terminal.getScrollBuffer()).slice(0, -terminal.rows));
-				expect(initialTokens).toEqual(fullTokens.slice(0, initialTokens.length));
-				expect(initialTokens.length).toBeGreaterThan(0);
+				expect(tokens(plain(terminal.getScrollBuffer()).slice(0, -terminal.rows))).toEqual([
+					"PREFIX",
+					"SUFFIX",
+					...followingRows.slice(0, 3),
+				]);
 
 				split.setVisible(false);
 				await render();
