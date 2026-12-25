@@ -72,6 +72,11 @@ describe("GitHub Copilot reasoning request construction", () => {
 		expect(payload).not.toHaveProperty("reasoning_effort", "none");
 	});
 
+	it("omits reasoning for legacy bundled Copilot rows without advertised supportsOff", async () => {
+		const payload = await captureSimplePayload("gpt-5.4", { disableReasoning: true });
+		expect(payload).not.toHaveProperty("reasoning");
+	});
+
 	it("sends adaptive thinking and high effort through streamSimple for Claude Fable 5.1", async () => {
 		const payload = await captureSimplePayload("claude-fable-5.1", { reasoning: Effort.High });
 		expect(payload).toMatchObject({ thinking: { type: "adaptive" }, output_config: { effort: "high" } });

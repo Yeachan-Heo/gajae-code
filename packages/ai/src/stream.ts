@@ -1277,7 +1277,7 @@ function resolveOpenAiReasoningEffort<TApi extends Api>(
 	options?: SimpleStreamOptions,
 ): Effort | undefined {
 	const reasoning = options?.reasoning;
-	if (!reasoning || !model.reasoning || (model.provider === "github-copilot" && options.disableReasoning))
+	if (!reasoning || !model.reasoning || (model.provider === "github-copilot" && options?.disableReasoning))
 		return undefined;
 	return requireSupportedEffort(model, reasoning);
 }

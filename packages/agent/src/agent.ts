@@ -1346,6 +1346,7 @@ export class Agent {
 
 	setThinkingLevel(l: Effort | undefined) {
 		this.#state.thinkingLevel = l;
+		if (l !== undefined) this.#disableReasoning = false;
 	}
 
 	setSteeringMode(mode: "all" | "one-at-a-time") {
