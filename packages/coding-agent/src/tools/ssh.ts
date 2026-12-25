@@ -495,20 +495,21 @@ interface SshRenderContext {
 }
 
 export const sshToolRenderer = {
-	renderCall(args: SshRenderArgs, _options: RenderResultOptions, uiTheme: Theme): Component {
+	renderCall(args: SshRenderArgs, options: RenderResultOptions, uiTheme: Theme): Component {
 		const host = args.host || "…";
 		const command = args.command || "…";
 		const outputBlock = new CachedOutputBlock();
 		return {
 			render: (width: number): string[] => {
+				const settled = options.isPartial === false;
 				const header = renderStatusLine(
-					{ icon: "pending", title: "SSH", description: `[${host}] $ ${command}` },
+					{ icon: settled ? "error" : "pending", title: "SSH", description: `[${host}] $ ${command}` },
 					uiTheme,
 				);
 				return outputBlock.render(
 					{
 						header,
-						state: "running",
+						state: settled ? "error" : "running",
 						sections: [{ label: uiTheme.fg("toolTitle", "Output"), lines: [] }],
 						width,
 					},
@@ -566,12 +567,17 @@ export const sshToolRenderer = {
 					} else {
 						const outputLinesRaw = output.split("\n");
 						const maxLines = 5;
-						const displayLines = outputLinesRaw.slice(0, maxLines);
-						const remaining = outputLinesRaw.length - maxLines;
-						outputLines.push(...displayLines.map(line => uiTheme.fg("toolOutput", line)));
-						if (remaining > 0) {
-							outputLines.push(uiTheme.fg("dim", `… (${remaining} more lines) (ctrl+o to expand)`));
+						const displayLines = outputLinesRaw.slice(-maxLines);
+						const hidden = outputLinesRaw.length - displayLines.length;
+						if (hidden > 0) {
+							outputLines.push(
+								uiTheme.fg(
+									"dim",
+									`… (${hidden} earlier lines, showing ${displayLines.length} of ${outputLinesRaw.length}) (ctrl+o to expand)`,
+								),
+							);
 						}
+						outputLines.push(...displayLines.map(line => uiTheme.fg("toolOutput", line)));
 					}
 				}
 
@@ -596,4 +602,5 @@ export const sshToolRenderer = {
 		};
 	},
 	mergeCallAndResult: true,
+	supportsSettledCall: true,
 };
