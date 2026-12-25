@@ -777,19 +777,17 @@ test("agent role chain edit atomically reconciles legacy fallback tails after pr
 	try {
 		const ids = [id(o3), id(gpt4oMini), id(claude)];
 		const options = { agentDir: dir.path(), cwd: dir.path() };
-		await Bun.write(
-			`${dir.path()}/.cursor/settings.json`,
-			JSON.stringify({ modelRoles: { default: ids[1], fast: ids[1] } }),
-		);
+		await Bun.write(`${dir.path()}/.cursor/settings.json`, JSON.stringify({ modelRoles: { fast: ids[1] } }));
 		await Bun.write(
 			`${dir.path()}/config.yml`,
 			Bun.YAML.stringify({
 				modelRoles: { default: ids[0], fast: ids[0] },
-				retry: { fallbackChains: { default: [ids[2]], fast: [ids[2]] } },
+				retry: { fallbackChains: { fast: [ids[2]] } },
 			}),
 		);
 		const settings = await Settings.loadForScope(options);
-		expect(settings.getModelRole("default")).toEqual([ids[1], ids[2]]);
+		expect(settings.getModelRole("default")).toBe(ids[0]);
+		expect(settings.getModelRole("fast")).toEqual([ids[1], ids[2]]);
 		const s = createSelector(settings, [o3, gpt4oMini, claude]);
 		await settle();
 		s.press("f", ...enterText("mini"), enter);

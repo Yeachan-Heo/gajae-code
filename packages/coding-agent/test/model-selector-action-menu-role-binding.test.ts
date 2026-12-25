@@ -210,6 +210,42 @@ describe("ModelSelector assignment menu role bindings", () => {
 		}
 	});
 
+	test("blocks default assignment from the action menu when the project owns DEFAULT without a session chain", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled model anthropic/claude-sonnet-4-5");
+		const dir = TempDir.createSync("@model-selector-action-project-default-no-chain-");
+		try {
+			const projectDefault = `${model.provider}/${model.id}:low`;
+			await Bun.write(
+				`${dir.path()}/.cursor/settings.json`,
+				JSON.stringify({ modelRoles: { default: projectDefault } }),
+			);
+			await Bun.write(
+				`${dir.path()}/config.yml`,
+				Bun.YAML.stringify({ modelRoles: { default: `${model.provider}/${model.id}:high` } }),
+			);
+			const settings = await Settings.loadForScope({ agentDir: dir.path(), cwd: dir.path() });
+			const initialGlobalDefault = settings.getGlobal("modelRoles")?.default;
+			setThemeInstance(testTheme);
+			const selections: ModelSelectorSelection[] = [];
+			const selector = createSelector(model, settings, [model], undefined, undefined, selection =>
+				selections.push(selection),
+			);
+			await Bun.sleep(0);
+			setThemeInstance(testTheme);
+			selector.handleInput("\n");
+			selector.handleInput("\n");
+			await Bun.sleep(0);
+			expect(selections).toEqual([]);
+			expect(settings.getGlobal("modelRoles")?.default).toEqual(initialGlobalDefault);
+			expect(normalizeRenderedText(selector.render(240).join("\n"))).toContain(
+				"Project default is read-only in /model",
+			);
+		} finally {
+			dir.removeSync();
+		}
+	});
+
 	test("reports the effective default when an active profile supplies it", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled model anthropic/claude-sonnet-4-5");

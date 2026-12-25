@@ -1649,4 +1649,41 @@ describe("SelectorController model batch assignments", () => {
 			dir.removeSync();
 		}
 	});
+
+	test("project-shadowed DEFAULT stays read-only without a saved session default chain", async () => {
+		const dir = TempDir.createSync("@model-default-project-no-chain-");
+		try {
+			await Bun.write(
+				`${dir.path()}/.cursor/settings.json`,
+				JSON.stringify({ modelRoles: { default: "provider-a/project-default:high" } }),
+			);
+			await Bun.write(
+				`${dir.path()}/config.yml`,
+				Bun.YAML.stringify({
+					modelRoles: { default: "provider-a/original-default:medium" },
+					cycleOrder: ["default", "executor"],
+					task: { agentModelOverrides: { executor: "provider-a/original-executor:low" } },
+				}),
+			);
+			const settings = await Settings.loadForScope({ agentDir: dir.path(), cwd: dir.path() });
+			const initialGlobalDefault = settings.getGlobal("modelRoles")?.default;
+			const { ctx, session } = createControllerContext({ settings });
+			const selector = await openReadySelector(ctx);
+			selector.handleInput("]");
+			for (let i = 0; i < 50 && settings.getGlobal("cycleOrder")?.[0] !== "executor"; i++) {
+				await Bun.sleep(10);
+			}
+			expect(settings.getGlobal("cycleOrder")).toEqual(["executor", "default"]);
+			expect(settings.getGlobal("modelRoles")?.default).toEqual(initialGlobalDefault);
+
+			selector.handleInput("f");
+			await Bun.sleep(50);
+			expect(settings.getGlobal("modelRoles")?.default).toEqual(initialGlobalDefault);
+			expect(session.setConfiguredModelChain).not.toHaveBeenCalled();
+			const rendered = Bun.stripANSI(selector.render(150).join("\n"));
+			expect(rendered).toContain("Project default is read-only in /model");
+		} finally {
+			dir.removeSync();
+		}
+	});
 });

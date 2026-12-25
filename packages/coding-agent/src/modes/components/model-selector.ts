@@ -1028,7 +1028,7 @@ export class ModelSelectorComponent extends Container {
 			if ((this.#configuredDefaultChain?.length ?? 0) > 0) return true;
 			return normalizeModelSelectorValue(this.#settings.getModelRole("default")).length > 0;
 		}
-		return (this.#sessionDefaultChain?.length ?? 0) > 0;
+		return true;
 	}
 
 	#blockProjectShadowedDefaultEdit(role: ModelRoleTarget): boolean {
