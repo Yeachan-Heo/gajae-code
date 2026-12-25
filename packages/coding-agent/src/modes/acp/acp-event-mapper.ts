@@ -287,6 +287,7 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 						running: true,
 						gjcRunning: true,
 						gjcAgentFailed: true,
+						gjcTurnFailed: true,
 						// Bounded sanitized diagnostic so ACP consumers can identify
 						// the documented failure cause (exact-head review P2). The
 						// payload is the runtime's {code,message} classifier — never

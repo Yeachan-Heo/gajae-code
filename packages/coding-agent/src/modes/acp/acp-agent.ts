@@ -6114,7 +6114,18 @@ export class AcpAgent implements AcpAgentHandlers {
 				activePrompt.deferredFrames.push({ frame, publicationGeneration });
 				return;
 			}
-			if (!activePrompt || activePrompt.settled || !correlationsMatch(activePrompt.correlation, correlation)) return;
+			if (!activePrompt || activePrompt.settled || !correlationsMatch(activePrompt.correlation, correlation)) {
+				if (event.type === "agent_failed" && object(event.error)) {
+					const lateNotifications = wirePayload
+						? mapAgentWireEventPayloadToAcpSessionUpdates(wirePayload as never, id, { cwd: record.cwd })
+						: mapAgentSessionEventToAcpSessionUpdates(event as unknown as AgentSessionEvent, id, {
+								cwd: record.cwd,
+							});
+					for (const notification of lateNotifications)
+						this.#scheduleFailureDiagnostic(id, notification, adapter, publicationGeneration);
+				}
+				return;
+			}
 		}
 		const promptOwner =
 			terminalPromptOwner ??
