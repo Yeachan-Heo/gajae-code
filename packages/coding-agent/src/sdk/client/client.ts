@@ -9,6 +9,10 @@ export type SdkErrorCode =
 	| "unavailable"
 	| "timeout"
 	| "connection_closed"
+	| "host_unreachable"
+	| "dns_failure"
+	| "network_timeout"
+	| "connection_reset"
 	| "uncertain_after_send"
 	| "endpoint_credential_forbidden"
 	| (string & {});
@@ -56,6 +60,61 @@ export async function bounded<T>(promise: Promise<T>, timeoutMs: number, message
 	} finally {
 		if (timer) clearTimeout(timer);
 	}
+}
+
+const TYPED_CONNECTION_FAILURE_CODES: ReadonlySet<string> = new Set([
+	"host_unreachable",
+	"dns_failure",
+	"network_timeout",
+	"connection_reset",
+]);
+
+function connectionFailureCode(token: string): SdkErrorCode | undefined {
+	const upper = token.toUpperCase();
+	if (upper === "ENOTFOUND" || upper === "EAI_AGAIN" || upper === "EAI_NODATA" || upper === "EAI_NONAME")
+		return "dns_failure";
+	if (upper === "ECONNREFUSED" || upper === "EHOSTUNREACH" || upper === "ENETUNREACH" || upper === "EADDRNOTAVAIL")
+		return "host_unreachable";
+	if (upper === "ETIMEDOUT" || upper === "ETIME") return "network_timeout";
+	if (upper === "ECONNRESET" || upper === "ECONNABORTED" || upper === "EPIPE") return "connection_reset";
+	if (/\b(getaddrinfo|dns)\b/i.test(token)) return "dns_failure";
+	if (/\b(ECONNREFUSED|EHOSTUNREACH|ENETUNREACH)\b/i.test(token)) return "host_unreachable";
+	if (/\b(ETIMEDOUT|timed out|timeout)\b/i.test(token)) return "network_timeout";
+	if (/\b(ECONNRESET|ECONNABORTED|EPIPE|connection reset|socket connection was closed unexpectedly)\b/i.test(token))
+		return "connection_reset";
+	return undefined;
+}
+
+function classifySocketFailure(value: unknown): SdkErrorCode | undefined {
+	const detail = value as { error?: unknown; message?: unknown; reason?: unknown; cause?: unknown } | undefined;
+	const candidates: unknown[] = [value, detail?.error, detail?.message, detail?.reason];
+	const nested = detail?.error as { cause?: unknown; message?: unknown; code?: unknown } | undefined;
+	if (nested && typeof nested === "object") candidates.push(nested.code, nested.message, nested.cause);
+	if (detail?.cause !== undefined) candidates.push(detail.cause);
+	for (const candidate of candidates) {
+		if (candidate === undefined || candidate === null) continue;
+		if (typeof candidate === "string") {
+			const code = connectionFailureCode(candidate);
+			if (code) return code;
+			continue;
+		}
+		if (typeof candidate !== "object") continue;
+		try {
+			const code = (candidate as { code?: unknown }).code;
+			if (typeof code === "string") {
+				const classified = connectionFailureCode(code);
+				if (classified) return classified;
+			}
+			const message = (candidate as { message?: unknown }).message;
+			if (typeof message === "string") {
+				const classified = connectionFailureCode(message);
+				if (classified) return classified;
+			}
+		} catch {
+			// Hostile error getters are not a classified transport failure.
+		}
+	}
+	return undefined;
 }
 
 function transportError(
@@ -921,12 +980,26 @@ export class SdkClient {
 		}
 		cycle.phase = "complete";
 		if (this.#opening === cycle) this.#opening = null;
-		const error = transportError(
-			"reconnect_exhausted",
-			"SDK WebSocket reconnect attempts exhausted",
-			lastError,
-			diagnostics("attempts_exhausted"),
-		);
+		const typedFailure =
+			lastError instanceof SdkClientError &&
+			lastError.transport &&
+			TYPED_CONNECTION_FAILURE_CODES.has(lastError.code)
+				? new SdkClientError(
+						lastError.code,
+						lastError.message,
+						lastError.details,
+						diagnostics("attempts_exhausted"),
+						{ transport: true },
+					)
+				: undefined;
+		const error =
+			typedFailure ??
+			transportError(
+				"reconnect_exhausted",
+				"SDK WebSocket reconnect attempts exhausted",
+				lastError,
+				diagnostics("attempts_exhausted"),
+			);
 		this.#notifyReconnectFailedHandlers(error);
 		throw error;
 	}
@@ -1005,7 +1078,8 @@ export class SdkClient {
 			incarnation.openTimer = setTimeout(() => this.#onOpenTimeout(incarnation, timeoutMs), timeoutMs);
 			incarnation.openTimer.unref?.();
 		} catch (error) {
-			deferred.reject(error);
+			const typed = classifySocketFailure(error);
+			deferred.reject(typed ? transportError(typed, error instanceof Error ? error.message : String(error)) : error);
 		}
 		return deferred.promise;
 	}
@@ -1055,10 +1129,16 @@ export class SdkClient {
 		let failureMessage = "SDK WebSocket connection closed";
 		if (detail?.error instanceof Error) failureMessage = detail.error.message;
 		else if (typeof detail?.message === "string") failureMessage = detail.message;
+		const classified =
+			detail?.error instanceof SdkClientError && detail.error.transport
+				? undefined
+				: classifySocketFailure(detail?.error ?? event);
 		const error =
 			detail?.error instanceof SdkClientError && detail.error.transport
 				? detail.error
-				: transportError("connection_closed", failureMessage);
+				: classified
+					? transportError(classified, failureMessage)
+					: transportError("connection_closed", failureMessage);
 		if (incarnation.phase === "opening") incarnation.rejectOpen?.(error);
 		if (incarnation.phase === "hello") incarnation.rejectHello?.(error);
 		this.#retire(
