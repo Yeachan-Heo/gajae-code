@@ -3,9 +3,13 @@ import { ThinkingLevel } from "@gajae-code/agent-core";
 import { getBundledModel, type Model } from "@gajae-code/ai";
 import type { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
-import { ModelSelectorComponent } from "@gajae-code/coding-agent/modes/components/model-selector";
+import {
+	ModelSelectorComponent,
+	type ModelSelectorSelection,
+} from "@gajae-code/coding-agent/modes/components/model-selector";
 import { setThemeInstance } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { TUI } from "@gajae-code/tui";
+import { TempDir } from "@gajae-code/utils";
 import { loadTestTheme } from "./helpers/test-theme";
 
 function normalizeRenderedText(text: string): string {
@@ -28,6 +32,8 @@ function createSelector(
 	knownModels: Model[],
 	scopedModels: Array<{ model: Model }> = [{ model }],
 	registryOptions: TestRegistryOptions = {},
+	onSelect: (selection: ModelSelectorSelection) => void = () => {},
+	options?: { sessionDefaultChain?: readonly string[] },
 ): ModelSelectorComponent {
 	const modelRegistry = {
 		getAll: () => knownModels,
@@ -45,15 +51,7 @@ function createSelector(
 	} as unknown as ModelRegistry;
 	const ui = { requestRender: vi.fn(registryOptions.requestRender ?? (() => {})) } as unknown as TUI;
 
-	return new ModelSelectorComponent(
-		ui,
-		model,
-		settings,
-		modelRegistry,
-		scopedModels,
-		() => {},
-		() => {},
-	);
+	return new ModelSelectorComponent(ui, model, settings, modelRegistry, scopedModels, onSelect, () => {}, options);
 }
 
 let testTheme = await loadTestTheme();
@@ -107,6 +105,109 @@ describe("ModelSelector assignment menu role bindings", () => {
 		expect(rendered).toContain("Set as DEFAULT (Default) — now: unset");
 		expect(rendered).toContain("Set as PLANNER (Planner) — now: retired-provider/retired-model (unavailable)");
 		expect(rendered).toContain("Set as CRITIC (Critic) — now: default (unavailable)");
+	});
+
+	test("allows all-role-agents assignment but blocks all-targets when the project owns DEFAULT", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled model anthropic/claude-sonnet-4-5");
+		const dir = TempDir.createSync("@model-selector-action-project-agents-");
+		try {
+			const projectDefault = `${model.provider}/${model.id}:low`;
+			await Bun.write(
+				`${dir.path()}/.cursor/settings.json`,
+				JSON.stringify({ modelRoles: { default: projectDefault } }),
+			);
+			await Bun.write(
+				`${dir.path()}/config.yml`,
+				Bun.YAML.stringify({ modelRoles: { default: `${model.provider}/${model.id}:high` } }),
+			);
+			const settings = await Settings.loadForScope({ agentDir: dir.path(), cwd: dir.path() });
+			const initialGlobalDefault = settings.getGlobal("modelRoles")?.default;
+			const selections: ModelSelectorSelection[] = [];
+			setThemeInstance(testTheme);
+			const selector = createSelector(
+				model,
+				settings,
+				[model],
+				undefined,
+				undefined,
+				selection => selections.push(selection),
+				{ sessionDefaultChain: [projectDefault] },
+			);
+			await Bun.sleep(0);
+			setThemeInstance(testTheme);
+			selector.handleInput("\n");
+			for (let i = 0; i < 6; i++) selector.handleInput("\x1b[B");
+			selector.handleInput("\n");
+			selector.handleInput("\n");
+			await Bun.sleep(0);
+			expect(selections).toHaveLength(1);
+			expect(selections[0]).toMatchObject({
+				kind: "assignment",
+				roles: ["executor", "architect", "planner", "critic"],
+			});
+			expect(selections[0]?.kind === "assignment" ? selections[0].roles : undefined).not.toContain("default");
+			expect(settings.getGlobal("modelRoles")?.default).toEqual(initialGlobalDefault);
+			expect(normalizeRenderedText(selector.render(240).join("\n"))).not.toContain(
+				"Project default is read-only in /model",
+			);
+
+			selections.length = 0;
+			setThemeInstance(testTheme);
+			selector.handleInput("\n");
+			for (let i = 0; i < 7; i++) selector.handleInput("\x1b[B");
+			selector.handleInput("\n");
+			await Bun.sleep(0);
+			expect(selections).toEqual([]);
+			expect(settings.getGlobal("modelRoles")?.default).toEqual(initialGlobalDefault);
+			expect(normalizeRenderedText(selector.render(240).join("\n"))).toContain(
+				"Project default is read-only in /model",
+			);
+		} finally {
+			dir.removeSync();
+		}
+	});
+
+	test("blocks default assignment from the action menu when the project owns DEFAULT", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled model anthropic/claude-sonnet-4-5");
+		const dir = TempDir.createSync("@model-selector-action-project-default-");
+		try {
+			const projectDefault = `${model.provider}/${model.id}:low`;
+			await Bun.write(
+				`${dir.path()}/.cursor/settings.json`,
+				JSON.stringify({ modelRoles: { default: projectDefault } }),
+			);
+			await Bun.write(
+				`${dir.path()}/config.yml`,
+				Bun.YAML.stringify({ modelRoles: { default: `${model.provider}/${model.id}:high` } }),
+			);
+			const settings = await Settings.loadForScope({ agentDir: dir.path(), cwd: dir.path() });
+			const initialGlobalDefault = settings.getGlobal("modelRoles")?.default;
+			setThemeInstance(testTheme);
+			const selections: ModelSelectorSelection[] = [];
+			const selector = createSelector(
+				model,
+				settings,
+				[model],
+				undefined,
+				undefined,
+				selection => selections.push(selection),
+				{ sessionDefaultChain: [projectDefault] },
+			);
+			await Bun.sleep(0);
+			setThemeInstance(testTheme);
+			selector.handleInput("\n");
+			selector.handleInput("\n");
+			await Bun.sleep(0);
+			expect(selections).toEqual([]);
+			expect(settings.getGlobal("modelRoles")?.default).toEqual(initialGlobalDefault);
+			expect(normalizeRenderedText(selector.render(240).join("\n"))).toContain(
+				"Project default is read-only in /model",
+			);
+		} finally {
+			dir.removeSync();
+		}
 	});
 
 	test("reports the effective default when an active profile supplies it", async () => {

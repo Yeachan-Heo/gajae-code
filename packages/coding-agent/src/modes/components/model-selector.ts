@@ -962,14 +962,16 @@ export class ModelSelectorComponent extends Container {
 
 	#isActiveDefaultFallback(): boolean {
 		if (!this.#currentModel) return false;
+		// A saved session default chain is shown as its persisted head. Do not
+		// collapse the DEFAULT row into the live model just because a temporary
+		// model happens to match one of its fallback entries.
+		if (!this.#activeModelProfile && this.#sessionDefaultChain?.length) return false;
 		const configuredChain =
 			this.#configuredDefaultChain ??
 			normalizeModelSelectorValue(
-				!this.#activeModelProfile && this.#sessionDefaultChain?.length
-					? this.#sessionDefaultChain
-					: !this.#activeModelProfile
-						? this.#settings.getGlobal("modelRoles")?.default
-						: this.#settings.getModelRole("default"),
+				!this.#activeModelProfile
+					? this.#settings.getGlobal("modelRoles")?.default
+					: this.#settings.getModelRole("default"),
 			);
 		if (configuredChain.length < 2) return false;
 
@@ -1016,6 +1018,25 @@ export class ModelSelectorComponent extends Container {
 		return role.path === "modelRoles"
 			? this.#settings.getGlobal("modelRoles")?.[role.name]
 			: this.#settings.getGlobal("task.agentModelOverrides")?.[role.name];
+	}
+
+	#isProjectShadowedDefaultRole(role: ModelRoleTarget): boolean {
+		if (role.path !== "modelRoles" || role.name !== "default") return false;
+		if (this.#isProfileOwnedRole(role)) return false;
+		if (!this.#settings.hasProjectModelRole("default")) return false;
+		if (this.#activeModelProfile) {
+			if ((this.#configuredDefaultChain?.length ?? 0) > 0) return true;
+			return normalizeModelSelectorValue(this.#settings.getModelRole("default")).length > 0;
+		}
+		return (this.#sessionDefaultChain?.length ?? 0) > 0;
+	}
+
+	#blockProjectShadowedDefaultEdit(role: ModelRoleTarget): boolean {
+		if (!this.#isProjectShadowedDefaultRole(role)) return false;
+		this.#roleNotice = "Project default is read-only in /model";
+		if (this.#getActiveTabId() !== ROLES_TAB) this.#updateList();
+		this.#requestRender();
+		return true;
 	}
 
 	#effectiveRoleChain(role: ModelRoleTarget): string[] {
@@ -2045,6 +2066,10 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#openAllModels(role?: GjcModelAssignmentTargetId): void {
+		if (role) {
+			const roleTarget = { name: role, path: GJC_MODEL_ASSIGNMENT_TARGETS[role].settingsPath };
+			if (this.#blockProjectShadowedDefaultEdit(roleTarget)) return;
+		}
 		this.#browseFocused = false;
 		this.#assigningRole = role;
 		this.#roleEditRequest = undefined;
@@ -2075,6 +2100,7 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#openRoleChainPicker(role: ModelRoleTarget, index: number, append: boolean): void {
+		if (this.#blockProjectShadowedDefaultEdit(role)) return;
 		this.#browseFocused = false;
 		this.#roleNotice = "";
 		const existing = this.#effectiveRoleChain(role);
@@ -2172,6 +2198,7 @@ export class ModelSelectorComponent extends Container {
 		expectedGlobalChain: string[],
 		expectedProfile?: { owned: boolean; identity?: string },
 	): void {
+		if (this.#blockProjectShadowedDefaultEdit(role)) return;
 		const value: ModelSelectorValue | undefined =
 			chain.length === 0 ? undefined : chain.length === 1 ? chain[0]! : [...chain];
 		const expectedOwned = expectedProfile?.owned ?? this.#isProfileOwnedRole(role);
@@ -2287,6 +2314,9 @@ export class ModelSelectorComponent extends Container {
 
 	#handleRoleRowAction(keyData: string, row: ModelRoleRow): void {
 		const { role, index } = row;
+		const mutatesRoleChain =
+			keyData === "f" || keyData === "x" || keyData === "t" || ((keyData === "[" || keyData === "]") && index > 0);
+		if (mutatesRoleChain && this.#blockProjectShadowedDefaultEdit(role)) return;
 		const chain = this.#effectiveRoleChain(role);
 		const expectedChain = [...chain];
 		const expectedGlobalChain = [...this.#globalRoleChain(role)];
@@ -2658,7 +2688,7 @@ export class ModelSelectorComponent extends Container {
 		const configuredDefaultChain = this.#configuredDefaultChain;
 		// Prefer the saved session default chain so fallback tails are preserved
 		// and a temporary live model cannot become the snapshot default.
-		if (savedDefaultChain && savedDefaultChain.length > 0) {
+		if (!this.#activeModelProfile && savedDefaultChain && savedDefaultChain.length > 0) {
 			const resolvedDefault = this.#resolveProfileModelSelector(savedDefaultChain, scopedCatalog);
 			if (resolvedDefault) modelMapping.default = resolvedDefault;
 		} else if (configuredDefaultChain && configuredDefaultChain.length > 0) {
@@ -4066,6 +4096,17 @@ export class ModelSelectorComponent extends Container {
 			);
 		}
 
+		if (this.#roleNotice) {
+			this.#listContainer.addChild(
+				this.#rolesFirst
+					? {
+							invalidate() {},
+							render: width => [theme.fg("warning", truncateToWidth(this.#roleNotice, width))],
+						}
+					: new Text(theme.fg("warning", this.#roleNotice), 0, 0),
+			);
+		}
+
 		// Show error message or "no results" if empty
 		if (this.#errorMessage) {
 			const errorLines = String(this.#errorMessage).split("\n");
@@ -5138,6 +5179,10 @@ export class ModelSelectorComponent extends Container {
 		thinkingLevel?: ThinkingLevel,
 		roles?: readonly GjcModelAssignmentTargetId[],
 	): void {
+		const editsDefault = roles !== undefined ? roles.includes("default") : role === "default";
+		if (editsDefault && this.#blockProjectShadowedDefaultEdit({ name: "default", path: "modelRoles" })) {
+			return;
+		}
 		const itemThinkingLevel = thinkingLevel ?? item.thinkingLevel;
 		const hasExplicitThinkingChoice = thinkingLevel !== undefined || item.explicitThinkingLevel === true;
 		const needsExplicitThinkingChoice = roles

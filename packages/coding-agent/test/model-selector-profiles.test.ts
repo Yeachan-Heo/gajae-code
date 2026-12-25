@@ -1694,6 +1694,31 @@ describe("model selector profiles", () => {
 		expect(defaultRow).not.toContain("provider-a/alternate");
 	});
 
+	test("temporary model matching a saved fallback tail does not replace the saved DEFAULT head", async () => {
+		setThemeInstance(testTheme);
+		const { ctx, settings, session } = createControllerContext();
+		settings.set("modelRoles", { default: "provider-a/alternate:low" });
+		session.model = alternateModel;
+		session.thinkingLevel = ThinkingLevel.Low;
+		session.configuredChains.default = ["provider-a/default:high", "provider-a/alternate:low"];
+		session.getConfiguredModelChainState = () => ({
+			entries: ["provider-a/default:high", "provider-a/alternate:low"],
+			origin: "modelRoles",
+			explicitHead: true,
+		});
+		const controller = new SelectorController(ctx as never);
+		controller.showModelSelector();
+		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const lines = selector.render(220).map(line => normalizeRenderedText(line));
+		const defaultRow = lines.find(line => line.includes("DEFAULT"));
+		const retryRow = lines.find(line => line.includes("retry 1"));
+		expect(defaultRow).toContain("provider-a/default (high)");
+		expect(defaultRow).not.toContain("provider-a/alternate");
+		expect(retryRow).toContain("provider-a/alternate (low)");
+	});
+
 	test("saved session default model drives /model roles when no configured chain is present", async () => {
 		setThemeInstance(testTheme);
 		const { ctx, settings, session } = createControllerContext();
