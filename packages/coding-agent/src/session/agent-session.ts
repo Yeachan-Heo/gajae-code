@@ -5372,6 +5372,9 @@ export class AgentSession {
 	#skillsSettings: SkillsSettings | undefined;
 	#activeSkillState: { skill: string; sessionId?: string } | undefined;
 	#durableWorkflowSkillState: { skill: string; sessionId: string } | undefined;
+	#durableWorkflowSignature:
+		| { sessionId: string; identityGeneration: number; durableSignature: ActiveStateSignature }
+		| undefined;
 	#workflowHydrationRetrySessionId: string | undefined;
 	#workflowHydrationConfirmedEmpty:
 		| { sessionId: string; identityGeneration: number; durableSignature: ActiveStateSignature }
@@ -10057,7 +10060,10 @@ export class AgentSession {
 			return this.#checkRestartCleanup("turn")?.then(async changed => {
 				if (!current()) return;
 				this.#assertTranscriptAcceptsTurn();
-				if (changed) await this.#attachAskToolIfWorkflowActive(undefined, true);
+				if (await this.#needsTurnWorkflowGateRehydration(changed)) {
+					if (!current()) return;
+					await this.#attachAskToolIfWorkflowActive(undefined, true);
+				}
 			});
 		};
 		const reclaim = reclaimCurrentSession(manager);
@@ -10074,6 +10080,51 @@ export class AgentSession {
 				);
 			return recover();
 		});
+	}
+
+	/**
+	 * Turn admission only rehydrates workflow gate tools when restart cleanup changed
+	 * state or when turn-path hydration still needs its cheap checks: a failed
+	 * hydration retry, a confirmed-empty signature revalidation that detects
+	 * externally activated workflows, or a session whose workflow state was never
+	 * hydrated. A known in-memory workflow is already reflected in the gate. A known
+	 * durable workflow is re-read only after its cached signature changes, so
+	 * external deactivation or replacement invalidates it without a full hydration
+	 * on unchanged turns.
+	 */
+	async #needsTurnWorkflowGateRehydration(changed: boolean): Promise<boolean> {
+		if (changed) return true;
+		const sessionId = this.sessionManager.getSessionId();
+		const identityGeneration = this.sessionManager.getSessionIdentityGeneration();
+		if (this.#workflowHydrationRetrySessionId === sessionId) return true;
+		const confirmedEmpty = this.#workflowHydrationConfirmedEmpty;
+		if (confirmedEmpty?.sessionId === sessionId && confirmedEmpty.identityGeneration === identityGeneration)
+			return true;
+		const durable = this.#durableWorkflowSkillState;
+		if (durable?.sessionId === sessionId && isCanonicalGjcWorkflowSkill(durable.skill)) {
+			const cached = this.#durableWorkflowSignature;
+			if (cached?.sessionId !== sessionId || cached.identityGeneration !== identityGeneration) return true;
+			let currentSignature: ActiveStateSignature | undefined;
+			try {
+				currentSignature = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+			} catch {
+				currentSignature = undefined;
+			}
+			if (
+				this.#isDisposed ||
+				this.#sessionAdmissionClosing ||
+				this.sessionManager.getSessionId() !== sessionId ||
+				this.sessionManager.getSessionIdentityGeneration() !== identityGeneration
+			)
+				return true;
+			return !currentSignature || !activeStateSignaturesEqual(cached.durableSignature, currentSignature);
+		}
+		const activeSkillState = this.#activeSkillState;
+		const inMemoryActive =
+			activeSkillState &&
+			(!activeSkillState.sessionId || activeSkillState.sessionId === sessionId) &&
+			isCanonicalGjcWorkflowSkill(activeSkillState.skill);
+		return !inMemoryActive;
 	}
 
 	#queuedExtensionEvents: Promise<void> = Promise.resolve();
@@ -19656,6 +19707,7 @@ export class AgentSession {
 		assertCurrent: () => void,
 	): Promise<boolean> {
 		const { manager, sessionId } = identity;
+		let changed = false;
 		try {
 			let unverified = false;
 			const recoveries = await recoverRestartCleanup(cwd, sessionId, {
@@ -19674,6 +19726,7 @@ export class AgentSession {
 				onUnresolved: (intent, _outcome, cleanupCwd) =>
 					this.publishRestartCleanupWarning(identity, intent, assertCurrent, cleanupCwd),
 			});
+			if (recoveries.length > 0) changed = true;
 			if (recoveries.some(recovery => recovery.status === "failed" || recovery.status === "retry_pending")) {
 				logger.warn("Failed to recover a pending restart-from-audit cleanup; the next turn or open retries it");
 				assertCurrent();
@@ -19683,12 +19736,14 @@ export class AgentSession {
 						"Restart recovery could not verify previous workflow cleanup. Inspect both sessions before retrying.";
 					open.warning = warning;
 					this.emitNotice("warning", warning, "restart-cleanup");
+					changed = true;
 				}
 			} else if (!unverified && this.#restartCleanupCheckedOpen?.warning) {
 				assertCurrent();
 				this.#restartCleanupCheckedOpen.warning = undefined;
+				changed = true;
 			}
-			return recoveries.length > 0;
+			return changed;
 		} catch {
 			logger.warn("Failed to recover pending restart-from-audit cleanup");
 			return true;
@@ -19698,6 +19753,7 @@ export class AgentSession {
 	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence, skipConfirmedEmpty = false): Promise<void> {
 		if (this.#isDisposed || this.#sessionAdmissionClosing || (fence && !fence.isCurrent())) return;
 		const sessionId = this.sessionManager.getSessionId();
+		const identityGeneration = this.sessionManager.getSessionIdentityGeneration();
 		const promptGeneration = this.#promptGeneration;
 		const activeSkillState = this.#activeSkillState;
 		const inMemoryActiveSkill =
@@ -19709,7 +19765,6 @@ export class AgentSession {
 		let activeSkill = inMemoryActiveSkill;
 		let signatureBeforeRead: ActiveStateSignature | undefined;
 		if (!activeSkill) {
-			const identityGeneration = this.sessionManager.getSessionIdentityGeneration();
 			const confirmedEmpty = this.#workflowHydrationConfirmedEmpty;
 			if (
 				skipConfirmedEmpty &&
@@ -19788,7 +19843,37 @@ export class AgentSession {
 		this.#workflowHydrationRetrySessionId = undefined;
 		if (activeSkill && isCanonicalGjcWorkflowSkill(activeSkill.trim())) {
 			this.#workflowHydrationConfirmedEmpty = undefined;
-			if (!inMemoryActiveSkill) this.#durableWorkflowSkillState = { skill: activeSkill.trim(), sessionId };
+			if (!inMemoryActiveSkill) {
+				const resolvedSkill = activeSkill.trim();
+				this.#durableWorkflowSkillState = { skill: resolvedSkill, sessionId };
+				this.#durableWorkflowSignature = undefined;
+				if (signatureBeforeRead) {
+					let signatureAfterRead: ActiveStateSignature | undefined;
+					try {
+						signatureAfterRead = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+					} catch {
+						signatureAfterRead = undefined;
+					}
+					if (
+						signatureAfterRead &&
+						activeStateSignaturesEqual(signatureBeforeRead, signatureAfterRead) &&
+						!this.#isDisposed &&
+						!this.#sessionAdmissionClosing &&
+						this.sessionManager.getSessionId() === sessionId &&
+						this.sessionManager.getSessionIdentityGeneration() === identityGeneration &&
+						this.#promptGeneration === promptGeneration &&
+						this.#activeSkillState === activeSkillState &&
+						this.#durableWorkflowSkillState?.skill === resolvedSkill &&
+						this.#durableWorkflowSkillState?.sessionId === sessionId
+					) {
+						this.#durableWorkflowSignature = {
+							sessionId,
+							identityGeneration,
+							durableSignature: signatureBeforeRead,
+						};
+					}
+				}
+			}
 			if (fence) {
 				// Exact view restoration must join prompt rebuilding and fence its publication.
 				if (
@@ -19808,6 +19893,7 @@ export class AgentSession {
 			}
 		} else {
 			if (this.#durableWorkflowSkillState?.sessionId === sessionId) this.#durableWorkflowSkillState = undefined;
+			if (this.#durableWorkflowSignature?.sessionId === sessionId) this.#durableWorkflowSignature = undefined;
 			if (!inMemoryActiveSkill) {
 				let signatureAfterRead: ActiveStateSignature | undefined;
 				try {
@@ -21277,8 +21363,10 @@ export class AgentSession {
 		// refresh below replaces or clears it.
 		if (confirmedInterview) {
 			this.#durableWorkflowSkillState = { skill, sessionId };
+			this.#durableWorkflowSignature = undefined;
 		} else if (active && (canonicalWorkflowSkill || this.#durableWorkflowSkillState?.sessionId !== sessionId)) {
 			this.#durableWorkflowSkillState = undefined;
+			this.#durableWorkflowSignature = undefined;
 		}
 		this.#activeSkillState = active ? { skill, sessionId } : undefined;
 		this.#workflowHydrationConfirmedEmpty = undefined;
