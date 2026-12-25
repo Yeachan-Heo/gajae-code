@@ -3,7 +3,7 @@ import { type Component, Container, Text, TUI } from "@gajae-code/tui";
 import { VirtualTerminal } from "../../../../tui/test/virtual-terminal";
 import { resetSettingsForTest, Settings } from "../../../src/config/settings";
 import { ToolExecutionComponent } from "../../../src/modes/components/tool-execution";
-import { initTheme } from "../../../src/modes/theme/theme";
+import { initTheme, theme } from "../../../src/modes/theme/theme";
 
 beforeEach(async () => {
 	resetSettingsForTest();
@@ -96,6 +96,116 @@ describe("tool completion compacts the pinned TUI", () => {
 	}
 
 	for (const isProcessTerminal of [false, true]) {
+		it(`bounds long eval previews to the settled card without frontier gaps (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const terminal = new VirtualTerminal(100, 24, { isProcessTerminal });
+			const tui = new TUI(terminal);
+			const history = Array.from({ length: 36 }, (_, index) => `history-${index}`);
+			const code = Array.from({ length: 15 }, (_, index) => `value_${index} = ${index}`).join("\n");
+			const tool = new ToolExecutionComponent("eval", { cells: [{ language: "py", code }] }, {}, undefined, tui);
+			const footer = fixed(["editor", "footer"]);
+			tui.addChild(fixed(history));
+			tui.addChild(tool);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			try {
+				tui.start();
+				await terminal.waitForRender();
+				const pendingPreview = tool.renderTranscriptStatus(100, tool.render(100));
+				tool.updateResult(
+					{
+						content: [],
+						details: {
+							cells: [{ index: 0, code, language: "py", output: "live-output", status: "running" }],
+						},
+					},
+					true,
+				);
+				tui.requestRender();
+				await terminal.waitForRender();
+				const partialPreview = tool.renderTranscriptStatus(100, tool.render(100));
+
+				tool.updateResult(
+					{
+						content: [],
+						details: {
+							cells: [{ index: 0, code, language: "py", output: "final-output", status: "complete" }],
+						},
+					},
+					false,
+				);
+				tui.requestRender();
+				await terminal.waitForRender();
+				const completed = plain(tool.render(100));
+				const viewport = plain(terminal.getViewport());
+				expect(pendingPreview.length).toBeLessThanOrEqual(completed.length);
+				expect(partialPreview.length).toBeLessThanOrEqual(completed.length);
+				expect(viewport.slice(-2)).toEqual(["editor", "footer"]);
+				expect(viewport.at(-3)).not.toBe("");
+				expect(viewport).toEqual([...history, ...completed, "editor", "footer"].slice(-24));
+			} finally {
+				tool.dispose();
+				tui.stop();
+			}
+		});
+	}
+
+	it("keeps the vim pending preview height without duplicating history during partial updates", async () => {
+		const terminal = new VirtualTerminal(100, 24, { isProcessTerminal: false });
+		const tui = new TUI(terminal);
+		const history = Array.from({ length: 36 }, (_, index) => `history-${index}`);
+		const tool = new ToolExecutionComponent(
+			"edit",
+			{ file: "preview.txt", steps: [{ kbd: ["ggdGi"] }] },
+			{},
+			undefined,
+			tui,
+		);
+		const footer = fixed(["editor", "footer"]);
+		tui.addChild(fixed(history));
+		tui.addChild(tool);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			const pendingPreview = tool.renderTranscriptStatus(100, tool.render(100));
+			tool.updateResult(
+				{
+					content: [],
+					details: {
+						file: "preview.txt",
+						mode: "NORMAL",
+						cursor: { line: 1, col: 1 },
+						totalLines: 20,
+						modified: true,
+						viewport: { start: 1, end: 5 },
+						viewportLines: Array.from({ length: 5 }, (_, index) => ({
+							line: index + 1,
+							text: `line ${index + 1}`,
+							isCursor: index === 0,
+							isSelected: false,
+						})),
+					},
+				},
+				true,
+			);
+			tui.requestRender();
+			await terminal.waitForRender();
+			const partialPreview = tool.renderTranscriptStatus(100, tool.render(100));
+			expect(partialPreview.length).toBe(pendingPreview.length);
+			const partialText = Bun.stripANSI(partialPreview.join("\n"));
+			expect(partialText).toContain(theme.boxSharp.bottomLeft);
+			const viewport = plain(terminal.getViewport()).map(line => line.trimEnd());
+			expect(viewport).toEqual(
+				[...history, ...partialPreview.map(line => Bun.stripANSI(line).trimEnd()), "editor", "footer"].slice(-24),
+			);
+		} finally {
+			tool.dispose();
+			tui.stop();
+		}
+	});
+
+	for (const isProcessTerminal of [false, true]) {
 		it(`production transcript wrappers leave no gap after tool output grows past the viewport and collapses (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
 			const width = 100;
 			const terminal = new VirtualTerminal(width, 24, { isProcessTerminal });
@@ -148,7 +258,7 @@ describe("tool completion compacts the pinned TUI", () => {
 	}
 
 	for (const isProcessTerminal of [false, true]) {
-		it(`keeps the full conversation and a one-line running status in a nested container, then places the completed tool result in order (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+		it(`keeps the full conversation and a running tool card in a nested container, then places the completed tool result in order (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
 			const terminal = new VirtualTerminal(80, 24, { isProcessTerminal });
 			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
 			const transcript = new Container();
@@ -177,13 +287,8 @@ describe("tool completion compacts the pinned TUI", () => {
 				await terminal.waitForRender();
 
 				const running = combined();
-				expect(running).toEqual([
-					...shortConversation,
-					...followUp,
-					"bash running… · $ printf output",
-					"editor",
-					"footer",
-				]);
+				expect(running).toEqual([...shortConversation, ...followUp, ...plain(tool.render(80)), "editor", "footer"]);
+				expect(running.join("\n")).not.toContain("running…");
 
 				tool.updateResult({ content: [{ type: "text", text: "bash-finished-ok" }] }, false);
 				tui.requestRender();
@@ -195,7 +300,7 @@ describe("tool completion compacts the pinned TUI", () => {
 				expect(final).toEqual([...shortConversation, ...followUp, ...completed, "editor", "footer"]);
 				expect(final.at(-3)).not.toBe("");
 				expect(final.filter(line => line.includes("bash-finished-ok"))).toHaveLength(1);
-				expect(final.some(line => line.includes("bash running…"))).toBe(false);
+				expect(final.join("\n")).not.toContain("running…");
 			} finally {
 				tool.dispose();
 				tui.stop();
@@ -435,15 +540,18 @@ describe("tool completion compacts the pinned TUI", () => {
 
 				expect(toolA.render(80).length + toolB.render(80).length).toBeGreaterThan(tui.getLiveTranscriptRowBudget());
 				const viewport = plain(terminal.getViewport());
-				expect(viewport.slice(-4)).toEqual([
-					expect.stringMatching(/^bash running… · \$ printf a · /),
-					"custom-tool running…",
-					"editor",
-					"footer",
-				]);
+				const viewportText = viewport.join("\n");
+				expect(viewportText).not.toContain("running…");
+				expect(viewportText).toContain("Bash");
+				expect(viewportText).toContain("$ printf a");
+				expect(viewportText).toContain("custom-tool");
+				expect(viewport.filter(line => line.includes("Bash"))).toHaveLength(1);
+				expect(viewport.filter(line => line.includes("custom-tool"))).toHaveLength(1);
+				expect(viewport.slice(-2)).toEqual(["editor", "footer"]);
+				expect(viewportText).toContain("a-stream-39");
 				const scrollBuffer = plain(terminal.getScrollBuffer());
 				expect(scrollBuffer.filter(line => line.startsWith("history-"))).toEqual(history);
-				expect(scrollBuffer.some(line => line.includes("stream-"))).toBe(false);
+				expect(scrollBuffer.slice(0, -terminal.rows).some(line => line.includes("stream-"))).toBe(false);
 			} finally {
 				toolA.dispose();
 				toolB.dispose();
@@ -485,17 +593,18 @@ describe("tool completion compacts the pinned TUI", () => {
 					tui.getLiveTranscriptRowBudget(),
 				);
 				const viewport = plain(terminal.getViewport());
-				expect(viewport.slice(-4)).toEqual([
-					expect.stringMatching(/^bash running… · \$ printf a · /),
-					"custom-tool running…",
-					"editor",
-					"footer",
-				]);
-				expect(viewport.filter(line => line.startsWith("bash running…"))).toHaveLength(1);
-				expect(viewport.filter(line => line.startsWith("custom-tool running…"))).toHaveLength(1);
+				const viewportText = viewport.join("\n");
+				expect(viewportText).not.toContain("running…");
+				expect(viewportText).toContain("Bash");
+				expect(viewportText).toContain("$ printf a");
+				expect(viewportText).toContain("custom-tool");
+				expect(viewport.filter(line => line.includes("Bash"))).toHaveLength(1);
+				expect(viewport.filter(line => line.includes("custom-tool"))).toHaveLength(1);
+				expect(viewport.slice(-2)).toEqual(["editor", "footer"]);
 				const scrollBuffer = plain(terminal.getScrollBuffer());
 				expect(scrollBuffer.filter(line => line.startsWith("history-"))).toEqual(history);
-				expect(scrollBuffer.some(line => line.includes("stream-"))).toBe(false);
+				expect(scrollBuffer.slice(0, -terminal.rows).some(line => line.includes("stream-"))).toBe(false);
+				expect(viewportText).toContain("a-stream-39");
 			} finally {
 				toolA.dispose();
 				toolB.dispose();

@@ -991,33 +991,18 @@ export class Settings implements NotificationSettingsReader {
 	}
 	/**
 	 * Load settings for read-only inspection without any persistence side-effects:
-	 * no DB open, no legacy/config-root/project migrations, no file writes,
+	 * never opens agent.db (the credential-bearing database), runs no
+	 * legacy/config-root/project migrations, and performs no file writes,
 	 * renames, locks, or mtime changes. Reads the canonical config.yml and
 	 * discovers/merges project settings exactly like the durable path, but the
 	 * result is a transient snapshot. Does not affect the global singleton.
 	 *
-	 * Used by `gjc customize doctor` to honor the read-only product contract.
+	 * Used by `gjc customize doctor` and the SDK model selector preflight to honor
+	 * the read-only, credential-free product contract.
 	 */
-	static async loadReadonly(options: {
-		cwd?: string;
-		agentDir?: string;
-		readLegacyDisabledProviders?: () => Promise<string[]>;
-	}): Promise<Settings> {
+	static async loadReadonly(options: { cwd?: string; agentDir?: string }): Promise<Settings> {
 		const instance = new Settings({ ...options, readonly: true });
-		await instance.#load();
-		// Mirror the absent-only database merge beneath project settings. An
-		// explicit empty array in config.yml also supersedes the legacy row.
-		if (
-			options.readLegacyDisabledProviders &&
-			!instance.#futureSchemaVersion &&
-			!Object.hasOwn(instance.#global, "disabledProviders")
-		) {
-			const providers = await options.readLegacyDisabledProviders();
-			if (providers.length) {
-				instance.#global.disabledProviders = providers;
-				instance.#rebuildMerged();
-			}
-		}
+		await instance.#loadReadonlySnapshot();
 		return instance;
 	}
 
@@ -2563,30 +2548,44 @@ export class Settings implements NotificationSettingsReader {
 				}
 				this.#global = await this.#loadYaml(this.#configPath!);
 			} else if (this.#readonly && this.#configPath) {
-				// Read-only inspection path (e.g. `gjc customize doctor`): read
-				// config.yml from disk without opening the DB, running legacy/
-				// config-root/project migrations, or writing/renaming anything.
-				// The effective configuration semantics are otherwise identical:
-				// the same YAML parse, schema reconciliation, in-memory migration,
-				// and project-layer discovery/merge are applied.
-				this.#global = await this.#loadYaml(this.#configPath);
+				return await this.#loadReadonlySnapshot();
 			}
-			if (this.#schemaMigrationPending)
-				this.#recordLegacyFallbackMigrationPatch("configSchemaVersion", CONFIG_SCHEMA_VERSION);
-
-			this.#project = await this.#loadProjectSettings();
-
-			await this.#normalizeAfterLoad();
-			if (this.#schemaReport.issues.length > 0) {
-				logger.warn("Settings: schema reconciliation found configuration issues", {
-					issues: this.#schemaReport.issues.map(issue => `${issue.kind}:${issue.path}`),
-				});
-			}
-			return this;
+			return await this.#finishLoad();
 		} catch (error) {
 			this.#storage?.close();
 			throw error;
 		}
+	}
+
+	/**
+	 * Read-only inspection path without database access: reads config.yml from
+	 * disk and loads project settings without opening agent.db, running legacy/
+	 * config-root/project migrations, or writing/renaming anything. The effective
+	 * configuration semantics are identical to the durable path: the same YAML
+	 * parse, schema reconciliation, in-memory migration, and project-layer
+	 * discovery/merge are applied.
+	 */
+	async #loadReadonlySnapshot(): Promise<Settings> {
+		if (!this.#configPath) {
+			throw new Error("Read-only settings require a config path.");
+		}
+		this.#global = await this.#loadYaml(this.#configPath);
+		return await this.#finishLoad();
+	}
+
+	async #finishLoad(): Promise<Settings> {
+		if (this.#schemaMigrationPending)
+			this.#recordLegacyFallbackMigrationPatch("configSchemaVersion", CONFIG_SCHEMA_VERSION);
+
+		this.#project = await this.#loadProjectSettings();
+
+		await this.#normalizeAfterLoad();
+		if (this.#schemaReport.issues.length > 0) {
+			logger.warn("Settings: schema reconciliation found configuration issues", {
+				issues: this.#schemaReport.issues.map(issue => `${issue.kind}:${issue.path}`),
+			});
+		}
+		return this;
 	}
 
 	#resetYamlLoadState(): void {
