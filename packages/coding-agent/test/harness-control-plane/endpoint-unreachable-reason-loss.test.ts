@@ -1,0 +1,89 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as net from "node:net";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
+import { controlSocketPath, sessionPaths } from "../../src/harness-control-plane/storage";
+import { createHarnessCliEnv, type HarnessCliEnv } from "./cli-workspace-env";
+
+const repoRoot = path.resolve(import.meta.dir, "..", "..", "..", "..");
+const cliEntry = path.join(repoRoot, "packages", "coding-agent", "src", "cli.ts");
+
+let root: string;
+let workspace: string;
+let cliEnv: HarnessCliEnv;
+
+beforeEach(async () => {
+	root = await fs.mkdtemp(path.join(tmpdir(), "harness-endpoint-root-"));
+	workspace = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), "harness-endpoint-ws-")));
+	cliEnv = createHarnessCliEnv(repoRoot);
+});
+
+afterEach(async () => {
+	await fs.chmod(path.join(tmpdir(), "unused"), 0o700).catch(() => undefined);
+	cliEnv.cleanup();
+	await fs.rm(root, { recursive: true, force: true });
+	await fs.rm(workspace, { recursive: true, force: true });
+});
+
+function runHarness(args: string[]) {
+	const proc = Bun.spawnSync(["bun", cliEntry, "harness", ...args], {
+		cwd: workspace,
+		env: { ...cliEnv.env, GJC_HARNESS_STATE_ROOT: root },
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const raw = proc.stdout.toString().trim();
+	let json: unknown = null;
+	try {
+		json = JSON.parse(raw);
+	} catch {
+		// assertion surfaces raw output
+	}
+	return { code: proc.exitCode ?? 0, json: json as Record<string, any>, raw };
+}
+
+async function writeLiveLease(sessionId: string, endpointPath: string): Promise<void> {
+	const now = Date.now();
+	const lease = {
+		ownerId: "owner-live",
+		sessionId,
+		pid: process.pid,
+		leaseTokenHash: "0".repeat(64),
+		endpoint: { kind: "unix-socket" as const, path: endpointPath },
+		eventsPath: sessionPaths(root, sessionId).events,
+		heartbeatAt: new Date(now).toISOString(),
+		expiresAt: new Date(now + 30_000).toISOString(),
+		leaseEpoch: 1,
+		writer: { ownerId: "owner-live", leaseEpoch: 1 },
+	};
+	await fs.writeFile(sessionPaths(root, sessionId).lease, `${JSON.stringify(lease, null, 2)}\n`, "utf8");
+}
+
+describe("endpoint-unreachable reason propagation", () => {
+	it("surfaces owner-socket-permission-denied instead of generic owner-not-live", async () => {
+		const started = runHarness(["start", "--input", JSON.stringify({ harness: "gajae-code", workspace })]);
+		expect(started.code).toBe(0);
+		const sessionId = started.json.evidence.handle.sessionId as string;
+		const socketPath = controlSocketPath(root, sessionId);
+		await fs.mkdir(path.dirname(socketPath), { recursive: true });
+		const server = net.createServer(() => {});
+		try {
+			await new Promise<void>((resolve, reject) => {
+				server.once("error", reject);
+				server.listen(socketPath, () => resolve());
+			});
+			await fs.chmod(socketPath, 0o000);
+			await writeLiveLease(sessionId, socketPath);
+
+			const res = runHarness(["submit", "--session", sessionId, "--input", JSON.stringify({ prompt: "go" })]);
+			expect(res.code).toBe(1);
+			expect(res.json.ok).toBe(false);
+			expect(res.json.evidence.accepted).toBe(false);
+			expect(res.json.evidence.reason).toBe("owner-socket-permission-denied");
+		} finally {
+			await fs.chmod(socketPath, 0o600).catch(() => undefined);
+			await new Promise<void>(resolve => server.close(() => resolve()));
+		}
+	});
+});

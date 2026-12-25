@@ -349,11 +349,56 @@ interface OwnerExitEvidence {
 	 * This is a startup blocker, not a healthy live gate: callers must recover before submit.
 	 */
 	startupBlocker: boolean;
+	/** True when this session's event log contains an owner_started marker. */
+	ownerStarted: boolean;
 	/** Explicit, human-actionable recovery guidance for the surfaced exit reason. */
 	recoveryGuidance: string;
 }
 
-type OwnerRouteResult = "routed" | "not-routed" | "lease-read-failed";
+type OwnerRouteResult =
+	| "routed"
+	| "not-routed"
+	| "lease-read-failed"
+	| { kind: "endpoint-unreachable"; reason: string; socketPath: string };
+
+function ownerSocketFailureReason(reason: string): string {
+	switch (reason.toLowerCase()) {
+		case "eacces":
+		case "eperm":
+		case "permission_denied":
+		case "permission-denied":
+			return "owner-socket-permission-denied";
+		default:
+			return "owner-socket-unreachable";
+	}
+}
+
+function endpointUnreachableRoute(
+	route: OwnerRouteResult,
+): Extract<OwnerRouteResult, { kind: "endpoint-unreachable" }> | null {
+	return typeof route === "object" ? route : null;
+}
+
+function ownerFailureReason(ownerExit: OwnerExitEvidence, route: OwnerRouteResult): string {
+	if (
+		route === "lease-read-failed" ||
+		ownerExit.leaseStatus === "unreadable" ||
+		ownerExit.reason === "owner-lease-read-failed"
+	)
+		return ownerExit.leaseStatus === "unreadable" ? ownerExit.reason : "owner-lease-read-failed";
+	if (ownerExit.reason === "owner-lease-expired" || ownerExit.leaseStatus === "expiredAlive")
+		return "owner-lease-expired";
+	const endpointFailure = endpointUnreachableRoute(route);
+	if (endpointFailure) return ownerSocketFailureReason(endpointFailure.reason);
+	if (ownerExit.startupBlocker || ownerExit.reason === "owner-died-before-first-prompt") return "owner-startup-failed";
+	if (ownerExit.transient || ownerExit.reason === "owner-endpoint-unreachable") return "owner-socket-unreachable";
+	if (
+		!ownerExit.ownerStarted &&
+		(ownerExit.reason === "owner-lease-missing" || ownerExit.reason === "owner-process-dead")
+	)
+		return "owner-not-started";
+	return "owner-not-live";
+}
 
 function ownerExitGuidance(reason: string, startupBlocker: boolean): string {
 	if (reason === "owner-lease-read-failed") {
@@ -455,6 +500,7 @@ async function buildOwnerExitEvidence(root: string, state: SessionState): Promis
 		transient,
 		lastRpcActivityAt,
 		startupBlocker,
+		ownerStarted,
 		recoveryGuidance: ownerExitGuidance(reason, startupBlocker),
 	};
 }
@@ -798,11 +844,11 @@ export default class Harness extends Command {
 
 	async #finalizeVerb(root: string, input: Record<string, unknown>, flagSession: string | undefined): Promise<void> {
 		const sessionId = requireSessionId(input, flagSession);
-		if ((await this.#tryOwnerRoute(root, sessionId, "finalize", { ...input, sessionId })) === "routed") return;
-		// finalize is owner-routed; without a live owner, report owner-not-live (start the owner first).
+		const ownerRoute = await this.#tryOwnerRoute(root, sessionId, "finalize", { ...input, sessionId });
+		if (ownerRoute === "routed") return;
 		const state = await loadState(root, sessionId);
 		const ownerExit = await buildOwnerExitEvidence(root, state);
-		const reason = ownerExit.reason === "owner-lease-read-failed" ? ownerExit.reason : "owner-not-live";
+		const reason = ownerFailureReason(ownerExit, ownerRoute);
 		writeJson(buildResponse(state, false, { completed: false, reason, ownerExit }, false));
 		process.exitCode = 1;
 	}
@@ -1455,7 +1501,8 @@ export default class Harness extends Command {
 			if (res?.ok === false) process.exitCode = 1;
 			return "routed";
 		} catch (error) {
-			if (error instanceof EndpointUnreachableError) return "not-routed";
+			if (error instanceof EndpointUnreachableError)
+				return { kind: "endpoint-unreachable", reason: error.reason, socketPath: error.socketPath };
 			throw error;
 		} finally {
 			if (priorSpoolDir === undefined) delete input[RECEIPT_SPOOL_DIR_ENV];
@@ -1472,6 +1519,7 @@ export default class Harness extends Command {
 		const { observation, completedTerminalEvent } = await buildObservation(root, state, ownerLive);
 		const ownerExit = !ownerLive ? await buildOwnerExitEvidence(root, state) : null;
 		const leaseReadFailed = ownerRoute === "lease-read-failed" || ownerExit?.leaseStatus === "unreadable";
+		const endpointFailure = endpointUnreachableRoute(ownerRoute);
 		const vanishedOwnerBlock =
 			!leaseReadFailed && needsVanishedOwnerBlock(state, observation, completedTerminalEvent);
 		const startupBlocked = !leaseReadFailed && (ownerExit?.startupBlocker ?? false);
@@ -1479,8 +1527,15 @@ export default class Harness extends Command {
 			state = await reconcileLifecycle(root, state, observation, completedTerminalEvent, startupBlocked);
 		}
 		const includeOwnerExit = Boolean(
-			ownerExit && (leaseReadFailed || vanishedOwnerBlock || completedTerminalEvent || startupBlocked),
+			ownerExit &&
+				(leaseReadFailed || endpointFailure || vanishedOwnerBlock || completedTerminalEvent || startupBlocked),
 		);
+		const endpointReason =
+			endpointFailure && ownerExit
+				? ownerFailureReason(ownerExit, ownerRoute)
+				: endpointFailure
+					? ownerSocketFailureReason(endpointFailure.reason)
+					: null;
 		writeJson(
 			buildResponse(state, ownerLive, {
 				observation: { ...observation, lifecycle: state.lifecycle },
@@ -1499,7 +1554,9 @@ export default class Harness extends Command {
 							reason: ownerExit.leaseStatus === "unreadable" ? ownerExit.reason : "owner-lease-read-failed",
 							guidance: ownerExit.recoveryGuidance,
 						}
-					: {}),
+					: endpointReason
+						? { reason: endpointReason, guidance: ownerExit?.recoveryGuidance }
+						: {}),
 				...(includeOwnerExit && ownerExit ? { ownerExit } : {}),
 			}),
 		);
@@ -1627,10 +1684,7 @@ export default class Harness extends Command {
 			built.completedTerminalEvent,
 			ownerExit.startupBlocker,
 		);
-		const reason =
-			ownerExit.reason === "owner-lease-read-failed" || ownerExit.startupBlocker
-				? ownerExit.reason
-				: "owner-not-live";
+		const reason = ownerFailureReason(ownerExit, ownerRoute);
 		writeJson(
 			buildResponse(
 				state,
@@ -1668,7 +1722,7 @@ export default class Harness extends Command {
 		const ownerRoute = await this.#tryOwnerRoute(root, sessionId, "retire", { ...input, sessionId });
 		if (ownerRoute === "routed") return;
 		const state = await loadState(root, sessionId);
-		if (ownerRoute === "lease-read-failed") {
+		if (ownerRoute === "lease-read-failed" || endpointUnreachableRoute(ownerRoute)) {
 			const ownerExit = await buildOwnerExitEvidence(root, state);
 			writeJson(
 				buildResponse(
@@ -1676,7 +1730,7 @@ export default class Harness extends Command {
 					false,
 					{
 						retired: false,
-						reason: ownerExit.leaseStatus === "unreadable" ? ownerExit.reason : "owner-lease-read-failed",
+						reason: ownerFailureReason(ownerExit, ownerRoute),
 						ownerExit,
 						guidance: ownerExit.recoveryGuidance,
 					},
