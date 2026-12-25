@@ -2156,6 +2156,18 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 			keys,
 		)).toEqual([]);
 	});
+	test("complete coding-agent shards cover only tests actually included by the harness", async () => {
+		const changed = "packages/coding-agent/test/sdk-session-view-controls.test.ts";
+		const excluded = "packages/coding-agent/test/tools/bash-master-owner-session-id.test.ts";
+		const other = "packages/tui/test/bottom-pinned-layout.test.ts";
+		const files = await enumerateTestFiles("packages/coding-agent");
+		expect(files).toContain(changed);
+		expect(files).not.toContain(excluded);
+		const total = Number(Bun.env.CI_CODING_AGENT_TEST_SHARDS ?? 8);
+		const keys = Array.from({ length: total }, (_, i) => `test:@gajae-code/coding-agent:shard-${i + 1}-of-${total}`);
+		expect(omittedPackageTestPaths([changed, excluded, other], keys)).toEqual([excluded, other]);
+		expect(omittedPackageTestPaths([changed], keys.slice(1))).toEqual([changed]);
+	});
 	test("a missing package test and a source file stay off the focused-task contract", async () => {
 		const missing = "packages/ai/test/not-a-real-selection-gap.test.ts";
 		const source = "packages/ai/src/providers/openai-responses-shared.ts";

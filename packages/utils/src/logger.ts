@@ -178,7 +178,9 @@ type DailyRotateFileCtor = typeof import("winston-daily-rotate-file");
 type Logger = winston.Logger;
 type Transport = winston.transport;
 type LogLevel = "error" | "warn" | "info" | "debug";
-type LogRecord = { level: LogLevel; message: string; context?: Record<string, unknown> };
+export type LogRecord = { level: LogLevel; message: string; context?: Record<string, unknown> };
+export type LogSink = (record: LogRecord) => void;
+const logSinkStorage = new AsyncLocalStorage<LogSink>();
 
 let winstonModule: WinstonModule | undefined;
 let dailyRotateFileCtor: DailyRotateFileCtor | undefined;
@@ -368,6 +370,11 @@ function reportSkippedRepair(kind: "directory" | "file"): void {
 
 function writeLog(level: LogLevel, message: string, context?: Record<string, unknown>): void {
 	try {
+		const sink = logSinkStorage.getStore();
+		if (sink) {
+			sink({ level, message, context });
+			return;
+		}
 		if (winstonLogger && !flushingBufferedLogs) {
 			winstonLogger[level](message, context);
 			return;
@@ -385,6 +392,15 @@ function writeLog(level: LogLevel, message: string, context?: Record<string, unk
 	} catch {
 		// Silently ignore logging failures
 	}
+}
+
+/**
+ * Route records written during `fn` to a per-call in-memory sink instead of
+ * the configured transports. The sink is scoped to this call's async context,
+ * so concurrent writers and process-wide transports are unaffected.
+ */
+export function withLogSink<T>(sink: LogSink, fn: () => T): T {
+	return logSinkStorage.run(sink, fn);
 }
 
 /**
