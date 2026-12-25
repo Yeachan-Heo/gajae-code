@@ -66,6 +66,45 @@ describe("thinking control modes", () => {
 });
 
 describe("model thinking metadata", () => {
+	it("preserves explicitly advertised sparse levels and off support through generated policies", () => {
+		const base = createModel({
+			id: "copilot-advertised-sparse",
+			api: "openai-responses",
+			provider: "github-copilot",
+			reasoning: true,
+			compat: { supportsReasoningEffort: true },
+		});
+		const sparse: Model<"openai-responses"> = {
+			...base,
+			baseUrl: "https://api.githubcopilot.com",
+			thinking: {
+				mode: "effort",
+				minLevel: Effort.Low,
+				maxLevel: Effort.High,
+				levels: [Effort.Low, Effort.High],
+				supportsOff: false,
+			},
+		};
+		const withOff: Model<"openai-responses"> = {
+			...sparse,
+			id: "copilot-advertised-off",
+			thinking: {
+				...sparse.thinking!,
+				levels: [Effort.Low, Effort.Medium, Effort.High],
+				maxLevel: Effort.High,
+				supportsOff: true,
+			},
+		};
+
+		const models: Model[] = [sparse, withOff];
+		applyGeneratedModelPolicies(models);
+
+		expect(models[0]?.thinking).toEqual(sparse.thinking);
+		expect(models[1]?.thinking).toMatchObject({ supportsOff: true });
+		expect(getSupportedEfforts(models[0]!)).toEqual([Effort.Low, Effort.High]);
+		expect(getSupportedEfforts(models[1]!)).toEqual([Effort.Low, Effort.Medium, Effort.High]);
+	});
+
 	it("infers Claude Opus 5.6 and Sonnet 5.6 as always-on adaptive with medium default effort", () => {
 		for (const id of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
 			const direct = createModel({ id, api: "anthropic-messages", provider: "anthropic" });

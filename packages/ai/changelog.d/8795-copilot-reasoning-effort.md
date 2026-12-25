@@ -1,0 +1,3 @@
+### Fixed
+
+- GitHub Copilot reasoning effort now follows each model's advertised `capabilities.supports.reasoning_effort` and `supported_endpoints`: exact effort lists (including sparse levels and `none`/off only where advertised) drive selectable levels and Responses/Anthropic/Chat Completions payloads, advertised live capabilities survive dynamic merge and cache reuse, and bundled rows for the seven reviewed models are updated through the catalog generator. Explicit reasoning-off is preserved through responses/agent request options instead of falling back to `medium` when thinking summaries are hidden.

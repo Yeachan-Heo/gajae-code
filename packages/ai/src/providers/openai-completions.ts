@@ -2426,9 +2426,7 @@ function buildParams(
 	const messages = convertMessages(model, context, compat);
 	maybeAddOpenRouterAnthropicCacheControl(model, messages);
 	const supportsReasoningParams =
-		model.provider !== "github-copilot" &&
-		!isGroqCompoundReasoningUnsupported(model) &&
-		modelSupportsReasoningControl(model, resolvedBaseUrl);
+		!isGroqCompoundReasoningUnsupported(model) && modelSupportsReasoningControl(model, resolvedBaseUrl);
 
 	// Kimi (including via OpenRouter and Fireworks router-form IDs such as
 	// `accounts/fireworks/routers/kimi-*`) calculates TPM rate limits based on
@@ -2617,17 +2615,23 @@ function buildParams(
 		model.reasoning &&
 		compat.supportsReasoningEffort
 	) {
-		// Generic OpenAI-compatible effort endpoints do not expose a true off
-		// switch. Use the model's lowest supported effort as the closest
-		// transport-level approximation when callers request disabled reasoning.
-		const minEffort = getSupportedEfforts(model)[0];
-		if (minEffort === undefined) {
-			throw new Error(`Model ${model.provider}/${model.id} has no supported reasoning efforts`);
+		if (model.thinking?.supportsOff === true) {
+			// The endpoint explicitly advertised an off value; send it instead of
+			// approximating disabled reasoning with the lowest effort.
+			params.reasoning_effort = "none" as StandardEffort;
+		} else {
+			// Generic OpenAI-compatible effort endpoints do not expose a true off
+			// switch. Use the model's lowest supported effort as the closest
+			// transport-level approximation when callers request disabled reasoning.
+			const minEffort = getSupportedEfforts(model)[0];
+			if (minEffort === undefined) {
+				throw new Error(`Model ${model.provider}/${model.id} has no supported reasoning efforts`);
+			}
+			params.reasoning_effort = mapReasoningEffort(
+				minEffort as StandardEffort,
+				compat.reasoningEffortMap,
+			) as StandardEffort;
 		}
-		params.reasoning_effort = mapReasoningEffort(
-			minEffort as StandardEffort,
-			compat.reasoningEffortMap,
-		) as StandardEffort;
 	}
 
 	// OpenRouter provider routing preferences

@@ -152,6 +152,8 @@ export function normalizeOpenAIResponsesPromptCacheKey(sessionId: string | undef
 // OpenAI Responses-specific options
 export interface OpenAIResponsesOptions extends StreamOptions {
 	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
+	/** Force-disable reasoning when the model advertises an explicit off/none level. */
+	disableReasoning?: boolean;
 	reasoningSummary?: "auto" | "detailed" | "concise" | null;
 	serviceTier?: ServiceTier;
 	toolChoice?: ToolChoice;

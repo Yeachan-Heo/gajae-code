@@ -1391,6 +1391,7 @@ export function applyCommonResponsesSamplingParams<P extends CommonResponsesPara
 
 type ReasoningOptions = {
 	reasoning?: string;
+	disableReasoning?: boolean;
 	reasoningSummary?: "auto" | "detailed" | "concise" | null;
 };
 
@@ -1434,17 +1435,35 @@ export function applyResponsesReasoningParams<P extends OpenAI.Responses.Respons
 	// we must include the full content). See: https://github.com/can1357/gajae-code/issues/41
 	params.include = ["reasoning.encrypted_content"];
 	if (!modelSupportsReasoningControl(model)) return;
+	type ReasoningParam = NonNullable<OpenAI.Responses.ResponseCreateParamsStreaming["reasoning"]>;
 
-	if (options?.reasoning || options?.reasoningSummary !== undefined) {
-		const requested = options?.reasoning || "medium";
-		type ReasoningParam = NonNullable<OpenAI.Responses.ResponseCreateParamsStreaming["reasoning"]>;
-		const reasoningParams: ReasoningParam = {
-			effort: (mapEffort ? mapEffort(requested) : requested) as ReasoningParam["effort"],
-		};
-		if (options?.reasoningSummary !== null) {
-			reasoningParams.summary = options?.reasoningSummary || "auto";
+	if (options?.disableReasoning) {
+		// Explicit Off may only send the provider's off literal when the model
+		// advertised it; otherwise keep effort omitted (legacy GPT-5 hint aside).
+		if (model.thinking?.supportsOff === true) {
+			params.reasoning = { effort: "none" } as ReasoningParam as P["reasoning"];
+			return;
 		}
-		params.reasoning = reasoningParams as P["reasoning"];
+		if (model.name.toLowerCase().startsWith("gpt-5")) {
+			messages.push({
+				role: "developer",
+				content: [{ type: "input_text", text: "# Juice: 0 !important" }],
+			});
+		}
+		return;
+	}
+
+	if (options?.reasoning) {
+		const reasoningParams: ReasoningParam = {
+			effort: (mapEffort ? mapEffort(options.reasoning) : options.reasoning) as ReasoningParam["effort"],
+		};
+		if (options.reasoningSummary !== null) {
+			reasoningParams.summary = options.reasoningSummary || "auto";
+		}
+		params.reasoning = reasoningParams as ReasoningParam as P["reasoning"];
+	} else if (options?.reasoningSummary && options.reasoningSummary !== null) {
+		// Summary alone never implies a fabricated effort level (notably `medium`).
+		params.reasoning = { summary: options.reasoningSummary } as ReasoningParam as P["reasoning"];
 	} else if (model.name.toLowerCase().startsWith("gpt-5")) {
 		// Jesus Christ, see https://community.openai.com/t/need-reasoning-false-option-for-gpt-5/1351588/7
 		messages.push({
