@@ -42,7 +42,6 @@ export class HostedFocus {
 				service.steer(target.handle, target.turn, text, request.key),
 				timeout.promise,
 			]);
-			service.assertFocus(target);
 			pending.delete(run);
 			return status;
 		} catch (error) {

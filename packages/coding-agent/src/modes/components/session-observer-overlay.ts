@@ -2,7 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import type { ToolCall, ToolResultMessage } from "@gajae-code/ai/core";
 import { Input, matchesKey, truncateToWidth } from "@gajae-code/tui";
-import { formatDuration, formatNumber, sanitizeText } from "@gajae-code/utils";
+import { formatDuration, formatNumber, sanitizeDisplayLine } from "@gajae-code/utils";
 import type { AsyncJobManager } from "../../async/job-manager";
 import type { KeyId } from "../../config/keybindings";
 import type { HostedFocusTarget, HostedSessionSummary } from "../../sdk/subsession-service";
@@ -313,8 +313,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		}
 	}
 	override render(width: number): string[] {
-		const line = (text: string) =>
-			truncateToWidth(sanitizeText(Bun.stripANSI(text)).replace(/[\r\n\t]/g, " "), width);
+		const line = (text: string) => truncateToWidth(sanitizeDisplayLine(text).replace(/\t/g, " "), width);
 		if (this.#rosterKey !== undefined) {
 			const sessions = this.#rows();
 			const selected = sessions.findIndex(row => row.key === this.#rosterKey);
@@ -375,7 +374,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			this.#detail.dispose();
 			this.#detail.running = false;
 			this.#detail.status = "Child or run unavailable";
-			this.#notice = "Child or run unavailable; draft retained.";
+			if (this.#composing || this.#composer.getValue().length > 0)
+				this.#notice = "Child or run unavailable; draft retained.";
 			if (!this.#sending) {
 				this.#composing = false;
 				this.#recipient = undefined;
@@ -513,7 +513,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return [
 				`[GJC] [${this.#child()?.hostState ?? "unavailable"}] ${child.label} (${child.sessionId})`,
 				`${this.#detail.status} · cwd: ${child.cwd}`,
-			].map(text => Bun.stripANSI(text).replace(/[\r\n\t]/g, " "));
+			].map(text => sanitizeDisplayLine(text).replace(/\t/g, " "));
 		}
 
 		const session = this.#task();

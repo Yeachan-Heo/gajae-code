@@ -107,17 +107,47 @@ test("hosted focus follows tools, restores manual anchors and isolates drafts", 
 	f.keys("\x1b");
 	expect(f.closed()).toBe(true);
 });
-test("late success after replacement cannot clear the old draft or claim acceptance", async () => {
+test("accepted steer stays confirmed when a successor prompt advances the latest turn", async () => {
 	const f = await fixture();
 	const response = Promise.withResolvers<"queued">();
 	f.children.get("alpha")!.steer = () => response.promise;
 	f.keys("i", "retain", "\r");
+	await flush();
 	await f.service.prompt(f.a.handle, "next", "replacement");
+	f.overlay.refreshFromRegistry();
 	response.resolve("queued");
 	await flush();
-	expect(f.view()).toContain("unavailable");
-	expect(f.view()).toContain("retain");
-	expect(f.view()).not.toContain("Steer queued");
+	await flush();
+	const view = f.view();
+	expect(view).toContain("Steer queued for alpha");
+	expect(view).not.toContain("draft retained");
+	expect(view).not.toContain("unavailable");
+	f.keys("i");
+	expect(f.view()).not.toContain("retain");
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+test("production steer acceptance followed by a successor prompt stays confirmed", async () => {
+	const f = await fixture();
+	const alpha = f.children.get("alpha")!;
+	const accept = alpha.steer.bind(alpha);
+	alpha.steer = async (text, clientRef, turn) => {
+		const status = await accept(text, clientRef, turn);
+		await f.service.prompt(f.a.handle, "next", "replacement");
+		return status;
+	};
+	f.keys("i", "retain", "\r");
+	await flush();
+	await flush();
+	const view = f.view();
+	expect(view).toContain("Steer queued for alpha");
+	expect(view).not.toContain("draft retained");
+	expect(view).not.toContain("unavailable");
+	expect(f.sent).toEqual([{ id: "alpha", text: "retain", turn: alpha.initialTurn }]);
+	f.keys("i");
+	expect(f.view()).not.toContain("retain");
+	f.overlay.dispose();
+	await f.service.dispose();
 });
 test("ambiguous delivery retries with the same request identity", async () => {
 	const f = await fixture();
@@ -297,7 +327,7 @@ test("bounded transcript previews remain readable without losing the subscriptio
 	await f.service.dispose();
 });
 
-test("roster refresh during pending steer reattaches after send settles and preserves the draft", async () => {
+test("roster refresh during pending steer reattaches after accepted send and clears the draft", async () => {
 	const f = await fixture();
 	const response = Promise.withResolvers<"queued">();
 	let body = "old turn";
@@ -318,8 +348,29 @@ test("roster refresh during pending steer reattaches after send settles and pres
 	const view = f.view();
 	expect(view).toContain("new turn");
 	expect(view).not.toContain("old turn");
+	expect(view).toContain("Steer queued for alpha");
+	expect(view).not.toContain("draft retained");
 	f.keys("i");
-	expect(f.view()).toContain("retained");
+	expect(f.view()).not.toContain("retained");
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
+test("hosted labels strip ANSI, line breaks and bidi controls in roster and focused header", async () => {
+	const f = await fixture();
+	const label = "safe\u001b[31m evil\u202E\nnext\u2066";
+	const evil = await f.service.spawn({ requestKey: "evil", prompt: "seed", label });
+	await flush();
+	expect(f.overlay.focusChild(evil.handle)).toBe(true);
+	await flush();
+	const header = f.view();
+	expect(header).toContain("safe evil next");
+	expect(header).not.toMatch(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/u);
+	f.keys("\x1b");
+	const roster = f.view();
+	expect(roster).toContain("Sessions [3]");
+	expect(roster).toContain("safe evil next");
+	expect(roster).not.toMatch(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/u);
 	f.overlay.dispose();
 	await f.service.dispose();
 });
