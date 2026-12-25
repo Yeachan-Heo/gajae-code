@@ -18,6 +18,8 @@ import * as path from "node:path";
 import type { RecoveryFsRoot } from "@gajae-code/natives";
 import * as natives from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
+import { type FreshAuditRestartCleanupIntent, restartCleanupDigest } from "../../src/fresh-audit/restart-cleanup";
+import { recordRestartSeedProvenance } from "../../src/fresh-audit/seed-provenance";
 import {
 	ManagedSessionDescendantStore,
 	managedDirectoryRoot,
@@ -39,6 +41,7 @@ import {
 	resetSessionOwnershipForTests,
 	SessionOwnershipTestHooks,
 } from "../../src/session/session-ownership";
+import { writeRestartCleanupSeed } from "../helpers/restart-cleanup-seed";
 import {
 	detectedWrites,
 	expectStrictDetections,
@@ -158,6 +161,39 @@ const CURRENT_WRITERS: Record<string, Writer> = {
 	rewriteEntries: m => m.rewriteEntries(),
 	_persist: { setup: (m, { first }) => m.getEntry(first), run: (m, _context, entry) => m._persist(entry as never) },
 	appendCustomMessageEntry: m => m.appendCustomMessageEntry("inventory", "content", true),
+	appendRestartCleanupWarning: {
+		setup: async (m, { cwd }) => {
+			const agentDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-inventory-restart-")));
+			roots.push(agentDir);
+			const intent: FreshAuditRestartCleanupIntent = {
+				version: 1,
+				kind: "fresh_audit_restart_cleanup",
+				sourceSessionId: m.getSessionId(),
+				sourceArtifact: "artifact://1",
+				successorSessionId: "inventory-successor",
+				seedId: "00000000-0000-4000-8000-000000000001",
+				createdAt: new Date().toISOString(),
+				runs: [],
+				status: "pending",
+			};
+			const entry = { id: "inventory-restart-seed", parentId: null, timestamp: intent.createdAt };
+			const content = "restart seed";
+			const sessionFile = await writeRestartCleanupSeed(cwd, intent, entry, content);
+			await recordRestartSeedProvenance(agentDir, intent, intent.successorSessionId, entry, content, undefined, {
+				intentDigest: restartCleanupDigest(cwd, intent),
+				sessionFile,
+			});
+			return { intent, agentDir, cwd };
+		},
+		run: (m, _context, prepared) => {
+			const { intent, agentDir, cwd } = prepared as {
+				intent: FreshAuditRestartCleanupIntent;
+				agentDir: string;
+				cwd: string;
+			};
+			return m.appendRestartCleanupWarning(intent, agentDir, cwd);
+		},
+	},
 	appendIrcObservationDurably: m =>
 		m.appendIrcObservationDurably(
 			{ role: "custom", customType: "irc:incoming", content: "observed", display: true, timestamp: Date.now() },
@@ -346,8 +382,6 @@ const DEFERRED_WRITERS: Record<string, string> = {
 	commitStagedNestedManaged: "staged child publication; staged sessions claim at commit",
 	discardStagedNestedManaged: "unpublished staged child cleanup; staged sessions claim at commit (4b)",
 	finalizeStagedCommit: "staged child publication; staged sessions claim at commit",
-	appendRestartCleanupWarning:
-		"fresh-audit restart cleanup warning requires a committed restart seed receipt; fresh-audit/fresh-audit.test.ts exercises the recovery path",
 };
 
 /** Writers checked by their own case below, because they need more setup than a bound manager. */

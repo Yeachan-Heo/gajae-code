@@ -1,19 +1,30 @@
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import {
 	getAgentDir,
 	getAgentProfileAuthority,
 	getProjectDir,
 	getTrustedHomeDir,
 	normalizePathForComparison,
+	pathIdentityKey,
 } from "@gajae-code/utils";
 import { findRepoRoot } from "../capability/fs";
 import { skillCapability } from "../capability/skill";
-import type { SourceMeta } from "../capability/types";
+import type { LoadResultRefusal, SourceMeta } from "../capability/types";
 import type { SkillsSettings } from "../config/settings";
-import { resolveSkillScopeTrust } from "../config/skill-settings-defaults";
+import {
+	resolveRefuseInstallLoadersPolicy,
+	resolveSkillScopeTrust,
+	type SkillPolicySettingsReader,
+} from "../config/skill-settings-defaults";
 import { type Skill as CapabilitySkill, getCapability } from "../discovery";
 import { loadMarketplaceSkills } from "../discovery/claude-plugins";
-import { compareSkillOrder, resolveUserAgentDir, scanSkillsFromDir } from "../discovery/helpers";
+import {
+	compareSkillOrder,
+	createSkillInstallLoaderScanBudget,
+	resolveUserAgentDir,
+	scanSkillsFromDir,
+} from "../discovery/helpers";
 import type { SkillPromptDetails } from "../session/messages";
 import {
 	getSkillFilesystemIdentity,
@@ -58,6 +69,8 @@ export interface SkillWarning {
 export interface LoadSkillsResult {
 	skills: Skill[];
 	warnings: SkillWarning[];
+	/** Structured refusals (for example install-loader tripwire) explaining absent skills. */
+	refusals?: LoadResultRefusal[];
 }
 
 let activeSkills: readonly Skill[] = [];
@@ -85,6 +98,10 @@ export interface LoadSkillsFromDirOptions {
 	dir: string;
 	/** Source identifier for these skills */
 	source: string;
+	/** Explicit refusal policy; overrides `settings` when provided. */
+	refuseInstallLoaders?: boolean;
+	/** Settings used to resolve the global `skills.refuseInstallLoaders` opt-out. */
+	settings?: SkillPolicySettingsReader;
 }
 
 export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Promise<LoadSkillsResult> {
@@ -92,8 +109,9 @@ export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Prom
 	const [rawProviderId, rawLevel] = options.source.split(":", 2);
 	const providerId = rawProviderId || "custom";
 	const level: "user" | "project" = rawLevel === "project" ? "project" : "user";
+	const refuseInstallLoaders = resolveRefuseInstallLoadersPolicy(options);
 	const result = await scanSkillsFromDir(
-		{ cwd: getProjectDir(), home, repoRoot: null },
+		{ cwd: getProjectDir(), home, repoRoot: null, refuseInstallLoaders },
 		{
 			dir: options.dir,
 			providerId,
@@ -114,6 +132,7 @@ export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Prom
 			_source: capSkill._source,
 		})),
 		warnings: (result.warnings ?? []).map(message => ({ skillPath: options.dir, message })),
+		...(result.refusals && result.refusals.length > 0 ? { refusals: result.refusals } : {}),
 	};
 }
 
@@ -137,6 +156,70 @@ export interface LoadSkillsOptions extends SkillsSettings {
  * sources into `.gjc` (see skill-management.ts) and are never loaded directly.
  */
 const LOADABLE_SKILL_PROVIDERS = new Set(["native", "claude-plugins"]);
+/** Maximum number of unique configured custom skill roots scanned per load. */
+export const SKILL_CUSTOM_DIRECTORY_LIMIT = 32;
+
+export interface CustomSkillDirectorySelection {
+	/** Expanded, deduplicated custom roots in deterministic configured order. */
+	directories: string[];
+	/** Unique configured roots dropped by the directory limit. */
+	skippedCount: number;
+}
+
+/**
+ * Resolve and bound `skills.customDirectories` roots for one skill-load or
+ * discovery operation. Both `loadSkills` and runtime skill discovery use this
+ * selection so discovery never advertises a root that loading excludes.
+ */
+export async function selectCustomSkillDirectories(
+	customDirectories: readonly string[] | undefined,
+	home: string,
+): Promise<CustomSkillDirectorySelection> {
+	const candidates: string[] = [];
+	const seenConfiguredDirectoryKeys = new Set<string>();
+	for (const dir of customDirectories ?? []) {
+		if (typeof dir !== "string" || !dir.trim()) continue;
+		const expandedDir = expandTilde(dir, home);
+		// Keep case-preserving lexical keys so distinct case-sensitive directories
+		// are not aliased before filesystem identity is available.
+		const lexicalKey = path.resolve(expandedDir);
+		if (seenConfiguredDirectoryKeys.has(lexicalKey)) continue;
+		seenConfiguredDirectoryKeys.add(lexicalKey);
+		candidates.push(expandedDir);
+	}
+	const candidateMetadata = await Promise.all(
+		candidates.map(async expandedDir => {
+			let isSymlink = false;
+			try {
+				isSymlink = (await fs.lstat(expandedDir)).isSymbolicLink();
+			} catch {}
+			return {
+				expandedDir,
+				isSymlink,
+				// Uses filesystem object identity on Windows and a case-preserving
+				// resolved-path fallback when identity is unavailable.
+				identityKey: pathIdentityKey(expandedDir),
+			};
+		}),
+	);
+	const selected: Array<{ expandedDir: string; isSymlink: boolean }> = [];
+	const selectedIndexByIdentityKey = new Map<string, number>();
+	for (const candidate of candidateMetadata) {
+		const existingIndex = selectedIndexByIdentityKey.get(candidate.identityKey);
+		if (existingIndex === undefined) {
+			selectedIndexByIdentityKey.set(candidate.identityKey, selected.length);
+			selected.push({ expandedDir: candidate.expandedDir, isSymlink: candidate.isSymlink });
+			continue;
+		}
+		// A rejected symlink root spelling must not suppress a later direct
+		// spelling of the same physical root.
+		if (selected[existingIndex].isSymlink && !candidate.isSymlink) {
+			selected[existingIndex] = { expandedDir: candidate.expandedDir, isSymlink: false };
+		}
+	}
+	const directories = selected.slice(0, SKILL_CUSTOM_DIRECTORY_LIMIT).map(candidate => candidate.expandedDir);
+	return { directories, skippedCount: Math.max(0, selected.length - directories.length) };
+}
 
 /**
  * Load skills from all configured locations.
@@ -171,6 +254,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 	const projectTrusted = resolveSkillScopeTrust(options, "project");
 	const userTrusted = resolveSkillScopeTrust(options, "user");
 	const allowExternalUserSkillSymlinks = options.allowExternalUserSkillSymlinks ?? userTrusted;
+	const refuseInstallLoaders = options.refuseInstallLoaders !== false;
 
 	// Skill scope trust decides which canonical locations are loaded: project
 	// scope covers `.gjc/skills` (walk-up), user scope covers `~/.gjc/agent/skills`
@@ -202,6 +286,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 		profileAuthority,
 		repoRoot: await findRepoRoot(cwd),
 		allowExternalUserSkillSymlinks,
+		refuseInstallLoaders,
 	};
 	const providerResults = await Promise.all(
 		providers.map(async provider => {
@@ -312,17 +397,26 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 		}
 	}
 
+	const { directories: customDirectoriesToScan, skippedCount: skippedCustomDirectoryCount } =
+		await selectCustomSkillDirectories(customDirectories, home);
+	if (skippedCustomDirectoryCount > 0) {
+		collisionWarnings.push({
+			skillPath: "",
+			message: `Skipping ${skippedCustomDirectoryCount} additional custom skill director${skippedCustomDirectoryCount === 1 ? "y" : "ies"} beyond the ${SKILL_CUSTOM_DIRECTORY_LIMIT} directory limit`,
+		});
+	}
+	const customLoaderScanBudget = createSkillInstallLoaderScanBudget();
 	const customDirectoryResults = await Promise.all(
-		customDirectories.map(async dir => {
-			const expandedDir = expandTilde(dir, home);
+		customDirectoriesToScan.map(async expandedDir => {
 			const scanResult = await scanSkillsFromDir(
-				{ cwd, home, repoRoot: null, allowExternalUserSkillSymlinks },
+				{ cwd, home, repoRoot: null, allowExternalUserSkillSymlinks, refuseInstallLoaders },
 				{
 					dir: expandedDir,
 					providerId: "custom",
 					level: "user",
 					requireDescription: true,
 					allowExternalUserSkillSymlinks,
+					loaderScanBudget: customLoaderScanBudget,
 				},
 			);
 			return { expandedDir, scanResult };
@@ -330,6 +424,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 	);
 
 	const allCustomSkills: Array<{ skill: Skill; path: string }> = [];
+	const customRefusals: LoadResultRefusal[] = [];
 	for (const { expandedDir, scanResult } of customDirectoryResults) {
 		for (const capSkill of scanResult.items) {
 			if (disabledSkillNames.has(capSkill.name)) continue;
@@ -351,6 +446,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 			});
 		}
 		collisionWarnings.push(...(scanResult.warnings ?? []).map(message => ({ skillPath: expandedDir, message })));
+		customRefusals.push(...(scanResult.refusals ?? []));
 	}
 
 	const customRealPaths = await Promise.all(
@@ -385,6 +481,17 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 	// Deterministic ordering for prompt stability (case-insensitive, then exact name, then path).
 	skills.sort((a, b) => compareSkillOrder(a.name, a.filePath, b.name, b.filePath));
 
+	const refusals = [
+		...providerResults
+			.flatMap(({ result }) => result.refusals ?? [])
+			.filter(refusal => {
+				if (refusal.level === "project") return projectTrusted;
+				if (refusal.level === "user") return userTrusted;
+				return false;
+			}),
+		...customRefusals,
+	];
+
 	return {
 		skills,
 		warnings: [
@@ -393,6 +500,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 			),
 			...collisionWarnings,
 		],
+		...(refusals.length > 0 ? { refusals } : {}),
 	};
 }
 
@@ -407,6 +515,8 @@ export interface BuildSkillPromptMessageContext {
 	currentPhase?: string;
 	cwd?: string;
 	sessionId?: string;
+	/** False for confined sessions, which must not discover/import project plugin code. */
+	includeProject?: boolean;
 }
 
 export function getSkillSlashCommandName(skill: Pick<Skill, "name">): string {
@@ -601,6 +711,7 @@ export async function buildSkillPromptMessage(
 					skillName: skill.name,
 					activation: context.subskillActivation,
 					currentPhase: context.currentPhase,
+					...(context.includeProject === undefined ? {} : { includeProject: context.includeProject }),
 				})
 			: null;
 		if (injection) {
@@ -617,6 +728,7 @@ export async function buildSkillPromptMessage(
 					cwd: context.cwd,
 					skillName: skill.name,
 					phase: context.currentPhase,
+					...(context.includeProject === undefined ? {} : { includeProject: context.includeProject }),
 				});
 				if (advert) suffix += `\n\n${advert}`;
 			} catch {

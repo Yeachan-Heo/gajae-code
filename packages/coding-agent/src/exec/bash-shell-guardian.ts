@@ -113,6 +113,10 @@ export function authenticateOwnershipRecord(
 
 /** Scans an inconclusive ledger record may stay pending before tracking fails closed. */
 const MAX_PENDING_LEDGER_ATTEMPTS = 50;
+/** Bounds on the ownership ledger, which every command the shell runs can append to. */
+const MAX_LEDGER_LINE_BYTES = 64 * 1024;
+const MAX_LEDGER_SCAN_BYTES = 4 * 1024 * 1024;
+const MAX_LEDGER_BYTES = 256 * 1024 * 1024;
 
 function enableLinuxChildSubreaper(): boolean {
 	if (process.platform !== "linux") return true;
@@ -398,10 +402,21 @@ export function createDarwinAncestryTracker(
 	}
 }
 
-function supervisorArgv(): string[] {
+/**
+ * The supervisor's command line. Like the runtime it starts, a source-run supervisor
+ * must not reload a cwd `.env` that may have changed since this environment was
+ * sanitized, nor load a cwd `bunfig.toml` and the code it preloads; the compiled binary
+ * autoloads neither.
+ */
+export function bashShellSupervisorArgv(): string[] {
 	return isCompiledBinary()
 		? [process.execPath, BASH_SHELL_SUPERVISOR_ARG]
-		: [process.execPath, path.join(import.meta.dir, "bash-shell-supervisor-entry.ts")];
+		: [
+				process.execPath,
+				"--no-env-file",
+				`--config=${os.devNull}`,
+				path.join(import.meta.dir, "bash-shell-supervisor-entry.ts"),
+			];
 }
 
 /**
@@ -943,7 +958,7 @@ export async function runBashShellGuardian(): Promise<void> {
 		await fs.rm(ownershipFilePath, { force: true });
 		throw new Error("Process session lookup is unavailable.");
 	}
-	const [executable, ...args] = supervisorArgv();
+	const [executable, ...args] = bashShellSupervisorArgv();
 	const supervisor = childProcess.spawn(executable!, args, {
 		detached: process.platform !== "win32",
 		// This process reloaded the project `.env` on startup; keep project hook
@@ -992,6 +1007,7 @@ export async function runBashShellGuardian(): Promise<void> {
 	input.once("close", () => void forwarding.then(() => supervisor.stdin.end()));
 	let cleaning: Promise<void> | undefined;
 	let ledgerBuffer = "";
+	let ledgerConsumed = 0;
 	let pendingLedgerLines: string[] = [];
 	const pendingAttempts = new Map<string, number>();
 	let ownershipScan = Promise.resolve(true);
@@ -1000,13 +1016,21 @@ export async function runBashShellGuardian(): Promise<void> {
 			if (!previousOk) return false;
 			let content: string;
 			try {
-				content = await ledger.readFile({ encoding: "utf8" });
+				// Every command the shell runs inherits the ledger's descriptor, so a command
+				// can append anything to it. Records are short; a flood is not a ledger, and
+				// tracking stops (retiring the supervisor) instead of reading it into memory.
+				const { size } = await ledger.stat();
+				if (size > MAX_LEDGER_BYTES || size - ledgerConsumed > MAX_LEDGER_SCAN_BYTES) return false;
+				const bytes = await ledger.readFile();
+				ledgerConsumed += bytes.length;
+				content = bytes.toString("utf8");
 			} catch {
 				return false;
 			}
 			ledgerBuffer += content;
 			const fresh = ledgerBuffer.split("\n");
 			ledgerBuffer = fresh.pop() ?? "";
+			if (ledgerBuffer.length > MAX_LEDGER_LINE_BYTES) return false;
 			const lines = [...pendingLedgerLines, ...fresh];
 			pendingLedgerLines = [];
 			for (const line of lines) {
@@ -1198,6 +1222,9 @@ export async function runBashShellGuardian(): Promise<void> {
 	if (outcome.signal) {
 		process.removeAllListeners(outcome.signal);
 		process.kill(process.pid, outcome.signal);
+		return;
 	}
-	if (outcome.code && outcome.code !== 0) process.exit(outcome.code);
+	// The host keeps our stdin open, so returning would leave this process alive
+	// until the host's close deadline kills it.
+	process.exit(outcome.code ?? 0);
 }

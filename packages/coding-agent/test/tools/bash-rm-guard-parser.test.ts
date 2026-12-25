@@ -11,7 +11,17 @@ import {
 
 const home = "/home/agent";
 const sessionRoot = `${home}/work/repo`;
-const options = { home, sessionRoot, cwd: "/tmp", env: { HOME: home }, platform: "linux" as const };
+// Pin the Linux mount table to the root filesystem. Left unset, the guard reads the
+// host's /proc/self/mountinfo, and a host with /home on its own partition turns a
+// plain `rm -rf /home/AGENT*` into a "crosses a mounted alias" block.
+const options = {
+	home,
+	sessionRoot,
+	cwd: "/tmp",
+	env: { HOME: home },
+	platform: "linux" as const,
+	linuxMountPoints: ["/"],
+};
 
 describe("recursive deletion preflight (parser only)", () => {
 	it.each([
@@ -1611,4 +1621,51 @@ describe("recursive deletion preflight (parser only)", () => {
 		};
 		expect(checkRecursiveDeletion("rm -rf /tmp/build-output", unknownRuntime).block).toBe(true);
 	});
+	it.skipIf(process.platform === "win32")(
+		"preserves PATH lookup order and classifies ambiguous fresh-shell identity after the cwd cap",
+		async () => {
+			const root = await fs.promises.realpath(await fs.promises.mkdtemp(path.join(os.tmpdir(), "guard-cwd-path-")));
+			try {
+				const bin = path.join(root, "bin");
+				await fs.promises.mkdir(bin);
+				const fixture = path.join(bin, "echo-fixture");
+				await fs.promises.writeFile(fixture, "#!/bin/sh\necho ok\n");
+				await fs.promises.chmod(fixture, 0o755);
+				const bash = ["/bin/bash", "/usr/bin/bash", "/opt/homebrew/bin/bash"].find(candidate =>
+					fs.existsSync(candidate),
+				);
+				if (!bash) return;
+				await fs.promises.symlink(bash, path.join(bin, "shell-fixture"));
+				// Use the host platform: simulated platforms skip filesystem identity probes.
+				const local = { home, cwd: root, sessionRoot: root, env: { HOME: home } };
+				const overCap = `${Array.from({ length: 64 }, (_, index) => `cd /tmp/gjc-cwd-budget-${index} && true`).join("\n")}\n`;
+				// With cwd known, a relative PATH entry is resolved against the cwd.
+				expect(checkRecursiveDeletion(`PATH=missing:${bin} echo-fixture ok`, local)).toEqual({
+					block: false,
+					requiresFreshShell: false,
+				});
+				// Once the cwd budget is exhausted, an earlier relative entry makes
+				// shell identity ambiguous; fail closed for fresh-shell classification.
+				expect(checkRecursiveDeletion(`${overCap}PATH=missing:${bin} echo-fixture ok`, local)).toEqual({
+					block: false,
+					requiresFreshShell: true,
+				});
+				// Known candidates before the ambiguous entry still resolve in order.
+				expect(checkRecursiveDeletion(`${overCap}PATH=${bin}:missing echo-fixture ok`, local)).toEqual({
+					block: false,
+					requiresFreshShell: false,
+				});
+				expect(checkRecursiveDeletion(`${overCap}PATH=${bin}:missing shell-fixture -c 'echo ok'`, local)).toEqual({
+					block: false,
+					requiresFreshShell: true,
+				});
+				expect(checkRecursiveDeletion(`${overCap}PATH=missing:${bin} shell-fixture -c 'echo ok'`, local)).toEqual({
+					block: false,
+					requiresFreshShell: true,
+				});
+			} finally {
+				await fs.promises.rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 });

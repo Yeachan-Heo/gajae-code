@@ -12,7 +12,7 @@ import {
 } from "@gajae-code/natives";
 import { getAgentDir, logger, postmortem } from "@gajae-code/utils";
 import { CliParseError, Command } from "@gajae-code/utils/cli";
-import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
+import { startupProjectEnvSnapshot, withoutUserFileEnv } from "@gajae-code/utils/env";
 import { type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { gjcChildInheritedEnv, projectEnvLaunchProvenanceMatches } from "@gajae-code/utils/shell-config";
 import { discoverAppendSystemPromptFile, readAppendSystemPromptFile } from "../cli/append-system-prompt";
@@ -100,9 +100,15 @@ import {
 } from "../sdk/startup-capability";
 import { runSdkServe, SdkServeError } from "../sdk/transport/serve-cli";
 import { type AgentSession, isSessionDisposalIncompleteError } from "../session/agent-session";
-import { type CapturedSessionTranscriptSnapshot, SessionManager } from "../session/session-manager";
+import {
+	type CapturedSessionTranscriptSnapshot,
+	CONFINE_LIFECYCLE_HOST_ERROR,
+	SessionManager,
+} from "../session/session-manager";
 import { setSessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
+
+export { CONFINE_LIFECYCLE_HOST_ERROR };
 
 export async function lifecycleArgs(
 	request: SessionLifecycleLaunchRequest,
@@ -499,6 +505,15 @@ export async function openLifecycleSessionManager(
 ): Promise<{ parsed: ParsedArgs; sessionManager: SessionManager | undefined }> {
 	if ("body" in request && request.body !== undefined)
 		throw new Error("Lifecycle launch body is unsupported; use session.revise for prompt edits.");
+	// Refused here, before lifecycleArgs or Settings.loadForScope read anything the confined
+	// root's project files (`.env`, project settings) could shape: a bounded, read-only peek
+	// at the transcript header is the only cost of catching a confined resume/fork target
+	// this early. The post-open backstop below stays as the authoritative check.
+	if (request.operation === "session.resume" || request.operation === "session.fork") {
+		const transcriptPath = request.operation === "session.resume" ? request.sessionPath : request.sourceSessionPath;
+		if (transcriptPath && (await SessionManager.isConfinedTranscriptHeader(transcriptPath)))
+			throw new Error(CONFINE_LIFECYCLE_HOST_ERROR);
+	}
 	const parsed = await lifecycleArgs(request, cwd, agentDir);
 	const lifecycleSettings = await Settings.loadForScope({ cwd, agentDir });
 	// A broker-launched host claims as `sdk-host`, with the mode from the settings it opens under.
@@ -528,6 +543,9 @@ export async function openLifecycleSessionManager(
 			}
 		} else {
 			const snapshot = await captureLifecycleTranscript(request, cwd, agentDir, migrationPolicy);
+			// Refused before the open or fork claims, migrates, or copies the transcript.
+			if (SessionManager.inspectCapturedTranscriptScope(snapshot)?.confined)
+				throw new Error(CONFINE_LIFECYCLE_HOST_ERROR);
 			if (request.operation === "session.resume") {
 				const opened = await SessionManager.openExistingStrict(
 					snapshot.identity,
@@ -556,6 +574,8 @@ export async function openLifecycleSessionManager(
 				sessionManager = forked.manager;
 			}
 		}
+		// Backstop for the header check above: the opened manager is authoritative.
+		if (sessionManager?.isFilesystemConfined()) throw new Error(CONFINE_LIFECYCLE_HOST_ERROR);
 		result = { parsed, sessionManager };
 	} catch (error) {
 		operationError = error;
@@ -2023,9 +2043,12 @@ async function runSdkInternal(internal: SdkInternalArgv, publicBrokerRun = false
 		launchEnvProvenance = launchProvenance.provenance;
 		process.stdin.destroy();
 	}
+	// Values this process read from the user's own files were not passed on by the launcher, even
+	// when a project file declares the same ones. In the home directory, `~/.env` is both.
 	const embeddedLaunchEnvVerified =
 		publicBrokerRun ||
-		(launchEnvProvenance !== undefined && projectEnvLaunchProvenanceMatches(process.env, launchEnvProvenance));
+		(launchEnvProvenance !== undefined &&
+			projectEnvLaunchProvenanceMatches(withoutUserFileEnv(process.env), launchEnvProvenance));
 	const spawnAttemptNonce = process.env.GJC_SDK_BROKER_SPAWN_ATTEMPT_NONCE;
 	let broker: Broker | undefined;
 	let runningBroker: Broker | undefined;
@@ -2529,6 +2552,7 @@ async function runSdkInternal(internal: SdkInternalArgv, publicBrokerRun = false
 			pid: process.pid,
 			...(startupFailureIncarnation === undefined ? {} : { incarnation: startupFailureIncarnation }),
 			...(error instanceof BrokerLockRefusedError ? { lockRefusalCode: error.code } : {}),
+			...(error instanceof FileLockAcquireError ? { lockTargetPath: error.filePath } : {}),
 			...(spawnAttemptNonce === undefined ? {} : { spawnAttemptNonce }),
 		});
 		logger.error("sdk broker: startup failed", {

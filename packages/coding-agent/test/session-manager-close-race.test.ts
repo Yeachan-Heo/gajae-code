@@ -119,11 +119,11 @@ class CloseHoldingStorage implements SessionStorage {
 	readSnapshotSync(p: string): SessionStorageSnapshot {
 		return this.#inner.readSnapshotSync!(p);
 	}
-	readRangeSync(p: string, start: number, length: number) {
-		return this.#inner.readRangeSync(p, start, length);
+	readRangeSync(path: string, start: number, length: number) {
+		return this.#inner.readRangeSync!(path, start, length);
 	}
-	readRange(p: string, start: number, length: number) {
-		return this.#inner.readRange(p, start, length);
+	readRange(path: string, start: number, length: number) {
+		return this.#inner.readRange!(path, start, length);
 	}
 	statSync(p: string) {
 		return this.#inner.statSync(p);
@@ -457,11 +457,17 @@ class RetryableFirstCloseStorage implements SessionStorage {
 	readTextSync(p: string): string {
 		return this.#inner.readTextSync(p);
 	}
-	readRangeSync(p: string, start: number, length: number) {
-		return this.#inner.readRangeSync(p, start, length);
+	readBytesSync(p: string): Uint8Array {
+		return this.#inner.readBytesSync!(p);
 	}
-	readRange(p: string, start: number, length: number) {
-		return this.#inner.readRange(p, start, length);
+	readSnapshotSync(p: string): SessionStorageSnapshot {
+		return this.#inner.readSnapshotSync!(p);
+	}
+	readRangeSync(path: string, start: number, length: number) {
+		return this.#inner.readRangeSync!(path, start, length);
+	}
+	readRange(path: string, start: number, length: number) {
+		return this.#inner.readRange!(path, start, length);
 	}
 	statSync(p: string) {
 		return this.#inner.statSync(p);

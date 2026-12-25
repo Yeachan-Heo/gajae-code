@@ -8,6 +8,7 @@ import { deflateSync } from "node:zlib";
 import {
 	Agent,
 	type AgentOptions,
+	type AgentTool,
 	type AgentToolContext,
 	createRunResourceLedger,
 	markNonDispatchedToolEvent,
@@ -236,6 +237,89 @@ test("thinking.set uses the control setter and reports the applied session level
 	}
 });
 
+test("SDK responder negotiation enables headless asks and releases the emitter channel", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "sdk-gate-answer-channel-"));
+	const transport = memoryTransport();
+	const emitter = new BrokerWorkflowGateEmitter(transport.sessionId, new FileGateStore(path.join(cwd, "gates.json")));
+	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+	const api = {
+		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+			handlers.set(event, handler);
+		},
+		sendUserMessage: async () => {},
+	} as unknown as ExtensionAPI;
+	let negotiate: ((connectionId: string, capabilities: readonly string[]) => void) | undefined;
+	let disconnect: ((connectionId: string) => void) | undefined;
+	createSdkSessionRuntimeExtension(api, {
+		agentDir: cwd,
+		ensureBrokerImpl: async () => testBrokerDiscovery,
+		createTransport: async () => ({
+			...transport,
+			onNegotiatedCapabilities(handler) {
+				negotiate = handler;
+				return () => {
+					negotiate = undefined;
+				};
+			},
+			onConnectionClose(handler) {
+				disconnect = handler;
+				return () => {
+					disconnect = undefined;
+				};
+			},
+		}),
+	});
+	const ctx: ExtensionContext = { ...extensionContext(transport.sessionId, cwd), workflowGate: emitter };
+	const tool = new AskTool({
+		cwd,
+		hasUI: false,
+		getSessionId: () => transport.sessionId,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		getWorkflowGateEmitter: () => emitter,
+		settings: Settings.isolated(),
+	});
+	const controller = new AbortController();
+	try {
+		await handlers.get("session_start")!({}, ctx);
+		if (!negotiate || !disconnect) throw new Error("Missing transport lifecycle callbacks");
+		negotiate("observer", [SESSION_HOST_OBSERVER_CAPABILITY]);
+		negotiate("poller", []);
+		expect(tool.description).toContain("No interactive or remote answer channel is available");
+		negotiate("responder", ["gate_responder_v1"]);
+		expect(tool.description).toContain("An interactive or remote answer channel is available");
+		const gateEmitted = Promise.withResolvers<string>();
+		const dispose = emitter.onGateEmitted(gate => gateEmitted.resolve(gate.gate_id));
+		const execution = tool
+			.execute(
+				"sdk-headless-gate",
+				{ questions: [{ id: "confirm", question: "Proceed?", options: [{ label: "Yes" }] }] },
+				controller.signal,
+			)
+			.then(
+				() => "answered",
+				() => "aborted",
+			);
+		const gateId = await gateEmitted.promise;
+		expect(emitter.listPendingGates().map(gate => gate.gate_id)).toContain(gateId);
+		controller.abort();
+		expect(await execution).toBe("aborted");
+		dispose();
+		negotiate("responder-2", ["gate_responder_v1"]);
+		disconnect("responder");
+		expect(emitter.hasRemoteGateAnswerChannel()).toBe(true);
+		disconnect("responder-2");
+		expect(tool.description).toContain("No interactive or remote answer channel is available");
+		negotiate("responder-2", ["gate_responder_v1"]);
+		expect(emitter.hasRemoteGateAnswerChannel()).toBe(true);
+	} finally {
+		controller.abort();
+		await handlers.get("session_shutdown")?.({}, ctx);
+		await rm(cwd, { recursive: true, force: true });
+	}
+	expect(emitter.hasRemoteGateAnswerChannel()).toBe(false);
+});
+
 test.each(["settled", "deadline"] as const)("canonical gate drain warns only when %s wins", async winner => {
 	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-canonical-gate-drain-"));
 	const transport = memoryTransport();
@@ -294,7 +378,7 @@ test.each(["settled", "deadline"] as const)("canonical gate drain warns only whe
 	try {
 		await handlers.get("session_start")!({}, ctx);
 		emitter.onGateEmitted!(gate => gateEmitted.resolve(gate.gate_id));
-		continuation = emitter.emitGate({ stage: "ralplan", kind: "approval", schema: { type: "string" } });
+		continuation = emitter.emitGate({ stage: "deep-interview", kind: "question", schema: { type: "string" } });
 		void continuation.catch(() => {});
 		const gateId = await gateEmitted.promise;
 		expect(gateId).not.toBe("");
@@ -416,8 +500,8 @@ test.each([
 		await handlers.get("session_start")!({}, ctx);
 		emitter.onGateEmitted!(gate => gateEmitted.resolve(gate.gate_id));
 		const continuation = emitter.emitGate({
-			stage: "ralplan",
-			kind: "approval",
+			stage: "deep-interview",
+			kind: "question",
 			schema: { type: "string", enum: ["approve"] },
 		});
 		void continuation.catch(() => {});
@@ -2116,10 +2200,12 @@ describe("SessionSdkSessionRuntime", () => {
 			connectionCapabilities: connectionId =>
 				connectionId === "observer"
 					? new Set([TURN_STREAM_CAPABILITY, SESSION_HOST_OBSERVER_CAPABILITY])
-					: new Set(),
+					: undefined,
 		});
 		await runtime.start();
 		transport.feed("observer", { type: "event_replay", id: "replay", sinceSeq: 0 });
+		transport.feed("unregistered", { type: "event_replay", id: "unregistered", sinceSeq: 0 });
+		expect(runtime.hasRemoteGateAnswerChannel()).toBe(false);
 		runtime.sendFrameToCapabilities([TURN_STREAM_CAPABILITY, SESSION_HOST_OBSERVER_CAPABILITY], {
 			type: "event",
 			kind: "message_update",
@@ -2127,6 +2213,49 @@ describe("SessionSdkSessionRuntime", () => {
 		});
 		expect(transport.sent).toContainEqual({ type: "event", kind: "message_update", payload: {} });
 		await runtime.stop();
+	});
+	test("excludes passive SDK observers from live workflow-gate answer channels", async () => {
+		const transport = memoryTransport();
+		let closeConnection: ((connectionId: string) => void) | undefined;
+		let negotiateCapabilities: ((connectionId: string, capabilities: readonly string[]) => void) | undefined;
+		const hookedTransport: SessionSdkTransport = {
+			...transport,
+			onConnectionClose(handler) {
+				closeConnection = handler;
+				return () => {
+					if (closeConnection === handler) closeConnection = undefined;
+				};
+			},
+			onNegotiatedCapabilities(handler) {
+				negotiateCapabilities = handler;
+				return () => {
+					if (negotiateCapabilities === handler) negotiateCapabilities = undefined;
+				};
+			},
+		};
+		const runtime = new SessionSdkSessionRuntime({ transport: hookedTransport });
+		const availability: boolean[] = [];
+		const disposeListener = runtime.onConnectionStateChanged(() =>
+			availability.push(runtime.hasRemoteGateAnswerChannel()),
+		);
+		await runtime.start();
+		try {
+			if (!closeConnection || !negotiateCapabilities)
+				throw new Error("transport connection callbacks were not registered");
+			expect(runtime.hasRemoteGateAnswerChannel()).toBe(false);
+			negotiateCapabilities("passive-observer", [SESSION_HOST_OBSERVER_CAPABILITY]);
+			expect(runtime.hasRemoteGateAnswerChannel()).toBe(false);
+			negotiateCapabilities("polling-client", []);
+			expect(runtime.hasRemoteGateAnswerChannel()).toBe(false); // empty capabilities = passive client
+			negotiateCapabilities("gate-responder", ["gate_responder_v1"]);
+			expect(runtime.hasRemoteGateAnswerChannel()).toBe(true);
+			closeConnection("gate-responder");
+			expect(runtime.hasRemoteGateAnswerChannel()).toBe(false);
+			expect(availability).toEqual([false, false, false, true, false]);
+		} finally {
+			disposeListener();
+			await runtime.stop();
+		}
 	});
 	test("applies authoritative replay capabilities before live delivery when the native callback lags", async () => {
 		const replayResponse = Promise.withResolvers<SdkFrame>();
@@ -2623,6 +2752,153 @@ describe("SessionSdkSessionRuntime", () => {
 			expect(notices).toEqual([{ message: "Turn stopped by a remote operator.", type: "warning" }]);
 		} finally {
 			setBrokerRuntimeAbortCapabilityForTest(undefined);
+			await handlers.get("session_shutdown")?.({}, ctx);
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("SDK-only host enforces conditional terminal turn.abort turn and hold generation at admission", async () => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-conditional-abort-"));
+		const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+		const api = {
+			on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+				handlers.set(event, handler);
+			},
+			sendUserMessage: async (_content: string, options: { onPreflightAcceptCommit?: () => Promise<void> }) => {
+				await options?.onPreflightAcceptCommit?.();
+				await neverSettlingPromise();
+			},
+		} as unknown as ExtensionAPI;
+		const transport = memoryTransport();
+		const reconciliationStore = createReconciliationStore({
+			sessionFile: path.join(cwd, "session.json"),
+			sessionId: transport.sessionId,
+		});
+		const seamCalls: Array<{ handle: string; scope: string }> = [];
+		createTestRuntimeExtension(api, {
+			agentDir: cwd,
+			createTransport: async () => transport,
+			terminalAbortSeams: {
+				getReconciliationStore: () => reconciliationStore,
+				getTerminalTurnEpoch: () => 7,
+				getActivePromptHandle: () => "conditional-handle",
+				getActivePromptOwnerConnectionId: () => "client",
+				cancelPendingPreflightForTerminalAbort: () => {},
+				abortPromptAndWaitWithTerminal: async (handle, options) => {
+					seamCalls.push({ handle, scope: options.terminal?.scope ?? "none" });
+					return {
+						status: "settled",
+						terminalScope: { abortedAttemptEpoch: 7, lineageIdHash: "conditional-lineage" },
+					};
+				},
+			},
+		});
+		let sessionEventHandler: ((event: unknown) => void) | undefined;
+		const ctx = {
+			...extensionContext(transport.sessionId, cwd),
+			onSessionEvent: (handler: (event: unknown) => void) => {
+				sessionEventHandler = handler;
+				return () => {
+					if (sessionEventHandler === handler) sessionEventHandler = undefined;
+				};
+			},
+		} as unknown as ExtensionContext;
+		try {
+			await handlers.get("session_start")?.({}, ctx);
+			const waitForFrame = async (id: string) => {
+				const deadline = Date.now() + 15_000;
+				while (!transport.sent.some(frame => frame.id === id)) {
+					if (Date.now() > deadline) throw new Error(`Timed out waiting for control frame ${id}`);
+					await Bun.sleep(20);
+				}
+				return transport.sent.find(frame => frame.id === id) as {
+					ok?: boolean;
+					result?: Record<string, unknown>;
+					error?: Record<string, unknown>;
+				};
+			};
+			transport.feed("client", {
+				type: "control_request",
+				id: "conditional-prompt",
+				operation: "turn.prompt",
+				input: { text: "held turn", holdAwaitedJobs: true },
+			} as SdkFrame);
+			const promptFrame = await waitForFrame("conditional-prompt");
+			const expectedTurnId = promptFrame.result?.turnId;
+			expect(typeof expectedTurnId).toBe("string");
+			await handlers.get("agent_start")?.({ type: "agent_start" }, ctx);
+			sessionEventHandler?.({
+				type: "notice",
+				level: "info",
+				message: "Waiting for awaited jobs.",
+				source: "awaited-jobs-wait",
+			});
+			const abort = async (
+				id: string,
+				key: string,
+				input: { expectedTurnId?: string; expectedHoldGeneration?: number },
+			) => {
+				transport.feed("client", {
+					type: "control_request",
+					id,
+					operation: "turn.abort",
+					input: { mode: "terminal", scope: "owned", ...input },
+					idempotencyKey: key,
+				} as SdkFrame);
+				return await waitForFrame(id);
+			};
+			const mismatched = await abort("conditional-mismatch-turn", "conditional-key-turn", {
+				expectedTurnId: "different-turn",
+				expectedHoldGeneration: 1,
+			});
+			expect(mismatched).toMatchObject({
+				ok: true,
+				result: { turn: "no_effect", terminal: "terminal_no_effect" },
+			});
+			expect(seamCalls).toHaveLength(0);
+			const stopped = await abort("conditional-match", "conditional-key-match", {
+				expectedTurnId: expectedTurnId as string,
+				expectedHoldGeneration: 1,
+			});
+			expect(stopped).toMatchObject({
+				ok: true,
+				result: { turn: "stopped", ownedWork: "stopped" },
+			});
+			expect(seamCalls).toEqual([{ handle: "conditional-handle", scope: "owned" }]);
+			const replayed = await abort("conditional-replay", "conditional-key-match", {
+				expectedTurnId: expectedTurnId as string,
+				expectedHoldGeneration: 1,
+			});
+			expect(replayed).toMatchObject({
+				ok: true,
+				result: { turn: "stopped", ownedWork: "stopped" },
+			});
+			expect(seamCalls).toHaveLength(1);
+			sessionEventHandler?.({
+				type: "notice",
+				level: "info",
+				message: "Awaited job wait released.",
+				source: "awaited-jobs-resume",
+			});
+			const advanced = await abort("conditional-advanced", "conditional-key-advanced", {
+				expectedTurnId: expectedTurnId as string,
+				expectedHoldGeneration: 1,
+			});
+			expect(advanced).toMatchObject({
+				ok: true,
+				result: { turn: "no_effect", terminal: "terminal_no_effect" },
+			});
+			expect(seamCalls).toHaveLength(1);
+			const advancedReplay = await abort("conditional-advanced-replay", "conditional-key-advanced", {
+				expectedTurnId: expectedTurnId as string,
+				expectedHoldGeneration: 1,
+			});
+			expect(advancedReplay).toMatchObject({
+				ok: true,
+				result: { turn: "no_effect", terminal: "terminal_no_effect" },
+			});
+			expect(seamCalls).toHaveLength(1);
+		} finally {
 			await handlers.get("session_shutdown")?.({}, ctx);
 			await rm(cwd, { recursive: true, force: true });
 		}
@@ -5604,6 +5880,7 @@ async function invocationHarness(
 				  ) => Promise<ClientBridgePermissionOutcome>)
 				| undefined,
 		) => void;
+		setSdkHostTools?: (tools: readonly AgentTool[] | undefined) => void | Promise<void>;
 		sdkControl?: (operation: string, input: Record<string, unknown>) => Promise<unknown>;
 		/** The session's compaction, context clear and active-tool selection, as the control surface calls them. */
 		compact?: () => Promise<void>;
@@ -5744,6 +6021,7 @@ async function invocationHarness(
 			...(hooks.sdkControl ? ["sdkControl"] : []),
 		],
 		...(hooks.setSdkPermissionProvider ? { setSdkPermissionProvider: hooks.setSdkPermissionProvider } : {}),
+		...(hooks.setSdkHostTools ? { setSdkHostTools: hooks.setSdkHostTools } : {}),
 		...(hooks.sdkControl ? { sdkControl: hooks.sdkControl } : {}),
 		...(hooks.compact ? { compact: hooks.compact } : {}),
 		...(hooks.clearContext ? { clearContext: hooks.clearContext } : {}),
@@ -5974,6 +6252,177 @@ test("ordinary asks expose a public pending page and a settling session-bound an
 	} finally {
 		controller.abort();
 		closePendingAsks(sessionId);
+		await harness.stop();
+		await fsPromises.rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("host_tools reverse provider installs and removes tools through the SDK-only host", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "sdk-host-tools-"));
+	let installed: readonly AgentTool[] | undefined;
+	const harness = await invocationHarness("host-tools-session", cwd, {
+		setSdkHostTools: tools => {
+			installed = tools;
+		},
+	});
+	try {
+		const registration = await harness.requestOnSession("host-tools-session", {
+			type: "register_provider",
+			connectionId: "client",
+			capability: "host_tools",
+			definitions: [
+				{
+					name: "host_board",
+					description: "Read the host board.",
+					parameters: { type: "object", properties: { value: { type: "string" } } },
+				},
+			],
+		});
+		expect(registration).toMatchObject({ type: "register_provider_result" });
+		expect(installed?.map(tool => tool.name)).toEqual(["host_board"]);
+
+		const updates: unknown[] = [];
+		const execution = installed![0]!.execute("call-1", { value: "hello" } as never, undefined, update =>
+			updates.push(update),
+		);
+		const invoke = harness
+			.sent("host-tools-session")
+			.find(
+				frame =>
+					frame.type === "reverse_request" &&
+					(frame as { payload?: { method?: string } }).payload?.method === "invoke",
+			) as
+			| {
+					id: string;
+					leaseId: string;
+					payload?: { payload?: unknown };
+			  }
+			| undefined;
+		expect(invoke?.payload?.payload).toMatchObject({
+			toolCallId: "call-1",
+			toolName: "host_board",
+			arguments: { value: "hello" },
+		});
+		const progress = { content: [{ type: "text", text: "working" }] };
+		harness.sendToSession("host-tools-session", {
+			type: "reverse_update",
+			id: invoke!.id,
+			connectionId: "client",
+			leaseId: invoke!.leaseId,
+			update: progress,
+		});
+		for (let attempt = 0; attempt < 100 && updates.length === 0; attempt++) await Bun.sleep(1);
+		expect(updates).toEqual([progress]);
+		harness.sendToSession("host-tools-session", {
+			type: "reverse_response",
+			id: invoke!.id,
+			connectionId: "client",
+			leaseId: invoke!.leaseId,
+			ok: true,
+			result: { content: [{ type: "text", text: "board ok" }] },
+		});
+		await expect(execution).resolves.toEqual({ content: [{ type: "text", text: "board ok" }] });
+
+		harness.sendToSession("host-tools-session", {
+			type: "lease_release",
+			connectionId: "client",
+			leaseId: (registration as unknown as { leaseId: string }).leaseId,
+		});
+		await Promise.resolve();
+		expect(installed).toBeUndefined();
+	} finally {
+		await harness.stop();
+		await fsPromises.rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("SDK-only capability discovery tracks installed host_tools providers", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "sdk-host-tools-capabilities-"));
+	const harness = await invocationHarness("host-tools-capabilities", cwd, {
+		setSdkHostTools: () => {},
+	});
+	const hostToolsCapability = async (): Promise<boolean | undefined> => {
+		const frame = await harness.query("runtime.capabilities", {});
+		return (frame as unknown as { page?: { items?: Array<{ hostTools?: boolean }> } }).page?.items?.[0]?.hostTools;
+	};
+	try {
+		expect(await hostToolsCapability()).toBe(false);
+		const registration = await harness.requestOnSession("host-tools-capabilities", {
+			type: "register_provider",
+			connectionId: "client",
+			capability: "host_tools",
+			definitions: [
+				{
+					name: "host_board",
+					description: "Read the host board.",
+					parameters: { type: "object" },
+				},
+			],
+		});
+		expect(registration).toMatchObject({ type: "register_provider_result" });
+		expect(await hostToolsCapability()).toBe(true);
+		harness.sendToSession("host-tools-capabilities", {
+			type: "lease_release",
+			connectionId: "client",
+			leaseId: (registration as unknown as { leaseId: string }).leaseId,
+		});
+		for (let attempt = 0; attempt < 100 && (await hostToolsCapability()) !== false; attempt++) await Bun.sleep(1);
+		expect(await hostToolsCapability()).toBe(false);
+	} finally {
+		await harness.stop();
+		await fsPromises.rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("session_branch fences stale host_tools reconciliation from a replaced runtime", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "sdk-host-tools-branch-"));
+	const staleInstall = Promise.withResolvers<void>();
+	let installCalls = 0;
+	let installed: readonly AgentTool[] | undefined;
+	const removals: Array<readonly AgentTool[] | undefined> = [];
+	const harness = await invocationHarness("host-tools-branch", cwd, {
+		setSdkHostTools: async tools => {
+			if (tools !== undefined) {
+				installCalls += 1;
+				if (installCalls === 1) {
+					await staleInstall.promise;
+					return;
+				}
+				installed = tools;
+				return;
+			}
+			removals.push(tools);
+			installed = tools;
+		},
+	});
+	try {
+		void harness
+			.requestOnSession("host-tools-branch", {
+				type: "register_provider",
+				connectionId: "client",
+				capability: "host_tools",
+				definitions: [{ name: "host_old", description: "Old host tool.", parameters: { type: "object" } }],
+			})
+			.catch(() => undefined);
+		for (let attempt = 0; attempt < 200 && installCalls === 0; attempt++) await Bun.sleep(5);
+		expect(installCalls).toBe(1);
+
+		await harness.branch("host-tools-branch");
+		const successor = await harness.requestOnSession("host-tools-branch", {
+			type: "register_provider",
+			connectionId: "client",
+			capability: "host_tools",
+			definitions: [{ name: "host_new", description: "New host tool.", parameters: { type: "object" } }],
+		});
+		expect(successor).toMatchObject({ type: "register_provider_result" });
+		expect(installed?.map(tool => tool.name)).toEqual(["host_new"]);
+
+		staleInstall.resolve();
+		await Bun.sleep(20);
+		expect(installed?.map(tool => tool.name)).toEqual(["host_new"]);
+		expect(removals).toEqual([]);
+	} finally {
+		staleInstall.resolve();
 		await harness.stop();
 		await fsPromises.rm(cwd, { recursive: true, force: true });
 	}
@@ -7905,36 +8354,49 @@ function createInterceptorReconciliationStore(
 			const records = mutator(backing.records.map(record => ({ ...record })));
 			let transitionType: string | undefined;
 			for (const record of records as Array<{
+				kind?: string;
 				status?: string;
 				startedAt?: number;
 				terminalAt?: number;
 				commandId?: string;
 				pendingOutcome?: unknown;
 			}>) {
+				const previous = backing.records.find(candidate => candidate.commandId === record.commandId);
+				// A steer settlement write transition is observable so a test can fail it.
+				if (
+					record.kind === "steer" &&
+					record.status !== "dispatching" &&
+					(previous as { kind?: string; status?: string } | undefined)?.kind === "steer" &&
+					(previous as { kind?: string; status?: string } | undefined)?.status === "dispatching"
+				) {
+					transitionType = "steer_settle";
+					interceptor({ type: "steer_settle" });
+				}
 				// The intermediate durable state an agent_failed write produces:
 				// the reason is set but the row is not terminal yet. Tests choose how
 				// many consecutive writes fail before the recovery replay succeeds.
 				const identity = String(record?.commandId ?? "unknown");
 				const failureCount = failureCounts.get(identity) ?? 0;
-				if (record?.terminalAt === undefined && (record as { error?: unknown }).error !== undefined)
-					transitionType ??= "agent_failed";
-				if (
-					record?.terminalAt === undefined &&
-					(record as { error?: unknown }).error !== undefined &&
-					failureCount < agentFailedWriteFailures
-				) {
-					transitionType = "agent_failed";
-					failureCounts.set(identity, failureCount + 1);
-					interceptor({ type: "agent_failed" });
-					onDurableAttempt?.({
-						type: "agent_failed",
-						commandId: record?.commandId,
-						turnId: (record as { turnId?: string }).turnId,
-						outcome: "rejected",
-					});
-					throw Object.assign(new Error("injected persistence failure"), { code: "io_error" });
+				if (record.kind !== "steer") {
+					if (record?.terminalAt === undefined && (record as { error?: unknown }).error !== undefined)
+						transitionType ??= "agent_failed";
+					if (
+						record?.terminalAt === undefined &&
+						(record as { error?: unknown }).error !== undefined &&
+						failureCount < agentFailedWriteFailures
+					) {
+						transitionType = "agent_failed";
+						failureCounts.set(identity, failureCount + 1);
+						interceptor({ type: "agent_failed" });
+						onDurableAttempt?.({
+							type: "agent_failed",
+							commandId: record?.commandId,
+							turnId: (record as { turnId?: string }).turnId,
+							outcome: "rejected",
+						});
+						throw Object.assign(new Error("injected persistence failure"), { code: "io_error" });
+					}
 				}
-				const previous = backing.records.find(candidate => candidate.commandId === record.commandId);
 				if (record.startedAt !== undefined && previous?.startedAt === undefined) transitionType ??= "agent_start";
 				const previousPendingOutcome = (
 					previous as
@@ -8490,6 +8952,117 @@ test("SDK turn.steer preserves its expected run token and propagates a stale-run
 		expect(await harness.query("turn.steer_status", { clientRef })).toMatchObject({
 			ok: true,
 			result: { status: "rejected" },
+		});
+	} finally {
+		if (harness) await harness.stop();
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("SDK turn.steer settles an unwithdrawn refusal as uncertain and keeps a confirmed withdrawal rejected", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-turn-steer-uncertain-"));
+	const uncertainRef = "uncertain-steer-ref";
+	const withdrawnRef = "withdrawn-steer-ref";
+	const calls: Array<{ content: unknown; deliverAs?: string; expectedSdkRunToken?: string }> = [];
+	let harness: InvocationHarness | undefined;
+	try {
+		harness = await invocationHarness("steer-uncertain-settlement", cwd, {
+			sendUserMessage: async (content, options) => {
+				calls.push({
+					content,
+					deliverAs: options?.deliverAs,
+					expectedSdkRunToken: options?.expectedSdkRunToken,
+				});
+				if (content === "uncertain steer")
+					throw Object.assign(
+						new Error(
+							"The session changed after this message was queued. Check the conversation before sending it again.",
+						),
+						{ code: "delivery_uncertain" },
+					);
+				throw Object.assign(new Error("Prompt preflight was cancelled before execution."), { code: "busy" });
+			},
+		});
+
+		const uncertain = await harness.control("turn.steer", {
+			text: "uncertain steer",
+			expectedSdkRunToken: "active-command:active-turn",
+			clientRef: uncertainRef,
+		});
+		expect(uncertain).toMatchObject({
+			ok: true,
+			result: {
+				accepted: false,
+				status: "uncertain",
+				clientRef: uncertainRef,
+				error: { code: "delivery_uncertain" },
+			},
+		});
+		expect(await harness.query("turn.steer_status", { clientRef: uncertainRef })).toMatchObject({
+			ok: true,
+			result: { status: "uncertain", error: { code: "delivery_uncertain" } },
+		});
+		const replay = await harness.control("turn.steer", {
+			text: "uncertain steer",
+			expectedSdkRunToken: "active-command:active-turn",
+			clientRef: uncertainRef,
+		});
+		expect(replay).toMatchObject({
+			ok: true,
+			result: { accepted: false, status: "uncertain", clientRef: uncertainRef },
+		});
+		expect(calls).toHaveLength(1);
+
+		const withdrawn = await harness.control("turn.steer", {
+			text: "withdrawn steer",
+			expectedSdkRunToken: "active-command:active-turn",
+			clientRef: withdrawnRef,
+		});
+		expect(withdrawn).toMatchObject({ ok: false, error: { code: "busy" } });
+		expect(await harness.query("turn.steer_status", { clientRef: withdrawnRef })).toMatchObject({
+			ok: true,
+			result: { status: "rejected" },
+		});
+	} finally {
+		if (harness) await harness.stop();
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("SDK turn.steer preserves uncertainty when its settlement write fails after reservation", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-turn-steer-settle-failure-"));
+	let settleFailures = 0;
+	let harness: InvocationHarness | undefined;
+	try {
+		harness = await invocationHarness("steer-uncertain-settle-failure", cwd, {
+			sendUserMessage: async () => {
+				throw Object.assign(
+					new Error(
+						"The session changed after this message was queued. Check the conversation before sending it again.",
+					),
+					{ code: "delivery_uncertain" },
+				);
+			},
+			persistInterceptor: transition => {
+				if (transition.type !== "steer_settle") return;
+				settleFailures += 1;
+				if (settleFailures === 1)
+					throw Object.assign(new Error("injected persistence failure"), { code: "io_error" });
+			},
+		});
+
+		const result = await harness.control("turn.steer", {
+			text: "uncertain steer",
+			clientRef: "uncertain-settle-ref",
+		});
+		expect(result).toMatchObject({
+			ok: true,
+			result: { accepted: false, status: "uncertain", clientRef: "uncertain-settle-ref" },
+		});
+		expect(settleFailures).toBe(1);
+		expect(await harness.query("turn.steer_status", { clientRef: "uncertain-settle-ref" })).toMatchObject({
+			ok: true,
+			result: { status: "uncertain", error: { code: "delivery_uncertain" } },
 		});
 	} finally {
 		if (harness) await harness.stop();
@@ -12469,10 +13042,12 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 				sessionId: transport.sessionId,
 			});
 			let executionBlocked: { resolve: () => void } | undefined;
+			const preflightAccepted = Promise.withResolvers<void>();
 			const harness = await invocationHarness("abort-after-preflight-accept", cwd, {
 				sendUserMessage: async (_content, options) => {
 					// Accept the preflight (triggering durable write), then block on execution
 					await options?.onPreflightAcceptCommit?.();
+					preflightAccepted.resolve();
 					await new Promise<void>(resolve => {
 						executionBlocked = { resolve };
 					});
@@ -12491,8 +13066,8 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 			});
 			// Start the prompt (this triggers sendUserMessage which accepts the preflight)
 			void harness.control("turn.prompt", { text: "original" });
-			// Give the preflight time to be accepted and row persisted
-			await Bun.sleep(50);
+			// Wait for the durable acceptance to commit before aborting.
+			await preflightAccepted.promise;
 			// Abort while the preflight is accepted but execution hasn't started.
 			// The fix ensures preflightsCancelledByAbort tracks actual cancellations
 			// (the boolean return value from cancelPreflight), so the row settles as
@@ -12541,10 +13116,12 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 				sessionId: transport.sessionId,
 			});
 			let agentStartEmitted = false;
+			const preflightAccepted = Promise.withResolvers<void>();
 			const harness = await invocationHarness("abort-after-agent-start", cwd, {
 				sendUserMessage: async (_content, options) => {
 					// Accept the preflight (triggering durable write)
 					await options?.onPreflightAcceptCommit?.();
+					preflightAccepted.resolve();
 					// Wait for agent_start to be emitted
 					await new Promise<void>(resolve => {
 						const checkInterval = setInterval(() => {
@@ -12570,8 +13147,8 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 			});
 			// Start the prompt (this triggers sendUserMessage which accepts the preflight)
 			void harness.control("turn.prompt", { text: "original" });
-			// Give the preflight time to be accepted
-			await Bun.sleep(50);
+			// Wait for the durable acceptance to commit before emitting agent_start.
+			await preflightAccepted.promise;
 			// Emit agent_start to simulate execution starting
 			agentStartEmitted = true;
 			await harness.emit("agent_start");
@@ -12988,6 +13565,7 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 				createdAt: at,
 				acceptedAt: at,
 				status: "rejected" as const,
+				rejectionProvenance: "pre_send_refusal_v1" as const,
 				settledAt: at,
 				error: { code: "turn_not_active", message: "The expected run is not active." },
 			});
@@ -13311,6 +13889,47 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 			// renewed lease while their cumulative duration exceeds the original.
 			for (let i = 0; i < 3; i += 1) {
 				await harness.emit("tool_execution_start");
+				await Bun.sleep(800);
+			}
+			const midRun = await harness.query("turn.prompt_status", ids);
+			expect(midRun.result?.status).not.toBe("failed");
+			await harness.emit("agent_end", { messages: [{ role: "assistant", content: "completed" }] });
+			const final = await harness.query("turn.prompt_status", ids);
+			expect(final.result?.status).toBe("terminal_ok");
+			await harness.stop();
+		} finally {
+			await Bun.sleep(50);
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+	test("tool execution updates renew the prompt deadline", async () => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-renew-tool-update-"));
+		try {
+			const renewalSettings = {
+				get: (key: string) =>
+					key === "sdk.promptDeadlineMs" ? 2_000 : key === "sdk.promptMaxRuntimeMs" ? 60_000 : undefined,
+			} as unknown as Settings;
+			const harness = await invocationHarness("renew-tool-update", cwd, {
+				settings: renewalSettings,
+				sendUserMessage: async (_content, options) => {
+					await options?.onPreflightAcceptCommit?.();
+					await neverSettlingPromise();
+				},
+			});
+			const submitted = await harness.control("turn.prompt", { text: "long tool" });
+			expect(submitted.ok).toBe(true);
+			await harness.emit("agent_start");
+			const ids = { commandId: submitted.result?.commandId, turnId: submitted.result?.turnId };
+			// Progress updates past the initial 2s lease keep the prompt alive while
+			// their cumulative duration exceeds that original lease.
+			for (let i = 0; i < 3; i += 1) {
+				await harness.emit("tool_execution_update", {
+					type: "tool_execution_update",
+					toolCallId: "call-1",
+					toolName: "host_board",
+					args: {},
+					partialResult: { content: [{ type: "text", text: `chunk-${i}` }] },
+				});
 				await Bun.sleep(800);
 			}
 			const midRun = await harness.query("turn.prompt_status", ids);
@@ -14804,6 +15423,260 @@ test("SDK-only host cancels only the aborting requester's preflight while anothe
 	}
 });
 
+test("SDK-only host keeps pending preflights on a stale conditional abort in the early no-active path", async () => {
+	// Review thread P2: a stale conditional abort must return a definitive
+	// no_active_turn without cancelling a separate pending prompt preflight.
+	// The early no-active path previously cancelled requester preflights before
+	// checking expectedTurnId/expectedHoldGeneration, rejecting the prompt as
+	// busy. Matching conditional and unconditional aborts keep the cancellation.
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-conditional-preflight-idle-"));
+	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+	let promptStarts = 0;
+	let signalA: AbortSignal | undefined;
+	let signalB: AbortSignal | undefined;
+	const api = {
+		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+			handlers.set(event, handler);
+		},
+		sendUserMessage: async (
+			_content: unknown,
+			options: { preflightSignal?: AbortSignal; onPreflightAcceptCommit?: () => Promise<void> },
+		) => {
+			promptStarts += 1;
+			if (promptStarts === 1) {
+				signalA = options?.preflightSignal;
+				// Accept conn-a's prompt so its control request completes while its
+				// submission stays pending (the preflight callback remains live).
+				await options?.onPreflightAcceptCommit?.();
+			} else if (promptStarts === 2) {
+				// Conn-b's prompt stays in the preflight window (not accepted yet).
+				signalB = options?.preflightSignal;
+			}
+			await neverSettlingPromise();
+		},
+	} as unknown as ExtensionAPI;
+	const transport = memoryTransport();
+	const reconciliationStore = createReconciliationStore({
+		sessionFile: path.join(cwd, "session.json"),
+		sessionId: transport.sessionId,
+	});
+	createTestRuntimeExtension(api, {
+		agentDir: cwd,
+		createTransport: async () => transport,
+		terminalAbortSeams: {
+			getReconciliationStore: () => reconciliationStore,
+			getTerminalTurnEpoch: () => undefined,
+			getActivePromptHandle: () => undefined,
+			cancelPendingPreflightForTerminalAbort: () => {},
+			abortPromptAndWaitWithTerminal: async () => ({ status: "settled", terminalScope: {} }),
+		},
+	});
+	const ctx = extensionContext(transport.sessionId, cwd);
+	try {
+		await handlers.get("session_start")?.({}, ctx);
+		const waitResponse = async (id: string) => {
+			const deadline = Date.now() + 15_000;
+			while (!transport.sent.some(frame => frame.id === id && frame.type === "control_response")) {
+				if (Date.now() > deadline) throw new Error(`Timed out waiting for ${id}`);
+				await Bun.sleep(20);
+			}
+			return transport.sent.find(frame => frame.id === id) as {
+				ok?: boolean;
+				result?: Record<string, unknown>;
+				error?: Record<string, unknown>;
+			};
+		};
+		const waitPromptStarts = async () => {
+			const deadline = Date.now() + 15_000;
+			while (promptStarts < 2) {
+				if (Date.now() > deadline)
+					throw new Error(
+						`Timed out waiting for pending prompt preflights: ${promptStarts} ${JSON.stringify(transport.sent)}`,
+					);
+				await Bun.sleep(20);
+			}
+		};
+		transport.feed("conn-a", {
+			type: "control_request",
+			id: "pending-a",
+			operation: "turn.prompt",
+			input: { text: "a" },
+		} as SdkFrame);
+		expect(await waitResponse("pending-a")).toMatchObject({ ok: true });
+		transport.feed("conn-b", {
+			type: "control_request",
+			id: "pending-b",
+			operation: "turn.prompt",
+			input: { text: "b" },
+		} as SdkFrame);
+		await waitPromptStarts();
+		// Stale conditional abort (expectedTurnId mismatch) on the early
+		// no-active path: neither pending preflight may be rejected as busy.
+		transport.feed("conn-b", {
+			type: "control_request",
+			id: "stale-conditional-abort",
+			operation: "turn.abort",
+			input: { mode: "terminal", scope: "owned", expectedTurnId: "stale-turn" },
+			idempotencyKey: "stale-conditional-abort-key",
+		} as SdkFrame);
+		expect(await waitResponse("stale-conditional-abort")).toMatchObject({
+			ok: true,
+			result: { turn: "no_active_turn", terminal: "terminal_no_effect" },
+		});
+		await Bun.sleep(30);
+		expect(transport.sent.some(frame => frame.id === "pending-b" && frame.type === "control_response")).toBe(false);
+		expect(signalB?.aborted).toBe(false);
+		expect(signalA?.aborted).toBe(false);
+		// Matching conditional abort (expectedHoldGeneration 0 matches the
+		// default generation) still cancels the aborting requester's preflight.
+		transport.feed("conn-b", {
+			type: "control_request",
+			id: "matching-conditional-abort",
+			operation: "turn.abort",
+			input: { mode: "terminal", scope: "owned", expectedHoldGeneration: 0 },
+			idempotencyKey: "matching-conditional-abort-key",
+		} as SdkFrame);
+		expect(await waitResponse("matching-conditional-abort")).toMatchObject({
+			ok: true,
+			result: { turn: "no_active_turn", terminal: "terminal_no_effect" },
+		});
+		expect(await waitResponse("pending-b")).toMatchObject({ ok: false, error: { code: "busy" } });
+		await Bun.sleep(30);
+		expect(signalB?.aborted).toBe(true);
+		expect(signalA?.aborted).toBe(false);
+	} finally {
+		await handlers.get("session_shutdown")?.({}, ctx);
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("SDK-only host keeps pending preflights on a stale conditional abort in the non-owner path", async () => {
+	// Review thread P2: the non-owner early path also cancelled requester
+	// preflights before checking the conditional identity. A stale conditional
+	// abort must finalize and return no_active_turn without cancelling pending
+	// prompts; an unconditional abort preserves the existing cancellation.
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-conditional-preflight-owner-"));
+	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+	let promptStarts = 0;
+	let signalA: AbortSignal | undefined;
+	let signalB: AbortSignal | undefined;
+	const api = {
+		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+			handlers.set(event, handler);
+		},
+		sendUserMessage: async (
+			_content: unknown,
+			options: { preflightSignal?: AbortSignal; onPreflightAcceptCommit?: () => Promise<void> },
+		) => {
+			promptStarts += 1;
+			if (promptStarts === 1) {
+				signalA = options?.preflightSignal;
+				// Accept conn-a's prompt so its control request completes while its
+				// submission stays pending (the preflight callback remains live).
+				await options?.onPreflightAcceptCommit?.();
+			} else if (promptStarts === 2) {
+				// Conn-b's prompt stays in the preflight window (not accepted yet).
+				signalB = options?.preflightSignal;
+			}
+			await neverSettlingPromise();
+		},
+	} as unknown as ExtensionAPI;
+	const transport = memoryTransport();
+	const reconciliationStore = createReconciliationStore({
+		sessionFile: path.join(cwd, "session.json"),
+		sessionId: transport.sessionId,
+	});
+	createTestRuntimeExtension(api, {
+		agentDir: cwd,
+		createTransport: async () => transport,
+		terminalAbortSeams: {
+			getReconciliationStore: () => reconciliationStore,
+			getTerminalTurnEpoch: () => 7,
+			getActivePromptHandle: () => "active-handle",
+			getActivePromptOwnerConnectionId: () => "conn-a",
+			cancelPendingPreflightForTerminalAbort: () => {},
+			abortPromptAndWaitWithTerminal: async () => ({ status: "settled", terminalScope: {} }),
+		},
+	});
+	const ctx = extensionContext(transport.sessionId, cwd);
+	try {
+		await handlers.get("session_start")?.({}, ctx);
+		const waitResponse = async (id: string) => {
+			const deadline = Date.now() + 15_000;
+			while (!transport.sent.some(frame => frame.id === id && frame.type === "control_response")) {
+				if (Date.now() > deadline) throw new Error(`Timed out waiting for ${id}`);
+				await Bun.sleep(20);
+			}
+			return transport.sent.find(frame => frame.id === id) as {
+				ok?: boolean;
+				result?: Record<string, unknown>;
+				error?: Record<string, unknown>;
+			};
+		};
+		const waitPromptStarts = async () => {
+			const deadline = Date.now() + 15_000;
+			while (promptStarts < 2) {
+				if (Date.now() > deadline)
+					throw new Error(
+						`Timed out waiting for pending prompt preflights: ${promptStarts} ${JSON.stringify(transport.sent)}`,
+					);
+				await Bun.sleep(20);
+			}
+		};
+		transport.feed("conn-a", {
+			type: "control_request",
+			id: "pending-a",
+			operation: "turn.prompt",
+			input: { text: "a" },
+		} as SdkFrame);
+		expect(await waitResponse("pending-a")).toMatchObject({ ok: true });
+		transport.feed("conn-b", {
+			type: "control_request",
+			id: "pending-b",
+			operation: "turn.prompt",
+			input: { text: "b" },
+		} as SdkFrame);
+		await waitPromptStarts();
+		// Stale conditional abort (expectedHoldGeneration mismatch) on the
+		// non-owner path: neither pending preflight may be rejected as busy.
+		transport.feed("conn-b", {
+			type: "control_request",
+			id: "stale-owner-conditional-abort",
+			operation: "turn.abort",
+			input: { mode: "terminal", scope: "owned", expectedHoldGeneration: 1 },
+			idempotencyKey: "stale-owner-conditional-abort-key",
+		} as SdkFrame);
+		expect(await waitResponse("stale-owner-conditional-abort")).toMatchObject({
+			ok: true,
+			result: { turn: "no_active_turn", terminal: "terminal_no_effect" },
+		});
+		await Bun.sleep(30);
+		expect(transport.sent.some(frame => frame.id === "pending-b" && frame.type === "control_response")).toBe(false);
+		expect(signalB?.aborted).toBe(false);
+		expect(signalA?.aborted).toBe(false);
+		// Unconditional abort preserves current cancellation of the aborting
+		// requester's own preflight while the other connection stays pending.
+		transport.feed("conn-b", {
+			type: "control_request",
+			id: "unconditional-owner-abort",
+			operation: "turn.abort",
+			input: { mode: "terminal", scope: "owned" },
+			idempotencyKey: "unconditional-owner-abort-key",
+		} as SdkFrame);
+		expect(await waitResponse("unconditional-owner-abort")).toMatchObject({
+			ok: true,
+			result: { turn: "no_active_turn", terminal: "terminal_no_effect" },
+		});
+		expect(await waitResponse("pending-b")).toMatchObject({ ok: false, error: { code: "busy" } });
+		await Bun.sleep(30);
+		expect(signalB?.aborted).toBe(true);
+		expect(signalA?.aborted).toBe(false);
+	} finally {
+		await handlers.get("session_shutdown")?.({}, ctx);
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
 test("SDK-only host keeps the idle-submitted prompt's owner when isIdle flips during the accept window", async () => {
 	// Review thread P1: the production AgentSession begins its in-flight
 	// bookkeeping BEFORE the preflight acceptance callback, so re-reading
@@ -15885,4 +16758,70 @@ describe("gateway prompt lifecycle attribution across host-initiated runs", () =
 			await rm(cwd, { recursive: true, force: true });
 		}
 	});
+});
+
+test("execution-approval gates reject both workflow.plan_approve and unverified gate_answer", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-execution-gate-alias-"));
+	const pending = new Map<string, ReturnType<typeof Promise.withResolvers<Record<string, unknown>>>>();
+	const transport = memoryTransport(frame => {
+		if (frame.type === "control_response" && typeof frame.id === "string") {
+			pending.get(frame.id)?.resolve(frame);
+			pending.delete(frame.id);
+		}
+	});
+	const emitter = new BrokerWorkflowGateEmitter(transport.sessionId, new FileGateStore(path.join(cwd, "gates.json")));
+	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+	const api = {
+		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+			handlers.set(event, handler);
+		},
+		sendUserMessage: async () => {},
+	} as unknown as ExtensionAPI;
+	const ctx: ExtensionContext = { ...extensionContext(transport.sessionId, cwd), workflowGate: emitter };
+	const gateEmitted = Promise.withResolvers<string>();
+	const continuation = emitter.emitGate({
+		stage: "ralplan",
+		kind: "approval",
+		schema: { type: "string", enum: ["approve"] },
+	});
+	void continuation.catch(() => {});
+	try {
+		createSdkSessionRuntimeExtension(api, {
+			agentDir: cwd,
+			createTransport: async () => transport,
+			ensureBrokerImpl: async () => testBrokerDiscovery,
+		});
+		await handlers.get("session_start")!({}, ctx);
+		emitter.onGateEmitted!(gate => gateEmitted.resolve(gate.gate_id));
+		const gateId = await gateEmitted.promise;
+		const ask = async (id: string, operation: "workflow.gate_answer" | "workflow.plan_approve", input: unknown) => {
+			const response = Promise.withResolvers<Record<string, unknown>>();
+			pending.set(id, response);
+			transport.feed("client", {
+				type: "control_request",
+				id,
+				operation,
+				input,
+			} as SdkFrame);
+			return await response.promise;
+		};
+		expect(
+			await ask("plan-approve", "workflow.plan_approve", {
+				id: gateId,
+				choice: "approve",
+				expectedSessionId: transport.sessionId,
+			}),
+		).toMatchObject({ ok: false, error: { code: "operation_prohibited" } });
+		expect(
+			await ask("gate-answer", "workflow.gate_answer", {
+				id: gateId,
+				response: "approve",
+				expectedSessionId: transport.sessionId,
+			}),
+		).toMatchObject({ ok: false, error: { code: "operation_prohibited" } });
+	} finally {
+		emitter.fence();
+		await handlers.get("session_shutdown")?.({}, ctx);
+		await rm(cwd, { recursive: true, force: true });
+	}
 });

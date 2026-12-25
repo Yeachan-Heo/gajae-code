@@ -6,8 +6,14 @@ import { describe, expect, it, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import {
+	copyProviderResolvedToolCall,
+	isProviderResolvedToolCall,
+	kProviderResolvedToolCall,
+	type ProviderResolvedCarrier,
+} from "@gajae-code/ai/utils/block-symbols";
 import { createSecretObfuscator, loadSecrets } from "../src/secrets";
-import { deobfuscateSessionContext, SecretObfuscator } from "../src/secrets/obfuscator";
+import { deobfuscateSessionContext, obfuscateMessages, SecretObfuscator } from "../src/secrets/obfuscator";
 import { compileSecretRegex } from "../src/secrets/regex";
 import {
 	associateSessionMessageEntryId,
@@ -94,6 +100,45 @@ describe("SecretObfuscator regex behavior", () => {
 			cmd: original.cmd,
 			status: original.status,
 		});
+	});
+
+	it("preserves provider-resolved markers on deobfuscated nested objects without marking local objects", () => {
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: "secret-value" }]);
+		const placeholder = obfuscator.obfuscate("secret-value");
+		expect(placeholder).not.toBe("secret-value");
+
+		const source: ProviderResolvedCarrier = { [kProviderResolvedToolCall]: true };
+		const providerCall = {
+			type: "toolCall",
+			id: "provider-call",
+			arguments: { token: placeholder },
+		};
+		copyProviderResolvedToolCall(providerCall, source);
+		const localCall = {
+			type: "toolCall",
+			id: "local-call",
+			arguments: { token: placeholder },
+		};
+		const payload = {
+			messages: [{ role: "assistant", content: [providerCall, localCall] }],
+		};
+
+		const deobfuscated = obfuscator.deobfuscateObject(payload);
+		const [providerBlock, localBlock] = deobfuscated.messages[0]!.content;
+
+		expect(providerBlock).toMatchObject({
+			type: "toolCall",
+			id: "provider-call",
+			arguments: { token: "secret-value" },
+		});
+		expect(isProviderResolvedToolCall(providerBlock)).toBe(true);
+		expect(localBlock).toEqual({
+			type: "toolCall",
+			id: "local-call",
+			arguments: { token: "secret-value" },
+		});
+		expect(isProviderResolvedToolCall(localBlock)).toBe(false);
+		expect(Object.getOwnPropertySymbols(localBlock)).toEqual([]);
 	});
 });
 
@@ -238,6 +283,96 @@ describe("deobfuscateSessionContext", () => {
 		expect(resultMessage.content).toBe("secret");
 		expect(getSessionMessageEntryId(resultMessage)).toBe("entry-2");
 		expect(getSessionMessageViewportAnchorId(resultMessage)).toBe("live-anchor-2");
+	});
+
+	it("keeps opaque signed compaction payloads out of session deobfuscation", () => {
+		const secret = "signed-block-secret-value";
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }], TEST_KEY);
+		const placeholder = obfuscator.obfuscate(secret);
+		const providerPayload = {
+			type: "anthropicCompaction" as const,
+			provider: "anthropic",
+			block: {
+				type: "compaction" as const,
+				content: `Summary keeps ${placeholder}`,
+				signature: "opaque-signature",
+			},
+		};
+		const message = {
+			role: "user" as const,
+			content: `Displayed summary keeps ${placeholder}`,
+			providerPayload,
+			timestamp: 1,
+		};
+		const context: SessionContext = {
+			messages: [message],
+			thinkingLevel: "off",
+			models: {},
+			configuredModelChains: {},
+			injectedTtsrRules: [],
+			ttsrMessageCount: 0,
+			selectedMCPToolNames: [],
+			hasPersistedMCPToolSelection: false,
+			mode: "none",
+		};
+
+		const result = deobfuscateSessionContext(context, obfuscator);
+		const resultMessage = result.messages[0];
+		if (resultMessage.role !== "user") throw new Error(`Expected user message, got ${resultMessage.role}`);
+		expect(resultMessage.content).toBe(`Displayed summary keeps ${secret}`);
+		expect(resultMessage.providerPayload).toEqual(providerPayload);
+		expect(JSON.stringify(resultMessage.providerPayload)).not.toContain(secret);
+		expect(JSON.stringify(resultMessage.providerPayload)).toContain(placeholder);
+	});
+
+	it("drops signed compaction replay when an active secret is inside the persisted block", () => {
+		const secret = "newly-configured-secret-value";
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }], TEST_KEY);
+		const block = {
+			type: "compaction" as const,
+			content: `Persisted summary keeps ${secret}`,
+			signature: "opaque-signature",
+		};
+		const providerPayload = {
+			type: "anthropicCompaction" as const,
+			provider: "anthropic",
+			endpoint: "https://api.anthropic.com",
+			block,
+		};
+		const message = {
+			role: "user" as const,
+			content: `Displayed summary keeps ${secret}`,
+			providerPayload,
+			timestamp: 1,
+		};
+
+		const result = obfuscateMessages(obfuscator, [message]);
+		const resultMessage = result[0];
+		if (resultMessage.role !== "user") throw new Error(`Expected user message, got ${resultMessage.role}`);
+		expect(resultMessage.providerPayload).toBeUndefined();
+		expect(JSON.stringify(resultMessage)).not.toContain(secret);
+		expect(JSON.stringify(resultMessage)).toMatch(/#GJC1_[A-Za-z0-9_-]{22}#/);
+	});
+
+	it("keeps signed compaction replay when the block holds no active secret", () => {
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: "some-other-secret" }], TEST_KEY);
+		const providerPayload = {
+			type: "anthropicCompaction" as const,
+			provider: "anthropic",
+			endpoint: "https://api.anthropic.com",
+			block: { type: "compaction" as const, content: "Clean summary.", signature: "opaque-signature" },
+		};
+		const message = {
+			role: "user" as const,
+			content: "Clean summary.",
+			providerPayload,
+			timestamp: 1,
+		};
+
+		const [result] = obfuscateMessages(obfuscator, [message]);
+		expect(result).toBe(message);
+		if (result.role !== "user") throw new Error("Expected user message");
+		expect(result.providerPayload).toEqual(providerPayload);
 	});
 });
 

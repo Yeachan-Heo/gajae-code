@@ -30,6 +30,7 @@ import {
 } from "@gajae-code/coding-agent/exec/bash-shell-supervisor";
 import { IsolatedShell } from "@gajae-code/coding-agent/exec/isolated-shell";
 import { DEFAULT_MAX_BYTES } from "@gajae-code/coding-agent/session/streaming-output";
+import * as confineSandbox from "@gajae-code/coding-agent/tools/confine-sandbox";
 import * as shellSnapshot from "@gajae-code/coding-agent/utils/shell-snapshot";
 import type { Shell } from "@gajae-code/natives";
 import * as piNatives from "@gajae-code/natives";
@@ -661,6 +662,23 @@ describe("executeBash", () => {
 		const result = await executeBash("kill -STOP $$", { cwd: tempDir, oneShot: true, timeout: 1_000 });
 		expect(result).toMatchObject({ exitCode: undefined, cancelled: true });
 		expect(Date.now() - startedAt).toBeLessThan(5_000);
+	});
+
+	it("lets the guardian exit on its own after a graceful close", async () => {
+		if (process.platform === "win32") return;
+		const spawn = vi.spyOn(childProcess, "spawn");
+		const shell = new IsolatedShell();
+		const guardian = spawn.mock.results[0]?.value as childProcess.ChildProcess;
+		const exited = Promise.withResolvers<{ code: number | null; signal: NodeJS.Signals | null }>();
+		guardian.once("exit", (code, signal) => exited.resolve({ code, signal }));
+		try {
+			const result = await shell.run({ command: "true", cwd: tempDir, timeoutMs: 5_000 });
+			expect(result.exitCode).toBe(0);
+		} finally {
+			await shell.close();
+		}
+		// close() SIGKILLs a guardian that outlives its grace period.
+		expect(await exited.promise).toEqual({ code: 0, signal: null });
 	});
 
 	it("force-kills the owned group when the guardian is stopped", async () => {
@@ -2313,6 +2331,88 @@ describe("executeBash", () => {
 			sessionKey: "disabled-snapshot-test",
 		});
 		expect(result.output.trim()).toBe("unset");
+	});
+
+	it("never creates a shell snapshot for a sandboxed confined call", async () => {
+		if (process.platform === "win32") return;
+		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
+			shell: "/bin/bash",
+			args: ["-c"],
+			env: { PATH: Bun.env.PATH ?? "", HOME: tempDir },
+			prefix: undefined,
+		});
+		const snapshotSpy = vi
+			.spyOn(shellSnapshot, "getOrCreateSnapshot")
+			.mockResolvedValue(path.join(tempDir, "snapshot.sh"));
+		const sandboxSpy = vi.spyOn(confineSandbox, "sandboxedShellCommand").mockReturnValue("printf sandboxed");
+		const snapshotPaths: Array<string | undefined> = [];
+		setShellFactoryForTests(options => {
+			snapshotPaths.push(options?.snapshotPath);
+			return {
+				run: async () => ({ exitCode: 0, cancelled: false, timedOut: false }),
+				abort: async () => undefined,
+				close: async () => undefined,
+			};
+		});
+
+		const result = await executeBash("printf original", {
+			cwd: tempDir,
+			timeout: 5000,
+			sandboxRoot: tempDir,
+			oneShot: true,
+		});
+		expect(result.exitCode).toBe(0);
+		expect(sandboxSpy).toHaveBeenCalledWith("printf original", tempDir, expect.any(Object), undefined);
+		expect(snapshotSpy).not.toHaveBeenCalled();
+		expect(snapshotPaths).toEqual([undefined]);
+	});
+
+	it("forwards confineNetworkMode to the sandbox command builder", async () => {
+		if (process.platform === "win32") return;
+		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
+			shell: "/bin/bash",
+			args: ["-c"],
+			env: { PATH: Bun.env.PATH ?? "", HOME: tempDir },
+			prefix: undefined,
+		});
+		const sandboxSpy = vi.spyOn(confineSandbox, "sandboxedShellCommand").mockReturnValue("printf sandboxed");
+		setShellFactoryForTests(() => ({
+			run: async () => ({ exitCode: 0, cancelled: false, timedOut: false }),
+			abort: async () => undefined,
+			close: async () => undefined,
+		}));
+
+		await executeBash("printf original", {
+			cwd: tempDir,
+			timeout: 5000,
+			sandboxRoot: tempDir,
+			confineNetworkMode: "internet",
+			oneShot: true,
+		});
+		expect(sandboxSpy).toHaveBeenCalledWith("printf original", tempDir, expect.any(Object), "internet");
+	});
+
+	it("validates sandbox availability before any unconfined shell startup work", async () => {
+		if (process.platform === "win32") return;
+		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
+			shell: "/bin/bash",
+			args: ["-c"],
+			env: { PATH: Bun.env.PATH ?? "", HOME: tempDir },
+			prefix: undefined,
+		});
+		const snapshotSpy = vi.spyOn(shellSnapshot, "getOrCreateSnapshot");
+		const sandboxError = new Error("confined sandbox unavailable");
+		vi.spyOn(confineSandbox, "sandboxedShellCommand").mockImplementation(() => {
+			throw sandboxError;
+		});
+		const shellFactory = vi.fn();
+		setShellFactoryForTests(shellFactory as never);
+
+		await expect(executeBash("printf original", { cwd: tempDir, timeout: 5000, sandboxRoot: tempDir })).rejects.toBe(
+			sandboxError,
+		);
+		expect(snapshotSpy).not.toHaveBeenCalled();
+		expect(shellFactory).not.toHaveBeenCalled();
 	});
 
 	it("sources large bash functions without base64 eval wrappers", async () => {

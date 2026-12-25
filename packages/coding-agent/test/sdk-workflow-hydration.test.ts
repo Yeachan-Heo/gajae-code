@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getBundledModel } from "@gajae-code/ai";
+import { runNativeStateCommand } from "@gajae-code/coding-agent/gjc-runtime/state-runtime";
 import { createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { Settings } from "../src/config/settings";
 import { ensureWorkflowSkillActivationState } from "../src/hooks/skill-state";
@@ -107,6 +108,99 @@ test("confirmed empty restoration adds no hydration or terminal reads on ordinar
 	await ordinaryTurn(current);
 	expect(stateRead).not.toHaveBeenCalled();
 	expect(terminalRefresh).not.toHaveBeenCalled();
+}, 30_000);
+
+test("ordinary turn does not rehydrate a known durable workflow when restart cleanup is unchanged", async () => {
+	const stateRead = vi.spyOn(activeState, "readVisibleSkillActiveStateWithStatus");
+	const current = await resumeSession("deep-interview");
+	expect(current.getEffectiveActiveWorkflowSkillState()).toEqual({
+		skill: "deep-interview",
+		sessionId: current.sessionId,
+	});
+	stateRead.mockClear();
+	let readsBeforeRun = -1;
+	const prompt = vi.spyOn(current.agent, "prompt").mockImplementation(async () => {
+		readsBeforeRun = stateRead.mock.calls.length;
+		const message = createAssistantMessage("Recorded.");
+		current.agent.emitExternalEvent({ type: "turn_start" });
+		current.agent.emitExternalEvent({ type: "message_end", message });
+		current.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
+	});
+	try {
+		await current.prompt("Continue the current work.");
+		await current.waitForIdle();
+	} finally {
+		prompt.mockRestore();
+	}
+	expect(readsBeforeRun).toBe(0);
+}, 30_000);
+
+for (const scenario of ["deactivated", "replaced"] as const) {
+	test(`ordinary turn refreshes an externally ${scenario} durable workflow before agent.prompt`, async () => {
+		const stateRead = vi.spyOn(activeState, "readVisibleSkillActiveStateWithStatus");
+		const current = await resumeSession("deep-interview");
+		const cwd = current.sessionManager.getCwd();
+		const sessionId = current.sessionId;
+		expect(current.getEffectiveActiveWorkflowSkillState()).toEqual({ skill: "deep-interview", sessionId });
+		stateRead.mockClear();
+		await activeState.syncSkillActiveState({
+			cwd,
+			skill: "deep-interview",
+			sessionId,
+			active: false,
+		});
+		if (scenario === "replaced") {
+			await ensureWorkflowSkillActivationState({ cwd, skill: "ralplan", sessionId });
+		}
+		let observed: { skill: string; sessionId: string } | undefined;
+		let readsAtPrompt = -1;
+		const prompt = vi.spyOn(current.agent, "prompt").mockImplementation(async () => {
+			observed = current.getEffectiveActiveWorkflowSkillState();
+			readsAtPrompt = stateRead.mock.calls.length;
+			const message = createAssistantMessage("Recorded.");
+			current.agent.emitExternalEvent({ type: "turn_start" });
+			current.agent.emitExternalEvent({ type: "message_end", message });
+			current.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
+		});
+		try {
+			await current.prompt("Continue the current work.");
+			await current.waitForIdle();
+		} finally {
+			prompt.mockRestore();
+		}
+		expect(readsAtPrompt).toBeGreaterThan(0);
+		expect(observed).toEqual(scenario === "deactivated" ? undefined : { skill: "ralplan", sessionId });
+	}, 30_000);
+}
+
+test("confirmed empty hydration revalidates durable state after a same-session workflow write", async () => {
+	const stateRead = vi.spyOn(activeState, "readVisibleSkillActiveStateWithStatus");
+	const current = await resumeSession();
+	await expect(stateRead.mock.results.at(-1)?.value).resolves.toEqual({ status: "absent", state: null });
+	stateRead.mockClear();
+	await ordinaryTurn(current);
+	expect(stateRead).not.toHaveBeenCalled();
+	const written = await runNativeStateCommand(
+		[
+			"write",
+			"--mode",
+			"deep-interview",
+			"--session-id",
+			current.sessionId,
+			"--input",
+			JSON.stringify({ active: true, current_phase: "interviewing" }),
+			"--json",
+		],
+		current.sessionManager.getCwd(),
+	);
+	expect(written.status, written.stderr).toBe(0);
+	await ordinaryTurn(current);
+	expect(stateRead).toHaveBeenCalled();
+	expect(current.getEffectiveActiveWorkflowSkillState()).toEqual({
+		skill: "deep-interview",
+		sessionId: current.sessionId,
+	});
+	expect(current.getActiveToolNames()).toContain("ask");
 }, 30_000);
 
 test("failed hydration confirmed empty stops retrying and does not resurrect a cleared workflow", async () => {

@@ -9,6 +9,7 @@ import type {
 	ToolCall,
 } from "@gajae-code/ai/core";
 import { carryThinkingPrefixInvalidated } from "@gajae-code/ai/core";
+import { copyProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import {
 	getSessionMessageEntryId,
 	type SessionContext,
@@ -434,10 +435,32 @@ export function obfuscateMessages(obfuscator: SecretObfuscator, messages: Messag
 
 function obfuscateOutboundMessage(obfuscator: SecretObfuscator, msg: Message): Message {
 	const content = obfuscateMessageContent(obfuscator, msg);
-	if (content === msg.content) return msg;
-	const copy = { ...msg, content } as typeof msg;
-	carryThinkingPrefixInvalidated(msg, copy);
-	return copy;
+	const dropSignedCompactionReplay = signedCompactionReplayContainsSecret(obfuscator, msg);
+	if (content === msg.content && !dropSignedCompactionReplay) return msg;
+	const copy = { ...msg, content } as typeof msg & { providerPayload?: unknown };
+	if (dropSignedCompactionReplay) delete copy.providerPayload;
+	carryThinkingPrefixInvalidated(msg, copy as typeof msg);
+	return copy as typeof msg;
+}
+
+/**
+ * A persisted signed compaction block cannot be edited without invalidating its
+ * signature, so if an active secret appears inside it the block must not be
+ * replayed; dropping the payload sends the obfuscated readable summary instead.
+ */
+function signedCompactionReplayContainsSecret(obfuscator: SecretObfuscator, msg: Message): boolean {
+	const payload = (msg as { providerPayload?: { type?: unknown; block?: unknown } }).providerPayload;
+	if (payload?.type !== "anthropicCompaction") return false;
+	return containsSecretValue(obfuscator, payload.block);
+}
+
+function containsSecretValue(obfuscator: SecretObfuscator, value: unknown): boolean {
+	if (typeof value === "string") return obfuscator.obfuscate(value) !== value;
+	if (Array.isArray(value)) return value.some(item => containsSecretValue(obfuscator, item));
+	if (value !== null && typeof value === "object") {
+		return Object.values(value as Record<string, unknown>).some(item => containsSecretValue(obfuscator, item));
+	}
+	return false;
 }
 
 function obfuscateMessageContent(obfuscator: SecretObfuscator, msg: Message): Message["content"] {
@@ -509,6 +532,18 @@ function escapeRegex(value: string): string {
 const RESTART_SEED_TYPE: typeof import("../fresh-audit/evidence").FRESH_AUDIT_RESTART_MESSAGE_TYPE =
 	"fresh-audit-restart";
 
+function isOpaqueSignedAnthropicCompactionPayload(record: Record<string, unknown>): boolean {
+	if (record.type !== "anthropicCompaction") return false;
+	const block = record.block;
+	if (block === null || typeof block !== "object" || Array.isArray(block)) return false;
+	const candidate = block as Record<string, unknown>;
+	return (
+		candidate.type === "compaction" &&
+		typeof candidate.signature === "string" &&
+		candidate.signature.trim().length > 0
+	);
+}
+
 /** Deep-walk an object, transforming all string values. */
 function deepWalkStrings<T>(obj: T, transform: (s: string) => string): T {
 	if (typeof obj === "string") {
@@ -525,6 +560,11 @@ function deepWalkStrings<T>(obj: T, transform: (s: string) => string): T {
 	}
 	if (obj !== null && typeof obj === "object") {
 		const record = obj as Record<string, unknown>;
+		// The signed compaction block is opaque and its signature covers its exact bytes.
+		// Deobfuscating a masked placeholder inside it would send the raw secret when replayed.
+		if (isOpaqueSignedAnthropicCompactionPayload(record)) {
+			return obj;
+		}
 		// A projected seed was authorized in this exact masked form. File/tool data that
 		// happens to contain the same role and type has no session message identity.
 		if (
@@ -542,7 +582,11 @@ function deepWalkStrings<T>(obj: T, transform: (s: string) => string): T {
 			if (transformed !== value) changed = true;
 			result[key] = transformed;
 		}
-		return (changed ? result : obj) as T;
+		if (changed) {
+			copyProviderResolvedToolCall(result, record);
+			return result as T;
+		}
+		return obj;
 	}
 	return obj;
 }

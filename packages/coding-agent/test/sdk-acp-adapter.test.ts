@@ -91,8 +91,18 @@ type RouterHarness = {
 	setCurrent: (current: boolean) => void;
 };
 
-function createRouterHarness(options: { send?: (frame: Record<string, unknown>) => unknown } = {}): RouterHarness {
+function createRouterHarness(
+	options: {
+		send?: (frame: Record<string, unknown>) => unknown;
+		/** Overrides the register_provider result, e.g. to hold a later provider pending. */
+		registerProvider?: (frame: Record<string, unknown>) => Promise<{ leaseId: string } | undefined> | undefined;
+		/** Overrides a session control response, e.g. to exercise remote error projection. */
+		controlResponse?: (frame: Record<string, unknown>) => unknown;
+	} = {},
+): RouterHarness {
 	let current = true;
+	const registerProvider = options.registerProvider;
+	const controlResponse = options.controlResponse;
 	let nextLease = 0;
 	const requests: Record<string, unknown>[] = [];
 	const requestOptions: ({ timeoutMs?: number } | undefined)[] = [];
@@ -121,13 +131,18 @@ function createRouterHarness(options: { send?: (frame: Record<string, unknown>) 
 		) => {
 			requests.push(frame);
 			requestOptions.push(options);
-			if (frame.type === "register_provider")
+			if (frame.type === "register_provider") {
+				const overridden = await registerProvider?.(frame);
+				if (overridden) return { ok: true, result: overridden };
 				return {
 					ok: true,
 					result: {
 						leaseId: typeof frame.expectedLeaseId === "string" ? frame.expectedLeaseId : `lease-${++nextLease}`,
 					},
 				};
+			}
+			const overriddenControl = controlResponse?.(frame);
+			if (overriddenControl !== undefined) return overriddenControl;
 			return { ok: true, result: { accepted: true } };
 		},
 	};
@@ -243,6 +258,64 @@ test("provider activation stays fail-closed until startup origin authorizes it",
 		await adapter.ensureProviders();
 		expect(harness.requests.filter(frame => frame.type === "register_provider")).toHaveLength(1);
 	} finally {
+		await adapter.close();
+	}
+});
+
+test("an acknowledged capability admits reverse requests while a later provider registration is pending (#8621)", async () => {
+	// ACP registers configured providers sequentially but publishes each capability
+	// as soon as its registration is acknowledged. With host_tools ahead of a
+	// provider whose registration is still pending, AgentSession can already select
+	// a host tool. Gating admission on batch-wide activation dropped that valid
+	// reverse request without forwarding or replying, so the model turn never settled.
+	const blocked = Promise.withResolvers<void>();
+	const harness = createRouterHarness({
+		registerProvider: async frame => {
+			if (frame.capability !== "ui") return undefined;
+			await blocked.promise;
+			return { leaseId: "lease-ui" };
+		},
+	});
+	const adapter = new AcpSdkAdapter({
+		router: harness.router as never,
+		attachment: harness.attachment,
+		sessionId: harness.attachment.sessionId,
+		providers: [
+			{ capability: "host_tools", definitions: [{ name: "lookup", description: "lookup", parameters: {} }] },
+			{ capability: "ui", definitions: [] },
+		],
+		connection: { request: async method => ({ forwarded: method }) },
+	});
+	await adapter.start({ activateProviders: false });
+	adapter.authorizeProviderActivation();
+	const activation = adapter.ensureProviders();
+	try {
+		await waitFor(
+			() => harness.requests.some(frame => frame.type === "register_provider" && frame.capability === "ui"),
+			"later provider registration pending",
+		);
+		expect(
+			harness.requests.filter(frame => frame.type === "register_provider").map(frame => frame.capability),
+		).toEqual(["host_tools", "ui"]);
+
+		adapter.acceptFrame({
+			type: "reverse_request",
+			id: "host-tool-invoke",
+			connectionId: "router-connection-1",
+			capability: "host_tools",
+			leaseId: "lease-1",
+			payload: { method: "host_tools.invoke", payload: { name: "lookup" } },
+		});
+		await waitFor(
+			() => harness.sent.some(frame => frame.type === "reverse_response" && frame.id === "host-tool-invoke"),
+			"reverse response while a later provider is pending",
+		);
+		expect(
+			harness.sent.find(frame => frame.type === "reverse_response" && frame.id === "host-tool-invoke"),
+		).toMatchObject({ ok: true, leaseId: "lease-1", result: { forwarded: "host_tools.invoke" } });
+	} finally {
+		blocked.resolve();
+		await activation;
 		await adapter.close();
 	}
 });
@@ -398,6 +471,38 @@ test("ACP lifecycle startup deadline is bounded by the broker startup budget", a
 	} finally {
 		await adapter.close();
 		clock.mockRestore();
+	}
+});
+
+test("ACP prompt preserves a remote pre-admission refusal marker", async () => {
+	const harness = createRouterHarness({
+		controlResponse: frame =>
+			frame.operation === "turn.prompt"
+				? {
+						ok: false,
+						error: {
+							code: "busy",
+							message: "Cannot start a turn while a handoff is in progress.",
+							admitted: false,
+						},
+					}
+				: undefined,
+	});
+	const adapter = new AcpSdkAdapter({
+		router: harness.router as never,
+		attachment: harness.attachment,
+		sessionId: harness.attachment.sessionId,
+	});
+	await adapter.start();
+	try {
+		const failure = (await adapter
+			.prompt({ prompt: "refused before admission" })
+			.catch(error => error)) as AcpSdkAdapterError;
+		expect(failure).toMatchObject({ code: "busy", admitted: false });
+		const wireFailure = acpRequestFailure(failure) as Error & { data?: Record<string, unknown> };
+		expect(wireFailure.data).toMatchObject({ code: "busy", admitted: false });
+	} finally {
+		await adapter.close();
 	}
 });
 
@@ -1302,6 +1407,7 @@ test("the production ACP MCP launch path preserves broker admission timeout fail
 			packageGeneration: packageJson.version,
 			filtersSessionEnv: 1,
 			filtersEmbeddedLaunchEnv: 1,
+			exitReceipts: 1,
 			ownerId: "acp-admission-timeout-owner",
 			pid: process.pid,
 			host: "127.0.0.1",

@@ -14,7 +14,8 @@ import {
 import { WORKTREE_SETUP_COMMAND } from "./worktree-deps";
 
 const tempRoots: string[] = [];
-const shimFlags = (5478 << 3) | 0b101;
+const shimFlags = (5478 << 3) | 0b100;
+const shimCommand = "cmd /c ";
 
 async function makeExecutable(file: string, content: string): Promise<void> {
 	await fs.mkdir(path.dirname(file), { recursive: true });
@@ -22,16 +23,20 @@ async function makeExecutable(file: string, content: string): Promise<void> {
 	await fs.chmod(file, 0o755);
 }
 
-function bunMetadata(target = "@gajae-code\\coding-agent\\bin\\gjc.js", command = "bun "): Buffer {
+function bunMetadata(
+	target = "@gajae-code\\coding-agent\\bin\\gjc.js",
+	command = shimCommand,
+	flags = shimFlags,
+): Buffer {
 	const pathBytes = Buffer.from(target, "utf16le");
 	const framing = Buffer.from('"\0', "utf16le");
 	const shebang = Buffer.from(command, "utf16le");
 	const lengths = Buffer.alloc(8);
 	lengths.writeUInt32LE(pathBytes.length, 0);
 	lengths.writeUInt32LE(shebang.length, 4);
-	const flags = Buffer.alloc(2);
-	flags.writeUInt16LE(shimFlags, 0);
-	return Buffer.concat([pathBytes, framing, shebang, lengths, flags]);
+	const flagBytes = Buffer.alloc(2);
+	flagBytes.writeUInt16LE(flags, 0);
+	return Buffer.concat([pathBytes, framing, shebang, lengths, flagBytes]);
 }
 
 function windowsShimExecutable(): Buffer {
@@ -69,8 +74,8 @@ async function workspaceFixture(): Promise<string> {
 		JSON.stringify({ bin: { gjc: "bin/gjc.js" }, exports: { "./cli": "./src/cli.ts" } }),
 	);
 	await Bun.write(
-		path.join(packageRoot, "bin", "gjc.js"),
-		'#!/usr/bin/env bun\nimport { runCli } from "@gajae-code/coding-agent/cli";\n\nawait runCli(process.argv.slice(2));\n',
+		path.join(packageRoot, "bin", "gjc.cmd"),
+		':; f="$0"; while [ -L "$f" ]; do d=`dirname "$f"`; l=`readlink "$f"`; if [ "${l#/}" = "$l" ]; then l="$d/$l"; fi; f="$l"; done; exec bun --config=/dev/null "`dirname "$f"`/gjc.js" "$@" #\r\n@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\nfor %%B in (bun.exe) do set "GJC_BUN=%%~$PATH:B"\r\nif not defined GJC_BUN goto :gjc_missing_bun\r\n"%GJC_BUN%" --config="%~dp0empty-bunfig.toml" "%~dp0gjc.js" %*\r\nexit /b %ERRORLEVEL%\r\n\r\n:gjc_missing_bun\r\n>&2 echo gjc: bun.exe was not found on PATH.\r\nexit /b 127\r\n',
 	);
 	await Bun.write(path.join(packageRoot, "src", "cli.ts"), "export {};\n");
 	await fs.mkdir(path.join(root, "node_modules", "@gajae-code"), { recursive: true });
@@ -113,7 +118,7 @@ describe("dev:link workspace shadow cleanup", () => {
 	test("accepts only launchers resolving to this checkout wrapper", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-dev-link-shadow-provenance-"));
 		tempRoots.push(root);
-		const wrapper = path.join(root, "packages", "coding-agent", "bin", "gjc.js");
+		const wrapper = path.join(root, "packages", "coding-agent", "bin", "gjc.cmd");
 		const repoBinShadow = path.join(root, "node_modules", ".bin", "gjc");
 		const bunGlobalShadow = path.join(root, "bun-bin", "gjc");
 		const foreignShadow = path.join(root, "foreign-bin", "gjc");
@@ -144,6 +149,16 @@ describe.skipIf(process.platform === "win32")("dev:link Windows Bun workspace sh
 		expect(isFixtureSource("ignored", source, root, "win32")).toBe(true);
 		expect(isFixtureShim(shim, root)).toBe(true);
 		expect(isFixtureSource(shim, null, root, "win32")).toBe(true);
+	});
+
+	test("rejects the legacy launcher that invoked bare bun from the caller cwd", async () => {
+		const root = await workspaceFixture();
+		const shim = path.join(root, "node_modules", ".bin", "gjc.exe");
+		await Bun.write(
+			path.join(root, "packages", "coding-agent", "bin", "gjc.cmd"),
+			':; f="$0"; while [ -L "$f" ]; do d=`dirname "$f"`; l=`readlink "$f"`; if [ "${l#/}" = "$l" ]; then l="$d/$l"; fi; f="$l"; done; exec bun --config=/dev/null "`dirname "$f"`/gjc.js" "$@" #\r\n@echo off\r\nbun --config="%~dp0empty-bunfig.toml" "%~dp0gjc.js" %*\r\nexit /b %ERRORLEVEL%\r\n',
+		);
+		expect(isFixtureShim(shim, root)).toBe(false);
 	});
 
 	test("keeps smoke health independent from accepted provenance", async () => {
@@ -203,7 +218,7 @@ describe.skipIf(process.platform === "win32")("dev:link Windows Bun workspace sh
 		expect(isFixtureShim(shim, root)).toBe(false);
 
 		const wrongVersion = Buffer.from(valid);
-		wrongVersion.writeUInt16LE((5477 << 3) | 0b101, wrongVersion.length - 2);
+		wrongVersion.writeUInt16LE((5477 << 3) | 0b100, wrongVersion.length - 2);
 		await Bun.write(metadata, wrongVersion);
 		expect(isFixtureShim(shim, root)).toBe(false);
 
@@ -212,7 +227,18 @@ describe.skipIf(process.platform === "win32")("dev:link Windows Bun workspace sh
 		await Bun.write(metadata, wrongFlags);
 		expect(isFixtureShim(shim, root)).toBe(false);
 
+		const staleFlags = Buffer.from(valid);
+		staleFlags.writeUInt16LE((5478 << 3) | 0b101, staleFlags.length - 2);
+		await Bun.write(metadata, staleFlags);
+		expect(isFixtureShim(shim, root)).toBe(false);
+
+		await Bun.write(metadata, bunMetadata(undefined, "-S bun --config=/dev/null ", shimFlags));
+		expect(isFixtureShim(shim, root)).toBe(false);
+
 		await Bun.write(metadata, bunMetadata(undefined, "node "));
+		expect(isFixtureShim(shim, root)).toBe(false);
+
+		await Bun.write(metadata, bunMetadata(undefined, "bun ", (5478 << 3) | 0b101));
 		expect(isFixtureShim(shim, root)).toBe(false);
 
 		await Bun.write(metadata, Buffer.alloc(64 * 1024));
@@ -242,7 +268,7 @@ describe.skipIf(process.platform === "win32")("dev:link Windows Bun workspace sh
 		const markerRoot = await workspaceFixture();
 		const markerShim = path.join(markerRoot, "node_modules", ".bin", "gjc.exe");
 		await Bun.write(
-			path.join(markerRoot, "packages", "coding-agent", "bin", "gjc.js"),
+			path.join(markerRoot, "packages", "coding-agent", "bin", "gjc.cmd"),
 			'#!/usr/bin/env bun\n// from "@gajae-code/coding-agent/cli"\nconsole.log("smoke-test: ok");\n',
 		);
 		expect(isFixtureShim(markerShim, markerRoot)).toBe(false);
@@ -263,6 +289,20 @@ describe.skipIf(process.platform === "win32")("dev:link Windows Bun workspace sh
 		).toBe(false);
 		expect(isFixtureSource(shim, null, root, "linux")).toBe(false);
 	});
+});
+
+describe("dev:link Windows workspace shim host", () => {
+	test.skipIf(process.platform !== "win32")(
+		"accepts the real generated workspace shim before downstream repair checks",
+		async () => {
+			const root = path.join(import.meta.dir, "..");
+			const shim = path.join(root, "node_modules", ".bin", "gjc.exe");
+			await fs.access(shim);
+			expect(isLocalWindowsBunShim(shim, root, process.execPath)).toBe(true);
+			expect(isApprovedWorkspaceSource(shim, await fs.realpath(shim), root, "win32", process.execPath)).toBe(true);
+			expect(smokeTest(shim).ok).toBe(true);
+		},
+	);
 });
 
 describe("dev:link", () => {

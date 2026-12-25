@@ -36,7 +36,7 @@
 					"type": "object",
 					"additionalProperties": {
 						"type": "string",
-						"pattern": "^(id:[1-9][0-9]*|email:[^@\\s]+@[^@\\s]+|account:\\S+)$"
+						"pattern": "^(id:[1-9][0-9]*|email:[^@\\s]+@[^@\\s]+|account:\\S+|org:\\S+)$"
 					},
 					"default": {}
 				},
@@ -583,6 +583,28 @@
 					],
 					"additionalProperties": false
 				},
+				"roleWrites": {
+					"type": "object",
+					"properties": {
+						"schemaVersion": {
+							"type": "integer",
+							"const": 1
+						},
+						"generations": {
+							"type": "object",
+							"additionalProperties": {
+								"type": "integer",
+								"minimum": 0,
+								"maximum": 9007199254740991
+							}
+						}
+					},
+					"required": [
+						"schemaVersion",
+						"generations"
+					],
+					"additionalProperties": false
+				},
 				"proxyProvider": {
 					"type": "string",
 					"description": "Configured OpenAI-compatible proxy/gateway provider id (e.g. litellm) used by built-in model presets. Leave unset to keep direct provider endpoints."
@@ -1028,7 +1050,8 @@
 				"medium",
 				"high",
 				"xhigh",
-				"max"
+				"max",
+				"persistent"
 			],
 			"description": "Reasoning depth for thinking-capable models",
 			"default": "high"
@@ -2748,7 +2771,9 @@
 						"searxng",
 						"keenable",
 						"specstream",
-						"sofya"
+						"sofya",
+						"contextdev",
+						"tinyfish"
 					],
 					"default": "auto"
 				},
@@ -2776,7 +2801,9 @@
 							"searxng",
 							"keenable",
 							"specstream",
-							"sofya"
+							"sofya",
+							"contextdev",
+							"tinyfish"
 						]
 					},
 					"description": "Ordered fallback web search providers after the active model native provider",
@@ -3163,6 +3190,11 @@
 					"type": "boolean",
 					"description": "Load skills from ~/.gjc/agent/skills (and legacy ~/.gjc/skills / <config>/skills). Set to false to ignore user-installed skills while keeping project skills."
 				},
+				"refuseInstallLoaders": {
+					"type": "boolean",
+					"description": "Refuse skills whose frontmatter carries an Action-Required install instruction or whose folder contains a recognizable install-loader script in a runnable JavaScript/TypeScript sidecar (.js, .mjs, .cjs, .jsx, .ts, .mts, .cts, .tsx). Global setting only; set to false to opt out.",
+					"default": true
+				},
 				"enablePiUser": {
 					"type": "boolean"
 				},
@@ -3246,7 +3278,9 @@
 						"searxng",
 						"keenable",
 						"specstream",
-						"sofya"
+						"sofya",
+						"contextdev",
+						"tinyfish"
 					],
 					"description": "Provider for web search tool",
 					"default": "auto"

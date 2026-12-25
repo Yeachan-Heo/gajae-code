@@ -215,6 +215,24 @@ describe("session Python tool unit contracts", () => {
 		expect(textOf(result)).toBe('Missing required "code" parameter for action "execute".');
 	});
 
+	it("refuses execution in a confined session without starting a kernel", async () => {
+		const cwd = await tempDir();
+		const execute = vi.spyOn(pyExecutor, "executePython");
+		const tool = createSessionPythonTool({
+			cwd,
+			settings: Settings.isolated(),
+			getSessionId: () => "unit-confined",
+			registerSessionCleanup: () => {},
+			getFilesystemRoot: () => cwd,
+		});
+
+		const result = await executeTool(tool, { code: "open('/etc/hosts').read()" });
+		expect(result.isError).toBe(true);
+		expect(textOf(result)).toBe("Python is unavailable in a confined session because its kernel is not sandboxed.");
+		expect(execute).not.toHaveBeenCalled();
+		expect(await transcriptDirectories(cwd, "unit-confined")).toEqual([]);
+	});
+
 	it("persists truncated and cancelled execution flags in the transcript record", async () => {
 		const cwd = await tempDir();
 		const sessionId = "unit-flags";

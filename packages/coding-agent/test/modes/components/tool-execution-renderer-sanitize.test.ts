@@ -96,6 +96,21 @@ describe("painted tool cards", () => {
 		expect(raw).not.toContain("fallback-marker");
 	});
 
+	it("strips bidi controls from running and started transcript placeholders", () => {
+		const tool = { label: "mcp\u202Etool\u2066" } as unknown as AgentTool;
+		const component = new ToolExecutionComponent("remote_tool", {}, {}, tool, uiStub, process.cwd());
+		const running = component.renderTranscriptStatus(120).join("\n");
+		expect(running).not.toContain("\u202E");
+		expect(running).not.toContain("\u2066");
+		expect(Bun.stripANSI(running)).toContain("mcptool");
+
+		component.deferTranscriptResult(() => {});
+		const started = component.render(120).join("\n");
+		expect(started).not.toContain("\u202E");
+		expect(started).not.toContain("\u2066");
+		expect(Bun.stripANSI(started)).toContain("mcptool started");
+	});
+
 	it("keeps the delete operation when one guarded path collides after control removal", () => {
 		const deletePath = `notes/${ERASE}plan.ts`;
 		const input = [

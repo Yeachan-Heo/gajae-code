@@ -1111,7 +1111,7 @@ export function controlRequestFrame(
 	};
 }
 
-const BROKER_OPERATOR_ABORT_FIELDS = new Set(["mode", "scope", "operator"]);
+const BROKER_OPERATOR_ABORT_FIELDS = new Set(["mode", "scope", "operator", "expectedTurnId", "expectedHoldGeneration"]);
 
 export function operatorAbortBrokerRequest(
 	sessionId: string,
@@ -1131,6 +1131,28 @@ export function operatorAbortBrokerRequest(
 			throw new SdkSessionCliError(`invalid_input`, `Unknown turn.abort terminal field: ${key}`, 2);
 	if (input.scope !== undefined && input.scope !== "turn" && input.scope !== "owned")
 		throw new SdkSessionCliError("invalid_input", 'operator turn.abort scope must be "turn" or "owned".', 2);
+	if (
+		input.expectedTurnId !== undefined &&
+		(typeof input.expectedTurnId !== "string" ||
+			input.expectedTurnId.length === 0 ||
+			input.expectedTurnId.length > 512)
+	)
+		throw new SdkSessionCliError(
+			"invalid_input",
+			"turn.abort expectedTurnId must be a nonempty string of at most 512 characters.",
+			2,
+		);
+	if (
+		input.expectedHoldGeneration !== undefined &&
+		(typeof input.expectedHoldGeneration !== "number" ||
+			!Number.isSafeInteger(input.expectedHoldGeneration) ||
+			input.expectedHoldGeneration < 0)
+	)
+		throw new SdkSessionCliError(
+			"invalid_input",
+			"turn.abort expectedHoldGeneration must be a non-negative safe integer.",
+			2,
+		);
 	if (args.confirm !== true)
 		throw new SdkSessionCliError("invalid_input", "operator terminal abort requires --confirm.", 2);
 	if (!args.idempotencyKey)
@@ -2444,6 +2466,24 @@ async function runRawGlobal(
 				target: input,
 			}),
 		);
+	}
+	if (operation === "session.exit_receipt" || operation === "session.acknowledge_exit_receipt") {
+		await ensureBroker({ agentDir });
+		const discovery = await readSdkBrokerDiscovery(agentDir);
+		if (!discovery) throw new SdkSessionCliError("broker_unavailable", "SDK broker discovery is unavailable.", 1);
+		const client = await SdkClient.connect(discovery.url, discovery.token);
+		try {
+			return await client.global(operation, input);
+		} finally {
+			try {
+				await client.close();
+			} catch (error) {
+				logger.warn("SDK exit receipt client cleanup failed", {
+					operation,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
 	}
 	if (!isLifecycleOperation(operation))
 		throw new SdkSessionCliError("unknown_operation", `Unknown global operation: ${operation}`, 1);

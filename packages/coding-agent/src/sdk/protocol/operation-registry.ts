@@ -90,6 +90,11 @@ const controls = [
 	["C11", "mode.goal.operate", "Operate goal mode."],
 	["C12", "todo.replace", "Replace the session todo list."],
 	["C13", "model.set", "Set the active model, optionally promoting its effective thinking level as the default."],
+	[
+		"C94",
+		"model.startup_bind",
+		"Bind a configured default model for automatic session startup without persisting a user selection.",
+	],
 	["C14", "model.cycle", "Cycle the active model."],
 	["C15", "thinking.set", "Set thinking level."],
 	["C16", "thinking.cycle", "Cycle thinking level."],
@@ -205,6 +210,8 @@ const globals = [
 		"session.revise",
 		"Revise a user entry in the same session through Broker authority, preserving sibling history.",
 	],
+	["G12", "session.exit_receipt", "Query the durable exit receipt for an exact session host identity."],
+	["G13", "session.acknowledge_exit_receipt", "Acknowledge one durable session exit receipt by its exact identity."],
 ] as const;
 
 // Q28 was folded into Q26; preserve the independent Q29/Q30 query identities.
@@ -372,6 +379,15 @@ function controlDisposition(id: string): Record<Adapter, AdapterDisposition> {
 			daemonCli: "prohibited",
 		});
 	if (id === "C52") return dispositions({ telegram: "prohibited", discord: "prohibited", slack: "prohibited" });
+	if (id === "C94")
+		return dispositions({
+			telegram: "prohibited",
+			discord: "prohibited",
+			slack: "prohibited",
+			mcp: "prohibited",
+			acp: "prohibited",
+			daemonCli: "prohibited",
+		});
 	if (["C39", "C40"].includes(id))
 		return dispositions({
 			telegram: "prohibited",
@@ -472,9 +488,16 @@ function controlErrors(id: string): string[] {
 			"model_not_selected",
 			"image_upload_unavailable",
 			"live_session",
+			"delivery_uncertain",
 		],
-		C02: ["turn_not_active", "client_ref_conflict", "reconciliation_capacity", "reconciliation_persist_failed"],
-		C03: ["invalid_request", "busy", "live_session"],
+		C02: [
+			"turn_not_active",
+			"client_ref_conflict",
+			"reconciliation_capacity",
+			"reconciliation_persist_failed",
+			"delivery_uncertain",
+		],
+		C03: ["invalid_request", "busy", "live_session", "delivery_uncertain"],
 		C09: ["client_ref_conflict", "reconciliation_capacity", "reconciliation_persist_failed", "live_session"],
 		C06: ["stale_request"],
 		C07: ["action_claimed", "terminal_uncertain"],
@@ -487,6 +510,7 @@ function controlErrors(id: string): string[] {
 			"reconciliation_capacity",
 			"reconciliation_persist_failed",
 			"live_session",
+			"delivery_uncertain",
 		],
 		C08: ["action_claimed", "terminal_uncertain"],
 		// After a refused turn start, enforce refuses every later transcript write of that session with
@@ -501,6 +525,7 @@ function controlErrors(id: string): string[] {
 		C37: ["invalid_request", "busy", "live_session"],
 		C41: ["invalid_request", "busy", "live_session"],
 		C13: ["invalid_request", "busy", "default_model_selection_recovery"],
+		C94: ["invalid_input", "busy", "unavailable"],
 		// C21 (compaction), C47 (context clear) and C42 (an active-tool change that records an MCP
 		// selection) write to the session: under enforce, a session another process now holds
 		// refuses them with `live_session` and its holder, as a turn is refused; appended too.
@@ -697,20 +722,28 @@ export const OPERATIONS: readonly Operation[] = [
 							"revision_failed",
 							"provider_failed",
 						]
-					: id === "G02"
-						? ["endpoint_credential_forbidden"]
-						: id === "G10"
-							? ["invalid_input", "not_found", "idempotency_conflict", "lifecycle_pending", "terminal_uncertain"]
-							: ["G03", "G04", "G05"].includes(id)
+					: id === "G12" || id === "G13"
+						? ["invalid_input"]
+						: id === "G02"
+							? ["endpoint_credential_forbidden"]
+							: id === "G10"
 								? [
-										"invalid_request",
-										"unknown_model_profile",
-										"model_profile_registry_error",
-										"legacy_lifecycle_ambiguous",
+										"invalid_input",
+										"not_found",
+										"idempotency_conflict",
+										"lifecycle_pending",
+										"terminal_uncertain",
 									]
-								: ["G06", "G07", "G08"].includes(id)
-									? ["invalid_request", "legacy_lifecycle_ambiguous"]
-									: ["invalid_request"],
+								: ["G03", "G04", "G05"].includes(id)
+									? [
+											"invalid_request",
+											"unknown_model_profile",
+											"model_profile_registry_error",
+											"legacy_lifecycle_ambiguous",
+										]
+									: ["G06", "G07", "G08"].includes(id)
+										? ["invalid_request", "legacy_lifecycle_ambiguous"]
+										: ["invalid_request"],
 			adapterDispositions:
 				id === "G11"
 					? dispositions({
@@ -721,36 +754,45 @@ export const OPERATIONS: readonly Operation[] = [
 							acp: "prohibited",
 							daemonCli: "machine_only",
 						})
-					: id === "G02"
+					: id === "G12" || id === "G13"
 						? dispositions({
 								telegram: "prohibited",
 								discord: "prohibited",
 								slack: "prohibited",
 								mcp: "prohibited",
-								acp: "machine_only",
-								daemonCli: "machine_only",
+								acp: "prohibited",
+								daemonCli: "generic_safe",
 							})
-						: id === "G10"
+						: id === "G02"
 							? dispositions({
 									telegram: "prohibited",
 									discord: "prohibited",
 									slack: "prohibited",
 									mcp: "prohibited",
-									acp: "prohibited",
-									daemonCli: "generic_safe",
+									acp: "machine_only",
+									daemonCli: "machine_only",
 								})
-							: id === "G09"
+							: id === "G10"
 								? dispositions({
 										telegram: "prohibited",
 										discord: "prohibited",
 										slack: "prohibited",
 										mcp: "prohibited",
 										acp: "prohibited",
-										daemonCli: "prohibited",
+										daemonCli: "generic_safe",
 									})
-								: ["G03", "G04", "G05", "G06", "G07", "G08"].includes(id)
-									? dispositions({ telegram: "prohibited", discord: "prohibited", slack: "prohibited" })
-									: dispositions(),
+								: id === "G09"
+									? dispositions({
+											telegram: "prohibited",
+											discord: "prohibited",
+											slack: "prohibited",
+											mcp: "prohibited",
+											acp: "prohibited",
+											daemonCli: "prohibited",
+										})
+									: ["G03", "G04", "G05", "G06", "G07", "G08"].includes(id)
+										? dispositions({ telegram: "prohibited", discord: "prohibited", slack: "prohibited" })
+										: dispositions(),
 			testIds: ["packages/coding-agent/test/sdk-operation-inventory.test.ts"],
 		};
 	}),

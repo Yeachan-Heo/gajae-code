@@ -1,6 +1,7 @@
 import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as util from "node:util";
 import {
 	Agent,
 	type AgentEvent,
@@ -9,6 +10,9 @@ import {
 	type AgentTool,
 	type AppendOnlyContextManager,
 	INTENT_FIELD,
+	type IntentFieldModel,
+	isIntentFieldDisabled,
+	supportsIntentField,
 	ThinkingLevel,
 } from "@gajae-code/agent-core";
 import {
@@ -19,6 +23,7 @@ import {
 	type CredentialDisabledEvent,
 	codexToolWireName,
 	DEFAULT_MODEL_PER_PROVIDER,
+	isImageOnlyModel,
 	type KnownProvider,
 	type Message,
 	type Model,
@@ -66,11 +71,20 @@ import {
 	resolveMissingSessionModelRecovery,
 } from "../config/model-profile-activation";
 import { resolveModelProfileName } from "../config/model-profile-contract";
-import type { ModelProfileOwnershipMarker } from "../config/model-profile-ownership";
+import {
+	isCurrentInterruptedModelProfileMaterialization,
+	isInterruptedModelProfileMaterialization,
+	type ModelProfileOwnershipMarker,
+	readDurableModelProfileMaterializationReceipt,
+	readDurableModelProfileOwnership,
+	withMaterializationEvidence,
+} from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
 import { kNoAuth, ModelRegistry } from "../config/model-registry";
 import {
+	type ChainResolutionRegistry,
 	formatModelString,
+	type ModelMatchPreferences,
 	parseModelPattern,
 	parseModelString,
 	refreshMissingQualifiedModelProviders,
@@ -91,8 +105,10 @@ import { disposeKernelSessionsByOwner } from "../eval/py/executor";
 import type { MasterModeContext } from "../master-mode/context";
 import { describeFoldReceipt } from "../session/fold-coordinator";
 import type { BashRestrictionProfile } from "../tools/bash-allowed-prefixes";
+import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { wrapUntrustedContent } from "../tools/fetch";
 import { SearchTool } from "../tools/search";
+import { confinedStoragePlacementRefusal, WorkspaceConfinement } from "../tools/workspace-confine";
 import { escapeXmlAttribute } from "../utils/xml-escape";
 import "../discovery";
 import { resolveApiKeyConfigValue } from "../config/resolve-config-value";
@@ -145,6 +161,7 @@ import { loadActiveSubskillTools } from "../extensibility/gjc-plugins/tools";
 import { discoverAndLoadHookExtensions } from "../extensibility/hooks/loader";
 import { loadSkills, type Skill, type SkillWarning, setActiveSkills } from "../extensibility/skills";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
+import { resolvePath } from "../extensibility/utils";
 import { auditSdkHosts } from "../fresh-audit/seed-transition";
 import type { HindsightSessionState } from "../hindsight/state";
 import { normalizePluginHook } from "../hooks/normalize";
@@ -192,22 +209,35 @@ import { markAutoroutingInactive } from "../sdk/host/internal-autorouting-state"
 import { createSdkSessionRuntimeExtension, registerSdkOnlyNotificationCommand } from "../sdk/host/session-runtime";
 import { createSdkWebSocketTransport } from "../sdk/host/websocket-transport";
 import type { SecretObfuscator } from "../secrets";
+import { reconcileFallbackCredentialPins } from "../session/account-inventory";
 import { withAcpWorkspace } from "../session/acp-workspace";
 import {
 	AgentSession,
+	captureMonitorNotificationDestination,
 	type ForkContextSeed,
 	isSessionDisposalIncompleteError,
 	type SessionMcpControlPort,
 	type SessionMcpDeclaredServer,
+	sendMonitorNotification,
 } from "../session/agent-session";
-import { AuthBrokerClient, AuthStorage, RemoteAuthCredentialStore } from "../session/auth-storage";
+import {
+	AuthBrokerClient,
+	AuthStorage,
+	HybridAuthCredentialStore,
+	inspectBrokerLocalRecoveryState,
+	RemoteAuthCredentialStore,
+	SqliteAuthCredentialStore,
+} from "../session/auth-storage";
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
 import { type CustomMessage, convertToLlm } from "../session/messages";
 import { primaryControlSurfaceFor } from "../session/primary-control-surface";
+import { assertConfinementSupported } from "../session/session-confinement";
 import { createReadonlySessionManager, SessionManager, sessionArtifactCapability } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
 import {
+	brokerCredentialStoreIdentity,
+	parseBrokerCredentialStoreIncarnation,
 	parseCredentialStoreIdentity,
 	parsePersistedCredentialSelector,
 	resolveStartupAuthConfig,
@@ -247,6 +277,7 @@ import {
 	computeEssentialBuiltinNames,
 	createTools,
 	HIDDEN_TOOLS,
+	hasMcpCatalogSource,
 	type LazyAgentTool,
 	resolveEffectiveDiscoveryMode,
 	type Tool,
@@ -631,8 +662,10 @@ export interface CreateAgentSessionOptions {
 	 * Whether conventional MCP autoload is enabled for a top-level standalone
 	 * session (default: true). When false, native user `~/.gjc/agent/mcp.json`
 	 * and project `.gjc/mcp.json` registrations are not discovered or connected
-	 * at startup. Plugin-bundle MCPs and `mcpConfigPath` exact-file sessions
-	 * are unaffected. CLI: `--no-mcp`.
+	 * at startup or after a `move_session` rescope. Plugin-bundle MCPs and `mcpConfigPath` exact-file sessions
+	 * are unaffected. CLI: `--no-mcp`. With no `mcpConfigPath` and no supplied or
+	 * inherited manager either, MCP-only tool discovery is turned off because no
+	 * catalog can reach the session. A task child receives its parent's value.
 	 */
 	enableMcpAutoload?: boolean;
 	/**
@@ -731,6 +764,19 @@ export interface CreateAgentSessionOptions {
 	sessionManager?: SessionManager;
 
 	/**
+	 * The confined shell's network reach, an operator launch choice (never the model's);
+	 * mirrors the CLI's `--confine-network <none|internet|open>`. Meaningful only when
+	 * `sessionManager` is filesystem-confined (or this call confines a freshly created
+	 * one); ignored otherwise. Not persisted to the transcript: a resumed confined
+	 * session uses whatever this option is on the resuming launch, default `"none"`.
+	 *
+	 * - `"none"` (default): no IP networking at all.
+	 * - `"internet"`: outbound to remote hosts and DNS; loopback denied; nothing may listen.
+	 * - `"open"`: unrestricted IP networking (today's pre-confinement network behavior).
+	 */
+	confineNetwork?: ConfineNetworkMode;
+
+	/**
 	 * How this process is named to others while it holds the session it creates (design §3.4).
 	 * Default: `sdk`. A supplied `sessionManager` keeps the surface its factory claimed under; pass
 	 * the same `{ surface }` as that factory's ownership argument. When the session is open for
@@ -742,7 +788,10 @@ export interface CreateAgentSessionOptions {
 	/** Override local:// protocol options for subagent local:// sharing. Default: uses the session's agent directory, artifacts dir, and session ID. */
 	localProtocolOptions?: LocalProtocolOptions;
 
-	/** Settings instance. Default: a scope-local Settings.loadForScope({ cwd, agentDir }). */
+	/**
+	 * Settings instance. Default: a scope-local Settings.loadForScope({ cwd, agentDir }),
+	 * without the project layer when the supplied session manager is filesystem-confined.
+	 */
 	settings?: Settings;
 	/** Internal/advanced runtime-service injection. Omitted services use session defaults. */
 	runtimeServices?: OptionalRuntimeServicesOverrides;
@@ -876,17 +925,60 @@ export async function discoverAuthStorage(
 	const credentialPreferences = resolvedStartupAuth.credentialPreferences;
 	if (brokerConfig) {
 		const client = new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
-		const initialResult = await client.fetchSnapshot();
-		if (initialResult.status !== 200) throw new Error("Auth broker returned no initial snapshot");
-		const store = new RemoteAuthCredentialStore({ client, initialSnapshot: initialResult.snapshot });
-		// Refresh + usage hooks live on RemoteAuthCredentialStore; AuthStorage
-		// discovers them automatically when no explicit option overrides them.
-		const storage = new AuthStorage(store, {
-			configValueResolver: resolveApiKeyConfigValue,
-			sourceLabel: `broker ${brokerConfig.url}`,
-			credentialRankingMode,
-			credentialPreferences,
+		const dbPath = getAgentDbPath(agentDir);
+		// Inspect without creating or writing local SQLite: broker-only startup must not
+		// require a writable agent directory when no local fallback/recovery state exists.
+		const localInspection = await inspectBrokerLocalRecoveryState(dbPath);
+		let localStore: SqliteAuthCredentialStore | undefined;
+		if (localInspection.hasRecoveryState) {
+			localStore = await SqliteAuthCredentialStore.open(dbPath);
+		}
+		const snapshotOutcome = await client.fetchSnapshot().then(
+			result =>
+				result.status === 200
+					? { ok: true as const, snapshot: result.snapshot }
+					: { ok: false as const, error: new Error("Auth broker returned no initial snapshot") },
+			error => ({ ok: false as const, error }),
+		);
+		if (!snapshotOutcome.ok && !localInspection.hasRecoveryState) {
+			localStore?.close();
+			throw snapshotOutcome.error;
+		}
+		if (!snapshotOutcome.ok) {
+			logger.warn("Auth broker unavailable at startup; loading persisted local fallback credentials", {
+				error:
+					snapshotOutcome.error instanceof Error ? snapshotOutcome.error.message : String(snapshotOutcome.error),
+			});
+		}
+		const brokerStore = new RemoteAuthCredentialStore({
+			client,
+			...(snapshotOutcome.ok ? { initialSnapshot: snapshotOutcome.snapshot } : {}),
 		});
+		// Wrap broker store with HybridAuthCredentialStore to provide local fallback
+		// when the broker doesn't serve a provider's credentials.
+		let storage: AuthStorage;
+		try {
+			const store = new HybridAuthCredentialStore({
+				broker: brokerStore,
+				...(localStore ? { local: localStore } : { localPath: dbPath }),
+			});
+			// Report unresolved revocations; the broker protocol cannot safely replay ID-only disables.
+			await store.retryPendingRevocations();
+			storage = new AuthStorage(store, {
+				configValueResolver: resolveApiKeyConfigValue,
+				sourceLabel: `broker ${brokerConfig.url}`,
+				credentialRankingMode,
+				credentialPreferences,
+				credentialStoreIdentity: brokerCredentialStoreIdentity(brokerConfig.url, brokerStore.brokerIncarnation),
+			});
+		} catch (error) {
+			try {
+				localStore?.close();
+			} finally {
+				brokerStore.close();
+			}
+			throw error;
+		}
 		return rejectDuplicateCredentialPreferences(await reloadDiscoveredAuthStorage(storage), agentDir);
 	}
 	const dbPath = getAgentDbPath(agentDir);
@@ -897,6 +989,7 @@ export async function discoverAuthStorage(
 			sourceLabel: `local ${dbPath}`,
 			credentialRankingMode,
 			credentialPreferences,
+			credentialStoreIdentity: resolvedStartupAuth.credentialStoreIdentity,
 		});
 	} catch (error) {
 		// A read-only home (or agent dir) fails here first at startup (#8074). With an
@@ -982,6 +1075,15 @@ export async function discoverPromptTemplates(cwd?: string, agentDir?: string): 
 		cwd: cwd ?? getProjectDir(),
 		agentDir: agentDir ?? getDefaultAgentDir(),
 	});
+}
+
+/**
+ * Skill-discovery overrides for a confined session. The root and its ancestors are
+ * model-writable or outside the confinement, and custom directories can point
+ * anywhere, so only user-scope and bundled skills load.
+ */
+function confinedSkillScope(manager: SessionManager): Pick<SkillsSettings, "trustProjectSkills" | "customDirectories"> {
+	return manager.isFilesystemConfined() ? { trustProjectSkills: false, customDirectories: [] } : {};
 }
 
 /**
@@ -1393,7 +1495,7 @@ function withEmbeddedDefaultGjcSkills(skills: Skill[]): Skill[] {
 }
 
 /**
- * Intent tracing (`_i`) is a model-facing reasoning aid, not a UI feature: it
+ * Intent tracing is a model-facing reasoning aid, not a UI feature: it
  * makes the model state a tool call's purpose before the call executes, and the
  * loop turns that string into `tool_execution_start.intent` for every consumer
  * (TUI transcript, ACP `tool_call.title`, telemetry, session dumps).
@@ -1408,6 +1510,15 @@ export function resolveIntentTracingEnabled(
 	options: { subSession: boolean },
 ): boolean {
 	return (!!intentTracingSetting || $flag("PI_INTENT_TRACING")) && !options.subSession;
+}
+
+/** The intent field advertised in the system prompt for one model, or undefined. */
+export function resolveIntentFieldForModel(
+	intentTracingEnabled: boolean,
+	model: IntentFieldModel | null | undefined,
+): string | undefined {
+	if (!intentTracingEnabled || isIntentFieldDisabled() || !supportsIntentField(model)) return undefined;
+	return INTENT_FIELD;
 }
 
 const MCP_CONFIG_PATH_AND_MANAGER_ERROR = "mcpConfigPath and mcpManager are mutually exclusive";
@@ -1680,17 +1791,71 @@ function validateAutomationTools(options: CreateAgentSessionOptions): Automation
 	return automationTools;
 }
 
+/** Match a resolved model against a persisted chain selector under the saved-chain resolver's semantics. */
+function modelMatchesSavedSelector(
+	model: Model<Api>,
+	selector: string,
+	options: {
+		availableModels: Model<Api>[];
+		modelRegistry: ModelRegistry;
+		settings: Settings;
+		matchPreferences: ModelMatchPreferences;
+		sessionId?: string;
+		credentialSessionId?: string;
+		aliasIntent?: "preset-equivalent";
+		chatRoleFilter?: "chat";
+	},
+): boolean {
+	const resolved = resolveModelRoleValue(selector, options.availableModels, {
+		settings: options.settings,
+		matchPreferences: options.matchPreferences,
+		modelRegistry: options.modelRegistry,
+		sessionId: options.sessionId,
+		credentialSessionId: options.credentialSessionId,
+		...(options.aliasIntent ? { aliasIntent: options.aliasIntent } : {}),
+	}).model;
+	if (resolved === undefined) return false;
+	if (options.chatRoleFilter === "chat" && isImageOnlyModel(resolved)) return false;
+	return (
+		resolved.provider.toLowerCase() === model.provider.toLowerCase() &&
+		resolved.id.toLowerCase() === model.id.toLowerCase()
+	);
+}
+
 /** User/global `mcp.enableProjectConfig` only. A project file cannot set it.
  *  Unset keeps non-stdio project MCP and does not approve a project stdio spawn.
+ *  A confined session gets neither: a project file is repository content, not an
+ *  operator grant. Its callers also pass `confined: true` to `loadAllMCPConfigs`, which
+ *  skips the user's own MCP file too, since no native file is a grant named for this
+ *  launch and either server would run, and its tools be called, outside the sandbox.
  */
-function nativeProjectMcpAutoload(settings: Settings): {
+function nativeProjectMcpAutoload(
+	settings: Settings,
+	confined: boolean,
+): {
 	enableProjectConfig: boolean;
 	allowProjectStdio: boolean;
 } {
+	if (confined) return { enableProjectConfig: false, allowProjectStdio: false };
 	const configured = settings.getGlobal("mcp.enableProjectConfig");
 	if (configured === true) return { enableProjectConfig: true, allowProjectStdio: true };
 	if (configured === false) return { enableProjectConfig: false, allowProjectStdio: false };
 	return { enableProjectConfig: true, allowProjectStdio: false };
+}
+
+function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: Model<Api>[]): ChainResolutionRegistry {
+	return {
+		getAvailable: () => allowedModels,
+		getApiKey: modelRegistry.getApiKey.bind(modelRegistry),
+		isSelectorCircuitOpen: modelRegistry.isSelectorCircuitOpen.bind(modelRegistry),
+		resolveCanonicalModel: modelRegistry.resolveCanonicalModel?.bind(modelRegistry),
+		getCanonicalVariants: modelRegistry.getCanonicalVariants?.bind(modelRegistry),
+		getCanonicalId: modelRegistry.getCanonicalId?.bind(modelRegistry),
+		seedCanonicalVariant: modelRegistry.seedCanonicalVariant?.bind(modelRegistry),
+		resolveModelByLookupAlias: modelRegistry.resolveModelByLookupAlias?.bind(modelRegistry),
+		lookupAliasExists: modelRegistry.lookupAliasExists?.bind(modelRegistry),
+		clearCanonicalVariant: modelRegistry.clearCanonicalVariant?.bind(modelRegistry),
+	};
 }
 
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
@@ -1749,6 +1914,17 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const cwd = options.cwd ?? getProjectDir();
 	const explicitMcpConfigPath = !isCanonicalSubSession && !options.mcpManager ? options.mcpConfigPath : undefined;
 	const lifecycleMcpOrigin = options.lifecycleMcpOrigin === true && explicitMcpConfigPath !== undefined;
+	const mcpCatalogSourceAvailable = hasMcpCatalogSource({
+		enableMcpAutoload: options.enableMcpAutoload,
+		hasSuppliedMcpManager:
+			options.mcpManager !== undefined || (isCanonicalSubSession && options.inheritedMcpManager !== undefined),
+		// Inline bridge tools are deferred behind discovery like a manager's catalog; an
+		// ordinary custom tool that merely uses an `mcp__` name is not a catalog.
+		hasInlineMcpBridgeTools: options.customTools?.some(isMCPBridgeTool) ?? false,
+		// Canonical children skip conventional autoload, so the parent's autoload setting is
+		// not a catalog source unless a usable manager is actually handed to the child.
+		conventionalAutoloadAllowed: !isCanonicalSubSession,
+	});
 	const agentDir = options.agentDir ?? options.settings?.getAgentDir() ?? getDefaultAgentDir();
 	const profileAuthority =
 		options.profileAuthority ??
@@ -1777,6 +1953,20 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	// Default factory-created managers remain on the existing fresh bootstrap path.
 	const suppliedSessionManager = options.sessionManager;
 	if (suppliedSessionManager) {
+		// A confined manager may come from a resumed transcript rather than a confined create;
+		// either way it is refused where confinement cannot run, before anything is written.
+		if (suppliedSessionManager.isFilesystemConfined()) {
+			assertConfinementSupported();
+			const refusal = confinedStoragePlacementRefusal(suppliedSessionManager.getCwd(), {
+				sessionDir: suppliedSessionManager.getSessionDir() || undefined,
+				sessionFile: suppliedSessionManager.getSessionFile(),
+				agentDir,
+				mcpConfigPath: explicitMcpConfigPath,
+				// Resolved as the extension loader resolves them.
+				extensionPaths: (options.additionalExtensionPaths ?? []).map(extension => resolvePath(extension, cwd)),
+			});
+			if (refusal) throw new Error(refusal);
+		}
 		// Enforce's refusal comes before the pending rewrite below, the first write to the transcript.
 		// The caller's manager stays the caller's: it holds no claim for a refused session.
 		const suppliedClaims = sessionClaimSetOf(suppliedSessionManager);
@@ -1797,7 +1987,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	}
 	const settingsPromise =
 		options.settings === undefined
-			? logger.time("settings", Settings.loadForScope, { cwd, agentDir })
+			? logger.time("settings", Settings.loadForScope, {
+					cwd,
+					agentDir,
+					// A confined root is model-writable, so its settings layer must not configure the host.
+					projectSettings: suppliedSessionManager?.isFilesystemConfined() !== true,
+				})
 			: Promise.resolve(options.settings);
 	type StartupValue<T> = { ok: true; value: T } | { ok: false; error: unknown };
 	const captureStartupValue = <T>(pending: Promise<T>): Promise<StartupValue<T>> =>
@@ -1998,7 +2193,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		localProtocolOverrideReleased = true;
 		disposeLocalProtocolOverride?.();
 	};
-	const enableLsp = options.enableLsp ?? true;
 	let authStorageClosed = false;
 	let credentialScopeId: string | undefined;
 	let credentialScopeLeased = false;
@@ -2138,8 +2332,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			totalLines: 0,
 			agentsMdFiles: [],
 		};
-		// With no ignore file read, no scan either; see `skipIgnoreFiles`.
-		const noWorkspaceScan = trustedPromptOnly || options.skipIgnoreFiles === true;
+		// With no ignore file read, no scan either; see `skipIgnoreFiles`. A confined root is
+		// not scanned either: the host walker opens directories and ignore files by pathname,
+		// so a directory swapped for an outside symlink would list outside the root.
+		const noWorkspaceScan =
+			trustedPromptOnly ||
+			options.skipIgnoreFiles === true ||
+			suppliedSessionManager?.isFilesystemConfined() === true;
 		let workspaceTreePromise: Promise<WorkspaceTree> = options.workspaceTree
 			? Promise.resolve(options.workspaceTree)
 			: workspaceTreeMode === "lazy" || noWorkspaceScan
@@ -2152,13 +2351,21 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Independent discoveries that depend only on cwd/agentDir — kicked off in parallel and awaited
 		// at their respective consumer sites. Their work can overlap with model resolution, secret loading,
 		// session-context build, tool creation, MCP discovery, and extension discovery.
+		// Explicit content is caller-owned; automatic providers are not pinned to
+		// the confinement root and must not run for confined sessions.
 		const contextFilesResultPromise = options.contextFiles
 			? Promise.resolve({ contextFiles: options.contextFiles, warnings: [] })
-			: logger.time("discoverContextFiles", loadContextFilesResultInternal, { cwd, agentDir, profileAuthority });
+			: suppliedSessionManager?.isFilesystemConfined()
+				? Promise.resolve({ contextFiles: [], warnings: [] })
+				: logger.time("discoverContextFiles", loadContextFilesResultInternal, { cwd, agentDir, profileAuthority });
 		contextFilesResultPromise.catch(() => {});
 		const promptTemplatesPromise = options.promptTemplates
 			? Promise.resolve(options.promptTemplates)
-			: logger.time("discoverPromptTemplates", discoverPromptTemplates, cwd, agentDir);
+			: logger.time("discoverPromptTemplates", loadPromptTemplatesInternal, {
+					cwd,
+					agentDir,
+					includeProject: !suppliedSessionManager?.isFilesystemConfined(),
+				});
 		promptTemplatesPromise.catch(() => {});
 		const slashCommandsPromise = options.slashCommands ? Promise.resolve(options.slashCommands) : Promise.resolve([]);
 		slashCommandsPromise.catch(() => {});
@@ -2189,6 +2396,20 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				});
 			}));
 		liveSessionManager = sessionManager;
+		// List the root before anything runs host git: a resumed root may already hold
+		// git config that an earlier confined session wrote. Its identity is pinned here,
+		// before the model runs, and every tool, shell profile, and walk worker of the
+		// session checks against that pin; a root that cannot be pinned starts nothing.
+		if (sessionManager.isFilesystemConfined()) WorkspaceConfinement.forRoot(sessionManager.getCwd()).verifiedRoot();
+		// Project plugins run with the language server's authority, outside the shell sandbox.
+		const enableLsp = !sessionManager.isFilesystemConfined() && (options.enableLsp ?? true);
+		const includeProjectPlugins = !sessionManager.isFilesystemConfined();
+		// A confined session loads no GJC plugin bundle at all (tools, hooks, system
+		// appendices, MCP servers), project or user scope: the user's own install is
+		// an operator grant that still runs outside the sandbox with the operator's
+		// authority, and no CLI/SDK option names a specific plugin for this launch
+		// the way `--mcp-config`/`--extension` name a specific file or path.
+		const loadInstalledPlugins = options.loadGjcPlugins !== false && includeProjectPlugins;
 		// The claim gate for the manager created here (a supplied one was checked on entry): `create`
 		// claims its fresh id in the background, and enforce refuses a failed claim now, before any
 		// write. The manager is ours, so it is closed; `create` wrote nothing.
@@ -2224,9 +2445,39 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const scopeAlreadyLeased = authStorage.hasCredentialScopeLease(credentialSessionId);
 		authStorage.acquireCredentialScope(credentialSessionId);
 		credentialScopeLeased = true;
-		const configuredPins = startupAuthConfig?.credentialPins ?? {};
-		const persistedPinStoreMatches =
-			startupAuthConfig?.credentialPinStoreIdentity === startupAuthConfig?.credentialStoreIdentity;
+		const activeCredentialStoreIdentity =
+			authStorage.credentialStoreIdentity ?? startupAuthConfig?.credentialStoreIdentity;
+		const activeBrokerIncarnation = parseBrokerCredentialStoreIncarnation(activeCredentialStoreIdentity);
+		const activeCredentialStoreProvesNumericRows =
+			activeCredentialStoreIdentity?.startsWith("broker:") !== true || activeBrokerIncarnation !== undefined;
+		const persistedPinStoreIdentity = startupAuthConfig?.credentialPinStoreIdentity;
+		const persistedPinStoreMatches = persistedPinStoreIdentity === activeCredentialStoreIdentity;
+		const legacyBrokerPinSameAuthority =
+			persistedPinStoreIdentity?.startsWith("broker:") === true &&
+			!persistedPinStoreIdentity.includes("#") &&
+			activeCredentialStoreIdentity !== undefined &&
+			(activeCredentialStoreIdentity === persistedPinStoreIdentity ||
+				activeCredentialStoreIdentity.startsWith(`${persistedPinStoreIdentity}#`));
+		const persistedNumericPinIsProven = persistedPinStoreMatches && activeCredentialStoreProvesNumericRows;
+		let configuredPins = startupAuthConfig?.credentialPins ?? {};
+		if (persistedPinStoreMatches && Object.keys(configuredPins).length > 0) {
+			try {
+				configuredPins = await reconcileFallbackCredentialPins(
+					settings,
+					configuredPins,
+					(provider, brokerCredentialId) =>
+						activeBrokerIncarnation
+							? authStorage.resolveFallbackCredentialPin(provider, brokerCredentialId, activeBrokerIncarnation)
+							: undefined,
+					activeCredentialStoreIdentity,
+				);
+			} catch (error) {
+				logger.warn(
+					"Fallback credential pins could not be reconciled; re-pin with `gjc accounts pin <provider> <selector> --persistent` or select AUTO explicitly",
+					{ error: error instanceof Error ? error.message : String(error) },
+				);
+			}
+		}
 		// Keep stale durable pins from being replaced by startup configuration;
 		// AuthStorage retains their unavailable markers for request-time resolution.
 		const staleDurableCredentialPins = new Set<string>();
@@ -2353,14 +2604,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					staleDurableCredentialPins.delete(resolveOAuthStorageProvider(record.provider));
 				} else if (
 					pin &&
-					(pin.kind === "id" || pin.kind === "email" || pin.kind === "account" || pin.kind === "project") &&
+					(pin.kind === "id" ||
+						pin.kind === "email" ||
+						pin.kind === "account" ||
+						pin.kind === "project" ||
+						pin.kind === "org") &&
 					typeof pin.value === "string"
 				) {
 					if (
 						pin.kind === "id" &&
-						(!startupAuthConfig?.credentialStoreIdentity ||
-							parseCredentialStoreIdentity(record.credentialStoreIdentity) !==
-								startupAuthConfig.credentialStoreIdentity)
+						(!activeCredentialStoreIdentity ||
+							!activeCredentialStoreProvesNumericRows ||
+							parseCredentialStoreIdentity(record.credentialStoreIdentity) !== activeCredentialStoreIdentity)
 					) {
 						throw new Error("Durable numeric credential pin authority changed");
 					}
@@ -2378,7 +2633,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			} catch {
 				const unavailableSelector: AuthCredentialSelector | undefined =
 					pin &&
-					(pin.kind === "id" || pin.kind === "email" || pin.kind === "account" || pin.kind === "project") &&
+					(pin.kind === "id" ||
+						pin.kind === "email" ||
+						pin.kind === "account" ||
+						pin.kind === "project" ||
+						pin.kind === "org") &&
 					typeof pin.value === "string"
 						? { kind: pin.kind, value: pin.value }
 						: undefined;
@@ -2391,9 +2650,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 		}
 		if (staleDurableCredentialPins.size > 0) {
-			logger.warn("Stale durable credential pin discarded; re-pin or select AUTO explicitly", {
-				providers: [...staleDurableCredentialPins].map(sanitizeProviderForLog),
-			});
+			logger.warn(
+				"Stale durable credential pin discarded; re-pin with `gjc accounts pin <provider> <selector> --persistent` or select AUTO explicitly",
+				{
+					providers: [...staleDurableCredentialPins].map(sanitizeProviderForLog),
+				},
+			);
 		}
 		if (!scopeAlreadyLeased) {
 			for (const [provider, rawSelector] of Object.entries(configuredPins)) {
@@ -2405,11 +2667,24 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					continue;
 				const selector = parsePersistedCredentialSelector(rawSelector);
 				if (!selector) continue;
-				if (selector.kind === "id" && !persistedPinStoreMatches) {
-					logger.warn("Numeric persistent credential pin discarded after credential-store authority changed", {
-						provider: sanitizeProviderForLog(provider),
-					});
-					continue;
+				if (selector.kind === "id") {
+					if (!persistedPinStoreMatches && !legacyBrokerPinSameAuthority) {
+						logger.warn("Numeric persistent credential pin discarded after credential-store authority changed", {
+							provider: sanitizeProviderForLog(provider),
+						});
+						continue;
+					}
+					if (!persistedNumericPinIsProven) {
+						authStorage.clearSessionCredentialSelector(provider, credentialSessionId);
+						authStorage.markSessionCredentialUnavailable(credentialSessionId, provider, selector);
+						logger.warn(
+							"Configured numeric credential pin cannot be verified against the active credential store; re-pin with `gjc accounts pin <provider> <selector> --persistent` or select AUTO explicitly",
+							{
+								provider: sanitizeProviderForLog(provider),
+							},
+						);
+						continue;
+					}
 				}
 				// A configured pin outlives the account it names: the row may since have
 				// been removed or disabled (for example after a failed OAuth refresh).
@@ -2421,9 +2696,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					authStorage.clearSessionCredentialSelector(provider, credentialSessionId);
 					authStorage.markSessionCredentialUnavailable(credentialSessionId, provider, selector);
 					// The selector may carry an email or account id; log the provider only.
-					logger.warn("Configured credential pin is unavailable; re-pin a credential or select AUTO explicitly", {
-						provider: sanitizeProviderForLog(provider),
-					});
+					logger.warn(
+						"Configured credential pin is unavailable; re-pin with `gjc accounts pin <provider> <selector> --persistent` or select AUTO explicitly",
+						{
+							provider: sanitizeProviderForLog(provider),
+						},
+					);
 				}
 			}
 		}
@@ -2484,14 +2762,32 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const hasExplicitModel = options.model !== undefined || options.modelPattern !== undefined;
 		const resumeModelBehavior = settings.get("session.resumeModelBehavior");
 		const persistedDefaultChain = existingSession.configuredModelChains.default;
+		const settingsDefaultEntries = normalizeModelSelectorValue(settings.getModelRole("default"));
+		const roleWrites = settings.getGlobal("modelProfile.roleWrites");
+		const materializationReceiptDigest = readDurableModelProfileMaterializationReceipt(roleWrites);
+		const persistedChainEntryId =
+			materializationReceiptDigest !== undefined
+				? sessionManager.getModelProfileMaterializationKey(existingBranch)
+				: undefined;
+		const interruptedMaterialization = isInterruptedModelProfileMaterialization({
+			sessionId: sessionManager.getSessionId(),
+			transcriptIdentity: sessionManager.getModelProfileMaterializationTranscriptIdentity(),
+			persistedChain: persistedDefaultChain,
+			persistedChainEntryId,
+			ownership: materializationReceiptDigest !== undefined ? readDurableModelProfileOwnership(settings) : undefined,
+			receiptDigest: materializationReceiptDigest,
+			currentDefaultEntries: settingsDefaultEntries,
+		});
 		const defaultModelEntries =
 			resumeModelBehavior === "useCurrentDefault"
 				? []
-				: persistedDefaultChain?.entries && persistedDefaultChain.entries.length > 0
-					? persistedDefaultChain.entries
-					: existingSession.models.default
-						? [existingSession.models.default]
-						: [];
+				: interruptedMaterialization
+					? settingsDefaultEntries
+					: persistedDefaultChain?.entries && persistedDefaultChain.entries.length > 0
+						? persistedDefaultChain.entries
+						: existingSession.models.default
+							? [existingSession.models.default]
+							: [];
 		// An opt-in resume holds a registry reservation from saved-model cleanup through
 		// selection, so another context's refresh cannot republish its rows in between.
 		// Extension loading runs unreserved; late recovery reserves and cleans again.
@@ -2507,6 +2803,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// first attempt may have cached a previous endpoint's rows, which cleanup and discovery skip.
 		// Cleared only by an exact rebind with current-endpoint evidence.
 		let selectionInterrupted = false;
+		// Selector that produced the restored saved-chain model, so a commit-interrupted restore can
+		// validate the model under that entry's semantics (concrete id, fallback entry, or glob).
+		let restoredSavedSelector: string | undefined;
+		// Allowed catalog the restored selector was resolved against. A late restore can select from
+		// models registered by startup extensions that were absent from the initial snapshot.
+		let restoredSavedAllowedModels: Model<Api>[] | undefined;
 		const restoreSavedModelProviders = async (selectors: readonly string[], discover: boolean): Promise<boolean> => {
 			const providers = new Set(selectors.map(entry => parseModelString(entry)?.provider));
 			for (const provider of providers) {
@@ -2561,6 +2863,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			releaseSavedModelRestore?.();
 			releaseSavedModelRestore = undefined;
 		};
+		// A bare saved alias has no provider prefix for discovery; its persisted scalar default
+		// names the provider whose endpoint must be refreshed before the alias can resolve.
+		const restoreDiscoverySelectors = (selectors: readonly string[]): readonly string[] => {
+			const fallback = existingSession.models.default;
+			if (!fallback || !parseModelString(fallback) || !selectors.some(selector => !parseModelString(selector)))
+				return selectors;
+			return [...selectors, fallback];
+		};
 		if (
 			(startupRegistryMutationAuthorized || options.refreshSavedModelProviders === true) &&
 			(!options.credentialSelector || options.credentialSelector.provider) &&
@@ -2570,8 +2880,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		) {
 			// Discover after credential replay but before taking the default-role snapshot: the
 			// configured default may itself be the model this lookup makes available.
-			if (options.refreshSavedModelProviders === true) await beginSavedModelRestore(defaultModelEntries, true, true);
-			else await refreshMissingQualifiedModelProviders(defaultModelEntries, modelRegistry, credentialSessionId);
+			const discoverySelectors = restoreDiscoverySelectors(defaultModelEntries);
+			if (options.refreshSavedModelProviders === true) await beginSavedModelRestore(discoverySelectors, true, true);
+			else await refreshMissingQualifiedModelProviders(discoverySelectors, modelRegistry, credentialSessionId);
 		}
 		const modelMatchPreferences = {
 			usageOrder: settings.getStorage()?.getModelUsageOrder(),
@@ -2610,7 +2921,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			modelFallbackMessage = `Model ${configuredDefaultPatterns.join(" -> ")} not found`;
 		}
 		const persistedProfileName =
-			persistedDefaultChain?.origin === "profile-activation" ? persistedDefaultChain.identity : undefined;
+			!interruptedMaterialization && persistedDefaultChain?.origin === "profile-activation"
+				? persistedDefaultChain.identity
+				: undefined;
 		const resolvedPersistedProfileName = persistedProfileName
 			? resolveModelProfileName(persistedProfileName, persistedProfiles)
 			: undefined;
@@ -2665,19 +2978,27 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					skips: Array<{ selector: string; reason: string }>;
 			  }
 			| undefined;
+		let recoveredMaterializationDefaultChain:
+			| {
+					entries: string[];
+					activeIndex: number;
+					skips: Array<{ selector: string; reason: string }>;
+			  }
+			| undefined;
 		// If session has data, restore its configured default chain rather than the
 		// scalar runtime model, which may be a stale fallback from the prior run.
 		if (!hasExplicitModel && !model && hasExistingSession && defaultModelEntries.length > 0) {
 			await logger.time("restoreSessionModel", async () => {
 				const restoredDefaultResolution = await resolveModelChainWithAuth(
 					savedHeadPinBlocked() ? defaultModelEntries.slice(0, 1) : defaultModelEntries,
-					modelRegistry,
+					interruptedMaterialization ? allowedModelChainRegistry(modelRegistry, allowedModels) : modelRegistry,
 					settings,
 					credentialSessionId,
 					{
 						managedFallback: defaultModelEntries.length > 1,
 						canonicalSessionId: providerSessionId,
 						isCredentialUnavailable: isCredentialPinBlocking,
+						...(interruptedMaterialization ? { chatRoleFilter: "chat" as const } : {}),
 						...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
 					},
 				);
@@ -2689,6 +3010,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					];
 				}
 				model = restoredDefaultResolution.model;
+				restoredSavedSelector = model ? defaultModelEntries[restoredDefaultResolution.activeIndex] : undefined;
+				restoredSavedAllowedModels = model && interruptedMaterialization ? allowedModels : undefined;
 				// Track if the model was successfully resolved before preference filtering
 				const savedModelWasResolved = !!model;
 				savedDefaultCredentialUnavailable =
@@ -2703,6 +3026,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// another provider would strand it without any error.
 				if (model && preferredCredentialProvider && model.provider !== preferredCredentialProvider) {
 					model = undefined;
+					restoredSavedSelector = undefined;
+					restoredSavedAllowedModels = undefined;
+				}
+				if (model && interruptedMaterialization) {
+					recoveredMaterializationDefaultChain = {
+						entries: [...defaultModelEntries],
+						activeIndex: restoredDefaultResolution.activeIndex,
+						skips: [...restoredDefaultResolution.skips],
+					};
 				}
 				savedDefaultWasUnresolved = !model;
 				if (!model && resumeModelBehavior !== "useCurrentDefault") {
@@ -2715,6 +3047,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							savedDefault: existingSession.models.default,
 							credentialSessionId,
 							...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
+							...(modelMatchPreferences.usageOrder ? { usageOrder: modelMatchPreferences.usageOrder } : {}),
 						});
 						deferredMissingSessionRecovery = true;
 						if (
@@ -2722,6 +3055,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							(!preferredCredentialProvider || recovery.model.provider === preferredCredentialProvider)
 						) {
 							model = recovery.model;
+							restoredSavedSelector = undefined;
+							restoredSavedAllowedModels = undefined;
 							recoveredSessionDefault = recovery;
 							startupActiveModelProfile = undefined;
 							modelFallbackMessage =
@@ -2751,21 +3086,65 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 		endSavedModelRestore();
 
+		// A current-default resume has no saved-model restore. Resolve the receipt's chain
+		// independently so a rejected chain does not suppress normal provider selection.
+		if (interruptedMaterialization && resumeModelBehavior === "useCurrentDefault" && !hasExplicitModel && !model) {
+			const resolved = await resolveModelChainWithAuth(
+				settingsDefaultEntries,
+				allowedModelChainRegistry(modelRegistry, allowedModels),
+				settings,
+				credentialSessionId,
+				{
+					managedFallback: settingsDefaultEntries.length > 1,
+					canonicalSessionId: providerSessionId,
+					isCredentialUnavailable: isCredentialPinBlocking,
+					chatRoleFilter: "chat",
+				},
+			);
+			if (
+				resolved.model &&
+				(!preferredCredentialProvider || resolved.model.provider === preferredCredentialProvider)
+			) {
+				model = resolved.model;
+				recoveredMaterializationDefaultChain = {
+					entries: [...settingsDefaultEntries],
+					activeIndex: resolved.activeIndex,
+					skips: [...resolved.skips],
+				};
+			}
+		}
+
 		// If still no model, try settings default.
 		// Skip settings fallback when an explicit model was requested.
+		const settingsFallbackModel = defaultRoleSpec.model;
+		// Receipt recovery resolved the committed chain against the enabled chat set. The
+		// generic fallback must not reselect a model that set excluded (or an image-only
+		// head) and otherwise fail closed instead of handing the provider an invalid chat model.
+		const settingsFallbackChatEligible =
+			settingsFallbackModel !== undefined &&
+			(!interruptedMaterialization ||
+				(!isImageOnlyModel(settingsFallbackModel) &&
+					allowedModels.some(
+						candidate =>
+							candidate.provider.toLowerCase() === settingsFallbackModel.provider.toLowerCase() &&
+							candidate.id.toLowerCase() === settingsFallbackModel.id.toLowerCase(),
+					)));
 		if (
 			!hasExplicitModel &&
 			!model &&
 			!savedDefaultCredentialUnavailable &&
-			defaultRoleSpec.model &&
-			!isCredentialPinBlocking(defaultRoleSpec.model.provider) &&
-			(!preferredCredentialProvider || defaultRoleSpec.model.provider === preferredCredentialProvider)
+			settingsFallbackModel &&
+			settingsFallbackChatEligible &&
+			!isCredentialPinBlocking(settingsFallbackModel.provider) &&
+			(!preferredCredentialProvider || settingsFallbackModel.provider === preferredCredentialProvider)
 		) {
-			const settingsDefaultModel = defaultRoleSpec.model;
+			const settingsDefaultModel = settingsFallbackModel;
 			logger.time("resolveSettingsDefaultModel", () => {
 				// defaultRoleSpec.model already comes from modelRegistry.getAvailable(),
 				// so re-validating auth here just repeats the expensive lookup path.
 				model = settingsDefaultModel;
+				restoredSavedSelector = undefined;
+				restoredSavedAllowedModels = undefined;
 			});
 		}
 
@@ -2844,6 +3223,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		} else if (settings.get("skills.enabled")) {
 			const skillsResult = await logger.time("discoverSkills", loadSkills, {
 				...settings.getGroup("skills"),
+				...confinedSkillScope(sessionManager),
 				agentDir,
 				profileAuthority,
 				cwd,
@@ -2871,7 +3251,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const rulesResult =
 				options.rules !== undefined
 					? { items: options.rules, warnings: undefined }
-					: await loadCapability<Rule>(ruleCapability.id, { cwd, agentDir, profileAuthority, settings });
+					: await loadCapability<Rule>(ruleCapability.id, {
+							cwd,
+							agentDir,
+							profileAuthority,
+							settings,
+							// A confined root and its ancestors must not inject rules.
+							excludeProjectLevel: sessionManager.isFilesystemConfined(),
+						});
 			const rulebookRules: Rule[] = [];
 			const alwaysApplyRules: Rule[] = [];
 			for (const rule of rulesResult.items) {
@@ -2900,6 +3287,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 			return { ttsrManager, rulebookRules, alwaysApplyRules };
 		});
+		// One snapshot per session. The reader route keeps reading the process-global
+		// copy below, while bash expands `rule://` against this session's own list so
+		// a concurrent session cannot resolve another project's rule by name.
+		const sessionRules = [...rulebookRules, ...alwaysApplyRules];
 
 		// Resolve contextFiles up-front (it's needed before tool creation). The
 		// workspace tree scan is slow on large repos and we MUST NOT block startup on
@@ -3139,11 +3530,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const nextCwdCapturing: string[] = [];
 			const nextPluginToolNames: string[] = [];
 			const nextCustomTools: CustomTool[] = [];
-			if (options.loadGjcPlugins !== false) {
+			if (loadInstalledPlugins) {
 				try {
-					const declarations = await getGjcPluginToolDeclarations(to);
+					const declarations = await getGjcPluginToolDeclarations(to, { includeProject: includeProjectPlugins });
 					const pluginToolResult = await loadAlwaysOnPluginTools({
 						cwd: to,
+						includeProject: includeProjectPlugins,
 						// A captured name is free only while the outgoing cwd still owns its registry entry:
 						// its MCP tool or the exact plugin object. Any other owner keeps the name reserved.
 						reservedToolNames: session.getAllToolNames().filter(name => {
@@ -3173,17 +3565,26 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				ownedMcpManagerTools = [];
 				publishOwnedMcpTools = false;
 				let nextManager: MCPManager | undefined;
-				const projectMcp = nativeProjectMcpAutoload(settings);
+				const confinedMcp = session.sessionManager.isFilesystemConfined();
+				const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp);
 				try {
-					const loaded = await loadAllMCPConfigs(to, {
-						agentDir,
-						enableProjectConfig: projectMcp.enableProjectConfig,
-						autoloadOnly: true,
-						nativeOnly: true,
-						settings,
-					});
+					// `--no-mcp` covers the whole session: a rescope must not autoload the
+					// target's conventional configs after startup skipped them.
+					const loaded =
+						options.enableMcpAutoload === false
+							? { configs: {}, sources: {} }
+							: await loadAllMCPConfigs(to, {
+									agentDir,
+									enableProjectConfig: projectMcp.enableProjectConfig,
+									autoloadOnly: true,
+									nativeOnly: true,
+									settings,
+									confined: confinedMcp,
+								});
 					omitUnapprovedProjectStdio(loaded.configs, loaded.sources, projectMcp.allowProjectStdio);
-					const { configs: pluginConfigs } = await buildPluginMcpConfigs({ cwd: to });
+					const { configs: pluginConfigs } = loadInstalledPlugins
+						? await buildPluginMcpConfigs({ cwd: to, includeProject: includeProjectPlugins })
+						: { configs: {} };
 					const pluginNames = new Set(Object.keys(pluginConfigs));
 					const mergedConfigs = { ...loaded.configs, ...pluginConfigs };
 					const mergedSources = {
@@ -3211,6 +3612,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
 								toolCacheServerNames: conventionalCacheServerNames,
 								allowUntrustedProjectStdio: projectMcp.allowProjectStdio,
+								confined: confinedMcp,
 							},
 						);
 						nextManager.setAuthStorage(authStorage);
@@ -3366,6 +3768,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			get cwd() {
 				return sessionManager.getCwd();
 			},
+			get filesystemRoot() {
+				return sessionManager.isFilesystemConfined() ? sessionManager.getCwd() : undefined;
+			},
+			get confineNetworkMode() {
+				return sessionManager.isFilesystemConfined() ? (options.confineNetwork ?? "none") : undefined;
+			},
 			hasUI: options.hasUI ?? false,
 			profileAuthority,
 			workflowGateEligible: true,
@@ -3377,6 +3785,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				return !requestedToolNames || requestedToolNames.includes("edit");
 			},
 			skipPythonPreflight: options.skipPythonPreflight,
+			enableMcpAutoload: options.enableMcpAutoload,
+			mcpCatalogSourceAvailable,
 			// Getters, not snapshots: subagents launched after a rescope inherit the
 			// CURRENT cwd's context files, skills, and tree rather than the launch
 			// root's, which would otherwise pair the new cwd with retired instructions.
@@ -3388,6 +3798,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			},
 			get skills() {
 				return skills;
+			},
+			get rules() {
+				return sessionRules;
 			},
 			eventBus,
 			outputSchema: options.outputSchema,
@@ -3413,7 +3826,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			(options.bashAllowedPrefixes ?? []).length === 0 &&
 			!options.mcpManager &&
 			explicitMcpConfigPath === undefined &&
-			options.workspaceTree === undefined
+			options.workspaceTree === undefined &&
+			// SessionManager.moveTo refuses a confined session (CONFINED_SESSION_MOVE_ERROR).
+			!sessionManager.isFilesystemConfined()
 				? {
 						rescopeSessionCwd: (() => {
 							let moveConsumed = false;
@@ -3710,8 +4125,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				else signal.addEventListener("abort", () => resolve(), { once: true });
 				return promise;
 			},
-			getSessionId: () => sessionManager.getSessionId(),
-			getSessionIdentityGeneration: () => sessionManager.getSessionIdentityGeneration(),
+			getSessionId: () => (session?.sessionManager ?? sessionManager).getSessionId(),
+			getSessionIdentityGeneration: () => (session?.sessionManager ?? sessionManager).getSessionIdentityGeneration(),
 			// Subagents inherit the parent's manager; its registered endpoint is
 			// authoritative for owned-registration keying and endpoint-first
 			// manager lookup (the child's own id is never registered), so tools
@@ -3786,7 +4201,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			},
 			buildToolChoiceResult: name => buildNamedToolChoiceResult(name, session.model),
 			sendCustomMessage: (msg, opts) => session.sendCustomMessage(msg, opts),
-			purgeQueuedCustomMessages: predicate => session.purgeQueuedCustomMessages(predicate),
+			[captureMonitorNotificationDestination]: () => session[captureMonitorNotificationDestination](),
+			[sendMonitorNotification]: (msg, opts) => session[sendMonitorNotification](msg, opts),
+			purgeQueuedCustomMessages: (predicate, onTransfer) => session.purgeQueuedCustomMessages(predicate, onTransfer),
 			peekQueueInvoker: () => session.peekQueueInvoker(),
 			peekStandingResolveHandler: () => session.peekStandingResolveHandler(),
 			setStandingResolveHandler: handler => session.setStandingResolveHandler(handler),
@@ -3824,7 +4241,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const localProtocolOptions = getLocalProtocolOptions();
 		if (!options.parentTaskPrefix) {
 			setActiveSkills(skills);
-			setActiveRules([...rulebookRules, ...alwaysApplyRules]);
+			setActiveRules(
+				sessionRules,
+				sessionManager.isFilesystemConfined()
+					? WorkspaceConfinement.forRoot(sessionManager.getCwd()).root
+					: undefined,
+			);
 			// Claim process-cwd authority for the FIRST top-level session launched at
 			// the process cwd. A later sibling launched at the same root does not get
 			// the claim, so its rescope leaves process-global state (chdir,
@@ -3934,7 +4356,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Registry load performs v1-to-v2 metadata migration without importing
 		// plugin implementations. Keep this declaration phase before any subskill
 		// tool activation so an entry cannot be live on both paths.
-		const gjcToolDeclarations = trustedPromptOnly ? undefined : await getGjcPluginToolDeclarations(cwd);
+		const gjcToolDeclarations = trustedPromptOnly
+			? undefined
+			: await getGjcPluginToolDeclarations(cwd, { includeProject: includeProjectPlugins });
 
 		const gjcSubskillToolContext = options.gjcSubskillToolContext;
 		if (gjcSubskillToolContext?.parent.trim() && gjcSubskillToolContext.phase.trim()) {
@@ -3944,6 +4368,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				parent: gjcSubskillToolContext.parent,
 				phase: gjcSubskillToolContext.phase,
 				reservedToolNames: getReservedSubskillToolNames(),
+				includeProject: includeProjectPlugins,
 			});
 			if (pluginTools.length > 0) {
 				customTools.push(...pluginTools);
@@ -3961,6 +4386,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					parent: skill.name,
 					phase,
 					reservedToolNames: getReservedSubskillToolNames(),
+					includeProject: includeProjectPlugins,
 				});
 				if (pluginTools.length > 0) {
 					customTools.push(...pluginTools);
@@ -3976,7 +4402,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		let gjcActivationGeneration = 0;
 		if (!trustedPromptOnly) {
 			try {
-				gjcActivationGeneration = gjcActivationGenerationFor(await currentActivationFingerprint({ cwd }));
+				gjcActivationGeneration = gjcActivationGenerationFor(
+					await currentActivationFingerprint({ cwd, includeProject: includeProjectPlugins }),
+				);
 			} catch (error) {
 				// Without a readable activation generation no snapshot can be proven
 				// current, so publish nothing rather than a snapshot consumers cannot
@@ -3990,12 +4418,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Always-on GJC plugin bundle tools (validated registry surfaces). This is
 		// additive and a no-op when no plugins are installed for the cwd. Surfaces
 		// are hash-verified and collision-checked; declared names are authoritative.
-		if (options.loadGjcPlugins !== false) {
+		if (loadInstalledPlugins) {
 			try {
 				const pluginToolResult = await loadAlwaysOnPluginTools({
 					cwd,
 					reservedToolNames: [...getReservedSubskillToolNames(), ...customTools.map(tool => tool.name)],
 					declarations: gjcToolDeclarations,
+					includeProject: includeProjectPlugins,
 				});
 				if (pluginToolResult.tools.length > 0) {
 					customTools.push(...pluginToolResult.tools);
@@ -4211,6 +4640,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (explicitMcpConfigPath !== undefined) {
 			const owned = new MCPManager(cwd, null, {
 				toolsOnly: true,
+				confined: sessionManager.isFilesystemConfined(),
 				sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
 				...(lifecycleMcpStartupTimeoutMs !== undefined
 					? { maxStartupTimeoutMs: lifecycleMcpStartupTimeoutMs }
@@ -4254,7 +4684,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// `--mcp-config` exact-file sessions never reach here. The owned manager's
 			// tools are surfaced as always-on custom tools (like plugin MCPs), so an
 			// ordinary session exposes them without needing MCP discovery mode.
-			const projectMcp = nativeProjectMcpAutoload(settings);
+			const confinedMcp = sessionManager.isFilesystemConfined();
+			const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp);
 			let conventionalConfigs: Record<string, MCPServerConfig> = {};
 			let conventionalSources: Record<string, SourceMeta> = {};
 			if (options.enableMcpAutoload !== false) {
@@ -4274,6 +4705,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						// `.gjc`, not implicit competing runtime authorities.
 						nativeOnly: true,
 						settings,
+						// A confined session autoloads neither native scope: the user's own
+						// `~/.gjc/agent/mcp.json` is an operator grant that still runs, and
+						// whose tools are still called, outside the sandbox.
+						confined: confinedMcp,
 					});
 					omitUnapprovedProjectStdio(loaded.configs, loaded.sources, projectMcp.allowProjectStdio);
 					conventionalConfigs = loaded.configs;
@@ -4296,7 +4731,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// tools are surfaced as always-on tools rather than gated behind MCP
 			// selection.
 			try {
-				const { configs, quarantine, serverProvenance: pluginMcpProvenance } = await buildPluginMcpConfigs({ cwd });
+				const {
+					configs,
+					quarantine,
+					serverProvenance: pluginMcpProvenance,
+				} = loadInstalledPlugins
+					? await buildPluginMcpConfigs({ cwd, includeProject: includeProjectPlugins })
+					: { configs: {}, quarantine: [], serverProvenance: new Map() };
 				for (const q of quarantine) {
 					gjcFindings.add({
 						identity: q.identity,
@@ -4349,6 +4790,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
 							toolCacheServerNames: conventionalCacheServerNames,
 							allowUntrustedProjectStdio: projectMcp.allowProjectStdio,
+							confined: confinedMcp,
 							...(maxPluginMcpStartupWaitMs === undefined
 								? {}
 								: { maxStartupTimeoutMs: maxPluginMcpStartupWaitMs }),
@@ -4459,7 +4901,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (customTools.length > 0) {
 			inlineExtensions.push(createCustomToolsExtension(omitPluginMcpNameShadows(customTools)));
 		}
-		if (!options.disableExtensionDiscovery) {
+		if (!options.disableExtensionDiscovery && !sessionManager.isFilesystemConfined()) {
 			try {
 				const hookExtensions = await discoverAndLoadHookExtensions(options.hookPaths ?? [], cwd);
 				discoveredHookExtensions.push(...hookExtensions.factories);
@@ -4473,11 +4915,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		// Always-on constrained plugin hooks (validated registry surfaces). Additive
 		// and a no-op without installed plugins; the loader denies all dangerous APIs.
-		if (options.loadGjcPlugins !== false) {
+		if (loadInstalledPlugins) {
 			try {
 				const pluginHookResult = await loadConstrainedPluginHooks({
 					cwd,
 					activationGeneration: gjcActivationGeneration,
+					includeProject: includeProjectPlugins,
 				});
 				if (pluginHookResult.hooks.length > 0) {
 					inlineExtensions.push(createPluginHooksExtension(pluginHookResult.hooks));
@@ -4533,22 +4976,30 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			getConfig: () => getNotificationConfig(settings),
 			spawnedByGjc,
 		});
+		// A confined session hosts no SDK endpoint: its token file lands under the root, where
+		// the sandbox can read it, and the endpoint drives the unsandboxed host. Lifecycle hosts
+		// refuse confined sessions before they get here (CONFINE_LIFECYCLE_HOST_ERROR).
+		const sdkEndpointAllowed = !sessionManager.isFilesystemConfined();
 		// Lifecycle hosts need the SDK identity stream even when the controller
 		// above denies managed delivery. Never grant controller eligibility here.
-		const notificationsExtensionEligible = Boolean(
-			lifecycleStartupCapability ||
-				(notificationHostEligible &&
-					shouldRegisterGenericNotificationsExtension({
-						env: notificationRegistrationEnv,
-						cfg: notificationCfg,
-						taskDepth,
-						parentTaskPrefix: options.parentTaskPrefix,
-						currentAgentType: options.currentAgentType,
-						spawnedByGjc,
-					})),
-		);
+		const notificationsExtensionEligible =
+			sdkEndpointAllowed &&
+			Boolean(
+				lifecycleStartupCapability ||
+					(notificationHostEligible &&
+						shouldRegisterGenericNotificationsExtension({
+							env: notificationRegistrationEnv,
+							cfg: notificationCfg,
+							taskDepth,
+							parentTaskPrefix: options.parentTaskPrefix,
+							currentAgentType: options.currentAgentType,
+							spawnedByGjc,
+						})),
+			);
 		const sdkHostEligible =
-			shouldHostSdk(notificationCfg, isTopLevelSdkSession) && (options.sdkHostModeSupported ?? true);
+			sdkEndpointAllowed &&
+			shouldHostSdk(notificationCfg, isTopLevelSdkSession) &&
+			(options.sdkHostModeSupported ?? true);
 		const ownerEndpointGeneration = masterModeContext
 			? createOwnerEndpointGenerationTracker(
 					masterModeContext.ownerSessionId,
@@ -4795,26 +5246,30 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Discovery must never block session creation: a filesystem or plugin-registry
 		// failure degrades to the explicit paths and then to no extensions at all, and
 		// the failure stays observable in `extensionsResult.errors`.
+		// A confined session loads no discovered extension module: no native user-scope
+		// module, installed-plugin extension entry point, or user/global `extensions`
+		// setting is an operator grant named for this launch. Only `additionalExtensionPaths`
+		// (CLI `--extension`/`-e`, or an SDK caller's explicit option) still loads, the same
+		// opt-out `disableExtensionDiscovery` already gives every caller.
+		const skipExtensionDiscovery = options.disableExtensionDiscovery || sessionManager.isFilesystemConfined();
 		const loadStartupExtensions = async (): Promise<LoadExtensionsResult> => {
 			try {
-				return options.disableExtensionDiscovery
+				return skipExtensionDiscovery
 					? await loadExtensions(explicitExtensionPaths, cwd, eventBus)
 					: await discoverAndLoadExtensions(
 							[...explicitExtensionPaths, ...extensionsSettingPaths],
 							cwd,
 							eventBus,
 							settings.get("disabledExtensions"),
-							{ agentDir, profileAuthority, settings },
+							{ agentDir, profileAuthority, settings, includeProject: includeProjectPlugins },
 						);
 			} catch (error) {
 				logger.warn(
-					options.disableExtensionDiscovery
-						? "Failed to load extension modules"
-						: "Failed to discover extension modules",
+					skipExtensionDiscovery ? "Failed to load extension modules" : "Failed to discover extension modules",
 					{ error: safeErrorForLog(error) },
 				);
 				const failure = { path: "<extension-discovery>", error: safeErrorDescription(error) };
-				if (options.disableExtensionDiscovery) {
+				if (skipExtensionDiscovery) {
 					return { extensions: [], errors: [failure], runtime: new ExtensionRuntime() };
 				}
 				try {
@@ -4894,16 +5349,23 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// catalog before retaining a durable runtime fallback.
 		if (savedDefaultWasUnresolved && defaultModelEntries.length > 0) {
 			// Rows another context published while extensions loaded are unverified here.
-			if (revalidateOnLateRestore) await beginSavedModelRestore();
+			if (revalidateOnLateRestore) await beginSavedModelRestore(restoreDiscoverySelectors(defaultModelEntries));
+			const lateAllowedModels = interruptedMaterialization
+				? await resolveAllowedModels(modelRegistry, settings, modelMatchPreferences, credentialSessionId)
+				: undefined;
+			const restoredAfterExtensionsRegistry = lateAllowedModels
+				? allowedModelChainRegistry(modelRegistry, lateAllowedModels)
+				: modelRegistry;
 			const restoredAfterExtensions = await resolveModelChainWithAuth(
 				savedHeadPinBlocked() ? defaultModelEntries.slice(0, 1) : defaultModelEntries,
-				modelRegistry,
+				restoredAfterExtensionsRegistry,
 				settings,
 				credentialSessionId,
 				{
 					managedFallback: defaultModelEntries.length > 1,
 					canonicalSessionId: providerSessionId,
 					isCredentialUnavailable: isCredentialPinBlocking,
+					...(interruptedMaterialization ? { chatRoleFilter: "chat" as const } : {}),
 					...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
 				},
 			);
@@ -4921,6 +5383,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				(!preferredCredentialProvider || restoredAfterExtensions.model.provider === preferredCredentialProvider)
 			) {
 				model = restoredAfterExtensions.model;
+				restoredSavedSelector = defaultModelEntries[restoredAfterExtensions.activeIndex];
+				if (interruptedMaterialization && defaultModelEntries.length > 0) {
+					recoveredMaterializationDefaultChain = {
+						entries: [...defaultModelEntries],
+						activeIndex: restoredAfterExtensions.activeIndex,
+						skips: [...restoredAfterExtensions.skips],
+					};
+				}
+				restoredSavedAllowedModels = lateAllowedModels;
 				retainedRecoveryBindingsAfterLateRestore = savedDefaultWasUnresolved;
 				if (options.thinkingLevel !== undefined) {
 					thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
@@ -4956,12 +5427,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						savedDefault: existingSession.models.default,
 						credentialSessionId,
 						...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
+						...(modelMatchPreferences.usageOrder ? { usageOrder: modelMatchPreferences.usageOrder } : {}),
 					});
 					if (
 						recovery?.model &&
 						(!preferredCredentialProvider || recovery.model.provider === preferredCredentialProvider)
 					) {
 						model = recovery.model;
+						restoredSavedSelector = undefined;
+						restoredSavedAllowedModels = undefined;
 						if (options.thinkingLevel !== undefined) {
 							thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
 						} else if (restoredThinkingLevel !== undefined && restoredThinkingLevel !== ThinkingLevel.Inherit) {
@@ -4977,6 +5451,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							thinkingLevel = resolveThinkingLevelForModel(model, recoveredLevel);
 						}
 						recoveredSessionDefault = recovery;
+						recoveredMaterializationDefaultChain = undefined;
 						startupActiveModelProfile = undefined;
 						modelFallbackMessage =
 							"Saved session model is no longer registered; restored the durable default preset instead.";
@@ -4991,6 +5466,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// normal unavailable-model path below.
 				if (!lateRecoveryAccepted && hadProvisionalRecovery) {
 					model = undefined;
+					restoredSavedSelector = undefined;
+					restoredSavedAllowedModels = undefined;
 					recoveredSessionDefault = undefined;
 					startupActiveModelProfile = undefined;
 					modelFallbackMessage = `Could not restore model ${defaultModelEntries.join(" -> ")}`;
@@ -5128,6 +5605,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				allowedFallbackCandidates,
 				modelRegistry.automaticProviderOrder(credentialSessionId),
 			)) {
+				if (interruptedMaterialization && isImageOnlyModel(candidate)) continue;
 				if (await hasModelApiKey(candidate)) {
 					model = candidate;
 					break;
@@ -5216,6 +5694,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			settings,
 		});
 		const toolContextStore = new ToolContextStore(getSessionContext);
+		toolSession.getToolUIContext = () => toolContextStore.getUIContext();
 
 		const registeredTools = extensionRunner?.getAllRegisteredTools() ?? [];
 		let wrappedExtensionTools: Tool[];
@@ -5346,7 +5825,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 
 		const reloadSshTool = async (): Promise<AgentTool | null> => {
-			if (!requestedToolNameSet.has("ssh")) return null;
+			// `ssh` is withheld from a confined session (CONFINED_SESSION_TOOL_NAMES).
+			if (!requestedToolNameSet.has("ssh") || sessionManager.isFilesystemConfined()) return null;
 			const { loadSshTool } = await import("../tools/ssh");
 			const sshTool = (await loadSshTool({
 				...toolSession,
@@ -5372,6 +5852,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			getToolContext: () => toolContextStore.getContext(),
 			emitEvent: event => cursorEventEmitter?.(event),
 			createEventEmitter: () => agent.createExternalEventEmitterForCurrentRun(),
+			filesystemRoot: () => (sessionManager.isFilesystemConfined() ? sessionManager.getCwd() : undefined),
 		});
 
 		const repeatToolDescriptions = settings.get("repeatToolDescriptions");
@@ -5396,7 +5877,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		for (const warning of discoveredContextFileWarnings) {
 			logger.warn("Context file discovery warning", { warning });
 		}
-		const intentField = intentTracingEnabled ? INTENT_FIELD : undefined;
 		const rebuildSystemPrompt = async (
 			toolNames: string[],
 			tools: Map<string, AgentTool>,
@@ -5417,11 +5897,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// epoch additionally fences overlapping rebuilds, so a slower earlier
 			// pass cannot publish over a newer one.
 			const gjcPassEpoch = gjcRuntimeStore.beginPass();
+			const activeModel = candidateModel ?? agent?.state.model ?? model;
 			const promptTools = (() => {
 				const previousPromptMetadataModel = promptMetadataModel;
 				promptMetadataModel = candidateModel;
 				try {
-					const activeModel = candidateModel ?? agent?.state.model ?? model;
 					// Codex renames reserved tool names on the wire; the prompt must
 					// refer to the tools by the names the model actually receives.
 					const overrides =
@@ -5448,12 +5928,24 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				: undefined;
 
 			const browserBackend = resolveBrowserBackend(settings);
+			const confinementNotice = sessionManager.isFilesystemConfined()
+				? [
+						"This session is confined to its current working directory and descendants.",
+						"Do not read, write, search, or run commands against a parent directory or any other path outside that root.",
+						"On macOS the shell process is sandboxed to that root, so command text cannot read or write outside it either.",
+					].join(" ")
+				: undefined;
 			const appendPrompt =
-				[memoryInstructions, browserBackend.developerInstructions].filter(Boolean).join("\n\n") || undefined;
+				[memoryInstructions, browserBackend.developerInstructions, confinementNotice]
+					.filter(Boolean)
+					.join("\n\n") || undefined;
 			let pluginSystemAppendices = "";
-			if (options.loadGjcPlugins !== false) {
+			if (loadInstalledPlugins) {
 				try {
-					pluginSystemAppendices = await renderAlwaysOnSystemAppendices({ cwd: getLiveCwd() });
+					pluginSystemAppendices = await renderAlwaysOnSystemAppendices({
+						cwd: getLiveCwd(),
+						includeProject: includeProjectPlugins,
+					});
 				} catch (error) {
 					gjcProducersComplete = false;
 					logger.warn("Failed to render GJC plugin system appendices", { error: safeErrorForLog(error) });
@@ -5484,7 +5976,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				pluginAppendices: pluginSystemAppendices,
 				repeatToolDescriptions,
 				reasoningLanguage: settings.get("reasoningLanguage"),
-				intentField,
+				intentField: resolveIntentFieldForModel(intentTracingEnabled, activeModel),
 				toolDiscoveryActive: effectiveDiscoveryMode === "all" || mcpDiscoveryEnabled,
 				eagerTasks: resolveEagerTasks(),
 				secretsEnabled,
@@ -5539,7 +6031,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const normalizedRequested = requestedToolNames.filter(name => toolRegistry.has(name));
 		const explicitRequestedToolNames = hasExplicitToolNames ? normalizedRequested : [];
 		const requestedToolNameSet = new Set(normalizedRequested);
-		const effectiveDiscoveryMode = resolveEffectiveDiscoveryMode(settings, explicitMcpConfigPath);
+		const effectiveDiscoveryMode = resolveEffectiveDiscoveryMode(
+			settings,
+			explicitMcpConfigPath,
+			mcpCatalogSourceAvailable,
+		);
 		const mcpDiscoveryEnabled = effectiveDiscoveryMode !== "off";
 		const discoveryDefaultServerNames = new Set(settings.get("mcp.discoveryDefaultServers") ?? []);
 		const deferConventionalMcpAutoload = mcpDiscoveryEnabled && settings.get("mcp.discoveryDeferAutoload");
@@ -5776,9 +6272,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// session-owned barrier makes any pre-admission artifact transformation
 			// visible before this provider context is normalized.
 			await session?.awaitPendingContextTransformations();
-			return !trustedPromptOnly && extensionRunner
-				? await extensionRunner.emitContext(messages, scope, signal)
-				: messages;
+			const snapshot =
+				session && !trustedPromptOnly && extensionRunner?.hasHandlers("context")
+					? structuredClone(messages)
+					: undefined;
+			const transformed =
+				!trustedPromptOnly && extensionRunner
+					? await extensionRunner.emitContext(messages, scope, signal)
+					: messages;
+			if (snapshot && !util.isDeepStrictEqual(snapshot, transformed)) {
+				session?.noteProviderRequestContextTransform(snapshot, transformed);
+			}
+			return transformed;
 		};
 		const onPayload =
 			!trustedPromptOnly && extensionRunner
@@ -5824,6 +6329,33 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// A provider-setup commit since `model` was selected may have moved its provider. Rebind the
 		// exact provider/id to the committed catalog, or fail closed: never reselect, which could leave
 		// the saved model's provider. No await may separate the final check from the Agent construction.
+		// A commit that interrupted the saved-model restore must not be papered over by a fallback that
+		// selects a different id on the committed endpoint: the saved selector is authoritative, so
+		// rebind it or fail closed instead of starting on a model the transcript never named.
+		if (model && selectionInterrupted) {
+			const selectedSavedSelector = restoredSavedSelector ?? defaultModelEntries[0];
+			if (
+				selectedSavedSelector &&
+				!modelMatchesSavedSelector(model, selectedSavedSelector, {
+					availableModels: interruptedMaterialization
+						? (restoredSavedAllowedModels ?? allowedModels)
+						: modelRegistry.getAvailable(credentialSessionId),
+					modelRegistry,
+					settings,
+					matchPreferences: modelMatchPreferences,
+					sessionId: providerSessionId,
+					credentialSessionId,
+					...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
+					...(interruptedMaterialization ? { chatRoleFilter: "chat" as const } : {}),
+				})
+			) {
+				const saved = parseModelString(selectedSavedSelector);
+				throw new Error(
+					`Model ${saved ? `${saved.provider}/${saved.id}` : selectedSavedSelector} is no longer available after its provider configuration changed.`,
+				);
+			}
+		}
+
 		while (model && savedModelCommitChanged()) {
 			const { provider, id, api } = model;
 			const findRebound = (): Model | undefined =>
@@ -5875,7 +6407,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							options: { intentTracing: boolean },
 						): void;
 					}
-				).importSnapshot(options.forkContextSeed.appendOnlyPrefixSnapshot, { intentTracing: !!intentField });
+				).importSnapshot(options.forkContextSeed.appendOnlyPrefixSnapshot, {
+					intentTracing: intentTracingEnabled && supportsIntentField(model) && !isIntentFieldDisabled(),
+				});
 			}
 			(
 				appendOnlyContext as AppendOnlyContextManager & {
@@ -6118,7 +6652,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					registryKey: event.registryKey,
 				});
 			},
-			intentTracing: !!intentField,
+			intentTracing: intentTracingEnabled,
 			getToolChoice: () => session?.nextToolChoice(),
 			telemetry: options.telemetry,
 			appendOnlyContext,
@@ -6157,14 +6691,17 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (deferredMcpTurnReady) void deferredMcpTurnReady.promise.catch(() => {});
 
 		const listDeclaredSessionMcpServers = async (): Promise<SessionMcpDeclaredServer[]> => {
-			const projectMcp = nativeProjectMcpAutoload(settings);
-			const loaded = await loadAllMCPConfigs(session?.sessionManager.getCwd() ?? cwd, {
+			const currentSessionManager = session?.sessionManager ?? sessionManager;
+			const currentConfinedMcp = currentSessionManager.isFilesystemConfined();
+			const projectMcp = nativeProjectMcpAutoload(settings, currentConfinedMcp);
+			const loaded = await loadAllMCPConfigs(currentSessionManager.getCwd(), {
 				agentDir,
 				enableProjectConfig: projectMcp.enableProjectConfig,
 				autoloadOnly: false,
 				includeDisabled: true,
 				nativeOnly: true,
 				settings,
+				confined: currentConfinedMcp,
 			});
 			// omitUnapprovedProjectStdio deletes the source entry too; keep a copy so
 			// an unapproved server can still be reported as disabled.
@@ -6288,6 +6825,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			agent,
 			thinkingLevel,
 			sessionManager,
+			confineNetworkMode: sessionManager.isFilesystemConfined() ? (options.confineNetwork ?? "none") : undefined,
 			settings,
 			trustedPromptOnly,
 			requiredMaintenanceModel: options.requiredMaintenanceModel,
@@ -6328,6 +6866,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							} else {
 								const reloaded = await loadSkills({
 									...settings.getGroup("skills"),
+									...confinedSkillScope(sessionManager),
 									agentDir,
 									profileAuthority,
 									cwd: reloadCwd,
@@ -6405,7 +6944,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			asyncJobProviderSessionId: options.providerSessionId,
 			providerSessionId: options.providerSessionId,
 			credentialSessionId,
-			credentialStoreIdentity: startupAuthConfig?.credentialStoreIdentity,
+			credentialStoreIdentity: activeCredentialStoreIdentity,
 			providerCacheSessionId: providerSessionId,
 			forkContextSeed: options.forkContextSeed,
 			providerSessionState: options.providerSessionState,
@@ -6418,6 +6957,47 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Defer profile activation until explicit model pin validation occurs (#5919).
 		if (!options.deferModelProfileActivation) {
 			session.setActiveModelProfile(startupActiveModelProfile);
+		}
+		// Materialization committed the new default chain before the interrupted session append.
+		// Make that chain effective for the first turn; read-only snapshots keep it in memory only.
+		if (interruptedMaterialization && !hasExplicitModel && model && !recoveredSessionDefault) {
+			const recovered = recoveredMaterializationDefaultChain;
+			if (recovered && recovered.entries.length > 0) {
+				const targetSessionId = sessionManager.getSessionId();
+				await withMaterializationEvidence(settings, durableSnapshot => {
+					if (sessionManager.getSessionId() !== targetSessionId) return;
+					// Startup awaits can outlive a newer durable default write or chain append.
+					// Re-read both the receipt and the persisted target chain before publishing.
+					const currentDefaultEntries = normalizeModelSelectorValue(settings.getModelRole("default"));
+					const recoveryStillCurrent =
+						currentDefaultEntries.length === recovered.entries.length &&
+						currentDefaultEntries.every((entry, index) => entry === recovered.entries[index]) &&
+						isCurrentInterruptedModelProfileMaterialization({
+							durableSnapshot,
+							settings,
+							sessionId: sessionManager.getSessionId(),
+							transcriptIdentity: sessionManager.getModelProfileMaterializationTranscriptIdentity(),
+							persistedChain: session.getConfiguredModelChainState("default"),
+							persistedChainEntryId: session.sessionManager.getModelProfileMaterializationKey(),
+							currentDefaultEntries,
+						});
+					if (recoveryStillCurrent) {
+						if (sessionManager.isReadOnlySnapshot()) {
+							session.installRecoveredDefaultFallbackChain(
+								recovered.entries,
+								undefined,
+								recovered.activeIndex,
+								recovered.skips,
+								{
+									emitResolutionEvent: false,
+								},
+							);
+						} else {
+							session.setConfiguredModelChain("default", recovered.entries, "modelRoles");
+						}
+					}
+				});
+			}
 		}
 		if (retainedRecoveryBindingsAfterLateRestore) session.markStartupRecoveryBindingsRequired();
 		if (recoveredSessionDefault)

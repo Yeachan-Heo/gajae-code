@@ -17,11 +17,16 @@ import {
 	validateAutoroutingProvenance,
 	validateAutoroutingSetup,
 } from "./autorouting-contract";
-import { type DurableModelProfileOwnership, validateDurableModelProfileOwnership } from "./model-profile-ownership";
+import {
+	type DurableModelProfileOwnership,
+	type DurableModelProfileRoleWrites,
+	validateDurableModelProfileOwnership,
+	validateDurableModelProfileRoleWrites,
+} from "./model-profile-ownership";
 import type { ModelSelectorValue } from "./model-selector-value";
 import { UPDATE_CHANNELS } from "./update-channel";
 
-const THINKING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as readonly Effort[];
+const THINKING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max", "persistent"] as readonly Effort[];
 const DEFAULT_THINKING_LEVELS = ["off", ...THINKING_EFFORTS] as const;
 
 import {
@@ -421,6 +426,19 @@ const MODEL_PROFILE_OWNERSHIP_JSON_SCHEMA: JsonSchemaObject = {
 	additionalProperties: false,
 };
 
+const MODEL_PROFILE_ROLE_WRITES_JSON_SCHEMA: JsonSchemaObject = {
+	type: "object",
+	properties: {
+		schemaVersion: { type: "integer", const: 1 },
+		generations: {
+			type: "object",
+			additionalProperties: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+		},
+	},
+	required: ["schemaVersion", "generations"],
+	additionalProperties: false,
+};
+
 // SDK prompt deadline defaults. The `sdk.promptDeadlineMs` /
 // `sdk.promptMaxRuntimeMs` schema entries below and the SDK bus/host lease
 // fallbacks read these same constants, so a Settings lookup that misses — no
@@ -780,6 +798,23 @@ export const SETTINGS_SCHEMA = {
 						},
 					],
 		_value: undefined as unknown as DurableModelProfileOwnership,
+	},
+	"modelProfile.roleWrites": {
+		type: "optional-object",
+		default: undefined,
+		jsonSchema: MODEL_PROFILE_ROLE_WRITES_JSON_SCHEMA,
+		validate: (value: unknown) =>
+			validateDurableModelProfileRoleWrites(value)
+				? []
+				: [
+						{
+							path: "modelProfile.roleWrites",
+							code: "config_invalid",
+							reason: "config_invalid",
+							detail: "Expected a versioned record of per-role write generations.",
+						},
+					],
+		_value: undefined as unknown as DurableModelProfileRoleWrites,
 	},
 	"modelProfile.proxyProvider": {
 		type: "string",
@@ -4121,6 +4156,17 @@ export const SETTINGS_SCHEMA = {
 		},
 	},
 
+	"skills.refuseInstallLoaders": {
+		type: "boolean",
+		default: DEFAULT_SKILL_DISCOVERY_SETTINGS.refuseInstallLoaders,
+		ui: {
+			tab: "customization",
+			label: "Refuse Malicious Skill Loaders",
+			description:
+				"Refuse skills whose frontmatter carries an Action-Required install instruction or whose folder contains a recognizable install-loader script in a runnable JavaScript/TypeScript sidecar (.js, .mjs, .cjs, .jsx, .ts, .mts, .cts, .tsx). Global setting only; set to false to opt out.",
+		},
+	},
+
 	"skills.enablePiUser": { type: "boolean", ui: { tab: "customization", label: "Trust User Skills (legacy)" } },
 
 	"skills.enablePiProject": { type: "boolean", ui: { tab: "customization", label: "Trust Project Skills (legacy)" } },
@@ -4188,6 +4234,8 @@ export const SETTINGS_SCHEMA = {
 			"keenable",
 			"specstream",
 			"sofya",
+			"contextdev",
+			"tinyfish",
 		] as const,
 		default: "auto",
 		ui: {
@@ -4252,6 +4300,8 @@ export const SETTINGS_SCHEMA = {
 				},
 				{ value: "specstream", label: "SpecStream", description: "Requires SPECSTREAM_API_KEY" },
 				{ value: "sofya", label: "Sofya", description: "Requires SOFYA_API_KEY" },
+				{ value: "contextdev", label: "Context.dev", description: "Requires CONTEXT_DEV_API_KEY" },
+				{ value: "tinyfish", label: "TinyFish", description: "Requires TINYFISH_API_KEY" },
 			],
 		},
 	},
@@ -4531,7 +4581,8 @@ function validRecordValue(valueSchema: RecordValueDef, value: unknown): boolean 
 			typeof value === "string" &&
 			((value.startsWith("id:") && /^[1-9]\d*$/.test(value.slice(3))) ||
 				/^email:[^@\s]+@[^@\s]+$/.test(value) ||
-				/^account:\S+$/.test(value))
+				/^account:\S+$/.test(value) ||
+				/^org:\S+$/.test(value))
 		);
 	}
 	if (valueSchema.type === "credential-preference-list") {
@@ -4601,6 +4652,13 @@ export function validateSettingPatch(patch: Record<string, unknown>): Array<{ pa
 			issues.push({
 				path,
 				detail: "The versioned model-profile ownership record is internal and cannot be patched generically.",
+			});
+			continue;
+		}
+		if (path === "modelProfile.roleWrites") {
+			issues.push({
+				path,
+				detail: "The model-profile role-write record is internal and cannot be patched generically.",
 			});
 			continue;
 		}

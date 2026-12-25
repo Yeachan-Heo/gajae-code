@@ -16,6 +16,8 @@ export type SdkErrorCode =
 export class SdkClientError extends Error {
 	readonly code: SdkErrorCode;
 	readonly details: unknown;
+	/** Present as false when the failure explicitly reports a pre-admission refusal. */
+	readonly admitted?: false;
 	/** True only when the SDK client itself reported a transport failure, never for a server error frame. */
 	readonly transport: boolean;
 	/**
@@ -37,6 +39,8 @@ export class SdkClientError extends Error {
 		this.name = "SdkClientError";
 		this.code = code;
 		this.details = details;
+		if (details !== null && typeof details === "object" && (details as { admitted?: unknown }).admitted === false)
+			this.admitted = false;
 		this.transport = options.transport === true;
 		if (reconnect) this.reconnect = reconnect;
 	}
@@ -472,6 +476,44 @@ export class SdkClient {
 		options: SdkRequestOptions & { idempotencyKey: string },
 	): Promise<unknown> {
 		return this.global("session.release_idle", target, options);
+	}
+
+	/** Query the durable exit receipt for an exact session host identity. */
+	async exitReceipt(
+		filter: {
+			sessionId: string;
+			receiptId?: string;
+			endpointGeneration?: number;
+			pid?: number;
+			hostIncarnation?: string;
+			processIncarnation?: string;
+			endpointIncarnation?: string;
+			stateRoot?: string;
+		},
+		options: SdkRequestOptions = {},
+	): Promise<unknown> {
+		return this.global("session.exit_receipt", filter, options);
+	}
+
+	/**
+	 * Acknowledge one durable exit receipt by its exact identity. Provide
+	 * `receiptId` or a filter that matches exactly one receipt; a filter matching
+	 * multiple receipts is rejected so unrelated incarnations are not cleared.
+	 */
+	async acknowledgeExitReceipt(
+		filter: {
+			sessionId: string;
+			receiptId?: string;
+			endpointGeneration?: number;
+			pid?: number;
+			hostIncarnation?: string;
+			processIncarnation?: string;
+			endpointIncarnation?: string;
+			stateRoot?: string;
+		},
+		options: SdkRequestOptions = {},
+	): Promise<unknown> {
+		return this.global("session.acknowledge_exit_receipt", filter, options);
 	}
 
 	async global(

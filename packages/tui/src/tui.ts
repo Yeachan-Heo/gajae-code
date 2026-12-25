@@ -24,6 +24,7 @@ import {
 	isImageProtocolForced,
 	isUnderTerminalMultiplexer,
 	type KittyPlacementReference,
+	SIXEL_FALLBACK_PLACEHOLDER,
 	setCellDimensions,
 	setTerminalImageProtocol,
 	TERMINAL,
@@ -311,6 +312,19 @@ export interface Component {
 	render(width: number): string[];
 
 	/**
+	 * Whether this component's rendered rows are settled and may be committed to
+	 * native terminal scrollback. Unsettled components (for example a running tool
+	 * card) stay in the live viewport until their final height is known. Defaults
+	 * to settled when omitted.
+	 */
+	isTranscriptSettled?(): boolean;
+
+	/** Freeze a running preview to a stable start row when later content needs to scroll past it. */
+	deferTranscriptResult?(appendResult: (start: Component) => void): void;
+	/** Component-owned substitute rows when a live preview would obscure durable history. */
+	renderTranscriptStatus?(width: number, rendered: readonly string[]): string | readonly string[];
+
+	/**
 	 * Optional handler for keyboard input when component has focus
 	 */
 	handleInput?(data: string): void;
@@ -397,6 +411,13 @@ export interface ViewportAnchorRow {
 export interface ViewportAnchorRender {
 	lines: string[];
 	anchors: Array<ViewportAnchorRow | null>;
+	/** Live suffix and its compact replacement. A bottom-aligned side pane
+	 * may need to recompose some preceding rows without changing their left lane. */
+	preview?: { start: number; compact: string[]; rewind?: number; paddingDelta?: number };
+	/** Rows above a bottom-aligned transcript when the adjacent pane is taller. */
+	lanePadding?: number;
+	/** Available even if the final tool settles in the same frame as a pane toggle. */
+	laneWidth?: number;
 }
 
 export interface ViewportAnchorProvider extends Component {
@@ -444,7 +465,15 @@ export function renderComponentWithViewportAnchors(component: Component, width: 
 		return rendered;
 	}
 	const lines = component.render(width);
-	return { lines, anchors: lines.map(() => null) };
+	const result: ViewportAnchorRender = { lines, anchors: lines.map(() => null) };
+	if (component.isTranscriptSettled?.() === false) {
+		const status = component.renderTranscriptStatus?.(width, lines);
+		result.preview = {
+			start: 0,
+			compact: status === undefined ? [] : typeof status === "string" ? [status] : status.slice(),
+		};
+	}
+	return result;
 }
 
 export function renderComponentWithViewportAnchorSource(
@@ -737,6 +766,14 @@ export class Container implements ViewportAnchorProvider {
 		this.#advanceRenderRevision();
 	}
 
+	/** Propagate unsettled transcript state from nested children. */
+	isTranscriptSettled(): boolean {
+		for (const child of this.children) {
+			if (child.isTranscriptSettled?.() === false) return false;
+		}
+		return true;
+	}
+
 	/** Registers a direct child as eligible for semantic viewport anchoring. */
 	setViewportAnchorSource(component: Component, source: ViewportAnchorSource | null): void {
 		if (source !== null && !isViewportAnchorSourceRenderer(component)) {
@@ -766,6 +803,8 @@ export class Container implements ViewportAnchorProvider {
 
 	renderWithViewportAnchors(width: number): ViewportAnchorRender {
 		width = Math.max(1, width);
+		let preview: ViewportAnchorRender["preview"];
+		let pending: { child: Component; start: number; count: number }[] | undefined;
 		const lines: string[] = [];
 		const anchors: Array<ViewportAnchorRow | null> = [];
 		for (const child of this.children) {
@@ -774,13 +813,83 @@ export class Container implements ViewportAnchorProvider {
 				source === undefined
 					? safeRenderComponentWithViewportAnchors(child, width, "container-child")
 					: safeRenderComponentWithViewportAnchorSource(child, width, source, "container-anchor-child");
+			if (rendered.preview) {
+				const previousPreview = preview;
+				preview = {
+					start: previousPreview?.start ?? lines.length + rendered.preview.start,
+					compact: previousPreview
+						? previousPreview.compact.length === 0 || rendered.preview.compact.length === 0
+							? []
+							: previousPreview.compact.concat(rendered.preview.compact)
+						: rendered.preview.compact,
+					rewind: previousPreview?.rewind ?? rendered.preview.rewind,
+					paddingDelta: previousPreview?.paddingDelta ?? rendered.preview.paddingDelta,
+				};
+				if (child.deferTranscriptResult) {
+					pending ??= [];
+					pending.push({ child, start: lines.length, count: rendered.lines.length });
+				}
+			} else if (preview && rendered.lines.length > 0) {
+				// A real sibling (not an empty placeholder) must be able to scroll
+				// past these previews. Replace them before composing the IRC pane.
+				for (const item of pending?.reverse() ?? []) {
+					deferTranscriptResult(this, item.child, null);
+					const marker = safeRenderComponent(item.child, width, "transcript-start");
+					lines.splice(item.start, item.count, ...marker);
+					anchors.splice(item.start, item.count, ...marker.map(() => null));
+				}
+				pending = undefined;
+				preview = undefined;
+			}
 			for (let index = 0; index < rendered.lines.length; index++) {
 				lines.push(rendered.lines[index]);
 				anchors.push(rendered.anchors[index] ?? null);
 			}
 		}
-		return { lines, anchors };
+		return preview ? { lines, anchors, preview } : { lines, anchors };
 	}
+}
+
+/** Only a trailing run of previews may hold the scrollback frontier. Once a
+ * durable sibling follows, its rows cannot be inserted into history later. */
+function prepareTranscriptTail(
+	parent: Container,
+	pinned: Component | null,
+	width: number,
+): Map<number, ViewportAnchorRender> | undefined {
+	let prepared: Map<number, ViewportAnchorRender> | undefined;
+	const children = parent.children;
+	const boundary = pinned === null ? -1 : children.indexOf(pinned);
+	const end = boundary < 0 ? children.length : boundary;
+	for (let i = 0; i < end - 1; i++) {
+		const child = children[i];
+		if (!child.deferTranscriptResult || child.isTranscriptSettled?.() !== false) continue;
+		let next = i + 1;
+		for (; next < end; next++) {
+			const sibling = children[next];
+			if (sibling.isTranscriptSettled?.() === false) continue;
+			// A settled sibling is a boundary only if it contributes a row.
+			// Reuse this render in the main pass, including empty results.
+			prepared ??= new Map();
+			const rendered = prepared.get(next) ?? safeRenderComponentWithViewportAnchors(sibling, width, "tui-child");
+			prepared.set(next, rendered);
+			if (rendered.lines.length) break;
+		}
+		if (next === end) break;
+		deferTranscriptResult(parent, child, pinned);
+	}
+	return prepared;
+}
+
+function deferTranscriptResult(parent: Container, child: Component, pinned: Component | null): void {
+	child.deferTranscriptResult?.(start => {
+		if (!parent.hasLiveChild(child)) return;
+		const index = parent.children.indexOf(child);
+		parent.detachChild(child);
+		parent.children.splice(index, 0, start);
+		const footer = pinned === null ? -1 : parent.children.indexOf(pinned);
+		parent.children.splice(footer < 0 ? parent.children.length : footer, 0, child);
+	});
 }
 
 const MAX_REPORTED_RENDER_ERRORS = 200;
@@ -917,6 +1026,92 @@ type KittyPlacementDeletePlan = {
 
 function reflowBoundaryText(line: string): string {
 	return Bun.stripANSI(line).replace(/\s+/g, "");
+}
+
+type LaneHistory = { rows: string[]; top: number; width: number; offset: number };
+
+// Ignore box edges that repeat on every wrapped row and the variable-length
+// horizontal fill of a card header. Keep text inside a card in reading order.
+function laneText(line: string, width: number): string {
+	// The IRC split replaces a Sixel row with text. Compare both forms as
+	// the same admitted content without slicing the graphics payload.
+	if (TERMINAL.imageProtocol === ImageProtocol.Sixel && TERMINAL.isImageLine(line)) {
+		return reflowBoundaryText(SIXEL_FALLBACK_PLACEHOLDER);
+	}
+	return reflowBoundaryText(sliceByColumn(line, 0, width, false))
+		.replace(/^│(.*)│$/u, "$1")
+		.replace(/^([┌├└])─+(.*?)─*([┐┤┘])$/u, "$1$2$3");
+}
+
+// Preserve physical blank rows in both exact and interrupted matches.
+// laneText removes whitespace, so this cannot collide with a wrapped fragment.
+function boundaryText(line: string, width: number): string {
+	return laneText(line, width) || "\n";
+}
+
+// A fold can interrupt the prefix but leave the conversation across the
+// admission boundary intact. Use text on both sides, excluding the old preview.
+function matchLaneBoundary(
+	previous: LaneHistory,
+	current: LaneHistory,
+	row: number,
+	fragment: string,
+	previewStart: number,
+): { row: number; prefix?: string } {
+	if (previewStart <= previous.top || previous.top <= previous.offset) return { row };
+	const visible = previous.rows
+		.slice(previous.top, previewStart)
+		.map(line => boundaryText(line, previous.width))
+		.join("")
+		.slice(fragment.length);
+	if (!visible) return { row };
+	const remaining = current.rows.slice(row, current.top).map(line => boundaryText(line, current.width));
+	const body = remaining.join("");
+	let admitted = fragment;
+	// Extend through repeated rows until the match is unambiguous.
+	for (let i = previous.top - 1; i >= previous.offset; i--) {
+		const part = boundaryText(previous.rows[i], previous.width);
+		admitted = part + admitted;
+		const anchor = admitted + visible;
+		const start = body.indexOf(anchor);
+		if (start < 0) break;
+		if (body.indexOf(anchor, start + 1) >= 0) continue;
+		let boundary = start + admitted.length;
+		for (const text of remaining) {
+			if (boundary < text.length) return { row, prefix: text.slice(0, boundary) };
+			boundary -= text.length;
+			row++;
+			if (!boundary) break;
+		}
+		break;
+	}
+	return { row };
+}
+
+function mapLaneHistory(
+	previous: LaneHistory,
+	current: LaneHistory,
+	fragment = "",
+	previousPreviewStart = previous.top,
+): { row: number; prefix?: string; complete: boolean } {
+	const committed =
+		previous.rows
+			.slice(previous.offset, previous.top)
+			.map(line => boundaryText(line, previous.width))
+			.join("") + fragment;
+	let matched = 0;
+	let row = current.offset;
+	while (row < current.top && matched < committed.length) {
+		const text = boundaryText(current.rows[row], current.width);
+		if (!committed.startsWith(text, matched)) {
+			const rest = committed.slice(matched);
+			if (text.startsWith(rest)) return { row, prefix: rest, complete: true };
+			return { ...matchLaneBoundary(previous, current, row, fragment, previousPreviewStart), complete: false };
+		}
+		matched += text.length;
+		row++;
+	}
+	return { row, complete: matched === committed.length };
 }
 
 function findSafeReflowSuffixStart(previousFrameLines: string[], nextFrameLines: string[]): number {
@@ -1209,6 +1404,16 @@ export class TUI extends Container {
 	#compactReplayFrontier = false;
 	#nativeScrollbackAdmissionPending = false;
 	#transcriptIdentityResetPending = false;
+	#liveTailActive = false;
+	#liveTailBaselineViewportTop = 0;
+	#livePreviewStart: number | undefined;
+	// Last painted preview frame, independent of the normalization cache.
+	#liveAdmissionRows: string[] = [];
+	#liveLaneWidth: number | undefined;
+	#liveLaneOffset = 0;
+	#liveLanePadding = 0;
+	#partialLaneRow: { row: number; prefix: string } | undefined;
+	#foldedHistory: LaneHistory | undefined;
 	#manualViewportTop: number | undefined;
 	#manualResumeViewportTop: number | undefined; // Preserved through temporary stop/start while manual history is active.
 	#viewportAnchorComponent: Component | null = null;
@@ -1554,6 +1759,12 @@ export class TUI extends Container {
 		return this.#clearOnShrink;
 	}
 
+	/** Viewport rows available to live (unsettled) transcript content above the pinned suffix. */
+	getLiveTranscriptRowBudget(): number {
+		const suffixRows = Math.max(0, this.#latestRenderedSuffixLineCount);
+		return Math.max(1, this.terminal.rows - suffixRows);
+	}
+
 	setClearOnShrink(enabled: boolean): void {
 		this.#clearOnShrink = enabled;
 		if (!enabled) this.#compactReplayFrontier = false;
@@ -1724,6 +1935,12 @@ export class TUI extends Container {
 		this.#nativeScrollbackViewportTop = 0;
 		this.#compactReplayFrontier = false;
 		this.#nativeScrollbackAdmissionPending = false;
+		this.#liveTailActive = false;
+		this.#liveTailBaselineViewportTop = 0;
+		this.#livePreviewStart = undefined;
+		this.#liveAdmissionRows = [];
+		this.#partialLaneRow = undefined;
+		this.#foldedHistory = undefined;
 		this.#manualResumeViewportTop = undefined;
 		this.#transcriptIdentityResetPending = true;
 		this.#manualOutputNotice = false;
@@ -3052,12 +3269,25 @@ export class TUI extends Container {
 			this.#manualResumeViewportTop = undefined;
 		}
 		const displayedFrameLines = this.#previousLines.length || this.#latestRenderedLines.length;
-		if (displayedFrameLines > 0 && this.#manualViewportTop !== undefined) {
-			// The manual viewport's logical row is not a physical screen coordinate.
+		if (displayedFrameLines > 0 && (this.#manualViewportTop !== undefined || this.#liveTailActive)) {
+			// The manual viewport's logical row is not a physical screen coordinate, and
+			// a live tail's unsettled rows must never scroll into native scrollback.
 			// Insert a blank bottom handoff row and discard the pinned row rather than
-			// scrolling committed history into native scrollback. start() redraws the
-			// pinned suffix on resume.
+			// emitting a scroll-producing CRLF at the bottom margin. start() redraws the
+			// viewport and pinned suffix on resume.
 			const bottomRow = Math.max(1, this.terminal.rows);
+			// During suspension the terminal can independently reflow visible
+			// conversation rows into history. Remove only the owned, restorable
+			// viewport before handoff, never the native history or shell prefix.
+			if (
+				temporary &&
+				this.#livePreviewStart !== undefined &&
+				this.#manualViewportTop === undefined &&
+				this.#liveTailBaselineViewportTop > 0 &&
+				displayedFrameLines >= bottomRow
+			) {
+				this.#writeTerminal("\x1b[H\x1b[0J");
+			}
 			this.#writeTerminal(`\x1b[${bottomRow};1H\x1b[1L`);
 			this.#hardwareCursorRow = bottomRow - 1;
 		} else if (displayedFrameLines > 0) {
@@ -3094,7 +3324,12 @@ export class TUI extends Container {
 			this.#handoffHeight = this.terminal.rows;
 			this.#restartDurableLineCount = this.#durableLineCount;
 			this.#restartDurableRenderedLines = this.#durableRenderedLines.slice();
-			this.#restartDurableRawLines = this.#durableRawLines.slice();
+			// A live preview can have admitted more rows since the last durable
+			// frame. Resume must match against what was actually on screen.
+			this.#restartDurableRawLines =
+				this.#liveTailActive && this.#liveAdmissionRows.length
+					? this.#liveAdmissionRows.slice()
+					: this.#durableRawLines.slice();
 			this.#restartDurableWidth = this.#previousWidth;
 		} else {
 			this.#handoffHeight = 0;
@@ -3106,6 +3341,7 @@ export class TUI extends Container {
 		this.#latestRenderedLines = [];
 		this.#kittyPlacementSpans = [];
 		this.#latestRaw = [];
+		this.#liveAdmissionRows = [];
 		this.#layoutSpareRaw = null;
 		this.#layoutSpareRendered = null;
 		this.#layoutSpareValid = false;
@@ -4898,6 +5134,64 @@ export class TUI extends Container {
 		const noticeRows = this.#manualOutputNotice && height > suffixLineCount ? 1 : 0;
 		return Math.max(0, height - suffixLineCount - noticeRows);
 	}
+
+	/**
+	 * Append settled rows below the live baseline to native scrollback without
+	 * replaying or erasing existing history. Each chunk paints the rows that are
+	 * about to scroll out, then advances the terminal one line per chunk row.
+	 */
+	#commitSettledRowsToScrollback(
+		lines: string[],
+		width: number,
+		height: number,
+		fromTop: number,
+		toTop: number,
+	): boolean {
+		let top = fromTop;
+		const partial = this.#partialLaneRow;
+		const laneWidth = this.#liveLaneWidth ?? width;
+		if (partial && partial.row === top && laneText(lines[top], laneWidth).startsWith(partial.prefix)) {
+			// A wider pane can merge the last committed fragment with text still
+			// on screen. Emit only the unseen suffix, keeping the live frame intact.
+			const plain = Bun.stripANSI(sliceByColumn(lines[top], 0, laneWidth, false));
+			// laneText excludes the opening frame from the matched content.
+			let end = /^\s*│.*│\s*$/u.test(plain) ? plain.indexOf("│") + 1 : 0;
+			let remaining = partial.prefix.length;
+			while (remaining && end < plain.length) {
+				if (!/\s/.test(plain[end++])) remaining--;
+			}
+			lines = lines.slice();
+			lines[top] = sliceByColumn(lines[top], visibleWidth(plain.slice(0, end)), width, false);
+		}
+		while (top < toTop) {
+			const chunk = Math.min(height, toTop - top);
+			const painted = this.#repaintViewportFromLines(
+				lines,
+				width,
+				height,
+				top,
+				null,
+				`commit settled scrollback rows (${fromTop} -> ${toTop})`,
+				true,
+				undefined,
+				false,
+				[],
+				[],
+				undefined,
+				true,
+			);
+			if (!painted) return false;
+			const scroll = `\x1b[${Math.max(1, height)};1H${"\r\x1bD".repeat(chunk)}`;
+			if (!this.#writeTerminal(scroll)) return false;
+			top += chunk;
+			this.#partialLaneRow = undefined;
+			// Persist the committed cursor after every successful chunk so a later
+			// write or repaint failure retries only the uncommitted suffix.
+			this.#liveTailBaselineViewportTop = top;
+			this.#nativeScrollbackViewportTop = Math.max(this.#nativeScrollbackViewportTop, top);
+		}
+		return true;
+	}
 	#resolveManualAnchor(frame: ViewportAnchorFrame): number | null {
 		const anchor = this.#manualViewportAnchor;
 		if (anchor === null) return null;
@@ -5364,16 +5658,25 @@ export class TUI extends Container {
 			this.#previousLines === this.#latestRenderedLines;
 		let previousKittyPlacementSpans = this.#kittyPlacementSpans;
 		const placementOwners = new Map<string, KittyPlacementOwner>();
+		const anchorRenderFailureCountBefore = viewportAnchorRenderFailureCount;
+		const prepared = prepareTranscriptTail(this, this.#bottomPinnedComponent, width);
 		const pinnedChildIndex =
 			this.#bottomPinnedComponent === null ? -1 : this.children.indexOf(this.#bottomPinnedComponent);
 		const hasStickySuffix = pinnedChildIndex >= 0;
-		const anchorRenderFailureCountBefore = viewportAnchorRenderFailureCount;
+		let unsettledLiveTailStart: number | null = null;
+		let preview: ViewportAnchorRender["preview"];
+		let previewEnd = 0;
+		let laneOffset = this.#liveLaneOffset - this.#liveLanePadding;
+		let lanePadding = 0;
+		let laneWidth = width;
 		for (let childIndex = 0; childIndex < this.children.length; childIndex++) {
 			const child = this.children[childIndex];
 			const componentRevision = child.getRenderRevision?.();
 			const source = child === this.#viewportAnchorComponent ? this.#viewportOutputSource : null;
 			const cached = this.#viewportAnchorRenderCache;
+			const preparedChild = prepared?.get(childIndex);
 			const reuseCached =
+				!preparedChild &&
 				renderScope === "layout" &&
 				componentRevision !== undefined &&
 				source !== null &&
@@ -5384,7 +5687,7 @@ export class TUI extends Container {
 				cached.sourceRevision === source.revision;
 			const rendered = reuseCached
 				? cached.rendered
-				: safeRenderComponentWithViewportAnchors(child, width, "tui-child");
+				: (preparedChild ?? safeRenderComponentWithViewportAnchors(child, width, "tui-child"));
 			const safeLines = reuseCached ? cached.safeLines : this.#sanitizeChildLines(child, rendered.lines);
 			const kittyPlacements = reuseCached
 				? cached.kittyPlacements
@@ -5408,6 +5711,35 @@ export class TUI extends Container {
 			}
 			renderedChildren.set(child, safeLines);
 			const childStart = renderedLines.length;
+			if (rendered.laneWidth !== undefined) {
+				laneWidth = rendered.laneWidth;
+				lanePadding = rendered.lanePadding ?? 0;
+				laneOffset = childStart + (reusedAnchor?.lines.length ?? 0) + (rendered.lanePadding ?? 0);
+			}
+			if (rendered.preview && (!hasStickySuffix || childIndex < pinnedChildIndex)) {
+				const offset = childStart + (reusedAnchor?.lines.length ?? 0);
+				if (!preview) laneOffset = offset + (rendered.lanePadding ?? 0);
+				previewEnd = offset + safeLines.length;
+				const previousPreview = preview;
+				preview = {
+					start: previousPreview?.start ?? offset + rendered.preview.start,
+					compact: previousPreview
+						? previousPreview.compact.length === 0 || rendered.preview.compact.length === 0
+							? []
+							: previousPreview.compact.concat(rendered.preview.compact)
+						: rendered.preview.compact,
+					rewind: previousPreview?.rewind ?? rendered.preview.rewind,
+					paddingDelta: previousPreview?.paddingDelta ?? rendered.preview.paddingDelta,
+				};
+			}
+			if (
+				unsettledLiveTailStart === null &&
+				child !== this.#bottomPinnedComponent &&
+				(!hasStickySuffix || childIndex < pinnedChildIndex) &&
+				child.isTranscriptSettled?.() === false
+			) {
+				unsettledLiveTailStart = childStart;
+			}
 			if (child === this.#viewportAnchorComponent && rendered.anchors.some(anchor => anchor !== null)) {
 				anchorFrame = { startRow: childStart, anchors: rendered.anchors };
 			}
@@ -5437,8 +5769,12 @@ export class TUI extends Container {
 				if (renderScope === "layout") TUI.#renderCounters.layoutAssemblyRows += 1;
 			}
 		}
+		const liveTailPresent = unsettledLiveTailStart !== null;
+		const wasLiveTailActive = this.#liveTailActive;
+		const settlingLiveTail = wasLiveTailActive && !liveTailPresent;
+		let liveTailRetainedFrontier = false;
 		const frameLineCount = renderedLines.length + (reusedAnchor?.lines.length ?? 0);
-		const sourceTranscriptLineCount = hasStickySuffix
+		let sourceTranscriptLineCount = hasStickySuffix
 			? this.children
 					.slice(0, pinnedChildIndex)
 					.reduce((count, child) => count + this.#pinnedChildLines(child, renderedChildren).length, 0)
@@ -5487,7 +5823,13 @@ export class TUI extends Container {
 		let stitched = false;
 		let frontierSpacerLineCount = 0;
 		let retainedFrontierContraction = false;
-		if (reusedAnchor !== null && layoutPrefixEligible && !layoutPrefixBlocked) {
+		if (
+			reusedAnchor !== null &&
+			layoutPrefixEligible &&
+			!layoutPrefixBlocked &&
+			!liveTailPresent &&
+			!wasLiveTailActive
+		) {
 			const reused = this.#reuseCachedLayoutPrefix(
 				width,
 				height,
@@ -5524,13 +5866,226 @@ export class TUI extends Container {
 				renderedLines = merged;
 			}
 			newLines = this.#constrainPinnedSuffix(renderedLines, height, renderedChildren);
+			// Folding a completed card above a running tool changes the logical
+			// coordinates of the frontier, not the terminal's existing history.
+			// Keep the expanded frame by reference: reopening the same card must
+			// not admit its already recorded rows (or preceding replies) twice.
+			if (
+				wasLiveTailActive &&
+				this.#livePreviewStart !== undefined &&
+				this.#manualViewportTop === undefined &&
+				!this.overlayStack.length
+			) {
+				// A terminal shrinking below its cursor scrolls the displaced top
+				// rows into history before our resize repaint. Account for them once,
+				// in the previous frame's coordinates, before mapping any folds.
+				if (!widthChanged && frontierPreviousHeight > height && hardwareCursorRow >= prevViewportTop + height) {
+					const displacedTop = Math.min(this.#livePreviewStart, hardwareCursorRow + 1 - height);
+					if (displacedTop > this.#liveTailBaselineViewportTop) {
+						this.#liveTailBaselineViewportTop = displacedTop;
+						this.#nativeScrollbackViewportTop = displacedTop;
+						this.#partialLaneRow = undefined;
+					}
+				}
+				const prefix = preview?.start ?? sourceTranscriptLineCount;
+				const removed = this.#livePreviewStart - prefix;
+				// Changing the IRC lane rewraps the same transcript without a
+				// terminal resize. Translate the frontier in both directions;
+				// a longer wrapped prefix is not newly appended output.
+				const laneChanged = this.#liveLaneWidth !== laneWidth || this.#liveLanePadding !== lanePadding;
+				if (laneChanged) {
+					// Match only the previously admitted left-lane text. Rows below
+					// that boundary can wrap independently, and the IRC column is not
+					// part of the conversation. Never skip an entire partially seen row.
+					const oldTop = this.#liveTailBaselineViewportTop;
+					const partial = this.#partialLaneRow;
+					this.#partialLaneRow = undefined;
+					const previousOffset = widthChanged ? 0 : this.#liveLaneOffset;
+					if (oldTop <= previousOffset && !partial) {
+						if (this.#liveLanePadding !== lanePadding) {
+							this.#liveTailBaselineViewportTop = laneOffset;
+							this.#nativeScrollbackViewportTop = laneOffset;
+						}
+					} else {
+						const previous = restartViewportRepaintPending
+							? this.#restartDurableRawLines
+							: this.#liveAdmissionRows;
+						const admitted = {
+							rows: previous,
+							offset: previousOffset,
+							top: oldTop,
+							width: this.#liveLaneWidth ?? width,
+						};
+						const mapped = mapLaneHistory(
+							admitted,
+							{ rows: newLines, offset: widthChanged ? 0 : laneOffset, top: prefix, width: laneWidth },
+							partial?.prefix,
+							this.#livePreviewStart,
+						);
+						// A fold can coincide with the pane toggle. Retain the expanded
+						// evidence even though the current frame cannot represent it.
+						if (!mapped.complete && preview) this.#foldedHistory ??= admitted;
+						// Reopening may also coincide with a lane change. Prefer the
+						// expanded snapshot only when it actually matches the new frame.
+						const restored =
+							this.#foldedHistory && this.#foldedHistory !== admitted
+								? mapLaneHistory(this.#foldedHistory, {
+										rows: newLines,
+										offset: laneOffset,
+										top: prefix,
+										width: laneWidth,
+									})
+								: undefined;
+						// Only matching rows are evidence of prior admission. A guessed
+						// viewport top could skip a long newly settled result.
+						const frontier = restored && restored.row > mapped.row ? restored : mapped;
+						const row = frontier.row;
+						if (frontier.prefix) this.#partialLaneRow = { row, prefix: frontier.prefix };
+						this.#liveTailBaselineViewportTop = row;
+						this.#nativeScrollbackViewportTop = row;
+					}
+				} else if (removed < 0 && !this.#foldedHistory && preview) {
+					// Only expansion before the boundary shifts it. A later card can
+					// expand independently, so the total height delta is an upper bound.
+					const oldTop = this.#liveTailBaselineViewportTop;
+					const previous = this.#liveAdmissionRows;
+					const sameRow = (row: number, shift: number) =>
+						previous[row] === newLines[row + shift] ||
+						laneText(previous[row], laneWidth) === laneText(newLines[row + shift], laneWidth);
+					if (
+						oldTop > laneOffset &&
+						previous.length >= this.#livePreviewStart &&
+						oldTop <= this.#livePreviewStart
+					) {
+						let unchanged = oldTop;
+						while (unchanged > laneOffset && sameRow(unchanged - 1, 0)) unchanged--;
+						if (unchanged > laneOffset) {
+							// Compare at most one screen on each side. Prefer the smaller
+							// displacement on ties so repeated rows cannot hide unseen text.
+							// When the boundary is inside a repeated run, use the start of
+							// that run to distinguish otherwise identical neighborhoods.
+							let runStart = oldTop - 1;
+							while (runStart > laneOffset && previous[runStart - 1] === previous[oldTop - 1]) runStart--;
+							const first = Math.max(laneOffset, oldTop - height);
+							const last = Math.min(this.#livePreviewStart, oldTop + height);
+							let best = 0;
+							let shift = 0;
+							for (let delta = 1; delta <= -removed; delta++) {
+								if (!sameRow(oldTop - 1, delta) || (oldTop < last && !sameRow(oldTop, delta))) continue;
+								let end = oldTop;
+								while (end < last && sameRow(end, delta)) end++;
+								let start = oldTop - 1;
+								while (start > first && sameRow(start - 1, delta)) start--;
+								const aligned = runStart > laneOffset && sameRow(runStart - 1, delta);
+								const score = end - start + (aligned ? 1 : 0);
+								if (score > best) {
+									best = score;
+									shift = delta;
+								}
+								if (end === last && start === first && (aligned || runStart > first)) break;
+							}
+							this.#liveTailBaselineViewportTop += shift;
+							this.#nativeScrollbackViewportTop = this.#liveTailBaselineViewportTop;
+							if (this.#partialLaneRow) this.#partialLaneRow.row += shift;
+						}
+					}
+				} else if (removed > 0 && !this.#foldedHistory) {
+					this.#foldedHistory = {
+						rows: this.#liveAdmissionRows,
+						top: this.#liveTailBaselineViewportTop,
+						width: laneWidth,
+						offset: laneOffset,
+					};
+				}
+				if (this.#foldedHistory && removed !== 0 && !laneChanged) {
+					const { rows, top, width: oldWidth } = this.#foldedHistory;
+					let shared = 0;
+					if (oldWidth === laneWidth && this.#foldedHistory.offset === laneOffset) {
+						while (shared < top && shared < prefix && rows[shared] === newLines[shared]) shared++;
+					} else {
+						const mapped = mapLaneHistory(this.#foldedHistory, {
+							rows: newLines,
+							offset: laneOffset,
+							top: prefix,
+							width: laneWidth,
+						});
+						shared = mapped.row;
+						if (mapped.prefix) this.#partialLaneRow = { row: shared, prefix: mapped.prefix };
+					}
+					this.#liveTailBaselineViewportTop = Math.max(
+						shared,
+						this.#liveTailBaselineViewportTop - Math.max(0, removed),
+					);
+					this.#nativeScrollbackViewportTop = this.#liveTailBaselineViewportTop;
+				}
+			}
+			this.#livePreviewStart = preview?.start;
+			this.#liveLaneWidth = laneWidth;
+			this.#liveLaneOffset = laneOffset;
+			this.#liveLanePadding = lanePadding;
+			// A growing preview must not cover rows that are not yet in terminal
+			// history. Reserve a row per running tool, never a screenful
+			// of temporary output that would strand spacers on contraction.
+			if (
+				preview &&
+				preview.compact.length > 0 &&
+				!this.#clearOnShrinkReplays() &&
+				this.#manualViewportTop === undefined &&
+				newLines.length > height + this.#nativeScrollbackViewportTop &&
+				preview.start < previewEnd &&
+				suffixRowCount < height
+			) {
+				const start = preview.start - (preview.rewind ?? 0);
+				const count = previewEnd - start;
+				// Compact rows are separate from the sanitized child lines and may
+				// include recomposed historical output from the adjacent pane.
+				TUI.#renderCounters.eraseControlScanRows += preview.compact.length;
+				newLines.splice(start, count, ...preview.compact.map(stripTerminalEraseControls));
+				sourceTranscriptLineCount -= count - preview.compact.length;
+				// Bottom alignment can add padding when the live card shrinks.
+				// Keep the admitted prefix in the coordinates of the actual frame.
+				const delta = preview.paddingDelta ?? 0;
+				if (
+					anchorFrame &&
+					preview.start >= anchorFrame.startRow &&
+					preview.start < anchorFrame.startRow + anchorFrame.anchors.length
+				) {
+					// The compact status replaces the preview, not an anchored chat row.
+					// Retain only the preceding anchors at their painted positions.
+					anchorFrame = {
+						startRow: anchorFrame.startRow + delta,
+						anchors: anchorFrame.anchors.slice(0, preview.start - anchorFrame.startRow),
+					};
+					this.#viewportAnchorFrame = anchorFrame;
+				}
+				if (delta) {
+					this.#liveLaneOffset += delta;
+					this.#liveLanePadding += delta;
+					preview.start += delta;
+					this.#livePreviewStart = preview.start;
+					if (wasLiveTailActive) {
+						this.#liveTailBaselineViewportTop += delta;
+						this.#nativeScrollbackViewportTop += delta;
+						if (this.#partialLaneRow) this.#partialLaneRow.row += delta;
+					}
+				}
+			}
 			if (hasStickySuffix && height > 0 && this.#manualViewportTop === undefined) {
 				// Rebuilds start at their new transcript frontier. Forced redraws use the
 				// captured rendered dimensions rather than their -1 invalidation sentinels.
 				// clearOnShrink replays the whole frame on contraction instead; spacer rows
 				// would otherwise stay on screen as a blank gap above the pinned component.
+				const clearOnShrinkReplays = this.#clearOnShrinkReplays();
+				const unpaddedViewportTop = Math.max(0, newLines.length - height);
+				liveTailRetainedFrontier =
+					settlingLiveTail &&
+					!this.#foldedHistory &&
+					!clearOnShrinkReplays &&
+					unpaddedViewportTop < this.#liveTailBaselineViewportTop;
 				const preserveLiveFrontier =
-					!this.#clearOnShrinkReplays() &&
+					!clearOnShrinkReplays &&
+					!liveTailPresent &&
+					!settlingLiveTail &&
 					!ambiguousHeightGrowth &&
 					!transcriptIdentityReplaced &&
 					!transcriptRebuildPending &&
@@ -5549,7 +6104,14 @@ export class TUI extends Container {
 				// padding. Drop the frontier padding for it so the transcript tail stays visible;
 				// the viewport-only repaint below still preserves native scrollback.
 				const strandedContraction = retainedFrontierContraction && sourceTranscriptLineCount <= prevViewportTop;
-				const minimumLineCount = preserveLiveFrontier && !strandedContraction ? prevViewportTop + height : height;
+				const minimumLineCount =
+					liveTailPresent || settlingLiveTail
+						? liveTailRetainedFrontier
+							? this.#liveTailBaselineViewportTop + height
+							: height
+						: preserveLiveFrontier && !strandedContraction
+							? prevViewportTop + height
+							: height;
 				const padded = this.#padBeforeBottomPinnedComponent(
 					newLines,
 					minimumLineCount,
@@ -5870,6 +6432,18 @@ export class TUI extends Container {
 					this.#durableRenderedLines = newLines.slice();
 					this.#durableRawLines = rawLines.slice();
 					this.#transcriptIdentityReplaced = false;
+					if (liveTailPresent) {
+						this.#liveTailActive = true;
+						this.#liveAdmissionRows = rawLines;
+						const committedFrontier = Math.max(
+							this.#nativeScrollbackViewportTop,
+							this.#scrollbackResumeViewportTop ?? 0,
+						);
+						this.#liveTailBaselineViewportTop = Math.max(
+							Math.max(0, newLines.length - height),
+							committedFrontier,
+						);
+					}
 				})
 			)
 				return;
@@ -5906,6 +6480,7 @@ export class TUI extends Container {
 					this.#manualFrontierSpacerLineCount = frontierSpacerLineCount;
 					this.#refreshPaintedLiveViewportObservation(height);
 					this.#latestRenderedLines = newLines.slice();
+					this.#liveAdmissionRows = liveTailPresent ? rawLines : [];
 					if (this.#virtualViewport) this.#latestRaw = rawLines.slice();
 				},
 				false,
@@ -5996,11 +6571,84 @@ export class TUI extends Container {
 			// The debounced repair is the only permitted full clear/replay after a
 			// resize storm. It must run before resize-only admission so old-width
 			// wraps are replaced in native scrollback as well as the live viewport.
-			this.#widthSettleRepairPending = false;
-			fullRender(true, "width settled", true);
-			return;
+			// Never replay unsettled rows into native scrollback; defer the repair
+			// until the live tail settles.
+			if (!liveTailPresent && !wasLiveTailActive) {
+				this.#widthSettleRepairPending = false;
+				fullRender(true, "width settled", true);
+				return;
+			}
 		}
 		const useViewportRepaintPath = this.#viewportRepaintHost();
+		// Only rows before the preview are safe to scroll. Repaint the preview
+		// in place so its contraction never strands temporary rows in history.
+		if (liveTailPresent && !initialRender) {
+			if (!this.#liveTailActive) {
+				this.#liveTailActive = true;
+				const committedFrontier = Math.max(
+					this.#nativeScrollbackViewportTop,
+					this.#scrollbackResumeViewportTop ?? 0,
+				);
+				this.#liveTailBaselineViewportTop = Math.max(
+					Math.max(0, this.#durableRenderedLines.length - height),
+					committedFrontier,
+				);
+			}
+			const top = Math.max(0, newLines.length - height);
+			if (
+				preview &&
+				!widthChanged &&
+				!heightChanged &&
+				!this.overlayStack.length &&
+				this.#manualViewportTop === undefined
+			) {
+				const end = Math.min(top, preview.start);
+				if (
+					end > this.#liveTailBaselineViewportTop &&
+					!this.#commitSettledRowsToScrollback(newLines, width, height, this.#liveTailBaselineViewportTop, end)
+				)
+					return;
+			}
+			this.#nativeScrollbackAdmissionPending = false;
+			viewportRepaint("live transcript tail", top);
+			return;
+		}
+		// The live tail reached its final height. Commit only the settled rows between
+		// the frozen baseline and the final viewport top into native scrollback, then
+		// paint the final viewport in place. A contraction below the baseline keeps the
+		// retained-frontier spacer behavior (clearOnShrink remains the explicit opt-in).
+		// This runs before width/height full-render branches so a resize coinciding
+		// with settlement never replays unsettled rows through a plain-terminal clear.
+		if (settlingLiveTail && !(this.#clearOnShrinkReplays() && newLines.length < this.#previousLines.length)) {
+			const baselineTop = this.#liveTailBaselineViewportTop;
+			const finalTop = Math.max(0, newLines.length - height);
+			const paintTop = liveTailRetainedFrontier ? baselineTop : finalTop;
+			if (!liveTailRetainedFrontier && finalTop > baselineTop) {
+				if (!this.#commitSettledRowsToScrollback(newLines, width, height, baselineTop, finalTop)) return;
+			}
+			if (viewportRepaint("live transcript tail settled", paintTop)) {
+				this.#liveTailActive = false;
+				this.#scrollbackResumeViewportTop = this.#foldedHistory && baselineTop > paintTop ? baselineTop : undefined;
+				this.#foldedHistory = undefined;
+				this.#durableLineCount = Math.max(this.#durableLineCount, newLines.length);
+				this.#durableRenderedLines = newLines.slice();
+				this.#durableRawLines = rawLines.slice();
+				this.#nativeScrollbackViewportTop = Math.max(this.#nativeScrollbackViewportTop, paintTop);
+				this.#nativeScrollbackAdmissionPending = false;
+				if (restartViewportRepaintPending) {
+					this.#restartDurableLineCount = 0;
+					this.#restartDurableRenderedLines = [];
+					this.#restartDurableRawLines = [];
+					this.#restartDurableWidth = 0;
+					this.#handoffHeight = 0;
+					this.#restartViewportRepaintPending = false;
+				}
+				if (this.#widthSettleRepairPending) {
+					this.requestRender(true, "resize.width-settled.deferred");
+				}
+			}
+			return;
+		}
 		if (
 			widthChanged &&
 			!this.#legacyMultiplexerFullRender &&
@@ -6034,6 +6682,28 @@ export class TUI extends Container {
 		};
 
 		if (restartViewportRepaintPending && initialRender) {
+			if (liveTailPresent) {
+				// A live tail surviving a temporary stop must stay viewport-only:
+				// never append unsettled rows into native scrollback on restart.
+				if (!this.#liveTailActive) {
+					this.#liveTailActive = true;
+					const committedFrontier = Math.max(
+						this.#nativeScrollbackViewportTop,
+						this.#scrollbackResumeViewportTop ?? 0,
+					);
+					this.#liveTailBaselineViewportTop = Math.max(Math.max(0, newLines.length - height), committedFrontier);
+				}
+				this.#nativeScrollbackAdmissionPending = false;
+				if (viewportRepaint("live transcript tail after temporary stop")) {
+					this.#restartDurableLineCount = 0;
+					this.#restartDurableRenderedLines = [];
+					this.#restartDurableRawLines = [];
+					this.#restartDurableWidth = 0;
+					this.#handoffHeight = 0;
+					this.#restartViewportRepaintPending = false;
+				}
+				return;
+			}
 			const restartAppendProven =
 				width === this.#restartDurableWidth &&
 				rawLines.length >= this.#restartDurableLineCount &&
@@ -6142,6 +6812,8 @@ export class TUI extends Container {
 		// without current consent (configured via setClearOnShrink() or GJC_CLEAR_ON_SHRINK).
 		if (this.#clearOnShrinkReplays() && newLines.length < this.#previousLines.length) {
 			logRedraw(`clearOnShrink (prev=${this.#previousLines.length}, new=${newLines.length})`);
+			this.#liveTailActive = false;
+			this.#foldedHistory = undefined;
 			fullRender(true, "clearOnShrink", true, true);
 			return;
 		}

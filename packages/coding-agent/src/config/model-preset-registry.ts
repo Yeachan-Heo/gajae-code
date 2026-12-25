@@ -280,7 +280,7 @@ export const ModelPresetRegistryProfilesSchema = z
 		}
 	});
 
-const EffortSchema = z.enum(["minimal", "low", "medium", "high", "xhigh", "max"]);
+const EffortSchema = z.enum(["minimal", "low", "medium", "high", "xhigh", "max", "persistent"]);
 const CostSchema = z
 	.object({
 		input: z.number().nonnegative().finite(),
@@ -302,6 +302,7 @@ const CompatSchema = z
 				high: EffortSchema.optional(),
 				xhigh: EffortSchema.optional(),
 				max: EffortSchema.optional(),
+				persistent: EffortSchema.optional(),
 			})
 			.strict()
 			.refine(value => Object.keys(value).length > 0, "Expected at least one reasoning effort mapping.")
@@ -325,13 +326,13 @@ const ThinkingSchema = z
 		levels: z
 			.array(EffortSchema)
 			.min(1)
-			.max(6)
+			.max(7)
 			.refine(values => new Set(values).size === values.length, "Expected unique thinking levels.")
 			.optional(),
 	})
 	.strict()
 	.superRefine((value, context) => {
-		const effortOrder = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+		const effortOrder = ["minimal", "low", "medium", "high", "xhigh", "max", "persistent"] as const;
 		const rank = (level: (typeof effortOrder)[number]): number => effortOrder.indexOf(level);
 		if (value.minLevel === undefined || value.maxLevel === undefined) {
 			context.addIssue({ code: "custom", message: "Thinking metadata requires minLevel and maxLevel." });
@@ -347,6 +348,9 @@ const ThinkingSchema = z
 		}
 		if (value.levels !== undefined && value.minLevel !== undefined && value.maxLevel !== undefined) {
 			for (const level of value.levels) {
+				if (level === "persistent" && value.minLevel !== "persistent" && value.maxLevel !== "persistent") {
+					continue;
+				}
 				if (rank(level) < rank(value.minLevel) || rank(level) > rank(value.maxLevel)) {
 					context.addIssue({ code: "custom", message: "Thinking levels must stay within minLevel and maxLevel." });
 				}
@@ -451,6 +455,7 @@ const EFFORT_RANK: Record<string, number> = Object.assign(Object.create(null), {
 	high: 3,
 	xhigh: 4,
 	max: 5,
+	persistent: 6,
 });
 
 const THINKING_MODES: ReadonlySet<string> = new Set([
@@ -639,14 +644,17 @@ function isValidThinking(value: unknown): boolean {
 	}
 	const levels = value.levels;
 	if (levels !== undefined) {
-		if (!Array.isArray(levels) || levels.length < 1 || levels.length > 6) return false;
+		if (!Array.isArray(levels) || levels.length < 1 || levels.length > 7) return false;
 		let seenMask = 0;
 		for (let i = 0; i < levels.length; i++) {
 			if (!Object.hasOwn(levels, i)) return false;
 			const level = levels[i];
 			if (typeof level !== "string") return false;
 			const rank = EFFORT_RANK[level];
-			if (rank === undefined || rank < minRank || rank > maxRank) return false;
+			if (rank === undefined) return false;
+			if (level !== "persistent" || minLevel === "persistent" || maxLevel === "persistent") {
+				if (rank < minRank || rank > maxRank) return false;
+			}
 			const bit = 1 << rank;
 			if ((seenMask & bit) !== 0) return false;
 			seenMask |= bit;
@@ -883,9 +891,14 @@ async function writeRegistryState(
 	// the replacement window, recovery can still combine the old primary's
 	// active intent with the newer backup's anti-rollback floor.
 	if (!canWrite()) return;
-	await writeAtomicJson(paths.backup, state);
+	const bytes = Buffer.from(`${JSON.stringify(state)}\n`, "utf8");
+	if (bytes.byteLength > MODEL_PRESET_REGISTRY_MAX_STATE_BYTES)
+		throw new Error("Registry cache state exceeds its durable size limit.");
+	await writeAtomicBytes(paths.backup, bytes);
 	if (!canWrite()) return;
-	await writeAtomicJson(paths.state, state);
+	await writeAtomicBytes(paths.state, bytes);
+	// The refresh publishes what it just wrote; superseded states are not needed again.
+	if (parsedStateHolds > 0) parsedStatesThisPass = [{ bytes, state }];
 }
 
 function safeError(error: unknown): string {
@@ -1716,11 +1729,23 @@ type RegistryStateRecovery = {
  * fresh parse would otherwise re-verify every generation. Copies with identical
  * bytes therefore share one parsed state. Reuse requires byte equality, so
  * changed bytes are always parsed and verified anew. The memo is dropped when the
- * current task yields, so no parsed registry outlives the pass that read it.
+ * current task yields, so no parsed registry outlives the pass that read it. A
+ * background refresh is one pass that spans several tasks: it holds the memo until
+ * its result is published (`holdParsedStates`).
  * Like the validation memo, this relies on parsed states, and anything derived
  * from them by reference, never being mutated in place.
  */
 let parsedStatesThisPass: { bytes: Buffer; state: RegistryState }[] | undefined;
+let parsedStateHolds = 0;
+
+/** Keeps parsed states across the tasks of one background refresh. Call the result once to release them. */
+function holdParsedStates(): () => void {
+	parsedStateHolds++;
+	return () => {
+		parsedStateHolds--;
+		if (parsedStateHolds === 0) parsedStatesThisPass = undefined;
+	};
+}
 
 function readParsedStateSync(file: string): ParsedRegistryState {
 	try {
@@ -1732,7 +1757,7 @@ function readParsedStateSync(file: string): ParsedRegistryState {
 		if (!parsedStatesThisPass) {
 			parsedStatesThisPass = [];
 			queueMicrotask(() => {
-				parsedStatesThisPass = undefined;
+				if (parsedStateHolds === 0) parsedStatesThisPass = undefined;
 			});
 		}
 		parsedStatesThisPass.push({ bytes, state });
@@ -2044,14 +2069,15 @@ async function exactFileIdentity(file: string): Promise<NativeExactFileIdentity>
 }
 
 async function writeAtomicJson(file: string, value: unknown): Promise<void> {
+	await writeAtomicBytes(file, Buffer.from(`${JSON.stringify(value)}\n`, "utf8"));
+}
+
+async function writeAtomicBytes(file: string, bytes: Buffer): Promise<void> {
 	await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-	const serialized = `${JSON.stringify(value)}\n`;
-	if (path.basename(file) === "state.json" && serializedJsonByteLength(value) > MODEL_PRESET_REGISTRY_MAX_STATE_BYTES)
-		throw new Error("Registry cache state exceeds its durable size limit.");
 	const temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
 	const handle = await fs.open(temporary, "wx", 0o600);
 	try {
-		await handle.writeFile(serialized, "utf8");
+		await handle.writeFile(bytes);
 		await handle.sync();
 	} finally {
 		await handle.close();
@@ -3614,6 +3640,7 @@ export function refreshModelPresetRegistryInBackground(
 		if (cancelled) return;
 		timer = setTimeout(() => {
 			if (cancelled) return;
+			const releaseParsedStates = holdParsedStates();
 			publishCurrentStatus();
 			const flight = getRefreshFlight({ ...dependencies, agentDir, knownManifestSha256 }, consumer);
 			pendingFlights.add(flight.promise);
@@ -3636,6 +3663,7 @@ export function refreshModelPresetRegistryInBackground(
 				})
 				.catch(() => undefined)
 				.finally(() => {
+					releaseParsedStates();
 					pendingFlights.delete(flight.promise);
 					schedule(refreshIntervalMs);
 				});

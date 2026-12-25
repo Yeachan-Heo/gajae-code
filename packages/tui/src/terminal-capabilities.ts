@@ -29,6 +29,7 @@ const NOTIFICATION_PARAM_CONTROLS = /[\u0000-\u001f\u007f-\u009f]/g;
 
 export type TerminalId = "kitty" | "ghostty" | "wezterm" | "iterm2" | "vscode" | "alacritty" | "base" | "trueColor";
 
+export const SIXEL_FALLBACK_PLACEHOLDER = "[SIXEL image hidden while IRC sidebar is visible]";
 const SIXEL_DCS_START_REGEX = /\x1bP(?:[0-9;]*)q/u;
 /** Terminal capability details used for rendering and protocol selection. */
 export class TerminalInfo {
@@ -231,7 +232,8 @@ const KNOWN_TERMINALS = Object.freeze({
 	alacritty: new TerminalInfo("alacritty", null, true, true, NotifyProtocol.Bell),
 });
 
-export const TERMINAL_ID: TerminalId = (() => {
+/** Detect the terminal profile from environment variables. */
+export function detectTerminalId(env: NodeJS.ProcessEnv = Bun.env): TerminalId {
 	function caseEq(a: string, b: string): boolean {
 		return a.toLowerCase() === b.toLowerCase(); // For compiler to pattern match
 	}
@@ -246,7 +248,7 @@ export const TERMINAL_ID: TerminalId = (() => {
 		TERM_PROGRAM,
 		TERM,
 		COLORTERM,
-	} = Bun.env;
+	} = env;
 
 	if (KITTY_WINDOW_ID) return "kitty";
 	if (GHOSTTY_RESOURCES_DIR) return "ghostty";
@@ -257,6 +259,7 @@ export const TERMINAL_ID: TerminalId = (() => {
 
 	if (TERM_PROGRAM) {
 		if (caseEq(TERM_PROGRAM, "kitty")) return "kitty";
+		if (caseEq(TERM_PROGRAM, "tern")) return "kitty";
 		if (caseEq(TERM_PROGRAM, "ghostty")) return "ghostty";
 		if (caseEq(TERM_PROGRAM, "wezterm")) return "wezterm";
 		if (caseEq(TERM_PROGRAM, "iterm.app")) return "iterm2";
@@ -270,7 +273,9 @@ export const TERMINAL_ID: TerminalId = (() => {
 		if (caseEq(COLORTERM, "truecolor") || caseEq(COLORTERM, "24bit")) return "trueColor";
 	}
 	return "base";
-})();
+}
+
+export const TERMINAL_ID: TerminalId = detectTerminalId();
 
 export const TERMINAL = (() => {
 	const terminal = getTerminalInfo(TERMINAL_ID);

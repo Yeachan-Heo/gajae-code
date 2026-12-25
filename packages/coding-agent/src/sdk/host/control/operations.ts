@@ -24,6 +24,10 @@ export interface TerminalAbortInput {
 	scope?: AbortScope;
 	/** Broker-authorized local override; public SDK callers cannot grant this authority. */
 	operator?: boolean;
+	/** Active SDK turn identity this abort is bound to at effect admission. */
+	expectedTurnId?: string;
+	/** Monotonic awaited-hold boundary generation this abort is bound to at effect admission. */
+	expectedHoldGeneration?: number;
 }
 export type ControlInput = Record<string, unknown>;
 
@@ -60,6 +64,7 @@ export interface ControlSurface {
 		response: ControlValue,
 		expectedSessionId?: string,
 		idempotencyKey?: string,
+		options?: { executionApprovalVerified?: boolean },
 	): Promise<ControlValue> | ControlValue;
 	approvePlan(id: string, choice: ControlValue, expectedSessionId?: string): Promise<ControlValue> | ControlValue;
 	invokeSkill(
@@ -99,6 +104,12 @@ export interface ControlSurface {
 	reviseSession?(input: ControlInput): Promise<ControlValue> | ControlValue;
 
 	setModel(id: string, thinkingLevel?: ControlValue): Promise<ControlValue> | ControlValue;
+	/** Bind a startup default model without recording a user selection. */
+	bindStartupModel?(
+		id: string,
+		thinkingLevel?: ControlValue,
+		options?: { deadline?: number; signal?: AbortSignal },
+	): Promise<ControlValue> | ControlValue;
 	setModelProfile(id: string): Promise<ControlValue> | ControlValue;
 	cycleModel(): Promise<ControlValue> | ControlValue;
 	setThinking(level: ControlValue): Promise<ControlValue> | ControlValue;

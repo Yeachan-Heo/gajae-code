@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@gajae-code/agent-core";
 import type { AssistantMessage, ImageContent, Message } from "@gajae-code/ai/core";
+import { isProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import { type Component, Loader, Spacer, Text, TruncatedText, type TUI, truncateToWidth } from "@gajae-code/tui";
 import { settings } from "../../config/settings";
 import { resolveSubskillActivationForSkillInvocation } from "../../extensibility/gjc-plugins";
@@ -17,7 +18,7 @@ import {
 	readArgsTargetInternalUrl,
 } from "../../modes/components/read-tool-group";
 import { SkillMessageComponent } from "../../modes/components/skill-message";
-import { ToolExecutionComponent } from "../../modes/components/tool-execution";
+import { providerToolDisplayResult, ToolExecutionComponent } from "../../modes/components/tool-execution";
 import { UserMessageComponent } from "../../modes/components/user-message";
 import { restorePreflightDraft } from "../../modes/controllers/input-controller";
 import { theme } from "../../modes/theme/theme";
@@ -782,12 +783,32 @@ export class UiHelpers {
 				const parsed = parseIrcMessage(message);
 				if (parsed && !persistedIrcObservationIds.has(parsed.observationId)) {
 					persistedIrcObservationIds.add(parsed.observationId);
+					const record = this.ctx.ircLedger.getRecord(parsed.observationId);
 					if (message.display && isTranscriptOnlyIrcMessage(message)) {
-						this.addRebuiltIrcObservationToChat(parsed);
+						// Transcript-only rows outlive the bounded runtime ledger. Fall back to
+						// the released lifetime so an evicted ephemeral record is not mistaken
+						// for a cold-resumed row; only a never-observed ID is cold resume.
+						const lifetime = record ?? this.ctx.ircLedger.getReleasedLifetime(parsed.observationId);
+						if (lifetime) {
+							// Transcript-only rows still obey the runtime inline lifetime. The
+							// sidebar keeps expired observations, but rebuilds must not replay
+							// them into the transcript.
+							if (
+								(lifetime.mode === "persistent" || now < lifetime.expiresAt!) &&
+								!this.#renderedIrcInlineComponents.has(parsed.observationId)
+							) {
+								this.#renderedIrcInlineComponents.set(
+									parsed.observationId,
+									this.addRebuiltIrcObservationToChat(record ?? parsed),
+								);
+							}
+						} else {
+							// Cold-resumed transcript-only rows were never observed in this runtime.
+							this.addRebuiltIrcObservationToChat(parsed);
+						}
 						transcriptOnlyIrcObservationIds.add(parsed.observationId);
 						continue;
 					}
-					const record = this.ctx.ircLedger.getRecord(parsed.observationId);
 					if (
 						record &&
 						(record.mode === "persistent" || now < record.expiresAt!) &&
@@ -829,7 +850,20 @@ export class UiHelpers {
 						continue;
 					}
 
+					// Symbols are not persisted. Only recognize a recorded ACP annotation
+					// on its originating API and matching call, never on a local tool.
+					const acp = content.arguments?._acp;
+					const interrupted = message.stopReason === "aborted" || message.stopReason === "error";
+					const providerSettled =
+						isProviderResolvedToolCall(content) ||
+						((message.api === "devin-acp" || message.api === "antigravity-acp") &&
+							acp !== null &&
+							typeof acp === "object" &&
+							"toolCallId" in acp &&
+							acp.toolCallId === content.id &&
+							(interrupted || ("status" in acp && (acp.status === "completed" || acp.status === "failed"))));
 					if (
+						!providerSettled &&
 						content.name === "read" &&
 						readArgsHaveTarget(content.arguments) &&
 						!readArgsTargetInternalUrl(content.arguments)
@@ -883,7 +917,9 @@ export class UiHelpers {
 					component.setExpanded(this.ctx.toolOutputExpanded);
 					addChatChild(this.ctx, component);
 
-					if (hasErrorStop && errorMessage) {
+					if (providerSettled) {
+						component.updateResult(providerToolDisplayResult(acp, interrupted), false, content.id);
+					} else if (hasErrorStop && errorMessage) {
 						component.updateResult(
 							{ content: [{ type: "text", text: errorMessage }], isError: true },
 							false,
@@ -1226,17 +1262,20 @@ export class UiHelpers {
 			const handleLoadFailure = (error: unknown) => {
 				if (stillLoading()) throw error;
 			};
+			const includeProject = this.ctx.sessionManager.isFilesystemConfined?.() !== true;
 			const origin = { cwd: this.ctx.sessionManager.getCwd(), sessionId: session.sessionId };
 			const activationResult = await resolveSubskillActivationForSkillInvocation({
 				...origin,
 				skillName: invocation.skill.name,
 				args: invocation.args,
+				includeProject,
 			}).catch(handleLoadFailure);
 			if (!activationResult || !stillLoading()) return;
 			const built = await buildSkillPromptMessage(invocation.skill, activationResult.cleanedArgs, {
 				subskillActivation: activationResult.activation,
 				subskillActivationSet: activationResult.activeSubskillsToPersist,
 				...origin,
+				includeProject,
 			}).catch(handleLoadFailure);
 			if (!built || !stillLoading()) return;
 			const details = built.details;

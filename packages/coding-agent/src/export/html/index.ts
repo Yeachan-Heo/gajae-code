@@ -2,6 +2,7 @@ import * as syncFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentState } from "@gajae-code/agent-core";
+import { toolParametersOwnIntentField } from "@gajae-code/ai/utils/intent-field";
 import {
 	APP_NAME,
 	isCredentialKey,
@@ -10,6 +11,7 @@ import {
 	logger,
 	postmortem,
 	redactCrashSecrets,
+	redactCrashSecretsPreservingLines,
 } from "@gajae-code/utils";
 import { getResolvedThemeColors, getThemeExportColors } from "../../modes/theme/theme";
 import {
@@ -287,6 +289,9 @@ async function writeSessionHtml(
 	const marker = "{{SESSION_DATA}}";
 	const markerOffset = themedTemplate.indexOf(marker);
 	if (markerOffset < 0) throw new Error("HTML export template is missing the session-data marker");
+	const intentOwnedTools = state?.tools
+		?.filter(tool => toolParametersOwnIntentField(tool.parameters))
+		.map(tool => tool.name);
 	const sourcePath = sm.getSessionFile();
 	const writePayload = (sink: Bun.FileSink): void => {
 		const encoder = new Base64StreamEncoder();
@@ -308,6 +313,7 @@ async function writeSessionHtml(
 			writeEncoded(
 				`,"tools":${sessionEmbedJson(state.tools.map(tool => ({ name: tool.name, description: tool.description })))}`,
 			);
+		if (intentOwnedTools !== undefined) writeEncoded(`,"intentOwnedTools":${sessionEmbedJson(intentOwnedTools)}`);
 		writeEncoded("}");
 		const final = encoder.finish();
 		if (final) sink.write(final);
@@ -386,7 +392,7 @@ async function writeSessionHtmlAtomically(
  * cannot turn ordinary quote characters into credential-value delimiters.
  */
 function redactJsonValue(value: unknown): unknown {
-	if (typeof value === "string") return redactCrashSecrets(value);
+	if (typeof value === "string") return redactCrashSecretsPreservingLines(value);
 	if (Array.isArray(value)) {
 		const isFlatKeyValueArray =
 			value.length > 0 &&
@@ -453,7 +459,7 @@ function redactKeyedValue(key: string, value: unknown): unknown {
 	// A recognized key is authoritative for every JSON type, including a short
 	// string, a number, an array, or a nested object.
 	if (isCredentialKey(key)) return "«redacted»";
-	return typeof value === "string" ? redactCrashSecrets(value) : redactJsonValue(value);
+	return typeof value === "string" ? redactCrashSecretsPreservingLines(value) : redactJsonValue(value);
 }
 
 function sessionEmbedJson(value: unknown): string {

@@ -132,6 +132,7 @@ export const expectedDomainErrors: Readonly<Record<string, string>> = {
 	"diff.summary": "invalid_input",
 	"diff.file": "invalid_input",
 	"model.role.set": "invalid_input",
+	"model.startup_bind": "invalid_input",
 	"model.defaults.write": "invalid_input",
 	"model.select": "invalid_input",
 	"model.profile.select": "invalid_input",
@@ -351,7 +352,10 @@ export function inputFor(operation: Operation, secret = false): Record<string, u
 				profile: "default",
 			};
 		case "session.get_endpoint":
+		case "session.exit_receipt":
 			return { sessionId: "missing-session" };
+		case "session.acknowledge_exit_receipt":
+			return { sessionId: "missing-session", receiptId: "missing-receipt" };
 		case "transcript.body":
 			return { entryId: "missing-entry" };
 		case "resource.body":

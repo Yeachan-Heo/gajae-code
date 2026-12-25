@@ -1,11 +1,11 @@
-import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import telegramDaemonGenerationManifest from "./telegram-daemon-generation-manifest.json" with { type: "json" };
-import { describeTasks, expandWithDependents, isDarwinArm64TabWorkerSmokePath, isPackageTestPath, isSchemaContractPath, isTelegramDaemonGenerationGuardFile, isWindowsSessionPathRegressionPath, loadBuildInventory, needsDarwinArm64TabWorkerSmoke, needsTelegramDaemonGenerationGuard, needsWindowsSessionPathRegression, normalizeChangedPaths, omittedPackageTestPaths, packageScriptCommand, planFullTasks, planTargetedTasks, planTasks, requiresCargoWorkspaceEmergency, resolvePackageCwd, runCommand, validateAffectedAggregate, type AffectedAggregateResults, type CargoInventoryUnit, type WorkspacePackage } from "./ci-dev-affected";
+import { BATCH_OVERHEAD_MINUTES, batchTaskShards, describeTasks, estimateTaskCost, expandWithDependents, isDarwinArm64TabWorkerSmokePath, isPackageTestPath, isSchemaContractPath, isTelegramDaemonGenerationGuardFile, isWindowsSessionPathRegressionPath, loadBuildInventory, matrixBatchIdentity, needsDarwinArm64TabWorkerSmoke, needsTelegramDaemonGenerationGuard, needsWindowsSessionPathRegression, normalizeChangedPaths, omittedPackageTestPaths, packageScriptCommand, planFullTasks, planTargetedTasks, planTasks, requiresCargoWorkspaceEmergency, resolvePackageCwd, runCommand, runCommandWithTimeout, taskTimeoutMinutes, validateAffectedAggregate, type AffectedAggregateResults, type CargoInventoryUnit, type TaskMatrixEntry, type WorkspacePackage } from "./ci-dev-affected";
 import fc from "fast-check";
-import { enumerateTestFiles } from "./run-bun-test-files";
+import { enumerateTestFiles, selectShard } from "./run-bun-test-files";
 import {
 	runSdkProductionHostIsolated,
 	sdkProductionHostIsolatedSuites,
@@ -43,8 +43,8 @@ test("the production SDK host suites run sequentially and stop after a failure",
 	expect(exitCode).toBe(17);
 });
 
-function planForPaths(paths: readonly string[]) {
-	return planTasks(paths, packages);
+async function planForPaths(paths: readonly string[]) {
+	return await planTasks(paths, packages);
 }
 
 test("derives Telegram daemon guard coverage from the manifest inventory", async () => {
@@ -66,8 +66,8 @@ test("derives Telegram daemon guard coverage from the manifest inventory", async
 });
 
 describe("planTasks command shape (issue #622)", () => {
-	test("no scheduled command uses the false-green standalone `bun --cwd <dir>` form", () => {
-		const tasks = planForPaths(["packages/example/src/index.ts"]);
+	test("no scheduled command uses the false-green standalone `bun --cwd <dir>` form", async () => {
+		const tasks = await planForPaths(["packages/example/src/index.ts"]);
 		expect(tasks.length).toBeGreaterThan(0);
 		for (const task of tasks) {
 			expect(task.command).not.toContain("--cwd");
@@ -76,8 +76,8 @@ describe("planTasks command shape (issue #622)", () => {
 	});
 
 
-	test("package check/test tasks run `bun run <script>` in the package cwd", () => {
-		const tasks = planForPaths(["packages/example/src/index.ts"]);
+	test("package check/test tasks run `bun run <script>` in the package cwd", async () => {
+		const tasks = await planForPaths(["packages/example/src/index.ts"]);
 		const check = tasks.find(task => task.key === "check:@gajae-code/example");
 		const runTest = tasks.find(task => task.key === "test:@gajae-code/example");
 		expect(check).toBeDefined();
@@ -91,7 +91,7 @@ describe("planTasks command shape (issue #622)", () => {
 });
 
 describe("dev-ci canonical-plan workflow contract", () => {
-	test("pins independent no-shard and multi-shard detached-document byte oracles", () => {
+	test("pins independent no-shard and multi-shard detached-document byte oracles", async () => {
 		const noShardManifest = "{\"schemaVersion\":1,\"subject\":\"ci-dev-affected-evidence\",\"sourceSha\":\"0123456789abcdef0123456789abcdef01234567\",\"planDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"planMode\":\"pr\",\"replayScope\":{\"repository\":\"owner/repo\",\"workflow\":\"Dev CI\",\"runId\":\"42\"},\"aggregateResults\":{\"plan\":\"success\",\"native\":\"skipped\",\"shards\":\"skipped\",\"windowsDoctor\":\"skipped\",\"windowsDoctorRequired\":\"false\",\"windowsNativeToolchain\":\"skipped\",\"windowsNativeToolchainRequired\":\"false\",\"telegramGuard\":\"skipped\",\"telegramGuardRequired\":\"false\",\"telegramWindows\":\"skipped\",\"telegramWindowsRequired\":\"false\",\"hasNative\":\"false\",\"hasTasks\":\"false\",\"darwinArm64TabWorkerSmoke\":\"skipped\",\"darwinArm64TabWorkerSmokeRequired\":\"false\"},\"taskIdentities\":[],\"childEvidence\":[{\"name\":\".ci-dev-affected-plan.json\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}]}\n";
 		const multiShardManifest = "{\"schemaVersion\":1,\"subject\":\"ci-dev-affected-evidence\",\"sourceSha\":\"0123456789abcdef0123456789abcdef01234567\",\"planDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"planMode\":\"push\",\"replayScope\":{\"repository\":\"owner/repo\",\"workflow\":\"Dev CI\",\"runId\":\"42\"},\"aggregateResults\":{\"plan\":\"success\",\"native\":\"success\",\"shards\":\"success\",\"windowsDoctor\":\"success\",\"windowsDoctorRequired\":\"true\",\"windowsNativeToolchain\":\"success\",\"windowsNativeToolchainRequired\":\"true\",\"telegramGuard\":\"success\",\"telegramGuardRequired\":\"true\",\"telegramWindows\":\"success\",\"telegramWindowsRequired\":\"true\",\"hasNative\":\"true\",\"hasTasks\":\"true\",\"darwinArm64TabWorkerSmoke\":\"skipped\",\"darwinArm64TabWorkerSmokeRequired\":\"false\"},\"taskIdentities\":[{\"key\":\"one\",\"identity\":\"id-one\"},{\"key\":\"two\",\"identity\":\"id-two\"}],\"childEvidence\":[{\"name\":\".ci-dev-affected-plan.json\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},{\"name\":\".ci-dev-shard-receipts/0.json\",\"sha256\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"},{\"name\":\".ci-dev-shard-receipts/1.json\",\"sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"}]}\n";
 		const noShardReceipt = "{\"schemaVersion\":1,\"subject\":\"ci-dev-affected-evidence\",\"manifestSha256\":\"a4069f49c385d008aebe32436bb4cbde309cae51d28c4236bb0e33f0be186094\",\"sourceSha\":\"0123456789abcdef0123456789abcdef01234567\",\"planDigest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"replayScope\":{\"repository\":\"owner/repo\",\"workflow\":\"Dev CI\",\"runId\":\"42\"}}\n";
@@ -176,7 +176,7 @@ describe("dev-ci canonical-plan workflow contract", () => {
 		expect(workflow).toContain(
 			"    name: ${{ ((github.event_name == 'workflow_dispatch' && inputs.head_sha != '') || (github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null)) && 'Not code evidence - affected validation skipped' || 'Affected path validation' }}",
 		);
-		expect(workflow).toContain("needs: [affected-evidence-producer, affected-plan, affected-native, affected-shards, ci-meta-tests, telegram-daemon-generation, windows-dev-doctor, windows-native-build-toolchain, windows-telegram-daemon-safety, affected-darwin-arm64-tab-worker-smoke]");
+		expect(workflow).toContain("needs: [affected-evidence-producer, affected-plan, native-build, affected-shards, affected-fast-shards, ci-meta-tests, telegram-daemon-generation, windows-dev-doctor, windows-native-build-toolchain, windows-telegram-daemon-safety, affected-darwin-arm64-tab-worker-smoke]");
 		expect(workflow).toContain("artifact_id: ${{ steps.upload-evidence.outputs.artifact-id }}");
 		expect(workflow).toContain("artifact_digest: ${{ steps.upload-evidence.outputs.artifact-digest }}");
 		expect(workflow).toContain("artifact-ids: ${{ needs.affected-evidence-producer.outputs.artifact_id }}");
@@ -203,11 +203,17 @@ describe("dev-ci canonical-plan workflow contract", () => {
 		expect(workflow).toContain("contains(needs.affected-plan.outputs.changed_paths, 'packages/natives/test/path-identity-windows.test.ts')");
 		expect(workflow).toContain("contains(needs.affected-plan.outputs.changed_paths, 'packages/natives/native/index.js')");
 		expect(workflow).not.toContain("pull_request_target");
-		expect(workflow).not.toContain("github.run_attempt");
+		const evidenceProducerBlock = workflow.slice(workflow.indexOf("  affected-evidence-producer:\n"), workflow.indexOf("\n  affected:\n"));
+		expect(evidenceProducerBlock).not.toContain("github.run_attempt");
+		expect(workflow).toContain("github.run_attempt");
 		expect(workflow).toContain("artifact_digest");
 		expect(workflow).toContain("remains a required producer audit binding");
 		expect(workflow).not.toContain("continue-on-error");
-		const protectedJob = workflow.slice(workflow.indexOf("  affected:\n"), workflow.indexOf("\n  gjc-state-gates-matrix:"));
+		const protectedJobStart = workflow.indexOf("  affected:\n");
+		const protectedJobEnd = workflow.indexOf("\n  gjc-state-gates-relevance:", protectedJobStart);
+		expect(protectedJobStart).toBeGreaterThan(-1);
+		expect(protectedJobEnd).toBeGreaterThan(protectedJobStart);
+		const protectedJob = workflow.slice(protectedJobStart, protectedJobEnd);
 		expect(protectedJob).toContain(
 			"if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.head_sha != '') && !(github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null) }}",
 		);
@@ -227,8 +233,10 @@ describe("dev-ci canonical-plan workflow contract", () => {
 		expect(workflow).toContain("has_darwin_arm64_tab_worker_smoke: ${{ steps.plan.outputs.has_darwin_arm64_tab_worker_smoke }}");
 		expect(workflow).toContain("affected-darwin-arm64-tab-worker-smoke:");
 		expect(workflow).toContain("runs-on: macos-15");
-		expect(workflow).toContain("TARGET_PLATFORM: darwin");
-		expect(workflow).toContain("TARGET_ARCH: arm64");
+		expect(workflow).toContain("pattern: dev-native-${{ github.run_id }}-darwin-arm64");
+		expect(workflow).not.toContain("pattern: dev-native-${{ github.run_id }}-darwin-arm64-*");
+		expect(workflow).toContain("TARGET_PLATFORM: ${{ matrix.platform }}");
+		expect(workflow).toContain("TARGET_ARCH: ${{ matrix.arch }}");
 		expect(workflow).toContain("process.platform");
 		expect(workflow).toContain("process.arch");
 		expect(workflow).toContain(
@@ -240,7 +248,9 @@ describe("dev-ci canonical-plan workflow contract", () => {
 		expect(workflow).toContain("Write immutable Darwin smoke receipt");
 		expect(workflow).toContain("dev-affected-darwin-receipt-${{ github.run_id }}");
 		const darwinReceiptUploadStart = workflow.indexOf("      - name: Upload Darwin smoke receipt");
-		const darwinReceiptUploadEnd = workflow.indexOf("\n\n  # One shard", darwinReceiptUploadStart);
+		const darwinReceiptUploadEnd = workflow.indexOf("\n\n  # Same-class batches", darwinReceiptUploadStart);
+		expect(darwinReceiptUploadStart).toBeGreaterThan(-1);
+		expect(darwinReceiptUploadEnd).toBeGreaterThan(darwinReceiptUploadStart);
 		expect(workflow.slice(darwinReceiptUploadStart, darwinReceiptUploadEnd)).toContain("overwrite: true");
 		expect(workflow).toContain("Download Darwin smoke receipt");
 		expect(workflow).toContain("Validate Darwin smoke receipt");
@@ -253,7 +263,7 @@ describe("dev-ci canonical-plan workflow contract", () => {
 	test("routes the Windows session-path regression suite onto windows-latest and requires it", async () => {
 		const workflow = await Bun.file(path.join(import.meta.dir, "..", ".github", "workflows", "dev-ci.yml")).text();
 		expect(workflow).toContain("has_windows_session_path: ${{ steps.plan.outputs.has_windows_session_path }}");
-		const windowsJob = workflow.slice(workflow.indexOf("  windows-dev-doctor:"), workflow.indexOf("\n  affected-native:"));
+		const windowsJob = workflow.slice(workflow.indexOf("  windows-dev-doctor:"), workflow.indexOf("\n  windows-native-build-toolchain:"));
 		expect(windowsJob).toContain("runs-on: windows-latest");
 		expect(windowsJob).toContain("needs.affected-plan.outputs.has_windows_session_path == 'true'");
 		expect(windowsJob).toContain("Windows session-path canonicalization regression\n        shell: pwsh\n        run: |");
@@ -269,8 +279,10 @@ describe("dev-ci canonical-plan workflow contract", () => {
 		expect(windowsJob).toContain("bun test ./packages/coding-agent/test/sdk-session-index-lock-contention.test.ts");
 		const authorityRegressionCommand = "bun test ./packages/coding-agent/test/sdk-secure-local-authority.windows.test.ts";
 		expect(windowsJob).toContain(`${authorityRegressionCommand}\n          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`);
-		expect(windowsJob).toContain("run: bun run ci:build:native");
-		expect(windowsJob.indexOf(authorityRegressionCommand)).toBeGreaterThan(windowsJob.indexOf("run: bun run ci:build:native"));
+		expect(windowsJob).toContain("pattern: dev-native-${{ github.run_id }}-win32-x64-*");
+		const nativeVerifyCommand = "bun scripts/verify-diagnostic-artifact-provenance.ts --verify packages/natives/native";
+		expect(windowsJob).toContain(nativeVerifyCommand);
+		expect(windowsJob.indexOf(authorityRegressionCommand)).toBeGreaterThan(windowsJob.indexOf(nativeVerifyCommand));
 		expect(windowsJob).toContain("bun test ./packages/coding-agent/test/file-lock-empty-dir.test.ts");
 		expect(windowsJob).toContain("bun test ./packages/coding-agent/test/doctor-plugin-restore.test.ts");
 		expect(windowsJob).toContain("bun test ./packages/coding-agent/test/file-lock-signed-identity.test.ts");
@@ -345,6 +357,7 @@ describe("dev-ci canonical-plan workflow contract", () => {
 				env: {
 					...process.env,
 					CI_DEV_MATRIX_KEY: undefined,
+					CI_DEV_MATRIX_TASKS: undefined,
 					CI_DEV_MATRIX_RUST: undefined,
 					CI_DEV_MATRIX_NEXTEST: undefined,
 					CI_DEV_MATRIX_NATIVE: undefined,
@@ -513,7 +526,7 @@ describe("dev-ci canonical-plan workflow contract", () => {
 		});
 	});
 
-	test("aggregate result truth table rejects every missing, failed, cancelled, and unplanned dependency", () => {
+	test("aggregate result truth table rejects every missing, failed, cancelled, and unplanned dependency", async () => {
 		const valid: AffectedAggregateResults[] = [
 			{ plan: "success", native: "success", shards: "success", python: "success", windowsDoctor: "success", windowsDoctorRequired: "true", windowsNativeToolchain: "success", windowsNativeToolchainRequired: "true", telegramGuard: "success", telegramGuardRequired: "true", telegramWindows: "success", telegramWindowsRequired: "true", hasNative: "true", hasTasks: "true", hasPython: "true", darwinArm64TabWorkerSmoke: "success", darwinArm64TabWorkerSmokeRequired: "true" },
 			{ plan: "success", native: "skipped", shards: "skipped", python: "skipped", windowsDoctor: "skipped", windowsDoctorRequired: "false", windowsNativeToolchain: "skipped", windowsNativeToolchainRequired: "false", telegramGuard: "skipped", telegramGuardRequired: "false", telegramWindows: "skipped", telegramWindowsRequired: "false", hasNative: "false", hasTasks: "false", hasPython: "false", darwinArm64TabWorkerSmoke: "skipped", darwinArm64TabWorkerSmokeRequired: "false" },
@@ -573,8 +586,8 @@ describe("dev-ci canonical-plan workflow contract", () => {
 });
 
 	describe("deep-interview selector narrowing", () => {
-		test("deep-interview-only changes avoid full workspace validation but still provide native artifacts", () => {
-			const tasks = planForPaths([
+		test("deep-interview-only changes avoid full workspace validation but still provide native artifacts", async () => {
+			const tasks = await planForPaths([
 				"packages/coding-agent/src/defaults/gjc/skills/deep-interview/SKILL.md",
 				"packages/coding-agent/src/gjc-runtime/deep-interview-runtime.ts",
 				"packages/coding-agent/test/default-gjc-definitions.test.ts",
@@ -585,7 +598,7 @@ describe("dev-ci canonical-plan workflow contract", () => {
 				"deep-interview-definitions",
 				"deep-interview-runtime",
 			]);
-			const entries = describeTasks(tasks);
+			const entries = await describeTasks(tasks);
 			expect(entries.find(entry => entry.key === "native-linux-x64")?.nativeBuild).toBe(true);
 			expect(entries.find(entry => entry.key === "deep-interview-definitions")?.native).toBe(true);
 			expect(entries.find(entry => entry.key === "deep-interview-runtime")?.native).toBe(true);
@@ -632,6 +645,30 @@ describe("runCommand executes package scripts in the target cwd (issue #622)", (
 		expect(exitCode).toBe(3);
 	});
 
+	test("runCommandWithTimeout kills the task process group and reports timeout", async () => {
+		if (process.platform === "win32") return;
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-command-timeout-"));
+		tempDirs.push(tempDir);
+		const childPidFile = path.join(tempDir, "child.pid");
+		const script = `const fs = require("node:fs"); const child = Bun.spawn(["sleep", "60"], { stdio: ["ignore", "ignore", "ignore"] }); fs.writeFileSync(${JSON.stringify(childPidFile)}, String(child.pid)); await Bun.sleep(60000);`;
+		const result = await runCommandWithTimeout([process.execPath, "-e", script], tempDir, 250);
+		expect(result.timedOut).toBe(true);
+		const childPid = Number((await Bun.file(childPidFile).text()).trim());
+		expect(Number.isInteger(childPid)).toBe(true);
+		const deadline = Date.now() + 2_000;
+		let alive = true;
+		while (Date.now() < deadline) {
+			try {
+				process.kill(childPid, 0);
+			} catch {
+				alive = false;
+				break;
+			}
+			await Bun.sleep(20);
+		}
+		expect(alive).toBe(false);
+	});
+
 	test("the legacy `bun --cwd <dir>` form is a false green: exits 0 without running the script", async () => {
 		const { pkgDir, markerPath } = await makePackage();
 		// Spawn the buggy shape directly (captured, so the usage banner does not
@@ -654,8 +691,8 @@ describe("runCommand executes package scripts in the target cwd (issue #622)", (
 });
 
 describe("describeTasks matrix emission", () => {
-	test("package test task needs native, native build task is flagged, check does not", () => {
-		const entries = describeTasks(planForPaths(["packages/example/src/index.ts"]));
+	test("package test task needs native, native build task is flagged, check does not", async () => {
+		const entries = await describeTasks(await planForPaths(["packages/example/src/index.ts"]));
 		const nativeBuild = entries.find(entry => entry.key === "native-linux-x64");
 		const pkgTest = entries.find(entry => entry.key === "test:@gajae-code/example");
 		const pkgCheck = entries.find(entry => entry.key === "check:@gajae-code/example");
@@ -676,8 +713,8 @@ describe("describeTasks matrix emission", () => {
 		}
 	});
 
-	test("full-workspace root-check downloads the native artifact used by generated checks", () => {
-		const entries = describeTasks(planTasks(["tsconfig.json"], packages));
+	test("full-workspace root-check downloads the native artifact used by generated checks", async () => {
+		const entries = await describeTasks(await planTasks(["tsconfig.json"], packages));
 		const nativeBuild = entries.find(entry => entry.key === "native-linux-x64");
 		const rootCheck = entries.find(entry => entry.key === "root-check");
 
@@ -685,8 +722,8 @@ describe("describeTasks matrix emission", () => {
 		expect(rootCheck).toMatchObject({ command: ["bun", "run", "ci:check:full"], native: true, nativeBuild: false });
 	});
 
-	test("rust tasks are flagged rust and need no native addon", () => {
-		const entries = describeTasks(planTasks(["crates/pi-natives/src/lib.rs"], packages));
+	test("rust tasks are flagged rust and need no native addon", async () => {
+		const entries = await describeTasks(await planTasks(["crates/pi-natives/src/lib.rs"], packages));
 		const check = entries.find(entry => entry.key === "rust-check");
 		const runTest = entries.find(entry => entry.key === "rust-test");
 
@@ -696,19 +733,19 @@ describe("describeTasks matrix emission", () => {
 		expect(entries.every(entry => !entry.nativeBuild)).toBe(true);
 	});
 
-	test("selector self-check shards provision Rust without nextest in PR and push plans", () => {
+	test("selector self-check shards provision Rust without nextest in PR and push plans", async () => {
 		const entries = [
-			...describeTasks(planTargetedTasks(["scripts/ci-dev-affected.ts"], packages, [])),
-			...describeTasks(planTasks(["scripts/ci-dev-affected.ts"], packages)),
+			...await describeTasks(await planTargetedTasks(["scripts/ci-dev-affected.ts"], packages, [])),
+			...await describeTasks(await planTasks(["scripts/ci-dev-affected.ts"], packages)),
 		];
 		for (const key of ["ci-selftest", "ci-dry-run", "affected-selftest", "affected-dry-run"]) {
 			expect(entries.find(entry => entry.key === key)).toMatchObject({ rust: true, nextest: false });
 		}
 	});
 
-	test("push affected selftest and risk canary selection cover CI changes", () => {
+	test("push affected selftest and risk canary selection cover CI changes", async () => {
 		for (const changedPath of [".github/workflows/dev-ci.yml", "scripts/dev-ci-guard-topology.test.ts", "scripts/ci-virtual-integration.ts"]) {
-			const tasks = planTasks([changedPath], packages);
+			const tasks = await planTasks([changedPath], packages);
 			const task = tasks.find(candidate => candidate.key === "affected-selftest");
 			expect(task?.command).toEqual([
 				"bun",
@@ -721,17 +758,17 @@ describe("describeTasks matrix emission", () => {
 				"scripts/ci-gjc-state-gates.test.ts",
 			]);
 		}
-		const riskTasks = planTasks(["packages/coding-agent/src/session/session-manager.ts"], packages);
+		const riskTasks = await planTasks(["packages/coding-agent/src/session/session-manager.ts"], packages);
 		expect(riskTasks.some(task => task.key === "test:packages/coding-agent/test/notifications-live-stream.test.ts")).toBe(true);
 	});
 
-	test("full plan includes the fresh-process harness regression", () => {
+	test("full plan includes the fresh-process harness regression", async () => {
 		const task = planFullTasks(packages).find(candidate => candidate.key === "test:scripts/run-bun-test-files.test.ts");
 		expect(task?.command).toEqual(["bun", "test", "scripts/run-bun-test-files.test.ts"]);
 	});
 
-	test("cwd is emitted repo-relative for package-scoped tasks", () => {
-		const entries = describeTasks(planForPaths(["packages/example/src/index.ts"]));
+	test("cwd is emitted repo-relative for package-scoped tasks", async () => {
+		const entries = await describeTasks(await planForPaths(["packages/example/src/index.ts"]));
 		const pkgCheck = entries.find(entry => entry.key === "check:@gajae-code/example");
 		expect(pkgCheck?.cwd).toBe("packages/example");
 	});
@@ -742,10 +779,31 @@ describe("--matrix-json and --task CLI fan-out", () => {
 	const repoRoot = path.join(import.meta.dir, "..");
 	const tempDirs: string[] = [];
 	const sourceSha = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: repoRoot }).stdout.toString().trim();
+	const checkoutPlanPath = path.join(repoRoot, ".ci-dev-affected-plan.json");
+	let preSuitePlanExists = false;
+	let preSuitePlan: string | null = null;
+
+	const assertCheckoutPlanPreserved = async (phase: string) => {
+		const exists = await Bun.file(checkoutPlanPath).exists();
+		if (preSuitePlanExists) {
+			if (!exists) throw new Error(`${phase} deleted the checkout canonical plan`);
+			if ((await Bun.file(checkoutPlanPath).text()) !== preSuitePlan) throw new Error(`${phase} modified the checkout canonical plan`);
+		} else if (exists) {
+			throw new Error(`${phase} created a checkout canonical plan`);
+		}
+	};
+
+	beforeAll(async () => {
+		preSuitePlanExists = await Bun.file(checkoutPlanPath).exists();
+		preSuitePlan = preSuitePlanExists ? await Bun.file(checkoutPlanPath).text() : null;
+	});
 
 	afterAll(async () => {
-		await Promise.all(tempDirs.map(dir => fs.rm(dir, { recursive: true, force: true })));
-		await fs.rm(path.join(repoRoot, ".ci-dev-affected-plan.json"), { force: true });
+		try {
+			await assertCheckoutPlanPreserved("planner test suite");
+		} finally {
+			await Promise.all(tempDirs.map(dir => fs.rm(dir, { recursive: true, force: true })));
+		}
 	});
 
 	async function runScript(
@@ -753,6 +811,9 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		changedPaths: string,
 		extraEnv: Record<string, string | undefined> = {},
 	): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+		const planDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-affected-plan-run-"));
+		tempDirs.push(planDir);
+		const planOutputFile = path.join(planDir, "plan.json");
 		const proc = Bun.spawn(["bun", scriptPath, ...args], {
 			cwd: repoRoot,
 			// Default to push (broad) mode so these CLI cases stay deterministic
@@ -762,12 +823,14 @@ describe("--matrix-json and --task CLI fan-out", () => {
 			env: {
 				...process.env,
 				CI_DEV_AFFECTED_PLAN: undefined,
+				CI_DEV_AFFECTED_PLAN_OUTPUT: planOutputFile,
 				CI_DEV_PLAN_DIGEST: undefined,
 				CI_DEV_PLAN_SOURCE_SHA: undefined,
 				GITHUB_SHA: undefined,
 				CI_DEV_SOURCE_SHA: sourceSha,
 				CI_DEV_MATRIX_IDENTITY: undefined,
 				CI_DEV_MATRIX_KEY: undefined,
+				CI_DEV_MATRIX_TASKS: undefined,
 				CI_DEV_MATRIX_NATIVE: undefined,
 				CI_DEV_MATRIX_NEXTEST: undefined,
 				CI_DEV_MATRIX_RUST: undefined,
@@ -820,15 +883,46 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		expect(matrix.include.every((shard: { key: string }) => shard.key !== "native-linux-x64")).toBe(true);
 	});
 
+	test("--matrix-json emits split fast/native shard and native build matrices", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-affected-native-matrix-"));
+		tempDirs.push(tempDir);
+		const outputFile = path.join(tempDir, "github-output.txt");
+		const { stdout, exitCode } = await runScript(["--matrix-json"], "crates/pi-natives/src/lib.rs", {
+			GITHUB_OUTPUT: outputFile,
+		});
+		expect(exitCode).toBe(0);
+		const entries = JSON.parse(stdout.trim()) as Array<{ key: string; native: boolean; nativeBuild: boolean }>;
+		expect(entries.some(entry => entry.key === "rust-check" && entry.native === false)).toBe(true);
+		const output = await Bun.file(outputFile).text();
+		const line = (name: string) => output.split("\n").find(entry => entry.startsWith(`${name}=`))?.slice(name.length + 1);
+		expect(line("has_native_build")).toBe("true");
+		expect(line("has_fast_tasks")).toBe("true");
+		expect(line("has_native_tasks")).toBe("true");
+		type Batch = { key: string; slot: number; tasks: string; keys: string; task_count: number; timeout_minutes: number; native: boolean; rust: boolean; nextest: boolean; identity: string };
+		const fast = JSON.parse(line("matrix_fast") ?? "{}") as { include: Batch[] };
+		const native = JSON.parse(line("matrix_native_shards") ?? "{}") as { include: Batch[] };
+		const batchTasks = (batch: Batch) => JSON.parse(batch.tasks) as Array<{ key: string; identity: string; slot: number }>;
+		expect(fast.include.some(batch => batchTasks(batch).some(task => task.key === "rust-check"))).toBe(true);
+		expect(native.include.every(batch => typeof batch.slot === "number" && batchTasks(batch).every(task => task.key !== "rust-check"))).toBe(true);
+		const build = JSON.parse(line("native_build_matrix") ?? "{}") as { include: Array<{ target: string; addon: string }> };
+		expect(build.include.map(entry => entry.target)).toEqual(["linux-x64-baseline", "linux-x64-modern"]);
+		expect(build.include.map(entry => entry.addon)).toEqual([
+			"pi_natives.linux-x64-baseline.node",
+			"pi_natives.linux-x64-modern.node",
+		]);
+	});
+
 	test("--matrix-json excludes the legacy native producer from docs-only shards", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-affected-docs-matrix-"));
 		tempDirs.push(tempDir);
 		const outputFile = path.join(tempDir, "github-output.txt");
+		const planFile = path.join(tempDir, "plan.json");
 
 		const { stdout, exitCode } = await runScript(["--matrix-json"], "docs/acp-local-development.md", {
 			GITHUB_EVENT_NAME: "pull_request",
 			CI_DEV_PLAN_MODE: "pr",
 			GITHUB_OUTPUT: outputFile,
+			CI_DEV_AFFECTED_PLAN_OUTPUT: planFile,
 		});
 		expect(exitCode).toBe(0);
 		expect((JSON.parse(stdout.trim()) as Array<{ key: string }>).map(entry => entry.key)).toEqual([
@@ -854,7 +948,7 @@ describe("--matrix-json and --task CLI fan-out", () => {
 			await Bun.write(path.join(receiptDir, `${index}.json`), JSON.stringify({ key: entry.key, identity: entry.identity }));
 		}
 		const validation = await runScript(["--validate-shard-receipts"], "", {
-			CI_DEV_AFFECTED_PLAN: path.join(repoRoot, ".ci-dev-affected-plan.json"),
+			CI_DEV_AFFECTED_PLAN: planFile,
 			CI_DEV_SHARD_RECEIPTS: receiptDir,
 			CI_DEV_PLAN_DIGEST: planDigest,
 			CI_DEV_PLAN_SOURCE_SHA: planSourceSha,
@@ -894,6 +988,7 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-affected-pr-base-"));
 		tempDirs.push(tempDir);
 		const outputFile = path.join(tempDir, "github-output.txt");
+		const planFile = path.join(tempDir, "plan.json");
 		const head = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: repoRoot }).stdout.toString().trim();
 		// Shard checkouts are depth-one, so use the canonical head as an available
 		// event-base commit while the mutable base ref deliberately does not exist.
@@ -905,6 +1000,7 @@ describe("--matrix-json and --task CLI fan-out", () => {
 			GITHUB_SHA: "f".repeat(40),
 			CI_DEV_SOURCE_SHA: head,
 			GITHUB_OUTPUT: outputFile,
+			CI_DEV_AFFECTED_PLAN_OUTPUT: planFile,
 		});
 
 		expect(result.exitCode).toBe(0);
@@ -912,7 +1008,7 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		const output = await Bun.file(outputFile).text();
 		expect(output).toContain(`plan_source_sha=${head}`);
 		expect(output).toContain("plan_digest=");
-		expect(await Bun.file(path.join(repoRoot, ".ci-dev-affected-plan.json")).exists()).toBe(true);
+		expect(await Bun.file(planFile).exists()).toBe(true);
 	});
 	test("Cargo selection includes transitive dependents and never emits vendored shards", async () => {
 		const sdk = await runScript(["--matrix-json"], "crates/gjc-sdk/src/lib.rs");
@@ -1004,9 +1100,9 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		const generated = await runScript(["--matrix-json"], "packages/stats/src/index.ts", {
 			GITHUB_OUTPUT: outputFile,
 			CI_DEV_SOURCE_SHA: head,
+			CI_DEV_AFFECTED_PLAN_OUTPUT: planFile,
 		});
 		expect(generated.exitCode).toBe(0);
-		await Bun.write(planFile, Bun.file(path.join(repoRoot, ".ci-dev-affected-plan.json")));
 		const output = await Bun.file(outputFile).text();
 		const digest = output.split("\n").find(line => line.startsWith("plan_digest="))?.slice("plan_digest=".length);
 		expect(digest).toBeDefined();
@@ -1117,6 +1213,317 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		expect(tampered.stderr).toContain("digest mismatch");
 	});
 
+	test("shard receipt validation treats an absent receipt directory as an empty plan", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-affected-receipts-"));
+		tempDirs.push(tempDir);
+		const head = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: repoRoot }).stdout.toString().trim();
+		const emptyPlanFile = path.join(tempDir, "empty-plan.json");
+		const emptyPlan = `${JSON.stringify({ schemaVersion: 1, sourceSha: head, mode: "push", paths: ["CHANGELOG.md"], tasks: [] })}\n`;
+		await Bun.write(emptyPlanFile, emptyPlan);
+		const emptyDigest = new Bun.CryptoHasher("sha256").update(emptyPlan).digest("hex");
+		const absentReceiptDir = path.join(tempDir, "absent-receipts");
+
+		const noShards = await runScript(["--validate-shard-receipts"], "packages/stats/src/index.ts", {
+			CI_DEV_AFFECTED_PLAN: emptyPlanFile,
+			CI_DEV_PLAN_DIGEST: emptyDigest,
+			CI_DEV_PLAN_SOURCE_SHA: head,
+			CI_DEV_SHARD_RECEIPTS: absentReceiptDir,
+		});
+		expect(noShards.exitCode).toBe(0);
+		expect(noShards.stdout).toContain("no shard receipts to validate (no affected shards planned)");
+
+		const outputFile = path.join(tempDir, "github-output.txt");
+		const plannedPlanFile = path.join(tempDir, "planned-plan.json");
+		const generated = await runScript(["--matrix-json"], "packages/stats/src/index.ts", {
+			GITHUB_OUTPUT: outputFile,
+			CI_DEV_AFFECTED_PLAN_OUTPUT: plannedPlanFile,
+		});
+		expect(generated.exitCode).toBe(0);
+		const output = await Bun.file(outputFile).text();
+		const plannedDigest = output.split("\n").find(line => line.startsWith("plan_digest="))?.slice("plan_digest=".length);
+		expect(plannedDigest).toBeDefined();
+
+		const missingReceipts = await runScript(["--validate-shard-receipts"], "packages/stats/src/index.ts", {
+			CI_DEV_AFFECTED_PLAN: plannedPlanFile,
+			CI_DEV_PLAN_DIGEST: plannedDigest as string,
+			CI_DEV_PLAN_SOURCE_SHA: head,
+			CI_DEV_SHARD_RECEIPTS: absentReceiptDir,
+		});
+		expect(missingReceipts.exitCode).toBe(1);
+		expect(missingReceipts.stderr).toContain("shard receipt directory is missing");
+
+		const receiptDir = path.join(tempDir, "receipts");
+		await fs.mkdir(receiptDir);
+		const plan = JSON.parse(await Bun.file(plannedPlanFile).text()) as { tasks: Array<{ key: string; identity: string; capabilities: { nativeProducer: boolean } }> };
+		const expectedShards = plan.tasks.filter(task => !task.capabilities.nativeProducer);
+		expect(expectedShards.length).toBeGreaterThan(0);
+		for (const [index, task] of expectedShards.entries()) {
+			await Bun.write(path.join(receiptDir, `${index}.json`), JSON.stringify({ key: task.key, identity: task.identity }));
+		}
+		const happy = await runScript(["--validate-shard-receipts"], "packages/stats/src/index.ts", {
+			CI_DEV_AFFECTED_PLAN: plannedPlanFile,
+			CI_DEV_PLAN_DIGEST: plannedDigest as string,
+			CI_DEV_PLAN_SOURCE_SHA: head,
+			CI_DEV_SHARD_RECEIPTS: receiptDir,
+		});
+		expect(happy.exitCode).toBe(0);
+	});
+
+	test("--matrix-json emits deterministic cost-balanced batches covering every shard exactly once", async () => {
+		const changed = [
+			"packages/coding-agent/test/core/apply-patch.test.ts",
+			"packages/coding-agent/src/cli.ts",
+			"scripts/ci-dev-affected.ts",
+		].join("\n");
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-affected-batches-"));
+		tempDirs.push(tempDir);
+		const outputFile = path.join(tempDir, "github-output.txt");
+		const secondOutputFile = path.join(tempDir, "github-output-second.txt");
+		const planFile = path.join(tempDir, "plan.json");
+		const first = await runScript(["--matrix-json"], changed, {
+			GITHUB_OUTPUT: outputFile,
+			CI_DEV_AFFECTED_PLAN_OUTPUT: planFile,
+		});
+		expect(first.exitCode).toBe(0);
+		const second = await runScript(["--matrix-json"], changed, { GITHUB_OUTPUT: secondOutputFile });
+		expect(second.exitCode).toBe(0);
+		const firstOutput = await Bun.file(outputFile).text();
+		const secondOutput = await Bun.file(secondOutputFile).text();
+		const outputLine = (source: string, name: string) => source.split("\n").find(line => line.startsWith(`${name}=`))?.slice(name.length + 1) ?? "";
+		expect(outputLine(secondOutput, "matrix_fast")).toBe(outputLine(firstOutput, "matrix_fast"));
+		expect(outputLine(secondOutput, "matrix_native_shards")).toBe(outputLine(firstOutput, "matrix_native_shards"));
+
+		type Batch = {
+			key: string; identity: string; slot: number; description: string; tasks: string; keys: string;
+			task_count: number; native: boolean; rust: boolean; nextest: boolean; timeout_minutes: number;
+		};
+		type BatchTask = { key: string; identity: string; slot: number };
+		const fast = (JSON.parse(outputLine(firstOutput, "matrix_fast")) as { include: Batch[] }).include;
+		const native = (JSON.parse(outputLine(firstOutput, "matrix_native_shards")) as { include: Batch[] }).include;
+		const plan = JSON.parse(await Bun.file(planFile).text()) as {
+			tasks: Array<{ key: string; identity: string; capabilities: { rust: boolean; nextest: boolean; nativeConsumer: boolean; nativeProducer: boolean }; phase: string }>;
+		};
+		const expected = plan.tasks.filter(task => !task.capabilities.nativeProducer && task.phase !== "python");
+		const expectedByKey = new Map(expected.map((task, slot) => [task.key, { task, slot }]));
+		expect(fast.length + native.length).toBeGreaterThan(0);
+		const seenKeys = new Set<string>();
+		const seenBatchSlots = new Set<number>();
+		const seenBatchKeys = new Set<string>();
+		for (const [classNative, batches] of [[false, fast], [true, native]] as const) {
+			for (const batch of batches) {
+				expect(batch.native).toBe(classNative);
+				expect(seenBatchSlots.has(batch.slot)).toBe(false); seenBatchSlots.add(batch.slot);
+				expect(seenBatchKeys.has(batch.key)).toBe(false); seenBatchKeys.add(batch.key);
+				const tasks = JSON.parse(batch.tasks) as BatchTask[];
+				expect(tasks.length).toBe(batch.task_count);
+				expect(tasks.length).toBeGreaterThan(0);
+				expect(tasks.length).toBeLessThanOrEqual(4);
+				expect(JSON.parse(batch.keys)).toEqual(tasks.map(task => task.key));
+				expect(matrixBatchIdentity(tasks)).toBe(batch.identity);
+				expect(new Set(tasks.map(task => task.key)).size).toBe(tasks.length);
+				for (const task of tasks) {
+					expect(seenKeys.has(task.key)).toBe(false); seenKeys.add(task.key);
+					const planned = expectedByKey.get(task.key);
+					expect(planned).toBeDefined();
+					expect(task.identity).toBe(planned!.task.identity);
+					expect(task.slot).toBe(planned!.slot);
+					expect(planned!.task.capabilities.nativeConsumer).toBe(classNative);
+				}
+				const plannedTasks = tasks.map(task => expectedByKey.get(task.key)!.task);
+				expect(batch.rust).toBe(plannedTasks.some(task => task.capabilities.rust));
+				expect(batch.nextest).toBe(plannedTasks.some(task => task.capabilities.nextest));
+				const taskBudget = plannedTasks.reduce((sum, task) => sum + taskTimeoutMinutes(task.key), 0);
+				expect(taskBudget + BATCH_OVERHEAD_MINUTES).toBeLessThanOrEqual(360);
+				expect(batch.timeout_minutes).toBe(taskBudget + BATCH_OVERHEAD_MINUTES);
+			}
+		}
+		expect(seenKeys.size).toBe(expected.length);
+		expect(seenKeys).toEqual(new Set(expected.map(task => task.key)));
+		expect(native.every(batch => batch.task_count <= 3)).toBe(true);
+	});
+
+	test("batchTaskShards balances deterministic per-class batches and preserves root-check timeout", () => {
+		const entry = (key: string, slot: number, native: boolean): TaskMatrixEntry & { slot: number } => ({
+			key, identity: `identity:${key}`, description: key, command: ["true"],
+			native, rust: false, nextest: false, nativeBuild: false, slot,
+		});
+		const entries = [
+			entry("root-check", 0, false),
+			entry("test:@gajae-code/coding-agent:shard-1-of-8", 1, true),
+			entry("test:@gajae-code/coding-agent:shard-2-of-8", 2, true),
+			entry("test:packages/coding-agent/test/a.test.ts", 3, false),
+			entry("test:packages/coding-agent/test/b.test.ts", 4, false),
+			entry("test:packages/coding-agent/test/c.test.ts", 5, false),
+			entry("test:packages/coding-agent/test/d.test.ts", 6, false),
+			entry("test:packages/coding-agent/test/e.test.ts", 7, false),
+			entry("test:packages/coding-agent/test/f.test.ts", 8, false),
+		];
+		const batches = batchTaskShards(entries);
+		const reversed = batchTaskShards([...entries].reverse());
+		expect(batches).toEqual(reversed);
+		const fastTasks = batches.fast.flatMap(batch => JSON.parse(batch.tasks) as Array<{ key: string }>);
+		const nativeTasks = batches.native.flatMap(batch => JSON.parse(batch.tasks) as Array<{ key: string }>);
+		expect(new Set(fastTasks.map(task => task.key))).toEqual(new Set(entries.filter(item => !item.native).map(item => item.key)));
+		expect(new Set(nativeTasks.map(task => task.key))).toEqual(new Set(entries.filter(item => item.native).map(item => item.key)));
+		expect(batches.fast.concat(batches.native).every(batch => {
+			const tasks = JSON.parse(batch.tasks) as Array<{ key: string }>;
+			return tasks.length >= 1 && tasks.length <= 4 && batch.task_count === tasks.length;
+		})).toBe(true);
+		const rootCheckBatch = batches.fast.find(batch => (JSON.parse(batch.keys) as string[]).includes("root-check"));
+		expect(rootCheckBatch?.task_count).toBe(1);
+		expect(rootCheckBatch?.timeout_minutes).toBe(30 + BATCH_OVERHEAD_MINUTES);
+		expect(taskTimeoutMinutes("root-check")).toBe(30);
+		expect(taskTimeoutMinutes("rust-test")).toBe(90);
+		// Equal-cost tasks fill the minimum number of batches evenly while respecting
+		// the task budget left after runner overhead (3 x 90 + 20 <= 360).
+		const equalCost = Array.from({ length: 8 }, (_, index) => entry(`test:packages/equal/t${index}.test.ts`, index, false));
+		const balanced = batchTaskShards(equalCost).fast;
+		expect(balanced.map(batch => batch.task_count)).toEqual([3, 3, 2]);
+		for (const batch of balanced) {
+			const budget = (JSON.parse(batch.tasks) as Array<{ key: string }>).reduce(
+				(sum, task) => sum + taskTimeoutMinutes(task.key),
+				0,
+			);
+			expect(budget + BATCH_OVERHEAD_MINUTES).toBeLessThanOrEqual(360);
+			expect(batch.timeout_minutes).toBe(budget + BATCH_OVERHEAD_MINUTES);
+		}
+		const batchCosts = balanced.map(batch => (JSON.parse(batch.tasks) as Array<{ key: string }>).reduce((sum, task) => sum + estimateTaskCost({ key: task.key, description: task.key }), 0));
+		expect(batchCosts[0]).toBe(batchCosts[1]);
+		// Four maximum-length tasks cannot share one job: their sum plus overhead
+		// would exceed the 360-minute job ceiling.
+		const heavy = Array.from({ length: 4 }, (_, index) => entry(`test:@gajae-code/coding-agent:shard-${index + 1}-of-4`, index, true));
+		const splitHeavy = batchTaskShards(heavy).native;
+		expect(splitHeavy.map(batch => batch.task_count)).toEqual([2, 2]);
+		expect(splitHeavy.every(batch => batch.timeout_minutes === 2 * 90 + BATCH_OVERHEAD_MINUTES)).toBe(true);
+	});
+
+	test("--validate-plan validates batched matrix descriptors and rejects tampering", async () => {
+		const changedPath = "packages/coding-agent/test/core/apply-patch.test.ts";
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-batch-validate-"));
+		tempDirs.push(tempDir);
+		const outputFile = path.join(tempDir, "github-output.txt");
+		const planFile = path.join(tempDir, "plan.json");
+		const generated = await runScript(["--matrix-json"], changedPath, {
+			GITHUB_OUTPUT: outputFile,
+			CI_DEV_AFFECTED_PLAN_OUTPUT: planFile,
+		});
+		expect(generated.exitCode).toBe(0);
+		const output = await Bun.file(outputFile).text();
+		const outputLine = (name: string) => output.split("\n").find(line => line.startsWith(`${name}=`))?.slice(name.length + 1) ?? "";
+		const digest = outputLine("plan_digest");
+		type Batch = { key: string; identity: string; tasks: string; rust: boolean; nextest: boolean; native: boolean };
+		const fast = (JSON.parse(outputLine("matrix_fast")) as { include: Batch[] }).include;
+		const native = (JSON.parse(outputLine("matrix_native_shards")) as { include: Batch[] }).include;
+		const baseBatch = fast.find(batch => JSON.parse(batch.tasks).length > 1) ?? fast[0] ?? native[0]!;
+		const baseIsNative = native.includes(baseBatch);
+		const baseEnv = {
+			CI_DEV_AFFECTED_PLAN: planFile, CI_DEV_PLAN_DIGEST: digest, CI_DEV_PLAN_SOURCE_SHA: sourceSha,
+			CI_DEV_PLAN_MODE: "push", CI_DEV_MATRIX_KEY: baseBatch.key, CI_DEV_MATRIX_IDENTITY: baseBatch.identity,
+			CI_DEV_MATRIX_TASKS: baseBatch.tasks, CI_DEV_MATRIX_NATIVE: String(baseIsNative),
+			CI_DEV_MATRIX_RUST: String(baseBatch.rust), CI_DEV_MATRIX_NEXTEST: String(baseBatch.nextest),
+		};
+		expect((await runScript(["--validate-plan"], changedPath, baseEnv)).exitCode).toBe(0);
+		const parsed = JSON.parse(baseBatch.tasks) as Array<{ key: string; identity: string; slot: number }>;
+		const rejected = async (env: Record<string, string>, reason: string) => {
+			const result = await runScript(["--validate-plan"], changedPath, env);
+			expect(result.exitCode).toBe(1);
+			expect(result.stderr).toContain(reason);
+		};
+		await rejected({ ...baseEnv, CI_DEV_MATRIX_TASKS: JSON.stringify([...parsed, parsed[0]]) }, "matrix batch");
+		const plan = JSON.parse(await Bun.file(planFile).text()) as {
+			tasks: Array<{ key: string; identity: string; capabilities: { nativeConsumer: boolean; nativeProducer?: boolean } }>;
+		};
+		const shardingTasks = plan.tasks.filter(task => !task.capabilities.nativeProducer);
+		const five = [0, 1, 2, 3, 4].map(slot => ({ key: shardingTasks[slot]!.key, identity: shardingTasks[slot]!.identity, slot }));
+		await rejected({ ...baseEnv, CI_DEV_MATRIX_TASKS: JSON.stringify(five) }, "matrix batch");
+		await rejected({ ...baseEnv, CI_DEV_MATRIX_TASKS: JSON.stringify([{ ...parsed[0]!, slot: parsed[0]!.slot + 1 }]) }, "matrix batch");
+		await rejected({ ...baseEnv, CI_DEV_MATRIX_TASKS: JSON.stringify([{ ...parsed[0]!, identity: "wrong" }]) }, "matrix batch");
+		await rejected({ ...baseEnv, CI_DEV_MATRIX_IDENTITY: "0".repeat(64) }, "matrix batch");
+		await rejected({ ...baseEnv, CI_DEV_MATRIX_RUST: String(!baseBatch.rust) }, "matrix capabilities mismatch");
+		if (fast.length > 0 && native.length > 0) {
+			const fastTask = JSON.parse(fast[0]!.tasks)[0] as { key: string; identity: string; slot: number };
+			const nativeTask = JSON.parse(native[0]!.tasks)[0] as { key: string; identity: string; slot: number };
+			await rejected({ ...baseEnv, CI_DEV_MATRIX_TASKS: JSON.stringify([fastTask, nativeTask]), CI_DEV_MATRIX_NATIVE: "false" }, "matrix batch");
+		}
+	});
+
+	test("--batch executes every task, reports individual failures, and writes exact key receipts", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-batch-run-"));
+		tempDirs.push(tempDir);
+		const markerA = path.join(tempDir, "a.marker");
+		const markerB = path.join(tempDir, "b.marker");
+		const task = (key: string, description: string, command: string[], native = false) => ({
+			key, identity: `fixture:${key}`, description, command, cwd: ".",
+			capabilities: { rust: false, nextest: false, nativeConsumer: native, nativeProducer: false }, phase: "legacy",
+		});
+		const tasks = [
+			task("batch-pass-a", "Batch pass A", [process.execPath, "-e", `await Bun.write(${JSON.stringify(markerA)}, "a")`]),
+			task("batch-fail", "Batch fail", [process.execPath, "-e", "process.exit(3)"]),
+			task("batch-pass-b", "Batch pass B", [process.execPath, "-e", `await Bun.write(${JSON.stringify(markerB)}, "b")`]),
+		];
+		const planRaw = JSON.stringify({ schemaVersion: 1, sourceSha, mode: "pr", paths: [], tasks });
+		const planDigest = new Bun.CryptoHasher("sha256").update(planRaw).digest("hex");
+		const planFile = path.join(tempDir, "plan.json");
+		await Bun.write(planFile, planRaw);
+		const receiptDir = path.join(tempDir, "receipts");
+		const env = {
+			CI_DEV_AFFECTED_PLAN: planFile, CI_DEV_PLAN_DIGEST: planDigest, CI_DEV_PLAN_SOURCE_SHA: sourceSha,
+			CI_DEV_PLAN_MODE: "pr", CI_DEV_CHANGED_PATHS: "CHANGELOG.md", CI_DEV_SHARD_RECEIPTS: receiptDir,
+		};
+		const runBatch = (keys: string[]) => runScript([`--batch=${JSON.stringify(keys)}`], "CHANGELOG.md", env);
+		const failed = await runBatch(["batch-pass-a", "batch-fail", "batch-pass-b"]);
+		expect(failed.exitCode).toBe(3);
+		expect(failed.stderr).toContain("affected task 'batch-fail' failed with exit code 3");
+		expect(failed.stderr).toContain("Affected task batch failed");
+		expect(await Bun.file(markerA).exists()).toBe(true);
+		expect(await Bun.file(markerB).exists()).toBe(true);
+
+		const duplicate = await runBatch(["batch-pass-a", "batch-pass-a"]);
+		expect(duplicate.exitCode).toBe(1);
+		expect(duplicate.stderr).toContain("duplicate");
+		const unknown = await runBatch(["missing-task"]);
+		expect(unknown.exitCode).toBe(1);
+		expect(unknown.stderr).toContain("not in the current plan");
+		const oversized = await runBatch(["batch-pass-a", "batch-fail", "batch-pass-b", "batch-pass-a", "batch-fail"]);
+		expect(oversized.exitCode).toBe(1);
+		expect(oversized.stderr).toContain("at most");
+
+		const descriptors = tasks.map((entry, slot) => ({ key: entry.key, identity: entry.identity, slot }));
+		const mismatchedEnv = {
+			...env,
+			CI_DEV_MATRIX_TASKS: JSON.stringify([descriptors[1], descriptors[0], descriptors[2]]),
+			CI_DEV_MATRIX_IDENTITY: matrixBatchIdentity([descriptors[1]!, descriptors[0]!, descriptors[2]!]),
+			CI_DEV_MATRIX_NATIVE: "false", CI_DEV_MATRIX_RUST: "false", CI_DEV_MATRIX_NEXTEST: "false",
+		};
+		const mismatched = await runScript([`--batch=${JSON.stringify(["batch-pass-a", "batch-fail", "batch-pass-b"])}`], "CHANGELOG.md", mismatchedEnv);
+		expect(mismatched.exitCode).toBe(1);
+		expect(mismatched.stderr.replace(/\u001b\[[0-9;]*m/g, "")).toContain("do not match CI_DEV_MATRIX_TASKS");
+		const receiptEnv = {
+			...env,
+			CI_DEV_MATRIX_TASKS: JSON.stringify(descriptors),
+			CI_DEV_MATRIX_IDENTITY: matrixBatchIdentity(descriptors),
+			CI_DEV_MATRIX_KEY: "batch-0",
+			CI_DEV_MATRIX_NATIVE: "false",
+			CI_DEV_MATRIX_RUST: "false",
+			CI_DEV_MATRIX_NEXTEST: "false",
+		};
+		const missingIdentity = await runScript(["--write-shard-receipts"], "CHANGELOG.md", { ...receiptEnv, CI_DEV_MATRIX_IDENTITY: undefined });
+		expect(missingIdentity.exitCode).toBe(1);
+		expect(missingIdentity.stderr).toContain("matrix batch identity is required");
+		const wrote = await runScript(["--write-shard-receipts"], "CHANGELOG.md", receiptEnv);
+		expect(wrote.exitCode).toBe(0);
+		for (const [slot, entry] of descriptors.entries()) {
+			expect(await Bun.file(path.join(receiptDir, `${slot}.json`)).text()).toBe(JSON.stringify({ key: entry.key, identity: entry.identity }));
+		}
+		const validated = await runScript(["--validate-shard-receipts"], "CHANGELOG.md", receiptEnv);
+		expect(validated.exitCode).toBe(0);
+		await fs.rm(path.join(receiptDir, "1.json"));
+		expect((await runScript(["--validate-shard-receipts"], "CHANGELOG.md", receiptEnv)).exitCode).toBe(1);
+		await Bun.write(path.join(receiptDir, "1.json"), JSON.stringify({ key: tasks[1]!.key, identity: tasks[1]!.identity }));
+		await Bun.write(path.join(receiptDir, "duplicate.json"), JSON.stringify({ key: tasks[0]!.key, identity: tasks[0]!.identity }));
+		expect((await runScript(["--validate-shard-receipts"], "CHANGELOG.md", receiptEnv)).exitCode).toBe(1);
+	});
+
 	test("a PR plan that drops an existing package test fails validation", async () => {
 		const testFile = "packages/ai/test/openai-codex.test.ts";
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-affected-omit-"));
@@ -1127,12 +1534,12 @@ describe("--matrix-json and --task CLI fan-out", () => {
 			GITHUB_OUTPUT: outputFile,
 			CI_DEV_PLAN_MODE: "pr",
 			GITHUB_EVENT_NAME: "pull_request",
+			CI_DEV_AFFECTED_PLAN_OUTPUT: planFile,
 		});
 		expect(generated.exitCode).toBe(0);
 		const generatedKeys = (JSON.parse(generated.stdout.trim()) as Array<{ key: string }>).map(entry => entry.key);
 		expect(generatedKeys).toContain(`test:${testFile}`);
-		const original = await Bun.file(path.join(repoRoot, ".ci-dev-affected-plan.json")).text();
-		await Bun.write(planFile, original);
+		const original = await Bun.file(planFile).text();
 		const output = await Bun.file(outputFile).text();
 		const digest = output.split("\n").find(line => line.startsWith("plan_digest="))?.slice("plan_digest=".length);
 		expect(digest).toBeDefined();
@@ -1157,6 +1564,51 @@ describe("--matrix-json and --task CLI fan-out", () => {
 		});
 		expect(omitted.exitCode).toBe(1);
 		expect(omitted.stderr).toContain(`affected-plan-invalid: changed package test omitted from canonical plan: ${testFile}`);
+	}, 120_000);
+
+	test("planner output stays isolated from a preexisting plan fixture and receipts still generate", async () => {
+		await assertCheckoutPlanPreserved("earlier planner tests");
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ci-dev-affected-plan-preserve-"));
+		tempDirs.push(tempDir);
+		const fixturePlanPath = path.join(tempDir, "fixture-plan.json");
+		const generatedPlanPath = path.join(tempDir, "generated-plan.json");
+		const outputFile = path.join(tempDir, "github-output.txt");
+		const fixtureTask = {
+			key: "preserve-plan-task",
+			identity: "fixture:preserve-plan-task",
+			description: "Preserve plan fixture",
+			command: [process.execPath, "-e", "process.exit(0)"],
+			capabilities: { rust: false, nextest: false, nativeConsumer: false, nativeProducer: false },
+			phase: "legacy",
+		};
+		const fixtureRaw = JSON.stringify({ schemaVersion: 1, sourceSha, mode: "push", paths: ["CHANGELOG.md"], tasks: [fixtureTask] });
+		const fixtureDigest = new Bun.CryptoHasher("sha256").update(fixtureRaw).digest("hex");
+		const descriptor = { key: fixtureTask.key, identity: fixtureTask.identity, slot: 0 };
+		await Bun.write(fixturePlanPath, fixtureRaw);
+		const generated = await runScript(["--matrix-json"], "CHANGELOG.md", {
+			CI_DEV_AFFECTED_PLAN_OUTPUT: generatedPlanPath,
+			GITHUB_OUTPUT: outputFile,
+		});
+		if (generated.exitCode !== 0) throw new Error(`isolated planner run failed (${generated.exitCode}):\n${generated.stdout}\n${generated.stderr}`);
+		expect(await Bun.file(generatedPlanPath).exists()).toBe(true);
+		expect(await Bun.file(fixturePlanPath).text()).toBe(fixtureRaw);
+		await assertCheckoutPlanPreserved("isolated planner run");
+		const receiptDir = path.join(tempDir, "receipts");
+		const wrote = await runScript(["--write-shard-receipts"], "CHANGELOG.md", {
+			CI_DEV_AFFECTED_PLAN: fixturePlanPath,
+			CI_DEV_PLAN_DIGEST: fixtureDigest,
+			CI_DEV_PLAN_SOURCE_SHA: sourceSha,
+			CI_DEV_PLAN_MODE: "push",
+			CI_DEV_SHARD_RECEIPTS: receiptDir,
+			CI_DEV_MATRIX_TASKS: JSON.stringify([descriptor]),
+			CI_DEV_MATRIX_IDENTITY: matrixBatchIdentity([descriptor]),
+			CI_DEV_MATRIX_NATIVE: "false",
+			CI_DEV_MATRIX_RUST: "false",
+			CI_DEV_MATRIX_NEXTEST: "false",
+		});
+		if (wrote.exitCode !== 0) throw new Error(`receipt write failed (${wrote.exitCode}):\n${wrote.stdout}\n${wrote.stderr}`);
+		expect(await Bun.file(path.join(receiptDir, "0.json")).text()).toBe(JSON.stringify({ key: fixtureTask.key, identity: fixtureTask.identity }));
+		await assertCheckoutPlanPreserved("isolated receipt generation");
 	}, 120_000);
 
 	test("--task runs exactly the selected planned task", async () => {
@@ -1219,23 +1671,23 @@ describe("planTargetedTasks PR-mode targeting", () => {
 		"packages/coding-agent/test/session/session-memory-integration.test.ts",
 	];
 
-	function targeted(paths: readonly string[]) {
-		return planTargetedTasks(paths, targetingPackages, testFiles);
+	async function targeted(paths: readonly string[]) {
+		return await planTargetedTasks(paths, targetingPackages, testFiles);
 	}
 
-	function targetedWithAiPackage(paths: readonly string[]) {
-		return planTargetedTasks(paths, [...targetingPackages, aiPackage], testFiles);
+	async function targetedWithAiPackage(paths: readonly string[]) {
+		return await planTargetedTasks(paths, [...targetingPackages, aiPackage], testFiles);
 	}
 
-	test("provider envelope changes select the safety-stop regression once without broad shards", () => {
-		const tasks = targeted(["packages/agent/src/agent-loop.ts"]);
+	test("provider envelope changes select the safety-stop regression once without broad shards", async () => {
+		const tasks = await targeted(["packages/agent/src/agent-loop.ts"]);
 		const keys = tasks.map(task => task.key);
 		expect(keys.filter(key => key === "test:packages/coding-agent/test/provider-safety-stop-hint.e2e.test.ts")).toHaveLength(1);
 		expect(keys.filter(key => key.startsWith("test:@gajae-code/coding-agent:shard-"))).toEqual([]);
 		expect(keys).toContain("check:@gajae-code/agent-core");
 	});
 
-	test("push routing keeps the regression inside the normal eight-shard suite", () => {
+	test("push routing keeps the regression inside the normal eight-shard suite", async () => {
 		const pushCodingAgent: WorkspacePackage = {
 			...codingAgent,
 			manifest: {
@@ -1243,7 +1695,7 @@ describe("planTargetedTasks PR-mode targeting", () => {
 				dependencies: { "@gajae-code/agent-core": "workspace:*" },
 			},
 		};
-		const tasks = planTasks(["packages/agent/src/agent-loop.ts"], [agentCore, pushCodingAgent]);
+		const tasks = await planTasks(["packages/agent/src/agent-loop.ts"], [agentCore, pushCodingAgent]);
 		const shardKeys = tasks
 			.map(task => task.key)
 			.filter(key => key.startsWith("test:@gajae-code/coding-agent:shard-"));
@@ -1251,8 +1703,8 @@ describe("planTargetedTasks PR-mode targeting", () => {
 		expect(tasks.filter(task => task.key === "test:packages/coding-agent/test/provider-safety-stop-hint.e2e.test.ts")).toHaveLength(0);
 	});
 
-	test("a single coding-agent test change runs only that test, not the whole package suite", () => {
-		const tasks = targeted(["packages/coding-agent/test/edit/foo.test.ts"]);
+	test("a single coding-agent test change runs only that test, not the whole package suite", async () => {
+		const tasks = await targeted(["packages/coding-agent/test/edit/foo.test.ts"]);
 		const keys = tasks.map(task => task.key);
 		expect(keys).toContain("test:packages/coding-agent/test/edit/foo.test.ts");
 		// No broad package-wide test, and no other coding-agent test file.
@@ -1262,27 +1714,27 @@ describe("planTargetedTasks PR-mode targeting", () => {
 		expect(testTask?.command).toEqual(["bun", "test", "packages/coding-agent/test/edit/foo.test.ts"]);
 	});
 
-	test("the Cargo owner-session regression's direct PR task requires Rust", () => {
+	test("the Cargo owner-session regression's direct PR task requires Rust", async () => {
 		const testFile = "packages/coding-agent/test/tools/bash-master-owner-session-id.test.ts";
-		const tasks = targeted([testFile]);
+		const tasks = await targeted([testFile]);
 		expect(testFiles).toContain(testFile);
-		const directTask = describeTasks(tasks).find(entry => entry.key === `test:${testFile}`);
-		const unrelatedTask = describeTasks(targeted(["packages/coding-agent/test/edit/foo.test.ts"])).find(
+		const directTask = ((await describeTasks(tasks))).find(entry => entry.key === `test:${testFile}`);
+		const unrelatedTask = ((await describeTasks(await targeted(["packages/coding-agent/test/edit/foo.test.ts"])))).find(
 			entry => entry.key === "test:packages/coding-agent/test/edit/foo.test.ts",
 		);
 		expect(directTask?.rust).toBe(true);
 		expect(unrelatedTask?.rust).toBe(false);
 	});
 
-	test("the native task-panic regression's direct PR task requires Rust", () => {
+	test("the native task-panic regression's direct PR task requires Rust", async () => {
 		const testFile = "packages/natives/test/task-panic-to-rejection.test.ts";
-		const [directTask] = describeTasks([
+		const [directTask] = await describeTasks([
 			{ key: `test:${testFile}`, description: testFile, command: ["bun", "packages/natives/scripts/run-task-panic-test.ts"], capabilities: { rust: true, nextest: false, nativeConsumer: false, nativeProducer: false } },
 		]);
 		expect(directTask?.rust).toBe(true);
 	});
 
-	test("SDK host and coordinator prompt-control changes include shard 1 and the isolated production host", () => {
+	test("SDK host and coordinator prompt-control changes include shard 1 and the isolated production host", async () => {
 		const shardOne = "test:@gajae-code/coding-agent:shard-1-of-8";
 		const isolated = "test:@gajae-code/coding-agent:sdk-production-host-isolated";
 		for (const changedPath of [
@@ -1292,7 +1744,7 @@ describe("planTargetedTasks PR-mode targeting", () => {
 			"packages/coding-agent/test/sdk-host-wiring.test.ts",
 			"packages/coding-agent/test/coordinator-mcp/send-prompt-concurrency.test.ts",
 		]) {
-			const tasks = targeted([changedPath]);
+			const tasks = await targeted([changedPath]);
 			const keys = tasks.map(task => task.key);
 		expect(keys).toContain(shardOne);
 		expect(tasks.find(task => task.key === shardOne)?.command).toEqual([
@@ -1313,9 +1765,9 @@ describe("planTargetedTasks PR-mode targeting", () => {
 		}
 	});
 
-	test("prompt terminal diagnostics changes run directly and on the isolated SDK host", () => {
+	test("prompt terminal diagnostics changes run directly and on the isolated SDK host", async () => {
 		const testFile = "packages/coding-agent/test/sdk-prompt-terminal-diagnostics.test.ts";
-		const tasks = targeted([testFile]);
+		const tasks = await targeted([testFile]);
 		expect(tasks.find(task => task.key === `test:${testFile}`)?.command).toEqual(["bun", "test", testFile]);
 		expect(tasks.find(task => task.key === "test:@gajae-code/coding-agent:shard-1-of-8")?.command).toEqual([
 			"bun",
@@ -1332,21 +1784,21 @@ describe("planTargetedTasks PR-mode targeting", () => {
 		]);
 	});
 
-	test("basename collisions fall back to package checks instead of arbitrary tests", () => {
-		const tasks = targeted(["packages/coding-agent/src/sdk/bus/index.ts"]);
+	test("basename collisions fall back to package checks instead of arbitrary tests", async () => {
+		const tasks = await targeted(["packages/coding-agent/src/sdk/bus/index.ts"]);
 		const keys = tasks.map(task => task.key);
 		expect(keys).toContain("check:@gajae-code/coding-agent");
 		expect(keys).toContain("test:@gajae-code/coding-agent:shard-1-of-8");
 		expect(keys).toContain("test:@gajae-code/coding-agent:sdk-production-host-isolated");
 		expect(keys).not.toContain("test:packages/coding-agent/test/sdk/index.test.ts");
 		expect(keys).not.toContain("test:packages/coding-agent/test/other/index.test.ts");
-		expect(describeTasks(tasks).find(entry => entry.key === "check:@gajae-code/coding-agent")).toMatchObject({
-			native: true,
+		expect(((await describeTasks(tasks))).find(entry => entry.key === "check:@gajae-code/coding-agent")).toMatchObject({
+			native: false,
 			nativeBuild: false,
 		});
 	});
 
-test("tab-worker graph changes always include install-methods and are Darwin relevant", () => {
+test("tab-worker graph changes always include install-methods and are Darwin relevant", async () => {
 		for (const changedPath of [
 			"packages/coding-agent/src/tools/browser/tab-worker-entry.ts",
 			"packages/coding-agent/src/tools/browser/new-worker-helper.ts",
@@ -1372,19 +1824,19 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		]) {
 			expect(isDarwinArm64TabWorkerSmokePath(changedPath)).toBe(true);
 			expect(needsDarwinArm64TabWorkerSmoke([changedPath])).toBe(true);
-			expect(targeted([changedPath]).map(task => task.key)).toContain("install-methods");
-			expect(planTasks([changedPath], targetingPackages).map(task => task.key)).toContain("install-methods");
+			expect((await targeted([changedPath])).map(task => task.key)).toContain("install-methods");
+			expect((await planTasks([changedPath], targetingPackages)).map(task => task.key)).toContain("install-methods");
 		}
 	});
 
-	test("irrelevant changes skip the Darwin smoke and install-methods", () => {
+	test("irrelevant changes skip the Darwin smoke and install-methods", async () => {
 		const paths = ["packages/coding-agent/src/edit/foo.ts"];
 		expect(needsDarwinArm64TabWorkerSmoke(paths)).toBe(false);
-		expect(targeted(paths).map(task => task.key)).not.toContain("install-methods");
-		expect(planTasks(paths, targetingPackages).map(task => task.key)).not.toContain("install-methods");
+		expect((await targeted(paths)).map(task => task.key)).not.toContain("install-methods");
+		expect((await planTasks(paths, targetingPackages)).map(task => task.key)).not.toContain("install-methods");
 	});
 
-	test("routes the Windows session-path regression for session I/O sources and its regression test", () => {
+	test("routes the Windows session-path regression for session I/O sources and its regression test", async () => {
 		for (const changedPath of [
 			"packages/coding-agent/src/session/internal/managed-session-scope.ts",
 			"packages/coding-agent/src/session/internal/managed-session-storage.ts",
@@ -1464,7 +1916,7 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		expect(needsWindowsSessionPathRegression(["packages/coding-agent/src/edit/foo.ts"])).toBe(false);
 	});
 
-	test("routes Windows lock retirement and marketplace restore changes to Windows", () => {
+	test("routes Windows lock retirement and marketplace restore changes to Windows", async () => {
 		for (const changedPath of [
 			"packages/coding-agent/test/file-lock-empty-dir.test.ts",
 			"packages/coding-agent/src/extensibility/plugins/marketplace/manager.ts",
@@ -1476,8 +1928,8 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		}
 	});
 
-	test("a deleted test path is not scheduled as a runnable test shard", () => {
-		const tasks = targeted(["packages/coding-agent/test/edit/deleted.test.ts"]);
+	test("a deleted test path is not scheduled as a runnable test shard", async () => {
+		const tasks = await targeted(["packages/coding-agent/test/edit/deleted.test.ts"]);
 		const keys = tasks.map(task => task.key);
 		expect(keys).not.toContain("test:packages/coding-agent/test/edit/deleted.test.ts");
 		expect(keys).not.toContain("test:@gajae-code/coding-agent");
@@ -1486,8 +1938,8 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		expect(keys.filter(key => key === "native-linux-x64" || key === "native-build")).toEqual(["native-linux-x64"]);
 	});
 
-	test("a deleted test in a non-runtime package does not schedule CLI smoke or native build", () => {
-		const tasks = planTargetedTasks(
+	test("a deleted test in a non-runtime package does not schedule CLI smoke or native build", async () => {
+		const tasks = await planTargetedTasks(
 			["packages/example/test/deleted.test.ts"],
 			[...targetingPackages, ...packages],
 			testFiles,
@@ -1498,15 +1950,15 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		expect(keys.filter(key => key === "native-linux-x64" || key === "native-build")).toEqual([]);
 	});
 
-	test("the live RLM e2e test gets native artifacts for skipped import-time setup", () => {
-		const tasks = targeted(["packages/coding-agent/test/rlm-live-model-e2e.test.ts"]);
+	test("the live RLM e2e test gets native artifacts for skipped import-time setup", async () => {
+		const tasks = await targeted(["packages/coding-agent/test/rlm-live-model-e2e.test.ts"]);
 		const keys = tasks.map(task => task.key);
 		expect(keys).toContain("test:packages/coding-agent/test/rlm-live-model-e2e.test.ts");
 		expect(keys.filter(key => key === "native-linux-x64" || key === "native-build")).toEqual(["native-linux-x64"]);
 		expect(keys).not.toContain("test:@gajae-code/coding-agent");
 		expect(keys).toContain("check:@gajae-code/coding-agent");
 
-		const entries = describeTasks(tasks);
+		const entries = await describeTasks(tasks);
 		const liveShard = entries.find(entry => entry.key === "test:packages/coding-agent/test/rlm-live-model-e2e.test.ts");
 		expect(liveShard).toEqual({
 			key: "test:packages/coding-agent/test/rlm-live-model-e2e.test.ts",
@@ -1522,8 +1974,8 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		expect(entries.find(entry => entry.key === "native-linux-x64")?.nativeBuild).toBe(true);
 	});
 
-	test("a source file with a directly-named test maps to that test plus the owning package check", () => {
-		const tasks = targeted(["packages/coding-agent/src/edit/foo.ts"]);
+	test("a source file with a directly-named test maps to that test plus the owning package check", async () => {
+		const tasks = await targeted(["packages/coding-agent/src/edit/foo.ts"]);
 		expect(tasks.map(task => task.key)).toEqual([
 			"test:packages/coding-agent/test/edit/foo.test.ts",
 			"check:@gajae-code/coding-agent",
@@ -1531,16 +1983,16 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		]);
 	});
 
-	test("a source file with no mapped test runs the owning package check, not its test suite", () => {
-		const tasks = targeted(["packages/coding-agent/src/edit/unmapped.ts"]);
+	test("a source file with no mapped test runs the owning package check, not its test suite", async () => {
+		const tasks = await targeted(["packages/coding-agent/src/edit/unmapped.ts"]);
 		const keys = tasks.map(task => task.key);
 		expect(keys).toContain("check:@gajae-code/coding-agent");
 		expect(keys).toContain("cli-smoke"); // coding-agent runtime smoke
 		expect(keys.some(key => key.startsWith("test:"))).toBe(false);
 	});
 
-	test("main entrypoint adds its behavioral contract test without replacing owner fallback coverage", () => {
-		const tasks = targeted(["packages/coding-agent/src/main.ts"]);
+	test("main entrypoint adds its behavioral contract test without replacing owner fallback coverage", async () => {
+		const tasks = await targeted(["packages/coding-agent/src/main.ts"]);
 		const keys = tasks.map(task => task.key);
 		expect(keys).toEqual([
 			"test:packages/coding-agent/test/startup-update-contract.test.ts",
@@ -1557,13 +2009,13 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		expect(tasks[3]?.command).toEqual(["bun", "run", "ci:test:smoke"]);
 		expect(keys.filter(key => key === "native-linux-x64")).toHaveLength(1);
 	});
-	test("model selector changes schedule adjacent preset and smart-routing regressions", () => {
-		const keys = targeted(["packages/coding-agent/src/modes/components/model-selector.ts"]).map(task => task.key);
+	test("model selector changes schedule adjacent preset and smart-routing regressions", async () => {
+		const keys = ((await targeted(["packages/coding-agent/src/modes/components/model-selector.ts"]))).map(task => task.key);
 		expect(keys).toContain("test:packages/coding-agent/test/model-selector-profiles-redteam.test.ts");
 		expect(keys).toContain("test:packages/coding-agent/test/model-preset-landing-redteam-qa.test.ts");
 		expect(keys).toContain("test:packages/coding-agent/test/model-selector-smart-routing.integration.test.ts");
 	});
-	test("file-tool sources schedule their ACP and publication regression suites", () => {
+	test("file-tool sources schedule their ACP and publication regression suites", async () => {
 		const expected: Record<string, string> = {
 			"packages/coding-agent/src/tools/atomic-file-write.ts": "packages/coding-agent/test/file-tools-atomicity.test.ts",
 			"packages/coding-agent/src/tools/read.ts": "packages/coding-agent/test/read-acp-fs.test.ts",
@@ -1572,30 +2024,30 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 			"packages/coding-agent/src/config/model-registry.ts": "packages/coding-agent/test/model-registry-runtime-provider.test.ts",
 		};
 		for (const [source, testFile] of Object.entries(expected)) {
-			const tasks = targeted([source]);
+			const tasks = await targeted([source]);
 			expect(tasks.map(task => task.key)).toContain(`test:${testFile}`);
 		}
 	});
-	test("tool catalog changes schedule freshness and discoverable-description regressions", () => {
-		const keys = targeted(["packages/coding-agent/src/tools/tool-catalog.generated.ts"]).map(task => task.key);
+	test("tool catalog changes schedule freshness and discoverable-description regressions", async () => {
+		const keys = ((await targeted(["packages/coding-agent/src/tools/tool-catalog.generated.ts"]))).map(task => task.key);
 		expect(keys).toContain("test:packages/coding-agent/test/tools/tool-catalog.test.ts");
 		expect(keys).toContain("test:packages/coding-agent/test/tools/discoverable-description-stable.test.ts");
 	});
 
-	test("model-registry changes schedule the availability-split regression suite", () => {
-		const keys = targeted(["packages/coding-agent/src/config/model-registry.ts"]).map(task => task.key);
+	test("model-registry changes schedule the availability-split regression suite", async () => {
+		const keys = ((await targeted(["packages/coding-agent/src/config/model-registry.ts"]))).map(task => task.key);
 		expect(keys).toContain("test:packages/coding-agent/test/model-registry-runtime-provider.test.ts");
 		expect(keys).toContain("test:packages/coding-agent/test/model-profile-activation.test.ts");
 	});
-	test("managed-session-scope changes schedule the owner-only self-heal budget regression", () => {
-		const keys = targeted(["packages/coding-agent/src/session/internal/managed-session-scope.ts"]).map(
+	test("managed-session-scope changes schedule the owner-only self-heal budget regression", async () => {
+		const keys = ((await targeted(["packages/coding-agent/src/session/internal/managed-session-scope.ts"]))).map(
 			task => task.key,
 		);
 		expect(keys).toContain("test:packages/coding-agent/test/managed-scope-self-heal-budget.test.ts");
 	});
-	test("session-manager changes select session-memory integration exactly once without broad shards", () => {
+	test("session-manager changes select session-memory integration exactly once without broad shards", async () => {
 		const testKey = "test:packages/coding-agent/test/session/session-memory-integration.test.ts";
-		const tasks = targeted(["packages/coding-agent/src/session/session-manager.ts"]);
+		const tasks = await targeted(["packages/coding-agent/src/session/session-manager.ts"]);
 		const keys = tasks.map(task => task.key);
 		expect(keys.filter(key => key === testKey)).toHaveLength(1);
 		expect(tasks.find(task => task.key === testKey)?.command).toEqual([
@@ -1606,15 +2058,15 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		expect(keys).not.toContain("test:@gajae-code/coding-agent");
 		expect(keys.filter(key => key.startsWith("test:@gajae-code/coding-agent:shard-"))).toEqual([]);
 	});
-	test("unrelated session sources do not select the session-memory integration test", () => {
-		const keys = targeted(["packages/coding-agent/src/session/session-storage.ts"]).map(task => task.key);
+	test("unrelated session sources do not select the session-memory integration test", async () => {
+		const keys = ((await targeted(["packages/coding-agent/src/session/session-storage.ts"]))).map(task => task.key);
 		expect(keys).not.toContain("test:packages/coding-agent/test/session/session-memory-integration.test.ts");
 	});
-	test("duplicate session-manager changes still select the integration test once", () => {
-		const keys = targeted([
+	test("duplicate session-manager changes still select the integration test once", async () => {
+		const keys = (await targeted([
 			"packages/coding-agent/src/session/session-manager.ts",
 			"packages/coding-agent/src/session/session-manager.ts",
-		]).map(task => task.key);
+		])).map(task => task.key);
 		expect(
 			keys.filter(key => key === "test:packages/coding-agent/test/session/session-memory-integration.test.ts"),
 		).toHaveLength(1);
@@ -1637,7 +2089,7 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		"packages/coding-agent/test/gjc-plugin-observability.test.ts",
 		"packages/coding-agent/test/gjc-plugin-runtime-adapters.test.ts",
 	];
-	test("extensibility sources select the bounded Function Hooks/plugin owner shard", () => {
+	test("extensibility sources select the bounded Function Hooks/plugin owner shard", async () => {
 		const changedSources = [
 			"packages/coding-agent/src/extensibility/extensions/function-hooks.ts",
 			"packages/coding-agent/src/extensibility/extensions/function-hooks-internal.ts",
@@ -1654,38 +2106,38 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 			"packages/coding-agent/src/extensibility/gjc-plugins/runtime-quarantine.ts",
 		];
 		for (const changedSource of changedSources) {
-			const keys = targeted([changedSource]).map(task => task.key);
+			const keys = ((await targeted([changedSource]))).map(task => task.key);
 			for (const ownerTest of extensibilityOwnerTests) expect(keys).toContain(`test:${ownerTest}`);
 			expect(keys).not.toContain("test:packages/coding-agent/test/sdk-mcp-discovery.test.ts");
 			expect(keys).not.toContain("test:@gajae-code/coding-agent");
 			expect(keys.filter(key => key.startsWith("test:@gajae-code/coding-agent:shard-"))).toEqual([]);
 		}
 	});
-	test("SDK session changes select MCP discovery cleanup without widening extension owners", () => {
-		const keys = targeted(["packages/coding-agent/src/sdk/session.ts"]).map(task => task.key);
+	test("SDK session changes select MCP discovery cleanup without widening extension owners", async () => {
+		const keys = ((await targeted(["packages/coding-agent/src/sdk/session.ts"]))).map(task => task.key);
 		expect(keys).toContain("test:packages/coding-agent/test/sdk-mcp-discovery.test.ts");
 		for (const ownerTest of extensibilityOwnerTests) expect(keys).toContain(`test:${ownerTest}`);
 		expect(keys).not.toContain("test:@gajae-code/coding-agent");
 		expect(keys.filter(key => key.startsWith("test:@gajae-code/coding-agent:shard-"))).toEqual([]);
 	});
-	test("never emits a runnable task for a nonexistent test path", () => {
+	test("never emits a runnable task for a nonexistent test path", async () => {
 		const missing = "packages/coding-agent/test/write-acp-fs-missing.test.ts";
-		const tasks = planTargetedTasks([missing], targetingPackages, [...testFiles, missing], true);
+		const tasks = await planTargetedTasks([missing], targetingPackages, [...testFiles, missing], true);
 		expect(tasks.map(task => task.key)).not.toContain(`test:${missing}`);
 	});
-	test("an existing package test omitted from discovery still emits its focused task", () => {
+	test("an existing package test omitted from discovery still emits its focused task", async () => {
 		const testFile = "packages/ai/test/openai-codex.test.ts";
-		const tasks = planTargetedTasks([testFile], [...targetingPackages, aiPackage], []);
+		const tasks = await planTargetedTasks([testFile], [...targetingPackages, aiPackage], []);
 		expect(tasks.map(task => task.key)).toContain(`test:${testFile}`);
 		expect(tasks.find(task => task.key === `test:${testFile}`)?.command).toEqual(["bun", "test", testFile]);
 	});
-	test("an added package test omitted from discovery still emits its focused task", () => {
+	test("an added package test omitted from discovery still emits its focused task", async () => {
 		const added = "packages/ai/test/orphan-tool-result-note.test.ts";
 		const indexed = [
 			"packages/ai/test/openai-codex.test.ts",
 			"packages/ai/test/openai-responses-history-payload.test.ts",
 		];
-		const tasks = planTargetedTasks(
+		const tasks = await planTargetedTasks(
 			[
 				"packages/ai/src/providers/openai-responses-shared.ts",
 				"packages/ai/src/providers/openai-codex/request-transformer.ts",
@@ -1704,10 +2156,22 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 			keys,
 		)).toEqual([]);
 	});
-	test("a missing package test and a source file stay off the focused-task contract", () => {
+	test("complete coding-agent shards cover only tests actually included by the harness", async () => {
+		const changed = "packages/coding-agent/test/sdk-session-view-controls.test.ts";
+		const excluded = "packages/coding-agent/test/tools/bash-master-owner-session-id.test.ts";
+		const other = "packages/tui/test/bottom-pinned-layout.test.ts";
+		const files = await enumerateTestFiles("packages/coding-agent");
+		expect(files).toContain(changed);
+		expect(files).not.toContain(excluded);
+		const total = Number(Bun.env.CI_CODING_AGENT_TEST_SHARDS ?? 8);
+		const keys = Array.from({ length: total }, (_, i) => `test:@gajae-code/coding-agent:shard-${i + 1}-of-${total}`);
+		expect(omittedPackageTestPaths([changed, excluded, other], keys)).toEqual([excluded, other]);
+		expect(omittedPackageTestPaths([changed], keys.slice(1))).toEqual([changed]);
+	});
+	test("a missing package test and a source file stay off the focused-task contract", async () => {
 		const missing = "packages/ai/test/not-a-real-selection-gap.test.ts";
 		const source = "packages/ai/src/providers/openai-responses-shared.ts";
-		const tasks = planTargetedTasks([missing, source], [...targetingPackages, aiPackage], []);
+		const tasks = await planTargetedTasks([missing, source], [...targetingPackages, aiPackage], []);
 		const keys = tasks.map(task => task.key);
 		expect(keys).not.toContain(`test:${missing}`);
 		expect(keys).not.toContain(`test:${source}`);
@@ -1716,7 +2180,7 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		expect(isPackageTestPath(source)).toBe(false);
 		expect(isPackageTestPath(missing)).toBe(true);
 	});
-	test("property: package test omission is exactly an existing file without its focused task", () => {
+	test("property: package test omission is exactly an existing file without its focused task", async () => {
 		const packageTest = fc.stringMatching(/^packages\/[a-z]{1,8}\/test\/[a-z]{1,8}\.test\.ts$/);
 		const sourceFile = fc.stringMatching(/^packages\/[a-z]{1,8}\/src\/[a-z]{1,8}\.ts$/);
 		fc.assert(
@@ -1741,39 +2205,50 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 			{ seed: 7277, numRuns: 64 },
 		);
 	});
-	test("native path identity changes select the POSIX regression suite", () => {
-		const tasks = targeted(["crates/pi-natives/src/path_identity.rs"]);
+	test("native path identity changes select the POSIX regression suite", async () => {
+		const tasks = await targeted(["crates/pi-natives/src/path_identity.rs"]);
 		expect(tasks.map(task => task.key)).toContain("test:packages/natives/test/path-identity-posix.test.ts");
 	});
-	test("pi-edit matcher changes select the differential and edit behavior suites", () => {
-		const keys = targeted([
+	test("pi-edit matcher changes select the differential and edit behavior suites", async () => {
+		const keys = (await targeted([
 			"crates/pi-edit/src/fuzzy.rs",
 			"crates/pi-natives/src/edit.rs",
 			"packages/coding-agent/src/edit/modes/replace.ts",
 			"packages/coding-agent/src/edit/modes/patch.ts",
-		]).map(task => task.key);
+		])).map(task => task.key);
 		expect(keys).toContain("test:packages/natives/test/differential/edit-fuzzy.test.ts");
 		expect(keys).toContain("test:packages/coding-agent/test/edit-diff.test.ts");
 		expect(keys).toContain("test:packages/coding-agent/test/core/apply-patch.test.ts");
 		expect(keys).toContain("test:packages/coding-agent/test/core/edit-hotspots-golden.test.ts");
 		expect(keys).toContain("test:packages/coding-agent/test/tools.test.ts");
 	});
-	test("fd, iofs, and workspace walker changes select their behavioral suites", () => {
-		const fd = targeted(["crates/pi-natives/src/fd.rs"]).map(task => task.key);
+	test("native generation and declaration changes select the generated-install regression", async () => {
+		const testKey = "test:packages/natives/test/native-generated-install.test.ts";
+		for (const changedPath of [
+			"packages/natives/scripts/gen-enums.ts",
+			"packages/natives/scripts/build-native.ts",
+			"packages/natives/native/index.d.ts",
+		]) {
+			const keys = (await targeted([changedPath])).map(task => task.key);
+			expect(keys.filter(key => key === testKey)).toHaveLength(1);
+		}
+	});
+	test("fd, iofs, and workspace walker changes select their behavioral suites", async () => {
+		const fd = ((await targeted(["crates/pi-natives/src/fd.rs"]))).map(task => task.key);
 		expect(fd).toContain("test:packages/natives/test/fd-workspace-golden.test.ts");
 
-		const iofs = targeted(["crates/pi-natives/src/iofs.rs"]).map(task => task.key);
+		const iofs = ((await targeted(["crates/pi-natives/src/iofs.rs"]))).map(task => task.key);
 		expect(iofs).toContain("test:packages/natives/test/native.test.ts");
 
-		const workspace = targeted(["crates/pi-natives/src/workspace.rs"]).map(task => task.key);
+		const workspace = ((await targeted(["crates/pi-natives/src/workspace.rs"]))).map(task => task.key);
 		expect(workspace).toContain("test:packages/natives/test/fd-workspace-golden.test.ts");
 		expect(workspace).toContain("test:packages/coding-agent/test/workspace-tree.test.ts");
 	});
-	test("prompt-deadline-lease changes select the production deadline manager suite", () => {
-		const tasks = targeted(["packages/coding-agent/src/sdk/prompt-deadline-lease.ts"]);
+	test("prompt-deadline-lease changes select the production deadline manager suite", async () => {
+		const tasks = await targeted(["packages/coding-agent/src/sdk/prompt-deadline-lease.ts"]);
 		expect(tasks.map(task => task.key)).toContain("test:packages/coding-agent/test/sdk-prompt-deadline-manager.test.ts");
 	});
-	test("ownership, SDK host, broker, Router, ACP and SDK CLI changes select the owner-attach e2e test", () => {
+	test("ownership, SDK host, broker, Router, ACP and SDK CLI changes select the owner-attach e2e test", async () => {
 		const testKey = "test:packages/coding-agent/test/session-owner-remote-attach.test.ts";
 		for (const source of [
 			"packages/coding-agent/src/main.ts",
@@ -1810,7 +2285,7 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 			"packages/coding-agent/src/modes/acp/acp-agent.ts",
 			"packages/coding-agent/src/modes/acp/acp-mode.ts",
 		]) {
-			const tasks = targeted([source]);
+			const tasks = await targeted([source]);
 			expect(tasks.filter(task => task.key === testKey).map(task => task.command)).toEqual([
 				["bun", "test", "packages/coding-agent/test/session-owner-remote-attach.test.ts"],
 			]);
@@ -1820,27 +2295,68 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 			"packages/coding-agent/src/tools/read.ts",
 			"packages/coding-agent/src/modes/components/model-selector.ts",
 		])
-			expect(targeted([unrelated]).map(task => task.key)).not.toContain(testKey);
+			expect((await targeted([unrelated])).map(task => task.key)).not.toContain(testKey);
 	});
-	test("broker lifecycle changes select the lifecycle e2e suite", () => {
-		const tasks = targeted(["packages/coding-agent/src/sdk/broker/lifecycle.ts"]);
+	test("broker lifecycle changes select the lifecycle e2e suite", async () => {
+		const tasks = await targeted(["packages/coding-agent/src/sdk/broker/lifecycle.ts"]);
 		expect(tasks.map(task => task.key)).toContain("test:packages/coding-agent/test/sdk-broker-lifecycle-e2e.test.ts");
 	});
-	test("agent-session source changes select the promotion and concurrency suites", () => {
-		const tasks = targeted(["packages/coding-agent/src/session/agent-session.ts"]);
+	test("agent-session source changes select the promotion and concurrency suites", async () => {
+		const tasks = await targeted(["packages/coding-agent/src/session/agent-session.ts"]);
 		const keys = tasks.map(task => task.key);
 		expect(keys).toContain("test:packages/coding-agent/test/agent-session-concurrent.test.ts");
 		expect(keys).toContain("test:packages/coding-agent/test/agent-session-before-agent-start-attribution.test.ts");
 		expect(keys).toContain("test:packages/coding-agent/test/agent-session-promotion-identity.test.ts");
 		expect(keys).toContain("test:packages/coding-agent/test/agent-session-terminal-abort-chain.test.ts");
 	});
-	test("agent lifecycle source changes select force-abort and managed-attempt regressions", () => {
-		const keys = targeted(["packages/agent/src/agent.ts"]).map(task => task.key);
+	test("session regressions select startup credential handoff and awaited-job host suites independently and together", async () => {
+		const sdkSession = "packages/coding-agent/src/sdk/session.ts";
+		const agentSession = "packages/coding-agent/src/session/agent-session.ts";
+		const startupFile = "packages/coding-agent/test/startup-credential-pin-handoff.test.ts";
+		const awaitedFile = "packages/coding-agent/test/awaited-jobs-held-host.test.ts";
+		const startupTest = `test:${startupFile}`;
+		const awaitedTest = `test:${awaitedFile}`;
+		const sdkKeys = (await targeted([sdkSession])).map(task => task.key);
+		expect(sdkKeys.filter(key => key === startupTest)).toHaveLength(1);
+		expect(sdkKeys).toContain("test:packages/coding-agent/test/sdk-mcp-discovery.test.ts");
+		expect(sdkKeys).not.toContain("test:@gajae-code/coding-agent");
+		expect(sdkKeys.filter(key => key.startsWith("test:@gajae-code/coding-agent:shard-"))).toEqual([]);
+		const agentKeys = (await targeted([agentSession])).map(task => task.key);
+		expect(agentKeys.filter(key => key === awaitedTest)).toHaveLength(1);
+		expect(agentKeys).toContain("test:packages/coding-agent/test/agent-session-concurrent.test.ts");
+		expect(agentKeys).not.toContain("test:@gajae-code/coding-agent");
+		expect(agentKeys.filter(key => key.startsWith("test:@gajae-code/coding-agent:shard-"))).toEqual([]);
+		const combinedKeys = (await targeted([sdkSession, agentSession])).map(task => task.key);
+		expect(combinedKeys.filter(key => key === startupTest)).toHaveLength(1);
+		expect(combinedKeys.filter(key => key === awaitedTest)).toHaveLength(1);
+		expect(combinedKeys).toHaveLength(new Set(combinedKeys).size);
+		expect(new Set(combinedKeys)).toEqual(new Set([...sdkKeys, ...agentKeys]));
+		expect(combinedKeys).not.toContain("test:@gajae-code/coding-agent");
+		expect(combinedKeys.filter(key => key.startsWith("test:@gajae-code/coding-agent:shard-"))).toEqual([]);
+		const fullShardKeys = (await targeted(["tsconfig.json", sdkSession, agentSession])).map(task => task.key);
+		const fullShardTaskKeys = fullShardKeys.filter(key => key.startsWith("test:@gajae-code/coding-agent:shard-"));
+		expect(fullShardTaskKeys).toHaveLength(8);
+		const shardFiles = await enumerateTestFiles("packages/coding-agent");
+		for (const file of [startupFile, awaitedFile]) {
+			const coveringShards = Array.from({ length: 8 }, (_, index) => index + 1).filter(shard =>
+				selectShard(shardFiles, { index: shard, total: 8 }).includes(file),
+			);
+			expect(coveringShards).toHaveLength(1);
+			expect(fullShardTaskKeys).toContain(`test:@gajae-code/coding-agent:shard-${coveringShards[0]}-of-8`);
+		}
+		expect(fullShardKeys).not.toContain(startupTest);
+		expect(fullShardKeys).not.toContain(awaitedTest);
+		expect(fullShardKeys.filter(key => key.startsWith("test:packages/coding-agent/"))).toEqual([
+			"test:packages/coding-agent/test/tools/bash-master-owner-session-id.test.ts",
+		]);
+	});
+	test("agent lifecycle source changes select force-abort and managed-attempt regressions", async () => {
+		const keys = ((await targeted(["packages/agent/src/agent.ts"]))).map(task => task.key);
 		expect(keys).toContain("test:packages/agent/test/agent-force-abort.test.ts");
 		expect(keys).toContain("test:packages/agent/test/managed-attempt-transaction.test.ts");
 	});
-	test("lifecycle coverage stays targeted instead of selecting unrelated coding-agent shards", () => {
-		const tasks = targeted([
+	test("lifecycle coverage stays targeted instead of selecting unrelated coding-agent shards", async () => {
+		const tasks = await targeted([
 			"packages/agent/src/agent.ts",
 			"packages/coding-agent/src/session/agent-session.ts",
 			"packages/coding-agent/src/sdk/host/session-runtime.ts",
@@ -1853,30 +2369,30 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 			"test:packages/coding-agent/test/agent-session-promotion-identity.test.ts",
 		);
 	});
-	test("sdk-prefixed bus suites stay selected for their owning sources", () => {
-		const store = targeted(["packages/coding-agent/src/sdk/bus/reconciliation-store.ts"]);
+	test("sdk-prefixed bus suites stay selected for their owning sources", async () => {
+		const store = await targeted(["packages/coding-agent/src/sdk/bus/reconciliation-store.ts"]);
 		expect(store.map(task => task.key)).toContain("test:packages/coding-agent/test/sdk-reconciliation-store.test.ts");
-		const kindAware = targeted(["packages/coding-agent/src/sdk/bus/kind-aware-reconciliation.ts"]);
+		const kindAware = await targeted(["packages/coding-agent/src/sdk/bus/kind-aware-reconciliation.ts"]);
 		expect(kindAware.map(task => task.key)).toContain(
 			"test:packages/coding-agent/test/sdk-kind-aware-reconciliation.test.ts",
 		);
 	});
-	test("adapter disposition helper changes select every disposition consumer suite", () => {
-		const tasks = targeted(["packages/coding-agent/test/helpers/sdk-adapter-dispositions-shared.ts"]);
+	test("adapter disposition helper changes select every disposition consumer suite", async () => {
+		const tasks = await targeted(["packages/coding-agent/test/helpers/sdk-adapter-dispositions-shared.ts"]);
 		const keys = tasks.map(task => task.key);
 		expect(keys).toContain("test:packages/coding-agent/test/sdk-adapter-dispositions.test.ts");
 		expect(keys).toContain("test:packages/coding-agent/test/sdk-adapter-dispositions-acp.test.ts");
 		expect(keys).toContain("test:packages/coding-agent/test/sdk-adapter-dispositions-mcp.test.ts");
 		expect(keys).toContain("test:packages/coding-agent/test/sdk-adapter-dispositions-daemon-cli.test.ts");
 	});
-	test("clean core changes select the clean script test alongside root tooling fallback", () => {
-		const keys = targeted(["scripts/clean-core.ts"]).map(task => task.key);
+	test("clean core changes select the clean script test alongside root tooling fallback", async () => {
+		const keys = ((await targeted(["scripts/clean-core.ts"]))).map(task => task.key);
 		expect(keys).toContain("test:scripts/clean.test.ts");
 		expect(keys).toContain("root-check");
 	});
 	// The deleted path alone must select the guard, even with test existence validation.
-	test("deleted release-simplified entrypoint selects its anti-resurrection guard", () => {
-		const tasks = planTargetedTasks(
+	test("deleted release-simplified entrypoint selects its anti-resurrection guard", async () => {
+		const tasks = await planTargetedTasks(
 			["scripts/release-simplified.ts"],
 			targetingPackages,
 			["scripts/release-policy.test.ts"],
@@ -1888,8 +2404,8 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		expect(tasks.map(task => task.key)).toContain("root-check");
 	});
 
-	test("cache-eval fixture adds its focused AI test without bypassing root fallback coverage", () => {
-		const tasks = targeted(["packages/ai/test/fixtures/issue-3670-anthropic-cache-eval.json"]);
+	test("cache-eval fixture adds its focused AI test without bypassing root fallback coverage", async () => {
+		const tasks = await targeted(["packages/ai/test/fixtures/issue-3670-anthropic-cache-eval.json"]);
 		expect(tasks.map(task => task.key)).toEqual([
 			"test:packages/ai/test/anthropic-cache-eval.integration.test.ts",
 			"root-check",
@@ -1900,8 +2416,8 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		expect(tasks[2]?.command).toEqual(["bash", "-lc", 'TARGET_VARIANTS="baseline modern" bun scripts/ci-build-native.ts']);
 	});
 
-	test("Anthropic provider changes add their stream regressions without bypassing owner fallback coverage", () => {
-		const tasks = targeted(["packages/ai/src/providers/anthropic.ts"]);
+	test("Anthropic provider changes add their stream regressions without bypassing owner fallback coverage", async () => {
+		const tasks = await targeted(["packages/ai/src/providers/anthropic.ts"]);
 		const keys = tasks.map(task => task.key);
 		expect(keys).toContain("test:packages/ai/test/anthropic-truncated-toolcall.test.ts");
 		expect(keys).toContain("test:packages/ai/test/anthropic-stream-envelope.test.ts");
@@ -1911,7 +2427,7 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		expect(keys).toContain("native-linux-x64");
 	});
 
-	test("AI catalog data and generation inputs schedule the full package test task", () => {
+	test("AI catalog data and generation inputs schedule the full package test task", async () => {
 		const sources = [
 			"packages/ai/src/models.json",
 			"packages/ai/src/models.json.d.ts",
@@ -1933,7 +2449,7 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 			"packages/ai/src/utils/tool-choice-capability.ts",
 		];
 		for (const source of sources) {
-			const task = targetedWithAiPackage([source]).find(candidate => candidate.key === "test:@gajae-code/ai");
+			const task = ((await targetedWithAiPackage([source]))).find(candidate => candidate.key === "test:@gajae-code/ai");
 			expect(task, source).toBeDefined();
 			expect(task?.command, source).toEqual([
 				"bun",
@@ -1946,38 +2462,43 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		}
 	});
 
-	test("ordinary AI provider changes do not select the full package test task", () => {
-		const keys = targetedWithAiPackage(["packages/ai/src/providers/anthropic.ts"]).map(task => task.key);
+	test("ordinary AI provider changes do not select the full package test task", async () => {
+		const keys = ((await targetedWithAiPackage(["packages/ai/src/providers/anthropic.ts"]))).map(task => task.key);
 		expect(keys).not.toContain("test:@gajae-code/ai");
 		expect(keys).toContain("test:packages/ai/test/anthropic-truncated-toolcall.test.ts");
 		expect(keys).toContain("test:packages/ai/test/anthropic-stream-envelope.test.ts");
 	});
 
-	test("a CI workflow change plans yaml-parse + ci-selftest + ci-dry-run + workflow-permissions", () => {
-		const tasks = targeted([".github/workflows/dev-ci.yml"]);
+	test("a CI workflow change plans yaml-parse + ci-selftest + ci-dry-run + workflow-permissions", async () => {
+		const tasks = await targeted([".github/workflows/dev-ci.yml"]);
 		expect(tasks.map(task => task.key).sort()).toEqual(["ci-dry-run", "ci-selftest", "workflow-permissions", "yaml-parse"]);
 	});
 
-	test("broad planner schedules workflow permission regression for workflow and checker changes", () => {
+	test("broad planner schedules workflow permission regression for workflow and checker changes", async () => {
 		for (const changedPath of [".github/workflows/dev-ci.yml", "scripts/check-workflow-permissions.ts"]) {
-			const task = planTasks([changedPath], targetingPackages).find(candidate => candidate.key === "workflow-permissions");
+			const task = ((await planTasks([changedPath], targetingPackages))).find(candidate => candidate.key === "workflow-permissions");
 			expect(task).toBeDefined();
 			expect(task?.command).toEqual(["bun", "test", "scripts/check-workflow-permissions.test.ts", "scripts/release-policy.test.ts"]);
 		}
 	});
 
-	test("a CI planner change includes the virtual integration canary", () => {
-		const tasks = targeted(["scripts/ci-dev-affected.ts"]);
-		expect(tasks.map(task => task.key).sort()).toEqual(["ci-dry-run", "ci-selftest", "native-linux-x64", "test:scripts/ci-virtual-integration.test.ts", "workflow-permissions"]);
-	});
-
-	test("a workflow permission checker change plans its own regression", () => {
-		const tasks = targeted(["scripts/check-workflow-permissions.ts"]);
+	test("the PR supersession guard is scheduled and executed as a CI harness change", async () => {
+		const tasks = await targeted(["scripts/ci-pr-supersession-guard.ts"]);
 		expect(tasks.map(task => task.key).sort()).toEqual(["ci-dry-run", "ci-selftest", "workflow-permissions"]);
 	});
 
-	test("the dev CI guard topology test is scheduled and executed as a CI harness change", () => {
-		const tasks = targeted(["scripts/dev-ci-guard-topology.test.ts"]);
+	test("a CI planner change includes the virtual integration canary", async () => {
+		const tasks = await targeted(["scripts/ci-dev-affected.ts"]);
+		expect(tasks.map(task => task.key).sort()).toEqual(["ci-dry-run", "ci-selftest", "native-linux-x64", "test:scripts/ci-virtual-integration.test.ts", "workflow-permissions"]);
+	});
+
+	test("a workflow permission checker change plans its own regression", async () => {
+		const tasks = await targeted(["scripts/check-workflow-permissions.ts"]);
+		expect(tasks.map(task => task.key).sort()).toEqual(["ci-dry-run", "ci-selftest", "workflow-permissions"]);
+	});
+
+	test("the dev CI guard topology test is scheduled and executed as a CI harness change", async () => {
+		const tasks = await targeted(["scripts/dev-ci-guard-topology.test.ts"]);
 		expect(tasks.map(task => task.key).sort()).toEqual(["ci-dry-run", "ci-selftest", "workflow-permissions"]);
 		expect(tasks.find(task => task.key === "ci-selftest")?.command).toEqual([
 			"bun",
@@ -1991,23 +2512,23 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		]);
 	});
 
-	test("the fresh-process runner is a first-class CI harness path", () => {
+	test("the fresh-process runner is a first-class CI harness path", async () => {
 		for (const changedPath of ["scripts/run-bun-test-files.ts", "scripts/run-bun-test-files.test.ts"]) {
-			const keys = targeted([changedPath]).map(task => task.key);
+			const keys = ((await targeted([changedPath]))).map(task => task.key);
 			expect(keys).toContain("ci-selftest");
 			expect(keys).toContain("ci-dry-run");
 		}
 	});
 
-	test("native platform package changes plan release publish validation", () => {
-		const tasks = targeted(["packages/natives-linux-x64/package.json"]);
+	test("native platform package changes plan release publish validation", async () => {
+		const tasks = await targeted(["packages/natives-linux-x64/package.json"]);
 		const keys = tasks.map(task => task.key);
 		expect(keys).toContain("release-publish-contract");
 		expect(keys).toContain("release-publish-dry-run");
 	});
 
-	test("internal SDK client changes retain package validation and packed-surface coverage", () => {
-		const tasks = targeted(["packages/coding-agent/src/sdk/client/client.ts"]);
+	test("internal SDK client changes retain package validation and packed-surface coverage", async () => {
+		const tasks = await targeted(["packages/coding-agent/src/sdk/client/client.ts"]);
 		const keys = tasks.map(task => task.key);
 		expect(keys.filter(key => key === "check:@gajae-code/coding-agent")).toHaveLength(1);
 		expect(keys.filter(key => key === "sdk-package-smoke")).toHaveLength(1);
@@ -2015,12 +2536,12 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 			"bun",
 			"packages/coding-agent/scripts/build-sdk-package-smoke.ts",
 		]);
-		expect(describeTasks(tasks).find(task => task.key === "sdk-package-smoke")?.native).toBe(true);
+		expect(((await describeTasks(tasks))).find(task => task.key === "sdk-package-smoke")?.native).toBe(true);
 		expect(keys.filter(key => key === "native-linux-x64")).toHaveLength(1);
 	});
 
-	test("release evidence source changes select contract, dry-run, and focused evidence coverage once", () => {
-		const tasks = targeted(["scripts/release-evidence.ts", "scripts/ci-release-publish.ts"]);
+	test("release evidence source changes select contract, dry-run, and focused evidence coverage once", async () => {
+		const tasks = await targeted(["scripts/release-evidence.ts", "scripts/ci-release-publish.ts"]);
 		const keys = tasks.map(task => task.key);
 		expect(keys.filter(key => key === "release-publish-contract")).toHaveLength(1);
 		expect(keys.filter(key => key === "release-publish-dry-run")).toHaveLength(1);
@@ -2028,42 +2549,42 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		expect(tasks.find(task => task.key === "test:scripts/release-evidence.test.ts")?.command).toEqual(["bun", "test", "scripts/release-evidence.test.ts"]);
 	});
 
-	test("unscoped wrapper package changes keep wrapper-version smoke with release validation", () => {
-		const tasks = targeted(["packages/gajae-code/bin/gjc.js"]);
+	test("unscoped wrapper package changes keep wrapper-version smoke with release validation", async () => {
+		const tasks = await targeted(["packages/gajae-code/bin/gjc.js"]);
 		const keys = tasks.map(task => task.key);
 		expect(keys).toContain("release-publish-contract");
 		expect(keys).toContain("release-publish-dry-run");
 		expect(keys).toContain("wrapper-version");
 	});
 
-	test("root-level codeish fallback plans the native artifact required by the bounded check", () => {
-		const tasks = targeted(["scripts/unmapped-tool.ts"]);
+	test("root-level codeish fallback plans the native artifact required by the bounded check", async () => {
+		const tasks = await targeted(["scripts/unmapped-tool.ts"]);
 		const keys = tasks.map(task => task.key);
 		expect(keys).toContain("root-check");
 		expect(keys).toContain("native-linux-x64");
 
-		const rootCheck = describeTasks(tasks).find(entry => entry.key === "root-check");
+		const rootCheck = ((await describeTasks(tasks))).find(entry => entry.key === "root-check");
 		expect(rootCheck).toMatchObject({ command: ["bun", "run", "ci:check:full"], native: true, nativeBuild: false });
 	});
 
-	test("changelog and package-readme-only changes plan nothing", () => {
-		expect(targeted(["CHANGELOG.md", "packages/coding-agent/README.md"])).toEqual([]);
+	test("changelog and package-readme-only changes plan nothing", async () => {
+		expect(await targeted(["CHANGELOG.md", "packages/coding-agent/README.md"])).toEqual([]);
 	});
 
 	// A fragment is how a user-facing change records its release note (#5491), so it
 	// must stay as cheap as the single changelog line it replaced rather than pulling
 	// package or root work in by its path.
-	test("changelog fragments plan nothing on their own", () => {
-		expect(targeted(["packages/coding-agent/changelog.d/5491-rebase-free-release-notes.md"])).toEqual([]);
+	test("changelog fragments plan nothing on their own", async () => {
+		expect(await targeted(["packages/coding-agent/changelog.d/5491-rebase-free-release-notes.md"])).toEqual([]);
 	});
 
-	test("runtime Markdown keeps direct consumer tests in PR plans without broad suites", () => {
+	test("runtime Markdown keeps direct consumer tests in PR plans without broad suites", async () => {
 		for (const changed of [
 			"packages/coding-agent/src/prompts/agents/planner.md",
 			"packages/coding-agent/src/defaults/gjc/skills/ralplan/SKILL.md",
 			"packages/coding-agent/src/defaults/gjc/skills/deep-interview/SKILL.md",
 		]) {
-			const keys = targeted([changed]).map(task => task.key);
+			const keys = ((await targeted([changed]))).map(task => task.key);
 			expect(keys).toContain("test:packages/coding-agent/test/default-gjc-definitions.test.ts");
 			expect(keys).toContain("native-linux-x64");
 			expect(keys).toContain("check:@gajae-code/coding-agent");
@@ -2071,12 +2592,12 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		}
 	});
 
-	test("prompt fragments select their actual consumers before skipping CLI smoke", () => {
+	test("prompt fragments select their actual consumers before skipping CLI smoke", async () => {
 		for (const [fragment, consumer] of [
 			["browser-aside", "sdk-browser-aside-backend.test.ts"],
 			["ralplan-persistence", "gjc-runtime/ralplan-worktree-root.test.ts"],
 		]) {
-			const keys = targeted([`packages/coding-agent/src/prompts/agent-fragments/${fragment}.md`]).map(task => task.key);
+			const keys = ((await targeted([`packages/coding-agent/src/prompts/agent-fragments/${fragment}.md`]))).map(task => task.key);
 			expect(keys).toContain(`test:packages/coding-agent/test/${consumer}`);
 			expect(keys).toContain("check:@gajae-code/coding-agent");
 			expect(keys).toContain("native-linux-x64");
@@ -2085,9 +2606,9 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		}
 	});
 
-	test("unmapped prompt fragments keep CLI smoke rather than an unrelated definitions test", () => {
+	test("unmapped prompt fragments keep CLI smoke rather than an unrelated definitions test", async () => {
 		for (const fragment of ["restricted-bash", "future-fragment"]) {
-			const keys = targeted([`packages/coding-agent/src/prompts/agent-fragments/${fragment}.md`]).map(task => task.key);
+			const keys = ((await targeted([`packages/coding-agent/src/prompts/agent-fragments/${fragment}.md`]))).map(task => task.key);
 			expect(keys).toContain("cli-smoke");
 			expect(keys).toContain("check:@gajae-code/coding-agent");
 			expect(keys).toContain("native-linux-x64");
@@ -2095,32 +2616,32 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		}
 	});
 
-	test("push plans retain runtime Markdown coverage and root README stays cheap", () => {
-		const roleKeys = planTasks(["packages/coding-agent/src/prompts/agents/planner.md"], targetingPackages).map(task => task.key);
+	test("push plans retain runtime Markdown coverage and root README stays cheap", async () => {
+		const roleKeys = ((await planTasks(["packages/coding-agent/src/prompts/agents/planner.md"], targetingPackages))).map(task => task.key);
 		expect(roleKeys).toContain("check:@gajae-code/coding-agent");
 		expect(roleKeys.some(key => key.startsWith("test:@gajae-code/coding-agent:shard-"))).toBe(true);
-		const deepInterviewKeys = planTasks(["packages/coding-agent/src/defaults/gjc/skills/deep-interview/SKILL.md"], targetingPackages).map(task => task.key);
+		const deepInterviewKeys = ((await planTasks(["packages/coding-agent/src/defaults/gjc/skills/deep-interview/SKILL.md"], targetingPackages))).map(task => task.key);
 		expect(deepInterviewKeys).toContain("deep-interview-definitions");
 		expect(deepInterviewKeys).toContain("deep-interview-runtime");
-		expect(planTasks(["README.md"], targetingPackages)).toEqual([]);
-		expect(targeted(["README.md", "packages/coding-agent/CHANGELOG.md"])).toEqual([]);
+		expect(await planTasks(["README.md"], targetingPackages)).toEqual([]);
+		expect(await targeted(["README.md", "packages/coding-agent/CHANGELOG.md"])).toEqual([]);
 	});
 
-	test("mixed prose and runtime Markdown plans retain both bounded gates exactly once", () => {
-		const keys = targeted(["docs/guide.md", "packages/coding-agent/src/prompts/agents/planner.md", "packages/coding-agent/src/prompts/agents/critic.md"]).map(task => task.key);
+	test("mixed prose and runtime Markdown plans retain both bounded gates exactly once", async () => {
+		const keys = ((await targeted(["docs/guide.md", "packages/coding-agent/src/prompts/agents/planner.md", "packages/coding-agent/src/prompts/agents/critic.md"]))).map(task => task.key);
 		expect(keys.filter(key => key === "test:packages/coding-agent/test/default-gjc-definitions.test.ts")).toHaveLength(1);
 		expect(keys).toContain(EMBEDDED_DOCS_GATE_KEY);
 		expect(keys.filter(key => key === "native-linux-x64")).toHaveLength(1);
 	});
 
-	test("other bundled source Markdown retains owning package checks and smoke", () => {
-		const keys = targeted(["packages/agent/src/compaction/prompts/compaction-summary-context.md"]).map(task => task.key);
+	test("other bundled source Markdown retains owning package checks and smoke", async () => {
+		const keys = ((await targeted(["packages/agent/src/compaction/prompts/compaction-summary-context.md"]))).map(task => task.key);
 		expect(keys).toContain("check:@gajae-code/agent-core");
 		expect(keys).toContain("cli-smoke");
 	});
 
-	test("custom provider recipes select runtime loader validation in both planning modes", () => {
-		for (const tasks of [targeted(["docs/custom-providers-and-multi-account.md"]), planTasks(["docs/custom-providers-and-multi-account.md"], packages)]) {
+	test("custom provider recipes select runtime loader validation in both planning modes", async () => {
+		for (const tasks of [await targeted(["docs/custom-providers-and-multi-account.md"]), await planTasks(["docs/custom-providers-and-multi-account.md"], packages)]) {
 			const keys = tasks.map(task => task.key);
 			expect(keys).toContain("test:packages/coding-agent/test/custom-provider-docs.test.ts");
 			expect(keys).toContain(EMBEDDED_DOCS_GATE_KEY);
@@ -2135,9 +2656,9 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 	// package barrel, so it is a native consumer: it has to bring its own producer, or
 	// the shard's `if: matrix.native` download step asks for an artifact that the
 	// skipped `affected-native` job never uploaded.
-	test("docs-only changes select the embedded-docs gate and its native producer", () => {
+	test("docs-only changes select the embedded-docs gate and its native producer", async () => {
 		const changed = ["docs/guide.md", "docs/nested/other.md"];
-		for (const keys of [targeted(changed), planTasks(changed, packages)].map(tasks =>
+		for (const keys of [await targeted(changed), await planTasks(changed, packages)].map(tasks =>
 			tasks.map(task => task.key),
 		)) {
 			expect(keys).toEqual([EMBEDDED_DOCS_GATE_KEY, "native-linux-x64"]);
@@ -2146,10 +2667,10 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 
 	// The producer invariant stated as the matrix sees it: any plan with a native
 	// consumer must also carry a native producer, or has_native gates it off.
-	test("a docs-only plan never ships a native consumer without a producer", () => {
+	test("a docs-only plan never ships a native consumer without a producer", async () => {
 		for (const changed of [["docs/guide.md"], ["docs/tools/read.md", "docs/guide.md"]]) {
-			for (const tasks of [targeted(changed), planTasks(changed, packages)]) {
-				const entries = describeTasks(tasks);
+			for (const tasks of [await targeted(changed), await planTasks(changed, packages)]) {
+				const entries = await describeTasks(tasks);
 				expect(entries.some(entry => entry.native)).toBe(true);
 				expect(entries.some(entry => entry.nativeBuild)).toBe(true);
 			}
@@ -2159,19 +2680,19 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 	// The generated index is a real source file, so it also pulls its owning-package
 	// tasks. The gate must still be selected -- that is the half a docs-only plan
 	// cannot cover on its own.
-	test("a generated-docs-index change also selects the embedded-docs gate", () => {
+	test("a generated-docs-index change also selects the embedded-docs gate", async () => {
 		for (const changed of [
 			["packages/coding-agent/src/internal-urls/docs-index.generated.ts"],
 			["docs/guide.md", "packages/coding-agent/src/internal-urls/docs-index.generated.ts"],
 		]) {
-			for (const tasks of [targeted(changed), planTasks(changed, packages)]) {
+			for (const tasks of [await targeted(changed), await planTasks(changed, packages)]) {
 				expect(tasks.map(task => task.key)).toContain(EMBEDDED_DOCS_GATE_KEY);
 			}
 		}
 	});
 
 	// Markdown outside docs/ is not embedded, so it must not drag the gate in.
-	test("the embedded-docs gate stays out of unrelated plans", () => {
+	test("the embedded-docs gate stays out of unrelated plans", async () => {
 		for (const changed of [
 			["CHANGELOG.md"],
 			["packages/coding-agent/README.md"],
@@ -2180,7 +2701,7 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 			["packages/coding-agent/changelog.d/5491-rebase-free-release-notes.md"],
 			["packages/example/src/index.ts"],
 		]) {
-			for (const tasks of [targeted(changed), planTasks(changed, packages)]) {
+			for (const tasks of [await targeted(changed), await planTasks(changed, packages)]) {
 				expect(tasks.map(task => task.key)).not.toContain(EMBEDDED_DOCS_GATE_KEY);
 			}
 		}
@@ -2188,16 +2709,25 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 
 
 
-	test("native-consuming test files pull in a single native build task", () => {
-		const tasks = targeted(["packages/coding-agent/test/cli.test.ts"]);
+	test("native-consuming test files pull in a single native build task", async () => {
+		const tasks = await targeted(["packages/coding-agent/test/cli.test.ts"]);
 		const keys = tasks.map(task => task.key);
 		expect(keys).toContain("test:packages/coding-agent/test/cli.test.ts");
 		// ensureNativeBuild adds exactly one native build task (built once, shared).
 		expect(keys.filter(key => key === "native-linux-x64" || key === "native-build")).toEqual(["native-linux-x64"]);
 
-		const entries = describeTasks(tasks);
+		const entries = await describeTasks(tasks);
 		const cliShard = entries.find(entry => entry.key === "test:packages/coding-agent/test/cli.test.ts");
 		expect(cliShard?.native).toBe(true);
+	});
+
+	test("subprocess-launching tests stay on the native lane even when their import closure is native-free", async () => {
+		const testFile = "packages/coding-agent/test/session-state-lock-debris-subprocess.test.ts";
+		const tasks = await planTargetedTasks([testFile], targetingPackages, [testFile]);
+		const keys = tasks.map(task => task.key);
+		expect(keys).toContain(`test:${testFile}`);
+		expect(keys.filter(key => key === "native-linux-x64" || key === "native-build")).toEqual(["native-linux-x64"]);
+		expect(((await describeTasks(tasks))).find(entry => entry.key === `test:${testFile}`)?.native).toBe(true);
 	});
 });
 
@@ -2208,8 +2738,8 @@ describe("push-mode broad planning still runs the fuller suite", () => {
 		manifest: { name: "@gajae-code/coding-agent", scripts: { check: "biome check .", test: "bun test" } },
 	};
 
-	test("push mode splits the package-wide coding-agent test across bounded shards", () => {
-		const tasks = planTasks(["packages/coding-agent/src/edit/foo.ts"], [codingAgent]);
+	test("push mode splits the package-wide coding-agent test across bounded shards", async () => {
+		const tasks = await planTasks(["packages/coding-agent/src/edit/foo.ts"], [codingAgent]);
 		const keys = tasks.map(task => task.key);
 		const testShards = tasks.filter(task => task.key.startsWith("test:@gajae-code/coding-agent:shard-"));
 		// Broad planner keeps the post-merge fuller suite, but not as one 30m shard.
@@ -2236,7 +2766,7 @@ describe("push-mode broad planning still runs the fuller suite", () => {
 		expect(keys).not.toContain("test:@gajae-code/coding-agent");
 		expect(keys).toContain("check:@gajae-code/coding-agent");
 
-		const entries = describeTasks(tasks);
+		const entries = await describeTasks(tasks);
 		expect(entries.find(entry => entry.key === "test:@gajae-code/coding-agent:shard-1-of-8")?.native).toBe(true);
 	});
 
@@ -2245,8 +2775,8 @@ describe("push-mode broad planning still runs the fuller suite", () => {
 		const files = await enumerateTestFiles("packages/coding-agent");
 		expect(files).not.toContain(testFile);
 
-		const tasks = planTasks(["packages/coding-agent/src/edit/foo.ts"], [codingAgent]);
-		const entries = describeTasks(tasks);
+		const tasks = await planTasks(["packages/coding-agent/src/edit/foo.ts"], [codingAgent]);
+		const entries = await describeTasks(tasks);
 		const directTask = entries.find(entry => entry.key === `test:${testFile}`);
 		expect(directTask).toMatchObject({
 			command: ["bun", "test", testFile],
@@ -2257,14 +2787,14 @@ describe("push-mode broad planning still runs the fuller suite", () => {
 		expect(generalShards.every(entry => !entry.rust)).toBe(true);
 	});
 
-	test("push mode runs the native task-panic regression only as its own Rust task", () => {
+	test("push mode runs the native task-panic regression only as its own Rust task", async () => {
 		const natives: WorkspacePackage = {
 			name: "@gajae-code/natives",
 			dir: "packages/natives",
 			manifest: { name: "@gajae-code/natives", scripts: { check: "biome check .", test: "bun test" } },
 		};
 		const testFile = "packages/natives/test/task-panic-to-rejection.test.ts";
-		const entries = describeTasks(planTasks(["packages/natives/src/index.ts"], [natives]));
+		const entries = await describeTasks(await planTasks(["packages/natives/src/index.ts"], [natives]));
 		const packageTask = entries.find(entry => entry.key === "test:@gajae-code/natives");
 		expect(packageTask).toMatchObject({
 			command: ["bun", "test", "--path-ignore-patterns=test/task-panic-to-rejection.test.ts"],
@@ -2280,13 +2810,13 @@ describe("push-mode broad planning still runs the fuller suite", () => {
 		expect(entries.filter(entry => entry.nativeBuild).map(entry => entry.key)).not.toContain(`test:${testFile}`);
 	});
 
-	test("push mode runs the AI suite with the same fresh-process boundary", () => {
+	test("push mode runs the AI suite with the same fresh-process boundary", async () => {
 		const ai: WorkspacePackage = {
 			name: "@gajae-code/ai",
 			dir: "packages/ai",
 			manifest: { name: "@gajae-code/ai", scripts: { check: "biome check .", test: "bun test" } },
 		};
-		const task = planTasks(["packages/ai/src/index.ts"], [ai]).find(candidate => candidate.key === "test:@gajae-code/ai");
+		const task = ((await planTasks(["packages/ai/src/index.ts"], [ai]))).find(candidate => candidate.key === "test:@gajae-code/ai");
 		expect(task?.command).toEqual([
 			"bun",
 			"scripts/run-bun-test-files.ts",
@@ -2298,8 +2828,8 @@ describe("push-mode broad planning still runs the fuller suite", () => {
 		expect(task?.cwd).toBeUndefined();
 	});
 
-	test("push mode schedules release evidence contract, dry-run, and focused coverage once", () => {
-		const tasks = planTasks(["scripts/release-evidence.ts", "scripts/ci-release-publish.ts"], [codingAgent]);
+	test("push mode schedules release evidence contract, dry-run, and focused coverage once", async () => {
+		const tasks = await planTasks(["scripts/release-evidence.ts", "scripts/ci-release-publish.ts"], [codingAgent]);
 		const keys = tasks.map(task => task.key);
 		expect(keys.filter(key => key === "release-publish-contract")).toHaveLength(1);
 		expect(keys.filter(key => key === "release-publish-dry-run")).toHaveLength(1);
@@ -2307,30 +2837,30 @@ describe("push-mode broad planning still runs the fuller suite", () => {
 		expect(tasks.find(task => task.key === "test:scripts/release-evidence.test.ts")?.command).toEqual(["bun", "test", "scripts/release-evidence.test.ts"]);
 	});
 
-	test("tooling-script root-check marks the bounded check as a native consumer", () => {
-		const tasks = planTasks(["scripts/unmapped-tool.ts"], [codingAgent]);
+	test("tooling-script root-check marks the bounded check as a native consumer", async () => {
+		const tasks = await planTasks(["scripts/unmapped-tool.ts"], [codingAgent]);
 		const keys = tasks.map(task => task.key);
 		expect(keys).toContain("root-check");
 		expect(keys.filter(key => key === "native-linux-x64" || key === "native-build")).toEqual([]);
 
-		const rootCheck = describeTasks(tasks).find(entry => entry.key === "root-check");
+		const rootCheck = ((await describeTasks(tasks))).find(entry => entry.key === "root-check");
 		expect(rootCheck).toMatchObject({ command: ["bun", "run", "ci:check:full"], native: true, nativeBuild: false });
 	});
 
-	test("push mode selects the SDK package smoke for internal client changes", () => {
-		const tasks = planTasks(["packages/coding-agent/src/sdk/client/client.ts"], [codingAgent]);
+	test("push mode selects the SDK package smoke for internal client changes", async () => {
+		const tasks = await planTasks(["packages/coding-agent/src/sdk/client/client.ts"], [codingAgent]);
 		const keys = tasks.map(task => task.key);
 		expect(keys.filter(key => key === "sdk-package-smoke")).toHaveLength(1);
 		expect(tasks.find(task => task.key === "sdk-package-smoke")?.command).toEqual([
 			"bun",
 			"packages/coding-agent/scripts/build-sdk-package-smoke.ts",
 		]);
-		expect(describeTasks(tasks).find(task => task.key === "sdk-package-smoke")?.native).toBe(true);
+		expect(((await describeTasks(tasks))).find(task => task.key === "sdk-package-smoke")?.native).toBe(true);
 		expect(keys.filter(key => key === "native-linux-x64")).toHaveLength(1);
 	});
 
-	test("full-workspace changes partition root tests into matrix shards", () => {
-		const tasks = planTasks(["tsconfig.json"], [codingAgent]);
+	test("full-workspace changes partition root tests into matrix shards", async () => {
+		const tasks = await planTasks(["tsconfig.json"], [codingAgent]);
 		const keys = tasks.map(task => task.key);
 
 		expect(keys).toContain("root-check");
@@ -2350,14 +2880,27 @@ describe("push-mode broad planning still runs the fuller suite", () => {
 });
 
 describe("normalizeChangedPaths", () => {
-	test("normalizes, deduplicates, and orders safe repository-relative paths", () => {
+	test("normalizes, deduplicates, and orders safe repository-relative paths", async () => {
 		expect(normalizeChangedPaths(["packages\\stats/src/index.ts", "./packages/stats/src/index.ts"])).toEqual(["packages/stats/src/index.ts"]);
 	});
 
-	test("rejects absolute and escaping paths", () => {
+	test("rejects absolute and escaping paths", async () => {
 		for (const unsafe of ["/etc/passwd", "../package.json", "packages/../package.json", "C:/workspace/package.json"]) {
 			expect(() => normalizeChangedPaths([unsafe])).toThrow("affected-path-invalid");
 		}
+	});
+
+	test("rejects newline/control characters and the GITHUB_OUTPUT delimiter", async () => {
+		for (const unsafe of ["bad\nname", "bad\rname", "bad\tname", "__GJC_PATHS_EOF__"]) {
+			expect(() => normalizeChangedPaths([unsafe])).toThrow("affected-path-invalid");
+		}
+	});
+});
+
+describe("changed path diff semantics", () => {
+	test("planner diff disables rename detection to match the state-gate producer", async () => {
+		const source = await Bun.file(path.join(import.meta.dir, "ci-dev-affected.ts")).text();
+		expect(source).toContain("git diff --name-only -z --no-renames");
 	});
 });
 
@@ -2391,7 +2934,7 @@ describe("workspace dependent closure", () => {
 	const top: WorkspacePackage = { name: "top", dir: "packages/top", manifest: { name: "top", dependencies: { middle: "workspace:*" } } };
 	const graph = [leaf, middle, top];
 
-	test("selects direct and transitive dependents through a cycle without duplicates", () => {
+	test("selects direct and transitive dependents through a cycle without duplicates", async () => {
 		expect(expandWithDependents([leaf], graph).map(unit => unit.name)).toEqual(["leaf", "middle", "top"]);
 		expect(expandWithDependents([middle], graph).map(unit => unit.name)).toEqual(["leaf", "middle", "top"]);
 	});
@@ -2403,7 +2946,7 @@ describe("Cargo workspace ambiguity", () => {
 	const unique: CargoInventoryUnit = { id: "unique", name: "unique", manifestPath: "crates/unique/Cargo.toml", supported: true, nativeAddonSource: false };
 	const supported = [first, second, unique];
 
-	test("uses the workspace emergency when any selected name is globally duplicated", () => {
+	test("uses the workspace emergency when any selected name is globally duplicated", async () => {
 		expect(requiresCargoWorkspaceEmergency([first], supported)).toBe(true);
 		expect(requiresCargoWorkspaceEmergency([first, second], supported)).toBe(true);
 		expect(requiresCargoWorkspaceEmergency([unique], supported)).toBe(false);
@@ -2441,7 +2984,7 @@ describe("planFullTasks — Main CI full mode (issue: shard main CI)", () => {
 		}
 	}
 
-	test("default env emits the complete task union and omits root-check", () => {
+	test("default env emits the complete task union and omits root-check", async () => {
 		const tasks = withEnv(
 			{ CI_CODING_AGENT_TEST_SHARDS: undefined, CI_RUST_TEST_PARTITIONS: undefined },
 			() => planFullTasks(fullModePackages),
@@ -2459,7 +3002,7 @@ describe("planFullTasks — Main CI full mode (issue: shard main CI)", () => {
 		expect(keys.filter(key => key.startsWith("test:@gajae-code/coding-agent:shard-")).length).toBe(8);
 		expect(keys).toContain("test:@gajae-code/coding-agent:shard-1-of-8");
 		expect(keys).toContain("test:@gajae-code/coding-agent:sdk-production-host-isolated");
-		const entries = describeTasks(tasks);
+		const entries = await describeTasks(tasks);
 		const cargoTask = entries.find(
 			entry => entry.key === "test:packages/coding-agent/test/tools/bash-master-owner-session-id.test.ts",
 		);
@@ -2474,7 +3017,7 @@ describe("planFullTasks — Main CI full mode (issue: shard main CI)", () => {
 		expect(keys.some(key => key.startsWith("rust-test:partition-"))).toBe(false);
 	});
 
-	test("no full-mode task uses the false-green standalone `bun --cwd` form (issue #622)", () => {
+	test("no full-mode task uses the false-green standalone `bun --cwd` form (issue #622)", async () => {
 		const tasks = withEnv({ CI_CODING_AGENT_TEST_SHARDS: "16", CI_RUST_TEST_PARTITIONS: "4" }, () =>
 			planFullTasks(fullModePackages),
 		);
@@ -2491,7 +3034,7 @@ describe("planFullTasks — Main CI full mode (issue: shard main CI)", () => {
 		expect(isolatedSdkHost?.cwd).toBe(resolvePackageCwd("packages/coding-agent"));
 	});
 
-	test("CI_CODING_AGENT_TEST_SHARDS overrides the coding-agent shard count", () => {
+	test("CI_CODING_AGENT_TEST_SHARDS overrides the coding-agent shard count", async () => {
 		const keys = withEnv({ CI_CODING_AGENT_TEST_SHARDS: "16" }, () =>
 			planFullTasks(fullModePackages).map(task => task.key),
 		);
@@ -2501,14 +3044,14 @@ describe("planFullTasks — Main CI full mode (issue: shard main CI)", () => {
 		expect(shards).toContain("test:@gajae-code/coding-agent:shard-16-of-16");
 	});
 
-	test("CI_RUST_TEST_PARTITIONS splits rust-test into nextest partitions", () => {
+	test("CI_RUST_TEST_PARTITIONS splits rust-test into nextest partitions", async () => {
 		const tasks = withEnv({ CI_RUST_TEST_PARTITIONS: "4" }, () => planFullTasks(fullModePackages));
 		const partitions = tasks.filter(task => task.key.startsWith("rust-test:partition-"));
 		expect(partitions.length).toBe(4);
 		expect(tasks.some(task => task.key === "rust-test")).toBe(false);
 		expect(partitions[0]?.command).toEqual(["bun", "scripts/run-rs-task.ts", "test:rs", "count:1/4"]);
 		expect(partitions[3]?.command).toEqual(["bun", "scripts/run-rs-task.ts", "test:rs", "count:4/4"]);
-		const described = describeTasks(partitions);
+		const described = await describeTasks(partitions);
 		for (const entry of described) {
 			expect(entry.rust).toBe(true);
 			expect(entry.nextest).toBe(true);
@@ -2516,7 +3059,7 @@ describe("planFullTasks — Main CI full mode (issue: shard main CI)", () => {
 		}
 	});
 
-	test("invalid env values fall back to safe defaults", () => {
+	test("invalid env values fall back to safe defaults", async () => {
 		const keys = withEnv(
 			{ CI_CODING_AGENT_TEST_SHARDS: "0", CI_RUST_TEST_PARTITIONS: "abc" },
 			() => planFullTasks(fullModePackages).map(task => task.key),
@@ -2526,8 +3069,8 @@ describe("planFullTasks — Main CI full mode (issue: shard main CI)", () => {
 		expect(keys.some(key => key.startsWith("rust-test:partition-"))).toBe(false);
 	});
 
-	test("the native build task is the only nativeBuild entry and runtime consumers download it", () => {
-		const entries = withEnv({ CI_CODING_AGENT_TEST_SHARDS: "16", CI_RUST_TEST_PARTITIONS: "4" }, () =>
+	test("the native build task is the only nativeBuild entry and runtime consumers download it", async () => {
+		const entries = await withEnv({ CI_CODING_AGENT_TEST_SHARDS: "16", CI_RUST_TEST_PARTITIONS: "4" }, () =>
 			describeTasks(planFullTasks(fullModePackages)),
 		);
 		expect(entries.filter(entry => entry.nativeBuild).map(entry => entry.key)).toEqual(["native-linux-x64"]);
@@ -2554,19 +3097,19 @@ describe("generated JSON schema sync selection", () => {
 	const SETTINGS_SCHEMA = "packages/coding-agent/src/config/settings-schema.ts";
 	const CHECK_SCHEMAS = ["bun", "run", "check:schemas"];
 
-	function plans(paths: readonly string[]) {
-		return [planTasks(paths, schemaPackages), planTargetedTasks(paths, schemaPackages, [])];
+	async function plans(paths: readonly string[]) {
+		return [await planTasks(paths, schemaPackages), await planTargetedTasks(paths, schemaPackages, [])];
 	}
 
-	test("isSchemaContractPath matches both sides of the generated contract", () => {
+	test("isSchemaContractPath matches both sides of the generated contract", async () => {
 		expect(isSchemaContractPath("schemas/config.schema.json")).toBe(true);
 		expect(isSchemaContractPath(SETTINGS_SCHEMA)).toBe(true);
 		expect(isSchemaContractPath("packages/coding-agent/src/config/settings.ts")).toBe(false);
 		expect(isSchemaContractPath("packages/coding-agent/schemas/other.json")).toBe(false);
 	});
 
-	test("changing the generated schema alone selects the sync check in both planners", () => {
-		for (const tasks of plans(["schemas/config.schema.json"])) {
+	test("changing the generated schema alone selects the sync check in both planners", async () => {
+		for (const tasks of await plans(["schemas/config.schema.json"])) {
 			const task = tasks.find(candidate => candidate.key === "check-schemas");
 			expect(task).toBeDefined();
 			expect(task?.command).toEqual(CHECK_SCHEMAS);
@@ -2574,22 +3117,22 @@ describe("generated JSON schema sync selection", () => {
 		}
 	});
 
-	test("changing the settings schema alone selects the sync check in both planners", () => {
-		for (const tasks of plans([SETTINGS_SCHEMA])) {
+	test("changing the settings schema alone selects the sync check in both planners", async () => {
+		for (const tasks of await plans([SETTINGS_SCHEMA])) {
 			expect(tasks.find(candidate => candidate.key === "check-schemas")?.command).toEqual(CHECK_SCHEMAS);
 		}
 	});
 
-	test("an unrelated path never selects the sync check", () => {
-		for (const tasks of plans(["packages/coding-agent/src/edit/foo.ts"])) {
+	test("an unrelated path never selects the sync check", async () => {
+		for (const tasks of await plans(["packages/coding-agent/src/edit/foo.ts"])) {
 			expect(tasks.map(task => task.key)).not.toContain("check-schemas");
 		}
 	});
 
-	test("the sync check is a single planned task, so it flows into the normal shard aggregate", () => {
-		for (const tasks of plans(["schemas/config.schema.json", SETTINGS_SCHEMA])) {
+	test("the sync check is a single planned task, so it flows into the normal shard aggregate", async () => {
+		for (const tasks of await plans(["schemas/config.schema.json", SETTINGS_SCHEMA])) {
 			expect(tasks.filter(task => task.key === "check-schemas")).toHaveLength(1);
-			expect(describeTasks(tasks).find(entry => entry.key === "check-schemas")).toBeDefined();
+			expect(((await describeTasks(tasks))).find(entry => entry.key === "check-schemas")).toBeDefined();
 		}
 	});
 });

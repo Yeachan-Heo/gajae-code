@@ -2,6 +2,7 @@ import type { AgentTelemetryConfig, AgentTool } from "@gajae-code/agent-core";
 import type { Model, ServiceTier, ToolChoice } from "@gajae-code/ai/core";
 import { logger } from "@gajae-code/utils";
 import type { AsyncJobManager, FoldReason } from "../async";
+import type { Rule } from "../capability/rule";
 import type { ModelSelectorValue } from "../config/model-selector-value";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
@@ -13,9 +14,12 @@ import type { WorkflowGateEmitter } from "../modes/shared/agent-wire/workflow-ga
 import type { PlanModeState } from "../plan-mode/state";
 import type { AgentRegistry } from "../registry/agent-registry";
 import type {
+	captureMonitorNotificationDestination,
 	ForkContextSeed,
 	ForkContextSeedOptions,
+	MonitorSendOptions,
 	PurgeQueuedCustomMessagesResult,
+	sendMonitorNotification,
 } from "../session/agent-session";
 import type { ArtifactManager } from "../session/artifacts";
 import type { ClientBridge } from "../session/client-bridge";
@@ -32,9 +36,11 @@ import type { WorkspaceTree } from "../workspace-tree";
 import type { BashRestrictionProfile } from "./bash-allowed-prefixes";
 import type { CheckpointState } from "./checkpoint";
 import { isComputerLoadablePlatform } from "./computer-policy";
+import type { ConfineNetworkMode } from "./confine-sandbox";
 import {
 	BUILTIN_TOOL_DESCRIPTORS,
 	BUILTIN_TOOLS,
+	CONFINED_SESSION_TOOL_NAMES,
 	HIDDEN_TOOL_DESCRIPTORS,
 	LazyAgentTool,
 	PLATFORM_EXCLUDED_TOOL_DESCRIPTORS,
@@ -218,8 +224,21 @@ export interface ToolSession {
 	hasSessionAgentModelOverride?: (role: string) => boolean;
 	/** Current working directory */
 	cwd: string;
+	/**
+	 * When set, tool and shell paths must stay inside this directory.
+	 * Undefined for ordinary sessions.
+	 */
+	filesystemRoot?: string;
+	/**
+	 * The confined shell's network reach ({@link ConfineNetworkMode}), an operator
+	 * launch choice (`--confine-network` / `confineNetwork`). Undefined for an
+	 * ordinary (unconfined) session; defaults to `"none"` for a confined one.
+	 */
+	confineNetworkMode?: ConfineNetworkMode;
 	/** Whether UI is available */
 	hasUI: boolean;
+	/** Current tool UI context; unlike hasUI, this follows background and attachment transitions. */
+	getToolUIContext?: () => { hasUI?: boolean; ui?: unknown };
 	/** Whether this session will bind a workflow-gate emitter after tool construction. */
 	workflowGateEligible?: boolean;
 	/** Skip Python kernel availability check and warmup */
@@ -242,6 +261,12 @@ export interface ToolSession {
 	/** Resolver-owned classification for the session's selected agent directory. */
 	profileAuthority?: "default" | "custom";
 	skills?: Skill[];
+	/**
+	 * Rules loaded for this session. `rule://` expansion resolves against this
+	 * list, never the process-global snapshot another session may have set; an
+	 * absent list therefore resolves no rule rather than borrowing one.
+	 */
+	rules?: readonly Rule[];
 	/** Currently executing skill prompt, when this tool session is inside one. */
 	getActiveSkillState?: () => Pick<SkillActiveEntry, "skill" | "session_id"> | undefined;
 	/** Get the active skill prompt's current phase so the skill tool can apply
@@ -320,7 +345,10 @@ export interface ToolSession {
 	 */
 	getToolForExecution?: (name: string, options?: { nestedToolScope?: NestedToolScope }) => AgentTool | undefined;
 	/** Purge undelivered queued custom messages matching the predicate. Returns counts. */
-	purgeQueuedCustomMessages?: (predicate: (message: CustomMessage) => boolean) => PurgeQueuedCustomMessagesResult;
+	purgeQueuedCustomMessages?: (
+		predicate: (message: CustomMessage) => boolean,
+		onTransfer?: (message: CustomMessage) => void,
+	) => PurgeQueuedCustomMessagesResult;
 	/** Agent registry for IRC routing across live sessions. */
 	agentRegistry?: AgentRegistry;
 	/** Optional restricted bash command prefixes for read-only role agents and constrained modes. */
@@ -440,6 +468,10 @@ export interface ToolSession {
 	// ── Generic tool discovery (unified — covers built-in + MCP + extension) ──
 	/** Explicit top-level MCP config path; affects effective discovery mode before manager setup. */
 	mcpConfigPath?: string;
+	/** Conventional MCP autoload setting (false under `--no-mcp`); task children inherit it. Defaults to true. */
+	enableMcpAutoload?: boolean;
+	/** False when no MCP catalog can reach this session, which turns MCP-only discovery off. Defaults to true. */
+	mcpCatalogSourceAvailable?: boolean;
 	/** Whether any form of tool discovery is active (tools.discoveryMode !== "off" or mcp.discoveryMode). */
 	isToolDiscoveryEnabled?: () => boolean;
 	/** Get all hidden-but-discoverable tools for search_tool_bm25 prompts. */
@@ -490,8 +522,14 @@ export interface ToolSession {
 			origin?: "turn" | "external";
 		},
 	): Promise<void>;
+	/** Built-in monitor ingress: bind an output line before any debounce or terminal handoff. */
+	[captureMonitorNotificationDestination]?(): () => boolean;
+	[sendMonitorNotification]?(
+		message: Pick<CustomMessage, "customType" | "content" | "display" | "details" | "attribution">,
+		options?: MonitorSendOptions,
+	): Promise<void>;
 	/** Get the active OpenTelemetry config so subagent dispatch can forward
-	 *  the parent's tracer/hooks with the subagent's own identity stamped. */
+	 *  the parent's tracer/hooks to the subagent's own identity stamped. */
 	getTelemetry?: () => AgentTelemetryConfig | undefined;
 	/** Build a sanitized fork-context seed for task subagents. */
 	buildForkContextSeed?: (options: ForkContextSeedOptions) => Promise<ForkContextSeed>;
@@ -598,7 +636,10 @@ export async function createTools(
 	// already true and the python-availability check can be deferred to first
 	// invocation of the python backend (already handled inside the executor).
 	let pythonAvailable = true;
+	// Eval is unavailable in a confined session, and the preflight would start a
+	// project `.venv` interpreter outside the sandbox.
 	if (
+		session.filesystemRoot === undefined &&
 		!skipPythonPreflight &&
 		allowPython &&
 		!allowJs &&
@@ -651,7 +692,11 @@ export async function createTools(
 		}
 	}
 	// Resolve effective tool discovery mode through the shared policy used by SDK session construction.
-	const effectiveDiscoveryMode = resolveEffectiveDiscoveryMode(session.settings, session.mcpConfigPath);
+	const effectiveDiscoveryMode = resolveEffectiveDiscoveryMode(
+		session.settings,
+		session.mcpConfigPath,
+		session.mcpCatalogSourceAvailable,
+	);
 	const discoveryActive = effectiveDiscoveryMode !== "off";
 
 	const availabilityContext: ToolAvailabilityContext = {
@@ -701,7 +746,10 @@ export async function createTools(
 				automationTools[name as AutomationToolName] !== undefined ||
 				descriptor.isAvailable(session, availabilityContext),
 		);
-	const baseEntries =
+	// SDK automation tools bypass descriptor availability, so a confined session filters
+	// every entry against the audited set here as well.
+	const confined = session.filesystemRoot !== undefined;
+	const baseEntries = (
 		filteredRequestedTools !== undefined
 			? filteredRequestedTools.filter(([name]) => name !== "resolve")
 			: [
@@ -718,7 +766,8 @@ export async function createTools(
 								["report_metric", HIDDEN_TOOL_DESCRIPTORS.report_metric],
 							] as const)
 						: []),
-				];
+				]
+	).filter(([name]) => !confined || CONFINED_SESSION_TOOL_NAMES.has(name));
 
 	const selectedDiscoveredNames = new Set(
 		[...(requestedTools ?? []), ...(session.getSelectedDiscoveredToolNames?.() ?? [])].map(name =>

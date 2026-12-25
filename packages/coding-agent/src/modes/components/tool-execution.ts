@@ -12,6 +12,7 @@ import {
 	isTerminalGraphicsFallbackActive,
 	Markdown,
 	registerAnimationCallback,
+	SIXEL_FALLBACK_PLACEHOLDER,
 	Spacer,
 	TERMINAL,
 	Text,
@@ -27,6 +28,8 @@ import { BASH_DEFAULT_PREVIEW_LINES } from "../../tools/bash";
 import { EVAL_DEFAULT_PREVIEW_LINES } from "../../tools/eval";
 import {
 	formatArgsInline,
+	type IntentArgumentVisibility,
+	intentArgumentVisibilityForParameters,
 	JSON_TREE_MAX_DEPTH_COLLAPSED,
 	JSON_TREE_MAX_DEPTH_EXPANDED,
 	JSON_TREE_MAX_LINES_COLLAPSED,
@@ -35,9 +38,11 @@ import {
 	JSON_TREE_SCALAR_LEN_EXPANDED,
 	renderJsonTreeLines,
 } from "../../tools/json-tree";
+import { runWithWorkspaceConfine } from "../../tools/path-utils";
 import { formatExpandHint, replaceTabs, resolveImageOptions, truncateToWidth } from "../../tools/render-utils";
 import { toolRenderers } from "../../tools/renderers";
-import { renderStatusLine } from "../../tui";
+import { WorkspaceConfinement } from "../../tools/workspace-confine";
+import { renderStatusLine, sanitizeStatusLineText } from "../../tui";
 import {
 	containsSixelSequence,
 	getSixelLineMask,
@@ -426,7 +431,142 @@ function ensureInvalidate(component: unknown, sixel = false): Component {
 	return inner;
 }
 
-const SIXEL_FALLBACK_PLACEHOLDER = "[SIXEL image hidden while IRC sidebar is visible]";
+function getSixelLineBlocks(lines: string[]): Array<{ start: number; end: number }> {
+	const mask = getSixelLineMask(lines);
+	const blocks: Array<{ start: number; end: number }> = [];
+	let start = -1;
+	for (let index = 0; index < mask.length; index++) {
+		if (mask[index]) {
+			if (start === -1) start = index;
+		} else if (start !== -1) {
+			blocks.push({ start, end: index - 1 });
+			start = -1;
+		}
+	}
+	if (start !== -1) blocks.push({ start, end: mask.length - 1 });
+	return blocks;
+}
+
+function clipTranscriptPreviewLines(
+	lines: readonly string[],
+	budget: number,
+	ellipsisLine: string,
+	uiTheme: Theme,
+): string[] {
+	if (budget <= 0) return [];
+	if (lines.length <= budget) return lines.slice();
+	if (lines.some(line => TERMINAL.isImageLine(line) || containsSixelSequence(line))) {
+		return clipPartialToolLines([...lines], budget, ellipsisLine);
+	}
+
+	const out: string[] = [];
+	let index = 0;
+	if (lines[0] === "") {
+		out.push("");
+		index = 1;
+	}
+	const remaining = budget - out.length;
+	if (remaining <= 0) {
+		const firstNonEmpty = lines.find(line => Bun.stripANSI(line).trim().length > 0);
+		return [firstNonEmpty ?? out[0] ?? lines[0] ?? ""];
+	}
+	const body = lines.slice(index);
+	if (body.length <= remaining) return [...out, ...body];
+	if (remaining === 1) return [...out, body[0]!];
+
+	const last = body[body.length - 1]!;
+	const boxed = Bun.stripANSI(last).trimStart().startsWith(uiTheme.boxSharp.bottomLeft);
+	if (boxed && remaining >= 2) {
+		const top = body[0]!;
+		const slots = remaining - 2;
+		if (slots <= 0) return [...out, top, last];
+		const candidates = body.slice(1, -1).filter(line => {
+			const stripped = Bun.stripANSI(line);
+			const trimmed = stripped.trimStart();
+			if (trimmed.startsWith(uiTheme.boxSharp.teeRight)) return false;
+			let content = stripped.trim();
+			if (content.startsWith(uiTheme.boxSharp.vertical))
+				content = content.slice(uiTheme.boxSharp.vertical.length).trimStart();
+			if (content.endsWith(uiTheme.boxSharp.vertical))
+				content = content.slice(0, -uiTheme.boxSharp.vertical.length).trimEnd();
+			return !(
+				content.startsWith("…") &&
+				(content.includes("more line") ||
+					content.includes("earlier line") ||
+					content.includes("more item") ||
+					content.includes("ctrl+o to expand"))
+			);
+		});
+		if (slots <= 0) return [...out, top, last];
+		if (candidates.length <= slots) return [...out, top, ...candidates, last];
+		const middle: string[] = [];
+		if (slots === 1) {
+			middle.push(candidates[candidates.length - 1]!);
+		} else if (slots === 2) {
+			middle.push(candidates[0]!, candidates[candidates.length - 1]!);
+		} else {
+			middle.push(...candidates.slice(0, slots - 2), ellipsisLine, candidates[candidates.length - 1]!);
+		}
+		return [...out, top, ...middle, last];
+	}
+	return [...out, ...body.slice(0, remaining - 1), ellipsisLine];
+}
+
+function clipPartialToolLines(lines: string[], budget: number, ellipsisLine: string): string[] {
+	if (budget <= 0) return [];
+	if (lines.length <= budget) return lines.slice(0, budget);
+
+	const blockByLine = new Map<number, { start: number; end: number }>();
+	for (const block of getSixelLineBlocks(lines)) {
+		for (let index = block.start; index <= block.end; index++) blockByLine.set(index, block);
+	}
+
+	const showEllipsis = budget >= 2;
+	const available = budget - (showEllipsis ? 1 : 0);
+	const headLimit = Math.min(3, Math.max(0, available));
+	let headEnd = 0;
+	let headLines = 0;
+	while (headEnd < lines.length && headLines < headLimit) {
+		const block = blockByLine.get(headEnd);
+		if (block) {
+			const blockLines = block.end - block.start + 1;
+			if (headLines + blockLines <= available) {
+				headLines += blockLines;
+				headEnd = block.end + 1;
+				continue;
+			}
+			break;
+		}
+		headEnd += 1;
+		headLines += 1;
+	}
+
+	let tailStart = lines.length;
+	let tailLines = 0;
+	const tailLimit = available - headLines;
+	while (tailStart > headEnd && tailLines < tailLimit) {
+		const index = tailStart - 1;
+		const block = blockByLine.get(index);
+		if (block) {
+			if (block.start < headEnd) break;
+			const blockLines = block.end - block.start + 1;
+			if (tailLines + blockLines <= tailLimit) {
+				tailLines += blockLines;
+				tailStart = block.start;
+				continue;
+			}
+			break;
+		}
+		tailStart -= 1;
+		tailLines += 1;
+	}
+
+	const clipped: string[] = [];
+	for (let index = 0; index < headEnd; index++) clipped.push(lines[index]!);
+	if (showEllipsis) clipped.push(ellipsisLine);
+	for (let index = tailStart; index < lines.length; index++) clipped.push(lines[index]!);
+	return clipped.length > 0 ? clipped : [ellipsisLine];
+}
 
 function replaceSixelOutputForGraphicsFallback(text: string): string {
 	const lines = text.split("\n");
@@ -544,6 +684,15 @@ export interface ToolExecutionOptions {
 	onVisibleTranscriptMutation?: () => void;
 }
 
+export function providerToolDisplayResult(acp: unknown, interrupted: boolean) {
+	const status = acp && typeof acp === "object" && "status" in acp ? acp.status : undefined;
+	let text = "Handled by provider";
+	if (interrupted) text = "Response interrupted";
+	else if (status === "completed") text = "Provider reported completion";
+	else if (status === "failed") text = "Provider reported failure";
+	return { content: [{ type: "text", text }], isError: interrupted || status === "failed" };
+}
+
 export interface ToolExecutionHandle {
 	updateArgs(args: any, toolCallId?: string): void;
 	updateResult(
@@ -592,9 +741,13 @@ export class ToolExecutionComponent extends Container {
 	#editFuzzyThreshold: number | undefined;
 	#editAllowFuzzy: boolean | undefined;
 	#isPartial = true;
+	#deferredResult?: { start: Component; append: (start: Component) => void };
 	#tool?: AgentTool;
+	#intentArgVisibility?: IntentArgumentVisibility;
 	#ui: TUI;
 	#cwd: string;
+	/** Set when `cwd` is beneath a confined session root; edit previews then read through its pinned walk. */
+	#confinement: WorkspaceConfinement | undefined;
 	#result?: {
 		content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
 		isError?: boolean;
@@ -621,6 +774,11 @@ export class ToolExecutionComponent extends Container {
 	#convertedImages: Map<number, { data: string; mimeType: string; source: string }> = new Map();
 	#imageConversionGenerations = new Map<number, number>();
 	#imageConversionsInFlight = new Map<number, string>();
+
+	#previewFloorByWidth = new Map<string, number>();
+	#settledPreviewFloorByKey = new Map<string, number>();
+	#lastPendingPreviewHeight?: number;
+	#suppressPreviewFloorCapture = false;
 
 	// Spinner animation for partial task results
 	#spinnerFrame?: number;
@@ -659,8 +817,11 @@ export class ToolExecutionComponent extends Container {
 		this.#onVisibleTranscriptMutation = options.onVisibleTranscriptMutation;
 
 		this.#tool = tool;
+		this.#intentArgVisibility = intentArgumentVisibilityForParameters(tool?.parameters);
 		this.#ui = ui;
 		this.#cwd = cwd;
+		const confinedRoot = WorkspaceConfinement.rootContaining(cwd);
+		this.#confinement = confinedRoot === undefined ? undefined : WorkspaceConfinement.forRoot(confinedRoot);
 		this.#shareArgsWithRenderer = argsCanBeSharedWithRenderer(toolName, tool);
 		this.#lastArgsReference = args;
 		this.#args = this.#shareArgsWithRenderer ? args : cloneToolArgs(args);
@@ -699,6 +860,7 @@ export class ToolExecutionComponent extends Container {
 			this.#lastArgsReference = args;
 			this.#argsIdentityVersion += 1;
 		}
+		if (argsChanged) this.#settledPreviewFloorByKey.clear();
 		this.#args = argsChanged ? (this.#shareArgsWithRenderer ? args : cloneToolArgs(args)) : this.#args;
 		this.#updateSpinnerAnimation();
 		void this.#runPreviewDiff();
@@ -712,6 +874,7 @@ export class ToolExecutionComponent extends Container {
 	 */
 	setArgsComplete(_toolCallId?: string): void {
 		this.#argsComplete = true;
+		this.#settledPreviewFloorByKey.clear();
 		this.#updateSpinnerAnimation();
 		void this.#runPreviewDiff();
 		this.#updateDisplay();
@@ -752,18 +915,24 @@ export class ToolExecutionComponent extends Container {
 
 		try {
 			const isStreaming = !this.#argsComplete;
-			const previews = await strategy.computeDiffPreview(effectiveArgs, {
-				cwd: this.#cwd,
-				signal: controller.signal,
-				fuzzyThreshold: this.#editFuzzyThreshold,
-				allowFuzzy: this.#editAllowFuzzy,
-				isStreaming,
-			});
+			const computePreview = () =>
+				strategy.computeDiffPreview(effectiveArgs, {
+					cwd: this.#cwd,
+					signal: controller.signal,
+					fuzzyThreshold: this.#editFuzzyThreshold,
+					allowFuzzy: this.#editAllowFuzzy,
+					isStreaming,
+				});
+			// The preview opens the model-named files from the host, so a confined session's
+			// preview goes through the same pinned walk as its edit tools.
+			const confinement = this.#confinement;
+			const previews = await (confinement ? runWithWorkspaceConfine(confinement, computePreview) : computePreview());
 			if (this.#disposed || controller.signal.aborted) return;
 			if (previews) {
 				const nextPreview = isStreaming ? stabilizeStreamingPreviews(previews) : previews;
 				const changed = !previewsAreEqual(this.#editDiffPreview, nextPreview);
 				this.#editDiffPreview = nextPreview;
+				if (changed) this.#settledPreviewFloorByKey.clear();
 				this.#updateDisplay();
 				this.#ui.requestRender();
 				if (changed) this.#markVisibleMutationIfChanged(true);
@@ -788,6 +957,11 @@ export class ToolExecutionComponent extends Container {
 		this.#result = result;
 		this.#invalidateStaleKittyConversions();
 		this.#isPartial = isPartial;
+		if (!isPartial && this.#deferredResult) {
+			const { start, append } = this.#deferredResult;
+			this.#deferredResult = undefined;
+			append(start);
+		}
 		// When tool is complete, ensure args are marked complete so spinner stops
 		if (!isPartial) {
 			this.#argsComplete = true;
@@ -881,7 +1055,13 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	#captureLogicalVisibleProjection(): string {
-		const rendered = this.render(10_000).join("\n");
+		this.#suppressPreviewFloorCapture = true;
+		let rendered: string;
+		try {
+			rendered = this.render(10_000).join("\n");
+		} finally {
+			this.#suppressPreviewFloorCapture = false;
+		}
 		// The sticky-viewport source tracks semantic transcript output, not just
 		// the literal pixels. A result-first collapsed edit card intentionally
 		// hides in-flight diff previews, so preview resolution changes the
@@ -929,7 +1109,7 @@ export class ToolExecutionComponent extends Container {
 			this.#toolName === "task" &&
 			(this.#result?.details as { async?: { state?: string } } | undefined)?.async?.state === "running";
 		const isPartialTask = this.#isPartial && this.#toolName === "task" && !isBackgroundAsyncTask;
-		const needsSpinner = isStreamingArgs || isPartialTask;
+		const needsSpinner = !this.#deferredResult && (isStreamingArgs || isPartialTask);
 		if (needsSpinner && !this.#spinnerAnimation) {
 			this.#spinnerAnimation = registerAnimationCallback(() => {
 				if (this.#disposed) return;
@@ -939,9 +1119,15 @@ export class ToolExecutionComponent extends Container {
 				this.#renderState.spinnerFrame = this.#spinnerFrame;
 				this.#ui.requestRender();
 			}, 80);
-		} else if (!needsSpinner && this.#spinnerAnimation) {
-			this.#spinnerAnimation.unregister();
-			this.#spinnerAnimation = undefined;
+		} else if (!needsSpinner) {
+			if (this.#spinnerAnimation) {
+				this.#spinnerAnimation.unregister();
+				this.#spinnerAnimation = undefined;
+			}
+			if (this.#spinnerFrame !== undefined) {
+				this.#spinnerFrame = undefined;
+				this.#renderState.spinnerFrame = undefined;
+			}
 		}
 	}
 
@@ -961,6 +1147,7 @@ export class ToolExecutionComponent extends Container {
 	override dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;
+		this.#deferredResult = undefined;
 		this.#imageConversionGenerations.clear();
 		this.#imageConversionsInFlight.clear();
 		this.#convertedImages.clear();
@@ -997,10 +1184,141 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	override render(width: number): string[] {
+		if (this.#deferredResult) return this.#deferredResult.start.render(width);
 		if (this.#displayBuiltWithGraphicsFallback !== isTerminalGraphicsFallbackActive()) {
 			this.#updateDisplay();
 		}
-		return super.render(width);
+		const lines = super.render(width);
+		if (!this.#isPartial) return lines;
+		// A running card stays in the live viewport until it settles. Cap its preview
+		// to the available transcript rows so transient streaming output never pushes
+		// its own rows across the native scrollback frontier.
+		const budget = this.#liveTranscriptRowBudget();
+		const rendered =
+			budget === undefined || lines.length <= budget
+				? lines
+				: clipPartialToolLines(lines, budget, theme.fg("dim", " … "));
+		if (this.#result === undefined && !this.#deferredResult && !this.#suppressPreviewFloorCapture) {
+			this.#previewFloorByWidth.set(this.#previewKey(width), rendered.length);
+			this.#lastPendingPreviewHeight = rendered.length;
+		}
+		return rendered;
+	}
+
+	#liveTranscriptRowBudget(): number | undefined {
+		if (!this.#isPartial) return undefined;
+		const getBudget = (this.#ui as { getLiveTranscriptRowBudget?: () => number }).getLiveTranscriptRowBudget;
+		return typeof getBudget === "function" ? Math.max(1, getBudget.call(this.#ui)) : undefined;
+	}
+
+	#transcriptLabel(): string {
+		return sanitizeStatusLineText(this.#toolLabel);
+	}
+
+	#isCustomToolRenderer(): boolean {
+		const tool = this.#tool;
+		if (!tool || (!tool.renderCall && !tool.renderResult)) return false;
+		return !(this.#toolName in toolRenderers);
+	}
+
+	#previewKey(width: number): string {
+		return `${width}:${this.#expanded ? 1 : 0}`;
+	}
+
+	#clampPreviewFloor(floor: number): number {
+		const budget = this.#liveTranscriptRowBudget();
+		return Math.max(1, budget === undefined ? floor : Math.min(floor, budget));
+	}
+
+	#settledPreviewFloor(width: number): number {
+		const key = this.#previewKey(width);
+		const cached = this.#settledPreviewFloorByKey.get(key);
+		if (cached !== undefined) return this.#clampPreviewFloor(cached);
+
+		const pendingHeight = this.#previewFloorByWidth.get(key) ?? this.#lastPendingPreviewHeight;
+		// While a tool is running, the compact preview must never shrink below the
+		// pending card height: the TUI commits rows up to the preview frontier and a
+		// live contraction duplicates already-written history. Settlement handles
+		// any final contraction through its retained-frontier padding.
+		if (pendingHeight !== undefined) {
+			const floor = Math.max(1, pendingHeight);
+			this.#settledPreviewFloorByKey.set(key, floor);
+			return this.#clampPreviewFloor(floor);
+		}
+
+		let floor = 1;
+		if (!this.#isCustomToolRenderer()) {
+			const renderer =
+				this.#tool && (this.#tool.renderCall || this.#tool.renderResult)
+					? this.#tool
+					: toolRenderers[this.#toolName];
+			if (renderer?.renderResult) {
+				try {
+					const renderContext = this.#buildRenderContext();
+					delete renderContext.output;
+					const settledState = {
+						...this.#renderState,
+						expanded: this.#expanded,
+						isPartial: false,
+						spinnerFrame: undefined,
+						renderContext,
+					};
+					const contentWidth = Math.max(1, width - 2);
+					const emptyResult = renderer.renderResult(
+						{ content: [], details: undefined, isError: false },
+						settledState,
+						theme,
+						this.#getCallArgsForRender(),
+					);
+					const resultHeight = emptyResult ? (emptyResult as Component).render(contentWidth).length : 0;
+					const mergeCallAndResult = Boolean((renderer as { mergeCallAndResult?: boolean }).mergeCallAndResult);
+					let estimate = 1 + resultHeight;
+					if (renderer.renderCall) {
+						const callComponent = renderer.renderCall(this.#getCallArgsForRender(), settledState, theme);
+						const callHeight = callComponent ? (callComponent as Component).render(contentWidth).length : 0;
+						estimate = mergeCallAndResult ? Math.max(estimate, 1 + callHeight) : estimate + callHeight;
+					}
+					floor = estimate;
+				} catch (err) {
+					logger.warn("Tool renderer failed", { tool: this.#toolName, error: String(err) });
+					floor = 1;
+				}
+			}
+		}
+		floor = Math.max(1, floor);
+		this.#settledPreviewFloorByKey.set(key, floor);
+		return this.#clampPreviewFloor(floor);
+	}
+
+	renderTranscriptStatus(width: number, rendered: readonly string[] = []): string[] {
+		const lines = rendered.length > 0 ? [...rendered] : this.render(width);
+		if (this.#isCustomToolRenderer()) {
+			const firstNonEmpty = lines.find(line => Bun.stripANSI(line).trim().length > 0);
+			return [firstNonEmpty ?? lines[0] ?? ""];
+		}
+		if (this.#result === undefined) {
+			this.#previewFloorByWidth.set(this.#previewKey(width), lines.length);
+			this.#lastPendingPreviewHeight = lines.length;
+			return lines;
+		}
+		const floor = this.#settledPreviewFloor(width);
+		const clipped = clipTranscriptPreviewLines(lines, floor, theme.fg("dim", " … "), theme);
+		if (clipped.length >= floor) return clipped;
+		return [...clipped, ...Array.from({ length: floor - clipped.length }, () => "")];
+	}
+
+	deferTranscriptResult(append: (start: Component) => void): void {
+		const label = this.#transcriptLabel();
+		const start: Component = {
+			render: width => [theme.fg("dim", truncateToWidth(`${label} started`, width))],
+			invalidate() {},
+		};
+		this.#deferredResult = { start, append };
+		this.stopAnimation();
+	}
+
+	isTranscriptSettled(): boolean {
+		return this.#deferredResult !== undefined || (!this.#isPartial && this.#result !== undefined);
 	}
 
 	#updateDisplay(): void {
@@ -1029,6 +1347,21 @@ export class ToolExecutionComponent extends Container {
 			this.#multiFileBoxes = [];
 			this.#contentBox.setBgFn(bgFn);
 			this.#contentBox.clear();
+			const renderer =
+				this.#tool && (this.#tool.renderCall || this.#tool.renderResult)
+					? this.#tool
+					: toolRenderers[this.#toolName];
+			if (renderer?.renderCall && (renderer as { supportsSettledCall?: boolean }).supportsSettledCall) {
+				try {
+					this.#renderState.renderContext = this.#buildRenderContext();
+					const callComponent = renderer.renderCall(this.#getCallArgsForRender(), this.#renderState, theme);
+					if (callComponent) {
+						this.#contentBox.addChild(ensureInvalidate(callComponent, this.#toolName === "bash"));
+					}
+				} catch (err) {
+					logger.warn("Tool renderer failed", { tool: this.#toolName, error: String(err) });
+				}
+			}
 			this.#contentBox.addChild(new Text(renderStatusLine({ icon: "error", title: this.#toolLabel }, theme), 0, 0));
 			const reason = this.#getTextOutput().trimEnd();
 			if (reason) {
@@ -1316,13 +1649,21 @@ export class ToolExecutionComponent extends Container {
 				context.output = output;
 			}
 			context.expanded = this.#expanded;
-			context.previewLines = BASH_DEFAULT_PREVIEW_LINES;
+			const liveBudget = this.#liveTranscriptRowBudget();
+			context.previewLines =
+				liveBudget === undefined
+					? BASH_DEFAULT_PREVIEW_LINES
+					: Math.max(1, Math.min(BASH_DEFAULT_PREVIEW_LINES, liveBudget - 6));
 			context.timeout = normalizeTimeoutSeconds(this.#args?.timeout, 3600);
 		} else if (this.#toolName === "eval" && this.#result) {
 			const output = this.#getTextOutput().trimEnd();
 			context.output = output;
 			context.expanded = this.#expanded;
-			context.previewLines = EVAL_DEFAULT_PREVIEW_LINES;
+			const liveBudget = this.#liveTranscriptRowBudget();
+			context.previewLines =
+				liveBudget === undefined
+					? EVAL_DEFAULT_PREVIEW_LINES
+					: Math.max(1, Math.min(EVAL_DEFAULT_PREVIEW_LINES, liveBudget - 6));
 		} else if (isEditLikeToolName(this.#toolName)) {
 			context.editMode = this.#editMode;
 			const previews = this.#editDiffPreview;
@@ -1404,7 +1745,7 @@ export class ToolExecutionComponent extends Container {
 
 		const argsObject = this.#args && typeof this.#args === "object" ? (this.#args as Record<string, unknown>) : null;
 		if (!this.#expanded && argsObject && Object.keys(argsObject).length > 0) {
-			const preview = formatArgsInline(argsObject, 70);
+			const preview = formatArgsInline(argsObject, 70, this.#intentArgVisibility);
 			if (preview) {
 				lines.push(` ${theme.fg("dim", theme.tree.last)} ${theme.fg("dim", preview)}`);
 			}
@@ -1419,6 +1760,7 @@ export class ToolExecutionComponent extends Container {
 				JSON_TREE_MAX_DEPTH_EXPANDED,
 				JSON_TREE_MAX_LINES_EXPANDED,
 				JSON_TREE_SCALAR_LEN_EXPANDED,
+				this.#intentArgVisibility,
 			);
 			lines.push(...tree.lines);
 			if (tree.truncated) {
@@ -1460,7 +1802,12 @@ export class ToolExecutionComponent extends Container {
 		}
 
 		const outputLines = textContent.split("\n");
-		const maxOutputLines = this.#expanded ? 12 : 4;
+		const defaultMaxOutputLines = this.#expanded ? 12 : 4;
+		const liveBudget = this.#liveTranscriptRowBudget();
+		const maxOutputLines =
+			liveBudget === undefined
+				? defaultMaxOutputLines
+				: Math.max(1, Math.min(defaultMaxOutputLines, liveBudget - 4));
 		const displayLines = outputLines.slice(0, maxOutputLines);
 
 		for (const line of displayLines) {

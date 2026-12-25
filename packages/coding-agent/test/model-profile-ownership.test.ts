@@ -4,18 +4,24 @@ import * as path from "node:path";
 import { Effort } from "@gajae-code/ai/model-thinking";
 import { TempDir } from "@gajae-code/utils";
 import {
+	buildDurableModelProfileRoleWritePatch,
 	commitDurableModelProfileOwnership,
 	commitDurableModelProfileOwnershipWithResult,
+	createModelProfileMaterializationReceiptDigest,
 	type DurableModelProfileOwnership,
 	type DurableModelProfileOwnershipStore,
 	InvalidModelProfileOwnershipError,
+	isInterruptedModelProfileMaterialization,
+	MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS,
 	type ModelProfileOwnershipMarker,
+	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
 	readDurableModelProfileOwnershipFromRaw,
 	resolveEffectiveModelProfileMarker,
 	resolveOwnedModelProfileName,
 	UnresolvedModelProfileOwnershipError,
 	validateDurableModelProfileOwnership,
+	withModelProfileMaterializationReceiptDigest,
 } from "../src/config/model-profile-ownership";
 import { ModelRegistry } from "../src/config/model-registry";
 import type { ModelProfileConfig } from "../src/config/models-config-schema";
@@ -147,6 +153,101 @@ describe("model-profile ownership contract", () => {
 		expect(
 			validateSettingPatch({ "modelProfile.ownership": { schemaVersion: 1, version: 1, marker: profileA } }),
 		).toHaveLength(1);
+		expect(
+			validateSettingPatch({
+				"modelProfile.roleWrites": { schemaVersion: 1, generations: { "modelRoles:default": 1 } },
+			}),
+		).toEqual([
+			{
+				path: "modelProfile.roleWrites",
+				detail: "The model-profile role-write record is internal and cannot be patched generically.",
+			},
+		]);
+	});
+
+	it("compacts retired durable role-write entries instead of rejecting valid role writes", async () => {
+		const generations = Object.fromEntries(
+			Array.from({ length: MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS }, (_, index) => [
+				`modelRoles:role-${index}`,
+				1,
+			]),
+		);
+		const settings = Settings.isolated({
+			modelRoles: { default: "provider/model", "role-0": "provider/initial" },
+			"modelProfile.roleWrites": { schemaVersion: 1, generations },
+		});
+		settings.setGlobalModelRole("role-0", "provider/updated");
+		expect(settings.getGlobal("modelRoles")?.["role-0"]).toBe("provider/updated");
+		const afterFirst = settings.getGlobal("modelProfile.roleWrites") as unknown as {
+			generations: Record<string, number>;
+		};
+		expect(afterFirst.generations).toEqual({ "modelRoles:role-0": 2 });
+		expect(() => settings.setGlobalModelRole("fresh-role", "provider/fresh")).not.toThrow();
+		await settings.commitAtomicBatchWithCurrent(() => [
+			{ path: "modelRoles", op: "set", value: { fresh: "provider/fresh" } },
+		]);
+		expect(settings.getGlobal("modelRoles")).toEqual({ fresh: "provider/fresh" });
+		const finalGenerations = (
+			settings.getGlobal("modelProfile.roleWrites") as unknown as { generations: Record<string, number> }
+		).generations;
+		expect(finalGenerations["modelRoles:fresh"]).toBe(1);
+		expect(Object.keys(finalGenerations).length).toBeLessThanOrEqual(MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS);
+	});
+
+	it("allows more than the historical ledger cap of active custom role keys", async () => {
+		const roleCount = MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS + 8;
+		const roles = Object.fromEntries(
+			Array.from({ length: roleCount }, (_, index) => [`custom-${index}`, "provider/model"]),
+		);
+		const settings = Settings.isolated({ modelRoles: roles });
+		await expect(
+			settings.commitAtomicBatchWithCurrent(() => [
+				{ path: "modelRoles", op: "set", value: { ...roles, added: "provider/model" } },
+			]),
+		).resolves.toBeDefined();
+		const ledger = settings.getGlobal("modelProfile.roleWrites") as unknown as {
+			generations: Record<string, number>;
+		};
+		expect(Object.keys(ledger.generations)).toHaveLength(roleCount + 1);
+	});
+
+	it("rebases ordinary role saves against the locked durable generation ledger", async () => {
+		const tempDir = TempDir.createSync("@gjc-profile-role-write-rebase-");
+		const configPath = path.join(tempDir.path(), "config.yml");
+		let stale: Settings | undefined;
+		let writer: Settings | undefined;
+		let reader: Settings | undefined;
+		try {
+			await Bun.write(
+				configPath,
+				JSON.stringify({
+					modelRoles: { default: "provider/default" },
+					task: { agentModelOverrides: { executor: "provider/executor" } },
+				}),
+			);
+			stale = await Settings.loadForScope({ cwd: tempDir.path(), agentDir: tempDir.path() });
+			writer = await Settings.loadForScope({ cwd: tempDir.path(), agentDir: tempDir.path() });
+			await writer.setGlobalModelRoleAndFlush("default", "provider/default");
+			expect(writer.getGlobal("modelProfile.roleWrites") as unknown).toEqual({
+				schemaVersion: 1,
+				generations: { "modelRoles:default": 1 },
+			});
+			// The stale instance still holds the pre-write ledger snapshot and writes a
+			// different role through the ordinary setter.
+			stale.setAgentModelOverride("critic", "provider/critic");
+			await stale.flushOrThrow();
+			reader = await Settings.loadForScope({ cwd: tempDir.path(), agentDir: tempDir.path() });
+			expect(reader.getGlobal("modelProfile.roleWrites") as unknown).toEqual({
+				schemaVersion: 1,
+				generations: {
+					"modelRoles:default": 1,
+					"task.agentModelOverrides:critic": 1,
+				},
+			});
+		} finally {
+			for (const settings of [reader, writer, stale]) await settings?.close().catch(() => undefined);
+			tempDir.removeSync();
+		}
 	});
 
 	it("rejects extra patches that could overwrite the owner record or its projection", async () => {
@@ -537,5 +638,124 @@ describe("model-profile ownership contract", () => {
 		} finally {
 			await manager.close();
 		}
+	});
+});
+
+describe("model-profile materialization receipt evidence", () => {
+	const defaultKey = "modelRoles:default";
+	const clearedOwnership: DurableModelProfileOwnership = { schemaVersion: 1, version: 1, marker: cleared };
+	const savedChain = { entries: ["test/old-head"], origin: "modelRoles", explicitHead: true };
+
+	function receiptPatch(generations: Record<string, number>, digest: number): SettingsAtomicPatch {
+		return withModelProfileMaterializationReceiptDigest(
+			{
+				path: "modelProfile.roleWrites",
+				op: "set",
+				value: { schemaVersion: 1, generations },
+			},
+			digest,
+		)!;
+	}
+
+	function ledgerValue(patch: SettingsAtomicPatch | undefined): unknown {
+		if (patch?.op !== "set") throw new Error("Expected a ledger set patch");
+		return patch.value;
+	}
+
+	it("retains the bound default-role generation as durable receipt evidence", () => {
+		const written = ledgerValue(receiptPatch({ [defaultKey]: 3 }, 12345));
+		expect(readDurableModelProfileMaterializationReceipt(written)).toEqual({
+			digest: expect.any(Number),
+			defaultRoleGeneration: 3,
+		});
+
+		// An opaque writer that bumps the default generation while preserving the
+		// receipt keys must no longer validate: the retained generation is evidence.
+		const preserved = structuredClone(written) as { generations: Record<string, number> };
+		preserved.generations[defaultKey] = 4;
+		expect(readDurableModelProfileMaterializationReceipt(preserved)).toBeUndefined();
+	});
+
+	it("keeps receipt evidence across unrelated role writes and drops it on a default write", () => {
+		const current = { modelProfile: { roleWrites: ledgerValue(receiptPatch({ [defaultKey]: 2 }, 99)) } };
+		const unrelated = buildDurableModelProfileRoleWritePatch(current, [["modelRoles", "fast"]]);
+		expect(readDurableModelProfileMaterializationReceipt(ledgerValue(unrelated))).toEqual({
+			digest: expect.any(Number),
+			defaultRoleGeneration: 2,
+		});
+
+		const defaultWrite = buildDurableModelProfileRoleWritePatch(current, [["modelRoles", "default"]]);
+		expect(readDurableModelProfileMaterializationReceipt(ledgerValue(defaultWrite))).toBeUndefined();
+	});
+
+	it("never infers an interrupted materialization from a receiptless ledger", () => {
+		expect(
+			isInterruptedModelProfileMaterialization({
+				sessionId: "session-a",
+				transcriptIdentity: "/tmp/session-a.jsonl",
+				persistedChain: savedChain,
+				ownership: clearedOwnership,
+				receiptDigest: undefined,
+				currentDefaultEntries: ["test/new-head", "test/new-fallback"],
+			}),
+		).toBe(false);
+		expect(
+			isInterruptedModelProfileMaterialization({
+				sessionId: "session-a",
+				transcriptIdentity: "/tmp/session-a.jsonl",
+				persistedChain: savedChain,
+				ownership: clearedOwnership,
+				receiptDigest: undefined,
+				currentDefaultEntries: ["test/new-head"],
+			}),
+		).toBe(false);
+	});
+
+	it("binds receipt evidence to the source transcript file", () => {
+		const committedDefaultEntries = ["test/new-head", "test/new-fallback"];
+		const input = {
+			sessionId: "session-a",
+			previousChainEntryId: "entry-1",
+			ownershipVersion: clearedOwnership.version,
+			previousChain: savedChain,
+			committedDefaultEntries,
+		};
+		const digest = createModelProfileMaterializationReceiptDigest({
+			...input,
+			transcriptIdentity: "/tmp/session-a.jsonl",
+		});
+		expect(digest).toBeDefined();
+		expect(
+			createModelProfileMaterializationReceiptDigest({
+				...input,
+				transcriptIdentity: "/tmp/session-b.jsonl",
+			}),
+		).not.toBe(digest);
+		expect(
+			createModelProfileMaterializationReceiptDigest({ ...input, transcriptIdentity: undefined }),
+		).toBeUndefined();
+		const written = ledgerValue(receiptPatch({ [defaultKey]: 0 }, digest!));
+		const receiptDigest = readDurableModelProfileMaterializationReceipt(written);
+		expect(receiptDigest).toBeDefined();
+		const evidence = {
+			sessionId: "session-a",
+			persistedChain: savedChain,
+			persistedChainEntryId: "entry-1",
+			ownership: clearedOwnership,
+			receiptDigest,
+			currentDefaultEntries: committedDefaultEntries,
+		};
+		expect(
+			isInterruptedModelProfileMaterialization({
+				...evidence,
+				transcriptIdentity: "/tmp/session-a.jsonl",
+			}),
+		).toBe(true);
+		expect(
+			isInterruptedModelProfileMaterialization({
+				...evidence,
+				transcriptIdentity: "/tmp/session-b.jsonl",
+			}),
+		).toBe(false);
 	});
 });

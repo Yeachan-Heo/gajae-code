@@ -237,6 +237,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		onUpdate?: AgentToolUpdateCallback,
 		_ctx?: AgentToolContext,
 	): Promise<AgentToolResult<EvalToolDetails | undefined>> {
+		if (this.session?.filesystemRoot) {
+			throw new ToolError("Eval is unavailable in a confined session because its backends are not sandboxed.");
+		}
 		if (this.session && bashRestrictionBlocksEval(this.session)) {
 			throw new ToolError("Eval is unavailable while this session's bash allowlist or read-only profile is active.");
 		}
@@ -892,61 +895,72 @@ function formatCellOutputLines(
 	return { lines: outputLines, hiddenCount };
 }
 
+function createEvalArgCellsComponent(
+	args: EvalRenderArgs,
+	options: RenderResultOptions,
+	uiTheme: Theme,
+	status: "pending" | "complete" | undefined,
+): Component {
+	const cells = getRenderCells(args);
+
+	if (cells.length === 0) {
+		const promptSym = uiTheme.fg("accent", ">>>");
+		const text = formatTitle(`${promptSym} …`, uiTheme);
+		return new Text(text, 0, 0);
+	}
+
+	let cached: { key: string; width: number; result: string[] } | undefined;
+
+	return {
+		render: (width: number): string[] => {
+			const key = `${options.expanded}|${cells.map(c => `${c.language}:${c.title ?? ""}:${c.code.length}`).join("|")}`;
+			if (cached && cached.key === key && cached.width === width) {
+				return cached.result;
+			}
+
+			const lines: string[] = [];
+			for (let i = 0; i < cells.length; i++) {
+				const cell = cells[i];
+				const cellLines = renderCodeCell(
+					{
+						code: cell.code,
+						language: languageForHighlighter(cell.language),
+						index: i,
+						total: cells.length,
+						title: cell.title,
+						status,
+						width,
+						codeMaxLines: EVAL_DEFAULT_PREVIEW_LINES,
+						expanded: options.expanded,
+					},
+					uiTheme,
+				);
+				lines.push(...cellLines);
+				if (i < cells.length - 1) {
+					lines.push("");
+				}
+			}
+			cached = { key, width, result: lines };
+			return lines;
+		},
+		invalidate: () => {
+			cached = undefined;
+		},
+	};
+}
+
 export const evalToolRenderer = {
-	renderCall(args: EvalRenderArgs, _options: RenderResultOptions, uiTheme: Theme): Component {
-		const cells = getRenderCells(args);
-
-		if (cells.length === 0) {
-			const promptSym = uiTheme.fg("accent", ">>>");
-			const text = formatTitle(`${promptSym} …`, uiTheme);
-			return new Text(text, 0, 0);
-		}
-
-		let cached: { key: string; width: number; result: string[] } | undefined;
-
-		return {
-			render: (width: number): string[] => {
-				const key = cells.map(c => `${c.language}:${c.title ?? ""}:${c.code.length}`).join("|");
-				if (cached && cached.key === key && cached.width === width) {
-					return cached.result;
-				}
-
-				const lines: string[] = [];
-				for (let i = 0; i < cells.length; i++) {
-					const cell = cells[i];
-					const cellLines = renderCodeCell(
-						{
-							code: cell.code,
-							language: languageForHighlighter(cell.language),
-							index: i,
-							total: cells.length,
-							title: cell.title,
-							status: "pending",
-							width,
-							codeMaxLines: EVAL_DEFAULT_PREVIEW_LINES,
-							expanded: true,
-						},
-						uiTheme,
-					);
-					lines.push(...cellLines);
-					if (i < cells.length - 1) {
-						lines.push("");
-					}
-				}
-				cached = { key, width, result: lines };
-				return lines;
-			},
-			invalidate: () => {
-				cached = undefined;
-			},
-		};
+	renderCall(args: EvalRenderArgs, options: RenderResultOptions, uiTheme: Theme): Component {
+		// A settled call rendered from the failure-envelope path carries no
+		// pending status icon; the error line below owns the failure state.
+		return createEvalArgCellsComponent(args, options, uiTheme, options.isPartial === false ? undefined : "pending");
 	},
 
 	renderResult(
 		result: { content: Array<{ type: string; text?: string }>; details?: EvalToolDetails },
 		options: RenderResultOptions & { renderContext?: EvalRenderContext },
 		uiTheme: Theme,
-		_args?: EvalRenderArgs,
+		args?: EvalRenderArgs,
 	): Component {
 		const details = result.details;
 
@@ -992,12 +1006,13 @@ export const evalToolRenderer = {
 						const cell = cellResults[i];
 						const statusLines = renderStatusEvents(cell.statusEvents ?? [], uiTheme, expanded);
 						const outputContent = formatCellOutputLines(cell, expanded, previewLines, uiTheme, width);
-						const outputLines = [...outputContent.lines];
+						const outputLines: string[] = [];
 						if (!expanded && outputContent.hiddenCount > 0) {
 							outputLines.push(
-								uiTheme.fg("dim", `… ${outputContent.hiddenCount} more lines (ctrl+o to expand)`),
+								uiTheme.fg("dim", `… ${outputContent.hiddenCount} earlier lines (ctrl+o to expand)`),
 							);
 						}
+						outputLines.push(...outputContent.lines);
 						if (statusLines.length > 0) {
 							if (outputLines.length > 0) {
 								outputLines.push(uiTheme.fg("dim", "Status"));
@@ -1063,6 +1078,9 @@ export const evalToolRenderer = {
 
 		if (!combinedOutput && statusLines.length === 0) {
 			const lines = [timeoutLine, noticeLine, warningLine].filter(Boolean) as string[];
+			if (lines.length === 0 && getRenderCells(args).length > 0) {
+				return createEvalArgCellsComponent(args ?? {}, options, uiTheme, "complete");
+			}
 			return new Text(lines.join("\n"), 0, 0);
 		}
 
@@ -1145,5 +1163,6 @@ export const evalToolRenderer = {
 		};
 	},
 	mergeCallAndResult: true,
+	supportsSettledCall: true,
 	inline: true,
 };

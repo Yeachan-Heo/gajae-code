@@ -30,6 +30,7 @@ import type {
 	CapabilityResult,
 	LoadContext,
 	LoadOptions,
+	LoadResultRefusal,
 	Provider,
 	ProviderInfo,
 	SourceMeta,
@@ -282,6 +283,7 @@ async function loadImpl<T>(
 ): Promise<CapabilityResult<T>> {
 	const allItems: Array<T & { _source: SourceMeta; _shadowed?: boolean }> = [];
 	const allWarnings: string[] = [];
+	const allRefusals: LoadResultRefusal[] = [];
 	const contributingProviders: string[] = [];
 	const disabledExtensionIds = options.includeDisabled
 		? new Set<string>()
@@ -321,6 +323,9 @@ async function loadImpl<T>(
 		if (result.warnings) {
 			allWarnings.push(...result.warnings.map(w => `[${provider.displayName}] ${w}`));
 		}
+		if (result.refusals) {
+			allRefusals.push(...result.refusals);
+		}
 
 		let contributedItemCount = 0;
 		for (const item of result.items) {
@@ -329,6 +334,7 @@ async function loadImpl<T>(
 				allWarnings.push(`[${provider.displayName}] Item missing _source metadata, skipping`);
 				continue;
 			}
+			if (options.excludeProjectLevel && itemWithSource._source.level === "project") continue;
 
 			const extensionId = capability.toExtensionId?.(itemWithSource);
 			if (extensionId && disabledExtensionIds.has(extensionId)) {
@@ -381,6 +387,7 @@ async function loadImpl<T>(
 		items: deduped,
 		all: allItems,
 		warnings: allWarnings,
+		refusals: allRefusals,
 		providers: contributingProviders,
 	};
 }
@@ -441,7 +448,7 @@ export async function loadCapability<T>(capabilityId: string, options: LoadOptio
 		profileAuthority,
 		repoRoot,
 		isolatedHome: false,
-		settings: ordinaryOptions.settings,
+		settings: activeSettings,
 		allowExternalUserSkillSymlinks: resolveExternalUserSkillSymlinkTrust(activeSettings),
 		bypassCache: ordinaryOptions.bypassCache,
 	};

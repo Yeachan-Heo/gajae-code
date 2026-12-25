@@ -94,6 +94,16 @@ const PROVIDER_META: Record<SearchProviderId, ProviderMeta> = {
 		load: async () => new (await import("./providers/specstream")).SpecStreamProvider(),
 	},
 	sofya: { id: "sofya", label: "Sofya", load: async () => new (await import("./providers/sofya")).SofyaProvider() },
+	contextdev: {
+		id: "contextdev",
+		label: "Context.dev",
+		load: async () => new (await import("./providers/contextdev")).ContextDevProvider(),
+	},
+	tinyfish: {
+		id: "tinyfish",
+		label: "TinyFish",
+		load: async () => new (await import("./providers/tinyfish")).TinyFishProvider(),
+	},
 	duckduckgo: {
 		id: "duckduckgo",
 		label: "DuckDuckGo",
@@ -148,6 +158,8 @@ export const SEARCH_PROVIDER_ORDER: SearchProviderId[] = [
 	"keenable",
 	"specstream",
 	"sofya",
+	"contextdev",
+	"tinyfish",
 ];
 
 const MODEL_PROVIDER_TO_SEARCH: Record<string, SearchProviderId> = {

@@ -68,6 +68,44 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		expect(output).toContain("«redacted");
 	});
 
+	it("redacts unterminated multiline credentials before egress", () => {
+		for (const input of [
+			'password="first-secret\nsecret-continuation',
+			'database: sqlite\npassword="first-secret\nsecret-continuation',
+		]) {
+			const verdict = sanitizeExternalCrashV1(input);
+			expect(verdict.ok).toBe(true);
+			if (verdict.ok) {
+				expect(verdict.value).not.toContain("secret-continuation");
+				expect(verdict.value).toContain("«redacted»");
+			}
+		}
+	});
+
+	it("redacts closed multiline credentials followed by concatenation before egress", () => {
+		for (const input of [
+			"database: sqlite\npassword=`first-secret\nsecret-continuation` + suffix",
+			'database: sqlite\npassword="first-secret\nsecret-continuation" + suffix',
+		]) {
+			const verdict = sanitizeExternalCrashV1(input);
+			expect(verdict.ok).toBe(true);
+			if (verdict.ok) {
+				expect(verdict.value).not.toContain("secret-continuation");
+				expect(verdict.value).toContain("«redacted»");
+				expect(verdict.value).toContain("+ suffix");
+			}
+		}
+	});
+
+	it("masks a multiline object credential without retaining its value-bearing first line", () => {
+		const verdict = sanitizeExternalCrashV1('password={ note: "opaque-value-xyz", nested: {\n  enabled: true\n}}');
+		expect(verdict.ok).toBe(true);
+		if (verdict.ok) {
+			expect(verdict.value).not.toContain("opaque-value-xyz");
+			expect(verdict.value).toContain("«redacted»");
+		}
+	});
+
 	it("refuses rather than guessing when an opaque inline payload survives", () => {
 		// A `data:` URI has no origin to reduce to, so no rule can vouch for it and
 		// the scanner refuses instead of shipping an unreviewed base64 blob.
@@ -151,6 +189,38 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		// The surrounding diagnostic text survives.
 		expect(output).toContain("registry auth");
 		expect(output).toContain("inference");
+	});
+
+	it("redacts a closing quote on a nested credential assignment line", () => {
+		const output = sanitized("password: \"first\napi_key='nested' QWERTYopaqueTAIL\"");
+		for (const secret of ["first", "nested", "QWERTYopaqueTAIL"]) {
+			expect(output).not.toContain(secret);
+		}
+		expect(output).toContain("«redacted»");
+	});
+
+	it("keeps opaque credential tails redacted after a benign status line", () => {
+		const output = sanitized('password="first-line\nstatus: ok\nQWERTYuiopASDFGHJklZXCVBNM');
+		expect(output).not.toContain("first-line");
+		expect(output).not.toContain("QWERTYuiopASDFGHJklZXCVBNM");
+		expect(output).toContain("«redacted»");
+	});
+
+	it("keeps opaque generic-field continuations redacted in unterminated credentials", () => {
+		const output = sanitized('password="first-line\nDiagnostic: opaque-secret');
+		expect(output).not.toContain("first-line");
+		expect(output).not.toContain("opaque-secret");
+		expect(output).toContain("«redacted»");
+	});
+
+	it("does not resume unterminated credentials at Error-like or status-like lines", () => {
+		for (const input of ['password="first\nTypeError: opaque-secret', 'password="first\nstatus: 12345678']) {
+			const output = sanitized(input);
+			expect(output).not.toContain("first");
+			expect(output).not.toContain("opaque-secret");
+			expect(output).not.toContain("12345678");
+			expect(output).toContain("«redacted»");
+		}
 	});
 
 	it("keeps prefix lookalikes that are too short to be tokens", () => {

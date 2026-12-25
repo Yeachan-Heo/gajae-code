@@ -264,6 +264,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 			if (replacementPayload !== undefined) {
 				commandInput = replacementPayload as typeof commandInput;
 			}
+			options?.onPayloadObserved?.(commandInput, model, options?.attemptScope, options?.signal);
 
 			const host = `bedrock-runtime.${region}.amazonaws.com`;
 			const url = `https://${host}/model/${encodeURIComponent(model.id)}/converse-stream`;
@@ -969,6 +970,7 @@ function buildAdditionalModelRequestFields(
 		high: 16384,
 		xhigh: 32768,
 		max: 32768,
+		persistent: 32768,
 	};
 	const budget = options.thinkingBudgets?.[level] ?? defaultBudgets[level];
 

@@ -11,6 +11,7 @@
 import type {
 	AgentFailureDiagnostic,
 	AgentMessage,
+	AgentTool,
 	AgentToolResult,
 	AgentToolUpdateCallback,
 	RunSettlementProof,
@@ -527,7 +528,7 @@ export interface ExtensionContext {
 	/** The in-session active-profile marker; sole source of logical current state. */
 	getActiveModelProfile?(): string | undefined;
 	/** Run a control-surface mutation inside the session admission boundary. */
-	withSdkControlMutation?<T>(body: () => Promise<T>): Promise<T>;
+	withSdkControlMutation?<T>(body: () => Promise<T>, options?: { signal?: AbortSignal }): Promise<T>;
 	cycleThinkingLevel(): Promise<ThinkingLevel | undefined>;
 	setQueueMode(kind: "steering" | "follow_up" | "tool_interrupt", mode: unknown): boolean;
 	getSkillState(): unknown;
@@ -582,6 +583,11 @@ export interface ExtensionContext {
 	): void;
 	/** Install a client bridge backed by a live SDK reverse provider lease. */
 	setSdkClientBridge?(bridge: ClientBridge | undefined): void;
+	/** Install or clear SDK host-owned tools backed by a live host_tools provider lease. */
+	setSdkHostTools?(
+		tools: readonly AgentTool[] | undefined,
+		options?: { isCurrent?: () => boolean },
+	): void | Promise<void>;
 	/** Names of session SDK seams actually installed by the active runtime. */
 	sdkBindings?(): readonly string[];
 
@@ -1423,6 +1429,14 @@ export interface ExtensionAPI {
 		thinkingLevel?: ThinkingLevel,
 	): Promise<boolean>;
 
+	/** Bind a startup default model for this session without persisting a user selection. */
+	bindStartupModelForControl(
+		model: Model,
+		expectedSessionId?: string,
+		thinkingLevel?: ThinkingLevel,
+		options?: { signal?: AbortSignal; deadline?: number },
+	): Promise<boolean>;
+
 	/** Fetch provider usage through the session's canonical provider resolution. */
 	fetchUsageReportsForControl(): Promise<UsageReport[] | null>;
 
@@ -1643,6 +1657,13 @@ export type SetModelTemporaryForControlHandler = (
 	thinkingLevel?: ThinkingLevel,
 ) => Promise<boolean>;
 
+export type BindStartupModelForControlHandler = (
+	model: Model,
+	expectedSessionId?: string,
+	thinkingLevel?: ThinkingLevel,
+	options?: { signal?: AbortSignal; deadline?: number },
+) => Promise<boolean>;
+
 /** Result of activating a model profile as the global default from a control surface. */
 export interface DefaultModelProfileActivationResult {
 	changed: boolean;
@@ -1688,6 +1709,7 @@ export interface ExtensionActions {
 	setThinkingLevelForControl: SetThinkingLevelForControlHandler;
 	setThinkingVisibilityForControl: SetThinkingVisibilityForControlHandler;
 	setModelTemporaryForControl: SetModelTemporaryForControlHandler;
+	bindStartupModelForControl?: BindStartupModelForControlHandler;
 	fetchUsageReportsForControl: FetchUsageReportsForControlHandler;
 	getThinkingScopeForControl: GetThinkingScopeForControlHandler;
 	getSessionName: () => string | undefined;
@@ -1739,7 +1761,7 @@ export interface ExtensionContextActions {
 		},
 	) => Promise<DefaultModelProfileActivationResult>;
 	getActiveModelProfile?: () => string | undefined;
-	withSdkControlMutation?: <T>(body: () => Promise<T>) => Promise<T>;
+	withSdkControlMutation?: <T>(body: () => Promise<T>, options?: { signal?: AbortSignal }) => Promise<T>;
 	cycleThinkingLevel?: () => Promise<ThinkingLevel | undefined>;
 	setQueueMode?: (kind: "steering" | "follow_up" | "tool_interrupt", mode: unknown) => boolean;
 	getSkillState?: () => unknown;
@@ -1772,6 +1794,10 @@ export interface ExtensionContextActions {
 			| undefined,
 	) => void;
 	setSdkClientBridge?: (bridge: ClientBridge | undefined) => void;
+	setSdkHostTools?: (
+		tools: readonly AgentTool[] | undefined,
+		options?: { isCurrent?: () => boolean },
+	) => void | Promise<void>;
 	sdkControl?: (operation: string, input: Record<string, unknown>) => unknown | Promise<unknown>;
 	getSdkClientControlOperations?: () => readonly string[];
 	invokeSkill?: (

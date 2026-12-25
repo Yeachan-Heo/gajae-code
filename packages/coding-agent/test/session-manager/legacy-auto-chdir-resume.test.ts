@@ -3,31 +3,50 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { YAML } from "bun";
-import { safeRm } from "../../../../scripts/safe-cleanup";
+import { registerOwnedDeletionRoot, safeRm } from "../../../../scripts/safe-cleanup";
 import { parseArgs } from "../../src/cli/args";
 import { Settings } from "../../src/config/settings";
 import { createSessionManager } from "../../src/main";
 import { SessionManager } from "../../src/session/session-manager";
 
-const roots: string[] = [];
+const roots: Array<{ path: string; forgetGrant: () => void }> = [];
 const originalTmux = process.env.TMUX;
 const originalTmuxPane = process.env.TMUX_PANE;
 
+async function createOwnedRoot(prefix: string): Promise<string> {
+	const root = path.join(os.tmpdir(), `${prefix}${crypto.randomUUID()}`);
+	const forgetGrant = registerOwnedDeletionRoot(root);
+	try {
+		await fs.mkdir(root);
+	} catch (error) {
+		forgetGrant();
+		throw error;
+	}
+	roots.push({ path: root, forgetGrant });
+	return root;
+}
+
 afterEach(async () => {
 	vi.restoreAllMocks();
-	for (const root of roots.splice(0)) {
-		await safeRm(root, { recursive: true, force: true });
+	try {
+		for (const { path: root, forgetGrant } of roots.splice(0)) {
+			try {
+				await safeRm(root, { recursive: true, force: true });
+			} finally {
+				forgetGrant();
+			}
+		}
+	} finally {
+		if (originalTmux === undefined) delete process.env.TMUX;
+		else process.env.TMUX = originalTmux;
+		if (originalTmuxPane === undefined) delete process.env.TMUX_PANE;
+		else process.env.TMUX_PANE = originalTmuxPane;
 	}
-	if (originalTmux === undefined) delete process.env.TMUX;
-	else process.env.TMUX = originalTmux;
-	if (originalTmuxPane === undefined) delete process.env.TMUX_PANE;
-	else process.env.TMUX_PANE = originalTmuxPane;
 });
 
 describe("legacy auto-chdir workspace resume discovery", () => {
 	it("lists and continues sessions from the former default workspace when requested", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-legacy-scope-"));
-		roots.push(root);
+		const root = await createOwnedRoot("gjc-legacy-scope-");
 		const home = path.join(root, "home");
 		const legacyWorkspace = path.join(home, "tmp");
 		const workspace = path.join(home, ".gjc", "workspace");
@@ -64,6 +83,7 @@ describe("legacy auto-chdir workspace resume discovery", () => {
 			undefined,
 			undefined,
 			undefined,
+			false,
 			[legacyWorkspace],
 		);
 		try {
@@ -75,8 +95,7 @@ describe("legacy auto-chdir workspace resume discovery", () => {
 	});
 
 	it("continues a legacy workspace with that workspace's migration and memory policy", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-legacy-policy-"));
-		roots.push(root);
+		const root = await createOwnedRoot("gjc-legacy-policy-");
 		const home = path.join(root, "home");
 		const legacyWorkspace = path.join(home, "tmp");
 		const workspace = path.join(home, ".gjc", "workspace");
