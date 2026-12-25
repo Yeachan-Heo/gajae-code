@@ -14,6 +14,7 @@ import {
 	MAX_RETAINED_TERMINAL_KEY_TOMBSTONES,
 } from "../src/sdk/protocol/terminal-abort-contract";
 import { SdkSideConversationError } from "../src/sdk/side-conversation";
+import { QueuedSubmissionUncertainError } from "../src/session/internal/prompt-ingress-refusal";
 
 const methodByOperation: Record<string, string> = {
 	"turn.prompt": "prompt",
@@ -899,6 +900,57 @@ test("preserves typed registry errors and maps unknown failures to internal", as
 	expect(conflict.error).toEqual({
 		code: "client_ref_conflict",
 		message: "clientRef is already bound to different steer text.",
+	});
+});
+
+test("preserves a pre-admission refusal marker through the host control protocol", async () => {
+	const prompt = OPERATIONS.find(row => row.sdkId === "turn.prompt")!;
+	const marked = await dispatchControl(
+		{
+			prompt: () => {
+				throw Object.assign(new Error("Cannot start a turn while restart is in progress."), {
+					code: "busy",
+					admitted: false,
+				});
+			},
+		} as unknown as ControlSurface,
+		prompt,
+		request(prompt),
+	);
+	expect(marked).toMatchObject({
+		ok: false,
+		error: { code: "busy", message: "Cannot start a turn while restart is in progress.", admitted: false },
+	});
+	const unmarked = await dispatchControl(
+		{
+			prompt: () => {
+				throw Object.assign(new Error("Session maintenance is running."), { code: "busy" });
+			},
+		} as unknown as ControlSurface,
+		prompt,
+		request(prompt),
+	);
+	expect(unmarked).toMatchObject({ ok: false, error: { code: "busy" } });
+	expect(unmarked.error).not.toHaveProperty("admitted");
+});
+
+test("preserves an uncertain queued steer refusal through the host control protocol", async () => {
+	const steer = OPERATIONS.find(row => row.sdkId === "turn.steer")!;
+	const response = await dispatchControl(
+		{
+			steer: () => {
+				throw new QueuedSubmissionUncertainError(new Error("post-enqueue refusal"));
+			},
+		} as unknown as ControlSurface,
+		steer,
+		request(steer),
+	);
+	expect(response).toMatchObject({
+		ok: false,
+		error: {
+			code: "delivery_uncertain",
+			message: "The session changed after this message was queued. Check the conversation before sending it again.",
+		},
 	});
 });
 

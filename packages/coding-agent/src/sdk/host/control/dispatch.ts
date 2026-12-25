@@ -52,6 +52,8 @@ export interface ControlError {
 	details?: ControlValue;
 	/** The process that holds the session, on a `live_session` refusal (as the broker reports it). */
 	holder?: SessionOwnerHolderSummary;
+	/** Present as false when a refusal was decided before the submission was admitted. */
+	admitted?: false;
 }
 
 export interface ControlResponse {
@@ -134,6 +136,7 @@ function failure(
 	message: string,
 	currentRevision?: string,
 	details?: ControlValue,
+	admitted?: false,
 ): ControlResponse {
 	return {
 		id,
@@ -143,6 +146,7 @@ function failure(
 			message,
 			...(currentRevision === undefined ? {} : { currentRevision }),
 			...(details === undefined ? {} : { details }),
+			...(admitted === false ? { admitted: false } : {}),
 		},
 	};
 }
@@ -565,9 +569,16 @@ function errorResponse(id: string, row: Operation, error: unknown): ControlRespo
 			return failure(id, error.code, error.message);
 		return failure(id, "internal", "Control operation failed.");
 	}
-	const candidate = error as { code?: unknown; message?: unknown; recovery?: unknown; handoffDocument?: unknown };
+	const candidate = error as {
+		code?: unknown;
+		message?: unknown;
+		recovery?: unknown;
+		handoffDocument?: unknown;
+		admitted?: unknown;
+	};
 	const code = typeof candidate?.code === "string" ? candidate.code : undefined;
 	const message = typeof candidate?.message === "string" ? candidate.message : "Control operation failed.";
+	const admitted = candidate?.admitted === false ? (false as const) : undefined;
 	// A failed session.handoff is non-destructive and retains the generated
 	// document; surface it on the control protocol so external SDK/ACP/daemon
 	// clients can copy/retry it, mirroring the in-process seams and TUI.
@@ -575,7 +586,7 @@ function errorResponse(id: string, row: Operation, error: unknown): ControlRespo
 		row.sdkId === "session.handoff" && typeof candidate?.handoffDocument === "string"
 			? ({ handoffDocument: candidate.handoffDocument } as ControlValue)
 			: undefined;
-	if (error instanceof BusyError) return failure(id, "busy", message, undefined, details);
+	if (error instanceof BusyError) return failure(id, "busy", message, undefined, details, admitted);
 	// Under enforce a turn (or a later write) on a session another process now holds is refused
 	// with `SessionHeldError`. Remote clients get the broker's `live_session` outcome for a held
 	// session, with the same holder summary, not an opaque `internal`.
@@ -584,7 +595,12 @@ function errorResponse(id: string, row: Operation, error: unknown): ControlRespo
 		return {
 			id,
 			ok: false,
-			error: { code: "live_session", message: error.operatorMessage, ...(holder ? { holder } : {}) },
+			error: {
+				code: "live_session",
+				message: error.operatorMessage,
+				...(holder ? { holder } : {}),
+				...(admitted === false ? { admitted: false } : {}),
+			},
 		};
 	}
 	if (code === "default_model_selection_recovery" && row.errorCodes.includes(code)) {
@@ -592,23 +608,31 @@ function errorResponse(id: string, row: Operation, error: unknown): ControlRespo
 			message: DEFAULT_MODEL_SELECTION_RECOVERY_MESSAGE,
 			rollback: { disposition: "unknown" as const, failures: [] },
 		};
-		return failure(id, code, DEFAULT_MODEL_SELECTION_RECOVERY_MESSAGE, undefined, recovery);
+		return failure(id, code, DEFAULT_MODEL_SELECTION_RECOVERY_MESSAGE, undefined, recovery, admitted);
 	}
 	// The missing-model preflight message carries local onboarding guidance
 	// (providers, commands, env vars, setup paths); publish the fixed safe text
 	// instead so the client still learns the actual, actionable state.
 	if (code === MODEL_NOT_SELECTED_CODE && row.errorCodes.includes(code))
-		return failure(id, code, MODEL_NOT_SELECTED_PUBLIC_MESSAGE);
+		return failure(id, code, MODEL_NOT_SELECTED_PUBLIC_MESSAGE, undefined, undefined, admitted);
 	if (code && (row.errorCodes.includes(code) || SHARED_ERROR_CODES.has(code)))
-		return failure(id, code, message, undefined, details);
-	if (code === "resource_gone" || /not found|gone/i.test(message)) return failure(id, "resource_gone", message);
-	if (code === "unknown_gate") return failure(id, "resource_gone", message);
+		return failure(id, code, message, undefined, details, admitted);
+	if (code === "resource_gone" || /not found|gone/i.test(message))
+		return failure(id, "resource_gone", message, undefined, undefined, admitted);
+	if (code === "unknown_gate") return failure(id, "resource_gone", message, undefined, undefined, admitted);
 	if (code === "invalid_input" || /invalid input/i.test(message))
-		return failure(id, "invalid_input", message, undefined, details);
+		return failure(id, "invalid_input", message, undefined, details, admitted);
 	// Operator messages are fixed, path-free text that names the recovery (for example a
 	// transcript another process changed), so they replace the opaque fallback text
 	// while the code stays `internal`.
-	return failure(id, "internal", findOperatorMessage(error) ?? "Control operation failed.", undefined, details);
+	return failure(
+		id,
+		"internal",
+		findOperatorMessage(error) ?? "Control operation failed.",
+		undefined,
+		details,
+		admitted,
+	);
 }
 
 async function execute(surface: ControlSurface, row: Operation, request: ControlRequest): Promise<ControlResponse> {

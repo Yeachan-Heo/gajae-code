@@ -76,6 +76,7 @@ import {
 import type { AgentSessionEvent, QueuedRunStartFailure } from "../../session/agent-session";
 import type { BtwTextExchange } from "../../session/btw-contract";
 import type { ClientBridge } from "../../session/client-bridge";
+import { isQueuedSubmissionUncertainError } from "../../session/internal/prompt-ingress-refusal";
 import {
 	createSessionWorkLease,
 	type SessionWorkLease,
@@ -2970,9 +2971,13 @@ function sdkControlSurface(
 			// the promotion or removal hook fires.
 			if (!dispatched) {
 				admission.abandon();
+				const status = isQueuedSubmissionUncertainError(error) ? "uncertain" : "rejected";
+				const settled = await skillRecon
+					.settleSteer(normalizedClientRef, status, error)
+					.catch(() => skillRecon.lookupSteer?.(normalizedClientRef) ?? reservation.result);
 				return {
 					sessionId: ctx.sessionManager.getSessionId(),
-					...(await skillRecon.settleSteer(normalizedClientRef, "rejected", error)),
+					...settled,
 				};
 			}
 			// A delivered steer must not be recorded as rejected, which would invite
