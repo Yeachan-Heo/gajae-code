@@ -643,17 +643,23 @@ function mergeDynamicModel<TApi extends Api>(existingModel: Model<TApi>, dynamic
 	// `openai-completions` and 401 with `not supported for format oa-compat`
 	// (issue #489). Keep the existing api, and only take the dynamic baseUrl
 	// when the api matches (same transport, same URL shape).
-	const baseUrl = existingModel.api === dynamicModel.api ? dynamicModel.baseUrl : existingModel.baseUrl;
+	// Explicitly advertised live capabilities own transport/reasoning metadata; the
+	// static catalog otherwise remains authoritative for transport.
+	const preferDynamicCapabilities =
+		dynamicModel.provider === "github-copilot" && dynamicModel.advertisedCapabilities === true;
+	const api = preferDynamicCapabilities ? dynamicModel.api : existingModel.api;
+	const baseUrl = api === dynamicModel.api ? dynamicModel.baseUrl : existingModel.baseUrl;
 	const merged = enrichModelThinking({
 		...existingModel,
 		...dynamicModel,
-		api: existingModel.api,
+		api,
 		baseUrl,
 		name: sanitizeModelDisplayName(
 			preferDiscoveryName(dynamicModel.name, existingModel.name, dynamicModel.id),
 			dynamicModel.id,
 		),
-		reasoning: existingModel.reasoning || dynamicModel.reasoning,
+		reasoning: preferDynamicCapabilities ? dynamicModel.reasoning : existingModel.reasoning || dynamicModel.reasoning,
+		thinking: preferDynamicCapabilities ? dynamicModel.thinking : (dynamicModel.thinking ?? existingModel.thinking),
 		input: supportsImage ? ["text", "image"] : ["text"],
 		cost: {
 			input: preferDiscoveryCost(dynamicModel.cost.input, existingModel.cost.input),
@@ -668,7 +674,7 @@ function mergeDynamicModel<TApi extends Api>(existingModel: Model<TApi>, dynamic
 			? existingModel.maxTokens
 			: preferDiscoveryLimit(dynamicModel.maxTokens, existingModel.maxTokens),
 		headers: dynamicModel.headers ? { ...existingModel.headers, ...dynamicModel.headers } : existingModel.headers,
-		compat: dynamicModel.compat ?? existingModel.compat,
+		compat: preferDynamicCapabilities ? dynamicModel.compat : (dynamicModel.compat ?? existingModel.compat),
 		contextPromotionTarget: dynamicModel.contextPromotionTarget ?? existingModel.contextPromotionTarget,
 	});
 	const policyModels = [merged as Model<Api>];

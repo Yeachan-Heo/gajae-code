@@ -87,6 +87,7 @@ const ModelThinkingSchema = z.object({
 	mode: ThinkingControlModeSchema,
 	defaultLevel: EffortSchema.optional(),
 	levels: z.array(EffortSchema).optional(),
+	supportsOff: z.boolean().optional(),
 });
 
 const RequestTransformSchema = z

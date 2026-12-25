@@ -3,7 +3,8 @@ import { Effort } from "../src/model-thinking";
 import { getBundledModel } from "../src/models";
 import { streamAnthropic } from "../src/providers/anthropic";
 import { streamOpenAIResponses } from "../src/providers/openai-responses";
-import type { Context, Model } from "../src/types";
+import { streamSimple } from "../src/stream";
+import type { Context, Model, SimpleStreamOptions } from "../src/types";
 import { createAbortedSignal } from "./helpers";
 
 const testContext: Context = {
@@ -34,7 +35,48 @@ function captureAnthropicPayload(model: Model<"anthropic-messages">): Promise<un
 	return promise;
 }
 
+async function captureSimplePayload(
+	modelId: string,
+	options: Pick<SimpleStreamOptions, "reasoning" | "disableReasoning">,
+) {
+	const model = getBundledModel("github-copilot", modelId);
+	let payload: unknown;
+	await streamSimple(model, testContext, {
+		...options,
+		apiKey: "ghu_test_copilot_token",
+		signal: createAbortedSignal(),
+		onPayload: body => {
+			payload = body;
+		},
+	}).result();
+	expect(payload).toMatchObject({ model: modelId });
+	return payload;
+}
+
 describe("GitHub Copilot reasoning request construction", () => {
+	for (const modelId of ["gpt-6-luna", "grok-4.7"]) {
+		it(`sends high effort through streamSimple for ${modelId}`, async () => {
+			const payload = await captureSimplePayload(modelId, { reasoning: Effort.High });
+			expect(payload).toMatchObject({ reasoning: { effort: "high" } });
+		});
+	}
+
+	it("sends none when reasoning is explicitly disabled for GPT-6 Luna", async () => {
+		const payload = await captureSimplePayload("gpt-6-luna", { disableReasoning: true });
+		expect(payload).toMatchObject({ reasoning: { effort: "none" } });
+	});
+
+	it("does not send unsupported none effort for Grok 4.7", async () => {
+		const payload = await captureSimplePayload("grok-4.7", { disableReasoning: true });
+		expect(payload).not.toHaveProperty("reasoning.effort", "none");
+		expect(payload).not.toHaveProperty("reasoning_effort", "none");
+	});
+
+	it("sends adaptive thinking and high effort through streamSimple for Claude Fable 5.1", async () => {
+		const payload = await captureSimplePayload("claude-fable-5.1", { reasoning: Effort.High });
+		expect(payload).toMatchObject({ thinking: { type: "adaptive" }, output_config: { effort: "high" } });
+	});
+
 	it("keeps reasoning controls for GPT-5.4 responses requests", async () => {
 		const model = getBundledModel("github-copilot", "gpt-5.4") as Model<"openai-responses">;
 		const payload = (await captureResponsesPayload(model)) as {

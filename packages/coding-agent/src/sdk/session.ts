@@ -6456,6 +6456,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					? { messages: options.forkContextSeed.agentMessages }
 					: {}),
 			},
+			disableReasoning: thinkingLevel === ThinkingLevel.Off,
 			convertToLlm: convertToLlmFinal,
 			onPayload,
 			onResponse,

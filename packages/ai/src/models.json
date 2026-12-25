@@ -16209,13 +16209,8 @@
       "reasoning": true
     },
     "claude-fable-5.1": {
-      "api": "openai-completions",
+      "api": "anthropic-messages",
       "baseUrl": "https://api.githubcopilot.com",
-      "compat": {
-        "supportsDeveloperRole": false,
-        "supportsReasoningEffort": false,
-        "supportsStore": false
-      },
       "contextWindow": 1000000,
       "cost": {
         "cacheRead": 0.25,
@@ -16234,7 +16229,20 @@
       "maxTokens": 128000,
       "name": "Anthropic Fable 5.1",
       "provider": "github-copilot",
-      "reasoning": true
+      "reasoning": true,
+      "thinking": {
+        "mode": "anthropic-adaptive",
+        "minLevel": "low",
+        "maxLevel": "max",
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "supportsOff": false
+      }
     },
     "claude-fable-5.2": {
       "api": "openai-completions",
@@ -17369,11 +17377,11 @@
       }
     },
     "gpt-6-astra": {
-      "api": "openai-completions",
+      "api": "openai-responses",
       "baseUrl": "https://api.githubcopilot.com",
       "compat": {
         "supportsDeveloperRole": false,
-        "supportsReasoningEffort": false,
+        "supportsReasoningEffort": true,
         "supportsStore": false,
         "supportsUltrafastTier": true
       },
@@ -17395,14 +17403,27 @@
       "maxTokens": 128000,
       "name": "GPT-6 Astra",
       "provider": "github-copilot",
-      "reasoning": true
+      "reasoning": true,
+      "thinking": {
+        "mode": "effort",
+        "minLevel": "low",
+        "maxLevel": "max",
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "supportsOff": false
+      }
     },
     "gpt-6-luna": {
-      "api": "openai-completions",
+      "api": "openai-responses",
       "baseUrl": "https://api.githubcopilot.com",
       "compat": {
         "supportsDeveloperRole": false,
-        "supportsReasoningEffort": false,
+        "supportsReasoningEffort": true,
         "supportsStore": false
       },
       "contextWindow": 1050000,
@@ -17423,14 +17444,27 @@
       "maxTokens": 128000,
       "name": "GPT-6 Luna",
       "provider": "github-copilot",
-      "reasoning": true
+      "reasoning": true,
+      "thinking": {
+        "mode": "effort",
+        "minLevel": "low",
+        "maxLevel": "max",
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "supportsOff": true
+      }
     },
     "gpt-6-sol": {
-      "api": "openai-completions",
+      "api": "openai-responses",
       "baseUrl": "https://api.githubcopilot.com",
       "compat": {
         "supportsDeveloperRole": false,
-        "supportsReasoningEffort": false,
+        "supportsReasoningEffort": true,
         "supportsStore": false
       },
       "contextWindow": 1050000,
@@ -17451,14 +17485,27 @@
       "maxTokens": 128000,
       "name": "GPT-6 Sol",
       "provider": "github-copilot",
-      "reasoning": true
+      "reasoning": true,
+      "thinking": {
+        "mode": "effort",
+        "minLevel": "low",
+        "maxLevel": "max",
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "supportsOff": true
+      }
     },
     "gpt-6.1-sol": {
-      "api": "openai-completions",
+      "api": "openai-responses",
       "baseUrl": "https://api.githubcopilot.com",
       "compat": {
         "supportsDeveloperRole": false,
-        "supportsReasoningEffort": false,
+        "supportsReasoningEffort": true,
         "supportsStore": false,
         "supportsUltrafastTier": true
       },
@@ -17480,14 +17527,27 @@
       "maxTokens": 128000,
       "name": "GPT-6.1 Sol",
       "provider": "github-copilot",
-      "reasoning": true
+      "reasoning": true,
+      "thinking": {
+        "mode": "effort",
+        "minLevel": "low",
+        "maxLevel": "max",
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "supportsOff": false
+      }
     },
     "gpt-6.1-terra": {
-      "api": "openai-completions",
+      "api": "openai-responses",
       "baseUrl": "https://api.githubcopilot.com",
       "compat": {
         "supportsDeveloperRole": false,
-        "supportsReasoningEffort": false,
+        "supportsReasoningEffort": true,
         "supportsStore": false
       },
       "contextWindow": 1050000,
@@ -17508,7 +17568,20 @@
       "maxTokens": 128000,
       "name": "GPT-6.1 Terra",
       "provider": "github-copilot",
-      "reasoning": true
+      "reasoning": true,
+      "thinking": {
+        "mode": "effort",
+        "minLevel": "low",
+        "maxLevel": "max",
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "supportsOff": false
+      }
     },
     "grok-4.5": {
       "api": "openai-completions",
@@ -17567,11 +17640,11 @@
       "reasoning": true
     },
     "grok-4.7": {
-      "api": "openai-completions",
+      "api": "openai-responses",
       "baseUrl": "https://api.githubcopilot.com",
       "compat": {
         "supportsDeveloperRole": false,
-        "supportsReasoningEffort": false,
+        "supportsReasoningEffort": true,
         "supportsStore": false
       },
       "contextWindow": 500000,
@@ -17592,7 +17665,19 @@
       "maxTokens": 128000,
       "name": "Grok 4.7",
       "provider": "github-copilot",
-      "reasoning": true
+      "reasoning": true,
+      "thinking": {
+        "mode": "effort",
+        "minLevel": "low",
+        "maxLevel": "xhigh",
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "supportsOff": false
+      }
     },
     "grok-code-fast-1": {
       "api": "openai-completions",
