@@ -83,6 +83,7 @@ type ModelProfileActivationSession = Pick<
 		getSessionFile?: () => string | undefined;
 		getBranch?: () => readonly ConfiguredModelChainEntryLike[];
 		getModelProfileMaterializationKey?: () => string | undefined;
+		getModelProfileMaterializationTranscriptIdentity?: () => string | undefined;
 	};
 	setModelTemporary?: AgentSession["setModelTemporary"];
 	setActiveModelProfile?: (

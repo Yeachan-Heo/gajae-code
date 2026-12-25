@@ -7,6 +7,7 @@ import {
 	buildDurableModelProfileRoleWritePatch,
 	commitDurableModelProfileOwnership,
 	commitDurableModelProfileOwnershipWithResult,
+	createModelProfileMaterializationReceiptDigest,
 	type DurableModelProfileOwnership,
 	type DurableModelProfileOwnershipStore,
 	InvalidModelProfileOwnershipError,
@@ -691,6 +692,7 @@ describe("model-profile materialization receipt evidence", () => {
 		expect(
 			isInterruptedModelProfileMaterialization({
 				sessionId: "session-a",
+				transcriptIdentity: "/tmp/session-a.jsonl",
 				persistedChain: savedChain,
 				ownership: clearedOwnership,
 				receiptDigest: undefined,
@@ -700,10 +702,59 @@ describe("model-profile materialization receipt evidence", () => {
 		expect(
 			isInterruptedModelProfileMaterialization({
 				sessionId: "session-a",
+				transcriptIdentity: "/tmp/session-a.jsonl",
 				persistedChain: savedChain,
 				ownership: clearedOwnership,
 				receiptDigest: undefined,
 				currentDefaultEntries: ["test/new-head"],
+			}),
+		).toBe(false);
+	});
+
+	it("binds receipt evidence to the source transcript file", () => {
+		const committedDefaultEntries = ["test/new-head", "test/new-fallback"];
+		const input = {
+			sessionId: "session-a",
+			previousChainEntryId: "entry-1",
+			ownershipVersion: clearedOwnership.version,
+			previousChain: savedChain,
+			committedDefaultEntries,
+		};
+		const digest = createModelProfileMaterializationReceiptDigest({
+			...input,
+			transcriptIdentity: "/tmp/session-a.jsonl",
+		});
+		expect(digest).toBeDefined();
+		expect(
+			createModelProfileMaterializationReceiptDigest({
+				...input,
+				transcriptIdentity: "/tmp/session-b.jsonl",
+			}),
+		).not.toBe(digest);
+		expect(
+			createModelProfileMaterializationReceiptDigest({ ...input, transcriptIdentity: undefined }),
+		).toBeUndefined();
+		const written = ledgerValue(receiptPatch({ [defaultKey]: 0 }, digest!));
+		const receiptDigest = readDurableModelProfileMaterializationReceipt(written);
+		expect(receiptDigest).toBeDefined();
+		const evidence = {
+			sessionId: "session-a",
+			persistedChain: savedChain,
+			persistedChainEntryId: "entry-1",
+			ownership: clearedOwnership,
+			receiptDigest,
+			currentDefaultEntries: committedDefaultEntries,
+		};
+		expect(
+			isInterruptedModelProfileMaterialization({
+				...evidence,
+				transcriptIdentity: "/tmp/session-a.jsonl",
+			}),
+		).toBe(true);
+		expect(
+			isInterruptedModelProfileMaterialization({
+				...evidence,
+				transcriptIdentity: "/tmp/session-b.jsonl",
 			}),
 		).toBe(false);
 	});

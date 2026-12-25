@@ -1,11 +1,11 @@
-import { sanitizePromptFailure } from "./prompt-failure";
-import type { TurnResultPage } from "./turn-result";
+import { refusalNotAdmitted, sanitizePromptFailure } from "./prompt-failure";
+import type { TurnResultError, TurnResultPage } from "./turn-result";
 
 type AdmissionKind = "prompt" | "skill";
 type Correlation = { commandId: string; turnId: string };
 type Selector = { commandId?: string; turnId?: string; clientRef?: string };
 type Admission = { kind: AdmissionKind; clientRef: string; correlation: Correlation };
-type RejectedAdmission = Admission & { rejectedAt: number; error: { code: string; message: string } };
+type RejectedAdmission = Admission & { rejectedAt: number; error: TurnResultError };
 
 /** Rejections retained per host; enough for every reservation the active capacity allows. */
 const REJECTED_ADMISSION_CAPACITY = 256;
@@ -74,7 +74,11 @@ export class PreflightAdmissionLedger {
 		this.#rejected.set(key, {
 			...admission,
 			rejectedAt: this.#now(),
-			error: { code: sanitized.code, message: REJECTED_ADMISSION_MESSAGE },
+			error: {
+				code: sanitized.code,
+				message: REJECTED_ADMISSION_MESSAGE,
+				...(refusalNotAdmitted(cause) ? { admitted: false } : {}),
+			},
 		});
 		while (this.#rejected.size > REJECTED_ADMISSION_CAPACITY)
 			this.#rejected.delete(this.#rejected.keys().next().value!);

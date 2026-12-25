@@ -17,6 +17,7 @@ import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { type ConfiguredModelChain, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
+import type { ExtensionFactory } from "../src/extensibility/extensions/types";
 
 const PROVIDER = "materialization-recovery";
 const API = "materialization-recovery-api" as Api;
@@ -32,7 +33,7 @@ let shouldFailModel: (model: Model<Api>) => boolean = () => false;
 const sessions: AgentSession[] = [];
 const targetSessions: AgentSession[] = [];
 
-function registerProvider(target: ModelRegistry): void {
+function testProviderConfig(baseUrl = "http://127.0.0.1:9/v1"): ProviderConfigInput {
 	const models: NonNullable<ProviderConfigInput["models"]> = [
 		["old-head", "Old Head"],
 		["old-fallback", "Old Fallback"],
@@ -47,57 +48,57 @@ function registerProvider(target: ModelRegistry): void {
 		contextWindow: 128_000,
 		maxTokens: 8_192,
 	}));
-	target.registerProvider(
-		PROVIDER,
-		{
-			baseUrl: "http://127.0.0.1:9/v1",
-			api: API,
-			apiKey: "test-key",
-			models,
-			streamSimple: (model, _context, _options) => {
-				requestedModels.push(selector(model));
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					const failed = shouldFailModel(model);
-					const message: AssistantMessage = {
-						role: "assistant",
-						content: [{ type: "text", text: failed ? "discarded" : "recovered" }],
-						api: model.api,
-						provider: model.provider,
-						model: model.id,
-						usage: {
-							input: 0,
-							output: failed ? 0 : 1,
-							cacheRead: 0,
-							cacheWrite: 0,
-							totalTokens: failed ? 0 : 1,
-							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-						},
-						stopReason: failed ? "error" : "stop",
-						...(failed
-							? {
-									errorMessage: "rate limit exceeded",
-									errorStatus: 429,
-									transportFailure: { kind: "transport" as const, status: 429 },
-								}
-							: {}),
-						timestamp: Date.now(),
-					};
-					stream.push({ type: "start", partial: message });
-					if (failed) {
-						stream.push({ type: "text_delta", contentIndex: 0, delta: "discarded", partial: message });
-						stream.push({ type: "error", reason: "error", error: message });
-					} else {
-						stream.push({ type: "text_start", contentIndex: 0, partial: message });
-						stream.push({ type: "text_delta", contentIndex: 0, delta: "recovered", partial: message });
-						stream.push({ type: "done", reason: "stop", message });
-					}
-				});
-				return stream;
-			},
+	return {
+		baseUrl,
+		api: API,
+		apiKey: "test-key",
+		models,
+		streamSimple: (model, _context, _options) => {
+			requestedModels.push(selector(model));
+			const stream = new AssistantMessageEventStream();
+			queueMicrotask(() => {
+				const failed = shouldFailModel(model);
+				const message: AssistantMessage = {
+					role: "assistant",
+					content: [{ type: "text", text: failed ? "discarded" : "recovered" }],
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: {
+						input: 0,
+						output: failed ? 0 : 1,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: failed ? 0 : 1,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: failed ? "error" : "stop",
+					...(failed
+						? {
+								errorMessage: "rate limit exceeded",
+								errorStatus: 429,
+								transportFailure: { kind: "transport" as const, status: 429 },
+							}
+						: {}),
+					timestamp: Date.now(),
+				};
+				stream.push({ type: "start", partial: message });
+				if (failed) {
+					stream.push({ type: "text_delta", contentIndex: 0, delta: "discarded", partial: message });
+					stream.push({ type: "error", reason: "error", error: message });
+				} else {
+					stream.push({ type: "text_start", contentIndex: 0, partial: message });
+					stream.push({ type: "text_delta", contentIndex: 0, delta: "recovered", partial: message });
+					stream.push({ type: "done", reason: "stop", message });
+				}
+			});
+			return stream;
 		},
-		SOURCE_ID,
-	);
+	};
+}
+
+function registerProvider(target: ModelRegistry): void {
+	target.registerProvider(PROVIDER, testProviderConfig(), SOURCE_ID);
 }
 
 function model(id: string): Model<Api> {
@@ -216,7 +217,7 @@ async function createSdkSessionWithManager(
 	settings: Settings,
 	options: {
 		preferredCredentialSelector?: { provider?: string; selector: AuthCredentialSelector; raw: string };
-		extensions?: Array<() => void | Promise<void>>;
+		extensions?: ExtensionFactory[];
 		model?: Model<Api>;
 	} = {},
 ): Promise<AgentSession> {
@@ -234,7 +235,12 @@ async function createSdkSessionWithManager(
 		agentId: `materialization-recovery-${crypto.randomUUID()}`,
 		agentRegistry: new AgentRegistry(),
 		disableExtensionDiscovery: true,
-		extensions: options.extensions ?? [],
+		extensions: [
+			api => {
+				api.registerProvider(PROVIDER, testProviderConfig());
+			},
+			...(options.extensions ?? []),
+		],
 		skills: [],
 		rules: [],
 		contextFiles: [],
@@ -354,6 +360,44 @@ describe("SDK model-profile materialization recovery", () => {
 
 		expect(opened.getConfiguredModelChain("default")).toEqual(oldChain);
 		expect(opened.model?.id).toBe(oldHead.id);
+	});
+
+	it("does not repair a copied session file with the same id and pre-chain contents", async () => {
+		const oldHead = model("old-head");
+		const oldChain = [selector(oldHead)];
+		const newChain = [selector(model("new-head")), selector(model("new-fallback"))];
+		const settings = recoverySettings();
+		const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
+		const copyFile = path.join(tempDir.path(), "copied-session.jsonl");
+		fs.copyFileSync(target.file, copyFile);
+
+		const opened = await createSdkColdSession(copyFile, settings);
+		sessions.push(opened);
+
+		expect(opened.getConfiguredModelChain("default")).toEqual(oldChain);
+		expect(opened.model?.id).toBe(oldHead.id);
+	});
+
+	it("rebinds receipt recovery to a reconciled extension model registration", async () => {
+		const oldHead = model("old-head");
+		const newHead = model("new-head");
+		const oldChain = [selector(oldHead)];
+		const newChain = [selector(newHead)];
+		const settings = recoverySettings();
+		const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
+		const reconciledBaseUrl = "http://127.0.0.1:10/v1";
+		const opened = await createSdkSessionWithManager(await SessionManager.open(target.file), settings, {
+			extensions: [
+				api => {
+					api.registerProvider(PROVIDER, testProviderConfig(reconciledBaseUrl));
+				},
+			],
+		});
+		sessions.push(opened);
+
+		expect(opened.model?.id).toBe(newHead.id);
+		expect(opened.model?.baseUrl).toBe(reconciledBaseUrl);
+		expect(opened.getConfiguredModelChain("default")).toEqual(newChain);
 	});
 
 	it("does not revive a completed recovery when a branch returns to its exact predecessor", async () => {
@@ -516,7 +560,6 @@ describe("SDK model-profile materialization recovery", () => {
 		expect(switching.getConfiguredModelChain("default")).toEqual(oldChain);
 		expect(await Bun.file(switchedCopy).text()).toBe(switchedBefore);
 	});
-
 	it("caches cold-sidecar default-chain history scans across message appends and invalidates on chain appends", async () => {
 		const writer = SessionManager.create(tempDir.path(), tempDir.path());
 		writer.appendModelChange(selector(model("old-head")), "default");

@@ -1612,13 +1612,13 @@ export function isModelAllowedByEnabledPatternsSync(
 	preferences?: ModelMatchPreferences,
 	credentialSessionId?: string,
 ): boolean {
-	if (!patterns || patterns.length === 0) return true;
 	const available = modelRegistry.getAvailable(credentialSessionId);
-	const candidates = available.some(candidate => modelsAreEqual(candidate, model)) ? available : [...available, model];
+	if (!available.some(candidate => modelsAreEqual(candidate, model))) return false;
+	if (!patterns || patterns.length === 0) return true;
 	const registryView: Pick<ModelRegistry, "getAvailable" | "getCanonicalVariants"> = {
-		getAvailable: () => candidates,
+		getAvailable: () => available,
 		getCanonicalVariants: (canonicalId, options) =>
-			modelRegistry.getCanonicalVariants(canonicalId, { ...options, candidates }),
+			modelRegistry.getCanonicalVariants(canonicalId, { ...options, candidates: available }),
 	};
 	return resolveModelScopeSync([...patterns], registryView, preferences, credentialSessionId).some(entry =>
 		modelsAreEqual(entry.model, model),

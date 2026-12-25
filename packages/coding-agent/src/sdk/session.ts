@@ -2452,7 +2452,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const activeBrokerIncarnation = parseBrokerCredentialStoreIncarnation(activeCredentialStoreIdentity);
 		const activeCredentialStoreProvesNumericRows =
 			activeCredentialStoreIdentity?.startsWith("broker:") !== true || activeBrokerIncarnation !== undefined;
-		const persistedPinStoreMatches = startupAuthConfig?.credentialPinStoreIdentity === activeCredentialStoreIdentity;
+		const persistedPinStoreIdentity = startupAuthConfig?.credentialPinStoreIdentity;
+		const persistedPinStoreMatches = persistedPinStoreIdentity === activeCredentialStoreIdentity;
+		const legacyBrokerPinSameAuthority =
+			persistedPinStoreIdentity?.startsWith("broker:") === true &&
+			!persistedPinStoreIdentity.includes("#") &&
+			activeCredentialStoreIdentity !== undefined &&
+			(activeCredentialStoreIdentity === persistedPinStoreIdentity ||
+				activeCredentialStoreIdentity.startsWith(`${persistedPinStoreIdentity}#`));
 		const persistedNumericPinIsProven = persistedPinStoreMatches && activeCredentialStoreProvesNumericRows;
 		let configuredPins = startupAuthConfig?.credentialPins ?? {};
 		if (persistedPinStoreMatches && Object.keys(configuredPins).length > 0) {
@@ -2662,16 +2669,24 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					continue;
 				const selector = parsePersistedCredentialSelector(rawSelector);
 				if (!selector) continue;
-				if (selector.kind === "id" && !persistedNumericPinIsProven) {
-					authStorage.clearSessionCredentialSelector(provider, credentialSessionId);
-					authStorage.markSessionCredentialUnavailable(credentialSessionId, provider, selector);
-					logger.warn(
-						"Configured numeric credential pin cannot be verified against the active credential store; re-pin with `gjc accounts pin <provider> <selector> --persistent` or select AUTO explicitly",
-						{
+				if (selector.kind === "id") {
+					if (!persistedPinStoreMatches && !legacyBrokerPinSameAuthority) {
+						logger.warn("Numeric persistent credential pin discarded after credential-store authority changed", {
 							provider: sanitizeProviderForLog(provider),
-						},
-					);
-					continue;
+						});
+						continue;
+					}
+					if (!persistedNumericPinIsProven) {
+						authStorage.clearSessionCredentialSelector(provider, credentialSessionId);
+						authStorage.markSessionCredentialUnavailable(credentialSessionId, provider, selector);
+						logger.warn(
+							"Configured numeric credential pin cannot be verified against the active credential store; re-pin with `gjc accounts pin <provider> <selector> --persistent` or select AUTO explicitly",
+							{
+								provider: sanitizeProviderForLog(provider),
+							},
+						);
+						continue;
+					}
 				}
 				// A configured pin outlives the account it names: the row may since have
 				// been removed or disabled (for example after a failed OAuth refresh).
@@ -5472,6 +5487,78 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				}
 			}
 			endSavedModelRestore();
+		}
+
+		if (
+			interruptedMaterialization &&
+			!savedDefaultWasUnresolved &&
+			recoveredMaterializationDefaultChain &&
+			model &&
+			defaultModelEntries.length > 0
+		) {
+			// Extension reconciliation can replace the provider/model instance resolved
+			// before extensions loaded. Re-resolve the receipt chain against the
+			// reconciled catalog so Agent construction binds the current registration,
+			// and fail closed when the recovered chain is no longer available.
+			const reconciledAllowedModels = await resolveAllowedModels(
+				modelRegistry,
+				settings,
+				modelMatchPreferences,
+				credentialSessionId,
+			);
+			const reconciled = await resolveModelChainWithAuth(
+				savedHeadPinBlocked() ? defaultModelEntries.slice(0, 1) : defaultModelEntries,
+				allowedModelChainRegistry(modelRegistry, reconciledAllowedModels),
+				settings,
+				credentialSessionId,
+				{
+					managedFallback: defaultModelEntries.length > 1,
+					canonicalSessionId: providerSessionId,
+					isCredentialUnavailable: isCredentialPinBlocking,
+					chatRoleFilter: "chat",
+					...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
+				},
+			);
+			if (
+				!reconciled.model ||
+				(preferredCredentialProvider && reconciled.model.provider !== preferredCredentialProvider)
+			) {
+				const enabledPatterns = settings.get("enabledModels");
+				if (
+					enabledPatterns &&
+					enabledPatterns.length > 0 &&
+					modelRegistry.find(model.provider, model.id, credentialSessionId)
+				) {
+					throw new Error(
+						"Recovered session model is no longer allowed by the durable enabledModels policy before session publication.",
+					);
+				}
+				throw new Error(
+					`Recovered session model ${defaultModelEntries.join(" -> ")} is no longer available after extension provider reconciliation.`,
+				);
+			}
+			model = reconciled.model;
+			restoredSavedSelector = defaultModelEntries[reconciled.activeIndex];
+			restoredSavedAllowedModels = reconciledAllowedModels;
+			recoveredMaterializationDefaultChain = {
+				entries: [...defaultModelEntries],
+				activeIndex: reconciled.activeIndex,
+				skips: [...reconciled.skips],
+			};
+			if (options.thinkingLevel !== undefined) {
+				thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
+			} else if (restoredThinkingLevel !== undefined && restoredThinkingLevel !== ThinkingLevel.Inherit) {
+				thinkingLevel = resolveThinkingLevelForModel(model, restoredThinkingLevel);
+			} else {
+				thinkingLevel = resolveThinkingLevelForModel(
+					model,
+					defaultRoleSpec.explicitThinkingLevel
+						? defaultRoleSpec.thinkingLevel
+						: hasExplicitDefaultThinkingLevel
+							? settings.get("defaultThinkingLevel")
+							: (model.thinking?.defaultLevel ?? settings.get("defaultThinkingLevel")),
+				);
+			}
 		}
 
 		let startupCredentialModelRejected = false;

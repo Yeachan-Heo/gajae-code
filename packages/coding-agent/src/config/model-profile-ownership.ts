@@ -168,7 +168,7 @@ export function readDurableModelProfileRoleWrites(value: unknown): Record<string
 	delete generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY];
 	delete generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_GENERATION_KEY];
 	// Strip the retired pre-receipt schema marker from older ledgers.
-	delete generations["$receiptSchema"];
+	delete generations.$receiptSchema;
 	return generations;
 }
 

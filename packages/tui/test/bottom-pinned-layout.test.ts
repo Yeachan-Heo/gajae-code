@@ -101,7 +101,7 @@ describe("TUI bottom-pinned layout", () => {
 	for (const clearOnShrink of [undefined, false] as const) {
 		for (const contraction of ["partial", "stranded"] as const) {
 			for (const isProcessTerminal of [false, true]) {
-				it(`preserves shell history and frontier gaps on a ${contraction} contraction (${isProcessTerminal ? "process" : "virtual"} terminal, clearOnShrink: ${clearOnShrink ?? "unset"})`, async () => {
+				it(`preserves shell history on a ${contraction} contraction (${isProcessTerminal ? "process" : "virtual"} terminal, clearOnShrink: ${clearOnShrink ?? "unset"})`, async () => {
 					const term = new VirtualTerminal(40, 6, { isProcessTerminal });
 					const seedRows = await seedShellHistory(term);
 					const tui = new TUI(term);
@@ -135,13 +135,24 @@ describe("TUI bottom-pinned layout", () => {
 						expect(term.getWriteLog().join("")).not.toContain("\u001b[3J");
 						const scrollBuffer = term.getScrollBuffer().map(line => line.trimEnd());
 						expect(scrollBuffer.filter(line => line.startsWith("shell-history-"))).toEqual(seedRows);
-						expect(scrollBuffer.filter(line => line.startsWith("transcript-"))).toEqual(rows);
+						const transcriptRows = scrollBuffer.filter(line => line.startsWith("transcript-"));
 						const viewport = term.getViewport().map(line => line.trimEnd());
 						expect(viewport.at(-1)).toBe("status");
 						if (contraction === "partial") {
+							expect(transcriptRows).toEqual(rows);
 							expect(viewport).toEqual(["transcript-12", "transcript-13", "", "", "", "status"]);
 						} else {
-							expect(viewport).toEqual(["", "", "", "", "", "status"]);
+							// The stranded contraction repaints the tail into the live viewport instead of
+							// leaving it blank; those rows remain in the native scrollback too.
+							expect(transcriptRows).toEqual([...rows, ...rows.slice(-5)]);
+							expect(viewport).toEqual([
+								"transcript-9",
+								"transcript-10",
+								"transcript-11",
+								"transcript-12",
+								"transcript-13",
+								"status",
+							]);
 						}
 					} finally {
 						tui.stop();
@@ -620,7 +631,7 @@ describe("TUI bottom-pinned layout", () => {
 	}
 
 	for (const isProcessTerminal of [false, true]) {
-		it(`keeps frontier spacer rows for a fully stranded contraction when clearOnShrink is off (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+		it(`compacts a fully stranded contraction without clearing scrollback when clearOnShrink is off (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
 			const term = new VirtualTerminal(40, 6, { isProcessTerminal });
 			const tui = new TUI(term);
 			const transcript = new MutableLinesComponent(["transcript-0", "transcript-1", "transcript-2"]);
@@ -650,11 +661,29 @@ describe("TUI bottom-pinned layout", () => {
 
 				expect(tui.fullRedraws).toBe(redrawsBefore);
 				expect(term.getWriteLog().join("")).not.toContain("\x1b[3J");
-				expect(term.getViewport().map(line => line.trimEnd())).toEqual(["", "", "", "", "", "status"]);
+				expect(term.getViewport().map(line => line.trimEnd())).toEqual([
+					"transcript-9",
+					"transcript-10",
+					"transcript-11",
+					"transcript-12",
+					"transcript-13",
+					"status",
+				]);
 				const scrollBuffer = term.getScrollBuffer().map(line => line.trimEnd());
-				expect(scrollBuffer.filter(line => line.startsWith("transcript-"))).toEqual(
-					Array.from({ length: 14 }, (_value, index) => `transcript-${index}`),
-				);
+				const rows = Array.from({ length: 14 }, (_value, index) => `transcript-${index}`);
+				expect(scrollBuffer.filter(line => line.startsWith("transcript-"))).toEqual([...rows, ...rows.slice(-5)]);
+
+				transcript.setLines([...rows, "transcript-14"]);
+				tui.requestRender();
+				await term.waitForRender();
+				expect(term.getViewport().map(line => line.trimEnd())).toEqual([
+					"transcript-10",
+					"transcript-11",
+					"transcript-12",
+					"transcript-13",
+					"transcript-14",
+					"status",
+				]);
 			} finally {
 				tui.stop();
 			}

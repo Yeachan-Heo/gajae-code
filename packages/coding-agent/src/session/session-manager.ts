@@ -22945,6 +22945,14 @@ export class SessionManager {
 		return this.#modelProfileMaterializationHistoryRevision;
 	}
 
+	/**
+	 * Durable identity of this manager's transcript file. Materialization receipts bind
+	 * to it so a copied transcript at another path cannot authorize recovery.
+	 */
+	getModelProfileMaterializationTranscriptIdentity(): string | undefined {
+		return this.#sessionFile ? canonicalizeTrustedPath(this.#sessionFile) : undefined;
+	}
+
 	/** A completed default-chain append must invalidate the receipt even after a branch rewind. */
 	getModelProfileMaterializationKey(
 		branch: readonly SessionEntry[] = this.getBranch(),
