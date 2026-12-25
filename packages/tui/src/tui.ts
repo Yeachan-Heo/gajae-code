@@ -6115,7 +6115,9 @@ export class TUI extends Container {
 				const strandedContraction = retainedFrontierContraction && sourceTranscriptLineCount <= prevViewportTop;
 				const minimumLineCount =
 					liveTailPresent || settlingLiveTail
-						? height
+						? liveTailRetainedFrontier
+							? this.#liveTailBaselineViewportTop + height
+							: height
 						: preserveLiveFrontier && !strandedContraction
 							? prevViewportTop + height
 							: height;
@@ -6365,7 +6367,6 @@ export class TUI extends Container {
 			reason: string,
 			targetViewportTopOrAllowPastLiveBottom?: number | boolean,
 			allowPastLiveBottom?: boolean,
-			paintLines?: string[],
 		) => boolean;
 		const fullRender = (
 			clear: boolean,
@@ -6462,7 +6463,6 @@ export class TUI extends Container {
 			reason: string,
 			targetViewportTopOrAllowPastLiveBottom: number | boolean = Math.max(0, newLines.length - height),
 			allowPastLiveBottom = false,
-			paintLines?: string[],
 		): boolean => {
 			const targetViewportTop =
 				typeof targetViewportTopOrAllowPastLiveBottom === "number"
@@ -6473,7 +6473,7 @@ export class TUI extends Container {
 					? targetViewportTopOrAllowPastLiveBottom
 					: allowPastLiveBottom;
 			return this.#repaintViewportFromLines(
-				paintLines ?? newLines,
+				newLines,
 				width,
 				height,
 				targetViewportTop,
@@ -6619,13 +6619,7 @@ export class TUI extends Container {
 					return;
 			}
 			this.#nativeScrollbackAdmissionPending = false;
-			let paintLines = newLines;
-			if (top < this.#liveTailBaselineViewportTop) {
-				paintLines = newLines.slice();
-				const committedEnd = Math.min(this.#liveTailBaselineViewportTop, paintLines.length);
-				for (let index = top; index < committedEnd; index++) paintLines[index] = "";
-			}
-			viewportRepaint("live transcript tail", top, false, paintLines);
+			viewportRepaint("live transcript tail", top);
 			return;
 		}
 		// The live tail reached its final height. Commit only the settled rows between
@@ -6637,17 +6631,11 @@ export class TUI extends Container {
 		if (settlingLiveTail && !(this.#clearOnShrinkReplays() && newLines.length < this.#previousLines.length)) {
 			const baselineTop = this.#liveTailBaselineViewportTop;
 			const finalTop = Math.max(0, newLines.length - height);
-			const paintTop = finalTop;
-			if (finalTop > baselineTop) {
+			const paintTop = liveTailRetainedFrontier ? baselineTop : finalTop;
+			if (!liveTailRetainedFrontier && finalTop > baselineTop) {
 				if (!this.#commitSettledRowsToScrollback(newLines, width, height, baselineTop, finalTop)) return;
 			}
-			let paintLines = newLines;
-			if (finalTop < baselineTop) {
-				paintLines = newLines.slice();
-				const committedEnd = Math.min(baselineTop, paintLines.length);
-				for (let index = finalTop; index < committedEnd; index++) paintLines[index] = "";
-			}
-			if (viewportRepaint("live transcript tail settled", paintTop, false, paintLines)) {
+			if (viewportRepaint("live transcript tail settled", paintTop)) {
 				this.#liveTailActive = false;
 				this.#scrollbackResumeViewportTop = this.#foldedHistory && baselineTop > paintTop ? baselineTop : undefined;
 				this.#foldedHistory = undefined;

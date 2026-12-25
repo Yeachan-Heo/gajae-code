@@ -1152,6 +1152,57 @@ describe("TUI bottom-pinned layout", () => {
 		}
 	});
 
+	for (const isProcessTerminal of [false, true]) {
+		it(`keeps committed history unique when a live preview settles shorter and rows append (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const term = new VirtualTerminal(60, 8, { isProcessTerminal });
+			const tui = new TUI(term);
+			const history = Array.from({ length: 10 }, (_, index) => `history-${index}`);
+			let settled = false;
+			const appended: string[] = [];
+			const live: Component = {
+				render: () =>
+					settled ? ["result-0", ...appended] : Array.from({ length: 8 }, (_, index) => `running-${index}`),
+				renderTranscriptStatus: () => Array.from({ length: 6 }, (_, index) => `compact-${index}`),
+				isTranscriptSettled: () => settled,
+				invalidate() {},
+			};
+			const footer = new LinesComponent(["editor", "footer"]);
+			tui.addChild(new LinesComponent(history));
+			tui.addChild(live);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			const nativeAndScreenRows = () =>
+				[...term.getScrollBuffer().slice(0, -term.rows), ...term.getViewport()].map(line => line.trimEnd());
+			try {
+				tui.start();
+				await term.waitForRender();
+				expect(nativeAndScreenRows().filter(line => line.startsWith("history-"))).toEqual(history);
+
+				settled = true;
+				tui.requestRender();
+				await term.waitForRender();
+				expect(nativeAndScreenRows().filter(line => line.startsWith("result-"))).toEqual(["result-0"]);
+
+				for (let index = 1; index <= 3; index++) {
+					appended.push(`result-${index}`);
+					tui.requestRender();
+					await term.waitForRender();
+				}
+				const rows = nativeAndScreenRows();
+				expect(rows.filter(line => line.startsWith("history-"))).toEqual(history);
+				expect(rows.filter(line => line.startsWith("result-"))).toEqual([
+					"result-0",
+					"result-1",
+					"result-2",
+					"result-3",
+				]);
+				expect(rows.slice(-2)).toEqual(["editor", "footer"]);
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
 	it("leaves a blank handoff row after manual history on permanent stop", async () => {
 		const term = new VirtualTerminal(40, 6, { isProcessTerminal: true });
 		const tui = new TUI(term);

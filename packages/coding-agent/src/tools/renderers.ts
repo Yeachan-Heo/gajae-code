@@ -43,7 +43,6 @@ type ToolRenderer = {
 		args?: unknown,
 	) => Component;
 	mergeCallAndResult?: boolean;
-	/** renderCall honors settled (isPartial=false) failure semantics */
 	/** Render without background box, inline in the response flow */
 	inline?: boolean;
 };
