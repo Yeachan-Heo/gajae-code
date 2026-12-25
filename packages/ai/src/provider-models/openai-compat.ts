@@ -1,6 +1,12 @@
 import { $credentialEnv } from "@gajae-code/utils";
 import type { ModelManagerOptions } from "../model-manager";
-import { Effort, getAnthropicModelFamily } from "../model-thinking";
+import {
+	applyBundledCopilotModelPolicy,
+	applyCopilotEntryCapabilities,
+	Effort,
+	getAnthropicModelFamily,
+	resolveCopilotApiForEntry,
+} from "../model-thinking";
 import { getBundledModels } from "../models";
 import type { Api, FetchImpl, Model, Provider, ThinkingConfig } from "../types";
 import { isAnthropicOAuthToken, isRecord, toBoolean, toNumber, toPositiveNumber } from "../utils";
@@ -2292,16 +2298,6 @@ export interface GithubCopilotModelManagerConfig {
 	baseUrl?: string;
 }
 
-function inferCopilotApi(modelId: string): Api {
-	if (/^claude-(haiku|sonnet|opus)-(?:4|5)([.-]|$)/.test(modelId)) {
-		return "anthropic-messages";
-	}
-	if (modelId.startsWith("gpt-5") || modelId.startsWith("oswe")) {
-		return "openai-responses";
-	}
-	return "openai-completions";
-}
-
 function extractCopilotLimits(entry: OpenAICompatibleModelRecord): {
 	maxPromptTokens?: number;
 	maxContextWindowTokens?: number;
@@ -2381,47 +2377,49 @@ export function githubCopilotModelManagerOptions(config?: GithubCopilotModelMana
 							typeof entry.name === "string" && entry.name.trim().length > 0
 								? entry.name
 								: (reference?.name ?? defaults.name);
-						const api = inferCopilotApi(defaults.id);
-						if (reference) {
-							return {
-								...reference,
-								api,
-								provider: "github-copilot",
-								baseUrl,
-								name,
-								contextWindow,
-								maxTokens,
-								headers: { ...OPENCODE_HEADERS, ...(providerRefs.get(defaults.id)?.headers ?? {}) },
-								...(api === "openai-completions"
-									? {
-											compat: {
-												...(reference.compat ?? {}),
-												supportsStore: false,
-												supportsDeveloperRole: false,
-												supportsReasoningEffort: false,
-											},
-										}
-									: {}),
+						const api = resolveCopilotApiForEntry(defaults.id, entry);
+						let mapped: Model<Api> = reference
+							? {
+									...reference,
+									api,
+									provider: "github-copilot",
+									baseUrl,
+									name,
+									contextWindow,
+									maxTokens,
+									headers: { ...OPENCODE_HEADERS, ...(providerRefs.get(defaults.id)?.headers ?? {}) },
+								}
+							: {
+									...defaults,
+									api,
+									baseUrl,
+									name,
+									contextWindow,
+									maxTokens,
+									headers: { ...OPENCODE_HEADERS },
+								};
+						// openai-completions-only compat flags must not disable reasoning on
+						// models that route through Responses or Anthropic Messages.
+						if (api !== "openai-completions" && mapped.compat) {
+							const { supportsStore, supportsDeveloperRole, supportsReasoningEffort, ...rest } =
+								mapped.compat as Record<string, unknown>;
+							if (Object.keys(rest).length === 0) delete mapped.compat;
+							else mapped.compat = rest as typeof mapped.compat;
+						}
+						if (api === "openai-completions") {
+							const referenceSupportsEffort =
+								isRecord(reference?.compat) && reference.compat.supportsReasoningEffort === true;
+							mapped = {
+								...mapped,
+								compat: {
+									...(mapped.compat as Record<string, unknown> | undefined),
+									supportsStore: false,
+									supportsDeveloperRole: false,
+									supportsReasoningEffort: referenceSupportsEffort,
+								} as unknown as typeof mapped.compat,
 							};
 						}
-						return {
-							...defaults,
-							api,
-							baseUrl,
-							name,
-							contextWindow,
-							maxTokens,
-							headers: { ...OPENCODE_HEADERS },
-							...(api === "openai-completions"
-								? {
-										compat: {
-											supportsStore: false,
-											supportsDeveloperRole: false,
-											supportsReasoningEffort: false,
-										},
-									}
-								: {}),
-						};
+						return applyCopilotEntryCapabilities(mapped, entry);
 					},
 				}),
 		}),
@@ -2752,11 +2750,11 @@ const COPILOT_DEFAULT_RESOLUTION = {
 
 const COPILOT_API_RESOLUTION_RULES: readonly ApiResolutionRule[] = [
 	{
-		matches: modelId => /^claude-(haiku|sonnet|opus)-(?:4|5)([.-]|$)/.test(modelId),
+		matches: modelId => /^claude-(haiku|sonnet|opus|fable)-(?:4|5)([.-]|$)/.test(modelId),
 		resolved: { api: "anthropic-messages", baseUrl: COPILOT_BASE_URL },
 	},
 	{
-		matches: modelId => modelId.startsWith("gpt-5") || modelId.startsWith("oswe"),
+		matches: modelId => /^gpt-(?:5|6)(?:[.-]|$)/.test(modelId) || modelId.startsWith("oswe"),
 		resolved: { api: "openai-responses", baseUrl: COPILOT_BASE_URL },
 	},
 ];
@@ -3327,20 +3325,7 @@ const MODELS_DEV_PROVIDER_DESCRIPTORS_SPECIALIZED: readonly ModelsDevProviderDes
 		filterModel: filterActiveToolCallModels,
 		resolveApi: (modelId, raw) =>
 			resolveApiByRules(modelId, raw, COPILOT_API_RESOLUTION_RULES, COPILOT_DEFAULT_RESOLUTION),
-		transformModel: model => {
-			// compat only applies to openai-completions models
-			if (model.api === "openai-completions") {
-				return {
-					...model,
-					compat: {
-						supportsStore: false,
-						supportsDeveloperRole: false,
-						supportsReasoningEffort: false,
-					},
-				};
-			}
-			return model;
-		},
+		transformModel: model => applyBundledCopilotModelPolicy(model),
 	}),
 	// --- MiniMax (Anthropic) ---
 	anthropicMessagesDescriptor("minimax", "minimax", "https://api.minimax.io/anthropic"),

@@ -210,6 +210,242 @@ export function isGroqCompoundReasoningUnsupported(model: Pick<ApiModel<Api>, "p
 }
 
 /**
+ * Bundled Copilot effort levels, derived from the CAPI catalog's advertised
+ * `capabilities.supports.reasoning_effort` arrays. Models that only expose
+ * fixed reasoning (or whose effort contract is unknown) are intentionally
+ * absent so the selector offers only Off instead of guessing an effort.
+ */
+const COPILOT_BUNDLED_REASONING_EFFORTS: Readonly<Record<string, readonly Effort[]>> = {
+	"claude-fable-5": [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+	"claude-fable-5.1": [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+	"claude-fable-5.2": [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+	"gemini-2.5-pro": [Effort.Low, Effort.Medium, Effort.High],
+	"gemini-3-flash-preview": [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
+	"gemini-3-pro-preview": [Effort.Low, Effort.High],
+	"gemini-3.1-pro-preview": [Effort.Low, Effort.Medium, Effort.High],
+	"gemini-3.5-flash": [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
+	"gemini-3.6-flash": [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
+	"gemini-3.7-flash": [Effort.Low, Effort.Medium, Effort.High],
+	"gemini-3.8-flash": [Effort.Low, Effort.Medium, Effort.High],
+	"gemini-4-argon": [Effort.Low, Effort.Medium, Effort.High],
+	"gpt-6-astra": [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+	"gpt-6-luna": [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+	"gpt-6-sol": [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+	"gpt-6.1-sol": [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+	"gpt-6.1-terra": [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+	"grok-4.5": [Effort.Low, Effort.Medium, Effort.High],
+	"grok-4.6": [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
+	"grok-4.7": [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
+	"kimi-k2.7-code": [Effort.Low, Effort.Medium, Effort.High],
+	"kimi-k3": [Effort.Low, Effort.High, Effort.Max],
+	"mai-code-1-flash-picker": [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+	"mai-code-1.1-flash": [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+};
+
+export function getBundledCopilotReasoningEfforts(modelId: string): readonly Effort[] | undefined {
+	return COPILOT_BUNDLED_REASONING_EFFORTS[modelId];
+}
+
+export function inferCopilotApi(modelId: string): Api {
+	if (/^claude-(haiku|sonnet|opus|fable)-(?:4|5)([.-]|$)/.test(modelId)) {
+		return "anthropic-messages";
+	}
+	if (/^gpt-(?:5|6)(?:[.-]|$)/.test(modelId) || modelId.startsWith("oswe")) {
+		return "openai-responses";
+	}
+	return "openai-completions";
+}
+
+export type CopilotReasoningCapability =
+	| { kind: "supported"; levels: readonly Effort[]; defaultLevel?: Effort }
+	| { kind: "unsupported" }
+	| { kind: "unknown" };
+
+function isCopilotCatalogRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseCopilotEffort(value: string): Effort | undefined {
+	return (THINKING_EFFORTS as readonly string[]).includes(value) ? (value as Effort) : undefined;
+}
+
+function normalizeCopilotEffortList(value: unknown): readonly Effort[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const values = new Set<string>();
+	for (const item of value) {
+		if (typeof item !== "string") continue;
+		const effort = parseCopilotEffort(item.trim().toLowerCase());
+		if (effort && effort !== Effort.Persistent) values.add(effort);
+	}
+	return THINKING_EFFORTS.filter(effort => effort !== Effort.Persistent && values.has(effort));
+}
+
+function getCopilotDefaultEffort(entry: Record<string, unknown>): Effort | undefined {
+	const raw = entry.default_reasoning_effort ?? entry.defaultReasoningEffort;
+	if (typeof raw !== "string") return undefined;
+	const effort = parseCopilotEffort(raw.trim().toLowerCase());
+	return effort && effort !== Effort.Persistent ? effort : undefined;
+}
+
+export function parseCopilotReasoningCapability(entry: unknown): CopilotReasoningCapability {
+	if (!isCopilotCatalogRecord(entry)) return { kind: "unknown" };
+	const capabilities = isCopilotCatalogRecord(entry.capabilities) ? entry.capabilities : undefined;
+	const supports = capabilities && isCopilotCatalogRecord(capabilities.supports) ? capabilities.supports : undefined;
+	const candidates = [
+		supports?.reasoning_effort,
+		supports?.reasoningEffort,
+		entry.supported_reasoning_efforts,
+		entry.supportedReasoningEfforts,
+		entry.reasoning_efforts,
+	];
+	let explicitlyUnsupported = false;
+	for (const candidate of candidates) {
+		if (candidate === undefined) continue;
+		if (candidate === false) {
+			explicitlyUnsupported = true;
+			continue;
+		}
+		if (Array.isArray(candidate)) {
+			const levels = normalizeCopilotEffortList(candidate);
+			if (!levels || levels.length === 0) {
+				explicitlyUnsupported = true;
+				continue;
+			}
+			const defaultLevel = getCopilotDefaultEffort(entry);
+			return {
+				kind: "supported",
+				levels,
+				...(defaultLevel && levels.includes(defaultLevel) ? { defaultLevel } : {}),
+			};
+		}
+	}
+	return explicitlyUnsupported ? { kind: "unsupported" } : { kind: "unknown" };
+}
+
+function getCopilotThinkingFlag(entry: unknown): boolean | undefined {
+	if (!isCopilotCatalogRecord(entry)) return undefined;
+	const capabilities = isCopilotCatalogRecord(entry.capabilities) ? entry.capabilities : undefined;
+	const supports = capabilities && isCopilotCatalogRecord(capabilities.supports) ? capabilities.supports : undefined;
+	const flag = supports?.thinking;
+	return typeof flag === "boolean" ? flag : undefined;
+}
+
+export function createCopilotThinkingConfig(
+	levels: readonly Effort[],
+	api: Api,
+	defaultLevel?: Effort,
+): ThinkingConfig | undefined {
+	const sorted = THINKING_EFFORTS.filter(effort => effort !== Effort.Persistent && levels.includes(effort));
+	if (sorted.length === 0) return undefined;
+	const minLevel = sorted[0]!;
+	const maxLevel = sorted[sorted.length - 1]!;
+	const minIndex = THINKING_EFFORTS.indexOf(minLevel);
+	const maxIndex = THINKING_EFFORTS.indexOf(maxLevel);
+	const config: ThinkingConfig = {
+		mode: api === "anthropic-messages" ? "anthropic-adaptive" : "effort",
+		minLevel,
+		maxLevel,
+	};
+	if (defaultLevel && sorted.includes(defaultLevel)) config.defaultLevel = defaultLevel;
+	if (maxIndex - minIndex + 1 !== sorted.length) config.levels = sorted;
+	return config;
+}
+
+export function resolveCopilotApiForEntry(modelId: string, entry: unknown): Api {
+	const endpoints =
+		isCopilotCatalogRecord(entry) && Array.isArray(entry.supported_endpoints)
+			? entry.supported_endpoints.filter((value): value is string => typeof value === "string")
+			: undefined;
+	if (endpoints && endpoints.length > 0) {
+		if (endpoints.includes("/responses") || endpoints.includes("ws:/responses")) return "openai-responses";
+		if (endpoints.includes("/v1/messages") && /^claude-/.test(modelId)) return "anthropic-messages";
+		if (endpoints.includes("/chat/completions")) return "openai-completions";
+	}
+	return inferCopilotApi(modelId);
+}
+
+function withCopilotCompat<TApi extends Api>(model: ApiModel<TApi>, update: Record<string, unknown>): ApiModel<TApi> {
+	const compat = {
+		...(model.compat as unknown as Record<string, unknown> | undefined),
+		...update,
+	} as unknown as ApiModel<TApi>["compat"];
+	return { ...model, compat };
+}
+
+export function applyCopilotEntryCapabilities<TApi extends Api>(model: ApiModel<TApi>, entry: unknown): ApiModel<TApi> {
+	const capability = parseCopilotReasoningCapability(entry);
+	const thinkingFlag = getCopilotThinkingFlag(entry);
+	let result = model;
+	if (capability.kind === "supported") {
+		result = { ...result, reasoning: true };
+		const thinking = createCopilotThinkingConfig(capability.levels, result.api, capability.defaultLevel);
+		if (thinking) result = { ...result, thinking };
+		if (result.api === "openai-completions" || result.api === "openai-responses") {
+			result = withCopilotCompat(result, { supportsReasoningEffort: true });
+		}
+		return result;
+	}
+	if (capability.kind === "unsupported") {
+		if (thinkingFlag === true) result = { ...result, reasoning: true };
+		else if (thinkingFlag === false) result = { ...result, reasoning: false };
+		result = { ...result, thinking: undefined };
+		if (result.api === "openai-completions" || result.api === "openai-responses") {
+			result = withCopilotCompat(result, { supportsReasoningEffort: false });
+		}
+		return result;
+	}
+	if (thinkingFlag === false) result = { ...result, reasoning: false, thinking: undefined };
+	else if (thinkingFlag === true) result = { ...result, reasoning: true };
+	return result;
+}
+
+/**
+ * Normalizes bundled GitHub Copilot models from the generated catalog: routes
+ * models with dedicated Copilot endpoints to the right transport, and applies
+ * the curated advertised effort levels instead of the catalog's blanket
+ * openai-completions opt-out. Unsupported bundled models keep explicit
+ * `supportsReasoningEffort: false` so they stay Off-only.
+ */
+export function applyBundledCopilotModelPolicy<TApi extends Api>(model: ApiModel<TApi>): ApiModel<TApi> {
+	if (model.provider !== "github-copilot") return model;
+	let result = model;
+	const inferredApi = inferCopilotApi(model.id);
+	if (
+		inferredApi !== model.api &&
+		(inferredApi === "openai-responses" || inferredApi === "anthropic-messages") &&
+		model.api === "openai-completions"
+	) {
+		result = { ...result, api: inferredApi as TApi };
+		if (result.compat) {
+			const { supportsStore, supportsDeveloperRole, supportsReasoningEffort, ...rest } = result.compat as Record<
+				string,
+				unknown
+			>;
+			if (Object.keys(rest).length === 0) delete result.compat;
+			else result.compat = rest as unknown as typeof result.compat;
+		}
+	}
+	const levels = getBundledCopilotReasoningEfforts(model.id);
+	if (result.api === "openai-completions") {
+		result = withCopilotCompat(result, {
+			supportsStore: false,
+			supportsDeveloperRole: false,
+			supportsReasoningEffort: levels !== undefined,
+		});
+		if (levels) {
+			result = {
+				...result,
+				reasoning: true,
+				thinking: createCopilotThinkingConfig(levels, result.api),
+			};
+		}
+	} else if (levels && result.reasoning) {
+		result = { ...result, thinking: createCopilotThinkingConfig(levels, result.api) };
+	}
+	return result;
+}
+
+/**
  * Returns a copy of the model with canonical thinking metadata attached.
  *
  * This helper belongs to catalog enrichment only. Runtime consumers should
@@ -324,6 +560,15 @@ function refreshModelThinkingInternal<TApi extends Api>(
 			if (mappedThinking) {
 				return thinkingsEqual(model.thinking, mappedThinking) ? model : { ...model, thinking: mappedThinking };
 			}
+		}
+	}
+	// Copilot's catalog advertises authoritative per-model effort levels. Preserve
+	// the mapped thinking config instead of widening or narrowing it from generic
+	// API defaults.
+	if (model.provider === "github-copilot") {
+		const normalizedThinking = sanitizeThinkingConfigForModel(model, model.thinking);
+		if (normalizedThinking) {
+			return normalizedThinking === model.thinking ? model : { ...model, thinking: normalizedThinking };
 		}
 	}
 	// Fixed partner-doc catalogs: their declared levels are authoritative, and id-based inference

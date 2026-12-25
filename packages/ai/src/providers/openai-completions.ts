@@ -2426,9 +2426,7 @@ function buildParams(
 	const messages = convertMessages(model, context, compat);
 	maybeAddOpenRouterAnthropicCacheControl(model, messages);
 	const supportsReasoningParams =
-		model.provider !== "github-copilot" &&
-		!isGroqCompoundReasoningUnsupported(model) &&
-		modelSupportsReasoningControl(model, resolvedBaseUrl);
+		!isGroqCompoundReasoningUnsupported(model) && modelSupportsReasoningControl(model, resolvedBaseUrl);
 
 	// Kimi (including via OpenRouter and Fireworks router-form IDs such as
 	// `accounts/fireworks/routers/kimi-*`) calculates TPM rate limits based on
