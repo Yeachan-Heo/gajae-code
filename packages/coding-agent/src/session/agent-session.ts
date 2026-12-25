@@ -10077,21 +10077,30 @@ export class AgentSession {
 		const generation = manager.getSessionIdentityGeneration();
 		const current = () =>
 			!signal?.aborted && this.sessionManager === manager && manager.getSessionIdentityGeneration() === generation;
-		const recover = () => {
+		const assertCurrent = () => {
+			if (signal?.aborted) throw promptPreflightCancelledError();
+			return current();
+		};
+		const recover = (): Promise<void> | undefined => {
+			if (signal?.aborted) return Promise.reject(promptPreflightCancelledError());
 			if (!current()) return;
-			return this.#checkRestartCleanup("turn")?.then(async changed => {
-				if (!current()) return;
+			const cleanup = this.#checkRestartCleanup("turn");
+			if (!cleanup) return;
+			return awaitPromptInvocationPreflight(cleanup, signal).then(async changed => {
+				if (!assertCurrent()) return;
 				this.#assertTranscriptAcceptsTurn();
-				if (await this.#needsTurnWorkflowGateRehydration(changed)) {
-					if (!current()) return;
-					await this.#attachAskToolIfWorkflowActive(undefined, true);
+				if (await this.#needsTurnWorkflowGateRehydration(changed, signal)) {
+					if (!assertCurrent()) return;
+					const attach = this.#attachAskToolIfWorkflowActive(undefined, true);
+					await (signal ? awaitPromptInvocationPreflight(attach, signal) : attach);
+					if (signal?.aborted) throw promptPreflightCancelledError();
 				}
 			});
 		};
 		const reclaim = reclaimCurrentSession(manager);
 		if (!reclaim) return recover();
-		return reclaim.then(result => {
-			if (signal?.aborted) return;
+		return reclaim.then(async result => {
+			if (!assertCurrent()) return;
 			if (result.refusal) throw result.refusal;
 			const ownership = manager.ownershipDecision;
 			if (result.status === "timed_out" && ownership !== "exempt" && ownership.mode === "enforce")
@@ -10100,7 +10109,7 @@ export class AgentSession {
 					"gjc could not check whether another process has this session open (the lock timed out), so this turn runs without a claim. It tries again on a later turn.",
 					"session-ownership",
 				);
-			return recover();
+			return await recover();
 		});
 	}
 
@@ -10114,10 +10123,16 @@ export class AgentSession {
 	 * external deactivation or replacement invalidates it without a full hydration
 	 * on unchanged turns.
 	 */
-	async #needsTurnWorkflowGateRehydration(changed: boolean): Promise<boolean> {
+	async #needsTurnWorkflowGateRehydration(changed: boolean, signal?: AbortSignal): Promise<boolean> {
 		if (changed) return true;
 		const sessionId = this.sessionManager.getSessionId();
 		const identityGeneration = this.sessionManager.getSessionIdentityGeneration();
+		const canPublish = () =>
+			!this.#isDisposed &&
+			!this.#sessionAdmissionClosing &&
+			!this.#sessionAdmissionClosed &&
+			this.sessionManager.getSessionId() === sessionId &&
+			this.sessionManager.getSessionIdentityGeneration() === identityGeneration;
 		if (this.#workflowHydrationRetrySessionId === sessionId) return true;
 		const confirmedEmpty = this.#workflowHydrationConfirmedEmpty;
 		if (confirmedEmpty?.sessionId === sessionId && confirmedEmpty.identityGeneration === identityGeneration)
@@ -10128,25 +10143,27 @@ export class AgentSession {
 			if (cached?.sessionId !== sessionId || cached.identityGeneration !== identityGeneration) return true;
 			let currentSignature: ActiveStateSignature | undefined;
 			try {
-				currentSignature = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
-			} catch {
+				const probe = computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+				currentSignature = signal ? await awaitPromptInvocationPreflight(probe, signal) : await probe;
+			} catch (error) {
+				if (isPromptPreflightCancelledError(error)) throw error;
 				currentSignature = undefined;
 			}
-			if (
-				this.#isDisposed ||
-				this.#sessionAdmissionClosing ||
-				this.sessionManager.getSessionId() !== sessionId ||
-				this.sessionManager.getSessionIdentityGeneration() !== identityGeneration
-			)
-				return true;
-			return !currentSignature || !activeStateSignaturesEqual(cached.durableSignature, currentSignature);
+			if (signal?.aborted) throw promptPreflightCancelledError();
+			if (!canPublish()) return true;
+			if (!currentSignature || !activeStateSignaturesEqual(cached.durableSignature, currentSignature)) return true;
+			// Reconcile a tool reset that removed ask while the durable workflow signature is unchanged.
+			this.#attachAskTool();
+			return false;
 		}
 		const activeSkillState = this.#activeSkillState;
 		const inMemoryActive =
 			activeSkillState &&
 			(!activeSkillState.sessionId || activeSkillState.sessionId === sessionId) &&
 			isCanonicalGjcWorkflowSkill(activeSkillState.skill);
-		return !inMemoryActive;
+		if (!inMemoryActive) return true;
+		if (canPublish()) this.#attachAskTool();
+		return false;
 	}
 
 	#queuedExtensionEvents: Promise<void> = Promise.resolve();
@@ -18589,14 +18606,28 @@ export class AgentSession {
 	 */
 	async refreshGjcSubskillTools(): Promise<void> {
 		if (this.#trustedPromptOnly) return;
+		const manager = this.sessionManager;
+		const startSessionId = manager.getSessionId();
+		const startIdentityGeneration = manager.getSessionIdentityGeneration();
+		const startPromptGeneration = this.#promptGeneration;
+		const startActiveSkillState = this.#activeSkillState;
+		const isCurrent = () =>
+			!this.#isDisposed &&
+			!this.#sessionAdmissionClosing &&
+			!this.#sessionAdmissionClosed &&
+			this.sessionManager === manager &&
+			manager.getSessionId() === startSessionId &&
+			manager.getSessionIdentityGeneration() === startIdentityGeneration &&
+			this.#promptGeneration === startPromptGeneration &&
+			this.#activeSkillState === startActiveSkillState;
+		const fence: SessionViewRestoreFence = { isCurrent, onApplied: () => {} };
 		// Retry failed restoration during turn preflight, not the cancellation-sensitive terminal path.
-		if (this.#workflowHydrationRetrySessionId === this.sessionManager.getSessionId()) {
+		if (this.#workflowHydrationRetrySessionId === startSessionId) {
 			await this.#attachAskToolIfWorkflowActive();
+			if (!isCurrent()) return;
 		}
-		const activeState = await readVisibleSkillActiveState(
-			this.sessionManager.getCwd(),
-			this.sessionManager.getSessionId(),
-		);
+		const activeState = await readVisibleSkillActiveState(manager.getCwd(), startSessionId);
+		if (!isCurrent()) return;
 		const activeSkill =
 			this.#activeSkillState?.skill ??
 			activeState?.skill ??
@@ -18613,16 +18644,18 @@ export class AgentSession {
 			this.#invalidateDiscoveryCaches();
 			await this.#applyActiveToolsByName(
 				previousActiveToolNames.filter(name => !previousGjcSubskillToolNames.has(name)),
+				{ fence },
 			);
 			return;
 		}
 
-		const cwd = this.sessionManager.getCwd();
-		const sessionId =
-			this.#activeSkillState?.sessionId ?? activeState?.session_id ?? this.sessionManager.getSessionId();
+		const cwd = manager.getCwd();
+		const sessionId = this.#activeSkillState?.sessionId ?? activeState?.session_id ?? startSessionId;
 		if (this.#gjcSubskillToolNames.size === 0 && !(await this.#hasActiveGjcSubskillTools(parent, sessionId))) return;
+		if (!isCurrent()) return;
 
 		const phase = await resolveCurrentPhaseForParent({ cwd, sessionId, parent });
+		if (!isCurrent()) return;
 		const reservedToolNames = Array.from(this.#toolRegistry.keys()).filter(
 			name => !this.#gjcSubskillToolNames.has(name),
 		);
@@ -18632,8 +18665,9 @@ export class AgentSession {
 			parent,
 			phase,
 			reservedToolNames,
-			includeProject: !this.sessionManager.isFilesystemConfined(),
+			includeProject: !manager.isFilesystemConfined(),
 		});
+		if (!isCurrent()) return;
 		const nextToolNames = customTools.map(tool => tool.name);
 		const uniqueToolNames = new Set(nextToolNames);
 		if (uniqueToolNames.size !== nextToolNames.length) {
@@ -18682,6 +18716,7 @@ export class AgentSession {
 					...autoActivatedGjcSubskillToolNames,
 				]),
 			),
+			{ fence },
 		);
 	}
 
@@ -18943,7 +18978,7 @@ export class AgentSession {
 		await this.#withSessionAdmission(
 			"prompt",
 			async () => {
-				const admissionGate = this.#sessionTurnAdmissionGate();
+				const admissionGate = this.#sessionTurnAdmissionGate(preflightSignal);
 				if (admissionGate) await admissionGate;
 			},
 			preflightSignal,
@@ -19792,7 +19827,7 @@ export class AgentSession {
 				onUnresolved: (intent, _outcome, cleanupCwd) =>
 					this.publishRestartCleanupWarning(identity, intent, assertCurrent, cleanupCwd),
 			});
-			if (recoveries.length > 0) changed = true;
+			if (recoveries.some(recovery => recovery.status !== "uncommitted")) changed = true;
 			if (recoveries.some(recovery => recovery.status === "failed" || recovery.status === "retry_pending")) {
 				logger.warn("Failed to recover a pending restart-from-audit cleanup; the next turn or open retries it");
 				assertCurrent();
@@ -19816,11 +19851,22 @@ export class AgentSession {
 	}
 
 	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence, skipConfirmedEmpty = false): Promise<void> {
-		if (this.#isDisposed || this.#sessionAdmissionClosing || (fence && !fence.isCurrent())) return;
-		const sessionId = this.sessionManager.getSessionId();
-		const identityGeneration = this.sessionManager.getSessionIdentityGeneration();
+		const manager = this.sessionManager;
+		const sessionId = manager.getSessionId();
+		const identityGeneration = manager.getSessionIdentityGeneration();
 		const promptGeneration = this.#promptGeneration;
 		const activeSkillState = this.#activeSkillState;
+		const isCurrent = () =>
+			!this.#isDisposed &&
+			!this.#sessionAdmissionClosing &&
+			!this.#sessionAdmissionClosed &&
+			this.sessionManager === manager &&
+			manager.getSessionId() === sessionId &&
+			manager.getSessionIdentityGeneration() === identityGeneration &&
+			this.#promptGeneration === promptGeneration &&
+			this.#activeSkillState === activeSkillState &&
+			(!fence || fence.isCurrent());
+		if (!isCurrent()) return;
 		const inMemoryActiveSkill =
 			activeSkillState &&
 			(!activeSkillState.sessionId || activeSkillState.sessionId === sessionId) &&
@@ -19844,14 +19890,7 @@ export class AgentSession {
 				} catch {
 					currentSignature = undefined;
 				}
-				if (
-					this.#isDisposed ||
-					this.#sessionAdmissionClosing ||
-					this.sessionManager.getSessionId() !== sessionId ||
-					this.#promptGeneration !== promptGeneration ||
-					this.#activeSkillState !== activeSkillState
-				)
-					return;
+				if (!isCurrent()) return;
 				if (currentSignature && activeStateSignaturesEqual(confirmedEmpty.durableSignature, currentSignature))
 					return;
 				this.#workflowHydrationConfirmedEmpty = undefined;
@@ -19861,6 +19900,7 @@ export class AgentSession {
 			} catch {
 				signatureBeforeRead = undefined;
 			}
+			if (!isCurrent()) return;
 			let retryHydration = false;
 			try {
 				const result = await readVisibleSkillActiveStateWithStatus(this.sessionManager.getCwd(), sessionId);
@@ -19884,19 +19924,14 @@ export class AgentSession {
 				});
 				retryHydration = true;
 			}
-			if (fence && !fence.isCurrent()) return;
+			if (!isCurrent()) return;
 			// Fence the async read against session, prompt, and skill-marker changes.
 			// Helper prompt start/end can leave promptGeneration unchanged, so accepting
 			// a read against a replaced marker could resurrect a cleared workflow.
 			if (
-				this.#isDisposed ||
-				this.#sessionAdmissionClosing ||
-				this.sessionManager.getSessionId() !== sessionId ||
-				this.#promptGeneration !== promptGeneration ||
-				this.#activeSkillState !== activeSkillState ||
-				(this.#activeSkillState &&
-					(!this.#activeSkillState.sessionId || this.#activeSkillState.sessionId === sessionId) &&
-					isCanonicalGjcWorkflowSkill(this.#activeSkillState.skill))
+				this.#activeSkillState &&
+				(!this.#activeSkillState.sessionId || this.#activeSkillState.sessionId === sessionId) &&
+				isCanonicalGjcWorkflowSkill(this.#activeSkillState.skill)
 			)
 				return;
 			if (retryHydration && !activeSkill) {
@@ -19905,39 +19940,29 @@ export class AgentSession {
 				return;
 			}
 		}
-		this.#workflowHydrationRetrySessionId = undefined;
 		if (activeSkill && isCanonicalGjcWorkflowSkill(activeSkill.trim())) {
+			const resolvedSkill = activeSkill.trim();
+			let verifiedSignature: ActiveStateSignature | undefined;
+			if (!inMemoryActiveSkill && signatureBeforeRead) {
+				let signatureAfterRead: ActiveStateSignature | undefined;
+				try {
+					signatureAfterRead = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+				} catch {
+					signatureAfterRead = undefined;
+				}
+				if (!isCurrent()) return;
+				if (signatureAfterRead && activeStateSignaturesEqual(signatureBeforeRead, signatureAfterRead)) {
+					verifiedSignature = signatureBeforeRead;
+				}
+			}
+			if (!isCurrent()) return;
+			this.#workflowHydrationRetrySessionId = undefined;
 			this.#workflowHydrationConfirmedEmpty = undefined;
 			if (!inMemoryActiveSkill) {
-				const resolvedSkill = activeSkill.trim();
 				this.#durableWorkflowSkillState = { skill: resolvedSkill, sessionId };
-				this.#durableWorkflowSignature = undefined;
-				if (signatureBeforeRead) {
-					let signatureAfterRead: ActiveStateSignature | undefined;
-					try {
-						signatureAfterRead = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
-					} catch {
-						signatureAfterRead = undefined;
-					}
-					if (
-						signatureAfterRead &&
-						activeStateSignaturesEqual(signatureBeforeRead, signatureAfterRead) &&
-						!this.#isDisposed &&
-						!this.#sessionAdmissionClosing &&
-						this.sessionManager.getSessionId() === sessionId &&
-						this.sessionManager.getSessionIdentityGeneration() === identityGeneration &&
-						this.#promptGeneration === promptGeneration &&
-						this.#activeSkillState === activeSkillState &&
-						this.#durableWorkflowSkillState?.skill === resolvedSkill &&
-						this.#durableWorkflowSkillState?.sessionId === sessionId
-					) {
-						this.#durableWorkflowSignature = {
-							sessionId,
-							identityGeneration,
-							durableSignature: signatureBeforeRead,
-						};
-					}
-				}
+				this.#durableWorkflowSignature = verifiedSignature
+					? { sessionId, identityGeneration, durableSignature: verifiedSignature }
+					: undefined;
 			}
 			if (fence) {
 				// Exact view restoration must join prompt rebuilding and fence its publication.
@@ -19950,15 +19975,13 @@ export class AgentSession {
 						persistMCPSelection: false,
 						fence,
 					});
-					if (applied === undefined || !fence.isCurrent())
+					if (applied === undefined || !isCurrent())
 						throw Object.assign(new Error("Session view changed."), { code: "resource_gone" });
 				}
 			} else {
 				this.#attachAskTool();
 			}
 		} else {
-			if (this.#durableWorkflowSkillState?.sessionId === sessionId) this.#durableWorkflowSkillState = undefined;
-			if (this.#durableWorkflowSignature?.sessionId === sessionId) this.#durableWorkflowSignature = undefined;
 			if (!inMemoryActiveSkill) {
 				let signatureAfterRead: ActiveStateSignature | undefined;
 				try {
@@ -19966,25 +19989,27 @@ export class AgentSession {
 				} catch {
 					signatureAfterRead = undefined;
 				}
+				if (!isCurrent()) return;
+				this.#workflowHydrationRetrySessionId = undefined;
+				if (this.#durableWorkflowSkillState?.sessionId === sessionId) this.#durableWorkflowSkillState = undefined;
+				if (this.#durableWorkflowSignature?.sessionId === sessionId) this.#durableWorkflowSignature = undefined;
 				if (
 					signatureBeforeRead &&
 					signatureAfterRead &&
-					activeStateSignaturesEqual(signatureBeforeRead, signatureAfterRead) &&
-					!this.#isDisposed &&
-					!this.#sessionAdmissionClosing &&
-					this.sessionManager.getSessionId() === sessionId &&
-					this.#promptGeneration === promptGeneration &&
-					this.#activeSkillState === activeSkillState
+					activeStateSignaturesEqual(signatureBeforeRead, signatureAfterRead)
 				) {
 					this.#workflowHydrationConfirmedEmpty = {
 						sessionId,
-						identityGeneration: this.sessionManager.getSessionIdentityGeneration(),
+						identityGeneration,
 						durableSignature: signatureBeforeRead,
 					};
 				} else {
 					this.#workflowHydrationConfirmedEmpty = undefined;
 				}
+				return;
 			}
+			if (!isCurrent()) return;
+			this.#workflowHydrationRetrySessionId = undefined;
 		}
 	}
 
@@ -21340,6 +21365,7 @@ export class AgentSession {
 						...options,
 						prependMessages: eagerTodoPrelude ? [eagerTodoPrelude.message] : undefined,
 						admissionLease: admission,
+						admissionSignal,
 						resetRetryReplaySafety: true,
 						workflowIntentDiff: workflowIntentDiff ?? undefined,
 					});
@@ -21650,6 +21676,7 @@ export class AgentSession {
 						onPreflightAccepted: undefined,
 						onPreflightAcceptCommit: commitAcceptance,
 						admissionLease: admission,
+						admissionSignal,
 						resetRetryReplaySafety: true,
 						skipCompactionCheck: options?.skipCompactionCheck,
 					});
@@ -21697,6 +21724,8 @@ export class AgentSession {
 			skipPostPromptRecoveryWait?: boolean;
 			predecessorAgentEndHold?: symbol;
 			admissionLease?: SessionAdmissionLease;
+			/** Original admission cancellation captured before internal awaits. */
+			admissionSignal?: AbortSignal;
 			skipInitialSteeringPoll?: boolean;
 			onRunAccepted?: (handle: AttemptRunHandle) => void;
 			onFinalPreflight?: (context: { hasPendingNextTurnMessages: boolean }) => Promise<boolean>;
@@ -21710,13 +21739,19 @@ export class AgentSession {
 		if (this.#parkAwaitedAutonomousPrompt(message)) return;
 		this.#assertTranscriptAcceptsTurn();
 		this.#assertNoHandoffTransition();
-		if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
-		await awaitPromptInvocationPreflight(this.#agentEndPublicationPromise, options?.preflightSignal);
-		const admissionGate = this.#sessionTurnAdmissionGate();
-		if (admissionGate) {
-			await admissionGate;
-			if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
-		}
+		const admissionSignal = options?.admissionSignal
+			? options.preflightSignal
+				? AbortSignal.any([options.admissionSignal, options.preflightSignal])
+				: options.admissionSignal
+			: options?.preflightSignal
+				? AbortSignal.any([this.#promptPreflightAbortController.signal, options.preflightSignal])
+				: this.#promptPreflightAbortController.signal;
+		if (admissionSignal.aborted) throw promptPreflightCancelledError();
+		await awaitPromptInvocationPreflight(this.#agentEndPublicationPromise, admissionSignal);
+		if (admissionSignal.aborted) throw promptPreflightCancelledError();
+		const admissionGate = this.#sessionTurnAdmissionGate(admissionSignal);
+		if (admissionGate) await admissionGate;
+		if (admissionSignal.aborted) throw promptPreflightCancelledError();
 		// Re-check after the publication await: a handoff can engage during that
 		// window, and #beginInFlight below would otherwise start a turn against the
 		// session being handed off.
