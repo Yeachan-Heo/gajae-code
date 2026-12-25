@@ -25,6 +25,7 @@ import { applyListLimit } from "./list-limit";
 import { formatFullOutputReference, type OutputMeta } from "./output-meta";
 import {
 	assertLocalOnlyReadPaths,
+	assertLocalOnlyReadPathsResolved,
 	assertRealpathInsideActiveWorkspace,
 	formatPathRelativeToCwd,
 	getActiveWorkspaceConfinement,
@@ -174,7 +175,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 
 		return untilAborted(signal, async () => {
 			const formatScopePath = (targetPath: string): string => formatPathRelativeToCwd(targetPath, this.session.cwd);
-			const fetchEnabled = this.session.settings.get("fetch.enabled");
+			const fetchEnabled = this.session.settings?.get("fetch.enabled") ?? true;
 			assertLocalOnlyReadPaths(paths, fetchEnabled);
 			validateFindPathInputs(paths);
 			const rawPatterns = paths.map(normalizeFindPathInput);
@@ -205,6 +206,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 			if (normalizedPatterns.some(pattern => pattern.length === 0)) {
 				throw new ToolError("`paths` must contain non-empty globs or paths");
 			}
+			await assertLocalOnlyReadPathsResolved(normalizedPatterns, this.session.cwd, fetchEnabled);
 
 			// Tolerate missing entries in a multi-path call: skip ones whose base
 			// directory is gone, and only error if every entry is missing. Single
@@ -226,6 +228,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 			const hasGlob = multiPattern ? true : (parsedPattern?.hasGlob ?? false);
 			const globPattern = multiPattern?.globPattern ?? parsedPattern?.globPattern ?? "**/*";
 			const searchPath = resolveToCwd(multiPattern?.basePath ?? parsedPattern?.basePath ?? ".", this.session.cwd);
+			await assertLocalOnlyReadPathsResolved([searchPath], this.session.cwd, fetchEnabled);
 			await assertRealpathInsideActiveWorkspace(searchPath);
 			const scopePath = multiPattern?.scopePath ?? formatScopePath(searchPath);
 

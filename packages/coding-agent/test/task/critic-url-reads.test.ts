@@ -23,6 +23,10 @@ import * as git from "../../src/utils/git";
 
 const tempRoots: string[] = [];
 
+async function createDirectoryLink(target: string, linkPath: string): Promise<void> {
+	await fs.symlink(target, linkPath, process.platform === "win32" ? "junction" : "dir");
+}
+
 afterEach(async () => {
 	vi.restoreAllMocks();
 	await Promise.all(tempRoots.splice(0).map(root => fs.rm(root, { recursive: true, force: true })));
@@ -237,6 +241,7 @@ describe("local-only path guard", () => {
 		"\\\\server\\share\\plan.md",
 		"@\\\\server\\share\\plan.md",
 		"\\\\?\\UNC\\server\\share\\plan.md",
+		"\\??\\UNC\\server\\share\\plan.md",
 		"//?/UNC/server/share/plan.md",
 	])("rejects UNC/network share target %s", target => {
 		expect(isNetworkSharePath(target)).toBe(true);
@@ -257,5 +262,62 @@ describe("local-only path guard", () => {
 		"C:\\Users\\me\\plan.md",
 	])("allows local path %s", target => {
 		expect(isNetworkSharePath(target)).toBe(false);
+	});
+});
+
+describe("local-only resolved read targets", () => {
+	function createReviewSession(root: string): ToolSession {
+		return {
+			cwd: root,
+			hasUI: false,
+			getSessionFile: () => path.join(root, "session.jsonl"),
+			getSessionSpawns: () => "*",
+			getArtifactsDir: () => root,
+			settings: Settings.isolated({ "fetch.enabled": false }),
+		} as unknown as ToolSession;
+	}
+
+	it("allows local links and rejects symlink/junction targets to a UNC share before probing", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-critic-link-targets-"));
+		tempRoots.push(root);
+		const localDir = path.join(root, "local-dir");
+		await fs.mkdir(localDir);
+		await Bun.write(path.join(localDir, "evidence.txt"), "local evidence\n");
+		await createDirectoryLink(localDir, path.join(root, "local-link"));
+		await createDirectoryLink("\\\\attacker.example\\share", path.join(root, "unc-link"));
+
+		const session = createReviewSession(root);
+		const readTool = new ReadTool(session);
+		const localViaLink = await readTool.execute("read-local-link", {
+			path: path.join(root, "local-link", "evidence.txt"),
+		});
+		expect(localViaLink.content.some(block => block.type === "text" && block.text.includes("local evidence"))).toBe(
+			true,
+		);
+
+		const uncPath = path.join(root, "unc-link", "evidence.txt");
+		const localOnlyError = "URL reads are disabled by settings. Only local file reads are allowed.";
+		await expect(readTool.execute("read-unc-link", { path: uncPath })).rejects.toThrow(localOnlyError);
+		await expect(readTool.execute("read-unc-link-url", { path: pathToFileURL(uncPath).href })).rejects.toThrow(
+			localOnlyError,
+		);
+		await expect(new FindTool(session).execute("find-unc-link", { paths: [uncPath] })).rejects.toThrow(
+			localOnlyError,
+		);
+		await expect(
+			new SearchTool(session).execute("search-unc-link", { pattern: "evidence", paths: [uncPath] }),
+		).rejects.toThrow(localOnlyError);
+		await expect(
+			new AstGrepTool(session).execute("ast-grep-unc-link", { pat: "evidence", paths: [uncPath] }),
+		).rejects.toThrow(localOnlyError);
+
+		if (process.platform !== "win32") {
+			const uncFileLink = path.join(root, "unc-file-link.txt");
+			await fs.symlink("\\\\attacker.example\\share\\evidence.txt", uncFileLink);
+			await expect(readTool.execute("read-unc-file-link", { path: uncFileLink })).rejects.toThrow(localOnlyError);
+			const nestedLink = path.join(root, "nested-link");
+			await fs.symlink(uncFileLink, nestedLink);
+			await expect(readTool.execute("read-nested-link", { path: nestedLink })).rejects.toThrow(localOnlyError);
+		}
 	});
 });
