@@ -84,7 +84,7 @@ function seedLegacySettings(home: string, disabled: string[] = []) {
 	}
 }
 
-test("legacy policy is absent-only and an active journal prevents verification", async () => {
+test("legacy agent database policy is not read and an active journal does not affect preflight", async () => {
 	await fixture(true, async home => {
 		seedLegacySettings(home, ["openai"]);
 		await Bun.write(
@@ -93,11 +93,15 @@ test("legacy policy is absent-only and an active journal prevents verification",
 		);
 		const args = ["--profile", "direct"];
 		const before = await snapshot(home);
-		expect((await run(home, args)).value.availability).toBe("provider_not_configured");
+		const legacy = await run(home, args);
+		expect(legacy.value.status).toBe("resolved");
+		expect(legacy.value.availability).toBe("auth_unknown");
 		expect(await snapshot(home)).toEqual(before);
 		await Bun.write(path.join(home, "agent/agent.db-wal"), "active");
 		const active = await snapshot(home);
-		expect((await run(home, args)).value.status).toBe("unverified");
+		const activeResult = await run(home, args);
+		expect(activeResult.value.status).toBe("resolved");
+		expect(activeResult.value.availability).toBe("auth_unknown");
 		expect(await snapshot(home)).toEqual(active);
 		await Bun.write(path.join(home, "agent/config.yml"), "disabledProviders: []\n");
 		const overridden = await snapshot(home);

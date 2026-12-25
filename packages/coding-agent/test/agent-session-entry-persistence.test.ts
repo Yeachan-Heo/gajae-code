@@ -532,6 +532,7 @@ describe("AgentSession entry persistence", () => {
 		f.session.agent.followUp(user("queued legacy follow-up"));
 		const continueQueued = vi.spyOn(f.session.agent, "continueQueuedMessages").mockImplementation(async options => {
 			options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
+			f.session.agent.clearFollowUpQueue();
 		});
 		const continueAll = vi.spyOn(f.session.agent, "continue").mockResolvedValue(undefined);
 		let callbackSaw: { appended: boolean; hasPostPromptWork: boolean } | undefined;

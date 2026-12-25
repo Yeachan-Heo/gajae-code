@@ -567,6 +567,7 @@ describe("AgentSession auto-compaction continuation", () => {
 			.spyOn(session.agent, "continueQueuedMessages")
 			.mockImplementation(async options => {
 				options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
+				session.agent.clearFollowUpQueue();
 			});
 		const events: Array<Extract<AgentSessionEvent, { type: "auto_compaction_end" }>> = [];
 		session.subscribe(event => {
@@ -614,6 +615,7 @@ describe("AgentSession auto-compaction continuation", () => {
 			.spyOn(session.agent, "continueQueuedMessages")
 			.mockImplementation(async options => {
 				options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
+				session.agent.clearSteeringQueue();
 			});
 
 		sessionManager.appendMessage({ role: "user", content: "resumable boundary", timestamp: Date.now() - 1 });
