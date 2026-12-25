@@ -159,9 +159,8 @@ it("does not re-admit a committed SIXEL row or write the fallback placeholder to
 
 	const width = 100;
 	const rows = 10;
-	// After the running preview compacts to one row, leave exactly enough settled
-	// rows below the image to place it at the committed frontier (rows - compact - footer).
-	const afterImageRows = rows - 1 - 2;
+	// Leave exactly enough settled rows below the image to place it at the
+	// committed frontier using the running card's bounded preview height.
 	const fixedRow = (label: string) => label.padEnd(32, ".");
 	const testTerminal = new VirtualTerminal(width, rows, { isProcessTerminal: true });
 	const tui = new TUI(testTerminal, undefined, { widthSettleMs: 0 });
@@ -170,6 +169,7 @@ it("does not re-admit a committed SIXEL row or write the fallback placeholder to
 	const footer: Component = { render: () => ["editor", "footer"], invalidate() {} };
 	const settled = new ToolExecutionComponent("custom", {}, {}, undefined, tui);
 	const running = new ToolExecutionComponent("bash", { command: "printf running" }, {}, undefined, tui);
+	const afterImageRows = rows - running.render(width).length - 2;
 	chat.addChild(settled);
 	chat.addChild(running);
 	tui.addChild(split);
