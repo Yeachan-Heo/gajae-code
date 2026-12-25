@@ -1,3 +1,5 @@
 ### Fixed
 
 - Restrict `/goal drop --force` to human confirmation in a trusted local interactive session. It durably cancels Ultragoal, prevents continuation and requests termination of only the owned execution while preserving audit history without marking the goal complete. SDK clients cannot force a stop.
+- Keep the Ultragoal stop fence effective when a session reopens under another config root: host evidence carries a key identifier and unverifiable stop markers fail closed instead of being treated as absent.
+- Remove the public model-reachable Ultragoal cancellation helper and require a live human-stop session authority to publish a durable cancellation.

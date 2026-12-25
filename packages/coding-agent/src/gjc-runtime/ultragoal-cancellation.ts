@@ -1,7 +1,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { signHostEvidence, verifyHostEvidence } from "../config/machine-identity";
+import { signHostEvidenceEnvelope, verifyHostEvidenceStatus } from "../config/machine-identity";
 import { sessionUltragoalDir } from "./session-layout";
 
 export function humanCancellationPath(cwd: string, sessionId: string): string {
@@ -20,10 +20,16 @@ export function inlineGoalCancellationPath(cwd: string, sessionId: string, goalI
 }
 
 export type HumanCancellationMarker = { held: true; goalId: string } | { held: true; scope: "run" };
-export type SignedHumanCancellationMarker = HumanCancellationMarker & { hostAuth: string };
+export type SignedHumanCancellationMarker = HumanCancellationMarker & {
+	hostAuth: string;
+	hostAuthKeyId: string;
+};
 export type InlineGoalCancellationMarker = { held: true; publicationPending?: true; eventId?: string };
-export type SignedInlineGoalCancellationMarker = InlineGoalCancellationMarker & { hostAuth: string };
-export type PublicationGenerationMarker = { generation: string; hostAuth: string };
+export type SignedInlineGoalCancellationMarker = InlineGoalCancellationMarker & {
+	hostAuth: string;
+	hostAuthKeyId: string;
+};
+export type PublicationGenerationMarker = { generation: string; hostAuth: string; hostAuthKeyId: string };
 
 const HUMAN_CANCELLATION_DOMAIN = "ultragoal-human-cancellation";
 const INLINE_CANCELLATION_DOMAIN = "ultragoal-inline-cancellation";
@@ -74,8 +80,11 @@ export async function createHumanCancellationMarker(
 	goalId?: string,
 ): Promise<SignedHumanCancellationMarker> {
 	const marker = humanMarkerShape(goalId);
-	const hostAuth = await signHostEvidence(HUMAN_CANCELLATION_DOMAIN, humanMarkerPayload(cwd, sessionId, marker));
-	return { ...marker, hostAuth };
+	const envelope = await signHostEvidenceEnvelope(
+		HUMAN_CANCELLATION_DOMAIN,
+		humanMarkerPayload(cwd, sessionId, marker),
+	);
+	return { ...marker, ...envelope };
 }
 
 type InlineMarkerOptions = { publicationPending?: boolean; eventId?: string };
@@ -109,11 +118,11 @@ export async function createInlineGoalCancellationMarkerAtFile(
 	options: InlineMarkerOptions = {},
 ): Promise<SignedInlineGoalCancellationMarker> {
 	const marker = inlineMarkerShape(options);
-	const hostAuth = await signHostEvidence(
+	const envelope = await signHostEvidenceEnvelope(
 		INLINE_CANCELLATION_DOMAIN,
 		inlineMarkerPayload(cwd, sessionId, file, marker),
 	);
-	return { ...marker, hostAuth };
+	return { ...marker, ...envelope };
 }
 
 export async function createPublicationGenerationMarker(
@@ -122,11 +131,11 @@ export async function createPublicationGenerationMarker(
 	eventId: string,
 ): Promise<PublicationGenerationMarker> {
 	if (!eventId) throw new Error("Publication generation requires an event id.");
-	const hostAuth = await signHostEvidence(
+	const envelope = await signHostEvidenceEnvelope(
 		PUBLICATION_GENERATION_DOMAIN,
 		publicationMarkerPayload(cwd, sessionId, eventId),
 	);
-	return { generation: eventId, hostAuth };
+	return { generation: eventId, ...envelope };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -143,63 +152,101 @@ async function readRegularJsonFile(file: string): Promise<unknown | undefined> {
 	}
 }
 
+type MarkerVerification<T> =
+	| { state: "absent" }
+	| { state: "trusted"; marker: T }
+	| { state: "unverifiable"; marker: T };
+
+const HOST_AUTH_PATTERN = /^[0-9a-f]{64}$/;
+const HOST_AUTH_KEY_ID_PATTERN = /^[0-9a-f]{32}$/;
+
+async function verifyMarkerEvidence<T>(
+	domain: string,
+	payload: string,
+	hostAuth: unknown,
+	keyId: unknown,
+	marker: T,
+): Promise<MarkerVerification<T>> {
+	if (typeof hostAuth !== "string" || !HOST_AUTH_PATTERN.test(hostAuth)) return { state: "absent" };
+	if (keyId !== undefined && (typeof keyId !== "string" || !HOST_AUTH_KEY_ID_PATTERN.test(keyId))) {
+		return { state: "absent" };
+	}
+	const verification = await verifyHostEvidenceStatus(domain, payload, hostAuth, keyId);
+	if (verification === "valid") return { state: "trusted", marker };
+	if (verification === "unverifiable") return { state: "unverifiable", marker };
+	return { state: "absent" };
+}
+
 async function readAuthenticatedHumanMarker(
 	cwd: string,
 	sessionId: string,
-): Promise<HumanCancellationMarker | undefined> {
+): Promise<MarkerVerification<HumanCancellationMarker>> {
 	const raw = await readRegularJsonFile(humanCancellationPath(cwd, sessionId));
-	if (!isRecord(raw) || raw.held !== true) return undefined;
+	if (!isRecord(raw) || raw.held !== true) return { state: "absent" };
 	const hostAuth = raw.hostAuth;
-	if (typeof hostAuth !== "string") return undefined;
+	if (typeof hostAuth !== "string") return { state: "absent" };
+	const keyId = Object.hasOwn(raw, "hostAuthKeyId") ? raw.hostAuthKeyId : undefined;
 	const keys = Object.keys(raw);
 	let marker: HumanCancellationMarker;
 	if (Object.hasOwn(raw, "goalId")) {
-		if (keys.some(key => key !== "held" && key !== "goalId" && key !== "hostAuth")) return undefined;
-		if (typeof raw.goalId !== "string" || raw.goalId.length === 0) return undefined;
+		if (keys.some(key => key !== "held" && key !== "goalId" && key !== "hostAuth" && key !== "hostAuthKeyId"))
+			return { state: "absent" };
+		if (typeof raw.goalId !== "string" || raw.goalId.length === 0) return { state: "absent" };
 		marker = { held: true, goalId: raw.goalId };
 	} else if (raw.scope === "run") {
-		if (keys.some(key => key !== "held" && key !== "scope" && key !== "hostAuth")) return undefined;
+		if (keys.some(key => key !== "held" && key !== "scope" && key !== "hostAuth" && key !== "hostAuthKeyId"))
+			return { state: "absent" };
 		marker = { held: true, scope: "run" };
 	} else {
-		return undefined;
+		return { state: "absent" };
 	}
-	if (!(await verifyHostEvidence(HUMAN_CANCELLATION_DOMAIN, humanMarkerPayload(cwd, sessionId, marker), hostAuth))) {
-		return undefined;
-	}
-	return marker;
+	return await verifyMarkerEvidence(
+		HUMAN_CANCELLATION_DOMAIN,
+		humanMarkerPayload(cwd, sessionId, marker),
+		hostAuth,
+		keyId,
+		marker,
+	);
 }
 
 async function readAuthenticatedInlineMarker(
 	cwd: string,
 	sessionId: string,
 	file: string,
-): Promise<InlineGoalCancellationMarker | undefined> {
+): Promise<MarkerVerification<InlineGoalCancellationMarker>> {
 	const raw = await readRegularJsonFile(file);
-	if (!isRecord(raw) || raw.held !== true) return undefined;
+	if (!isRecord(raw) || raw.held !== true) return { state: "absent" };
 	const hostAuth = raw.hostAuth;
-	if (typeof hostAuth !== "string") return undefined;
+	if (typeof hostAuth !== "string") return { state: "absent" };
+	const keyId = Object.hasOwn(raw, "hostAuthKeyId") ? raw.hostAuthKeyId : undefined;
 	const keys = Object.keys(raw);
-	if (keys.some(key => key !== "held" && key !== "publicationPending" && key !== "eventId" && key !== "hostAuth"))
-		return undefined;
+	if (
+		keys.some(
+			key =>
+				key !== "held" &&
+				key !== "publicationPending" &&
+				key !== "eventId" &&
+				key !== "hostAuth" &&
+				key !== "hostAuthKeyId",
+		)
+	)
+		return { state: "absent" };
 	const publicationPending = Object.hasOwn(raw, "publicationPending") ? raw.publicationPending : undefined;
-	if (publicationPending !== undefined && publicationPending !== true) return undefined;
+	if (publicationPending !== undefined && publicationPending !== true) return { state: "absent" };
 	const eventId = Object.hasOwn(raw, "eventId") ? raw.eventId : undefined;
-	if (eventId !== undefined && (typeof eventId !== "string" || eventId.length === 0)) return undefined;
-	if (publicationPending === true && eventId === undefined) return undefined;
-	if (publicationPending !== true && eventId !== undefined) return undefined;
+	if (eventId !== undefined && (typeof eventId !== "string" || eventId.length === 0)) return { state: "absent" };
+	if (publicationPending === true && eventId === undefined) return { state: "absent" };
+	if (publicationPending !== true && eventId !== undefined) return { state: "absent" };
 	const marker: InlineGoalCancellationMarker = publicationPending
 		? { held: true, publicationPending: true, eventId: eventId as string }
 		: { held: true };
-	if (
-		!(await verifyHostEvidence(
-			INLINE_CANCELLATION_DOMAIN,
-			inlineMarkerPayload(cwd, sessionId, file, marker),
-			hostAuth,
-		))
-	) {
-		return undefined;
-	}
-	return marker;
+	return await verifyMarkerEvidence(
+		INLINE_CANCELLATION_DOMAIN,
+		inlineMarkerPayload(cwd, sessionId, file, marker),
+		hostAuth,
+		keyId,
+		marker,
+	);
 }
 
 async function scanAuthenticatedInlineMarkers(
@@ -216,31 +263,40 @@ async function scanAuthenticatedInlineMarkers(
 		return { entries: [], unreadable: true };
 	}
 	const entries: Array<{ file: string; marker: InlineGoalCancellationMarker }> = [];
+	let unreadable = false;
 	for (const entry of dirents) {
 		if (!entry.name.startsWith(INLINE_CANCELLATION_PREFIX) || !entry.name.endsWith(".json")) continue;
 		if (!entry.isFile()) continue;
 		const file = path.join(dir, entry.name);
-		const marker = await readAuthenticatedInlineMarker(cwd, sessionId, file);
-		if (marker) entries.push({ file, marker });
+		const result = await readAuthenticatedInlineMarker(cwd, sessionId, file);
+		if (result.state === "trusted") entries.push({ file, marker: result.marker });
+		// A marker present but unverifiable (unknown config-root secret) cannot be
+		// treated as absent without reopening a stopped run.
+		else if (result.state === "unverifiable") unreadable = true;
 	}
-	return { entries, unreadable: false };
+	return { entries, unreadable };
 }
 
 /** Read the identity carried by an authenticated shared fence without following symlinks. */
 export async function readHumanCancellationGoalId(cwd: string, sessionId: string): Promise<string | undefined> {
-	const marker = await readAuthenticatedHumanMarker(cwd, sessionId);
-	return marker && "goalId" in marker ? marker.goalId : undefined;
+	const result = await readAuthenticatedHumanMarker(cwd, sessionId);
+	if (result.state === "absent") return undefined;
+	// Preserve the identity claimed by an unverifiable fence so a restart under
+	// another config root cannot rewrite the hold as an identity-less marker.
+	return "goalId" in result.marker ? result.marker.goalId : undefined;
 }
 
 /**
  * User-provenance goals may bypass the Ultragoal run hold so fresh ordinary
  * goals remain admissible after a stop. The shared fence can still identify
- * the interrupted user goal. Unauthenticated workspace markers never hold.
+ * the interrupted user goal. Unauthenticated workspace markers never hold;
+ * a fence whose installation key cannot be established fails closed.
  */
 export async function humanCancellationHoldsGoal(cwd: string, sessionId: string, goalId: string): Promise<boolean> {
-	const marker = await readAuthenticatedHumanMarker(cwd, sessionId);
-	if (!marker) return false;
-	return "goalId" in marker ? marker.goalId === goalId : false;
+	const result = await readAuthenticatedHumanMarker(cwd, sessionId);
+	if (result.state === "absent") return false;
+	if (result.state === "unverifiable") return true;
+	return "goalId" in result.marker ? result.marker.goalId === goalId : false;
 }
 
 /**
@@ -273,16 +329,18 @@ export async function readPublicationGeneration(cwd: string, sessionId: string):
 	const raw = await readRegularJsonFile(publicationGenerationPath(cwd, sessionId));
 	if (!isRecord(raw)) return undefined;
 	const keys = Object.keys(raw);
-	if (keys.some(key => key !== "generation" && key !== "hostAuth")) return undefined;
+	if (keys.some(key => key !== "generation" && key !== "hostAuth" && key !== "hostAuthKeyId")) return undefined;
 	const generation = raw.generation;
 	const hostAuth = raw.hostAuth;
+	const keyId = Object.hasOwn(raw, "hostAuthKeyId") ? raw.hostAuthKeyId : undefined;
 	if (typeof generation !== "string" || generation.length === 0 || typeof hostAuth !== "string") return undefined;
 	if (
-		!(await verifyHostEvidence(
+		(await verifyHostEvidenceStatus(
 			PUBLICATION_GENERATION_DOMAIN,
 			publicationMarkerPayload(cwd, sessionId, generation),
 			hostAuth,
-		))
+			keyId,
+		)) !== "valid"
 	) {
 		return undefined;
 	}
@@ -291,7 +349,7 @@ export async function readPublicationGeneration(cwd: string, sessionId: string):
 
 /** Project files can veto continuation only when they carry authenticated host evidence. */
 export async function isUltragoalRunHeld(cwd: string, sessionId: string): Promise<boolean> {
-	return (await readAuthenticatedHumanMarker(cwd, sessionId)) !== undefined;
+	return (await readAuthenticatedHumanMarker(cwd, sessionId)).state !== "absent";
 }
 
 export async function inlineGoalCancellationEvidenceExists(
@@ -300,7 +358,7 @@ export async function inlineGoalCancellationEvidenceExists(
 	goalId: string,
 ): Promise<boolean> {
 	const file = inlineGoalCancellationPath(cwd, sessionId, goalId);
-	return (await readAuthenticatedInlineMarker(cwd, sessionId, file)) !== undefined;
+	return (await readAuthenticatedInlineMarker(cwd, sessionId, file)).state !== "absent";
 }
 
 export async function cancellationEvidenceExists(file: string): Promise<boolean> {

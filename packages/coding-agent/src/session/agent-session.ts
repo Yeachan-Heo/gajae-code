@@ -487,8 +487,8 @@ import {
 	humanCancellationHoldsGoal,
 	inlineGoalCancellationEvidenceExists,
 } from "../gjc-runtime/ultragoal-cancellation";
+import { cancelUltragoalRun, registerUltragoalHumanStopSession } from "../gjc-runtime/ultragoal-human-stop-service";
 import {
-	cancelUltragoalRun,
 	hasUnfinishedUltragoalState,
 	isUltragoalRunHeld,
 	reconcilePendingInlineGoalCancellations,
@@ -7588,6 +7588,7 @@ export class AgentSession {
 
 	constructor(config: AgentSessionConfig) {
 		bindInteractiveGoalStop(this, () => this.#captureGoalStop());
+		registerUltragoalHumanStopSession(this);
 		this.agent = config.agent;
 		this.agent.setProvisionalAssistantMessageEventInterceptor((message, assistantMessageEvent) => {
 			const contentIndex = assistantMessageEvent.contentIndex ?? 0;
@@ -19854,7 +19855,7 @@ export class AgentSession {
 			if (!current()) throw new Error("Goal stop scope changed. Confirm again in the original workspace.");
 		};
 		try {
-			durable = await cancelUltragoalRun(cwd, sessionId, confirmation, durable, retry ? undefined : onCommit, {
+			durable = await cancelUltragoalRun(this, confirmation, durable, retry ? undefined : onCommit, {
 				identity: authoritativeIdentity,
 				revalidate: revalidateIdentity,
 				onExistingCommit,

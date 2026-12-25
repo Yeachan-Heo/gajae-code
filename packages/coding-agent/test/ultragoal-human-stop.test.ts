@@ -7,6 +7,7 @@ import { getBundledModel } from "@gajae-code/ai/models";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { TempDir } from "@gajae-code/utils";
 import { AsyncJobManager } from "../src/async/job-manager";
+import { signHostEvidence } from "../src/config/machine-identity";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { consumePendingGoalModeRequest, writePendingGoalModeRequest } from "../src/gjc-runtime/goal-mode-request";
@@ -22,8 +23,9 @@ import {
 	isUltragoalRunHeld,
 } from "../src/gjc-runtime/ultragoal-cancellation";
 import { formatUltragoalNudgeMessage, isUltragoalPauseBlocked } from "../src/gjc-runtime/ultragoal-guard";
+import { cancelUltragoalRun } from "../src/gjc-runtime/ultragoal-human-stop-service";
+import * as ultragoalRuntime from "../src/gjc-runtime/ultragoal-runtime";
 import {
-	cancelUltragoalRun,
 	createUltragoalPlan,
 	getUltragoalStatus,
 	readUltragoalLedger,
@@ -58,6 +60,7 @@ import { getWorkflowMutationDecision } from "../src/skill-state/workflow-mutatio
 import type { ToolSession } from "../src/tools";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { installExactIdentityNatives } from "./helpers/exact-identity-natives";
+import { withTempHome } from "./helpers/temp-home";
 
 installExactIdentityNatives();
 const cleanups: Array<() => Promise<void>> = [];
@@ -2149,6 +2152,57 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("a stop fence committed under one config root still holds when restarted under another", async () => {
+		let h: Awaited<ReturnType<typeof harness>> | undefined;
+		await withTempHome(async () => {
+			const created = await harness("steer", true, true, { goal: "user" });
+			h = created;
+			const cwd = created.manager.getCwd();
+			const sessionId = created.manager.getSessionId();
+			const saved = created.session.getGoalModeState()!;
+			const hold = humanCancellationPath(cwd, sessionId);
+			const write = stateWriter.writeJsonAtomic;
+			const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+				const result = await write(...args);
+				if (args[0] === hold) throw new Error("simulated process exit");
+				return result;
+			});
+			try {
+				await expect(created.stop()).rejects.toThrow("simulated process exit");
+			} finally {
+				spy.mockRestore();
+			}
+			expect(await Bun.file(hold).json()).toMatchObject({ held: true, goalId: saved.goal.id });
+		});
+		const persisted = h!;
+		const cwd = persisted.manager.getCwd();
+		const sessionId = persisted.manager.getSessionId();
+		const saved = persisted.session.getGoalModeState()!;
+		await withTempHome(async () => {
+			// Initialize the other config root's own installation secret so the
+			// reused marker is verified against an unknown key, not merely a missing one.
+			await signHostEvidence("test-config-root", "probe");
+			expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+			expect(await humanCancellationHoldsGoal(cwd, sessionId, saved.goal.id)).toBe(true);
+			const restarted = new AgentSession({
+				agent: new Agent({ initialState: { tools: [], messages: [] } }),
+				sessionManager: persisted.manager,
+				settings: persisted.settings,
+				modelRegistry: persisted.registry,
+			});
+			try {
+				await Bun.sleep(50);
+				expect(restarted.getGoalModeState()).toMatchObject({ enabled: false, goal: saved.goal });
+				expect(await restarted.goalRuntime.buildContinuationPromptIfAllowed()).toBeUndefined();
+				await expect(restarted.goalRuntime.resumeGoal()).rejects.toThrow("held");
+				expect((await readUltragoalPlan(cwd, sessionId))?.stopHeld).toBe(true);
+			} finally {
+				await restarted.dispose();
+				persisted.session.setGoalModeState(undefined);
+			}
+		});
+	});
+
 	test("an identity-less startup retry preserves the saved goal's hold identity", async () => {
 		const h = await harness("steer", true, true, { goal: "user" });
 		const cwd = h.root.path();
@@ -2161,8 +2215,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(fsSync.existsSync(marker)).toBe(false);
 		// A force-drop retry during startup can run before saved-goal restoration captures the goal ID.
 		await cancelUltragoalRun(
-			cwd,
-			sessionId,
+			h.session,
 			{ eventId: crypto.randomUUID(), cancelledAt: new Date().toISOString(), audited: true },
 			false,
 			() => {},
@@ -2540,6 +2593,43 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(await h.session.isGoalRunCancelled()).toBe(true);
 		expect(setTools.mock.calls.some(([names]) => Array.isArray(names) && names.includes("goal"))).toBe(false);
 		setTools.mockRestore();
+	});
+
+	test("package runtime module does not expose a model-callable ultragoal cancellation helper", () => {
+		expect(Object.hasOwn(ultragoalRuntime, "cancelUltragoalRun")).toBe(false);
+	});
+
+	test("package exports block private cancellation and host-evidence modules", async () => {
+		const pkg = (await Bun.file(path.join(import.meta.dir, "..", "package.json")).json()) as {
+			exports?: Record<string, unknown>;
+		};
+		for (const key of [
+			"./gjc-runtime/ultragoal-cancellation",
+			"./gjc-runtime/ultragoal-cancellation.js",
+			"./gjc-runtime/ultragoal-human-stop-service",
+			"./gjc-runtime/ultragoal-human-stop-service.js",
+			"./config/machine-identity",
+			"./config/machine-identity.js",
+		]) {
+			expect(pkg.exports?.[key], key).toBeNull();
+		}
+	});
+
+	test("ultragoal cancellation rejects an unregistered session authority without writing a hold", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const forgedSession = { sessionManager: h.manager } as unknown as AgentSession;
+		await expect(
+			cancelUltragoalRun(
+				forgedSession,
+				{ eventId: crypto.randomUUID(), cancelledAt: new Date().toISOString(), audited: false },
+				true,
+				() => {},
+			),
+		).rejects.toThrow("human-stop session authority");
+		expect(fsSync.existsSync(humanCancellationPath(cwd, sessionId))).toBe(false);
+		expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(false);
 	});
 
 	test("model goal tool rejects force", async () => {
