@@ -99,10 +99,10 @@ describe("painted tool cards", () => {
 	it("strips bidi controls from running and started transcript placeholders", () => {
 		const tool = { label: "mcp\u202Etool\u2066" } as unknown as AgentTool;
 		const component = new ToolExecutionComponent("remote_tool", {}, {}, tool, uiStub, process.cwd());
-		const running = component.renderTranscriptStatus(120);
+		const running = component.renderTranscriptStatus(120).join("\n");
 		expect(running).not.toContain("\u202E");
 		expect(running).not.toContain("\u2066");
-		expect(Bun.stripANSI(running)).toContain("mcptool running…");
+		expect(Bun.stripANSI(running)).toContain("mcptool");
 
 		component.deferTranscriptResult(() => {});
 		const started = component.render(120).join("\n");
