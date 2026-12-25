@@ -41,6 +41,11 @@ export function needsTelegramDaemonGenerationGuard(paths: readonly string[]): bo
 // suites across the matrix. Dev keeps the default; Main CI full mode overrides
 // via CI_CODING_AGENT_TEST_SHARDS to bound the long tail.
 const DEFAULT_CODING_AGENT_TEST_SHARDS = 8;
+// Mirrors the coding-agent tests excluded from package shards in
+// scripts/run-bun-test-files.ts; they must stay standalone when shards run.
+const CODING_AGENT_SHARD_EXCLUDED_TEST_PATHS = new Set([
+	"packages/coding-agent/test/tools/bash-master-owner-session-id.test.ts",
+]);
 
 function codingAgentTestShards(): number {
 	return positiveIntFromEnv("CI_CODING_AGENT_TEST_SHARDS", DEFAULT_CODING_AGENT_TEST_SHARDS);
@@ -165,6 +170,12 @@ function isAiCatalogModelPath(changedPath: string): boolean {
 	return AI_MODEL_CATALOG_FULL_TEST_PATHS.has(changedPath) || changedPath.startsWith(AI_PROVIDER_MODELS_PATH_PREFIX);
 }
 
+// Native install generation and declarations are verified by a dedicated
+// reproducibility regression whose basename matches none of the owners.
+const NATIVE_GENERATED_INSTALL_BEHAVIORAL_OWNER_TESTS = [
+	"packages/natives/test/native-generated-install.test.ts",
+] as const;
+
 const BEHAVIORAL_OWNER_TESTS: Readonly<Record<string, readonly string[]>> = {
 	"packages/coding-agent/src/prompts/agent-fragments/browser-aside.md": [
 		"packages/coding-agent/test/sdk-browser-aside-backend.test.ts",
@@ -214,6 +225,9 @@ const BEHAVIORAL_OWNER_TESTS: Readonly<Record<string, readonly string[]>> = {
 	"crates/pi-natives/src/path_identity.rs": ["packages/natives/test/path-identity-posix.test.ts"],
 	"crates/pi-natives/src/svg.rs": ["packages/natives/test/native.test.ts"],
 	"crates/pi-natives/src/tty_writer.rs": ["packages/tui/test/terminal-writer.test.ts"],
+	"packages/natives/scripts/gen-enums.ts": NATIVE_GENERATED_INSTALL_BEHAVIORAL_OWNER_TESTS,
+	"packages/natives/scripts/build-native.ts": NATIVE_GENERATED_INSTALL_BEHAVIORAL_OWNER_TESTS,
+	"packages/natives/native/index.d.ts": NATIVE_GENERATED_INSTALL_BEHAVIORAL_OWNER_TESTS,
 	"crates/pi-edit/src/fuzzy.rs": ["packages/natives/test/differential/edit-fuzzy.test.ts"],
 	"crates/pi-edit/src/modes/replace.rs": ["packages/natives/test/differential/edit-fuzzy.test.ts"],
 	"crates/pi-natives/src/edit.rs": [
@@ -274,6 +288,8 @@ const BEHAVIORAL_OWNER_TESTS: Readonly<Record<string, readonly string[]>> = {
 		"packages/coding-agent/test/agent-session-before-agent-start-attribution.test.ts",
 		"packages/coding-agent/test/agent-session-promotion-identity.test.ts",
 		"packages/coding-agent/test/agent-session-terminal-abort-chain.test.ts",
+		// Awaited-job hold/delivery ownership spans AgentSession and is not basename-matched.
+		"packages/coding-agent/test/awaited-jobs-held-host.test.ts",
 		SESSION_OWNER_ATTACH_TEST,
 	],
 	// Session-manager owns the in-memory session lifecycle, whose integration
@@ -334,6 +350,8 @@ const BEHAVIORAL_OWNER_TESTS: Readonly<Record<string, readonly string[]>> = {
 	"packages/coding-agent/src/sdk/session.ts": [
 		...EXTENSIBILITY_BEHAVIORAL_OWNER_TESTS,
 		"packages/coding-agent/test/sdk-mcp-discovery.test.ts",
+		// Startup credential-pin handoff spans createAgentSession and is not basename-matched.
+		"packages/coding-agent/test/startup-credential-pin-handoff.test.ts",
 		SESSION_OWNER_ATTACH_TEST,
 	],
 };
@@ -1997,9 +2015,32 @@ export async function planTargetedTasks(
 		addTestFileTask(tasks, canary);
 	}
 
+	pruneRedundantCodingAgentStandaloneTests(tasks);
 	await ensureNativeBuild(tasks);
 
 	return Array.from(tasks.values());
+}
+
+function hasCompleteCodingAgentShardCoverage(tasks: ReadonlyMap<string, Task> | ReadonlySet<string>): boolean {
+	const total = codingAgentTestShards();
+	for (let shard = 1; shard <= total; shard++) {
+		if (!tasks.has(`test:@gajae-code/coding-agent:shard-${shard}-of-${total}`)) return false;
+	}
+	return true;
+}
+
+function isCodingAgentShardTest(path: string): boolean {
+	return path.startsWith("packages/coding-agent/") && isTestFilePath(path) && !CODING_AGENT_SHARD_EXCLUDED_TEST_PATHS.has(path);
+}
+
+// A complete coding-agent shard set already runs every non-excluded test file in
+// the package. Drop standalone tasks for those files so changed paths and
+// canaries cannot run the same regression twice in one plan.
+function pruneRedundantCodingAgentStandaloneTests(tasks: Map<string, Task>): void {
+	if (!hasCompleteCodingAgentShardCoverage(tasks)) return;
+	for (const key of Array.from(tasks.keys())) {
+		if (key.startsWith("test:") && isCodingAgentShardTest(key.slice("test:".length))) tasks.delete(key);
+	}
 }
 
 // Add a task that runs exactly one test file. Keyed as `test:<repo-relative-path>`
@@ -2073,7 +2114,7 @@ function addPackageTestTasks(tasks: Map<string, Task>, workspacePackage: Workspa
 	}
 
 	const total = codingAgentTestShards();
-	addTestFileTask(tasks, "packages/coding-agent/test/tools/bash-master-owner-session-id.test.ts");
+	for (const testFile of CODING_AGENT_SHARD_EXCLUDED_TEST_PATHS) addTestFileTask(tasks, testFile);
 	for (let shard = 1; shard <= total; shard++) {
 		addCodingAgentTestShard(tasks, shard, total);
 	}
@@ -2203,14 +2244,15 @@ function packageTestExists(changedPath: string): boolean {
 	return fsSync.existsSync(path.join(repoRoot, changedPath));
 }
 
-/** Existing package tests with no `test:<path>` task. A path that is not on disk is not an omission. */
+/** Existing package tests covered by neither a focused task nor the complete shard set. */
 export function omittedPackageTestPaths(
 	paths: readonly string[],
 	taskKeys: readonly string[],
 	fileExists: (changedPath: string) => boolean = packageTestExists,
 ): string[] {
 	const keys = new Set(taskKeys);
-	return paths.filter(changedPath => isPackageTestPath(changedPath) && fileExists(changedPath) && !keys.has(`test:${changedPath}`));
+	const complete = hasCompleteCodingAgentShardCoverage(keys);
+	return paths.filter(path => isPackageTestPath(path) && fileExists(path) && !keys.has(`test:${path}`) && !(complete && isCodingAgentShardTest(path)));
 }
 
 function isCiHarnessScriptPath(changedPath: string): boolean {
