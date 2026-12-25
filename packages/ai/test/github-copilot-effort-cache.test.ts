@@ -2,10 +2,12 @@ import { expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { writeModelCache } from "../src/model-cache";
 import { resolveProviderModels } from "../src/model-manager";
 import { Effort, getSupportedEfforts } from "../src/model-thinking";
 import { getBundledModels } from "../src/models";
 import { githubCopilotModelManagerOptions } from "../src/provider-models/openai-compat";
+import type { Api, Model } from "../src/types";
 
 test("Copilot retains sparse live efforts over bundled defaults after a cache round trip", async () => {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "copilot-effort-"));
@@ -39,6 +41,41 @@ test("Copilot retains sparse live efforts over bundled defaults after a cache ro
 		expect(discovery).toHaveBeenCalledTimes(1);
 	} finally {
 		discovery.mockRestore();
+		await fs.rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("Copilot stale pre-capability cache rows keep static transport, compat, and efforts", async () => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "copilot-stale-cache-"));
+	const now = Date.now();
+	const dbPath = path.join(dir, "models.db");
+	const staticModels = getBundledModels("github-copilot");
+	const bundled = staticModels.find(model => model.id === "gpt-6-astra");
+	if (!bundled) throw new Error("Missing bundled github-copilot/gpt-6-astra");
+	const stale = {
+		...bundled,
+		api: "openai-completions",
+		compat: { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: false },
+		thinking: undefined,
+		advertisedCapabilities: undefined,
+	} as unknown as Model<Api>;
+	try {
+		writeModelCache("github-copilot", now, [stale], true, "", dbPath, ["gpt-6-astra"], "copilot-test-account");
+		const options = {
+			...githubCopilotModelManagerOptions({ apiKey: "fixture" }),
+			staticModels,
+			cacheDynamicModelProvenance: "copilot-test-account",
+			cacheDbPath: dbPath,
+			now: () => now,
+		};
+		const result = await resolveProviderModels(options, "online-if-uncached");
+		expect(result.fetched).toBe(false);
+		const model = result.models.find(candidate => candidate.id === "gpt-6-astra");
+		if (!model) throw new Error("Missing gpt-6-astra after stale cache resolution");
+		expect(model.api).toBe("openai-responses");
+		expect(model.compat).toMatchObject({ supportsReasoningEffort: true });
+		expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max]);
+	} finally {
 		await fs.rm(dir, { recursive: true, force: true });
 	}
 });

@@ -674,7 +674,11 @@ function mergeDynamicModel<TApi extends Api>(existingModel: Model<TApi>, dynamic
 			? existingModel.maxTokens
 			: preferDiscoveryLimit(dynamicModel.maxTokens, existingModel.maxTokens),
 		headers: dynamicModel.headers ? { ...existingModel.headers, ...dynamicModel.headers } : existingModel.headers,
-		compat: preferDynamicCapabilities ? dynamicModel.compat : (dynamicModel.compat ?? existingModel.compat),
+		compat: preferDynamicCapabilities
+			? dynamicModel.compat
+			: dynamicModel.provider === "github-copilot"
+				? existingModel.compat
+				: (dynamicModel.compat ?? existingModel.compat),
 		contextPromotionTarget: dynamicModel.contextPromotionTarget ?? existingModel.contextPromotionTarget,
 	});
 	const policyModels = [merged as Model<Api>];
