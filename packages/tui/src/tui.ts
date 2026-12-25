@@ -6086,8 +6086,11 @@ export class TUI extends Container {
 				// would otherwise stay on screen as a blank gap above the pinned component.
 				const clearOnShrinkReplays = this.#clearOnShrinkReplays();
 				const unpaddedViewportTop = Math.max(0, newLines.length - height);
+				// A contraction below the committed frontier must keep the viewport top at or
+				// below that frontier; otherwise the repaint would paint already-committed
+				// rows into the live viewport and duplicate them in native scrollback.
 				liveTailRetainedFrontier =
-					settlingLiveTail &&
+					(liveTailPresent || settlingLiveTail) &&
 					!this.#foldedHistory &&
 					!clearOnShrinkReplays &&
 					unpaddedViewportTop < this.#liveTailBaselineViewportTop;
