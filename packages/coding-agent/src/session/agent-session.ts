@@ -7782,6 +7782,9 @@ export class AgentSession {
 		}
 		this.#scopedModels = config.scopedModels ?? [];
 		this.#thinkingLevel = config.thinkingLevel;
+		if (this.#thinkingLevel !== undefined) {
+			this.agent.disableReasoning = this.#thinkingLevel === ThinkingLevel.Off;
+		}
 		this.#promptTemplates = config.promptTemplates ?? [];
 		this.#slashCommands = config.slashCommands ?? [];
 		this.#extensionRunner = config.extensionRunner;

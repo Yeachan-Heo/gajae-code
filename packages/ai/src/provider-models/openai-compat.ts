@@ -2441,10 +2441,25 @@ function resolveCopilotEntryCapability(
 	};
 }
 
-function buildCopilotThinking(api: Api, efforts: readonly Effort[], supportsOff: boolean): ThinkingConfig {
+function copilotThinkingMode(api: Api, modelId: string): ThinkingConfig["mode"] {
+	if (api !== "anthropic-messages") return "effort";
+	const family = getAnthropicModelFamily(modelId);
+	if (!family) return "budget";
+	const [major, minor] = family.version;
+	if (major > 4 || (major === 4 && minor >= 6)) return "anthropic-adaptive";
+	if (major === 4 && minor >= 5) return "anthropic-budget-effort";
+	return "budget";
+}
+
+function buildCopilotThinking(
+	api: Api,
+	modelId: string,
+	efforts: readonly Effort[],
+	supportsOff: boolean,
+): ThinkingConfig {
 	const depths = efforts.filter(effort => effort !== Effort.Persistent);
 	return {
-		mode: api === "anthropic-messages" ? "anthropic-adaptive" : "effort",
+		mode: copilotThinkingMode(api, modelId),
 		minLevel: depths[0]!,
 		maxLevel: depths[depths.length - 1]!,
 		levels: [...efforts],
@@ -2489,7 +2504,7 @@ export function applyReviewedGithubCopilotCapabilities(models: Model[]): void {
 		if (capability.advertisedReasoning) {
 			if (capability.reasoningSupported) {
 				model.reasoning = true;
-				model.thinking = buildCopilotThinking(capability.api, capability.efforts, capability.supportsOff);
+				model.thinking = buildCopilotThinking(capability.api, model.id, capability.efforts, capability.supportsOff);
 			} else {
 				model.reasoning = false;
 				delete model.thinking;
@@ -2607,7 +2622,12 @@ export function githubCopilotModelManagerOptions(config?: GithubCopilotModelMana
 						if (capability.advertisedReasoning) {
 							if (capability.reasoningSupported) {
 								model.reasoning = true;
-								model.thinking = buildCopilotThinking(api, capability.efforts, capability.supportsOff);
+								model.thinking = buildCopilotThinking(
+									api,
+									defaults.id,
+									capability.efforts,
+									capability.supportsOff,
+								);
 							} else {
 								model.reasoning = false;
 								delete model.thinking;

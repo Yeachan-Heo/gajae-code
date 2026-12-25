@@ -474,6 +474,9 @@
 													"persistent"
 												]
 											}
+										},
+										"supportsOff": {
+											"type": "boolean"
 										}
 									},
 									"required": [
@@ -886,6 +889,9 @@
 													"persistent"
 												]
 											}
+										},
+										"supportsOff": {
+											"type": "boolean"
 										}
 									},
 									"required": [
