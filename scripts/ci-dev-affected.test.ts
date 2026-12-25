@@ -3121,6 +3121,8 @@ describe("generated JSON schema sync selection", () => {
 		for (const tasks of await plans([SETTINGS_SCHEMA])) {
 			expect(tasks.find(candidate => candidate.key === "check-schemas")?.command).toEqual(CHECK_SCHEMAS);
 		}
+		const targeted = await planTargetedTasks([SETTINGS_SCHEMA], schemaPackages, []);
+		expect(targeted.some(candidate => candidate.key === "native-linux-x64")).toBe(true);
 	});
 
 	test("an unrelated path never selects the sync check", async () => {

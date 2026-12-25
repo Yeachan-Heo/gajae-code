@@ -970,6 +970,7 @@ async function taskNeedsNative(key: string): Promise<boolean> {
 		key === "root-test:release" ||
 		key === "release-publish-contract" ||
 		key === "root-check" ||
+		key === "check-schemas" ||
 		key === "cli-smoke" ||
 		key === "runtime-check" ||
 		key === "wrapper-version" ||
