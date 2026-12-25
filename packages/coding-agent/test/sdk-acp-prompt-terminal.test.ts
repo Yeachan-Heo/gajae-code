@@ -4800,6 +4800,19 @@ test("ACP changed connection during recovery fails uncertain and reattaches the 
 // declared, not none, and a reattach that fails is reported to the client.
 const DECLARED_MCP_SERVERS = [{ name: "docs", command: process.execPath, args: ["--version"], env: [] }];
 
+for (const code of ["host_unreachable", "dns_failure", "network_timeout", "connection_reset"] as const) {
+	test(`ACP treats reconnect-exhausted typed transport failure as recoverable (${code})`, async () => {
+		const fixture = await createRecoveryFixture("accepted");
+		try {
+			fixture.notify(code);
+			await waitFor(() => fixture.resumeInputs.length === 1, `session.resume after ${code}`);
+			expect(fixture.resumeInputs).toHaveLength(1);
+		} finally {
+			fixture.dispose();
+		}
+	});
+}
+
 test("ACP resumes with the declared MCP servers after transport loss (#4356)", async () => {
 	const fixture = await createRecoveryFixture("accepted", undefined, { mcpServers: DECLARED_MCP_SERVERS });
 	try {

@@ -12,6 +12,7 @@ import {
 	searchRowV1,
 	sessionOwnershipV1,
 } from "../broker/session-scope";
+import { isTypedConnectionFailureCode } from "../client/client";
 import {
 	normalizeSdkRevisionInput,
 	type SdkRevisionInput,
@@ -1142,13 +1143,17 @@ const TRANSPORT_ERROR_CODES = new Set([
 	"protocol_error",
 ]);
 
+function isTransportErrorCode(code: string): boolean {
+	return TRANSPORT_ERROR_CODES.has(code) || isTypedConnectionFailureCode(code);
+}
+
 function certaintyForThrownError(error: {
 	readonly code: string;
 	readonly requestSent?: boolean;
 }): SessionLifecycleCertainty {
 	if (error.code === "uncertain_after_send") return "uncertain";
 	if (error.code === "protocol_error") return error.requestSent === false ? "retryable" : "uncertain";
-	if (!TRANSPORT_ERROR_CODES.has(error.code)) return certaintyForBrokerCode(error.code);
+	if (!isTransportErrorCode(error.code)) return certaintyForBrokerCode(error.code);
 	if (error.requestSent === false) return "retryable";
 	if (error.requestSent === true || error.code === "connection_closed") return "uncertain";
 	return "retryable";
@@ -1234,7 +1239,7 @@ export class SessionLifecycleService {
 			const error = brokerError(thrown) ?? brokerErrorFromThrown(thrown);
 			if (error) {
 				const mapped = lookupStatusForError(error.code);
-				const transport = TRANSPORT_ERROR_CODES.has(error.code);
+				const transport = isTransportErrorCode(error.code);
 				return lookupFailure(
 					identity,
 					transport ? "unavailable" : mapped.status,

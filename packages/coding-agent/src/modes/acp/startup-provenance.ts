@@ -49,6 +49,14 @@ function describeFailure(failure: unknown): string {
 	switch (code) {
 		case "connection_closed":
 			return " (connection closed)";
+		case "host_unreachable":
+			return " (host unreachable)";
+		case "dns_failure":
+			return " (host name could not be resolved)";
+		case "network_timeout":
+			return " (network timed out)";
+		case "connection_reset":
+			return " (connection reset)";
 		case "timeout":
 			return " (query timed out)";
 		case "uncertain_after_send":

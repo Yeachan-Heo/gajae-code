@@ -62,12 +62,17 @@ export async function bounded<T>(promise: Promise<T>, timeoutMs: number, message
 	}
 }
 
-const TYPED_CONNECTION_FAILURE_CODES: ReadonlySet<string> = new Set([
+/** Typed socket connection failures produced by SdkClient; each remains a transport failure downstream. */
+export const TYPED_CONNECTION_FAILURE_CODES: ReadonlySet<string> = new Set([
 	"host_unreachable",
 	"dns_failure",
 	"network_timeout",
 	"connection_reset",
 ]);
+
+export function isTypedConnectionFailureCode(code: string | undefined): boolean {
+	return code !== undefined && TYPED_CONNECTION_FAILURE_CODES.has(code);
+}
 
 function connectionFailureCode(token: string): SdkErrorCode | undefined {
 	const upper = token.toUpperCase();

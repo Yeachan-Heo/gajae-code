@@ -54,7 +54,7 @@ import { ensureBroker } from "../../sdk/broker/ensure";
 import { brokerLockRefusalApiMessage, normalizeBrokerLockRefusalError } from "../../sdk/broker/lock-refusal";
 import { canonicalSessionCwd } from "../../sdk/broker/session-index";
 import { BrokerStartupError } from "../../sdk/broker/startup-failure";
-import { readSdkBrokerDiscovery, SdkClient, SdkClientError } from "../../sdk/client";
+import { isTypedConnectionFailureCode, readSdkBrokerDiscovery, SdkClient, SdkClientError } from "../../sdk/client";
 import type { AbortScope } from "../../sdk/host/control/operations";
 import { SYNTHETIC_PROVIDER_ID } from "../../sdk/model-profile-namespace";
 import {
@@ -4635,7 +4635,8 @@ export class AcpAgent implements AcpAgentHandlers {
 				!(error instanceof SdkClientError) ||
 				(error.code !== "reconnect_exhausted" &&
 					error.code !== "provider_rebind_failed" &&
-					error.code !== "uncertain_after_send")
+					error.code !== "uncertain_after_send" &&
+					!isTypedConnectionFailureCode(error.code))
 			)
 				return;
 			if (record.ephemeralRecoveryTask) return;
@@ -4670,7 +4671,8 @@ export class AcpAgent implements AcpAgentHandlers {
 		if (
 			error instanceof SdkClientError &&
 			error.code !== "reconnect_exhausted" &&
-			error.code !== "provider_rebind_failed"
+			error.code !== "provider_rebind_failed" &&
+			!isTypedConnectionFailureCode(error.code)
 		) {
 			logger.warn(
 				`ACP session ${id} transport failure is not recoverable (${error.code}); ignoring terminal recovery.`,

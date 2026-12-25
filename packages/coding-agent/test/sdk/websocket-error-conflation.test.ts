@@ -80,8 +80,39 @@ test("SDK WebSocket connection failures expose typed transport codes", async () 
 	] as const;
 	for (const [errno, expected] of cases) {
 		const failure = await connectFailure(errno);
-		expect(failure).toMatchObject({ code: expected, transport: true });
+		expect(failure).toMatchObject({
+			code: expected,
+			transport: true,
+			reconnect: { attemptsConsumed: 0, attemptBudget: 0, reason: "attempts_exhausted" },
+		});
 	}
+});
+
+test("SDK WebSocket reconnect exhaustion preserves the typed transport code", async () => {
+	await withFakeTransport(async () => {
+		const client = new SdkClient("ws://sdk.test", "token", { reconnectAttempts: 1, reconnectBackoffMs: 1 });
+		const connecting = client.connect();
+		const emitDnsFailure = (socket: FakeWebSocket) => {
+			const error = Object.assign(new Error("getaddrinfo ENOTFOUND sdk.invalid"), { code: "ENOTFOUND" });
+			socket.emit("error", Object.assign(new Event("error"), { error }));
+		};
+		emitDnsFailure(FakeWebSocket.instances[0]!);
+		const deadline = Date.now() + 1_000;
+		while (FakeWebSocket.instances.length < 2 && Date.now() < deadline) await Bun.sleep(1);
+		emitDnsFailure(FakeWebSocket.instances[1]!);
+		let failure: SdkClientError | undefined;
+		try {
+			await connecting;
+		} catch (caught) {
+			failure = caught as SdkClientError;
+		}
+		await client.close();
+		expect(failure).toMatchObject({
+			code: "dns_failure",
+			transport: true,
+			reconnect: { attemptsConsumed: 1, attemptBudget: 1, reason: "attempts_exhausted" },
+		});
+	});
 });
 
 test("SDK WebSocket classifies transport errno carried only in the error message", async () => {
